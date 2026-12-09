@@ -144,9 +144,12 @@ OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_
       -o HostKeyAlias=kubuntu-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
 SCP_OPTS=(-q -o BatchMode=yes -i "$K/id_ed25519" -o IdentitiesOnly=yes
           -o HostKeyAlias=kubuntu-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -P "$PORT")
-on() { local who=$1; shift; ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+# on USER CMD...: CMD over ssh, cut off after ON_TIMEOUT s (default 900;
+# ssh to a slirp guest always goes under timeout).  --foreground: ssh may
+# read a terminal on stdin.
+on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
 # put FILE PATH MODE: FILE onto the stick at PATH (root's), through ssh's stdin.
-put() { on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
+put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
@@ -173,15 +176,29 @@ wait_ssh() {     # wait_ssh USER SECONDS
     local end=$((SECONDS + $2))
     while ((SECONDS < end)); do
         kill -0 "$qemu_pid" 2>/dev/null || return 1
-        on "$1" true 2>/dev/null && return 0
+        ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
         sleep 5
     done
     return 1
 }
 vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
-    on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || return 0; sleep 1; done
-    kill "$qemu_pid" 2>/dev/null; sleep 3; kill -9 "$qemu_pid" 2>/dev/null || true
+    ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    vm_kill
+}
+# vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
+# screendumps stopped; only then is qemu_pid cleared (a boot that never
+# answers must not leave QEMU holding the port and the disks' locks).
+vm_kill() {
+    shots_stop
+    [[ -n $qemu_pid ]] || return 0
+    if kill -0 "$qemu_pid" 2>/dev/null; then
+        kill "$qemu_pid" 2>/dev/null || true
+        for _ in $(seq 10); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+        kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
+    wait "$qemu_pid" 2>/dev/null || true
+    qemu_pid=
 }
 # typer NAME DELAY...: the passphrase and Enter typed after each DELAY s;
 # typer_stop ends it (once SSH answers).
@@ -214,7 +231,20 @@ r = cmd("screendump", filename=sys.argv[2], format="png")
 sys.exit("error" in r)
 PY
 }
-shots() { local n=$1 t0=$SECONDS t; shift; ( for t in "$@"; do sleep $((t0 + t - SECONDS > 0 ? t0 + t - SECONDS : 0)); shot "$n" "${t}s"; done ) & }
+# shots_stop ends them (vm_kill does); they write nothing to our stdout or
+# stderr, so a caller reading those through a pipe never waits on them.
+shots_pid=
+shots() {
+    local n=$1 t0=$SECONDS t s; shift
+    shots_stop
+    ( trap '[[ -z ${s:-} ]] || kill "$s" 2>/dev/null; exit 0' TERM
+      for t in "$@"; do
+          sleep $((t0 + t - SECONDS > 0 ? t0 + t - SECONDS : 0)) & s=$!; wait "$s" || true; s=
+          shot "$n" "${t}s"
+      done ) </dev/null >/dev/null 2>&1 &
+    shots_pid=$!
+}
+shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
 # no_leak DIR...: the passphrase (sent on ssh's stdin, never a command
 # line) in no file under the installed system's DIRs.
 no_leak() {
@@ -223,7 +253,7 @@ no_leak() {
     [[ -z $out ]] || echo "        in: $out"
     [[ -z $out ]]
 }
-trap 'typer_stop; [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true' EXIT
+trap 'typer_stop; vm_kill' EXIT
 
 echo "== rescue: the stick, a blank $SERIAL and $BIG"
 vm rescue rescue
@@ -242,7 +272,7 @@ on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 t0=$SECONDS
 set +e
-on backotter "sudo -n bash -c 'cd / && bash $P/kubuntu-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/kubuntu-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  kubuntu-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -258,10 +288,7 @@ check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n 
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\ubuntu\\shimx64.efi" grep -qi 'EFI.ubuntu.shimx64.efi' "$W/efibootmgr-rescue.txt"
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
-on backotter "sudo -n systemctl poweroff" >/dev/null 2>&1 || true
-for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
-kill "$qemu_pid" 2>/dev/null || true
-qemu_pid=
+vm_off backotter 'sudo -n systemctl poweroff'
 
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
@@ -277,7 +304,7 @@ adopt() {
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
-    check "BackShot1's scripts staged on the drive" scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
+    check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
     ((${#fails[@]} == f0)) || return 0
     on root "chmod 755 $BS1/bs1-*; chmod 700 $BS1/keys; chmod 600 $BS1/keys/*"
     set +e
@@ -324,7 +351,7 @@ adopt() {
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
     local n=$1 cur
-    on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
+    ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
@@ -342,7 +369,7 @@ if ((${#fails[@]} == 0)); then
     if wait_ssh root 500; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-        on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
+        ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
         on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
         on root 'cat /usr/lib/os-release; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):"; systemctl is-enabled ssh.service avahi-daemon.service;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; swapon --show; cat /etc/fstab /etc/crypttab; ls -la /boot;
@@ -404,7 +431,7 @@ if ((${#fails[@]} == 0)); then
         echo "  FAIL  the installed disk never answered on SSH (console-kubuntu.log, typer-kubuntu.log)"
         fails+=(kubuntu-boot)
     fi
-    qemu_pid=
+    vm_kill
 fi
 
 if ((${#fails[@]} == 0)); then
@@ -424,7 +451,7 @@ if ((${#fails[@]} == 0)); then
         echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-kubuntu-drive-*.png)"
         fails+=(kubuntu-drive-boot)
     fi
-    qemu_pid=
+    vm_kill
 fi
 
 if ((${#fails[@]} == 0)); then
@@ -438,7 +465,7 @@ if ((${#fails[@]} == 0)); then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
         booted kubuntu-nodrive
         on root 'mkdir -p -m 700 /run/bs1-check' || true
-        scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
         cat "$W/unlock-nodrive.txt"
         check "bs1-verify --unlock: typed, not the drive (UNLOCK=attended, luks-<UUID> typed)" \
@@ -450,7 +477,7 @@ if ((${#fails[@]} == 0)); then
         echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-kubuntu-nodrive-*.png, typer-kubuntu-nodrive.log)"
         fails+=(kubuntu-nodrive-boot)
     fi
-    qemu_pid=
+    vm_kill
 fi
 
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi

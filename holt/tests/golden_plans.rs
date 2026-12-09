@@ -41,6 +41,9 @@
 //! dump's `storage.backup_sources` (where it has one) to the mount points
 //! its plan's mount stage builds at /mnt/bko-target: `dump` and load are
 //! two implementations of one tree (docs/design/bazzite.md, decision 4).
+//! A raw partition's entry (fstype "raw": its image file in the tree, not a
+//! mount) is held instead to the restore stage's write of it: an archiver
+//! `dump` of that path into `bko-holt raw-write`.
 //!
 //! The corpus must hold together, in every mode: each directory holds its
 //! src.json (a plan kept without its dump fails), and variants.txt lists
@@ -1654,11 +1657,41 @@ fn planned_mount_points(dump: &Value, p: &Planned) -> Vec<String> {
     out
 }
 
+/// The paths the plan's restore stage writes back to raw partitions: in a
+/// step that runs `... raw-write ...`, the operand of the archiver's `dump`
+/// (rustic's SNAPSHOT:PATH, or restic's SNAPSHOT PATH).
+fn raw_written_back(p: &Planned) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in Sections::of(&p.out).steps("restore") {
+        let cmds = commands(&s.cmd);
+        if !cmds
+            .iter()
+            .any(|c| c.get(1).is_some_and(|w| w == "raw-write"))
+        {
+            continue;
+        }
+        for c in &cmds {
+            let Some(i) = c.iter().position(|w| w == "dump") else {
+                continue;
+            };
+            match &c[i + 1..] {
+                [one] => out.extend(one.split_once(':').map(|(_, x)| x.to_string())),
+                [_, path] => out.push(path.clone()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 /// The `backup_sources` check (docs/design/bazzite.md, decision 4): `dump`
 /// writes `storage.backup_sources` for `BackShot1` (the tree it backs up),
 /// and load and vm-mount build theirs from fstab; one rule, two
 /// implementations.  So a dump's backup paths must be exactly the mount
-/// points load's plan of it mounts at the target.  None when the dump has
+/// points load's plan of it mounts at the target.  A raw partition's path
+/// (fstype "raw", crate::rawpart: an image file in the tree, not a mount)
+/// must be written back instead: the restore stage dumps it into
+/// `bko-holt raw-write` (`raw_written_back`).  None when the dump has
 /// no `backup_sources` (bko-holt's dumps have it since B2; the corpus's
 /// older dumps don't); else the differences, empty when they agree.
 fn backup_sources_differences(dump: &Value, p: &Planned) -> Option<Vec<String>> {
@@ -1728,7 +1761,22 @@ fn backup_sources_differences(dump: &Value, p: &Planned) -> Option<Vec<String>> 
                 && sv == format!("{}{rel}", osv.trim_end_matches('/'))
         })
     };
-    for x in paths.iter().filter(|x| !planned.contains(x) && !nested(x)) {
+    // A raw partition's image is no mount: the restore stage writes it back.
+    let raw: Vec<&str> = src
+        .iter()
+        .filter(|e| str_at(e, "fstype") == Some("raw"))
+        .filter_map(|e| str_at(e, "path"))
+        .collect();
+    let written = raw_written_back(p);
+    for x in raw.iter().filter(|x| !written.iter().any(|w| w == *x)) {
+        bad.push(format!(
+            "backup_sources' {x} (a raw partition) is written back by no restore command"
+        ));
+    }
+    for x in paths
+        .iter()
+        .filter(|x| !raw.contains(&x.as_str()) && !planned.contains(x) && !nested(x))
+    {
         bad.push(format!(
             "backup_sources' {x} is mounted at no {TARGET}{} by the mount stage",
             if x == "/" { "" } else { x }
@@ -1762,7 +1810,7 @@ fn golden_backup_sources_are_loads_mounts() {
         }
     }
     println!(
-        "backup_sources: {} dumps carry it, all load's mount points: {}",
+        "backup_sources: {} dumps carry it, all load's mount points or raw writes: {}",
         checked.len(),
         checked.join(", ")
     );
@@ -1898,6 +1946,44 @@ fn golden_backup_sources_check() {
             "backup_sources' /etc is mounted at no {TARGET}/etc by the mount stage"
         )])
     );
+    // A raw partition's image (GNOME OS's slots) is no mount: the restore
+    // stage writes it back, by rustic's dump or restic's.
+    let img = "/.bko-holt/rawpart/bc000000-0000-4000-8000-000000000005.img";
+    let rd = json::parse(&format!(r#"{{"storage": {{"backup_sources": [{{"path": "/", "device": "vda3", "fstype": "ext4", "subvol": null}}, {{"path": "{img}", "from": null, "device": "vda5", "fstype": "raw", "source": "/dev/disk/by-partuuid/bc000000-0000-4000-8000-000000000005", "subvol": null}}]}}}}"#)).unwrap();
+    let raw = |dump: &str| Planned {
+        code: 0,
+        out: format!(
+            "# ---- mount ----\nmount /dev/sdq3 {TARGET}\n\n# ---- restore ----\n# {img} written to /dev/sdq5 (vda5, a raw partition: ...)\nsh -c 'rm -f /run/bko-holt/raw-dump.status; udevadm settle; {{ {dump}; echo $? > /run/bko-holt/raw-dump.status; }} | bko-holt raw-write --size 1048576 --sha256 00 --chunk 1048576 /dev/sdq5; w=$?; exit $w'\n"
+        ),
+        err: String::new(),
+        maps: vec![],
+    };
+    let rustic = format!("rustic-bko --repository /srv/bko-repo --no-progress dump latest:{img}");
+    let restic = format!("restic-bko --repo /srv/bko-repo dump latest {img}");
+    assert_eq!(backup_sources_differences(&rd, &raw(&rustic)), Some(vec![]));
+    assert_eq!(backup_sources_differences(&rd, &raw(&restic)), Some(vec![]));
+    let unwritten = [format!(
+        "backup_sources' {img} (a raw partition) is written back by no restore command"
+    )];
+    // Another image written, or none: not written back.
+    let other = rustic.replace("05.img", "06.img");
+    assert_eq!(
+        backup_sources_differences(&rd, &raw(&other)).unwrap(),
+        unwritten
+    );
+    let none = Planned {
+        out: format!("# ---- mount ----\nmount /dev/sdq3 {TARGET}\n\n# ---- restore ----\n"),
+        ..raw(&rustic)
+    };
+    assert_eq!(backup_sources_differences(&rd, &none).unwrap(), unwritten);
+    // A dump of it that isn't piped to raw-write doesn't write it back.
+    let bare = Planned {
+        out: format!(
+            "# ---- mount ----\nmount /dev/sdq3 {TARGET}\n\n# ---- restore ----\n{rustic} > /tmp/x.img\n"
+        ),
+        ..raw(&rustic)
+    };
+    assert_eq!(backup_sources_differences(&rd, &bare).unwrap(), unwritten);
 }
 
 #[test]

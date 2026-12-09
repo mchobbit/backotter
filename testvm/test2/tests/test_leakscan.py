@@ -165,6 +165,33 @@ class Files(unittest.TestCase):
             finally:
                 os.chmod(p, 0o600)
 
+    def test_sysupdate_match_patterns(self):
+        # sysupdate.d(5) specifiers in a match pattern are no address; only there, and only the email class.
+        specs = ["gnomeos_@v.efi", "gnomeos_@v+@l-@d.efi", "gnomeos-x86-64_@v.usr-x86-64.raw.xz", "x_@u@h.raw"]
+
+        def transfers(source, target):
+            return {"sysupdate": {"transfers": [{}, {"source": {"match_pattern": source}, "target": {"match_pattern": target}}]}}
+
+        self.assertEqual(scan_obj(dump_with(boot=transfers(specs, specs))), [])
+        # An address at the same path, a letter or digit after the specifier, a bare '@', an upper-case one.
+        for t in ("ops@build.example.org", "gnomeos_@v.efi ops@build.example.org", "x_@vx.example.org", "x_@v1.example.org", "x_@V.example.org"):
+            found = scan_obj(dump_with(boot=transfers([t], [])))
+            self.assertEqual(sorted({(f.where, f.cls) for f in found}), [("$.boot.sysupdate.transfers[1].source.match_pattern[0]", "email")], t)
+        self.assertFalse(leakscan.only_specifiers("x@"))
+        # The same pattern elsewhere is still an address.
+        for boot in ({"sysupdate": {"transfers": [{"source": {"pattern": specs[:1]}}]}},
+                     {"sysupdate": {"transfers": [{"source": {"match_pattern": [[specs[0]]]}}]}},
+                     {"sysupdate": {"transfers": {"source": {"match_pattern": specs[:1]}}}},
+                     {"x": {"sysupdate": {"transfers": [{"target": {"match_pattern": specs[:1]}}]}}}):
+            self.assertEqual(classes(scan_obj(dump_with(boot=boot))), ["email"], boot)
+        # Its other classes still count: a MAC, a test host's name, a host string.
+        found = scan_obj(dump_with(boot=transfers(["chopin_@v.efi", "x_@v-%s.raw" % MAC], [])))
+        self.assertEqual(classes(found), ["host", "mac"], found)
+        found = scan_obj(dump_with(boot=transfers([], ["%s_@v.efi" % SERIAL])), needles=[leakscan.needle_for("serial", SERIAL)])
+        self.assertEqual([(f.where, f.cls) for f in found], [("$.boot.sysupdate.transfers[1].target.match_pattern[0]", "host string")], found)
+        # Text (plan.txt) is as before.
+        self.assertEqual([c for c, _ in leakscan.pattern_findings("match gnomeos_@v.efi", False)], ["email"])
+
     def test_plan_text_and_allowed_files(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "plan.txt"), "w") as f:

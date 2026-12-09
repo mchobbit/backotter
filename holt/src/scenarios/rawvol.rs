@@ -543,8 +543,9 @@ fn raw_images_are_looked_for_first() {
 }
 
 /// When nothing is listed: no --repo, no raw image, a stage after restore;
-/// --json without a password (a problem of its own); a text plan that would
-/// ask for one, which says so (but not a run that writes).
+/// --json without a password (a problem of its own) or with one in the
+/// URL; a plan that would ask for one, which says so, --json's too, as its
+/// text is the text plan's (but not a run that writes).
 #[test]
 fn raw_images_not_looked_for() {
     let (t, r) = qubes_tree();
@@ -563,14 +564,30 @@ fn raw_images_not_looked_for() {
         a.extend(["--only", st]);
         assert!(none(&v, &a).is_empty());
     }
-    assert!(none(&v, &["--repo", "/r", "--json"]).is_empty());
-    let n = none(&v, &["--repo", "/r"]);
-    assert!(
+    let unchecked = |n: &Notes| {
         n.len() == 1
             && n[0].code == NoteCode::RawImagesUnchecked
-            && n[0].text.starts_with("the 25 raw images"),
-        "{n:?}"
+            && n[0].text.starts_with("the 25 raw images")
+    };
+    let n = none(&v, &["--repo", "/r"]);
+    assert!(unchecked(&n), "{n:?}");
+    // --json without a cell to list into (`may_list`): the same note, and
+    // none for a run that writes.
+    let o = opts(&["--repo", "/r", "--json"]);
+    assert!(!rawlist::may_list(&o));
+    let n = none(&v, &["--repo", "/r", "--json"]);
+    assert!(unchecked(&n), "{n:?}");
+    let n = none(
+        &v,
+        &["--repo", "/r", "--json", "--through", "boot", "--commit"],
     );
+    assert!(n.is_empty(), "{n:?}");
+    // A password in the URL: under --json not listed, with --password-file
+    // or without (that one still asks, so says so).
+    let url = "rest:https://u:p@h/r";
+    assert!(unchecked(&none(&v, &["--repo", url, "--json"])));
+    let pw = ["--repo", url, "--password-file", "/pw", "--json"];
+    assert!(none(&v, &pw).is_empty());
     let (p, _, _, calls) = look(
         &v,
         &["--repo", "/r", "--through", "boot", "--commit"],

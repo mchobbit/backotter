@@ -14,7 +14,10 @@
 //!      same bytes;
 //!   3. e-mail addresses in string values (kernel build signatures such as
 //!      NetBSD's) become `builder-at-redacted`, which redact.rs has no kind
-//!      for;
+//!      for; a systemd-sysupdate match pattern
+//!      (`boot.sysupdate.transfers[].source.match_pattern[]`, and target's)
+//!      whose every '@' is a specifier (`gnomeos_@v.efi`) is no address and
+//!      stays;
 //!   4. third-party boot code (`esp_image[].b64`, `boot_code.image_b64`,
 //!      `boot_code.code_b64`, `boot_code.gap_b64`, and Ubuntu Core's
 //!      `boot_areas.mbr_code_b64` and `bios_boot.image_b64`) is replaced by a fixed
@@ -149,9 +152,49 @@ fn scrub_kernel_hosts(v: &Value, r: &bko_holt::redact::Redactor, n: &mut usize) 
     )
 }
 
+/// Whether PATH (keys, None for an array's element) is a systemd-sysupdate
+/// transfer's match pattern: `boot.sysupdate.transfers[].source.match_pattern[]`
+/// or `boot.sysupdate.transfers[].target.match_pattern[]` (sysupdate.rs's).
+fn is_match_pattern(path: &[Option<&str>]) -> bool {
+    matches!(
+        path,
+        [
+            Some("boot"),
+            Some("sysupdate"),
+            Some("transfers"),
+            None,
+            Some("source" | "target"),
+            Some("match_pattern"),
+            None
+        ]
+    )
+}
+
+/// Whether each '@' of S starts a systemd-sysupdate specifier (sysupdate.d(5):
+/// @v version, @u, @f, @a, @g, @r, @t, @m, @s, @d, @l, @h): one of those
+/// letters after it, and no letter or digit after that.  `gnomeos_@v.efi` is
+/// a match pattern, not an e-mail address.
+fn only_specifiers(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'@').all(|i| {
+        b.get(i + 1).is_some_and(|c| b"vufagrtmsdlh".contains(c))
+            && !b.get(i + 2).is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+/// V with its e-mail addresses become EMAIL_SCRUB; adds the count to N.  A
+/// sysupdate match pattern whose every '@' is a specifier is left as it is.
 fn scrub_emails(v: &Value, n: &mut usize) -> Value {
+    scrub_emails_at(v, &mut Vec::new(), n)
+}
+
+/// `scrub_emails` of V at PATH in the dump (`is_match_pattern`'s).
+fn scrub_emails_at<'a>(v: &'a Value, path: &mut Vec<Option<&'a str>>, n: &mut usize) -> Value {
     match v {
         Value::Str(s) => {
+            if is_match_pattern(path) && only_specifiers(s) {
+                return v.clone();
+            }
             let spans = email_spans(s);
             if spans.is_empty() {
                 return v.clone();
@@ -167,10 +210,24 @@ fn scrub_emails(v: &Value, n: &mut usize) -> Value {
             out += &s[last..];
             Value::Str(out)
         }
-        Value::Arr(a) => Value::Arr(a.iter().map(|x| scrub_emails(x, n)).collect()),
+        Value::Arr(a) => Value::Arr(
+            a.iter()
+                .map(|x| {
+                    path.push(None);
+                    let y = scrub_emails_at(x, path, n);
+                    path.pop();
+                    y
+                })
+                .collect(),
+        ),
         Value::Obj(kv) => Value::Obj(
             kv.iter()
-                .map(|(k, x)| (k.clone(), scrub_emails(x, n)))
+                .map(|(k, x)| {
+                    path.push(Some(k.as_str()));
+                    let y = scrub_emails_at(x, path, n);
+                    path.pop();
+                    (k.clone(), y)
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -723,6 +780,72 @@ fn e_mail_shapes() {
         assert!(email_spans(not).is_empty(), "{not}");
     }
     assert_eq!(email_spans("root@www.example.com:/usr/obj").len(), 1);
+}
+
+#[test]
+fn sysupdate_match_patterns_are_not_e_mail() {
+    // GNOME OS's transfers: their patterns look like addresses to email_spans.
+    let pats = r#"["gnomeos_@v.efi", "gnomeos_@v+@l-@d.efi", "gnomeos-x86-64_@v.usr-x86-64.raw.xz", "builds@mkrepro.example.org"]"#;
+    let v = json::parse(&format!(
+        r#"{{"boot": {{"sysupdate": {{"transfers": [
+            {{"source": {{"match_pattern": {pats}}}, "target": {{"match_pattern": {pats}}}}}]}}}},
+          "os": {{"match_pattern": {pats}}}}}"#
+    ))
+    .unwrap();
+    let mut n = 0;
+    let out = scrub_emails(&v, &mut n);
+    let at = |p: &[&str]| -> Vec<String> {
+        out.at(p)
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect()
+    };
+    let t = &out
+        .at(&["boot", "sysupdate", "transfers"])
+        .unwrap()
+        .as_array()
+        .unwrap()[0];
+    for side in ["source", "target"] {
+        let got: Vec<&str> = t
+            .at(&[side, "match_pattern"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        // The specifiers kept; an address at the same path still scrubbed.
+        assert_eq!(
+            got,
+            [
+                "gnomeos_@v.efi",
+                "gnomeos_@v+@l-@d.efi",
+                "gnomeos-x86-64_@v.usr-x86-64.raw.xz",
+                EMAIL_SCRUB
+            ],
+            "{side}"
+        );
+    }
+    // Elsewhere, the same strings are scrubbed as before.
+    assert!(
+        at(&["os", "match_pattern"])
+            .iter()
+            .all(|s| s.contains(EMAIL_SCRUB)),
+        "{:?}",
+        at(&["os", "match_pattern"])
+    );
+    assert_eq!(n, 2 + 4);
+    for (s, yes) in [
+        ("gnomeos_@v.efi", true),
+        ("@v+@l-@d", true),
+        ("x_@h", true),
+        ("user@vendor.example.org", false),
+        ("a@x.efi", false),
+        ("gnomeos_@v.efi user@example.org", false),
+    ] {
+        assert_eq!(only_specifiers(s), yes, "{s}");
+    }
 }
 
 #[test]

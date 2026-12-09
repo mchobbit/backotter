@@ -21,8 +21,14 @@ they enter the repository; nothing found may stay.  Two parts:
                169.254/16, fe80::/10, fc00::/7
       email    an e-mail address; not a systemd template unit's instance
                (getty@tty1.service, a mount table's /run/credentials/...): its
-               last label a unit type, service, socket, target and the like
-      key      a private key (BEGIN ... PRIVATE KEY) or an SSH public key
+               last label a unit type, service, socket, target and the like;
+               nor, in a JSON file, a systemd-sysupdate match pattern
+               (gnomeos_@v.efi, at boot.sysupdate.transfers[].source or
+               .target's match_pattern[]) whose every @ is a sysupdate.d(5)
+               specifier: one of v u f a g r t m s d l h, then no letter or
+               digit (holt/tests/corpus_build.rs's only_specifiers); its other
+               classes still count
+      key     a private key (BEGIN ... PRIVATE KEY) or an SSH public key
       host     the test hosts' names, chopin, cinqcent, copland, cage, czerny,
                choubox and bigfoot (cage as a word only); allowed in index.tsv
                and README.md, and anywhere with --allow-hosts (fixtures)
@@ -95,6 +101,16 @@ _IPV6 = re.compile(r"(?<![%s:])(?:[%s]{0,4}:){2,7}[%s]{0,4}(?![%s:])" % ((_HEX,)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # systemd's unit types (systemd.unit(5)): NAME@INSTANCE.TYPE is a template unit's instance, no address.
 UNIT_TYPES = ("service", "socket", "device", "mount", "automount", "swap", "target", "path", "timer", "slice", "scope")
+# A systemd-sysupdate match pattern's JSON path, and its specifiers (sysupdate.d(5): @v version, @u, @f, @a,
+# @g, @r, @t, @m, @s, @d, @l, @h), each not followed by a letter or digit: gnomeos_@v.efi is no address.
+_MATCH_PATTERN_PATH = re.compile(r"^\$\.boot\.sysupdate\.transfers\[\d+\]\.(?:source|target)\.match_pattern\[\d+\]$")
+_NOT_SPECIFIER = re.compile(r"@(?![vufagrtmsdlh](?![A-Za-z0-9]))")
+
+
+def only_specifiers(s):
+    """Whether each '@' of S starts a sysupdate specifier (corpus_build.rs's only_specifiers)."""
+    return not _NOT_SPECIFIER.search(s)
+
 # A bare build signature, user@host:/path (no dotted domain, so not _EMAIL's); host1 is a pseudonym.
 _BUILDSIG = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?!host\d+:)[A-Za-z0-9-]+:/")
 _KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) AAAA")
@@ -484,7 +500,10 @@ def scan_json(v, rel, allow_hosts, needles):
                 for kind in needle_findings_bytes(b, needles):
                     out.append(Finding(rel, path, "host string", kind + ", in the blob's bytes"))
             else:
-                add(path, pattern_findings(x, allow_hosts), "")
+                found = pattern_findings(x, allow_hosts)
+                if _MATCH_PATTERN_PATH.match(path) and only_specifiers(x):
+                    found = [(c, s) for c, s in found if c != "email"]
+                add(path, found, "")
             for kind in needle_findings(x, needles):
                 out.append(Finding(rel, path, "host string", kind))
         elif isinstance(x, (int, float)) and not isinstance(x, bool):

@@ -1703,8 +1703,13 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 feature table bko-holt can read, so `zfs_feature_unknown` wasn't checked),
 `kernel_mount_unchecked` (`dev`, `type`, `features`, `kernel`, `why`:
 `driver`, `memory` or `trial`; `kernel_cannot_mount` couldn't be checked),
-`raw_images_unchecked` (text mode only: a plan that would have the archiver
-ask for the password, so `raw_image_missing` wasn't checked),
+`raw_images_unchecked` (a plan that would have the archiver ask for the
+password, so `raw_image_missing` wasn't checked; in `--json` documents
+too since GN8, as the plain plan has it. Where the plain plan lists the
+images but `--json` doesn't (a password variable set, or one in the repo
+URL beside `--password-file`), the document's `text` still lacks the
+listing; those documents are refused by `password_needed` or
+`repo_has_password` anyway),
 `duplicate_name` (`spec`, `mount` or `name`, `devices`, `picked`,
 `picked_by`, `link`: an fstab or crypttab tag, or udev's link of one,
 that more than one filesystem, LUKS header, swap area or partition held on

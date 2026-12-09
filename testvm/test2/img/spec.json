@@ -15,6 +15,8 @@
       "harness": [
         "stick/boot-test.py",
         "stick/boot-modes.sh",
+        "stick/zoo_guard.py",
+        "stick/ro-boot-zoo.pin",
         "stick/{plat}/checks.sh",
         "stick/{plat}/manifest.sh",
         "?stick/{plat}/config-checks.sh",

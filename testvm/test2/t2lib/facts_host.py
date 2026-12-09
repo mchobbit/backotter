@@ -17,9 +17,12 @@ ARGS: --want JSON ({"sets": [...], "plumbing": ["shared:PATH"...], "host_inputs"
 from --work).  T2_FACTS_ROOT=DIR reads every system path (/proc, /sys, /etc,
 /var/lib/dpkg, /bkoscratch, /mnt/bko-ram) under DIR instead: a fake root for tests.
 
-Fields: host, machine, t, versions, preflight, sets, rounds, holt_bins, guests,
+Fields: host, machine, t, versions, preflight, sets, rounds, holt_bins, rescue_bin, guests,
 rescuers, caps, plumbing, host_inputs, synced, copies, errors, took_s, and images and
-image_round when asked.  image_round is {"held": bool, "round": NAME or None, "line": TEXT
+image_round when asked.  rescue_bin is WORK/rescue-bin, bko-rescue's set (stick/img-refresh-rescue.sh,
+docs/design/rescue-tui.md RT9): {"path", "sums": {PLAT: sha256 of PLAT/bko-rescue}, "commits":
+{PLAT: its COMMIT or None}, "sha256sums": its SHA256SUMS' sha256 or None}, sums and commits empty
+when it has none; GateTest2's bin layers check it (gate.run_bin's --rescue).  image_round is {"held": bool, "round": NAME or None, "line": TEXT
 or None}: whether an img-round.sh round holds IMAGES/.round.lock (an exclusive flock: its
 facts to the end of its fan-out, docs/design/img-speed.md C10), and the name and line the
 holder wrote; placement keeps the img cells and +img lines waiting while one does (§10).
@@ -556,6 +559,24 @@ def holt_bins(host_root, extra=(), home=""):
     return out
 
 
+RESCUE_PLATS = ("linux", "linux-arm64", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
+
+
+def rescue_bin(work):
+    """bko-rescue's set, WORK/rescue-bin: each platform's bko-rescue by sha256 and its COMMIT (the
+    module's doc); sums and commits empty when there is none."""
+    d = os.path.join(work, "rescue-bin")
+    sums, commits = {}, {}
+    for p in RESCUE_PLATS:
+        f = os.path.join(d, p, "bko-rescue")
+        if os.path.isfile(f):
+            sums[p] = sha_file(f)
+            c = first_line(os.path.join(d, p, "COMMIT"))
+            commits[p] = c if c and re.fullmatch(r"[0-9a-f]{40}", c) else None
+    s = os.path.join(d, "SHA256SUMS")
+    return {"path": d, "sums": sums, "commits": commits, "sha256sums": sha_file(s) if os.path.isfile(s) else None}
+
+
 def imgsum_cache(host_root):
     try:
         with open(os.path.join(host_root, "cache", "imgsum.json"), encoding="utf-8") as f:
@@ -866,6 +887,7 @@ def collect(want=None, work=None, host_root=None, copy_root=None, user=None, hom
     part("sets", lambda: {n: one_set(work, n) for n in (want.get("sets") or ["bko-bin"])})
     part("rounds", rounds, work)
     part("holt_bins", holt_bins, host_root, want.get("holt_bin_dirs"), home)
+    part("rescue_bin", rescue_bin, work)
     part("guests", guests, work, host_root, set(want["guests"]) if want.get("guests") is not None else None)
     part("rescuers", rescuers, host_root)
     part("caps", caps, work)

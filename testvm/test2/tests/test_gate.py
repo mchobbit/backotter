@@ -320,7 +320,8 @@ class LayerInputs(unittest.TestCase):
     def test_bin_static(self):
         r = self.res("gate:bin:static")
         self.assertEqual(sorted(n for n in r.inputs["bin"] if not n.endswith("#digest")),
-                         ["linux/restic-bko", "linux/rustic-bko"])
+                         ["linux-arm64/bko-rescue", "linux/bko-rescue", "linux/restic-bko", "linux/rustic-bko"])
+        self.assertEqual(r.inputs["bin"]["linux/bko-rescue"], "absent")   # (no rescue-bin: RT9, optional until RT13)
 
     def test_stock_paths_follow_audit_lib(self):
         """Each fork layer's stock baseline is audit-lib.sh's STOCK version (a new STOCK needs its

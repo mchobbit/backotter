@@ -957,5 +957,232 @@ class FanoutRescue(unittest.TestCase):
             self.assertEqual(held, plats if d == "choubox" else [], (d, rest))
 
 
+
+# --- GateTest2's bin layers on rescue-bin (RT9's "GateTest2 doesn't pass --rescue yet") ------------
+
+import test_gate as TG  # noqa: E402
+from t2lib import facts_host, gate, gate_judge  # noqa: E402
+
+RSUMS = {"linux": "1" * 64, "linux-arm64": "2" * 64, "freebsd": "3" * 64}
+RCOMMITS = {"linux": R40, "linux-arm64": R40, "freebsd": H40}
+
+
+def rfacts(host="chopin", sums=RSUMS, commits=RCOMMITS):
+    f = TG.facts(host)
+    f["rescue_bin"] = {"path": "/home/m/backotter-work/rescue-bin", "sums": dict(sums), "commits": dict(commits),
+                       "sha256sums": "9" * 64}
+    return f
+
+
+class GateFacts(unittest.TestCase):
+    """facts_host.py's rescue_bin part: WORK/rescue-bin's binaries by sha256 and their COMMITs."""
+
+    def test_rescue_bin(self):
+        t = tempfile.mkdtemp(prefix="t2-rt9-facts-")
+        self.addCleanup(shutil.rmtree, t, True)
+        self.assertEqual(facts_host.rescue_bin(t), {"path": os.path.join(t, "rescue-bin"), "sums": {}, "commits": {},
+                                                    "sha256sums": None})
+        wr(os.path.join(t, "rescue-bin", "netbsd", "bko-rescue"), "nb\n", 0o755)
+        wr(os.path.join(t, "rescue-bin", "netbsd", "COMMIT"), R40 + "\n")
+        wr(os.path.join(t, "rescue-bin", "linux-arm64", "bko-rescue"), "arm\n", 0o755)   # (no COMMIT: a cut-short refresh)
+        wr(os.path.join(t, "rescue-bin", "SHA256SUMS"), "x\n")
+        f = facts_host.rescue_bin(t)
+        self.assertEqual(f["sums"], {"netbsd": sha("nb\n"), "linux-arm64": sha("arm\n")})
+        self.assertEqual(f["commits"], {"netbsd": R40, "linux-arm64": None})
+        self.assertEqual(f["sha256sums"], sha("x\n"))
+
+    def test_the_probe_has_the_part(self):
+        t = tempfile.mkdtemp(prefix="t2-rt9-facts-")
+        self.addCleanup(shutil.rmtree, t, True)
+        wr(os.path.join(t, "w", "rescue-bin", "freebsd", "bko-rescue"), "fb\n", 0o755)
+        f = facts_host.collect(work=os.path.join(t, "w"), host_root=os.path.join(t, "hr"), home=t)
+        self.assertNotIn("rescue_bin", " ".join(f["errors"]))
+        self.assertEqual(f["rescue_bin"]["sums"], {"freebsd": sha("fb\n")})
+
+
+class GateEnv(unittest.TestCase):
+    """test_gate's module environment (T2_MAC_ROOT and the rest), for a class here."""
+
+    @classmethod
+    def setUpClass(cls):
+        TG.setUpModule()
+
+    @classmethod
+    def tearDownClass(cls):
+        TG.tearDownModule()
+
+
+class GateKeys(GateEnv):
+    """The bin layers key each PLAT/bko-rescue by the host's rescue-bin: its sha256, absent when the
+    set hasn't it (optional until RT13), missing when the facts part failed."""
+    res = TG.LayerInputs.res
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        TG.LayerInputs.setUpClass.__func__(cls)
+
+    def test_version_abi_and_static_take_the_rescue_bin(self):
+        v = self.res("gate:bin:version", rfacts()).inputs["bin"]
+        self.assertEqual(v["linux/bko-rescue"], "sha256:" + "1" * 64)
+        self.assertEqual(v["linux-arm64/bko-rescue"], "sha256:" + "2" * 64)
+        for q in ("netbsd", "openbsd", "dragonfly", "illumos", "haiku"):
+            self.assertEqual(v[f"{q}/bko-rescue"], "absent")
+        self.assertEqual(self.res("gate:bin:abi", rfacts()).inputs["bin"]["freebsd/bko-rescue"], "sha256:" + "3" * 64)
+        st = self.res("gate:bin:static", rfacts()).inputs["bin"]
+        self.assertEqual((st["linux/bko-rescue"], st["linux-arm64/bko-rescue"]), ("sha256:" + "1" * 64, "sha256:" + "2" * 64))
+
+    def test_a_refreshed_rescue_bin_makes_them_due(self):
+        for cell in ("gate:bin:abi", "gate:bin:static", "gate:bin:version"):
+            none = self.res(cell, TG.facts())
+            some = self.res(cell, rfacts())
+            moved = self.res(cell, rfacts(sums={**RSUMS, "freebsd": "4" * 64, "linux": "5" * 64}))
+            self.assertNotEqual(none.key, some.key, cell)
+            self.assertNotEqual(some.key, moved.key, cell)
+            self.assertEqual(some.key, self.res(cell, rfacts()).key, cell)
+            self.assertEqual(none.unknown, [], cell)
+
+    def test_a_failed_part_is_missing(self):
+        f = TG.facts()
+        f["rescue_bin"] = None
+        f["errors"] = ["rescue_bin: OSError: x"]
+        r = self.res("gate:bin:version", f)
+        self.assertEqual(r.inputs["bin"]["linux/bko-rescue"], "missing")
+        self.assertIn("bin/linux/bko-rescue", r.unknown)
+
+
+class GateRun(GateEnv):
+    """gate.run_bin passes --rescue (the host's rescue-bin, when it is a directory there) to every
+    bin layer, and to version each platform's expected version, rescue/Cargo.toml at its COMMIT."""
+
+    def io(self, out, versions=None):
+        versions = versions if versions is not None else {R40: "0.1.0", H40: "0.1.0"}
+
+        class IO(TG.FakeIO):
+            inputs = []
+
+            def sh(self, host, cmd, timeout=60, input=None):
+                if input is not None:
+                    self.inputs.append(input.decode())
+                return super().sh(host, cmd, timeout, input)
+
+            def fetch(self, host, d, names):
+                return {"bincheck.out": out, ".exit": "0\n"}
+
+            def local(self, argv, cwd=None, env=None, timeout=None):
+                if argv[:2] == ["git", "-C"] and argv[3] == "show":
+                    rev, path = argv[4].split(":", 1)
+                    if path == "rescue/Cargo.toml":
+                        return (0, '[package]\nname = "bko-rescue"\nversion = "%s"\n' % versions[rev]) \
+                            if rev in versions else (128, "fatal: bad object")
+                    if path.endswith("global.go"):
+                        return 0, 'const Version = "0.19.1+backotter.5"\n'
+                    if path == "Cargo.toml":
+                        return 0, '[package]\nversion = "%s"\n' % ("0.11.4+backotter.7" if rev.startswith("6ccec58")
+                                                                   else "0.11.4+backotter.6")
+                    return 0, '[package]\nversion = "%s"\n' % ("0.13.0+backotter.6" if rev.startswith("96596bb")
+                                                               else "0.13.0+backotter.5")
+                return 1, ""
+        return IO()
+
+    def ctx(self, f):
+        ctx = TG.Ctx()
+        ctx.facts["chopin"] = f
+        sf = f["sets"]["bko-bin"]
+        sf["commits"] = TG.bko_bin_commits()
+        sf["sums"]["haiku/rustic-bko"] = "12181a04a6f5143c5265c9ec38ca7af9f6d3ab560882326cf278aebb21386e65"
+        return ctx
+
+    def lines(self, **verdicts):
+        base = TG.fx("bincheck", "version-bko-bin.out")
+        extra = ""
+        for q in ("linux", "linux-arm64", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku"):
+            v = verdicts.get(q.replace("-", "_"), "PASS" if q in RSUMS else "SKIP")
+            n = f"rescue/{q}/bko-rescue"
+            extra += {"PASS": f"PASS version {n} [0.1.0]: holds bko-rescue 0.1.0\n",
+                      "SKIP": f"SKIP version {n}: not built (no such file)\n",
+                      "UNEXP": f"SKIP version {n} [0.1.0]: holds bko-rescue 0.1.0; no expected version\n",
+                      "FAIL": f"FAIL version {n} [0.0.9]: holds bko-rescue 0.0.9, not 0.1.0\n"}[v]
+        return base + extra
+
+    def run_version(self, f, out, versions=None):
+        io = self.io(out, versions)
+        env, _ = TG.env_with(io, ["gate:bin:version"], self.ctx(f))
+        return gate.run_bin(env, "version", "chopin", 1), io
+
+    def test_version_passes_rescue_and_each_platforms_expected_version(self):
+        o, io = self.run_version(rfacts(), self.lines())
+        self.assertEqual(o.verdict, "PASS", o.fails)
+        cmd = [c for c in io.calls if c[0] == "sh" and "bincheck.sh version" in c[2]][0][2]
+        self.assertIn("r=/home/m/backotter-work/rescue-bin; [ -d \"$r\" ] || r=;", cmd)
+        self.assertIn('${r:+--rescue "$r"}', cmd)
+        tsv = [c for c in io.calls if c[0] == "sh" and c[2].startswith("cat >") and "expect.tsv" in c[2]]
+        self.assertTrue(tsv)
+        self.assertEqual(o.meta["bin"]["rescue"]["commits"], RCOMMITS)
+
+    def test_expect_tsv_has_the_rescue_lines(self):
+        _, io = self.run_version(rfacts(), self.lines())
+        text = "".join(io.inputs)
+        self.assertIn("linux/restic-bko\t0.19.1+backotter.5\t\n", text)
+        for q in RSUMS:
+            self.assertIn(f"rescue/{q}/bko-rescue\t0.1.0\t\n", text)
+        self.assertNotIn("rescue/netbsd/", text)
+
+    def test_no_rescue_bin_is_skips_and_a_pass(self):
+        o, _ = self.run_version(TG.facts(), self.lines(linux="SKIP", linux_arm64="SKIP", freebsd="SKIP"))
+        self.assertEqual(o.verdict, "PASS", o.fails)
+        self.assertEqual(o.needs["rescue/linux/bko-rescue"], "SKIP")
+
+    def test_a_bko_rescue_at_the_wrong_version_fails(self):
+        o, _ = self.run_version(rfacts(), self.lines(freebsd="FAIL"))
+        self.assertEqual(o.verdict, "FAIL")
+        self.assertEqual(o.needs["rescue/freebsd/bko-rescue"], "FAIL")
+
+    def test_a_bko_rescue_whose_commit_isnt_known_is_unchecked_and_fails(self):
+        o, _ = self.run_version(rfacts(), self.lines(freebsd="UNEXP"), versions={R40: "0.1.0"})
+        self.assertEqual(o.verdict, "FAIL")
+        self.assertIn("rescue/freebsd/bko-rescue: no expected version: its COMMIT aaaaaaaaaaaa isn't in the run's checkout",
+                      o.fails)
+        o, _ = self.run_version(rfacts(commits={**RCOMMITS, "freebsd": None}), self.lines(freebsd="UNEXP"))
+        self.assertIn("rescue/freebsd/bko-rescue: no expected version: rescue-bin/freebsd has no COMMIT", o.fails)
+
+    def test_a_present_bko_rescue_without_a_line_fails(self):
+        o, _ = self.run_version(rfacts(), self.lines(linux="SKIP"))   # (bincheck.sh saw none where the facts saw one)
+        self.assertEqual(o.needs["rescue/linux/bko-rescue"], "FAIL")
+        self.assertIn("rescue/linux/bko-rescue: bincheck.sh gave it no checked result line", o.fails)
+
+    def test_abi_and_static_pass_rescue_too(self):
+        for check in ("abi", "static"):
+            out = f"PASS {check} rescue/freebsd/bko-rescue: ok\nSKIP {check} rescue/linux/bko-rescue: not built (no such file)\n"
+            io = self.io(out)
+            env, _ = TG.env_with(io, [f"gate:bin:{check}"], self.ctx(rfacts()))
+            o = gate.run_bin(env, check, "chopin", 1)
+            self.assertEqual(o.verdict, "PASS", (check, o.fails))
+            cmd = [c for c in io.calls if c[0] == "sh" and f"bincheck.sh {check}" in c[2]][0][2]
+            self.assertIn('${r:+--rescue "$r"}', cmd)
+
+    def test_a_host_without_the_part_uses_the_default_set(self):
+        io = self.io("SKIP abi rescue/freebsd/bko-rescue: not built (no such file)\n")
+        env, _ = TG.env_with(io, ["gate:bin:abi"], self.ctx(TG.facts()))
+        gate.run_bin(env, "abi", "chopin", 1)
+        cmd = [c for c in io.calls if c[0] == "sh" and "bincheck.sh abi" in c[2]][0][2]
+        self.assertIn('r="$HOME"/backotter-work/rescue-bin;', cmd)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("readelf"), "needs GNU readelf")
+class BinCheckExpect(unittest.TestCase):
+    """bincheck.sh version --expect: a rescue/PLAT/bko-rescue line comes before --rescue-version."""
+    setUp, bincheck = BinCheck.setUp, BinCheck.bincheck
+
+    def test_version(self):
+        e = os.path.join(self.t, "expect.tsv")
+        wr(e, "rescue/freebsd/bko-rescue\t0.1.0\t\nrescue/netbsd/bko-rescue\t0.2.0\t\n")
+        r = self.bincheck("version", "--rescue", self.rb, "--rescue-version", "0.9.9", "--expect", e)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("PASS version rescue/freebsd/bko-rescue [0.1.0]", r.stdout)
+        self.assertIn("FAIL version rescue/netbsd/bko-rescue [0.1.0]: holds bko-rescue 0.1.0, not 0.2.0", r.stdout)
+        self.assertIn("SKIP version rescue/linux/bko-rescue: not built (no such file)", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

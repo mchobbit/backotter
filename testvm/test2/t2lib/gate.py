@@ -51,7 +51,8 @@ the forks, which run at once, spread over hosts (fast_place), and a layer with
 run of the commit, on that host; elsewhere it is SKIP).
     gate:bin:abi|static|version
                        bincheck.sh on one host, on the set under test (and on bko-holt's
-                       HOST_ROOT/holt-bin/CODE); version's agreement across OSes, with
+                       HOST_ROOT/holt-bin/CODE, and that host's rescue-bin, --rescue:
+                       docs/design/rescue-tui.md RT9); version's agreement across OSes, with
                        baseline.json's classed exceptions
     gate:loop:linux@HOST, gate:loop:sparse@HOST
                        loop.sh: run-all.sh's linux or sparse steps from the copy, under
@@ -695,6 +696,22 @@ def expected_versions(env, commits):
     return out
 
 
+def rescue_versions(env, commits):
+    """{rescue/PLAT/bko-rescue: (version, "")}: what each of the host's rescue-bin binaries must say,
+    rescue/Cargo.toml's [package] version at its COMMIT (facts.rescue_bin.commits) in the run's
+    checkout; a platform whose COMMIT git can't show has none (version_unchecked fails it)."""
+    out, cache = {}, {}
+    for plat, c in sorted((commits or {}).items()):
+        if not c:
+            continue
+        if c not in cache:
+            rc, text = env.io.local(["git", "-C", env.checkout, "show", f"{c}:rescue/Cargo.toml"])
+            cache[c] = cargo_version(text) if rc == 0 else None
+        if cache[c]:
+            out[f"rescue/{plat}/bko-rescue"] = (cache[c], "")
+    return out
+
+
 def run_bin(env, check, host, attempt):
     from . import keys
     name = f"bin:{check}"
@@ -704,6 +721,10 @@ def run_bin(env, check, host, attempt):
     holt = f"{env.host_root.rstrip('/')}/holt-bin/{code}"
     sf = (((env.facts.get(host) or {}).get("sets") or {}).get(env.set_name)) or {}
     commits = sf.get("commits") or {}
+    # (bko-rescue's set on this host, RT9: optional until RT13, so a missing one is a SKIP.)
+    rbf = (env.facts.get(host) or {}).get("rescue_bin") or {}
+    rescue = rbf.get("path") or "~/backotter-work/rescue-bin"
+    rexp = {}
     rc, _, err = env.io.sh(host, f"mkdir -p {_q(out)}")
     if rc != 0:
         return harness(f"can't make {out} on {host}: {err.strip()[-120:]}")
@@ -712,7 +733,8 @@ def run_bin(env, check, host, attempt):
         exp = expected_versions(env, commits)
         if not exp:
             return harness(f"no expected versions: the facts have no commits of {env.set_name} on {host}")
-        lines = "".join(f"{n}\t{v}\t{c}\n" for n, (v, c) in sorted(exp.items()))
+        rexp = rescue_versions(env, rbf.get("commits"))
+        lines = "".join(f"{n}\t{v}\t{c}\n" for n, (v, c) in sorted({**exp, **rexp}.items()))
         rc, _, err = env.io.sh(host, f"cat > {_q(out + '/expect.tsv')}", input=lines.encode())
         if rc != 0:
             return harness(f"can't write {out}/expect.tsv on {host}: {err.strip()[-120:]}")
@@ -725,9 +747,12 @@ def run_bin(env, check, host, attempt):
         if hv:
             extra_args += f" --holt-version {shlex.quote(hv)}"
     holt_arg = ' ${h:+--holt "$h"}' if check in ("abi", "version") else ""
-    # holt-bin/CODE isn't there until bko-holt is built: bincheck.sh then has no holt binaries.
+    # holt-bin/CODE isn't there until bko-holt is built: bincheck.sh then has no holt binaries;
+    # nor is rescue-bin until a refresh or a promotion brings it: then no bko-rescue lines.
     cmd = (f"cd {_q(env.copy_path(host))} && h={_q(holt)}; [ -d \"$h\" ] || h=; "
-           f"bash testvm/test2/gate/bincheck.sh {check} --set {_q(env.set_dir)}{holt_arg}{extra_args}"
+           f"r={_q(rescue)}; [ -d \"$r\" ] || r=; "
+           f"bash testvm/test2/gate/bincheck.sh {check} --set {_q(env.set_dir)}{holt_arg}"
+           f' ${{r:+--rescue "$r"}}{extra_args}'
            f" > {_q(out + '/bincheck.out')} 2>&1; echo $? > {_q(out + '/.exit')}")
     t0 = time.time()
     env.io.sh(host, cmd, timeout=int(e.get("timeout_s", 600)))
@@ -740,9 +765,11 @@ def run_bin(env, check, host, attempt):
         o = bin_outcome(check, f.get("bincheck.out", ""), brc, env.baseline, sf.get("sums") or {}, commits)
         if check == "version":
             # An unchecked set binary (no line, or no expectation) fails, never a SKIP.
-            version_unchecked(o, commits, exp)
+            version_unchecked(o, commits, exp, rescue=rbf.get("commits") or {}, rescue_exp=rexp)
     o.logs, o.wall_s = f"{host}:{out}", wall
     o.meta["bin"] = {"set": env.set_name, "commits": commits, "build_info": sf.get("build_info"), "holt_code": code}
+    if rbf.get("sums"):
+        o.meta["bin"]["rescue"] = {"sums": rbf.get("sums"), "commits": rbf.get("commits")}
     return o
 
 

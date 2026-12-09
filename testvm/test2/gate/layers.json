@@ -243,14 +243,15 @@
     "gate",
     "stic"
    ],
-   "runs": "gate/bincheck.sh abi: readelf's NEEDED libraries and version needs of freebsd/*-bko and FreeBSD's bko-holt against freebsd-14.5.abi",
+   "runs": "gate/bincheck.sh abi: readelf's NEEDED libraries and version needs of freebsd/*-bko, FreeBSD's bko-holt and bko-rescue against freebsd-14.5.abi",
    "needs": [
     "one per binary"
    ],
    "timeout_s": 600,
    "bins": [
     "freebsd/*-bko",
-    "freebsd/bko-holt"
+    "freebsd/bko-holt",
+    "freebsd/bko-rescue"
    ],
    "harness": [
     "testvm/test2/gate/bincheck.sh"
@@ -269,14 +270,16 @@
     "gate",
     "stic"
    ],
-   "runs": "gate/bincheck.sh static: Linux restic-bko and rustic-bko static, no glibc, no NSS; Go's CGO_ENABLED=0",
+   "runs": "gate/bincheck.sh static: Linux restic-bko and rustic-bko static, no glibc, no NSS; Go's CGO_ENABLED=0; bko-rescue's linux and linux-arm64 static (rescue-bin, RT9)",
    "needs": [
     "one per binary"
    ],
    "timeout_s": 600,
    "bins": [
     "linux/restic-bko",
-    "linux/rustic-bko"
+    "linux/rustic-bko",
+    "linux/bko-rescue",
+    "linux-arm64/bko-rescue"
    ],
    "harness": [
     "testvm/test2/gate/bincheck.sh"
@@ -295,7 +298,7 @@
     "gate",
     "stic"
    ],
-   "runs": "gate/bincheck.sh version: each OS's binary prints or holds its fork commit's version, and bko-holt holt/Cargo.toml's; agree across OSes",
+   "runs": "gate/bincheck.sh version: each OS's binary prints or holds its fork commit's version, and bko-holt holt/Cargo.toml's; agree across OSes; every bko-rescue its rescue-bin COMMIT's rescue/Cargo.toml (RT9)",
    "needs": [
     "one per binary",
     "agree"
@@ -315,7 +318,15 @@
     "openbsd/bko-holt",
     "dragonfly/bko-holt",
     "illumos/bko-holt",
-    "haiku/bko-holt"
+    "haiku/bko-holt",
+    "linux/bko-rescue",
+    "linux-arm64/bko-rescue",
+    "freebsd/bko-rescue",
+    "netbsd/bko-rescue",
+    "openbsd/bko-rescue",
+    "dragonfly/bko-rescue",
+    "illumos/bko-rescue",
+    "haiku/bko-rescue"
    ],
    "harness": [
     "testvm/test2/gate/bincheck.sh",

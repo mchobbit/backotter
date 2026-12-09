@@ -56,7 +56,9 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
 {kind}) are the entry's guest, platform ("plat") and kind.  Every field is optional:
 
     bins         binaries: "OS/NAME" ("linux/restic-bko"), "OS" (that OS's *-bko
-                 binaries in the set), globs ("freebsd/*-bko"), "PLAT/bko-holt".
+                 binaries in the set), globs ("freebsd/*-bko"), "PLAT/bko-holt",
+                 "PLAT/bko-rescue" (the host's rescue-bin's, facts.rescue_bin: its sha256,
+                 or absent; missing when that facts part failed).
                  Each archiver binary NAME also keys "NAME#digest": ver: of the
                  digest line of its .digest file (R2), or absent.  Holt keys
                  PLAT/bko-holt as code:CODE (R14); other families as the sha256 of
@@ -1045,6 +1047,9 @@ def _bin_inputs(r, c, entry, facts, src, opts, plat, guest, kind):
             p = item[:-len("/bko-holt")] if "/" in item else "linux"
             _holt_bin(r, c, p, facts, src, opts)
             continue
+        if item.endswith("/bko-rescue"):
+            _rescue_bin(r, item[:-len("/bko-rescue")], facts)
+            continue
         if c.family == "holt" and item.endswith("rustic-bko"):
             sname, pending = opts.get("rustic_set") or "bko-bin", None   # a built set: never pending
         else:
@@ -1096,6 +1101,18 @@ def _holt_bin(r, c, plat, facts, src, opts):
         return
     hb = ((facts or {}).get("holt_bins") or {}).get(code)
     v = ((hb or {}).get("sums") or {}).get(plat)
+    r.put("bin", name, sha(v) if v else "absent")
+
+
+def _rescue_bin(r, plat, facts):
+    """PLAT/bko-rescue: the host's rescue-bin's (facts.rescue_bin, docs/design/rescue-tui.md RT9) by
+    sha256, absent when the set hasn't it (optional until RT13; facts from before the part, as
+    _holt_bin reads them), missing when the part failed."""
+    name = f"{plat}/bko-rescue"
+    if _part_failed(facts, "rescue_bin"):
+        r.put("bin", name, "missing")
+        return
+    v = (((facts or {}).get("rescue_bin") or {}).get("sums") or {}).get(plat)
     r.put("bin", name, sha(v) if v else "absent")
 
 

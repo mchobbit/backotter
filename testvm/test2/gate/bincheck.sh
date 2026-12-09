@@ -47,7 +47,9 @@
 #            CORE_VERSION: bko_core's, which rustic-bko holds too).
 #            bko-holt: "bko-holt V" (--holt-version V; GateTest2 passes
 #            holt/Cargo.toml's [package] version).  bko-rescue: "bko-rescue
-#            V" (--rescue-version V: rescue/Cargo.toml's), the same way
+#            V" (--rescue-version V: rescue/Cargo.toml's, or FILE's line for
+#            rescue/PLAT/bko-rescue, which comes first: GateTest2 passes each
+#            platform's from its rescue-bin COMMIT), the same way
 #            (run on Linux for rescue/linux/, else what it holds).  A binary with no
 #            expectation is a SKIP that still prints what it holds; with
 #            --expect, a set's binary missing from FILE is a FAIL (it can't
@@ -353,7 +355,11 @@ version_one() {  # NAME PATH
     local n=$1 p=$2 want core found how out b
     if [[ $n == holt/* || $n == rescue/* || ${p##*/} == bko-holt || ${p##*/} == bko-rescue ]]; then
         b=bko-holt want=$holt_version
-        [[ $n == rescue/* || ${p##*/} == bko-rescue ]] && b=bko-rescue want=$rescue_version
+        if [[ $n == rescue/* || ${p##*/} == bko-rescue ]]; then
+            b=bko-rescue want=$rescue_version
+            read -r core _ <<<"$(expect_of "$n")"   # (--expect's line for it, when there is one)
+            [[ -z $core ]] || want=$core
+        fi
         if runs_here "$n" "$p"; then
             out=$("$p" --version 2>&1 | head -n 1); how="prints"
             found=$(sed -n "s/^$b \([0-9][0-9.]*\).*/\1/p" <<<"$out")

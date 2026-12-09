@@ -1,6 +1,7 @@
 # Spec: OtterGrind2, a find-and-fix loop that grinds for obscure bugs
 
-Status: **rev 5, approved rev 4 + build corrections** (rev 5: fixers
+Status: **rev 6, approved by the user 2026-12-09** (fixer token cost:
+§5.6, decision 18) over **rev 5, approved rev 4 + build corrections** (rev 5: fixers
 pinned to Opus High, user 2026-12-08). Rev 4 was
 APPROVED by the user 2026-12-08: after three adversarial
 reviews and the user's decisions of 2026-12-08 (no fork work; the fault
@@ -117,7 +118,8 @@ controller (the Mac on main, or Bigfoot on og2/<YYYYMMDD>; decision 8)
           og2-host JOB.json (wall <= 60 min) -> /mnt/bko-ram/og2-RUN-JOB/,
             /bkoscratch/og2/runs/RUN/JOB/, guests on ports 3600-3619
     |-- og2 collect / dedup (controller); minimize, replay: host jobs
-    |-- Classify -> Triage (High fixer per SIG; fork: a fork item) -> Review
+    |-- og2 bundle (§5.6) -> Classify -> Triage (High fixer per bundle;
+    |     fork: a fork item) -> sweep replay -> Review (batched, §5.6)
     '-- Freeze (BkoTest2All + og2 replay --all) -> Report
 ```
 
@@ -570,6 +572,95 @@ its own (replay.sh and the files it needs; README.md says how).
 Report results to the user, not by editing DEST.
 ```
 
+### 5.6 Fixer bundles and token cost (rev 6)
+
+Fixers, refixers and adversarial reviewers stay Opus at High effort (§8.2,
+CLAUDE.md). The cost lies in how many of them start, how much each one
+reads before it can act, and how often the same parser is opened again. So
+og2's scripts, not agents, form the groups, do the work that needs no
+judgment before and after each fixer, and give every fixer one small file.
+A fuzzer reports one weak parser as many SIGs: the same missing bound,
+reached from different callers, has different frames 2-3. Per-SIG fixers
+would open that parser once per SIG and get a review for each.
+
+**Cause key.** Beside its SIG, every finding gets a cause key `CK`,
+computed in og2lib/sig.py only (not in sig.rs) with vectors in
+sig-golden.tsv:
+
+| Kind | CK |
+|---|---|
+| crash, UB/race | the class and the top own frame `FILE::FN` (F1) |
+| oracle | the oracle id and the module it names |
+| fault (ours) | program, operation, outcome class |
+| layout | the failing check id |
+| weak-test | file and function |
+| guest/tree, any fork SIG | none: these become fork items and get no fixer |
+
+SIGs with the same CK count as one cause unless a fixer shows otherwise.
+
+**Bundles.** `og2 bundle CYCLE` runs after `og2 dedup` and before
+Classify. It takes the cycle's SIGs that need a fixer: new, open and seen
+again, regressed, and flaky. It leaves out known and fork SIGs. It also
+leaves out a SIG still `unminimized` whose minimizer is queued for the next
+window, as long as the cutoff is more than one cycle away. It groups the
+rest by the FILE of their CK:
+- One bundle per file, with at most 8 SIGs. A CK is never split; the
+  overflow becomes a second bundle for the same file, which starts after
+  the first one commits.
+- Two live bundles never name the same file.
+- For every SIG it runs `og2 regress` first (§5.4), so the fixer starts
+  with failing tests already written.
+- It writes `findings/bundles/cN-B/HANDOFF.md`, at most 6 KB. For each
+  SIG: the summary, the top 3 own frames, the minimized input's path and
+  `xxd | head -16`, the regress test's name, the last 20 lines of its
+  failing output, and the replay command. Also the file's last 5 og2 fixes
+  (`git log --oneline -5 -- FILE`).
+
+Classify (light) reads the bundle list instead of going SIG by SIG. It may
+merge bundles (two files with one cause) or move a SIG out of a bundle as
+flake, harness, upstream, infra, output-change, known or user-fork. It
+never splits a bundle and never writes a fork item itself.
+
+**Fixer.** One Opus High fixer per bundle. Its prompt gives the RULES, the
+HANDOFF.md path and three tasks:
+1. Make every listed test pass with the smallest fix.
+2. Look in the same file for the same pattern (the same unchecked read,
+   the same arithmetic, the same missing bound), and fix and test each
+   instance.
+3. Change nothing outside that file and its tests, and nothing that
+   changes restore output (§9: that is an output-change user item).
+
+It reads the HANDOFF, the file and the file's tests. It does not read job
+logs or the findings store; the HANDOFF holds what it needs.
+
+**Sweep replay.** After each bundle commits, `og2 replay --open --file
+FILE` replays every other open SIG whose CK file is FILE or whose stack
+passes through FILE. This is scripted and takes minutes in the controller's
+holt-warm. A SIG that now passes is marked `fixed` (`fixed_by: sweep`,
+with the commit) without a fixer. The workflow runs it before starting a
+later bundle, so no bundle opens on SIGs an earlier fix already closed.
+
+**Review.** Each cycle, one Opus High reviewer takes all of that cycle's
+small bundles. A bundle is small when its commits:
+- touch one parser file and its tests;
+- only add checks, return errors or clamp values;
+- come to 60 diff lines or fewer.
+
+Each reviewer takes at most 4 small bundles or 240 diff lines in all, and
+reads only the diffs, the HANDOFFs and the tests. Any other bundle gets a
+reviewer of its own, as in OtterGrind1: more than one file, `load`,
+restore output, or `unsafe`. Each bundle gets one refix at most; an S1 or
+S2 found again after the refix becomes a user item.
+
+**Scripted, no agent:** `og2 fork-item` (Classify's `user-fork` row is
+enough), `og2 regress`, the sweep replay and `og2 check-weak`. Light models
+only where judgment is needed: Classify and the lines review.
+
+**Runaway guard** (decision 18, user 2026-12-09): after `max_bundles` bundles in one cycle
+(default 12), the rest wait for the next cycle. They are ordered regressed
+first, then by class (asan, oom, panic, timeout), then by count. NOTES.md
+lists them. In the last cycle before the cutoff, all of them start.
+
 ## 6. Integration with Test2
 
 A new t2 family would touch ~12 t2lib modules (a survey), each re-keying
@@ -712,8 +803,8 @@ matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
 |---|---|
 | `testvm/ottergrind/ottergrind2.js` | a copy of ottergrind1.js's skeleton with the phases below and OG2's args; shared helpers stay duplicated (no edit to ottergrind1.js while OG1 may run). `FORK_FIXES = false` hard-wired, with no arg; the `ON_MAIN` grants of `vm-store publish` and new guests dropped. It keeps OtterGrind1's `M_FIX`: fixers, re-fixers and adversarial reviewers run as Opus at High effort (`model_fix` `opus`, `effort_fix` `high`), never max, xhigh or ultra; light models only for Start, Classify, waiters and lines review. Its RULES say, on either branch: "No fork commits on either controller. A t2 row or og2 finding whose cause is in restic-bko or rustic-bko is Classify kind `user-fork` → `og2 fork-item`. No new guests, no vm-store publish." (§15 tests it) |
 | `testvm/ottergrind/preflight` | `--og2` (Phase 2) runs OG2-3's `testvm/og2/preflight-og2` (also `og2 preflight`): og2's controller dirs, `host-check` results not older than 7 days, no `OG2-PLANT` or `OG2-OVERLAY` in holt/ or rescue/ (nor og2-wt), the plants' and overlay's markers, no stray `*.wrap`. The preflight edit is held as `testvm/og2/phase2/preflight-og2.diff`, applied with Phase 2; OG2-12 only calls it |
-| `testvm/og2/og2` | `dispatch`, `status`, `stop`, `collect`, `dedup`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
-| CLS, FIX schemas | CLS adds kinds `weak-test`, `output-change`, `known`, `regressed`, `unminimized`, `user-fork` (any restic-bko or rustic-bko finding, og2's or a t2 row's), and `sig`, `source`; FIX adds `regress_test` (the failing test written first) and `sig` |
+| `testvm/og2/og2` | `dispatch`, `status`, `stop`, `collect`, `dedup`, `bundle`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
+| CLS, FIX schemas | CLS adds kinds `weak-test`, `output-change`, `known`, `regressed`, `unminimized`, `user-fork` (any restic-bko or rustic-bko finding, og2's or a t2 row's), and `sig`, `source`, `bundle`, `merged_from`; FIX adds `regress_test` (the failing test written first), `bundle`, `sigs` and `swept` (instances fixed by step 2 of §5.6) |
 
 ### 8.3 Phases
 
@@ -722,10 +813,10 @@ matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
 | 1 Guard | `farm-claim take`; refused: stop, nothing started |
 | 2 Prove | first cycle of a launch: `og2 prove --canary`, two plants (§10) rotated per launch; a miss stops the run before any grind |
 | 3 Cycles, `c` from `start`: Start (light) | OtterGrind1's Start (claim, locks, beacons, on Bigfoot the merge of `origin/main` into `og2/<YYYYMMDD>`, `loop-wt`, sync and reproject, the due t2 words detached), then `og2 dispatch c --wall W --hosts GRIND_HOSTS --after-net 20m`, detached, pid in `cN.pids` with family `og2`. The window opens with `replay` and `minimize` jobs; console jobs first among the VM jobs (§11) |
-| Wait, Collect | scripted waiters on `cN.pids`; `og2 collect && og2 dedup` writes `out/cN-findings.tsv` |
-| Classify (light) | t2's non-PASS rows as OtterGrind1, but a FAIL in a fork:\* or fork-root:\* gate layer (§2.30), or a stic or other cell, whose cause is in restic-bko or rustic-bko (not the harness) is `user-fork`, never a fixer's; og2 findings as bug, weak-test, flake, harness, upstream, infra, output-change, user-fork, unminimized or known |
-| Triage (background) | an Opus High fixer per SIG group (`model_fix`, `effort_fix`): `og2 regress SIG` first, root cause, smallest fix, local checks only (`holt-warm test CLAIM-og2-SIG8`, a tag per fixer, CLAUDE.md:134; `og2 replay SIG`); commit; no farm rerun. weak-test: the test only, then `og2 check-weak`. output-change: a user item (§9). user-fork: `og2 fork-item SIG` (light), no code change, no fork touched (§12) |
-| Review | Opus High, read-only, when a commit touches non-test holt/src or restore output (CLAUDE.md:92-93); S1/S2 go to a refixer. A new `mutants-skip.tsv` line: a light lines-review |
+| Wait, Collect | scripted waiters on `cN.pids`; `og2 collect && og2 dedup` writes `out/cN-findings.tsv`; `og2 bundle c` writes the cycle's bundles and their HANDOFF.md, with the regress tests already written (§5.6) |
+| Classify (light) | t2's non-PASS rows as OtterGrind1, but a FAIL in a fork:\* or fork-root:\* gate layer (§2.30), or a stic or other cell, whose cause is in restic-bko or rustic-bko (not the harness) is `user-fork`, never a fixer's; og2 findings by bundle (§5.6): it may merge bundles or move a SIG out as flake, harness, upstream, infra, output-change, known or user-fork; it never splits a bundle |
+| Triage (background) | an Opus High fixer per bundle (`model_fix`, `effort_fix`; §5.6), at most `max_bundles` a cycle; it starts from HANDOFF.md with the regress tests written: root cause, smallest fix, the same pattern swept in the same file, local checks only (`holt-warm test CLAIM-og2-B`, a tag per fixer, CLAUDE.md:134; `og2 replay` of its SIGs); commit; then the sweep replay (scripted, §5.6) before the next bundle on that file; no farm rerun. weak-test: the test only, then `og2 check-weak`. output-change: a user item (§9). user-fork: `og2 fork-item SIG` (scripted, no agent), no code change, no fork touched (§12) |
+| Review | Opus High, read-only, when a commit touches non-test holt/src or restore output (CLAUDE.md:92-93); small bundles batched, at most 4 or 240 diff lines per reviewer, others one each (§5.6); S1/S2 go to one refixer, a second S1/S2 is a user item. A new `mutants-skip.tsv` line: a light lines-review |
 | 4 Close | as OtterGrind1, plus the corpus merge and the fork items |
 | 5 Freeze | BkoTest2All as OtterGrind1 (no round to build), `og2 replay --all` beside it (§8.4) |
 | 6 Report | OtterGrind1's, plus per source slot-hours, targets, coverage end points, SIGs found, fixed and open, known-site counts, user items, weak tests, proofs, and "For the forks' team" listing every fork item and pointing to `out/fork-items/PROMPT.md` (`og2 fork-prompt`, §5.5). `smoke: true` skips the freeze |
@@ -778,7 +869,7 @@ of SSD writes per host per day by `og2:` tags (t2's 50 GB is shared,
 
 `cycle_hours` 12, `grind_hours` 10, `grind_hosts` (the six build hosts),
 `lanes`, `budgets` (§7.1, §8.5 as JSON), `sources`, `nightly`, `og2_root`
-(`WORK/og2`), `canary_plants` 2, `handoff_ssh` (§5.5; required on the
+(`WORK/og2`), `canary_plants` 2, `max_bundles` 12 (§5.6), `handoff_ssh` (§5.5; required on the
 Mac), `smoke` (false); `branch`: `main` on the Mac, `og2/<YYYYMMDD>` on
 Bigfoot (§8.7). No `fork_fixes` arg: fork fixes are off (§8.2).
 OtterGrind1's `model_fix` (`opus`) and `effort_fix` (`high`) stay as they
@@ -936,6 +1027,7 @@ Mirrors docs/ottergrind1.md:66-103, narrower for the forks.
 | 15 | Gate layers | **decided (CLAUDE.md:147-149):** after OtterGrind2's first run its `rescue` and `og2:replay` layers join GateTest2 and SweepTest2 (OG2-16) | — |
 | 16 | The `[bb]` checks | **decided (user, 2026-12-08):** kept (P8/P9, S3, S4b), strictly black-box; findings are fork items for the forks' team, never fixed by the loop | — |
 | 17 | Fork-item hand-off | **decided (user, 2026-12-08):** `PROMPT.md` written at Report for the user to paste to the forks' team's Claude (§5.5); the loop sends nothing | — |
+| 18 | Fixing "at once" (CLAUDE.md, Testing) under bundles | **decided (user, 2026-12-09):** every bundle starts in the cycle its SIGs were found, up to a runaway guard of `max_bundles` (12) a cycle; the rest wait one cycle, ordered, listed in NOTES.md, and all start before the cutoff (§5.6) | a hold: a bundle for a file whose target is still producing new SIGs (in each of the last 2 windows) waits up to 2 cycles, with the known-panic hook surviving its SIGs, so one fixer sees all of them. Fewer fixers still, but it breaks "at once" |
 
 ## 14. Open
 
@@ -954,7 +1046,10 @@ hand-off (17; Open 2 closed). None of the rest needs the user:
 dedup, `regressed`, `fork-reported`, budgets and rebalance, lanes and their
 fit (§7.1), cutoff and wall math (golden values shared with
 ottergrind2.js), janitor rows, shrinkers, `ledger.validate`, plant and
-overlay guards, the wrapper guard (a `.wrap` path or a tool whose sha256
+overlay guards, bundles (§5.6: CK vectors in sig-golden.tsv; one
+file a bundle, at most 8 SIGs, no CK split; no two live bundles on one
+file; HANDOFF.md at most 6 KB with every listed path existing; the
+sweep marks only SIGs whose replay passes; `max_bundles` order), the wrapper guard (a `.wrap` path or a tool whose sha256
 is not the round's, in a non-plant job, is refused; a `sudo -n` plant job
 runs its wrapper), fork items, `check-weak`, the inventory grep, placement
 (choubox, bigfoot none). `og2 fork-prompt` on a fake store: every item
@@ -984,16 +1079,16 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 | **OG2-8** | S4b `[bb]`: faults.py's host parts (kill, ENOSPC, torn); the tools in the fault guest (EIO, flaky, power cut) on OG2-7's runner; rules 1-6, fault-accept.tsv, exit-code tables; fork items for the cases | plants: pack-truncating, exit-swallowing and exit-3 wrappers (kill, ENOSPC, EIO, power cut), flaky errors, flaky drops (pack substitution), rule 5 (leftover put back); no loop device or mount left after 100 jobs | 2.5 d |
 | **OG2-9** | S5: tier 0 over bs2's built sources, plan-only runs of the other dumps, rule-breaking edit set, tier 1 on Alpine sources, og2 cases and shrink through bs2lib | plants: unaligned start, ext4 `-b` dropped, fit by under 1 MiB | 1.5 d |
 | **OG2-10** | S6: TSan and Miri runners for holt, report parsers into findings, cargo-mutants slices and shards (mutants counted per slice), `check-weak`, mutants-skip.tsv | plants: lzma `get_unchecked`, racy counter, luksfetch weak test, weak-commit | 2 d |
-| **OG2-11** | `og2 regress` per finding kind (§5.4), `og2 replay` per kind with its per-window VM sub-budget and the freeze's, `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5), minimize and replay host jobs, the fixer hand-off files | on two plant findings in plant copies: the written test fails with the plant and passes without; a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each milestone-1 kind once (fuzz fixture, holt and rescue tests, fault-guest and rescuer cases, fork case); OG2-6, 9 and 10 prove their own kinds' replay | 2.5 d |
-| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, t2 fork rows to `user-fork`, the `og2/` branch flow), `docs/ottergrind2.md` (with §12 and §8.8), calls to OG2-3's preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings; `node --check`; preflight self-test | 2.5 d |
+| **OG2-11** | `og2 regress` per finding kind (§5.4), `og2 replay` per kind with its per-window VM sub-budget and the freeze's, `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5), minimize and replay host jobs, `og2 bundle`, HANDOFF.md and the sweep replay (§5.6) | on two plant findings in plant copies: the written test fails with the plant and passes without; two plants in one file, found as 3 or more SIGs, make one bundle, and the sweep closes the rest after one fix; a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each milestone-1 kind once (fuzz fixture, holt and rescue tests, fault-guest and rescuer cases, fork case); OG2-6, 9 and 10 prove their own kinds' replay | 3 d |
+| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, bundles, `max_bundles` and batched review (§5.6), t2 fork rows to `user-fork`, the `og2/` branch flow), `docs/ottergrind2.md` (with §12 and §8.8), calls to OG2-3's preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings, with 3 small bundles going to one reviewer and a large one to its own; `node --check`; preflight self-test | 3 d |
 | **OG2-13** | every plant proven on the farm, results in proofs.jsonl and NOTES | every row of §10 found within budget | 1 d (+≈16 farm h) |
 | **OG2-14** | smoke runs (§17): one after milestone 1, one after milestone 2 | §17's exit criteria | 1 d (+2 × 6 farm h) |
 | **OG2-15** | first multi-day OtterGrind2 and its REPORT.md | the report's verdict | 1 d (+3 farm days) |
 | **OG2-16** | after OG2-15's report: the `rescue` layer (`cargo test --locked --offline` in rescue, about 2 min) and the `og2:replay` layer (og2-targets' `replay` bin and the in-process cases) in layers.json, on the run's branch, joining GateTest2 and SweepTest2 (CLAUDE.md:147-149); t2 self-test green | each layer's command FAILs in a plant copy (rescue ESC plant's regress test; the GPT plant's fixture); a GateTest2 run of the two layers PASSes on the head | 1 d (+1 farm h) |
 
-**Totals.** Build OG2-1..12: 31.5 agent-days (1 + 3 + 2 + 3.5 + 3 + 3 +
-5 + 2.5 + 1.5 + 2 + 2.5 + 2.5); proofs, smokes and first run (OG2-13..15)
-3; gate layers (OG2-16) 1. All: **≈35.5 agent-days**, plus ≈4 days of farm
+**Totals.** Build OG2-1..12: 32.5 agent-days (1 + 3 + 2 + 3.5 + 3 + 3 +
+5 + 2.5 + 1.5 + 2 + 3 + 3); proofs, smokes and first run (OG2-13..15)
+3; gate layers (OG2-16) 1. All: **≈36.5 agent-days**, plus ≈4 days of farm
 time (16 h + 12 h + 3 days + 1 h).
 
 ## 17. Smoke run (OG2-14)
@@ -1031,6 +1126,6 @@ Exit criteria, all of them:
 | 4 Grind | OG2-15 on the controller of decision 8; then OG2-16 |
 
 Milestone 1 (OG2-1, 2, 3, 4, 5, 7, 11, 12, their proofs, the first smoke;
-≈23.5 agent-days): fuzzing, properties, parity, bko-holt under faults.
+≈24.5 agent-days): fuzzing, properties, parity, bko-holt under faults.
 Milestone 2 (OG2-6, 8, 9, 10, their proofs, the second smoke; ≈10): guest
 trees, the tools under faults, layouts, S6. Then OG2-15 and 16 (2).

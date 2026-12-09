@@ -286,6 +286,121 @@ High effort.
   copy onto a disk) with no stick isn't in it: it needs a dumped machine
   and its backup on the second disk, which no harness piece makes yet.
 
+## Leftovers plan (2026-12-09, waiting for the user's approval)
+
+What S1-S6 left behind, as steps L1-L9. Code changes are made by High-effort Opus agents.
+Only L2's bko-rescue change gets an adversarial review: it is the only one that writes to the
+stick. Restore output is untouched throughout. No step needs the farm claim: each runs single
+cells or `--test` images under `cmp-run.sh` reservations, spread with `pick-host`.
+
+### L1. The Gigastone stick's test line (needs the user)
+
+On 2026-12-07 the A100 run added `set bko_entry=bko-rescue-toram` to the first line of the
+stick's ESP `boot/grub/grub.cfg`, so that GRUB would boot "run from RAM" by itself.
+
+- The user plugs the stick into the Thinkpad.
+- Over SSH: mount p2 read-write, delete that one line, and check the file matches the same file
+  in round-20261207a's image (`cmp`). Then unmount.
+- Alternative: re-flash the stick with the next round's image.
+
+### L2. Pending files go to the stick when it comes back (R5c)
+
+Today, with the stick gone, bko-rescue keeps restore logs and bug reports in
+`/run/backotter/pending/`, and nothing offers them back.
+
+- bko-rescue checks for the stick on each screen redraw and at most every 5 s. It looks for a
+  BACKOTTER partition whose FAT serial and label match `/run/backotter/config/source.json`.
+  It checks `/sys/block` only and mounts nothing.
+- When it finds one and pending files exist, it offers "Save N files to the stick". On yes, it:
+  - mounts the partition read-write for that write only;
+  - writes each file to its own path under `backotter/`, by temp-then-rename;
+  - unmounts;
+  - deletes the pending copies only after the unmount succeeds.
+- If a file of the same name already exists on the stick, it is kept and the new file gets a
+  `-N` suffix. This also fixes the low finding about `keep_pending`'s `create_new`.
+- A stick with another serial is never written. Its notice says so.
+- **Tests:**
+  - rescue unit tests for: same stick, other stick, a name clash, a failed mount (pending files
+    kept), and a failed unmount (pending files kept);
+  - boot-test: the toram-repo modes plug the stick back in via QMP and check that the files
+    land on p3 and `pending/` empties.
+
+### L3. Order key-access before the console
+
+- `backotter-key-access.service` gets `Before=getty@tty1.service serial-getty@ttyS0.service`.
+  bko-rescue never starts before the RAM copy exists.
+- To keep sshd from waiting on the copy (a low finding from the review), the unit installs the
+  keys first and copies the config second. The copy is still capped at MemAvailable/4 and in
+  practice takes under 1 s.
+- **Test:** a boot-test check compares the journal times: key-access finishes before
+  getty@tty1 starts.
+
+### L4. The review's other low findings
+
+- **`complete` in source.json:**
+  - `stick.rs` treats a missing or non-boolean `complete` as false, and adds the
+    `ram_copy_incomplete` note;
+  - key-access writes the boolean as it does now.
+- **Notes for machines left out of the copy:**
+  - key-access records them in source.json (`left_out: [{name, why}]`);
+  - `bko-holt stick` turns them into the same `machines_over_limit` and
+    `machines_not_install_ids` notes the stick itself would give;
+  - holt-json.md and holt_schema.py are updated to match.
+- **`boot-test.py`:** refuse `--repo-disk` with `--arch arm64` on an amd64 host, with a clear
+  message.
+- **The stale `dev` from before R3:** bko-rescue checks that the partition at `dev` has the
+  FAT serial it recorded before it mounts. This covers the case where the RAM copy is
+  missing.
+
+### L5. The round and ImgTest2 boot the run-from-RAM modes
+
+- The image round's Linux boot check and ImgTest2's `img:linux` cell gain `uefi-toram` and
+  `uefi-toram-repo`, about 2 minutes more each. The other toram modes stay in `boot-modes.sh`
+  for by-hand runs.
+- This re-keys `img:linux`, so its next run is fresh. It does not change `stic` digest inputs.
+
+### L6. BackShot1 harness
+
+- **`bs1-restore`:** skip made-up block devices, as `real_disk` does in bko-stick-lib, so
+  zram0 is no longer logged as a bystander.
+- **`backshot1 release-drive`:** unmounts every mount of mybig512 on the machine and says
+  when it is safe to pull. The 2026-12-07 run pulled the drive while phase1 still had it
+  mounted at `/mnt/bs1-backup`, and XFS shut down. The README tells you to run it before any
+  "unplug the drive" step.
+- **`backshot1 to-stick --no-drive`:** reboots into the stick by efibootmgr when the drive
+  is unplugged, as was done by hand on 2026-12-07.
+
+### L7. illumos: the owed `oi2610+img` cell
+
+- In run t2i-20261207T1213-384e on chopin, the cell ended as HARNESS (exit 1) after 18.6 gm.
+- First, check whether the OpenIndiana session already reran or fixed it (b14a7e18 touched
+  oi2610's RAM sizes after that run).
+- If not, a High-effort fixer finds the cause from the cell's records, fixes the harness, and
+  reruns that one cell with `--harness-stop 4`.
+
+### L8. The HoltTest2 run set aside on 2026-12-07
+
+- Run t2h-20261207T0929-b8bc (HoltTest2, 20 cells due, copy c9e1d6e) had been stopped by
+  SIGTERM. To let its own run start, the S5 workflow wrote a `report.txt` into its folder.
+- Find the session that started it (from its copy commit c9e1d6e and the session list) and
+  tell it.
+- If no live session owns it, leave it as it is: the report claims no result, and the
+  cells will come due again in a later HoltTest2.
+
+### L9. No QEMU whole-machine restore without the stick
+
+R5d restores files from a second disk in QEMU. The whole-machine restore with no stick passed
+on the A100 (2026-12-07). Recommend: nothing more; BackShot1 covers it.
+
+### Order
+
+- **One agent:** L3, then L4, then L2. They share key-access, `stick.rs` and rescue/, so they
+  run one after another, and a `--test` image's boot-modes run proves all three.
+- **In parallel:** L5 and L6 (stick/ and testvm/), and the L7 and L8 checks.
+- **Then:** commit, sync the hosts (only with no farm claim held by another owner, naming the
+  hosts), promote bko-holt (L4 changes `stick.rs`) and run one image round. L1 can go any time
+  the user is at the Thinkpad.
+
 ## Open questions (recommendations first)
 
 - **Q1.** Is "run from RAM" the default entry? **No:** it adds the copy time (10-60 s,

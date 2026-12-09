@@ -35,8 +35,8 @@ rw)
   ls $mnt/backotter | tr "\n" " "; unmount $mnt; exit $r ;;
 settings)
   mount -ro -t fat $part $mnt || exit 1
-  f=$mnt/backotter/settings.toml
-  grep -qx 'format = "backotter-settings"' $f && grep -qx "schema = 1" $f; r=$?
+  f=$mnt/backotter/settings.json
+  python3 -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8-sig")); sys.exit((s["format"], s["schema"]) != ("backotter-settings", 1))' $f; r=$?
   test $r -eq 0 && echo "format backotter-settings, schema 1"
   unmount $mnt; exit $r ;;
 esac

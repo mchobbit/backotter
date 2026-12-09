@@ -67,7 +67,7 @@ the backup location by hand.
 
 ```
 /backotter/stick.json
-/backotter/settings.toml
+/backotter/settings.json
 /backotter/machines/<install-id>/system.json
 /backotter/machines/<install-id>/system.json.sha256
 /backotter/machines/<install-id>/system.prev.json
@@ -234,14 +234,15 @@ Every stick written from one image is identical, so the backup tool sets
 sticks from the same image can be told apart, and the backup tool can remember
 which stick it last updated for each machine.
 
-## settings.toml, and editing by hand
+## settings.json, and editing by hand
 
 Decided 2026-12-09 by the user (holt-json.md's open question 4, rescue-tui.md's
-open question 4), not built yet: the stick's settings move to JSON, in
-`settings.json`, instead of a TOML-subset reader in bko-holt (bko-rescue is
-Rust with no crates, and Python is only on the Linux and Haiku images).  The
-text below still describes `settings.toml`; it is rewritten for
-`settings.json` when that is built.
+open question 4) and built 2026-12-09: the stick's settings are JSON, in
+`settings.json`, read by `bko-holt stick` with the crate's own JSON reader.
+The TOML file this section once described (`settings.toml`, read with
+Python's `tomllib`) never had a reader on the stick: bko-rescue is Rust with
+no crates, and Python is only on the Linux and Haiku images.  Sticks reach
+it at the next image round.
 
 The stick is meant to be written once and reused for years: the backup tool
 replaces files on the config partition in place, and a person can open the
@@ -251,48 +252,77 @@ files are split by who writes them:
 - `stick.json` and everything under `machines/` are written by BackOtter only,
   as JSON.  `system.json` has a checksum, so a damaged or hand-edited copy is
   reported instead of used.
-- `settings.toml` is for people, and has no checksum.  It's TOML rather than
-  JSON because TOML has comments, so the file can explain each setting where
-  it's edited, and it forgives more (no quotes around keys, no commas between
-  lines).  Shipped in the image as:
+- `settings.json` is for people, and has no checksum.  JSON has no comments,
+  so the shipped file explains itself through the partition's `README.txt`
+  (which shows the file as shipped and an edited example) and a `_help` key:
+  readers ignore every key starting with `_`, at any level, without a word,
+  so a user may leave notes that way.  Shipped in the image
+  (`stick/config-partition/settings.json`) as:
 
-```toml
-# BackOtter rescue stick: settings you may edit.
-#
-# Lines starting with # are comments.  Save as plain text.  BackOtter only
-# reads this file and never rewrites it, so your comments stay as you leave
-# them.  Eject the stick before unplugging it.
-
-format = "backotter-settings"
-schema = 1
-
-# A name for this stick, to tell it apart from others.  Remove the # to use it.
-# name = "drawer stick"
-
-# Overrides for one machine.  Copy the two lines below once per machine,
-# remove the #s, and put in the machine's install ID: the name of its
-# directory under backotter/machines/.
-#
-# [machines."0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90"]
-# repository_url = "sftp://nas.local/backotter/lovelace"
+```json
+{
+  "_help": "Settings you may edit: README.txt, at the top of this partition, says how. BackOtter ignores keys starting with _, such as this one.",
+  "format": "backotter-settings",
+  "schema": 1,
+  "name": null,
+  "machines": {}
+}
 ```
 
-`name` is a label for the stick ("drawer stick", "offsite"); unset means no
-name, since TOML has no null.  `machines` maps an install ID to overrides for
-that machine; schema 1 has one, `repository_url`, for when the NAS has moved
-since the last backup.
+and edited, as README.txt's example has it:
 
-Readers use Python's `tomllib` (3.11 and later).  They strip a UTF-8
-byte-order mark first, since some Windows editors write one and TOML doesn't
-allow it.  The stick checks the file against the schema and reports what it
-can't read, with the line number `tomllib` gives, instead of guessing; an
-unknown key is a warning, not an error, so a newer stick's settings don't
-stop an older one.
+```json
+{
+  "format": "backotter-settings",
+  "schema": 1,
+  "name": "drawer stick",
+  "machines": {
+    "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90": {
+      "repository_url": "sftp://nas.local/backotter/lovelace"
+    }
+  }
+}
+```
 
-BackOtter never rewrites `settings.toml`: Python can't write TOML without an
-extra library, and rewriting would lose the user's comments.  A future
-`backotter stick write --name` may fill in `name` when it writes a fresh
-stick, from the shipped template.
+The schema (1): `format` is `backotter-settings`; `schema` is a whole
+number this reader knows (1).  `name` is a label for the stick ("drawer
+stick", "offsite"): null, `""` or absent is no name; a string of at most 128
+bytes with no control character.  `machines` (absent or null: none) maps an
+install ID, the name of the machine's directory under `backotter/machines/`
+(a UUID, either case), to that machine's overrides; schema 1 has one,
+`repository_url` (null or absent: none), for when the repository has moved
+since the last backup.  It replaces the URL of the machine's system.json
+for the stick's restore; the repository's kind is kept when the URL starts
+with it and a colon (`sftp:`), else it is unknown.  A URL is passed on as
+system.json's is (at most 4096 bytes); one that is empty, has a blank or a
+control character, or holds a password (`user:password@`: never in a URL,
+the stick asks for it) is refused: that machine's own URL stands, the rest
+of the file applies, and a note names the machine, never the URL.
+
+Readers (`bko-holt stick`, holt-json.md's "bko-holt-stick") strip a UTF-8
+byte-order mark first, since some Windows editors write one and JSON
+doesn't allow it, and read the file with the same 64 KiB limit as
+stick.json.  An unknown key (not starting with `_`) is a note
+(`settings_unknown_keys`), not an error, so a newer stick's settings don't
+stop an older one.  A file that can't be read, isn't JSON, isn't a
+`backotter-settings` document of a known schema, or breaks the schema (a
+key twice in one object counts) gives nothing, fail closed: the note
+`settings_unreadable` says why, with the line and byte where the JSON
+stops, the stick has no name and no override applies, and the stick stays
+usable.  An older stick's `settings.toml` is never read; when it is there
+and `settings.json` isn't, the note `settings_ignored` says so and nothing
+applies.  bko-rescue reads none of the notes (nor, yet, the name); it uses
+the URLs `bko-holt stick` passes on.  The image's checks: marker.py checks
+the shipped file against this schema before it copies it; each platform's
+`config-settings` boot check reads its `format` and `schema` with what that
+image has (Python on Linux and Haiku, flua on FreeBSD, the text with its
+blanks taken out elsewhere); the Linux copy made at boot (rescue-ram.md,
+R5a) holds `settings.json`, and `settings.toml` when there is one.
+
+BackOtter never rewrites `settings.json`: it belongs to the user, and the
+backup tool replaces only its own files.  A future `backotter stick write
+--name` may fill in `name` when it writes a fresh stick, from the shipped
+template.
 
 Anything else on the partition is ignored; macOS leaves `._*` files and
 `.fseventsd/` behind.

@@ -4,8 +4,8 @@ The rest of this stick is the rescue system, which is read-only.  This
 partition holds what the stick needs to know about the machines it can
 restore.  BackOtter's backup tool updates it whenever the stick is plugged in.
 
-  backotter/settings.toml   yours to edit with any text editor: a name for
-                            this stick, and per-machine overrides
+  backotter/settings.json   yours to edit with any text editor: a name for
+                            this stick, and per-machine overrides (below)
   backotter/stick.json      written by BackOtter; don't edit
   backotter/machines/       written by BackOtter; don't edit
   backotter/bin/            copies of bko-holt and rustic-bko, which
@@ -19,6 +19,46 @@ restore.  BackOtter's backup tool updates it whenever the stick is plugged in.
   backotter/ssh_host_ed25519_key
                             optional, for test benches: the host key the
                             stick presents instead of making a new one
+
+Editing backotter/settings.json
+
+It is JSON, which has no comments: keep the quotes, the colons and the
+commas between entries (none after the last one in a {...}), and save it as
+plain text.  BackOtter only reads this file and never rewrites it.  As
+shipped it reads:
+
+  {
+    "_help": "...",
+    "format": "backotter-settings",
+    "schema": 1,
+    "name": null,
+    "machines": {}
+  }
+
+Leave "format" and "schema" as they are.  Keys starting with _ are notes for
+you; BackOtter ignores them.  "name" tells this stick apart from others: put
+a name in quotes in place of null.  "machines" holds overrides for one
+machine each, under the machine's install ID: the name of its directory
+under backotter/machines/.  The one override there is, "repository_url", is
+where that machine's backups are now, for when they have moved since the
+last backup was written to this stick.  For example:
+
+  {
+    "format": "backotter-settings",
+    "schema": 1,
+    "name": "drawer stick",
+    "machines": {
+      "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90": {
+        "repository_url": "sftp://nas.local/backotter/lovelace"
+      }
+    }
+  }
+
+Never put a password in the URL: the rescue system asks for it, and refuses
+a URL that holds one.  If the file can't be read, the stick uses no name and
+no override, and still restores from what the backup tool wrote ("bko-holt
+stick --json" says why, with the line).  Eject the stick before unplugging
+it.
 
 BackOtter puts no passwords or private keys here.  A host key is here only if
 someone added one on purpose, with stick/add-ssh-key.sh --host-key.

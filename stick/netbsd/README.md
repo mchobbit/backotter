@@ -93,6 +93,6 @@ aren't signed).  No first-boot resize, unlike NetBSD's own live image.
 
 `checks.sh` and `config-checks.sh` (for `boot-test.py --platform netbsd`) use
 base tools only: there's no Python or blkid, so the config partition's FAT boot
-sector is read with od, JSON with sed, and settings.toml's format and schema
-lines with grep.  NetBSD's tty takes only 1 KB of typed input (`kern.tty.qsize`),
+sector is read with od, JSON with sed, and settings.json's format, schema and
+name with grep, once tr has taken its blanks out.  NetBSD's tty takes only 1 KB of typed input (`kern.tty.qsize`),
 so boot-test.py waits for each check's result before typing on.

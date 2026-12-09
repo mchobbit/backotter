@@ -26,8 +26,11 @@
 //! each machine, its state, and whether its system.json carries a layout
 //! (`layout`: present, left out and why, or none; holt-json.md's open
 //! question 18), judged from the parsed file as `stick --copy` judges it,
-//! without reading the layout itself.  `settings.toml` isn't read (no TOML reader
-//! yet: holt-json.md's open question 4), which a note says.
+//! without reading the layout itself.  `settings.json` (stick-config.md's
+//! "settings.json, and editing by hand"; holt-json.md's open question 4) gives
+//! the stick's name and each machine's `repository_url` override; one that
+//! can't be read applies nothing, and a note says why.  An older stick's
+//! `settings.toml` is never read, which a note says.
 //!
 //! `bko-holt stick --copy INSTALL_ID OUT --json` (holt-json.md's open
 //! question 8, "bko-holt-stick-copy") reads the partition exactly so, and
@@ -912,8 +915,9 @@ fn read_stick(
 
 /// Where the Linux image's key-access copies the config partition at boot
 /// (docs/design/rescue-ram.md, R5a): `backotter/` as on the partition (only
-/// stick.json, settings.toml and each machine's system.json,
-/// system.prev.json and their .sha256), and source.json beside it.
+/// stick.json, settings.json (settings.toml on an older stick) and each
+/// machine's system.json, system.prev.json and their .sha256), and
+/// source.json beside it.
 pub const RAM_COPY: &str = "/run/backotter/config";
 
 /// source.json's `format`.
@@ -1178,7 +1182,7 @@ fn check_identity(vol: &Volume<'_>, m: &Marker) -> Result<(), String> {
     Ok(())
 }
 
-/// stick.json, the note on settings.toml, and every machine.
+/// stick.json, settings.json, and every machine.
 fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
     let damaged = |e: String| not_ok("damaged", e);
     let dir = vol
@@ -1215,17 +1219,16 @@ fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
             )));
         }
     }
-    // The name is settings.toml's, which isn't read yet.
+    let settings = read_settings(
+        vol,
+        find(SETTINGS),
+        find("settings.toml").is_some(),
+        &mut d.notes,
+    );
     d.stick = Obj::new()
         .set("stick_id", v.get_str("stick_id"))
-        .set("name", Value::Null)
+        .set("name", settings.name.clone())
         .build();
-    if find("settings.toml").is_some() {
-        d.notes.push(note(
-            "settings_ignored",
-            format!("{DIR}/settings.toml isn't read yet (bko-holt has no TOML reader: holt-json.md, open question 4): its name and repository_url overrides are ignored"),
-        ));
-    }
     let Some(mdir) = find("machines").filter(|e| e.dir) else {
         return Ok(());
     };
@@ -1259,7 +1262,279 @@ fn read_config(vol: &dyn Store, m: &Marker, d: &mut Doc) -> Result<(), NotOk> {
             None => d.machines.push(machine(vol, e, m).0),
         }
     }
+    apply_urls(&settings, &mut d.machines);
     Ok(())
+}
+
+/// The stick's settings file, under `backotter/` (stick-config.md's
+/// "settings.json, and editing by hand").
+pub const SETTINGS: &str = "settings.json";
+
+/// settings.json's `format`, and the schemas this bko-holt reads.
+pub const SETTINGS_FORMAT: &str = "backotter-settings";
+pub const SETTINGS_SCHEMAS: &[u64] = &[1];
+
+/// The longest stick name taken from settings.json, in bytes.
+pub const NAME_MAX: usize = 128;
+
+/// What settings.json gives: the stick's name, and each machine's
+/// `repository_url` override (install ID, URL) that passed its check.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Settings {
+    name: Option<String>,
+    urls: Vec<(String, String)>,
+}
+
+/// The stick's settings from settings.json (JSON, when there is one; TOML
+/// says whether an older stick's settings.toml is there), with NOTES told
+/// what wasn't taken and why.  One that can't be read, or isn't a
+/// settings document this bko-holt reads, gives nothing (no name, no
+/// override: fail closed) and the note `settings_unreadable`; the stick
+/// stays usable.  settings.toml is never read: alone, it is the note
+/// `settings_ignored`.
+fn read_settings(
+    vol: &dyn Store,
+    json: Option<&Entry>,
+    toml: bool,
+    notes: &mut Vec<Value>,
+) -> Settings {
+    let path = format!("{DIR}/{SETTINGS}");
+    let Some(e) = json else {
+        if toml {
+            notes.push(note(
+                "settings_ignored",
+                format!("{DIR}/settings.toml, an older stick's settings, isn't read: this image reads {path}, which this stick doesn't have, so no name and no repository_url override are applied"),
+            ));
+        }
+        return Settings::default();
+    };
+    let got = if e.dir {
+        Err("is a directory".to_string())
+    } else {
+        vol.read_file(e, SMALL_MAX)
+            .map_err(|err| format!("can't be read: {err}"))
+            .and_then(|b| parse_settings(&b))
+    };
+    match got {
+        Ok((s, mut n)) => {
+            notes.append(&mut n);
+            s
+        }
+        Err(why) => {
+            notes.push(note(
+                "settings_unreadable",
+                format!("{path} {why}: no name and no repository_url override are applied"),
+            ));
+            Settings::default()
+        }
+    }
+}
+
+/// KEY as a note or an error names it: at most 64 characters.
+fn key_text(key: &str) -> String {
+    match key.char_indices().nth(64) {
+        Some((i, _)) => format!("{}…", &key[..i]),
+        None => key.to_string(),
+    }
+}
+
+/// The members of object V whose keys don't start with `_` (a note for
+/// the reader, ignored), or why not: V isn't an object, or has a key twice
+/// (compared without regard to ASCII case when FOLD).  WHAT names V.
+fn members<'a>(v: &'a Value, what: &str, fold: bool) -> Result<Vec<(&'a str, &'a Value)>, String> {
+    let Value::Obj(kv) = v else {
+        return Err(format!("{what} isn't a JSON object"));
+    };
+    let mut out: Vec<(&str, &Value)> = Vec::new();
+    for (k, x) in kv {
+        if k.starts_with('_') {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|(o, _)| *o == k || (fold && o.eq_ignore_ascii_case(k)))
+        {
+            return Err(format!("has \"{}\" twice in {what}", key_text(k)));
+        }
+        out.push((k, x));
+    }
+    Ok(out)
+}
+
+/// settings.json's BYTES read: the settings and the notes on what was left
+/// out (unknown keys, refused URLs), or why the file gives nothing.  A
+/// UTF-8 byte-order mark is skipped (some Windows editors write one);
+/// bytes and lines are counted in the file as it is.
+fn parse_settings(bytes: &[u8]) -> Result<(Settings, Vec<Value>), String> {
+    let path = format!("{DIR}/{SETTINGS}");
+    let (body, skip) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+        Some(b) => (b, 3),
+        None => (bytes, 0),
+    };
+    let text = std::str::from_utf8(body)
+        .map_err(|e| format!("isn't UTF-8 text (at byte {})", e.valid_up_to() + skip))?;
+    let v = crate::json::parse(text).map_err(|e| {
+        let at = e.offset.min(text.len());
+        let line = text.as_bytes()[..at].split(|&c| c == b'\n').count();
+        format!(
+            "isn't JSON: {} at line {line} (byte {})",
+            e.message,
+            e.offset + skip
+        )
+    })?;
+    let top = members(&v, "the file", false)?;
+    if v.get_str("format") != Some(SETTINGS_FORMAT) {
+        return Err(format!("isn't a {SETTINGS_FORMAT} document (its format)"));
+    }
+    match v.get("schema") {
+        Some(x) if x.as_u64().is_some_and(|n| SETTINGS_SCHEMAS.contains(&n)) => {}
+        Some(x) if x.as_u64().is_some() => {
+            return Err(format!(
+                "is schema {}; this bko-holt reads schema 1",
+                x.compact()
+            ));
+        }
+        _ => return Err("gives no schema (a whole number)".into()),
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    let mut s = Settings::default();
+    let mut notes = Vec::new();
+    for (k, x) in top {
+        match k {
+            "format" | "schema" => {}
+            "name" => s.name = settings_name(x)?,
+            "machines" => settings_machines(x, &mut s, &mut notes, &mut unknown)?,
+            _ => unknown.push(key_text(k)),
+        }
+    }
+    if !unknown.is_empty() {
+        let n = unknown.len();
+        let list = unknown.into_iter().take(8).collect::<Vec<_>>().join(", ");
+        let more = if n > 8 {
+            format!(" and {} more", n - 8)
+        } else {
+            String::new()
+        };
+        notes.insert(
+            0,
+            note(
+                "settings_unknown_keys",
+                format!("{path} has keys this bko-holt doesn't read, ignored: {list}{more}"),
+            ),
+        );
+    }
+    Ok((s, notes))
+}
+
+/// settings.json's `name` X: None for null or "", or why it can't be one.
+fn settings_name(x: &Value) -> Result<Option<String>, String> {
+    match x {
+        Value::Null => Ok(None),
+        Value::Str(n) if n.is_empty() => Ok(None),
+        Value::Str(n) if n.len() > NAME_MAX => {
+            Err(format!("has a name longer than {NAME_MAX} bytes"))
+        }
+        Value::Str(n) if n.chars().any(char::is_control) => {
+            Err("has a name with a control character in it".into())
+        }
+        Value::Str(n) => Ok(Some(n.clone())),
+        _ => Err("has a name that is neither null nor a string".into()),
+    }
+}
+
+/// settings.json's `machines` X into S's `urls`, a URL refused into NOTES,
+/// a key this bko-holt doesn't read into UNKNOWN; or why it can't be read:
+/// not an object, a key that isn't an install ID (or is one twice), an
+/// entry that isn't an object, a `repository_url` that isn't a string.
+fn settings_machines(
+    x: &Value,
+    s: &mut Settings,
+    notes: &mut Vec<Value>,
+    unknown: &mut Vec<String>,
+) -> Result<(), String> {
+    if x.is_null() {
+        return Ok(());
+    }
+    let path = format!("{DIR}/{SETTINGS}");
+    for (id, o) in members(x, "machines", true)? {
+        if !is_uuid(id) {
+            return Err(format!(
+                "has \"{}\" in machines, which isn't an install ID (a UUID)",
+                key_text(id)
+            ));
+        }
+        if o.is_null() {
+            continue;
+        }
+        for (k, url) in members(o, &format!("machines.{id}"), false)? {
+            if k != "repository_url" {
+                unknown.push(format!("machines.{id}.{}", key_text(k)));
+                continue;
+            }
+            let url = match url {
+                Value::Null => continue,
+                Value::Str(u) => u,
+                _ => {
+                    return Err(format!(
+                        "has a machines.{id}.repository_url that is neither null nor a string"
+                    ));
+                }
+            };
+            match url_refused(url) {
+                None => s.urls.push((id.to_string(), url.clone())),
+                Some(why) => notes.push(note(
+                    "settings_url_refused",
+                    format!("{path}'s repository_url for machine {id} {why}: it isn't applied, and the URL in the machine's system.json stands"),
+                )),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why `repository_url` URL isn't applied, or None: a plain URL, as a
+/// system.json's is passed on (no longer than `FIELD_MAX`), with no blank or
+/// control character, and no password in it (`repo_has_password`: never in
+/// a URL; the stick asks for it).  The URL itself is never quoted.
+fn url_refused(url: &str) -> Option<String> {
+    if url.is_empty() {
+        Some("is empty".into())
+    } else if url.len() > FIELD_MAX {
+        Some(format!("is longer than {FIELD_MAX} bytes"))
+    } else if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Some("has a blank or a control character in it".into())
+    } else if crate::load::plan::repo_has_password(url) {
+        Some("holds a password, which never goes in a URL (the stick asks for it)".into())
+    } else {
+        None
+    }
+}
+
+/// Each row of ROWS whose install ID has a `repository_url` override in S
+/// takes it as its `repository.url`; its `kind` is kept when the URL starts
+/// with it and a colon (`sftp:`), else null (the override may name another
+/// kind of repository).  A row with no `repository` gets one.
+fn apply_urls(s: &Settings, rows: &mut [Value]) {
+    for row in rows.iter_mut() {
+        let Some(id) = row.get_str("install_id").map(str::to_string) else {
+            continue;
+        };
+        let Some((_, url)) = s.urls.iter().find(|(k, _)| k.eq_ignore_ascii_case(&id)) else {
+            continue;
+        };
+        let kind = row
+            .str_at(&["repository", "kind"])
+            .filter(|k| {
+                url.len() > k.len()
+                    && url.as_bytes()[k.len()] == b':'
+                    && url[..k.len()].eq_ignore_ascii_case(k)
+            })
+            .map(str::to_string);
+        row.put(
+            "repository",
+            Obj::new().set("kind", kind).set("url", url.as_str()).build(),
+        );
+    }
 }
 
 /// The note for N directories of `backotter/machines/` that aren't named
@@ -2889,6 +3164,9 @@ pub mod sample {
         dir(id, v)
     }
 
+    /// settings.json as the image ships it (stick/config-partition/).
+    pub const SETTINGS_SHIPPED: &str = "{\n  \"_help\": \"Settings you may edit: README.txt, at the top of this partition, says how. BackOtter ignores keys starting with _, such as this one.\",\n  \"format\": \"backotter-settings\",\n  \"schema\": 1,\n  \"name\": null,\n  \"machines\": {}\n}\n";
+
     pub fn stick_json() -> String {
         format!(
             "{{\n  \"format\": \"backotter-stick\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"stick_id\": \"9d8c7b6a-0000-4000-8000-000000000001\"\n}}\n"
@@ -2906,10 +3184,7 @@ pub mod sample {
                     "backotter",
                     vec![
                         file("stick.json", stick_json()),
-                        file(
-                            "settings.toml",
-                            "format = \"backotter-settings\"\nschema = 1\n",
-                        ),
+                        file("settings.json", SETTINGS_SHIPPED),
                         dir("machines", machines),
                     ],
                 ),
@@ -3063,12 +3338,259 @@ mod tests {
             .iter()
             .filter_map(|n| n.get_str("code"))
             .collect();
-        assert_eq!(notes, ["settings_ignored"]);
+        // The shipped settings.json: no name, no override, nothing to say.
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(v.at(&["stick", "name"]).is_some_and(Value::is_null));
         assert_eq!(
             v.str_at(&["here", "dmi_uuid"]),
             Some("4c4c4544-0000-1111-2222-333344445555")
         );
         crate::testutil::golden_json("stick-json", "three", &v);
+    }
+
+    /// `config(three())` with FILES in backotter/ in place of the shipped
+    /// settings.json.
+    fn config_settings(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut top = vec![file("stick.json", stick_json())];
+        for (n, t) in files {
+            top.push(file(n, t));
+        }
+        top.push(dir("machines", three()));
+        fat16(
+            32768,
+            0x3f2a_9c71,
+            "BACKOTTER",
+            &[dir("backotter", top), file("README.txt", "BackOtter\n")],
+        )
+    }
+
+    fn settings_doc(files: &[(&str, &[u8])]) -> Value {
+        let (v, code) = doc(&linux_tree(&config_settings(files), None));
+        assert_eq!(code, 0, "{}", v.pretty());
+        v
+    }
+
+    fn note_codes(v: &Value) -> Vec<String> {
+        v.arr_at(&["notes"])
+            .iter()
+            .filter_map(|n| n.get_str("code").map(str::to_string))
+            .collect()
+    }
+
+    fn urls(v: &Value) -> Vec<String> {
+        v.arr_at(&["machines"])
+            .iter()
+            .map(|m| m.str_at(&["repository", "url"]).unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// Each row's URL as its system.json has it: no override applied.
+    const OWN_URLS: [&str; 3] = [
+        "sftp://nas.local/backotter/lovelace",
+        "sftp://nas.local/backotter/babbage",
+        "sftp://nas.local/backotter/hopper",
+    ];
+
+    #[test]
+    fn settings_json_names_the_stick_and_moves_a_machines_repository() {
+        // As README.txt says to edit it, saved with a byte-order mark; an
+        // install ID in either case; `_` keys ignored without a word.
+        let text = format!(
+            "\u{feff}{{\n  \"_help\": \"x\",\n  \"format\": \"backotter-settings\",\n  \"schema\": 1,\n  \"name\": \"drawer stick\",\n  \"machines\": {{\n    \"{}\": {{\"repository_url\": \"sftp://nas2.local/backotter/lovelace\"}},\n    \"{BABBAGE}\": {{\"repository_url\": \"rest:https://nas2.local/babbage\", \"_why\": \"moved\"}},\n    \"2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6\": {{\"repository_url\": null}},\n    \"ffffffff-0000-4000-8000-000000000001\": {{\"repository_url\": \"/srv/restic\"}},\n    \"_old\": {{\"repository_url\": \"sftp://old/x\"}}\n  }}\n}}\n",
+            LOVELACE.to_uppercase()
+        );
+        // As `three`'s golden, this computer and all, but for the settings.
+        let (v, code) = doc(&linux_tree(
+            &config_settings(&[("settings.json", text.as_bytes())]),
+            Some("4c4c4544-0000-1111-2222-333344445555"),
+        ));
+        assert_eq!(code, 0, "{}", v.pretty());
+        assert_eq!(v.str_at(&["stick", "name"]), Some("drawer stick"));
+        assert!(note_codes(&v).is_empty(), "{}", v.pretty());
+        let ms = v.arr_at(&["machines"]);
+        assert_eq!(
+            urls(&v),
+            [
+                "sftp://nas2.local/backotter/lovelace",
+                "rest:https://nas2.local/babbage",
+                OWN_URLS[2]
+            ]
+        );
+        // The kind stays when the URL is still of it, else it isn't known.
+        assert_eq!(ms[0].str_at(&["repository", "kind"]), Some("sftp"));
+        assert!(ms[1].at(&["repository", "kind"]).is_some_and(Value::is_null));
+        assert_eq!(ms[2].str_at(&["repository", "kind"]), Some("sftp"));
+        // Nothing else of the row changes.
+        assert_eq!(ms[0].get_str("repository_id"), Some("a3f9"));
+        assert_eq!(ms[0].get_str("state"), Some("ok"));
+        crate::testutil::golden_json("stick-json", "settings", &v);
+        // A user name in the URL is no password: applied.
+        let v = settings_doc(&[(
+            "settings.json",
+            format!("{{\"format\": \"backotter-settings\", \"schema\": 1, \"machines\": {{\"{LOVELACE}\": {{\"repository_url\": \"sftp://backup@nas2/l\"}}}}}}").as_bytes(),
+        )]);
+        assert_eq!(urls(&v)[0], "sftp://backup@nas2/l");
+        assert!(v.at(&["stick", "name"]).is_some_and(Value::is_null));
+        // A row with no repository of its own gets one.
+        let mut s = Settings::default();
+        s.urls.push((LOVELACE.into(), "sftp://n/l".into()));
+        let mut rows = vec![Obj::new()
+            .set("install_id", LOVELACE)
+            .set("repository", Value::Null)
+            .build()];
+        apply_urls(&s, &mut rows);
+        assert_eq!(rows[0].str_at(&["repository", "url"]), Some("sftp://n/l"));
+        assert!(rows[0].at(&["repository", "kind"]).is_some_and(Value::is_null));
+    }
+
+    #[test]
+    fn settings_json_that_cant_be_read_applies_nothing() {
+        // Each fails closed: no name, no override (lovelace's is in most),
+        // one note that says why; the stick stays usable.
+        let o = format!("\"machines\": {{\"{LOVELACE}\": {{\"repository_url\": \"sftp://moved/l\"}}}}");
+        let head = "\"format\": \"backotter-settings\", \"schema\": 1";
+        let doc_of = |rest: &str| format!("{{{head}, \"name\": \"n\", {o}{rest}}}").into_bytes();
+        let long = format!("{{{head}, \"name\": \"{}\"}}", "x".repeat(NAME_MAX + 1)).into_bytes();
+        let big = format!("{{{head}, \"_pad\": \"{}\"}}", "x".repeat(SMALL_MAX as usize)).into_bytes();
+        let missing_comma = format!("{{\n  {head}\n  \"name\": \"n\",\n  {o}\n}}\n").into_bytes();
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (missing_comma.clone(), "isn't JSON: "),
+            ([b"\xef\xbb\xbf".as_slice(), &missing_comma].concat(), "isn't JSON: "),
+            (b"\xff\xfe{}".to_vec(), "isn't UTF-8 text (at byte 0)"),
+            (b"[]".to_vec(), "the file isn't a JSON object"),
+            (format!("{{\"format\": \"backotter-stick\", \"schema\": 1, {o}}}").into_bytes(), "isn't a backotter-settings document"),
+            (format!("{{\"format\": \"backotter-settings\", \"schema\": 2, {o}}}").into_bytes(), "is schema 2; this bko-holt reads schema 1"),
+            (format!("{{\"format\": \"backotter-settings\", \"schema\": \"1\", {o}}}").into_bytes(), "gives no schema"),
+            (format!("{{\"format\": \"backotter-settings\", {o}}}").into_bytes(), "gives no schema"),
+            (format!("{{{head}, \"name\": 3, {o}}}").into_bytes(), "name that is neither null nor a string"),
+            (long, "a name longer than 128 bytes"),
+            (format!("{{{head}, \"name\": \"a\\u0007b\", {o}}}").into_bytes(), "a control character"),
+            (doc_of(", \"name\": \"m\""), "has \"name\" twice in the file"),
+            (format!("{{{head}, \"machines\": []}}").into_bytes(), "machines isn't a JSON object"),
+            (format!("{{{head}, \"machines\": {{\"lovelace\": {{}}}}}}").into_bytes(), "has \"lovelace\" in machines, which isn't an install ID"),
+            (format!("{{{head}, \"machines\": {{\"{LOVELACE}\": {{}}, \"{}\": {{}}}}}}", LOVELACE.to_uppercase()).into_bytes(), "twice in machines"),
+            (format!("{{{head}, \"machines\": {{\"{LOVELACE}\": 7}}}}").into_bytes(), "isn't a JSON object"),
+            (format!("{{{head}, \"machines\": {{\"{LOVELACE}\": {{\"repository_url\": 7}}}}}}").into_bytes(), "repository_url that is neither null nor a string"),
+            (big, "can't be read"),
+        ];
+        for (text, want) in cases {
+            let v = settings_doc(&[("settings.json", &text)]);
+            let shown = String::from_utf8_lossy(&text[..text.len().min(80)]).to_string();
+            assert_eq!(note_codes(&v), ["settings_unreadable"], "{shown}");
+            let why = v.arr_at(&["notes"])[0].get_str("text").unwrap().to_string();
+            assert!(why.starts_with("backotter/settings.json ") && why.contains(want), "{shown}: {why}");
+            assert!(why.ends_with(": no name and no repository_url override are applied"), "{why}");
+            assert!(v.at(&["stick", "name"]).is_some_and(Value::is_null), "{shown}");
+            assert_eq!(urls(&v), OWN_URLS, "{shown}");
+            assert_eq!(v.str_at(&["config", "state"]), Some("ok"));
+        }
+        // Where json.rs stopped, as a line and a byte of the file as it is
+        // (a byte-order mark counted).
+        let why = |text: &[u8]| {
+            let (s, n) = parse_settings(text).map_or_else(|e| (e, 0), |(_, n)| (String::new(), n.len()));
+            assert_eq!(n, 0);
+            s
+        };
+        let plain = why(&missing_comma);
+        assert!(plain.contains("at line 3 (byte "), "{plain}");
+        let byte = |s: &str| s.rsplit("(byte ").next().unwrap().trim_end_matches(')').parse::<usize>().unwrap();
+        let bom = why(&[b"\xef\xbb\xbf".as_slice(), &missing_comma].concat());
+        assert!(bom.contains("at line 3 (byte "), "{bom}");
+        assert_eq!(byte(&bom), byte(&plain) + 3);
+        // A directory of that name is no file.
+        let c = fat16(
+            32768,
+            0x3f2a_9c71,
+            "BACKOTTER",
+            &[dir("backotter", vec![file("stick.json", stick_json()), dir("settings.json", vec![]), dir("machines", three())])],
+        );
+        let (v, code) = doc(&linux_tree(&c, None));
+        assert_eq!((code, note_codes(&v)), (0, vec!["settings_unreadable".to_string()]));
+        assert!(v.arr_at(&["notes"])[0].get_str("text").unwrap().contains("is a directory"));
+    }
+
+    #[test]
+    fn settings_json_notes_unknown_keys_and_refuses_a_password_in_a_url() {
+        let text = format!(
+            "{{\"format\": \"backotter-settings\", \"schema\": 1, \"name\": \"n\", \"colour\": \"red\", \"_note\": 1, \"machines\": {{\"{LOVELACE}\": {{\"repository_url\": \"sftp://me:hunter2@nas2/l\", \"keyboard\": \"de\"}}, \"{BABBAGE}\": {{\"repository_url\": \"sftp://nas2/b ab\"}}, \"2d3e4f5a-6b7c-4d8e-9fa0-b1c2d3e4f5a6\": {{\"repository_url\": \"\"}}}}}}"
+        );
+        let v = settings_doc(&[("settings.json", text.as_bytes())]);
+        assert_eq!(
+            note_codes(&v),
+            [
+                "settings_unknown_keys",
+                "settings_url_refused",
+                "settings_url_refused",
+                "settings_url_refused"
+            ]
+        );
+        let texts: Vec<&str> = v.arr_at(&["notes"]).iter().filter_map(|n| n.get_str("text")).collect();
+        assert_eq!(
+            texts[0],
+            format!("backotter/settings.json has keys this bko-holt doesn't read, ignored: colour, machines.{LOVELACE}.keyboard")
+        );
+        assert!(texts[1].contains(LOVELACE) && texts[1].contains("holds a password"), "{}", texts[1]);
+        assert!(texts[2].contains(BABBAGE) && texts[2].contains("a blank or a control character"), "{}", texts[2]);
+        assert!(texts[3].contains("is empty"), "{}", texts[3]);
+        // The rest stands: the name is taken, the refused URLs aren't, and
+        // the password is nowhere in the document.
+        assert_eq!(v.str_at(&["stick", "name"]), Some("n"));
+        assert_eq!(urls(&v), OWN_URLS);
+        assert!(!v.compact().contains("hunter2"));
+        // Many unknown keys: the first 8 named, and how many more.
+        let keys: String = (0..11).map(|k| format!(", \"k{k}\": 1")).collect();
+        let (_, n) = parse_settings(format!("{{\"format\": \"backotter-settings\", \"schema\": 1{keys}}}").as_bytes()).unwrap();
+        assert!(n[0].get_str("text").unwrap().ends_with("k0, k1, k2, k3, k4, k5, k6, k7 and 3 more"));
+        // A key too long to name in full is cut.
+        let (_, n) = parse_settings(format!("{{\"format\": \"backotter-settings\", \"schema\": 1, \"{}\": 1}}", "é".repeat(100)).as_bytes()).unwrap();
+        assert!(n[0].get_str("text").unwrap().ends_with(&format!("{}…", "é".repeat(64))));
+    }
+
+    #[test]
+    fn an_older_sticks_settings_toml_is_never_read() {
+        let toml: &[u8] = b"format = \"backotter-settings\"\nschema = 1\nname = \"drawer stick\"\n";
+        // Only settings.toml: said so, nothing applied.
+        let v = settings_doc(&[("settings.toml", toml)]);
+        assert_eq!(note_codes(&v), ["settings_ignored"]);
+        let text = v.arr_at(&["notes"])[0].get_str("text").unwrap().to_string();
+        assert_eq!(text, "backotter/settings.toml, an older stick's settings, isn't read: this image reads backotter/settings.json, which this stick doesn't have, so no name and no repository_url override are applied");
+        assert!(v.at(&["stick", "name"]).is_some_and(Value::is_null));
+        assert_eq!(urls(&v), OWN_URLS);
+        // Neither: nothing to say.
+        let v = settings_doc(&[]);
+        assert!(note_codes(&v).is_empty());
+        // Both: settings.json is read, and settings.toml isn't mentioned.
+        let v = settings_doc(&[
+            ("settings.toml", toml),
+            ("settings.json", b"{\"format\": \"backotter-settings\", \"schema\": 1, \"name\": \"json\"}"),
+        ]);
+        assert!(note_codes(&v).is_empty());
+        assert_eq!(v.str_at(&["stick", "name"]), Some("json"));
+        // The copy made at boot reads the same files the same way: its
+        // settings.toml alone gives the same note, its settings.json the name.
+        let c = "/run/backotter/config/backotter";
+        for (json, name, codes) in [
+            (false, None, vec!["config_from_ram_copy", "settings_ignored"]),
+            (true, Some("in ram"), vec!["config_from_ram_copy"]),
+        ] {
+            let t = linux_tree(&config(three()), None);
+            toram(&t, false);
+            ram_copy(&t, &source(IMAGE_ID, "3F2A-9C71"));
+            std::fs::remove_file(t.p(&format!("{c}/settings.json"))).unwrap();
+            t.file(&format!("{c}/settings.toml"), toml);
+            if json {
+                t.file(
+                    &format!("{c}/settings.json"),
+                    format!("{{\"format\": \"backotter-settings\", \"schema\": 1, \"name\": \"in ram\", \"machines\": {{\"{LOVELACE}\": {{\"repository_url\": \"sftp://moved/l\"}}}}}}"),
+                );
+            }
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            assert_eq!(v.get_str("config_from"), Some("ram_copy"));
+            assert_eq!(note_codes(&v), codes);
+            assert_eq!(v.str_at(&["stick", "name"]), name);
+            assert_eq!(urls(&v)[0], if json { "sftp://moved/l" } else { OWN_URLS[0] });
+        }
     }
 
     /// `linux_tree` after `toram` (docs/design/rescue-ram.md, R3c): /cdrom a
@@ -3288,10 +3810,7 @@ mod tests {
         let c = "/run/backotter/config";
         t.file(&format!("{c}/source.json"), source)
             .file(&format!("{c}/backotter/stick.json"), stick_json())
-            .file(
-                &format!("{c}/backotter/settings.toml"),
-                "format = \"backotter-settings\"\nschema = 1\n",
-            );
+            .file(&format!("{c}/backotter/settings.json"), SETTINGS_SHIPPED);
         let rows = [
             (
                 LOVELACE,
@@ -3371,7 +3890,7 @@ mod tests {
             .iter()
             .filter_map(|n| n.get_str("code"))
             .collect();
-        assert_eq!(notes, ["config_from_ram_copy", "settings_ignored"]);
+        assert_eq!(notes, ["config_from_ram_copy"]);
         let text = v.arr_at(&["notes"])[0].get_str("text").unwrap().to_string();
         assert!(
             text.contains("live-media=") && text.contains("2026-12-07T09:00:00Z"),
@@ -3420,11 +3939,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 notes,
-                [
-                    "config_from_ram_copy",
-                    "ram_copy_incomplete",
-                    "settings_ignored"
-                ],
+                ["config_from_ram_copy", "ram_copy_incomplete"],
                 "{bad}"
             );
         }
@@ -3477,20 +3992,19 @@ mod tests {
             n.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
             [
                 "config_from_ram_copy",
-                "settings_ignored",
                 "machines_not_install_ids",
                 "machines_over_limit"
             ]
         );
         // The stick's own words: 2 folders, and the 3 install IDs in the
         // copy with the 1 past them.
-        assert_eq!(n[2].1, not_install_ids_note(2).get_str("text").unwrap());
+        assert_eq!(n[1].1, not_install_ids_note(2).get_str("text").unwrap());
         assert_eq!(
-            n[2].1,
+            n[1].1,
             "2 directories in backotter/machines/ aren't named by an install ID (a UUID) and are left out"
         );
         assert_eq!(
-            n[3].1,
+            n[2].1,
             "backotter/machines/ has 4 machines: the first 64 by name are listed"
         );
         // No names ever reach a path or a row.
@@ -3504,7 +4018,7 @@ mod tests {
                     .iter()
                     .map(|(c, _)| c.as_str())
                     .collect::<Vec<_>>(),
-                ["config_from_ram_copy", "settings_ignored"],
+                ["config_from_ram_copy"],
                 "{none}"
             );
         }
@@ -3840,7 +4354,7 @@ mod tests {
             .iter()
             .filter_map(|n| n.get_str("code"))
             .collect();
-        assert_eq!(notes, ["settings_ignored", "machines_not_install_ids"]);
+        assert_eq!(notes, ["machines_not_install_ids"]);
         assert!(!jsonout::line(&v).contains("etc"));
         crate::testutil::golden_json("stick-json", "not-install-ids", &v);
     }
@@ -3881,9 +4395,9 @@ mod tests {
         // Two: cloned, or reinstalled under a new install ID: neither, said so.
         let (v, _) = doc(&linux_tree(&mk([lv, lv, ""]), Some(lv)));
         assert_eq!(mine(&v), [false, false, false]);
-        assert_eq!(codes(&v), ["settings_ignored", "this_computer_ambiguous"]);
+        assert_eq!(codes(&v), ["this_computer_ambiguous"]);
         assert!(
-            v.arr_at(&["notes"])[1]
+            v.arr_at(&["notes"])[0]
                 .get_str("text")
                 .unwrap()
                 .contains("2 machines")
@@ -3897,7 +4411,7 @@ mod tests {
         ] {
             let (v, _) = doc(&linux_tree(&mk([p, lv, ""]), Some(p)));
             assert_eq!(mine(&v), [false, false, false], "{p}");
-            assert_eq!(codes(&v), ["settings_ignored"], "{p}");
+            assert!(codes(&v).is_empty(), "{p}");
             assert_eq!(v.str_at(&["here", "dmi_uuid"]), Some(p));
         }
         assert!(

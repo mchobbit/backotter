@@ -41,17 +41,17 @@ rw)
 settings)
   mnt=/run/bko-cfg; mkdir -p $mnt
   mount -o ro "$part" $mnt || exit 1
-  python3 - $mnt/backotter/settings.toml <<'PY'; r=$?
-import sys, tomllib
-raw = open(sys.argv[1], "rb").read().decode()
-s = tomllib.loads(raw)
-assert (s["format"], s["schema"]) == ("backotter-settings", 1), s
-# What the comments tell a user to do, in an editor that adds a byte-order mark.
-edited = "\n".join(l[2:] if l.startswith(("# name", "# [machines", "# repository_url")) else l
-                   for l in raw.splitlines())
-e = tomllib.loads(("﻿" + edited).encode().decode("utf-8-sig"))
+  python3 - $mnt/backotter/settings.json <<'PY'; r=$?
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+s = json.loads(raw.decode("utf-8-sig"))
+assert (s["format"], s["schema"], s["name"], s["machines"]) == ("backotter-settings", 1, None, {}), s
+# What README.txt tells a user to do, saved by an editor that adds a byte-order mark.
+s["name"] = "drawer stick"
+s["machines"]["0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90"] = {"repository_url": "sftp://nas.local/backotter/lovelace"}
+e = json.loads(("\ufeff" + json.dumps(s, indent=2)).encode().decode("utf-8-sig"))
 assert e["name"] == "drawer stick" and len(e["machines"]) == 1, e
-print("parses as shipped and as edited per its comments")
+print("format backotter-settings, schema 1; parses as shipped and as edited per README.txt")
 PY
   umount $mnt; exit $r ;;
 esac

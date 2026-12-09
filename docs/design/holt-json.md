@@ -1021,7 +1021,7 @@ reads boot sectors only, the *Check* settled at RT10k).
  "config_from": "stick", "ram_copy": null,
  "image": {"image_id": "6f1c…", "platform": "linux", "built": "…", "system_schemas": [1], "dump_schemas": [1],
            "holt_features": ["no_commit_env", "…", "snapshot_layout"]},
- "stick": {"stick_id": "…", "name": null},
+ "stick": {"stick_id": "…", "name": "drawer stick"},
  "here": {"dmi_uuid": "5a6b…"},
  "machines": [
    {"install_id": "0b7e…", "path": "backotter/machines/0b7e…/system.json",
@@ -1035,7 +1035,7 @@ reads boot sectors only, the *Check* settled at RT10k).
     "layout": {"state": "present", "code": null, "bytes": null},
     "layouts_since": "2026-12-01T02:00:03Z"}
  ],
- "notes": [{"code": "settings_ignored", "text": "backotter/settings.toml isn't read yet …"}]}
+ "notes": [{"code": "settings_unknown_keys", "text": "backotter/settings.json has keys this bko-holt doesn't read, ignored: colour"}]}
 ```
 
 - **The boot disk** (`found_by`): Linux, the disk casper mounted at
@@ -1067,7 +1067,8 @@ reads boot sectors only, the *Check* settled at RT10k).
   `/.disk/…` elsewhere.
 - **The copy made at boot** (`config_from`, `ram_copy`; rescue-ram.md,
   R5): on Linux, key-access copies the config partition's stick.json,
-  settings.toml and each machine's system.json, system.prev.json and
+  settings.json (settings.toml too, an older stick's, so the copy gives
+  the stick's note) and each machine's system.json, system.prev.json and
   their `.sha256` into `/run/backotter/config/` (`stick.rs`'s
   `RAM_COPY`, root only), each within the limit below, with
   `source.json` (format `backotter-config-copy`: `partuuid`,
@@ -1169,11 +1170,36 @@ only when it is a UUID), a string field over 4 KiB
   and UTC.  The 16 KiB limit holds for either.
   `password_hint` is system.json's top-level `password_hint`
   (rescue-screens' open question 2; the key is `stick.rs`'s `HINT_KEY`).
-- `settings.toml` overrides need a TOML reader in bko-holt (open
-  question 4).  Until that's decided, `stick --json` ignores
-  `settings.toml` and says so in a `notes` entry (`settings_ignored`):
-  `stick.name` is null (the name is settings.toml's) and no
-  `repository_url` override is applied (decided at RT10k, as written here).
+- `stick.name` and each row's `repository.url` take the stick's
+  `backotter/settings.json` into account (open question 4, built
+  2026-12-09; stick-config.md's "settings.json, and editing by hand"),
+  read like stick.json (the same 64 KiB limit; on the copy made at boot,
+  the copy's), with the crate's own `json.rs`, a UTF-8 byte-order mark
+  skipped.  `name` is its `name` (null for none or `""`; at most
+  `stick.rs`'s `NAME_MAX`, 128 bytes, no control character).  A row whose
+  install ID has `machines[ID].repository_url` (IDs compared without
+  regard to case) takes it as its `repository.url`; its `kind` stays when
+  the URL starts with that kind and a colon (`sftp:`), else null; a row
+  with no `repository` gets one.  The URL is passed on as a system.json's
+  is (at most `FIELD_MAX`), and refused, with the note
+  `settings_url_refused` naming the machine (never the URL), when it is
+  empty, has a blank or a control character, or holds a password (load's
+  `repo_has_password`); that machine's own URL stands and the rest of the
+  file applies.  Keys starting with `_` are ignored without a word; any
+  other key this bko-holt doesn't read is the note
+  `settings_unknown_keys` (the first 8 named), not an error.  A file that
+  can't be read (too big, not UTF-8, not JSON: "at line L (byte B)" of
+  the file as it is), isn't `backotter-settings` schema 1, or breaks the
+  schema (a `name` that isn't a string or null, `machines` not an object,
+  a key there that isn't an install ID, one twice, an entry that isn't an
+  object, a `repository_url` that isn't a string or null, a key twice in
+  the same object) gives nothing, fail closed: the note
+  `settings_unreadable` says why, `name` is null and no override applies;
+  the stick stays usable.  An older stick's `settings.toml` is never read
+  (nothing ever had a TOML reader): when it is there and settings.json
+  isn't, the note `settings_ignored` says so ("…isn't read: this image
+  reads backotter/settings.json…") and nothing applies.  No settings
+  file: no note.
 - Exit 0 when `config.state` is `ok`, 1 when not (the document says why),
   2 for bad arguments (`bko-holt-error`).  Allowed under
   `BKO_HOLT_NO_COMMIT` (it reads only).  `--sysroot DIR` reads a Linux
@@ -5053,7 +5079,7 @@ Fixed 2026-11-26, after two reviews of 547cec4 and 06f154f ("holt, rescue: revie
   again with the focus on the machine picked (`mod.rs`'s
   `machine_focus`), not on the first row.  Shell does the same.
 - **bko-rescue, words:** a row `none` says "the file this stick keeps for
-  it (its system.json) carries none", not "its settings" (settings.toml
+  it (its system.json) carries none", not "its settings" (settings.json
   is).  `FROM_BACKUP` says a backup *can* hold its own copy of the
   layout, not that each one does.
 - **bko-holt, `stick_write`'s words** for `WithoutLayout` no longer say
@@ -5997,7 +6023,10 @@ Built 2026-12-07 (RT10N_FIX).
    passes it is open question 33.)
 4. **`stick --json` and `settings.toml`** (answered: approved 2026-12-09 by the user:
    the settings move to JSON, `settings.json`, with no TOML-subset reader;
-   stick-config.md says so; not built yet): a TOML-subset reader in
+   stick-config.md says so; built 2026-12-09: "bko-holt-stick" above, the
+   image's `stick/config-partition/settings.json`, marker.py's check,
+   key-access's copy and each platform's `config-settings` boot check, at
+   the next image round): a TOML-subset reader in
    bko-holt (rescue-tui's open question 4), or settings in JSON?  Until
    then (RT10k, as specified): ignored, with the note `settings_ignored`;
    the stick's name is null and no `repository_url` override applies.
@@ -6411,7 +6440,7 @@ Built 2026-12-07 (RT10N_FIX).
     and system.json is readable without the password.  The keyboard
     offer names them after the backup's own ("Its desktop also had
     ...").  *Recommended:* the backup tool doesn't pass the flag until a
-    `settings.toml` key turns it on (open question 4 first), so the
+    `settings.json` key turns it on (open question 4, built), so the
     offer rests on `canonical` alone, as today.  Or always pass it: the
     offer's second line works for every machine, and a German desktop
     over a US console is caught.

@@ -117,9 +117,8 @@ What changes from the memstick:
   holds only 384 bytes while the system is busy, dropping the rest.
   `checks.sh` turns line editing off first and keeps each line under 300
   characters, putting longer logic in scripts it writes with here-documents.
-- **No Python, no TOML parser** in the base system.  The checks read JSON
-  with `flua` (FreeBSD's Lua, with libucl) and only grep `settings.toml`'s
-  format and schema lines; the Linux image's check parses it.
+- **No Python** in the base system.  The checks read JSON, `settings.json`'s
+  format and schema among it, with `flua` (FreeBSD's Lua, with libucl).
 - On the serial console root's `.profile` runs `resizewin`, which waits a
   second for a terminal that doesn't answer ("resizewin: timeout reading from
   terminal").  Harmless.

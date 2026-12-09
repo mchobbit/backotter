@@ -1,0 +1,7 @@
+{
+  "_help": "Settings you may edit: README.txt, at the top of this partition, says how. BackOtter ignores keys starting with _, such as this one.",
+  "format": "backotter-settings",
+  "schema": 1,
+  "name": null,
+  "machines": {}
+}

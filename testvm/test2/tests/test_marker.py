@@ -1,5 +1,6 @@
 """stick/marker.py's dump_schemas (holt-json.md's open question 11) and
-holt_features (open question 21), every platform's dump-schemas and
+holt_features (open question 21), its check of the shipped settings.json
+(open question 4), every platform's dump-schemas and
 holt-features boot checks (stick/PLATFORM/checks.sh), and the config
 partition's size: 256 MiB on every image, as each build script and bko-holt's
 room check take it (open question 13).
@@ -193,6 +194,46 @@ class Marker(unittest.TestCase):
                             os.path.join(self.tmp, "out")], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--holt-api", r.stderr)
+
+
+class Settings(unittest.TestCase):
+    """The shipped settings.json (stick-config.md's "settings.json, and
+    editing by hand"): marker.py checks it before it copies it, and refuses
+    one that isn't a backotter-settings document of schema 1."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bko_marker", MARKER)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        self.tmp = tempfile.mkdtemp(prefix="bko-settings-")
+        self.addCleanup(subprocess.run, ["rm", "-rf", self.tmp])
+
+    def check(self, text):
+        p = os.path.join(self.tmp, "settings.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.m.check_settings(p)
+
+    def test_shipped(self):
+        self.m.check_settings(os.path.join(STICK, "config-partition", "settings.json"))
+        self.assertFalse(os.path.exists(os.path.join(STICK, "config-partition", "settings.toml")))
+
+    def test_as_readme_txt_edits_it(self):
+        # README.txt's example, saved by an editor that adds a byte-order mark.
+        self.check("\ufeff" + json.dumps({"format": "backotter-settings", "schema": 1, "name": "drawer stick",
+                                           "machines": {"0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90":
+                                                        {"repository_url": "sftp://nas.local/backotter/lovelace"}}}))
+
+    def test_refused(self):
+        good = {"format": "backotter-settings", "schema": 1, "name": None, "machines": {}}
+        for bad in ("{", "[]", json.dumps(dict(good, format="backotter-stick")), json.dumps(dict(good, schema=2)),
+                    json.dumps(dict(good, schema=True)), json.dumps(dict(good, name=3)),
+                    json.dumps(dict(good, machines=[])), json.dumps(dict(good, colour="red")),
+                    json.dumps(dict(good, machines={"lovelace": {}})),
+                    json.dumps(dict(good, machines={"0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90": {"repository_url": 1}}))):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                self.check(bad)
 
 
 HEREDOC = re.compile(r"^cat >(/tmp/\S+) <<'EOF'\n(.*?)^EOF\n", re.M | re.S)

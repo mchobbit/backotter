@@ -5,8 +5,7 @@
 # disk holding the root file system only (its GEOM label's provider, e.g.
 # da0s2a, gives the disk), as the marker describes it.  "rw" also checks
 # stick.json, writes a file and reads it back after remounting.  "settings"
-# can't parse TOML (the base system has no parser), so it checks the file's
-# format and schema lines; the Linux image's check parses it.
+# reads settings.json's format and schema with flua (/tmp/bko-json.lua).
 cat >/tmp/bko-config.sh <<'EOF'
 mode=${1:-find}
 root=$(mount -p | awk '$2 == "/" { print $1 }')
@@ -38,8 +37,8 @@ rw)
 settings)
   mkdir -p $mnt
   mount -t msdosfs -o ro "$part" $mnt || exit 1
-  f=$mnt/backotter/settings.toml
-  grep -qx 'format = "backotter-settings"' $f && grep -qx 'schema = 1' $f && test -s $mnt/README.txt; r=$?
+  f=$mnt/backotter/settings.json
+  test "$(/usr/libexec/flua /tmp/bko-json.lua $f format schema)" = "backotter-settings 1" && test -s $mnt/README.txt; r=$?
   test $r -eq 0 && echo "format backotter-settings, schema 1; README.txt there"
   umount $mnt; exit $r ;;
 esac

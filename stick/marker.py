@@ -10,9 +10,10 @@ Writes into OUT_DIR (see docs/design/stick-config.md):
   stick.json       the stick's identity, as shipped (stick_id null)
   config.img       256 MiB of FAT16 labelled BACKOTTER, with a random volume
                    serial, holding backotter/stick.json, an empty
-                   backotter/machines/, and backotter/settings.toml and
-                   README.txt from config-partition/; the image builder makes
-                   it partition N
+                   backotter/machines/, and backotter/settings.json and
+                   README.txt from config-partition/ (settings.json checked
+                   against its schema first); the image builder makes it
+                   partition N
 and prints the image ID.  --zfs-features is OpenZFS's own list for the
 release (/usr/share/zfs/compatibility.d/openzfs-X.Y); without --zfs-version
 the marker says the image has no OpenZFS.  --holt-api is what the image's
@@ -40,7 +41,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import tomllib
 import uuid
 
 # Every image's, since 2026-11-26 (holt-json.md's open question 13): a
@@ -83,6 +83,42 @@ def write_json(path: str, doc: dict) -> None:
     with open(path, "w") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")
+
+
+def check_settings(path: str) -> None:
+    """Dies unless PATH is a settings.json as stick-config.md's "settings.json,
+    and editing by hand" says: a backotter-settings document of schema 1 (a
+    UTF-8 byte-order mark allowed), its name null or a string, its machines
+    an object of install IDs, each with a repository_url that is null or a
+    string; keys starting with _ are ignored."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        die(f"{path}: {e}")
+    if not isinstance(doc, dict) or doc.get("format") != "backotter-settings":
+        die(f"{path}: not a backotter-settings document")
+    if doc.get("schema") != 1 or isinstance(doc.get("schema"), bool):
+        die(f"{path}: schema {doc.get('schema')!r}, not 1")
+    known = {"format", "schema", "name", "machines"}
+    extra = sorted(k for k in doc if k not in known and not k.startswith("_"))
+    if extra:
+        die(f"{path}: unknown keys {extra}")
+    if not (doc.get("name") is None or isinstance(doc["name"], str)):
+        die(f"{path}: name is neither null nor a string")
+    machines = doc.get("machines")
+    if machines is None:
+        return
+    if not isinstance(machines, dict):
+        die(f"{path}: machines isn't an object")
+    for k, v in machines.items():
+        if k.startswith("_"):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", k):
+            die(f"{path}: machines has {k!r}, not an install ID")
+        if not isinstance(v, dict) or not (v.get("repository_url") is None
+                                           or isinstance(v["repository_url"], str)):
+            die(f"{path}: machines.{k} isn't an object whose repository_url is null or a string")
 
 
 def holt_api(path: str, unnamed_ok: bool = False) -> tuple[list[int], list[str] | None]:
@@ -194,10 +230,9 @@ def main() -> int:
     write_json(stick_json, {"format": "backotter-stick", "schema": 1,
                             "image_id": image_id, "stick_id": None})
 
-    settings = os.path.join(HERE, "config-partition", "settings.toml")
+    settings = os.path.join(HERE, "config-partition", "settings.json")
     readme = os.path.join(HERE, "config-partition", "README.txt")
-    with open(settings, "rb") as f:
-        tomllib.load(f)     # the shipped text must parse
+    check_settings(settings)    # the shipped text must be a settings.json
 
     img = os.path.join(a.out_dir, "config.img")
     if os.path.exists(img):

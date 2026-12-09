@@ -157,7 +157,8 @@ then starts from nothing.
 At boot, right after `key-access` (or in the same unit), copy these from the config partition
 to `/run/backotter/config/` (tmpfs, mode 700, root only):
 
-- `backotter/stick.json` and `backotter/settings.toml`;
+- `backotter/stick.json` and `backotter/settings.json` (and an older stick's `settings.toml`,
+  so the copy gives the note the stick would: holt-json.md's open question 4);
 - `backotter/machines/<install-id>/system.json`, `system.prev.json` and their `.sha256`.
 
 Copy nothing else: not `bin/`, `reports/`, `realworld/`, `restore-logs/`, `authorized_keys`
@@ -238,7 +239,9 @@ High effort.
 ## What S6 built
 
 - **R5a**, `key-access`: while it has the partition mounted (read-only,
-  once), `copy_config` copies `backotter/stick.json`, `settings.toml` and
+  once), `copy_config` copies `backotter/stick.json`, `settings.json`
+  (and `settings.toml`, an older stick's, since holt-json.md's open
+  question 4) and
   each install-ID directory's `system.json`, `system.prev.json` and their
   `.sha256` (the first 64 by name) into a new 0700 directory, put in place
   whole as `/run/backotter/config/`, every file 0600.  Each file keeps

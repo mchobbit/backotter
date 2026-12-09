@@ -95,7 +95,7 @@ anything else it shows:
 | D2 | Which GRUB entries | **Plain + serial console** (5 entries in all); safe graphics through the menu item | Also a safe-graphics backup entry (6 entries); one "Back up" submenu holding all three |
 | D3 | After PASS | **Wait for Enter, then power off** | Power off by itself after 60 s; back to the menu |
 | D4 | A countdown before starting | **None** | "Starting in 10 s, any key cancels" |
-| D5 | Keyboard layout for the password | **As today** (the image's US layout), named on the password screen | A `keyboard =` setting in settings.toml (a later change) |
+| D5 | Keyboard layout for the password | **As today** (the image's US layout), named on the password screen | A `keyboard` key in settings.json (a later change) |
 
 On D5: the restore types the password into a file on the same stick's
 console, so one person with one keyboard gets the same characters both

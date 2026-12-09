@@ -6,7 +6,8 @@
 # partition at the same offset.  OpenBSD's base has no Python: the marker and
 # stick.json are read with sed, the FAT boot sector with dd and od.  "rw"
 # (mount_msdos has no -o sync: sync, then unmount) also checks stick.json, writes a file and reads it back after remounting;
-# "settings" only checks the format and schema lines (no TOML parser here).
+# "settings" only checks settings.json's format and schema (no JSON parser
+# here: the text with its blanks taken out).
 cat >/tmp/bko-config.sh <<'EOF'
 mode=${1:-find}
 src=$(mount | awk '$3 == "/" { print $1 }')
@@ -44,7 +45,9 @@ rw)
   ls $mnt/backotter | tr "\n" " "; umount $mnt; exit $r ;;
 settings)
   mount -t msdos -o ro $part $mnt || exit 1
-  grep -x 'format = "backotter-settings"' $mnt/backotter/settings.toml && grep -x 'schema = 1' $mnt/backotter/settings.toml; r=$?
+  f=$mnt/backotter/settings.json
+  t=$(tr -d ' \011\012\015' <$f); echo "$t" | grep -q '"format":"backotter-settings"' && echo "$t" | grep -Eq '"schema":1[,}]'; r=$?
+  test $r -eq 0 && echo "format backotter-settings, schema 1"
   umount $mnt; exit $r ;;
 esac
 EOF

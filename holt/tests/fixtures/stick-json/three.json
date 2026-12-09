@@ -141,11 +141,6 @@
       "layouts_since": null
     }
   ],
-  "notes": [
-    {
-      "code": "settings_ignored",
-      "text": "backotter/settings.toml isn't read yet (bko-holt has no TOML reader: holt-json.md, open question 4): its name and repository_url overrides are ignored"
-    }
-  ]
+  "notes": []
 }
 

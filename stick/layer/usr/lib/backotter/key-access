@@ -12,9 +12,10 @@
 # While the partition is mounted (read-only, once, and unmounted at once:
 # docs/design/rescue-ram.md, R5), it also copies the stick's settings into
 # RAM, /run/backotter/config/ (root only), for when the stick is pulled after
-# a run from RAM: backotter/stick.json, settings.toml, and each machine's
-# system.json, system.prev.json and their .sha256, nothing else (no keys, no
-# reports, no logs), each within the size bko-holt stick reads, and
+# a run from RAM: backotter/stick.json, settings.json (and an older stick's
+# settings.toml, so that the copy gives the note the stick would), and each
+# machine's system.json, system.prev.json and their .sha256, nothing else
+# (no keys, no reports, no logs), each within the size bko-holt stick reads, and
 # source.json, which partition the copy came from and which machine folders
 # it left out.  bko-holt stick reads the copy only once that stick is gone
 # (R5b); nothing writes it back.
@@ -105,6 +106,7 @@ copy_config() {
     new=$(mktemp -d "$run/config.new.XXXXXX") || return 1
     mkdir -m 700 "$new/backotter" "$new/backotter/machines" || { rm -rf "$new"; return 1; }
     if ! { copy_one "$top" stick.json "$new/backotter" "$small_max" &&
+        copy_one "$top" settings.json "$new/backotter" "$small_max" &&
         copy_one "$top" settings.toml "$new/backotter" "$small_max"; }; then
         rm -rf "$new"
         return 1

@@ -38,8 +38,8 @@ rw)
   ls $mnt/backotter | tr "\n" " "; umount $mnt; exit $r ;;
 settings)
   mount_msdos -o ro $part $mnt || exit 1
-  f=$mnt/backotter/settings.toml
-  grep -qx 'format = "backotter-settings"' $f && grep -qx "schema = 1" $f; r=$?
+  f=$mnt/backotter/settings.json
+  t=$(tr -d ' \011\012\015' <$f); echo "$t" | grep -q '"format":"backotter-settings"' && echo "$t" | grep -Eq '"schema":1[,}]'; r=$?
   test $r -eq 0 && echo "format backotter-settings, schema 1"
   umount $mnt; exit $r ;;
 esac

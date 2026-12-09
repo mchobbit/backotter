@@ -4,8 +4,9 @@
 # disk the root file system is on only, as the marker describes it.  NetBSD's
 # base has no blkid or Python, so the FAT boot sector is read with od and the
 # JSON with sed.  "rw" also checks stick.json, writes a file and reads it back
-# after remounting; "settings" checks the shipped settings.toml's format and
-# schema lines (there's no TOML parser here).
+# after remounting; "settings" checks the shipped settings.json's format,
+# schema and name (there's no JSON parser here: the text with its blanks
+# taken out).
 cat >/tmp/bko-config.sh <<'EOF'
 m=/.disk/backotter.json
 j() { sed -n "s/.*\"$1\": \"*\([^\",]*\)\"*,*$/\1/p" "$2" | head -n 1; }
@@ -42,9 +43,9 @@ rw)
   ls $mnt/backotter | tr "\n" " "; umount $mnt; exit $r ;;
 settings)
   mount -t msdos -r /dev/$part $mnt || exit 1
-  f=$mnt/backotter/settings.toml
-  grep -q '^format = "backotter-settings"' $f && grep -q '^schema = 1' $f && grep -q '^# name = ' $f
-  r=$?; test $r = 0 && echo "format, schema and the name example are there"
+  f=$mnt/backotter/settings.json
+  t=$(tr -d ' \011\012\015' <$f); echo "$t" | grep -q '"format":"backotter-settings"' && echo "$t" | grep -Eq '"schema":1[,}]' && echo "$t" | grep -q '"name":null'
+  r=$?; test $r = 0 && echo "format, schema and the name are there"
   umount $mnt; exit $r ;;
 esac
 EOF

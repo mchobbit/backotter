@@ -68,6 +68,25 @@
 # running system has /system, and the same disk's ESP at
 # MOUNTPOINT/@system/boot: the tree bko-holt's dump lists (mount_kdelinux
 # below).  vm-chroot runs commands in the composed system.
+# GNOME OS (docs/design/gnome-os.md: gnomeos51, gnomeos51-tpm), found by a
+# GPT partition named gnomeos_usr_* (a /usr slot) and one named root of a
+# DPS root type: no fstab (gpt-auto finds the root by type and label), so
+# MOUNTPOINT gets the root's btrfs top level (the running system's /; with
+# full-disk encryption, the LUKS2 volume in the partition is opened with
+# --key, the recovery key's file, vms/GUEST/recovery-key), the same disk's
+# ESP at /boot (gpt-auto's automount point: there is no /efi), and /usr
+# read-only: the erofs of the newest version with both its partitions
+# (gnomeos_usr_V, gnomeos_usr_v_V) and a UKI on the ESP with tries left, the
+# one systemd-boot boots, opened through dm-verity by the root hash its
+# PARTUUIDs make (gnomeos/slot.py; VM_MOUNT_GNOMEOS_SLOT=V: version V's).
+# /etc is its overlay's upper alone (the changes, with the whiteouts).
+# VM_MOUNT_GNOMEOS_USR=no leaves /usr out: the tree bko-holt dump backs up as
+# files (its /usr slots are raw partitions), which compare.py takes.
+# VM_MOUNT_GNOMEOS_ESP_OPTS: more mount options for the ESP (HoltTest1's
+# ht1.sh: the FAT time option load mounts it with, tz=UTC or time_offset=,
+# so its local times read here as load wrote them, whatever this host's
+# sys_tz; letters, digits and _=,.:- only).
+# vm-chroot puts /etc together.
 # Tiny Hat (docs/design/tinyhat.md: tinyhat64), found by its MBR disk id
 # 0x7417a700 and an XFS labelled TINYHAT as partition 2: there is no root
 # filesystem (/ is an overlay the initramfs makes of TINYHAT's
@@ -1287,6 +1306,66 @@ mount_kdelinux() {
     kdelinux_root=$found
 }
 
+# GNOME OS (above): a GPT partition named gnomeos_usr_* (a /usr slot) and one
+# named root of a DPS root type.  The root is the btrfs on it, or on the LUKS
+# volume in it (open_luks's vm-mount-PID-PARTITION: --key, the recovery
+# key's file).  Its top level at /, the same disk's ESP at /boot and, unless
+# VM_MOUNT_GNOMEOS_USR=no, /usr: the erofs of the slot gnomeos/slot.py picks
+# (VM_MOUNT_GNOMEOS_SLOT=V: version V's), through dm-verity by the root hash
+# its PARTUUIDs make, as the initrd opens it; a "dm" line for vm-umount.
+# Sets gnomeos_root, and gnomeos_usr to the version at /usr.
+gnomeos_root="" gnomeos_usr=""
+mount_gnomeos() {
+    local p n t found="" rootpart="" dev disk q esps=() slot v udev hdev hash name o=${VM_MOUNT_GNOMEOS_ESP_OPTS:-}
+    for p in "${parts[@]}"; do
+        n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
+        [[ $n == gnomeos_usr_* ]] && found=yes
+        [[ $n == root ]] || continue
+        t=$(blkid -p -s PART_ENTRY_TYPE -o value "$p" 2>/dev/null || true)
+        case ${t,,} in
+            4f68bce3-e8cd-4db1-96e7-fbcaf984b709|b921b045-1df0-41c3-af44-4c6f280d3fae)   # root-x86-64, root-arm64
+                [[ -z $rootpart ]] || { undo; die "GNOME OS: two root partitions ($rootpart, $p): one GNOME OS disk at a time"; }
+                rootpart=$p ;;
+        esac
+    done
+    [[ -n $found && -n $rootpart ]] || return 1
+    dev=$rootpart
+    if [[ $(blkid -s TYPE -o value "$rootpart" 2>/dev/null || true) == crypto_LUKS ]]; then
+        dev=/dev/mapper/vm-mount-$$-${rootpart##*/}
+        [[ -b $dev ]] || { undo; die "GNOME OS: the root ($rootpart) is LUKS-encrypted, and not open: --key the recovery key's file (vms/GUEST/recovery-key)"; }
+    fi
+    t=$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)
+    [[ $t == btrfs ]] || { undo; die "GNOME OS: the root ($dev) holds ${t:-nothing known}, not btrfs"; }
+    disk=$(lsblk -dno PKNAME "$rootpart")
+    for q in "${parts[@]}"; do
+        [[ $(lsblk -dno PARTTYPE,PKNAME "$q" 2>/dev/null | awk '{ print $1, $2 }') == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b $disk" ]] && esps+=("$q")
+    done
+    [[ ${#esps[@]} -eq 1 ]] || { undo; die "GNOME OS: ${#esps[@]} ESPs on the root's disk ($disk), not one"; }
+    mount_fs "$dev" "$mp" subvolid=5 || { undo; die "GNOME OS: could not mount $dev's top level"; }
+    [[ -d $mp/boot ]] || { undo; die "GNOME OS: the root has no /boot to mount the ESP at"; }
+    [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "GNOME OS: VM_MOUNT_GNOMEOS_ESP_OPTS: not mount options: $o"; }
+    mount_fs "${esps[0]}" "$mp/boot" "$o" || { undo; die "GNOME OS: could not mount the ESP (${esps[0]}${o:+ with -o $o})"; }
+    gnomeos_root=$dev
+    [[ ${VM_MOUNT_GNOMEOS_USR:-yes} != no ]] || return 0
+    slot=$(for q in "${parts[@]}"; do
+               [[ $(lsblk -dno PKNAME "$q" 2>/dev/null) == "$disk" ]] || continue
+               printf '%s %s %s %s\n' "$q" "$(blkid -p -s PART_ENTRY_TYPE -o value "$q" 2>/dev/null || echo -)" \
+                   "$(blkid -p -s PART_ENTRY_UUID -o value "$q" 2>/dev/null || echo -)" \
+                   "$(blkid -p -s PART_ENTRY_NAME -o value "$q" 2>/dev/null || echo -)"
+           done | python3 -I "$(dirname "$(realpath "$0")")/gnomeos/slot.py" "$mp/boot" ${VM_MOUNT_GNOMEOS_SLOT:+"$VM_MOUNT_GNOMEOS_SLOT"}) ||
+        { undo; die "GNOME OS: no /usr slot to mount (VM_MOUNT_GNOMEOS_USR=no mounts none)"; }
+    read -r v udev hdev hash <<<"$slot"
+    [[ -d $mp/usr ]] || { undo; die "GNOME OS: the root has no /usr to mount version $v's at"; }
+    name=vm-mount-$$-usr
+    veritysetup open "$udev" "$name" "$hdev" "$hash" ||
+        { undo; die "GNOME OS: veritysetup could not open version $v's /usr ($udev, its hash $hdev; dm-verity in this host's kernel?)"; }
+    echo "dm $name" >>"$state"
+    udevadm settle || true
+    mount -t erofs -o ro "/dev/mapper/$name" "$mp/usr" ||
+        { undo; die "GNOME OS: could not mount version $v's /usr (erofs in this host's kernel?)"; }
+    gnomeos_usr=$v
+}
+
 # SteamOS 3 (above): the tree by partition names, parents first.  The slot
 # is steamcl's choice from the ESP's SteamOS/conf/{A,B}.conf.  Two rootfs of
 # one fsid (two slots of one build, which Valve's updates write raw) can't be
@@ -1345,6 +1424,7 @@ if [[ -z $root && -n $tinyhat ]]; then
 fi
 # (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
 [[ -n $root ]] || { mount_abroot && root=$abroot_root; }
+if [[ -z $root ]] && mount_gnomeos; then root=$gnomeos_root; fi
 if [[ -z $root ]] && mount_kdelinux; then root=$kdelinux_root; fi
 for p in "${parts[@]}"; do
     [[ -z $root ]] || break
@@ -1441,10 +1521,11 @@ if command -v zpool >/dev/null; then
 fi
 
 # The guest's other filesystems, parents before children.
-[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $steamos || -n $tinyhat ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $gnomeos_root || -n $steamos || -n $tinyhat ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
 [[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
 [[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
 [[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
+[[ -z $gnomeos_root ]] || fstab_file=/dev/null       # mount_gnomeos did: GNOME OS has no fstab
 [[ -z $steamos ]] || fstab_file=/dev/null            # mount_steamos did: its fstab names by-partsets links only
 [[ -z $tinyhat ]] || fstab_file=/dev/null            # mount_tinyhat did: Tiny Hat's fstab is comments only
 # The spec fstab gives /: whatever else it names is on the root's device,
@@ -1586,6 +1667,10 @@ findmnt -R -n -o TARGET,SOURCE,FSTYPE "$mp" | sed 's/^/  /'
 [[ -z $ostree_dep ]] || echo "ostree: the default deployment is $ostree_dep (its etc/fstab mounted the rest)"
 [[ -z $abroot_present ]] || echo "ABRoot: the present root (the master grub.cfg's default) is $abroot_present, at /; the future root $abroot_future is at /part-future"
 [[ -z $kdelinux_root ]] || echo "KDE Linux: the btrfs top level (the running system's /system), with the ESP at /@system/boot; vm-chroot runs commands in the composed system"
+if [[ -n $gnomeos_root ]]; then
+    if [[ -n $gnomeos_usr ]]; then u="/usr of version $gnomeos_usr (dm-verity, read-only)"; else u="no /usr (VM_MOUNT_GNOMEOS_USR=no)"; fi
+    echo "GNOME OS: the root's btrfs top level at /, the ESP at /boot, $u; /etc is its overlay's upper alone (vm-chroot puts it together)"
+fi
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"
 [[ -z $tinyhat ]] || echo "Tiny Hat: no root filesystem (/ is an overlay of TINYHAT's tinyhat/root.sfs and THDATA's root-*/upper); its three partitions at /run/tinyhat/esp, /run/tinyhat/boot and /persist on a read-only tmpfs"

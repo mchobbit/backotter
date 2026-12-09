@@ -227,14 +227,24 @@ def detached(host, cmd, log, pidfile):
     return int(pid) if r.rc == 0 and pid.isdigit() else None
 
 
+def alive_test(pid, needle=None):
+    """The sh test (Linux /proc) that PID runs, with NEEDLE in its command line when
+    given.  A process inside execve() reads an empty /proc/PID/cmdline for a moment
+    (the old argv is gone, the new one not yet set up: the sh of a detached start
+    exec-ing its command, say), so an empty one is read again for up to 2 s before
+    it counts as not ours (a kernel thread's stays empty; a zombie's counts at once)."""
+    pid = int(pid)
+    if needle is None:
+        return f"test -d /proc/{pid}"
+    return (f"i=0; while c=$(tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null) && [ -z \"$c\" ] && [ $i -lt 40 ]"
+            f" && ! grep -qs '^State:[[:space:]]*Z' /proc/{pid}/status; do sleep 0.05; i=$((i+1)); done; printf '%s\\n' \"$c\" | grep -qF -- {shlex.quote(needle)}")
+
+
 def alive(host, pid, needle=None):
     """True while PID runs on HOST (and its command line holds NEEDLE, when given:
     against a reused PID)."""
     pid = int(pid)
-    if needle is None:
-        cmd = f"test -d /proc/{pid}"
-    else:
-        cmd = f"test -r /proc/{pid}/cmdline && tr '\\0' ' ' < /proc/{pid}/cmdline | grep -qF -- {shlex.quote(needle)}"
+    cmd = alive_test(pid, needle)
     if host == LOCAL and not os.path.isdir("/proc"):
         try:
             os.kill(pid, 0)

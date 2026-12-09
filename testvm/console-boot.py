@@ -4,7 +4,9 @@
 PASSPHRASE_FILE (without its final newline) at each prompt for it: Debian's
 "Please unlock disk NAME:" from cryptsetup-initramfs, FreeBSD's loader's
 "GELI Passphrase for DEVICE ", OpenBSD's boot loader's "Passphrase: "
-(softraid CRYPTO) at the start of a line, or "Enter passphrase".  It types
+(softraid CRYPTO) at the start of a line, "Enter passphrase", or
+systemd-cryptsetup's "Please enter recovery key for disk NAME:" (GNOME OS
+51's root, its TPM2 token unsealed by nothing on a new machine).  It types
 one key at a time, and one Enter more when typing got no output for 30 s.
 Exits with the command's status.
 
@@ -18,7 +20,7 @@ import sys
 import threading
 import time
 
-PROMPT = re.compile(rb"(?i)(please unlock disk [^\n]*:|geli passphrase for \S+|(?:^|\n)passphrase:|enter passphrase[^\n]*)\s*$")
+PROMPT = re.compile(rb"(?i)(please unlock disk [^\n]*:|geli passphrase for \S+|(?:^|\n)passphrase:|enter passphrase[^\n]*|enter recovery key for disk [^\n]*)\s*$")
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 NUDGE_S = 30
 

@@ -2938,9 +2938,10 @@ fn bios_grub_install_with_nilfs2_at_the_disk_end() {
 }
 
 /// `GRUB_BIOS_NILFS2` run on a file for the disk, with a blockdev that
-/// knows files: the command sees the last 4 KiB's magic cleared, the
-/// disk is as it was after, and the command's exit status is the
-/// script's.  Without the magic, the disk isn't written.
+/// knows files: the command sees the last 4 KiB's magic cleared (the
+/// cache flushed before each read and each write of it), the disk is as
+/// it was after, and the command's exit status is the script's.  Without
+/// the magic, the disk isn't written.
 #[test]
 fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
     let t = crate::testutil::Tree::new("grub-nilfs2");
@@ -3006,9 +3007,13 @@ fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
         assert_eq!(
             seen,
             format!(
-                "flush {}\n{}\n",
-                disk.display(),
-                if magic { "0000" } else { "1234" }
+                "flush {d}\n{}\n",
+                if magic {
+                    format!("flush {d}\n0000\nflush {d}\nflush {d}", d = disk.display())
+                } else {
+                    "1234".to_string()
+                },
+                d = disk.display()
             ),
             "{magic} {rc}"
         );
@@ -3021,6 +3026,96 @@ fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
             String::from_utf8_lossy(&o.stdout).contains("NILFS2 superblock"),
             magic,
             "{magic} {rc}"
+        );
+    }
+}
+
+/// `GRUB_BIOS_NILFS2` when the mounted NILFS2 writes its secondary
+/// superblock back while the command runs (a superblock commit that
+/// flips onto it: its in-memory copy has the magic; holt:zorin18 on
+/// clementi, t2h-20261209T0427-7ba7): a failed command runs again, the
+/// magic cleared again after a sync, three runs at most; a command that
+/// succeeded isn't run again; a failure with the magic still cleared isn't
+/// retried.  The cache is flushed before each write of the magic too, not
+/// only before each read: the `sync` after the last read commits a
+/// superblock through the partition, which dd's read-modify-write through
+/// the whole disk's stale cache would undo.  The disk ends as it was each
+/// time.
+#[test]
+fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
+    let t = crate::testutil::Tree::new("grub-nilfs2-back");
+    let d = t.p("/d");
+    t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
+    t.file("/bin/sync", &format!("#!/bin/sh\necho sync >> {}/log\n", d.display()));
+    for b in ["/bin/blockdev", "/bin/sync"] {
+        std::process::Command::new("chmod")
+            .arg("755")
+            .arg(t.p(b))
+            .status()
+            .unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        t.p("/bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let size = 65 * 1024;
+    let at = (size / 4096 - 1) * 4096;
+    let mut img = vec![0u8; size];
+    img[size - 1] = 0xaa;
+    img[at..at + 8].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0x34, 0x34]);
+    img[at + 8..at + 16].copy_from_slice(b"rest of ");
+    let disk = t.p("/d/disk");
+    let log = t.p("/d/log");
+    let cnt = t.p("/d/cnt");
+    // GRUB: logs the magic it sees; while cnt > 0, NILFS2 writes the
+    // magic back during the run, which then exits $1; else it exits $2.
+    let grub = format!(
+        "m=$(dd if={disk} bs=1 skip={o} count=2 status=none | od -An -tx1 | tr -d ' \\n'); echo \"grub $m\" >> {log}; n=$(cat {cnt}); \
+         if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {cnt}; printf 44 | dd of={disk} bs=1 seek={o} count=2 conv=notrunc status=none; exit \"$1\"; fi; exit \"$2\"",
+        disk = disk.display(),
+        log = log.display(),
+        cnt = cnt.display(),
+        o = at + 6
+    );
+    // (rewrites, exit when rewritten, exit otherwise) -> (status, runs)
+    for (n, rc_back, rc, want, runs) in [
+        (1, 1, 0, 0, 2),
+        (9, 1, 0, 1, 3),
+        (1, 0, 0, 0, 1),
+        (0, 1, 1, 1, 1),
+    ] {
+        t.file("/d/disk", &img);
+        t.file("/d/cnt", format!("{n}\n").as_bytes());
+        let _ = std::fs::remove_file(&log);
+        let o = std::process::Command::new("sh")
+            .args([
+                "-c",
+                GRUB_BIOS_NILFS2,
+                "sh",
+                disk.to_str().unwrap(),
+                "sh",
+                "-c",
+                &grub,
+                "grub",
+                &rc_back.to_string(),
+                &rc.to_string(),
+            ])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let what = format!("{n} {rc_back} {rc}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.status.code(), Some(want), "{what}");
+        let seen = std::fs::read_to_string(&log).unwrap();
+        // The last run's magic still cleared (fewer rewrites than runs): put back.
+        let run = "sync\nflush\ngrub 0000\nflush\n";
+        let back = if n < runs { "flush\n" } else { "" };
+        assert_eq!(seen, format!("flush\n{}{back}", run.repeat(runs)), "{what}");
+        assert_eq!(std::fs::read(&disk).unwrap(), img, "{what}: the disk changed");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).contains("its magic cleared again"),
+            runs > 1,
+            "{what}"
         );
     }
 }

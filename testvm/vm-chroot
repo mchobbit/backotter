@@ -45,6 +45,13 @@
 # and an /etc layer (kdelinux/version.py): the one last booted, and not an
 # update still to be booted first, whose /etc layer is made at that boot.
 # /usr is the image's, read-only: nothing installs or rebuilds here.
+# GNOME OS (vm-mount put the root's btrfs top level at MOUNTPOINT, the ESP at
+# /boot and a version's /usr, read-only, at /usr): /etc is the overlay the
+# guest boots with, its base confext's etc
+# (usr/lib/confexts/gnomeos-base-config/etc) under the root's etc as upper,
+# with workdir MOUNTPOINT/.systemd-etc-workdir and redirect_dir=on, as
+# systemd-confext mounts it; on a read-only mount the upper is a second lower
+# layer, as for ABRoot.  /usr is the image's: nothing installs or rebuilds.
 # SteamOS 3 (vm-mount put one slot's rootfs at MOUNTPOINT, its /etc the raw
 # lower): /etc is the overlay the guest boots with, lowerdir MOUNTPOINT/etc,
 # upperdir and workdir MOUNTPOINT/var/lib/overlays/etc/{upper,work}; on a
@@ -73,11 +80,12 @@ if [[ ! -e $mp/etc/fstab && ! -L $mp/etc/fstab && -d $mp/ostree/deploy ]]; then
     ostree=$(python3 "$here/ostree_paths.py" default "$mp") || die "$mp holds ostree deployments, but no default one"
     root=$mp/$ostree
 fi
-mounted=()
+mounted=() remove_after=()
 added_policy=no
 cleanup() {
     local i
     for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do umount "${mounted[i]}" || true; done
+    for i in "${remove_after[@]}"; do rm -rf -- "$i"; done
     # (Not `&&`: a false test last would make it, under set -e, the exit status.)
     [[ $added_policy != yes ]] || rm -f "$root/usr/sbin/policy-rc.d"
 }
@@ -120,7 +128,25 @@ fi
 if [[ ! -e $mp/etc && -f $mp/run/tinyhat/boot/tinyhat/root.sfs ]]; then
     die "$mp is Tiny Hat's three partitions (run/tinyhat/esp, run/tinyhat/boot, persist), with no root filesystem to chroot into: its / is an overlay of run/tinyhat/boot/tinyhat/root.sfs (a squashfs) and persist/root-*/upper, which only its initramfs puts together; read the partitions where they are (unsquashfs -l, -cat for the image's files), or boot the guest"
 fi
-[[ -n $kdelinux || -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
+# GNOME OS (vm-mount's mode: no fstab; its /etc the overlay's upper alone),
+# before the checks below: they read the composed /etc.
+gnomeos=""
+if [[ ! -e $mp/etc/fstab && ! -L $mp/etc/fstab && -d $mp/boot/EFI/org.gnome.os ]]; then
+    mountpoint -q "$mp/usr" ||
+        die "$mp is GNOME OS with no /usr mounted (VM_MOUNT_GNOMEOS_USR=no?): vm-mount it with its /usr to run commands in it"
+    lower=$mp/usr/lib/confexts/gnomeos-base-config/etc
+    [[ -d $lower ]] || die "$mp is GNOME OS, but its /usr has no base confext (usr/lib/confexts/gnomeos-base-config/etc)"
+    if [[ ,$(findmnt -n -o OPTIONS --mountpoint "$mp"), == *,ro,* ]]; then
+        mount -t overlay overlay -o "ro,lowerdir=$mp/etc:$lower" "$mp/etc"
+    else
+        # (Not on the guest's disk at rest: the guest's own is gone at shutdown, so this one goes too.)
+        [[ -e $mp/.systemd-etc-workdir ]] || { mkdir "$mp/.systemd-etc-workdir"; remove_after+=("$mp/.systemd-etc-workdir"); }
+        mount -t overlay overlay -o "lowerdir=$lower,upperdir=$mp/etc,workdir=$mp/.systemd-etc-workdir,redirect_dir=on" "$mp/etc"
+    fi
+    mounted+=("$mp/etc")
+    gnomeos=yes
+fi
+[[ -n $kdelinux || -n $gnomeos || -e $root/etc/fstab || -L $root/etc/fstab ]] || die "$mp does not look like a mounted guest (run vm-mount first)"
 # The guest's machine, from its /bin/sh's ELF header (its links followed
 # inside the guest), against this host's: x86_64 62, aarch64 183.
 guest_machine=$(python3 -I -B -c '

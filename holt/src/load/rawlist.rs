@@ -174,8 +174,11 @@ pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 /// snapshot's listing for the restore stage's commands: None when there is
 /// nothing to look for, or nothing to look with (CELL: `may_list`).  EXE is
 /// the archiver's path, once the checks have found it to be `BackOtter`'s.
-/// A plan that would have the archiver ask for the password says the images weren't
-/// looked for instead; a run that writes asks, as its restore stage would.
+/// A plan that would have the archiver ask for the password says the images
+/// weren't looked for instead, with a CELL or without (--json, whose
+/// document and its text then say so as the text plan does; where the text
+/// plan lists but --json may not, they still differ: `may_list`); a run
+/// that writes asks, as its restore stage would.
 pub(crate) fn check(
     sys: &Sys,
     layout: &Layout,
@@ -193,7 +196,7 @@ pub(crate) fn check(
     {
         return None;
     }
-    let (exe, cell) = (exe?, cell?);
+    let exe = exe?;
     let asks = opts.password_file.is_none()
         && !PASSWORD_VARS
             .iter()
@@ -205,6 +208,7 @@ pub(crate) fn check(
         )));
         return None;
     }
+    let cell = cell?;
     let listed = cell.get_or_init(|| {
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);

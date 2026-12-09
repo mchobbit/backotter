@@ -765,6 +765,15 @@ class TestWiring(unittest.TestCase):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
         self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
 
+    def test_tree_binds_private(self):
+        # make_tree: each bind private before anything is mounted under it,
+        # so nothing propagates to the live system (SteamOS: the other slot
+        # over /var/mnt, which holds the drive at /var/mnt/bs1-backup).
+        t = (BS1 / "bs1-common").read_text()
+        body = t[t.index("\nmake_tree() {"):t.index("\n}\n", t.index("\nmake_tree() {"))]
+        self.assertRegex(body, r'must mount --bind "\$from" "\$dst"\n *must mount --make-private "\$dst"\n *must mount -o remount,bind,ro "\$dst"')
+        self.assertEqual(body.count("mount --bind"), 1)
+
     def test_verify(self):
         t = (BS1 / "bs1-verify").read_text()
         self.assertIn("is_ostree || is_abroot || is_steamos ||", t)
@@ -797,6 +806,36 @@ class TestWiring(unittest.TestCase):
         self.assertIn('echo a >"$U/bko-slot"', t)
         keep = t[t.index("keep=("):t.index(")", t.index("keep=("))]
         self.assertNotIn("bko-slot", keep)
+        # The lines are rsync patterns, never globbed by bash on the stick
+        # (S9: the stick's sshd_config.d/50-backotter.conf went in instead).
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["bash", "-c", "shopt -s nullglob\n" + keep + ')\nprintf "%s\\n" "${keep[@]}"'],
+                               capture_output=True, text=True, cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertIn("/etc/ssh/sshd_config.d/*", lines)
+            self.assertIn("/etc/ssh/bko_authorized_keys/*", lines)
+            self.assertIn("/etc/systemd/system/multi-user.target.wants/sshd.service", lines)
+        # The keep list's directory opaque in var-A's upper, with the lower's
+        # entries: a merged one made offline hangs 3.8's post-install (S9).
+        self.assertIn('cp -a "$L/atomic-update.conf.d/." "$d/"', t)
+        self.assertIn('os.setxattr(sys.argv[1], "trusted.overlay.opaque", b"y")', t)
+        self.assertLess(t.index('"trusted.overlay.opaque", b"y"'), t.index('>"$U/atomic-update.conf.d/bko.conf"'))
+
+    def test_bootstrap_qemu_bounded(self):
+        # The rehearsal: no SSH command without a bound, the update detached
+        # and polled, a dead guest's QEMU killed by its pid only.
+        t = (REALWORLD / "steamos-bootstrap-qemu.sh").read_text()
+        self.assertNotIn("timeout 4000", t)
+        self.assertIn('on() { on_t 120 "$@"; }', t)
+        self.assertIn("systemd-run --quiet --collect --unit=bko-update", t)
+        self.assertIn("update_wait 3600", t)
+        self.assertNotRegex(t, r"\b(pkill|killall|pgrep)\b")
+        self.assertRegex(t, r'kill "\$qemu_pid"')
+        self.assertIn("ForwardToConsole=yes", t)
+        # A failing assignment from a dead guest doesn't end the script (set -e).
+        for v in ("cur", "fa", "fb"):
+            self.assertRegex(t, rf"{v}=\$\(on root [^\n]*\) \|\| {v}=\"\"")
 
     def test_bootstrap_refuses(self):
         # Not the rescue stick, or not root: it stops before anything else.

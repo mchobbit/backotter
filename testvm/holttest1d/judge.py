@@ -7,7 +7,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
                 [--grow BYTES | --fit BYTES [--fit-pct PCT] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
-               [--kdelinux VERSION|newest]
+               [--kdelinux VERSION|newest] [--gnomeos]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -17,6 +17,11 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py kdelinux-others STATE.txt | kdelinux-oneshot VERSION
        judge.py kdelinux-baseline VERSION=STATE.txt...
        judge.py kdelinux-boot SRC-STATE.txt DST-STATE.txt VERSION
+       judge.py gnomeos-others STATE.txt | gnomeos-oneshot VERSION [BOOTCTL-LIST.json]
+       judge.py gnomeos-tpm RAW.txt | gnomeos-policy TPM-POLICY.txt
+       judge.py gnomeos-baseline VERSION=STATE.txt...
+       judge.py gnomeos-boot SRC-STATE.txt DST-STATE.txt VERSION
+       judge.py rawparts SRC.json DST.json
        judge.py --fit-plan BYTES [--fit-pct PCT] LAYOUT.json
 
 The fs form judges fsmeta.py's records of the source and the restored disk:
@@ -33,7 +38,12 @@ docs/design/qubes.md.  The kdelinux-* forms are ht1.sh's for a KDE Linux
 source's two-version boot (judge_kdelinux, KDELINUX_BOOT_KEYS): the versions to
 boot by set-oneshot after the default (others, newest first), the command
 (oneshot), the source's boots of each (baseline), and a restored boot held to
-the source's boot of that version (boot).
+the source's boot of that version (boot).  The gnomeos-* forms are the same
+for a GNOME OS source (judge_gnomeos, GNOMEOS_BOOT_KEYS: cells a and b of
+docs/design/gnome-os.md's HoltTest1), and gnomeos-policy sums up a TPM
+policy record (cells c and d).  The rawparts form holds the restored dump's
+raw GPT partitions (GN3) to the source's: each one's SHA-256 and size, an
+empty slot's GPT entry only (rawpart_diffs).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -88,6 +98,11 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                booted VERSION's etc_VERSION.mstack/rw/data is judged as etc/, @system/boot as
                boot/, other @system/X as X, a UKI without its counter; KDELINUX_KEPT's files
                must be the source's bytes
+--gnomeos      (fs form) the source is GNOME OS (GNOMEOS_SOURCE's comment; its rules
+               apply to any record that has GNOMEOS_SOURCE's files, and with the flag
+               a record without them is refused): the whole ESP at boot/ must be the
+               source's bytes, a UKI's counter rename aside, and the staged raw
+               images at .bko-holt/rawpart may be missing from the restored record
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -671,6 +686,478 @@ def judge_kdelinux(args):
         print(f"{len(bad)} differences; {args[3]}: " + ", ".join(KDELINUX_BOOT_KEYS))
         sys.exit(1 if bad else 0)
     sys.exit(f"judge.py: no such form {what}")
+
+
+def renamed_record(rec, fn):
+    """RECORD (a fsmeta record) with each path P renamed FN(P), its hard-link
+    groups too; where two paths would take one name (a UKI with a counter
+    beside one without), both keep their own."""
+    mapped = {p: fn(p) for p in rec}
+    taken = {}
+    for p, q in mapped.items():
+        taken.setdefault(q, []).append(p)
+    names = {p: (q if len(taken[q]) == 1 else p) for p, q in mapped.items()}
+    out = {}
+    for p, e in rec.items():
+        if e.get("links"):
+            e = dict(e, links=sorted(names.get(x) or fn(x) for x in e["links"]))
+        out[names[p]] = e
+    return out
+
+
+# A GNOME OS source (gnomeos51, gnomeos51-tpm; docs/design/gnome-os.md, GN7):
+# vm-mount's GNOME OS tree, as ht1.sh mounts it (VM_MOUNT_GNOMEOS_USR=no), is
+# the root's btrfs top level with the ESP at boot/ and /usr not mounted.  The
+# /usr slots are raw partitions: ht1.sh stages their images (bko-holt
+# rawpart-stage) and binds them at .bko-holt/rawpart/ for the backup, and
+# load writes them back to their partitions and leaves .bko-holt out of the
+# restored tree (GN3, GN4).  `judge.py fs` on such a source (GNOMEOS_SOURCE
+# in its record; --gnomeos says it must be one): those images and their
+# directory may be missing from the restored record, nothing else extra; the
+# whole ESP (shim, systemd-boot, the UKIs, loader/'s keys, credentials,
+# random-seed, entries.srel and boot-secret-mixin) must be byte for byte the
+# source's, with no BOOT_STAGE rule to excuse it: load runs no bootctl, no
+# ukify and no initramfs, and its boot stage writes only load's log and the
+# atimes back.  A UKI's boot counter (gnomeos_V+L-D.efi) is taken off its name
+# in both records (gnomeos_path; its bytes are still judged), and only when a
+# UKI was so renamed may the UKIs' directory's times move.  The source's
+# record must have GNOMEOS_REQUIRED, a UKI and a staged image.  The raw
+# partitions' bytes are judged on the dumps (`judge.py rawparts`), the boots
+# by the gnomeos-* forms.
+GNOMEOS_SOURCE = r"^boot/EFI/(org\.gnome\.os/shimx64\.efi|Linux/gnomeos_[^/]+\.efi)$"
+GNOMEOS_KEPT = r"^boot(/.*)?$"
+GNOMEOS_REQUIRED = ("boot/EFI/org.gnome.os/shimx64.efi", "boot/EFI/systemd/systemd-bootx64.efi", "etc/machine-id")
+GNOMEOS_UKI_PATH = re.compile(r"^(boot/EFI/Linux/gnomeos_[^/+]+)\+\d+(?:-\d+)?(\.efi(?:\.extra\.d(?:/.*)?)?)$")
+GNOMEOS_IMAGE = re.compile(r"^\.bko-holt/rawpart/[0-9A-Za-z-]+\.img$")
+GNOMEOS_STAGE = [
+    (r"^\.bko-holt/rawpart(/[0-9A-Za-z-]+\.img)?$", {"missing"},
+     "the raw partitions' images, staged for the backup at /.bko-holt/rawpart (bko-holt rawpart-stage): load writes them back to "
+     "their partitions, not as files, and leaves /.bko-holt out (their bytes: judge.py rawparts, on the dumps)"),
+    (r"^\.bko-holt$", {"missing"}, "/.bko-holt, made in the source for the raw images' mount point: load leaves it out of the restore"),
+]
+GNOMEOS_RENAMED = (r"^boot/EFI/Linux$", {"mtime (dirs)", "atime (dirs)"},
+                   "a UKI's boot counter renamed (systemd-boot, systemd-bless-boot) moves the UKIs' directory's times")
+
+
+def gnomeos_path(p):
+    """The path a GNOME OS tree's P is judged as: a UKI (and its addon
+    directory) without its boot counter, gnomeos_V+L-D.efi as gnomeos_V.efi."""
+    m = GNOMEOS_UKI_PATH.match(p)
+    return m.group(1) + m.group(2) if m else p
+
+
+def gnomeos_missing(before):
+    """What the source's record BEFORE lacks that a GNOME OS restore is judged on."""
+    out = [p for p in GNOMEOS_REQUIRED if before.get(p, {}).get("type") != "file"]
+    if not any(re.match(r"^boot/EFI/Linux/gnomeos_[^/]+\.efi$", p) and e.get("type") == "file" for p, e in before.items()):
+        out.append("boot/EFI/Linux/gnomeos_*.efi")
+    if not any(GNOMEOS_IMAGE.match(p) and e.get("type") == "file" for p, e in before.items()):
+        out.append(".bko-holt/rawpart/*.img (the staged raw partitions: ht1.sh's gnomeos_stage)")
+    return out
+
+
+GNOMEOS_SWAP_SIZE = re.compile(r"^(boot\.sysupdate\.gnomeos\.swap_files\.\d+|storage\.swaps\.\d+)\.size_bytes$")
+
+
+def gnomeos_swap_files(d):
+    """{loop device: backing file} of a flattened dump's
+    boot.sysupdate.gnomeos.swap_files ({} for a dump that isn't GNOME OS's)."""
+    out, i = {}, 0
+    while f"boot.sysupdate.gnomeos.swap_files.{i}.device" in d:
+        dev, f = d[f"boot.sysupdate.gnomeos.swap_files.{i}.device"], d.get(f"boot.sysupdate.gnomeos.swap_files.{i}.file")
+        if isinstance(dev, str) and dev and isinstance(f, str) and f:
+            out[dev] = f
+        i += 1
+    return out
+
+
+def gnomeos_swap_why(k, a, b):
+    """The dumps' form: why field K of the flattened dumps A (source) and B
+    (restored) may differ, when it is the size of GNOME OS's swap file; None
+    for any other field.  51.1-66 remakes /swap/default-swap at every boot,
+    sized from that boot's RAM, and swaps on it through a loop device
+    (gnome-os.md "What GN6 found"), so each live dump sees the size its own
+    boot made (gn7a gnomeos51: 32768 bytes more on the restored boot of the
+    same 8 GiB guest).  Only size_bytes, of a swap both dumps'
+    boot.sysupdate.gnomeos.swap_files name as the same loop device and
+    backing file: that entry's, and storage.swaps' entry for that loop
+    device.  The rest of the swap is compared as ever; the file's bytes are
+    judge.py fs's, the loop devices IGNORED's."""
+    m = GNOMEOS_SWAP_SIZE.match(k)
+    if not m or not all(isinstance(d.get(k), int) and not isinstance(d.get(k), bool) for d in (a, b)):
+        return None
+    files = gnomeos_swap_files(a)
+    if not files or files != gnomeos_swap_files(b):
+        return None
+    p, dev = m.group(1), a.get(m.group(1) + ".device")
+    if dev not in files or any(d.get(p + ".device") != dev for d in (a, b)):
+        return None
+    if p.startswith("storage.") and any(d.get(p + ".file") != f"/dev/{dev}" for d in (a, b)):
+        return None
+    if p.startswith("boot.") and any(d.get(p + ".file") != files[dev] for d in (a, b)):
+        return None
+    return ("GNOME OS remakes its swap file at every boot, sized from that boot's RAM (/swap/default-swap on a loop device: "
+            "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
+
+
+# A GNOME OS boot's state, as ht1.sh's GNOMEOS_STATE prints it: one "KEY
+# VALUE" line each, IMAGE_VERSION (/usr/lib/os-release), /usr's slot (its
+# dm-verity device's slaves, "GPTNAME=PARTUUID" each, sorted), the command
+# line's usrhash=, systemd-boot's LoaderEntrySelected, the UKIs on the ESP
+# and /proc/cmdline.  ht1.sh boots the source's default and each other
+# version (bootctl set-oneshot), then the restored disk alone the same way;
+# `judge.py gnomeos-boot` holds each restored boot to the source's boot of
+# that version (GN7: cells a and b).
+GNOMEOS_BOOT_KEYS = ("image_version", "usr", "usrhash", "entry", "ukis", "cmdline")
+GNOMEOS_VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._~^-]*$")
+GNOMEOS_UKI = re.compile(r"^gnomeos_([0-9A-Za-z][0-9A-Za-z._~^-]*?)(?:\+\d+(?:-\d+)?)?\.efi$")
+
+
+def gnomeos_state(text):
+    """A GNOME OS boot's state (GNOMEOS_STATE's lines) as KEY -> VALUE; the first of a key wins."""
+    out = {}
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        if k in GNOMEOS_BOOT_KEYS:
+            out.setdefault(k, v.strip())
+    return out
+
+
+def gnomeos_version_key(v):
+    """A version's sort key, newest last: its digit runs as numbers, other runs as text (51.1 < 51.1-66 < 51.2)."""
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.findall(r"\d+|[A-Za-z]+", v)]
+
+
+def gnomeos_versions(state):
+    """The versions with a UKI on the ESP (STATE's ukis), each once."""
+    out = []
+    for u in state.get("ukis", "").split():
+        m = GNOMEOS_UKI.match(u)
+        if not m:
+            raise ValueError(f"a UKI that isn't gnomeos_VERSION.efi: {u}")
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def gnomeos_others(state):
+    """The versions other than the booted one that have a UKI, newest first:
+    the order ht1.sh boots them in by set-oneshot.  ValueError when STATE has
+    no booted version or no UKI of it."""
+    booted = state.get("image_version", "")
+    if not GNOMEOS_VERSION.match(booted) or booted == "none":
+        raise ValueError(f"no IMAGE_VERSION in the boot's state ({booted or 'none'})")
+    vs = gnomeos_versions(state)
+    if booted not in vs:
+        raise ValueError(f"the booted {booted} has no UKI on the ESP ({state.get('ukis') or 'none'})")
+    return sorted((v for v in vs if v != booted), key=gnomeos_version_key, reverse=True)
+
+
+def gnomeos_oneshot(version, entries=None):
+    """The command that boots VERSION's UKI once.  systemd-boot's entry ID is
+    the UKI's file name without its boot counter, and a UKI of several
+    profiles (GNOME OS 51's main and "Safe mode") is an entry each, the ones
+    after the first with "@PROFILE" after it: with ENTRIES (`bootctl list
+    --json=short`'s list) the ID is the one listed for VERSION's UKI's first
+    profile, else gnomeos_VERSION.efi.  ValueError for anything but a
+    version's characters, or an ID of others: it goes into a shell over SSH."""
+    if not GNOMEOS_VERSION.match(str(version)):
+        raise ValueError(f"not a GNOME OS version: {version!r}")
+    want = f"gnomeos_{version}.efi"
+    if entries is None:
+        return f"bootctl set-oneshot {want}"
+    ids = [str(e.get("id") or "") for e in entries if isinstance(e, dict)]
+    mine = [i for i in ids if gnomeos_entry(i) == want]
+    if not mine:
+        raise ValueError(f"bootctl list has no entry of {want} ({', '.join(ids) or 'no entries'})")
+    first = sorted(mine, key=lambda i: ("@" in i and not i.endswith("@0"), mine.index(i)))[0]
+    if not re.fullmatch(r"[0-9A-Za-z._~^+@-]+", first):
+        raise ValueError(f"not an entry ID to hand a shell: {first!r}")
+    return f"bootctl set-oneshot {first}"
+
+
+def gnomeos_entry(entry):
+    """A systemd-boot entry ID as its UKI's file name: no "@PROFILE", no boot counter."""
+    e = str(entry or "").split("@", 1)[0]
+    return re.sub(r"\+\d+(?:-\d+)?(\.efi)$", r"\1", e)
+
+
+def gnomeos_roothash_uuids(h):
+    """The DPS PARTUUIDs of a /usr slot whose root hash is H (64 hex digits):
+    the data partition's is its first 128 bits, the verity partition's its
+    last 128 (systemd-repart; GN4's gnomeos-check).  None for no root hash."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", h or ""):
+        return None
+    h = h.lower()
+    f = lambda x: f"{x[:8]}-{x[8:12]}-{x[12:16]}-{x[16:20]}-{x[20:32]}"
+    return f(h[:32]), f(h[32:])
+
+
+def gnomeos_boot_diffs(src, dst, version):
+    """What makes the restored boot DST (a state) not the source's boot SRC of
+    VERSION: SRC itself must be VERSION's boot (its IMAGE_VERSION, its entry
+    VERSION's UKI, /usr on gnomeos_usr_VERSION and gnomeos_usr_v_VERSION
+    whose PARTUUIDs are the halves of its usrhash=), and every
+    GNOMEOS_BOOT_KEYS value the same."""
+    out = []
+    if src.get("image_version") != version:
+        out.append(f"the source's boot of {version} says IMAGE_VERSION {src.get('image_version') or 'none'}")
+    m = GNOMEOS_UKI.match(gnomeos_entry(src.get("entry")))
+    if not m or m.group(1) != version:
+        out.append(f"the source's boot of {version} booted the entry {src.get('entry') or 'none'}, not gnomeos_{version}.efi")
+    usr = dict(x.split("=", 1) for x in src.get("usr", "").split() if "=" in x)
+    uu = gnomeos_roothash_uuids(src.get("usrhash"))
+    if uu is None:
+        out.append(f"the source's boot of {version} has no usrhash= on its command line ({src.get('usrhash') or 'none'})")
+    elif (usr.get(f"gnomeos_usr_{version}", "").lower(), usr.get(f"gnomeos_usr_v_{version}", "").lower()) != uu or len(usr) != 2:
+        out.append(f"the source's boot of {version} has /usr on {src.get('usr') or 'nothing'}, not gnomeos_usr_{version}={uu[0]} "
+                   f"and gnomeos_usr_v_{version}={uu[1]} (its usrhash= halves)")
+    for k in GNOMEOS_BOOT_KEYS:
+        if k not in src:
+            out.append(f"{k}: missing on the source's boot")
+        elif k not in dst:
+            out.append(f"{k}: missing on the restored boot")
+        elif src[k] != dst[k]:
+            out.append(f"{k}: {src[k]!r} -> {dst[k]!r}")
+    return out
+
+
+def gnomeos_baseline(states):
+    """What is wrong with the source's boots STATES (version -> state, the
+    default's and each one set-oneshot booted): each must be its version's
+    (gnomeos_boot_diffs against itself), all must list the same UKIs, and no
+    two may have one usrhash= (each version its own slot)."""
+    out = []
+    for v, s in sorted(states.items()):
+        out += gnomeos_boot_diffs(s, s, v)
+    if len({s.get("ukis") for s in states.values()}) > 1:
+        out.append("the boots list different UKIs: " + "; ".join(f"{v}: {s.get('ukis')}" for v, s in sorted(states.items())))
+    seen = {}
+    for v, s in sorted(states.items()):
+        h = s.get("usrhash")
+        if h in seen:
+            out.append(f"{seen[h]} and {v} both booted usrhash={h}")
+        seen.setdefault(h, v)
+    return out
+
+
+GNOMEOS_TPM_KEYS = re.compile(r"^(type|keyslots|tpm2[-_](pcrs|pcr-bank|pcrlock|pubkey[-_]pcrs|pin|primary-alg|policy-hash))$")
+
+
+def gnomeos_pcrs_in(v):
+    """The PCR numbers a JSON value names: each "pcr" (or "PCR") of an object anywhere in it."""
+    out = set()
+    stack = [v]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            for k, y in x.items():
+                if k.lower() == "pcr" and isinstance(y, int) and not isinstance(y, bool):
+                    out.add(y)
+                else:
+                    stack.append(y)
+        elif isinstance(x, list):
+            stack.extend(x)
+    return sorted(out)
+
+
+def gnomeos_tpm_record(raw):
+    """A TPM policy record from ht1.sh's GNOMEOS_TPM output RAW (its "== luks",
+    "== pcrlock-json", "== credentials" and "== predict" sections): the
+    LUKS2 header's token types; the systemd-tpm2 token's policy fields
+    (GNOMEOS_TPM_KEYS, never its sealed blob); the PCRs pcrlock.json names
+    and its SHA-256 (not its contents: an NV index's PIN, encrypted); the
+    ESP's credentials, SHA-256 each; the PCRs systemd-pcrlock predict
+    names.  Lines "KEY VALUE", as gnomeos_policy reads them.  A header may
+    follow the last section's text on its line: a command whose output lacks
+    a final newline (cryptsetup luksDump --dump-json-metadata's JSON, gn7a's
+    "}== enroll"); that text stays the last section's."""
+    import hashlib
+    sec, cur = {}, None
+    for line in raw.splitlines(keepends=True):
+        m = re.match(r"^(.*?)== (luks|enroll|pcrlock-json|credentials|predict)\s*$", line)
+        if m:
+            if cur and m.group(1):
+                sec[cur] += m.group(1) + "\n"
+            cur = m.group(2)
+            sec.setdefault(cur, "")
+            continue
+        if cur:
+            sec[cur] += line
+    out = []
+    def loads(t):
+        try:
+            return json.loads(t)
+        except ValueError:
+            return None
+    luks = loads(sec.get("luks", ""))
+    toks = [t for t in (luks.get("tokens") or {}).values() if isinstance(t, dict)] if isinstance(luks, dict) else []
+    # (Without cryptsetup: the token types systemd-cryptenroll's list of
+    # slots implies, "SLOT TYPE" lines: recovery, tpm2, fido2, pkcs11.)
+    enrolled = sorted(f"systemd-{m.group(1)}" for m in re.finditer(r"(?m)^\s*\d+\s+(recovery|tpm2|fido2|pkcs11)\s*$", sec.get("enroll", "")))
+    if isinstance(luks, dict):
+        out.append("tokens " + " ".join(sorted(str(t.get("type")) for t in toks)))
+    elif enrolled:
+        out.append("tokens " + " ".join(enrolled))
+    else:
+        out.append("tokens unread (no LUKS2 JSON from cryptsetup luksDump --dump-json-metadata, nor systemd-cryptenroll's list)")
+    for t in toks:
+        if t.get("type") == "systemd-tpm2":
+            out.append("tpm2-token " + json.dumps({k: v for k, v in sorted(t.items()) if GNOMEOS_TPM_KEYS.match(k)}, sort_keys=True))
+    lock = loads(sec.get("pcrlock-json", ""))
+    if lock is None:
+        out.append(f"pcrlock-json none ({' '.join(sec.get('pcrlock-json', '').split())[:200] or 'no section'})")
+    else:
+        out.append("pcrlock-json-pcrs " + json.dumps(gnomeos_pcrs_in(lock)))
+        out.append("pcrlock-json-sha256 " + hashlib.sha256(sec["pcrlock-json"].encode()).hexdigest())
+    for line in sec.get("credentials", "").splitlines():
+        m = re.match(r"^([0-9a-f]{64})\s+\*?(\S+)$", line)
+        if m:
+            out.append(f"credential {m.group(2).rsplit('/', 1)[-1]} {m.group(1)}")
+    if not any(x.startswith("credential ") for x in out):
+        out.append(f"credentials none ({' '.join(sec.get('credentials', '').split())[:200] or 'no section'})")
+    pred = loads(sec.get("predict", ""))
+    out.append("predict-pcrs " + (json.dumps(gnomeos_pcrs_in(pred)) if pred is not None
+                                  else f"not read ({' '.join(sec.get('predict', '').split())[:200] or 'no section'})"))
+    return out
+
+
+def gnomeos_policy(text):
+    """One line from a TPM policy record (ht1.sh's GNOMEOS_TPM_PY): the PCRs
+    each part of the systemd-tpm2 token's policy binds, and whether PCR 5
+    (the GPT, which a grown root changes) is among them.  The token's keys
+    are taken with "-" or "_" (systemd writes tpm2-pcrs, tpm2_pcrlock and
+    tpm2_pubkey_pcrs), pcrlock.json's PCRs as the recorder found them."""
+    tok = lock = pred = None
+    for line in text.splitlines():
+        k, _, v = line.partition(" ")
+        try:
+            if k == "tpm2-token" and tok is None:
+                tok = {a.replace("_", "-"): b for a, b in json.loads(v).items()}
+            elif k == "pcrlock-json-pcrs" and lock is None:
+                lock = json.loads(v)
+            elif k == "predict-pcrs" and pred is None and v.startswith("["):
+                pred = json.loads(v)
+        except (ValueError, AttributeError):
+            pass
+    if tok is None:
+        return "no systemd-tpm2 token recorded"
+    fmt = lambda xs: " ".join(str(x) for x in xs) if xs else "none"
+    pcrs, signed, uses = tok.get("tpm2-pcrs") or [], tok.get("tpm2-pubkey-pcrs") or [], bool(tok.get("tpm2-pcrlock"))
+    held = set(pcrs) | set(signed) | (set(lock or []) if uses else set())
+    if uses and lock is None:
+        five = "may be in the policy (pcrlock.json's PCRs unread)" if 5 not in held else "is in the policy"
+    else:
+        five = "is in the policy" if 5 in held else "is not in the policy"
+    return (f"PCR 5 {five}: the token binds PCRs {fmt(pcrs)}, a signed policy over {fmt(signed)}, pcrlock {str(uses).lower()}"
+            f"{' with pcrlock.json' + chr(39) + 's PCRs ' + fmt(lock) if uses and lock is not None else ''}"
+            f"; systemd-pcrlock predict: {fmt(pred) if pred is not None else 'not read'}")
+
+
+def judge_gnomeos(args):
+    """judge.py gnomeos-others STATE | gnomeos-oneshot VERSION [BOOTCTL-LIST.json] |
+    gnomeos-baseline VERSION=STATE... | gnomeos-boot SOURCE_STATE RESTORED_STATE VERSION |
+    gnomeos-tpm RAW.txt | gnomeos-policy TPM-POLICY.txt."""
+    def read(p):
+        with open(p) as f:
+            return gnomeos_state(f.read())
+    what = args[0]
+    try:
+        if what == "gnomeos-others":
+            for v in gnomeos_others(read(args[1])):
+                print(v)
+            sys.exit(0)
+        if what == "gnomeos-oneshot":
+            entries = None
+            if len(args) > 2:
+                with open(args[2]) as f:
+                    entries = json.load(f)
+                if not isinstance(entries, list):
+                    raise ValueError(f"{args[2]}: not bootctl list --json's list")
+            print(gnomeos_oneshot(args[1], entries))
+            sys.exit(0)
+    except (ValueError, OSError) as e:
+        sys.exit(f"judge.py {what}: {e}")
+    if what == "gnomeos-baseline":
+        bad = gnomeos_baseline({a.split("=", 1)[0]: read(a.split("=", 1)[1]) for a in args[1:]})
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} problems; {len(args) - 1} boots: " + ", ".join(a.split("=", 1)[0] for a in args[1:]))
+        sys.exit(1 if bad else 0)
+    if what == "gnomeos-boot":
+        bad = gnomeos_boot_diffs(read(args[1]), read(args[2]), args[3])
+        for b in bad:
+            print(f"DIFF {b}")
+        print(f"{len(bad)} differences; {args[3]}: " + ", ".join(GNOMEOS_BOOT_KEYS))
+        sys.exit(1 if bad else 0)
+    if what == "gnomeos-tpm":
+        with open(args[1], errors="replace") as f:
+            print("\n".join(gnomeos_tpm_record(f.read())))
+        sys.exit(0)
+    if what == "gnomeos-policy":
+        with open(args[1]) as f:
+            print(gnomeos_policy(f.read()))
+        sys.exit(0)
+    sys.exit(f"judge.py: no such form {what}")
+
+
+def rawpart_rows(d):
+    """A dump's raw partitions (GN3's storage.disks[].partitions[].raw_partition),
+    by PARTUUID (lower case): (partition, GPT name, type, raw_partition)."""
+    out = {}
+    for disk in (d.get("storage") or {}).get("disks") or []:
+        for p in disk.get("partitions") or []:
+            r = p.get("raw_partition")
+            if isinstance(r, dict):
+                out[str(p.get("uuid") or "").lower()] = (p.get("name"), p.get("partlabel"), str(p.get("type") or "").lower(), r)
+    return out
+
+
+def rawpart_diffs(src, dst):
+    """The raw partitions of the dumps SRC and DST (judge.py rawparts): each of
+    the source's must be in the restored dump under its PARTUUID, with its GPT
+    name, type and partition, and raw_partition's image, size_bytes, empty and
+    sha256 the source's: a slot's bytes as they were.  An empty slot (R6) is
+    its GPT entry only: no image and no SHA-256 on either side.  Returns
+    (differences, the byte-identical ones' names, the empty slots' names)."""
+    a, b = rawpart_rows(src), rawpart_rows(dst)
+    out, same, empty = [], [], []
+    if not a:
+        out.append("the source's dump has no raw partition")
+    for u, (name, label, typ, r) in sorted(a.items(), key=lambda x: str(x[1][0])):
+        if u not in b:
+            out.append(f"{name} ({label}, {u}): no raw partition of that PARTUUID in the restored dump")
+            continue
+        dname, dlabel, dtyp, s = b[u]
+        for k, x, y in (("partition", name, dname), ("GPT name", label, dlabel), ("type", typ, dtyp)):
+            if x != y:
+                out.append(f"{name} ({u}): its {k} {x!r} -> {y!r}")
+        for k in ("image", "size_bytes", "empty", "sha256"):
+            if r.get(k) != s.get(k):
+                out.append(f"{name} ({label}): raw_partition.{k} {r.get(k)!r} -> {s.get(k)!r}")
+        if r.get("empty") is True:
+            if r.get("image") is not None or r.get("sha256") is not None:
+                out.append(f"{name} ({label}): an empty slot with an image or a SHA-256 in the source's dump")
+            empty.append(label or name)
+        elif not re.fullmatch(r"[0-9a-fA-F]{64}", str(r.get("sha256") or "")):
+            out.append(f"{name} ({label}): no SHA-256 in the source's dump ({r.get('sha256')!r}): its bytes can't be judged")
+        elif not isinstance(r.get("size_bytes"), int) or r["size_bytes"] <= 0:
+            out.append(f"{name} ({label}): no size in the source's dump ({r.get('size_bytes')!r})")
+        else:
+            same.append(label or name)
+    for u in sorted(set(b) - set(a)):
+        out.append(f"{b[u][0]} ({b[u][1]}, {u}): a raw partition the source's dump hasn't")
+    return out, same, empty
+
+
+def judge_rawparts(src_path, dst_path):
+    """judge.py rawparts SRC.json DST.json: rawpart_diffs, a DIFF line each, exit 1 on any."""
+    bad, same, empty = rawpart_diffs(load_json(src_path), load_json(dst_path))
+    for x in bad:
+        print(f"DIFF {x}")
+    print(f"{len(bad)} differences; {len(same)} raw partitions byte for byte the source's (SHA-256 and size): {', '.join(same) or 'none'}"
+          f"; {len(empty)} empty slots, their GPT entries only{': ' + ', '.join(empty) if empty else ''}")
+    sys.exit(1 if bad else 0)
 
 
 # A Mageia source booting GRUB 2 without shim from its ESP at /boot/EFI
@@ -1637,7 +2124,8 @@ def root_alias_live(kind, p, before, after, diff, slots):
     return live
 
 
-def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None):
+def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
+             gnomeos=False):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -1655,6 +2143,16 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             before, after = kdelinux_record(before, kdelinux), kdelinux_record(after, kdelinux)
         except ValueError as e:
             sys.exit(f"judge.py fs: --kdelinux: {e}")
+    # GNOME OS (GNOMEOS_SOURCE's comment): its UKIs judged without their boot
+    # counters; renamed, the ones that lost or gained one.
+    gos = any(re.search(GNOMEOS_SOURCE, p) for p in before)
+    if gnomeos and not gos:
+        sys.exit(f"judge.py fs: --gnomeos is for a GNOME OS tree, and {src_path} has no boot/EFI/org.gnome.os/shimx64.efi nor boot/EFI/Linux/gnomeos_*.efi")
+    renamed = []
+    if gos:
+        mb, ma = {gnomeos_path(p) for p in before}, {gnomeos_path(p) for p in after}
+        renamed = sorted(p for p in set(before) ^ set(after) if gnomeos_path(p) != p and gnomeos_path(p) in mb & ma)
+        before, after = renamed_record(before, gnomeos_path), renamed_record(after, gnomeos_path)
     diff = fsmeta.differences(before, after)
     # rEFInd (PikaOS) is kept, not reinstalled: on a source that has it, its
     # ESP files and refind_linux.conf get no boot-stage excuse.
@@ -1676,6 +2174,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     elilo = any(re.search(ELILO_SOURCE, p) for p in before)
     copies = elilo_initrd_copies(before) if elilo else set()
     own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else []) + (KDELINUX_STAGE if kdelinux else [])
+    if gos:
+        own_stage = own_stage + GNOMEOS_STAGE + ([GNOMEOS_RENAMED] if renamed else [])
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
     real, allowed = {}, {}
@@ -1742,6 +2242,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         for p in OPENSUSE_REQUIRED:
             if before.get(p, {}).get("type") != "file":
                 real.setdefault("not in the source's record (openSUSE's shim and signed GRUB)", []).append(p)
+    if gos:
+        for p in gnomeos_missing(before):
+            real.setdefault("not in the source's record (GNOME OS's shim, systemd-boot, a UKI, the marker and the staged raw images)", []).append(p)
     if snapcore:
         for p in snapcore_missing(before):
             real.setdefault("not in the source's record (Ubuntu Core's seed, boot and snaps)", []).append(p)
@@ -1752,6 +2255,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
             or (elilo and re.search(ELILO_KEPT, q) and q not in copies) \
+            or (gos and re.search(GNOMEOS_KEPT, q) and not (renamed and q == "boot/EFI/Linux" and kind in GNOMEOS_RENAMED[1])) \
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
@@ -1838,6 +2342,12 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         held = [p for p in before if re.search(KDELINUX_KEPT, p)]
         print(f"kdelinux kept: {len(held)} paths of the ESP's loaders, UKIs and addons, the image files, the /etc layers (the booted {kdelinux} as etc/), "
               f"@system/etc and its snapshots held to the source's bytes; a UKI's counter rename is allowed, its bytes are not")
+    if gos:
+        held = [p for p in before if re.search(GNOMEOS_KEPT, p)]
+        images = [p for p in before if GNOMEOS_IMAGE.match(p)]
+        print(f"GNOME OS kept: {len(held)} paths of the ESP at boot/ (shim, systemd-boot, the UKIs, loader/) held to the source's bytes; "
+              f"{len(images)} staged raw images left out by load (their bytes judged on the dumps)"
+              f"{'; UKIs renamed by their boot counters: ' + ', '.join(renamed) if renamed else ''}")
     if opensuse:
         held = sorted(p for p in before if re.search(OPENSUSE_KEPT, p))
         print(f"openSUSE's shim and signed GRUB kept: {len(held)} paths of EFI/opensuse and EFI/boot held to the source's bytes: {', '.join(p.removeprefix('boot/efi/EFI/') for p in held)}")
@@ -3576,6 +4086,10 @@ def main():
         judge_qubes_check(*sys.argv[2:4])
     if sys.argv[1].startswith("kdelinux-"):
         judge_kdelinux(sys.argv[1:])
+    if sys.argv[1].startswith("gnomeos-"):
+        judge_gnomeos(sys.argv[1:])
+    if sys.argv[1] == "rawparts":
+        judge_rawparts(*sys.argv[2:4])
     if sys.argv[1] == "fs":
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
@@ -3583,7 +4097,8 @@ def main():
         judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
-                 kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None)
+                 kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
+                 gnomeos="--gnomeos" in rest)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
@@ -3743,6 +4258,8 @@ def main():
                 and a.get(m.group(1) + ".file") == b.get(m.group(1) + ".file") \
                 and isinstance(va, int) and isinstance(vb, int) and 0 < va - vb <= va // 1024:
             why = "a swap file's usable pages: about one fewer for each extent the restored file lies in (its blocks' layout, not restored)"
+        if not why:
+            why = gnomeos_swap_why(k, a, b)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

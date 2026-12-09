@@ -206,8 +206,9 @@ if ((${#fails[@]} == 0)); then
                          findmnt -no SOURCE ${m%%:*} | grep -qE "^/dev/mapper/luks-[0-9a-f-]{36}\[" || exit 1
                      done'
         check "the LUKS2 volume is GPT kubuntu_2604, the btrfs in it labelled kubuntu_2604" \
-            on root 'map=$(findmnt -no SOURCE / | sed "s/\[.*//"); dev=$(lsblk -no PKNAME -p "$map");
-                     test "$(lsblk -dno PARTLABEL "$dev")" = kubuntu_2604 && test "$(cryptsetup luksDump "$dev" | sed -n "s/^Version:\s*//p")" = 2 &&
+            on root 'map=$(findmnt -no SOURCE / | sed "s/\[.*//"); dev=$(cryptsetup status "${map##*/}" | sed -n "s/^ *device: *//p");
+                     test -b "$dev" || dev=/dev/$(ls "/sys/block/$(basename "$(readlink -f "$map")")/slaves");
+                     test -b "$dev" && test "$(lsblk -dno PARTLABEL "$dev")" = kubuntu_2604 && test "$(cryptsetup luksDump "$dev" | sed -n "s/^Version:\s*//p")" = 2 &&
                      test "$(blkid -s LABEL -o value "$map")" = kubuntu_2604 && test "${map#/dev/mapper/luks-}" = "$(cryptsetup luksUUID "$dev")"'
         check "/boot is ext4 kubuntu_boot (label and GPT name), /boot/efi vfat, /tmp a tmpfs" \
             on root 'b=$(findmnt -no SOURCE /boot); test "$(findmnt -no FSTYPE /boot)" = ext4 &&

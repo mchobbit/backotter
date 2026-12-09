@@ -1229,8 +1229,10 @@ same bytes: the stick isn't read again between the check and the write.
 
 `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
 [--snapshot ID] [--archiver PROGRAM] --json`: the LUKS2 headers the dump
-LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header`, and an
-Ubuntu Core's encrypted partitions always), fetched from the backup into
+LAYOUT kept (`storage.luks_headers`: `dump --keep-luks-header DEV`, or
+`--keep-luks-header all` for every LUKS2 container (a stick backup's,
+stick-stacks D4), and an Ubuntu Core's encrypted partitions always),
+fetched from the backup into
 DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
 
 ```json
@@ -1380,6 +1382,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
           "os": {"id": "ubuntu", "version_id": "26.04", "pretty_name": "Ubuntu 26.04"}},
  "mounts": [{"target": "/", "source": "/dev/mapper/vg0-root", "fstype": "ext4", "options": "ro,noload"},
             {"target": "/boot", "source": "/dev/vda2", "fstype": "ext4", "options": "ro,noload"}],
+ "extra": [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b…", "fstype": "vfat",
+            "options": "ro,umask=0077,utf8", "why": "an ESP the installed system never mounts (…)"}],
  "degraded": [], "unmounted": [{"kind": "swap", "name": "/dev/mapper/vg0-swap", "why": "swap: nothing to back up"}],
  "notes": [], "refused": [], "closed": [], "close_problems": []}
 ```
@@ -1413,6 +1417,34 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
   and the pools' datasets, parents first (another boot environment's
   children left out).
+- `extra` (stick-stacks D9): the boot filesystems the installed system
+  never mounts, mounted read-only in the tree after fstab's so the
+  backup holds them (`src/source/extra.rs`).  Each is in `mounts` too.
+  `kind` is one of:
+  - `abroot_init`: ABRoot's init LV at /boot/init, labelled by
+    abroot.json's thinInitVolume.
+  - `esp_cbm`: clr-boot-manager's ESP at /boot, when nothing is mounted
+    there.  It is the one with the GPT name ESP, else the ESP on the
+    root's disk.
+  - `esp_gpt_auto`: systemd's gpt-auto ESP at /boot, else /efi (an empty
+    directory of the root; /boot only with no XBOOTLDR).  Only when fstab
+    mounts no ESP, the root has the generator, and the ESP is on the
+    root's disk.
+  - `esp_copy`: every other ESP that nothing mounts (a RAID's copies,
+    proxmox-boot-tool's) at `/run/bko-esp/PARTUUID`.  They sit on a tmpfs
+    over the root's /run, which carries that directory's mode, owner,
+    extended attributes and times (read with stat and getfattr before
+    the mount; the times are set last).  The state file lists them as
+    `tree_esps` (`[{"dev": "vdb1", "path": "/run/bko-esp/…",
+    "options"}]`).  A dump chrooted into the tree reads them from there:
+    the stick's /run, bound over the tree's, hides them.  That dump puts
+    them in `boot.esps` (after the mounted ones, `mounted_at` the path)
+    and in `storage.backup_sources` (`from` null, a vfat `ro` mount
+    hint).  Load mounts each restored one there for the restore.  Its
+    boot stage then unmounts them, removes the directories, and puts
+    /run's times back (`src/load/espdir.rs`).
+  None of these needs `--allow-uncovered`.  ABRoot's other root, other
+  boot environments, D8's subvolumes and swap are still in `unmounted`.
 - `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,
   `pool`, `keystore`, `zfs_key`, `btrfs_scan`).  `key` is the key file's
   NAME, never its contents: no key or passphrase is read by bko-holt, put

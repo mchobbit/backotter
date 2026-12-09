@@ -665,6 +665,79 @@ disks; name, package and via_shim still compared) and `zfs_alloc`.
 - S2's coverage exceptions (ubuntu26-raid's ESP copies, vanilla3's init):
   decided as D9, to be built in the Holt phase.
 
+## Holt phase (2026-12-09): D9, D10, what S4 and S5 call
+
+Built and unit-tested on the Mac only.  Nothing has run on the farm (the
+user's instruction, 2026-12-09).
+
+- **D10** (9ea3cd99): `boot.esps` starts with fstab's /boot/efi ESP
+  (else /efi, else /boot when that is the ESP).  The rest follow by
+  mount point, then by device.
+- **D9** (93b6b73e).  `source open` mounts read-only:
+  - ABRoot's init LV at /boot/init;
+  - clr-boot-manager's ESP at /boot;
+  - gpt-auto's ESP at /boot or /efi;
+  - every other ESP that nothing mounts at `/run/bko-esp/PARTUUID`, on a
+    tmpfs over the root's /run that carries its mode, owner, xattrs and
+    times.
+
+  The document lists them in `extra`, and the state file lists the
+  `/run/bko-esp` ones as `tree_esps`.  The dump puts those in boot.esps
+  (with `mounted_at`) and in backup_sources (`from` null, a vfat mount
+  hint).  Load mounts them for the restore.  The boot stage then
+  unmounts them, removes the directories, and keeps /run's times.  Load
+  also now mounts gpt-auto's ESP at /efi or /boot when no fstab line
+  does (holt-json.md, `bko-holt-source`).
+- **(c)** `dump --keep-luks-header all` (d68ec16e).  The rest was there:
+  load's `luksHeaderRestore` (`luks_keep_header`), `--key-file NAME=FILE`
+  (LUKS and ZFS), LUKS1 made anew with the dumped UUID, several `--map
+  SRC=DST`, and `--fit-largest`.
+
+**What S4 calls** (`bko-stick-backup`):
+
+1. `bko-holt source open --disk SERIAL... --key-file NAME=/run/...
+   --json`.  Key files go in RAM, mode 600, and are named in argv only by
+   path.  Drop `--allow-uncovered`: D9's filesystems no longer need it.
+2. `chroot_dump` as now, adding `--keep-luks-header all --luks-header-dir
+   /run/backotter/luks-headers` to DUMP_EXTRA.  Its `unbind` unmounts
+   only the stick's binds: `umount --recursive "$SRC/run"` takes the
+   bind on top, not the tmpfs under it.
+3. The backup of `$SRC` as now.  `/run` is now a mount in the tree; the
+   whole tree is read, so the ESP copies are backed up.
+4. The kept headers can't go in the read-only tree.  Make them a second
+   snapshot: `rustic-bko backup /run/backotter/luks-headers --as-path
+   /.bko-holt/luks-headers`, tagged with the main snapshot's ID.
+5. `bko-holt source close --json`.
+
+**What S5 calls** (`bko-stick-restore`):
+
+1. `bko-holt luks-headers LAYOUT DIR --repo R --password-file /run/... 
+   --snapshot HEADER_SNAPSHOT`.
+2. `bko-holt load LAYOUT --luks-header-dir DIR --key-file NAME=FILE...
+   --map SERIAL=DST... [--fit-largest PCT]`.
+
+**To run later** (farm, then the user's OK):
+
+- QEMU cases:
+  - `ubuntu26-raid`: open lists `esp_copy` for the second ESP; the backup
+    holds `/run/bko-esp/*`; the restore fills both ESPs; the guest boots
+    from each disk alone.
+  - `vanilla3`: `abroot_init` at /boot/init.
+  - `solus*`: `esp_cbm`.
+  - A gpt-auto guest (systemd-boot, no fstab ESP line): `esp_gpt_auto`.
+  - `proxmox9` (ZFS root, proxmox-boot-tool): `esp_copy` for both ESPs.
+  - A dump under `source open` for each S3 guest: matches S3's except
+    the added sources.
+  - `--keep-luks-header all` under setro on `ubuntu26-luks` (S5's
+    question).
+  - `t2 self-test`, and the holt-warm cargo tests on Linux.
+- fsmeta/judge comparisons, before shipping:
+  - D10: restores from old and new dumps of a two-ESP guest
+    (`debian13-stack`).
+  - D9's load: restores of a running gpt-auto guest, old and new.
+  - D11: a stick backup and a running backup of the same guest.
+  - Restored /run's mode, owner, xattrs and mtime against the source.
+
 ## Steps
 
 | | What | Done when | est. |

@@ -114,10 +114,13 @@
 # `status --json` must offer Go on by opening (resume.go_on, resume.stages
 # from open), and rebuild goes on with those stages, each --only STAGE
 # --commit (logs rebuild-STAGE-2); then the rescuer reboots, so the
-# session's records and marks are gone, and status must refuse Go on: the
-# VM's disks have no serial or WWID bko-holt reads, so they can't be told
-# from the source's own (every target `resumable` false), and `--only open
-# --json --commit` must exit 4 with open_refused;
+# session's records and marks are gone, and status must still offer Go on
+# by opening (every target `resumable`, `all_done` false): every disk has a
+# serial bko-holt reads (open question 43), the source's (the guest's own
+# --disk-serials, else bkosrcI) never the same string as the rescuer's
+# targets' (bkotgtI), so each is known to be another disk than the
+# source's.  `--only open --json --commit` must exit 0, and rebuild goes on
+# with the stages after open (logs rebuild-STAGE-3);
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
 # kept up by the last try; on /bkoscratch a run from source refuses while
@@ -411,6 +414,17 @@ fi
 # (phase_rebuild), its own disk 512.
 SBLK=()
 for ((i = 0; i < ${#fw[@]}; i++)); do [[ ${fw[i]} != --disk-block-sizes ]] || IFS=, read -ra SBLK <<<"${fw[i+1]}"; done
+# HT_RESUME: the source's disks have serials (bko-holt reads a virtio disk's
+# from /sys/block/NAME/serial, open question 43), so its dump records them
+# and Go on after the rescuer's reboot can tell the targets (bkotgtI,
+# phase_rebuild) from the source's own disks (J14).  A guest's own
+# --disk-serials (aeon, truenas25-mirror) stand as they are; else bkosrcI,
+# for the source's and the restored disks' boots alike.
+if [[ ${HT_RESUME:-} == 1 && " ${fw[*]} " != *" --disk-serials "* ]]; then
+    ser=()
+    for ((i = 0; i < ${#imgs[@]}; i++)); do ser+=("bkosrc$i"); done
+    fw+=(--disk-serials "$(IFS=,; echo "${ser[*]}")")
+fi
 # R, where the run works, and K, where it ends up (ht1-lib.sh: everything it
 # reads is set by here).  Nothing is made until ht_begin.
 ht_paths
@@ -3459,7 +3473,16 @@ phase_rebuild() {
         for ((j = 0; j < n; j++)); do b+=,${SBLK[j]:-512}; done
         rblk=(--disk-block-sizes "$b,${SBLK[0]:-512}")
     fi
-    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" "${rblk[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
+    # HT_RESUME: the rescuer's disks have serials too, its targets' never
+    # the source's (bkotgtI against the guest's or bkosrcI): with the same
+    # string on both, J14 would take a target for the machine's own disk.
+    local rser=()
+    if [[ ${HT_RESUME:-} == 1 ]]; then
+        local sl=bkoresc j
+        for ((j = 0; j < n; j++)); do sl+=,bkotgt$j; done
+        rser=(--disk-serials "$sl,bkodecoy")
+    fi
+    IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" "${rblk[@]}" "${rser[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
         -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on${BS2_VIRTFS_MORE:-}"
     vm_wait "$rkey" || { bad "rescuer boots"; vm_down "$rkey"; return; }
     fi
@@ -3602,7 +3625,8 @@ PY
     # every stage it can see done.
     [[ $VARIANT == oneshot ]] && stages=(oneshot)
     # HT_RESUME: close after restore, Go on by opening (goon: status's
-    # resume.stages, run in its place), then a reboot and Go on refused.
+    # resume.stages, run in its place), then a reboot and Go on by opening
+    # again (reboot: open under --json, then the stages after it).
     if [[ ${HT_RESUME:-} == 1 ]]; then
         [[ $VARIANT == "" && -z $JSON_RUN && -z ${HT_THROUGH:-} ]] || { bad "HT_RESUME=1 goes with a plain run (no HT_VARIANT, json or HT_THROUGH)"; vm_down "$rkey"; return; }
         stages=(partition assemble format mount restore close goon reboot)
@@ -3625,10 +3649,11 @@ PY
         fi
         if [[ $s == reboot ]]; then
             resume_reboot "${map[@]}" || { kept_or_down; return; }
-            continue
+            stages=("${stages[@]:0:k+1}" "${GOON[@]}" "${stages[@]:k+1}")
+            resumed=2; continue
         fi
         local how=(--only "$s") extra=() tag=$s
-        ((resumed)) && tag=$s-2
+        ((resumed)) && tag=$s-$((resumed + 1))
         [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
         TMO=3600 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
@@ -3690,13 +3715,14 @@ PY
     read -ra GOON < <(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")
     ok "after close, status --json goes on by opening: ${GOON[*]}"
 }
-# HT_RESUME (J14, RT10o, and its review): the rescuer rebooted at the end,
-# its share mounted again, so this session's records and marks are gone.
-# The VM's disks have no serial or WWID bko-holt reads, so no target can be
-# told from the source's own: `status --json` with ARGS must refuse Go on,
-# every target `resumable` false (logs/rebuild-reboot-status.json), and
-# `--only open --json --commit` must exit 4 with open_refused for each
-# (logs/rebuild-reboot-open.json).  Exit 1 (a FAIL said) when not.
+# HT_RESUME (J14, RT10o, open questions 41 and 43): the rescuer rebooted at
+# the end, its share mounted again, so this session's records and marks are
+# gone.  Its targets' serials (bkotgtI) aren't the source's, so each is known
+# to be another disk: `status --json` with ARGS must offer Go on by opening,
+# every target `resumable` (and `all_done` false: the marks are gone)
+# (logs/rebuild-reboot-status.json), and `--only open --json --commit` must
+# exit 0 (logs/rebuild-reboot-open.json).  GOON is then the stages after
+# open in its resume.stages.  Exit 1 (a FAIL said) when not.
 resume_reboot() {
     local f=$R/logs/rebuild-reboot-status.json o=$R/logs/rebuild-reboot-open.json why rc
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load-before-reboot.log"
@@ -3704,10 +3730,20 @@ resume_reboot() {
     sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' >> "$R/logs/rescuer-setup.log" 2>&1 ||
         { bad "the share after the rescuer's reboot (HT_RESUME)"; return 1; }
     TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "${f%.json}.err"
+    why=$(python3 - "$f" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+r = d.get("resume") or {}
+t = d.get("targets") or []
+if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open" or not t or any(x.get("resumable") is not True for x in t) or d.get("all_done") is not False:
+    print("resume %s; targets %s; all_done %s" % (json.dumps(r), json.dumps(t), json.dumps(d.get("all_done"))))
+PY
+) || why="its document can't be read ($(tail -n 1 "${f%.json}.err"))"
+    [[ -z $why ]] || { bad "after the rescuer's reboot, status --json doesn't go on by opening: $why"; return 1; }
+    read -ra GOON < <(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"][1:]))' "$f")
     TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only open --json --commit" > "$o" 2> "${o%.json}.err"; rc=$?
-    why=$(resume_refused "$f" "$o" "$rc") || why="its documents can't be read ($(tail -n 1 "${f%.json}.err"))"
-    [[ -z $why ]] || { bad "after the rescuer's reboot, Go on isn't refused on disks that can't be told from the source's: $why"; return 1; }
-    ok "after the rescuer's reboot, Go on refused and open refused (no target known to be another disk than the source's)"
+    ((rc == 0)) || { bad "after the rescuer's reboot, --only open --json --commit exits $rc (logs/rebuild-reboot-open.json: $(grep -o '"code":"[a-z_]*"' "$o" | sort -u | tr '\n' ' '))"; return 1; }
+    ok "after the rescuer's reboot, status --json goes on by opening (every target resumable, all_done false), open ran; then ${GOON[*]}"
 }
 # HT_KEEP=1: the rescuer stays up, as the stage left it; else it goes down.
 kept_or_down() {

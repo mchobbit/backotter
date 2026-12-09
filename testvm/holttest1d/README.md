@@ -1161,12 +1161,23 @@ its review) tests Go on by opening.  After the restore stage, close runs;
 complete.  Then the rescuer reboots (ht1.sh: the guest's own reboot;
 ht1-bsd.sh: a power cycle through `console-boot.py`, since FreeBSD's boot
 blocks ask for the restored GELI provider's passphrase), so the session's
-records and marks are gone.  The guests' disks have no serial or WWID
-bko-holt reads, so no target can be told from the source's own: status
-must refuse Go on, every target `resumable` false
-(`logs/rebuild-reboot-status.json`), and `--only open --json --commit`
-must exit 4 with an `open_refused` per target
-(`logs/rebuild-reboot-open.json`; ht1-lib.sh's `resume_refused`).  Where
+records and marks are gone.  In ht1.sh (since holt-json.md's open
+questions 41 and 43, 2026-12-09) every disk has a serial bko-holt reads
+(a virtio disk's `/sys/block/NAME/serial`): the source's are the guest's
+own `--disk-serials` (aeon, truenas25-mirror), else `bkosrcI`; the
+rescuer's targets' are `bkotgtI` (its own disk `bkoresc`, the decoy
+`bkodecoy`), never the same string as the source's, or J14 would take a
+target for the machine's own disk.  So each target is known to be another
+disk: status must still offer Go on with `open` first, every target
+`resumable` and `all_done` false (`logs/rebuild-reboot-status.json`);
+`--only open --json --commit` must exit 0
+(`logs/rebuild-reboot-open.json`), and the stages status listed after open
+run, tagged `-3` (mount, restore again over the copy, boot, close).
+ht1-bsd.sh is unchanged and still expects the refusal (its rescuers'
+targets get no serial distinct from the source's: illumos' carry the
+source's own, for its devids), so status must refuse Go on, every target
+`resumable` false, and `--only open --json --commit` must exit 4 with an
+`open_refused` per target (ht1-lib.sh's `resume_refused`).  Where
 no target carries the layout's identifiers (OpenBSD's MBR: holt-json.md's
 open question 42), status can't offer open after close, so open, mount,
 restore, boot and close run instead.  verify judges the result.  A plain
@@ -1174,7 +1185,8 @@ run only: not with `HT_VARIANT`, json, +img, `HT_THROUGH` or Haiku.  Runs:
 2026-12-07 (the first form, a reboot then Go on) `debian13-stack`,
 `debian13-zfs`, `freebsd15-geli`, `openbsd8-crypt`, `omnios60`; after the
 review, `debian13-stack`, `freebsd15-geli` and `openbsd8-crypt` on
-Chopin, `omnios60` on Cage.
+Chopin, `omnios60` on Cage.  The serials' form (Go on after the reboot)
+hasn't run yet: it waits for the next HoltTest1 run.
 
 `judge.py --fit BYTES [--fit-pct PCT]` works the new geometry out from the
 source dump alone, as `load` works it out from the same numbers: the last

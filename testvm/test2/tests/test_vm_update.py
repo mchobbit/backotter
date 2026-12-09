@@ -1819,6 +1819,60 @@ sed 1d {d}/ftp$i >&2; exit $(head -n1 {d}/ftp$i)
         self.assertEqual(out, f"in-guest: {self.PKGS}/pkg_summary.bz2 didn't download ({flake[1]}): "
                               f"pkgin stays on {self.OLD}\nfell-through\n")
 
+    DAILY = "https://nycdn.netbsd.org/pub/NetBSD-daily/netbsd-11/latest/amd64"
+
+    def run_daily_sums(self, answers):
+        """NetBSD's fetch of the daily's SHA512 files under a stub ftp.  ANSWERS: what each ftp
+        says in turn, (exit status, stderr), the last one again when they run out; one that
+        succeeds writes "sum of URL" to its -o file.  sleep does nothing; /var/db is a scratch
+        folder.  (exit status, output, ftp's URLs, the files left in /var/db {name: text})"""
+        d = Path(tempfile.mkdtemp(prefix="t2-daily-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        (d / "db").mkdir()
+        for i, (rc, text) in enumerate(answers):
+            (d / f"ftp{i}").write_text(f"{rc}\n{text}\n")
+        (d / "bin" / "ftp").write_text(f"""#!/bin/sh
+[ "$1" = -V ] && [ "$2" = -o ] || exit 99
+echo "$4" >>{d}/calls
+i=$(($(wc -l <{d}/calls) - 1)); [ -f {d}/ftp$i ] || i={len(answers) - 1}
+rc=$(head -n1 {d}/ftp$i)
+[ "$rc" = 0 ] && echo "sum of $4" >"$3"
+sed 1d {d}/ftp$i >&2; exit $rc
+""")
+        (d / "bin" / "ftp").chmod(0o755)
+        for name in ("cat", "sed", "head", "wc", "rm"):
+            os.symlink(shutil.which(name), d / "bin" / name)
+        m = re.search(r'^( *)sums=/var/db/bko-netbsd-daily\.sha512\n.*?^\1rm -f \$sums\.sets \$sums\.kernel\n',
+                      self.sections()["NetBSD"], re.M | re.S)
+        self.assertIsNotNone(m)
+        block = textwrap.dedent(m[0]).replace("/var/db/", f"{d}/db/")
+        code = (f'releasedir={self.DAILY}\nsay() {{ echo "in-guest: $*"; }}\nstep() {{ echo "in-guest: step: $*"; }}\n'
+                'sleep() { :; }\n' + block + "echo fell-through\n")
+        r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
+        calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        left = {p.name: p.read_text() for p in (d / "db").iterdir()}
+        return r.returncode, r.stdout + r.stderr, calls, left
+
+    def test_netbsd_daily_sums_download(self):
+        rc, out, calls, left = self.run_daily_sums([(0, "")])
+        sets, kernel = f"{self.DAILY}/binary/sets/SHA512", f"{self.DAILY}/binary/kernel/SHA512"
+        self.assertEqual((rc, out, calls), (0, "fell-through\n", [sets, kernel]))
+        self.assertEqual(left, {"bko-netbsd-daily.sha512.new": f"sum of {sets}\nsum of {kernel}\n"})
+
+    def test_netbsd_daily_sums_failure_is_tried_again_and_said(self):
+        """t2v-20261209T0015-4bb8 (clementi): both attempts of netbsd11's update ended here, within
+        seconds, exit 1 with nothing said: ftp's output went to /dev/null and one try was all."""
+        flake = (1, "ftp: Error retrieving file `503 Service Unavailable'")
+        rc, out, calls, left = self.run_daily_sums([(0, ""), flake, (0, "")])
+        self.assertEqual((rc, out, len(calls)), (0, "fell-through\n", 3))
+        self.assertEqual(set(left), {"bko-netbsd-daily.sha512.new"})
+        rc, out, calls, left = self.run_daily_sums([flake])
+        sets = f"{self.DAILY}/binary/sets/SHA512"
+        self.assertEqual((rc, left), (1, {}), out)
+        self.assertEqual(calls, [sets] * 5)
+        self.assertEqual(out, f"in-guest: {sets} didn't download ({flake[1]})\n")
+
     def run_mirrors(self, statuses, os_id="manjaro", mirrors=True, fasttrack_rc=0):
         """Linux.pacman's Manjaro mirror block under a stub pacman-mirrors.  STATUSES: what each
         `--status` says in turn, (exit status, text), the last one again when they run out;

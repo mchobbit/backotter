@@ -2442,10 +2442,22 @@ EOF
         fi
         # The build's checksums, sets' and kernels': the same as at the last
         # sysupgrade, and there's nothing new to install (sysupgrade would
-        # fetch and extract every set again, some 500 MiB of writes).
+        # fetch and extract every set again, some 500 MiB of writes).  Each
+        # is tried five times, 30 s apart, and the last failure is said with
+        # ftp's own words: both attempts of t2v-20261209T0015-4bb8 (clementi)
+        # failed here within seconds, with ftp's output thrown away and
+        # nothing said.  (ftp follows "latest"'s redirect to the dated build,
+        # the same relative 302 as cdn.netbsd.org's amd64 -> x86_64.)
         sums=/var/db/bko-netbsd-daily.sha512
-        ftp -V -o $sums.sets "$releasedir/binary/sets/SHA512" >/dev/null 2>&1 &&
-            ftp -V -o $sums.kernel "$releasedir/binary/kernel/SHA512" >/dev/null 2>&1 &&
+        daily_sum() {
+            n=0
+            until err=$(ftp -V -o "$sums.$1" "$releasedir/binary/$1/SHA512" 2>&1); do
+                n=$((n + 1))
+                [ $n -lt 5 ] || { say "$releasedir/binary/$1/SHA512 didn't download ($(echo $err))"; return 1; }
+                sleep 30
+            done
+        }
+        daily_sum sets && daily_sum kernel &&
             cat $sums.sets $sums.kernel >$sums.new || { rm -f $sums.sets $sums.kernel $sums.new; exit 1; }
         rm -f $sums.sets $sums.kernel
         if cmp -s $sums.new $sums; then

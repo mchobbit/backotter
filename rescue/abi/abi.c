@@ -92,6 +92,13 @@ int main(int argc, char **argv)
 	CONST(VMIN);
 	CONST(VTIME);
 	CONST(TIOCGWINSZ);
+#if defined(__linux__) || defined(__sun)
+	CONST(CBAUD);
+#endif
+#if defined(__sun)
+	CONST(CBAUDEXT);
+	CONST(B115200);
+#endif
 #if defined(__OpenBSD__)
 	CONST(WSDISPLAYIO_GTYPE);
 	CONST(WSDISPLAY_TYPE_ISAVGA);

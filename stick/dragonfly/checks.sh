@@ -4,7 +4,7 @@
 # the marker is read with sed.
 #
 # The longer checks are in /tmp/bko-checks.sh, typed first: boot-test.py
-# types at 9600 baud here (its TYPING_RATE), so short lines keep it quick.
+# types at 960 bytes a second here (its TYPING_RATE), so short lines keep it quick.
 cat >/tmp/bko-checks.sh <<'EOF'
 f=/.disk/backotter.json
 field() { sed -n "s/^ *\"$1\": \"\([^\"]*\)\",*\$/\1/p" $f | head -n 1; }
@@ -80,7 +80,7 @@ check dump-schemas 'sh /tmp/bko-checks.sh dump-schemas'
 check holt-features 'sh /tmp/bko-checks.sh holt-features'
 check network 'i=0; until a=$(ifconfig -a | awk "\$1 == \"inet\" && \$2 !~ /^127\./ { print \$2 }"); test -n "$a"; do i=$((i + 1)); test $i -lt 30 || exit 1; sleep 1; done; echo $a'
 check console-screen 'ps -axo tt,command | awk "\$1 == \"v0\" && /backotter\/console/" | grep . && grep -q "^ttyv0.*getty bko.Pc" /etc/ttys'
-check console-serial 'ps -axo tt,command | awk "\$1 == \"d0\" && /backotter\/console/" | grep . && grep -q "^ttyd0.*getty bko.9600" /etc/ttys'
+check console-serial 'ps -axo tt,command | awk "\$1 == \"d0\" && /backotter\/console/" | grep . && grep -q "^ttyd0.*getty bko.115200" /etc/ttys'
 check root-shells 'test "$(grep -c "^ttyv[1-7].*getty al.Pc" /etc/ttys)" = 7 && ps -axo tt,command | awk "\$1 == \"v1\"" | grep csh'
 check sshd-off-at-boot '! pgrep -x sshd >/dev/null && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
 check remote-access 'sh /tmp/bko-checks.sh remote-access'

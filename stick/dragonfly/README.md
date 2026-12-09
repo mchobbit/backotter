@@ -55,8 +55,11 @@ What changes from the official image:
   rescue stick should act on.  Root's
   password is locked; `remote-access` sets a one-time one for `su`.
 - getty runs BackOtter's console (`stick/bsd/console`) as root on `ttyv0`
-  and the serial port `ttyd0` (gettytab `bko.Pc` and `bko.9600`: `al=root`
-  and `lo=` the console).  `ttyv1`-`ttyv7` log root straight into a shell
+  and the serial port `ttyd0` (gettytab `bko.Pc` and `bko.115200`: `al=root`
+  and `lo=` the console).  `ttyd0` runs at 115200 baud, as DragonFly's own
+  `/etc/ttys` has it (`std.115200`) and the other images' serial consoles
+  run; images before rescue-tui.md's open question 2 ran 9600 (`bko.9600`),
+  with no reason recorded.  `ttyv1`-`ttyv7` log root straight into a shell
   (DragonFly's own `al.Pc`), as tty2-tty6 do on the Linux image.
 - The loader and kernel console stay on the screen, DragonFly's default.
   Its kernel has one console: `boot_serial` would move it to COM1 and leave a
@@ -119,6 +122,7 @@ restic-bko in all four directions on HAMMER2 and UFS.
   no USB device QEMU emulates, and on q35 its interrupts go astray (AHCI
   timeouts, then a hang just before it mounts root);
 - typing at 960 bytes a second: QEMU's serial port has no speed of its own,
-  and DragonFly's sio, at 9600 baud, drops input that arrives faster.  The
-  long checks are written to `/tmp/bko-checks.sh` first, so the typed lines
-  stay short.
+  and DragonFly's sio drops input that arrives faster (960 is 9600 baud's
+  pace, the line's speed before rescue-tui.md's open question 2; kept at
+  115200).  The long checks are written to `/tmp/bko-checks.sh` first, so
+  the typed lines stay short.

@@ -157,7 +157,9 @@ USB_CONTROLLER = {"dragonfly": "usb-ehci", "freebsd": "usb-ehci"}
 # Bytes a second to type at the serial console, for platforms that drop input
 # coming faster than a real line would bring it: QEMU's serial port has no
 # speed of its own, and DragonFly's sio buffers only a few dozen characters
-# between interrupts at the 9600 baud it runs at.
+# between interrupts.  960 is 9600 baud's pace, the line's speed on images
+# before rescue-tui.md's open question 2 (115200 since): kept, as it is safe
+# on both and the checks are typed short.
 TYPING_RATE = {"dragonfly": 960}
 # What wakes a console that went quiet.  NetBSD 11.1's com(4) on QEMU's 16550 now and then
 # misses the port's interrupt (the netbsd-uefi flake, img-speed I4, 2026-11-27: about 1 boot

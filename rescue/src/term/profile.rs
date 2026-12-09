@@ -29,8 +29,13 @@ pub const ESC_MS: u64 = 100;
 pub const ESC_MS_SERIAL: u64 = 250;
 /// A full redraw while a dialog waits, to heal kernel messages.
 pub const REFRESH_S: u64 = 60;
-/// The same at 9600 baud, where a full frame takes 3-4 s.
+/// The same on a serial line at SLOW_BAUD or less (9600 baud: a full
+/// frame takes 3-4 s).
 pub const REFRESH_S_SLOW: u64 = 300;
+/// The fastest serial line that gets REFRESH_S_SLOW, by the speed the
+/// line is set to, never by its name: DragonFly's ttyd0 ran 9600 baud on
+/// images before rescue-tui.md's open question 2, and 115200 since.
+pub const SLOW_BAUD: u32 = 19200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -94,6 +99,9 @@ pub struct Facts {
     /// fd 0 is a screen in VGA text mode (true) or on a framebuffer
     /// (false), where the platform says (`ffi::vga_text`: OpenBSD).
     pub vga_text: Option<bool>,
+    /// fd 0's output speed in baud, when tcgetattr tells it
+    /// (`ffi::out_baud`).
+    pub baud: Option<u32>,
 }
 
 /// Parse `on`/`off` for `--colour` and BKO_RESCUE_COLOUR.
@@ -147,6 +155,7 @@ impl Facts {
             colour,
             ignored,
             vga_text: ffi::vga_text(0),
+            baud: ffi::out_baud(0),
         }
     }
 }
@@ -325,8 +334,9 @@ pub const TABLE: &[Row] = &[
     // VGA text and the EFI framebuffer alike: UTF-8 is mojibake and DEC
     // prints letters.
     screen(DragonFly, TtyIs::Prefix(&["ttyv"]), TermIs::Any, Ascii, LineSet::ASCII, PARK, "DragonFly's syscons (the cursor parked)"),
-    // 9600 baud (gettytab bko.9600): a full frame is 3-4 s.
-    serial(DragonFly, TtyIs::Prefix(&["ttyd"]), TermIs::Any, REFRESH_S_SLOW, "DragonFly's serial console, 9600 baud"),
+    // 115200 baud (gettytab bko.115200) since rescue-tui.md's open question
+    // 2, 9600 before (bko.9600): the line's speed decides the refresh.
+    serial(DragonFly, TtyIs::Prefix(&["ttyd"]), TermIs::Any, REFRESH_S, "DragonFly's serial console"),
     // The screen's console has TERM sun-color; on-tty gives a serial one
     // vt100.  tem draws UTF-8 boxes on the framebuffer and on VGA text
     // (CP437 there), so one row; it has no DEC (prints "(0").
@@ -389,7 +399,17 @@ fn table(f: &Facts) -> (Row, String) {
     if let Some(row) = TABLE.iter().find(|r| r.matches(f.os, tty, term, f.vga_text)) {
         let mut row = *row;
         let what = if row.serial {
-            format!("{}: {tty}, ASCII, no colour (D3)", row.what)
+            // A slow line redraws less often, whichever console it is.
+            let slow = f.baud.is_some_and(|b| b <= SLOW_BAUD);
+            if slow {
+                row.refresh_s = row.refresh_s.max(REFRESH_S_SLOW);
+            }
+            let at = f.baud.map(|b| format!(" at {b} baud")).unwrap_or_default();
+            format!(
+                "{}: {tty}{at}, ASCII, no colour (D3){}",
+                row.what,
+                if slow { ", the full redraw less often" } else { "" }
+            )
         } else if row.by_locale {
             let utf = locale_utf8(f);
             if !utf {
@@ -469,6 +489,7 @@ pub fn describe(f: &Facts, p: &Profile, size: Size) -> Vec<String> {
     let mut v = vec![
         format!("os {}", f.os.name()),
         format!("tty {}", or_none(&f.tty)),
+        format!("speed {}", f.baud.map_or_else(|| "(unknown)".to_string(), |b| format!("{b} baud"))),
         format!("term {}", or_none(&f.term)),
         format!(
             "locale {}",
@@ -523,7 +544,13 @@ mod tests {
             colour: None,
             ignored: vec![],
             vga_text: None,
+            baud: None,
         }
+    }
+
+    fn at(mut f: Facts, baud: u32) -> Facts {
+        f.baud = Some(baud);
+        f
     }
 
     fn vga(mut f: Facts, text: bool) -> Facts {
@@ -616,12 +643,40 @@ mod tests {
     fn serial_lines_wait_longer_for_esc_and_9600_redraws_less() {
         let p = decide(&facts(Os::Linux, "ttyS0", "vt220", ""));
         assert_eq!((p.esc_ms, p.refresh_s, p.serial), (ESC_MS_SERIAL, REFRESH_S, true));
-        let p = decide(&facts(Os::DragonFly, "ttyd0", "dialup", ""));
+        // A stick from before rescue-tui.md's open question 2: ttyd0 at 9600.
+        let p = decide(&at(facts(Os::DragonFly, "ttyd0", "dialup", ""), 9600));
         assert_eq!((p.esc_ms, p.refresh_s), (ESC_MS_SERIAL, REFRESH_S_SLOW));
+        assert!(p.rule.contains("ttyd0 at 9600 baud") && p.rule.contains("serial console"), "{}", p.rule);
+        // Any serial line at 19200 or less, by its speed, not its name.
+        for (f, b) in [(facts(Os::Linux, "ttyS0", "vt220", ""), 19200), (facts(Os::OpenBsd, "tty00", "vt220", ""), 9600)] {
+            assert_eq!(decide(&at(f, b)).refresh_s, REFRESH_S_SLOW, "{b}");
+        }
+        assert_eq!(decide(&at(facts(Os::Linux, "ttyS0", "vt220", ""), 38400)).refresh_s, REFRESH_S);
+        // A slow pseudo-terminal or screen is no slow line: macOS's ptys say 9600.
+        assert_eq!(decide(&at(facts(Os::Linux, "pts/0", "xterm", "C.UTF-8"), 9600)).refresh_s, REFRESH_S);
+        assert_eq!(decide(&at(facts(Os::Linux, "tty1", "linux", ""), 9600)).refresh_s, REFRESH_S);
         let p = decide(&facts(Os::Linux, "tty1", "linux", ""));
         assert_eq!((p.esc_ms, p.refresh_s, p.serial), (ESC_MS, REFRESH_S, false));
         let p = decide(&facts(Os::Linux, "pts/0", "xterm", "C.UTF-8"));
         assert_eq!((p.esc_ms, p.serial), (ESC_MS, false));
+    }
+
+    /// DragonFly's ttyd0 at 115200 baud (gettytab bko.115200, rescue-tui.md's
+    /// open question 2), or at a speed that can't be read: the normal
+    /// serial profile.
+    #[test]
+    fn dragonfly_ttyd0_at_115200_redraws_as_any_serial_line() {
+        let f = facts(Os::DragonFly, "ttyd0", "dialup", "");
+        let p = decide(&at(f.clone(), 115200));
+        assert_eq!((p.esc_ms, p.refresh_s, p.serial, p.lines, p.colour), (ESC_MS_SERIAL, REFRESH_S, true, Lines::Ascii, false));
+        assert!(p.rule.contains("ttyd0 at 115200 baud") && p.rule.contains("serial console"), "{}", p.rule);
+        let p = decide(&f);
+        assert_eq!((p.refresh_s, p.serial), (REFRESH_S, true));
+        let lines = describe(&f, &p, Size { rows: 24, cols: 80, assumed: false });
+        assert!(lines.iter().any(|l| l == "speed (unknown)"), "{lines:?}");
+        let f = at(f, 115200);
+        let lines = describe(&f, &decide(&f), Size { rows: 24, cols: 80, assumed: false });
+        assert!(lines.iter().any(|l| l == "speed 115200 baud"), "{lines:?}");
     }
 
     /// Every row can be reached: none is hidden by one above it.

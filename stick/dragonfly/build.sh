@@ -205,6 +205,10 @@ EOF
 
     # BackOtter's console instead of login, on the screen and COM1 (if the
     # machine has one), as root: getty's al= logs in by itself and runs lo=.
+    # COM1 at 115200 baud, as DragonFly's own ttys has its ttyd0 (std.115200)
+    # and the other images' serial consoles run: nothing before getty uses
+    # the port, so no loader or kernel speed has to match (rescue-tui.md's
+    # open question 2; images before it ran 9600).
     # ttyv1-ttyv7 log root straight into a shell (DragonFly's own al.Pc), as
     # tty2-tty6 do on the Linux image; the official image has no ttyv1.
     cat >>etc/gettytab <<EOF
@@ -214,8 +218,8 @@ EOF
 #
 bko.Pc:\\
 	:al=root:lo=/$console_dir/console:tc=Pc:
-bko.9600:\\
-	:al=root:lo=/$console_dir/console:nc:tc=std.9600:
+bko.115200:\\
+	:al=root:lo=/$console_dir/console:nc:tc=std.115200:
 EOF
     awk -v OFS='\t' '
         /^ttyv0[ \t]/ {
@@ -225,10 +229,10 @@ EOF
             next
         }
         /^ttyv[1-7][ \t]/ { next }
-        /^ttyd0[ \t]/ { print "ttyd0", "\"/usr/libexec/getty bko.9600\"", "dialup", "on  secure ifexists"; next }
+        /^ttyd0[ \t]/ { print "ttyd0", "\"/usr/libexec/getty bko.115200\"", "dialup", "on  secure ifexists"; next }
         { print }' etc/ttys >etc/ttys.new
     mv etc/ttys.new etc/ttys
-    [ "$(grep -c '^ttyv0.*getty bko.Pc"' etc/ttys)" = 1 ] && [ "$(grep -c '^ttyd0.*getty bko.9600"' etc/ttys)" = 1 ] &&
+    [ "$(grep -c '^ttyv0.*getty bko.Pc"' etc/ttys)" = 1 ] && [ "$(grep -c '^ttyd0.*getty bko.115200"' etc/ttys)" = 1 ] &&
         [ "$(grep -c '^ttyv[1-7].*getty al.Pc"' etc/ttys)" = 7 ] || die "couldn't change etc/ttys"
 
     # sshd: BackOtter's settings first (sshd keeps the first value it reads),

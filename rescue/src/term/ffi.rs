@@ -68,6 +68,10 @@ mod sys {
     pub const IEXTEN: Tcflag = 0o100000;
     pub const VTIME: usize = 5;
     pub const VMIN: usize = 6;
+    /// The line's speed in c_cflag, as the kernel codes it (B9600 is
+    /// 0o15, B115200 0o10002); BOTHER: the speed is in c_ospeed.
+    pub const CBAUD: Tcflag = 0o10017;
+    pub const BOTHER: Tcflag = 0o10000;
     pub type Req = c_ulong;
     pub const REQ_C: &str = "unsigned long";
     pub const TIOCGWINSZ: Req = 0x5413;
@@ -217,6 +221,11 @@ mod sys {
     pub const IEXTEN: Tcflag = 0o100000;
     pub const VMIN: usize = 4;
     pub const VTIME: usize = 5;
+    /// The line's speed in c_cflag: CBAUD's code, 16 more with CBAUDEXT
+    /// (B115200 is 18).
+    pub const CBAUD: Tcflag = 0o17;
+    pub const CBAUDEXT: Tcflag = 0o1000_0000;
+    pub const B115200: Tcflag = 18;
     pub type Req = c_int;
     pub const REQ_C: &str = "int";
     pub const TIOCGWINSZ: Req = 0x5468;
@@ -454,6 +463,71 @@ pub fn set_attr(fd: c_int, when: c_int, buf: &TermiosBuf) -> io::Result<()> {
     // its named fields), followed by the spare bytes that read filled in
     // too, and p may reach all of them.
     check(unsafe { tcsetattr(fd, when, p) })
+}
+
+/// The speeds SysV's codes 0 to 15 stand for (B0 to B38400), the same on
+/// Linux and illumos.
+#[cfg(any(target_os = "linux", target_os = "illumos"))]
+const BAUD_CODES: [u32; 16] = [0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400];
+
+/// The output speed of fd's line, in baud, as tcgetattr has it; None when
+/// it can't be told: not a terminal, a speed of 0, a code not in the
+/// table, or Haiku, whose serial console is a pseudo-terminal on-serial.py
+/// bridges (no speed of its own).
+pub fn out_baud(fd: c_int) -> Option<u32> {
+    let mut b = TermiosBuf::new(0);
+    get_attr(fd, &mut b).ok()?;
+    baud_of(&b.t).filter(|&s| s > 0)
+}
+
+/// The 4.4BSD families and macOS keep the speed itself in c_ospeed.
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "macos"
+))]
+fn baud_of(t: &Termios) -> Option<u32> {
+    u32::try_from(t.c_ospeed).ok()
+}
+
+/// Linux: the kernel's code in c_cflag (glibc's c_ospeed held the code
+/// until 2.42, and the speed since); BOTHER, or no code there, is
+/// c_ospeed's speed.
+#[cfg(target_os = "linux")]
+fn baud_of(t: &Termios) -> Option<u32> {
+    const HIGH: [u32; 15] = [
+        57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000,
+        3000000, 3500000, 4000000,
+    ];
+    let code = t.c_cflag & CBAUD;
+    match code {
+        1..=15 => Some(BAUD_CODES[code as usize]),
+        0 | BOTHER => Some(t.c_ospeed).filter(|&s| s > 15),
+        _ => HIGH.get((code - BOTHER - 1) as usize).copied(),
+    }
+}
+
+/// illumos: CBAUD's code in c_cflag, and CBAUDEXT for the speeds past
+/// B38400.
+#[cfg(target_os = "illumos")]
+fn baud_of(t: &Termios) -> Option<u32> {
+    const EXT: [u32; 16] = [
+        57600, 76800, 115200, 153600, 230400, 307200, 460800, 921600, 1000000, 1152000, 1500000, 2000000,
+        2500000, 3000000, 3500000, 4000000,
+    ];
+    let code = (t.c_cflag & CBAUD) as usize;
+    if t.c_cflag & CBAUDEXT != 0 {
+        EXT.get(code).copied()
+    } else {
+        Some(BAUD_CODES[code])
+    }
+}
+
+#[cfg(target_os = "haiku")]
+fn baud_of(_t: &Termios) -> Option<u32> {
+    None
 }
 
 /// The window size, TIOCGWINSZ.
@@ -780,6 +854,13 @@ pub fn abi_lines() -> Vec<String> {
     konst("VMIN", VMIN as u64);
     konst("VTIME", VTIME as u64);
     konst("TIOCGWINSZ", TIOCGWINSZ as u64);
+    #[cfg(any(target_os = "linux", target_os = "illumos"))]
+    konst("CBAUD", u64::from(CBAUD));
+    #[cfg(target_os = "illumos")]
+    {
+        konst("CBAUDEXT", u64::from(CBAUDEXT));
+        konst("B115200", u64::from(B115200));
+    }
     #[cfg(target_os = "openbsd")]
     {
         konst("WSDISPLAYIO_GTYPE", WSDISPLAYIO_GTYPE as u64);

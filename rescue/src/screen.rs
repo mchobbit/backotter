@@ -6,8 +6,9 @@
 //!   as `Clean`, so an unsanitised string can't reach the screen.
 //! - `Screen` keeps what is on the terminal and, for each frame, sends
 //!   only the runs of cells that changed: a move, the attribute changes and
-//!   the glyphs, with DEC's charset switched only around line glyphs.  At
-//!   9600 baud that is what makes the screen usable.
+//!   the glyphs, with DEC's charset switched only around line glyphs.  On
+//!   a slow serial line (9600 baud, as an older DragonFly stick's) that is
+//!   what makes the screen usable.
 //! - A full redraw at the start, after a resize or a profile change, and
 //!   whenever the caller says (each new dialog, and every `refresh_s`).
 //! - The canvas is centred on a bigger terminal, the margin filled with

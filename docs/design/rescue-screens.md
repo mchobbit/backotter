@@ -538,9 +538,9 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
 - Letters don't jump in the list (see Conventions), so pressing `s` for
   Swedish or `l` for Lithuanian can't be misread: those are reached with
   the arrows.
-- A default from the stick's `settings.toml` waits on D4 (nothing reads
-  TOML yet, and `settings.toml` has no keyboard key); until then the
-  default is `us` (decided 2026-11-24).
+- A default from the stick's `settings.json` waits on D4 (its schema 1 has
+  no keyboard key; stick-config.md's "settings.json, and editing by
+  hand"); until then the default is `us` (decided 2026-11-24).
 - Never drawn over ssh, serial or on Haiku.
 
 ### A server seen for the first time
@@ -2088,8 +2088,11 @@ colour is off unless asked for (D3).
   percentage and time left: three or four runs of a move and a few
   digits, 30 to 50 bytes).  That's 50 to 70 bytes a second, over the
   40-byte gauge step of `rescue-tui.md`'s "Byte budget", which counts the
-  bar alone, but 5 to 7 % of a 9600-baud line.  On DragonFly's 9600-baud
-  console the figures are updated every 5 s, the bar every second.
+  bar alone, but 5 to 7 % of a 9600-baud line.  On a slow serial line (19200
+  baud or less, by the speed the line is set to, as the profile's slow
+  refresh goes: an older DragonFly stick's 9600-baud console; images since
+  rescue-tui.md's open question 2 run it at 115200) the figures are updated
+  every 5 s, the bar every second.
 - The QR code is never drawn in ASCII; the report screen shows its text
   full width.
 

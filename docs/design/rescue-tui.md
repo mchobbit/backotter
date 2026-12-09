@@ -128,7 +128,7 @@ source, and putting anything bigger in bko-holt itself (D11).
 | freebsd | `ttyv0`, TERM from `/etc/ttys`'s own field (*Check*: `xterm`) | `ttyu0`, `3wire.115200`, *Check* (`vt100`) | gettytab `backotter`, `backotter.serial`: `al=root:lo=/usr/local/lib/backotter/console` |
 | netbsd | `ttyE0`, `wsvt25` (`wsconscfg -e vt100 0`) | `tty00`, `std.115200`, `vt100` | gettytab `bko.Pc`, `bko.serial` |
 | openbsd | `ttyC0`, `vt220` | `tty00`, 115200, `vt220` | `autologin.c` (built in the image's build VM), which sets `TERM=vt220` on both |
-| dragonfly | `ttyv0`, `cons25` | `ttyd0`, **9600**, `dialup` | gettytab `bko.Pc`, `bko.9600` |
+| dragonfly | `ttyv0`, `cons25` | `ttyd0`, 115200 (**9600** on images before open question 2), `dialup` | gettytab `bko.Pc`, `bko.115200` (`bko.9600` before) |
 | illumos | `/dev/console` (and `/dev/vt/N`), `sun-color` | `/dev/term/a`, or `/dev/console` when the kernel's console is `ttya`; 115200, `vt100` | SMF: `console-login` and `backotter/console:serial` run `on-tty` |
 | haiku | a Terminal window (a pty), `TERM` *Check* (`xterm-256color`) | `on-serial.py`'s pty bridged to `/dev/ports/pc_serial0`, 115200, `vt100` | UserBootscript; launch_daemon runs `haiku/boot` |
 
@@ -149,10 +149,12 @@ Three findings that shape the plan:
 - **TERM can't tell OpenBSD's screen from its serial port** (`autologin.c`
   sets `vt220` on both), and **only TERM tells Haiku's two consoles apart**
   (both are ptys).  So detection goes by tty name first, TERM second.
-- **DragonFly's serial console runs at 9600 baud** (960 bytes a second; that
-  is boot-test.py's `TYPING_RATE` for it).  A full 80x24 colour frame is
-  about 3 KB, about 3 s there.  Diffed redraw isn't an optimisation on that
-  console; it's what makes it usable.
+- **DragonFly's serial console ran at 9600 baud** (960 bytes a second;
+  boot-test.py's `TYPING_RATE` for it, kept for QEMU's unpaced UART).  A
+  full 80x24 colour frame is about 3 KB, about 3 s there.  Diffed redraw
+  isn't an optimisation on such a line; it's what makes it usable.  Images
+  since open question 2 run it at 115200 (built 2026-12-09, at the next
+  image round); a stick built before still runs 9600.
 - **boot-test.py, img-boot.py and test_holt_img.py wait for
   `Choose [1-4]: ` and type `1` for the shell.**  ImgTest2's `+img` cells and
   every boot-test depend on it.  Making bko-rescue the console would break
@@ -526,11 +528,12 @@ row by locale): "What RT3 found" and `profile.rs` have the rows as built.
   one `write_all`.
 - **Byte budget** (tested, RT5): a gauge step is under 40 bytes; moving the
   selection in a list is under 200; a full colour frame is under 4 KB (UTF-8
-  box glyphs are 3 bytes each).  At DragonFly's 9600 baud those are 40 ms,
-  0.2 s and up to 4 s.
+  box glyphs are 3 bytes each).  At 9600 baud (an older DragonFly stick's
+  serial line) those are 40 ms, 0.2 s and up to 4 s.
 - **A full redraw** at the start, after a resize, at each new dialog, and
-  every 60 s while a dialog waits (every 5 min on DragonFly's 9600-baud
-  serial line).  Kernel messages print on the console on every platform and
+  every 60 s while a dialog waits (every 5 min on a serial line at 19200
+  baud or less, by the speed tcgetattr reads, not the tty's name: an older
+  DragonFly stick's 9600-baud `ttyd0`; open question 2).  Kernel messages print on the console on every platform and
   garble the screen; the periodic redraw heals it (see Risks).
 - `screen.rs` dumps a canvas as text for golden screens: 24 lines of
   glyphs (line glyphs as UTF-8), then 24 lines of attribute letters.
@@ -696,7 +699,7 @@ trouble on), then NetBSD, FreeBSD, illumos, Linux, Haiku.
 | Platform | Consoles | Expected | Also |
 |---|---|---|---|
 | openbsd | wscons on VGA text (BIOS) and on the framebuffer (UEFI); `tty00` | DEC, colour; serial ASCII | 30-37 and 40-47 show no blink, underline or stray reverse |
-| dragonfly | syscons (BIOS; UEFI *Check*); `ttyd0` at 9600 | ASCII, colour; serial ASCII | a full frame's time at 9600 baud; typing at 960 bytes a second |
+| dragonfly | syscons (BIOS; UEFI *Check*); `ttyd0` at 9600 (115200 since open question 2) | ASCII, colour; serial ASCII | a full frame's time at 9600 baud; typing at 960 bytes a second |
 | netbsd | wscons on VGA text and genfb; `tty00` | DEC, colour | colour on VGA text |
 | freebsd | vt(4) on VGA text and efifb; `ttyu0` | UTF-8, colour | box glyphs in VGA text mode |
 | illumos | tem on VGA text and on the framebuffer; `ttya` | ASCII on text, UTF-8 on the framebuffer | no unknown escape printed; a sign telling the two modes apart |
@@ -718,7 +721,8 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   shim's triggers adds the shim (+0.5 d) on that platform;
 - no reliable sign for illumos's tem mode: ASCII there, UTF-8 by setting;
 - full frames at 9600 baud too slow to use: plain mode by default on
-  DragonFly's serial line, or a faster line (open question 2);
+  DragonFly's serial line, or a faster line (open question 2: the faster
+  line, 115200, built 2026-12-09);
 - a console that does better than planned (DragonFly's syscons showing CP437
   box glyphs, say) is noted, but changes nothing without the user (open
   question 1).
@@ -1022,8 +1026,11 @@ pty test and the header test.
   hidden by one above it.
 - **Esc timeouts (est., RT3 measures):** 100 ms on screens and over ssh,
   250 ms on serial lines and unknown consoles.  The full redraw while a
-  dialog waits: 60 s, 300 s on DragonFly's 9600-baud line.  `--profile`
-  prints both (`esc`, `refresh`).
+  dialog waits: 60 s, 300 s on a serial line at 19200 baud or less
+  (`profile.rs`'s `SLOW_BAUD`; the line's output speed from tcgetattr,
+  `ffi::out_baud`, never the tty's name, since open question 2: an older
+  DragonFly stick's 9600-baud `ttyd0` keeps it, a newer one's 115200 doesn't).
+  `--profile` prints both (`esc`, `refresh`), and the line's `speed`.
 - **A new file, `term/event.rs`:** the poll loop the plan gave the
   widgets' runner.  It gives keys (a lone ESC as Esc after the timeout,
   measured from the last byte), resizes (the size read every 250 ms even
@@ -1118,7 +1125,8 @@ in full screen and in plain mode.
 - **Scrolling a list by a row** redraws every row: under 1200 bytes, not
   the 200 that "Screen buffer" plans for a move.  A move that doesn't
   scroll stays under 200, and the test checks both.  At 9600 baud
-  (DragonFly's serial line) a scrolling step is about 1.25 s.  Kept as
+  (an older DragonFly stick's serial line; 115200 since open question 2)
+  a scrolling step is about 1.25 s.  Kept as
   Whiptail does it, a row at a time; paging instead is the fix if RT3's
   serial runs find it too slow.
 - **The insertion point** in a text or password box is one cell left
@@ -1316,7 +1324,7 @@ shim trigger came up anywhere.
   doesn't pace its UART, so the plan's "a full frame's time at 9600 baud"
   could only be computed: 3,570 bytes is 3.7 s a full frame on a real line,
   and card 1 with six keys about 12 s.  Usable but slow; open question 2
-  stays.  Typing at 960 bytes a second can't show sio dropping input.
+  stays (answered since: 115200, built 2026-12-09).  Typing at 960 bytes a second can't show sio dropping input.
   syscons (BIOS VGA text, and UEFI's framebuffer, which works with
   `--no-secure-boot`: the plan's *Check*): PASS in ASCII.  It takes joined
   SGR and `ESC [ 2 J`, but **prints `?25l` and `?25h` as text** (`25l`);
@@ -1455,7 +1463,8 @@ shim trigger came up anywhere.
 - **Open question 2, DragonFly's 9600 baud:** QEMU can't show it; computed,
   3.7 s a full frame and about 1.25 s a list scroll.  Raise the line to
   115200 (why the image chose 9600 is still *Check*), or plain mode by
-  default there?  Your call.
+  default there?  Your call.  (Answered: 115200, built 2026-12-09; open
+  question 2.)
 - **D13:** the locale arrives over ssh on illumos only.  `AcceptEnv LANG
   LC_*` for the BSD and Haiku images, as decided; Linux needs it too, and
   FreeBSD's login class may still set `C.UTF-8` over it (not tried).
@@ -2633,7 +2642,8 @@ All approved by the user on 2026-11-19 as recommended.
   stays readable).  Or on by default, since most IPMI viewers show colour.
 - **D4. Where the overrides come from.** Flags and the environment, which
   the launchers set, plus `L` and `C` on the first screen (*recommended*).
-  A `settings.toml` key later, once something reads TOML (open question 4).
+  A `settings.json` key later (open question 4: the stick's settings are
+  JSON, read by `bko-holt stick`).
   Or flags only.
 - **D5. Builds and the pinned set.** `build-holt.sh` builds it
   (`HOLT_CRATE=rescue`) into a set of its own, `rescue-bin`, with its own
@@ -2693,8 +2703,11 @@ All approved by the user on 2026-11-19 as recommended.
   a longer one.  Back is never destructive.
 - **The header test can't see behaviour.**  `--check-tty` and the spike's
   `stty -a` comparison can.
-- **9600 baud on DragonFly.**  Byte budgets are tested, but a full frame
-  still takes 3-4 s there.  Plain mode is the fallback (open question 2).
+- **9600 baud on an older DragonFly stick.**  Byte budgets are tested, but
+  a full frame still takes 3-4 s there.  Images since open question 2 run
+  115200; a stick built before still runs 9600, and bko-rescue, going by
+  the line's speed, redraws it in full every 5 min instead of every
+  minute.  Plain mode stays the fallback.
 - **Non-ASCII passphrases.**  A console's keymap and charset may send other
   bytes than the source system's desktop did, so a restored LUKS or
   repository passphrase might not match.  The password box takes bytes as
@@ -2717,7 +2730,17 @@ All approved by the user on 2026-11-19 as recommended.
    you want a fourth line style?
 2. **DragonFly's serial console at 9600 baud** (answered: approved 2026-12-09 by the user:
    raise it to 115200 as the other images have, after checking why 9600 was
-   chosen; it takes effect at the next image round; not built yet)
+   chosen; it takes effect at the next image round; built 2026-12-09.
+   Checked first: no reason was recorded.  `bko.9600` came with the image
+   (7bd6a3cc); DragonFly 6.4.2's own `/etc/ttys` runs `ttyd0` at
+   `std.115200`, and its gettytab has `std.115200`.  Nothing before getty
+   uses COM1 (no `boot_serial`, no `/boot.config`), so no loader or kernel
+   speed has to match; boot-test.py's `TYPING_RATE` (960 bytes a second)
+   is about QEMU's unpaced UART, not the line, and stays.  Built:
+   stick/dragonfly/build.sh's gettytab `bko.115200` (`tc=std.115200`) on
+   `ttyd0`, checks.sh's `console-serial`; bko-rescue's slow refresh goes by
+   the line's output speed (tcgetattr), 19200 baud or less, not by
+   `ttyd`, so a stick built before keeps it)
    (gettytab `bko.9600`): raise
    it to 115200 as the other images have, or make plain mode its default?
    *Check* why the image chose 9600 (its sio console default, or more).
@@ -2726,8 +2749,10 @@ All approved by the user on 2026-11-19 as recommended.
    Haiku's `ramfs`; not built yet), the repository password on Haiku, where
    `/var/run` isn't in RAM: needed by RT11, not by the layer.
 4. **`settings.toml`** (answered: approved 2026-12-09 by the user with holt-json.md's
-   open question 4: the settings move to JSON, `settings.json`; not built
-   yet): stick-config.md says it's read with Python's
+   open question 4: the settings move to JSON, `settings.json`; built
+   2026-12-09: `bko-holt stick` reads it, stick-config.md's "settings.json,
+   and editing by hand"; bko-rescue reads nothing of it but the
+   repository URLs bko-holt passes on): stick-config.md says it's read with Python's
    `tomllib`, but bko-rescue is Rust with no crates, and Python is only on
    the Linux and Haiku images.  So whoever reads it (D11) needs a small
    TOML-subset reader of its own (~150 lines, with its own limits and

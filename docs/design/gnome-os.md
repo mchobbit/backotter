@@ -8,7 +8,7 @@ sealed to the TPM2 whenever a TPM2 is present. It is written the way
 Vanilla OS (docs/design/vanillaos.md, A/B), Bazzite (docs/design/bazzite.md,
 immutable) and Ubuntu Core (docs/design/ubuntu-core.md, TPM-sealed FDE)
 were, and borrows Aeon's TPM notes (docs/design/aeon.md).
-**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"). The
+**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"), GN4 and GN5 (2026-12-09, "What GN4 built", "What GN5 built"). The
 recommendations (R1..R12) and the open questions (Q1..Q11) are at the end.
 Revised the same day after a code review and a fact review: the GNOME OS
 facts are now GNOME 51's own branch, not master's (below).
@@ -1120,6 +1120,104 @@ the guests' own transfers, os-release, mount table and PARTUUIDs); load's
 side of `target: verity` (GN4: today's load plans were not run on these
 dumps); the `sysupdate_mounts`, boot arm and markers (GN4).
 
+### What GN5 built (guest tools)
+
+Built 2026-12-09. Most of the shared pieces were in already, KDE's K4
+(5fa67c49) and 544a2cbb: `Linux.sysupdate` in `testvm/update/in-guest.sh`
+(and its name in `test_vm_update.py`), pkgset.sh's and fingerprint.py's
+`sysupdate` kind, vm-update's `sysupdate_check`, `K-uki` (`KERNELS_MAX` 2,
+an image partition and its verity hash partition per version), `L-sd`
+taking the UKIs in `EFI/Linux` as entries (check-image.sh lists them under
+`K-uki`), check-after.sh's block and known-lines.json's `sysupdate`. GN5
+tried each on `gnomeos51` (an overlay on Cinqcent, booted once, the probes
+in `--reserve` jobs) and built what GNOME OS still lacked.
+
+**Seen on the guest:**
+- in-guest.sh's and pkgset.sh's test holds: `90-gnomeos-kernel.transfer`
+  has `PathRelativeTo=boot`, `updatectl` is `/usr/bin/updatectl`,
+  `/etc/os-release` links to `../usr/lib/os-release` (`IMAGE_VERSION`).
+  `systemd-sysupdate.timer` and `-update.timer` are masked (the builder's),
+  `-reboot.timer` disabled: nothing for the section to turn off.
+- pkgset.sh: `base pm sysupdate`, `sysupdate-image user`,
+  `sysupdate-booted 51.1-66`, `sysupdate-versions 51.1-66,51.1`;
+  check-after.sh: `booted 51.1-66`, both `installed`, each `uki-of-V`;
+  vm-update's `SU_STATE`: `booted=51.1-66`, `uki=gnomeos_51.1-66.efi`.
+- Every version is `installed` **and** `incomplete` (the optional
+  features' transfers, devel and the rest, have no instance), so
+  "incomplete" can't tell a version from a leftover.
+- **systemd 262's offline `list V` names each partition
+  `/proc/self/fd/3pN`**, its own descriptor of the disk, with the PARTUUID
+  as `ptuuid`. check-image.sh's `part TYPE PATH` probed that path, read
+  nothing, and gave `part -` for all four, which K-uki fails
+  (`UKI_NO_IMAGE`). Fixed: such a path is probed as
+  `/dev/disk/by-partuuid/<ptuuid>`, the line keeps the JSON's path; on the
+  guest `part DM_verity_hash /proc/self/fd/3p4`, `part erofs .../3p5` and
+  the same for 3p2/3p3.
+
+**vm-mount's GNOME OS mode** (`mount_gnomeos`, before KDE Linux's, whose
+root partition has the same type): found by a GPT partition named
+`gnomeos_usr_*` and one named `root` of a DPS root type. MOUNTPOINT gets the
+root's btrfs top level (on `-tpm` the LUKS2 volume opened with `--key`, the
+recovery key's file), the disk's ESP at `/boot` (there is no `/efi`), and
+`/usr` read-only: the erofs of the slot `testvm/gnomeos/slot.py` picks, the
+newest version with both partitions (DPS types, not an empty or a partial
+slot) and a UKI with tries left, opened by `veritysetup` with the root hash
+its PARTUUIDs make (a `dm` line for vm-umount). `VM_MOUNT_GNOMEOS_SLOT=V`
+picks a version; `VM_MOUNT_GNOMEOS_USR=no` leaves `/usr` out, the tree dump
+backs up as files. Tried on overlays of both guests: read-write with 51.1-66's
+`/usr`, read-only without; the top level holds `bin boot dev etc home lib
+lib64 proc root run sbin srv swap sys tmp usr var` (no
+`.systemd-etc-workdir` at rest).
+
+**vm-chroot's GNOME OS mode:** `/etc` as systemd-confext mounts it, the base
+confext's `usr/lib/confexts/gnomeos-base-config/etc` under the root's `etc`
+(workdir `.systemd-etc-workdir`, made and removed again, `redirect_dir=on`;
+read-only: the upper as a second lower). On both guests: `IMAGE_VERSION`
+51.1-66, `IMAGE_ID=user`, root's passwd entry, `/etc/ssh`.
+
+**compare.py** (generic raw partitions, GNOME OS's tree): vm-mount with
+`VM_MOUNT_GNOMEOS_USR=no`; `gnomeos()` joins `rootless()`, the host's mkfs
+and btrfs make the root and its subvolumes as for KDE Linux, `-tpm`'s root
+keeps its LUKS2 header (`kept_header_luks`, Ubuntu Core's, opened with the
+recovery key's text) and its restores boot on copies of the guest's own
+variables and TPM. `raw_partitions()` takes any partition of a DPS usr,
+usr-verity or usr-verity-sig type (rawpart.rs's list), refuses sysupdate's
+partial and pending types, and marks an empty slot by GPT name. Each
+non-empty one is staged sparse as `PARTUUID.img` (its SHA-256 kept) and
+bound read-only at `/.bko-holt/rawpart` in the source tree (the mount point
+made with torture.sh's files, as bko's staging step makes it), so the
+archiver backs it up and fsmeta.py records it. The restore gets a directory
+of the run's own bound at the same place (not the restored root), fsmeta.py
+compares, then `restore_rawparts()` writes each image onto its restored
+partition (zero chunks not written), reads it back, and records
+`tools.TOOL.rawpart`: `same`, `zeros` for an empty slot, or `differs`, `not
+zeros`, `no image`, a wrong size. `.bko-holt` then goes from the restored
+root. compare.py is in five SticTest cells' keys (debian13-zfs,
+debian13-zfs-arm64, ubuntu24, ubuntu26-zfs, ubuntu26-zfsmirror), and
+check-image.sh in every GuestTest2 cell's: both edits re-key them.
+
+**Test2:** `sysupdate` in the p2 world's `LINUX_PMS` (its in-guest.sh gets
+`Linux.sysupdate`); the guests' registration is GN8's.
+
+**Tests:** `testvm/test2/tests/test_gnomeos.py` (19: slot.py on gnomeos51's
+own PARTUUIDs and UKI names, its version order the judge's; vm-mount's and
+vm-chroot's wiring; compare.py's tree, raw partitions, staging, write-back,
+verdicts and wiring; check-image.sh's block on 262's `/proc/self/fd` answers;
+fingerprint.py on the guest's listing).
+
+**compare.py on `gnomeos51`, rustic-bko** (Cinqcent, `--reserve 24 10`):
+backup 22.0 s, 6302 MB, restore 7.2 s, the restore boots (`running`, no
+new failures); all four raw partitions `same` (two 4 GiB usr, two 275 MiB
+usr-verity); the files' only difference the 2 sockets, missing as on every
+guest.
+
+**Not done here:** compare.py on `-tpm` and with restic-bko; a
+`vm-update --try gnomeos51` (~3.2 GB from GNOME's CDN; `-tpm` stays
+`--try`/`--probe` only); ht1.sh's choice of `VM_MOUNT_GNOMEOS_USR` and the
+ESP's mount options for its mounts (GN7). A pristine install's "empty"
+version counts as installed in pkgset.sh, in-guest.sh and check-after.sh;
+the guests have none.
+
 ## Tests
 
 **SticTest1** (`testvm/stictest1/gnomeos51`): the root btrfs fixture as
@@ -1322,7 +1420,7 @@ Where it stands:
 
 - **GN3 is done.** a14c3e3, with ext-audit fixes 06a9a59. Its review ran 2026-12-02 and its findings are fixed (F2).
 - **GN1 is done** (2026-12-02, "What GN1 found"). The blocker, "No available partition of a suitable size found", was the guest's own automatic update taking slot B while the builder was at it, not `repart.raw.d` and not the disk: `systemd-sysupdate-update.timer` is on in 51.1.
-- **KDE Linux is paused until 2027-01-11.** Its shared dump `sysupdate.rs` (K2, K3, d8faaa9) is in. The shared pieces it was to build later have not been built: `Linux.sysupdate`, `K-uki` and the UKI-aware L rule, `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename manifest rule. Under "Shared lines" ("whichever session lands first builds them"), **GNOME OS builds them now**, generic. KDE reuses them on resume. A note goes into the shared folder.
+- **KDE Linux is paused until 2027-01-11.** Its shared dump `sysupdate.rs` (K2, K3, d8faaa9) is in. The shared pieces it was to build later have not been built: `Linux.sysupdate`, `K-uki` and the UKI-aware L rule, `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename manifest rule. (GN5 found `Linux.sysupdate`, `K-uki`, the UKI-aware `L-sd` and compare.py's tree already built, by K4, 5fa67c49, and 544a2cbb: "What GN5 built".) Under "Shared lines" ("whichever session lands first builds them"), **GNOME OS builds them now**, generic. KDE reuses them on resume. A note goes into the shared folder.
 
 Order (S = serial, P = runs in parallel with the line above):
 
@@ -1332,7 +1430,7 @@ Order (S = serial, P = runs in parallel with the line above):
 | F2 (P) | GN3 review at High, then the fix. Diff a14c3e3 + 06a9a59 | — | 0.3 d |
 | F3 (S) | **Done 2026-12-08** ("What GN2 found"). GN2 dump from F1's real dumps. Settle the two open checks: erofs-on-verity by `CRYPT-VERITY-` (yes), and that `gnomeos_usr_empty` does not rank as newest (it doesn't; it is an empty slot now) | F1 | 1.5 d |
 | F4 (S) | **Done 2026-12-09** ("What GN4 built"). GN4 load | F2, F3 | 1.25 d |
-| F5 (P) | GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
+| F5 (P) | **Done 2026-12-09** ("What GN5 built"; KDE's K4 had built most shared pieces). GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
 | F7 (S) | GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
 | F8 (P) | GN8 golden plan, corpus, Test2 registration | F4 | 0.4 d |
@@ -1350,7 +1448,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | GN2 | **Done 2026-12-08** ("What GN2 found"; the scenario fake tree not built: unit tests on the guests' own values, and real dumps). dump (High subagent): the `SUPPORTED` row and test; `sysupdate.rs` (generic, R11) and the GNOME OS part; `boot.sysupdate`; verity by `crypt_type` in `dm_json`; erofs detection; the prebuilt-in-UKI initramfs; `backup_sources` (the physical root); the `/efi` automount triggered so the ESP is a source; the loader named explicitly (shim at `EFI/org.gnome.os`), not from BootCurrent; LUKS headers kept by default with a GNOME OS `require_headers` refusal; the v1 refusals; `redact.rs` (a pattern for versioned labels, `_empty`, the modhex key); a scenario fake tree; unit tests | 1.5 d |
 | GN3 | Raw GPT partitions (generic, High): dump's raw sources for partitions (usr, usr-verity and verity hash) under `/.bko-holt/rawpart/`, `rawvol.rs` partition targets, format's skip, exact sizes, the image checks, an empty slot's GPT entry kept and zeros written (R6); the online staging step's shared helper (used by ht1.sh in GN7 and bs1-backup in GN10); scenario and unit tests | 1.25 d |
 | GN4 | **Done 2026-12-09** ("What GN4 built"; the ESP at `/boot`, where the backup has it). load (High): the `sysupdate_mounts` set (root by type and label, ESP at `/efi`, no `/usr`); the early-return `sysupdate_boot` arm (no fstab check, no chroot, the log, `efi_entries`) and its check script (usrhash against PARTUUIDs, every profile and addon); a `restored_marker` entry and `status`; the GNOME OS `KeptHeaderKeyNeeded` hint (recovery key as text); the TPM note and 51's re-seal commands in the plan; the v1 plan problems; `--fit-largest` on root only with GN1's PCR 5 finding; tests | 1.25 d |
-| GN5 | Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
+| GN5 | **Done 2026-12-09** ("What GN5 built"). Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | GN7 | HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
 | GN8 | Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass | 0.4 d |

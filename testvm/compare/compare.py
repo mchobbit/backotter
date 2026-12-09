@@ -105,6 +105,24 @@ mkfs makes the restore's filesystems (btrfs with simple quotas when the
 source has them) and the host's btrfs its subvolumes, every nested one
 (/etc's layers, the homes, snapper's snapshots) as a plain subvolume of its
 own, mounted with the guest's compression.  torture.sh writes into @system.
+GNOME OS (gnomeos51, gnomeos51-tpm; docs/design/gnome-os.md GN5): its tree
+is vm-mount's without /usr (VM_MOUNT_GNOMEOS_USR=no), the root's btrfs top
+level with the ESP at /boot, which the host's mkfs and btrfs make again as
+for KDE Linux, and -tpm's LUKS2 root keeps its header as Ubuntu Core's
+(opened with vms/GUEST/recovery-key; its restores boot on copies of the
+guest's own variables and TPM).  Its /usr slots are raw GPT partitions (an
+erofs and its dm-verity hash, raw_partitions(): any partition of a DPS usr
+type, on any guest), which no archiver backs up as such: as bko-holt's
+staging step has them, each is an image file .bko-holt/rawpart/PARTUUID.img
+(sparse) bound into the read-only src tree for the backup, its mount point
+made with torture.sh's files.  The restore puts them in a directory of the
+run's own bound at the same place (not in the restored root: load leaves
+them out of it), fsmeta.py compares them with the rest, and each is written
+onto its restored partition, which is then read back: "same" as the
+source's partition byte for byte, or for an empty slot (_empty,
+gnomeos_usr_empty, gnomeos_usr_v_empty: nothing backed up) "zeros"
+(results.json's tools.TOOL.rawpart).  The restored root then loses
+.bko-holt, which load's restore never makes.
 SteamOS 3 (steamos3; docs/design/steamos.md): its tree is vm-mount's eight
 filesystems, one slot at / and the other at /var/mnt.  The restore's are
 made with the source's features (the host's mkfs.ext4, for home's casefold;
@@ -440,11 +458,19 @@ def vm_mount(images: list[Path], mp: Path, ro: bool, key: Path | None) -> list[s
     set up: the first disk's nbd device, then lines such as "nbd DEVICE"
     (another disk), "md DEVICE", "loop DEVICE" (a RAID 1 read through one
     member, with --ro), "luks NAME" and "pool NAME"."""
+    # (GNOME OS: no /usr, the tree bko-holt dump backs up as files; its /usr slots are raw
+    # partitions, backed up as images: raw_partitions().)
     run([str(TESTVM / "vm-mount")] + (["--ro"] if ro else [])
         + [a for d in images[1:] for a in ("--disk", str(d))]
-        + (["--key", str(key)] if key else []) + [str(images[0]), str(mp)])
+        + (["--key", str(key)] if key else []) + [str(images[0]), str(mp)],
+        env=dict(os.environ, VM_MOUNT_GNOMEOS_USR="no"))
     state = Path("/run/vm-mount") / out(["systemd-escape", "--path", str(mp)])
     return [line for line in state.read_text().splitlines() if line.strip()]
+
+
+def state_disks(state: list[str]) -> list[str]:
+    """The disks in vm-mount's record (vm_mount()): the first's device, then the others'."""
+    return [state[0]] + [line.split()[1] for line in state[1:] if line.startswith("nbd ")]
 
 
 def vm_umount(mp: Path) -> None:
@@ -489,6 +515,8 @@ def remount_noatime(mp: Path) -> None:
     """Remount mp and everything below it noatime: fsmeta.py reads the
     restored tree, which would change the atimes it records."""
     for m in mounts_below(mp):
+        if m["TARGET"].endswith("/" + RAWPART_DIR):
+            continue            # (bind_rawpart()'s, noatime already: a plain remount would be the host's tmpfs's)
         run(["mount", "-o", "remount,noatime", m["TARGET"]], check=False)
 
 
@@ -595,10 +623,15 @@ def snapcore_key(cfg: GuestConfig) -> bytes:
 
 
 def snapcore_luks(luks: dict, dev: str, name: str, cfg: GuestConfig) -> None:
-    """Ubuntu Core's LUKS2 volume on dev as bko-holt load's keep_header makes it: the source's own
-    header (luksHeaderBackup, luksHeaderRestore: its UUID, label, volume key, both keyslots), so
-    the keys sealed to the TPM open it as before, and opened as name with the recovery key.  The
-    header goes through a file in /run (RAM), gone at once."""
+    """Ubuntu Core's LUKS2 volume on dev: kept_header_luks(), opened with the recovery key's 16 bytes."""
+    kept_header_luks(luks, dev, name, snapcore_key(cfg), "the recovery key's 16 bytes")
+
+
+def kept_header_luks(luks: dict, dev: str, name: str, key: bytes, what: str) -> None:
+    """A LUKS2 volume on dev as bko-holt load's keep_header makes it (Ubuntu Core, GNOME OS): the
+    source's own header (luksHeaderBackup, luksHeaderRestore: its UUID, label, volume key, every
+    keyslot and token), so the keys sealed to the TPM open it as before, and opened as name with
+    key (WHAT, never printed).  The header goes through a file in /run (RAM), gone at once."""
     import tempfile
     d = Path(tempfile.mkdtemp(prefix="compare-luks-header.", dir="/run"))
     hdr = d / "header"
@@ -607,12 +640,19 @@ def snapcore_luks(luks: dict, dev: str, name: str, cfg: GuestConfig) -> None:
         run(["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", str(hdr)])
     finally:
         shutil.rmtree(d, ignore_errors=True)
-    print(f"  $ cryptsetup open --key-file - {dev} {name}  (the recovery key's 16 bytes)", flush=True)
-    r = subprocess.run(["cryptsetup", "open", "--key-file", "-", dev, name], input=snapcore_key(cfg),
-                       capture_output=True)
+    print(f"  $ cryptsetup open --key-file - {dev} {name}  ({what})", flush=True)
+    r = subprocess.run(["cryptsetup", "open", "--key-file", "-", dev, name], input=key, capture_output=True)
     if r.returncode:
-        raise SystemExit(f"cryptsetup open {dev} with the recovery key failed ({r.returncode}): "
+        raise SystemExit(f"cryptsetup open {dev} with {what} failed ({r.returncode}): "
                          f"{r.stderr.decode(errors='replace').strip()[-500:]}")
+
+
+def gnomeos_key(cfg: GuestConfig) -> bytes:
+    """GNOME OS's recovery key (vms/GUEST/recovery-key: eight dashed groups of modhex, no newline),
+    as its keyslot takes it: the text itself."""
+    if cfg.key is None:
+        raise SystemExit(f"{cfg.dir.name} is GNOME OS with a LUKS2 root, and has no recovery-key file")
+    return cfg.passphrase()
 
 
 def snapcore_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
@@ -646,10 +686,179 @@ def kdelinux(root: Path) -> bool:
     return not (root / "etc").exists() and (root / "@system").is_dir() and (root / "etc.mstack.v").is_dir()
 
 
+def gnomeos(root: Path) -> bool:
+    """Whether vm-mount mounted GNOME OS at root: the root's btrfs top level, /etc its overlay's
+    upper (no fstab), shim's directory on the ESP at /boot; no /usr (VM_MOUNT_GNOMEOS_USR=no)."""
+    return ((root / "etc").is_dir() and not os.path.lexists(root / "etc/fstab")
+            and (root / "boot/EFI/org.gnome.os").is_dir())
+
+
 def rootless(root: Path) -> bool:
     """Whether the tree at root has no system to run tools from (tools_root() of no use): the
     host's are run instead."""
-    return snapcore(root) or kdelinux(root) or tinyhat(root)
+    return snapcore(root) or kdelinux(root) or tinyhat(root) or gnomeos(root)
+
+
+# Raw GPT partitions (docs/design/gnome-os.md GN3, GN5): those of a DPS usr, usr-verity or
+# usr-verity-sig type, of any architecture (holt/src/rawpart.rs's list), GNOME OS's /usr slots (an
+# erofs, its dm-verity hash).  No archiver backs up a block device, so each is backed up as
+# bko-holt's staging step has it, an image file RAWPART_DIR/PARTUUID.img in the tree (sparse:
+# 4 KiB zero blocks are holes), and its restored image written back to the restored partition, as
+# load's raw-write does.  An empty slot (RAW_EMPTY, by GPT name) is neither: its old bytes aren't
+# kept, and the restored partition must be zeros.  A partition sysupdate is still writing (its
+# partial or pending types, RAW_BUSY) is refused, as bko-holt dump refuses it.
+RAW_TYPES = frozenset((
+    "8484680c-9521-48c6-9c11-b0720656f69e", "77ff5f63-e7b6-4633-acf4-1565b864c0e6", "e7bb33fb-06cf-4e81-8273-e543b413e2e2",
+    "75250d76-8cc6-458e-bd66-bd47cc81a812", "8f461b0d-14ee-4e81-9aa9-049b6fb97abd", "974a71c0-de41-43c3-be5d-5c5ccd1ad2c0",
+    "b0e01050-ee5f-4390-949a-9101b17104e9", "6e11a4e7-fbca-4ded-b9e9-e1a512bb664e", "c23ce4ff-44bd-4b00-b2d4-b41b3419e02a",
+    "7d0359a3-02b3-4f0a-865c-654403e70625", "c215d751-7bcd-4649-be90-6627490a4c05", "d7ff812f-37d1-4902-a810-d76ba57b975a",
+    "beaec34b-8442-439b-a40b-984381ed097d", "8f1056be-9b05-47c4-81d6-be53128e5b54", "d2f9000a-7a18-453f-b5cd-4d32f77a7b32",
+    "e611c702-575c-4cbe-9a46-434fa0bf7e3f", "f46b2c26-59ae-48f0-9106-c50ed47f673d", "b024f315-d330-444c-8461-44bbde524e99",
+    "15bb03af-77e7-4d4a-b12b-c0d084f7491c", "ee2b9983-21e8-4153-86d9-b6901a54d1ce", "c8bfbd1e-268e-4521-8bba-bf314c399557",
+    "8a4f5770-50aa-4ed3-874a-99b710db6fea", "31741cc4-1a2a-4111-a581-e00b447d2d06", "3f324816-667b-46ae-86ee-9b0c0c6c11b4"))
+RAW_BUSY = frozenset(("cbd16ce6-c684-4b88-a682-abc55864d645", "f7362106-3756-44ad-8e7a-24edb3468ad1",
+                      "dc0226f3-2b45-4572-844b-c7575b748b24", "ac8558b5-455e-4869-8c5e-d8272455c06a"))
+RAW_EMPTY = ("_empty", "gnomeos_usr_empty", "gnomeos_usr_v_empty")
+RAWPART_DIR = ".bko-holt/rawpart"
+RAW_CHUNK = 1 << 20
+ZERO_BLOCK = bytes(4096)
+
+
+def raw_partitions(parts: list[str]) -> dict[str, dict]:
+    """The raw ones of parts (above): partition -> its PARTUUID (lower case), GPT name, size in
+    bytes, and whether it is an empty slot."""
+    raw = {}
+    for p in parts:
+        r = run(["blkid", "-p", "-o", "export", p], check=False, quiet=True)
+        f = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        t, name = f.get("PART_ENTRY_TYPE", "").lower(), f.get("PART_ENTRY_NAME", "")
+        if t in RAW_BUSY:
+            raise SystemExit(f"{p} ({name}) is of a type systemd-sysupdate gives a partition it is still "
+                             f"writing ({t}): an update cut off; bko-holt dump refuses it too")
+        if t not in RAW_TYPES:
+            continue
+        uuid = f.get("PART_ENTRY_UUID", "").lower()
+        if not re.fullmatch(r"[0-9a-f-]{36}", uuid):
+            raise SystemExit(f"{p} ({name}) has no PARTUUID blkid can read")
+        raw[p] = {"partuuid": uuid, "name": name, "size": int(out(["blockdev", "--getsize64", p])),
+                  "empty": name in RAW_EMPTY}
+    return raw
+
+
+def stage_raw(dev: str, image: Path) -> str:
+    """dev's bytes into image, made anew (0600), its 4 KiB zero blocks holes: their SHA-256."""
+    import hashlib
+    h = hashlib.sha256()
+    image.unlink(missing_ok=True)
+    with open(dev, "rb") as src, open(os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as dst:
+        while chunk := src.read(RAW_CHUNK):
+            h.update(chunk)
+            if chunk.count(0) == len(chunk):
+                dst.seek(len(chunk), os.SEEK_CUR)
+                continue
+            for i in range(0, len(chunk), len(ZERO_BLOCK)):
+                block = chunk[i:i + len(ZERO_BLOCK)]
+                if block == ZERO_BLOCK[:len(block)]:
+                    dst.seek(len(block), os.SEEK_CUR)
+                else:
+                    dst.write(block)
+        dst.truncate()          # (a hole at the end has no write to give the file its size)
+    return h.hexdigest()
+
+
+def write_raw(image: Path | None, dev: str, size: int) -> str:
+    """image onto dev, a partition of a new (zeroed) disk, its zero chunks not written (load's
+    raw-write writes only what differs), then dev read back: its SHA-256; None for image means an
+    empty slot, nothing written.  The SHA-256 is of dev's first size bytes: the partition's."""
+    import hashlib
+    if image is not None:
+        with open(image, "rb") as src, open(dev, "r+b") as dst:
+            while chunk := src.read(RAW_CHUNK):
+                if chunk.count(0) == len(chunk):
+                    dst.seek(len(chunk), os.SEEK_CUR)
+                else:
+                    dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+    h = hashlib.sha256()
+    with open(dev, "rb") as f:
+        left = size
+        while left > 0 and (chunk := f.read(min(RAW_CHUNK, left))):
+            h.update(chunk)
+            left -= len(chunk)
+    return h.hexdigest()
+
+
+def zeros_sha256(size: int) -> str:
+    """The SHA-256 of size zero bytes (an empty slot's restored partition)."""
+    import hashlib
+    h, chunk = hashlib.sha256(), bytes(RAW_CHUNK)
+    while size > 0:
+        h.update(chunk[:min(size, RAW_CHUNK)])
+        size -= RAW_CHUNK
+    return h.hexdigest()
+
+
+def raw_verdict(raw: dict[str, dict], src_sha: dict[str, str], dst_sha: dict[str, str | None]) -> dict[str, str]:
+    """Each raw partition's outcome, by "NAME PARTUUID": "same" (the restored partition is the
+    source's, byte for byte), "zeros" (an empty slot, zeros as it must be), or what went wrong:
+    "differs", "not zeros", "no image" (the restore gave none)."""
+    v = {}
+    for p, r in raw.items():
+        key, got = f"{r['name']} {r['partuuid']}", dst_sha.get(p)
+        if r["empty"]:
+            v[key] = "zeros" if got == zeros_sha256(r["size"]) else "not zeros"
+        elif got is None:
+            v[key] = "no image"
+        else:
+            v[key] = "same" if got == src_sha.get(r["partuuid"]) else "differs"
+    return v
+
+
+def bind_rawpart(stage: Path, root: Path, ro: bool) -> Path:
+    """stage bound at root/RAWPART_DIR (which must be there), noatime (fsmeta.py reads it), and
+    read-only on the source: where bko-holt's staging step binds its images for the backup."""
+    at = root / RAWPART_DIR
+    run(["mount", "--bind", str(stage), str(at)])
+    run(["mount", "-o", f"remount,bind,noatime{',ro' if ro else ''}", str(at)])
+    return at
+
+
+def stage_rawparts(layout: Layout, stage: Path) -> dict[str, dict]:
+    """layout's raw partitions that aren't an empty slot, as images in stage (made anew, 0700),
+    each PARTUUID.img: what bko-holt rawpart-stage makes.  Returns, by PARTUUID, each raw
+    partition's GPT name, size, whether it is an empty slot and its SHA-256 (None for one)."""
+    if not (SRC_MP / RAWPART_DIR).is_dir():
+        raise SystemExit(f"{SRC_MP} has no {RAWPART_DIR} to bind the raw partitions' images at (made with "
+                         "torture.sh, which ran in the guest?)")
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(mode=0o700, parents=True)
+    info = {}
+    for p, r in layout.raw.items():
+        sha = None if r["empty"] else stage_raw(p, stage / f"{r['partuuid']}.img")
+        info[r["partuuid"]] = {"name": r["name"], "size": r["size"], "empty": r["empty"], "sha256": sha}
+        print(f"   raw partition {r['name']} ({p}, {r['size']} bytes): "
+              + ("an empty slot, not backed up" if r["empty"] else f"its image staged, SHA-256 {sha}"), flush=True)
+    return info
+
+
+def restore_rawparts(layout: Layout, dst: Dst, stage: Path, src: dict[str, dict]) -> dict[str, str]:
+    """Each restored image in stage written onto its partition of dst (and deleted), an empty
+    slot's left zero, and each restored partition read back: raw_verdict()'s outcomes."""
+    got, bad = {}, {}
+    for p, r in layout.raw.items():
+        img = stage / f"{r['partuuid']}.img"
+        if r["empty"]:
+            got[p] = write_raw(None, dst.dev[p], r["size"])
+        elif not img.is_file():
+            got[p] = None
+        elif img.stat().st_size != r["size"]:
+            bad[f"{r['name']} {r['partuuid']}"] = f"an image of {img.stat().st_size} bytes, not {r['size']}"
+        else:
+            got[p] = write_raw(img, dst.dev[p], r["size"])
+            img.unlink()        # (fsmeta.py has it: no need to hold it beside its partition's copy)
+    return raw_verdict({p: r for p, r in layout.raw.items() if p in got},
+                       {u: v["sha256"] for u, v in src.items()}, got) | bad
 
 
 def kdelinux_mkfs_cmd(src: str, f: dict[str, str], dev: str) -> list[str] | None:
@@ -813,13 +1022,15 @@ class Layout:
     devices go by src's device names, as vm-mount set them up."""
 
     def __init__(self, state: list[str], key: Path | None, work: Path):
-        self.disks = [state[0]] + [line.split()[1] for line in state[1:] if line.startswith("nbd ")]
+        self.disks = state_disks(state)
         self.fields: dict[str, dict[str, str]] = {}      # every block device -> blkid's fields
         self.parts: dict[str, int] = {}                  # partition -> its disk's index
         for i, disk in enumerate(self.disks):
             for p in partitions(disk):
                 self.parts[p] = i
                 self.fields[p] = blkid(p)
+        # Raw GPT partitions (raw_partitions()): backed up as image files, never made by mkfs.
+        self.raw = raw_partitions(list(self.parts))
         # mdadm arrays: the device vm-mount reads each through (md, or with
         # --ro a loop device over one member) -> its members, in role order,
         # and their superblock's version, level, UUID and name.
@@ -1054,7 +1265,7 @@ class Layout:
             return [], None             # (SteamOS: two, each its top level alone)
         if self.mounts[0]["FSTYPE"] != "btrfs" or len(btrfs) > 1:
             raise SystemExit("recreate() handles btrfs only as the one file system at /")
-        if kdelinux(SRC_MP):
+        if kdelinux(SRC_MP) or gnomeos(SRC_MP):
             # The top level is mounted: every subvolume by its path from there, parents first.
             listing = out(["btrfs", "subvolume", "list", str(SRC_MP)])
             return sorted(line.split(" path ", 1)[1] for line in listing.splitlines()), None
@@ -1242,11 +1453,14 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
         dst.dev[src] = kdev
     sc = snapcore(SRC_MP)       # Ubuntu Core: kept LUKS2 headers, the host's mkfs, a tmpfs at /
     kde = kdelinux(SRC_MP)      # KDE Linux: the host's mkfs and btrfs
+    gn = gnomeos(SRC_MP)        # GNOME OS: the host's mkfs and btrfs (the top level at /), kept LUKS2 headers
     th = tinyhat(SRC_MP)        # Tiny Hat: the host's mkfs, with the source's XFS geometry; a tmpfs at /
     for n, (src, luks) in enumerate(layout.luks.items()):
         name = f"{DST_NAME}-luks{n}"
         if sc:
             snapcore_luks(luks, dst.dev[luks["on"]], name, cfg)
+        elif gn:
+            kept_header_luks(luks, dst.dev[luks["on"]], name, gnomeos_key(cfg), "the recovery key")
         else:
             luks_format(luks, dst.dev[luks["on"]], cfg.passphrase())
             run(["cryptsetup", "open", "--key-file", "-", dst.dev[luks["on"]], name], input=cfg.passphrase().decode())
@@ -1281,8 +1495,8 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
             in_src(cmd)
         for src, f in layout.fields.items():
             fs, dev = f.get("TYPE"), dst.dev[src]
-            if fs in (None, "linux_raid_member", "crypto_LUKS", "LVM2_member", "zfs_member"):
-                continue                    # nothing, or the arrays, volumes, groups and pool above and below
+            if fs in (None, "linux_raid_member", "crypto_LUKS", "LVM2_member", "zfs_member") or src in layout.raw:
+                continue                    # nothing, or the arrays, volumes, groups and pool above and below, or raw
             if fs == "nilfs2":
                 mkfs(["mkfs.nilfs2", "-q", "-f"] + (["-L", f["LABEL"]] if f.get("LABEL") else []) + [dev])
                 mkfs(["nilfs-tune", "-U", f["UUID"], dev])
@@ -1295,7 +1509,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 mkfs(["jfs_tune", "-U", f["UUID"], dev])
             elif sc and (cmd := snapcore_mkfs_cmd(src, f, dev)):
                 run(cmd)
-            elif kde and (cmd := kdelinux_mkfs_cmd(src, f, dev)):
+            elif (kde or gn) and (cmd := kdelinux_mkfs_cmd(src, f, dev)):
                 run(cmd)
             elif th and (cmd := tinyhat_mkfs_cmd(src, f, dev)):
                 run(cmd)
@@ -1337,7 +1551,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
                 (DST_MP / d).mkdir(parents=True)
             continue
         dev = dst.dev[os.path.realpath(m["SOURCE"].split("[")[0])]
-        if m["FSTYPE"] == "btrfs" and subvols and not kde:
+        if m["FSTYPE"] == "btrfs" and subvols and not (kde or gn):
             top = Path(f"/mnt/{PREFIX}-btrfs-top{SUFFIX}")
             top.mkdir(exist_ok=True)
             run(["mount", "-t", "btrfs", "-o", "subvolid=5", dev, str(top)])
@@ -1380,7 +1594,7 @@ def recreate(layout: Layout, dst: Dst, cfg: GuestConfig) -> None:
             # remade one: the pool goes for this mount (it isn't kept on disk; the guest mounts
             # TINYHAT read-only, where XFS holds none back).
             run(["xfs_io", "-x", "-c", "resblks 0", str(target)])
-        if kde and m["FSTYPE"] == "btrfs":
+        if (kde or gn) and m["FSTYPE"] == "btrfs":
             for sv in subvols:                  # the top level is what is mounted
                 (target / sv).parent.mkdir(parents=True, exist_ok=True)
                 run(["btrfs", "subvolume", "create", str(target / sv)])
@@ -1825,8 +2039,10 @@ def boot_state(text: str) -> dict:
 def restore_hardware(cfg: GuestConfig, hardware: list[str], results: dict) -> list[str]:
     """HARDWARE for a restore's boot: a new machine's, but Ubuntu Core's with LUKS2 volumes
     (uc24-fde), whose kept headers boot only on the same machine (its own variables and TPM,
-    copies of them): on a new one run mode loops, by design (docs/design/ubuntu-core.md)."""
-    if (results.get("snapcore") or {}).get("same_machine"):
+    copies of them): on a new one run mode loops, by design (docs/design/ubuntu-core.md).  GNOME
+    OS's sealed root (gnomeos51-tpm) likewise: on a new machine's TPM it asks for the recovery
+    key, which nothing types (docs/design/gnome-os.md)."""
+    if (results.get("snapcore") or {}).get("same_machine") or (results.get("gnomeos") or {}).get("same_machine"):
         return cfg.source_hardware(hardware)
     return hardware
 
@@ -1964,7 +2180,7 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
         src.unlink(missing_ok=True)
         run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(base), "-F", "qcow2", str(src)])
     try:
-        vm_mount(srcs, SRC_MP, ro=False, key=cfg.key)
+        state = vm_mount(srcs, SRC_MP, ro=False, key=cfg.key)
     except subprocess.CalledProcessError:
         # Only where a read-only mount works (a pool with features this
         # host's OpenZFS lacks, an md superblock it can't assemble): any
@@ -1981,6 +2197,10 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
         try:
             r = run([str(HERE / "torture.sh"), str(torture_root(SRC_MP))])
             results["torture_skipped"] = [l for l in r.stderr.splitlines() if "skipped" in l]
+            if raw_partitions([p for d in state_disks(state) for p in partitions(d)]):
+                # Where the raw images are bound for the backup, as bko-holt's staging step
+                # makes it on the running system (mkdir -p): src is read-only then.
+                (SRC_MP / RAWPART_DIR).mkdir(parents=True, exist_ok=True)
         finally:
             vm_umount(SRC_MP)
         guest_features = []
@@ -1999,15 +2219,24 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
         if snapcore(SRC_MP):
             # Ubuntu Core; with LUKS2 volumes (kept headers), its restores boot as the same machine.
             results["snapcore"] = {"same_machine": bool(layout.luks)}
+        if gnomeos(SRC_MP):
+            # GNOME OS; with its LUKS2 root (kept header, sealed to the TPM), likewise.
+            results["gnomeos"] = {"same_machine": bool(layout.luks)}
+        if layout.raw:
+            results["rawpart"] = stage_rawparts(layout, work / "rawpart-src")
         if layout.aliases:
             results["not_backed_up"] = [os.path.relpath(a, SRC_MP) for a in layout.aliases]
         if layout.zfs and guest_features:
             results["zfs_features_not_recreated"] = sorted(set(guest_features) - set(layout.zfs["features"]))
         hardware = cfg.hardware(results["layout"])
+        if layout.raw:
+            bind_rawpart(work / "rawpart-src", SRC_MP, ro=True)
         run(fsmeta + ["record", str(SRC_MP), str(work / "before.json")] + skip_aliases(layout))
-        # (KDE Linux's nested subvolumes are under the one mount, so not -x there.)
-        results["source_bytes"] = int(out(["du", "-sb" if kdelinux(SRC_MP) else "-sbx", str(SRC_MP)]).split()[0]) + sum(
-            0 if kdelinux(SRC_MP) else
+        # (KDE Linux's and GNOME OS's nested subvolumes are under the one mount, so not -x there:
+        # the raw images' bind is counted then.)
+        top = kdelinux(SRC_MP) or gnomeos(SRC_MP)
+        results["source_bytes"] = int(out(["du", "-sb" if top else "-sbx", str(SRC_MP)]).split()[0]) + sum(
+            0 if top else
             int(out(["du", "-sbx", m["TARGET"]]).split()[0]) for m in layout.mounts[1:])
     finally:
         vm_umount(SRC_MP)
@@ -2020,6 +2249,8 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
     state = vm_mount(srcs, SRC_MP, ro=True, key=cfg.key)
     try:
         layout = Layout(state, cfg.key, work)
+        if layout.raw:
+            bind_rawpart(work / "rawpart-src", SRC_MP, ro=True)
         def backup_one(tool: str) -> None:
             print(f"== {guest}: {tool} backup", flush=True)
             t = time.monotonic()
@@ -2041,6 +2272,14 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
                 # onto the host's own filesystem.
                 if run(["mountpoint", "-q", str(DST_MP)], check=False, quiet=True).returncode != 0:
                     raise SystemExit(f"{DST_MP} is not mounted after recreating the layout")
+                # The raw images are restored into a directory of the run's own bound there, not
+                # into the restored root (which bko-holt load's restore leaves them out of).
+                raw_stage = work / f"rawpart-{tool}"
+                if layout.raw:
+                    shutil.rmtree(raw_stage, ignore_errors=True)
+                    raw_stage.mkdir(mode=0o700)
+                    (DST_MP / RAWPART_DIR).mkdir(parents=True, exist_ok=True)
+                    bind_rawpart(raw_stage, DST_MP, ro=False)
                 t = time.monotonic()
                 try:
                     restore(tool, work)
@@ -2055,6 +2294,12 @@ def compare_guest(guest: str, tools: list[str]) -> dict:
                                   "--json", str(work / f"diff-{tool}.json")], check=False)
                 print(r.stdout, flush=True)
                 res["diff"] = json.loads((work / f"diff-{tool}.json").read_text())["differences"]
+                if layout.raw:
+                    res["rawpart"] = restore_rawparts(layout, dst, raw_stage, results["rawpart"])
+                    print(f"   raw partitions: {', '.join(f'{k}: {v}' for k, v in res['rawpart'].items())}", flush=True)
+                    run(["umount", str(DST_MP / RAWPART_DIR)])
+                    shutil.rmtree(DST_MP / RAWPART_DIR.split("/")[0])
+                    shutil.rmtree(raw_stage, ignore_errors=True)
                 # Its failure is this restore's boot's, not the run's.
                 try:
                     retarget_zfs_boot(layout)
@@ -2181,6 +2426,10 @@ def main() -> int:
             notes.append(f"{tool}: from an earlier run ({t.get('run', '?')})")
         if b.get("attempts", 1) > 1:
             notes.append(f"{tool}: booted again after no ssh (host stalled on I/O {b.get('io_stall_s', '?')} s)")
+        if t.get("rawpart"):
+            wrong = {k: v for k, v in t["rawpart"].items() if v not in ("same", "zeros")}
+            notes.append(f"{tool}: raw partitions " + (", ".join(f"{k}: {v}" for k, v in wrong.items()) if wrong
+                                                        else f"all {len(t['rawpart'])} as the source's (empty slots zeros)"))
         print(f"{name:16} {t['backup_s']:7}s {t['backup_bytes'] / 2**20:7.0f}MB {t.get('restore_s', 0):7}s  "
               f"{b.get('state', '?') if b.get('ssh') else 'no ssh':9} {new:24} {diffs}")
     if o.get("attempts", 1) > 1:

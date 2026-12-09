@@ -373,10 +373,16 @@ if ! has_rule K-none; then
         for v in $($s --offline --json=short list 2>/dev/null </dev/null | sed -n 's/.*"all":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr , ' '); do
             j=$($s --offline --json=short list "$v" 2>/dev/null </dev/null | grep '^{' | head -n 1)
             echo "version $j"
+            # (262's offline list names a partition by the disk's file descriptor in its own
+            # process, /proc/self/fd/3pN on gnomeos51, which reads nothing here: then by its
+            # "ptuuid", its PARTUUID, through /dev/disk/by-partuuid.)
             printf '%s\n' "$j" | tr '{' '\n' | grep '^[^}]*"type":"partition"' |
-                sed -n 's/^[^}]*"path":"\([^"]*\)".*/\1/p' | while read -r p; do
-                    t=$(blkid -p -o value -s TYPE "$p" 2>/dev/null </dev/null)
-                    [ -n "$t" ] || t=$(lsblk -dno FSTYPE "$p" 2>/dev/null </dev/null)
+                sed -n 's/^[^}]*"path":"\([^"]*\)"[^}]*"ptuuid":"\([^"]*\)".*/\1 \2/p; t
+                        s/^[^}]*"path":"\([^"]*\)".*/\1 -/p' | while read -r p u; do
+                    d=$p
+                    case $p in /proc/self/fd/*) [ "$u" = - ] || d=/dev/disk/by-partuuid/$u ;; esac
+                    t=$(blkid -p -o value -s TYPE "$d" 2>/dev/null </dev/null)
+                    [ -n "$t" ] || t=$(lsblk -dno FSTYPE "$d" 2>/dev/null </dev/null)
                     echo "part ${t:--} $p"
                 done
         done

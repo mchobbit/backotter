@@ -100,6 +100,9 @@ BSD_RESCUER["openbsd8-crypt"] = "openbsd8-newduid.qcow2"
 RETIRED = ("omnios58", "omnios58-mirror")
 LINUX_PMS += ("snap",)                      # uc24's Linux.snapcore
 SECTION["snap"] = "snapcore"
+# systemd-sysupdate (2026-12-09, docs/design/gnome-os.md GN5): in-guest.sh's Linux.sysupdate, the
+# pm of KDE Linux and GNOME OS (pkgset.sh's "base pm sysupdate"); their guests come with GN8 and K8.
+LINUX_PMS += ("sysupdate",)
 # pclinuxos and pclinuxos-bios (2026-12-02, docs/design/pclinuxos.md PC4): SticTest2's and
 # GuestTest2's, and HoltTest2 sources.
 REG_GUESTS_PCLOS = ["pclinuxos", "pclinuxos-bios"]

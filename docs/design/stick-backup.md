@@ -274,8 +274,10 @@ refuses a path the backup already has, and merges into a directory it
 has, which keeps the system's own folder's metadata), and an image left in
 `raw/` would be taken for a raw volume's.  The restore gives back the same
 `/.bko-holt` either way.  One path is shared and can't be told apart: a
-stacked run adds its own `/.bko-holt/source-open.json`, which load (with
-raw volumes) restores into the system; a system's own file of that name
+stacked run adds its own `/.bko-holt/source-open.json`, which load
+restores into the system on every stacked run, raw volumes or not (its
+`!/.bko-holt` glob leaves out that one path, not what is under it: Q40
+rocky10-lvm, 2026-12-09, where D8 caught it); a system's own file of that name
 (only a restore of such a backup leaves one) is left out with a WARNING,
 and the restore gives back the run's instead.  Otherwise (no raw volumes,
 or a `/.bko-holt` that isn't a directory, under which `--add-file` can't

@@ -797,6 +797,16 @@ class TestWiring(unittest.TestCase):
         self.assertIn('echo a >"$U/bko-slot"', t)
         keep = t[t.index("keep=("):t.index(")", t.index("keep=("))]
         self.assertNotIn("bko-slot", keep)
+        # The lines are rsync patterns, never globbed by bash on the stick
+        # (S9: the stick's sshd_config.d/50-backotter.conf went in instead).
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["bash", "-c", "shopt -s nullglob\n" + keep + ')\nprintf "%s\\n" "${keep[@]}"'],
+                               capture_output=True, text=True, cwd=d)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertIn("/etc/ssh/sshd_config.d/*", lines)
+            self.assertIn("/etc/ssh/bko_authorized_keys/*", lines)
+            self.assertIn("/etc/systemd/system/multi-user.target.wants/sshd.service", lines)
         # The keep list's directory opaque in var-A's upper, with the lower's
         # entries: a merged one made offline hangs 3.8's post-install (S9).
         self.assertIn('cp -a "$L/atomic-update.conf.d/." "$d/"', t)

@@ -279,6 +279,8 @@ if ((${#fails[@]} == 0)); then
         # post-install would hang on its first lookup, with /var frozen.
         check "/etc/atomic-update.conf.d is opaque in A's upper" on root \
             'python3 -c "import os, sys; sys.exit(os.getxattr(sys.argv[1], \"trusted.overlay.opaque\") != b\"y\")" /var/lib/overlays/etc/upper/atomic-update.conf.d'
+        # Its lines are patterns, not the stick's files: B's sshd needs 50-bko.conf.
+        check "the keep file keeps /etc/ssh/sshd_config.d/* (a pattern)" on root 'grep -qxF "/etc/ssh/sshd_config.d/*" /etc/atomic-update.conf.d/bko.conf'
 
         echo "== update: into slot B"
         on_t 600 root 'u=$(command -v holo-update || command -v steamos-update); "$u" check' >"$W/update-check.log" 2>&1 && urc=0 || urc=$?
@@ -317,7 +319,7 @@ if ((${#fails[@]} == 0)); then
                 on root 'cat /etc/os-release; cat /etc/steamos-atomupd/manifest.json; echo; systemctl --failed --no-legend --plain;
                          cat /etc/atomic-update.conf.d/bko.conf' >"$W/b-facts.txt" 2>&1 || true
                 check "B is another build than A's 20260707.10" sh -c "grep -q '^BUILD_ID=' '$W/b-facts.txt' && ! grep -q 'BUILD_ID=20260707.10' '$W/b-facts.txt'"
-                check "B keeps the seed: sshd on, the keep file" on root 'systemctl is-enabled -q sshd.service && test -s /etc/atomic-update.conf.d/bko.conf'
+                check "B keeps the seed: sshd on, 50-bko.conf, the keep file" on root 'systemctl is-enabled -q sshd.service && test -s /etc/ssh/sshd_config.d/50-bko.conf && test -s /etc/atomic-update.conf.d/bko.conf'
                 check "/etc/bko-slot b, in B's upper" on root 'echo b >/etc/bko-slot && sync && test "$(cat /etc/bko-slot)" = b'
             elif [[ $upd_ok == yes ]]; then
                 dead first "the reboot into B comes up on SSH"

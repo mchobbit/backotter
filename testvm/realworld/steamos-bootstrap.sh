@@ -285,10 +285,13 @@ install -m 600 "$keys/ssh_host_ed25519_key" "$U/ssh/ssh_host_ed25519_key"
 install -m 644 "$keys/ssh_host_ed25519_key.pub" "$U/ssh/ssh_host_ed25519_key.pub"
 echo "$HOSTNAME_" >"$U/hostname"
 
+# The keep list's lines are rsync patterns, quoted: unquoted, bash expands a
+# glob here against the stick's own /etc (S9's second rehearsal kept the
+# stick's sshd_config.d/50-backotter.conf, and B's sshd refused root's key).
 keep=(
     /etc/hostname
-    /etc/ssh/sshd_config.d/*
-    /etc/ssh/bko_authorized_keys/*
+    '/etc/ssh/sshd_config.d/*'
+    '/etc/ssh/bko_authorized_keys/*'
     /etc/ssh/ssh_host_ed25519_key
     /etc/ssh/ssh_host_ed25519_key.pub
     /etc/systemd/system/multi-user.target.wants/sshd.service
@@ -348,6 +351,10 @@ python3 -c 'import os, sys; os.setxattr(sys.argv[1], "trusted.overlay.opaque", b
     echo "# BackShot1 (steamos-bootstrap.sh): the seed, kept across updates."
     printf '%s\n' "${keep[@]}"
 } >"$U/atomic-update.conf.d/bko.conf"
+for k in '/etc/ssh/sshd_config.d/*' '/etc/ssh/bko_authorized_keys/*' /etc/ssh/ssh_host_ed25519_key \
+    /etc/systemd/system/multi-user.target.wants/sshd.service; do
+    grep -qxF -- "$k" "$U/atomic-update.conf.d/bko.conf" || die "the keep file lacks the line $k"
+done
 chmod 644 "$U/atomic-update.conf.d/bko.conf"
 echo a >"$U/bko-slot"
 chmod 644 "$U/bko-slot" "$U/hostname"

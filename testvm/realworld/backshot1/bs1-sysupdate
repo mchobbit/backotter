@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""BackShot1's records and checks for a systemd-sysupdate image system
+(bs1-common's is_sysupdate: GNOME OS, docs/design/gnome-os.md; KDE Linux
+later, docs/design/kde-linux.md).  As root, on the running system.
+
+bs1-sysupdate preflight LAYOUT     the layout load restores (its
+                                   boot.sysupdate, with no refusal), the
+                                   booted version the newest installed, no
+                                   slot half written (pending), no newer UKI
+                                   waiting for its first good boot, the
+                                   booted UKI blessed, no one-shot boot
+                                   entry set, and no update or firmware
+                                   flash at work (busy); prints each
+                                   problem, exit 1 if any; exit 2 (and says
+                                   why) if it couldn't tell
+bs1-sysupdate busy                 a systemd-sysupdate worker running, or
+                                   fwupd at work (its D-Bus Status, asked
+                                   only while fwupd.service runs): one line
+                                   each, exit 1 if any
+bs1-sysupdate record LAYOUT [TREE] sysupdate.txt: the image, the booted
+                                   version and usrhash, each /usr slot (its
+                                   partitions' PARTUUIDs, labels, sizes and
+                                   SHA-256 by the dump), each UKI on the ESP
+                                   (version, boot counter, SHA-256),
+                                   systemd-boot's default entry, the
+                                   LoaderEntry* EFI variables and this
+                                   boot's command line (one "KEY VALUE" a
+                                   line)
+bs1-sysupdate state                the GPT's partition labels, the UKIs'
+                                   names on the ESP, the LoaderEntryDefault
+                                   and LoaderEntryOneShot variables and
+                                   sysupdate's workers: before and after
+                                   the backup, which no update may move
+bs1-sysupdate boot-check BASELINE  which of the baseline's slots this boot
+                                   started, checked against its record; exit
+                                   1 if wrong
+
+LAYOUT is bko-holt dump's (its boot.sysupdate and its raw partitions'
+raw_partition).  BASELINE is a run's baseline/sysupdate.txt.  The record's
+keys:
+
+  image IMAGE_ID IMAGE_VERSION  os-release's
+  booted V / newest V           the dump's booted and newest versions
+  usrhash H                     this boot's usrhash= (its /usr's verity
+                                root hash)
+  slot V partuuid=P partlabel=L roothash=H booted=yes|no size=N sha256=S
+                                each version's /usr partition, by the dump
+  raw P label=L size=N sha256=S each raw partition (the slots and their
+                                verity hash partitions), by the dump
+  uki NAME base=B version=V tries_left=N|- tries_done=N|- sha256=S selected=yes|no
+                                each UKI on the ESP, B its name without a
+                                boot counter (+LEFT[-DONE]), as load keeps
+                                it (bs1-manifest's KEPT-rename rule)
+  default ID                    bootctl's default entry
+  efivar NAME VALUE|-           LoaderEntryDefault, LoaderEntryOneShot,
+                                LoaderEntrySelected
+  cmdline CMDLINE               this boot's /proc/cmdline
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ESP = "/boot"
+UKI_DIR = "EFI/Linux"
+EFIVARS = "/sys/firmware/efi/efivars"
+LOADER_GUID = "4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+LOADER_VARS = ("LoaderEntryDefault", "LoaderEntryOneShot", "LoaderEntrySelected")
+WORKER = "systemd-sysupdate"
+# fwupd's FwupdStatus: 0 unknown, 1 idle; anything else is work (loading,
+# decompressing, device-restart, -write, -verify, scheduling, downloading,
+# ...), and a stop now could cut a flash short.
+FWUPD_IDLE = (0, 1)
+# A UKI's boot counter: NAME+LEFT[-DONE].efi (systemd-boot's boot counting).
+COUNTER = re.compile(r"\+(\d+)(?:-(\d+))?(\.efi)$", re.I)
+
+
+class MissingTool(Exception):
+    pass
+
+
+def out(cmd, timeout=60):
+    """CMD's stdout, or None if it failed or isn't there."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return None
+    except subprocess.TimeoutExpired:
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+    except OSError:
+        return "-"
+    return h.hexdigest()
+
+
+def os_release(path="/etc/os-release"):
+    r = {}
+    for ln in (text(path) or "").splitlines():
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k, v = ln.split("=", 1)
+            r[k.strip()] = v.strip().strip("\"'")
+    return r
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def sysupdate_of(layout):
+    return ((layout.get("boot") or {}).get("sysupdate")) or None
+
+
+def uncounted(name):
+    """A UKI's name without its boot counter."""
+    return COUNTER.sub(r"\3", name)
+
+
+def counter(name):
+    m = COUNTER.search(name)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def efivar(name, root=EFIVARS):
+    """A systemd-boot variable's value (UTF-16LE after 4 attribute bytes),
+    or None when it isn't set."""
+    try:
+        with open(os.path.join(root, f"{name}-{LOADER_GUID}"), "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    return raw[4:].decode("utf-16-le", errors="replace").rstrip("\0") or None
+
+
+def workers(proc="/proc"):
+    """systemd-sysupdate workers: by argv[0], since comm is cut to 15 bytes."""
+    found = []
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                argv0 = f.read().split(b"\0", 1)[0].decode(errors="replace")
+        except OSError:
+            continue
+        if os.path.basename(argv0) == WORKER:
+            found.append(pid)
+    return sorted(found, key=int)
+
+
+def fwupd_status():
+    """fwupd's Status while its service runs, else None (asking would
+    start it by D-Bus activation)."""
+    if (out(["systemctl", "is-active", "fwupd.service"]) or "").strip() != "active":
+        return None
+    o = out(["busctl", "get-property", "org.freedesktop.fwupd", "/", "org.freedesktop.fwupd", "Status"], 30)
+    if not o:
+        return None
+    parts = o.split()
+    return int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
+
+
+def busy(live=None):
+    """What is at work: a sysupdate worker, fwupd not idle."""
+    live = live if live is not None else {"workers": workers(), "fwupd": fwupd_status()}
+    r = []
+    if live.get("workers"):
+        r.append(f"systemd-sysupdate is running (pid {', '.join(live['workers'])}): an update is under way; let it finish")
+    st = live.get("fwupd")
+    if st is not None and st not in FWUPD_IDLE:
+        r.append(f"fwupd is at work (its Status is {st}, not idle): a firmware update may be under way; let it finish")
+    return r
+
+
+def esp_ukis(esp=ESP):
+    d = os.path.join(esp, UKI_DIR)
+    try:
+        names = sorted(n for n in os.listdir(d) if n.lower().endswith(".efi"))
+    except OSError:
+        return {}
+    return {n: os.path.join(d, n) for n in names}
+
+
+def observe_preflight():
+    return {"workers": workers(), "fwupd": fwupd_status(), "oneshot": efivar("LoaderEntryOneShot")}
+
+
+def preflight(layout_path, live=None):
+    layout = load(layout_path)
+    su = sysupdate_of(layout)
+    if su is None:
+        return ["bko-holt dump found no sysupdate system here (no boot.sysupdate): this bko-holt is too old, or os-release and /usr/lib/sysupdate.d disagree"]
+    live = live if live is not None else observe_preflight()
+    problems = []
+    gn = su.get("gnomeos") or {}
+    problems += [f"bko-holt dump refuses: {r}" for r in gn.get("refusals") or []]
+    booted, newest = su.get("booted_version"), su.get("newest_version")
+    if not booted:
+        problems.append("bko-holt dump couldn't tell which version is booted (boot.sysupdate.booted_version)")
+    elif newest and newest != booted:
+        problems.append(f"version {newest} is installed and newer than the booted {booted}: an update waits for its reboot; reboot into it (or remove it) first")
+    for p in gn.get("pending") or []:
+        problems.append(f"a slot is half written ({p if isinstance(p, str) else json.dumps(p, sort_keys=True)}): an update is under way or was interrupted; let it finish or reboot")
+    for u in gn.get("ukis") or []:
+        if u.get("newer_than_booted") and not u.get("blessed"):
+            problems.append(f"the UKI {u.get('path')} (version {u.get('version')}) is newer than the booted {booted} and not yet blessed: an update waits for its first good boot")
+    for u in su.get("ukis") or []:
+        if u.get("selected") and u.get("tries_left") is not None:
+            problems.append(f"the booted UKI {u.get('path')} still counts its boot tries ({u.get('tries_left')} left): systemd-bless-boot hasn't marked this boot good; wait for boot-complete.target")
+    if live.get("oneshot"):
+        problems.append(f"systemd-boot has a one-shot entry for the next boot ({live['oneshot']}): bootctl set-oneshot '' and run again")
+    problems += busy(live)
+    return problems
+
+
+def partitions(layout):
+    """{partuuid: (partition, its raw_partition)} for every raw partition."""
+    r = {}
+    for disk in (layout.get("storage") or {}).get("disks") or []:
+        for p in disk.get("partitions") or []:
+            rp = p.get("raw_partition")
+            if isinstance(rp, dict) and p.get("uuid"):
+                r[str(p["uuid"]).lower()] = (p, rp)
+    return r
+
+
+def cmdline_arg(cmdline, key):
+    for w in cmdline.split():
+        if w.startswith(key + "="):
+            return w.split("=", 1)[1]
+    return None
+
+
+def default_entry():
+    o = out(["bootctl", "list", "--json=short", "--no-pager"])
+    try:
+        entries = json.loads(o) if o else []
+    except ValueError:
+        entries = []
+    return next((e.get("id") for e in entries if isinstance(e, dict) and e.get("isDefault")), None)
+
+
+def record(layout_path, tree=None, live=None):
+    layout = load(layout_path)
+    su = sysupdate_of(layout)
+    if su is None:
+        raise MissingTool(f"{layout_path} has no boot.sysupdate")
+    live = live if live is not None else {
+        "os": os_release(), "cmdline": (text("/proc/cmdline") or "").strip(),
+        "efivars": {n: efivar(n) for n in LOADER_VARS}, "default": default_entry(),
+        "ukis": {n: sha256(p) for n, p in esp_ukis().items()},
+    }
+    lines = [f"image {live['os'].get('IMAGE_ID') or '-'} {live['os'].get('IMAGE_VERSION') or '-'}",
+             f"booted {su.get('booted_version') or '-'}", f"newest {su.get('newest_version') or '-'}",
+             f"usrhash {cmdline_arg(live['cmdline'], 'usrhash') or '-'}"]
+    parts = partitions(layout)
+    gn = su.get("gnomeos") or {}
+    for s in gn.get("slots") or []:
+        if s.get("empty"):
+            continue
+        usr = s.get("usr") or {}
+        pu = str(usr.get("partuuid") or "-").lower()
+        rp = parts.get(pu, (None, {}))[1]
+        lines.append(f"slot {s.get('version')} partuuid={pu} partlabel={usr.get('partlabel') or '-'} roothash={s.get('roothash') or '-'} "
+                     f"booted={'yes' if s.get('booted') else 'no'} size={rp.get('size_bytes', '-')} sha256={rp.get('sha256') or '-'}")
+    for pu, (p, rp) in sorted(parts.items()):
+        if rp.get("empty") is True:
+            continue
+        lines.append(f"raw {pu} label={p.get('partlabel') or p.get('label') or '-'} size={rp.get('size_bytes', '-')} sha256={rp.get('sha256') or '-'}")
+    dumped = {u.get("name"): u for u in su.get("ukis") or []}
+    by_base = {uncounted(u.get("name") or ""): u for u in su.get("ukis") or []}
+    for n, h in sorted(live["ukis"].items()):
+        u = dumped.get(n) or by_base.get(uncounted(n)) or {}
+        left, done = counter(n)
+        lines.append(f"uki {n} base={uncounted(n)} version={u.get('version') or '-'} tries_left={left or '-'} tries_done={done or '-'} "
+                     f"sha256={h} selected={'yes' if u.get('selected') else 'no'}")
+    lines.append(f"default {live.get('default') or '-'}")
+    for n in LOADER_VARS:
+        lines.append(f"efivar {n} {live['efivars'].get(n) or '-'}")
+    lines.append(f"cmdline {live['cmdline']}")
+    return lines
+
+
+def state(live=None):
+    """What an update or a reboot-into-it moves, now."""
+    if live is None:
+        o = out(["lsblk", "-lnpo", "PARTUUID,PARTLABEL"])
+        if o is None:
+            raise MissingTool("lsblk failed")
+        live = {"parts": sorted(ln.split(None, 1)[0].lower() + " " + (ln.split(None, 1) + [""])[1].strip()
+                                for ln in o.splitlines() if ln.strip()),
+                "ukis": sorted(esp_ukis()), "efivars": {n: efivar(n) for n in LOADER_VARS[:2]},
+                "workers": workers()}
+    lines = [f"part {p}" for p in live["parts"]]
+    lines += [f"uki {n}" for n in live["ukis"]]
+    lines += [f"efivar {n} {live['efivars'].get(n) or '-'}" for n in LOADER_VARS[:2]]
+    lines.append(f"workers {len(live['workers'])}")
+    return lines
+
+
+def parse(path):
+    r = {}
+    for ln in (text(path) or "").splitlines():
+        k, _, v = ln.partition(" ")
+        r.setdefault(k, []).append(v)
+    return r
+
+
+def fields(v):
+    """'X a=1 b=2' -> (X, {a: 1, b: 2})."""
+    head, *rest = v.split(" ")
+    return head, dict(f.split("=", 1) for f in rest if "=" in f)
+
+
+def usr_partition():
+    """(partuuid, partlabel) of the data partition under /usr's verity
+    device (not its hash partition)."""
+    o = out(["lsblk", "-J", "-o", "NAME,PARTUUID,PARTLABEL,FSTYPE,MOUNTPOINTS"])
+    if not o:
+        return None, None
+    found = []
+
+    def walk(devs, parents):
+        for d in devs or []:
+            if "/usr" in (d.get("mountpoints") or []):
+                found.extend(parents)
+            walk(d.get("children"), parents + [d])
+    walk(json.loads(o).get("blockdevices"), [])
+    for p in found:
+        if p.get("partuuid") and p.get("fstype") != "DM_verity_hash":
+            return p["partuuid"].lower(), p.get("partlabel")
+    return None, None
+
+
+def blessed(wait=120):
+    """systemd-bless-boot's state once boot-complete.target is reached
+    (it runs then, only for a UKI with a boot counter: its condition is
+    LoaderBootCountPath), waiting up to WAIT s for the target."""
+    end = time.monotonic() + wait
+    while (out(["systemctl", "is-active", "boot-complete.target"]) or "").strip() != "active" and time.monotonic() < end:
+        time.sleep(2)
+    o = out(["systemctl", "show", "-p", "ActiveState", "-p", "Result", "-p", "ConditionResult", "systemd-bless-boot.service"]) or ""
+    v = dict(ln.split("=", 1) for ln in o.splitlines() if "=" in ln)
+    if v.get("ConditionResult") == "no":
+        return "not needed (no boot counter)"
+    return f"{v.get('ActiveState') or '-'} {v.get('Result') or '-'}"
+
+
+def observe():
+    cmdline = (text("/proc/cmdline") or "").strip()
+    pu, pl = usr_partition()
+    ukis = esp_ukis()
+    sel = efivar("LoaderEntrySelected")
+    o = out(["lsblk", "-lnpo", "PARTUUID,PARTLABEL"]) or ""
+    return {
+        "version": os_release().get("IMAGE_VERSION"),
+        "usrhash": cmdline_arg(cmdline, "usrhash"),
+        "cmdline": cmdline,
+        "usr_partuuid": pu, "usr_partlabel": pl,
+        "selected": sel,
+        "oneshot": efivar("LoaderEntryOneShot"),
+        "ukis": {n: sha256(p) for n, p in ukis.items()},
+        "parts": {ln.split(None, 1)[0].lower(): (ln.split(None, 1) + [""])[1].strip() for ln in o.splitlines() if ln.strip()},
+        "bless": blessed(),
+    }
+
+
+def boot_check(baseline, now=None):
+    """(kind, version, lines, ok): which of the baseline's slots this boot
+    started ("default": the one the baseline booted; "other": another slot,
+    picked by bootctl set-oneshot), and the checks of it against the
+    baseline's record of it."""
+    base = parse(baseline)
+    now = now if now is not None else observe()
+    one = lambda k: (base.get(k) or ["-"])[0]           # noqa: E731
+    slots = dict(fields(v) for v in base.get("slot", []))
+    default = one("booted")
+    v = now.get("version") or "-"
+    kind = "default" if v == default else "other" if v in slots else "unknown"
+    res = []
+
+    def check(ok, what):
+        res.append(("  ok    " if ok else "  FAIL  ") + what)
+
+    s = slots.get(v, {})
+    check(v in slots, f"os-release's IMAGE_VERSION {v} is one of the baseline's slots ({', '.join(sorted(slots)) or 'none'}; {default} booted)")
+    check(bool(s) and now.get("usrhash") == s.get("roothash"),
+          f"this boot's usrhash is slot {v}'s verity root hash ({s.get('roothash', '-')}): {now.get('usrhash') or 'none'}")
+    check(bool(s) and now.get("usr_partuuid") == s.get("partuuid") and now.get("usr_partlabel") == s.get("partlabel"),
+          f"/usr is slot {v}'s partition, {s.get('partlabel', '-')} ({s.get('partuuid', '-')}): {now.get('usr_partlabel') or 'none'} ({now.get('usr_partuuid') or 'none'})")
+    raws = dict(fields(r) for r in base.get("raw", []))
+    moved = [f"{pu} {f.get('label')} -> {now['parts'].get(pu) or 'gone'}" for pu, f in raws.items()
+             if now.get("parts", {}).get(pu) != f.get("label")]
+    check(bool(raws) and not moved, f"every slot partition has the baseline's PARTUUID and label ({len(raws)}){': ' + '; '.join(moved) if moved else ''}")
+    ukis = dict(fields(u) for u in base.get("uki", []))
+    by_base = {f.get("base"): f for f in ukis.values()}
+    sel = now.get("selected") or ""
+    u = by_base.get(uncounted(sel))
+    check(u is not None and u.get("version") == v,
+          f"systemd-boot started {sel or 'nothing it said (no LoaderEntrySelected)'}, the baseline's UKI for {v}")
+    now_by_base = {uncounted(n): (n, h) for n, h in (now.get("ukis") or {}).items()}
+    check(u is not None and now_by_base.get(uncounted(sel), ("", ""))[1] == u.get("sha256"),
+          f"that UKI on the ESP is the baseline's bytes ({(u or {}).get('sha256', '-')[:16]}...)")
+    cur = now_by_base.get(uncounted(sel), ("", ""))[0]
+    check(bool(cur) and counter(cur) == (None, None),
+          f"it is blessed, no boot counter left in its name ({cur or 'not on the ESP'}; systemd-bless-boot: {now.get('bless') or '-'})")
+    check(not now.get("oneshot"), f"no one-shot entry is left for the next boot ({now.get('oneshot') or 'none'})")
+    if kind == "default":
+        want = one("cmdline")
+        check(now.get("cmdline") == want, f"the kernel command line is the baseline's: {now.get('cmdline')}")
+    return kind, v, res, all(r.startswith("  ok") for r in res)
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "preflight":
+        # A refusal skipped because something broke would let the backup
+        # through, so a crash is a failure of its own (exit 2).
+        try:
+            problems = preflight(argv[1])
+        except Exception as e:  # noqa: BLE001
+            print(f"bs1-sysupdate preflight couldn't tell: {type(e).__name__}: {e}")
+            return 2
+        for p in problems:
+            print(p)
+        return 1 if problems else 0
+    if len(argv) == 1 and argv[0] == "busy":
+        try:
+            problems = busy()
+        except Exception as e:  # noqa: BLE001
+            print(f"bs1-sysupdate busy couldn't tell: {type(e).__name__}: {e}")
+            return 2
+        for p in problems:
+            print(p)
+        return 1 if problems else 0
+    try:
+        if len(argv) in (2, 3) and argv[0] == "record":
+            for line in record(argv[1], argv[2] if len(argv) == 3 else None):
+                print(line)
+            return 0
+        if len(argv) == 1 and argv[0] == "state":
+            for line in state():
+                print(line)
+            return 0
+        if len(argv) == 2 and argv[0] == "boot-check":
+            kind, v, lines, ok = boot_check(argv[1])
+            print(f"booted: the {kind} slot {v}")
+            for line in lines:
+                print(line)
+            return 0 if ok else 1
+    except MissingTool as e:
+        print(f"bs1-sysupdate {argv[0]}: {e}", file=sys.stderr)
+        return 2
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

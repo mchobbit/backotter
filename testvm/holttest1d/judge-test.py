@@ -6395,5 +6395,44 @@ class FallbackFirstBoot(unittest.TestCase):
         self.assertIn("boot_current", self.bad(self.dst(), self.src()))
 
 
+
+class GrubEfiBootNext(unittest.TestCase):
+    """GRUB 2.16's 31_efi_bootnext: a menu entry for each NVRAM boot entry
+    grub-mkconfig found where it ran (holt:gentoo-systemd, t2h-20261209T1130-42b0
+    on chopin: the restored grub.cfg, made in load's boot stage, had the
+    rescue VM's three disks and its "Ubuntu" entry)."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    GENTOO = ["Gentoo GNU/Linux",
+              "Advanced options for Gentoo GNU/Linux>Gentoo GNU/Linux, with Linux 6.18.65-gentoo-dist-bin",
+              "Advanced options for Gentoo GNU/Linux>Gentoo GNU/Linux, with Linux 6.18.65-gentoo-dist-bin (recovery mode)",
+              "Advanced options for Gentoo GNU/Linux>Gentoo GNU/Linux, with Linux 6.18.63-gentoo-dist-bin",
+              "Advanced options for Gentoo GNU/Linux>Gentoo GNU/Linux, with Linux 6.18.63-gentoo-dist-bin (recovery mode)",
+              "UEFI Firmware Settings"]
+    NET = ["UEFI PXEv4 (MAC:525400123456)", "UEFI PXEv6 (MAC:525400123456)", "UEFI HTTPv4 (MAC:525400123456)", "UEFI HTTPv6 (MAC:525400123456)"]
+    SRC = ["UiApp", "UEFI Misc Device", *NET, "EFI Internal Shell"]
+    DST = ["UiApp", "UEFI Misc Device", "UEFI Misc Device 2", "UEFI Misc Device 3", *NET, "Ubuntu"]
+
+    def dump(self, nvram, gentoo=None):
+        entries = list(gentoo or self.GENTOO) + [f"{n} (EFI BootNext)" for n in nvram]
+        return {"boot": {"grub": {"grub_cfg": {"entries": entries, "search_uuids": ["E0FD-012C"],
+                                               "default_linux": "/kernel-6.18.65-gentoo-dist-bin root=/dev/mapper/vg0-root ro"}}}}
+
+    def test_rescue_session_nvram(self):
+        out = self.good(self.dump(self.SRC), self.dump(self.DST))
+        self.assertNotIn("DIFF", out)
+        self.assertIn("EFI BootNext", out)
+        self.assertIn("7 on the source, 9 restored", out)
+
+    def test_grub_entries_still_compared(self):
+        older = [e.replace("6.18.63", "6.18.62") for e in self.GENTOO]
+        self.assertIn("DIFF boot.grub.grub_cfg.entries.3", self.bad(self.dump(self.SRC), self.dump(self.DST, older)))
+        self.assertIn("DIFF boot.grub.grub_cfg.entries.", self.bad(self.dump(self.SRC), self.dump(self.DST, self.GENTOO[:-1])))
+        # Within a submenu, or not at the end of the title: not 31_efi_bootnext's.
+        for odd in ("Advanced options for Gentoo GNU/Linux>Rescue (EFI BootNext)", "Gentoo (EFI BootNext) old"):
+            self.assertIn("DIFF boot.grub.grub_cfg.entries.", self.bad(self.dump(self.SRC), self.dump(self.SRC, self.GENTOO + [odd])))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

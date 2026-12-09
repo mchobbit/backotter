@@ -498,9 +498,15 @@ pub(super) fn steamos_dump(st: Steam) -> (Value, Vec<String>) {
 
 /// `steamos_dump`, with the runner R.
 fn steamos_dump_with(st: Steam, r: FakeRunner) -> (Value, Vec<String>) {
+    steamos_dump_handles(st, r, &[])
+}
+
+/// `steamos_dump_with`, the file handles `Sys::tree_handle` finds being
+/// HANDLES (path, `TYPE:HEX`).
+fn steamos_dump_handles(st: Steam, r: FakeRunner, handles: &[(&str, &str)]) -> (Value, Vec<String>) {
     let t = steamos_tree(st);
     let o = 1 - st.booted();
-    let sys = Sys::new(
+    let mut sys = Sys::new(
         t.root(),
         Box::new(SysfsMounts {
             inner: r,
@@ -509,6 +515,9 @@ fn steamos_dump_with(st: Steam, r: FakeRunner) -> (Value, Vec<String>) {
         }),
         true,
     );
+    for (p, h) in handles {
+        sys = sys.with_handle(p, crate::ovlorigin::Handle::parse_text(h).unwrap());
+    }
     let os = crate::osrel::read(&sys);
     crate::osrel::check_supported(os.as_ref()).unwrap();
     let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
@@ -1340,9 +1349,98 @@ fn steamos_load_plans() {
         assert_eq!(has(&b.notes, "copied the running slot's /var"), st.pending);
         assert!(has(&b.notes, "no mkinitcpio, no grub-install"));
 
+        // Each slot's /etc upper root's origin, after the check: an old
+        // dump (no etc_handle) gives no --source, so ovl-origin only says.
+        let ovl: Vec<usize> = boot
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.get(1).map(String::as_str) == Some("ovl-origin"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ovl.len(), 2, "{boot:?}");
+        assert!(chk < ovl[0] && ovl[1] < efi, "{chk} {ovl:?} {efi}");
+        for i in &ovl {
+            assert!(!boot[*i].iter().any(|x| x == "--source"), "{:?}", boot[*i]);
+            assert!(boot[*i].iter().any(|x| x == "--source-uuid"), "{:?}", boot[*i]);
+        }
+
         // --no-nvram.
         let nn = argvs(&plan(&v, &["--no-nvram"]), Stage::Boot);
         assert!(nn.iter().all(|a| a[0] != "efibootmgr"), "{nn:?}");
+    }
+}
+
+/// The rootfs's own /etc handle in each slot (the booted one's under the
+/// overlay, the other's through dump's mount), and load's ovl-origin steps
+/// from it: each var's upper root against its own rootfs's /etc, with the
+/// source's handle and fsid.
+#[test]
+fn steamos_etc_handles() {
+    use crate::load::Stage;
+    const HA: &str = "77:0701000000000000050000000000000009000000";
+    const HB: &str = "77:0501000000000000050000000000000009000000";
+    for st in [
+        Steam::default(),
+        Steam {
+            updated: true,
+            ..Steam::default()
+        },
+    ] {
+        let (slf, o) = (st.booted(), 1 - st.booted());
+        let h = [HA, HB];
+        let mnt_etc = format!("{MNT}rootfs-{}/etc", SLOT[o]);
+        let (v, _) = steamos_dump_handles(
+            st,
+            steamos_runner(st),
+            &[("/etc", h[slf]), (mnt_etc.as_str(), h[o])],
+        );
+        let slots = arr(&v, &["boot", "steamos", "slots"]);
+        for (i, x) in SLOT.iter().enumerate() {
+            let sl = slots
+                .iter()
+                .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
+                .unwrap();
+            assert_eq!(sl.get("etc_handle").and_then(Value::as_str), Some(h[i]), "{x}");
+        }
+        // Without one, nothing recorded.
+        let (w, _) = steamos_dump(st);
+        assert!(
+            arr(&w, &["boot", "steamos", "slots"])
+                .iter()
+                .all(|v| v.get("etc_handle").is_none())
+        );
+
+        let b = plan(&v, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let boot = argvs(&b, Stage::Boot);
+        let t = "/mnt/bko-target";
+        for (i, x) in SLOT.iter().enumerate() {
+            let (var, root) = if i == slf {
+                (format!("{t}/var"), t.to_string())
+            } else {
+                (format!("{t}/var/mnt/var"), format!("{t}/var/mnt"))
+            };
+            let a = boot
+                .iter()
+                .find(|a| has(a, &format!("SteamOS slot {x}'s /etc overlay")))
+                .unwrap_or_else(|| panic!("{x}: {boot:?}"));
+            assert_eq!(a[1], "ovl-origin");
+            let n = a.len();
+            assert_eq!(
+                a[2..n - 2],
+                [
+                    "--what".to_string(),
+                    format!("SteamOS slot {x}'s /etc overlay"),
+                    "--source".into(),
+                    h[i].into(),
+                    "--source-uuid".into(),
+                    st.fsid(i).into()
+                ],
+                "{a:?}"
+            );
+            assert_eq!(a[n - 2], format!("{var}/lib/overlays/etc/upper"));
+            assert_eq!(a[n - 1], format!("{root}/etc"));
+        }
     }
 }
 

@@ -666,6 +666,11 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
     o.put("manifest", manifest);
     o.put("ro", ro);
     o.put("rootfs_rw_marker", sys.exists(&join(base, RW_MARKER)));
+    // The rootfs's own /etc's file handle (`TYPE:HEX`), not the overlay's
+    // over it on the booted slot: what the slot's var's /etc upper root's
+    // trusted.overlay.origin names, which load rewrites to the restored
+    // /etc's (crate::ovlorigin).  Left out where it can't be read.
+    o.put_some("etc_handle", sys.tree_handle(base, "etc").map(|h| h.text()));
     o.put("vmlinuz", vmlinuz);
     o.put("initramfs", initramfs);
     o.put("compsize", compsize);

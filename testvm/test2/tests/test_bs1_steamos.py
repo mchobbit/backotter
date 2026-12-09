@@ -541,6 +541,115 @@ class TestManifest(unittest.TestCase):
         rc, out = self.after(("home/.steamos/offload/var/log/bko-holt/load.log", "load"))
         self.assertEqual(rc, 0, out)
 
+    # r8's slot A origin as the source had it (rootfs-A's /etc, objectid
+    # 263, generation 9) and as load rewrites it (the restored /etc, 268, 10).
+    ORIGIN = bytes.fromhex("00fb29004d651004c475094853b71ccacc991d8c8d0701000000000000050000000000000009000000")
+    REWRITTEN = bytes.fromhex("00fb29004d651004c475094853b71ccacc991d8c8d0c0100000000000005000000000000000a000000")
+    UPPER = "var/lib/overlays/etc/upper"
+
+    def origins(self, before, after, marks=("lower", "lower"), extra=None):
+        """compare's result where the booted slot's upper root has origin BEFORE
+        then AFTER (EXTRA more attributes after), marked MARKS."""
+        def run(name, origin, mark, more):
+            def xa(p):
+                if os.path.relpath(p, self.root) != self.UPPER:
+                    return "-"
+                pairs = {M.OVL_ORIGIN: origin, **(more or {})}
+                return ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(pairs.items()))
+            marked = lambda u, lower: mark if os.path.relpath(u, self.root) == self.UPPER else "none"  # noqa: E731
+            out = self.t / name
+            with mock.patch.object(M, "xattrs", xa), mock.patch.object(M, "ovl_origin_mark", marked):
+                M.write(str(self.root), str(out))
+            return out
+        return self.compare(run("a.tsv", before, marks[0], None), run("b.tsv", after, marks[1], extra))
+
+    def test_origin_rewritten_expected(self):
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("each /etc upper root's trusted.overlay.origin only", out)
+
+    def test_origin_rewritten_null_uuid(self):
+        # uuid=off: zeros for the UUID before and after.
+        def null(v):
+            return v[:5] + bytes(16) + v[21:]
+        rc, out = self.origins(null(self.ORIGIN), null(self.REWRITTEN), marks=("lower-null", "lower-null"))
+        self.assertEqual(rc, 0, out)
+        # Zeros to the lower's UUID: the kind changed, so a FAIL.
+        rc, out = self.origins(null(self.ORIGIN), self.REWRITTEN, marks=("lower-null", "lower"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"{M.OVL_MARK}: b'lower-null' -> b'lower'", out)
+
+    def test_origin_not_naming_the_lower(self):
+        # r8: the bytes kept, but the restored lower is another inode.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower", "other"))
+        self.assertEqual(rc, 1, out)
+        bad = self.unexpected(out)
+        self.assertEqual(len(bad), 1, out)
+        self.assertTrue(bad[0].startswith(f"xattrs: {self.UPPER} ({M.OVL_MARK}: b'lower' -> b'other')"), bad)
+        # The source's named something else: its bytes must be kept.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, marks=("other", "other"))
+        self.assertEqual(rc, 1, out)
+        # ... and both, but another attribute changed too.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, extra={"trusted.overlay.opaque": b"y"})
+        self.assertEqual(rc, 1, out)
+        # Kept as it was: nothing to say.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("other", "other"))
+        self.assertEqual(rc, 0, out)
+
+    def test_origin_rule_only_on_the_upper_roots(self):
+        a = ["0o40755", "0", "0", "0", "1", "-", f"{M.OVL_MARK}=bG93ZXI=,{M.OVL_ORIGIN}=AA=="]
+        b = a[:6] + [f"{M.OVL_MARK}=bG93ZXI=,{M.OVL_ORIGIN}=AQ=="]
+        self.assertTrue(M.steamos_origin_rewritten(self.UPPER, a, b))
+        self.assertTrue(M.steamos_origin_rewritten("var/mnt/" + self.UPPER, a, b))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER + "/ssh", a, b))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, a, a[:6]))
+        # uuid=off's zeros on both sides; but not one kind to the other.
+        null = base64.b64encode(b"lower-null").decode()
+        an = a[:6] + [f"{M.OVL_MARK}={null},{M.OVL_ORIGIN}=AA=="]
+        bn = a[:6] + [f"{M.OVL_MARK}={null},{M.OVL_ORIGIN}=AQ=="]
+        self.assertTrue(M.steamos_origin_rewritten(self.UPPER, an, bn))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, an, b))
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, a, bn))
+        other = base64.b64encode(b"other").decode()
+        ao = a[:6] + [f"{M.OVL_MARK}={other},{M.OVL_ORIGIN}=AA=="]
+        bo = a[:6] + [f"{M.OVL_MARK}={other},{M.OVL_ORIGIN}=AQ=="]
+        self.assertFalse(M.steamos_origin_rewritten(self.UPPER, ao, bo))
+
+    def test_origin_mark(self):
+        fid = self.REWRITTEN[21:]
+        uuid = self.REWRITTEN[5:21]
+
+        def mark(value, handle=(0x4D, fid), fsuuid=uuid):
+            def getxattr(p, n, follow_symlinks=True):
+                self.assertEqual((n, follow_symlinks), (M.OVL_ORIGIN, False))
+                if value is None:
+                    raise OSError(61, "No data available")
+                return value
+            with mock.patch.object(M.os, "getxattr", getxattr), mock.patch.object(M, "file_handle", lambda p: handle), \
+                    mock.patch.object(M, "fs_uuid", lambda p: fsuuid):
+                return M.ovl_origin_mark("/u", "/l")
+        self.assertEqual(mark(self.REWRITTEN), "lower")
+        self.assertEqual(mark(self.ORIGIN), "other")
+        self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid), "lower-null")   # uuid=off
+        self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid, fsuuid=None), "lower-null")
+        self.assertEqual(mark(self.REWRITTEN, fsuuid=None), "other")
+        self.assertEqual(mark(self.REWRITTEN, fsuuid=bytes(range(16))), "other")
+        self.assertEqual(mark(self.REWRITTEN, handle=(0x4E, fid)), "other")
+        self.assertEqual(mark(self.REWRITTEN, handle=None), "other")
+        self.assertEqual(mark(self.REWRITTEN[:3] + b"\x04" + self.REWRITTEN[4:]), "other")
+        self.assertEqual(mark(None), "none")
+        self.assertEqual(mark(b""), "none")
+        self.assertEqual(M.with_mark("-", "none"), f"{M.OVL_MARK}=bm9uZQ==")
+        self.assertEqual(M.with_mark("trusted.overlay.impure=eQ==,user.x=AA==", "none"),
+                         f"{M.OVL_MARK}=bm9uZQ==,trusted.overlay.impure=eQ==,user.x=AA==")
+        self.assertEqual(M.with_mark("unreadable:13", "none"), "unreadable:13")
+
+    def test_upper_roots_marked(self):
+        rows = {ln.split("\t")[0]: ln.split("\t") for ln in self.manifest("a.tsv").read_text().splitlines()}
+        for rel in M.STEAMOS_UPPER_ROOTS:
+            self.assertIn(f"{M.OVL_MARK}=", rows[rel][7], rel)
+        self.assertNotIn(M.OVL_MARK, rows[self.UPPER + "/hostname"][7])
+
     def test_not_steamos(self):
         (self.root / M.STEAMOS_SOURCE).unlink()
         (self.root / "var/mnt" / M.STEAMOS_SOURCE).unlink()
@@ -682,7 +791,7 @@ class TestCommon(unittest.TestCase):
     def test_updaters_and_gates(self):
         common = (BS1 / "bs1-common").read_text()
         self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
-        self.assertIn("if is_ostree || is_abroot || is_steamos; then", common)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate; then", common)
         self.assertIn("if is_abroot || is_steamos; then mount_hints", common)
 
 
@@ -765,6 +874,39 @@ class TestWiring(unittest.TestCase):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
         self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
 
+    def probe_alt(self, mounts, d):
+        """PROBE_ALT in sh, with findmnt faked from MOUNTS: (target, source, fsroot)."""
+        q = load("bs1_qemu_probe_alt", BS1 / "bs1-qemu.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "mounts"
+            table.write_text("".join(f"{a} {b} {c}\n" for a, b, c in mounts))
+            fake = Path(tmp) / "findmnt"
+            # --target D: the longest target that is D or a parent of it; -S SRC: TARGET FSROOT rows.
+            fake.write_text(f"""#!/bin/sh
+case " $* " in
+*" -S "*) s=$(echo "$*" | sed 's/.*-S //'); s=${{s%\\"}}; s=${{s#\\"}}
+          awk -v s="$s" '$2 == s {{ print $1, $3 }}' {table} ;;
+*) d=$(echo "$*" | sed 's/.*--target //'); col=1
+   case "$*" in *SOURCE*) col=2 ;; *FSROOT*) col=3 ;; esac
+   awk -v d="$d" -v c=$col '{{ t = $1; if (d == t || index(d, (t == "/" ? "" : t) "/") == 1) if (length(t) > n) {{ n = length(t); v = $c }} }} END {{ print v }}' {table} ;;
+esac
+""")
+            fake.chmod(0o755)
+            r = subprocess.run(["sh", "-c", f"d={d}; {q.PROBE_ALT}"], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+    def test_probe_alt(self):
+        # SteamOS: /var/tmp is bound from home's offload; the tree has it under /home.
+        steamos = [("/", "/dev/nvme0n1p5", "/"), ("/var", "/dev/nvme0n1p7", "/"), ("/home", "/dev/nvme0n1p8", "/"),
+                   ("/var/tmp", "/dev/nvme0n1p8", "/.steamos/offload/var/tmp")]
+        self.assertEqual(self.probe_alt(steamos, "/var/tmp"), "PROBE_ALT=/home/.steamos/offload/var/tmp")
+        self.assertEqual(self.probe_alt(steamos, "/var/lib"), "")
+        # A plain /var, and a btrfs root subvolume with nothing mounted whole: no other place.
+        self.assertEqual(self.probe_alt([("/", "/dev/vda2", "/"), ("/var", "/dev/vda3", "/")], "/var/tmp"), "")
+        self.assertEqual(self.probe_alt([("/", "/dev/vda2", "/@"), ("/home", "/dev/vda2", "/@home")], "/var/tmp"), "")
+
     def test_tree_binds_private(self):
         # make_tree: each bind private before anything is mounted under it,
         # so nothing propagates to the live system (SteamOS: the other slot
@@ -788,7 +930,7 @@ class TestWiring(unittest.TestCase):
         self.assertIn("reboot-other)", t)
         self.assertRegex(t, r"bs1-\{[^}]*\bsteamos\b")
         q = (BS1 / "bs1-qemu.py").read_text()
-        self.assertIn('"abroot", "steamos", "adopt"', q)
+        self.assertIn('"abroot", "steamos", "sysupdate", "adopt"', q)
         self.assertIn("up = steamos_boots(root, vm, run, restores)", q)
 
     def test_bootstrap_scripts(self):

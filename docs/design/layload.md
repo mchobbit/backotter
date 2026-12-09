@@ -186,6 +186,21 @@ Partitions keep their exact sectors, so alignment and every offset recorded
 inside them stay valid.  The BIOS boot partition and the gap after the MBR
 are left empty: `boot` writes GRUB there.
 
+Raw GPT partitions (`raw_partition` in the dump, `src/rawpart.rs` and
+`load/rawvol.rs`; docs/design/gnome-os.md, GN3: a DPS usr or usr-verity
+slot, or on GNOME OS one holding nothing load can make) come back as their
+bytes, as raw volumes do (`assemble`, below).  Their size is exact: a plan
+whose raw partition isn't its `raw_partition.size_bytes` is a problem, and
+`--fit-largest` refuses when the largest partition is raw.  `format` and
+`mount` leave them alone.  The backup holds each as
+`/.bko-holt/rawpart/PARTUUID.img`, put there by whoever runs the backup
+(`bko-holt rawpart-stage`, holt/README.md); `restore` leaves
+`/.bko-holt/rawpart` out of the tree and pipes the archiver's `dump` of
+each image to `bko-holt raw-write --size N --sha256 H`, which writes only
+the chunks that differ; a short stream or another SHA-256 fails the stage.
+An empty slot (sysupdate's `_empty`) keeps its GPT entry, and gets zeros
+(`raw-write --size 0`) instead of its old bytes.
+
 Then `partprobe`/`udevadm settle`, and a check that the kernel shows every
 partition at its recorded start and size (dump's `matches_kernel`).
 
@@ -617,6 +632,34 @@ reset, dirlock policies, two rootfs of one fsid, a missing role or one
 holding another filesystem, a dump taken while an update was written, BIOS
 boot, `--new-uuids`, `--fit`, `--fit-largest` and `--new-machine`, and
 another used disk unless `--leave-out-disk` names it.
+
+On GNOME OS 51 (`boot.sysupdate`, layout `gnomeos-usr-ab`:
+docs/design/gnome-os.md, "What GN4 built") the stage likewise runs none
+of 1 to 4 and no chroot: the restored tree has no `/usr` (its two slots
+are raw partitions, above) and no fstab.  shim, systemd-boot, the UKIs
+with their boot counters, their addons and `loader/` come back with the
+ESP.  The mount stage has already mounted, with no fstab, the btrfs root's
+top level (`subvol=/`, as the backup has it) from its partition or, when
+encrypted, from `/dev/mapper/root`, and the ESP at `/boot`, where the
+dump's backup sources have it (gpt-auto's automount), with the dump's FAT
+time option; `/usr` is not mounted.  The gate is the restored
+`etc/machine-id` (also `status`'s, which skips the fstab check).  Then:
+the atimes; `bko-holt gnomeos-check LAYOUT ESP DISK`, which writes
+nothing: the restored GPT's slots (PARTUUIDs, names, types) and their
+root hashes must be the dump's, every `EFI/Linux/gnomeos_*.efi` profile's
+and addon's `usrhash=` a slot's (never the empty slot's), the booted
+version's UKI there and booting the booted slot, and shim's and
+systemd-boot's sizes the dump's, so a `bootctl install` fails it; the UEFI
+entry for `\EFI\org.gnome.os\shimx64.efi` (`efi-dedupe`, `efibootmgr`);
+the log in /var/log/bko-holt; and the atimes back.  The plan refuses
+`--new-uuids` (usrhash and PARTUUIDs are tied), a layout other than
+`gnomeos-usr-ab`, BIOS boot, a slot partition that isn't raw or a
+non-empty one without an image, an encrypted root without a kept header
+(see "Encryption"), `--reformat`, a backup source other than `/`, the ESP
+and the raw partitions, and a `/` that isn't the btrfs top level.  Under
+`--fit-largest` only the root grows.  The plan's notes say what the TPM2
+seal needs (below) and that bko-holt enrols no Secure Boot keys
+(`loader/keys` comes back for systemd-boot's own).
 
 A transactional-update system (openSUSE MicroOS and Aeon; dump's
 `boot.transactional`: `/` read-only in fstab, a read-only snapper slot at
@@ -1363,6 +1406,21 @@ The JSON records how each container was made but never a key.
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the
   first boot (`systemd-cryptenroll`).
+- Kept LUKS2 headers (`dump --keep-luks-header DEV`; by default on Ubuntu
+  Core and GNOME OS, where the TPM-sealed key lives in the header's
+  token): `luksHeaderRestore` of the header the dump kept (beside the
+  layout, or `--luks-header-dir`), no luksFormat and no token change, then
+  opened with `--key-file`.  So the tokens come back and nothing is
+  re-enrolled, and the volume key is the source's.  LUKS1 and
+  `--new-uuids` are refused.  Without the key file, the plan's
+  `KeptHeaderKeyNeeded` problem says which key opens it: on Ubuntu Core
+  `bko-holt recovery-key-file`'s; on GNOME OS the recovery key as text,
+  the dashed groups exactly with no newline (`printf %s KEY > FILE`,
+  `--key-file NAME=FILE`; docs/design/gnome-os.md, "What GN4 built").  On
+  the same TPM, firmware and Secure Boot keys, GNOME OS's restored root
+  unlocked unattended in HoltTest1 (cell c, "What GN7 found"); on a new
+  TPM the recovery key is typed once and the plan's note gives GNOME OS
+  51's three re-seal commands.  bko-holt never re-seals.
 - ZFS native encryption: each encryption root is created with its recorded
   `encryption` and `keyformat`, and its key as below.
 

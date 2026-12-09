@@ -158,6 +158,58 @@ class Churn(unittest.TestCase):
 
 
 
+class PlasmaBrowserIntegration(unittest.TestCase):
+    """Plasma's flatpak browser integrator writes its host and the
+    browsers' native-messaging manifests into ~/.var/app/ID at every login:
+    the same bytes, new mtimes (steamos3's restore, S9: 14 files).  Any
+    other change there, or one of their bytes, is still a difference."""
+
+    FILES = ["home/deck/.var/app/org.mozilla.firefox/plasma-browser-integration-host",
+             "home/deck/.var/app/org.mozilla.firefox/.mozilla/native-messaging-hosts/org.kde.plasma.browser_integration.json",
+             "home/deck/.var/app/com.google.Chrome/plasma-browser-integration-host",
+             "home/deck/.var/app/com.google.Chrome/config/google-chrome/NativeMessagingHosts/org.kde.plasma.browser_integration.json"]
+    OTHER = "home/deck/.var/app/org.mozilla.firefox/.mozilla/firefox/profiles.ini"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for rel in self.FILES + [self.OTHER]:
+            put(self.root, rel, f"{rel}\n")
+
+    def compare(self, change):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def touch(self, rel, content=None):
+        p = self.root / rel
+        if content is not None:
+            p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def test_a_login(self):
+        rc, out = self.compare(lambda: [self.touch(rel) for rel in self.FILES])
+        self.assertEqual(rc, 0, out)
+
+    def test_other_bytes(self):
+        rc, out = self.compare(lambda: self.touch(self.FILES[1], "{}\n"))
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(self.FILES[1], out)
+
+    def test_another_file_there(self):
+        rc, out = self.compare(lambda: self.touch(self.OTHER))
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(self.OTHER, out)
+
+
 class SlackwareChurn(unittest.TestCase):
     """Slackware's boot: rc.M's caches and rc.udev's hwdb the same bytes
     again (new mtimes), adjtime and resolv.conf.bak other bytes, and

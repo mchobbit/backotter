@@ -156,10 +156,10 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
-  docs/design/steamos.md), GNOME OS 51 (`dump` only so far: its
-  systemd-sysupdate A/B `/usr`, erofs on dm-verity, `src/sysupdate/gnomeos.rs`;
-  `master`, 50 and 52 refused; `load` not yet built, docs/design/gnome-os.md
-  GN4), Fedora 44 and 45, Bazzite 44, Rocky Linux 10, Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
+  docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
+  erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
+  `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Bazzite 44, Rocky Linux 10, Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or

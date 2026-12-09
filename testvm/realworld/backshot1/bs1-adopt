@@ -147,6 +147,10 @@ distro=$(. /etc/os-release; echo "${ID:-}")
 truenas=no
 # shellcheck disable=SC1091
 if (. "$here/bs1-common" && is_truenas); then truenas=yes; fi
+# A systemd-sysupdate image (bs1-common's is_sysupdate: GNOME OS), the same way.
+sysupdate=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_sysupdate); then sysupdate=yes; fi
 
 # init_system COMM: the init system, by PID 1's name and the distro.
 # Slackware's PID 1 is sysvinit's, but its services aren't in /etc/init.d
@@ -186,14 +190,19 @@ with_script() { if [[ $distro == artix ]]; then echo "$1 $1-$init"; else echo "$
 
 # image_system: the name of an image system this is, whose root is its
 # image's, read-only, with no package manager to run on it (Decision 8 of
-# docs/design/steamos.md; KDE Linux and GNOME OS add their detection here):
-# SteamOS 3, which `holo-readonly disable` and pacman could change, but the
-# next update would throw that away and the KEPT rule forbids it.  False
-# elsewhere.
+# docs/design/steamos.md): SteamOS 3, which `holo-readonly disable` and
+# pacman could change, but the next update would throw that away and the
+# KEPT rule forbids it; and a systemd-sysupdate image (is_sysupdate), whose
+# /usr is an erofs image on dm-verity with nothing to install into: GNOME OS
+# (docs/design/gnome-os.md, "BackShot1 on the A100" 2; its build tools are
+# a sysext, `updatectl enable devel --now`, which BackShot1 doesn't need),
+# KDE Linux.  False elsewhere.
 image_system() {
     case $distro in
         steamos) echo "SteamOS" ;;
-        *) return 1 ;;
+        org.gnome.os) echo "GNOME OS" ;;
+        kde-linux) echo "KDE Linux" ;;
+        *) if [[ $sysupdate == yes ]]; then echo "sysupdate image (${distro:-?})"; else return 1; fi ;;
     esac
 }
 
@@ -886,12 +895,20 @@ allow_root_key_login() {
 }
 
 start_mdns() {
+    local img
     # FreeBSD: avahi-app from pkg (it brings dbus); both by rc.conf.
     if [[ $init == bsd ]]; then
         [[ -x /usr/local/sbin/avahi-daemon ]] || bsd_pkg avahi-app || return 1
         running dbus-daemon || start_service dbus || return 1
         start_service avahi-daemon
         return
+    fi
+    # An image system without avahi (GNOME OS 51 has it, enabled; the image
+    # could drop it): no mDNS, and the machine is reached by its address
+    # (gnome-os.md, "BackShot1 on the A100" 2).  Not a failure.
+    if ! command -v avahi-daemon >/dev/null && [[ ! -x /usr/sbin/avahi-daemon ]] && img=$(image_system); then
+        echo "== no avahi-daemon in this $img image: mDNS skipped, reach $SOURCE_HOST by its address"
+        return 0
     fi
     command -v avahi-daemon >/dev/null || [[ -x /usr/sbin/avahi-daemon ]] ||
         pkg_install avahi-daemon avahi avahi "$(with_script avahi)" "avahi dbus" "avahi dbus" avahi avahi "net-dns/avahi sys-apps/dbus" avahi \

@@ -56,7 +56,22 @@ boot keys may change; both rootfs must come back as they were with no
 exception, the slot's /etc upper (var/lib/overlays/etc/upper) is matched as
 etc/, home's offload (home/.steamos/offload) as the paths it is bound at,
 and GRUB, the partsets and steamcl are held byte for byte (STEAMOS_* and
-the comment above them).
+the comment above them).  Each slot's /etc upper root gets a made-up
+attribute, bko.overlay-origin: whether its trusted.overlay.origin names
+that tree's own lower /etc as overlayfs would write it, with the lower's
+UUID ("lower") or uuid=off's zeros ("lower-null"), something else
+("other"), or is absent ("none"); load rewrites that origin after the
+restore (holt/src/ovlorigin.rs), so its bytes may differ only when both
+sides say "lower", or both "lower-null" (steamos_origin_rewritten).  A
+baseline from before the mark (2026-12-09) has none, so a new manifest's
+upper roots differ from it in bko.overlay-origin: record the baseline
+again.
+
+On a systemd-sysupdate image (GNOME OS: ROOT is the physical btrfs root and
+the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
+Secure Boot's keys and the extension images are held byte for byte, each
+UKI by its name without a boot counter (SYSUPDATE_* and the comment above
+them).
 """
 
 import base64
@@ -199,7 +214,15 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
           "boot/vmlinuz-*",
           "etc/tuned/active_profile", "etc/tuned/post_loaded_profile", "etc/tuned/ppd_base_profile", "etc/tuned/profile_mode",
           "etc/modprobe.d/tuned.conf", "etc/supergfxd.conf", "etc/modprobe.d/supergfxd.conf", "usr/bin/steamdeps",
-          "etc/kernelstub/configuration"] + [f"{d}/modules/*/{m}" for d in ("usr/lib", "lib") for m in DEPMOD]
+          "etc/kernelstub/configuration"] + [f"{d}/modules/*/{m}" for d in ("usr/lib", "lib") for m in DEPMOD] + [
+          # Plasma's kded module browserintegrationflatpakintegrator
+          # (plasma-browser-integration) writes its host and the browsers'
+          # manifests into each flatpak browser's ~/.var/app/ID at every
+          # login: in place, the same bytes (steamos3, S9: 14 files, seen
+          # rewritten at two boots in a row of one disk).
+          "home/*/.var/app/*/plasma-browser-integration-host",
+          "home/*/.var/app/*/NativeMessagingHosts/org.kde.plasma.browser_integration.json",
+          "home/*/.var/app/*/native-messaging-hosts/org.kde.plasma.browser_integration.json"]
 
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,
@@ -452,6 +475,48 @@ def kept_same(a, b):
     ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
     return ta == tb and (ta == stat.S_IFDIR or (a[3] == b[3] and a[5] == b[5]))
 
+# A systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md, "BackShot1
+# on the A100" 7; bs1-common's is_sysupdate).  The tree is the physical btrfs
+# root (its etc the confext overlay's upper) and the ESP at boot; /usr is
+# erofs on dm-verity, raw partitions the tree doesn't hold (bs1-verify
+# compares them by the dumps' SHA-256).  load regenerates nothing on the
+# ESP: shim, systemd-boot, the UKIs and Secure Boot's keys come back byte
+# for byte (SYSUPDATE_KEPT), as do the sysext and confext images, though
+# EXPECTED excuses var/lib/* and boot/EFI/*.  The KEPT-rename rule: a UKI's
+# boot counter (systemd-boot's NAME+LEFT[-DONE].efi), which a boot moves
+# and systemd-bless-boot drops, isn't part of its name here: each UKI is
+# compared by its name without it (SYSUPDATE_UKIS), and must have the
+# baseline's bytes.  Detected by the image's own shim on the ESP; KDE Linux
+# adds its own (docs/design/kde-linux.md).
+SYSUPDATE_SOURCE = ["boot/EFI/org.gnome.os/shimx64.efi"]
+SYSUPDATE_UKIS = ["boot/EFI/Linux/*.efi", "efi/EFI/Linux/*.efi", "boot/efi/EFI/Linux/*.efi"]
+SYSUPDATE_KEPT = ["boot/EFI/org.gnome.os", "boot/EFI/org.gnome.os/*", "boot/EFI/BOOT", "boot/EFI/BOOT/*",
+                  "boot/EFI/systemd", "boot/EFI/systemd/*", "boot/EFI/Linux", "boot/EFI/Linux/*",
+                  "boot/loader/keys", "boot/loader/keys/*", "boot/loader/entries.srel", "boot/loader/loader.conf",
+                  "var/lib/extensions/*", "var/lib/confexts/*"]
+# What a GNOME OS boot or the restore writes outside EXPECTED (measured on
+# the rehearsals' compare.txt, gnome-os.md "What GN10 built").
+SYSUPDATE_EXPECTED = []
+UKI_COUNTER = re.compile(r"\+\d+(?:-\d+)?(\.efi)$", re.I)
+
+
+def sysupdate_system(rows):
+    return any(p in rows for p in SYSUPDATE_SOURCE)
+
+
+def uki_uncounted(rows):
+    """ROWS with each UKI's boot counter left out of its path (the
+    KEPT-rename rule), and the renames ("OLD -> NEW")."""
+    out, renamed = {}, []
+    for rel, r in rows.items():
+        if any(fnmatch.fnmatch(rel, g) for g in SYSUPDATE_UKIS):
+            n = UKI_COUNTER.sub(r"\1", rel)
+            if n != rel:
+                renamed.append(f"{rel} -> {n}")
+                rel = n
+        out[rel] = r
+    return out, renamed
+
 # ABRoot (Vanilla OS: docs/design/vanillaos.md): the tree is the present
 # root, raw (its image's /etc), with the other root at part-future and the
 # init LV (both roots' kernels) at boot/init; each root's /etc changes are an
@@ -610,6 +675,17 @@ STEAMOS_EXPECTED = ["etc/steamos-atomupd", "etc/steamos-atomupd/remote-info.conf
                     "var/mnt/var/lib/bluetooth/*", "var/mnt/var/lib/sddm/*", "var/mnt/var/lib/iwd/*"]
 # Added by the restore: load's log, in home's offload (as var/log/bko-holt).
 STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offload/var/log/bko-holt/*"]
+# Each slot's /etc upper root and its overlay's lower (the slot's rootfs's
+# /etc).  Its trusted.overlay.origin is the lower's file handle (struct
+# ovl_fb), which the kernel checks at every mount with the inodes index on
+# (3.8's hook): a restore makes every inode anew, so load rewrites it to the
+# restored lower's (holt/src/ovlorigin.rs).  The manifest marks each with
+# OVL_MARK, what its origin names in that tree (ovl_origin_mark).
+STEAMOS_UPPER_ROOTS = {"var/lib/overlays/etc/upper": "etc", "var/mnt/var/lib/overlays/etc/upper": "var/mnt/etc"}
+OVL_ORIGIN = "trusted.overlay.origin"
+OVL_MARK = "bko.overlay-origin"
+FS_IOC_GETFSUUID = 0x80111500                       # _IOR(0x15, 0, struct fsuuid2), 17 bytes
+BTRFS_IOC_FS_INFO = 0x8400941F                      # _IOR(0x94, 31, 1 KiB), the fsid at 16
 
 
 def steamos_logical(rel):
@@ -626,6 +702,91 @@ def steamos_logical(rel):
 
 def under(rel, top):
     return rel == top or rel.startswith(top + "/")
+
+
+def file_handle(path):
+    """PATH's file handle, name_to_handle_at(2)'s (no flags), as (type, bytes);
+    None where it can't be read."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        call = libc.name_to_handle_at
+    except (OSError, AttributeError, ImportError):
+        return None
+
+    class Handle(ctypes.Structure):
+        _fields_ = [("handle_bytes", ctypes.c_uint), ("handle_type", ctypes.c_int), ("f_handle", ctypes.c_ubyte * 128)]
+
+    h, mount_id = Handle(128, 0), ctypes.c_int()
+    if call(-100, os.fsencode(path), ctypes.byref(h), ctypes.byref(mount_id), 0) != 0:
+        return None
+    return h.handle_type, bytes(h.f_handle[:h.handle_bytes])
+
+
+def fs_uuid(path):
+    """The s_uuid of PATH's filesystem: FS_IOC_GETFSUUID's, else btrfs's fsid;
+    None where neither answers."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        b = fcntl.ioctl(fd, FS_IOC_GETFSUUID, bytes(17))
+        if b[0] == 16:
+            return bytes(b[1:17])
+    except OSError:
+        pass
+    try:
+        return bytes(fcntl.ioctl(fd, BTRFS_IOC_FS_INFO, bytes(1024))[16:32])
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def ovl_origin_mark(upper, lower):
+    """What UPPER's trusted.overlay.origin names: "lower" when it is LOWER's
+    handle as overlayfs encodes it (version 0, magic 0xfb, len, a lower
+    handle's flags on this CPU, the handle's type, its filesystem's s_uuid,
+    the handle), "lower-null" when it is that with zeros for the UUID
+    (uuid=off), "other" for anything else, "none" when it has none."""
+    try:
+        v = os.getxattr(upper, OVL_ORIGIN, follow_symlinks=False)
+    except OSError:
+        return "none"
+    h = file_handle(lower)
+    if not v or h is None or not 0 <= h[0] < 255:
+        return "other" if v else "none"
+    flags = 1 if sys.byteorder == "big" else 0
+    head = bytes([0, 0xFB, 21 + len(h[1]), flags, h[0]])
+    uuid = v[5:21]
+    if not (len(v) == 21 + len(h[1]) and v[:5] == head and v[21:] == h[1]):
+        return "other"
+    if uuid == bytes(16):
+        return "lower-null"
+    return "lower" if uuid == fs_uuid(lower) else "other"
+
+
+def with_mark(field, mark):
+    """An xattrs column (xattrs()'s) with OVL_MARK=MARK among its pairs."""
+    if field.startswith("unreadable:"):
+        return field
+    pairs = [] if field == "-" else field.split(",")
+    pairs.append(f"{OVL_MARK}={base64.b64encode(mark.encode()).decode()}")
+    return ",".join(sorted(pairs, key=lambda p: p.partition("=")[0]))
+
+
+def steamos_origin_rewritten(rel, a, b):
+    """Whether REL, a slot's /etc upper root, differs in its attributes only
+    in trusted.overlay.origin, which named its own tree's lower /etc on both
+    sides, the same kind each time (OVL_MARK "lower" with the lower's UUID,
+    or "lower-null" with uuid=off's zeros): load's rewrite of the restored
+    origin."""
+    if rel not in STEAMOS_UPPER_ROOTS or len(a) <= 6 or len(b) <= 6:
+        return False
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    lower = {base64.b64encode(m).decode() for m in (b"lower", b"lower-null")}
+    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {OVL_ORIGIN} and x.get(OVL_MARK) == y.get(OVL_MARK) in lower
 
 
 def steamos_strict(rel):
@@ -1028,7 +1189,8 @@ def write(root, out):
         present = abroot_present(root)
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
-        if os.path.isfile(os.path.join(root, STEAMOS_SOURCE)):
+        steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
+        if steamos:
             for rel, b in steamos_confs(root).items():
                 f.write(f"{STEAMOS_CONF}\t{rel}\t{base64.b64encode(b).decode()}\n")
         for d, dirs, files in os.walk(root):
@@ -1064,7 +1226,10 @@ def write(root, out):
                     extra = f"unreadable:{e.errno}"
                 if stat.S_ISREG(st.st_mode) and links is None:
                     links = [str(st.st_nlink) if under else "-", "-"]
-                f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_mtime_ns), extra, xattrs(p)] + (links or [])) + "\n")
+                xa = xattrs(p)
+                if steamos and rel in STEAMOS_UPPER_ROOTS:
+                    xa = with_mark(xa, ovl_origin_mark(p, os.path.join(root, STEAMOS_UPPER_ROOTS[rel])))
+                f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
             dirs[:] = [n for n in dirs if n not in again]
 
 
@@ -1287,6 +1452,14 @@ def compare(old_path, new_path, reformatted=False):
         if apre != apost:
             print("ABRoot: the present root moved")
     amapping = {"missing": apre, "added": apost, "changed": apre, "xattrs": apre}
+    sysupdate = sysupdate_system(old)
+    if sysupdate:
+        old, oren = uki_uncounted(old)
+        new, nren = uki_uncounted(new)
+        n = sum(1 for p in old if kept(p, SYSUPDATE_KEPT))
+        print(f"sysupdate image: {n} paths of shim, systemd-boot, the UKIs, Secure Boot's keys and the extension images "
+              f"held to the baseline's bytes; UKIs compared by their names without a boot counter"
+              + (f" (before: {'; '.join(oren)})" if oren else "") + (f" (after: {'; '.join(nren)})" if nren else ""))
     missing = sorted(set(old) - set(new))
     added = sorted(set(new) - set(old))
     # A snapshot snapper or the Disk Snapshots Manager took after the backup,
@@ -1333,7 +1506,8 @@ def compare(old_path, new_path, reformatted=False):
         strict = sum(1 for p in old if steamos_strict(p))
         print(f"SteamOS: {strict} paths of the two rootfs compared with no exception; {n} paths of GRUB, the partsets and steamcl "
               f"held to the baseline's bytes; the slot's /etc upper matched as etc/, home's offload as where it is bound; "
-              f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}")
+              f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
+              f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK})")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -1356,6 +1530,11 @@ def compare(old_path, new_path, reformatted=False):
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
               f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
+    if sysupdate:
+        held = held + SYSUPDATE_KEPT
+    su_expected = SYSUPDATE_EXPECTED if sysupdate else []
+    if su_expected:
+        print(f"sysupdate image: other bytes expected: {' '.join(su_expected)}")
     tn = all(p in old for p in TRUENAS_SOURCE)
     tn_remade, tn_changed, tn_expected = (TRUENAS_REMADE, TRUENAS_CHANGED, TRUENAS_EXPECTED) if tn else ([], [], [])
     if tn:
@@ -1386,13 +1565,14 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
-                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
-                       and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed))]
+                       and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                                                         or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
         bad += [f"{label}: {p}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))

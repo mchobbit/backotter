@@ -21,6 +21,9 @@ pub const MARKER: &str = crate::steamos::MANIFEST;
 /// Where the boot stage's log goes: home's offload directory, which the
 /// running system binds over /var/log.
 pub const LOG: &str = "home/.steamos/offload/var/log/bko-holt";
+/// On each var filesystem (the slot's /var): the /etc overlay's upper
+/// directory, the initramfs hook's /var/lib/overlays/etc/upper.
+const ETC_UPPER: &str = "lib/overlays/etc/upper";
 
 /// The layout's boot.steamos, when the source is `SteamOS`.
 pub fn of(layout: &Value) -> Option<&Value> {
@@ -767,6 +770,55 @@ impl Builder<'_> {
         w
     }
 
+    /// Each slot's /etc overlay (var-X's upper over rootfs-X's /etc): the
+    /// upper root's `trusted.overlay.origin`, restored byte for byte, names
+    /// the source's /etc by inode, which the restore made anew, and 3.8's
+    /// hook mounts with the index on, which then fails ("failed to verify
+    /// upper root origin").  `bko-holt ovl-origin` rewrites it to the
+    /// restored /etc's handle when it named the source's (the dump's
+    /// `slots[].etc_handle` and rootfs-X's UUID), and otherwise leaves it,
+    /// with a warning (`crate::ovlorigin`).
+    fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
+        let t = &self.opts.target;
+        let Some(slf) = self_slot(st) else {
+            return Vec::new();
+        };
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let at = |p: &str| if p == "/" { t.clone() } else { format!("{t}{p}") };
+        SLOTS
+            .iter()
+            .filter_map(|x| {
+                let (rl, vl) = (format!("rootfs-{x}"), format!("var-{x}"));
+                let r = role(st, &rl)?;
+                role(st, &vl)?;
+                let (root, var) = (tree_path(&rl, &slf)?, tree_path(&vl, &slf)?);
+                let mut a = vec![
+                    exe.clone(),
+                    "ovl-origin".into(),
+                    "--what".into(),
+                    format!("SteamOS slot {x}'s /etc overlay"),
+                ];
+                if let Some(h) = slot(st, x).and_then(|v| s(v, "etc_handle")) {
+                    a.extend(["--source".into(), h]);
+                }
+                if let Some(u) = s(r, "uuid").filter(|u| !u.is_empty()) {
+                    a.extend(["--source-uuid".into(), u]);
+                }
+                a.push(format!("{}/{ETC_UPPER}", at(var)));
+                a.push(format!("{}/etc", at(root)));
+                Some(
+                    Cmd {
+                        argv: a,
+                        why: Some(format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc", crate::ovlorigin::XATTR)),
+                        ..Cmd::default()
+                    }
+                    .warns(),
+                )
+            })
+            .collect()
+    }
+
     /// `SteamOS` (os-release's ID) whose dump has no boot.steamos: `/` isn't
     /// on a partition named rootfs-A or rootfs-B.  The generic boot stage
     /// would write into its image, so it is refused.
@@ -794,6 +846,7 @@ impl Builder<'_> {
                 .why("the partsets match the target's GPT, each slot's GRUB leads to its own rootfs, kernel and initramfs, and the boot records select the dump's slot, in the restored tree")
                 .warns(),
         );
+        out.extend(self.steamos_origins(st));
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }

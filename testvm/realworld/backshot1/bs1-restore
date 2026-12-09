@@ -450,6 +450,21 @@ for r in ${REFORMAT[@]+"${REFORMAT[@]}"}; do
         say "${r%%=*}'s lost+found is mke2fs's (--reformat $r), not a difference"
     fi
 done
+# Raw partitions (a sysupdate image's /usr slots: bs1-backup's rawpart_stage
+# put them in the tree at /.bko-holt/rawpart/PARTUUID.img): load writes each
+# back to its partition, checked against the dump's SHA-256, and leaves
+# /.bko-holt out of the files, so the diff lists the layout's images and
+# their two directories as removed.  Those only.
+if grep -qE '^-    "\.bko-holt[/"]' "$ATTEMPT/diff.txt"; then
+    raw_want=$(python3 -c "$RAWPARTS_PY" "$RUN/layout.json" | awk '{ print "-    \".bko-holt/rawpart/" $1 ".img\"" }')
+    raw_gone=$(grep -E '^-    "\.bko-holt' "$ATTEMPT/diff.txt" |
+        awk -v want="$raw_want" 'BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) ok[w[i]] = 1 }
+             ok[$0] || /^-    "\.bko-holt(\/rawpart)?\/?"$/ { c++ } END { print c + 0 }')
+    if [[ -n $raw_want && $raw_gone -gt 0 ]]; then
+        changes=$((changes - raw_gone))
+        say "$raw_gone of the diff's removals are the raw partitions' images and /.bko-holt/rawpart, which load wrote back to their partitions, not files"
+    fi
+fi
 # A reformatted btrfs's snapshots and aliases, which the restore left out (load's
 # restore.globs, !DIR/** each): the backup has their files, the new filesystem
 # can't hold them, so the diff lists each as removed.  Only under --reformat: a

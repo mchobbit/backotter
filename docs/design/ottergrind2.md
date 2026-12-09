@@ -1,7 +1,9 @@
 # Spec: OtterGrind2, a find-and-fix loop that grinds for obscure bugs
 
-Status: **rev 6, approved by the user 2026-12-09** (fixer token cost:
-§5.6, decision 18) over **rev 5, approved rev 4 + build corrections** (rev 5: fixers
+Status: **rev 7, approved by the user 2026-12-09** (build order: the S1
+loop first, milestone 0, OG2-15a, §17.1, decision 19) over **rev 6,
+approved by the user 2026-12-09** (fixer token cost: §5.6, decision 18)
+over **rev 5, approved rev 4 + build corrections** (rev 5: fixers
 pinned to Opus High, user 2026-12-08). Rev 4 was
 APPROVED by the user 2026-12-08: after three adversarial
 reviews and the user's decisions of 2026-12-08 (no fork work; the fault
@@ -1028,6 +1030,7 @@ Mirrors docs/ottergrind1.md:66-103, narrower for the forks.
 | 16 | The `[bb]` checks | **decided (user, 2026-12-08):** kept (P8/P9, S3, S4b), strictly black-box; findings are fork items for the forks' team, never fixed by the loop | — |
 | 17 | Fork-item hand-off | **decided (user, 2026-12-08):** `PROMPT.md` written at Report for the user to paste to the forks' team's Claude (§5.5); the loop sends nothing | — |
 | 18 | Fixing "at once" (CLAUDE.md, Testing) under bundles | **decided (user, 2026-12-09):** every bundle starts in the cycle its SIGs were found, up to a runaway guard of `max_bundles` (12) a cycle; the rest wait one cycle, ordered, listed in NOTES.md, and all start before the cutoff (§5.6) | a hold: a bundle for a file whose target is still producing new SIGs (in each of the last 2 windows) waits up to 2 cycles, with the known-panic hook surviving its SIGs, so one fixer sees all of them. Fewer fixers still, but it breaks "at once" |
+| 19 | Which run is "OtterGrind2's first run" for the `rescue` and `og2:replay` gate layers (CLAUDE.md:147-149, OG2-16) | **decided (user, 2026-12-09):** OG2-15a, the S1-only run, so the layers guard S1's fixtures and the first fixes from then on | OG2-15, the first run with every source |
 
 ## 14. Open
 
@@ -1038,7 +1041,7 @@ hand-off (17; Open 2 closed). None of the rest needs the user:
 | # | Open | Recommend |
 |---|---|---|
 | 1 | Checked in the build: dm-flakey, dm-dust, dm-delay on debian13-stack, `snapshot=off` across a QMP quit, QEMU's temp file and the overlay allowance (OG2-1, a booted `--snapshot` run after OtterGrind1 frees the farm); how `dump` reports a read failure, the rescuer case time, whether ht1-bs2.sh takes a blkdebug target (OG2-7); the tools' exit codes (OG2-8); whether cargo-fuzz builds with `panic=abort` and `fuzz_mutator!`'s signature (OG2-1, §7.3); `net_started`'s `cells-*.json` signal (OG2-14); Chopin's miri (§2.16); TSan's value on holt's few threads (OG2-10); how noisy `weak-refusal` is | as written; a failed check drops its rows (a missing dm target its cases, no blkdebug: the zram target) and the report says so |
-| 2 | The lanes under real load: the smoke's cmp-run.sh waits and wear-report.py `--mem` say whether the big hosts' narrow lanes cost t2 anything, the packing loss and how long the net is live (the 144 figure) | narrow lanes to 0 if a t2 cell waits; `lanes` and `budgets` set from the second smoke before OG2-15 |
+| 2 | The lanes under real load: the smoke's cmp-run.sh waits and wear-report.py `--mem` say whether the big hosts' narrow lanes cost t2 anything, the packing loss and how long the net is live (the 144 figure) | narrow lanes to 0 if a t2 cell waits; S1's lanes and budget set from smoke 0 and OG2-15a's data (§17.1); `lanes` and `budgets` for all sources from smoke 2, before OG2-15 |
 
 ## 15. Tests for og2 itself
 
@@ -1079,19 +1082,23 @@ code, CLAUDE.md:21-23). "Plant": §10's plant found within budget.
 | **OG2-8** | S4b `[bb]`: faults.py's host parts (kill, ENOSPC, torn); the tools in the fault guest (EIO, flaky, power cut) on OG2-7's runner; rules 1-6, fault-accept.tsv, exit-code tables; fork items for the cases | plants: pack-truncating, exit-swallowing and exit-3 wrappers (kill, ENOSPC, EIO, power cut), flaky errors, flaky drops (pack substitution), rule 5 (leftover put back); no loop device or mount left after 100 jobs | 2.5 d |
 | **OG2-9** | S5: tier 0 over bs2's built sources, plan-only runs of the other dumps, rule-breaking edit set, tier 1 on Alpine sources, og2 cases and shrink through bs2lib | plants: unaligned start, ext4 `-b` dropped, fit by under 1 MiB | 1.5 d |
 | **OG2-10** | S6: TSan and Miri runners for holt, report parsers into findings, cargo-mutants slices and shards (mutants counted per slice), `check-weak`, mutants-skip.tsv | plants: lzma `get_unchecked`, racy counter, luksfetch weak test, weak-commit | 2 d |
-| **OG2-11** | `og2 regress` per finding kind (§5.4), `og2 replay` per kind with its per-window VM sub-budget and the freeze's, `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5), minimize and replay host jobs, `og2 bundle`, HANDOFF.md and the sweep replay (§5.6) | on two plant findings in plant copies: the written test fails with the plant and passes without; two plants in one file, found as 3 or more SIGs, make one bundle, and the sweep closes the rest after one fix; a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each milestone-1 kind once (fuzz fixture, holt and rescue tests, fault-guest and rescuer cases, fork case); OG2-6, 9 and 10 prove their own kinds' replay | 3 d |
-| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, bundles, `max_bundles` and batched review (§5.6), t2 fork rows to `user-fork`, the `og2/` branch flow), `docs/ottergrind2.md` (with §12 and §8.8), calls to OG2-3's preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings, with 3 small bundles going to one reviewer and a large one to its own; `node --check`; preflight self-test | 3 d |
-| **OG2-13** | every plant proven on the farm, results in proofs.jsonl and NOTES | every row of §10 found within budget | 1 d (+≈16 farm h) |
-| **OG2-14** | smoke runs (§17): one after milestone 1, one after milestone 2 | §17's exit criteria | 1 d (+2 × 6 farm h) |
-| **OG2-15** | first multi-day OtterGrind2 and its REPORT.md | the report's verdict | 1 d (+3 farm days) |
-| **OG2-16** | after OG2-15's report: the `rescue` layer (`cargo test --locked --offline` in rescue, about 2 min) and the `og2:replay` layer (og2-targets' `replay` bin and the in-process cases) in layers.json, on the run's branch, joining GateTest2 and SweepTest2 (CLAUDE.md:147-149); t2 self-test green | each layer's command FAILs in a plant copy (rescue ESC plant's regress test; the GPT plant's fixture); a GateTest2 run of the two layers PASSes on the head | 1 d (+1 farm h) |
+| **OG2-11a** | for S1's kinds (fuzz fixture, holt pub and `pub(crate)` tests, rescue tests): `og2 regress`, `og2 replay`, minimize and replay host jobs; `og2 bundle`, HANDOFF.md and the sweep replay (§5.6); `og2 fork-item` (self-contained dirs, t2-row items) and `og2 fork-prompt` (§5.5: t2 fork rows need them from the first run) | on two plant findings in plant copies: the written test fails with the plant and passes without; two plants in one file, found as 3 or more SIGs, make one bundle, and the sweep closes the rest after one fix; a fake t2 fork row's item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each S1 kind once | 2 d |
+| **OG2-11b** | `og2 regress` and `og2 replay` for milestone 1's other kinds (property cases, fault-guest and rescuer cases, S4a's in-process test, fork cases), with the per-window VM sub-budget and the freeze's | a wrapper plant's fork item is complete and its PROMPT.md passes §15's check; `og2 replay` runs each of these kinds once; OG2-6, 9 and 10 prove their own kinds' replay | 1 d |
+| **OG2-12** | `ottergrind2.js` (lanes, smoke mode, OG2 RULES with fork fixes, publish and guests off, bundles, `max_bundles` and batched review (§5.6), t2 fork rows to `user-fork`, the `og2/` branch flow, `sources` limiting a run to S1 with §17's S1-only budget), `docs/ottergrind2.md` (with §12 and §8.8), calls to OG2-3's preflight `--og2`, CLS/FIX schema changes | dry workflow run on a fake world, on both branch settings and an S1-only setting, with 3 small bundles going to one reviewer and a large one to its own; `node --check`; preflight self-test | 3 d |
+| **OG2-13** | every plant proven on the farm, results in proofs.jsonl and NOTES: S1's (OG2-4) before smoke 0, the others with their milestone | every row of §10 found within budget | 1 d (+≈16 farm h) |
+| **OG2-14** | smoke runs (§17): smoke 0 (S1 only) after milestone 0, smoke 1 after milestone 1, smoke 2 after milestone 2 | §17's exit criteria | 1.5 d (+3 × 6 farm h) |
+| **OG2-15a** | the first OtterGrind2 run, S1 only (§17.1), with its freeze and REPORT.md, while milestone 1 is built | the report's verdict and its data table (§17.1) | 1 d (+≈1.5 farm days) |
+| **OG2-15** | the first multi-day OtterGrind2 with every source, and its REPORT.md | the report's verdict | 1 d (+3 farm days) |
+| **OG2-16** | after OG2-15a's report (decision 19): the `rescue` layer (`cargo test --locked --offline` in rescue, about 2 min) and the `og2:replay` layer (og2-targets' `replay` bin and the in-process cases) in layers.json, on the run's branch, joining GateTest2 and SweepTest2 (CLAUDE.md:147-149); t2 self-test green | each layer's command FAILs in a plant copy (rescue ESC plant's regress test; the GPT plant's fixture); a GateTest2 run of the two layers PASSes on the head | 1 d (+1 farm h) |
 
 **Totals.** Build OG2-1..12: 32.5 agent-days (1 + 3 + 2 + 3.5 + 3 + 3 +
-5 + 2.5 + 1.5 + 2 + 3 + 3); proofs, smokes and first run (OG2-13..15)
-3; gate layers (OG2-16) 1. All: **≈36.5 agent-days**, plus ≈4 days of farm
-time (16 h + 12 h + 3 days + 1 h).
+5 + 2.5 + 1.5 + 2 + 2 + 1 + 3); proofs, smokes and runs (OG2-13, 14,
+15a, 15) 4.5; gate layers (OG2-16) 1. All: **≈38 agent-days**, plus ≈6
+days of farm time (16 h + 18 h + 1.5 days + 3 days + 1 h). Rev 7 adds
+smoke 0 and OG2-15a (1.5 agent-days, ≈2 farm days), and the first fixes
+land about 8 agent-days from now instead of about 18.
 
-## 17. Smoke run (OG2-14)
+## 17. Smoke runs (OG2-14) and the S1-only run (OG2-15a)
 
 A 4-6 h workflow run (`smoke: true`, `max_cycles 1`, `cycle_hours 5`: no
 freeze) holding the claim, before any multi-day run, grinding on cinqcent,
@@ -1103,8 +1110,11 @@ in the snapshot, a resync on scratch arrays), 4 rescuer cases (one of each
 kind). S4b: 30 kill and ENOSPC cases on ext4, 10 EIO cases in the fault
 guest. S5: 2,000 tier-0 cases on 10 sources, 5 tier-1 Alpine. S6: Miri on
 holt's lzma and recovery tests, a mutants shard of parttable.rs. Every
-build kind once; two canaries. The first smoke runs only milestone 1
-(no S3, S4b, S5, S6), the second all of it.
+build kind once; two canaries. Smoke 0 runs S1 alone: the 8 targets
+above, then each other holt and rescue target 15 min, so every target
+builds and runs once on the farm; no VM job, and criterion 3 applies only
+to t2 fork rows. Smoke 1 runs milestone 1 (no S3, S4b, S5, S6), smoke 2
+all of it.
 
 Exit criteria, all of them:
 
@@ -1116,16 +1126,50 @@ Exit criteria, all of them:
 | 4 | Under 6 GB of SSD writes per host by `og2:` tags, builds included; no swap rule tripped; no t2 cell waited more than 30 min on an og2 reservation (cmp-run.sh's wait lines) or ran past 1.5 × its estimate |
 | 5 | No loop device, mount, og2 QEMU, scratch disk or `/mnt/bko-ram/og2-*` left; `janitor plan` shows no unclassified og2 path; a TERM to `og2 dispatch` mid-run ended every host job within 3 min; the claim refreshed throughout and released; REPORT.md written |
 
+### 17.1 The S1-only run (OG2-15a)
+
+The first OtterGrind2 run grinds S1 alone, as soon as milestone 0 is
+done and smoke 0 has passed. Its purpose is to prove the whole loop on
+real findings and to measure the numbers the rest of the build and §8.5
+still guess, while milestone 1's code is built beside it (that build needs
+no farm).
+
+- `sources: ["S1"]`, `max_cycles 2`, with the claim, the net, Classify,
+  bundles, fixers, review, freeze and report as §8.3; decision 9 applies
+  to cycle 1. On the controller of decision 8, on its own dated branch
+  (§18).
+- Budget: S1 takes the window less RM: ≈130 of 144 slot-hours, holt 105
+  and rescue 25 (S1's 42:10). RM 14, RMvm 0 (no VM kinds). Rebalancing
+  moves slots between targets only.
+- Its REPORT.md adds a data table:
+  - per target: new SIGs per window, the coverage end point, the slot-hours;
+  - per cycle: SIGs, CKs, bundles against `max_bundles`, SIGs per bundle,
+    sweep closes;
+  - per bundle: the agents started (fixer, reviewer, refixer), their
+    tokens where the Workflow tool reports them, fixed or not;
+  - per host: the packing loss and every t2 wait line on an og2
+    reservation.
+- What the table sets, in a rev of this spec before smoke 1:
+  `max_bundles` and §5.6's small-bundle limits; S1's share and targets in
+  §8.5; S1's lanes (§14 Open 2).
+- A failed verdict stops milestone 1's farm work (its code goes on): the
+  loop is fixed and OG2-15a rerun first.
+
 ## 18. Phases
 
 | Phase | What |
 |---|---|
-| 1 Build, no farm | now, while OtterGrind1 holds it: the code of OG2-2..12; og2-targets tested on stable; fuzz wrappers written, not compiled. No ssh, t2, install or fetch. Files OtterGrind1 syncs and uses (t2lib FAMILIES, preflight, janitor-rules.tsv) wait for Phase 2. Commits (CLAUDE.md:8-16): on the Mac, `main`; on Bigfoot, one `og2/<YYYYMMDD>` branch for the whole build, cut from `origin/main`, merged from it at each work session (clean merges only), pushed after each commit (decision 8), merged back by the Mac; each run (OG2-13..15) cuts a new dated branch once the Mac has merged the build branch |
+| 1 Build, no farm | now, while OtterGrind1 holds it: the code of milestone 0 first (OG2-11a, OG2-12), then milestone 1's (OG2-5, OG2-11b, then OG2-7), then milestone 2's; og2-targets tested on stable; fuzz wrappers written, not compiled. No ssh, t2, install or fetch. Files OtterGrind1 syncs and uses (t2lib FAMILIES, preflight, janitor-rules.tsv) wait for Phase 2. Commits (CLAUDE.md:8-16): on the Mac, `main`; on Bigfoot, one `og2/<YYYYMMDD>` branch for the whole build, cut from `origin/main`, merged from it at each work session (clean merges only), pushed after each commit (decision 8), merged back by the Mac; each run (smoke 0, OG2-15a, the later smokes, OG2-15) cuts a new dated branch once the Mac has merged the build branch; the build then goes on, on a build branch cut after that merge |
 | 2 Prepare | after OtterGrind1 releases the claim, user's OK: OG2-1 with the fault-guest check; the FAMILIES (with gate:selftest's og2 lines), preflight and janitor commits, as held in `testvm/og2/phase2/` (its README.md), then `og2 ledger-flush` for held rows. They are on `main` (merged by the Mac) before any sync of main reaches hosts holding og2 dirs, else `janitor` finds those /bkoscratch dirs unclassified |
-| 3 Prove, smoke | OG2-13 and OG2-14, milestone 1 first; a failed criterion is fixed and the smoke rerun |
-| 4 Grind | OG2-15 on the controller of decision 8; then OG2-16 |
+| 3 Milestone 0 on the farm | S1's plants (OG2-13), smoke 0, then OG2-15a (§17.1) on the controller of decision 8; then OG2-16 (decision 19). Milestone 1's code goes on in Phase 1 meanwhile |
+| 4 Prove, smoke | the other plants (OG2-13) and smoke 1 and smoke 2, each after its milestone; a failed criterion is fixed and the smoke rerun |
+| 5 Grind | OG2-15 on the controller of decision 8 |
 
-Milestone 1 (OG2-1, 2, 3, 4, 5, 7, 11, 12, their proofs, the first smoke;
-≈24.5 agent-days): fuzzing, properties, parity, bko-holt under faults.
-Milestone 2 (OG2-6, 8, 9, 10, their proofs, the second smoke; ≈10): guest
-trees, the tools under faults, layouts, S6. Then OG2-15 and 16 (2).
+Milestone 0 (OG2-1, 2, 3, 4, 11a, 12, S1's plants, smoke 0, OG2-15a,
+OG2-16; ≈8 agent-days from rev 7, OG2-2..4 being built): the S1 loop end
+to end, from fuzzing to fixes on a branch.
+Milestone 1 (OG2-5, 11b, 7, their proofs, smoke 1; ≈10): properties,
+parity, bko-holt under faults. OG2-5 before OG2-7: it reuses og2-targets
+and S1's job class, and OG2-7 needs OG2-1's fault-guest checks.
+Milestone 2 (OG2-6, 8, 9, 10, their proofs, smoke 2; ≈10): guest
+trees, the tools under faults, layouts, S6. Then OG2-15 (1).

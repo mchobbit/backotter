@@ -637,7 +637,9 @@ All runs are by-hand single runs. Test2 batches stay the user's
     any other line makes the listing unknown. Fingerprints that hold exact
     versions (holt.digest, stic.fine) move once on illumos guests at their
     next update, and pkgdiff across that change lists every package once.
-  - Left: `oi2610+img`.
+  - `oi2610+img` with this image: `holt:oi2610+img` PASS 2026-12-09 on
+    cinqcent (run t2h-20261209T1120-2e4f, fresh:names), after the 12-08 HARNESS
+    on chopin and the 12-08 img:panel PASS.
 
 ### Decisions for the user
 

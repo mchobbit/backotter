@@ -31,6 +31,7 @@ pub mod mounts;
 pub mod osrel;
 pub(crate) mod ostree;
 pub mod other;
+pub mod ovlorigin;
 pub mod parttable;
 pub mod probe;
 pub(crate) mod qubes;

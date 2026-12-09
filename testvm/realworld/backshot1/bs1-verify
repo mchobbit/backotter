@@ -45,9 +45,24 @@
 # the default again (a second --reboot-other, since its flag is sticky),
 # against the baseline's record of it.
 #
+# On a systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md) it stops
+# and masks sysupdate's and fwupd's units for this boot and fails if an
+# update ran since it started; compares the tree's files (bs1-manifest's
+# sysupdate rules: shim, systemd-boot, the UKIs by their names without a
+# boot counter, Secure Boot's keys and the extension images byte for
+# byte); each raw partition (the /usr slots and their verity hash
+# partitions) by PARTUUID, label, type, size and SHA-256 against the
+# backup's layout (the restored system's own dump); and this boot against
+# the baseline's sysupdate.txt (bs1-sysupdate boot-check: the slot, its
+# usrhash and /usr partition, the UKI systemd-boot started, its bytes and
+# blessing, no one-shot entry left, the command line).  --boot checks a
+# boot of the other slot (bootctl set-oneshot), or of the default again.
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
-# boot too, not typed (unlock_mode in bs1-common).  --unlock prints that
+# boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
+# TPM2 token (a sysupdate image's root) must have been opened by its token
+# at this boot, as its systemd-cryptsetup@ journal says.  --unlock prints that
 # alone, for the preflight and the rehearsal, with no run: exit 0 if the
 # mode is drive, own or none.
 #
@@ -88,7 +103,7 @@ RUN=$RUNS/${1:?usage: bs1-verify [--boot] RUN}
 ATTEMPT=$(ls -d "$RUN"/restores/*[0-9] 2>/dev/null | tail -n 1)
 [[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
 if [[ $BOOT_CHECK == yes ]]; then
-    is_ostree || is_abroot || is_steamos || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots or a SteamOS system's slots" >&2; exit 2; }
+    is_ostree || is_abroot || is_steamos || is_sysupdate || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots, a SteamOS system's slots or a sysupdate image's slots" >&2; exit 2; }
     [[ -s $ATTEMPT/RESULT ]] || { echo "bs1-verify $1 hasn't checked this restore yet" >&2; exit 2; }
     LOG=$ATTEMPT/boot-$(date -u +%Y%m%d-%H%M%S).log
 else
@@ -123,6 +138,7 @@ hold_updates() {
         done
     done
     steamos_hold_updates
+    sysupdate_hold_updates
 }
 updaters_quiet() {
     local u j ran=
@@ -149,6 +165,31 @@ updaters_quiet() {
 OSTREE_TOOL=$HERE/bs1-ostree
 ABROOT_TOOL=$HERE/bs1-abroot
 STEAMOS_TOOL=$HERE/bs1-steamos
+SYSUPDATE_TOOL=$HERE/bs1-sysupdate
+# A sysupdate image: each raw partition of the backup's layout (the /usr
+# slots and their verity hash partitions) is on the restored disk with the
+# same PARTUUID, label, type, size and SHA-256, by the restored system's
+# own dump (AFTER); and no other raw partition is there.
+sysupdate_raw_same() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+def raw(path):
+    r = {}
+    for disk in (json.load(open(path)).get("storage") or {}).get("disks") or []:
+        for p in disk.get("partitions") or []:
+            rp = p.get("raw_partition")
+            if isinstance(rp, dict) and p.get("uuid"):
+                r[str(p["uuid"]).lower()] = (p.get("partlabel"), str(p.get("type") or "").lower(), rp.get("empty"), rp.get("size_bytes"), rp.get("sha256"))
+    return r
+a, b = raw(sys.argv[1]), raw(sys.argv[2])
+bad = [f"{u}: {a.get(u)} -> {b.get(u)}" for u in sorted(set(a) | set(b)) if a.get(u) != b.get(u)]
+for u, v in sorted(a.items()):
+    print(f"{u} {v[0]} {v[3]} {v[4]}")
+for x in bad:
+    print("DIFFERS " + x)
+sys.exit(1 if bad or not a else 0)
+PY
+}
 # SteamOS: no update written and waiting for its reboot, nor the shutdown's
 # sync of /etc into the other slot's var that follows one.
 steamos_no_pending() {
@@ -304,6 +345,10 @@ if [[ $BOOT_CHECK == yes ]]; then
         # (holo-reboot --reboot-other), against the baseline's record of it.
         check "no update waits for its reboot" steamos_no_pending
         python3 "$STEAMOS_TOOL" boot-check "$RUN/baseline/slots.txt" >"$LOG.check" 2>&1
+    elif is_sysupdate; then
+        # Which slot this boot started, the default or the other (bootctl
+        # set-oneshot), against the baseline's record of it.
+        python3 "$SYSUPDATE_TOOL" boot-check "$RUN/baseline/sysupdate.txt" >"$LOG.check" 2>&1
     else
         python3 "$OSTREE_TOOL" boot-check "$RUN/baseline/deployments.txt" >"$LOG.check" 2>&1
     fi
@@ -346,6 +391,11 @@ elif is_steamos; then
     check "no updater ran since this boot (rauc)" updaters_quiet
     check "no update waits for its reboot" steamos_no_pending
     steamos_automounts
+elif is_sysupdate; then
+    # First, so no update writes a slot while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot (systemd-sysupdate's update and reboot units)" updaters_quiet
+    check "no update or firmware flash is at work (bs1-sysupdate busy)" python3 "$SYSUPDATE_TOOL" busy
 fi
 check "hostname is $SOURCE_HOST" test "$(this_host)" == "$SOURCE_HOST"
 check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
@@ -392,6 +442,17 @@ if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
         [[ $how == drive ]] || continue
         check "$vol $name was opened by the backup drive's key, not typed" grep -qx "  $name drive" "$ATTEMPT/unlock-after.txt"
     done < <(tail -n +2 "$RUN/baseline/unlock.txt")
+fi
+# Own by a TPM2 token (a sysupdate image's root: unlock_mode's NAME:UUID:tpm2
+# record): opened by its token at this boot, by its systemd-cryptsetup@
+# journal, not typed.
+if grep -q '^own:' "$RUN/baseline/unlock.txt" 2>/dev/null && [[ $(luks_rec own 2>/dev/null) == *:tpm2* ]]; then
+    unlock_now=$(unlock_mode "$disk")
+    printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
+    for v in $(luks_rec own); do
+        [[ $v == *:tpm2 ]] || continue
+        check "LUKS ${v%%:*} was opened by its TPM2 token at this boot, not typed (systemd-cryptsetup@${v%%:*}'s journal)" grep -qx "  ${v%%:*} own" "$ATTEMPT/unlock-after.txt"
+    done
 fi
 # Where GRUB names its LV by UUID, before or now: the restored LV's, in every
 # EFI binary that embeds one (a baseline older than this has no lvmid.txt).
@@ -522,6 +583,21 @@ if is_steamos; then
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^self //p' "$B/slots.txt" 2>/dev/null)"
     check "NVRAM has steamcl's entry (\\EFI\\steamos\\steamcl.efi) on the ESP" steamos_nvram
     check "the restore's log is in home's offload (/home/.steamos/offload/var/log/bko-holt)" test -d /home/.steamos/offload/var/log/bko-holt
+fi
+
+if is_sysupdate; then
+    step "the slots and UKIs, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/sysupdate
+    mkdir -p "$O"
+    sysupdate_raw_same_as_backup() { sysupdate_raw_same "$RUN/layout.json" "$ATTEMPT/after.json" >"$O/raw.txt"; }
+    check "the baseline has its sysupdate record (sysupdate.txt)" test -s "$B/sysupdate.txt"
+    check "each raw partition (the /usr slots and their verity hash partitions) is the backup's: PARTUUID, label, type, size and SHA-256 (sysupdate/raw.txt)" \
+        sysupdate_raw_same_as_backup
+    python3 "$SYSUPDATE_TOOL" boot-check "$B/sysupdate.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default slot, as bs1-sysupdate boot-check sees it (sysupdate/boot-check.txt): its usrhash, /usr partition, UKI and its bytes, the command line" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^booted //p' "$B/sysupdate.txt" 2>/dev/null)"
 fi
 
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi

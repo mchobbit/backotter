@@ -399,6 +399,8 @@ pub struct Sys {
     /// dump's --keyboard-desktop: the keyboard section reads the users'
     /// own desktop layouts under their homes (`crate::keyboard`).
     keyboard_desktop: bool,
+    /// `tree_handle`'s answers for a --sysroot or a test, by path.
+    handles: HashMap<String, crate::ovlorigin::Handle>,
 }
 
 impl Sys {
@@ -411,6 +413,7 @@ impl Sys {
             warnings: RefCell::new(Vec::new()),
             sys_tz: None,
             keyboard_desktop: false,
+            handles: HashMap::new(),
         }
     }
 
@@ -437,6 +440,40 @@ impl Sys {
     pub fn with_keyboard_desktop(mut self, on: bool) -> Self {
         self.keyboard_desktop = on;
         self
+    }
+
+    /// As though `tree_handle` found H at ABS (tests).
+    pub fn with_handle(mut self, abs: &str, h: crate::ovlorigin::Handle) -> Self {
+        self.handles.insert(abs.to_string(), h);
+        self
+    }
+
+    /// The file handle (`name_to_handle_at(2)`) of REL in the filesystem
+    /// mounted at BASE, as that filesystem alone has it: what is mounted
+    /// over BASE/REL on the running system isn't what is named
+    /// (`crate::ovlorigin::handle_beneath`).  Under a --sysroot, BASE is
+    /// looked for there, and only a filesystem really mounted at it (the
+    /// host's /proc/self/mountinfo) is asked: a tree copied into a directory
+    /// has handles of the copy's filesystem.  None unprivileged, where the
+    /// kernel can't say, and in a test (unless `with_handle` gave one).
+    pub fn tree_handle(&self, base: &str, rel: &str) -> Option<crate::ovlorigin::Handle> {
+        if self.root != Path::new("/") {
+            let abs = format!("{}/{rel}", base.trim_end_matches('/'));
+            if let Some(h) = self.handles.get(&abs) {
+                return Some(h.clone());
+            }
+            if !self.privileged {
+                return None;
+            }
+            let joined = self.root.join(base.trim_start_matches('/'));
+            return mounted_at(&joined)
+                .then(|| crate::ovlorigin::handle_beneath(&joined, rel).ok())
+                .flatten();
+        }
+        if !self.privileged {
+            return None;
+        }
+        crate::ovlorigin::handle_beneath(Path::new(base), rel).ok()
     }
 
     /// Whether the users' desktop layouts are read (--keyboard-desktop).
@@ -921,6 +958,22 @@ const fn nofollow_nonblock() -> Option<i32> {
     }
 }
 
+/// Whether a filesystem is mounted at P (canonical, so links on the way are
+/// resolved as the kernel lists the mount), by this process's
+/// /proc/self/mountinfo.
+fn mounted_at(p: &Path) -> bool {
+    let Ok(c) = std::fs::canonicalize(p) else {
+        return false;
+    };
+    let Ok(t) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let c = c.to_string_lossy();
+    crate::mounts::parse_mountinfo(&t)
+        .iter()
+        .any(|m| m.target == c)
+}
+
 /// An overlayfs whiteout: a character device numbered 0:0.
 fn is_whiteout(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -1387,6 +1440,20 @@ mod tests {
     use super::*;
     use crate::testutil::Tree;
     use std::cmp::Ordering;
+
+    /// A --sysroot's `tree_handle` asks the kernel only where a filesystem
+    /// is mounted (the copy in a test tree isn't).
+    #[test]
+    fn mounted_at_only_mount_points() {
+        let t = Tree::new("mounted-at");
+        assert!(!mounted_at(t.root()));
+        assert!(!mounted_at(Path::new("/nonexistent-bko/x")));
+        if Path::new("/proc/self/mountinfo").exists() {
+            assert!(mounted_at(Path::new("/")));
+        }
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(sys.tree_handle("/", "etc"), None);
+    }
 
     #[test]
     fn natural_order() {

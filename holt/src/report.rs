@@ -2071,6 +2071,41 @@ fn mounted_esps(ctx: &Ctx<'_>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The mounted ESPs in the dump's order (docs/design/stick-stacks.md, D10,
+/// the user 2026-12-08), not the mount order the boot happened to take:
+/// first the one fstab mounts at /boot/efi, else at /efi, else at /boot
+/// (where that is an ESP), then the rest by mount point, then by device.
+/// load installs GRUB on the one at /boot/efi and reads `esps[0]` as the
+/// ESP elsewhere; two ESPs at /boot/efi and /boot/efi2 (debian13-stack's)
+/// came in whichever order systemd mounted them.
+pub(crate) fn order_esps(
+    mut esps: Vec<(String, String)>,
+    fstab: &[(&mounts::FstabEntry, Option<String>)],
+) -> Vec<(String, String)> {
+    let trim = |p: &str| {
+        if p.len() > 1 {
+            p.trim_end_matches('/').to_string()
+        } else {
+            p.to_string()
+        }
+    };
+    let primary = ["/boot/efi", "/efi", "/boot"].into_iter().find_map(|want| {
+        fstab
+            .iter()
+            .filter(|(e, _)| e.vfstype != "swap" && trim(&e.file) == want)
+            .find_map(|(_, to)| {
+                esps.iter().position(|(dev, at)| {
+                    trim(at) == want && to.as_deref().is_none_or(|t| t == dev)
+                })
+            })
+    });
+    let first = primary.map(|i| esps.remove(i));
+    esps.sort_by(|a, b| {
+        crate::sys::natural_cmp(&a.1, &b.1).then_with(|| crate::sys::natural_cmp(&a.0, &b.0))
+    });
+    first.into_iter().chain(esps).collect()
+}
+
 /// The dump's os: os-release's, with the product Proxmox VE's packages,
 /// `TrueNAS` (TRUENAS: it was detected) or Qubes name, the later winning.
 fn os_json(
@@ -2551,7 +2586,7 @@ pub fn build_with(
     let packages = crate::boot::installed_packages(sys);
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
-    let esps = mounted_esps(&ctx);
+    let esps = order_esps(mounted_esps(&ctx), &fstab_resolved);
     let mbr_codes: Vec<(String, String)> = devs
         .iter()
         .filter_map(|d| {
@@ -3006,6 +3041,60 @@ mod tests {
             Some("/sysroot")
         );
         assert_eq!(btrfs_reachable_path(&[&etc], "root"), None);
+    }
+
+    /// D10: fstab's ESP first (/boot/efi, else /efi, else /boot), the
+    /// rest by mount point then device, whatever the mount order.
+    #[test]
+    fn esps_fstab_first_then_stable() {
+        let e = |spec: &str, file: &str, ty: &str| mounts::FstabEntry {
+            spec: spec.into(),
+            file: file.into(),
+            vfstype: ty.into(),
+            options: "defaults".into(),
+            freq: 0,
+            passno: 0,
+        };
+        let pair = |d: &str, m: &str| (d.to_string(), m.to_string());
+        // debian13-stack: systemd mounted /boot/efi2 first.
+        let f1 = e("UUID=A", "/boot/efi", "vfat");
+        let f2 = e("UUID=B", "/boot/efi2", "vfat");
+        let fstab = vec![(&f1, Some("vda1".to_string())), (&f2, Some("vdb1".to_string()))];
+        let got = order_esps(vec![pair("vdb1", "/boot/efi2"), pair("vda1", "/boot/efi")], &fstab);
+        assert_eq!(got, vec![pair("vda1", "/boot/efi"), pair("vdb1", "/boot/efi2")]);
+        // The same either way round.
+        let got = order_esps(vec![pair("vda1", "/boot/efi"), pair("vdb1", "/boot/efi2")], &fstab);
+        assert_eq!(got[0], pair("vda1", "/boot/efi"));
+        // /efi when fstab has no /boot/efi; one fstab doesn't mount (a
+        // hand mount) is no primary, and sorts by its path.
+        let fe = e("UUID=C", "/efi", "vfat");
+        let fstab = vec![(&fe, Some("sdb1".to_string()))];
+        let got = order_esps(
+            vec![pair("sda1", "/boot/efi"), pair("sdc1", "/mnt/esp"), pair("sdb1", "/efi")],
+            &fstab,
+        );
+        assert_eq!(
+            got,
+            vec![pair("sdb1", "/efi"), pair("sda1", "/boot/efi"), pair("sdc1", "/mnt/esp")]
+        );
+        // /boot only when fstab's /boot is the ESP itself.
+        let fb = e("UUID=D", "/boot", "ext4");
+        let fstab = vec![(&fb, Some("sda2".to_string()))];
+        let got = order_esps(vec![pair("sdb1", "/boot/efi2"), pair("sda1", "/boot")], &fstab);
+        assert_eq!(got, vec![pair("sda1", "/boot"), pair("sdb1", "/boot/efi2")]);
+        let fb = e("UUID=E", "/boot", "vfat");
+        let fstab = vec![(&fb, Some("sda1".to_string()))];
+        let got = order_esps(vec![pair("sdb1", "/boot/efi2"), pair("sda1", "/boot")], &fstab);
+        assert_eq!(got[0], pair("sda1", "/boot"));
+        // No fstab at all: by mount point, then device (natural order).
+        let got = order_esps(
+            vec![pair("nvme1n1p1", "/boot/efi2"), pair("nvme10n1p1", "/boot/efi"), pair("nvme2n1p1", "/boot/efi")],
+            &[],
+        );
+        assert_eq!(
+            got,
+            vec![pair("nvme2n1p1", "/boot/efi"), pair("nvme10n1p1", "/boot/efi"), pair("nvme1n1p1", "/boot/efi2")]
+        );
     }
 
     #[test]

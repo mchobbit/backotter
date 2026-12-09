@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """BackShot1's file manifest.
 
-bs1-manifest ROOT OUT.tsv            every file under ROOT, with a checksum
+bs1-manifest ROOT OUT.tsv [--layout LAYOUT]
+                                     every file under ROOT, with a checksum
+                                     (LAYOUT: bko-holt dump's, for SteamOS's
+                                     copied-up entries, below)
 bs1-manifest --compare OLD NEW [--reformatted]
                                      differences; exit 1 if any isn't expected
                                      (--reformatted: after bs1-restore --reformat)
@@ -59,16 +62,26 @@ and GRUB, the partsets and steamcl are held byte for byte (STEAMOS_* and
 the comment above them).  Each slot's /etc upper root gets a made-up
 attribute, bko.overlay-origin: whether its trusted.overlay.origin names
 that tree's own lower /etc as overlayfs would write it, with the lower's
-UUID ("lower") or uuid=off's zeros ("lower-null"), something else
-("other"), or is absent ("none"); so does each entry below an upper root
-that has an origin, against the lower file at its own lower path (its
-path, or its trusted.overlay.redirect's; "other" too when there is none,
-or it is another type of file than the entry).  load rewrites those origins after the
-restore (holt/src/ovlorigin.rs), so their bytes may differ only when both
-sides say "lower", or both "lower-null" (steamos_origin_rewritten).  A
-baseline from before the marks (2026-12-09: the upper roots'; the
-entries', later that day) lacks them, so a new manifest's marked rows
-differ from it in bko.overlay-origin: record the baseline again.
+UUID ("lower") or uuid=off's zeros ("lower-null"), no inode overlayfs
+would find on that lower ("unknown": not a value it reads, another CPU's
+or filesystem's, or a handle that decodes to nothing: the kernel's "origin
+unknown"), another inode ("other"), or is absent ("none"); so does each
+entry below an upper root that has an origin, against the lower file at its
+own lower path (its path, or its trusted.overlay.redirect's; none when it
+is another type of file than the entry), the names of one upper inode
+(hard links) marked alike.  load rewrites those origins after the restore
+(holt/src/ovlorigin.rs), so their bytes may differ only when both sides say
+"lower", or both "lower-null" (steamos_origin_rewritten).  load rewrites a
+copied-up entry only where bko-holt dump paired it (slots[].etc_origins);
+given the dump's LAYOUT (bs1-backup's baseline), an entry marked "lower"
+or "lower-null" that the dump didn't pair (copied up, or copied up anew,
+after the dump read the upper) is marked "lower-unpaired" or
+"lower-null-unpaired": its bytes come back as they were, and as restored
+they must name no inode ("unknown"); one that names another inode
+("other") is a FAIL.  A baseline from before the marks (2026-12-09: the
+upper roots'; the entries' and "unknown", later that day) lacks them, so a
+new manifest's marked rows differ from it in bko.overlay-origin: record the
+baseline again.
 
 On a systemd-sysupdate image (GNOME OS: ROOT is the physical btrfs root and
 the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
@@ -687,8 +700,11 @@ STEAMOS_ADDED = ["home/.steamos/offload/var/log/bko-holt", "home/.steamos/offloa
 # load rewrites those the dump paired with their own lower file (its path,
 # or its trusted.overlay.redirect's).  The manifest marks each upper root,
 # and each entry below one with an origin, with OVL_MARK, what its origin
-# names in that tree (ovl_origin_mark, ovl_lower_rel).
+# names in that tree (ovl_origin_mark, ovl_lower_rel).  The booted slot's
+# first, then the other's.
 STEAMOS_UPPER_ROOTS = {"var/lib/overlays/etc/upper": "etc", "var/mnt/var/lib/overlays/etc/upper": "var/mnt/etc"}
+OVL_LOWER_MARKS = ("lower", "lower-null")
+OVL_UNPAIRED = "-unpaired"
 OVL_ORIGIN = "trusted.overlay.origin"
 OVL_REDIRECT = "trusted.overlay.redirect"
 OVL_OPAQUE = "trusted.overlay.opaque"
@@ -733,10 +749,12 @@ def file_handle(path):
 
 
 def fs_uuid(path):
-    """The s_uuid of PATH's filesystem: FS_IOC_GETFSUUID's, else btrfs's fsid;
-    None where neither answers."""
+    """The s_uuid of PATH's filesystem, PATH a directory (a lower root):
+    FS_IOC_GETFSUUID's, else btrfs's fsid; None where neither answers.
+    Opened without following a link, as a directory: never a FIFO or a
+    device."""
     try:
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
     try:
@@ -753,30 +771,87 @@ def fs_uuid(path):
         os.close(fd)
 
 
-def ovl_origin_mark(upper, lower):
+def decode_handle(lower_root, htype, hbytes):
+    """What the handle (HTYPE, HBYTES) names on LOWER_ROOT's filesystem
+    (open_by_handle_at(2), O_PATH: nothing is opened for reading; root
+    only): (st_dev, st_ino), "stale" when it names none (ESTALE or ENOENT,
+    the kernel's "origin unknown"), None where it can't be told."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        call = libc.open_by_handle_at
+    except (OSError, AttributeError, ImportError):
+        return None
+    if not 0 < len(hbytes) <= 128:
+        return None
+
+    class Handle(ctypes.Structure):
+        _fields_ = [("handle_bytes", ctypes.c_uint), ("handle_type", ctypes.c_int), ("f_handle", ctypes.c_ubyte * 128)]
+
+    h = Handle(len(hbytes), htype)
+    ctypes.memmove(h.f_handle, hbytes, len(hbytes))
+    try:
+        mfd = os.open(lower_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fd = call(mfd, ctypes.byref(h), os.O_PATH | os.O_CLOEXEC)
+        if fd < 0:
+            return "stale" if ctypes.get_errno() in (116, 2) else None     # ESTALE, ENOENT
+        try:
+            st = os.fstat(fd)
+            return st.st_dev, st.st_ino
+        finally:
+            os.close(fd)
+    finally:
+        os.close(mfd)
+
+
+def ovl_names_nothing(v, lower_root, uuid):
+    """Whether overlayfs would find no inode by the origin V on the lower
+    LOWER_ROOT, whose s_uuid is UUID (None: unread): not a value it reads
+    (version 0, magic 0xfb, its len, known flags, a handle), a lower handle
+    of another CPU's endianness, another filesystem's UUID (zeros are
+    uuid=off's, tried), or a handle that decodes to nothing there (as
+    holt's tried_handle and decode).  False where it can't be told."""
+    if len(v) <= 21 or v[0] != 0 or v[1] != 0xFB or v[2] != len(v) or v[3] & ~7:
+        return True
+    cpu = 1 if sys.byteorder == "big" else 0
+    if not v[3] & 2 and (v[3] & 1) != cpu:
+        return True
+    if v[5:21] != bytes(16) and uuid is not None and v[5:21] != uuid:
+        return True
+    return decode_handle(lower_root, v[4], v[21:]) == "stale"
+
+
+def ovl_origin_mark(upper, lower, lower_root):
     """What UPPER's trusted.overlay.origin names: "lower" when it is LOWER's
     handle as overlayfs encodes it (version 0, magic 0xfb, len, a lower
     handle's flags on this CPU, the handle's type, its filesystem's s_uuid,
     the handle), "lower-null" when it is that with zeros for the UUID
-    (uuid=off), "other" for anything else (LOWER None: there is no lower
-    file to name), "none" when it has none."""
+    (uuid=off), "unknown" when overlayfs would find no inode by it on the
+    lower (ovl_names_nothing), "other" for anything else (LOWER None: there
+    is no lower file to name), "none" when it has none.  LOWER_ROOT is the
+    lower /etc: the s_uuid is read there, once, never by opening LOWER (a
+    copied-up entry's lower file may be a link, whose target would be
+    opened on this host, or a FIFO, whose open waits for a writer)."""
     try:
         v = os.getxattr(upper, OVL_ORIGIN, follow_symlinks=False)
     except OSError:
         return "none"
-    if lower is None:
-        return "other" if v else "none"
-    h = file_handle(lower)
-    if not v or h is None or not 0 <= h[0] < 255:
-        return "other" if v else "none"
-    flags = 1 if sys.byteorder == "big" else 0
-    head = bytes([0, 0xFB, 21 + len(h[1]), flags, h[0]])
-    uuid = v[5:21]
-    if not (len(v) == 21 + len(h[1]) and v[:5] == head and v[21:] == h[1]):
-        return "other"
-    if uuid == bytes(16):
-        return "lower-null"
-    return "lower" if uuid == fs_uuid(lower) else "other"
+    if not v:
+        return "none"
+    uuid = fs_uuid(lower_root)
+    h = None if lower is None else file_handle(lower)
+    if h is not None and 0 <= h[0] < 255:
+        flags = 1 if sys.byteorder == "big" else 0
+        head = bytes([0, 0xFB, 21 + len(h[1]), flags, h[0]])
+        if len(v) == 21 + len(h[1]) and v[:5] == head and v[21:] == h[1]:
+            if v[5:21] == bytes(16):
+                return "lower-null"
+            if v[5:21] == uuid:
+                return "lower"
+    return "unknown" if ovl_names_nothing(v, lower_root, uuid) else "other"
 
 
 def ovl_name_ok(c):
@@ -831,20 +906,95 @@ def ovl_lower_file(root, lower_top, lrel):
     return cur
 
 
-def ovl_entry_mark(root, rel):
-    """OVL_MARK for REL, an entry below a slot's /etc upper root with a
-    trusted.overlay.origin: what it names (ovl_origin_mark) against the
-    lower file at its lower path (ovl_lower_rel) in that tree; None for an
-    entry with no origin (or an empty one), or not below an upper root."""
-    top = next((t for t in STEAMOS_UPPER_ROOTS if rel.startswith(t + "/")), None)
-    if top is None:
-        return None
-    p = os.path.join(root, rel)
+class OvlCtx:
+    """What ovl_entry_mark reads once a manifest: the dump's pairs (PAIRS,
+    ovl_layout_pairs; None: no layout given) and, by upper root, its
+    filesystem and its hard links (ovl_links)."""
+
+    def __init__(self, pairs=None):
+        self.pairs = pairs
+        self.links = {}
+
+
+def ovl_path_field(item, key):
+    """An etc_origins item's path KEY as bytes: KEY, a string (UTF-8), or
+    KEY_hex, its bytes in hex (holt's Paired::json); None otherwise."""
     try:
-        if not os.getxattr(p, OVL_ORIGIN, follow_symlinks=False):
-            return None
-    except OSError:
+        if isinstance(item.get(key), str) and f"{key}_hex" not in item:
+            return item[key].encode("utf-8")
+        if isinstance(item.get(f"{key}_hex"), str) and key not in item:
+            return bytes.fromhex(item[f"{key}_hex"])
+    except (UnicodeEncodeError, ValueError):
+        pass
+    return None
+
+
+def ovl_layout_pairs(layout):
+    """What bko-holt dump paired in LAYOUT (its JSON): {upper root, as
+    STEAMOS_UPPER_ROOTS names it: {(path, lower path, origin)}, all bytes},
+    from boot.steamos.slots[].etc_origins, the booted slot's (boot.steamos
+    .self) below var/, the other's below var/mnt/var/; a slot with none (an
+    older dump, or nothing paired) pairs nothing.  None when LAYOUT isn't
+    SteamOS's."""
+    s = ((layout or {}).get("boot") or {}).get("steamos") if isinstance(layout, dict) else None
+    if not isinstance(s, dict):
         return None
+    own, other = list(STEAMOS_UPPER_ROOTS)
+    out = {own: set(), other: set()}
+    for x in s.get("slots") or []:
+        if not isinstance(x, dict) or x.get("slot") not in ("A", "B"):
+            continue
+        top = own if x.get("slot") == s.get("self") else other
+        for it in x.get("etc_origins") or []:
+            if not isinstance(it, dict):
+                continue
+            path, lower = ovl_path_field(it, "path"), ovl_path_field(it, "lower")
+            try:
+                origin = bytes.fromhex(it.get("origin") or "")
+            except (TypeError, ValueError):
+                continue
+            if path and lower and origin:
+                out[top].add((path, lower, origin))
+    return out
+
+
+def ovl_links(root, top, ctx=None):
+    """Below the upper root TOP (relative to ROOT), on its own filesystem:
+    {(st_dev, st_ino): [rel, ...]} for each non-directory with several
+    links (CTX caches it)."""
+    if ctx is not None and top in ctx.links:
+        return ctx.links[top]
+    base = os.path.join(root, top)
+    out = {}
+    try:
+        dev = os.lstat(base).st_dev
+    except OSError:
+        dev = None
+    def same_fs(p):
+        try:
+            return os.lstat(p).st_dev == dev
+        except OSError:
+            return False
+    for d, dirs, files in os.walk(base):
+        dirs[:] = [n for n in dirs if same_fs(os.path.join(d, n))]
+        for n in files + dirs:
+            p = os.path.join(d, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1 and st.st_dev == dev:
+                out.setdefault((st.st_dev, st.st_ino), []).append(os.path.relpath(p, root))
+    if ctx is not None:
+        ctx.links[top] = out
+    return out
+
+
+def ovl_own_mark(root, top, rel):
+    """ovl_origin_mark of REL (below the upper root TOP) against the lower
+    file at its own lower path (ovl_lower_rel, ovl_lower_file), none when
+    that is another type of file; with that lower path (None: none)."""
+    p = os.path.join(root, rel)
     lrel = ovl_lower_rel(root, top, rel)
     lower = None if lrel is None else ovl_lower_file(root, STEAMOS_UPPER_ROOTS[top], lrel)
     try:
@@ -853,7 +1003,41 @@ def ovl_entry_mark(root, rel):
             lower = None
     except OSError:
         lower = None
-    return ovl_origin_mark(p, lower)
+    return ovl_origin_mark(p, lower, os.path.join(root, STEAMOS_UPPER_ROOTS[top])), lrel
+
+
+def ovl_entry_mark(root, rel, ctx=None):
+    """OVL_MARK for REL, an entry below a slot's /etc upper root with a
+    trusted.overlay.origin: what it names (ovl_origin_mark) against the
+    lower file at its lower path (ovl_lower_rel) in that tree; for a
+    non-directory with several links, "lower" or "lower-null" when any name
+    of its upper inode is that (load writes the inode once, through a name
+    the dump paired); with CTX's pairs (the dump's, OvlCtx), such a mark
+    gets OVL_UNPAIRED when the dump paired none of those names with this
+    value and lower path.  None for an entry with no origin (or an empty
+    one), on another filesystem than its upper root (holt reads none
+    there), or not below an upper root."""
+    top = next((t for t in STEAMOS_UPPER_ROOTS if rel.startswith(t + "/")), None)
+    if top is None:
+        return None
+    p = os.path.join(root, rel)
+    try:
+        v = os.getxattr(p, OVL_ORIGIN, follow_symlinks=False)
+        st = os.lstat(p)
+        if not v or st.st_dev != os.lstat(os.path.join(root, top)).st_dev:
+            return None
+    except OSError:
+        return None
+    names = [rel]
+    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+        names += sorted(n for n in ovl_links(root, top, ctx).get((st.st_dev, st.st_ino), []) if n != rel)
+    marks = [(n,) + ovl_own_mark(root, top, n) for n in names]
+    mark = next((m for _, m, _ in marks if m in OVL_LOWER_MARKS), marks[0][1])
+    if mark in OVL_LOWER_MARKS and ctx is not None and ctx.pairs is not None:
+        got = ctx.pairs.get(top) or set()
+        if not any((os.fsencode(n[len(top) + 1:]), os.fsencode(lrel), v) in got for n, _, lrel in marks if lrel is not None):
+            mark += OVL_UNPAIRED
+    return mark
 
 
 def with_mark(field, mark):
@@ -871,12 +1055,35 @@ def steamos_origin_rewritten(rel, a, b):
     tree's lower (the lower /etc, or the entry's own lower file) on both
     sides, the same kind each time (OVL_MARK "lower" with the lower's UUID,
     or "lower-null" with uuid=off's zeros): load's rewrite of the restored
-    origin."""
+    origin; or, below an upper root, is steamos_origin_kept."""
     if not any(under(rel, t) for t in STEAMOS_UPPER_ROOTS) or len(a) <= 6 or len(b) <= 6:
         return False
     x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
-    lower = {base64.b64encode(m).decode() for m in (b"lower", b"lower-null")}
-    return {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {OVL_ORIGIN} and x.get(OVL_MARK) == y.get(OVL_MARK) in lower
+    lower = {base64.b64encode(m.encode()).decode() for m in OVL_LOWER_MARKS}
+    if {k for k in set(x) | set(y) if x.get(k) != y.get(k)} == {OVL_ORIGIN} and x.get(OVL_MARK) == y.get(OVL_MARK) in lower:
+        return True
+    return steamos_origin_kept(rel, a, b)
+
+
+def steamos_origin_kept(rel, a, b):
+    """Whether REL, an entry below a slot's /etc upper root (not the root),
+    kept its trusted.overlay.origin byte for byte, and differs only in
+    OVL_MARK, from one load had no proof to rewrite by ("lower-unpaired" or
+    "lower-null-unpaired": the dump hadn't paired it, as when it was copied
+    up after the dump read the upper; or "other": it didn't name its own
+    lower file on the source) to "unknown": as restored, it names no inode
+    on the lower, the kernel's "origin unknown", which it takes as no
+    origin.  One that names another inode ("other"), or a paired "lower"
+    left as it was, still differs: a FAIL."""
+    top = next((t for t in STEAMOS_UPPER_ROOTS if rel.startswith(t + "/")), None)
+    if top is None or len(a) <= 6 or len(b) <= 6:
+        return False
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    if not x.get(OVL_ORIGIN) or {k for k in set(x) | set(y) if x.get(k) != y.get(k)} != {OVL_MARK}:
+        return False
+    enc = lambda m: base64.b64encode(m.encode()).decode()  # noqa: E731
+    was = {enc(m + OVL_UNPAIRED) for m in OVL_LOWER_MARKS} | {enc("other")}
+    return x.get(OVL_MARK) in was and y.get(OVL_MARK) == enc("unknown")
 
 
 def steamos_strict(rel):
@@ -1266,7 +1473,10 @@ def bsd_attrs(path):
     return ",".join(f"{n}={b64(v)}" for n, v in sorted(pairs)) or "-"
 
 
-def write(root, out):
+def write(root, out, layout=None):
+    """The manifest of ROOT into OUT; LAYOUT: bko-holt dump's JSON (a dict),
+    whose SteamOS pairs mark the copied-up entries the dump didn't pair
+    (ovl_entry_mark)."""
     st = os.lstat(root)
     seen = {(st.st_dev, st.st_ino): "."}
     # Each inode with several links is read once: an ostree repository's
@@ -1280,6 +1490,7 @@ def write(root, out):
         if present:
             f.write(f"{ABROOT_PRESENT}\t{present}\n")
         steamos = os.path.isfile(os.path.join(root, STEAMOS_SOURCE))
+        ovl = OvlCtx(ovl_layout_pairs(layout)) if steamos else None
         if steamos:
             for rel, b in steamos_confs(root).items():
                 f.write(f"{STEAMOS_CONF}\t{rel}\t{base64.b64encode(b).decode()}\n")
@@ -1318,9 +1529,10 @@ def write(root, out):
                     links = [str(st.st_nlink) if under else "-", "-"]
                 xa = xattrs(p)
                 if steamos and rel in STEAMOS_UPPER_ROOTS:
-                    xa = with_mark(xa, ovl_origin_mark(p, os.path.join(root, STEAMOS_UPPER_ROOTS[rel])))
+                    etc = os.path.join(root, STEAMOS_UPPER_ROOTS[rel])
+                    xa = with_mark(xa, ovl_origin_mark(p, etc, etc))
                 elif steamos and f"{OVL_ORIGIN}=" in xa:
-                    mark = ovl_entry_mark(root, rel)
+                    mark = ovl_entry_mark(root, rel, ovl)
                     if mark is not None:
                         xa = with_mark(xa, mark)
                 f.write("\t".join([rel, oct(st.st_mode), str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_mtime_ns), extra, xa] + (links or [])) + "\n")
@@ -1601,7 +1813,8 @@ def compare(old_path, new_path, reformatted=False):
         print(f"SteamOS: {strict} paths of the two rootfs compared with no exception; {n} paths of GRUB, the partsets and steamcl "
               f"held to the baseline's bytes; the slot's /etc upper matched as etc/, home's offload as where it is bound; "
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
-              f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK})")
+              f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
+              f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -1645,6 +1858,12 @@ def compare(old_path, new_path, reformatted=False):
     if not both:
         print("xattrs: this baseline has none, so they weren't compared")
     compressed = {p for p in relabeled if not kept(p, held) and compress_property(old[p], new[p])}
+    if steamos:
+        unknown = sorted(p for p in relabeled if steamos_origin_kept(p, old[p], new[p]))
+        if unknown:
+            print(f"SteamOS: {len(unknown)} copied-up entries below the /etc uppers that load had no pair for (the dump didn't pair them, "
+                  f"or they didn't name their own lower file) kept the source's {OVL_ORIGIN}, which names no inode on the restored "
+                  f"rootfs (\"origin unknown\"): {' '.join(unknown[:10])}{' ...' if len(unknown) > 10 else ''}")
     if compressed:
         print(f"btrfs: {len(compressed)} regular files with the compress flag and no {BTRFS_COMPRESSION} property came back with the flag "
               "and the property, which the kernel writes whenever the flag is set: expected")
@@ -1748,6 +1967,10 @@ def main():
         return db_compare(a[1], a[2])
     if len(a) == 2:
         write(a[0], a[1])
+        return 0
+    if len(a) == 4 and a[2] == "--layout":
+        with open(a[3]) as f:
+            write(a[0], a[1], json.load(f))
         return 0
     sys.exit(__doc__)
 

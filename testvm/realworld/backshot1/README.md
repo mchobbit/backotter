@@ -1410,15 +1410,35 @@ backup before the first update.
   recorded.  Then steamcl's NVRAM entry on the ESP, and load's log in home's
   offload.  Each slot's `/etc` upper root carries a made-up
   `bko.overlay-origin` attribute in the manifest (what its
-  `trusted.overlay.origin` names: `lower`, `lower-null`, `other`, `none`),
-  and so does each entry below an upper root that has an origin (against
-  the lower file at its own path, or its `trusted.overlay.redirect`'s:
-  `lower`, `lower-null`, `other`); load rewrites those origins, which may
-  change only between two `lower` or two `lower-null`.  A baseline
-  recorded before these marks (the upper roots': 2026-12-09; the copied-up
-  entries': from the commit that added them, the same day) lacks them, so
-  `verify` FAILs on those rows (`bko.overlay-origin: (none) -> ...`):
-  record the baseline again.
+  `trusted.overlay.origin` names: `lower`, `lower-null`, `unknown` (no
+  inode overlayfs would find on that lower: the kernel's "origin
+  unknown"), `other` (another inode, or it can't be told), `none`), and so
+  does each entry below an upper root that has an origin (against the
+  lower file at its own path, or its `trusted.overlay.redirect`'s; the
+  names of one upper inode marked alike; nothing on another filesystem
+  mounted below the upper).  The UUID is read from the lower root alone,
+  and no entry or lower file is ever opened (a copied-up link would be
+  followed on the host, a named pipe would block).  load rewrites those
+  origins, which may change only between two `lower` or two `lower-null`.
+  The baseline's manifest is given the dump's `layout.json` (bs1-backup,
+  SteamOS only): an entry marked `lower` or `lower-null` that the dump
+  didn't pair (`slots[].etc_origins`: copied up, or anew, after the dump
+  read the upper, before the backup) is marked `lower-unpaired` or
+  `lower-null-unpaired`.  load has no proof to rewrite it, so it comes back
+  byte for byte, and `verify` accepts it only when, as restored, it names
+  no inode (`lower-unpaired -> unknown`, likewise from `other`, a value
+  that didn't name its own lower file on the source); naming another inode
+  (`-> other`) is a FAIL, and so is a paired `lower` that load left as it
+  was, whatever it names now.  `bs1-manifest --compare` counts the kept
+  ones on a `SteamOS:` line.  Why not accept `lower -> unknown` for every
+  entry: a load that stopped rewriting would then pass; why not FAIL every
+  unpaired one: the race with a live copy-up would make the rehearsal
+  flaky, though such a value is harmless to the kernel and its bytes are
+  the source's.  A baseline recorded before these marks (the upper roots':
+  2026-12-09; the copied-up entries' and `unknown`, `lower-unpaired`: from
+  the commits that added them, the same day) lacks them, so `verify` FAILs
+  on those rows (`bko.overlay-origin: ... -> ...`): record the baseline
+  again.
 - **The other slot boots too** (Decision 7).  After `verify` passes,
   `backshot1 reboot-other` (the host's own `holo-reboot --reboot-other`; it
   lets the drive go first and waits for the host), then `backshot1

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -559,8 +560,8 @@ class TestManifest(unittest.TestCase):
                     return "-"
                 pairs = {M.OVL_ORIGIN: origin, **(more or {})}
                 return ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(pairs.items()))
-            marked = lambda u, lower: mark if os.path.relpath(u, self.root) == rel else "none"  # noqa: E731
-            entry = lambda root, r: mark if r == rel else None  # noqa: E731
+            marked = lambda u, lower, lower_root: mark if os.path.relpath(u, self.root) == rel else "none"  # noqa: E731
+            entry = lambda root, r, ctx=None: mark if r == rel else None  # noqa: E731
             out = self.t / name
             with mock.patch.object(M, "xattrs", xa), mock.patch.object(M, "ovl_origin_mark", marked), \
                     mock.patch.object(M, "ovl_entry_mark", entry):
@@ -629,24 +630,44 @@ class TestManifest(unittest.TestCase):
         fid = self.REWRITTEN[21:]
         uuid = self.REWRITTEN[5:21]
 
-        def mark(value, handle=(0x4D, fid), fsuuid=uuid):
+        def mark(value, handle=(0x4D, fid), fsuuid=uuid, decoded=(1, 2), lower="/l"):
             def getxattr(p, n, follow_symlinks=True):
                 self.assertEqual((n, follow_symlinks), (M.OVL_ORIGIN, False))
                 if value is None:
                     raise OSError(61, "No data available")
                 return value
+            uuids, tried = [], []
+
+            def fs_uuid(p):
+                uuids.append(p)
+                return fsuuid
+
+            def decode(root, t, b):
+                tried.append((root, t, b))
+                return decoded
             with mock.patch.object(M.os, "getxattr", getxattr), mock.patch.object(M, "file_handle", lambda p: handle), \
-                    mock.patch.object(M, "fs_uuid", lambda p: fsuuid):
-                return M.ovl_origin_mark("/u", "/l")
+                    mock.patch.object(M, "fs_uuid", fs_uuid), mock.patch.object(M, "decode_handle", decode):
+                got = M.ovl_origin_mark("/u", lower, "/etc-root")
+            # The UUID and the decode only ever on the lower root.
+            self.assertTrue(all(p == "/etc-root" for p in uuids + [r for r, _, _ in tried]), (uuids, tried))
+            return got
         self.assertEqual(mark(self.REWRITTEN), "lower")
         self.assertEqual(mark(self.ORIGIN), "other")
         self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid), "lower-null")   # uuid=off
         self.assertEqual(mark(self.REWRITTEN[:5] + bytes(16) + fid, fsuuid=None), "lower-null")
         self.assertEqual(mark(self.REWRITTEN, fsuuid=None), "other")
-        self.assertEqual(mark(self.REWRITTEN, fsuuid=bytes(range(16))), "other")
         self.assertEqual(mark(self.REWRITTEN, handle=(0x4E, fid)), "other")
         self.assertEqual(mark(self.REWRITTEN, handle=None), "other")
+        self.assertEqual(mark(self.REWRITTEN, lower=None), "other")
         self.assertEqual(mark(self.REWRITTEN[:3] + b"\x04" + self.REWRITTEN[4:]), "other")
+        # Names no inode on the lower: "unknown" (the kernel's "origin
+        # unknown"); can't be told: "other".
+        self.assertEqual(mark(self.ORIGIN, decoded="stale"), "unknown")
+        self.assertEqual(mark(self.ORIGIN, decoded=None), "other")
+        self.assertEqual(mark(self.REWRITTEN, fsuuid=bytes(range(16))), "unknown")   # another filesystem's
+        self.assertEqual(mark(b"y"), "unknown")                                       # not an ovl_fb
+        other_cpu = self.ORIGIN[:3] + bytes([1 if M.sys.byteorder == "little" else 0]) + self.ORIGIN[4:]
+        self.assertEqual(mark(other_cpu), "unknown")
         self.assertEqual(mark(None), "none")
         self.assertEqual(mark(b""), "none")
         self.assertEqual(M.with_mark("-", "none"), f"{M.OVL_MARK}=bm9uZQ==")
@@ -666,7 +687,7 @@ class TestManifest(unittest.TestCase):
             return f"{M.OVL_ORIGIN}=AA==" if os.path.relpath(p, self.root) == host else "-"
         seen = []
 
-        def entry(root, rel):
+        def entry(root, rel, ctx=None):
             seen.append(rel)
             return "lower"
         out = self.t / "m.tsv"
@@ -756,7 +777,7 @@ class TestManifest(unittest.TestCase):
             values = {(f"{u}/{rel}", M.OVL_ORIGIN): origin, **(extra or {})}
             with mock.patch.object(M.os, "getxattr", self.xattr_fake(values)), \
                     mock.patch.object(M, "file_handle", lambda p: handles.setdefault(p, (0x4D, fid))), \
-                    mock.patch.object(M, "fs_uuid", lambda p: uuid):
+                    mock.patch.object(M, "fs_uuid", lambda p: uuid), mock.patch.object(M, "decode_handle", lambda *a: (1, 2)):
                 return M.ovl_entry_mark(str(self.root), f"{u}/{rel}")
         self.assertEqual(mark("ssh/sshd_config", self.REWRITTEN), "lower")
         self.assertEqual(mark("ssh", self.REWRITTEN), "lower")
@@ -772,6 +793,171 @@ class TestManifest(unittest.TestCase):
         self.assertIsNone(mark("machine-id", None))
         self.assertIsNone(mark("machine-id", b""))
         self.assertIsNone(M.ovl_entry_mark(str(self.root), "etc/machine-id"))
+
+    def entry_tree(self):
+        """The booted slot's lower /etc and upper with copied-up entries of
+        every kind bs1-manifest must not open: links with an absolute and a
+        ../ target, a named pipe, a name that isn't UTF-8, hard links."""
+        u = self.UPPER
+        etc, up = self.root / "etc", self.root / u
+        up.mkdir(parents=True, exist_ok=True)
+        for d in (etc, up):
+            (d / "lkabs").symlink_to("/etc/passwd")
+            (d / "lkup").symlink_to("../../../../../etc/hostname")
+            os.mkfifo(d / "fifo")
+            (d / os.fsdecode(b"caf\xe9")).write_text("x")
+        (etc / "h1").write_text("x")
+        (up / "h1").write_text("y")
+        os.link(up / "h1", up / "h3")          # a link made in the upper: no lower h3
+        return etc, up
+
+    def entry_marks(self, rels, origins, ctx=None, decoded=(1, 2)):
+        """ovl_entry_mark of each of RELS (below the booted slot's upper),
+        with ORIGINS ({rel: value}) and file handles that match where the
+        lower has the same name; fs_uuid and decode_handle must be given the
+        lower root only."""
+        u, fid, uuid = self.UPPER, self.REWRITTEN[21:], self.REWRITTEN[5:21]
+        values = {(f"{u}/{r}", M.OVL_ORIGIN): v for r, v in origins.items()}
+        etc = str(self.root / "etc")
+        seen = []
+
+        def handle(p):
+            # The lower file's handle: the one the origins name.
+            return (0x4D, fid) if p.startswith(etc + "/") else (0x4D, b"upper")
+
+        def fs_uuid(p):
+            seen.append(p)
+            return uuid
+
+        def decode(root, t, b):
+            seen.append(root)
+            return decoded
+
+        def waited(*a):
+            raise TimeoutError("an open waited")
+        old = signal.signal(signal.SIGALRM, waited)
+        signal.alarm(10)
+        try:
+            with mock.patch.object(M.os, "getxattr", self.xattr_fake(values)), mock.patch.object(M, "file_handle", handle), \
+                    mock.patch.object(M, "fs_uuid", fs_uuid), mock.patch.object(M, "decode_handle", decode):
+                got = {r: M.ovl_entry_mark(str(self.root), f"{u}/{r}", ctx) for r in rels}
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertEqual(set(seen) - {etc}, set(), "only the lower root is opened")
+        return got
+
+    def test_entry_mark_never_opens_the_entry(self):
+        # Copied-up links (an absolute target and a ../ one: opened, they
+        # would name this host's files) and a named pipe (opened, it waits
+        # for a writer): marked from the lower root's UUID, never opened.
+        self.entry_tree()
+        rels = ["lkabs", "lkup", "fifo", os.fsdecode(b"caf\xe9")]
+        got = self.entry_marks(rels, {r: self.REWRITTEN for r in rels})
+        self.assertEqual(got, {r: "lower" for r in rels})
+        # Unmocked, fs_uuid refuses anything but a directory, unfollowed.
+        etc = self.root / "etc"
+        for p in ("fifo", "lkabs", "lkup"):
+            self.assertIsNone(M.fs_uuid(str(etc / p)), p)
+
+    def test_entry_mark_hard_links(self):
+        # A name made in the upper (no lower file at its path) shares the
+        # upper inode of one that has its lower file: both "lower".
+        self.entry_tree()
+        got = self.entry_marks(["h1", "h3"], {"h1": self.REWRITTEN, "h3": self.REWRITTEN})
+        self.assertEqual(got, {"h1": "lower", "h3": "lower"})
+
+    def test_entry_mark_unpaired(self):
+        # With the dump's pairs: an entry it didn't pair (copied up after it
+        # read the upper) is "lower-unpaired"; one it paired, by any name of
+        # its inode, with this value and lower path, "lower".
+        self.entry_tree()
+        u, name = self.UPPER, os.fsdecode(b"caf\xe9")
+        rels = ["lkabs", "fifo", name, "h1", "h3"]
+        origins = {r: self.REWRITTEN for r in rels}
+        null = self.REWRITTEN[:5] + bytes(16) + self.REWRITTEN[21:]
+        origins["fifo"] = null
+        layout = {"boot": {"steamos": {"self": "B", "slots": [
+            {"slot": "A", "etc_origins": [{"path": "lkabs", "lower": "lkabs", "origin": self.REWRITTEN.hex()}]},
+            {"slot": "B", "etc_origins": [
+                {"path_hex": "636166e9", "lower_hex": "636166e9", "origin": self.REWRITTEN.hex()},
+                {"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()},
+                {"path": "lkabs", "lower": "elsewhere", "origin": self.REWRITTEN.hex()},
+                {"path": "fifo", "lower": "fifo", "origin": self.ORIGIN.hex()},
+            ]},
+        ]}}}
+        pairs = M.ovl_layout_pairs(layout)
+        self.assertEqual(set(pairs), set(M.STEAMOS_UPPER_ROOTS))
+        self.assertIn((b"lkabs", b"lkabs", self.REWRITTEN), pairs["var/mnt/" + u])
+        got = self.entry_marks(rels, origins, M.OvlCtx(pairs))
+        self.assertEqual(got, {"lkabs": "lower-unpaired",          # another lower path paired
+                               "fifo": "lower-null-unpaired",      # another value paired
+                               name: "lower", "h1": "lower", "h3": "lower"})
+        # Without a layout's pairs: as before.
+        self.assertEqual(self.entry_marks(["lkabs"], origins, M.OvlCtx(None)), {"lkabs": "lower"})
+        # A slot with none (an older dump): nothing paired.
+        older = M.ovl_layout_pairs({"boot": {"steamos": {"self": "B", "slots": [{"slot": "B"}]}}})
+        self.assertEqual(self.entry_marks(["h1"], origins, M.OvlCtx(older)), {"h1": "lower-unpaired"})
+        # Not SteamOS's layout, or items that aren't pairs.
+        self.assertIsNone(M.ovl_layout_pairs({"boot": {}}))
+        self.assertIsNone(M.ovl_layout_pairs(None))
+        bad = {"boot": {"steamos": {"self": "A", "slots": [{"slot": "A", "etc_origins": [
+            {"path": "a", "path_hex": "61", "lower": "a", "origin": "00"}, {"lower": "a", "origin": "00"},
+            {"path": "a", "lower": "a", "origin": "zz"}, {"path_hex": "6", "lower": "a", "origin": "00"}, "x"]}]}}}
+        self.assertEqual(M.ovl_layout_pairs(bad), {t: set() for t in M.STEAMOS_UPPER_ROOTS})
+
+    def test_entry_mark_one_filesystem(self):
+        # An entry on another filesystem than its upper root (a mount point
+        # below it): holt reads none there, so no mark.
+        self.entry_tree()
+        real = os.lstat
+        h1 = str(self.root / self.UPPER / "h1")
+
+        def lstat(p, *a, **k):
+            st = real(p, *a, **k)
+            if str(p) == h1:
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1) + tuple(st)[3:])
+            return st
+        with mock.patch.object(M.os, "lstat", lstat):
+            got = self.entry_marks(["h1", "lkabs"], {"h1": self.REWRITTEN, "lkabs": self.REWRITTEN})
+        self.assertEqual(got, {"h1": None, "lkabs": "lower"})
+
+    def test_entry_origin_kept_unpaired(self):
+        # Copied up after the dump read the upper: load had no pair, the
+        # bytes come back as they were and name no inode as restored.
+        e = self.ENTRY
+        for before in ("lower-unpaired", "lower-null-unpaired", "other"):
+            rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=(before, "unknown"), rel=e)
+            self.assertEqual(rc, 0, f"{before}: {out}")
+            self.assertIn("SteamOS: 1 copied-up entries below the /etc uppers that load had no pair for", out)
+        # As restored they name another inode: FAIL.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower-unpaired", "other"), rel=e)
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(self.unexpected(out)[0].startswith(f"xattrs: {e} ({M.OVL_MARK}: b'lower-unpaired' -> b'other')"), out)
+        # Paired, yet left as it was (load should have rewritten it): FAIL,
+        # whatever it names.
+        for after in ("unknown", "other"):
+            rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower", after), rel=e)
+            self.assertEqual(rc, 1, f"{after}: {out}")
+        # Unpaired yet rewritten, or its bytes changed: FAIL.
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, marks=("lower-unpaired", "unknown"), rel=e)
+        self.assertEqual(rc, 1, out)
+        rc, out = self.origins(self.ORIGIN, self.REWRITTEN, marks=("lower-unpaired", "lower"), rel=e)
+        self.assertEqual(rc, 1, out)
+        # Not for the upper roots themselves (load always has the root's).
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("other", "unknown"))
+        self.assertEqual(rc, 1, out)
+
+    def test_layout_argument(self):
+        seen = []
+        lay = self.t / "layout.json"
+        lay.write_text(json.dumps({"boot": {"steamos": {"self": "A"}}}))
+        with mock.patch.object(M, "write", lambda *a: seen.append(a)), \
+                mock.patch.object(M.sys, "argv", ["bs1-manifest", "R", "O", "--layout", str(lay)]):
+            self.assertEqual(M.main(), 0)
+        with mock.patch.object(M, "write", lambda *a: seen.append(a)), mock.patch.object(M.sys, "argv", ["bs1-manifest", "R", "O"]):
+            self.assertEqual(M.main(), 0)
+        self.assertEqual(seen, [("R", "O", {"boot": {"steamos": {"self": "A"}}}), ("R", "O")])
 
     def test_not_steamos(self):
         (self.root / M.STEAMOS_SOURCE).unlink()
@@ -996,6 +1182,10 @@ class TestWiring(unittest.TestCase):
         for m in re.finditer(r"\n *steamos_automounts\n", t):
             self.assertIn("check_coverage", t[m.end():m.end() + 2500], t[m.start():m.end() + 80])
         self.assertEqual(len(re.findall(r"\n *steamos_automounts\n", t)), 3)
+        # The baseline's manifest gets the dump's layout on SteamOS (which
+        # copied-up /etc upper entries load rewrites), after the dump.
+        self.assertIn('is_steamos && manifest_opts=(--layout "$RUN/layout.json")', t)
+        self.assertLess(t.index('>"$RUN/layout.json"'), t.index('manifest.tsv" ${manifest_opts[@]+"${manifest_opts[@]}"}'))
 
     def probe_alt(self, mounts, d):
         """PROBE_ALT in sh, with findmnt faked from MOUNTS: (target, source, fsroot)."""

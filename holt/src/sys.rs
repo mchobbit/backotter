@@ -534,8 +534,10 @@ impl Sys {
     /// mounted at BASE, as that filesystem alone has it
     /// (`crate::ovlorigin::pair_lower`; UUID: its partition's), with the
     /// number left unpaired.  None where the handles can't be read, as
-    /// `tree_handle`; a test pairs with `with_handle`'s (by the lower
-    /// file's path), when it gave some.
+    /// `tree_handle` (unprivileged, or under a --sysroot whose BASE isn't
+    /// mounted there: silently), or where the lower couldn't be opened (a
+    /// warning, as the walk's errors are); a test pairs with
+    /// `with_handle`'s (by the lower file's path), when it gave some.
     pub fn overlay_pair(
         &self,
         entries: &[crate::ovlorigin::Entry],
@@ -548,7 +550,7 @@ impl Sys {
             if !self.privileged {
                 return None;
             }
-            crate::ovlorigin::pair_lower(entries, Path::new(base), rel, uuid).ok()?
+            self.pair_or_warn(entries, Path::new(base), rel, uuid, &dir)?
         } else if !self.handles.is_empty() {
             let look = |lp: &Path| -> std::io::Result<crate::ovlorigin::Found> {
                 let abs = format!("{dir}/{}", lp.display());
@@ -568,7 +570,7 @@ impl Sys {
             if !self.privileged || !mounted_at(&joined) {
                 return None;
             }
-            crate::ovlorigin::pair_lower(entries, &joined, rel, uuid).ok()?
+            self.pair_or_warn(entries, &joined, rel, uuid, &dir)?
         };
         if let Some(first) = errs.first() {
             self.warn(format!(
@@ -577,6 +579,29 @@ impl Sys {
             ));
         }
         Some((p, n))
+    }
+
+    /// `crate::ovlorigin::pair_lower`'s answer; None, with a warning naming
+    /// DIR (the lower as the dump has it), when it fails: the dump then has
+    /// no `etc_origins` for the slot, and load only checks its entries.
+    fn pair_or_warn(
+        &self,
+        entries: &[crate::ovlorigin::Entry],
+        base: &Path,
+        rel: &str,
+        uuid: Option<[u8; 16]>,
+        dir: &str,
+    ) -> Option<(Vec<crate::ovlorigin::Paired>, usize, Vec<String>)> {
+        match crate::ovlorigin::pair_lower(entries, base, rel, uuid) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.warn(format!(
+                    "{dir} couldn't be opened beneath what is mounted over it to pair the /etc upper's {} copied-up entries with an origin ({e}): none is recorded (etc_origins), so load leaves them all as they are",
+                    entries.len()
+                ));
+                None
+            }
+        }
     }
 
     /// Whether the users' desktop layouts are read (--keyboard-desktop).
@@ -1128,7 +1153,9 @@ fn is_opaque(p: &Path) -> bool {
                     buf.len(),
                 )
             };
-            if n >= 1 && buf[0] == b'y' {
+            // Exactly "y", as the kernel reads it (a one-byte buffer:
+            // a longer value is ERANGE, not opaque).
+            if n == 1 && buf[0] == b'y' {
                 return true;
             }
         }
@@ -1556,6 +1583,67 @@ mod tests {
         }
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         assert_eq!(sys.tree_handle("/", "etc"), None);
+    }
+
+    /// dump's pairing on the running system: a lower that can't be opened
+    /// is a warning (no `etc_origins` for the slot), not silence.
+    #[test]
+    fn overlay_pair_warns_when_the_lower_cant_be_opened() {
+        let sys = Sys::new("/", Box::new(FakeRunner::default()), true);
+        let e = crate::ovlorigin::Entry {
+            rel: "machine-id".into(),
+            origin: vec![
+                0, 0xfb, 22, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
+            ],
+            metacopy: false,
+            kind: crate::ovlorigin::Kind::File,
+            lower: Some("machine-id".into()),
+            id: (1, 1),
+        };
+        assert_eq!(
+            sys.overlay_pair(&[e], "/nonexistent-bko/rootfs", "etc", None),
+            None
+        );
+        let w = sys.warnings();
+        assert!(
+            w.iter().any(
+                |w| w.starts_with("/nonexistent-bko/rootfs/etc couldn't be opened")
+                    && w.contains("1 copied-up entries")
+            ),
+            "{w:?}"
+        );
+        // Unprivileged: nothing to say (trusted.* can't be read anyway).
+        let un = Sys::new("/", Box::new(FakeRunner::default()), false);
+        assert_eq!(
+            un.overlay_pair(&[], "/nonexistent-bko/rootfs", "etc", None),
+            None
+        );
+        assert!(un.warnings().is_empty());
+    }
+
+    /// Opaque only for exactly "y", as the kernel reads it (one byte).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn opaque_is_exactly_y() {
+        let t = Tree::new("opaque");
+        let d = t.root().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let set = |v: &str| {
+            Command::new("setfattr")
+                .args(["-n", "user.overlay.opaque", "-v", v])
+                .arg(&d)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !set("y") {
+            eprintln!("skipped: no setfattr, or no user.* xattrs here");
+            return;
+        }
+        assert!(is_opaque(&d));
+        assert!(set("yx"));
+        assert!(!is_opaque(&d));
+        assert!(set("x"));
+        assert!(!is_opaque(&d));
     }
 
     #[test]

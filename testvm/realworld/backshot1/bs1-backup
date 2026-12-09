@@ -613,7 +613,11 @@ swap_names >"$B/swap-names.txt"
 lvmid_record >"$B/lvmid.txt" 2>&1
 grep -q '^EMBED ' "$B/lvmid.txt" && say "GRUB embeds an lvmid: $(awk '$1 == "EMBED" { print $2 " " $3 }' "$B/lvmid.txt" | tr '\n' ' ')"
 failed_units >"$B/failed-units.txt"
-must python3 "$HERE/bs1-manifest" "$TREE" "$B/manifest.tsv"
+# SteamOS: with the dump's layout, which says which copied-up /etc upper
+# entries load will rewrite (bs1-manifest's OVL_UNPAIRED).
+manifest_opts=()
+is_steamos && manifest_opts=(--layout "$RUN/layout.json")
+must python3 "$HERE/bs1-manifest" "$TREE" "$B/manifest.tsv" ${manifest_opts[@]+"${manifest_opts[@]}"}
 if is_ostree; then
     python3 "$HERE/bs1-ostree" record "$TREE" >"$B/deployments.txt" || die "can't record the deployments"
     python3 "$HERE/bs1-ostree" links "$TREE" >"$B/links.txt" || die "can't count the hard links"

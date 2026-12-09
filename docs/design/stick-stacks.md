@@ -4,7 +4,10 @@ Status: approved 2026-12-08 with every recommendation (D1-D8; Q1: ahead of
 the rest of the Clonezilla plan, CL8's opener first as S2); D2 changed the
 same day by the user: a degraded array or pool is backed up, not refused.  Q2, the
 installs for the hardware runs, is settled at S7.  S1 done 2026-12-08
-(every guest held; see "S1 results"); nothing else is built.
+(every guest held; see "S1 results"); S2 and S3 built and run (their
+results below).  D9-D11 decided by the user 2026-12-08: the filesystems
+the installed system never mounts but boots from are backed up, fstab's
+ESP first in the dump, `source open`'s vfat options.
 
 `bko-stick-backup` and `bko-stick-restore` (stick-backup.md,
 stick-restore-boot.md) handle plain partitions only: ext2/3/4, XFS, vfat and
@@ -99,7 +102,10 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
 - **Coverage:** as v1: every filesystem on the internal disks, through the
   stack, must be mounted by the installed system's fstab or ZFS
   properties, else the run stops naming it.  The exceptions are D8's
-  subvolumes, `canmount=off` datasets, and swap.
+  subvolumes, `canmount=off` datasets, and swap.  D9 (the user,
+  2026-12-08): the filesystems the installed system never mounts but
+  needs to boot (ESP copies, ESPs outside fstab, ABRoot's `init`) are
+  mounted read-only by the opener itself and backed up.
 - **Close:** in reverse order, on every exit path (the scripts' EXIT
   trap): unmount, export pools, deactivate VGs, stop arrays, close LUKS.
   Nothing stays active, so the restore's own arrays and pools never meet
@@ -186,6 +192,33 @@ backup password's prompt.
   one), with your yes before each wipe (*recommended*).
 - **D8. btrfs subvolumes nothing mounts.** Not backed up, named in
   run.log, as BackShot1 (*recommended*).  Or stop the run.
+
+Decided by the user, 2026-12-08 (S3's "For the user" and S4's coverage
+exceptions):
+
+- **D9. Filesystems the installed system never mounts.** The mirrored
+  ESP copies (ubuntu26-raid's three, grub-multi-install's), ABRoot's
+  `init` LV, and the ESPs outside fstab (systemd's gpt-auto,
+  clr-boot-manager's, proxmox-boot-tool's) are BACKED UP: `source open`
+  mounts each read-only in the tree, the dump describes it, the backup
+  holds its files and load recreates and fills it, so the restored
+  machine boots from any disk.  Inactive boot environments (ZFS `noauto`
+  ones, ABRoot's other root) and D8's subvolumes keep their treatment
+  (listed, not backed up); swap stays skipped.  Any other filesystem
+  nothing mounts still stops the run (`uncovered`), or is listed with
+  `--allow-uncovered`.
+- **D10. The order of `boot.esps`.** The dump lists first the ESP fstab
+  mounts at /boot/efi (else /efi, else /boot when that is the ESP), then
+  the rest in a stable order (mounted ones by mount point, then the ones
+  nothing mounts by device), not in mount order.  This changes running
+  dumps on machines with several ESPs (debian13-stack's /boot/efi2 came
+  first); an fsmeta/judge comparison of restores from the old and the new
+  dump is required before it ships (written with S6, run later).
+- **D11. vfat in `source open`.** fstab's options that shape the tree,
+  and the installed kernel's FAT defaults (utf8, iocharset) for a line
+  that doesn't say (S3's fix C), approved, subject to an fsmeta/judge
+  comparison of a stick backup against a running backup of the same
+  guest (written with S6, run later).
 
 ## S1 results (2026-12-08)
 
@@ -353,10 +386,10 @@ on the hosts; full commands in each script's header):
   SOURCE last or use `-P`.
 - `release_mnt` before every close, the btrfs top-level and
   /run/keystore mounts included.
-- Coverage exceptions to decide: ubuntu26-raid's three unmounted ESP
-  copies (grub-multi-install; stock Ubuntu RAID is refused otherwise),
-  ABRoot's future root and `init`, ZFS noauto boot environments
-  (void-zbm-enc's `void-6.18`, to be named in run.log like D8).
+- Coverage exceptions, decided 2026-12-08 (D9): ubuntu26-raid's three
+  unmounted ESP copies and ABRoot's `init` are mounted and backed up;
+  ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
+  `void-6.18`) are named in run.log like D8.
 - D2 gap: a plain partition fstab needs, on the missing disk
   (debian13-stack drop 0: /boot/efi, not nofail).  stack.sh warns and
   skips it when an array is degraded; decide.
@@ -603,10 +636,13 @@ disks; name, package and via_shim still compared) and `zfs_alloc`.
   order (systemd mounted /boot/efi2 first), and load runs grub-install on
   `esps[0]`.  Ordering by fstab or by BootOrder's ESP changes the running
   dump, so it waits for your approval.  It is S3's only open difference.
+  Approved 2026-12-08 as D10 (fstab's ESP first), with an fsmeta/judge
+  comparison of restores old vs new before it ships.
 - C changes what a stick backup reads (vfat modes and names, as the
   running system has them).  No production path uses `source open` yet;
   before S4 wires it into `bko-stick-backup`, it needs your approval and
-  an fsmeta/judge comparison.
+  an fsmeta/judge comparison.  Approved 2026-12-08 as D11, the comparison
+  (stick backup vs running backup) still to run.
 - Fields load reads that an offline dump cannot have: `os.kernel_release`
   (reformat's oldest kernel), `boot.cmdline` (resume_offset, LILO's root),
   `storage.swaps` (a swap file not in fstab is lost offline), devno
@@ -626,7 +662,8 @@ disks; name, package and via_shim still compared) and `zfs_alloc`.
   names that loader offline.
 - TrueNAS data pools (altroot /mnt on the running system) would still
   differ after the strip (unchecked).
-- S2's coverage exceptions (ubuntu26-raid's ESP copies, vanilla3's init).
+- S2's coverage exceptions (ubuntu26-raid's ESP copies, vanilla3's init):
+  decided as D9, to be built in the Holt phase.
 
 ## Steps
 
@@ -634,7 +671,7 @@ disks; name, package and via_shim still compared) and `zfs_alloc`.
 |---|---|---|---|
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
 | S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
-| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order waits for the user | 1 d |
+| S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order: D10 (fstab's ESP first), approved 2026-12-08 | 1 d |
 | S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below | 1 d |
 | S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below | 1 d |
 | S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts | 1.5 d |

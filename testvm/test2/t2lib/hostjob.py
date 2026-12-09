@@ -92,8 +92,8 @@ class HostIO:
         """True while PID runs on HOST with NEEDLE in its command line, False when the host
         says it doesn't, None when the host didn't answer (an ssh that failed is no answer)."""
         pid = int(pid)
-        test = (f"test -r /proc/{pid}/cmdline && tr '\\0' ' ' < /proc/{pid}/cmdline | grep -qF -- {shlex.quote(needle)}"
-                if needle else f"test -d /proc/{pid}")
+        from .hostrun import alive_test
+        test = alive_test(pid, needle or None)
         rc, text, _ = self.sh(host, f"if {test}; then echo alive; else echo gone; fi", timeout=30)
         ans = (text or "").strip()
         return True if rc == 0 and ans == "alive" else False if rc == 0 and ans == "gone" else None

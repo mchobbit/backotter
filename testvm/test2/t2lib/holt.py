@@ -452,8 +452,7 @@ class Remote:
             return False
         if host == self.h.LOCAL:
             return self.h.alive(host, pid, needle)
-        rc, out, _ = self.sh(host, f"if test -r /proc/{pid}/cmdline && tr '\\0' ' ' < /proc/{pid}/cmdline"
-                                   f" | grep -qF -- {shlex.quote(needle)}; then echo alive; else echo gone; fi",
+        rc, out, _ = self.sh(host, f"if {self.h.alive_test(pid, needle)}; then echo alive; else echo gone; fi",
                              timeout=30)
         last = (out or "").strip().splitlines()[-1:] if rc == 0 else []
         return {"alive": True, "gone": False}.get(last[0] if last else None)

@@ -697,7 +697,7 @@ GN4's re-dumps of `gnomeos51` and `gnomeos51-tpm` (on Cinqcent, through
   `--fit-largest 20` grows vda6 alone (84854744 -> 95340504 sectors).
   `--new-uuids` is refused (2 problems).
 
-**Left for GN7:** the raw staging step in ht1.sh (the images under
+**Left for GN7** (built and run, "What GN7 found"): the raw staging step in ht1.sh (the images under
 `/.bko-holt/rawpart/` before the backup); restored boots on the same TPM
 and on the source's `uefi-vars.fd`, and the fresh setup-mode store (cells
 c, d); the re-seal step; judge.py's rules (the raw partitions, the ESP at
@@ -728,7 +728,10 @@ installer copies it there, GBM51 main.rs:241-251, 279).
    GBM51:files/gnomeos/systemd-presets/80-pcrlock.preset:9,28-29). PCRs 1
    and 3 (firmware config) are not locked by default. **UNCONFIRMED**:
    GN1 reads `systemd-pcrlock predict` and `pcrlock.json` for the real PCR
-   set; GN7's same-TPM cell settles the outcome.
+   set; GN7's same-TPM cell settles the outcome. **Settled by GN7**
+   (cell c, "What GN7 found"): unattended on a copy of the source's TPM
+   and variables; the policy is a signed PCR 11 policy plus pcrlock over
+   PCR 3 alone, so PCR 5 (and 15) are not in it (OVMF's event log).
 2. **Same machine after an update re-sealed:** the NV policy then names
    the newer PCRs, and the restored older UKI may not match. This is
    Ubuntu Core's cell f question (docs/design/ubuntu-core.md:415). For
@@ -1281,6 +1284,69 @@ judge.py **requires** byte-identical raw partitions (B's GPT entry only,
 R6), UKIs and `loader/` files, and **allows** load's log and the boot
 counter's rename.
 
+**What GN7 found** (2026-12-09, `og1/20261208`, Bigfoot as controller;
+ht1.sh 472ebb56 with the fixes b67a4782; bko-holt a1785801 built from
+472ebb56's holt/; rustic-bko rel16).
+- **Runs.** `gnomeos51`: `gn7a` Cinqcent (whole run FAIL on the swap
+  size below, then `verify` again after b67a4782: PASS) and `gn7b` Chopin
+  (whole run, PASS). `gnomeos51-tpm`: `gn7d` Cinqcent (whole run, PASS) and
+  `gn7c` Chopin (whole run FAIL on the two harness bugs below; its `verify`
+  rerun still FAILed cell c's token comparison only, against the source
+  record the first run had misread) and `gn7e` Chopin (whole run after
+  b67a4782, PASS). RAM-disk peak 12.4-12.6 GiB, memory 7.5-7.8 GiB anon
+  (`ram-sizes.tsv` now 15 and 9, `--reserve 20 10` used); a whole run
+  takes about 10-12 minutes.
+- **Cells a and b** (both guests): the restored default boot is 51.1-66 on
+  B's partitions with the source's usrhash=, entry, UKIs and command line,
+  and 51.1 by `bootctl set-oneshot` on A's, each as the source's own boot
+  of it; all four slot partitions byte for byte (SHA-256 and size, read by
+  the restored disk's dump); fsmeta 0 differences (10 from the boot stage),
+  the ESP held whole at `boot/`; `bko-holt gnomeos-check` passes in load
+  and again in the restored guest.
+- **Cell c (same TPM): yes, a restored TPM root unlocks unattended.** On a
+  copy of the source's swtpm state and `uefi-vars.fd`, the restored disk
+  (kept LUKS2 header) booted with no recovery-key prompt on its console,
+  journal "Automatically discovered security TPM2 token unlocks volume.",
+  tokens `systemd-recovery` and `systemd-tpm2` as the source's (gn7c,
+  gn7d).
+- **PCR 5 is not in the policy.** The `systemd-tpm2` token has
+  `tpm2-pcrs: []`, `tpm2_pcrlock: true` and a signed policy over PCR 11
+  (`tpm2_pubkey_pcrs: [11]`); `pcrlock.json`'s `pcrValues` hold PCR 3
+  alone (`predict` lists 3 and 13). So the GPT (and a grown root,
+  `--fit-largest`) can't break the seal here, as GN1 read. GNOME's
+  `make-policy --pcr=0+1+2+3+4+5+7+11+14+15` on cell d's new machine
+  again dropped 0, 1, 2, 4, 5, 7, 11 and 14 ("event log contains
+  unrecognized measurements" / "not matching any component") and kept PCR
+  3. That is OVMF's event log; a real machine's is still UNCONFIRMED (GN11).
+- **Cell d (new machine):** on an empty TPM and a fresh setup-mode store,
+  Secure Boot on, systemd-boot enrolled the ESP's `loader/keys/auto` by
+  itself (SecureBoot 1, SetupMode 0 after), the recovery key was asked for
+  once and typed by `console-boot.py`, GNOME's three commands re-sealed
+  (`remove-policy` exits 1 on a new TPM, "Failed to remove NV index,
+  assuming data out of date", and removes the old `pcrlock.json` and the
+  ESP's credential: a note, not a failure), and the next boot unlocked
+  unattended. The Secure Boot-off fallback (`HT_GNOMEOS_D_NOSB=1`) wasn't
+  needed.
+- **What the first runs found** (harness, fixed in b67a4782): the swap
+  file `/swap/default-swap`, remade at every boot from that boot's RAM,
+  came back a few pages off in the restored boot's live dump (33255337984
+  -> 33255370752 bytes, same 8 GiB guest), though restored byte for byte
+  (fsmeta, before any boot); judge.py now excuses only that file's
+  `size_bytes` on a GNOME OS dump. `cryptsetup luksDump
+  --dump-json-metadata` ends without a newline, which hid the token record.
+  No bko-holt bug; restore output unchanged.
+- **The choices:** ht1.sh mounts a GNOME OS disk with
+  `VM_MOUNT_GNOMEOS_USR=no` (the tree the dump backs up; /usr is the raw
+  slots) and the ESP with load's FAT time option from the dump
+  (`VM_MOUNT_GNOMEOS_ESP_OPTS`, here `tz=UTC`), stages the raw images with
+  `bko-holt rawpart-stage --dev-dir` (links by PARTUUID to the run's own nbd
+  partitions, never the host's by-partuuid) bound read-only at
+  `.bko-holt/rawpart`, and makes that mount point in the source's overlay
+  before the dump, as live staging does. Cell c is the main restored boot
+  of `-tpm`; cell d one more `--snapshot` boot after verify's.
+  `console-boot.py` now also answers "Please enter recovery key for disk"
+  (it and vm-mount are digest inputs: holt and some guest cells re-key).
+
 **Test2:** a golden plan in `holt/tests/corpus/gnomeos51/` (`src.json`,
 `plan.json`, `plan.txt`, as `holt/tests/corpus/uc24/` has; the `index.tsv`
 row, the corpus README), `classes.json` (holt
@@ -1500,7 +1566,7 @@ Order (S = serial, P = runs in parallel with the line above):
 | F4 (S) | **Done 2026-12-09** ("What GN4 built"). GN4 load | F2, F3 | 1.25 d |
 | F5 (P) | **Done 2026-12-09** ("What GN5 built"; KDE's K4 had built most shared pieces). GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
-| F7 (S) | GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
+| F7 (S) | **Done 2026-12-09** ("What GN7 found"). GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
 | F8 (P) | **Corpus done 2026-12-09** ("What GN8 built"). GN8 golden plan, corpus, Test2 registration; the HoltTest2 registration and the PASS dumps wait for F7 | F4 | 0.4 d |
 | F9 (S) | GN10 BackShot1 plumbing, including the shared `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename rule. QEMU rehearsal on both guests | F7 | 2 d |
 | F10 (P) | GN9 docs and memory | F7 | 0.2 d |
@@ -1518,7 +1584,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | GN4 | **Done 2026-12-09** ("What GN4 built"; the ESP at `/boot`, where the backup has it). load (High): the `sysupdate_mounts` set (root by type and label, ESP at `/efi`, no `/usr`); the early-return `sysupdate_boot` arm (no fstab check, no chroot, the log, `efi_entries`) and its check script (usrhash against PARTUUIDs, every profile and addon); a `restored_marker` entry and `status`; the GNOME OS `KeptHeaderKeyNeeded` hint (recovery key as text); the TPM note and 51's re-seal commands in the plan; the v1 plan problems; `--fit-largest` on root only with GN1's PCR 5 finding; tests | 1.25 d |
 | GN5 | **Done 2026-12-09** ("What GN5 built"). Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
-| GN7 | HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
+| GN7 | **Done 2026-12-09** ("What GN7 found": both guests PASS on Chopin and Cinqcent; same-TPM unattended; PCR 5 not in the policy). HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
 | GN8 | **Corpus done 2026-12-09** ("What GN8 built"; from live dumps, not yet HoltTest2 sources). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
 | GN9 | Docs: holt/README.md's list, layload.md (raw partitions, the sysupdate boot stage), HoltTest1's row, SticTest1's README, memory | 0.2 d |
 | GN10 | BackShot1 fixes: the adopt guard (avahi skipped), the drive's key (the recovery key as `keys/disk-passphrase`, R12), "own via TPM token", the TPM evidence, `is_sysupdate` and its gates, `bs1-sysupdate`, `UPDATERS` (fwupd too), the raw staging step and `unhinted_check`'s exception in bs1-backup, the manifest rules, `package_list`; `bs1-qemu.py` swtpm and vars pass-through (from vm-run's `--guest-tpm`), the new own case; rehearsal on both guests, both PASS | 1.5 d |
@@ -1549,6 +1615,7 @@ cell is attended, for one recovery-key boot.
 - **pcrlock moves.** If the restored same-TPM boot doesn't unseal (cell c),
   the promise drops to "the recovery key once, then re-seal" everywhere.
   That is Aeon's promise, and the code is the same; only the docs change.
+  (GN7: it did unseal, in a VM; a real machine is GN11's.)
 - **The empty-disk installer.** `--empty=require` (GBM51 main.rs:408-412, 459) means
   GNOME's installer never repairs or reuses a layout, so a bad restore
   can't be "fixed" by reinstalling over it without wiping. Load's plan

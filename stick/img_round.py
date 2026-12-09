@@ -49,8 +49,11 @@ platform's action, deals the build units and writes RUN/plan.json.
    round), then 1-4, then each host's img-lanes.sh --run RUN over its lanes (lanes_of), with
    BKO_PLAN_BKO_BIN, BKO_PLAN_HOLT_BIN and BKO_PLAN_BUILDER_P, then the fan-out (§10: DEST_PY
    checks a DEST's holt-bin and bko-bin first, img-xcopy.sh from the builder, VERIFY_PY hashes
-   every holder's images again).  The remote environment is kept in plan.json, and fanout
-   uses it.
+   every holder's images again).  img-xcopy.sh brings DEST's holt-bin/P, and its rescue-bin/P
+   when the image has a bko-rescue (RT9), in line with the image; a DEST whose rescue-bin/P is
+   neither the plan's set nor the image's is still copied to, without its bko-rescue
+   (rescue_held: BKO_XCOPY_NO_RESCUE), so the copy can't roll it back.  The remote
+   environment is kept in plan.json, and fanout uses it.
 
 RUN is a name (a directory of BKO_ROUND_DIR, default ~/backotter-work/img-rounds) or a path.
 Exit 0 with a plan; 1 when a platform the plan builds has no host, or the reference gave no
@@ -1036,13 +1039,14 @@ for p in sys.argv[1:]:
 print("status " + json.dumps(out, sort_keys=True))
 '''
 
-# A fan-out destination's sets before the copy (§10): holt-bin's SHA256SUMS and each platform's
-# bko-holt, and bko-bin's binaries, by SHA-256.
+# A fan-out destination's sets before the copy (§10): holt-bin's and rescue-bin's SHA256SUMS and
+# each platform's bko-holt and bko-rescue, and bko-bin's binaries, by SHA-256.
 DEST_PY = r'''
 import hashlib, json, os, sys
 work = os.environ.get("BKO_WORK") or "/home/m/backotter-work"
 B = os.environ.get("BKO_BIN") or os.path.join(work, "bko-bin")
 H = os.environ.get("BKO_HOLT_BIN") or os.path.join(work, "holt-bin")
+RB = os.environ.get("BKO_RESCUE_BIN") or os.path.join(work, "rescue-bin")
 def sha(p):
     try:
         h = hashlib.sha256()
@@ -1062,7 +1066,8 @@ def free(d):
         return st.f_bavail * st.f_frsize
     except OSError:
         return None
-out = {"holt_sums": sha(os.path.join(H, "SHA256SUMS")), "free": free(I), "platforms": {}}
+out = {"holt_sums": sha(os.path.join(H, "SHA256SUMS")), "rescue_sums": sha(os.path.join(RB, "SHA256SUMS")),
+       "free": free(I), "platforms": {}}
 for p in sys.argv[1:]:
     bd = os.path.join(B, p)
     try:
@@ -1070,6 +1075,7 @@ for p in sys.argv[1:]:
     except OSError:
         names = []
     out["platforms"][p] = {"bko-holt": sha(os.path.join(H, p, "bko-holt")),
+                           "bko-rescue": sha(os.path.join(RB, p, "bko-rescue")),
                            "bins": {n: sha(os.path.join(bd, n)) for n in names}}
 print("dest " + json.dumps(out, sort_keys=True))
 '''
@@ -1270,11 +1276,27 @@ def dest_why(dest_facts, p, row, plan_holt):
     if not (dest_facts.get("holt_sums") == plan_holt or (holt and d.get("bko-holt") == holt)):
         return (f"its holt-bin is neither the plan's set ({_short(dest_facts.get('holt_sums'))} vs {_short(plan_holt)}) "
                 f"nor the image's bko-holt ({_short(d.get('bko-holt'))} vs {_short(holt)}): a copy could roll it back")
-    # (bko-rescue is neither: optional until RT13, a pin that can't have it isn't stale, tool_img.py.)
+    # (bko-rescue is neither: optional until RT13, a pin that can't have it isn't stale, tool_img.py;
+    # img-xcopy.sh carries it, unless rescue_held says DEST's would be rolled back.)
     bad = [n for n, s in want.items() if n not in ("bko-holt", "bko-rescue") and (d.get("bins") or {}).get(n) != s]
     if bad:
         return f"its bko-bin/{p} is not the image's ({', '.join(bad)}): its pin would write bins-stale"
     return None
+
+
+def rescue_held(dest_facts, p, row, plan_rescue):
+    """Why img-xcopy.sh must leave DEST's rescue-bin/P as it is (BKO_XCOPY_NO_RESCUE), or None:
+    the image has a bko-rescue, DEST's rescue-bin/P has another, and DEST's rescue-bin isn't the
+    plan's set (PLAN_RESCUE), so the copy could roll it back (a refresh there since the plan).
+    Never a refusal: bko-rescue is optional until RT13, and the image still goes."""
+    want = bins_of(row.get("bins")).get("bko-rescue")
+    if not want or "error" in dest_facts:
+        return None
+    have = (((dest_facts.get("platforms") or {}).get(p)) or {}).get("bko-rescue")
+    if have is None or have == want or (plan_rescue and dest_facts.get("rescue_sums") == plan_rescue):
+        return None
+    return (f"its rescue-bin is neither the plan's set ({_short(dest_facts.get('rescue_sums'))} vs {_short(plan_rescue)}) "
+            f"nor the image's bko-rescue ({_short(have)} vs {_short(want)}): its bko-rescue is left as it is")
 
 
 FANOUT_FLOOR_GIB = 10    # GiB a fan-out leaves free on a DEST's images file system
@@ -1307,6 +1329,9 @@ def dest_env(remote_env):
     dh = e.get("BKO_HOLT_BIN") or (os.path.join(e["BKO_WORK"], "holt-bin") if e.get("BKO_WORK") else None)
     if dh:
         out.append(("BKO_DEST_HOLT_BIN", dh))
+    dr = e.get("BKO_RESCUE_BIN") or (os.path.join(e["BKO_WORK"], "rescue-bin") if e.get("BKO_WORK") else None)
+    if dr:
+        out.append(("BKO_DEST_RESCUE_BIN", dr))
     if e.get("S"):
         out.append(("BKO_DEST_STICK", e["S"]))
     return out
@@ -1321,7 +1346,7 @@ def fanout(table, plan, rows, dests, remote_env, rdir, jobs, say):
     rec = {p: {r["host"]: "builder"} for p, r in good.items()}
     others = [d for d in dests if any(good[p]["host"] != d for p in plats)]
     dfacts = dict(zip(others, pool_map(lambda d: run_py(table, d, remote_env, DEST_PY, plats, "dest"), others, jobs)))
-    pairs, room = {}, {}
+    pairs, room, held = {}, {}, {}
     for p in plats:
         for d in dests:
             if d == good[p]["host"]:
@@ -1333,12 +1358,17 @@ def fanout(table, plan, rows, dests, remote_env, rdir, jobs, say):
                 rec[p][d] = "refused: " + why
             else:
                 pairs.setdefault((good[p]["host"], d), []).append(p)
+                kept = rescue_held(dfacts[d], p, good[p], (plan.get("sets") or {}).get("rescue-bin"))
+                if kept:
+                    held.setdefault((good[p]["host"], d), []).append(p)
+                    say(f"  fan-out: {d}'s rescue-bin/{p} kept, the image goes without it: {kept}")
     denv = dest_env(remote_env)
 
     def copy(pair):
         src, d = pair
         ps = pairs[pair]
-        cmd = "bash -c " + shlex.quote(env_sh(denv) + "exec \"${S:-/home/m/backotter-work/stick}\"/img-xcopy.sh "
+        env = denv + ([("BKO_XCOPY_NO_RESCUE", " ".join(held[pair]))] if held.get(pair) else [])
+        cmd = "bash -c " + shlex.quote(env_sh(env) + "exec \"${S:-/home/m/backotter-work/stick}\"/img-xcopy.sh "
                                        + shlex.quote(table.ssh(d)) + " " + " ".join(ps))
         logp = os.path.join(rdir, f"fanout-{src}-{d}.log")
         with open(logp, "w", encoding="utf-8") as log:

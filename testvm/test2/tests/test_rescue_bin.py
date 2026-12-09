@@ -29,6 +29,7 @@ sys.path.insert(0, HERE)
 import test_img_inputs as TI  # noqa: E402
 import test_img_round as TR  # noqa: E402
 import test_round_dist as RD  # noqa: E402
+import test_img_round_run as TRR  # noqa: E402
 from t2lib import tool_img  # noqa: E402
 
 R = TR.R
@@ -219,6 +220,24 @@ class Plan(unittest.TestCase):
         self.assertEqual(dict(R.build_units(plan, {})["cage"]["env"])["BKO_PLAN_RESCUE_BIN"], "none")
         del plan["sets"]["rescue-bin"]   # (facts from a stick/ before RT9)
         self.assertNotIn("BKO_PLAN_RESCUE_BIN", dict(R.build_units(plan, {})["cage"]["env"]))
+
+    def test_rescue_held_only_when_a_copy_would_roll_dests_back(self):
+        row = {"bins": "%s  ./bko-holt\n%s  ./bko-rescue\n" % ("o" * 64, "n" * 64)}
+        dest = {"rescue_sums": "s" * 64, "platforms": {"netbsd": {"bko-rescue": "x" * 64}}}
+        self.assertIn("neither the plan's set", R.rescue_held(dest, "netbsd", row, "p" * 64))
+        self.assertIsNone(R.rescue_held(dest, "netbsd", row, "s" * 64))          # the plan's set
+        self.assertIsNone(R.rescue_held(dest, "netbsd", {"bins": "%s  ./bko-holt\n" % ("o" * 64)}, "p" * 64))
+        dest["platforms"]["netbsd"]["bko-rescue"] = "n" * 64                          # already the image's
+        self.assertIsNone(R.rescue_held(dest, "netbsd", row, "p" * 64))
+        dest["platforms"]["netbsd"]["bko-rescue"] = None                              # nothing there to roll back
+        self.assertIsNone(R.rescue_held(dest, "netbsd", row, "p" * 64))
+        self.assertIsNone(R.rescue_held({"error": "x"}, "netbsd", row, "p" * 64))
+
+    def test_dest_env_names_dests_rescue_bin(self):
+        e = dict(R.dest_env([("BKO_WORK", "/p/w")]))
+        self.assertEqual(e["BKO_DEST_RESCUE_BIN"], "/p/w/rescue-bin")
+        e = dict(R.dest_env([("BKO_WORK", "/p/w"), ("BKO_RESCUE_BIN", "/q/rb")]))
+        self.assertEqual(e["BKO_DEST_RESCUE_BIN"], "/q/rb")
 
     def test_a_fanout_dest_without_the_images_bko_rescue_is_not_refused(self):
         row = {"bins": f"{'1' * 64}  ./restic-bko\n{'2' * 64}  ./bko-holt\n{'3' * 64}  ./bko-rescue\n"}
@@ -743,6 +762,199 @@ class PromoteRescue(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sorted(self.w.files("bigfoot", self.rb)), ["linux-arm64/COMMIT", "linux-arm64/bko-rescue"])
         self.assertIn("bigfoot rescue-bin: 2 of 2 files copied from chopin (its arm64 directories: linux-arm64)", r.stdout)
+
+
+
+@unittest.skipUnless(LINUX and shutil.which("rsync"), "needs flock, bash 4 and rsync")
+class XcopyRescue(unittest.TestCase):
+    """stick/img-xcopy.sh brings DEST's rescue-bin along with an image that has a bko-rescue, as
+    it brings holt-bin (test_img.XcopyHolt's stubs: an ssh that runs the remote side in a
+    directory here, real rsync through it); never a failed platform for it (optional until RT13)."""
+    HOLT, RESC = sha("holt\n"), sha("new rescue\n")
+    HC, RC = "b" * 40, "c" * 40
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-rt9-xcopy-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.w, self.dest = os.path.join(self.t, "w"), os.path.join(self.t, "dest")
+        self.stubs = os.path.join(self.t, "path")
+        wr(os.path.join(self.stubs, "stat"), "#!/bin/sh\necho 1:1\n", 0o755)
+        wr(os.path.join(self.stubs, "ssh"), f"""#!/bin/bash
+n=
+while [ $# -gt 0 ]; do case $1 in -n) n=1; shift;; -o|-l|-p|-i) shift 2;; -*) shift;; *) break;; esac; done
+shift
+case "$*" in *cmp-run.sh*|*img-retain.sh*) exit 0;; esac
+cd {self.dest} || exit 255
+case "$*" in *"bash -s"*) if [ -e {self.t}/hold ]; then exec 9>>w/images/.lock-netbsd; flock 9; sh -c "$*" 9>&-; exit; fi;; esac
+if [ -n "$n" ]; then exec sh -c "$*" </dev/null; fi
+exec sh -c "$*"
+""", 0o755)
+        d = os.path.join(self.w, "images", "netbsd")
+        wr(os.path.join(d, "done.exit"), "0\n")
+        wr(os.path.join(d, "test", "bko.img"), "image\n")
+        wr(os.path.join(d, "bko-bin.sha256"), "%s  ./bko-holt\n%s  ./bko-rescue\n" % (self.HOLT, self.RESC))
+        wr(os.path.join(d, "bko-holt.commit"), self.HC + "\n")
+        wr(os.path.join(d, "bko-rescue.commit"), self.RC + "\n")
+        wr(os.path.join(self.w, "holt-bin", "netbsd", "bko-holt"), "holt\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "new rescue\n", 0o755)
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.RC + "\n")
+        self.dr = os.path.join(self.dest, "w", "rescue-bin")
+        wr(os.path.join(self.dest, "w", "images", "netbsd", "done.exit"), "0\n")
+        wr(os.path.join(self.dr, "netbsd", "bko-rescue"), "old rescue\n", 0o755)
+        wr(os.path.join(self.dr, "netbsd", "COMMIT"), "a" * 40 + "\n")
+        wr(os.path.join(self.dr, "linux-arm64", "bko-rescue"), "arm\n", 0o755)
+        wr(os.path.join(self.dr, "SHA256SUMS"), "%s  netbsd/bko-rescue\n" % ("0" * 64))
+        self.before = rd(os.path.join(self.dr, "SHA256SUMS"))
+
+    def run_it(self, **env):
+        e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=os.path.join(self.t, "state"),
+                 BKO_DEST_IMAGES="w/images", PATH=self.stubs + ":" + os.environ["PATH"])
+        e.update(env)
+        return subprocess.run([BASH, os.path.join(STICK, "img-xcopy.sh"), "dest", "netbsd"], env=e,
+                              capture_output=True, text=True)
+
+    def untouched(self):
+        self.assertEqual(rd(os.path.join(self.dr, "netbsd", "bko-rescue")), "old rescue\n")
+        self.assertEqual(rd(os.path.join(self.dr, "netbsd", "COMMIT")), "a" * 40 + "\n")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dr, "netbsd"))), ["COMMIT", "bko-rescue"])
+        self.assertEqual(rd(os.path.join(self.dr, "SHA256SUMS")), self.before)
+
+    def test_dests_rescue_bin_is_the_images(self):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("netbsd: DEST's holt-bin/netbsd is bko-holt %s" % self.HOLT[:12], r.stdout)
+        self.assertIn("netbsd: DEST's rescue-bin/netbsd is bko-rescue %s, commit ccccccc" % self.RESC[:12], r.stdout)
+        self.assertEqual((rd(os.path.join(self.dr, "netbsd", "bko-rescue")), rd(os.path.join(self.dr, "netbsd", "COMMIT"))),
+                         ("new rescue\n", self.RC + "\n"))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dr, "netbsd"))), ["COMMIT", "bko-rescue"])
+        # (img-refresh-rescue.sh's SHA256SUMS: every PLATFORM/bko-rescue there, linux-arm64 too, sorted)
+        self.assertEqual(rd(os.path.join(self.dr, "SHA256SUMS")),
+                         "%s  linux-arm64/bko-rescue\n%s  netbsd/bko-rescue\n" % (sha("arm\n"), self.RESC))
+        self.assertEqual(sorted(os.listdir(self.dr)), ["SHA256SUMS", "linux-arm64", "netbsd"])
+        di = os.path.join(self.dest, "w", "images", "netbsd")
+        self.assertEqual(rd(os.path.join(di, "bko-rescue.commit")), self.RC + "\n")
+        self.assertEqual(rd(os.path.join(di, "done.exit")), "0\n")
+
+    def test_a_dest_without_a_rescue_bin_gets_one(self):
+        shutil.rmtree(self.dr)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(rd(os.path.join(self.dr, "SHA256SUMS")), "%s  netbsd/bko-rescue\n" % self.RESC)
+
+    def test_an_image_without_bko_rescue_leaves_dests(self):
+        wr(os.path.join(self.w, "images", "netbsd", "bko-bin.sha256"), "%s  ./bko-holt\n" % self.HOLT)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("netbsd: the image has no bko-rescue: DEST's rescue-bin/netbsd left as it is", r.stdout)
+        self.untouched()
+
+    def test_this_hosts_rescue_bin_moved_is_a_warning(self):
+        wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "newer rescue\n", 0o755)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # (optional until RT13: not a failed platform)
+        self.assertIn("netbsd: WARNING: DEST's rescue-bin/netbsd NOT brought in line with the image", r.stderr)
+        self.assertIn("stick/img-refresh-rescue.sh %s netbsd there" % self.RC, r.stderr)
+        self.untouched()
+        self.assertEqual(rd(os.path.join(self.dest, "w", "images", "netbsd", "done.exit")), "0\n")
+        self.assertEqual(rd(os.path.join(self.dest, "w", "holt-bin", "netbsd", "bko-holt")), "holt\n")
+
+    def test_no_rescue_named_isnt_carried(self):
+        r = self.run_it(BKO_XCOPY_NO_RESCUE="freebsd netbsd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("not carried (BKO_XCOPY_NO_RESCUE)", r.stderr)
+        self.untouched()
+
+    def test_only_the_platforms_named_arent_carried(self):
+        r = self.run_it(BKO_XCOPY_NO_RESCUE="freebsd")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(rd(os.path.join(self.dr, "netbsd", "bko-rescue")), "new rescue\n")
+
+    def test_a_held_lock_there_leaves_its_rescue_bin(self):
+        wr(os.path.join(self.t, "hold"), "")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)   # (holt-bin's failure; bko-rescue's a WARNING)
+        self.assertIn("WARNING: DEST's rescue-bin/netbsd NOT brought in line", r.stderr)
+        self.assertIn("a build of netbsd holds", r.stderr)
+        self.untouched()
+
+    def test_a_bad_copy_there_is_refused(self):
+        real = shutil.which("rsync")
+        wr(os.path.join(self.stubs, "rsync"), f"""#!/bin/bash
+{real} "$@" || exit
+case "$*" in *rescue-bin*) for f in {self.dr}/netbsd/.bko-rescue.xcopy.*; do echo torn >"$f"; done;; esac
+""", 0o755)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("its copy there is", r.stderr)
+        self.untouched()
+
+
+
+# img-xcopy.sh's stand-in for FanoutRescue: as test_img_round_run's, and what BKO_XCOPY_NO_RESCUE was.
+FAKE_XCOPY_RESCUE = r"""#!/usr/bin/env bash
+D=$1; shift
+n=${D#*@}; n=${n%%.*}
+echo "$HOST $n $* |${BKO_XCOPY_NO_RESCUE:-}|${BKO_DEST_RESCUE_BIN:-}" >>"$FARM/xcopy.calls"
+for p; do
+    mkdir -p "$FARM/$n/work/images"; rm -rf "$FARM/$n/work/images/$p"
+    cp -R "$BKO_WORK/images/$p" "$FARM/$n/work/images/$p"
+done
+"""
+
+
+class FanoutRescue(unittest.TestCase):
+    """img_round.py's fan-out with images that carry a bko-rescue: every DEST is copied to; one
+    whose rescue-bin/P is neither the plan's set nor the image's gets BKO_XCOPY_NO_RESCUE for P
+    (img-xcopy.sh then leaves it), said in the round's output, never a refusal."""
+    setUp_farm = TRR.Farm.setUp
+    restore, p, host, facts, ctx = (TRR.Farm.restore, TRR.Farm.p, TRR.Farm.host, TRR.Farm.facts, TRR.Farm.ctx)
+
+    def setUp(self):
+        self.setUp_farm()
+        for h in TRR.DESTS:
+            self.rescue(h)
+        self.sets["rescue-bin"] = sha(rd(self.p("chopin", "work/rescue-bin/SHA256SUMS")))
+        lanes = rd(os.path.join(self.t, "stick", "img-lanes.sh")).replace(
+            "&& sha256sum ./bko-holt)",
+            "&& sha256sum ./bko-holt; [[ ! -f $BKO_WORK/rescue-bin/$p/bko-rescue ]] || "
+            "(cd \"$BKO_WORK/rescue-bin/$p\" && sha256sum ./bko-rescue))")
+        self.assertIn("rescue-bin", lanes)
+        wr(os.path.join(self.t, "stick", "img-lanes.sh"), lanes, 0o755)
+        wr(os.path.join(self.t, "stick", "img-xcopy.sh"), FAKE_XCOPY_RESCUE, 0o755)
+
+    def rescue(self, h, text="rescue"):
+        rb, sums = self.p(h, "work/rescue-bin"), ""
+        for q in TRR.PLATS:
+            wr(os.path.join(rb, q, "bko-rescue"), f"{text} {q}\n", 0o755)
+            sums += f"{sha(f'{text} {q}' + chr(10))}  {q}/bko-rescue\n"
+        wr(os.path.join(rb, "SHA256SUMS"), sums)
+
+    def xcalls(self):
+        return [x.split(" ", 2) for x in rd(os.path.join(self.t, "xcopy.calls")).splitlines()]
+
+    def test_every_dest_takes_the_images_bko_rescue(self):
+        self.assertEqual(R.do_run(self.ctx()), 0, "\n".join(self.said))
+        rnd = TRR.jl(os.path.join(self.t, "mac", "r8", "round.json"))
+        for q in TRR.PLATS:
+            self.assertEqual(rnd["fanout"][q], {h: "ok" for h in TRR.DESTS}, q)
+        calls = self.xcalls()
+        self.assertTrue(calls)
+        for _, d, rest in calls:
+            self.assertEqual(rest.split("|")[1:], ["", ""], (d, rest))   # (no remote_env: no BKO_WORK to name it)
+        self.assertFalse(any("kept, the image goes without it" in x for x in self.said), self.said)
+        for h in TRR.DESTS:   # (the images carry it: the fake lanes' bko-bin.sha256)
+            self.assertIn("./bko-rescue", rd(self.p(h, "work/images/netbsd/bko-bin.sha256")), h)
+
+    def test_a_dest_whose_rescue_bin_moved_keeps_it_and_still_takes_the_image(self):
+        self.rescue("choubox", text="newer rescue")
+        self.assertEqual(R.do_run(self.ctx()), 0, "\n".join(self.said))
+        rnd = TRR.jl(os.path.join(self.t, "mac", "r8", "round.json"))
+        for q in TRR.PLATS:
+            self.assertEqual(rnd["fanout"][q]["choubox"], "ok", q)
+            self.assertTrue(any(f"choubox's rescue-bin/{q} kept, the image goes without it" in x for x in self.said), q)
+        for _, d, rest in self.xcalls():
+            plats, held = rest.split("|")[0].split(), rest.split("|")[1].split()
+            self.assertEqual(held, plats if d == "choubox" else [], (d, rest))
 
 
 if __name__ == "__main__":

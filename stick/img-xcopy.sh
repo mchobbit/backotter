@@ -24,13 +24,28 @@
 # platform whose holt-bin wasn't brought along still gets its done.exit (its
 # pin then writes bins-stale, and says what it wanted), but counts as failed.
 #
+# bko-rescue goes along the same way (docs/design/rescue-tui.md, RT9): when the
+# image has one (bko-bin.sha256's ./bko-rescue line, bko-rescue.commit), DEST's
+# rescue-bin/P gets it and its COMMIT from this host's rescue-bin/P, checked
+# and renamed as bko-holt is, and DEST's rescue-bin/SHA256SUMS is written anew
+# over its eight platforms (linux-arm64 too), as img-refresh-rescue.sh writes
+# it.  An image without one leaves DEST's rescue-bin/P as it is.  bko-rescue
+# is optional until RT13: a bko-rescue that can't be brought along is a
+# WARNING, and the platform doesn't count as failed (ImgTest2's pin is never
+# stale for it).  BKO_XCOPY_NO_RESCUE names platforms (space-separated) whose
+# bko-rescue isn't carried: img_round.py's fan-out names those where DEST's
+# rescue-bin/P is neither the plan's set nor the image's, so a copy could roll
+# it back.
+#
 # BKO_WORK and BKO_IMG_DIR name this host's images directory, BKO_HOLT_BIN its
-# holt-bin (default BKO_WORK/holt-bin); BKO_DEST_IMAGES names DEST's (default
-# backotter-work/images: relative to DEST's home, or absolute), and
-# BKO_DEST_HOLT_BIN DEST's holt-bin (default holt-bin beside DEST's images).
+# holt-bin (default BKO_WORK/holt-bin), BKO_RESCUE_BIN its rescue-bin (default
+# BKO_WORK/rescue-bin); BKO_DEST_IMAGES names DEST's (default
+# backotter-work/images: relative to DEST's home, or absolute),
+# BKO_DEST_HOLT_BIN DEST's holt-bin (default holt-bin beside DEST's images) and
+# BKO_DEST_RESCUE_BIN DEST's rescue-bin (default rescue-bin beside them).
 # From a test (T2_HOST_ROOT not the default) or from any images directory but
 # the real one, BKO_DEST_IMAGES is required, so that a world's build can't
-# replace DEST's real images or holt-bin.
+# replace DEST's real images, holt-bin or rescue-bin.
 #
 # Nothing moves unless this host's build has ended (its done.exit is there, its
 # images/.lock-P free); a shared lock on that keeps a build from starting here
@@ -44,8 +59,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 W=${BKO_WORK:-$HOME/backotter-work}
 I=${BKO_IMG_DIR:-$W/images}
 H=${BKO_HOLT_BIN:-$W/holt-bin}
+RB=${BKO_RESCUE_BIN:-$W/rescue-bin}
 DI=${BKO_DEST_IMAGES:-backotter-work/images}
 DH=${BKO_DEST_HOLT_BIN:-$(dirname "$DI")/holt-bin}
+DR=${BKO_DEST_RESCUE_BIN:-$(dirname "$DI")/rescue-bin}
 DS=${BKO_DEST_STICK:-/home/m/backotter-work/stick}
 same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc %d:%i -- "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
 if [[ -z ${BKO_DEST_IMAGES:-} ]] &&
@@ -71,6 +88,39 @@ reach() {
     fi
     reached=1
 }
+# land NAME SET ALL P WANT COMMIT TMP: on DEST, SET/P/TMP (copied there by
+# rsync) checked to be WANT and renamed SET/P/NAME, P's COMMIT gone in between,
+# then SET/SHA256SUMS written anew over ALL's (comma-separated) PLATFORM/NAME, under DEST's
+# images/.lock-P and SET's flock.  Its output says why not.
+land() {
+    # (Arguments are words: the paths have no spaces, as DI's never had.)
+    ssh -o BatchMode=yes "$D" bash -s -- "$2" "$DI" "$4" "$5" "$6" "$7" "$1" "$3" <<'EOF' 2>&1
+set -u
+H=$1 I=$2 p=$3 want=$4 c=$5 t=$6 n=$7 ALL=${8//,/ } d=$1/$3
+bye() { rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$*"; exit 1; }
+exec 8>>"$I/.lock-$p" && flock -n 8 || bye "a build of $p holds $I/.lock-$p there"
+exec 7<"$H" && flock -w 300 7 || bye "another refresh holds $H there"
+got=$(sha256sum "$d/$t" | cut -d' ' -f1)
+[[ $got == "$want" ]] || bye "its copy there is '${got:0:12}', not ${want:0:12}"
+chmod 755 "$d/$t" && rm -f "$H/SHA256SUMS" || bye "can't make way in $H"
+ex=0
+if echo "$c" >"$d/.COMMIT.xcopy.$$" && rm -f "$d/COMMIT" &&
+   mv -f "$d/$t" "$d/$n" && mv -f "$d/.COMMIT.xcopy.$$" "$d/COMMIT"; then
+    :
+else
+    rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$d not replaced"; ex=1
+fi
+s=$H/.SHA256SUMS.tmp.$$
+if (cd "$H" && for q in $(printf '%s\n' $ALL | LC_ALL=C sort); do
+        [[ ! -f $q/$n ]] || sha256sum "$q/$n" || exit 1
+    done) >"$s" && (cd "$H" && sha256sum -c --quiet --strict "${s##*/}") && mv -f "$s" "$H/SHA256SUMS"; then
+    :
+else
+    rm -f "$s"; echo "$H/SHA256SUMS not written"; ex=1
+fi
+exit "$ex"
+EOF
+}
 # DEST's holt-bin/P: the bko-holt and COMMIT the image P was built with.  0 and
 # what it is now, or 1 and why not.
 holt_along() {
@@ -85,35 +135,29 @@ holt_along() {
     tmp=.bko-holt.xcopy.$st.$$
     rsync -a --rsync-path="mkdir -p $DH/$p && flock -n $DI/.lock-$p rsync" "$H/$p/bko-holt" "$D:$DH/$p/$tmp" ||
         { echo "the rsync of $H/$p/bko-holt failed"; return 1; }
-    # (Arguments are words: the paths have no spaces, as DI's never had.)
-    ssh -o BatchMode=yes "$D" bash -s -- "$DH" "$DI" "$p" "$want" "$c" "$tmp" <<'EOF' 2>&1 || return 1
-set -u
-H=$1 I=$2 p=$3 want=$4 c=$5 t=$6 d=$1/$3
-ALL="linux freebsd netbsd openbsd dragonfly illumos haiku"
-bye() { rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$*"; exit 1; }
-exec 8>>"$I/.lock-$p" && flock -n 8 || bye "a build of $p holds $I/.lock-$p there"
-exec 7<"$H" && flock -w 300 7 || bye "another refresh holds $H there"
-got=$(sha256sum "$d/$t" | cut -d' ' -f1)
-[[ $got == "$want" ]] || bye "its copy there is '${got:0:12}', not ${want:0:12}"
-chmod 755 "$d/$t" && rm -f "$H/SHA256SUMS" || bye "can't make way in $H"
-ex=0
-if echo "$c" >"$d/.COMMIT.xcopy.$$" && rm -f "$d/COMMIT" &&
-   mv -f "$d/$t" "$d/bko-holt" && mv -f "$d/.COMMIT.xcopy.$$" "$d/COMMIT"; then
-    :
-else
-    rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$d not replaced"; ex=1
-fi
-s=$H/.SHA256SUMS.tmp.$$
-if (cd "$H" && for q in $(printf '%s\n' $ALL | LC_ALL=C sort); do
-        [[ ! -f $q/bko-holt ]] || sha256sum "$q/bko-holt" || exit 1
-    done) >"$s" && (cd "$H" && sha256sum -c --quiet --strict "${s##*/}") && mv -f "$s" "$H/SHA256SUMS"; then
-    :
-else
-    rm -f "$s"; echo "$H/SHA256SUMS not written"; ex=1
-fi
-exit "$ex"
-EOF
+    land bko-holt "$DH" linux,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
     echo "DEST's holt-bin/$p is bko-holt ${want:0:12}, commit ${c:0:7}"
+}
+# DEST's rescue-bin/P: the bko-rescue and COMMIT the image P was built with,
+# when it has one.  0 and what it is now (or that there is none to carry), or
+# 1 and why not.
+rescue_along() {
+    local p=$1 want c got tmp
+    want=$(awk '$2 == "./bko-rescue" { print $1 }' "$I/$p/bko-bin.sha256" 2>/dev/null)
+    [[ -n $want ]] || { echo "the image has no bko-rescue: DEST's rescue-bin/$p left as it is"; return 0; }
+    [[ " ${BKO_XCOPY_NO_RESCUE:-} " != *" $p "* ]] ||
+        { echo "not carried (BKO_XCOPY_NO_RESCUE): DEST's rescue-bin/$p is neither the plan's set nor the image's, and a copy could roll it back"; return 1; }
+    c=$(head -n 1 "$I/$p/bko-rescue.commit" 2>/dev/null)
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "a bad ./bko-rescue line in $I/$p/bko-bin.sha256"; return 1; }
+    [[ $c =~ ^[0-9a-f]{40}$ ]] || { echo "no bko-rescue.commit beside the image"; return 1; }
+    got=$(sha256sum "$RB/$p/bko-rescue" 2>/dev/null | cut -d' ' -f1)
+    [[ $got == "$want" ]] ||
+        { echo "this host's $RB/$p/bko-rescue is '${got:0:12}', the image was built with ${want:0:12} (commit ${c:0:7}): rebuild the image, or refresh DEST's rescue-bin/$p from that commit (stick/img-refresh-rescue.sh $c $p there)"; return 1; }
+    tmp=.bko-rescue.xcopy.$st.$$
+    rsync -a --rsync-path="mkdir -p $DR/$p && flock -n $DI/.lock-$p rsync" "$RB/$p/bko-rescue" "$D:$DR/$p/$tmp" ||
+        { echo "the rsync of $RB/$p/bko-rescue failed"; return 1; }
+    land bko-rescue "$DR" linux,linux-arm64,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
+    echo "DEST's rescue-bin/$p is bko-rescue ${want:0:12}, commit ${c:0:7}"
 }
 for p in "$@"; do
     if [[ ! -f $I/$p/done.exit ]]; then
@@ -132,6 +176,12 @@ for p in "$@"; do
             echo "$p: $out"
         else
             echo "$p: DEST's holt-bin/$p NOT brought in line with the image, its pin will write bins-stale: $out" >&2; f=1
+        fi
+        # (bko-rescue is optional until RT13: a WARNING, never a failed platform.)
+        if out=$(rescue_along "$p"); then
+            echo "$p: $out"
+        else
+            echo "$p: WARNING: DEST's rescue-bin/$p NOT brought in line with the image (its pin goes without bko-rescue): $out" >&2
         fi
         if rsync -a --rsync-path="flock -n $DI/.lock-$p rsync" "$I/$p/done.exit" "$D:$DI/$p/done.exit"; then
             echo "$p copied"

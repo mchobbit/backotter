@@ -11,8 +11,9 @@
     "gate",
     "holt"
    ],
-   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 2 4 (fixed: the whole job peaks at 1.1 GiB since the tests write sparse images and build one scenario at a time, 2026-11-17; before, 19 GiB of dense images; its own 0.2 s sampler reads 0.84, so a learned peak would undercount): cargo test -- --skip golden_; the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus",
+   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 2 4 (fixed: the whole job peaks at 1.1 GiB since the tests write sparse images and build one scenario at a time, 2026-11-17; before, 19 GiB of dense images; its own 0.2 s sampler reads 0.84, so a learned peak would undercount), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.94.1, holt-warm's): msrv, cargo +1.85.1 check --lib --bins (HOLT_MSRV_TOOLCHAIN, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version, Debian trixie's rustc); cargo test -- --skip golden_; the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus",
    "needs": [
+    "msrv",
     "cargo-test",
     "golden-plans",
     "invariants",
@@ -32,7 +33,6 @@
     "testvm/test2/t2lib/gate_judge.py"
    ],
    "host": [
-    "rustc",
     "pkg:util-linux",
     "pkg:fdisk",
     "pkg:gdisk",
@@ -41,6 +41,16 @@
     "pkg:btrfs-progs",
     "pkg:dosfstools",
     "pkg:cryptsetup-bin"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    }
    ]
   },
   "fork:restic": {

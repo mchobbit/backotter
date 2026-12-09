@@ -28,8 +28,10 @@ is host-lost; the gate first waits for the host to be back and settled, then rer
 still run there, no reboot seen; a slow layer's host-lost result stops nothing, run_layers' "go").  A fast layer that doesn't pass answers stop-family (no guest
 of the calling family starts), a slow one stop-starts.
 
-    gate:holt          holt-test.sh under cmp-run.sh --reserve 2 4, in RAM: cargo test
-                       (--skip golden_), the golden plans in report mode (diff.json goes
+    gate:holt          holt-test.sh under cmp-run.sh --reserve 2 4, in RAM, every cargo step
+                       on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.94.1): msrv
+                       (cargo +1.85.1 check --lib --bins, holt/Cargo.toml's rust-version),
+                       cargo test (--skip golden_), the golden plans in report mode (diff.json goes
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the
                        entry names one: none since F7, the dumps being on no host)
@@ -463,7 +465,7 @@ def run_holt(env, host, attempt):
                                int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
-    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "cargo-test.log", "golden.log", "redact-corpus.log",
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "golden.log", "redact-corpus.log",
                                  "redact-raw.tsv", "plans/diff.json", "job.log"])
     if rc != 0 or "steps.tsv" not in f:
         return _finish(harness(f"holt-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
@@ -475,7 +477,7 @@ def run_holt(env, host, attempt):
             diff = None
     info = parse_kv(f.get("info.txt"))
     o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info)
-    o.meta["holt"] = {"rustc": info.get("rustc"), "commit": info.get("commit")}
+    o.meta["holt"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": info.get("commit")}
     return _finish(o, host, out, t, tag, res)
 
 

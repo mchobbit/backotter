@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# GateTest2's gate:holt layer (testvm/test2/gate/layers.json): holt's cargo
-# test, the golden plans of the dump corpus and redact_dumps, all in RAM.
+# GateTest2's gate:holt layer (testvm/test2/gate/layers.json): holt's MSRV
+# check, its cargo test, the golden plans of the dump corpus and redact_dumps,
+# all in RAM.
 #
 # Usage (on a KVM test host, as m, from a private copy, under
 # ~/backotter-work/cmp-run.sh --reserve 2 4; t2lib/gate.py starts it so):
 #   holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR]
+#   holt-test.sh --check [--holt DIR]
 #
 #   --out DIR   the layer's results, on this host (HOST_ROOT/runs/RUN/gate/holt):
-#               steps.tsv, info.txt, cargo-test.log, golden.log,
+#               steps.tsv, info.txt, msrv.log, cargo-test.log, golden.log,
 #               plans/ (diff.json and the differing GUEST.plan files),
 #               redact-corpus.log, redact-raw.tsv; private/ (0700) keeps
 #               what must stay here (redact_dumps' messages on the raw dumps)
@@ -17,8 +19,24 @@
 #   --raw DIR   the raw dumps (HOST_ROOT/h1-raw, Chopin only): redact_dumps
 #               runs over them too; only per-guest ok or FAIL leaves private/
 #   --holt DIR  the holt tree (default: the copy's, ../../../holt from here)
+#   --check     resolve and check the toolchains as a run would (the refusals
+#               below), print them and each step's command, run nothing
+#
+# Toolchains: every cargo step runs on one pinned rustup toolchain, the same
+# on every host whatever its rustup default (cargo +TOOLCHAIN, with
+# RUSTUP_AUTO_INSTALL=0):
+#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.94.1, the same literal
+#                        as testvm/holt-warm's and testvm/holttest1d/build-holt.sh's
+#                        HOLT_RUST_TOOLCHAIN default: change them together)
+#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.85.1); its rustc's
+#                        major.minor must be holt/Cargo.toml's rust-version
+#                        (and holt/clippy.toml's msrv): a bump of one without
+#                        the other refuses
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE):
+#   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
+#                  and binaries (not the tests) still build on holt's declared
+#                  rust-version (Debian trixie's rustc 1.85, distro builds)
 #   cargo-test     cargo test --locked --offline -- --skip golden_  (every
 #                  target; the golden plans' tests are the next step's)
 #   golden-plans   BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT=OUT/plans
@@ -27,37 +45,84 @@
 #   redact-raw     BKO_HOLT_DUMPS=RAW cargo test --test redact_dumps (--raw)
 #   redact-corpus  BKO_HOLT_DUMPS=holt/tests/corpus cargo test --test redact_dumps
 # A step whose test file, corpus or raw dumps aren't there is "skip" with
-# the reason as its NOTE.  info.txt: rustc, cargo, the copy's COMMIT, the
+# the reason as its NOTE.  info.txt: the copy's COMMIT, toolchain, rustc and
+# cargo (the steps' toolchain), msrv_toolchain, msrv_rustc, msrv_cargo,
+# rust_version, step.NAME (the toolchain each step ran on, with its rustc), the
 # RAM directory's peak (ram_peak_kib, sampled every 0.2 s).
 #
 # Exit: 0 when every step ran to its end (steps.tsv says how each went);
-# 2 when it refused (no cargo, no --out, no holt tree).
+# 2 when it refused (no cargo, a cargo that isn't rustup's proxy, a toolchain
+# not installed, an MSRV toolchain that isn't holt's rust-version, no --out,
+# no holt tree).
 #
-#   CARGO   the cargo to use (default ~/.cargo/bin/cargo, then PATH's)
+#   CARGO   the cargo to use (default ~/.cargo/bin/cargo, then PATH's): rustup's
+#           proxy, with rustup and rustc beside it
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "holt-test: $*" >&2; exit 2; }
 log() { echo "$(date -u '+%H:%M:%S') holt-test: $*"; }
 
-out="" ram="" raw="" holt=$here/../../../holt
+out="" ram="" raw="" holt=$here/../../../holt check=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --out) out=${2:-}; shift 2 ;;
         --ram) ram=${2:-}; shift 2 ;;
         --raw) raw=${2:-}; shift 2 ;;
         --holt) holt=${2:-}; shift 2 ;;
-        *) die "usage: holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR]" ;;
+        --check) check=1; shift ;;
+        *) die "usage: holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR] | --check [--holt DIR]" ;;
     esac
 done
-[[ -n $out ]] || die "no --out DIR"
+[[ -n $out || -n $check ]] || die "no --out DIR"
 [[ -f $holt/Cargo.toml ]] || die "no holt tree at $holt"
 holt=$(cd "$holt" && pwd)
 [[ -z $raw || ! -d $raw ]] || raw=$(cd "$raw" && pwd)
+
+# The toolchains: rustup's, pinned, never the host's default nor another cargo.
+tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}
+msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 [[ -x $cargo ]] || cargo=$(command -v cargo) || die "no cargo (~/.cargo/bin/cargo, CARGO)"
-rustc=$(dirname "$cargo")/rustc
-[[ -x $rustc ]] || rustc=rustc
+rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc
+[[ -x $rustup && -x $rustc ]] ||
+    die "$cargo isn't rustup's proxy (no rustup and rustc beside it): gate:holt pins its toolchains through rustup (https://rustup.rs; CARGO)"
+# A rustup proxy takes +TOOLCHAIN over every default and override; none of these
+# may slip another compiler under it.  RUSTUP_AUTO_INSTALL=0: a missing toolchain
+# fails, it isn't fetched.
+unset RUSTUP_TOOLCHAIN RUSTC RUSTDOC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER \
+    CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTDOC
+export RUSTUP_AUTO_INSTALL=0
+for t in "$tc" "$msrv_tc"; do
+    [[ $t =~ ^[A-Za-z0-9._-]+$ ]] || die "bad toolchain name $t (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN)"
+done
+tc_rustc=$("$rustc" "+$tc" -V 2>/dev/null) && tc_cargo=$("$cargo" "+$tc" -V 2>/dev/null) &&
+    [[ $tc_rustc == "rustc "* && $tc_cargo == "cargo "* ]] ||
+    die "no Rust $tc (HOLT_RUST_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $tc --profile minimal"
+msrv_rustc=$("$rustc" "+$msrv_tc" -V 2>/dev/null) && msrv_cargo=$("$cargo" "+$msrv_tc" -V 2>/dev/null) &&
+    [[ $msrv_rustc == "rustc "* && $msrv_cargo == "cargo "* ]] ||
+    die "no Rust $msrv_tc (HOLT_MSRV_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $msrv_tc --profile minimal"
+# holt's promise ([package] rust-version) and the toolchain that checks it agree to the minor.
+rv=$(awk '/^[ \t]*\[/ { p = ($0 ~ /^[ \t]*\[package\][ \t]*$/) }
+          p && /^[ \t]*rust-version[ \t]*=/ { s = $0; sub(/^[^=]*=[ \t]*"/, "", s); sub(/".*/, "", s); print s; exit }' "$holt/Cargo.toml")
+[[ $rv =~ ^([0-9]+)\.([0-9]+)(\.[0-9]+)?$ ]] || die "no rust-version in $holt/Cargo.toml's [package] (got '$rv')"
+rv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
+[[ $msrv_rustc =~ ^rustc\ ([0-9]+)\.([0-9]+)\. ]] || die "can't read Rust $msrv_tc's version: $msrv_rustc"
+msrv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
+[[ $msrv_mm == "$rv_mm" ]] ||
+    die "the MSRV toolchain $msrv_tc is Rust $msrv_mm, holt/Cargo.toml's rust-version is $rv: move HOLT_MSRV_TOOLCHAIN's default here (and holt/clippy.toml's msrv) with the rust-version"
+
+C=("$cargo" "+$tc" test --locked --offline)
+M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
+if [[ -n $check ]]; then
+    printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
+        "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
+        "msrv: ${M[*]}" "cargo-test: ${C[*]} -- --skip golden_" \
+        "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
+        "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
+        "redact-corpus: ${C[*]} --test redact_dumps -- --nocapture"
+    exit 0
+fi
 [[ -n $ram ]] || ram=/mnt/bko-ram/t2g-holt-$$
 # One new directory right under /mnt/bko-ram (the EXIT trap removes it): no "..", no
 # deeper path, no dot name such as .reserve.
@@ -100,16 +165,27 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DU
 {
     echo "holt=$holt"
     echo "commit=$(head -n 1 "$holt/../COMMIT" 2>/dev/null)"
-    echo "rustc=$("$rustc" -V 2>/dev/null)"
-    echo "cargo=$("$cargo" -V 2>/dev/null)"
+    echo "toolchain=$tc"
+    echo "rustc=$tc_rustc"
+    echo "cargo=$tc_cargo"
+    echo "msrv_toolchain=$msrv_tc"
+    echo "msrv_rustc=$msrv_rustc"
+    echo "msrv_cargo=$msrv_cargo"
+    echo "rust_version=$rv"
     echo "host=$(hostname -s)"
     echo "ram=$ram"
 } >"$out/info.txt"
 
-# step NAME LOG CMD...: CMD in the holt tree, its output in LOG.
+# step NAME LOG TC CMD...: CMD in the holt tree, its output in LOG; TC, the
+# toolchain CMD names, goes into info.txt with its rustc and cargo.
 step() {
-    local name=$1 lf=$2 t0 rc; shift 2
-    log "start $name"
+    local name=$1 lf=$2 t=$3 t0 rc; shift 3
+    if [[ $t == "$msrv_tc" ]]; then
+        echo "step.$name=$t: $msrv_rustc; $msrv_cargo" >>"$out/info.txt"
+    else
+        echo "step.$name=$t: $tc_rustc; $tc_cargo" >>"$out/info.txt"
+    fi
+    log "start $name ($t)"
     t0=$(date +%s)
     (cd "$holt" && "$@") >"$lf" 2>&1 </dev/null
     rc=$?
@@ -123,10 +199,10 @@ skip() {  # NAME WHY
 }
 has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/dev/null) ]]; }
 
-C=("$cargo" test --locked --offline)
-step cargo-test "$out/cargo-test.log" "${C[@]}" -- --skip golden_
+step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
+step cargo-test "$out/cargo-test.log" "$tc" "${C[@]}" -- --skip golden_
 if [[ -f $holt/tests/golden_plans.rs ]]; then
-    step golden-plans "$out/golden.log" env BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT="$ram/plans" \
+    step golden-plans "$out/golden.log" "$tc" env BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT="$ram/plans" \
         "${C[@]}" --test golden_plans -- --nocapture
     cp -p "$ram/plans/"* "$out/plans/" 2>/dev/null
 else
@@ -138,7 +214,7 @@ elif ! has_dumps "$raw"; then
     skip redact-raw "no src.json under $raw"
 else
     # Its messages can name a raw dump's identifiers: they stay in private/.
-    step redact-raw "$out/private/redact-raw.log" env BKO_HOLT_DUMPS="$raw" \
+    step redact-raw "$out/private/redact-raw.log" "$tc" env BKO_HOLT_DUMPS="$raw" \
         "${C[@]}" --test redact_dumps -- --nocapture
     chmod 600 "$out/private/redact-raw.log"
     awk -v raw="$raw/" '
@@ -146,7 +222,7 @@ else
                           print p "\t" $1 }' "$out/private/redact-raw.log" >"$out/redact-raw.tsv"
 fi
 if has_dumps "$holt/tests/corpus"; then
-    step redact-corpus "$out/redact-corpus.log" env BKO_HOLT_DUMPS="$holt/tests/corpus" \
+    step redact-corpus "$out/redact-corpus.log" "$tc" env BKO_HOLT_DUMPS="$holt/tests/corpus" \
         "${C[@]}" --test redact_dumps -- --nocapture
 else
     skip redact-corpus "no holt/tests/corpus/*/src.json in this tree (H1's)"

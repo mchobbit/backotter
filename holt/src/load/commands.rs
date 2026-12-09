@@ -4531,11 +4531,13 @@ impl Builder<'_> {
             if self.is_raw_volume(&src) {
                 continue;
             }
-            // A dm-verity device (GNOME OS's /usr): nothing to make; the
+            // On GNOME OS, a dm-verity device (its /usr): nothing to make; the
             // raw partitions under it come back byte for byte, and the
             // restored system opens it at boot (load/gnomeos.rs; one over
             // anything else is a problem there).
-            if let Some((_, under)) = super::gnomeos::verity_devices(self.layout)
+            if let Some((_, under)) = super::gnomeos::of(&self.layout.v)
+                .map(|_| super::gnomeos::verity_devices(self.layout))
+                .unwrap_or_default()
                 .into_iter()
                 .find(|(n, _)| *n == src)
             {

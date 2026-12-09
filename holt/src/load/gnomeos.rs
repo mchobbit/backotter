@@ -279,6 +279,44 @@ impl Builder<'_> {
                 self.problems.push(format!("GNOME OS: the dump kept no LUKS2 header of the root ({part}): a new one would have a new volume key, which neither the TPM2 token nor the recovery key opens; dump again as root with cryptsetup at hand"));
             }
         }
+        // Version 1 mounts the root's top level and the ESP only: a
+        // filesystem of its own anywhere else (a DPS home, an fstab line)
+        // would have its files restored into the root under it, then
+        // covered at boot.
+        let esp = esp_at(&self.layout.v);
+        for b in self.layout.arr(&["storage", "backup_sources"]) {
+            let path = s(b, "path").unwrap_or_default();
+            if s(b, "fstype").as_deref() == Some("raw")
+                || path == "/"
+                || Some(&path) == esp.as_ref()
+            {
+                continue;
+            }
+            self.problems.push(format!(
+                "GNOME OS: {path} ({}) is a filesystem of its own in the backup; version 1 mounts only the root's btrfs top level and the ESP, so its files would be restored into the root and covered at boot",
+                s(b, "device").unwrap_or_default()
+            ));
+        }
+        // ...and the root as its top level, which gpt-auto boots as the
+        // default subvolume.
+        if let Some((_, fs_dev)) = self.gnomeos_root(g) {
+            let at_root = self
+                .layout
+                .arr(&["storage", "backup_sources"])
+                .iter()
+                .find(|b| s(b, "path").as_deref() == Some("/"))
+                .and_then(|b| s(b, "from"));
+            if at_root.as_deref().is_some_and(|f| f != "/") {
+                self.problems.push(format!("GNOME OS: the backup's / is the root's subvolume {}, not its top level: version 1 restores the top level only", at_root.unwrap_or_default()));
+            }
+            for fs in self.layout.arr(&["storage", "btrfs"]) {
+                let ours = strs(fs.get("devices")).iter().any(|d| *d == fs_dev);
+                let def = fs.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
+                if ours && def.is_some_and(|i| i != 5) {
+                    self.problems.push(format!("GNOME OS: the root's btrfs default subvolume is {}, not the top level: version 1 restores the top level only", def.unwrap_or_default()));
+                }
+            }
+        }
         for (name, under) in verity_devices(self.layout) {
             let bad: Vec<&String> = under
                 .iter()
@@ -621,6 +659,12 @@ pub fn check(sys: &Sys, layout: &super::layout::Layout, esp: &str, entries: &Ent
                 None if dump_halves.iter().any(|(p, x)| *p == rel && x.eq_ignore_ascii_case(h)) => {
                     c.warnings.push(format!("{rel}: {wh}'s usrhash={h} is no slot's, as on the source (a half version, kept as is): it boots nothing"));
                 }
+                // The dump doesn't list loader/addons' addons: one that
+                // leads nowhere came so from the source (the slots' hashes
+                // are checked against the dump's above).
+                None if wh.starts_with("addon loader/addons/") => {
+                    c.warnings.push(format!("{rel}: {wh}'s usrhash={h} is no slot's (an addon for every UKI, restored as the source had it): it boots nothing"));
+                }
                 None => c.errors.push(format!("{rel}: {wh}'s usrhash={h} is no restored slot's root hash: it would boot no /usr")),
             }
         }
@@ -711,7 +755,8 @@ pub fn check(sys: &Sys, layout: &super::layout::Layout, esp: &str, entries: &Ent
 /// load's boot stage on GNOME OS): `check` of the ESP mounted at ESP and the
 /// GPT on DEVICE, the restored disk with the `/usr` slots.  It writes
 /// nothing.  Exit 0 when everything matches (its warnings on standard
-/// error), 1 on a mismatch, 2 on bad usage.
+/// error), 1 on a mismatch, 2 on bad usage, 3 when it couldn't check (the
+/// layout, the device or its GPT unreadable).
 pub fn main(args: &[String]) -> u8 {
     let [layout, esp, dev] = args else {
         eprintln!("usage: bko-holt gnomeos-check LAYOUT ESP DEVICE");
@@ -757,7 +802,7 @@ pub fn main(args: &[String]) -> u8 {
         }
         Err(e) => {
             eprintln!("bko-holt gnomeos-check: {e}");
-            1
+            3
         }
     }
 }

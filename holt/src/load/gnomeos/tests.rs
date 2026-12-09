@@ -308,6 +308,21 @@ fn check_reads_profiles_and_addons() {
             (".cmdline", b"quiet".to_vec()),
         ]),
     );
+    // A global addon leading nowhere: as the source had it (the dump
+    // doesn't list them), a warning.
+    t.file(
+        "/esp/loader/addons/x.addon.efi",
+        addon(&format!("usrhash={}", "ef".repeat(32))),
+    );
+    let c = check(&sys(&t), &layout(), "/esp", &entries());
+    assert!(c.errors.is_empty(), "{c:?}");
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.contains("addon loader/addons/x.addon.efi's usrhash=")
+                && w.contains("an addon for every UKI")),
+        "{c:?}"
+    );
     std::fs::remove_file(t.p("/esp/loader/addons/x.addon.efi")).unwrap();
     let c = check(&sys(&t), &layout(), "/esp", &entries());
     assert_eq!(
@@ -435,7 +450,7 @@ fn main_reads_the_device() {
     let code = main(&[p("/l.json"), p("/esp"), p("/disk")]);
     assert_eq!(code, 0);
     assert_eq!(main(&[p("/l.json"), p("/esp")]), 2);
-    assert_eq!(main(&[p("/l.json"), p("/esp"), p("/nope")]), 1);
+    assert_eq!(main(&[p("/l.json"), p("/esp"), p("/nope")]), 3);
 }
 
 #[test]

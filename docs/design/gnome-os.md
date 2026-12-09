@@ -665,7 +665,10 @@ GN4's re-dumps of `gnomeos51` and `gnomeos51-tpm` (on Cinqcent, through
   version stays a warning. The booted version's UKI must be there and boot
   the booted slot. shim and systemd-boot must be there, and the dump's
   `EFI/` file sizes must match (a `bootctl install` fails it); other
-  `loader/` sizes are warnings. Exit 0, 1 on a mismatch, 2 on usage.
+  `loader/` sizes are warnings. A `loader/addons` addon whose usrhash=
+  leads nowhere is a warning: the dump does not list those addons, and
+  the slots' hashes are already checked against the dump's. Exit 0, 1 on
+  a mismatch, 2 on usage, 3 when it couldn't check.
 - **Marker and status:** `etc/machine-id` (`restored_marker`); `status`
   skips the fstab check for GNOME OS.
 - **LUKS:** the kept header is restored and opened as `root` with
@@ -684,7 +687,11 @@ GN4's re-dumps of `gnomeos51` and `gnomeos51-tpm` (on Cinqcent, through
 - **v1 problems:** `--new-uuids`; the dump's refusals; a layout other than
   `gnomeos-usr-ab`; no marker; BIOS; a slot partition that isn't raw, or a
   non-empty one without an image; an encrypted root without a kept header;
-  `--reformat`.
+  `--reformat`; a backup source other than `/`, the ESP and the raw
+  partitions (a DPS `home`, an fstab line: its files would land in the
+  root and be covered at boot); a `/` that isn't the btrfs top level, or a
+  default subvolume other than 5. format skips dm-verity devices on GNOME
+  OS only.
 - **Plans from the re-dumps** (target `vdb`): `gnomeos51` and
   `gnomeos51-tpm` plan with 0 problems and 0 violations. `-tpm` with
   `--fit-largest 20` grows vda6 alone (84854744 -> 95340504 sectors).

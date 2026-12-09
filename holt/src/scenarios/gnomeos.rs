@@ -557,6 +557,36 @@ fn gnomeos_load_problems() {
         &b,
         "dm-0 is a dm-verity device on vda5, which this layout doesn't restore byte for byte",
     );
+    // A filesystem of its own besides the root and the ESP; a root that
+    // isn't the top level.
+    let mut v = base.clone();
+    v.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(crate::json::parse(r#"{"path":"/home","source":"/dev/vda7","device":"vda7","fstype":"ext4","from":"/"}"#).unwrap());
+    has(
+        &plan(&v, &[]),
+        "GNOME OS: /home (vda7) is a filesystem of its own in the backup",
+    );
+    let mut v = base.clone();
+    v.at_mut(&["storage", "btrfs", "0"]).unwrap().put(
+        "default_subvolume",
+        crate::json::parse(r#"{"id":256}"#).unwrap(),
+    );
+    has(
+        &plan(&v, &[]),
+        "GNOME OS: the root's btrfs default subvolume is 256, not the top level",
+    );
+    // Not GNOME OS: a dm-verity device is format's problem again.
+    let mut v = base.clone();
+    set(&mut v, &["boot", "sysupdate", "gnomeos"], Value::Null);
+    let b = plan(&v, &[]);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("is a dm-verity device")),
+        "{:?}",
+        b.notes
+    );
+    has(&b, "nothing in this layout makes dm-0");
     let mut v = base.clone();
     set(&mut v, &["firmware", "mode"], Value::from("bios"));
     set(&mut v, &["boot", "loader", "firmware"], Value::from("bios"));

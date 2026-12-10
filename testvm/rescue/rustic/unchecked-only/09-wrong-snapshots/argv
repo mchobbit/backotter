@@ -1,5 +1,5 @@
 --repository
-sftp://nas.local/backotter/lovelace
+opendal:sftp
 --password-file
 *
 --no-progress

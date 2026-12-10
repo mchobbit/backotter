@@ -1587,13 +1587,37 @@ holt_schema.py over the scenarios.  No holt change.
   stick keeps the 5 newest reports (open question 9; holt-json.md's open
   question 17, "What bug reports on the stick changed" below); no step count in plain mode
   (open question 10); times as above (open question 6).
-- **Not built here:** the host-key and login screens for sftp (rustic-bko
-  refuses an unknown host key, so it is `repo_login_failed`), setting the
+- **Not built here:** setting the
   network by hand (the button says to use the shell), DHCP from Try again
   (it waits 30 s for a route), the layout's "differs from the stick's
   copy" line on Snapshot (needs the backup's system.json, RT12),
   "this computer" off Linux (`here.dmi_uuid` is Linux's), and `--demo`
   starting from these screens.
+- **Built since (2026-12-10, rescue-screens.md "A server seen for the
+  first time"; approved 2026-12-09 by the user):** the sftp host-key screen
+  and the login with a key file (keys only: no password form).
+  `app/hostkey.rs`: ssh-keyscan and ssh-keygen (`-F`, `-l -E sha256`, `-y
+  -P ""`), each bounded by a timeout; the key accepted appended to root's
+  known_hosts in RAM and taken out at the session's end (`sys::end_session`,
+  also for an earlier session a later bko-rescue wipes), the file's other
+  bytes, mode and mtime as they were.  rustic-bko has no `sftp:` backend
+  (`The backend type sftp is not supported`, checked on czerny with
+  `0.12.0+backotter.7`): an sftp address goes as `--repository
+  opendal:sftp` with `OPENDAL_ENDPOINT=ssh://HOST:PORT` (the port always:
+  opendal's ssh takes the port after the last colon, so a bare IPv6 address
+  works), `OPENDAL_ROOT=/PATH` (from `/`: opendal's root is always
+  absolute, unlike restic's `sftp://`, whose path is from the login's
+  home), `OPENDAL_USER`, `OPENDAL_KEY` (the session's copy of the key
+  file) and `OPENDAL_KNOWN_HOSTS_STRATEGY=strict` (repo.rs, `sftp_env`;
+  rustic's `process_config` reads `OPENDAL_*`).  A login name in an sftp
+  address is letters, digits, `.`, `_` and `-` only, and a host may not
+  start with `-`.  Tested with fakes (tests/sftp.rs; the pty runs put
+  `fake-ssh/ssh-keyscan`, which finds no key, first on PATH).  *Check* on
+  the images that ssh-keyscan and ssh-keygen are there.  **Not built:**
+  bko-holt's own rustic-bko runs (`luks-headers`, `snapshot-layout`,
+  load's restore) still pass `--repository sftp://...`, which rustic-bko
+  refuses: an sftp restore needs bko-holt to pass the same opendal form
+  and the key.
 - **Built since (2026-12-09, backup-store.md):** the scan of this computer's
   disks for backups.  `bko-store scan --json` (the stick's helper) runs once
   a session before Type a location; what it finds is listed in Type a

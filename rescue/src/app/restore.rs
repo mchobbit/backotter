@@ -961,7 +961,7 @@ impl App {
             let _ = std::fs::remove_file(base.join(RUN_JSON));
         }
         if let Some(d) = self.restore.as_mut().and_then(|r| r.attached.take()) {
-            sys::wipe_dir(&d);
+            sys::end_session(&d);
             let _ = std::fs::remove_file(base.join(RUN_JSON));
         }
         let at = self.save_log();
@@ -1597,7 +1597,7 @@ impl App {
         let pid = v.as_ref().and_then(|v| v.get_u64("pid")).or(start_pid).and_then(|p| u32::try_from(p).ok());
         let alive = pid.is_some_and(|p| self.sys.alive(p)) && !ended;
         if !alive {
-            sys::wipe_dir(&dir);
+            sys::end_session(&dir);
             let _ = std::fs::remove_file(base.join(RUN_JSON));
             return None;
         }

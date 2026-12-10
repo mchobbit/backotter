@@ -1,30 +1,28 @@
  BackOtter rescue                                                     Repository
                                                                                 
                                                                                 
-                                                                                
-                                                                                
   ┌───────────────── Problem: the server refused the login ──────────────────┐  
   │                                                                          │  
-  │ What happened: nas.local didn't let this stick log in.                   │  
+  │ What happened: nas.local didn't let this stick log in as root: it took   │  
+  │ none of the stick's keys.                                                │  
   │                                                                          │  
-  │ Why: The server refused the login, or its key isn't the one this stick   │  
-  │ knows (it may be another server pretending to be it).                    │  
+  │ Why: bko-rescue logs in to a server with an SSH key only, never a        │  
+  │ password.  The server may want a password, or another key.               │  
   │                                                                          │  
-  │ What can be done: Check the address, or log in from the shell to see     │  
-  │ what the server says.                                                    │  
+  │ What can be done: Use a key: give the private key file that logs in to   │  
+  │ the server (one without a passphrase) with < Use a key file >.  To log   │  
+  │ in as another user, go back and type the address with the name in it:    │  
+  │ sftp://NAME@server/folder.                                               │  
   │                                                                          │  
   │ Your backup is safe: nothing in it has been changed.                     │  
   │                                                                          │  
-  │ < Type a location >   < Shell >   < Report >   < Raw output >   < Back > │  
+  │ < Use a key file >   < Shell >   < Report >   < Raw output >   < Back >  │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
                                                                                 
                                                                                 
                                                                                 
  Enter: Shell | s: shell | r: report | o: raw output | Esc: back                
 
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -40,10 +38,12 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbddddddddddddddddddddddddDDDDDDDDDdddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -55,23 +55,23 @@ s 0;40
  BackOtter rescue                                                     Repository
                                                                                 
                                                                                 
-                                                                                
-                                                                                
   +----------------- Problem: the server refused the login ------------------+  
   |                                                                          |  
-  | What happened: nas.local didn't let this stick log in.                   |  
+  | What happened: nas.local didn't let this stick log in as root: it took   |  
+  | none of the stick's keys.                                                |  
   |                                                                          |  
-  | Why: The server refused the login, or its key isn't the one this stick   |  
-  | knows (it may be another server pretending to be it).                    |  
+  | Why: bko-rescue logs in to a server with an SSH key only, never a        |  
+  | password.  The server may want a password, or another key.               |  
   |                                                                          |  
-  | What can be done: Check the address, or log in from the shell to see     |  
-  | what the server says.                                                    |  
+  | What can be done: Use a key: give the private key file that logs in to   |  
+  | the server (one without a passphrase) with < Use a key file >.  To log   |  
+  | in as another user, go back and type the address with the name in it:    |  
+  | sftp://NAME@server/folder.                                               |  
   |                                                                          |  
   | Your backup is safe: nothing in it has been changed.                     |  
   |                                                                          |  
-  | < Type a location >   < Shell >   < Report >   < Raw output >   < Back > |  
+  | < Use a key file >   < Shell >   < Report >   < Raw output >   < Back >  |  
   +--------------------------------------------------------------------------+  
-                                                                                
                                                                                 
                                                                                 
                                                                                 

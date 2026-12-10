@@ -192,6 +192,12 @@ pub trait Sys {
     fn fat_id(&self, _dev: &Path) -> Option<super::pending::FatId> {
         None
     }
+    /// The known_hosts file ssh reads for us: `~/.ssh/known_hosts` in our
+    /// user's home as the passwd file names it (ssh's own, never $HOME);
+    /// None when it can't be told (hostkey.rs).
+    fn known_hosts(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Where files for the stick wait while it is gone: the restore log and
@@ -703,6 +709,18 @@ impl Sys for RealSys {
         self.base.clone()
     }
 
+    fn known_hosts(&self) -> Option<PathBuf> {
+        // The pty tests' fakes: never the developer's own file.
+        if std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1") {
+            return None;
+        }
+        // Our uid: the session's directory is ours, made by us.
+        let uid = fs::symlink_metadata(&self.scratch).ok()?.uid();
+        let passwd = fs::read("/etc/passwd").ok().filter(|b| b.len() <= 4 << 20);
+        let home = passwd.and_then(|b| home_of(&String::from_utf8_lossy(&b), uid)).or_else(|| std::env::var("HOME").ok().filter(|h| h.starts_with('/')))?;
+        Some(Path::new(&home).join(".ssh/known_hosts"))
+    }
+
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -911,6 +929,22 @@ impl Session {
     }
 }
 
+/// UID's home in a passwd file's TEXT (`name:pw:uid:gid:gecos:home:shell`),
+/// when it is an absolute path.
+pub fn home_of(text: &str, uid: u32) -> Option<String> {
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) && f[5].starts_with('/')).then(|| f[5].to_string())
+    })
+}
+
+/// A session's directory at its end: the host keys it added to
+/// known_hosts taken out (hostkey.rs), then its files wiped.
+pub fn end_session(dir: &Path) {
+    super::hostkey::undo_all(dir);
+    wipe_dir(dir);
+}
+
 /// Every file in a session's directory wiped, then the directory gone.
 /// Of the directories in it, only the LUKS2 headers' (`h`,
 /// layout::HEADERS_DIR) on the session's own file system has its files
@@ -949,7 +983,7 @@ impl Drop for Session {
                 return;
             }
         }
-        wipe_dir(&self.dir);
+        end_session(&self.dir);
     }
 }
 

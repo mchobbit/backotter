@@ -29,6 +29,7 @@
 
 pub mod disks;
 pub mod holt_args;
+pub mod hostkey;
 pub mod keyboard;
 pub mod layout;
 pub mod pending;
@@ -135,6 +136,8 @@ pub enum Step {
     Location,
     Network,
     Repository,
+    /// An sftp server's login: the key file (keys only).
+    Login,
     Recovery,
     Which,
     Snapshot,
@@ -247,6 +250,20 @@ pub struct App {
     pub keyboard: Keyboard,
     /// The password file in the session's directory.
     pub(crate) password: Option<PathBuf>,
+    /// The ssh key the user gave on Log in, copied 0600 into the
+    /// session's directory, and the path they typed (for the field and
+    /// the bug report's strip file).
+    pub(crate) ssh_key: Option<PathBuf>,
+    pub(crate) ssh_key_typed: String,
+    /// Why Log in didn't take what was typed, for its notice.
+    pub(crate) login_notice: Option<&'static str>,
+    /// The sftp servers (host, port) whose key was checked this session:
+    /// known, accepted on the host-key screen, or not to be had.
+    pub(crate) host_checked: Vec<(String, u16)>,
+    /// The keys added to known_hosts so far (hostkey.rs's records).
+    pub(crate) known_added: usize,
+    /// Log in gave a key: the password kept is tried at once.
+    pub(crate) retry_open: bool,
     pub(crate) tries: u32,
     pub(crate) recovery_note: Option<String>,
     pub(crate) snaps: Vec<Snap>,
@@ -373,6 +390,12 @@ impl App {
             host: None,
             keyboard: Keyboard::new(can),
             password: None,
+            ssh_key: None,
+            ssh_key_typed: String::new(),
+            login_notice: None,
+            host_checked: Vec::new(),
+            known_added: 0,
+            retry_open: false,
             tries: 0,
             recovery_note: None,
             snaps: Vec::new(),
@@ -435,6 +458,7 @@ impl App {
                     Step::Location => self.location_screen(ui),
                     Step::Network => self.network(ui),
                     Step::Repository => self.repository(ui),
+                    Step::Login => self.login(ui),
                     Step::Recovery => self.recovery(ui),
                     Step::Which => self.which(ui),
                     Step::Snapshot => self.snapshot(ui),
@@ -1148,10 +1172,17 @@ impl App {
 
     fn repository(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(t) = self.target() else { return Go::Back };
+        // An sftp server's key, before anything is typed (hostkey.rs).
+        if let Some(g) = self.host_key(ui, &t) {
+            return g;
+        }
         if self.password.is_none() && self.tries == 0 {
             if let Some(g) = self.offer(ui) {
                 return g;
             }
+        }
+        if std::mem::take(&mut self.retry_open) && self.password.is_some() {
+            return self.open(ui, &t);
         }
         let url = Clean::line(&t.place.url, cap::LINE);
         let mut text = match &t.place.host {
@@ -1255,12 +1286,16 @@ impl App {
         let Some(pw) = self.password.clone() else { return Go::Stay };
         let place = t.place.host.as_deref().unwrap_or(&t.place.url).to_string();
         let shown = Clean::line(&place, cap::HOSTNAME);
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX);
+        let key = self.ssh_key.clone();
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["cat", "config"], repo::CONFIG_MAX, key.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening(t.name.as_str(), shown.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
         };
         if let Some(code) = repo::classify(&out) {
+            if code == Code::LoginFailed {
+                return self.login_failed(ui, t, repo::login_why(&out));
+            }
             return self.repo_failed(ui, code, t);
         }
         // Never a silent switch: an ID the stick has that can't be
@@ -1271,12 +1306,15 @@ impl App {
             repo::IdCheck::Differs => return self.problem(ui, Problem::repo(Code::IdMismatch, t, None)),
             repo::IdCheck::CantCheck => return self.problem(ui, Problem::repo(Code::IdMismatch, t, Some(s::id_unchecked(t.name.as_str())))),
         }
-        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX);
+        let c = repo::cmd(&rustic, &t.place.url, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, key.as_deref());
         let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(t.name.as_str())), c) {
             Ok(x) => x,
             Err(g) => return g,
         };
         if let Some(code) = repo::classify(&out) {
+            if code == Code::LoginFailed {
+                return self.login_failed(ui, t, repo::login_why(&out));
+            }
             return self.repo_failed(ui, code, t);
         }
         let (snaps, unread) = match repo::snapshots(&out.stdout) {
@@ -1335,7 +1373,7 @@ impl App {
         for (j, f) in st.machines.iter().enumerate() {
             let Some(place) = repo::place(&f.repo) else { continue };
             let mt = Target { name: f.name(), place, repository_id: None };
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX);
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref());
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1348,7 +1386,7 @@ impl App {
                 }
                 None => {}
             }
-            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX);
+            let c = repo::cmd(&rustic, &f.repo, &pw, &["snapshots", "--json"], repo::SNAPSHOTS_MAX, self.ssh_key.as_deref());
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::listing(mt.name.as_str())), c) {
                 Ok(x) => x,
                 Err(g) => return g,
@@ -1417,6 +1455,186 @@ impl App {
             return Go::Stay;
         }
         self.problem(ui, Problem::repo(code, t, None))
+    }
+
+    /// An sftp login that failed: its help says why, from ssh's words.  A
+    /// key no longer known is asked for again by Try again.
+    fn login_failed(&mut self, ui: &mut dyn Ui, t: &Target, why: repo::LoginWhy) -> Go {
+        if why == repo::LoginWhy::KeyUnknown {
+            if let Some(sf) = repo::sftp(&t.place.url) {
+                self.host_checked.retain(|h| *h != (sf.host.clone(), sf.port));
+            }
+        }
+        self.problem(ui, Problem::login(t, why))
+    }
+
+    // ---- An sftp server: its key, and the key to log in with ----
+
+    /// The host-key screen, when the server's key isn't known here
+    /// (rescue-screens.md, "A server seen for the first time"): once a
+    /// session per server, before the password.  None goes on.  Without
+    /// ssh-keyscan or ssh-keygen, or no key from the server, nothing is
+    /// shown: rustic-bko's strict check then says it (`login_failed`).
+    fn host_key(&mut self, ui: &mut dyn Ui, t: &Target) -> Option<Go> {
+        let sf = repo::sftp(&t.place.url)?;
+        let hp = (sf.host.clone(), sf.port);
+        if self.host_checked.contains(&hp) {
+            return None;
+        }
+        let (Some(scan), Some(keygen)) = (self.sys.which(hostkey::KEYSCAN), self.sys.which(hostkey::KEYGEN)) else {
+            self.host_checked.push(hp);
+            return None;
+        };
+        let host = Clean::line(&sf.host, cap::HOSTNAME);
+        // What the last program said stays rustic-bko's for Raw output.
+        let raw = std::mem::take(&mut self.raw);
+        let r = self.run_job(ui, s::SCR_REPOSITORY, s::HOSTKEY_ASKING_TITLE, o(&s::hostkey_asking(host.as_str())), hostkey::scan_cmd(&scan, &sf.host, sf.port));
+        self.raw = raw;
+        let out = match r {
+            Ok(x) => x,
+            Err(g) => return Some(g),
+        };
+        let offered = hostkey::keys(&out.stdout);
+        let Some(best) = hostkey::best(&offered).cloned() else {
+            self.host_checked.push(hp);
+            return None;
+        };
+        let pattern = hostkey::pattern(&sf.host, sf.port);
+        let mut known = Vec::new();
+        for f in [self.sys.known_hosts(), Some(PathBuf::from(hostkey::GLOBAL))].into_iter().flatten() {
+            if self.sys.exists(&f) {
+                let x = wait(self.sys.start(hostkey::find_cmd(&keygen, &pattern, &f)), &mut *self.sys);
+                known.extend(hostkey::keys(&x.stdout));
+            }
+        }
+        if offered.iter().any(|k| known.contains(k)) {
+            self.host_checked.push(hp);
+            return None;
+        }
+        if !known.is_empty() {
+            let mut p = Problem::login(t, repo::LoginWhy::KeyChanged);
+            // Back leaves this server: this check would stop here again.
+            p.back = Some(Go::Back);
+            return Some(self.problem(ui, p));
+        }
+        let line = best.line(&pattern);
+        let file = match self.session.bytes_file("host-key", format!("{line}\n").as_bytes()) {
+            Ok(f) => f,
+            Err(e) => return Some(self.failed_here(ui, s::HOSTKEY_NOT_KEPT, &e.to_string())),
+        };
+        let x = wait(self.sys.start(hostkey::fingerprint_cmd(&keygen, &file)), &mut *self.sys);
+        sys::wipe_file(&file);
+        let Some(fp) = hostkey::fingerprint(&x.stdout) else {
+            self.host_checked.push(hp);
+            return None;
+        };
+        let mut q = Question::new(Chrome::ours(s::SCR_REPOSITORY, &s::hostkey_title(host.as_str())), Clean::text(&s::hostkey_text(host.as_str(), &fp, best.server_file()), cap::PROBLEM));
+        q.yes = o(s::BTN_THEY_MATCH);
+        q.no = o(s::BTN_DONT);
+        // Trusting is never the default.
+        q.no_first = true;
+        q.esc_no = true;
+        q.chrome.keys = Some(o(s::HOSTKEY_KEYS));
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                let Some(kh) = self.sys.known_hosts() else {
+                    return Some(self.failed_here(ui, s::HOSTKEY_NOT_KEPT, s::HOSTKEY_NO_HOME));
+                };
+                if let Err(e) = hostkey::add(&self.session.dir, self.known_added, &kh, &line) {
+                    return Some(self.failed_here(ui, s::HOSTKEY_NOT_KEPT, &format!("{}: {e}", kh.display())));
+                }
+                self.known_added += 1;
+                self.host_checked.push(hp);
+                None
+            }
+            // No: back to the first screen, another machine or address.
+            Answer::Ok(false) => {
+                self.forget_repository();
+                Some(Go::Reset(self.first))
+            }
+            a => Some(Go::of(a)),
+        }
+    }
+
+    /// Log in: the private key file that logs in to the sftp server
+    /// (keys only: there is no password form).  It is copied 0600 into
+    /// the session's directory, checked with `ssh-keygen -y` where that
+    /// is here, and given to rustic-bko as opendal's `key`.  Then the
+    /// password kept is tried again.
+    fn login(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(t) = self.target() else { return Go::Back };
+        let Some(sf) = repo::sftp(&t.place.url) else { return Go::Back };
+        let host = Clean::line(&sf.host, cap::HOSTNAME);
+        let user = sf.user.clone().unwrap_or_else(|| "root".to_string());
+        let mut d = Input::new(Chrome::ours(s::SCR_REPOSITORY, &s::login_title(host.as_str())), o(&s::login_text(host.as_str(), &user)));
+        d.value = self.ssh_key_typed.clone();
+        d.after = o(s::LOGIN_AFTER);
+        d.notice = self.login_notice.take().map(o);
+        d.buttons = vec![Button::ok(), Button::shell(), Button::back()];
+        match ui.input(&d) {
+            Answer::Ok(typed) => {
+                let typed = typed.trim().to_string();
+                if typed.is_empty() {
+                    if let Some(k) = self.ssh_key.take() {
+                        sys::wipe_file(&k);
+                    }
+                    self.ssh_key_typed.clear();
+                    self.retry_open = true;
+                    return Go::Back;
+                }
+                self.ssh_key_typed = typed.clone();
+                match self.take_key(Path::new(&typed)) {
+                    Ok(()) => {
+                        self.retry_open = true;
+                        Go::Back
+                    }
+                    Err(why) => {
+                        self.login_notice = Some(why);
+                        Go::Stay
+                    }
+                }
+            }
+            a => Go::of(a),
+        }
+    }
+
+    /// The key file at PATH copied into the session (`ssh-key`, 0600),
+    /// the copy kept when ssh can use it without a passphrase.  Its bytes
+    /// are wiped from memory after.
+    fn take_key(&mut self, path: &Path) -> Result<(), &'static str> {
+        const MAX: usize = 64 * 1024;
+        if !path.is_absolute() {
+            return Err(s::KEY_NOT_ABSOLUTE);
+        }
+        let mut b = self.sys.read(path, MAX + 1).ok_or(s::KEY_UNREADABLE)?;
+        let why = if b.len() > MAX {
+            Some(s::KEY_TOO_BIG)
+        } else if b.starts_with(b"ssh-") || b.starts_with(b"ecdsa-") || b.starts_with(b"sk-") {
+            Some(s::KEY_PUBLIC)
+        } else if !b.windows(b"PRIVATE KEY-----".len()).any(|w| w == b"PRIVATE KEY-----") {
+            Some(s::KEY_NOT_KEY)
+        } else {
+            None
+        };
+        let copy = match why {
+            Some(_) => None,
+            None => self.session.bytes_file("ssh-key", &b).ok(),
+        };
+        crate::secret::wipe(&mut b);
+        if let Some(w) = why {
+            return Err(w);
+        }
+        let copy = copy.ok_or(s::KEY_UNREADABLE)?;
+        if let Some(keygen) = self.sys.which(hostkey::KEYGEN) {
+            let x = wait(self.sys.start(hostkey::loads_cmd(&keygen, &copy)), &mut *self.sys);
+            if x.code != Some(0) {
+                sys::wipe_file(&copy);
+                self.ssh_key = None;
+                return Err(s::KEY_PASSPHRASE);
+            }
+        }
+        self.ssh_key = Some(copy);
+        Ok(())
     }
 
     /// Something of ours failed (the session's directory).
@@ -1876,6 +2094,37 @@ impl Problem {
             again,
             back: None,
         }
+    }
+
+    /// An sftp login's help (`repo_login_failed`), by ssh's words: a key
+    /// the server refused gets the "use a key" words and the key-file fix
+    /// (keys only: no password form); a key that changed, a key that
+    /// couldn't be checked, their own.
+    pub(crate) fn login(t: &Target, why: repo::LoginWhy) -> Problem {
+        let mut p = Problem::repo(Code::LoginFailed, t, None);
+        let Some(sf) = repo::sftp(&t.place.url) else { return p };
+        let host = Clean::line(&sf.host, cap::HOSTNAME).as_str().to_string();
+        let user = Clean::line(sf.user.as_deref().unwrap_or("root"), cap::HOSTNAME).as_str().to_string();
+        let key = (s::BTN_USE_KEY.to_string(), Go::To(Step::Login));
+        let (title, what, wy, todo, again) = match why {
+            // Log in tries again itself: no room for < Try again > too.
+            repo::LoginWhy::Refused => (s::LOGIN_TITLE, s::login_refused_what(&host, &user), s::LOGIN_KEY_WHY, s::LOGIN_KEY_TODO, false),
+            repo::LoginWhy::KeyChanged => (s::KEY_CHANGED_TITLE, s::key_changed_what(&host), s::KEY_CHANGED_WHY, s::KEY_CHANGED_TODO, false),
+            repo::LoginWhy::KeyUnknown => (s::KEY_UNKNOWN_TITLE, s::key_unknown_what(&host), s::KEY_UNKNOWN_WHY, s::KEY_UNKNOWN_TODO, true),
+            repo::LoginWhy::Other => (s::LOGIN_TITLE, p.what.clone(), s::LOGIN_WHY, s::LOGIN_OTHER_TODO, false),
+        };
+        // As many buttons as fit a row of 80 columns with Raw output's.
+        p.fixes = match why {
+            repo::LoginWhy::Refused | repo::LoginWhy::Other => vec![key],
+            repo::LoginWhy::KeyUnknown => Vec::new(),
+            repo::LoginWhy::KeyChanged => p.fixes,
+        };
+        p.title = title.to_string();
+        p.what = what;
+        p.why = wy.to_string();
+        p.todo = todo.to_string();
+        p.again = again;
+        p
     }
 
     pub fn text(&self) -> String {

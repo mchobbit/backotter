@@ -137,6 +137,10 @@ impl App {
         if !self.typed.is_empty() {
             strip_lines.push(self.typed.clone());
         }
+        // The key file's path the user typed on Log in (never its bytes).
+        if !self.ssh_key_typed.is_empty() {
+            strip_lines.push(self.ssh_key_typed.clone());
+        }
         // Without its strip file a redacted report would keep the hint and
         // the typed address: none is made then.
         let strip = if strip_lines.is_empty() || no_redact {

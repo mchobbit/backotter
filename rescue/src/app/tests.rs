@@ -95,7 +95,29 @@ struct Seen {
     /// The partitions as they are once mount runs (a stick swapped
     /// between the check and the mount).
     parts_on_mount: Option<Vec<(PathBuf, pending::FatId)>>,
+    /// ssh-keyscan's output (None: it finds nothing, exit 1).
+    scan: Option<Vec<u8>>,
+    /// /etc/ssh/ssh_known_hosts, when the fake has one.
+    global_known: Option<Vec<u8>>,
+    /// rustic-bko's ssh checks host keys strictly against the fake's
+    /// known_hosts (`Fake::known_hosts`).
+    strict: bool,
+    /// The server takes only a key: rustic-bko without OPENDAL_KEY is
+    /// refused.
+    needs_key: bool,
+    /// `ssh-keygen -y` can't read the key without a passphrase.
+    key_has_passphrase: bool,
+    /// The key files `ssh-keygen -y` was given: path, mode, bytes.
+    keys_checked: Vec<(PathBuf, u32, Vec<u8>)>,
 }
+
+/// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
+const SCAN: &[u8] = b"# nas.local:22 SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\n\
+nas.local ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC5IpCnbgmGbV\n\
+nas.local ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlz\n\
+nas.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE7/zRGVYVVYlPbBrBwPOFYV\n";
+const NAS_ED25519: &str = "nas.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE7/zRGVYVVYlPbBrBwPOFYV";
+const FINGERPRINT: &str = "SHA256:Xm3q9V0b6kTq2r1cJ8YwZ4hL5dN7pF0sA2uE9gK1oRw";
 
 struct Fake {
     base: PathBuf,
@@ -392,7 +414,54 @@ impl Fake {
                 },
                 _ => Output { code: Some(2), ..Output::default() },
             },
+            "ssh-keyscan" => match self.seen.borrow().scan.clone() {
+                Some(b) => ok(b),
+                None => Output { code: Some(1), ..Output::default() },
+            },
+            "ssh-keygen" if a[0] == "-F" => {
+                let file = PathBuf::from(&a[3]);
+                let text = if file == Path::new(hostkey::GLOBAL) { self.seen.borrow().global_known.clone().unwrap_or_default() } else { fs::read(&file).unwrap_or_default() };
+                let mut out = String::new();
+                for (i, l) in String::from_utf8_lossy(&text).lines().enumerate() {
+                    if l.split_whitespace().next().is_some_and(|n| n.split(',').any(|x| x == a[1])) {
+                        out.push_str(&format!("# Host {} found: line {} \n{l}\n", a[1], i + 1));
+                    }
+                }
+                Output { code: Some(if out.is_empty() { 1 } else { 0 }), stdout: out.into_bytes(), ..Output::default() }
+            }
+            "ssh-keygen" if a[0] == "-l" => {
+                let line = fs::read_to_string(&a[4]).unwrap();
+                assert!(line.ends_with('\n') && line.lines().count() == 1, "one key: {line:?}");
+                let host = line.split_whitespace().next().unwrap();
+                ok(format!("256 {FINGERPRINT} {host} (ED25519)\n").into_bytes())
+            }
+            "ssh-keygen" if a[0] == "-y" => {
+                assert_eq!(a[1..4], ["-P", "", "-f"], "never a passphrase but the empty one");
+                let f = PathBuf::from(&a[4]);
+                let mode = fs::metadata(&f).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
+                let mut seen = self.seen.borrow_mut();
+                seen.keys_checked.push((f.clone(), mode, fs::read(&f).unwrap_or_default()));
+                if seen.key_has_passphrase {
+                    return Output { code: Some(255), stderr: b"Load key: incorrect passphrase supplied to decrypt private key\n".to_vec(), ..Output::default() };
+                }
+                ok(b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGNsaWVudA== root@x\n".to_vec())
+            }
             "rustic-bko" => {
+                let env: BTreeMap<String, String> = c.env.iter().cloned().collect();
+                if let Some(ep) = env.get("OPENDAL_ENDPOINT") {
+                    assert_eq!(a[1], "opendal:sftp", "{a:?}");
+                    let host = ep.strip_prefix("ssh://").and_then(|h| h.rsplit_once(':')).map(|(h, _)| h.to_string()).unwrap();
+                    let (strict, needs_key) = (self.seen.borrow().strict, self.seen.borrow().needs_key);
+                    let known = self.known_hosts().and_then(|k| fs::read_to_string(k).ok()).unwrap_or_default();
+                    if strict && !known.lines().any(|l| l.split_whitespace().next() == Some(host.as_str())) {
+                        let e = format!("failed to connect to the remote host: No ED25519 host key is known for {host} and you have requested strict checking.\nHost key verification failed.\n");
+                        return Output { code: Some(1), stderr: e.into_bytes(), ..Output::default() };
+                    }
+                    if needs_key && !env.get("OPENDAL_KEY").is_some_and(|k| Path::new(k).is_file()) {
+                        let e = format!("failed to connect to the remote host: root@{host}: Permission denied (publickey,password).\n");
+                        return Output { code: Some(1), stderr: e.into_bytes(), ..Output::default() };
+                    }
+                }
                 let pf = PathBuf::from(&a[3]);
                 let mode = fs::metadata(&pf).map(|m| m.permissions().mode() & 0o777).unwrap_or(0);
                 self.seen.borrow_mut().password_files.push((pf.clone(), mode));
@@ -515,7 +584,11 @@ impl Sys for Fake {
         None
     }
     fn exists(&self, path: &Path) -> bool {
-        self.seen.borrow().exists.iter().any(|p| p == path)
+        let s = self.seen.borrow();
+        s.exists.iter().any(|p| p == path) || (path.starts_with(&self.base) && path.exists()) || (path == Path::new(hostkey::GLOBAL) && s.global_known.is_some())
+    }
+    fn known_hosts(&self) -> Option<PathBuf> {
+        Some(self.base.join("home/.ssh/known_hosts"))
     }
     fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>> {
         if path == Path::new("/run/bko-holt/log/load.log") {
@@ -805,8 +878,11 @@ fn machine_password_snapshot_and_on() {
     assert_eq!(r[1], "/fake/bin/bko-holt stick --json");
     let dir = t.app.session.dir.clone();
     let pw = dir.join("password").display().to_string();
-    assert_eq!(r[2], format!("/fake/bin/rustic-bko --repository sftp://nas.local/backotter/lovelace --password-file {pw} --no-progress cat config"));
-    assert_eq!(r[3], format!("/fake/bin/rustic-bko --repository sftp://nas.local/backotter/lovelace --password-file {pw} --no-progress snapshots --json"));
+    assert_eq!(r[2], format!("/fake/bin/rustic-bko --repository opendal:sftp --password-file {pw} --no-progress cat config"));
+    assert_eq!(r[3], format!("/fake/bin/rustic-bko --repository opendal:sftp --password-file {pw} --no-progress snapshots --json"));
+    let env = &t.seen.borrow().ran[2].1;
+    assert!(env.contains(&("OPENDAL_ENDPOINT".into(), "ssh://nas.local:22".into())) && env.contains(&("OPENDAL_ROOT".into(), "/backotter/lovelace".into())), "{env:?}");
+    assert!(env.contains(&("OPENDAL_KNOWN_HOSTS_STRATEGY".into(), "strict".into())) && !env.iter().any(|(k, _)| k == "OPENDAL_KEY"), "{env:?}");
     assert!(t.seen.borrow().password_files.iter().all(|(p, m)| p.starts_with(&dir) && *m == 0o600));
     assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     assert!(!t.seen.borrow().ran.iter().any(|(l, _, _)| l.contains("correct horse")), "never in argv");
@@ -946,7 +1022,8 @@ fn rustics_failures_each_have_their_help() {
     for (err, title, golden_name) in [
         ("ssh: connect to host nas.local port 22: Connection refused", "Problem: the backups can't be reached", "problem-unreachable"),
         ("No repository config file found for `x`. Please check the repository.", "Problem: no backups at that address", "problem-not-found"),
-        ("Host key verification failed.", "Problem: the server refused the login", "problem-login"),
+        ("failed to connect to the remote host: root@nas.local: Permission denied (publickey,password).", "Problem: the server refused the login", "problem-login"),
+        ("Host key verification failed.", "Problem: the server's key couldn't be checked", "problem-key-unknown"),
         ("thread 'main' panicked at x", "Problem: the backups couldn't be read", "problem-error"),
     ] {
         let mut t = tt("stick-three", "lovelace");
@@ -4196,3 +4273,6 @@ mod found;
 
 // Haiku's RAM file system for the secrets: tests/haiku.rs.
 mod haiku;
+
+// An sftp repository: the host-key screen and the key file: tests/sftp.rs.
+mod sftp;

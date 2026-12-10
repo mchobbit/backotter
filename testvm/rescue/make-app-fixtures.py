@@ -65,7 +65,10 @@ def write(d, name, data):
 def rustic(name, url, repo_id, snaps):
     top = os.path.join(HERE, "rustic", name)
     shutil.rmtree(top, ignore_errors=True)
-    pre = "--repository\n%s\n--password-file\n*\n--no-progress\n" % url
+    # An sftp address goes to rustic-bko as opendal's sftp service, the
+    # address's parts in OPENDAL_* variables (rescue/src/app/repo.rs).
+    repo = "opendal:sftp" if url.startswith("sftp://") else url
+    pre = "--repository\n%s\n--password-file\n*\n--no-progress\n" % repo
     config = {"version": 2, "id": repo_id, "chunker_polynomial": "3da3358b4dc173", "is_hot": None}
     for call, pw, what, out in [("01-config", PASSWORD, "cat\nconfig\n", json.dumps(config, indent=2)),
                                 ("02-snapshots", PASSWORD, "snapshots\n--json\n", json.dumps(snaps, indent=2)),

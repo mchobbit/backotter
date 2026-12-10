@@ -446,10 +446,19 @@ The screens say "your backups" and name the place.
 - < Use recovery key instead > opens the recovery key screen.  Back goes
   to Machine (or Network, when it was shown).
 - Before this screen, for sftp: a host key the stick doesn't know is shown
-  (below).  If the server asks for a login (the stick has no key for it),
-  a screen titled "Log in to nas.local" asks for the user name and that
-  password first, so the two passwords are never confused.  The keyboard
-  offer comes before whichever password is asked first.
+  (below).  Keys only in version 1 (approved 2026-12-09 by the user, built
+  2026-12-10): there is no password form for the server.  A server that
+  refuses the login is `repo_login_failed` with the "use a key" words, and
+  its < Use a key file > opens "Log in to nas.local", one field: the path
+  of the private key file that logs in (as the address's user, else
+  root), one without a passphrase.  The key is copied 0600 into the
+  session's directory in RAM (a key on a FAT stick is 0755, which ssh
+  refuses), checked with `ssh-keygen -y -P ""` (a key with a passphrase,
+  a public key or another file gets a notice there), passed to rustic-bko
+  as opendal's `key`, and wiped when the session ends; OK tries the
+  password kept again at once.  An empty field drops it: root's own keys
+  only.  The path typed goes in the bug report's strip file; the key's
+  bytes go nowhere else.  The keyboard offer comes before the password.
 
 ### The keyboard offer
 
@@ -592,12 +601,36 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
 ```
 
 - Focus starts on < No >: trusting is never the default.
-- Yes goes on (login, then password); the key is kept for this session
-  only.  No goes back to Machine, where < Type a location > or another
-  machine can be chosen.
+- Yes goes on (the keyboard offer, then the password); the key is kept for
+  this session only.  No goes back to Machine (Type a location when the
+  stick knows no machine), where < Type a location > or another machine
+  can be chosen; nothing is kept.
 - When set-up stored the server's key on the stick, this screen isn't
   shown, and a key that differs from the stored one is a problem screen
   (`repo_login_failed`), not a question.
+- **Built 2026-12-10 (approved 2026-12-09 by the user; no fork patch).**
+  rustic-bko's ssh checks host keys strictly and never asks
+  (`known_hosts_strategy` strict).  Once a session per server, before the
+  password, bko-rescue runs `ssh-keyscan -T 10 -p PORT HOST` (20 s at
+  most, a gauge "Asking the server"), looks the keys up with `ssh-keygen
+  -F` in root's `~/.ssh/known_hosts` (the home the passwd file gives, as
+  ssh's own) and `/etc/ssh/ssh_known_hosts`, and shows the screen only
+  when neither knows the server.  The fingerprint is `ssh-keygen -l -E
+  sha256` of the best key it offers (ed25519, then ECDSA, then RSA), and
+  the server file named is that type's.  Yes appends that one key's line
+  (`[host]:port` off port 22) to root's known_hosts on the live system
+  (RAM), making `~/.ssh` 0700 and the file 0600 if they aren't there; a
+  link there is refused.  At the session's end only the bytes bko-rescue
+  added are taken out: the file's other lines, its mode and its
+  modification time as they were, and a file or `~/.ssh` it made is
+  removed.  A record of each addition is in the session's directory, so
+  a detached restore keeps the key while it runs and a later bko-rescue
+  that wipes that session takes it out.  A key the files know for the
+  server that isn't one it offers is the problem screen "the server's key
+  has changed" (Type a location, Shell, Report, Back to Machine).
+  Without ssh-keyscan or ssh-keygen, or no key from the server, nothing is
+  shown, and rustic-bko's own refusal is the problem "the server's key
+  couldn't be checked", whose Try again asks for the key again.
 
 ### After two wrong passwords
 
@@ -1937,7 +1970,12 @@ bko-rescue's own, from its `rustic-bko snapshots` and sftp runs:
 - `repo_not_found`: the server answers, but there's no repository at that
   address.  Fix: Type a location.
 - `repo_login_failed`: the sftp login was refused, or the server's key
-  isn't the one the stick has.  Fix: Type a location, or Shell.
+  isn't the one the stick has.  By ssh's words (built 2026-12-10, approved
+  2026-12-09 by the user): refused ("Permission denied"), the "use a key"
+  words (bko-rescue logs in with an SSH key only, never a password) and
+  < Use a key file > (Log in); the key changed, its own words and Type a
+  location; no key known, its own words and Try again; anything else, the
+  first words and < Use a key file >.  Shell and Report on each.
 - `wrong_password`: rustic-bko's "wrong password".  Fix: ask again, with
   the hint from the second wrong one on.
 - `repo_id_mismatch`: the repository's ID isn't the stick's

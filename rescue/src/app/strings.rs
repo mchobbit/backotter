@@ -1373,6 +1373,54 @@ pub fn login_what(host: &str) -> String {
 pub const LOGIN_WHY: &str = "The server refused the login, or its key isn't the one this stick knows (it may be another server pretending to be it).";
 pub const LOGIN_TODO: &str = "Check the address, or log in from the shell to see what the server says.";
 pub const LOGIN_TITLE: &str = "the server refused the login";
+pub fn login_refused_what(host: &str, user: &str) -> String {
+    format!("{host} didn't let this stick log in as {user}: it took none of the stick's keys.")
+}
+pub const LOGIN_KEY_WHY: &str = "bko-rescue logs in to a server with an SSH key only, never a password.  The server may want a password, or another key.";
+pub const LOGIN_KEY_TODO: &str = "Use a key: give the private key file that logs in to the server (one without a passphrase) with < Use a key file >.  To log in as another user, go back and type the address with the name in it: sftp://NAME@server/folder.";
+pub const LOGIN_OTHER_TODO: &str = "Check the address, or give the key that logs in to the server with < Use a key file >.  The shell shows what the server says.";
+pub const KEY_CHANGED_TITLE: &str = "the server's key has changed";
+pub fn key_changed_what(host: &str) -> String {
+    format!("{host}'s key isn't the one this computer knows for it, so nothing was sent to it.")
+}
+pub const KEY_CHANGED_WHY: &str = "The server may have been set up again with a new key, or another computer is pretending to be it.";
+pub const KEY_CHANGED_TODO: &str = "Ask whoever runs the server whether its key changed.  If it did, take the old key out in the shell (ssh-keygen -R and the server's name): back here, the key is checked again.";
+pub const KEY_UNKNOWN_TITLE: &str = "the server's key couldn't be checked";
+pub fn key_unknown_what(host: &str) -> String {
+    format!("This stick doesn't know {host}'s key, so it didn't log in.")
+}
+pub const KEY_UNKNOWN_WHY: &str = "The stick only talks to a server whose key you have checked, and it couldn't fetch this one's key to show you.";
+pub const KEY_UNKNOWN_TODO: &str = "Try again: the server's key is asked for first.  The shell can show what the server says.";
+pub const BTN_USE_KEY: &str = "Use a key file";
+pub const HOSTKEY_ASKING_TITLE: &str = "Asking the server";
+pub fn hostkey_asking(host: &str) -> String {
+    format!("Asking {host} for its key ...")
+}
+pub fn hostkey_title(host: &str) -> String {
+    format!("Is this {host}?")
+}
+pub fn hostkey_text(host: &str, fingerprint: &str, server_file: &str) -> String {
+    format!(
+        "This computer has never talked to {host} before.  {host} says its fingerprint is:\n\n  {fingerprint}\n\nTo check it, run this on {host} itself, or ask whoever runs it:\n\n  ssh-keygen -lf {server_file}\n\nIf the two match, answer Yes.  If they don't, something may be pretending to be {host}: answer No, and nothing is sent to it."
+    )
+}
+pub const BTN_THEY_MATCH: &str = "Yes, they match";
+pub const HOSTKEY_KEYS: &str = "Tab: buttons | Enter: press | Esc: no";
+pub const HOSTKEY_NOT_KEPT: &str = "the server's key couldn't be kept";
+pub const HOSTKEY_NO_HOME: &str = "This system doesn't say where root's known_hosts file is.";
+pub fn login_title(host: &str) -> String {
+    format!("Log in to {host}")
+}
+pub fn login_text(host: &str, user: &str) -> String {
+    format!("bko-rescue logs in to {host} with an SSH key, never a password.  Type the path of the private key file that logs in as {user} (one without a passphrase), for example on a USB stick mounted from the shell:")
+}
+pub const LOGIN_AFTER: &str = "The key is copied into this session's memory, used only to read the backups, and wiped when bko-rescue ends.  An empty field: root's own keys only.";
+pub const KEY_NOT_ABSOLUTE: &str = "Type the whole path, from /.";
+pub const KEY_UNREADABLE: &str = "That file can't be read.";
+pub const KEY_TOO_BIG: &str = "That file is too big to be a key.";
+pub const KEY_PUBLIC: &str = "That's a public key: give the private key beside it (the same name without .pub).";
+pub const KEY_NOT_KEY: &str = "That isn't a private key file.";
+pub const KEY_PASSPHRASE: &str = "ssh can't use that key as it is: it has a passphrase, or ssh can't read it.  bko-rescue takes a key without a passphrase.";
 pub fn mismatch_what(name: &str) -> String {
     format!("These aren't the backups the stick knows for {name}: the repository's ID isn't the one in its settings.")
 }
@@ -1544,7 +1592,7 @@ pub const ALL: &[&str] = &[
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
     WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
-    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, MISMATCH_WHY,
+    UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
     MISMATCH_TODO, MISMATCH_TITLE, ERROR_WHY, ERROR_TODO, ERROR_TITLE, UNREADABLE_LIST, MAKING_REPORT_TITLE, MAKING_REPORT,
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
@@ -1576,6 +1624,14 @@ mod tests {
             layout_from_old(Some("22 Nov 2026 01:00 UTC")),
             layout_from_old(None),
             network_text("x", "y"),
+            login_refused_what("nas.local", "root"),
+            key_changed_what("nas.local"),
+            key_unknown_what("nas.local"),
+            hostkey_asking("nas.local"),
+            hostkey_title("nas.local"),
+            hostkey_text("nas.local", "SHA256:x", "/etc/ssh/ssh_host_ed25519_key.pub"),
+            login_title("nas.local"),
+            login_text("nas.local", "root"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
             stop_text("lovelace", true),

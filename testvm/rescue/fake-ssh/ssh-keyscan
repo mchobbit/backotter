@@ -1,0 +1,5 @@
+#!/bin/sh
+# A fake ssh-keyscan, first on app-test.py's PATH: the fake servers have
+# no keys to give, so bko-rescue's host-key check (src/app/hostkey.rs)
+# finds none and asks nothing, and no run reaches a real server.  POSIX sh.
+exit 1

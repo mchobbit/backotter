@@ -5,6 +5,12 @@
 //! bko-rescue only ever reads the repository: `rustic-bko cat config`
 //! (its ID, checked against the stick's) and `rustic-bko snapshots
 //! --json`, each with `--password-file` in the session's directory.
+//!
+//! rustic-bko has no `sftp:` backend of its own: an sftp address goes
+//! to opendal's sftp service (`--repository opendal:sftp`), its options
+//! in `OPENDAL_*` variables (rustic's `process_config`): the endpoint,
+//! the root, the user, the key file the user gave, and the strict
+//! known-hosts check (`sftp_env`).
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -25,6 +31,9 @@ pub const RUN_MS: u64 = 300_000;
 /// The fewest hex digits of the stick's repository ID compared: a
 /// shorter one says nothing, and is skipped.
 pub const ID_MIN: usize = 8;
+/// rustic-bko's repository for an sftp address: opendal's sftp service,
+/// its options in the environment (`sftp_env`).
+pub const SFTP_REPOSITORY: &str = "opendal:sftp";
 
 /// What rustic-bko's standard error says, matched in this order, case
 /// aside: the first code whose words are in it.  rustic_core's wrong
@@ -32,7 +41,17 @@ pub const ID_MIN: usize = 8;
 /// password"); the others are ssh's, opendal's and the OS's words.
 pub const MARKERS: &[(Code, &[&str])] = &[
     (Code::WrongPassword, &["c002", "no suitable key found", "incorrect password"]),
-    (Code::LoginFailed, &["host key verification failed", "permission denied", "authentication failed", "too many authentication failures", "no matching host key"]),
+    (
+        Code::LoginFailed,
+        &[
+            "host key verification failed",
+            "remote host identification has changed",
+            "permission denied",
+            "authentication failed",
+            "too many authentication failures",
+            "no matching host key",
+        ],
+    ),
     (
         Code::Unreachable,
         &[
@@ -109,6 +128,8 @@ pub fn place(url: &str) -> Option<Place> {
     }
     let hostport = match auth.rsplit_once('@') {
         Some((user, _)) if user.contains(':') => return None,
+        // An sftp login name goes to ssh: a plain one only.
+        Some((user, _)) if url.starts_with("sftp://") && !plain_user(user) => return None,
         Some((_, hp)) => hp,
         None => auth,
     };
@@ -127,21 +148,102 @@ pub fn place(url: &str) -> Option<Place> {
             None => (hostport.to_string(), default_port),
         },
     };
-    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
+    if host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
         return None;
     }
     Some(Place { url: url.to_string(), host: Some(host), port })
 }
 
+/// A login name ssh takes as it is: letters, digits, `.`, `_`, `-`, not
+/// first.
+fn plain_user(u: &str) -> bool {
+    !u.is_empty() && u.len() <= 64 && !u.starts_with('-') && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// An sftp address, as opendal's sftp service takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sftp {
+    /// The login name in the address; None: ssh's own (root's).
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+    /// The folder, from `/`: opendal's root is always from `/` (unlike
+    /// restic's `sftp://`, whose path is from the login's home).
+    pub root: String,
+}
+
+/// `sftp://[user@]host[:port]/path`'s parts; None for any other address.
+pub fn sftp(url: &str) -> Option<Sftp> {
+    let p = place(url)?;
+    let rest = p.url.strip_prefix("sftp://")?;
+    let (auth, path) = rest.split_once('/')?;
+    let user = auth.rsplit_once('@').map(|(u, _)| u.to_string());
+    Some(Sftp { user, host: p.host?, port: p.port, root: format!("/{}", path.trim_start_matches('/')) })
+}
+
+/// The variables rustic-bko's opendal sftp service reads (`OPENDAL_` and
+/// the option's name): the endpoint with its port always (opendal's ssh
+/// takes `ssh://HOST:PORT`, a bare IPv6 address included, the port after
+/// its last colon), the root, the user, the key file, and strict
+/// known-hosts checking (ssh never adds a key itself: the host-key
+/// screen does, hostkey.rs).  A path, never a secret: the key stays in
+/// its file.
+pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("OPENDAL_ENDPOINT".to_string(), format!("ssh://{}:{}", s.host, s.port)),
+        ("OPENDAL_ROOT".to_string(), s.root.clone()),
+        ("OPENDAL_KNOWN_HOSTS_STRATEGY".to_string(), "strict".to_string()),
+    ];
+    if let Some(u) = &s.user {
+        v.push(("OPENDAL_USER".to_string(), u.clone()));
+    }
+    if let Some(k) = key {
+        v.push(("OPENDAL_KEY".to_string(), k.display().to_string()));
+    }
+    v
+}
+
 /// rustic-bko's command line for `what` (`cat config`, `snapshots
-/// --json`) on the repository.
-pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize) -> Cmd {
-    let mut a: Vec<OsString> = vec!["--repository".into(), url.into(), "--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()];
+/// --json`) on the repository; an sftp one's through opendal, with the
+/// key file the user gave, if any (`sftp_env`).
+pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>) -> Cmd {
+    let sf = sftp(url);
+    let repo = if sf.is_some() { SFTP_REPOSITORY } else { url };
+    let mut a: Vec<OsString> = vec!["--repository".into(), repo.into(), "--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()];
     a.extend(what.iter().map(OsString::from));
     let mut c = Cmd::new(rustic, a);
+    if let Some(s) = &sf {
+        c.env = sftp_env(s, key);
+    }
     c.stdout_max = max;
     c.timeout_ms = RUN_MS;
     c
+}
+
+/// Why an sftp login failed, from ssh's words in rustic-bko's error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginWhy {
+    /// The server's key isn't the one this computer knows for it.
+    KeyChanged,
+    /// No key is known for it (strict checking: ssh never asks).
+    KeyUnknown,
+    /// The server refused every key: it wants a password, or another key.
+    Refused,
+    Other,
+}
+
+/// ssh's words, matched in this order, case aside.
+pub fn login_why(o: &Output) -> LoginWhy {
+    let e = o.stderr_text().to_lowercase();
+    if e.contains("remote host identification has changed") || (e.contains("host key for") && e.contains("has changed")) {
+        LoginWhy::KeyChanged
+    } else if e.contains("host key is known for") || e.contains("host key verification failed") {
+        LoginWhy::KeyUnknown
+    } else if ["permission denied", "authentication failed", "too many authentication failures"].iter().any(|w| e.contains(w)) {
+        LoginWhy::Refused
+    } else {
+        LoginWhy::Other
+    }
 }
 
 /// Why a run failed, by its exit and text; None when it didn't.
@@ -298,9 +400,59 @@ mod tests {
         assert_eq!(place("rest:https://b.example/x").unwrap().port, 443);
         assert_eq!(place("sftp://[fd00::5]:22/x").unwrap().host.as_deref(), Some("fd00::5"));
         assert_eq!(place("/mnt/backup/repo").unwrap().host, None);
-        for bad in ["", "nas.local/x", "sftp://nas.local", "sftp://nas.local/", "sftp://u:pw@nas/x", "rest:http://u:pw@h/x", "s3:x", "sftp://na s/x", "sftp://nas;rm/x", "ftp://h/x"] {
+        for bad in [
+            "",
+            "nas.local/x",
+            "sftp://nas.local",
+            "sftp://nas.local/",
+            "sftp://u:pw@nas/x",
+            "rest:http://u:pw@h/x",
+            "s3:x",
+            "sftp://na s/x",
+            "sftp://nas;rm/x",
+            "ftp://h/x",
+            "sftp://-oProxyCommand=x/y",
+            "sftp://-x@nas/y",
+            "sftp://a$b@nas/y",
+            "sftp://@nas/y",
+        ] {
             assert_eq!(place(bad), None, "{bad}");
         }
+        assert_eq!(place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn sftp_through_opendal() {
+        let s = sftp("sftp://bko@nas.local:2222/backotter/lovelace").unwrap();
+        assert_eq!(s, Sftp { user: Some("bko".into()), host: "nas.local".into(), port: 2222, root: "/backotter/lovelace".into() });
+        assert_eq!(sftp("sftp://nas.local//srv/bko").unwrap().root, "/srv/bko", "from / either way");
+        assert_eq!(sftp("rest:http://h/x"), None);
+        assert_eq!(sftp("/srv/x"), None);
+        let pw = Path::new("/run/bko-rescue/s-1-0/password");
+        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None);
+        assert_eq!(c.line(), "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config");
+        assert_eq!(
+            c.env,
+            [("OPENDAL_ENDPOINT", "ssh://nas.local:22"), ("OPENDAL_ROOT", "/backotter/lovelace"), ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        // A bare IPv6 address: opendal's ssh takes the port after the last
+        // colon, so the port is always written.
+        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")));
+        let env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(env, ["OPENDAL_ENDPOINT=ssh://fd00::5:22", "OPENDAL_ROOT=/x", "OPENDAL_KNOWN_HOSTS_STRATEGY=strict", "OPENDAL_USER=bko", "OPENDAL_KEY=/run/k/ssh-key"]);
+        // Anything else as it was, no variables.
+        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")));
+        assert!(c.line().contains("--repository rest:https://b.example/x") && c.env.is_empty());
+    }
+
+    #[test]
+    fn why_a_login_failed() {
+        let o = |err: &str| Output { code: Some(1), stderr: err.as_bytes().to_vec(), ..Output::default() };
+        assert_eq!(login_why(&o("failed to connect to the remote host: No ED25519 host key is known for nas.local and you have requested strict checking.\nHost key verification failed.")), LoginWhy::KeyUnknown);
+        assert_eq!(login_why(&o("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.")), LoginWhy::KeyChanged);
+        assert_eq!(login_why(&o("failed to connect to the remote host: bko@nas.local: Permission denied (publickey,password).")), LoginWhy::Refused);
+        assert_eq!(login_why(&o("ssh error")), LoginWhy::Other);
+        assert_eq!(classify(&o("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")), Some(Code::LoginFailed));
     }
 
     #[test]

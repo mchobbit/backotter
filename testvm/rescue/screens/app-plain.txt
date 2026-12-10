@@ -13,6 +13,8 @@ The one you pick is restored onto this computer, so check the name:
 it is the computer's name from when it was backed up.
   t) type a location   s) shell
 Choose [1-3, t, s]: 1
+Asking the server
+Asking nas.local for its key ...
 The backup password
 lovelace's backups are kept on nas.local, at
   sftp://nas.local/backotter/lovelace

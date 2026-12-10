@@ -106,10 +106,14 @@ class Run:
             env["FAKE_BKO_HOLT_STATE"] = os.path.join(self.dir, "state")
         if reach:
             env["BKO_RESCUE_ASSUME_REACHABLE"] = "1"
+        # An ssh-keyscan that finds no key (fake-ssh/): the fake servers
+        # have none, and no run reaches a real one.
+        path = [os.path.join(HERE, "fake-ssh")]
         if fake_mount:
             # A mount that refuses every mount (fake-bin/mount): the
             # restore log's read-write one fails, so the log stays in RAM.
-            env["PATH"] = os.path.join(HERE, "fake-bin") + ":/usr/bin:/bin"
+            path.append(os.path.join(HERE, "fake-bin"))
+        env["PATH"] = ":".join(path + ["/usr/bin", "/bin"])
         self.d = drive.Drive(BIN, ["--holt", HOLT, "--rustic", RUSTIC] + list(args), rows, cols, env, timeout=10)
 
     def says(self, phrase):

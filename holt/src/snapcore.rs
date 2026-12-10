@@ -1051,9 +1051,10 @@ never taken from the command line, so they don't sit in `ps` or a shell's
 history; on a terminal they aren't echoed.  It prints only the first 12
 hex digits of the key file's SHA-256, to tell two keys apart.
 
-OUT is a new or existing regular file, a pipe, a socket, a terminal or
-/dev/null (/dev/stdout on one of those); a symbolic link to a file, a
-file with other hard links, and any other device (a disk) are refused.
+OUT is a new or existing regular file, a pipe, a terminal or /dev/null,
+or /dev/stdout on a pipe, a terminal or /dev/null (on the BSDs and
+illumos, a socket too); a symbolic link to a file, a file with other
+hard links, and any other device (a disk) are refused.
 ";
 
 /// What `recovery-key-file` finds at OUT (or where its link points), or
@@ -1324,8 +1325,9 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         return 2;
     }
     // Otherwise OUT is written as it is when it is a new or existing file,
-    // a pipe, a socket, a terminal or /dev/null (/dev/stdout on any of
-    // those).  A symbolic link to a regular file or to nothing, and a block
+    // a pipe, a terminal or /dev/null, or /dev/stdout on a pipe, a
+    // terminal, /dev/null (or, where its open copies the descriptor, a
+    // socket).  A symbolic link to a regular file or to nothing, and a block
     // device (a typo like /dev/sda would take the key in the disk's first
     // sector), are refused before the key is read; what is opened is
     // checked again, and any other device is refused then

@@ -222,8 +222,10 @@ Read from the code, so the protocol is built on what's there.
   -o DEV` writes a device as it is, by design.  Neither is a `--commit`.
   Since ext-audit 004 both refuse a symbolic link to a regular file and
   an existing regular file with other hard links, and
-  `recovery-key-file` writes only a file, a pipe, a socket, a terminal or
-  /dev/null, every other device refused (below, item 11).
+  `recovery-key-file` writes only a file, a pipe, a terminal or
+  /dev/null (a socket only as /dev/stdout on the BSDs and illumos: by
+  name, or on Linux through /dev/stdout, a socket can't be opened),
+  every other device refused (below, item 11).
 
 ### What the dump records that the screens want
 

@@ -342,6 +342,19 @@ class Screen(unittest.TestCase):
             for text in (f"echo BKO-VGA-0A1B2C3D >{l1.SERIAL_DEV[p]}\n", boot_test.POWEROFF.get(p, "shutdown -p now")):
                 l1.type_keys(lambda s, c, a: None, "/s", text)
 
+    def test_release_nic_reaches_nothing_outside(self):
+        # The release boot types on the screen: its one NIC is slirp with restrict=on (QEMU's
+        # default NIC, which boot-test.py's command gets, reaches the internet), the key login's
+        # hostfwd kept.
+        for ssh in (False, True):
+            args = l1.release_nic(2471, ssh)
+            self.assertEqual(args[0], "-nic")
+            self.assertEqual(len(args), 2)
+            self.assertIn("restrict=on", args[1].split(","))
+            self.assertTrue(args[1].startswith("user,"))
+        self.assertIn("hostfwd=tcp:127.0.0.1:2471-:22", l1.release_nic(2471, True)[1].split(","))
+        self.assertNotIn("model=", l1.release_nic(2471, False)[1])   # (the machine's default model, as before)
+
 
 FAKE_BOOT_TEST = r'''
 import re

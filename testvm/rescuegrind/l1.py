@@ -845,6 +845,16 @@ def release_boot(a, bt, img, firmware, d, zoo, say):
     return {"verdict": v, "why": bad[0] if bad else "", "checks": checks}
 
 
+def release_nic(port, ssh):
+    """The release boot's one NIC: slirp with restrict=on, so that nothing typed on its screen
+    reaches the internet (Haiku's uefi desktop once took the keys into a web browser's search,
+    §15.6); with SSH (key access), the key login's hostfwd.  Without SSH, the machine's default
+    model, as QEMU's default NIC (which boot-test.py's command would get) has."""
+    if ssh:
+        return ["-nic", f"user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
+    return ["-nic", "user,restrict=on"]
+
+
 def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
     plat = a.platform
     port = free_port()
@@ -881,8 +891,7 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
     if plat in SECOND_SERIAL:
         marklog = os.path.join(d, "serial2.log")
         cmd += ["-serial", f"file:{marklog}"]
-    if ssh:
-        cmd += ["-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
+    cmd += release_nic(port, ssh is not None)
     if zoo:
         extra, st["ovl"] = bt.zoo_guard.overlays(zoo, tmp)
         cmd += extra

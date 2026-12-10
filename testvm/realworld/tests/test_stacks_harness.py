@@ -3,11 +3,14 @@
     python3 -m unittest discover -s testvm/realworld/tests
 """
 
+import argparse
 import importlib.machinery
 import importlib.util
 import os
 import shutil
+import sys
 import tempfile
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +52,143 @@ class RestorePassphraseTest(unittest.TestCase):
 
     def test_none(self):
         self.assertEqual(sbq.restore_key_args(self.gdir), "")
+
+
+class Q41FreesAsItGoesTest(unittest.TestCase):
+    """N5 (2026-12-10): Q41 zfsmirror peaked at 30.0 GiB under a 17 GiB reservation and
+    filled cinqcent's RAM disk: every backup and restore of a guest stayed until the guest
+    ended.  Now each restore's disks go when it ends, and a backup's files once its last
+    restore has run, so a guest holds one backup and one restore at most."""
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="sbq-q41-")
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.devnull = open(os.devnull, "w")
+        self.addCleanup(self.devnull.close)
+        self._stdout, sys.stdout = sys.stdout, self.devnull
+        self.addCleanup(setattr, sys, "stdout", self._stdout)
+        self.res = sbq.Results(self.work)
+        self.seen = []          # (step, the WORK_DIR files then)
+        self.fail_at = None     # a restore's ONTO+DROP that fails
+        for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
+                           ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
+            self.addCleanup(setattr, sbq, name, getattr(sbq, name))
+            setattr(sbq, name, fake)
+        self.addCleanup(setattr, sbq, "JANITOR", sbq.JANITOR)
+
+    def janitor(self, keep_failed=False, keep_max=None):
+        a = argparse.Namespace(work=self.work, keep_failed=keep_failed, keep_max=keep_max, work_max=None,
+                               vms=self.work)
+        sbq.JANITOR = sbq.Janitor(a, self.res)
+        self.addCleanup(sbq.JANITOR.stop.set)
+        return a
+
+    def files(self):
+        return sorted(f for f in os.listdir(self.work) if f.endswith((".qcow2", ".fd")))
+
+    def touch(self, name):
+        with open(os.path.join(self.work, name), "wb") as f:
+            f.write(b"x" * 4096)
+
+    def rt_backup(self, a, res, case, g, drop=(), baseline=False):
+        who = sbq.stack_who(g, drop)
+        self.seen.append((f"backup {who}", self.files()))
+        for n in ("stick", "d0", "d0-run"):
+            self.touch(f"{case.lower()}-{who}-{n}.qcow2")
+        return {"id": "abc"}, ""
+
+    def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
+                   before_tsv=None, before_root=None):
+        who = sbq.stack_who(g, drop)
+        onto = (0, 1) if onto is None else onto
+        rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
+        self.seen.append((f"restore {rtag}", self.files()))
+        for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
+            self.touch(f"{rtag}-{n}")
+        if self.fail_at == rtag:
+            res.check(case, False, "a restore fails")
+        return ""
+
+    def run_guest(self, a):
+        m = sbq.JANITOR.mark("Q41")
+        sbq.q41_guest(a, self.res, "Q41", "zm", (), ())
+        sbq.JANITOR.done(("Q41",), "q41-zm-*.qcow2", "q41-zm-*.fd", since=m)
+
+    def test_one_backup_and_one_restore_at_most(self):
+        a = self.janitor()
+        self.run_guest(a)
+        steps = dict(self.seen)
+        # The second restore starts without the first's disks.
+        self.assertFalse([f for f in steps["restore q41-zm-drop1-onto0"] if "-onto01-" in f])
+        # Disk 0's backup starts without disk 1's backup or restores.
+        self.assertFalse([f for f in steps["backup zm-drop0"] if "drop1" in f])
+        self.assertEqual(self.files(), [])
+
+    def test_failed_restore_kept_with_its_backup(self):
+        a = self.janitor(keep_failed=True)
+        self.fail_at = "q41-zm-drop1-onto01"
+        self.run_guest(a)
+        left = self.files()
+        # The failed restore's files and the backup its stick overlays need stay; the
+        # restore that passed after it, and disk 0's (passed) backup, go.
+        self.assertIn("q41-zm-drop1-onto01-r0.qcow2", left)
+        self.assertIn("q41-zm-drop1-stick.qcow2", left)
+        self.assertFalse([f for f in left if "-onto0-" in f or "drop0" in f], left)
+
+
+class WorkBoundTest(unittest.TestCase):
+    """N5's bound: WORK_DIR over --work-max (the run's cmp-run.sh --reserve D), or its
+    filesystem under MIN_FREE_BYTES free, stops the run: every guest killed, no VM started
+    again, and every disk image deleted at the end, --keep-failed or not."""
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="sbq-bound-")
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.devnull = open(os.devnull, "w")
+        self.addCleanup(self.devnull.close)
+        self._stdout, sys.stdout = sys.stdout, self.devnull
+        self.addCleanup(setattr, sys, "stdout", self._stdout)
+        self.res = sbq.Results(self.work)
+        self.addCleanup(setattr, sbq, "JANITOR", sbq.JANITOR)
+        self.addCleanup(setattr, sbq, "MIN_FREE_BYTES", sbq.MIN_FREE_BYTES)
+
+    def janitor(self, work_max=None, keep_failed=True):
+        a = argparse.Namespace(work=self.work, keep_failed=keep_failed, keep_max=None, work_max=work_max)
+        sbq.JANITOR = jan = sbq.Janitor(a, self.res)
+        jan.stop.set()          # no sampler: measure() by hand
+        return a, jan
+
+    def touch(self, name, size):
+        with open(os.path.join(self.work, name), "wb") as f:
+            f.write(b"x" * size)
+
+    def test_under_bound(self):
+        _, jan = self.janitor(work_max=1)
+        self.touch("q41-a-r0.qcow2", 1 << 20)
+        jan.measure()
+        self.assertEqual(jan.over, "")
+
+    def test_over_work_max_stops_the_run(self):
+        a, jan = self.janitor(work_max=1 / 1024)       # 1 MiB
+        self.touch("q41-a-r0.qcow2", 2 << 20)
+        jan.measure()
+        self.assertIn("--work-max", jan.over)
+        with self.assertRaises(sbq.WorkFull):
+            sbq.VM(a, "x", [])
+        jan.finish(crashed=True)
+        self.assertFalse(os.path.exists(os.path.join(self.work, "q41-a-r0.qcow2")))
+
+    def test_low_free_space_stops_the_run(self):
+        _, jan = self.janitor()
+        sbq.MIN_FREE_BYTES = 1 << 62
+        jan.measure()
+        self.assertIn("free", jan.over)
+
+    def test_crash_without_bound_keeps_with_keep_failed(self):
+        _, jan = self.janitor()
+        self.touch("q41-a-r0.qcow2", 4096)
+        jan.finish(crashed=True)
+        self.assertTrue(os.path.exists(os.path.join(self.work, "q41-a-r0.qcow2")))
 
 
 if __name__ == "__main__":

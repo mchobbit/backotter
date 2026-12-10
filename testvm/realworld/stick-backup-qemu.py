@@ -3,6 +3,7 @@
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
+                            [--work-max GIB]
                             [--vms DIR] [--stack-guests G1,G2,...] [--roundtrip-guests G1,G2,...]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
@@ -162,7 +163,8 @@ guest's id_ed25519; boot D opens them read-only on the stick again:
   Q41 D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out;
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
       restored whole, booted with every member (/proc/mdstat, zpool status); onto the
-      disks the backup has: DEGRADED typed, built degraded, booted
+      disks the backup has: DEGRADED typed, built degraded, booted; each restore's disks
+      deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
       enrolment to make again (confirm screen, result screen)
@@ -205,10 +207,24 @@ GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
 (docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
 neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
-cases (Q5, Q35-Q42) hold one guest's files at a time: one guest at most 7.4
-GiB with the bases (Q40 leap16, 2026-12-10), so `--reserve 9 8` without
---keep-failed, and with it `--reserve D 8` and `--keep-max` D - 9 (`--reserve
-17 8 ... --keep-failed --keep-max 8`).
+cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
+backup and one restore of it at most: a restore's disks go when it ends, a
+backup's after its last restore (N5).  Q40 leap16 peaked at 7.4 GiB with the
+bases (2026-12-10); Q41 ubuntu26-zfsmirror at 30.0 GiB when all its backups and
+restores stayed until it ended (it filled cinqcent's RAM disk), and its peak now
+(a backup and a whole restore onto both disks) is still to be measured: each
+guest's is logged when it ends ("WORK_DIR's peak since the mark").  So
+`--reserve 9 8` without --keep-failed for Q5 and Q35-Q40, and with it
+`--reserve D 8` and `--keep-max` D - 9 (`--reserve 17 8 ... --keep-failed
+--keep-max 8`), until Q41's peak is known.
+
+--work-max GIB bounds the run: give it the D of its `cmp-run.sh --reserve D M`
+(cmp-run.sh doesn't pass its figures on).  Once WORK_DIR holds more than that,
+or its filesystem (the RAM disk other jobs share) has under 1 GiB free
+(MIN_FREE_BYTES), every guest is killed, no VM starts again, and the run ends
+with every disk image deleted, --keep-failed or not: it stops rather than
+outgrow its reservation or fill the RAM disk.  WORK_DIR is sampled every
+second, so a fast writer may pass the bound by what it writes in one.
 
 Give cmp-run.sh this script by its absolute path: `cmp-run.sh --reserve` runs
 CMD in ~/backotter-work, so a relative path runs that tree's copy (the
@@ -270,18 +286,36 @@ BASES = ("stick.raw", "image-sector0", "small-base.qcow2", "q10-base.qcow2", "fo
          "rt-stick0.qcow2")
 
 
+# The least room WORK_DIR's filesystem (the shared RAM disk) may have left: below it the
+# run stops (Janitor.measure), before another session's job hits ENOSPC (N5, 2026-12-10).
+MIN_FREE_BYTES = 1 << 30
+
+
+class WorkFull(RuntimeError):
+    """WORK_DIR went over its bound (Janitor.over): no VM starts again, the run ends."""
+
+
 class Janitor:
     """Frees each case's big files when it ends, and measures WORK_DIR's peak use.
 
     A case's files are its disk images and overlays (never its logs).  With
     --keep-failed a failed case keeps them, and then no base is deleted: the
-    kept overlays are made over them."""
+    kept overlays are made over them.
+
+    The bound (N5): once WORK_DIR holds more than --work-max GiB, or its filesystem
+    has under MIN_FREE_BYTES free, every guest is killed, no VM starts again (WorkFull)
+    and the run ends with every disk image deleted, --keep-failed or not."""
 
     def __init__(self, a: argparse.Namespace, res: "Results"):
         self.a, self.res = a, res
         self.kept: list[str] = []
         self.case = "setup"
         self.peak, self.peak_at, self.peak_case = 0, "", ""
+        self.peaks: dict[int, int] = {}     # an open mark's peak, by its "peak" key
+        self.lock = threading.Lock()
+        wm = getattr(a, "work_max", None)
+        self.limit = int(wm * 2**30) if wm else None
+        self.over = ""
         self.stop = threading.Event()
         threading.Thread(target=self._sample, daemon=True).start()
 
@@ -297,10 +331,37 @@ class Janitor:
         return n
 
     def _sample(self) -> None:
-        while not self.stop.wait(2):
-            n = self.used()
-            if n > self.peak:
-                self.peak, self.peak_at, self.peak_case = n, time.strftime("%H:%M:%S"), self.case
+        while not self.stop.wait(1):
+            self.measure()
+
+    def over_bound(self, n: int) -> str:
+        """Why WORK_DIR, holding N bytes, is over its bound; "" when it isn't."""
+        if self.limit is not None and n > self.limit:
+            return f"WORK_DIR holds {n / 2**30:.1f} GiB, over --work-max {self.a.work_max:g} GiB"
+        try:
+            st = os.statvfs(self.a.work)
+        except OSError:
+            return ""
+        free = st.f_bavail * st.f_frsize
+        if free < MIN_FREE_BYTES:
+            return f"{self.a.work}'s filesystem has {free / 2**30:.1f} GiB free, under {MIN_FREE_BYTES / 2**30:g} GiB"
+        return ""
+
+    def measure(self) -> int:
+        """WORK_DIR's use now, into the peaks; over the bound, every guest killed."""
+        n = self.used()
+        if n > self.peak:
+            self.peak, self.peak_at, self.peak_case = n, time.strftime("%H:%M:%S"), self.case
+        with self.lock:
+            for k, v in self.peaks.items():
+                self.peaks[k] = max(v, n)
+        why = "" if self.over else self.over_bound(n)
+        if why:
+            self.over = why
+            log(f"STOP ({self.case}): {why}: every guest killed, no VM starts again, the run ends")
+            for v in list(VM.running):
+                v.kill()
+        return n
 
     def _rm(self, paths: list[str]) -> None:
         freed, gone = 0, []
@@ -317,8 +378,13 @@ class Janitor:
 
     def mark(self, *cases: str) -> dict[str, int]:
         """The failures CASES have so far: done's SINCE, for a part of a case (one guest
-        of Q35-Q41), so that only that part's own failures keep its files."""
-        return {c: len(self.res.fails.get(c, [])) for c in cases}
+        of Q35-Q41), so that only that part's own failures keep its files.  Starts the
+        part's peak of WORK_DIR's use (its "peak" key; logged by done)."""
+        n = self.used()
+        with self.lock:
+            k = max(self.peaks, default=0) + 1
+            self.peaks[k] = n
+        return {c: len(self.res.fails.get(c, [])) for c in cases} | {"peak": k}
 
     def _bytes(self, paths: list[str]) -> int:
         n = 0
@@ -338,7 +404,12 @@ class Janitor:
         paths = sorted({p for pat in patterns for p in glob.glob(os.path.join(self.a.work, pat))
                         if os.path.basename(p) not in BASES and p not in kept})
         failed = [c for c in cases if len(self.res.fails.get(c, [])) > (since or {}).get(c, 0)]
-        if failed and self.a.keep_failed and paths:
+        if since is not None and "peak" in since:
+            with self.lock:
+                peak = self.peaks.pop(since["peak"], 0)
+            peak = max(peak, self.used())
+            log(f"   WORK_DIR's peak since the mark: {peak / 2**30:.1f} GiB")
+        if failed and self.a.keep_failed and paths and not self.over:
             limit = getattr(self.a, "keep_max", None)
             if limit is not None and self._bytes(self.kept + paths) > limit * 2**30:
                 log(f"   not kept for {','.join(failed)}: over --keep-max {limit:g} GiB "
@@ -361,9 +432,11 @@ class Janitor:
         n = self.used()
         if n > self.peak:
             self.peak, self.peak_at, self.peak_case = n, time.strftime("%H:%M:%S"), self.case
-        if crashed and self.a.keep_failed:
+        if crashed and self.a.keep_failed and not self.over:
             log("   the run crashed: every file kept (--keep-failed)")
         elif crashed:
+            if self.over and self.a.keep_failed:
+                log("   over its bound: every disk image deleted, --keep-failed or not")
             self._rm(sorted(set(glob.glob(os.path.join(self.a.work, "*.qcow2")) + glob.glob(os.path.join(self.a.work, "*.raw"))
                                 + [os.path.join(self.a.work, b) for b in BASES])))
         else:
@@ -384,7 +457,10 @@ class VM:
         """SERIAL: the serial console takes input (type) and is watched (expect).  A BIOS
         boot (not UEFI) runs with graphics=off, so that SeaBIOS copies the screen (GRUB's
         menu) to the serial console, as OVMF does.  WRAP: a command QEMU's runs under
-        (testvm/console-boot.py LOG KEY --, which owns the serial console then: not SERIAL)."""
+        (testvm/console-boot.py LOG KEY --, which owns the serial console then: not SERIAL).
+        Raises WorkFull once WORK_DIR is over its bound (Janitor.over)."""
+        if JANITOR is not None and JANITOR.over:
+            raise WorkFull(JANITOR.over)
         self.a, self.name, self.port = a, name, port or a.port
         # The serial console's output (all of it), and how far expect has read.
         self.out, self.seen, self.eof = b"", 0, False
@@ -825,10 +901,15 @@ def main() -> int:
     ap.add_argument("--keep-max", type=float, metavar="GIB",
                     help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
                     "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve")
+    ap.add_argument("--work-max", type=float, metavar="GIB",
+                    help="stop the run (every guest killed, every disk image deleted) once WORK_DIR holds "
+                    "more than GIB: the D of its cmp-run.sh --reserve D M")
     a = ap.parse_args()
     log(f"this checkout: {REPO}")
     if a.keep_max is not None and not a.keep_failed:
         ap.error("--keep-max needs --keep-failed")
+    if a.work_max is not None and a.keep_max is not None and a.keep_max >= a.work_max:
+        ap.error("--keep-max must be under --work-max")
     a.holt_only_disk = False
     if a.holt:
         a.holt = os.path.abspath(a.holt)
@@ -3581,11 +3662,26 @@ def q40(a: argparse.Namespace, res: Results) -> None:
 
 def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tuple[str, ...],
               part: tuple[str, ...]) -> None:
-    """Q41 for guest G: its backups and restores (q41's docstring)."""
-    facts, _ = rt_backup(a, res, case, g, drop=(1,))
-    if not facts.get("id"):
-        return
+    """Q41 for guest G: its backups and restores (q41's docstring).  Each restore's files go
+    when it ends, and a backup's once its last restore has run (pass or fail, as JANITOR.done
+    decides), so the guest holds one backup and one restore at most (N5, 2026-12-10:
+    everything stayed until the guest ended, 30.0 GiB for ubuntu26-zfsmirror)."""
     n = len(spike().guest_disks(os.path.join(a.vms, g), g))
+
+    def restore(drop: tuple[int, ...], onto: tuple[int, ...] | None = None, **kw) -> str:
+        m = JANITOR.mark(case)
+        try:
+            return rt_restore(a, res, case, g, drop=drop, onto=onto, **kw)
+        finally:
+            digits = "".join(map(str, range(n) if onto is None else onto))
+            stem = f"{case.lower()}-{stack_who(g, drop)}-onto{digits}"
+            JANITOR.done((case,), f"{stem}-*.qcow2", f"{stem}-*.fd", since=m)
+
+    def backup_done(drop: tuple[int, ...], m: dict[str, int]) -> None:
+        # The backup's stick and disk overlays (a kept restore's stick overlays need them:
+        # a failed restore since M keeps them too, with --keep-failed).
+        stem = f"{case.lower()}-{stack_who(g, drop)}"
+        JANITOR.done((case,), f"{stem}-*.qcow2", f"{stem}-*.fd", since=m)
 
     def checks(pats: tuple[str, ...], degraded: bool, who: str):
         def f(text: str) -> None:
@@ -3595,21 +3691,32 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
                 res.check(case, "DEGRADED" not in text and "_" not in "".join(re.findall(r"\[[U_]+\]", text)),
                           f"{who}: nothing degraded in /proc/mdstat or zpool status")
         return f
-    out = rt_restore(a, res, case, g, drop=(1,), pre="1\n",
-                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                     booted=checks(whole, False, f"{g} whole"))
-    res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
-    rt_restore(a, res, case, g, drop=(1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
-               want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
-               booted=checks(part, True, f"{g} degraded"))
+    m = JANITOR.mark(case)
+    try:
+        facts, _ = rt_backup(a, res, case, g, drop=(1,))
+        if not facts.get("id"):
+            return
+        out = restore((1,), pre="1\n",
+                      want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                      booted=checks(whole, False, f"{g} whole"))
+        res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
+        restore((1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
+                want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
+                booted=checks(part, True, f"{g} degraded"))
+    finally:
+        backup_done((1,), m)
     # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
     # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
     # boots with /boot/efi mounted.
-    facts, _ = rt_backup(a, res, case, g, drop=(0,))
-    if facts.get("id"):
-        rt_restore(a, res, case, g, drop=(0,), pre="1\n",
-                   want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                   booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
+    m = JANITOR.mark(case)
+    try:
+        facts, _ = rt_backup(a, res, case, g, drop=(0,))
+        if facts.get("id"):
+            restore((0,), pre="1\n",
+                    want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                    booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
+    finally:
+        backup_done((0,), m)
 
 
 def q41(a: argparse.Namespace, res: Results) -> None:
@@ -3688,6 +3795,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         sys.exit(main())
+    except WorkFull as e:
+        log(f"STOPPED: {e}")
+        sys.exit(1)
     finally:
         # A crash mustn't leave a guest running.
         for v in VM.running:

@@ -4214,10 +4214,12 @@ def main():
         if not m:
             idbad.append("--new-uuids, and no identifier changed")
     # md: "active" is "clean" with writes in flight (it turns clean after
-    # safe_mode_delay idle), so either is a running, healthy array.
+    # safe_mode_delay idle), "write-pending" active with its superblock write
+    # in flight, so each is a running, healthy array. Stopped, suspended or
+    # read-only states (inactive, readonly, read-auto ...) are compared.
     for m in (a, b):
         for k, v in m.items():
-            if k.endswith(".md.array_state") and v in ("active", "clean", "active-idle"):
+            if k.endswith(".md.array_state") and v in ("active", "clean", "active-idle", "write-pending"):
                 m[k] = "clean (or active)"
     real, ignored = [], {}
     port_moves = set()

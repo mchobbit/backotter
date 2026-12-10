@@ -1050,14 +1050,34 @@ its LUKS2 keyslot holds to OUT (mode 0600), for `cryptsetup open
 never taken from the command line, so they don't sit in `ps` or a shell's
 history; on a terminal they aren't echoed.  It prints only the first 12
 hex digits of the key file's SHA-256, to tell two keys apart.
+
+OUT is a new or existing regular file, a pipe, a terminal or /dev/null,
+or /dev/stdout on a pipe, a terminal or /dev/null (on the BSDs and
+illumos, a socket too); a symbolic link to a file, a file with other
+hard links, and any other device (a disk) are refused.
 ";
 
-/// What `recovery-key-file` finds at OUT (or where its link points).
+/// What `recovery-key-file` finds at OUT (or where its link points), or
+/// what it opened there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum OutKind {
     Missing,
     File,
+    Fifo,
+    Socket,
+    /// A character device as a name shows it: a terminal, /dev/null or
+    /// another device, told apart only once opened (`opened_kind`).
+    Char,
+    /// A character device whose descriptor is a terminal (isatty).
+    Tty,
+    /// The character device /dev/null is (its rdev).
+    Null,
     Block,
+    /// Any other character device: a disk on `FreeBSD` and `DragonFly`, a raw
+    /// /dev/rsd0c or /dev/rdsk/* node, a tape, a serial line that isn't a
+    /// terminal.
+    Device,
+    /// A directory, or a kind none of the above is.
     Other,
 }
 
@@ -1066,10 +1086,45 @@ fn out_kind(m: &std::fs::Metadata) -> OutKind {
     let t = m.file_type();
     if t.is_file() {
         OutKind::File
+    } else if t.is_fifo() {
+        OutKind::Fifo
+    } else if t.is_socket() {
+        OutKind::Socket
+    } else if t.is_char_device() {
+        OutKind::Char
     } else if t.is_block_device() {
         OutKind::Block
     } else {
         OutKind::Other
+    }
+}
+
+/// A character device's kind from its descriptor: TTY whether it is a
+/// terminal, RDEV its device number, NULL /dev/null's (None: none found).
+fn char_kind(tty: bool, rdev: u64, null: Option<u64>) -> OutKind {
+    if tty {
+        OutKind::Tty
+    } else if null == Some(rdev) {
+        OutKind::Null
+    } else {
+        OutKind::Device
+    }
+}
+
+/// What OUT's descriptor F (whose fstat is M) is: `out_kind`, a character
+/// device told apart as a terminal, /dev/null or another device.
+fn opened_kind(f: &std::fs::File, m: &std::fs::Metadata) -> OutKind {
+    use std::io::IsTerminal;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    match out_kind(m) {
+        OutKind::Char => {
+            let null = std::fs::metadata("/dev/null")
+                .ok()
+                .filter(|n| n.file_type().is_char_device())
+                .map(|n| n.rdev());
+            char_kind(f.is_terminal(), m.rdev(), null)
+        }
+        k => k,
     }
 }
 
@@ -1091,12 +1146,17 @@ fn out_refusal(link: bool, target: OutKind) -> Option<&'static str> {
     }
 }
 
-/// Whether something is at OUT; Err when it is refused (`out_refusal`, or
-/// a link whose target can't be looked at).
+/// Whether something is at OUT; Err when it is refused (`out_refusal`, a
+/// link whose target can't be looked at, or a regular file with other hard
+/// links: asked again of what is opened).
 fn out_seen(out: &str) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
     let Ok(l) = std::fs::symlink_metadata(out) else {
         return Ok(false);
     };
+    if l.is_file() && l.nlink() > 1 {
+        return Err(HARD_LINKED.to_string());
+    }
     let link = l.file_type().is_symlink();
     let target = if link {
         match std::fs::metadata(out) {
@@ -1118,28 +1178,51 @@ fn out_seen(out: &str) -> Result<bool, String> {
 }
 
 /// Why `write_key` won't write what it opened at an OUT that was there
-/// (ext-audit 004): OPENED is the descriptor's kind and (dev, ino), NOW the
-/// lstat of OUT after the open (a link?, dev, ino).  A block device is
-/// refused, and a regular file that isn't OUT's own (through a link, a name
-/// swapped while it was opened, or /dev/stdout with that descriptor on a
-/// file).  Anything else is written as it is, with no comparison: opening
-/// /dev/stdout or /dev/fd/N on the BSDs and illumos copies the descriptor,
-/// whose (dev, ino) is the pipe's or terminal's, never the /dev node's.
+/// (ext-audit 004): OPENED is the descriptor's kind (`opened_kind`), (dev,
+/// ino) and link count, NOW the lstat of OUT after the open (a link?, dev,
+/// ino).
+/// Only what OUT may be is written (the user's decision, 2026-12-06): a
+/// regular file that is OUT's own, a pipe, a socket, a terminal or
+/// /dev/null.  Refused: a block device, any other character device (a
+/// `FreeBSD` or `DragonFly` disk, a raw disk node elsewhere), anything else
+/// (a directory), and a regular file that isn't OUT's own (through a
+/// link, a name swapped while it was opened, or /dev/stdout with that
+/// descriptor on a file), or OUT's own with other hard links (the user's
+/// decision, 2026-12-06: another name for it could be anyone's, and would
+/// read the key).  A pipe, socket, terminal or /dev/null is
+/// written with no comparison: opening /dev/stdout or /dev/fd/N on the
+/// BSDs and illumos copies the descriptor, whose (dev, ino) is the pipe's
+/// or terminal's, never the /dev node's.
 fn opened_refusal(
-    opened: (OutKind, u64, u64),
+    opened: (OutKind, u64, u64, u64),
     now: Option<(bool, u64, u64)>,
 ) -> Option<&'static str> {
     match (opened.0, now) {
         (OutKind::Block, _) => {
             Some("a block device: the key is never written onto a disk (give a file)")
         }
+        (OutKind::Device | OutKind::Char, _) => Some(
+            "a character device that isn't a terminal or /dev/null: the key is never written to a device (give a file)",
+        ),
+        (OutKind::File, Some((false, dev, ino)))
+            if (dev, ino) == (opened.1, opened.2) && opened.3 > 1 =>
+        {
+            Some(HARD_LINKED)
+        }
         (OutKind::File, Some((false, dev, ino))) if (dev, ino) == (opened.1, opened.2) => None,
         (OutKind::File, _) => Some(
             "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
         ),
-        _ => None,
+        (OutKind::Fifo | OutKind::Socket | OutKind::Tty | OutKind::Null, _) => None,
+        (OutKind::Missing | OutKind::Other, _) => Some(
+            "not a regular file, a pipe, a socket, a terminal or /dev/null: not written (give a file)",
+        ),
     }
 }
+
+/// The refusal of an existing regular file with other hard links
+/// (`recovery-key-file` and `report-bug -o`).
+pub(crate) const HARD_LINKED: &str = "a regular file with more than one name (hard links): not written, as another name could be anyone's (give a new name)";
 
 /// Whether OPENED (OUT's descriptor) is standard output's own file, by
 /// (dev, ino): /dev/stdout, /dev/fd/1, or the file or pipe fd 1 is on
@@ -1175,7 +1258,8 @@ fn write_key(out: &str, there: bool, key: &[u8]) -> std::io::Result<bool> {
         let now = std::fs::symlink_metadata(out)
             .ok()
             .map(|l| (l.file_type().is_symlink(), l.dev(), l.ino()));
-        if let Some(why) = opened_refusal((out_kind(&m), m.dev(), m.ino()), now) {
+        let opened = (opened_kind(&f, &m), m.dev(), m.ino(), m.nlink());
+        if let Some(why) = opened_refusal(opened, now) {
             return Err(std::io::Error::other(why));
         }
     }
@@ -1240,11 +1324,13 @@ pub fn recovery_key_main(args: &[String]) -> u8 {
         );
         return 2;
     }
-    // Otherwise OUT is written as it is (a new or existing file, a pipe,
-    // /dev/stdout on a pipe or terminal, /dev/null), except a symbolic link
-    // to a regular file or to nothing, and a block device (a typo like
-    // /dev/sda would take the key in the disk's first sector): refused
-    // before the key is read, and what is opened is checked again
+    // Otherwise OUT is written as it is when it is a new or existing file,
+    // a pipe, a terminal or /dev/null, or /dev/stdout on a pipe, a
+    // terminal, /dev/null (or, where its open copies the descriptor, a
+    // socket).  A symbolic link to a regular file or to nothing, and a block
+    // device (a typo like /dev/sda would take the key in the disk's first
+    // sector), are refused before the key is read; what is opened is
+    // checked again, and any other device is refused then
     // (`opened_refusal`, ext-audit 004).
     let seen = if new_only {
         false
@@ -1455,6 +1541,10 @@ pub(crate) mod tests {
             (false, OutKind::File, None),
             (false, OutKind::Other, None),
             (true, OutKind::Other, None),
+            (false, OutKind::Fifo, None),
+            // A character device is told apart once opened.
+            (false, OutKind::Char, None),
+            (true, OutKind::Char, None),
             (false, OutKind::Block, Some("a block device")),
             (true, OutKind::Block, Some("a block device")),
             (
@@ -1472,24 +1562,43 @@ pub(crate) mod tests {
         }
         // What was opened (ext-audit 004).
         let file = Some("it opened a regular file that isn't this name's own");
+        let linked = Some("a regular file with more than one name (hard links)");
+        let device = Some("a character device that isn't a terminal or /dev/null");
+        let other = Some("not a regular file, a pipe, a socket, a terminal or /dev/null");
         for (opened, now, refused) in [
-            ((OutKind::File, 1, 2), Some((false, 1, 2)), None),
+            ((OutKind::File, 1, 2, 1), Some((false, 1, 2)), None),
             // Through a link, or a name swapped for another file.
-            ((OutKind::File, 1, 2), Some((true, 1, 9)), file),
-            ((OutKind::File, 1, 2), Some((false, 1, 3)), file),
-            ((OutKind::File, 1, 2), None, file),
-            // A copy of a descriptor (/dev/stdout on the BSDs): a pipe or a
-            // terminal isn't the /dev node, and is written all the same.
-            ((OutKind::Other, 0, 77), Some((false, 5, 6)), None),
-            ((OutKind::Other, 0, 77), Some((true, 5, 6)), None),
-            ((OutKind::Other, 0, 77), None, None),
+            ((OutKind::File, 1, 2, 1), Some((true, 1, 9)), file),
+            ((OutKind::File, 1, 2, 1), Some((false, 1, 3)), file),
+            ((OutKind::File, 1, 2, 1), None, file),
+            // OUT's own, with other hard links (the user's decision,
+            // 2026-12-06); a pipe's count isn't looked at.
+            ((OutKind::File, 1, 2, 2), Some((false, 1, 2)), linked),
+            ((OutKind::File, 1, 2, 3), Some((true, 1, 9)), file),
+            ((OutKind::Fifo, 0, 77, 2), None, None),
+            // A copy of a descriptor (/dev/stdout on the BSDs): a pipe, a
+            // socket or a terminal isn't the /dev node, and is written all
+            // the same; so is /dev/null.
+            ((OutKind::Fifo, 0, 77, 1), Some((false, 5, 6)), None),
+            ((OutKind::Fifo, 0, 77, 1), Some((true, 5, 6)), None),
+            ((OutKind::Fifo, 0, 77, 1), None, None),
+            ((OutKind::Socket, 0, 77, 1), Some((false, 5, 6)), None),
+            ((OutKind::Tty, 5, 77, 1), Some((true, 5, 6)), None),
+            ((OutKind::Null, 5, 6, 1), Some((true, 5, 6)), None),
+            // Any other device (a FreeBSD disk), or a directory: refused
+            // (the user's allow-list, 2026-12-06).
+            ((OutKind::Device, 5, 6, 1), Some((false, 5, 6)), device),
+            ((OutKind::Device, 5, 6, 1), Some((true, 5, 9)), device),
+            ((OutKind::Char, 5, 6, 1), Some((false, 5, 6)), device),
+            ((OutKind::Other, 5, 6, 1), Some((false, 5, 6)), other),
+            ((OutKind::Missing, 5, 6, 1), None, other),
             (
-                (OutKind::Block, 1, 2),
+                (OutKind::Block, 1, 2, 1),
                 Some((false, 1, 2)),
                 Some("a block device"),
             ),
             (
-                (OutKind::Block, 1, 2),
+                (OutKind::Block, 1, 2, 1),
                 Some((true, 1, 9)),
                 Some("a block device"),
             ),
@@ -1524,10 +1633,76 @@ pub(crate) mod tests {
         assert_eq!(out_seen(t.p("/new").to_str().unwrap()), Ok(false));
         let f = t.p("/f");
         std::fs::write(&f, "x").unwrap();
+        assert_eq!(out_seen(f.to_str().unwrap()), Ok(true));
+        // A file with another name: refused before the key is read.
+        std::fs::hard_link(&f, t.p("/f2")).unwrap();
+        assert_eq!(out_seen(f.to_str().unwrap()), Err(HARD_LINKED.to_string()));
+        std::fs::remove_file(t.p("/f2")).unwrap();
         assert_eq!(out_kind(&std::fs::metadata(&f).unwrap()), OutKind::File);
         assert_eq!(
             out_kind(&std::fs::metadata("/dev/null").unwrap()),
+            OutKind::Char
+        );
+        assert_eq!(
+            out_kind(&std::fs::metadata(t.root()).unwrap()),
             OutKind::Other
+        );
+        // (A long temporary path can be past a socket name's limit.)
+        let sock = t.p("/sock");
+        if let Ok(_l) = std::os::unix::net::UnixListener::bind(&sock) {
+            assert_eq!(
+                out_kind(&std::fs::symlink_metadata(&sock).unwrap()),
+                OutKind::Socket
+            );
+        }
+        // A character device: a terminal first, then /dev/null by its rdev.
+        assert_eq!(char_kind(true, 3, Some(3)), OutKind::Tty);
+        assert_eq!(char_kind(false, 3, Some(3)), OutKind::Null);
+        assert_eq!(char_kind(false, 4, Some(3)), OutKind::Device);
+        assert_eq!(char_kind(false, 3, None), OutKind::Device);
+        let open = |p: &str| {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            let m = f.metadata().unwrap();
+            opened_kind(&f, &m)
+        };
+        assert_eq!(open("/dev/null"), OutKind::Null);
+        assert_eq!(open("/dev/zero"), OutKind::Device);
+        assert_eq!(open(f.to_str().unwrap()), OutKind::File);
+    }
+
+    /// `write_key` on what was there: /dev/null and a file are written,
+    /// /dev/zero (a character device that isn't a terminal or /dev/null,
+    /// as a FreeBSD disk is) refused before a byte is written (the user's
+    /// allow-list, 2026-12-06).
+    #[test]
+    fn recovery_key_file_writes_only_allowed_kinds() {
+        use std::os::unix::fs::PermissionsExt;
+        let key = [7u8; 16];
+        assert!(write_key("/dev/null", true, &key).is_ok());
+        let e = write_key("/dev/zero", true, &key).unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("a character device that isn't a terminal or /dev/null"),
+            "{e}"
+        );
+        let t = crate::testutil::Tree::new("recovery-key-kinds");
+        let f = t.p("/key");
+        std::fs::write(&f, "old contents, longer than the key").unwrap();
+        assert!(write_key(f.to_str().unwrap(), true, &key).is_ok());
+        assert_eq!(std::fs::read(&f).unwrap(), key);
+        assert!(write_key(t.root().to_str().unwrap(), true, &key).is_err());
+        // A file with another name too (the user's decision, 2026-12-06):
+        // refused, untouched, its mode kept.
+        let two = t.p("/two");
+        std::fs::write(&two, "keep").unwrap();
+        std::fs::set_permissions(&two, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&two, t.p("/other-name")).unwrap();
+        let e = write_key(two.to_str().unwrap(), true, &key).unwrap_err();
+        assert_eq!(e.to_string(), HARD_LINKED);
+        assert_eq!(std::fs::read_to_string(&two).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&two).unwrap().permissions().mode() & 0o777,
+            0o644
         );
     }
 

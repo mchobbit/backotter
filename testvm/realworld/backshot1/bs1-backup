@@ -413,8 +413,9 @@ if [[ ${1:-} == --preflight ]]; then
     say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive"
     tmp=$(mktemp)
     # A sysupdate image's kept LUKS2 headers: in a directory of their own,
-    # gone with the preflight.
-    hdr=$(mktemp -d) || die "can't make a directory for the LUKS2 headers"
+    # gone with the preflight; under /run, as dump refuses one under a
+    # sticky directory such as /tmp (ext-audit 004).
+    hdr=$(mktemp -d /run/bs1-hdr.XXXXXX) || die "can't make a directory for the LUKS2 headers"
     trap 'rm -rf "$hdr"; drop_tree' EXIT
     # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
     # shellcheck disable=SC2046

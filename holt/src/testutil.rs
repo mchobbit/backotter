@@ -19,12 +19,18 @@ pub struct TempDir(PathBuf);
 
 impl TempDir {
     pub fn new(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let base =
             std::env::var_os("BKO_HOLT_TEST_TMP").map_or_else(std::env::temp_dir, PathBuf::from);
         let p = base.join(format!("bko-holt-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("create temp dir");
+        // 0755 whatever the umask: under a group-writable root a tree's
+        // LUKS2 header directory would be refused (luksheader's
+        // StrictModes check stops at the Sys root, the tree's).
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod temp dir");
         Self(p)
     }
     pub fn path(&self) -> &Path {

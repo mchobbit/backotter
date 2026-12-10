@@ -213,24 +213,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
         let file = file_name(uuid, &n);
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
-        let made = {
-            use std::os::unix::fs::DirBuilderExt;
-            // Without its trailing '/': "DIR/" would have the lstat follow
-            // a link at DIR.
-            let d = dir.trim_end_matches('/');
-            let p = sys.p(d);
-            if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
-                Err(std::io::Error::other(
-                    "its last part isn't a directory's name (/, . or ..)",
-                ))
-            } else {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&p)
-                    .and_then(|()| own_private_dir(&p))
-            }
-        };
+        let made = make_header_dir(sys, &dir);
         if let Err(e) = made {
             sys.warn(format!(
                 "{n}: can't make {dir} for its LUKS2 header ({e}): load can't keep it"
@@ -283,6 +266,32 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
     out
 }
 
+/// DIR (--luks-header-dir, absolute) made, or there already, as the
+/// header files' directory: its last part a directory's name, the
+/// directories on the way to it safe (`safe_ancestors`) before anything
+/// is made under them and again once it is, and DIR itself
+/// `own_private_dir`'s.
+fn make_header_dir(sys: &Sys, dir: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    // Without its trailing '/': "DIR/" would have the lstat follow a link
+    // at DIR.
+    let d = dir.trim_end_matches('/');
+    let p = sys.p(d);
+    if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
+        return Err(std::io::Error::other(
+            "its last part isn't a directory's name (/, . or ..)",
+        ));
+    }
+    let stop = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
+    safe_ancestors(&p, &stop)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&p)?;
+    own_private_dir(&p)?;
+    safe_ancestors(&p, &stop)
+}
+
 /// P, made or there already, as the header files' directory: a real
 /// directory (not a link) of bko-holt's effective user, made 0700 through
 /// its own descriptor, which must be the lstat's (dev, ino): nothing is
@@ -309,6 +318,110 @@ fn own_private_dir(p: &std::path::Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("it changed while being checked"));
     }
     f.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
+/// Whether the directories above P (the header files' directory, itself
+/// `own_private_dir`'s) are safe to keep key material under, as sshd's
+/// `StrictModes` asks of a key file's (the user's decision, 2026-12-06):
+/// every directory a lookup of P passes through, walked a part at a time
+/// as the kernel does (a link's own directory, then its target's; `..`
+/// from where a link led), down to STOP (Sys's root, canonical: / on a
+/// running system; with --sysroot DIR, DIR, whose own parents aren't
+/// asked) and STOP included, is owned by root or bko-holt's effective
+/// user, writable by neither its group nor others, and not sticky (even
+/// /tmp: anyone may make a name there, or a link that a later lookup of
+/// P follows).  A P not made yet is judged up to the first part that
+/// isn't there, which bko-holt makes.  The error names the first
+/// directory that isn't.
+fn safe_ancestors(p: &std::path::Path, stop: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Component, PathBuf};
+    enum Step {
+        Root,
+        Up,
+        Name(std::ffi::OsString),
+    }
+    fn steps(p: &std::path::Path) -> Vec<Step> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(Step::Root),
+                Component::ParentDir => Some(Step::Up),
+                Component::Normal(n) => Some(Step::Name(n.to_owned())),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    }
+    let me = crate::sys::euid();
+    let mut todo: std::collections::VecDeque<Step> = steps(p).into();
+    // Where the walk is: always a real directory reached without a link,
+    // so canonical, as STOP is.
+    let mut cur = PathBuf::from("/");
+    // As the kernel's limit on links in one lookup (Linux's 40).
+    let mut links_left = 40_u8;
+    while let Some(s) = todo.pop_front() {
+        let n = match s {
+            Step::Root => {
+                cur = PathBuf::from("/");
+                continue;
+            }
+            Step::Up => {
+                cur.pop();
+                continue;
+            }
+            Step::Name(n) => n,
+        };
+        // N is looked up in CUR: anyone who may change CUR may swap N.
+        if !(stop.starts_with(&cur) && cur != stop) {
+            let m = std::fs::symlink_metadata(&cur)?;
+            if let Some(why) = ancestor_fault(m.uid(), m.mode(), me) {
+                return Err(std::io::Error::other(format!(
+                    "a directory above it, {}, is {why}: the headers go only under directories no other user can change (/run or /root, say)",
+                    cur.display()
+                )));
+            }
+        }
+        let next = cur.join(&n);
+        let m = match std::fs::symlink_metadata(&next) {
+            Ok(m) => m,
+            // The rest is made by bko-holt, under CUR.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if m.file_type().is_symlink() {
+            links_left = links_left
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("too many symbolic links on its way"))?;
+            // A relative target goes on from CUR, an absolute one from /.
+            for s in steps(&std::fs::read_link(&next)?).into_iter().rev() {
+                todo.push_front(s);
+            }
+        } else if m.is_dir() {
+            cur = next;
+        } else {
+            // Not a directory: making it, or under it, fails.
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Why a directory above the header files' (owned by UID, its MODE) isn't
+/// safe for them, bko-holt's effective user being ME: None when it is.
+fn ancestor_fault(uid: u32, mode: u32, me: u32) -> Option<String> {
+    let perm = mode & 0o7777;
+    if perm & 0o1000 != 0 {
+        Some(format!(
+            "sticky (mode {perm:04o}: anyone may make a name there, as in /tmp)"
+        ))
+    } else if uid != 0 && uid != me {
+        Some(format!(
+            "owned by uid {uid}, neither root nor bko-holt's {me}"
+        ))
+    } else if perm & 0o022 != 0 {
+        Some(format!("writable by its group or others (mode {perm:04o})"))
+    } else {
+        None
+    }
 }
 
 /// `storage.luks_headers`' entry for the device DEV, when its header is kept.
@@ -726,6 +839,211 @@ mod tests {
                 "{d}"
             );
         }
+    }
+
+    /// A disk vda whose vda5 is the 1 MiB LUKS2 sample, in T's /dev.
+    fn vda5_disks(t: &Tree) -> Vec<Value> {
+        let img = crate::probe::luks::sample::luks2(
+            "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a",
+            "ubuntu-data-enc",
+        );
+        t.file("/dev/vda5", &img);
+        let c = crate::probe::probe_all(&crate::bytes::MemSource(img))[0].to_json();
+        vec![
+            Obj::new()
+                .set("name", "vda")
+                .set(
+                    "partitions",
+                    vec![
+                        Obj::new()
+                            .set("name", "vda5")
+                            .set("path", "/dev/vda5")
+                            .set("content", c)
+                            .build(),
+                    ],
+                )
+                .build(),
+        ]
+    }
+
+    /// The directories above --luks-header-dir, as sshd's `StrictModes` asks
+    /// (the user's decision, 2026-12-06): a sticky one (even /tmp), one
+    /// its group or others may write, or (as root) another user's, on the
+    /// way to it, a link's target's included, is named and refused
+    /// before anything is made; nothing is made under it.
+    #[test]
+    fn header_dir_ancestors_strict_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let sticky = "sticky (mode 1777: anyone may make a name there, as in /tmp)";
+        let gw = "writable by its group or others (mode 0775)";
+        let ow = "writable by its group or others (mode 0757)";
+        let s1755 = "sticky (mode 1755: anyone may make a name there, as in /tmp)";
+        let nobody = "owned by uid 65534, neither root nor bko-holt's 1000";
+        for (uid, mode, me, why) in [
+            (0, 0o40755, 1000, None),
+            (1000, 0o40700, 1000, None),
+            (0, 0o41777, 1000, Some(sticky)),
+            (0, 0o41755, 0, Some(s1755)),
+            (65534, 0o40755, 1000, Some(nobody)),
+            (1000, 0o40775, 1000, Some(gw)),
+            (0, 0o40757, 1000, Some(ow)),
+        ] {
+            let got = ancestor_fault(uid, mode, me);
+            assert_eq!(got.as_deref(), why, "{uid} {mode:o}");
+        }
+        let t = Tree::new("luksheader-ancestors");
+        let disks = vda5_disks(&t);
+        let new_sys = || {
+            Sys::new(
+                t.root(),
+                Box::new(Backup {
+                    root: t.root().to_path_buf(),
+                }),
+                true,
+            )
+        };
+        let mode = |d: &str, m: u32| {
+            std::fs::create_dir_all(t.p(d)).unwrap();
+            std::fs::set_permissions(t.p(d), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode("/sticky", 0o1777);
+        mode("/gw", 0o775);
+        mode("/ow", 0o757);
+        mode("/ow/deep", 0o700);
+        std::os::unix::fs::symlink(t.p("/sticky"), t.p("/via")).unwrap();
+        let real = |d: &str| std::fs::canonicalize(t.p(d)).unwrap().display().to_string();
+        let mut dirs = vec![
+            ("/sticky/hdr", real("/sticky"), sticky.to_string()),
+            ("/sticky/a/b/hdr", real("/sticky"), sticky.to_string()),
+            // Through a link: its target's directories.
+            ("/via/hdr", real("/sticky"), sticky.to_string()),
+            ("/gw/hdr", real("/gw"), gw.to_string()),
+            ("/ow/deep/hdr", real("/ow"), ow.to_string()),
+        ];
+        if crate::sys::euid() == 0 {
+            mode("/other", 0o755);
+            std::os::unix::fs::chown(t.p("/other"), Some(65534), Some(65534)).unwrap();
+            dirs.push((
+                "/other/hdr",
+                real("/other"),
+                "owned by uid 65534, neither root nor bko-holt's 0".to_string(),
+            ));
+        } else {
+            eprintln!(
+                "header_dir_ancestors_strict_modes: not root, another user's directory not tried"
+            );
+        }
+        for (d, at, why) in dirs {
+            let sys = new_sys();
+            let opts = Options {
+                keep: vec!["vda5".into()],
+                dir: Some(d.into()),
+            };
+            assert!(capture(&sys, &[&disks], &[], &opts).is_empty(), "{d}");
+            assert_eq!(
+                sys.warnings(),
+                [format!(
+                    "vda5: can't make {d} for its LUKS2 header (a directory above it, {at}, is {why}: the headers go only under directories no other user can change (/run or /root, say)): load can't keep it"
+                )],
+                "{d}"
+            );
+            assert!(std::fs::symlink_metadata(t.p(d)).is_err(), "{d}: made");
+        }
+        // The same directory made safe: the header directory is made there
+        // (the 1 MiB sample is then refused as not whole, as in
+        // `captures_luks2_only`).
+        mode("/gw", 0o755);
+        let sys = new_sys();
+        let opts = Options {
+            keep: vec!["vda5".into()],
+            dir: Some("/gw/hdr".into()),
+        };
+        assert!(capture(&sys, &[&disks], &[], &opts).is_empty());
+        assert!(
+            sys.warnings().len() == 1 && sys.warnings()[0].contains("aren't a whole LUKS2 header"),
+            "{:?}",
+            sys.warnings()
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(t.p("/gw/hdr"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+    }
+
+    /// A link on the way to --luks-header-dir is judged where it sits too,
+    /// not only by its target's directories: a link in a sticky directory
+    /// (anyone's, swappable after the check) is refused though it points
+    /// to a safe one, `..` after a link goes up from its target, and a
+    /// link in a safe directory to a safe one is followed (ext-audit 004,
+    /// the user's decision of 2026-12-06).
+    #[test]
+    fn header_dir_links_judged_where_they_sit() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new("luksheader-ancestor-links");
+        let mode = |d: &str, m: u32| {
+            std::fs::create_dir_all(t.p(d)).unwrap();
+            std::fs::set_permissions(t.p(d), std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode("/safe", 0o755);
+        mode("/safe/in", 0o700);
+        mode("/sticky", 0o1777);
+        let real = |d: &str| std::fs::canonicalize(t.p(d)).unwrap().display().to_string();
+        let link =
+            |to: &std::path::Path, at: &str| std::os::unix::fs::symlink(to, t.p(at)).unwrap();
+        link(&t.p("/safe"), "/sticky/x");
+        link(std::path::Path::new("../sticky"), "/safe/up");
+        link(std::path::Path::new("in/../../sticky/x"), "/safe/round");
+        link(std::path::Path::new("in"), "/safe/ok");
+        link(std::path::Path::new("loop"), "/safe/loop");
+        let stop = std::fs::canonicalize(t.root()).unwrap();
+        let sticky = format!(
+            "a directory above it, {}, is sticky (mode 1777: anyone may make a name there, as in /tmp): the headers go only under directories no other user can change (/run or /root, say)",
+            real("/sticky")
+        );
+        for d in [
+            "/sticky/x/hdr",
+            "/sticky/x/in/hdr",
+            "/safe/up/hdr",
+            "/safe/round/hdr",
+        ] {
+            let got = safe_ancestors(&t.p(d), &stop).map_err(|e| e.to_string());
+            assert_eq!(got, Err(sticky.clone()), "{d}");
+        }
+        for d in [
+            "/safe/ok/hdr",
+            "/safe/ok/a/b/hdr",
+            "/safe/in/../in/hdr",
+            "/safe/ok",
+        ] {
+            let got = safe_ancestors(&t.p(d), &stop).map_err(|e| e.to_string());
+            assert_eq!(got, Ok(()), "{d}");
+        }
+        assert!(safe_ancestors(&t.p("/safe/loop/hdr"), &stop).is_err());
+        // Through capture: refused, and nothing made at the link's target.
+        let disks = vda5_disks(&t);
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Backup {
+                root: t.root().to_path_buf(),
+            }),
+            true,
+        );
+        let opts = Options {
+            keep: vec!["vda5".into()],
+            dir: Some("/sticky/x/hdr".into()),
+        };
+        assert!(capture(&sys, &[&disks], &[], &opts).is_empty());
+        assert_eq!(
+            sys.warnings(),
+            [format!(
+                "vda5: can't make /sticky/x/hdr for its LUKS2 header ({sticky}): load can't keep it"
+            )]
+        );
+        assert!(std::fs::symlink_metadata(t.p("/safe/hdr")).is_err());
     }
 
     /// A header past `sha256_file`'s MiB reads is kept with its size and

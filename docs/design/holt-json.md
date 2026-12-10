@@ -219,9 +219,13 @@ Read from the code, so the protocol is built on what's there.
 - **Found: two commands write wherever they're told.**
   `recovery-key-file OUT` opened OUT with create and truncate (before
   ext-audit 004), so OUT a device took the key's 16 bytes; `report-bug
-  -o DEV` writes a device as it is, by design.  Neither is a `--commit`.  Since ext-audit
-  004 both refuse a symbolic link to a regular file, and
-  `recovery-key-file` a block device too (below, item 11).
+  -o DEV` writes a device as it is, by design.  Neither is a `--commit`.
+  Since ext-audit 004 both refuse a symbolic link to a regular file and
+  an existing regular file with other hard links, and
+  `recovery-key-file` writes only a file, a pipe, a terminal or
+  /dev/null (a socket only as /dev/stdout on the BSDs and illumos: by
+  name, or on Linux through /dev/stdout, a socket can't be opened),
+  every other device refused (below, item 11).
 
 ### What the dump records that the screens want
 
@@ -1692,25 +1696,48 @@ in the environment, in a document or in an event.  Only their paths do.
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT
     that exists (`O_EXCL` only), so a device can't be one.  Without the
-    variable, text mode is as today with two refusals (ext-audit 004):
+    variable, text mode is as today with these refusals (ext-audit 004):
     `recovery-key-file` refuses an OUT that is a symbolic link to a
     regular file (or to nothing) and one that is, or links to, a block
     device, before it reads the key, and checks the file it opened is the
     one it looked at; `report-bug -o` refuses a link to a regular file.
     Both check what they opened: a regular file only as OUT's own (not a
-    link, the same dev and ino), anything else as it is.  A new or
-    existing regular file, a pipe, /dev/null, and /dev/stdout while
-    standard output is a pipe or a terminal are written as before;
-    /dev/stdout redirected to a file is refused (on Linux a link to that
-    file; on the BSDs and illumos its open gives that file, not the
-    name's own).  The block-device refusal doesn't see a disk that is a
-    character device (every disk on FreeBSD and DragonFly, the raw
-    /dev/rsd0c or /dev/rdsk/* nodes elsewhere): such an OUT is written as
-    any other character device is.  Where OUT is standard output (the
-    same dev and ino), `recovery-key-file`'s status line goes to standard
-    error, so that stream carries the key alone.
+    link, the same dev and ino), and only with no other hard links (its
+    link count from the opened descriptor is 1; the user's decision,
+    2026-12-06: another name for it could be anyone's, and would read the
+    key or the report), else refused untouched, its mode kept (a file
+    either makes anew, `O_EXCL`, has one name).  `recovery-key-file` then
+    writes only what is on its allow-list (the user's decision, 2026-12-06), judged
+    on the opened descriptor (fstat): a regular file, a FIFO, a socket, a
+    terminal (a character device that isatty) or /dev/null (a character
+    device with /dev/null's rdev).  Every other device is refused before
+    a byte is written: a block device, and any other character device,
+    such as a disk on FreeBSD and DragonFly or the raw /dev/rsd0c and
+    /dev/rdsk/* nodes elsewhere (opened, never written; a directory is
+    refused too).  `report-bug -o` writes any device or pipe as it is.
+    A new or existing regular file, a pipe, /dev/null, and /dev/stdout
+    while standard output is a pipe, a terminal or /dev/null are written
+    as before; /dev/stdout redirected to a file is refused (on Linux a
+    link to that file; on the BSDs and illumos its open gives that file,
+    not the name's own).  Where OUT is standard output (the same dev and
+    ino), `recovery-key-file`'s status line goes to standard error, so
+    that stream carries the key alone.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
-    passphrase, a header opens its volume.  `luks-headers` writes them
+    passphrase, a header opens its volume.  `dump` writes them into
+    `--luks-header-dir DIR` (default /run/bko-holt/luks-headers) only when
+    DIR is a real directory (not a link) of bko-holt's effective user,
+    made 0700 through its own descriptor (ext-audit 004), and, as sshd's
+    StrictModes asks of a key file (the user's decision, 2026-12-06),
+    every directory a lookup of DIR passes through, walked a part at a
+    time as the kernel does (the directory a link sits in, then its
+    target's), down from / (with `--sysroot ROOT`, from ROOT) is owned by
+    root or that user, writable by neither its group nor others, and not
+    sticky: never under /tmp, not even through a link there to a safe
+    directory (another user could re-point it between the check and
+    cryptsetup's write).
+    The directories above are checked before anything is made and again
+    after; else that header isn't kept, and the warning names the first
+    directory that failed.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR
     is `h/` in its session's directory, and it wipes them as it wipes the
     key files (each zeroed to its length, then unlinked; the session's

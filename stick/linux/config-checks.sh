@@ -41,6 +41,13 @@ rw)
 settings)
   mnt=/run/bko-cfg; mkdir -p $mnt
   mount -o ro "$part" $mnt || exit 1
+  # An image before 8903893c (settings.json since) ships settings.toml: its format and schema lines.
+  o=$mnt/backotter/settings.toml
+  if test ! -e $mnt/backotter/settings.json && test -e $o; then
+    grep -qx 'format = "backotter-settings"' $o && grep -qx 'schema = 1' $o; r=$?
+    test $r -eq 0 && echo "warning: settings.toml, no settings.json (an image before 8903893c); format backotter-settings, schema 1"
+    umount $mnt; exit $r
+  fi
   python3 - $mnt/backotter/settings.json <<'PY'; r=$?
 import json, sys
 raw = open(sys.argv[1], "rb").read()

@@ -43,6 +43,13 @@ rw)
   ls $mnt/backotter | tr "\n" " "; umount $mnt; exit $r ;;
 settings)
   mount -t msdos -r /dev/$part $mnt || exit 1
+  # An image before 8903893c (settings.json since) ships settings.toml: its format and schema lines.
+  o=$mnt/backotter/settings.toml
+  if test ! -e $mnt/backotter/settings.json && test -e $o; then
+    grep -qx 'format = "backotter-settings"' $o && grep -qx 'schema = 1' $o; r=$?
+    test $r -eq 0 && echo "warning: settings.toml, no settings.json (an image before 8903893c); format backotter-settings, schema 1"
+    umount $mnt; exit $r
+  fi
   f=$mnt/backotter/settings.json
   t=$(tr -d ' \011\012\015' <$f); echo "$t" | grep -q '"format":"backotter-settings"' && echo "$t" | grep -Eq '"schema":1[,}]' && echo "$t" | grep -q '"name":null'
   r=$?; test $r = 0 && echo "format, schema and the name are there"

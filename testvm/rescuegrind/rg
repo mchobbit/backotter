@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1, RG1-2).
+"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1, RG1-2, RG1-3).
 
 Unpromoted test images, built in a directory of their own, never in images/P.
 
@@ -18,6 +18,9 @@ Unpromoted test images, built in a directory of their own, never in images/P.
     rg t2 env                 [--label L] [--notes DIR]
     rg [--host H] l6 P        [--label L] [--tree T] [--real | --set DIR] [--mode uefi|bios] [--mem M]
                                [--stock-restic PATH] [--run RUN] [--no-boot] [--dry-run]
+    rg [--host H] l1 P        [--label L] [--tree T] [--real | --set DIR] [--parts floor,profiles,release,modes]
+                               [--profiles all|NAME,...] [--all-rows] [--floor-mib N] [--width W] [--mem M]
+                               [--timeout S] [--run RUN] [--dry-run]
 
 The world, on each host that builds or tests (L: the farm-claim label, default
 FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
@@ -77,6 +80,16 @@ image's restic-bko and rustic-bko made, typed back on the console as hex, then `
 --read-data`, `ls` and a restore of its one file by this host's stock restic).  Records in
 rg-L/out/l6/RUN/P/, a line in rg-L/out/l6.jsonl; the real images/P is compared around it as
 for a build (exit 7).  Exit 0 PASS, 1 a FAIL or HARNESS.
+
+`l1 P` (rescuegrind1.md §4.1, L1: the wider boot matrix; build step RG1-3) boots a set's test
+image (the grind's, --real's or --set's, as l6) with l1.py under `cmp-run.sh --reserve D M`
+(WEAR_TAG rg1:RUN:l1.P), its image copied to the RAM dir: --parts floor (the RAM floor, bisected),
+profiles (profiles.tsv's rows for P: RAM, vCPUs, machine, the stick's bus, extra disks, VGA; each
+boot boot-test.py's own, its qemu_command wrapped, the zoo attached), release (the release image's
+default entry on the screen, uefi and bios: screendumps, the keyboard, the serial port, SSH by key
+on Linux and FreeBSD) and modes (Linux: boot-modes.sh's 18 modes).  Records in rg-L/out/l1/RUN/P/,
+a line in rg-L/out/l1.jsonl; the real images/P compared around it (exit 7).  Exit 0 PASS, 1 not.
+l1.py's header says more.
 
 --dry-run prints the guard's verdict, the environment and the command a build
 would use, and runs nothing.  --host H runs the subcommand on H (testvm/hosts.json's
@@ -1927,6 +1940,136 @@ def l6_boot(a):
     return done({"rc": rc, "restic": restic, "checks": checks}, 0)
 
 
+# --- L1: the wider boot matrix (RG1-3) -------------------------------------------------------
+
+L1_PARTS = ("floor", "profiles", "release", "modes")
+
+
+def l1_mod():
+    """testvm/rescuegrind/l1.py beside rg: L1's profiles, floors and runner."""
+    return _load(os.path.join(HERE, "l1.py"), "rg_l1")
+
+
+def l1_plan(w, plat, run, parts="profiles", source="grind", setdir=None, profiles="all", all_rows=False,
+            floor_mib=None, width=2, mem=None, timeout=300):
+    """rg l1's plan: the set, the reservation (D: the images in the RAM dir, the 2-stick copies
+    of the modes part, 0.5 GiB of overlays a guest; M: --mem, else the biggest profile's guest
+    and 0.5 GiB, or WIDTH guests of 4.5 GiB, whichever is more) and l1.py run's command."""
+    if not re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", run):
+        raise Refused(f"run {run!r}: letters, digits, '.', '_' and '-'")
+    want = [x for x in parts.split(",") if x]
+    if not want or any(x not in L1_PARTS for x in want):
+        raise Refused(f"--parts: a list of {', '.join(L1_PARTS)}, not {parts!r}")
+    if "modes" in want and plat != "linux":
+        raise Refused("--parts modes: boot-modes.sh's 18 modes are Linux's")
+    if not 1 <= width <= 8:
+        raise Refused("--width: 1 to 8")
+    sdir = l6_set(w, plat, source, setdir)
+    imgs = set_images(sdir)
+    if not imgs["test"] or ("release" in want and not imgs["release"]):
+        raise Refused(f"{sdir}: no test image" + (" or release image" if "release" in want else ""))
+    test_sha = (read_sums(os.path.join(sdir, "test", "SHA256SUMS")) or {}).get(os.path.basename(imgs["test"]))
+    rel_sha = (read_sums(os.path.join(sdir, "SHA256SUMS")) or {}).get(os.path.basename(imgs["release"] or ""))
+    l1 = l1_mod()
+    floor = floor_mib or l1.read_floors().get(plat)
+    biggest = 4096
+    if "profiles" in want:
+        rows = l1.for_platform(l1.read_profiles()[0], plat)
+        if profiles != "all":
+            rows = [p for p in rows if p["name"] in profiles.split(",")]
+        for p in rows:
+            try:
+                biggest = max(biggest, l1.ram_mib(p["ram"], floor))
+            except l1.ProfileError:
+                pass
+    tsize = os.path.getsize(imgs["test"]) / GIB
+    d = tsize + 0.5 + 0.5 * width
+    if "release" in want:
+        d += os.path.getsize(imgs["release"]) / GIB
+    if "modes" in want:
+        d += tsize * width
+    d = ceil_tenth(d)
+    m = mem if mem else ceil_tenth(max(biggest / 1024 + 0.5, 4.5 * (width if "modes" in want or "profiles" in want
+                                                                    else 1)))
+    ram_dir = os.path.join(w.ram, f"rg1-{run}-l1-{plat}")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env["WEAR_TAG"] = f"rg1:{run}:l1.{plat}"
+    inner = [sys.executable, "-B", os.path.join(HERE, "l1.py"), "run", "--platform", plat, "--img", imgs["test"],
+             "--sha256", test_sha or "", "--ram", ram_dir, "--tree", w.tree, "--parts", ",".join(want),
+             "--profiles", profiles, "--width", str(width), "--mem", f"{m:g}", "--timeout", str(int(timeout))]
+    if "release" in want:
+        inner += ["--release-img", imgs["release"], "--release-sha256", rel_sha or ""]
+    if all_rows:
+        inner += ["--all-rows"]
+    if floor_mib:
+        inner += ["--floor-mib", str(floor_mib)]
+    argv = [w.cmp_run, "--reserve", f"{d:.1f}", f"{m:g}", "env", f"TMPDIR={ram_dir}"] + inner
+    return {"platform": plat, "run": run, "source": source, "set": sdir, "images": imgs, "test_sha256": test_sha,
+            "parts": want, "ram_gib": d, "mem_gib": m, "ram_dir": ram_dir, "env": env, "argv": argv,
+            "floor": floor, "out": os.path.join(w.out, "l1", run, plat)}
+
+
+def do_l1(w, plan, dry=False, out=say):
+    guard_world(w)
+    plat, sdir = plan["platform"], plan["set"]
+    out(f"rg l1 {plat} ({plan['source']}: {sdir}), run {plan['run']}, parts {','.join(plan['parts'])}, in {w.root}")
+    out(f"  floor {plan['floor']} MiB; reservation {plan['ram_gib']:.1f} GiB RAM disk, {plan['mem_gib']:g} GiB "
+        f"memory, TMPDIR {plan['ram_dir']}; WEAR_TAG={plan['env']['WEAR_TAG']}")
+    out(f"  command: {' '.join(shlex.quote(a) for a in plan['argv'])}")
+    out(f"  records: {plan['out']}")
+    if dry:
+        return 0
+    if read_text(os.path.join(sdir, "done.exit"), 20) != "0":
+        raise Refused(f"{sdir}/done.exit isn't 0: no finished set to boot")
+    if plan["source"] == "real" and lock_holders(os.path.join(w.real_images, f".lock-{plat}")):
+        raise Busy(f"a real build of {plat} is under way on this host")
+    if os.path.lexists(plan["out"]):
+        raise Refused(f"{plan['out']} is there: this run's {plat} was booted; name another --run")
+    if os.path.lexists(plan["ram_dir"]):
+        raise Busy(f"{plan['ram_dir']} is there: this run's {plat} is running, or was cut short")
+    os.makedirs(plan["out"])
+    t0 = time.time()
+    before = real_state(w.real_images, hash_plats=(plat,))
+    os.mkdir(plan["ram_dir"])
+    try:
+        with open(os.path.join(plan["out"], "l1-run.log"), "w", encoding="utf-8") as log:
+            p = subprocess.Popen(plan["argv"], env=plan["env"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, text=True, errors="replace")
+            for line in p.stdout:
+                log.write(line)
+                log.flush()
+                if line.startswith("l1 ") or line.startswith("    "):
+                    out(line.rstrip("\n"))
+            rc = p.wait()
+        src = os.path.join(plan["ram_dir"], "out")
+        if os.path.isdir(src):
+            shutil.copytree(src, plan["out"], dirs_exist_ok=True, symlinks=True,
+                            ignore=shutil.ignore_patterns("*.qcow2", "*.img", "*.raw"))
+    finally:
+        if rm_ram_dir(plan["ram_dir"]) != 0:
+            warn(f"rg: {plan['ram_dir']} not removed: remove it by hand")
+    after = real_state(w.real_images, hash_plats=(plat,))
+    changed = diff_state(before, after)
+    res = read_json_file(os.path.join(plan["out"], "results.json")) or {}
+    verdict = res.get("verdict") or "HARNESS"
+    rec = {"t": utc_now(), "label": w.label, "host": socket.gethostname(), "platform": plat, "run": plan["run"],
+           "source": plan["source"], "set": sdir, "tree": w.tree, "commit": tree_commit(w.tree),
+           "test_sha256": plan["test_sha256"], "parts": plan["parts"], "rc": rc,
+           "minutes": round((time.time() - t0) / 60, 1), "verdict": verdict,
+           "floor": (res.get("floor") or {}).get("floor_mib"),
+           "profiles": {k: v.get("outcome") for k, v in (res.get("profiles") or {}).items()},
+           "release": {k: v.get("verdict") for k, v in (res.get("release") or {}).items() if isinstance(v, dict)},
+           "modes": {k: v.get("verdict") for k, v in ((res.get("modes") or {}).get("modes") or {}).items()},
+           "real_unchanged": not changed, "real_changes": changed[:20]}
+    with open(os.path.join(w.out, "l1.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    out(f"l1 {plat}: {verdict} ({rec['minutes']} min; records in {plan['out']})")
+    if changed:
+        warn(f"rg: THE REAL IMAGES CHANGED around this run ({w.real_images}): " + "; ".join(changed[:8]))
+        return 7
+    return 0 if verdict == "PASS" else 1
+
+
 # --- main ------------------------------------------------------------------------------------
 
 def parser():
@@ -2001,6 +2144,20 @@ def parser():
     l6.add_argument("--run")
     l6.add_argument("--no-boot", action="store_true")
     l6.add_argument("--dry-run", action="store_true")
+    l1p = common(sub.add_parser("l1"))
+    l1p.add_argument("platform")
+    src1 = l1p.add_mutually_exclusive_group()
+    src1.add_argument("--real", action="store_true")
+    src1.add_argument("--set")
+    l1p.add_argument("--parts", default="profiles")
+    l1p.add_argument("--profiles", default="all")
+    l1p.add_argument("--all-rows", action="store_true")
+    l1p.add_argument("--floor-mib", type=int)
+    l1p.add_argument("--width", type=int, default=2)
+    l1p.add_argument("--mem", type=float)
+    l1p.add_argument("--timeout", type=int, default=300)
+    l1p.add_argument("--run")
+    l1p.add_argument("--dry-run", action="store_true")
     lb = sub.add_parser("l6-boot")   # (rg l6's boot step, under its reservation: not for hands)
     lb.add_argument("platform", choices=PLATS)
     lb.add_argument("--img", required=True)
@@ -2013,7 +2170,7 @@ def parser():
     return ap
 
 
-REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6")
+REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6", "l1")
 
 
 def main(argv=None):
@@ -2030,7 +2187,8 @@ def main(argv=None):
             if a.cmd == "world" and a.commit and not a.holt_code:
                 commit, code = holt_code_of(a.commit)
                 rest += ["--commit", commit, "--holt-code", code]
-            rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None), 4 * 3600 if a.cmd in ("build", "l6") else 3600)
+            rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None),
+                                  12 * 3600 if a.cmd == "l1" else 4 * 3600 if a.cmd in ("build", "l6") else 3600)
             return rc
         if a.cmd == "l6-boot":
             return l6_boot(a)
@@ -2089,6 +2247,15 @@ def main(argv=None):
             src = "real" if a.real else "set" if a.set else "grind"
             plan = l6_plan(w, a.platform, run, src, a.set, a.mode, a.mem, a.stock_restic, a.timeout)
             return do_l6(w, plan, a.dry_run, a.no_boot)
+        if a.cmd == "l1":
+            run = a.run or f"{label}-l1-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+            src = "real" if a.real else "set" if a.set else "grind"
+            try:
+                plan = l1_plan(w, a.platform, run, a.parts, src, a.set, a.profiles, a.all_rows, a.floor_mib,
+                               a.width, a.mem, a.timeout)
+            except ValueError as e:   # l1.py's ProfileError: profiles.tsv or ram-floors.tsv
+                raise Refused(str(e)) from e
+            return do_l1(w, plan, a.dry_run)
     except Refused as e:
         warn(f"rg: refused: {e}")
         return 2

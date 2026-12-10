@@ -1,0 +1,37 @@
+# RescueGrind1 L1's hardware profiles (docs/design/rescuegrind1.md §4.1, build step RG1-3; read by
+# testvm/rescuegrind/l1.py, run by `rg l1 P`).  Tab-separated, two kinds of rows.
+#
+# profile NAME FIRMWARE RAM CPUS MACHINE BUS EXTRA VGA EXPECT PLATFORMS [NOTE]
+#   FIRMWARE bios|uefi; RAM floor|floor+N|MiB (the floor: ram-floors.tsv); CPUS 1|2|4|8|16;
+#   MACHINE default|q35|pc; BUS (the stick's) default|xhci|ehci|sata|nvme|virtio; EXTRA
+#   none|blank (2 TiB, SATA)|failing (every I/O EIO, virtio-blk); VGA std|none; EXPECT pass|fail
+#   (a fail row must FAIL: the oracle's own check); PLATFORMS all or P,P.
+# p01-p20 are a pairwise set: every two values of any two factors (firmware included) meet in
+# one row (tests/test_l1.py checks it).  Five buses times four RAM levels need 20 rows; with the
+# firmware a factor, that is 20 boots a platform, not the 24 of "12 profiles, each under bios
+# and uefi", and every value meets both firmwares.
+#
+# unsupported PLATFORM FACTOR=VALUE[,FACTOR=VALUE] CAUSE
+#   a profile that matches is one PLATFORM's OS cannot run (confirmed by a boot; a user item, not
+#   a fix): rg l1 skips it (UNSUPPORTED) unless --all-rows.
+profile	p01	bios	floor	2	pc	xhci	blank	none	pass	all
+profile	p02	uefi	4096	1	q35	xhci	blank	none	pass	all
+profile	p03	uefi	floor+256	16	q35	xhci	none	none	pass	all
+profile	p04	uefi	16384	4	q35	xhci	failing	std	pass	all
+profile	p05	bios	floor+256	4	pc	ehci	blank	std	pass	all
+profile	p06	bios	16384	16	pc	ehci	none	std	pass	all
+profile	p07	uefi	floor	1	pc	ehci	failing	none	pass	all
+profile	p08	uefi	4096	2	q35	ehci	failing	none	pass	all
+profile	p09	bios	16384	1	pc	sata	blank	none	pass	all
+profile	p10	bios	4096	16	q35	sata	failing	std	pass	all
+profile	p11	bios	floor	4	q35	sata	none	std	pass	all
+profile	p12	uefi	floor+256	2	q35	sata	none	std	pass	all
+profile	p13	bios	floor+256	4	q35	nvme	failing	none	pass	all
+profile	p14	bios	floor	1	pc	nvme	failing	std	pass	all
+profile	p15	uefi	16384	16	pc	nvme	blank	none	pass	all
+profile	p16	uefi	4096	2	pc	nvme	none	std	pass	all
+profile	p17	bios	16384	2	pc	virtio	blank	std	pass	all
+profile	p18	bios	floor+256	1	q35	virtio	none	std	pass	all
+profile	p19	uefi	floor	16	q35	virtio	failing	none	pass	all
+profile	p20	uefi	4096	4	pc	virtio	blank	none	pass	all
+profile	bad-ram	bios	96	2	default	default	none	std	fail	linux	far below the floor: must FAIL, with a clear line

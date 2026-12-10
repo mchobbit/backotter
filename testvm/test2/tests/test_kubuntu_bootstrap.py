@@ -600,3 +600,168 @@ class AdoptFamilyD(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Guest(unittest.TestCase):
+    """The kubuntu2604 farm guest: make-kubuntu.sh around the rehearsal's
+    KUBUNTU_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (a
+    virtio disk, OVMF without Secure Boot), its stop before BackShot1's
+    adopt, the first boot's setup script (the serial console after the
+    installer's GRUB words), rebuild-one.sh's recipe.  kubuntu-bootstrap.sh
+    itself has no guest case."""
+
+    MAKE = TESTVM / "make-kubuntu.sh"
+    HEAD = re.compile(r"^SERIAL=BKOKUBTEST.*?^fi\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="kub-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "qemu-argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"KUBUNTU_GUEST": guest, "KUBUNTU_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=2991 INTERNAL=/i.qcow2
+{self.HEAD.search(QTEXT).group(0)}BIG=mybig512
+{function('vm', QTEXT)}vm rescue {what}
+wait
+echo "$HOST $TDEV $SIZE"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "kubtest nvme0n1 40G")
+        self.assertIn("nvme,drive=internal,serial=BKOKUBTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("kubuntu2604")
+        self.assertEqual(names, "kubuntu2604 vda 32G")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOKUBTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOKUBTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone.
+        _, argv = self.qemu_argv("kubuntu2604", "")
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"KUBUNTU_GUEST=kubuntu2604\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("KUBUNTU_GUEST needs KUBUNTU_GUEST_SETUP", r.stderr)
+
+    def test_guest_mode_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$KUBUNTU_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm kubuntu-drive drive"))
+        self.assertLess(stop, QTEXT.index("vm kubuntu-nodrive\n"))
+        # adopt runs only outside guest mode, in the same boot.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== kubuntu: BackShot1's bs1-adopt, twice\"\n            adopt kubuntu\n", block)
+        self.assertIn('"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_setup_script(self):
+        s = self.setup_script()
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        self.assertIn("chpasswd -e", s)
+        self.assertIn("systemctl set-default multi-user.target", s)
+        # Its GRUB part, on a copy of the installer's /etc/default/grub (as
+        # grub_default_rewrite leaves it), twice: the farm's words once, after
+        # the installer's.
+        cmd = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash"
+        grub = self.t / "grub"
+        grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_CMDLINE_LINUX=\"\"\nGRUB_DISTRIBUTOR='Kubuntu'\n")
+        cfg = self.t / "grub.cfg"
+        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd} console=tty0 console=ttyS0,115200n8 plymouth.enable=0'"
+        self.assertEqual(grub.read_text().splitlines()[1], want)
+        self.assertIn("splash console=tty0 console=ttyS0,115200n8 plymouth.enable=0", cfg.read_text())
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+
+    def test_plymouth_off_after_splash(self):
+        """initramfs-tools' plymouth script (Ubuntu's, as on the ISO): the last
+        of splash and plymouth.enable=0 wins, so the farm's words go after."""
+        script = textwrap.dedent("""\
+            SPLASH=false
+            for ARGUMENT in $CMDLINE; do
+                case "${ARGUMENT}" in
+                    splash*) SPLASH=true ;;
+                    nosplash*|plymouth.enable=0) SPLASH=false ;;
+                esac
+            done
+            echo $SPLASH""")
+        kargs = re.search(r'^KARGS="(.*)"$', self.MAKE.read_text(), re.M).group(1)
+        r = self.bash(script, {"CMDLINE": f"quiet splash {kargs}"})
+        self.assertEqual(r.stdout.strip(), "false")
+        self.assertTrue(kargs.split()[-2].startswith("console=ttyS0"))
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for args, why in ((["kubuntu26", "/x", "/y", "/z"], "NAME is kubuntu2604"),
+                          (["kubuntu2604", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["kubuntu2604"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096"', text)
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "please unlock disk luks-"):
+            self.assertIn(f, text)
+
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "kubuntu2604"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own kubuntu2604", "uses kubuntu2604-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\nkubuntu2604\) cmd=\(asm \$T/make-kubuntu\.sh kubuntu2604 \"\$SRC/kubuntu-26\.04\.1-desktop-amd64\.iso\" "
+                               r"\$IN/kubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|kubuntu2604\)\n")

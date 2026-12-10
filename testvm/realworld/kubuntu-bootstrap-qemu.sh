@@ -72,7 +72,23 @@
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
-# hold the install.
+# hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
+# isn't ../../stick's (a rebuild's fixed copy of testvm/ has no stick/
+# beside it).
+#
+# KUBUNTU_GUEST=NAME, for testvm/make-kubuntu.sh (a rehearsal never sets
+# it), installs the test guest NAME: the rescue boot as above, its checks
+# made, with the host name NAME, a 32 GiB virtio disk (vda, the same
+# serial: the farm's bus, so the installer's two SSD tests read vda's
+# rotational flag) and OVMF without Secure Boot (vm-run --no-secure-boot's
+# firmware, on the same variable store); then the kubuntu boot alone (the
+# disk only, the passphrase typed), its checks made (the fstab and /tmp
+# ones as the modules decide for vda), and, in BackShot1's adopt's place,
+# the script KUBUNTU_GUEST_SETUP=FILE run as root on it (bash -s, its
+# output in WORK_DIR/guest-setup.log), which makes the later boots ask for
+# the passphrase on the serial console.  No drive or nodrive boot.  Prints
+# INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase),
+# WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the guest's.
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -85,7 +101,14 @@ PORT=${4:-2991}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOKUBTEST HOST=kubtest
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+GUEST=${KUBUNTU_GUEST:-}        # a guest's install (above)
+TDEV=nvme0n1 SIZE=40G           # the target disk
+if [[ -n $GUEST ]]; then
+    [[ -n ${KUBUNTU_GUEST_SETUP:-} && -s $KUBUNTU_GUEST_SETUP ]] ||
+        { echo "kubuntu-bootstrap-qemu: KUBUNTU_GUEST needs KUBUNTU_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/kubuntu
 KD=$B/backshot1/keys
@@ -121,13 +144,13 @@ PASS=$K/disk-passphrase
 [[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
 
 cp "$IMG" "$W/stick.img"
-"$HERE/../../stick/add-ssh-key.sh" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
 qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
 D=${DISK_DIR:-$W}
 mkdir -p "$D"
 INTERNAL=$(cd "$D" && pwd)/internal.qcow2
 rm -f "$INTERNAL"
-qemu-img create -q -f qcow2 "$INTERNAL" 40G
+qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 # The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
 # MiB (made apart and copied in: mkfs.xfs has no offset), empty until staged
@@ -155,6 +178,15 @@ qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # Secure Boot's firmware with an empty store (off, but supported, as on
+    # the Thinkpad); a guest's: vm-run --no-secure-boot's.
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -164,9 +196,7 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
-        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
@@ -280,7 +310,7 @@ grep -E '^copy took' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 check "kubuntu-bootstrap.sh ran to the end" grep -qx BKO-KUBUNTU-INSTALL-OK "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
-check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE 'nvme0n1|/dev/mapper/luks-'"
+check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
 check "no LUKS mapping is left open" on backotter "! ls /dev/mapper | grep -q '^luks-'"
 check "nothing of the bootstrap's /run/bko-kubuntu is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-kubuntu' && ! test -e /run/bko-kubuntu"
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-kubuntu /proc/[0-9]*/mountinfo'"
@@ -362,9 +392,14 @@ booted() {
 }
 
 if ((${#fails[@]} == 0)); then
-    echo "== kubuntu: the disk and $BIG, from NVRAM, the passphrase typed"
     t0=$SECONDS
-    vm kubuntu drive
+    if [[ -n $GUEST ]]; then
+        echo "== kubuntu: the guest's disk alone, from NVRAM, the passphrase typed"
+        vm kubuntu
+    else
+        echo "== kubuntu: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm kubuntu drive
+    fi
     typer kubuntu 30 45 60 80 100 130 160 200 240
     if wait_ssh root 500; then
         typer_stop
@@ -391,6 +426,7 @@ if ((${#fails[@]} == 0)); then
                      test -b "$dev" || dev=/dev/$(ls "/sys/block/$(basename "$(readlink -f "$map")")/slaves");
                      test -b "$dev" && test "$(lsblk -dno PARTLABEL "$dev")" = kubuntu_2604 && test "$(cryptsetup luksDump "$dev" | sed -n "s/^Version:\s*//p")" = 2 &&
                      test "$(blkid -s LABEL -o value "$map")" = kubuntu_2604 && test "${map#/dev/mapper/luks-}" = "$(cryptsetup luksUUID "$dev")"'
+        if [[ -z $GUEST ]]; then
         check "/boot is ext4 kubuntu_boot (label and GPT name), /boot/efi vfat, /tmp a tmpfs" \
             on root 'b=$(findmnt -no SOURCE /boot); test "$(findmnt -no FSTYPE /boot)" = ext4 &&
                      test "$(lsblk -no LABEL "$b")" = kubuntu_boot && test "$(lsblk -no PARTLABEL "$b")" = kubuntu_boot &&
@@ -399,6 +435,25 @@ if ((${#fails[@]} == 0)); then
             on root 'grep -qE "^/dev/mapper/luks-\S+ +/ +btrfs +subvol=/@,defaults,noatime,autodefrag +0 0$" /etc/fstab &&
                      grep -qE "^/dev/mapper/luks-\S+ +/swap +btrfs +subvol=/@swap,defaults +0 0$" /etc/fstab &&
                      grep -qE "^/swap/swapfile +swap +swap +defaults +0 0$" /etc/fstab && ! grep -q discard /etc/fstab'
+        else
+        # vda: both modules read vda's own flag (no NVMe slip): a hard disk's
+        # options and no /tmp line, or an SSD's (discard, compress=lzo; /boot
+        # discard) and fstab's /tmp tmpfs line.  /tmp is a tmpfs either way:
+        # without the line, Ubuntu 26.04's systemd mounts one (tmp.mount).
+        rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)
+        if [[ $rot == 0 ]]; then gro=defaults,noatime,autodefrag,discard,compress=lzo gbo=discard gtmp=tmpfs
+        else gro=defaults,noatime,autodefrag gbo=defaults gtmp=; fi
+        check "/boot is ext4 kubuntu_boot (label and GPT name), /boot/efi vfat, /tmp a tmpfs (${gtmp:+fstab's line}${gtmp:-systemd's tmp.mount}; $TDEV rotational $rot)" \
+            on root "b=\$(findmnt -no SOURCE /boot); test \"\$(findmnt -no FSTYPE /boot)\" = ext4 &&
+                     test \"\$(lsblk -no LABEL \"\$b\")\" = kubuntu_boot && test \"\$(lsblk -no PARTLABEL \"\$b\")\" = kubuntu_boot &&
+                     test \"\$(findmnt -no FSTYPE /boot/efi)\" = vfat && test \"\$(findmnt -no FSTYPE /tmp)\" = tmpfs"
+        check "fstab has the mount module's options for $TDEV (rotational $rot): btrfs $gro, /boot $gbo" \
+            on root "grep -qE '^/dev/mapper/luks-\S+ +/ +btrfs +subvol=/@,$gro +0 0\$' /etc/fstab &&
+                     grep -qE '^UUID=\S+ +/boot +ext4 +$gbo +0 2\$' /etc/fstab &&
+                     grep -qE '^/dev/mapper/luks-\S+ +/swap +btrfs +subvol=/@swap,defaults +0 0\$' /etc/fstab &&
+                     grep -qE '^/swap/swapfile +swap +swap +defaults +0 0\$' /etc/fstab &&
+                     test \"\$(grep -c '^tmpfs ' /etc/fstab)\" = $([[ -n $gtmp ]] && echo 1 || echo 0)"
+        fi
         check "/swap/swapfile is the swap, 512 MiB, no copy-on-write" \
             on root 'test "$(swapon --show=NAME,TYPE --noheadings --raw)" = "/swap/swapfile file" &&
                      test "$(stat -c %s /swap/swapfile)" = 536870912 && lsattr /swap/swapfile | cut -d" " -f1 | grep -q C'
@@ -422,9 +477,21 @@ if ((${#fails[@]} == 0)); then
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'")
         check "the firmware booted Boot$cur, \\EFI\\ubuntu\\shimx64.efi" sh -c "grep -E '^Boot$cur' '$W/kubuntu-facts.txt' | grep -qi 'EFI.ubuntu.shimx64.efi'"
-        echo "== kubuntu: BackShot1's bs1-adopt, twice"
-        adopt kubuntu
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$KUBUNTU_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== kubuntu: BackShot1's bs1-adopt, twice"
+            adopt kubuntu
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -432,6 +499,11 @@ if ((${#fails[@]} == 0)); then
         fails+=(kubuntu-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

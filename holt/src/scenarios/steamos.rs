@@ -644,6 +644,25 @@ fn steamos_fresh_install() {
         );
         assert_eq!(arr(sl, &["modules"]).len(), 1);
     }
+    // B's var has no /etc upper yet (a fresh install's other slot): an
+    // empty walk, so empty lists, no errors, and the note; not a pairing
+    // that failed (bs1-steamos preflight's etc_handle without
+    // etc_origins).
+    let b = &arr(st, &["slots"])[1];
+    for k in ["etc_origins", "etc_origins_seen_unpaired"] {
+        assert_eq!(b.get(k).map(Value::compact).as_deref(), Some("[]"), "{k}");
+    }
+    assert_eq!(
+        b.get("etc_origins_walk_errors").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(b.get("etc_origins_upper_absent"), Some(&Value::Bool(true)));
+    let started = s(b, &["etc_origins_walk_started"]);
+    let (secs, nanos) = started.split_once('.').unwrap();
+    assert!(
+        secs.parse::<u64>().is_ok() && nanos.len() == 9 && nanos.parse::<u32>().is_ok(),
+        "{started}"
+    );
     assert_eq!(
         st.at(&["pending", "reboot_for_update"]),
         Some(&Value::Bool(false))
@@ -1556,6 +1575,24 @@ fn steamos_etc_origins() {
     let seen = |i: usize| sl(i).get("etc_origins_seen_unpaired").unwrap().compact();
     assert_eq!(seen(slf), r#"[{"path":"bko-slot","why":"no-lower-file"}]"#);
     assert_eq!(seen(o), r#"[{"path":"ssh","why":"no-lower-file"}]"#);
+    // What the walk may have missed: no errors, and when it started (both
+    // always beside etc_origins); the upper was there.
+    for i in [slf, o] {
+        assert_eq!(
+            sl(i).get("etc_origins_walk_errors").and_then(Value::as_u64),
+            Some(0)
+        );
+        let t = sl(i)
+            .get("etc_origins_walk_started")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            t.split_once('.')
+                .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.len() == 9),
+            "{t}"
+        );
+        assert!(sl(i).get("etc_origins_upper_absent").is_none());
+    }
     // The var fields still follow the rootfs's.
     let keys: Vec<&str> = sl(o)
         .as_object()

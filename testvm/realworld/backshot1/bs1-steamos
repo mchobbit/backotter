@@ -239,11 +239,23 @@ def preflight(layout, root="/", live=None):
             problems.append(f"bko-holt dump couldn't read slot {x}'s {', '.join(unread)}")
         # Privileged, dump reads etc_handle and pairs the /etc upper's
         # copied-up entries in the same mount (holt/src/steamos.rs): a
-        # handle with no etc_origins is a pairing that failed (its warning
-        # is in the dump's stderr), and load would leave every entry.
+        # handle with no etc_origins is a walk or a pairing that failed
+        # (its warning is in the layout's warnings), and load would leave
+        # every entry.  A var without the upper at all is an empty walk
+        # (etc_origins [], etc_origins_upper_absent), not this.
         if "etc_handle" in sl and "etc_origins" not in sl:
-            problems.append(f"bko-holt dump read slot {x}'s /etc handle (etc_handle) but couldn't pair its /etc upper's copied-up "
-                            f"entries (no etc_origins; see its warnings): load would leave their origins naming the source's inodes")
+            problems.append(f"bko-holt dump read slot {x}'s /etc handle (etc_handle) but recorded no etc_origins for its /etc upper's "
+                            f"copied-up entries: look at the layout's warnings about slot {x}'s var lib/overlays/etc/upper (it couldn't "
+                            f"be read, or isn't a directory) and its rootfs's /etc (the lower couldn't be opened beneath its mounts, "
+                            f"or its files' handles read); load would leave their origins naming the source's inodes")
+        # The walk's errors (each an entry or a subtree it couldn't read):
+        # bs1-manifest couldn't tell an entry it missed from one copied up
+        # after it, and load would leave it.
+        errors = sl.get("etc_origins_walk_errors")
+        if isinstance(errors, int) and errors:
+            problems.append(f"bko-holt dump couldn't read {errors} entries below slot {x}'s /etc upper (etc_origins_walk_errors; "
+                            f"the first is in the layout's warnings): load would leave whatever they hold, and verify couldn't "
+                            f"tell them from entries copied up after the dump; fix what made them unreadable, then back up again")
         if sl.get("roothash"):
             problems.append(f"slot {x}'s efi has SteamOS/roothash (dm-verity), which bko-holt load doesn't restore")
         if sl.get("dirlock"):

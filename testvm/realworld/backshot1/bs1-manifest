@@ -66,7 +66,10 @@ UUID ("lower") or uuid=off's zeros ("lower-null"), no inode overlayfs
 would find on that lower ("unknown", as the kernel's lookup takes it:
 a value ovl_check_fb_len refuses, another CPU's, a UUID that isn't the
 lower's, zeros included, since SteamOS's two filesystems rule out
-uuid=off, or a handle that decodes to nothing: ovl_names_nothing), another
+uuid=off, a handle that decodes to nothing, or to an inode of another
+type than the upper's, which ovl_check_origin_fh takes as ESTALE:
+ovl_names_nothing; harmless for an entry, not for an upper root with the
+inodes index on, which no rule accepts as "unknown"), another
 inode ("other"), or is absent ("none"); so does each
 entry below an upper root that has an origin, against the lower file at its
 own lower path (its path, or its trusted.overlay.redirect's; none when it
@@ -76,13 +79,17 @@ is another type of file than the entry), the names of one upper inode
 "lower", or both "lower-null" (steamos_origin_rewritten).  load rewrites a
 copied-up entry only where bko-holt dump paired it (slots[].etc_origins);
 given the dump's LAYOUT (bs1-backup's baseline), an entry marked "lower"
-or "lower-null" that the dump never saw (in neither etc_origins nor
-etc_origins_seen_unpaired: copied up, or copied up anew, after the dump
-read the upper) is marked "lower-unpaired" or "lower-null-unpaired": its
-bytes come back as they were, and as restored they must name no inode
-("unknown"); one that names another inode ("other") is a FAIL.  One the
-dump saw and didn't pair, or a slot whose dump has no seen list (older),
-stays "lower": left as it was, it FAILs.  A baseline from before the marks
+or "lower-null" that the dump never saw (not paired with this value and
+lower path, not in etc_origins_seen_unpaired) and whose upper inode's
+ctime is at or after the dump's walk started (etc_origins_walk_started:
+copied up, or copied up anew, after the dump read the upper) is marked
+"lower-unpaired" or "lower-null-unpaired": its bytes come back as they
+were, and as restored they must name no inode ("unknown"); one that names
+another inode ("other") is a FAIL.  One the dump saw and didn't pair, one
+it never saw that is older than its walk, and every entry of a slot whose
+dump has no seen list (older), counted walk errors
+(etc_origins_walk_errors) or no walk time, stays "lower": left as it was,
+it FAILs.  A baseline from before the marks
 (2026-12-09: the upper roots'; the entries' and "unknown", later that day)
 lacks them, so a new manifest's marked rows differ from it in
 bko.overlay-origin: record the baseline again.
@@ -778,8 +785,9 @@ def fs_uuid(path):
 def decode_handle(lower_root, htype, hbytes):
     """What the handle (HTYPE, HBYTES) names on LOWER_ROOT's filesystem
     (open_by_handle_at(2), O_PATH: nothing is opened for reading; root
-    only): (st_dev, st_ino), "stale" when it names none (ESTALE or ENOENT,
-    the kernel's "origin unknown"), None where it can't be told."""
+    only): (st_dev, st_ino, S_IFMT of st_mode), "stale" when it names none
+    (ESTALE or ENOENT, the kernel's "origin unknown"), None where it can't
+    be told."""
     try:
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
@@ -804,21 +812,27 @@ def decode_handle(lower_root, htype, hbytes):
             return "stale" if ctypes.get_errno() in (116, 2) else None     # ESTALE, ENOENT
         try:
             st = os.fstat(fd)
-            return st.st_dev, st.st_ino
+            return st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode)
         finally:
             os.close(fd)
     finally:
         os.close(mfd)
 
 
-def ovl_names_nothing(v, lower_root, uuid):
-    """Whether overlayfs would find no inode by the origin V (non-empty, an
-    upper root's or a copied-up entry's) on the lower LOWER_ROOT, whose
-    s_uuid is UUID (None: unread), as SteamOS mounts /etc
-    (fs/overlayfs/namei.c, 6.1 to 6.19):
-    ovl_check_origin takes it as no origin ("origin unknown") when
-    ovl_get_fh gives none or ovl_check_origin_fh ESTALE.  False where it
-    can't be told (a decode that failed otherwise: "other")."""
+def ovl_names_nothing(v, lower_root, uuid, upper_st=None):
+    """Whether overlayfs would find no inode by the origin V (non-empty) on
+    the lower LOWER_ROOT, whose s_uuid is UUID (None: unread), as SteamOS
+    mounts /etc (fs/overlayfs/namei.c, 6.1 to 6.19), for an upper inode
+    whose lstat is UPPER_ST (None: unread, its type not compared): a
+    copied-up entry's lookup, ovl_check_origin, takes it as no origin
+    ("origin unknown") when ovl_get_fh gives none or ovl_check_origin_fh
+    ESTALE, which is harmless.  An upper root's isn't looked up that way:
+    with the inodes index on, the mount compares its bytes with the lower
+    root's encoding (ovl_verify_origin) and fails with ESTALE on anything
+    else, so a root that names nothing is no harmless "unknown", and no
+    judge rule accepts a root that becomes "unknown" (steamos_origin_kept
+    leaves the roots out).  False where it can't be told (a decode that
+    failed otherwise: "other")."""
     # ovl_get_fh -> ovl_check_fb_len.  -EINVAL ("invalid origin" in the
     # log): shorter than struct ovl_fb (21 bytes), shorter than its own len
     # field, or not the magic 0xfb; -ENODATA: a version past 0, a flag past
@@ -852,7 +866,19 @@ def ovl_names_nothing(v, lower_root, uuid):
     # exportfs_decode_fh: ESTALE is "origin unknown" (a PATH_UPPER handle's
     # too: ovl_check_origin_fh returns it and ovl_check_origin takes it as
     # no origin); one that decodes is used, whatever its flags.
-    return decode_handle(lower_root, v[4], v[21:]) == "stale"
+    d = decode_handle(lower_root, v[4], v[21:])
+    if d == "stale":
+        return True
+    # ovl_check_origin_fh, after the decode: an upper that isn't a whiteout
+    # (ovl_is_whiteout: a character device 0/0) whose type isn't the
+    # decoded inode's (inode_wrong_type) goes to "invalid:" ("invalid
+    # origin (..., ftype=..., origin ftype=...)" in the log), which returns
+    # -ESTALE: no origin, as for a handle that decodes to nothing.
+    if d is not None and upper_st is not None:
+        whiteout = stat.S_ISCHR(upper_st.st_mode) and upper_st.st_rdev == 0
+        if not whiteout and stat.S_IFMT(upper_st.st_mode) != d[2]:
+            return True
+    return False
 
 
 def ovl_origin_mark(upper, lower, lower_root):
@@ -865,13 +891,18 @@ def ovl_origin_mark(upper, lower, lower_root):
     is no lower file to name), "none" when it has none.  LOWER_ROOT is the
     lower /etc: the s_uuid is read there, once, never by opening LOWER (a
     copied-up entry's lower file may be a link, whose target would be
-    opened on this host, or a FIFO, whose open waits for a writer)."""
+    opened on this host, or a FIFO, whose open waits for a writer); UPPER
+    is only lstat'ed, for its type (ovl_names_nothing)."""
     try:
         v = os.getxattr(upper, OVL_ORIGIN, follow_symlinks=False)
     except OSError:
         return "none"
     if not v:
         return "none"
+    try:
+        upper_st = os.lstat(upper)
+    except OSError:
+        upper_st = None
     uuid = fs_uuid(lower_root)
     h = None if lower is None else file_handle(lower)
     if h is not None and 0 <= h[0] < 255:
@@ -882,7 +913,7 @@ def ovl_origin_mark(upper, lower, lower_root):
                 return "lower-null"
             if v[5:21] == uuid:
                 return "lower"
-    return "unknown" if ovl_names_nothing(v, lower_root, uuid) else "other"
+    return "unknown" if ovl_names_nothing(v, lower_root, uuid, upper_st) else "other"
 
 
 def ovl_name_ok(c):
@@ -939,8 +970,9 @@ def ovl_lower_file(root, lower_top, lrel):
 
 class OvlCtx:
     """What ovl_entry_mark reads once a manifest: the dump's pairs (PAIRS,
-    ovl_layout_pairs; None: no layout given), the entries it saw (SEEN,
-    ovl_layout_seen) and, by upper root, its hard links (ovl_links)."""
+    ovl_layout_pairs; None: no layout given), what its walk vouches for
+    (SEEN, ovl_layout_seen: the entries it saw and left, and when it
+    started) and, by upper root, its hard links (ovl_links)."""
 
     def __init__(self, pairs=None, seen=None):
         self.pairs = pairs
@@ -1004,15 +1036,30 @@ def ovl_layout_pairs(layout):
     return out
 
 
+def ovl_walk_started(t):
+    """holt's etc_origins_walk_started (walk_clock: SECS.NNNNNNNNN, the
+    coarse realtime clock right before dump walked the upper) in
+    nanoseconds; None for anything else."""
+    m = re.fullmatch(r"([0-9]+)\.([0-9]{9})", t) if isinstance(t, str) else None
+    return int(m.group(1)) * 10**9 + int(m.group(2)) if m else None
+
+
 def ovl_layout_seen(layout):
-    """Every upper entry with an origin that bko-holt dump saw in LAYOUT
-    (its JSON), paired or not: {upper root: {path (bytes)} or None}, from
-    boot.steamos.slots[].etc_origins and .etc_origins_seen_unpaired (holt's
-    Unpaired::json: path or path_hex, and why).  None for a slot without
-    both lists (a dump from before the second, or one that paired nothing),
-    with an item it can't read, or where the dump saw no entry at all (a
-    walk that found nothing can't vouch for what it missed): its entries
-    get no leniency.  None when LAYOUT isn't SteamOS's."""
+    """What bko-holt dump's walk of each upper vouches for in LAYOUT (its
+    JSON): {upper root: (left, started) or None}, LEFT the paths (bytes) of
+    boot.steamos.slots[].etc_origins_seen_unpaired (holt's Unpaired::json:
+    path or path_hex, and why), the entries it saw with an origin and left
+    unpaired, and STARTED when the walk started (.etc_origins_walk_started,
+    in ns: ovl_walk_started).  An entry counts as seen only when its path is
+    in LEFT, or (path, lower path, value) is one of the slot's pairs
+    (ovl_layout_pairs; ovl_entry_mark).  None (no leniency for its
+    entries) for a slot without both lists (a dump from before the second,
+    or one that paired nothing), with an item it can't read, where the dump
+    saw no entry at all (a walk that found nothing can't vouch for what it
+    missed), whose walk had errors (.etc_origins_walk_errors not 0: an
+    entry or a subtree it couldn't read, which it can't tell from one
+    copied up after it), or without the error count or the start time (a
+    dump from before them).  None when LAYOUT isn't SteamOS's."""
     slots = ovl_layout_slots(layout)
     if slots is None:
         return None
@@ -1021,9 +1068,12 @@ def ovl_layout_seen(layout):
         items = (x.get("etc_origins"), x.get("etc_origins_seen_unpaired"))
         if not all(isinstance(i, list) for i in items):
             continue
+        errors, started = x.get("etc_origins_walk_errors"), ovl_walk_started(x.get("etc_origins_walk_started"))
+        if type(errors) is not int or errors != 0 or started is None:
+            continue
         paths = [ovl_path_field(it, "path") if isinstance(it, dict) else None for it in items[0] + items[1]]
         if paths and all(paths):
-            out[top] = set(paths)
+            out[top] = (frozenset(paths[len(items[0]):]), started)
     return out
 
 
@@ -1081,17 +1131,26 @@ def ovl_entry_mark(root, rel, ctx=None):
     lower file at its lower path (ovl_lower_rel) in that tree; for a
     non-directory with several links, "lower" or "lower-null" when any name
     of its upper inode is that (load writes the inode once, through a name
-    the dump paired); with CTX's pairs (the dump's, OvlCtx), such a mark
-    gets OVL_UNPAIRED when the dump paired none of those names with this
-    value and lower path and never saw any of them (CTX's seen: neither
-    paired nor in etc_origins_seen_unpaired), as for an entry copied up
-    after the dump read the upper.  One the dump saw and left, or paired
-    otherwise, while it names its lower file now, is a disagreement between
-    the dump's pairing and this, and stays strict ("lower": load leaves it,
-    and lower -> unknown FAILs); so does every entry of a slot the dump
-    has no seen list for (ovl_layout_seen: an older dump).  None for an
-    entry with no origin (or an empty one), on another filesystem than its
-    upper root (holt reads none there), or not below an upper root."""
+    the dump paired).  With CTX's pairs (the dump's, OvlCtx), such a mark
+    gets OVL_UNPAIRED for an entry copied up after the dump read the upper:
+    the dump never saw it, and its upper inode is newer than the walk.
+    Never seen: no name of its inode is paired with this value and lower
+    path, nor in the slot's etc_origins_seen_unpaired (a name paired with
+    another value or lower path, as when a file was renamed onto a paired
+    entry after the dump, counts as unseen).  Newer: its st_ctime is at or
+    after the walk's start (ovl_layout_seen; holt's walk_clock reads the
+    coarse clock the kernel stamps ctimes with, and copy-up's last step, the
+    rename into the upper, sets the ctime).  One unseen and older was there
+    to be seen: a walk error or a walk bug missed it, and it stays strict;
+    so does one the dump saw and left while it names its lower file now
+    (a disagreement with the dump's pairing: "lower",
+    which load leaves, and lower -> unknown FAILs), and every entry of a
+    slot whose walk vouches for nothing (ovl_layout_seen None: an older
+    dump, walk errors, a walk that saw nothing).  An old entry changed
+    after the walk (written, chmod'ed: a new ctime) gets the leniency too;
+    the walk still had to miss it.  None for an entry with no origin (or
+    an empty one), on another filesystem than its upper root (holt reads
+    none there), or not below an upper root."""
     top = next((t for t in STEAMOS_UPPER_ROOTS if rel.startswith(t + "/")), None)
     if top is None:
         return None
@@ -1111,9 +1170,12 @@ def ovl_entry_mark(root, rel, ctx=None):
     if mark in OVL_LOWER_MARKS and ctx is not None and ctx.pairs is not None:
         got = ctx.pairs.get(top) or set()
         seen = (ctx.seen or {}).get(top)
-        if not any((os.fsencode(n[len(top) + 1:]), os.fsencode(lrel), v) in got for n, _, lrel in marks if lrel is not None) \
-                and seen is not None and not any(os.fsencode(n[len(top) + 1:]) in seen for n, _, _ in marks):
-            mark += OVL_UNPAIRED
+        below = [(os.fsencode(n[len(top) + 1:]), lrel) for n, _, lrel in marks]
+        paired = any((n, os.fsencode(lrel), v) in got for n, lrel in below if lrel is not None)
+        if not paired and seen is not None:
+            left, started = seen
+            if not any(n in left for n, _ in below) and st.st_ctime_ns >= started:
+                mark += OVL_UNPAIRED
     return mark
 
 

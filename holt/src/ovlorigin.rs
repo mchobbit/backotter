@@ -343,15 +343,20 @@ pub enum EntryVerdict {
 
 /// The handle overlayfs would decode on a lower whose `s_uuid` is
 /// `LOWER_UUID` (None: not read) from a non-directory's ORIGIN; None when it
-/// wouldn't try (`ovl_check_fb_len`, `ovl_uuid_match`).  A null UUID is tried
-/// (the mount may have `uuid=off`), and so is any UUID when the lower's isn't
+/// wouldn't try (`ovl_check_fb_len`; `ovl_decode_real_fh`'s UUID check).
+/// The stored UUID must be the lower's `s_uuid`: `ovl_decode_real_fh` wants
+/// it whenever `ovl_origin_uuid()` (any `uuid=` but `off`), and SteamOS's
+/// `/etc` overlay can't be `uuid=off` (its upper, var, and lower, the
+/// rootfs, are two filesystems: "requires a single fs"), so a null UUID is
+/// never decoded there: "origin unknown", as bs1-manifest's
+/// `ovl_names_nothing` has it.  Any UUID is tried when the lower's isn't
 /// known: a warning too many rather than one too few.
 pub fn tried_handle(origin: &[u8], lower_uuid: Option<[u8; 16]>) -> Option<Handle> {
     let fb = parse(origin).ok()?;
     if fb.flags & FLAG_ANY_ENDIAN == 0 && fb.flags & FLAG_BIG_ENDIAN != cpu_endian() {
         return None;
     }
-    if fb.uuid != [0u8; 16] && lower_uuid.is_some_and(|u| u != fb.uuid) {
+    if lower_uuid.is_some_and(|u| u != fb.uuid) {
         return None;
     }
     Some(fb.handle)
@@ -1878,20 +1883,108 @@ pub fn lower_lookup(dir: &std::os::fd::OwnedFd, rel: &Path) -> io::Result<Found>
     Ok(Some((h, Kind::of(md.file_type()), (md.dev(), md.ino()))))
 }
 
-/// dump's side, first: the entries below the overlay upper UPPER with an
-/// origin (`upper_entries`, no link followed, one filesystem), and the
-/// walk's errors.  Needs `CAP_SYS_ADMIN` (trusted.* xattrs).
+/// What dump read of an overlay upper (`read_upper`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpperWalk {
+    /// The entries with an origin (`upper_entries`).
+    pub entries: Vec<Entry>,
+    /// The walk's errors: each may have cost it an entry, or a subtree
+    /// (an unreadable directory), which bs1-manifest then can't tell from
+    /// one copied up after the walk (`slots[].etc_origins_walk_errors`).
+    pub errors: Vec<String>,
+    /// When the walk started (`walk_clock`): `SECS.NNNNNNNNN`.  An entry
+    /// copied up after it has an upper inode whose `st_ctime` is this or
+    /// later (`slots[].etc_origins_walk_started`).
+    pub started: String,
+    /// UPPER didn't exist (ENOENT): nothing has been copied up, so no
+    /// entries, no errors.
+    pub absent: bool,
+}
+
+/// The time now as the kernel stamps an inode's ctime with it: the coarse
+/// realtime clock (`CLOCK_REALTIME_COARSE`; `current_time()`, a tick
+/// behind the fine clock at most, and a multigrain ctime is never before
+/// it), as `SECS.NNNNNNNNN`.  Read right before a walk, it is at or before
+/// the ctime of every upper inode created or renamed into place (copy-up's
+/// last step) after it: bs1-manifest's `st_ctime_ns >= started` holds for
+/// each of them, and a fine clock read could put the walk a tick after a
+/// copy-up that followed it.  Elsewhere (not 64-bit Linux, or the call
+/// failed) the fine clock (`SystemTime`): later, so stricter.
+pub fn walk_clock() -> String {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        use std::os::raw::{c_int, c_long};
+        /// `struct timespec` on 64-bit Linux, glibc's and musl's.
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: c_long,
+        }
+        const CLOCK_REALTIME_COARSE: c_int = 5;
+        // SAFETY: clock_gettime(2)'s prototype in every Linux libc; on a
+        // 64-bit architecture its timespec is Timespec's layout.
+        unsafe extern "C" {
+            fn clock_gettime(clk: c_int, tp: *mut Timespec) -> c_int;
+        }
+        let mut t = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: T lives for the call, which writes one timespec to it.
+        let rc = unsafe { clock_gettime(CLOCK_REALTIME_COARSE, &raw mut t) };
+        if rc == 0 && t.tv_sec >= 0 && (0..1_000_000_000).contains(&t.tv_nsec) {
+            return format!("{}.{:09}", t.tv_sec, t.tv_nsec);
+        }
+    }
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:09}", d.as_secs(), d.subsec_nanos())
+}
+
+/// `read_upper` with GET as the xattr reader (a test's, or
+/// `get_xattr_named`).
 ///
 /// # Errors
-/// UPPER isn't a directory.
-pub fn read_upper(upper: &Path) -> io::Result<(Vec<Entry>, Vec<String>)> {
-    if !std::fs::symlink_metadata(upper)?.is_dir() {
-        return Err(io::Error::other(format!(
-            "{} isn't a directory",
-            upper.display()
-        )));
+/// UPPER can't be read, or isn't a directory (ENOENT: `absent`).
+pub fn walk_upper(upper: &Path, get: &XattrGet<'_>) -> io::Result<UpperWalk> {
+    match std::fs::symlink_metadata(upper) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "{} isn't a directory",
+                upper.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(UpperWalk {
+                entries: Vec::new(),
+                errors: Vec::new(),
+                started: walk_clock(),
+                absent: true,
+            });
+        }
+        Err(e) => return Err(e),
     }
-    Ok(upper_entries(upper, &get_xattr_named))
+    let started = walk_clock();
+    let (entries, errors) = upper_entries(upper, get);
+    Ok(UpperWalk {
+        entries,
+        errors,
+        started,
+        absent: false,
+    })
+}
+
+/// dump's side, first: the entries below the overlay upper UPPER with an
+/// origin (`upper_entries`, no link followed, one filesystem), the walk's
+/// errors and when it started (`UpperWalk`); a missing UPPER is an empty
+/// walk (`absent`).  Needs `CAP_SYS_ADMIN` (trusted.* xattrs).
+///
+/// # Errors
+/// UPPER can't be read, or isn't a directory.
+pub fn read_upper(upper: &Path) -> io::Result<UpperWalk> {
+    walk_upper(upper, &get_xattr_named)
 }
 
 /// dump's side, then: ENTRIES (`read_upper`) paired (`pair`) with the lower
@@ -1913,12 +2006,6 @@ pub fn pair_lower(
     let lfd = open_lower(&base.join(rel))?;
     let uuids: Vec<[u8; 16]> = fs_uuid_fd(&lfd).ok().into_iter().chain(uuid).collect();
     Ok(pair(entries, &|lp| lower_lookup(&lfd, lp), &uuids))
-}
-
-/// dump's side, from fakes: `upper_entries` with GET as the xattr reader
-/// (a test's).
-pub fn upper_entries_with(upper: &Path, get: &XattrGet<'_>) -> (Vec<Entry>, Vec<String>) {
-    upper_entries(upper, get)
 }
 
 /// H tried on the filesystem LOWER is in (`open_by_handle_at(2)`, `O_PATH`:
@@ -2290,10 +2377,14 @@ mod tests {
         assert_eq!(tried_handle(&b, None), Some(src.clone()));
         // Another filesystem's: not.
         assert_eq!(tried_handle(&b, Some([0x11; 16])), None);
-        // uuid=off's zeros: tried (the mount's option isn't known here).
+        // uuid=off's zeros: never decoded where the lower's s_uuid is known
+        // (two filesystems can't be uuid=off: bs1-manifest's "unknown");
+        // tried where it isn't.
         let mut z = b.clone();
         z[5..21].fill(0);
-        assert_eq!(tried_handle(&z, Some([0x11; 16])), Some(src.clone()));
+        assert_eq!(tried_handle(&z, Some([0x11; 16])), None);
+        assert_eq!(tried_handle(&z, fsid), None);
+        assert_eq!(tried_handle(&z, None), Some(src.clone()));
         // Another CPU's endianness: "origin unknown"; any-endian: tried.
         let mut e = b.clone();
         e[3] = cpu_endian() ^ FLAG_BIG_ENDIAN;
@@ -2440,6 +2531,50 @@ mod tests {
         let (es, errs) = upper_entries(&u, &|_, _| Err(io::Error::other("no")));
         assert!(es.is_empty());
         assert!(errs.len() > 9, "{errs:?}");
+    }
+
+    /// dump's walk (`walk_upper`): its errors kept (the dump's
+    /// etc_origins_walk_errors), its start time, and a missing upper an
+    /// empty walk; not a directory: an error.
+    #[test]
+    fn walk_upper_counts_and_times() {
+        let d = crate::testutil::TempDir::new("ovlorigin-walk");
+        let u = d.path().join("upper");
+        std::fs::create_dir_all(u.join("sub")).unwrap();
+        std::fs::write(u.join("f"), "x").unwrap();
+        let ns = |t: &str| -> u128 {
+            let (a, b) = t.split_once('.').unwrap();
+            assert_eq!(b.len(), 9, "{t}");
+            a.parse::<u128>().unwrap() * 1_000_000_000 + b.parse::<u128>().unwrap()
+        };
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+        let before = now();
+        let get = |p: &Path, n: &CStr| -> io::Result<Option<Vec<u8>>> {
+            Ok((n == XATTR_C && p.ends_with("f")).then(|| b"o".to_vec()))
+        };
+        let w = walk_upper(&u, &get).unwrap();
+        assert!(!w.absent);
+        assert_eq!(w.errors.len(), 0);
+        assert_eq!(w.entries.len(), 1);
+        // The coarse clock: a tick before the fine one at most.
+        let s = ns(&w.started);
+        assert!(s + 50_000_000 >= before && s <= now(), "{}", w.started);
+        // Each error counted.
+        let w = walk_upper(&u, &|_, _| Err(io::Error::other("no"))).unwrap();
+        assert!(w.entries.is_empty());
+        assert_eq!(w.errors.len(), 4, "{:?}", w.errors);
+        // No upper (ENOENT): an empty walk, nothing missed.
+        let w = walk_upper(&d.path().join("none"), &get).unwrap();
+        assert!(w.absent && w.entries.is_empty() && w.errors.is_empty());
+        assert!(ns(&w.started) <= now());
+        // Not a directory, or below a file: an error.
+        assert!(walk_upper(&u.join("f"), &get).is_err());
+        assert!(walk_upper(&u.join("f/x"), &get).is_err());
     }
 
     #[test]
@@ -3455,8 +3590,50 @@ mod tests {
         std::fs::write(mnt.join("f"), "x").unwrap();
         put_xattr(&mnt.join("f"), XATTR_C, &long_v);
         // dump.
-        let (entries, errs) = read_upper(&upper).unwrap();
-        assert!(errs.is_empty(), "{errs:?}");
+        let walk = read_upper(&upper).unwrap();
+        let (entries, errs) = (walk.entries.clone(), &walk.errors);
+        // The dump's etc_origins_walk_errors: none.
+        assert!(!walk.absent);
+        assert_eq!(errs.len(), 0, "{errs:?}");
+        // Its etc_origins_walk_started: SECS.NNNNNNNNN, the coarse clock,
+        // so not after the fine one now, and at or before the ctime of an
+        // inode a copy-up renames into the upper after the walk (made in
+        // the workdir, its xattr set, stat'ed so a multigrain kernel gives
+        // the rename a fine ctime, then renamed in): bs1-manifest's race
+        // rule holds for it.
+        let ns = |t: &str| -> i128 {
+            let (a, b) = t.split_once('.').unwrap();
+            assert_eq!(b.len(), 9, "{t}");
+            a.parse::<i128>().unwrap() * 1_000_000_000 + b.parse::<i128>().unwrap()
+        };
+        let started = ns(&walk.started);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i128;
+        assert!(
+            started <= now && now - started < 60_000_000_000,
+            "{}",
+            walk.started
+        );
+        let late = work.join("late");
+        std::fs::write(&late, "x").unwrap();
+        put_xattr(&late, XATTR_C, &long_v);
+        let _ = std::fs::symlink_metadata(&late).unwrap().ctime_nsec();
+        std::fs::rename(&late, upper.join("late")).unwrap();
+        let md = std::fs::symlink_metadata(upper.join("late")).unwrap();
+        let ctime = i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec());
+        eprintln!(
+            "walk started {}; late copy-up's ctime {}.{:09}",
+            walk.started,
+            md.ctime(),
+            md.ctime_nsec()
+        );
+        assert!(
+            ctime >= started,
+            "late ctime {ctime} before the walk's start {started}"
+        );
+        std::fs::remove_file(upper.join("late")).unwrap();
         assert!(
             !entries.iter().any(|e| e.rel.starts_with("mnt")),
             "another filesystem's entries listed"

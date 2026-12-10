@@ -10,6 +10,9 @@ use super::host::Host;
 use super::state::{State, Step};
 use crate::mounts::parse_mountinfo;
 
+/// `zpool export`'s tries while the pool is busy, a second apart.
+const POOL_EXPORT_TRIES: u32 = 5;
+
 /// Whether TARGET is a mount point here (this namespace's mountinfo).
 pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
     h.read("/proc/self/mountinfo")
@@ -73,10 +76,29 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
         Step::Pool { pool } => {
-            if h.run(&["zpool", "list", "-H", "-o", "name", pool]).ok() {
-                run(&["zpool", "export", pool])
-            } else {
-                Ok(())
+            // The datasets' unmounts leave the pool busy for a moment (their
+            // holds go on ZFS's eviction taskq): stick-stacks 2026-12-10 saw
+            // "pool is busy" whenever the export followed the last unmount at
+            // once (ubuntu26-zfs, void-zbm-enc), and a close a second later
+            // exported it.  So a busy pool gets up to 5 tries, a second apart
+            // after udev settles, as load's export (and OpenZFS's own tests).
+            let argv = ["zpool", "export", pool.as_str()];
+            let mut tries = 0;
+            loop {
+                if !h.run(&["zpool", "list", "-H", "-o", "name", pool]).ok() {
+                    return Ok(());
+                }
+                let o = h.run(&argv);
+                if o.ok() {
+                    return Ok(());
+                }
+                tries += 1;
+                if tries >= POOL_EXPORT_TRIES || !o.stderr.contains("busy") {
+                    return Err(format!("{}: {}", super::shell_words(&argv), o.why()));
+                }
+                h.log(&format!("pool {pool} is busy; trying its export again"));
+                h.sleep(1);
+                let _ = h.run(&["udevadm", "settle"]);
             }
         }
         Step::Mount { target } => {

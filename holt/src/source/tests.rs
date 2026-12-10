@@ -67,6 +67,9 @@ struct Fake {
     dev_bytes: BTreeMap<String, Vec<u8>>,
     /// Another `source open` or `close` holds the lock.
     lock_held: bool,
+    /// Pools whose `zpool export` answers "pool is busy" this many more
+    /// times (the moment after their last dataset's unmount).
+    busy_exports: RefCell<BTreeMap<String, u32>>,
 }
 
 fn key(argv: &[&str]) -> String {
@@ -216,6 +219,15 @@ impl Fake {
             }
             "zpool" if w("export") => {
                 let p = argv[argv.len() - 1];
+                if let Some(n) = self
+                    .busy_exports
+                    .borrow_mut()
+                    .get_mut(p)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    return Out::fail(1, &format!("cannot export '{p}': pool is busy"));
+                }
                 self.mounts.borrow_mut().retain(|m| {
                     m.fstype != "zfs" || !(m.source == p || m.source.starts_with(&format!("{p}/")))
                 });
@@ -1476,6 +1488,47 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     assert_eq!(c, 0);
     assert!(f.called("zpool export rpool"));
     all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_pool_busy_for_a_moment_after_its_unmounts_is_exported_on_a_retry() {
+    // stick-stacks 2026-12-10 (Q35, Q40): ubuntu26-zfs and void-zbm-enc,
+    // where the export follows the last unmount at once, got "pool is
+    // busy" every time; a second close a second later exported the pool.
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    f.busy_exports.borrow_mut().insert("rpool".into(), 2);
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", v.compact());
+    let exports = f
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| *c == "zpool export rpool")
+        .count();
+    assert_eq!(exports, 3);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_pool_that_stays_busy_is_a_problem_and_its_disk_stays_read_only() {
+    let f = zfs_fake("ONLINE");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    f.busy_exports.borrow_mut().insert("rpool".into(), 1000);
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!(c, 1);
+    let text = v.compact();
+    assert!(text.contains("pool is busy"), "{text}");
+    assert!(!f.called("blockdev --setrw /dev/vda"));
+    let exports = f
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| *c == "zpool export rpool")
+        .count();
+    assert!((2..=10).contains(&exports), "{exports}");
 }
 
 #[test]

@@ -22,8 +22,8 @@ mounts) is listed.  The mount options of each side are printed beside it.  Exit 
 everything matches, 1 otherwise, 2 on bad usage.
 
 How to run it (on the farm, later: nothing here runs on the Mac), for a guest G with a vfat
-ESP (ubuntu26-luks, debian13-stack: two; ubuntu26-raid; fedora44; leap16), on one host that
-has G, from a copy of this checkout (~/backotter-work/stickstacks-wt), as m:
+ESP (ubuntu26-luks, debian13-stack: two; ubuntu26-raid; leap16; not fedora44, a BIOS install
+with no vfat), on one host that has G, from a copy of this checkout (~/backotter-work/stickstacks-wt), as m:
   1. The stick's backup, kept (Q35 of stick-backup-qemu.py for G alone):
        ./cmp-run.sh --reserve D M python3 stickstacks-wt/testvm/realworld/stick-backup-qemu.py \\
          IMG ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks /mnt/bko-ram/d11-G \\

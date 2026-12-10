@@ -913,7 +913,8 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
      steps are in the script's docstring); every difference must be in an
      ESP.
    - D11 (decision 3), per vfat guest G (ubuntu26-luks, debian13-stack,
-     ubuntu26-raid, fedora44, leap16): Q35 for G alone with
+     ubuntu26-raid, leap16; not fedora44, a BIOS install with no vfat,
+     whose running side stops at "mounts no vfat"): Q35 for G alone with
      `--save-repos /mnt/bko-ram/d11-G/repos`, then
      `stacks-d11-running.sh --guest G --rustic RUSTIC_BKO --out
      /mnt/bko-ram/d11-G/running`, then `sudo stacks-d11-compare.py --rustic

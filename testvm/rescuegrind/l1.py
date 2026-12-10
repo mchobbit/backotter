@@ -8,7 +8,8 @@
                [--floor-mib N] [--width W] [--mem G] [--timeout S]
     l1.py boot --platform P --img IMG --harness DIR --log FILE --result FILE --firmware F
                --ram-mib N --cpus N --machine M --bus B --extra E --vga V [--zoo DIR] [--timeout S]
-    l1.py rejudge RECORDS --tree T   (a run's records judged again by this judge; by hand)
+    l1.py rejudge RECORDS --tree T [--profiles-tsv F]   (a run's records judged again by this
+               judge, its FAILs that profiles.tsv now calls unsupported UNSUPPORTED; by hand)
 
 The hardware options live here, not in stick/boot-test.py: boot-test.py is an ImgTest2 key
 input (testvm/test2/img/spec.json) and a HoltTest2 `+img` input, and an edit to it re-keys
@@ -1093,6 +1094,7 @@ def rejudge_main(a):
         print(f"l1: no {d}/results.json", file=sys.stderr)
         return 2
     bt = load_boot_test(os.path.join(a.tree, "stick", "boot-test.py"))
+    _, unsup = read_profiles(a.profiles_tsv)
     orig = os.path.join(d, "results.orig.json")
     if not os.path.exists(orig):
         shutil.copy(os.path.join(d, "results.json"), orig)
@@ -1106,6 +1108,10 @@ def rejudge_main(a):
         exp = hw.get("expect", "pass")
         new["expect"] = exp
         new["outcome"] = {("fail", "FAIL"): "XFAIL", ("fail", "PASS"): "XPASS"}.get((exp, new["verdict"]), new["verdict"])
+        cause = unsupported_cause(hw, res["platform"], unsup)
+        if cause and new["verdict"] == "FAIL":
+            # (booted before profiles.tsv said so: its FAIL is what confirmed it)
+            new["outcome"], new["unsupported"] = "UNSUPPORTED", cause
         if new["outcome"] != r.get("outcome"):
             print(f"{key}: {r.get('outcome')} -> {new['outcome']}")
         res["profiles"][key] = new
@@ -1125,6 +1131,7 @@ def parser():
     rj = sub.add_parser("rejudge")
     rj.add_argument("records")
     rj.add_argument("--tree", required=True)
+    rj.add_argument("--profiles-tsv", default=PROFILES_TSV)
     r = sub.add_parser("run")
     r.add_argument("--platform", choices=PLATS, required=True)
     r.add_argument("--img", required=True)

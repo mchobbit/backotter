@@ -486,6 +486,16 @@ class Run(test_rg.Base):
         with open(res_p) as f:
             self.assertEqual(json.load(f)["profiles"]["bad-ram"]["outcome"], "XFAIL")
         self.assertTrue(os.path.isfile(os.path.join(plan["out"], "results.orig.json")))
+        # a FAIL that profiles.tsv now calls unsupported is UNSUPPORTED once rejudged
+        res["profiles"]["p02"]["dir"] = "p02"
+        with open(os.path.join(plan["out"], "p02", "boot.out"), "a") as f:
+            f.write("ro-boot-zoo: FAIL p1 (x) 1 blocks\n")
+        tsv = os.path.join(self.t, "u.tsv")
+        write(tsv, "unsupported\tlinux\tbus=xhci,vga=none\ta stand-in cause\n")
+        r = subprocess.run([sys.executable, "-B", L1, "rejudge", plan["out"], "--tree", self.tree, "--profiles-tsv", tsv],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("p02: PASS -> UNSUPPORTED", r.stdout)
 
     def test_dry_run_and_refusals(self):
         w = self.init()

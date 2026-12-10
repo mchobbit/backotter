@@ -337,12 +337,13 @@ fn truenas_guest() {
             .find(&format!("umount /mnt/bko-target/run/bko-be/{be}'\n"))
             .expect(&bt);
         let rm = bt
-            .find(&format!("rmdir /mnt/bko-target/run/bko-be/{be}'\n"))
+            .find(&format!("rmdir /mnt/bko-target/run/bko-be/{be}; }}"))
             .expect(&bt);
         assert!(u_ca < u_root && u_root < rm, "{bt}");
     }
+    // In one script, the restored /run's times kept (stick-stacks.md N3).
     let rm_all = bt
-        .find("sh -c '[ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be'\n")
+        .find("{ [ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be; }; s=$?; [ -z \"$r\" ] || { touch -c -r \"$r\" /mnt/bko-target/run; rm -f \"$r\"; }; exit $s'\n")
         .expect(&bt);
     assert!(
         rm_all

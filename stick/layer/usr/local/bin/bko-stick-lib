@@ -792,9 +792,12 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # Expected, and listed as such: what the snapshot has that a restore never
 # makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
 # to its 2 s; a FAT root's times, which it doesn't keep; the backup tool's
-# own /.bko-holt (its system.json), which load leaves out; and what is mounted
+# own /.bko-holt (its system.json), which load leaves out; what is mounted
 # over TREE that isn't a block device's (a bind of the rescue system's /dev,
-# /proc, ...).  Anything else is unexpected, bko-holt's own log
+# /proc, ...; an inactive ZFS boot environment's dataset); and load's own
+# mount points for those boot environments under /run/bko-be (/var/run on
+# illumos) where the backup has none, which load's boot stage unmounts and
+# removes (stick-stacks.md N3).  Anything else is unexpected, bko-holt's own log
 # (/var/log/bko-holt) too: the compare runs before load's boot stage, which
 # is where load writes it.  Writes OUTDIR/compare-unexpected.txt and
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
@@ -809,6 +812,9 @@ import calendar, io, json, re, subprocess, sys
 rustic, repo, pw, snap, tree, out = sys.argv[1:7]
 FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
 CAP = 20000
+# The directory bko-holt load mounts the inactive ZFS boot environments in for
+# the restore (zfs_be.rs BE_DIR, ILLUMOS_BE_DIR), relative to TREE.
+BE_DIRS = ("run/bko-be", "var/run/bko-be")
 
 def unescape(s):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
@@ -949,7 +955,10 @@ def compare(r, s, l):
             note(unexpected, r, "in the backup, not restored (%s)" % s["kind"][0])
         return
     if s is None:
-        note(unexpected, r, "restored, not in the backup (%s)" % l["kind"][0])
+        if l["kind"][0] == "dir" and under(r, BE_DIRS) and any(v.startswith(r + "/") for v in virtual):
+            note(expected, r, "a mount point bko-holt load made for a boot environment, which its boot stage removes")
+        else:
+            note(unexpected, r, "restored, not in the backup (%s)" % l["kind"][0])
         return
     onfat = under(r, fat)
     diffs, fatdiffs = [], []

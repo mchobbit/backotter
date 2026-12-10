@@ -82,10 +82,9 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
-# the inactive boot environments, restored: unmounted, and /mnt/bko-target/run/bko-be removed
+# the inactive boot environments, restored: unmounted, and /mnt/bko-target/run/bko-be removed, /mnt/bko-target/run's times kept
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/void-6.18 || umount /mnt/bko-target/run/bko-be/void-6.18'
-sh -c '[ ! -d /mnt/bko-target/run/bko-be/void-6.18 ] || rmdir /mnt/bko-target/run/bko-be/void-6.18'
-sh -c '[ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be'
+sh -c 'r=; if [ -d /mnt/bko-target/run ] && [ ! -L /mnt/bko-target/run ]; then r=$(mktemp) && touch -r /mnt/bko-target/run "$r" || { rm -f "$r"; exit 1; }; fi; { [ ! -d /mnt/bko-target/run/bko-be/void-6.18 ] || rmdir /mnt/bko-target/run/bko-be/void-6.18; } && { [ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be; }; s=$?; [ -z "$r" ] || { touch -c -r "$r" /mnt/bko-target/run; rm -f "$r"; }; exit $s'
 # / with the source's atime options (rw,relatime), for host-only dracut's rootflags=
 mount -o remount,atime,relatime /mnt/bko-target
 # the restored atimes (the restore stage lists them), to put back after this stage's reads

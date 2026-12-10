@@ -267,7 +267,7 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
-# the inactive boot environments, restored: unmounted, and /mnt/bko-target/run/bko-be removed
+# the inactive boot environments, restored: unmounted, and /mnt/bko-target/run/bko-be removed, /mnt/bko-target/run's times kept
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.7/var/log/journal || umount /mnt/bko-target/run/bko-be/25.10.7/var/log/journal'
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.7/var/log || umount /mnt/bko-target/run/bko-be/25.10.7/var/log'
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.7/var/local/ca-certificates || umount /mnt/bko-target/run/bko-be/25.10.7/var/local/ca-certificates'
@@ -300,9 +300,7 @@ sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.6/data || umount /mnt/bk
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.6/conf || umount /mnt/bko-target/run/bko-be/25.10.6/conf'
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.6/audit || umount /mnt/bko-target/run/bko-be/25.10.6/audit'
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.6 || umount /mnt/bko-target/run/bko-be/25.10.6'
-sh -c '[ ! -d /mnt/bko-target/run/bko-be/25.10.7 ] || rmdir /mnt/bko-target/run/bko-be/25.10.7'
-sh -c '[ ! -d /mnt/bko-target/run/bko-be/25.10.6 ] || rmdir /mnt/bko-target/run/bko-be/25.10.6'
-sh -c '[ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be'
+sh -c 'r=; if [ -d /mnt/bko-target/run ] && [ ! -L /mnt/bko-target/run ]; then r=$(mktemp) && touch -r /mnt/bko-target/run "$r" || { rm -f "$r"; exit 1; }; fi; { [ ! -d /mnt/bko-target/run/bko-be/25.10.7 ] || rmdir /mnt/bko-target/run/bko-be/25.10.7; } && { [ ! -d /mnt/bko-target/run/bko-be/25.10.6 ] || rmdir /mnt/bko-target/run/bko-be/25.10.6; } && { [ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be; }; s=$?; [ -z "$r" ] || { touch -c -r "$r" /mnt/bko-target/run; rm -f "$r"; }; exit $s'
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
 sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
 # the restored LVM devices file, kept

@@ -217,7 +217,8 @@ gets a `fresh-install` snapshot.
   - the archiver restores the whole tree, the BEs into their mounts;
   - the BEs are unmounted, and `TARGET/run/bko-be` is removed from the
     default BE. `/run` is a tmpfs at boot, but the directory must not be
-    left in the dataset.
+    left in the dataset.  The restored `/run`'s times are kept around the
+    rmdirs (stick-stacks.md N3, 2026-12-10).
 - **Encryption** (`void-zbm-enc`). The source's root is `zroot` with
   `keyformat=passphrase` and `keylocation=file:///etc/zfs/zroot.key`. That
   file lives in the encrypted BE, so it can't be read before the pool

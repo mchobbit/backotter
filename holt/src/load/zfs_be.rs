@@ -357,21 +357,18 @@ impl Builder<'_> {
                 .cmp(&a.matches('/').count())
                 .then(b.cmp(a))
         });
-        for p in dirs {
-            let script = if self.illumos() {
-                self.illumos_be_rmdir(&p, be_dir)
-            } else {
-                let d = shell_quote(&format!("{t}{p}"));
-                format!("[ ! -d {d} ] || rmdir {d}")
-            };
-            out.push(Cmd::new(&["sh", "-c", &script]));
-        }
         if self.illumos() {
+            for p in dirs {
+                out.push(Cmd::new(&["sh", "-c", &self.illumos_be_rmdir(&p, be_dir)]));
+            }
             out = out.into_iter().map(Cmd::warns).collect();
+        } else {
+            out.push(Cmd::new(&["sh", "-c", &linux_be_rmdirs(&t, be_dir, &dirs)]));
         }
         if let Some(c) = out.first_mut() {
+            let above = be_dir.rsplit_once('/').map_or("", |(a, _)| a);
             c.why = Some(format!(
-                "the inactive boot environments, restored: unmounted, and {t}{be_dir} removed"
+                "the inactive boot environments, restored: unmounted, and {t}{be_dir} removed, {t}{above}'s times kept"
             ));
         }
         out
@@ -815,4 +812,26 @@ impl Builder<'_> {
             })
             .collect()
     }
+}
+
+/// The rmdirs of DIRS (load's own mount points for the inactive BEs, under
+/// T, deepest first, `BE_DIR` last) on Linux, in one script that keeps the
+/// restored T/run's times: removing `BE_DIR` changes /run's mtime, which
+/// the restore set to the source's (stick-stacks.md N3; espdir.rs does the
+/// same for `TREE_ESP_DIR`).  The first rmdir that fails stops it, with its
+/// status, the times put back all the same.
+fn linux_be_rmdirs(t: &str, be_dir: &str, dirs: &[String]) -> String {
+    let parent = be_dir.rsplit_once('/').map_or("", |(a, _)| a);
+    let run = shell_quote(&format!("{t}{parent}"));
+    let rm: Vec<String> = dirs
+        .iter()
+        .map(|p| {
+            let d = shell_quote(&format!("{t}{p}"));
+            format!("{{ [ ! -d {d} ] || rmdir {d}; }}")
+        })
+        .collect();
+    format!(
+        "r=; if [ -d {run} ] && [ ! -L {run} ]; then r=$(mktemp) && touch -r {run} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; fi; {}; s=$?; [ -z \"$r\" ] || {{ touch -c -r \"$r\" {run}; rm -f \"$r\"; }}; exit $s",
+        rm.join(" && ")
+    )
 }

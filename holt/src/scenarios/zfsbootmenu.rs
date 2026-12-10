@@ -241,9 +241,16 @@ fn zfsbootmenu_guest() {
     let um = bt
         .find("umount /mnt/bko-target/run/bko-be/void-6.12'\n")
         .expect(&bt);
-    let rm = bt.find("rmdir /mnt/bko-target/run/bko-be'\n").expect(&bt);
+    let rm = bt.find("rmdir /mnt/bko-target/run/bko-be; }").expect(&bt);
     let dracut = bt.find("dracut --force --kver").expect(&bt);
     assert!(um < rm && rm < dracut, "{bt}");
+    // load's own mount points removed with the restored /run's times kept
+    // (stick-stacks.md N3): the rmdirs change /run's mtime, which the
+    // restore set to the source's.
+    assert!(
+        bt.contains("sh -c 'r=; if [ -d /mnt/bko-target/run ] && [ ! -L /mnt/bko-target/run ]; then r=$(mktemp) && touch -r /mnt/bko-target/run \"$r\" || { rm -f \"$r\"; exit 1; }; fi; { [ ! -d /mnt/bko-target/run/bko-be/void-6.12 ] || rmdir /mnt/bko-target/run/bko-be/void-6.12; } && { [ ! -d /mnt/bko-target/run/bko-be ] || rmdir /mnt/bko-target/run/bko-be; }; s=$?; [ -z \"$r\" ] || { touch -c -r \"$r\" /mnt/bko-target/run; rm -f \"$r\"; }; exit $s'\n"),
+        "{bt}"
+    );
     assert_eq!(bt.matches("dracut --force").count(), 1, "{bt}");
     for no in ["grub", "bootctl", "refind", "xbps-reconfigure", "BOOTX64"] {
         assert!(!bt.contains(no), "{no}: {bt}");

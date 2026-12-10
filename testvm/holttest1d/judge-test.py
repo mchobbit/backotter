@@ -6434,5 +6434,27 @@ class GrubEfiBootNext(unittest.TestCase):
             self.assertIn("DIFF boot.grub.grub_cfg.entries.", self.bad(self.dump(self.SRC), self.dump(self.SRC, self.GENTOO + [odd])))
 
 
+class MdArrayState(unittest.TestCase):
+    """The kernel's md array_state on a live, running array: write-pending is
+    active with a superblock write in flight (holt:debian13-stack,
+    t2h-20261210T0106-d35f on cinqcent: the source dumped mid-write, the
+    restored array clean)."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    def dump(self, *states):
+        return {"storage": {"md_arrays": [{"md": {"array_state": s}} for s in states]}}
+
+    def test_running_states_alike(self):
+        for s in ("active", "clean", "active-idle", "write-pending"):
+            for t in ("active", "clean", "active-idle", "write-pending"):
+                self.assertNotIn("DIFF", self.good(self.dump("clean", s), self.dump("clean", t)))
+
+    def test_stopped_or_readonly_still_compared(self):
+        for s in ("inactive", "suspended", "readonly", "read-auto", "clear", "broken"):
+            self.assertIn("DIFF storage.md_arrays.1.md.array_state", self.bad(self.dump("clean", "clean"), self.dump("clean", s)))
+            self.assertIn("DIFF storage.md_arrays.1.md.array_state", self.bad(self.dump("clean", s), self.dump("clean", "write-pending")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

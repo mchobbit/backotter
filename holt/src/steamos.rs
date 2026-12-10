@@ -929,7 +929,15 @@ fn read_slot<'a>(
                             .map(crate::ovlorigin::Paired::json)
                             .collect::<Vec<_>>(),
                     );
-                    o.put("etc_origins_unpaired", n as u64);
+                    o.put("etc_origins_unpaired", n.len() as u64);
+                    // The entries it saw and left, and why: bs1-manifest
+                    // tells them from ones copied up after this read.
+                    o.put(
+                        "etc_origins_seen_unpaired",
+                        n.iter()
+                            .map(crate::ovlorigin::Unpaired::json)
+                            .collect::<Vec<_>>(),
+                    );
                 }
             }
             // The other rootfs, mounted by dump itself: its allocation

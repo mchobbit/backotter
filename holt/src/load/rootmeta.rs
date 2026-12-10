@@ -39,6 +39,17 @@
 //!      kept; casefolding only warns where it differs (ext4 and f2fs change
 //!      it only on an empty directory).
 //!
+//! A project ID or inode flag the target's file system can't hold (none
+//! there, or EINVAL, ENOTTY, EOPNOTSUPP) only warns, as rustic-bko's
+//! restore of every other node does; a flag set refused that way is tried
+//! one flag at a time.
+//!
+//! `snapshot_root` is taken from the layout load is given: the snapshot's
+//! own (its system.json, as bko-stick-restore and bko-rescue use) is the
+//! one that fits.  `load --layout` with another run's layout puts that
+//! run's root metadata back; no bko tool does that (the stick's copy of a
+//! machine's layout carries no `snapshot_root`).
+//!
 //! Each change is a line on stdout; anything that fails is an error on
 //! stderr (`bko-holt root-meta: ...`), the rest still done, exit status 1;
 //! 2 for bad arguments.  Linux on a 64-bit architecture; elsewhere every
@@ -425,6 +436,40 @@ pub struct Report {
 /// `FS_IMMUTABLE_FL | FS_APPEND_FL`.
 const RESTRICTING: u32 = super::unflag::RESTRICTING;
 
+/// An error that says the file system hasn't the thing (EINVAL, ENOTTY,
+/// EOPNOTSUPP), as rustic-bko tells Unsupported from a failure.
+fn unsupported(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(22 | 25 | 95))
+}
+
+/// Step 7 when the file system refused WANT as a whole as unsupported:
+/// each flag that differs from C alone (the restricting ones last), as
+/// rustic-bko's `set_flags_best_effort`; those it refuses as unsupported
+/// warn, any other refusal fails.
+fn flags_one_by_one(t: &Path, c: u32, want: u32, sys: &mut impl Sys, r: &mut Report) {
+    let mut cur = c;
+    let mut refused = 0;
+    let bits = (0..32).map(|i| 1u32 << i).filter(|b| (want ^ c) & b != 0);
+    let (late, first): (Vec<u32>, Vec<u32>) = bits.partition(|b| b & RESTRICTING != 0);
+    for bit in first.into_iter().chain(late) {
+        let next = cur ^ bit;
+        match sys.set_flags(t, next) {
+            Ok(()) => cur = next,
+            Err(e) if unsupported(&e) => refused |= bit,
+            Err(e) => r.failed.push(format!("inode flag 0x{bit:08x}: {e}")),
+        }
+    }
+    if cur != c {
+        r.done
+            .push(format!("inode flags 0x{cur:08x} (were 0x{c:08x})"));
+    }
+    if refused != 0 {
+        r.warnings.push(format!(
+            "inode flags 0x{refused:08x}: the target's file system doesn't take them, so they stay as the restore left them"
+        ));
+    }
+}
+
 /// M onto the directory T, through SYS (the module's steps 1-7).
 #[allow(
     clippy::many_single_char_names,
@@ -509,9 +554,14 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
             Ok(None) if want == 0 => {}
             Ok(Some(c)) => match sys.set_projid(t, want) {
                 Ok(()) => r.done.push(format!("project ID {want} (was {c})")),
+                Err(e) if unsupported(&e) => r.warnings.push(format!(
+                    "project ID {want}: the target's file system doesn't take it ({e}), so it stays {c}"
+                )),
                 Err(e) => fail(&mut r, &format!("project ID {want}"), e),
             },
-            Ok(None) => r.failed.push(format!(
+            // What the file system can't hold warns, as rustic-bko's
+            // restore of every other node does (Unsupported).
+            Ok(None) => r.warnings.push(format!(
                 "project ID {want}: the target's file system has no project IDs"
             )),
             Err(e) => fail(&mut r, "reading its project ID", e),
@@ -541,11 +591,12 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
                     Ok(()) => r
                         .done
                         .push(format!("inode flags 0x{want:08x} (were 0x{c:08x})")),
+                    Err(e) if unsupported(&e) => flags_one_by_one(t, c, want, sys, &mut r),
                     Err(e) => fail(&mut r, &format!("inode flags 0x{want:08x}"), e),
                 }
             }
         }
-        None if src & KEPT_LATE != 0 => r.failed.push(format!(
+        None if src & KEPT_LATE != 0 => r.warnings.push(format!(
             "inode flags 0x{:08x}: the target's file system keeps none",
             src & KEPT_LATE
         )),
@@ -1164,6 +1215,10 @@ mod tests {
         times: Option<(Ts, Ts)>,
         calls: Vec<String>,
         refuse: Vec<&'static str>,
+        /// Flags the file system refuses as unsupported (EOPNOTSUPP).
+        no_flags: u32,
+        /// Project IDs refused as unsupported (ENOTTY).
+        no_projid: bool,
     }
 
     impl Fake {
@@ -1219,6 +1274,9 @@ mod tests {
         }
         fn set_flags(&mut self, _p: &Path, f: u32) -> io::Result<()> {
             self.call(&format!("set_flags {f:x}"))?;
+            if (f ^ self.flags.unwrap_or(0)) & self.no_flags != 0 {
+                return Err(io::Error::from_raw_os_error(95));
+            }
             self.flags = Some(f);
             Ok(())
         }
@@ -1227,6 +1285,9 @@ mod tests {
         }
         fn set_projid(&mut self, _p: &Path, i: u32) -> io::Result<()> {
             self.call(&format!("set_projid {i}"))?;
+            if self.no_projid {
+                return Err(io::Error::from_raw_os_error(25));
+            }
             self.projid = Some(i);
             Ok(())
         }
@@ -1353,8 +1414,9 @@ mod tests {
         let mut f = restored();
         f.flags = None;
         let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "a warning, as rustic-bko's: {r:?}");
         assert_eq!(
-            r.failed,
+            r.warnings,
             ["inode flags 0x00000010: the target's file system keeps none"]
         );
         // Casefolding differs: a warning, never a set.
@@ -1377,14 +1439,55 @@ mod tests {
         let mut f = restored();
         f.projid = None;
         let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "a warning, as rustic-bko's: {r:?}");
         assert_eq!(
-            r.failed,
+            r.warnings,
             ["project ID 7: the target's file system has no project IDs"]
         );
+        // One it refuses as unsupported: a warning; another refusal fails.
+        let mut f = restored();
+        f.no_projid = true;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty() && r.warnings.len() == 1, "{r:?}");
+        let mut f = restored();
+        f.refuse = vec!["set_projid"];
+        assert_eq!(apply(Path::new("/t"), &m, &mut f).failed.len(), 1);
         m.projid = Some(0);
         let mut f = restored();
         f.projid = None;
         assert!(apply(Path::new("/t"), &m, &mut f).failed.is_empty());
+    }
+
+    #[test]
+    fn flags_the_target_refuses_as_unsupported_warn_and_the_rest_are_set() {
+        // A btrfs root's No_COW (C, 0x800000) and noatime (A, 0x80) onto
+        // ext4, which hasn't C: A set alone, C warned about.
+        let mut m = meta();
+        m.flags = Some(0x0080_0080);
+        let mut f = restored();
+        f.flags = Some(0);
+        f.no_flags = 0x0080_0000;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(f.flags, Some(0x80));
+        assert_eq!(
+            r.warnings,
+            ["inode flags 0x00800000: the target's file system doesn't take them, so they stay as the restore left them"]
+        );
+        // Immutable last: set once the others are.
+        m.flags = Some(0x0080_0090);
+        let mut f = restored();
+        f.flags = Some(0);
+        f.no_flags = 0x0080_0000;
+        let r = apply(Path::new("/t"), &m, &mut f);
+        assert_eq!(f.flags, Some(0x90), "{r:?}");
+        let sets: Vec<&String> = f.calls.iter().filter(|c| c.starts_with("set_flags")).collect();
+        assert_eq!(sets.last().map(|c| c.as_str()), Some("set_flags 90"), "{sets:?}");
+        // Any other refusal still fails.
+        let mut f = restored();
+        f.flags = Some(0);
+        f.refuse = vec!["set_flags"];
+        assert_eq!(apply(Path::new("/t"), &m, &mut f).failed.len(), 1);
     }
 
     /// The namespaces it makes exact, and those it leaves alone.

@@ -324,7 +324,11 @@ Built 2026-12-09:
   `system.data`, left alone), mode after the ACLs, project ID, atime and
   mtime, and the inode flags last as rustic-bko sets them (casefolding only
   warns: a file system changes it only on an empty directory).  Any
-  failure fails the step (exit 1), as the archiver's strict exit does.  A
+  failure fails the step (exit 1), as the archiver's strict exit does; a
+  project ID or inode flag the target's file system can't hold (none
+  there, or EINVAL, ENOTTY, EOPNOTSUPP) only warns, as the archiver's
+  Unsupported does, and a flag set refused that way is tried one flag at
+  a time (review fix, 2026-12-10).  A
   rerun (Go on, Try again) does the same.  Not for a snapshot named
   `ID:PATH` (the old layout's: its root has its node; a note instead), nor
   on a system that isn't Linux (a note); without `--repo` the plan's note

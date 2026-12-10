@@ -3045,7 +3045,9 @@ done
 mkdir -p /mnt/q38 && mount -o commit=300 "$d" /mnt/q38 || exit 1
 sync
 dd if=/dev/urandom of=/mnt/q38/bko-q38-logtree bs=64K count=4 conv=fsync status=none
-blockdev --flushbufs "$d"; echo 3 >/proc/sys/vm/drop_caches
+# No blockdev --flushbufs here: on a mounted btrfs it syncs the filesystem, a commit
+# that drops the log tree (log_root 0).  btrfs writes its superblock through the
+# device's page cache, so dump-super's plain read sees the log tree.
 lr=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print $2 }')
 echo "log_root ${lr:-?}"
 [ "${lr:-0}" != 0 ] && echo "logtree $d"

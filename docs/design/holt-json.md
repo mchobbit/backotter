@@ -1726,9 +1726,13 @@ in the environment, in a document or in an event.  Only their paths do.
     DIR is a real directory (not a link) of bko-holt's effective user,
     made 0700 through its own descriptor (ext-audit 004), and, as sshd's
     StrictModes asks of a key file (the user's decision, 2026-12-06),
-    every directory above it on its canonical path up to / (with
-    `--sysroot ROOT`, up to ROOT) is owned by root or that user, writable
-    by neither its group nor others, and not sticky: never under /tmp.
+    every directory a lookup of DIR passes through, walked a part at a
+    time as the kernel does (the directory a link sits in, then its
+    target's), down from / (with `--sysroot ROOT`, from ROOT) is owned by
+    root or that user, writable by neither its group nor others, and not
+    sticky: never under /tmp, not even through a link there to a safe
+    directory (another user could re-point it between the check and
+    cryptsetup's write).
     The directories above are checked before anything is made and again
     after; else that header isn't kept, and the warning names the first
     directory that failed.  `luks-headers` writes them

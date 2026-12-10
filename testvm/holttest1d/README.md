@@ -1143,6 +1143,14 @@ whole gigabyte, rounded down to a MiB.  Tiny Hat is refused (it grows
 THDATA itself).  Run 2026-12-07 on Chopin: `debian13` (btrfs) and
 `rocky10-lvm` (LVM: the PV grows, the group gains free extents).
 
+`HT_FIT=fill-lv` with `HT_VARIANT=bigger` (holt-json.md's open question
+37, built 2026-12-10) tests `--fit SRC=fill-lv`: as `fill`, in
+`RUN/GUEST-bigger-fill-lv`, judged with `judge.py --fit +1073741824
+--fit-lv`: where the largest partition holds LVM (or LVM inside LUKS),
+the PV's new extents all go to /'s LV (else the largest), whose dm
+device, LUKS and filesystem grow with it, nothing else.  A guest whose
+root is a linear LV: `rocky10-lvm` first.  Not run yet (the user's).
+
 `HT_FIT=PCT` (a whole number 1 to 99; RT10n's review fixes, 2026-12-07)
 with `HT_VARIANT=bigger` or `smaller` gives load `--fit SRC=PCT` for each
 mapped source disk instead of `--fit-largest`, and judges with `--fit-pct

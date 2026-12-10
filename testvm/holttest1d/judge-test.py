@@ -507,6 +507,75 @@ class Fit(unittest.TestCase):
         vg["physical_volumes"][0]["pe_count"] += 256
         self.good(src, dst, "--fit", str(GIB), "--fit-pct", "10")
 
+    # --fit-lv (load's --fit SRC=fill-lv, holt-json.md's open question 37):
+    # the PV's new extents to /'s LV, its dm device and filesystem with it.
+
+    def fill_lv_dst(self, src):
+        dst = copy.deepcopy(src)
+        x = shrink_disk(dst, 0, GIB)
+        p = fit_part(x, 2, GIB)
+        p["content"]["device_size"] += GIB
+        vg = dst["storage"]["lvm"]["volume_groups"][0]
+        vg["physical_volumes"][0]["dev_size_bytes"] += GIB
+        vg["physical_volumes"][0]["pe_count"] += 256
+        return dst, vg
+
+    def test_fill_lv_grows_root(self):
+        """Root's LV ends below the PV's old end (swap is after it): a
+        segment is added for the 256 new extents."""
+        src = lvm_guest()
+        dst, vg = self.fill_lv_dst(src)
+        root = vg["logical_volumes"][1]
+        root["size_bytes"] += GIB
+        root["segments"].append({"start_extent": 3429, "extent_count": 256, "type": "striped",
+                                 "stripe_count": 1, "stripes": ["pv0", 3839]})
+        dst["storage"]["dm_devices"][0]["size_bytes"] += GIB
+        refit_fs(dst["storage"]["dm_devices"][0]["content"], GIB)
+        self.good(src, dst, "--fit", str(GIB), "--fit-lv")
+        # The same restore judged as fill's: root wasn't to change.
+        self.bad(src, dst, "--fit", str(GIB))
+
+    def test_fill_lv_lengthens_the_last_segment(self):
+        """Root's LV ends at the PV's old end: its segment is lengthened."""
+        src = lvm_guest()
+        vg = src["storage"]["lvm"]["volume_groups"][0]
+        vg["logical_volumes"][0]["segments"][0]["stripes"][1] = 0
+        vg["logical_volumes"][1]["segments"][0]["stripes"][1] = 410
+        dst, vg = self.fill_lv_dst(src)
+        root = vg["logical_volumes"][1]
+        root["size_bytes"] += GIB
+        root["segments"][0]["extent_count"] += 256
+        dst["storage"]["dm_devices"][0]["size_bytes"] += GIB
+        refit_fs(dst["storage"]["dm_devices"][0]["content"], GIB)
+        self.good(src, dst, "--fit", str(GIB), "--fit-lv")
+
+    def test_fill_lv_lvs_kept_is_a_diff(self):
+        """fill's restore (the new extents left free) judged as fill-lv's."""
+        src = lvm_guest()
+        dst, _ = self.fill_lv_dst(src)
+        out = self.bad(src, dst, "--fit", str(GIB), "--fit-lv")
+        self.assertIn("DIFF fit:storage.lvm.volume_groups.0.logical_volumes.1.size_bytes", out)
+        self.assertIn("DIFF fit:storage.dm_devices.0.size_bytes", out)
+
+    def test_fill_lv_plan_refusals(self):
+        """A filesystem that didn't fill its LV, and swap the only LV: what
+        load refuses is a problem; --fit-lv goes without --fit-pct."""
+        src = lvm_guest()
+        src["storage"]["dm_devices"][0]["content"] = xfs(3000 * 4 * MIB, "99999999-9999-4999-8999-999999999999")
+        rc, out = run_plan(src, str(GIB), "--fit-lv")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("problem: disk vda: volume group vg0: the xfs on LV root didn't fill it at the backup", out)
+        src = lvm_guest()
+        src["storage"]["dm_devices"][0]["mounted_at"] = []
+        src["storage"]["dm_devices"][0]["content"] = swap(3429 * 4 * MIB)
+        rc, out = run_plan(src, str(GIB), "--fit-lv")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no LV for --fit SRC=fill-lv to grow", out)
+        rc, out = run_plan(lvm_guest(), str(GIB), "--fit-lv")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.judge(src, copy.deepcopy(src), "--fit", str(GIB), "--fit-pct", "10", "--fit-lv")
+        self.assertIn("for --fit or --fit-plan without --fit-pct", out)
+
     # LVM with free extents scattered over the PV (BackShot2's lv_split and
     # lv_resize): load drops the highest free extents first (or all of them,
     # and the rest from the largest LV's logical end), moves every extent

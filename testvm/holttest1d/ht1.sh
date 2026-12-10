@@ -218,6 +218,11 @@ esac
 # disk's largest partition takes the whole extra GiB, no percentage capping
 # it; the fit checks run first and judge.py holds the geometry as for
 # fitbigger, uncapped (no --fit-pct).  Its directory is GUEST-bigger-fill.
+# HT_FIT=fill-lv (holt-json.md's open question 37): as fill, with --fit
+# SRC=fill-lv, so where the largest partition holds LVM (or LVM inside
+# LUKS) the new extents all go to /'s LV (else the largest), its
+# filesystem with it; judged with judge.py --fit-lv.  Its directory is
+# GUEST-bigger-fill-lv.
 # HT_FIT=PCT (1 to 99; RT10n's review fixes): with HT_VARIANT=bigger or
 # smaller, each source disk's own --fit SRC=PCT instead of --fit-largest,
 # judged with --fit-pct PCT (past --fit-largest's 50, so a shrink of 51 to
@@ -225,14 +230,15 @@ esac
 FIT_FILL="" FIT_OWN=""
 case ${HT_FIT:-} in
     "") ;;
-    fill) [[ $VARIANT == bigger && $G != tinyhat* ]] ||
-              { echo "HT_FIT=fill goes with HT_VARIANT=bigger (not Tiny Hat, which grows THDATA itself)" >&2; exit 2; }
-          FIT_FILL=1 FIT_OWN=fill ;;
+    fill|fill-lv)
+          [[ $VARIANT == bigger && $G != tinyhat* ]] ||
+              { echo "HT_FIT=$HT_FIT goes with HT_VARIANT=bigger (not Tiny Hat, which grows THDATA itself)" >&2; exit 2; }
+          FIT_FILL=1 FIT_OWN=$HT_FIT ;;
     [1-9]|[1-9][0-9])
           [[ ($VARIANT == bigger || $VARIANT == smaller) && $G != tinyhat* ]] ||
               { echo "HT_FIT=PCT goes with HT_VARIANT=bigger or smaller (not Tiny Hat)" >&2; exit 2; }
           FIT_OWN=$HT_FIT ;;
-    *) echo "HT_FIT: fill, a percentage 1 to 99, or unset" >&2; exit 2 ;;
+    *) echo "HT_FIT: fill, fill-lv, a percentage 1 to 99, or unset" >&2; exit 2 ;;
 esac
 # HT_DELTA_GIB=N (RT10n's review fixes): with HT_VARIANT=bigger, fitbigger
 # or smaller, the targets are N GiB bigger or smaller than the source's
@@ -289,9 +295,11 @@ esac
 [[ -z ${HT_DELTA_GIB:-} ]] || DELTA=$(( (DELTA < 0 ? -1 : 1) * (HT_DELTA_GIB << 30) ))
 [[ $FIT_OWN != [0-9]* ]] || FIT_PCT=$FIT_OWN
 # FITA: load's fit flags (HT_FIT's are set per source disk once the rebuild
-# knows its map); JPCT: judge.py's cap for them, none for fill.
+# knows its map); JPCT: judge.py's cap for them, none for fill, and
+# --fit-lv for fill-lv.
 FITA=(--fit-largest "$FIT_PCT%") JPCT=(--fit-pct "$FIT_PCT")
 [[ -z $FIT_FILL ]] || JPCT=()
+[[ $FIT_OWN != fill-lv ]] || JPCT=(--fit-lv)
 if [[ -n $FITONLY ]]; then
     HT_DONE_PHASE=rebuild   # ht1-lib's ht_end: the run is whole after it
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source rebuild)
@@ -303,7 +311,7 @@ else
     [[ ${#PHASES[@]} -gt 0 ]] || PHASES=(source backup rebuild verify)
 fi
 FIT_SFX=""
-if [[ -n $FIT_FILL ]]; then FIT_SFX=-fill; elif [[ -n $FIT_OWN ]]; then FIT_SFX=-fit$FIT_OWN; fi
+if [[ -n $FIT_FILL ]]; then FIT_SFX=-$FIT_OWN; elif [[ -n $FIT_OWN ]]; then FIT_SFX=-fit$FIT_OWN; fi
 GV=$G${VARIANT:+-$VARIANT}$FIT_SFX${HT_DELTA_GIB:+-${HT_DELTA_GIB}g}
 # t2-only: reformat-*
 [[ -z $RF_VARIANT ]] || GV=$G-$RF_VARIANT
@@ -3429,7 +3437,7 @@ phase_rebuild() {
         [[ -z ${KEEP[i]:-} ]] || continue
         map+=(--map "vd${letters[i+DOFF]}=vd${letters[i+1]}"); erase+=(--erase "/dev/vd${letters[i+1]}")
     done
-    # HT_FIT: each mapped source disk's own --fit SRC=fill or SRC=PCT.
+    # HT_FIT: each mapped source disk's own --fit SRC=fill, SRC=fill-lv or SRC=PCT.
     if [[ -n $FIT_OWN ]]; then
         FITA=()
         for a in "${map[@]}"; do [[ $a == --map ]] || FITA+=(--fit "${a%%=*}=$FIT_OWN"); done

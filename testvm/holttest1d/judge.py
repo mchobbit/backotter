@@ -4,7 +4,7 @@ copy's after it booted.  Prints one DIFF line per field that differs, and
 exits 1 if any field outside IGNORED differs.
 
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
-                [--grow BYTES | --fit BYTES [--fit-pct PCT] | --degraded] SRC.json DST.json
+                [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
                [--kdelinux VERSION|newest] [--gnomeos]
@@ -22,7 +22,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py gnomeos-baseline VERSION=STATE.txt...
        judge.py gnomeos-boot SRC-STATE.txt DST-STATE.txt VERSION
        judge.py rawparts SRC.json DST.json
-       judge.py --fit-plan BYTES [--fit-pct PCT] LAYOUT.json
+       judge.py --fit-plan BYTES [--fit-pct PCT | --fit-lv] LAYOUT.json
 
 The fs form judges fsmeta.py's records of the source and the restored disk:
 every path must match but what load's boot stage writes by design (BOOT_STAGE).
@@ -58,6 +58,10 @@ LVM's sizes) may differ, each by the amount judge.py works out for itself the
 way load does; nothing else may.  A disk that was resized and whose partitions
 were not is a DIFF too, so the mode can't pass a run that fitted nothing.
 --fit-pct PCT is load's own PCT, which caps how far a partition may expand.
+--fit-lv is load's `--fit SRC=fill-lv` (holt-json.md's open question 37):
+with a bigger target, where the largest partition holds LVM (or LVM inside
+LUKS), the PV's new extents all go to one linear LV, the one of / (else the
+largest), whose dm device, LUKS and filesystem grow with it.
 
 --degraded is for a source dumped with a RAID member's disk detached, and
 restored onto one disk fewer: each dump must show an md array with an empty
@@ -122,6 +126,7 @@ be kept by a restore, each with why.  judge.py prints which of them did differ,
 so the list can't grow without anyone seeing it.
 """
 
+import copy
 import json
 import re
 import sys
@@ -2479,14 +2484,14 @@ def _dm_of(st, want):
     return None
 
 
-def fit_plan(src, delta, pct):
+def fit_plan(src, delta, pct, lv=False):
     """What `load --fit-largest PCT` does to SRC's layout on targets DELTA
     bytes bigger (negative: smaller), worked out as load works it out: per
     disk, the largest partition and the bytes it gains or loses, the
     partitions that move with it, and the dm, LUKS and LVM objects whose sizes
     follow.  What load would refuse outright is a problem here, not a guess:
     the run should not have reached the judging."""
-    plan = {"delta": delta, "pct": pct, "disks": {}, "dm": {}, "vgs": {}, "problems": []}
+    plan = {"delta": delta, "pct": pct, "lv": lv, "disks": {}, "dm": {}, "vgs": {}, "problems": []}
     st = src.get("storage") or {}
     for i, disk in enumerate(st.get("disks") or []):
         who = disk.get("name")
@@ -2555,12 +2560,12 @@ def fit_plan(src, delta, pct):
     return plan
 
 
-def fit_plan_lines(delta, pct, path):
+def fit_plan_lines(delta, pct, path, lv=False):
     """`judge.py --fit-plan DELTA [--fit-pct PCT] LAYOUT.json`: what the fit
     comes to on that layout, for the test rig to check its own run against.
     One line "DISK LARGEST AMOUNT LARGEST_BYTES HOLDS" per disk, then a
     "problem:" line for each thing load would refuse; exit 1 if there was one."""
-    plan = fit_plan(load_json(path), delta, pct)
+    plan = fit_plan(load_json(path), delta, pct, lv)
     for d in plan["disks"].values():
         print(d["disk"], d["name"] or "-", d["amount"], d.get("bytes") or 0, d.get("holds") or "-")
     for p in plan["problems"]:
@@ -2650,12 +2655,97 @@ def fit_vg(plan, st, pv_content, holder, amount, who):
         dm = _dm_of(st, lambda m: m.get("target") == "lvm" and m.get("vg") == vg.get("name") and m.get("lv") == big.get("name"))
         if dm is not None:
             plan["dm"][dm] = -shrink
-    segments = {}
+    segments, grown = {}, None
     if lost > 0:
         segments = fit_segments(plan, lvs, pe_count, lost, lv, need, f"disk {who}: volume group {vg.get('name')}")
+    elif plan.get("lv"):
+        # --fit-lv: the PV's new extents to one LV, or a problem.
+        grown = fit_lv_grow(plan, st, vg, -lost, who)
+        if grown is None:
+            return
+        segments = {grown[0]: grown[1]}
     plan["vgs"][v] = {"amount": amount, "extent": extent, "dev_size": dev_size + amount,
                       "pe_count": new_count, "lv": lv, "shrink": shrink, "segments": segments,
-                      "need_extents": need, "lv_extents": lv_ext}
+                      "need_extents": need, "lv_extents": lv_ext,
+                      "grown": None if grown is None else (grown[0], -lost * extent, len(grown[1]) - len(lvs[grown[0]].get("segments") or []))}
+
+
+def fit_lv_grow(plan, st, vg, gain, who):
+    """--fit-lv (load's `--fit SRC=fill-lv`, holt/src/load/fit.rs grow_lv):
+    the GAIN extents the PV gained all go to one LV, the one of / (else the
+    largest that isn't swap), linear, whose filesystem (inside LUKS or not)
+    filled it at the backup: its last segment lengthened where it ends at
+    the PV's old last extent, else a segment added.  Its dm device (and
+    LUKS's) grow by as much in plan["dm"].  (LV index, its segments), or
+    None with a problem where load refuses."""
+    name, extent = vg.get("name"), _int(vg.get("extent_size_bytes"))
+    pv = (vg.get("physical_volumes") or [{}])[0]
+    pe_count = _int(pv.get("pe_count")) or 0
+    lvs = vg.get("logical_volumes") or []
+    pre = f"disk {who}: volume group {name}"
+    if gain <= 0:
+        plan["problems"].append(f"{pre} gains no extent, so --fit SRC=fill-lv grows no LV, which load refuses")
+        return None
+    dms = st.get("dm_devices") or []
+    dm_of = {}
+    for i, d in enumerate(dms):
+        m = d.get("dm") or {}
+        if m.get("vg") == name and m.get("lv"):
+            dm_of[m["lv"]] = i
+    roots = {m.get("device") for m in st.get("mounts") or [] if m.get("target") == "/"}
+    root = [li for li, x in enumerate(lvs) if x.get("name") in dm_of
+            and ("/" in (dms[dm_of[x["name"]]].get("mounted_at") or []) or dms[dm_of[x["name"]]].get("name") in roots)]
+    if root:
+        li = root[0]
+    else:
+        cands = [(li, _int(x.get("size_bytes")) or 0) for li, x in enumerate(lvs)
+                 if x.get("name") in dm_of and ((dms[dm_of[x["name"]]].get("content") or {}).get("type")) != "swap"
+                 and not re.search(r"_(tmeta|tdata|pmspare|rimage_\d+|rmeta_\d+)$", x.get("name") or "")]
+        if not cands:
+            plan["problems"].append(f"{pre}: no LV for --fit SRC=fill-lv to grow, which load refuses")
+            return None
+        best = max(s for _, s in cands)
+        if [s for _, s in cands].count(best) > 1:
+            plan["problems"].append(f"{pre}: no single largest LV, which load refuses")
+            return None
+        li = next(i for i, s in cands if s == best)
+    x = lvs[li]
+    segs = sorted(copy.deepcopy(x.get("segments") or []), key=lambda s: _int(s.get("start_extent")) or 0)
+    if not segs or any((s.get("type") or "") != "striped" or (_int(s.get("stripe_count")) or 1) != 1 for s in segs):
+        plan["problems"].append(f"{pre}: LV {x.get('name')} isn't linear, which load refuses to grow")
+        return None
+    i = dm_of[x["name"]]
+    plan["dm"][i] = gain * extent
+    content, size = dms[i].get("content") or {}, _int(dms[i].get("size_bytes"))
+    if content.get("type") == "crypto_LUKS":
+        c = _dm_of(st, lambda m: m.get("target") == "crypt" and m.get("luks_uuid") == content.get("uuid"))
+        if c is None:
+            c = next((k for k, d in enumerate(dms) if (d.get("dm") or {}).get("target") == "crypt"
+                      and dms[i].get("name") in (d.get("slaves") or [])), None)
+        if c is None:
+            plan["problems"].append(f"{pre}: LV {x.get('name')} is LUKS with nothing open on it in the dump")
+            return None
+        plan["dm"][c] = gain * extent
+        content, size = dms[c].get("content") or {}, _int(dms[c].get("size_bytes"))
+    kind = content.get("type")
+    filled = _int(content.get("total_bytes") if kind == "btrfs" else content.get("size_bytes"))
+    if kind not in FIT_FS:
+        plan["problems"].append(f"{pre}: LV {x.get('name')} holds {kind}, which load refuses to grow")
+        return None
+    if kind == "btrfs" and (_int(content.get("num_devices")) or 1) > 1:
+        plan["problems"].append(f"{pre}: LV {x.get('name')} is one device of a btrfs of {content['num_devices']}, which load refuses to grow")
+        return None
+    if kind not in ("btrfs", "f2fs", "jfs", "nilfs2") and filled != size:
+        plan["problems"].append(f"{pre}: the {kind} on LV {x.get('name')} didn't fill it at the backup, which load refuses to grow")
+        return None
+    last = segs[-1]
+    st_ = last.get("stripes") or []
+    if len(st_) == 2 and st_[0] == pv.get("name") and (_int(st_[1]) or 0) + (_int(last.get("extent_count")) or 0) == pe_count:
+        last["extent_count"] = (_int(last.get("extent_count")) or 0) + gain
+    else:
+        segs.append(dict(last, start_extent=sum(_int(s.get("extent_count")) or 0 for s in segs), extent_count=gain,
+                         stripe_count=1, stripes=[pv.get("name"), pe_count]))
+    return li, segs
 
 
 def _stripe_runs(seg):
@@ -2926,6 +3016,11 @@ def fit_expect(plan, flat):
         want[at + "physical_volumes.0.pe_count"] = g["pe_count"]
         if g["shrink"]:
             step(at + f"logical_volumes.{g['lv']}.size_bytes", -g["shrink"])
+        # --fit-lv: the LV that took the PV's new extents.
+        if g.get("grown"):
+            li, by, added = g["grown"]
+            step(at + f"logical_volumes.{li}.size_bytes", by)
+            step(at + f"logical_volumes.{li}.segment_count", added)
         # Each LV's segments as the fit leaves them: a segment that's gone
         # (merged with the one before it, or the shrink's) must be absent.
         for li, segs in g.get("segments", {}).items():
@@ -4130,8 +4225,8 @@ def main():
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
-    while sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat"):
-        if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports"):
+    while sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
+        if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
             continue
         if sys.argv[1] == "--reformat":
@@ -4145,8 +4240,11 @@ def main():
         else:
             pct = int(sys.argv[2].rstrip("%"))
         del sys.argv[1:3]
+    fit_lv = "--fit-lv" in flags
+    if fit_lv and (pct is not None or (fit is None and plan_only is None)):
+        sys.exit("judge.py: --fit-lv is load's --fit SRC=fill-lv, for --fit or --fit-plan without --fit-pct")
     if plan_only is not None:
-        fit_plan_lines(plan_only, pct, sys.argv[1])
+        fit_plan_lines(plan_only, pct, sys.argv[1], fit_lv)
     if grow and fit is not None:
         sys.exit("judge.py: --grow and --fit are two modes (--fit allows --grow's fields too)")
     if pct is not None and fit is None:
@@ -4198,7 +4296,7 @@ def main():
         sort_holders(st)
     # The fit is worked out from the source's layout alone, before anything is
     # compared, as load works it out from the same numbers.
-    plan = fit_plan(src, fit, pct) if fit is not None else None
+    plan = fit_plan(src, fit, pct, fit_lv) if fit is not None else None
     xattr_fs = xfs_attr_bit(src, dst)
     if xattr_fs:
         print(f"XFS's ATTR feature bit set on the restored {', '.join(xattr_fs)} (the kernel's, when the restore made the first inode: xfs_attr_bit)")

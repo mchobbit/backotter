@@ -47,7 +47,12 @@
 #                         ubuntu entry (\EFI\ubuntu\shimx64.efi; the
 #                         fallback EFI/BOOT/BOOTX64.EFI is GRUB, as the
 #                         installer's installEFIFallback leaves it)
-#   vm-run-options        "--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096"
+#   vm-run-options        "--uefi --no-secure-boot --guest-vars uefi-vars.fd
+#                         --disk-serials BKOKUBTEST --memory 4096" (the install
+#                         disk's serial: the installer recorded the ESP as
+#                         /dev/disk/by-id/virtio-BKOKUBTEST-part1 in debconf's
+#                         grub-efi/install_devices, which every grub-efi or
+#                         shim-signed upgrade mounts)
 #   root-password         the password of root and of "tester" (mode 600)
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install.log           kubuntu-bootstrap-qemu.sh's output; bootstrap.log,
@@ -67,7 +72,10 @@ BOOT_TIMEOUT=900
 USERNAME=tester
 # The farm's words after the installer's GRUB_CMDLINE_LINUX_DEFAULT.
 KARGS="console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
-RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096"
+# --disk-serials: the disk keeps the serial it was installed with (as aeon
+# and truenas do), so debconf's grub-efi/install_devices, the ESP's by-id
+# name virtio-BKOKUBTEST-part1, exists on every farm boot.
+RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096"
 
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-kubuntu: $*" >&2; exit 1; }

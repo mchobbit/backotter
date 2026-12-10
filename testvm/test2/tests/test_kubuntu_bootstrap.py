@@ -598,10 +598,6 @@ class AdoptFamilyD(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "none -\n"), r.stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Guest(unittest.TestCase):
     """The kubuntu2604 farm guest: make-kubuntu.sh around the rehearsal's
     KUBUNTU_GUEST mode, which a rehearsal never enters (its QEMU line, its
@@ -752,7 +748,10 @@ echo "$HOST $TDEV $SIZE"
 
     def test_builder_names_what_the_farm_reads(self):
         text = self.MAKE.read_text()
-        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096"', text)
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096"', text)
+        # The serial the install disk had: debconf's grub-efi/install_devices
+        # names the ESP as /dev/disk/by-id/virtio-BKOKUBTEST-part1.
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOKUBTEST ")
         for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
                   "qemu-img snapshot -c fresh-install", "console-boot.py", "please unlock disk luks-"):
             self.assertIn(f, text)
@@ -765,3 +764,7 @@ echo "$HOST $TDEV $SIZE"
         self.assertRegex(text, r"\nkubuntu2604\) cmd=\(asm \$T/make-kubuntu\.sh kubuntu2604 \"\$SRC/kubuntu-26\.04\.1-desktop-amd64\.iso\" "
                                r"\$IN/kubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
         self.assertRegex(text, r"\ncase \$G in [^\n]*\|kubuntu2604\)\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

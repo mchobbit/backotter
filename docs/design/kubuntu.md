@@ -185,6 +185,48 @@ file in a fake root (bash 4 or later).
 
 `DISK_DIR=DIR` puts the NVMe image on a cool disk.
 
+## The farm guest (kubuntu2604)
+
+`testvm/make-kubuntu.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest kubuntu2604 (rebuild-one.sh's recipe, `--reserve 10 10`; the ISO in
+`/bkoscratch/rebuild-inputs/kubuntu2604`, the rescue image in
+`/bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img`). It runs
+the rehearsal above in its guest mode: `KUBUNTU_GUEST=NAME` and
+`KUBUNTU_GUEST_SETUP=FILE` (the farm's setup script).
+
+- The install goes onto a 32 GiB virtio disk (vda, serial BKOKUBTEST) with
+  OVMF without Secure Boot, and the host name NAME. The installer's two SSD
+  tests read vda's rotational flag (1 on the farm), so fstab gets the hard
+  disk's options (`defaults,noatime,autodefrag`, /boot `defaults`, no /tmp
+  line; systemd's tmp.mount makes /tmp a tmpfs anyway). The guest mode's
+  checks follow the flag.
+- The kubuntu boot is the disk alone, the passphrase typed. The setup
+  script then runs in adopt's place: root and `tester` get one password
+  (`/root/tester-password` goes), multi-user.target becomes the default, and
+  `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes after the
+  installer's `GRUB_CMDLINE_LINUX_DEFAULT` words, so cryptroot asks for the
+  passphrase on the serial console. No drive or nodrive boot; the run
+  prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, types the passphrase through console-boot.py and checks it
+  over SSH (`check-boot.txt`). Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+The guest dir holds `kubuntu2604.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key), `uefi-vars.fd` and
+`vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096`.
+The disk keeps its install serial because the installer recorded the ESP
+in debconf's `grub-efi/install_devices` as
+`/dev/disk/by-id/virtio-BKOKUBTEST-part1`, and every grub-efi-amd64-signed
+or shim-signed upgrade mounts that path.
+
+Test2 has it as a held guest (`testvm/test2/holds.json`): a GuestTest2
+guest and HoltTest2's family U source, `established` false. To release it:
+publish it from chopin's build dir (vm-store), add its corpus dump
+(`holt/tests/corpus/README.md`, Adding a source), then delete its
+holds.json line.
+
 ## Real run (the A100)
 
 First put the files on mybig512 (the backup drive):

@@ -1604,6 +1604,7 @@
   "kubuntu2604": {
    "kind": "ssh",
    "plat": "linux",
+   "memory": 4096,
    "harness": [
     "testvm/make-kubuntu.sh",
     "testvm/realworld/kubuntu-bootstrap.sh",
@@ -1633,7 +1634,7 @@
     "fw": "uefi",
     "established": false
    },
-   "notes": "Kubuntu 26.04.1 as Calamares 3.3.14 lays out Erase disk + Encrypt system + btrfs (make-kubuntu.sh around realworld/kubuntu-bootstrap.sh, BackShot1's installer replay): ESP, ext4 /boot, LUKS2 luks-<UUID> holding btrfs @, @home, @swap; shim and GRUB from grub-install's NVRAM entry (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096); the passphrase typed on ttyS0 (console-passphrase); established false until its first GuestTest2 run"
+   "notes": "Kubuntu 26.04.1 as Calamares 3.3.14 lays out Erase disk + Encrypt system + btrfs (make-kubuntu.sh around realworld/kubuntu-bootstrap.sh, BackShot1's installer replay): ESP, ext4 /boot, LUKS2 luks-<UUID> holding btrfs @, @home, @swap; shim and GRUB from grub-install's NVRAM entry (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOKUBTEST-part1); the passphrase typed on ttyS0 (console-passphrase); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (KUBUNTU_GUEST stops before them), because check-manifests --spec follows kubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
   },
   "leap16": {
    "kind": "ssh",

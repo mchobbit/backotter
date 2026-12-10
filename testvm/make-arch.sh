@@ -3,8 +3,10 @@
 # install from an official Arch ISO into a qcow2 disk image, under QEMU with KVM.
 #
 # Usage: ./make-arch.sh [--cachyos] [--root-fs ext4|jfs] RELEASE WORK_DIR
+#        ./make-arch.sh --gpt-auto RELEASE WORK_DIR
 #        ./make-arch.sh --live endeavouros|endeavouros-grub|manjaro|garuda|biglinux LIVE_ISO RELEASE WORK_DIR
 #   e.g. ./make-arch.sh 2026.10.01 vms/arch
+#        ./make-arch.sh --gpt-auto 2026.10.01 vms/arch-gptauto
 #        ./make-arch.sh --cachyos --root-fs jfs 2026.10.01 vms/cachyos
 #        ./make-arch.sh --live manjaro manjaro-xfce-26.1.1-minimal-260825-linux71.iso 2026.10.01 vms/manjaro
 #
@@ -21,6 +23,21 @@
 # whatever is current, and the guest is frozen only by its qcow2 snapshot.  It
 # needs an x86-64-v3 CPU.
 #
+# --gpt-auto makes the guest arch-gptauto (docs/design/stick-stacks.md, E7):
+# plain Arch, UEFI + GPT, systemd-boot, and an ESP that only systemd's
+# gpt-auto generator mounts.  The 8 GiB disk has two partitions with the
+# Discoverable Partitions type codes: a 512 MiB ESP (FAT32) and / (ext4,
+# Linux x86-64 root).  fstab names / only; /boot is an empty directory of the
+# root, where systemd-gpt-auto-generator mounts the ESP (an automount, its
+# own options) on the disk systemd-boot says it booted from, the root's.  The
+# kernel and its initramfs live on the ESP, as the Arch wiki's systemd-boot
+# setup has them; the boot entry names / by UUID.  No swap and no
+# linux-firmware (a VM needs none): a small stacks guest.  The initramfs also
+# carries nvme, so its restores boot from the stick tests' NVMe disks.
+# vm-run-options: --uefi --no-secure-boot.  Installed under SeaBIOS like the
+# others: bootctl installs with --no-variables, and OVMF boots the ESP's
+# EFI/BOOT/BOOTX64.EFI.
+#
 # --live installs an Arch-based desktop distribution from its own live ISO
 # (already verified) the way its Calamares does in an offline install, as
 # arch/install-live.sh says: the Arch ISO only runs that script, so that the
@@ -31,16 +48,18 @@
 # against the SHA-256 pinned below, as Garuda signs nothing.  So is BigLinux's
 # (biglinux_2026-10-03_k618.iso): BigLinux publishes only an MD5 beside it.
 #
-# Results, in WORK_DIR (NAME is arch or cachyos):
-#   NAME.qcow2            the guest's 16 GiB disk (sparse), with a qcow2
-#                         snapshot "fresh-install" of the finished install
+# Results, in WORK_DIR (NAME is arch, cachyos or arch-gptauto):
+#   NAME.qcow2            the guest's 16 GiB disk (sparse; arch-gptauto's
+#                         8 GiB), with a qcow2 snapshot "fresh-install" of
+#                         the finished install
 #   root-password         root's password (mode 600)
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install-serial.log    the live system's serial console during the install
 #
 # The guest, host name NAME: BIOS + MBR, /boot (1 GiB ext4), swap (2 GiB),
 # / (ext4 unless --root-fs says otherwise, the rest), 2 GB RAM, no desktop;
-# arch/install.sh does the install itself.  Run it with vm-run, and look
+# arch/install.sh does the install itself (arch-gptauto: as --gpt-auto
+# says).  Run it with vm-run, and look
 # inside it while it's off with vm-mount.
 #
 # Needs: qemu-system-x86_64 with KVM, qemu-img, xorriso, gpg, gpgv, openssl,
@@ -67,11 +86,12 @@ BIGLINUX_ISO_SHA256=1d12186abab0a2cb33ee9f0edd30140cd8ed842aa081e90ad4f0e3d050e6
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-arch: $*" >&2; exit 1; }
 
-flavor=arch root_fs=ext4 live_iso=""
+flavor=arch root_fs=ext4 live_iso="" boot=grub
 while [[ $# -gt 0 ]]; do
     case $1 in
         --cachyos) flavor=cachyos; shift ;;
         --root-fs) root_fs=$2; shift 2 ;;
+        --gpt-auto) boot=gpt-auto; shift ;;
         --live)
             [[ $2 == endeavouros || $2 == endeavouros-grub || $2 == manjaro || $2 == garuda || $2 == biglinux ]] ||
                 die "--live takes endeavouros, endeavouros-grub, manjaro, garuda or biglinux"
@@ -81,7 +101,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ $root_fs == ext4 || $root_fs == jfs ]] || die "--root-fs must be ext4 or jfs"
-[[ $# -eq 2 ]] || die "usage: $0 [--cachyos] [--root-fs ext4|jfs] [--live DISTRO LIVE_ISO] RELEASE WORK_DIR"
+[[ $boot == grub || ( $flavor == arch && $root_fs == ext4 ) ]] ||
+    die "--gpt-auto goes with neither --cachyos, --root-fs nor --live"
+[[ $# -eq 2 ]] || die "usage: $0 [--cachyos] [--root-fs ext4|jfs] [--gpt-auto] [--live DISTRO LIVE_ISO] RELEASE WORK_DIR"
 install_script=install.sh live_drive=()
 if [[ -n $live_iso ]]; then
     [[ -f $live_iso ]] || die "no such ISO: $live_iso"
@@ -104,7 +126,8 @@ if [[ -n $live_iso ]]; then
     fi
 fi
 GUEST_NAME=$flavor
-DISK=$flavor.qcow2
+[[ $boot == gpt-auto ]] && GUEST_NAME=arch-gptauto DISK_SIZE=8G
+DISK=$GUEST_NAME.qcow2
 release=$1
 [[ $release =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$ ]] || die "RELEASE looks like 2026.10.01, not '$release'"
 ISO=archlinux-$release-x86_64.iso
@@ -160,7 +183,7 @@ umask 022
 
 mkdir "$work/www"
 sed -e "s|@ARCHIVE_DATE@|${release//.//}|" -e "s|@HOSTNAME@|$GUEST_NAME|" \
-    -e "s|@FLAVOR@|$flavor|" -e "s|@ROOT_FS@|$root_fs|" \
+    -e "s|@FLAVOR@|$flavor|" -e "s|@ROOT_FS@|$root_fs|" -e "s|@BOOT@|$boot|" \
     -e "s|@ROOT_PASSWORD_HASH@|$hash|" -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" \
     "$here/arch/$install_script" >"$work/www/install.sh"
 if grep -n '@[A-Z_]\+@' "$work/www/install.sh"; then die "install.sh placeholders left unfilled"; fi
@@ -189,5 +212,5 @@ grep -q BACKOTTER-INSTALL-OK install-serial.log || {
 }
 
 qemu-img snapshot -c fresh-install "$DISK"
-[[ -z $live_iso ]] || echo "--uefi --no-secure-boot" >vm-run-options
+[[ -z $live_iso && $boot == grub ]] || echo "--uefi --no-secure-boot" >vm-run-options
 echo "Done: $2/$DISK ($(du -h "$DISK" | cut -f1) on disk), snapshot \"fresh-install\""

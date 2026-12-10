@@ -53,6 +53,7 @@ shares() {
     guix15-lvm|guix15-zfs) echo guix15 ;;   # built from guix15's installation ISO
     tinyhat64|tinyhat32) echo tinyhat ;;    # built from the tinyhat folder's written images
     alpine325) echo alpine324 ;;            # built with alpine324's Arch ISO and keys
+    arch-gptauto) echo arch ;;              # built from arch's ISO and key
     esac
 }
 MODE=build
@@ -175,6 +176,9 @@ pclinuxos)  cmd=(asm $T/make-bootstrap.sh pclinuxos "$W") ;;
 pclinuxos-bios) cmd=(asm $T/make-bootstrap.sh pclinuxos-bios "$W") ;;
 arch)       cmd=(asm $T/make-arch.sh 2026.10.01 "$W") ;;
 cachyos)    cmd=(asm $T/make-arch.sh --cachyos --root-fs jfs 2026.10.01 "$W") ;;
+# arch-gptauto: UEFI + GPT, systemd-boot, the ESP mounted only by systemd's
+# gpt-auto generator (stick-stacks E7); arch's ISO and key (shares()).
+arch-gptauto) cmd=(asm $T/make-arch.sh --gpt-auto 2026.10.01 "$W") ;;
 # cachyos-zfs: from CachyOS's live ISO in /bkoscratch/rebuild-inputs/cachyos-zfs
 # (or the guest's own dir); CachyOS's and Arch's packages as they are at the rebuild.
 cachyos-zfs) cmd=(asm $T/make-cachyos-zfs.sh --iso-dir "$SRC" 260809 "$W") ;;

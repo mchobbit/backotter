@@ -234,6 +234,87 @@ class Unreadable(LibBase):
         self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
                                            "2 are in it WITHOUT their metadata")
 
+    def dir_with_a_lost_file(self, listed):
+        """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose
+        `ls --json SNAP:/usr/bin` answers LISTED (the snapshot's entries there)."""
+        b = self.t / "src" / "usr" / "bin"
+        (b / "sub").mkdir(parents=True)
+        for n in ("ld.gold", "ld.bfd", "bash"):
+            (b / n).write_text("x")
+        exe(self.t / "bin" / "rustic-bko", textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "$@" >>{self.t}/rustic-args
+            [ "$1 $2 $3" = "ls --json SNAP1:/usr/bin" ] || exit 1
+            echo '{json.dumps(listed)}'
+            """))
+        log = self.t / "backup.log"
+        # rustic_core names a file it couldn't read by its directory (the
+        # archiver's items carry their parent's path): Q37's ld.gold.
+        log.write_text(textwrap.dedent("""\
+            2026-12-10T08:07:40 [WARN] - error: archival /usr/bin: Error: Error while backing up `/usr/bin`
+            Failed to read from reader in iterator (kind: related to input/output operations): caused by: I/O error (os error 5)
+            """))
+        fn = function(SCRIPT.read_text(), "unreadable_list")
+        return fn + f'RUSTIC=({self.t}/bin/rustic-bko); unreadable_list {log} SNAP1'
+
+    def test_archival_error_on_a_directory_names_the_file(self):
+        r = self.run_bash(self.dir_with_a_lost_file(["ld.bfd", "bash", "sub"]))
+        lines = r.stdout.split("REASON=")[0].strip().split("\n")
+        self.assertEqual(lines, ["/usr/bin/ld.gold\tleft out: its data couldn't be read: "
+                                 "Error: Error while backing up `/usr/bin`"], r.stderr)
+
+    def test_archival_error_on_a_directory_unresolved_keeps_it(self):
+        # Two names missing for one error: rustic-bko's words can't tell which.
+        r = self.run_bash(self.dir_with_a_lost_file(["bash", "sub"]))
+        lines = r.stdout.split("REASON=")[0].strip().split("\n")
+        self.assertEqual(lines, ["/usr/bin\tleft out: 1 file(s) in this folder couldn't be read (rustic-bko "
+                                 "doesn't say which): Error: Error while backing up `/usr/bin`"], r.stderr)
+
+    def test_archival_error_on_a_directory_without_a_snapshot(self):
+        r = self.run_bash(self.dir_with_a_lost_file(["ld.bfd", "bash", "sub"]).rsplit(" SNAP1", 1)[0])
+        lines = r.stdout.split("REASON=")[0].strip().split("\n")
+        self.assertEqual(lines, ["/usr/bin\tleft out: Error: Error while backing up `/usr/bin`"], r.stderr)
+        self.assertFalse((self.t / "rustic-args").exists())
+
+    def test_list_waits_for_the_snapshot(self):
+        # The list is made once the run's snapshot is known, from it.
+        text = SCRIPT.read_text()
+        self.assertIn('unreadable_list "$RUN/log/backup.log" "$SNAP_ID"', text)
+        self.assertLess(text.index("SNAP_ID=${NEW_SNAPS[0]}"), text.index('unreadable_list "$RUN/log/backup.log"'))
+
+
+class RestoreFinds(unittest.TestCase):
+    """bko-stick-restore's machine_layout: a PARTIAL run (D2) is a finished,
+    checked backup, so its layout tells the machine's disks."""
+
+    RESTORE = BIN / "bko-stick-restore"
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-stick-restore-finds-"))
+        self.addCleanup(shutil.rmtree, t, True)
+
+    def layout_of(self, *runs):
+        m = Path(tempfile.mkdtemp(dir=self.t))
+        for stamp, result in runs:
+            d = m / "logs" / stamp
+            d.mkdir(parents=True)
+            (d / "layout.json").write_text("{}")
+            (d / "RESULT").write_text(result + "\nstep: done\n")
+        fn = function(self.RESTORE.read_text(), "machine_layout", "bko-stick-restore")
+        r = subprocess.run([BASH, "-c", fn + f"machine_layout {m}"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip().replace(str(m) + "/", "")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_partial_counts(self):
+        self.assertEqual(self.layout_of(("20261210-080728", "PARTIAL")), "logs/20261210-080728/layout.json")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_newest_pass_or_partial_not_fail(self):
+        self.assertEqual(self.layout_of(("20261201-000000", "PASS"), ("20261205-000000", "PARTIAL"),
+                                        ("20261209-000000", "FAIL")), "logs/20261205-000000/layout.json")
+        self.assertEqual(self.layout_of(("20261211-000000", "FAIL")), "layout.json")
+
 
 @unittest.skipUnless(BASH, "needs bash")
 class Binds(LibBase):

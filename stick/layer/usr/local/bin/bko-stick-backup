@@ -222,18 +222,26 @@ old_is_moved() {
     return 0
 }
 
-# unreadable_list LOG: what rustic-bko's backup log (rlog's, debug) says it
-# couldn't read, "PATH<tab>WHY" a line, PATH in the installed system (from
-# /), each once: entries it left out ("error: scan|archival PATH: ...", the
-# archiver's; WHY "left out: ...") and those saved without their metadata
+# unreadable_list LOG [SNAP]: what rustic-bko's backup log (rlog's, debug)
+# says it couldn't read, "PATH<tab>WHY" a line, PATH in the installed system
+# (from /), each once: entries it left out ("error: scan|archival PATH: ...",
+# the archiver's; WHY "left out: ...") and those saved without their metadata
 # (the source's "PATH: ..., saved without its metadata" and "PATH is not a
 # directory, saved without its metadata"; WHY "saved without its metadata:
 # ...": they are in the backup).  A path holding ": " is split where what is
-# before it exists, else at the first.  stick-stacks D2's PARTIAL.
+# before it exists (in $SRC or on /), else at the first.  stick-stacks D2's
+# PARTIAL.
+# rustic_core's archiver names a file whose data it couldn't read by its
+# directory (its items carry their parent's path), though it leaves out only
+# that file.  Given the run's snapshot SNAP, an archival error naming a
+# directory of $SRC becomes the regular files there that the snapshot's
+# directory lacks ("${RUSTIC[@]}" ls --json), when there are exactly as many
+# as the errors naming it; else the directory stays, saying so.
 unreadable_list() {
     python3 -c '
-import os, re, sys
+import collections, json, os, re, stat, subprocess, sys
 src = sys.argv[2].rstrip("/")
+snap, rustic = sys.argv[3], sys.argv[4:]
 left = re.compile(r"\[WARN\] - error: (?:scan|archival) (.*)$")
 meta = re.compile(r"\[WARN\] - (/.*), saved without its metadata$")
 notdir = re.compile(r"\[WARN\] - (/.*) is not a directory, saved without its metadata$")
@@ -242,18 +250,36 @@ def split(rest):
     if not cuts:
         return None
     for c in reversed(cuts):
-        if os.path.lexists(rest[:c]):
+        if os.path.lexists(rest[:c]) or os.path.lexists(src + rest[:c]):
             return rest[:c], rest[c + 2:]
     return rest[:cuts[0]], rest[cuts[0] + 2:]
-seen = set()
+def in_src(path):
+    return src + path if path != "/" else src + "/"
+def lost_files(path):
+    """The regular files of PATH in the source that the snapshot has no entry for."""
+    try:
+        if not stat.S_ISDIR(os.lstat(in_src(path)).st_mode):
+            return None
+        here = [n for n in os.listdir(in_src(path)) if stat.S_ISREG(os.lstat(os.path.join(in_src(path), n)).st_mode)]
+        r = subprocess.run(rustic + ["ls", "--json", "%s:%s" % (snap, path)], stdout=subprocess.PIPE, timeout=600)
+        if r.returncode != 0:
+            return None
+        kept = {os.path.basename(str(p).rstrip("/")) for p in json.loads(r.stdout)}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return sorted(n for n in here if n not in kept)
+rows = collections.OrderedDict()
+archival = collections.Counter()
 for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
     line = line.rstrip("\n")
+    arch = False
     m = left.search(line)
     if m:
         pw = split(m.group(1))
         if not pw:
             continue
         path, why = pw[0], "left out: " + pw[1]
+        arch = " archival " in line[:m.start(1)]
     elif notdir.search(line):
         path, why = notdir.search(line).group(1), "saved without its metadata: not a directory"
     else:
@@ -264,10 +290,20 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
         path, why = pw[0], "saved without its metadata: " + pw[1]
     if path == src or path.startswith(src + "/"):
         path = path[len(src):] or "/"
-    if path in seen:
-        continue
-    seen.add(path)
-    print("%s\t%s" % (path, " ".join(why.split())))' "$1" "$SRC"
+    rows.setdefault(path, " ".join(why.split()))
+    if arch:
+        archival[path] += 1
+for path, why in rows.items():
+    n = archival.get(path, 0) if snap else 0
+    lost = lost_files(path) if n else None
+    if lost is None:
+        print("%s\t%s" % (path, why))
+    elif len(lost) == n:
+        for f in lost:
+            print("%s\t%s" % (os.path.join(path, f), "left out: its data couldn'"'"'t be read: " + why[len("left out: "):]))
+    else:
+        print("%s\t%s" % (path, "left out: %d file(s) in this folder couldn'"'"'t be read (rustic-bko doesn'"'"'t say which): %s"
+                           % (n, why[len("left out: "):])))' "$1" "$SRC" "${2:-}" ${RUSTIC[@]+"${RUSTIC[@]}"}
 }
 
 # partial_words: what a PARTIAL backup lacks, in words: of the $PARTIAL
@@ -1314,23 +1350,20 @@ if [[ $STACKED == yes ]]; then
     for f in "${HDR_FILES[@]}"; do opts+=(--add-file "/.bko-holt/luks-headers/$f=$HDR_DIR/$f"); done
     opts+=(--add-file "/.bko-holt/source-open.json=$SRC_DOC")
 fi
+UNREADABLE=no
 bk=("${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --as-path / --tag bko-unchecked "${opts[@]}"
     --add-file "/.bko-holt/system.json=$WORK/bko/system.json" "$SRC")
 if [[ $STACKED == no ]]; then
     must "${bk[@]}"
 else
     # Exit 3 (RUSTIC_STRICT_EXIT): the snapshot is saved, less what couldn't
-    # be read: D2's PARTIAL, the files listed (unreadable_list).
+    # be read: D2's PARTIAL, the files listed (unreadable_list) once the
+    # snapshot is known.
     run "${bk[@]}"
     rc=$?
     if [[ $rc -eq 3 ]]; then
-        unreadable_list "$RUN/log/backup.log" >"$WORK/unreadable.txt"
-        say "rustic-bko couldn't read everything (exit 3): $(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata; the backup goes on, and ends PARTIAL"
-        cat "$WORK/unreadable.txt" >>"$LOG"
-        PARTIAL=$(wc -l <"$WORK/unreadable.txt")
-        LEFT_OUT=$(grep -c $'\tleft out: ' "$WORK/unreadable.txt")
-        # Exit 3 with nothing the list knows: one path, said as left out.
-        [[ $PARTIAL -gt 0 ]] || PARTIAL=1 LEFT_OUT=1
+        UNREADABLE=yes
+        say "rustic-bko couldn't read everything (exit 3): the backup goes on, and ends PARTIAL"
     elif [[ $rc -ne 0 ]]; then
         die "$STEP: this failed: ${bk[*]}"
     fi
@@ -1345,6 +1378,17 @@ mapfile -t NEW_SNAPS < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2
     die "can't tell this run's snapshot: ${#NEW_SNAPS[@]} new snapshot IDs (${NEW_SNAPS[*]})"
 SNAP_ID=${NEW_SNAPS[0]}
 say "this run's snapshot: $SNAP_ID (tagged bko-unchecked until its read-back passes)"
+if [[ $UNREADABLE == yes ]]; then
+    # What rustic-bko couldn't read, a file it names by its directory looked
+    # up in this snapshot (unreadable_list).
+    unreadable_list "$RUN/log/backup.log" "$SNAP_ID" >"$WORK/unreadable.txt" 2>>"$LOG"
+    say "$(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata"
+    cat "$WORK/unreadable.txt" >>"$LOG"
+    PARTIAL=$(wc -l <"$WORK/unreadable.txt")
+    LEFT_OUT=$(grep -c $'\tleft out: ' "$WORK/unreadable.txt")
+    # Exit 3 with nothing the list knows: one path, said as left out.
+    [[ $PARTIAL -gt 0 ]] || PARTIAL=1 LEFT_OUT=1
+fi
 
 step "checking the backup (reading all of its data)"
 must "${RUSTIC[@]}" $(rlog check) check --read-data

@@ -203,12 +203,14 @@ src_words() {
 }
 
 # machine_layout DIR: the layout a machine folder's disks are told by before
-# the password: its last passing run's (logs/STAMP/layout.json, RESULT PASS),
-# else an old folder's layout.json.  The restore itself uses the snapshot's own.
+# the password: its last finished run's (logs/STAMP/layout.json, RESULT PASS,
+# or PARTIAL: stick-stacks D2's, its backup kept and checked), else an old
+# folder's layout.json.  The restore itself uses the snapshot's own.
 machine_layout() {
     local f best=
     for f in "$1"/logs/*/layout.json; do
-        [[ -s $f && $(head -n 1 "${f%/layout.json}/RESULT" 2>/dev/null) == PASS ]] && best=$f
+        [[ -s $f ]] || continue
+        case $(head -n 1 "${f%/layout.json}/RESULT" 2>/dev/null) in PASS | PARTIAL) best=$f ;; esac
     done
     [[ -n $best ]] || best=$1/layout.json
     echo "$best"

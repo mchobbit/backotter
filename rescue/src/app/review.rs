@@ -809,6 +809,15 @@ impl App {
             let z = p.target_of(&f.disk).and_then(|c| c.size_for(&f.disk));
             let keeps = z.filter(|z| z.grow_stays.is_some());
             let short = z.is_some_and(|z| z.grow_unused > 0);
+            // `--fit SRC=fill-lv`: the partition and the LV grown with it
+            // (`fit[].lv`, holt-json.md's open question 37).
+            if let Some(l) = &f.lv {
+                let part = Clean::line(z.and_then(|z| z.partition.as_deref()).unwrap_or("the largest partition"), 64).as_str().to_string();
+                let name = Clean::line(&l.name, 64).as_str().to_string();
+                let lm = l.mount.as_deref().map_or_else(|| name.clone(), |x| Clean::line(x, 64).as_str().to_string());
+                v.push(s::grows_lv(&part, &old, &new, &lm, &name, &gb(l.old_bytes), &gb(l.new_bytes), short));
+                continue;
+            }
             match keeps {
                 Some(z) => {
                     let part = Clean::line(z.partition.as_deref().unwrap_or("the largest partition"), 64).as_str().to_string();

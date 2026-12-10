@@ -1147,7 +1147,8 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
 ### A much bigger disk: grow an LV too
 
 Phase A text, 2026-12-09 (holt-json.md's open question 37, "Fill that
-grows one LV too"): not built, waiting for the user's OK.  The same
+grows one LV too"): approved 2026-12-10 by the user (37a to 37g as
+recommended); built 2026-12-10 (below the list).  The same
 screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
 450 GB at the backup:
 
@@ -1191,7 +1192,11 @@ screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
   on sda3)".  Without it the screen is the one above,
   word for word.  Where `grow.lv.possible` is false, the body adds
   bko-holt's `grow.lv.why` after "keeps its size" ("/ is on thin LV
-  ...", "the ext4 on vg/root was 40 GB in a 50 GB LV ...").
+  ...", "the ext4 on vg/root was 40 GB in a 50 GB LV ..."): as built,
+  it is the sentence's reason in place of `mount_stays` ("The system
+  partition (/) keeps its size: bko-holt says the ext4 on vg/root was
+  ..."), its leading "--fit sda=fill-lv: " left out, so the body stays
+  in the box.
 - Keep is still chosen at first; the partition-only row keeps its text.
   The body's two "old -> new" lines replace "Old size / New size" when
   the third row is there; "Grown alone, ..." is `grow.mount_stays` put
@@ -1216,6 +1221,23 @@ screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
   absent, `grow.lv.possible` false with its why; app-test.py's screens
   with a new fixture app-lovelace-lv (its goldens), pty-test.py and
   demo-test.py as they stand; the czerny build (cargo 1.85.1).
+
+Built 2026-12-10: `Fit::FillLv` (holt_args.rs), `FIT_FILL_LV_FEATURE`
+and `fit_fill_lv` (mod.rs, only with `fit_per_disk`), plan.rs's
+`Size.grow_lv` (`GrowLv`, with bko-holt's `luks` for the "inside LUKS on
+sda3" wording) and `Fitted.lv` (`fit[].lv`, Review's figures), disks.rs's
+third row, its second plan and refusal, and the list row (strings.rs
+`much_bigger_lv_text`, `grow_lv_row`, `grows_lv`); the little bigger
+offer unchanged.  The old -> new labels are padded to the longer one
+("sda3:  " and "/:     ", "/home:  " beside "sda3:   ").  Tests:
+strings' `a_grow_says_how_far_and_what_stays`; app tests
+`the_crucial_grown_with_its_lv_then_review_says_so` (goldens
+`app-much-bigger-lv`, `app-review-grow-lv`) and `the_lv_rows_branches`
+(partition-only Grow still `fill`, a third row refused by its second
+plan, `grow.lv.possible` false, no `fit_fill_lv`), and app-lovelace-stays
+(no `grow.lv`: no third row); app-test.py's `test_disks_fill_lv` (golden
+`app-much-bigger-lv.utf8-colour`); the fixture app-lovelace-lv
+(make-disk-fixtures.py), holt_schema.py's `grow.lv` and `fit[].lv`.
 
 ## 6. Passphrases
 

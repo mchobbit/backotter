@@ -737,6 +737,75 @@ pub fn grow_row(m: &str, new: &str, short: bool) -> String {
     }
 }
 
+/// The LV `--fit SRC=fill-lv` grows with the partition (holt-json.md's
+/// open question 37), as the much bigger screen names it.
+pub struct GrowLvText<'a> {
+    /// The partition (`sda3`).
+    pub part: &'a str,
+    /// The LV's mount (`/`, `/home`) and name (`vg/root`).
+    pub mount: &'a str,
+    pub lv: &'a str,
+    /// The PV is inside LUKS on the partition.
+    pub luks: bool,
+}
+
+impl GrowLvText<'_> {
+    /// `the system partition (/, LVM's vg/root inside sda3)`.
+    fn named(&self) -> String {
+        let inside = if self.luks { format!("LUKS on {}", self.part) } else { self.part.to_string() };
+        if self.mount == "/" {
+            format!("the system partition (/, LVM's {} inside {inside})", self.lv)
+        } else {
+            format!("{} (LVM's {} inside {inside})", self.mount, self.lv)
+        }
+    }
+    /// The volume group: `vg` of `vg/root`.
+    fn vg(&self) -> &str {
+        self.lv.split('/').next().unwrap_or(self.lv)
+    }
+}
+
+/// A much bigger disk whose largest partition holds LVM, the LV growable
+/// with it: the partition's and the LV's old and new sizes, and what the
+/// partition grown alone does.  UNUSED: what an MBR entry's reach still
+/// leaves unused.
+pub fn much_bigger_lv_text(diff: &str, x: &GrowLvText, part: (&str, &str), lv: (&str, &str), unused: Option<&str>) -> String {
+    let how = match unused {
+        None => "can grow to fill it".to_string(),
+        Some(u) => format!("can grow as far as an MBR partition reaches, leaving {u} unused"),
+    };
+    let (a, b) = (format!("{}:", x.part), format!("{}:", x.mount));
+    let w = a.chars().count().max(b.chars().count()) + 2;
+    format!(
+        "The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  Or the largest partition ({}) {how}, and {} with it:\n  {a:<w$}{} -> {}\n  {b:<w$}{} -> {}\nGrown alone, {} leaves {} its size: the new room stays free in {}.\nThe other partitions stay as they were either way.",
+        x.part,
+        x.named(),
+        part.0,
+        part.1,
+        lv.0,
+        lv.1,
+        x.part,
+        x.mount,
+        x.vg()
+    )
+}
+
+/// The third row: `Grow sda3 and / (vg/root) to fill the disk: / to 950 GB`.
+pub fn grow_lv_row(part: &str, m: &str, lv: &str, new: &str, short: bool) -> String {
+    if short {
+        format!("Grow {part} and {m} ({lv}) as far as it reaches: {m} to {new}")
+    } else {
+        format!("Grow {part} and {m} ({lv}) to fill the disk: {m} to {new}")
+    }
+}
+
+/// Review's line for `--fit SRC=fill-lv`: the partition and its LV.
+#[allow(clippy::too_many_arguments)]
+pub fn grows_lv(part: &str, old: &str, new: &str, m: &str, lv: &str, lv_old: &str, lv_new: &str, short: bool) -> String {
+    let how = if short { "as far as an MBR partition reaches" } else { "to fill the disk" };
+    format!("{part} grows from {old} to {new}, {how}, and {m} ({lv}) from {lv_old} to {lv_new} with it, as you chose.")
+}
+
 // ---- 6. Passphrases ----
 pub fn passphrase_title(n: usize, of: usize) -> String {
     format!("Passphrase {n} of {of}")
@@ -1741,5 +1810,23 @@ mod tests {
         assert_eq!(grows("/", "4.0", "465 GB", "965 GB", true, false, None), "/ grows from 465 GB to 965 GB, to fill the disk, as you chose.");
         assert_eq!(grows("sda3", "4.0", "465 GB", "2.20 TB", true, true, Some("/")), "sda3 grows from 465 GB to 2.20 TB, as far as an MBR partition reaches, as you chose.  / keeps its size: the new room is left inside sda3.");
         assert_eq!(grows("/", "4.9", "465 GB", "490 GB", false, true, None), "/ grows by 4.9 %, from 465 GB to 490 GB.");
+        // The LV grown with the partition (`--fit SRC=fill-lv`), as
+        // rescue-screens.md draws it.
+        let x = GrowLvText { part: "sda3", mount: "/", lv: "vg/root", luks: false };
+        assert_eq!(
+            much_bigger_lv_text("500 GB", &x, ("465 GB", "965 GB"), ("450 GB", "950 GB"), None),
+            "The partitions can stay as they were, with the extra 500 GB left free at the end of the disk.  Or the largest partition (sda3) can grow to fill it, and the system partition (/, LVM's vg/root inside sda3) with it:\n  sda3:  465 GB -> 965 GB\n  /:     450 GB -> 950 GB\nGrown alone, sda3 leaves / its size: the new room stays free in vg.\nThe other partitions stay as they were either way."
+        );
+        let x = GrowLvText { part: "sda3", mount: "/home", lv: "vg0/home", luks: true };
+        let t = much_bigger_lv_text("1.50 TB", &x, ("465 GB", "2.20 TB"), ("400 GB", "2.10 TB"), Some("80.0 GB"));
+        assert!(t.contains("Or the largest partition (sda3) can grow as far as an MBR partition reaches, leaving 80.0 GB unused, and /home (LVM's vg0/home inside LUKS on sda3) with it:\n  sda3:   465 GB -> 2.20 TB\n  /home:  400 GB -> 2.10 TB\n"), "{t}");
+        assert!(t.contains("Grown alone, sda3 leaves /home its size: the new room stays free in vg0."), "{t}");
+        assert_eq!(grow_lv_row("sda3", "/", "vg/root", "950 GB", false), "Grow sda3 and / (vg/root) to fill the disk: / to 950 GB");
+        assert_eq!(grow_lv_row("sda3", "/", "vg/root", "2.10 TB", true), "Grow sda3 and / (vg/root) as far as it reaches: / to 2.10 TB");
+        assert_eq!(
+            grows_lv("sda3", "465 GB", "965 GB", "/", "vg/root", "450 GB", "950 GB", false),
+            "sda3 grows from 465 GB to 965 GB, to fill the disk, and / (vg/root) from 450 GB to 950 GB with it, as you chose."
+        );
+        assert!(grows_lv("sda3", "465 GB", "2.20 TB", "/", "vg/root", "450 GB", "2.10 TB", true).contains("2.20 TB, as far as an MBR partition reaches, and /"));
     }
 }

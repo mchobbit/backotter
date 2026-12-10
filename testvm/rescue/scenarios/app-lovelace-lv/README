@@ -1,0 +1,3 @@
+Hand-written by ../../make-disk-fixtures.py: lovelace with LVM inside sda3's LUKS, / the linear
+LV vg/root (holt-json.md's open question 37): grow.lv on each bigger disk, --fit sda=fill-lv
+through Review, its refusal by a second plan, and an LV that can't grow.

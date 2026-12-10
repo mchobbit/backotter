@@ -496,6 +496,42 @@ def test_disks_dry_run():
     check(review != [], "dry run: Review's plan passes --erase (J6)")
 
 
+def test_disks_fill_lv():
+    """app-lovelace-lv (holt-json.md's open question 37): sda3 holds LVM
+    inside its LUKS, / the linear LV vg/root, and the stick's bko-holt
+    lists fit_fill_lv: the much bigger screen's third row grows sda3 and
+    / with it (--fit sda=fill-lv), and Review says so."""
+    r = Run("disks-lv", holt="app-lovelace-lv", fake_mount=True)
+    d = r.d
+    to_password(r)
+    password(r, PASSWORD, "Which backup?")
+    d.keys("Enter")
+    d.wait("Where each disk goes")
+    d.keys("Enter")
+    d.wait("Old disk 1 of 2: where does it go?")
+    check(r.says("500 GB bigger: left free, or / grows (you choose)"), "fill-lv: the list row names /")
+    d.keys("Enter")
+    d.wait("This disk is much bigger")
+    check(r.says("Grow sda3 and / (vg/root) to fill the disk: / to 948 GB"), "fill-lv: the third row")
+    golden("app-much-bigger-lv.utf8-colour", d.dump())
+    d.keys("Down", "Down", "Enter")
+    r.wait_says("-> CT1000P3PSSD8, 1.00 TB")
+    d.keys("Enter")
+    d.wait("Passphrase 1 of 1")
+    d.type("two words")
+    d.keys("Enter")
+    d.type("two words")
+    d.keys("Enter")
+    d.wait("Ready to restore")
+    check(r.says("(vg/root) from 448 GB to 948 GB with it, as you chose."), "fill-lv: Review says the LV grows")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = r.secrets_checked(None)
+    loads = [c for c in calls if c["argv"][:1] == ["load"]]
+    fits = [c for c in loads[1:] if "--only" not in c["argv"] or c["argv"][c["argv"].index("--only") + 1] != "status"]
+    check(fits != [] and all("sda=fill-lv" in c["argv"] for c in fits), "fill-lv: every plan after the choice passes --fit sda=fill-lv (%s)" % [c["argv"][-2:] for c in fits])
+
+
 def test_disks_kept_headers():
     """A layout that kept LUKS2 headers (open question 12): bko-holt
     luks-headers fetches them into the session's h/ after the password and
@@ -951,7 +987,7 @@ def test_restore_plain():
 
 
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
-         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
+         test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_fill_lv, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
          test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_wiped_try_again, test_restore_stop, test_restore_plain]
 

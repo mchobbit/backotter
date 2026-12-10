@@ -41,13 +41,16 @@ pub enum Stage {
 }
 
 /// How one old disk is fitted to the disk chosen for it: `--fit SRC=PCT`
-/// (a shrink or grow the user agreed to on Disks), or `--fit SRC=fill`
-/// (grown to fill a much bigger disk).  Per disk, so no other disk's
+/// (a shrink or grow the user agreed to on Disks), `--fit SRC=fill`
+/// (grown to fill a much bigger disk), or `--fit SRC=fill-lv` (that, and
+/// the LV of `/` in the LVM it holds with it: holt-json.md's open
+/// question 37).  Per disk, so no other disk's
 /// partitions change (holt-json.md's J16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
     Pct(u64),
     Fill,
+    FillLv,
 }
 
 impl std::fmt::Display for Fit {
@@ -55,6 +58,7 @@ impl std::fmt::Display for Fit {
         match self {
             Fit::Pct(p) => write!(f, "{p}"),
             Fit::Fill => f.write_str("fill"),
+            Fit::FillLv => f.write_str("fill-lv"),
         }
     }
 }

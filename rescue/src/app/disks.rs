@@ -128,11 +128,31 @@ fn grow_of(z: &Size) -> (String, Option<String>) {
     }
 }
 
+/// The LV `--fit SRC=fill-lv` would grow with the partition
+/// (`grow.lv`, holt-json.md's open question 37), where it can: its mount
+/// (its name where it has none), its name, and its new size.
+fn lv_grows(z: &Size) -> Option<(String, String, u64)> {
+    let l = z.grow_lv.as_ref().filter(|l| l.possible)?;
+    let name = Clean::line(l.name.as_deref()?, 64).as_str().to_string();
+    let m = l.mount.as_deref().map_or_else(|| name.clone(), |m| Clean::line(m, 64).as_str().to_string());
+    Some((m, name, l.to_bytes?))
+}
+
+/// bko-holt's reason for a refused fit, put short: its leading `--fit
+/// SRC=fill-lv: ` goes (the screen names the disk itself).
+fn why_short(w: &str) -> String {
+    let w = w.strip_prefix("--fit ").and_then(|r| r.split_once(": ")).filter(|(a, _)| !a.contains(' ')).map_or(w, |(_, b)| b);
+    Clean::line(w, cap::LINE).as_str().to_string()
+}
+
 /// A candidate's size line for one old disk, and why it can't be taken
 /// when it can't.  FIT: the stick's bko-holt has `--fit SRC=...`
 /// (`fit_per_disk`); without it no size changes, so a smaller disk can't
 /// be taken and a bigger one offers no grow.
-fn size_line(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
+/// FILL_LV: it has `--fit SRC=fill-lv` too (`fit_fill_lv`), so where
+/// the LV of what is mounted can grow with the partition, the row names
+/// the mount.
+fn size_line(src: &Pair, c: &Disk, fit: bool, fill_lv: bool) -> (Option<String>, Option<String>) {
     let sz = c.size_for(&src.source.name);
     let diff = gb(c.size_bytes.abs_diff(src.source.size_bytes));
     let Some(z) = sz else { return (None, None) };
@@ -147,7 +167,10 @@ fn size_line(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>
         Fits::MuchSmaller(_) | Fits::BeyondLimit => (Some(s::row_much_smaller(&m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)))), no_fit),
         Fits::LittleBigger(_) if !fit => (Some(s::row_much_bigger(&diff)), None),
         Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &g, &old, &new)), None),
-        Fits::MuchBigger if fit && z.grow_to.is_some() => (Some(s::row_much_bigger_grow(&diff, &g)), None),
+        Fits::MuchBigger if fit && z.grow_to.is_some() => {
+            let g = lv_grows(z).filter(|_| fill_lv).map_or(g, |l| l.0);
+            (Some(s::row_much_bigger_grow(&diff, &g)), None)
+        }
         Fits::MuchBigger => (Some(s::row_much_bigger(&diff)), None),
         Fits::Refused => match z.verdict.as_str() {
             "data_wont_fit" => {
@@ -169,7 +192,7 @@ fn size_line(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>
 
 #[cfg(test)]
 pub(crate) fn size_line_for_test(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
-    size_line(src, c, fit)
+    size_line(src, c, fit, false)
 }
 
 impl App {
@@ -532,7 +555,7 @@ impl App {
         for (j, c) in offered.iter().enumerate() {
             let name = disk_name(c.model.as_deref(), &c.node);
             let serial = serial_of(c.serial.as_deref()).map(|x| format!("serial {x}")).unwrap_or_else(|| s::NO_SERIAL.to_string());
-            let (line, why) = size_line(&pair, c, self.fit_per_disk);
+            let (line, why) = size_line(&pair, c, self.fit_per_disk, self.fit_fill_lv);
             // The serial on a row of its own when it doesn't fit beside
             // the name: never cut.
             let first = format!("{name:<24}{:>7}  {serial}", gb(c.size_bytes));
@@ -795,7 +818,12 @@ impl App {
     /// partition and the text says so; where an MBR entry's reach stops
     /// it (`grow.unused_bytes`), neither says it fills the disk.  A stick
     /// whose bko-holt has no `--fit` (`fit_per_disk`) offers Keep alone
-    /// (a little bigger disk too, under TITLE).
+    /// (a little bigger disk too, under TITLE).  Where the partition
+    /// holds LVM and bko-holt says the LV of what is mounted can grow with
+    /// it (`grow.lv`, `fit_fill_lv`: holt-json.md's open question 37), a
+    /// third row grows both (`--fit SRC=fill-lv`), its second plan having
+    /// the last word as Grow's does; where it can't, the text gives
+    /// bko-holt's reason.
     fn much_bigger(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, title: &str) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let z = c.size_for(&src).cloned().unwrap_or_default();
@@ -811,17 +839,41 @@ impl App {
             new = None;
             why_not = Some(s::NO_FIT_ON_STICK.to_string());
         }
+        // The third row: the LV with the partition, where the stick's
+        // bko-holt takes it.
+        let lv_on = self.fit_fill_lv && stays.is_some();
+        let lv_luks = z.grow_lv.as_ref().is_some_and(|l| l.luks);
+        let lv_old = z.grow_lv.as_ref().and_then(|l| l.old_bytes).map(gb).unwrap_or_default();
+        let mut lv = lv_grows(&z).filter(|_| lv_on);
+        let mut lv_why = z.grow_lv.as_ref().filter(|l| lv_on && !l.possible).and_then(|l| l.why.as_deref()).map(why_short);
+        let lv_mount = z.grow_lv.as_ref().and_then(|l| l.mount.clone()).or(z.mount.clone()).map(|m| Clean::line(&m, 64).as_str().to_string());
         loop {
             let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, false);
             text.push_str("\n\n");
-            text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref(), unused.as_deref()));
-            if let (Some(x), Some(_)) = (&stays, &new) {
-                text.push('\n');
-                text.push_str(x);
+            match (&lv, &new) {
+                (Some((lm, name, to)), Some(nw)) => {
+                    let x = s::GrowLvText { part: &m, mount: lm, lv: name, luks: lv_luks };
+                    text.push_str(&s::much_bigger_lv_text(&diff, &x, (&old, nw), (&lv_old, &gb(*to)), unused.as_deref()));
+                }
+                _ => {
+                    text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref(), unused.as_deref()));
+                    // Where the LV can't grow with it, bko-holt's reason
+                    // is why what is mounted keeps its size.
+                    if let (Some(x), Some(_)) = (&stays, &new) {
+                        text.push('\n');
+                        match &lv_why {
+                            Some(w) => text.push_str(&s::stays(lv_mount.as_deref(), w)),
+                            None => text.push_str(x),
+                        }
+                    }
+                }
             }
             let mut rows = vec![o(&s::keep_row(&diff))];
             if let Some(nw) = &new {
                 rows.push(o(&s::grow_row(&m, nw, unused.is_some())));
+                if let Some((lm, name, to)) = &lv {
+                    rows.push(o(&s::grow_lv_row(&m, lm, name, &gb(*to), unused.is_some())));
+                }
             }
             let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
             r.plain_items = rows;
@@ -842,6 +894,22 @@ impl App {
                             break;
                         }
                         self.map_to(&src, c, Some((Fit::Fill, true)));
+                        return Ok(true);
+                    }
+                    // The third row: refused by its second plan, the row
+                    // goes and the text says why.
+                    Answer::Ok(2) if new.is_some() && lv.is_some() => {
+                        let fp = match self.fit_plan(ui, &src, c, Fit::FillLv) {
+                            Ok(x) => x,
+                            Err(Go::Stay) => return Ok(false),
+                            Err(g) => return Err(g),
+                        };
+                        if let Some(why) = Self::fit_refusal(&fp, &src) {
+                            lv = None;
+                            lv_why = Some(why_short(&why));
+                            break;
+                        }
+                        self.map_to(&src, c, Some((Fit::FillLv, true)));
                         return Ok(true);
                     }
                     Answer::Ok(_) => {

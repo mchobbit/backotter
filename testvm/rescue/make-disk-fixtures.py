@@ -50,6 +50,15 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      (fill: past 99 %; its figures hand-set, the data
                      fitting) and a Toshiba 4 GB an older bko-holt called
                      beyond_limit
+  app-lovelace-lv    lovelace whose sda3 holds LVM inside its LUKS, / the
+                     linear LV vg/root (holt-json.md's open question 37):
+                     each bigger disk's grow.mount_stays is the volume
+                     group's, and grow.lv says what --fit sda=fill-lv grows:
+                     the Crucial (taken: plans with fill-lv through
+                     Review, and the partition-only fill's), a Crucial 2 TB
+                     whose fill-lv the second plan refuses, a Crucial 4 TB
+                     whose LV can't grow (grow.lv.possible false); its api
+                     document lists fit_fill_lv
   app-rec-debian13-again  app-rec-debian13 after a stopped copy: status says
                      only Start again (go_on false, the restore started, a
                      container still open), and the plan with the keys the
@@ -962,7 +971,7 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
             # Old disk 1's own --fit: no other disk changes (RT10n).
             if fit is not None and src["name"] == "sda":
                 old = src["largest"]["size_bytes"]
-                if sz["verdict"] == "bigger" and fit == "fill":
+                if sz["verdict"] == "bigger" and fit in ("fill", "fill-lv"):
                     new = sz["grow"]["to_bytes"]
                 elif sz["verdict"] == "bigger":
                     new = old + min(c["size_bytes"] - src["size_bytes"], old * fit // 100)
@@ -976,6 +985,11 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
                              "partition": {"number": 3 if src["name"] == "sda" else 1, "name": src["largest"]["partition"], "what": "ext4 in LUKS2",
                                            "old_sectors": old // 512, "new_sectors": new // 512},
                              "moved": [], "data": [], "notes": []})
+                # --fit sda=fill-lv: the LV grown with it (fit[].lv).
+                lv = (sz.get("grow") or {}).get("lv")
+                if fit == "fill-lv" and lv:
+                    fits[-1]["lv"] = {"name": lv["name"], "mount": lv["mount"], "what": "ext4", "old_bytes": lv["old_bytes"], "new_bytes": lv["to_bytes"]}
+                    fits[-1]["notes"].append("%s grows by %d bytes, and its ext4 with it" % (lv["name"], lv["to_bytes"] - lv["old_bytes"]))
                 if new != old:
                     notes.append({"code": "fit_change", "text": "%s -> %s: %s from %d to %d bytes (--fit sda=%s)" % (src["name"], c["path"], src["largest"]["partition"], old, new, fit),
                                   "disk": src["name"], "target": c["node"]})
@@ -1000,7 +1014,7 @@ def plan(cands, targets, maps=(), keys_given=False, fit=None, reformat=(), extra
     tg = {s: (targets[s][0]["path"] if s in targets else "/dev/" + s) for s in ("sda", "sdb")}
     return {
         "format": "bko-holt-plan", "schema": 1, "version": "0.2.6", "generated": GEN, "dry_run": False,
-        "ok": not problems, "exit": 4 if problems else 0, "plan_sha256": sha(len(maps) * 7 + {None: 0, "fill": 100}.get(fit, fit) + 3 * len(reformat) + int(keys_given)),
+        "ok": not problems, "exit": 4 if problems else 0, "plan_sha256": sha(len(maps) * 7 + {None: 0, "fill": 100, "fill-lv": 101}.get(fit, fit) + 3 * len(reformat) + int(keys_given)),
         "layout": {"path": "/run/bko-rescue/s-1-0/layout.json", "sha256": sha(1)},
         "args": ["load", "/run/bko-rescue/s-1-0/layout.json", "--json"],
         "source": {"hostname": "lovelace", "os": {"id": "debian", "version_id": "13", "name": "Debian GNU/Linux 13 (trixie)"},
@@ -1432,6 +1446,66 @@ def lovelace_edge():
                 "bko-holt's beyond_limit).\n")
 
 
+# lovelace with LVM inside sda3's LUKS, / the linear LV vg/root (open
+# question 37): 4 MiB extents, the LV 448 GB of the 465 GB partition.
+EXT = 4 << 20
+LV_OLD = 106_800 * EXT
+CT2000L = cand("nvme1n1", "/dev/disk/by-id/nvme-CT2000P3PSSD8_2402E1A2B3C4", 2_000_398_934_016, "CT2000P3PSSD8", "2402E1A2B3C4", "nvme")
+CT4000L = cand("nvme2n1", "/dev/disk/by-id/nvme-CT4000P3PSSD8_2402E1A2B3C5", 4_000_787_030_016, "CT4000P3PSSD8", "2402E1A2B3C5", "nvme")
+LV_CANT = "--fit sda=fill-lv: the ext4 on vg/root was 400 GiB in a 417 GiB LV at the backup, so it keeps its size"
+
+
+def lv_grows(cands):
+    """Each bigger disk's verdict for sda as fit gives it with LVM in
+    sda3: fill grows the PV alone (mount_stays the group's), and grow.lv
+    is fill-lv's (the 4 TB's can't)."""
+    for c in cands:
+        for z in c["sizes"]:
+            g = z.get("grow")
+            if z["source"] != "sda" or not g or not g["possible"]:
+                continue
+            gain = (g["to_bytes"] - ROOT_OLD) // EXT
+            g["mount_stays"] = "the volume group vg grows by %d extents, which stay free in it: no logical volume changes" % gain
+            ok = c["node"] != "nvme2n1"
+            g["lv"] = {"possible": ok, "name": "vg/root", "mount": "/", "old_bytes": LV_OLD,
+                       "to_bytes": LV_OLD + gain * EXT if ok else None, "why": None if ok else LV_CANT, "luks": True}
+
+
+def lovelace_lv():
+    scen = "app-lovelace-lv"
+    fresh(scen)
+    stick(scen)
+    cands = json.loads(json.dumps([CT1000, CT2000L, CT4000L, WDRED_HERE, KINGSTON, STICK]))
+    lv_grows(cands)
+    ct, c2 = cands[0], cands[1]
+    n = [10]
+
+    def w(argv, doc):
+        write(scen, "%02d" % n[0], argv, doc)
+        n[0] += 1
+    w(load("plan"), plan(cands, {"sdb": (WDRED_HERE, "serial")}))
+    keys = ("cryptroot", "cryptsrv")
+    one = {"sda": (ct, "map"), "sdb": (WDRED_HERE, "serial")}
+    both = {"sda": (ct, "map"), "sdb": (WDRED_HERE, "map")}
+    for fit in ("fill-lv", "fill"):
+        # The third row's second plan (or the partition-only Grow's),
+        # then the overview's, then Review's.
+        w(load("plan", maps=[("sda", CT)], erase=1, fit=fit), plan(cands, one, maps=[1], fit=fit))
+        w(load("plan", maps=[("sda", CT), ("sdb", WD)], erase=2, fit=fit), plan(cands, both, maps=[1, 2], fit=fit))
+        w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, fit=fit, only=True), plan(cands, both, maps=[1, 2], keys_given=True, fit=fit, only=True))
+        for k in ((), keys):
+            w(load("status", k, [("sda", CT), ("sdb", WD)], fit=fit), STATUS_FRESH)
+    # The Crucial 2 TB: fill-lv's second plan refuses it.
+    refused = {"code": "fit_refused", "reason": "other", "disk": "sda",
+               "text": "--fit sda=fill-lv: vg/root is the origin of a snapshot, and version 1 grows a linear LV; --fit sda=fill grows the partition alone"}
+    w(load("plan", maps=[("sda", "*nvme-CT2000P3PSSD8*")], erase=1, fit="fill-lv"),
+      plan(cands, {"sda": (c2, "map"), "sdb": (WDRED_HERE, "serial")}, maps=[1], fit="fill-lv", extra_problems=[refused]))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: lovelace with LVM inside sda3's LUKS, / the linear\n"
+                "LV vg/root (holt-json.md's open question 37): grow.lv on each bigger disk, --fit sda=fill-lv\n"
+                "through Review, its refusal by a second plan, and an LV that can't grow.\n")
+
+
 def fit_feature():
     """Every app-lovelace* scenario's api document lists fit_per_disk:
     bko-rescue passes --fit SRC=... (RT10n), and the recorded documents are
@@ -1443,6 +1517,11 @@ def fit_feature():
         t = open(p).read()
         if "fit_per_disk" not in t:
             t = t.replace('"features":[', '"features":["fit_per_disk",', 1)
+            with open(p, "w") as f:
+                f.write(t)
+        # --fit SRC=fill-lv (open question 37): app-lovelace-lv's.
+        if scen == "app-lovelace-lv" and "fit_fill_lv" not in t:
+            t = t.replace('"features":[', '"features":["fit_fill_lv",', 1)
             with open(p, "w") as f:
                 f.write(t)
 
@@ -1460,6 +1539,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-unshown", review=unshown)
     lovelace("app-lovelace-stays", tweak=stays)
     lovelace_edge()
+    lovelace_lv()
     lovelace_luks()
     lovelace_luks_older()
     lovelace_unchecked()

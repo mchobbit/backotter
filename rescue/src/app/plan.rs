@@ -144,6 +144,10 @@ pub struct Size {
     /// `grow.unused_bytes`: what fill still leaves unused (an MBR entry's
     /// reach); 0 where it fills the disk.
     pub grow_unused: u64,
+    /// `grow.lv` where fill grows the partition alone and it holds LVM
+    /// (holt-json.md's open question 37): what `--fit SRC=fill-lv` would
+    /// grow with it.  None from an older bko-holt.
+    pub grow_lv: Option<GrowLv>,
     /// `fill`: a shrink past 99 % that only `--fit SRC=fill` takes, the
     /// data fitting (`fit_pct` null).
     pub fill: bool,
@@ -224,6 +228,34 @@ pub struct Fitted {
     pub sector: u64,
     pub old_sectors: Option<u64>,
     pub new_sectors: Option<u64>,
+    /// `fit[].lv`: the LV `--fit SRC=fill-lv` grew with the partition
+    /// (`vg/root`), its mount, and its sizes.
+    pub lv: Option<FittedLv>,
+}
+
+/// `fit[].lv` (holt-json.md's open question 37).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FittedLv {
+    pub name: String,
+    pub mount: Option<String>,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+}
+
+/// `sizes[].grow.lv` (holt-json.md's open question 37): the LV
+/// `--fit SRC=fill-lv` would grow with the partition, or why it can't.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GrowLv {
+    pub possible: bool,
+    /// `vg/root`, and the mount of its filesystem (`/`, or `/home` where
+    /// the group holds no `/`).
+    pub name: Option<String>,
+    pub mount: Option<String>,
+    pub old_bytes: Option<u64>,
+    pub to_bytes: Option<u64>,
+    pub why: Option<String>,
+    /// The PV is inside LUKS on the partition.
+    pub luks: bool,
 }
 
 /// A command of the plan's `open` list (holt-json.md's open question 38):
@@ -329,6 +361,15 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             grow_why: x.get("grow").filter(|g| g.get_bool("possible") == Some(false)).and_then(|g| st(g, "why")),
             grow_stays: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| st(g, "mount_stays")),
             grow_unused: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("unused_bytes")).unwrap_or(0),
+            grow_lv: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get("lv")).filter(|l| l.as_object().is_some()).map(|l| GrowLv {
+                possible: l.get_bool("possible") == Some(true),
+                name: st(l, "name"),
+                mount: st(l, "mount"),
+                old_bytes: l.get_u64("old_bytes"),
+                to_bytes: l.get_u64("to_bytes"),
+                why: st(l, "why"),
+                luks: l.get_bool("luks") == Some(true),
+            }),
             fill: x.get_bool("fill") == Some(true),
         }
     };
@@ -432,6 +473,9 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
                 sector: f.get_u64("sector").unwrap_or(512),
                 old_sectors: part.and_then(|p| p.get_u64("old_sectors")),
                 new_sectors: part.and_then(|p| p.get_u64("new_sectors")),
+                lv: f.get("lv").filter(|l| l.as_object().is_some()).and_then(|l| {
+                    Some(FittedLv { name: st(l, "name")?, mount: st(l, "mount"), old_bytes: l.get_u64("old_bytes")?, new_bytes: l.get_u64("new_bytes")? })
+                }),
             }
         })
         .collect();

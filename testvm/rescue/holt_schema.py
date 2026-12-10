@@ -237,12 +237,15 @@ DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "
         "sector": INT, "transport": S_, "removable": B_}
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
 # fill, grow's mount_stays and unused_bytes: Opt, as recordings from before
-# the RT10n review fixes don't carry them.
+# the RT10n review fixes don't carry them; grow.lv (holt-json.md's open
+# question 37, --fit SRC=fill-lv) likewise.
 SIZE = Obj({"source": STR, "verdict": STR, "fit_pct": I_, "change_pct": Or(NUM, NULL), "partition": S_,
             "mount": S_, "old_bytes": I_, "new_bytes": I_, "used_bytes": I_, "margin_bytes": I_,
             "needed_bytes": I_, "most_bytes": I_, "data_fits": B_, "reason": S_, "fill": Opt(BOOL),
             "grow": Or(NULL, Obj({"possible": BOOL, "to_bytes": I_, "why": S_, "mount_stays": Opt(S_),
-                                  "unused_bytes": Opt(INT)})), "why": S_})
+                                  "unused_bytes": Opt(INT),
+                                  "lv": Opt(Or(NULL, Obj({"possible": BOOL, "name": S_, "mount": S_, "old_bytes": I_,
+                                                          "to_bytes": I_, "why": S_, "luks": BOOL})))})), "why": S_})
 TARGET = Obj(dict(DISK, matched_by=Enum("map", "wwid", "serial"), same_identity=BOOL, blank=BOOL,
                   contents=List(CONTENT), ours=BOOL, recorded=BOOL, erase=BOOL, will_erase=BOOL,
                   writes=List(STR), size=Or(NULL, SIZE)))
@@ -271,9 +274,12 @@ PLAN = header(
     keys=List(KEY),
     tokens=List(Obj({"container": STR, "kind": S_})),
     reformat=List(Obj({"mount": STR, "type": S_, "to": Obj(values=Or(NULL, Obj({"code": STR, "reason": STR, "text": STR})))})),
-    # pct: --fit-largest's or --fit's percentage, or "fill"; flag the one
-    # given (RT10n: Opt, as older recordings have neither).
-    fit=List(Obj({"disk": STR, "target": STR, "pct": Opt(Or(INT, Const("fill"))), "flag": Opt(Re(r"^--fit(-largest \d+| \S+=(\d+|fill))$", "a fit flag"))})),
+    # pct: --fit-largest's or --fit's percentage, "fill" or "fill-lv"; flag
+    # the one given (RT10n: Opt, as older recordings have neither); lv: the
+    # LV fill-lv grew (open question 37), null for any other flag.
+    fit=List(Obj({"disk": STR, "target": STR, "pct": Opt(Or(INT, Const("fill"), Const("fill-lv"))),
+                  "flag": Opt(Re(r"^--fit(-largest \d+| \S+=(\d+|fill|fill-lv))$", "a fit flag")),
+                  "lv": Opt(Or(NULL, Obj({"name": STR, "mount": S_, "what": STR, "old_bytes": INT, "new_bytes": INT})))})),
     problems=List(CODED), notes=List(CODED),
     stages=List(Obj({"name": Enum(*STAGES), "commands": List(PLAN_CMD)})),
     # open question 38: what --only open would run (Opt: older recordings).

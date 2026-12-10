@@ -1776,10 +1776,104 @@ fn a_grow_that_leaves_the_mount_its_size_names_the_partition() {
     assert!(big.contains("The system partition (/) keeps its size: bko-holt says dm-0: the ext4 was 373 GiB in a 433 GiB device, so it keeps that size and the spare room grows."), "{big}");
     let rows = ui.text("This disk is much bigger", 0);
     assert!(rows.contains("( ) Grow sda3 to 965 GB, to fill the disk"), "{rows}");
+    // No grow.lv in its plan (an older bko-holt): no third row.
+    assert!(!rows.contains("Grow sda3 and"), "{rows}");
     assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
     let review = ui.flat("Ready to restore", 0);
     assert!(review.contains("sda3 grows from 465 GB to 965 GB, to fill the disk, as you chose.  / keeps its size: the new room is left inside sda3."), "{review}");
     assert!(!review.contains("/ grows"), "{review}");
+}
+
+/// app-lovelace-lv (holt-json.md's open question 37): sda3 holds LVM
+/// inside its LUKS, / the linear LV vg/root.  FILL_LV: the stick's
+/// bko-holt lists `fit_fill_lv`.
+fn lv_t(fill_lv: bool) -> T {
+    let version = fill_lv.then(|| String::from_utf8(fixture("scenarios/app-lovelace-lv/01-version/stdout")).unwrap());
+    t_with("stick-three", "lovelace", LINUX, false, move |f| {
+        f.disks = "app-lovelace-lv".into();
+        f.version = version;
+    })
+}
+
+/// The Crucial, much bigger, sda3 holding LVM: the third row grows sda3
+/// and / (vg/root) with it (`--fit sda=fill-lv`), and Review says so.
+#[test]
+fn the_crucial_grown_with_its_lv_then_review_says_so() {
+    let mut t = lv_t(true);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        // Old disk 1's list, the Crucial: the third row, its second plan
+        // (--fit sda=fill-lv), then the overview's.
+        &[Pick(0), Pick(0), Pick(2), P, P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(t.app.fit_fill_lv);
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free, or / grows (you choose)"), "{one}");
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("Or the largest partition (sda3) can grow to fill it, and the system partition (/, LVM's vg/root inside LUKS on sda3) with it:"), "{big}");
+    assert!(big.contains("Grown alone, sda3 leaves / its size: the new room stays free in vg."), "{big}");
+    let rows = ui.text("This disk is much bigger", 0);
+    assert!(rows.contains("(*) Keep the old sizes, and leave 500 GB free") && rows.contains("( ) Grow sda3 to 965 GB, to fill the disk"), "{rows}");
+    assert!(rows.contains("( ) Grow sda3 and / (vg/root) to fill the disk: / to 948 GB"), "{rows}");
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::FillLv, true)]);
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("sda3 grows from 465 GB to 965 GB, to fill the disk, and / (vg/root) from 448 GB to 948 GB with it, as you chose."), "{review}");
+    let lines = holt_lines(&t);
+    assert!(lines.iter().filter(|(l, _)| !l.contains("--only status")).skip(1).all(|(l, _)| l.contains("--fit sda=fill-lv")), "{lines:#?}");
+    ui.golden("This disk is much bigger", 0, "much-bigger-lv");
+    ui.golden("Ready to restore", 0, "review-grow-lv");
+}
+
+/// The third row's other branches (app-lovelace-lv): the partition-only
+/// Grow beside it still `--fit sda=fill`; a third row its second plan
+/// refuses (the row goes, bko-holt's reason said as why / keeps its
+/// size); an LV bko-holt says can't grow (`grow.lv.possible` false: no
+/// third row, its why); a
+/// stick's bko-holt without `fit_fill_lv` (the screen as before, word for
+/// word); and a plan with no `grow.lv` (an older bko-holt: the same).
+#[test]
+fn the_lv_rows_branches() {
+    let run = |fill_lv: bool, picks: Vec<Reply>| {
+        let mut t = lv_t(fill_lv);
+        let mut ui = Shots::new(script(&[&to_disks(), &picks]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        (t, ui)
+    };
+    // The partition-only Grow: fill, as before.
+    let (t, _) = run(true, vec![Pick(0), Pick(0), Pick(1), P, P, Reply::Quit]);
+    assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
+    assert!(holt_lines(&t).iter().skip(1).all(|(l, _)| l.contains("--fit sda=fill") && !l.contains("fill-lv")));
+    // The Crucial 2 TB: the third row chosen, its second plan refuses it.
+    let (t, ui) = run(true, vec![Pick(0), Pick(1), Pick(2), P, Reply::Quit]);
+    let again = ui.flat("This disk is much bigger", 1);
+    assert!(again.contains("The system partition (/) keeps its size: bko-holt says vg/root is the origin of a snapshot, and version 1 grows a linear LV"), "{again}");
+    assert!(!again.contains("the volume group vg grows by"), "{again}");
+    let rows = ui.text("This disk is much bigger", 1);
+    assert!(rows.contains("( ) Grow sda3 to") && !rows.contains("Grow sda3 and"), "the row goes: {rows}");
+    assert!(t.app.fit.is_empty() && t.app.map.is_empty(), "{:?}", t.app.fit);
+    assert!(holt_lines(&t).iter().any(|(l, _)| l.contains("--fit sda=fill-lv")), "the second plan ran");
+    // The Crucial 4 TB: the LV can't grow; no third row, and why.
+    let (t, ui) = run(true, vec![Pick(0), Pick(2), Reply::Quit]);
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("Or the largest partition (sda3) can grow to fill it:"), "{big}");
+    assert!(big.contains("The system partition (/) keeps its size: bko-holt says the ext4 on vg/root was 400 GiB in a 417 GiB LV at the backup, so it keeps its size."), "{big}");
+    let rows = ui.text("This disk is much bigger", 0);
+    assert!(rows.contains("( ) Grow sda3 to") && !rows.contains("Grow sda3 and"), "{rows}");
+    assert!(!holt_lines(&t).iter().any(|(l, _)| l.contains("--fit")), "no second plan for a row not offered");
+    // No fit_fill_lv on the stick: the screen as before, word for word.
+    let (t, ui) = run(false, vec![Pick(0), Pick(0), Reply::Quit]);
+    assert!(!t.app.fit_fill_lv);
+    let one = ui.flat("Old disk 1 of 2: where does it go?", 0);
+    assert!(one.contains("500 GB bigger: left free, or sda3 grows (you choose)"), "{one}");
+    let big = ui.flat("This disk is much bigger", 0);
+    assert!(big.contains("Or the largest partition (sda3) can grow to fill it:") && big.contains("Old size:    465 GB") && big.contains("New size:    965 GB"), "{big}");
+    assert!(!big.contains("vg/root") && big.contains("keeps its size: bko-holt says the volume group vg grows by"), "{big}");
+    assert!(!ui.text("This disk is much bigger", 0).contains("Grow sda3 and"));
 }
 
 /// A disk bko-holt can't resize onto (holt-json.md's open question 36):

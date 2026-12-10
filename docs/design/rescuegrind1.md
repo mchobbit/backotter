@@ -4,7 +4,9 @@ Status: approved by the user 2026-12-10 with every recommendation (D1-D5,
 §13), as written. RG1-1 is done: code built and farm proof PASS on
 cinqcent 2026-12-10 (§15.2). RG1-2 (L6) is done: `rg l6` and
 `size-budget.tsv`, all seven farm images PASS, the planted swap caught
-(§15.3, §15.4). D5's CLAUDE.md change (the `rg1/` branch) is the
+(§15.3, §15.4). RG1-3 (L1) is built and run on all seven images: `rg l1`,
+`l1.py`, `profiles.tsv`, `ram-floors.tsv`; Linux's proof PASS, the other
+six's findings in §15.6. D5's CLAUDE.md change (the `rg1/` branch) is the
 user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
@@ -130,6 +132,13 @@ disks and VGA (2.11). boot-test.py is an img harness input; editing it
 leaves img cells soft-stale, not due (img/spec.json:6). RAM floors per
 platform are measured first (Linux has `low_memory_mib`; the others
 *unverified*).
+
+*As built (RG1-3, §15.5):* the options live in
+`testvm/rescuegrind/l1.py`, a wrapper of boot-test.py's `qemu_command`, not
+in boot-test.py (no img or `+img` cell re-keys). The set is 20 pairwise
+rows with the firmware a factor (five buses times four RAM levels need 20),
+not 12 times two; vCPUs 1, 2, 4, 16 (8 allowed); VGA `std` or `none`.
+Unsupported rows: FreeBSD and DragonFly on xHCI.
 
 ### 4.2 L2: restore breadth
 
@@ -458,10 +467,10 @@ All five approved by the user 2026-12-10 as recommended.
 |---|---|---|
 | 1 | Does t2 run ImgTest2 and HoltTest2 `+img` end to end on other `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES` (2.17)? Does a separate host root rebuild bko-holt per code on every host? | **Answered from the code (RG1-1, 2026-12-10); the farm proof (§15.1) confirms the run.** Yes, once the isolated world is seeded. t2 reads the roots from the environment (t2lib/__init__.py:189-195) and passes `T2_HOST_ROOT`, `T2_IMAGES`, `T2_WORK` on to every host step: the pin (img.py:460-466, tool_img.py:141-142, into `HOST_ROOT/img-pin/P`), the facts (facts.py:36-45), holt's runners and image sums (holt.py:817, :1409, :1447, :1584), ht1.sh's `+img` rescuer (`T2_HOST_ROOT/img-pin/PLAT`, ht1.sh:332). Locks, runs, pins, rows and the image-sum cache all live under the two roots; nothing in t2 refuses a non-default MAC_ROOT (only notifications go quiet, notify.py:115). Three things an empty world lacks: (a) the ledger: ImgTest2's refusal (plan.py:2206-2302) wants a PASS at each binary's digest (stic rows for restic-bko and rustic-bko, holt `code:` rows whose `meta.holt.sha256` is the image's bko-holt), so an empty MAC_ROOT refuses every grind image (exit 2); `rg t2 init` appends the real ledger's view to the isolated `mac.jsonl`, one way; (b) `holt-ref/` (holtbuild.py:102-130): without it a cross platform keeps its cross build with a "reference due" note; `rg t2 init` copies it; (c) `HOST_ROOT/cache/imgsum.json` (facts_host.py:582): without it the first run hashes the guests it needs (slow, not wrong); `rg world init` copies the real one. bko-holt per code: not on every host. `_ensure_holt` (holt.py:918) builds a platform its CODE lacks once, on one build host of `--hosts`, and ships it to the others by scp; but under its own `HOST_ROOT/holt-bin/CODE`, so a separate root builds again a CODE the real world has, and builds aren't reproducible (R14): the real rows don't vouch for that build. `+img` cells build nothing (they run the image's own binaries, holt.py step 0). So the grind's holt-bin is copied from the real `/bkoscratch/test2/holt-bin/CODE` when HoltTest2 built that code (`rg world init --holt-src auto`, the default: the seeded rows vouch for the same sha256), else from the isolated world's own HoltTest2 build (`--holt-src world`). Left to the proof: that the whole word ends PASS on such roots |
 | 2 | What does a `holt.img_wide` key in classes.json re-key? | check before the edit; if it re-keys holt cells, keep the list in `rg/` instead |
-| 3 | RAM floors of the six non-Linux images | measure in RG1-3 by bisection, one boot each |
+| 3 | RAM floors of the six non-Linux images | **Answered (RG1-3, 2026-12-10): `testvm/rescuegrind/ram-floors.tsv`**, bisected in 32 MiB steps on default hardware, uefi then bios: linux 448, freebsd 224, netbsd 224, openbsd 192, dragonfly 160, illumos 1024, haiku 256 MiB (§15.6). A floor holds for the default 2 vCPUs: DragonFly at its floor fails with 1 or 16 |
 | 4 | Which sources each image can rescue (rescuer pins, offline kinds) | a dry plan in RG1-4 |
 | 5 | Can ht1.sh's `+img` rescuer take a `blkdebug` target and a QMP socket for L5? | RG1-6 checks; else a zram target capped to fill, as OG2 plans |
-| 6 | Release images by VGA: is QMP screendump plus a text match enough, or OCR? | screendump and a pixel-region hash of the menu, the shell by ssh key afterwards |
+| 6 | Release images by VGA: is QMP screendump plus a text match enough, or OCR? | **Answered (RG1-3): neither a pixel hash nor OCR.** The menu shows the address, disks and key fingerprints, so its hash differs each boot (recorded, not judged). Instead: the menu on the serial port (Linux: an SSH login by key), a screendump with something drawn, the screen still, then `1` and `echo MARK >SERIAL_DEV` typed by QMP `send-key`; the mark must come out of a serial port, which proves a shell on the screen's console. Then an SSH login by key where the image has key access (Linux, FreeBSD). PASS on all seven, bios and uefi (§15.6) |
 | 7 | The grind's wear and fan-out cost across seven hosts | fan out only to hosts that test; measure in RG1-8 |
 
 ## 15. Build steps
@@ -473,7 +482,7 @@ proof, estimate (agent-days).
 |---|---|---|---|
 | RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d. **Code done 2026-12-10 (§15.1); farm proof deferred to the user** |
 | RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d. **Done 2026-12-10: code (§15.3), farm proof PASS (§15.4)** |
-| RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d |
+| RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d. **Done 2026-12-10: code (§15.5), farm proof on Linux PASS and on the six others with findings (§15.6)** |
 | RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d |
 | RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d |
 | RG1-6 | L5: the image-rescuer adverse runner (shared with OG2-7's `og2-loadkill` where built), Open 5 | a planted "any exit is success" bko-holt is caught as `silent-wrong` | 3 d |
@@ -707,3 +716,210 @@ unit-tested); the release image is checked from its tree listing, not
 booted (its VGA boot is RG1-3's). Records: `rg-linux-og/out/l6/` on cage
 (RG1-2, the first try's BSD HARNESS rows; RG1-2b), clementi (RG1-2b, RG1-2c)
 and cinqcent (RG1-2, the stopped try; RG1-2-grind, RG1-2-plant).
+
+### 15.5 RG1-3 as built (2026-12-10, Bigfoot, `og1/20261208`)
+
+Commits 72dad733 (code); found by the proof: caead53e, ee903069, f04d94e3,
+828bcaed, b982bd08, 8e6a3b50, dcbb2427, 103fd133, babf0737; the tables
+7455b3fc (`ram-floors.tsv`) and 3488f427 (`profiles.tsv`'s unsupported
+rows); this text. `stick/boot-test.py`, `stick/boot-modes.sh` and the rest of
+stick/, t2, holt/src, rescue/src and the forks are untouched: no ImgTest2
+or HoltTest2 `+img` cell re-keys.
+
+- `testvm/rescuegrind/l1.py` holds the hardware options instead of
+  boot-test.py. `l1.py boot` loads the tree's boot-test.py as a module from
+  a harness dir of links to the tree's `stick/` (as `rg l6` does), in which
+  `P/checks.sh` is the platform's own with L1's two lines after it, and
+  wraps its `qemu_command()`: the command boot-test.py builds is changed
+  only as the profile says (`-smp`, `-m`, the machine's first field, the
+  USB controller's driver, or the stick's `usb-storage` device swapped for
+  `ide-hd` on an added AHCI, `nvme` or `virtio-blk-pci`, same bootindex;
+  extra disks and `-vga none` appended). A boot-test.py whose command no
+  longer has one USB controller and one stick is refused (a unit test
+  holds the wrapper to today's command). The menu, the checks, the zoo
+  guard and the power-off stay boot-test.py's.
+- Factors (§4.1): firmware bios|uefi; RAM `floor`, `floor+N` or MiB;
+  vCPUs 1|2|4|8|16; machine q35|pc; the stick on xhci, ehci, sata (AHCI),
+  nvme or virtio (virtio-blk); extra disks none, blank (a 2 TiB sparse
+  qcow2 on its own AHCI, serial BKOBLANK; any write to it FAILs) or failing
+  (1 GiB on virtio-blk whose every read and write fails with EIO, by
+  QEMU's `blkdebug`, serial BKOFAIL); VGA std (today's: QEMU's default
+  card, no display) or none (no graphics card). The USB controller stays
+  whatever the stick's bus: the zoo's USB stick is on it. The zoo is
+  attached on every boot (`vm-store ensure ro-boot-zoo@VID`, as
+  boot-modes.sh).
+- Under `vga none` a platform's checks of its screen (`console-screen`,
+  and the root shells on its virtual terminals: FreeBSD's
+  `ttyv1-root-shell`, NetBSD's `ttyE1-root-shell`, DragonFly's and
+  illumos's `root-shells`; Linux's run without a card and count) are
+  noted, not counted.
+- `testvm/rescuegrind/profiles.tsv`: p01-p20, a pairwise set in which every
+  two values of any two factors meet, firmware included (a unit test
+  checks it). Not "about 12 profiles, each under bios and uefi": five buses
+  times four RAM levels need 20 rows for any pairwise set; with the firmware
+  a factor that is 20 boots a platform, not 24, and every value meets both
+  firmwares. Plus `bad-ram` (Linux, bios, 96 MiB, expect fail: the oracle's
+  own check), and `unsupported PLATFORM FACTOR=VALUE CAUSE` rows (skipped
+  as UNSUPPORTED unless `--all-rows`).
+- Oracle per boot: boot-test.py's verdict (the menu, `checks.sh`,
+  `config-checks.sh`, the zoo unchanged); `l1-hw` (the guest's CPU count
+  must be the profile's; its memory recorded); `l1-kernel-log` (no oops,
+  panic, hung task, soft lockup, call trace or fatal trap in the kernel's
+  log; Haiku's syslog); no such line on the serial console either; the
+  blank disk unwritten. A FAIL prints one line with its first cause (the
+  panic line, the zoo's FAIL line, the check that failed, the console's
+  last line on a timeout).
+- `testvm/rescuegrind/ram-floors.tsv` (Open 3): the floor is the lowest MiB,
+  in 32 MiB steps, at which the test image boots and passes its checks on
+  the platform's default hardware (2 vCPUs), bisected under uefi (2048
+  tried first; 64 assumed too small), confirmed by a second boot (raised
+  by a step while that fails), then booted under bios at that floor
+  (bisected up if bios needs more). The profiles' `floor` rows read it.
+- The release boot (Open 6): the release image's default entry, on the
+  platform's default hardware, under uefi and bios. Up: the console's menu
+  on the serial port (every image but Linux's runs it there too), or on
+  Linux, whose default entry has no serial console, an SSH login by key
+  (`stick/add-ssh-key.sh` on the RAM copy; Linux and FreeBSD only have key
+  access). Then QMP screendumps (PPM and PNG, kept): something drawn
+  (`menu-screen`); `1` and Enter typed by QMP `send-key` (the screen's
+  console: Shell) and `echo MARK >SERIAL_DEV` with a fresh mark, which must
+  come out of the serial port (`keyboard-shell`: only the screen's console
+  takes the keyboard, so the mark proves a shell on it); the screen changed
+  (`shell-screen`); on Linux and FreeBSD an SSH login by key (`key-login`)
+  and, on Linux, no `console=ttyS0` on the kernel's command line
+  (`default-entry`); `poweroff` typed; the zoo's verdict. Better than a
+  pixel hash of the menu: the menu shows the guest's address, disks and,
+  with keys, their fingerprints, so a hash differs from boot to boot; the
+  hash of its top quarter is recorded, not judged. OCR is not needed.
+  Nothing is typed until the screen is still (two dumps 3 s apart differ
+  in under 0.2% of pixels, up to 90 s): Haiku's uefi desktop, still
+  drawing, once took the keys into WebPositive, which searched the web
+  for the typed line. Haiku's first serial port is its serial console's
+  alone ("Device/File/Resource busy") and the release kernel's
+  `/dev/dprintf` reaches no port, so Haiku's release boot gets a second
+  port (COM2, `/dev/ports/pc_serial1`, `serial2.log`) for the mark.
+- `rg [--host H] l1 P [--real | --set DIR] [--parts
+  floor,profiles,release,modes] [--profiles all|NAME,...] [--all-rows]
+  [--floor-mib N] [--width W] [--mem M] [--timeout S] [--run RUN]
+  [--dry-run]`: the test image copied to the RAM dir, `l1.py run` under
+  `cmp-run.sh --reserve D M` (D: the images, overlays, the modes' 2-stick
+  copies; M: the biggest profile's guest and 0.5 GiB, or WIDTH guests of
+  4.5 GiB), boots WIDTH at once within M; `modes` runs the tree's
+  boot-modes.sh with Linux's 18 modes. WEAR_TAG `rg1:RUN:l1.P`. Records in
+  `rg-L/out/l1/RUN/P/` (results.json, l1.log, a dir a boot: serial.log,
+  boot.out, result.json, the screendumps), a line in `rg-L/out/l1.jsonl`;
+  the real `images/P` compared around it (exit 7). Exit 0 PASS (XFAIL and
+  UNSUPPORTED pass; XPASS, FAIL and HARNESS don't), 1 not.
+- `l1.py rejudge RECORDS --tree T [--profiles-tsv F]` (by hand): a run's
+  boots judged again by today's judge, a FAIL that `profiles.tsv` now
+  calls unsupported UNSUPPORTED; `results.orig.json` kept. The proof's
+  early records (judged before the screen-check and unsupported fixes)
+  were rejudged so.
+- Tests: `testvm/rescuegrind/tests/test_l1.py`, 28 tests (the table and its
+  pairwise check; each option against boot-test.py's real command; the
+  guest lines under `sh` with stand-in tools, an echoed line among them;
+  the judging; the bisection; the screen helpers; whole `rg l1` runs with a
+  stand-in cmp-run.sh, boot-test.py and vm-store, `bad-ram` an XFAIL). With
+  the others: `python3 -B -m unittest testvm/rescuegrind/tests/test_rg.py
+  testvm/rescuegrind/tests/test_rg_l6.py
+  testvm/rescuegrind/tests/test_l1.py`, 85 OK.
+
+### 15.6 RG1-3 farm proof (2026-12-10, beside OtterGrind1)
+
+Linux's proof PASS: all 20 profiles PASS (p04, p06, p09, p15 and p17,
+16 GiB, on chopin; the rest on czerny), `bad-ram` an XFAIL with the line
+`boot FAILED: [    0.980266] Kernel panic - not syncing: VFS: Unable to
+mount` (96 MiB, bios); the release image PASS under uefi and bios; the
+18 boot-modes.sh modes PASS (chopin). The six others' profiles, floors and
+release boots ran too, on cage (freebsd, illumos), clementi (netbsd, haiku
+again), copland (openbsd), czerny (dragonfly, linux), chopin (the 16 GiB
+rows, haiku, illumos's floor and linux's release and modes) and cinqcent
+(the smoke run), each under `cmp-run.sh --reserve`, WEAR_TAG
+`rg1:RG1-3*:l1.P`, from per-commit trees `~/backotter-work/rg1-SHA-wt`.
+The records judged before 828bcaed, b982bd08 and 3488f427 were rejudged
+(`l1.py rejudge`). Counts are over p01-p20.
+
+| Platform | Profiles | RAM floor (MiB) | Release VGA (uefi, bios) |
+|---|---|---|---|
+| linux | 20 PASS; `bad-ram` XFAIL | 448 | PASS, PASS (key login, no `console=ttyS0`) |
+| freebsd | 16 PASS, 4 UNSUPPORTED (xHCI: p01-p04) | 224 | PASS, PASS (key login) |
+| netbsd | 20 PASS | 224 | PASS, PASS |
+| openbsd | 10 PASS (every `vga std` row), 10 FAIL (every `vga none` row) | 192 | PASS, PASS |
+| dragonfly | 11 PASS, 4 UNSUPPORTED (xHCI: p01-p04), 5 FAIL (p09, p13, p14, p18, p19) | 160 | PASS, PASS |
+| illumos | 10 PASS (every `vga std` row), 10 FAIL (every `vga none` row) | 1024 | PASS, PASS |
+| haiku | 13 PASS, 7 FAIL (p07, p08, p15, p17-p20) | 256 | PASS, PASS (after 103fd133, babf0737) |
+
+Floors (`ram-floors.tsv`; one step below: what happens):
+- linux 448: at 416 `Kernel panic - not syncing: No working init found`
+  (the initramfs did not fit: a misleading line), at 288 GRUB's prompt.
+- freebsd 224: at 192 OVMF drops to its UEFI shell.
+- netbsd 224: at 192 the loader says it couldn't allocate kernel space.
+- openbsd 192: at 160 the console's process is Killed (out of memory).
+- dragonfly 160: at 128 a panic within 3 s.
+- illumos 1024: below it nothing on serial after `Booting...`.
+- haiku 256: at 224 the shell comes up but the checks stall.
+
+Product findings (reported, not fixed; user items):
+1. **OpenBSD without a graphics card has no console at all.** Every
+   `vga none` row times out: under bios nothing on serial; under uefi the
+   loader's `entry point at 0x1001000` and then nothing, no getty on
+   tty00 within 300 s. By design the loader and kernel stay on the screen
+   (stick/openbsd/build.sh:471-472); a headless machine gets no rescue
+   console. With a card every row PASSes (xHCI too: p04).
+2. **illumos without a graphics card floods its serial console.**
+   `svc:/system/vtdaemon:default exited with status 1` several times a
+   second (vtdaemon is enabled with hotkeys, stick/illumos/build.sh:426);
+   the menu and a shell come up between the lines, but the checks never
+   finish. Every `vga none` row FAILs; every `vga std` row PASSes.
+3. **Haiku cannot boot from a virtio-blk disk.** p18-p20 (and p17,
+   16 GiB): the loader starts the kernel, which panics
+   `PANIC: did not find any boot partitions!` into kdebug.
+4. **Haiku's remote access fails under uefi with no graphics card, often.**
+   p07 and p08 (EHCI, the failing disk; twice each): `Privilege separation
+   user sshd does not exist`; p15 (NVMe, the blank disk, 16 vCPUs):
+   `Connection refused`. p02 and p03 (uefi, `vga none`, xHCI) PASS, as
+   every bios `vga none` row does; the factor is not isolated.
+5. **DragonFly under bios with 1 vCPU: no SSH.** p09, p14, p18 (bios,
+   1 vCPU; SATA, NVMe, virtio; 16 GiB, 160, 416 MiB): `remote-access`
+   gets `Connection refused` from sshd (p18's second try timed out
+   instead). p07 (uefi, 1 vCPU) PASSes.
+6. **DragonFly's floor holds only at 2 vCPUs.** p19 (160 MiB, 16 vCPUs):
+   `binaries` Killed (out of memory). Its floor is the default hardware's.
+7. **DragonFly p13 hangs** (bios, q35, NVMe stick, failing disk, 4 vCPUs,
+   `vga none`; twice) after `dm_target_zero: Successfully initialized`.
+   Cause not isolated.
+8. Linux below its floor panics with `No working init found`, which
+   reads like a broken image, not too little RAM.
+
+Known QEMU and OS limits, now `unsupported` rows in `profiles.tsv`:
+FreeBSD 15.1's umass on QEMU's xHCI (bad CSW signature; the root never
+mounts) and DragonFly 6.4's xHCI (no USB device; `mountroot>`), both on
+`pc` and q35. DragonFly on q35 itself boots (p08, p10-p12).
+
+Harness bugs found by the proof and fixed in it: NetBSD and DragonFly echo
+typed lines, so the oops scan matched L1's own command (caead53e); the
+floor booted 2048 MiB twice (ee903069); the shell's lines are below the
+menu's top quarter (f04d94e3); the screen's checks under `vga none`
+(828bcaed, b982bd08); a panic then a timeout gave the timeout as the cause
+(dcbb2427); typing before Haiku's uefi desktop was still (103fd133);
+Haiku's first serial port is the console's alone and the release kernel's
+dprintf reaches none (dcbb2427, babf0737).
+
+Real images: `rg real-state --hash all` on each host before and after,
+unchanged on all six hosts. Records: `rg-linux-og/out/l1/RG1-3-*/P/` on the
+hosts named above, a line each in `rg-linux-og/out/l1.jsonl`. The first
+smoke run on cinqcent queued too long and was stopped (TERM to its
+cmp-run), as were three queued 16 GiB runs there (moved to chopin).
+
+User items:
+- **Upstreaming the options into `stick/boot-test.py`** (`--ram-mib`,
+  `--cpus`, `--machine`, `--bus`, `--extra`, `--vga`, the release boot's
+  screen steps): boot-test.py is a harness input of every ImgTest2 image
+  cell (img/spec.json kinds.image.harness; a harness change leaves them
+  soft-stale, not due, img/spec.json's note) and of every HoltTest2 `+img`
+  cell (holt/spec.json variants.img.harness: re-keyed, due); classes.json
+  watch.img lists it too. Do it in an image round, before an OtterGrind1
+  freeze, not during one.
+- Findings 1-7: fix in the image, or mark the factor `unsupported` in
+  `profiles.tsv` (a user call: they are the rescue images' own gaps, not
+  QEMU's).

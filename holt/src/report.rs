@@ -1076,13 +1076,20 @@ fn luks_uuid_from_dm(tail: &str) -> Option<String> {
 fn md_json(sys: &Sys, d: &Dev) -> Value {
     let base = format!("/sys/block/{}/md", d.b.name);
     let r = |f: &str| sys.read_trim(&format!("{base}/{f}"));
-    let members: Vec<Value> = sys
+    // A member source open assembled the array from a snapshot of (E1):
+    // the member itself.
+    let mut members: Vec<(String, String)> = sys
         .list(&base)
         .into_iter()
         .filter_map(|e| e.strip_prefix("dev-").map(str::to_string))
-        .map(|m| {
+        .map(|m| (blockdev::md_snapshot_origin(sys, &m).unwrap_or_else(|| m.clone()), m))
+        .collect();
+    members.sort_by(|a, b| crate::sys::natural_cmp(&a.0, &b.0));
+    let members: Vec<Value> = members
+        .iter()
+        .map(|(name, m)| {
             Obj::new()
-                .set("device", m.as_str())
+                .set("device", name.as_str())
                 .set("slot", sys.read_trim(&format!("{base}/dev-{m}/slot")))
                 .set("state", sys.read_trim(&format!("{base}/dev-{m}/state")))
                 .build()
@@ -4348,6 +4355,83 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// An md array `source open` assembled from throwaway snapshots of its
+    /// members (E1): the dump shows it on the members, as the installed
+    /// system has it, and neither the snapshots nor the loop devices under
+    /// their copy-on-write space; any other loop device stays.
+    #[test]
+    fn md_member_snapshots_are_left_out_e1() {
+        let t = crate::testutil::Tree::new("md-snaps");
+        t.disk("sda", "8:0", &[0u8; 8192], 512)
+            .partition("sda", "sda1", "8:1", 1, 2, 8, &[0u8; 8192])
+            .file("/sys/block/sda/sda1/holders/dm-3", "")
+            .disk("sdb", "8:16", &[0u8; 8192], 512)
+            .partition("sdb", "sdb1", "8:17", 1, 2, 8, &[0u8; 8192])
+            .file("/sys/block/sdb/sdb1/holders/dm-2", "")
+            .disk("md0", "9:0", &[0u8; 8192], 512)
+            .file("/sys/block/md0/slaves/dm-2", "")
+            .file("/sys/block/md0/slaves/dm-3", "")
+            .file("/sys/block/md0/md/level", "raid1\n")
+            .disk("loop10", "7:10", &[0u8; 8192], 512)
+            .file("/sys/block/loop10/loop/backing_file", "/srv/x.img\n");
+        for (dm, devno, m, lo, lono, slot) in [
+            ("dm-2", "253:2", "sdb1", "loop8", "7:8", "1"),
+            ("dm-3", "253:3", "sda1", "loop9", "7:9", "0"),
+        ] {
+            t.disk(dm, devno, &[0u8; 8192], 512)
+                .file(&format!("/sys/block/{dm}/dm/name"), format!("bko-src-md-{m}\n"))
+                .file(&format!("/sys/block/{dm}/dm/uuid"), format!("BKO-SRC-MD-{m}\n"))
+                .file(&format!("/sys/block/{dm}/slaves/{m}"), "")
+                .file(&format!("/sys/block/{dm}/slaves/{lo}"), "")
+                .file(&format!("/sys/block/{dm}/holders/md0"), "")
+                .disk(lo, lono, &[0u8; 8192], 512)
+                .file(&format!("/sys/block/{lo}/holders/{dm}"), "")
+                .file(
+                    &format!("/sys/block/{lo}/loop/backing_file"),
+                    format!("/run/bko-holt/source/bko-src-md-{m}.cow (deleted)\n"),
+                )
+                .file(&format!("/sys/block/md0/md/dev-{dm}/slot"), format!("{slot}\n"))
+                .file(&format!("/sys/block/md0/md/dev-{dm}/state"), "in_sync\n");
+        }
+        t.file("/proc/self/mountinfo", "");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let v = build(&s, None, "2026-12-10T00:00:00Z");
+        let names = |path: &[&str]| -> Vec<String> {
+            v.arr_at(path)
+                .iter()
+                .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert!(names(&["storage", "dm_devices"]).is_empty());
+        assert_eq!(names(&["storage", "loop_devices"]), ["loop10"]);
+        let md = &v.arr_at(&["storage", "md_arrays"])[0];
+        let strs = |x: Option<&Value>| -> Vec<String> {
+            x.and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(strs(md.get("slaves")), ["sda1", "sdb1"]);
+        let members: Vec<(String, String)> = md
+            .arr_at(&["md", "members"])
+            .iter()
+            .map(|m| {
+                (
+                    m.str_at(&["device"]).unwrap().to_string(),
+                    m.str_at(&["slot"]).unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [("sda1".to_string(), "0".to_string()), ("sdb1".to_string(), "1".to_string())]
+        );
+        for (disk, part) in [(0, "sda1"), (1, "sdb1")] {
+            let p = &v.arr_at(&["storage", "disks"])[disk].arr_at(&["partitions"])[0];
+            assert_eq!(p.str_at(&["name"]), Some(part));
+            assert_eq!(strs(p.get("holders")), ["md0"]);
+        }
     }
 
     /// A btrfs RAID1 root over sda2 and sdb2 (mountinfo names sda2 only);

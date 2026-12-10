@@ -1464,7 +1464,15 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
 - Order (S1's): every disk `blockdev --setro` (checked with `--getro`)
   before any tool reads it; then md (`--assemble --readonly
   --config=none` by UUID from the internal members only, `--run`
-  always, so a degraded array starts read-only, never `--force`), LUKS
+  always, so a degraded array starts read-only, never `--force`; every
+  array is assembled from throwaway device-mapper snapshots of its
+  members, `bko-src-md-KNAME` with uuid `BKO-SRC-MD-KNAME`, their
+  copy-on-write a sparse file in the work directory (RAM) let go once
+  device-mapper has its loop device, because md rewrites a write-intent
+  bitmap's superblock on a read-only start and stop, which `--setro`
+  doesn't stop (stick-stacks E1); the document names the members, and
+  the dump of the opened source leaves the snapshots and their loop
+  devices out, showing each member holding its array), LUKS
   (`open --readonly`, as `luks-UUID`; LUKS2 with integrity refused), LVM
   (`--devicesfile ""`, a filter accepting only the PVs found,
   `read_only_volume_list`, `--poll n`, no lvmpolld, backup or archive;
@@ -1552,7 +1560,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
   throughout), `state_unwritable`,
   `guard_failed`, `md_unreadable`, `md_unhandled` (IMSM and DDF
-  containers), `needs_force`, `not_read_only`, `md_busy`,
+  containers), `md_snapshot_failed` (no snapshot of a member to assemble
+  from: no dm-snapshot, losetup or room in RAM), `needs_force`,
+  `not_read_only`, `md_busy`,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
   PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity),
   `luks_unreadable`, `no_key`, `name_unsafe`, `lvm_failed`,

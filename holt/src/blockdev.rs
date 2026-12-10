@@ -253,9 +253,93 @@ fn read_dev(sys: &Sys, sysfs: &str, name: &str, kind: Kind, parent: Option<&str>
     }
 }
 
+/// The device-mapper name and uuid prefixes of `bko-holt source open`'s
+/// throwaway snapshots of md members (docs/design/stick-stacks.md, E1):
+/// each array is assembled from them, so nothing md writes reaches the
+/// disks; a snapshot's name and uuid end in its member's kernel name.
+pub(crate) const MD_SNAPSHOT_NAME: &str = "bko-src-md-";
+pub(crate) const MD_SNAPSHOT_UUID: &str = "BKO-SRC-MD-";
+
+/// The md member under KNAME when KNAME is one of source open's snapshots
+/// of one (its uuid names it, and it is one of its slaves; the other holds
+/// the copy-on-write space): what the dump names in its place.
+pub(crate) fn md_snapshot_origin(sys: &Sys, kname: &str) -> Option<String> {
+    let uuid = sys.read_trim(&format!("/sys/block/{kname}/dm/uuid"))?;
+    let origin = uuid.strip_prefix(MD_SNAPSHOT_UUID)?;
+    sys.list(&format!("/sys/block/{kname}/slaves"))
+        .iter()
+        .any(|s| s == origin)
+        .then(|| origin.to_string())
+}
+
+/// Source open's snapshots of md members (E1) taken out of OUT, the stack
+/// shown as without them: a member holds its array again, the array's
+/// slave is the member, and the loop device under each snapshot's
+/// copy-on-write space, held by nothing else, goes too.  So a dump of the
+/// opened source names what the installed system has.
+fn splice_md_snapshots(out: &mut Vec<BlockDev>) {
+    // (snapshot, member, the snapshot's holders and slaves).
+    let snaps: Vec<(String, String, Vec<String>, Vec<String>)> = out
+        .iter()
+        .filter(|b| b.kind == Kind::Dm)
+        .filter_map(|b| {
+            let origin = b.dm_uuid.as_deref()?.strip_prefix(MD_SNAPSHOT_UUID)?;
+            b.slaves.iter().any(|s| s == origin).then(|| {
+                (
+                    b.name.clone(),
+                    origin.to_string(),
+                    b.holders.clone(),
+                    b.slaves.clone(),
+                )
+            })
+        })
+        .collect();
+    if snaps.is_empty() {
+        return;
+    }
+    let is_snap = |n: &str| snaps.iter().any(|s| s.0 == n);
+    let cows: Vec<String> = snaps
+        .iter()
+        .flat_map(|(_, origin, _, slaves)| slaves.iter().filter(move |s| *s != origin).cloned())
+        .collect();
+    let cow = |b: &BlockDev| {
+        cows.contains(&b.name) && b.kind == Kind::Loop && b.holders.iter().all(|h| is_snap(h))
+    };
+    out.retain(|b| !is_snap(&b.name) && !cow(b));
+    for b in out.iter_mut() {
+        let mut holders = Vec::new();
+        for h in std::mem::take(&mut b.holders) {
+            match snaps.iter().find(|s| s.0 == h) {
+                Some((_, origin, above, _)) if *origin == b.name => {
+                    holders.extend(above.iter().cloned());
+                }
+                Some(_) => {}
+                None => holders.push(h),
+            }
+        }
+        holders.sort_by(|a, b| crate::sys::natural_cmp(a, b));
+        holders.dedup();
+        b.holders = holders;
+        let mut slaves: Vec<String> = b
+            .slaves
+            .iter()
+            .map(|s| {
+                snaps
+                    .iter()
+                    .find(|x| x.0 == *s)
+                    .map_or_else(|| s.clone(), |x| x.1.clone())
+            })
+            .collect();
+        slaves.sort_by(|a, b| crate::sys::natural_cmp(a, b));
+        slaves.dedup();
+        b.slaves = slaves;
+    }
+}
+
 /// Every block device the kernel has, whole devices then their partitions,
 /// in natural name order.  Empty devices (unused loop devices, empty CD
-/// drives) are left out.
+/// drives) are left out, and so are source open's snapshots of md members
+/// (`splice_md_snapshots`).
 pub(crate) fn scan(sys: &Sys) -> Vec<BlockDev> {
     let mut out = Vec::new();
     for name in sys.list("/sys/block") {
@@ -280,6 +364,7 @@ pub(crate) fn scan(sys: &Sys) -> Vec<BlockDev> {
             ));
         }
     }
+    splice_md_snapshots(&mut out);
     out
 }
 

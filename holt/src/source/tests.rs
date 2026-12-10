@@ -70,6 +70,8 @@ struct Fake {
     /// Pools whose `zpool export` answers "pool is busy" this many more
     /// times (the moment after their last dataset's unmount).
     busy_exports: RefCell<BTreeMap<String, u32>>,
+    /// Loop devices `losetup --find` gave out (/dev/loop9 the first).
+    loops: RefCell<u32>,
 }
 
 fn key(argv: &[&str]) -> String {
@@ -234,6 +236,13 @@ impl Fake {
                 Out::text("")
             }
             "blockdev" if w("--getro") => Out::text("1\n"),
+            "blockdev" if w("--getsz") => Out::text("2048\n"),
+            "losetup" if w("--find") => {
+                let mut n = self.loops.borrow_mut();
+                *n += 1;
+                Out::text(&format!("/dev/loop{}\n", 8 + *n))
+            }
+            "losetup" | "truncate" => Out::text(""),
             "blockdev" | "udevadm" | "nsenter" => Out::text(""),
             "btrfs" if w("scan") => Out::text(""),
             "dmsetup" if w("mknodes") => Out::text(""),
@@ -1157,7 +1166,7 @@ fn a_degraded_array_is_assembled_read_only_with_run_never_force() {
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert!(f.called(&format!(
-        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/vda1"
+        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/mapper/bko-src-md-vda1"
     )));
     assert!(!f.called("--force"));
     let d = &v.get_arr("degraded").unwrap()[0];
@@ -1177,7 +1186,9 @@ fn a_stale_member_is_left_out() {
     let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
     ok_or_show(c, &v, &f);
     let a = f.calls.borrow()[f.index("mdadm --assemble")].clone();
-    assert!(a.contains("--run") && a.ends_with("/dev/vda1"), "{a}");
+    assert!(a.contains("--run") && a.ends_with("/dev/mapper/bko-src-md-vda1"), "{a}");
+    // The stale member gets no snapshot: only what is assembled does.
+    assert!(!f.called("bko-src-md-vdb1"));
     let d = &v.get_arr("degraded").unwrap()[0];
     assert!(
         d.get_arr("stale").unwrap()[0]
@@ -1210,6 +1221,77 @@ fn an_array_that_needs_force_stops_the_run() {
     assert!(f.called("mdadm --stop /dev/md127"));
     assert!(f.index("mdadm --stop /dev/md127") < f.index("blockdev --setrw /dev/vda"));
     assert!(f.holders.borrow().values().all(Vec::is_empty));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn an_array_is_assembled_over_throwaway_snapshots_of_its_members_e1() {
+    // md rewrites its write-intent bitmap even on a read-only start and
+    // stop (F2): the array is assembled from device-mapper snapshots of its
+    // members, their copy-on-write in RAM, so nothing reaches the disks;
+    // the document names the members themselves.
+    let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 40)], 2, Out::text(""));
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    for (m, k, lo) in [("/dev/vda1", "vda1", "/dev/loop9"), ("/dev/vdb1", "vdb1", "/dev/loop10")] {
+        let cow = format!("{WORK}/bko-src-md-{k}.cow");
+        assert!(f.called(&format!("blockdev --getsz {m}")));
+        assert!(f.called(&format!("truncate -s 1048576 {cow}")));
+        assert!(f.called(&format!("losetup --find --show {cow}")));
+        let create = format!(
+            "dmsetup create bko-src-md-{k} --uuid BKO-SRC-MD-{k} --table 0 2048 snapshot {m} {lo} N 8"
+        );
+        assert!(f.called(&create));
+        assert!(f.index(&create) < f.index("mdadm --assemble"));
+        // The loop device and its file let go once device-mapper has them.
+        assert!(f.index(&format!("losetup -d {lo}")) > f.index(&create));
+        assert!(!f.files.borrow().contains_key(&cow));
+    }
+    assert!(f.called(&format!(
+        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/mapper/bko-src-md-vda1 /dev/mapper/bko-src-md-vdb1"
+    )));
+    let md = v
+        .get_arr("opened")
+        .unwrap()
+        .iter()
+        .find(|o| o.get_str("kind") == Some("md"))
+        .unwrap();
+    let members: Vec<&str> = md
+        .get_arr("members")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(members, ["/dev/vda1", "/dev/vdb1"]);
+    // Close: the array, then the snapshots (last made first), then the
+    // guards.
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    let stop = f.index("mdadm --stop /dev/md/root");
+    let b = f.index("dmsetup remove bko-src-md-vdb1");
+    let a = f.index("dmsetup remove bko-src-md-vda1");
+    assert!(stop < b && b < a && a < f.index("blockdev --setrw /dev/vda"));
+    assert!(!f.nodes.borrow().iter().any(|n| n.contains("bko-src-md-")));
+    all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+}
+
+#[test]
+fn no_snapshot_for_a_member_stops_the_run_before_any_assembly_e1() {
+    let f = md_fake(&[("/dev/vda1", 40)], 2, Out::text("")).words(
+        &["dmsetup", "create", "bko-src-md-vda1"],
+        Out::fail(
+            1,
+            "device-mapper: reload ioctl on bko-src-md-vda1 (253:3) failed: No such device or address",
+        ),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "md_snapshot_failed");
+    assert!(text.contains("/dev/vda1") && text.contains("reload ioctl"), "{text}");
+    assert!(!f.called("mdadm --assemble"));
+    assert!(f.called("losetup -d /dev/loop9"));
+    assert!(!f.files.borrow().keys().any(|k| k.ends_with(".cow")));
     all_closed(&f, &["/dev/vda"]);
 }
 
@@ -1716,7 +1798,7 @@ fn the_kernels_count_of_missing_members_tells_degraded() {
     let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
     ok_or_show(c, &v, &f);
     assert!(f.called(&format!(
-        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/vda1 /dev/vdb1"
+        "mdadm --assemble --readonly --config=none --run /dev/md/root --uuid={MD_U} /dev/mapper/bko-src-md-vda1 /dev/mapper/bko-src-md-vdb1"
     )));
     let d = &v.get_arr("degraded").unwrap()[0];
     assert_eq!(d.get_u64("missing"), Some(1));

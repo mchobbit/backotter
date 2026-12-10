@@ -641,6 +641,76 @@ impl<'a> Opener<'a> {
         format!("/dev/md/bko-{}", uuid.get(..8).unwrap_or(uuid))
     }
 
+    /// A throwaway snapshot of md member M (E1): device-mapper's `snapshot`
+    /// target, which only reads its origin, its copy-on-write space a
+    /// sparse file in the work directory (RAM), let go once device-mapper
+    /// has its loop device (as `crate::xfslog::snapshot`).  Named and
+    /// tagged for M's kernel name (`crate::blockdev::MD_SNAPSHOT_NAME`,
+    /// `MD_SNAPSHOT_UUID`), by which the dump puts M back in its place.
+    /// Its `/dev/mapper` path.
+    fn md_snapshot(&mut self, m: &str) -> R<String> {
+        let fail = |why: String| {
+            refuse_dev(
+                "md_snapshot_failed",
+                m,
+                format!(
+                    "no throwaway snapshot of md member {m}, which its array is assembled from so that nothing is written to it (E1): {why}"
+                ),
+            )
+        };
+        let real = self.h.realpath(m).unwrap_or_else(|| m.to_string());
+        let kname = real.rsplit('/').next().unwrap_or("").to_string();
+        if !crate::sys::safe_name(&kname, b"-_") {
+            return fail(format!("{real:?} has no kernel name to name it by"));
+        }
+        let name = format!("{}{kname}", crate::blockdev::MD_SNAPSHOT_NAME);
+        let uuid = format!("{}{kname}", crate::blockdev::MD_SNAPSHOT_UUID);
+        let o = self.cmd(&["blockdev", "--getsz", m]);
+        let Some(sectors) = o
+            .stdout
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| o.ok() && n > 0)
+        else {
+            return fail(format!("blockdev --getsz {m}: {}", o.why()));
+        };
+        let cow = format!("{}/{name}.cow", self.o.work);
+        // One a crashed open left.
+        self.h.remove(&cow);
+        if let Err(e) = self.h.write_private(&cow, "", true) {
+            return fail(format!("{cow}: {e}"));
+        }
+        let bytes = (sectors * 512).to_string();
+        let o = self.cmd(&["truncate", "-s", &bytes, &cow]);
+        if !o.ok() {
+            self.h.remove(&cow);
+            return fail(format!("truncate -s {bytes} {cow}: {}", o.why()));
+        }
+        let o = self.cmd(&["losetup", "--find", "--show", &cow]);
+        let lo = o.stdout.trim().to_string();
+        if !o.ok() || !lo.starts_with("/dev/") {
+            self.h.remove(&cow);
+            return fail(format!("losetup --find --show {cow}: {}", o.why()));
+        }
+        let table = format!("0 {sectors} snapshot {m} {lo} N 8");
+        let made = self.act(
+            Step::Dm { name: name.clone() },
+            &["dmsetup", "create", &name, "--uuid", &uuid, "--table", &table],
+        )?;
+        // device-mapper has it open (or nothing does): the kernel detaches
+        // it once that lets go, and the file's pages go with it.
+        let _ = self.cmd(&["losetup", "-d", &lo]);
+        self.h.remove(&cow);
+        if let Err(o) = made {
+            return fail(format!(
+                "dmsetup create {name} --table '{table}': {}",
+                o.why()
+            ));
+        }
+        Ok(format!("/dev/mapper/{name}"))
+    }
+
     #[allow(clippy::too_many_lines)]
     fn md_layer(&mut self) -> R<()> {
         // UUID -> (members with their event counts, the export of the first).
@@ -717,12 +787,24 @@ impl<'a> Opener<'a> {
                 "--config=none",
                 "--run",
             ];
+            // E1: md rewrites its write-intent bitmap's superblock even on
+            // a read-only start and stop (F2): every array is assembled from
+            // throwaway snapshots of its members, so whatever the kernel
+            // writes goes to RAM, never to the disks.
+            let mut snaps: Vec<String> = Vec::new();
+            for m in &good {
+                snaps.push(self.md_snapshot(m)?);
+            }
+            let _ = self.cmd(&["dmsetup", "mknodes"]);
             argv.push(&dev);
             argv.push(&uuid_arg);
-            argv.extend(good.iter().map(String::as_str));
+            argv.extend(snaps.iter().map(String::as_str));
+            // The state's members are what the array holds (its close finds
+            // a link-less array by their holders); the document's, the
+            // members themselves.
             let step = Step::Md {
                 dev: dev.clone(),
-                members: good.clone(),
+                members: snaps.clone(),
             };
             if let Err(o) = self.act(step, &argv)? {
                 return refuse_dev(

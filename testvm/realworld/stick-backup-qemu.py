@@ -145,9 +145,10 @@ Stacked restores (docs/design/stick-stacks.md, S5/S6), the same way, each on a 6
 stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own firmware
 (OVMF with --uefi in its vm-run-options, else SeaBIOS), restores onto blank disks of the
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
-first typable passphrase file, in the stick's RAM), after a --dry-run that leaves them
-hashing the same; boot C boots the restored disks (OVMF on B's variable store), the
-passphrase typed on the serial console by testvm/console-boot.py, root over SSH with the
+first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
+--dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
+variable store), the passphrase typed on the serial console by testvm/console-boot.py (a
+luks-keyfile guest's initramfs unlocks by itself: nothing typed), root over SSH with the
 guest's id_ed25519; boot D opens them read-only on the stick again:
   Q40 each ROUNDTRIP guest (or --roundtrip-guests): bs1-manifest of the source (boot A,
       bko-holt source open) and of the restored system after its first boot (boot D),
@@ -2630,6 +2631,18 @@ def typed_secret(gdir: str) -> tuple[str, str] | None:
     return None
 
 
+def restore_key_args(gdir: str) -> str:
+    """bko-stick-restore's --passphrase-file for the guest's restore (Q40, Q41): its first
+    typable passphrase file (typed_secret: the one boot C types on the console), else its
+    luks-keyfile (make-bootstrap.sh's LUKS guests, alpine324-luks: printable, no newline,
+    the bytes its kept LUKS2 header opens with; its initramfs unlocks the restored root
+    with its own copy, so nothing is typed).  Without either: none (N4, 2026-12-10)."""
+    t = typed_secret(gdir)
+    if t is None:
+        t = next(((k, "") for k, _ in guest_secrets(gdir) if k == "luks-keyfile"), None)
+    return f" --passphrase-file /run/sbk-keys/{t[0]}" if t else ""
+
+
 def feed_tool(vm: VM, case: str, who: str, args: str, feed: str, timeout: int = 7200) -> tuple[int, str]:
     """FEED (a shell command: its output is bko-stick-backup's stdin; file paths only, never
     a passphrase) | bko-stick-backup ARGS, as root over SSH; its exit status and output."""
@@ -3436,7 +3449,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
         qimg("create", "-q", "-f", "qcow2", blanks[i], str(virtual_size(disks[i])))
     vars_fd = f"{rtag}-vars.fd"
     shutil.copy(f"{OVMF}/{VARS}", vars_fd)
-    ppf = f" --passphrase-file /run/sbk-keys/{typed[0]}" if typed else ""
+    ppf = restore_key_args(gdir)
     out = ""
     # B: the restore.
     vm = VM(a, f"{case}-{who}-restore", [usb("stick", overlay(f"{rtag}-stick.qcow2", f"{tag}-stick.qcow2"))]

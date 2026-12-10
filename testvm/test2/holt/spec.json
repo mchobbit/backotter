@@ -28,7 +28,7 @@
   "kinds": {
     "linux": {
       "driver": "testvm/holttest1d/ht1.sh",
-      "variants_run": ["bigger", "oneshot", "degraded", "img", "reformat-ext4", "reformat-xfs"],
+      "variants_run": ["bigger", "smaller", "oneshot", "degraded", "img", "reformat-ext4", "reformat-xfs"],
       "plat": "linux",
       "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
       "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-tu.sh", "testvm/vm-mount", "testvm/vm-umount", "testvm/ostree_paths.py", "testvm/compare/fsmeta.py"],
@@ -167,6 +167,8 @@
                        "notes": "PCLinuxOS 2026, BIOS: GRUB 2 in the MBR, an ext4 /boot, XFS / whose module mkinitrd's nash image must hold; load makes /boot/grub2/install.sh name the new disk; its XFS has metadir, so ht1.sh boots the UEFI rescuer's system by SeaBIOS on its own kernel (rescuer_kernel), and rescuer.qcow2, in the key by @firmware, isn't booted (docs/design/pclinuxos.md, PC6)"},
     "mageia10": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"],
                  "notes": "Mageia 10, UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd: no EFI/BOOT fallback, so a fresh variable store doesn't boot it): GRUB 2 without shim in the ESP at /boot/EFI; the restored boot must come through its NVRAM entry and hold dracut's remade initrd-K.img (ht1.sh mageia_initrd_check; docs/design/mageia.md F6, F7)"},
+    "tinyhat64": {"kind": "linux", "firmware": "uefi",
+                  "notes": "Tiny Hat 1 (x86_64): an 8 GiB disk (BIOS and UEFI by the same GRUB, THDATA's XFS an overlay upper for the squashfs root), no package manager worth restoring; ht1.sh's tinyhat block records the source (TINYHAT_PROBE), holds the restored boots to it (tinyhat_compare), the MBR code and gap byte for byte (tinyhat_verify) and the boot's writes to p2's superblock and log; UEFI, cell b's SeaBIOS boot is inside the plain cell; +bigger is HoltTest1's cell c (+4 GiB, THDATA grown at first boot) and +smaller its cell d (-2 GiB, FIT_PCT 30); judge.py --tinyhat-booted/--tinyhat-grow (docs/design/tinyhat.md TH6, TH7)"},
     "microos": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/holttest1d/prep/microos-tu.sh", "testvm/holttest1d/grub-menu.py"],
                 "notes": "openSUSE MicroOS, transactional-update: prep/microos-tu.sh (ht1.sh's default HT_SOURCE_PREP) leaves slots 1-7 with a rollback and an update pending; ht1-tu.sh checks the restored first boot, boots older slots from GRUB's snapshot submenu by grub-menu.py and forces a health-checker rollback (docs/design/aeon.md M5)"},
     "solus49": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"],

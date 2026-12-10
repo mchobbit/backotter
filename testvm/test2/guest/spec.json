@@ -2536,6 +2536,31 @@
    "update": false,
    "notes": "docs/design/truenas.md: TrueNAS CE 25.10, BIOS: boot-pool a two-disk mirror plus data pool tank on a third disk (vm-run-options --disk truenas25-mirror-b.qcow2 --disk truenas25-mirror-data.qcow2 --disk-serials BKOTN0,BKOTN1,BKOTN2); a probe boot only, as truenas25's (its notes say why); in the vm-store since 2026-11-27 (docs/design/img-speed.md F5), so copland, cage and czerny hold it beside Chopin and Cinqcent (choubox does not)"
   },
+  "tinyhat64": {
+   "kind": "probe",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-tinyhat.sh",
+    "testvm/tinyhat/**",
+    "testvm/tinyhat-update",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [],
+   "checks": {
+    "pm": "tinyhat",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-tinyhat",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/tinyhat.md (TH4, TH7): Tiny Hat 1.0.9 x86_64, UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --memory 2048); no updates between releases (pacman -Syu is refused by upstream), so vm-update refuses it by name (NOT_UPDATED) except --probe: a probe boot only (check-image.sh before, no in-guest.sh), as truenas25's; a new release is a rebuild (make-tinyhat.sh, testvm/tinyhat-update --check says when to re-pin). K-tinyhat: the one kernel is TINYHAT's boot/vmlinuz with its modules in the squashfs; no apt source (S-none), GRUB's grub.cfg is the image's own and not a package's (L-none), /etc/fstab is comments only (M-none). established true, as truenas25's: a probe never runs new-guest.sh"
+  },
   "ubuntu24": {
    "kind": "ssh",
    "plat": "linux",

@@ -6,6 +6,7 @@
 aerynos+bigger
 debian13-stack+bigger
 mint22+bigger
+tinyhat64+bigger
 # +reformat-TYPE plans GUEST's dump with --reformat /=TYPE
 # (docs/design/reformat.md): golden-only, not HoltTest2 cells.  A tree
 # whose load has no --reformat skips them.  The omarchy ones are

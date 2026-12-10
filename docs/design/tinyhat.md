@@ -865,6 +865,45 @@ batched pass; this build registers nothing. What that pass adds for
   bs1-ubuntu2610-zfsenc, fedora44-raid, pclinuxos) should rerun.
 - Small hosts run tinyhat64 only once it is in vm-store.
 
+## What TH7 did
+
+Registered by a separate session on branch `tinyhat-th7` (2026-12-08), after
+the batched pass did not happen. Only `tinyhat64`; `tinyhat32` is not
+registered (see "Left").
+
+- `classes.json`: tinyhat64 in `holt.families.Obscure` (so 1All), in
+  `holt.uefi`, in `holt.variants.bigger`, and `holt.variants.smaller` (new),
+  with `family_variants.Obscure`: `tinyhat64+bigger` and `+smaller`.
+- **`+smaller` is a new Test2 variant** (it was HoltTest1's only): `words.py`
+  `VARIANTS`, `holt/spec.json` linux `variants_run`. plan.py's and
+  ht1-queue.sh's name patterns already took it. HoltTest2All now runs 97
+  sources and 11 variant cells (7 more of `reformat-*`).
+- `holt/spec.json` entry `tinyhat64` (linux, uefi, no per-guest files).
+- `guest/spec.json` `tinyhat64`: kind `probe` (as truenas25: `update` false,
+  `vm-update --probe` only, since NOT_UPDATED refuses `--try` and an update),
+  rules S-none, L-none, K-tinyhat, B-lin, M-none (fstab is comments only),
+  `established` true (a probe never runs new-guest.sh), `fw` uefi.
+- `estimates.tsv` (holt plain, `+bigger`, `+smaller`: estimates, no timed
+  HoltTest1 run was recorded; guest 150 s), `ram-sizes.tsv` (6 4; `bigger` 8 4;
+  `smaller` 6 4), holttest1d README's 1Obscure row, `holttest1all.batch`.
+- Counts: 97 sources, 103 guests (`plan.check_classes`, README, tests).
+- stic was registered already (TH5; check.sh reserves 3 4).
+
+- **Corpus** `holt/tests/corpus/tinyhat64` (`src.json`, `plan.txt`,
+  `plan.json`, `plan+bigger.txt`; `index.tsv`, `variants.txt`): the dump of
+  HoltTest1 run `th9reg` (chopin, PASS), built twice with the same sha256s,
+  leakscan 0 findings on all six hosts and the Mac, blessed on chopin
+  (125 plans of 109 dumps, only the two new ones differ, no invariant
+  broken). `holt/tests/common/invariants.rs`: the `/ mounted` invariant
+  accepts Tiny Hat's three mounts (THDATA, TINYHAT, the ESP) as it does
+  Ubuntu Core's four. No `+smaller` golden (golden_plans.rs has none).
+
+**Left:** tinyhat32's registration (offline-only, needs the squashfs-tools deb
+in the rescuer, no 1All cell in the user's definition yet; not plainly in
+scope); the estimates are guesses until a timed run; the six guests whose
+golden plans TH6 re-blessed owe a HoltTest2 rerun (OtterGrind1's cycle);
+no HoltTest2 or GuestTest2 run of tinyhat64 yet.
+
 ## What TH8 did
 
 - `holt/README.md`: Tiny Hat 1 in the supported list (TH2).

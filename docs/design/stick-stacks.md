@@ -911,7 +911,9 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
    - D10 (decision 2): `stacks-d10-compare.py OLD_RUN NEW_RUN` on two
      `ht1.sh debian13-stack` runs, bko-holt c5b5bc06 against 9ea3cd99 (the
      steps are in the script's docstring); every difference must be in an
-     ESP.
+     ESP, written by load's boot stage (judge.py's BOOT_STAGE, as fsjudge
+     excuses it) or one the two sources already have (2026-12-10: the first
+     run's 351 differences outside the ESPs were all of those).
    - D11 (decision 3), per vfat guest G (ubuntu26-luks, debian13-stack,
      ubuntu26-raid, leap16; not fedora44, a BIOS install with no vfat,
      whose running side stops at "mounts no vfat"): Q35 for G alone with

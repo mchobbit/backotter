@@ -14,8 +14,15 @@ one with the bko-holt of D10, everything else the same.  Checked:
      one lists fstab's /boot/efi first; the old order is printed beside it;
   3. the restored disks (dst-meta.json[.zst], fsmeta.py's record made before the restored
      disk first booted): every difference between the old restore and the new one, atimes
-     aside, must lie in an ESP (a path under one of boot.esps' mount points): grub-install
-     ran on esps[0], which D10 changes;
+     aside, must be one of
+       - in an ESP (a path under one of boot.esps' mount points): what D10 may move, should
+         load's grub-install follow esps[0] (on debian13-stack both loads take /boot/efi,
+         so only the loaders' times differ there);
+       - what load's boot stage writes in every restore (judge.py's BOOT_STAGE, the rules
+         each run's fsjudge excused it by, and check 1 holds both to their fsjudge): /boot/grub,
+         the initrds, load's own var/log/bko-holt, at each restore's own time;
+       - a difference the two sources (src-meta.json[.zst]) already have, of the same kind
+         at the same path: the two source boots' churn (random-seed, wtmp, the journal);
   4. the dumps of the restored systems after their boot (dumps/dst.json): judge.py OLD NEW;
      a DIFF line about the ESPs or the firmware's boot entries is expected (D10 moves
      where GRUB goes), any other is not.
@@ -79,6 +86,40 @@ def record_of(run: str, name: str) -> str | None:
     return None
 
 
+def load_judge():
+    spec = importlib.util.spec_from_file_location("judge", JUDGE)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def sort_differences(diff: dict, src_diff: dict | None, mounts: list[str], stage: list) -> dict:
+    """The old restore's differences from the new one (fsmeta.differences, atimes left out)
+    by cause: "esp" (under one of the ESPs' mount points), "boot stage" (a rule of stage,
+    judge.py's BOOT_STAGE, for that kind and path), "sources" (src_diff, the two sources'
+    differences, has the same kind at the same path; None: no source records) and
+    "unexpected", each {kind: [path, ...]}."""
+    out: dict[str, dict[str, list[str]]] = {"esp": {}, "boot stage": {}, "sources": {}, "unexpected": {}}
+    roots = [m.strip("/") for m in mounts]
+    src = {k: set(v) for k, v in (src_diff or {}).items()}
+    for kind, paths in diff.items():
+        if kind.startswith("atime"):
+            continue
+        for p in paths:
+            # (fsmeta's paths are relative to the restored root: "boot/efi/EFI/...".)
+            q = p.lstrip("/")
+            if any(q == m or q.startswith(m + "/") for m in roots):
+                where = "esp"
+            elif any(kind in kinds and re.search(r, q) for r, kinds, _ in stage):
+                where = "boot stage"
+            elif p in src.get(kind, ()):
+                where = "sources"
+            else:
+                where = "unexpected"
+            out[where].setdefault(kind, []).append(p)
+    return out
+
+
 def esps(dump: dict) -> list[dict]:
     return ((dump.get("boot") or {}).get("esps")) or []
 
@@ -140,23 +181,21 @@ def main() -> int:
     if ro and rn:
         fm = load_fsmeta()
         diff = fm.differences(fm.load_record(ro), fm.load_record(rn))
-        expected, unexpected = {}, {}
-        for kind, paths in diff.items():
-            if kind.startswith("atime"):
-                continue
-            for p in paths:
-                # (fsmeta's paths are relative to the restored root: "boot/efi/EFI/...".)
-                q = p.lstrip("/")
-                inside = any(q == m.strip("/") or q.startswith(m.strip("/") + "/") for m in mounts)
-                (expected if inside else unexpected).setdefault(kind, []).append(p)
-        out["fsmeta"] = {"expected": {k: {"count": len(v), "examples": v[:5]} for k, v in expected.items()},
-                         "unexpected": {k: {"count": len(v), "examples": v[:5]} for k, v in unexpected.items()}}
-        check("restored trees", not unexpected,
-              f"old vs new restore: {sum(map(len, expected.values()))} difference(s) in the ESPs ({', '.join(mounts)}), "
-              f"{sum(map(len, unexpected.values()))} elsewhere")
-        for label, d in (("in an ESP", expected), ("ELSEWHERE", unexpected)):
-            for kind, paths in sorted(d.items()):
-                print(f"     {label:9} {kind:18} {len(paths):6}  e.g. {', '.join(repr(p) for p in paths[:3])}")
+        so_, sn_ = record_of(a.old, "src-meta"), record_of(a.new, "src-meta")
+        src_diff = fm.differences(fm.load_record(so_), fm.load_record(sn_)) if so_ and sn_ else None
+        by = sort_differences(diff, src_diff, mounts, load_judge().BOOT_STAGE)
+        n = {k: sum(map(len, v.values())) for k, v in by.items()}
+        out["fsmeta"] = {"expected" if k == "esp" else k.replace(" ", "_"):
+                         {kind: {"count": len(v), "examples": v[:5]} for kind, v in d.items()} for k, d in by.items()}
+        check("restored trees", not by["unexpected"],
+              f"old vs new restore: {n['esp']} difference(s) in the ESPs ({', '.join(mounts)}), "
+              f"{n['boot stage']} the boot stage's, "
+              f"{n['sources'] if src_diff is not None else 'no src-meta: none'} the sources' own, "
+              f"{n['unexpected']} elsewhere")
+        for label, key in (("in an ESP", "esp"), ("boot stage", "boot stage"), ("sources", "sources"),
+                           ("ELSEWHERE", "unexpected")):
+            for kind, paths in sorted(by[key].items()):
+                print(f"     {label:10} {kind:18} {len(paths):6}  e.g. {', '.join(repr(p) for p in paths[:3])}")
     else:
         check("restored trees", False, f"no dst-meta record (old {ro}, new {rn})")
 

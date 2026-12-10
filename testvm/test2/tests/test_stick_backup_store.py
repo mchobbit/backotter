@@ -632,7 +632,7 @@ class Move(Base):
 RUN={t}/run WORK={t}/work LOG={t}/work/run.log LOGDIR={t}/work STEP=x REASON=
 BK={bk} STORE={store_dir} mid={mid} MDIR={store_dir}/machines/{mid} OLD_MDIR={old}
 MIGRATE={'no' if new else 'yes'} OLD_LEFT={'yes' if new else 'no'} STOREPY={STOREPY}
-RUSTIC=({b}/rustic -r x) PW=/dev/null BIN={b} {tagq}
+RUSTIC=({b}/rustic -r x) PW=/dev/null BIN={b} PROFILE={t}/work/archiver-profile.toml {tagq}
 btrfs() {{ {b}/btrfs "$@"; }}
 # The stick's partition 4 is btrfs, where --reflink=always shares the data;
 # this temp folder may not be: there, a plain copy.
@@ -653,6 +653,10 @@ echo "MOVED REPO=$REPO"
         self.assertIn("rustic -r x --log-level-logfile debug --log-file %s/run/log/tag-q46.log tag --add bko-unchecked %s %s"
                       % (self.t, sid(3), sid(4)), calls)
         tag_at = next(i for i, c in enumerate(calls) if " tag " in c)
+        # The moved repository's runs read rustic-bko's empty profile alone
+        # (holt-json.md, open question 5's open point).
+        self.assertIn("rustic-bko -P %s/work/archiver-profile.toml -r %s/repo --password-file /dev/null "
+                      "--no-progress --no-cache snapshots --json" % (self.t, new), calls)
         self.assertFalse(old.exists(), "the old folder is gone")
         self.assertEqual((new / "repo" / "data" / "ab").read_text(), "pack")
         self.assertEqual((new / "layouts" / "20261205-101112.json").read_text(), "{}", "old layouts kept")

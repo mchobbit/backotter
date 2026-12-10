@@ -89,7 +89,7 @@ WORK=$RUN/stick-backup/$STAMP       # RAM: the log until partition 4 is up, the 
 LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-backup
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json
 SRC_SNAP=/mnt/bko-src               # the path the snapshots hold, as bko-realworld-1a's
-PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
+PROFILE= PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
 TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=no SAVED=
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
@@ -564,6 +564,11 @@ trap finish EXIT
 trap 'die "interrupted during: $STEP"' INT TERM HUP
 LOG=$WORK/run.log
 : >"$LOG" || die "can't write $LOG"
+# rustic-bko's empty profile (holt-json.md, open question 5's open point,
+# approved 2026-12-10 by the user): each of its runs reads this one alone,
+# never a profile of the system's (/etc/rustic, root's own) or its hooks.
+PROFILE=$WORK/archiver-profile.toml
+(umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
 rm -f "$RUN"/log/{init,open,backup,snapshots,check,tag,tag-q46,tag-partial}.log
 [[ $DRY == yes ]] && say "dry run: nothing will be written"
 
@@ -896,7 +901,7 @@ if [[ -z $PW && ($NEW_REPO == no || $DRY == no) ]]; then
     printf '%s' "$pw1" >"$PW"
     unset pw1 pw2
 fi
-RUSTIC=("$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
+RUSTIC=("$BIN/rustic-bko" -P "$PROFILE" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
 if [[ $NEW_REPO == no ]]; then
     "${RUSTIC[@]}" $(rlog open) snapshots --json >"$WORK/snapshots-before.json" 2>"$WORK/snapshots-before.err"
     rc=$?
@@ -1193,7 +1198,7 @@ if [[ $OLD_LEFT == yes ]]; then
     say "moved: backups/machines/$mid is now backotter/machines/$mid"
 fi
 REPO=$MDIR/repo
-RUSTIC=("$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
+RUSTIC=("$BIN/rustic-bko" -P "$PROFILE" -r "$REPO" --password-file "$PW" --no-progress --no-cache)
 if [[ $MIGRATE == yes ]]; then
     "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-before.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the move"
 fi

@@ -87,7 +87,7 @@ HERE=$RUN/stick-restore
 WORK=$HERE/$STAMP BK=$HERE/bk PROBE=$HERE/probe PWF=$HERE/pw
 LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-restore
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json FIT_PCT=50
-PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no OWN_MNT=no
+PROFILE= PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no OWN_MNT=no
 OPT_MACHINE= OPT_SNAP=
 KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
@@ -293,7 +293,7 @@ os_of() {
 # "wrong" (the password doesn't open it) or rustic-bko's own words.
 open_repo() {
     local rc
-    "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache $(rlog restore-open) \
+    "$BIN/rustic-bko" -P "$PROFILE" -r "$REPO" --password-file "$PW" --no-progress --no-cache $(rlog restore-open) \
         snapshots --json >"$WORK/snapshots.json" 2>"$WORK/snapshots.err"
     rc=$?
     cat "$WORK/snapshots.err" >>"$LOG"
@@ -658,6 +658,11 @@ trap finish EXIT
 trap 'die "interrupted during: $STEP"' INT TERM HUP
 LOG=$WORK/run.log
 : >"$LOG" || die "can't write $LOG"
+# rustic-bko's empty profile (holt-json.md, open question 5's open point,
+# approved 2026-12-10 by the user): each of its runs reads this one alone,
+# never a profile of the system's (/etc/rustic, root's own) or its hooks.
+PROFILE=$WORK/archiver-profile.toml
+(umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
 cp "$0" "$WORK/bko-stick-restore.script" 2>/dev/null
 [[ $DRY == no ]] || say "dry run: nothing will be written"
 
@@ -899,7 +904,7 @@ SNAPARG=$SNAP_ID
 # /mnt/bko-src/.bko-holt/system.json: that is the installed system's own
 # file, if it has one, not this snapshot's layout.
 rm -f "$WORK/system.json" "$WORK/layout.json"
-if [[ $SNAP_PATH == / ]] && "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
+if [[ $SNAP_PATH == / ]] && "$BIN/rustic-bko" -P "$PROFILE" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
     dump "$SNAP_ID:/.bko-holt/system.json" >"$WORK/system.json" 2>"$WORK/system.err"; then
     "$STOREPY" layout-of "$WORK/system.json" "$WORK/layout.json" 2>>"$LOG" ||
         die "snapshot $SNAP_ID's /.bko-holt/system.json carries no layout this can read"
@@ -935,7 +940,7 @@ done
 # The opener's document (bko-stick-backup puts it in the snapshot): the
 # arrays' and pools' full member lists, for a degraded source.
 if [[ $SNAP_PATH == / ]]; then
-    if "$BIN/rustic-bko" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
+    if "$BIN/rustic-bko" -P "$PROFILE" -r "$REPO" --password-file "$PW" --no-progress --no-cache \
         dump "$SNAP_ID:/.bko-holt/source-open.json" >"$WORK/source-open.json" 2>"$WORK/source-open.err"; then
         SRCDOC=$WORK/source-open.json
         say "made through bko-holt source open (stacked disks): its document, from the snapshot's /.bko-holt/source-open.json"

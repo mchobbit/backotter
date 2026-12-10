@@ -350,7 +350,7 @@ impl Options {
 pub const USAGE: &str =
     "Usage: bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
                      [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
-                     [--fit SRC=PCT|SRC=fill]...
+                     [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
@@ -394,6 +394,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
   --fit SRC=fill    source disk SRC's largest partition takes the whole
                     target disk: grows to fill a bigger one, or shrinks to
                     a smaller one as far as its data lets it
+  --fit SRC=fill-lv as fill on a bigger disk, where the largest partition
+                    holds LVM (on it, or inside LUKS on it): the new room
+                    goes to one logical volume, the root's (else the
+                    largest), and its filesystem grows with it
   --target DIR      where mount builds the tree (default /mnt/bko-target)
   --new-uuids       new identifiers everywhere instead of the original ones
   --reformat MOUNT=TYPE
@@ -596,10 +600,12 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--fit" => {
                 let v = value(&mut it, a)?;
-                let bad = || format!("--fit {v}: give SRC=PCT, PCT a whole percentage 1 to {FIT_PCT_MAX}, or SRC=fill");
+                let bad = || format!("--fit {v}: give SRC=PCT, PCT a whole percentage 1 to {FIT_PCT_MAX}, or SRC=fill, or SRC=fill-lv");
                 let (src, how) = pair(a, &v).map_err(|_| bad())?;
                 let by = if how == "fill" {
                     fit::By::Fill
+                } else if how == "fill-lv" {
+                    fit::By::FillLv
                 } else {
                     let n: u64 = how
                         .strip_suffix('%')
@@ -1335,15 +1341,19 @@ mod tests {
     /// SRC once; beside --fit-largest, a disk's own wins.
     #[test]
     fn fit_per_disk_arguments() {
-        let o = opts(&["l", "--fit", "vda=1", "--fit", "vdb=99%", "--fit", "vdc=fill"]);
+        let o = opts(&["l", "--fit", "vda=1", "--fit", "vdb=99%", "--fit", "vdc=fill", "--fit", "vde=fill-lv"]);
         assert_eq!(
             o.fits,
             vec![
                 ("vda".to_string(), fit::By::Pct(1)),
                 ("vdb".to_string(), fit::By::Pct(99)),
-                ("vdc".to_string(), fit::By::Fill)
+                ("vdc".to_string(), fit::By::Fill),
+                ("vde".to_string(), fit::By::FillLv)
             ]
         );
+        assert_eq!(o.fit_by("vde"), Some(fit::By::FillLv));
+        assert_eq!(fit::By::FillLv.flag("vde"), "--fit vde=fill-lv");
+        assert_eq!(fit::By::FillLv.to_json(), crate::json::Value::from("fill-lv"));
         assert_eq!((o.fit_by("vdc"), o.fit_by("vdd")), (Some(fit::By::Fill), None));
         assert_eq!(o.fit_flags(), "--fit");
         let o = opts(&["l", "--fit-largest", "8", "--fit", "vda=fill"]);
@@ -1352,11 +1362,13 @@ mod tests {
         assert_eq!(o.fit_flags(), "--fit-largest and --fit");
         assert_eq!(opts(&["l", "--fit-largest", "8"]).fit_flags(), "--fit-largest");
         let err = |a: &[&str]| parse_args(&args(a)).unwrap_err();
-        for v in ["vda=0", "vda=100", "vda=fill%", "vda", "vda=", "=5", "vda=lots", "vda=-5", "vda=5%%"] {
-            assert!(err(&["a", "--fit", v]).contains("give SRC=PCT, PCT a whole percentage 1 to 99, or SRC=fill"), "{v:?}");
+        for v in ["vda=0", "vda=100", "vda=fill%", "vda=fill-lv%", "vda=fill-LV", "vda=filllv", "vda", "vda=", "=5", "vda=lots", "vda=-5", "vda=5%%"] {
+            assert!(err(&["a", "--fit", v]).contains("give SRC=PCT, PCT a whole percentage 1 to 99, or SRC=fill, or SRC=fill-lv"), "{v:?}");
         }
         assert!(err(&["a", "--fit"]).contains("needs a value"));
         assert!(err(&["a", "--fit", "vda=5", "--fit", "vda=fill"]).contains("vda is given --fit twice"));
+        assert!(err(&["a", "--fit", "vda=fill-lv", "--fit", "vda=fill-lv"]).contains("vda is given --fit twice"));
+        assert!(err(&["a", "--fit", "vda=fill", "--fit", "vda=fill-lv"]).contains("vda is given --fit twice"));
     }
 
     #[test]

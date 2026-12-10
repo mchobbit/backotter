@@ -2226,10 +2226,55 @@ fn fitted_already(
         // What this run plans is already there, by the same check status
         // makes of the partition stage: the stages go on from it.
         let ext = have.extents();
+        let recorded = recorded_fit(src, d, t, sys);
+        let lv_name = || {
+            fit::fill_lv_at(&src.v, name).map_or_else(|| "the logical volume".to_string(), |l| l.full())
+        };
         if plan.parts.iter().all(|q| {
             ext.iter()
                 .any(|&(n, s, len)| n == q.number && s == q.start_lba && len == q.sectors)
         }) {
+            // fill and fill-lv write the same table: this session's record
+            // tells them apart (holt-json.md, "Fill that grows one LV
+            // too"), else, after a reboot, the LV's size there.
+            let run = opts.fit_by(name);
+            let part = fit::largest(&src.v, name).map(|l| l.0).unwrap_or_default();
+            let problem = |flag: &str, text: String| {
+                Problem::new(ProblemCode::FittedOtherPct, text)
+                    .with("disk", name)
+                    .with("target", tgt)
+                    .with("partition", &part)
+                    .with("bytes", 0i64)
+                    .with("flag", flag)
+            };
+            if let (Some(rec), Some(by)) = (&recorded, run) {
+                let rec_lv = rec.ends_with("=fill-lv");
+                if rec_lv != by.grows_lv() {
+                    let what = if rec_lv {
+                        format!("which also grew {}", lv_name())
+                    } else {
+                        format!("which left {} its size", lv_name())
+                    };
+                    out.push(problem(rec, format!(
+                        "{name} -> {}: the table there is this layout's, fitted to the disk by {rec}, {what}; run the stages with the fit that wrote it ({rec}), or --erase {} to start again",
+                        t.path(),
+                        t.path()
+                    )));
+                }
+            } else if recorded.is_none() {
+                for c in lv_sizes(planned, system, opts, m, sys, &|_| None) {
+                    if c.disk != *name || c.there.is_none_or(|b| b == c.plan_bytes) {
+                        continue;
+                    }
+                    out.push(problem(&c.made_by, format!(
+                        "{name} -> {}: the table there is this layout's, and {}; run the stages with the fit that wrote it ({}), or --erase {} to start again",
+                        t.path(),
+                        c.differs(),
+                        c.made_by,
+                        t.path()
+                    )));
+                }
+            }
             continue;
         }
         let target = fit::Target {
@@ -2250,14 +2295,16 @@ fn fitted_already(
         // (the `--fit` form, which fits this disk alone).  The text adds
         // that --fit-largest's PCT up to FIT_MAX writes the same on this
         // disk.
-        let recorded = recorded_fit(src, d, t, sys);
-        let or = match flag {
+        let mut or = match flag {
             fit::By::Pct(p) if recorded.is_none() && p <= super::FIT_MAX => {
                 format!(", or {} on this disk", fit::By::Largest(p).flag(name))
             }
             _ => String::new(),
         };
         let flag = recorded.unwrap_or_else(|| flag.flag(name));
+        if flag.ends_with("=fill-lv") {
+            or = format!(", which also grew {}", lv_name());
+        }
         let text = format!(
             "{name} -> {}: the table there is this layout's, fitted to the disk ({part} is {} {} there); run the stages with the fit that wrote it ({flag}{or}), or --erase {} to start again",
             t.path(),
@@ -2275,6 +2322,123 @@ fn fitted_already(
                 .with("bytes", by * d.sector_size as i64)
                 .with("flag", flag),
         );
+    }
+    out
+}
+
+/// The one logical volume `--fit SRC=fill-lv` grows on a target whose
+/// table is the plan's, read after a reboot lost this session's record
+/// (holt-json.md, "Fill that grows one LV too"): its size there by LVM's
+/// metadata on the physical volume, nothing activated, against this plan's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LvSize {
+    pub disk: String,
+    pub target: String,
+    /// `vg/root`.
+    pub lv: String,
+    pub plan_bytes: u64,
+    /// None: unknown (the PV inside LUKS not open yet, or lvs gave
+    /// nothing), never a match and never a mismatch.
+    pub there: Option<u64>,
+    /// The flag that writes the same table and this LV's other size:
+    /// fill-lv where the run gives fill, fill where it gives fill-lv.
+    pub made_by: String,
+    /// Whether the physical volume is inside LUKS on the partition.
+    pub luks: bool,
+}
+
+impl LvSize {
+    /// Whether its size there is this plan's.
+    pub fn matches(&self) -> bool {
+        self.there == Some(self.plan_bytes)
+    }
+
+    /// A mismatch, as status's assemble row and the plan's
+    /// `fitted_other_pct` say it.
+    pub fn differs(&self) -> String {
+        format!(
+            "{} is {} there, this plan makes it {} ({} made it)",
+            self.lv,
+            crate::report::human(self.there.unwrap_or(0)),
+            crate::report::human(self.plan_bytes),
+            self.made_by
+        )
+    }
+
+    /// The row's words where its size can't be read.
+    pub fn unknown(&self) -> String {
+        if self.luks {
+            format!(
+                "{}'s size there can't be read until open unlocks its LUKS (open checks it then)",
+                self.lv
+            )
+        } else {
+            format!("{}'s size there can't be read", self.lv)
+        }
+    }
+}
+
+/// The LV size `lvs` reads from the physical volume NODE's metadata, nothing
+/// activated (LVM sees NODE only, and no devices file).
+pub fn lv_size_on(sys: &Sys, node: &str, lv: &str) -> Option<u64> {
+    let argv = super::commands::lvm_argv(
+        "lvs",
+        node,
+        &["--noheadings", "--nosuffix", "--units", "b", "-o", "lv_size", lv],
+    );
+    sys.run(argv[0], &argv[1..])?.trim().parse().ok()
+}
+
+/// `LvSize` for each target M maps that the run fits with fill or fill-lv,
+/// whose table is PLANNED's and which this session's record doesn't name
+/// (it was lost to a reboot): only that one LV, and only then, so the usual
+/// runs read nothing new.  NODE_OF gives the node of a source device
+/// assemble opens (the dm device of LUKS on the partition), where it's
+/// open; None leaves a PV inside LUKS unknown.
+pub fn lv_sizes(
+    planned: &Layout,
+    system: &System,
+    opts: &Options,
+    m: &Mapping,
+    sys: &Sys,
+    node_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<LvSize> {
+    let mut out = Vec::new();
+    for (src, tgt) in &m.pairs {
+        let Some(by @ (fit::By::Fill | fit::By::FillLv)) = opts.fit_by(src) else {
+            continue;
+        };
+        let (Some(d), Some(t)) = (planned.disk(src), system.disk(tgt)) else {
+            continue;
+        };
+        if !partition_done(d, t) || recorded_fit(planned, d, t, sys).is_some() {
+            continue;
+        }
+        let Some(at) = fit::fill_lv_at(&planned.v, src) else {
+            continue;
+        };
+        let node = if at.luks {
+            node_of(&at.pv_dev).filter(|n| sys.exists(n))
+        } else {
+            d.parts
+                .iter()
+                .find(|p| p.name == at.part)
+                .map(|p| super::commands::part_node(planned, d, tgt, p.number))
+        };
+        let other = if by == fit::By::Fill {
+            fit::By::FillLv
+        } else {
+            fit::By::Fill
+        };
+        out.push(LvSize {
+            disk: src.clone(),
+            target: tgt.clone(),
+            lv: at.full(),
+            plan_bytes: at.bytes,
+            there: node.and_then(|n| lv_size_on(sys, &n, &at.full())),
+            made_by: other.flag(src),
+            luks: at.luks,
+        });
     }
     out
 }

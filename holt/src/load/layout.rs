@@ -895,6 +895,83 @@ pub mod sample {
         )
     }
 
+    /// `bios_mbr` with vda3 an LVM physical volume (holt-json.md's open
+    /// question 37): volume group vg0, / the ext4 on its linear LV root
+    /// (3252 extents of 4 MiB, filling it), then swap (128), no extent
+    /// free.  With LUKS, the PV is inside LUKS2 on vda3 (cryptroot).
+    pub fn fittable_lvm(luks: bool) -> String {
+        let t = bios_mbr();
+        let a = t.find(r#""content": {"type": "btrfs""#).unwrap();
+        let b = t[a..].find(r#""block_group_tree"]}"#).unwrap() + a + r#""block_group_tree"]}"#.len();
+        let (pv_dev, vda3) = if luks {
+            ("dm-2", r#""content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2", "segments": {"0": {"offset": "16777216", "size": "dynamic"}}}"#)
+        } else {
+            ("vda3", r#""content": {"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001"}"#)
+        };
+        let mut t = format!("{}{vda3}{}", &t[..a], &t[b..]);
+        let a = t.find(r#""btrfs": [{"uuid""#).unwrap();
+        let b = t[a..].find(r#""qgroups": null}]"#).unwrap() + a + r#""qgroups": null}]"#.len();
+        t = format!("{}\"btrfs\": []{}", &t[..a], &t[b..]);
+        let root = 3252u64 * 4 * 1024 * 1024;
+        let ext4 = format!(
+            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "label": null, "block_size": 4096, "blocks": {}, "size_bytes": {root}, "blocks_per_group": 32768, "inode_size": 256, "free_blocks": 2000000, "features": ["has_journal", "extent", "64bit"]}}"#,
+            root / 4096
+        );
+        let pv_size: u64 = if luks { 14_178_844_672 - 16_777_216 } else { 14_178_844_672 };
+        let crypt = if luks {
+            format!(
+                r#"{{"name": "dm-2", "kind": "dm", "size_bytes": {pv_size}, "slaves": ["vda3"], "holders": ["dm-0", "dm-1"],
+                   "content": {{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001"}},
+                   "dm": {{"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}}}, "#
+            )
+        } else {
+            String::new()
+        };
+        let dm = format!(
+            r#""dm_devices": [{crypt}
+              {{"name": "dm-0", "kind": "dm", "size_bytes": {root}, "slaves": ["{pv_dev}"], "holders": [], "content": {ext4},
+               "dm": {{"dm_name": "vg0-root", "mapper_path": "/dev/mapper/vg0-root", "target": "linear", "vg": "vg0", "lv": "root"}}}},
+              {{"name": "dm-1", "kind": "dm", "size_bytes": 536870912, "slaves": ["{pv_dev}"], "holders": [],
+               "content": {{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000009", "label": null, "page_size": 4096}},
+               "dm": {{"dm_name": "vg0-swap", "mapper_path": "/dev/mapper/vg0-swap", "target": "linear", "vg": "vg0", "lv": "swap"}}}}]"#
+        );
+        let lv = |name: &str, n: u64, at: u64, id: u64| {
+            format!(
+                r#"{{"name": "{name}", "id": "bkoLVM-0000-0000-0000-0000-0000-00000{id}", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                    "segments": [{{"start_extent": 0, "extent_count": {n}, "type": "striped", "stripe_count": 1, "stripes": ["pv0", {at}]}}]}}"#,
+                n * 4 * 1024 * 1024
+            )
+        };
+        let vg = format!(
+            r#""lvm": {{"volume_groups": [{{"name": "vg0", "id": "bkoLVM-0000-0000-0000-0000-0000-000002", "seqno": 4, "format": "lvm2",
+                 "status": ["RESIZEABLE", "READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304, "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                 "physical_volumes": [{{"name": "pv0", "id": "bkoLVM-0000-0000-0000-0000-0000-000001", "device_hint": "/dev/{pv_dev}",
+                   "dev_size_bytes": {pv_size}, "pe_start_bytes": 1048576, "pe_count": {}, "status": ["ALLOCATABLE"], "device": "{pv_dev}"}}],
+                 "logical_volumes": [{}, {}]}}]}}"#,
+            (pv_size - 1_048_576) / 4_194_304,
+            lv("root", 3252, 0, 3),
+            lv("swap", 128, 3252, 4)
+        );
+        let mut t = t
+            .replace(r#""dm_devices": []"#, &dm)
+            .replace(r#""lvm": {"volume_groups": []}"#, &vg)
+            .replace(
+                r#""mounts": []"#,
+                &format!(r#""mounts": [{{"target": "/", "source": "/dev/mapper/vg0-root", "device": "dm-0", "fstype": "ext4", "size_bytes": {root}, "used_bytes": 2147483648}}]"#),
+            )
+            .replace(
+                r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}"#,
+                r#"{"spec": "/dev/mapper/vg0-root", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "dm-0"}"#,
+            );
+        if luks {
+            t = t.replace(
+                r#""crypttab": null"#,
+                r#""crypttab": [{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "/etc/keys/root.key", "options": ["luks"], "resolves_to": "vda3"}]"#,
+            );
+        }
+        t
+    }
+
     /// `bios_mbr` with / in a LUKS2 container (cryptroot, its key file in
     /// crypttab): assemble opens it, and so does the open stage.
     pub fn luks_keyfile() -> String {

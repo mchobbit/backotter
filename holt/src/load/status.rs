@@ -371,15 +371,37 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
             .map(|p| format!("pool {p}")),
     );
     let total = assembled.len() + built.pools.len();
-    out.push((
-        Stage::Assemble,
-        tally(total - missing.len(), total),
-        if missing.is_empty() {
-            String::new()
-        } else {
-            format!("missing: {}", missing.join(", "))
-        },
-    ));
+    let mut st = tally(total - missing.len(), total);
+    let mut why = if missing.is_empty() {
+        String::new()
+    } else {
+        format!("missing: {}", missing.join(", "))
+    };
+    // fill and fill-lv write the same table: after a reboot lost this
+    // session's record, the one LV fill-lv grows tells them apart by its
+    // size there (holt-json.md, "Fill that grows one LV too").  Unknown is
+    // never a match: assemble isn't done then either.
+    let made = |src: &str| {
+        built
+            .made
+            .iter()
+            .find(|(s, _)| s == src)
+            .map(|(_, n)| crate::other::node_path(sys, n))
+    };
+    for c in target::lv_sizes(layout, &system, opts, &mapping, sys, &made) {
+        if c.matches() {
+            continue;
+        }
+        let said = match c.there {
+            Some(_) => format!("differs: {}", c.differs()),
+            None => c.unknown(),
+        };
+        why = if why.is_empty() { said } else { format!("{why}; {said}") };
+        if st == State::Done {
+            st = State::Partly;
+        }
+    }
+    out.push((Stage::Assemble, st, why));
 
     // format: each filesystem's UUID on its device, and the ZFS datasets.
     let datasets: Vec<String> = sys
@@ -1301,6 +1323,121 @@ mod tests {
         let (code, out, _) = run(&l, &fit_opts(&["--erase", "/dev/vdb"]), &s);
         assert_eq!(code, EXIT_OK, "{out}");
         assert!(out.contains("partition  not done"), "{out}");
+        assert!(!out.contains("fitted to the disk"), "{out}");
+    }
+
+    /// fill and fill-lv write the same table (holt-json.md, "Fill that
+    /// grows one LV too"): this session's record tells them apart, and
+    /// after a reboot lost it, the one LV's size there by LVM's metadata on
+    /// the inactive PV.  A size that can't be read is neither a match nor
+    /// a mismatch; a PV inside LUKS waits for open's gate.
+    #[test]
+    fn fill_and_fill_lv_are_told_apart() {
+        let l = Layout::from_json(crate::json::parse(&sample::fittable_lvm(false)).unwrap()).unwrap();
+        let grown = mbr_with(27_693_056 + 2_097_152);
+        let lvs = "lvs --devicesfile  --devices /dev/vdb3 --noheadings --nosuffix --units b -o lv_size vg0/root";
+        let (old, new) = (3252 * 4_194_304u64, 3508 * 4_194_304u64);
+        let at = |there: Option<u64>| {
+            let t = bigger_target(grown.clone());
+            let r = match there {
+                Some(b) => FakeRunner::default().with(lvs, &format!("  {b}\n")),
+                None => FakeRunner::default(),
+            };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            (t, s)
+        };
+        let assemble = |out: &str| out.lines().find(|x| x.starts_with("assemble ")).unwrap_or("").to_string();
+        // The LV as fill left it: fill goes on, fill-lv is told fill made it.
+        let (_t, s) = at(Some(old));
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill"]), &s);
+        assert!(out.contains("partition  done"), "{out}");
+        assert!(!out.contains("differs") && !out.contains("fitted to the disk"), "{out}");
+        let (code, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        // (Text mode stops at the problem; the row is there for --json.)
+        let row = |a: &[&str], s: &Sys| {
+            rows(&l, &fit_opts(a), s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Assemble)
+                .unwrap()
+        };
+        let r = row(&["--fit", "vda=fill-lv"], &s);
+        assert_ne!(r.1, State::Done);
+        assert!(
+            r.2.contains("differs: vg0/root is 12.7 GiB there, this plan makes it 13.7 GiB (--fit vda=fill made it)"),
+            "{r:?}"
+        );
+        assert!(
+            out.contains("the table there is this layout's, and vg0/root is 12.7 GiB there, this plan makes it 13.7 GiB (--fit vda=fill made it); run the stages with the fit that wrote it (--fit vda=fill), or --erase /dev/vdb"),
+            "{out}"
+        );
+        let pr = target::prepare(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        let p = pr.mapping.problems.iter().find(|p| p.code == ProblemCode::FittedOtherPct).expect("fitted_other_pct");
+        assert_eq!((p.str_field("flag"), p.str_field("partition")), (Some("--fit vda=fill"), Some("vda3")));
+        // fill-lv made it: fill is told.
+        let (_t, s) = at(Some(new));
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert!(!out.contains("differs") && !out.contains("fitted to the disk"), "{out}");
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill"]), &s);
+        assert!(out.contains("(--fit vda=fill-lv made it)"), "{out}");
+        assert!(row(&["--fit", "vda=fill"], &s).2.contains("(--fit vda=fill-lv made it)"));
+        // Unknown: the row says so, assemble isn't done, and nothing is
+        // refused for it.
+        let (_t, s) = at(None);
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert!(assemble(&out).contains("vg0/root's size there can't be read"), "{out}");
+        assert!(!assemble(&out).contains("assemble   done"), "{out}");
+        assert!(!out.contains("fitted to the disk"), "{out}");
+        // Another flag: nothing read.
+        let (_t, s) = at(None);
+        let (_, out, _) = run(&l, &fit_opts(&["--fit-largest", "10"]), &s);
+        assert!(!out.contains("can't be read") && !out.contains("differs"), "{out}");
+        // This session's record names the flag: no LV read, the record
+        // guard decides.
+        let record = |t: &Tree, flag: &str| {
+            t.file(
+                &target::table_record("vdb"),
+                format!(
+                    "layout {} {}\nsource vda\ntarget vdb size=1 serial= wwid=\nfit {flag}\n",
+                    l.hostname(),
+                    l.str_at(&["generated"]).unwrap_or("-")
+                ),
+            );
+        };
+        let (t, s) = at(None);
+        record(&t, "--fit vda=fill-lv");
+        let (code, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill"]), &s);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}");
+        assert!(
+            out.contains("fitted to the disk by --fit vda=fill-lv, which also grew vg0/root; run the stages with the fit that wrote it (--fit vda=fill-lv), or --erase /dev/vdb"),
+            "{out}"
+        );
+        assert!(!out.contains("can't be read"), "{out}");
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert!(!out.contains("fitted to the disk"), "{out}");
+        record(&t, "--fit vda=fill");
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert!(
+            out.contains("fitted to the disk by --fit vda=fill, which left vg0/root its size; run the stages with the fit that wrote it (--fit vda=fill)"),
+            "{out}"
+        );
+        // A run with no flag names the recorded one, and what it grew.
+        record(&t, "--fit vda=fill-lv");
+        let (_, out, _) = run(&l, &fit_opts(&[]), &s);
+        assert!(out.contains("(--fit vda=fill-lv, which also grew vg0/root)"), "{out}");
+    }
+
+    /// The PV inside LUKS on the partition: closed after a reboot, its LV
+    /// can't be read before open unlocks it, so status says so and leaves
+    /// the check to open's gate.
+    #[test]
+    fn fill_lv_inside_closed_luks_waits_for_open() {
+        let l = Layout::from_json(crate::json::parse(&sample::fittable_lvm(true)).unwrap()).unwrap();
+        let t = bigger_target(mbr_with(27_693_056 + 2_097_152));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let (_, out, _) = run(&l, &fit_opts(&["--fit", "vda=fill-lv"]), &s);
+        assert!(out.contains("vg0/root's size there can't be read until open unlocks its LUKS (open checks it then)"), "{out}");
         assert!(!out.contains("fitted to the disk"), "{out}");
     }
 

@@ -499,6 +499,9 @@ show the data still fits with room to spare (`src/load/fit.rs`,
 disk, by at most PCT percent (1 to 99), and `--fit SRC=fill` without a cap:
 the largest partition fills a bigger disk, or shrinks as far as the data
 lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
+`--fit SRC=fill-lv` is fill on a bigger disk whose largest partition holds
+LVM (on it, or inside LUKS on it): the new extents all go to one logical
+volume, the root's (else the largest), and its filesystem grows with it.
 
 ## Reporting a bug
 

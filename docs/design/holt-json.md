@@ -1923,9 +1923,9 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 ### Fill that grows one LV too (open question 37's later step)
 
 Phase A text, written 2026-12-09 (B5): the approved answer made concrete.
-Not built; nothing below is in bko-holt or bko-rescue until the user
-approves this text.  Open points, each with a recommendation, are at the
-end (37a to 37g).
+Approved 2026-12-10 by the user, with every open point as recommended
+(37a to 37g, at the end).  Phase B built 2026-12-10: see "What fill-lv
+built" after the open points; the farm proof is the user's, below.
 
 - **The flag.**  `--fit SRC=fill` keeps its meaning: the largest partition
   grows, an LVM physical volume's new extents stay free (or go to its
@@ -2063,7 +2063,8 @@ end (37a to 37g).
   LV's and its filesystem's sizes differ; then the same guest with
   `HT_FIT=fill` to show `fill` unchanged.  The farm runs are the user's.
 
-Open points (the user's, each with a recommendation):
+Open points (answered: approved 2026-12-10 by the user, each as
+recommended):
 
 - **37a** The spelling.  *Recommended:* `fill-lv`.  Or `fill+lv`, or a
   separate `--fit-lv SRC`.
@@ -2084,6 +2085,91 @@ Open points (the user's, each with a recommendation):
   caught.
 - **37g** Estimate.  About 1.5 d (fit and the guards 0.75 d, bko-rescue
   0.5 d, docs and ht1.sh 0.25 d), plus the user's farm runs.
+
+### What fill-lv built
+
+Built 2026-12-10 (phase B, as the text above, 37a to 37g as
+recommended).  `--fit SRC=fill` keeps its meaning and its plans: no
+golden plan changed.
+
+- **fit.rs:** `By::FillLv` (`grows_lv()`), `DiskFit.lv` (`LvFit`: name,
+  mount, what, old and new bytes), `resize_vg`'s grow branch handing the
+  new extents to `grow_lv` (last segment lengthened, else one added),
+  `pick_lv` (/ by its mount, else the largest visible LV or pool data;
+  thin, pool data, a snapshot's origin, raid and striped refused),
+  `resize_luks` split out of `resize_inside`, `resize_lv_dev` the tail
+  `rewrite_lvs` and `grow_lv` share, the refusals (smaller disk, no
+  LVM, a filesystem that didn't fill its LV, swap, a tie, two PVs, a
+  raw LV), `fill_lv_at` for the guards, and `sizes[].grow.lv`
+  (`GrowLv`, with one field more than the text above: `luks`, true
+  where the PV is inside LUKS on the partition, for the screen's
+  "inside LUKS on sda3").  The report's line "vg/root (ext4) grows by
+  ...".
+- **Guards:** target.rs's record guard (`fitted_other_pct`, "which also
+  grew vg/root" / "which left vg/root its size"), `LvSize`, `lv_size_on`
+  (`lvs --devicesfile "" --devices NODE ... -o lv_size VG/LV`) and
+  `lv_sizes`, used by `fitted_already` (no record) and status.rs's
+  assemble row ("differs: ...", or "can't be read", a PV in closed LUKS
+  "can't be read until open unlocks its LUKS (open checks it then)");
+  open.rs's `open_lv_size`, a gate step before `vgchange` for a VG that
+  fill or fill-lv fitted, refusing a size the plan didn't make.
+- **mod.rs** parser and usage, **jsonout.rs** `fit[].lv`, `fit_fill_lv`
+  in `FEATURES` (and the stick marker's `holt_features`, stick.rs and
+  its fixtures), the README and layload.md.
+- **Tests (holt):** fit's `fill_lv_grows_the_roots_lv_and_its_fs`,
+  `fill_lv_takes_the_largest_without_root`, `fill_lv_grows_luks_on_the_lv`,
+  `fill_lv_grows_lvm_inside_luks_on_the_partition`,
+  `fill_lv_leaves_a_thin_pool_beside_a_linear_root`, `fill_lv_refusals`;
+  mod.rs `fit_per_disk_arguments`; status.rs
+  `fill_and_fill_lv_are_told_apart`,
+  `fill_lv_inside_closed_luks_waits_for_open`; jsonout's
+  `fill_lv_in_the_plan` (`fit[].lv`, `grow.lv`, `fit_fill_lv`,
+  `plan_sha256` differing, open's gate before vgchange for both flags);
+  layout.rs `sample::fittable_lvm`.  Run 2026-12-10 through holt-warm:
+  1531 passed, 0 failed, 6 ignored (the filtered fill set again after
+  `grow.lv.luks`: 13 passed).
+- **bko-rescue:** rescue-screens.md's "A much bigger disk: grow an LV
+  too", built.
+- **HoltTest1:** ht1.sh takes `HT_FIT=fill-lv` (with `HT_VARIANT=bigger`,
+  directory `GUEST-bigger-fill-lv`, judged with `judge.py --fit BYTES
+  --fit-lv`); judge.py's `--fit-lv` (`fit_lv_grow`: the LV's segments,
+  size, dm device, LUKS and filesystem expected grown; what load refuses
+  a problem), judge-test.py's `test_fill_lv_*` (4, pass).
+
+**The farm proof (the user's to run; not run).**  On one host picked
+for the guest, from a copy of this commit (branch-style: rsync, not
+sync-hosts), with bko-holt built from this commit (holt-bin's promoted
+one lacks `fill-lv`):
+
+```sh
+# On the Mac, at this commit:
+H=$(testvm/pick-host --reserve 4 4 --guest rocky10-lvm)
+rsync -a --delete --exclude target ./ m@$H:~/backotter-work/filllv-wt/
+ssh m@$H 'cd ~/backotter-work/filllv-wt/holt && cargo build --release'
+# On $H, as m, two runs, one after the other:
+cd ~/backotter-work/filllv-wt
+WEAR_TAG=holt:filllv1:rocky10-lvm testvm/compare/cmp-run.sh --reserve 4 4 \
+  sudo env HT_VARIANT=bigger HT_FIT=fill-lv \
+  HT_HOLT=$HOME/backotter-work/filllv-wt/holt/target/release/bko-holt \
+  testvm/holttest1d/ht1.sh rocky10-lvm filllv1
+WEAR_TAG=holt:filllv1:rocky10-lvm-fill testvm/compare/cmp-run.sh --reserve 4 4 \
+  sudo env HT_VARIANT=bigger HT_FIT=fill \
+  HT_HOLT=$HOME/backotter-work/filllv-wt/holt/target/release/bko-holt \
+  testvm/holttest1d/ht1.sh rocky10-lvm filllv1
+```
+
+Each must end `RESULT: PASS` in
+`/bkoscratch/holttest1d/filllv1/rocky10-lvm/report.txt` (fill-lv's in
+`rocky10-lvm-bigger-fill-lv`, fill's in `rocky10-lvm-bigger-fill`): the
+dump judged by `judge.py --fit 1073741824 --fit-lv` (fill-lv: /'s LV
+`rl/root`, its dm device and its XFS 1 GiB bigger, nothing else but
+the PV's) or `--fit 1073741824` (fill: the PV's extents free, no LV
+changed), and verify's fsmeta comparison with no difference (every
+file's metadata as the source's: restore output unchanged but for the
+grown LV's and filesystem's sizes).  Then the RAM disk's copy is gone
+(a pass) and `~/backotter-work/filllv-wt` can be removed.  Other guests
+whose root is a linear LV (Fedora's, Mint's, Kali's) are the user's
+choice.
 
 ## Stopping, resuming, the copy marks and the erase gate
 
@@ -6798,10 +6884,12 @@ Built 2026-12-07 (RT10N_FIX).
     choice: the later step, fill also grows one LV (the root's, or the
     largest) and its filesystem into the new extents, a choice on the much
     bigger screen, about 1 d with HoltTest1 `bigger`+fill on an LVM guest;
-    not built yet, and until it is version 1 keeps today's behaviour; the
-    concrete text, `--fit SRC=fill-lv`, is "Fill that grows one LV too"
-    under "Disks of another size", written 2026-12-09, waiting for the
-    user's OK with its open points 37a to 37g).  `--fit SRC=fill` grows the largest
+    the concrete text, `--fit SRC=fill-lv`, is "Fill that grows one LV
+    too" under "Disks of another size", written 2026-12-09; it and its
+    open points 37a to 37g approved 2026-12-10 by the user, as
+    recommended; built 2026-12-10, holt, bko-rescue and HoltTest1's
+    `HT_FIT=fill-lv` ("What fill-lv built"); the farm proof is the
+    user's).  `--fit SRC=fill` grows the largest
     partition.  A filesystem that filled it grows with it.  But where the
     partition holds LVM, the new extents stay free in the volume group
     (no LV grows); a thin pool takes them, its thin volumes keeping their

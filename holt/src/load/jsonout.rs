@@ -36,7 +36,8 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// and the verdicts' `fill` and `grow`, RT10n; `open_stage`: `--only open`
 /// and status's `resume.stages`, RT10o; `layouts_since`: `stick --json`
 /// passes each machine's `layouts_since` on, holt-json.md's open questions
-/// 22 and 32).
+/// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
+/// and the plan's `fit[].lv`, open question 37).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -50,6 +51,7 @@ pub const FEATURES: &[&str] = &[
     "snapshot_layout",
     "open_stage",
     "fit_per_disk",
+    "fit_fill_lv",
     "layouts_since",
 ];
 
@@ -934,7 +936,8 @@ fn reformat_json(layout: &Layout, layout_text: &str, opts: &Options) -> Value {
 }
 
 /// What --fit-largest or --fit makes of each disk (`Fit::report`'s
-/// figures); `pct` is the disk's own, or "fill", and `flag` the flag.
+/// figures); `pct` is the disk's own, "fill" or "fill-lv", `flag` the
+/// flag, and `lv` the logical volume fill-lv grew (null for any other).
 fn fit_json(opts: &Options, fit: &super::fit::Fit) -> Value {
     if !opts.fitting() {
         return Value::Arr(Vec::new());
@@ -985,6 +988,18 @@ fn fit_json(opts: &Options, fit: &super::fit::Fit) -> Value {
                 .set("partition", part)
                 .set("moved", moved)
                 .set("data", fits)
+                .set(
+                    "lv",
+                    d.lv.as_ref().map(|l| {
+                        Obj::new()
+                            .set("name", l.name.as_str())
+                            .set("mount", l.mount.clone())
+                            .set("what", l.what.as_str())
+                            .set("old_bytes", l.old_bytes)
+                            .set("new_bytes", l.new_bytes)
+                            .build()
+                    }),
+                )
                 .set("notes", d.notes.clone())
                 .build()
         })
@@ -2430,6 +2445,77 @@ mod tests {
         // Nothing to open: an empty list.
         let (_, v, _) = plan(&sample::bios_mbr(), &a, &s);
         assert_eq!(v.get("open").unwrap().compact(), "[]");
+    }
+
+    /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`
+    /// (null for fill), `grow.lv` on the bigger candidate, the api's
+    /// `fit_fill_lv`, and a `plan_sha256` of its own (the group's metadata
+    /// and the mkfs size differ).  The open stage's LV size gate, before
+    /// the group is activated, for both flags.
+    #[test]
+    fn fill_lv_in_the_plan() {
+        assert!(FEATURES.contains(&"fit_fill_lv"));
+        let t = rescue("json-plan-fill-lv");
+        t.file("/sys/block/vdb/size", format!("{}\n", 33_554_432 + 2_097_152));
+        let s = sys_of(&t);
+        let l = sample::fittable_lvm(false);
+        let a = |f: &str| ["--map", "vda=vdb", "--repo", "/srv/r", "--json", "--fit", f].map(str::to_string);
+        let run = |f: &str| {
+            let a = a(f);
+            let a: Vec<&str> = a.iter().map(String::as_str).collect();
+            plan(&l, &a, &s).1
+        };
+        let (fill, lv) = (run("vda=fill"), run("vda=fill-lv"));
+        assert!(!codes(&lv).contains(&"fit_refused".to_string()), "{:?}", codes(&lv));
+        let f = &fill.arr_at(&["fit"])[0];
+        assert_eq!((f.get_str("pct"), f.get("lv")), (Some("fill"), Some(&Value::Null)));
+        let f = &lv.arr_at(&["fit"])[0];
+        assert_eq!((f.get_str("pct"), f.get_str("flag")), (Some("fill-lv"), Some("--fit vda=fill-lv")));
+        let (old, new) = (3252 * 4_194_304u64, 3508 * 4_194_304u64);
+        assert_eq!(
+            f.get("lv").unwrap().compact(),
+            format!(r#"{{"name":"vg0/root","mount":"/","what":"ext4","old_bytes":{old},"new_bytes":{new}}}"#)
+        );
+        assert!(
+            f.arr_at(&["notes"]).iter().any(|n| n.as_str() == Some("vg0/root grows by 1 GiB (all 256 new extents), and its ext4 with it")),
+            "{}",
+            f.compact()
+        );
+        assert_ne!(fill.get_str("plan_sha256"), lv.get_str("plan_sha256"));
+        // The candidate's verdict: fill leaves / its size, fill-lv grows it.
+        let vdb = fill
+            .arr_at(&["candidates"])
+            .iter()
+            .find(|c| c.get_str("node") == Some("vdb"))
+            .cloned()
+            .unwrap();
+        let z = vdb.arr_at(&["sizes"]).iter().find(|z| z.get_str("source") == Some("vda")).cloned().unwrap();
+        assert!(z.at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some(), "{}", z.compact());
+        assert_eq!(
+            z.at(&["grow", "lv"]).unwrap().compact(),
+            format!(r#"{{"possible":true,"name":"vg0/root","mount":"/","old_bytes":{old},"to_bytes":{new},"why":null,"luks":false}}"#)
+        );
+        // The open stage: the LV's size checked before vgchange, this
+        // plan's for each flag.
+        for (flag, bytes, other) in [("vda=fill", old, "--fit vda=fill-lv"), ("vda=fill-lv", new, "--fit vda=fill")] {
+            let doc = run(flag);
+            let open = doc.arr_at(&["open"]);
+            let at = open
+                .iter()
+                .position(|c| c.arr_at(&["argv"]).get(2).and_then(Value::as_str).is_some_and(|x| x.contains("-o lv_size vg0/root")))
+                .unwrap_or_else(|| panic!("{flag}: no gate in {open:?}"));
+            let script = open[at].arr_at(&["argv"])[2].as_str().unwrap().to_string();
+            assert!(script.contains(&format!("[ \"$s\" = {bytes} ]")) && script.contains(&format!("{other} made it")), "{script}");
+            let vgchange = open
+                .iter()
+                .position(|c| c.arr_at(&["argv"]).first().and_then(Value::as_str) == Some("vgchange"))
+                .unwrap();
+            assert!(at < vgchange, "{open:?}");
+        }
+        // Without fill or fill-lv: no gate.
+        let doc = run("vda=60");
+        let open = doc.arr_at(&["open"]);
+        assert!(!open.iter().any(|c| c.compact().contains("lv_size")), "{open:?}");
     }
 
     /// The erase gate (J19) under --json: the source's own disk as found

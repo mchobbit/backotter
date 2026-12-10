@@ -747,7 +747,7 @@ keys or passphrases.  They go to:
 ```
 bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
-            [--fit SRC=PCT|SRC=fill]...
+            [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
             [--accept-empty VG/LV]... [--no-inactive-bes]
             [--no-nvram] [--removable]
@@ -782,6 +782,13 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   `--fit-largest`.  An SRC that isn't a disk of the layout is refused, and so
   is `--fit` with `--reformat`; an SRC of the layout with no target here
   gets a note that nothing is fitted for it.
+- `--fit SRC=fill-lv` (2026-12-10, holt-json.md's open question 37): fill's
+  partition geometry on a bigger disk whose largest partition holds LVM (on
+  it, or inside LUKS on it), the physical volume's new extents all going to
+  one logical volume, the root's (else the largest), and its filesystem
+  growing with it.  It only grows, and is refused where no LV can grow (a
+  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV):
+  holt-json.md's "Fill that grows one LV too".
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
   everything that names them.  Off by default.

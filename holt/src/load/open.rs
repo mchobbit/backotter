@@ -187,6 +187,7 @@ impl Builder<'_> {
                     .why(format!("{full}: writable while the stages write (read-only on the source: close sets it back)")),
             );
         }
+        self.open_lv_size(vg, devices);
         self.openers.push(
             Cmd::new(&lvm_argv(
                 "vgchange",
@@ -195,6 +196,68 @@ impl Builder<'_> {
             ))
             .why(format!("volume group {vg}: activated as it is, nothing made")),
         );
+    }
+
+    /// The gate before group VG is activated, where a disk of it is fitted
+    /// with `--fit SRC=fill` or `fill-lv` (holt-json.md, "Fill that grows
+    /// one LV too"): the one LV fill-lv grows must be this plan's size, by
+    /// LVM's metadata on DEVICES (after the unlock, for a PV inside LUKS,
+    /// which status can't read before).  Both write the same table, so
+    /// after a reboot lost the record nothing else tells them apart.
+    fn open_lv_size(&mut self, vg: &str, devices: &str) {
+        let fitted: Vec<(String, super::fit::By)> = self
+            .names
+            .mapping
+            .pairs
+            .iter()
+            .filter_map(|(src, _)| Some((src.clone(), self.opts.fit_by(src)?)))
+            .collect();
+        for (src, by) in fitted {
+            if !matches!(by, super::fit::By::Fill | super::fit::By::FillLv) {
+                continue;
+            }
+            let Some(at) = super::fit::fill_lv_at(&self.layout.v, &src).filter(|a| a.vg == vg) else {
+                continue;
+            };
+            let other = if by == super::fit::By::Fill {
+                super::fit::By::FillLv
+            } else {
+                super::fit::By::Fill
+            };
+            let full = at.full();
+            let tgt = self.names.mapping.target_of(&src).unwrap_or_default().to_string();
+            let lvs = lvm_argv(
+                "lvs",
+                devices,
+                &["--noheadings", "--nosuffix", "--units", "b", "-o", "lv_size", &full],
+            )
+            .iter()
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+            let msg = format!(
+                "{src} -> /dev/{tgt}: the table there is this layout's, and {full} is $s bytes there, this plan makes it {} bytes ({}): {} made it; run the stages with the fit that wrote it, or --erase /dev/{tgt} to start again",
+                at.bytes,
+                crate::report::human(at.bytes),
+                other.flag(&src)
+            )
+            .replace(['"', '\\', '`'], "");
+            self.openers.push(
+                Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "s=$({lvs}) || exit; s=$(echo $s); [ \"$s\" = {} ] || {{ echo \"{msg}\" >&2; exit 1; }}",
+                        at.bytes
+                    ),
+                ])
+                .why(format!(
+                    "{full}: this plan's size ({}) before the group is activated; {} writes the same table with {full} another size",
+                    crate::report::human(at.bytes),
+                    other.flag(&src)
+                )),
+            );
+        }
     }
 
     /// ZFS: each leaf read back (its pool GUID too, where load gave the

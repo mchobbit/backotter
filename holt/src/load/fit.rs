@@ -234,6 +234,11 @@ pub enum By {
     /// `--fit SRC=fill`: this disk alone, its largest partition taking the
     /// whole target, a shrink as far as the data lets it.
     Fill,
+    /// `--fit SRC=fill-lv`: fill's partition geometry on a bigger disk, the
+    /// physical volume's new extents all going to one logical volume (the
+    /// root's, else the largest), whose filesystem grows with it
+    /// (holt-json.md, "Fill that grows one LV too").  It only grows.
+    FillLv,
 }
 
 impl By {
@@ -241,8 +246,13 @@ impl By {
     pub fn pct(self) -> Option<u64> {
         match self {
             By::Largest(p) | By::Pct(p) => Some(p),
-            By::Fill => None,
+            By::Fill | By::FillLv => None,
         }
+    }
+
+    /// Whether it grows a logical volume too (`fill-lv`).
+    pub fn grows_lv(self) -> bool {
+        self == By::FillLv
     }
 
     /// The flag as given for source disk DISK: `--fit-largest 10`,
@@ -252,6 +262,7 @@ impl By {
             By::Largest(p) => format!("--fit-largest {p}"),
             By::Pct(p) => format!("--fit {disk}={p}"),
             By::Fill => format!("--fit {disk}=fill"),
+            By::FillLv => format!("--fit {disk}=fill-lv"),
         }
     }
 
@@ -264,11 +275,13 @@ impl By {
         }
     }
 
-    /// `pct` in the plan document's `fit[]`: a number, or "fill".
+    /// `pct` in the plan document's `fit[]`: a number, "fill" or
+    /// "fill-lv".
     pub fn to_json(self) -> Value {
-        match self.pct() {
-            Some(p) => Value::from(p),
-            None => Value::from("fill"),
+        match (self, self.pct()) {
+            (By::FillLv, _) => Value::from("fill-lv"),
+            (_, Some(p)) => Value::from(p),
+            (_, None) => Value::from("fill"),
         }
     }
 
@@ -330,6 +343,23 @@ pub struct DiskFit {
     /// in the volume group, a thin pool, or the partition past a
     /// filesystem that didn't fill it.  None where the filesystem grows.
     pub stays: Option<String>,
+    /// `--fit SRC=fill-lv`: the logical volume that took the physical
+    /// volume's new extents, and its filesystem with it.  None for any
+    /// other flag.
+    pub lv: Option<LvFit>,
+}
+
+/// The logical volume `--fit SRC=fill-lv` grew (the plan's `fit[].lv`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LvFit {
+    /// `vg/root`.
+    pub name: String,
+    /// Where its filesystem was mounted (`/`, or `/home` for the largest).
+    pub mount: Option<String>,
+    /// What it holds, as the report names it ("ext4", "xfs on LUKS").
+    pub what: String,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -390,6 +420,16 @@ impl Fit {
                     human(by),
                     p.old_sectors,
                     p.new_sectors
+                ));
+            }
+            if let Some(l) = &d.lv {
+                out.push(format!(
+                    "  {} ({}) grows by {}: {} -> {}",
+                    l.name,
+                    l.what,
+                    human(l.new_bytes.saturating_sub(l.old_bytes)),
+                    human(l.old_bytes),
+                    human(l.new_bytes)
                 ));
             }
             for (n, by) in &d.moved {
@@ -856,6 +896,41 @@ pub struct Grow {
     /// The room past the last partition fill still leaves unused (an MBR
     /// entry's reach): 0 where the largest takes the whole disk.
     pub unused_bytes: u64,
+    /// What `--fit SRC=fill-lv` would make of it, where the largest holds
+    /// LVM and fill leaves what's mounted its size (`mount_stays`); None
+    /// otherwise, and where fill can't grow at all.
+    pub lv: Option<GrowLv>,
+}
+
+/// `sizes[].grow.lv`: the logical volume fill-lv grows and its new size,
+/// or why it can't.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrowLv {
+    pub possible: bool,
+    /// `vg/root`, and its filesystem's mount (`/`, or `/home` for the
+    /// largest), where known.
+    pub name: Option<String>,
+    pub mount: Option<String>,
+    pub old_bytes: Option<u64>,
+    pub to_bytes: Option<u64>,
+    pub why: Option<String>,
+    /// The PV is inside LUKS on the partition (the screen says "inside
+    /// LUKS on sda3").
+    pub luks: bool,
+}
+
+impl GrowLv {
+    fn to_json(&self) -> Value {
+        crate::json::Obj::new()
+            .set("possible", self.possible)
+            .set("name", self.name.clone())
+            .set("mount", self.mount.clone())
+            .set("old_bytes", self.old_bytes)
+            .set("to_bytes", self.to_bytes)
+            .set("why", self.why.clone())
+            .set("luks", self.luks)
+            .build()
+    }
 }
 
 /// What a source disk would make of a disk of another size (holt-json.md,
@@ -915,6 +990,7 @@ impl Verdict {
                         .set("why", g.why.clone())
                         .set("mount_stays", g.mount_stays.clone())
                         .set("unused_bytes", g.unused_bytes)
+                        .set("lv", g.lv.as_ref().map(GrowLv::to_json))
                         .build()
                 }),
             )
@@ -939,6 +1015,7 @@ fn grow(v: &Value, t: &Target) -> Grow {
         why: Some(why),
         mount_stays: None,
         unused_bytes: 0,
+        lv: None,
     };
     match one_by(v, t, By::Fill) {
         Ok(Outcome::Fitted(d)) => match &d.part {
@@ -948,6 +1025,7 @@ fn grow(v: &Value, t: &Target) -> Grow {
                 why: None,
                 mount_stays: d.stays.clone(),
                 unused_bytes: d.unused_bytes,
+                lv: d.stays.as_ref().and_then(|_| grow_lv(v, t, &p.name)),
             },
             None => no(d.notes.join("; ")),
         },
@@ -957,6 +1035,48 @@ fn grow(v: &Value, t: &Target) -> Grow {
             .first()
             .map_or_else(|| "fit refuses it".to_string(), |p| p.text.clone())),
     }
+}
+
+/// `grow.lv` for the pair T, whose largest partition PART fill grows
+/// leaving what's mounted its size: fit's own outcome of `--fit
+/// SRC=fill-lv`.  None where PART holds no LVM (on it, or inside LUKS on it).
+fn grow_lv(v: &Value, t: &Target, part: &str) -> Option<GrowLv> {
+    if !holds(v, part).is_some_and(|h| h.ends_with("LVM")) {
+        return None;
+    }
+    let at = fill_lv_at(v, &t.disk);
+    let luks = at.as_ref().is_some_and(|l| l.luks);
+    let named = |l: &LvAt| {
+        let mount = lv_dm_name(v, &l.vg, &l.lv).and_then(|d| mount_of(v, &d));
+        (Some(l.full()), mount, Some(l.bytes))
+    };
+    Some(match one_by(v, t, By::FillLv) {
+        Ok(Outcome::Fitted(DiskFit { lv: Some(l), .. })) => GrowLv {
+            possible: true,
+            name: Some(l.name),
+            mount: l.mount,
+            old_bytes: Some(l.old_bytes),
+            to_bytes: Some(l.new_bytes),
+            why: None,
+            luks,
+        },
+        r => {
+            let why = match r {
+                Err(e) => e.first().map(|p| p.text.clone()),
+                Ok(_) => None,
+            };
+            let (name, mount, old_bytes) = at.as_ref().map_or((None, None, None), named);
+            GrowLv {
+                possible: false,
+                name,
+                mount,
+                old_bytes,
+                to_bytes: None,
+                why: Some(why.unwrap_or_else(|| "fill-lv grows no logical volume here".into())),
+                luks,
+            }
+        }
+    })
 }
 
 /// The verdict for source disk DISK of V onto a disk NODE of `SIZE_BYTES`
@@ -1210,6 +1330,8 @@ struct One<'a> {
     /// Bigger: why what's on the largest keeps its size (`DiskFit`'s
     /// `stays`).
     stays: Option<String>,
+    /// `fill-lv`: the logical volume that grew (`DiskFit`'s `lv`).
+    lv: Option<LvFit>,
     by: By,
 }
 
@@ -1228,7 +1350,23 @@ fn one_lax(v: &Value, t: &Target, by: By) -> Result<Outcome, Vec<Problem>> {
 /// `one_raw`, its texts naming the flag BY is (`By::relabel`).
 fn one_with(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<Problem>> {
     let name = |x: &str| by.relabel(x, &t.disk);
+    // fill-lv always grows one LV, or is refused: never the partition
+    // alone, so the flag never means two things.
+    let no_lv = |n: String| {
+        Err(vec![why(
+            "other",
+            format!(
+                "{}: no logical volume grows: {}; {} grows the partition alone",
+                by.flag(&t.disk),
+                name(&n),
+                By::Fill.flag(&t.disk)
+            ),
+        )
+        .problem(&format!("{} -> {}", t.disk, t.path), t)])
+    };
     match one_raw(v, t, by, strict) {
+        Ok(Outcome::Unused(n)) if by.grows_lv() => no_lv(n),
+        Ok(Outcome::Fitted(d)) if by.grows_lv() && d.lv.is_none() => no_lv(d.notes.join("; ")),
         Err(ps) => Err(ps
             .into_iter()
             .map(|mut p| {
@@ -1277,6 +1415,17 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     }
     let bigger = new_size > old_size;
     let extra = || human(new_size.saturating_sub(old_size));
+    if by.grows_lv() && !bigger {
+        return no(why(
+            "other",
+            format!(
+                "{} only grows, and the target is {} smaller; {} shrinks the largest partition",
+                by.flag(&t.disk),
+                human(old_size - new_size),
+                By::Fill.flag(&t.disk)
+            ),
+        ));
+    }
     // Another system's layout: its table goes on with write-table, not with
     // the sfdisk script the fit rewrites.
     if let Some(fam) = crate::other::Family::of_layout(v) {
@@ -1384,6 +1533,7 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
         strict,
         unused: 0,
         stays: None,
+        lv: None,
         by,
     };
     let mib = (MIB / sector).max(1);
@@ -1573,6 +1723,21 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
 
+    // fill-lv: LVM on the largest, or inside LUKS on it, or nothing.
+    if by.grows_lv() {
+        let h = holds(v, &big.name).unwrap_or_else(|| "nothing the dump knows".into());
+        if !h.ends_with("LVM") {
+            return no(why(
+                "other",
+                format!(
+                    "{}: {} holds {h}, not LVM: {} grows it",
+                    by.flag(&t.disk),
+                    big.name,
+                    By::Fill.flag(&t.disk)
+                ),
+            ));
+        }
+    }
     // What the largest holds, and the filesystems that go with its size.
     let what = o
         .resize_inside(big, big.sectors * sector, new_sectors * sector, pct)
@@ -1678,6 +1843,7 @@ impl One<'_> {
             edits: self.edits,
             unused_bytes: self.unused,
             stays: self.stays,
+            lv: self.lv,
         })
     }
 
@@ -1696,10 +1862,17 @@ impl One<'_> {
         if s(&c, "type").as_deref() != Some("crypto_LUKS") {
             return self.resize_content(&p.name, &c, &at, old, new, pct);
         }
+        self.resize_luks(&p.name, &c, old, new, pct)
+    }
+
+    /// LUKS on DEV (a partition, or an LV for fill-lv), content C, resized
+    /// from OLD to NEW bytes: the header kept where it is, the opened device
+    /// and what's in it gaining or losing the difference.
+    fn resize_luks(&mut self, dev: &str, c: &Value, old: u64, new: u64, pct: Option<u64>) -> Result<String, Why> {
         // A kept LUKS2 header (`luksHeaderRestore`) preserves its recorded
         // segment geometry: only `dynamic` segments can resize, and then
         // only to a size larger than the header and keyslots area.
-        if crate::luksheader::kept(self.v, &p.name).is_some() {
+        if crate::luksheader::kept(self.v, dev).is_some() {
             if c.at(&["segments", "0"])
                 .and_then(|x| s(x, "size"))
                 .as_deref()
@@ -1709,40 +1882,40 @@ impl One<'_> {
                     "kept_luks_header",
                     format!(
                         "--fit-largest: {} keeps its LUKS2 header with a fixed segment size, so it cannot be resized",
-                        p.name
+                        dev
                     ),
                 ));
             }
-            let hdr_end = u(&c, "header_size")
+            let hdr_end = u(c, "header_size")
                 .and_then(|h| h.checked_mul(2))
-                .and_then(|h| h.checked_add(u(&c, "keyslots_size")?));
+                .and_then(|h| h.checked_add(u(c, "keyslots_size")?));
             if hdr_end.is_some_and(|e| new <= e) {
                 return Err(why(
                     "kept_luks_header",
                     format!(
                         "--fit-largest: {} would be smaller than its kept LUKS2 header and keyslots area",
-                        p.name
+                        dev
                     ),
                 ));
             }
         }
-        let off = u(&c, "data_offset_bytes")
+        let off = u(c, "data_offset_bytes")
             .or_else(|| c.at(&["segments", "0"]).and_then(|x| u(x, "offset")))
             .ok_or_else(|| {
                 why(
                     "other",
                     format!(
                         "--fit-largest: the dump doesn't give the LUKS payload offset on {}",
-                        p.name
+                        dev
                     ),
                 )
             })?;
-        let (i, dm) = self.crypt_dm(&p.name).ok_or_else(|| {
+        let (i, dm) = self.crypt_dm(dev).ok_or_else(|| {
             why(
                 "other",
                 format!(
                     "--fit-largest: {} holds LUKS, and the dump doesn't say what was opened on it",
-                    p.name
+                    dev
                 ),
             )
         })?;
@@ -1751,7 +1924,7 @@ impl One<'_> {
                 "other",
                 format!(
                     "--fit-largest: the LUKS payload on {} starts at {}, past the new size",
-                    p.name,
+                    dev,
                     human(off)
                 ),
             ));
@@ -2215,6 +2388,24 @@ impl One<'_> {
         // it is, since the fit never adds free extents to a shrinking disk.
         if new >= old {
             self.put(&pv, &pp, "pe_count", new_count);
+            // fill-lv: one logical volume takes them all, its filesystem
+            // with it; never the pool, never free extents.
+            if self.by.grows_lv() {
+                if new_count <= old_count {
+                    return Err(why(
+                        "other",
+                        format!(
+                            "{}: {pv_name} gains less than the {} an extent takes, so no logical volume can grow; {} grows the partition alone",
+                            self.by.flag(&self.t.disk),
+                            human(extent),
+                            By::Fill.flag(&self.t.disk)
+                        ),
+                    ));
+                }
+                let note = self.grow_lv(vi, &vg, &vp, &pv_name, old_count, new_count - old_count, extent)?;
+                self.notes.push(note);
+                return Ok(format!("LVM ({name})"));
+            }
             // A thin pool takes the new room (docs/design/qubes.md, Gate 2
             // point 4): lvcreate makes it anew, at the fitted size.
             if new_count > old_count {
@@ -2767,28 +2958,454 @@ impl One<'_> {
                 );
                 continue;
             }
-            let Some((di, c)) = self.lv_device(&name, &lv.name) else {
-                continue;
-            };
-            let dp = path(&["storage", "dm_devices", &di.to_string()]);
-            let d = self
-                .v
-                .at(&["storage", "dm_devices", &di.to_string()])
-                .cloned()
-                .unwrap_or(Value::Null);
-            self.put(&d, &dp, "size_bytes", extents * extent);
-            self.put(&d, &dp, "size", human(extents * extent));
-            let dev = s(&d, "name").unwrap_or_default();
-            self.resize_fs(
-                &dev,
-                &c,
-                &under(&dp, &["content"]),
-                lv.extents * extent,
-                extents * extent,
-            )?;
+            self.resize_lv_dev(&name, &lv.name, lv.extents * extent, extents * extent)?;
         }
         Ok(())
     }
+
+    /// The tail a resized logical volume VG/LV shares, shrunk or grown from
+    /// OLD to NEW bytes: its dm device's size, LUKS on it (the header kept
+    /// where it is), then the filesystem (`resize_fs`).  What it holds, as
+    /// the report names it; None where the dump has no device for it.
+    fn resize_lv_dev(&mut self, vg: &str, lv: &str, old: u64, new: u64) -> Result<Option<String>, Why> {
+        let Some((di, c)) = self.lv_device(vg, lv) else {
+            return Ok(None);
+        };
+        let dp = path(&["storage", "dm_devices", &di.to_string()]);
+        let d = self
+            .v
+            .at(&["storage", "dm_devices", &di.to_string()])
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.put(&d, &dp, "size_bytes", new);
+        self.put(&d, &dp, "size", human(new));
+        let dev = s(&d, "name").unwrap_or_default();
+        if s(&c, "type").as_deref() == Some("crypto_LUKS") {
+            return self.resize_luks(&dev, &c, old, new, None).map(Some);
+        }
+        self.resize_fs(&dev, &c, &under(&dp, &["content"]), old, new)?;
+        Ok(Some(s(&c, "type").unwrap_or_default()))
+    }
+
+    /// `--fit SRC=fill-lv`: the GAIN new extents of physical volume PV (its
+    /// old ones 0 to `OLD_COUNT` - 1) all go to the one logical volume
+    /// `pick_lv` chooses in group VI (VG, at VP in the dump), its last
+    /// segment lengthened where it ends at the PV's old last extent, else a
+    /// segment added; every other extent stays where it was (no
+    /// compaction), and its filesystem grows with it.  The note.
+    #[allow(clippy::too_many_arguments)]
+    fn grow_lv(
+        &mut self,
+        vi: usize,
+        vg: &Value,
+        vp: &[String],
+        pv: &str,
+        old_count: u64,
+        gain: u64,
+        extent: u64,
+    ) -> Result<String, Why> {
+        let (flag, fill) = (self.by.flag(&self.t.disk), By::Fill.flag(&self.t.disk));
+        let p = pick_lv(self.v, vi, &flag, &fill)?;
+        let full = format!("{}/{}", p.vg, p.lv);
+        let lvj = vg
+            .at(&["logical_volumes", &p.li.to_string()])
+            .cloned()
+            .unwrap_or(Value::Null);
+        let lp = under(vp, &["logical_volumes", &p.li.to_string()]);
+        let mut segs = lvj
+            .get("segments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if segs.iter().any(|x| {
+            x.get("stripes")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                != Some(pv)
+        }) {
+            return Err(why(
+                "other",
+                format!("{flag}: {full} isn't all on {pv}, the physical volume that grows"),
+            ));
+        }
+        let old_ext: u64 = segs.iter().map(|x| u(x, "extent_count").unwrap_or(0)).sum();
+        let (old_b, new_b) = (old_ext * extent, (old_ext + gain) * extent);
+        let Some((_, c)) = self.lv_device(&p.vg, &p.lv) else {
+            return Err(why(
+                "other",
+                format!("{flag}: the dump doesn't say what's on {full}"),
+            ));
+        };
+        if self.is_raw_lv(&p.vg, &p.lv) {
+            return Err(why(
+                "fs_unsupported",
+                format!(
+                    "{flag}: {full} is a raw volume, which comes back byte for byte at its own size"
+                ),
+            ));
+        }
+        // What's in it: a filesystem, or one in LUKS on it (whose payload
+        // starts past the header).
+        let dm_name = self
+            .v
+            .at(&["storage", "dm_devices"])
+            .and_then(Value::as_array)
+            .and_then(|a| {
+                a.iter().find(|d| {
+                    d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(p.vg.as_str())
+                        && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(p.lv.as_str())
+                })
+            })
+            .and_then(|d| s(d, "name"))
+            .unwrap_or_default();
+        let (fs, room) = if s(&c, "type").as_deref() == Some("crypto_LUKS") {
+            let off = u(&c, "data_offset_bytes")
+                .or_else(|| c.at(&["segments", "0"]).and_then(|x| u(x, "offset")))
+                .unwrap_or(0);
+            let inner = self
+                .crypt_dm(&dm_name)
+                .and_then(|(_, d)| d.get("content").cloned())
+                .unwrap_or(Value::Null);
+            (inner, old_b.saturating_sub(off))
+        } else {
+            (c.clone(), old_b)
+        };
+        let kind = s(&fs, "type").unwrap_or_default();
+        if kind == "swap" {
+            return Err(why(
+                "swap",
+                format!("{flag}: {full} holds swap, which fill-lv doesn't grow (and no other LV grows in its place)"),
+            ));
+        }
+        if !FS_SIZED.contains(&kind.as_str()) && !FS_FILLS.contains(&kind.as_str()) {
+            return Err(why(
+                "fs_unsupported",
+                format!(
+                    "{flag}: {full} holds {}, which isn't one fill-lv grows (ext2/3/4, XFS, btrfs on one device, f2fs, JFS, NILFS2, or one of those in LUKS)",
+                    if kind.is_empty() { "nothing the dump knows" } else { &kind }
+                ),
+            ));
+        }
+        if kind == "btrfs" && self.btrfs_devices(&fs) > 1 {
+            return Err(why(
+                "multi_device",
+                format!("{flag}: {full} holds one of {} devices of a btrfs filesystem", self.btrfs_devices(&fs)),
+            ));
+        }
+        // One that didn't fill its LV keeps its size (restore fidelity), so
+        // growing the LV would only add room inside it.
+        let size = u(&fs, "size_bytes")
+            .or_else(|| Some(u(&fs, "blocks")? * u(&fs, "block_size")?))
+            .or_else(|| u(&fs, "total_bytes"))
+            .unwrap_or(0);
+        if !FS_FILLS.contains(&kind.as_str()) && size != room {
+            return Err(why(
+                "other",
+                format!(
+                    "{flag}: the {kind} on {full} was {} in a {} LV at the backup, so it keeps its size",
+                    human(size),
+                    human(old_b)
+                ),
+            ));
+        }
+        // The extents: its last segment lengthened where it ends at the
+        // PV's old last extent, else one more segment there.
+        let last = (0..segs.len())
+            .max_by_key(|&j| u(&segs[j], "start_extent").unwrap_or(0))
+            .ok_or_else(|| why("other", format!("{flag}: {full} has no segment")))?;
+        let end = segs[last]
+            .get("stripes")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + u(&segs[last], "extent_count").unwrap_or(0);
+        let set = |x: &mut Value, k: &str, n: Value| {
+            if let Value::Obj(kv) = x {
+                if let Some(slot) = kv.iter_mut().find(|(key, _)| key == k) {
+                    slot.1 = n;
+                }
+            }
+        };
+        if end == old_count {
+            let n = u(&segs[last], "extent_count").unwrap_or(0);
+            set(&mut segs[last], "extent_count", Value::UInt(n + gain));
+        } else {
+            let mut seg = segs[last].clone();
+            set(&mut seg, "start_extent", Value::UInt(old_ext));
+            set(&mut seg, "extent_count", Value::UInt(gain));
+            set(&mut seg, "stripe_count", Value::UInt(1));
+            set(
+                &mut seg,
+                "stripes",
+                Value::Arr(vec![Value::Str(pv.to_string()), Value::UInt(old_count)]),
+            );
+            segs.push(seg);
+            self.put(&lvj, &lp, "segment_count", segs.len() as u64);
+        }
+        self.edits.push((under(&lp, &["segments"]), Value::Arr(segs)));
+        self.put(&lvj, &lp, "size_bytes", new_b);
+        let what = self
+            .resize_lv_dev(&p.vg, &p.lv, old_b, new_b)?
+            .unwrap_or_else(|| kind.clone());
+        let note = format!(
+            "{full} grows by {} (all {gain} new extents), and its {what} with it",
+            human(gain * extent)
+        );
+        self.lv = Some(LvFit {
+            name: full,
+            mount: p.mount,
+            what,
+            old_bytes: old_b,
+            new_bytes: new_b,
+        });
+        Ok(note)
+    }
+}
+
+/// The logical volume `--fit SRC=fill-lv` grows (`pick_lv`).
+struct Pick {
+    vg: String,
+    lv: String,
+    /// Its index in the group's `logical_volumes`.
+    li: usize,
+    /// Where its filesystem was mounted (on the LV, or in LUKS on it).
+    mount: Option<String>,
+}
+
+/// The dm device name of LV VG/LV in V.
+fn lv_dm_name(v: &Value, vg: &str, lv: &str) -> Option<String> {
+    v.at(&["storage", "dm_devices"])
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|d| {
+            d.at(&["dm", "vg"]).and_then(Value::as_str) == Some(vg)
+                && d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(lv)
+        })
+        .and_then(|d| s(d, "name"))
+}
+
+/// Which logical volume of volume group VI (in V's `volume_groups`)
+/// `--fit SRC=fill-lv` grows (holt-json.md, "Which LV"): the one whose
+/// filesystem is mounted at `/` (on the LV, or on LUKS on it); where none
+/// is, the largest by extents (`largest_lv`'s rule: a pool's `_tmeta` and
+/// `_pmspare` left out, a tie refused).  A thin LV, a thin pool's data, a
+/// snapshot or its origin, and anything but one linear stripe are refused,
+/// never another LV in its place.  FLAG and FILL name the flags in the
+/// texts.  What's in it is the caller's to check.
+fn pick_lv(v: &Value, vi: usize, flag: &str, fill: &str) -> Result<Pick, Why> {
+    let vg = v
+        .at(&["storage", "lvm", "volume_groups", &vi.to_string()])
+        .cloned()
+        .unwrap_or(Value::Null);
+    let name = s(&vg, "name").unwrap_or_default();
+    let lvs = vg
+        .get("logical_volumes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let segs = |l: &Value| -> Vec<Value> {
+        l.get("segments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let ty = |x: &Value| s(x, "type").unwrap_or_default();
+    let mount = |l: &Value| {
+        lv_dm_name(v, &name, &s(l, "name").unwrap_or_default()).and_then(|d| mount_of(v, &d))
+    };
+    let pool_data = |data: &str| {
+        lvs.iter().find(|l| {
+            l.at(&["segments", "0", "type"]).and_then(Value::as_str) == Some("thin-pool")
+                && l.at(&["segments", "0", "pool"]).and_then(Value::as_str) == Some(data)
+        })
+    };
+    let root = lvs.iter().position(|l| mount(l).as_deref() == Some("/"));
+    let li = match root {
+        Some(i) => i,
+        None => {
+            // Hidden LVs (a RAID's images, a cache's parts) aren't
+            // candidates; a pool's data LV stands for its pool.
+            let visible = |l: &Value| {
+                l.get("status")
+                    .and_then(Value::as_array)
+                    .is_none_or(|st| st.iter().any(|x| x.as_str() == Some("VISIBLE")))
+            };
+            let extents = |l: &Value| -> u64 {
+                segs(l)
+                    .iter()
+                    .filter(|x| !matches!(ty(x).as_str(), "thin" | "thin-pool"))
+                    .map(|x| u(x, "extent_count").unwrap_or(0))
+                    .sum()
+            };
+            let mut by: Vec<(u64, String, usize)> = lvs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    let n = s(l, "name").unwrap_or_default();
+                    let keep = extents(l) > 0
+                        && !n.ends_with("_tmeta")
+                        && !n.ends_with("_pmspare")
+                        && (visible(l) || pool_data(&n).is_some());
+                    keep.then(|| (extents(l), n, i))
+                })
+                .collect();
+            by.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let Some(big) = by.first().cloned() else {
+                return Err(why(
+                    "no_partition",
+                    format!("{flag}: the volume group {name} has no logical volume to grow"),
+                ));
+            };
+            let tied: Vec<String> = by
+                .iter()
+                .filter(|x| x.0 == big.0)
+                .map(|x| format!("{name}/{}", x.1))
+                .collect();
+            if tied.len() > 1 {
+                return Err(why(
+                    "tied",
+                    format!(
+                        "{flag}: {} are the same size, so there's no one largest logical volume in {name}, and none holds /",
+                        tied.join(" and ")
+                    ),
+                ));
+            }
+            big.2
+        }
+    };
+    let l = &lvs[li];
+    let lv = s(l, "name").unwrap_or_default();
+    let full = format!("{name}/{lv}");
+    let ss = segs(l);
+    if ss.iter().any(|x| ty(x) == "thin") {
+        return Err(why(
+            "other",
+            format!("{flag}: / is on thin LV {full}; the new room goes to its pool with {fill}"),
+        ));
+    }
+    if let Some(pool) = pool_data(&lv) {
+        return Err(why(
+            "other",
+            format!(
+                "{flag}: the largest logical volume in {name} is thin pool {name}/{}'s data; the new room goes to the pool with {fill}",
+                s(pool, "name").unwrap_or_default()
+            ),
+        ));
+    }
+    let snap = lvs.iter().flat_map(&segs).find(|x| {
+        ty(x) == "snapshot"
+            && (s(x, "origin").as_deref() == Some(lv.as_str())
+                || s(x, "cow_store").as_deref() == Some(lv.as_str()))
+    });
+    if let Some(x) = snap {
+        let role = if s(&x, "origin").as_deref() == Some(lv.as_str()) {
+            "the origin of a snapshot"
+        } else {
+            "a snapshot"
+        };
+        return Err(why(
+            "other",
+            format!("{flag}: {full} is {role}, and version 1 grows a linear LV; {fill} grows the partition alone"),
+        ));
+    }
+    if let Some(x) = ss
+        .iter()
+        .find(|x| ty(x) != "striped" || u(x, "stripe_count").unwrap_or(1) != 1)
+    {
+        let how = if ty(x) == "striped" {
+            format!("striped over {} stripes", u(x, "stripe_count").unwrap_or(1))
+        } else {
+            format!("a {} LV", ty(x))
+        };
+        return Err(why(
+            "other",
+            format!("{flag}: {full} is {how}, and version 1 grows a linear LV; {fill} grows the partition alone"),
+        ));
+    }
+    if ss.is_empty() {
+        return Err(why("other", format!("{flag}: {full} has no segment")));
+    }
+    Ok(Pick {
+        vg: name.clone(),
+        mount: mount(l),
+        lv,
+        li,
+    })
+}
+
+/// The logical volume `--fit SRC=fill-lv` grows on source disk DISK of V,
+/// where it can (`pick_lv`'s choice and refusals; not what's in it): for
+/// the resume guards, which compare its size on a target with a plan's
+/// (target.rs, status.rs, the open stage's gate).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LvAt {
+    /// `vg`, `root`: `vg/root`.
+    pub vg: String,
+    pub lv: String,
+    /// The largest partition, which holds the physical volume.
+    pub part: String,
+    /// The source device the physical volume is on: the partition, or the
+    /// dm device of LUKS on it.
+    pub pv_dev: String,
+    /// Whether the physical volume is inside LUKS on the partition.
+    pub luks: bool,
+    /// Its size in V (its extents' bytes).
+    pub bytes: u64,
+}
+
+impl LvAt {
+    pub fn full(&self) -> String {
+        format!("{}/{}", self.vg, self.lv)
+    }
+}
+
+/// `LvAt` for source disk DISK of V: None where its largest partition
+/// holds no LVM (on it, or inside LUKS on it) on one physical volume, or
+/// fill-lv would grow no LV there.
+pub fn fill_lv_at(v: &Value, disk: &str) -> Option<LvAt> {
+    let (part, _, _) = largest(v, disk)?;
+    let ty = |dev: &str| {
+        device(v, dev)
+            .and_then(|d| d.get("content"))
+            .and_then(|c| s(c, "type"))
+    };
+    let (pv_dev, luks) = match ty(&part).as_deref() {
+        Some("LVM2_member") => (part.clone(), false),
+        Some("crypto_LUKS") => {
+            let dm = above(v, std::slice::from_ref(&part)).into_iter().next()?;
+            (ty(&dm).as_deref() == Some("LVM2_member")).then_some(())?;
+            (dm, true)
+        }
+        _ => return None,
+    };
+    let vgs = v
+        .at(&["storage", "lvm", "volume_groups"])
+        .and_then(Value::as_array)?;
+    let vi = vgs.iter().position(|g| {
+        g.get("physical_volumes")
+            .and_then(Value::as_array)
+            .is_some_and(|pvs| {
+                pvs.len() == 1 && s(&pvs[0], "device").as_deref() == Some(pv_dev.as_str())
+            })
+    })?;
+    let p = pick_lv(v, vi, "", "").ok()?;
+    let extent = u(&vgs[vi], "extent_size_bytes")?;
+    let extents: u64 = vgs[vi]
+        .at(&["logical_volumes", &p.li.to_string(), "segments"])
+        .and_then(Value::as_array)?
+        .iter()
+        .map(|x| u(x, "extent_count").unwrap_or(0))
+        .sum();
+    Some(LvAt {
+        vg: p.vg,
+        lv: p.lv,
+        part,
+        pv_dev,
+        luks,
+        bytes: extents * extent,
+    })
 }
 
 #[cfg(test)]
@@ -2861,6 +3478,14 @@ mod tests {
             self.mounts.push(format!(
                 r#"{{"target": "/m{}", "source": "/dev/{dev}", "device": "{dev}", "fstype": "x", "size_bytes": {size}, "used_bytes": {used}, "available_bytes": {}}}"#,
                 self.mounts.len(),
+                size - used
+            ));
+            self
+        }
+        /// DEV mounted at TARGET: its size and what's used.
+        fn mount_on(mut self, dev: &str, target: &str, size: u64, used: u64) -> Self {
+            self.mounts.push(format!(
+                r#"{{"target": "{target}", "source": "/dev/{dev}", "device": "{dev}", "fstype": "x", "size_bytes": {size}, "used_bytes": {used}, "available_bytes": {}}}"#,
                 size - used
             ));
             self
@@ -3862,10 +4487,13 @@ mod tests {
                 why: None,
                 mount_stays: None,
                 unused_bytes: 0,
+                lv: None,
             })
         );
         let j = z.to_json();
         assert_eq!(j.at(&["grow", "mount_stays"]), Some(&Value::Null));
+        // No LVM: no grow.lv.
+        assert_eq!(j.at(&["grow", "lv"]), Some(&Value::Null));
         assert_eq!(j.at(&["grow", "unused_bytes"]).and_then(Value::as_u64), Some(0));
         // 150 % is past every percentage: no fit_pct uses the whole extra.
         assert_eq!(z.fit_pct, None);
@@ -4758,6 +5386,399 @@ mod tests {
         assert!(g.mount_stays.as_deref().is_some_and(|x| x.contains("no logical volume changes")), "{g:?}");
         assert!(z.mount.is_some(), "the root LV's mount names it: {z:?}");
         assert!(z.to_json().at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some());
+    }
+
+    // ---- --fit SRC=fill-lv (holt-json.md's open question 37) ------------
+
+    /// Ten GiB more than `LVM_TOTAL`: vda1 grows from 20 to 30 GiB, and the
+    /// PV from 5119 extents to 7679 (2560 new).
+    const LV_BIGGER: u64 = (LVM_TOTAL + 10 * G) * 512;
+    const LV_GAIN: u64 = 2560;
+
+    /// vda1 a PV of 5119 extents: NAME's LV (FS of its bytes, mounted at
+    /// MOUNT) and swap_1's (256), NAME first unless SWAP_FIRST, FREE
+    /// extents left free at the end.  The LV's extents.
+    fn lv_disk(fs: &dyn Fn(u64) -> String, name: &str, mount: &str, swap_first: bool, free: u64) -> (D, u64) {
+        let n = 5119 - 256 - free;
+        let lvs = if swap_first {
+            vec![("swap_1", 256, vec![0]), (name, n, vec![256])]
+        } else {
+            vec![(name, n, vec![0]), ("swap_1", 256, vec![n])]
+        };
+        let d = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(vg("vda1", 20 * G * 512, 5119, &lvs))
+            .dm(lv_dm("dm-0", name, "vda1", n * EXT, &fs(n * EXT)))
+            .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+            .mount_on("dm-0", mount, n * EXT, n * EXT / 2);
+        (d, n)
+    }
+
+    fn ext4_of(bytes: u64) -> String {
+        ext4(bytes / 4096, Some(bytes / 8192))
+    }
+
+    /// Why fill-lv refuses V on a target of SIZE bytes: its first problem's
+    /// text, checked to be the pair's `fit_refused`.
+    fn lv_refused(v: &Value, size: u64) -> String {
+        let f = fit_by(v, size, By::FillLv);
+        assert!(f.v.is_none(), "it wasn't refused: {:?}", f.disks);
+        let p = &f.problems[0];
+        assert_eq!(p.code, ProblemCode::FitRefused, "{p:?}");
+        assert!(
+            p.str_field("reason").is_some_and(|r| crate::load::codes::FIT_REASONS.contains(&r)),
+            "{p}"
+        );
+        assert!(p.text.starts_with("vda -> /dev/sdb: --fit vda=fill-lv"), "{p}");
+        p.text.clone()
+    }
+
+    /// The root's LV takes every new extent, and its filesystem grows with
+    /// it: ext4 and XFS, the last segment lengthened where it ends at the
+    /// PV's old end, else a segment added; the extents free at the backup
+    /// stay free where they were, swap keeps its size, and the dm device and
+    /// the filesystem have the LV's new size.
+    #[test]
+    fn fill_lv_grows_the_roots_lv_and_its_fs() {
+        // Root first, swap after it, 10 extents free at the end: a segment
+        // is added past them.
+        let (d, n) = lv_disk(&ext4_of, "root", "/", false, 10);
+        let v = d.build();
+        let f = fit_by(&v, LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.clone().unwrap();
+        let disk = &f.disks[0];
+        assert_eq!(geom(&out)[0], (1, 2048, 30 * G));
+        assert_eq!(vg_at(&out, &["physical_volumes", "0", "pe_count"]), 5119 + LV_GAIN);
+        let (old_b, new_b) = (n * EXT, (n + LV_GAIN) * EXT);
+        assert_eq!(
+            disk.lv,
+            Some(LvFit {
+                name: "vg0/root".into(),
+                mount: Some("/".into()),
+                what: "ext4".into(),
+                old_bytes: old_b,
+                new_bytes: new_b,
+            })
+        );
+        assert_eq!(disk.stays, None, "the filesystem grows");
+        let root = ["logical_volumes", "0"];
+        let seg = |i: &str, k: &str| vg_at(&out, &[root[0], root[1], "segments", i, k]);
+        assert_eq!((seg("0", "start_extent"), seg("0", "extent_count")), (0, n));
+        assert_eq!(
+            (seg("1", "start_extent"), seg("1", "extent_count"), seg("1", "stripe_count")),
+            (n, LV_GAIN, 1)
+        );
+        assert_eq!(
+            out.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", "0", "segments", "1", "stripes"])
+                .map(Value::compact),
+            Some(r#"["pv0",5119]"#.to_string())
+        );
+        assert_eq!(vg_at(&out, &["logical_volumes", "0", "size_bytes"]), new_b);
+        // swap_1 as it was, and so the extents free at the backup (n + 256
+        // to 5118) are still free: nothing moved.
+        assert_eq!(
+            v.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", "1"]),
+            out.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", "1"])
+        );
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "size_bytes"]), new_b);
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "content", "blocks"]) * 4096, new_b);
+        assert_eq!(v.at(&["storage", "dm_devices", "1"]), out.at(&["storage", "dm_devices", "1"]));
+        assert!(
+            disk.notes.iter().any(|x| x == "vg0/root grows by 10 GiB (all 2560 new extents), and its ext4 with it"),
+            "{:?}",
+            disk.notes
+        );
+        assert!(!disk.notes.iter().any(|x| x.contains("stay free")), "{:?}", disk.notes);
+        let r = f.report();
+        assert!(r[0].contains("fitted with --fit vda=fill-lv: "), "{r:?}");
+        assert!(r.iter().any(|x| x.starts_with("  vg0/root (ext4) grows by 10 GiB: ")), "{r:?}");
+        // The table is fill's: `wrote` gives fill (the record tells them
+        // apart).  30 GiB more is past every percentage.
+        let big = (LVM_TOTAL + 30 * G) * 512;
+        let f30 = fit_by(&v, big, By::FillLv);
+        assert!(f30.problems.is_empty(), "{:?}", f30.problems);
+        let have: Vec<(u32, u64, u64)> = geom(f30.v.as_ref().unwrap())
+            .into_iter()
+            .map(|(a, b, c)| (a as u32, b, c))
+            .collect();
+        let t = one_target(big).remove(0);
+        assert_eq!(wrote(&v, &t, &have).map(|w| w.2), Some(By::Fill));
+        // fill on the same disk leaves the extents free, as before.
+        let fill = fit_by(&v, LV_BIGGER, By::Fill);
+        assert_eq!(fill.disks[0].lv, None);
+        assert_eq!(
+            v.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes"]),
+            fill.v.as_ref().unwrap().at(&["storage", "lvm", "volume_groups", "0", "logical_volumes"])
+        );
+        assert_eq!(geom(fill.v.as_ref().unwrap()), geom(&out));
+
+        // Swap first, root last to the PV's end: its segment lengthened.
+        let (d, n) = lv_disk(&ext4_of, "root", "/", true, 0);
+        let f = fit_by(&d.build(), LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.unwrap();
+        let segs = out
+            .at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", "1", "segments"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .clone();
+        assert_eq!(segs.len(), 1);
+        assert_eq!((u(&segs[0], "extent_count"), u(&segs[0], "start_extent")), (Some(n + LV_GAIN), Some(0)));
+        assert_eq!(f.disks[0].lv.as_ref().map(|l| l.new_bytes), Some((n + LV_GAIN) * EXT));
+
+        // XFS: by its blocks, the last allocation group rule.
+        let ag = 262_144;
+        let (d, n) = lv_disk(&|b| xfs(b / 4096, ag), "root", "/", false, 0);
+        let f = fit_by(&d.build(), LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.unwrap();
+        let blocks = at(&out, &["storage", "dm_devices", "0", "content", "blocks"]);
+        assert_eq!(blocks, (n + LV_GAIN) * EXT / 4096);
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "content", "ag_count"]), blocks.div_ceil(ag));
+        assert_eq!(f.disks[0].lv.as_ref().map(|l| l.what.as_str()), Some("xfs"));
+
+        // The verdict: fill leaves / its size (mount_stays), fill-lv grows
+        // it, in grow.lv.
+        let (d, n) = lv_disk(&ext4_of, "root", "/", false, 0);
+        let z = verdict(&d.build(), "vda", "sdb", LV_BIGGER);
+        let g = z.grow.unwrap();
+        assert!(g.mount_stays.is_some(), "{g:?}");
+        assert_eq!(
+            g.lv,
+            Some(GrowLv {
+                possible: true,
+                name: Some("vg0/root".into()),
+                mount: Some("/".into()),
+                old_bytes: Some(n * EXT),
+                to_bytes: Some((n + LV_GAIN) * EXT),
+                why: None,
+                luks: false,
+            })
+        );
+    }
+
+    /// No `/` in the group: the largest LV, named by its mount.
+    #[test]
+    fn fill_lv_takes_the_largest_without_root() {
+        let (d, n) = lv_disk(&ext4_of, "home", "/home", false, 0);
+        let f = fit_by(&d.build(), LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let l = f.disks[0].lv.clone().unwrap();
+        assert_eq!((l.name.as_str(), l.mount.as_deref()), ("vg0/home", Some("/home")));
+        assert_eq!(l.new_bytes, (n + LV_GAIN) * EXT);
+    }
+
+    /// LUKS on the LV: the header stays, the opened device and its ext4
+    /// gain what the LV gained.
+    #[test]
+    fn fill_lv_grows_luks_on_the_lv() {
+        let off = 16 * MIB;
+        let n = 5119 - 256;
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(vg("vda1", 20 * G * 512, 5119, &[("root", n, vec![0]), ("swap_1", 256, vec![n])]))
+            .dm(lv_dm("dm-0", "root", "vda1", n * EXT, &luks(off)))
+            .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+            .dm(crypt_dm("dm-2", "dm-0", n * EXT - off, &ext4_of(n * EXT - off)))
+            .mount_on("dm-2", "/", n * EXT - off, GIB)
+            .build();
+        let f = fit_by(&v, LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.unwrap();
+        let new_b = (n + LV_GAIN) * EXT;
+        let l = f.disks[0].lv.clone().unwrap();
+        assert_eq!((l.name.as_str(), l.mount.as_deref(), l.what.as_str()), ("vg0/root", Some("/"), "ext4 on LUKS"));
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "size_bytes"]), new_b);
+        assert_eq!(at(&out, &["storage", "dm_devices", "2", "size_bytes"]), new_b - off);
+        assert_eq!(at(&out, &["storage", "dm_devices", "2", "content", "blocks"]) * 4096, new_b - off);
+        // The LUKS content itself (its offset) is untouched.
+        assert_eq!(v.at(&["storage", "dm_devices", "0", "content"]), out.at(&["storage", "dm_devices", "0", "content"]));
+    }
+
+    /// LVM inside LUKS on the partition (partition, LUKS, PV): the header
+    /// kept, the opened device, the PV and the root's LV all grown.
+    #[test]
+    fn fill_lv_grows_lvm_inside_luks_on_the_partition() {
+        let off = 16 * MIB;
+        let pv_bytes = 20 * GIB - off;
+        let count = (pv_bytes - MIB) / EXT;
+        let n = count - 256;
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &luks(off), "")
+            .dm(crypt_dm("dm-5", "vda1", pv_bytes, &pv()))
+            .vg(vg("dm-5", pv_bytes, count, &[("root", n, vec![0]), ("swap_1", 256, vec![n])]))
+            .dm(lv_dm("dm-0", "root", "dm-5", n * EXT, &ext4_of(n * EXT)))
+            .dm(lv_dm("dm-1", "swap_1", "dm-5", 256 * EXT, &swap()))
+            .mount_on("dm-0", "/", n * EXT, GIB)
+            .build();
+        let f = fit_by(&v, LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.clone().unwrap();
+        let new_count = (30 * GIB - off - MIB) / EXT;
+        assert_eq!(f.disks[0].part.as_ref().map(|p| p.what.as_str()), Some("LVM (vg0) on LUKS"));
+        assert_eq!(at(&out, &["storage", "dm_devices", "0", "size_bytes"]), 30 * GIB - off);
+        assert_eq!(vg_at(&out, &["physical_volumes", "0", "pe_count"]), new_count);
+        assert_eq!(
+            f.disks[0].lv.as_ref().map(|l| (l.name.as_str(), l.new_bytes)),
+            Some(("vg0/root", (n + new_count - count) * EXT))
+        );
+        assert_eq!(at(&out, &["storage", "dm_devices", "1", "size_bytes"]), (n + new_count - count) * EXT);
+        // The partition's LUKS content (its offset) as it was.
+        assert_eq!(
+            v.at(&["storage", "disks", "0", "partitions", "0", "content"]),
+            out.at(&["storage", "disks", "0", "partitions", "0", "content"])
+        );
+        // The resume guards' view of it.
+        let a = fill_lv_at(&v, "vda").unwrap();
+        assert_eq!(
+            (a.full(), a.part.as_str(), a.pv_dev.as_str(), a.luks, a.bytes),
+            ("vg0/root".to_string(), "vda1", "dm-5", true, n * EXT)
+        );
+        let a = fill_lv_at(&out, "vda").unwrap();
+        assert_eq!(a.bytes, (n + new_count - count) * EXT);
+        // The screen's "inside LUKS on vda1".
+        let g = verdict(&v, "vda", "sdb", LV_BIGGER).grow.unwrap().lv.unwrap();
+        assert!(g.possible && g.luks, "{g:?}");
+    }
+
+    /// A linear root beside a thin pool: the root takes the new extents,
+    /// the pool keeps its size (fill gives them to the pool, as before).
+    #[test]
+    fn fill_lv_leaves_a_thin_pool_beside_a_linear_root() {
+        let root = 3000;
+        let g = vg(
+            "vda1",
+            20 * G * 512,
+            5119,
+            &[("root", root, vec![0]), ("pool_tdata", 1000, vec![root]), ("pool_tmeta", 16, vec![root + 1000])],
+        );
+        let pool = format!(
+            r#", {{"name": "pool", "id": "bkoLVM-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 1000, "type": "thin-pool", "pool": "pool_tdata", "metadata": "pool_tmeta"}}], "data_used_bytes": 0}},
+                {{"name": "thin1", "id": "bkoLVM-0000-0000-0000-0000-0000-00000a", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 500, "type": "thin", "thin_pool": "pool"}}]}}]}}"#,
+            1000 * EXT,
+            500 * EXT
+        );
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(format!("{}{pool}", g.strip_suffix("]}").unwrap()))
+            .dm(lv_dm("dm-0", "root", "vda1", root * EXT, &ext4_of(root * EXT)))
+            .mount_on("dm-0", "/", root * EXT, GIB)
+            .build();
+        let f = fit_by(&v, LV_BIGGER, By::FillLv);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let out = f.v.unwrap();
+        assert_eq!(f.disks[0].lv.as_ref().map(|l| l.new_bytes), Some((root + LV_GAIN) * EXT));
+        for i in ["1", "2", "3", "4"] {
+            assert_eq!(
+                v.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", i]),
+                out.at(&["storage", "lvm", "volume_groups", "0", "logical_volumes", i]),
+                "LV {i}"
+            );
+        }
+        // fill: the pool takes them, the root keeps its size.
+        let f = fit_by(&v, LV_BIGGER, By::Fill);
+        assert!(f.disks[0].stays.as_deref().is_some_and(|x| x.contains("thin pool")), "{:?}", f.disks[0]);
+    }
+
+    /// fill-lv's refusals: never the partition alone, never another LV.
+    #[test]
+    fn fill_lv_refusals() {
+        // A smaller disk.
+        let (d, _) = lv_disk(&ext4_of, "root", "/", false, 0);
+        let v = d.build();
+        let r = lv_refused(&v, (LVM_TOTAL - G) * 512);
+        assert!(r.contains("only grows, and the target is 1 GiB smaller; --fit vda=fill shrinks"), "{r}");
+        // No LVM on the largest.
+        let (total, d) = one_root(4 * GIB);
+        let r = lv_refused(&d.build(), (total + 30 * G) * 512);
+        assert!(r.contains("vda1 holds ext4, not LVM: --fit vda=fill grows it"), "{r}");
+        // A filesystem that didn't fill its LV keeps its size.
+        let (d, _) = lv_disk(&|b| ext4((b - GIB) / 4096, Some(1000)), "root", "/", false, 0);
+        let r = lv_refused(&d.build(), LV_BIGGER);
+        assert!(r.contains("the ext4 on vg0/root was ") && r.contains(" LV at the backup, so it keeps its size"), "{r}");
+        // The largest, without /, is swap: no fall back.
+        let n = 5119 - 256;
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(vg("vda1", 20 * G * 512, 5119, &[("swap_1", n, vec![0]), ("root", 256, vec![n])]))
+            .dm(lv_dm("dm-0", "swap_1", "vda1", n * EXT, &swap()))
+            .dm(lv_dm("dm-1", "root", "vda1", 256 * EXT, &ext4_of(256 * EXT)))
+            .build();
+        let r = lv_refused(&v, LV_BIGGER);
+        assert!(r.contains("vg0/swap_1 holds swap"), "{r}");
+        // A tie, without /.
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(vg("vda1", 20 * G * 512, 5118, &[("a", 2559, vec![0]), ("b", 2559, vec![2559])]))
+            .dm(lv_dm("dm-0", "a", "vda1", 2559 * EXT, &ext4_of(2559 * EXT)))
+            .dm(lv_dm("dm-1", "b", "vda1", 2559 * EXT, &ext4_of(2559 * EXT)))
+            .build();
+        let r = lv_refused(&v, LV_BIGGER);
+        assert!(r.contains("vg0/a and vg0/b are the same size"), "{r}");
+        // A thin root: the pool takes the room with fill.
+        let g = vg("vda1", 20 * G * 512, 5119, &[("pool_tdata", 4000, vec![0]), ("pool_tmeta", 16, vec![4000])]);
+        let thin = format!(
+            r#", {{"name": "pool", "id": "bkoLVM-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 4000, "type": "thin-pool", "pool": "pool_tdata", "metadata": "pool_tmeta"}}], "data_used_bytes": 0}},
+                {{"name": "root", "id": "bkoLVM-0000-0000-0000-0000-0000-00000a", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 2000, "type": "thin", "thin_pool": "pool"}}]}}]}}"#,
+            4000 * EXT,
+            2000 * EXT
+        );
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(format!("{}{thin}", g.strip_suffix("]}").unwrap()))
+            .dm(lv_dm("dm-0", "root", "vda1", 2000 * EXT, &ext4_of(2000 * EXT)))
+            .mount_on("dm-0", "/", 2000 * EXT, GIB)
+            .build();
+        let r = lv_refused(&v, LV_BIGGER);
+        assert!(r.contains("/ is on thin LV vg0/root; the new room goes to its pool with --fit vda=fill"), "{r}");
+        // ... and the verdict says so in grow.lv, fill still growing.
+        let g = verdict(&v, "vda", "sdb", LV_BIGGER).grow.unwrap();
+        assert!(g.possible);
+        let lv = g.lv.unwrap();
+        assert!(!lv.possible && lv.to_bytes.is_none());
+        assert!(lv.why.as_deref().is_some_and(|w| w.contains("/ is on thin LV vg0/root")), "{lv:?}");
+        // raid1: version 1 grows a linear LV.
+        let (d, _) = lv_disk(&ext4_of, "root", "/", false, 0);
+        let v = crate::json::parse(
+            &d.build()
+                .compact()
+                .replacen(r#""type":"striped","stripe_count":1"#, r#""type":"raid1","stripe_count":1"#, 1),
+        )
+        .unwrap();
+        let r = lv_refused(&v, LV_BIGGER);
+        assert!(r.contains("vg0/root is a raid1 LV, and version 1 grows a linear LV"), "{r}");
+        // The origin of a classic snapshot.
+        let n = 5119 - 256 - 100;
+        let g = vg("vda1", 20 * G * 512, 5119, &[("root", n, vec![0]), ("swap_1", 256, vec![n]), ("snap", 100, vec![n + 256])]);
+        let snap = r#", {"name": "snapshot0", "id": "bkoLVM-0000-0000-0000-0000-0000-00000b", "status": ["READ"], "flags": [],
+                 "segments": [{"start_extent": 0, "extent_count": 4763, "type": "snapshot", "chunk_size": 8, "origin": "root", "cow_store": "snap"}]}]}"#;
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(format!("{}{snap}", g.strip_suffix("]}").unwrap()))
+            .dm(lv_dm("dm-0", "root", "vda1", n * EXT, &ext4_of(n * EXT)))
+            .mount_on("dm-0", "/", n * EXT, GIB)
+            .build();
+        let r = lv_refused(&v, LV_BIGGER);
+        assert!(r.contains("vg0/root is the origin of a snapshot, and version 1 grows a linear LV"), "{r}");
+        // Two PVs.
+        let (d, _) = lv_disk(&ext4_of, "root", "/", false, 0);
+        let two = d.build().compact().replacen(
+            r#""device":"vda1"}]"#,
+            r#""device":"vda1"},{"name":"pv1","id":"bkoLVM-0000-0000-0000-0000-0000-00000c","device_hint":"/dev/vdb1","dev_size_bytes":1073741824,"pe_start_bytes":1048576,"pe_count":255,"status":["ALLOCATABLE"],"device":"vdb1"}]"#,
+            1,
+        );
+        assert_ne!(two, d.build().compact(), "the second PV went in");
+        let f = fit_by(&crate::json::parse(&two).unwrap(), LV_BIGGER, By::FillLv);
+        assert_eq!(f.problems[0].str_field("reason"), Some("multi_device"), "{:?}", f.problems);
+        // Less than a MiB more: nothing grows, so fill-lv is refused.
+        let (d, _) = lv_disk(&ext4_of, "root", "/", false, 0);
+        let r = lv_refused(&d.build(), (LVM_TOTAL + 1024) * 512);
+        assert!(r.contains("no logical volume grows"), "{r}");
     }
 
     #[test]

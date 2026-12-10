@@ -248,6 +248,10 @@ class Judge(unittest.TestCase):
         v, why, _ = l1.judge(hw(), "linux", False, "uefi: no match for [b'x'] (see x.log)\n", b"GRUB loading\nerror: out of memory\n", 0, self.F)
         self.assertEqual(why, "timed out waiting on the console (the menu, a prompt or a check's line); its last line: "
                               "'error: out of memory'")
+        # a panic that stopped the boot (Haiku's kdebug waits) beats the timeout it caused
+        log = b"[=3hPANIC: did not find any boot partitions! \r\n 4 ffff (+ 240) <kernel_x86_64> panic() + 0xb7\r\nkdebug> "
+        v, why, _ = l1.judge(hw(), "haiku", False, "uefi: no match for [b'x'] (see x.log)\n", log, 0, self.F)
+        self.assertEqual(why, "console: [=3hPANIC: did not find any boot partitions! (then the timeout)")
         v, why, _ = l1.judge(hw(cpus=4), "linux", False, "ro-boot-zoo: FAIL p3 (ntfs) 2 blocks\n", self.OK, 0, self.F)
         self.assertEqual(why, "ro-boot-zoo: FAIL p3 (ntfs) 2 blocks")
         v, why, _ = l1.judge(hw(cpus=4), "linux", True, "", self.OK, 4096, self.F)

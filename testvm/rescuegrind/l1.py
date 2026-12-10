@@ -88,7 +88,7 @@ GIB = 1 << 30
 # line on the console"), Linux's and the BSDs'.  Checked on the serial log by the host (lines
 # that are not BKO-CHECK results), and in the guest by l1-kernel-log.
 OOPS = re.compile(rb"Oops:|BUG: |blocked for more than \d+ seconds|soft lockup - CPU|Call Trace:|Fatal trap \d|"
-                  rb"(?:^|\] )panic: |uvm_fault\(|kernel page fault", re.M)
+                  rb"(?:^|\] )panic: |uvm_fault\(|kernel page fault|PANIC: ", re.M)
 CHECK_LINE = re.compile(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n")
 # The platforms' checks of the console and the root shells on the screen's virtual terminals:
 # with vga none there is no screen, so their FAIL is noted, not counted (every other check is).
@@ -128,7 +128,10 @@ KLOG_PATTERN = "Oop[s]:|BU[G]: |blocked for mor[e] than|soft locku[p] - CPU|Call
 # The release boot: the device of the first serial port, which the shell on the screen writes
 # its marker to (the screen has no text a host can read).
 SERIAL_DEV = {"linux": "/dev/ttyS0", "freebsd": "/dev/ttyu0", "netbsd": "/dev/tty00", "openbsd": "/dev/tty00",
-              "dragonfly": "/dev/ttyd0", "illumos": "/dev/term/a", "haiku": "/dev/ports/pc_serial0"}
+              "dragonfly": "/dev/ttyd0", "illumos": "/dev/term/a",
+              # (Haiku's serial port is the serial console's alone, "Device/File/Resource busy" to
+              # anyone else; /dev/dprintf writes to the kernel's debug output, the same port)
+              "haiku": "/dev/dprintf"}
 # Images with key access (stick/add-ssh-key.sh): Linux and FreeBSD.
 KEY_ACCESS = ("linux", "freebsd")
 # The US keyboard's QEMU qcodes for what the release boot types.
@@ -433,10 +436,13 @@ def judge(hw, plat, ok, boot_out, log, blank_written, failure, notes=None):
     fl = failure_line(log, failure)
     if fl:
         why.append(f"boot FAILED: {fl}")
+    oops = oops_lines(log)
     for line in boot_out.splitlines():
         m = re.match(r"(bios|uefi): (.*?)(?: \(see [^)]*\))?$", line)
         if m and not m[2].startswith("low memory"):
-            if m[2].startswith("no match for"):
+            if m[2].startswith("no match for") and oops:
+                why.append(f"console: {oops[0]} (then the timeout)")
+            elif m[2].startswith("no match for"):
                 tail = [x for x in log.decode(errors="replace").splitlines() if x.strip()]
                 why.append("timed out waiting on the console (the menu, a prompt or a check's line); its last line: "
                            + (repr(tail[-1].strip()[:120]) if tail else "(none)"))
@@ -456,7 +462,7 @@ def judge(hw, plat, ok, boot_out, log, blank_written, failure, notes=None):
             notes.append(f"check {n} FAIL under vga none (no screen): not counted")
         elif not good:
             why.append(f"check {n} FAIL: {d[:160]}")
-    for line in oops_lines(log):
+    for line in oops:
         why.append(f"console: {line}")
     if not checks and not why:
         why.append("no checks ran")

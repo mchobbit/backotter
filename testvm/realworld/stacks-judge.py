@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""stick-stacks judge (20261210b): one stick backup of a stacks guest, restored twice, by the
+OLD bko-holt and by the NEW one, every tree recorded with fsmeta.py and dumped, then judged.
+
+Usage: stacks-judge.py run TEST_IMG GUEST WORK_DIR OUT_DIR --old OLD_HOLT --new NEW_HOLT
+                           [--vms DIR] [--port N] [--work-max GIB]
+       stacks-judge.py compare OUT_DIR [--json OUT.json]
+
+run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the records in OUT_DIR):
+  boot O  GUEST's disks (overlays) beside a stick, opened read-only by OLD's `bko-holt source
+          open` and dumped in a chroot as bko-stick-lib's chroot_dump does (dump-src-oldopen),
+          closed; how many bytes each overlay took is logged (an md bitmap's rewrite: F2/E1);
+  boot A  the same with NEW: the source recorded (fsmeta-src, the ESP copies' records
+          fsmeta-src-esp-KEY, dump-src), closed, then bko-stick-backup's first backup of
+          GUEST (stick-backup-qemu.py's stack_run: NEW on the stick, this checkout's
+          scripts), its checks as Q35's;
+  boot B  for H in OLD, NEW: bko-stick-restore (H in BACKOTTER's backotter/bin, where
+          copy_tools takes it, and in /usr/local/bin) onto blank disks of the guest's
+          serials and sizes, --passphrase-file as Q40 gives it; its RESULT, D8's compare and
+          root-compare kept; then the restored disks, before they ever boot, opened
+          read-only by NEW and recorded as boot A recorded the source (fsmeta-H,
+          fsmeta-H-esp-KEY, dump-H); the restored disks deleted.
+The source is never booted: every record of it reads the same bytes.  Nothing outside
+WORK_DIR and OUT_DIR is written; WORK_DIR is emptied at the end unless the run failed
+(--keep is the caller's: move WORK_DIR to /bkoscratch then).
+
+compare (anywhere with python3; testvm/compare/fsmeta.py and testvm/holttest1d/judge.py):
+  1. judge.py fs SRC NEW (fsjudge: what load's boot stage writes excused, judge.py's
+     BOOT_STAGE) and judge.py fs SRC OLD, each with its DIFF lines;
+  2. OLD against NEW (fsmeta.differences): each difference sorted as
+       intended   a path of a change named for the guest (INTENDED) where NEW has the
+                  source's metadata (no difference between SRC and NEW there);
+       boot stage a rule of BOOT_STAGE for that kind and path (each restore's own time);
+       unexpected anything else;
+  3. the ESP copies (esp_copy, E2) of SRC and NEW, fsmeta compare;
+  4. the dumps: judge.py SRC NEW and OLD NEW (layout: md members and slots, E1), and
+     judge.py on the source as OLD opened it and as NEW opened it.
+Exit 0 when NEW's fsjudge passes, nothing unexpected is between OLD and NEW and the dumps
+agree; 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TESTVM = os.path.dirname(HERE)
+FSMETA = os.path.join(TESTVM, "compare", "fsmeta.py")
+JUDGE = os.path.join(TESTVM, "holttest1d", "judge.py")
+SBQ = os.path.join(HERE, "stick-backup-qemu.py")
+
+# What 20261210's decisions change in a restore, by guest (path regexes on fsmeta's
+# paths, relative to the root, "." for the root itself).  Any kind of difference there
+# is intended, if NEW has the source's metadata at that path.
+E3 = (r"^(\.snapshots/\d+/snapshot/)?\.bko-holt(/source-open\.json)?$", "E3: /.bko-holt/source-open.json left out")
+INTENDED: dict[str, list[tuple[str, str]]] = {
+    "rocky10-raid5": [E3],
+    "ubuntu26-raid": [E3, (r"^run(/.*)?$", "E2: the root's own /run")],
+    "ubuntu26-luks": [E3],
+    "leap16": [E3, (r"^(\.snapshots/1/snapshot/)?(\.snapshots|home|var|opt|root|srv|usr/local|usr|boot|boot/efi|"
+                    r"boot/grub2|boot/grub2/i386-pc|boot/grub2/x86_64-efi)$", "E4: the alias's mount-point dirs")],
+    "solus49": [E3],
+    "void-zbm-enc": [E3, (r"^run$", "N3: /run's times kept"), (r"^run/bko-be(/.*)?$", "N3: no /run/bko-be")],
+}
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S ") + msg, flush=True)
+
+
+def load(name: str, path: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+# ---- run --------------------------------------------------------------------------------
+
+# The BKOS disks opened read-only by /run/jrec/bin/bko-holt, recorded under LABEL in
+# /run/jrec/out, closed again.  FSMETA=1: fsmeta.py of the tree and of each ESP copy
+# mounted outside it ("extra" entries with "at"), before the chroot dump.
+RECORD = r"""set -u
+J=/run/jrec; O=$J/out; mkdir -p -m 700 $J $O $J/bin
+findmnt -rn $J/bin >/dev/null || mount -t tmpfs -o mode=700,size=256M tmpfs $J/bin
+install -m 755 /tmp/jrec-holt $J/bin/bko-holt
+H=$J/bin/bko-holt; L=LABEL; S=/mnt/bko-src
+disks=; only=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks="$disks --disk /dev/$n"; only="$only --only-disk /dev/$n"; done
+keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
+$H --version | head -n 1
+$H source open $disks $keys --altroot $S --json >$O/open-$L.json; rc=$?
+echo "open=$rc"
+if [ $rc -eq 0 ]; then
+    if [ FSMETA = 1 ]; then
+        python3 /tmp/fsmeta.py record $S $O/fsmeta-$L.json.gz >$O/fsmeta-$L.log 2>&1; echo "fsmeta=$?"
+        python3 - $O/open-$L.json >$O/esps-$L.txt <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for e in d.get("extra") or []:
+    if e.get("at"):
+        print(e["target"].rstrip("/").rsplit("/", 1)[-1], e["at"])
+EOF
+        while read -r key at; do
+            python3 /tmp/fsmeta.py record "$at" $O/fsmeta-$L-esp-$key.json.gz >>$O/fsmeta-$L.log 2>&1; echo "esp $key=$?"
+        done <$O/esps-$L.txt
+    fi
+    ok=1
+    for b in dev proc sys run; do mount --rbind --make-rslave /$b $S/$b || ok=0; done
+    if [ $ok = 1 ]; then
+        env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot $S $H dump $only >$O/dump-$L.json 2>$O/dump-$L.err; echo "dump=$?"
+    else
+        echo "dump=bind-failed"
+    fi
+    for b in run sys proc dev; do findmnt -rn $S/$b >/dev/null && umount --recursive $S/$b; done
+else
+    head -c 3000 $O/open-$L.json
+fi
+$H source close --json >$O/close-$L.json; echo "close=$?"
+"""
+
+
+def run(a: argparse.Namespace) -> int:
+    q = load("sbq", SBQ)
+    os.makedirs(a.work, exist_ok=True)
+    os.makedirs(a.out, exist_ok=True)
+    w, g = os.path.abspath(a.work), a.guest
+    gdir = os.path.join(a.vms, g)
+    ns = argparse.Namespace(img=os.path.abspath(a.img), work=w, key=f"{w}/stick_key", vars=f"{w}/vars.fd",
+                            vms=os.path.abspath(a.vms), holt=os.path.abspath(a.new), port=a.port,
+                            keep_failed=False, keep_max=None, work_max=a.work_max, save_repos=None,
+                            stack_guests=None, roundtrip_guests=None, holt_only_disk=True)
+    ns.holt_sha = subprocess.run(["sha256sum", ns.holt], capture_output=True, text=True, check=True).stdout.split()[0]
+    res = q.Results(w)
+    q.JANITOR = jan = q.Janitor(ns, res)
+    jan.case = "J"
+    holts = {"old": os.path.abspath(a.old), "new": os.path.abspath(a.new)}
+    for k, p in holts.items():
+        sha = subprocess.run(["sha256sum", p], capture_output=True, text=True, check=True).stdout.split()[0]
+        log(f"{k} bko-holt {p}: sha256 {sha}")
+    summary: dict = {"guest": g, "holts": holts, "steps": {}}
+
+    def step(name: str, ok: bool, what: str) -> bool:
+        res.check("J", ok, f"{name}: {what}")
+        summary["steps"][name] = {"ok": ok, "what": what}
+        return ok
+
+    # The stick: the image with an SSH key and NEW in BACKOTTER, as a 64 GiB qcow2.
+    raw = f"{w}/stick.raw"
+    if not os.path.exists(f"{w}/rt-stick0.qcow2"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ns.key], check=True)
+        subprocess.run(["cp", "--sparse=always", ns.img, raw], check=True)
+        subprocess.run([q.ADD_KEY, raw, ns.key + ".pub"], check=True, capture_output=True)
+        q.put_holt(raw, ns.holt)
+        q.qimg("convert", "-O", "qcow2", raw, f"{w}/rt-stick0.qcow2")
+        q.qimg("resize", "-q", f"{w}/rt-stick0.qcow2", "64G")
+        os.remove(raw)
+    shutil.copy(f"{q.OVMF}/{q.VARS}", ns.vars)
+    disks = q.spike().guest_disks(gdir, g)
+
+    def scp(vm, *files: str) -> None:
+        subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), *files,
+                        "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
+
+    def record(vm, label: str, holt: str, fsmeta: bool) -> bool:
+        """The BKOS disks opened by HOLT, recorded as LABEL, the files fetched to OUT_DIR."""
+        tmp = f"{w}/jrec-holt"
+        shutil.copy(holt, tmp)
+        scp(vm, FSMETA)
+        subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), tmp,
+                        "backotter@127.0.0.1:/tmp/jrec-holt"], check=True, capture_output=True)
+        os.remove(tmp)
+        r = vm.root(RECORD.replace("LABEL", label).replace("FSMETA", "1" if fsmeta else "0"), 7200)
+        with open(f"{a.out}/record-{label}.out", "w") as f:
+            f.write(r.stdout + r.stderr)
+        want = ["open", "dump", "close"] + (["fsmeta"] if fsmeta else [])
+        ok = all(f"{s}=0" in r.stdout for s in want) and not re.search(r"^esp \S+=[1-9]", r.stdout, re.M)
+        names = vm.root("ls /run/jrec/out").stdout.split()
+        for n in names:
+            if n.endswith((".json", ".gz", ".err", ".log", ".txt")):
+                q.fetch(vm, f"/run/jrec/out/{n}", f"{a.out}/{n}")
+        vm.root("rm -rf /run/jrec/out")
+        return step(f"record {label}", ok, f"opened by {os.path.basename(holt)}, recorded"
+                    f"{' (fsmeta, dump)' if fsmeta else ' (dump)'}, closed: "
+                    + " ".join(x for x in r.stdout.split() if re.match(r"^(open|fsmeta|dump|close|esp)", x) or "=" in x)[:300])
+
+    ok = True
+    try:
+        # Boot O: the source as OLD opens it.
+        tag = f"{w}/j-{g}"
+        ov = {i: q.overlay(f"{tag}-o{i}.qcow2", d) for i, d in enumerate(disks)}
+        vm = q.VM(ns, f"J-{g}-oldopen", [q.usb("stick", q.overlay(f"{tag}-ostick.qcow2", f"{w}/rt-stick0.qcow2"))]
+                  + [q.bkos(i, p) for i, p in ov.items()])
+        try:
+            if step("boot O", vm.wait_ssh(), "the stick boots"):
+                vm.inject()
+                q.put_keys(vm, gdir)
+                ok &= record(vm, "src-oldopen", holts["old"], fsmeta=False)
+        finally:
+            vm.stop()
+        writes = {i: q.own_data(p) for i, p in ov.items()}
+        summary["oldopen_overlay_bytes"] = writes
+        log(f"   OLD's open: overlay bytes per disk {writes}")
+        for p in list(ov.values()) + [f"{tag}-ostick.qcow2"]:
+            os.remove(p)
+
+        # Boot A: the source as NEW opens it, recorded, then the backup.
+        def during(vm, names):
+            nonlocal ok
+            ok &= record(vm, "src", holts["new"], fsmeta=True)
+        facts, out = q.stack_run(ns, res, "J", g, during=during, stick_base=f"{w}/rt-stick0.qcow2",
+                                 want_extra=dict(q.STACKS).get(g, ()))
+        with open(f"{a.out}/backup.out", "w") as f:
+            f.write(out)
+        summary["backup_facts"] = {k: facts.get(k) for k in ("id", "tags", "snapshots")}
+        if not step("backup", bool(facts.get("id")), f"NEW's backup, snapshot {facts.get('id')}"):
+            return 1
+
+        # Boots B: the restores.
+        stick = f"{w}/j-{g}-stick.qcow2"
+        for k in ("old", "new"):
+            rtag = f"{tag}-{k}"
+            blanks = {}
+            for i, d in enumerate(disks):
+                blanks[i] = f"{rtag}-r{i}.qcow2"
+                q.qimg("create", "-q", "-f", "qcow2", blanks[i], str(q.virtual_size(d)))
+            vars_fd = f"{rtag}-vars.fd"
+            shutil.copy(f"{q.OVMF}/{q.VARS}", vars_fd)
+            vm = q.VM(ns, f"J-{g}-{k}", [q.usb("stick", q.overlay(f"{rtag}-stick.qcow2", stick))]
+                      + [q.bkos(i, p) for i, p in blanks.items()], uefi=q.guest_uefi(gdir), vars_file=vars_fd)
+            try:
+                if not step(f"boot B {k}", vm.wait_ssh(), "the stick boots"):
+                    ok = False
+                    continue
+                vm.inject()
+                q.put_keys(vm, gdir)
+                # H in BACKOTTER's backotter/bin (copy_tools) and /usr/local/bin.
+                shutil.copy(holts[k], f"{w}/jrec-holt")
+                subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port),
+                                f"{w}/jrec-holt", "backotter@127.0.0.1:/tmp/restore-holt"], check=True, capture_output=True)
+                os.remove(f"{w}/jrec-holt")
+                put = vm.root(q.STICK_DEV + "; ! findmnt -rn -S ${s}3 >/dev/null || { echo BACKOTTER-mounted; exit 9; }; "
+                              "mkdir -p /mnt/jcfg && mount -t vfat ${s}3 /mnt/jcfg && "
+                              "cp /tmp/restore-holt /mnt/jcfg/backotter/bin/bko-holt && sync && umount /mnt/jcfg && "
+                              "install -m 755 /tmp/restore-holt /usr/local/bin/bko-holt && "
+                              "sha256sum /usr/local/bin/bko-holt")
+                step(f"holt {k}", put.returncode == 0, f"{k} bko-holt put on the stick: {put.stdout.split()[:1]}")
+                rc, rout = vm.restore_tool("J", "--password-file /run/sbk-pw" + q.restore_key_args(gdir), "ERASE\n", 14400)
+                with open(f"{a.out}/restore-{k}.out", "w") as f:
+                    f.write(rout)
+                files = ("RESULT", "compare.txt", "compare-unexpected.txt", "compare-expected.txt", "root-compare.txt",
+                         "status.txt")
+                vm.root("d=$(ls -d /run/backotter/stick-restore/2*/ | tail -n 1); mkdir -p -m 700 /run/jout && "
+                        f"for n in {' '.join(files)}; do [ -f \"$d$n\" ] && cp \"$d$n\" /run/jout/; done; true")
+                for n in files:
+                    q.fetch(vm, f"/run/jout/{n}", f"{a.out}/restore-{k}-{n}")
+                vm.root("rm -rf /run/jout")
+                m = re.search(q.COMPARED, rout)
+                hsha = subprocess.run(["sha256sum", holts[k]], capture_output=True, text=True).stdout.split()[0]
+                used = re.search(r"bko-holt: from BACKOTTER's backotter/bin", rout) is not None and hsha in rout
+                summary.setdefault("restores", {})[k] = {"rc": rc, "pass": "RESULT: PASS" in rout,
+                                                        "d8": m.group(0) if m else None, "holt_from_backotter": used}
+                step(f"restore {k}", "every stage is done" in open(f"{a.out}/restore-{k}-status.txt", errors="replace").read()
+                     if os.path.exists(f"{a.out}/restore-{k}-status.txt") else False,
+                     f"exit {rc}, {'PASS' if 'RESULT: PASS' in rout else 'not PASS'}, D8 {m.group(0) if m else '?'}, "
+                     f"holt from BACKOTTER: {used}; load's every stage done")
+                ok &= record(vm, k, holts["new"], fsmeta=True)
+            finally:
+                vm.stop()
+            for p in list(blanks.values()) + [f"{rtag}-stick.qcow2", vars_fd]:
+                if os.path.exists(p):
+                    os.remove(p)
+    except q.WorkFull as e:
+        step("bound", False, str(e))
+        ok = False
+    finally:
+        for v in q.VM.running:
+            if v.proc.poll() is None:
+                v.proc.kill()
+                v.proc.wait()
+        jan.stop.set()
+        summary["peak_gib"] = round(jan.peak / 2**30, 2)
+        summary["fails"] = res.fails.get("J", [])
+        with open(f"{a.out}/run.json", "w") as f:
+            json.dump(summary, f, indent=1)
+        log(f"peak use of WORK_DIR: {jan.peak / 2**30:.1f} GiB")
+        shutil.copy(f"{w}/results.txt", f"{a.out}/results.txt") if os.path.exists(f"{w}/results.txt") else None
+        for f in glob.glob(f"{w}/console-*.log") + glob.glob(f"{w}/ssh-*.log") + glob.glob(f"{w}/J.out"):
+            shutil.copy(f, a.out)
+        if ok and not res.fails.get("J"):
+            for f in glob.glob(f"{w}/*"):
+                if os.path.isfile(f):
+                    os.remove(f)
+    return 0 if ok and not res.fails.get("J") else 1
+
+
+# ---- compare ----------------------------------------------------------------------------
+
+def rec(out: str, name: str) -> str | None:
+    p = os.path.join(out, f"fsmeta-{name}.json.gz")
+    return p if os.path.exists(p) else None
+
+
+def judge_fs(src: str, dst: str) -> tuple[int, list[str], str]:
+    r = subprocess.run([sys.executable, JUDGE, "fs", FSMETA, src, dst], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    return r.returncode, [ln for ln in lines if ln.startswith("DIFF")], (lines[-1] if lines else r.stderr[-300:])
+
+
+def compare(a: argparse.Namespace) -> int:
+    out = a.out
+    run_json = json.load(open(os.path.join(out, "run.json")))
+    g = run_json["guest"]
+    fm = load("fsmeta", FSMETA)
+    jd = load("judge", JUDGE)
+    res: dict = {"guest": g, "checks": {}}
+    good = True
+
+    def check(name: str, ok: bool, what: str) -> None:
+        nonlocal good
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {what}")
+        res["checks"][name] = {"ok": ok, "what": what}
+        good = good and ok
+
+    src, old, new = rec(out, "src"), rec(out, "old"), rec(out, "new")
+    if not (src and old and new):
+        check("records", False, f"fsmeta records: src {src}, old {old}, new {new}")
+        return 1
+    # 1. fsjudge.
+    for k, p in (("new", new), ("old", old)):
+        rc, diffs, last = judge_fs(src, p)
+        res[f"fsjudge_{k}"] = {"rc": rc, "diffs": diffs[:200], "last": last}
+        if k == "new":
+            check("fsjudge src new", rc == 0, f"judge.py fs: {last}")
+        else:
+            print(f"info fsjudge src old: rc {rc}: {last}")
+        for ln in diffs[:25]:
+            print(f"     {k}: {ln}")
+    S, O, N = fm.load_record(src), fm.load_record(old), fm.load_record(new)
+    sn = fm.differences(S, N)
+    so = fm.differences(S, O)
+    sn_pairs = {(k, p) for k, v in sn.items() for p in v}
+    so_pairs = {(k, p) for k, v in so.items() for p in v}
+    sn_paths = {p for _, p in sn_pairs}
+    # 2. OLD against NEW, each (kind, path) by cause.  A snapper default root's alias
+    # (.snapshots/N/snapshot/X is X's subvolume) is held to BOOT_STAGE as X.
+    on = fm.differences(O, N)
+    rules = [(re.compile(r), why) for r, why in INTENDED.get(g, [])]
+    alias = re.compile(r"^\.snapshots/\d+/snapshot/")
+    by: dict[str, dict[str, list[str]]] = {"intended": {}, "boot stage": {}, "both differ from the source": {},
+                                          "unexpected": {}}
+    whys: dict[str, int] = {}
+    for kind, paths in on.items():
+        for p in paths:
+            hit = next((why for r, why in rules if r.search(p)), None)
+            q = alias.sub("", p)
+            if hit and (kind, p) not in sn_pairs:
+                where = "intended"
+                whys[hit] = whys.get(hit, 0) + 1
+            elif any(kind in kinds and (re.search(r, p) or re.search(r, q)) for r, kinds, _ in jd.BOOT_STAGE):
+                where = "boot stage"
+            elif (kind, p) in sn_pairs and (kind, p) in so_pairs:
+                where = "both differ from the source"
+            else:
+                where = "unexpected"
+            by[where].setdefault(kind, []).append(p)
+    n = {k: sum(map(len, v.values())) for k, v in by.items()}
+    res["old_new"] = {k: {kind: {"count": len(v), "paths": v[:40]} for kind, v in d.items()} for k, d in by.items()}
+    res["intended_by_change"] = whys
+    check("old vs new", not by["unexpected"], f"{n['intended']} intended ({whys}), {n['boot stage']} the boot stage's, "
+          f"{n['both differ from the source']} where both restores differ from the source (each its own way), "
+          f"{n['unexpected']} unexpected")
+    for label, key in (("intended", "intended"), ("boot stage", "boot stage"), ("both", "both differ from the source"),
+                       ("UNEXPECTED", "unexpected")):
+        for kind, paths in sorted(by[key].items()):
+            print(f"     {label:10} {kind:18} {len(paths):6}  e.g. {', '.join(repr(p) for p in paths[:6])}")
+    # NEW against the source, every difference (fsjudge excuses some by its own rules).
+    res["src_new_all"] = {k: v[:40] for k, v in sn.items()}
+    for kind, paths in sorted(sn.items()):
+        print(f"     src-new    {kind:18} {len(paths):6}  e.g. {', '.join(repr(p) for p in paths[:6])}")
+    # Each intended change seen where it should be, NEW as the source.
+    for r, why in INTENDED.get(g, []):
+        rx = re.compile(r)
+        in_src = sorted(p for p in S if rx.search(p))
+        new_bad = sorted({p for p in sn_paths if rx.search(p)})
+        res.setdefault("intended_paths", {})[why] = {"in_source": in_src[:40], "new_differs": new_bad[:40]}
+        print(f"info {why}: {len(in_src)} source path(s); NEW differs from the source at {len(new_bad)}: {new_bad[:8]}")
+    # 3. The ESP copies.
+    for p in sorted(glob.glob(os.path.join(out, "fsmeta-src-esp-*.json.gz"))):
+        key = p.split("fsmeta-src-esp-")[1].removesuffix(".json.gz")
+        for k in ("new", "old"):
+            q = os.path.join(out, f"fsmeta-{k}-esp-{key}.json.gz")
+            if not os.path.exists(q):
+                check(f"esp copy {key} {k}", False, "no record of the restored copy")
+                continue
+            d = {kind: v for kind, v in fm.differences(fm.load_record(p), fm.load_record(q)).items()
+                 if not kind.startswith("atime")}
+            if k == "new":
+                check(f"esp copy {key}", not d, f"NEW's restored ESP copy against the source's: "
+                      f"{ {kind: v[:3] for kind, v in d.items()} or 'the same (atimes aside)'}")
+            else:
+                print(f"info esp copy {key} old: { {kind: v[:3] for kind, v in d.items()} or 'the same (atimes aside)'}")
+    # 4. The dumps, each normalized first (normalized_dump: kernel names by disk serial,
+    # the disks in serial order, device numbers, udev links and the recording boot's own
+    # firmware and command line left out): the stick that recorded them is not the source.
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="stacks-judge-")
+    pre: set[str] = set()
+    for name, x, y in (("dump src old", "src", "old"), ("dump src new", "src", "new"), ("dump old new", "old", "new"),
+                       ("dump src oldopen newopen", "src-oldopen", "src")):
+        px, py = os.path.join(out, f"dump-{x}.json"), os.path.join(out, f"dump-{y}.json")
+        if not (os.path.exists(px) and os.path.getsize(px) and os.path.exists(py) and os.path.getsize(py)):
+            check(name, False, f"no dump ({px} or {py})")
+            continue
+        nx, ny = os.path.join(tmp, f"{x}.json"), os.path.join(tmp, f"{y}.json")
+        dx, dy = normalized_dump(px), normalized_dump(py)
+        json.dump(dx, open(nx, "w"), indent=1)
+        json.dump(dy, open(ny, "w"), indent=1)
+        r = subprocess.run([sys.executable, JUDGE, nx, ny], capture_output=True, text=True)
+        lines = [ln for ln in r.stdout.splitlines() if ln.startswith("DIFF")]
+        md = md_members(dx), md_members(dy)
+        res.setdefault("dumps", {})[name] = {"rc": r.returncode, "diffs": lines[:100], "md": {"a": md[0], "b": md[1]}}
+        if name == "dump src old":
+            pre = set(lines)
+            print(f"info {name}: {len(lines)} DIFF line(s) (the old restore's, against which the new one's are held)")
+            continue
+        if name == "dump src new":
+            same = [ln for ln in lines if ln in pre]
+            res["dumps"][name]["pre_existing"] = same
+            lines = [ln for ln in lines if ln not in pre]
+            for ln in same[:20]:
+                print(f"     pre-existing (the old restore's too) {ln[:250]}")
+        check(name, not lines and md[0] == md[1], f"judge.py {x} {y} (normalized): exit {r.returncode}, {len(lines)} DIFF "
+              f"line(s); md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
+              f"{ {k: v for k, v in md[1].items()} })"[:900])
+        for ln in lines[:20]:
+            print(f"     {ln[:300]}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    res["ok"] = good
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(res, f, indent=1)
+    print(f"judge {g}:", "PASS" if good else "FAIL")
+    return 0 if good else 1
+
+
+def normalized_dump(path: str) -> dict:
+    """A dump with each NVMe disk's kernel name taken from its serial (BKOS1D<J>: nvme<J>n1,
+    partitions too), the disks sorted by serial, and what the recording boot alone decides
+    left out: device numbers, udev links (by-path, by-id of the controller), host.dmi,
+    the stick's kernel command line, generated."""
+    text = open(path).read()
+    d = json.loads(text)
+    canon = {}
+    for x in (d.get("storage") or {}).get("disks") or []:
+        m = re.match(r"^BKOS1D(\d+)$", str(x.get("serial") or ""))
+        k = re.match(r"^nvme(\d+)n1$", str(x.get("name") or ""))
+        if m and k:
+            canon[k.group(1)] = m.group(1)
+    text = re.sub(r"nvme(\d+)n1", lambda m: f"nvme{canon.get(m.group(1), 'X' + m.group(1))}n1", text)
+    d = json.loads(text)
+
+    def strip(v):
+        if isinstance(v, dict):
+            return {k: strip(x) for k, x in v.items() if k not in ("devno", "links", "generated")}
+        if isinstance(v, list):
+            return [strip(x) for x in v]
+        return v
+    d = strip(d)
+    (d.get("host") or {}).pop("dmi", None)
+    (d.get("boot") or {}).pop("cmdline", None)
+    st = d.get("storage") or {}
+    if isinstance(st.get("disks"), list):
+        st["disks"].sort(key=lambda x: str(x.get("serial") or x.get("name")))
+    # Lists whose order is the kernel's enumeration (which NVMe disk came up first).
+    for m in st.get("md_arrays") or []:
+        if isinstance(m.get("slaves"), list):
+            m["slaves"].sort()
+        md = m.get("md") or {}
+        if isinstance(md.get("members"), list):
+            md["members"].sort(key=lambda x: (str(x.get("slot")), str(x.get("device"))))
+    ld = (d.get("boot") or {}).get("loader") or {}
+    if isinstance(ld.get("evidence"), list):
+        ld["evidence"].sort()
+    return d
+
+
+def md_members(d: dict) -> dict:
+    """Each md array's UUID: its members (canonical kernel names) and their slots and states."""
+    out = {}
+    for m in ((d.get("storage") or {}).get("md_arrays") or []):
+        md = m.get("md") or {}
+        out[str(md.get("uuid") or m.get("name"))] = sorted((x.get("device"), x.get("slot"), x.get("state"))
+                                                           for x in md.get("members") or [])
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("img")
+    r.add_argument("guest")
+    r.add_argument("work")
+    r.add_argument("out")
+    r.add_argument("--old", required=True)
+    r.add_argument("--new", required=True)
+    r.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"))
+    r.add_argument("--port", type=int, default=2791)
+    r.add_argument("--work-max", type=float, metavar="GIB")
+    c = sub.add_parser("compare")
+    c.add_argument("out")
+    c.add_argument("--json")
+    a = ap.parse_args()
+    if a.cmd == "run":
+        a.out = os.path.abspath(a.out)
+        return run(a)
+    return compare(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

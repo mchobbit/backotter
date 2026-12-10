@@ -2,7 +2,9 @@
 
 Status: approved by the user 2026-12-10 with every recommendation (D1-D5,
 §13), as written. RG1-1 is done: code built and farm proof PASS on
-cinqcent 2026-12-10 (§15.2). D5's CLAUDE.md change (the `rg1/` branch) is the
+cinqcent 2026-12-10 (§15.2). RG1-2 (L6) is done: `rg l6` and
+`size-budget.tsv`, all seven farm images PASS, the planted swap caught
+(§15.3, §15.4). D5's CLAUDE.md change (the `rg1/` branch) is the
 user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
@@ -207,6 +209,11 @@ Per platform, cheap, every build:
   equality: builds are not reproducible;
 - size: each image within its budget in `rg/size-budget.tsv` (new; seeded
   from today's sizes plus 10 %). Growth past it is a user item.
+
+As built (RG1-2, §15.3): `rg l6 P`; the budget file is
+`testvm/rescuegrind/size-budget.tsv`; the release image's binaries are
+checked from its build's tree listing (`os-tree.txt`), the test image's
+from a boot.
 
 ## 5. Builds: test images in a grind dir
 
@@ -465,7 +472,7 @@ proof, estimate (agent-days).
 | Step | Deliverable | Proof | Est. |
 |---|---|---|---|
 | RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d. **Code done 2026-12-10 (§15.1); farm proof deferred to the user** |
-| RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d |
+| RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d. **Done 2026-12-10: code (§15.3), farm proof PASS (§15.4)** |
 | RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d |
 | RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d |
 | RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d |
@@ -588,3 +595,115 @@ would copy, shared by key. A later step may set T2_WORK in the world if
 strict isolation is wanted. Not yet exercised: the `+img` panel on a grind
 image (t2 skipped it: storage pieces unchanged), refresh builds, `seed`,
 `fanout`.
+
+### 15.3 RG1-2 as built (2026-12-10, Bigfoot, `og1/20261208`)
+
+Commits fb1b70ba (code), 1a5f9b7d (the BSDs' od columns, found by the
+proof), 287896e4 (the RAM dir after a Haiku boot, found by the proof). t2,
+stick/, holt/src, rescue/src and the forks are untouched.
+
+- `rg [--host H] l6 P [--real | --set DIR] [--mode uefi|bios]
+  [--stock-restic PATH] [--run RUN] [--no-boot] [--dry-run]` checks one
+  set: the grind's `images/P`, the farm's (`--real`, read only) or a copy
+  inside the grind world (`--set`; refused outside it or in a real images
+  dir). Off the files: `sums` (each image as its SHA256SUMS and the
+  provenance say), `size` (`testvm/rescuegrind/size-budget.tsv`),
+  `release-bins` (both images' binaries in their build's `os-tree.txt`
+  against `bko-bin.sha256`, img-swap.tsv's bin rows: the release image is
+  never booted), `release-same` (Linux, t2lib's `release_same`), `inputs`
+  (`img_inputs.py digest` now against the provenance's base, bins and tests
+  digests, with the world's inputs and the world's hash cache; a farm set
+  whose inputs moved is STALE, which doesn't fail it; a grind set's FAIL)
+  and `refresh-check` (a refresh's, against its parent among the set's
+  `prev-*`, else the build's own `refresh-check.txt`; a full build SKIPs).
+- Then one boot of the test image, copied into the RAM disk and checked
+  against SHA256SUMS, under `cmp-run.sh --reserve D 4.5`
+  (D = image + 1 GiB; WEAR_TAG `rg1:RUN:l6.P`), by the tree's boot-test.py
+  run from a harness dir of links to the tree's `stick/` in which
+  `P/checks.sh` is the platform's own with L6's lines after it (nothing of
+  stick/ is written; ImgTest2's keys don't move). With `--manifest`:
+  `boot`, `product-checks` (the platform's own checks, reported),
+  `manifest`, `manifest:bins` (t2lib's `check_manifest_bins`), `versions`
+  (`+backotter.N` in both; on Haiku restic-bko must be absent, from
+  `testvm/test2/img/spec.json`), `self-update` (`restic-bko self-update
+  --output` and `rustic-bko self-update`, both through a dead proxy, must
+  exit non-zero as an unknown command or "built without the self-update
+  feature") and `stock-restic` (the guest makes a repository each with
+  restic-bko and rustic-bko of one file, tars and gzips them and types them
+  back as `od` hex lines; the host checks the size, unpacks them, refusing
+  any odd member, and runs its stock restic, which must not be a BackOtter
+  build: `check --read-data`, `ls latest`, a restore of that file, its
+  content compared).
+- Records: `rg-L/out/l6/RUN/P/` (result.json, serial.log, manifest.json,
+  the typed checks.sh, the dump), a line in `rg-L/out/l6.jsonl`. The real
+  `images/` is compared around every run as for a build (exit 7). Exit 0
+  PASS, 1 a FAIL or HARNESS.
+- `size-budget.tsv`: the farm's current images (built 2026-12-09, release
+  and test the same size) plus 10 %, rounded up to a MiB, as §4.6 says.
+- Tests: `testvm/rescuegrind/tests/test_rg_l6.py`, 21 (the typed lines run
+  by `sh` with stand-in tools; the dump, the BSD od columns, a cut dump;
+  self-update present, a version without `+backotter`, a BackOtter "stock"
+  restic; the offline checks; whole runs with a stand-in cmp-run.sh and
+  boot-test.py, the planted swap among them). With test_rg.py's 36:
+  `python3 -B -m unittest testvm/rescuegrind/tests/test_rg.py
+  testvm/rescuegrind/tests/test_rg_l6.py`, 57 OK.
+
+### 15.4 RG1-2 farm proof: PASS (2026-12-10, beside OtterGrind1)
+
+With the user's OK, while OtterGrind1 held the claim (not taken or
+touched); `L=linux-og`. Each host's tree a `git archive` of the commit as
+`~/backotter-work/rg1-wt`; worlds by `rg world init` (no `--commit`). The
+farm's current images are the same set on cinqcent, cage and clementi
+(SHA256SUMS compared). The first try queued on cinqcent (OtterGrind1 had its
+room) and was stopped by TERM to its own cmp-run.sh; `pick-host` then
+showed cage and clementi idle. `real-state --hash all` before and after on
+all three hosts: no difference.
+
+The farm's seven images, `rg l6 P --real --run RG1-2b` at 1a5f9b7d (cage:
+linux and the three BSDs; clementi: dragonfly, illumos, haiku), boot uefi:
+
+| P | Verdict | size / budget (MiB) | manifest:bins | versions | self-update | stock restic 0.18.0 reads | inputs |
+|---|---|---|---|---|---|---|---|
+| linux | PASS (1.0 min) | 1220.0 / 1342 | PASS (3 bins) | restic 0.20.0+backotter.4, rustic 0.12.0+backotter.7 | refused, both | restic-bko's, rustic-bko's | STALE |
+| freebsd | PASS (1.0) | 1153.1 / 1269 | PASS (3) | the same | refused, both | both | STALE |
+| netbsd | PASS (0.8) | 811.0 / 893 | PASS (3) | the same | refused, both | both | STALE |
+| openbsd | PASS (0.8) | 1013.0 / 1115 | PASS (3) | the same | refused, both | both | STALE |
+| dragonfly | PASS (1.6) | 1539.6 / 1694 | PASS (3) | the same | refused, both | both | STALE |
+| illumos | PASS (1.0) | 496.0 / 546 | PASS (3) | the same | refused, both | both | STALE |
+| haiku | PASS (0.7) | 1131.0 / 1245 | PASS (2) | rustic 0.12.0+backotter.7; no restic-bko, as spec.json says | refused (rustic) | rustic-bko's | STALE |
+
+Every image: `sums`, `release-bins`, `boot` and the platform's own checks
+PASS (54 Linux, 26-30 the others); `release-same` PASS on Linux;
+`refresh-check` SKIP (all seven are full builds). Haiku again at 287896e4
+(RG1-2c): PASS, its RAM dir gone.
+
+The planted swap, on cinqcent in the grind world: `rg-linux-og/l6-plant/haiku`
+is the grind haiku set (4f55ce3, its `bko-bin.sha256` naming bko-holt
+104f320e...) with its `test/` replaced by the farm's (whose image carries
+bko-holt 64c15238...). `rg l6 haiku --set ...`: FAIL, `manifest:bins`
+"bko-holt is 64c152382e15, bko-bin.sha256 says 104f320e46d8"; `release-bins`
+and `sums` FAIL too; the rest PASS. The grind haiku set itself
+(`rg l6 haiku`, RG1-2-grind): PASS, `inputs` PASS (its world's digests).
+
+Findings:
+- No product bug. On all seven images both archivers carry
+  `+backotter.N`, both refuse `self-update`, and stock restic 0.18.0 checks
+  (`--read-data`), lists and restores from repositories that the image's
+  restic-bko and rustic-bko wrote.
+- The farm's images are STALE against the head: stick/ inputs moved since
+  their 2026-12-09 builds (`config-partition/*`, `marker.py`, the linux
+  layer's console and key-access, `dragonfly/build.sh`, every platform's
+  config-checks.sh and boot-test.py), and on openbsd and haiku the media
+  (`img-media/P/MEDIA`) too. The bins have not moved. Images built today
+  would differ from them; that is the next image round's (the user's), not
+  a defect of these images.
+- Two harness bugs, found by the run and fixed in it: the BSDs' `od` pads
+  its columns with several spaces (1a5f9b7d), and stock restic's restore
+  keeps Haiku's read-only `/boot/system`, so the RAM dir's plain `rm -rf`
+  failed (287896e4; the three dirs it left were removed by hand).
+
+Left: `refresh-check` on a real refresh (no refresh build on the farm yet;
+unit-tested); the release image is checked from its tree listing, not
+booted (its VGA boot is RG1-3's). Records: `rg-linux-og/out/l6/` on cage
+(RG1-2, the first try's BSD HARNESS rows; RG1-2b), clementi (RG1-2b, RG1-2c)
+and cinqcent (RG1-2, the stopped try; RG1-2-grind, RG1-2-plant).

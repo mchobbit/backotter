@@ -72,9 +72,13 @@
 /bkoscratch/test2/h1-raw-*	record	days=7	archive-then-delete	results
 /bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
 {HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
+/bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold
+{HOME}/backotter-work/rg-*/images	cache	days=3	delete	-	*	RescueGrind1's grind images (testvm/rescuegrind/rg; never images/P)
+/bkoscratch/rg-*/t2/img-pin	cache	days=3	delete	-	*	the isolated t2 world's pins of grind images (hard links)
+/bkoscratch/rg-*/t2/holt-bin	cache	days=14	delete	-	*	the isolated t2 world's per-code bko-holt builds
 /bkoscratch/bko-audit/cache/target	cache	days=14	delete	-	*	cargo build output
 /bkoscratch/bko-audit/cache/gocache	cache	days=14	delete	-	*	go build cache
 /bkoscratch/bko-audit/cache/*	infra	-	keep	-	*	downloads (cargo-home, gomod)
@@ -91,6 +95,7 @@
 /bkoscratch/prepog-*	leftover	days=3	archive-then-delete	attic
 /bkoscratch/prep-og-*	leftover	days=3	archive-then-delete	attic
 {HOME}/backotter-work/imgspeed*-wt	leftover	days=3	archive-then-delete	attic
+{HOME}/backotter-work/rg-*	leftover	days=7	archive-then-delete	attic	*	RescueGrind1's grind world (holt-bin, rescue-bin, links, out/); a controller's notes dir
 {HOME}/backotter-work/*-wt	leftover	days=21	archive-then-delete	attic	*	a branch's run copy
 {HOME}/backotter-work/*-scratch	leftover	days=14	archive-then-delete	attic
 {HOME}/backotter-work/roundrel*	leftover	newest=2,days=14	archive-then-delete	attic	*	a release round's outputs

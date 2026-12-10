@@ -2392,14 +2392,15 @@ their `size` is compared.)
    once its pid is gone), never the target: rustic-bko 0.12.0+backotter.7's
    `restore --dry-run` makes a missing destination (`LocalDestination::
    new`) and compares one that exists, so it gives the figures of a
-   restore into new file systems and writes nothing.  Not covered: like
-   a real restore, it still reads rustic-bko's profiles
-   (`/etc/rustic/rustic.toml`, root's own) and runs their `[global.hooks]`
-   (`run-before`, `run-after`); a rescue image has none, but `sudo
-   bko-rescue --dry-run` on an installed system with its own rustic
-   profile would run that profile's hooks (the user's call, 2026-12-09
-   review: whether load passes the archiver an empty profile, for the dry
-   run or for every run).  Checked 2026-12-09
+   restore into new file systems and writes nothing.  Like a real
+   restore, it reads no profile of the machine's
+   (`/etc/rustic/rustic.toml`, root's own) and runs none of their
+   `[global.hooks]` (`run-before`, `run-after`): every rustic-bko run of
+   bko-holt's is given an empty profile of its own, `-P
+   RUN_DIR/archiver-profile.toml` (open question 5's open point,
+   approved 2026-12-10 by the user; "The archiver's empty profile"
+   below), which exec makes here, as the dry run runs no step's write.
+   Checked 2026-12-09
    with the fork's build: into an existing empty directory it changes
    nothing (mode, times), with `--no-cache` it writes no cache, it prints
    no `status` lines (no `progress` then, though any that come are sent as
@@ -6235,6 +6236,62 @@ Built 2026-12-07 (RT10N_FIX).
    run's `restore` stage, so the dry run shows the real file count and
    size (it reads the repository only)?  Not specified; it would make the
    dry run's Restore screen show figures.
+   Its open point (review 1, finding 4: the machine's own rustic
+   profiles, whose hooks a dry run would run) answered: approved
+   2026-12-10 by the user: bko-holt gives the archiver an empty profile
+   on every run, dry and real, so `/etc/rustic`, root's own rustic
+   config and their `[global.hooks]` and `[restore]` options never
+   apply; an empty file in RUN_DIR passed with `-P` (a missing one
+   prints a `[WARN]` load would pass on).  Built 2026-12-10: "The
+   archiver's empty profile".
+
+   **The archiver's empty profile** (built 2026-12-10,
+   holt/src/load/archprofile.rs).  rustic-bko 0.12.0+backotter.7
+   (`RusticConfig::merge_profile`, `get_config_paths`) takes a `-P`
+   value ending in `.toml` as the file's name as given and pushes it
+   onto each directory it looks in (root's config directory,
+   `/etc/rustic`, `.`); an absolute name replaces each, so `-P
+   /ABS/X.toml` reads that file and nothing else.  An empty one sets
+   nothing and is logged only as `[INFO] using config FILE`; a missing
+   one would be `[WARN] using no config file, none of these exist: ...`
+   (still no other profile read, but a warning load passes on).  So:
+   - Every rustic-bko command bko-holt runs has `-P
+     RUN_DIR/archiver-profile.toml` right after the program (`-P
+     /run/bko-holt/archiver-profile.toml` on Linux, `/var/run/...`
+     elsewhere): load's `restore` stage (the restore, the msdosfs
+     wrapper's, the shared btrfs snapshots' script, the raw volumes' and
+     raw partitions' dumps), the plan's raw image listing (rawlist.rs),
+     `snapshot-layout` and `luks-headers`.  It is in the plan (text,
+     document, `plan_sha256`, goldens), as the user would run it.
+   - The `restore` stage writes the file, empty, 0600 in RUN_DIR (0700),
+     as its first steps (`mkdir -p -m 700 RUN_DIR`, `cat >
+     RUN_DIR/archiver-profile.toml` with nothing), before any archiver
+     command; one emptied in place if it is there, never through a
+     link.  A dry run, which runs no step's write, has exec make it
+     with the dry destination; `restore_at` takes `-P PROFILE` as a
+     global option before `restore`.
+   - The runs bko-holt makes in its own process (`luksfetch::run_dump`:
+     `luks-headers`, `snapshot-layout`, the plan's listing) make it
+     before the archiver starts: as root, RUN_DIR's; as any other user
+     (both commands run as any user, who can't make RUN_DIR), the `-P`
+     names an empty `archiver-profile.toml` in a new 0700 directory of
+     the run's own in the temporary directory, removed after it.
+   - Not given: `--version` (the plan's archiver check, `bugreport`) and
+     `restore --help` (the btrfs flag check), which clap answers before
+     any profile is read; and restic-bko, which reads no profile.  The
+     archiver's environment variables (`RUSTIC_*`, `OPENDAL_*`) still
+     apply, as before.
+   - The rescue stick's own scripts do the same: bko-stick-backup and
+     bko-stick-restore give each rustic-bko run `-P
+     $WORK/archiver-profile.toml`, an empty file made (umask 077) when
+     the run's WORK directory is.  bko-rescue's own reads of the
+     repository (`cat config`, `snapshots`, rescue/src/app/repo.rs)
+     don't yet (open: the user's call).
+   - Unit tests: fake archivers that record their argv (luksfetch.rs,
+     snaplayout.rs, json_cli.rs: `-P` first, the file there and empty
+     while it runs, gone after; exec.rs: the dry run's archiver, the
+     commit run's planned and run argv, the profile written before the
+     first archiver command, none for restic-bko).
 6. **Signals other than SIGTERM** under `--json` (answered: approved 2026-12-09 by the user:
    SIGHUP and SIGINT are handled as SIGTERM is; built 2026-12-09,
    808c7215: "Stop (J7)"): SIGHUP (a detached load

@@ -31,8 +31,13 @@ mkdir -p /mnt/bko-target
 sh -c 'redoxfs /dev/sdq3 /mnt/bko-target >/run/bko-holt/redoxfs.log 2>&1 </dev/null; i=0; until mountpoint -q /mnt/bko-target; do i=$((i + 1)); [ $i -lt 60 ] || { cat /run/bko-holt/redoxfs.log; exit 1; }; sleep 1; done'
 
 # ---- restore ----
+mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table

@@ -390,7 +390,13 @@ fn rustic_ls(files: &[(String, u64)]) -> String {
     )
 }
 
-const LS: &str = "/usr/bin/rustic-bko --repository /r --password-file /pw --no-progress ls --json --long --recursive latest:/.bko-holt";
+/// rustic-bko's listing, with its empty profile (load/archprofile.rs).
+fn ls() -> String {
+    format!(
+        "/usr/bin/rustic-bko -P {} --repository /r --password-file /pw --no-progress ls --json --long --recursive latest:/.bko-holt",
+        crate::load::archprofile::path()
+    )
+}
 const REPO: [&str; 4] = ["--repo", "/r", "--password-file", "/pw"];
 
 /// With --repo, the raw images are looked for before anything is written:
@@ -402,11 +408,11 @@ fn raw_images_are_looked_for_first() {
     let v = run(&t, true, r);
     let have = images(&v);
     assert_eq!(have.len(), 25);
-    let with = |out: &str| FakeRunner::default().with(LS, out);
+    let with = |out: &str| FakeRunner::default().with(&ls(), out);
     let (p, n, l, calls) = look(&v, &REPO, with(&rustic_ls(&have)));
     assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
     assert!(have.iter().all(|(f, _)| l.as_ref().unwrap().holds(f)));
-    assert_eq!(calls, [LS], "one listing for two checks");
+    assert_eq!(calls, [ls()], "one listing for two checks");
 
     // One missing, one of another size (a hostile directory in the place of
     // a third).
@@ -517,7 +523,7 @@ fn raw_images_are_looked_for_first() {
     let (p, ..) = look(
         &v,
         &a,
-        FakeRunner::default().with(&LS.replace("latest:", "1a2b:/mnt/src"), &rustic_ls(&have)),
+        FakeRunner::default().with(&ls().replace("latest:", "1a2b:/mnt/src"), &rustic_ls(&have)),
     );
     assert!(p.is_empty(), "{p:?}");
     let mut a = REPO.to_vec();
@@ -623,7 +629,7 @@ fn raw_images_in_the_plan() {
                 "/usr/bin/rustic-bko --version",
                 "rustic 0.12.0+backotter.14\n",
             )
-            .with(LS, &rustic_ls(files));
+            .with(&ls(), &rustic_ls(files));
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut a = REPO.to_vec();
         a.extend(["--map", "vda=/dev/vdb"]);
@@ -1060,7 +1066,7 @@ fn rescue(v: &Value, name: &str, root: bool, lvs: Option<&str>) -> (Tree, Sys) {
             "/usr/bin/rustic-bko --version",
             "rustic 0.12.0+backotter.14\n",
         )
-        .with(LS, &rustic_ls(&images(v)));
+        .with(&ls(), &rustic_ls(&images(v)));
     if let Some(l) = lvs {
         r = r.with(
             &format!(

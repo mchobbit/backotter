@@ -236,7 +236,7 @@ fn qubes_guest() {
         rs.contains("--ignoreactivationskip qubes_dom0/vm-work-private-1794670270-back"),
         "{rs}"
     );
-    assert!(rs.contains("rustic-bko --repository /srv/bko-repo --no-progress dump latest:/.bko-holt/raw/qubes_dom0/vm-work-private.img"), "{rs}");
+    assert!(rs.contains(&format!("rustic-bko -P {} --repository /srv/bko-repo --no-progress dump latest:/.bko-holt/raw/qubes_dom0/vm-work-private.img", crate::load::archprofile::path())), "{rs}");
     assert!(b.stage(Stage::Restore).iter().any(|c| c.why.as_deref().is_some_and(|w| w.starts_with("thin snapshot qubes_dom0/vm-sys-net-root-snap: lvcreate -s of qubes_dom0/vm-fedora-44-xfce-root") && w.contains("a leftover -snap"))), "{rs}");
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
     let d = bt.find("dracut --force").expect(&bt);

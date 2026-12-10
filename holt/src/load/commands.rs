@@ -6399,11 +6399,13 @@ impl Builder<'_> {
             v.extend(self.root_meta_by_hand_note());
             return v;
         };
-        let mut a = vec![
-            self.opts.archiver.clone(),
-            "--repository".into(),
-            repo.clone(),
-        ];
+        // rustic-bko's empty profile (archprofile.rs), in every archiver
+        // command of the stage: the restore, the shared snapshots', the raw
+        // volumes' and partitions' dumps.
+        let profile = super::archprofile::args(&self.opts.archiver);
+        let mut a = vec![self.opts.archiver.clone()];
+        a.extend(profile.iter().cloned());
+        a.extend(["--repository".into(), repo.clone()]);
         if let Some(p) = &self.opts.password_file {
             a.extend(["--password-file".into(), p.clone()]);
         }
@@ -6485,6 +6487,17 @@ impl Builder<'_> {
         globs.splice(0..0, be_globs);
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
         let mut pre = Vec::new();
+        // The empty profile, made before the stage's first archiver
+        // command (a dry run makes it in exec.rs, which writes no step's
+        // file).
+        let mut run_dir_made = false;
+        if !profile.is_empty() {
+            pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
+            pre.push(
+                Cmd::write_file(&super::archprofile::path(), String::new()).why("an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply"),
+            );
+            run_dir_made = true;
+        }
         // What the archiver must have: --exact for shared snapshots,
         // --target-metadata where an alias is left out.  The message names
         // 0.11.4+backotter.11: before it, --clone-from into a snapshot inside
@@ -6503,7 +6516,10 @@ impl Builder<'_> {
                 .iter()
                 .map(|f| format!("grep -q -- '{f}' {RUN_DIR}/restore.help"))
                 .collect();
-            pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
+            if !run_dir_made {
+                pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
+                run_dir_made = true;
+            }
             pre.push(
                 Cmd::new(&[
                     "sh",
@@ -6534,7 +6550,7 @@ impl Builder<'_> {
             }
         } else {
             let file = format!("{RUN_DIR}/restore.globs");
-            if need.is_empty() {
+            if !run_dir_made {
                 pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
             }
             let mut bko_why = "the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them".to_string();

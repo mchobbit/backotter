@@ -186,9 +186,10 @@ impl Fetch {
 }
 
 impl Fetch {
-    /// The archiver's argv for one header: `ARCHIVER --repository REPO
-    /// [--password-file FILE] --no-progress dump SNAPSHOT:PATH` (restic's
-    /// takes SNAPSHOT and PATH), as load's raw volumes are read.
+    /// The archiver's argv for one header: `ARCHIVER [-P PROFILE]
+    /// --repository REPO [--password-file FILE] --no-progress dump
+    /// SNAPSHOT:PATH` (restic's takes SNAPSHOT and PATH, and no profile:
+    /// load/archprofile.rs), as load's raw volumes are read.
     pub fn argv(&self, file: &str) -> Vec<String> {
         self.argv_path(&repo_path(file))
     }
@@ -196,11 +197,9 @@ impl Fetch {
     /// The archiver's argv for PATH in the snapshot (a `SNAPSHOT:SUBPATH`
     /// snapshot puts SUBPATH first): `snapshot-layout`'s system.json too.
     pub fn argv_path(&self, path: &str) -> Vec<String> {
-        let mut pre = vec![
-            self.archiver.clone(),
-            "--repository".to_string(),
-            self.repo.clone(),
-        ];
+        let mut pre = vec![self.archiver.clone()];
+        pre.extend(crate::load::archprofile::args(&self.archiver));
+        pre.extend(["--repository".to_string(), self.repo.clone()]);
         if let Some(p) = &self.password_file {
             pre.extend(["--password-file".to_string(), p.clone()]);
         }
@@ -337,6 +336,9 @@ pub(crate) fn run_dump(
     asks: bool,
 ) -> Result<Vec<u8>, DumpFailed> {
     use std::process::{Command, Stdio};
+    // Its empty profile made (load/archprofile.rs), kept until it is done.
+    let ready = crate::load::archprofile::ready(argv).map_err(DumpFailed::fetch)?;
+    let argv = &ready.argv;
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
@@ -740,7 +742,7 @@ mod tests {
         std::fs::write(
             &arch,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\nfor a; do last=$a; done\nf='{files}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: path not found in snapshot' >&2; exit 1; }}\ncat \"$f\"\n",
+                "#!/bin/sh\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\nfor a; do last=$a; done\nf='{files}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: path not found in snapshot' >&2; exit 1; }}\ncat \"$f\"\n",
                 log = d.path().join("argv").display(),
                 files = files.display()
             ),
@@ -836,10 +838,15 @@ mod tests {
     #[test]
     fn argv_reads_one_file_of_the_snapshot() {
         let f = fetcher(Path::new("rustic-bko"), "latest");
+        // rustic-bko's empty profile (load/archprofile.rs); restic-bko
+        // reads none.
+        let profile = crate::load::archprofile::path();
         assert_eq!(
             f.argv("h.img"),
             [
                 "rustic-bko",
+                "-P",
+                profile.as_str(),
                 "--repository",
                 "sftp://nas/bko",
                 "--password-file",
@@ -910,6 +917,16 @@ mod tests {
         let argv = std::fs::read_to_string(d.path().join("argv")).unwrap();
         assert!(
             argv.contains("dump\n1a2b3c4d:/.bko-holt/luks-headers/luks2-header-b.img\n"),
+            "{argv}"
+        );
+        // Each run read its empty profile (load/archprofile.rs): as any
+        // user but root, a file of its own, gone after the run.
+        assert!(argv.starts_with("profile:empty\n-P\n") && !argv.contains("profile:bad"), "{argv}");
+        let profile = argv.lines().nth(2).unwrap();
+        assert!(
+            profile.ends_with(crate::load::archprofile::NAME)
+                && profile != crate::load::archprofile::path()
+                && !Path::new(profile).exists(),
             "{argv}"
         );
         // DIR there already: mkdir refuses (the caller checks it first).

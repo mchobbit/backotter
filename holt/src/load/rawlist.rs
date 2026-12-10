@@ -85,10 +85,12 @@ impl Listing {
 fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     let dir = crate::luksfetch::BKO_DIR;
     let restic = super::rawvol::is_restic(&opts.archiver);
-    let mut a = vec![
+    // rustic-bko's empty profile first (archprofile.rs).
+    let mut a = super::archprofile::args(&opts.archiver);
+    a.extend([
         if restic { "--repo" } else { "--repository" }.to_string(),
         repo.to_string(),
-    ];
+    ]);
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }

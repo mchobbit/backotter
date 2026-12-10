@@ -2035,10 +2035,13 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        let profile = super::super::archprofile::path();
         assert_eq!(
             argv,
             [
                 "rustic-bko",
+                "-P",
+                profile.as_str(),
                 "--repository",
                 "/srv/r",
                 "--json-progress",

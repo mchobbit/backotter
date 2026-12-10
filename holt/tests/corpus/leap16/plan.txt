@@ -114,6 +114,10 @@ mount -t btrfs -o subvol=/@/boot/grub2/x86_64-efi /dev/sdq2 /mnt/bko-target/boot
 
 # ---- restore ----
 mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
 # the archiver's restore --target-metadata, for the btrfs snapshots and aliases
 sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --target-metadata, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
 # left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it; and the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
@@ -125,7 +129,7 @@ cat > /run/bko-holt/restore.globs <<'EOF'
 !/.bko-holt
 EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
 # the atimes the restore set, for boot to put back after its reads
 sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before'
 

@@ -1138,7 +1138,19 @@ fn openindiana_restore_keeps_to_the_mounted_bes() {
             format!("{me} zfs-mount rpool/ROOT/openindiana/var {at}/var"),
         ]
     );
-    assert!(got.len() == 5 && got[4].contains("rustic-bko"), "{got:?}");
+    // Then rustic-bko's empty profile (load/archprofile.rs) and the
+    // archiver.
+    let profile = crate::load::archprofile::path();
+    assert_eq!(
+        got[4..8],
+        [
+            format!("mkdir -p -m 700 {}", crate::load::RUN_DIR),
+            format!("cat > {profile} <<'EOF'"),
+            String::new(),
+            "EOF".to_string(),
+        ]
+    );
+    assert!(got.len() == 9 && got[8].contains("rustic-bko -P "), "{got:?}");
     assert_eq!(restore_globs(&b)[..4], OI_BE_GLOBS);
     // A legacy one too, by the pool's name here: `mount -F zfs` refuses a
     // dataset that's mounted already.
@@ -1160,7 +1172,7 @@ fn openindiana_restore_keeps_to_the_mounted_bes() {
     );
     // An older layout, and a newer backup's BEs: none of their files.
     let b = openindiana_load(&older_dump(&v), &["--repo", "/srv/r"]);
-    assert_eq!(lines(&b).len(), 1);
+    assert_eq!(lines(&b).len(), 5);
     assert_eq!(
         restore_globs(&b)[..2],
         ["!/var/run/bko-be/**", "!/var/run/bko-be"]

@@ -318,8 +318,38 @@
       "commands": [
         {
           "kind": "run",
+          "argv": ["mkdir", "-p", "-m", "700", "/run/bko-holt"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "write",
+          "argv": [],
+          "env": [],
+          "why": "an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply",
+          "path": "/run/bko-holt/archiver-profile.toml",
+          "dev": null,
+          "stdin": "",
+          "stdin_bytes": 0,
+          "stdin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
           "argv": [
             "rustic-bko",
+            "-P",
+            "/run/bko-holt/archiver-profile.toml",
             "--repository",
             "/srv/bko-repo",
             "--json-progress",
@@ -447,6 +477,6 @@
     }
   ],
   "open": [],
-  "text": "# bko-holt load plan for layout.json\n# Source: host1, GhostBSD 26.2-R15.1p6, BIOS boot with freebsd, dumped 2026-11-08T02:46:48Z\n#\n# Disks:\n#   vtbd0 (16 GiB) -> /dev/sdq\n#\n# Notes:\n#   - fstab's /proc (procfs) isn't on the layout's disks; not mounted\n#   - fstab's /compat/linux/proc (linprocfs) isn't on the layout's disks; not mounted\n#   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted\n#   - fstab's /compat/linux/sys (linsysfs) isn't on the layout's disks; not mounted\n#   - fstab's /dev/fd (fdescfs) isn't on the layout's disks; not mounted\n\n# ---- partition ----\n# vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'\ngpart show sdq\n\n# ---- assemble ----\n# (nothing to do)\n\n# ---- format ----\n# vtbd0p2: UFS as the source's (dumpfs -m)\nnewfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 6400 -m 8 -o time -s 29349888 -t /dev/sdqp2\n# vtbd0p2: GEOM label rootfs0, as the source's\nglabel label rootfs0 /dev/sdqp2\n# vtbd0p3: GEOM label swap0, as the source's\nglabel label swap0 /dev/sdqp3\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\nmount -t ufs -o rw,noatime /dev/sdqp2 /mnt/bko-target\n\n# ---- restore ----\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)\nrm -rf /run/bko-holt/keys\n# / had no .snap on the source (its directory's times kept)\nsh -c '[ ! -d /mnt/bko-target/.snap ] || { touch -r /mnt/bko-target /run/bko-holt/snapref && rmdir /mnt/bko-target/.snap && touch -r /run/bko-holt/snapref /mnt/bko-target; }'\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'mount -p | awk '\\''{ print $2 }'\\'' | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
+  "text": "# bko-holt load plan for layout.json\n# Source: host1, GhostBSD 26.2-R15.1p6, BIOS boot with freebsd, dumped 2026-11-08T02:46:48Z\n#\n# Disks:\n#   vtbd0 (16 GiB) -> /dev/sdq\n#\n# Notes:\n#   - fstab's /proc (procfs) isn't on the layout's disks; not mounted\n#   - fstab's /compat/linux/proc (linprocfs) isn't on the layout's disks; not mounted\n#   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted\n#   - fstab's /compat/linux/sys (linsysfs) isn't on the layout's disks; not mounted\n#   - fstab's /dev/fd (fdescfs) isn't on the layout's disks; not mounted\n\n# ---- partition ----\n# vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'\ngpart show sdq\n\n# ---- assemble ----\n# (nothing to do)\n\n# ---- format ----\n# vtbd0p2: UFS as the source's (dumpfs -m)\nnewfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 6400 -m 8 -o time -s 29349888 -t /dev/sdqp2\n# vtbd0p2: GEOM label rootfs0, as the source's\nglabel label rootfs0 /dev/sdqp2\n# vtbd0p3: GEOM label swap0, as the source's\nglabel label swap0 /dev/sdqp3\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\nmount -t ufs -o rw,noatime /dev/sdqp2 /mnt/bko-target\n\n# ---- restore ----\nmkdir -p -m 700 /run/bko-holt\n# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply\ncat > /run/bko-holt/archiver-profile.toml <<'EOF'\n\nEOF\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)\nrm -rf /run/bko-holt/keys\n# / had no .snap on the source (its directory's times kept)\nsh -c '[ ! -d /mnt/bko-target/.snap ] || { touch -r /mnt/bko-target /run/bko-holt/snapref && rmdir /mnt/bko-target/.snap && touch -r /run/bko-holt/snapref /mnt/bko-target; }'\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'mount -p | awk '\\''{ print $2 }'\\'' | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
 }
 

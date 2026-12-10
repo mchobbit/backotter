@@ -93,6 +93,10 @@ mount -t btrfs -o subvol=/@/usr/local /dev/sdq3 /mnt/bko-target/usr/local
 
 # ---- restore ----
 mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
 # the archiver's restore --exact and --target-metadata, for the btrfs snapshots and aliases
 sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help && grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact and --target-metadata, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
 # left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it; and the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
@@ -105,12 +109,12 @@ cat > /run/bko-holt/restore.globs <<'EOF'
 !/.bko-holt
 EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
-RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
+RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # btrfs bc000000-0000-4000-8000-000000000004: its shared snapshots (noatime: reading them changes nothing)
 mount -t btrfs -o subvolid=5,noatime /dev/sdq3 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # @/.snapshots/2/snapshot: a snapshot of @/.snapshots/1/snapshot, then made exact from the backup's /.snapshots/2/snapshot (ID 265, as on the source)
-sh -c 'd=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot; p=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2; mkdir -p "$p" && touch -r "$p" /run/bko-holt/times.ref || exit; if [ -d "$d" ] && [ "$(stat -c %i "$d")" != 256 ] && [ -z "$(ls -A "$d")" ]; then rmdir "$d" && btrfs subvolume snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot "$d" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot latest:/.snapshots/2/snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot; else btrfs subvolume create "$d" && echo "@/.snapshots/2/snapshot: not in the backup; made empty"; fi || exit; touch -r /run/bko-holt/times.ref "$p" || exit; id=$(btrfs inspect-internal rootid "$d") && [ "$id" = 265 ] || echo "@/.snapshots/2/snapshot: ID $id here, 265 in the plan"'
+sh -c 'd=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot; p=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2; mkdir -p "$p" && touch -r "$p" /run/bko-holt/times.ref || exit; if [ -d "$d" ] && [ "$(stat -c %i "$d")" != 256 ] && [ -z "$(ls -A "$d")" ]; then rmdir "$d" && btrfs subvolume snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot "$d" && bko-holt clear-restricting-flags "$d" && RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --exact --clone-from /=/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot latest:/.snapshots/2/snapshot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot; else btrfs subvolume create "$d" && echo "@/.snapshots/2/snapshot: not in the backup; made empty"; fi || exit; touch -r /run/bko-holt/times.ref "$p" || exit; id=$(btrfs inspect-internal rootid "$d") && [ "$id" = 265 ] || echo "@/.snapshots/2/snapshot: ID $id here, 265 in the plan"'
 btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot ro true
 btrfs quota enable /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 btrfs quota rescan -w /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004

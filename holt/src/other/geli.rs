@@ -2616,7 +2616,11 @@ mod tests {
         );
         let run = r.last().unwrap();
         assert_eq!(&run.argv[..2], ["sh", "-c"]);
-        assert_eq!(&run.argv[3..6], ["sh", "/root/rustic-bko", "--repository"]);
+        let profile = crate::load::archprofile::path();
+        assert_eq!(
+            &run.argv[3..8],
+            ["sh", "/root/rustic-bko", "-P", profile.as_str(), "--repository"]
+        );
         assert!(
             run.argv
                 .ends_with(&["latest:/mnt/src".to_string(), "/mnt/bko-target".to_string()]),
@@ -2696,7 +2700,15 @@ mod tests {
             .iter()
             .filter(|c| !c.is_note())
             .collect();
-        assert_eq!((r.len(), r[0].argv[0].as_str()), (1, "/root/rustic-bko"));
+        // (After rustic-bko's empty profile, load/archprofile.rs.)
+        let profile = crate::load::archprofile::path();
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert_eq!(r[0].argv, ["mkdir", "-p", "-m", "700", RUN_DIR]);
+        assert_eq!(
+            (r[1].write.as_deref(), r[1].stdin.as_deref()),
+            (Some(profile.as_str()), Some(""))
+        );
+        assert_eq!(&r[2].argv[..3], ["/root/rustic-bko", "-P", profile.as_str()]);
         for bad in ["/../etc/master.passwd", "relative/key", ""] {
             let b = plan(
                 ufs_on_geli(|r| {

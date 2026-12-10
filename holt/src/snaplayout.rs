@@ -555,7 +555,7 @@ mod tests {
         std::fs::write(
             &arch,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\n[ -f '{f}' ] || {{ printf 'error: internal operations.\\n\\nMessage:\\nNode `.bko-holt` not found in tree.\\n\\nWe believe this is a bug\\n' >&2; exit 1; }}\ncat '{f}'\n",
+                "#!/bin/sh\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\n[ -f '{f}' ] || {{ printf 'error: internal operations.\\n\\nMessage:\\nNode `.bko-holt` not found in tree.\\n\\nWe believe this is a bug\\n' >&2; exit 1; }}\ncat '{f}'\n",
                 log = d.path().join("argv").display(),
                 f = file.display()
             ),
@@ -626,6 +626,14 @@ mod tests {
         let argv = std::fs::read_to_string(d.path().join("argv")).unwrap();
         assert!(
             argv.ends_with("--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"),
+            "{argv}"
+        );
+        // rustic-bko read its empty profile (load/archprofile.rs), never
+        // the machine's: a file of its own here, gone after the run.
+        assert!(argv.starts_with("profile:empty\n-P\n"), "{argv}");
+        let profile = argv.lines().nth(2).unwrap();
+        assert!(
+            profile.ends_with(crate::load::archprofile::NAME) && !Path::new(profile).exists(),
             "{argv}"
         );
         let mut g = v.clone();

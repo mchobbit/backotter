@@ -1565,7 +1565,7 @@ fn luks_headers_fetches_what_load_reads() {
             ["device", "label", "file", "path", "from", "bytes", "sha256"]
         );
     }
-    let argv = std::fs::read_to_string(t.p("/argv")).unwrap();
+    let argv = without_profiles(&std::fs::read_to_string(t.p("/argv")).unwrap());
     assert!(argv.starts_with(&format!("--repository\nsftp://nas.local/bko\n--password-file\n{}\n--no-progress\ndump\n1a2b3c4d:/.bko-holt/luks-headers/", path("pw"))), "{argv}");
     assert!(!argv.contains("repository password") && !out(&o).contains("repository password"));
     // load takes DIR: no problem with the headers there (the missing
@@ -2006,7 +2006,7 @@ fn snapshot_layout_writes_the_snapshots_own_layout() {
         0o600
     );
     assert_eq!(d.get_u64("bytes"), Some(text.len() as u64));
-    let argv = std::fs::read_to_string(t.p("/argv")).unwrap();
+    let argv = without_profiles(&std::fs::read_to_string(t.p("/argv")).unwrap());
     assert_eq!(
         argv,
         format!(
@@ -2250,4 +2250,31 @@ fn source_refuses_its_arguments() {
             out(&o)
         );
     }
+}
+
+/// A fake archiver's logged argv (one word a line) without each run's `-P
+/// PROFILE`, which must come first: rustic-bko's empty profile
+/// (holt/src/load/archprofile.rs): as any user but root, one of its own
+/// each run, `archiver-profile.toml` in a new directory, gone after the
+/// run; as root, load's own.
+fn without_profiles(argv: &str) -> String {
+    let mut out = String::new();
+    let mut runs = 0;
+    let mut it = argv.lines();
+    while let Some(l) = it.next() {
+        if l == "-P" {
+            let p = it.next().unwrap_or_default();
+            assert!(
+                p.ends_with("/archiver-profile.toml")
+                    && (p == bko_holt::load::archprofile::path() || !std::path::Path::new(p).exists()),
+                "{argv}"
+            );
+            runs += 1;
+            continue;
+        }
+        out += l;
+        out.push('\n');
+    }
+    assert!(argv.starts_with("-P\n") && runs > 0, "{argv}");
+    out
 }

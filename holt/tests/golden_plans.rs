@@ -1279,7 +1279,7 @@ fn golden_invariant_archiver_found() {
     let restore = p
         .out
         .lines()
-        .find(|l| l.contains("rustic-bko --repository"))
+        .find(|l| l.contains("rustic-bko -P ") && l.contains(" --repository "))
         .unwrap()
         .to_string();
     let bad = edit(&p, &format!("{restore}\n"), "");

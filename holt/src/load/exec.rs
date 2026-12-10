@@ -705,16 +705,16 @@ fn dry_archiver_cmd(c: &Cmd, archiver: &str, stage: &[Cmd], dest: &str) -> Optio
 }
 
 /// Where ARGV's `restore` subcommand is: after the archiver and the
-/// global options commands.rs puts before it (`--repository REPO`,
-/// `--password-file FILE`, `--json-progress`, `--progress-interval I`,
-/// `--no-progress`), so a repository or password file named `restore`
+/// global options commands.rs puts before it (`-P PROFILE`, `--repository
+/// REPO`, `--password-file FILE`, `--json-progress`, `--progress-interval
+/// I`, `--no-progress`), so a repository or password file named `restore`
 /// is never taken for it.  None when the word there isn't `restore`, or
 /// an option is one load never gives.
 fn restore_at(argv: &[String]) -> Option<usize> {
     let mut i = 1;
     while let Some(w) = argv.get(i) {
         match w.as_str() {
-            "--repository" | "--password-file" | "--progress-interval" => i += 2,
+            "-P" | "--repository" | "--password-file" | "--progress-interval" => i += 2,
             "--json-progress" | "--no-progress" => i += 1,
             "restore" => return Some(i),
             _ => return None,
@@ -1767,6 +1767,18 @@ fn dry_stage(
                 let f = StepFail::of_text(format!("{dest_text}: {e}"));
                 return fail(ev, Some(at.n), FailureCode::WriteFailed, None, &f);
             }
+            // rustic-bko's empty profile, which the stage's own step
+            // writes in a real run (archprofile.rs): a dry run runs no
+            // step's write, so it is made here, in load's RUN_DIR as the
+            // destination is.
+            if !super::archprofile::args(&opts.archiver).is_empty() {
+                let profile = sys.p(&super::archprofile::path());
+                if let Err(e) = super::archprofile::make_at(&profile) {
+                    let _ = std::fs::remove_dir(&dest);
+                    let f = StepFail::of_text(format!("{}: {e}", profile.display()));
+                    return fail(ev, Some(at.n), FailureCode::WriteFailed, None, &f);
+                }
+            }
             made = true;
         }
         // In load's group: a kill of load's group ends it too.
@@ -2175,7 +2187,7 @@ fn unsafe_path(p: &std::path::Path) -> bool {
 /// DIR and the directories up to it made 0700 where missing; DIR itself made
 /// 0700 when it is under `RUN_DIR`.  A relative DIR, or one with a `..`, is
 /// refused (`unsafe_path`).
-pub(super) fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if unsafe_path(dir) {
         return Err(std::io::Error::new(
@@ -2199,7 +2211,7 @@ pub(super) fn mkdir_private(dir: &std::path::Path) -> std::io::Result<()> {
 /// made 0600 when PRIVATE).  Refused with nothing written: PATH a symbolic
 /// link, anything else but a regular file (a FIFO, whose open would wait
 /// for a reader; a device node), or another file by the time it is opened.
-pub(super) fn write_regular(path: &str, text: &str, private: bool) -> std::io::Result<()> {
+pub(crate) fn write_regular(path: &str, text: &str, private: bool) -> std::io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let refused = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
     let mut new = std::fs::OpenOptions::new();
@@ -3042,14 +3054,16 @@ mod tests {
         let t0 = Tree::new("load-exec-archiver");
         // The archiver: a script that fails as rustic-bko would, here at a
         // real path the run can start, and at the same path in the tree,
-        // where plan looks for it.
-        let archiver = t0.p("/fake-rustic").to_string_lossy().into_owned();
+        // where plan looks for it.  Named as restic-bko is, which reads no
+        // profile (archprofile.rs): the stage's real steps then write
+        // nothing in RUN_DIR, which a test can't.
+        let archiver = t0.p("/fake-restic").to_string_lossy().into_owned();
         t0.file(
-            "/fake-rustic",
+            "/fake-restic",
             "#!/bin/sh\necho 'error: the repository is gone' >&2\nexit 3\n",
         );
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(t0.p("/fake-rustic"), std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(t0.p("/fake-restic"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         let (t, s, l) = restored("load-exec-fail", &archiver);
         t.file(&archiver, "");
@@ -3130,7 +3144,7 @@ mod tests {
             "--commit",
         ];
         let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
-            if c.shell().contains("rustic-bko --repository /srv/r") {
+            if c.shell().contains(" --repository /srv/r") {
                 t.file(
                     "/proc/self/mountinfo",
                     ok_info.replace("btrfs /dev/vdb3 rw", "btrfs /dev/vdb3 ro"),
@@ -3244,7 +3258,7 @@ mod tests {
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
         );
-        let archiver = |l: &str| l.contains("rustic-bko --repository /srv/r");
+        let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         let earlier = || {
             t.file(&status::restore_done_marker(), "an earlier copy's\n")
                 .file(&status::boot_marker(), "");
@@ -5023,6 +5037,16 @@ mod tests {
                 "restore",
             ]
         );
+        // rustic-bko's empty profile (archprofile.rs): kept, before the
+        // subcommand as the plan has it.
+        let profile = ["-P".to_string(), "/run/bko-holt/archiver-profile.toml".into()];
+        let mut with_profile = restore.clone();
+        with_profile.argv.splice(1..1, profile.clone());
+        let stage_p = [globs.clone(), with_profile.clone()];
+        let dp = dry_archiver_cmd(&with_profile, arch, &stage_p, "/run/bko-holt/dry-restore").unwrap();
+        let mut want = dc.argv.clone();
+        want.splice(1..1, profile);
+        assert_eq!(dp.argv, want);
         // An option load never gives before the subcommand: not run.
         let mut odd = restore.clone();
         odd.argv.insert(1, "--odd".into());
@@ -5173,6 +5197,13 @@ mod tests {
         let dest = t.p(&dry_dest()).to_string_lossy().into_owned();
         assert_eq!(ran.last(), Some(&dest.as_str()));
         assert!(!t.p(&dry_dest()).exists());
+        // rustic-bko's empty profile (archprofile.rs), made by exec, as no
+        // step's write runs dry: in the dry run too, the machine's
+        // profiles never apply.
+        let profile = super::super::archprofile::path();
+        assert_eq!(&ran[..2], ["-P", profile.as_str()], "{ran:?}");
+        let m = std::fs::symlink_metadata(t.p(&profile)).unwrap();
+        assert!(m.is_file() && m.len() == 0, "{m:?}");
         let prog = of_kind(&evs, "progress");
         assert_eq!(prog.len(), 1, "{evs:?}");
         assert_eq!(prog[0].get_u64("total_bytes"), Some(300));
@@ -5277,6 +5308,30 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}");
         assert_eq!(*seen.borrow(), planned);
         assert!(seen.borrow().iter().flatten().all(|w| w != "--dry-run"));
+        // Each archiver run reads rustic-bko's empty profile
+        // (archprofile.rs), which the stage writes, empty, before its
+        // first archiver command.
+        let profile = super::super::archprofile::path();
+        let reads = |a: &Vec<String>| a.windows(2).any(|w| w[0] == "-P" && w[1] == profile);
+        assert!(seen.borrow().iter().all(reads), "{:?}", seen.borrow());
+        let stage = plan::check(&lay, &o, &s).built.stage(Stage::Restore).to_vec();
+        let wrote = stage
+            .iter()
+            .position(|c| c.write.as_deref() == Some(profile.as_str()))
+            .unwrap();
+        assert_eq!(stage[wrote].stdin.as_deref(), Some(""));
+        assert!(stage.iter().position(|c| c.archiver).unwrap() > wrote);
+        // restic-bko reads no profile: none given, none written.
+        let mut ar = a.to_vec();
+        ar.extend(["--archiver", "/usr/sbin/restic-bko"]);
+        let restic = plan::check(&lay, &opts_of(&ar), &s).built.stage(Stage::Restore).to_vec();
+        assert!(restic.iter().any(|c| c.archiver));
+        assert!(
+            restic
+                .iter()
+                .all(|c| c.write.as_deref() != Some(profile.as_str()) && !c.argv.iter().any(|w| w == "-P")),
+            "{restic:?}"
+        );
         assert!(
             of_kind(&evs, "cmd")
                 .iter()

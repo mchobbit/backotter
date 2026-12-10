@@ -202,6 +202,20 @@ pub fn main(args: &[String]) -> ExitCode {
         eprintln!("bko-holt report-bug: {path}: {}", link_refusal());
         return ExitCode::from(1);
     }
+    // So is a regular file with other hard links (asked again of the
+    // descriptor, `write_report`).
+    if !new_only
+        && std::fs::symlink_metadata(&path).is_ok_and(|l| {
+            use std::os::unix::fs::MetadataExt;
+            l.is_file() && l.nlink() > 1
+        })
+    {
+        eprintln!(
+            "bko-holt report-bug: {path}: {}",
+            crate::snapcore::HARD_LINKED
+        );
+        return ExitCode::from(1);
+    }
     let b = build(&sys, &a, &now);
     // 0600, and under sudo the invoking user's: they can attach it, no one
     // else can read it (a --no-redact one holds what redaction would hide).
@@ -377,7 +391,9 @@ fn write_private_file(path: &str, text: &str) -> std::io::Result<()> {
 /// a way past sudo's rules.  A PATH that isn't a regular file (a device,
 /// a FIFO, or a link to one) is written to as it is; a symbolic link to a
 /// regular file is refused (HD4-03), and so is a descriptor of our own on
-/// one (/dev/stdout redirected to a file: on Linux a link to it).
+/// one (/dev/stdout redirected to a file: on Linux a link to it), and a
+/// regular file with other hard links (the user's decision, 2026-12-06:
+/// another name for it could be anyone's, and would read the report).
 /// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
 /// that was there.
 fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
@@ -415,6 +431,11 @@ fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
                 // or a name swapped while it was opened.
                 if l.file_type().is_symlink() || (m.dev(), m.ino()) != (l.dev(), l.ino()) {
                     return Err(not_itself());
+                }
+                // Its link count from the descriptor: not truncated, not
+                // made 0600.
+                if m.nlink() > 1 {
+                    return Err(std::io::Error::other(crate::snapcore::HARD_LINKED));
                 }
                 f.set_len(0)?;
             }
@@ -1489,6 +1510,18 @@ mod tests {
             std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
             0o644
         );
+        // A regular file with another name too (the user's decision,
+        // 2026-12-06): refused, untouched, its mode kept.
+        let other = t.root().join("other-name.txt");
+        std::fs::hard_link(&keep, &other).unwrap();
+        let e = write_report(keep.to_str().unwrap(), "eleven", false).unwrap_err();
+        assert_eq!(e.to_string(), crate::snapcore::HARD_LINKED);
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        std::fs::remove_file(&other).unwrap();
         let null = t.root().join("null");
         std::os::unix::fs::symlink("/dev/null", &null).unwrap();
         write_report(null.to_str().unwrap(), "eight", false).unwrap();

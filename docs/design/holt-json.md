@@ -219,8 +219,9 @@ Read from the code, so the protocol is built on what's there.
 - **Found: two commands write wherever they're told.**
   `recovery-key-file OUT` opened OUT with create and truncate (before
   ext-audit 004), so OUT a device took the key's 16 bytes; `report-bug
-  -o DEV` writes a device as it is, by design.  Neither is a `--commit`.  Since ext-audit
-  004 both refuse a symbolic link to a regular file, and
+  -o DEV` writes a device as it is, by design.  Neither is a `--commit`.
+  Since ext-audit 004 both refuse a symbolic link to a regular file and
+  an existing regular file with other hard links, and
   `recovery-key-file` writes only a file, a pipe, a socket, a terminal or
   /dev/null, every other device refused (below, item 11).
 
@@ -1693,14 +1694,18 @@ in the environment, in a document or in an event.  Only their paths do.
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT
     that exists (`O_EXCL` only), so a device can't be one.  Without the
-    variable, text mode is as today with two refusals (ext-audit 004):
+    variable, text mode is as today with these refusals (ext-audit 004):
     `recovery-key-file` refuses an OUT that is a symbolic link to a
     regular file (or to nothing) and one that is, or links to, a block
     device, before it reads the key, and checks the file it opened is the
     one it looked at; `report-bug -o` refuses a link to a regular file.
     Both check what they opened: a regular file only as OUT's own (not a
-    link, the same dev and ino).  `recovery-key-file` then writes only
-    what is on its allow-list (the user's decision, 2026-12-06), judged
+    link, the same dev and ino), and only with no other hard links (its
+    link count from the opened descriptor is 1; the user's decision,
+    2026-12-06: another name for it could be anyone's, and would read the
+    key or the report), else refused untouched, its mode kept (a file
+    either makes anew, `O_EXCL`, has one name).  `recovery-key-file` then
+    writes only what is on its allow-list (the user's decision, 2026-12-06), judged
     on the opened descriptor (fstat): a regular file, a FIFO, a socket, a
     terminal (a character device that isatty) or /dev/null (a character
     device with /dev/null's rdev).  Every other device is refused before

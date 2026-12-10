@@ -1712,6 +1712,13 @@ def check_refresh(w, setdir, plat, run=subprocess.run):
 
 # --- L6: the run --------------------------------------------------------------------------------
 
+def rm_ram_dir(d):
+    """rm -rf a RAM dir of L6's: stock restic restores a file's dirs with their modes, and
+    Haiku's /boot/system is read only (r-x), so its copy is made writable first."""
+    subprocess.run(["chmod", "-R", "u+rwX", "--", d], stderr=subprocess.DEVNULL)
+    return subprocess.run(["rm", "-rf", "--one-file-system", "--", d]).returncode
+
+
 def l6_set(w, plat, source, setdir=None):
     """The set dir L6 checks: the grind's (grind), the farm's, read only (real), or SETDIR
     inside the grind world (set: a copy, as the planted-swap test's)."""
@@ -1821,7 +1828,8 @@ def do_l6(w, plan, dry=False, no_boot=False, out=say):
             if os.path.isfile(typed):
                 shutil.copy(typed, os.path.join(plan["out"], "typed-checks.sh"))
         finally:
-            subprocess.run(["rm", "-rf", "--one-file-system", "--", plan["ram_dir"]])
+            if rm_ram_dir(plan["ram_dir"]) != 0:
+                warn(f"rg: {plan['ram_dir']} not removed: remove it by hand")
         br = read_json_file(os.path.join(plan["out"], "boot-result.json"))
         if not br or not isinstance(br.get("checks"), dict):
             why = (br or {}).get("error") or f"the boot step exited {boot_rc} with no result (l6-boot.log)"

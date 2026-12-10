@@ -71,6 +71,7 @@ elif rest[0] == "restore":
     t = os.path.join(rest[rest.index("--target") + 1], path.lstrip("/"))
     os.makedirs(os.path.dirname(t), exist_ok=True)
     shutil.copy(os.path.join(repo, "data", "00", "blob"), t)
+    os.chmod(os.path.dirname(t), 0o555)   # (as restic restores Haiku's read-only /boot/system)
 '''
 
 # A stand-in for stick/boot-test.py: types (runs under sh) the harness's PLAT/checks.sh after
@@ -165,6 +166,10 @@ class GuestLines(unittest.TestCase):
 
 
 class Judge(test_rg.Base):
+    def tearDown(self):
+        rg.rm_ram_dir(self.t)
+        super().tearDown()
+
     def stock(self):
         p = os.path.join(self.t, "stock-restic")
         write(p, FAKE_STOCK, 0o755)
@@ -173,7 +178,7 @@ class Judge(test_rg.Base):
     def judge(self, plat="linux", restic=True, extra_env=None, log=None):
         log = typed_log(self.t, plat, restic, extra_env) if log is None else log
         work = os.path.join(self.t, "work")
-        shutil.rmtree(work, ignore_errors=True)
+        rg.rm_ram_dir(work)   # (a restore's read-only dirs in it)
         os.makedirs(work)
         return rg.judge_boot(log, 0, plat, restic, self.stock(), work), log
 
@@ -397,6 +402,7 @@ class Run(SetBase):
         rg.check_inputs = lambda w, d, p, s: ["PASS", "(stand-in)"]
 
     def tearDown(self):
+        rg.rm_ram_dir(self.t)
         rg.check_inputs = self.real_inputs
         os.environ.clear()
         os.environ.update(self.saved)

@@ -69,6 +69,8 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # / with the source's atime options (rw,relatime), for host-only dracut's rootflags=
 mount -o remount,atime,relatime /mnt/bko-target
 # the restored atimes (the restore stage lists them), to put back after this stage's reads

@@ -67,6 +67,7 @@ pub(crate) fn lvm_argv<'a>(cmd: &'a str, devices: &'a str, rest: &[&'a str]) -> 
 /// (`check` set), or only a note.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[must_use = "a step does nothing until it is pushed onto the plan"]
+#[allow(clippy::struct_excessive_bools)] // each a step's own mark, set apart
 pub struct Cmd {
     pub argv: Vec<String>,
     pub stdin: Option<String>,
@@ -97,6 +98,16 @@ pub struct Cmd {
     /// only a run that reads the repository knows (a raw image's SHA-256
     /// beside it, load/rawlist.rs): the plan is the same without it.
     pub planned_argv: Option<Vec<String>>,
+    /// One of the boot stage's key steps (holt-json.md's open question 25:
+    /// the restored key files' keyslots, GELI's setkey, the ZFS key file
+    /// checks): they come first in the stage, before `wipes_keys`, and a
+    /// boot stage run again once they ran (`status::keys_done_marker`)
+    /// skips them.
+    pub key_step: bool,
+    /// The boot stage's wipe of `RUN_DIR/keys`, right after its key steps:
+    /// once it has run, exec writes `status::keys_done_marker` and, under
+    /// --json, the `keys_done` event, on which bko-rescue wipes its own.
+    pub wipes_keys: bool,
 }
 
 impl Cmd {
@@ -158,6 +169,22 @@ impl Cmd {
     pub fn input(mut self, s: String) -> Self {
         self.stdin = Some(s);
         self
+    }
+
+    /// One of the boot stage's key steps (`key_step`).
+    pub fn key_step(mut self) -> Self {
+        self.key_step = true;
+        self
+    }
+
+    /// The boot stage's wipe of `RUN_DIR/keys` (`wipes_keys`).
+    pub fn keys_wipe() -> Self {
+        Self {
+            argv: vec!["rm".into(), "-rf".into(), format!("{RUN_DIR}/keys")],
+            why: Some("the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)".into()),
+            wipes_keys: true,
+            ..Self::default()
+        }
     }
 
     /// It runs the archiver (`archiver`).
@@ -7000,10 +7027,19 @@ impl Builder<'_> {
     /// The boot stage: the inactive boot environments the restore filled
     /// unmounted first (`load/zfs_be.rs`), and the held-back readonly=on set
     /// last, whatever the system.
+    ///
+    /// The key steps (`Cmd::key_step`: the restored key files' keyslots,
+    /// GELI's setkey, the ZFS key file checks) come first, after the
+    /// stage's first note, then `Cmd::keys_wipe`, then the rest: every key
+    /// file is gone before anything from the restored system runs
+    /// (holt-json.md's open question 25, approved 2026-12-10 by the user).
     fn boot(&mut self) -> Vec<Cmd> {
-        let mut out = self.boot_stage();
+        let (keys, mut out): (Vec<Cmd>, Vec<Cmd>) =
+            self.boot_stage().into_iter().partition(|c| c.key_step);
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
-        let mut first = self.be_activate_cmds();
+        let mut first = keys;
+        first.push(Cmd::keys_wipe());
+        first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
         out.splice(at..at, first);
@@ -7045,7 +7081,7 @@ impl Builder<'_> {
         out.extend(self.restored_key_files(&t));
         // A key file inside the restored tree must be the key the pool was
         // made with (load/zfsbootmenu.rs).
-        out.extend(self.zfs_key_file_checks(&t));
+        out.extend(self.zfs_key_file_checks(&t).into_iter().map(Cmd::key_step));
         // Translate dataset pool prefixes through self.zname() so a renamed
         // target pool (when the rescue host already has a pool of the same
         // name) never touches the host pool's keylocation or cachefile.
@@ -7793,6 +7829,10 @@ impl Builder<'_> {
                 .iter()
                 .map(|(n, v)| format!(" --new-{n}={}", shell_quote(v)))
                 .collect();
+            let test_slice: String = slice
+                .iter()
+                .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
+                .collect();
             if let Some(given) = self.opts.key_file(&open_as) {
                 // Not a file in the restored tree (Debian's keyscript=
                 // takes a name in the key field, decrypt_derived's or
@@ -7816,13 +7856,10 @@ impl Builder<'_> {
                     shell_quote(given),
                     shell_quote(&under),
                 );
-                let test_slice: String = slice
-                    .iter()
-                    .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
-                    .collect();
                 out.push(
                     Cmd::new(&["sh", "-c", &format!("cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null || cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}")])
-                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside --key-file's, unless it opens {under} already")),
+                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside --key-file's, unless it opens {under} already"))
+                        .key_step(),
                 );
                 continue;
             }
@@ -7849,25 +7886,34 @@ impl Builder<'_> {
                     shell_quote(&tmp),
                     shell_quote(&under),
                 );
+                // Run again (a boot stage tried again before its key
+                // steps all ran) it adds no second keyslot of the same key
+                // and removes the temporary one only while it still opens.
                 out.push(
-                    Cmd::new(&["sh", "-c", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r} && cryptsetup luksRemoveKey {u} {x}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi")])
-                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside the passphrase GRUB asks for, added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)")),
+                    Cmd::new(&["sh", "-c", &format!("if ! cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null; then if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit; fi; ! cryptsetup open --test-passphrase --key-file={x} {u} 2>/dev/null || cryptsetup luksRemoveKey {u} {x}")])
+                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside the passphrase GRUB asks for (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
+                        .key_step(),
                 );
                 continue;
             }
-            let mut add = vec![
-                "cryptsetup".to_string(),
-                "luksAddKey".into(),
-                format!("--key-file={tmp}"),
-            ];
-            add.extend(slice.iter().map(|(n, v)| format!("--new-{n}={v}")));
-            add.extend([under.clone(), format!("{t}{k}")]);
-            out.push(Cmd {
-                argv: add,
-                why: Some(format!("{open_as}: the restored key file {k}")),
-                ..Cmd::default()
-            });
-            out.push(Cmd::new(&["cryptsetup", "luksRemoveKey", &under, &tmp]));
+            // Each step can run again (a boot stage tried again before its
+            // key steps all ran): no second keyslot of the same key, and
+            // the temporary key removed only while it still opens.
+            let (r, x, u) = (
+                shell_quote(&format!("{t}{k}")),
+                shell_quote(&tmp),
+                shell_quote(&under),
+            );
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null || cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")])
+                    .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
+                    .key_step(),
+            );
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("! cryptsetup open --test-passphrase --key-file={x} {u} 2>/dev/null || cryptsetup luksRemoveKey {u} {x}")])
+                    .why(format!("{open_as}: the temporary key, removed while it still opens {under}"))
+                    .key_step(),
+            );
         }
         out
     }

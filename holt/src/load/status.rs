@@ -19,6 +19,16 @@ pub fn boot_marker() -> String {
     format!("{RUN_DIR}/boot.done")
 }
 
+/// Exists once the boot stage's key steps ran and `RUN_DIR/keys` was wiped
+/// after them (holt-json.md's open question 25): the restored key files
+/// have their keyslots and load's temporary keys are gone.  A boot stage
+/// run again skips its key steps (exec.rs); a partition, assemble or
+/// restore stage that runs removes it, as a new tree or new containers
+/// need their own.
+pub fn keys_done_marker() -> String {
+    format!("{RUN_DIR}/keys.done")
+}
+
 /// The copy marks (holt-json.md, J10), beside boot.done and never in the
 /// restored tree: restore.started is written as the restore stage begins
 /// and restore.done after its last command and its read-back, both with
@@ -117,7 +127,9 @@ pub(crate) fn lost_key_problems(
     built: &commands::Built,
     sys: &Sys,
 ) -> Vec<Problem> {
-    let booted = sys.exists(&boot_marker());
+    // The boot stage's key steps ran (keys.done) even when the stage
+    // itself failed after them.
+    let booted = sys.exists(&boot_marker()) || sys.exists(&keys_done_marker());
     let zfs = super::jsonout::zfs_key_asks(layout, opts, built, &Problems::new());
     let mut out = Vec::new();
     for k in built
@@ -130,10 +142,10 @@ pub(crate) fn lost_key_problems(
             continue;
         };
         let name = k.names.first().cloned().unwrap_or_default();
-        let why = if !sys.exists(&path) {
-            format!("its temporary key {path} is gone (a reboot loses it)")
-        } else if booted && matches!(k.kind, "luks" | "geli") {
+        let why = if booted && matches!(k.kind, "luks" | "geli") {
             format!("boot replaced its temporary key {path} with the restored key file, which is inside it")
+        } else if !sys.exists(&path) {
+            format!("its temporary key {path} is gone (a reboot loses it)")
         } else {
             continue;
         };
@@ -959,8 +971,15 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // they're open, since then a rerun can't make them anew; and when Go
     // on opens, every one the open stage couldn't open (`key_lost`).
     let assembled = matches!(assembled_row, Some(State::Done | State::Partly));
-    let (temporary, mut why) =
-        temporary_keys(opts, &r, sys, !opening && !booted && (started || assembled));
+    // Once boot's key steps ran (keys.done), the restored key files open
+    // them and the temporary keys are wiped on purpose.
+    let keys_done = sys.exists(&keys_done_marker());
+    let (temporary, mut why) = temporary_keys(
+        opts,
+        &r,
+        sys,
+        !opening && !booted && !keys_done && (started || assembled),
+    );
     if opening {
         why.extend(lost_key_problems(layout, opts, &r.built, sys).into_iter().map(|p| p.text));
     }

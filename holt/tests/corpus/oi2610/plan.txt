@@ -83,6 +83,8 @@ RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress rest
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # the inactive boot environments, restored: unmounted, and /mnt/bko-target/var/run/bko-be removed
 sh -c '! [ "$(zfs get -H -o value mounted rpool/ROOT/openindiana/var)" = yes ] || { [ "$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana/var)" -gt 2 ] || echo '\''warning: boot environment openindiana'\''\'\'''\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana/var'\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana/var; }'
 sh -c '! [ "$(zfs get -H -o value mounted rpool/ROOT/openindiana-2026:11:16/var)" = yes ] || { [ "$(/usr/gnu/bin/stat -c %s /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var)" -gt 2 ] || echo '\''warning: boot environment openindiana-2026:11:16'\''\'\'''\''s var came back empty: the backup holds nothing at /var/run/bko-be/openindiana-2026:11:16/var'\'' >&2; umount /mnt/bko-target/var/run/bko-be/openindiana-2026:11:16/var; }'

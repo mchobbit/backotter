@@ -410,10 +410,17 @@ fn zfsbootmenu_encrypted() {
         .find("zfs set keylocation=file:///etc/zfs/zroot.key zroot\n")
         .expect(&bt);
     let dracut = bt.find("dracut --force --kver").expect(&bt);
+    // The key check is a key step: before RUN_DIR/keys is wiped, and both
+    // before the boot environments are unmounted (holt-json.md's open
+    // question 25).
+    let wipe = bt
+        .find(&format!("\nrm -rf {RUN_DIR}/keys\n"))
+        .expect(&bt);
     assert!(
-        bt.find("umount /mnt/bko-target/run/bko-be/void-6.12'\n")
-            .unwrap()
-            < check
+        check < wipe
+            && wipe
+                < bt.find("umount /mnt/bko-target/run/bko-be/void-6.12'\n")
+                    .unwrap()
             && check < loc
             && loc < dracut,
         "{bt}"

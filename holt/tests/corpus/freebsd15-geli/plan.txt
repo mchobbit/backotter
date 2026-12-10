@@ -74,6 +74,8 @@ RUSTIC_STRICT_EXIT=true sh -c '"$@" 2>/run/bko-holt/restore.err; s=$?; cat /run/
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # vtbd0p3: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)
 sh -c 'f=; for n in vtbd0p3; do [ ! -f /mnt/bko-target/var/backups/$n.eli ] || f=1; done; [ -z "$f" ] || { (umask 077; geli backup /dev/sdqp3 /mnt/bko-target/var/backups/sdqp3.eli) && for n in vtbd0p3; do [ $n = sdqp3 ] || rm -f /mnt/bko-target/var/backups/$n.eli; done; }'
 # the restored system's zpool.cache names the new pool

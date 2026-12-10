@@ -50,7 +50,8 @@ pub fn on_path(sys: &Sys, prog: &str) -> bool {
 fn missing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     let mut out: Vec<Problem> = Vec::new();
     for (stage, cmds) in &built.stages {
-        for c in cmds.iter().filter(|c| !c.argv.is_empty()) {
+        // The wipe after boot's key steps is bko-holt's own (exec.rs).
+        for c in cmds.iter().filter(|c| !c.argv.is_empty() && !c.wipes_keys) {
             // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
             // program env runs.
             let behind = (c.argv[0] == "env")
@@ -897,6 +898,13 @@ fn check_listed(
     if only_open {
         problems.extend(super::status::lost_key_problems(layout, opts, &built, sys));
     }
+    // boot's key steps ran and RUN_DIR/keys was wiped after them (keys.done,
+    // holt-json.md's open question 25), and this run runs nothing before
+    // boot (a plan, a status, boot again, close): the run skips the key
+    // steps, so the keys and key files they took aren't asked for again.
+    if keys_done_late(opts, sys) {
+        problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
+    }
     let json = opts.json.then(|| {
         // open wipes nothing: its gate takes an earlier restore's disks
         // (J14) in place of --erase's.
@@ -936,6 +944,27 @@ fn check_listed(
         system,
         json,
     }
+}
+
+/// The problems a key not given makes, which `keys_done_late` takes back:
+/// the boot stage's key steps are all that would use the key once the
+/// containers are made.
+pub(crate) const KEY_STEP_CODES: &[ProblemCode] = &[
+    ProblemCode::KeyNeeded,
+    ProblemCode::KeptHeaderKeyNeeded,
+    ProblemCode::KeyFileUnrestorable,
+    ProblemCode::KeyNameUnusable,
+];
+
+/// Whether boot's key steps ran in this `RUN_DIR` (`status::keys_done_marker`)
+/// and OPTS runs nothing before boot: a plan or a status, the boot stage
+/// again, close.  Then no key is needed: boot skips its key steps (exec.rs).
+pub(crate) fn keys_done_late(opts: &Options, sys: &Sys) -> bool {
+    sys.exists(&super::status::keys_done_marker())
+        && opts
+            .stages()
+            .iter()
+            .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
 }
 
 /// What a writing run with OPTS would run, as exec runs it: --only its one

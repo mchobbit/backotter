@@ -113,8 +113,10 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
-# vda2_crypt: the restored key file /keyfile1.bin, a keyslot beside the passphrase GRUB asks for, added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)
-sh -c 'if [ -e /run/bko-holt/keys/vda2_crypt ]; then cryptsetup luksAddKey --key-file=/run/bko-holt/keys/vda2_crypt /dev/sdq2 /mnt/bko-target/keyfile1.bin && cryptsetup luksRemoveKey /dev/sdq2 /run/bko-holt/keys/vda2_crypt; else cryptsetup luksAddKey /dev/sdq2 /mnt/bko-target/keyfile1.bin; fi'
+# vda2_crypt: the restored key file /keyfile1.bin, a keyslot beside the passphrase GRUB asks for (unless it opens /dev/sdq2 already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)
+sh -c 'if ! cryptsetup open --test-passphrase --key-file=/mnt/bko-target/keyfile1.bin /dev/sdq2 2>/dev/null; then if [ -e /run/bko-holt/keys/vda2_crypt ]; then cryptsetup luksAddKey --key-file=/run/bko-holt/keys/vda2_crypt /dev/sdq2 /mnt/bko-target/keyfile1.bin; else cryptsetup luksAddKey /dev/sdq2 /mnt/bko-target/keyfile1.bin; fi || exit; fi; ! cryptsetup open --test-passphrase --key-file=/run/bko-holt/keys/vda2_crypt /dev/sdq2 2>/dev/null || cryptsetup luksRemoveKey /dev/sdq2 /run/bko-holt/keys/vda2_crypt'
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
 sh -c '[ -s /run/bko-holt/atimes.before ] || { mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z > /run/bko-holt/atimes.before; }'
 # the restored LVM devices file, kept

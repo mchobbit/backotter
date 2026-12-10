@@ -307,9 +307,11 @@ RUN_DIR.
    bug in bko-rescue can't turn into a wiped disk, not to stop a front end
    that means harm.
 8. **A hostile backup owns the rescue host (known, open question 25).**
-   A first step was decided 2026-12-09 by the user (open question 25; not
-   built yet): every key and password file, bko-rescue's and bko-holt's
-   `RUN_DIR/keys`, is wiped before the boot stage starts.
+   A first step was decided 2026-12-09 by the user (open question 25),
+   and its timing approved 2026-12-10 by the user: every key and password
+   file, bko-rescue's and bko-holt's `RUN_DIR/keys`, is wiped right after
+   the boot stage's key steps, before anything runs from the restored
+   system (built 2026-12-10: "What open question 25's wipe built").
    For most families the boot stage chroots into the restored system,
    with the rescue host's `/dev`, `/proc`, `/sys` and `/run` bind-mounted
    into it, and runs the restored system's own programs there as root
@@ -984,6 +986,7 @@ Every event has `event`.  The rest:
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
+| `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` (command `n`) did; right after that command's `cmd_done`, once a run, never in a dry run.  The front end wipes its own key and password files before it reads the next event.  An older bko-holt writes none. |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now), `log` | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs` | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
@@ -6486,14 +6489,53 @@ Built 2026-12-07 (RT10N_FIX).
 25. **Isolating the boot stage** (from the external audit of
     2026-12-01; a first step answered: approved 2026-12-09 by the user: every key
     and password file, bko-rescue's and bko-holt's `RUN_DIR/keys`, is wiped
-    before the boot stage starts; not built yet; full isolation stays open,
-    no design yet).  Principle 8: the boot stage's
+    before the boot stage starts; its timing approved 2026-12-10 by the
+    user: right after the boot stage's key steps (they need the keys), before
+    anything runs from the restored system; built 2026-12-10, "What open
+    question 25's wipe built" below; full isolation stays open, no design
+    yet).  Principle 8: the boot stage's
     chroot, with the host's `/dev` and `/run` in it, gives a hostile
     backup root on the rescue host.  To decide: whether the restored
     system's programs could run in something narrower (a mount namespace
     with only the target disks' device nodes and no host `/run`, a
     container, a VM), on which platforms, and what that costs the families
     that need the host's devices today.  Not started.
+    **What open question 25's wipe built** (2026-12-10):
+    - The boot stage's commands are split: its first note, the *key
+      steps* (`Cmd::key_step`: the restored key files' LUKS keyslots and
+      the temporary key's removal, GELI's `setkey`/`delkey` and its
+      passphrase file's removal, ZFS's key-file checks), then the wipe
+      (`rm -rf RUN_DIR/keys` in the plan; bko-holt does it itself, each
+      file zeroed, then removed, so no `rm` is needed on the host), then
+      the rest (the first chroot comes after it).  The stage list is
+      unchanged; every plan's boot stage has one command more, so every
+      golden plan and every `plan_sha256` changed (blessed 2026-12-10).
+    - After the wipe bko-holt writes `RUN_DIR/keys.done` and, under
+      `--json`, the `keys_done` event.  The marker is cleared where the
+      copy marks are (partition, assemble, restore).
+    - A boot stage run again with the marker there (Try again, Install
+      without an entry) skips its key steps: `luksAddKey` isn't idempotent
+      (each call adds a keyslot) and the temporary key is gone.  The wipe
+      and `keys_done` run again.  `--through plan` and runs of only
+      `boot`/`close` (and `plan`, `status`) drop `key_needed`,
+      `kept_header_key_needed`, `key_file_unrestorable` and
+      `key_name_unusable` then, and status's lost-key problems count the
+      marker as booted.
+    - The key steps are safe to run twice before the wipe (a failure in
+      the middle of them): a LUKS key file's keyslot is added only when
+      the file doesn't open the container already, and the temporary key
+      removed only while it still opens it, so no keyslot is added twice
+      and no key is lost; GELI's `setkey`/`delkey` set fixed slots; ZFS's
+      checks only read.
+    - bko-rescue, on `keys_done`, wipes its session's `password`,
+      `recovery-password`, `ssh-key` and each `kN` (and an attached
+      earlier session's), and forgets them.  The runs after it pass no
+      `--repo`, `--password-file`, `--snapshot` or `--key-file`; only boot
+      and close may run (Try again refuses a status that names an earlier
+      stage); a passphrase screen asks again only for a key a new plan
+      still names in `key_needed`/`kept_header_key_needed` (bko-holt's
+      marker gone), typed once; Review's fixes go back to the password.
+      The LUKS2 headers fetched (`h/`) are kept: no secret.
 26. **A wrong clock and the restore logs** (from open question 20's
     review, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-07, 9fb733ea, "rescue: a restore log under a wrong clock removes none (open question 26)", review fixes 67bf0283: "What a wrong clock and the restore logs built").  bko-rescue names each restore log by the
     clock (`time::stamp_z`) and, after it copies one into the machine's

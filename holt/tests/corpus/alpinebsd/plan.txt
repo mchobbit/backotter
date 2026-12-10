@@ -30,6 +30,8 @@ RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress rest
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # the ESP's loader (BOOTX64.EFI), as the source's
 sh -c 'mkdir -p /run/bko-holt/esp && mount -t msdos NAME=EFI /run/bko-holt/esp && mkdir -p /run/bko-holt/esp/EFI/BOOT && cp /usr/mdec/bootx64.efi /run/bko-holt/esp/EFI/BOOT/BOOTX64.EFI; s=$?; umount /run/bko-holt/esp; exit $s'
 # this restore's log, on the restored system

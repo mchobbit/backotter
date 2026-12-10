@@ -978,6 +978,48 @@ pub(crate) fn run_with(
 }
 
 /// The writing run, each step run by STEP, its events to EV.
+/// `RUN_DIR/keys` wiped (holt-json.md's open question 25): each regular
+/// file in it overwritten with zeros to its length, then the whole
+/// directory removed; a symbolic link is removed, never followed.  Gone
+/// already is done.
+fn wipe_run_keys(sys: &Sys) -> Result<(), String> {
+    fn zero_in(dir: &std::path::Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => zero_in(&p),
+                Ok(m) if m.is_file() => {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                        let zeros = [0u8; 4096];
+                        let mut left = m.len();
+                        while left > 0 {
+                            let n = usize::try_from(left.min(4096)).unwrap_or(4096);
+                            if f.write_all(&zeros[..n]).is_err() {
+                                break;
+                            }
+                            left -= n as u64;
+                        }
+                        let _ = f.sync_data();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let name = format!("{RUN_DIR}/keys");
+    let dir = sys.p(&name);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{name}: {e}")),
+        Ok(m) if !m.is_dir() => std::fs::remove_file(&dir).map_err(|e| format!("{name}: {e}")),
+        Ok(_) => {
+            zero_in(&dir);
+            std::fs::remove_dir_all(&dir).map_err(|e| format!("{name}: {e}"))
+        }
+    }
+}
+
 fn run_core(
     layout: &Layout,
     opts: &Options,
@@ -1242,6 +1284,9 @@ fn run_core(
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            // Its restored key files are new too: boot's key steps run
+            // again for them.
+            let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
             if let Err(e) = write_mark(sys, &status::restore_started_marker(), &mark) {
@@ -1275,6 +1320,7 @@ fn run_core(
                 status::restore_started_marker(),
                 status::restore_done_marker(),
                 status::opened_marker(),
+                status::keys_done_marker(),
             ] {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
@@ -1309,10 +1355,31 @@ fn run_core(
                 );
             }
         }
+        // Containers made anew need boot's key steps again.
+        if s == Stage::Assemble {
+            let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
+        }
+        // The boot stage run again once its key steps ran and RUN_DIR/keys
+        // was wiped (holt-json.md's open question 25): they aren't run
+        // again.  The restored key files have their keyslots, the temporary
+        // keys are gone (luksAddKey with one would fail), and nothing is
+        // asked for them; the wipe after them still runs.
+        let keys_were_done = s == Stage::Boot && sys.p(&status::keys_done_marker()).exists();
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
                 return stopped(ev, &mut log, out, err);
+            }
+            if keys_were_done && c.key_step {
+                log_line(
+                    &mut log,
+                    &format!(
+                        "skipped (the key steps ran before, {}): {}",
+                        status::keys_done_marker(),
+                        c.shell().trim_end().replace('\n', " / ")
+                    ),
+                );
+                continue;
             }
             let at = At {
                 stage: s,
@@ -1329,7 +1396,14 @@ fn run_core(
             ));
             hook::note(|h| h.n = Some(at.n));
             let cmd_t0 = Instant::now();
-            let ran = step(c, &mut log, sys, ev, &at);
+            // The wipe after boot's key steps is bko-holt's own (no `rm`
+            // to find): each file zeroed, then the directory removed.
+            let ran = if c.wipes_keys {
+                log_line(&mut log, &c.shell().trim_end().replace('\n', " / "));
+                wipe_run_keys(sys).map(|()| Vec::new()).map_err(StepFail::of_text)
+            } else {
+                step(c, &mut log, sys, ev, &at)
+            };
             let done = |status: Option<i32>, signal: Option<i32>| {
                 jsonout::event("cmd_done")
                     .set("stage", s.name())
@@ -1356,6 +1430,33 @@ fn run_core(
                         err += &format!("bko-holt load: {}: {w}\n", s.name());
                     }
                     ev.emit(done((jsonout::kind(c) == "run").then_some(0), None));
+                    // The key steps are done and RUN_DIR/keys is gone: the
+                    // mark, then the event bko-rescue wipes its own on.
+                    if c.wipes_keys {
+                        if let Err(e) = std::fs::write(sys.p(&status::keys_done_marker()), "") {
+                            let text = format!("{}: {e}", status::keys_done_marker());
+                            log_line(&mut log, &format!("FAILED: {text}"));
+                            ev.fail(
+                                jsonout::failed_event(
+                                    Some(s.name()),
+                                    Some(at.n),
+                                    FailureCode::WriteFailed,
+                                    None,
+                                    &FailFacts::default(),
+                                    &text,
+                                    log_at,
+                                ),
+                                t0,
+                            );
+                            return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+                        }
+                        ev.emit(
+                            jsonout::event("keys_done")
+                                .set("stage", s.name())
+                                .set("n", at.n)
+                                .build(),
+                        );
+                    }
                 }
                 Err(f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
@@ -3213,7 +3314,8 @@ mod tests {
         for json in [false, true] {
             t.file(&status::restore_started_marker(), "x\n")
                 .file(&status::restore_done_marker(), "x\n")
-                .file(&status::boot_marker(), "");
+                .file(&status::boot_marker(), "")
+                .file(&status::keys_done_marker(), "");
             std::fs::remove_file(t.p(&record)).unwrap();
             let mut a = vec![
                 "--map",
@@ -3236,6 +3338,8 @@ mod tests {
             assert_eq!(code, EXIT_OK, "{json}: {out}{err}");
             assert!(ran.get() > 0, "{json}");
             assert_eq!(marks(&t), (None, None, !json), "{json}");
+            // New containers need boot's key steps again (open question 25).
+            assert!(!t.p(&status::keys_done_marker()).exists(), "{json}");
             assert_eq!(
                 std::fs::read_to_string(t.p(&record)).ok().as_deref(),
                 Some(text.as_str()),
@@ -3369,9 +3473,128 @@ mod tests {
                     assert!(!in_cmd || dry, "{n:?}");
                     (in_cmd, dry) = (false, false);
                 }
+                // After the wipe's cmd_done (open question 25).
+                "keys_done" => assert!(!in_cmd, "{n:?}"),
                 other => panic!("{other}: {n:?}"),
             }
         }
+    }
+
+    /// holt-json.md's open question 25 (approved 2026-12-10 by the user): the
+    /// boot stage runs its key steps first, then the wipe of RUN_DIR/keys,
+    /// whose end writes keys.done and the `keys_done` event, then the rest
+    /// (the chroot's binds after it).  Run again with keys.done there (a
+    /// failed boot stage's Try again, Install without an entry), the key
+    /// steps are skipped and the wipe runs again, with its event; a dry
+    /// run writes neither.  partition, assemble and restore remove the mark.
+    #[test]
+    fn the_boot_stage_wipes_the_keys_after_its_key_steps() {
+        let (t, s, _) = restored("load-exec-keys", "/usr/sbin/rustic-bko");
+        for p in [
+            "rustic-bko",
+            "cryptsetup",
+            "grub-install",
+            "update-grub",
+            "update-initramfs",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&crate::load::layout::sample::luks_keyfile());
+        let never = || false;
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let run = |a: &[&str]| {
+            ran.borrow_mut().clear();
+            events_with(
+                &lay,
+                a,
+                &s,
+                &[Stage::Boot],
+                &|c, _, _, _, _| {
+                    ran.borrow_mut().push(c.clone());
+                    Ok(Vec::new())
+                },
+                &never,
+            )
+        };
+        let commit = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        // The plan's boot stage: key steps, the wipe, then the rest.
+        let planned = plan::check(&lay, &opts_of(&commit), &s)
+            .built
+            .stage(Stage::Boot)
+            .to_vec();
+        let keys: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].key_step).collect();
+        let wipe = planned.iter().position(|c| c.wipes_keys).expect("the wipe");
+        assert_eq!(
+            planned[wipe].argv,
+            ["rm", "-rf", &format!("{RUN_DIR}/keys")],
+            "{planned:?}"
+        );
+        // The restored key file's keyslot and the temporary key's removal.
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        assert!(keys.iter().all(|&i| i < wipe), "{planned:?}");
+        assert!(
+            planned[keys[0]].argv.join(" ").contains("luksAddKey")
+                && planned[keys[1]].argv.join(" ").contains("luksRemoveKey"),
+            "{planned:?}"
+        );
+        // Nothing runs from the restored system before the wipe.
+        let first_chroot = planned
+            .iter()
+            .position(|c| {
+                c.argv.first().is_some_and(|a| a == "chroot")
+                    || c.argv.iter().any(|a| a == "--rbind")
+            })
+            .expect("a chroot");
+        assert!(wipe < first_chroot, "{planned:?}");
+        let mark = t.p(&status::keys_done_marker());
+        let _ = std::fs::remove_file(&mark);
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        t.file(&key, "a temporary key");
+        let (code, evs, err) = run(&commit);
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_order(&evs);
+        // The wipe never through the runner: it is bko-holt's own.
+        let cmds = ran.borrow().clone();
+        assert!(cmds.iter().all(|c| !c.wipes_keys));
+        assert_eq!(cmds.iter().filter(|c| c.key_step).count(), 2);
+        assert!(!t.p(&key).exists() && !t.p(&format!("{RUN_DIR}/keys")).exists());
+        assert!(mark.exists());
+        // keys_done: once, right after the wipe's cmd_done, with its n.
+        let at = names(&evs).iter().position(|e| *e == "keys_done").expect("keys_done");
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+        assert_eq!(evs[at - 1].get_str("event"), Some("cmd_done"));
+        assert_eq!(evs[at - 1].get("status"), Some(&Value::UInt(0)));
+        assert_eq!(evs[at].get_str("stage"), Some("boot"));
+        let n = evs[at].get_u64("n");
+        assert_eq!(n, Some(wipe as u64 + 1));
+        assert_eq!(evs[at - 1].get_u64("n"), n);
+        // Again, keys.done there: no key step runs, the wipe and its event do.
+        let (code, evs, err) = run(&commit);
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_order(&evs);
+        let again = ran.borrow().clone();
+        assert!(again.iter().all(|c| !c.key_step), "{again:?}");
+        assert_eq!(again.len(), cmds.len() - 2);
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+        // Each cmd event is still numbered as the plan has it.
+        assert!(of_kind(&evs, "cmd")
+            .iter()
+            .all(|c| c.get_u64("of") == Some(planned.len() as u64)));
+        // A dry run: no mark written, no event.
+        let _ = std::fs::remove_file(&mark);
+        let dry = ["--map", "vda=vdb", "--only", "boot", "--json"];
+        let (code, evs, err) = events_with(
+            &lay,
+            &dry,
+            &s,
+            &[Stage::Boot],
+            &|_, _, _, _, _| panic!("a dry run runs nothing"),
+            &never,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert!(of_kind(&evs, "keys_done").is_empty());
+        assert!(!mark.exists());
     }
 
     /// Without --commit, under --json: every stage the run asks for, boot

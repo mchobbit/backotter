@@ -2578,6 +2578,44 @@ mod tests {
             )
     }
 
+    /// holt-json.md's open question 25: once boot's key steps ran in this
+    /// RUN_DIR (keys.done), a plan, a status or a run of boot or close asks
+    /// for no key (boot skips its key steps); a run that makes the
+    /// containers again (anything before boot) still does.
+    #[test]
+    fn no_key_needed_once_boots_key_steps_ran() {
+        let t = rescue("json-plan-keys-done");
+        let s = sys_of(&t);
+        let l = two_luks(r#"["luks"]"#);
+        let needed = |a: &[&str]| -> usize {
+            let (_, v, _) = plan(&l, a, &s);
+            v.arr_at(&["problems"])
+                .iter()
+                .filter(|p| p.get_str("code") == Some("key_needed"))
+                .count()
+        };
+        let through = ["--map", "vda=vdb", "--json"];
+        assert_eq!(needed(&through), 2);
+        t.file(&crate::load::status::keys_done_marker(), "");
+        assert_eq!(needed(&through), 0);
+        let mut o = opts(&["--map", "vda=vdb", "--only", "boot", "--json"]);
+        assert!(crate::load::plan::keys_done_late(&o, &s));
+        o.only = Some(crate::load::Stage::Close);
+        assert!(crate::load::plan::keys_done_late(&o, &s));
+        for early in [
+            crate::load::Stage::Partition,
+            crate::load::Stage::Assemble,
+            crate::load::Stage::Restore,
+        ] {
+            o.only = Some(early);
+            assert!(!crate::load::plan::keys_done_late(&o, &s), "{early:?}");
+        }
+        let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
+        assert!(!crate::load::plan::keys_done_late(&all, &s));
+        std::fs::remove_file(t.p(&crate::load::status::keys_done_marker())).unwrap();
+        assert_eq!(needed(&through), 2);
+    }
+
     /// The keys: one group per container, or one for the containers the
     /// source unlocked with one passphrase (`decrypt_keyctl`); `key_needed`
     /// under --json for each without --key-file; the key files' checks;

@@ -58,6 +58,8 @@ RUSTIC_STRICT_EXIT=true rustic-bko --repository /srv/bko-repo --no-progress rest
 
 # ---- boot ----
 # the boot code (MBR, freebsd-boot) was written with the partition table
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # the inactive boot environments, restored: unmounted, and /mnt/bko-target/var/run/bko-be removed
 sh -c '! [ "$(zfs get -H -o value mounted rpool/ROOT/omnios-r151060-backup-1)" = yes ] || { [ -e /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1/etc ] || echo '\''warning: boot environment omnios-r151060-backup-1 came back empty: the backup holds nothing at /var/run/bko-be/omnios-r151060-backup-1'\'' >&2; umount /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1; }'
 sh -c '[ ! -d /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 ] || rmdir /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 || echo '\''warning: /mnt/bko-target/var/run/bko-be/omnios-r151060-backup-1 isn'\''\'\'''\''t empty, so it stays: files of a boot environment that wasn'\''\'\'''\''t mounted there are in the booted one'\''\'\'''\''s own /var/run'\'' >&2'

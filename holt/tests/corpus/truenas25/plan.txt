@@ -260,6 +260,8 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # the inactive boot environments, restored: unmounted, and /mnt/bko-target/run/bko-be removed
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.7/var/log/journal || umount /mnt/bko-target/run/bko-be/25.10.7/var/log/journal'
 sh -c '! mountpoint -q /mnt/bko-target/run/bko-be/25.10.7/var/log || umount /mnt/bko-target/run/bko-be/25.10.7/var/log'

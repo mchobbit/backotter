@@ -1011,7 +1011,7 @@ impl Builder<'_> {
                         None if self.opts.json => pass_file(&p.src),
                         None => {
                             let f = pass_file(&p.src);
-                            out.push(prompt(&p.src, &f));
+                            out.push(prompt(&p.src, &f).key_step());
                             self.closers.push(Cmd::new(&["rm", "-f", &f]));
                             pass = Some(f.clone());
                             f
@@ -1025,6 +1025,9 @@ impl Builder<'_> {
                     a.push("-P".into());
                 }
                 a.push(dev.clone());
+                // The key steps (holt-json.md's open question 25): first
+                // in the stage, before RUN_DIR/keys is wiped.  Each can run
+                // again: setkey and delkey set a slot, never add one.
                 out.push(Cmd {
                     argv: a,
                     why: Some(format!(
@@ -1033,14 +1036,15 @@ impl Builder<'_> {
                         if p.keyfiles().len() == 1 { "" } else { "s" },
                         p.keyfiles().join(", ")
                     )),
+                    key_step: true,
                     ..Cmd::default()
                 });
-                out.push(Cmd::new(&["rm", "-f", &tmp_key(&p.src)]));
+                out.push(Cmd::new(&["rm", "-f", &tmp_key(&p.src)]).key_step());
                 if keyed == KeyedBy::Both {
-                    out.extend(self.geli_slot1(&p, &m, &dev));
+                    out.extend(self.geli_slot1(&p, &m, &dev).into_iter().map(Cmd::key_step));
                 }
                 if let Some(f) = pass {
-                    out.push(Cmd::new(&["rm", "-f", &f]));
+                    out.push(Cmd::new(&["rm", "-f", &f]).key_step());
                 }
             }
             // geli init's backup of the source's metadata describes a
@@ -2292,6 +2296,15 @@ mod tests {
             "geli setkey -n 0 -K /mnt/bko-target/boot/keys/root.key -P /dev/vtbd1p3"
         );
         assert_eq!(bt[i + 1], format!("rm -f {tmp}"));
+        // The key steps, then RUN_DIR/keys wiped (holt-json.md's open
+        // question 25), then the rest: the metadata backup after it.
+        assert_eq!(bt[i + 2], format!("rm -rf {RUN_DIR}/keys"));
+        let backup = bt.iter().position(|x| x.contains("geli backup")).unwrap();
+        assert!(i + 2 < backup, "{bt:?}");
+        let cmds = b.stage(Stage::Boot);
+        let wipe = cmds.iter().position(|c| c.wipes_keys).unwrap();
+        assert!(cmds[..wipe].iter().filter(|c| !c.is_note()).all(|c| c.key_step), "{bt:?}");
+        assert!(cmds[wipe + 1..].iter().all(|c| !c.key_step), "{bt:?}");
         // --key-file: the key file itself, and nothing to replace.
         let b = plan(
             ufs_on_geli(kf(false)),

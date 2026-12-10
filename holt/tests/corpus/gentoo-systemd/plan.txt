@@ -133,9 +133,12 @@ sh -c 'mkdir -p -m 700 /run/bko-holt && find /mnt/bko-target \( -path /mnt/bko-t
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
-# cryptroot: the restored key file /etc/cryptsetup-keys.d/keyfile1.key
-cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2 /mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key
-cryptsetup luksRemoveKey /dev/sdq2 /run/bko-holt/keys/cryptroot
+# cryptroot: the restored key file /etc/cryptsetup-keys.d/keyfile1.key, unless it opens /dev/sdq2 already
+sh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key /dev/sdq2 2>/dev/null || cryptsetup luksAddKey --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2 /mnt/bko-target/etc/cryptsetup-keys.d/keyfile1.key'
+# cryptroot: the temporary key, removed while it still opens /dev/sdq2
+sh -c '! cryptsetup open --test-passphrase --key-file=/run/bko-holt/keys/cryptroot /dev/sdq2 2>/dev/null || cryptsetup luksRemoveKey /dev/sdq2 /run/bko-holt/keys/cryptroot'
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
 # / with the source's atime options (rw,noatime), for host-only dracut's rootflags=
 mount -o remount,noatime /mnt/bko-target
 # the restored atimes (the restore stage lists them), to put back after this stage's reads

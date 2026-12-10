@@ -217,6 +217,16 @@ class Judge(test_rg.Base):
         res, _ = self.judge(log=dropped)
         self.assertEqual(res["stock-restic"][0], "HARNESS")   # (bytes lost: the size says so)
 
+    def test_bsd_od_columns(self):
+        # The BSDs' od pads its columns with several spaces; a prompt may come before the first line.
+        log = typed_log(self.t, "linux")
+        bsd = b"".join((b"root@backotter:/ # " if i == 0 else b"") + b"BKO-L6X       " + b"  ".join(ln[8:].split()) + b"\r\n"
+                       for i, ln in enumerate(x for x in log.splitlines() if x.startswith(b"BKO-L6X ")))
+        other = b"".join(ln + b"\n" for ln in log.splitlines() if not ln.startswith(b"BKO-L6X "))
+        self.assertEqual(rg.parse_dump(other + bsd)[0], rg.parse_dump(log)[0])
+        res, _ = self.judge(log=other + bsd)
+        self.assertEqual(res["stock-restic"][0], "PASS", res["stock-restic"])
+
     def test_no_boot(self):
         res, _ = self.judge(log=b"SeaBIOS\nno bootable device\n")
         self.assertEqual(res["boot"][0], "FAIL")

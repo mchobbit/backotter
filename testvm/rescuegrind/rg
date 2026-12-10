@@ -1242,7 +1242,8 @@ L6_ORDER = ("sums", "size", "release-bins", "release-same", "inputs", "refresh-c
 L6_GUEST = ("boot", "product-checks", "manifest", "manifest:bins", "versions", "self-update", "stock-restic")
 L6_BAD = ("FAIL", "HARNESS")
 CHECK_LINE = re.compile(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n")
-DUMP_LINE = re.compile(rb"BKO-L6X((?: [0-9a-f]{2})+)[ \t]*\r?$", re.M)
+# (od pads its columns: GNU od with one space, the BSDs' with several)
+DUMP_LINE = re.compile(rb"BKO-L6X((?:[ \t]+[0-9a-f]{2})+)[ \t]*\r?$", re.M)
 DUMP_END = re.compile(rb"BKO-L6X-END")
 
 
@@ -1335,7 +1336,7 @@ def parse_dump(log):
     if not hexes:
         return None, "no dump lines"
     try:
-        return bytes.fromhex(b" ".join(hexes).decode()), None
+        return bytes.fromhex(" ".join(b" ".join(hexes).decode().split())), None
     except ValueError as e:
         return None, f"bad hex: {e}"
 

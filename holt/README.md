@@ -71,7 +71,8 @@ Haiku; Redox and Sculpt OS from Linux):
   backup tool kept one is `no_system_json`, so bko-rescue falls back to the
   stick's copy for it only (`src/snaplayout.rs`; holt-json.md,
   "bko-holt-snapshot-layout", open question 15).  load's restore leaves
-  `/.bko-holt/system.json` out of every tree.
+  `/.bko-holt/system.json` out of every tree, and the opener's document a
+  stick backup of stacked disks keeps, `/.bko-holt/source-open.json`.
 - `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR` is an online
   backup's staging step for raw GPT partitions (`src/rawpart.rs`;
   docs/design/gnome-os.md, GN3): each partition the dump LAYOUT takes raw

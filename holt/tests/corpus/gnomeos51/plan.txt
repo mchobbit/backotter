@@ -93,13 +93,14 @@ mkdir -p -m 700 /run/bko-holt
 cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 
 EOF
-# left out of the restore: the raw partitions' images, written to their partitions after it; and the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
+# left out of the restore: the raw partitions' images, written to their partitions after it; and the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
 cat > /run/bko-holt/restore.globs <<'EOF'
 !/.bko-holt/rawpart/**
 !/.bko-holt/rawpart
 !/.bko-holt/luks-headers/**
 !/.bko-holt/luks-headers
 !/.bko-holt/system.json
+!/.bko-holt/source-open.json
 !/.bko-holt
 EOF
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags

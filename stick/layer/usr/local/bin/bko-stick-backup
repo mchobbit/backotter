@@ -1314,7 +1314,7 @@ done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
 # installed system's own /.bko-holt exactly when the layout has raw volumes
 # (load/commands.rs restore, has_raw_volumes), all of it but what it never
-# restores from any snapshot: its system.json, luks-headers/ and what is in
+# restores from any snapshot: its system.json, source-open.json, luks-headers/ and what is in
 # raw/ (and rawpart/, with raw partitions).  So the backup keeps it then,
 # less those (the snapshot's own system.json and LUKS2 headers go in at
 # those paths, --add-file, and an image in raw/ would be taken for a raw
@@ -1330,7 +1330,7 @@ if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
         if [[ $STACKED == yes ]]; then
             opts+=(--glob "!$bh/source-open.json")
             [[ ! -e $SRC/.bko-holt/source-open.json && ! -L $SRC/.bko-holt/source-open.json ]] ||
-                say "WARNING: the installed system's own /.bko-holt/source-open.json is left out: this backup's own goes there, and a restore puts that one back in its place"
+                say "WARNING: the installed system's own /.bko-holt/source-open.json is left out: this backup's own goes there, and a restore leaves it out (bko-holt load restores no /.bko-holt/source-open.json)"
         fi
         say "/.bko-holt is the installed system's own, and its layout has raw volumes: kept, as bko-holt load keeps it then, less its system.json, luks-headers/ and raw/'s images, which load never restores"
     else

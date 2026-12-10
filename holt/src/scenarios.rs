@@ -11432,7 +11432,7 @@ fn freebsd_pools_glob_file() {
     assert_eq!(
         rs[w].stdin.as_deref(),
         Some(
-            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt\n"
+            "!/data/**\n!/.bko-holt/luks-headers/**\n!/.bko-holt/luks-headers\n!/.bko-holt/system.json\n!/.bko-holt/source-open.json\n!/.bko-holt\n"
         )
     );
     let r = rs

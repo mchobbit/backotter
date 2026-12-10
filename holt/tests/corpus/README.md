@@ -608,7 +608,11 @@ tool makes holds the machine's system.json there.  Since its review fixes
 every plan's restore also leaves out the headers' copies, whatever the
 layout kept (a layout given may be another backup's): four `--glob`
 arguments when nothing else is left out (uc24-fde's too, no glob file
-now), else lines of its glob file; re-blessed 2026-11-26 for that alone.  At boot they regenerate nothing: the check of modeenv against
+now), else lines of its glob file; re-blessed 2026-11-26 for that alone.
+Since stick-stacks.md E3 (2026-12-10) every plan's restore also leaves
+`/.bko-holt/source-open.json` out (the opener's document a stick backup of
+stacked disks keeps): five `--glob` arguments, or one more line of the glob
+file; re-blessed 2026-12-10 for that alone.  At boot they regenerate nothing: the check of modeenv against
 the restored trees, `bko-holt snapcore-boot-areas`, the log and the atimes;
 no grub-install, update-grub, chroot or NVRAM entry.  The kept headers' key
 files and header files are the golden plans' own (common/mod.rs, "The

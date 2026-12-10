@@ -6402,7 +6402,7 @@ impl Builder<'_> {
     fn restore(&mut self) -> Vec<Cmd> {
         let Some(repo) = &self.opts.repo else {
             let mut v = vec![Cmd::note(format!(
-                "no --repo: restore the backup into {} yourself, leaving out {} (the backup tool's own files: the machine's system.json and any kept LUKS2 headers' copies, key material), then run `bko-holt load ... --only boot`",
+                "no --repo: restore the backup into {} yourself, leaving out {} (the backup tool's own files: the machine's system.json, the disk opener's document and any kept LUKS2 headers' copies, key material), then run `bko-holt load ... --only boot`",
                 self.opts.target,
                 crate::luksfetch::BKO_DIR
             ))];
@@ -6464,7 +6464,10 @@ impl Builder<'_> {
         // this layout kept none (a stick's copy or a layout given by hand
         // may be another backup's than the snapshot's); the machine's
         // system.json, in every snapshot since open question 15
-        // (snaplayout.rs); and /.bko-holt when no raw volume is under it
+        // (snaplayout.rs); the opener's document a stick backup of stacked
+        // disks keeps beside it (stick-stacks.md E3: a record of the backup,
+        // left out even when /.bko-holt is restored); and /.bko-holt when no
+        // raw volume is under it
         // (raw_globs leaves the raw partitions' directory out too):
         // the backup tool's staging, not the system's (a glob leaves out
         // the one path it names, `/**` only what is under it; rustic-bko
@@ -6476,6 +6479,7 @@ impl Builder<'_> {
             format!("!{}/**", crate::luksfetch::REPO_DIR),
             format!("!{}", crate::luksfetch::REPO_DIR),
             format!("!{}", crate::snaplayout::SYSTEM_PATH),
+            format!("!{}", crate::luksfetch::SOURCE_OPEN_PATH),
         ];
         if !self.has_raw_volumes() {
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
@@ -6566,7 +6570,7 @@ impl Builder<'_> {
             if !run_dir_made {
                 pre.push(Cmd::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
             }
-            let mut bko_why = "the backup tool's own files: the machine's system.json, a record of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them".to_string();
+            let mut bko_why = "the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them".to_string();
             if bes {
                 bko_why.push_str(
                     "; and what the backup has of boot environments that aren't mounted here",

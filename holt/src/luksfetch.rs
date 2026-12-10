@@ -35,6 +35,12 @@ pub const REPO_DIR: &str = "/.bko-holt/luks-headers";
 /// with the headers, unless raw volumes are under it.
 pub const BKO_DIR: &str = "/.bko-holt";
 
+/// The opener's document a stick backup of stacked disks keeps beside
+/// system.json (`bko-stick-backup --add-file`, stick-stacks.md S4): a record
+/// of how the backup was read, not of the system.  load leaves it out of
+/// every restore, as it does system.json (stick-stacks.md E3).
+pub const SOURCE_OPEN_PATH: &str = "/.bko-holt/source-open.json";
+
 /// The archiver load runs unless --archiver says.
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 

@@ -1646,12 +1646,14 @@ fn luks_headers_fetches_what_load_reads() {
         header_problems(&with)
     );
     // The headers, their directory, the snapshot's system.json (open
-    // question 15) and /.bko-holt (no raw volume under it): nothing of the
+    // question 15), the opener's document a stick backup of stacked disks
+    // keeps (stick-stacks.md E3) and /.bko-holt (no raw volume under it):
+    // nothing of the
     // backup tool's staging lands on the restored root.  Nothing else is
     // left out, so they are --glob arguments, with no glob file.
     assert!(
         with.get_str("text").unwrap().contains(
-            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' "
+            "restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' "
         ) && !with.get_str("text").unwrap().contains("restore.globs"),
         "{}",
         with.get_str("text").unwrap()

@@ -2530,7 +2530,7 @@ fn btrfs_top_level_root_makes_its_subvolumes() {
     // /nix are covered by their own mounts, not aliases.
     let r = text(b.stage(Stage::Restore));
     assert!(
-        r.contains("restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
+        r.contains("restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
         "{r}"
     );
     assert!(!r.contains("--glob-file"), "{r}");
@@ -2833,7 +2833,7 @@ fn mount_restore_boot_close() {
     assert!(root < boot);
     assert!(!m.contains("swap"));
     let r = text(b.stage(Stage::Restore));
-    assert!(r.contains(&format!("RUSTIC_STRICT_EXIT=true rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt' latest /mnt/bko-target\n", crate::load::archprofile::path())), "{r}");
+    assert!(r.contains(&format!("RUSTIC_STRICT_EXIT=true rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' latest /mnt/bko-target\n", crate::load::archprofile::path())), "{r}");
     let bt = text(b.stage(Stage::Boot));
     assert!(
         bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),

@@ -1322,9 +1322,11 @@ DIR for `load LAYOUT --luks-header-dir DIR` (`src/luksfetch.rs`).
   puts them there (stick-config.md, "LUKS2 headers in the backup"); the
   repository is encrypted.  load's restore leaves that directory out of
   every tree, whatever the layout kept (`!/.bko-holt/luks-headers/**`,
-  `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`, and `!/.bko-holt`
-  when no raw volume is under it: four `--glob` arguments when nothing
-  else is left out, else lines of its glob file): key material never
+  `!/.bko-holt/luks-headers`, `!/.bko-holt/system.json`,
+  `!/.bko-holt/source-open.json` (the opener's document a stick backup of
+  stacked disks keeps, stick-stacks.md E3), and `!/.bko-holt` when no raw
+  volume is under it: five `--glob` arguments when nothing else is left
+  out, else lines of its glob file): key material never
   lands on the restored disks, nor the backup tool's directories, even
   when the layout given is another backup's.
 - How: for each header, the archiver's `dump` of that one file, read-only

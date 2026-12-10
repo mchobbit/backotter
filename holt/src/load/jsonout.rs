@@ -2072,6 +2072,8 @@ mod tests {
                 "--glob",
                 "!/.bko-holt/system.json",
                 "--glob",
+                "!/.bko-holt/source-open.json",
+                "--glob",
                 "!/.bko-holt",
                 "latest",
                 "/mnt/bko-target"

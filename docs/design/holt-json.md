@@ -221,7 +221,8 @@ Read from the code, so the protocol is built on what's there.
   ext-audit 004), so OUT a device took the key's 16 bytes; `report-bug
   -o DEV` writes a device as it is, by design.  Neither is a `--commit`.  Since ext-audit
   004 both refuse a symbolic link to a regular file, and
-  `recovery-key-file` a block device too (below, item 11).
+  `recovery-key-file` writes only a file, a pipe, a socket, a terminal or
+  /dev/null, every other device refused (below, item 11).
 
 ### What the dump records that the screens want
 
@@ -1698,17 +1699,22 @@ in the environment, in a document or in an event.  Only their paths do.
     device, before it reads the key, and checks the file it opened is the
     one it looked at; `report-bug -o` refuses a link to a regular file.
     Both check what they opened: a regular file only as OUT's own (not a
-    link, the same dev and ino), anything else as it is.  A new or
-    existing regular file, a pipe, /dev/null, and /dev/stdout while
-    standard output is a pipe or a terminal are written as before;
-    /dev/stdout redirected to a file is refused (on Linux a link to that
-    file; on the BSDs and illumos its open gives that file, not the
-    name's own).  The block-device refusal doesn't see a disk that is a
-    character device (every disk on FreeBSD and DragonFly, the raw
-    /dev/rsd0c or /dev/rdsk/* nodes elsewhere): such an OUT is written as
-    any other character device is.  Where OUT is standard output (the
-    same dev and ino), `recovery-key-file`'s status line goes to standard
-    error, so that stream carries the key alone.
+    link, the same dev and ino).  `recovery-key-file` then writes only
+    what is on its allow-list (the user's decision, 2026-12-06), judged
+    on the opened descriptor (fstat): a regular file, a FIFO, a socket, a
+    terminal (a character device that isatty) or /dev/null (a character
+    device with /dev/null's rdev).  Every other device is refused before
+    a byte is written: a block device, and any other character device,
+    such as a disk on FreeBSD and DragonFly or the raw /dev/rsd0c and
+    /dev/rdsk/* nodes elsewhere (opened, never written; a directory is
+    refused too).  `report-bug -o` writes any device or pipe as it is.
+    A new or existing regular file, a pipe, /dev/null, and /dev/stdout
+    while standard output is a pipe, a terminal or /dev/null are written
+    as before; /dev/stdout redirected to a file is refused (on Linux a
+    link to that file; on the BSDs and illumos its open gives that file,
+    not the name's own).  Where OUT is standard output (the same dev and
+    ino), `recovery-key-file`'s status line goes to standard error, so
+    that stream carries the key alone.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
     passphrase, a header opens its volume.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR

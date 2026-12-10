@@ -881,9 +881,10 @@ fn no_commit_writes_only_new_files() {
 /// recovery-key-file OUT without the lock (ext-audit 004): a link to a
 /// regular file or to nothing is refused before the key is read, the target
 /// untouched; a regular file is rewritten at 0600; /dev/null and a pipe
-/// (/dev/stdout) are written to.  The status line is on standard output,
-/// except where that is OUT, which then gets the key alone.  A block
-/// device's refusal is
+/// (/dev/stdout) are written to; another character device (/dev/zero, as
+/// a FreeBSD disk is one) is refused once opened.  The status line is on
+/// standard output, except where that is OUT, which then gets the key
+/// alone.  A block device's refusal is
 /// `snapcore::tests::recovery_key_file_out_refusals`'s: never a real disk.
 #[test]
 fn recovery_key_file_out() {
@@ -936,6 +937,18 @@ fn recovery_key_file_out() {
         std::fs::metadata("/dev/null").unwrap().permissions().mode(),
         before
     );
+    // Any other character device: only a file, a pipe, a socket, a
+    // terminal or /dev/null is written (the user's allow-list, 2026-12-06).
+    let o = run(&["recovery-key-file", "/dev/zero"], &[], Some(key));
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(
+        err(&o).starts_with(
+            "bko-holt recovery-key-file: /dev/zero: a character device that isn't a terminal or /dev/null"
+        ),
+        "{}",
+        err(&o)
+    );
+    assert!(out(&o).is_empty(), "{}", out(&o));
     // /dev/stdout on the pipe `run` gives: on Linux a link to
     // /proc/self/fd/1, on the BSDs and illumos a node whose open copies fd 1
     // (that path is in snapcore's `opened_refusal` table, as these tests

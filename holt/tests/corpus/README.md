@@ -612,7 +612,10 @@ now), else lines of its glob file; re-blessed 2026-11-26 for that alone.
 Since stick-stacks.md E3 (2026-12-10) every plan's restore also leaves
 `/.bko-holt/source-open.json` out (the opener's document a stick backup of
 stacked disks keeps): five `--glob` arguments, or one more line of the glob
-file; re-blessed 2026-12-10 for that alone.  At boot they regenerate nothing: the check of modeenv against
+file; re-blessed 2026-12-10 for that alone.  Since E4 (2026-12-10) the
+snapper roots' plans (leap16, microos, tumbleweed) let the mount-point
+directories their alias shows bare through again: `**` first in the glob
+file, then those paths after the aliases' exclusions.  At boot they regenerate nothing: the check of modeenv against
 the restored trees, `bko-holt snapcore-boot-areas`, the log and the atimes;
 no grub-install, update-grub, chroot or NVRAM entry.  The kept headers' key
 files and header files are the golden plans' own (common/mod.rs, "The

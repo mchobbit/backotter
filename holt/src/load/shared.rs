@@ -78,6 +78,9 @@ pub struct Child {
 pub struct Plan {
     /// Backup paths where a mounted subvolume shows up a second time.
     pub aliases: Vec<String>,
+    /// The same aliases, each with where its subvolume is mounted
+    /// (`alias_mounts`): the mount-point directories it shows bare.
+    pub alias_mounts: Vec<(String, String)>,
     /// In the order they are made: each family's in its contents' (`gen`),
     /// which is the source's ID order but after a rollback, and the
     /// families interleaved by source ID, each after its base.
@@ -143,6 +146,44 @@ impl Plan {
                 .map(|s| format!("!{}/**", glob_literal(&s.backup))),
         );
         g
+    }
+
+    /// The mount-point directories an alias shows bare, as globs that let
+    /// them through again after `globs`' `!ALIAS/**` (stick-stacks.md E4).
+    /// Under its mounts a subvolume's mount points are covered, so the
+    /// backup holds those directories' own metadata (mode, owner, times,
+    /// extended attributes) only where the subvolume shows again: openSUSE's
+    /// `/.snapshots/1/snapshot/home` for the root's `/home`.  The mount
+    /// stage makes them (`mkdir -p`), so without these they keep the
+    /// restore's time.  Restored through the alias, which is the same
+    /// subvolume, they get the source's; their contents stay left out (the
+    /// node alone; nothing is mounted over them there).  `mount_points` are
+    /// every mount the mount stage makes, as paths of the restored system
+    /// (`/` for the root): each one directly on an aliased subvolume's mount
+    /// (no other mount between) is one.  A glob without `!` means every
+    /// path must be let through by one: the caller puts `**` first.
+    pub fn alias_mount_point_globs(&self, mount_points: &[String]) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for (alias, at) in &self.alias_mounts {
+            for p in mount_points {
+                if p == at || !under_dir(p, at) {
+                    continue;
+                }
+                let between = mount_points
+                    .iter()
+                    .any(|n| n != at && n != p && under_dir(n, at) && under_dir(p, n));
+                if between {
+                    continue;
+                }
+                let rest = if at == "/" {
+                    p.trim_start_matches('/')
+                } else {
+                    p[at.len()..].trim_start_matches('/')
+                };
+                out.insert(glob_literal(&join(alias, rest)));
+            }
+        }
+        out.into_iter().collect()
     }
 }
 
@@ -216,7 +257,14 @@ pub fn backup_path(mounts: &[Mount], path: &str) -> Option<String> {
 
 /// Where a mounted subvolume shows up again, nested in another one mounted.
 pub fn aliases(mounts: &[Mount]) -> Vec<String> {
-    let mut out = BTreeSet::new();
+    let out: BTreeSet<String> = alias_mounts(mounts).into_iter().map(|(a, _)| a).collect();
+    out.into_iter().collect()
+}
+
+/// `aliases`, each with the target of the mount of the subvolume it shows
+/// again, by alias (a subvolume mounted twice: its first target).
+pub fn alias_mounts(mounts: &[Mount]) -> Vec<(String, String)> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
     for inner in mounts {
         for outer in mounts {
             if inner.subvol == outer.subvol || !under(&inner.subvol, &outer.subvol) {
@@ -224,7 +272,7 @@ pub fn aliases(mounts: &[Mount]) -> Vec<String> {
             }
             let a = join(&outer.target, rest_of(&inner.subvol, &outer.subvol));
             if !covered(mounts, &outer.target, &a) {
-                out.insert(a);
+                out.entry(a).or_insert_with(|| inner.target.clone());
             }
         }
     }
@@ -258,6 +306,7 @@ pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {
 pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
     let mut plan = Plan {
         aliases: aliases(mounts),
+        alias_mounts: alias_mounts(mounts),
         ..Plan::default()
     };
     let mounted: BTreeSet<&str> = mounts.iter().map(|m| m.subvol.as_str()).collect();
@@ -996,6 +1045,58 @@ mod tests {
             }
             assert_eq!(back, path);
         }
+    }
+
+    /// E4: the mount points a snapper root shows bare in its slot (the
+    /// alias of /), every one directly on the root, ESPs and nested
+    /// subvolumes' mount points too, none on another mount; the top level
+    /// mounted shows its subvolumes' too.
+    #[test]
+    fn alias_mount_points_let_through() {
+        let p = plan(&suse(&[]), &suse_mounts("@/.snapshots/1/snapshot"));
+        assert_eq!(
+            p.alias_mounts,
+            vec![("/.snapshots/1/snapshot".to_string(), "/".to_string())]
+        );
+        let mps: Vec<String> = [
+            "/",
+            "/.snapshots",
+            "/home",
+            "/var",
+            "/var/lib/machines",
+            "/boot/efi",
+            "/boot/grub2/x86_64-efi",
+            "/usr/local",
+            "/run/bko-be/x",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            p.alias_mount_point_globs(&mps),
+            [
+                "/.snapshots/1/snapshot/.snapshots",
+                "/.snapshots/1/snapshot/boot/efi",
+                "/.snapshots/1/snapshot/boot/grub2/x86_64-efi",
+                "/.snapshots/1/snapshot/home",
+                "/.snapshots/1/snapshot/run/bko-be/x",
+                "/.snapshots/1/snapshot/usr/local",
+                "/.snapshots/1/snapshot/var",
+            ]
+        );
+        // No alias, nothing let through.
+        let flat = plan(&suse(&[]), &[m("/", "@"), m("/home", "@/home")]);
+        assert!(flat.alias_mount_point_globs(&mps).is_empty());
+        // The top level mounted: / and /home show again under it; each
+        // alias's own mount points, escaped.
+        let ms = vec![m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
+        let p = plan(&[], &ms);
+        let mps: Vec<String> = ["/", "/home", "/home/a[1]", "/mnt/top"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            p.alias_mount_point_globs(&mps),
+            ["/mnt/top/@/home", "/mnt/top/@/mnt/top", "/mnt/top/@home/a\\[1\\]"]
+        );
     }
 
     #[test]

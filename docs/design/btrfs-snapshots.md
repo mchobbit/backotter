@@ -287,11 +287,16 @@ expected differences, not failures:
   was made in `format`.  The plan notes which.
 - After a rollback, the mounted root has no parent.
 - ctime, as for every restored file.
-- The mount-point directories inside the live root that the backup held
+- ~~The mount-point directories inside the live root that the backup held
   only through its alias (Tumbleweed's `/.snapshots`, `/home`, `/var`,
   … under their mounts) get their times from the mount stage's `mkdir`, as
-  on every system without such an alias.  compare.py's backups leave the
-  aliases out the same way.
+  on every system without such an alias.~~  Since stick-stacks.md E4
+  (2026-12-10) the restore lets those directories through again from the
+  alias (`Plan::alias_mount_point_globs`: the node alone, `**` first in the
+  glob file), so they get the source's mode, owner, times and extended
+  attributes; on a system without such an alias the backup has no record
+  of them and they keep the mount stage's `mkdir`'s.  compare.py's backups
+  leave the aliases out.
 
 ## Onto another filesystem
 

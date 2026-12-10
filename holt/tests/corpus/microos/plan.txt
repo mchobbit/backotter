@@ -148,8 +148,9 @@ cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 EOF
 # the archiver's restore --exact and --target-metadata, for the btrfs snapshots and aliases
 sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help && grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact and --target-metadata, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
-# left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it; and the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
+# left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it; and the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them
 cat > /run/bko-holt/restore.globs <<'EOF'
+**
 !/.snapshots/3/snapshot/**
 !/.snapshots/1/snapshot/**
 !/.snapshots/2/snapshot/**
@@ -157,6 +158,17 @@ cat > /run/bko-holt/restore.globs <<'EOF'
 !/.snapshots/5/snapshot/**
 !/.snapshots/6/snapshot/**
 !/.snapshots/7/snapshot/**
+/.snapshots/3/snapshot/.snapshots
+/.snapshots/3/snapshot/boot/efi
+/.snapshots/3/snapshot/boot/grub2/i386-pc
+/.snapshots/3/snapshot/boot/grub2/x86_64-efi
+/.snapshots/3/snapshot/boot/writable
+/.snapshots/3/snapshot/home
+/.snapshots/3/snapshot/opt
+/.snapshots/3/snapshot/root
+/.snapshots/3/snapshot/srv
+/.snapshots/3/snapshot/usr/local
+/.snapshots/3/snapshot/var
 !/.bko-holt/luks-headers/**
 !/.bko-holt/luks-headers
 !/.bko-holt/system.json

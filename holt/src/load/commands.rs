@@ -6448,6 +6448,25 @@ impl Builder<'_> {
             .values()
             .flat_map(super::shared::Plan::globs)
             .collect();
+        // The mount-point directories the aliases show bare, let through
+        // again (stick-stacks.md E4: the source's times on openSUSE's
+        // /home, /var, ... under / rather than the mount stage's mkdir's),
+        // right after the aliases' exclusions, so that what --pools,
+        // --reformat and the rest leave out after them stays out.
+        let target = self.opts.target.as_str();
+        let mount_points: Vec<String> = self
+            .mount_points
+            .iter()
+            .filter_map(|d| d.strip_prefix(target))
+            .map(|r| if r.is_empty() { "/".to_string() } else { r.to_string() })
+            .collect();
+        let alias_mps: Vec<String> = self
+            .btrfs
+            .values()
+            .flat_map(|p| p.alias_mount_point_globs(&mount_points))
+            .collect();
+        let alias_mps_any = !alias_mps.is_empty();
+        globs.extend(alias_mps);
         let pool_globs = self.left_out_pool_globs();
         let reformat_globs: Vec<String> = self
             .layout
@@ -6502,6 +6521,11 @@ impl Builder<'_> {
         globs.extend(raw_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
+        // A glob without `!` lets only what some glob lets through: `**`
+        // first, once (illumos' BE globs may have it already).
+        if alias_mps_any && globs.first().is_none_or(|g| g != "**") {
+            globs.insert(0, "**".into());
+        }
         let aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
         let mut pre = Vec::new();
         // The empty profile, made before the stage's first archiver
@@ -6598,6 +6622,8 @@ impl Builder<'_> {
                     "left out of the restore: the files of the pools --pools leaves untouched"
                 } else if only_reformat {
                     "left out of the restore (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
+                } else if alias_mps_any {
+                    "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show bare (whose own metadata the backup holds only there), and the contents of the shared snapshots, made after it"
                 } else {
                     "left out of the restore: btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
                 };

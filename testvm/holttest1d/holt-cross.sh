@@ -309,9 +309,10 @@ KIND=cross:$TC:$VM@${SYSROOT:0:12}
 # --- clang and lld (stick/dragonfly/build-rustic.sh's way) ----------------------------------
 # (HOLT_CROSS_LLVM_ROOT: another dir than /usr/lib to look in, for the tests, whose fake clang and
 # ld.lld on PATH a controller's own /usr/lib/llvm-N would otherwise beat; no '-' in it)
-newest() {  # TOOL: the newest /usr/lib/llvm-N/bin/TOOL, or TOOL from PATH
+LLVM_DIR=${HOLT_CROSS_LLVM_ROOT:-/usr/lib}
+newest() {  # TOOL: the newest LLVM_DIR/llvm-N/bin/TOOL, or TOOL from PATH
     local d
-    for d in $(ls -d "${HOLT_CROSS_LLVM_ROOT:-/usr/lib}"/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -rn); do
+    for d in $(ls -d "$LLVM_DIR"/llvm-[0-9]* 2>/dev/null | sort -t- -k2 -rn); do
         [[ -x $d/bin/$1 ]] && { echo "$d/bin/$1"; return; }
     done
     command -v "$1" || true
@@ -320,8 +321,8 @@ clang=$(newest clang) lld=$(newest ld.lld) llvm_libs=""
 if [[ -z $clang || -z $lld ]]; then
     command -v apt-get >/dev/null && command -v dpkg-query >/dev/null ||
         die "no clang or ld.lld here, and no apt-get to fetch them: install clang and lld"
-    if [[ $clang == /usr/lib/llvm-*/bin/clang ]]; then
-        n=${clang#/usr/lib/llvm-}; n=${n%%/*}
+    if [[ $clang == "$LLVM_DIR"/llvm-*/bin/clang ]]; then
+        n=${clang#"$LLVM_DIR"/llvm-}; n=${n%%/*}
     else
         n=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'libllvm[0-9]*' 2>/dev/null |
             sed -n 's/^ii  *libllvm\([0-9][0-9]*\)\(:.*\)\{0,1\}$/\1/p' | sort -rn | head -n 1)

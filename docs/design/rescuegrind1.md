@@ -1,0 +1,453 @@
+# Spec: RescueGrind1, a find-and-fix loop for the rescue images
+
+Status: draft for discussion, 2026-12-10; nothing built; D1-D5 open.
+
+Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
+No host was touched. Facts marked *unverified* get a check in a build step.
+
+## 0. Goal
+
+RescueGrind1 is OtterGrind1's loop (docs/ottergrind1.md) aimed at
+BackOtter's seven bootable rescue images: linux, freebsd, netbsd, openbsd,
+dragonfly, illumos and haiku. It runs for days, mostly unattended. It
+boots the images in many more ways than ImgTest2 does, restores with them,
+drives their stick flows and failure paths, fixes every bug it finds, and
+retests. It ends with a freeze on one frozen head and a report.
+
+The main difference from OtterGrind1: an image bug is fixed only once a new
+image carries the fix. So each cycle builds unpromoted test images, in a
+grind directory of its own, for the platforms the cycle's fixes touched.
+The farm's images (`images/P`) are never rebuilt, moved or published.
+
+Restore fidelity comes first (CLAUDE.md:26-30). Every restore the grind
+makes is judged by `judge.py` and `fsmeta.py`.
+
+## 1. Non-goals
+
+- No publishing (`stick/img-publish.sh`), no image round on the farm's
+  images (`stick/img-round.sh run`), no promote of holt-bin, rescue-bin or
+  bko-bin. Those stay the user's, after the report.
+- No per-distro images; one image per platform (CLAUDE.md:37-38).
+- No fork commits and no `vm-store publish` or new guests from the second
+  controller (CLAUDE.md:131-135). A fork bug is a user item.
+- No physical testbeds unattended; no BackShot1 or BackShot2 runs unless
+  the user says so (docs/ottergrind1.md:80-83). See D4.
+- No Linux arm64 image: it is not one of the seven, and Bigfoot is never a
+  test host.
+- No widening of SweepTest2 or BkoTest2All (CLAUDE.md:148-151).
+- No restore-output change for hardening (CLAUDE.md:26-30).
+
+## 2. Facts this spec rests on
+
+| # | Fact | Cite |
+|---|---|---|
+| 2.1 | `img-one.sh [--refresh-from PARENT] PLATFORM` builds the release image into `images/P/` and a `--test` copy into `images/P/test/`, moving the old set to `prev-STAMP` | stick/img-one.sh:2-8 |
+| 2.2 | Its paths come from the environment: `BKO_WORK`, `BKO_IMG_DIR` (default `BKO_WORK/images`), `S` (the stick/ to build with), `BKO_HOLT_BIN`, `BKO_RESCUE_BIN`. It refuses a test `T2_HOST_ROOT` with the real images dir | stick/img-one.sh:27-33, :105-111 |
+| 2.3 | A build holds `images/.lock-PLATFORM`; the FreeBSD builder's `.vm-update.lock` is held while it runs | stick/img-one.sh:35-36, :78-82 |
+| 2.4 | `--test` makes the serial-console entry the default, 3 s timeout | stick/make-img.sh:72 |
+| 2.5 | Measured on Chopin: release builds 1.1-7.3 min, test builds 0.1-7.7 min, boot tests 0.8-3.0 min a platform; compression 37 of 93 image-minutes. illumos full build 18-22 min elsewhere. Refresh units with boot tests 2.8-6.8 min | docs/design/img-speed.md:130-145, :719-722, :830-832 |
+| 2.6 | Every platform's build.sh has a refresh. A refresh swaps only binaries, the marker and id sites, against a parent of the same base within the OS cadence; anything else needs a full build | stick/img-one.sh:10-26; stick/*/build.sh `refresh)` |
+| 2.7 | Builds are not byte-reproducible. `img-digest.sh` gives input digests (base, bins, tests), not output bytes | img-speed.md:828-829, :2290; stick/img-digest.sh:2-5 |
+| 2.8 | ImgTest2 modes: linux bios, uefi, uefi-secureboot, cdrom, uefi-toram, uefi-toram-repo; the other six bios and uefi. img-one's own boot tests run 8 Linux modes (adds uefi-2stick, bios-2stick) | testvm/test2/img/spec.json:29-38; img-one.sh:96-97 |
+| 2.9 | boot-modes.sh knows 18 Linux modes: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, three 2stick, uefi-2stick-oldmenu, and three each of toram, toram-lowmem, toram-repo | stick/boot-modes.sh:7-22, :94; rescue-ram.md:3 |
+| 2.10 | Each mode is 2 vCPUs and 4 GiB; the reservation holds 4.5 GiB a mode. Every mode boots with the ro-boot-zoo disks; `--no-zoo` is by hand only | boot-modes.sh:26-28, :46-60 |
+| 2.11 | boot-test.py fixes the hardware: `-smp 2 -m 4096`; q35 with xHCI, but `pc` for dragonfly and illumos, EHCI for dragonfly and freebsd; media usb or cdrom; lowmem shrinks `-m` | stick/boot-test.py:147-156, :709, :797-799, :1026 |
+| 2.12 | ImgTest2's runner: pin, boot tests per mode under `cmp-run.sh --reserve`, a second attempt on FAIL (flakes.json), the manifest and `manifest:bins`, then the `+img` panel | testvm/test2/t2lib/img.py:4-25 |
+| 2.13 | The panel: linux 11 guests, freebsd 2, illumos 2, netbsd, openbsd, dragonfly, haiku 1 each (19 cells) | testvm/test2/classes.json:101-109; test2/README.md:25 |
+| 2.14 | `+img` applies only to panel guests: t2 builds the variant's list from `holt.img_panel` and refuses others | t2lib/plan.py:2915; t2lib/words.py:222-225 |
+| 2.15 | HoltTest2 has 98 sources. By plat: linux 79, freebsd 10, illumos 4, netbsd 2, openbsd, dragonfly, haiku 1 each | test2/README.md:24; classes.json `holt.families` with holt/spec.json `plat` |
+| 2.16 | A `+img` cell boots the pinned `--test` image (`T2_HOST_ROOT/img-pin/PLAT`) as the rescuer, with the image's own bko-holt and rustic-bko | testvm/holttest1d/ht1.sh:326-339 |
+| 2.17 | t2's roots and images dir are environment: `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES`; img.py passes the last to hosts | t2lib/__init__.py:17-18, :190-194; img.py:460-466; tool_img.py:141-142 |
+| 2.18 | Estimates: img cells 1.0-3.0 guest-minutes (gm); `+img` cells 2.65-15.38 gm (dragonfly6 the longest) | testvm/test2/estimates.tsv:297-320 |
+| 2.19 | Ledger families `gate stic holt guest img bs2`; `validate` refuses others | t2lib/__init__.py:40; t2lib/ledger.py:246 |
+| 2.20 | img-publish refuses a platform without ImgTest2 and panel rows in the controller's ledger, or past the 14-day OS cadence; only the user or CarpetBeater starts it | stick/img-publish.sh:2-19 |
+| 2.21 | OtterGrind1 rebuilds no rescue image without the user; its verdict: fit to promote holt-bin and rebuild the images from | docs/ottergrind1.md:80-83, :277-283 |
+| 2.22 | CarpetBeater's step 1 (refresh, then rebuild the images) is manual; then ImgTest2All release | testvm/test2/batches/carpetbeater.batch:12-14; batch.md:210-224 |
+| 2.23 | `stick-backup-qemu.py` rehearses bko-stick-backup and bko-stick-restore in QEMU, cases Q1-Q42, stacks and round-trip guests included. stick-stacks' QEMU cases: written, farm runs pending. The stick tools ship on the Linux image only | testvm/realworld/stick-backup-qemu.py:2-15, :152-161; stick-stacks.md:955-993; stick/layer/usr/local/bin/ |
+| 2.24 | rescue-ram L9 (no QEMU whole-machine restore without the stick) is open, "BackShot1 covers it" | docs/design/rescue-ram.md:3, :393-396 |
+| 2.25 | bko-rescue: RT13 (launchers, test hooks) and RT14 (HoltTest1 `HT_VARIANT=rescue`) not built. 103 golden screens; `screen.py` and `drive.py` drive a pty | rescue-tui.md:3, :926, :2669-2670; rescue/tests/screens/ |
+| 2.26 | OtterGrind2 S4 has rescuer-VM cases (power cut, archiver kill, damaged repo, failing target by blkdebug or zram) on ht1-bs2.sh's rescuer, not on the images. `og2-loadkill` is OG2-7, not built | ottergrind2.md:294-372, :1081; testvm/og2/ |
+| 2.27 | `load` exits 0 OK, 1 FAILED, 2 BAD_ARGS, 3 UNSUPPORTED, 4 PLAN_PROBLEMS, 5 STOPPED; uncoded failures are `other` | holt/src/load/mod.rs:88-95; load/codes.rs:7-10 |
+| 2.28 | Image checks today: `backotter` in restic-bko's and rustic-bko's versions, the marker, dump schemas, features; the manifest records binaries and tools. Self-update is off only by the build's features; no image check runs it | stick/linux/checks.sh:22-31; stick/linux/manifest.sh; stick/build-rustic-native.sh:182 |
+| 2.29 | The release and `--test` Linux images must carry the same squashfs files | t2lib/tool_img.py:183-184 |
+| 2.30 | HoltTest2 builds bko-holt per code into `T2_HOST_ROOT/holt-bin/CODE`; `img-refresh-holt.sh` copies one into `BKO_WORK/holt-bin` and refuses a test host root writing the real set | stick/img-refresh-holt.sh:2-5, :16-18 |
+| 2.31 | Host ceilings (D / M GiB): chopin 29.0/23.2, cinqcent 29.0/23.1, copland, czerny, clementi 9.0/13.1, cage 9.0/12.1, choubox 3.0/7.0 | ottergrind2.md:102 (facts of 2026-12-08) |
+| 2.32 | Rules this run inherits: farm claim and preflight; branch names `og1/` and `og2/` only; holt-warm tags start with the claim label; janitor rules for bulky dirs; typed-passphrase runs go first | CLAUDE.md:14-16, :85-86, :107-108, :117-140 |
+
+## 3. Shape
+
+```
+controller (Bigfoot on rg1/<date>, or the Mac on main)   farm claim held
+  rescuegrind1.js
+    cycle 0: build the baseline grind set from the head (refresh where it may)
+    cycle c: run due cells  ->  classify  ->  High fixers (commits)
+             -> build: only the platforms the fixes touched, into the grind dir
+             -> due cells: the fixers' named cells + each rebuilt platform's smoke
+    freeze:  one frozen head -> one candidate set (all 7) -> the full matrix
+    report:  fit to promote and publish from?  (nothing promoted or published)
+
+hosts: ~/backotter-work/rg-LABEL/{holt-bin,rescue-bin,images}  (the grind set)
+       /bkoscratch/rg-LABEL/t2      (an isolated t2 host root: pins, rows)
+       /mnt/bko-ram/...             (live work, cmp-run.sh --reserve D M)
+       images/P                     (the farm's: read only, never moved)
+```
+
+## 4. The layers
+
+Each layer has cells: one platform, one case. A cell's key is the image
+sha256 plus the digest of its harness files, as t2 does. A cell is due when
+its platform got a new grind image or its harness moved.
+
+### 4.1 L1: the wider boot matrix
+
+What t2 runs today stays (2.8). Added:
+- **Linux:** all 18 modes of boot-modes.sh (2.9).
+- **Every platform: hardware profiles.** Factors: RAM (the image's floor,
+  the floor + 256 MiB, 4 GiB, 16 GiB); vCPUs 1, 2, 4, 16; machine q35 and
+  `pc`; the stick on usb-xhci, usb-ehci, SATA (AHCI), NVMe, virtio-blk;
+  extra disks (none, a blank 2 TiB sparse disk, a failing disk by
+  `blkdebug`); console serial or VGA only. A pairwise set, not the full
+  product: about 12 profiles a platform, each under bios and uefi.
+- **The release image once a platform**, booted by its default entry
+  (VGA), checked by a QMP screendump that the menu and then the shell came
+  up. The `--test` image differs only in its menu (2.4); this proves the
+  shipped default.
+- The zoo on every boot (2.10). A boot that writes to it FAILs.
+
+Oracle: the platform's checks.sh (and the mode's own checks) pass; the zoo
+is unchanged; no kernel oops, panic or hung-task line on the console. A
+profile the platform's OS cannot run at all (DragonFly on q35's xHCI,
+2.11) is recorded in `rg/profiles.tsv` as unsupported, with its cause,
+once confirmed. It is a user item, not a fix.
+
+Needs: boot-test.py options for RAM, vCPUs, machine, stick bus, extra
+disks and VGA (2.11). boot-test.py is an img harness input; editing it
+leaves img cells soft-stale, not due (img/spec.json:6). RAM floors per
+platform are measured first (Linux has `low_memory_mib`; the others
+*unverified*).
+
+### 4.2 L2: restore breadth
+
+`+img` for every HoltTest2 source each platform's image can rescue, not
+only the 19 panel cells: up to 98 (2.15), 79 of them new. A source the
+image cannot rescue (a rescuer of its own, an offline kind) is listed as
+out, by a dry plan in RG1-4. Judged as HoltTest2 judges: `judge.py`,
+`fsmeta.py`, the first boot.
+
+Needs: a way to name non-panel `+img` cells (2.14). Recommended: a new
+`holt.img_wide` list in classes.json, read only by the grind's word, so
+ImgTest2's panel and release gate stay as they are. Which cells a
+classes.json edit re-keys: *unverified*, checked in RG1-4 before the edit.
+
+### 4.3 L3: stick flows (Linux first)
+
+The stick tools ship on the Linux image only (2.23).
+- `stick-backup-qemu.py` Q1-Q42 on the grind image: backup at boot, restore
+  at boot, the config partition, wrong password, stick pulled mid-backup,
+  the stacks and degraded cases (Q35-Q42).
+- stick-stacks' round trips (stick-stacks.md "Tests"): LUKS+LVM, LVM, btrfs,
+  md, debian13-stack, ZFS; degraded arrays and pools; a `blkdebug` member
+  ending PARTIAL.
+- toram: the stick pulled, then replugged (`replug-checks.sh`), and
+  toram-repo restores from a second disk.
+- Cross-restores: a rustic-bko backup restored by restic-bko and the other
+  way, judged for node values only; byte or dedup differences are not
+  bugs (CLAUDE.md:35-36).
+
+Passphrase and console cases go first in each batch (CLAUDE.md:107-108).
+
+### 4.4 L4: bko-rescue screens (gated on RT13)
+
+Scripted keystrokes over the serial console through every screen: Disks,
+Passphrases, Review, Restore, Done, Failure, Cancel, dry run, on each
+platform's console. Captures at 80x24 compared with the approved goldens
+(2.25), by `screen.py`'s format.
+
+This layer is off until RT13 (launchers, test hooks) is built and an image
+carries bko-rescue; its runner is RT14's `HT_VARIANT=rescue` or a thin
+wrapper on it. The loop does not build RT13 or RT14; the user schedules
+them.
+
+### 4.5 L5: adverse cases
+
+OtterGrind2's S4 rescuer cases (2.26), with the image as the rescuer:
+- a wrong passphrase, three times;
+- a damaged repository (one pack truncated, one byte flipped);
+- a target too small for the plan;
+- the stick pulled mid-restore (QMP `device_del` of the stick);
+- a power cut during `load` (QMP `quit` at a random stage), then a fresh
+  boot and a rerun;
+- the archiver child killed (by pid from `/proc`, never by name);
+- a failing target disk (`blkdebug` write errors).
+
+Oracle: `load` exits non-zero with a coded `FailureCode` (2.27), its status
+does not mark the stage done, and a rerun refuses with a code or finishes
+with the judges passing. Exit 0 with a judge diff is `silent-wrong`, the
+worst kind. An uncoded failure (`other`) is a bug.
+
+Reuse: OG2-7's `og2-loadkill` when it exists; until then RG1 builds the
+image-rescuer runner, shaped so OG2 can share it.
+
+### 4.6 L6: image hygiene
+
+Per platform, cheap, every build:
+- the manifest and `manifest:bins` (2.12); release and test squashfs equal
+  (2.29);
+- `+backotter.N` in restic-bko's and rustic-bko's versions (2.28);
+- self-update refused on the image: `rustic-bko self-update` and
+  `restic-bko self-update` fail as unknown or disabled (new: today only the
+  build's features guarantee it, 2.28);
+- a repository made by the image's tools read by stock restic (`check`,
+  `ls`, a restore of one file) (CLAUDE.md:31-35);
+- inputs: `img-digest.sh` of the grind build equals the digest recorded in
+  its provenance; a refresh passes `refresh-check` (2.6, 2.7). Not byte
+  equality: builds are not reproducible;
+- size: each image within its budget in `rg/size-budget.tsv` (new; seeded
+  from today's sizes plus 10 %). Growth past it is a user item.
+
+## 5. Builds: test images in a grind dir
+
+### 5.1 The grind world
+
+On each host that builds or tests, `~/backotter-work/rg-LABEL/`:
+- `holt-bin/`, `rescue-bin/`: the cycle head's builds (HoltTest2's per-code
+  builds, 2.30, or `build-holt.sh`), never promoted;
+- `bko-bin/`: a link to the promoted round (no fork commits here);
+- `images/P/`: the grind set (`BKO_IMG_DIR`);
+- links to the read-only inputs img-one needs (`vms/`, `server/`, the
+  source ISO and slim base). RG1-1 proves no build writes through them.
+
+img-one.sh runs with `BKO_WORK`, `BKO_IMG_DIR`, `BKO_HOLT_BIN`,
+`BKO_RESCUE_BIN` and `S` pointing there (2.2). Its `images/.lock-P` is the
+grind's, so it never blocks the farm's pins. The FreeBSD builder's lock is
+shared (2.3): a grind FreeBSD build waits for, and delays, any real one.
+
+The t2 parts (L1's ImgTest2 modes, L2) run as real t2 words in an
+isolated t2 world: `T2_MAC_ROOT=NOTES_DIR/t2`,
+`T2_HOST_ROOT=/bkoscratch/rg-LABEL/t2`, `T2_IMAGES=.../rg-LABEL/images`
+(2.17). Its locks, pins and ledger are its own. Nothing it writes can make
+a farm image look tested, or block another session's ImgTest2. That t2
+runs end to end on such roots is *unverified* (RG1-1).
+
+### 5.2 Per cycle
+
+- The fixers say which platforms their commits touch, and why.
+- `holt/src` or `rescue/src` only: a refresh build (bins swapped) of each
+  touched platform, minutes each (2.5, 2.6).
+- `stick/` changes: a full build of each platform whose `img-digest.sh`
+  base or tests digest moved, 2-22 min each.
+- The new set fans out only to the hosts that will test it.
+- Due: the fixers' named cells, plus each rebuilt platform's smoke (its
+  ImgTest2 modes, panel cells and L6). The rest of a platform's matrix
+  waits for the freeze unless a fixer names it.
+
+### 5.3 The freeze
+
+One frozen head. One candidate set: all seven platforms built from it,
+full builds where the base moved since the baseline, else refresh. Then
+the full matrix, every layer that is on. The candidate set stays in the
+grind dir for the user to inspect. RG1 never moves it into `images/P`.
+
+### 5.4 After the report (the user's)
+
+Promote holt-bin and rescue-bin from the frozen head, run an image round
+(`img-round.sh run`), ImgTest2All release, then `img-publish.sh`. The
+report gives the exact commands; the loop runs none of them.
+
+## 6. Integration with Test2 (D3)
+
+Two ways:
+
+| | A new t2 family (`rg`) | A sidecar plus an isolated t2 world |
+|---|---|---|
+| Reuse | t2's planner, keys, staleness, rows, reports | t2 itself for L1's ImgTest2 modes and L2; own runners for the rest |
+| Cost | FAMILIES, keys, plan, words, report, rows: about a dozen modules (as OG2's survey found, ottergrind2.md:668-670), each re-keying gate:selftest | one `rg` CLI and its runners; no t2 edit but `holt.img_wide` (4.2) |
+| Fit | t2's img family tests "the current image"; grind images are throwaway, many per day | grind images live in their own world, with their own ledger |
+| After the run | cells stay due-tracked forever | results stay in NOTES_DIR; nothing guards them later |
+
+**Recommendation: the sidecar and the isolated t2 world.** RG1 is a grind,
+not a gate; its images are throwaway. What proves itself moves into
+ImgTest2 later, as more modes, profiles or panel guests, at the user's
+call (that re-keys img cells once). A FAMILIES line for `rg` rows can
+follow, as bs2's did, if the user wants RG1 results in the ledger.
+
+## 7. The loop
+
+Same as OtterGrind1 (docs/ottergrind1.md:155-251) but where noted.
+
+### 7.1 Inputs (beyond OtterGrind1's)
+
+| Arg | Default | Meaning |
+|---|---|---|
+| `label`, `claim_owner`, `report_by`, `cutoff`, `hard_stop`, `hosts`, `branch` | as OtterGrind1 | |
+| `head` | the OtterGrind1 frozen commit (D5) | the commit cycle 0 builds from |
+| `platforms` | all seven | |
+| `layers` | `L1,L2,L3,L5,L6` | `L4` only once RT13 is built |
+| `notes_dir` | `~/backotter-work/rg-LABEL` | |
+| `max_builds` | 6 a cycle | a runaway guard on grind builds |
+
+### 7.2 Cycle steps
+
+1. **Start** (light): refresh the claim; family locks of both t2 worlds;
+   on a branch, merge `origin/main` (clean merges only), push; sync-hosts
+   only as OtterGrind1 does (claim holder, clean tree, nothing live).
+2. **Build** (light, a script): §5.2. A failed build is a bug entry for
+   the fixers (kind `image`).
+3. **Run** the due cells, detached (`t2-detached.py` for t2 words,
+   the same pattern for `rg` runners), `--harness-stop 4` on t2 words,
+   `WEAR_TAG=rg1:RUN[:CELL]`, `cmp-run.sh --reserve D M`, hosts by
+   `pick-host`.
+4. **Wait** (light): `t2-wait.sh` on the pidfile, refreshing the claim.
+5. **Classify** (light): bug, flake, harness, infra, upstream, image,
+   unsupported-profile, silent-wrong. Group by cause. Fix nothing.
+6. **Triage**: one High Opus fixer per group (CLAUDE.md:21-25, :89-91).
+7. **Review** (High, read-only) when a commit touches `holt/src`,
+   `rescue/src`, fork code, restore output, or what an image does to
+   internal disks at boot (the ro-boot guarantee). S1/S2 go back.
+
+### 7.3 Fixer rules
+
+As OtterGrind1's (docs/ottergrind1.md:223-229), plus:
+- never build images, start farm runs or wait for them; name the
+  platforms the fix touches and the cells it makes due;
+- holt tests by `testvm/holt-warm test TAG`, TAG `<claim label>-rg1-N`
+  (CLAUDE.md:136); rescue tests by `cargo test` in a warm dir on a build
+  host under `cmp-run.sh --reserve`, until OG2-16's `rescue` gate layer
+  exists;
+- a fix that changes restore output: not made; a user item;
+- a fork bug: a user item (no fork commits from the second controller).
+
+### 7.4 Deadlines
+
+As OtterGrind1: `report_by` from the user, `hard_stop` = report_by + 30
+min. `cutoff` = report_by - 10 h: the candidate build about 1.5 h, the
+full matrix 5-6 h, the report 2 h, slack 1 h. *Estimates*; RG1-8's first
+run measures them.
+
+## 8. Budgets (*estimates*)
+
+Slots: about 19 guests of 4.5 GiB at once (M / 4.5 by host: chopin 5,
+cinqcent 5, copland, czerny, clementi, cage 2 each, choubox 1; 2.31), less
+while t2 runs beside it.
+
+| Layer | Cells | Guest-hours |
+|---|---|---|
+| L1 | Linux 18 modes; 7 x 12 profiles x 2 firmware; 7 release-image boots | 6 |
+| L2 | 98 `+img` cells at about 6 gm (2.18) | 10 |
+| L3 | Q1-Q42, about 12 stack round trips, toram, cross-restores | 8 |
+| L4 | (when on) 7 platforms x about 15 paths | 9 |
+| L5 | about 30 cases at about 10 min (ottergrind2.md:369-371) | 5 |
+| L6 | 7 platforms | 1 |
+| **Full matrix** | L4 off / on | **30 / 39** |
+
+Builds: a full set of seven about 55 image-minutes over lanes (2.5, less
+compression), 40-60 min wall with the fan-out; a refresh 3-7 min a
+platform. A cycle that rebuilds one platform and runs its smoke and named
+cells: 1-3 h. Wear: each fan-out writes about the image's size on each
+target host; RG1 stays under t2's 50 GB/host/day (classes.json:118) with
+the rest of the farm.
+
+## 9. Farm claim, preflight, two controllers
+
+- One farm-wide run at a time: RG1 takes the claim before cycle 0,
+  refreshes it while it lives, releases it after the report
+  (CLAUDE.md:117-126). Never `--force`.
+- Preflight before launch: `testvm/ottergrind/preflight --owner LABEL
+  --hosts HOSTS [--branch B]` (CLAUDE.md:140); plus RG1-1's
+  `preflight-rg1` (grind dirs, links, free room, no grind lock left).
+- On the second controller the user first confirms the main machine has
+  nothing farm-wide live or scheduled until the hard stop.
+- Branch: see D5. Pushes only of its own branch, never `main`, never
+  `--force`. No fork commits, no `vm-store publish`, no new guests.
+- Controller state moves only by `merge-controller-state`, with the
+  user's OK. The isolated t2 world's ledger never merges into the real
+  one.
+
+## 10. Notes dir and janitor
+
+`~/backotter-work/rg-<label>/` on the controller: `NOTES.md` (append-only,
+a section a cycle), `out/` (logs, pidfiles), `t2/` (the isolated t2 world's
+MAC_ROOT), `builds.jsonl` (each grind build: platform, mode, commit, sha256,
+host, minutes), `REPORT.md`.
+
+New host dirs get janitor rules (CLAUDE.md:85-86), first match wins:
+
+```
+{HOME}/backotter-work/rg-*/images  cache     days=3  delete               -
+/bkoscratch/rg-*                   record    days=14 archive-then-delete  attic
+{HOME}/backotter-work/rg-*         leftover  days=7  archive-then-delete  attic
+```
+
+Failed live state moves from `/mnt/bko-ram` to `/bkoscratch/rg-LABEL/fail/`.
+
+## 11. Standing permissions and Never
+
+Allowed during a run, once the user approves this spec (D1):
+- commits on the run's branch; pushes of that branch only;
+- unpromoted grind builds into `rg-LABEL/` dirs, by refresh or full build;
+- the isolated t2 world's runs and rows.
+
+Only when the user says so: promote, image round, img-publish,
+`vm-store` publish or push, fork commits, anything on hardware, BackShot
+runs, a restore-output change.
+
+Never: write, move or pin `images/P`; run img-one.sh without the grind
+`BKO_IMG_DIR`; read a whole log or console into context; `pkill` by name;
+signal another session's pids; route around host ceilings; use max,
+xhigh or ultra effort.
+
+## 12. Report (NOTES_DIR/REPORT.md)
+
+As OtterGrind1's (docs/ottergrind1.md:260-283), plus: per platform, the
+candidate image's sha256 and build mode, each layer's counts and every
+non-PASS cell with its cause; unsupported profiles; silent-wrong cases
+(first, if any); size against budget; layers that were off and why.
+
+Verdict, per platform and overall: is the frozen head fit to promote
+holt-bin and rescue-bin from, to build an image round from, and to
+publish once ImgTest2All release passes on that round? If not, what must
+be fixed first.
+
+## 13. Decisions for the user
+
+| # | Question | Recommend | Alternative |
+|---|---|---|---|
+| D1 | Rebuild loop or test-only | a rebuild loop: grind builds in their own dir, refresh where it may, full builds only when the base moved; never `images/P`, never publish. Approving it grants §11's standing permission, which OtterGrind1 does not have (2.21) | test-only on the farm's current images: fixes land unproven until the user rebuilds; one cycle of real value |
+| D2 | Platform weighting | Linux deepest (18 modes, every layer); the other six the full L1 profiles, L2 for their own sources, L5 and L6; L3 and L4 Linux first, others when their images carry the tools | equal depth: the BSDs' fewer sources make it cheap, but their hardware quirks would eat the run |
+| D3 | t2 family or sidecar | the sidecar with an isolated t2 world (§6) | a `rg` t2 family: lasting due-tracking, about a dozen modules |
+| D4 | Hardware phase | optional and attended only: after the report, with the user at the A100 or Thinkpad, the candidate Linux image booted, toram with the stick pulled, one stick backup and restore | none |
+| D5 | Sequencing and branch | after an OtterGrind1 freeze, on its frozen head, under the claim OtterGrind1 releases (taken by RG1 at once). Second controller: a branch `rg1/<YYYYMMDD>` cut from that frozen commit; CLAUDE.md:14-16, :52-53, :114-116, :130-135 then name `rg1/` too, and allow cutting it from that commit rather than `origin/main` (the user's edit) | keep working on the OtterGrind1 run's `og1/<date>` branch: no CLAUDE.md change, but two procedures' commits in one merge |
+
+## 14. Open questions
+
+| # | Open | Recommend |
+|---|---|---|
+| 1 | Does t2 run ImgTest2 and HoltTest2 `+img` end to end on other `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES` (2.17)? Does a separate host root rebuild bko-holt per code on every host? | RG1-1 proves it on one platform; if not, the sidecar runs boot-modes.sh and ht1.sh itself |
+| 2 | What does a `holt.img_wide` key in classes.json re-key? | check before the edit; if it re-keys holt cells, keep the list in `rg/` instead |
+| 3 | RAM floors of the six non-Linux images | measure in RG1-3 by bisection, one boot each |
+| 4 | Which sources each image can rescue (rescuer pins, offline kinds) | a dry plan in RG1-4 |
+| 5 | Can ht1.sh's `+img` rescuer take a `blkdebug` target and a QMP socket for L5? | RG1-6 checks; else a zram target capped to fill, as OG2 plans |
+| 6 | Release images by VGA: is QMP screendump plus a text match enough, or OCR? | screendump and a pixel-region hash of the menu, the shell by ssh key afterwards |
+| 7 | The grind's wear and fan-out cost across seven hosts | fan out only to hosts that test; measure in RG1-8 |
+
+## 15. Build steps
+
+High Opus subagents for code (CLAUDE.md:21-25). Each step: deliverable,
+proof, estimate (agent-days).
+
+| Step | Deliverable | Proof | Est. |
+|---|---|---|---|
+| RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d |
+| RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d |
+| RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d |
+| RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d |
+| RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d |
+| RG1-6 | L5: the image-rescuer adverse runner (shared with OG2-7's `og2-loadkill` where built), Open 5 | a planted "any exit is success" bko-holt is caught as `silent-wrong` | 3 d |
+| RG1-7 | `testvm/ottergrind/rescuegrind1.js` and `docs/rescuegrind1.md` (the procedure) | a dry workflow run on a fake world, both branch settings; `node --check` | 2.5 d |
+| RG1-8 | A first short run: Linux and haiku, L1, L2, L6, two cycles, a freeze and a report | REPORT.md with a verdict; build and matrix times measured (§7.4, §8) | 0.5 d (+1 farm day) |
+| RG1-9 | The first full RescueGrind1, after an OtterGrind1 freeze | the report's verdict | 0.5 d (+3 farm days) |
+| RG1-10 | L4, once RT13 and RT14 are built: the screen runner per platform console | every golden path compared on Linux; one planted screen change FAILs | 2 d |
+
+Totals: about 19 agent-days for RG1-1..10, plus about 4 farm days. L4's
+step waits on RT13 and RT14 (about 3.5 agent-days of their own,
+rescue-tui.md:2669-2670), which the user schedules.

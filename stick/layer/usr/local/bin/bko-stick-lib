@@ -441,6 +441,24 @@ refuse_unmounted() {
     done
 }
 
+# unmounted_esps: true when a partition of the internal disks of the ESP
+# type (GPT's C12A7328-F81F-11D2-BA4B-00A0C93EC93B, MBR's 0xef) holds vfat
+# and nothing mounts it (the installed system at $SRC mounts it nowhere):
+# UNMOUNTED_ESPS names them (E6).
+# shellcheck disable=SC2034  # UNMOUNTED_ESPS is the callers'
+unmounted_esps() {
+    local d p fs pt
+    UNMOUNTED_ESPS=
+    for d in "${INTERNAL[@]}"; do
+        while read -r p fs pt; do
+            [[ $fs == vfat ]] || continue
+            case $(tr 'A-F' 'a-f' <<<"$pt") in c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef) ;; *) continue ;; esac
+            findmnt -rn -S "$p" >/dev/null || UNMOUNTED_ESPS+="${UNMOUNTED_ESPS:+ }$p"
+        done < <(lsblk -lnpo NAME,TYPE,FSTYPE,PARTTYPE "/dev/$d" | awk '$2 == "part" { print $1, $3, $4 }')
+    done
+    [[ -n $UNMOUNTED_ESPS ]]
+}
+
 # The bytes the filesystems mounted at $SRC use, together: each filesystem
 # once, by df's source (btrfs subvolumes mounted apart are one filesystem;
 # on plain partitions every mount has a source of its own).

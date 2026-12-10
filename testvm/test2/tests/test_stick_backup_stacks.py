@@ -179,6 +179,24 @@ class Stacked(LibBase):
         r = self.run_bash('INTERNAL=(nvme0n1 nvme1n1); stacked_disks && echo "STACKED [$STACK_WHAT]"')
         self.assertIn("STACKED [md RAID, LUKS, ZFS, LVM]", r.stdout)
 
+    def esps(self, rows, mounted):
+        exe(self.t / "bin" / "lsblk", '#!/bin/bash\ncat <<"EOF"\n' + "".join(r + "\n" for r in rows) + "EOF\n")
+        exe(self.t / "bin" / "findmnt", '#!/bin/bash\n[[ " %s " == *" $3 "* ]]\n' % " ".join(mounted))
+        r = self.run_bash('INTERNAL=(vda); unmounted_esps && echo "ESPS [$UNMOUNTED_ESPS]" || echo "NONE [$UNMOUNTED_ESPS]"')
+        return r.stdout.split("REASON=")[0].strip()
+
+    def test_unmounted_esps(self):
+        # E6: an ESP partition (GPT's type in either case, MBR's 0xef) holding
+        # vfat that nothing mounts; not a mounted one, not another vfat.
+        rows = ["/dev/vda disk  ",
+                "/dev/vda1 part vfat C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                "/dev/vda2 part vfat ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                "/dev/vda3 part ext4 0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "/dev/vda4 part vfat 0xef",
+                "/dev/vda5 part  c12a7328-f81f-11d2-ba4b-00a0c93ec93b"]
+        self.assertEqual(self.esps(rows, ["/dev/vda3"]), "ESPS [/dev/vda1 /dev/vda4]")
+        self.assertEqual(self.esps(rows, ["/dev/vda1", "/dev/vda3", "/dev/vda4"]), "NONE []")
+
     def test_whole_disk_btrfs(self):
         self.lsblk({"vda": ["btrfs"]})
         r = self.run_bash('INTERNAL=(vda); stacked_disks && echo "STACKED [$STACK_WHAT]"')
@@ -355,8 +373,7 @@ class EspCopies(LibBase):
         self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
         self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
         self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
-        m = re.search(r"^if stacked_disks; then\n(.*?)^else\n", t, re.M | re.S)
-        self.assertIn("esp_copies_dir", m.group(1))
+        self.assertIn("esp_copies_dir", function(t, "open_stacked"))
 
 
 class RestoreFinds(unittest.TestCase):
@@ -549,8 +566,21 @@ class Script(unittest.TestCase):
         for line in ("refuse_unhandled", "find_roots", 'mount_installed "$ROOT"',
                      'refuse_unmounted "$THIS backs up only what the installed system mounts"'):
             self.assertIn(line, plain)
-        self.assertIn("open_source", m.group(1))
+        self.assertIn("open_stacked", m.group(1))
+        self.assertIn("open_source", function(t, "open_stacked"))
         self.assertNotIn("--allow-uncovered", t, "D9's filesystems need no --allow-uncovered")
+
+    def test_plain_disks_with_an_esp_nothing_mounts_open_as_stacks(self):
+        # E6: an ESP the installed system never mounts takes the stacked
+        # path (source open's D9), after the plain mounts are gone; else v1's
+        # refusal of what nothing mounts.
+        t = SCRIPT.read_text()
+        plain = re.search(r"^if stacked_disks; then\n.*?^else\n(.*?)^fi\n", t, re.M | re.S).group(1)
+        e6 = re.search(r"if unmounted_esps; then\n(.*?)\n    else\n(.*?)\n    fi\n", plain, re.S)
+        self.assertTrue(e6, plain)
+        self.assertLess(plain.index('mount_installed "$ROOT"'), plain.index("if unmounted_esps"))
+        self.assertLess(e6.group(1).index('umount -R "$SRC"'), e6.group(1).index("open_stacked"))
+        self.assertIn("refuse_unmounted", e6.group(2))
 
     def test_backup_carries_headers_and_tags(self):
         t = SCRIPT.read_text()

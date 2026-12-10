@@ -756,11 +756,12 @@ step "finding the disks"
 find_disks
 [[ ${#INTERNAL[@]} -ge 1 ]] || die "found no internal disk"
 [[ ${#EXTERNALS[@]} -eq 0 ]] || say "left alone: ${EXTERNALS[*]} (on USB or an SD card)"
-if stacked_disks; then
-    # LUKS, LVM, md, btrfs or ZFS: bko-holt opens them read-only, layer by
-    # layer, and mounts the installed system (docs/design/stick-stacks.md).
+# open_stacked: bko-holt source open opens the internal disks read-only,
+# layer by layer, and mounts the installed system at $SRC with D9's
+# filesystems (docs/design/stick-stacks.md); ROOT is its root.
+open_stacked() {
+    local tg why tgt dev kind line
     STACKED=yes
-    say "the internal disks hold $STACK_WHAT: bko-holt source open opens them read-only, layer by layer"
     step "opening the internal disks read-only"
     open_source
     ROOT=$SRC_ROOT
@@ -776,6 +777,13 @@ if stacked_disks; then
     esp_copies_dir
     while IFS= read -r line; do say "not backed up: $line"; done < <(source_doc "$SRC_DOC" unmounted)
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
+}
+
+if stacked_disks; then
+    # LUKS, LVM, md, btrfs or ZFS: bko-holt opens them read-only, layer by
+    # layer, and mounts the installed system (docs/design/stick-stacks.md).
+    say "the internal disks hold $STACK_WHAT: bko-holt source open opens them read-only, layer by layer"
+    open_stacked
 else
     refuse_unhandled
 
@@ -786,7 +794,19 @@ else
     ROOT=${ROOTS[0]}
     mount_installed "$ROOT"
     run findmnt -R "$SRC"
-    refuse_unmounted "$THIS backs up only what the installed system mounts"
+    if unmounted_esps; then
+        # E6 (the user 2026-12-10): an ESP the installed system never mounts
+        # but boots from (Solus's, which clr-boot-manager mounts; gpt-auto's;
+        # a RAID's copy) is backed up as on stacked disks: bko-holt source
+        # open mounts it read-only (D9), the rest as before.
+        STACK_WHAT="an ESP the installed system never mounts ($UNMOUNTED_ESPS)"
+        say "the internal disks hold $STACK_WHAT, which it boots from: bko-holt source open opens them read-only and mounts it too, as on stacked disks"
+        release_src
+        run umount -R "$SRC" || die "can't unmount $SRC for bko-holt source open"
+        open_stacked
+    else
+        refuse_unmounted "$THIS backs up only what the installed system mounts"
+    fi
 fi
 
 os=$( . "$SRC/etc/os-release" 2>/dev/null || . "$SRC/usr/lib/os-release"; echo "${PRETTY_NAME:-unknown}")

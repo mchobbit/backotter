@@ -120,7 +120,8 @@ never printed) nor in what the run printed, and that each run overlay holds no w
   Q35 a first backup of each stacks guest (STACKS, or --stack-guests), each passphrase
       file given with --key-file: PASS; checked, the opener's document, the LUKS2
       headers (each the disk's byte for byte) and D9's filesystems in the snapshot
-      (ubuntu26-raid and proxmox9: esp_copy, vanilla3: abroot_init, solus: esp_cbm)
+      (ubuntu26-raid and proxmox9: esp_copy, vanilla3: abroot_init, solus49: esp_cbm, its
+      ESP nothing mounts backed up from plain disks (E6), arch-gptauto: esp_gpt_auto)
   Q36 D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with disk 1 left out: PASS,
       the warning before and after, tagged degraded:NAME, in RESULT and restorable.json
   Q37 D2, PARTIAL: rocky10-lvm's disks as raw copies, the one holding a file's data under
@@ -159,7 +160,10 @@ guest's id_ed25519; boot D opens them read-only on the stick again:
       root directory's own metadata (B1: mode, owner, atime, mtime, every xattr with the
       SELinux label and ACLs, flags, project ID; bko-store root-meta, boot A) is the
       restored /'s exactly, read in boot B before it boots, and the restore's own
-      root-compare says so (rocky10-lvm and fedora44: SELinux enforcing)
+      root-compare says so (rocky10-lvm and fedora44: SELinux enforcing); the backup's D9
+      filesystems as Q35's (solus49's ESP nothing mounts, arch-gptauto's gpt-auto ESP:
+      in the snapshot, and the manifests, which source open makes with them mounted,
+      compare them)
   Q41 D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out;
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
       restored whole, booted with every member (/proc/mdstat, zpool status); onto the
@@ -2649,10 +2653,16 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
 # Every run hashes the attached disks in the stick before and after (sha256),
 # and on the host each run overlay must hold no data of its own.
 
+# The stacks guest whose ESP only systemd's gpt-auto generator mounts (E7: Arch with
+# systemd-boot, no ESP line in fstab; testvm/make-arch.sh).
+GPTAUTO_GUEST = "arch-gptauto"
+# Each guest and the D9 filesystems source open must mount for it (Q35, Q40).  solus49 (the
+# farm's Solus 4.9) is on plain disks: its ESP nothing mounts is backed up all the same (E6).
 STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("alpine324-lvm", ()),
           ("fedora44", ()), ("leap16", ()), ("ubuntu26-raid", ("esp_copy",)), ("rocky10-raid5", ()),
           ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ()),
-          ("vanilla3", ("abroot_init",)), ("solus", ("esp_cbm",)), ("proxmox9", ("esp_copy",)))
+          ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
+          (GPTAUTO_GUEST, ("esp_gpt_auto",)))
 STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")
 _SPIKE = None
 
@@ -3381,7 +3391,8 @@ def q39(a: argparse.Namespace, res: Results) -> None:
 # files compared with the source's (bs1-manifest, BackShot1's: boot D).
 
 ROUNDTRIP = ("ubuntu26-luks", "alpine324-luks", "rocky10-lvm", "alpine324-lvm", "fedora44", "leap16", "ubuntu26-raid",
-             "rocky10-raid5", "debian13-stack", "ubuntu26-zfs", "ubuntu26-zfsmirror", "void-zbm-enc")
+             "rocky10-raid5", "debian13-stack", "ubuntu26-zfs", "ubuntu26-zfsmirror", "void-zbm-enc", "solus49",
+             GPTAUTO_GUEST)
 CONSOLE_BOOT = os.path.join(REPO, "testvm", "console-boot.py")
 BS1_MANIFEST = os.path.join(HERE, "backshot1", "bs1-manifest")
 OSTREE_PATHS = os.path.join(REPO, "testvm", "ostree_paths.py")
@@ -3624,7 +3635,8 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
               baseline: bool = False) -> tuple[dict, str]:
     """Boot A: stack_run's first backup of G (DROP left out) on a 64 GiB stick (rt-stick0:
     partition 4 hashes in minutes), BASELINE: the source's manifest first, to
-    WORK_DIR/<case>-<who>-before.tsv."""
+    WORK_DIR/<case>-<who>-before.tsv.  The D9 filesystems STACKS names for G are checked in
+    the snapshot, as Q35 checks them."""
     w = a.work
     if not os.path.exists(f"{w}/rt-stick0.qcow2"):
         qimg("convert", "-O", "qcow2", f"{w}/stick.raw", f"{w}/rt-stick0.qcow2")
@@ -3635,7 +3647,8 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
         def during(vm: VM, names: list[str]) -> None:
             manifest(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-before.tsv")
             root_record(vm, res, case, f"{who} (the source)", f"{w}/{case.lower()}-{who}-root-before.json")
-    return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2")
+    return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
+                     want_extra=dict(STACKS).get(g, ()))
 
 
 def q40(a: argparse.Namespace, res: Results) -> None:

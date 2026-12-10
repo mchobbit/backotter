@@ -191,5 +191,41 @@ class WorkBoundTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.work, "q41-a-r0.qcow2")))
 
 
+class StackGuestsTest(unittest.TestCase):
+    """E6/E7 (2026-12-10): the farm's Solus guest is solus49 (STACKS named solus, run
+    through a symlink); its ESP nothing mounts is backed up (esp_cbm), and the gpt-auto
+    guest's ESP (systemd's generator mounts it: esp_gpt_auto).  Q35 and Q40 expect both."""
+
+    def test_solus49_not_solus(self):
+        want = dict(sbq.STACKS)
+        self.assertNotIn("solus", want)
+        self.assertEqual(want["solus49"], ("esp_cbm",))
+
+    def test_gpt_auto_guest(self):
+        self.assertEqual(sbq.GPTAUTO_GUEST, "arch-gptauto")
+        self.assertEqual(dict(sbq.STACKS)[sbq.GPTAUTO_GUEST], ("esp_gpt_auto",))
+
+    def test_roundtrip_has_them(self):
+        for g in ("solus49", sbq.GPTAUTO_GUEST):
+            self.assertIn(g, sbq.ROUNDTRIP)
+
+    def test_q40_backup_expects_d9(self):
+        got = {}
+
+        def stack_run(a, res, case, g, **kw):
+            got.update(kw)
+            return {}, ""
+        self.addCleanup(setattr, sbq, "stack_run", sbq.stack_run)
+        sbq.stack_run = stack_run
+        work = tempfile.mkdtemp(prefix="sbq-rt-")
+        self.addCleanup(shutil.rmtree, work, True)
+        open(os.path.join(work, "rt-stick0.qcow2"), "w").close()
+        a = argparse.Namespace(work=work)
+        sbq.rt_backup(a, None, "Q40", "solus49")
+        self.assertEqual(got.get("want_extra"), ("esp_cbm",))
+        sbq.rt_backup(a, None, "Q40", "rocky10-lvm")
+        self.assertEqual(got.get("want_extra"), ())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 # Spec: RescueGrind1, a find-and-fix loop for the rescue images
 
 Status: approved by the user 2026-12-10 with every recommendation (D1-D5,
-§13), as written. RG1-1's code is built (§15.1); its farm proof is the
-user's to run (§15.1). D5's CLAUDE.md change (the `rg1/` branch) is the
+§13), as written. RG1-1 is done: code built and farm proof PASS on
+cinqcent 2026-12-10 (§15.2). D5's CLAUDE.md change (the `rg1/` branch) is the
 user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
@@ -538,7 +538,7 @@ testvm/rescuegrind/rg --host "$H" world init --label "$L" --tree "$T" --dry-run
 testvm/rescuegrind/rg --host "$H" world init --label "$L" --tree "$T" --commit HEAD
 testvm/rescuegrind/rg preflight --label "$L" --hosts "$H" --tree "$T"
 # the real images before
-testvm/rescuegrind/rg --host "$H" real-state --hash linux,haiku --json --tree "$T" >"$N/real-before.json"
+testvm/rescuegrind/rg --host "$H" real-state --label "$L" --hash linux,haiku --json --tree "$T" >"$N/real-before.json"
 # two grind builds (each prints its builds.jsonl line: done_exit "0", real_unchanged true)
 for P in linux haiku; do testvm/rescuegrind/rg --host "$H" build $P --label "$L" --tree "$T" --dry-run; done
 testvm/rescuegrind/rg --host "$H" build linux --label "$L" --tree "$T"
@@ -549,7 +549,7 @@ testvm/rescuegrind/rg t2 init --label "$L"
   testvm/test2/t2 ImgTest2 linux plan --hosts "$H" &&
   testvm/test2/t2 ImgTest2 linux --hosts "$H" --harness-stop 4 )
 # the real images after: no difference at all
-testvm/rescuegrind/rg --host "$H" real-state --hash linux,haiku --json --tree "$T" >"$N/real-after.json"
+testvm/rescuegrind/rg --host "$H" real-state --label "$L" --hash linux,haiku --json --tree "$T" >"$N/real-after.json"
 diff "$N/real-before.json" "$N/real-after.json" && echo "real images/linux, images/haiku and their locks unchanged"
 ```
 
@@ -561,3 +561,30 @@ no HoltTest2 build of HEAD's code on H, give a commit whose code is there
 (a binary with no PASS), Open 1's (a) names the row it wants. If the run
 itself won't go on these roots, §14's fallback stands: the sidecar runs
 boot-modes.sh and ht1.sh itself.
+
+### 15.2 RG1-1 farm proof: PASS (2026-12-10, cinqcent, beside OtterGrind1)
+
+Run with the user's OK while OtterGrind1 (`og-20261208`) held the claim.
+`L=linux-og` was set by hand: `FARM_CLAIM_OWNER` was unset in the shell,
+and `real-state` needs `--label` (now in the commands above). Host by
+`pick-host --reserve 7 10 --guest haiku6`: cinqcent. Tree 4f55ce3 as
+`~/backotter-work/rg1-wt`; holt-bin from the real build of code
+0994495f88dd. `rg preflight`: PASS (one WARN: the ledger, before `rg t2
+init`).
+
+| Step | Result |
+|---|---|
+| `build linux` (full) | done_exit 0, 6.4 min; release f398879b..., test 3d22bdd3...; real unchanged (278 entries) |
+| `build haiku` (full) | done_exit 0, 4.4 min; release 83deefbd..., test 2c8eade6...; real unchanged |
+| `rg t2 init` | 210,630 real rows copied; holt-ref copied |
+| `t2 ImgTest2 linux --hosts cinqcent --harness-stop 4` | run t2i-20261210T1756-9b17: img:linux boot PASS, 2.2 gm; panel not needed (storage pieces unchanged); rows only in `rg-linux-og/t2/ledger` and the world's runs dirs, none in the real ledger or `/bkoscratch/test2` |
+| real-state before vs after | no difference |
+
+Open 1 is settled: t2 runs ImgTest2 end to end on the isolated roots. One
+leak, harmless: t2's code copy goes to the real
+`~/backotter-work/t2/copy/COMMIT` on the host (`rg t2 env` sets no
+T2_WORK); it is the commit's committed code that any run of that commit
+would copy, shared by key. A later step may set T2_WORK in the world if
+strict isolation is wanted. Not yet exercised: the `+img` panel on a grind
+image (t2 skipped it: storage pieces unchanged), refresh builds, `seed`,
+`fanout`.

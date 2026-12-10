@@ -259,6 +259,12 @@ class Judge(unittest.TestCase):
         v, why, _ = l1.judge(hw(), "linux", False, "", b"", 0, self.F)
         self.assertEqual((v, why), ("FAIL", "no checks ran"))
 
+    def test_an_echoed_typed_line_is_not_a_console_oops(self):
+        typed = ("check " + l1.guest_lines("netbsd").splitlines()[1].split(" ", 1)[1]).encode()
+        self.assertFalse(l1.OOPS.search(typed.replace(b"check l1-", b"x")))   # (the pattern alone)
+        v, why, _ = l1.judge(hw(cpus=4), "netbsd", True, "", b"# " + typed + b"\r\n" + self.OK, 0, self.F)
+        self.assertEqual((v, why), ("PASS", ""))
+
     def test_a_check_result_line_is_not_a_console_oops(self):
         log = self.OK.replace(b"l1-kernel-log ok clean", b"l1-kernel-log FAIL Oops: 0002")
         v, why, _ = l1.judge(hw(cpus=4), "linux", False, "", log, 0, self.F)

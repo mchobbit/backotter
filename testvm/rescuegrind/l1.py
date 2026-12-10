@@ -111,7 +111,9 @@ KLOG_CMD = {
     "illumos": "dmesg 2>/dev/null || cat /var/adm/messages",
     "haiku": "cat /var/log/syslog",
 }
-KLOG_PATTERN = "Oops:|BUG: |blocked for more than|soft lockup - CPU|Call Trace:|Fatal trap|panic: |uvm_fault"
+# (Each word with a bracket, so that the typed line, which some consoles echo (NetBSD's), never
+# matches OOPS itself.)
+KLOG_PATTERN = "Oop[s]:|BU[G]: |blocked for mor[e] than|soft locku[p] - CPU|Call Trac[e]:|Fatal tra[p]|pani[c]: |uvm_faul[t]"
 
 # The release boot: the device of the first serial port, which the shell on the screen writes
 # its marker to (the screen has no text a host can read).
@@ -387,7 +389,7 @@ def oops_lines(log):
     """The serial log's kernel-trouble lines (OOPS), BKO-CHECK results left out."""
     out = []
     for line in log.splitlines():
-        if b"BKO-CHECK" in line:
+        if b"BKO-CHECK" in line or b"check l1-" in line:
             continue
         if OOPS.search(line):
             out.append(line.decode(errors="replace").strip()[:200])

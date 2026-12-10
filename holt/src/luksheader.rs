@@ -213,32 +213,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
         let file = file_name(uuid, &n);
         let path = format!("{}/{file}", dir.trim_end_matches('/'));
-        let made = {
-            use std::os::unix::fs::DirBuilderExt;
-            // Without its trailing '/': "DIR/" would have the lstat follow
-            // a link at DIR.
-            let d = dir.trim_end_matches('/');
-            let p = sys.p(d);
-            if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
-                Err(std::io::Error::other(
-                    "its last part isn't a directory's name (/, . or ..)",
-                ))
-            } else {
-                // The directories above it are asked first, before
-                // anything is made under them, and again once it is.
-                let stop =
-                    std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
-                safe_ancestors(&p, &stop)
-                    .and_then(|()| {
-                        std::fs::DirBuilder::new()
-                            .recursive(true)
-                            .mode(0o700)
-                            .create(&p)
-                    })
-                    .and_then(|()| own_private_dir(&p))
-                    .and_then(|()| safe_ancestors(&p, &stop))
-            }
-        };
+        let made = make_header_dir(sys, &dir);
         if let Err(e) = made {
             sys.warn(format!(
                 "{n}: can't make {dir} for its LUKS2 header ({e}): load can't keep it"
@@ -289,6 +264,32 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         }
     }
     out
+}
+
+/// DIR (--luks-header-dir, absolute) made, or there already, as the
+/// header files' directory: its last part a directory's name, the
+/// directories on the way to it safe (`safe_ancestors`) before anything
+/// is made under them and again once it is, and DIR itself
+/// `own_private_dir`'s.
+fn make_header_dir(sys: &Sys, dir: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    // Without its trailing '/': "DIR/" would have the lstat follow a link
+    // at DIR.
+    let d = dir.trim_end_matches('/');
+    let p = sys.p(d);
+    if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
+        return Err(std::io::Error::other(
+            "its last part isn't a directory's name (/, . or ..)",
+        ));
+    }
+    let stop = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
+    safe_ancestors(&p, &stop)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&p)?;
+    own_private_dir(&p)?;
+    safe_ancestors(&p, &stop)
 }
 
 /// P, made or there already, as the header files' directory: a real
@@ -355,7 +356,8 @@ fn safe_ancestors(p: &std::path::Path, stop: &std::path::Path) -> std::io::Resul
     // Where the walk is: always a real directory reached without a link,
     // so canonical, as STOP is.
     let mut cur = PathBuf::from("/");
-    let mut links = 0;
+    // As the kernel's limit on links in one lookup (Linux's 40).
+    let mut links_left = 40_u8;
     while let Some(s) = todo.pop_front() {
         let n = match s {
             Step::Root => {
@@ -386,10 +388,9 @@ fn safe_ancestors(p: &std::path::Path, stop: &std::path::Path) -> std::io::Resul
             Err(e) => return Err(e),
         };
         if m.file_type().is_symlink() {
-            links += 1;
-            if links > 40 {
-                return Err(std::io::Error::other("too many symbolic links on its way"));
-            }
+            links_left = links_left
+                .checked_sub(1)
+                .ok_or_else(|| std::io::Error::other("too many symbolic links on its way"))?;
             // A relative target goes on from CUR, an absolute one from /.
             for s in steps(&std::fs::read_link(&next)?).into_iter().rev() {
                 todo.push_front(s);

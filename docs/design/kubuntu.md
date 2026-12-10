@@ -208,3 +208,15 @@ drive), reboot once with the drive and nothing typed, and run the cycle, as
 for the other Ubuntu-family runs (testvm/realworld/backshot1/README.md). The
 rehearsal's kubuntu, kubuntu-drive and kubuntu-nodrive boots cover these
 steps.
+
+### Result (2026-12-10)
+
+Installed on the A100 from mybig512's rescue system (the 117 GB stick
+unplugged: never boot with two BackOtter disks in) in 12 min, log
+`backshot1/kubuntu/install-20261210-050625-exit0.log` on the drive.  The
+first boot was typed; adopt chose family D and the next boot opened from
+the drive (UNLOCK=drive).  Phase 1 run ubuntu-26.04-20261210-052804
+(229,566 files, 11.3 GiB, 4.5 GiB added), then `backshot1 cycle ... 1
+--erase-serial S7XMNF0Y787118`: PASS in 6 min, 248,544 files compared, 0
+unexpected, LUKS UUID kept, restored boot UNLOCK=drive, 40 NVRAM entries
+steady.  No fixes were needed.  bs1-all.md row 39.

@@ -180,6 +180,7 @@ one unpushed commit on 2026-11-17.
 | 36 | Chimera (GNOME, ext4 /, ESP as /boot, systemd-boot + gen-systemd-boot, dinit; no LUKS) | chimera-20261118-040321 | 1.8G | none (dinit) | none beyond verify | 20 min |
 | 37 | KDE neon 24.04 Testing Edition (ext4 /, ESP at /boot/efi, swap; no LUKS) | neon-24.04-20261117-193337 | 3.3G | apt timers, packagekit (Discover) if active | none beyond verify | 20 min |
 | 38 | Mageia 10 (draklive-install, Live Xfce: ESP at /boot/EFI, ext4 / and /home, swap, GRUB 2 without shim, so Secure Boot off; shorewall, msec; no LUKS) | mageia-10-20261201-102000 | about 3G est. | none (msec cron, dnf-makecache: var only) | msec's rules (0a4c39b4): A is the first whole run with them; whether the A100's Secure Boot is off now is unconfirmed | 25 min est. (184,092 files) |
+| 39 | Kubuntu 26.04.1 LTS (kubuntu-bootstrap.sh, a replay of Calamares 3.3.14's encrypted btrfs install: 300M ESP, 4G ext4 /boot, LUKS2 argon2id -> btrfs @ @home @swap with a 512M swap file, shim + GRUB, NVRAM entry Kubuntu; initramfs-tools; family D) | ubuntu-26.04-20261210-052804 | 4.5G | apt timers, unattended-upgrades, packagekit (Discover) if active | verify's unlock check (`UNLOCK=drive`), LUKS UUID; the subvolume list (@, @home, @swap) | 20 min (229,566 files backed up, 248,544 compared) |
 
 Each L is the newest run of its stack whose own restore passed, by the
 drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk
@@ -227,6 +228,7 @@ start to verify's end on the drive plus 3 min for `to-stick`.
 | chimera-20261118-040321 | A100 | PASS 2026-11-18, 5 min est. |
 | neon-24.04-20261117-193337 | A100 | PASS 2026-11-17, 6 min est. |
 | mageia-10-20261201-102000 | A100 | PASS 2026-12-01 on re-verify after 0a4c39b4, 184,092 files, 7 min est. (RESULT not read); its plain reboot is unconfirmed |
+| ubuntu-26.04-20261210-052804 (Kubuntu) | A100 | PASS 2026-12-10, 6 min hands-free cycle, UNLOCK=drive before and after, LUKS UUID kept, 248,544 files compared, 0 unexpected; rustic-bko 0.12.0+backotter.7, bko-holt 744132fc… (cinqcent img-pin of 2026-12-09) |
 
 The binaries, by each run's `run.log` (rows 1-37, read 2026-11-24; row
 38's isn't read yet): every run on the drive logged

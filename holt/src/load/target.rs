@@ -872,10 +872,13 @@ pub fn bystander_problems(
             .flat_map(|m| super::release::bases(&system.devs, &m))
             .collect()
     };
+    let zvols = made_zvols(sys, made);
+    let disks_of = |b: String| zvol_disks(system, &zvols, b);
     let left_alone = |name: &str| {
         under(name)
             .into_iter()
             .chain(std::iter::once(name.to_string()))
+            .flat_map(&disks_of)
             .find_map(|b| {
                 system.disk(&b)?;
                 opts.bystander(&b).map(|f| (b, f))
@@ -942,6 +945,37 @@ pub fn bystander_problems(
         }
     }
     out
+}
+
+/// The ZFS volumes among MADE (the nodes the layout makes) that are here
+/// (Linux's zdN), each by its kernel name, with its pool's name: a zvol is
+/// no disk but its pool's, on that pool's vdevs (stick-stacks.md N2: the
+/// boot stage's run of load found the restore's own keystore zvol, and the
+/// LUKS mapping on it, "left alone").  A pool of that name on a bystander
+/// is `pool_names`' too.
+fn made_zvols<'m>(sys: &Sys, made: &'m [(String, String)]) -> Vec<(String, &'m str)> {
+    made.iter()
+        .filter_map(|(_, node)| {
+            let pool = node.strip_prefix("/dev/zvol/")?.split('/').next()?;
+            sys.exists(node).then(|| (resolve_name(sys, node), pool))
+        })
+        .collect()
+}
+
+/// B's whole disks for `bystander_problems`: B itself, unless it is one of
+/// ZVOLS (`made_zvols`), whose pool's vdevs' disks are (none when the pool
+/// isn't imported here).
+fn zvol_disks(system: &System, zvols: &[(String, &str)], b: String) -> Vec<String> {
+    match zvols.iter().find(|(z, _)| *z == b) {
+        Some((_, pool)) => system
+            .pools
+            .iter()
+            .filter(|p| p.name == *pool)
+            .flat_map(|p| p.devices.iter())
+            .flat_map(|d| super::release::bases(&system.devs, d))
+            .collect(),
+        None => vec![b],
+    }
 }
 
 /// `bystander_problems` for NODE, an OpenBSD DUID partition name (DUID.a)
@@ -2687,6 +2721,52 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].text.starts_with("Proxmox: ESP "), "{}", p[0].text);
         assert!(p[0].text.contains("/dev/vdc (8 GiB"), "{}", p[0].text);
+    }
+
+    /// N2 (stick-stacks.md): a ZFS volume the layout makes, and what it
+    /// holds (Ubuntu's LUKS keystore on rpool/keystore), are there already
+    /// when a later run of load (the boot stage after `--through restore`)
+    /// plans again.  A zvol is no disk: it sits on its pool's vdevs, so it
+    /// is a bystander's only when the pool is.
+    #[test]
+    fn a_zvol_is_its_pools() {
+        let tr = tree();
+        tr.partition("vdb", "vdb4", "253:20", 4, 2048, 65536, &[])
+            .partition("vdc", "vdc4", "253:36", 4, 2048, 65536, &[])
+            .disk("zd0", "230:0", &[], 512)
+            .file("/sys/block/zd0/size", "2048\n")
+            .file("/sys/block/zd0/holders/dm-0", "")
+            .symlink("/dev/zvol/rpool/keystore", "../../zd0")
+            .disk("dm-0", "252:0", &[], 512)
+            .file("/sys/block/dm-0/size", "2016\n")
+            .file("/sys/block/dm-0/dm/name", "keystore-rpool\n")
+            .file("/sys/block/dm-0/slaves/zd0", "")
+            .symlink("/dev/mapper/keystore-rpool", "../dm-0");
+        let sy = sys(&tr);
+        let made = [
+            ("zd0".to_string(), "/dev/zvol/rpool/keystore".to_string()),
+            ("dm-0".to_string(), "/dev/mapper/keystore-rpool".to_string()),
+        ];
+        let lay = layout();
+        let probs = |a: &[&str], vdev: &str| {
+            let o = opts(a);
+            let mut system = scan(&sy, &o, &[]);
+            assert!(system.disk("zd0").is_some(), "the scan takes zd0 for a disk");
+            system.pools = vec![ImportedPool {
+                name: "rpool".into(),
+                altroot: "/mnt/bko-target".into(),
+                devices: vec![vdev.into()],
+            }];
+            bystander_problems(&lay, &o, &system, &sy, &made)
+        };
+        // The pool on the target: nothing a bystander has.
+        assert!(probs(&["--only-disk", "vdb"], "vdb4").is_empty());
+        assert!(probs(&["--exclude-disk", "vdc"], "vdb4").is_empty());
+        // The pool on a bystander: both nodes are that one's.
+        let found = probs(&["--only-disk", "vdb"], "vdc4");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].text.starts_with("/dev/zvol/rpool/keystore (zd0 of the layout) is here already, as zd0 on /dev/vdc, which is left alone (--only-disk)"), "{}", found[0].text);
+        assert!(found[1].text.starts_with("/dev/mapper/keystore-rpool (dm-0 of the layout) is here already, as dm-0 on /dev/vdc, which is left alone (--only-disk)"), "{}", found[1].text);
     }
 
     /// OpenBSD: a softraid volume's partitions go by its DUID, which a

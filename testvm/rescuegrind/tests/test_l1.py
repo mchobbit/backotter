@@ -329,6 +329,9 @@ class Screen(unittest.TestCase):
             blank = l1.screen_facts(*l1.read_ppm(p))
             self.assertEqual(blank["lit"], 0.0)
             self.assertNotEqual(blank["sha256"], facts["sha256"])
+            self.assertEqual(l1.screen_moved(blank, blank), 0.0)
+            self.assertGreater(l1.screen_moved(blank, facts), 0.05)
+            self.assertEqual(l1.screen_moved(blank, dict(facts, size="1x1")), 1.0)
 
     def test_keys(self):
         sent = []

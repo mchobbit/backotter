@@ -758,6 +758,9 @@ def read_ppm(path):
     return w, h, data[m.end():m.end() + w * h * 3]
 
 
+SETTLE_S = 90   # the release boot's wait for a still screen before it types
+
+
 def screen_facts(w, h, rgb):
     """{"lit": the share of pixels that aren't the screen's commonest colour, "top_sha256": a
     hash of the top quarter (the menu's region: recorded), "sha256": the whole screen's, "size"}."""
@@ -768,7 +771,15 @@ def screen_facts(w, h, rgb):
     lit = (len(px) - common) / len(px) if px else 0.0
     top = rgb[:w * 3 * (h // 4)]
     return {"size": f"{w}x{h}", "lit": round(lit, 4), "top_sha256": hashlib.sha256(top).hexdigest(),
-            "sha256": hashlib.sha256(rgb).hexdigest()}
+            "sha256": hashlib.sha256(rgb).hexdigest(), "px": px}
+
+
+def screen_moved(a, b):
+    """The share of the sampled pixels that differ between two screen_facts (1.0 when the
+    screen's size changed)."""
+    if a["size"] != b["size"] or not a["px"]:
+        return 1.0
+    return sum(x != y for x, y in zip(a["px"], b["px"])) / len(a["px"])
 
 
 def type_keys(qmp, sock, text):
@@ -903,7 +914,21 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
         if menu["lit"] >= 0.002:
             break
         time.sleep(3)
-    checks["menu-screen"] = (["PASS", f"{menu['size']}, {menu['lit']:.1%} lit, top {menu['top_sha256'][:12]}"]
+    # The screen settles before anything is typed: a desktop still drawing (Haiku's, under uefi)
+    # sends the keys wherever its focus happens to be (once, a web browser's search box).
+    settled = None
+    t2 = time.monotonic()
+    while menu["lit"] >= 0.002 and time.monotonic() - t2 < SETTLE_S:
+        time.sleep(3)
+        now = dump("menu")
+        if now["lit"] >= 0.002 and screen_moved(menu, now) < 0.002:
+            settled = round(time.monotonic() - t2)
+            menu = now
+            break
+        menu = now
+    checks["menu-screen"] = (["PASS", f"{menu['size']}, {menu['lit']:.1%} lit, top {menu['top_sha256'][:12]}, "
+                              + (f"still after {settled} s" if settled is not None else
+                                 f"still moving after {SETTLE_S} s (typed anyway)")]
                              if menu["lit"] >= 0.002 else ["FAIL", f"the screen is blank ({menu['size']})"])
     mark = f"BKO-VGA-{secrets.token_hex(4).upper()}"
     got = False

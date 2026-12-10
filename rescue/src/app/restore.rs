@@ -130,6 +130,19 @@ pub fn power_off_argv(os: Os) -> &'static [&'static str] {
     }
 }
 
+/// The problems whose key is asked for again after the wipe (open
+/// question 25): a passphrase, or a kept header's.
+pub const KEYS_ASKED_AGAIN: &[&str] = &["key_needed", "kept_header_key_needed"];
+
+/// What runs once the keys asked for again are typed (`App::key_retry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// Failure's Try again.
+    Again,
+    /// Install without an entry.
+    NoEntry,
+}
+
 /// A stage on the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -192,6 +205,8 @@ pub struct Run {
     dry_run: bool,
     /// It was stopped by us for not being the run asked for.
     killed: Option<String>,
+    /// Its `keys_done` came and the secrets were wiped (`wipe_at_keys_done`).
+    keys_wiped: bool,
 }
 
 impl Run {
@@ -236,6 +251,20 @@ impl Run {
 
     fn finished(&self) -> bool {
         self.drained
+    }
+
+    /// holt-json.md's open question 25 (approved 2026-12-10 by the user):
+    /// once its `keys_done` came, the session's secret files (DIRS: ours,
+    /// and an earlier bko-rescue's when following its run) are wiped, at
+    /// the look that read it, before the boot stage goes on to the
+    /// restored system's programs.  Once a run.
+    fn wipe_at_keys_done(&mut self, dirs: &[PathBuf]) {
+        if self.follow.keys_done && !self.keys_wiped {
+            self.keys_wiped = true;
+            for d in dirs {
+                sys::wipe_secrets(d);
+            }
+        }
     }
 }
 
@@ -604,6 +633,20 @@ impl App {
     // ---- 9. Restore ----
 
     pub(crate) fn restore_screen(&mut self, ui: &mut dyn Ui) -> Go {
+        // Back from the keys asked for again after the wipe: with each
+        // typed, the run is made again; else Failure, as it was.
+        if let Some(retry) = self.key_retry.take() {
+            let need = std::mem::take(&mut self.need_keys);
+            if need.iter().all(|n| self.keys.iter().any(|(_, names, _)| names.contains(n))) {
+                let g = match retry {
+                    Retry::Again => self.try_again(ui),
+                    Retry::NoEntry => self.no_entry(ui),
+                };
+                if g != Go::Stay {
+                    return g;
+                }
+            }
+        }
         if self.restore.is_none() {
             if self.reviewed.is_empty() {
                 return Go::Back;
@@ -680,6 +723,7 @@ impl App {
                     commit: l.commit && !dry,
                     dry_run: dry,
                     killed: None,
+                    keys_wiped: false,
                 };
                 if let Some(r) = self.restore.as_mut() {
                     r.events = Some(events);
@@ -712,12 +756,15 @@ impl App {
                 p.text = screen_text(r, &assemble, full, &host, dry);
             }
             let a = {
+                let mut dirs = vec![self.session.dir.clone()];
                 let r = self.restore.as_mut()?;
+                dirs.extend(r.attached.clone());
                 let assemble = &assemble;
                 let host = &host;
                 let mut tick = || {
                     let Some(run) = r.run.as_mut() else { return Tick::Done };
                     run.poll();
+                    run.wipe_at_keys_done(&dirs);
                     if run.finished() {
                         return Tick::Done;
                     }
@@ -731,6 +778,7 @@ impl App {
                 };
                 ui.progress(&p, &mut tick)
             };
+            self.keys_wiped_now();
             self.keep_for_run();
             match a {
                 Answer::Ok(()) => {
@@ -910,6 +958,7 @@ impl App {
 
     /// A run ended: what it says, then the next run, or the end.
     fn run_ended(&mut self) {
+        self.keys_wiped_now();
         let version = self.version.clone();
         let Some(r) = self.restore.as_mut() else { return };
         let Some(run) = r.run.take() else { return };
@@ -949,6 +998,24 @@ impl App {
             }
             self.restore_ended();
         }
+    }
+
+    /// The running run's `keys_done` came: its secrets wiped (also when no
+    /// look of the progress screen took it), and the session forgets them,
+    /// so nothing passes them again (`secrets_wiped`).
+    fn keys_wiped_now(&mut self) {
+        let mut dirs = vec![self.session.dir.clone()];
+        let Some(r) = self.restore.as_mut() else { return };
+        dirs.extend(r.attached.clone());
+        let Some(run) = r.run.as_mut() else { return };
+        run.wipe_at_keys_done(&dirs);
+        if !run.keys_wiped {
+            return;
+        }
+        self.secrets_wiped = true;
+        self.keys.clear();
+        self.password = None;
+        self.ssh_key = None;
     }
 
     /// The runs are over: the session's files are its own again, the log
@@ -1333,6 +1400,16 @@ impl App {
             let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
             (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
+        // After the wipe only boot and close are left: anything earlier
+        // would read the backup or make the containers again, with
+        // secrets this session no longer has.
+        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "boot" | "close")) {
+            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&s::wiped_no_next(&stages.join(", ")), cap::PROBLEM));
+            return match ui.message(&m) {
+                Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
+                a => Go::of(a),
+            };
+        }
         let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return Go::Stay };
         if let Some(rm) = self.restore.as_ref().and_then(|r| r.runs.last()) {
             pl.removable = rm.removable;
@@ -1345,12 +1422,36 @@ impl App {
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
             return self.disks_moved(ui, what);
         }
+        if let Some(g) = self.keys_again(&p, Retry::Again) {
+            return g;
+        }
         let runs: Vec<Load> = stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect();
         self.plan = Some(p);
         let mut r = Restore::new(runs, &before);
         r.began = self.sys.now();
         self.restore = Some(r);
         Go::Stay
+    }
+
+    /// After the wipe (open question 25): the keys plan P still asks for
+    /// (`KEYS_ASKED_AGAIN`: its boot stage would run its key steps again,
+    /// bko-holt's keys.done not being there), and only those, asked for
+    /// again on the passphrase screens (typed once: the containers are
+    /// there), then RETRY made again (`restore_screen`).  None: on.
+    /// Normally none: the key steps ran, so bko-holt skips them.
+    fn keys_again(&mut self, p: &Plan, retry: Retry) -> Option<Go> {
+        if !self.secrets_wiped {
+            return None;
+        }
+        let mut need: Vec<String> = p.problems_in(KEYS_ASKED_AGAIN).filter_map(|x| x.name.clone()).collect();
+        need.dedup();
+        if need.is_empty() || need.iter().all(|n| self.keys.iter().any(|(_, names, _)| names.contains(n))) {
+            return None;
+        }
+        self.need_keys = need;
+        self.key_retry = Some(retry);
+        self.plan = Some(p.clone());
+        Some(Go::To(Step::Passphrase(0)))
     }
 
     /// The new plan writes a disk that isn't one confirmed on Review: its
@@ -1485,6 +1586,13 @@ impl App {
                             a => return Some(Go::of(a)),
                         }
                     }
+                    // After the wipe (open question 25) a new Review
+                    // needs the repository's password again: from there.
+                    Some(Fix::Passphrase | Fix::Disks) if self.secrets_wiped => {
+                        self.forget_review();
+                        self.resume = None;
+                        return Some(Go::BackTo(Step::Repository));
+                    }
                     Some(Fix::Passphrase) => {
                         self.forget_review();
                         self.resume = None;
@@ -1532,6 +1640,9 @@ impl App {
         let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && partitioned;
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
             return self.disks_moved(ui, what);
+        }
+        if let Some(g) = self.keys_again(&p, Retry::NoEntry) {
+            return g;
         }
         let runs = vec![pl.run_of(Stage::Only("boot".into()), &p.plan_sha256), pl.run_of(Stage::Only("close".into()), &p.plan_sha256)];
         self.plan = Some(p);
@@ -1628,6 +1739,7 @@ impl App {
             commit: true,
             dry_run: false,
             killed: None,
+            keys_wiped: false,
         });
         self.restore = Some(r);
         self.first = Step::Restore;
@@ -1864,7 +1976,7 @@ mod tests {
             follow.feed(format!("{l}\n").as_bytes(), *ms);
         }
         let t0 = Instant::now().checked_sub(std::time::Duration::from_millis(ago_ms)).expect("up long enough");
-        Run { job: Box::new(Over), follow, buf: Vec::new(), t0, drained: true, exit: Some(exit), events: PathBuf::new(), expect: None, commit: true, dry_run: false, killed: None }
+        Run { job: Box::new(Over), follow, buf: Vec::new(), t0, drained: true, exit: Some(exit), events: PathBuf::new(), expect: None, commit: true, dry_run: false, killed: None, keys_wiped: false }
     }
 
     fn stage(st: &str, from: u64, secs: u64) -> Vec<(String, u64)> {

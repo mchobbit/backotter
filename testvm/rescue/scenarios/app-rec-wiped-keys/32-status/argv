@@ -1,0 +1,15 @@
+load
+*
+--json
+--only
+status
+--key-file
+md1_crypt=*
+--map
+vda=*
+--map
+vdb=*
+--only-disk
+*
+--only-disk
+*

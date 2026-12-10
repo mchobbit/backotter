@@ -765,6 +765,8 @@ pub fn role_disk(role: &str, disk: &str) -> String {
 pub const PASS_NEW: &str = "You will type it every time the computer starts.  It may be the old one or a new one.  If it is forgotten, nothing can open these disks: write it down.";
 pub const PASS_KEPT_HEADER: &str = "The backup kept this disk's own encryption header, so only the passphrase it had opens it: type the passphrase this disk had.";
 pub const PASS_RESUME: &str = "These disks hold a restore started before, and its containers are made: type the passphrase given the first time.";
+/// After the wipe (holt-json.md's open question 25), a retry's key asked again.
+pub const PASS_AFTER_WIPE: &str = "The passphrases were wiped once the boot stage's first steps were done, and trying again needs this one: type the passphrase given before.";
 pub const LABEL_PASSPHRASE: &str = "Passphrase:";
 pub const LABEL_AGAIN: &str = "Type it again:";
 pub const PASSPHRASE_KEYS: &str = "Type | Tab: next field and buttons | Enter: next field, then OK | Esc: back";
@@ -1266,6 +1268,12 @@ pub const NO_NEXT: &str = "bko-holt's status names no stage to run next, and doe
 /// when it gives them: after a reboot, a target it can't take back.
 pub fn no_next(why: &str) -> String {
     format!("{NO_NEXT}\n\nGo on can't run: {why}.")
+}
+/// Try again after the wipe (holt-json.md's open question 25) when
+/// bko-holt's status names a stage before boot (STAGES): those read the
+/// backup or make the containers again, with the secrets already wiped.
+pub fn wiped_no_next(stages: &str) -> String {
+    format!("bko-holt's status says these stages would run again: {stages}.  The passwords and passphrases were wiped once the boot stage's key steps were done, so this restore can't go on from here.  The shell has the disks as they are; a report says what bko-holt found.")
 }
 // Try again's and Install without an entry's new plan, against the disks
 // confirmed on Review.

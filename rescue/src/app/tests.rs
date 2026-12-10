@@ -3065,6 +3065,78 @@ fn a_failed_boot_has_its_help_raw_output_and_try_again() {
     ui.golden("Problem: the boot loader couldn't be installed", 0, "help-boot");
 }
 
+/// The session's secret files (open question 25's wipe).
+fn secrets_left(t: &T) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(&t.app.session.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| sys::is_secret_name(n)).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
+    // holt-json.md's open question 25 (approved 2026-12-10 by the user):
+    // the boot stage's keys_done wipes the password and the passphrase
+    // files; Try again's status, plan and runs pass none of them, nor
+    // --repo or --snapshot, and ask for nothing (bko-holt skips the key
+    // steps that ran).
+    let mut t = restore_t("app-rec-wiped", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(t.app.secrets_wiped && t.app.password.is_none() && t.app.keys.is_empty());
+    assert_eq!(secrets_left(&t), Vec::<String>::new());
+    // Review's passphrase screen only: nothing asked again.
+    assert_eq!(ui.titles().iter().filter(|x| x.starts_with("Passphrase")).count(), 1, "{:?}", ui.titles());
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-boot".into(), "33-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert_eq!(runs.len(), 3, "{runs:#?}");
+    assert!(runs[0].contains(" --password-file ") && runs[0].contains(" --key-file md1_crypt="), "{runs:#?}");
+    for r in &runs[1..] {
+        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot "] {
+            assert!(!r.contains(w), "{w}: {r}");
+        }
+    }
+}
+
+#[test]
+fn the_secrets_gone_install_without_an_entry_passes_none() {
+    let mut t = restore_t("app-rec-wiped", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(secrets_left(&t), Vec::<String>::new());
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["34-plan".to_string(), "35-boot".into(), "36-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert!(runs[1].contains(" --only boot ") && runs[1].contains(" --removable --no-nvram ") && !runs[1].contains(" --password-file ") && !runs[1].contains(" --key-file "), "{runs:#?}");
+}
+
+#[test]
+fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
+    // bko-holt's keys.done gone (its boot stage would run the key steps
+    // again): Try again's plan asks for md1_crypt's passphrase; only that
+    // one is asked for, typed once, then the runs pass it, and the next
+    // keys_done wipes it again.
+    let mut t = restore_t("app-rec-wiped-keys", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let titles = ui.titles();
+    assert!(titles.iter().any(|x| x == "lovelace is restored"), "{titles:?}");
+    let asked = ui.flat("Passphrase 1 of 1", 1);
+    assert!(asked.contains(s::PASS_AFTER_WIPE) && asked.contains(s::LABEL_PASSPHRASE) && !asked.contains(s::LABEL_AGAIN), "{asked}");
+    let seen = t.seen.borrow();
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-status".into(), "33-plan".into(), "34-boot".into(), "35-close".into()]), "{:?}", seen.loads);
+    let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
+    assert!(runs[1].contains(" --only boot ") && runs[1].contains(" --key-file md1_crypt=") && !runs[1].contains(" --password-file "), "{runs:#?}");
+    drop(seen);
+    assert_eq!(secrets_left(&t), Vec::<String>::new());
+    assert!(t.app.keys.is_empty() && t.app.key_retry.is_none());
+}
+
 /// Restore logs already in lovelace's folder on the stick, as FILES.
 fn logs_on_stick(t: &T, files: &[String]) {
     let mnt = t.app.session.path("mnt");

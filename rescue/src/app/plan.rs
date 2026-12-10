@@ -248,6 +248,9 @@ pub struct Problem {
     /// The target disk it names (kernel name): a bystander's, for
     /// `BYSTANDER_CODES`.
     pub target: Option<String>,
+    /// The key it is about (`key_needed`, `kept_header_key_needed`): a
+    /// NAME `--key-file` takes.
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -433,7 +436,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         })
         .collect();
     let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target") }).collect()
+        v.arr_at(&[k]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect()
     };
     let source = v.get("source");
     Ok(Plan {
@@ -629,7 +632,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
-        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target") }).collect(),
+        problems: v.arr_at(&["problems"]).iter().map(|p| Problem { code: st(p, "code").unwrap_or_else(|| "other".into()), text: st(p, "text").unwrap_or_default(), disk: st(p, "disk"), lv: st(p, "lv"), target: st(p, "target"), name: st(p, "name") }).collect(),
     })
 }
 

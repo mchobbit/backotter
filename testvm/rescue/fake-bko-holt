@@ -92,6 +92,7 @@ end.
 
 It then leaves a watcher behind that waits for this process to be gone
 and checks each key file is removed within $FAKE_BKO_HOLT_REMOVE_SECS
+(a `keys_done` in the stream checks them sooner: see stream())
 (default 10).  Everything goes to $FAKE_BKO_HOLT_LOG, if set, a JSON
 object a line: {"call", "argv", "keys": [{"path", "bytes", "sha256"}],
 "checks": [...], "ok"} (and "stdin_sha256" when standard input was read;
@@ -364,9 +365,13 @@ def emit(obj_or_line):
     sys.stdout.flush()
 
 
-def stream(events):
+def stream(events, watched=()):
     """The events, a line at a time; a SIGTERM ends them as bko-holt's stop
-    does.  The exit status when stopped, else None."""
+    does.  The exit status when stopped, else None.  After a `keys_done`
+    (holt-json.md's open question 25) each key and password file it was
+    given (WATCHED) must be gone within $FAKE_BKO_HOLT_WIPE_SECS (default
+    5) before the next line: {"wiped": PATH, "secs"} or {"not_wiped":
+    PATH} in the log."""
     delay = 0.05
     pending = None      # (stage, n) of a command running: no cmd_done yet
     signal.signal(signal.SIGTERM, on_term)
@@ -392,6 +397,8 @@ def stream(events):
             elif e.get("event") in ("cmd_done", "stage_done", "failed"):
                 pending = None
             emit(line)
+            if e.get("event") == "keys_done":
+                wiped_check(watched)
             time.sleep(delay)
     except Stopped:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -401,6 +408,22 @@ def stream(events):
         emit({"event": "end", "exit": 5, "stopped": True, "secs": round(time.time() - t0, 2)})
         return 5
     return None
+
+
+def wiped_check(paths):
+    """Wait for each of PATHS to be gone (bko-rescue's wipe at keys_done),
+    and log which went and which didn't."""
+    secs = float(os.environ.get("FAKE_BKO_HOLT_WIPE_SECS", "5"))
+    t0 = time.time()
+    left = list(paths)
+    while left and time.time() < t0 + secs:
+        for p in list(left):
+            if not os.path.lexists(p):
+                log({"wiped": p, "secs": round(time.time() - t0, 3)})
+                left.remove(p)
+        time.sleep(0.02)
+    for p in left:
+        log({"not_wiped": p})
 
 
 def main():
@@ -537,7 +560,7 @@ def main():
             os.write(fd, json.dumps({"pid": os.getpid(), "start": starttime()}).encode())
             os.close(fd)
         try:
-            stopped = stream(ev)
+            stopped = stream(ev, watched)
         finally:
             if lock:
                 os.remove(lock)

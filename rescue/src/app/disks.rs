@@ -182,9 +182,15 @@ impl App {
     pub(crate) fn full_load(&self, stage: Stage, erase: bool) -> Option<Load> {
         let layout = self.layout.clone()?;
         let mut l = Load::new(&layout, stage);
-        l.repo = self.target().map(|t| t.place.url);
-        l.password_file = self.password.clone();
-        l.snapshot = self.snap_arg();
+        // Once a run's keys_done wiped the secrets (holt-json.md's open
+        // question 25), the runs left (boot, close) read no backup: no
+        // repository, password or snapshot is passed until the password is
+        // typed again.
+        if !self.secrets_wiped {
+            l.repo = self.target().map(|t| t.place.url);
+            l.password_file = self.password.clone();
+            l.snapshot = self.snap_arg();
+        }
         l.luks_header_dir = self.headers.as_ref().filter(|(_, from)| *from == self.snap).map(|(d, _)| d.clone());
         // Each NAME once: bko-holt refuses a NAME given again with another
         // file (ext-audit 013).  A name in two groups takes the first

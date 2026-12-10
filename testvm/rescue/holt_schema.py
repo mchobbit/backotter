@@ -444,6 +444,9 @@ EVENTS = {
                        # open question 5: the dry run's restore, its figures.
                        "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
+    # open question 25: the boot stage's key steps are done and bko-holt's
+    # keys wiped; right after that wipe's cmd_done, its n.
+    "keys_done": Obj({"stage": Const("boot"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_}),
     "end": Obj({"exit": INT, "stopped": BOOL, "secs": NUM}),
@@ -585,6 +588,8 @@ def check_stream(lines, where):
     ended = False
     problems = False
     commit = None       # start's
+    done_n = None       # the n of the last cmd_done, while nothing came after it
+    keys_done = False
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
         if not isinstance(e, dict) or not isinstance(e.get("event"), str):
@@ -614,6 +619,16 @@ def check_stream(lines, where):
         if ev_errs:
             continue
         st = e.get("stage")
+        after_done, done_n = done_n, (e["n"] if name == "cmd_done" else None)
+        if name == "keys_done":
+            if open_stage != "boot" or after_done != e["n"]:
+                errs.append("%s: keys_done for command %s, not right after the cmd_done of a command of the boot stage going (%s)" % (at, e["n"], after_done))
+            if keys_done:
+                errs.append("%s: a second keys_done" % at)
+            if commit is False:
+                errs.append("%s: keys_done in a run that doesn't commit" % at)
+            keys_done = True
+            continue
         if name == "start":
             vt = version_tuple(e["version"])
             if vt is not None and vt < MIN_VERSION:

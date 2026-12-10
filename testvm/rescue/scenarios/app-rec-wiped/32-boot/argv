@@ -1,0 +1,16 @@
+load
+*
+--json
+--only
+boot
+--map
+vda=*
+--map
+vdb=*
+--only-disk
+*
+--only-disk
+*
+--expect-plan
+*
+--commit

@@ -824,6 +824,38 @@ pub fn wipe_file(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// The secret files a session writes (holt-json.md's open question 25):
+/// the repository's password (typed, or from the recovery words), the
+/// sftp login's key file, and each passphrase's `kN`.
+pub const SECRET_NAMES: &[&str] = &["password", "recovery-password", "ssh-key"];
+
+/// Whether NAME is one of a session's secret files: `SECRET_NAMES`, or
+/// `k` and digits (review.rs's passphrase files).
+pub fn is_secret_name(name: &str) -> bool {
+    SECRET_NAMES.contains(&name) || name.strip_prefix('k').is_some_and(|d| !d.is_empty() && d.len() <= 6 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Every secret file (`is_secret_name`) at the top of the session
+/// directory DIR wiped, as `wipe_file` does, once the boot stage's key
+/// steps are done (`keys_done`, approved 2026-12-10 by the user): before
+/// anything from the restored system runs as root here.  The other files
+/// (the events being written, the layout, the LUKS2 headers) stay.  The
+/// names wiped.
+pub fn wipe_secrets(dir: &Path) -> Vec<String> {
+    let mut gone = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_secret_name(&name) {
+                wipe_file(&e.path());
+                gone.push(name);
+            }
+        }
+    }
+    gone.sort();
+    gone
+}
+
 /// A directory of ours with no group or other bits, made 0700 if it
 /// isn't there: a real directory (not a symlink), owned by `uid` when
 /// given.
@@ -990,6 +1022,28 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The secrets go at keys_done; the session's other files stay.
+    #[test]
+    fn secrets_wiped_after_the_key_steps() {
+        let d = scratch("secrets");
+        let s = Session { dir: d.clone(), keep: Some(None) };
+        for n in ["password", "recovery-password", "ssh-key", "k0", "k12"] {
+            s.secret_file(n, &Secret::from_bytes(b"hunter2")).unwrap();
+        }
+        for n in ["events-1", "layout.json", "host-key", "keymap", "kx", "k"] {
+            s.bytes_file(n, b"x").unwrap();
+        }
+        assert!(!is_secret_name("k") && !is_secret_name("kx") && !is_secret_name("k1234567") && is_secret_name("k3"));
+        let gone = wipe_secrets(&d);
+        assert_eq!(gone, ["k0", "k12", "password", "recovery-password", "ssh-key"]);
+        let mut left: Vec<String> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["events-1", "host-key", "k", "keymap", "kx", "layout.json"]);
+        assert!(wipe_secrets(&d).is_empty());
+        drop(s);
+        let _ = fs::remove_dir_all(&d);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bko-rescue-sys-{name}-{}", std::process::id()));

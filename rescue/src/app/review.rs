@@ -178,8 +178,14 @@ pub fn serial_row(n: usize, word: &str, c: &plan::Disk) -> (SerialRow, String) {
 
 impl App {
     /// The keys the user types, in the plan's order.
+    /// After the wipe (holt-json.md's open question 25), only those a
+    /// retry's plan still needs (`need_keys`).
     pub(crate) fn asked_keys(&self) -> Vec<Key> {
-        self.plan.as_ref().map(|p| p.keys.iter().filter(|k| k.unlock != "temporary").cloned().collect()).unwrap_or_default()
+        let again = self.key_retry.is_some();
+        self.plan
+            .as_ref()
+            .map(|p| p.keys.iter().filter(|k| k.unlock != "temporary" && (!again || k.names.iter().any(|n| self.need_keys.contains(n)))).cloned().collect())
+            .unwrap_or_default()
     }
 
     /// After Disks: the start-up keyboard offer and the passphrases, then
@@ -332,7 +338,8 @@ impl App {
         }
         // A resume's containers are there: their passphrase, once.  Start
         // again makes them anew.
-        let resume = self.status.as_ref().is_some_and(plan::Status::work_found) && self.resume != Some(false);
+        // A retry's after the wipe: the containers are there too.
+        let resume = (self.status.as_ref().is_some_and(plan::Status::work_found) && self.resume != Some(false)) || self.key_retry.is_some();
         let once = !twice_when_new(&k) || resume;
         let holds: Vec<String> = k.holds.iter().take(6).map(|h| Clean::line(h, 64).as_str().to_string()).collect();
         let names: Vec<String> = k.names.iter().take(6).map(|h| Clean::line(h, 64).as_str().to_string()).collect();
@@ -341,7 +348,9 @@ impl App {
         let disks = self.plan.as_ref().map(|p| key_disks(p, &k)).unwrap_or_default();
         let mut text = if disks.is_empty() { s::opens(&names, &holds) } else { s::opens_disks(&disks) };
         text.push_str("\n\n");
-        text.push_str(if resume {
+        text.push_str(if self.key_retry.is_some() {
+            s::PASS_AFTER_WIPE
+        } else if resume {
             s::PASS_RESUME
         } else if once {
             s::PASS_KEPT_HEADER
@@ -411,6 +420,11 @@ impl App {
     /// Asked again for Resume's answer (Start again's anew, Go on's as
     /// the first time): on to Review.
     pub(crate) fn after_keys(&mut self, ui: &mut dyn Ui) -> Go {
+        // The keys a retry asked for again after the wipe: back to its
+        // Restore, which makes the run again (`restore_screen`).
+        if self.key_retry.is_some() {
+            return Go::BackTo(Step::Restore);
+        }
         if self.resume.is_some() {
             return Go::To(Step::Review);
         }

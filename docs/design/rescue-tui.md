@@ -631,6 +631,18 @@ screen: the type system says so.
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
     gone, not at its own start.
+  - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
+    question 25; approved 2026-12-10 by the user, built 2026-12-10): once
+    the boot stage's key steps ran, at the look that reads the event and
+    before anything runs from the restored system, the session's
+    `password`, `recovery-password`, `ssh-key` and every `kN` (and an
+    attached earlier session's) are wiped (`sys::wipe_secrets`) and
+    forgotten.  Try again and Install without an entry then pass none of
+    them, nor `--repo` or `--snapshot`, and run only boot and close; a
+    passphrase their new plan still asks for (`key_needed`, bko-holt's
+    `keys.done` gone) is asked for again, only that one, typed once, and
+    wiped again at that run's `keys_done`.  A Review fix after the wipe
+    starts again from the password.  `h/` (the LUKS2 headers) stays.
   - The RAM directory: `/run/bko-rescue` on Linux, `/var/run/bko-rescue` on
     the BSDs and illumos (OpenBSD's `/var` is an mfs, per its checks.sh;
     *Check* the others), and on Haiku ui.md's open question 4.

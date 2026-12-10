@@ -861,6 +861,34 @@ def test_restore_fail_help_try_again():
     r.secrets_checked(None, commit_ok=True)
 
 
+def test_restore_wiped_try_again():
+    """holt-json.md's open question 25: the run's keys_done in boot wipes the
+    password and passphrase files while the fake waits (its "wiped"
+    lines), then boot fails; Try again passes no secret and asks for none."""
+    r = Run("restore-wiped", holt="app-rec-wiped", fake_mount=True, state=True)
+    d = r.d
+    rec_to_review(r)
+    d.keys("Enter")
+    d.wait('Problem: the restore stopped at "Make it bootable"', 40)
+    d.keys("Right", "Enter")
+    d.wait("lovelace is restored", 40)
+    check(not r.says("Passphrase 1 of 1"), "wiped: nothing asked again")
+    d.signal(signal.SIGTERM)
+    r.finish(143)
+    ls = r.calls()
+    first = next(c for c in load_calls(r) if "--commit" in c["argv"])
+    given = {k["path"] for k in first["keys"]}
+    wiped = {l["wiped"] for l in ls if "wiped" in l}
+    check(len(given) == 2 and given <= wiped, "wiped: the password and k0 gone at keys_done (%s of %s)" % (sorted(wiped), sorted(given)))
+    check(not [l for l in ls if "not_wiped" in l], "wiped: none left after keys_done")
+    again = [c["argv"] for c in load_calls(r)][-4:]
+    check(all(not any(w in a for w in ("--repo", "--password-file", "--key-file", "--snapshot")) for a in again),
+          "wiped: Try again's status, plan, boot and close pass no secret (%s)" % [a[3:5] for a in again])
+    runs = [c["argv"][3:5] for c in load_calls(r) if "--commit" in c["argv"]]
+    check(runs == [["--through", "close"], ["--only", "boot"], ["--only", "close"]], "wiped: boot and close, each alone (%s)" % runs)
+    r.secrets_checked(None, commit_ok=True)
+
+
 def test_restore_stop():
     r = Run("restore-stop", holt="app-rec-stop", fake_mount=True, state=True)
     d = r.d
@@ -925,7 +953,7 @@ def test_restore_plain():
 TESTS = [test_shell_and_back, test_full_utf8_colour, test_machine_no_layout, test_full_ascii_vt220, test_recovery_key, test_plain, test_plain_signals,
          test_mismatch_and_report, test_location_with_no_stick, test_dry_run, test_network, test_disks_to_review, test_disks_dry_run, test_disks_kept_headers, test_disks_older_backup, test_disks_unchecked, test_disks_nosince,
          test_snapshot_newest_unchecked, test_snapshot_lone_unchecked,
-         test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_stop, test_restore_plain]
+         test_restore_to_done, test_restore_dry_run, test_go_on_commands, test_restore_fail_help_try_again, test_restore_wiped_try_again, test_restore_stop, test_restore_plain]
 
 
 def main():

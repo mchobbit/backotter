@@ -140,12 +140,14 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
     --only-disk for each mapped target (review_load, from Review's plan
-    on); by default a run's and no plan's or status's."""
+    on); by default a run's and no plan's or status's.  WIPED: after a
+    run's keys_done (holt-json.md's open question 25), no --repo,
+    --password-file or --snapshot."""
     if only is None:
         only = stage not in ("plan", "status")
     a = ["load", "*", "--json"]
@@ -154,7 +156,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
     else:
         a += {"plan": ["--through", "plan"], "status": ["--only", "status"], "partition": ["--only", "partition"],
               "close": ["--through", "close"]}[stage]
-    a += ["--repo", "*", "--password-file", "*"]
+    if not wiped:
+        a += ["--repo", "*", "--password-file", "*"]
     for k in keys:
         a += ["--key-file", "%s=*" % k]
     for s, t in maps:
@@ -163,7 +166,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
     if only:
         for s, t in maps:
             a += ["--only-disk", t]
-    a += ["--snapshot", "*"]
+    if not wiped:
+        a += ["--snapshot", "*"]
     if stage not in ("plan", "status"):
         a += ["--expect-plan", "*"]
     if fit is not None:
@@ -380,6 +384,49 @@ def one_stage(stage, removable=False):
     return ev + [end(0, secs=20.1)]
 
 
+def with_wipe(events):
+    """EVENTS with bko-holt's wipe after the boot stage's key steps
+    (holt-json.md's open question 25): debian13-stack's LUKS opens with a
+    passphrase, no key file, so there are no key steps and the wipe is
+    command 2, right after the stage's first note; then `keys_done`.  The
+    boot stage's later commands numbered on, its counts one more."""
+    out = []
+    for e in events:
+        if not isinstance(e, dict):
+            out.append(e)
+            continue
+        e = dict(e)
+        if e["event"] == "start" and "boot" in e["stage_commands"]:
+            e["stage_commands"] = dict(e["stage_commands"], boot=e["stage_commands"]["boot"] + 1)
+        elif e["event"] == "stage" and e["stage"] == "boot":
+            e["commands"] += 1
+        elif e.get("stage") == "boot" and isinstance(e.get("n"), int):
+            if e["n"] >= 2:
+                e["n"] += 1
+            if "of" in e:
+                e["of"] += 1
+        out.append(e)
+        if e["event"] == "cmd_done" and e.get("stage") == "boot" and e["n"] == 1:
+            of = next(x["of"] for x in out if x.get("event") == "cmd" and x.get("stage") == "boot")
+            out.append({"event": "cmd", "stage": "boot", "n": 2, "of": of, "kind": "run", "argv": ["rm", "-rf", "/run/bko-holt/keys"], "env": [],
+                        "why": "the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)",
+                        "path": None, "dev": None, "stdin_bytes": None, "private": False, "archiver": None, "would": False})
+            out.append({"event": "cmd_done", "stage": "boot", "n": 2, "status": 0, "signal": None, "secs": 0.0})
+            out.append({"event": "keys_done", "stage": "boot", "n": 2})
+    return out
+
+
+def plan_needing_key():
+    """The recorded plan with md1_crypt's passphrase asked for again: what
+    a plan after the wipe says when bko-holt's keys.done is gone (the key
+    steps would run again)."""
+    p = rec_plan()
+    p["problems"] = [{"code": "key_needed", "text": "md1_crypt: give its passphrase with --key-file md1_crypt=FILE", "name": "md1_crypt"}]
+    p["ok"] = False
+    p["exit"] = 4
+    return p
+
+
 def stopped_copy():
     """What fake-bko-holt writes when it is stopped in the copy: the
     archiver's SIGINT exit (130), `stopping`, `end` 5 (holt-json.md, J7)."""
@@ -479,6 +526,41 @@ def restores():
           events=stream(one_stage("boot", removable=True), "Built: the recorded boot stage, grub-install with --removable."))
     write(scen, "35-close", load("only-close", KEY, MAPS, 0, commit=True, removable=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
     open(os.path.join(SC, scen, "README"), "w").write(readme + "The boot stage fails (the mock's grub-install); Try again and Install without an entry.\n")
+    # The secrets wiped at the boot stage's keys_done (open question 25),
+    # then boot fails: Try again and Install without an entry pass no
+    # secret, nor --repo or --snapshot.
+    scen = "app-rec-wiped"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), status_after_restore())
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "32-boot", load("only-boot", (), MAPS, 0, commit=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done again (no key step ran)."))
+    write(scen, "33-close", load("only-close", (), MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    write(scen, "34-plan", load("plan", (), MAPS, 0, removable=True, only=True, wiped=True), raw=plan)
+    write(scen, "35-boot", load("only-boot", (), MAPS, 0, commit=True, removable=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot", removable=True)), "Built: the recorded boot stage, grub-install with --removable, its wipe and keys_done."))
+    write(scen, "36-close", load("only-close", (), MAPS, 0, commit=True, removable=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(readme + "Open question 25: the secrets wiped at keys_done, then the boot stage fails; Try again\n"
+                                                      "and Install without an entry, with no secret passed.\n")
+    # The same, but Try again's plan asks for md1_crypt's passphrase again
+    # (bko-holt's keys.done gone): typed once, then the runs with it.
+    scen = "app-rec-wiped-keys"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), status_after_restore())
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), plan_needing_key(), exit=4)
+    write(scen, "32-status", load("status", KEY, MAPS, 0, only=True, wiped=True), status_after_restore())
+    write(scen, "33-plan", load("plan", KEY, MAPS, 0, only=True, wiped=True), raw=plan)
+    write(scen, "34-boot", load("only-boot", KEY, MAPS, 0, commit=True, wiped=True),
+          events=stream(with_wipe(one_stage("boot")), "Built: the recorded boot stage alone, its wipe and keys_done."))
+    write(scen, "35-close", load("only-close", KEY, MAPS, 0, commit=True, wiped=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    open(os.path.join(SC, scen, "README"), "w").write(readme + "Open question 25: as app-rec-wiped, but Try again's plan asks for md1_crypt's passphrase\n"
+                                                      "again (bko-holt's keys.done gone): typed once, then boot and close with it.\n")
     scen = "app-rec-stop"
     restore_base(scen)
     slow = whole_run(slow=True)

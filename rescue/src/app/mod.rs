@@ -255,6 +255,17 @@ pub struct App {
     /// the bug report's strip file).
     pub(crate) ssh_key: Option<PathBuf>,
     pub(crate) ssh_key_typed: String,
+    /// A run's `keys_done` wiped the session's secrets (holt-json.md's open
+    /// question 25, approved 2026-12-10 by the user): the password, the ssh
+    /// key and the passphrases are gone, and the runs after it (Try again,
+    /// Install without an entry: boot and close) pass none of them, nor
+    /// `--repo`.  A password typed again ends it.
+    pub(crate) secrets_wiped: bool,
+    /// After the wipe, Try again's or Install without an entry's plan
+    /// still needs keys (its boot stage runs its key steps again): those
+    /// are asked for (`need_keys`, by name), then the run made again.
+    pub(crate) key_retry: Option<restore::Retry>,
+    pub(crate) need_keys: Vec<String>,
     /// Why Log in didn't take what was typed, for its notice.
     pub(crate) login_notice: Option<&'static str>,
     /// The sftp servers (host, port) whose key was checked this session:
@@ -392,6 +403,9 @@ impl App {
             password: None,
             ssh_key: None,
             ssh_key_typed: String::new(),
+            secrets_wiped: false,
+            key_retry: None,
+            need_keys: Vec::new(),
             login_notice: None,
             host_checked: Vec::new(),
             known_added: 0,
@@ -1268,7 +1282,10 @@ impl App {
                     return if self.password.is_some() { self.open(ui, &t) } else { Go::Stay };
                 }
                 match self.session.secret_file("password", &secret) {
-                    Ok(p) => self.password = Some(p),
+                    Ok(p) => {
+                        self.password = Some(p);
+                        self.secrets_wiped = false;
+                    }
                     Err(e) => return self.failed_here(ui, s::SESSION_FAILED, &e.to_string()),
                 }
                 drop(secret);
@@ -1708,6 +1725,7 @@ impl App {
             sys::wipe_file(&p);
         }
         self.password = Some(out_path);
+        self.secrets_wiped = false;
         self.open(ui, &t)
     }
 

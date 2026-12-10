@@ -1047,6 +1047,10 @@ pub struct Follow {
     pub ran: usize,
     /// A `stopping` event came.
     pub stopping: bool,
+    /// A `keys_done` event came (holt-json.md's open question 25): the boot
+    /// stage's key steps ran and bko-holt wiped its own keys; bko-rescue
+    /// wipes its secrets (restore.rs).
+    pub keys_done: bool,
     pub failed: Option<Failure>,
     /// A `problems` event's codes and texts: nothing ran.
     pub problems: Option<Vec<(Clean, Clean)>>,
@@ -1407,6 +1411,7 @@ impl Follow {
                 }
             }
             "warning" => self.warnings += 1,
+            "keys_done" => self.keys_done = true,
             "stopping" => {
                 self.stopping = true;
                 self.now = Some(Clean::ours("stopping after the command now running"));

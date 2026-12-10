@@ -366,6 +366,7 @@ pub const USAGE: &str =
                      [--only-disk DISK]... [--exclude-disk DISK]...
                      [--repo REPO [--password-file FILE] [--snapshot ID]
                       [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
+                     [--json [--expect-plan SHA256]]
 
 Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
 
@@ -501,6 +502,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     copy: each is restored in full.  Give every stage
                     the same (format and restore must agree); to restore
                     by hand, give copy
+  --json            write bko-rescue's JSON documents on standard output
+                    instead of text (docs/design/holt-json.md): a plan run's
+                    lists the keys and passphrases the restore needs
+  --expect-plan SHA256
+                    with --json: the plan document's plan_sha256 this run
+                    must have, else it is a plan problem
   -h, --help        show this help
 
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
@@ -1444,6 +1451,32 @@ mod tests {
             "--json",
         ] {
             assert_eq!(opts(&[f, "l"]).layout, "l", "{f}");
+        }
+    }
+
+    #[test]
+    fn usage_names_every_flag() {
+        // The help names every flag load takes but --sysroot (tests only):
+        // bko-stick-restore probes `load --help` for --json before it asks
+        // for the encrypted volumes' keys.
+        let (head, list) = USAGE.split_once("\n\nRebuilds").unwrap();
+        for f in VALUE_FLAGS.iter().filter(|f| **f != "--sysroot").chain(&[
+            "--commit",
+            "--new-uuids",
+            "--no-nvram",
+            "--removable",
+            "--new-machine",
+            "--no-inactive-bes",
+            "--json",
+        ]) {
+            assert!(
+                head.contains(&format!("{f} ")) || head.contains(&format!("{f}]")),
+                "{f} isn't in load's usage line"
+            );
+            assert!(
+                list.contains(&format!("\n  {f} ")) || list.contains(&format!("\n  {f}\n")),
+                "{f} isn't in load's flag list"
+            );
         }
     }
 

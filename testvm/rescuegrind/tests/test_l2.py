@@ -285,6 +285,33 @@ class RgL2(Base):
         self.assertIn("pin on h1: rg l2 pin linux freebsd --label t --tree '~/backotter-work/rg1-wt'", out)
         self.assertIn("pin on h2:", out)
 
+    def test_pins_need_one_host_a_platform(self):
+        self.make_clone()
+        calls = []
+
+        def fake_remote(host, argv, tree, timeout, capture=False):
+            calls.append((host, argv, tree))
+            have = {"h1": ["linux"], "h2": ["freebsd"]}.get(host, [])
+            text = "".join(f"pin {q}: ok, link\n" if q in have else f"pin {q}: refused: no test image\n"
+                           for q in argv[2:argv.index("--label")])
+            return (0 if len(have) == 1 else 1), text, ""
+        args = rg.parser().parse_args(["l2", "run", "fb", "deb", "--hosts", "h1,h2", "--label", "t",
+                                       "--notes", self.notes, "--tree", "T"])
+        lines = []
+        saved = (rg.run_remote, rg.l2_stream, os.environ.get("HOME"))
+        rg.run_remote, rg.l2_stream = fake_remote, lambda cmd, env, out: (0, "t2h-x")
+        os.environ["HOME"] = self.home
+        try:
+            self.assertEqual(rg.l2_word(args, "t", False, out=lines.append), 0, lines)
+            self.assertEqual([c[0] for c in calls], ["h1", "h2"])
+            self.assertEqual(calls[0][1], ["l2", "pin", "linux", "freebsd", "--label", "t", "--tree", "T"])
+            args.hosts = "h1,h3"
+            self.assertEqual(rg.l2_word(args, "t", False, out=lines.append), 1)
+            self.assertIn("could pin the grind images of freebsd", lines[-1])
+        finally:
+            rg.run_remote, rg.l2_stream = saved[0], saved[1]
+            os.environ["HOME"] = saved[2]
+
     def test_refusals(self):
         rc, out, err = self.cli("l2", "run", "deb", "--hosts", "h1", "--label", "t", "--notes", self.notes, "--no-pin")
         self.assertEqual(rc, 2)

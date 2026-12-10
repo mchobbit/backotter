@@ -1492,12 +1492,21 @@ def l2_word(a, label, plan_only, out=say):
         out(" ".join(shlex.quote(c) for c in cmd))
         return 0
     if pin:
+        # (A platform need not be on every host: t2 keeps a cell off a host whose pin it can't use,
+        # holt.py ensure_pins.  Each platform must be pinned on one host at least.)
+        where = {q: [] for q in plats}
         for h in hosts:
-            rc, _, _ = run_remote(h, pin_argv, a.tree, 1900)
-            if rc != 0:
-                out(f"rg l2: the pin on {h} failed (exit {rc}): its grind images of {', '.join(plats)} can't be "
-                    f"used there; drop {h} from --hosts, or build or seed them there")
-                return 1
+            rc, so, se = run_remote(h, pin_argv, a.tree, 1900, capture=True)
+            for line in (so + se).splitlines():
+                out(f"{h}: {line}")
+                mm = re.match(r"pin (\S+): ok\b", line)
+                if mm and mm.group(1) in where:
+                    where[mm.group(1)].append(h)
+        none = [q for q in plats if not where[q]]
+        if none:
+            out(f"rg l2: no host of {', '.join(hosts)} could pin the grind images of {', '.join(none)}: "
+                f"build or seed them there (rg build, rg seed), or name a host that has them")
+            return 1
     rc, run = l2_stream(cmd, env, out)
     rec = {"t": utc_now(), "word": "plan" if plan_only else "run", "cells": names, "hosts": hosts,
            "commit": meta["commit"], "classes_sha256": meta["classes_sha256"], "run": run, "rc": rc}

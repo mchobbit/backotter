@@ -15,11 +15,18 @@ Usage: sudo stacks-d11-compare.py --rustic RUSTIC_BKO --stick DIR --running DIR 
 
 For each vfat filesystem both backups hold, both snapshots' copies are restored (rustic-bko
 restore SNAP:PATH, as root: owners kept) into WORK/stick/PATH and WORK/running/PATH and
-recorded with fsmeta.py; the records must not differ but in atimes (fsmeta's differences:
-modes, owners, mtimes, names, content).  A vfat filesystem the running system mounts and the
-stick's backup lacks is a FAIL; one only the stick's has (D9's ESP copies, which nothing
+recorded with fsmeta.py; the records must not differ but in atimes and SELinux labels (E5
+below; fsmeta's differences: modes, owners, mtimes, names, content, xattrs).  A vfat
+filesystem the running system mounts and the stick's backup lacks is a FAIL; one only the stick's has (D9's ESP copies, which nothing
 mounts) is listed.  The mount options of each side are printed beside it.  Exit 0 when
 everything matches, 1 otherwise, 2 on bad usage.
+
+SELinux labels are not compared (the user's decision E5, 2026-12-10): vfat stores no
+extended attributes, so the label a running SELinux system reads on a vfat file is the one
+its policy's genfscon rule gives the whole mount (leap16: dosfs_t on every ESP path), which
+the kernel assigns at mount; the stick's opener loads no policy and records none.  Such
+differences are counted apart ("ignored") and printed, never a FAIL.  Every other xattr
+difference still counts.
 
 How to run it (on the farm, later: nothing here runs on the Mac), for a guest G with a vfat
 ESP (ubuntu26-luks, debian13-stack: two; ubuntu26-raid; leap16; not fedora44, a BIOS install
@@ -96,6 +103,21 @@ class Repo:
         return r.returncode == 0
 
 
+# fsmeta's kinds of difference a vfat filesystem's two copies may show and still match:
+# atimes (the restores read them), and the SELinux label (E5: vfat holds no xattrs; a running
+# SELinux system reads its policy's genfscon label, which the kernel assigns at mount).
+VFAT_IGNORED = ("selinux",)
+
+
+def vfat_differences(diff: dict[str, list[str]]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """fsmeta.differences' DIFF for a vfat filesystem's two copies, split into what counts
+    and what is ignored (atimes; VFAT_IGNORED)."""
+    counted, ignored = {}, {}
+    for k, v in diff.items():
+        (ignored if k.startswith("atime") or k in VFAT_IGNORED else counted)[k] = v
+    return counted, ignored
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--rustic", required=True)
@@ -154,9 +176,12 @@ def main() -> int:
             entry["verdict"] = "FAIL: restore"
             ok = False
             continue
-        diff = {k: v for k, v in fm.differences(recs["running"], recs["stick"]).items() if not k.startswith("atime")}
+        diff, ignored = vfat_differences(fm.differences(recs["running"], recs["stick"]))
         entry["paths"] = len(recs["running"])
         entry["differences"] = {k: {"count": len(v), "examples": v[:5]} for k, v in diff.items()}
+        entry["ignored"] = {k: len(v) for k, v in ignored.items() if not k.startswith("atime")}
+        for k, n in sorted(entry["ignored"].items()):
+            print(f"     ignored: {k} on {n} paths (vfat holds no xattrs: the running system's policy label)")
         if diff:
             ok = False
             entry["verdict"] = "FAIL"
@@ -165,7 +190,7 @@ def main() -> int:
                 print(f"     {k:18} {len(v):6}  e.g. {', '.join(repr(x) for x in v[:3])}")
         else:
             entry["verdict"] = "identical"
-            print(f"ok   {len(recs['running'])} paths identical (atimes aside)")
+            print(f"ok   {len(recs['running'])} paths identical (atimes and SELinux labels aside)")
     out["ok"] = ok
     if a.json:
         with open(a.json, "w") as f:

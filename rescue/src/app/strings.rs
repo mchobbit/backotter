@@ -770,34 +770,57 @@ impl GrowLvText<'_> {
 /// partition grown alone does.  UNUSED: what an MBR entry's reach still
 /// leaves unused.
 pub fn much_bigger_lv_text(diff: &str, x: &GrowLvText, part: (&str, &str), lv: (&str, &str), unused: Option<&str>) -> String {
+    much_bigger_lv_text_short(diff, x, part, lv, unused, 0)
+}
+
+/// `much_bigger_lv_text` with its last DROP sentences left out (1: "The
+/// other partitions stay ...", 2: "Grown alone ..." too), for a body that
+/// wouldn't fit the screen whole (long disk models, LV and partition
+/// names, the MBR wording): the figures and the rows say what matters.
+pub fn much_bigger_lv_text_short(diff: &str, x: &GrowLvText, part: (&str, &str), lv: (&str, &str), unused: Option<&str>, drop: usize) -> String {
     let how = match unused {
         None => "can grow to fill it".to_string(),
         Some(u) => format!("can grow as far as an MBR partition reaches, leaving {u} unused"),
     };
     let (a, b) = (format!("{}:", x.part), format!("{}:", x.mount));
     let w = a.chars().count().max(b.chars().count()) + 2;
-    format!(
-        "The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  Or the largest partition ({}) {how}, and {} with it:\n  {a:<w$}{} -> {}\n  {b:<w$}{} -> {}\nGrown alone, {} leaves {} its size: the new room stays free in {}.\nThe other partitions stay as they were either way.",
+    let mut t = format!(
+        "The partitions can stay as they were, with the extra {diff} left free at the end of the disk.  Or the largest partition ({}) {how}, and {} with it:\n  {a:<w$}{} -> {}\n  {b:<w$}{} -> {}",
         x.part,
         x.named(),
         part.0,
         part.1,
         lv.0,
         lv.1,
-        x.part,
-        x.mount,
-        x.vg()
-    )
+    );
+    if drop < 2 {
+        t += &format!("\nGrown alone, {} leaves {} its size: the new room stays free in {}.", x.part, x.mount, x.vg());
+    }
+    if drop < 1 {
+        t += "\nThe other partitions stay as they were either way.";
+    }
+    t
 }
 
 /// The third row: `Grow sda3 and / (vg/root) to fill the disk: / to 950 GB`.
+/// A list row is cut at `ROW_TEXT` columns, never wrapped: where it would
+/// be longer (ubuntu-vg/ubuntu-lv, nvme0n1p3), the LV's name goes first
+/// (the text above names it), then how far, so the new size stays seen.
 pub fn grow_lv_row(part: &str, m: &str, lv: &str, new: &str, short: bool) -> String {
-    if short {
-        format!("Grow {part} and {m} ({lv}) as far as it reaches: {m} to {new}")
-    } else {
-        format!("Grow {part} and {m} ({lv}) to fill the disk: {m} to {new}")
-    }
+    let how = if short { "as far as it reaches" } else { "to fill the disk" };
+    [
+        format!("Grow {part} and {m} ({lv}) {how}: {m} to {new}"),
+        format!("Grow {part} and {m} {how}: {m} to {new}"),
+        format!("Grow {part} and {m}: {m} to {new}"),
+    ]
+    .into_iter()
+    .find(|r| r.chars().count() <= ROW_TEXT)
+    .unwrap_or_else(|| format!("Grow {part} and {m}: {m} to {new}"))
 }
+
+/// The columns a list row's text has: the list's row less its "( ) "
+/// (widgets/list.rs).
+pub const ROW_TEXT: usize = crate::widgets::list::ROW_W as usize - 4;
 
 /// Review's line for `--fit SRC=fill-lv`: the partition and its LV.
 #[allow(clippy::too_many_arguments)]
@@ -1823,6 +1846,23 @@ mod tests {
         assert!(t.contains("Grown alone, sda3 leaves /home its size: the new room stays free in vg0."), "{t}");
         assert_eq!(grow_lv_row("sda3", "/", "vg/root", "950 GB", false), "Grow sda3 and / (vg/root) to fill the disk: / to 950 GB");
         assert_eq!(grow_lv_row("sda3", "/", "vg/root", "2.10 TB", true), "Grow sda3 and / (vg/root) as far as it reaches: / to 2.10 TB");
+        // Rows longer than a list row takes (review of 2026-12-10): the
+        // LV's name goes, then how far; the new size always stays.
+        assert_eq!(grow_lv_row("sda3", "/", "ubuntu-vg/ubuntu-lv", "948 GB", false), "Grow sda3 and / to fill the disk: / to 948 GB");
+        assert_eq!(grow_lv_row("nvme0n1p3", "/", "vg/root", "2.10 TB", true), "Grow nvme0n1p3 and / as far as it reaches: / to 2.10 TB");
+        assert_eq!(grow_lv_row("nvme0n1p3", "/srv/data", "data-vg/srv", "2.10 TB", true), "Grow nvme0n1p3 and /srv/data: /srv/data to 2.10 TB");
+        for (p, m, lv) in [("sda3", "/", "kali-vg/root"), ("nvme0n1p3", "/", "ubuntu-vg/ubuntu-lv"), ("nvme0n1p3", "/var/lib/docker", "vg/docker")] {
+            for short in [false, true] {
+                let r = grow_lv_row(p, m, lv, "2.10 TB", short);
+                assert!(r.chars().count() <= ROW_TEXT && r.ends_with(&format!("{m} to 2.10 TB")), "{r}");
+            }
+        }
+        // The body shortened: the last sentences go first.
+        let x = GrowLvText { part: "sda3", mount: "/", lv: "vg/root", luks: false };
+        let one = much_bigger_lv_text_short("500 GB", &x, ("465 GB", "965 GB"), ("450 GB", "950 GB"), None, 1);
+        assert!(one.ends_with("stays free in vg.") && !one.contains("The other partitions"), "{one}");
+        let two = much_bigger_lv_text_short("500 GB", &x, ("465 GB", "965 GB"), ("450 GB", "950 GB"), None, 2);
+        assert!(two.ends_with("/:     450 GB -> 950 GB"), "{two}");
         assert_eq!(
             grows_lv("sda3", "465 GB", "965 GB", "/", "vg/root", "450 GB", "950 GB", false),
             "sda3 grows from 465 GB to 965 GB, to fill the disk, and / (vg/root) from 450 GB to 950 GB with it, as you chose."

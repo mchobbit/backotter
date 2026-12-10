@@ -190,6 +190,15 @@ fn size_line(src: &Pair, c: &Disk, fit: bool, fill_lv: bool) -> (Option<String>,
     }
 }
 
+/// The body rows an 80x24 screen has above a three-row list, OK and its
+/// buttons (tests/screens/app-much-bigger-lv.txt fills them all).
+const LV_BODY_ROOM: usize = 11;
+
+/// Whether TEXT, wrapped as a dialog wraps it, fits `LV_BODY_ROOM`.
+fn lv_body_fits(text: &str) -> bool {
+    crate::text::wrap(&Clean::text(text, cap::PROBLEM), usize::from(crate::widgets::TEXT_W)).len() <= LV_BODY_ROOM
+}
+
 #[cfg(test)]
 pub(crate) fn size_line_for_test(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
     size_line(src, c, fit, false)
@@ -214,6 +223,10 @@ impl App {
             l.password_file = self.password.clone();
             l.snapshot = self.snap_arg();
         }
+        // Whatever secret the session holds now (a passphrase typed again
+        // after the wipe too): a committing run hands them to bko-holt's
+        // boot stage to wipe (holt_args, `--wipe-secret`).
+        l.wipe_secrets = super::sys::secret_files(&self.session.dir);
         l.luks_header_dir = self.headers.as_ref().filter(|(_, from)| *from == self.snap).map(|(d, _)| d.clone());
         // Each NAME once: bko-holt refuses a NAME given again with another
         // file (ext-audit 013).  A name in two groups takes the first
@@ -549,36 +562,7 @@ impl App {
         }
         text.push_str("\n\n");
         text.push_str(s::PUT_IT_ON);
-        let mut items = Vec::new();
-        let mut plain_items = Vec::new();
-        let mut blocked = Vec::new();
-        for (j, c) in offered.iter().enumerate() {
-            let name = disk_name(c.model.as_deref(), &c.node);
-            let serial = serial_of(c.serial.as_deref()).map(|x| format!("serial {x}")).unwrap_or_else(|| s::NO_SERIAL.to_string());
-            let (line, why) = size_line(&pair, c, self.fit_per_disk, self.fit_fill_lv);
-            // The serial on a row of its own when it doesn't fit beside
-            // the name: never cut.
-            let first = format!("{name:<24}{:>7}  {serial}", gb(c.size_bytes));
-            let mut rows = if first.chars().count() <= RADIO_ROW { vec![first] } else { vec![format!("{name:<24}{:>7}", gb(c.size_bytes)), format!("  {serial}")] };
-            // The rest indented, wrapped at the row's end, never cut.
-            for l in std::iter::once(contents(c)).chain(line.clone()) {
-                for w in crate::text::wrap(&Clean::text(&l, cap::PROBLEM), RADIO_ROW - 2) {
-                    rows.push(format!("  {}", w.as_str()));
-                }
-            }
-            items.push(Clean::text(&rows.join("\n"), cap::PROBLEM));
-            let short = match fits(c.size_for(&src)) {
-                Fits::MuchSmaller(_) | Fits::BeyondLimit => format!(": {}", s::MUCH_SMALLER),
-                Fits::Refused => format!(": {}", s::TOO_SMALL),
-                Fits::LittleSmaller(_) => format!(": {}", s::A_LITTLE_SMALLER),
-                Fits::LittleBigger(_) | Fits::MuchBigger => format!(": {}", s::BIGGER),
-                Fits::Same => String::new(),
-            };
-            plain_items.push(o(&format!("{name}, {}, {serial}{short}", gb(c.size_bytes))));
-            if let Some(w) = why {
-                blocked.push((j, Clean::text(&w, cap::PROBLEM)));
-            }
-        }
+        let (items, plain_items, blocked) = self.one_disk_rows(&pair, &offered);
         let mut after = Vec::new();
         for c in p.candidates.iter().filter(|c| c.refused.is_none() && c.target_of.as_deref().is_some_and(|t| t != src)) {
             let n = p.disks.iter().position(|d| Some(d.source.name.as_str()) == c.target_of.as_deref()).map_or(0, |k| k + 1);
@@ -606,8 +590,13 @@ impl App {
                 Answer::Ok(j) => {
                     let c = offered.get(j)?;
                     r.chosen = Some(j);
+                    let refused = self.lv_refused.len();
                     match self.take(ui, p, &pair, c) {
                         Ok(true) => return None,
+                        // A third row refused: its row says so now.
+                        Ok(false) if self.lv_refused.len() != refused => {
+                            (r.items, r.plain_items, r.blocked) = self.one_disk_rows(&pair, &offered);
+                        }
                         Ok(false) => continue,
                         Err(g) => return Some(g),
                     }
@@ -616,6 +605,46 @@ impl App {
                 a => return Some(Go::of(a)),
             }
         }
+    }
+
+    /// The rows of old disk PAIR's list, one per OFFERED disk: its
+    /// name, size and serial, what is on it and its size line, the plain
+    /// mode's row, and why a row can't be taken.  Built again when the
+    /// much bigger screen's third row was refused (`lv_refused`).
+    fn one_disk_rows(&self, pair: &Pair, offered: &[Disk]) -> (Vec<Clean>, Vec<Clean>, Vec<(usize, Clean)>) {
+        let src = &pair.source.name;
+        let mut items = Vec::new();
+        let mut plain_items = Vec::new();
+        let mut blocked = Vec::new();
+        for (j, c) in offered.iter().enumerate() {
+            let name = disk_name(c.model.as_deref(), &c.node);
+            let serial = serial_of(c.serial.as_deref()).map(|x| format!("serial {x}")).unwrap_or_else(|| s::NO_SERIAL.to_string());
+            let lv_ok = self.fit_fill_lv && !self.lv_refused.iter().any(|(a, b)| *a == pair.source.name && *b == c.node);
+            let (line, why) = size_line(pair, c, self.fit_per_disk, lv_ok);
+            // The serial on a row of its own when it doesn't fit beside
+            // the name: never cut.
+            let first = format!("{name:<24}{:>7}  {serial}", gb(c.size_bytes));
+            let mut rows = if first.chars().count() <= RADIO_ROW { vec![first] } else { vec![format!("{name:<24}{:>7}", gb(c.size_bytes)), format!("  {serial}")] };
+            // The rest indented, wrapped at the row's end, never cut.
+            for l in std::iter::once(contents(c)).chain(line.clone()) {
+                for w in crate::text::wrap(&Clean::text(&l, cap::PROBLEM), RADIO_ROW - 2) {
+                    rows.push(format!("  {}", w.as_str()));
+                }
+            }
+            items.push(Clean::text(&rows.join("\n"), cap::PROBLEM));
+            let short = match fits(c.size_for(src)) {
+                Fits::MuchSmaller(_) | Fits::BeyondLimit => format!(": {}", s::MUCH_SMALLER),
+                Fits::Refused => format!(": {}", s::TOO_SMALL),
+                Fits::LittleSmaller(_) => format!(": {}", s::A_LITTLE_SMALLER),
+                Fits::LittleBigger(_) | Fits::MuchBigger => format!(": {}", s::BIGGER),
+                Fits::Same => String::new(),
+            };
+            plain_items.push(o(&format!("{name}, {}, {serial}{short}", gb(c.size_bytes))));
+            if let Some(w) = why {
+                blocked.push((j, Clean::text(&w, cap::PROBLEM)));
+            }
+        }
+        (items, plain_items, blocked)
     }
 
     /// Candidate C taken for PAIR: true when it is (back to the
@@ -853,7 +882,15 @@ impl App {
             match (&lv, &new) {
                 (Some((lm, name, to)), Some(nw)) => {
                     let x = s::GrowLvText { part: &m, mount: lm, lv: name, luks: lv_luks };
-                    text.push_str(&s::much_bigger_lv_text(&diff, &x, (&old, nw), (&lv_old, &gb(*to)), unused.as_deref()));
+                    // Whole where it fits the screen beside the three
+                    // rows; else its last sentences go, never the figures.
+                    let head = std::mem::take(&mut text);
+                    for drop in 0..=2 {
+                        text = format!("{head}{}", s::much_bigger_lv_text_short(&diff, &x, (&old, nw), (&lv_old, &gb(*to)), unused.as_deref(), drop));
+                        if lv_body_fits(&text) {
+                            break;
+                        }
+                    }
                 }
                 _ => {
                     text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref(), unused.as_deref()));
@@ -907,6 +944,7 @@ impl App {
                         if let Some(why) = Self::fit_refusal(&fp, &src) {
                             lv = None;
                             lv_why = Some(why_short(&why));
+                            self.lv_refused.push((src.clone(), c.node.clone()));
                             break;
                         }
                         self.map_to(&src, c, Some((Fit::FillLv, true)));
@@ -932,6 +970,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The much bigger screen's body with its third row (review of
+    /// 2026-12-10): rescue-screens.md's own case whole; long models, an
+    /// Ubuntu LV on NVMe inside LUKS and the MBR wording drop the last
+    /// sentences, and then fit.
+    #[test]
+    fn the_lv_body_fits_the_screen() {
+        let body = |old: &str, new: &str, x: &s::GrowLvText, unused: Option<&str>, drop: usize| {
+            let mut t = s::was_is(1, old, "500 GB", new, "2.50 TB", "2.00 TB", false);
+            t.push_str("\n\n");
+            t + &s::much_bigger_lv_text_short("2.00 TB", x, ("465 GB", "2.20 TB"), ("448 GB", "2.10 TB"), unused, drop)
+        };
+        let x = s::GrowLvText { part: "sda3", mount: "/", lv: "vg/root", luks: true };
+        assert!(lv_body_fits(&body("Samsung SSD 870 EVO 500GB", "CT1000P3PSSD8", &x, None, 0)));
+        let x = s::GrowLvText { part: "nvme0n1p3", mount: "/", lv: "ubuntu-vg/ubuntu-lv", luks: true };
+        let (old, new) = ("Samsung SSD 990 PRO with Heatsink 2TB", "WD_BLACK SN850X HS 4000GB with Heatsink");
+        assert!(!lv_body_fits(&body(old, new, &x, Some("80.0 GB"), 0)));
+        assert!((0..=2).any(|d| lv_body_fits(&body(old, new, &x, Some("80.0 GB"), d))));
+    }
 
     #[test]
     fn contents_and_refusals_in_words() {

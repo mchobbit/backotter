@@ -72,6 +72,11 @@ pub struct Load {
     pub repo: Option<String>,
     pub password_file: Option<PathBuf>,
     pub key_files: Vec<(String, PathBuf)>,
+    /// `--wipe-secret FILE`, a committing run's only: the session's secret
+    /// files (`sys::secret_files`), which bko-holt's boot stage zeroes and
+    /// removes with its own keys, before anything runs from the restored
+    /// system (holt-json.md's open question 25).
+    pub wipe_secrets: Vec<PathBuf>,
     pub map: Vec<(String, String)>,
     pub erase: Vec<String>,
     /// `--only-disk DISK`: from Review's plan on, each disk confirmed
@@ -103,6 +108,7 @@ impl Load {
             repo: None,
             password_file: None,
             key_files: Vec::new(),
+            wipe_secrets: Vec::new(),
             map: Vec::new(),
             erase: Vec::new(),
             only_disk: Vec::new(),
@@ -261,6 +267,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             }
             // Lock 1: never in a dry run, whatever was asked.
             if l.commit && !dry_run {
+                for f in &l.wipe_secrets {
+                    v.extend([os("--wipe-secret"), f.as_os_str().to_owned()]);
+                }
                 v.push(os("--commit"));
             }
             v

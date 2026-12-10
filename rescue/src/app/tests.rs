@@ -80,6 +80,8 @@ struct Seen {
     offs: Vec<String>,
     /// Each load's --luks-header-dir, in order (None: it had none).
     header_dirs: Vec<Option<String>>,
+    /// Each load's `--wipe-secret` files (holt_args), left out of the match.
+    wipe_secrets: Vec<Vec<String>>,
     /// The stick's partition's room, statvfs's (free, cluster), when not
     /// 1 GiB in 4 KiB clusters; with `room_unread`, none can be read.
     room: Option<(u64, u64)>,
@@ -519,8 +521,9 @@ impl Fake {
         }
     }
 
-    /// call(), its --luks-header-dir left out of the match and kept as
-    /// seen.
+    /// call(), its --luks-header-dir and every --wipe-secret (the
+    /// session's secret files, as many as it holds then) left out of the
+    /// match and kept as seen.
     fn call_seen(&mut self, a: &[String]) -> Option<PathBuf> {
         let mut a = a.to_vec();
         let at = a.iter().position(|x| x == "--luks-header-dir");
@@ -528,6 +531,12 @@ impl Fake {
         if let Some(i) = at {
             a.drain(i..i + 2);
         }
+        let mut wiped = Vec::new();
+        while let Some(i) = a.iter().position(|x| x == "--wipe-secret") {
+            wiped.push(a[i + 1].clone());
+            a.drain(i..i + 2);
+        }
+        self.seen.borrow_mut().wipe_secrets.push(wiped);
         self.call(&a)
     }
 
@@ -1849,7 +1858,12 @@ fn the_lv_rows_branches() {
     assert_eq!(t.app.fit, vec![("sda".to_string(), holt_args::Fit::Fill, true)]);
     assert!(holt_lines(&t).iter().skip(1).all(|(l, _)| l.contains("--fit sda=fill") && !l.contains("fill-lv")));
     // The Crucial 2 TB: the third row chosen, its second plan refuses it.
-    let (t, ui) = run(true, vec![Pick(0), Pick(1), Pick(2), P, Reply::Quit]);
+    let (t, ui) = run(true, vec![Pick(0), Pick(1), Pick(2), P, Back, Reply::Quit]);
+    // Back on the list, the refused third row's disk says sda3 grows, as
+    // with no third row (rescue-screens.md), the others / as before.
+    let after = ui.flat("Old disk 1 of 2: where does it go?", 1);
+    assert!(after.contains("1.50 TB bigger: left free, or sda3 grows (you choose)"), "{after}");
+    assert!(!after.contains("1.50 TB bigger: left free, or / grows"), "{after}");
     let again = ui.flat("This disk is much bigger", 1);
     assert!(again.contains("The system partition (/) keeps its size: bko-holt says vg/root is the origin of a snapshot, and version 1 grows a linear LV"), "{again}");
     assert!(!again.contains("the volume group vg grows by"), "{again}");
@@ -3187,11 +3201,33 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
     assert_eq!(runs.len(), 3, "{runs:#?}");
     assert!(runs[0].contains(" --password-file ") && runs[0].contains(" --key-file md1_crypt="), "{runs:#?}");
+    // The run hands bko-holt's boot stage every secret file to wipe with
+    // its own keys (--wipe-secret): gone before the chroot, whatever this
+    // session is doing then.
+    let dir = t.app.session.dir.display().to_string();
+    assert!(runs[0].ends_with(&format!(" --wipe-secret {dir}/k0 --wipe-secret {dir}/password --commit")), "{runs:#?}");
     for r in &runs[1..] {
-        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot "] {
+        for w in [" --repo ", " --password-file ", " --key-file ", " --snapshot ", " --wipe-secret "] {
             assert!(!r.contains(w), "{w}: {r}");
         }
     }
+}
+
+#[test]
+fn the_secrets_gone_disks_moved_goes_back_to_the_password() {
+    // After the wipe, Try again's plan writes a disk not confirmed: the
+    // help's Disks leads to the repository's password, as Review's fixes
+    // do then (a new Review needs it), never to Disks with none.
+    let mut t = restore_t("app-rec-wiped-moved", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, B(B_FIX), Reply::Quit]]));
+    let _ = t.app.run(&mut ui);
+    let titles = ui.titles();
+    let at = titles.iter().position(|x| x == "Problem: the disks changed").unwrap_or_else(|| panic!("{titles:?}"));
+    assert!(t.app.secrets_wiped && t.app.restore.is_none() && t.app.resume.is_none(), "{titles:?}");
+    assert_eq!(titles[at + 1..], ["The backup password".to_string()], "{titles:?}");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "nothing more started: {:#?}", seen.started);
+    assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into()]), "{:?}", seen.loads);
 }
 
 #[test]
@@ -3226,6 +3262,9 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-status".into(), "33-plan".into(), "34-boot".into(), "35-close".into()]), "{:?}", seen.loads);
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
     assert!(runs[1].contains(" --only boot ") && runs[1].contains(" --key-file md1_crypt=") && !runs[1].contains(" --password-file "), "{runs:#?}");
+    // The passphrase typed again goes with the next boot stage's keys.
+    assert_eq!(runs[1].matches(" --wipe-secret ").count(), 1, "{runs:#?}");
+    assert!(!runs[1].contains("/password "), "{runs:#?}");
     drop(seen);
     assert_eq!(secrets_left(&t), Vec::<String>::new());
     assert!(t.app.keys.is_empty() && t.app.key_retry.is_none());

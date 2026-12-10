@@ -632,17 +632,23 @@ screen: the type system says so.
     a restarted bko-rescue removes key files only once load's process is
     gone, not at its own start.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
-    question 25; approved 2026-12-10 by the user, built 2026-12-10): once
-    the boot stage's key steps ran, at the look that reads the event and
-    before anything runs from the restored system, the session's
-    `password`, `recovery-password`, `ssh-key` and every `kN` (and an
-    attached earlier session's) are wiped (`sys::wipe_secrets`) and
-    forgotten.  Try again and Install without an entry then pass none of
+    question 25; approved 2026-12-10 by the user, built 2026-12-10): every
+    committing run hands bko-holt the session's `password`,
+    `recovery-password`, `ssh-key` and every `kN` there as `--wipe-secret
+    FILE` (`sys::secret_files`), and bko-holt's boot stage wipes them with
+    its own keys right after its key steps, so they are gone before
+    anything runs from the restored system whatever bko-rescue is doing
+    then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
+    of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
+    them is left (and an attached earlier session's:
+    `sys::wipe_secrets`) and forgets them; that look comes only when the
+    progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close; a
     passphrase their new plan still asks for (`key_needed`, bko-holt's
     `keys.done` gone) is asked for again, only that one, typed once, and
     wiped again at that run's `keys_done`.  A Review fix after the wipe
-    starts again from the password.  `h/` (the LUKS2 headers) stays.
+    starts again from the password, and so does Disks from "the disks
+    changed" (review of 2026-12-10).  `h/` (the LUKS2 headers) stays.
   - The RAM directory: `/run/bko-rescue` on Linux, `/var/run/bko-rescue` on
     the BSDs and illumos (OpenBSD's `/var` is an mfs, per its checks.sh;
     *Check* the others), and on Haiku ui.md's open question 4.

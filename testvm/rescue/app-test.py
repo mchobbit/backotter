@@ -898,9 +898,11 @@ def test_restore_fail_help_try_again():
 
 
 def test_restore_wiped_try_again():
-    """holt-json.md's open question 25: the run's keys_done in boot wipes the
-    password and passphrase files while the fake waits (its "wiped"
-    lines), then boot fails; Try again passes no secret and asks for none."""
+    """holt-json.md's open question 25: the run hands bko-holt its password
+    and passphrase files (--wipe-secret), which the boot stage wipes before
+    its keys_done (the fake's "holt_wiped" lines), so they are gone at
+    keys_done itself, nothing waiting for bko-rescue (its "wiped" lines);
+    then boot fails; Try again passes no secret and asks for none."""
     r = Run("restore-wiped", holt="app-rec-wiped", fake_mount=True, state=True)
     d = r.d
     rec_to_review(r)
@@ -916,7 +918,10 @@ def test_restore_wiped_try_again():
     given = {k["path"] for k in first["keys"]}
     wiped = {l["wiped"] for l in ls if "wiped" in l}
     check(len(given) == 2 and given <= wiped, "wiped: the password and k0 gone at keys_done (%s of %s)" % (sorted(wiped), sorted(given)))
-    check(not [l for l in ls if "not_wiped" in l], "wiped: none left after keys_done")
+    check(not [l for l in ls if "not_wiped" in l], "wiped: none left at keys_done")
+    check(set(first.get("wipe_secrets", [])) >= given, "wiped: the run names them --wipe-secret (%s)" % first.get("wipe_secrets"))
+    holt = {l["holt_wiped"] for l in ls if "holt_wiped" in l}
+    check(given <= holt, "wiped: bko-holt's boot stage wiped them (%s)" % sorted(holt))
     again = [c["argv"] for c in load_calls(r)][-4:]
     check(all(not any(w in a for w in ("--repo", "--password-file", "--key-file", "--snapshot")) for a in again),
           "wiped: Try again's status, plan, boot and close pass no secret (%s)" % [a[3:5] for a in again])

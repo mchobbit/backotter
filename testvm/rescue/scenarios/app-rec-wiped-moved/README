@@ -1,0 +1,5 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:
+app-rec-wiped's run (the secrets wiped at keys_done), its Try again's plan with vdb
+another disk (16.1 GB, not the 12.9 GB confirmed on Review).  bko-rescue runs
+nothing more: 31-boot and the rest are never answered.
+Open question 25: Disks then goes back to the repository's password.

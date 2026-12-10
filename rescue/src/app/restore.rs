@@ -1444,6 +1444,7 @@ impl App {
             return None;
         }
         let mut need: Vec<String> = p.problems_in(KEYS_ASKED_AGAIN).filter_map(|x| x.name.clone()).collect();
+        need.sort();
         need.dedup();
         if need.is_empty() || need.iter().all(|n| self.keys.iter().any(|(_, names, _)| names.contains(n))) {
             return None;
@@ -1471,6 +1472,13 @@ impl App {
         let g = self.problem(ui, p);
         if matches!(g, Go::BackTo(_)) {
             self.forget_review();
+            // After the wipe (open question 25) a new Review needs the
+            // repository's password again: from there, as `fix_review`'s
+            // Disks does.
+            if self.secrets_wiped {
+                self.resume = None;
+                return Go::BackTo(Step::Repository);
+            }
         }
         g
     }

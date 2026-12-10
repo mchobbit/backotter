@@ -835,6 +835,24 @@ pub fn is_secret_name(name: &str) -> bool {
     SECRET_NAMES.contains(&name) || name.strip_prefix('k').is_some_and(|d| !d.is_empty() && d.len() <= 6 && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The secret files (`is_secret_name`) at the top of the session directory
+/// DIR, by name: what a run that may reach the boot stage hands bko-holt
+/// as `--wipe-secret`, so they are gone before the first chroot whatever
+/// bko-rescue is doing then (holt-json.md's open question 25, review of
+/// 2026-12-10).
+pub fn secret_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| is_secret_name(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 /// Every secret file (`is_secret_name`) at the top of the session
 /// directory DIR wiped, as `wipe_file` does, once the boot stage's key
 /// steps are done (`keys_done`, approved 2026-12-10 by the user): before

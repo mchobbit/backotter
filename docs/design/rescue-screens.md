@@ -5,7 +5,8 @@ Status: Approved 2026-12-09 by the user as it stands, with that day's answers
 question 5's dry-run figures) to be folded in as they are built.  36, 38,
 40 and 5's figures are built and folded in (2026-12-09: "Too small for the
 data", "Commands", "9. Restore", "Cancel?", "10a. Done", "10b. Failure");
-37's later step is not built yet.  Draft
+37's later step ("A much bigger disk: grow an LV too") is built
+(2026-12-10).  Draft
 2026-11-24, revised after review on 2026-11-23 and after the user's decisions
 of 2026-11-24.
 Mock-ups for RT11 and RT12 of rescue-tui.md.
@@ -1129,7 +1130,7 @@ Old disk 1 put on the CT1000P3PSSD8, 500 GB bigger.
   to 965 GB, to fill the disk, as you chose.  / keeps its size: the new
   room is left inside sda3."  (holt-json.md's open question 37: the
   later step that grows the LV too is "A much bigger disk: grow an LV
-  too" below, not built.)  The little bigger offer is worded the same
+  too" below, built 2026-12-10.)  The little bigger offer is worded the same
   way.
 - Where an MBR entry's reach stops the grow short of the disk's end
   (`grow.unused_bytes`), the body says "can grow as far as an MBR
@@ -1212,7 +1213,16 @@ screen as above, where sda3 holds LVM and `/` is the linear LV vg/root,
   it reaches: / to N".
 - The list row, once chosen or while open: "500 GB bigger: left free, or
   / grows (you choose)", as where the partition's filesystem grows; with
-  `mount_stays` and no third row it stays "or sda3 grows".
+  `mount_stays` and no third row it stays "or sda3 grows", and so it says
+  again once the third row's second plan refused it (`lv_refused`, the
+  list's rows made anew: review of 2026-12-10).
+- A row is cut at the list's width (62 columns of text), never wrapped:
+  where the third row would be longer (ubuntu-vg/ubuntu-lv, nvme0n1p3) it
+  drops "(vg/lv)", then how far, never the new size ("Grow nvme0n1p3 and /
+  as far as it reaches: / to 2.10 TB").  A body longer than the screen's
+  11 rows beside three rows (long disk models, the MBR wording) drops
+  "The other partitions stay as they were either way.", then the "Grown
+  alone" sentence; the figures stay (review of 2026-12-10).
 - The little bigger offer (10 % or less) stays partition-only
   (holt-json.md's 37e).
 - Tests (phase B): strings' `a_grow_says_how_far_and_what_stays` gains the

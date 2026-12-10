@@ -358,6 +358,11 @@ pub struct App {
     /// Its api document lists `fit_fill_lv` (open question 37): it takes
     /// `--fit SRC=fill-lv`, the much bigger screen's third row.
     pub(crate) fit_fill_lv: bool,
+    /// The (old disk, chosen disk) pairs whose third row the second plan
+    /// refused (`much_bigger`): their list row names the partition again,
+    /// as with no third row (rescue-screens.md).  Forgotten with the
+    /// disks.
+    pub(crate) lv_refused: Vec<(String, String)>,
     /// Its api document lists `layouts_since` (open question 32): its
     /// `stick --json` passes each machine's `layouts_since` on.  Without
     /// it, a machine's row has none whatever its system.json says, so the
@@ -449,6 +454,7 @@ impl App {
             snapshot_layouts: false,
             fit_per_disk: false,
             fit_fill_lv: false,
+            lv_refused: Vec::new(),
             holt_since: false,
             restore: None,
             attach: Vec::new(),
@@ -799,6 +805,7 @@ impl App {
         self.plan = None;
         self.map.clear();
         self.fit.clear();
+        self.lv_refused.clear();
         self.reformat.clear();
         self.accept_empty.clear();
         self.status = None;

@@ -87,6 +87,8 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-rec-moved      app-rec-fail, its Try again's and Install without an
                      entry's plans with vdb another disk (16.1 GB, not the
                      12.9 GB confirmed): bko-rescue writes nothing more
+  app-rec-wiped-moved app-rec-moved after the wipe (open question 25): Try
+                     again's plan moved; Disks goes back to the password
   app-rec-nonext     app-rec-moved's failure, its Try again's status with Go on
                      refused and no next stage (open question 41): bko-holt's
                      reason shown, nothing run
@@ -630,6 +632,20 @@ def moved():
     write(scen, "30-status", load("status", KEY, MAPS, 0, only=True), status_after_restore())
     write(scen, "33-plan", load("plan", KEY, MAPS, 0, removable=True, only=True), moved_plan())
     open(os.path.join(SC, scen, "README"), "w").write(readme)
+    # The same after the wipe (open question 25): Try again's plan moved,
+    # and Disks goes back to the repository's password, which the new
+    # Review needs (review of 2026-12-10).
+    scen = "app-rec-wiped-moved"
+    restore_base(scen)
+    write(scen, "20-restore", load("close", KEY, MAPS, 2, commit=True), exit=1,
+          events=stream(with_wipe(failed_boot()), "Built: app-rec-fail's run with bko-holt's wipe and keys_done in boot (open question 25)."),
+          stderr="bko-holt load: boot: grub-install failed (exit status: 1)\n")
+    write(scen, "30-status", load("status", (), MAPS, 0, only=True, wiped=True), status_after_restore())
+    write(scen, "31-plan", load("plan", (), MAPS, 0, only=True, wiped=True), moved_plan())
+    open(os.path.join(SC, scen, "README"), "w").write(
+        readme.replace("app-rec-fail, its Try again's and Install without an entry's plans",
+                       "app-rec-wiped's run (the secrets wiped at keys_done), its Try again's plan")
+        + "Open question 25: Disks then goes back to the repository's password.\n")
 
 
 def nonext():

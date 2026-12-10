@@ -2872,7 +2872,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         rc, out = feed_tool(vm, case, who, args, feed)
         expect_checks(res, case, who, rc, out, expect, refusal, guest_secrets(gdir) + (secrets or []))
         after = vm.root(HASHES, 3600).stdout
-        res.check(case, before.count("BKOS1D") == len(run) + sum(" serial=BKOS1D" in " ".join(d) for d in extra or [])
+        res.check(case, before.count("BKOS1D") == len(run) + sum(any("serial=BKOS1D" in x for x in d) for d in extra or [])
                   and after == before, f"{who}: every attached disk hashes the same before and after (sha256 in the stick)")
         closed_checks(vm, res, case, who, state)
         if expect != "REFUSED":
@@ -3114,9 +3114,8 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     stack_run(a, res, case, "rocky10-raid5", drop=(0, 1), expect="REFUSED", refusal=r"won't start without forcing it")
     # An ext4 that nothing mounts: a GPT disk of its own, serial BKOS1D9.
     ext = f"{w}/q38-uncovered.raw"
-    if os.path.exists(ext):
-        os.remove(ext)
-    os.truncate(ext, 256 << 20)
+    with open(ext, "wb") as f:  # a fresh sparse file (os.truncate alone never creates one)
+        f.truncate(256 << 20)
     subprocess.run([SGDISK, "-n", "1:2048:0", "-t", "1:8300", ext], check=True, capture_output=True)
     subprocess.run([shutil.which("mkfs.ext4") or "/sbin/mkfs.ext4", "-q", "-F", "-L", "bko-q38", "-E",
                     "offset=1048576", ext, "200M"], check=True, capture_output=True)

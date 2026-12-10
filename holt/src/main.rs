@@ -107,7 +107,9 @@ records and says so under \"warnings\".
                   encrypted partitions; `all` for every LUKS2 container
                   (LUKS1 ones are left to load, which makes them anew)
   --luks-header-dir DIR
-                  where those header files go (default /run/bko-holt/luks-headers);
+                  where those header files go (default /run/bko-holt/luks-headers):
+                  a directory of yours, under directories only root or you
+                  can change, none sticky (never under /tmp); made 0700;
                   keep them with the dump: load looks beside it, or in its
                   --luks-header-dir; the backup keeps them in the snapshot at
                   /.bko-holt/luks-headers, where `bko-holt luks-headers` reads them

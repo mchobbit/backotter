@@ -1721,7 +1721,17 @@ in the environment, in a document or in an event.  Only their paths do.
     ino), `recovery-key-file`'s status line goes to standard error, so
     that stream carries the key alone.
 12. **The LUKS2 headers a dump kept** are key material too: with an old
-    passphrase, a header opens its volume.  `luks-headers` writes them
+    passphrase, a header opens its volume.  `dump` writes them into
+    `--luks-header-dir DIR` (default /run/bko-holt/luks-headers) only when
+    DIR is a real directory (not a link) of bko-holt's effective user,
+    made 0700 through its own descriptor (ext-audit 004), and, as sshd's
+    StrictModes asks of a key file (the user's decision, 2026-12-06),
+    every directory above it on its canonical path up to / (with
+    `--sysroot ROOT`, up to ROOT) is owned by root or that user, writable
+    by neither its group nor others, and not sticky: never under /tmp.
+    The directories above are checked before anything is made and again
+    after; else that header isn't kept, and the warning names the first
+    directory that failed.  `luks-headers` writes them
     only to a new 0700 DIR, each 0600 (open question 12); bko-rescue's DIR
     is `h/` in its session's directory, and it wipes them as it wipes the
     key files (each zeroed to its length, then unlinked; the session's

@@ -705,7 +705,7 @@ def floor_part(a, runner, img, defaults, say):
     hi, lo = 2048, FLOOR_LO
     if not boot("uefi")(hi):
         hi, lo = 4096, 2048
-    fu, tu = bisect_floor(boot("uefi"), lo, hi, FLOOR_STEP)
+    fu, tu = bisect_floor(boot("uefi"), lo, hi, FLOOR_STEP, hi_passed=hi == 2048)
     res = {"uefi": fu, "uefi_tried": tu}
     if fu is None:
         res.update(floor_mib=None, why="no floor up to 4096 MiB under uefi")

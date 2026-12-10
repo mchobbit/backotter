@@ -412,6 +412,7 @@ class Run(test_rg.Base):
         with open(os.path.join(plan["out"], "results.json")) as f:
             res = json.load(f)
         self.assertEqual(res["floor"]["floor_mib"], 704)
+        self.assertEqual([r["hw"]["ram_mib"] for r in res["floor_boots"]].count(2048), 1)   # (booted once)
         self.assertEqual(res["floor_used"], 704)
         self.assertEqual({k: v["outcome"] for k, v in res["profiles"].items()},
                          {"p02": "PASS", "p05": "PASS", "p15": "PASS", "bad-ram": "XFAIL"})

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1, RG1-2, RG1-3).
+"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1..RG1-4).
 
 Unpromoted test images, built in a directory of their own, never in images/P.
 
@@ -21,6 +21,12 @@ Unpromoted test images, built in a directory of their own, never in images/P.
     rg [--host H] l1 P        [--label L] [--tree T] [--real | --set DIR] [--parts floor,profiles,release,modes]
                                [--profiles all|NAME,...] [--all-rows] [--floor-mib N] [--width W] [--mem M]
                                [--timeout S] [--run RUN] [--dry-run]
+    rg l2 list                [--check | --write] [--json]
+    rg l2 tree                [--label L] [--commit C] [--notes DIR] [--dry-run]
+    rg [--host H] l2 pin P... [--label L] [--tree T] [--dry-run]
+    rg l2 plan CELL...        --hosts H,H [--label L] [--tree T] [--notes DIR] [--json] [--pin] [--dry-run]
+    rg l2 run CELL...         --hosts H,H [--label L] [--tree T] [--notes DIR] [--harness-stop N] [--no-pin]
+                               [--dry-run]
 
 The world, on each host that builds or tests (L: the farm-claim label, default
 FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
@@ -90,6 +96,23 @@ default entry on the screen, uefi and bios: screendumps, the keyboard, the seria
 on Linux and FreeBSD) and modes (Linux: boot-modes.sh's 18 modes).  Records in rg-L/out/l1/RUN/P/,
 a line in rg-L/out/l1.jsonl; the real images/P compared around it (exit 7).  Exit 0 PASS, 1 not.
 l1.py's header says more.
+
+`l2` (rescuegrind1.md §4.2, L2: restore breadth; build step RG1-4) runs HoltTest2's `+img`
+cells (the image as the rescuer, judged by judge.py and fsmeta.py) for the sources beyond
+ImgTest2's panel, by t2 itself in the isolated t2 world, with no edit to anything a real cell
+keys on.  `l2 list` is l2.py's: which sources each image can rescue (img-wide.tsv; --check
+holds it to the specs).  `l2 tree` makes the overlay clone NOTES/t2-tree (a `git clone --shared`
+of this checkout at --commit, never this checkout) whose classes.json, uncommitted, widens
+holt.img_panel by the list's wide sources: t2 takes GUEST+img only for img_panel's guests and
+reads classes.json from its own checkout, and no holt cell keys on classes.json.  `l2 pin P`
+(on a host, from --tree there) pins the grind's test images in the isolated HOST_ROOT with the
+grind world as T2_WORK, so the pin's bko-holt is the grind's (the image's own), not the real
+holt-bin's.  `l2 plan|run CELL...` (CELL: a source, SOURCE+img, a platform or all; wide or
+panel sources only) pins on each --hosts host (run; plan with --pin) and runs the clone's `t2
+HoltTest2 SOURCE+img... [plan] --hosts H,H [--harness-stop 4]` with `rg t2 env`'s roots set by
+rg (the shell's T2_* dropped); a line in NOTES/out/l2.jsonl.  The run's rows and run dir are
+the isolated world's; its code copy goes to the hosts' t2 copy root under the clone's own id
+(COMMIT.dHASH: the overlay is a dirty file).
 
 --dry-run prints the guard's verdict, the environment and the command a build
 would use, and runs nothing.  --host H runs the subcommand on H (testvm/hosts.json's
@@ -1241,6 +1264,276 @@ def t2_init(label, notes=None, real_mac=None, reseed=False, out=say):
     return 0
 
 
+# --- L2: restore breadth (rescuegrind1.md §4.2; build step RG1-4) ----------------------------
+
+# What a caller's environment may hold that would point t2 at the real world, or change a run:
+# rg l2 sets the isolated roots itself, from the label, whatever the shell has.
+L2_SCRUB = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_IMAGES", "T2_WORK", "T2_LEDGER", "T2_COPY_ROOT",
+            "T2_HARNESS_STOP", "T2_UNHOLD", "T2_RUN", "T2_CELLS")
+L2_RUN_ID = re.compile(r"\bt2h-\d{8}T\d{4}-[0-9a-f]{4}\b")
+L2_CLASSES = os.path.join("testvm", "test2", "classes.json")
+
+
+def l2_mod():
+    """testvm/rescuegrind/l2.py beside rg: L2's list and overlay."""
+    return _load(os.path.join(HERE, "l2.py"), "rg_l2")
+
+
+def l2_paths(label, notes=None):
+    """The overlay clone (a controller's: beside the isolated MAC_ROOT) and its record."""
+    notes = expand(notes or f"~/backotter-work/rg-{label}")
+    return {"notes": notes, "tree": os.path.join(notes, "t2-tree"), "meta": os.path.join(notes, "t2-tree.json"),
+            "jsonl": os.path.join(notes, "out", "l2.jsonl")}
+
+
+def git_out(args, cwd):
+    p = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        raise Refused(f"git -C {cwd} {' '.join(args)}: {(p.stderr or p.stdout).strip()[:300]}")
+    return p.stdout.rstrip("\n")   # (not strip(): status --porcelain's first column may be a space)
+
+
+def git_objects(repo):
+    """REPO's object store (the common one: a worktree's too), resolved."""
+    d = git_out(["rev-parse", "--git-common-dir"], repo)
+    return os.path.realpath(os.path.join(repo, d, "objects"))
+
+
+def guard_l2_tree(tree, repo):
+    """The overlay clone is never REPO (the shared checkout), nor in or above it, never a link;
+    one that is there must be rg's own (git clone --shared of REPO: its alternates name REPO's
+    objects).  rg l2 tree checks out and cleans it by force: nobody else's work may be there."""
+    if _related(os.path.realpath(tree), os.path.realpath(repo)) or _related(os.path.abspath(tree), os.path.abspath(repo)):
+        raise Refused(f"{tree} is, holds or lies in the checkout {repo}: the overlay clone is a tree of its own")
+    if not os.path.lexists(tree):
+        return
+    if os.path.islink(tree) or not os.path.isdir(tree):
+        raise Refused(f"{tree} is there and is not a directory of its own")
+    alt = os.path.join(tree, ".git", "objects", "info", "alternates")
+    try:
+        with open(alt, encoding="utf-8") as f:
+            names = [os.path.realpath(x.strip()) for x in f if x.strip()]
+    except OSError:
+        raise Refused(f"{tree} is there but is no clone rg l2 tree made (no {alt}): move it away") from None
+    if git_objects(repo) not in names:
+        raise Refused(f"{tree} borrows no objects from {repo} ({alt}): not rg l2 tree's clone of it")
+
+
+def l2_tree(label, commit="HEAD", notes=None, repo=REPO, dry=False, out=say):
+    """The overlay clone at COMMIT: a `git clone --shared` of REPO (made once) under the notes
+    dir, checked out detached, cleaned, its testvm/test2/classes.json the commit's with holt.img_panel
+    widened by l2.py's wide sources (uncommitted: the only difference from the commit).  Its t2
+    is what `rg l2 plan|run` run.  Nothing in REPO is written."""
+    m = l2_mod()
+    p = l2_paths(label, notes)
+    tree = p["tree"]
+    guard_l2_tree(tree, repo)
+    full = git_out(["rev-parse", "--verify", f"{commit}^{{commit}}"], repo)
+    if dry:
+        out(f"overlay clone: {tree} ({'there' if os.path.isdir(tree) else 'to be cloned --shared from ' + repo})")
+        out(f"commit: {full}; classes.json: holt.img_panel widened by l2.py's wide sources, nothing else")
+        return 0
+    if not os.path.lexists(tree):
+        os.makedirs(p["notes"], exist_ok=True)
+        r = subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", repo, tree],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            raise Refused(f"git clone --shared {repo} {tree}: {(r.stderr or r.stdout).strip()[:300]}")
+        guard_l2_tree(tree, repo)
+    git_out(["checkout", "--quiet", "--force", "--detach", full], tree)
+    git_out(["clean", "-qfdx"], tree)
+    cpath = os.path.join(tree, L2_CLASSES)
+    with open(cpath, encoding="utf-8") as f:
+        base = json.load(f)
+    try:
+        rows = m.derive(tree)
+        text = m.dumps(m.overlay(base, rows))
+    except m.L2Error as e:
+        raise Refused(f"the overlay of {full[:12]}: {e}") from e
+    with open(cpath, "w", encoding="utf-8") as f:
+        f.write(text)
+    st = [x for x in git_out(["status", "--porcelain", "--untracked-files=all", "--ignored"], tree).splitlines() if x.strip()]
+    if st != [f" M {L2_CLASSES}"]:
+        raise Refused(f"{tree} differs from {full[:12]} by more than the overlay: {st[:5]}")
+    wide = m.wide_by_plat(rows)
+    meta = {"t": utc_now(), "commit": full, "repo": repo, "tree": tree,
+            "classes_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "wide": {q: len(v) for q, v in wide.items()}}
+    tmp = f"{p['meta']}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, p["meta"])
+    out(f"{tree}: {full[:12]} with the overlay: " + ", ".join(f"{q} +{n}" for q, n in meta["wide"].items() if n))
+    return 0
+
+
+def l2_check_tree(p):
+    """The overlay clone as rg l2 tree left it (its record, HEAD, classes.json's sha256, no other
+    change), else refused: `rg l2 tree` first."""
+    try:
+        with open(p["meta"], encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        raise Refused(f"no overlay clone ({p['meta']}): rg l2 tree first") from None
+    tree = p["tree"]
+    guard_l2_tree(tree, meta.get("repo") or REPO)
+    head = git_out(["rev-parse", "HEAD"], tree)
+    if head != meta.get("commit"):
+        raise Refused(f"{tree} is at {head[:12]}, its record says {str(meta.get('commit'))[:12]}: rg l2 tree again")
+    if sha256_file(os.path.join(tree, L2_CLASSES)) != meta.get("classes_sha256"):
+        raise Refused(f"{tree}'s classes.json is not the overlay rg l2 tree wrote: rg l2 tree again")
+    st = [x for x in git_out(["status", "--porcelain", "--untracked-files=all"], tree).splitlines() if x.strip()]
+    if st != [f" M {L2_CLASSES}"]:
+        raise Refused(f"{tree} has changes beyond the overlay: {st[:5]}: rg l2 tree again")
+    return meta
+
+
+def l2_rows(m, tree, commit):
+    """l2.py's list for the clone's commit: from the commit's own classes.json (the clone's is the
+    overlay, in which every wide source is a panel one) and the clone's holt/spec.json."""
+    try:
+        classes = json.loads(git_out(["show", f"{commit}:{L2_CLASSES}"], tree))
+    except ValueError as e:
+        raise Refused(f"{commit[:12]}:{L2_CLASSES}: {e}") from e
+    return m.derive(tree, classes=classes)
+
+
+def l2_env(label, notes=None, base=None):
+    """t2's environment for the isolated world: the caller's, less every T2_ root and run
+    setting (L2_SCRUB), plus `rg t2 env`'s roots (guarded: never the real ones)."""
+    base = os.environ if base is None else base
+    paths = t2_paths(label, notes)
+    guard_t2(paths)
+    env = {k: v for k, v in base.items() if k not in L2_SCRUB}
+    env.update(paths)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def l2_pin(w, plats, dry=False, out=say):
+    """On this host: the grind's test images of PLATS pinned in the isolated HOST_ROOT
+    (`t2-host tool img pin`, the tree's) with the grind world as T2_WORK, so the pin takes
+    bko-holt from the grind's holt-bin (the one the image was built with), not the real one.
+    A later pin by t2's run (its work dir the real one) keeps binaries that match the image."""
+    bad = [p for p in plats if p not in PLATS]
+    if bad or not plats:
+        raise Refused(f"platforms: {', '.join(PLATS)} (not {', '.join(bad) or 'none'})")
+    guard_world(w)
+    if _related(os.path.realpath(w.t2_host_root), os.path.realpath(w.real_host_root)):
+        raise Refused(f"{w.t2_host_root} is (or is in) the real t2 host root {w.real_host_root}")
+    tool = os.path.join(w.tree, "testvm", "test2", "t2-host")
+    if not os.path.isfile(tool):
+        raise Refused(f"no {tool}: --tree names the -wt copy or synced tree")
+    env = {k: v for k, v in os.environ.items() if k not in L2_SCRUB}
+    env.update(T2_WORK=w.root, T2_HOST_ROOT=w.t2_host_root, T2_IMAGES=w.images, PYTHONDONTWRITEBYTECODE="1")
+    cmd = [sys.executable or "python3", "-B", tool, "tool", "img", "pin"] + list(plats)
+    if dry:
+        out("env " + " ".join(f"{k}={shlex.quote(env[k])}" for k in ("T2_WORK", "T2_HOST_ROOT", "T2_IMAGES")))
+        out(" ".join(shlex.quote(c) for c in cmd))
+        return 0
+    os.makedirs(w.t2_host_root, exist_ok=True)
+    r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
+    try:
+        got = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        got = None
+    if r.returncode != 0 or not isinstance(got, dict):
+        out(f"pin: t2-host tool img pin exited {r.returncode}: {_tail(r.stderr or r.stdout or '', 400).strip()}")
+        return 1
+    rc = 0
+    for p in plats:
+        res = got.get(p) or {}
+        if not res.get("ok"):
+            out(f"pin {p}: refused: {res.get('why') or 'no result'}")
+            rc = 1
+        elif res.get("stale"):
+            out(f"pin {p}: bins-stale: " + "; ".join(str(v) for v in (res.get("stale_why") or {}).values()))
+            rc = 1
+        else:
+            out(f"pin {p}: ok, {res.get('how')}, test image {str(res.get('sha256'))[:12]}, "
+                f"bko-holt {str((res.get('bins') or {}).get('bko-holt'))[:12]}")
+    return rc
+
+
+def l2_word(a, label, plan_only, out=say):
+    """`t2 HoltTest2 GUEST+img... [plan]` from the overlay clone, in the isolated world: the
+    cells l2.py's list allows (wide, or panel), the run's hosts' grind images pinned first."""
+    m = l2_mod()
+    p = l2_paths(label, a.notes)
+    meta = l2_check_tree(p)
+    rows = l2_rows(m, p["tree"], meta["commit"])
+    try:
+        names = m.cells(a.cells, rows)
+    except m.L2Error as e:
+        raise Refused(str(e)) from e
+    if not names:
+        raise Refused("no cells: name sources, platforms or all")
+    hosts = [h for h in (a.hosts or "").split(",") if h.strip()]
+    if not hosts:
+        raise Refused("--hosts H,H: the hosts whose grind worlds have the images (testvm/pick-host)")
+    env = l2_env(label, a.notes)
+    by = {r["source"]: r for r in rows}
+    plats = sorted({by[n[:-len("+img")]]["platform"] for n in names}, key=PLATS.index)
+    cmd = [os.path.join(p["tree"], "testvm", "test2", "t2"), "HoltTest2"] + names
+    cmd += (["plan"] if plan_only else []) + ["--hosts", ",".join(hosts)]
+    if plan_only and a.json:
+        cmd.append("--json")
+    if not plan_only:
+        cmd += ["--harness-stop", str(a.harness_stop)]
+    pin = (not plan_only and not a.no_pin) or (plan_only and a.pin)
+    pin_argv = ["l2", "pin"] + plats + ["--label", label] + (["--tree", a.tree] if a.tree else [])
+    if a.dry_run:
+        out(f"overlay clone {p['tree']} at {meta['commit'][:12]}")
+        out("env " + " ".join(f"{k}={shlex.quote(env[k])}" for k in ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_IMAGES")))
+        if pin:
+            for h in hosts:
+                out(f"pin on {h}: rg {' '.join(shlex.quote(x) for x in pin_argv)}")
+        out(" ".join(shlex.quote(c) for c in cmd))
+        return 0
+    if pin:
+        for h in hosts:
+            rc, _, _ = run_remote(h, pin_argv, a.tree, 1900)
+            if rc != 0:
+                out(f"rg l2: the pin on {h} failed (exit {rc}): its grind images of {', '.join(plats)} can't be "
+                    f"used there; drop {h} from --hosts, or build or seed them there")
+                return 1
+    rc, run = l2_stream(cmd, env, out)
+    rec = {"t": utc_now(), "word": "plan" if plan_only else "run", "cells": names, "hosts": hosts,
+           "commit": meta["commit"], "classes_sha256": meta["classes_sha256"], "run": run, "rc": rc}
+    os.makedirs(os.path.dirname(p["jsonl"]), exist_ok=True)
+    with open(p["jsonl"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    return rc
+
+
+def l2_stream(cmd, env, out=say):
+    """CMD's output passed through; (its exit, the first holt run id it printed or None).  A TERM
+    to rg goes on to CMD (the t2 rg started) and rg waits for it."""
+    import signal
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    old = signal.getsignal(signal.SIGTERM)
+
+    def fwd(_sig, _frame):
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, fwd)
+    run = None
+    try:
+        for line in proc.stdout:
+            out(line.rstrip("\n"))
+            if run is None:
+                mm = L2_RUN_ID.search(line)
+                run = mm.group(0) if mm else None
+        rc = proc.wait()
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    return rc, run
+
+
 # --- L6: image hygiene (rescuegrind1.md §4.6; build step RG1-2) ------------------------------
 
 # The throwaway repositories' password (a test guest's, typed on its console and read back by
@@ -2158,6 +2451,33 @@ def parser():
     l1p.add_argument("--timeout", type=int, default=300)
     l1p.add_argument("--run")
     l1p.add_argument("--dry-run", action="store_true")
+    l2p = sub.add_parser("l2")
+    l2sub = l2p.add_subparsers(dest="l2cmd", required=True)
+    l2l = l2sub.add_parser("list")
+    l2g = l2l.add_mutually_exclusive_group()
+    l2g.add_argument("--check", action="store_true")
+    l2g.add_argument("--write", action="store_true")
+    l2l.add_argument("--json", action="store_true")
+    l2t = common(l2sub.add_parser("tree"), tree=False)
+    l2t.add_argument("--commit", default="HEAD")
+    l2t.add_argument("--notes")
+    l2t.add_argument("--repo", default=REPO)   # (the checkout to clone: this one; tests give another)
+    l2t.add_argument("--dry-run", action="store_true")
+    l2pin = common(l2sub.add_parser("pin"))
+    l2pin.add_argument("platforms", nargs="+")
+    l2pin.add_argument("--dry-run", action="store_true")
+    for name in ("plan", "run"):
+        q = common(l2sub.add_parser(name))   # (--tree: the hosts' rg, for the pins)
+        q.add_argument("cells", nargs="+")
+        q.add_argument("--hosts", required=True)
+        q.add_argument("--notes")
+        q.add_argument("--dry-run", action="store_true")
+        if name == "plan":
+            q.add_argument("--json", action="store_true")
+            q.add_argument("--pin", action="store_true")
+        else:
+            q.add_argument("--harness-stop", type=int, default=4)
+            q.add_argument("--no-pin", action="store_true")
     lb = sub.add_parser("l6-boot")   # (rg l6's boot step, under its reservation: not for hands)
     lb.add_argument("platform", choices=PLATS)
     lb.add_argument("--img", required=True)
@@ -2170,7 +2490,7 @@ def parser():
     return ap
 
 
-REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6", "l1")
+REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6", "l1", "l2")
 
 
 def main(argv=None):
@@ -2181,6 +2501,8 @@ def main(argv=None):
         if a.host:
             if a.cmd not in REMOTE_OK:
                 raise Refused(f"--host goes with {', '.join(REMOTE_OK)}, not {a.cmd}")
+            if a.cmd == "l2" and a.l2cmd != "pin":
+                raise Refused(f"--host goes with l2 pin only: l2 {a.l2cmd} runs on the controller")
             if not label:
                 raise Refused("--label (or FARM_CLAIM_OWNER): the farm-claim label names the grind world")
             rest = strip_host(argv) + ["--label", label]
@@ -2207,8 +2529,15 @@ def main(argv=None):
                     say(f"  {k} {e.get('type')} {e.get('size')} {e.get('mtime_ns')}" +
                         (f" {e['sha256'][:12]}" if e.get("sha256") else ""))
             return 0
+        if a.cmd == "l2" and a.l2cmd == "list":
+            return l2_mod().main(["list"] + (["--check"] if a.check else []) + (["--write"] if a.write else [])
+                                 + (["--json"] if a.json else []))
         if not label:
             raise Refused("--label (or FARM_CLAIM_OWNER): the farm-claim label names the grind world")
+        if a.cmd == "l2" and a.l2cmd == "tree":
+            return l2_tree(label, a.commit, a.notes, repo=os.path.abspath(a.repo), dry=a.dry_run)
+        if a.cmd == "l2" and a.l2cmd in ("plan", "run"):
+            return l2_word(a, label, a.l2cmd == "plan")
         if a.cmd == "t2":
             if a.tcmd == "init":
                 return t2_init(label, a.notes, a.real_mac_root, a.reseed)
@@ -2242,6 +2571,8 @@ def main(argv=None):
             return do_seed(w, a.platform, a.replace, a.dry_run)
         if a.cmd == "xcopy":
             return do_xcopy(w, a.platforms, a.to, a.dry_run)
+        if a.cmd == "l2":   # (pin: on this host)
+            return l2_pin(w, a.platforms, a.dry_run)
         if a.cmd == "l6":
             run = a.run or f"{label}-l6-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')}"
             src = "real" if a.real else "set" if a.set else "grind"

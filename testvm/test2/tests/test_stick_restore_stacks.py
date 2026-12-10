@@ -373,7 +373,10 @@ hsize() {{ echo "$1 B"; }}
         r = self.run_bash(f'LAYOUT={self.t}/layout.json; ask_keys {self.t}/plan.json; printf "%s\\n" "${{LOAD[@]}}"; '
                           'printf "SAID %s\\n" "${KEYSAID[@]}"', f"{OLD}\n\n")
         k = f"{self.t}/work/keys/key-1"
-        self.assertIn(f"--key-file\ncryptroot={k}\n--key-file\nvda3={k}\n--key-file\nold1={k}\n", r.stdout, r.stdout + r.stderr)
+        # Each key file of ours is wiped by load's boot stage (--wipe-secret,
+        # holt-json.md's open question 25).
+        self.assertIn(f"--key-file\ncryptroot={k}\n--key-file\nvda3={k}\n--wipe-secret\n{k}\n"
+                      f"--key-file\nold1={k}\n--wipe-secret\n{k}\n", r.stdout, r.stdout + r.stderr)
         self.assertNotIn("cryptswap=", r.stdout)
         self.assertNotIn("rpool=", r.stdout, "given: load has it already")
         self.assertIn("SAID cryptroot (it holds /): its kept LUKS2 header, opened with the passphrase it had (checked).", r.stdout)
@@ -458,6 +461,16 @@ class Script(unittest.TestCase):
         self.assertIn('for k in ${KEYS[@]+"${KEYS[@]}"} ${PPF[@]+"${PPF[@]}"}; do', t)
         self.assertIn("--key-file and --passphrase-file must be in RAM (tmpfs), never on a disk", t)
         self.assertLess(t.index("--key-file and --passphrase-file must be in RAM"), t.index('step "finding the stick"'))
+
+    def test_password_typed_is_wiped_by_the_boot_stage(self):
+        # holt-json.md's open question 25: the password typed here goes with
+        # load's own keys, before anything runs from the restored system; a
+        # given --password-file stays.
+        t = self.t
+        at = t.index('LOAD+=(--repo "$REPO" --password-file "$PW"')
+        self.assertLess(at, t.index('[[ $PW_OURS != yes ]] || LOAD+=(--wipe-secret "$PW")'))
+        f = function(t, "ask_keys")
+        self.assertIn('[[ $KEYFILE != "$WORK/keys/"* ]] || LOAD+=(--wipe-secret "$KEYFILE")', f)
 
     def test_key_material_gone_at_the_end(self):
         fin = function(self.t, "finish")

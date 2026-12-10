@@ -545,6 +545,10 @@ ask_keys() {
             *) die "$words: bko-holt load asks for a key in a way this script doesn't know ($unlock): restore it by hand (README.txt); nothing was changed" ;;
         esac
         for n in $names; do LOAD+=(--key-file "$n=$KEYFILE"); done
+        # Ours (typed into $WORK/keys): load's boot stage wipes it with its
+        # own keys, before anything runs from the restored system
+        # (holt-json.md's open question 25); a --passphrase-file stays.
+        [[ $KEYFILE != "$WORK/keys/"* ]] || LOAD+=(--wipe-secret "$KEYFILE")
     done
 }
 
@@ -1099,6 +1103,11 @@ fi
 # "Fitting a disk of another size"), and load refuses if the data won't fit.
 [[ $FIT == no ]] || LOAD+=(--fit-largest "$FIT_PCT")
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
+# The password typed here: wiped by load's boot stage, after its key steps
+# and before anything runs from the restored system (holt-json.md's open
+# question 25); nothing after the restore stage reads it.  A given
+# --password-file stays.
+[[ $PW_OURS != yes ]] || LOAD+=(--wipe-secret "$PW")
 [[ -z $HDRS ]] || LOAD+=(--luks-header-dir "$HDRS")
 # The root directory's own metadata (stick-backup.md, "The root directory's
 # own metadata"): a snapshot of / keeps it in its layout (snapshot_root),

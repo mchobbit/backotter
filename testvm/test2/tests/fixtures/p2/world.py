@@ -141,6 +141,13 @@ GUESTS.append("alpine325")
 NEW_GUESTS.add("alpine325")
 PM["apk"] += " alpine325"
 PM_OF["alpine325"] = "apk"
+# kubuntu2604 (2026-12-10, docs/design/kubuntu.md): GuestTest2's and a HoltTest2 source (family U),
+# UEFI; no SticTest2 check yet (no stictest1/kubuntu2604).
+GUESTS.append("kubuntu2604")
+UEFI.add("kubuntu2604")
+NEW_GUESTS.add("kubuntu2604")
+PM["apt"] += " kubuntu2604"
+PM_OF["kubuntu2604"] = "apt"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

@@ -21,10 +21,10 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 97 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 98 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
-| `GuestTest2All` | the graded audit: all 103 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2All` | the graded audit: all 104 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
 | `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
@@ -534,7 +534,7 @@ with every cell, fixture forks for BKO_GIT, both hosts' facts and seeded rows).
 ## Stand-ins until later pieces
 
 Until M1 affected.sh v1 serves the carry rule and any holt code change outside
-`plan_visible` reaches all 97 sources; until G2 a judge change makes cells due
+`plan_visible` reaches all 98 sources; until G2 a judge change makes cells due
 (`policy.judge_change`); until H3 `+close` is refused, variants run as runs of their
 own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 

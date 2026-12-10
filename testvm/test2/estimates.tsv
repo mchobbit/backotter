@@ -144,6 +144,7 @@ holt	holt:leap16	8.95	537	0.00	5.85	leap16.md L5: l5-1 chopin's phases 537 s (so
 holt	holt:truenas25	15.00	900	0.00	25.13	chopin tn6-8 PASS 2026-11-14, its phases 900 s (source 85, backup 312, rebuild 217, verify 286; cinqcent's tn6-7 784 s), ht1.sh in RAM, RAM-disk peak 23.4 GiB (truenas.md T6)
 holt	holt:uc24	4.00	240	0.00	-	ubuntu-core.md: no HoltTest1 run yet (est.): an 8 GiB disk with ~2.2 GiB used, about one Linux source
 holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all chopin: UEFI, Secure Boot), until A5's first run (est.)
+holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
 holt	holt:elementary8	9.03	542	0.00	-	chopin elem6c2 2026-11-14, 18:06:47Z to its ledger row at 18:15:49Z, all four phases (ht1.sh, in RAM; it FAILed only on the dumps' grub.cfg, os-prober's leak, since fixed: elementary.md E6), until a PASS (est.)
 holt	holt:elementary8-luks	9.03	542	0.00	-	as holt:elementary8, until measured (est.)
@@ -235,6 +236,7 @@ guest	guest:garuda	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke ba
 guest	guest:biglinux	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:mint22	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
+guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:elementary8	18.27	1096	0.00	-	elementary.md E1: vm-update --try 976 s on chopin (16.27, 543 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:elementary8-luks	18.27	1096	0.00	-	as guest:elementary8 (the 16G build's --try ran out of room; the 20G rebuild unmeasured) (est.)

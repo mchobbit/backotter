@@ -118,6 +118,8 @@
     "ubuntu26-zfsmirror": {"kind": "linux", "harness": ["testvm/console-boot.py"]},
     "ubuntu26-raid": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "ubuntu26-luks": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"]},
+    "kubuntu2604": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"],
+                    "notes": "Calamares's Erase disk + Encrypt system + btrfs (make-kubuntu.sh, realworld/kubuntu-bootstrap.sh): LUKS2 luks-<UUID> holding btrfs @, @home and @swap (a swap file) behind an ext4 /boot; initramfs-tools' cryptroot asks on ttyS0 and console-boot.py types vms/kubuntu2604/console-passphrase (docs/design/kubuntu.md)"},
     "uc24": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"],
              "notes": "Ubuntu Core 24, no TPM, not encrypted: the gadget's four partitions (ubuntu-seed, ubuntu-boot, ubuntu-save, ubuntu-data), no fstab, dumped live in run mode; load lays out the GPT exactly and makes no NVRAM entry, and the restored disk boots on fresh OVMF variables through shim's fallback (docs/design/ubuntu-core.md U2/U3, HoltTest1 cell a; U6's ht1.sh and judge.py pieces are not built, so its first runs may FAIL on snapd's churn)"},
     "fedora44": {"kind": "linux"},

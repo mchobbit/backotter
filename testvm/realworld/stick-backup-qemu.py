@@ -548,6 +548,23 @@ class VM:
                 self.kill()
         self.console.close()
 
+    def cut(self) -> None:
+        """A power cut after what the guest wrote reached its disks: the guest paused, then
+        QEMU quit, which closes its images and so writes a qcow2's cached metadata.  A KILL
+        loses the L2 entries of clusters first written since the guest's last flush (N1,
+        2026-12-10: btrfs's FUA superblock write with log_root, gone on both hosts)."""
+        if self.proc.poll() is None:
+            for c in ("stop", "quit"):
+                try:
+                    self.qmp(c)
+                except (OSError, ValueError):
+                    break
+            try:
+                self.proc.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                pass
+        self.kill()
+
     def kill(self) -> None:
         if self.proc.poll() is None:
             if self.wrapped:
@@ -2841,30 +2858,52 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
 
 
 def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
-              ok: str, cut: bool, keys_from: str | None = None) -> bool:
+              ok: str, cut: bool, keys_from: str | None = None, landed=None) -> bool:
     """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
-    SCRIPT run as root; then QEMU killed at once (CUT: a power cut, the guest's own fsync
-    having flushed what it wrote) or powered off.  True when SCRIPT printed a line starting OK.
+    SCRIPT run as root; then QEMU stopped at once (CUT: a power cut, VM.cut, what the guest
+    wrote kept) or powered off.  True when SCRIPT printed a line starting OK and, if given,
+    LANDED(BASE, its output) finds on the host that the disks hold what it made.
     KEYS_FROM: a guest directory whose passphrase files go into /run/sbk-keys first."""
     stick = overlay(f"{a.work}/{case.lower()}-{who}-prep-stick.qcow2", f"{a.work}/stick-base.qcow2")
     vm = VM(a, f"{case}-{who}-prep", [usb("stick", stick)] + [bkos(i, p) for i, p in base.items()])
-    done = False
+    done, out = False, ""
     try:
         if res.check(case, vm.wait_ssh(), f"{who}: the preparing boot answers over SSH"):
             vm.inject()
             if keys_from:
                 put_keys(vm, keys_from)
             r = vm.root(script, 1800)
+            out = r.stdout
             save_out(a, case, f"{who}: the preparing boot", r.stdout + r.stderr)
             done = re.search(rf"^{re.escape(ok)}\b", r.stdout, re.M) is not None
             res.check(case, done, f"{who}: prepared ({ok!r} in its output)")
     finally:
         if cut:
-            vm.kill()
+            vm.cut()
             vm.console.close()
         else:
             vm.stop()
+    if done and landed is not None:
+        why = landed(base, out)
+        done = res.check(case, why is None, f"{who}: the disk holds what the preparing boot made (read on the host): {why or 'yes'}")
     return done
+
+
+def logtree_landed(base: dict[int, str], out: str) -> str | None:
+    """N1: the btrfs superblock's log_root as the disk holds it (BTRFS_LOGTREE's "sb" line:
+    the disk's serial and the partition's start sector), read on the host from BASE's overlay
+    with qemu-io; None when it isn't 0, else what was found."""
+    m = re.search(r"^sb BKOS1D(\d+) (\d+)$", out, re.M)
+    if not m or int(m.group(1)) not in base:
+        return "no \"sb\" line naming a disk of the run"
+    off = int(m.group(2)) * 512 + 65536 + 96  # the primary superblock's log_root
+    r = subprocess.run(["qemu-io", "-r", "-f", "qcow2", "-c", f"read -v {off} 8", base[int(m.group(1))]],
+                       capture_output=True, text=True)
+    row = re.search(r"^[0-9a-f]+:\s+((?:[0-9a-f]{2} ){8})", r.stdout, re.M)
+    if r.returncode != 0 or not row:
+        return f"qemu-io read nothing (exit {r.returncode})"
+    lr = int.from_bytes(bytes.fromhex(row.group(1).replace(" ", "")), "little")
+    return None if lr else "log_root 0 on the disk"
 
 
 def stack_who(guest: str, drop: tuple[int, ...] = (), label: str | None = None) -> str:
@@ -3097,6 +3136,8 @@ dd if=/dev/urandom of=/mnt/q38/bko-q38-logtree bs=64K count=4 conv=fsync status=
 # device's page cache, so dump-super's plain read sees the log tree.
 lr=$(btrfs inspect-internal dump-super "$d" | awk '$1 == "log_root" { print $2 }')
 echo "log_root ${lr:-?}"
+# Where its superblock is, for logtree_landed's read on the host (VM.cut keeps the write).
+echo "sb $(lsblk -dnro SERIAL /dev/$n) $(cat /sys/class/block/${d#/dev/}/start)"
 [ "${lr:-0}" != 0 ] && echo "logtree $d"
 """
 # A file in the root filesystem's own /run (under the tmpfs a running system mounts
@@ -3150,7 +3191,8 @@ def q38(a: argparse.Namespace, res: Results) -> None:
               prep=lambda b: prep_boot(a, res, case, "rocky10-lvm-dirtylog", b, DIRTY_XFS, "dirty", cut=True))
     stack_run(a, res, case, "fedora44", label="fedora44-logtree", expect="REFUSED",
               refusal=r"wasn't shut down cleanly \(its journal or log needs replaying\)",
-              prep=lambda b: prep_boot(a, res, case, "fedora44-logtree", b, BTRFS_LOGTREE, "logtree", cut=True))
+              prep=lambda b: prep_boot(a, res, case, "fedora44-logtree", b, BTRFS_LOGTREE, "logtree", cut=True,
+                                       landed=logtree_landed))
     stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-tpmonly", expect="REFUSED",
               refusal=r"opens only with this machine's own key",
               prep=lambda b: prep_boot(a, res, case, f"{lg}-tpmonly", b, TPM_ONLY, "tpm-only", cut=False))

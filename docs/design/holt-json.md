@@ -1454,7 +1454,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
           "os": {"id": "ubuntu", "version_id": "26.04", "pretty_name": "Ubuntu 26.04"}},
  "mounts": [{"target": "/", "source": "/dev/mapper/vg0-root", "fstype": "ext4", "options": "ro,noload"},
             {"target": "/boot", "source": "/dev/vda2", "fstype": "ext4", "options": "ro,noload"}],
- "extra": [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b…", "fstype": "vfat",
+ "extra": [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b…",
+            "at": "/run/bko-holt/source/esp/0b0b…", "fstype": "vfat",
             "options": "ro,umask=0077,utf8", "why": "an ESP the installed system never mounts (…)"}],
  "degraded": [], "unmounted": [{"kind": "swap", "name": "/dev/mapper/vg0-swap", "why": "swap: nothing to back up"}],
  "notes": [], "refused": [], "closed": [], "close_problems": []}
@@ -1490,9 +1491,10 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   and the pools' datasets, parents first (another boot environment's
   children left out).
 - `extra` (stick-stacks D9): the boot filesystems the installed system
-  never mounts, mounted read-only in the tree after fstab's so the
-  backup holds them (`src/source/extra.rs`).  Each is in `mounts` too.
-  `kind` is one of:
+  never mounts, mounted read-only after fstab's so the backup holds them
+  (`src/source/extra.rs`).  `target` is the path the backup has each at.
+  Those mounted in the tree are in `mounts` too; an `esp_copy` is mounted
+  on the stick, outside the tree, at `at`.  `kind` is one of:
   - `abroot_init`: ABRoot's init LV at /boot/init, labelled by
     abroot.json's thinInitVolume.
   - `esp_cbm`: clr-boot-manager's ESP at /boot, when nothing is mounted
@@ -1503,18 +1505,24 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     mounts no ESP, the root has the generator, and the ESP is on the
     root's disk.
   - `esp_copy`: every other ESP that nothing mounts (a RAID's copies,
-    proxmox-boot-tool's) at `/run/bko-esp/PARTUUID`.  They sit on a tmpfs
-    over the root's /run, which carries that directory's mode, owner,
-    extended attributes and times (read with stat and getfattr before
-    the mount; the times are set last).  The state file lists them as
-    `tree_esps` (`[{"dev": "vdb1", "path": "/run/bko-esp/…",
-    "options"}]`).  A dump chrooted into the tree reads them from there:
-    the stick's /run, bound over the tree's, hides them.  That dump puts
-    them in `boot.esps` (after the mounted ones, `mounted_at` the path)
-    and in `storage.backup_sources` (`from` null, a vfat `ro` mount
-    hint).  Load mounts each restored one there for the restore.  Its
-    boot stage then unmounts them, removes the directories, and puts
-    /run's times back (`src/load/espdir.rs`).
+    proxmox-boot-tool's), `target` `/run/bko-esp/PARTUUID`.  Since E2
+    (the user, 2026-12-10) nothing is mounted over the root's /run: each
+    is mounted read-only on the stick at `at`
+    (`/run/bko-holt/source/esp/PARTUUID`, on a small tmpfs of the
+    opener's), and bko-stick-backup backs that directory up as
+    `/run/bko-esp` (`--as-path`) and merges it with the tree's snapshot
+    (`rustic-bko merge`): the snapshot's /run is the root's own, contents
+    and metadata.  Only a root with a real /run directory and no
+    /run/bko-esp of its own takes them; else they are left to coverage
+    (a note says why).  The state file lists them as `tree_esps`
+    (`[{"dev": "vdb1", "path": "/run/bko-esp/…", "options", "at"}]`).  A
+    dump chrooted into the tree reads them from there (and leaves their
+    mounts at `at`, which the stick's /run bound into the tree shows, out
+    of its mounts).  That dump puts them in `boot.esps` (after the
+    mounted ones, `mounted_at` the path) and in `storage.backup_sources`
+    (`from` null, a vfat `ro` mount hint).  Load mounts each restored one
+    there for the restore.  Its boot stage then unmounts them, removes
+    the directories, and puts /run's times back (`src/load/espdir.rs`).
   None of these needs `--allow-uncovered`.  ABRoot's other root, other
   boot environments, D8's subvolumes and swap are still in `unmounted`.
 - `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,

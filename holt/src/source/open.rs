@@ -2197,10 +2197,15 @@ impl<'a> Opener<'a> {
                 format!("{src} won't mount at {target}: {}", o.why()),
             );
         }
-        let rel = target
+        // The document's mounts are the tree's: one of ours on the stick
+        // (an ESP copy, E2) isn't among them.
+        let Some(rel) = target
             .strip_prefix(&self.o.altroot)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("/");
+            .filter(|r| r.is_empty() || r.starts_with('/'))
+        else {
+            return Ok(());
+        };
+        let rel = if rel.is_empty() { "/" } else { rel };
         self.mounts.push(
             Obj::new()
                 .set("target", rel)
@@ -2962,7 +2967,8 @@ impl<'a> Opener<'a> {
     /// (`parse::fs_options`); when that mount fails and OPTS aren't
     /// `parse::fallback_options`' (an option the stick's kernel doesn't
     /// take), with those, and a note.  btrfs's are its own either way.
-    fn mount_with_fstab(&mut self, src: &str, target: &str, fstype: &str, opts: &str) -> R<()> {
+    /// The options it was mounted with.
+    fn mount_with_fstab(&mut self, src: &str, target: &str, fstype: &str, opts: &str) -> R<String> {
         let clean = parse::fallback_options(fstype, opts);
         let clean = clean.as_str();
         let first = self.mount_at(
@@ -2987,8 +2993,9 @@ impl<'a> Opener<'a> {
                     fstype,
                     clean,
                 )
+                .map(|()| clean.to_string())
             }
-            r => r,
+            r => r.map(|()| opts.to_string()),
         }
     }
 
@@ -3107,6 +3114,11 @@ impl<'a> Opener<'a> {
             if self.unmounted.iter().any(|u| {
                 u.get_str("kind") == Some("filesystem") && u.get_str("name") == Some(&d.name)
             }) {
+                continue;
+            }
+            // An ESP copy (D9, E2): mounted on the stick, outside the tree,
+            // and backed up from there.
+            if self.state.tree_esps.iter().any(|e| e.dev == d.kname) {
                 continue;
             }
             if d.fstype == "swap" {

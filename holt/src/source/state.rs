@@ -108,9 +108,10 @@ pub struct State {
     /// its root (`ABRoot`'s var/lib/abroot/etc/LABEL): a dump chrooted into
     /// the altroot reads /etc through it (`crate::sys::SourceChroot`).
     pub etc_upper: Option<String>,
-    /// The ESPs the installed system never mounts, mounted in the tree
-    /// under `crate::boot::TREE_ESP_DIR` (D9): what a dump chrooted into
-    /// the altroot lists there (`crate::sys::SourceChroot::tree_esps`).
+    /// The ESPs the installed system never mounts, mounted on the stick
+    /// outside the tree (`at`) for the backup to put under
+    /// `crate::boot::TREE_ESP_DIR` (D9, E2): what a dump chrooted into the
+    /// altroot lists there (`crate::sys::SourceChroot::tree_esps`).
     pub tree_esps: Vec<crate::sys::TreeEsp>,
     pub steps: Vec<Step>,
 }
@@ -123,14 +124,16 @@ pub fn tree_esps_json(e: &[crate::sys::TreeEsp]) -> Vec<Value> {
                 .set("dev", x.dev.as_str())
                 .set("path", x.path.as_str())
                 .set("options", x.options.as_str())
+                .set("at", x.at.as_str())
                 .build()
         })
         .collect()
 }
 
 /// A state document's `tree_esps`: the entries with a device that is a
-/// plain kernel name and a path right under `crate::boot::TREE_ESP_DIR`;
-/// anything else is left out.
+/// plain kernel name, a path right under `crate::boot::TREE_ESP_DIR` and,
+/// when there is one, an `at` that is an absolute path with no `.` or `..`
+/// in it; anything else is left out.
 pub fn tree_esps_of(v: &Value) -> Vec<crate::sys::TreeEsp> {
     let dir = format!("{}/", crate::boot::TREE_ESP_DIR);
     v.get_arr("tree_esps")
@@ -148,10 +151,14 @@ pub fn tree_esps_of(v: &Value) -> Vec<crate::sys::TreeEsp> {
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             };
-            (ok(dev) && ok(key)).then(|| crate::sys::TreeEsp {
+            let at = x.get_str("at").unwrap_or_default();
+            let at_ok = at.is_empty()
+                || (at.starts_with('/') && at[1..].split('/').all(&ok));
+            (ok(dev) && ok(key) && at_ok).then(|| crate::sys::TreeEsp {
                 dev: dev.to_string(),
                 path: path.to_string(),
                 options: x.get_str("options").unwrap_or("ro").to_string(),
+                at: at.to_string(),
             })
         })
         .collect()

@@ -382,21 +382,23 @@ pub struct SourceChroot {
     /// through it as the running system would (`Sys::p`).
     pub etc_upper: Option<String>,
     /// The ESPs the installed system never mounts that the opener mounted
-    /// in the tree under `crate::boot::TREE_ESP_DIR` for the backup
-    /// (docs/design/stick-stacks.md, D9): the dump lists each in boot.esps
-    /// and backup_sources at its path, reading it on its own mount (the
-    /// stick's /run, bound over the tree's for the dump, hides the tree's).
+    /// read-only on the stick for the backup, which puts each under
+    /// `crate::boot::TREE_ESP_DIR` (docs/design/stick-stacks.md, D9, E2):
+    /// the dump lists each in boot.esps and `backup_sources` at that path,
+    /// reading it on its own mount.
     pub tree_esps: Vec<TreeEsp>,
 }
 
-/// An ESP in the opened tree that the installed system never mounts: its
-/// kernel name (vdb1), its path in the tree (/run/bko-esp/PARTUUID) and
-/// the options the opener mounted it with.
+/// An ESP of the opened source that the installed system never mounts:
+/// its kernel name (vdb1), its path in the backup (/run/bko-esp/PARTUUID),
+/// the options the opener mounted it with, and where it is mounted on the
+/// stick, outside the tree (`at`; the backup puts it at its path, E2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeEsp {
     pub dev: String,
     pub path: String,
     pub options: String,
+    pub at: String,
 }
 
 pub struct Sys {

@@ -66,12 +66,12 @@ save_rustic_log() {     # save_rustic_log NAME
 }
 
 # unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.
-# (Over a tree bko-holt source open mounted, $SRC/run may be a tmpfs of its
-# own under the bind, holding ESPs: umount --recursive takes the bind on top
-# and what is mounted on it, not the tmpfs beneath.  BOUND says whether the
-# binds are there, for a caller that must not run it twice.)  Only the binds
-# chroot_dump made (BOUND_DIRS), last first: a bind that failed leaves what
-# is under it alone (the opener's tmpfs at $SRC/run).
+# (umount --recursive takes the bind on top and what is mounted on it, not
+# what is beneath: a mount of the tree's own at $SRC/run, or the tmpfs an
+# older bko-holt source open put there for the ESP copies.  BOUND says
+# whether the binds are there, for a caller that must not run it twice.)
+# Only the binds chroot_dump made (BOUND_DIRS), last first: a bind that
+# failed leaves what is under it alone.
 unbind() {
     local i b
     for ((i = ${#BOUND_DIRS[@]} - 1; i >= 0; i--)); do
@@ -556,6 +556,8 @@ stacked_disks() {
 #   root       DEV-OR-DATASET KIND UUID   UUID: a btrfs root's, else empty
 #   degraded   TAG TEXT                   TAG the snapshot's: degraded:NAME
 #   extra      TARGET DEV KIND            D9's: nothing mounts them, backed up
+#   esp_copies TARGET AT                  D9's ESP copies (E2): backed up from
+#                                         AT on the stick as TARGET
 #   unmounted  TEXT                       not backed up, and why
 #   notes      TEXT
 #   opened     TEXT                       one line: what was opened
@@ -595,6 +597,10 @@ elif part == "degraded":
 elif part == "extra":
     for e in d.get("extra") or []:
         print("\t".join(one(x) for x in (e.get("target"), e.get("dev"), e.get("kind"))))
+elif part == "esp_copies":
+    for e in d.get("extra") or []:
+        if e.get("kind") == "esp_copy" and e.get("at"):
+            print("\t".join(one(x) for x in (e.get("target"), e.get("at"))))
 elif part == "unmounted":
     for u in d.get("unmounted") or []:
         print(one("%s (%s): %s" % (u.get("name"), u.get("kind"), u.get("why"))))
@@ -616,6 +622,30 @@ elif part == "problems":
     for p in d.get("close_problems") or []:
         print(one("%s: %s" % (p.get("step"), p.get("why"))))
 ' "$1" "$2"
+}
+
+# esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the
+# ESP copies source open mounted ($SRC_DOC's esp_copies: each at DIR/KEY,
+# backed up as /run/bko-esp/KEY), or empty when there are none; dies when
+# they aren't laid out so (a copy a backup of DIR as /run/bko-esp would put
+# elsewhere, or one in the tree, as an older bko-holt mounted them).
+# shellcheck disable=SC2034  # ESP_COPIES is the callers'
+esp_copies_dir() {
+    local tgt at dir=
+    ESP_COPIES=
+    while IFS=$'\t' read -r tgt at; do
+        [[ $at == /* && $at != "$SRC" && $at != "$SRC"/* && ${at##*/} == "${tgt##*/}" && ${tgt%/*} == /run/bko-esp ]] ||
+            die "bko-holt source open put the ESP copy $tgt at '$at': not one directory on the stick, outside the tree, that a backup as /run/bko-esp puts at $tgt"
+        [[ -z $dir || $dir == "${at%/*}" ]] ||
+            die "bko-holt source open put the ESP copies in two places (${dir}, ${at%/*})"
+        dir=${at%/*}
+    done < <(source_doc "$SRC_DOC" esp_copies)
+    ESP_COPIES=$dir
+    local n
+    n=$(source_doc "$SRC_DOC" extra | awk -F '\t' '$3 == "esp_copy"' | wc -l)
+    [[ $n -eq 0 || -n $dir ]] ||
+        die "this bko-holt mounts the ESP copies in the tree, under its /run; this stick's bko-stick-backup backs them up from the stick only (E2): use a bko-holt from the same image"
+    [[ -z $dir ]] || say "the ESP copies are on the stick at $dir: backed up as /run/bko-esp"
 }
 
 # source_refusal CODE DEV TEXT: bko-holt source open's refusal, in v1's words

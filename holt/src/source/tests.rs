@@ -2545,14 +2545,7 @@ fn esp_machine(root: &[(&str, &str)], copies: bool, esp_label: &str) -> Fake {
         .content("/dev/vda1", &[("EFI/ubuntu/grubx64.efi", "")])
         .content("/dev/vdb1", &[("EFI/ubuntu/grubx64.efi", "")])
         .content("/dev/vdc1", &[("EFI/ubuntu/grubx64.efi", "")])
-        .content("bko-tree-run", &[])
-        .text(
-            &["stat", "-c", "%a %u %g %.9X %.9Y", &format!("{ALT}/run")],
-            "755 0 0 1765000000.100000000 1765000001.200000000\n",
-        )
-        .words(&["getfattr"], Out::text("# file: /mnt/bko-src/run\nuser.bko=0x6869\n"))
-        .words(&["setfattr"], Out::text(""))
-        .words(&["touch"], Out::text(""));
+        .content("bko-esp", &[]);
     for (d, k) in [
         ("/dev/vda1", "/dev/vda"),
         ("/dev/vda2", "/dev/vda"),
@@ -2579,29 +2572,32 @@ fn extra_kinds(v: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// ubuntu26-raid: the ESP copies grub-multi-install keeps go in the tree
-/// at /run/bko-esp/PARTUUID, on a tmpfs over the root's /run carrying its
-/// mode, owner, xattrs and times; the state lists them for the dump; no
-/// --allow-uncovered needed; close takes it all away.
+/// ubuntu26-raid (E2, the user 2026-12-10): the ESP copies grub-multi-install
+/// keeps are mounted read-only on the stick, outside the tree, under WORK/esp
+/// (a tmpfs of our own), each at its PARTUUID; the document's `extra` and the
+/// state name each by its path in the backup (/run/bko-esp/PARTUUID) and
+/// where it is (`at`).  Nothing is mounted over the root's /run, which may
+/// hold files (the installer's, F1): the backup reads them as they are.  No
+/// --allow-uncovered needed; close takes it all away, the ESPs first.
 #[test]
-fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
+fn esp_copies_are_mounted_on_the_stick_and_backed_up_d9() {
     let f = esp_machine(
         &[
             ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"),
             ("boot/efi/.k", ""),
+            ("run/subiquity/left-by-installer", "x"),
         ],
         true,
         "",
     );
-    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
     let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     ok_or_show(c, &v, &f);
-    let run = format!("{ALT}/run");
-    let b = format!("{ALT}/run/bko-esp/{PU_B}");
-    let cc = format!("{ALT}/run/bko-esp/{PU_C}");
+    let dir = format!("{WORK}/esp");
+    let b = format!("{dir}/{PU_B}");
+    let cc = format!("{dir}/{PU_C}");
     assert_eq!(
         f.mounted(),
-        [ALT.to_string(), format!("{ALT}/boot/efi"), run.clone(), b.clone(), cc.clone()]
+        [ALT.to_string(), format!("{ALT}/boot/efi"), dir.clone(), b.clone(), cc.clone()]
     );
     assert_eq!(
         extra_kinds(&v),
@@ -2610,24 +2606,40 @@ fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
             ("esp_copy".to_string(), format!("/run/bko-esp/{PU_C}"))
         ]
     );
-    // The root's /run read before the tmpfs, which takes its mode and
-    // owner; the copies read as fstab's ESP; xattrs and times after.
-    let tmpfs = f.index(&format!(
-        "mount -t tmpfs -o size=1m,nr_inodes=4096,mode=755,uid=0,gid=0 bko-tree-run {run}"
-    ));
-    assert!(f.index("stat -c") < tmpfs && f.index("getfattr") < tmpfs);
-    let last = f.index(&format!("mount -t vfat -o ro,umask=0077,utf8 /dev/vdc1 {cc}"));
-    assert!(tmpfs < f.index(&format!("/dev/vdb1 {b}")));
-    assert!(f.index(&format!("setfattr -h -n user.bko -v 0x6869 {run}")) > last);
-    assert!(f.index(&format!("touch -h -c -a -d @1765000000.100000000 {run}")) > last);
-    assert!(f.index(&format!("touch -h -c -m -d @1765000001.200000000 {run}")) > last);
-    // The state names them for a dump in the tree.
+    let ats: Vec<&str> = v
+        .get_arr("extra")
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get_str("at"))
+        .collect();
+    assert_eq!(ats, [b.as_str(), cc.as_str()]);
+    // Our tmpfs first, then the copies, read as fstab's ESP; nothing over
+    // the root's /run, no metadata copied onto anything.
+    let tmpfs = f.index(&format!("mount -t tmpfs -o size=1m,nr_inodes=4096,mode=0700 bko-esp {dir}"));
+    assert!(tmpfs < f.index(&format!("mount -t vfat -o ro,umask=0077,utf8 /dev/vdb1 {b}")));
+    assert!(f.called(&format!("mount -t vfat -o ro,umask=0077,utf8 /dev/vdc1 {cc}")));
+    assert!(!f.mounted().iter().any(|m| m.starts_with(&format!("{ALT}/run"))));
+    for w in ["stat -c", "getfattr", "setfattr", "touch"] {
+        assert!(!f.called(w), "ran {w}");
+    }
+    // The document's mounts are the tree's only.
+    let targets: Vec<&str> = v
+        .get_arr("mounts")
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get_str("target"))
+        .collect();
+    assert_eq!(targets, ["/", "/boot/efi"]);
+    // The state names them for the dump and the backup.
     let st = super::state::State::load(&f, STATE).unwrap().unwrap();
     assert_eq!(
-        st.tree_esps.iter().map(|e| (e.dev.as_str(), e.path.as_str())).collect::<Vec<_>>(),
+        st.tree_esps
+            .iter()
+            .map(|e| (e.dev.as_str(), e.path.as_str(), e.at.as_str()))
+            .collect::<Vec<_>>(),
         [
-            ("vdb1", format!("/run/bko-esp/{PU_B}").as_str()),
-            ("vdc1", format!("/run/bko-esp/{PU_C}").as_str())
+            ("vdb1", format!("/run/bko-esp/{PU_B}").as_str(), b.as_str()),
+            ("vdc1", format!("/run/bko-esp/{PU_C}").as_str(), cc.as_str())
         ]
     );
     assert_eq!(st.tree_esps[0].options, "ro,umask=0077,utf8");
@@ -2635,50 +2647,35 @@ fn esp_copies_are_mounted_under_run_and_backed_up_d9() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
-    // The ESPs off before the tmpfs.
+    // The ESPs off before our tmpfs.
     let calls = f.calls.borrow();
     let off = |t: &str| calls.iter().rposition(|c| *c == format!("umount {t}")).unwrap();
-    assert!(off(&b) < off(&run) && off(&cc) < off(&run));
+    assert!(off(&b) < off(&dir) && off(&cc) < off(&dir));
 }
 
-/// Without getfattr the tree's /run still gets the root's mode, owner and
-/// times, and a warning says its xattrs aren't there; a root without /run,
-/// or whose /run holds files the tmpfs would hide from the backup, leaves
-/// the copies to coverage (refused, or listed).
+/// A root with no /run directory (the snapshot would get one it never
+/// had), or whose own /run holds a bko-esp (the backup's would mix with
+/// it), leaves the copies to coverage: refused, or listed.
 #[test]
-fn esp_copies_without_getfattr_or_without_run() {
+fn esp_copies_without_run_or_beside_the_roots_own_bko_esp() {
     let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat defaults 0 1\n";
-    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", "")], true, "")
-        .words(&["getfattr"], Out::default());
-    f.dirs.borrow_mut().insert(format!("{ALT}/run"));
-    let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
-    ok_or_show(c, &v, &f);
-    assert!(!f.called("setfattr"));
-    assert!(f.called("touch -h -c -m"));
-    assert!(
-        v.get_arr("notes")
-            .unwrap()
-            .iter()
-            .any(|n| n.as_str().is_some_and(|s| s.contains("WARNING: getfattr")))
-    );
     let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", "")], true, "");
     let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     let (code, text) = refusal(&v);
     assert_eq!((c, code.as_str()), (1, "uncovered"), "{}", v.pretty());
     assert!(text.contains("/dev/vdb1 (vfat)") && text.contains("/dev/vdc1 (vfat)"), "{text}");
-    assert!(!f.called("bko-tree-run"));
+    assert!(!f.called("bko-esp"));
     all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
-    // Files in the root's own /run: no tmpfs over them.
-    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/left-by-installer", "x")], true, "");
+    let f = esp_machine(&[("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/bko-esp/x", "")], true, "");
     let (c, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     let (code, _) = refusal(&v);
     assert_eq!((c, code.as_str()), (1, "uncovered"), "{}", v.pretty());
-    assert!(!f.called("bko-tree-run"));
+    assert!(!f.called("mount -t tmpfs"));
     assert!(
         v.get_arr("notes")
             .unwrap()
             .iter()
-            .any(|n| n.as_str().is_some_and(|s| s.contains("would hide what the root has in it"))),
+            .any(|n| n.as_str().is_some_and(|s| s.contains("its own /run/bko-esp"))),
         "{}",
         v.pretty()
     );
@@ -2844,11 +2841,13 @@ fn abroot_init_is_mounted_at_boot_init_d9() {
 }
 
 /// The state's tree_esps: only plain kernel names and paths right under
-/// /run/bko-esp; an older state without them reads as none.
+/// /run/bko-esp, and an `at` (where the stick has it mounted) that is an
+/// absolute path with no `..`; an older state without them reads as none.
 #[test]
 fn state_tree_esps_are_checked_when_read() {
     let v = crate::json::parse(
-        r#"{"tree_esps": [{"dev": "vdb1", "path": "/run/bko-esp/0b0b", "options": "ro,utf8"},
+        r#"{"tree_esps": [{"dev": "vdb1", "path": "/run/bko-esp/0b0b", "options": "ro,utf8", "at": "/run/bko-holt/source/esp/0b0b"},
+            {"dev": "vde1", "path": "/run/bko-esp/0e0e", "at": "/run/x/../../etc"},
             {"dev": "../sda", "path": "/run/bko-esp/x"},
             {"dev": "vdc1", "path": "/run/bko-esp/../../etc"},
             {"dev": "vdd1", "path": "/boot/efi"}]}"#,
@@ -2857,5 +2856,6 @@ fn state_tree_esps_are_checked_when_read() {
     let e = super::state::tree_esps_of(&v);
     assert_eq!(e.len(), 1);
     assert_eq!((e[0].dev.as_str(), e[0].options.as_str()), ("vdb1", "ro,utf8"));
+    assert_eq!(e[0].at, "/run/bko-holt/source/esp/0b0b");
     assert!(super::state::tree_esps_of(&crate::json::parse("{}").unwrap()).is_empty());
 }

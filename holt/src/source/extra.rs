@@ -15,14 +15,16 @@
 //!   mounts no ESP, the root has systemd-gpt-auto-generator and the ESP is
 //!   on the root's disk;
 //! - every other ESP nothing mounts (the copies of a RAID's ESP that
-//!   grub-multi-install keeps, proxmox-boot-tool's) under
-//!   `crate::boot::TREE_ESP_DIR`, one directory per PARTUUID, on a tmpfs
-//!   the opener mounts over the root's /run (an empty directory of the
-//!   root: a read-only root takes no new directory) with that directory's
-//!   mode, owner, extended attributes and times, so the backup records
-//!   /run as the root has it.  The state file lists them (`tree_esps`):
-//!   a dump chrooted into the tree, whose /run is the stick's bound over
-//!   the tree's, finds them there.
+//!   grub-multi-install keeps, proxmox-boot-tool's) on the stick, outside
+//!   the tree (E2, the user 2026-12-10): `ESP_COPIES` under the opener's
+//!   work directory, a small tmpfs of our own, one directory per PARTUUID.
+//!   bko-stick-backup backs that directory up as `crate::boot::TREE_ESP_DIR`
+//!   (`--as-path`) into the same snapshot as the tree (rustic-bko's merge),
+//!   so nothing is mounted over the root's /run: whatever it holds is
+//!   backed up as it is, and its own metadata needs no copying.  The
+//!   document's `extra` and the state file (`tree_esps`) name each by its
+//!   path in the backup and where it is (`at`); a dump chrooted into the
+//!   tree lists them from the state.
 //!
 //! Every mount is read-only, as fstab's (vfat `ro`, S1).  Inactive boot
 //! environments, `ABRoot`'s other root, D8's subvolumes and swap keep their
@@ -33,9 +35,13 @@ use super::{MOUNTABLE, Opener, R, Root, RootAt, refuse_dev};
 use crate::json::{Obj, Value};
 use crate::source::parse::{self, Dev};
 
-/// The tmpfs over the root's /run that holds `TREE_ESP_DIR`: small, it
-/// holds directories only.
-const RUN_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096";
+/// Our tmpfs for the ESP copies (`ESP_COPIES`): small, it holds
+/// directories only; 0700, as a directory of our own.
+const COPIES_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096,mode=0700";
+
+/// Where the ESP copies are mounted on the stick, under the opener's work
+/// directory (`super::WORK`): one directory per PARTUUID (`esp_key`).
+const ESP_COPIES: &str = "esp";
 
 /// systemd's gpt-auto generator, where the root keeps it.
 const GPT_AUTO: [&str; 2] = [
@@ -45,69 +51,6 @@ const GPT_AUTO: [&str; 2] = [
 
 /// clr-boot-manager, where Solus keeps it.
 const CBM: [&str; 2] = ["usr/bin/clr-boot-manager", "usr/sbin/clr-boot-manager"];
-
-/// The root's /run as `stat` and `getfattr` read it before the tmpfs hides
-/// it: mode (octal), uid, gid, atime and mtime (SECONDS.NANOSECONDS), and
-/// each extended attribute as (name, 0x-hex value).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DirMeta {
-    pub mode: String,
-    pub uid: String,
-    pub gid: String,
-    pub atime: String,
-    pub mtime: String,
-    pub xattrs: Vec<(String, String)>,
-}
-
-/// `stat -c '%a %u %g %.9X %.9Y'`'s line, checked word by word.
-pub(super) fn parse_stat(line: &str) -> Option<DirMeta> {
-    let w: Vec<&str> = line.split_whitespace().collect();
-    let [mode, uid, gid, atime, mtime] = w[..] else {
-        return None;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let time = |s: &str| match s.split_once('.') {
-        Some((a, b)) => digits(a) && digits(b),
-        None => digits(s),
-    };
-    (mode.len() <= 4
-        && mode.bytes().all(|b| (b'0'..=b'7').contains(&b))
-        && !mode.is_empty()
-        && digits(uid)
-        && digits(gid)
-        && time(atime)
-        && time(mtime))
-    .then(|| DirMeta {
-        mode: mode.into(),
-        uid: uid.into(),
-        gid: gid.into(),
-        atime: atime.into(),
-        mtime: mtime.into(),
-        xattrs: Vec::new(),
-    })
-}
-
-/// `getfattr -h -d -m - -e hex --absolute-names DIR`'s `name=0x...` lines
-/// (its `# file:` line and blank lines left out).  None when a line is
-/// neither: then nothing is copied, rather than half.
-pub(super) fn parse_getfattr(text: &str) -> Option<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for l in text.lines().map(str::trim) {
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let (k, v) = l.split_once('=')?;
-        let hex = v.strip_prefix("0x")?;
-        let name_ok = !k.is_empty()
-            && k.contains('.')
-            && k.bytes().all(|b| b.is_ascii_graphic() && b != b'=');
-        if !name_ok || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || hex.len() % 2 != 0 {
-            return None;
-        }
-        out.push((k.to_string(), v.to_string()));
-    }
-    Some(out)
-}
 
 /// The directory name an ESP gets under `TREE_ESP_DIR`: its PARTUUID
 /// (lower case), else its kernel name.
@@ -326,26 +269,45 @@ impl Opener<'_> {
     /// vfat with fstab-like OPTIONS (the installed kernel's FAT defaults
     /// added), and listed in the document's `extra`.
     fn extra_mount(&mut self, d: &Dev, at: &str, kind: &str, why: &str, options: &str) -> R<()> {
+        let target = format!("{}{at}", self.o.altroot);
+        self.d9_mount(d, &target, at, kind, why, options, false)
+    }
+
+    /// D mounted read-only at TARGET as `extra_mount` does; PATH is where
+    /// the backup has it.  `on_stick`: TARGET is outside the tree (an ESP
+    /// copy), which the document's `extra` names as `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn d9_mount(
+        &mut self,
+        d: &Dev,
+        target: &str,
+        path: &str,
+        kind: &str,
+        why: &str,
+        options: &str,
+        on_stick: bool,
+    ) -> R<()> {
         let alt = self.o.altroot.clone();
         let fat = self.fat_defaults(&alt);
         let o = parse::fs_options_fat("vfat", options, fat.as_ref());
-        let target = format!("{alt}{at}");
-        self.mount_with_fstab(&d.name, &target, "vfat", &o)?;
-        let used = self
-            .mounts
-            .last()
-            .and_then(|m| m.get_str("options"))
-            .unwrap_or(&o)
-            .to_string();
-        self.note(format!(
-            "{}: {why}; mounted at {at} and backed up (D9)",
-            d.name
-        ));
+        let used = self.mount_with_fstab(&d.name, target, "vfat", &o)?;
+        if on_stick {
+            self.note(format!(
+                "{}: {why}; mounted at {target} on the stick and backed up as {path} (D9)",
+                d.name
+            ));
+        } else {
+            self.note(format!(
+                "{}: {why}; mounted at {path} and backed up (D9)",
+                d.name
+            ));
+        }
         self.extra.push(
             Obj::new()
                 .set("kind", kind)
                 .set("dev", d.name.as_str())
-                .set("target", at)
+                .set("target", path)
+                .set_some("at", on_stick.then_some(target))
                 .set("fstype", "vfat")
                 .set("options", used.as_str())
                 .set("why", why)
@@ -411,89 +373,59 @@ impl Opener<'_> {
         Ok(())
     }
 
-    /// The ESPs nothing mounts, under `TREE_ESP_DIR` on a tmpfs over the
-    /// root's /run that keeps its metadata.  Without a /run directory in
-    /// the root, they are left to `coverage`.
+    /// The ESPs nothing mounts, read-only on the stick under
+    /// `ESP_COPIES` (E2): the backup puts them under `TREE_ESP_DIR` in the
+    /// root's /run.  Without a /run directory in the root (the backup would
+    /// make one it never had), or with a /run/bko-esp of the root's own
+    /// (the copies would mix with it), they are left to `coverage`.
     fn tree_esps(&mut self, esps: &[Dev]) -> R<()> {
         let alt = self.o.altroot.clone();
-        let run = format!("{alt}/run");
-        // The tmpfs would hide whatever the root keeps in /run, or has
-        // mounted under it, from the backup: only over an empty one.
-        if !self.empty_dir("/run") {
+        let names = esps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+        if !self.safe_target("/run") {
             self.note(format!(
-                "{}: no ESP nothing mounts can go in the tree (its /run isn't an empty, unmounted real directory: a tmpfs there would hide what the root has in it from the backup)",
-                esps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")
+                "{names}: no ESP nothing mounts can be backed up with the tree (the root has no /run that is a real directory to keep them under: the backup would make one it never had)"
             ));
             return Ok(());
         }
-        // The root's /run, read before the tmpfs hides it.
-        let line = self.must(
-            "command_failed",
-            &["stat", "-c", "%a %u %g %.9X %.9Y", &run],
-        )?;
-        let Some(mut meta) = parse_stat(line.trim()) else {
-            return refuse_dev(
-                "command_failed",
-                &run,
-                format!(
-                    "stat {run} printed {:?}, not its mode, owner and times",
-                    line.trim()
-                ),
-            );
-        };
-        let x = self.cmd(&[
-            "getfattr",
-            "-h",
-            "-d",
-            "-m",
-            "-",
-            "-e",
-            "hex",
-            "--absolute-names",
-            &run,
-        ]);
-        match (x.code, parse_getfattr(&x.stdout)) {
-            (Some(0), Some(v)) => meta.xattrs = v,
-            (None, _) => self.note(
-                "WARNING: getfattr can't be run here: the tree's /run (a tmpfs for the ESPs nothing mounts) carries the root's mode, owner and times but not its extended attributes",
-            ),
-            _ => {
-                return refuse_dev(
-                    "command_failed",
-                    &run,
-                    format!("getfattr of {run} failed or printed what isn't name=0x... lines: {}", x.why()),
-                );
-            }
+        let own = format!("{alt}{}", crate::boot::TREE_ESP_DIR);
+        if self.h.lexists(&own) {
+            self.note(format!(
+                "{names}: no ESP nothing mounts can be backed up with the tree (the root has its own /run/bko-esp, which the backup's copies would mix with)"
+            ));
+            return Ok(());
         }
-        let opts = format!(
-            "{RUN_TMPFS_OPTS},mode={},uid={},gid={}",
-            meta.mode, meta.uid, meta.gid
-        );
+        let dir = format!("{}/{ESP_COPIES}", self.o.work);
+        self.h.mkdir(&dir).map_err(|e| super::Refusal {
+            code: "state_unwritable",
+            text: format!("can't make {dir}: {e}"),
+            dev: None,
+        })?;
         if let Err(o) = self.act(
             super::Step::Mount {
-                target: run.clone(),
+                target: dir.clone(),
             },
-            &["mount", "-t", "tmpfs", "-o", &opts, "bko-tree-run", &run],
+            &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-esp", &dir],
         )? {
             return refuse_dev(
                 "mount_failed",
-                &run,
-                format!("a tmpfs won't mount at {run}: {}", o.why()),
+                &dir,
+                format!("a tmpfs won't mount at {dir}: {}", o.why()),
             );
         }
         // The fstab ESP's options, so the copies read as the ESP does.
         let fstab_opts = self.fstab_esp_options();
         let mut made: Vec<crate::sys::TreeEsp> = Vec::new();
         for d in esps {
-            let path = format!("{}/{}", crate::boot::TREE_ESP_DIR, esp_key(d));
-            let dir = format!("{alt}{path}");
-            self.h.mkdir(&dir).map_err(|e| super::Refusal {
+            let key = esp_key(d);
+            let path = format!("{}/{key}", crate::boot::TREE_ESP_DIR);
+            let at = format!("{dir}/{key}");
+            self.h.mkdir(&at).map_err(|e| super::Refusal {
                 code: "state_unwritable",
-                text: format!("can't make {dir}: {e}"),
+                text: format!("can't make {at}: {e}"),
                 dev: Some(d.name.clone()),
             })?;
             let why = "an ESP the installed system never mounts (a copy kept beside the RAID's, or proxmox-boot-tool's)";
-            self.extra_mount(d, &path, "esp_copy", why, &fstab_opts)?;
+            self.d9_mount(d, &at, &path, "esp_copy", why, &fstab_opts, true)?;
             let options = self
                 .extra
                 .last()
@@ -504,29 +436,11 @@ impl Opener<'_> {
                 dev: d.kname.clone(),
                 path,
                 options,
+                at,
             });
         }
         self.state.tree_esps = made;
-        self.save()?;
-        // The tmpfs's root as the root's /run: xattrs, then the times
-        // (every directory is made by now).
-        for (k, v) in &meta.xattrs {
-            self.must(
-                "command_failed",
-                &["setfattr", "-h", "-n", k, "-v", v, &run],
-            )?;
-        }
-        let a = format!("@{}", meta.atime);
-        let m = format!("@{}", meta.mtime);
-        self.must(
-            "command_failed",
-            &["touch", "-h", "-c", "-a", "-d", &a, &run],
-        )?;
-        self.must(
-            "command_failed",
-            &["touch", "-h", "-c", "-m", "-d", &m, &run],
-        )?;
-        Ok(())
+        self.save()
     }
 
     /// The options fstab mounts the system's ESP with (its /boot/efi, /efi
@@ -550,47 +464,6 @@ impl Opener<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stat_lines() {
-        let m = parse_stat("755 0 0 1765000000.123456789 1765000001.5").unwrap();
-        assert_eq!(
-            (
-                m.mode.as_str(),
-                m.uid.as_str(),
-                m.atime.as_str(),
-                m.mtime.as_str()
-            ),
-            ("755", "0", "1765000000.123456789", "1765000001.5")
-        );
-        assert!(parse_stat("755 0 0 1765000000").is_none());
-        assert!(parse_stat("u=rwx 0 0 1 2").is_none());
-        assert!(parse_stat("755 0 0 1.x 2").is_none());
-        assert!(parse_stat("1755 0 0 1 2").is_some());
-        assert!(parse_stat("8755 0 0 1 2").is_none());
-    }
-
-    #[test]
-    fn getfattr_lines() {
-        let v = parse_getfattr(
-            "# file: /mnt/bko-src/run\nsecurity.selinux=0x73797374656d5f753a00\nuser.x=0x\n\n",
-        )
-        .unwrap();
-        assert_eq!(
-            v,
-            vec![
-                (
-                    "security.selinux".to_string(),
-                    "0x73797374656d5f753a00".to_string()
-                ),
-                ("user.x".to_string(), "0x".to_string())
-            ]
-        );
-        assert_eq!(parse_getfattr("").unwrap(), vec![]);
-        assert!(parse_getfattr("user.x=\"text\"\n").is_none());
-        assert!(parse_getfattr("user.x=0x123\n").is_none());
-        assert!(parse_getfattr("nodot=0x00\n").is_none());
-    }
 
     #[test]
     fn keys_and_labels() {

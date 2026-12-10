@@ -2058,18 +2058,27 @@ fn erofs_view(sys: &Sys, ctx: &Ctx<'_>, m: &Mount, layout: &[&Mount]) -> bool {
 
 /// The mounted ESPs, as (device, mount point): vfat mounts of an ESP
 /// partition, or at /boot/efi or /efi.
-/// MOUNTINFO without what a dump in an opened source can't read: the
-/// tree's mounts under `crate::boot::TREE_ESP_DIR` (D9), which the
-/// stick's /run, bound over the tree's for the dump, hides.  `tree_esps`
-/// lists them from the state file instead.
+/// MOUNTINFO without the ESP copies of an opened source (D9): mounted on
+/// the stick, outside the tree, at each one's `at` (under a tmpfs of the
+/// opener's, E2), which the stick's /run, bound into the tree for the
+/// dump, shows; or, from an older opener, in the tree under
+/// `crate::boot::TREE_ESP_DIR`.  None of them is a mount of the installed
+/// system: `tree_esps` lists them from the state file instead.
 fn without_tree_esps(sys: &Sys, mountinfo: Vec<Mount>) -> Vec<Mount> {
-    if sys.source().is_none_or(|s| s.tree_esps.is_empty()) {
+    let Some(src) = sys.source().filter(|s| !s.tree_esps.is_empty()) else {
         return mountinfo;
-    }
+    };
     let dir = format!("{}/", crate::boot::TREE_ESP_DIR);
+    let ours: Vec<&str> = src
+        .tree_esps
+        .iter()
+        .filter(|e| !e.at.is_empty())
+        .flat_map(|e| [e.at.as_str(), e.at.rsplit_once('/').map_or("", |p| p.0)])
+        .filter(|p| !p.is_empty())
+        .collect();
     mountinfo
         .into_iter()
-        .filter(|m| !m.target.starts_with(&dir))
+        .filter(|m| !m.target.starts_with(&dir) && !ours.contains(&m.target.as_str()))
         .collect()
 }
 
@@ -2958,6 +2967,7 @@ mod tests {
             dev: d.into(),
             path: format!("/run/bko-esp/{d}"),
             options: "ro,umask=0077,utf8".into(),
+            at: format!("/run/bko-holt/source/esp/{d}"),
         };
         let tree = [te("vda2"), te("vdb2"), te("vdc1")];
         let got: Vec<&str> = tree_esps_unlisted(&tree, &["/dev/vda2".into(), "vdb2".into()])

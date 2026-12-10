@@ -1,15 +1,21 @@
 //! D9 (docs/design/stick-stacks.md): a dump made in a tree `bko-holt source
-//! open` opened, where an ESP copy the installed system never mounts is in
-//! the tree at /run/bko-esp/PARTUUID; and load's side of it.
+//! open` opened, where an ESP copy the installed system never mounts is
+//! mounted on the stick, outside the tree (E2: under the opener's tmpfs at
+//! /run/bko-holt/source/esp, which the stick's /run, bound into the tree for
+//! the dump, shows), and the backup has it at /run/bko-esp/PARTUUID; and
+//! load's side of it.
 
 use super::*;
 use crate::sys::{SourceChroot, TreeEsp};
 
 const COPY_PU: &str = "0c0c0c0c-0000-4000-8000-000000000001";
+/// Where source open mounted the copy on the stick (E2).
+const COPY_AT: &str = "/run/bko-holt/source/esp/0c0c0c0c-0000-4000-8000-000000000001";
 
 /// Chopin's layout (`uefi_shim`) and a second disk holding a copy of its
-/// ESP, which source open mounted in the tree (the line in mountinfo, under
-/// the stick's /run bound over the tree's for the dump).
+/// ESP, which source open mounted on the stick (the lines in mountinfo: the
+/// stick's /run, bound over the tree's for the dump, the opener's tmpfs and
+/// the copy on it).
 fn with_copy() -> Tree {
     let t = uefi_shim();
     let mut img = vec![0u8; 48 * MIB];
@@ -29,7 +35,7 @@ fn with_copy() -> Tree {
         .file("/sys/block/nvme2n1/device/serial", "2240E6789ABD\n")
         .file(
             "/proc/self/mountinfo",
-            format!("{mi}40 26 0:40 / /run rw,nosuid,nodev shared:9 - tmpfs bko-tree-run rw,size=1024k,mode=755\n41 40 259:4 / /run/bko-esp/{COPY_PU} ro,relatime shared:10 - vfat /dev/nvme2n1p1 ro,fmask=0077\n42 26 0:41 / /run rw,nosuid,nodev shared:11 - tmpfs tmpfs rw,mode=755\n"),
+            format!("{mi}42 26 0:41 / /run rw,nosuid,nodev shared:11 - tmpfs tmpfs rw,mode=755\n43 42 0:42 / /run/bko-holt/source/esp rw,relatime shared:12 - tmpfs bko-esp rw,size=1024k,nr_inodes=4096,mode=700\n44 43 259:4 / {COPY_AT} ro,relatime shared:13 - vfat /dev/nvme2n1p1 ro,fmask=0077,dmask=0077\n"),
         )
         // What the dump's own read-only mount of the copy shows.
         .file(&format!("{}/esp-nvme2n1p1/EFI/debian/shimx64.efi", crate::sys::RUN_DIR), vec![1u8; 300])
@@ -54,6 +60,7 @@ fn dump(t: &Tree) -> Value {
             dev: "nvme2n1p1".into(),
             path: format!("/run/bko-esp/{COPY_PU}"),
             options: "ro,umask=0077,utf8".into(),
+            at: COPY_AT.into(),
         }],
     }));
     let os = crate::osrel::read(&sys);
@@ -95,10 +102,23 @@ fn an_esp_copy_in_the_tree_is_in_boot_esps_and_backup_sources() {
     // Read with source open's options (fstab's ESP's, the kernel's FAT
     // defaults), read-only.
     assert_eq!(s(src, &["mount", "options"]), "ro,umask=0077,utf8");
+    // Neither its path nor where the stick has it is a mount of the
+    // installed system's.
     assert!(
-        !arr(&v, &["storage", "mounts"])
+        !arr(&v, &["storage", "mounts"]).iter().any(|m| {
+            m.get("target")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == path || t.starts_with("/run/bko-holt/"))
+        }),
+        "{}",
+        v.at(&["storage", "mounts"]).unwrap().pretty()
+    );
+    assert!(
+        !arr(&v, &["storage", "backup_sources"])
             .iter()
-            .any(|m| m.get("target").and_then(Value::as_str) == Some(path.as_str()))
+            .any(|b| b.get("path").and_then(Value::as_str).is_some_and(|p| p.starts_with("/run/bko-holt/"))),
+        "{}",
+        v.at(&["storage", "backup_sources"]).unwrap().pretty()
     );
 }
 

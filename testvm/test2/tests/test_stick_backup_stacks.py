@@ -283,6 +283,82 @@ class Unreadable(LibBase):
         self.assertLess(text.index("SNAP_ID=${NEW_SNAPS[0]}"), text.index('unreadable_list "$RUN/log/backup.log"'))
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class EspCopies(LibBase):
+    """E2 (the user 2026-12-10): source open mounts the ESPs nothing mounts on
+    the stick, outside the tree (each extra entry's `at`); the backup takes
+    their one directory as /run/bko-esp and merges it with the tree's
+    snapshot."""
+
+    AT = "/run/bko-holt/source/esp"
+
+    def copies(self, *extra):
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(doc(extra=list(extra))))
+        return self.run_bash(f'SRC_DOC={p}; esp_copies_dir; echo "ESP_COPIES=[$ESP_COPIES]"')
+
+    def test_doc_part(self):
+        d = doc(extra=[{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": f"{self.AT}/0b0b"},
+                       {"kind": "esp_gpt_auto", "dev": "/dev/vda1", "target": "/efi"}])
+        p = self.t / "doc.json"
+        p.write_text(json.dumps(d))
+        r = self.run_bash(f"source_doc {p} esp_copies")
+        self.assertEqual(r.stdout.split("REASON=")[0].strip(), f"/run/bko-esp/0b0b\t{self.AT}/0b0b")
+
+    def test_one_directory_on_the_stick(self):
+        r = self.copies({"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": f"{self.AT}/0b0b"},
+                        {"kind": "esp_copy", "dev": "/dev/vdc1", "target": "/run/bko-esp/0c0c", "at": f"{self.AT}/0c0c"},
+                        {"kind": "esp_cbm", "dev": "/dev/vda1", "target": "/boot"})
+        self.assertIn(f"ESP_COPIES=[{self.AT}]", r.stdout, r.stdout + r.stderr)
+        r = self.copies({"kind": "abroot_init", "dev": "/dev/vda6", "target": "/boot/init"})
+        self.assertIn("ESP_COPIES=[]", r.stdout, r.stdout + r.stderr)
+
+    def test_refused_when_not_so(self):
+        # An older bko-holt's copies in the tree (no `at`), two directories,
+        # a key that isn't the target's, a place in the tree.
+        bad = [
+            [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b"}],
+            [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": f"{self.AT}/0b0b"},
+             {"kind": "esp_copy", "dev": "/dev/vdc1", "target": "/run/bko-esp/0c0c", "at": "/run/other/0c0c"}],
+            [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": f"{self.AT}/0c0c"}],
+            [{"kind": "esp_copy", "dev": "/dev/vdb1", "target": "/run/bko-esp/0b0b", "at": f"{self.t}/src/run/0b0b"}],
+        ]
+        for extra in bad:
+            r = self.copies(*extra)
+            self.assertNotIn("ESP_COPIES=[", r.stdout, extra)
+            self.assertIn("REASON=", r.stdout)
+            self.assertNotEqual(r.stdout.split("REASON=")[1].strip(), "", extra)
+
+    def test_unreadable_on_a_copy_is_named_by_its_backup_path(self):
+        esp = self.t / "esp"
+        (esp / "0b0b" / "EFI").mkdir(parents=True)
+        log = self.t / "backup-esp.log"
+        log.write_text(textwrap.dedent(f"""\
+            2026-12-10T10:00:01 [WARN] - error: scan {esp}/0b0b/EFI/x.efi: Input/output error (os error 5)
+            2026-12-10T10:00:02 [WARN] - {esp}/0b0b: getxattr failed, saved without its metadata
+            """))
+        fn = function(SCRIPT.read_text(), "unreadable_list")
+        r = self.run_bash(fn + f"unreadable_list {log} '' {esp} /run/bko-esp")
+        lines = r.stdout.split("REASON=")[0].strip().split("\n")
+        self.assertEqual(lines, ["/run/bko-esp/0b0b/EFI/x.efi\tleft out: Input/output error (os error 5)",
+                                 "/run/bko-esp/0b0b\tsaved without its metadata: getxattr failed"], r.stderr)
+
+    def test_backed_up_then_merged_into_one_snapshot(self):
+        t = SCRIPT.read_text()
+        self.assertIn('--group-by "host,label" --as-path / --tag bko-unchecked', t)
+        self.assertIn('--group-by "host,label" --as-path /run/bko-esp', t)
+        self.assertIn('merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${tree_snap[0]}" "${esp_snap[0]}"', t)
+        # The tree first, then the copies, merged before the run's snapshot
+        # is looked up; the snapshot keeps the tree's tags and host.
+        self.assertLess(t.index("save_rustic_log backup\n"), t.index("$(rlog backup-esp)"))
+        self.assertLess(t.index("merge --delete"), t.index("SNAP_ID=${NEW_SNAPS[0]}"))
+        self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
+        self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
+        self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
+        m = re.search(r"^if stacked_disks; then\n(.*?)^else\n", t, re.M | re.S)
+        self.assertIn("esp_copies_dir", m.group(1))
+
+
 class RestoreFinds(unittest.TestCase):
     """bko-stick-restore's machine_layout: a PARTIAL run (D2) is a finished,
     checked backup, so its layout tells the machine's disks."""

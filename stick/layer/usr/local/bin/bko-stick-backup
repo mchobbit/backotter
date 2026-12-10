@@ -96,6 +96,10 @@ REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID
 GIB=1073741824
 EXCL=() PREV=() CAND_DONE=no
 KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # stick-stacks.md: the opener's run
+# ESP_COPIES: where source open mounted the ESPs nothing mounts, on the stick
+# (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
+# options besides bko-unchecked, which its merge gives again.
+ESP_COPIES='' SNAPOPTS=()
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
 usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
@@ -222,9 +226,9 @@ old_is_moved() {
     return 0
 }
 
-# unreadable_list LOG [SNAP]: what rustic-bko's backup log (rlog's, debug)
-# says it couldn't read, "PATH<tab>WHY" a line, PATH in the installed system
-# (from /), each once: entries it left out ("error: scan|archival PATH: ...",
+# unreadable_list LOG [SNAP [FROM AS]]: what rustic-bko's backup log (rlog's,
+# debug) says it couldn't read, "PATH<tab>WHY" a line, PATH in the installed
+# system (from /; a backup of FROM with --as-path AS: AS for FROM), each once: entries it left out ("error: scan|archival PATH: ...",
 # the archiver's; WHY "left out: ...") and those saved without their metadata
 # (the source's "PATH: ..., saved without its metadata" and "PATH is not a
 # directory, saved without its metadata"; WHY "saved without its metadata:
@@ -240,8 +244,8 @@ old_is_moved() {
 unreadable_list() {
     python3 -c '
 import collections, json, os, re, stat, subprocess, sys
-src = sys.argv[2].rstrip("/")
-snap, rustic = sys.argv[3], sys.argv[4:]
+src, as_ = sys.argv[2].rstrip("/"), sys.argv[3].rstrip("/")
+snap, rustic = sys.argv[4], sys.argv[5:]
 left = re.compile(r"\[WARN\] - error: (?:scan|archival) (.*)$")
 meta = re.compile(r"\[WARN\] - (/.*), saved without its metadata$")
 notdir = re.compile(r"\[WARN\] - (/.*) is not a directory, saved without its metadata$")
@@ -254,7 +258,8 @@ def split(rest):
             return rest[:c], rest[c + 2:]
     return rest[:cuts[0]], rest[cuts[0] + 2:]
 def in_src(path):
-    return src + path if path != "/" else src + "/"
+    path = path[len(as_):] if as_ and (path == as_ or path.startswith(as_ + "/")) else path
+    return src + path if path not in ("/", "") else src + "/"
 def lost_files(path):
     """The regular files of PATH in the source that the snapshot has no entry for."""
     try:
@@ -289,7 +294,7 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
             continue
         path, why = pw[0], "saved without its metadata: " + pw[1]
     if path == src or path.startswith(src + "/"):
-        path = path[len(src):] or "/"
+        path = (as_ + path[len(src):]) or "/"
     rows.setdefault(path, " ".join(why.split()))
     if arch:
         archival[path] += 1
@@ -303,7 +308,7 @@ for path, why in rows.items():
             print("%s\t%s" % (os.path.join(path, f), "left out: its data couldn'"'"'t be read: " + why[len("left out: "):]))
     else:
         print("%s\t%s" % (path, "left out: %d file(s) in this folder couldn'"'"'t be read (rustic-bko doesn'"'"'t say which): %s"
-                           % (n, why[len("left out: "):])))' "$1" "$SRC" "${2:-}" ${RUSTIC[@]+"${RUSTIC[@]}"}
+                           % (n, why[len("left out: "):])))' "$1" "${3:-$SRC}" "${4:-}" "${2:-}" ${RUSTIC[@]+"${RUSTIC[@]}"}
 }
 
 # partial_words: what a PARTIAL backup lacks, in words: of the $PARTIAL
@@ -768,6 +773,7 @@ if stacked_disks; then
     while IFS=$'\t' read -r tgt dev kind; do
         say "also backed up: $dev at $tgt ($kind): the installed system doesn't mount it, but boots from it"
     done < <(source_doc "$SRC_DOC" extra)
+    esp_copies_dir
     while IFS= read -r line; do say "not backed up: $line"; done < <(source_doc "$SRC_DOC" unmounted)
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
 else
@@ -1309,6 +1315,7 @@ for p in "${EXCL[@]}"; do
     g=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC$p")
     if [[ $p == "$HOME_REAL" ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
     opts+=(--tag "excluded:$p")
+    SNAPOPTS+=(--tag "excluded:$p")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
@@ -1340,18 +1347,20 @@ if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
 fi
 # The snapshot's paths are / (--as-path), as bko-rescue and load read them,
 # its host the installed system's, and it is unchecked until the read-back.
-[[ -z $SNAPHOST ]] || opts+=(--host "$SNAPHOST")
+[[ -z $SNAPHOST ]] || { opts+=(--host "$SNAPHOST"); SNAPOPTS+=(--host "$SNAPHOST"); }
 # A degraded array or pool (D2) says so in the snapshot's tags.  The kept
 # LUKS2 headers (D4) and the opener's document (the arrays' full member
 # lists, for a restore of a degraded source) go in from RAM beside
 # system.json: never into the tree, which is read-only.
-for tg in "${DEGRADED[@]}"; do opts+=(--tag "$tg"); done
+for tg in "${DEGRADED[@]}"; do opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg"); done
 if [[ $STACKED == yes ]]; then
     for f in "${HDR_FILES[@]}"; do opts+=(--add-file "/.bko-holt/luks-headers/$f=$HDR_DIR/$f"); done
     opts+=(--add-file "/.bko-holt/source-open.json=$SRC_DOC")
 fi
-UNREADABLE=no
-bk=("${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --as-path / --tag bko-unchecked "${opts[@]}"
+UNREADABLE=no ESP_UNREADABLE=no
+# A parent is the newest snapshot of this host (and label), whatever its
+# paths: a snapshot with ESP copies has /run/bko-esp among them (below).
+bk=("${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --group-by "host,label" --as-path / --tag bko-unchecked "${opts[@]}"
     --add-file "/.bko-holt/system.json=$WORK/bko/system.json" "$SRC")
 if [[ $STACKED == no ]]; then
     must "${bk[@]}"
@@ -1369,6 +1378,44 @@ else
     fi
 fi
 save_rustic_log backup
+if [[ -n $ESP_COPIES ]]; then
+    # The ESPs nothing mounts (D9, E2): bko-holt source open mounted them
+    # read-only on the stick, outside the tree, under $ESP_COPIES; backed up
+    # as /run/bko-esp, then merged with the tree's snapshot into one, whose
+    # /run is the root's own (the tree's node has its metadata, the ESP
+    # snapshot's /run has none and loses the merge), so nothing hides the
+    # root's /run and nothing is copied onto it.
+    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-tree.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
+    mapfile -t tree_snap < <(comm -13 <(snapshot_ids "$WORK/snapshots-before.json" 2>/dev/null | sort) \
+        <(snapshot_ids "$WORK/snapshots-tree.json" | sort))
+    [[ ${#tree_snap[@]} -eq 1 && ${tree_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
+        die "can't tell the tree's snapshot: ${#tree_snap[@]} new snapshot IDs (${tree_snap[*]})"
+    # shellcheck disable=SC2046,SC2207  # rlog's words, as bk's
+    eb=("${RUSTIC[@]}" $(rlog backup-esp) backup --set-atime yes --group-by "host,label" --as-path /run/bko-esp
+        --tag bko-unchecked "${SNAPOPTS[@]}" "$ESP_COPIES")
+    if [[ $STACKED == no ]]; then
+        must "${eb[@]}"
+    else
+        run "${eb[@]}"
+        rc=$?
+        if [[ $rc -eq 3 ]]; then
+            UNREADABLE=yes ESP_UNREADABLE=yes
+            say "rustic-bko couldn't read everything on the ESP copies (exit 3): the backup goes on, and ends PARTIAL"
+        elif [[ $rc -ne 0 ]]; then
+            die "$STEP: this failed: ${eb[*]}"
+        fi
+    fi
+    save_rustic_log backup-esp
+    "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-esp.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the ESP copies' backup"
+    mapfile -t esp_snap < <(comm -13 <(snapshot_ids "$WORK/snapshots-tree.json" | sort) \
+        <(snapshot_ids "$WORK/snapshots-esp.json" | sort))
+    [[ ${#esp_snap[@]} -eq 1 && ${esp_snap[0]} =~ ^[0-9a-f]{64}$ ]] ||
+        die "can't tell the ESP copies' snapshot: ${#esp_snap[@]} new snapshot IDs (${esp_snap[*]})"
+    # shellcheck disable=SC2046  # rlog's words
+    must "${RUSTIC[@]}" $(rlog merge) merge --delete --tag bko-unchecked "${SNAPOPTS[@]}" "${tree_snap[0]}" "${esp_snap[0]}"
+    save_rustic_log merge
+    say "the ESP copies are in the snapshot at /run/bko-esp (the tree's snapshot ${tree_snap[0]:0:8} and theirs ${esp_snap[0]:0:8}, merged)"
+fi
 must "${RUSTIC[@]}" snapshots
 # This run's snapshot: the one ID that wasn't there before.
 "${RUSTIC[@]}" snapshots --json >"$WORK/snapshots-after.json" 2>>"$LOG" || die "rustic-bko snapshots failed after the backup"
@@ -1382,6 +1429,8 @@ if [[ $UNREADABLE == yes ]]; then
     # What rustic-bko couldn't read, a file it names by its directory looked
     # up in this snapshot (unreadable_list).
     unreadable_list "$RUN/log/backup.log" "$SNAP_ID" >"$WORK/unreadable.txt" 2>>"$LOG"
+    [[ $ESP_UNREADABLE == no ]] ||
+        unreadable_list "$RUN/log/backup-esp.log" "$SNAP_ID" "$ESP_COPIES" /run/bko-esp >>"$WORK/unreadable.txt" 2>>"$LOG"
     say "$(wc -l <"$WORK/unreadable.txt") path(s) left out or saved without their metadata"
     cat "$WORK/unreadable.txt" >>"$LOG"
     PARTIAL=$(wc -l <"$WORK/unreadable.txt")

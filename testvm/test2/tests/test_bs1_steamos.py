@@ -239,11 +239,33 @@ class TestPreflight(unittest.TestCase):
         b["etc_origins"] = []
         p = self.problems()
         self.assertEqual([x for x in p if "etc_origins" in x],
-                         ["bko-holt dump read slot A's /etc handle (etc_handle) but couldn't pair its /etc upper's copied-up "
-                          "entries (no etc_origins; see its warnings): load would leave their origins naming the source's inodes"])
+                         ["bko-holt dump read slot A's /etc handle (etc_handle) but recorded no etc_origins for its /etc upper's "
+                          "copied-up entries: look at the layout's warnings about slot A's var lib/overlays/etc/upper (it couldn't "
+                          "be read, or isn't a directory) and its rootfs's /etc (the lower couldn't be opened beneath its mounts, "
+                          "or its files' handles read); load would leave their origins naming the source's inodes"])
+        # A var with no upper at all: an empty walk, not this stop.
+        a.update({"etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
+                  "etc_origins_walk_started": "1765400000.000000000", "etc_origins_upper_absent": True})
+        self.assertFalse(any("etc_origins" in x for x in self.problems()))
         # Unprivileged (neither): not this stop.
+        del a["etc_origins"]
         del a["etc_handle"], b["etc_handle"]
         self.assertFalse(any("etc_origins" in x for x in self.problems()))
+
+    def test_walk_errors(self):
+        # The dump's walk of an upper met errors (an entry or a subtree it
+        # couldn't read): a stop, naming the count.
+        a, b = self.s["slots"]
+        for x in (a, b):
+            x.update({"etc_handle": "77:00", "etc_origins": [], "etc_origins_seen_unpaired": [], "etc_origins_walk_errors": 0,
+                      "etc_origins_walk_started": "1765400000.000000000"})
+        self.assertEqual(self.problems(), [])
+        b["etc_origins_walk_errors"] = 3
+        p = self.problems()
+        self.assertEqual([x for x in p if "etc_origins" in x],
+                         ["bko-holt dump couldn't read 3 entries below slot B's /etc upper (etc_origins_walk_errors; "
+                          "the first is in the layout's warnings): load would leave whatever they hold, and verify couldn't "
+                          "tell them from entries copied up after the dump; fix what made them unreadable, then back up again"])
 
     def test_slot_missing(self):
         self.s["slots"] = self.s["slots"][:1]
@@ -644,7 +666,7 @@ class TestManifest(unittest.TestCase):
         fid = self.REWRITTEN[21:]
         uuid = self.REWRITTEN[5:21]
 
-        def mark(value, handle=(0x4D, fid), fsuuid=uuid, decoded=(1, 2), lower="/l"):
+        def mark(value, handle=(0x4D, fid), fsuuid=uuid, decoded=(1, 2, stat.S_IFREG), lower="/l"):
             def getxattr(p, n, follow_symlinks=True):
                 self.assertEqual((n, follow_symlinks), (M.OVL_ORIGIN, False))
                 if value is None:
@@ -697,13 +719,13 @@ class TestManifest(unittest.TestCase):
         cpu = 1 if M.sys.byteorder == "big" else 0
         tried = []
 
-        def nothing(value, decoded=(1, 2), fsuuid=uuid):
+        def nothing(value, decoded=(1, 2, stat.S_IFREG), fsuuid=uuid, upper_st=None):
             def decode(root, t, b):
                 tried.append((t, b))
                 return decoded
             tried.clear()
             with mock.patch.object(M, "decode_handle", decode):
-                return M.ovl_names_nothing(value, "/etc-root", fsuuid)
+                return M.ovl_names_nothing(value, "/etc-root", fsuuid, upper_st)
         # A value the kernel decodes: what it names decides.
         self.assertFalse(nothing(v))
         self.assertEqual(tried, [(v[4], v[21:])])
@@ -741,6 +763,25 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(tried, [])
         # The lower's UUID unread: decoded, whatever it says.
         self.assertFalse(nothing(v[:5] + bytes(16) + v[21:], fsuuid=None))
+        # ovl_check_origin_fh after the decode: an inode of another type
+        # than the upper's (inode_wrong_type) goes to "invalid:", -ESTALE,
+        # no origin; one of the upper's type is used; a whiteout upper
+        # (a character device 0/0, ovl_is_whiteout) isn't compared, nor an
+        # upper that couldn't be read.
+        def st(mode, rdev=None):
+            return os.stat_result((mode | 0o644,) + (0,) * 9, {} if rdev is None else {"st_rdev": rdev})
+        reg, dirst = st(stat.S_IFREG), st(stat.S_IFDIR)
+        self.assertTrue(nothing(v, decoded=(1, 2, stat.S_IFDIR), upper_st=reg))
+        self.assertTrue(nothing(v, decoded=(1, 2, stat.S_IFREG), upper_st=dirst))
+        self.assertTrue(nothing(v, decoded=(1, 2, stat.S_IFLNK), upper_st=reg))
+        self.assertTrue(nothing(v, decoded=(1, 2, stat.S_IFCHR), upper_st=st(stat.S_IFBLK, 0)))
+        self.assertFalse(nothing(v, decoded=(1, 2, stat.S_IFREG), upper_st=reg))
+        self.assertFalse(nothing(v, decoded=(1, 2, stat.S_IFDIR), upper_st=dirst))
+        self.assertFalse(nothing(v, decoded=(1, 2, stat.S_IFREG), upper_st=st(stat.S_IFCHR, 0)))
+        self.assertTrue(nothing(v, decoded=(1, 2, stat.S_IFREG), upper_st=st(stat.S_IFCHR, 5)))
+        self.assertFalse(nothing(v, decoded=(1, 2, stat.S_IFDIR)))
+        # A decode that can't be told: "other", whatever the type.
+        self.assertFalse(nothing(v, decoded=None, upper_st=reg))
 
     def test_upper_roots_marked(self):
         rows = {ln.split("\t")[0]: ln.split("\t") for ln in self.manifest("a.tsv").read_text().splitlines()}
@@ -840,11 +881,11 @@ class TestManifest(unittest.TestCase):
             (up / f).write_text("y")
         handles = {}
 
-        def mark(rel, origin, extra=None):
+        def mark(rel, origin, extra=None, decoded=stat.S_IFREG):
             values = {(f"{u}/{rel}", M.OVL_ORIGIN): origin, **(extra or {})}
             with mock.patch.object(M.os, "getxattr", self.xattr_fake(values)), \
                     mock.patch.object(M, "file_handle", lambda p: handles.setdefault(p, (0x4D, fid))), \
-                    mock.patch.object(M, "fs_uuid", lambda p: uuid), mock.patch.object(M, "decode_handle", lambda *a: (1, 2)):
+                    mock.patch.object(M, "fs_uuid", lambda p: uuid), mock.patch.object(M, "decode_handle", lambda *a: (1, 2, decoded)):
                 return M.ovl_entry_mark(str(self.root), f"{u}/{rel}")
         self.assertEqual(mark("ssh/sshd_config", self.REWRITTEN), "lower")
         self.assertEqual(mark("ssh", self.REWRITTEN), "lower")
@@ -853,6 +894,13 @@ class TestManifest(unittest.TestCase):
         # No lower file there; a link on the lower's way (overlayfs stops at
         # it); a renamed entry's redirect to another file type.
         self.assertEqual(mark("gone", self.REWRITTEN), "other")
+        # Decoded to an inode of another type than the entry (a directory
+        # for a regular file, a file for a directory): the kernel's
+        # ovl_check_origin_fh "invalid:", ESTALE, no origin: "unknown".
+        self.assertEqual(mark("gone", self.REWRITTEN, decoded=stat.S_IFDIR), "unknown")
+        self.assertEqual(mark("machine-id", self.ORIGIN, decoded=stat.S_IFLNK), "unknown")
+        self.assertEqual(mark("ssh", self.ORIGIN, decoded=stat.S_IFREG), "unknown")
+        self.assertEqual(mark("ssh", self.ORIGIN, decoded=stat.S_IFDIR), "other")
         self.assertEqual(mark("lnk/sshd_config", self.REWRITTEN), "other")
         self.assertEqual(mark("machine-id", self.REWRITTEN, {(f"{u}/machine-id", M.OVL_REDIRECT): b"/ssh"}), "other")
         self.assertEqual(mark("machine-id", self.REWRITTEN, {(f"{u}/machine-id", M.OVL_REDIRECT): b"/ssh/sshd_config"}), "lower")
@@ -878,7 +926,7 @@ class TestManifest(unittest.TestCase):
         os.link(up / "h1", up / "h3")          # a link made in the upper: no lower h3
         return etc, up
 
-    def entry_marks(self, rels, origins, ctx=None, decoded=(1, 2)):
+    def entry_marks(self, rels, origins, ctx=None, decoded=(1, 2, stat.S_IFREG)):
         """ovl_entry_mark of each of RELS (below the booted slot's upper),
         with ORIGINS ({rel: value}) and file handles that match where the
         lower has the same name; fs_uuid and decode_handle must be given the
@@ -934,51 +982,80 @@ class TestManifest(unittest.TestCase):
         got = self.entry_marks(["h1", "h3"], {"h1": self.REWRITTEN, "h3": self.REWRITTEN})
         self.assertEqual(got, {"h1": "lower", "h3": "lower"})
 
+    OLD = "0.000000000"                  # a walk before every entry here
+    LATE = "9999999999.000000000"        # one after every entry here
+
+    @staticmethod
+    def stamp(ns):
+        """holt's walk_clock form of NS (nanoseconds)."""
+        return f"{ns // 10**9}.{ns % 10**9:09d}"
+
+    def walked(self, slot, pairs=(), left=(), started=OLD, errors=0):
+        """A slot record as dump writes it: etc_origins (PAIRS), the entries
+        it saw and left (LEFT, paths), the walk's errors and start."""
+        return {"slot": slot, "etc_origins": list(pairs), "etc_origins_seen_unpaired": [{"path": r, "why": "other-file"} for r in left],
+                "etc_origins_walk_errors": errors, "etc_origins_walk_started": started}
+
+    def ctx_of(self, *slots, self_slot="B"):
+        lay = {"boot": {"steamos": {"self": self_slot, "slots": list(slots)}}}
+        return M.OvlCtx(M.ovl_layout_pairs(lay), M.ovl_layout_seen(lay))
+
     def test_entry_mark_unpaired(self):
-        # With the dump's pairs and the entries it saw: one it never saw
-        # (copied up after it read the upper) is "lower-unpaired"; one it
-        # paired, by any name of its inode, with this value and lower path,
-        # "lower"; one it saw and left, or paired otherwise, is a
-        # disagreement with its pairing and stays strict ("lower").
+        # With the dump's pairs and what its walk vouches for: one it never
+        # saw (copied up after it read the upper) is "lower-unpaired"; one
+        # it paired, by any name of its inode, with this value and lower
+        # path, "lower"; one it saw and left is a disagreement with its
+        # pairing and stays strict ("lower").  One paired with another
+        # lower path (or value) wasn't seen as it is now: the ctime decides.
         self.entry_tree()
         u, name = self.UPPER, os.fsdecode(b"caf\xe9")
         rels = ["lkabs", "lkup", "fifo", name, "h1", "h3"]
         origins = {r: self.REWRITTEN for r in rels}
         null = self.REWRITTEN[:5] + bytes(16) + self.REWRITTEN[21:]
         origins["fifo"] = null
+        pairs_b = [
+            {"path_hex": "636166e9", "lower_hex": "636166e9", "origin": self.REWRITTEN.hex()},
+            {"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()},
+            {"path": "lkabs", "lower": "elsewhere", "origin": self.REWRITTEN.hex()},
+        ]
         layout = {"boot": {"steamos": {"self": "B", "slots": [
-            {"slot": "A", "etc_origins": [{"path": "lkabs", "lower": "lkabs", "origin": self.REWRITTEN.hex()}],
-             "etc_origins_seen_unpaired": []},
-            {"slot": "B", "etc_origins": [
-                {"path_hex": "636166e9", "lower_hex": "636166e9", "origin": self.REWRITTEN.hex()},
-                {"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()},
-                {"path": "lkabs", "lower": "elsewhere", "origin": self.REWRITTEN.hex()},
-            ], "etc_origins_seen_unpaired": [{"path": "fifo", "why": "other-file"}]},
+            self.walked("A", [{"path": "lkabs", "lower": "lkabs", "origin": self.REWRITTEN.hex()}]),
+            self.walked("B", pairs_b, ["fifo"]),
         ]}}}
         pairs, seen = M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)
         self.assertEqual(set(pairs), set(M.STEAMOS_UPPER_ROOTS))
         self.assertIn((b"lkabs", b"lkabs", self.REWRITTEN), pairs["var/mnt/" + u])
-        self.assertEqual(seen, {u: {b"caf\xe9", b"h1", b"lkabs", b"fifo"}, "var/mnt/" + u: {b"lkabs"}})
+        self.assertEqual(seen, {u: (frozenset({b"fifo"}), 0), "var/mnt/" + u: (frozenset(), 0)})
         got = self.entry_marks(rels, origins, M.OvlCtx(pairs, seen))
-        self.assertEqual(got, {"lkabs": "lower",                   # paired with another lower path: strict
+        self.assertEqual(got, {"lkabs": "lower-unpaired",          # paired with another lower path: unseen, newer
                                "fifo": "lower-null",               # seen, left unpaired: strict
                                "lkup": "lower-unpaired",           # never seen: the copy-up race
                                name: "lower", "h1": "lower", "h3": "lower"})
+        # A walk after them all: the unseen were there to be seen, strict.
+        late = self.ctx_of(self.walked("B", pairs_b, ["fifo"], started=self.LATE))
+        self.assertEqual(self.entry_marks(["lkabs", "lkup"], origins, late), {"lkabs": "lower", "lkup": "lower"})
         # Without a layout's pairs: as before.
         self.assertEqual(self.entry_marks(["lkup"], origins, M.OvlCtx(None)), {"lkup": "lower"})
-        # A slot without the seen list (an older dump), or no etc_origins:
-        # strict, never "-unpaired".
-        for slot in ({"slot": "B"}, {"slot": "B", "etc_origins": [{"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()}]},
-                     {"slot": "B", "etc_origins_seen_unpaired": [{"path": "h1", "why": "other-file"}]}):
-            older = {"boot": {"steamos": {"self": "B", "slots": [slot]}}}
-            ctx = M.OvlCtx(M.ovl_layout_pairs(older), M.ovl_layout_seen(older))
+        # A slot without the seen list (an older dump), no etc_origins, no
+        # walk error count or start (a dump from before them), or a start
+        # or count holt doesn't write: strict, never "-unpaired".
+        h1 = [{"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()}]
+        full = self.walked("B", h1)
+        older = [{"slot": "B"}, {"slot": "B", "etc_origins": h1},
+                 {"slot": "B", "etc_origins_seen_unpaired": [{"path": "h1", "why": "other-file"}]}]
+        older += [{k: v for k, v in full.items() if k != gone} for gone in ("etc_origins_walk_errors", "etc_origins_walk_started")]
+        older += [{**full, "etc_origins_walk_started": t} for t in ("1765400000", "1765400000.5", "x.000000000", 1765400000, None)]
+        older += [{**full, "etc_origins_walk_errors": e} for e in (True, "0", None, 0.0)]
+        for slot in older:
+            ctx = self.ctx_of(slot)
+            self.assertEqual(ctx.seen[u], None, slot)
             self.assertEqual(self.entry_marks(["lkup"], origins, ctx), {"lkup": "lower"}, slot)
         # A seen list with an item it can't read, or a dump that saw no
         # entry at all (a walk that found nothing): strict too.
         for left in ([{"path_hex": "6", "why": "x"}], [{"why": "x"}], ["x"]):
-            lay = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [], "etc_origins_seen_unpaired": left}]}}}
+            lay = {"boot": {"steamos": {"self": "B", "slots": [{**self.walked("B"), "etc_origins_seen_unpaired": left}]}}}
             self.assertEqual(M.ovl_layout_seen(lay)[u], None, left)
-        nothing = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [], "etc_origins_seen_unpaired": []}]}}}
+        nothing = {"boot": {"steamos": {"self": "B", "slots": [self.walked("B")]}}}
         self.assertEqual(M.ovl_layout_seen(nothing)[u], None)
         # Not SteamOS's layout, or items that aren't pairs.
         self.assertIsNone(M.ovl_layout_pairs({"boot": {}}))
@@ -999,20 +1076,77 @@ class TestManifest(unittest.TestCase):
         u = self.UPPER
         rels = ["lkabs", "lkup", "h1", "h3"]
         origins = {r: self.REWRITTEN for r in rels}
-        layout = {"boot": {"steamos": {"self": "B", "slots": [{"slot": "B", "etc_origins": [],
-                                                                "etc_origins_seen_unpaired": [{"path": r, "why": "other-file"} for r in rels]}]}}}
-        got = self.entry_marks(rels, origins, M.OvlCtx(M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)))
+        got = self.entry_marks(rels, origins, self.ctx_of(self.walked("B", left=rels)))
         self.assertEqual(got, {r: "lower" for r in rels})
         rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=(got["lkup"], "unknown"), rel=f"{u}/lkup")
         self.assertEqual(rc, 1, out)
         self.assertTrue(self.unexpected(out)[0].startswith(f"xattrs: {u}/lkup ({M.OVL_MARK}: b'lower' -> b'unknown')"), out)
-        # The same entry never seen by the dump: the race, kept and naming
-        # nothing: a pass.
-        layout["boot"]["steamos"]["slots"][0]["etc_origins_seen_unpaired"] = [{"path": "h1", "why": "other-file"}]
-        got = self.entry_marks(["lkup"], origins, M.OvlCtx(M.ovl_layout_pairs(layout), M.ovl_layout_seen(layout)))
+        # The same entry never seen by the dump, copied up after its walk:
+        # the race, kept and naming nothing: a pass.
+        got = self.entry_marks(["lkup"], origins, self.ctx_of(self.walked("B", left=["h1"])))
         self.assertEqual(got, {"lkup": "lower-unpaired"})
         rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=(got["lkup"], "unknown"), rel=f"{u}/lkup")
         self.assertEqual(rc, 0, out)
+        # ... but there before the walk started: a walk that missed it (a
+        # bug), strict: lower -> unknown FAILs.
+        got = self.entry_marks(["lkup"], origins, self.ctx_of(self.walked("B", left=["h1"], started=self.LATE)))
+        self.assertEqual(got, {"lkup": "lower"})
+
+    def test_entry_mark_walk_errors(self):
+        # The walk met errors (an unreadable directory drops a subtree, an
+        # unreadable xattr an entry): it can't vouch for what it missed, so
+        # none of the slot's entries gets the leniency, however new.
+        self.entry_tree()
+        u = self.UPPER
+        origins = {"lkup": self.REWRITTEN}
+        for errors, want in ((0, "lower-unpaired"), (1, "lower"), (7, "lower")):
+            ctx = self.ctx_of(self.walked("B", left=["h1"], errors=errors))
+            self.assertEqual(ctx.seen[u] is None, errors != 0)
+            self.assertEqual(self.entry_marks(["lkup"], origins, ctx), {"lkup": want}, errors)
+
+    def test_entry_mark_ctime(self):
+        # An entry the dump never saw is the copy-up race only when its
+        # upper inode's ctime is at or after the walk's start (a copy-up
+        # renames its inode into the upper: a new ctime); older, it was
+        # there to be seen: strict.
+        self.entry_tree()
+        u = self.UPPER
+        origins = {"lkup": self.REWRITTEN}
+        c = os.lstat(self.root / u / "lkup").st_ctime_ns
+        for started, want in ((c - 10**9, "lower-unpaired"), (c, "lower-unpaired"), (c + 1, "lower"), (c + 10**9, "lower")):
+            ctx = self.ctx_of(self.walked("B", left=["h1"], started=self.stamp(started)))
+            self.assertEqual(ctx.seen[u], (frozenset({b"h1"}), started))
+            self.assertEqual(self.entry_marks(["lkup"], origins, ctx), {"lkup": want}, started - c)
+        # The time as holt writes it, parsed exactly.
+        self.assertEqual(M.ovl_walk_started("1765400000.000000001"), 1765400000 * 10**9 + 1)
+        for bad in ("1765400000", "1765400000.00000001", "-1.000000000", " 1.000000000", "1.000000000\n", 1, None):
+            self.assertIsNone(M.ovl_walk_started(bad), bad)
+
+    def test_entry_mark_renamed_onto_paired(self):
+        # The dump paired h1 with the value it had then; after the walk a
+        # file was renamed onto h1 (or it was copied up anew), and h1 now
+        # holds another value naming its lower file.  Its path alone doesn't
+        # make it seen: (path, lower path, value) must match a pair, so it is
+        # unseen and its ctime decides.
+        self.entry_tree()
+        u = self.UPPER
+        origins = {"h1": self.REWRITTEN}
+        then = [{"path": "h1", "lower": "h1", "origin": self.ORIGIN.hex()}]
+        c = os.lstat(self.root / u / "h1").st_ctime_ns
+        ctx = self.ctx_of(self.walked("B", then, started=self.stamp(c)))
+        self.assertEqual(self.entry_marks(["h1", "h3"], origins | {"h3": self.REWRITTEN}, ctx),
+                         {"h1": "lower-unpaired", "h3": "lower-unpaired"})
+        # The race's outcome: kept and naming nothing as restored, a pass.
+        rc, out = self.origins(self.ORIGIN, self.ORIGIN, marks=("lower-unpaired", "unknown"), rel=f"{u}/h1")
+        self.assertEqual(rc, 0, out)
+        # Older than the walk: the dump saw some other h1, strict.
+        ctx = self.ctx_of(self.walked("B", then, started=self.stamp(c + 1)))
+        self.assertEqual(self.entry_marks(["h1"], origins, ctx), {"h1": "lower"})
+        # Paired with this very value and lower path: "lower", whatever the
+        # time.
+        now = [{"path": "h1", "lower": "h1", "origin": self.REWRITTEN.hex()}]
+        for started in (self.OLD, self.LATE):
+            self.assertEqual(self.entry_marks(["h1"], origins, self.ctx_of(self.walked("B", now, started=started))), {"h1": "lower"})
 
     def test_entry_mark_one_filesystem(self):
         # An entry on another filesystem than its upper root (a mount point

@@ -35,6 +35,13 @@ rw)
   ls $mnt/backotter | tr "\n" " "; unmount $mnt; exit $r ;;
 settings)
   mount -ro -t fat $part $mnt || exit 1
+  # An image before 8903893c (settings.json since) ships settings.toml: its format and schema lines.
+  o=$mnt/backotter/settings.toml
+  if test ! -e $mnt/backotter/settings.json && test -e $o; then
+    grep -qx 'format = "backotter-settings"' $o && grep -qx 'schema = 1' $o; r=$?
+    test $r -eq 0 && echo "warning: settings.toml, no settings.json (an image before 8903893c); format backotter-settings, schema 1"
+    unmount $mnt; exit $r
+  fi
   f=$mnt/backotter/settings.json
   python3 -c 'import json, sys; s = json.load(open(sys.argv[1], encoding="utf-8-sig")); sys.exit((s["format"], s["schema"]) != ("backotter-settings", 1))' $f; r=$?
   test $r -eq 0 && echo "format backotter-settings, schema 1"

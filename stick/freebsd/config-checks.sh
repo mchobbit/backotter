@@ -37,6 +37,13 @@ rw)
 settings)
   mkdir -p $mnt
   mount -t msdosfs -o ro "$part" $mnt || exit 1
+  # An image before 8903893c (settings.json since) ships settings.toml: its format and schema lines.
+  o=$mnt/backotter/settings.toml
+  if test ! -e $mnt/backotter/settings.json && test -e $o; then
+    grep -qx 'format = "backotter-settings"' $o && grep -qx 'schema = 1' $o; r=$?
+    test $r -eq 0 && echo "warning: settings.toml, no settings.json (an image before 8903893c); format backotter-settings, schema 1"
+    umount $mnt; exit $r
+  fi
   f=$mnt/backotter/settings.json
   test "$(/usr/libexec/flua /tmp/bko-json.lua $f format schema)" = "backotter-settings 1" && test -s $mnt/README.txt; r=$?
   test $r -eq 0 && echo "format backotter-settings, schema 1; README.txt there"

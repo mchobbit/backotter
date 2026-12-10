@@ -1414,9 +1414,12 @@ backup before the first update.
   inode overlayfs would find on that lower, as the kernel's lookup has it:
   a value `ovl_check_fb_len` refuses or takes as "origin unknown", another
   CPU's, a UUID other than the lower's, zeros included since SteamOS's two
-  filesystems rule out `uuid=off`, or a handle that decodes to nothing;
-  bytes past the value's own `len` ignored), `other` (another inode, or it
-  can't be told), `none`), and so
+  filesystems rule out `uuid=off`, a handle that decodes to nothing, or
+  one that decodes to an inode of another type than the upper's, which
+  `ovl_check_origin_fh` takes as ESTALE; bytes past the value's own `len`
+  ignored; harmless for an entry, not for an upper root, whose bytes the
+  mount checks with the inodes index on: no rule accepts a root becoming
+  `unknown`), `other` (another inode, or it can't be told), `none`), and so
   does each entry below an upper root that has an origin (against the
   lower file at its own path, or its `trusted.overlay.redirect`'s; the
   names of one upper inode marked alike; nothing on another filesystem
@@ -1426,16 +1429,23 @@ backup before the first update.
   origins, which may change only between two `lower` or two `lower-null`.
   The baseline's manifest is given the dump's `layout.json` (bs1-backup,
   SteamOS only): an entry marked `lower` or `lower-null` that the dump
-  never saw (in neither `slots[].etc_origins` nor
-  `slots[].etc_origins_seen_unpaired`: copied up, or anew, after the dump
+  never saw (not paired in `slots[].etc_origins` with this path, lower
+  path and value, and not in `slots[].etc_origins_seen_unpaired`) and
+  whose upper inode's ctime is at or after the dump's walk started
+  (`slots[].etc_origins_walk_started`: copied up, or anew, after the dump
   read the upper, before the backup) is marked `lower-unpaired` or
-  `lower-null-unpaired`.  One the dump saw and didn't pair (or paired with
-  another value or lower path) while the manifest says it names its lower
-  file is a disagreement with the dump's pairing and stays `lower`, as does
-  every entry of a slot whose dump lacks either list (an older dump) or saw
-  no entry at all; so an empty or broken pairing FAILs (`lower ->
-  unknown`).  bs1-backup stops (`bs1-steamos preflight`) when the dump has a
-  slot's `etc_handle` but no `etc_origins`: its privileged pairing failed.
+  `lower-null-unpaired`.  One the dump saw and didn't pair while the
+  manifest says it names its lower file is a disagreement with the dump's
+  pairing and stays `lower`; so does one it never saw that is older than
+  the walk (there to be seen: a walk error or bug missed it), and every
+  entry of a slot whose dump lacks either list (an older dump), saw no
+  entry at all, counted walk errors (`etc_origins_walk_errors` not 0) or
+  lacks the count or the walk time; so an empty or broken pairing FAILs
+  (`lower -> unknown`).  bs1-backup stops (`bs1-steamos preflight`) when
+  the dump has a slot's `etc_handle` but no `etc_origins` (a walk or
+  pairing that failed: the message names what to look at; a var without
+  the upper is an empty walk, not this), or when a slot's walk counted
+  errors.
   load has no proof to rewrite it, so it comes back
   byte for byte, and `verify` accepts it only when, as restored, it names
   no inode (`lower-unpaired -> unknown`, likewise from `other`, a value

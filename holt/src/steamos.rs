@@ -920,9 +920,16 @@ fn read_slot<'a>(
             // names their own lower file (crate::ovlorigin::pair): load
             // rewrites those to the restored file's handle.  Left out
             // where it can't be told.
-            if let Some(es) = &upper {
+            if let Some(up) = &upper {
                 let uuid = r.uuid.as_deref().and_then(crate::ovlorigin::uuid_bytes);
-                if let Some((p, n)) = sys.overlay_pair(es, b, "etc", uuid) {
+                // No upper at all (ENOENT): nothing copied up, nothing to
+                // pair, nothing missed.
+                let paired = if up.absent {
+                    Some((Vec::new(), Vec::new()))
+                } else {
+                    sys.overlay_pair(&up.entries, b, "etc", uuid)
+                };
+                if let Some((p, n)) = paired {
                     o.put(
                         "etc_origins",
                         p.iter()
@@ -938,6 +945,18 @@ fn read_slot<'a>(
                             .map(crate::ovlorigin::Unpaired::json)
                             .collect::<Vec<_>>(),
                     );
+                    // What the walk may have missed: its errors (each an
+                    // entry or a subtree; bs1-manifest gives such a slot no
+                    // leniency, bs1-steamos preflight stops), and when it
+                    // started (an entry it never saw whose upper inode's
+                    // ctime is before this was there to be seen).
+                    o.put("etc_origins_walk_errors", up.errors.len() as u64);
+                    o.put("etc_origins_walk_started", up.started.as_str());
+                    // The note that there was no upper to walk (a fresh
+                    // install's other slot, before it boots).
+                    if up.absent {
+                        o.put("etc_origins_upper_absent", true);
+                    }
                 }
             }
             // The other rootfs, mounted by dump itself: its allocation

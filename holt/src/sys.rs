@@ -506,21 +506,21 @@ impl Sys {
     }
 
     /// The entries below the overlay upper directory UPPER that carry a
-    /// `trusted.overlay.origin`, with their lower paths
-    /// (`crate::ovlorigin::read_upper`; under a --sysroot, UPPER there).
-    /// None unprivileged (trusted.* can't be read) or where UPPER isn't a
-    /// directory; a test reads `with_xattr`'s, when it gave some.  The
-    /// walk's errors are a warning.
-    pub fn overlay_upper(&self, upper: &str) -> Option<Vec<crate::ovlorigin::Entry>> {
+    /// `trusted.overlay.origin`, with their lower paths, the walk's errors
+    /// and when it started (`crate::ovlorigin::read_upper`; under a
+    /// --sysroot, UPPER there).  None unprivileged (trusted.* can't be
+    /// read) or where UPPER can't be read or isn't a directory (a
+    /// warning); a test reads `with_xattr`'s, when it gave some.  A
+    /// missing UPPER (ENOENT) is an empty walk (`absent`: no warning, a
+    /// fresh install's other slot has none until it boots; the dump notes
+    /// it in the slot's record).  The walk's errors are a warning.
+    pub fn overlay_upper(&self, upper: &str) -> Option<crate::ovlorigin::UpperWalk> {
         let path = if self.root == Path::new("/") {
             PathBuf::from(upper)
         } else {
             self.root.join(upper.trim_start_matches('/'))
         };
-        let (es, errs) = if self.root != Path::new("/") && !self.xattrs.is_empty() {
-            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                return None;
-            }
+        let walk = if self.root != Path::new("/") && !self.xattrs.is_empty() {
             let get = |p: &Path, n: &std::ffi::CStr| -> std::io::Result<Option<Vec<u8>>> {
                 let abs = format!("/{}", p.strip_prefix(&self.root).unwrap_or(p).display());
                 let n = n.to_string_lossy();
@@ -530,19 +530,28 @@ impl Sys {
                     .and_then(|v| v.iter().find(|(k, _)| *k == n))
                     .map(|(_, v)| v.clone()))
             };
-            crate::ovlorigin::upper_entries_with(&path, &get)
+            crate::ovlorigin::walk_upper(&path, &get)
         } else if self.privileged {
-            crate::ovlorigin::read_upper(&path).ok()?
+            crate::ovlorigin::read_upper(&path)
         } else {
             return None;
         };
-        if let Some(first) = errs.first() {
+        let walk = match walk {
+            Ok(w) => w,
+            Err(e) => {
+                self.warn(format!(
+                    "{upper} couldn't be read for its entries' trusted.overlay.origin: {e}"
+                ));
+                return None;
+            }
+        };
+        if let Some(first) = walk.errors.first() {
             self.warn(format!(
-                "{} entries below {upper} couldn't be read for their trusted.overlay.origin (first: {first}): load leaves those as they are",
-                errs.len()
+                "{} entries below {upper} couldn't be read for their trusted.overlay.origin (first: {first}): load leaves those as they are, and the dump counts them (etc_origins_walk_errors)",
+                walk.errors.len()
             ));
         }
-        Some(es)
+        Some(walk)
     }
 
     /// Of ENTRIES (`overlay_upper`), those whose origin is the handle of

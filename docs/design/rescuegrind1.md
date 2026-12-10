@@ -1,6 +1,8 @@
 # Spec: RescueGrind1, a find-and-fix loop for the rescue images
 
-Status: draft for discussion, 2026-12-10; nothing built; D1-D5 open.
+Status: approved by the user 2026-12-10 with every recommendation (D1-D5,
+§13), as written; nothing built. D5's CLAUDE.md change (the `rg1/`
+branch) is the user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
 No host was touched. Facts marked *unverified* get a check in a build step.
@@ -409,6 +411,8 @@ publish once ImgTest2All release passes on that round? If not, what must
 be fixed first.
 
 ## 13. Decisions for the user
+
+All five approved by the user 2026-12-10 as recommended.
 
 | # | Question | Recommend | Alternative |
 |---|---|---|---|

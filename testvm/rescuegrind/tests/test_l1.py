@@ -308,7 +308,9 @@ class Screen(unittest.TestCase):
             self.assertGreater(facts["lit"], 0.05)
             with open(p, "wb") as f:
                 f.write(b"P6\n%d %d\n255\n" % (w, h) + b"\0" * (w * h * 3))
-            self.assertEqual(l1.screen_facts(*l1.read_ppm(p))["lit"], 0.0)
+            blank = l1.screen_facts(*l1.read_ppm(p))
+            self.assertEqual(blank["lit"], 0.0)
+            self.assertNotEqual(blank["sha256"], facts["sha256"])
 
     def test_keys(self):
         sent = []

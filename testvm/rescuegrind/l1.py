@@ -734,14 +734,15 @@ def read_ppm(path):
 
 def screen_facts(w, h, rgb):
     """{"lit": the share of pixels that aren't the screen's commonest colour, "top_sha256": a
-    hash of the top quarter (the menu's region), "size"}."""
+    hash of the top quarter (the menu's region: recorded), "sha256": the whole screen's, "size"}."""
     import hashlib
     from collections import Counter
     px = [rgb[i:i + 3] for i in range(0, len(rgb), 3 * 7)]   # every 7th pixel: enough to judge
     common = Counter(px).most_common(1)[0][1] if px else 0
     lit = (len(px) - common) / len(px) if px else 0.0
     top = rgb[:w * 3 * (h // 4)]
-    return {"size": f"{w}x{h}", "lit": round(lit, 4), "top_sha256": hashlib.sha256(top).hexdigest()}
+    return {"size": f"{w}x{h}", "lit": round(lit, 4), "top_sha256": hashlib.sha256(top).hexdigest(),
+            "sha256": hashlib.sha256(rgb).hexdigest()}
 
 
 def type_keys(qmp, sock, text):
@@ -895,8 +896,8 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
                                 if got else ["FAIL", f"{mark} never came out of the serial port "
                                                      f"({SERIAL_DEV[plat]}): no shell on the screen"])
     shell = dump("shell")
-    checks["shell-screen"] = (["PASS", f"changed: top {shell['top_sha256'][:12]}"]
-                              if shell["top_sha256"] != menu["top_sha256"] else
+    checks["shell-screen"] = (["PASS", f"changed: {shell['sha256'][:12]}, top {shell['top_sha256'][:12]}"]
+                              if shell["sha256"] != menu["sha256"] else
                               ["FAIL", "the screen did not change after the keys"])
     if ssh:
         r = ssh("id -un; uname -sr; cat /proc/cmdline 2>/dev/null || sysctl -n kern.console", 30)

@@ -267,7 +267,9 @@ class Judge(unittest.TestCase):
         self.assertEqual((v, why), ("PASS", ""))
         self.assertEqual(len(notes), 2)
         v, why, _ = l1.judge(hw(cpus=4, vga="none"), "freebsd", False, "", log, 0, self.F)
-        self.assertEqual((v, why), ("FAIL", "check root-shells FAIL: "))   # (only DragonFly's root shells)
+        self.assertEqual((v, why), ("FAIL", "check root-shells FAIL: "))   # (FreeBSD's is ttyv1-root-shell)
+        v, why, _ = l1.judge(hw(cpus=4, vga="none"), "linux", False, "", log.replace(b"root-shells", b"x"), 0, self.F)
+        self.assertEqual((v, why), ("FAIL", "check console-screen FAIL: "))   # (Linux's run with no card)
         v, why, _ = l1.judge(hw(cpus=4, vga="std"), "dragonfly", False, "", log, 0, self.F)
         self.assertEqual((v, why), ("FAIL", "check console-screen FAIL: "))
 
@@ -463,6 +465,27 @@ class Run(test_rg.Base):
         self.assertIn("l1 linux q (uefi, 1024 MiB, 2 cpus, q35, stick on sata, extra none, vga std): UNSUPPORTED: "
                       "no AHCI driver (a stand-in)", text)
         self.assertIn("l1 linux: FAIL", text)
+
+    def test_rejudge(self):
+        w = self.init()
+        self.grind_linux(w)
+        plan = rg.l1_plan(w, "linux", "r4", "profiles", profiles="p02,bad-ram", floor_mib=600)
+        self.assertEqual(rg.do_l1(w, plan, out=lambda s: None), 0)
+        # a judge that changed its mind: the record says FAIL; rejudged, it is the PASS it is
+        res_p = os.path.join(plan["out"], "results.json")
+        with open(res_p) as f:
+            res = json.load(f)
+        res["profiles"]["p02"].update(verdict="FAIL", outcome="FAIL", why="old judge")
+        res["verdict"] = "FAIL"
+        with open(res_p, "w") as f:
+            json.dump(res, f)
+        r = subprocess.run([sys.executable, "-B", L1, "rejudge", plan["out"], "--tree", self.tree],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("p02: FAIL -> PASS", r.stdout)
+        with open(res_p) as f:
+            self.assertEqual(json.load(f)["profiles"]["bad-ram"]["outcome"], "XFAIL")
+        self.assertTrue(os.path.isfile(os.path.join(plan["out"], "results.orig.json")))
 
     def test_dry_run_and_refusals(self):
         w = self.init()

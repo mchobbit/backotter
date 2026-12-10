@@ -8,6 +8,7 @@
                [--floor-mib N] [--width W] [--mem G] [--timeout S]
     l1.py boot --platform P --img IMG --harness DIR --log FILE --result FILE --firmware F
                --ram-mib N --cpus N --machine M --bus B --extra E --vga V [--zoo DIR] [--timeout S]
+    l1.py rejudge RECORDS --tree T   (a run's records judged again by this judge; by hand)
 
 The hardware options live here, not in stick/boot-test.py: boot-test.py is an ImgTest2 key
 input (testvm/test2/img/spec.json) and a HoltTest2 `+img` input, and an edit to it re-keys
@@ -88,10 +89,14 @@ GIB = 1 << 30
 OOPS = re.compile(rb"Oops:|BUG: |blocked for more than \d+ seconds|soft lockup - CPU|Call Trace:|Fatal trap \d|"
                   rb"(?:^|\] )panic: |uvm_fault\(|kernel page fault", re.M)
 CHECK_LINE = re.compile(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n")
-# The platforms' checks of the console on the screen (and DragonFly's root shells on ttyv1-7):
+# The platforms' checks of the console and the root shells on the screen's virtual terminals:
 # with vga none there is no screen, so their FAIL is noted, not counted (every other check is).
+# Linux's (tty1-console, tty2-root-shell) are not among them: its virtual terminals run with no
+# graphics card too.
 SCREEN_CHECKS = {"console-screen"}
-SCREEN_CHECKS_OF = {"dragonfly": {"console-screen", "root-shells"}}
+SCREEN_CHECKS_OF = {"freebsd": {"console-screen", "ttyv1-root-shell"}, "netbsd": {"console-screen", "ttyE1-root-shell"},
+                    "dragonfly": {"console-screen", "root-shells"}, "illumos": {"console-screen", "root-shells"},
+                    "linux": set()}
 
 # The guest's CPU count and memory, and its kernel log, per platform (typed in the root shell
 # by boot-test.py's `check NAME 'CMD'`: CMD runs under sh -c, so no single quote in it).
@@ -1078,9 +1083,48 @@ def verdict_of(res):
     return "PASS"
 
 
+def rejudge_main(a):
+    """The profile boots of a run's records (rg-L/out/l1/RUN/P) judged again by this l1.py (its
+    judge, the tree's boot-test.py FAILURE): results.json rewritten, the old kept as
+    results.orig.json.  Exit 0 when the run now passes."""
+    d = a.records
+    res = read_json(os.path.join(d, "results.json"))
+    if not res:
+        print(f"l1: no {d}/results.json", file=sys.stderr)
+        return 2
+    bt = load_boot_test(os.path.join(a.tree, "stick", "boot-test.py"))
+    orig = os.path.join(d, "results.orig.json")
+    if not os.path.exists(orig):
+        shutil.copy(os.path.join(d, "results.json"), orig)
+    for key, r in (res.get("profiles") or {}).items():
+        bd = os.path.join(d, r.get("dir") or key)
+        if not os.path.isfile(os.path.join(bd, "boot.out")) or r.get("verdict") in ("UNSUPPORTED", "HARNESS"):
+            continue
+        hw = r["hw"]
+        runner = Runner(argparse.Namespace(platform=res["platform"]), "", "", d, bt)
+        new = runner.finish(hw, bd, r.get("rc"))
+        exp = hw.get("expect", "pass")
+        new["expect"] = exp
+        new["outcome"] = {("fail", "FAIL"): "XFAIL", ("fail", "PASS"): "XPASS"}.get((exp, new["verdict"]), new["verdict"])
+        if new["outcome"] != r.get("outcome"):
+            print(f"{key}: {r.get('outcome')} -> {new['outcome']}")
+        res["profiles"][key] = new
+        print(line_of(res["platform"], key, new))
+    res["verdict"] = verdict_of(res)
+    res["rejudged"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with open(os.path.join(d, "results.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print(f"l1 {res['platform']}: {res['verdict']} (rejudged)")
+    return 0 if res["verdict"] == "PASS" else 1
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="l1.py", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    rj = sub.add_parser("rejudge")
+    rj.add_argument("records")
+    rj.add_argument("--tree", required=True)
     r = sub.add_parser("run")
     r.add_argument("--platform", choices=PLATS, required=True)
     r.add_argument("--img", required=True)
@@ -1121,6 +1165,8 @@ def main(argv=None):
     a = parser().parse_args(argv)
     if a.cmd == "boot":
         return boot_main(a)
+    if a.cmd == "rejudge":
+        return rejudge_main(a)
     try:
         return run_main(a)
     except ProfileError as e:

@@ -9,6 +9,7 @@ No VM, no root, no SteamOS: fake findmnt, lsblk, mount and systemctl."""
 
 import base64
 import contextlib
+import errno
 import functools
 import importlib.machinery
 import importlib.util
@@ -469,6 +470,14 @@ class TestManifest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t)
         self.root = self.t / "root"
         steamos_tree(self.root)
+        if not hasattr(os, "getxattr"):
+            # The self-test on the Mac: its os has no getxattr (the guest's
+            # Linux has), and these trees have no extended attributes.
+            def none(p, n, follow_symlinks=True):
+                raise OSError(errno.ENODATA, os.strerror(errno.ENODATA), p)
+            patch = mock.patch.object(M.os, "getxattr", none, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def manifest(self, name):
         out = self.t / name
@@ -920,7 +929,12 @@ class TestManifest(unittest.TestCase):
             (d / "lkabs").symlink_to("/etc/passwd")
             (d / "lkup").symlink_to("../../../../../etc/hostname")
             os.mkfifo(d / "fifo")
-            (d / os.fsdecode(b"caf\xe9")).write_text("x")
+            try:
+                (d / os.fsdecode(b"caf\xe9")).write_text("x")
+            except OSError as e:
+                if e.errno != errno.EILSEQ:
+                    raise
+                self.skipTest("this filesystem refuses a name that isn't UTF-8 (APFS)")
         (etc / "h1").write_text("x")
         (up / "h1").write_text("y")
         os.link(up / "h1", up / "h3")          # a link made in the upper: no lower h3

@@ -42,6 +42,7 @@ def load(name, path):
 
 
 S = load("bs1_sysupdate_under_test", BS1 / "bs1-sysupdate")
+BASH44 = subprocess.run(["bash", "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 ))"]).returncode == 0
 M = load("bs1_manifest_sysupdate_under_test", BS1 / "bs1-manifest")
 
 
@@ -325,8 +326,8 @@ class TestCommon(unittest.TestCase):
         self.bin.mkdir()
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
 
-    def sh(self, body, *names, pre=""):
-        lib = bash_functions(BS1 / "bs1-common", *names)
+    def sh(self, body, *names, pre="", osrel="/etc/os-release"):
+        lib = bash_functions(BS1 / "bs1-common", *names).replace("/etc/os-release", str(osrel))
         script = (f'set -uo pipefail\ndie() {{ echo "DIE: $*"; exit 1; }}\nsay() {{ echo "SAY: $*"; }}\n'
                   f'must() {{ "$@" || die "this failed: $*"; }}\n{pre}\n{lib}\n{body}\n')
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=self.env)
@@ -386,10 +387,13 @@ class TestCommon(unittest.TestCase):
         exe(su, '#!/bin/sh\necho "Automatically discovered block device" >&2\ncase "$2" in list) echo "51.1-66 current";; features) echo "devel off";; esac\n')
         exe(self.bin / "systemd-sysext", "#!/bin/sh\necho 'No OS extensions found.'\n")
         exe(self.bin / "systemd-confext", "#!/bin/sh\necho 'gnomeos-base-config directory'\n")
-        r = self.sh("package_list", "sysupdate_packages", "package_list", pre=f"SYSUPDATE_BIN={su}\nis_sysupdate() {{ return 0; }}")
+        osrel = self.t / "os-release"      # its own: the Mac running the self-test has none
+        osrel.write_text('ID="org.gnome.os"\nIMAGE_ID="gnomeos"\nIMAGE_VERSION="51.1-66"\n')
+        r = self.sh("package_list", "sysupdate_packages", "package_list", pre=f"SYSUPDATE_BIN={su}\nis_sysupdate() {{ return 0; }}",
+                    osrel=osrel)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
-        self.assertTrue(any(x.startswith("image ") for x in lines), lines)
+        self.assertIn("image gnomeos 51.1-66", lines)
         self.assertIn("sysupdate 51.1-66 current", lines)
         self.assertIn("feature devel off", lines)
         self.assertIn("sysext No OS extensions found.", lines)
@@ -481,6 +485,7 @@ class TestLuks(unittest.TestCase):
         self.assertIn("own='root:f3ba:tpm2'", rec)
         self.assertIn("volumes=''", rec)
 
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer (an empty array under set -u): the Mac has 3.2")
     def test_no_token_is_attended(self):
         r, rec = self.run_luks(["systemd-recovery"])
         self.assertEqual(r.returncode, 0, r.stderr)

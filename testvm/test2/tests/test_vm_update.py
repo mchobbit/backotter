@@ -1406,7 +1406,7 @@ class TestInGuest(unittest.TestCase):
                     case "$1" in
                     is-active)
                         s=$(head -n 1 {d}/states)
-                        [ "$(wc -l <{d}/states)" -gt 1 ] && sed -i 1d {d}/states
+                        [ "$(wc -l <{d}/states)" -gt 1 ] && tail -n +2 {d}/states >{d}/states.new && mv {d}/states.new {d}/states
                         printf "$s\\n"
                         case $s in active*) return 0 ;; *) return 3 ;; esac ;;
                     esac
@@ -2006,8 +2006,10 @@ esac
         sec = self.sections()["Linux.pacman"]
         start = sec.index("        fetched pacman -Sy --noconfirm || exit 1")
         end = sec.index("|| exit 1\n", sec.index("fetched pacman -Su --noconfirm", start)) + len("|| exit 1\n")
-        code = (f'keyrings="{" ".join(keyrings)}"\nfetched() {{ "$@"; }}\nhas() {{ return 1; }}\n' + textwrap.dedent(sec[start:end])
-                + "echo fell-through\n")
+        # A meminfo of its own: the Mac running the self-test has no /proc.
+        (d / "meminfo").write_text("MemTotal:        6000000 kB\nMemAvailable:    5000000 kB\n")
+        code = (f'keyrings="{" ".join(keyrings)}"\nfetched() {{ "$@"; }}\nhas() {{ return 1; }}\n'
+                + textwrap.dedent(sec[start:end]).replace("/proc/meminfo", str(d / "meminfo")) + "echo fell-through\n")
         r = subprocess.run(["/bin/sh", "-c", code], capture_output=True, text=True, env={"PATH": str(d / "bin")})
         self.assertEqual((r.returncode, "fell-through" in r.stdout.splitlines()), (rc, rc == 0), r.stdout + r.stderr)
         self.assertEqual(r.stderr, "")
@@ -2623,9 +2625,14 @@ esac"""
         fail = ('a=${2#--}; i=$(cat $d/$a.i 2>/dev/null || echo 0); echo $((i + 1)) >$d/$a.i\n'
                 '    if [ $i -lt $(cat $d/$a.k) ]; then cat $d/$a.err; exit 1; fi\n    ')
         hang = f"exec {shutil.which('sleep')} 8"       # longer than the run's own timeout below
+        # The Mac running the self-test has no timeout(1): one as it does it (exit 124).
+        (d / "timeout.py").write_text(f"#!{sys.executable}\nimport subprocess, sys\ntry:\n"
+                                      "    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)\n"
+                                      "except subprocess.TimeoutExpired:\n    sys.exit(124)\n")
+        (d / "timeout.py").chmod(0o755)
         stubs = {
             "uname": "echo Linux", "sleep": "true",
-            "timeout": f'shift\nexec {shutil.which("timeout")} 1 "$@"',
+            "timeout": f'shift\nexec {shutil.which("timeout") or d / "timeout.py"} 1 "$@"',
             "snap": f"""d={d}
 echo "$*" >>$d/calls
 [ ! -e $d/stopped ] || {hang}

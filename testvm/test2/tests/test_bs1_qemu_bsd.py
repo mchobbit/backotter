@@ -158,7 +158,9 @@ class Churn(unittest.TestCase):
 
 class Monitor(unittest.TestCase):
     def test_one_command_one_answer(self):
-        t = Path(tempfile.mkdtemp(prefix="bs1-qmon-"))
+        # Under /tmp: a socket's path has 104 bytes at most on the Mac (108 on Linux), which
+        # the self-test's TMPDIR (/var/folders/.../t2-selftest-.../) leaves too few of.
+        t = Path(tempfile.mkdtemp(prefix="bs1-qmon-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, t, True)
         path = str(t / "mon.sock")
         srv = socket.socket(socket.AF_UNIX)

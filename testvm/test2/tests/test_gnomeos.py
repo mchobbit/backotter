@@ -225,6 +225,18 @@ class Compare(unittest.TestCase):
         p.write_bytes(data)
         return p
 
+    @staticmethod
+    def makes_holes(d, gap):
+        """Whether d's file system leaves a seek of GAP bytes before a write a hole."""
+        p = d / "holes-probe"
+        with open(p, "wb") as f:
+            f.seek(gap)
+            f.write(b"x")
+        try:
+            return p.stat().st_blocks * 512 < gap
+        finally:
+            p.unlink()
+
     def test_stage_and_write_back(self):
         C = self.C
         data = bytes(3 * 4096) + b"erofs" + bytes(4091) + bytes(C.RAW_CHUNK) + b"tail" + bytes(100)
@@ -235,7 +247,8 @@ class Compare(unittest.TestCase):
         self.assertEqual(sha, hashlib.sha256(data).hexdigest())
         self.assertEqual(img.read_bytes(), data)
         self.assertEqual(img.stat().st_mode & 0o777, 0o600)
-        self.assertLess(img.stat().st_blocks * 512, len(data))            # its zero blocks are holes
+        if self.makes_holes(img.parent, C.RAW_CHUNK):                     # (APFS, the Mac's: not below 16 MiB)
+            self.assertLess(img.stat().st_blocks * 512, len(data))        # its zero blocks are holes
         dst = self.device("dst", bytes(len(data)))                         # a new disk's partition: zeros
         self.assertEqual(C.write_raw(img, str(dst), len(data)), sha)
         self.assertEqual(dst.read_bytes(), data)

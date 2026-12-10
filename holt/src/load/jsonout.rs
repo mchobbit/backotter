@@ -2511,11 +2511,41 @@ mod tests {
                 .position(|c| c.arr_at(&["argv"]).first().and_then(Value::as_str) == Some("vgchange"))
                 .unwrap();
             assert!(at < vgchange, "{open:?}");
+            // Run, with lvs saying the LV's size there: this plan's passes,
+            // the other flag's is refused, named.
+            assert_eq!(lv_gate(&script, bytes), (true, String::new()));
+            let (ok, err) = lv_gate(&script, if bytes == old { new } else { old });
+            assert!(!ok && err.contains(&format!("{other} made it")) && err.contains("--erase /dev/vdb"), "{err}");
         }
         // Without fill or fill-lv: no gate.
         let doc = run("vda=60");
         let open = doc.arr_at(&["open"]);
         assert!(!open.iter().any(|c| c.compact().contains("lv_size")), "{open:?}");
+        // The PV inside LUKS on the partition, which status can't read
+        // before the unlock: the gate comes after the open, before vgchange.
+        let l = sample::fittable_lvm(true);
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json", "--fit", "vda=fill-lv"];
+        let doc = plan(&l, &a, &s).1;
+        let open = doc.arr_at(&["open"]);
+        let pos = |f: &dyn Fn(&Value) -> bool| open.iter().position(|c| f(c)).unwrap_or_else(|| panic!("{open:?}"));
+        let unlock = pos(&|c| c.compact().contains("cryptsetup open"));
+        let gate = pos(&|c| c.compact().contains("-o lv_size vg0/root"));
+        let vgchange = pos(&|c| c.arr_at(&["argv"]).first().and_then(Value::as_str) == Some("vgchange"));
+        assert!(unlock < gate && gate < vgchange, "{open:?}");
+        let script = open[gate].arr_at(&["argv"])[2].as_str().unwrap().to_string();
+        assert!(script.contains("/dev/mapper/"), "{script}");
+        let (ok, err) = lv_gate(&script, old);
+        assert!(!ok && err.contains("--fit vda=fill made it"), "{err}");
+    }
+
+    /// The open stage's LV size gate SCRIPT run by sh, `lvs` a shell
+    /// function that says THERE bytes: whether it passes, and what it says.
+    fn lv_gate(script: &str, there: u64) -> (bool, String) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("lvs() {{ echo '  {there}'; }}; {script}")])
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
     /// The erase gate (J19) under --json: the source's own disk as found
@@ -2668,14 +2698,18 @@ mod tests {
     }
 
     /// holt-json.md's open question 25: once boot's key steps ran in this
-    /// RUN_DIR (keys.done), a plan, a status or a run of boot or close asks
-    /// for no key (boot skips its key steps); a run that makes the
-    /// containers again (anything before boot) still does.
+    /// RUN_DIR for this layout on these targets (keys.done holds the copy
+    /// marks' text), a status or a run of boot or close asks for no key
+    /// (boot skips its key steps), and so does a plan of a run that skips
+    /// every stage before boot (the copy complete, no partition stage); a
+    /// run that makes the containers again (anything before boot), a plan
+    /// of one, or a marker another restore left still does.
     #[test]
     fn no_key_needed_once_boots_key_steps_ran() {
         let t = rescue("json-plan-keys-done");
         let s = sys_of(&t);
         let l = two_luks(r#"["luks"]"#);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let needed = |a: &[&str]| -> usize {
             let (_, v, _) = plan(&l, a, &s);
             v.arr_at(&["problems"])
@@ -2683,26 +2717,61 @@ mod tests {
                 .filter(|p| p.get_str("code") == Some("key_needed"))
                 .count()
         };
+        let late = |o: &Options| {
+            let p = super::super::plan::check(&lay, o, &s);
+            crate::load::plan::keys_done_late(&lay, o, &s, &p.system, &p.mapping)
+        };
         let through = ["--map", "vda=vdb", "--json"];
+        let boot = ["--map", "vda=vdb", "--only", "boot", "--json"];
         assert_eq!(needed(&through), 2);
-        t.file(&crate::load::status::keys_done_marker(), "");
-        assert_eq!(needed(&through), 0);
-        let mut o = opts(&["--map", "vda=vdb", "--only", "boot", "--json"]);
-        assert!(crate::load::plan::keys_done_late(&o, &s));
+        let marker = crate::load::status::keys_done_marker();
+        let mark = crate::load::status::restore_mark_text(
+            &lay,
+            &super::super::plan::check(&lay, &opts(&through), &s).mapping,
+        );
+        // Not this restore's marker: an older bko-holt's empty one, or
+        // another layout's on other targets.
+        for other in ["", "layout other 2026-01-01T00:00:00Z\ntarget vda vdc\n"] {
+            t.file(&marker, other);
+            assert!(!late(&opts(&boot)), "{other:?}");
+        }
+        t.file(&marker, &mark);
+        let mut o = opts(&boot);
+        assert!(late(&o));
         o.only = Some(crate::load::Stage::Close);
-        assert!(crate::load::plan::keys_done_late(&o, &s));
+        assert!(late(&o));
         for early in [
             crate::load::Stage::Partition,
             crate::load::Stage::Assemble,
             crate::load::Stage::Restore,
         ] {
             o.only = Some(early);
-            assert!(!crate::load::plan::keys_done_late(&o, &s), "{early:?}");
+            assert!(!late(&o), "{early:?}");
         }
         let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
-        assert!(!crate::load::plan::keys_done_late(&all, &s));
-        std::fs::remove_file(t.p(&crate::load::status::keys_done_marker())).unwrap();
+        assert!(!late(&all));
+        // A plan: its run would make the disks again (no table there yet,
+        // no copy complete), so the keys are asked for.
         assert_eq!(needed(&through), 2);
+        // The layout's table on the target and this copy complete: the
+        // planned run skips every stage before boot.
+        let mut table = vec![0u8; 512];
+        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+        for (slot, start, n) in [
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 27_693_056),
+        ] {
+            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, n);
+        }
+        t.file("/dev/vdb", &table);
+        t.file(&crate::load::status::restore_done_marker(), &mark);
+        assert_eq!(needed(&through), 0);
+        // Begun again with --erase: the partition stage runs, so it does.
+        assert_eq!(needed(&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"]), 2);
+        std::fs::remove_file(t.p(&marker)).unwrap();
+        assert_eq!(needed(&through), 2);
+        assert!(!late(&opts(&boot)));
     }
 
     /// The keys: one group per container, or one for the containers the

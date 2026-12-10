@@ -656,8 +656,9 @@ fn attached_values(text: &str) -> Vec<Value> {
 const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
 
 /// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), or --key-file NAME=FILE's FILE.  A value that is
-/// itself a flag is a flag with its value missing.
+/// file (`Kind::Secret`), or --key-file NAME=FILE's FILE (and
+/// --wipe-secret's FILE, the same files).  A value that is itself a flag is
+/// a flag with its value missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     if value.starts_with("--") {
         return;
@@ -666,6 +667,8 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
         c.learn_secret(value);
     } else if flag == "--key-file" {
         c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
+    } else if flag == "--wipe-secret" {
+        c.learn_key_file(value);
     }
 }
 
@@ -701,7 +704,7 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
     let words: Vec<&str> = text.split_whitespace().collect();
     for w in words.windows(2) {
         let f = w[0].trim_start_matches(['\'', '"']);
-        if !(SECRET_FLAGS.contains(&f) || f == "--key-file") {
+        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || f == "--wipe-secret") {
             continue;
         }
         let v = w[1]

@@ -989,20 +989,7 @@ fn wipe_run_keys(sys: &Sys) -> Result<(), String> {
             let p = e.path();
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => zero_in(&p),
-                Ok(m) if m.is_file() => {
-                    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&p) {
-                        let zeros = [0u8; 4096];
-                        let mut left = m.len();
-                        while left > 0 {
-                            let n = usize::try_from(left.min(4096)).unwrap_or(4096);
-                            if f.write_all(&zeros[..n]).is_err() {
-                                break;
-                            }
-                            left -= n as u64;
-                        }
-                        let _ = f.sync_data();
-                    }
-                }
+                Ok(m) if m.is_file() => zero_file(&p, m.len()),
                 _ => {}
             }
         }
@@ -1018,6 +1005,53 @@ fn wipe_run_keys(sys: &Sys) -> Result<(), String> {
             std::fs::remove_dir_all(&dir).map_err(|e| format!("{name}: {e}"))
         }
     }
+}
+
+/// The regular file P overwritten with zeros to its length LEN, best
+/// effort (its removal is what counts); the caller saw it was one.
+fn zero_file(p: &std::path::Path, len: u64) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p) {
+        let zeros = [0u8; 4096];
+        let mut left = len;
+        while left > 0 {
+            let n = usize::try_from(left.min(4096)).unwrap_or(4096);
+            if f.write_all(&zeros[..n]).is_err() {
+                break;
+            }
+            left -= n as u64;
+        }
+        let _ = f.sync_data();
+    }
+}
+
+/// `--wipe-secret FILE` (holt-json.md's open question 25): the caller's
+/// key and password files, wiped with `RUN_DIR/keys` by the same step,
+/// so they are gone before anything runs from the restored system, not
+/// only once the caller has read `keys_done`.  A regular file is zeroed,
+/// then removed; a symbolic link is removed, never followed; one gone
+/// already is done; anything else (a directory, a device) fails the
+/// step, so the boot stage stops before its chroot.
+fn wipe_secret_files(sys: &Sys, files: &[String]) -> Result<(), String> {
+    for f in files {
+        let p = sys.p(f);
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("--wipe-secret {f}: {e}")),
+            Ok(m) if m.is_file() => {
+                zero_file(&p, m.len());
+                std::fs::remove_file(&p).map_err(|e| format!("--wipe-secret {f}: {e}"))?;
+            }
+            Ok(m) if m.file_type().is_symlink() => {
+                std::fs::remove_file(&p).map_err(|e| format!("--wipe-secret {f}: {e}"))?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "--wipe-secret {f}: not a regular file, so bko-holt doesn't wipe it"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_core(
@@ -1364,7 +1398,7 @@ fn run_core(
         // again.  The restored key files have their keyslots, the temporary
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
-        let keys_were_done = s == Stage::Boot && sys.p(&status::keys_done_marker()).exists();
+        let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
@@ -1400,7 +1434,13 @@ fn run_core(
             // to find): each file zeroed, then the directory removed.
             let ran = if c.wipes_keys {
                 log_line(&mut log, &c.shell().trim_end().replace('\n', " / "));
-                wipe_run_keys(sys).map(|()| Vec::new()).map_err(StepFail::of_text)
+                for f in &opts.wipe_secrets {
+                    log_line(&mut log, &format!("wipe {f} (--wipe-secret)"));
+                }
+                wipe_run_keys(sys)
+                    .and_then(|()| wipe_secret_files(sys, &opts.wipe_secrets))
+                    .map(|()| Vec::new())
+                    .map_err(StepFail::of_text)
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
@@ -1431,10 +1471,18 @@ fn run_core(
                     }
                     ev.emit(done((jsonout::kind(c) == "run").then_some(0), None));
                     // The key steps are done and RUN_DIR/keys is gone: the
-                    // mark, then the event bko-rescue wipes its own on.
+                    // event bko-rescue wipes its own on, at once (whatever
+                    // becomes of the mark), then the mark, which names this
+                    // layout and these targets (`status::keys_done_here`).
                     if c.wipes_keys {
-                        if let Err(e) = std::fs::write(sys.p(&status::keys_done_marker()), "") {
-                            let text = format!("{}: {e}", status::keys_done_marker());
+                        ev.emit(
+                            jsonout::event("keys_done")
+                                .set("stage", s.name())
+                                .set("n", at.n)
+                                .build(),
+                        );
+                        if let Err(e) = write_mark(sys, &status::keys_done_marker(), &mark) {
+                            let text = e;
                             log_line(&mut log, &format!("FAILED: {text}"));
                             ev.fail(
                                 jsonout::failed_event(
@@ -1450,12 +1498,6 @@ fn run_core(
                             );
                             return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
                         }
-                        ev.emit(
-                            jsonout::event("keys_done")
-                                .set("stage", s.name())
-                                .set("n", at.n)
-                                .build(),
-                        );
                     }
                 }
                 Err(f) => {
@@ -3531,7 +3573,22 @@ mod tests {
                 &never,
             )
         };
-        let commit = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        let commit = [
+            "--map",
+            "vda=vdb",
+            "--only",
+            "boot",
+            "--commit",
+            "--json",
+            "--wipe-secret",
+            "/s/password",
+            "--wipe-secret",
+            "/s/k0",
+            "--wipe-secret",
+            "/s/gone",
+            "--wipe-secret",
+            "/s/link",
+        ];
         // The plan's boot stage: key steps, the wipe, then the rest.
         let planned = plan::check(&lay, &opts_of(&commit), &s)
             .built
@@ -3565,15 +3622,28 @@ mod tests {
         let _ = std::fs::remove_file(&mark);
         let key = format!("{RUN_DIR}/keys/cryptroot");
         t.file(&key, "a temporary key");
+        // The caller's own (--wipe-secret): two files, one gone already, a
+        // link to a file that isn't one of them.
+        t.file("/s/password", "a password").file("/s/k0", "a passphrase").file("/elsewhere", "kept");
+        std::os::unix::fs::symlink(t.p("/elsewhere"), t.p("/s/link")).unwrap();
         let (code, evs, err) = run(&commit);
         assert_eq!(code, EXIT_OK, "{err}{evs:?}");
         assert_order(&evs);
+        for f in ["/s/password", "/s/k0", "/s/link"] {
+            assert!(std::fs::symlink_metadata(t.p(f)).is_err(), "{f}");
+        }
+        assert_eq!(std::fs::read_to_string(t.p("/elsewhere")).unwrap(), "kept");
         // The wipe never through the runner: it is bko-holt's own.
         let cmds = ran.borrow().clone();
         assert!(cmds.iter().all(|c| !c.wipes_keys));
         assert_eq!(cmds.iter().filter(|c| c.key_step).count(), 2);
         assert!(!t.p(&key).exists() && !t.p(&format!("{RUN_DIR}/keys")).exists());
-        assert!(mark.exists());
+        // The mark names this layout and its targets.
+        let p = plan::check(&lay, &opts_of(&commit), &s);
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap(),
+            status::restore_mark_text(&lay, &p.mapping)
+        );
         // keys_done: once, right after the wipe's cmd_done, with its n.
         let at = names(&evs).iter().position(|e| *e == "keys_done").expect("keys_done");
         assert_eq!(of_kind(&evs, "keys_done").len(), 1);
@@ -3595,6 +3665,24 @@ mod tests {
         assert!(of_kind(&evs, "cmd")
             .iter()
             .all(|c| c.get_u64("of") == Some(planned.len() as u64)));
+        // A mark that isn't this restore's (another layout's or targets',
+        // an older bko-holt's empty one): the key steps run again.
+        for other in ["", "layout other 2026-01-01T00:00:00Z\ntarget vda vdc\n"] {
+            std::fs::write(&mark, other).unwrap();
+            let (code, evs, err) = run(&commit);
+            assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+            assert_eq!(ran.borrow().iter().filter(|c| c.key_step).count(), 2, "{other:?}");
+        }
+        // The mark can't be written (a directory in its place): keys_done
+        // comes all the same (the keys are gone), then `failed`.
+        let _ = std::fs::remove_file(&mark);
+        std::fs::create_dir_all(&mark).unwrap();
+        let (code, evs, err) = run(&commit);
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        let ns = names(&evs);
+        let done_at = ns.iter().position(|e| *e == "keys_done").expect("keys_done");
+        assert!(ns.iter().position(|e| *e == "failed").is_some_and(|f| done_at < f), "{ns:?}");
+        std::fs::remove_dir(&mark).unwrap();
         // A dry run: no mark written, no event.
         let _ = std::fs::remove_file(&mark);
         let dry = ["--map", "vda=vdb", "--only", "boot", "--json"];
@@ -3609,6 +3697,12 @@ mod tests {
         assert_eq!(code, EXIT_OK, "{err}{evs:?}");
         assert!(of_kind(&evs, "keys_done").is_empty());
         assert!(!mark.exists());
+        // --wipe-secret names a directory: the wipe fails, so the stage
+        // stops before its chroot.
+        t.file("/s/dir/x", "x");
+        let e = wipe_secret_files(&s, &["/s/dir".to_string()]).unwrap_err();
+        assert!(e.contains("not a regular file"), "{e}");
+        assert!(t.p("/s/dir/x").exists());
     }
 
     /// Without --commit, under --json: every stage the run asks for, boot

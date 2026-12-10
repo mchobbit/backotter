@@ -6048,3 +6048,30 @@ fn bootloader_id_comes_from_grub_esp_whatever_the_mount_order() {
     );
     assert!(!t.contains("--bootloader-id=other"), "{t}");
 }
+
+/// The boot key steps' test (`luks_key_test`), run by sh with a
+/// `cryptsetup` that exits CODE: 0 runs the "opens" arm, 2 the "doesn't"
+/// arm, and anything else (argon2's ENOMEM is 3) runs neither and fails
+/// with that status, saying so.
+#[test]
+fn a_luks_key_test_acts_only_on_its_two_answers() {
+    let run = |code: u8| {
+        let script = luks_key_test("/k", "/dev/vdb3", "echo opens", "echo not");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("cryptsetup() {{ return {code}; }}; {script}")])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(run(0), (Some(0), "opens\n".into(), String::new()));
+    assert_eq!(run(2), (Some(0), "not\n".into(), String::new()));
+    for code in [1, 3, 5] {
+        let (st, out, err) = run(code);
+        assert_eq!((st, out.as_str()), (Some(i32::from(code)), ""), "{code}");
+        assert!(err.contains(&format!("on /dev/vdb3: exit {code}")), "{err}");
+    }
+}

@@ -986,7 +986,7 @@ Every event has `event`.  The rest:
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
-| `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` (command `n`) did; right after that command's `cmd_done`, once a run, never in a dry run.  The front end wipes its own key and password files before it reads the next event.  An older bko-holt writes none. |
+| `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now), `log` | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs` | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
@@ -2098,7 +2098,10 @@ golden plan changed.
   `pick_lv` (/ by its mount, else the largest visible LV or pool data;
   thin, pool data, a snapshot's origin, raid and striped refused),
   `resize_luks` split out of `resize_inside`, `resize_lv_dev` the tail
-  `rewrite_lvs` and `grow_lv` share, the refusals (smaller disk, no
+  `rewrite_lvs` and `grow_lv` share (its LUKS arm only under fill-lv;
+  fill, `--fit-largest` and a PCT that would shrink an LV holding LUKS
+  are refused as before by the largest LV's content check, review of
+  2026-12-10, `luks_on_a_shrinking_lv_is_refused_as_before`), the refusals (smaller disk, no
   LVM, a filesystem that didn't fill its LV, swap, a tie, two PVs, a
   raw LV), `fill_lv_at` for the guards, and `sizes[].grow.lv`
   (`GrowLv`, with one field more than the text above: `luks`, true
@@ -6663,26 +6666,46 @@ Built 2026-12-07 (RT10N_FIX).
       the rest (the first chroot comes after it).  The stage list is
       unchanged; every plan's boot stage has one command more, so every
       golden plan and every `plan_sha256` changed (blessed 2026-12-10).
-    - After the wipe bko-holt writes `RUN_DIR/keys.done` and, under
-      `--json`, the `keys_done` event.  The marker is cleared where the
-      copy marks are (partition, assemble, restore).
+    - After the wipe bko-holt sends, under `--json`, the `keys_done`
+      event, then writes `RUN_DIR/keys.done` with the copy marks' text
+      (the layout and each source disk's target: `keys_done_here`), so a
+      marker another restore in this session left counts for nothing.
+      The marker is cleared where the copy marks are (partition,
+      assemble, restore).
+    - `--wipe-secret FILE` (review of 2026-12-10): the caller's own key
+      and password files, zeroed and removed by the same wipe, so they
+      are gone before the first chroot whatever the caller is doing (a
+      front end that reads its events late, or not at all); a symbolic
+      link is removed, not followed, and a directory or device fails the
+      step.  bko-rescue passes its session's secret files,
+      bko-stick-restore its key files and repository password.  Not in
+      the plan's commands or `plan_sha256`.
     - A boot stage run again with the marker there (Try again, Install
       without an entry) skips its key steps: `luksAddKey` isn't idempotent
       (each call adds a keyslot) and the temporary key is gone.  The wipe
-      and `keys_done` run again.  `--through plan` and runs of only
-      `boot`/`close` (and `plan`, `status`) drop `key_needed`,
-      `kept_header_key_needed`, `key_file_unrestorable` and
-      `key_name_unusable` then, and status's lost-key problems count the
-      marker as booted.
+      and `keys_done` run again.  Runs of only `boot`/`close` (and
+      `status`) drop `key_needed`, `kept_header_key_needed`,
+      `key_file_unrestorable` and `key_name_unusable` then, and so does a
+      plan (`--through plan`) whose run would skip every stage before boot
+      (restore.done this restore's, the partition stage not running
+      again); a plan of a restore begun again (`--erase`, no complete
+      copy) asks for the keys.  Status's lost-key problems count the
+      marker as booted (a ZFS temporary key "was wiped after the boot
+      stage's key steps").
     - The key steps are safe to run twice before the wipe (a failure in
       the middle of them): a LUKS key file's keyslot is added only when
-      the file doesn't open the container already, and the temporary key
-      removed only while it still opens it, so no keyslot is added twice
-      and no key is lost; GELI's `setkey`/`delkey` set fixed slots; ZFS's
-      checks only read.
-    - bko-rescue, on `keys_done`, wipes its session's `password`,
-      `recovery-password`, `ssh-key` and each `kN` (and an attached
-      earlier session's), and forgets them.  The runs after it pass no
+      `cryptsetup open --test-passphrase` with the file says 2 ("No key
+      available"), and the temporary key removed only while it is there
+      and that test says 0; any other status (argon2 out of memory, a
+      lock) fails the step with it (`luks_key_test`, review of
+      2026-12-10), so no keyslot is added twice, none is left behind
+      without a word, and no key is lost; GELI's `setkey`/`delkey` set
+      fixed slots; ZFS's checks only read.
+    - bko-rescue passes each of its session's secret files (`password`,
+      `recovery-password`, `ssh-key`, each `kN`, and an attached earlier
+      session's) as `--wipe-secret` on every run that may reach the
+      boot stage, and on `keys_done` wipes whatever of them is left and
+      forgets them.  The runs after it pass no
       `--repo`, `--password-file`, `--snapshot` or `--key-file`; only boot
       and close may run (Try again refuses a status that names an earlier
       stage); a passphrase screen asks again only for a key a new plan

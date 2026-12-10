@@ -899,10 +899,11 @@ fn check_listed(
         problems.extend(super::status::lost_key_problems(layout, opts, &built, sys));
     }
     // boot's key steps ran and RUN_DIR/keys was wiped after them (keys.done,
-    // holt-json.md's open question 25), and this run runs nothing before
-    // boot (a plan, a status, boot again, close): the run skips the key
-    // steps, so the keys and key files they took aren't asked for again.
-    if keys_done_late(opts, sys) {
+    // holt-json.md's open question 25), for this layout on these targets,
+    // and this run runs nothing before boot (boot again, close, a status,
+    // or a plan of such a run): the run skips the key steps, so the keys
+    // and key files they took aren't asked for again.
+    if keys_done_late(layout, opts, sys, &system, &mapping) {
         problems.retain(|p| !KEY_STEP_CODES.contains(&p.code));
     }
     let json = opts.json.then(|| {
@@ -956,15 +957,36 @@ pub(crate) const KEY_STEP_CODES: &[ProblemCode] = &[
     ProblemCode::KeyNameUnusable,
 ];
 
-/// Whether boot's key steps ran in this `RUN_DIR` (`status::keys_done_marker`)
-/// and OPTS runs nothing before boot: a plan or a status, the boot stage
-/// again, close.  Then no key is needed: boot skips its key steps (exec.rs).
-pub(crate) fn keys_done_late(opts: &Options, sys: &Sys) -> bool {
-    sys.exists(&super::status::keys_done_marker())
-        && opts
-            .stages()
-            .iter()
-            .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
+/// Whether boot's key steps ran in this `RUN_DIR` for this layout on these
+/// targets (`status::keys_done_here`) and OPTS runs nothing before boot: the
+/// boot stage again, close, a status; or a plan (`--through plan`) whose
+/// run would skip every stage before boot: this restore's copy complete
+/// (restore.done) and the partition stage not running again (no
+/// `--erase` that makes it run).  Then no key is needed: boot skips its key
+/// steps (exec.rs).  A marker another restore in this session left, or a
+/// plan of a restore begun again, needs the keys as ever.
+pub(crate) fn keys_done_late(
+    layout: &Layout,
+    opts: &Options,
+    sys: &Sys,
+    system: &target::System,
+    mapping: &Mapping,
+) -> bool {
+    if !super::status::keys_done_here(layout, mapping, sys) {
+        return false;
+    }
+    let stages = opts.stages();
+    if stages
+        .iter()
+        .all(|s| matches!(s, Stage::Status | Stage::Boot | Stage::Close))
+    {
+        return true;
+    }
+    stages
+        .iter()
+        .all(|s| matches!(s, Stage::Plan | Stage::Status | Stage::Boot | Stage::Close))
+        && super::status::restore_complete(layout, mapping, sys)
+        && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 
 /// What a writing run with OPTS would run, as exec runs it: --only its one

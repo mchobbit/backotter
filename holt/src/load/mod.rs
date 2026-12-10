@@ -194,6 +194,11 @@ pub struct Options {
     /// ZFS encryption root (by dataset) or a GELI provider (by partition or
     /// GPT label path; NAME:1 for its key slot 1).
     pub key_files: Vec<(String, String)>,
+    /// --wipe-secret FILE: the caller's own key and password files, zeroed
+    /// and removed by the boot stage's wipe of `RUN_DIR/keys`, before
+    /// anything runs from the restored system (holt-json.md's open
+    /// question 25).
+    pub wipe_secrets: Vec<String>,
     pub no_nvram: bool,
     pub removable: bool,
     /// restore: the archiver's repository; without it, restore is by hand.
@@ -265,6 +270,7 @@ impl Options {
             new_uuids: false,
             reformats: vec![],
             key_files: vec![],
+            wipe_secrets: vec![],
             no_nvram: false,
             removable: false,
             repo: None,
@@ -352,6 +358,7 @@ pub const USAGE: &str =
                      [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
                      [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
                      [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
+                     [--wipe-secret FILE]...
                      [--reformat MOUNT=TYPE]... [--accept-empty VG/LV|DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
@@ -431,6 +438,13 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     sd1, or its DUID); bioctl takes the file's first line
                     (load adds the final newline bioctl wants, if missing).
                     A NAME given twice must name the same FILE
+  --wipe-secret FILE
+                    a key or password file of the caller's (--key-file's,
+                    --password-file's) that the boot stage zeroes and
+                    removes with its own temporary keys, right after its
+                    key steps and before anything runs from the restored
+                    system; a symbolic link is removed, not followed.  Only
+                    a run that reaches those steps wipes it
   --no-nvram        boot writes no UEFI variables
   --removable       boot also installs the loader to EFI/BOOT/BOOTX64.EFI
   --luks-header-dir DIR
@@ -508,6 +522,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--reformat",
     "--accept-empty",
     "--key-file",
+    "--wipe-secret",
     "--repo",
     "--password-file",
     "--snapshot",
@@ -660,6 +675,15 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                         ));
                     }
                     None => o.key_files.push((name, file)),
+                }
+            }
+            "--wipe-secret" => {
+                let f = value(&mut it, a)?;
+                if !f.starts_with('/') {
+                    return Err(format!("--wipe-secret {f}: not an absolute path"));
+                }
+                if !o.wipe_secrets.contains(&f) {
+                    o.wipe_secrets.push(f);
                 }
             }
             "--no-nvram" => o.no_nvram = true,

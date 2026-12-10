@@ -2964,9 +2964,13 @@ impl One<'_> {
     }
 
     /// The tail a resized logical volume VG/LV shares, shrunk or grown from
-    /// OLD to NEW bytes: its dm device's size, LUKS on it (the header kept
-    /// where it is), then the filesystem (`resize_fs`).  What it holds, as
-    /// the report names it; None where the dump has no device for it.
+    /// OLD to NEW bytes: its dm device's size, then its filesystem
+    /// (`resize_fs`); under fill-lv (`By::grows_lv`, which only grows) LUKS
+    /// on it too, the header kept where it is.  What it holds, as the report
+    /// names it; None where the dump has no device for it.  Any other fit
+    /// never gets here with LUKS (the largest LV's content check refuses
+    /// it: "isn't one the fit resizes"); the arm's gate keeps it so should
+    /// a caller change, their plans and restore output as they were.
     fn resize_lv_dev(&mut self, vg: &str, lv: &str, old: u64, new: u64) -> Result<Option<String>, Why> {
         let Some((di, c)) = self.lv_device(vg, lv) else {
             return Ok(None);
@@ -2980,7 +2984,7 @@ impl One<'_> {
         self.put(&d, &dp, "size_bytes", new);
         self.put(&d, &dp, "size", human(new));
         let dev = s(&d, "name").unwrap_or_default();
-        if s(&c, "type").as_deref() == Some("crypto_LUKS") {
+        if self.by.grows_lv() && s(&c, "type").as_deref() == Some("crypto_LUKS") {
             return self.resize_luks(&dev, &c, old, new, None).map(Some);
         }
         self.resize_fs(&dev, &c, &under(&dp, &["content"]), old, new)?;
@@ -5594,6 +5598,36 @@ mod tests {
         assert_eq!(at(&out, &["storage", "dm_devices", "2", "content", "blocks"]) * 4096, new_b - off);
         // The LUKS content itself (its offset) is untouched.
         assert_eq!(v.at(&["storage", "dm_devices", "0", "content"]), out.at(&["storage", "dm_devices", "0", "content"]));
+    }
+
+    /// LUKS on the LV that a smaller disk shrinks, under fill, a percentage
+    /// or --fit-largest: refused as before fill-lv (the largest LV's
+    /// content isn't one the fit resizes), so only fill-lv's growth
+    /// resizes LUKS on an LV (open question 37's review).
+    #[test]
+    fn luks_on_a_shrinking_lv_is_refused_as_before() {
+        let off = 16 * MIB;
+        let n = 5119 - 256;
+        let v = D::gpt(LVM_TOTAL)
+            .part(1, 2048, 20 * G, &pv(), "")
+            .vg(vg("vda1", 20 * G * 512, 5119, &[("root", n, vec![0]), ("swap_1", 256, vec![n])]))
+            .dm(lv_dm("dm-0", "root", "vda1", n * EXT, &luks(off)))
+            .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+            .dm(crypt_dm("dm-2", "dm-0", n * EXT - off, &ext4_of(n * EXT - off)))
+            .mount_on("dm-2", "/", n * EXT - off, GIB)
+            .build();
+        let smaller = (LVM_TOTAL - G) * 512;
+        for by in [By::Fill, By::Pct(10), By::Largest(10)] {
+            let f = fit_by(&v, smaller, by);
+            assert!(f.v.is_none(), "{by:?}: {:?}", f.disks);
+            assert!(
+                f.problems.iter().any(|p| p.text.contains("vg0/root holds crypto_LUKS, which isn't one the fit resizes")),
+                "{by:?}: {:?}",
+                f.problems
+            );
+        }
+        // fill-lv still grows it.
+        assert!(fit_by(&v, LV_BIGGER, By::FillLv).problems.is_empty());
     }
 
     /// LVM inside LUKS on the partition (partition, LUKS, PV): the header

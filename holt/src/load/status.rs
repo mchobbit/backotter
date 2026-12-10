@@ -29,6 +29,18 @@ pub fn keys_done_marker() -> String {
     format!("{RUN_DIR}/keys.done")
 }
 
+/// Whether keys.done is this layout's on these targets: it holds
+/// `restore_mark_text` as the copy marks do, so a marker an earlier
+/// restore in this session left (another layout, other targets) is no
+/// one's here.  An empty one (an older bko-holt's) is no one's either: the
+/// key steps run again, which is safe (each adds a keyslot only when the
+/// restored key file doesn't open the container, and removes the
+/// temporary key only while it's there and opens it).
+pub fn keys_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    sys.read(&keys_done_marker())
+        .is_some_and(|t| t == restore_mark_text(layout, mapping))
+}
+
 /// The copy marks (holt-json.md, J10), beside boot.done and never in the
 /// restored tree: restore.started is written as the restore stage begins
 /// and restore.done after its last command and its read-back, both with
@@ -95,7 +107,7 @@ fn restore_started_here(layout: &Layout, sys: &Sys) -> bool {
 
 /// Whether restore.done says this layout's copy onto these targets ran to
 /// its end in this session.
-fn restore_complete(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+pub(crate) fn restore_complete(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
     sys.read(&restore_done_marker())
         .is_some_and(|t| t == restore_mark_text(layout, mapping))
 }
@@ -129,7 +141,8 @@ pub(crate) fn lost_key_problems(
 ) -> Vec<Problem> {
     // The boot stage's key steps ran (keys.done) even when the stage
     // itself failed after them.
-    let booted = sys.exists(&boot_marker()) || sys.exists(&keys_done_marker());
+    let keys_done = sys.exists(&keys_done_marker());
+    let booted = sys.exists(&boot_marker()) || keys_done;
     let zfs = super::jsonout::zfs_key_asks(layout, opts, built, &Problems::new());
     let mut out = Vec::new();
     for k in built
@@ -144,6 +157,8 @@ pub(crate) fn lost_key_problems(
         let name = k.names.first().cloned().unwrap_or_default();
         let why = if booted && matches!(k.kind, "luks" | "geli") {
             format!("boot replaced its temporary key {path} with the restored key file, which is inside it")
+        } else if !sys.exists(&path) && keys_done {
+            format!("its temporary key {path} was wiped after the boot stage's key steps")
         } else if !sys.exists(&path) {
             format!("its temporary key {path} is gone (a reboot loses it)")
         } else {

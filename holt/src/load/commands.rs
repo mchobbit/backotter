@@ -298,6 +298,19 @@ fn needs_key_file(open_as: &str, k: &str) -> Problem {
         .with("key_file", k)
 }
 
+/// A boot key step's test of KEY (a shell-quoted key file, its slice
+/// options after it) on the LUKS device U, then by cryptsetup's exit
+/// status: 0 (a keyslot takes KEY) runs OPENS, 2 (none does: "No key
+/// available") runs NOT, and anything else (no memory for argon2, a lock,
+/// a key file that can't be read) fails the step with that status, so no
+/// keyslot is added twice and none is left behind without a word.
+pub(crate) fn luks_key_test(key: &str, u: &str, opens: &str, not: &str) -> String {
+    format!(
+        "cryptsetup open --test-passphrase --key-file={key} {u} 2>/dev/null; s=$?; case $s in 0) {opens} ;; 2) {not} ;; *) echo \"cryptsetup open --test-passphrase on {}: exit $s\" >&2; exit $s ;; esac",
+        u.replace(['"', '\\', '`', '$', '\''], "")
+    )
+}
+
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
 /// same in the format and the boot stage; None for a name that can't be one.
 pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
@@ -7873,7 +7886,7 @@ impl Builder<'_> {
                     shell_quote(&under),
                 );
                 out.push(
-                    Cmd::new(&["sh", "-c", &format!("cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null || cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}")])
+                    Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
                         .why(format!("{open_as}: the restored key file {k}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
@@ -7906,7 +7919,11 @@ impl Builder<'_> {
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
                 out.push(
-                    Cmd::new(&["sh", "-c", &format!("if ! cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null; then if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit; fi; ! cryptsetup open --test-passphrase --key-file={x} {u} 2>/dev/null || cryptsetup luksRemoveKey {u} {x}")])
+                    Cmd::new(&["sh", "-c", &format!(
+                        "{}; [ ! -e {x} ] || {{ {}; }}",
+                        luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
+                        luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
+                    )])
                         .why(format!("{open_as}: the restored key file {k}, a keyslot beside the passphrase GRUB asks for (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
                         .key_step(),
                 );
@@ -7921,12 +7938,12 @@ impl Builder<'_> {
                 shell_quote(&under),
             );
             out.push(
-                Cmd::new(&["sh", "-c", &format!("cryptsetup open --test-passphrase --key-file={r}{test_slice} {u} 2>/dev/null || cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")])
+                Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );
             out.push(
-                Cmd::new(&["sh", "-c", &format!("! cryptsetup open --test-passphrase --key-file={x} {u} 2>/dev/null || cryptsetup luksRemoveKey {u} {x}")])
+                Cmd::new(&["sh", "-c", &format!("[ ! -e {x} ] || {{ {}; }}", luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"))])
                     .why(format!("{open_as}: the temporary key, removed while it still opens {under}"))
                     .key_step(),
             );

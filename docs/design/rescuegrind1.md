@@ -1,8 +1,9 @@
 # Spec: RescueGrind1, a find-and-fix loop for the rescue images
 
 Status: approved by the user 2026-12-10 with every recommendation (D1-D5,
-§13), as written; nothing built. D5's CLAUDE.md change (the `rg1/`
-branch) is the user's edit, needed before a second controller's first run.
+§13), as written. RG1-1's code is built (§15.1); its farm proof is the
+user's to run (§15.1). D5's CLAUDE.md change (the `rg1/` branch) is the
+user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
 No host was touched. Facts marked *unverified* get a check in a build step.
@@ -224,6 +225,21 @@ img-one.sh runs with `BKO_WORK`, `BKO_IMG_DIR`, `BKO_HOLT_BIN`,
 grind's, so it never blocks the farm's pins. The FreeBSD builder's lock is
 shared (2.3): a grind FreeBSD build waits for, and delays, any real one.
 
+As built (RG1-1, from the code): the links are read only but for what
+every real build writes there too. Through `vms/`, a FreeBSD build holds
+`freebsd15-builder/.vm-update.lock`, boots the builder on its own disk
+(`running` mode) and writes its `vm-run.log`, `serial.log` and, when it
+differs, `fingerprint` (img-one.sh:289-303); a snapshot builder's lock is
+held for the build (make-img-bsd.sh:206-216) and its qcow2 is booted
+`--snapshot`. Through `img-media/`, a full build's `fetch` verifies the
+media, downloads a missing one and rewrites `MEDIA` (make-img-bsd.sh:166-172).
+Nothing writes through `bko-bin/` or `server/`. A real build or a vm-update
+of a builder that a grind build holds fails (FreeBSD: `flock -n`, at once;
+snapshot builders: after 60 s), as it would beside any build; `rg` itself
+waits for the lock and the port to be free (from `/proc/locks` and
+`/proc/net/tcp`: it never opens the lock), and gives snapshot builders
+ports 2471-2475, never a real build's.
+
 The t2 parts (L1's ImgTest2 modes, L2) run as real t2 words in an
 isolated t2 world: `T2_MAC_ROOT=NOTES_DIR/t2`,
 `T2_HOST_ROOT=/bkoscratch/rg-LABEL/t2`, `T2_IMAGES=.../rg-LABEL/images`
@@ -372,13 +388,20 @@ a section a cycle), `out/` (logs, pidfiles), `t2/` (the isolated t2 world's
 MAC_ROOT), `builds.jsonl` (each grind build: platform, mode, commit, sha256,
 host, minutes), `REPORT.md`.
 
-New host dirs get janitor rules (CLAUDE.md:85-86), first match wins:
+New host dirs get janitor rules (CLAUDE.md:85-86), first match wins
+(in testvm/janitor-rules.tsv since RG1-1; the two `t2/` cache rows keep the
+isolated world's pins and per-code builds out of the attic):
 
 ```
 {HOME}/backotter-work/rg-*/images  cache     days=3  delete               -
+/bkoscratch/rg-*/t2/img-pin        cache     days=3  delete               -
+/bkoscratch/rg-*/t2/holt-bin       cache     days=14 delete               -
 /bkoscratch/rg-*                   record    days=14 archive-then-delete  attic
 {HOME}/backotter-work/rg-*         leftover  days=7  archive-then-delete  attic
 ```
+
+The `-wt` copy a proof or a run builds from (`~/backotter-work/rg1-wt`)
+falls under the existing `*-wt` rule (21 days).
 
 Failed live state moves from `/mnt/bko-ram` to `/bkoscratch/rg-LABEL/fail/`.
 
@@ -426,7 +449,7 @@ All five approved by the user 2026-12-10 as recommended.
 
 | # | Open | Recommend |
 |---|---|---|
-| 1 | Does t2 run ImgTest2 and HoltTest2 `+img` end to end on other `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES` (2.17)? Does a separate host root rebuild bko-holt per code on every host? | RG1-1 proves it on one platform; if not, the sidecar runs boot-modes.sh and ht1.sh itself |
+| 1 | Does t2 run ImgTest2 and HoltTest2 `+img` end to end on other `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES` (2.17)? Does a separate host root rebuild bko-holt per code on every host? | **Answered from the code (RG1-1, 2026-12-10); the farm proof (§15.1) confirms the run.** Yes, once the isolated world is seeded. t2 reads the roots from the environment (t2lib/__init__.py:189-195) and passes `T2_HOST_ROOT`, `T2_IMAGES`, `T2_WORK` on to every host step: the pin (img.py:460-466, tool_img.py:141-142, into `HOST_ROOT/img-pin/P`), the facts (facts.py:36-45), holt's runners and image sums (holt.py:817, :1409, :1447, :1584), ht1.sh's `+img` rescuer (`T2_HOST_ROOT/img-pin/PLAT`, ht1.sh:332). Locks, runs, pins, rows and the image-sum cache all live under the two roots; nothing in t2 refuses a non-default MAC_ROOT (only notifications go quiet, notify.py:115). Three things an empty world lacks: (a) the ledger: ImgTest2's refusal (plan.py:2206-2302) wants a PASS at each binary's digest (stic rows for restic-bko and rustic-bko, holt `code:` rows whose `meta.holt.sha256` is the image's bko-holt), so an empty MAC_ROOT refuses every grind image (exit 2); `rg t2 init` appends the real ledger's view to the isolated `mac.jsonl`, one way; (b) `holt-ref/` (holtbuild.py:102-130): without it a cross platform keeps its cross build with a "reference due" note; `rg t2 init` copies it; (c) `HOST_ROOT/cache/imgsum.json` (facts_host.py:582): without it the first run hashes the guests it needs (slow, not wrong); `rg world init` copies the real one. bko-holt per code: not on every host. `_ensure_holt` (holt.py:918) builds a platform its CODE lacks once, on one build host of `--hosts`, and ships it to the others by scp; but under its own `HOST_ROOT/holt-bin/CODE`, so a separate root builds again a CODE the real world has, and builds aren't reproducible (R14): the real rows don't vouch for that build. `+img` cells build nothing (they run the image's own binaries, holt.py step 0). So the grind's holt-bin is copied from the real `/bkoscratch/test2/holt-bin/CODE` when HoltTest2 built that code (`rg world init --holt-src auto`, the default: the seeded rows vouch for the same sha256), else from the isolated world's own HoltTest2 build (`--holt-src world`). Left to the proof: that the whole word ends PASS on such roots |
 | 2 | What does a `holt.img_wide` key in classes.json re-key? | check before the edit; if it re-keys holt cells, keep the list in `rg/` instead |
 | 3 | RAM floors of the six non-Linux images | measure in RG1-3 by bisection, one boot each |
 | 4 | Which sources each image can rescue (rescuer pins, offline kinds) | a dry plan in RG1-4 |
@@ -441,7 +464,7 @@ proof, estimate (agent-days).
 
 | Step | Deliverable | Proof | Est. |
 |---|---|---|---|
-| RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d |
+| RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d. **Code done 2026-12-10 (§15.1); farm proof deferred to the user** |
 | RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d |
 | RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d |
 | RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d |
@@ -455,3 +478,86 @@ proof, estimate (agent-days).
 Totals: about 19 agent-days for RG1-1..10, plus about 4 farm days. L4's
 step waits on RT13 and RT14 (about 3.5 agent-days of their own,
 rescue-tui.md:2669-2670), which the user schedules.
+
+### 15.1 RG1-1 as built (2026-12-10, Bigfoot, `og1/20261208`)
+
+Code only: no host was written, no image built, no t2 run started (the
+farm claim was OtterGrind1's). t2 is untouched.
+
+- `testvm/rescuegrind/rg` (Python, stdlib; t2lib for `holt-code` and `t2
+  init`). Subcommands, each with `--host H` (run on H from `--tree` there)
+  where it acts on a host: `world init` (dirs, the four links, the real
+  digest and image-sum caches copied, holt-bin by img-refresh-holt.sh from
+  `--commit`'s CODE, rescue-bin by img-refresh-rescue.sh from
+  `--rescue-build`, else empty), `build P [--refresh [--parent SHA]]`
+  (img-one.sh under `cmp-run.sh --reserve D M`, D as img-lanes.sh sizes it,
+  WEAR_TAG `rg1:RUN:P`, the inputs scrubbed and set to the world, a
+  `builds.jsonl` line), `seed P` (the farm's current set copied in, read
+  only, as cycle 0's refresh parent), `status`, `real-state`, `xcopy` and
+  the controller's `fanout` (stick/img-xcopy.sh with `BKO_DEST_*` naming
+  DEST's grind dirs, after DEST's own guard), `preflight` (preflight-rg1),
+  `holt-code`, `t2 init` and `t2 env` (the isolated world, §14 Open 1).
+  `--dry-run` prints the guard's verdict, the env and the command.
+- The guards: `guard_world` (no grind dir is, holds or lies in a real
+  `images`, `holt-bin` or `rescue-bin`, by path, realpath or device and
+  inode along the ancestors; no world dir a symlink), exit 2;
+  `real_state`/`diff_state` around every build and seed (every top-level
+  entry of the real `images/`, of each `images/P` and `images/P/test` by
+  size, mtime and inode, the built platform's images and every SHA256SUMS,
+  done.exit and provenance.json by sha256; the real `.lock-P` by stat only),
+  exit 7 on any change; `builder_busy`/`wait_builder` (§5.1), exit 3.
+- `testvm/rescuegrind/tests/test_rg.py`: 36 unit tests (guards, the proof
+  catching a fake build that writes a real image, the builder lock held by
+  another process and never taken, plan and dry run, world init, seed, the
+  ledger seed, xcopy's DEST paths): `python3 -B -m unittest
+  testvm/rescuegrind/tests/test_rg.py`.
+- `testvm/janitor-rules.tsv`: the five rows of §10.
+
+Not settled by the code, for the proof or later steps: the window between
+rg's builder wait and img-one's own `flock -n` (a real build that takes the
+builder in it fails the grind build, done.exit 1, and the grind's old set
+is in prev-STAMP); `fanout` needs ssh from host to host, as img-xcopy.sh
+always did; rescue-bin stays empty unless `--rescue-build` names a build
+(optional until RT13, as on the farm today).
+
+**The deferred farm proof** (the user's; in a window with no farm-wide run,
+the claim free or its holder's OK, and no real image build, round or
+vm-update of haiku6 on the host). On the controller, from the primary
+checkout at a commit that has `rg`:
+
+```
+cd ~/git/backotter && L=$FARM_CLAIM_OWNER && T='~/backotter-work/rg1-wt'
+N=~/backotter-work/rg-$L/out && mkdir -p "$N"
+H=$(testvm/pick-host --reserve 7 10 --guest haiku6 --hosts chopin,cinqcent,copland,cage,czerny,clementi)
+# the tree, committed files only, as a -wt copy (CLAUDE.md: test other work from ~/backotter-work/<name>-wt)
+ssh "m@$H.local" 'rm -rf ~/backotter-work/rg1-wt && mkdir -p ~/backotter-work/rg1-wt'
+git archive HEAD | ssh "m@$H.local" 'tar -x -C ~/backotter-work/rg1-wt'
+git rev-parse --short=7 HEAD | ssh "m@$H.local" 'tee ~/backotter-work/rg1-wt/testvm/.backotter-commit >~/backotter-work/rg1-wt/stick/.backotter-commit'
+# the world (holt-bin from HEAD's HoltTest2 build on H: /bkoscratch/test2/holt-bin/CODE)
+testvm/rescuegrind/rg --host "$H" world init --label "$L" --tree "$T" --dry-run
+testvm/rescuegrind/rg --host "$H" world init --label "$L" --tree "$T" --commit HEAD
+testvm/rescuegrind/rg preflight --label "$L" --hosts "$H" --tree "$T"
+# the real images before
+testvm/rescuegrind/rg --host "$H" real-state --hash linux,haiku --json --tree "$T" >"$N/real-before.json"
+# two grind builds (each prints its builds.jsonl line: done_exit "0", real_unchanged true)
+for P in linux haiku; do testvm/rescuegrind/rg --host "$H" build $P --label "$L" --tree "$T" --dry-run; done
+testvm/rescuegrind/rg --host "$H" build linux --label "$L" --tree "$T"
+testvm/rescuegrind/rg --host "$H" build haiku --label "$L" --tree "$T"
+# the isolated t2 world: ImgTest2 linux on H alone
+testvm/rescuegrind/rg t2 init --label "$L"
+( eval "$(testvm/rescuegrind/rg t2 env --label "$L")"
+  testvm/test2/t2 ImgTest2 linux plan --hosts "$H" &&
+  testvm/test2/t2 ImgTest2 linux --hosts "$H" --harness-stop 4 )
+# the real images after: no difference at all
+testvm/rescuegrind/rg --host "$H" real-state --hash linux,haiku --json --tree "$T" >"$N/real-after.json"
+diff "$N/real-before.json" "$N/real-after.json" && echo "real images/linux, images/haiku and their locks unchanged"
+```
+
+PASS: both builds exit 0; the ImgTest2 run ends PASS with its rows in
+`rg-$L/t2` alone; the diff is empty. If `world init --commit HEAD` finds
+no HoltTest2 build of HEAD's code on H, give a commit whose code is there
+(`rg holt-code COMMIT`; on 2026-12-10 every host had aff9e5b5's,
+0994495f88dd), or run that HoltTest2 first. If the plan refuses the image
+(a binary with no PASS), Open 1's (a) names the row it wants. If the run
+itself won't go on these roots, §14's fallback stands: the sidecar runs
+boot-modes.sh and ht1.sh itself.

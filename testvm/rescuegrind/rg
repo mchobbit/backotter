@@ -1,0 +1,1350 @@
+#!/usr/bin/env python3
+"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build step RG1-1).
+
+Unpromoted test images, built in a directory of their own, never in images/P.
+
+    rg [--host H] world init  [--label L] [--tree T] [--commit C [--holt-code CODE]]
+                               [--holt-src auto|real|world|DIR] [--rescue-build DIR] [--dry-run]
+    rg [--host H] build P     [--label L] [--tree T] [--refresh [--parent SHA256]] [--mem M]
+                               [--builder-wait S] [--run RUN] [--dry-run]
+    rg [--host H] seed P      [--label L] [--tree T] [--replace] [--dry-run]
+    rg [--host H] status      [--label L] [--json]
+    rg [--host H] real-state  [--hash P,P|all|none] [--json]
+    rg [--host H] xcopy P...  --to DEST [--label L] [--tree T] [--dry-run]
+    rg fanout P...            --from H --to H,H [--label L] [--tree T] [--dry-run]
+    rg preflight              --hosts H,H [--label L] [--tree T] [--min-free G] [--json]
+    rg holt-code [COMMIT]
+    rg t2 init                [--label L] [--notes DIR] [--real-mac-root DIR] [--reseed]
+    rg t2 env                 [--label L] [--notes DIR]
+
+The world, on each host that builds or tests (L: the farm-claim label, default
+FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
+
+    ~/backotter-work/rg-L/images/P/     the grind set (BKO_IMG_DIR); a real directory
+    ~/backotter-work/rg-L/holt-bin/     the head's bko-holt (img-refresh-holt.sh, from
+                                        HoltTest2's per-code build)
+    ~/backotter-work/rg-L/rescue-bin/   bko-rescue (img-refresh-rescue.sh), or empty
+    ~/backotter-work/rg-L/{bko-bin,vms,server,img-media} -> ~/backotter-work/...
+                                        links to the read-only inputs img-one.sh reads
+    ~/backotter-work/rg-L/out/builds.jsonl   one line per grind build
+    /bkoscratch/rg-L/t2/                the isolated t2 world's HOST_ROOT
+
+`world init` makes it (and with --commit fills holt-bin: CODE is computed on the
+controller when --host is given, else --holt-code is needed).  `build P` runs
+stick/img-one.sh (the tree's) for P under `cmp-run.sh --reserve D M`, WEAR_TAG
+rg1:RUN:P, with BKO_WORK, BKO_IMG_DIR, BKO_HOLT_BIN, BKO_RESCUE_BIN, BKO_BIN, S,
+BKO_DIGEST_CACHE and T2_HOST_ROOT all naming the grind world, the rest of
+img-one's inputs scrubbed from the environment; --refresh refreshes from the
+grind's current set (or --parent SHA256, a test image in the grind's sets).
+`seed P` copies the farm's current images/P into the grind's (read only there,
+checked by its SHA256SUMS), so that cycle 0 can refresh from it.
+
+Guards (the point of this tool):
+  - The grind images dir (and holt-bin, rescue-bin) must not be, contain, or lie
+    inside a real one (~/backotter-work/images, /home/m/backotter-work/images,
+    RG_REAL_WORK/images), by path or by device and inode (bind mounts), and no
+    part of the world from rg-L down may be a symlink.  Refused, exit 2.
+  - Around every build (and seed), the real images/P is snapshotted: every
+    top-level entry of images/ (the .lock-P files too) and of each images/P and
+    images/P/test by size, mtime and inode, P's images and every SHA256SUMS,
+    done.exit and provenance.json by sha256.  Any difference: exit 7.
+    rg never opens a real images/.lock-P (stat only).
+  - A VM platform's builder is shared with real builds: its
+    vms/BUILD_VM/.vm-update.lock (and for FreeBSD port 2400) is read from
+    /proc/locks and /proc/net/tcp, never taken or broken by rg, and rg waits
+    (--builder-wait, default 3600 s) until it is free; still held: exit 3.
+    Snapshot builders get grind ports (2471-2475) so a grind build never
+    collides with a real one's port.
+  - A grind build of P already under way (the grind's images/.lock-P held): exit 3.
+
+--dry-run prints the guard's verdict, the environment and the command a build
+would use, and runs nothing.  --host H runs the subcommand on H (testvm/hosts.json's
+ssh target) from T there.  Exit 0 OK; 1 a build or a step failed; 2 refused or bad
+usage; 3 busy (builder or grind lock); 7 the real images changed around a build.
+Linux on the hosts; the controller parts (fanout, preflight, holt-code, t2) on
+Linux or macOS.  Python 3.8+, stdlib (t2lib for holt-code and t2 init).
+
+Environment (tests set these; the defaults are the farm's):
+  RG_REAL_WORK   the real work dir (/home/m/backotter-work)
+  RG_WORK_ROOT   where rg-L lives (~/backotter-work)
+  RG_SCRATCH     where rg-L's t2 host root lives (/bkoscratch)
+  RG_RAM         the RAM disk (/mnt/bko-ram)
+  RG_REAL_HOST_ROOT  t2's real host root, HoltTest2's per-code builds (/bkoscratch/test2)
+  RG_CMP_RUN     cmp-run.sh (RG_REAL_WORK/cmp-run.sh)
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+PLATS = ("linux", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "haiku")
+FARM_WORK = "/home/m/backotter-work"
+FARM_HOST_ROOT = "/bkoscratch/test2"
+LINKS = ("bko-bin", "vms", "server", "img-media")
+# Snapshot builders' grind ports (their platform.conf takes BUILD_VM_PORT, netbsd's
+# BKO_NETBSD_PORT): never a real build's (2410-2440).  FreeBSD's builder is the one
+# running VM on 2400 that img-one.sh hard-codes: shared, waited for.
+GRIND_PORTS = {"netbsd": 2471, "dragonfly": 2472, "illumos": 2473, "openbsd": 2474, "haiku": 2475}
+# What img-one.sh, make-img-bsd.sh and img-lanes.sh read from the environment: scrubbed,
+# then set by rg alone.
+SCRUB = ("S", "ISO", "SL", "BKO_WORK", "BKO_IMG_DIR", "BKO_HOLT_BIN", "BKO_RESCUE_BIN", "BKO_BIN",
+         "BKO_DIGEST_CACHE", "BKO_IMG_COMPRESS", "BKO_IMG_RETAIN", "BKO_IMG_RUN", "BKO_PLAN_BKO_BIN",
+         "BKO_PLAN_HOLT_BIN", "BKO_PLAN_RESCUE_BIN", "BKO_PLAN_BUILDER", "BKO_BOOT_RAM", "BKO_BOOT_RAM_GIB",
+         "BKO_BOOT_WIDTH", "BUILD_VM_PORT", "BKO_NETBSD_PORT", "T2_HOST_ROOT", "T2_IMAGES", "T2_WORK",
+         "TMPDIR", "WEAR_TAG", "BKO_RETAIN_HELD", "BKO_GUEST_LOCK_WAIT")
+GIB = 1 << 30
+LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
+SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+
+
+class Refused(Exception):
+    """A guard said no (exit 2)."""
+
+
+class Busy(Exception):
+    """A builder or the grind's own lock is held (exit 3)."""
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def warn(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def expand(p):
+    return os.path.abspath(os.path.expanduser(p)) if p else p
+
+
+# --- where things are ------------------------------------------------------------------------
+
+def real_work(env=None):
+    return expand((env or os.environ).get("RG_REAL_WORK") or FARM_WORK)
+
+
+def real_image_dirs(env=None):
+    """Every name of a real images dir the guard knows: RG_REAL_WORK's, the farm's literal
+    path and this user's ~/backotter-work/images (deduplicated, in that order)."""
+    out = []
+    for p in (os.path.join(real_work(env), "images"), FARM_WORK + "/images", expand("~/backotter-work/images")):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def real_set_dirs(name, env=None):
+    """The real NAME (holt-bin, rescue-bin) dirs, as real_image_dirs."""
+    out = []
+    for p in (os.path.join(real_work(env), name), FARM_WORK + "/" + name, expand("~/backotter-work/" + name)):
+        if p not in out:
+            out.append(p)
+    return out
+
+
+class World:
+    """The grind world of LABEL on this machine (paths only: nothing is touched)."""
+
+    def __init__(self, label, env=None, tree=None):
+        env = env if env is not None else os.environ
+        if not LABEL_RE.match(label or ""):
+            raise Refused(f"label {label!r}: lowercase letters, digits and '-' (the farm-claim label, "
+                          f"FARM_CLAIM_OWNER), not empty")
+        self.env = env
+        self.label = label
+        self.work_root = expand(env.get("RG_WORK_ROOT") or "~/backotter-work")
+        self.root = os.path.join(self.work_root, f"rg-{label}")
+        self.images = os.path.join(self.root, "images")
+        self.holt_bin = os.path.join(self.root, "holt-bin")
+        self.rescue_bin = os.path.join(self.root, "rescue-bin")
+        self.out = os.path.join(self.root, "out")
+        self.digest_cache = os.path.join(self.root, ".img-digest-cache.json")
+        self.scratch = os.path.join(expand(env.get("RG_SCRATCH") or "/bkoscratch"), f"rg-{label}")
+        self.t2_host_root = os.path.join(self.scratch, "t2")
+        self.ram = expand(env.get("RG_RAM") or "/mnt/bko-ram")
+        self.real_work = real_work(env)
+        self.real_images = os.path.join(self.real_work, "images")
+        self.real_host_root = expand(env.get("RG_REAL_HOST_ROOT") or FARM_HOST_ROOT)
+        self.cmp_run = expand(env.get("RG_CMP_RUN") or os.path.join(self.real_work, "cmp-run.sh"))
+        self.tree = expand(tree or "~/backotter-work")
+        self.stick = os.path.join(self.tree, "stick")
+
+    def link_targets(self):
+        return {n: os.path.join(self.real_work, n) for n in LINKS}
+
+
+# --- the guard -------------------------------------------------------------------------------
+
+def _ino(p):
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _related(a, b):
+    """A equals B, or one is inside the other (as paths)."""
+    a, b = a.rstrip("/") or "/", b.rstrip("/") or "/"
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _ancestors(p):
+    """P and every directory above it, P first."""
+    p = os.path.abspath(p)
+    out = [p]
+    while True:
+        q = os.path.dirname(p)
+        if q == p:
+            return out
+        out.append(q)
+        p = q
+
+
+def same_place(a, b):
+    """Why A and B are the same directory or one holds the other (by path, by realpath, or by
+    device and inode along either's ancestors: a bind mount or a symlink), else None."""
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    if _related(os.path.abspath(a), os.path.abspath(b)):
+        return f"{a} and {b} are the same path or one is inside the other"
+    if _related(ra, rb):
+        return f"{a} resolves to {ra}, and {b} to {rb}"
+    ib = _ino(b)
+    if ib is not None:
+        for x in _ancestors(ra):
+            if _ino(x) == ib:
+                return f"{x} (above or at {a}) is {b} by device and inode"
+    ia = _ino(a)
+    if ia is not None:
+        for x in _ancestors(rb):
+            if _ino(x) == ia:
+                return f"{a} is {x} (above or at {b}) by device and inode"
+    return None
+
+
+def guard_dir(path, reals, what):
+    """Refuse PATH when it is, holds, or lies inside any of REALS (see same_place)."""
+    for r in reals:
+        why = same_place(path, r)
+        if why:
+            raise Refused(f"{what} {path} would be a real {os.path.basename(r)} dir: {why}. "
+                          f"rg never writes there; give the grind world its own directory")
+
+
+def guard_world(w, plats=PLATS):
+    """The world's dirs: none of them real, none reached through a symlink, the root not the
+    real work dir.  Paths that don't exist yet are checked by path (world init)."""
+    ir = _ino(w.root)
+    if os.path.realpath(w.root) == os.path.realpath(w.real_work) or (ir is not None and ir == _ino(w.real_work)):
+        raise Refused(f"the grind root {w.root} is the real work dir")
+    for p in [w.root, w.images, w.holt_bin, w.rescue_bin, w.out] + [os.path.join(w.images, q) for q in plats]:
+        if os.path.islink(p):
+            raise Refused(f"{p} is a symlink (to {os.path.realpath(p)}): the grind world's own dirs must be real "
+                          f"directories, never links")
+    rel_root = os.path.realpath(w.work_root)
+    if os.path.lexists(w.root) and os.path.dirname(os.path.realpath(w.root)) != rel_root:
+        raise Refused(f"{w.root} resolves outside {w.work_root}")
+    guard_dir(w.images, real_image_dirs(w.env), "the grind images dir")
+    guard_dir(w.holt_bin, real_set_dirs("holt-bin", w.env), "the grind holt-bin")
+    guard_dir(w.rescue_bin, real_set_dirs("rescue-bin", w.env), "the grind rescue-bin")
+    for p in plats:
+        guard_dir(os.path.join(w.images, p), real_image_dirs(w.env), "the grind platform dir")
+
+
+def check_links(w):
+    """{NAME: (ok, detail)} of the world's links to the read-only inputs."""
+    out = {}
+    for n, t in w.link_targets().items():
+        p = os.path.join(w.root, n)
+        if not os.path.lexists(p):
+            out[n] = (False, f"missing (should link to {t})")
+        elif not os.path.islink(p):
+            out[n] = (False, f"{p} is not a link (it should link to {t}, never be a copy)")
+        elif os.path.realpath(p) != os.path.realpath(t):
+            out[n] = (False, f"{p} -> {os.path.realpath(p)}, not {os.path.realpath(t)}")
+        else:
+            out[n] = (True, f"-> {os.readlink(p)}")
+    return out
+
+
+# --- the real images' state (the proof) -----------------------------------------------------
+
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(chunk), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+ALWAYS_HASH = ("SHA256SUMS", "done.exit", "provenance.json", "bko-holt.commit", "bko-bin.sha256")
+
+
+def real_state(images, plats=PLATS, hash_plats=()):
+    """The real images dir's state, read only: {"dir", "entries": {REL: {...}}}.  Every
+    top-level entry of IMAGES (the .lock-P files too: stat only, never opened), of each
+    IMAGES/P and IMAGES/P/test (not inside prev-*), by type, size, mtime_ns and inode; and
+    by sha256 every *.img of HASH_PLATS and every file named in ALWAYS_HASH."""
+    ent = {}
+
+    def rec(rel, p, hash_it):
+        try:
+            st = os.lstat(p)
+        except OSError as e:
+            ent[rel] = {"error": e.strerror}
+            return
+        kind = "link" if os.path.islink(p) else "dir" if os.path.isdir(p) else "file"
+        e = {"type": kind, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+        if kind == "link":
+            e["target"] = os.readlink(p)
+        if kind == "file" and hash_it:
+            try:
+                e["sha256"] = sha256_file(p)
+            except OSError as x:
+                e["sha256"] = f"unreadable: {x.strerror}"
+        ent[rel] = e
+
+    def listing(d):
+        try:
+            return sorted(os.listdir(d))
+        except OSError:
+            return []
+
+    if not os.path.isdir(images):
+        return {"dir": images, "entries": {}, "missing": True}
+    for n in listing(images):
+        rec(n, os.path.join(images, n), n in ALWAYS_HASH)
+    for p in plats:
+        d = os.path.join(images, p)
+        if not os.path.isdir(d) or os.path.islink(d):
+            continue
+        for n in listing(d):
+            rec(f"{p}/{n}", os.path.join(d, n), n in ALWAYS_HASH or (p in hash_plats and n.endswith(".img")))
+        t = os.path.join(d, "test")
+        if os.path.isdir(t) and not os.path.islink(t):
+            for n in listing(t):
+                rec(f"{p}/test/{n}", os.path.join(t, n), n in ALWAYS_HASH or (p in hash_plats and n.endswith(".img")))
+    return {"dir": images, "entries": ent}
+
+
+def diff_state(before, after):
+    """[why] of every difference between two real_state()s; [] when unchanged."""
+    out = []
+    if before.get("missing") != after.get("missing"):
+        out.append(f"{before.get('dir')}: there before {not before.get('missing')}, after {not after.get('missing')}")
+    a, b = before.get("entries") or {}, after.get("entries") or {}
+    for k in sorted(set(a) | set(b)):
+        if k not in b:
+            out.append(f"{k}: gone")
+        elif k not in a:
+            out.append(f"{k}: new")
+        elif a[k] != b[k]:
+            what = [f for f in sorted(set(a[k]) | set(b[k])) if a[k].get(f) != b[k].get(f)]
+            out.append(f"{k}: {', '.join(what)} changed")
+    return out
+
+
+def hash_arg(text, default):
+    if text is None:
+        return default
+    if text == "all":
+        return PLATS
+    if text == "none":
+        return ()
+    ps = tuple(p for p in text.split(",") if p)
+    bad = [p for p in ps if p not in PLATS]
+    if bad:
+        raise Refused(f"--hash: platforms of {', '.join(PLATS)}, or all or none; not {', '.join(bad)}")
+    return ps
+
+
+# --- locks and ports, read only --------------------------------------------------------------
+
+def lock_holders(path, locks_file="/proc/locks"):
+    """PIDs holding a lock on PATH's inode now, from /proc/locks (waiters left out).  Read
+    only: never opens PATH, so it can't take a lock from anyone, even for an instant.
+    [] when PATH isn't there.  None when /proc/locks can't be read (not Linux)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    want = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    try:
+        with open(locks_file, encoding="ascii", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    pids = []
+    for ln in lines:
+        if "->" in ln:
+            continue
+        parts = ln.split()
+        if len(parts) < 6:
+            continue
+        try:
+            pid = int(parts[4])
+            mj, mn, ino = parts[5].split(":")
+            if (int(mj, 16), int(mn, 16), int(ino)) == want:
+                pids.append(pid)
+        except ValueError:
+            continue
+    return sorted(set(pids))
+
+
+def port_listening(port, files=("/proc/net/tcp", "/proc/net/tcp6")):
+    """True when something listens on TCP PORT here (/proc/net/tcp*, read only)."""
+    for fn in files:
+        try:
+            with open(fn, encoding="ascii", errors="replace") as f:
+                next(f, None)
+                for ln in f:
+                    parts = ln.split()
+                    if len(parts) > 3 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def builder_of(stick, plat):
+    """(BUILD_VM, PORT, MODE, PORT_ENV) from stick/PLAT/platform.conf; None for linux.
+    PORT_ENV names the variable the port takes (None: fixed)."""
+    if plat == "linux":
+        return None
+    try:
+        with open(os.path.join(stick, plat, "platform.conf"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        raise Refused(f"no {stick}/{plat}/platform.conf: {e.strerror} (is --tree a BackOtter tree?)")
+
+    def val(name):
+        m = re.search(rf"^{name}=(\S+)", text, re.M)
+        return m.group(1).split("#")[0].strip() if m else None
+
+    vm, mode, port = val("BUILD_VM"), val("BUILD_VM_MODE"), val("BUILD_VM_PORT")
+    penv, pnum = None, None
+    m = re.match(r"\$\{(\w+):-(\d+)\}\Z", port or "")
+    if m:
+        penv, pnum = m.group(1), int(m.group(2))
+    elif port and port.isdigit():
+        pnum = int(port)
+    if not vm or not mode or pnum is None:
+        raise Refused(f"{stick}/{plat}/platform.conf: no BUILD_VM, BUILD_VM_MODE or BUILD_VM_PORT rg can read")
+    return vm, pnum, mode, penv
+
+
+def builder_busy(w, plat, stick, locks_file="/proc/locks"):
+    """Why PLAT's build can't start now (its builder's lock or port, the grind's own lock), else
+    None.  Read only."""
+    own = os.path.join(w.images, f".lock-{plat}")
+    h = lock_holders(own, locks_file)
+    if h:
+        return f"a grind build of {plat} is under way ({own} held by pid {', '.join(map(str, h))})"
+    b = builder_of(stick, plat)
+    if b is None:
+        return None
+    vm, port, mode, penv = b
+    lk = os.path.join(w.root, "vms", vm, ".vm-update.lock")
+    h = lock_holders(lk, locks_file)
+    if h is None:
+        return f"can't read {locks_file}: no way to see whether {lk} is held"
+    if h:
+        return (f"{vm}'s builder lock {lk} is held by pid {', '.join(map(str, h))} (a real build or a "
+                f"vm-update): rg waits, and never takes or breaks it")
+    p = port if mode == "running" else GRIND_PORTS.get(plat, port)
+    if port_listening(p):
+        return f"port {p} ({vm}'s {'builder' if mode == 'running' else 'grind port'}) is in use"
+    return None
+
+
+def wait_builder(w, plat, stick, wait_s, poll_s=30, clock=time.monotonic, sleep=time.sleep, out=say):
+    """None once PLAT's builder is free; Busy after WAIT_S seconds of it being held."""
+    end, said = clock() + wait_s, None
+    while True:
+        why = builder_busy(w, plat, stick)
+        if why is None:
+            return None
+        if clock() >= end:
+            raise Busy(f"{why}; still so after {wait_s} s")
+        if why != said:
+            out(f"rg: waiting: {why}")
+            said = why
+        sleep(min(poll_s, max(1, end - clock())))
+
+
+# --- the build's plan ------------------------------------------------------------------------
+
+def ceil_tenth(x):
+    return math.ceil(round(x * 10, 6)) / 10
+
+
+def twostick_modes(stick, plat):
+    """How many of img-one.sh's boot modes for PLAT are *-2stick* (as img-lanes.sh counts)."""
+    var = "MODES_linux" if plat == "linux" else "MODES_other"
+    try:
+        with open(os.path.join(stick, "img-one.sh"), encoding="utf-8") as f:
+            m = re.search(rf'^{var}="([^"]*)"', f.read(), re.M)
+    except OSError:
+        return 0
+    return sum(1 for x in (m.group(1).split() if m else ()) if "-2stick" in x)
+
+
+def _int_file(p):
+    try:
+        with open(p, encoding="ascii") as f:
+            s = f.read().strip()
+        return int(s) if s.isdigit() else None
+    except OSError:
+        return None
+
+
+def _test_image_size(d):
+    try:
+        imgs = sorted(n for n in os.listdir(os.path.join(d, "test")) if n.endswith(".img"))
+        return os.stat(os.path.join(d, "test", imgs[-1])).st_size if imgs else 0
+    except OSError:
+        return 0
+
+
+def ram_gib(w, plat, stick, width):
+    """img-lanes.sh's size(): the RAM disk a build of PLAT reserves, from the grind's last
+    peak and test image, else the real set's (read only), else its defaults."""
+    k = _int_file(os.path.join(w.images, plat, "peak-kib")) or _int_file(os.path.join(w.real_images, plat, "peak-kib"))
+    b = _test_image_size(os.path.join(w.images, plat)) or _test_image_size(os.path.join(w.real_images, plat))
+    n = min(twostick_modes(stick, plat), width)
+    if n > 0 and b == 0:
+        b = 1_600_000_000
+    img = (1 + n) * b / GIB + 0.5 if b > 0 else 0
+    if k:
+        return max(1.0, ceil_tenth(max(1.1 * k / 1048576 + 0.25, img)))
+    return ceil_tenth(max(1.0 if plat == "linux" else 6.0, img))
+
+
+def grind_parent(w, plat):
+    """The SHA-256 of the grind's current test image of PLAT (a refresh's parent), else None."""
+    try:
+        with open(os.path.join(w.images, plat, "test", "SHA256SUMS"), encoding="ascii") as f:
+            h = f.read().split()[0]
+        return h if SHA_RE.match(h) else None
+    except (OSError, IndexError):
+        return None
+
+
+def build_plan(w, plat, run, mem=10.0, refresh=False, parent=None, base_env=None):
+    """{"env", "argv", "ram_dir", "log", ...} of a build of PLAT: what `rg build` runs, and
+    what --dry-run prints.  Reads only."""
+    if plat not in PLATS:
+        raise Refused(f"platform: one of {', '.join(PLATS)}, not {plat!r}")
+    if not re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", run):
+        raise Refused(f"run {run!r}: letters, digits, '.', '_' and '-'")
+    stick = w.stick
+    if not os.path.isfile(os.path.join(stick, "img-one.sh")):
+        raise Refused(f"no {stick}/img-one.sh: --tree names the tree to build with (a -wt copy, or ~/backotter-work)")
+    if refresh:
+        parent = parent or grind_parent(w, plat)
+        if not parent:
+            raise Refused(f"no grind set of {plat} to refresh from ({w.images}/{plat}/test/SHA256SUMS): "
+                          f"build it in full, or `rg seed {plat}` the farm's set first")
+        if not SHA_RE.match(parent):
+            raise Refused(f"--parent: a test image's SHA-256 (64 hex), not {parent!r}")
+    elif parent:
+        raise Refused("--parent goes with --refresh")
+    width = max(1, int(mem // 4.5))
+    d = ram_gib(w, plat, stick, width)
+    ram_dir = os.path.join(w.ram, f"rg1-{run}-{plat}")
+    env = {k: v for k, v in (base_env if base_env is not None else os.environ).items() if k not in SCRUB}
+    env["WEAR_TAG"] = f"rg1:{run}:{plat}"
+    inner = {
+        "TMPDIR": ram_dir, "BKO_BOOT_RAM": ram_dir, "BKO_BOOT_RAM_GIB": f"{d:.1f}", "BKO_BOOT_WIDTH": str(width),
+        "BKO_IMG_RUN": f"rg1-{run}", "S": stick, "BKO_WORK": w.root, "BKO_IMG_DIR": w.images,
+        "BKO_HOLT_BIN": w.holt_bin, "BKO_RESCUE_BIN": w.rescue_bin, "BKO_BIN": os.path.join(w.root, "bko-bin"),
+        "BKO_DIGEST_CACHE": w.digest_cache, "BKO_IMG_COMPRESS": "0", "BKO_IMG_RETAIN": "1",
+        # (a test host root: img-one.sh's own guard then refuses the real images dir too)
+        "T2_HOST_ROOT": w.t2_host_root,
+    }
+    b = builder_of(stick, plat)
+    if b and b[2] == "snapshot" and plat in GRIND_PORTS:
+        if not b[3]:
+            raise Refused(f"{plat}'s BUILD_VM_PORT is fixed in its platform.conf: a grind build would share a real "
+                          f"build's port")
+        inner[b[3]] = str(GRIND_PORTS[plat])
+    argv = [w.cmp_run, "--reserve", f"{d:.1f}", f"{mem:g}", "env"] + [f"{k}={v}" for k, v in inner.items()]
+    argv += [os.path.join(stick, "img-one.sh")] + (["--refresh-from", parent] if refresh else []) + [plat]
+    return {"platform": plat, "run": run, "mode": "refresh" if refresh else "full", "parent": parent if refresh else None,
+            "ram_gib": d, "mem_gib": mem, "width": width, "ram_dir": ram_dir, "env": env, "inner_env": inner,
+            "argv": argv, "log": os.path.join(w.images, f"{plat}.lane.log"), "builder": b}
+
+
+def show_plan(plan, w):
+    say(f"rg build {plan['platform']} ({plan['mode']}{', parent ' + plan['parent'][:12] if plan['parent'] else ''}), "
+        f"run {plan['run']}, in {w.root}")
+    say(f"  reservation: {plan['ram_gib']:.1f} GiB RAM disk, {plan['mem_gib']:g} GiB memory, {plan['width']} boot "
+        f"mode(s) at once, TMPDIR {plan['ram_dir']}")
+    if plan["builder"]:
+        vm, port, mode, penv = plan["builder"]
+        p = plan["inner_env"].get(penv, port) if penv else port
+        say(f"  builder: {vm} ({mode}), port {p}, lock {os.path.join(w.root, 'vms', vm, '.vm-update.lock')}")
+    say(f"  WEAR_TAG={plan['env']['WEAR_TAG']}")
+    for k, v in plan["inner_env"].items():
+        say(f"  {k}={v}")
+    say(f"  command: {' '.join(shlex.quote(a) for a in plan['argv'])}")
+    say(f"  log: {plan['log']}")
+
+
+# --- world init ------------------------------------------------------------------------------
+
+def holt_rel(p):
+    return "bko-holt" if p == "linux" else f"{p}/bko-holt"
+
+
+def holt_source(w, code, src):
+    """The HOST_ROOT whose holt-bin/CODE holds bko-holt for all seven platforms: SRC real
+    (HoltTest2's builds), world (the isolated t2 world's), a DIR's holt-bin/CODE, or auto
+    (real, then world).  Refused when none has them all."""
+    cands = {"real": [w.real_host_root], "world": [w.t2_host_root], "auto": [w.real_host_root, w.t2_host_root]}
+    roots = cands.get(src) or [expand(src)]
+    seen = []
+    for r in roots:
+        d = os.path.join(r, "holt-bin", code)
+        miss = [holt_rel(p) for p in PLATS if not os.path.isfile(os.path.join(d, holt_rel(p)))]
+        if not miss:
+            return r
+        seen.append(f"{d} lacks {', '.join(miss)}" if os.path.isdir(d) else f"no {d}")
+    raise Refused(f"no HoltTest2 build of holt code {code[:12]} for all seven platforms here: {'; '.join(seen)}. "
+                  f"Run a HoltTest2 of that code (in the isolated world: rg t2 env), or name --holt-src")
+
+
+def run_cmd(argv, env, dry, out=say):
+    out(("would run: " if dry else "running: ") + " ".join(shlex.quote(a) for a in argv))
+    if dry:
+        return 0
+    return subprocess.run(argv, env=env).returncode
+
+
+def copy_if_absent(src, dst, dry, out=say):
+    """A read-only copy of SRC (a real cache) to DST when DST isn't there; never over one."""
+    if os.path.exists(dst) or not os.path.isfile(src):
+        return False
+    out(f"{'would copy' if dry else 'copy'} {src} -> {dst}")
+    if not dry:
+        tmp = f"{dst}.tmp.{os.getpid()}"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    return True
+
+
+def world_init(w, commit=None, code=None, holt_src="auto", rescue_build=None, dry=False, out=say):
+    guard_world(w)
+    if not os.path.isdir(w.work_root):
+        raise Refused(f"no {w.work_root}")
+    for n, t in w.link_targets().items():
+        if not os.path.exists(t):
+            raise Refused(f"no {t}: this host has no real {n} to link to")
+    mk = [w.root, w.images, w.out, w.holt_bin, w.rescue_bin, w.t2_host_root, os.path.join(w.t2_host_root, "cache")]
+    for d in mk:
+        if not os.path.isdir(d):
+            out(f"{'would make' if dry else 'make'} {d}")
+            if not dry:
+                os.makedirs(d, exist_ok=True)
+    links = check_links(w) if os.path.isdir(w.root) else {n: (False, "missing") for n in LINKS}
+    for n, t in w.link_targets().items():
+        ok, why = links[n]
+        p = os.path.join(w.root, n)
+        if ok:
+            continue
+        if os.path.lexists(p):
+            raise Refused(f"{p}: {why}; rg replaces nothing: move it aside yourself")
+        out(f"{'would link' if dry else 'link'} {p} -> {t}")
+        if not dry:
+            os.symlink(t, p)
+    if not dry:
+        guard_world(w)   # (again, now that they exist: by device and inode)
+    copy_if_absent(os.path.join(w.real_work, ".img-digest-cache.json"), w.digest_cache, dry, out)
+    copy_if_absent(os.path.join(w.real_host_root, "cache", "imgsum.json"),
+                   os.path.join(w.t2_host_root, "cache", "imgsum.json"), dry, out)
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    rc = 0
+    if commit:
+        if not COMMIT_RE.match(commit):
+            raise Refused(f"--commit: 40 hex, not {commit!r}")
+        if not code or not SHA_RE.match(code):
+            raise Refused("--holt-code CODE (64 hex) goes with --commit here (rg --host H world init computes it "
+                          "on the controller: rg holt-code COMMIT)")
+        hr = holt_source(w, code, holt_src)
+        e = dict(env, BKO_WORK=w.root, BKO_IMG_DIR=w.images, T2_HOST_ROOT=hr)
+        rc = run_cmd([os.path.join(w.stick, "img-refresh-holt.sh"), commit, code] + list(PLATS), e, dry, out) or rc
+        if rescue_build:
+            e = dict(env, BKO_WORK=w.root, BKO_IMG_DIR=w.images, RESCUE_BUILD=expand(rescue_build),
+                     RESCUE_BIN=w.rescue_bin)
+            rc = run_cmd([os.path.join(w.stick, "img-refresh-rescue.sh"), commit] + list(PLATS), e, dry, out) or rc
+        else:
+            out(f"rescue-bin: none ({w.rescue_bin} stays empty; the images go without bko-rescue, optional until "
+                f"RT13): --rescue-build DIR fills it")
+    elif rescue_build:
+        raise Refused("--rescue-build goes with --commit (the commit it was built from)")
+    if not dry:
+        info = {"label": w.label, "t": utc_now(), "host": socket.gethostname(), "tree": w.tree,
+                "commit": commit, "holt_code": code, "holt_src": holt_src if commit else None,
+                "rescue_build": rescue_build, "rc": rc}
+        with open(os.path.join(w.out, "world-init.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(info, sort_keys=True) + "\n")
+    out(f"world {w.root}: {'would be ' if dry else ''}ready" + (f" (a step failed: rc {rc})" if rc else ""))
+    return 1 if rc else 0
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- build -----------------------------------------------------------------------------------
+
+def read_text(p, n=4096):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read(n).strip()
+    except OSError:
+        return None
+
+
+def tree_commit(tree):
+    c = read_text(os.path.join(tree, "testvm", ".backotter-commit"), 80) or read_text(os.path.join(tree, ".backotter-commit"), 80)
+    if c:
+        return c.split()[0]
+    try:
+        p = subprocess.run(["git", "-C", tree, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20)
+        return p.stdout.strip() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def set_sums(d):
+    """{"release": sha256, "test": sha256} of a set dir's SHA256SUMS files (first lines)."""
+    out = {}
+    for k, f in (("release", os.path.join(d, "SHA256SUMS")), ("test", os.path.join(d, "test", "SHA256SUMS"))):
+        t = read_text(f)
+        out[k] = t.split()[0] if t else None
+    return out
+
+
+def do_build(w, plan, builder_wait=3600, dry=False, out=say):
+    guard_world(w)
+    if not os.path.isdir(w.images) or check_links_bad(w):
+        raise Refused(f"the grind world {w.root} isn't ready: rg world init --label {w.label}" +
+                      (f" ({check_links_bad(w)})" if os.path.isdir(w.images) else ""))
+    plat = plan["platform"]
+    show_plan(plan, w)
+    if dry:
+        why = builder_busy(w, plat, w.stick)
+        out(f"  builder now: {why or 'free'}")
+        out(f"  real images checked around it: {w.real_images} ({plat}'s images by sha256)")
+        return 0
+    if os.path.lexists(plan["ram_dir"]):
+        raise Busy(f"{plan['ram_dir']} is there: this run's {plat} is running, or was cut short (rm it once "
+                   f"you know which)")
+    wait_builder(w, plat, w.stick, builder_wait, out=out)
+    t0 = time.time()
+    before = real_state(w.real_images, hash_plats=(plat,))
+    rc = None
+    try:
+        os.mkdir(plan["ram_dir"])   # (no -p, never one that is there: not this build's)
+    except FileExistsError:
+        raise Busy(f"{plan['ram_dir']} appeared: another start of this run's {plat}")
+    try:
+        with open(plan["log"], "wb") as log:
+            rc = subprocess.run(plan["argv"], env=plan["env"], stdout=log, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL).returncode
+    finally:
+        subprocess.run(["rm", "-rf", "--one-file-system", "--", plan["ram_dir"]])
+    after = real_state(w.real_images, hash_plats=(plat,))
+    changed = diff_state(before, after)
+    d = os.path.join(w.images, plat)
+    done = read_text(os.path.join(d, "done.exit"), 20)
+    rec = {"t": utc_now(), "label": w.label, "host": socket.gethostname(), "platform": plat, "mode": plan["mode"],
+           "parent": plan["parent"], "run": plan["run"], "tree": w.tree, "commit": tree_commit(w.tree),
+           "rc": rc, "done_exit": done, "minutes": round((time.time() - t0) / 60, 1), "sha256": set_sums(d),
+           "real_unchanged": not changed, "real_changes": changed[:20]}
+    with open(os.path.join(w.out, "builds.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    out(json.dumps(rec, sort_keys=True))
+    if changed:
+        warn(f"rg: THE REAL IMAGES CHANGED around this build ({w.real_images}; by it, or by something else on "
+             f"this host meanwhile: find out which before anything else): " + "; ".join(changed[:8]))
+        return 7
+    out(f"real images unchanged ({len(before['entries'])} entries, {plat}'s images by sha256)")
+    if rc == 0 and done == "0":
+        out(f"{plat}: built and boot-tested, {w.images}/{plat}")
+        return 0
+    out(f"{plat}: FAILED (rc {rc}, done.exit {done}): see {plan['log']} and {d}/result.txt (tail, grep: never whole)")
+    return 1
+
+
+def check_links_bad(w):
+    bad = [f"{n}: {why}" for n, (ok, why) in check_links(w).items() if not ok]
+    return "; ".join(bad)
+
+
+# --- seed ------------------------------------------------------------------------------------
+
+SEED_SKIP = re.compile(r"(prev-.*|\..*|.*\.part|.*\.tmp.*)\Z")
+
+
+def do_seed(w, plat, replace=False, dry=False, out=say):
+    """Copy the farm's current images/PLAT (top level and test/, not prev-*) into the grind's,
+    read only there: refused while a real build of PLAT runs (its lock held, or no done.exit
+    0), checked against the real SHA256SUMS, and the real set's state compared around it."""
+    guard_world(w)
+    src, dst = os.path.join(w.real_images, plat), os.path.join(w.images, plat)
+    if plat not in PLATS:
+        raise Refused(f"platform: one of {', '.join(PLATS)}")
+    if lock_holders(os.path.join(w.real_images, f".lock-{plat}")):
+        raise Busy(f"a real build of {plat} is under way on this host: seed it later")
+    if read_text(os.path.join(src, "done.exit"), 20) != "0":
+        raise Refused(f"{src}/done.exit isn't 0: the farm's {plat} set is no parent")
+    sums = set_sums(src)
+    if not (sums["release"] and sums["test"]):
+        raise Refused(f"{src}: no SHA256SUMS or test/SHA256SUMS to check a copy by")
+    cur = [n for n in (os.listdir(dst) if os.path.isdir(dst) else []) if not n.startswith("prev-") and not n.startswith(".")]
+    if cur and not replace:
+        raise Refused(f"{dst} has a current set: --replace moves it to prev-STAMP first")
+    names = sorted(n for n in os.listdir(src) if not SEED_SKIP.match(n))
+    out(f"{'would seed' if dry else 'seed'} {dst} from {src}: {', '.join(names)}")
+    if dry:
+        return 0
+    lk = os.open(os.path.join(w.images, f".lock-{plat}"), os.O_RDWR | os.O_CREAT, 0o644)   # (the grind's own)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lk)
+        raise Busy(f"a grind build of {plat} is under way")
+    try:
+        return _seed_locked(w, plat, src, dst, cur, names, sums, out)
+    finally:
+        os.close(lk)
+
+
+def _seed_locked(w, plat, src, dst, cur, names, sums, out):
+    before = real_state(w.real_images, hash_plats=(plat,))
+    os.makedirs(dst, exist_ok=True)
+    cur = [n for n in os.listdir(dst) if not n.startswith("prev-") and not n.startswith(".")]   # (again, locked)
+    if cur:
+        prev = os.path.join(dst, "prev-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S"))
+        os.mkdir(prev)
+        for n in cur:
+            os.rename(os.path.join(dst, n), os.path.join(prev, n))
+    rc = subprocess.run(["cp", "-a", "--reflink=auto", "--"] + [os.path.join(src, n) for n in names] + [dst + "/"]).returncode
+    after = real_state(w.real_images, hash_plats=(plat,))
+    changed = diff_state(before, after)
+    if changed:
+        warn("rg: THE REAL IMAGES CHANGED around the seed: " + "; ".join(changed[:8]))
+        return 7
+    if rc != 0:
+        warn(f"rg: cp failed (rc {rc}); {dst} is incomplete")
+        return 1
+    bad = []
+    for sub in ("", "test"):
+        dd = os.path.join(dst, sub)
+        for ln in (read_text(os.path.join(dd, "SHA256SUMS")) or "").splitlines():
+            h, _, name = ln.partition("  ")
+            if name.endswith(".img") and sha256_file(os.path.join(dd, name)) != h:
+                bad.append(os.path.join(sub, name))
+    if bad:
+        warn(f"rg: the copy doesn't match SHA256SUMS: {', '.join(bad)}")
+        return 1
+    out(f"{plat}: seeded from the farm's set (test image {sums['test'][:12]}); the real set unchanged")
+    return 0
+
+
+# --- status and xcopy ------------------------------------------------------------------------
+
+def disk_free_gib(p):
+    try:
+        st = os.statvfs(p)
+        return round(st.f_bavail * st.f_frsize / GIB, 1)
+    except OSError:
+        return None
+
+
+def world_status(w):
+    s = {"label": w.label, "host": socket.gethostname(), "root": w.root, "exists": os.path.isdir(w.root)}
+    try:
+        guard_world(w)
+        s["guard"] = "ok"
+    except Refused as e:
+        s["guard"] = str(e)
+    s["links"] = {n: {"ok": ok, "detail": why} for n, (ok, why) in check_links(w).items()} if s["exists"] else {}
+    s["images"] = {}
+    for p in PLATS:
+        d = os.path.join(w.images, p)
+        s["images"][p] = {"done_exit": read_text(os.path.join(d, "done.exit"), 20), "sha256": set_sums(d),
+                          "lock_held_by": lock_holders(os.path.join(w.images, f".lock-{p}")) or []}
+    s["holt_bin"] = {p: read_text(os.path.join(w.holt_bin, p, "COMMIT"), 41) for p in PLATS}
+    s["holt_bin_sums"] = os.path.isfile(os.path.join(w.holt_bin, "SHA256SUMS"))
+    s["rescue_bin"] = {p: read_text(os.path.join(w.rescue_bin, p, "COMMIT"), 41) for p in PLATS}
+    s["t2_host_root"] = os.path.isdir(w.t2_host_root)
+    s["free_gib"] = {"work": disk_free_gib(w.work_root), "scratch": disk_free_gib(os.path.dirname(w.scratch))}
+    try:
+        s["ram_leftovers"] = sorted(n for n in os.listdir(w.ram) if n.startswith("rg1-"))
+    except OSError:
+        s["ram_leftovers"] = []
+    s["tree"] = {"path": w.tree, "img_one": os.path.isfile(os.path.join(w.stick, "img-one.sh")),
+                 "commit": tree_commit(w.tree)}
+    return s
+
+
+def do_xcopy(w, plats, dest, dry=False, out=say):
+    """This host's grind set of PLATS to DEST's grind world, by stick/img-xcopy.sh with the
+    grind's dirs on both sides (BKO_DEST_IMAGES and friends: never DEST's real ones)."""
+    guard_world(w)
+    for p in plats:
+        if p not in PLATS:
+            raise Refused(f"platform: one of {', '.join(PLATS)}, not {p!r}")
+    rel = os.path.relpath(w.root, expand("~"))
+    if rel.startswith(".."):
+        raise Refused(f"{w.root} isn't under this user's home: DEST's path can't be named the same way")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env.update(BKO_WORK=w.root, BKO_IMG_DIR=w.images, BKO_HOLT_BIN=w.holt_bin, BKO_RESCUE_BIN=w.rescue_bin,
+               BKO_DEST_IMAGES=f"{rel}/images", BKO_DEST_HOLT_BIN=f"{rel}/holt-bin",
+               BKO_DEST_RESCUE_BIN=f"{rel}/rescue-bin", BKO_DEST_STICK=w.stick, T2_HOST_ROOT=w.t2_host_root,
+               BKO_IMG_COMPRESS="0")
+    for k in ("BKO_DEST_IMAGES", "BKO_DEST_HOLT_BIN", "BKO_DEST_RESCUE_BIN", "BKO_DEST_STICK"):
+        out(f"  {k}={env[k]}")
+    if not dry:   # (DEST's own guard, there: its grind world is real dirs, none of them its real ones)
+        tr = os.path.relpath(w.tree, expand("~"))
+        tree = w.tree if tr.startswith("..") else "~/" + tr
+        rc, so, se = run_remote(dest, ["status", "--label", w.label, "--tree", tree, "--json"], tree, 120, capture=True)
+        try:
+            st = json.loads(so)
+        except ValueError:
+            raise Refused(f"{dest}: no rg status from {tree} there (rc {rc}): {se.strip()[-200:]}")
+        if not st.get("exists") or st.get("guard") != "ok":
+            raise Refused(f"{dest}: its grind world isn't ready: {st.get('guard') if st.get('exists') else 'none'} "
+                          f"(rg --host HOST world init --label {w.label} there first)")
+    rc = run_cmd([os.path.join(w.stick, "img-xcopy.sh"), dest] + list(plats), env, dry, out)
+    return 0 if rc == 0 else 1
+
+
+# --- remote ----------------------------------------------------------------------------------
+
+def host_rows():
+    with open(os.path.join(REPO, "testvm", "hosts.json"), encoding="utf-8") as f:
+        return {r["name"]: r for r in json.load(f).get("hosts", [])}
+
+
+def ssh_dest(host):
+    if "@" in host:
+        return host
+    r = host_rows().get(host)
+    if not r or not r.get("enabled", True):
+        raise Refused(f"{host}: not an enabled host in testvm/hosts.json")
+    return r.get("ssh") or f"m@{host}.local"
+
+
+def remote_tool(tree):
+    """rg's path on a host, in the shell's words (~/ kept for the remote shell)."""
+    t = tree or "~/backotter-work"
+    p = t.rstrip("/") + "/testvm/rescuegrind/rg"
+    return ("$HOME/" + shlex.quote(p[2:])) if p.startswith("~/") else shlex.quote(p)
+
+
+def run_remote(host, argv, tree, timeout, capture=False):
+    cmd = f"exec timeout {int(timeout)} python3 -B {remote_tool(tree)} " + " ".join(shlex.quote(a) for a in argv)
+    full = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30", ssh_dest(host), cmd]
+    try:
+        p = subprocess.run(full, stdin=subprocess.DEVNULL, capture_output=capture, text=True, timeout=timeout + 60)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"ssh {host}: timed out"
+    return p.returncode, (p.stdout or "") if capture else "", (p.stderr or "") if capture else ""
+
+
+def strip_host(argv):
+    """ARGV without its --host H (or --host=H)."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+            continue
+        if a == "--host":
+            skip = True
+            continue
+        if a.startswith("--host="):
+            continue
+        out.append(a)
+    return out
+
+
+# --- controller: holt code, fan-out, preflight, the isolated t2 world -----------------------
+
+def holt_code_of(commit="HEAD", repo=REPO):
+    sys.path.insert(0, os.path.join(REPO, "testvm", "test2"))
+    from t2lib import keys   # noqa: E402 (the controller's t2lib, read only)
+    src = keys.GitSource(repo, commit)
+    return src.commit, keys.holt_code(src)
+
+
+def do_fanout(a, label, out=say):
+    plats = a.platforms
+    to = [h for h in a.to.split(",") if h]
+    if not to:
+        raise Refused("--to: the hosts to copy the set to")
+    bad = 0
+    for h in to:
+        if h == a.from_:
+            raise Refused(f"--to {h} is --from")
+        rc, so, se = run_remote(h, ["status", "--label", label, "--json"] + (["--tree", a.tree] if a.tree else []),
+                                a.tree, 120, capture=True)
+        try:
+            st = json.loads(so)
+        except ValueError:
+            out(f"{h}: no status (rc {rc}): {se.strip()[-200:]}")
+            bad += 1
+            continue
+        if not st.get("exists") or st.get("guard") != "ok":
+            out(f"{h}: its grind world isn't ready ({st.get('guard') if st.get('exists') else 'none'}): "
+                f"rg --host {h} world init --label {label} first")
+            bad += 1
+            continue
+        args = ["xcopy"] + plats + ["--to", ssh_dest(h), "--label", label] + (["--tree", a.tree] if a.tree else []) + \
+            (["--dry-run"] if a.dry_run else [])
+        out(f"{a.from_} -> {h}: {' '.join(plats)}")
+        rc, _, _ = run_remote(a.from_, args, a.tree, 3 * 3600)
+        if rc != 0:
+            out(f"{h}: xcopy rc {rc}")
+            bad += 1
+    return 1 if bad else 0
+
+
+def preflight(a, label, out=say):
+    """preflight-rg1: the grind world on each host, read only (checks; fixes nothing)."""
+    res = []
+
+    def rep(status, check, detail):
+        res.append({"status": status, "check": check, "detail": detail})
+
+    for rel in ("testvm/rescuegrind/rg", "stick/img-one.sh", "stick/img-refresh-holt.sh", "stick/img-xcopy.sh",
+                "testvm/ottergrind/preflight", "testvm/janitor-rules.tsv"):
+        rep("PASS" if os.path.isfile(os.path.join(REPO, rel)) else "FAIL", "repo:" + rel, "present")
+    try:
+        with open(os.path.join(REPO, "testvm", "janitor-rules.tsv"), encoding="utf-8") as f:
+            jr = f.read()
+        need = ("{HOME}/backotter-work/rg-*/images", "/bkoscratch/rg-*", "{HOME}/backotter-work/rg-*\t")
+        miss = [g for g in need if g not in jr]
+        rep("FAIL" if miss else "PASS", "janitor:rg-rows", "missing: " + ", ".join(miss) if miss else "rg-* rows present")
+    except OSError as e:
+        rep("FAIL", "janitor:rg-rows", str(e))
+    notes = expand(a.notes or f"~/backotter-work/rg-{label}")
+    mac = os.path.join(notes, "t2")
+    led = os.path.join(mac, "ledger", "mac.jsonl")
+    rep("PASS" if os.path.isfile(led) else "WARN", "t2world:ledger",
+        led if os.path.isfile(led) else f"no {led}: rg t2 init --label {label} (img words refuse every image without it)")
+    hosts = [h for h in (a.hosts or "").split(",") if h]
+    if not hosts:
+        rep("FAIL", "hosts", "--hosts: the hosts the grind builds or tests on")
+    for h in hosts:
+        rc, so, se = run_remote(h, ["status", "--label", label, "--json"] + (["--tree", a.tree] if a.tree else []),
+                                a.tree, 120, capture=True)
+        try:
+            st = json.loads(so)
+        except ValueError:
+            rep("FAIL", f"ssh:{h}", f"no status from rg there (rc {rc}): {se.strip()[-200:]} (is --tree there?)")
+            continue
+        if not st.get("exists"):
+            rep("FAIL", f"world:{h}", f"no {st.get('root')}: rg --host {h} world init --label {label}")
+            continue
+        rep("PASS" if st.get("guard") == "ok" else "FAIL", f"guard:{h}", st.get("guard"))
+        bad = [f"{n}: {v['detail']}" for n, v in (st.get("links") or {}).items() if not v.get("ok")]
+        rep("FAIL" if bad else "PASS", f"links:{h}", "; ".join(bad) if bad else "bko-bin, vms, server, img-media")
+        held = {p: v["lock_held_by"] for p, v in (st.get("images") or {}).items() if v.get("lock_held_by")}
+        rep("WARN" if held else "PASS", f"locks:{h}",
+            f"grind builds under way: {held}" if held else "no grind build lock held")
+        hb = [p for p, c in (st.get("holt_bin") or {}).items() if not (c and COMMIT_RE.match(c))]
+        rep("FAIL" if hb or not st.get("holt_bin_sums") else "PASS", f"holt-bin:{h}",
+            f"no bko-holt COMMIT for {', '.join(hb)}" if hb else
+            ("no SHA256SUMS" if not st.get("holt_bin_sums") else
+             "commit " + ", ".join(sorted({c[:7] for c in st['holt_bin'].values()}))))
+        fr = st.get("free_gib") or {}
+        low = [f"{k} {v} GiB" for k, v in fr.items() if v is None or v < a.min_free]
+        rep("FAIL" if low else "PASS", f"room:{h}", ("under %g GiB: " % a.min_free + ", ".join(low)) if low else
+            ", ".join(f"{k} {v} GiB" for k, v in fr.items()))
+        lo = st.get("ram_leftovers") or []
+        rep("WARN" if lo else "PASS", f"ram:{h}", f"left in the RAM disk: {', '.join(lo)}" if lo else "no rg1-* RAM dirs")
+        tr = st.get("tree") or {}
+        rep("PASS" if tr.get("img_one") else "FAIL", f"tree:{h}", f"{tr.get('path')} at {tr.get('commit')}")
+    if a.json:
+        print(json.dumps(res, indent=1))
+    else:
+        for r in res:
+            print("%-4s %-24s %s" % (r["status"], r["check"], r["detail"]))
+    fails = sum(r["status"] == "FAIL" for r in res)
+    say(f"preflight-rg1: {'FAIL' if fails else 'PASS'} ({fails} FAIL, {sum(r['status'] == 'WARN' for r in res)} WARN)")
+    return 1 if fails else 0
+
+
+def t2_paths(label, notes=None):
+    notes = expand(notes or f"~/backotter-work/rg-{label}")
+    w = World(label, env={})   # (the farm's defaults: the hosts' paths, as t2 passes them on)
+    return {"T2_MAC_ROOT": os.path.join(notes, "t2"), "T2_HOST_ROOT": w.t2_host_root,
+            "T2_IMAGES": os.path.join(FARM_WORK, f"rg-{label}", "images")}
+
+
+def guard_t2(paths):
+    """The isolated t2 world's roots must not be the real ones."""
+    from_real = {"T2_MAC_ROOT": expand("~/backotter-work/test2"), "T2_HOST_ROOT": FARM_HOST_ROOT}
+    for k, real in from_real.items():
+        if _related(os.path.realpath(paths[k]), os.path.realpath(real)):
+            raise Refused(f"{k}={paths[k]} is (or is inside) the real {real}")
+    for r in real_image_dirs({}):
+        if _related(paths["T2_IMAGES"], r):
+            raise Refused(f"T2_IMAGES={paths['T2_IMAGES']} is a real images dir")
+
+
+def ledger_sources(real_mac):
+    """The real ledger's files in view()'s order: mac.jsonl, then the hosts' mirrors and
+    HOST.lost.jsonl files by name."""
+    d = os.path.join(real_mac, "ledger")
+    names = sorted(n for n in os.listdir(d) if n.endswith(".jsonl")) if os.path.isdir(d) else []
+    names.sort(key=lambda n: (n != "mac.jsonl", n.endswith(".lost.jsonl"), n))
+    return [os.path.join(d, n) for n in names]
+
+
+def seed_ledger(real_mac, led, out=say):
+    """Append to LED (the isolated world's mac.jsonl) every row of the real ledger's view it
+    lacks, by id, line for line as the real files hold them (their c intact), under t2's
+    ledger lock.  Streams: the real ledger is about a GB.  Returns (added, seen)."""
+    sys.path.insert(0, os.path.join(REPO, "testvm", "test2"))
+    from t2lib import ledger   # noqa: E402 (its lock and its file opener, nothing else)
+    os.makedirs(os.path.dirname(led), exist_ok=True)
+    fd = ledger.open_for_append(led)
+    added = seen = 0
+    try:
+        ledger._lock(fd, 120)
+        have = set()
+        if os.fstat(fd).st_size:
+            with open(led, "rb") as f:   # (every id and origin there, whole lines only)
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict):
+                        have.add(r.get("id"))
+                        have.add(("o", r.get("origin")))
+            if os.pread(fd, 1, os.fstat(fd).st_size - 1) != b"\n":
+                os.write(fd, b"\n")
+        buf = []
+        for src in ledger_sources(real_mac):
+            with open(src, "rb") as f:
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        continue   # (a torn last line: not a row yet)
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(r, dict) or not r.get("id"):
+                        continue
+                    seen += 1
+                    if r["id"] in have or ("o", r.get("origin")) in have:
+                        continue
+                    have.add(r["id"])
+                    have.add(("o", r.get("origin")))
+                    buf.append(line)
+                    added += 1
+                    if len(buf) >= 4096:
+                        os.write(fd, b"".join(buf))
+                        buf = []
+        if buf:
+            os.write(fd, b"".join(buf))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return added, seen
+
+
+def t2_init(label, notes=None, real_mac=None, reseed=False, out=say):
+    """The isolated t2 world's MAC_ROOT, seeded read-only from the real one: its ledger view
+    (mac.jsonl and the hosts' mirrors, the binaries' PASSes that ImgTest2's refusal reads) into
+    the isolated mac.jsonl, and holt-ref/ (holtbuild.kinds).  Nothing goes back: the isolated
+    world's rows never reach the real ledger."""
+    p = t2_paths(label, notes)
+    guard_t2(p)
+    real_mac = expand(real_mac or "~/backotter-work/test2")
+    if os.path.realpath(real_mac) == os.path.realpath(p["T2_MAC_ROOT"]):
+        raise Refused(f"--real-mac-root {real_mac} is the isolated world's own")
+    mac = p["T2_MAC_ROOT"]
+    led = os.path.join(mac, "ledger", "mac.jsonl")
+    if os.path.exists(led) and not reseed:
+        raise Refused(f"{led} is there: --reseed appends the real rows it lacks (never replaces)")
+    added, seen = seed_ledger(real_mac, led, out)
+    out(f"{led}: {added} real row(s) appended ({seen} read from {real_mac}/ledger)")
+    src = os.path.join(real_mac, "holt-ref")
+    if os.path.isdir(src):
+        os.makedirs(os.path.join(mac, "holt-ref"), exist_ok=True)
+        for n in sorted(os.listdir(src)):
+            if n.endswith(".json"):
+                shutil.copyfile(os.path.join(src, n), os.path.join(mac, "holt-ref", n))
+        out(f"{mac}/holt-ref: copied from {src}")
+    with open(os.path.join(mac, "SEEDED.json"), "w", encoding="utf-8") as f:
+        json.dump({"t": utc_now(), "from": real_mac, "rows": seen, "added": added}, f, sort_keys=True)
+        f.write("\n")
+    return 0
+
+
+# --- main ------------------------------------------------------------------------------------
+
+def parser():
+    ap = argparse.ArgumentParser(prog="rg", description="RescueGrind1's grind world (rescuegrind1.md §5).")
+    ap.add_argument("--host", help="run the subcommand on this farm host (testvm/hosts.json), from --tree there")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, tree=True):
+        p.add_argument("--label", default=os.environ.get("FARM_CLAIM_OWNER"), help="the farm-claim label (FARM_CLAIM_OWNER)")
+        if tree:
+            p.add_argument("--tree", help="the tree to build with: ~/backotter-work (synced) or a -wt copy")
+        return p
+
+    wp = sub.add_parser("world")
+    wsub = wp.add_subparsers(dest="wcmd", required=True)
+    wi = common(wsub.add_parser("init"))
+    wi.add_argument("--commit")
+    wi.add_argument("--holt-code")
+    wi.add_argument("--holt-src", default="auto")
+    wi.add_argument("--rescue-build")
+    wi.add_argument("--dry-run", action="store_true")
+    b = common(sub.add_parser("build"))
+    b.add_argument("platform")
+    b.add_argument("--refresh", action="store_true")
+    b.add_argument("--parent")
+    b.add_argument("--mem", type=float, default=10.0)
+    b.add_argument("--builder-wait", type=int, default=3600)
+    b.add_argument("--run")
+    b.add_argument("--dry-run", action="store_true")
+    s = common(sub.add_parser("seed"))
+    s.add_argument("platform")
+    s.add_argument("--replace", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    st = common(sub.add_parser("status"))
+    st.add_argument("--json", action="store_true")
+    rs = common(sub.add_parser("real-state"))   # (--tree: where rg is, for --host)
+    rs.add_argument("--hash")
+    rs.add_argument("--json", action="store_true")
+    x = common(sub.add_parser("xcopy"))
+    x.add_argument("platforms", nargs="+")
+    x.add_argument("--to", required=True)
+    x.add_argument("--dry-run", action="store_true")
+    f = common(sub.add_parser("fanout"))
+    f.add_argument("platforms", nargs="+")
+    f.add_argument("--from", dest="from_", required=True)
+    f.add_argument("--to", required=True)
+    f.add_argument("--dry-run", action="store_true")
+    pf = common(sub.add_parser("preflight"))
+    pf.add_argument("--hosts")
+    pf.add_argument("--notes")
+    pf.add_argument("--min-free", type=float, default=40.0)
+    pf.add_argument("--json", action="store_true")
+    hc = sub.add_parser("holt-code")
+    hc.add_argument("commit", nargs="?", default="HEAD")
+    tp = sub.add_parser("t2")
+    tsub = tp.add_subparsers(dest="tcmd", required=True)
+    ti = common(tsub.add_parser("init"), tree=False)
+    ti.add_argument("--notes")
+    ti.add_argument("--real-mac-root")
+    ti.add_argument("--reseed", action="store_true")
+    te = common(tsub.add_parser("env"), tree=False)
+    te.add_argument("--notes")
+    return ap
+
+
+REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    a = parser().parse_args(argv)
+    try:
+        label = getattr(a, "label", None)
+        if a.host:
+            if a.cmd not in REMOTE_OK:
+                raise Refused(f"--host goes with {', '.join(REMOTE_OK)}, not {a.cmd}")
+            if not label:
+                raise Refused("--label (or FARM_CLAIM_OWNER): the farm-claim label names the grind world")
+            rest = strip_host(argv) + ["--label", label]
+            if a.cmd == "world" and a.commit and not a.holt_code:
+                commit, code = holt_code_of(a.commit)
+                rest += ["--commit", commit, "--holt-code", code]
+            rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None), 4 * 3600 if a.cmd == "build" else 3600)
+            return rc
+        if a.cmd == "holt-code":
+            commit, code = holt_code_of(a.commit)
+            say(f"{commit} {code}")
+            return 0
+        if a.cmd == "real-state":
+            hp = hash_arg(a.hash, ())
+            s = real_state(os.path.join(real_work(), "images"), hash_plats=hp)
+            if a.json:
+                print(json.dumps(s, indent=1, sort_keys=True))
+            else:
+                say(f"{s['dir']}: {len(s['entries'])} entries" + (" (missing)" if s.get("missing") else ""))
+                for k, e in sorted(s["entries"].items()):
+                    say(f"  {k} {e.get('type')} {e.get('size')} {e.get('mtime_ns')}" +
+                        (f" {e['sha256'][:12]}" if e.get("sha256") else ""))
+            return 0
+        if not label:
+            raise Refused("--label (or FARM_CLAIM_OWNER): the farm-claim label names the grind world")
+        if a.cmd == "t2":
+            if a.tcmd == "init":
+                return t2_init(label, a.notes, a.real_mac_root, a.reseed)
+            p = t2_paths(label, a.notes)
+            guard_t2(p)
+            for k, v in p.items():
+                print(f"export {k}={shlex.quote(v)}")
+            return 0
+        if a.cmd == "fanout":
+            return do_fanout(a, label)
+        if a.cmd == "preflight":
+            return preflight(a, label)
+        w = World(label, tree=getattr(a, "tree", None))
+        if a.cmd == "world":
+            return world_init(w, a.commit, a.holt_code, a.holt_src, a.rescue_build, a.dry_run)
+        if a.cmd == "status":
+            s = world_status(w)
+            if a.json:
+                print(json.dumps(s, indent=1, sort_keys=True))
+            else:
+                say(f"{s['root']}: {'there' if s['exists'] else 'none'}; guard: {s['guard']}")
+                for p, v in s["images"].items():
+                    say(f"  {p}: done.exit {v['done_exit']}, test {str(v['sha256']['test'])[:12]}"
+                        + (f", BUILDING (pid {v['lock_held_by']})" if v["lock_held_by"] else ""))
+            return 0
+        if a.cmd == "build":
+            run = a.run or f"{label}-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+            plan = build_plan(w, a.platform, run, a.mem, a.refresh, a.parent)
+            return do_build(w, plan, a.builder_wait, a.dry_run)
+        if a.cmd == "seed":
+            return do_seed(w, a.platform, a.replace, a.dry_run)
+        if a.cmd == "xcopy":
+            return do_xcopy(w, a.platforms, a.to, a.dry_run)
+    except Refused as e:
+        warn(f"rg: refused: {e}")
+        return 2
+    except Busy as e:
+        warn(f"rg: busy: {e}")
+        return 3
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

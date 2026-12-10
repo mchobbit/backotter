@@ -129,9 +129,11 @@ KLOG_PATTERN = "Oop[s]:|BU[G]: |blocked for mor[e] than|soft locku[p] - CPU|Call
 # its marker to (the screen has no text a host can read).
 SERIAL_DEV = {"linux": "/dev/ttyS0", "freebsd": "/dev/ttyu0", "netbsd": "/dev/tty00", "openbsd": "/dev/tty00",
               "dragonfly": "/dev/ttyd0", "illumos": "/dev/term/a",
-              # (Haiku's serial port is the serial console's alone, "Device/File/Resource busy" to
-              # anyone else; /dev/dprintf writes to the kernel's debug output, the same port)
-              "haiku": "/dev/dprintf"}
+              # (Haiku's first serial port is the serial console's alone, "Device/File/Resource
+              # busy" to anyone else, and the release kernel's /dev/dprintf reaches no port: the
+              # release boot gives Haiku a second port, COM2, for the mark)
+              "haiku": "/dev/ports/pc_serial1"}
+SECOND_SERIAL = {"haiku"}
 # Images with key access (stick/add-ssh-key.sh): Linux and FreeBSD.
 KEY_ACCESS = ("linux", "freebsd")
 # The US keyboard's QEMU qcodes for what the release boot types.
@@ -774,6 +776,14 @@ def screen_facts(w, h, rgb):
             "sha256": hashlib.sha256(rgb).hexdigest(), "px": px}
 
 
+def read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
 def screen_moved(a, b):
     """The share of the sampled pixels that differ between two screen_facts (1.0 when the
     screen's size changed)."""
@@ -867,6 +877,10 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
     _set(cmd, "-serial", f"file:{log}")
     sock = os.path.join(tmp, "qmp.sock")
     cmd += ["-qmp", f"unix:{sock},server=on,wait=off"]
+    marklog = log
+    if plat in SECOND_SERIAL:
+        marklog = os.path.join(d, "serial2.log")
+        cmd += ["-serial", f"file:{marklog}"]
     if ssh:
         cmd += ["-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
     if zoo:
@@ -938,8 +952,7 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
         type_keys(bt.qmp, sock, f"echo {mark} >{SERIAL_DEV[plat]}\n")
         t1 = time.monotonic()
         while time.monotonic() - t1 < 20 and not got:
-            with open(log, "rb") as f:
-                got = mark.encode() in f.read()
+            got = mark.encode() in read_bytes(marklog)
             time.sleep(1)
         if got:
             break

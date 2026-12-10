@@ -710,25 +710,30 @@ class Lifecycle(unittest.TestCase):
         logging, and a cleanup like on_exit's runs to its end, all of it in
         the log."""
         line = re.search(r"^    (exec > >\(.*\) 2>&1)$", TEXT, re.M).group(1)
+        # The long command is a fresh bash that says "started" itself and
+        # then execs sleep: SIGHUP stays at its default there, so the group's
+        # SIGHUP always kills it. A plain "echo started; sleep 60" let the
+        # SIGHUP land between fork and exec of sleep, where the script's own
+        # handler (inherited by the fork) swallowed it: sleep lived its 60 s.
         with tempfile.TemporaryDirectory() as d:
             script = (f"STATE={d}\n{line}\n"
                       "on_exit() { trap '' HUP PIPE INT TERM; sleep 1; for i in $(seq 300); do echo cleanup-$i; done; "
                       "echo done >\"$STATE/finished\"; }\n"
-                      "trap on_exit EXIT\necho started\nsleep 60\n")
+                      f"trap on_exit EXIT\n{BASH} -c 'echo started; exec sleep 60'\n")
             p = subprocess.Popen([BASH, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  start_new_session=True)
             try:
                 self.assertEqual(p.stdout.readline().strip(), b"started")
                 p.stdout.close()
                 os.killpg(p.pid, signal.SIGHUP)
-                p.wait(timeout=30)
+                p.wait(timeout=120)  # a bound for a loaded controller, not a pace
             finally:
                 if p.poll() is None:
-                    p.kill()
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
             log = Path(d, "install.log")
-            for _ in range(100):
-                if "cleanup-300\n" in log.read_text():
-                    break
+            deadline = time.monotonic() + 60  # tee drains the pipe after bash is gone
+            while "cleanup-300\n" not in log.read_text() and time.monotonic() < deadline:
                 time.sleep(0.1)
             self.assertTrue(Path(d, "finished").exists())
             self.assertIn("cleanup-300\n", log.read_text())

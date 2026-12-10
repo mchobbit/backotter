@@ -406,3 +406,49 @@ fn an_old_sticks_folder_is_read_without_a_write() {
         x => panic!("{x:?}"),
     }
 }
+
+/// A folder bko-stick-backup moved to the one layout (backup-store.md):
+/// the old stick's snapshots in it (of /mnt/bko-src) are read as the old
+/// folder's were, its layout saved with them and load naming them
+/// `ID:/mnt/bko-src`; its own (of /) by their ID.  A snapshot of no one
+/// path can't be chosen.
+#[test]
+fn a_moved_folders_old_snapshots_are_read_as_an_old_sticks() {
+    const S4: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const S5: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+    let old = OldFolder::new("moved");
+    let repo = format!("{}/repo", old.machine().display());
+    let doc = scan_doc(Some(&old)).replace(r#""layout":"old-stick""#, r#""layout":"store""#);
+    let one = |id: &str, t: &str, paths: &str| format!(r#"{{"time":"{t}","tree":"ee","paths":{paths},"hostname":"thinkpad","tags":[],"id":"{id}"}}"#);
+    let snaps = format!(
+        "[{},{},{},{}]",
+        one(S1, "2026-11-20T01:00:00Z", r#"["/mnt/bko-src"]"#),
+        one(S2, "2026-11-21T01:00:00Z", r#"["/mnt/bko-src"]"#),
+        one(S4, "2026-12-08T01:00:00Z", r#"["/"]"#),
+        one(S5, "2026-12-09T01:00:00Z", r#"["/","/home"]"#)
+    );
+    let mut t = scanning(doc, vec![(repo.clone(), Some(snaps.into_bytes()))]);
+    // The newest (two paths) is blocked: OK on it says why and stays.
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(1), Sec(PASSWORD.to_vec()), P, P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, "Which backup?", "Which backup?"]);
+    assert!(ui.notice("Which backup?", 0).contains("holds no one folder"), "{}", ui.notice("Which backup?", 0));
+    assert!(t.app.snap.is_none());
+    assert!(!t.app.store_found().unwrap().old, "a folder of the one layout");
+    let mut none = Shots::new([]);
+    for (id, want) in [(S2, "B"), (S1, "A")] {
+        t.app.snap = Some(id.to_string());
+        t.app.forget_layout();
+        let p = t.app.layout_file(&mut none).expect("a layout");
+        let v = crate::json::parse(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v.get_str("saved"), Some(want), "{id}");
+        let l = t.app.full_load(holt_args::Stage::Plan, false).unwrap();
+        assert_eq!(l.snapshot.as_deref(), Some(format!("{id}:/mnt/bko-src").as_str()));
+    }
+    assert!(!ran(&t).iter().any(|l| l.contains("snapshot-layout")), "an old snapshot's system.json is never asked: {:?}", ran(&t));
+    // The folder's own backup, of /: by its ID alone.
+    t.app.snap = Some(S4.to_string());
+    assert_eq!(t.app.snap_arg().as_deref(), Some(S4));
+    assert!(!t.app.snap_from_old_folder());
+}

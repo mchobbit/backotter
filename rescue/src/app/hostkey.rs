@@ -14,6 +14,16 @@
 //! of each addition is a file in the session's directory, so a later
 //! bko-rescue that wipes a session a detached restore kept also takes
 //! its keys out (`undo_all`).
+//!
+//! ssh's UpdateHostKeys (on by default with the default known_hosts) lets
+//! rustic-bko's ssh learn the server's other host keys once it logs in:
+//! it rewrites the file with them (a new file renamed over it) and keeps
+//! the one before as `known_hosts.old`.  So the record also names the
+//! server's other keys and the lines that held any of them before: at the
+//! end every line with one of the server's keys that wasn't there before
+//! is taken out too, and a `known_hosts.old` that wasn't there before and
+//! holds the accepted key is removed (one that was is cleaned the same
+//! way as the file).
 
 use std::ffi::OsString;
 use std::fs::{self, FileTimes, OpenOptions};
@@ -169,6 +179,14 @@ struct Added {
     /// The file's modification time before (an old file's), in
     /// nanoseconds since 1970.
     mtime: Option<u128>,
+    /// The server's other keys (`TYPE BASE64`), which ssh's
+    /// UpdateHostKeys may add once rustic-bko's ssh logs in.
+    also: Vec<String>,
+    /// The file's lines that held one of the server's keys before (the
+    /// server under another name): they stay.
+    had: Vec<String>,
+    /// `PATH.old` (ssh's copy when it rewrites the file) was there before.
+    old: bool,
 }
 
 impl Added {
@@ -185,7 +203,21 @@ impl Added {
     fn text(&self) -> String {
         let yes = |b: bool| if b { "1" } else { "0" };
         let mtime = self.mtime.map_or_else(String::new, |t| t.to_string());
-        format!("file={}\ndir={}\nlead={}\nmtime={mtime}\npath={}\nline={}\n", yes(self.new_file), yes(self.new_dir), yes(self.lead), self.path.display(), self.line)
+        let mut t = format!("file={}\ndir={}\nlead={}\nold={}\nmtime={mtime}\npath={}\nline={}\n", yes(self.new_file), yes(self.new_dir), yes(self.lead), yes(self.old), self.path.display(), self.line);
+        for k in &self.also {
+            t.push_str(&format!("also={k}\n"));
+        }
+        for l in &self.had {
+            t.push_str(&format!("had={l}\n"));
+        }
+        t
+    }
+
+    /// The server's keys: the one accepted and the others.
+    fn blobs(&self) -> Vec<String> {
+        let mut v: Vec<String> = blob(&self.line).into_iter().collect();
+        v.extend(self.also.iter().cloned());
+        v
     }
 
     fn parse(t: &str) -> Option<Added> {
@@ -202,6 +234,10 @@ impl Added {
             lead: get("lead")? == "1",
             line,
             mtime: get("mtime").and_then(|m| m.parse().ok()),
+            also: t.lines().filter_map(|l| l.strip_prefix("also=")).map(str::to_string).collect(),
+            had: t.lines().filter_map(|l| l.strip_prefix("had=")).map(str::to_string).collect(),
+            // A record from before it was kept: ssh's copy is left alone.
+            old: get("old") != Some("0"),
         })
     }
 }
@@ -210,11 +246,27 @@ fn nanos(t: SystemTime) -> Option<u128> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos())
 }
 
+/// A known_hosts line's key, `TYPE BASE64` (after a `@marker`, if any).
+fn blob(line: &str) -> Option<String> {
+    let mut f = line.split_whitespace().skip_while(|w| w.starts_with('@'));
+    let (_, kind, key) = (f.next()?, f.next()?, f.next()?);
+    Some(format!("{kind} {key}"))
+}
+
+/// ssh's copy of the known_hosts file PATH when it rewrites it.
+fn backup(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".old");
+    PathBuf::from(p)
+}
+
 /// LINE appended to the known_hosts file PATH, recorded first in a new
-/// 0600 file `known-hosts-N` in DIR (the session's).  A `~/.ssh` that
-/// isn't there is made 0700; a file that isn't there is made 0600.  A
-/// link or anything but a plain file at PATH is refused, untouched.
-pub fn add(dir: &Path, n: usize, path: &Path, line: &str) -> io::Result<()> {
+/// 0600 file `known-hosts-N` in DIR (the session's), with the server's
+/// other keys OFFERED (ssh-keyscan's).  A `~/.ssh` that isn't there is
+/// made 0700; a file that isn't there is made 0600.  A link or anything
+/// but a plain file at PATH is refused, untouched.  Err after the record
+/// was made: the record stays (the session's next is N + 1).
+pub fn add(dir: &Path, n: usize, path: &Path, line: &str, offered: &[Key]) -> io::Result<()> {
     if line.contains('\n') || line.is_empty() || path.to_str().is_none_or(|p| p.contains('\n')) {
         return Err(io::Error::other("not a line for known_hosts"));
     }
@@ -225,16 +277,20 @@ pub fn add(dir: &Path, n: usize, path: &Path, line: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => true,
         Err(e) => return Err(e),
     };
-    let (new_file, lead, mtime) = match fs::symlink_metadata(path) {
+    let ours = blob(line).ok_or_else(|| io::Error::other("not a line for known_hosts"))?;
+    let also: Vec<String> = offered.iter().map(|k| format!("{} {}", k.kind, k.key)).filter(|b| *b != ours).collect();
+    let (new_file, lead, mtime, had) = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
             let b = fs::read(path)?;
-            (false, b.last().is_some_and(|c| *c != b'\n'), m.modified().ok().and_then(nanos))
+            let had = String::from_utf8_lossy(&b).lines().filter(|l| blob(l).is_some_and(|x| x == ours || also.contains(&x))).map(str::to_string).collect();
+            (false, b.last().is_some_and(|c| *c != b'\n'), m.modified().ok().and_then(nanos), had)
         }
         Ok(_) => return Err(io::Error::other(format!("{} isn't a plain file", path.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (true, false, None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (true, false, None, Vec::new()),
         Err(e) => return Err(e),
     };
-    let a = Added { path: path.to_path_buf(), new_file, new_dir, lead, line: line.to_string(), mtime };
+    let old = fs::symlink_metadata(backup(path)).is_ok();
+    let a = Added { path: path.to_path_buf(), new_file, new_dir, lead, line: line.to_string(), mtime, also, had, old };
     let rec = dir.join(format!("{RECORD}{n}"));
     let mut r = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&rec)?;
     r.write_all(a.text().as_bytes())?;
@@ -280,8 +336,49 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=hay.len() - needle.len()).rev().find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
+/// B without each line holding one of BLOBS that HAD doesn't list (each
+/// of HAD's keeps one line).
+fn strip(b: &[u8], blobs: &[String], had: &[String]) -> Vec<u8> {
+    let mut had: Vec<&str> = had.iter().map(String::as_str).collect();
+    let mut out = Vec::with_capacity(b.len());
+    for l in b.split_inclusive(|c| *c == b'\n') {
+        let text = String::from_utf8_lossy(l);
+        let text = text.trim_end_matches('\n');
+        if blob(text).is_some_and(|x| blobs.contains(&x)) {
+            match had.iter().position(|h| *h == text) {
+                Some(i) => {
+                    had.remove(i);
+                }
+                None => continue,
+            }
+        }
+        out.extend_from_slice(l);
+    }
+    out
+}
+
 fn undo(a: &Added) {
     undo_file(a);
+    // ssh's copy from a rewrite this session caused: gone if it wasn't
+    // there before and holds the key; else cleaned as the file was.
+    let bak = backup(&a.path);
+    if fs::symlink_metadata(&bak).is_ok_and(|m| m.file_type().is_file()) {
+        if let Ok(b) = fs::read(&bak) {
+            let ours: Vec<String> = blob(&a.line).into_iter().collect();
+            if !a.old {
+                if strip(&b, &ours, &[]) != b {
+                    let _ = fs::remove_file(&bak);
+                }
+            } else {
+                let rest = strip(&b, &a.blobs(), &a.had);
+                if rest != b {
+                    if let Ok(mut f) = OpenOptions::new().write(true).open(&bak) {
+                        let _ = f.write_all(&rest).and_then(|()| f.set_len(rest.len() as u64));
+                    }
+                }
+            }
+        }
+    }
     if a.new_dir {
         // Only when empty: anything else put there stays.
         if let Some(d) = a.path.parent() {
@@ -301,19 +398,22 @@ fn undo_file(a: &Added) {
         let _ = fs::remove_file(&a.path);
         return;
     }
-    let at = match find(&b, &want) {
-        Some(i) => i,
-        None => {
-            // The newline before it may be gone with an edit: the line alone.
-            want = format!("{}\n", a.line).into_bytes();
-            match find(&b, &want) {
-                Some(i) => i,
-                None => return,
-            }
-        }
-    };
-    let mut rest = b[..at].to_vec();
-    rest.extend_from_slice(&b[at + want.len()..]);
+    let at = find(&b, &want).or_else(|| {
+        // The newline before it may be gone with an edit: the line alone.
+        want = format!("{}\n", a.line).into_bytes();
+        find(&b, &want)
+    });
+    let mut rest = b.clone();
+    if let Some(at) = at {
+        rest = b[..at].to_vec();
+        rest.extend_from_slice(&b[at + want.len()..]);
+    }
+    // The server's keys ssh added since (UpdateHostKeys), and the line
+    // itself if ssh rewrote it.
+    let rest = strip(&rest, &a.blobs(), &a.had);
+    if rest == b {
+        return;
+    }
     if a.new_file && rest.is_empty() {
         let _ = fs::remove_file(&a.path);
         return;
@@ -386,8 +486,8 @@ mod tests {
         fs::File::options().write(true).open(&kh).unwrap().set_times(FileTimes::new().set_modified(old)).unwrap();
         let sess = d.join("s");
         fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3").unwrap();
-        add(&sess, 1, &kh, "[nas.local]:2222 ssh-ed25519 AAAA4").unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
+        add(&sess, 1, &kh, "[nas.local]:2222 ssh-ed25519 AAAA4", &[]).unwrap();
         assert_eq!(fs::read_to_string(&kh).unwrap(), "old.example ssh-ed25519 AAAA1\nother ssh-rsa AAAA2\nnas.local ssh-ed25519 AAAA3\n[nas.local]:2222 ssh-ed25519 AAAA4\n");
         let rec = sess.join("known-hosts-0");
         assert_eq!(fs::metadata(&rec).unwrap().permissions().mode() & 0o777, 0o600);
@@ -403,6 +503,70 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// ssh's UpdateHostKeys as rustic-bko's ssh logs in: the file before
+    /// kept as `known_hosts.old` (a link), the server's other keys added
+    /// (hashed) in a new file renamed over it.
+    fn ssh_learns(kh: &Path, extra: &str) {
+        let bak = backup(kh);
+        let _ = fs::remove_file(&bak);
+        fs::hard_link(kh, &bak).unwrap();
+        let mut b = fs::read(kh).unwrap();
+        b.extend_from_slice(extra.as_bytes());
+        let tmp = kh.with_extension("tmp");
+        fs::write(&tmp, &b).unwrap();
+        fs::rename(&tmp, kh).unwrap();
+    }
+
+    fn offered() -> Vec<Key> {
+        keys(b"nas.local ssh-ed25519 AAAA3\nnas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n")
+    }
+
+    #[test]
+    fn keys_ssh_learned_since_go_too() {
+        let d = scratch("learned");
+        let ssh = d.join("home/.ssh");
+        fs::create_dir_all(&ssh).unwrap();
+        let kh = ssh.join("known_hosts");
+        // The server's RSA key known before under its address: it stays.
+        let before = "old.example ssh-ed25519 AAAA1\n192.0.2.5 ssh-rsa RRRR1\n";
+        fs::write(&kh, before).unwrap();
+        let sess = d.join("s");
+        fs::create_dir(&sess).unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
+        ssh_learns(&kh, "|1|c2FsdA==|aGFzaA== ssh-rsa RRRR1\n|1|c2FsdA==|aGFzaA== ecdsa-sha2-nistp256 EEEE1\n");
+        // Something of the user's since, another server's: it stays.
+        fs::OpenOptions::new().append(true).open(&kh).unwrap().write_all(b"theirs ssh-rsa AAAA9\n").unwrap();
+        undo_all(&sess);
+        assert_eq!(fs::read_to_string(&kh).unwrap(), format!("{before}theirs ssh-rsa AAAA9\n"));
+        assert!(!backup(&kh).exists(), "ssh's copy, made this session, holding the key: gone");
+        // A copy there before is cleaned, not removed.
+        fs::write(backup(&kh), "older ssh-rsa AAAA8\n").unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
+        ssh_learns(&kh, "nas.local ssh-rsa RRRR1\n");
+        undo_all(&sess);
+        assert_eq!(fs::read_to_string(&kh).unwrap(), format!("{before}theirs ssh-rsa AAAA9\n"));
+        assert_eq!(fs::read_to_string(backup(&kh)).unwrap(), format!("{before}theirs ssh-rsa AAAA9\n"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_file_ssh_rewrote_goes_with_its_folder() {
+        let d = scratch("rewrote");
+        let home = d.join("home");
+        fs::create_dir(&home).unwrap();
+        let kh = home.join(".ssh/known_hosts");
+        let sess = d.join("s");
+        fs::create_dir(&sess).unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
+        ssh_learns(&kh, "nas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n");
+        undo_all(&sess);
+        assert!(!kh.exists() && !backup(&kh).exists() && !home.join(".ssh").exists());
+        // A record from before these were kept (no old=): ssh's copy stays.
+        let a = Added::parse("file=0\ndir=0\nlead=0\nmtime=\npath=/x/known_hosts\nline=h ssh-ed25519 AAAA3\n").unwrap();
+        assert!(a.old && a.also.is_empty() && a.had.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_new_file_and_folder_go_again() {
         let d = scratch("new");
@@ -411,22 +575,22 @@ mod tests {
         let kh = home.join(".ssh/known_hosts");
         let sess = d.join("s");
         fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3").unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
         assert_eq!(fs::metadata(home.join(".ssh")).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&kh).unwrap().permissions().mode() & 0o777, 0o600);
         undo_all(&sess);
         assert!(!kh.exists() && !home.join(".ssh").exists());
         // Another line added since stays, and the file with it.
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3").unwrap();
+        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
         fs::OpenOptions::new().append(true).open(&kh).unwrap().write_all(b"theirs ssh-rsa AAAA9\n").unwrap();
         undo_all(&sess);
         assert_eq!(fs::read_to_string(&kh).unwrap(), "theirs ssh-rsa AAAA9\n");
         // A link there is refused, untouched.
         fs::remove_file(&kh).unwrap();
         std::os::unix::fs::symlink(d.join("elsewhere"), &kh).unwrap();
-        assert!(add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3").is_err());
+        assert!(add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).is_err());
         assert!(!d.join("elsewhere").exists());
-        assert!(add(&sess, 1, &home.join("x"), "two\nlines").is_err());
+        assert!(add(&sess, 1, &home.join("x"), "two\nlines", &[]).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 }

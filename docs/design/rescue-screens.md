@@ -623,7 +623,14 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   link there is refused.  At the session's end only the bytes bko-rescue
   added are taken out: the file's other lines, its mode and its
   modification time as they were, and a file or `~/.ssh` it made is
-  removed.  A record of each addition is in the session's directory, so
+  removed.  ssh's UpdateHostKeys (on by default) lets rustic-bko's ssh
+  add the server's other keys once it logs in, rewriting the file and
+  keeping the one before as `known_hosts.old`: so the record also names
+  the server's other keys (ssh-keyscan's) and the lines that held any of
+  them before, and the end takes out every line with one of them that
+  wasn't there before, and removes a `known_hosts.old` that wasn't there
+  before and holds the accepted key (one that was is cleaned the same
+  way; review fix, 2026-12-10).  A record of each addition is in the session's directory, so
   a detached restore keeps the key while it runs and a later bko-rescue
   that wipes that session takes it out.  A key the files know for the
   server that isn't one it offers is the problem screen "the server's key
@@ -1519,7 +1526,11 @@ confirmation before anything is written.
   `target_bystander`, `erase_bystander`) blocks < Restore >; its help,
   "a disk left alone is in the way", names the disk, quotes bko-holt's
   why, and offers Go back and change it (Disks), Try again (Review plans
-  again, once the disk is disconnected) and Back.
+  again, once the disk is disconnected) and Back.  Where that disk holds
+  the backup or is this stick (bko-holt refuses it as `backup_drive`,
+  `boot_disk` or `running_root`), the help says to stop or close what is
+  open on it from Shell instead of disconnecting it (review fix,
+  2026-12-10).
 - On a resume the first line says "Nothing is erased: the restore goes on
   from ..." and the list's ERASED becomes "goes on"; the serials are still
   asked for.

@@ -867,13 +867,21 @@ impl App {
             .zip(x.target.as_deref())
             .and_then(|(p, t)| p.candidate(t).map(|c| format!("the {}", disk_name(c.model.as_deref(), &c.node))).or_else(|| Some(format!("/dev/{}", Clean::line(t, NODE_MAX).as_str()))))
             .unwrap_or_else(|| s::A_DISK_LEFT_ALONE.to_string());
+        // The disk with the backup, or this stick: needed, never to be
+        // disconnected; what holds it open is closed from Shell instead.
+        let needed = self
+            .plan
+            .as_ref()
+            .zip(x.target.as_deref())
+            .and_then(|(p, t)| p.candidate(t)?.refused.as_ref())
+            .is_some_and(|(code, _)| matches!(code.as_str(), "backup_drive" | "boot_disk" | "running_root"));
         let p = super::Problem {
             code: "plan_problem",
             screen: s::SCR_REVIEW,
             title: s::BYSTANDER_TITLE.to_string(),
             what: s::bystander_what(&disk, Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: s::BYSTANDER_WHY.to_string(),
-            todo: s::BYSTANDER_TODO.to_string(),
+            todo: if needed { s::BYSTANDER_NEEDED_TODO } else { s::BYSTANDER_TODO }.to_string(),
             fixes: vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
             again: true,
             back: None,

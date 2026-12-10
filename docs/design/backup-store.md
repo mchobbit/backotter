@@ -46,7 +46,13 @@ As built, beside the spec:
   the installed system's own); the snapshots open question 46 would tag
   are shown unchecked, in memory.  Nothing in the folder is moved, tagged
   or written.  A layout that kept LUKS2 headers is refused there, as
-  bko-stick-restore refuses it.  Tests: bko-rescue's app/tests/found.rs
+  bko-stick-restore refuses it.  The same holds for an old stick's
+  snapshots in a folder bko-stick-backup moved to the one layout (review
+  fix, 2026-12-10): `bko-store scan` gives any folder's `layouts/` and
+  `layout.json`, and bko-rescue reads every snapshot not of `/` as
+  bko-stick-restore does (`ID:PATH`, the folder's saved layout, no
+  headers), whatever the folder's layout.  A snapshot with no one path
+  (none, or several) can't be chosen on Which backup?.  Tests: bko-rescue's app/tests/found.rs
   (a Gigastone-shaped folder, its files compared before and after),
   app/scan.rs, and test_stick_backup_store.py.
 

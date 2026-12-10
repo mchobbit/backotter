@@ -202,8 +202,9 @@ impl App {
         }
         self.forget_headers();
         self.forget_layout();
-        // An old stick's folder: the layout saved with the snapshot.
-        if self.store_found().is_some_and(|f| f.old) {
+        // An old stick's snapshot (in its old folder or one moved to the
+        // one layout): the layout saved with it.
+        if self.snap_from_old_folder() {
             return self.old_layout().map_err(LayoutErr::None);
         }
         // The snapshot's own first, then the stick's copy.
@@ -484,8 +485,8 @@ impl App {
             return Ok(None);
         }
         // An old stick's snapshot is of /mnt/bko-src: no headers in it
-        // (bko-stick-restore refuses the same).
-        if self.store_found().is_some_and(|f| f.old) {
+        // (bko-stick-restore refuses the same), whatever folder it is in.
+        if self.snap_from_old_folder() || self.snap_elsewhere().is_some() {
             return Err(self.headers_failed(ui, s::LAYOUT_OLD_HEADERS));
         }
         if let Some((d, from)) = &self.headers {

@@ -79,9 +79,10 @@ pub struct Found {
     pub finished: bool,
     /// An old folder's README.txt's "Checked snapshot:" ID.
     pub checked_snapshot: Option<String>,
-    /// An old folder's saved layouts, oldest first.
+    /// The layouts an old stick's runs saved (in its old folder, or one
+    /// bko-stick-backup moved to the one layout), oldest first.
     pub layouts: Vec<OldLayout>,
-    /// An old folder's `layout.json` (its newest run's).
+    /// Its `layout.json` (the newest old-layout run's), the same way.
     pub layout: Option<String>,
 }
 

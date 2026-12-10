@@ -414,6 +414,22 @@ class Store(Base):
         o = store.store_machines(str(self.t))[1][0]
         self.assertEqual((o["checked_snapshot"], o["layout_json"]), (sid(2), None))
 
+    def test_a_moved_folder_keeps_saying_its_old_layouts(self):
+        # A folder bko-stick-backup moved to the one layout keeps its old
+        # snapshots (of /mnt/bko-src) and their layouts: bko-rescue reads
+        # them for any snapshot not of /, as bko-stick-restore does.
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        (m / "layouts").mkdir()
+        (m / "layouts" / "20261201-090000.json").write_text("{}")
+        (m / "layout.json").write_text("{}")
+        by = {x["id"]: x for x in store.store_machines(str(self.t))[1]}
+        o = by[UUID]
+        self.assertEqual((o["layout"], [x["stamp"] for x in o["layouts"]], o["layout_json"]),
+                         ("store", ["20261201-090000"], str(m / "layout.json")))
+        self.assertNotIn("checked_snapshot", o, "backups.txt says which are checked")
+        self.assertEqual((by["q27-second"]["layouts"], by["q27-second"]["layout_json"]), ([], None))
+
     def test_no_store(self):
         self.assertEqual(store.store_machines(str(self.t)), (None, []))
 

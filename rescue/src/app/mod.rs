@@ -815,17 +815,33 @@ impl App {
         self.store.as_ref()?.machines.get(self.store_machine?)
     }
 
-    /// The chosen snapshot as load takes it: its ID, or `ID:PATH` for an
-    /// old stick's snapshot, which is of `/mnt/bko-src`, not of `/`
-    /// (bko-stick-restore's SNAPARG).
+    /// The chosen snapshot as load takes it: its ID, or `ID:PATH` for a
+    /// snapshot of another path than `/` (an old stick's, of
+    /// `/mnt/bko-src`, its folder moved to the one layout or not;
+    /// bko-stick-restore's SNAPARG).  A snapshot with no one path can't be
+    /// chosen (the Snapshot screen blocks it).
     pub(crate) fn snap_arg(&self) -> Option<String> {
         let id = self.snap.clone()?;
-        if self.store_found().is_some_and(|f| f.old) {
-            if let Some(p) = self.snaps.iter().find(|x| x.id == id).and_then(|x| x.path.as_deref()).filter(|p| *p != "/") {
-                return Some(format!("{id}:{p}"));
-            }
+        match self.snap_elsewhere() {
+            Some(p) => Some(format!("{id}:{p}")),
+            None => Some(id),
         }
-        Some(id)
+    }
+
+    /// The chosen snapshot's one path when it isn't `/`: an old stick's
+    /// (`/mnt/bko-src`), whose tree holds the system under that path and
+    /// carries no layout or LUKS2 headers of its own.
+    pub(crate) fn snap_elsewhere(&self) -> Option<String> {
+        let id = self.snap.as_ref()?;
+        self.snaps.iter().find(|x| &x.id == id)?.path.clone().filter(|p| p != "/")
+    }
+
+    /// Whether the chosen snapshot is read as an old stick's: one in an
+    /// old stick's folder, or one not of `/` in a folder bko-stick-backup
+    /// moved to the one layout.  Its layout is the one its folder saved
+    /// (`layouts/`, `layout.json`), never its own system.json.
+    pub(crate) fn snap_from_old_folder(&self) -> bool {
+        self.store_found().is_some_and(|f| f.old || self.snap_elsewhere().is_some())
     }
 
     /// No store is the target any more.
@@ -1540,10 +1556,15 @@ impl App {
                 let Some(kh) = self.sys.known_hosts() else {
                     return Some(self.failed_here(ui, s::HOSTKEY_NOT_KEPT, s::HOSTKEY_NO_HOME));
                 };
-                if let Err(e) = hostkey::add(&self.session.dir, self.known_added, &kh, &line) {
+                let n = self.known_added;
+                let added = hostkey::add(&self.session.dir, n, &kh, &line, &offered);
+                // Its record made, the number is taken, whatever came after.
+                if self.session.dir.join(format!("{}{n}", hostkey::RECORD)).exists() {
+                    self.known_added += 1;
+                }
+                if let Err(e) = added {
                     return Some(self.failed_here(ui, s::HOSTKEY_NOT_KEPT, &format!("{}: {e}", kh.display())));
                 }
-                self.known_added += 1;
                 self.host_checked.push(hp);
                 None
             }
@@ -1795,6 +1816,9 @@ impl App {
         if none_row == 1 {
             r.blocked = vec![(0, o(s::NONE_ROW_WHY))];
         }
+        // A snapshot of no one path (none, or several): load can't tell
+        // where its system is in its tree (bko-stick-restore refuses it too).
+        r.blocked.extend(list.iter().enumerate().filter(|(_, x)| x.path.is_none()).map(|(i, _)| (i + none_row, o(s::SNAPSHOT_NO_PATH))));
         let mut after = match &zone {
             Zone::Rule { name: Some(z), rule, .. } => {
                 let (std, dst) = rule.names();
@@ -1819,6 +1843,8 @@ impl App {
         match ui.radio(&r) {
             // The row that chooses nothing: the Ui said why; stay.
             Answer::Ok(i) => match i.checked_sub(none_row).and_then(|j| list.get(j)) {
+                // A blocked row (no one path): the Ui said why; stay.
+                Some(x) if x.path.is_none() => Go::Stay,
                 Some(x) => {
                     if self.snap.as_ref() != Some(&x.id) {
                         self.forget_disks();

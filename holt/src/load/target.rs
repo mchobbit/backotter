@@ -963,19 +963,22 @@ fn made_zvols<'m>(sys: &Sys, made: &'m [(String, String)]) -> Vec<(String, &'m s
 }
 
 /// B's whole disks for `bystander_problems`: B itself, unless it is one of
-/// ZVOLS (`made_zvols`), whose pool's vdevs' disks are (none when the pool
-/// isn't imported here).
+/// ZVOLS (`made_zvols`), whose pool's vdevs' disks are.  A zvol whose pool
+/// shows no vdev disk here (`zpool status` unread or unparsed: the pool
+/// can't be shown to be on the targets) stays B itself, as before N2: a
+/// bystander's pool of that name must not pass unseen.
 fn zvol_disks(system: &System, zvols: &[(String, &str)], b: String) -> Vec<String> {
-    match zvols.iter().find(|(z, _)| *z == b) {
-        Some((_, pool)) => system
-            .pools
-            .iter()
-            .filter(|p| p.name == *pool)
-            .flat_map(|p| p.devices.iter())
-            .flat_map(|d| super::release::bases(&system.devs, d))
-            .collect(),
-        None => vec![b],
-    }
+    let Some((_, pool)) = zvols.iter().find(|(z, _)| *z == b) else {
+        return vec![b];
+    };
+    let disks: Vec<String> = system
+        .pools
+        .iter()
+        .filter(|p| p.name == *pool)
+        .flat_map(|p| p.devices.iter())
+        .flat_map(|d| super::release::bases(&system.devs, d))
+        .collect();
+    if disks.is_empty() { vec![b] } else { disks }
 }
 
 /// `bystander_problems` for NODE, an OpenBSD DUID partition name (DUID.a)
@@ -2767,6 +2770,14 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].text.starts_with("/dev/zvol/rpool/keystore (zd0 of the layout) is here already, as zd0 on /dev/vdc, which is left alone (--only-disk)"), "{}", found[0].text);
         assert!(found[1].text.starts_with("/dev/mapper/keystore-rpool (dm-0 of the layout) is here already, as dm-0 on /dev/vdc, which is left alone (--only-disk)"), "{}", found[1].text);
+        // The pool not read here (zpool status unread): the zvol can't be
+        // shown to be on the targets, so it is refused as before N2.
+        let o = opts(&["--only-disk", "vdb"]);
+        let mut system = scan(&sy, &o, &[]);
+        system.pools = vec![];
+        let found = bystander_problems(&lay, &o, &system, &sy, &made);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].text.contains("as zd0 on /dev/zd0, which is left alone (--only-disk)"), "{}", found[0].text);
     }
 
     /// OpenBSD: a softraid volume's partitions go by its DUID, which a

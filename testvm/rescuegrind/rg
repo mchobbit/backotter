@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build step RG1-1).
+"""rg: RescueGrind1's grind world (docs/design/rescuegrind1.md §5, §9, §10; build steps RG1-1, RG1-2).
 
 Unpromoted test images, built in a directory of their own, never in images/P.
 
@@ -16,6 +16,8 @@ Unpromoted test images, built in a directory of their own, never in images/P.
     rg holt-code [COMMIT]
     rg t2 init                [--label L] [--notes DIR] [--real-mac-root DIR] [--reseed]
     rg t2 env                 [--label L] [--notes DIR]
+    rg [--host H] l6 P        [--label L] [--tree T] [--real | --set DIR] [--mode uefi|bios] [--mem M]
+                               [--stock-restic PATH] [--run RUN] [--no-boot] [--dry-run]
 
 The world, on each host that builds or tests (L: the farm-claim label, default
 FARM_CLAIM_OWNER; the -wt copy or synced tree T, default ~/backotter-work):
@@ -57,6 +59,25 @@ Guards (the point of this tool):
     collides with a real one's port.
   - A grind build of P already under way (the grind's images/.lock-P held): exit 3.
 
+`l6 P` (rescuegrind1.md §4.6, L6: image hygiene) checks a set: the grind's images/P, the
+farm's (--real: read only, the test image copied to the RAM disk) or a copy inside the grind
+world (--set DIR).  Off the files: `sums` (each image as SHA256SUMS and the provenance say),
+`size` (testvm/rescuegrind/size-budget.tsv), `release-bins` (both images' binaries, as their
+tree listings os-tree.txt read them, against bko-bin.sha256), `release-same` (Linux: release
+and test squashfs equal), `inputs` (img_inputs.py digest now against the provenance's three
+digests: not byte equality; a farm set whose inputs moved is STALE, a grind set's FAIL) and
+`refresh-check` (a refresh's, against its parent set; a full build SKIPs).  Then one boot of
+the test image under `cmp-run.sh --reserve D M` (WEAR_TAG rg1:RUN:l6.P), by the tree's
+boot-test.py with the platform's checks and L6's after them, and the manifest typed:
+`boot`, `product-checks` (the platform's own), `manifest`, `manifest:bins` (ImgTest2's
+check_manifest_bins), `versions` (+backotter.N in restic-bko's and rustic-bko's; no restic-bko
+on Haiku, testvm/test2/img/spec.json), `self-update` (refused: unknown command, or built
+without the feature; through a dead proxy) and `stock-restic` (a repository each of the
+image's restic-bko and rustic-bko made, typed back on the console as hex, then `check
+--read-data`, `ls` and a restore of its one file by this host's stock restic).  Records in
+rg-L/out/l6/RUN/P/, a line in rg-L/out/l6.jsonl; the real images/P is compared around it as
+for a build (exit 7).  Exit 0 PASS, 1 a FAIL or HARNESS.
+
 --dry-run prints the guard's verdict, the environment and the command a build
 would use, and runs nothing.  --host H runs the subcommand on H (testvm/hosts.json's
 ssh target) from T there.  Exit 0 OK; 1 a build or a step failed; 2 refused or bad
@@ -76,7 +97,10 @@ Environment (tests set these; the defaults are the farm's):
 import argparse
 import datetime
 import fcntl
+import fnmatch
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -1034,7 +1058,8 @@ def preflight(a, label, out=say):
     def rep(status, check, detail):
         res.append({"status": status, "check": check, "detail": detail})
 
-    for rel in ("testvm/rescuegrind/rg", "stick/img-one.sh", "stick/img-refresh-holt.sh", "stick/img-xcopy.sh",
+    for rel in ("testvm/rescuegrind/rg", "testvm/rescuegrind/size-budget.tsv", "stick/img-one.sh",
+                "stick/img-refresh-holt.sh", "stick/img-xcopy.sh",
                 "testvm/ottergrind/preflight", "testvm/janitor-rules.tsv"):
         rep("PASS" if os.path.isfile(os.path.join(REPO, rel)) else "FAIL", "repo:" + rel, "present")
     try:
@@ -1203,6 +1228,696 @@ def t2_init(label, notes=None, real_mac=None, reseed=False, out=say):
     return 0
 
 
+# --- L6: image hygiene (rescuegrind1.md §4.6; build step RG1-2) ------------------------------
+
+# The throwaway repositories' password (a test guest's, typed on its console and read back by
+# stock restic here), and a proxy nothing listens on: a self-update that is there after all
+# reaches nothing (and --output keeps restic's from writing over its own binary).
+L6_PASSWORD = "bko-l6-test"
+L6_DEAD_PROXY = "http://127.0.0.1:9"
+L6_MARK = "BKO-L6X"
+BUDGET_TSV = os.path.join(HERE, "size-budget.tsv")
+L6_ORDER = ("sums", "size", "release-bins", "release-same", "inputs", "refresh-check", "boot", "product-checks",
+            "manifest", "manifest:bins", "versions", "self-update", "stock-restic")
+L6_GUEST = ("boot", "product-checks", "manifest", "manifest:bins", "versions", "self-update", "stock-restic")
+L6_BAD = ("FAIL", "HARNESS")
+CHECK_LINE = re.compile(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n")
+DUMP_LINE = re.compile(rb"BKO-L6X((?: [0-9a-f]{2})+)[ \t]*\r?$", re.M)
+DUMP_END = re.compile(rb"BKO-L6X-END")
+
+
+def has_restic(tree, plat):
+    """testvm/test2/img/spec.json's word: does PLAT's image carry restic-bko (not Haiku's)."""
+    try:
+        with open(os.path.join(tree, "testvm", "test2", "img", "spec.json"), encoding="utf-8") as f:
+            ent = json.load(f)["entries"][plat]
+        return "{plat}/restic-bko" in (ent.get("bins") or [])
+    except (OSError, ValueError, KeyError):
+        return plat != "haiku"
+
+
+def l6_guest_lines(plat, restic=True):
+    """L6's lines, typed after PLAT/checks.sh in the test image's root shell (boot-test.py's
+    `check NAME 'CMD'`: one line each, CMD under `sh -c`, so no single quote in it).  Two
+    throwaway repositories of one small file, by the image's restic-bko (not on Haiku) and
+    rustic-bko, packed as one gzipped tar and typed back on the console as hex lines
+    (L6_MARK, od), for stock restic to read on the host."""
+    px, pw = L6_DEAD_PROXY, L6_PASSWORD
+    q = "</dev/null"
+    lines = [
+        f'L6=${{TMPDIR:-/tmp}}/bko-l6; export L6; rm -rf $L6; mkdir -p $L6/src && echo "BackOtter L6 {plat}" >$L6/src/hello.txt',
+        "PATH=$PATH:/usr/local/bin; export PATH",
+    ]
+    if restic:
+        lines += [
+            "check l6-version-restic 'v=$(restic-bko version 2>&1 | head -n 1); echo \"$v\"; "
+            "case $v in *+backotter.[0-9]*) ;; *) exit 1 ;; esac'",
+            f"check l6-selfupdate-restic 'o=$(HTTPS_PROXY={px} HTTP_PROXY={px} restic-bko self-update --output $L6/su "
+            f"{q} 2>&1); r=$?; echo \"exit $r: $(echo \"$o\" | tail -n 1)\"; test $r -ne 0 && test ! -e $L6/su && "
+            "case $o in *\"unknown command\"*) ;; *) exit 1 ;; esac'",
+            f"check l6-repo-restic 'export RESTIC_PASSWORD={pw}; o=$(restic-bko -r $L6/restic init --no-cache -q {q} 2>&1 "
+            f"&& restic-bko -r $L6/restic backup --no-cache -q $L6/src {q} 2>&1) || {{ echo \"$o\" | tail -n 2; exit 1; }}; "
+            "echo \"restic-bko wrote $L6/restic\"'",
+        ]
+    else:
+        lines += ["check l6-version-restic 'if command -v restic-bko; then echo \"restic-bko is here: "
+                  "testvm/test2/img/spec.json says none\"; exit 1; fi; echo \"no restic-bko, as spec.json says\"'"]
+    lines += [
+        "check l6-version-rustic 'v=$(rustic-bko --version 2>&1 | head -n 1); echo \"$v\"; "
+        "case $v in *+backotter.[0-9]*) ;; *) exit 1 ;; esac'",
+        f"check l6-selfupdate-rustic 'o=$(HTTPS_PROXY={px} HTTP_PROXY={px} rustic-bko self-update {q} 2>&1); r=$?; "
+        "echo \"exit $r: $(echo \"$o\" | tail -n 1)\"; test $r -ne 0 && "
+        "case $o in *\"built without the\"*self-update*|*\"unrecognized subcommand\"*) ;; *) exit 1 ;; esac'",
+        f"check l6-repo-rustic 'export RUSTIC_PASSWORD={pw}; o=$(rustic-bko -r $L6/rustic --no-cache --no-progress init "
+        f"{q} 2>&1 && rustic-bko -r $L6/rustic --no-cache --no-progress backup $L6/src {q} 2>&1) || "
+        "{ echo \"$o\" | tail -n 2; exit 1; }; echo \"rustic-bko wrote $L6/rustic\"'",
+        "check l6-pack 'cd $L6 && rm -f l6.tgz && tar cf - " + ("restic rustic" if restic else "rustic")
+        + " | gzip -c >l6.tgz && n=$(wc -c <l6.tgz) && echo $n bytes'",
+        # (computed, as DONE_LINE is: the typed line itself never carries the mark)
+        'm=BKO-L6; od -An -tx1 -v $L6/l6.tgz | sed "s/^/${m}X/"; echo "${m}X-END"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def l6_harness(stick, plat, dest, restic=True):
+    """DEST: the tree's boot harness as boot-test.py finds it beside itself (links to stick/'s
+    files), with DEST/PLAT/ linking stick/PLAT/'s entries but checks.sh: the tree's, then L6's
+    lines.  Nothing of stick/ is written."""
+    pd = os.path.join(stick, plat)
+    if not os.path.isfile(os.path.join(stick, "boot-test.py")) or not os.path.isfile(os.path.join(pd, "checks.sh")):
+        raise Refused(f"no {stick}/boot-test.py or {plat}/checks.sh: --tree names the tree to test with")
+    os.makedirs(os.path.join(dest, plat))
+    for n in sorted(os.listdir(stick)):
+        s = os.path.join(stick, n)
+        if os.path.isfile(s):
+            os.symlink(s, os.path.join(dest, n))
+    for n in sorted(os.listdir(pd)):
+        if n != "checks.sh":
+            os.symlink(os.path.join(pd, n), os.path.join(dest, plat, n))
+    with open(os.path.join(pd, "checks.sh"), encoding="utf-8") as f:
+        text = f.read()
+    with open(os.path.join(dest, plat, "checks.sh"), "w", encoding="utf-8") as f:
+        f.write(text.rstrip("\n") + "\n" + l6_guest_lines(plat, restic))
+    return os.path.join(dest, "boot-test.py")
+
+
+def parse_checks(log):
+    """{NAME: (ok, detail)} of the serial log's BKO-CHECK lines (the last of a name wins)."""
+    return {n.decode(errors="replace"): (r == b"ok", d.decode(errors="replace").strip())
+            for n, r, d in CHECK_LINE.findall(log)}
+
+
+def parse_dump(log):
+    """(bytes, None) of the L6 lines' hex, or (None, why)."""
+    if not DUMP_END.search(log):
+        return None, "no end line: the dump was cut short or never typed"
+    hexes = [m.group(1) for m in DUMP_LINE.finditer(log)]
+    if not hexes:
+        return None, "no dump lines"
+    try:
+        return bytes.fromhex(b" ".join(hexes).decode()), None
+    except ValueError as e:
+        return None, f"bad hex: {e}"
+
+
+def safe_untar(data, dest):
+    """DATA (a gzipped tar) into DEST: regular files and dirs only, no absolute or .. names.
+    None, or why it was refused."""
+    import gzip
+    import io
+    import tarfile
+    try:
+        raw = gzip.decompress(data)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            members = tf.getmembers()
+            for m in members:
+                parts = m.name.replace("\\", "/").split("/")
+                if m.name.startswith("/") or ".." in parts or not (m.isfile() or m.isdir()):
+                    return f"refused member {m.name!r}"
+            os.makedirs(dest, exist_ok=True)
+            for m in members:
+                p = os.path.join(dest, m.name)
+                if m.isdir():
+                    os.makedirs(p, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with tf.extractfile(m) as src, open(p, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    except (OSError, EOFError, tarfile.TarError, ValueError) as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
+def _tail(text, n=200):
+    t = " ".join((text or "").split())
+    return t[-n:]
+
+
+def stock_restic_read(restic, repo, want, work, run=subprocess.run):
+    """(ok, detail): stock RESTIC's `check --read-data`, `ls latest` and a restore of the one
+    hello.txt from REPO, its content WANT."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RESTIC_", "RUSTIC_"))}
+    env["RESTIC_PASSWORD"] = L6_PASSWORD
+    base = [restic, "-r", repo, "--no-cache"]
+
+    def go(args):
+        return run(base + args, env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    p = go(["check", "--read-data"])
+    if p.returncode != 0:
+        return False, f"check --read-data exited {p.returncode}: {_tail(p.stdout + p.stderr)}"
+    p = go(["ls", "latest", "--json"])
+    path = None
+    for line in (p.stdout or "").splitlines():
+        try:
+            n = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(n, dict) and n.get("type") == "file" and str(n.get("path", "")).endswith("/hello.txt"):
+            path = n["path"]
+    if p.returncode != 0 or not path:
+        return False, f"ls latest exited {p.returncode}, hello.txt {'at ' + path if path else 'not listed'}: " \
+                      f"{_tail(p.stderr)}"
+    tgt = os.path.join(work, "restore")
+    p = go(["restore", "latest", "--target", tgt, "--include", path])
+    try:
+        with open(os.path.join(tgt, path.lstrip("/")), encoding="utf-8", errors="replace") as f:
+            got = f.read()
+    except OSError as e:
+        return False, f"restore exited {p.returncode}, no {path}: {e.strerror}; {_tail(p.stderr)}"
+    if p.returncode != 0 or got != want:
+        return False, f"restore exited {p.returncode}, {path} holds {got[:60]!r}, not {want!r}"
+    return True, f"check --read-data, ls and a restore of {path} by stock restic"
+
+
+def stock_restic_version(restic, run=subprocess.run):
+    """(ok, version line): RESTIC runs and isn't a BackOtter build."""
+    try:
+        p = run([restic, "version"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"{restic}: {e}"
+    v = (p.stdout or "").strip().splitlines()[0] if (p.stdout or "").strip() else ""
+    if p.returncode != 0 or not v.startswith("restic "):
+        return False, f"{restic} version: exit {p.returncode} {_tail(p.stdout + p.stderr, 120)}"
+    if "backotter" in v:
+        return False, f"{restic} is a BackOtter build ({v}), not stock restic"
+    return True, v
+
+
+def judge_boot(log, boot_rc, plat, restic, stock, work, boot_out="", run=subprocess.run):
+    """The guest's checks from the serial LOG of one L6 boot: {CHECK: [verdict, detail]} for
+    boot, product-checks, versions, self-update, stock-restic (manifest and manifest:bins are
+    the caller's, from manifest.json).  STOCK: stock restic's path (None: not found)."""
+    res = {}
+    ck = parse_checks(log)
+    l6 = {n: v for n, v in ck.items() if n.startswith("l6-")}
+    prod = {n: v for n, v in ck.items() if not n.startswith("l6-")}
+    if not ck:
+        why = next((ln.strip() for ln in reversed(boot_out.splitlines()) if ln.strip()), f"boot-test.py exited {boot_rc}")
+        res["boot"] = ["FAIL", f"no checks ran: {why[:300]}"]
+        for c in ("product-checks", "versions", "self-update", "stock-restic"):
+            res[c] = ["SKIP", "no boot"]
+        return res
+    res["boot"] = ["PASS", f"{len(ck)} checks typed and answered (boot-test.py exit {boot_rc})"]
+    bad = sorted(n for n, (ok, _) in prod.items() if not ok)
+    res["product-checks"] = ["FAIL" if bad else "PASS", (f"{len(bad)} of {len(prod)} FAIL: " + "; ".join(
+        f"{n}: {prod[n][1][:100]}" for n in bad[:6])) if bad else f"{len(prod)} of the platform's checks ok"]
+
+    def pair(names):
+        miss = [n for n in names if n not in l6]
+        if miss:
+            return ["FAIL", "no answer from " + ", ".join(miss) + " (the typed lines were cut short?)"]
+        bad = [n for n in names if not l6[n][0]]
+        return ["FAIL" if bad else "PASS", "; ".join(f"{n[3:]}: {'ok' if l6[n][0] else 'FAIL'} {l6[n][1][:150]}"
+                                                     for n in names)]
+    res["versions"] = pair(["l6-version-restic", "l6-version-rustic"])
+    res["self-update"] = pair((["l6-selfupdate-restic"] if restic else []) + ["l6-selfupdate-rustic"])
+    repos = (["restic"] if restic else []) + ["rustic"]
+    made = pair([f"l6-repo-{r}" for r in repos] + ["l6-pack"])
+    if made[0] != "PASS":
+        res["stock-restic"] = ["FAIL", "the image's tools made no repository: " + made[1]]
+        return res
+    if not stock:
+        res["stock-restic"] = ["HARNESS", "no stock restic on this host (--stock-restic)"]
+        return res
+    ok, ver = stock_restic_version(stock, run=run)
+    if not ok:
+        res["stock-restic"] = ["HARNESS", ver]
+        return res
+    data, why = parse_dump(log)
+    m = re.search(r"(\d+) bytes", l6["l6-pack"][1])
+    if data is None or not m or len(data) != int(m.group(1)):
+        said = l6["l6-pack"][1]
+        res["stock-restic"] = ["HARNESS", "the repositories' dump didn't come through the console: "
+                               + (why or f"{len(data)} bytes, the guest said {said}")]
+        return res
+    dest = os.path.join(work, "repos")
+    why = safe_untar(data, dest)
+    if why:
+        res["stock-restic"] = ["HARNESS", f"the dump: {why}"]
+        return res
+    want = f"BackOtter L6 {plat}\n"
+    out, all_ok = [], True
+    for r in repos:
+        ok, detail = stock_restic_read(stock, os.path.join(dest, r), want, os.path.join(work, f"stock-{r}"), run=run)
+        all_ok &= ok
+        out.append(f"{r}-bko's repo: {'ok' if ok else 'FAIL'} {detail}")
+    res["stock-restic"] = ["PASS" if all_ok else "FAIL", f"{ver}; " + "; ".join(out)]
+    return res
+
+
+# --- L6's checks off the image files (no boot) ------------------------------------------------
+
+def _load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def img_inputs_mod(tree):
+    """The tree's stick/img_inputs.py, as a module (stdlib only; read only)."""
+    return _load(os.path.join(tree, "stick", "img_inputs.py"), "rg_img_inputs")
+
+
+def t2lib_mod(name):
+    """testvm/test2/t2lib.NAME of the tree rg runs from (img: check_manifest_bins, manifest_of;
+    tool_img: recorded_bins, release_same): ImgTest2's own code, so L6 judges as it does."""
+    p = os.path.join(REPO, "testvm", "test2")
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    import importlib as il
+    return il.import_module(f"t2lib.{name}")
+
+
+def read_sums(path):
+    """{NAME: sha256} of a SHA256SUMS file's lines (None when it can't be read)."""
+    t = read_text(path, 1 << 16)
+    if t is None:
+        return None
+    out = {}
+    for ln in t.splitlines():
+        h, _, n = ln.strip().partition("  ")
+        if SHA_RE.match(h):
+            out[n.lstrip("*").replace("./", "", 1)] = h
+    return out
+
+
+def set_images(setdir):
+    """{"release": path or None, "test": path or None}: each the one *.img there."""
+    out = {}
+    for k, d in (("release", setdir), ("test", os.path.join(setdir, "test"))):
+        try:
+            imgs = sorted(n for n in os.listdir(d) if n.endswith(".img"))
+        except OSError:
+            imgs = []
+        out[k] = os.path.join(d, imgs[0]) if len(imgs) == 1 else None
+    return out
+
+
+def read_json_file(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def check_sums(setdir, imgs, hasher=sha256_file):
+    """[verdict, detail], {release, test: sha256}: each image as its SHA256SUMS and the
+    provenance record it."""
+    prov = read_json_file(os.path.join(setdir, "provenance.json")) or {}
+    bad, got = [], {}
+    for k, sub in (("release", ""), ("test", "test")):
+        img = imgs.get(k)
+        if not img:
+            bad.append(f"{k}: not one .img in {os.path.join(setdir, sub)}")
+            continue
+        got[k] = h = hasher(img)
+        want = (read_sums(os.path.join(setdir, sub, "SHA256SUMS")) or {}).get(os.path.basename(img))
+        if want != h:
+            bad.append(f"{k}: {h[:12]}, SHA256SUMS says {str(want)[:12]}")
+        pv = (prov.get(k) or {}).get("sha256")
+        if pv != h:
+            bad.append(f"{k}: provenance records {str(pv)[:12]}")
+    return (["FAIL", "; ".join(bad)] if bad else
+            ["PASS", f"release {got['release'][:12]}, test {got['test'][:12]}, as SHA256SUMS and the provenance say"]), got
+
+
+def read_budget(path=BUDGET_TSV):
+    """{PLATFORM: max MiB} of size-budget.tsv (# comments; PLATFORM MAX_MIB ...)."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for ln in f:
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            c = ln.rstrip("\n").split("\t")
+            if len(c) >= 2 and c[0] in PLATS:
+                out[c[0]] = float(c[1])
+    return out
+
+
+def check_size(plat, imgs, budget):
+    if plat not in budget:
+        return ["FAIL", f"no budget for {plat} in {os.path.basename(BUDGET_TSV)}"]
+    mib = {k: os.path.getsize(p) / (1 << 20) for k, p in imgs.items() if p}
+    if not mib:
+        return ["FAIL", "no image to measure"]
+    over = [k for k, v in mib.items() if v > budget[plat]]
+    detail = ", ".join(f"{k} {v:.1f} MiB" for k, v in sorted(mib.items())) + f", budget {budget[plat]:g} MiB"
+    return ["FAIL" if over else "PASS", ("over budget (a user item): " if over else "") + detail]
+
+
+def check_release_bins(setdir, plat, tree, recorded):
+    """Both images' binaries, as their build's tree listings (os-tree.txt) read them, against
+    bko-bin.sha256 (img-swap.tsv's bin rows): the release image is never booted here."""
+    if not recorded:
+        return ["FAIL", "no bko-bin.sha256"]
+    mod = img_inputs_mod(tree)
+    swaps = [s for s in mod.swap_rows(plat, root=tree) if s["kind"] == "bin"]
+    bad, n = [], 0
+    for which, sub in (("release", ""), ("test", "test")):
+        lines = mod.read_listing(os.path.join(setdir, sub, "os-tree.txt"))
+        if lines is None:
+            bad.append(f"{which}: no os-tree.txt")
+            continue
+        rows = [x.split("\t") for x in lines]
+        for s in swaps:
+            name = os.path.basename(s["path"])
+            got = [r for r in rows if len(r) > 6 and r[0] == s["tree"] and fnmatch.fnmatchcase(r[1], s["path"])]
+            if not got:
+                if not s["optional"]:
+                    bad.append(f"{which}: no {s['tree']}:{s['path']}")
+                continue
+            for r in got:
+                n += 1
+                if name not in recorded:
+                    bad.append(f"{which}: {name} is in the image and not in bko-bin.sha256")
+                elif r[6] != recorded[name]:
+                    bad.append(f"{which}: {name} is {r[6][:12]}, bko-bin.sha256 says {recorded[name][:12]}")
+    return ["FAIL", "; ".join(bad[:6])] if bad else ["PASS", f"{n} binaries in the two tree listings, as recorded"]
+
+
+BIN_NAMES = ("restic-bko", "rustic-bko", "bko-holt", "bko-rescue")
+
+
+def inputs_diff(prov, now):
+    """What moved between the provenance's three digests and NOW's (img_inputs.py digest)."""
+    out = []
+    pb, nb = prov.get("base") or {}, now.get("base") or {}
+    if pb.get("digest") != nb.get("digest"):
+        a, b = pb.get("inputs") or {}, nb.get("inputs") or {}
+        sa, sb = a.get("stick") or {}, b.get("stick") or {}
+        ch = sorted(k for k in set(sa) | set(sb) if sa.get(k) != sb.get(k))
+        what = ([f"stick/ inputs {', '.join(ch[:5])}{' ...' if len(ch) > 5 else ''}"] if ch else []) + \
+            sorted(k for k in set(a) | set(b) if k != "stick" and a.get(k) != b.get(k))
+        out.append("base: " + (", ".join(what) or "digest differs"))
+    pbins, nbins = prov.get("bins") or {}, now.get("bins") or {}
+    if pbins.get("digest") != nbins.get("digest"):
+        names = [n for n in BIN_NAMES if pbins.get(n) != nbins.get(n)]
+        out.append("bins: " + (", ".join(f"{n} {str(pbins.get(n))[:12]} -> {str(nbins.get(n))[:12]}" for n in names)
+                               or "digest differs"))
+    pt, nt = prov.get("tests") or {}, now.get("tests") or {}
+    if pt.get("digest") != nt.get("digest"):
+        fa, fb = pt.get("files") or {}, nt.get("files") or {}
+        ch = sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+        out.append("tests: " + (", ".join(ch[:5]) + (" ..." if len(ch) > 5 else "") if ch else
+                                "modes" if pt.get("modes") != nt.get("modes") else "digest differs"))
+    return out
+
+
+def digest_env(w, source):
+    """img_inputs.py digest's environment for a set of SOURCE: the grind world's inputs (grind,
+    set), or the real ones (real), the tree's stick/, and the grind world's hash cache always."""
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    work = w.real_work if source == "real" else w.root
+    env.update(S=w.stick, BKO_WORK=work, BKO_BIN=os.path.join(work, "bko-bin"), BKO_DIGEST_CACHE=w.digest_cache,
+               BKO_HOLT_BIN=os.path.join(work, "holt-bin") if source == "real" else w.holt_bin,
+               BKO_RESCUE_BIN=os.path.join(work, "rescue-bin") if source == "real" else w.rescue_bin)
+    return env
+
+
+def check_inputs(w, setdir, plat, source, run=subprocess.run):
+    """The input digests (img-digest.sh) now against the provenance's (not byte equality:
+    builds aren't reproducible, img-speed.md).  A grind set's must match its world; the farm's
+    set may be STALE (its inputs moved since it was built: a fact, not the image's fault)."""
+    prov = read_json_file(os.path.join(setdir, "provenance.json"))
+    if not prov:
+        return ["FAIL", "no provenance.json"]
+    p = run([sys.executable, "-B", os.path.join(w.stick, "img_inputs.py"), "digest", plat], env=digest_env(w, source),
+            capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
+    try:
+        now = json.loads(p.stdout)
+    except ValueError:
+        return ["HARNESS", f"img_inputs.py digest exited {p.returncode}: {_tail(p.stderr)}"]
+    diff = inputs_diff(prov, now)
+    if not diff:
+        return ["PASS", f"base {now['base']['digest'][:12]}, bins {now['bins']['digest'][:12]}, "
+                        f"tests {now['tests']['digest'][:12]}: as the provenance records"]
+    return ["STALE" if source == "real" else "FAIL", "moved since the build: " + "; ".join(diff)]
+
+
+def check_refresh(w, setdir, plat, run=subprocess.run):
+    """A refresh's img_inputs.py refresh-check against its parent set (one of the set's
+    prev-*), else the build's own refresh-check.txt when that parent is gone; a full build: SKIP."""
+    prov = read_json_file(os.path.join(setdir, "provenance.json")) or {}
+    if prov.get("mode") != "refresh":
+        return ["SKIP", f"a {prov.get('mode') or 'unknown'} build (refresh-check is a refresh's)"]
+    want = (prov.get("parent") or {}).get("test_sha256")
+    try:
+        dirs = sorted((os.path.join(setdir, n) for n in os.listdir(setdir) if n.startswith("prev-")), reverse=True)
+    except OSError:
+        dirs = []
+    try:
+        pdir = img_inputs_mod(w.tree).find_parent(dirs, want) if dirs and want else None
+    except Exception:   # noqa: BLE001 - its Refused: no such parent here
+        pdir = None
+    if pdir:
+        env = dict(digest_env(w, "grind"), S=w.stick)
+        p = run([sys.executable, "-B", os.path.join(w.stick, "img_inputs.py"), "refresh-check", "--platform", plat,
+                 "--parent", pdir, "--dir", setdir], env=env, capture_output=True, text=True, timeout=3600,
+                stdin=subprocess.DEVNULL)
+        if p.returncode == 0:
+            return ["PASS", f"against {os.path.basename(pdir)}: {_tail(p.stdout, 240)}"]
+        return ["FAIL" if p.returncode == 3 else "HARNESS", f"against {os.path.basename(pdir)}: exit {p.returncode} "
+                f"{_tail(p.stderr or p.stdout, 240)}"]
+    rec = read_text(os.path.join(setdir, "refresh-check.txt"))
+    if rec:
+        return ["PASS", f"the build's own refresh-check.txt (parent {str(want)[:12]} not here to check again): "
+                        f"{_tail(rec, 200)}"]
+    return ["FAIL", f"a refresh with no refresh-check.txt and no parent set {str(want)[:12]} here"]
+
+
+# --- L6: the run --------------------------------------------------------------------------------
+
+def l6_set(w, plat, source, setdir=None):
+    """The set dir L6 checks: the grind's (grind), the farm's, read only (real), or SETDIR
+    inside the grind world (set: a copy, as the planted-swap test's)."""
+    if plat not in PLATS:
+        raise Refused(f"platform: one of {', '.join(PLATS)}, not {plat!r}")
+    if source == "grind":
+        return os.path.join(w.images, plat)
+    if source == "real":
+        return os.path.join(w.real_images, plat)
+    d = expand(setdir)
+    root = os.path.realpath(w.root)
+    if not os.path.realpath(d).startswith(root + os.sep):
+        raise Refused(f"--set {d}: a set inside the grind world {w.root} (a copy), never another")
+    for r in real_image_dirs(w.env):
+        if same_place(d, r) or os.path.realpath(d).startswith(os.path.realpath(r) + os.sep):
+            raise Refused(f"--set {d} is in a real images dir ({r})")
+    return d
+
+
+def l6_plan(w, plat, run, source="grind", setdir=None, mode="uefi", mem=4.5, stock=None, timeout=600):
+    if not re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z", run):
+        raise Refused(f"run {run!r}: letters, digits, '.', '_' and '-'")
+    if mode not in ("bios", "uefi"):
+        raise Refused("--mode: bios or uefi (every platform's ImgTest2 modes)")
+    sdir = l6_set(w, plat, source, setdir)
+    imgs = set_images(sdir)
+    test_sha = (read_sums(os.path.join(sdir, "test", "SHA256SUMS")) or {}).get(os.path.basename(imgs["test"] or ""))
+    size = os.path.getsize(imgs["test"]) if imgs["test"] else 0
+    d = ceil_tenth(size / GIB + 1.0)
+    ram_dir = os.path.join(w.ram, f"rg1-{run}-l6-{plat}")
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB}
+    env["WEAR_TAG"] = f"rg1:{run}:l6.{plat}"
+    stock = stock or shutil.which("restic") or ""
+    inner = [sys.executable, "-B", os.path.abspath(__file__), "l6-boot", plat, "--img", imgs["test"] or "",
+             "--sha256", test_sha or "", "--ram", ram_dir, "--tree", w.tree, "--mode", mode, "--stock-restic", stock,
+             "--timeout", str(int(timeout))]
+    argv = [w.cmp_run, "--reserve", f"{d:.1f}", f"{mem:g}", "env", f"TMPDIR={ram_dir}"] + inner
+    return {"platform": plat, "run": run, "source": source, "set": sdir, "images": imgs, "test_sha256": test_sha,
+            "mode": mode, "ram_gib": d, "mem_gib": mem, "ram_dir": ram_dir, "env": env, "argv": argv, "stock": stock,
+            "out": os.path.join(w.out, "l6", run, plat)}
+
+
+def l6_verdict(checks):
+    vs = [v[0] for v in checks.values()]
+    return "FAIL" if "FAIL" in vs else "HARNESS" if "HARNESS" in vs else "PASS"
+
+
+def do_l6(w, plan, dry=False, no_boot=False, out=say):
+    guard_world(w)
+    plat, sdir = plan["platform"], plan["set"]
+    out(f"rg l6 {plat} ({plan['source']}: {sdir}), run {plan['run']}, in {w.root}")
+    out(f"  boot: {'none (--no-boot)' if no_boot else plan['mode']}, test image {plan['images']['test']}; "
+        f"reservation {plan['ram_gib']:.1f} GiB RAM disk, {plan['mem_gib']:g} GiB memory, TMPDIR {plan['ram_dir']}")
+    out(f"  WEAR_TAG={plan['env']['WEAR_TAG']}; stock restic: {plan['stock'] or 'none found'}")
+    out(f"  command: {' '.join(shlex.quote(a) for a in plan['argv'])}")
+    out(f"  records: {plan['out']}")
+    if dry:
+        return 0
+    if read_text(os.path.join(sdir, "done.exit"), 20) != "0":
+        raise Refused(f"{sdir}/done.exit isn't 0: no finished set to check")
+    if plan["source"] == "real" and lock_holders(os.path.join(w.real_images, f".lock-{plat}")):
+        raise Busy(f"a real build of {plat} is under way on this host")
+    if os.path.lexists(plan["out"]):
+        raise Refused(f"{plan['out']} is there: this run's {plat} was checked; name another --run")
+    if not no_boot and os.path.lexists(plan["ram_dir"]):
+        raise Busy(f"{plan['ram_dir']} is there: this run's {plat} is running, or was cut short")
+    os.makedirs(plan["out"])
+    t0 = time.time()
+    before = real_state(w.real_images, hash_plats=(plat,))
+    checks = {}
+
+    def guarded(name, fn):
+        try:
+            checks[name] = list(fn())
+        except Exception as e:   # noqa: BLE001 - a check that can't run says so
+            checks[name] = ["HARNESS", f"{type(e).__name__}: {e}"]
+    imgs = plan["images"]
+    tool_img = t2lib_mod("tool_img")
+    recorded = tool_img.recorded_bins(sdir) or {}
+    guarded("sums", lambda: check_sums(sdir, imgs)[0])
+    guarded("size", lambda: check_size(plat, imgs, read_budget()))
+    guarded("release-bins", lambda: check_release_bins(sdir, plat, w.tree, recorded))
+    if plat == "linux":
+        def rs():
+            r = tool_img.release_same(sdir, imgs["test"])
+            return [{True: "PASS", False: "FAIL"}.get(r.get("same"), "HARNESS"), r.get("why")]
+        guarded("release-same", rs)
+    else:
+        checks["release-same"] = ["SKIP", "Linux's (t2lib/tool_img.py release_same)"]
+    guarded("inputs", lambda: check_inputs(w, sdir, plat, plan["source"]))
+    guarded("refresh-check", lambda: check_refresh(w, sdir, plat))
+    boot_rc = None
+    if no_boot or not imgs["test"]:
+        for c in L6_GUEST:
+            checks[c] = ["SKIP", "--no-boot"] if no_boot else ["FAIL", "no test image to boot"]
+    else:
+        os.mkdir(plan["ram_dir"])
+        try:
+            with open(os.path.join(plan["out"], "l6-boot.log"), "wb") as log:
+                boot_rc = subprocess.run(plan["argv"], env=plan["env"], stdout=log, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL).returncode
+            rd = plan["ram_dir"]
+            for n in ("serial.log", "boot.out", "manifest.json", "boot-result.json", "l6.tgz"):
+                if os.path.isfile(os.path.join(rd, n)):
+                    shutil.copy(os.path.join(rd, n), os.path.join(plan["out"], n))
+            typed = os.path.join(rd, "harness", plat, "checks.sh")
+            if os.path.isfile(typed):
+                shutil.copy(typed, os.path.join(plan["out"], "typed-checks.sh"))
+        finally:
+            subprocess.run(["rm", "-rf", "--one-file-system", "--", plan["ram_dir"]])
+        br = read_json_file(os.path.join(plan["out"], "boot-result.json"))
+        if not br or not isinstance(br.get("checks"), dict):
+            why = (br or {}).get("error") or f"the boot step exited {boot_rc} with no result (l6-boot.log)"
+            for c in L6_GUEST:
+                checks[c] = ["HARNESS", why]
+        else:
+            checks.update(br["checks"])
+            img_mod = t2lib_mod("img")
+            man = img_mod.manifest_of({"manifest.json": read_text(os.path.join(plan["out"], "manifest.json"), 1 << 20)
+                                       or ""})
+            if checks["boot"][0] != "PASS":
+                checks["manifest"] = checks["manifest:bins"] = ["SKIP", "no boot"]
+            else:
+                checks["manifest"] = (["PASS", f"{len(man)} fields, image_id {man.get('image_id')}"] if man else
+                                      ["FAIL", "no manifest typed (manifest.json)"])
+                need, fails = img_mod.check_manifest_bins(man, recorded)
+                checks["manifest:bins"] = [need, "; ".join(fails) if fails else
+                                           f"{', '.join(sorted(recorded))} as bko-bin.sha256 records"]
+    after = real_state(w.real_images, hash_plats=(plat,))
+    changed = diff_state(before, after)
+    verdict = l6_verdict(checks)
+    rec = {"t": utc_now(), "label": w.label, "host": socket.gethostname(), "platform": plat, "run": plan["run"],
+           "source": plan["source"], "set": sdir, "tree": w.tree, "commit": tree_commit(w.tree),
+           "test_sha256": plan["test_sha256"], "mode": None if no_boot else plan["mode"], "boot_rc": boot_rc,
+           "minutes": round((time.time() - t0) / 60, 1), "verdict": verdict,
+           "checks": {k: checks[k] for k in L6_ORDER if k in checks}, "real_unchanged": not changed,
+           "real_changes": changed[:20]}
+    with open(os.path.join(plan["out"], "result.json"), "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(w.out, "l6.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+    for k in L6_ORDER:
+        if k in checks:
+            out(f"  {checks[k][0]:7} {k:15} {checks[k][1]}")
+    out(f"l6 {plat}: {verdict} ({rec['minutes']} min; records in {plan['out']})")
+    if changed:
+        warn(f"rg: THE REAL IMAGES CHANGED around this check ({w.real_images}): " + "; ".join(changed[:8]))
+        return 7
+    return 0 if verdict == "PASS" else 1
+
+
+def l6_boot(a):
+    """The boot step, under the caller's reservation (cmp-run.sh): the test image copied to the
+    RAM dir (and checked against its SHA256SUMS), booted once by the tree's boot-test.py with
+    L6's lines after the platform's checks, the manifest typed; the guest's checks judged and
+    the repositories read by stock restic here.  RAM_DIR/boot-result.json."""
+    ram = a.ram
+    res_path = os.path.join(ram, "boot-result.json")
+
+    def done(doc, rc):
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+            f.write("\n")
+        return rc
+    tree = expand(a.tree)
+    stick = os.path.join(tree, "stick")
+    img = os.path.join(ram, "test.img")
+    try:
+        shutil.copyfile(a.img, img)
+    except OSError as e:
+        return done({"error": f"can't copy {a.img}: {e}"}, 1)
+    if a.sha256 and sha256_file(img) != a.sha256:
+        return done({"error": f"the copy of {a.img} isn't {a.sha256[:12]} (SHA256SUMS)"}, 1)
+    restic = has_restic(tree, a.platform)
+    try:
+        bt = l6_harness(stick, a.platform, os.path.join(ram, "harness"), restic)
+    except (Refused, OSError) as e:
+        return done({"error": f"harness: {e}"}, 1)
+    tmp = os.path.join(ram, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    env = dict(os.environ, TMPDIR=tmp)
+    argv = [sys.executable, "-B", bt, img, a.mode, "--platform", a.platform, "--log", os.path.join(ram, "serial.log"),
+            "--manifest", os.path.join(ram, "manifest.json"), "--timeout", str(a.timeout)]
+    try:
+        with open(os.path.join(ram, "boot.out"), "w", encoding="utf-8") as o:
+            rc = subprocess.run(argv, env=env, stdout=o, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                timeout=a.timeout + 1800).returncode
+    except subprocess.TimeoutExpired:
+        rc = 124
+    os.unlink(img)
+    try:
+        with open(os.path.join(ram, "serial.log"), "rb") as f:
+            log = f.read()
+    except OSError:
+        log = b""
+    work = os.path.join(ram, "work")
+    os.makedirs(work, exist_ok=True)
+    data, _ = parse_dump(log)
+    if data is not None:
+        with open(os.path.join(ram, "l6.tgz"), "wb") as f:
+            f.write(data)
+    checks = judge_boot(log, rc, a.platform, restic, a.stock_restic or None, work,
+                        boot_out=read_text(os.path.join(ram, "boot.out"), 1 << 20) or "")
+    return done({"rc": rc, "restic": restic, "checks": checks}, 0)
+
+
 # --- main ------------------------------------------------------------------------------------
 
 def parser():
@@ -1265,10 +1980,31 @@ def parser():
     ti.add_argument("--reseed", action="store_true")
     te = common(tsub.add_parser("env"), tree=False)
     te.add_argument("--notes")
+    l6 = common(sub.add_parser("l6"))
+    l6.add_argument("platform")
+    src = l6.add_mutually_exclusive_group()
+    src.add_argument("--real", action="store_true")
+    src.add_argument("--set")
+    l6.add_argument("--mode", default="uefi")
+    l6.add_argument("--mem", type=float, default=4.5)
+    l6.add_argument("--stock-restic")
+    l6.add_argument("--timeout", type=int, default=600)
+    l6.add_argument("--run")
+    l6.add_argument("--no-boot", action="store_true")
+    l6.add_argument("--dry-run", action="store_true")
+    lb = sub.add_parser("l6-boot")   # (rg l6's boot step, under its reservation: not for hands)
+    lb.add_argument("platform", choices=PLATS)
+    lb.add_argument("--img", required=True)
+    lb.add_argument("--sha256", default="")
+    lb.add_argument("--ram", required=True)
+    lb.add_argument("--tree", required=True)
+    lb.add_argument("--mode", default="uefi")
+    lb.add_argument("--stock-restic", default="")
+    lb.add_argument("--timeout", type=int, default=600)
     return ap
 
 
-REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy")
+REMOTE_OK = ("world", "build", "seed", "status", "real-state", "xcopy", "l6")
 
 
 def main(argv=None):
@@ -1285,8 +2021,10 @@ def main(argv=None):
             if a.cmd == "world" and a.commit and not a.holt_code:
                 commit, code = holt_code_of(a.commit)
                 rest += ["--commit", commit, "--holt-code", code]
-            rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None), 4 * 3600 if a.cmd == "build" else 3600)
+            rc, _, _ = run_remote(a.host, rest, getattr(a, "tree", None), 4 * 3600 if a.cmd in ("build", "l6") else 3600)
             return rc
+        if a.cmd == "l6-boot":
+            return l6_boot(a)
         if a.cmd == "holt-code":
             commit, code = holt_code_of(a.commit)
             say(f"{commit} {code}")
@@ -1337,6 +2075,11 @@ def main(argv=None):
             return do_seed(w, a.platform, a.replace, a.dry_run)
         if a.cmd == "xcopy":
             return do_xcopy(w, a.platforms, a.to, a.dry_run)
+        if a.cmd == "l6":
+            run = a.run or f"{label}-l6-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S')}"
+            src = "real" if a.real else "set" if a.set else "grind"
+            plan = l6_plan(w, a.platform, run, src, a.set, a.mode, a.mem, a.stock_restic, a.timeout)
+            return do_l6(w, plan, a.dry_run, a.no_boot)
     except Refused as e:
         warn(f"rg: refused: {e}")
         return 2

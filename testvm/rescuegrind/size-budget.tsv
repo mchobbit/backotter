@@ -1,0 +1,13 @@
+# testvm/rescuegrind/size-budget.tsv: the rescue images' size budgets, L6's `size` check
+# (docs/design/rescuegrind1.md §4.6; `rg l6 P`).  PLATFORM, MAX_MIB, SEEDED_MIB, SEEDED_FROM.
+# An image (release or test) over MAX_MIB fails `size`: growth past it is a user item, and a raise
+# here names its reason in SEEDED_FROM.
+# Seeded 2026-12-10 (RG1-2) from the farm's current images (built 2026-12-09, full builds; release
+# and test the same size) plus 10 %, rounded up to a whole MiB: MAX_MIB = ceil(SEEDED_MIB * 1.1).
+linux	1342	1220.0	backotter-live-linux-dev.20261209.f5c0310-amd64.img
+freebsd	1269	1153.1	backotter-live-freebsd-dev.20261209.41b4ed4-amd64.img
+netbsd	893	811.0	backotter-live-netbsd-dev.20261209.41b4ed4-amd64.img
+openbsd	1115	1013.0	backotter-live-openbsd-dev.20261209.41b4ed4-amd64.img
+dragonfly	1694	1539.6	backotter-live-dragonfly-dev.20261209.41b4ed4-amd64.img
+illumos	546	496.0	backotter-live-illumos-dev.20261209.41b4ed4-amd64.img
+haiku	1245	1131.0	backotter-live-haiku-dev.20261209.41b4ed4-amd64.img

@@ -434,6 +434,64 @@ hsize() {{ echo "$1 B"; }}
                       "system (systemd-cryptenroll --fido2-device=auto).", lines[1])
 
 
+@unittest.skipUnless((CORPUS / "ubuntu26-zfsmirror" / "src.json").exists(), "needs the holt corpus")
+class Layout(unittest.TestCase):
+    """layout_info and matches: the backup's disks are the ones load maps, never a ZFS
+    volume (Ubuntu's keystore zd0) or a RAM disk (holt's rawpart::unmapped_kind); the
+    20261210 farm run's Q40/Q41 ubuntu26-zfsmirror matched no backup by serial and
+    stopped with "no answer" over zd0 (no serial)."""
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-s5-layout-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        text = SCRIPT.read_text()
+        self.funcs = "".join(function(text, n) for n in ("layout_info", "matches"))
+
+    def layout(self, d):
+        p = self.t / "layout.json"
+        p.write_text(json.dumps(d))
+        return p
+
+    def run_bash(self, snippet):
+        script = f"""set -uo pipefail
+export LC_ALL=C
+INTERNAL=()
+serial_disk() {{ case $1 in BKOS1D0) echo nvme0n1 ;; BKOS1D1) echo nvme1n1 ;; *) return 1 ;; esac; }}
+{self.funcs}
+{snippet}
+"""
+        exe(self.t / "s.sh", script)
+        return subprocess.run([BASH, str(self.t / "s.sh")], capture_output=True, text=True, timeout=60)
+
+    def zfsmirror(self):
+        d = corpus("ubuntu26-zfsmirror")
+        for k, ser in zip(d["storage"]["disks"], ("BKOS1D0", "BKOS1D1")):
+            k["serial"] = ser
+        return d
+
+    def test_zvol_is_not_a_disk(self):
+        r = self.run_bash(f'layout_info {self.layout(self.zfsmirror())} | tail -n +2 | cut -f1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["vda", "vdb"])
+
+    def test_zvol_keeps_the_match(self):
+        r = self.run_bash(f'matches {self.layout(self.zfsmirror())} && echo MATCH')
+        self.assertEqual(r.stdout.strip(), "MATCH", r.stderr)
+
+    def test_ram_disk_is_not_a_disk(self):
+        d = self.zfsmirror()
+        d["storage"]["disks"].append({"name": "zram0", "kind": "ram", "size_bytes": 1 << 30,
+                                      "links": [], "content": {"type": "swap", "version": "1"}})
+        r = self.run_bash(f'layout_info {self.layout(d)} | tail -n +2 | cut -f1')
+        self.assertEqual(r.stdout.split(), ["vda", "vdb"], r.stderr)
+
+    def test_a_disk_with_no_serial_still_counts(self):
+        d = self.zfsmirror()
+        d["storage"]["disks"][1]["serial"] = None
+        r = self.run_bash(f'matches {self.layout(d)} && echo MATCH || echo NO')
+        self.assertEqual(r.stdout.strip(), "NO", r.stderr)
+
+
 class Script(unittest.TestCase):
     """What bko-stick-restore does with a stacked backup, read off its text."""
 

@@ -2821,12 +2821,18 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
                   f"{who}: tagged {part}, restorable.json's partial {rest.get('partial')}, unreadable.txt in the log dir")
     else:
         res.check(case, not part and "partial" not in rest, f"{who}: no partial tag")
-    luks2 = [o for o in doc.get("opened") or [] if o.get("kind") == "luks" and str(o.get("version")) == "2"]
+    # Ubuntu's ZFS keystore (POOL/keystore, a zvol) is a LUKS volume too, and the dump
+    # (--keep-luks-header all) keeps its header; the opener's "keystore" entry carries no
+    # version, and Ubuntu's installers make it LUKS2 (a 16 MiB header).
+    luks2 = [o for o in doc.get("opened") or []
+             if (o.get("kind") == "luks" and str(o.get("version")) == "2")
+             or (o.get("kind") == "keystore" and str(o.get("version") or "2") == "2")]
     hs = f.get("headers") or []
     res.check(case, len(hs) == len(luks2), f"{who}: {len(hs)} LUKS2 header(s) in the snapshot for {len(luks2)} LUKS2 volume(s) (D4)")
     bad = [h["file"] for h in hs if h.get("same") is False]
     res.check(case, not bad, f"{who}: each kept header is the disk's, byte for byte "
-              f"({sum(h.get('same') is True for h in hs)} compared, {sum(h.get('same') is None for h in hs)} on a closed md: not compared)")
+              f"({sum(h.get('same') is True for h in hs)} compared, {sum(h.get('same') is None for h in hs)} "
+              "on a device closed now (an md, a pool's zvol): not compared)")
     ex = f.get("extra") or {}
     res.check(case, all(n > 0 for n in ex.values()), f"{who}: each filesystem D9 mounted is in the snapshot ({ex or 'none'})")
     kinds = {e.get("kind") for e in doc.get("extra") or []}

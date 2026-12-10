@@ -143,8 +143,10 @@ targets_text() { local t o=; for t in "${TARGETS[@]}"; do o+="${o:+ }/dev/$t"; d
 stamp_text() { sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2}).*/\1-\2-\3 \4:\5 UTC/' <<<"$1"; }
 
 # layout_info LAYOUT: "host<TAB>os", then a line per disk load would make
-# (one with a partition table or content: holt/src/load/layout.rs's "used"):
-# "name<TAB>bytes<TAB>serial<TAB>model", serial and model "-" when none.
+# (one with a partition table or content: holt/src/load/layout.rs's "used"),
+# less what load never maps to a disk (holt/src/rawpart.rs's unmapped_kind:
+# a RAM disk, or a ZFS volume such as Ubuntu's keystore zd0, made inside its
+# pool): "name<TAB>bytes<TAB>serial<TAB>model", serial and model "-" when none.
 layout_info() {
     python3 -c 'import json, sys
 d = json.load(open(sys.argv[1]))
@@ -154,6 +156,8 @@ def t(v):
 print(t((d.get("host") or {}).get("hostname")) + "\t" + t((d.get("os") or {}).get("pretty_name")))
 for k in (d.get("storage") or {}).get("disks") or []:
     if k.get("partition_table") is None and k.get("content") is None:
+        continue
+    if k.get("kind") == "ram" or any(isinstance(l, str) and l.startswith("/dev/zvol/") for l in k.get("links") or []):
         continue
     print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), t(k.get("model"))]))' "$1"
 }

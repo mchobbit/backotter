@@ -952,6 +952,139 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
      its manifest has /run itself, else compare `stat` and `getfattr` of
      /run by hand.
 
+## S6 farm runs (20261210)
+
+The user said "Do it" on 2026-12-10.  Every run was from a clean export of
+HEAD in ~/backotter-work/stickstacks-wt (c74797a9 first, 01ef10a6 for the
+retests), under `cmp-run.sh --reserve` as m, WEAR_TAG
+STICKSTACKS:20261210:CELL.  No farm claim, no sync-hosts, no image built or
+published, nothing pushed.  Records are under
+~/backotter-work/stickstacks/20261210/ on each host; failure state under
+/bkoscratch/stickstacks/20261210-*.
+
+Inputs: TEST_IMG backotter-live-linux-dev.20261209.f5c0310-amd64.img,
+rustic-bko 0.12.0+backotter.7, BKO_HOLT built from HEAD (sha256 ca46dc0c
+first, 4272c2d1 for the retests).
+
+### Per track
+
+- holt-warm and t2 self-test (cinqcent, the Mac).  holt-warm PASS twice
+  (1531 then 1633 passed, 0 failed).  The self-test failed first in five
+  test files that assumed Linux (os.getxattr, /proc/meminfo, bash 3.2,
+  APFS holes, the 104-byte socket path).  Fixed in the tests, 01ef10a6.
+  Retest: self-test all ok.  One flake is left: the snapcore subtests of
+  test_vm_update.TestInGuest sometimes pass their 6 s timeout on the Mac
+  (runs take 1.7 to 5.6 s).
+- QEMU host 1 (chopin) and host 2 (cinqcent).  Both hosts gave the same
+  results.  First runs: Q5 and Q39 PASS; Q35-Q38 and Q40-Q42 FAIL.
+  Retest at 01ef10a6: Q37 PASS; the other failures are below.
+- D10 (cinqcent).  Two `ht1.sh debian13-stack` runs, c5b5bc06 against
+  9ea3cd99, both PASS on their own.  The compare first failed on its own
+  check 3 (boot-stage rewrites and source noise counted as D10's).  Fixed
+  f646ab28.  Retest on the same runs: PASS, 6 differences in the ESPs
+  (mtime), 340 from the boot stage, 11 the sources already had, 0
+  elsewhere; judge.py 0 DIFF.  **D10 cleared.**
+- D11 ubuntu26-luks (cinqcent): PASS, /boot/efi 12 paths identical bar
+  atimes.
+- D11 debian13-stack (cinqcent): PASS, /boot/efi and /boot/efi2, 14 paths
+  each, identical bar atimes.
+- D11 leap16 (cinqcent): FAIL on one difference only: the SELinux label.
+  The running side reads security.selinux dosfs_t on all 13 ESP paths (the
+  policy's genfscon label; vfat stores no xattrs); the stick records none.
+  Mode, owner, mtime, names and content match.  Needs the user's call.
+- D11 ubuntu26-raid (cinqcent): BLOCKED by F1 below; the stick made no
+  backup, so nothing was compared.
+- D11 fedora44: not applicable (a BIOS install, no vfat).  Dropped from the
+  D11 list, ab1b734c.
+
+**D11 is not cleared**: leap16 needs a decision, ubuntu26-raid waits on F1.
+
+### Fixed (on main, not pushed)
+
+- 9b63464a: `bko-holt load`'s usage names --json, so bko-stick-restore's
+  probe finds it.  Encrypted restores ran in the retest; Q42 shows the
+  TPM2 re-enrol note on its confirm screen.  A stick needs a bko-holt from
+  9b63464a or later.
+- 2df0f51c: `source close` retries a pool export that is busy right after
+  its unmounts.  ubuntu26-zfs and void-zbm-enc now close (Q35 PASS for both).
+- facadbba: bko-stick-restore leaves zvols and RAM disks out of a backup's
+  disks, so the zfsmirror restore matches by serial; Q35-Q41's D4 count
+  takes Ubuntu's keystore.
+- 7886a967: Q37's PARTIAL names /usr/bin/ld.gold, not /usr/bin (rustic_core
+  names the parent directory; worked around in bko-stick-backup), and the
+  restore finds a PARTIAL backup.  Q37 PASS on retest.
+- e6e78d00: Q38 no longer crashes (the truncate of a removed file) and
+  counts the extra disk right.
+- 7d3da2c5: Q38's log-tree prep no longer flushes the log tree away.  It
+  only looks right: see N1.
+- e8444d08: --keep-failed keeps only a failed guest's files, --keep-max
+  bounds them, Q41's clean-up always runs, the script logs its checkout.
+- f646ab28: stacks-d10-compare.py check 3 (above).
+- ab1b734c: fedora44 off the D11 list.
+- 01ef10a6: the self-test files (above).
+
+### Still failing after the retest
+
+- F1 (holt; needs the user).  `source open` does not mount the ESP copies:
+  tree_esps (holt/src/source/extra.rs ~422) gives up because the root's
+  /run is not an empty, unmounted directory.  ubuntu26-raid's root holds
+  installer leftovers in /run (Subiquity, dated 2026-08-26).  So the
+  backup refuses ubuntu26-raid (Q35, Q36, Q40, Q41) and proxmox9 (Q35).
+  Unverified because of it: esp_copy, proxmox9's boot.esps, Q36's md
+  degraded warning, Q41's disk-0 boot, the /run metadata check, D11
+  ubuntu26-raid.  Q38's ubuntu26-raid /run case refuses, but on the ESP
+  message, not on /run.  Where the copies go when /run has contents is a
+  design decision.
+- F2 (needs the user).  rocky10-raid5: md rewrites its bitmap superblock
+  (same bytes) on a read-only start and stop.  Q35, Q38 drop01, Q40.  The
+  options are in "S4-S5 code" (63cff513).
+- F6 (restore output; needs the user's OK and a judge comparison).  The
+  restore writes /.bko-holt/source-open.json into the restored root.
+  bko-stick-backup adds it with --add-file and load's restore globs leave
+  out only system.json and luks-headers.  Every Q40 restore, Q41 and Q42
+  end FAIL on it, so Q42's "Enrol again:" and Q41's "Built DEGRADED" lines
+  (printed on PASS only) are never seen, and no restored disk was booted.
+- F7 (restore output; needs the user).  leap16: ten subvolume mount-point
+  directories inside snapper snapshot 1 come back with the restore's time
+  as mtime; the snapshot's copy of /.bko-holt too.
+- N1 (holt).  btrfs log tree not refused.  On host 2 the prep's log tree
+  never reached the disk (the overlay's superblock still says log_root 0),
+  so the backup ran and passed.  The prep should check the superblock with
+  an O_DIRECT read.  Host 1 reads it as a missing refusal; settle that
+  first.
+- N2 (holt).  The zfsmirror restore's boot-loader stage (`load
+  --only-disk`) refuses the restore's own keystore zvol and its mapping as
+  "here already", exits 4 and leaves md0 and rpool open (Q40, Q41).  The
+  same rule as facadbba belongs in load's here-already check.
+- N3 (restore output; needs the user).  void-zbm-enc: the restore leaves
+  /run/bko-be in the restored root.
+- N4 (harness).  Q40 gives alpine324-luks's restore no --key-file, so it
+  stops at "no passphrase was given".
+- N5 (harness).  Q41 zfsmirror peaked at 30.0 GiB under a 17 GiB
+  reservation and filled cinqcent's /mnt/bko-ram (ENOSPC at 16:50Z; files
+  moved to /bkoscratch by hand).  drop1's restored disks stay until the
+  guest ends, outside --keep-max.  Another session may have hit ENOSPC then.
+- F12/H1 (needs the user).  STACKS names solus, the farm has solus49 (run
+  through a symlink).  solus49 is on plain disks, so v1 refuses its ESP
+  nothing mounts and esp_cbm is not reached: the open question in "S4
+  built".
+- F13/B1 (needs the user).  No gpt-auto guest: gnomeos51 has no fstab and
+  source open refuses it.  esp_gpt_auto is unverified.  Needs a guest (for
+  example Arch with systemd-boot and no ESP line) or D9 widened.
+
+### For the user
+
+- Decisions: F1 (ESP copies when /run has contents), F2 (option a or b),
+  F6, F7 and N3 (restore-output changes), the leap16 SELinux label (ignore
+  it on vfat, or record the genfs label), solus (F12) and a gpt-auto guest
+  (F13).
+- Fork follow-up: rustic_core's archiver names an unreadable file by its
+  parent directory (crates/core/src/archiver/file_archiver.rs); the fix is
+  to attach path.join(node.name()).
+- Owed after these: the fixes for N1, N2, N4, N5, the reruns, D11
+  ubuntu26-raid, then S7: the image round and the Thinkpad runs, each wipe
+  only after the user's yes (D7).
+
 ## Steps
 
 | | What | Done when | est. |
@@ -959,9 +1092,9 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
 | S1 | Spike: open and close each layer read-only in QEMU by hand | each guest's disks hash the same (sha256) before and after open, dump and close; **done 2026-12-08**, every guest held | 0.5 d |
 | S2 | `bko-holt source open` / `close` (CL8's first part; High subagent) | unit tests on fake devices; S1's hashes hold through the command; **done 2026-12-08**: every S1 guest held through the command (S2 results) | 2 d |
 | S3 | Offline dump through the stack | each S6 guest's offline dump matches its running dump, bar the running-system fields; 2026-12-08: 13 of 14 guests match (15 runs, S3 results); debian13-stack's `boot.esps` order: D10 (fstab's ESP first), approved 2026-12-08 | 1 d |
-| S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below; **code written 2026-12-09** (S4 built), farm runs pending | 1 d |
-| S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below; **code written 2026-12-09** (S5 built), farm runs pending | 1 d |
-| S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts; **cases written 2026-12-09** (Q5, Q35-Q42), farm runs pending | 1.5 d |
+| S4 | `bko-stick-backup`: the opener in place of `refuse_unhandled`, fstab's options, D3's checks, passphrase prompts (High subagent) | Q5 turns into a backup case; the refusal cases below; **code written 2026-12-09** (S4 built); farm 2026-12-10 (S6 farm runs): Q5, Q37, Q39 PASS; left: F1 (ESP copies, /run), F2 (md bitmap), N1 (btrfs log tree), solus and gpt-auto guests | 1 d |
+| S5 | `bko-stick-restore`: key files, kept headers, several disks, the re-enrol note (High subagent) | the round trips below; **code written 2026-12-09** (S5 built); farm 2026-12-10: encrypted restores run after 9b63464a, zfsmirror matches after facadbba; no round trip PASS yet: F6 (source-open.json restored), F7, N2, N3, N4 left | 1 d |
+| S6 | QEMU cases in `stick-backup-qemu.py` | every case below PASS on two pick-host hosts; **cases written 2026-12-09** (Q5, Q35-Q42); farm 2026-12-10 on chopin and cinqcent: Q5, Q37, Q39 PASS, Q35, Q36, Q38, Q40-Q42 FAIL (S6 farm runs); D10 cleared, D11 not (leap16 label, ubuntu26-raid blocked) | 1.5 d |
 | S7 | Docs, an image round, the Thinkpad runs (D7) | stick-backup.md and stick-restore-boot.md updated; each hardware run PASS | 1 d + your time |
 
 About 8 days est., in D6's order, one layer at a time.

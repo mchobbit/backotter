@@ -884,6 +884,24 @@ What is built:
   again (TPM2/FIDO2/clevis tokens, LUKS1's other keyslots).
 - Deferred, pre-existing: load creates every md array `--assume-clean`,
   RAID5/6 included (parity of never-written stripes stays wrong).
+- Open, needs your decision (farm run 2026-12-10, Q35/Q38/Q40
+  rocky10-raid5): an md array with an internal write-intent bitmap is
+  written when it starts and when it stops, read-only or not.  The kernel's
+  md-bitmap `load` and `flush` both end in `bitmap_update_sb`, which writes
+  the bitmap superblock (4 KiB after the md superblock) to every active
+  member with no read-only check, and `blockdev --setro` doesn't stop it
+  (the block layer only warns on a write to a read-only device).  The bytes
+  are the same as before (`qemu-img compare`: identical; S1's sha256 check
+  held), but each member's QEMU run overlay holds one 64 KiB cluster per
+  array.  No mdadm option or md sysfs knob avoids it (`bitmap_type=none`
+  makes the start fail).  Options: (a) assemble md over throwaway
+  device-mapper snapshots of its members (the `xfslog.rs` way, copy-on-write
+  in RAM), with the dump and the opener's document naming the real
+  partitions, not the snapshots; or (b) accept the same-bytes rewrite of md
+  bitmap superblocks: the QEMU check allows overlay writes identical to the
+  base in those ranges only, with a warning.  ubuntu26-raid and
+  debian13-stack have no bitmap (mdadm adds one only to arrays over
+  100 GB); Anaconda always adds one.
 
 Farm runs owed (all under `cmp-run.sh --reserve`, from a copy of this
 checkout at ~/backotter-work/stickstacks-wt, hosts by `pick-host`, then your

@@ -88,6 +88,10 @@ GIB = 1 << 30
 OOPS = re.compile(rb"Oops:|BUG: |blocked for more than \d+ seconds|soft lockup - CPU|Call Trace:|Fatal trap \d|"
                   rb"(?:^|\] )panic: |uvm_fault\(|kernel page fault", re.M)
 CHECK_LINE = re.compile(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n")
+# The platforms' checks of the console on the screen (and DragonFly's root shells on ttyv1-7):
+# with vga none there is no screen, so their FAIL is noted, not counted (every other check is).
+SCREEN_CHECKS = {"console-screen"}
+SCREEN_CHECKS_OF = {"dragonfly": {"console-screen", "root-shells"}}
 
 # The guest's CPU count and memory, and its kernel log, per platform (typed in the root shell
 # by boot-test.py's `check NAME 'CMD'`: CMD runs under sh -c, so no single quote in it).
@@ -406,11 +410,14 @@ def failure_line(log, failure):
     return log[a:b if b >= 0 else len(log)].decode(errors="replace").strip()[:200]
 
 
-def judge(hw, plat, ok, boot_out, log, blank_written, failure):
+def judge(hw, plat, ok, boot_out, log, blank_written, failure, notes=None):
     """(verdict, why, checks) of one profile boot.  verdict PASS or FAIL (the expected
-    verdict is the caller's); WHY: one line, the first cause."""
+    verdict is the caller's); WHY: one line, the first cause.  Under vga none the screen's
+    checks (SCREEN_CHECKS) that fail go to NOTES (a list), not WHY."""
     checks = {n.decode(errors="replace"): (r == b"ok", d.decode(errors="replace").strip())
               for n, r, d in CHECK_LINE.findall(log)}
+    excused = SCREEN_CHECKS_OF.get(plat, SCREEN_CHECKS) if hw.get("vga") == "none" else set()
+    notes = [] if notes is None else notes
     why = []
     for line in boot_out.splitlines():
         if line.startswith("ro-boot-zoo: FAIL"):
@@ -425,7 +432,7 @@ def judge(hw, plat, ok, boot_out, log, blank_written, failure):
         if m and not m[2].startswith("low memory"):
             if m[2].startswith("no match for"):
                 tail = [x for x in log.decode(errors="replace").splitlines() if x.strip()]
-                why.append("no menu, login or prompt within the timeout; the console's last line: "
+                why.append("timed out waiting on the console (the menu, a prompt or a check's line); its last line: "
                            + (repr(tail[-1].strip()[:120]) if tail else "(none)"))
             else:
                 why.append(m[2])
@@ -439,13 +446,17 @@ def judge(hw, plat, ok, boot_out, log, blank_written, failure):
     elif checks:
         why.append("l1-hw: not typed (the checks stopped early)")
     for n, (good, d) in checks.items():
-        if not good:
+        if not good and n in excused:
+            notes.append(f"check {n} FAIL under vga none (no screen): not counted")
+        elif not good:
             why.append(f"check {n} FAIL: {d[:160]}")
     for line in oops_lines(log):
         why.append(f"console: {line}")
     if not checks and not why:
         why.append("no checks ran")
-    if ok and not why:
+    if not why and (ok or notes):
+        # (boot-test.py's own verdict counts every check: a FAIL it gave for an excused check
+        # alone, with the checks all typed, the zoo and the console clean, is a PASS here)
         return "PASS", "", checks
     if not why:
         why.append("boot-test.py said FAIL")
@@ -577,13 +588,14 @@ class Runner:
         except OSError:
             log = b""
         bo = read_text(os.path.join(d, "boot.out"))
+        notes = []
         if not res:
             v, why, checks = "FAIL", f"the boot step exited {rc} with no result: {last_line(bo)}", {}
         else:
             v, why, checks = judge(hw, self.a.platform, res.get("ok"), bo, log, res.get("blank_written"),
-                                   self.bt.FAILURE)
+                                   self.bt.FAILURE, notes)
         hwc = checks.get("l1-hw")
-        return {"verdict": v, "why": why, "seconds": res.get("seconds"), "rc": rc, "hw": hw,
+        return {"verdict": v, "why": why, "seconds": res.get("seconds"), "rc": rc, "hw": hw, "notes": notes,
                 "guest": hwc[1] if hwc else None, "dir": os.path.basename(d),
                 "zoo": next((ln for ln in bo.splitlines() if ln.startswith("ro-boot-zoo:")), None)}
 
@@ -649,6 +661,8 @@ def line_of(plat, key, rec):
         s += f": {rec['why']}"
     if rec.get("seconds") is not None:
         s += f" [{rec['seconds']} s]"
+    for n in rec.get("notes") or ():
+        s += f"; note: {n}"
     return s
 
 

@@ -246,7 +246,8 @@ class Judge(unittest.TestCase):
         self.assertEqual(why, "boot FAILED: [    1.2] Kernel panic - not syncing: Out of memory and no killable "
                               "processes...")
         v, why, _ = l1.judge(hw(), "linux", False, "uefi: no match for [b'x'] (see x.log)\n", b"GRUB loading\nerror: out of memory\n", 0, self.F)
-        self.assertEqual(why, "no menu, login or prompt within the timeout; the console's last line: 'error: out of memory'")
+        self.assertEqual(why, "timed out waiting on the console (the menu, a prompt or a check's line); its last line: "
+                              "'error: out of memory'")
         v, why, _ = l1.judge(hw(cpus=4), "linux", False, "ro-boot-zoo: FAIL p3 (ntfs) 2 blocks\n", self.OK, 0, self.F)
         self.assertEqual(why, "ro-boot-zoo: FAIL p3 (ntfs) 2 blocks")
         v, why, _ = l1.judge(hw(cpus=4), "linux", True, "", self.OK, 4096, self.F)
@@ -258,6 +259,17 @@ class Judge(unittest.TestCase):
         self.assertEqual(why, "check kernel FAIL: Linux 6.8")
         v, why, _ = l1.judge(hw(), "linux", False, "", b"", 0, self.F)
         self.assertEqual((v, why), ("FAIL", "no checks ran"))
+
+    def test_screen_checks_under_vga_none_are_noted_not_counted(self):
+        log = self.OK + b"BKO-CHECK console-screen FAIL \nBKO-CHECK root-shells FAIL \n"
+        notes = []
+        v, why, _ = l1.judge(hw(cpus=4, vga="none"), "dragonfly", False, "", log, 0, self.F, notes)
+        self.assertEqual((v, why), ("PASS", ""))
+        self.assertEqual(len(notes), 2)
+        v, why, _ = l1.judge(hw(cpus=4, vga="none"), "freebsd", False, "", log, 0, self.F)
+        self.assertEqual((v, why), ("FAIL", "check root-shells FAIL: "))   # (only DragonFly's root shells)
+        v, why, _ = l1.judge(hw(cpus=4, vga="std"), "dragonfly", False, "", log, 0, self.F)
+        self.assertEqual((v, why), ("FAIL", "check console-screen FAIL: "))
 
     def test_an_echoed_typed_line_is_not_a_console_oops(self):
         typed = ("check " + l1.guest_lines("netbsd").splitlines()[1].split(" ", 1)[1]).encode()

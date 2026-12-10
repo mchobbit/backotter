@@ -1072,7 +1072,7 @@ enum OutKind {
     /// The character device /dev/null is (its rdev).
     Null,
     Block,
-    /// Any other character device: a disk on FreeBSD and DragonFly, a raw
+    /// Any other character device: a disk on `FreeBSD` and `DragonFly`, a raw
     /// /dev/rsd0c or /dev/rdsk/* node, a tape, a serial line that isn't a
     /// terminal.
     Device,
@@ -1183,7 +1183,7 @@ fn out_seen(out: &str) -> Result<bool, String> {
 /// Only what OUT may be is written (the user's decision, 2026-12-06): a
 /// regular file that is OUT's own, a pipe, a socket, a terminal or
 /// /dev/null.  Refused: a block device, any other character device (a
-/// FreeBSD or DragonFly disk, a raw disk node elsewhere), anything else
+/// `FreeBSD` or `DragonFly` disk, a raw disk node elsewhere), anything else
 /// (a directory), and a regular file that isn't OUT's own (through a
 /// link, a name swapped while it was opened, or /dev/stdout with that
 /// descriptor on a file), or OUT's own with other hard links (the user's
@@ -1641,7 +1641,10 @@ pub(crate) mod tests {
             out_kind(&std::fs::metadata("/dev/null").unwrap()),
             OutKind::Char
         );
-        assert_eq!(out_kind(&std::fs::metadata(t.root()).unwrap()), OutKind::Other);
+        assert_eq!(
+            out_kind(&std::fs::metadata(t.root()).unwrap()),
+            OutKind::Other
+        );
         // (A long temporary path can be past a socket name's limit.)
         let sock = t.p("/sock");
         if let Ok(_l) = std::os::unix::net::UnixListener::bind(&sock) {

@@ -226,8 +226,8 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             } else {
                 // The directories above it are asked first, before
                 // anything is made under them, and again once it is.
-                let stop = std::fs::canonicalize(sys.root())
-                    .unwrap_or_else(|_| sys.root().to_path_buf());
+                let stop =
+                    std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
                 safe_ancestors(&p, &stop)
                     .and_then(|()| {
                         std::fs::DirBuilder::new()
@@ -321,7 +321,7 @@ fn own_private_dir(p: &std::path::Path) -> std::io::Result<()> {
 
 /// Whether the directories above P (the header files' directory, itself
 /// `own_private_dir`'s) are safe to keep key material under, as sshd's
-/// StrictModes asks of a key file's (the user's decision, 2026-12-06):
+/// `StrictModes` asks of a key file's (the user's decision, 2026-12-06):
 /// each directory on P's canonical path above it, up to STOP (Sys's
 /// root, canonical: / on a running system; with --sysroot DIR, DIR) and
 /// STOP included, is owned by root or bko-holt's effective user, writable
@@ -366,7 +366,9 @@ fn ancestor_fault(uid: u32, mode: u32, me: u32) -> Option<String> {
             "sticky (mode {perm:04o}: anyone may make a name there, as in /tmp)"
         ))
     } else if uid != 0 && uid != me {
-        Some(format!("owned by uid {uid}, neither root nor bko-holt's {me}"))
+        Some(format!(
+            "owned by uid {uid}, neither root nor bko-holt's {me}"
+        ))
     } else if perm & 0o022 != 0 {
         Some(format!("writable by its group or others (mode {perm:04o})"))
     } else {
@@ -791,44 +793,15 @@ mod tests {
         }
     }
 
-    /// The directories above --luks-header-dir, as sshd's StrictModes asks
-    /// (the user's decision, 2026-12-06): a sticky one (even /tmp), one
-    /// its group or others may write, or (as root) another user's, on the
-    /// canonical path, a link's target's included, is named and refused
-    /// before anything is made; nothing is made under it.
-    #[test]
-    fn header_dir_ancestors_strict_modes() {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(ancestor_fault(0, 0o40755, 1000), None);
-        assert_eq!(ancestor_fault(1000, 0o40700, 1000), None);
-        assert_eq!(
-            ancestor_fault(0, 0o41777, 1000).as_deref(),
-            Some("sticky (mode 1777: anyone may make a name there, as in /tmp)")
-        );
-        assert_eq!(
-            ancestor_fault(0, 0o41755, 0).as_deref(),
-            Some("sticky (mode 1755: anyone may make a name there, as in /tmp)")
-        );
-        assert_eq!(
-            ancestor_fault(65534, 0o40755, 1000).as_deref(),
-            Some("owned by uid 65534, neither root nor bko-holt's 1000")
-        );
-        assert_eq!(
-            ancestor_fault(1000, 0o40775, 1000).as_deref(),
-            Some("writable by its group or others (mode 0775)")
-        );
-        assert_eq!(
-            ancestor_fault(0, 0o40757, 1000).as_deref(),
-            Some("writable by its group or others (mode 0757)")
-        );
-        let t = Tree::new("luksheader-ancestors");
+    /// A disk vda whose vda5 is the 1 MiB LUKS2 sample, in T's /dev.
+    fn vda5_disks(t: &Tree) -> Vec<Value> {
         let img = crate::probe::luks::sample::luks2(
             "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a",
             "ubuntu-data-enc",
         );
         t.file("/dev/vda5", &img);
-        let c = crate::probe::probe_all(&crate::bytes::MemSource(img.clone()))[0].to_json();
-        let disks = vec![
+        let c = crate::probe::probe_all(&crate::bytes::MemSource(img))[0].to_json();
+        vec![
             Obj::new()
                 .set("name", "vda")
                 .set(
@@ -842,7 +815,45 @@ mod tests {
                     ],
                 )
                 .build(),
-        ];
+        ]
+    }
+
+    /// The directories above --luks-header-dir, as sshd's `StrictModes` asks
+    /// (the user's decision, 2026-12-06): a sticky one (even /tmp), one
+    /// its group or others may write, or (as root) another user's, on the
+    /// canonical path, a link's target's included, is named and refused
+    /// before anything is made; nothing is made under it.
+    #[test]
+    fn header_dir_ancestors_strict_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let sticky = "sticky (mode 1777: anyone may make a name there, as in /tmp)";
+        let gw = "writable by its group or others (mode 0775)";
+        let ow = "writable by its group or others (mode 0757)";
+        let s1755 = "sticky (mode 1755: anyone may make a name there, as in /tmp)";
+        let nobody = "owned by uid 65534, neither root nor bko-holt's 1000";
+        for (uid, mode, me, why) in [
+            (0, 0o40755, 1000, None),
+            (1000, 0o40700, 1000, None),
+            (0, 0o41777, 1000, Some(sticky)),
+            (0, 0o41755, 0, Some(s1755)),
+            (65534, 0o40755, 1000, Some(nobody)),
+            (1000, 0o40775, 1000, Some(gw)),
+            (0, 0o40757, 1000, Some(ow)),
+        ] {
+            let got = ancestor_fault(uid, mode, me);
+            assert_eq!(got.as_deref(), why, "{uid} {mode:o}");
+        }
+        let t = Tree::new("luksheader-ancestors");
+        let disks = vda5_disks(&t);
+        let new_sys = || {
+            Sys::new(
+                t.root(),
+                Box::new(Backup {
+                    root: t.root().to_path_buf(),
+                }),
+                true,
+            )
+        };
         let mode = |d: &str, m: u32| {
             std::fs::create_dir_all(t.p(d)).unwrap();
             std::fs::set_permissions(t.p(d), std::fs::Permissions::from_mode(m)).unwrap();
@@ -853,9 +864,6 @@ mod tests {
         mode("/ow/deep", 0o700);
         std::os::unix::fs::symlink(t.p("/sticky"), t.p("/via")).unwrap();
         let real = |d: &str| std::fs::canonicalize(t.p(d)).unwrap().display().to_string();
-        let sticky = "sticky (mode 1777: anyone may make a name there, as in /tmp)";
-        let gw = "writable by its group or others (mode 0775)";
-        let ow = "writable by its group or others (mode 0757)";
         let mut dirs = vec![
             ("/sticky/hdr", real("/sticky"), sticky.to_string()),
             ("/sticky/a/b/hdr", real("/sticky"), sticky.to_string()),
@@ -873,16 +881,12 @@ mod tests {
                 "owned by uid 65534, neither root nor bko-holt's 0".to_string(),
             ));
         } else {
-            eprintln!("header_dir_ancestors_strict_modes: not root, another user's directory not tried");
+            eprintln!(
+                "header_dir_ancestors_strict_modes: not root, another user's directory not tried"
+            );
         }
         for (d, at, why) in dirs {
-            let sys = Sys::new(
-                t.root(),
-                Box::new(Backup {
-                    root: t.root().to_path_buf(),
-                }),
-                true,
-            );
+            let sys = new_sys();
             let opts = Options {
                 keep: vec!["vda5".into()],
                 dir: Some(d.into()),
@@ -901,13 +905,7 @@ mod tests {
         // (the 1 MiB sample is then refused as not whole, as in
         // `captures_luks2_only`).
         mode("/gw", 0o755);
-        let sys = Sys::new(
-            t.root(),
-            Box::new(Backup {
-                root: t.root().to_path_buf(),
-            }),
-            true,
-        );
+        let sys = new_sys();
         let opts = Options {
             keep: vec!["vda5".into()],
             dir: Some("/gw/hdr".into()),

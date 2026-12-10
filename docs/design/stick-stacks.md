@@ -894,9 +894,14 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
    only with ovlorigin's `open_tree_sees_beneath` gated to Linux), then
    `testvm/test2/t2 self-test`.
 2. The QEMU cases, on two hosts (S6):
-   `python3 stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
+   `cmp-run.sh --reserve 17 8 python3
+   $HOME/backotter-work/stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
    ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks
-   /mnt/bko-ram/stacks --holt BKO_HOLT --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42`.
+   /mnt/bko-ram/stacks --holt BKO_HOLT --keep-failed --keep-max 8
+   --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42` (the script by its absolute
+   path: cmp-run.sh runs CMD in ~/backotter-work; one guest's files peak at
+   7.4 GiB with the bases, and --keep-failed keeps a failed guest's only,
+   at most --keep-max GiB in all: the script's docstring).
    Each must PASS; besides each case's own checks, look at:
    - Q35: proxmox9 lists each ESP once in boot.esps; ubuntu26-raid has its
      `esp_copy`; vanilla3 `abroot_init`; solus `esp_cbm` (or v1's refusal on

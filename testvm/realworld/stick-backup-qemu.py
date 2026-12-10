@@ -2,7 +2,7 @@
 """Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q42 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
-                            [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed]
+                            [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
                             [--vms DIR] [--stack-guests G1,G2,...] [--roundtrip-guests G1,G2,...]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a plain UEFI test
@@ -194,13 +194,24 @@ it, and that README.txt has --only-disk exactly when its load takes it.
 Each case's disk images and overlays are deleted as soon as it ends, pass or
 fail, and the shared bases (the stick copies) once their last case has run;
 its logs (*.out, console-*.log, ssh-*.log, results.txt) stay.  --keep-failed
-keeps a failed case's files, and then every base too (its overlays need
-them).  The run's peak use of WORK_DIR (allocated bytes, sampled every 2 s) is
-logged at the end: a full run peaked at 15.3 GiB, in Q10 (2026-12-06), so
-run it under `cmp-run.sh --reserve 17 8` (docs/design/stick-backup.md, "RAM
-disk").  A run of only the cases that use neither (each base is made only for
-the cases that use it) needs less: Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at
-2.9 GiB (2026-12-06).
+keeps a failed case's files (in Q35, Q36, Q40 and Q41, a failed guest's
+only: a guest that passes after one that failed is freed), and then every
+base too (its overlays need them).  What it keeps adds up over the run:
+--keep-max GIB bounds it (a failure that would take it past GIB is freed as a
+pass is, with a "not kept" line).  The run's peak use of WORK_DIR (allocated
+bytes, sampled every 2 s) is logged at the end: a full run peaked at 15.3
+GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
+(docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
+neither (each base is made only for the cases that use it) needs less:
+Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
+cases (Q5, Q35-Q42) hold one guest's files at a time: one guest at most 7.4
+GiB with the bases (Q40 leap16, 2026-12-10), so `--reserve 9 8` without
+--keep-failed, and with it `--reserve D 8` and `--keep-max` D - 9 (`--reserve
+17 8 ... --keep-failed --keep-max 8`).
+
+Give cmp-run.sh this script by its absolute path: `cmp-run.sh --reserve` runs
+CMD in ~/backotter-work, so a relative path runs that tree's copy (the
+farm's sync), not the checkout meant.  The run logs which checkout it is.
 """
 
 from __future__ import annotations
@@ -303,17 +314,38 @@ class Janitor:
         if gone:
             log(f"   freed {freed / 2**30:.1f} GiB: {' '.join(gone)}")
 
-    def done(self, cases: tuple[str, ...], *patterns: str) -> None:
-        """CASES have ended: deletes WORK_DIR's files matching PATTERNS (never a base),
-        unless --keep-failed and one of CASES failed."""
+    def mark(self, *cases: str) -> dict[str, int]:
+        """The failures CASES have so far: done's SINCE, for a part of a case (one guest
+        of Q35-Q41), so that only that part's own failures keep its files."""
+        return {c: len(self.res.fails.get(c, [])) for c in cases}
+
+    def _bytes(self, paths: list[str]) -> int:
+        n = 0
+        for p in paths:
+            try:
+                n += os.lstat(p).st_blocks * 512
+            except OSError:
+                pass
+        return n
+
+    def done(self, cases: tuple[str, ...], *patterns: str, since: dict[str, int] | None = None) -> None:
+        """CASES (or, with SINCE from mark(), the part of them since the mark) have ended:
+        deletes WORK_DIR's files matching PATTERNS (never a base, nor a file an earlier
+        part kept), unless --keep-failed and one of CASES failed (since the mark).
+        --keep-max: files that would take what is kept past it are deleted all the same."""
+        kept = set(self.kept)
         paths = sorted({p for pat in patterns for p in glob.glob(os.path.join(self.a.work, pat))
-                        if os.path.basename(p) not in BASES})
-        failed = [c for c in cases if self.res.fails.get(c)]
-        if failed and self.a.keep_failed:
-            if paths:
+                        if os.path.basename(p) not in BASES and p not in kept})
+        failed = [c for c in cases if len(self.res.fails.get(c, [])) > (since or {}).get(c, 0)]
+        if failed and self.a.keep_failed and paths:
+            limit = getattr(self.a, "keep_max", None)
+            if limit is not None and self._bytes(self.kept + paths) > limit * 2**30:
+                log(f"   not kept for {','.join(failed)}: over --keep-max {limit:g} GiB "
+                    f"({self._bytes(self.kept) / 2**30:.1f} GiB kept already)")
+            else:
                 log(f"   kept for {','.join(failed)} (--keep-failed): {' '.join(os.path.basename(p) for p in paths)}")
-            self.kept += paths
-            return
+                self.kept += paths
+                return
         self._rm(paths)
 
     def bases_done(self, *names: str) -> None:
@@ -770,8 +802,15 @@ def main() -> int:
     ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
                     "(its repo) and the test password to SAVE_REPOS/<guest> (stacks-d11-compare.py's --stick)")
     ap.add_argument("--keep-failed", action="store_true",
-                    help="keep a failed case's disk images and overlays (and the bases) for debugging")
+                    help="keep a failed case's disk images and overlays (and the bases) for debugging; "
+                    "in Q35-Q41 only the failed guest's")
+    ap.add_argument("--keep-max", type=float, metavar="GIB",
+                    help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
+                    "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve")
     a = ap.parse_args()
+    log(f"this checkout: {REPO}")
+    if a.keep_max is not None and not a.keep_failed:
+        ap.error("--keep-max needs --keep-failed")
     a.holt_only_disk = False
     if a.holt:
         a.holt = os.path.abspath(a.holt)
@@ -2915,8 +2954,9 @@ def q35(a: argparse.Namespace, res: Results) -> None:
     document, LUKS2 headers and D9's filesystems in the snapshot."""
     want = dict(STACKS)
     for g in (a.stack_guests.split(",") if a.stack_guests else [g for g, _ in STACKS]):
+        m = JANITOR.mark("Q35")
         stack_run(a, res, "Q35", g, want_extra=want.get(g, ()))
-        JANITOR.done(("Q35",), f"q35-{g}-*.qcow2")
+        JANITOR.done(("Q35",), f"q35-{g}-*.qcow2", since=m)
 
 
 def q36(a: argparse.Namespace, res: Results) -> None:
@@ -2928,12 +2968,13 @@ def q36(a: argparse.Namespace, res: Results) -> None:
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (1,)),
             ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (0,)),
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (0,))):
+        m = JANITOR.mark("Q36")
         facts, out = stack_run(a, res, "Q36", g, drop=drop)
         who = f"{g}-drop{drop[0]}"
         res.check("Q36", re.search(words, out) is not None, f"{who}: the warning before the backup ({words!r})")
         res.check("Q36", "backed up from a DEGRADED array or pool" in out, f"{who}: the warning again after the result")
         res.check("Q36", any(t.startswith("degraded:") for t in facts.get("tags") or []), f"{who}: tagged degraded:NAME")
-        JANITOR.done(("Q36",), f"q36-{g}-*.qcow2")
+        JANITOR.done(("Q36",), f"q36-{stack_who(g, drop)}-*.qcow2", since=m)
 
 
 # Q37: which disk sector holds a file's data.  The opener mounts rocky10-lvm's root; the
@@ -3467,12 +3508,47 @@ def q40(a: argparse.Namespace, res: Results) -> None:
     for g in (a.roundtrip_guests.split(",") if a.roundtrip_guests else ROUNDTRIP):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
+        m = JANITOR.mark(case)
         facts, _ = rt_backup(a, res, case, g, baseline=True)
         before = f"{w}/q40-{g}-before.tsv"
         if facts.get("id"):
             rt_restore(a, res, case, g, before_tsv=before if os.path.exists(before) else None,
                        before_root=f"{w}/q40-{g}-root-before.json")
-        JANITOR.done((case,), f"q40-{g}-*.qcow2", f"q40-{g}-*.fd", f"q40-{g}-*.tsv", f"q40-{g}-root-*.json")
+        JANITOR.done((case,), f"q40-{g}-*.qcow2", f"q40-{g}-*.fd", f"q40-{g}-*.tsv", f"q40-{g}-root-*.json",
+                     since=m)
+
+
+def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tuple[str, ...],
+              part: tuple[str, ...]) -> None:
+    """Q41 for guest G: its backups and restores (q41's docstring)."""
+    facts, _ = rt_backup(a, res, case, g, drop=(1,))
+    if not facts.get("id"):
+        return
+    n = len(spike().guest_disks(os.path.join(a.vms, g), g))
+
+    def checks(pats: tuple[str, ...], degraded: bool, who: str):
+        def f(text: str) -> None:
+            for p in pats:
+                res.check(case, re.search(p, text) is not None, f"{who}: the restored guest shows {p!r}")
+            if not degraded:
+                res.check(case, "DEGRADED" not in text and "_" not in "".join(re.findall(r"\[[U_]+\]", text)),
+                          f"{who}: nothing degraded in /proc/mdstat or zpool status")
+        return f
+    out = rt_restore(a, res, case, g, drop=(1,), pre="1\n",
+                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                     booted=checks(whole, False, f"{g} whole"))
+    res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
+    rt_restore(a, res, case, g, drop=(1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
+               want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
+               booted=checks(part, True, f"{g} degraded"))
+    # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
+    # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
+    # boots with /boot/efi mounted.
+    facts, _ = rt_backup(a, res, case, g, drop=(0,))
+    if facts.get("id"):
+        rt_restore(a, res, case, g, drop=(0,), pre="1\n",
+                   want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                   booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
 
 
 def q41(a: argparse.Namespace, res: Results) -> None:
@@ -3487,35 +3563,10 @@ def q41(a: argparse.Namespace, res: Results) -> None:
             ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"), (r"\[2/1\] \[U_\]", r"state: ONLINE"))):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
-        facts, _ = rt_backup(a, res, case, g, drop=(1,))
-        if not facts.get("id"):
-            continue
-        n = len(spike().guest_disks(os.path.join(a.vms, g), g))
-
-        def checks(pats: tuple[str, ...], degraded: bool, who: str):
-            def f(text: str) -> None:
-                for p in pats:
-                    res.check(case, re.search(p, text) is not None, f"{who}: the restored guest shows {p!r}")
-                if not degraded:
-                    res.check(case, "DEGRADED" not in text and "_" not in "".join(re.findall(r"\[[U_]+\]", text)),
-                              f"{who}: nothing degraded in /proc/mdstat or zpool status")
-            return f
-        out = rt_restore(a, res, case, g, drop=(1,), pre="1\n",
-                         want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                         booted=checks(whole, False, f"{g} whole"))
-        res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
-        rt_restore(a, res, case, g, drop=(1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
-                   want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
-                   booted=checks(part, True, f"{g} degraded"))
-        # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
-        # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
-        # boots with /boot/efi mounted.
-        facts, _ = rt_backup(a, res, case, g, drop=(0,))
-        if facts.get("id"):
-            rt_restore(a, res, case, g, drop=(0,), pre="1\n",
-                       want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                       booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
-        JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd")
+        m = JANITOR.mark(case)
+        q41_guest(a, res, case, g, whole, part)
+        # (Its files go even when its first backup gave no id.)
+        JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd", since=m)
 
 
 # A systemd-tpm2 token on a keyslot of its own beside the passphrase's (a new random key

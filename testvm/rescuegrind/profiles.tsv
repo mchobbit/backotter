@@ -35,3 +35,5 @@ profile	p18	bios	floor+256	1	q35	virtio	none	std	pass	all
 profile	p19	uefi	floor	16	q35	virtio	failing	none	pass	all
 profile	p20	uefi	4096	4	pc	virtio	blank	none	pass	all
 profile	bad-ram	bios	96	2	default	default	none	std	fail	linux	far below the floor: must FAIL, with a clear line
+unsupported	freebsd	bus=xhci	FreeBSD 15.1's umass reads QEMU's USB stick on xHCI garbled (bad CSW signature; boot-test.py's USB_CONTROLLER note): the root never mounts, "Retrying command, 0 more tries remain" (RG1-3 p01-p03, bios and uefi, pc and q35)
+unsupported	dragonfly	bus=xhci	DragonFly 6.4's xHCI enumerates no QEMU USB device (boot-test.py's MACHINE note): mountroot> and "Root mount failed" (RG1-3 p01 pc, p02 and p03 q35). On q35 with EHCI, SATA or NVMe it boots (p08, p10-p12)

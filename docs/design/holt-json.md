@@ -6287,6 +6287,16 @@ Built 2026-12-07 (RT10N_FIX).
      the run's WORK directory is.  bko-rescue's own reads of the
      repository (`cat config`, `snapshots`, rescue/src/app/repo.rs)
      don't yet (open: the user's call).
+   - Restore output unchanged (2026-12-10, cinqcent, HoltTest1
+     `debian13`, ht1.sh by hand): run `bkoep-before` with holt-bin's
+     bko-holt 744132fcfab6 and run `bkoep-after` with this change's
+     build (b4f3ed5822f1, `HT_HOLT`), the same rustic-bko (bko-bin
+     mx25holes1): both PASS, fsmeta "0 differences, 346 from the boot
+     stage" each, and their fsmeta-compare.txt, fsjudge.txt and
+     judge.txt identical; the after run's restore ran `rustic-bko -P
+     /run/bko-holt/archiver-profile.toml ...`, logged `[INFO] using
+     config /run/bko-holt/archiver-profile.toml`, no `[WARN]`.  Records
+     in cinqcent:/bkoscratch/holttest1d/bkoep-{before,after}/debian13.
    - Unit tests: fake archivers that record their argv (luksfetch.rs,
      snaplayout.rs, json_cli.rs: `-P` first, the file there and empty
      while it runs, gone after; exec.rs: the dry run's archiver, the

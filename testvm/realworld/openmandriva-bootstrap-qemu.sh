@@ -1,0 +1,495 @@
+#!/usr/bin/env bash
+# Rehearse openmandriva-bootstrap.sh end to end in QEMU: the rescue stick
+# installs OpenMandriva Lx ROME 26.09 (Plasma 6 Wayland) onto a blank NVMe
+# disk the way its Calamares 3.4.3 does "Erase disk" with "Encrypt system",
+# from the ISO on a fake mybig512; then that disk boots GRUB (no shim) by the
+# NVRAM entry grub2-install made, the passphrase typed at GRUB's prompt only
+# (the initramfs opens root from /crypto_keyfile.bin); then BackShot1's
+# bs1-adopt, which can only record this install as attended (family A, for
+# GRUB opening /boot inside LUKS1: bs1-luks's reason is grub_luks_reason's;
+# docs/design/openmandriva.md).  On a KVM host, through QEMU's user network
+# (the install needs none: everything comes from the ISO):
+#
+#   openmandriva-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+#
+# TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
+# written); ISO
+# OpenMandrivaLx.rolling-snapshot.20260927.4765-plasma6wayland.x86_64.iso (its
+# sha256 is checked by openmandriva-bootstrap.sh).  Everything is written in
+# WORK_DIR: the stick's copy (with a fresh key added by stick/add-ssh-key.sh),
+# a 40 GiB NVMe disk (serial BKOOMVTEST), a fake mybig512 (USB, GPT, one
+# 12 GiB XFS partition labelled mybig512, as the Thinkpad's), OVMF's
+# variables, keys, console logs.  The drive is staged over SSH as mybig512
+# is: the ISO and the script in backshot1/openmandriva/, the keys in
+# backshot1/keys/ with a fresh disk-passphrase (24 lower-case letters and
+# digits; no final newline, as BackShot1 keeps it).  The firmware is OVMF's
+# Secure Boot build with an empty store, so Secure Boot is off but
+# supported, as on the Thinkpad (OpenMandriva's GRUB is unsigned: it would
+# not boot with Secure Boot on).  8 GiB of RAM, as the Thinkpad has.  Three
+# boots:
+#
+#   rescue     the stick, the blank disk and the drive:
+#              openmandriva-bootstrap.sh; then the teardown: nothing of the
+#              disk or /run/bko-openmandriva still mounted, in any process's
+#              mount namespace, no LUKS mapping left open, no loop device
+#              left on the ISO or its squashfs, an NVRAM entry for
+#              \EFI\OpenMandriva_Lx_[GRUB]\grubx64.efi, and the drive
+#              unmounts
+#   omv        the disk and the drive, from NVRAM.  GRUB's prompt is on
+#              OVMF's console, which QEMU's serial carries: console-boot.py
+#              types the passphrase there, and nothing else is typed: root's
+#              SSH answering with the fixed host key shows the initramfs
+#              asked nothing.  Then the boot finished with no failed unit,
+#              the firmware booted \EFI\OpenMandriva_Lx_[GRUB]\grubx64.efi,
+#              and the installer's layout: the ESP (GPT name EFI, 300 MiB at
+#              2 MiB) vfat at /boot/efi, / ext4 on /dev/mapper/luks-<R>
+#              (LUKS1, GPT name root, two key slots: the passphrase and
+#              /crypto_keyfile.bin), ending at the 4 KiB boundary at or
+#              before the disk's end less 67 sectors, no swap but the
+#              image's zram0, /tmp a tmpfs;
+#              fstab's and crypttab's lines; GRUB's command line,
+#              GRUB_ENABLE_CRYPTODISK=y, GRUB_DISTRIBUTOR 'openmandriva';
+#              EFI/OpenMandriva_Lx_[GRUB]/grubx64.efi and its copy as
+#              EFI/BOOT/bootx64.efi; the initramfs (/boot/initrd-K.img) with
+#              the key file; no installer or live session left; the user
+#              tester (wheel); spice-vdagent kept (sys_vendor QEMU: the post
+#              script keeps it); sshd.socket and avahi-daemon enabled.  Then
+#              BackShot1's scripts staged on the drive as `backshot1 stage`
+#              does (bs1.conf: omvtest, BKOOMVTEST, mybig512); bs1-adopt
+#              (sshd -T lets root in by key; the record family A, dracut,
+#              the volume own, GRUB's reason; crypttab as the installer left
+#              it); bs1-adopt again (nothing changed); the passphrase in
+#              neither log
+#   omv-nodrive  the disk alone, typed as above: it answers, no unit
+#              failed, and bs1-verify --unlock says UNLOCK=attended; the
+#              passphrase in no file of /etc, /root, /var/log or /boot
+#
+# No drive boot: with family A the drive unlocks nothing (backshot1's cycle
+# refuses an attended run; the restore is done by hand, as Manjaro's, Q4OS's
+# and Mocaccino's GRUB cryptodisk were).
+#
+# DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
+# cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
+# hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
+# isn't ../../stick's.  PORT (default 3021, which no other bootstrap
+# rehearsal takes) must be free on 127.0.0.1; vm() checks it.
+#
+# Run it under `cmp-run.sh --reserve 8 12` with WEAR_TAG=openmandriva:rehearse,
+# WORK_DIR on /mnt/bko-ram and DISK_DIR the run's own dir on /bkoscratch
+# (never /bkoscratch itself: the disk is DISK_DIR/internal.qcow2, a name
+# other rehearsals use, removed and made anew), e.g.
+#   cd /mnt/bko-ram && WEAR_TAG=openmandriva:rehearse DISK_DIR=/bkoscratch/openmandriva-wt \
+#     ~/backotter-work/cmp-run.sh --reserve 8 12 \
+#     ~/backotter-work/openmandriva-wt/testvm/realworld/openmandriva-bootstrap-qemu.sh \
+#     TEST_IMG ISO /mnt/bko-ram/openmandriva-wt
+# on a host `pick-host --reserve 8 12` gives
+# (estimates, as Q4OS's: QEMU's 8 GiB and its overhead; in WORK_DIR the
+# stick's copy and the fake mybig512 holding a copy of the 3.8 GB ISO; the
+# 40G qcow2 on DISK_DIR).  This script can't tell whether it runs under a
+# reservation.
+#
+# Prints PASS and exits 0 if all of that held, after deleting the bulk (the
+# stick's copy and overlay, the fake mybig512, the NVMe disk; logs, screens
+# and keys stay).  On a failure all of it stays: move WORK_DIR to
+# /bkoscratch (DISK_DIR is there already).
+
+# shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
+set -euo pipefail
+IMG=${1:?usage: openmandriva-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]}
+ISO=${2:?}
+W=${3:?}
+PORT=${4:-3021}                  # a default no other bootstrap rehearsal uses (2026-12-11); vm() checks it is free
+HERE=$(cd "$(dirname "$0")" && pwd)
+OVMF=/usr/share/OVMF
+SERIAL=BKOOMVTEST HOST=omvtest
+TDEV=nvme0n1 SIZE=40G           # the target disk
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
+P=$B/backshot1/openmandriva
+KD=$B/backshot1/keys
+EFI_ID='OpenMandriva_Lx_[GRUB]'
+NV_RE='EFI.OpenMandriva_Lx_.GRUB..grubx64.efi'   # efibootmgr's path, as a pattern
+export PATH=$PATH:/usr/sbin:/sbin
+fails=()
+die() { echo "openmandriva-bootstrap-qemu: $*" >&2; exit 1; }
+check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
+# but the binaries: bs1-adopt and bs1-verify --unlock need none).
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+# The record's fields as the rehearsal prints them (REC_FIELDS, run on the
+# guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
+# have written (want_family_a ROOT_UUID, a pattern): family A, dracut, the
+# one volume own (crypttab's /crypto_keyfile.bin), GRUB's reason alone.
+REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes own=$own reason=$reason"'
+want_family_a() {
+    printf '^family=A generator=dracut volumes= own=luks-%s:%s reason=GRUB asks for the passphrase of luks-%s before Linux: /boot is inside LUKS \\(GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub\\)$\n' \
+        "$1" "$1" "$1"
+}
+# want_crypttab UUID: the crypttab line as the installer wrote it, which
+# family A leaves alone.
+want_crypttab() { printf '^luks-%s +UUID=%s +/crypto_keyfile.bin +luks$\n' "$1" "$1"; }
+
+mkdir -p "$W"
+W=$(cd "$W" && pwd)
+[[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
+K=$W/keys
+rm -rf "$K"; mkdir -m 700 "$K"
+ssh-keygen -q -t ed25519 -N '' -C openmandriva-bootstrap-qemu -f "$K/id_ed25519"
+ssh-keygen -q -t ed25519 -N '' -C root@openmandriva-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
+cp "$K/id_ed25519.pub" "$K/authorized_keys"
+printf 'openmandriva-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
+PASS=$K/disk-passphrase
+(umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$PASS")
+[[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+
+cp "$IMG" "$W/stick.img"
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
+qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
+D=${DISK_DIR:-$W}
+mkdir -p "$D"
+INTERNAL=$(cd "$D" && pwd)/internal.qcow2
+rm -f "$INTERNAL"
+qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
+cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
+# The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
+# MiB (made apart and copied in: mkfs.xfs has no offset), empty until staged
+# over SSH (the rescue boot, below).
+rm -rf "$W/$BIG.raw" "$W/$BIG.part"
+truncate -s 12G "$W/$BIG.part"
+mkfs.xfs -q -L "$BIG" "$W/$BIG.part"
+truncate -s 12290M "$W/$BIG.raw"
+sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=25165824,type=L"
+dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
+rm -f "$W/$BIG.part"
+
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
+      -o HostKeyAlias=openmandriva-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
+SCP_OPTS=(-q -o BatchMode=yes -i "$K/id_ed25519" -o IdentitiesOnly=yes
+          -o HostKeyAlias=openmandriva-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -P "$PORT")
+# on USER CMD...: CMD over ssh, cut off after ON_TIMEOUT s (default 900;
+# ssh to a slirp guest always goes under timeout).
+on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+# put FILE PATH MODE: FILE onto the stick at PATH (root's), through ssh's stdin.
+put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
+
+qemu_pid=
+vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # Secure Boot's firmware with an empty store (off, but supported, as on
+    # the Thinkpad).
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    case ${2:-} in
+    rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
+    drive) d+=("${big[@]}") ;;
+    esac
+    # typed: the installed disk, GRUB's prompt on the serial console, where
+    # console-boot.py types the passphrase and logs the console.
+    local serial=(-serial "file:$W/console-$1.log") wrap=()
+    if [[ ${3:-} == typed ]]; then
+        serial=(-serial stdio)
+        wrap=(python3 "$HERE/../console-boot.py" "$W/console-$1.log" "$PASS" --)
+    fi
+    # QMP, for screendumps.
+    rm -f "$W/qmp-$1.sock"
+    # The port free, so another session's VM on this host is never reached.
+    python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
+        die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
+    ${wrap[@]+"${wrap[@]}"} qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
+        -qmp "unix:$W/qmp-$1.sock,server,nowait" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
+        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        "${serial[@]}" </dev/null >"$W/qemu-$1.log" 2>&1 &
+    qemu_pid=$!
+}
+wait_ssh() {     # wait_ssh USER SECONDS
+    local end=$((SECONDS + $2))
+    while ((SECONDS < end)); do
+        kill -0 "$qemu_pid" 2>/dev/null || return 1
+        ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
+        sleep 5
+    done
+    return 1
+}
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+    ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    vm_kill
+}
+# vm_kill: this QEMU (or console-boot.py, which passes TERM on to it) surely
+# gone and reaped, the screendumps stopped.
+vm_kill() {
+    shots_stop
+    [[ -n $qemu_pid ]] || return 0
+    if kill -0 "$qemu_pid" 2>/dev/null; then
+        kill "$qemu_pid" 2>/dev/null || true
+        for _ in $(seq 70); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+        kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
+    wait "$qemu_pid" 2>/dev/null || true
+    qemu_pid=
+}
+# shot NAME TAG: the screen as WORK_DIR/screen-NAME-TAG.png, through QMP;
+# shots NAME SECONDS...: one after each (in the background).
+shot() {
+    python3 - "$W/qmp-$1.sock" "$W/screen-$1-$2.png" <<'PY' >/dev/null 2>&1 || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(20)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+def cmd(c, **a):
+    f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+f.readline()
+cmd("qmp_capabilities")
+r = cmd("screendump", filename=sys.argv[2], format="png")
+sys.exit("error" in r)
+PY
+}
+shots_pid=
+shots() {
+    local n=$1 t0=$SECONDS t s; shift
+    shots_stop
+    ( trap '[[ -z ${s:-} ]] || kill "$s" 2>/dev/null; exit 0' TERM
+      for t in "$@"; do
+          sleep $((t0 + t - SECONDS > 0 ? t0 + t - SECONDS : 0)) & s=$!; wait "$s" || true; s=
+          shot "$n" "${t}s"
+      done ) </dev/null >/dev/null 2>&1 &
+    shots_pid=$!
+}
+shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# no_leak DIR...: the passphrase (sent on ssh's stdin, never a command
+# line) in no file under the installed system's DIRs.
+no_leak() {
+    local out
+    out=$(on root "grep -rlaF -f /dev/stdin $* 2>/dev/null" <"$PASS" || true)
+    [[ -z $out ]] || echo "        in: $out"
+    [[ -z $out ]]
+}
+# unpass: the passphrase out of the console logs (console-boot.py doesn't
+# echo it, but a stray echo would put it there).
+# The passphrase is read from its file, never put on a command line.
+unpass() {
+    python3 -I -c 'import sys
+p = open(sys.argv[1], "rb").read()
+for f in sys.argv[2:]:
+    try:
+        b = open(f, "rb").read()
+    except OSError:
+        continue
+    if p and p in b:
+        open(f, "wb").write(b.replace(p, b"<disk-passphrase>"))' "$PASS" "$W"/console-*.log 2>/dev/null || true
+}
+trap 'vm_kill' EXIT
+
+echo "== rescue: the stick, a blank $SERIAL and $BIG"
+vm rescue rescue
+wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
+on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
+# The drive staged as mybig512 is (backshot1/README.md;
+# docs/design/openmandriva.md, "Real run"): the script and the ISO in
+# backshot1/openmandriva/, the keys in backshot1/keys/.
+on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
+    die "couldn't mount the fake $BIG on the stick"
+t0=$SECONDS
+put "$HERE/openmandriva-bootstrap.sh" "$P/openmandriva-bootstrap.sh" 755
+put "$ISO" "$P/$(basename "$ISO")" 644
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
+on backotter 'sudo -n sync'
+echo "  staged in $((SECONDS - t0)) s"
+t0=$SECONDS
+set +e
+ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openmandriva-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+rc=$?
+set -e
+echo "  openmandriva-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
+grep -E '^copy took|^mount module: |^initramfs: ' "$W/bootstrap.log" || true
+tail -n 3 "$W/bootstrap.log"
+check "openmandriva-bootstrap.sh ran to the end" grep -qx BKO-OPENMANDRIVA-INSTALL-OK "$W/bootstrap.log"
+check "the initramfs opens the root with the key file (dracut's crypttab)" grep -qE '^initramfs: /boot/initrd-[^ ]+\.img opens luks-[0-9a-f-]+ with /crypto_keyfile\.bin \(600\)$' "$W/bootstrap.log"
+check "the mount module took the NVMe disk for an SSD (discard on /)" grep -qE '^mount module: nvme0n1 ssd=yes: / defaults,noatime,discard,' "$W/bootstrap.log"
+check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
+check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
+check "no LUKS mapping is left open" on backotter "! ls /dev/mapper | grep -q '^luks-'"
+check "nothing of the bootstrap's /run/bko-openmandriva is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-openmandriva' && ! test -e /run/bko-openmandriva"
+check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-openmandriva /proc/[0-9]*/mountinfo'"
+check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openmandriva|squashfs.img\")\"'"
+on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
+check "grub2-install made an NVRAM entry for \\EFI\\$EFI_ID\\grubx64.efi" grep -qi "$NV_RE" "$W/efibootmgr-rescue.txt"
+check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
+vm_off backotter 'sudo -n systemctl poweroff'
+
+BS1=$B/backshot1
+MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
+ADOPT_FILES='sha256sum /etc/hostname /etc/crypttab /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys /etc/backshot1/luks-unlock /boot/initrd-*.img 2>&1'
+uuid=''
+# volumes: uuid, the root's LUKS UUID.
+volumes() { uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true); }
+# adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
+# mybig512 (the keys are there already, from the rescue boot), then
+# bs1-adopt twice.
+adopt() {
+    local n=$1 names=() rc x f0=${#fails[@]}
+    volumes
+    on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
+    check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
+    printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
+    for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
+    check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
+    ((${#fails[@]} == f0)) || return 0
+    on root "chmod 755 $BS1/bs1-*; chmod 700 $BS1/keys; chmod 600 $BS1/keys/*"
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt.log" 2>&1
+    rc=$?
+    set -e
+    echo "  bs1-adopt: exit $rc (adopt.log)"
+    grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
+    check "bs1-adopt passes" test "$rc" = 0
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
+    cat "$W/luks-record.txt"
+    check "the record: family A (attended), dracut, the volume own, GRUB's reason" grep -qE "$(want_family_a "$uuid")" "$W/luks-record.txt"
+    on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
+    check "crypttab as the installer wrote it: luks-<R>, /crypto_keyfile.bin, luks" \
+        sh -c 'cmp -s "$1" "$2" && test "$(grep -cv "^#" "$2")" = 1 && grep -v "^#" "$2" | grep -qE "$3"' sh \
+            "$W/crypttab.installed" "$W/crypttab.adopted" "$(want_crypttab "$uuid")"
+    on root "$ADOPT_FILES" >"$W/adopt-files.txt" || true
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
+    rc=$?
+    set -e
+    on root "$ADOPT_FILES" >"$W/adopt-files-2.txt" || true
+    check "a second bs1-adopt passes and changes nothing" sh -c "test $rc = 0 && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+    check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
+}
+
+# booted NAME: a boot's checks (facts in WORK_DIR/NAME-facts.txt).
+booted() {
+    local n=$1 cur
+    ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
+    on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
+    on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline;
+             journalctl -b -o cat | grep -iE "passphrase|cryptsetup|crypto_keyfile" | head -n 20' >"$W/$n-facts.txt" 2>&1 || true
+    check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
+    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    # The image's zram-generator (usr/lib/systemd/zram-generator.conf:
+    # [zram0], zram-size = min(ram/2, 8192)) gives every boot /dev/zram0 as
+    # swap; the installer's initialSwapChoice none means no disk swap.
+    check "/ is on /dev/mapper/luks-$uuid; no swap but zram" \
+        on root "findmnt -no SOURCE / | grep -qx '/dev/mapper/luks-$uuid' && ! swapon --show=NAME --noheadings --raw | grep -qv '^/dev/zram[0-9]*\$'"
+    check "GRUB asked for the passphrase on the console" grep -qaiE 'enter passphrase for' "$W/console-$n.log"
+    cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
+    check "the firmware booted Boot$cur, \\EFI\\$EFI_ID\\grubx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi '$NV_RE'"
+}
+
+if ((${#fails[@]} == 0)); then
+    t0=$SECONDS
+    echo "== omv: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
+    vm omv drive typed
+    shots omv 30 60 90 150 300
+    if wait_ssh root 900; then
+        echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on (nothing typed but at GRUB)"
+        volumes
+        booted omv
+        on root 'cat /etc/os-release; hostname; systemctl is-enabled sshd.socket sshd.service avahi-daemon.service avahi-daemon.socket;
+                 findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; cat /etc/fstab /etc/crypttab;
+                 cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits|Payload)|^Key Slot";
+                 ls -la /boot /crypto_keyfile.bin; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub;
+                 grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub2/grub.cfg; cat /proc/cmdline;
+                 lsinitrd /boot/initrd-$(uname -r).img | grep -E "crypto_keyfile|crypttab"; id tester; rpm -q spice-vdagent virtualbox-guest-additions;
+                 grep -E "^\[|Session|User=" /etc/sddm.conf; cat /etc/locale.conf /etc/vconsole.conf /etc/default/keyboard /etc/timezone;
+                 readlink /etc/localtime; systemctl list-unit-files --state=enabled --no-legend | head -n 60' >"$W/omv-facts-2.txt" 2>&1 || true
+        cat "$W/omv-facts-2.txt" >>"$W/omv-facts.txt"
+        check "it is OpenMandriva Lx 26.09 ROME" sh -c "grep -qx 'ID=\"openmandriva\"' '$W/omv-facts.txt' && grep -qx 'VERSION_ID=\"26.09\"' '$W/omv-facts.txt'"
+        check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
+        check "sshd.socket and avahi-daemon are enabled" on root 'systemctl is-enabled -q sshd.socket && systemctl is-enabled -q avahi-daemon.service'
+        check "/ is ext4 on luks-<R>: LUKS1, GPT name root, two key slots, the key file opens it" \
+            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && test -z "$(blkid -s LABEL -o value "$(findmnt -no SOURCE /)")" &&
+                     d=/dev/nvme0n1p2 && test "$(lsblk -dno PARTLABEL $d)" = root &&
+                     test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 &&
+                     test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
+                     cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin $d'
+        check "the ESP is vfat at /boot/efi (GPT p1, name EFI, 300 MiB at 2 MiB); p2 at 618496 ends at the 4 KiB boundary at or before the end less 67 sectors; two partitions; /tmp a tmpfs" \
+            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
+                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI && test ! -e /sys/class/block/nvme0n1p3 &&
+                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
+                     n=$(cat /sys/class/block/nvme0n1/size) && s=$(cat /sys/class/block/nvme0n1p2/start) && z=$(cat /sys/class/block/nvme0n1p2/size) &&
+                     e=$((n - 67)) && e=$((e - (e + 1) % 8)) && test $((s + z - 1)) = $e && test "$s" = 618496 &&
+                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
+        check "fstab: mount.conf's options (discard: NVMe is an SSD), the ESP check 2, / 1, /tmp tmpfs" \
+            on root "test \"\$(grep -cv '^#' /etc/fstab)\" = 3 &&
+                     grep -qE '^UUID=\S+ +/boot/efi +vfat +defaults,noatime,umask=0077,iocharset=iso8859-1 +0 2$' /etc/fstab &&
+                     grep -qE '^/dev/mapper/luks-$uuid +/ +ext4 +defaults,noatime,discard +0 1$' /etc/fstab &&
+                     grep -qE '^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$' /etc/fstab"
+        check "crypttab: the volume, /crypto_keyfile.bin (600, 2048 bytes), luks" \
+            on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && grep -qE '$(want_crypttab "$uuid")' /etc/crypttab &&
+                     test \"\$(stat -c %a.%s /crypto_keyfile.bin)\" = 600.2048"
+        check "GRUB: rd.luks.uuid= and the image's words, GRUB_ENABLE_CRYPTODISK=y, GRUB_DISTRIBUTOR 'openmandriva'; cryptomount; no other system listed" \
+            on root "grep -qx \"GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid=$uuid splash logo.nologo audit=0 rd.timeout=120 dm_mod.use_blk_mq=1 rd.systemd.show_status=0 systemd.show_status=0'\" /etc/default/grub &&
+                     grep -qx GRUB_ENABLE_CRYPTODISK=y /etc/default/grub && grep -qx \"GRUB_DISTRIBUTOR='openmandriva'\" /etc/default/grub &&
+                     grep -qE '^\s*cryptomount -u ' /boot/grub2/grub.cfg && ! grep -q '(on /dev/' /boot/grub2/grub.cfg && grep -q 'rd.luks.uuid=$uuid' /proc/cmdline"
+        check "the ESP: EFI/$EFI_ID/grubx64.efi, its copy as EFI/BOOT/bootx64.efi, no shim; the image's EFI/openmandriva/grub.efi" \
+            on root "e='/boot/efi/EFI/$EFI_ID' && test -s \"\$e/grubx64.efi\" && cmp -s \"\$e/grubx64.efi\" /boot/efi/EFI/BOOT/bootx64.efi &&
+                     test -z \"\$(find /boot/efi -iname 'shim*')\" && test -s /boot/efi/EFI/openmandriva/grub.efi"
+        check "the initramfs /boot/initrd-K.img (600): the key file, crypttab" \
+            on root 'i=/boot/initrd-$(uname -r).img && test "$(stat -c %a "$i")" = 600 && l=$(lsinitrd "$i") &&
+                     grep -qE "(^|\s)crypto_keyfile\.bin$" <<<"$l" && grep -qE "(^|\s)etc/crypttab$" <<<"$l"'
+        check "no installer or live session left: no calamares, no live user, no live sshd file; sddm Session=plasma, DefaultSession=plasma, no autologin user" \
+            on root '! rpm -q calamares >/dev/null && ! rpm -q distro-release-installer >/dev/null && ! getent passwd live >/dev/null &&
+                     test ! -e /home/live && test ! -e /etc/ssh/sshd_config.d/50-live-iso.conf && test ! -e /etc/sudoers.d/calamares-live &&
+                     grep -qx Session=plasma /etc/sddm.conf && grep -qx DefaultSession=plasma /etc/sddm.conf && ! grep -q "^User=" /etc/sddm.conf'
+        check "the post script on QEMU: spice-vdagent kept, VirtualBox's guest additions and kpat gone" \
+            on root 'rpm -q spice-vdagent >/dev/null && ! rpm -q virtualbox-guest-additions >/dev/null && ! rpm -q kpat >/dev/null'
+        check "the user tester (wheel), its password in /root/tester-password (600); root's and its hashes yescrypt" \
+            on root 'id -nG tester | tr " " "\n" | grep -qx wheel && test "$(stat -c %a /root/tester-password)" = 600 &&
+                     for u in tester root; do case $(getent shadow $u | cut -d: -f2) in "\$y\$"*) ;; *) exit 1 ;; esac; done'
+        check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
+        echo "== omv: BackShot1's bs1-adopt, twice"
+        adopt omv
+        on root "umount $B" || true
+        vm_off root 'systemctl poweroff'
+    else
+        echo "  FAIL  the installed disk never answered on SSH (console-omv.log, screen-omv-*.png: a second prompt in the initramfs?)"
+        fails+=(omv-boot)
+    fi
+    vm_kill
+    unpass
+fi
+
+if ((${#fails[@]} == 0)); then
+    echo "== omv-nodrive: the disk alone, the passphrase typed at GRUB"
+    t0=$SECONDS
+    vm omv-nodrive - typed
+    shots omv-nodrive 30 60 90 150 300
+    if wait_ssh root 900; then
+        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
+        booted omv-nodrive
+        on root 'mkdir -p -m 700 /run/bs1-check' || true
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
+        cat "$W/unlock-nodrive.txt"
+        check "bs1-verify --unlock: UNLOCK=attended" grep -qx UNLOCK=attended "$W/unlock-nodrive.txt"
+        check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
+        vm_off root 'systemctl poweroff'
+    else
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (console-omv-nodrive.log, screen-omv-nodrive-*.png)"
+        fails+=(omv-nodrive-boot)
+    fi
+    vm_kill
+    unpass
+fi
+
+if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+# A pass deletes the bulk (and the copies of the keys and the ISO on the fake
+# drive): the stick's copy and its overlay, the fake mybig512, the NVMe disk.
+rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"
+echo PASS

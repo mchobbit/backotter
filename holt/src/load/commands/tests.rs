@@ -2997,6 +2997,70 @@ fn bios_grub_debconf_whole_answer_is_the_list() {
     assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
 }
 
+/// zfsmirror with debconf answering ANSWER, /boot's md0 left with only
+/// vdb1 when `md_on_vdb_only`, and vda's recorded core set to CORE.
+fn zfsmirror_variant(answer: &str, md_on_vdb_only: bool, core: bool) -> String {
+    let j = zfsmirror_json().replace(
+        r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#,
+        &format!(r#""grub-pc/install_devices": "{answer}""#),
+    );
+    let mut v = crate::json::parse(&j).unwrap();
+    if md_on_vdb_only {
+        let md = v
+            .at_mut(&["storage", "md_arrays"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|m| m.get("name").and_then(Value::as_str) == Some("md0"))
+            .unwrap();
+        md.put("slaves", Value::Arr(vec![Value::from("vdb1")]));
+        md.at_mut(&["md", "members"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .retain(|m| m.get("device").and_then(Value::as_str) == Some("vdb1"));
+    }
+    let vda = v
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .find(|k| k.get("name").and_then(Value::as_str) == Some("vda"))
+        .unwrap();
+    vda.get_mut("boot_code")
+        .unwrap()
+        .put("grub_core_present", Value::Bool(core));
+    v.compact()
+}
+
+/// A stale debconf answer (it names /dev/vdz, gone) adds the disks GRUB
+/// reads /boot from whose MBR held GRUB 2 with its core: vda carries
+/// /boot's md0 with vdb.
+#[test]
+fn bios_grub_stale_answer_adds_the_boot_set() {
+    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", false, true);
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert_eq!(bios_grub_targets(&b), ["/dev/sdr", "/dev/sdq"]);
+}
+
+/// A stale debconf answer adds no disk outside the boot set, though its
+/// MBR held GRUB 2 (zfsmirror review): vda carries none of /boot's md0
+/// here, and debconf left it out, so it stays as it was.
+#[test]
+fn bios_grub_stale_answer_leaves_a_disk_outside_the_boot_set() {
+    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", true, true);
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
+}
+
+/// A stale debconf answer adds no disk whose MBR held GRUB's boot.img
+/// without its core (leftover bytes, zfsmirror review).
+#[test]
+fn bios_grub_stale_answer_needs_the_core() {
+    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", false, false);
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
+}
+
 /// zorin18's / is NILFS2, the MBR disk's last partition, to the disk's
 /// end: BIOS grub-install runs through `GRUB_BIOS_NILFS2`
 /// (t2h-20261119T1959-f82c).  A layout without NILFS2 runs it plain.

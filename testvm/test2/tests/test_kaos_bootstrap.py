@@ -81,7 +81,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "limine_conf_text", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
              "yaml_mentions", "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
-             "builtin_module", "initramfs_lacks", "dinit_service", "inside", "stale_entries"]
+             "builtin_module", "initramfs_lacks", "dinit_service", "sshd_option", "inside", "stale_entries"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -730,6 +730,85 @@ class Nvram(Base):
         self.assertEqual(out.splitlines(), ["0000\tKaOS with Limine Bootloader", "0003\tFedora",
                                             "0005\tKaOS with Limine Bootloader HD(1,GPT,66666666-2222-3333-4444-555555555555,0x800,0x1)/\\limine\\BOOTX64.EFI"])
         self.assertEqual(self.out("stale_entries 'KaOS with Limine Bootloader'", stdin="BootOrder: 0001\n"), "")
+
+
+# `sshd -T` in the new system (rehearsal 4's KaOS 2026.11 root-image,
+# OpenSSH_10.6p2, its stock sshd_config, ssh-keygen -A's host keys; read in
+# a chroot of root-image on copland, 2026-12-11), trimmed: exit 0, nothing
+# on stderr, 98 lines, the keywords as sshd_config spells them.
+SSHD_T = """\
+Port 22
+AddressFamily any
+ListenAddress [::]:22
+ListenAddress 0.0.0.0:22
+UsePAM yes
+PAMServiceName sshd
+LoginGraceTime 120
+MaxAuthTries 6
+UnusedConnectionTimeout none
+PermitRootLogin prohibit-password
+IgnoreRhosts yes
+HostbasedAuthentication no
+PubkeyAuthentication yes
+KerberosAuthentication no
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+WarnWeakCrypto true
+PidFile /run/sshd.pid
+SshdSessionPath /usr/lib/ssh/sshd-session
+SshdAuthPath /usr/lib/ssh/sshd-auth
+AuthorizedKeysFile .ssh/authorized_keys
+HostKey /etc/ssh/ssh_host_ed25519_key
+Subsystem sftp /usr/lib/ssh/sftp-server
+PubkeyAuthOptions none max-pk-ok:6
+"""
+
+
+class SshdT(Base):
+    """The SSH step's check of `sshd -T`, run as the script has it with
+    in_root printing a recorded output: root by key only and public keys
+    on, whatever case the keywords come in; anything else refused.
+    Rehearsal 4 stopped here: the check wanted `permitrootlogin` in lower
+    case, and OpenSSH 10.6p2 prints `PermitRootLogin`."""
+
+    BLOCK = script_between("in_root ssh-keygen -A >/dev/null\n", "# dinit_enable NAME")
+
+    def check(self, text, rc=0):
+        f = self.file(text)
+        return self.sh(f"in_root() {{ cat {f}; return {rc}; }}\n" + self.BLOCK)
+
+    def test_kaos_output_passes(self):
+        self.assertIn("sshd_option PermitRootLogin", self.BLOCK)
+        rc, out, err = self.check(SSHD_T)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "sshd -T: PermitRootLogin prohibit-password, PubkeyAuthentication yes\n")
+        self.assertEqual(self.out(f"sshd_option permitrootlogin <{self.file(SSHD_T)}"), "prohibit-password\n")
+        self.assertEqual(self.out(f"sshd_option PubkeyAuthOptions <{self.file(SSHD_T)}"), "none max-pk-ok:6\n")
+
+    def test_other_spellings_pass(self):
+        # Older OpenSSH's lower case, the old name, a CR, a warning mixed in by 2>&1.
+        for t in (SSHD_T.lower(), SSHD_T.replace("prohibit-password", "without-password"),
+                  SSHD_T.replace("\n", "\r\n"),
+                  "/etc/ssh/sshd_config line 3: Deprecated option PermitRootLogin\n" + SSHD_T):
+            rc, _, err = self.check(t)
+            self.assertEqual(rc, 0, err)
+
+    def test_refused(self):
+        for t, why in ((SSHD_T.replace("PermitRootLogin prohibit-password", "PermitRootLogin yes"),
+                        'PermitRootLogin "yes"'),
+                       (SSHD_T.replace("PermitRootLogin prohibit-password\n", ""), 'PermitRootLogin ""'),
+                       (SSHD_T + "PermitRootLogin yes\n", 'PermitRootLogin "prohibit-password yes"'),
+                       (SSHD_T.replace("PermitRootLogin prohibit-password", "PermitRootLogin forced-commands-only"),
+                        'PermitRootLogin "forced-commands-only"'),
+                       (SSHD_T.replace("PubkeyAuthentication yes", "PubkeyAuthentication no"),
+                        'PubkeyAuthentication "no", not yes'),
+                       (SSHD_T.replace("PubkeyAuthentication yes\n", ""), 'PubkeyAuthentication "", not yes')):
+            rc, _, err = self.check(t)
+            self.assertEqual(rc, 1, why)
+            self.assertIn(f"sshd -T says {why}", err)
+        rc, _, err = self.check("sshd: no hostkeys available -- exiting.\n", rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("sshd -T fails on the new system: sshd: no hostkeys available", err)
 
 
 class Order(unittest.TestCase):

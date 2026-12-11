@@ -8,7 +8,9 @@ its default. The result is a stock installer-made system for BackShot1.
 `testvm/test2/tests/test_kaos_bootstrap.py`. Status: written, unit-tested and
 `bash -n` clean. The QEMU rehearsal (run kaos-wt-run3, 2026-12-11) got
 through package_removal and stopped at the script's own image check, which
-was wrong (item 3 below); not rerun since.
+was wrong (item 3 below). Rehearsal 4 (kaos-wt-run4, 2026-12-11) got past
+the initramfs, Limine and the NVRAM entry and stopped at the SSH step's
+`sshd -T` check, which was wrong too (item 6 below); not rerun since.
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -97,7 +99,11 @@ encrypted.
 **BackShot1 additions:**
 
 - root logs in by key only: a drop-in, only if `sshd_config` includes
-  `sshd_config.d`, and in every case checked with `sshd -T`.
+  `sshd_config.d`, and in every case checked with `sshd -T`
+  (`PermitRootLogin` `prohibit-password` or `without-password`,
+  `PubkeyAuthentication yes`, keywords in any case). KaOS's stock
+  `sshd_config` has no Include and leaves `PermitRootLogin` at OpenSSH's
+  default, `prohibit-password`, so it is left as it is.
 - The fixed host key.
 - `sshd`, `avahi-daemon` and NetworkManager linked into
   `/etc/dinit.d/boot.d` (`../NAME`).
@@ -217,7 +223,27 @@ checks). Marked **(read)** below: confirmed from the ISO's files.
    `sshd`, `avahi-daemon`, `networkmanager`; `boot.d` exists; `/sbin/init`
    and `/usr/sbin/init` link to `/usr/bin/dinit`; every tool is there
    (`python3` is 3.14); `sshd_config` has no Include and no active
-   `PermitRootLogin`.
+   `PermitRootLogin`. **(rehearsal kaos-wt-run4, 2026-12-11; root-image
+   read in a chroot on copland)** The run stopped with "sshd -T says ,
+   and its sshd_config has no Include of sshd_config.d". KaOS's OpenSSH
+   10.6p2 prints `sshd -T`'s keywords as `sshd_config` spells them
+   (`PermitRootLogin prohibit-password`, `PubkeyAuthentication yes`), not
+   lower-cased as older OpenSSH does, and the check wanted
+   `permitrootlogin` in lower case. With the stock `sshd_config` and
+   `ssh-keygen -A`'s keys, `sshd -T` exits 0 with nothing on stderr and
+   prints 98 lines, among them `PermitRootLogin prohibit-password` and
+   `PubkeyAuthentication yes`: the stock system already lets root in by key
+   only, so nothing is added. The check is now `sshd_option` (unit-tested
+   with that output), which matches the keyword in any case, drops a CR,
+   and refuses unless there is exactly one value and it is the right one.
+   Also read there: `/sbin/init` and `/usr/sbin/init` link to
+   `/usr/bin/dinit`; `/etc/dinit.d/sshd` (`/usr/sbin/sshd -D`, depends on
+   `loginready` and `rcboot`, both present) is not in `boot.d`, so the
+   script links it; `avahi-daemon` and `networkmanager` are in `boot.d`
+   already as `../NAME`, so the script leaves them. Open:
+   `kaos-bootstrap-qemu.sh`'s check after bs1-adopt (`grep -qxE
+   'permitrootlogin ...'` on `sshd -T | grep -i`) still wants lower case
+   and would fail the same way.
 7. **Config location:** `/etc/calamares` or `/usr/share/calamares`. Both
    are searched. **(read)** `/usr/share/calamares` (`modules-search: [ local
    ]`); no `/etc/calamares`; modules in `/usr/lib/calamares/modules`.

@@ -509,6 +509,16 @@ dinit_service() {
     return 1
 }
 
+# sshd_option KEYWORD <SSHD_T: the value(s) `sshd -T` prints for KEYWORD,
+# one a line, lower-cased.  The keyword is matched in any case: KaOS's
+# OpenSSH 10.6p2 prints it as sshd_config spells it ("PermitRootLogin
+# prohibit-password"), where older ones print it lower-cased.  A CR is
+# dropped; a line that isn't KEYWORD VALUE (a warning, by 2>&1) matches no
+# keyword.
+sshd_option() {
+    awk -v k="$1" '{ sub(/\r$/, "") } tolower($1) == tolower(k) && NF > 1 { sub(/^[^ \t]+[ \t]+/, ""); print tolower($0) }'
+}
+
 # inside ROOT PATH...: stop unless each ROOT/PATH, every link on the way
 # followed (absolute ones against this system's /), stays under ROOT: the
 # files written into the target from out here.
@@ -1114,9 +1124,13 @@ install -m 600 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed255
 install -m 644 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
 in_root ssh-keygen -A >/dev/null
 sshd_t=$(in_root /usr/sbin/sshd -T 2>&1) || die "sshd -T fails on the new system: $(tail -n 3 <<<"$sshd_t")"
-grep -qxE 'permitrootlogin (prohibit-password|without-password)' <<<"$sshd_t" ||
-    die "sshd -T says $(grep -x 'permitrootlogin.*' <<<"$sshd_t"), and its sshd_config has no Include of sshd_config.d: set root by key only another way"
-grep -qx 'pubkeyauthentication yes' <<<"$sshd_t" || die "sshd -T says public keys are off"
+# One value each, or the check refuses (none: sshd -T printed no such line).
+prl=$(sshd_option PermitRootLogin <<<"$sshd_t")
+[[ $prl == prohibit-password || $prl == without-password ]] ||
+    die "sshd -T says PermitRootLogin \"$(paste -sd ' ' - <<<"$prl")\" (root by key only is prohibit-password): set root by key only another way"
+pka=$(sshd_option PubkeyAuthentication <<<"$sshd_t")
+[[ $pka == yes ]] || die "sshd -T says PubkeyAuthentication \"$(paste -sd ' ' - <<<"$pka")\", not yes: public keys are off"
+echo "sshd -T: PermitRootLogin $prl, PubkeyAuthentication $pka"
 # dinit_enable NAME: NAME in boot.d (the dependency's name is all dinit reads).
 dinit_enable() {
     if [[ -e $T/etc/dinit.d/boot.d/$1 || -L $T/etc/dinit.d/boot.d/$1 ]]; then echo "dinit: $1 was enabled already"

@@ -100,27 +100,64 @@ Root, key only, replacing the `woofwoof` default. OpenSSH if the image or its
 package manager has it, otherwise seeded offline. Saving at shutdown must work
 unprompted, or BackShot1's reboots lose state or hang.
 
-### BackShot1 scripts
-- bs1-backup preflight refuses `/` that is not on a device (overlay here;
-  `bs1-common` `root_source`/`on_disk`).
-- bs1-adopt: no EasyOS init or package-manager branch; its sysv fallback would
-  enable nothing, silently.
-- bs1-common: coverage of an unmounted FAT partition, `system_settled`,
-  package list.
-- bs1-manifest: map the `.session` upper layer to real paths (as for SteamOS);
-  EasyOS churn list.
-- bs1-verify: accept this root.
+### Plan for BackShot1 and bko-holt (2026-12-11, waiting for the user's approval)
+Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
+`is_puppy`), which is the same family (Kauler's init, `DISTRO_SPECS`,
+`PUPSTATE`, overlay over sfs files on ext4), with Tiny Hat's MBR/FAT handling
+where Puppy's GPT differs.
 
-### bko-holt
-- New `holt/src/easyos.rs` and `load/easyos.rs`, modelled on Tiny Hat (also a
-  small FAT loader partition plus a squashfs on ext4): detect offline, an
-  osrel row (today `dump` refuses the OS), the two partitions as sources.
-- Restore: only the ext4 partition may change size; keep UUIDs (`wkg_uuid=`);
-  no fstab, initramfs or loader install.
-- Refuse fscrypt folders: they cannot be restored exactly.
-- A scenarios module and an offline test cell.
+Danger today: easy.sfs carries `/etc/rc.d/PUPSTATE`, so holt's
+`puppy::live_os` and bs1-common's `is_puppy` would take EasyOS for Puppy,
+and without that, os-release (`ID=devuan`, `VERSION_ID=6`) would make it
+Devuan 6, a supported OS whose restore (fstab, initramfs, GRUB) would be
+wrong here. The first change is to tell EasyOS apart before both.
 
-## To settle by inspecting the image
-Partition table; os-release; CONFIG format and prompts; where the RW layer is
-saved and whether shutdown asks; SSH server, tools and XFS in the kernel (for
-the BackShot1 drive).
+bko-holt (`holt/src`; changes restore output, so approval plus an
+fsmeta/judge comparison):
+1. `easyos.rs`: detection live (`DISTRO_SPECS` `DISTRO_NAME_NORMAL='EasyOS'`
+   plus the kernel cmdline `wkg_uuid=`/`wkg_dir=`) and offline (a partition
+   whose `easyos/` has `vmlinuz`, `initrd`, `easy.sfs`), checked before
+   `puppy::live_os` and os-release; an os-release made from `DISTRO_SPECS`
+   (`ID=easyos`, version 7.5.3) and an osrel row; `boot.easyos` in the
+   layout (wkg UUID and dir, Limine files, sfs size and SHA-256).
+2. Live dump only when the upper is on disk: `.zramtl.flg` = 0 and the
+   overlay's upper is `.session/session1` (as Puppy accepts PUPMODE 12 only);
+   zram mode refused live with the reason, offline (`--disk`) allowed.
+   Refuse any fscrypt policy (`releases`, `files`, `.session`, `containers`):
+   encrypted names and contents cannot be restored exactly. Lockdown
+   (`.lockdown.flg`) refused.
+3. Backup tree: the two partitions, never the merged `/`: the ext4 where
+   EasyOS keeps it (`/mnt/<wkg dev>`, found by `wkg_uuid`) and the FAT, which
+   nothing mounts, read-only under `/run/easyos/esp` (Puppy's pattern). The
+   upper's whiteouts and `trusted.overlay.*` xattrs kept as files and
+   attributes.
+4. `load/easyos.rs`: MBR as the dump has it (types, boot flag, starts; only
+   the ext4 may change size); keep the ext4 UUID (Limine's `wkg_uuid=`) and
+   label, its features including `encrypt`, and the FAT volume id and label;
+   refuse `--new-uuids`. `.session/tempwork` restored empty (overlay
+   scratch). Boot stage regenerates nothing (no fstab, initramfs, loader
+   install or NVRAM entry: Limine boots from the removable path) and checks
+   the restored kernel, initrd, easy.sfs, limine.conf and BOOTX64.EFI against
+   the dump. Log beside `easyos/`, never in the upper.
+5. A scenarios module and an offline test cell (from a QEMU install made by
+   easyos-bootstrap-qemu.sh), and the fsmeta/judge comparison.
+
+BackShot1 scripts (testvm/realworld/backshot1):
+- bs1-common: `is_easyos` before `is_puppy` (and `is_puppy` false on
+  EasyOS); root_mount and coverage of the two partitions; `system_settled`
+  and failed-unit checks for BusyBox init; package list from EasyOS's
+  `/root/.packages`.
+- bs1-backup: preflight accepts the overlay root as Puppy's does; mounts
+  the FAT read-only; refuses zram mode with holt's reason.
+- bs1-adopt: an EasyOS branch (init.d mode bits via rc.services), not the
+  silent sysv fallback.
+- bs1-manifest: map `.session/session1` paths to the running ones (as
+  SteamOS and Puppy); EasyOS churn list (GnuPG, `sfs/settings/initrd/`,
+  `.tempwork`, `releases/`).
+- bs1-restore and bs1-verify: accept this root; `.session/tempwork` empty
+  after load, as Puppy's `work/`.
+
+## To settle in the QEMU rehearsal
+Wired DHCP at boot and any firewall; that no prompt waits (keyboard profile,
+language, root password); that p2 grows at first boot; that EasyOS's own
+poweroff asks nothing with `.zramtl.flg` = 0; the drive's XFS.

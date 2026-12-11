@@ -37,7 +37,8 @@
       "open_stage",
       "fit_per_disk",
       "fit_fill_lv",
-      "layouts_since"
+      "layouts_since",
+      "stick_boot_default"
     ]
   },
   "stick": {

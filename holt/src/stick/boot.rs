@@ -1,0 +1,609 @@
+//! `bko-holt stick --boot-default ID [--boot-timeout N]` and `bko-holt
+//! stick --boot-default none` (docs/design/boot-menu.md, "Headless boxes"
+//! item 2, step B4): the stick's own boot default, for a box reached only
+//! over the network.  The Linux image's GRUB menu waits for a key; before
+//! it, GRUB loads `bko_default` and `bko_timeout` (and nothing else) from
+//! `backotter/boot.env` on the config partition, and takes the default only
+//! when it is one of the harmless entries (`BOOT_DEFAULTS`, the same list
+//! as make-img.sh's `regexp`).  This writes that file, as GRUB's 1024-byte
+//! environment block, or removes it.
+//!
+//! The partition is found as `stick --json` finds it (the disk this system
+//! was started from, held to the two-stick guard) and checked to be the
+//! image's own (its size, FAT serial and label, and `backotter/` on it)
+//! off its device before it is mounted.  The copy in RAM never stands in:
+//! a stick that isn't there can't be written.  It is mounted as the backup
+//! tool mounts it to write system.json (stick-config.md, "How it writes":
+//! `flush,nosuid,nodev,noexec`) under `RUN_DIR`; the file is written as
+//! `boot.env.new`, synced, renamed into place and the directory synced;
+//! then the partition is unmounted, mounted again read-only, and the file
+//! read back (gone, for `none`).  Only those two names ever go in the
+//! file, and only an id of the list, so the file can make a stick boot
+//! nothing that writes a disk.  Linux only: the other platforms' images
+//! have their own loaders and menus.
+
+use super::{DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker};
+use crate::bytes::OffsetSource;
+use crate::fatfs::Volume;
+use crate::json::{Obj, Value};
+use crate::load::jsonout::{self, ErrorCode};
+use crate::sys::{RUN_DIR, RoMountWords, Sys};
+
+/// The file, on the config partition.
+pub const BOOT_ENV: &str = "backotter/boot.env";
+
+/// The entries a stick may boot by itself, by their GRUB id paths
+/// (boot-menu.md, "Headless boxes" item 2): the menu that writes nothing
+/// without a person, on the screen, with safe graphics, on the serial
+/// line, and from RAM with or without it.  make-img.sh's grub.cfg checks
+/// `bko_default` against the same five.
+pub const BOOT_DEFAULTS: &[&str] = &[
+    "advanced>bko-rescue",
+    "advanced>bko-rescue-nomodeset",
+    "advanced>more>bko-rescue-serial",
+    "advanced>more>bko-rescue-toram",
+    "advanced>more>bko-rescue-toram-serial",
+];
+
+/// `--boot-default`'s word for "remove the file".
+pub const NONE: &str = "none";
+
+/// The menu's wait before the default boots when `--boot-timeout` isn't
+/// given: today's 10 s.  Always written, so the default boots whatever
+/// the image's own timeout is (a release image's waits for a key).
+pub const TIMEOUT_DEFAULT: u32 = 10;
+
+/// The longest wait taken, in seconds (an hour).  The shortest is 1: the
+/// menu always shows, so a person at the screen can still pick another.
+pub const TIMEOUT_MAX: u32 = 3600;
+
+/// GRUB's environment block: its size and first line (grub-editenv's).
+pub const ENV_BLOCK_BYTES: usize = 1024;
+pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
+
+/// What to do with `BOOT_ENV`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootChoice {
+    /// Write it: boot ID after TIMEOUT seconds.
+    Default { id: String, timeout: u32 },
+    /// Remove it: the menu waits for a key again.
+    None,
+}
+
+/// `--boot-default ID` and `--boot-timeout N` (when given) as a choice.
+///
+/// # Errors
+///
+/// The `bad_args` line: an id not in `BOOT_DEFAULTS` (nor `none`), a
+/// timeout that isn't a whole number from 1 to `TIMEOUT_MAX`, or a
+/// timeout with `none`.
+pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, String> {
+    if id == NONE {
+        return match timeout {
+            Some(_) => Err("bko-holt stick: --boot-timeout goes with an entry to boot, not with --boot-default none".into()),
+            None => Ok(BootChoice::None),
+        };
+    }
+    if !BOOT_DEFAULTS.contains(&id) {
+        return Err(format!(
+            "bko-holt stick: --boot-default {id:?} isn't an entry a stick may boot by itself: one of {}, or none",
+            BOOT_DEFAULTS.join(", ")
+        ));
+    }
+    let timeout = match timeout {
+        None => TIMEOUT_DEFAULT,
+        Some(t) => t
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=TIMEOUT_MAX).contains(n) && t.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| {
+                format!("bko-holt stick: --boot-timeout {t:?} isn't a whole number of seconds from 1 to {TIMEOUT_MAX}")
+            })?,
+    };
+    Ok(BootChoice::Default {
+        id: id.to_string(),
+        timeout,
+    })
+}
+
+/// The file for ID and TIMEOUT: GRUB's environment block, its header,
+/// `bko_default=ID` and `bko_timeout=TIMEOUT` lines, padded with `#` to
+/// exactly `ENV_BLOCK_BYTES`.  No value needs GRUB's escapes (`\` and a
+/// newline): an id of `BOOT_DEFAULTS` and digits.
+pub fn env_block(id: &str, timeout: u32) -> Vec<u8> {
+    let mut b = format!("{ENV_HEADER}bko_default={id}\nbko_timeout={timeout}\n").into_bytes();
+    debug_assert!(b.len() <= ENV_BLOCK_BYTES && !id.contains(['\\', '\n']));
+    b.resize(ENV_BLOCK_BYTES, b'#');
+    b
+}
+
+/// A refusal: its code, exit status and line.
+pub type Refusal = (ErrorCode, u8, String);
+
+fn config_not_ok(n: &NotOk) -> Refusal {
+    (
+        ErrorCode::ConfigNotOk,
+        1,
+        format!(
+            "bko-holt stick --boot-default: the stick's config partition is {}: {}; nothing was written",
+            n.state, n.why
+        ),
+    )
+}
+
+fn failed(line: String) -> Refusal {
+    (
+        ErrorCode::BootWriteFailed,
+        1,
+        format!("bko-holt stick --boot-default: {line}"),
+    )
+}
+
+/// The Linux stick's partition LOC is the image's config partition: the
+/// marker M's size, FAT serial and label, and `backotter/` on it, read off
+/// its device as `stick --json` reads it.
+fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
+    let src = crate::other::open(sys, &loc.disk).ok_or_else(|| {
+        not_ok(
+            "unreadable",
+            format!("{} can't be opened for reading", loc.disk.path),
+        )
+    })?;
+    let part = OffsetSource {
+        inner: &src,
+        start: loc.start,
+        len: loc.size,
+    };
+    let want = m.sectors.saturating_mul(512);
+    if loc.size != want {
+        return Err(not_ok(
+            "damaged",
+            format!(
+                "partition {} of {} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
+                m.number, loc.node, loc.size
+            ),
+        ));
+    }
+    let vol = Volume::open(&part).map_err(|e| not_ok("damaged", format!("partition {} of {} isn't a FAT file system this can read ({e}): reformatted, or damaged", m.number, loc.node)))?;
+    check_identity(&vol, m).map_err(|e| {
+        not_ok(
+            "damaged",
+            format!(
+                "partition {} of {}: {e}: it was reformatted after the stick was written",
+                m.number, loc.node
+            ),
+        )
+    })?;
+    match vol.find(DIR) {
+        Ok(Some(e)) if e.dir => Ok(()),
+        Ok(_) => Err(not_ok(
+            "damaged",
+            format!("partition {} of {} has no {DIR}/", m.number, loc.node),
+        )),
+        Err(e) => Err(not_ok("damaged", format!("{DIR}/ can't be read: {e}"))),
+    }
+}
+
+/// What `write_at` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    Written,
+    Removed,
+    NotThere,
+}
+
+/// CHOICE carried out in the partition mounted at the real directory AT:
+/// what was done, and whether a boot.env was there before.
+fn write_at(at: &std::path::Path, choice: &BootChoice) -> Result<(Done, bool), String> {
+    let dir = at.join(DIR);
+    if !dir.is_dir() {
+        return Err(format!("{DIR}/ isn't on the mounted partition"));
+    }
+    let path = dir.join("boot.env");
+    let tmp = dir.join("boot.env.new");
+    let was = std::fs::symlink_metadata(&path).is_ok();
+    // A .new left by a write that stopped part way is never taken.
+    let _ = std::fs::remove_file(&tmp);
+    let done = match choice {
+        BootChoice::Default { id, timeout } => {
+            crate::recoverycmd::write_new(&tmp, &env_block(id, *timeout))
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("{BOOT_ENV} can't be written: {e}")
+                })?;
+            Done::Written
+        }
+        BootChoice::None => match std::fs::remove_file(&path) {
+            Ok(()) => Done::Removed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Done::NotThere,
+            Err(e) => return Err(format!("{BOOT_ENV} can't be removed: {e}")),
+        },
+    };
+    std::fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{DIR}/ can't be synced: {e}"))?;
+    Ok((done, was))
+}
+
+/// Whether the partition mounted at AT holds what CHOICE wrote: the same
+/// bytes, or no file for `none`.
+fn read_back(at: &std::path::Path, choice: &BootChoice) -> Result<(), String> {
+    let path = at.join(BOOT_ENV);
+    match (choice, std::fs::read(&path)) {
+        (BootChoice::Default { id, timeout }, Ok(b)) if b == env_block(id, *timeout) => Ok(()),
+        (BootChoice::Default { .. }, Ok(_)) => Err(format!(
+            "{BOOT_ENV} read back isn't what was written: the stick may be failing"
+        )),
+        (BootChoice::Default { .. }, Err(e)) => Err(format!("{BOOT_ENV} can't be read back: {e}")),
+        (BootChoice::None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        (BootChoice::None, _) => Err(format!(
+            "{BOOT_ENV} is still there after it was removed: the stick may be failing"
+        )),
+    }
+}
+
+/// The directory the partition is mounted at, under `RUN_DIR`.
+pub fn mount_dir() -> String {
+    format!("{RUN_DIR}/stick-boot-{}", std::process::id())
+}
+
+/// The options of the writing mount (stick-config.md, "How it writes"),
+/// and of the read-back's.
+pub const RW_OPTIONS: &str = "flush,nosuid,nodev,noexec";
+pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
+
+/// CHOICE carried out on the stick this Linux system was started from:
+/// the `bko-holt-stick-boot` document.
+///
+/// # Errors
+///
+/// The refusal: not root (`not_root`, exit 2); the config partition not
+/// found, or not the image's (`config_not_ok`, exit 1); the mount, the
+/// write or the read-back failed (`boot_write_failed`, exit 1).
+pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
+    if !sys.privileged {
+        return Err((
+            ErrorCode::NotRoot,
+            2,
+            "bko-holt stick --boot-default: it mounts the stick's config partition to write it: run it as root".into(),
+        ));
+    }
+    let m = read_marker(sys, None).map_err(|n| config_not_ok(&n))?;
+    let loc = locate_linux(sys, &m).map_err(|n| config_not_ok(&n))?;
+    if let Some(n) = super::two_sticks_linux(sys, &loc) {
+        return Err(config_not_ok(&n));
+    }
+    check_partition(sys, &m, &loc).map_err(|n| config_not_ok(&n))?;
+    let Some(dev) = loc.dev.clone() else {
+        return Err(config_not_ok(&not_ok(
+            "unreadable",
+            format!(
+                "partition {} of {} has no device of its own",
+                m.number, loc.node
+            ),
+        )));
+    };
+    let at = mount_dir();
+    let words = |what: &str| RoMountWords {
+        cant_make: format!("{at} can't be made for the {what} mount of {dev}"),
+        mount_failed: format!("`mount -t vfat` of {dev} at {at} for the {what} failed"),
+        still_mounted: format!("{dev} is still mounted at {at}: `umount {at}`"),
+    };
+    let warned = sys.warnings().len();
+    let last_warning = |sys: &Sys| {
+        sys.warnings()
+            .get(warned..)
+            .and_then(|w| w.last().cloned())
+            .unwrap_or_else(|| "the mount failed".into())
+    };
+    let (done, was) = sys
+        .with_mount("vfat", RW_OPTIONS, &dev, &at, &words("write"), |a| {
+            write_at(&sys.p(a), choice)
+        })
+        .ok_or_else(|| failed(format!("{}; nothing was written", last_warning(sys))))?
+        .map_err(|e| failed(format!("{dev}: {e}")))?;
+    sys.with_ro_mount("vfat", RO_OPTIONS, &dev, &at, &words("read-back"), |a| {
+        read_back(&sys.p(a), choice)
+    })
+    .ok_or_else(|| {
+        failed(format!(
+            "{}, so what was written wasn't checked",
+            last_warning(sys)
+        ))
+    })?
+    .map_err(|e| failed(format!("{dev}: {e}")))?;
+    let (id, timeout) = match choice {
+        BootChoice::Default { id, timeout } => (Some(id.as_str()), Some(*timeout)),
+        BootChoice::None => (None, None),
+    };
+    let warnings: Vec<String> = sys.warnings().get(warned..).unwrap_or_default().to_vec();
+    Ok(jsonout::header("bko-holt-stick-boot")
+        .set(
+            "boot_disk",
+            Obj::new()
+                .set("node", loc.node.as_str())
+                .set("found_by", loc.found_by)
+                .build(),
+        )
+        .set("partition", m.number)
+        .set("dev", dev.as_str())
+        .set("path", BOOT_ENV)
+        .set("boot_default", id)
+        .set("boot_timeout", timeout)
+        .set(
+            "done",
+            match done {
+                Done::Written => "written",
+                Done::Removed => "removed",
+                Done::NotThere => "not_there",
+            },
+        )
+        .set("replaced", was)
+        .set("warnings", warnings)
+        .build())
+}
+
+/// The line text mode prints on standard output for DOC, `set`'s.
+pub fn text(doc: &Value) -> String {
+    let dev = doc.get_str("dev").unwrap_or("?");
+    match doc.get_str("done") {
+        Some("written") => format!(
+            "bko-holt stick: the stick now boots {} by itself, {} s after its menu shows ({BOOT_ENV} on {dev}); --boot-default none undoes it",
+            doc.get_str("boot_default").unwrap_or("?"),
+            doc.get_u64("boot_timeout").unwrap_or(0)
+        ),
+        Some("removed") => format!(
+            "bko-holt stick: {BOOT_ENV} removed from {dev}: the stick's menu waits for a key again"
+        ),
+        _ => format!(
+            "bko-holt stick: {dev} has no {BOOT_ENV}: the stick's menu waits for a key already"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::sample::*;
+    use super::*;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    fn default(id: &str, timeout: u32) -> BootChoice {
+        BootChoice::Default {
+            id: id.into(),
+            timeout,
+        }
+    }
+
+    #[test]
+    fn choices() {
+        assert_eq!(
+            parse_choice("advanced>bko-rescue", None),
+            Ok(default("advanced>bko-rescue", TIMEOUT_DEFAULT))
+        );
+        assert_eq!(
+            parse_choice("advanced>more>bko-rescue-toram-serial", Some("30")),
+            Ok(default("advanced>more>bko-rescue-toram-serial", 30))
+        );
+        assert_eq!(parse_choice("none", None), Ok(BootChoice::None));
+        for id in BOOT_DEFAULTS {
+            assert!(parse_choice(id, Some("1")).is_ok(), "{id}");
+            assert!(parse_choice(id, Some("3600")).is_ok(), "{id}");
+        }
+        // Anything that writes a disk, a top-level path, a near miss.
+        for id in [
+            "bko-restore-ram",
+            "bko-backup-ram",
+            "advanced>bko-backup",
+            "advanced>bko-restore",
+            "advanced>bko-reboot",
+            "advanced>more>bko-fwsetup",
+            "bko-rescue",
+            "advanced>bko-rescue ",
+            "Advanced>bko-rescue",
+            "advanced>bko-rescue\nevil=1",
+            "",
+            "0",
+            "NONE",
+        ] {
+            let e = parse_choice(id, None).unwrap_err();
+            assert!(
+                e.contains("isn't an entry a stick may boot by itself"),
+                "{e}"
+            );
+        }
+        for t in ["0", "3601", "-1", "+5", " 5", "5s", "", "99999999999"] {
+            let e = parse_choice("advanced>bko-rescue", Some(t)).unwrap_err();
+            assert!(e.contains("from 1 to 3600"), "{t}: {e}");
+        }
+        assert!(
+            parse_choice("none", Some("5"))
+                .unwrap_err()
+                .contains("not with --boot-default none")
+        );
+    }
+
+    #[test]
+    fn the_file_is_grubs_environment_block() {
+        let b = env_block("advanced>more>bko-rescue-serial", 15);
+        assert_eq!(b.len(), 1024);
+        let head = "# GRUB Environment Block\nbko_default=advanced>more>bko-rescue-serial\nbko_timeout=15\n";
+        assert!(b.starts_with(head.as_bytes()));
+        assert!(b[head.len()..].iter().all(|&c| c == b'#'));
+        // The longest id and timeout fit with room to spare.
+        for id in BOOT_DEFAULTS {
+            assert_eq!(env_block(id, TIMEOUT_MAX).len(), ENV_BLOCK_BYTES);
+        }
+    }
+
+    /// A Sys on stick tree T whose sdc3 mounts (in name only) at the mount
+    /// directory, for the write when RW and for the read-back when RO, and
+    /// the runner's call log.
+    fn mounting(
+        t: &Tree,
+        rw: bool,
+        ro: bool,
+    ) -> (Sys, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        let at = mount_dir();
+        let mut r = FakeRunner::default().with(&format!("umount {at}"), "");
+        if rw {
+            r = r.with(&format!("mount -t vfat -o {RW_OPTIONS} /dev/sdc3 {at}"), "");
+        }
+        if ro {
+            r = r.with(&format!("mount -t vfat -o {RO_OPTIONS} /dev/sdc3 {at}"), "");
+        }
+        let calls = r.calls.clone();
+        (Sys::new(t.root(), Box::new(r), true), calls)
+    }
+
+    /// `three`'s stick, its partition's `backotter/` where it mounts.
+    fn stick() -> Tree {
+        let t = linux_tree(&config(three()), None);
+        std::fs::create_dir_all(t.p(&format!("{}/backotter", mount_dir()))).unwrap();
+        t
+    }
+
+    fn on_stick(t: &Tree) -> std::path::PathBuf {
+        t.p(&format!("{}/{BOOT_ENV}", mount_dir()))
+    }
+
+    #[test]
+    fn writes_then_reads_back_then_removes() {
+        let t = stick();
+        let (sys, calls) = mounting(&t, true, true);
+        let c = default("advanced>more>bko-rescue-serial", 20);
+        let v = set(&sys, &c).unwrap();
+        assert_eq!(v.get_str("format"), Some("bko-holt-stick-boot"));
+        assert_eq!(v.get_str("done"), Some("written"));
+        assert_eq!(v.get_bool("replaced"), Some(false));
+        assert_eq!(v.get_str("dev"), Some("/dev/sdc3"));
+        assert_eq!(v.get_u64("partition"), Some(3));
+        assert_eq!(v.get_str("path"), Some("backotter/boot.env"));
+        assert_eq!(
+            v.get_str("boot_default"),
+            Some("advanced>more>bko-rescue-serial")
+        );
+        assert_eq!(v.get_u64("boot_timeout"), Some(20));
+        assert_eq!(v.str_at(&["boot_disk", "node"]), Some("sdc"));
+        assert!(v.get_arr("warnings").unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(on_stick(&t)).unwrap(),
+            env_block("advanced>more>bko-rescue-serial", 20)
+        );
+        assert!(!on_stick(&t).with_extension("env.new").exists());
+        let at = mount_dir();
+        // Mounted to write, unmounted, mounted read-only to check, unmounted.
+        let c2: Vec<String> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("mount") || c.starts_with("umount"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            c2,
+            [
+                format!("mount -t vfat -o {RW_OPTIONS} /dev/sdc3 {at}"),
+                format!("umount {at}"),
+                format!("mount -t vfat -o {RO_OPTIONS} /dev/sdc3 {at}"),
+                format!("umount {at}"),
+            ]
+        );
+        assert!(text(&v).contains("boots advanced>more>bko-rescue-serial by itself, 20 s"));
+        // Again: replaced, and a .new left behind isn't taken.
+        std::fs::write(on_stick(&t).with_extension("env.new"), "junk").unwrap();
+        let v = set(&sys, &default("advanced>bko-rescue", 10)).unwrap();
+        assert_eq!(v.get_bool("replaced"), Some(true));
+        assert_eq!(
+            std::fs::read(on_stick(&t)).unwrap(),
+            env_block("advanced>bko-rescue", 10)
+        );
+        assert!(!on_stick(&t).with_extension("env.new").exists());
+        // none removes it, and says so; a second none finds none.
+        let v = set(&sys, &BootChoice::None).unwrap();
+        assert_eq!(v.get_str("done"), Some("removed"));
+        assert!(v.get("boot_default").is_some_and(Value::is_null));
+        assert!(v.get("boot_timeout").is_some_and(Value::is_null));
+        assert!(!on_stick(&t).exists());
+        assert!(text(&v).contains("waits for a key again"));
+        let v = set(&sys, &BootChoice::None).unwrap();
+        assert_eq!(v.get_str("done"), Some("not_there"));
+        assert_eq!(v.get_bool("replaced"), Some(false));
+        assert!(text(&v).contains("waits for a key already"));
+    }
+
+    #[test]
+    fn refusals() {
+        let c = default("advanced>bko-rescue", 10);
+        // Not root.
+        let t = stick();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let (code, exit, line) = set(&sys, &c).unwrap_err();
+        assert_eq!((code, exit), (ErrorCode::NotRoot, 2), "{line}");
+        // Not started from a stick: nothing is mounted.
+        let t = Tree::new("stick");
+        let (sys, calls) = mounting(&t, true, true);
+        let (code, exit, line) = set(&sys, &c).unwrap_err();
+        assert_eq!((code, exit), (ErrorCode::ConfigNotOk, 1), "{line}");
+        assert!(line.contains("is missing"), "{line}");
+        assert!(!calls.borrow().iter().any(|c| c.starts_with("mount")));
+        // A partition that isn't the image's: reformatted.
+        let other = crate::fatfs::testimg::fat16(32768, 0x1234_5678, "BACKOTTER", &[]);
+        let t = linux_tree(&other, None);
+        let (sys, calls) = mounting(&t, true, true);
+        let (code, _, line) = set(&sys, &c).unwrap_err();
+        assert_eq!(code, ErrorCode::ConfigNotOk, "{line}");
+        assert!(line.contains("reformatted"), "{line}");
+        assert!(!calls.borrow().iter().any(|c| c.starts_with("mount")));
+        // No backotter/ on it.
+        let bare = crate::fatfs::testimg::fat16(
+            32768,
+            0x3f2a_9c71,
+            "BACKOTTER",
+            &[crate::fatfs::testimg::file("README.txt", "x")],
+        );
+        let t = linux_tree(&bare, None);
+        let (sys, _) = mounting(&t, true, true);
+        let (code, _, line) = set(&sys, &c).unwrap_err();
+        assert_eq!(code, ErrorCode::ConfigNotOk, "{line}");
+        assert!(line.contains("has no backotter/"), "{line}");
+        // The mount fails: nothing written.
+        let t = stick();
+        let (sys, _) = mounting(&t, false, true);
+        let (code, exit, line) = set(&sys, &c).unwrap_err();
+        assert_eq!((code, exit), (ErrorCode::BootWriteFailed, 1), "{line}");
+        assert!(line.contains("nothing was written"), "{line}");
+        assert!(!on_stick(&t).exists());
+        // The read-back mount fails: said, not taken as done.
+        let (sys, _) = mounting(&t, true, false);
+        let (code, _, line) = set(&sys, &c).unwrap_err();
+        assert_eq!(code, ErrorCode::BootWriteFailed, "{line}");
+        assert!(line.contains("wasn't checked"), "{line}");
+    }
+
+    #[test]
+    fn read_back_catches_a_difference() {
+        let t = Tree::new("stickboot");
+        let d = t.p("/m");
+        std::fs::create_dir_all(d.join("backotter")).unwrap();
+        let c = default("advanced>bko-rescue", 10);
+        assert!(
+            read_back(&d, &c)
+                .unwrap_err()
+                .contains("can't be read back")
+        );
+        std::fs::write(d.join(BOOT_ENV), env_block("advanced>bko-rescue", 11)).unwrap();
+        assert!(
+            read_back(&d, &c)
+                .unwrap_err()
+                .contains("isn't what was written")
+        );
+        assert!(
+            read_back(&d, &BootChoice::None)
+                .unwrap_err()
+                .contains("still there")
+        );
+        std::fs::write(d.join(BOOT_ENV), env_block("advanced>bko-rescue", 10)).unwrap();
+        assert!(read_back(&d, &c).is_ok());
+    }
+}

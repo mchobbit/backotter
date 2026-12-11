@@ -37,7 +37,8 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 /// and status's `resume.stages`, RT10o; `layouts_since`: `stick --json`
 /// passes each machine's `layouts_since` on, holt-json.md's open questions
 /// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
-/// and the plan's `fit[].lv`, open question 37).
+/// and the plan's `fit[].lv`, open question 37; `stick_boot_default`:
+/// `stick --boot-default`, boot-menu.md's B4).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -53,13 +54,15 @@ pub const FEATURES: &[&str] = &[
     "fit_per_disk",
     "fit_fill_lv",
     "layouts_since",
+    "stick_boot_default",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
 /// Grows with RT10's steps (plan: `RT10c`, status: `RT10e`, events: `RT10f`,
 /// stick: `RT10k`, recovery: `RT10p`, `stick_copy`: open question 8,
 /// `luks_headers`: open question 12, `snapshot_layout`: open question 15,
-/// `source`: stick-stacks.md's S2, `bko-holt source open` and `close`).
+/// `source`: stick-stacks.md's S2, `bko-holt source open` and `close`;
+/// `stick_boot`: boot-menu.md's B4, `bko-holt stick --boot-default`).
 pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("plan", &[SCHEMA]),
     ("status", &[SCHEMA]),
@@ -70,6 +73,7 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("luks_headers", &[SCHEMA]),
     ("snapshot_layout", &[SCHEMA]),
     ("source", &[SCHEMA]),
+    ("stick_boot", &[SCHEMA]),
     ("error", &[SCHEMA]),
 ];
 
@@ -110,10 +114,14 @@ pub enum ErrorCode {
     SystemRefused,
     /// `source open` and `close` run as another user than root (exit 2).
     NotRoot,
+    /// `stick --boot-default`: the stick's `backotter/boot.env` couldn't be
+    /// written or removed, or what was read back isn't what was written
+    /// (exit 1; boot-menu.md).
+    BootWriteFailed,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::BadArgs,
         Self::NoCommit,
         Self::LayoutUnreadable,
@@ -135,6 +143,7 @@ impl ErrorCode {
         Self::SystemFetchFailed,
         Self::SystemRefused,
         Self::NotRoot,
+        Self::BootWriteFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -160,6 +169,7 @@ impl ErrorCode {
             Self::SystemFetchFailed => "system_fetch_failed",
             Self::SystemRefused => "system_refused",
             Self::NotRoot => "not_root",
+            Self::BootWriteFailed => "boot_write_failed",
         }
     }
 }
@@ -1621,7 +1631,8 @@ mod tests {
                 "no_system_json",
                 "system_fetch_failed",
                 "system_refused",
-                "not_root"
+                "not_root",
+                "boot_write_failed"
             ]
         );
         let d = error_doc(

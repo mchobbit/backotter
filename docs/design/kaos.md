@@ -312,7 +312,10 @@ system):
   on every exit path, a signal's too: an EXIT trap runs the cleanup at most
   once, and HUP, INT and TERM exit with 129, 130 and 143, since dash runs
   no EXIT trap on a fatal signal (unit-tested under dash, bash and busybox
-  sh). `DRACUT_REBUILD_RESUME` (EndeavourOS, Garuda) got the same signal
+  sh). The cleanup ignores those three from its start, and so does the
+  making of `dracut.conf.d` until the cleanup knows to remove it (they are
+  trapped again before the hook runs), so a signal there cannot leave an
+  empty `dracut.conf.d` or a changed mtime. `DRACUT_REBUILD_RESUME` (EndeavourOS, Garuda) got the same signal
   handling; `UPDATE_INITRAMFS_RESUME` did not, as its text is in a dozen
   golden plans.
 - **Limine and the NVRAM entry.** The dump finds Limine by the NVRAM

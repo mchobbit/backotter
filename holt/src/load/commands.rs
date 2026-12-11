@@ -1181,8 +1181,10 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
 /// kernel command line's.)  The drop-in goes, and the mtime comes back, on
 /// every exit, a signal's too (an EXIT trap, run once; HUP, INT and TERM
 /// exit 129, 130 and 143, as dash runs no EXIT trap on a fatal signal).
+/// The cleanup ignores those three from its start, so that one arriving
+/// while it runs can't cut it short.
 pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; a=; w=; g=; \
-u() { [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\"; }; \
+u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\"; }; \
 trap 'u; [ -z \"$w\" ] || rm -f \"$w\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
 for i in /boot/initramfs-*.img; do case $i in *-fallback.img) continue ;; esac; \
 if lsinitrd \"$i\" 2>/dev/null | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=1; fi; done; \
@@ -1229,11 +1231,14 @@ u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 /// (with the mtimes put back), the mark and the other temporary file go on
 /// every exit, a signal's too: an EXIT trap, its cleanup run at most once,
 /// and HUP, INT and TERM exit 129, 130 and 143 (dash runs no EXIT trap on a
-/// fatal signal).
+/// fatal signal).  Those three are ignored from the cleanup's start, and
+/// while a dracut.conf.d is made for the drop-in until the cleanup knows to
+/// remove it (then trapped again, before the hook or dracut runs, which
+/// would inherit an ignored signal).
 pub(crate) const KAOS_DRACUT: &str = concat!(
     "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; j=/boot/initramfs-linux-fallback.img; z=/boot/vmlinuz-linux; ",
     "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; g=; o=; ",
-    "u() { [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
     "trap 'u || echo \"KaOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
     "w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
     "if [ ! -x \"$h\" ]; then for x in \"$i\" \"$j\" \"$z\"; do [ -e \"$x\" ] || { echo \"KaOS: no $h, and no $x: not linux's images to remake\" >&2; exit 1; }; done; ",
@@ -1243,7 +1248,7 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
     "if [ -n \"$m$a\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
     "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"KaOS: a kernel module in $i has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
     "e=$(mktemp) || exit; ",
-    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; fi; ",
+    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
     "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$a\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$a\"; } > \"$c\" || exit 1; fi; ",
     "if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; ",
     "else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$j\" --kver \"$v\"; s=$?; fi; ",

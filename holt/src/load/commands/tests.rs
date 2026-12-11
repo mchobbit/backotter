@@ -422,13 +422,40 @@ fn dracut_rebuild_keeps_resume() {
                 "dracut-rebuild",
                 "cat \"$R\"/etc/dracut.conf.d/*.conf; kill -TERM $PPID; echo rebuilt".into(),
             ),
-            ("lsinitrd", lsinitrd),
+            ("lsinitrd", lsinitrd.clone()),
         ],
     );
     for sh in shells() {
         let was = age(&confd);
         let o = run_script_in(&sh, &script, &killed, &r, &tmp, None);
         assert_eq!(o.status.code(), Some(143), "{sh:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "add_dracutmodules+=\" resume \"\nrebuilt\n",
+            "{sh:?}"
+        );
+        assert!(!conf.exists(), "{sh:?}");
+        assert_eq!(mtime(&confd), was, "{sh:?}");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{sh:?}");
+    }
+    // A TERM while the cleanup removes the drop-in (after it has marked
+    // itself done): ignored, so the mtime still comes back; the run's
+    // status is dracut-rebuild's.
+    let in_cleanup = fakes(
+        t.path(),
+        &[
+            ("dracut-rebuild", "cat \"$R\"/etc/dracut.conf.d/*.conf; echo rebuilt".into()),
+            ("lsinitrd", lsinitrd),
+            (
+                "rm",
+                "case $* in *zz-bko-holt-resume.conf) kill -TERM $PPID ;; esac; exec /bin/rm \"$@\"".into(),
+            ),
+        ],
+    );
+    for sh in shells() {
+        let was = age(&confd);
+        let o = run_script_in(&sh, &script, &in_cleanup, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(0), "{sh:?}: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(
             String::from_utf8_lossy(&o.stdout),
             "add_dracutmodules+=\" resume \"\nrebuilt\n",
@@ -2063,6 +2090,38 @@ fn kaos_dracut_remakes_both_images() {
             assert_eq!(dir_mtime.map(|_| mtime(&confd)), dir_mtime, "{sh:?}");
             assert_eq!(mtime(&etc), etc_mtime, "{sh:?}");
             assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{sh:?}");
+            std::fs::create_dir_all(&confd).unwrap();
+        }
+    }
+    // A TERM while dracut.conf.d is made for the drop-in (before the
+    // cleanup would know to remove it), or while the cleanup removes it
+    // (after it has marked itself done): ignored, so dracut.conf.d still
+    // goes and /etc gets its mtime back; the hook's run and status as
+    // without it.
+    set_hook(&format!(
+        "echo hook; cat {c} 2>/dev/null; echo new > {i}; echo new > {f}",
+        c = conf.display(),
+        i = img.display(),
+        f = fb.display()
+    ));
+    for tool in ["mkdir", "rmdir"] {
+        let term = fakes(
+            t.path(),
+            &[
+                ("dracut", dracut.clone()),
+                ("lsinitrd", lsinitrd(&listing)),
+                (tool, format!("kill -TERM $PPID; exec /bin/{tool} \"$@\"")),
+            ],
+        );
+        for sh in shells() {
+            std::fs::remove_dir(&confd).unwrap();
+            let etc_mtime = age(&etc);
+            let o = run_script_in(&sh, &script, &term, &r, &tmp, None);
+            assert_eq!(o.status.code(), Some(0), "{tool} {sh:?}: {}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(String::from_utf8_lossy(&o.stdout), format!("hook\n{keep}"), "{tool} {sh:?}");
+            assert!(!confd.exists(), "{tool} {sh:?}");
+            assert_eq!(mtime(&etc), etc_mtime, "{tool} {sh:?}");
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{tool} {sh:?}");
             std::fs::create_dir_all(&confd).unwrap();
         }
     }

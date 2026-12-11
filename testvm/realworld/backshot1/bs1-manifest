@@ -1791,6 +1791,13 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False):
 
 
 SNAPSHOT = re.compile(r"(.*?)\.snapshots/([0-9]+)(?:/|$)")
+# snapper's comparison of a snapshot pair, filelist-PRE.txt (or .txt.gz) in
+# the later snapshot's directory beside its info.xml: written whenever
+# snapper compares the pair (snapper status or diff, the empty-pre-post
+# cleanup snapper-cleanup.timer runs), so a boot of the restored system may
+# add it or write it again (stick-stacks Q40 leap16, 20261210b: added
+# .snapshots/3/filelist-2.txt.gz).  Gone, it is still a loss.
+SNAPPER_FILELIST = re.compile(r"(?:.*/)?\.snapshots/[0-9]+/filelist-[0-9]+\.txt(?:\.gz)?")
 # AnduinOS's Disk Snapshots Manager (not snapper): System snapshots under
 # deployments/ID/root, Home ones under personal/snapshots/ID/home, and its
 # records beside them.  Its scheduler (hourly, and 2 min after each boot)
@@ -2023,6 +2030,7 @@ def compare(old_path, new_path, reformatted=False):
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
+                       and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]

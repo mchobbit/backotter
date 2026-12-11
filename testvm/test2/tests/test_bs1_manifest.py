@@ -622,6 +622,78 @@ class GcovChurn(unittest.TestCase):
         self.assertNotIn("gcov:", out)
 
 
+class SnapperFilelist(unittest.TestCase):
+    """snapper's comparison of a snapshot pair, kept in the later snapshot's
+    directory beside its info.xml: written whenever snapper compares the
+    pair, so a boot of the restored system may add it (stick-stacks Q40
+    leap16, 20261210b: added .snapshots/3/filelist-2.txt.gz, both snapshots
+    in the baseline).  Only that file, only there."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for n in (2, 3):
+            put(self.root, f".snapshots/{n}/info.xml", f"<snapshot><num>{n}</num></snapshot>")
+            (self.root / f".snapshots/{n}/snapshot").mkdir()
+        put(self.root, "etc/hostname", "leap16\n")
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content):
+        p = self.root / rel
+        p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def test_added_by_a_comparison(self):
+        for name in ("filelist-2.txt.gz", "filelist-2.txt"):
+            with self.subTest(name=name):
+                rc, out = self.compare(lambda: put(self.root, f".snapshots/3/{name}", "x"))
+                self.assertEqual(rc, 0, out)
+                self.assertIn("added: 1, of which unexpected: 0", out)
+                (self.root / ".snapshots/3" / name).unlink()
+
+    def test_another_config_s_snapshots(self):
+        put(self.root, "home/.snapshots/7/info.xml", "<snapshot/>")
+        rc, out = self.compare(lambda: put(self.root, "home/.snapshots/7/filelist-6.txt.gz", "x"))
+        self.assertEqual(rc, 0, out)
+
+    def test_written_again(self):
+        put(self.root, ".snapshots/3/filelist-2.txt.gz", "x")
+        rc, out = self.compare(lambda: self.rewrite(".snapshots/3/filelist-2.txt.gz", "other"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+
+    def test_gone_is_a_loss(self):
+        put(self.root, ".snapshots/3/filelist-2.txt.gz", "x")
+        rc, out = self.compare(lambda: (self.root / ".snapshots/3/filelist-2.txt.gz").unlink())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: .snapshots/3/filelist-2.txt.gz", out)
+
+    def test_only_there(self):
+        def change():
+            put(self.root, ".snapshots/3/info.xml.bak", "x")
+            put(self.root, "etc/filelist-2.txt.gz", "x")
+            put(self.root, ".snapshots/3/snapshot/filelist-2.txt.gz", "x")
+            put(self.root, ".snapshots/3/filelist-x.txt.gz", "x")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        for p in (".snapshots/3/info.xml.bak", "etc/filelist-2.txt.gz", ".snapshots/3/snapshot/filelist-2.txt.gz",
+                  ".snapshots/3/filelist-x.txt.gz"):
+            self.assertIn(f"added: {p}", out)
+
+
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}
 
 

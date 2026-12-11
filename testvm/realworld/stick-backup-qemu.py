@@ -3798,8 +3798,14 @@ def q42(a: argparse.Namespace, res: Results) -> None:
     sub.vms = os.path.dirname(gdir.rstrip("/"))
     out = rt_restore(sub, res, case, g, want=("After the restore: ", "Enrol again: ", "systemd-tpm2",
                                               "--tpm2-device=auto"))
-    res.check(case, re.search(r"^Enrol again: \S+: its systemd-tpm2 enrolment came back with its kept header", out, re.M)
-              is not None, f"{g}: the result screen names the TPM2 enrolment to make again")
+    res.check(case, names_tpm2_reenrol(out), f"{g}: the result screen names the TPM2 enrolment to make again")
+
+
+def names_tpm2_reenrol(out):
+    """The result screen's "Enrol again:" line for a kept systemd-tpm2 enrolment.  Its lines
+    carry an HH:MM:SS prefix ("03:16:01 Enrol again: dm_crypt-0: ..."), so it is optional."""
+    return re.search(r"^(?:\d\d:\d\d:\d\d )?Enrol again: \S+: its systemd-tpm2 enrolment came back "
+                     r"with its kept header", out, re.M) is not None
 
 
 if __name__ == "__main__":

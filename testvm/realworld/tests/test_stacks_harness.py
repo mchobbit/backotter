@@ -227,5 +227,28 @@ class StackGuestsTest(unittest.TestCase):
         self.assertEqual(got.get("want_extra"), ())
 
 
+class Q42ResultScreenTest(unittest.TestCase):
+    """HN6/Q2-H6 (2026-12-11): the result screen's lines carry an HH:MM:SS prefix
+    ("03:16:01 Enrol again: dm_crypt-0: ..."), so a check anchored at "^Enrol again:" never
+    matched and Q42 failed on a restore that passed."""
+
+    LINE = ("Enrol again: dm_crypt-0: its systemd-tpm2 enrolment came back with its kept header, "
+            "but it was made for the old machine")
+
+    def test_timestamped_line(self):
+        self.assertTrue(sbq.names_tpm2_reenrol("03:16:01 RESULT: PASS\n03:16:01 " + self.LINE + "\n"))
+
+    def test_bare_line(self):
+        self.assertTrue(sbq.names_tpm2_reenrol(self.LINE + "\n"))
+
+    def test_after_the_restore_line_is_not_it(self):
+        # The opener's earlier note ("After the restore: dm_crypt-0: its systemd-tpm2 ...")
+        # mustn't stand in for the result screen's line.
+        self.assertFalse(sbq.names_tpm2_reenrol("After the restore: dm_crypt-0: its systemd-tpm2 "
+                                                "enrolment came back with its kept header\n"))
+        self.assertFalse(sbq.names_tpm2_reenrol("03:16:01 Logs: Enrol again: dm_crypt-0: its systemd-tpm2 "
+                                                "enrolment came back with its kept header\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

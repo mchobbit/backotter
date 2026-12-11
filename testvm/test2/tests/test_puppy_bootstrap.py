@@ -4,8 +4,8 @@ install) and its QEMU rehearsal: the arguments, the pins, and FrugalPup's
 rules as the script's own functions run them from its text: the partition
 table, mke2fs's options for the initrd's e2fsck, bootentry's pfix= and its
 grub2 "fs" entry to the byte, dopupdir's SAVESPEC, the NVRAM entries
-dobootpart replaces, /etc/hosts, the sshd drop-in, the apt config, and the
-start script rc.services runs (sh syntax, no "dbus-daemon" in it, sorted
+dobootpart replaces, /etc/hosts, /etc/hosts.allow (TCP wrappers), the sshd
+drop-in, the apt config, and the start script rc.services runs (sh syntax, no "dbus-daemon" in it, sorted
 right after rc.firewall).  The rehearsal: what it stages (`backshot1
 stage`'s scripts) and its four boots.  No root, no disk: the script stops
 at its root check.  Runs on bash 3.2."""
@@ -51,7 +51,7 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("ESP_START_MIB", "ESP_MIB", "GUID_ESP", "GUID_LINUX"))
 FUNCTIONS = ["die", "layout_sfdisk", "mke2fs_opts", "pfix_value", "grub_entry", "savespec_text", "puppy_boot_nums",
-             "hosts_text", "sshd_conf_text", "apt_conf_text", "start_script_text"]
+             "hosts_text", "hosts_allow_text", "sshd_conf_text", "apt_conf_text", "start_script_text"]
 
 
 class Base(unittest.TestCase):
@@ -231,6 +231,32 @@ SS_DIR='/trixiepup64w'
     def test_hosts(self):
         self.assertEqual(self.out("hosts_text puptest"), "127.0.0.1 localhost puptest\n::1 localhost puptest\n")
 
+    # The image's hosts.allow (dpupt64w 2606): hosts.deny is ALL: ALL.
+    PUPPY_ALLOW = "# hosts.allow\n#\n# See hosts_access(5).\n\nALL: LOCAL\n"
+
+    def test_hosts_allow_adds_sshd_and_keeps_puppys_lines(self):
+        self.assertEqual(self.out("hosts_allow_text", stdin=self.PUPPY_ALLOW), self.PUPPY_ALLOW + "sshd: ALL\n")
+        # No final newline: one is added before ours, nothing else changes.
+        self.assertEqual(self.out("hosts_allow_text", stdin="ALL: LOCAL"), "ALL: LOCAL\nsshd: ALL\n")
+        # Blank lines at the end are kept as they are.
+        self.assertEqual(self.out("hosts_allow_text", stdin="ALL: LOCAL\n\n\n"), "ALL: LOCAL\n\n\nsshd: ALL\n")
+        self.assertEqual(self.out("hosts_allow_text", stdin=""), "sshd: ALL\n")
+
+    def test_hosts_allow_once(self):
+        done = self.PUPPY_ALLOW + "sshd: ALL\n"
+        self.assertEqual(self.out("hosts_allow_text", stdin=done), done)
+        # A line that only mentions sshd isn't ours.
+        self.assertEqual(self.out("hosts_allow_text", stdin="sshd: 10.0.0.0/8\n"), "sshd: 10.0.0.0/8\nsshd: ALL\n")
+
+    def test_hosts_allow_written_through_the_overlay(self):
+        # Into the chroot's /etc (the save layer's upper), never a link;
+        # hosts.deny isn't written.
+        self.assertIn('hosts_allow_text <"$R/etc/hosts.allow" >"$W/hosts.allow"\n'
+                      'cat "$W/hosts.allow" >"$R/etc/hosts.allow"\n', TEXT)
+        self.assertRegex(TEXT, r"(?m)^for f in [^\n]* etc/hosts\.allow ")
+        self.assertNotRegex(TEXT, r">>?\s*\S*hosts\.deny")
+        self.assertIn("tcpdmatch sshd 192.0.2.1", TEXT)
+
     def test_sshd(self):
         out = self.out("sshd_conf_text")
         self.assertIn("\nPermitRootLogin prohibit-password\n", out)
@@ -364,6 +390,9 @@ class Rehearsal(unittest.TestCase):
         for want in ("vm rescue rescue", "vm puppy\n", "vm puppy-drive drive", 'vm puppy-fallback "" "$W/vars-fallback.fd"',
                      "grep -qx PUPMODE=12", "test -s /root/bko-persist", "vm_off root 'poweroff'"):
             self.assertIn(want, QTEXT)
+        # TCP wrappers after the puppy boot: sshd let in, hosts.deny unchanged.
+        self.assertIn('grep -qx "sshd: ALL" /etc/hosts.allow && grep -qx "ALL: LOCAL" /etc/hosts.allow', QTEXT)
+        self.assertIn('= "ALL: ALL"', QTEXT)
         # Nothing is typed: no passphrase, no keyboard.
         self.assertNotIn("typer", QTEXT)
         self.assertNotIn("sendkey", QTEXT)

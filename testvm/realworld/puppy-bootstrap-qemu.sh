@@ -32,9 +32,10 @@
 #            UUID; / an overlay whose upper is that folder's upper; the host
 #            name; sshd and avahi-daemon running, tcp 22 and udp 5353 open
 #            with rc.firewall's INPUT policy still DROP; no first-boot
-#            wizard; sshd -T root by key only; sfdisk, lsblk, findmnt and
-#            blkid from util-linux; a marker written to /root; powered off
-#            by Puppy's own poweroff
+#            wizard; sshd -T root by key only; hosts.allow lets sshd in,
+#            hosts.deny still ALL: ALL (TCP wrappers); sfdisk, lsblk,
+#            findmnt and blkid from util-linux; a marker written to /root;
+#            powered off by Puppy's own poweroff
 #   puppy-drive  the disk and the drive, from NVRAM: the marker kept
 #            (PUPMODE 12 wrote it through), PUPMODE 12 again; the drive
 #            mounts (Puppy's kernel reads its XFS) and BackShot1's scripts
@@ -264,6 +265,9 @@ if ((${#fails[@]} == 0)); then
                      iptables -C INPUT -p udp --dport 5353 -j ACCEPT && ip6tables -C INPUT -p tcp --dport 22 -j ACCEPT'
         on root 'sshd -T' >"$W/puppy-sshd.txt" 2>&1 || true
         check "sshd -T: root by key only, no passwords" sh -c "grep -qxE 'permitrootlogin (prohibit-password|without-password)' '$W/puppy-sshd.txt' && grep -qx 'passwordauthentication no' '$W/puppy-sshd.txt'"
+        check "TCP wrappers: hosts.allow has \"sshd: ALL\" and Puppy's \"ALL: LOCAL\", hosts.deny is still ALL: ALL" \
+            on root 'grep -qx "sshd: ALL" /etc/hosts.allow && grep -qx "ALL: LOCAL" /etc/hosts.allow &&
+                     test "$(grep -Ev "^[[:space:]]*(#|\$)" /etc/hosts.deny)" = "ALL: ALL"'
         check "no first-boot wizard (delayedrun's flag), Debian's ssh and avahi scripts not executable" \
             on root 'test -f /var/local/delayedrun_firstboot_flag && test ! -x /etc/init.d/ssh && test ! -x /etc/init.d/avahi-daemon && test -x /etc/init.d/rc.firewall-backshot1'
         check "sfdisk, lsblk, findmnt and blkid are util-linux's" \

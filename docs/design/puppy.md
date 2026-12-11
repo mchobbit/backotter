@@ -103,6 +103,10 @@ Into it:
    (`sshd_config.d/10-backshot1.conf`; root's stock password is public).
    It uses the fixed host key, plus `ssh-keygen -A`. `sshd -t` and
    `sshd -T` are checked in the chroot.
+   - `sshd: ALL` is added to `/etc/hosts.allow`. Debian's sshd checks TCP
+     wrappers, and Puppy's `hosts.deny` (`ALL: ALL`) with `hosts.allow`
+     (`ALL: LOCAL`) refused every network client (the first rehearsal).
+     Puppy's lines and `hosts.deny` are kept.
 3. **The start script.** Puppy runs busybox init: `rc.services` starts every
    executable `/etc/init.d/*` in glob order, one at a time, skipping any
    script that names `dbus-daemon`. The script writes
@@ -149,6 +153,7 @@ Secure Boot build with an empty store. It boots four times:
    - sshd and avahi are running, the two rules are open, and the policy is
      still DROP;
    - `sshd -T`;
+   - `hosts.allow` has `sshd: ALL`, and `hosts.deny` is still `ALL: ALL`;
    - the util-linux tools;
    - the packages are held;
    - a marker is written, then the guest powers off with Puppy's own

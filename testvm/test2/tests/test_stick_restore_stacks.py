@@ -63,6 +63,10 @@ def drop_disk(d, disk):
                 for x in v.values():
                     walk(x)
         walk(p.get("vdevs"))
+    # fstab's lines on DISK resolve to nothing: their device isn't there.
+    for e in s.get("fstab") or []:
+        if str(e.get("resolves_to") or "").startswith(disk):
+            e["resolves_to"] = None
     return d
 
 
@@ -134,6 +138,13 @@ class Heal(unittest.TestCase):
         self.assertTrue(any(x[0] == "note" and f"vfat UUID {esp_uuid} that fstab names for /boot/efi" in x[1]
                             for x in lines), lines)
         self.assertNotIn("_bko_fstab", json.dumps(h))
+        # And fstab's line resolves to it: load mounts /boot/efi there for
+        # the restore, so the boot stage's grub-install finds an ESP (Q41
+        # drop0: "/boot/efi doesn't look like an EFI partition").
+        line = [e for e in h["storage"]["fstab"] if e["file"] == "/boot/efi"][0]
+        self.assertEqual(line["resolves_to"], new["partitions"][0]["name"])
+        self.assertIsNone([e for e in dg["storage"]["fstab"] if e["file"] == "/boot/efi"][0]["resolves_to"],
+                          "the degraded layout as the dump has it")
         # Only once, and not when the fstab's ESP is there (vdb dropped).
         r, lines, h, _ = self.heal(drop_disk(corpus("ubuntu26-raid"), "vdb"))
         new = [k for k in h["storage"]["disks"] if k["name"] == "vdb"][0]

@@ -75,6 +75,7 @@
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
+/mnt/bko-ram/alma-wt	record	-	report	-	*	alma-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/alma-wt, which /bkoscratch/*-wt covers)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold

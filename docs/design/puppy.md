@@ -187,6 +187,17 @@ It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
 
 ## What bko-holt and BackShot1 still need (not built)
 
+Items 1 to 6 are built in bko-holt (2026-12-11, unit and scenario tests
+only; nothing has run on a Puppy disk yet): `holt/src/puppy.rs` (dump:
+PUPSTATE live, the frugal directory offline, boot.puppy, the two roots as
+backup sources) and `holt/src/load/puppy.rs` (the mounts, `--new-uuids`
+refused, `work/` restored empty, the boot stage's check and NVRAM entry,
+whose old "Puppy Linux" entries `efi-dedupe --label` deletes). PUPMODE 13
+is refused live: nothing on disk says when Puppy last saved. The stick's
+`source open` refuses a frugal install (`puppy_frugal`) and points at
+`dump --disk`: there is no root to chroot the dump into. Items 7 and 8
+remain.
+
 1. **Detection and support.** bko-holt refuses Puppy today:
    - it has no SUPPORTED row (`osrel.rs`);
    - os-release says `ID=debian` from bdrv (only the puppy sfs says

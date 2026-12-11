@@ -34,6 +34,7 @@ pub mod other;
 pub mod ovlorigin;
 pub mod parttable;
 pub mod probe;
+pub mod puppy;
 pub(crate) mod qubes;
 pub mod rawpart;
 pub mod recovery;
@@ -161,7 +162,9 @@ pub fn dump_with(
         }
         return other::dump(sys, fam, &timestamp(), only);
     }
-    let os = osrel::read(sys);
+    // Puppy Linux (crate::puppy): told by /etc/rc.d/PUPSTATE, before its
+    // os-release (bdrv's ID=debian) is read; its own made from DISTRO_SPECS.
+    let os = puppy::live_os(sys).or_else(|| osrel::read(sys));
     // Tiny Hat 1.0.6 and older have no os-release of their own (the
     // squashfs's usr/lib/os-release is archlinux32's, ID=arch32; a 64-bit
     // one could say arch): refused by their markers, never taken for Arch
@@ -181,6 +184,7 @@ pub fn dump_with(
     // mounted: report::refusal).
     match snapcore::refusal(&v)
         .or_else(|| tinyhat::refusal(&v))
+        .or_else(|| puppy::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| report::refusal(&v))
     {

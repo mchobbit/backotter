@@ -6074,6 +6074,7 @@ impl Builder<'_> {
         }
         let fstab = if super::snapcore::of(&self.layout.v).is_some()
             || super::tinyhat::of(&self.layout.v).is_some()
+            || super::puppy::of(&self.layout.v).is_some()
             || own_fstab.is_some()
         {
             &[][..]
@@ -6376,6 +6377,13 @@ impl Builder<'_> {
             let extra = self.tinyhat_mounts(th);
             ms.extend(extra);
         }
+        // Puppy (load/puppy.rs): the frugal install's ext4 and the ESP at
+        // the backup's tree; its fstab is empty and there is no `/`.
+        let puppy = super::puppy::of(&self.layout.v).cloned();
+        if let Some(pp) = &puppy {
+            let extra = self.puppy_mounts(pp);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6386,7 +6394,7 @@ impl Builder<'_> {
         // docs/design/stick-stacks.md D9): those a stick backup has under
         // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
         // line mounts.  Not where the system's own module has the tree.
-        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() {
+        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() && puppy.is_none() {
             let extra = self.tree_esp_mounts();
             ms.extend(extra);
             let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
@@ -6397,7 +6405,11 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
-        if !ms.iter().any(|(p, _)| p == "/") && snapcore.is_none() && tinyhat.is_none() {
+        if !ms.iter().any(|(p, _)| p == "/")
+            && snapcore.is_none()
+            && tinyhat.is_none()
+            && puppy.is_none()
+        {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
@@ -6433,6 +6445,11 @@ impl Builder<'_> {
             v.extend(self.thin_by_hand_note());
             v.extend(self.rawpart_by_hand_note());
             v.extend(self.root_meta_by_hand_note());
+            v.extend(
+                self.puppy_restore_globs()
+                    .iter()
+                    .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
+            );
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -6499,6 +6516,8 @@ impl Builder<'_> {
             .map(str::to_string)
             .collect();
         let raw_globs = self.raw_globs();
+        // Puppy (load/puppy.rs): the save folder's work/ restored empty.
+        let puppy_globs = self.puppy_restore_globs();
         // The backup tool's own files in the snapshot, never put in the
         // tree, whatever the layout given says: the copies of the LUKS2
         // headers a dump kept (luksfetch.rs: key material, fetched by
@@ -6531,7 +6550,13 @@ impl Builder<'_> {
         let only_bko = globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
-            && raw_globs.is_empty();
+            && raw_globs.is_empty()
+            && puppy_globs.is_empty();
+        let only_puppy = globs.is_empty()
+            && pool_globs.is_empty()
+            && reformat_globs.is_empty()
+            && raw_globs.is_empty()
+            && !puppy_globs.is_empty();
         let args_only = only_bko;
         let only_raw = globs.is_empty()
             && pool_globs.is_empty()
@@ -6542,6 +6567,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(raw_globs);
+        globs.extend(puppy_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
@@ -6626,7 +6652,9 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_raw {
+                let base = if only_puppy {
+                    "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
+                } else if only_raw {
                     match (
                         self.has_raw_volumes(),
                         crate::rawpart::of_layout(&self.layout.v).is_empty(),
@@ -7144,6 +7172,9 @@ impl Builder<'_> {
         }
         if let Some(th) = super::tinyhat::of(&self.layout.v) {
             return self.tinyhat_boot(&th.clone());
+        }
+        if let Some(pp) = super::puppy::of(&self.layout.v) {
+            return self.puppy_boot(&pp.clone());
         }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
@@ -8040,12 +8071,15 @@ impl Builder<'_> {
     }
 
     /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
-    /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat).
+    /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
+    /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
         let keep = if super::snapcore::of(&self.layout.v).is_some() {
             Some("mnt")
         } else if super::tinyhat::of(&self.layout.v).is_some() {
             Some("tinyhat")
+        } else if super::puppy::of(&self.layout.v).is_some() {
+            Some("puppy")
         } else {
             None
         };

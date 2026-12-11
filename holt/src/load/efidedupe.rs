@@ -16,6 +16,11 @@
 //! with optional data straight after, 18's `HD(...)/\EFI\x.efi` with it as
 //! hex straight after the path.
 //!
+//! With `--label LABEL` (Puppy, load/puppy.rs) it also deletes every entry
+//! labelled LABEL, or LABEL then white space and more, wherever it points:
+//! what Puppy's FrugalPup (dobootpart) deletes before it makes its own
+//! entry.  Without it, only the partition and loader are matched, as ever.
+//!
 //! It never fails the stage: anything it can't read or delete is a
 //! `warning:` line, and the entry is created all the same (a duplicate is
 //! better than no boot entry).
@@ -185,6 +190,20 @@ pub fn matching<'a>(entries: &'a [Entry], disk: &Disk, loader: &str) -> Vec<&'a 
         .collect()
 }
 
+/// The entries labelled LABEL, or LABEL then white space and more (as
+/// FrugalPup's dobootpart matches `Puppy Linux` and `Puppy Linux - Grub2`;
+/// not `Puppy Linuxes`).
+pub fn labelled<'a>(entries: &'a [Entry], label: &str) -> Vec<&'a Entry> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.label
+                .strip_prefix(label)
+                .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        })
+        .collect()
+}
+
 /// The Boot#### entries in efivarfs under DIR; empty when there are none
 /// or it can't be read.
 fn efivars_entries(dir: &Path) -> Vec<Entry> {
@@ -263,11 +282,17 @@ fn efibootmgr(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// `bko-holt efi-dedupe DISK PART LOADER`.
+/// `bko-holt efi-dedupe DISK PART LOADER [--label LABEL]`.
 pub fn main(args: &[String]) -> u8 {
-    let [dev, part, loader] = args else {
-        eprintln!("usage: bko-holt efi-dedupe DISK PART LOADER");
-        return 2;
+    let (dev, part, loader, label) = match args {
+        [dev, part, loader] => (dev, part, loader, None),
+        [dev, part, loader, flag, label] if flag == "--label" && !label.is_empty() => {
+            (dev, part, loader, Some(label.as_str()))
+        }
+        _ => {
+            eprintln!("usage: bko-holt efi-dedupe DISK PART LOADER [--label LABEL]");
+            return 2;
+        }
     };
     let Ok(part) = part.parse::<u32>() else {
         eprintln!("bko-holt efi-dedupe: PART is a number");
@@ -294,12 +319,24 @@ pub fn main(args: &[String]) -> u8 {
             }
         }
     }
-    for e in matching(&entries, &disk, loader) {
+    let mut gone: Vec<&Entry> = matching(&entries, &disk, loader);
+    if let Some(l) = label {
+        for e in labelled(&entries, l) {
+            if !gone.iter().any(|g| g.number == e.number) {
+                gone.push(e);
+            }
+        }
+    }
+    for e in gone {
+        let why = if label.is_some_and(|l| labelled(std::slice::from_ref(e), l).len() == 1)
+            && matching(std::slice::from_ref(e), &disk, loader).is_empty()
+        {
+            format!("labelled as the entries the system's own installer replaces ({})", label.unwrap_or(""))
+        } else {
+            format!("the same partition and loader ({loader}) as the entry made next")
+        };
         match efibootmgr(&["--quiet", "--bootnum", &e.number, "--delete-bootnum"]) {
-            Ok(_) => println!(
-                "Boot{} ({:?}): the same partition and loader ({loader}) as the entry made next; deleted",
-                e.number, e.label
-            ),
+            Ok(_) => println!("Boot{} ({:?}): {why}; deleted", e.number, e.label),
             Err(err) => eprintln!(
                 "warning: bko-holt efi-dedupe: Boot{} ({:?}) not deleted: {err}",
                 e.number, e.label
@@ -312,6 +349,31 @@ pub fn main(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// --label's match: the label, or the label and more after white space.
+    #[test]
+    fn labelled_as_dobootpart_matches() {
+        let e = |n: &str, l: &str| Entry {
+            number: n.into(),
+            label: l.into(),
+            disk: None,
+            file: None,
+        };
+        let all = [
+            e("0001", "Puppy Linux - Grub2"),
+            e("0002", "Puppy Linux"),
+            e("0003", "Puppy Linuxes"),
+            e("0004", "debian"),
+            e("0005", "Puppy Linux\tx"),
+        ];
+        let got: Vec<&str> = labelled(&all, "Puppy Linux")
+            .iter()
+            .map(|e| e.number.as_str())
+            .collect();
+        assert_eq!(got, ["0001", "0002", "0005"]);
+        assert_eq!(main(&["a".into(), "1".into(), "x".into(), "--label".into()]), 2);
+        assert_eq!(main(&["a".into(), "1".into(), "x".into(), "--other".into(), "y".into()]), 2);
+    }
 
     const ESP: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
     const OTHER: &str = "9a8b7c6d-5e4f-3a2b-1c0d-ffeeddccbbaa";

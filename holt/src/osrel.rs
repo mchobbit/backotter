@@ -171,6 +171,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// TINYHAT, its squashfs root, and THDATA's overlay upper) is the files on
 /// its three partitions (`crate::tinyhat`), restored as they were with its
 /// MBR code and GRUB's core.img in the gap after it (docs/design/tinyhat.md).
+/// Puppy Linux TrixiePup64 Wayland 2606 (a frugal install: a GPT disk with
+/// the ESP and an ext4 of sfs files and the save folder) is the files on
+/// those two partitions (`crate::puppy`), restored as they were with no
+/// chroot, and its NVRAM entry made again (docs/design/puppy.md).
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -352,6 +356,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // their own and are refused by those markers (docs/design/tinyhat.md,
     // decision 4).  Never by ID_LIKE=arch.
     ("tinyhat", "1", "Tiny Hat 1"),
+    // Files on a partition, not an installed root (crate::puppy): its
+    // os-release is made from DISTRO_SPECS (ID=puppy, VERSION_ID=2606),
+    // never the merged root's (bdrv's ID=debian); told by PUPSTATE live and
+    // by its frugal directory offline, and only TrixiePup64 Wayland
+    // (DISTRO_FILE_PREFIX dpupt64w) by its own check (docs/design/puppy.md).
+    ("puppy", "2606", "Puppy Linux TrixiePup64 Wayland 2606"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -561,7 +571,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1470,7 +1480,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

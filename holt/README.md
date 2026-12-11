@@ -167,11 +167,14 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
   16.0 and on x86_64 only; any other development tree refused,
   docs/design/slackware.md), Qubes OS 4.3 (dom0, `src/qubes.rs`; 4.2 and
-  older refused), Ubuntu Core 24 (`src/snapcore.rs`) and Tiny Hat 1 (1.0.7
+  older refused), Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
   and later, x86_64, and the 32-bit i686 image offline only, restored from
   the 64-bit rescue image: a written image whose backup is its three partitions,
   TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump
-  --disk` from the rescue system, docs/design/tinyhat.md);
+  --disk` from the rescue system, docs/design/tinyhat.md) and Puppy Linux
+  TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
+  backup is its ESP and the ext4 holding the sfs files and the save folder,
+  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses

@@ -20,6 +20,7 @@ mod gnomeos;
 mod mageia;
 mod openindiana;
 mod pclinuxos;
+mod puppy;
 mod qubes;
 mod rawpart;
 mod rawvol;

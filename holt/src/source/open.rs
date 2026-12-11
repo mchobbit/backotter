@@ -1940,6 +1940,33 @@ impl<'a> Opener<'a> {
         has("etc/fstab") && (has("etc/os-release") || has("usr/lib/os-release"))
     }
 
+    /// The Puppy frugal installs on the filesystem mounted at DIR: its root
+    /// or a directory one or two levels down with the kernel, the initrd
+    /// and a puppy sfs (`crate::puppy::is_frugal`), as paths from DIR ("" for
+    /// DIR itself).  No link is followed.
+    fn puppy_dirs(&self, dir: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if crate::puppy::is_frugal(&self.h.list(dir)) {
+            out.push(String::new());
+        }
+        for a in self.h.list(dir) {
+            let pa = format!("{dir}/{a}");
+            if a == "lost+found" || !self.h.is_real_dir(&pa) {
+                continue;
+            }
+            if crate::puppy::is_frugal(&self.h.list(&pa)) {
+                out.push(format!("/{a}"));
+            }
+            for b in self.h.list(&pa) {
+                let pb = format!("{pa}/{b}");
+                if self.h.is_real_dir(&pb) && crate::puppy::is_frugal(&self.h.list(&pb)) {
+                    out.push(format!("/{a}/{b}"));
+                }
+            }
+        }
+        out
+    }
+
     fn os_of(&self, dir: &str) -> Value {
         let text = self
             .read_in(dir, "etc/os-release")
@@ -2172,14 +2199,19 @@ impl<'a> Opener<'a> {
                 dev: None,
             })?;
         }
+        let mut frugal: Vec<String> = Vec::new();
         for d in plain {
             let opts = parse::clean_options(&d.fstype);
             match self.probe(
                 &["mount", "-t", &d.fstype, "-o", opts, &d.name, &probe],
                 &probe,
-                |s| s.is_root(&probe),
+                |s| (s.is_root(&probe), s.puppy_dirs(&probe)),
             )? {
-                Some(true) => cands.push((
+                Some((false, dirs)) => frugal.extend(
+                    dirs.into_iter()
+                        .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
+                ),
+                Some((true, _)) => cands.push((
                     Root {
                         at: RootAt::Dev {
                             dev: d.name.clone(),
@@ -2189,7 +2221,6 @@ impl<'a> Opener<'a> {
                     },
                     d.label.clone(),
                 )),
-                Some(false) => {}
                 None => self.note(format!("{} ({}) won't mount to look", d.name, d.fstype)),
             }
         }
@@ -2206,6 +2237,17 @@ impl<'a> Opener<'a> {
                 })?;
             r.abroot = Some(present);
             return Ok(r);
+        }
+        // Puppy's frugal install (crate::puppy): files on a partition, no
+        // installed root to mount or chroot into, and no fstab.
+        if cands.is_empty() && !frugal.is_empty() {
+            return refuse(
+                "puppy_frugal",
+                format!(
+                    "a Puppy Linux frugal install ({}), not an installed root: there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (the frugal install's ext4 and the ESP, each mounted read-only as its backup source says), and the backup is of those two partitions",
+                    frugal.join(", ")
+                ),
+            );
         }
         match cands.len() {
             1 => Ok(cands.remove(0).0),

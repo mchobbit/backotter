@@ -583,7 +583,7 @@ fn versions(sys: &Sys) -> (String, Vec<String>) {
     let os = if crate::other::Family::current().is_some() {
         crate::other::os_release(sys)
     } else {
-        crate::osrel::read(sys)
+        crate::puppy::live_os(sys).or_else(|| crate::osrel::read(sys))
     };
     let osline = os.as_ref().map(|o| {
         format!(

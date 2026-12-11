@@ -72,9 +72,9 @@
 #
 # A stock installer-made system: unlocked at boot by the typed passphrase
 # (systemd-cryptsetup in dracut's initramfs asks behind Plymouth), no key
-# file, no BackShot1 unlock (bs1-adopt adds it afterwards; see
-# docs/design/nobara.md for why its family is A until bs1-luks learns to
-# take rd.luks.options off a GRUB/BLS command line).  The user "tester" in
+# file, no BackShot1 unlock (bs1-adopt adds it afterwards: family S, which
+# takes rd.luks.options off GRUB's BLS command line; docs/design/nobara.md,
+# G1).  The user "tester" in
 # users and wheel, a random password in /root/tester-password; root a random
 # password of its own in /root/root-password (setRootPassword true,
 # doReusePassword false; both mode 600, printed nowhere); the locale

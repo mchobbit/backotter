@@ -34,6 +34,11 @@
 #      on the ESP, which its entries name by checksum, not dracut's /boot
 #      one, so the remake is `sdbootutil mkinitrd` (below, "openSUSE's
 #      sdbootutil").
+#      dracut with GRUB's BLS entries (GRUB_ENABLE_BLSCFG=true; Nobara 44):
+#      rd.luks.options=UUID=... of an adopted volume, which would override
+#      crypttab's options, is taken out of GRUB's defaults, the entries,
+#      /etc/kernel/cmdline, grubenv's kernelopts and dracut's kernel_cmdline
+#      (below, "dracut with GRUB's BLS entries").
 #   D  initramfs-tools' cryptroot: keyscript=/usr/local/lib/backshot1/unlock-key
 #      (bs1-unlock-key), the key field left as it was (none, or
 #      decrypt_keyctl's cache ID, which ours ignores).  A volume with
@@ -162,6 +167,17 @@ LK_KS_MOD=99backshot1
 LK_KEYSTORE=
 # Family S on openSUSE's sdbootutil: its boot loader setting.
 LK_SDBU_CONF=/etc/sysconfig/bootloader
+# Family S on dracut with GRUB's BLS entries: GRUB's defaults, the entries,
+# kernel-install's command line, grubenv, and dracut's main configuration
+# (its drop-ins are LK_DRACUT_CONF's directory); the UUIDs whose
+# rd.luks.options adopt took out.
+LK_GRUB_DEFAULT=/etc/default/grub
+LK_GB_ENTRIES=/boot/loader/entries
+LK_GB_KCMDLINE=/etc/kernel/cmdline
+LK_GRUBENV=/boot/grub2/grubenv
+LK_DRACUT_MAIN=/etc/dracut.conf
+LK_GB=no
+LK_GB_UUIDS=
 
 lk_say() { echo "luks: $*"; }
 lk_err() { echo "bs1-adopt: $*" >&2; }
@@ -873,13 +889,171 @@ lk_uki_newfile() {
     if [[ -s $1 && $(tail -c 1 "$1" | od -An -tx1 | tr -d ' \n') != 0a ]]; then truncate -s -1 "$2"; fi
 }
 
-# lk_put_file FILE NEW: FILE made NEW's bytes, unless they are already.
+# lk_put_file FILE NEW [WHAT]: FILE made NEW's bytes, unless they are
+# already; WHAT says what came out.
 lk_put_file() {
     cmp -s "$1" "$2" && return 0
     lk_save "$1" || return 1
     cat "$2" >"$1" || return 1
     LK_CHANGED=$((LK_CHANGED + 1))
-    lk_say "wrote $1 (its rd.luks arguments taken out, the rest as it was)"
+    lk_say "wrote $1 (${3:-its rd.luks arguments} taken out, the rest as it was)"
+}
+
+# dracut with GRUB's BLS entries (Nobara 44: Calamares's nobaralvm puts
+# rd.luks.uuid=U rd.luks.options=U=discard,x-initrd.attach in
+# GRUB_CMDLINE_LINUX_DEFAULT and in 90-nobara-lvm.conf's kernel_cmdline).
+# rd.luks.options=U=... on the command line replaces crypttab's options for
+# U (systemd-cryptsetup-generator), keyfile-timeout with them, so adopt
+# takes it out, for its own volumes only, of every file that gives the
+# next boot's command line: GRUB_CMDLINE_LINUX(_DEFAULT) in
+# /etc/default/grub (bko-holt load reruns grub2-mkconfig, which rewrites
+# the entries' options from it), the entries' options lines,
+# /etc/kernel/cmdline (kernel-install's, for a new kernel's entry),
+# grubenv's kernelopts, and dracut's kernel_cmdline (baked into the
+# initramfs's etc/cmdline.d, which the generator doesn't read; taken out
+# all the same).  Each file's original goes to orig/, the rest of it byte
+# for byte.  The volume's crypttab line must already carry every option the
+# command line gave it.  Anything else that overrides crypttab
+# (rd.luks.key, rd.luks.crypttab, rd.luks.options for every volume) stays
+# family A.  The running /proc/cmdline keeps the words until the next boot,
+# so the decision reads the files too.
+
+# lk_grub_bls: GRUB reads BLS entries (GRUB_ENABLE_BLSCFG=true in
+# /etc/default/grub, read as grub2-mkconfig reads it), and sdbootutil
+# doesn't manage them.
+lk_grub_bls() {
+    local v
+    [[ -f $LK_GRUB_DEFAULT ]] || return 1
+    ! lk_sdbootutil || return 1
+    # shellcheck disable=SC1090
+    v=$(set +eu; . "$LK_GRUB_DEFAULT" >/dev/null 2>&1; echo "${GRUB_ENABLE_BLSCFG:-}")
+    [[ $v == true ]]
+}
+
+# lk_gb_files: "KIND FILE" for each file that carries a command line, those
+# that are there.
+lk_gb_files() {
+    local f
+    [[ -f $LK_GRUB_DEFAULT ]] && echo "grub $LK_GRUB_DEFAULT"
+    [[ -f $LK_GB_KCMDLINE ]] && echo "cmdline $LK_GB_KCMDLINE"
+    for f in "$LK_GB_ENTRIES"/*.conf; do [[ -f $f ]] && echo "entry $f"; done
+    [[ -f $LK_GRUBENV ]] && echo "grubenv $LK_GRUBENV"
+    for f in "$LK_DRACUT_MAIN" "${LK_DRACUT_CONF%/*}"/*.conf; do
+        [[ -f $f && $f != "$LK_DRACUT_CONF" ]] && echo "dracut $f"
+    done
+    return 0
+}
+
+# lk_gb_sel KIND: an awk regex for the lines of a KIND file that carry it.
+lk_gb_sel() {
+    case $1 in
+    grub) echo '^[[:space:]]*(export[[:space:]]+)?GRUB_CMDLINE_LINUX(_DEFAULT)?=' ;;
+    cmdline) echo '^[^#]' ;;
+    entry) echo '^[[:space:]]*options[[:space:]]' ;;
+    grubenv) echo '^kernelopts=' ;;
+    dracut) echo '^[[:space:]]*kernel_cmdline[+]?=' ;;
+    esac
+}
+
+# lk_gb_text: the words of the next boot's command line in those files
+# (not dracut's: the initramfs's own), one a line, quotes dropped.
+lk_gb_text() {
+    local kind f
+    while read -r kind f; do
+        [[ $kind == dracut ]] && continue
+        awk -v sel="$(lk_gb_sel "$kind")" -v q="[\"']" '$0 ~ sel { gsub(q, " "); for (i = 1; i <= NF; i++) print $i }' "$f"
+    done < <(lk_gb_files)
+}
+
+# lk_gb_left: the words on stdin (one a line) that override crypttab and
+# that adopt doesn't take out: all but rd.luks.options=UUID=..., as a line.
+lk_gb_left() {
+    grep -E '^(rd\.)?luks\.(options|key|crypttab)=' | grep -Ev "^(rd\.)?luks\.options=$LK_UUID_RE=" |
+        awk '!seen[$0]++' | paste -s -d ' ' -
+}
+
+# lk_gb_opts UUID: the options each rd.luks.options=UUID=... on stdin gives.
+lk_gb_opts() {
+    awk -v u="$(tr 'A-F' 'a-f' <<<"$1")" '
+        { w = tolower($0); sub(/^rd[.]/, "", w) }
+        index(w, "luks.options=" u "=") == 1 { v = $0; sub(/^(rd[.])?luks[.]options=[^=]*=/, "", v); if (!seen[v]++) print v }'
+}
+
+# lk_gb_within OPTIONS LINE: each of OPTIONS is among crypttab's LINE options.
+lk_gb_within() {
+    local a arr=()
+    IFS=, read -ra arr <<<"$1"
+    for a in "${arr[@]}"; do [[ -z $a || ,$2, == *",$a,"* ]] || return 1; done
+}
+
+# lk_gb_drop FILE KIND UUID...: FILE's text without rd.luks.options=UUID=...
+# (or luks.options=) for those UUIDs in its KIND lines, all else byte for
+# byte: a word's whitespace before it goes with it, or the whitespace after
+# it when a quote or the line's start is before it.
+lk_gb_drop() {
+    local f=$1 kind=$2 u re=''
+    shift 2
+    for u in "$@"; do re+="${re:+|}$(tr 'A-F' 'a-f' <<<"$u")"; done
+    awk -v sel="$(lk_gb_sel "$kind")" -v re="^(rd[.])?luks[.]options=($re)=" -v wre="[^[:space:]\"']+" '
+        $0 !~ sel { print; next }
+        {
+            s = $0; out = ""; cut = 0
+            while (match(s, wre)) {
+                sep = substr(s, 1, RSTART - 1); w = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                if (cut) { sub(/^[[:space:]]+/, "", sep); cut = 0 }
+                if (tolower(w) ~ re) {
+                    if (sep ~ /[[:space:]]$/) sub(/[[:space:]]+$/, "", sep)
+                    else cut = 1
+                    out = out sep
+                    continue
+                }
+                out = out sep w
+            }
+            if (cut) sub(/^[[:space:]]+/, "", s)
+            print out s
+        }' "$f"
+}
+
+# lk_gb_newfile FILE KIND NEW UUID...: lk_gb_drop's text in NEW, without a
+# final newline when FILE has none; grubenv padded with # to its size.
+lk_gb_newfile() {
+    local f=$1 kind=$2 new=$3 n
+    shift 3
+    lk_gb_drop "$f" "$kind" "$@" >"$new" || return 1
+    if [[ -s $f && $(tail -c 1 "$f" | od -An -tx1 | tr -d ' \n') != 0a ]]; then truncate -s -1 "$new" || return 1; fi
+    if [[ $kind == grubenv ]]; then
+        n=$(($(wc -c <"$f") - $(wc -c <"$new")))
+        [[ $n -le 0 ]] || head -c "$n" /dev/zero | tr '\0' '#' >>"$new"
+    fi
+}
+
+# lk_gb_put UUID...: those volumes' rd.luks.options taken out of every file.
+lk_gb_put() {
+    local kind f dir i=0
+    dir=$(mktemp -d) || return 1
+    while read -r kind f; do
+        i=$((i + 1))
+        if ! lk_gb_newfile "$f" "$kind" "$dir/$i" "$@" || ! lk_put_file "$f" "$dir/$i" "rd.luks.options=${*/%/=...}"; then
+            lk_err "couldn't rewrite $f"
+            rm -rf "$dir"
+            return 1
+        fi
+    done < <(lk_gb_files)
+    rm -rf "$dir"
+}
+
+# lk_gb_image IMAGE LIST: the remade image's etc/cmdline.d (dracut's
+# kernel_cmdline) has none of the words adopt took out; a warning only,
+# as systemd-cryptsetup-generator reads /proc/cmdline, not those files.
+lk_gb_image() {
+    local p u
+    while read -r p; do
+        for u in $LK_GB_UUIDS; do
+            [[ -n $(lsinitrd -f "$p" "$1" 2>/dev/null | tr -s '[:space:]' '\n' | lk_gb_opts "$u") ]] &&
+                lk_say "  $1: $p still has rd.luks.options=$u=... (warning: the initramfs's own command line, which systemd-cryptsetup-generator doesn't read)"
+        done
+    done < <(grep -E '^etc/cmdline\.d/[^/]+\.conf$' <<<"$2")
+    return 0
 }
 
 # lk_u32 FILE OFFSET / lk_u16: little-endian integers from FILE (od reads
@@ -1537,7 +1711,13 @@ luks_adopt() {
             fi
         fi
     fi
-    if [[ $family == S && $scmd =~ $over ]]; then
+    # dracut with GRUB's BLS entries: the files' command line too, which may
+    # differ from /proc/cmdline since this boot (a --luks-off, say).
+    local gb=no gbcmd='' gbleft='' gb_uuids=() gbo
+    if [[ $family == S && $gen == dracut ]] && lk_grub_bls; then
+        gb=yes gbcmd="$cmdline $(lk_gb_text | paste -s -d ' ' -)"
+    fi
+    if [[ $family == S && ($scmd =~ $over || ($gb == yes && $gbcmd =~ $over)) ]]; then
         if [[ $LK_UKI == yes && -z $ukiwhy && -z $stray && $LK_INI == "$LK_CRYPTTAB_INI" ]]; then
             # Moved into crypttab.initramfs, per volume, below.
             LK_UKI_XLATE=yes
@@ -1546,6 +1726,12 @@ luks_adopt() {
             family=A reason="rd.luks.options, rd.luks.key or rd.luks.crypttab on the command line would override crypttab, and the boot loader adds $stray (its entry, not the files mkinitcpio bakes into its unified kernel images), which bs1-adopt doesn't rewrite"
         elif [[ -n $ukiwhy ]]; then
             family=A reason="rd.luks.options, rd.luks.key or rd.luks.crypttab on the command line would override crypttab, and $ukiwhy"
+        elif [[ $gb == yes ]]; then
+            # Taken out of the files, per volume, below.
+            gbleft=$(tr -s '[:space:]' '\n' <<<"$gbcmd" | lk_gb_left)
+            if [[ -z $gbleft ]]; then LK_GB=yes
+            else family=A reason="$gbleft on the command line would override crypttab, and bs1-adopt takes only a volume's own rd.luks.options=UUID=... off GRUB's BLS command line"
+            fi
         else
             family=A reason="rd.luks.options, rd.luks.key or rd.luks.crypttab on the command line would override crypttab (the boot loader's entry or GRUB's: bs1-adopt rewrites only the command line mkinitcpio bakes into unified kernel images from ${LK_UKI_FILES%% *} or $LK_UKI_DROPIN)"
         fi
@@ -1643,6 +1829,16 @@ luks_adopt() {
             ;;
         esac
         [[ -n $how ]] || continue
+        # dracut with GRUB's BLS entries: the command line's options for the
+        # volume come out, so its crypttab line must already have them.
+        if [[ $LK_GB == yes && $how == S ]]; then
+            while read -r gbo; do
+                [[ -n $gbo ]] || continue
+                lk_gb_within "$gbo" "$o" ||
+                    unhandled+=("rd.luks.options=$uuid=$gbo on the command line gives $name options its crypttab line (${o:--}) lacks")
+            done < <(tr -s '[:space:]' '\n' <<<"$gbcmd" | lk_gb_opts "$uuid")
+            gb_uuids+=("$uuid")
+        fi
         vol_list+=("$name:$uuid:$how")
         fix=0
         [[ $scmd == *"$uuid"* ]] && fix=1
@@ -1728,6 +1924,16 @@ luks_adopt() {
         done
         rm -rf "$xl_dir"
         lk_say "(/proc/cmdline keeps the rd.luks arguments until the next boot, which takes the images remade below)"
+    fi
+    # The command line's rd.luks.options for each S volume, after crypttab
+    # and before the remake (dracut's kernel_cmdline goes into the image).
+    if [[ $LK_GB == yes && ${#gb_uuids[@]} -gt 0 ]]; then
+        LK_GB_UUIDS=${gb_uuids[*]}
+        if ! lk_gb_put "${gb_uuids[@]}"; then
+            lk_err "putting everything back"
+            luks_off
+            return 1
+        fi
     fi
     LK_BLS_VOLS=("${edits_bls[@]}")
     if [[ ${#edits_bls[@]} -gt 0 ]]; then
@@ -1972,6 +2178,7 @@ lk_check() {
                 fi
             done
         fi
+        [[ $family:$gen != S:dracut || -z ${LK_GB_UUIDS:-} ]] || lk_gb_image "$img" "$list"
         grep -Eq '(^|/)usb-storage\.ko' <<<"$list" || grep -qs '/usb-storage\.ko' /lib/modules/*/modules.builtin ||
             lk_say "  $img: no usb-storage module in it (warning)"
         [[ $bad -eq 0 ]] && lk_say "  $img: ok"
@@ -3064,6 +3271,11 @@ luks_off() {
         for o in "$LUKS_ORIG"/*; do
             [[ -e $o ]] || continue
             f=${o##*/}; f=${f//%//}
+            # A BLS entry whose kernel went since adopt stays gone.
+            if [[ ! -e $f && $f == "$LK_GB_ENTRIES"/*.conf ]]; then
+                rm -f "$o" && lk_say "left out $f (gone since adopt: its kernel was removed)"
+                continue
+            fi
             if cat "$o" >"$f" && rm -f "$o"; then
                 lk_say "put back $f" && changed=1
             else

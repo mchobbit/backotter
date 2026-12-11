@@ -1761,6 +1761,21 @@ runs it) doesn't rewrite them, so the two couldn't land in the same step;
 a boot whose command line no longer names the volume, with no crypttab
 line for it either, would wait for its root until the emergency shell.
 
+**S on dracut with GRUB's BLS entries** (`GRUB_ENABLE_BLSCFG=true` in
+`/etc/default/grub`; Nobara 44, whose installer puts
+`rd.luks.options=UUID=discard,x-initrd.attach` on every command line):
+adopt takes `rd.luks.options=UUID=...` (or `luks.`) of each volume it
+adopts, and no other UUID's, out of `GRUB_CMDLINE_LINUX` and
+`GRUB_CMDLINE_LINUX_DEFAULT`, `/etc/kernel/cmdline`, the `options` lines of
+`/boot/loader/entries/*.conf`, grubenv's `kernelopts` and dracut's
+`kernel_cmdline` (in `/etc/dracut.conf` and `/etc/dracut.conf.d`), the rest
+of each file byte for byte and its original in `/etc/backshot1/orig/`, then
+remakes the initramfs.  The decision reads those files as well as
+`/proc/cmdline`, so a rerun before the reboot changes nothing.  It stays
+family A when the volume's crypttab line lacks an option the command line
+gave it, and for `rd.luks.key=`, `rd.luks.crypttab=` or an
+`rd.luks.options=` for every volume (docs/design/nobara.md, G1).
+
 **S, Ubuntu's ZFS keystore** (Ubuntu 26.10's "ZFS + encryption", the
 Thinkpad 2026-11-19; volume HOW `K` in the record).  `rpool` is natively
 encrypted with a raw key, `keylocation=file:///run/keystore/rpool/system.key`,

@@ -2750,6 +2750,391 @@ class AdoptSdbootutil(Tmp):
         self.assertEqual(self.calls("sdbootutil"), [])
 
 
+GB_KV = "7.3.7-201.nobara.fc44.x86_64"
+GB_MID = "0123456789abcdef0123456789abcdef"
+OWN = "22222222-3333-4444-5555-666666666666"
+
+# dracut --force --kver KVER: /boot/initramfs-KVER.img, a JSON "image" of
+# the crypttab it reads and of dracut's kernel_cmdline (sourced from
+# /etc/dracut.conf and its drop-ins, as dracut does) in etc/cmdline.d.
+GB_DRACUT = r'''#!/usr/bin/env python3
+import glob, json, os, subprocess, sys
+t = %(root)r
+open(os.path.join(t, "dracut-calls"), "a").write(" ".join(sys.argv[1:]) + "\n")
+kver = sys.argv[sys.argv.index("--kver") + 1]
+confs = [c for c in [os.path.join(t, "etc/dracut.conf")] + sorted(glob.glob(os.path.join(t, "etc/dracut.conf.d/*.conf"))) if os.path.exists(c)]
+kc = subprocess.run(["bash", "-c", 'kernel_cmdline=; for f; do . "$f"; done; printf %%s "$kernel_cmdline"', "x"] + confs,
+                    capture_output=True, text=True).stdout.strip()
+img = {"etc/crypttab": open(os.path.join(t, "etc/crypttab")).read()}
+if kc:
+    img["etc/cmdline.d/01-default.conf"] = kc + "\n"
+json.dump(img, open(os.path.join(t, "boot", "initramfs-" + kver + ".img"), "w"))
+'''
+
+# lsinitrd on those images: -m (systemd), -f PATH IMAGE, or the listing.
+GB_LSINITRD = r'''#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+if a[0] == "-m":
+    print("systemd")
+    sys.exit(0)
+if a[0] == "-f":
+    d = json.load(open(a[2]))
+    if a[1] not in d:
+        sys.exit(1)
+    sys.stdout.write(d[a[1]])
+    sys.exit(0)
+d = json.load(open(a[0]))
+for p in list(d) + ["usr/lib/modules/x/kernel/drivers/usb/storage/usb-storage.ko.zst"]:
+    print("-rw-r--r--   1 root     root            1 Dec 11 00:00 " + p)
+'''
+
+
+class GrubBlsFakes(Tmp):
+    """A fake dracut + GRUB-BLS root (Nobara 44's shape) for luks_adopt and
+    luks_off: /etc/default/grub, /etc/kernel/cmdline, the BLS entries,
+    grubenv, dracut's configuration, crypttab; dracut and lsinitrd on JSON
+    images.  The tests (here and test_nobara_bootstrap's) write the files."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cret")
+        for d in ("etc/default", "etc/kernel", "etc/dracut.conf.d", "boot/loader/entries", "boot/grub2"):
+            (t / d).mkdir(parents=True)
+        self.tab = t / "etc/crypttab"
+        self.grub = t / "etc/default/grub"
+        self.kcmd = t / "etc/kernel/cmdline"
+        self.entry = t / f"boot/loader/entries/{GB_MID}-{GB_KV}.conf"
+        self.rescue = t / f"boot/loader/entries/{GB_MID}-0-rescue.conf"
+        self.grubenv = t / "boot/grub2/grubenv"
+        self.dconf = t / "etc/dracut.conf.d/90-nobara-lvm.conf"
+        self.conf = t / "etc/dracut.conf.d/90-backshot1.conf"
+        self.vols = [f"/dev/nvme0n1p3 {UUID} luks-{UUID}"]
+        self.gen = "dracut"
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1 $2" in
+            "-no TARGET") echo "{t}/drive" ;;
+            "-no SOURCE") echo /dev/sdb1 ;;
+            "-no FSTYPE") echo xfs ;;
+            esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
+        exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
+        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "dracut", GB_DRACUT % {"root": str(t)})
+        exe(self.bin / "lsinitrd", GB_LSINITRD)
+        # GNU cpio, with which lsinitrd reads images.
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
+
+    def write(self, tab, grub, kcmd, options, dconf, grubenv=None):
+        """The installed system's files; /proc/cmdline is the entry's."""
+        self.tab.write_text(tab)
+        self.grub.write_text(grub)
+        self.kcmd.write_text(kcmd)
+        for e, title in ((self.entry, f"Nobara Linux ({GB_KV}) 44"), (self.rescue, "Nobara Linux (0-rescue) 44")):
+            e.write_text(f"title {title}\nversion {GB_KV}\nlinux /vmlinuz-{GB_KV}\ninitrd /initramfs-{GB_KV}.img\n"
+                         f"options {options}\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class nobara\n")
+        self.dconf.write_text(dconf)
+        if grubenv is not None:
+            self.grubenv.write_bytes(grubenv)
+        self.boot()
+
+    def boot(self):
+        """A reboot through the entry: /proc/cmdline is its options."""
+        opts = re.search(r"(?m)^options (.*)$", self.entry.read_text()).group(1)
+        (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-{GB_KV} {opts}\n")
+
+    def adopt(self, what="luks_adopt", rc=0):
+        t = self.t
+        vols = " ".join(shlex.quote(v) for v in self.vols)
+        script = textwrap.dedent(f"""\
+            set -uo pipefail
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{self.tab}" LK_CRYPTTAB_INI="{t}/etc/crypttab.initramfs" LK_IMG_DIRS="{t}/boot"
+            LK_SDBU_CONF="{t}/no-bootloader" LK_UKI_PRESETS="{t}/etc/mkinitcpio.d" LK_MKI_CONF_D="{t}/etc/mkinitcpio.conf.d"
+            LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{t}/usr/lib/dracut/modules.d" LK_DRACUT_MAIN="{t}/etc/dracut.conf"
+            LK_GRUB_DEFAULT="{self.grub}" LK_GB_ENTRIES="{t}/boot/loader/entries" LK_GB_KCMDLINE="{self.kcmd}" LK_GRUBENV="{self.grubenv}"
+            UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            internal_disk() {{ echo nvme0n1; }}
+            is_abroot() {{ false; }}
+            lk_generator() {{ echo {self.gen}; }}
+            lk_dracut_systemd() {{ true; }}
+            lk_mkinitcpio_conf() {{ echo "HOOKS base systemd autodetect block sd-encrypt filesystems fsck"; echo "FILES "; }}
+            lk_remake() {{ dracut --force --kver {GB_KV}; }}
+            lk_luks_volumes() {{ printf '%s\\n' {vols}; }}
+            lk_early() {{ true; }}
+            {what}
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def files(self):
+        """Every file of the system's (its bytes and mode), BackShot1's own
+        record directory and the images aside."""
+        out = {}
+        for p in sorted((self.t / "etc").rglob("*")) + sorted((self.t / "boot").rglob("*")):
+            if p.is_file() and "backshot1" not in p.parts and not p.name.startswith("initramfs-"):
+                out[str(p.relative_to(self.t))] = (p.read_bytes(), stat.S_IMODE(p.stat().st_mode))
+        return out
+
+    def orig(self, p):
+        return self.t / "etc/backshot1/orig" / str(p).replace("/", "%")
+
+    def rec(self):
+        return (self.t / "etc/backshot1/luks-unlock").read_text()
+
+    def dracut_calls(self):
+        p = self.t / "dracut-calls"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def image(self):
+        return json.loads((self.t / f"boot/initramfs-{GB_KV}.img").read_text())
+
+
+GB_OPT = f"rd.luks.options={UUID}=discard,x-initrd.attach"
+GB_VG = "nobara_0123456789ab"
+GB_WORDS = f"rd.lvm.lv={GB_VG}/root rd.lvm.lv={GB_VG}/swap rd.luks.uuid={UUID} {GB_OPT}"
+GB_RESUME = "resume=UUID=99999999-8888-7777-6666-555555555555"
+
+
+def gb_grub(words=GB_WORDS, bls="true", linux=f"rd.luks.options={UUID}=discard rd.luks.options={OTHER}=discard"):
+    return (f"GRUB_DEFAULT='saved'\nGRUB_DISABLE_RECOVERY='true'\nGRUB_DISABLE_SUBMENU='true'\nGRUB_ENABLE_BLSCFG='{bls}'\n"
+            f"GRUB_TERMINAL_OUTPUT='console'\nGRUB_TIMEOUT='5'\nGRUB_CMDLINE_LINUX=\"{linux}\"\n"
+            f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb {words} splash {GB_RESUME}'\nGRUB_DISTRIBUTOR='Nobara'\n")
+
+
+def gb_grubenv(kernelopts):
+    head = f"# GRUB Environment Block\nsaved_entry={GB_MID}-{GB_KV}\n" + (f"kernelopts={kernelopts}\n" if kernelopts else "") + "boot_success=0\n"
+    return (head + "#" * (1024 - len(head))).encode()
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptGrubBls(GrubBlsFakes):
+    """luks_adopt and luks_off on dracut with GRUB's BLS entries (Nobara 44:
+    rd.luks.options=UUID=... on every entry, /etc/kernel/cmdline, GRUB's
+    defaults and dracut's kernel_cmdline): family S, those words taken out
+    for the adopted volumes only, the originals kept for --luks-off."""
+
+    OPTIONS = f"root=/dev/mapper/{GB_VG}-root ro rd.luks.options={UUID}=discard rd.luks.options={OTHER}=discard quiet rhgb {GB_WORDS} splash {GB_RESUME}"
+    TAB = f"# /etc/crypttab\nluks-{UUID} UUID={UUID} none luks,discard,x-initrd.attach\n"
+    DCONF = f'add_dracutmodules+=" lvm crypt systemd-cryptsetup "\nadd_drivers+=" dm_snapshot "\nkernel_cmdline+=" {GB_WORDS} "\n'
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.TAB, gb_grub(), self.OPTIONS + "\n", self.OPTIONS, self.DCONF,
+                   gb_grubenv(f"root=/dev/mapper/{GB_VG}-root ro {GB_OPT} quiet"))
+        os.chmod(self.grub, 0o644)
+        os.chmod(self.grubenv, 0o600)
+
+    @staticmethod
+    def stripped(s):
+        return s.replace(f" {GB_OPT}", "").replace(f"rd.luks.options={UUID}=discard ", "")
+
+    def test_adopt_rerun_reboot_and_off(self):
+        before = self.files()
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): luks-{UUID}:{UUID}:S", out)
+        self.assertIn("family=S\n", self.rec())
+        self.assertEqual(self.tab.read_text(), f"# /etc/crypttab\nluks-{UUID}\tUUID={UUID}\t{KEYSPEC}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n")
+        # Only the adopted volume's words; OTHER's (no volume here) stay.
+        grub = self.grub.read_text()
+        self.assertEqual(grub, self.stripped(gb_grub()))
+        self.assertIn(f'GRUB_CMDLINE_LINUX="rd.luks.options={OTHER}=discard"\n', grub)
+        self.assertIn(f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb rd.lvm.lv={GB_VG}/root rd.lvm.lv={GB_VG}/swap rd.luks.uuid={UUID} splash {GB_RESUME}'\n", grub)
+        want = self.stripped(self.OPTIONS)
+        self.assertNotIn(f"rd.luks.options={UUID}", want)
+        self.assertIn(f"rd.luks.options={OTHER}=discard", want)
+        self.assertEqual(self.kcmd.read_text(), want + "\n")
+        for e in (self.entry, self.rescue):
+            self.assertIn(f"\noptions {want}\n", e.read_text())
+        env = self.grubenv.read_bytes()
+        self.assertEqual(len(env), 1024)
+        self.assertIn(f"\nkernelopts=root=/dev/mapper/{GB_VG}-root ro quiet\n".encode(), env)
+        self.assertIn(f"saved_entry={GB_MID}-{GB_KV}\n".encode(), env)
+        self.assertTrue(env.endswith(b"#"))
+        self.assertEqual(self.dconf.read_text(), self.DCONF.replace(f" {GB_OPT}", ""))
+        # Each changed file's original, byte for byte; the image has crypttab
+        # and no rd.luks.options in etc/cmdline.d.
+        for rel in ("etc/crypttab", "etc/default/grub", "etc/kernel/cmdline", f"boot/loader/entries/{GB_MID}-{GB_KV}.conf",
+                    f"boot/loader/entries/{GB_MID}-0-rescue.conf", "boot/grub2/grubenv", "etc/dracut.conf.d/90-nobara-lvm.conf"):
+            self.assertEqual(self.orig(self.t / rel).read_bytes(), before[rel][0], rel)
+        self.assertEqual(self.dracut_calls(), [f"--force --kver {GB_KV}"])
+        img = self.image()
+        self.assertIn(f"luks-{UUID}\tUUID={UUID}\t{KEYSPEC}\t", img["etc/crypttab"])
+        self.assertNotIn("rd.luks.options", img["etc/cmdline.d/01-default.conf"])
+        self.assertIn(f"rd.luks.uuid={UUID}", img["etc/cmdline.d/01-default.conf"])
+        self.assertIn(f"initramfs-{GB_KV}.img: ok", out)
+        adopted = self.files()
+        origs = {p.name: p.read_bytes() for p in (self.t / "etc/backshot1/orig").iterdir()}
+
+        # Again before the reboot (/proc/cmdline still has the words): nothing.
+        out = self.adopt()
+        self.assertIn("family S", out)
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual(self.files(), adopted)
+        self.assertEqual({p.name: p.read_bytes() for p in (self.t / "etc/backshot1/orig").iterdir()}, origs)
+        self.assertEqual(len(self.dracut_calls()), 1)
+
+        # And after it.
+        self.boot()
+        self.assertNotIn(f"rd.luks.options={UUID}", (self.t / "proc-cmdline").read_text())
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual(self.files(), adopted)
+        self.assertEqual(len(self.dracut_calls()), 1)
+
+        out = self.adopt("luks_off")
+        self.assertIn(f"put back {self.grub}", out)
+        self.assertEqual(self.files(), before, "--luks-off puts every file back byte for byte, its mode too")
+        self.assertFalse((self.t / "etc/backshot1").exists())
+        self.assertFalse(self.conf.exists())
+        self.assertEqual(len(self.dracut_calls()), 2)
+        self.assertIn(GB_OPT, self.image()["etc/cmdline.d/01-default.conf"])
+
+    def test_only_the_adopted_volumes_words(self):
+        # A second volume on the disk opens with a key file of its own: its
+        # rd.luks.options stays, as does the crypttab line.
+        self.vols.append(f"/dev/nvme0n1p4 {OWN} luks-{OWN}")
+        own = f"luks-{OWN} UUID={OWN} /etc/cryptsetup-keys.d/own.key luks\n"
+        self.tab.write_text(self.TAB + own)
+        self.grub.write_text(gb_grub(words=f"{GB_WORDS} rd.luks.options={OWN}=discard"))
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): luks-{UUID}:{UUID}:S; own: luks-{OWN}:{OWN}", out)
+        grub = self.grub.read_text()
+        self.assertNotIn(f"rd.luks.options={UUID}", grub)
+        self.assertIn(f"rd.luks.uuid={UUID} rd.luks.options={OWN}=discard splash", grub)
+        self.assertIn(f"rd.luks.options={OTHER}=discard", grub)
+        self.assertTrue(self.tab.read_text().endswith(own))
+
+    def test_files_put_back_since_the_boot(self):
+        # The running command line has none (booted from stripped entries),
+        # the files have them again: they're read too, and taken out.
+        (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz-{GB_KV} root=/dev/mapper/{GB_VG}-root ro quiet\n")
+        out = self.adopt()
+        self.assertIn("family S", out)
+        self.assertNotIn(f"rd.luks.options={UUID}", self.grub.read_text() + self.entry.read_text() + self.kcmd.read_text())
+
+    def test_refusals_stay_attended(self):
+        cases = [
+            ("options crypttab lacks", lambda: self.tab.write_text(f"luks-{UUID} UUID={UUID} none luks\n"),
+             f"rd.luks.options={UUID}=discard,x-initrd.attach on the command line gives luks-{UUID} options its crypttab line (luks) lacks"),
+            ("a key", lambda: self.grub.write_text(gb_grub(words=f"{GB_WORDS} rd.luks.key={UUID}=/k")),
+             f"rd.luks.key={UUID}=/k on the command line would override crypttab"),
+            ("every volume's options", lambda: self.grub.write_text(gb_grub(words=f"{GB_WORDS} rd.luks.options=discard")),
+             "rd.luks.options=discard on the command line would override crypttab"),
+            ("crypttab off", lambda: self.kcmd.write_text(self.OPTIONS + " rd.luks.crypttab=no\n"),
+             "rd.luks.crypttab=no on the command line"),
+        ]
+        for name, setup, why in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                self.setUp_files()
+                setup()
+                before = self.files()
+                out = self.adopt()
+                self.assertIn(why, out)
+                self.assertIn("family=A\n", self.rec())
+                self.assertEqual(self.files(), before, "nothing changes")
+                self.assertEqual(self.dracut_calls(), [])
+
+    def setUp_files(self):
+        self.write(self.TAB, gb_grub(), self.OPTIONS + "\n", self.OPTIONS, self.DCONF,
+                   gb_grubenv(f"root=/dev/mapper/{GB_VG}-root ro {GB_OPT} quiet"))
+        self.conf.unlink(missing_ok=True)
+
+    def test_not_grub_bls_or_not_dracut_as_before(self):
+        cases = [
+            ("BLSCFG false", lambda: self.grub.write_text(gb_grub(bls="false")), "dracut"),
+            ("no /etc/default/grub", lambda: self.grub.unlink(), "dracut"),
+            ("mkinitcpio", lambda: None, "mkinitcpio"),
+        ]
+        for name, setup, gen in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                self.setUp_files()
+                setup()
+                self.gen = gen
+                before = self.files()
+                out = self.adopt()
+                self.assertIn("would override crypttab (the boot loader's entry or GRUB's", out)
+                self.assertIn("family=A\n", self.rec())
+                self.assertEqual(self.files(), before)
+                self.assertEqual(self.dracut_calls(), [])
+
+    def test_no_override_is_plain_s(self):
+        # Fedora's anaconda: rd.luks.uuid alone.  Only crypttab changes.
+        plain = f"root=/dev/mapper/{GB_VG}-root ro rd.luks.uuid=luks-{UUID} rhgb quiet"
+        self.write(self.TAB, gb_grub(words=f"rd.luks.uuid=luks-{UUID}", linux=""), plain + "\n", plain,
+                   'add_dracutmodules+=" crypt "\n', gb_grubenv(""))
+        before = self.files()
+        out = self.adopt()
+        self.assertIn("family S (initramfs: dracut)", out)
+        changed = {k for k, v in self.files().items() if before.get(k) != v}
+        self.assertEqual(changed, {"etc/crypttab", "etc/dracut.conf.d/90-backshot1.conf"})
+        self.assertEqual([p.name for p in (self.t / "etc/backshot1/orig").iterdir()], [str(self.tab).replace("/", "%")])
+
+    def test_luks_off_leaves_a_removed_kernels_entry_out(self):
+        before = self.files()
+        self.adopt()
+        self.rescue.unlink()
+        out = self.adopt("luks_off")
+        self.assertIn(f"left out {self.rescue}", out)
+        self.assertFalse(self.rescue.exists())
+        self.assertEqual(self.entry.read_bytes(), before[str(self.entry.relative_to(self.t))][0])
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class GrubBlsDrop(Tmp):
+    """lk_gb_drop: rd.luks.options=UUID=... out of the command-line lines,
+    for those UUIDs only, everything else byte for byte."""
+
+    def drop(self, kind, text, *uuids):
+        f = self.t / "f"
+        f.write_text(text)
+        r = subprocess.run([BASH, "-c", f'. "{BS1}/bs1-luks"; lk_gb_drop "$@"', "x", str(f), kind, *uuids],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_grub_lines(self):
+        o = f"rd.luks.options={UUID}=discard"
+        cases = [
+            (f"GRUB_CMDLINE_LINUX='{o}'\n", "GRUB_CMDLINE_LINUX=''\n"),
+            (f"GRUB_CMDLINE_LINUX=\"{o} quiet\"\n", 'GRUB_CMDLINE_LINUX="quiet"\n'),
+            (f"export GRUB_CMDLINE_LINUX=\"a {o} b\"\n", 'export GRUB_CMDLINE_LINUX="a b"\n'),
+            (f"GRUB_CMDLINE_LINUX_DEFAULT='a\t{o}'\n", "GRUB_CMDLINE_LINUX_DEFAULT='a'\n"),
+            (f"GRUB_CMDLINE_LINUX='a {o} {o.upper().replace('RD.LUKS.OPTIONS', 'rd.luks.options')} luks.options={UUID}=x b'\n",
+             "GRUB_CMDLINE_LINUX='a b'\n"),
+            (f"GRUB_CMDLINE_LINUX='rd.luks.options={OTHER}=discard rd.luks.options=discard x{o}'\n",
+             f"GRUB_CMDLINE_LINUX='rd.luks.options={OTHER}=discard rd.luks.options=discard x{o}'\n"),
+            (f"#GRUB_CMDLINE_LINUX='{o}'\nGRUB_TIMEOUT=5 # {o}\n", f"#GRUB_CMDLINE_LINUX='{o}'\nGRUB_TIMEOUT=5 # {o}\n"),
+        ]
+        for text, want in cases:
+            with self.subTest(text):
+                self.assertEqual(self.drop("grub", text, UUID), want)
+
+    def test_other_kinds(self):
+        o = f"rd.luks.options={UUID}=discard"
+        self.assertEqual(self.drop("cmdline", f"{o} root=x ro\n", UUID), "root=x ro\n")
+        self.assertEqual(self.drop("entry", f"title x\noptions root=x {o} ro\nlinux /{o}\n", UUID),
+                         f"title x\noptions root=x ro\nlinux /{o}\n")
+        self.assertEqual(self.drop("grubenv", f"# GRUB Environment Block\nkernelopts=root=x {o}\n####", UUID),
+                         "# GRUB Environment Block\nkernelopts=root=x\n####\n")
+        self.assertEqual(self.drop("dracut", f'kernel_cmdline+=" {o} "\nadd_drivers+=" {o} "\n', UUID),
+                         f'kernel_cmdline+=" "\nadd_drivers+=" {o} "\n')
+        self.assertEqual(self.drop("cmdline", f"a rd.luks.options={OWN}=x {o}\n", UUID, OWN), "a\n")
+
+
 GUIX_UUID = "a8aa9f20-5064-4dfd-b286-07e35e0767b0"
 GUIX_HEX = GUIX_UUID.replace("-", "")
 

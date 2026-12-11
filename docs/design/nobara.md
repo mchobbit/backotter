@@ -9,9 +9,9 @@ install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
 **Status:** written, not rehearsed and not run. No VM has been booted for it
-and the A100 has not been touched. Two things block a hands-free BackShot1
-(see "BackShot1" below): bs1-luks would make Nobara family A (attended), and
-bko-holt refuses `ID=nobara`.
+and the A100 has not been touched. G1 is fixed: bs1-luks makes Nobara
+family S (unit tests only so far). One thing still blocks a hands-free
+BackShot1 (see "BackShot1" below): bko-holt refuses `ID=nobara` (G2).
 
 ## Release and checksum
 
@@ -235,50 +235,32 @@ umount.
 
 ### Blockers (need the user)
 
-**G1: family A, not S.** Nobara uses dracut with systemd, so bs1-luks would
-pick family S. The crypttab line edits cleanly to
-`luks-U<TAB>UUID=U<TAB>/backshot1/keys/disk-passphrase:LABEL=mybig512<TAB>luks,discard,x-initrd.attach,keyfile-timeout=30s`
-(checked under bash 5).
+**G1: family A, not S (fixed 2026-12-11, option (a)).** GRUB puts
+`rd.luks.options=U=discard,x-initrd.attach` on every BLS entry and on
+`/etc/kernel/cmdline`. That overrides crypttab's options, so bs1-luks used
+to record `family=A`, and `backshot1 cycle` refuses an attended run.
 
-But GRUB puts `rd.luks.options=U=discard,x-initrd.attach` on every BLS
-entry and on `/etc/kernel/cmdline`. bs1-luks's `over=` test
-(bs1-luks:1526) then matches, and it records `family=A`. `backshot1 cycle`
-refuses an attended run (backshot1:532-534). The unit test
-`FamilyS.test_command_line_overrides_crypttab` documents this. Turn that
-test round once bs1-luks is changed.
+bs1-luks now has a dracut + GRUB-BLS variant of family S. It applies when
+`gen=dracut`, `/etc/default/grub` exists and `GRUB_ENABLE_BLSCFG=true`.
+At adopt it removes `rd.luks.options=U=...` for the adopted volumes only
+(other UUIDs' words stay) from:
 
-The bs1-luks change needed (testbed scripts only; restore output does not
-change):
+- `GRUB_CMDLINE_LINUX_DEFAULT` and `GRUB_CMDLINE_LINUX` in
+  `/etc/default/grub`. bko-holt load reruns `grub2-mkconfig`
+  (holt/src/load/commands.rs:8549), which rewrites the entries from it.
+- `/etc/kernel/cmdline`.
+- the `options` lines of `/boot/loader/entries/*.conf`.
+- `kernelopts` in `/boot/grub2/grubenv`, if present (padded back to its
+  size).
+- dracut's `kernel_cmdline` (90-nobara-lvm.conf), then the usual dracut
+  remake per kernel.
 
-- **(a) Recommended.** Add a dracut + GRUB-BLS variant of S: when
-  `gen=dracut`, `/etc/default/grub` exists and `GRUB_ENABLE_BLSCFG=true`,
-  drop the per-UUID `rd.luks.options=<U>=...` words for the adopted
-  volumes from the command line:
-  - `GRUB_CMDLINE_LINUX_DEFAULT` and `GRUB_CMDLINE_LINUX` in
-    `/etc/default/grub`.
-  - `/etc/kernel/cmdline`.
-  - The `options` lines of `/boot/loader/entries/*.conf`
-    (`grubby --update-kernel=ALL --remove-args=...`, or a sed on the
-    entries).
-  - `kernelopts` in `/boot/grub2/grubenv`, if present.
-
-  Save the originals under `/etc/backshot1/orig/` for `--luks-off`, as
-  `LK_UKI_XLATE` does (bs1-luks:1540-1543, 1663-1688). Then accept S.
-  crypttab already carries a superset of those options (plus
-  keyfile-timeout=30s). bko-holt load reruns `grub2-mkconfig` in the
-  chroot (holt/src/load/commands.rs:8549), and that rewrites the BLS
-  options from `/etc/default/grub`, so `/etc/default/grub` must be
-  changed as well.
-
-  90-nobara-lvm.conf's `kernel_cmdline` also bakes the same words into the
-  initramfs (`etc/cmdline.d/01-default.conf`). systemd-cryptsetup-generator
-  reads `/proc/cmdline`, not that file, so it is probably harmless. Still,
-  (a) should strip `rd.luks.options` there too and remake the initramfs.
-  The rehearsal prints that file after adopt.
-- **(b)** Put `rd.luks.key=U=<KEYSPEC> rd.luks.options=U=...,keyfile-timeout=30s`
-  on the command line, reusing family B's BLS helpers (bs1-luks:606-653).
-- **(c)** Accept attended: restore by hand, with a passphrase typed at
-  each restore boot (Vanilla is the precedent).
+The originals go to `/etc/backshot1/orig/`, and `--luks-off` puts them back
+byte for byte. A second adopt changes nothing. The crypttab line must
+already carry every option the words gave (Nobara's does), else it stays
+family A. So does any `rd.luks.key`, `rd.luks.crypttab` or `rd.luks.options`
+without a UUID. Unit tests: `AdoptGrubBls` and `GrubBlsDrop` in
+`test_bs1_luks.py`, and `FamilyS` in `test_nobara_bootstrap.py`.
 
 **G2: bko-holt refuses ID=nobara.** `SUPPORTED` in `holt/src/osrel.rs` has
 no nobara row. `supported()` matches by ID, not ID_LIKE. So phase 1's dump
@@ -289,9 +271,11 @@ review. ultramarine.md and zimaos.md record the same gap.
 
 ### Smaller points
 
-- **G3 (check in the rehearsal):** the initramfs's
-  `etc/cmdline.d/01-default.conf` (see G1). The no-drive boot must still
-  prompt after 30 s.
+- **G3 (checked by the rehearsal):** the initramfs's
+  `etc/cmdline.d/01-default.conf` must have no `rd.luks.options` after
+  adopt (see G1). systemd-cryptsetup-generator reads `/proc/cmdline`, so
+  this is likely harmless either way. The no-drive boot must still prompt
+  after 30 s.
 - **G4 (handled in the bootstrap):** the erase and the teardown deactivate
   the volume group before `cryptsetup close`. The stick doesn't
   autoactivate LVM.
@@ -344,9 +328,10 @@ checks), nobara (typed; the layout checks against the plan line in
 (nothing typed, `UNLOCK=drive`) and nobara-nodrive (typed after 30 s). The
 script's header lists every check.
 
-Until G1 is fixed, the record check fails after adopt and the drive and
-nodrive boots are skipped. The rehearsal needs the user's approval before
-it is run.
+After adopt it also checks that `rd.luks.options=<UUID>` is gone from
+GRUB's defaults, `/etc/kernel/cmdline`, every entry, 90-nobara-lvm.conf and
+the initramfs, and the drive boot checks `/proc/cmdline`. The rehearsal
+needs the user's approval before it is run.
 
 ## Real run (the A100)
 
@@ -364,4 +349,4 @@ bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh S7XMNF0Y787118 \
 
 It prints the plan, then ends with `BKO-NOBARA-INSTALL-OK`. Unplug mybig512
 for the first boot and type the passphrase. Then plug the drive back in and
-run `backshot1 stage` and adopt. A hands-free cycle waits on G1 and G2.
+run `backshot1 stage` and adopt. A hands-free cycle waits on G2.

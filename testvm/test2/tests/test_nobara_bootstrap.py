@@ -12,10 +12,10 @@ as the fstab module's Python formats them, nobaralvm's crypttab rewrite,
 users module's /etc/hosts, the NVIDIA test, the bootloader module's
 partition number, the passphrase file's shape.  The rehearsal's BackShot1
 phase: what it stages (`backshot1 stage`'s scripts), its family S record,
-and bs1-luks on Nobara's crypttab line and command line (which today makes
-bs1-adopt choose family A: rd.luks.options on GRUB's command line).  No
-root, no disk: the script stops at its root check.  Only the bs1-luks edit
-needs bash 4 (skipped without one); the rest runs on bash 3.2."""
+and bs1-luks's adopt and --luks-off on Nobara's files as the script writes
+them (family S, rd.luks.options taken off GRUB's BLS command line).  No
+root, no disk: the script stops at its root check.  Only the bs1-luks
+tests need bash 4 (skipped without one); the rest runs on bash 3.2."""
 
 import json
 import os
@@ -567,20 +567,86 @@ NOBARA_CMDLINE = (f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7.3.7-201.nobara.fc44.x86_64 r
                   f"rd.luks.options={UUID}=discard,x-initrd.attach splash resume=UUID=11111111-2222-3333-4444-555555555555")
 
 
-class FamilyS(unittest.TestCase):
-    """bs1-luks on what Nobara's installer writes."""
+def bootstrap_out(body):
+    """BODY's output, run with nobara-bootstrap.sh's own functions."""
+    r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + CONSTANTS + "PY=(python3)\n"
+                        + "".join(function(f) for f in FUNCTIONS) + body], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def rehearsal_out(body):
+    """BODY's output, run with the rehearsal's want_record and want_crypttab_re."""
+    r = subprocess.run([BASH, "-c", "BIG=mybig512\n" + function("want_record", QTEXT)
+                        + function("want_crypttab_re", QTEXT) + body], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+SWAP_UUID = "11111111-2222-3333-4444-555555555555"
+
+if BASH4:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import test_bs1_luks as luks  # noqa: E402  (GrubBlsFakes: a fake dracut + GRUB-BLS root)
+    FakesBase = luks.GrubBlsFakes
+else:
+    FakesBase = unittest.TestCase
+
+
+@unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+class FamilyS(FakesBase):
+    """bs1-luks on what Nobara's installer writes: crypttab, GRUB's defaults
+    (grub_default_text), 90-nobara-lvm.conf (dracut_lvm_conf), the BLS
+    entries and /etc/kernel/cmdline that grub2-mkconfig and kernel-install
+    make from them; dracut with systemd."""
+
+    def setUp(self):
+        super().setUp()
+        self.vols = [f"/dev/nvme0n1p3 {UUID} {MAP}"]
+        grub = bootstrap_out(f'grub_default_text "$(kernel_params {VG} {UUID})" {SWAP_UUID} yes Nobara')
+        dconf = bootstrap_out(f"dracut_lvm_conf {VG} {UUID}")
+        self.options = NOBARA_CMDLINE.split(" ", 1)[1]
+        self.write(CRYPTTAB_HEADER + "\n" + NOBARA_TAB, grub, self.options + "\n", self.options, dconf, luks.gb_grubenv(""))
+        self.over = re.search(r"over='([^']*)'", (BS1 / "bs1-luks").read_text()).group(1)
+
+    def overrides(self, text):
+        r = subprocess.run([BASH4, "-c", f"over='{self.over}'; [[ $1 =~ $over ]]", "x", text])
+        return r.returncode == 0
 
     def test_command_line_overrides_crypttab(self):
-        """rd.luks.options=UUID=... on the command line replaces crypttab's
-        options for that volume (systemd-cryptsetup-generator), so bs1-luks
-        makes Nobara family A (attended), which `backshot1 cycle` refuses.
-        This test documents that until bs1-luks takes the option off a
-        GRUB/BLS command line (docs/design/nobara.md, "BackShot1"); then it
-        should be turned round."""
-        m = re.search(r"over='([^']*)'", (BS1 / "bs1-luks").read_text())
-        self.assertIsNotNone(m)
-        r = subprocess.run([BASH, "-c", f"over='{m.group(1)}'; [[ $1 =~ $over ]]", "x", NOBARA_CMDLINE])
-        self.assertEqual(r.returncode, 0, "Nobara's command line no longer trips bs1-luks's override test")
+        """rd.luks.options=UUID=... on GRUB's BLS command line replaces
+        crypttab's options for that volume (systemd-cryptsetup-generator).
+        bs1-adopt takes it out of every file that gives the next boot's
+        command line, and Nobara is family S, with the record and crypttab
+        line the rehearsal wants."""
+        self.assertTrue(self.overrides(NOBARA_CMDLINE))
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): {MAP}:{UUID}:S", out)
+        for f in (self.grub, self.kcmd, self.entry, self.rescue, self.dconf):
+            self.assertFalse(self.overrides(f.read_text()), f)
+            self.assertIn(f"rd.luks.uuid={UUID}", f.read_text(), f)
+        self.assertIn(f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb rd.lvm.lv={VG}/root rd.lvm.lv={VG}/swap rd.luks.uuid={UUID} splash "
+                      f"resume=UUID={SWAP_UUID}'\n", self.grub.read_text())
+        fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
+        rec = subprocess.run([BASH4, "-c", f'. "$1"; {fields}', "x", str(self.t / "etc/backshot1/luks-unlock")],
+                             capture_output=True, text=True)
+        self.assertEqual(rec.stdout, rehearsal_out(f"want_record {UUID}"))
+        line = [x for x in self.tab.read_text().splitlines() if x.startswith(MAP)]
+        self.assertEqual(len(line), 1)
+        self.assertRegex(line[0], rehearsal_out(f"want_crypttab_re {UUID}"))
+        self.assertNotIn("rd.luks.options", self.image()["etc/cmdline.d/01-default.conf"])
+
+    def test_rerun_and_luks_off(self):
+        before = self.files()
+        self.adopt()
+        adopted = self.files()
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual(self.files(), adopted)
+        self.adopt("luks_off")
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.t / "etc/backshot1").exists())
+        self.assertEqual(len(self.dracut_calls()), 2)
 
     @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
     def test_tab_line_and_edit(self):

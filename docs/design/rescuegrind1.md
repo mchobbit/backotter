@@ -6,7 +6,11 @@ cinqcent 2026-12-10 (§15.2). RG1-2 (L6) is done: `rg l6` and
 `size-budget.tsv`, all seven farm images PASS, the planted swap caught
 (§15.3, §15.4). RG1-3 (L1) is built and run on all seven images: `rg l1`,
 `l1.py`, `profiles.tsv`, `ram-floors.tsv`; Linux's proof PASS, the other
-six's findings in §15.6. D5's CLAUDE.md change (the `rg1/` branch) is the
+six's findings in §15.6. RG1-4 (L2) is done: `rg l2`, `l2.py`,
+`img-wide.tsv` (Open 2 and 4 answered); a non-panel `+img` cell PASSes on
+linux, freebsd and illumos grind images, NetBSD's only non-panel source
+FAILs on a restore finding, and openbsd, dragonfly and haiku have none
+(§15.7, §15.8). D5's CLAUDE.md change (the `rg1/` branch) is the
 user's edit, needed before a second controller's first run.
 
 Written on Bigfoot (`linux-og`, branch `og1/20261208`) from the tree only.
@@ -152,6 +156,14 @@ Needs: a way to name non-panel `+img` cells (2.14). Recommended: a new
 `holt.img_wide` list in classes.json, read only by the grind's word, so
 ImgTest2's panel and release gate stay as they are. Which cells a
 classes.json edit re-keys: *unverified*, checked in RG1-4 before the edit.
+
+*As built (RG1-4, §15.7):* no `holt.img_wide` and no edit to classes.json,
+t2lib or holt/spec.json (Open 2: a key alone does nothing, and the t2lib
+edit that would read it re-keys gate:selftest). The list is
+`testvm/rescuegrind/img-wide.tsv` (Open 4): 77 wide sources, not 79 (98
+sources less 19 panel and the 2 offline ones). `rg l2 run` runs them by
+t2 itself in the isolated world, from a private clone whose uncommitted
+classes.json widens `holt.img_panel`; no holt cell keys on classes.json.
 
 ### 4.3 L3: stick flows (Linux first)
 
@@ -466,9 +478,9 @@ All five approved by the user 2026-12-10 as recommended.
 | # | Open | Recommend |
 |---|---|---|
 | 1 | Does t2 run ImgTest2 and HoltTest2 `+img` end to end on other `T2_MAC_ROOT`, `T2_HOST_ROOT`, `T2_IMAGES` (2.17)? Does a separate host root rebuild bko-holt per code on every host? | **Answered from the code (RG1-1, 2026-12-10); the farm proof (§15.1) confirms the run.** Yes, once the isolated world is seeded. t2 reads the roots from the environment (t2lib/__init__.py:189-195) and passes `T2_HOST_ROOT`, `T2_IMAGES`, `T2_WORK` on to every host step: the pin (img.py:460-466, tool_img.py:141-142, into `HOST_ROOT/img-pin/P`), the facts (facts.py:36-45), holt's runners and image sums (holt.py:817, :1409, :1447, :1584), ht1.sh's `+img` rescuer (`T2_HOST_ROOT/img-pin/PLAT`, ht1.sh:332). Locks, runs, pins, rows and the image-sum cache all live under the two roots; nothing in t2 refuses a non-default MAC_ROOT (only notifications go quiet, notify.py:115). Three things an empty world lacks: (a) the ledger: ImgTest2's refusal (plan.py:2206-2302) wants a PASS at each binary's digest (stic rows for restic-bko and rustic-bko, holt `code:` rows whose `meta.holt.sha256` is the image's bko-holt), so an empty MAC_ROOT refuses every grind image (exit 2); `rg t2 init` appends the real ledger's view to the isolated `mac.jsonl`, one way; (b) `holt-ref/` (holtbuild.py:102-130): without it a cross platform keeps its cross build with a "reference due" note; `rg t2 init` copies it; (c) `HOST_ROOT/cache/imgsum.json` (facts_host.py:582): without it the first run hashes the guests it needs (slow, not wrong); `rg world init` copies the real one. bko-holt per code: not on every host. `_ensure_holt` (holt.py:918) builds a platform its CODE lacks once, on one build host of `--hosts`, and ships it to the others by scp; but under its own `HOST_ROOT/holt-bin/CODE`, so a separate root builds again a CODE the real world has, and builds aren't reproducible (R14): the real rows don't vouch for that build. `+img` cells build nothing (they run the image's own binaries, holt.py step 0). So the grind's holt-bin is copied from the real `/bkoscratch/test2/holt-bin/CODE` when HoltTest2 built that code (`rg world init --holt-src auto`, the default: the seeded rows vouch for the same sha256), else from the isolated world's own HoltTest2 build (`--holt-src world`). Left to the proof: that the whole word ends PASS on such roots |
-| 2 | What does a `holt.img_wide` key in classes.json re-key? | check before the edit; if it re-keys holt cells, keep the list in `rg/` instead |
+| 2 | What does a `holt.img_wide` key in classes.json re-key? | **Answered from the code (RG1-4, 2026-12-10): no edit is needed, and none was made.** Per candidate: (a) a `holt.img_wide` key in classes.json re-keys exactly one cell, gate:selftest (its harness globs `testvm/test2/*.json`, gate/layers.json `selftest`). No holt cell keys on classes.json (keys.py: a holt cell is holt/spec.json's entry merged over its kind and variant), no img cell (img/spec.json), no stic cell, and guest cells only key `entry:testvm/test2/classes.json#policy.guest.judge`, which this key leaves alone; classes.json is under `policy.unmapped_ignore` (`testvm/test2/**`), so no `changed:unmapped` either. But the key alone does nothing: t2 names `+img` cells only from `holt.img_panel` (plan.py:2915 `known_names`, words.py:222-225 refuses others, plan.py:3005 `check_classes`). (b) The t2lib edit that would read it (words.py, plan.py) re-keys gate:selftest too (`testvm/test2/t2lib/*.py`), and nothing else as long as hosts.py (stic plumbing: the four stic canaries), gate_judge.py (every gate layer's judge) and guest_judge.py (every guest cell) stay untouched; it would also change the live OtterGrind1 run's own t2 between cycles. (c) Widening `holt.img_panel` itself re-keys gate:selftest and puts 77 new `holt:G+img` cells in the real universe (never run: due) and in each platform's ImgTest2 panel (img.py `panel_decision`; `img:panel-owed`, and `ImgTest2 release` requires the whole panel, plan.py:1641-1656): the panels grow from 19 cells to 96, hours a platform. (d) holt/spec.json needs no edit: `variants.img` is on kinds `linux` and `bsd`, so every such entry has a `+img` key already; an edit there re-keys all 19 panel cells. **Built instead:** the list in `testvm/rescuegrind/img-wide.tsv` and an overlay clone for the isolated world (§15.7): t2 reads classes.json from its own checkout only (plan.Ctx.classes: `CHECKOUT/testvm/test2/classes.json`; no env var), so `rg l2 tree` clones the commit privately with an uncommitted classes.json whose `img_panel` is widened, and `rg l2 run` runs that clone's t2 in the isolated world. A wide cell keys there exactly as it would in the real world (classes.json is no holt input). `testvm/rescuegrind/**` is in no spec and no family's watch list: nothing re-keys |
 | 3 | RAM floors of the six non-Linux images | **Answered (RG1-3, 2026-12-10): `testvm/rescuegrind/ram-floors.tsv`**, bisected in 32 MiB steps on default hardware, uefi then bios: linux 448, freebsd 224, netbsd 224, openbsd 192, dragonfly 160, illumos 1024, haiku 256 MiB (§15.6). A floor holds for the default 2 vCPUs: DragonFly at its floor fails with 1 or 16 |
-| 4 | Which sources each image can rescue (rescuer pins, offline kinds) | a dry plan in RG1-4 |
+| 4 | Which sources each image can rescue (rescuer pins, offline kinds) | **Answered (RG1-4, 2026-12-10): `testvm/rescuegrind/img-wide.tsv`**, from the specs, then a dry plan (`rg l2 plan all`) in the isolated world on the grind images. Of 103 sources (98 and the arm64 block's 5): 19 panel, 77 wide, 7 out. Wide: linux 66, freebsd 8 (all but the panel's freebsd14 and freebsd15-geli), netbsd 1 (alpinebsd), illumos 2 (oi2610-bios, omnios60-mirror); openbsd, dragonfly and haiku have no source beyond their panel one. Out: redox and sculpt2610 (kind `offline`, ht1-offline.sh: read off their disks by the Linux rescuer VM, no `+img` variant), and the 5 arm64 sources (no linux-arm64 image; img_panel's keys are words.PLATS). No source needs a rescuer pin of its own under `+img` (the drivers have no per-guest `+img` branch; the image replaces the rescuer). The dry plan: all 11 non-Linux wide cells due; of the 66 Linux ones 63 plan on a big host (cinqcent, chopin: RAM-disk ceiling 29 GiB), 28 of them only there (D 10-27 GiB, over the small hosts' 9), kubuntu2604 and tinyhat64 held (holds.json, for now), and **vanilla3+img on no host at all**: D 30 GiB (ram-sizes.tsv) over every host's RAM-disk ceiling, and `+img` runs only in the RAM disk (ht1.sh:441: its key would be on disk) |
 | 5 | Can ht1.sh's `+img` rescuer take a `blkdebug` target and a QMP socket for L5? | RG1-6 checks; else a zram target capped to fill, as OG2 plans |
 | 6 | Release images by VGA: is QMP screendump plus a text match enough, or OCR? | **Answered (RG1-3): neither a pixel hash nor OCR.** The menu shows the address, disks and key fingerprints, so its hash differs each boot (recorded, not judged). Instead: the menu on the serial port (Linux: an SSH login by key), a screendump with something drawn, the screen still, then `1` and `echo MARK >SERIAL_DEV` typed by QMP `send-key`; the mark must come out of a serial port, which proves a shell on the screen's console. Then an SSH login by key where the image has key access (Linux, FreeBSD). PASS on all seven, bios and uefi (§15.6) |
 | 7 | The grind's wear and fan-out cost across seven hosts | fan out only to hosts that test; measure in RG1-8 |
@@ -483,7 +495,7 @@ proof, estimate (agent-days).
 | RG1-1 | The grind world: `rg` CLI skeleton, `rg world init` (dirs, links, holt-bin and rescue-bin from a commit), `rg build P [--refresh]` over img-one.sh with the grind env, the fan-out, `preflight-rg1`, janitor rows; Open 1 | a grind linux and haiku build on one host; `images/P` and its lock untouched (sha256 and mtime before and after); an isolated t2 ImgTest2 linux PASS | 3 d. **Code done 2026-12-10 (§15.1); farm proof deferred to the user** |
 | RG1-2 | L6 checks and `size-budget.tsv`; self-update and stock-restic checks on each image | the checks run on all seven current images; a planted bin swap fails `manifest:bins` | 1 d. **Done 2026-12-10: code (§15.3), farm proof PASS (§15.4)** |
 | RG1-3 | L1: boot-test.py hardware options, the profile set, the release-image VGA boot, RAM floors (Open 3), `profiles.tsv` | every profile boots on Linux; one deliberately bad profile FAILs with a clear line | 3 d. **Done 2026-12-10: code (§15.5), farm proof on Linux PASS and on the six others with findings (§15.6)** |
-| RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d |
+| RG1-4 | L2: `holt.img_wide` (Open 2, 4) and the grind word | one non-panel `+img` cell per platform PASSes in the isolated world | 1.5 d. **Done 2026-12-10: code (§15.7, no `holt.img_wide`: Open 2), proof (§15.8): PASS on linux, freebsd, illumos; netbsd's one source FAILs (a restore finding); openbsd, dragonfly, haiku have no non-panel source** |
 | RG1-5 | L3: a runner over `stick-backup-qemu.py` and the stacks round trips, toram replug, cross-restores | Q1-Q42 run once on a grind image; the failures classified | 2 d |
 | RG1-6 | L5: the image-rescuer adverse runner (shared with OG2-7's `og2-loadkill` where built), Open 5 | a planted "any exit is success" bko-holt is caught as `silent-wrong` | 3 d |
 | RG1-7 | `testvm/ottergrind/rescuegrind1.js` and `docs/rescuegrind1.md` (the procedure) | a dry workflow run on a fake world, both branch settings; `node --check` | 2.5 d |
@@ -798,6 +810,20 @@ or HoltTest2 `+img` cell re-keys.
   alone ("Device/File/Resource busy") and the release kernel's
   `/dev/dprintf` reaches no port, so Haiku's release boot gets a second
   port (COM2, `/dev/ports/pc_serial1`, `serial2.log`) for the mark.
+  The still screen did not hold (RG1-4's pass, uefi and bios): Haiku's
+  first boot opens an `ssh-keygen` window (openssh's first-boot key
+  script), which leaves the BackOtter Terminal inactive (grey tab) and no
+  window active, so the keys went to the desktop (Tracker), whose Enter
+  opened the Be Book link in WebPositive; the next `1` and Enter went into
+  its address bar. So on Haiku (`FOCUS_CLICK`) the release boot also gets
+  a USB tablet (`usb-tablet` on boot-test.py's controller) and, before
+  each round of typing, clicks the centre of the console's text area (the
+  biggest all-white region of the screendump) until the screen shows an
+  active tab (Haiku's yellow) just above that area (`focus_console`, up to
+  3 clicks, `focus.png` kept); if it never does, nothing is typed and
+  `keyboard-shell` FAILs with what the screen showed. A real user clicks
+  the window too; the image's lost focus at first boot is an image
+  finding, not fixed here.
 - `rg [--host H] l1 P [--real | --set DIR] [--parts
   floor,profiles,release,modes] [--profiles all|NAME,...] [--all-rows]
   [--floor-mib N] [--width W] [--mem M] [--timeout S] [--run RUN]
@@ -923,3 +949,207 @@ User items:
 - Findings 1-7: fix in the image, or mark the factor `unsupported` in
   `profiles.tsv` (a user call: they are the rescue images' own gaps, not
   QEMU's).
+
+### 15.7 RG1-4 as built (2026-12-10, Bigfoot, `og1/20261208`)
+
+Commits 29ddae43 (code, list, tests), 00a78552 (found by the proof: one
+`+img` run at a time holds a world's pins, `t2h-...: it holds the +img
+pins`, so the platforms go in one run over their hosts, and `rg l2 run`
+pins each platform where its grind image is, refusing only when no host
+has it); this text. classes.json, t2lib,
+holt/spec.json, img/spec.json, stick/, holt/src, rescue/src and the forks
+are untouched: no real cell re-keys (Open 2).
+
+- `testvm/rescuegrind/l2.py` holds the list and the overlay. `derive()`
+  reads every HoltTest2 source (classes.json `holt.families`, `no_family`,
+  the arm64 block's families) and its platform and kind (holt/spec.json):
+  `panel` (in `holt.img_panel`), `wide` (its kind runs `+img`, its
+  platform one of the seven images': L2's cells) or `out` (why: a kind
+  with no `+img`, a platform with no image, no spec entry).
+  `testvm/rescuegrind/img-wide.tsv` is its output, committed; `l2.py list
+  --check` (and a unit test) holds it to the specs, `--write` renews it.
+  `overlay()` widens each platform's `img_panel` guests by its wide
+  sources and refuses to change anything else (`only_panel_changed`); a
+  unit test runs t2's own `check_classes` on the real overlay (no errors).
+- `rg l2 list [--check|--write] [--json]`.
+- `rg l2 tree [--commit C]`: the overlay clone `NOTES/t2-tree` (NOTES:
+  `~/backotter-work/rg-L`, beside the isolated MAC_ROOT): `git clone
+  --shared --no-checkout` of this checkout once, then checked out detached
+  at C by force and cleaned, classes.json overwritten by the overlay (the
+  list derived from C's own specs), `git status` must show that one file
+  and nothing else; `NOTES/t2-tree.json` records the commit and the
+  overlay's sha256. Refused: a tree that is, holds or lies in the
+  checkout, a link, or a directory that is not rg's clone (its alternates
+  must name this checkout's objects): nobody else's work is checked out
+  over.
+- `rg [--host H] l2 pin P...` (on a host, from `--tree` there): the tree's
+  `t2-host tool img pin P...` with `T2_WORK` the grind world,
+  `T2_HOST_ROOT` the isolated one, `T2_IMAGES` the grind's images (the
+  shell's T2_* dropped). Why: the pin takes bko-holt from `WORK/holt-bin`
+  (tool_img.py `pin_bins`), and t2's own pin in the isolated world (its
+  work dir the real `~/backotter-work`) compares the grind image's bko-holt
+  with the real holt-bin's and goes `bins-stale` (seen on cinqcent: the
+  RG1-1 grind linux image's 4272c2d1 against the real 744132fc). Pinned
+  first with the grind's holt-bin (the image's own), t2's later pin keeps
+  binaries that match the image's `bko-bin.sha256`. Refused when the
+  world's guard fails or its t2 host root is the real one; exit 1 when a
+  platform's pin is refused or stale.
+- `rg l2 plan|run CELL... --hosts H,H` (controller): CELL a source,
+  `SOURCE+img`, a platform (its wide sources) or `all`; wide or panel
+  sources only, an `out` one refused with its why. Checks the clone
+  (`rg l2 tree` first, its HEAD and classes.json as recorded, no other
+  change), pins on every host (`run`; `plan --pin`), then the clone's `t2
+  HoltTest2 SOURCE+img... [plan] --hosts H,H [--harness-stop 4]` with
+  `rg t2 env`'s roots set by rg (`T2_MAC_ROOT`, `T2_HOST_ROOT`,
+  `T2_IMAGES`; the shell's T2_* dropped, so a shell with the real roots
+  can't send it to the real world). A TERM to rg goes to that t2 (its
+  own). A line in `NOTES/out/l2.jsonl` (cells, hosts, commit, the
+  overlay's sha256, the holt run id, the exit).
+- In the isolated world the clone's copy is dirty (classes.json), so the
+  hosts' code copy is `COMMIT.dHASH` in the real t2 copy root
+  (`~/backotter-work/t2/copy`, as RG1-1's leak; a copy of its own id that
+  no real run uses) and its rows say `committed: false`. ImgTest2 in the
+  isolated world runs from the primary checkout (its panel the real one),
+  never from the clone, whose panel is 96 cells.
+- Tests: `testvm/rescuegrind/tests/test_l2.py`, 16 (the committed list
+  against the specs; the real list's shape; a fixture's statuses and
+  order; the TSV round trip and check; the overlay changing only
+  `img_panel`, an unknown source refused, the real overlay through t2's
+  `check_classes`; cell names and refusals; `rg l2 tree` on a fixture
+  repository, idempotent, never the checkout or another's dir; `rg l2 run`
+  and `plan` with a stand-in t2, the real roots in the shell dropped;
+  dry runs naming the pins; a platform pinned where its image is, refused
+  when no host has it; a tampered clone refused; `rg l2 pin` with a
+  stand-in t2-host: the grind world as T2_WORK, stale exit 1, the real
+  host root refused), 17. With the others: `python3 -B -m unittest
+  testvm/rescuegrind/tests/test_rg.py testvm/rescuegrind/tests/test_rg_l6.py
+  testvm/rescuegrind/tests/test_l1.py testvm/rescuegrind/tests/test_l2.py`,
+  102 OK.
+
+### 15.8 RG1-4 farm proof (2026-12-10, beside OtterGrind1)
+
+With the user's OK, while OtterGrind1 held the claim (not taken or
+touched); `L=linux-og`. Tree 29ddae43 as `~/backotter-work/rg1-29ddae4-wt`
+on chopin, copland, clementi and czerny (cinqcent was full: OtterGrind1);
+each world by `rg world init --commit 29ddae43` (holt-bin from HoltTest2's
+real build of code 056e9535, already on every host). Four grind builds in
+parallel, `rg build P --run RG1-4` (WEAR_TAG `rg1:RG1-4:P`), each done_exit
+0 and `real_unchanged`: illumos on chopin (19.5 min; test 14c6e71c...),
+freebsd on copland (7.1; e059d68a...), netbsd on clementi (3.9;
+784825ec...), linux on czerny (5.0; a0a32a83...). Overlay clone at
+29ddae43. `rg real-state --hash all` before and after on the four hosts:
+no difference. The rows are only in the isolated world's ledgers
+(`/bkoscratch/rg-linux-og/t2/ledger`, `committed: false`, the overlay's
+dirty map); none in the real ones.
+
+| Platform | Non-panel cell | Host | Run | Verdict |
+|---|---|---|---|---|
+| linux | alpine324+img | czerny | t2h-20261210T2216-c852 | PASS (22 checks, 1.2 gm) |
+| freebsd | freebsd15+img | copland | t2h-20261210T2216-c852 | PASS (23, 3.7 gm) |
+| illumos | oi2610-bios+img | chopin | t2h-20261210T2216-c852 | PASS (28, 17.0 gm) |
+| netbsd | alpinebsd+img (its only one) | clementi | t2h-20261210T2108-7707 (and its rerun -r2) | **FAIL**, twice: a restore finding (below). The panel's netbsd11+img on the same grind image: PASS (23, t2h-20261210T2216-c852) |
+| openbsd | none (openbsd8 is the panel's) | | | no non-panel source |
+| dragonfly | none (dragonfly6 is the panel's) | | | no non-panel source |
+| haiku | none (haiku6 is the panel's) | | | no non-panel source |
+
+Each PASS is HoltTest2's whole judgement (judge.py, fsmeta.py, the
+restored disk's first boot) with the image's own bko-holt and rustic-bko,
+rebuilt in the grind image booted as the rescuer.
+
+Findings:
+1. **bko-holt on the NetBSD image cannot restore alpinebsd** (a restore
+   bug, holt/src; reported, not fixed). In the rebuild, `load --only
+   format` runs `newfs ... NAME=AlpineBSD`, which goes to the right wedge,
+   `/dev/rdk5` on the target ld1 (the image's own stick ld0 holds dk0-dk2:
+   EFI system, BackOtter root, BackOtter config), and then fails: `format
+   ran, but the disks don't show it done: not done (not made yet:
+   NAME=AlpineBSD (ufs))`; nothing is restored (mtree: 7350 differences,
+   the restored disk doesn't boot). The plan's comment still says `# dk2:
+   UFS as the source's`. In HoltTest2's plain alpinebsd run on the same
+   host the same day (netbsd11 guest as the rescuer, t2h-20261210T1806-9417)
+   the target's wedge is dk2 and format PASSes. So the post-format check
+   (load/status.rs `kind_at` through `other::node_path`'s NAME= lookup)
+   doesn't see the UFS that newfs just wrote when the target's wedges are
+   not dk0 onward; whether by a stale read of the block device or a wrong
+   node is not isolated. Records: clementi
+   `/bkoscratch/holttest1d/t2h-20261210T2108-7707/alpinebsd-img/logs/`
+   (rebuild-load.log, rebuild-format.err, rebuild-status-after-*.txt,
+   rebuild-failed-state.txt) and the rerun's `-r2`. It matters beyond the
+   test: on a real machine the rescue stick is always a wedge-holding disk.
+2. vanilla3+img can run on no host (Open 4): D 30 GiB, `+img` RAM only.
+3. Harness (fixed in 00a78552): one `+img` run at a time per world.
+4. t2-host's pin says `a build is under way (no done.exit)` for a
+   platform with no images dir at all: misleading, harmless (t2's, not
+   touched).
+
+User items:
+- Finding 1: a holt fix (High fixer on holt/src, adversarial review),
+  then `rg l2 run alpinebsd` on a NetBSD grind image again.
+- Whether vanilla3+img should be possible (a bigger RAM disk on a host, or
+  `+img` on the SSD with the run's key handled), or listed as out.
+- Folding L2 into the real world later (§6): only then does `holt.img_wide`
+  or a widened panel re-key anything (Open 2's (a)-(c)); until then
+  `rg l2` needs no t2 change.
+
+### 15.9 PASS1 (2026-12-10) fixes: remote-access's two races (b18aaaf9)
+
+Image defects, not harness ones; both fixed in the image, nothing a restore
+writes changes:
+- **NEW 1, netbsd p02 `Connection refused`; also RG1-3 finding 5 (DragonFly,
+  bios, 1 vCPU) and finding 4's Haiku p15.** `stick/bsd/remote-access` and
+  Haiku's returned when sshd's start did, but sshd leaves the foreground
+  before it binds port 22. The next check, a second later, reached it.
+  Both now probe 127.0.0.1 with ssh until anything but `Connection refused`
+  comes back (30 s BSD, 20 s Haiku), then write the note.
+- **NEW 2, haiku p09 `Privilege separation user sshd does not exist`; also
+  finding 4's p07, p08 (and PASS1's p03, p08).** openssh's `sshd` user is
+  added by package_daemon's first-boot processing, which runs on its own
+  after the boot. Every such failure had `0 host keys` at
+  `sshd-off-at-boot` (first-boot processing not yet run); every row with 5
+  passed. Not uefi's: all are `vga none`, bios too. Haiku's `remote-access`
+  now waits for the user (60 s) before it makes keys and starts sshd.
+
+The six VM platforms' images (stick/bsd/* is their base input; Haiku's
+stick/haiku/** too) are stale until rebuilt. A farm rerun must confirm:
+netbsd p02, haiku p03, p08, p09 (and RG1-3's p07) and dragonfly p09, p14,
+p18 `remote-access` PASS on new images.
+
+PASS2 (rebuilt images): p03, p07, p09, p15 PASS; two Haiku rows still FAIL,
+both `vga none`, both fixed in the image (stick/haiku/), nothing a restore
+writes changes:
+- **p08 (uefi, EHCI, 2 vCPUs): no `sshd` user after 60 s**, 0 host keys,
+  as in all three p08 runs. Not the failing disk or EHCI: every `vga std`
+  row, those with either, had first-boot processing done (5 keys) within
+  ~10 s of login; only `vga none` rows lag (p02: user there, no keys after
+  70 s, every run). Its progress goes to `/var/log/syslog` only, which no
+  record keeps, so where it stalls is unseen; it does not just need longer
+  (p08 had no user 160 s into the boot). Fix: openssh's `sshd` user and
+  group are in the image (build.sh `sshd_user`, as package_daemon would
+  add them: gid from 100, uid from 1000, the recipe's home, shadow `!`);
+  package_daemon finds them and keeps them. `sshd-off-at-boot` checks the
+  user.
+- **p13 (bios, 512 MiB, 4 vCPUs, NVMe): sshd ran but 127.0.0.1:22 refused**
+  for 20 s and again at `root-ssh-refused` (its `sshd_up` passed); sshd
+  printed nothing before leaving the foreground. The one call that can wait
+  between that and its bind is syslog(): Haiku's is a blocking write_port
+  to the syslog daemon's port, and sshd's first background log line
+  (`setsockopt IPV6_V6ONLY: Operation not supported`, binding `::`) comes
+  before it binds 0.0.0.0. Fix: sshd runs with `-E
+  /boot/system/var/run/backotter/sshd.log` (no syslog; the boot job deletes
+  it); `wait_for_sshd` fails at once if sshd is gone, and a failure's last
+  two lines are sshd's own (tr's `Broken pipe` no longer takes one of the
+  check's three). The probe was right here (the check's ssh got the same).
+- **The keymaker race**: keys and sshd now wait (30 s at most, then go on)
+  for package_daemon's first-boot transaction to end: its
+  `system/packages/administrative/transaction-N` directory, there from its
+  request until the last post-install script (sshd_keymaker.sh among them)
+  has run (Volume.cpp, CommitTransactionHandler.cpp). The image has no
+  `administrative` directory, so package_daemon makes it and requests the
+  processing; one older than the boot job's stamp by over a minute is a
+  failed one's leftover. remote-access's budget: 30 + 20 s, under
+  boot-test.py's 120.
+
+The Haiku image is stale again. A farm rerun must confirm haiku p08 and p13
+`sshd-off-at-boot` (an sshd user), `remote-access` and `root-ssh-refused`
+PASS, every other Haiku row still PASSes, and, on a failure, the sshd lines
+in its detail.

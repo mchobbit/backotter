@@ -10,7 +10,8 @@
 # Haiku mounts the stick's BFS read-write (its kernel uses a write overlay
 # only on read-only media), so what remote-access did is still there after a
 # reboot: the "backotter" user and its password, user's password, sshd's
-# host keys and the console's note.  On the other images a reboot loses them
+# host keys, the console's note and sshd's log (both in
+# /boot/system/var/run/backotter).  On the other images a reboot loses them
 # with the RAM they were in.  The stick's first boot makes host keys too:
 # package_daemon runs every package's first-boot script once, openssh's
 # sshd_keymaker.sh among them.  Those are that boot's own, unique to the

@@ -801,6 +801,127 @@ def type_keys(qmp, sock, text):
         time.sleep(0.05)
 
 
+# Platforms whose screen is a desktop, the console a window on it (Haiku: a Terminal titled
+# BackOtter) that has the keyboard only while it is the active window.  Haiku's first boot
+# leaves no window active (its first-boot ssh-keygen window takes the focus from the console),
+# so the keys went to the desktop (Tracker), whose type-ahead and Enter opened the Be Book in
+# WebPositive (rescuegrind1.md §15.5).  The release boot clicks the console's text area, by a
+# USB tablet's absolute pointer, and types only once the screen shows its tab active.
+FOCUS_CLICK = {"haiku"}
+FOCUS_TRIES = 3
+ABS_MAX = 0x7fff   # QEMU's absolute pointer axis: 0 to 0x7fff across the screen
+# Haiku's active window tab (the default decorator's yellow, a gradient from (255, 203, 0) to
+# about (255, 221, 90)), a run of such pixels as bytes; an inactive tab is grey.
+TAB_RUN = re.compile(rb"(?:[\xf0-\xff][\xaa-\xeb][\x00-\x78])+")
+
+
+def release_pointer(plat):
+    """The release boot's pointer: a USB tablet (absolute) on boot-test.py's controller (id
+    usb) for FOCUS_CLICK platforms, nothing for the rest."""
+    return ["-device", "usb-tablet,bus=usb.0"] if plat in FOCUS_CLICK else []
+
+
+def console_area(w, h, rgb, cell=8):
+    """The console window's text area: the biggest 4-connected region of all-white CELLxCELL
+    cells (a Terminal's background; text breaks it into cells, not apart).  (x0, y0, x1, y1,
+    cx, cy) in pixels, (cx, cy) the centre of the region's white cell nearest the bounding box's
+    centre (a click there lands on the text area itself); None when no region is 4 cells wide
+    and 4 high."""
+    cw, ch = w // cell, h // cell
+    run = b"\xff" * (cell * 3)
+    white = bytearray(cw * ch)
+    for j in range(ch):
+        for i in range(cw):
+            o = ((j * cell) * w + i * cell) * 3
+            if all(rgb[o + k * w * 3:o + k * w * 3 + cell * 3] == run for k in range(cell)):
+                white[j * cw + i] = 1
+    seen = bytearray(cw * ch)
+    best = []
+    for s in range(cw * ch):
+        if not white[s] or seen[s]:
+            continue
+        seen[s] = 1
+        comp, stack = [], [s]
+        while stack:
+            c = stack.pop()
+            comp.append(c)
+            i, j = c % cw, c // cw
+            for n, ok in ((c - 1, i > 0), (c + 1, i < cw - 1), (c - cw, j > 0), (c + cw, j < ch - 1)):
+                if ok and white[n] and not seen[n]:
+                    seen[n] = 1
+                    stack.append(n)
+        if len(comp) > len(best):
+            best = comp
+    if not best:
+        return None
+    xs, ys = [c % cw for c in best], [c // cw for c in best]
+    x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+    c = min(best, key=lambda c: (c % cw + 0.5 - mx) ** 2 + (c // cw + 0.5 - my) ** 2)
+    return (x0 * cell, y0 * cell, x1 * cell, y1 * cell, (c % cw) * cell + cell // 2, (c // cw) * cell + cell // 2)
+
+
+def active_tab(w, h, rgb):
+    """The active window's tab: the rows that hold a run of tab-yellow pixels at least
+    max(40, w/32) wide (an icon's yellow is narrower), (x0, y0, x1, y1) around those runs, or
+    None.  Haiku has one active window at most."""
+    need = max(40, w // 32)
+    box = None
+    for y in range(h):
+        row = rgb[y * w * 3:(y + 1) * w * 3]
+        for m in TAB_RUN.finditer(row):
+            if m.start() % 3 or (m.end() - m.start()) // 3 < need:
+                continue
+            a, b = m.start() // 3, m.end() // 3
+            box = (a, y, b, y + 1) if box is None else (min(box[0], a), box[1], max(box[2], b), y + 1)
+    return box
+
+
+def console_focused(area, tab, h):
+    """Whether the active tab is the console window's: over the same columns as its text area and
+    just above it (a Terminal has only its frame and a menu bar between: 26 px under bios's
+    1280x800, 44 under uefi's 2048x2048; a browser's tab bar and toolbars put its page 114 and
+    164 px below its tab)."""
+    if not area or not tab:
+        return False
+    x0, y0, x1 = area[0], area[1], area[2]
+    return tab[0] < x1 and tab[2] > x0 and 0 <= y0 - tab[3] <= max(48, h // 20)
+
+
+def click(qmp, sock, x, y, w, h):
+    """A left click at screen pixel (x, y) of a WxH screen: the absolute pointer moved there,
+    then the button pressed and released."""
+    ax = round(x * ABS_MAX / max(1, w - 1))
+    ay = round(y * ABS_MAX / max(1, h - 1))
+    qmp(sock, "input-send-event", {"events": [{"type": "abs", "data": {"axis": "x", "value": ax}},
+                                              {"type": "abs", "data": {"axis": "y", "value": ay}}]})
+    time.sleep(0.2)
+    for down in (True, False):
+        qmp(sock, "input-send-event", {"events": [{"type": "btn", "data": {"down": down, "button": "left"}}]})
+        time.sleep(0.1)
+
+
+def focus_console(qmp, sock, shot, tries=FOCUS_TRIES, pause=2.0):
+    """The console window made the active one: SHOT(name) a screendump (w, h, rgb); while the
+    active tab isn't the console's, a click on its text area, up to TRIES clicks.  (ok, what
+    the screen showed)."""
+    for i in range(tries + 1):
+        w, h, rgb = shot("focus")
+        area = console_area(w, h, rgb)
+        if area is None:
+            return False, "no console window on the screen (no white text area)"
+        tab = active_tab(w, h, rgb)
+        if console_focused(area, tab, h):
+            return True, "the console's window active" + (f" after {i} click(s)" if i else "")
+        if i == tries:
+            return False, (f"the console's window not active after {tries} click(s) at "
+                           f"({area[4]}, {area[5]}) (active tab: {tab})")
+        click(qmp, sock, area[4], area[5], w, h)
+        time.sleep(pause)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -812,7 +933,9 @@ def release_boot(a, bt, img, firmware, d, zoo, say):
     default hardware (boot-test.py's qemu_command), the serial port logged to a file, QMP.  Up:
     the console's menu on the serial port (every image but Linux's runs it there too), or, on
     Linux (whose default entry has no serial console), an SSH login by key (stick/add-ssh-key.sh
-    on IMG, the caller's own copy in the RAM dir; the guest writes only to its overlay).  Then: a screendump must show something drawn (menu-screen); "1" and Enter
+    on IMG, the caller's own copy in the RAM dir; the guest writes only to its overlay).  Then: a screendump must show something drawn (menu-screen); on a
+    desktop (FOCUS_CLICK: Haiku) the console's window clicked until the screen shows it active
+    (focus_console, by a USB tablet; nothing typed if it never is); "1" and Enter
     typed on the keyboard (the screen's console: Shell), then `echo MARK >SERIAL_DEV` with a
     fresh MARK, which must come out of the serial port (keyboard-shell: the shell runs on the
     screen's console); a second screendump must differ from the first (shell-screen).  Linux and
@@ -843,6 +966,16 @@ def release_boot(a, bt, img, firmware, d, zoo, say):
     bad = [f"{k}: {v[1]}" for k, v in checks.items() if v[0] != "PASS"]
     v = "PASS" if not bad else "HARNESS" if "harness" in checks else "FAIL"
     return {"verdict": v, "why": bad[0] if bad else "", "checks": checks}
+
+
+def release_nic(port, ssh):
+    """The release boot's one NIC: slirp with restrict=on, so that nothing typed on its screen
+    reaches the internet (Haiku's uefi desktop once took the keys into a web browser's search,
+    §15.6); with SSH (key access), the key login's hostfwd.  Without SSH, the machine's default
+    model, as QEMU's default NIC (which boot-test.py's command would get) has."""
+    if ssh:
+        return ["-nic", f"user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
+    return ["-nic", "user,restrict=on"]
 
 
 def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
@@ -881,8 +1014,8 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
     if plat in SECOND_SERIAL:
         marklog = os.path.join(d, "serial2.log")
         cmd += ["-serial", f"file:{marklog}"]
-    if ssh:
-        cmd += ["-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
+    cmd += release_nic(port, ssh is not None)
+    cmd += release_pointer(plat)
     if zoo:
         extra, st["ovl"] = bt.zoo_guard.overlays(zoo, tmp)
         cmd += extra
@@ -914,14 +1047,15 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
         return
     checks["up"] = ["PASS", f"in {secs} s ({'SSH by key' if plat == 'linux' else 'the menu on the serial port'})"]
 
-    def dump(name):
+    def dump(name, raw=False):
         p = os.path.join(d, name)
         bt.qmp(sock, "screendump", {"filename": p + ".ppm"})
         try:
             bt.qmp(sock, "screendump", {"filename": p + ".png", "format": "png"})
         except (OSError, RuntimeError, ValueError):
             pass
-        return screen_facts(*read_ppm(p + ".ppm"))
+        px = read_ppm(p + ".ppm")
+        return px if raw else screen_facts(*px)
     menu = None
     for _ in range(10):
         menu = dump("menu")
@@ -945,8 +1079,16 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
                                  f"still moving after {SETTLE_S} s (typed anyway)")]
                              if menu["lit"] >= 0.002 else ["FAIL", f"the screen is blank ({menu['size']})"])
     mark = f"BKO-VGA-{secrets.token_hex(4).upper()}"
-    got = False
+    got = typed = False
+    focus = None
     for _ in range(3):
+        if plat in FOCUS_CLICK:
+            # The console's window must be the active one, as the screen shows it (its tab), or
+            # the keys go elsewhere (the desktop, which opens what they select): nothing typed.
+            ok, focus = focus_console(bt.qmp, sock, lambda n: dump(n, raw=True))
+            if not ok:
+                break
+        typed = True
         type_keys(bt.qmp, sock, "1\n")
         time.sleep(4)
         type_keys(bt.qmp, sock, f"echo {mark} >{SERIAL_DEV[plat]}\n")
@@ -956,9 +1098,11 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
             time.sleep(1)
         if got:
             break
-    checks["keyboard-shell"] = (["PASS", f"typed on the screen's console; {mark} came out of {SERIAL_DEV[plat]}"]
-                                if got else ["FAIL", f"{mark} never came out of the serial port "
-                                                     f"({SERIAL_DEV[plat]}): no shell on the screen"])
+    seen = f" ({focus})" if focus else ""
+    checks["keyboard-shell"] = (["PASS", f"typed on the screen's console; {mark} came out of {SERIAL_DEV[plat]}{seen}"]
+                                if got else ["FAIL", f"nothing typed: {focus}"] if not typed else
+                                ["FAIL", f"{mark} never came out of the serial port "
+                                         f"({SERIAL_DEV[plat]}): no shell on the screen{seen}"])
     shell = dump("shell")
     checks["shell-screen"] = (["PASS", f"changed: {shell['sha256'][:12]}, top {shell['top_sha256'][:12]}"]
                               if shell["sha256"] != menu["sha256"] else
@@ -973,6 +1117,8 @@ def release_steps(a, bt, img, firmware, d, zoo, log, tmp, checks, st):
                                        ["FAIL", "console=ttyS0 on the command line: not the default entry"]
                                        if "console=ttyS0" in r.stdout else
                                        ["PASS", "no serial console on the kernel's command line"])
+    if not typed:
+        return   # (no keys for the desktop: release_boot kills QEMU)
     type_keys(bt.qmp, sock, bt.POWEROFF.get(plat, "shutdown -p now") + "\n")
     try:
         proc.wait(timeout=60)

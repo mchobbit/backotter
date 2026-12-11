@@ -243,6 +243,44 @@ assemble() {
     disks=("${disks[@]:1}")
 }
 
+# sshd_user ETC PACKAGES: openssh's "sshd" user and group (sshd's privilege
+# separation) in ETC's group, passwd and shadow, as package_daemon's
+# first-boot processing adds them (src/servers/package/
+# CommitTransactionHandler.cpp: groupadd, then useradd with the package's
+# real name, home, shell and group; Haiku's groupadd takes the first free gid
+# from 100, useradd the first free uid from 1000 and the shadow password "!").
+# That processing runs on its own after the boot, on the stick's first boot
+# only, and without a graphics card it had not added the user 160 s into
+# the boot (RescueGrind1 L1 p08, in all three runs; sshd then exits:
+# "Privilege separation user sshd does not exist").  With the user in the
+# image, package_daemon finds it and leaves it as it is.  The home is what
+# openssh's recipe declares: /packages/NAME-VERSION-REVISION/.self/data/
+# openssh/empty, the package's file name without "-ARCH.hpkg".  The shadow's
+# "last changed" is 0, not the build's time.  Already there: kept.
+sshd_user() {
+    local etc=$1 pkgs=$2 v gid uid
+    set -- "$pkgs"/openssh-*.hpkg
+    [ $# -eq 1 ] && [ -f "$1" ] || die "expected one openssh package in $pkgs"
+    v=${1##*/}
+    v=${v%-*.hpkg}
+    [ -f "$etc/passwd" ] && [ -f "$etc/group" ] || die "no $etc/passwd or $etc/group"
+    if ! grep -q '^sshd:' "$etc/group"; then
+        gid=$(awk -F: '{ u[$3] = 1 } END { g = 100; while (g in u) g++; print g }' "$etc/group")
+        printf 'sshd:x:%s:\n' "$gid" >>"$etc/group"
+    fi
+    gid=$(awk -F: '$1 == "sshd" { print $3; exit }' "$etc/group")
+    if ! grep -q '^sshd:' "$etc/passwd"; then
+        uid=$(awk -F: '{ u[$3] = 1 } END { i = 1000; while (i in u) i++; print i }' "$etc/passwd")
+        printf 'sshd:x:%s:%s:sshd user:/packages/%s/.self/data/openssh/empty:/bin/true\n' \
+            "$uid" "$gid" "$v" >>"$etc/passwd"
+    fi
+    if ! grep -q '^sshd:' "$etc/shadow" 2>/dev/null; then
+        [ -f "$etc/shadow" ] || (umask 077; : >"$etc/shadow")
+        printf 'sshd:!:0::::::0\n' >>"$etc/shadow"
+    fi
+    echo "sshd user: $(grep '^sshd:' "$etc/passwd")"
+}
+
 # Make the system in the current directory (dst/) BackOtter's.
 configure() {
     printf 'backotter\n' >system/settings/network/hostname
@@ -257,6 +295,8 @@ configure() {
     { cat ../in/sshd_config.backotter; echo; cat system/settings/ssh/sshd_config; } >sshd_config.new
     mv sshd_config.new system/settings/ssh/sshd_config
     rm -f system/settings/ssh/ssh_host_*
+    # sshd's privilege separation user, there from the first boot on.
+    sshd_user system/settings/etc system/packages
 
     # The kernel's log stays off the serial port, as Haiku has it by default:
     # pc_serial leaves out the port the kernel uses, and with it off COM1 is

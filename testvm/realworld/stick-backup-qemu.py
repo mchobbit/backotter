@@ -467,12 +467,16 @@ class VM:
 
     def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
                  vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None,
-                 serial: bool = False, wrap: list[str] | None = None, memory: int = 6144):
+                 serial: bool = False, wrap: list[str] | None = None, memory: int = 6144,
+                 nic_addr: int | None = None):
         """SERIAL: the serial console takes input (type) and is watched (expect).  A BIOS
         boot (not UEFI) runs with graphics=off, so that SeaBIOS copies the screen (GRUB's
         menu) to the serial console, as OVMF does.  WRAP: a command QEMU's runs under
         (testvm/console-boot.py LOG KEY --, which owns the serial console then: not SERIAL).
         MEMORY: the VM's RAM in MiB (restored_memory: a SeaBIOS boot from NVMe needs less).
+        NIC_ADDR: the network card's PCI slot (vmrun_nic_addr: where vm-run puts it, so that
+        a restored system's interface name, enp0sN, matches its network config); else it
+        takes the first slot free after the other devices.
         Raises WorkFull once WORK_DIR is over its bound (Janitor.over)."""
         if JANITOR is not None and JANITOR.over:
             raise WorkFull(JANITOR.over)
@@ -486,11 +490,18 @@ class VM:
         if uefi:
             cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/{CODE}",
                     "-drive", f"if=pflash,format=raw,unit=1,file={vars_file or a.vars}"]
+        nic = ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
+        if nic_addr is not None:
+            # Before every other PCI device: QEMU gives one without addr= the next free
+            # slot in command-line order, so qemu-xhci or a disk ahead would take NIC_ADDR.
+            nic[-1] += f",addr={nic_addr:#x}"
+            cmd += nic
         cmd += ["-device", "qemu-xhci,id=usb"]
         for d in disks:
             cmd += d
         cmd += extra or []
-        cmd += ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
+        if nic_addr is None:
+            cmd += nic
         # QMP, for VM.qmp (device_del: a stick pulled out).
         self.qmp_path = f"{a.work}/qmp-{name}.sock"
         if os.path.exists(self.qmp_path):
@@ -3538,6 +3549,20 @@ def guest_uefi(gdir: str) -> bool:
     return os.path.exists(opts) and "--uefi" in shlex.split(open(opts).read())
 
 
+def vmrun_nic_addr(gdir: str) -> int:
+    """The PCI slot vm-run gives the guest's network card (vm-run's -nic, made with the
+    machine, before any -device): 2 on q35 (--uefi or --q35: 1 is the VGA), 3 on vm-run's PC
+    machine (1 is the PIIX3, 2 the VGA).  A guest installed under vm-run may name its
+    interface in its network config: leap16's only NetworkManager profile has
+    interface-name=enp0s2, so boot C's card at 00:04 (after qemu-xhci and the NVMe disks)
+    stayed disconnected and SSH timed out (HN5, Q2-H3, 2026-12-10).  On q35 here, slot N
+    names the interface enp0sN too.  (vm-run-options' --qemu-options devices come before
+    vm-run's own; no ROUNDTRIP guest has any.)"""
+    opts = os.path.join(gdir, "vm-run-options")
+    words = shlex.split(open(opts).read()) if os.path.exists(opts) else []
+    return 2 if "--uefi" in words or "--q35" in words else 3
+
+
 def restored_memory(uefi: bool) -> int:
     """The RAM (MiB) of boot C, the restored disks booted from NVMe: SeaBIOS 1.17 can't read
     an NVMe boot disk in a 6 GiB q35 VM ("Boot failed: could not read the boot disk"; HN1,
@@ -3625,6 +3650,9 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     rtag = f"{tag}-onto{''.join(map(str, onto))}"
     rwho = f"{who} onto {','.join(map(str, onto))}"
     uefi = guest_uefi(gdir)
+    # B and C: the card at vm-run's slot (vmrun_nic_addr), in both, so that they keep one PCI
+    # layout (the boot entries load makes in B name the disks' PCI paths).
+    nic_addr = vmrun_nic_addr(gdir)
     secrets = guest_secrets(gdir)
     typed = typed_secret(gdir)
     blanks = {}
@@ -3637,7 +3665,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     out = ""
     # B: the restore.
     vm = VM(a, f"{case}-{who}-restore", [usb("stick", overlay(f"{rtag}-stick.qcow2", f"{tag}-stick.qcow2"))]
-            + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd)
+            + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, nic_addr=nic_addr)
     try:
         if not res.check(case, vm.wait_ssh(), f"{rwho}: the stick boots ({'OVMF' if uefi else 'SeaBIOS'}) and answers over SSH"):
             return ""
@@ -3685,7 +3713,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
             if typed else None)
     bus = boot_c_bus(gdir, g)
     vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p, bus) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
-            memory=restored_memory(uefi))
+            memory=restored_memory(uefi), nic_addr=nic_addr)
     try:
         up = vm.wait_ssh(900, "root", key)
         r = vm.ssh(BOOTED, 120, "root", key)

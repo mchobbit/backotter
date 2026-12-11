@@ -131,6 +131,19 @@ ssh_key() {
     printf '%s\n' "$k"
 }
 
+# treeinfo FILE SECTION KEY: KEY's value in FILE's [SECTION] (a .treeinfo).
+treeinfo() { awk -F' = ' -v s="[$2]" -v k="$3" '/^\[/ { in_s = ($0 == s) } in_s && $1 == k { print $2; exit }' "$1"; }
+
+# check_treeinfo FILE: the DVD's .treeinfo is AlmaLinux's, x86_64, of
+# ISO_VERSION's major version.  AlmaLinux's treeinfo carries only the major
+# ([release] version = 10, not 10.3); the point release is the pinned sha256's.
+check_treeinfo() {
+    local name ver arch
+    name=$(treeinfo "$1" release name) ver=$(treeinfo "$1" release version) arch=$(treeinfo "$1" general arch)
+    [[ $name == AlmaLinux && $ver == "${ISO_VERSION%%.*}" && $arch == x86_64 ]] ||
+        die "the ISO's .treeinfo says ${name:-?} ${ver:-?} ${arch:-?}, not AlmaLinux ${ISO_VERSION%%.*} x86_64"
+}
+
 # plain_path PATH: a path the installer's command line and kickstart can
 # carry as it is.
 plain_path() { [[ $1 =~ ^/[A-Za-z0-9._/+-]*$ && $1 != *..* ]]; }
@@ -458,10 +471,8 @@ mount -o loop,ro "$ISO" "$W/iso"
 TI=$W/iso/.treeinfo
 [[ -f $TI && -s $W/iso/images/pxeboot/vmlinuz && -s $W/iso/images/pxeboot/initrd.img && -s $W/iso/images/install.img ]] ||
     die "$ISO has no .treeinfo, images/pxeboot/vmlinuz, images/pxeboot/initrd.img or images/install.img"
-treeinfo() { awk -F' = ' -v s="[$1]" -v k="$2" '/^\[/ { in_s = ($0 == s) } in_s && $1 == k { print $2; exit }' "$TI"; }
-[[ $(treeinfo release name) == AlmaLinux && $(treeinfo release version) == "$ISO_VERSION" && $(treeinfo general arch) == x86_64 ]] ||
-    die "the ISO's .treeinfo says $(treeinfo release name) $(treeinfo release version) $(treeinfo general arch), not AlmaLinux $ISO_VERSION x86_64"
-echo "image: $(treeinfo release name) $(treeinfo release version) $(treeinfo general arch), $(treeinfo general timestamp)"
+check_treeinfo "$TI"
+echo "image: $(treeinfo "$TI" release name) $(treeinfo "$TI" release version) $(treeinfo "$TI" general arch), $(treeinfo "$TI" general timestamp) ($ISO_NAME by its sha256)"
 cp "$W/iso/images/pxeboot/vmlinuz" "$W/vmlinuz"
 cp "$W/iso/images/pxeboot/initrd.img" "$W/initrd.img"
 umount "$W/iso"

@@ -1090,3 +1090,26 @@ User items:
 - Folding L2 into the real world later (§6): only then does `holt.img_wide`
   or a widened panel re-key anything (Open 2's (a)-(c)); until then
   `rg l2` needs no t2 change.
+
+### 15.9 PASS1 (2026-12-10) fixes: remote-access's two races (b18aaaf9)
+
+Image defects, not harness ones; both fixed in the image, nothing a restore
+writes changes:
+- **NEW 1, netbsd p02 `Connection refused`; also RG1-3 finding 5 (DragonFly,
+  bios, 1 vCPU) and finding 4's Haiku p15.** `stick/bsd/remote-access` and
+  Haiku's returned when sshd's start did, but sshd leaves the foreground
+  before it binds port 22. The next check, a second later, reached it.
+  Both now probe 127.0.0.1 with ssh until anything but `Connection refused`
+  comes back (30 s BSD, 20 s Haiku), then write the note.
+- **NEW 2, haiku p09 `Privilege separation user sshd does not exist`; also
+  finding 4's p07, p08 (and PASS1's p03, p08).** openssh's `sshd` user is
+  added by package_daemon's first-boot processing, which runs on its own
+  after the boot. Every such failure had `0 host keys` at
+  `sshd-off-at-boot` (first-boot processing not yet run); every row with 5
+  passed. Not uefi's: all are `vga none`, bios too. Haiku's `remote-access`
+  now waits for the user (60 s) before it makes keys and starts sshd.
+
+The six VM platforms' images (stick/bsd/* is their base input; Haiku's
+stick/haiku/** too) are stale until rebuilt. A farm rerun must confirm:
+netbsd p02, haiku p03, p08, p09 (and RG1-3's p07) and dragonfly p09, p14,
+p18 `remote-access` PASS on new images.

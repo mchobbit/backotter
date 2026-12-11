@@ -1112,7 +1112,9 @@ done
 in_root id "$USERNAME"
 for u in "$USERNAME" root; do echo "$u's hash: $(in_root getent shadow "$u" | cut -d: -f2 | cut -c 1-4)..."; done
 ls -l "$T/crypto_keyfile.bin" "$T/root/tester-password" "$T$IMG"
-in_root rpm -q spice-vdagent virtualbox-guest-additions console-setup 2>&1 || true
+# grub2-efi (the image's EFI/openmandriva/grub.efi) goes with calamares, its
+# only dependent, as an unused dependency: expected "not installed".
+in_root rpm -q spice-vdagent virtualbox-guest-additions console-setup grub2-efi 2>&1 || true
 ssh-keygen -lf "$T/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null || cat "$T/etc/ssh/ssh_host_ed25519_key.pub"
 df -h "$T" "$T/boot/efi"
 

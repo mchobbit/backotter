@@ -354,7 +354,8 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    # Case-blind: OpenMandriva's sshd -T prints "PermitRootLogin" (run 2).
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: family A (attended), dracut, the volume own, GRUB's reason" grep -qE "$(want_family_a "$uuid")" "$W/luks-record.txt"
@@ -437,9 +438,15 @@ if ((${#fails[@]} == 0)); then
             on root "grep -qx \"GRUB_CMDLINE_LINUX_DEFAULT='quiet rd.luks.uuid=$uuid splash logo.nologo audit=0 rd.timeout=120 dm_mod.use_blk_mq=1 rd.systemd.show_status=0 systemd.show_status=0'\" /etc/default/grub &&
                      grep -qx GRUB_ENABLE_CRYPTODISK=y /etc/default/grub && grep -qx \"GRUB_DISTRIBUTOR='openmandriva'\" /etc/default/grub &&
                      grep -qE '^\s*cryptomount -u ' /boot/grub2/grub.cfg && ! grep -q '(on /dev/' /boot/grub2/grub.cfg && grep -q 'rd.luks.uuid=$uuid' /proc/cmdline"
-        check "the ESP: EFI/$EFI_ID/grubx64.efi, its copy as EFI/BOOT/bootx64.efi, no shim; the image's EFI/openmandriva/grub.efi" \
-            on root "e='/boot/efi/EFI/$EFI_ID' && test -s \"\$e/grubx64.efi\" && cmp -s \"\$e/grubx64.efi\" /boot/efi/EFI/BOOT/bootx64.efi &&
-                     test -z \"\$(find /boot/efi -iname 'shim*')\" && test -s /boot/efi/EFI/openmandriva/grub.efi"
+        # The image's EFI/openmandriva/grub.efi belongs to grub2-efi (reason
+        # Dependency in dnf5's packages.toml), which only calamares requires:
+        # the packages module's "dnf5 remove calamares" takes it as an unused
+        # dependency (dnf.conf: clean_requirements_on_remove=True), as on a
+        # real install.  The target has no cmp (no diffutils): sha256sum.
+        check "the ESP: EFI/$EFI_ID/grubx64.efi, its copy as EFI/BOOT/bootx64.efi, no shim; no EFI/openmandriva/grub.efi (grub2-efi went with calamares)" \
+            on root "e='/boot/efi/EFI/$EFI_ID' && test -s \"\$e/grubx64.efi\" &&
+                     test \"\$(sha256sum <\"\$e/grubx64.efi\")\" = \"\$(sha256sum </boot/efi/EFI/BOOT/bootx64.efi)\" &&
+                     test -z \"\$(find /boot/efi -iname 'shim*')\" && test ! -e /boot/efi/EFI/openmandriva/grub.efi && ! rpm -q grub2-efi >/dev/null"
         check "the initramfs /boot/initrd-K.img (600): the key file, crypttab" \
             on root 'i=/boot/initrd-$(uname -r).img && test "$(stat -c %a "$i")" = 600 && l=$({ bsdtar -tf "$i"; /usr/lib/dracut/skipcpio "$i" | bsdtar -tf -; } 2>/dev/null; :) &&
                      grep -qE "(^|\s)crypto_keyfile\.bin$" <<<"$l" && grep -qE "(^|\s)etc/crypttab$" <<<"$l"'

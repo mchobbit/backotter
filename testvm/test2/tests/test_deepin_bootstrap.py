@@ -357,6 +357,7 @@ class Passphrase(Base):
     def test_bad(self):
         for p, want in ((b"", "--luks needs the passphrase"), (b"abcdefgh\n", "ends with a newline"),
                         ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII"),
+                        (b"abcd\x00efgh", "printable ASCII"),
                         (b"abc'defgh", "has a '")):
             rc, out = self.check(p)
             self.assertEqual(rc, 1, p)

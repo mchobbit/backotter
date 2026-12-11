@@ -483,7 +483,8 @@ class Passphrase(Base):
 
     def test_bad(self):
         for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
-                        (b"abcd\nefgh", "newline or CR"), ("abcdéfgh".encode(), "printable ASCII")):
+                        (b"abcd\nefgh", "newline or CR"), ("abcdéfgh".encode(), "printable ASCII"),
+                        (b"abcd\x00efgh", "printable ASCII")):
             rc, out = self.check(p)
             self.assertEqual(rc, 1, p)
             self.assertIn(want, out)

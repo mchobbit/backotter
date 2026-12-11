@@ -84,7 +84,7 @@ if [[ $LUKS == yes ]]; then
     grep -qw btrfs /proc/filesystems || modprobe btrfs || die "this system can't mount Btrfs"
     [[ -s $KEY ]] || die "--luks needs the passphrase in $KEY (printf '%s' PASSPHRASE, no final newline)"
     [[ $(tail -c 1 "$KEY" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$KEY ends with a newline: BackShot1's passphrase file has none (printf '%s')"
-    ! LC_ALL=C grep -q '[^ -~]' "$KEY" || die "$KEY has a character that isn't printable ASCII: booster's prompt couldn't take it typed"
+    [[ $(LC_ALL=C tr -d ' -~' <"$KEY" | wc -c | tr -d ' ') == 0 ]] || die "$KEY has a character that isn't printable ASCII: booster's prompt couldn't take it typed"
     ! [[ -e /dev/mapper/$ROOT_MAP ]] || die "/dev/mapper/$ROOT_MAP is open already: an earlier run's? cryptsetup close $ROOT_MAP"
 fi
 grep -qw overlay /proc/filesystems || modprobe overlay || die "no overlayfs"

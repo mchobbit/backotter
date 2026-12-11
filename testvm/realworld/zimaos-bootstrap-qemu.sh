@@ -243,15 +243,24 @@ echo "  making $SERIAL an old disk (old-disk.log)"
 on backotter "sudo -n bash -s -- $TDEV ${STALE_MIB[*]}" >"$W/old-disk.log" 2>&1 <<'EOS' || die "couldn't make the old disk (old-disk.log)"
 set -euo pipefail
 d=/dev/$1; shift
-for t in sgdisk cryptsetup mkswap mkfs.ext4 efibootmgr partprobe udevadm blkid truncate; do
+for t in sgdisk cryptsetup mkswap mkfs.ext4 efibootmgr blockdev partx udevadm blkid truncate; do
     command -v $t >/dev/null || { echo "the stick has no $t" >&2; exit 1; }
 done
 # p1 ESP, p2 swap (not active: the bootstrap refuses a disk with swap on),
 # p3 LUKS2 (left open), p4 ext4 at 28 GiB; nothing between 5633 MiB and it.
 sgdisk -o -n 1:2048:+512M -t 1:EF00 -c 1:old-esp -n 2:0:+1G -t 2:8200 -c 2:old-swap \
     -n 3:0:+4G -t 3:8309 -c 3:old-luks -n 4:58720256:+1G -t 4:8300 -c 4:old-home "$d" >/dev/null
-partprobe "$d"; udevadm settle
-for i in 1 2 3 4; do test -b "${d}p$i"; done
+# The stick has no partprobe: BLKRRPART (nothing on the disk is open yet),
+# else partx's per-partition update; then wait for the nodes.
+blockdev --rereadpt "$d" 2>/dev/null || partx -u "$d"
+udevadm settle
+for i in 1 2 3 4; do
+    n=0
+    until test -b "${d}p$i"; do
+        ((++n <= 50)) || { echo "no ${d}p$i after the re-read" >&2; exit 1; }
+        sleep 0.2; udevadm settle
+    done
+done
 mkswap "${d}p2" >/dev/null
 key=$(mktemp /run/bko-old-key.XXXXXX)
 head -c 32 /dev/urandom >"$key"
@@ -288,7 +297,9 @@ rc=$?
 set -e
 check "with the decoy attached, zimaos-bootstrap.sh refuses (exit $rc)" sh -c "test $rc -ne 0 && grep -q \"already carries ZimaOS's fixed partition GUIDs\" '$W/bootstrap-refused.log'"
 check "the refusal left the old disk as it was" on backotter "test -e /dev/mapper/bko-old && sudo -n sh -c 'test \"\$(blkid -p -o value -s TYPE /dev/${TDEV}p3)\" = crypto_LUKS'"
-[[ -z $decoy ]] || on backotter "sudo -n sh -c 'sgdisk -G $decoy >/dev/null && partprobe $decoy; udevadm settle'" || true
+# No partprobe on the stick; the change events make udev re-probe the new
+# GUIDs even if partx left the (unchanged) partitions in place.
+[[ -z $decoy ]] || on backotter "sudo -n sh -c 'sgdisk -G $decoy >/dev/null && { blockdev --rereadpt $decoy 2>/dev/null || partx -u $decoy; }; udevadm settle; udevadm trigger --action=change $decoy*; udevadm settle'" || true
 check "the decoy's GUIDs randomised" on backotter "! lsblk -rno PARTUUID | grep -qix $SYSTEM1"
 
 # The install, detached as on the Thinkpad, waited on through its exit file.

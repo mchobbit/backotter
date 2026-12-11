@@ -1,4 +1,5 @@
-"""stacks-d11-compare.py: vfat's SELinux label is not a difference (E5, 2026-12-10).
+"""stacks-d11-compare.py: vfat's SELinux label is not a difference (E5, 2026-12-10), nor
+systemd-boot's loader/random-seed (rewritten at every boot) and its `loader` dir's mtime.
 
 The D11 run of leap16 (2026-12-10) failed on one difference only: the running
 system read security.selinux dosfs_t on every ESP path (its policy's genfscon
@@ -61,6 +62,37 @@ class VfatDifferencesTest(unittest.TestCase):
     def test_missing_path_counts(self):
         counted, _ = d11.vfat_differences(fsmeta.differences({"a": entry(), "b": entry()}, {"a": entry()}))
         self.assertEqual(counted, {"missing": ["b"]})
+
+
+class SystemdBootRandomSeedTest(unittest.TestCase):
+    """arch-gptauto's D11 run (chopin, 20261210b): systemd-boot rewrote loader/random-seed
+    during stacks-d11-running.sh's own boot of the guest (content and mtime 18:59:34, its
+    `loader` dir's mtime with it); the stick's copy kept the disk's (18:10:42)."""
+
+    def test_random_seed_and_loader_mtime_are_volatile(self):
+        running = {".": entry(type="dir"), "loader": entry(type="dir", mtime=9),
+                   "loader/random-seed": entry(mtime=9, sha256="new"), "loader/loader.conf": entry()}
+        stick = {".": entry(type="dir"), "loader": entry(type="dir"),
+                 "loader/random-seed": entry(), "loader/loader.conf": entry()}
+        counted, ignored = d11.vfat_differences(fsmeta.differences(running, stick))
+        self.assertEqual(counted, {})
+        self.assertEqual(sorted(ignored["volatile"]),
+                         ["loader (mtime (dirs))", "loader/random-seed (content)", "loader/random-seed (mtime)"])
+
+    def test_random_seed_other_differences_still_count(self):
+        running = {"loader": entry(type="dir", mode=0o755), "loader/random-seed": entry(mode=0o755, uid=1),
+                   "loader/loader.conf": entry(mtime=9), "EFI/loader/random-seed": entry(sha256="new")}
+        stick = {"loader": entry(type="dir"), "loader/random-seed": entry(),
+                 "loader/loader.conf": entry(), "EFI/loader/random-seed": entry()}
+        counted, ignored = d11.vfat_differences(fsmeta.differences(running, stick))
+        self.assertEqual(counted, {"mode": ["loader", "loader/random-seed"], "owner": ["loader/random-seed"],
+                                   "mtime": ["loader/loader.conf"], "content": ["EFI/loader/random-seed"]})
+        self.assertNotIn("volatile", ignored)
+
+    def test_random_seed_missing_still_counts(self):
+        counted, _ = d11.vfat_differences(fsmeta.differences(
+            {"loader": entry(type="dir"), "loader/random-seed": entry()}, {"loader": entry(type="dir")}))
+        self.assertEqual(counted, {"missing": ["loader/random-seed"]})
 
 
 if __name__ == "__main__":

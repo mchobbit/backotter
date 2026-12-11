@@ -1,0 +1,601 @@
+"""nobara-bootstrap.sh (testvm/realworld: Nobara 44 on the Thinkpad, the
+Lenovo A100, from the rescue stick, laid out as Nobara's Calamares does
+"Erase disk" with "Encrypt system", its default: ext4 with LVM in LUKS2, a
+plain ext4 /boot) and its QEMU rehearsal: the arguments, and the installer's
+rules as the script's own functions run them from its text: the partition
+table (the 4 KiB-aligned last usable sector), the swap suggestion and
+Nobara's LVM plan (against the reader's figures for the A100's 512 GB disk
+and the rehearsal's 128 GiB one), /etc/fstab and /etc/crypttab to the byte
+as the fstab module's Python formats them, nobaralvm's crypttab rewrite,
+90-nobara-lvm.conf, storage.json and offline.json, grubcfg's
+/etc/default/grub, the greetd config, the keyboard and locale files, the
+users module's /etc/hosts, the NVIDIA test, the bootloader module's
+partition number, the passphrase file's shape.  The rehearsal's BackShot1
+phase: what it stages (`backshot1 stage`'s scripts), its family S record,
+and bs1-luks on Nobara's crypttab line and command line (which today makes
+bs1-adopt choose family A: rd.luks.options on GRUB's command line).  No
+root, no disk: the script stops at its root check.  Only the bs1-luks edit
+needs bash 4 (skipped without one); the rest runs on bash 3.2."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("nobara-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+SCRIPT = TESTVM / "realworld" / "nobara-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "nobara-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
+BASH = shutil.which("bash")
+TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
+UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+MAP = "luks-" + UUID
+VG = "nobara_0123456789ab"
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+
+FSTAB_HEADER = """# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a device; this may
+# be used with UUID= as a more robust way to name devices that works even if
+# disks are added and removed. See fstab(5).
+#
+# <file system>             <mount point>  <type>  <options>  <dump>  <pass>"""
+
+CRYPTTAB_HEADER = """# /etc/crypttab: mappings for encrypted partitions.
+#
+# Each mapped device will be created in /dev/mapper, so your /etc/fstab
+# should use the /dev/mapper/<name> paths for encrypted devices.
+#
+# See crypttab(5) for the supported syntax.
+#
+# NOTE: You need not list your root (/) partition here, but it must be set up
+#       beforehand by the initramfs (/etc/mkinitcpio.conf). The same applies
+#       to encrypted swap, which should be set up with mkinitcpio-openswap
+#       for resume support.
+#
+# <name>               <device>                         <password> <options>"""
+
+
+def function(name, text=TEXT):
+    """NAME's text from a bash file: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def pinned(name):
+    m = re.search(rf"^{name}=(\S+)$", TEXT, re.M)
+    assert m, f"no {name}= in nobara-bootstrap.sh"
+    return m.group(1)
+
+
+def block(name):
+    """A multi-line assignment NAME='...' from the script."""
+    m = re.search(rf"^{name}='.*?'\n", TEXT, re.M | re.S)
+    assert m, f"no {name}= block"
+    return m.group(0)
+
+
+PV_NAME_LINE = re.search(r'^PV_NAME="[^"]*"\n', TEXT, re.M).group(0)
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
+                    ("ESP_START_MIB", "ESP_MIB", "BOOT_MIB", "GPT_TAIL", "ESP_NAME", "BOOT_NAME",
+                     "GUID_ESP", "GUID_LINUX")) + PV_NAME_LINE + block("CRYPTTAB_HEADER")
+FUNCTIONS = ["die", "check_passphrase", "last_usable", "layout_sfdisk", "swap_suggestion", "lvm_plan",
+             "kernel_params", "fstab_disk_name", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text",
+             "crypttab_text", "crypttab_rewrite", "dracut_lvm_conf", "grub_default_text", "vconsole_rewrite",
+             "x11_keyboard_text", "locale_conf_text", "hosts_text", "nvidia_gpu", "efi_partno",
+             "greetd_command", "greetd_config", "nobaralvm_files"]
+# The A100's Samsung PM9C1a 512 GB (IDEMA) and the rehearsal's 128 GiB disk.
+A100_SECTORS = 1000215216
+QEMU_SECTORS = 128 * GIB // 512
+
+
+def fstab_py(device, mountpoint, fs, options, check):
+    """The fstab module's print_fstab_line."""
+    return "{:41} {:<14} {:<7} {:<10} 0 {}".format(device, mountpoint, fs, options, check)
+
+
+def crypttab_py(name, device, password, options):
+    """The fstab module's print_crypttab_line."""
+    return "{:21} {:<45} {} {}".format(name, device, password, options)
+
+
+def plan_py(pv, swap, required):
+    """NobaraLvm::plan (core/NobaraLvmLayout.h), in Python."""
+    e = 4 * MIB
+    up = lambda n: (n + e - 1) // e * e  # noqa: E731
+    down = lambda n: n // e * e  # noqa: E731
+    s = up(swap)
+    if pv <= 64 * MIB + s:
+        return None
+    avail = down(pv - 64 * MIB - s)
+    root = max(up(max(40 * GIB, required)), down(min(96 * GIB, avail * 45 // 100)))
+    res = up(root * 105 // 100 + 8 * MIB)
+    if avail < root + res + 4 * GIB:
+        return None
+    return root, avail - root - res, res, s
+
+
+def swap_py(ram):
+    """swapSuggestion for FullSwap: qRound64(qreal(base) * 1.1)."""
+    base = ram * 2 if ram <= 4 * GIB else 8 * GIB if ram <= 8 * GIB else ram
+    return int(float(base) * 1.1 + 0.5)
+
+
+class Base(unittest.TestCase):
+    def sh(self, body, stdin=None):
+        script = ("set -euo pipefail\n" + CONSTANTS + "PY=(python3)\n" + "".join(function(f) for f in FUNCTIONS)
+                  + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, input=stdin, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    def out(self, body, stdin=None):
+        rc, out, err = self.sh(body, stdin)
+        self.assertEqual(rc, 0, err)
+        return out
+
+
+class Arguments(unittest.TestCase):
+    """Everything before the root check: a good command line gets as far as
+    "run it as root", a bad one stops with its reason first."""
+
+    def run_script(self, *args):
+        r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def accepted(self, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run it as root", out)
+
+    def refused(self, want, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("run it as root", out)
+        self.assertIn(want, out)
+
+    def test_good_command_lines(self):
+        # Made-up serials and paths that can't exist: nothing past the root
+        # check could find a disk or an ISO.
+        iso = "/nonexistent/bko-test/Nobara-44-Desktop-2026-12-04.iso"
+        self.accepted("BKOTESTNOSUCHDISK1", iso, "/nonexistent/bko-test/keys", "thinkpad")
+        self.accepted("BKOTESTNOSUCHDISK2", iso, "/nonexistent/bko-test/keys", "nobtest")
+
+    def test_bad_command_lines(self):
+        iso, keys = "/x/n.iso", "/x/keys"
+        self.refused("usage:")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys)
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "n.iso", keys, "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+
+
+class Pins(unittest.TestCase):
+    def test_iso_and_layout_pins(self):
+        self.assertEqual(pinned("ISO_SHA256"), "0d2c5426370645b6590ac785607cc9d7d858dd54385ebc4d987887af2e8124ea")
+        self.assertEqual(pinned("ISO_NAME"), "Nobara-44-Desktop-2026-12-04.iso")
+        self.assertEqual((pinned("ESP_START_MIB"), pinned("ESP_MIB"), pinned("BOOT_MIB"), pinned("GPT_TAIL")),
+                         ("2", "600", "2048", "67"))
+        self.assertEqual((pinned("ESP_NAME"), pinned("BOOT_NAME")), ("EFI", "boot"))
+        self.assertIn('PV_NAME="Nobara LVM (system, home, rollback)"', TEXT)
+        self.assertEqual((pinned("REQUIRED_GIB"), pinned("EFI_ID")), ("32", "fedora"))
+        self.assertEqual((pinned("KN"), pinned("KEAC")),
+                         ("7.3.7-201.nobara.fc44.x86_64", "7.3.7-201.eac.nobara.fc44.x86_64"))
+        self.assertEqual((pinned("DESKTOP"), pinned("GREETER_USER")), ("tessel", "tom_bombadil"))
+
+    def test_kpmcore_and_nobaralvm_commands(self):
+        for want in ("cryptsetup --use-random --sector-size 4096 --key-size 512 --hash sha512 --batch-mode "
+                     "--force-password --type luks2",
+                     'live mkfs.fat -F32 -I -v "$ESP"', 'live fatlabel "$ESP" -r', 'live mkfs.ext4 -qF "$BOOTP"',
+                     'live e2label "$BOOTP" ""', 'live lvm pvcreate --force "$PV"',
+                     'live lvm vgcreate --physicalextentsize 4M --devices "$PV" "$VG" "$PV"',
+                     "--permission r --zero n --wipesignatures n --addtag nobara.rollback.reserve",
+                     'live mkfs.ext4 -L nobara_root -O metadata_csum', 'live mkfs.ext4 -L nobara_home -O metadata_csum',
+                     'live mkswap -L swap "/dev/$VG/swap"', 'in_root lvmdevices --adddev "$PV"',
+                     'in_root dracut -f /boot/initramfs-freebsd.img "$LIVE_KVER"',
+                     'in_root /usr/bin/dracut -f --kver "$LIVE_KVER"',
+                     '-l "$TL/boot/efi/shimx64.efi"', '-d "$edisk"$\'\\n\'',
+                     "/usr/lib/nobara-kernel-manager/kernel-manager rescue reinstall",
+                     "in_root rm -Rf /home/liveuser", "in_root dracut -f --regenerate-all",
+                     "--exclude /usr/lib/nobara-desktops/", "VG=nobara_$(od -An -tx1 -N6 /dev/urandom"):
+            self.assertIn(want, TEXT)
+        # The volumes in nobaralvm's order.
+        order = [TEXT.index(f"--name {n}") for n in ("root", "home", "swap", "nobara_reserve")]
+        self.assertEqual(order, sorted(order))
+        # The passphrase only ever on cryptsetup's stdin.
+        for line in TEXT.splitlines():
+            if re.search(r"\$KEY\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'<"\$KEY"|check_passphrase "\$KEY"|grep -rlaF -f "\$KEY"|^KEY=', line.strip()), line)
+
+    def test_exec_order(self):
+        # Calamares's exec sequence, as the script's step markers follow it.
+        marks = ["# --- partition:", "# --- nobaralvm (create)", "# --- mount", "# --- unpackfs", "# --- machineid",
+                 "# --- locale (the time zone)", "# --- fstab", "# --- nobaralvm@lvmconfigure",
+                 "# --- shellprocess@desktop", "# --- displaymanager", "# --- grubcfg", "# --- bootloader",
+                 "# --- packages", "# --- shellprocess -", "# --- BackShot1's SSH"]
+        pos = [TEXT.index(m) for m in marks]
+        self.assertEqual(pos, sorted(pos))
+
+    def test_no_backshot1_unlock(self):
+        # A stock installer-made system: BackShot1's unlock comes later.
+        self.assertNotIn("keyfile-timeout", TEXT)
+        self.assertNotIn("unlock-key", TEXT)
+        self.assertNotIn("rd.luks.key", TEXT)
+
+
+class Layout(Base):
+    def test_last_usable(self):
+        # (N - 67), its end plus one on 8 sectors.
+        self.assertEqual(self.out(f"last_usable {A100_SECTORS}"), "1000215143\n")
+        self.assertEqual(self.out(f"last_usable {QEMU_SECTORS}"), "268435383\n")
+
+    def test_sfdisk_a100(self):
+        self.assertEqual(self.out(f"layout_sfdisk {A100_SECTORS}").splitlines(), [
+            "label: gpt",
+            'start=4096, size=1228800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"',
+            'start=1232896, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="boot"',
+            'start=5427200, size=994787944, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, '
+            'name="Nobara LVM (system, home, rollback)"'])
+
+    def test_every_partition_on_4k(self):
+        for n in (A100_SECTORS, QEMU_SECTORS, 500118192, 976773168 + 5):
+            for line in self.out(f"layout_sfdisk {n}").splitlines()[1:]:
+                start, size = (int(x) for x in re.findall(r"(?:start|size)=(\d+)", line))
+                self.assertEqual((start % 8, size % 8), (0, 0), (n, line))
+                self.assertLessEqual(start + size, n - 67)
+
+
+class Plan(Base):
+    def test_swap_suggestion(self):
+        # An 8 GiB machine (MemTotal a little under 8 GiB): 8 GiB x 1.1.
+        for ram in (7_900_000_000, 8 * GIB, 3 * GIB, 4 * GIB, 4 * GIB + 1, 16_123_456_512, 15_728_640 * 1024):
+            self.assertEqual(int(self.out(f"swap_suggestion {ram}")), swap_py(ram), ram)
+        self.assertEqual(self.out("swap_suggestion 8000000000"), "9448928051\n")
+
+    def test_plan_a100(self):
+        pv = 994787944 * 512
+        got = self.out(f"lvm_plan {pv} 9448928051 {32 * GIB}").split()
+        self.assertEqual([int(x) for x in got], [103079215104, 288492617728, 108242403328, 9449766912])
+        self.assertEqual(tuple(int(x) for x in got), plan_py(pv, 9448928051, 32 * GIB))
+
+    def test_plan_rehearsal_disk(self):
+        pv = (268435383 - 5427200 + 1) * 512
+        got = tuple(int(x) for x in self.out(f"lvm_plan {pv} 9448928051 {32 * GIB}").split())
+        self.assertEqual(got, plan_py(pv, 9448928051, 32 * GIB))
+        self.assertEqual(got[0], 56312725504)
+        self.assertGreaterEqual(got[1], 4 * GIB)
+        # The rehearsal's disk is that size.
+        self.assertIn("SIZE=128G", QTEXT)
+
+    def test_plan_many(self):
+        for pv in (100 * GIB, 150 * GIB, 300 * GIB, 2000 * GIB, 97 * GIB, 90 * GIB):
+            for sw in (2 * GIB, 9448928051, 17_000_000_000):
+                rc, out, _ = self.sh(f"lvm_plan {pv} {sw} {32 * GIB}")
+                want = plan_py(pv, sw, 32 * GIB)
+                if want is None:
+                    self.assertEqual((rc, out), (1, ""), (pv, sw))
+                else:
+                    self.assertEqual(tuple(int(x) for x in out.split()), want, (pv, sw))
+
+    def test_too_small(self):
+        rc, out, _ = self.sh(f"lvm_plan {64 * GIB} 9448928051 {32 * GIB}")
+        self.assertEqual((rc, out), (1, ""))
+
+
+class Tabs(Base):
+    def test_fstab(self):
+        lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults,relatime,umask=0077", 2),
+                 fstab_py("UUID=b1", "/boot", "ext4", "defaults,relatime,nodiscard", 2),
+                 fstab_py("UUID=r1", "/", "ext4", "defaults,relatime,nodiscard", 1),
+                 fstab_py("UUID=h1", "/home", "ext4", "defaults,relatime,nodiscard", 2),
+                 fstab_py("UUID=s1", "swap", "swap", "defaults", 0)]
+        want = FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines)
+        self.assertEqual(self.out("fstab_text ABCD-1234 b1 r1 h1 s1 no"), want)
+        tmp = fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,relatime,mode=1777", 0) + "\n"
+        self.assertEqual(self.out("fstab_text ABCD-1234 b1 r1 h1 s1 yes"), want + tmp)
+
+    def test_root_volume_is_no_ssd(self):
+        # The fstab module's disk name for /dev/VG/root is "root": no
+        # /sys/block/root, so no /tmp line.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        Path(d, "nvme0n1", "queue").mkdir(parents=True)
+        Path(d, "nvme0n1", "queue", "rotational").write_text("0\n")
+        out = self.out(f"for p in /dev/{VG}/root /dev/nvme0n1p1 /dev/sda2 /dev/mmcblk0p3; do "
+                       f"echo \"$(fstab_disk_name $p) $(disk_ssd {d} $(fstab_disk_name $p))\"; done")
+        self.assertEqual(out.splitlines(), ["root no", "nvme0n1 yes", "sda no", "mmcblk0 no"])
+
+    def test_crypttab_and_rewrite(self):
+        tab = self.out(f"crypttab_text {MAP} {UUID}")
+        self.assertEqual(tab, CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "none",
+                                                                   "luks,discard,x-initrd.attach") + "\n")
+        f = Path(tempfile.mkdtemp(), "crypttab")
+        self.addCleanup(shutil.rmtree, f.parent, True)
+        f.write_text(tab)
+        # nobaralvm's configure: the line with single spaces, the header kept.
+        lines = tab.splitlines()
+        i = [n for n, line in enumerate(lines) if line.split() and line.split()[0] == MAP]
+        self.assertEqual(len(i), 1)
+        lines[i[0]] = MAP + " UUID=" + UUID + " none luks,discard,x-initrd.attach"
+        self.assertEqual(self.out(f"crypttab_rewrite {f} {MAP} {UUID}"), "\n".join(lines) + "\n")
+        rc, _, _ = self.sh(f"crypttab_rewrite {f} luks-other {UUID}")
+        self.assertEqual(rc, 1)
+
+    def test_kernel_params_and_dracut(self):
+        p = f"rd.lvm.lv={VG}/root rd.lvm.lv={VG}/swap rd.luks.uuid={UUID} rd.luks.options={UUID}=discard,x-initrd.attach"
+        self.assertEqual(self.out(f"kernel_params {VG} {UUID}"), p + "\n")
+        self.assertEqual(self.out(f"dracut_lvm_conf {VG} {UUID}"),
+                         'add_dracutmodules+=" lvm crypt systemd-cryptsetup "\nadd_drivers+=" dm_snapshot "\n'
+                         f'kernel_cmdline+=" {p} "\n')
+
+    def test_grub_default(self):
+        p = self.out(f"kernel_params {VG} {UUID}").strip()
+        # grubcfg.conf's defaults in key order (a QVariantMap), then the
+        # command line and the distributor.
+        want = ("GRUB_DEFAULT='saved'\nGRUB_DISABLE_RECOVERY='true'\nGRUB_DISABLE_SUBMENU='true'\nGRUB_ENABLE_BLSCFG='true'\n"
+                "GRUB_TERMINAL_OUTPUT='console'\nGRUB_TIMEOUT='5'\n"
+                f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb {p} splash resume=UUID=s1'\nGRUB_DISTRIBUTOR='Nobara'\n")
+        self.assertEqual(self.out(f"grub_default_text '{p}' s1 yes Nobara"), want)
+        self.assertEqual(self.out(f"grub_default_text '{p}' s1 no Nobara"), want.replace(" splash", ""))
+
+
+class InstallerFiles(Base):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="nob-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def test_nobaralvm_files(self):
+        (self.t / "etc/default").mkdir(parents=True)
+        (self.t / "etc/default/grub").write_text("")
+        self.out(f"nobaralvm_files {self.t} {VG} /dev/mapper/{MAP} 103079215104 288492617728 108242403328 9449766912")
+        self.assertEqual((self.t / "etc/default/grub").read_text(), "\nGRUB_DEFAULT=saved\n")
+        self.assertEqual((self.t / "etc/nobara-updater/offline.json").read_text(),
+                         '{\n  "require_offline_recovery": true\n}\n')
+        s = (self.t / "etc/nobara-updater/storage.json").read_text()
+        self.assertEqual(list(json.loads(s)),
+                         ["encrypted", "fs", "homeBytes", "pv", "reserveBytes", "rootBytes", "swapBytes", "vg"])
+        self.assertEqual(json.loads(s)["vg"], VG)
+        self.assertTrue(s.startswith('{\n  "encrypted": true,\n  "fs": "ext4",\n'))
+        # A second run keeps offline.json's other keys and one GRUB_DEFAULT.
+        (self.t / "etc/nobara-updater/offline.json").write_text('{"a": 1}')
+        (self.t / "etc/default/grub").write_text("GRUB_TIMEOUT=5\n  GRUB_DEFAULT=0\n")
+        self.out(f"nobaralvm_files {self.t} {VG} /dev/mapper/{MAP} 1 2 3 4")
+        self.assertEqual(json.loads((self.t / "etc/nobara-updater/offline.json").read_text()),
+                         {"a": 1, "require_offline_recovery": True})
+        self.assertEqual((self.t / "etc/default/grub").read_text(), "GRUB_TIMEOUT=5\nGRUB_DEFAULT=saved\n")
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib")
+    def test_greetd(self):
+        f = self.t / "config.toml"
+        f.write_text('[terminal]\nvt = 1\n\n[default_session]\ncommand = "agreety --cmd /bin/sh"\nuser = "greeter"\n\n'
+                     '[initial_session]\ncommand = "x"\nuser = "liveuser"\n')
+        (self.t / "usr/bin").mkdir(parents=True)
+        cmd = self.out(f"greetd_command {self.t} /usr/lib/tessel/tessel-session-launch").strip()
+        self.assertEqual(cmd, "agreety --cmd /usr/lib/tessel/tessel-session-launch")
+        self.out(f"greetd_config {f} tom_bombadil '{cmd}'")
+        self.assertEqual(f.read_text(), '[terminal]\nvt = "next"\n\n[default_session]\n'
+                                        'command = "agreety --cmd /usr/lib/tessel/tessel-session-launch"\n'
+                                        'user = "tom_bombadil"\n')
+        (self.t / "usr/bin/tuigreet").write_text("")
+        self.assertEqual(self.out(f"greetd_command {self.t} /x").strip(),
+                         "tuigreet --remember --time --issue --asterisks --cmd /x")
+        (self.t / "usr/bin/gtkgreet").write_text("")
+        (self.t / "usr/bin/cage").write_text("")
+        self.assertEqual(self.out(f"greetd_command {self.t} /x").strip(),
+                         "cage -d -s -- gtkgreet -s /etc/greetd/style.css")
+
+    def test_vconsole_and_x11(self):
+        f = self.t / "vconsole.conf"
+        f.write_text('KEYMAP="us"\nFONT="eurlatgr"\n')
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), 'KEYMAP=us\nFONT="eurlatgr"\n')
+        f.write_text('FONT="eurlatgr"\n')
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), 'FONT="eurlatgr"\nKEYMAP=us\n')
+        self.assertEqual(self.out("x11_keyboard_text us"),
+                         "# Read and parsed by systemd-localed. It's probably wise not to edit this file\n"
+                         "# manually too freely.\nSection \"InputClass\"\n        Identifier \"system-keyboard\"\n"
+                         "        MatchIsKeyboard \"on\"\n        Option \"XkbLayout\" \"us\"\n"
+                         "        Option \"XkbVariant\" \"\"\nEndSection\n")
+
+    def test_locale_and_hosts(self):
+        keys = ["LANG", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY", "LC_NAME",
+                "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]
+        self.assertEqual(self.out("locale_conf_text en_US.UTF-8"), "".join(f"{k}=en_US.UTF-8\n" for k in keys))
+        self.assertEqual(self.out("hosts_text thinkpad"),
+                         "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+
+    def test_nvidia(self):
+        def dev(name, vendor, cls):
+            d = self.t / "pci" / name
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(vendor + "\n")
+            (d / "class").write_text(cls + "\n")
+        dev("0000:00:02.0", "0x8086", "0x030000")
+        dev("0000:01:00.1", "0x10de", "0x040300")   # an NVIDIA audio function
+        self.assertEqual(self.out(f"nvidia_gpu {self.t}/pci"), "")
+        dev("0000:01:00.0", "0x10de", "0x030000")
+        self.assertEqual(self.out(f"nvidia_gpu {self.t}/pci"), "1\n")
+
+    def test_efi_partno(self):
+        self.assertEqual(self.out("efi_partno \"(hd0,gpt1)\"$'\\n'"), "1\n")
+        self.assertEqual(self.out("efi_partno \"(hd2,gpt12)\"$'\\n'"), "12\n")
+        rc, out, _ = self.sh("efi_partno '(hd0)'")
+        self.assertNotEqual(rc, 0)
+
+
+class Passphrase(Base):
+    def check(self, data):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(data)
+        self.addCleanup(os.unlink, f.name)
+        rc, out, err = self.sh(f"check_passphrase {f.name}; echo good")
+        return rc, out + err
+
+    def test_good(self):
+        for p in (b"abcdefgh", b"correct horse battery staple", b"x" * 512, b"~!@#$%^&*()_+ {}"):
+            rc, out = self.check(p)
+            self.assertEqual((rc, out), (0, "good\n"), p)
+
+    def test_bad(self):
+        for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
+                        (b"abcd\nefgh", "newline or CR"), (b"abcd\refgh", "newline or CR"),
+                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII")):
+            rc, out = self.check(p)
+            self.assertEqual(rc, 1, p)
+            self.assertIn(want, out)
+            self.assertNotIn(p.decode("latin-1"), out.replace("nobara-bootstrap:", ""))
+
+
+class Scripts(unittest.TestCase):
+    def test_syntax(self):
+        for s in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+            self.assertTrue(os.access(s, os.X_OK), s.name)
+
+    def test_qemu_usage(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: nobara-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+
+    def test_qemu_drive_layout(self):
+        self.assertIn("backshot1/nobara", QTEXT)
+        self.assertIn("backshot1/keys", QTEXT)
+        self.assertIn("nobara-bootstrap.sh $SERIAL", QTEXT)
+        self.assertIn("BKO-NOBARA-INSTALL-OK", QTEXT)
+        self.assertTrue(TEXT.rstrip().endswith("echo BKO-NOBARA-INSTALL-OK"))
+        # The plan line the rehearsal reads.
+        self.assertIn('echo "plan: root=$ROOT_B home=$HOME_B reserve=$RESERVE_B swap=$SWAP_B (', TEXT)
+        self.assertIn("s/^plan: root=", QTEXT)
+
+    def test_port_is_its_own(self):
+        port = re.search(r"^PORT=\$\{4:-(\d+)\}$", QTEXT, re.M).group(1)
+        for other in (TESTVM / "realworld").glob("*-qemu.sh"):
+            if other != QEMU:
+                self.assertNotRegex(other.read_text(), rf"PORT=\$\{{\d:-{port}\}}", other.name)
+
+
+class RehearsalBs1(unittest.TestCase):
+    """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
+    scripts `backshot1 stage` puts on the drive, the four boots."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        stage = (BS1 / "backshot1").read_text()
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M)
+        self.assertTrue(ours)
+        self.assertEqual(ours.group(1).split(), m.group(1).split(","))
+        for x in ours.group(1).split():
+            self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+        self.assertTrue((TESTVM / "omarchy" / "type-luks-passphrase.py").is_file())
+
+    def test_the_drive_is_a_fake_mybig512(self):
+        self.assertIn("BIG=mybig512", QTEXT)
+        self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+
+    def test_four_boots(self):
+        for want in ("vm rescue rescue", "vm nobara drive", "vm nobara-drive drive", "vm nobara-nodrive\n",
+                     "adopt nobara\n", "bs1-verify --unlock", "UNLOCK=drive", "UNLOCK=attended",
+                     "no_leak /etc /root /var/log /boot", "EFI.fedora.shimx64.efi"):
+            self.assertIn(want, QTEXT)
+        drive = QTEXT[QTEXT.index("vm nobara-drive drive"):QTEXT.index("vm nobara-nodrive")]
+        self.assertNotIn("typer ", drive)
+        # The first boot's typing waits out GRUB's 5 s menu (and fbx64, which
+        # in this TPM-less guest starts the new entry without a reset);
+        # the nodrive boot's waits out keyfile-timeout's 30 s.
+        first = re.search(r"^    typer nobara ((?:\d+ ?)+)$", QTEXT, re.M)
+        nodrive = re.search(r"^    typer nobara-nodrive ((?:\d+ ?)+)$", QTEXT, re.M)
+        self.assertGreaterEqual(min(int(d) for d in first.group(1).split()), 45)
+        self.assertGreaterEqual(min(int(d) for d in nodrive.group(1).split()), 60)
+
+    def rehearsal(self, body):
+        r = subprocess.run([BASH, "-c", "BIG=mybig512\n" + function("want_record", QTEXT)
+                            + function("want_crypttab_re", QTEXT) + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_record_fields(self):
+        self.assertEqual(self.rehearsal(f"want_record {UUID}"),
+                         f"family=S generator=dracut volumes={MAP}:{UUID}:S label=mybig512 "
+                         "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
+
+    def test_crypttab_re(self):
+        rx = self.rehearsal(f"want_crypttab_re {UUID}")
+        line = f"{MAP}\tUUID={UUID}\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tluks,discard,x-initrd.attach,keyfile-timeout=30s"
+        self.assertRegex(line, rx)
+
+
+def modern_bash():
+    for b in ("bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"):
+        try:
+            out = subprocess.run([b, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if out.returncode == 0 and out.stdout.strip().isdigit() and int(out.stdout.strip()) >= 4:
+            return b
+    return None
+
+
+BASH4 = modern_bash()
+KEYSPEC = "/backshot1/keys/disk-passphrase:LABEL=mybig512"
+# The installed system's crypttab line (nobaralvm's rewrite) and /proc/cmdline
+# (grub2-mkconfig copies GRUB_CMDLINE_LINUX_DEFAULT into the BLS entries).
+NOBARA_TAB = f"{MAP} UUID={UUID} none luks,discard,x-initrd.attach\n"
+NOBARA_CMDLINE = (f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7.3.7-201.nobara.fc44.x86_64 root=/dev/mapper/{VG}-root ro "
+                  f"quiet rhgb rd.lvm.lv={VG}/root rd.lvm.lv={VG}/swap rd.luks.uuid={UUID} "
+                  f"rd.luks.options={UUID}=discard,x-initrd.attach splash resume=UUID=11111111-2222-3333-4444-555555555555")
+
+
+class FamilyS(unittest.TestCase):
+    """bs1-luks on what Nobara's installer writes."""
+
+    def test_command_line_overrides_crypttab(self):
+        """rd.luks.options=UUID=... on the command line replaces crypttab's
+        options for that volume (systemd-cryptsetup-generator), so bs1-luks
+        makes Nobara family A (attended), which `backshot1 cycle` refuses.
+        This test documents that until bs1-luks takes the option off a
+        GRUB/BLS command line (docs/design/nobara.md, "BackShot1"); then it
+        should be turned round."""
+        m = re.search(r"over='([^']*)'", (BS1 / "bs1-luks").read_text())
+        self.assertIsNotNone(m)
+        r = subprocess.run([BASH, "-c", f"over='{m.group(1)}'; [[ $1 =~ $over ]]", "x", NOBARA_CMDLINE])
+        self.assertEqual(r.returncode, 0, "Nobara's command line no longer trips bs1-luks's override test")
+
+    @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+    def test_tab_line_and_edit(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        tab = d / "crypttab"
+        tab.write_text(CRYPTTAB_HEADER + "\n" + NOBARA_TAB)
+        r = subprocess.run([BASH4, "-c", f'. "{BS1}/bs1-luks"; lk_tab_line "$1" {MAP} /dev/nvme0n1p3 {UUID}', "x", str(tab)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "none luks,discard,x-initrd.attach\n"), r.stderr)
+        script = f'. "{BS1}/bs1-luks"; LK_KEYSPEC={KEYSPEC}; lk_tab_edit "$1" "$2"'
+        r = subprocess.run([BASH4, "-c", script, "x", str(tab), f"{MAP}|S|{UUID}|1|0"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"{MAP}\tUUID={UUID}\t{KEYSPEC}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

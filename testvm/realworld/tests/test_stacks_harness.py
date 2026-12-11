@@ -250,5 +250,86 @@ class Q42ResultScreenTest(unittest.TestCase):
                                                 "enrolment came back with its kept header\n"))
 
 
+class BootAVarsTest(unittest.TestCase):
+    """HN3, Q2-F2 (2026-12-10): boot A ran void-zbm-enc on a fresh OVMF store, so the dump
+    held no ZFSBootMenu entries, load made none, and boot C ended in the UEFI Shell (the
+    guest has no EFI/BOOT fallback).  Boot A now starts from a copy of the guest's own
+    store (--guest-vars, Secure Boot off); boot B from a fresh one, a new machine's."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="sbq-vars-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.gdir = os.path.join(self.root, "void-zbm-enc")
+        self.work = os.path.join(self.root, "work")
+        os.makedirs(self.gdir)
+        os.makedirs(self.work)
+        self.devnull = open(os.devnull, "w")
+        self.addCleanup(self.devnull.close)
+        self._stdout, sys.stdout = sys.stdout, self.devnull
+        self.addCleanup(setattr, sys, "stdout", self._stdout)
+
+    def guest(self, opts, vars_data=b"GUEST-NVRAM"):
+        with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+            f.write(opts + "\n")
+        if vars_data is not None:
+            with open(os.path.join(self.gdir, "uefi-vars.fd"), "wb") as f:
+                f.write(vars_data)
+
+    def test_copy_of_the_guests_own(self):
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        tag = os.path.join(self.work, "q40-void-zbm-enc")
+        got = sbq.boot_a_vars(self.gdir, tag)
+        self.assertEqual(got, f"{tag}-vars.fd")
+        with open(got, "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+        # A copy: what boot A's firmware writes never reaches the guest's store.
+        with open(got, "wb") as f:
+            f.write(b"written by boot A")
+        with open(os.path.join(self.gdir, "uefi-vars.fd"), "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+
+    def test_none_without_own_store(self):
+        tag = os.path.join(self.work, "t")
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # no vm-run-options
+        self.guest("--uefi", None)
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # a fresh store's guest
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd", None)
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # named, not there
+        self.guest("--uefi --guest-vars uefi-vars.fd --guest-tpm aeon.tpm")
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # Secure Boot's store
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_stack_run_boots_on_it(self):
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        seen = {}
+
+        class VM:
+            def __init__(self, a, name, disks, **kw):
+                seen.update(kw, name=name)
+
+            def wait_ssh(self):
+                return False        # boot A stops here: nothing else runs
+
+            def stop(self):
+                pass
+        for name, fake in (("VM", VM), ("overlay", lambda path, backing, size=None: path),
+                           ("own_data", lambda p: 0),
+                           ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0"]))):
+            self.addCleanup(setattr, sbq, name, getattr(sbq, name))
+            setattr(sbq, name, fake)
+        a = argparse.Namespace(work=self.work, vms=self.root)
+        sbq.stack_run(a, sbq.Results(self.work), "Q40", "void-zbm-enc")
+        self.assertEqual(seen["vars_file"], os.path.join(self.work, "q40-void-zbm-enc-vars.fd"))
+        with open(seen["vars_file"], "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+
+    def test_restore_starts_fresh(self):
+        # Boot B is a new machine's: rt_restore copies OVMF's own store, never the guest's.
+        import inspect
+        src = inspect.getsource(sbq.rt_restore)
+        self.assertIn('shutil.copy(f"{OVMF}/{VARS}", vars_fd)', src)
+        self.assertNotIn("boot_a_vars", src)
+
+
 if __name__ == "__main__":
     unittest.main()

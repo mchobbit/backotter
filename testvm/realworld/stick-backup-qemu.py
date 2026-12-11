@@ -3017,6 +3017,33 @@ def stack_who(guest: str, drop: tuple[int, ...] = (), label: str | None = None) 
     return (label or guest) + (f"-drop{''.join(map(str, drop))}" if drop else "")
 
 
+def boot_a_vars(gdir: str, tag: str) -> str | None:
+    """Boot A's UEFI variable store for the guest in GDIR: a copy (TAG-vars.fd) of the
+    guest's own, the store its vm-run-options names with --guest-vars, when it boots on it
+    with Secure Boot off (--no-secure-boot: the plain OVMF code every VM here runs), as
+    BackShot1's source boots (bs1-qemu.py's own_nvram).  The stick then reads the
+    machine's own NVRAM, as on real hardware, so the dump records the guest's boot entries
+    (void-zbm-enc's ZFSBootMenu ones: it has no EFI/BOOT fallback, docs/design/
+    zfsbootmenu.md Decision 7) and load makes them on the restored disks (HN3, Q2-F2,
+    2026-12-10: on a fresh store there were none, and boot C ended in the UEFI Shell).
+    None for any other guest (VM's default, a.vars).  Boot B stays on a fresh store, a new
+    machine's (rt_restore), so the restored disks boot on the entries load made, never on
+    the source's (compare.py's rule)."""
+    path = os.path.join(gdir, "vm-run-options")
+    if not os.path.exists(path):
+        return None
+    opts = shlex.split(open(path).read())
+    if "--uefi" not in opts or "--no-secure-boot" not in opts or "--guest-vars" not in opts:
+        return None
+    i = opts.index("--guest-vars") + 1
+    own = os.path.join(gdir, opts[i]) if i < len(opts) else ""
+    if not os.path.isfile(own):
+        return None
+    dest = f"{tag}-vars.fd"
+    shutil.copy(own, dest)
+    return dest
+
+
 def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdir: str | None = None,
               drop: tuple[int, ...] = (), keys: str = "file", feed: str = "printf 'YES\\n'", expect: str = "PASS",
               refusal: str | None = None, prep=None, extra: list[list[str]] | None = None, label: str | None = None,
@@ -3045,7 +3072,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         return {}, ""
     run = {i: overlay(f"{tag}-d{i}-run.qcow2", p) for i, p in base.items()}
     stick = overlay(f"{tag}-stick.qcow2", stick_base or f"{w}/stick-base.qcow2")
-    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []))
+    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []),
+            vars_file=boot_a_vars(gdir, tag))
     facts, out = {}, ""
     try:
         if not res.check(case, vm.wait_ssh(), f"{who}: the stick boots and answers over SSH"):

@@ -12,9 +12,8 @@ system for BackShot1. bs1-adopt adds family S's unlock afterwards.
 unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_lubuntu_bootstrap.py`.
 
-**Status: neither the QEMU rehearsal nor a real run on the A100 has happened
-yet.** Only the unit tests, `bash -n` and a read-only reading of the ISO
-have been done. The first rehearsal is the next step.
+**Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below).
+No real run on the A100 has happened yet.**
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -194,7 +193,7 @@ bs1-luks detects family S, and it needs no change.
 `--luks-off` on the installer's exact crypttab in a fake root. It needs bash
 4 or later, so it is skipped on the Mac's bash 3.2. Run it on a Linux host.
 
-## Rehearsal (QEMU, on a KVM host): not run yet
+## Rehearsal (QEMU, on a KVM host): passed 2026-12-11
 
 ```
 testvm/realworld/lubuntu-bootstrap-qemu.sh TEST_IMG \
@@ -226,6 +225,33 @@ rehearsal, or run the rehearsal there. There are four boots:
    `UNLOCK=drive`.
 4. **lubuntu-nodrive.** The disk alone. The passphrase is typed after
    keyfile-timeout's 30 s, and `bs1-verify --unlock` must say it was typed.
+
+### Result, 2026-12-11: PASS
+
+The first run passed with no change to any script. It ran on Czerny under
+`cmp-run.sh --reserve 9 10`, with WORK_DIR in `/mnt/bko-ram` and
+`DISK_DIR` on `/bkoscratch`, from a copy of og1/20261208 at a92764c5. The
+rescue image was `backotter-live-linux-dev.20261209.f5c0310-amd64.img`
+(make-img.sh --test).
+
+- **rescue:** lubuntu-bootstrap.sh exited 0 after 298 s. All the teardown
+  checks passed.
+- **lubuntu:** the firmware booted Boot0002 (`\EFI\ubuntu\shimx64.efi`), the
+  passphrase was typed, and no unit failed. The layout, fstab, crypttab,
+  dracut, GRUB, ESP, package and user checks passed. The first bs1-adopt
+  wrote `family=S generator=dracut ... label=mybig512
+  path=/backshot1/keys/disk-passphrase fstype=xfs`. crypttab's one line got
+  the drive's key and `keyfile-timeout=30s`. The remade initrd has xfs and
+  the key spec. The second bs1-adopt changed nothing and remade nothing.
+- **lubuntu-drive:** nothing was typed. `UNLOCK=drive`.
+- **lubuntu-nodrive:** root's SSH answered 71 s after power-on, with the
+  passphrase typed. `UNLOCK=attended`. The passphrase is in no file of
+  /etc, /root, /var/log or /boot.
+
+The postinst open point: the install log shows a single `grub-install`
+(`Installing for x86_64-efi platform. Installation finished. No error
+reported.`), just after shim-signed's setup. The debconf answer
+`grub-efi/install_devices` names the NVMe ESP.
 
 ## Real run (the A100): not run yet
 

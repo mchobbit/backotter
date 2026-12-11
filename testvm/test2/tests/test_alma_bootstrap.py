@@ -60,8 +60,9 @@ def pinned(name, text=TEXT):
     return m.group(1)
 
 
-CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("TZONE", "LOCALE", "KEYMAP", "USERNAME", "ENVIRONMENT", "KS_FILE"))
-FUNCTIONS = ["die", "check_passphrase", "ssh_key", "plain_path", "installer_cmdline", "udev_rule", "kickstart_text",
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("TZONE", "LOCALE", "KEYMAP", "USERNAME", "ENVIRONMENT", "KS_FILE",
+                                                     "ISO_VERSION"))
+FUNCTIONS = ["die", "treeinfo", "check_treeinfo", "check_passphrase", "ssh_key", "plain_path", "installer_cmdline", "udev_rule", "kickstart_text",
              "initrd_append"]
 
 
@@ -146,6 +147,64 @@ class Pins(unittest.TestCase):
         self.assertIn("ctypes.c_long(320)", TEXT)
         self.assertIn("0x45584543", TEXT)
         self.assertIn('[[ $(uname -m) == x86_64 ]]', TEXT)
+
+
+# The real AlmaLinux-10.3-x86_64-dvd.iso's .treeinfo (its sha256 pinned),
+# abridged: AlmaLinux writes only the major version ([general] and [release]
+# version = 10); .discinfo and media.repo say 10.3.
+TREEINFO = """\
+[checksums]
+images/install.img = sha256:24e6e36fd21697dcc04f9a795c9fe3f616a6879c5f91001c273f2960a92d056a
+
+[general]
+; WARNING.0 = This section provides compatibility with pre-productmd treeinfos.
+arch = x86_64
+family = AlmaLinux
+name = AlmaLinux 10
+timestamp = 1794585424
+version = 10
+
+[header]
+type = productmd.treeinfo
+version = 1.2
+
+[release]
+name = AlmaLinux
+short = AlmaLinux
+version = 10
+
+[stage2]
+mainimage = images/install.img
+
+[tree]
+arch = x86_64
+"""
+
+
+class Treeinfo(Base):
+    def check(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            ti = Path(d) / ".treeinfo"
+            ti.write_text(text)
+            return self.sh(f"check_treeinfo {ti}; treeinfo {ti} release version; treeinfo {ti} general timestamp")
+
+    def test_the_real_dvd(self):
+        rc, out, err = self.check(TREEINFO)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "10\n1794585424\n")
+
+    def test_refusals(self):
+        for old, new, says in (("name = AlmaLinux\nshort", "name = Rocky\nshort", "Rocky 10 x86_64"),
+                               ("arch = x86_64\nfamily", "arch = aarch64\nfamily", "AlmaLinux 10 aarch64"),
+                               ("short = AlmaLinux\nversion = 10", "short = AlmaLinux\nversion = 9", "AlmaLinux 9 x86_64"),
+                               ("short = AlmaLinux\nversion = 10", "short = AlmaLinux\nversion = 10.3", "AlmaLinux 10.3 x86_64"),
+                               ("short = AlmaLinux\nversion = 10", "short = AlmaLinux\nversion = 100", "AlmaLinux 100 x86_64"),
+                               ("[release]\nname = AlmaLinux\nshort = AlmaLinux\nversion = 10\n", "", "? ? x86_64")):
+            text = TREEINFO.replace(old, new, 1)
+            self.assertNotEqual(text, TREEINFO, old)
+            rc, out, err = self.check(text)
+            self.assertEqual(rc, 1, (new, out))
+            self.assertIn(f"the ISO's .treeinfo says {says}, not AlmaLinux 10 x86_64", err)
 
 
 class Passphrase(Base):
@@ -445,7 +504,7 @@ class Rehearsal(unittest.TestCase):
         self.assertRegex(QTEXT, r"\nSIZE=80G +# the target disk\n")
 
     def test_boots_and_bs1(self):
-        order = [QTEXT.index(s) for s in ("vm rescue rescue", "ALMA_NO_EXEC=1 $RUN", "$SSHD_RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
+        order = [QTEXT.index(s) for s in ("vm rescue rescue", "'$DRY_RUN $SERIAL $ARGS'", "$SSHD_RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
                                           "vm alma drive", 'python3 "$HERE/backshot1/bs1-qemu.py"')]
         self.assertEqual(order, sorted(order))
         self.assertIn('--port $((PORT + 1)) --luks-typed --luks-monitor', QTEXT)
@@ -485,6 +544,45 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual("excused" in want, "(mcelog.service excused: the CPU is AuthenticAMD" in got, got)
             self.assertEqual("foo.service" in failed, "foo.service" in got, got)
             self.assertEqual(want == "FAIL" and "mcelog" in failed, "mcelog.service loaded" in got, got)
+
+    def test_env_assignments_reach_the_bootstrap(self):
+        # The rehearsal's own ssh commands, run here with a stub sudo and a
+        # stub alma-bootstrap.sh that prints what it got: the dry run must
+        # see ALMA_NO_EXEC=1 (`ALMA_NO_EXEC=1 $RUN` with RUN="cd / && bash
+        # ..." bound it to the cd alone, and the dry run kexec'd Anaconda).
+        code = [ln for ln in QTEXT.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertEqual([ln for ln in code if re.search(r"[A-Z_]+=\S* \$\{?[A-Z_]*RUN\b", ln)], [])
+        defs = re.findall(r"^((?:[A-Z_]*RUN|ARGS)=.*)$", QTEXT, re.M)
+        self.assertEqual(len(defs), 4, defs)
+        calls = {}
+        for line in QTEXT.splitlines():
+            m = re.search(r"""\bon backotter ("sudo -n bash -c '[^'"]*\$[A-Z_]*RUN [^"]*'")""", line)
+            if m:
+                log = re.search(r'"\$W/(bootstrap[-a-z]*\.log)"', line)
+                calls[log.group(1) if log else m.group(1)] = m.group(1)
+        self.assertIn("bootstrap-dry.log", calls)
+        self.assertIn("bootstrap.log", calls)
+        with tempfile.TemporaryDirectory() as d:
+            p, bin_ = Path(d) / "p", Path(d) / "bin"
+            p.mkdir()
+            bin_.mkdir()
+            exe(bin_ / "sudo", '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
+            exe(p / "alma-bootstrap.sh", '#!/bin/sh\necho "cwd=$(pwd) no_exec=${ALMA_NO_EXEC-unset}'
+                                         ' sshd=${ALMA_INSTALLER_SSHD-unset} args=$*"\n')
+            env = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": d}
+            seen = {}
+            for name, cmd in calls.items():
+                body = (f"P={shlex.quote(str(p))} KD=/k HOST=h ISO=/i/x.iso SERIAL=S1 BIG_SERIAL=B1\n"
+                        + "\n".join(defs) + f"\nbash -c {cmd}\n")
+                r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=30, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                seen[name] = r.stdout.strip()
+        args = f"S1 {p}/x.iso /k h"
+        self.assertEqual(seen["bootstrap-dry.log"], f"cwd=/ no_exec=1 sshd=unset args={args}")
+        self.assertEqual(seen["bootstrap.log"], f"cwd=/ no_exec=unset sshd=1 args={args}")
+        for name, out in seen.items():
+            if not name.endswith(".log"):
+                self.assertRegex(out, r"^cwd=/ no_exec=unset sshd=unset args=(NOSUCHSERIAL|B1) ")
 
 
 def modern_bash():

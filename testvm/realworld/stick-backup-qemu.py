@@ -151,9 +151,10 @@ stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own f
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
 first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
 --dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
-variable store), the passphrase typed on the serial console by testvm/console-boot.py (a
-luks-keyfile guest's initramfs unlocks by itself: nothing typed), root over SSH with the
-guest's id_ed25519; boot D opens them read-only on the stick again:
+variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't), the passphrase
+typed on the serial console by testvm/console-boot.py (a luks-keyfile guest's initramfs
+unlocks by itself: nothing typed), root over SSH with the guest's id_ed25519; boot D
+opens them read-only on the stick again:
   Q40 each ROUNDTRIP guest (or --roundtrip-guests): bs1-manifest of the source (boot A,
       bko-holt source open) and of the restored system after its first boot (boot D),
       --compare finds nothing unexpected; the restore PASSes with D8's compare 0
@@ -465,11 +466,12 @@ class VM:
 
     def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
                  vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None,
-                 serial: bool = False, wrap: list[str] | None = None):
+                 serial: bool = False, wrap: list[str] | None = None, memory: int = 6144):
         """SERIAL: the serial console takes input (type) and is watched (expect).  A BIOS
         boot (not UEFI) runs with graphics=off, so that SeaBIOS copies the screen (GRUB's
         menu) to the serial console, as OVMF does.  WRAP: a command QEMU's runs under
         (testvm/console-boot.py LOG KEY --, which owns the serial console then: not SERIAL).
+        MEMORY: the VM's RAM in MiB (restored_memory: a SeaBIOS boot from NVMe needs less).
         Raises WorkFull once WORK_DIR is over its bound (Janitor.over)."""
         if JANITOR is not None and JANITOR.over:
             raise WorkFull(JANITOR.over)
@@ -477,7 +479,7 @@ class VM:
         # The serial console's output (all of it), and how far expect has read.
         self.out, self.seen, self.eof = b"", 0, False
         self.cond = threading.Condition()
-        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", str(memory),
                "-display", "none", "-serial", "stdio", "-monitor", "none",
                "-machine", "q35" if uefi else "q35,graphics=off"]
         if uefi:
@@ -3535,6 +3537,14 @@ def guest_uefi(gdir: str) -> bool:
     return os.path.exists(opts) and "--uefi" in shlex.split(open(opts).read())
 
 
+def restored_memory(uefi: bool) -> int:
+    """The RAM (MiB) of boot C, the restored disks booted from NVMe: SeaBIOS 1.17 can't read
+    an NVMe boot disk in a 6 GiB q35 VM ("Boot failed: could not read the boot disk"; HN1,
+    2026-12-10), at 2 or 3 GiB it can.  A non-UEFI guest gets vm-run's 2048, what the guests
+    run with anyway; OVMF keeps 6144."""
+    return 6144 if uefi else 2048
+
+
 def bkos_boot(i: int, path: str) -> list[str]:
     """bkos(I, PATH), booted from in index order (SeaBIOS takes the first; OVMF its entries)."""
     d = bkos(i, path)
@@ -3645,7 +3655,8 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     key = os.path.join(gdir, "id_ed25519")
     wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted-typed.log", os.path.join(gdir, typed[0]), "--"]
             if typed else None)
-    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap)
+    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
+            memory=restored_memory(uefi))
     try:
         up = vm.wait_ssh(900, "root", key)
         r = vm.ssh(BOOTED, 120, "root", key)

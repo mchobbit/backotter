@@ -330,6 +330,52 @@ class BootAVarsTest(unittest.TestCase):
         self.assertIn('shutil.copy(f"{OVMF}/{VARS}", vars_fd)', src)
         self.assertNotIn("boot_a_vars", src)
 
+class BiosBootMemoryTest(unittest.TestCase):
+    """HN1/Q2-H1 (2026-12-10): boot C of every SeaBIOS guest (rocky10-raid5, rocky10-lvm,
+    fedora44, ubuntu26-zfsmirror) printed "could not read the boot disk": SeaBIOS 1.17
+    can't read an NVMe disk in a 6 GiB q35 VM.  The same restored disks boot to "login:"
+    at 2 GiB (or 3 GiB) on NVMe.  Boot C of a non-UEFI guest runs at vm-run's 2 GiB, on
+    NVMe as before; OVMF keeps 6 GiB."""
+
+    def cmd(self, **kw):
+        a = argparse.Namespace(port=2222, vars="/nonexistent-vars", work=tempfile.mkdtemp(prefix="sbq-mem-"))
+        self.addCleanup(shutil.rmtree, a.work, True)
+        seen = {}
+
+        class Proc:
+            stdout = None
+
+        def popen(cmd, **_):
+            seen["cmd"] = cmd
+            return Proc()
+
+        orig_popen, orig_thread = sbq.subprocess.Popen, sbq.threading.Thread
+        sbq.subprocess.Popen = popen
+        sbq.threading.Thread = lambda **_: types.SimpleNamespace(start=lambda: None)
+        devnull = open(os.devnull, "w")
+        out, sys.stdout = sys.stdout, devnull
+        try:
+            vm = sbq.VM(a, "x", [sbq.bkos_boot(0, "/nonexistent.qcow2")], **kw)
+        finally:
+            sys.stdout = out
+            devnull.close()
+            sbq.subprocess.Popen, sbq.threading.Thread = orig_popen, orig_thread
+        sbq.VM.running.remove(vm)
+        vm.console.close()
+        c = seen["cmd"]
+        return int(c[c.index("-m") + 1]), c
+
+    def test_bios_restored_boot_fits_seabios(self):
+        mib, c = self.cmd(uefi=False, memory=sbq.restored_memory(False))
+        self.assertLessEqual(mib, 3072)
+        self.assertTrue(any(x.startswith("nvme,drive=d0,serial=BKOS1D0") for x in c))
+
+    def test_uefi_keeps_6g(self):
+        self.assertEqual(self.cmd(uefi=True, memory=sbq.restored_memory(True))[0], 6144)
+
+    def test_default_6g(self):
+        self.assertEqual(self.cmd(uefi=False)[0], 6144)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -366,7 +366,11 @@ if [[ $arch == arm64 ]]; then
 else
     stock_firmware=$(sed -n '/^grub_platform/,$p' "$work/grub.cfg.stock")
 fi
+# Its bare "grub_platform" line goes too: no command of that name is in Ubuntu's
+# GRUB, so it only printed "can't find command" (inside "Something else..." now,
+# on the serial line as well) before the $grub_platform test that follows it.
 stock_firmware=$(awk '
+    /^[[:space:]]*grub_platform[[:space:]]*$/ { next }
     /^[[:space:]]*menuentry[[:space:]]/ && /UEFI Firmware Settings/ { skip = 1 }
     !skip { print }
     skip && /^[[:space:]]*}[[:space:]]*$/ { skip = 0 }

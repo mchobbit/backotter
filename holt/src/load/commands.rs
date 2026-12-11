@@ -1167,6 +1167,29 @@ if lsinitrd \"$i\" 2>/dev/null | sed -n '/^dracut modules:$/,/^=/p' | grep -qx r
 if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
 [ -z \"$w\" ] || { rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
+/// KaOS (docs/design/kaos.md): the images Limine's two entries boot,
+/// `/boot/initramfs-linux.img` and `/boot/initramfs-linux-fallback.img`,
+/// remade as on the source, by linux's pacman hook (99-linux.hook's
+/// `/usr/share/libalpm/scripts/dracut-install`, which builds both for the
+/// kernel its package was built with: `dracut -f --no-hostonly-cmdline` for
+/// the first, with `--no-hostonly` for the fallback; mkinitcpio -p linux
+/// where /usr/bin/dracut is missing).  dracut's own choice of path
+/// (`DRACUT_EACH_KERNEL`'s --kver) would write an image nothing boots.
+/// Without the hook script: the same two dracut commands, for the one
+/// kernel with modules in /lib/modules (KaOS isn't usr-merged); more than
+/// one, and which goes with vmlinuz-linux can't be told.  The hook's script
+/// returns only its last command's status, so either way both images must
+/// be newer than a mark made before (dated 2 s back, past the coarse clock
+/// that stamps files), or the step fails.
+pub(crate) const KAOS_DRACUT: &str = "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; f=/boot/initramfs-linux-fallback.img; \
+w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; \
+if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; \
+else n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; n=$((n + 1)); v=${k##*/}; done; \
+if [ \"$n\" -ne 1 ]; then echo \"KaOS: no $h, and $n kernels with modules in /lib/modules, where $i is one kernel's\" >&2; s=1; \
+else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$f\" --kver \"$v\"; s=$?; fi; fi; \
+if [ \"$s\" -eq 0 ]; then for x in \"$i\" \"$f\"; do [ -s \"$x\" ] && [ \"$x\" -nt \"$w\" ] || { echo \"KaOS: $x wasn't remade\" >&2; s=1; }; done; fi; \
+rm -f \"$w\"; exit \"$s\"";
+
 /// initramfs-tools' update-initramfs, with the resume device kept.  With
 /// RESUME unset (or auto), its resume hook picks the largest swap in
 /// /proc/swaps, and writes it into the image (conf/conf.d/zz-resume-auto),
@@ -8629,6 +8652,14 @@ impl Builder<'_> {
         Some(
             match self.layout.str_at(&["boot", "initramfs", "generator"]) {
                 Some("prebuilt") => return None,
+                // KaOS: linux's pacman hook remakes both images Limine boots
+                // (KAOS_DRACUT); it picks dracut or mkinitcpio itself, as on
+                // the source.
+                Some("dracut" | "mkinitcpio")
+                    if self.layout.str_at(&["os", "id"]) == Some("kaos") =>
+                {
+                    Cmd::new(&["chroot", t, "sh", "-c", KAOS_DRACUT])
+                }
                 Some("mkinitcpio") => Cmd::new(&["chroot", t, "mkinitcpio", "-P"]),
                 // EndeavourOS with GRUB (eos-dracut) and Garuda
                 // (garuda-dracut-support) both name each initramfs after its

@@ -205,35 +205,64 @@ bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
 `BKO-KAOS-INSTALL-OK`. Every boot is attended (below), so this run goes first
 in a series of restore tests.
 
-## What BackShot1 and bko-holt still need (not changed here)
+## BackShot1 and bko-holt on KaOS
 
-- **bs1-luks: family A today.**
-  - `lk_generator` answers dracut, but init is dinit, so
-    `lk_dracut_systemd` fails and the result is family A, reason "dracut
-    without its systemd module".
-  - `lk_current_image` also looks for `/boot/initramfs-$(uname -r).img`,
-    while KaOS boots `/boot/initramfs-linux.img`.
-  - Unattended unlock needs a new family for non-systemd dracut. Its crypt
-    module reads `rd.luks.key=` from the kernel command line, which is in
+Done 2026-12-11 (og1/20261208; unit-tested only, not yet run on a KaOS
+system):
+
+- **bko-holt `osrel.rs`** has `("kaos", "*", "KaOS")`, so `dump` accepts
+  KaOS; `"*"` also takes the missing `VERSION_ID`.
+- **bko-holt load's initramfs remake** (`KAOS_DRACUT` in
+  `holt/src/load/commands.rs`): on `os.id == kaos`, with the dump's
+  generator dracut (or mkinitcpio), the boot stage runs linux's hook script
+  `/usr/share/libalpm/scripts/dracut-install` in the chroot. KaOS/core's
+  script builds `/boot/initramfs-linux.img` with `dracut -f
+  --no-hostonly-cmdline ... --kver K`, then the fallback with
+  `--no-hostonly` added, for the `KERNEL_VERSION` its PKGBUILD writes in;
+  it runs `mkinitcpio -p linux` when `/usr/bin/dracut` is missing, reads no
+  stdin and takes no arguments. Without the script, the stage runs the same
+  two dracut commands for the one kernel in `/lib/modules`, and fails if
+  there are several. The script returns only its last command's status, so
+  both images must come out newer than a mark made before the run, or the
+  step fails. No other system's remake changed.
+- **Limine and the NVRAM entry.** The dump finds Limine by the NVRAM
+  entry's `\limine\BOOTX64.EFI` (any `LIMINE` in the loader path; unit
+  test in `boot.rs`'s `loader_other_cases`), online or, from the stick, by
+  the first `BootOrder` entry on the system's ESP. Its
+  ESP inventory walks only `EFI/` and `loader/`, so
+  `ESP:/limine/limine.conf` is not in it, and the ESP-file fallback never
+  sees it. That fallback matters only when no entry names Limine. Load
+  installs nothing for Limine on UEFI: the binary and `limine.conf` come
+  back with the ESP. It recreates the source's entries as they were, so the
+  label "KaOS with Limine Bootloader" and the loader
+  `\limine\BOOTX64.EFI` come back (unit test `kaos_dracut_and_limine`).
+- **bs1-luks.**
+  - `lk_kaos` checks os-release `ID=kaos`.
+  - `lk_current_image` also returns `/boot/initramfs-linux.img`, on KaOS
+    only.
+  - `lk_remake`, for dracut or mkinitcpio on KaOS, runs `lk_kaos_remake`:
+    the hook script, or the two dracut commands, with the same check that
+    both images were remade. It never runs dracut's `--kver` loop.
+  - The family stays A: dracut without its systemd module, the passphrase
+    typed at every boot. That is accepted for now. Unattended unlock would
+    need a new family for non-systemd dracut, which is not built. Its crypt
+    module reads `rd.luks.key=` from the kernel command line in
     `/boot/limine/limine.conf`, and bs1-adopt edits no limine.conf. An
     alternative is a crypttab key field that names the drive, if dracut's
     `cryptroot-ask` honours it.
-- **bs1-luks lk_remake.** Its dracut branch runs `dracut --force --kver K`,
-  which writes an image nothing boots. KaOS needs
-  `/usr/share/libalpm/scripts/dracut-install` (both images), or
-  `-f /boot/initramfs-linux.img` plus the fallback.
+- **bs1-manifest.** On a KaOS baseline (linux's `99-linux.hook` and
+  `dracut-install` in it), `boot/limine/limine.conf` and
+  `boot/limine/BOOTX64.EFI` are held to the baseline's bytes
+  (`KAOS_KEPT`). The cycle thus compares the kernel command line, and vfat
+  can move their mtimes freely. `boot/initramfs-*` was already EXPECTED.
 - **bs1-adopt** already handles dinit (`dinitctl enable`), elogind sleep and
   XFS on the drive. No change is needed there for an attended run.
-- **bs1-manifest** lists `boot/limine.conf` but not
-  `boot/limine/limine.conf`. Add the latter, so the cycle compares the
-  command line.
-- **bko-holt.**
-  - `holt/src/osrel.rs` has no `("kaos", "*", "KaOS")` row, so `dump`
-    refuses KaOS. A `"*"` row also covers the missing `VERSION_ID`.
-  - Its initramfs remake has no KaOS path. It should run `dracut-install`,
-    or dracut into `initramfs-linux.img` and its fallback.
-  - `boot.rs` finds Limine by an ESP `limine.conf`. KaOS's is at
-    `ESP:/limine/limine.conf`, which `ends_with("/limine.conf")` matches. The
-    restore's NVRAM entry must name `\limine\BOOTX64.EFI`, which still needs
-    checking.
+
+Still open:
+
+- The guest's own os-release (the unit test's copy is the filesystem
+  package's, not read from an installed system) and the installed hook
+  script's text. Both are checked when the rehearsal first runs.
+- Whether the dump names dracut or mkinitcpio as the generator. Both lead
+  to the same remake.
 - **docs/design/bs1-all.md:** KaOS would be a new row after 40 (EasyOS).

@@ -150,6 +150,10 @@ LK_BOOSTER_KEY=/backshot1-key
 LK_BUSYBOX=/usr/bin/busybox
 LK_MODULES_DIR=/lib/modules
 LK_BOOT=/boot
+# KaOS (docs/design/kaos.md): os-release, and linux's pacman hook script
+# (99-linux.hook's), which makes the two images Limine's entries boot.
+LK_OS_RELEASE=/etc/os-release
+LK_KAOS_HOOK=/usr/share/libalpm/scripts/dracut-install
 # What bs1-unlock-key runs in booster's image, as busybox applets (the
 # preinit links them under /backshot1-bin), and those adopt requires of
 # LK_BUSYBOX's --list: these, but modprobe and blkid (fetch can do without
@@ -240,10 +244,62 @@ lk_generator() {
     fi
 }
 
+# lk_kaos: KaOS, by os-release's ID.
+lk_kaos() {
+    local id
+    # shellcheck disable=SC1090
+    id=$(. "$LK_OS_RELEASE" 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == kaos ]]
+}
+
+# KaOS's initramfs, as bko-holt load's KAOS_DRACUT remakes it: Limine's two
+# entries boot $LK_BOOT/initramfs-linux.img and initramfs-linux-fallback.img,
+# which linux's pacman hook script makes for the kernel its package was
+# built with (dracut -f --no-hostonly-cmdline, and --no-hostonly for the
+# fallback; mkinitcpio -p linux without dracut).  Without the script, the
+# same two dracut commands for the one kernel in LK_MODULES_DIR.  The
+# script returns only its last command's status, so both images must come
+# out newer than a mark made before.
+lk_kaos_remake() {
+    local stamp k v n=0 f rc=0
+    local i=$LK_BOOT/initramfs-linux.img fb=$LK_BOOT/initramfs-linux-fallback.img
+    # Dated 2 s back, past the coarse clock that stamps files.
+    stamp=$(mktemp) && touch -d "@$(($(date +%s) - 2))" "$stamp" || return 1
+    if [[ -x $LK_KAOS_HOOK ]]; then
+        "$LK_KAOS_HOOK" </dev/null || rc=1
+    else
+        for k in "$LK_MODULES_DIR"/*; do
+            [[ -d $k/kernel ]] || continue
+            n=$((n + 1)) v=${k##*/}
+        done
+        if [[ $n -ne 1 ]]; then
+            lk_err "KaOS: no $LK_KAOS_HOOK, and $n kernels with modules in $LK_MODULES_DIR, where $i is one kernel's"
+            rc=1
+        elif ! dracut -f --no-hostonly-cmdline "$i" --kver "$v" ||
+            ! dracut -f --no-hostonly --no-hostonly-cmdline "$fb" --kver "$v"; then
+            rc=1
+        fi
+    fi
+    if [[ $rc -eq 0 ]]; then
+        for f in "$i" "$fb"; do
+            [[ -s $f && $f -nt $stamp ]] || { lk_err "KaOS: $f wasn't remade"; rc=1; }
+        done
+    fi
+    rm -f "$stamp"
+    return $rc
+}
+
 # The initramfs remade as bko-holt load's boot stage does (initramfs() and
 # gentoo_initramfs() in holt/src/load/commands.rs).
 lk_remake() {
     local k n=0
+    # KaOS: both images Limine boots, by linux's hook, whichever generator
+    # lk_generator named (the hook picks, as load's KAOS_DRACUT lets it);
+    # dracut's --kver loop below would write an image nothing boots.
+    if [[ $1 == dracut || $1 == mkinitcpio ]] && lk_kaos; then
+        lk_kaos_remake
+        return
+    fi
     case $1 in
     mkinitcpio) mkinitcpio -P ;;
     dracut)
@@ -434,6 +490,10 @@ lk_current_image() {
              "/efi/$mid/$k/initrd" "/boot/efi/$mid/$k/initrd" "/boot/$mid/$k/initrd"; do
         [[ -f $f ]] && { echo "$f"; return 0; }
     done
+    # KaOS names its image after the kernel's package (one kernel, linux):
+    # what Limine's first entry boots.
+    f=$LK_BOOT/initramfs-linux.img
+    if lk_kaos && [[ -f $f ]]; then echo "$f"; return 0; fi
     return 1
 }
 

@@ -2251,6 +2251,15 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             detect_loader(&e).get("name").and_then(Value::as_str),
             Some("limine")
         );
+        // KaOS's entry ("KaOS with Limine Bootloader") names
+        // \limine\BOOTX64.EFI, at the ESP's top, not under EFI/
+        // (docs/design/kaos.md).
+        let mut e = base(true);
+        e.current_file = Some("\\limine\\BOOTX64.EFI".into());
+        assert_eq!(
+            detect_loader(&e).get("name").and_then(Value::as_str),
+            Some("limine")
+        );
         let mut e = base(true);
         e.current_file = Some("\\EFI\\refind\\refind_x64.efi".into());
         assert_eq!(

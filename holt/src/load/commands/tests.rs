@@ -1781,6 +1781,124 @@ fn fat_time_options() {
     );
 }
 
+/// `KAOS_DRACUT` run by sh over a fake tree ($R for the chroot's /): linux's
+/// pacman hook when the tree has it, else dracut into both named images for
+/// the one kernel; either way both images must come out newer.
+#[test]
+fn kaos_dracut_remakes_both_images() {
+    let t = crate::testutil::TempDir::new("kaos-dracut");
+    let r = t.path().join("root");
+    let k = "6.18.9-1";
+    let (img, fb) = (r.join("boot/initramfs-linux.img"), r.join("boot/initramfs-linux-fallback.img"));
+    let script = KAOS_DRACUT
+        .replace("/usr/share/", "$R/usr/share/")
+        .replace("/boot/", "$R/boot/")
+        .replace("/lib/modules", "$R/lib/modules");
+    let tmp = t.path().join("tmp");
+    let old = |p: &std::path::Path| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "old").unwrap();
+        age(p);
+    };
+    // dracut: its arguments printed, the image (the first non-option
+    // argument) written.
+    let dracut = "echo \"dracut $*\"; for a; do case $a in -*) ;; *) echo new > \"$a\"; exit 0 ;; esac; done\n".to_string();
+    let bin = fakes(t.path(), &[("dracut", dracut)]);
+    // No hook script, one kernel (and an extramodules dir without kernel/).
+    old(&img);
+    old(&fb);
+    touch(&r, &[format!("lib/modules/{k}/kernel/fs/xfs/xfs.ko.zst"), "lib/modules/extramodules-6.18/x.ko".into()]);
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!(
+            "dracut -f --no-hostonly-cmdline {i} --kver {k}\ndracut -f --no-hostonly --no-hostonly-cmdline {f} --kver {k}\n",
+            i = img.display(),
+            f = fb.display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&fb).unwrap(), "new\n");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    // Two kernels and no hook: which one vmlinuz-linux is can't be told.
+    old(&img);
+    old(&fb);
+    touch(&r, &["lib/modules/6.17.1-1/kernel/x.ko".into()]);
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("2 kernels with modules"));
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "old");
+    // The hook script, as linux's package installs it: run, and nothing else.
+    let hook = r.join("usr/share/libalpm/scripts/dracut-install");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let set_hook = |body: &str| {
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let st = std::process::Command::new("chmod").args(["755"]).arg(&hook).status().unwrap();
+        assert!(st.success());
+    };
+    set_hook(&format!("echo hook; echo new > {i}; echo new > {f}", i = img.display(), f = fb.display()));
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n");
+    // Its first dracut failed, its last didn't (the script's status is the
+    // last command's): the old image is caught.
+    old(&img);
+    old(&fb);
+    set_hook(&format!("false; echo new > {f}", f = fb.display()));
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("initramfs-linux.img wasn't remade"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // The hook's own failure is the step's.
+    set_hook("exit 5");
+    assert_eq!(run_script(&script, &bin, &r, &tmp, None).status.code(), Some(5));
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// KaOS (docs/design/kaos.md): the initramfs remade by `KAOS_DRACUT`
+/// (dracut or mkinitcpio, as the dump found it), not dracut's per-kernel
+/// --kver loop; Limine kept as restored, and its NVRAM entry made again with
+/// the source's label and `\limine\BOOTX64.EFI`.
+#[test]
+fn kaos_dracut_and_limine() {
+    let plan = |generator: &str| {
+        let j = sample::bios_mbr()
+            .replace(r#""id": "debian", "version_id": "13""#, r#""id": "kaos""#)
+            .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
+            .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "limine", "firmware": "uefi", "via_shim": false, "package": "limine"}"#)
+            .replace(
+                r#""efi": null,"#,
+                &format!(
+                    r#""efi": {{"boot_current": "0003", "boot_order": ["0003"], "entries": [{{"number": "0003", "description": "KaOS with Limine Bootloader", "file": "\\limine\\BOOTX64.EFI", "partition": {{"device": "vda1"}}}}]}},
+                           "esps": [{{"device": "vda1", "mounted_at": "/boot/efi", "contents": {{"files": [{{"path": "limine/BOOTX64.EFI"}}, {{"path": "limine/limine.conf"}}]}}}}],
+                           "initramfs": {{"generator": "{generator}"}}, "packages": {{"dracut": "110-1", "limine": "10.6.3-1"}},"#
+                ),
+            );
+        let b = built_from(&j, &[]);
+        (text(b.stage(Stage::Boot)), b.notes.join("\n"), b.problems.clone())
+    };
+    for generator in ["dracut", "mkinitcpio"] {
+        let (t, n, p) = plan(generator);
+        assert!(p.is_empty(), "{generator}: {p:?}");
+        assert!(
+            t.contains(&format!("chroot /mnt/bko-target sh -c {}\n", shell_quote(KAOS_DRACUT))),
+            "{generator}: {t}"
+        );
+        assert!(
+            !t.contains(&shell_quote(DRACUT_EACH_KERNEL))
+                && !t.contains("mkinitcpio -P")
+                && !t.contains("--regenerate-all")
+                && !t.contains("grub"),
+            "{generator}: {t}"
+        );
+        assert!(t.contains("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label 'KaOS with Limine Bootloader' --loader '\\limine\\BOOTX64.EFI'\n"), "{t}");
+        assert!(n.contains("Limine: its EFI binary and limine.conf came back with the ESP; nothing to install"), "{n}");
+    }
+}
+
 /// `PikaOS` (docs/design/pikaos.md): booster's image remade for each
 /// kernel; rEFInd kept as restored, with only its boot entry made, and
 /// `refind_linux.conf`'s UUIDs checked against the layout.

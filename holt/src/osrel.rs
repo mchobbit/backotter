@@ -260,6 +260,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("qubes", "4", "Qubes OS 4.3"),
     // Arch-based, rolling.
     ("omarchy", "*", "Omarchy"),
+    // KaOS (its own repositories, not Arch's; dinit, dracut without its
+    // systemd module, Limine on the ESP at /boot): rolling, and its
+    // os-release has no VERSION_ID, so "*" (docs/design/kaos.md).  Its
+    // initramfs is remade as linux's pacman hook makes it (load's
+    // KAOS_DRACUT).
+    ("kaos", "*", "KaOS"),
     // Arch-based, rolling; none has a VERSION_ID.  EndeavourOS boots by
     // systemd-boot with dracut, Manjaro by GRUB with mkinitcpio.  BigLinux
     // is Manjaro underneath (biglinux-name rewrites its os-release): GRUB,
@@ -555,7 +561,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -656,6 +662,24 @@ pub(crate) mod tests {
         assert!(
             check_supported(Some(&parse("ID=\"chimera-ish\"\nID_LIKE=\"chimera\"\n"))).is_err()
         );
+    }
+
+    /// KaOS 2026.11's os-release as its filesystem package writes it: no
+    /// `VERSION_ID`, no `ID_LIKE` (docs/design/kaos.md; the installed
+    /// system's own copy not read yet).
+    const KAOS: &str = "NAME=\"KaOS\"\nPRETTY_NAME=\"KaOS\"\nID=kaos\nBUILD_ID=rolling\nANSI_COLOR=\"1;34\"\nHOME_URL=\"https://kaosx.us/\"\nLOGO=kaos\n";
+
+    #[test]
+    fn kaos() {
+        let o = parse(KAOS);
+        assert_eq!(o.get("ID"), Some("kaos"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("kaos", ""));
+        assert!(supported("kaos", "2026.11"));
+        assert!(supported_names().contains("Omarchy, KaOS, EndeavourOS"));
+        // Not by its likeness.
+        assert!(check_supported(Some(&parse("ID=kaos-ish\nID_LIKE=kaos\n"))).is_err());
     }
 
     /// The gentoo guest's /etc/os-release (baselayout 2.18), the same as the

@@ -1018,5 +1018,76 @@ class FirstBoot(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
 
+
+class KaosLimine(unittest.TestCase):
+    """KaOS (docs/design/kaos.md): its ESP is /boot, and the restore
+    installs no Limine, so boot/limine/limine.conf (the kernel command line)
+    and Limine's binary are held to the baseline's bytes, whatever vfat does
+    to their mtimes; the initramfs images may be remade.  Only on a KaOS
+    baseline (linux's 99-linux.hook and its dracut-install)."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for rel in M.KAOS_SOURCE:
+            put(self.root, rel, f"{rel}\n")
+        put(self.root, "boot/limine/limine.conf", "    cmdline: quiet root=/dev/mapper/luks-U rw\n")
+        put(self.root, "boot/limine/BOOTX64.EFI", "MZ limine\n")
+        put(self.root, "boot/initramfs-linux.img", "old\n")
+        put(self.root, "boot/initramfs-linux-fallback.img", "old\n")
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content):
+        p = self.root / rel
+        p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def remade(self):
+        self.rewrite("boot/initramfs-linux.img", "new\n")
+        self.rewrite("boot/initramfs-linux-fallback.img", "new\n")
+
+    def test_restore_remakes_only_the_images(self):
+        def change():
+            self.remade()
+            # vfat's 2 s mtimes: the same bytes with another mtime are kept.
+            self.rewrite("boot/limine/limine.conf", "    cmdline: quiet root=/dev/mapper/luks-U rw\n")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("KaOS: Limine's binary and limine.conf on the ESP at /boot held to the baseline's bytes: "
+                      "boot/limine/BOOTX64.EFI boot/limine/limine.conf", out)
+
+    def test_command_line_is_compared(self):
+        def change():
+            self.remade()
+            self.rewrite("boot/limine/limine.conf", "    cmdline: quiet rw\n")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: boot/limine/limine.conf", out)
+
+    def test_limine_gone_is_unexpected(self):
+        rc, out = self.compare(lambda: (self.root / "boot/limine/BOOTX64.EFI").unlink())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("boot/limine/BOOTX64.EFI", out)
+
+    def test_not_kaos(self):
+        (self.root / M.KAOS_SOURCE[1]).unlink()
+        rc, out = self.compare(self.remade)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("KaOS", out)
+
+
 if __name__ == "__main__":
     unittest.main()

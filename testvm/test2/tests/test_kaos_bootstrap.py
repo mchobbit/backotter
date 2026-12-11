@@ -79,7 +79,7 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("ESP_START_MIB", "ESP_MIB", "
 FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "mount_options", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "dracutlukscfg_text", "limine_cmdline", "limine_disk_part",
              "limine_conf_text", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
-             "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
+             "yaml_mentions", "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
              "builtin_module", "dinit_service", "inside", "stale_entries"]
 
@@ -395,6 +395,140 @@ class Readers(Base):
         self.assertEqual(self.out(f"mount_conf_options {f}").splitlines(),
                          ["default defaults", "efi defaults,umask=0077", "btrfs defaults,compress=zstd:1"])
 
+    def test_mount_conf_trailing_comment(self):
+        f = self.file(textwrap.dedent("""\
+            mountOptions:
+                - filesystem: default   # everything else
+                  options: [ defaults ]   # as the stock file
+            """))
+        self.assertEqual(self.out(f"mount_conf_options {f}").splitlines(), ["default defaults"])
+
+
+def script_between(start, end):
+    """The text of kaos-bootstrap.sh between START and the next END."""
+    i = TEXT.index(start) + len(start)
+    return TEXT[i:TEXT.index(end, i)]
+
+
+# KaOS 2026.11's mount.conf (root-image.sqfs, /usr/share/calamares/modules),
+# trimmed: ssdOptions and hddOptions only in its comments.
+ISO_MOUNT_CONF = """\
+# SPDX-License-Identifier: CC0-1.0
+---
+extraMounts:
+    - device: proc
+      fs: proc
+      mountPoint: /proc
+#   - If the mountOptions key is not present, "defaults" is used
+#   ssdOptions - An array of mount options combined with options for ssds
+#   hddOptions - An array of mount options combined with options for hdds
+# mountOptions:
+#    - filesystem: btrfs
+#      options: [ defaults, noatime ]
+#      ssdOptions: [ discard=async ]
+#      hddOptions: [ autodefrag ]
+mountOptions:
+    - filesystem: default
+      options: [ defaults ]
+    - filesystem: efi
+      options: [ defaults, umask=0077 ]
+    - filesystem: btrfs
+      options: [ defaults, compress=zstd:1 ]
+    - filesystem: btrfs_swap
+      options: [ defaults, noatime ]
+"""
+
+
+class ConfigChecks(Base):
+    """The checks of the ISO's Calamares configs and module code that stop
+    the run: what the stock files say in comments doesn't count, a real key
+    or line does."""
+
+    def mentions(self, ere, text):
+        rc, _, err = self.sh(f"yaml_mentions {self.file(text)} '{ere}'")
+        self.assertIn(rc, (0, 1), err)
+        return rc == 0
+
+    def test_ssd_hdd_options(self):
+        ere = "(^|" + script_between("""! yaml_mentions "$c" '(^|""", "'")
+        self.assertIn("(ssdOptions|hddOptions)", ere)
+        self.assertFalse(self.mentions(ere, ISO_MOUNT_CONF))
+        self.assertEqual(self.out(f"mount_conf_options {self.file(ISO_MOUNT_CONF)}").splitlines(),
+                         ["default defaults", "efi defaults,umask=0077", "btrfs defaults,compress=zstd:1",
+                          "btrfs_swap defaults,noatime"])
+        xfs = "    - filesystem: xfs\n      options: [ defaults ]\n"
+        self.assertTrue(self.mentions(ere, ISO_MOUNT_CONF + xfs + "      ssdOptions: [ discard ]\n"))
+        self.assertTrue(self.mentions(ere, ISO_MOUNT_CONF + xfs + "      hddOptions:   [ x ]\n"))
+        self.assertTrue(self.mentions(ere, ISO_MOUNT_CONF + "    - { filesystem: xfs, ssdOptions: [ discard ] }\n"))
+        # In a trailing comment, or inside another key's name: not the key.
+        self.assertFalse(self.mentions(ere, ISO_MOUNT_CONF.replace(
+            "options: [ defaults ]\n", "options: [ defaults ]   # ssdOptions: [ discard ]\n", 1)))
+        self.assertFalse(self.mentions(ere, ISO_MOUNT_CONF + xfs + "      oldssdOptions: [ x ]\n"))
+
+    def test_partition_layout(self):
+        ere = script_between("""! yaml_mentions "$c" '^(partitionLayout""", "'")
+        ere = "^(partitionLayout" + ere
+        stock = "luksGeneration: luks1\n# defaultPartitionTableType: msdos\n# partitionLayout:\n#     - name: rootfs\n"
+        self.assertFalse(self.mentions(ere, stock))
+        self.assertTrue(self.mentions(ere, stock + "partitionLayout:\n    - name: rootfs\n"))
+        self.assertTrue(self.mentions(ere, stock + "defaultPartitionTableType: gpt\n"))
+
+    def test_unpackfs_sources(self):
+        cmd = script_between("""want "unpackfs.conf's sources" "$(""", """)" "$UNPACK_SOURCE\"""")
+        f = self.file(textwrap.dedent("""\
+            # unpack:
+            #   -   source: "/path/to/filesystem.sqfs"
+            unpack:
+                -   source: "/run/initramfs/live/kdeos/x86_64/root-image.sqfs"   # the one image
+                    sourcefs: "squashfs"
+            """))
+        self.assertEqual(self.out(f"c={f}; {cmd}").strip(), pinned("UNPACK_SOURCE"))
+
+    def test_fstab_tmp_options(self):
+        cmd = script_between("""want "fstab.conf tmpOptions.ssd" "$(""", """)" "tmpfs:true""")
+        f = self.file(textwrap.dedent("""\
+            ---
+            # tmpOptions:
+            #     ssd:
+            #         tmpfs: false
+            crypttabOptions: luks
+            tmpOptions:
+                default:
+                    tmpfs: false
+                    options: ""
+                ssd:
+                    tmpfs: true   # a tmpfs /tmp
+                    options: "defaults,noatime,mode=1777"
+            """))
+        self.assertEqual(self.out(f"c={f}; {cmd}").strip(), "tmpfs:true options:defaults,noatime,mode=1777")
+
+    def test_module_code(self):
+        line = re.search(r"^has\(\) \{.*\}$", TEXT, re.M)
+        self.assertTrue(line, "no has()")
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(f"{d}/m/userkf5")
+        Path(f"{d}/m/userkf5/main.py").write_text(
+            "def run():\n"
+            "    #shutil.copytree('/etc/skel/noctalia', '/home')\n"
+            '    m = re.search("KAOS_\\d{8}", label);\n')
+        pre = f"L={d}; MODS=/m\n{line.group(0)}\n"
+        self.out(pre + """has userkf5 'm = re.search("KAOS_\\d{8}", label);'""")
+        rc, _, err = self.sh(pre + "has userkf5 \"shutil.copytree('/etc/skel/noctalia'\"")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("has no", err)
+
+    def test_fallback_in_hook(self):
+        cmd = script_between("\n", ' ||\n    die "the pacman hook\'s dracut-install makes no $FALLBACK')
+        cmd = cmd[cmd.rindex("\n") + 1:]
+        self.assertIn("ENVIRON", cmd)
+        hook = "#!/bin/bash\nKERNEL_VERSION=7.2.15-1\n"
+        fb = 'dracut -f --no-hostonly "/boot/initramfs-linux-fallback.img" --kver ${KERNEL_VERSION}\n'
+        pre = f"FALLBACK={pinned('FALLBACK')}; SQ=/; "
+        self.out(pre + f"HOOK={self.file(hook + fb)}; {cmd}")
+        rc, _, _ = self.sh(pre + f"HOOK={self.file(hook + '# ' + fb)}; {cmd}")
+        self.assertNotEqual(rc, 0)
+
 
 LOCALE_GEN = """# This file lists locales that you wish to have built.
 #
@@ -549,7 +683,7 @@ class Order(unittest.TestCase):
 
     def test_checks_before_the_erase(self):
         erase = TEXT.index('step "erasing $DISK')
-        for want in ('kern=$(image_kernels "$SQ")', '$SQ/boot/limine/BOOTX64.EFI', 'grep -qF "$FALLBACK" "$SQ/$HOOK"',
+        for want in ('kern=$(image_kernels "$SQ")', '$SQ/boot/limine/BOOTX64.EFI', 'S=$FALLBACK awk',
                      'readlink "$SQ/usr/sbin/init"', 'dinit_service "$SQ" sshd', 'dinit_service "$SQ" avahi-daemon avahi',
                      'dinit_service "$SQ" NetworkManager networkmanager', '[[ -d $SQ/etc/dinit.d/boot.d ]]',
                      'in_sq sh -c "command -v $t"', 'limine_conf "$(limine_cmdline 00000000',

@@ -164,7 +164,7 @@ disk_ssd() {
     if [[ -f $1/$2/queue/rotational && $(cat "$1/$2/queue/rotational") == 0 ]]; then echo yes; else echo no; fi
 }
 # mount_options FS: mount.conf's mountOptions (no ssdOptions or hddOptions
-# anywhere): the ESP is "efi"; anything without an entry (xfs, vfat
+# keys outside comments): the ESP is "efi"; anything without an entry (xfs, vfat
 # elsewhere) takes "default".
 mount_options() {
     case $1 in
@@ -346,10 +346,18 @@ yaml_list() {
         inl && /^[ \t]+- / { v = $0; sub(/^[ \t]+- [ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v }' "$1"
 }
 
+# yaml_mentions FILE ERE: true when ERE matches a line of FILE's YAML
+# outside its comments (a comment line, or a trailing " #..."): the stock
+# configs explain unused keys in comments.
+yaml_mentions() {
+    awk -v re="$2" '/^[ \t]*#/ { next } { sub(/[ \t]+#.*$/, "") } $0 ~ re { f = 1 } END { exit !f }' "$1"
+}
+
 # mount_conf_options MOUNT_CONF: "FILESYSTEM OPTIONS" for each of
 # mountOptions' entries, OPTIONS comma-joined.
 mount_conf_options() {
     awk '/^[ \t]*#/ { next }
+         { sub(/[ \t]+#.*$/, "") }
          /^[^ \t]/ { inm = ($0 ~ /^mountOptions:/); next }
          inm && /filesystem:/ { fs = $0; sub(/.*filesystem:[ \t]*/, "", fs); gsub(/["\047 \t]/, "", fs) }
          inm && /^[ \t]+(- )?options:/ { o = $0; sub(/.*options:[ \t]*/, "", o); gsub(/[][ \t"\047]/, "", o); print fs, o }' "$1"
@@ -679,18 +687,18 @@ want "partition.conf efi.label" "$(yaml_get "$c" efi label)" "$ESP_NAME"
 want "partition.conf luksGeneration" "$(yaml_get "$c" "" luksGeneration)" luks1
 want "partition.conf defaultFileSystemType" "$(yaml_get "$c" "" defaultFileSystemType)" xfs
 want "partition.conf initialSwapChoice" "$(yaml_get "$c" "" initialSwapChoice)" none
-! grep -qE '^(partitionLayout|defaultPartitionTableType):' "$c" || die "partition.conf has a partitionLayout or defaultPartitionTableType this script doesn't replay"
+! yaml_mentions "$c" '^(partitionLayout|defaultPartitionTableType)[ \t]*:' || die "partition.conf has a partitionLayout or defaultPartitionTableType this script doesn't replay"
 c=$(conf unpackfs)
-want "unpackfs.conf's sources" "$(grep -E '^[[:space:]]*-?[[:space:]]*source:' "$c" | sed 's/.*source:[[:space:]]*//; s/"//g' | paste -sd ' ' -)" "$UNPACK_SOURCE"
+want "unpackfs.conf's sources" "$(grep -E '^[[:space:]]*-?[[:space:]]*source:' "$c" | sed 's/[[:space:]][[:space:]]*#.*$//; s/.*source:[[:space:]]*//; s/"//g' | paste -sd ' ' -)" "$UNPACK_SOURCE"
 c=$(conf mount)
-! grep -qE 'ssdOptions|hddOptions' "$c" || die "mount.conf has ssdOptions or hddOptions this script doesn't replay"
+! yaml_mentions "$c" '(^|[^A-Za-z0-9_])(ssdOptions|hddOptions)[ \t]*:' || die "mount.conf has ssdOptions or hddOptions this script doesn't replay"
 mo=$(mount_conf_options "$c")
 want "mount.conf's efi options" "$(awk '$1 == "efi" { print $2 }' <<<"$mo")" "$(mount_options efi)"
 want "mount.conf's default options" "$(awk '$1 == "default" { print $2 }' <<<"$mo")" "$(mount_options xfs)"
 want "mount.conf's options for xfs or vfat" "$(awk '$1 == "xfs" || $1 == "vfat" || $1 == "fat32"' <<<"$mo")" ""
 c=$(conf fstab)
 want "fstab.conf crypttabOptions" "$(yaml_get "$c" "" crypttabOptions)" luks
-want "fstab.conf tmpOptions.ssd" "$(awk '/^[ \t]*(#|$)/ { next } /^[^ \t]/ { t = ($0 ~ /^tmpOptions:/) } t && /^[ \t]+ssd:/ { s = 1; next } t && s && /^[ \t]+[a-z]+:[ \t]*$/ { s = 0 } t && s { gsub(/[ \t"]/, ""); print }' "$c" | paste -sd ' ' -)" "tmpfs:true options:defaults,noatime,mode=1777"
+want "fstab.conf tmpOptions.ssd" "$(awk '/^[ \t]*(#|$)/ { next } { sub(/[ \t]+#.*$/, "") } /^[^ \t]/ { t = ($0 ~ /^tmpOptions:/) } t && /^[ \t]+ssd:/ { s = 1; next } t && s && /^[ \t]+[a-z]+:[ \t]*$/ { s = 0 } t && s { gsub(/[ \t"]/, ""); print }' "$c" | paste -sd ' ' -)" "tmpfs:true options:defaults,noatime,mode=1777"
 want "dracut.conf kernelName" "$(yaml_get "$(conf dracut)" "" kernelName)" "$INITRAMFS"
 c=$(conf usersq)
 want "usersq.conf defaultGroups" "$(yaml_list "$c" defaultGroups | paste -sd ' ' -)" "$DEFAULT_GROUPS"
@@ -717,7 +725,8 @@ want "packagechooserq.conf packageChoice" "$(yaml_get "$(conf packagechooserq)" 
 want "umount.conf srcLog" "$(yaml_get "$(conf umount)" "" srcLog)" /home/live/installation.log
 want "umount.conf destLog" "$(yaml_get "$(conf umount)" "" destLog)" /var/log/installation.log
 # The modules' code: the commands replayed below, word for word.
-has() { grep -qF -- "$2" "$L$MODS/$1/main.py" || die "the ISO's $1 module has no $2: read it again"; }
+# Python comment lines don't count (ENVIRON: awk -v would eat the backslashes).
+has() { S=$2 awk 'index($0, ENVIRON["S"]) && $0 !~ /^[ \t]*#/ { f = 1 } END { exit !f }' "$L$MODS/$1/main.py" || die "the ISO's $1 module has no $2: read it again"; }
 has dracut "'--hostonly', '--no-hostonly-cmdline'"
 has dracut "'--no-early-microcode', '--zstd'"
 has package_removal "['pacman', '-Rns', '--noconfirm', 'calamares', 'calamares-debug', 'console-setup']"
@@ -787,7 +796,8 @@ HOOK=usr/share/libalpm/scripts/dracut-install
 [[ -f $SQ/usr/share/libalpm/hooks/99-linux.hook && -f $SQ/$HOOK ]] || die "root-image has no linux 99-linux.hook or its dracut-install"
 hk=$(sed -n 's/^KERNEL_VERSION=//p' "$SQ/$HOOK")
 [[ $hk == "$kver" ]] || die "the pacman hook's dracut-install builds for $hk, the image's kernel is $kver"
-grep -qF "$FALLBACK" "$SQ/$HOOK" || die "the pacman hook's dracut-install makes no $FALLBACK, which Limine's second entry names"
+S=$FALLBACK awk 'index($0, ENVIRON["S"]) && $0 !~ /^[ \t]*#/ { f = 1 } END { exit !f }' "$SQ/$HOOK" ||
+    die "the pacman hook's dracut-install makes no $FALLBACK, which Limine's second entry names"
 init=$(readlink "$SQ/usr/sbin/init" 2>/dev/null || readlink "$SQ/sbin/init" 2>/dev/null || true)
 [[ $init == */dinit ]] || die "root-image's /sbin/init is \"${init:-not a link}\", not dinit"
 [[ -f $SQ/etc/ssh/sshd_config ]] || die "root-image has no /etc/ssh/sshd_config"

@@ -132,9 +132,24 @@ All of these but the images' contents (3) are checked against the ISO
 (root-image.sqfs, which is all unpackfs copies, and the live layers) before
 the disk is erased, so a wrong guess stops the run with the disk untouched.
 
+Read from the 2026.11 ISO (2026-12-11, the files extracted and the script's
+pre-erase checks run against them, no disk): every Calamares config value
+and module line the script checks matches, and the limine module's
+`limine.conf` is the script's to the byte. The first rehearsal stopped on
+mount.conf: `ssdOptions` and `hddOptions` appear there only in comments, and
+the check now ignores comments (as do the other config and module-code
+checks). Marked **(read)** below: confirmed from the ISO's files.
+
 1. **kpmcore's LUKS1 arguments.** The script reads libkpmcore's UTF-16
    strings and stops if `--use-random`, `--key-size`, `--hash` or `--pbkdf`
    sits by `luks1`. (Kubuntu's kpmcore 25.12 passed them for LUKS2.)
+   **(read, the check passes)** KaOS ships kpmcore 26.08.3
+   (`/usr/lib/libkpmcore.so.26.08.3`); by `luks1` sit `-s --batch-mode luks1
+   luksFormat open --tries close`, and then `--use-random --sector-size 4096
+   --key-size --hash sha512 luks2 --pbkdf`, which by their order are LUKS2's.
+   `--force-password` is elsewhere in the string table. Strings cannot prove
+   which class uses which; only a real installer's `luksDump` (Hash spec
+   sha256, MK bits 512) would.
 2. **The kernel and the loader in root-image.** Exactly one kernel, looked
    for in `/lib/modules` (KaOS is not usr-merged: its linux package's
    `modules_install` and kmod's default module dir are `/lib/modules`), then
@@ -142,29 +157,48 @@ the disk is erased, so a wrong guess stops the run with the disk untouched.
    hostonly image has no `nvme.ko` and needs none) and `/boot/vmlinuz-linux`.
    `root-image.sqfs` must have `/boot/limine/BOOTX64.EFI`. The limine package installs
    `/usr/share/limine/BOOTX64.EFI`; its hook, presumably the step that copies
-   it, was not read.
+   it, was not read. **(read)** One kernel, `7.2.15-1` in `/lib/modules`
+   (`extramodules-7.2` beside it has no `kernel` dir), with
+   `modules.builtin`; `/boot/vmlinuz-linux` and `/boot/limine/BOOTX64.EFI`
+   are in root-image (and `99-limine.hook`).
 3. **The fallback initramfs.** The pacman hook's `dracut-install` must
    build for root-image's kernel and name `initramfs-linux-fallback.img`
    (checked before the erase), and both images must be remade after
    package_removal. Each must hold dracut's crypt module, cryptsetup, the
    installer's crypttab, `dm_crypt`, `xfs` and the root disk's drivers. The
-   script checks all of this with `lsinitrd`.
+   script checks all of this with `lsinitrd`. **(read: the hook)**
+   `KERNEL_VERSION=7.2.15-1`; it builds `initramfs-linux.img` and, with
+   `--no-hostonly`, `initramfs-linux-fallback.img`, both with `--omit
+   "systemd dracut-systemd ..."`. The images' contents are checked only at
+   run time.
 4. **dracut's hostonly default.** `01-kaos.conf` is not installed. The
-   script prints the hostonly settings in effect.
+   script prints the hostonly settings in effect. **(read)**
+   `/etc/dracut.conf.d` is empty and `/usr/lib/dracut/dracut.conf.d` holds
+   only flavour subdirectories (`hostonly/`, `generic/`, ...), which dracut
+   does not read: no hostonly setting, the module's `--hostonly` decides.
 5. **The ISO's other layers** (`10-overlay.sqfs`: live `/etc/skel` and
    locale). The script reports them, and checks that every skel file userkf5
-   copies exists.
+   copies exists. **(read)** root-image's `/etc/skel` is empty; the 22 files
+   userkf5 copies are all in 10-overlay's `/etc/skel`, which also has
+   `/etc/locale.gen`. No Calamares file is in the overlay.
 6. **dinit service names** for sshd, avahi and NetworkManager (tried as
    `avahi-daemon`/`avahi` and `NetworkManager`/`networkmanager`),
    `/etc/dinit.d/boot.d`, and that `/sbin/init` is dinit (dinit's package
    links it). Also the image's tools (dracut, lsinitrd, pacman, chpasswd,
    sshd and the rest) and, when `sshd_config` has no Include of
-   `sshd_config.d`, that it sets no other `PermitRootLogin`.
+   `sshd_config.d`, that it sets no other `PermitRootLogin`. **(read)**
+   `sshd`, `avahi-daemon`, `networkmanager`; `boot.d` exists; `/sbin/init`
+   and `/usr/sbin/init` link to `/usr/bin/dinit`; every tool is there
+   (`python3` is 3.14); `sshd_config` has no Include and no active
+   `PermitRootLogin`.
 7. **Config location:** `/etc/calamares` or `/usr/share/calamares`. Both
-   are searched.
+   are searched. **(read)** `/usr/share/calamares` (`modules-search: [ local
+   ]`); no `/etc/calamares`; modules in `/usr/lib/calamares/modules`.
 8. **systemd-detect-virt** on the live root, which is needed only in a VM
-   for the VirtualBox test.
-9. **The ISO label:** `KAOS_YYYYMMDD`.
+   for the VirtualBox test. **(read)** In root-image (`/usr/bin`), and so is
+   `VBoxClient`: the VM branch runs.
+9. **The ISO label:** `KAOS_YYYYMMDD`. **(read)** The first rehearsal
+   passed this check.
 
 ## Rehearsal (QEMU, on a KVM host)
 

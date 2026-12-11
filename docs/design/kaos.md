@@ -240,10 +240,10 @@ checks). Marked **(read)** below: confirmed from the ISO's files.
    `/usr/bin/dinit`; `/etc/dinit.d/sshd` (`/usr/sbin/sshd -D`, depends on
    `loginready` and `rcboot`, both present) is not in `boot.d`, so the
    script links it; `avahi-daemon` and `networkmanager` are in `boot.d`
-   already as `../NAME`, so the script leaves them. Open:
-   `kaos-bootstrap-qemu.sh`'s check after bs1-adopt (`grep -qxE
-   'permitrootlogin ...'` on `sshd -T | grep -i`) still wants lower case
-   and would fail the same way.
+   already as `../NAME`, so the script leaves them.
+   `kaos-bootstrap-qemu.sh`'s check after bs1-adopt wanted lower case too;
+   it now reads `PermitRootLogin` (`prohibit-password` or
+   `without-password`) and `PubkeyAuthentication yes` in any case.
 7. **Config location:** `/etc/calamares` or `/usr/share/calamares`. Both
    are searched. **(read)** `/usr/share/calamares` (`modules-search: [ local
    ]`); no `/etc/calamares`; modules in `/usr/lib/calamares/modules`.

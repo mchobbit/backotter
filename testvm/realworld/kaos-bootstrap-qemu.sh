@@ -278,8 +278,11 @@ adopt() {
     echo "  bs1-adopt: exit $rc (adopt.log)"
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
-    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/kaos-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/kaos-sshd.txt"
+    # OpenSSH 10.6p2 (KaOS 2026.11) prints sshd -T's keywords as sshd_config
+    # spells them (PermitRootLogin), older ones lower-cased: any case.
+    on root 'sshd -T | grep -iE "^(permitrootlogin|pubkeyauthentication) "' >"$W/kaos-sshd.txt" 2>&1 || true
+    check "sshd -T: PermitRootLogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/kaos-sshd.txt"
+    check "sshd -T: PubkeyAuthentication yes" grep -qixE 'pubkeyauthentication yes' "$W/kaos-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     family=$(sed -n 's/^family=\([A-Z]*\) .*/\1/p' "$W/luks-record.txt")

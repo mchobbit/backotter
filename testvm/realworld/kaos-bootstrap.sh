@@ -478,6 +478,29 @@ builtin_module() {
     grep -qE "(^|/)$re\.ko$" "$1"
 }
 
+# initramfs_lacks LIST MODS CRYPTTAB MAP UUID MODULES_BUILTIN MODULE...: what
+# a boot of the LUKS root MAP (UUID) needs that an image lacks, one per line,
+# nothing when it has it all.  LIST is `lsinitrd IMG` (cpio -tv's lines: the
+# mode, owner, size and date first, the path, with no leading /, last), MODS
+# `lsinitrd -m IMG`, CRYPTTAB `lsinitrd -f etc/crypttab IMG`.  The
+# host-only image's crypttab is dracut's: 70crypt keeps the host's LUKS
+# entries and writes UUID= as /dev/disk/by-uuid/; the --no-hostonly one
+# keeps the installer's file.  Modules built in (MODULES_BUILTIN) need no .ko.
+initramfs_lacks() {
+    local list=$1 mods=$2 itab=$3 map=$4 uuid=$5 builtin=$6 m re
+    shift 6
+    grep -qx crypt <<<"$mods" || echo "dracut's crypt module"
+    grep -qE '(^|[[:space:]])/?usr/s?bin/cryptsetup$' <<<"$list" || echo cryptsetup
+    grep -qE "^${map}[[:space:]]+(UUID=|/dev/disk/by-uuid/)${uuid}[[:space:]]+none([[:space:]]|\$)" <<<"$itab" ||
+        echo "the installer's crypttab entry"
+    for m in "$@"; do
+        builtin_module "$builtin" "$m" && continue
+        re=${m//_/[-_]}
+        grep -qE "/$re\.ko(\.[a-z]+)?$" <<<"$list" || echo "$m.ko"
+    done
+    return 0
+}
+
 # dinit_service ROOT NAME...: the first NAME ROOT has a dinit service for.
 dinit_service() {
     local r=$1 n
@@ -813,7 +836,7 @@ dinit_service "$SQ" NetworkManager networkmanager >/dev/null || die "root-image 
 [[ -f $L/etc/locale.gen ]] || die "the live system has no /etc/locale.gen (localecfg would skip locale-gen)"
 echo "kernel $kver (modules in /$MODDIR), init $init"
 echo "dracut's hostonly settings: $(cat "$SQ"/etc/dracut.conf "$SQ"/etc/dracut.conf.d/*.conf "$SQ"/usr/lib/dracut/dracut.conf.d/*.conf 2>/dev/null |
-    grep -E '^[[:space:]]*hostonly' | paste -sd ';' - || true) (none: dracut's own default)"
+    grep -E '^[[:space:]]*hostonly' | paste -sd ';' - || true) (none: dracut's own default, host-only unless hostonly=\"no\")"
 
 # --- partition: erase, the table, the file systems, LUKS1 ------------------------------
 # The old partitions' GUIDs: the firmware entries naming them go at the limine step.
@@ -1040,15 +1063,12 @@ builtin=$T/$MODDIR/$kver/modules.builtin
 need=$(disk_modules "/sys/block/${DISK##*/}/device" | sort -u)
 need=$(printf '%s\n' $need dm_crypt xfs | sort -u)
 for img in "$INITRAMFS" "$FALLBACK"; do
-    list=$(in_root lsinitrd "$img") mods=$(in_root lsinitrd -m "$img") itab=$(in_root lsinitrd -f etc/crypttab "$img")
-    grep -qx crypt <<<"$mods" || die "$img has no dracut crypt module"
-    grep -qE '(^|/)usr/s?bin/cryptsetup$' <<<"$list" || die "$img has no cryptsetup"
-    grep -qE "^$MAP[[:space:]]+UUID=$LUKS_UUID[[:space:]]+none" <<<"$itab" || die "$img's /etc/crypttab isn't the installer's"
-    for m in $need; do
-        re=${m//_/[-_]}
-        builtin_module "$builtin" "$m" && continue
-        grep -qE "/$re\.ko(\.[a-z]+)?$" <<<"$list" || die "$img has no $m.ko, which $DISK's root needs (dracut hostonly from the stick?)"
-    done
+    list=$(in_root lsinitrd "$img") || die "lsinitrd $img failed"
+    mods=$(in_root lsinitrd -m "$img") || die "lsinitrd -m $img failed"
+    itab=$(in_root lsinitrd -f etc/crypttab "$img" || true)
+    # shellcheck disable=SC2086  # need's words
+    lacks=$(initramfs_lacks "$list" "$mods" "$itab" "$MAP" "$LUKS_UUID" "$builtin" $need)
+    [[ -z $lacks ]] || die "$img lacks what a boot of $DISK's root needs: $(paste -sd ';' - <<<"$lacks")$(grep -q '\.ko$' <<<"$lacks" && echo ' (dracut hostonly from the stick?)')"
     echo "$img: $(du -h "$T$img" | cut -f1), crypt, cryptsetup, crypttab, $(paste -sd ' ' - <<<"$need")"
 done
 

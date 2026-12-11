@@ -6,7 +6,9 @@ Calamares does "Erase disk" with "Encrypt system" and every other choice at
 its default. The result is a stock installer-made system for BackShot1.
 `kaos-bootstrap-qemu.sh` rehearses it in QEMU. The unit tests are in
 `testvm/test2/tests/test_kaos_bootstrap.py`. Status: written, unit-tested and
-`bash -n` clean. Not yet run: the user paused rehearsals.
+`bash -n` clean. The QEMU rehearsal (run kaos-wt-run3, 2026-12-11) got
+through package_removal and stopped at the script's own image check, which
+was wrong (item 3 below); not rerun since.
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -170,12 +172,37 @@ checks). Marked **(read)** below: confirmed from the ISO's files.
    `KERNEL_VERSION=7.2.15-1`; it builds `initramfs-linux.img` and, with
    `--no-hostonly`, `initramfs-linux-fallback.img`, both with `--omit
    "systemd dracut-systemd ..."`. The images' contents are checked only at
-   run time.
+   run time. **(rehearsal kaos-wt-run3, 2026-12-11)** Both images were
+   remade and hold all of it: `lsinitrd -m` lists `crypt` and `crypt-lib`
+   in each, both have `usr/sbin/cryptsetup` (KaOS's `/usr/sbin` is a real
+   directory), `dm-crypt.ko.zst` and `xfs.ko.zst`; nvme is built in. The
+   main image is host-only (26 MiB, 20 dracut modules), the fallback generic
+   (82 MiB). Their crypttabs differ, as dracut makes them: in host-only mode
+   70crypt keeps only the host's LUKS entries and writes `UUID=U` as
+   `/dev/disk/by-uuid/U`, so the main image has `luks-U
+   /dev/disk/by-uuid/U none`; the fallback keeps the installer's file. The
+   run stopped with "/boot/initramfs-linux.img has no cryptsetup" only
+   because the check was wrong: `lsinitrd` prints `cpio -tv` lines (mode,
+   owner, size, date, then the path with no leading `/`), and the check's
+   `(^|/)usr/s?bin/cryptsetup$` wanted a `/` or nothing before `usr`. The
+   crypttab check (`UUID=` only) would have stopped it next. Both checks
+   are now `initramfs_lacks` (unit-tested with that run's lsinitrd lines),
+   which takes the path after the listing's fields and either crypttab
+   form, and names everything missing at once. The install's chroot was not
+   the cause: dracut found the LUKS layer under `/` (its crypttab filter
+   kept the entry), and the chroot has the mounts of Calamares's
+   `mount.conf` (`/dev` bound, proc, sysfs, tmpfs `/run`, `/run/udev`
+   bound, efivarfs).
 4. **dracut's hostonly default.** `01-kaos.conf` is not installed. The
    script prints the hostonly settings in effect. **(read)**
    `/etc/dracut.conf.d` is empty and `/usr/lib/dracut/dracut.conf.d` holds
    only flavour subdirectories (`hostonly/`, `generic/`, ...), which dracut
-   does not read: no hostonly setting, the module's `--hostonly` decides.
+   does not read (it reads `*.conf` in `/etc/dracut.conf.d` and
+   `/usr/lib/dracut/dracut.conf.d`, not subdirectories): no hostonly
+   setting. The dracut module passes `--hostonly`; the pacman hook passes
+   nothing for the main image, and dracut 112's own default is host-only
+   (`hostonly="-h"` unless a setting says `"no"`), so that image is
+   host-only too, and the fallback is generic through `--no-hostonly`.
 5. **The ISO's other layers** (`10-overlay.sqfs`: live `/etc/skel` and
    locale). The script reports them, and checks that every skel file userkf5
    copies exists. **(read)** root-image's `/etc/skel` is empty; the 22 files

@@ -81,7 +81,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "limine_conf_text", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
              "yaml_mentions", "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
-             "builtin_module", "dinit_service", "inside", "stale_entries"]
+             "builtin_module", "initramfs_lacks", "dinit_service", "inside", "stale_entries"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -658,6 +658,61 @@ class Image(Base):
             rc, out, err = self.sh(f"inside {t} etc/fstab {f}")
             self.assertEqual(rc, 1, f)
             self.assertIn(f"the image's /{f} leads out of the target", err)
+
+
+class InitramfsCheck(Base):
+    """What the script reads from both images after package_removal, as
+    lsinitrd printed it for the QEMU rehearsal's images (KaOS 2026.11, dracut
+    112, run kaos-wt-run3): cpio -tv's lines, the path last with no leading
+    /; the host-only image's crypttab as 70crypt rewrites it
+    (/dev/disk/by-uuid/), the fallback's the installer's."""
+
+    LIST = textwrap.dedent("""\
+        drwxr-xr-x  12 root     root            0 Dec 11 20:22 .
+        -rw-------   1 root     root          103 Dec 11 20:22 etc/crypttab
+        -rw-r--r--   1 root     root        36086 Nov  1 14:53 lib/modules/7.2.15-1/kernel/drivers/md/dm-crypt.ko.zst
+        -rw-r--r--   1 root     root      1692365 Nov  1 14:53 lib/modules/7.2.15-1/kernel/fs/xfs/xfs.ko.zst
+        -rw-r--r--   1 root     root        30000 Nov  1 14:53 lib/modules/7.2.15-1/kernel/drivers/block/virtio_blk.ko.zst
+        -rwxr-xr-x   1 root     root       605160 Sep  7 14:31 usr/lib/libcryptsetup.so.12.11.0
+        lrwxrwxrwx   1 root     root           24 Dec 11 20:22 usr/lib/libcryptsetup.so.12 -> libcryptsetup.so.12.11.0
+        -rwxr-xr-x   1 root     root       230088 Sep  7 14:31 usr/sbin/cryptsetup
+        """)
+    MODS = "dracut modules:\nbash\ni18n\ncrypt\ncrypt-lib\ndm\nfs-lib\nkernel-modules\nrootfs-block\nbase\n"
+    HOSTONLY_TAB = f"{MAP} /dev/disk/by-uuid/{UUID} none \n"
+    FALLBACK_TAB = crypttab_py(MAP, "UUID=" + UUID, "none", "") + "\n"
+    BUILTIN = "kernel/drivers/nvme/host/nvme.ko\nkernel/drivers/nvme/host/nvme-core.ko\n"
+
+    def lacks(self, list_=LIST, mods=MODS, itab=HOSTONLY_TAB, need="nvme dm_crypt xfs virtio_blk"):
+        files = [self.file(t) for t in (list_, mods, itab)]
+        b = self.file(self.BUILTIN)
+        return self.out(f'initramfs_lacks "$(cat {files[0]})" "$(cat {files[1]})" "$(cat {files[2]})" '
+                        f"{MAP} {UUID} {b} {need}").splitlines()
+
+    def test_both_images_pass(self):
+        # The run3 failure: cryptsetup is there, after ls -l's fields.
+        self.assertEqual(self.lacks(), [])
+        self.assertEqual(self.lacks(itab=self.FALLBACK_TAB), [])
+        self.assertEqual(self.lacks(list_=self.LIST.replace("usr/sbin/cryptsetup", "usr/bin/cryptsetup")), [])
+
+    def test_what_is_missing(self):
+        self.assertEqual(self.lacks(list_=self.LIST.replace("usr/sbin/cryptsetup", "usr/sbin/cryptsetup-ssh")),
+                         ["cryptsetup"])
+        self.assertEqual(self.lacks(list_=self.LIST.replace("usr/sbin/cryptsetup", "xusr/sbin/cryptsetup")),
+                         ["cryptsetup"])
+        self.assertEqual(self.lacks(mods=self.MODS.replace("crypt\n", "")), ["dracut's crypt module"])
+        self.assertEqual(self.lacks(mods=self.MODS.replace("crypt\n", "systemd-crypt\n")), ["dracut's crypt module"])
+        self.assertEqual(self.lacks(itab=""), ["the installer's crypttab entry"])
+        self.assertEqual(self.lacks(itab=self.HOSTONLY_TAB.replace(UUID + " ", UUID + "0 ")),
+                         ["the installer's crypttab entry"])
+        self.assertEqual(self.lacks(itab=self.FALLBACK_TAB.replace("none", "/crypto_keyfile.bin")),
+                         ["the installer's crypttab entry"])
+        self.assertEqual(self.lacks(need="nvme dm_crypt xfs virtio_scsi ahci"), ["virtio_scsi.ko", "ahci.ko"])
+        self.assertEqual(self.lacks(list_="", mods="", itab="", need="nvme"),
+                         ["dracut's crypt module", "cryptsetup", "the installer's crypttab entry"])
+
+    def test_script_uses_it(self):
+        self.assertIn('lacks=$(initramfs_lacks "$list" "$mods" "$itab" "$MAP" "$LUKS_UUID" "$builtin" $need)', TEXT)
+        self.assertNotIn("(^|/)usr/s?bin/cryptsetup", TEXT)
 
 
 class Nvram(Base):

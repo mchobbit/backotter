@@ -190,6 +190,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (check_supported).
     ("fedora", "44", "Fedora 44"),
     ("fedora", "45", "Fedora 45"),
+    // Ultramarine 45 (FyraLabs' Fedora 45 remix; ID=ultramarine,
+    // ID_LIKE=fedora, so the Fedora rows don't take it) boots as Fedora 45
+    // does: Anaconda's layout, shim and grub2-mkconfig with BLS entries,
+    // dracut, LUKS2 under btrfs subvolumes root and home, SELinux enforcing
+    // (docs/design/ultramarine.md, BackShot1 on the A100).  Its atomic
+    // editions aren't claimed by this row (check_supported).
+    ("ultramarine", "45", "Ultramarine 45"),
     ("alpine", "3", "Alpine Linux 3"),
     // Rolling, like Arch.  Older installs have no VERSION_ID; ISOs from
     // late 2026 write the snapshot's date (VERSION_ID=20261102, with
@@ -447,6 +454,14 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             os.get("OSTREE_VERSION").unwrap_or("")
         ));
     }
+    // Ultramarine's atomic editions (ostree, ID=ultramarine with an
+    // OSTREE_VERSION) aren't its row's: that one is the Anaconda install.
+    if id == "ultramarine" && os.get("OSTREE_VERSION").is_some() {
+        return Err(format!(
+            "this is an Ultramarine {ver} atomic edition (ID=ultramarine, VERSION_ID={ver}, OSTREE_VERSION={}), and bko-holt dump supports Ultramarine's Anaconda install only, not its atomic editions",
+            os.get("OSTREE_VERSION").unwrap_or("")
+        ));
+    }
     if supported(id, ver) {
         return Ok(());
     }
@@ -540,7 +555,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24 or Tiny Hat 1"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -718,7 +733,36 @@ pub(crate) mod tests {
         assert_eq!(o.get("VARIANT_ID"), Some("workstation"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("fedora", "45"));
-        assert!(supported_names().contains("Fedora 44, Fedora 45, Alpine Linux 3"));
+        assert!(supported_names().contains("Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3"));
+    }
+
+    /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
+    /// ultramarine-bootstrap.sh checks in the image) and ID_LIKE as
+    /// docs/design/ultramarine.md records them; the other fields in Fedora's
+    /// shape, not copied from an installed system.
+    const ULTRAMARINE45: &str = "NAME=\"Ultramarine Linux\"\nVERSION=\"45 (Cyberdyne)\"\nID=ultramarine\nID_LIKE=fedora\nVERSION_ID=45\nVERSION_CODENAME=\"cyberdyne\"\nPLATFORM_ID=\"platform:f45\"\nPRETTY_NAME=\"Ultramarine Linux 45 (Cyberdyne)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=fedora-logo-icon\nCPE_NAME=\"cpe:/o:fyralabs:ultramarine:45\"\nDEFAULT_HOSTNAME=\"ultramarine\"\nHOME_URL=\"https://ultramarine-linux.org/\"\nSUPPORT_URL=\"https://ultramarine-linux.org/community\"\nBUG_REPORT_URL=\"https://github.com/Ultramarine-Linux/issues/issues\"\nVARIANT=\"KDE Plasma Edition\"\nVARIANT_ID=kde\n";
+
+    #[test]
+    fn ultramarine45() {
+        let o = parse(ULTRAMARINE45);
+        assert_eq!(o.get("ID"), Some("ultramarine"));
+        assert_eq!(o.get("VERSION_ID"), Some("45"));
+        assert_eq!(o.get("ID_LIKE"), Some("fedora"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("ultramarine", "45"));
+        assert!(supported_names().contains("Fedora 45, Ultramarine 45, Alpine Linux 3"));
+        // Not the next release until a run shows it; and ID_LIKE=fedora
+        // doesn't make it Fedora 44's.
+        assert!(check_supported(Some(&parse(&ULTRAMARINE45.replace("45", "46")))).is_err());
+        let u44 = parse("ID=ultramarine\nID_LIKE=fedora\nVERSION_ID=44\n");
+        assert!(check_supported(Some(&u44)).is_err());
+        // An atomic edition isn't the Anaconda install's row.
+        let atomic = format!("{ULTRAMARINE45}OSTREE_VERSION='45.20261201.0'\n");
+        assert!(
+            check_supported(Some(&parse(&atomic)))
+                .unwrap_err()
+                .contains("not its atomic editions")
+        );
     }
 
     /// `PikaOS` 4's /etc/os-release (its base-files' source).

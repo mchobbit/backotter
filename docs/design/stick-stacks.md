@@ -1322,7 +1322,8 @@ on purpose); md discard false (F3, informational).
 ### For the user
 
 - E2 changes restore output: /run now carries the source's /run plus
-  /run/bko-esp/<PARTUUID>.  The judge passed; your OK on the result.
+  /run/bko-esp/<PARTUUID>.  The judge passed.  APPROVED by the user,
+  2026-12-11.
 - F2: E4 restores mtime, not atime, on the alias directories.  Fixing it
   changes restore output.
 - H2's reading: a healed disk-0 restore mounts /boot/efi on the added

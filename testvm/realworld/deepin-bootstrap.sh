@@ -47,10 +47,15 @@
 # /persistent/root, where fstab binds /root from; root's password stays
 # locked), the fixed host key, openssh-server (deepin's desktop has none: its
 # debs go in through the installer's own oem/deb mechanism, below), ssh
-# enabled, avahi-daemon enabled if it isn't, and the LUKS passphrase scrubbed
-# from the installed /etc/deepin-installer/deepin-installer.conf (the
-# installer copies its whole config there and clears only the user's
-# password).
+# enabled, avahi-daemon enabled if it isn't.  No secret reaches the
+# installed system's files or its ostree repos: the installer copies its whole
+# config into the target (before_chroot/15) and commits the target into
+# ostree (the ostree step's deploy and "First backup" snapshot) before its
+# own clean_password (user_config/14), so the LUKS passphrase is cleared from
+# the config right after deepin-installer-parted used it (the job
+# before_chroot/02_zz_bko_scrub), and the user's password enters the target's
+# config only in user_config (the job user_config/01_bko_password, from a
+# file in the run's /run), after the ostree step; a grep checks both.
 #
 # Where this stands in for deepin's GUI (docs/design/deepin.md, "What the
 # bootstrap does"): the GUI's unattended mode (DI_INSTALL_MODE
@@ -64,16 +69,32 @@
 # the RTC in local time), DI_IS_SAVE_AUTHORIZED_DATA_CONFIG false (UOS
 # licence data stashed in sectors 64-2047 of the disk), and
 # DI_PASSWORD_ENCRYPTION_CONFIG false (the user's password is given plain,
-# not encrypted by the GUI).  /proc/cmdline in the chroot is the ISO's 6.18
-# install entry's, not the rescue's.
+# not encrypted by the GUI).  Three jobs of this run's own join the
+# installer's hooks (written after init_workspace; the installed system keeps
+# copies of the installer's tools, these three with them, no secret in them):
+# before_chroot/02_zz_bko_scrub and user_config/01_bko_password (above), and
+# before_chroot/14_zz_bko_target, which binds the chroot's fake /proc/cmdline
+# (the ISO's 6.18 install entry's, not the rescue's) over the target's fresh
+# /proc/cmdline, for in_chroot/04_setup_bootloader's nomodeset test, and
+# writes /etc/default/grub.d/99-bko-no-os-prober.cfg (GRUB_DISABLE_OS_PROBER
+# =true) into the target, so the grub.cfg deepin-immutable-ctl writes names
+# no OS os-prober finds on the rescue stick or the backup drive; it is
+# removed after the hooks (the "First backup" snapshot keeps it).  One place
+# the fake command line can't reach: the ostree step's delete_boot_1 mounts
+# /target and a fresh /proc again before "deepin-immutable-ctl admin undeploy
+# 1", which reads the rescue's own; the installed /etc/default/grub is
+# checked for nomodeset.
 #
 # The installer's own side effects on the machine that runs it, which this
 # can't avoid (they are in its hook functions): swapoff -a (the rescue's own
 # swap too), deleting the NVRAM's dump-* variables before grub-install, and
 # the LUKS passphrase on a "bash -c" command line while
 # deepin-installer-parted formats and opens the volume (echo '...' |
-# cryptsetup).  Everything this mounts is in a mount namespace of its own,
-# so nothing of the chroot outlives the run.
+# cryptsetup).  One it would have, which this refuses: setup_swap (after
+# that swapoff -a) turns on every swap partition of every disk and genfstab
+# writes them into the installed fstab, so a swap partition on any disk but
+# SERIAL's stops this before the erase.  Everything this mounts is in a
+# mount namespace of its own, so nothing of the chroot outlives the run.
 #
 # openssh-server's debs: from ISO's name with .debs for .iso beside it, if
 # its SHA256SUMS checks; otherwise downloaded once (this needs the network)
@@ -197,7 +218,8 @@ PY
 
 # installer_settings MODE DISK HOST TIMEZONE USER: KEY<TAB>VALUE lines, the
 # settings the GUI's pages (and its unattended mode) would set, in the order
-# they are set; no secrets (install adds DI_PASSWORD and DI_CRYPT_PASSWORD).
+# they are set; no secrets (install adds DI_CRYPT_PASSWORD; DI_PASSWORD comes
+# in user_config, from user_config/01_bko_password).
 installer_settings() {
     printf '%s\t%s\n' \
         DI_INSTALL_MODE auto-no-first-boot \
@@ -244,6 +266,28 @@ crypttab_ok() {
     grep -v '^\s*#' | grep -v '^\s*$' | grep -qxE "$1 UUID=[0-9a-f-]{36} +none +luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass"
 }
 
+# serial_disks SERIAL: the disks (stdin: lsblk -dnrpo NAME,SERIAL) whose
+# whole serial is SERIAL.  Raw output escapes a blank in a serial as \x20,
+# so a serial with blanks never equals one of its words.
+serial_disks() {
+    awk -v s="$1" 'NF == 2 && $2 == s { print $1 }'
+}
+
+# swaps_outside NODES: the swap partitions (stdin: lsblk -rnpo
+# NAME,FSTYPE,TYPE) that aren't among NODES (one per line: the disk to
+# erase and everything on it).  The installer's setup_swap turns on every
+# swap partition lsblk shows and genfstab writes each into the installed
+# fstab.
+swaps_outside() {
+    BKO_NODES=$1 awk 'BEGIN { n = split(ENVIRON["BKO_NODES"], a, "\n"); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
+        $2 == "swap" && $3 == "part" && !($1 in skip) { print $1 }'
+}
+
+# fstab_swaps: the source of each swap line of an fstab (stdin).
+fstab_swaps() {
+    awk '$1 !~ /^#/ && $3 == "swap" { print $1 }'
+}
+
 [[ $HOST =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOST\" isn't a plain host name"
 [[ $TZONE =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || die "TIMEZONE \"$TZONE\" isn't a time zone's name"
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a disk serial"
@@ -271,7 +315,7 @@ grep -qw squashfs /proc/filesystems || modprobe squashfs || die "no squashfs"
 ! [[ -e /dev/mapper/$CRYPT_MAP ]] || die "/dev/mapper/$CRYPT_MAP is open already: an earlier run's? cryptsetup close $CRYPT_MAP"
 
 # The disk, by serial and nothing else.
-mapfile -t disks < <(lsblk -dnpo NAME,SERIAL | awk -v s="$SERIAL" '$2 == s { print $1 }')
+mapfile -t disks < <(lsblk -dnrpo NAME,SERIAL | serial_disks "$SERIAL")
 [[ ${#disks[@]} -eq 1 ]] || die "${#disks[@]} disks have serial $SERIAL"
 DISK=${disks[0]}
 [[ $(lsblk -dno TRAN "$DISK") != usb ]] || die "$DISK is a USB disk"
@@ -280,6 +324,11 @@ iso_src=$(findmnt -nvo SOURCE -T "$ISO")
 iso_disk=$(lsblk -no PKNAME "$iso_src" 2>/dev/null | head -n 1)
 [[ /dev/$iso_disk != "$DISK" ]] || die "$ISO is on $DISK, the disk to erase"
 part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
+# No swap partition on any other disk: before_chroot/02_parted_manager's
+# setup_swap would turn it on and genfstab would write it into the installed
+# fstab (swaps_outside).
+foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")")
+[[ -z $foreign ]] || die "swap partitions on other disks: $(echo $foreign); the installer would turn them on and write them into the installed fstab"
 
 step "the ISO's SHA-256"
 sum=$(sha256sum "$ISO" | cut -d' ' -f1)
@@ -292,6 +341,7 @@ R=$W/root
 VG=
 cleanup() {
     set +e
+    rm -f "$R/run/bko-deepin-password"
     findmnt -rn "$R/target" >/dev/null && umount -R "$R/target" 2>/dev/null || umount -Rl "$R/target" 2>/dev/null
     for s in $(lsblk -lnpo NAME "$DISK" 2>/dev/null); do swapoff "$s" 2>/dev/null; done
     [[ -z $VG ]] || vgchange -an "$VG" >/dev/null 2>&1
@@ -303,18 +353,6 @@ cleanup() {
     return 0
 }
 trap cleanup EXIT
-
-step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK"))"
-lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
-for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
-for vg in $(lsblk -lnpo NAME "$DISK" | xargs -r pvs --noheadings -o vg_name 2>/dev/null | sort -u); do vgchange -an "$vg"; done
-for s in $(lsblk -lnpo NAME "$DISK"); do swapoff "$s" 2>/dev/null || true; done
-wipefs -a $(lsblk -lnpo NAME "$DISK" | sort -r) >/dev/null
-sectors512=$(blockdev --getsz "$DISK")
-dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
-dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors512 - 2048)) count=2048 conv=fsync status=none
-blockdev --rereadpt "$DISK"
-udevadm settle
 
 step "the live root's chroot (filesystem-extra over filesystem, as filesystem.module stacks them)"
 mount -o loop,ro "$ISO" "$W/iso"
@@ -371,16 +409,54 @@ MODE=0
 [[ $LUKS == no ]] || MODE=2
 # KEY<TAB>VALUE on stdin, so no value is on a command line of this script's
 # (installer_set puts it on deepin-installer-config's, as the installer does).
+# The user's password isn't among them: user_config/01_bko_password (below)
+# sets it from this file, in the chroot's own RAM /run, which the installer
+# binds at /target/run (setup_mountpoint).
+(umask 077; cat "$pwfile" >"$R/run/bko-deepin-password")
 {
     installer_settings "$MODE" "$DISK" "$HOST" "$TZONE" "$USERNAME"
-    printf 'DI_PASSWORD\t%s\n' "$(cat "$pwfile")"
     [[ $LUKS == no ]] || printf 'DI_CRYPT_PASSWORD\t%s\n' "$(base64 -w 0 <"$KEY")"
 } | deepin_sh 'while IFS=$(printf "\t") read -r k v; do installer_set "$k" "$v"; done'
 deepin_sh 'init_workspace; init_hookslist'
 job=$R$TOOLS/hooks/in_chroot/04_set_kernel.job
 [[ -s $job ]] || die "init_workspace copied no oem hook in_chroot/04_set_kernel.job"
 set_kernel_rewrite "$KVER" <"$job" >"$job.bko" && mv "$job.bko" "$job"
-echo "hooks: $(deepin_sh 'installer_get DI_HOOKS_LIST')"
+hooks=$(deepin_sh 'installer_get DI_HOOKS_LIST')
+echo "hooks: $hooks"
+[[ ";$hooks;" == *"/hooks/before_chroot;"* && ";$hooks;" == *"/hooks/ostree;"* && ";$hooks;" == *"/hooks/user_config;"* ]] ||
+    die "DI_HOOKS_LIST has no before_chroot, ostree or user_config step: the jobs below need them"
+# This run's three jobs (the header says why), in the places the hooks'
+# order (by name, case ignored) gives them: after 02_parted_manager, after
+# 14_mount_bind_device, before 02_setup_user_info.
+cat >"$R$TOOLS/hooks/before_chroot/02_zz_bko_scrub.job" <<'EOF'
+#!/bin/bash
+# BackOtter (deepin-bootstrap.sh): the LUKS passphrase out of the config once
+# deepin-installer-parted has used it, before before_chroot/15 copies the
+# config into the target.  (Nothing after reads it: DI_IS_AUTO_DECRYPT is
+# false.)
+source $DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh
+installer_set DI_CRYPT_PASSWORD ""
+EOF
+cat >"$R$TOOLS/hooks/before_chroot/14_zz_bko_target.job" <<'EOF'
+#!/bin/bash
+# BackOtter (deepin-bootstrap.sh): the install entry's command line in the
+# target's fresh /proc too, and no os-prober while the installer writes
+# grub.cfg (deepin-bootstrap.sh removes the file after the hooks).
+source $DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh
+mount --bind /proc/cmdline /target/proc/cmdline || error "binding the install entry's command line in /target failed"
+mkdir -p /target/etc/default/grub.d || error "mkdir /target/etc/default/grub.d failed"
+echo GRUB_DISABLE_OS_PROBER=true >/target/etc/default/grub.d/99-bko-no-os-prober.cfg || error "writing 99-bko-no-os-prober.cfg failed"
+EOF
+cat >"$R$TOOLS/hooks/user_config/01_bko_password.job" <<'EOF'
+#!/bin/bash
+# BackOtter (deepin-bootstrap.sh): the user's password into the config only
+# now, after the ostree step's commits, for 02_setup_user_info;
+# 14_cleanup_system's clean_password clears it again.
+source $DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh
+[ -s /run/bko-deepin-password ] || error "no /run/bko-deepin-password"
+installer_set DI_PASSWORD "$(cat /run/bko-deepin-password)"
+rm -f /run/bko-deepin-password
+EOF
 
 step "the partition plan, as the GUI's unattended mode writes it"
 ss=$(blockdev --getss "$DISK")
@@ -422,6 +498,25 @@ fi
 cp "$DEBS"/*.deb "$W/oem/deb/"
 sed 's/^/  /' "$DEBS/SHA256SUMS"
 
+# The erase comes only now, after every check of the ISO, its installer and
+# the merged config, and after the debs.
+step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK"))"
+lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
+for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
+for vg in $(lsblk -lnpo NAME "$DISK" | xargs -r pvs --noheadings -o vg_name 2>/dev/null | sort -u); do vgchange -an "$vg"; done
+for s in $(lsblk -lnpo NAME "$DISK"); do swapoff "$s" 2>/dev/null || true; done
+# Only the disk and its partitions are left to wipe: an md, bcache or other
+# device stacked on it (and perhaps on another disk) is the person's to take
+# apart, not wipefs's (which would write through it to its other members).
+stacked=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 != "disk" && $2 != "part" { print $1 }')
+[[ -z $stacked ]] || die "$DISK still has $(echo $stacked) on it (md, bcache or another stacked device): take it apart first"
+wipefs -a $(lsblk -lnpo NAME "$DISK" | sort -r) >/dev/null
+sectors512=$(blockdev --getsz "$DISK")
+dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
+dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors512 - 2048)) count=2048 conv=fsync status=none
+blockdev --rereadpt "$DISK"
+udevadm settle
+
 step "the installer's hooks, in DI_HOOKS_LIST's order (HooksManagerPrivate::install)"
 cat >"$R/run/bko-run-hooks.sh" <<'EOF'
 set -e
@@ -431,11 +526,13 @@ mkdir -p /var/log/deepin-installer
 IFS=';' read -ra steps <<<"$(installer_get DI_HOOKS_LIST)"
 for d in "${steps[@]}"; do
     [ -d "$d" ] || continue
-    # QDir::entryInfoList's default order: by name, case ignored, no hidden files.
+    # QDir::entryInfoList's default order: by name, case ignored (Qt folds to
+    # lower case, so _ sorts before letters; sort -f folds to upper), no
+    # hidden files.
     while IFS= read -r job; do
         echo "BKO-HOOK ${job#$DI_INSTALL_TOOLS_DIR_ENV/}"
         bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" || { echo "BKO-HOOK-FAILED $job"; exit 1; }
-    done < <(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort -f)
+    done < <(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' | awk '{ print tolower($0) "\t" $0 }' | LC_ALL=C sort | cut -f2-)
 done
 echo BKO-HOOKS-OK
 EOF
@@ -450,14 +547,29 @@ T=$R/target
 findmnt -rn "$T" >/dev/null && findmnt -rn "$T/persistent" >/dev/null && findmnt -rn "$T/etc" >/dev/null ||
     die "the installer left no /target with /persistent and /etc mounted"
 grep -qx 'ID=deepin' "$T/usr/lib/os-release" || die "/target isn't deepin"
+[[ ! -e $R/run/bko-deepin-password ]] || die "user_config/01_bko_password didn't take the user's password"
 if [[ $LUKS == yes ]]; then
     [[ $(blkid -o value -s TYPE "$(part 3)") == crypto_LUKS ]] || die "$(part 3) isn't LUKS"
     cryptsetup open --test-passphrase --key-file "$KEY" "$(part 3)" || die "$KEY doesn't open $(part 3)"
     crypttab_ok "$CRYPT_MAP" <"$T/etc/crypttab" || die "crypttab isn't the installer's one line: $(cat "$T/etc/crypttab")"
-    # The installer copies its config into the target and clears only the
-    # user's password there (clean_password).
+    # before_chroot/02_zz_bko_scrub cleared it before the config was copied;
+    # once more here, in case anything wrote it back.
     in_r deepin-installer-config set "/target$CONF" "" DI_CRYPT_PASSWORD ""
 fi
+# Every swap of the installed fstab is on DISK (the guard before the erase).
+disk_nodes=$(lsblk -lnpo NAME "$DISK" | xargs -r -n 1 readlink -f)
+for spec in $(fstab_swaps <"$T/etc/fstab"); do
+    case $spec in
+    UUID=*) dev=$(blkid -U "${spec#UUID=}" 2>/dev/null || true) ;;
+    LABEL=*) dev=$(blkid -L "${spec#LABEL=}" 2>/dev/null || true) ;;
+    *) dev=$spec ;;
+    esac
+    [[ -n $dev ]] && grep -qxF "$(readlink -f "$dev")" <<<"$disk_nodes" || die "the installed fstab's swap $spec isn't on $DISK"
+done
+# 14_zz_bko_target's file goes (the GUI's install has none), and the
+# rescue's own command line (delete_boot_1's fresh /proc) left no nomodeset.
+rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"
+! grep -qw nomodeset "$T/etc/default/grub" || die "the installed /etc/default/grub has nomodeset, from the rescue's command line"
 rh=$(root_home <"$T/etc/fstab")
 install -d -m 700 "$T$rh/.ssh"
 install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
@@ -469,14 +581,18 @@ avahi=$(systemctl --root="$T" is-enabled avahi-daemon.service 2>&1 || true)
 [[ $avahi == enabled ]] || systemctl --root="$T" enable avahi-daemon.service
 mkdir -p "$T/var/log/bko-deepin-install"
 cp "$W/hooks.log" "$T/var/log/bko-deepin-install/"
-if [[ $LUKS == yes ]]; then
-    # The passphrase (and the base64 the config held) in no file of the
-    # installed system's /etc, logs, /boot, root's home or overlay layers.
-    (umask 077; { cat "$KEY"; echo; base64 -w 0 <"$KEY"; echo; } >"$W/leak")
-    leaks=$(grep -rlaF -f "$W/leak" "$T/etc" "$T/var/log" "$T/boot" "$T$rh" "$T/persistent/overlay" 2>/dev/null || true)
-    rm -f "$W/leak"
-    [[ -z $leaks ]] || die "the passphrase is in: $leaks"
-fi
+# The user's password, and with --luks the passphrase (and the base64 the
+# config held), in no file of the installed system's /etc, logs, /boot,
+# root's home, overlay layers or ostree repos (bare repos keep file objects
+# as plain files; the ostree step commits the target before user_config).
+(umask 077; {
+    tr -d '\n' <"$pwfile"; echo
+    if [[ $LUKS == yes ]]; then cat "$KEY"; echo; base64 -w 0 <"$KEY"; echo; fi
+} >"$W/leak")
+leaks=$(grep -rlaF -f "$W/leak" "$T/etc" "$T/var/log" "$T/boot" "$T$rh" "$T/persistent/overlay" \
+    "$T/ostree" "$T/persistent/ostree" 2>/dev/null || true)
+rm -f "$W/leak"
+[[ -z $leaks ]] || die "a secret (the user's password or the LUKS passphrase) is in: $leaks"
 
 step "facts"
 sed -n 's/^PRETTY_NAME=//p' "$T/usr/lib/os-release"
@@ -490,6 +606,8 @@ fi
 cat "$T/etc/fstab"
 [[ ! -s $T/etc/crypttab ]] || cat "$T/etc/crypttab"
 grep -E '^\s*linux\s' "$T/boot/grub/grub.cfg" | head -n 4 || true
+grep -oE "^\s*(menuentry|submenu) '[^']*'" "$T/boot/grub/grub.cfg" || true
+grep -E '^GRUB_CMDLINE_LINUX' "$T/etc/default/grub" || true
 cat "$T/usr/share/initramfs-tools/conf.d/persistent_uuid.conf" 2>/dev/null || true
 cat "$T/persistent/ostree/data/status.list" 2>/dev/null || true
 chroot "$T" deepin-immutable-ctl admin status 2>&1 | head -n 30 || true

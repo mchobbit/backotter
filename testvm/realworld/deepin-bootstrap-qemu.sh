@@ -23,7 +23,7 @@
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
 # off but supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has
-# (the installer sizes swap from it).  Two boots:
+# (the installer sizes swap from it).  Three boots:
 #
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh
 #           --luks; then nothing of the disk or /run/bko-deepin still mounted
@@ -37,29 +37,46 @@
 #           failed unit, the firmware booted \EFI\deepin\shimx64.efi,
 #           os-release ID=deepin, the host name, /run/ostree-booted (the
 #           marker bko-holt's ostree::detect reads), the layout (p3 LUKS2
-#           labelled System with the usec-full-crypt token, luks_crypt0, the
-#           LVs SWAP, Roota and _dde_data, / from Roota's deploy and
-#           /persistent from _dde_data, root= and persistent= on the command
-#           line), crypttab's one line, sshd and avahi enabled, the
-#           installer's services off, the passphrase in no file of /etc,
-#           /root, /var/log, /boot or /persistent/overlay, and what
-#           BackShot1's bs1-verify --unlock says (written down, not checked:
+#           labelled System with the usec-full-crypt token, luks_crypt0, one
+#           VG on luks_crypt0 with the LVs SWAP, Roota and _dde_data in that
+#           order, root=UUID= on the command line Roota's and Roota mounted,
+#           persistent=UUID= _dde_data's and /persistent mounted from it),
+#           crypttab's one line, sshd and avahi enabled, the installer's
+#           services off, the passphrase in no file of /etc, /root, /var/log,
+#           /boot, /persistent/overlay or the ostree repos, and what
+#           BackShot1's bs1-verify --unlock and the journal's lines about
+#           usec-askpass and luks_crypt0 say (written down, not checked:
 #           bs1-luks has no deepin family yet, see the design note)
+#   locked  the same disk again, nothing typed: no SSH while QEMU runs for
+#           the deepin boot's time to SSH plus 2 minutes (at least 240 s), so
+#           the disk waits for its passphrase and the deepin boot's
+#           unlock came from the typing (the screens show the prompt).  Last,
+#           as QEMU is killed there.
 #
-# No bs1-adopt: on deepin it stops at its ostree branch today (the design
-# note's "What bko-holt and BackShot1 are missing").
+# An install-and-boot rehearsal only: no backup, restore or verify.  A
+# BackShot1 rehearsal of deepin needs bko-holt's and BackShot1's deepin work
+# first (bko-holt dump refuses ID=deepin; bs1-backup's ostree preflight needs
+# rpm-ostree; backshot1 refuses attended and ostree cycles: the design note's
+# "What bko-holt and BackShot1 are missing").  No bs1-adopt either: it was
+# never tried on deepin.  Its ostree refusal is in pkg_install, which runs
+# only for a missing sshd, python3, findmnt/lsblk or avahi-daemon, so what it
+# does here is unknown (design note, item 10).
 #
 # DISK_DIR=DIR puts the NVMe disk's image in DIR (a cool disk) where a small
 # host's RAM disk can't hold it.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh,
 # where it isn't ../../stick's.  PORT (default 3013, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
 #
-# Run it under `cmp-run.sh --reserve 10 16` with WEAR_TAG=deepin:rehearse
-# and DISK_DIR on /bkoscratch, on a host `testvm/pick-host --reserve 10 16`
-# gives (estimates: QEMU's 8 GiB and its overhead; in WORK_DIR, under
-# /mnt/bko-ram, the stick's copy and the fake mybig512 holding the 7 GiB ISO;
-# the 80G qcow2, which the install grows by some 15 GiB, on DISK_DIR).  This
-# script can't tell whether it runs under a reservation.
+# Run it under `cmp-run.sh --reserve 10 16` with WEAR_TAG=deepin:rehearse,
+# WORK_DIR /mnt/bko-ram/deepin-rehearse and DISK_DIR=/bkoscratch/deepin-rehearse,
+# on a host `testvm/pick-host --reserve 10 16` gives (estimates: QEMU's 8 GiB
+# and its overhead; in WORK_DIR the stick's copy and the fake mybig512
+# holding the 7 GiB ISO; the 80G qcow2, which the install grows by some 15
+# GiB, in DISK_DIR).  This script can't tell whether it runs under a
+# reservation.  A pass deletes the bulk (the fake drive with the ISO and the
+# keys' copies, the NVMe image, the stick's copy); a failure keeps it all for
+# a look, and no janitor rule covers those two dirs yet: delete them, or move
+# a failure's state to /bkoscratch, by hand.
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -127,6 +144,7 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
+boot_s=0
 vm() {      # vm NAME [rescue|drive|-]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
@@ -267,7 +285,8 @@ if ((${#fails[@]} == 0)); then
     shots deepin 20 45 90 150 240
     if wait_ssh root 900; then
         typer_stop
-        echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+        boot_s=$((SECONDS - t0))
+        echo "  ok    root's SSH, with the fixed host key, $boot_s s after power-on"
         ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
         on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
         on root 'cat /usr/lib/os-release /proc/cmdline /etc/fstab /etc/crypttab; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):";
@@ -284,12 +303,15 @@ if ((${#fails[@]} == 0)); then
             on root 'd=/dev/nvme0n1p3; test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 2 &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Label:\s*//p")" = System &&
                      cryptsetup luksDump $d | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
-        check "the LVs SWAP, Roota and _dde_data, in that order, on luks_crypt0" \
-            on root 'test "$(lvs --noheadings -o lv_name -O lv_kernel_minor 2>/dev/null | tr -d " " | tr "\n" " ")" = "SWAP Roota _dde_data " ||
-                     test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
-        check "/persistent is _dde_data, the command line names root= and persistent=" \
-            on root 'test "$(findmnt -no SOURCE /persistent | sed "s,.*/,,; s/.*-//")" = _dde_data || findmnt -no SOURCE /persistent | grep -q _dde_data;
-                     grep -q "root=UUID=" /proc/cmdline && grep -q "persistent=UUID=" /proc/cmdline'
+        check "one VG on luks_crypt0 holds the LVs SWAP, Roota and _dde_data, in that order" \
+            on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                     test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe "$vg" | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
+        check "root=UUID= is Roota's (mounted), persistent=UUID= _dde_data's, at /persistent" \
+            on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                     r=$(blkid -o value -s UUID "/dev/$vg/Roota") && p=$(blkid -o value -s UUID "/dev/$vg/_dde_data") &&
+                     test -n "$r" && test -n "$p" &&
+                     grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline && grep -qE "(^| )persistent=UUID=$p( |\$)" /proc/cmdline &&
+                     findmnt -rn -S "UUID=$r" >/dev/null && test "$(findmnt -no UUID /persistent)" = "$p"'
         on root 'cat /etc/crypttab' >"$W/crypttab.txt" 2>&1 || true
         check "crypttab is luks_crypt0 UUID=... none luks,initramfs,keyscript=usec-askpass, its only line" \
             sh -c 'test "$(grep -cvE "^\s*(#|$)" "$1")" = 1 && grep -vE "^\s*(#|$)" "$1" | grep -qE "$2"' sh "$W/crypttab.txt" "$(want_crypttab)"
@@ -299,7 +321,10 @@ if ((${#fails[@]} == 0)); then
             on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service &&
                      ! systemctl is-enabled -q deepin-installer.service 2>/dev/null && ! systemctl is-enabled -q deepin-installer-first-boot.service 2>/dev/null'
         check "the installed config holds no DI_CRYPT_PASSWORD" on root '! grep -qE "^DI_CRYPT_PASSWORD *= *\"?[^\" ]" /etc/deepin-installer/deepin-installer.conf'
-        check "the passphrase is in no file of /etc, /root, /var/log, /boot or /persistent/overlay" no_leak /etc /root /var/log /boot /persistent/overlay
+        check "the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
+            no_leak /etc /root /var/log /boot /persistent/overlay /ostree /persistent/ostree
+        on root 'journalctl -b -o cat --no-pager | grep -iE "usec-askpass|luks_crypt0|ask-password|cryptsetup" | head -n 20' >"$W/unlock-journal.txt" 2>&1 || true
+        echo "  the journal on the unlock (not checked): $(tr '\n' ' ' <"$W/unlock-journal.txt" | cut -c1-600)"
         on root 'mkdir -p -m 700 /run/bs1-check' || true
         printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
         timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
@@ -313,5 +338,23 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
+# The control: nothing typed, the same disk must not come up.  Last, since
+# QEMU is killed at the prompt (a boot after that one might find GRUB's
+# record of a failed boot).
+if ((${#fails[@]} == 0)); then
+    echo "== locked: the disk and $BIG, nothing typed"
+    # Long enough for the typed boot's time to SSH and two minutes more.
+    wait_s=$((boot_s + 120 > 240 ? boot_s + 120 : 240))
+    vm locked drive
+    shots locked 60 150 $((wait_s - 10))
+    locked=no
+    if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi
+    shot locked end
+    vm_kill
+    check "untyped, the disk waits for its passphrase: no SSH in $wait_s s, QEMU up (screen-locked-*.png)" test "$locked" = yes
+fi
+
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+# A pass deletes the bulk (and the copies of the keys on the fake drive).
+rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"
 echo PASS

@@ -54,7 +54,7 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA_MIB", "SWAP_MAX_MIB", "CRYPT_MAP"))
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
-             "root_home", "crypttab_ok"]
+             "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "fstab_swaps"]
 
 
 class Base(unittest.TestCase):
@@ -230,16 +230,59 @@ class Settings(Base):
         self.assertFalse([k for k in kv if "PASSWORD" in k and k != "DI_PASSWORD_ENCRYPTION_CONFIG"])
 
     def test_secrets_reach_the_config_on_stdin(self):
-        self.assertIn("printf 'DI_PASSWORD\\t%s\\n'", TEXT)
         self.assertIn("printf 'DI_CRYPT_PASSWORD\\t%s\\n' \"$(base64 -w 0 <\"$KEY\")\"", TEXT)
         self.assertIn("| deepin_sh 'while IFS=$(printf \"\\t\") read -r k v; do installer_set \"$k\" \"$v\"; done'", TEXT)
+        # The user's password enters the target's config only in user_config,
+        # after the ostree step's commits, from the run's RAM /run.
+        self.assertNotIn("printf 'DI_PASSWORD", TEXT)
+        self.assertIn('(umask 077; cat "$pwfile" >"$R/run/bko-deepin-password")', TEXT)
+        job = re.search(r'user_config/01_bko_password\.job" <<\'EOF\'\n(.*?)^EOF$', TEXT, re.M | re.S).group(1)
+        self.assertIn('installer_set DI_PASSWORD "$(cat /run/bko-deepin-password)"', job)
+        self.assertIn("rm -f /run/bko-deepin-password", job)
+        scrub = re.search(r'before_chroot/02_zz_bko_scrub\.job" <<\'EOF\'\n(.*?)^EOF$', TEXT, re.M | re.S).group(1)
+        self.assertIn('installer_set DI_CRYPT_PASSWORD ""', scrub)
+        self.assertIn("didn't take the user's password", TEXT)
+
+    SORT = "awk '{ print tolower($0) \"\\t\" $0 }' | LC_ALL=C sort | cut -f2-"
+
+    def qt_order(self, names):
+        r = subprocess.run([BASH, "-c", self.SORT], input="".join(n + "\n" for n in names), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
 
     def test_hooks_run_in_the_guis_order(self):
-        self.assertIn("find \"$d\" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort -f", TEXT)
+        self.assertIn("find \"$d\" -mindepth 1 -maxdepth 1 ! -name '.*' | " + self.SORT + ")", TEXT)
+        # QDir's Name|IgnoreCase compares lower-cased names: _ before letters.
+        names = ["04_setup_bootloader.job", "04_set_kernel.job", "06_X.job", "06_a.job", "02_setup_local_repository.job"]
+        self.assertEqual(self.qt_order(names), sorted(names, key=str.lower))
+        self.assertEqual(self.qt_order(["04_setup_bootloader.job", "04_set_kernel.job"]),
+                         ["04_set_kernel.job", "04_setup_bootloader.job"])
         self.assertIn('bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job"', TEXT)
         self.assertIn("IFS=';' read -ra steps <<<\"$(installer_get DI_HOOKS_LIST)\"", TEXT)
         self.assertLess(TEXT.index("deepin_sh 'init_workspace; init_hookslist'"), TEXT.index("set_kernel_rewrite \"$KVER\""))
         self.assertLess(TEXT.index("set_kernel_rewrite \"$KVER\""), TEXT.index("in_r bash /run/bko-run-hooks.sh"))
+
+    def test_bko_jobs_fall_where_meant(self):
+        # The ISO's installer's job names (x/usr/share/deepin-installer/tools/hooks).
+        before = ["00_print_system_info.job", "02_parted_manager.job", "03_format_specified_disk.job", "08_setup_system.job",
+                  "09_ostree_sys_init.job", "10_ostree_persistent_init.job", "13_mount_persistent.job",
+                  "14_mount_bind_device.job", "15_setup_chroot_hooks.job", "16_copy_edition_repository.job"]
+        user = ["00_print_syste_info.job", "02_setup_user_info.job", "08_setup_timezone.job", "10_setup_system.job",
+                "14_cleanup_system.job"]
+        for name in ("02_zz_bko_scrub.job", "14_zz_bko_target.job"):
+            self.assertIn(f'hooks/before_chroot/{name}" <<', TEXT)
+        self.assertIn('hooks/user_config/01_bko_password.job" <<', TEXT)
+        o = self.qt_order(before + ["02_zz_bko_scrub.job", "14_zz_bko_target.job"])
+        self.assertEqual(o.index("02_zz_bko_scrub.job"), o.index("02_parted_manager.job") + 1)
+        self.assertEqual(o.index("14_zz_bko_target.job"), o.index("14_mount_bind_device.job") + 1)
+        self.assertLess(o.index("14_zz_bko_target.job"), o.index("15_setup_chroot_hooks.job"))
+        o = self.qt_order(user + ["01_bko_password.job"])
+        self.assertEqual(o.index("01_bko_password.job") + 1, o.index("02_setup_user_info.job"))
+        target = re.search(r'before_chroot/14_zz_bko_target\.job" <<\'EOF\'\n(.*?)^EOF$', TEXT, re.M | re.S).group(1)
+        self.assertIn("mount --bind /proc/cmdline /target/proc/cmdline", target)
+        self.assertIn("GRUB_DISABLE_OS_PROBER=true >/target/etc/default/grub.d/99-bko-no-os-prober.cfg", target)
+        self.assertIn('rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"', TEXT)
+        self.assertLess(TEXT.index("in_r bash /run/bko-run-hooks.sh"), TEXT.index('rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"'))
 
 
 class Kernel(Base):
@@ -276,6 +319,27 @@ class Tabs(Base):
         mine = re.search(r'grep -qxE "(\$1 UUID=[^"]*)"', function("crypttab_ok")).group(1).replace("$1", "luks_crypt0")
         theirs = re.search(r"echo '\^([^']*)\$'", function("want_crypttab", QTEXT)).group(1)
         self.assertEqual(mine, theirs)
+
+
+class Disks(Base):
+    def test_serial_is_matched_whole(self):
+        lsblk = "/dev/sda S7XMNF0Y787118\n/dev/sdb ABC\\x20DEF\n/dev/sdc \n/dev/nvme0n1 ABC\n"
+        self.assertEqual(self.out("serial_disks S7XMNF0Y787118", lsblk), "/dev/sda\n")
+        self.assertEqual(self.out("serial_disks ABC", lsblk), "/dev/nvme0n1\n")
+        self.assertEqual(self.out("serial_disks DEF", lsblk), "")
+        self.assertIn('lsblk -dnrpo NAME,SERIAL | serial_disks "$SERIAL"', TEXT)
+
+    def test_swaps_outside(self):
+        lsblk = ("/dev/nvme0n1  disk\n/dev/nvme0n1p1 vfat part\n/dev/nvme0n1p3 swap part\n/dev/sda  disk\n"
+                 "/dev/sda1 ext4 part\n/dev/sda2 swap part\n/dev/sda3  part\n/dev/zram0 swap disk\n/dev/dm-0 swap lvm\n")
+        self.assertEqual(self.out('swaps_outside "$(printf "/dev/nvme0n1\\n/dev/nvme0n1p1\\n/dev/nvme0n1p3")"', lsblk),
+                         "/dev/sda2\n")
+        self.assertEqual(self.out('swaps_outside "$(printf "/dev/sda\\n/dev/sda2")"', lsblk), "/dev/nvme0n1p3\n")
+
+    def test_fstab_swaps(self):
+        fstab = ("UUID=1 / ext4 rw 0 1\n# UUID=9 none swap sw 0 0\nUUID=2 none swap defaults,pri=-1 0 0\n"
+                 "/dev/mapper/vg1-SWAP none swap sw 0 0\n/persistent/home /home none defaults,bind 0 0\n")
+        self.assertEqual(self.out("fstab_swaps", fstab), "UUID=2\n/dev/mapper/vg1-SWAP\n")
 
 
 class Passphrase(Base):
@@ -319,12 +383,28 @@ class Guards(unittest.TestCase):
         c = self.code()
         erase = c.index("wipefs -a")
         for guard in ("disks have serial $SERIAL", "is a USB disk", "something on $DISK is mounted",
-                      "the disk to erase", "SHA-256 is $sum"):
+                      "the disk to erase", "SHA-256 is $sum", "swap partitions on other disks",
+                      "isn't filesystem.squashfs then filesystem-extra.squashfs", "live root isn't deepin",
+                      "has no deepin-installer", "has no time zone", "kernel in /usr/lib/modules and /boot",
+                      "not the ISO this was written for", "copied no oem hook", "has no before_chroot, ostree or user_config",
+                      "DI_PARTITION_CONFIG is", "DI_APT_SOURCE_DEB is", 'cp "$DEBS"/*.deb', "stacked device"):
             self.assertLess(c.index(guard), erase, guard)
+        self.assertLess(erase, c.index("in_r bash /run/bko-run-hooks.sh"))
+
+    def test_only_the_disk_and_its_partitions_are_wiped(self):
+        c = self.code()
+        self.assertIn("""awk '$2 != "disk" && $2 != "part" { print $1 }'""", c)
+        self.assertLess(c.index("vgchange -an \"$vg\""), c.index("stacked device"))
+
+    def test_installed_swaps_are_the_disks(self):
+        c = self.code()
+        self.assertIn('for spec in $(fstab_swaps <"$T/etc/fstab"); do', c)
+        self.assertIn("isn't on $DISK\"", c)
 
     def test_no_kill_by_name(self):
         self.assertNotRegex(self.code(), r"\b(pkill|killall|pgrep)\b")
-        self.assertNotRegex(QTEXT, r"^[^#]*\b(pkill|killall|pgrep)\b")
+        self.assertNotRegex(QTEXT, r"(?m)^[^#\n]*\b(pkill|killall|pgrep)\b")
+        self.assertRegex("x\n  pkill -f y\n", r"(?m)^[^#\n]*\b(pkill|killall|pgrep)\b")
 
     def test_cleanup_closes_the_volume(self):
         fn = function("cleanup")
@@ -335,8 +415,16 @@ class Guards(unittest.TestCase):
     def test_passphrase_scrubbed_and_checked(self):
         c = self.code()
         self.assertIn('deepin-installer-config set "/target$CONF" "" DI_CRYPT_PASSWORD ""', c)
-        self.assertLess(c.index("DI_CRYPT_PASSWORD \"\""), c.index("the passphrase is in: $leaks"))
+        self.assertLess(c.index("DI_CRYPT_PASSWORD \"\""), c.index("is in: $leaks"))
         self.assertNotIn('$(cat "$KEY")', c)
+
+    def test_leak_check_covers_the_ostree_repos_and_the_password(self):
+        c = self.code()
+        self.assertIn('"$T/ostree" "$T/persistent/ostree"', c)
+        leak = c[c.index('(umask 077; {'):c.index('>"$W/leak")')]
+        self.assertIn('tr -d \'\\n\' <"$pwfile"', leak)
+        self.assertIn('if [[ $LUKS == yes ]]; then cat "$KEY"', leak)
+        self.assertNotIn("if [[ $LUKS == yes ]]; then\n    # The passphrase", TEXT)
 
 
 class Scripts(unittest.TestCase):
@@ -363,6 +451,23 @@ class Scripts(unittest.TestCase):
         self.assertIn("cmp-run.sh --reserve 10 16", QTEXT)
         self.assertIn("WEAR_TAG=deepin:rehearse", QTEXT)
         self.assertIn("pick-host --reserve 10 16", QTEXT)
+
+    def test_rehearsal_layout_checks(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn('grep -qE "(^| )root=UUID=$r( |\\$)" /proc/cmdline && grep -qE "(^| )persistent=UUID=$p( |\\$)" /proc/cmdline &&', code)
+        self.assertIn('test "$(findmnt -no UUID /persistent)" = "$p"', code)
+        self.assertIn("pvs --noheadings -o vg_name /dev/mapper/luks_crypt0", code)
+        self.assertNotRegex(code, r"_dde_data;\n")
+
+    def test_rehearsal_locked_control_and_cleanup(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("vm locked drive", code)
+        self.assertIn('if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi', code)
+        self.assertLess(code.index("vm deepin drive"), code.index("vm locked drive"))
+        self.assertNotIn("typer locked", code)
+        tail = code[code.rindex('if ((${#fails[@]})); then echo "FAILED'):]
+        self.assertIn('rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"', tail)
+        self.assertLess(tail.index("rm -f"), tail.index("echo PASS"))
 
     def test_rehearsal_ssh_is_timed(self):
         self.assertIn('timeout --foreground "${ON_TIMEOUT:-900}" ssh', function("on", QTEXT))

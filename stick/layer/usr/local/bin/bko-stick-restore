@@ -1,11 +1,11 @@
 #!/bin/bash
 # BackOtter rescue stick: restore this machine from the backup on the stick.
 #
-# Usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID]
-#                          [--map SRC=DEV]... [--key-file NAME=FILE]...
+# Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
+#                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
 #                          [--passphrase-file FILE]... [--dry-run]
-#        (as root: from the stick's shell, menu item 6 or the GRUB entry;
-#        docs/design/stick-restore-boot.md)
+#        (as root: from the stick's shell, menu item 6 or the GRUB entries;
+#        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
 # The restore half of bko-stick-backup.  It finds this machine's backup on the
 # stick's partition 4 (BKOBACKUP) by the serials of the disks it was made on,
@@ -14,12 +14,24 @@
 # boot loader.  Then it compares the restored files with the backup by their
 # metadata (names, types, sizes, modes, owners, mtimes).
 #
+#   --any-disk            "Restore this PC" (bko.restore, menu item 6;
+#                         boot-menu.md): the backups on this stick and on
+#                         every other disk with a BackOtter backup partition
+#                         (backotter-backup.json at the top of a btrfs, XFS
+#                         or ext2/3/4), listed with this stick's first, and
+#                         the one picked is restored as below.  None found:
+#                         Enter looks again (run from RAM, the stick may be
+#                         pulled and the disk with the backup plugged in),
+#                         m goes back to the menu (exit 4).  The stick may be
+#                         missing (run from RAM, or a CD); the disk holding
+#                         the backup is never a target
 #   --password-file FILE  the backup's password, from a file in RAM (tmpfs):
 #                         for test benches.  Without it the password is typed,
 #                         3 tries
 #   --machine ID          restore the folder backotter/machines/ID (or an old
 #                         stick's backups/machines/ID), instead of the one made
-#                         on this PC's disks (or the list)
+#                         on this PC's disks (or the list); with --any-disk,
+#                         the first such folder found (this stick's first)
 #   --snapshot ID         restore this snapshot (its ID, or the start of it),
 #                         instead of the newest (or the question)
 #   --map SRC=DEV         the backup's disk SRC (its name in layout.json) goes
@@ -37,7 +49,8 @@
 #
 # The questions, each a line read from standard input, in this order, and
 # only when needed: which machine (several backups, or none made on this
-# PC's disks); the password; the newest backup or an older one (o);
+# PC's disks; with --any-disk always, Enter taking the only one or the only
+# one made on this PC's disks); the password; the newest backup or an older one (o);
 # DEGRADED, for a backup of a degraded array or pool with too few disks here
 # to make it whole; for each disk of the backup that isn't here, which disk
 # takes it; each encrypted volume's passphrase; ERASE.
@@ -76,7 +89,8 @@
 # Exit status: 0 PASS (or a dry run's end); 1 refused or stopped before
 # anything was written; 2 failed after erasing began: the disks may have been
 # erased and won't start as they are; 3 restored, boot loader set up, but a
-# check after (the compare with the backup, or load's status) failed.
+# check after (the compare with the backup, or load's status) failed; 4
+# (--any-disk) no backup found, and m asked for the menu: nothing was written.
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -89,6 +103,10 @@ LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-rest
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json FIT_PCT=50
 PROFILE= PW= PW_OURS=no DRY=no ERASING=no BK_MNT=no LOADED=no OWN_MNT=no
 OPT_MACHINE= OPT_SNAP=
+# --any-disk: the filesystem the backup is read from, its type and disk, and
+# how messages name where it is (the stick's words without it).
+ANY=no TO_MENU=no BKDEV= BKFS= BKDISK= BKON="this stick" BKPART="the stick's partition $PARTNO" BKTHING="the stick"
+FOUND=() FOUND_TEXT=() FOUND_MATCH=()
 KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
@@ -97,9 +115,10 @@ FIT=no ONLY_DISK=no
 SRCS=() TARGETS=() OTHER=() LOAD=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --any-disk) ANY=yes; shift ;;
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
         --machine) [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._-]{1,64}$ && $2 != .* ]] || usage; OPT_MACHINE=$2; shift 2 ;;
         --snapshot) [[ $# -ge 2 && $2 =~ ^[0-9a-f]{1,64}$ ]] || usage; OPT_SNAP=$2; shift 2 ;;
@@ -216,9 +235,11 @@ machine_layout() {
     echo "$best"
 }
 
-# machine_dir ID: the machine's folder, the one layout's first.
+# machine_dir ID: the machine's folder, the one layout's first: in the
+# filesystem at BK, or TOPDIR while scan_backups looks in one.
 machine_dir() {
-    if [[ -e $BK/backotter/machines/$1/repo/config ]]; then echo "$BK/backotter/machines/$1"; else echo "$BK/backups/machines/$1"; fi
+    local top=${TOPDIR:-$BK}
+    if [[ -e $top/backotter/machines/$1/repo/config ]]; then echo "$top/backotter/machines/$1"; else echo "$top/backups/machines/$1"; fi
 }
 
 # machine_rest ID: "newest backup DATE; disks: ..."
@@ -362,6 +383,189 @@ snap_text() {
         esac
     done
     [[ -z $t ]] || echo " ($t)"
+}
+
+# ---- Any disk (--any-disk: docs/design/boot-menu.md, "Restore this PC") ----------
+
+# fs_opts FS: how a filesystem that may hold backups is mounted to look in it
+# and to read them: read-only, nothing replayed (no journal or log), no device
+# node or program off it.  False for a type it isn't looked in.
+fs_opts() {
+    case $1 in
+        btrfs) echo ro,rescue=nologreplay,nodev,nosuid,noexec ;;
+        ext2 | ext3 | ext4 | xfs) echo "$(ro_opts "$1"),nodev,nosuid,noexec" ;;
+        *) return 1 ;;
+    esac
+}
+
+# from_ram: run from RAM (toram): /cdrom is casper's tmpfs copy.
+from_ram() { [[ $(findmnt -nro FSTYPE /cdrom 2>/dev/null) == tmpfs ]]; }
+
+# stick_here: whether the stick this system started from is plugged in: the
+# live medium is a partition (live_medium: run from RAM, the one the command
+# line names, with this system's image).  Not run from RAM with the stick
+# pulled, nor on a CD.
+stick_here() {
+    local medium
+    medium=$(live_medium 2>/dev/null) && [[ -n $medium ]] || return 1
+    [[ -n $(lsblk -no PKNAME "$medium" 2>/dev/null | head -n 1) ]]
+}
+
+# stick_look: STICK and CONFIG_DEV when the stick is plugged in (find_stick,
+# one_stick's refusals and all), its BACKOTTER mounted read-only at CFG for
+# the tools; neither when it isn't.  Looked at again before each scan: run
+# from RAM, the stick may be pulled, or plugged in again, at the "No backups
+# found" question.
+stick_look() {
+    if [[ -n $STICK ]] && ! stick_here; then
+        say "the stick (/dev/$STICK) is no longer plugged in"
+        ! findmnt -rn "$CFG" >/dev/null || umount "$CFG" 2>/dev/null || umount -l "$CFG" 2>/dev/null
+        STICK= CONFIG_DEV=
+    fi
+    if [[ -z $STICK ]] && stick_here; then
+        find_stick
+        OWN_MNT=yes
+        mount -t vfat -o ro "$CONFIG_DEV" "$CFG" || die "can't mount $CONFIG_DEV at $CFG"
+    fi
+    [[ -n $STICK ]] || say "no stick: this system runs from RAM with the stick it started from unplugged, or from a CD; looking on the other disks"
+}
+
+# scan_backups: every finished backup on every disk, into FOUND ("device<TAB>
+# fstype<TAB>disk<TAB>machine" each), FOUND_TEXT (its line in the list) and
+# FOUND_MATCH (yes when it was made on this PC's disks, by their serials):
+# this stick's first, the machine its restorable.json names first of them,
+# then the other disks' in the kernel's order.  A filesystem holds backups
+# when backotter-backup.json is at its top (bko-stick-backup's marker; a
+# rescue disk such as mybig512 has one too), in the one layout's folders or
+# an old stick's; a machine folder counts once its README.txt is written (its
+# backup was read back and checked), as on the stick.  Each btrfs, XFS or
+# ext2/3/4 is mounted read-only at PROBE, nothing replayed, and unmounted at
+# once; one mounted already is read where it is.  Nothing is written.
+scan_backups() {
+    local disks=() d name type dev fs uuid seen=" " top ours lead f md m ids where label match TOPDIR=
+    FOUND=() FOUND_TEXT=() FOUND_MATCH=()
+    ! command -v udevadm >/dev/null || udevadm settle -t 10 >/dev/null 2>&1
+    find_disks
+    [[ -z $STICK ]] || disks=("$STICK")
+    while read -r name type; do
+        [[ $type == disk && $name != "$STICK" ]] || continue
+        real_disk "$name" && disks+=("$name")
+    done < <(lsblk -dnro NAME,TYPE 2>/dev/null)
+    for d in ${disks[@]+"${disks[@]}"}; do
+        while read -r dev type; do
+            [[ $type == part || $type == disk ]] || continue
+            fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null)
+            fs_opts "$fs" >/dev/null || continue
+            if [[ $fs == btrfs ]]; then
+                # A btrfs on more than one device: looked in once.
+                uuid=$(blkid -p -s UUID -o value "$dev" 2>/dev/null)
+                [[ -z $uuid || $seen != *" $uuid "* ]] || continue
+                [[ -z $uuid ]] || seen+="$uuid "
+            fi
+            top=$(findmnt -rn -S "$dev" -o TARGET 2>/dev/null | head -n 1) ours=no
+            if [[ -z $top ]]; then
+                if ! mount -t "$fs" -o "$(fs_opts "$fs")" "$dev" "$PROBE" 2>>"$LOG"; then
+                    say "$dev ($fs): can't be mounted read-only to look in; left out"
+                    continue
+                fi
+                top=$PROBE ours=yes
+            fi
+            if [[ -f $top/$MARK ]]; then
+                TOPDIR=$top ids=() lead=
+                [[ $d != "$STICK" || ! -f $top/restorable.json ]] || lead=$(json_get "$top/restorable.json" machine 2>/dev/null)
+                for f in "$top"/backotter/machines/*/README.txt "$top"/backups/machines/*/README.txt; do
+                    md=${f%/README.txt}
+                    m=${md##*/}
+                    [[ -f $f && $m =~ ^[A-Za-z0-9._-]{1,64}$ && $m != .* && " ${ids[*]:-} " != *" $m "* ]] || continue
+                    [[ -f $(machine_layout "$md") && -f $md/repo/config ]] || continue
+                    if [[ -n $lead && ${md#"$top"/} == "$lead" ]]; then ids=("$m" ${ids[@]+"${ids[@]}"}); else ids+=("$m"); fi
+                done
+                if [[ $d == "$STICK" ]]; then
+                    where="this stick"
+                else
+                    label=$(blkid -p -s LABEL -o value "$dev" 2>/dev/null | tr -cd '[:print:]' | cut -c1-32)
+                    where="$(disk_words "/dev/$d"), ${dev#/dev/} ($fs${label:+, labelled $label})"
+                fi
+                for m in ${ids[@]+"${ids[@]}"}; do
+                    match=no
+                    matches "$(machine_layout "$(machine_dir "$m")")" && match=yes
+                    FOUND+=("$dev"$'\t'"$fs"$'\t'"$d"$'\t'"$m")
+                    FOUND_TEXT+=("$(machine_text "$m" | tr -cd '[:print:]')$([[ $match == no ]] || echo ", made on this PC's disks"); on $where")
+                    FOUND_MATCH+=("$match")
+                    say "found: $m on $dev ($fs, disk $d); made on this PC's disks: $match"
+                done
+                TOPDIR=
+            fi
+            [[ $ours == no ]] || umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
+        done < <(lsblk -lnpro NAME,TYPE "/dev/$d" 2>/dev/null)
+    done
+}
+
+# choose_backup: the backup to restore, from scan_backups' list: --machine's
+# (the first found of that name), else the one picked (Enter: the only one,
+# or the only one made on this PC's disks).  None found: the question, which
+# looks again on Enter (run from RAM, the stick may be pulled and the disk
+# with the backup plugged in), m back to the menu (exit 4).  Then MID, and
+# its filesystem mounted read-only at BK as partition 4 is; its disk, unless
+# it is the stick, goes in HOLD_DISKS (never a target).
+choose_backup() {
+    local a i def= n=0 top d
+    while :; do
+        stick_look
+        scan_backups
+        [[ ${#FOUND[@]} -eq 0 ]] || break
+        say "no backups found"
+        echo
+        echo "No backups found on this stick or any other disk.  Plug in the disk that holds one and press Enter, or m for the menu"
+        ! from_ram || echo "Running from RAM: you may unplug the stick now, to plug the disk in where it was."
+        read -r -p "Enter: look again   m: menu " a || die "no answer"
+        say "answer: $a"
+        case $a in
+            m | M) TO_MENU=yes REASON="no backup found: back to the menu; nothing was changed"; say "$REASON"; exit 1 ;;
+        esac
+    done
+    if [[ -n $OPT_MACHINE ]]; then
+        PICK=
+        for i in "${!FOUND[@]}"; do
+            [[ ${FOUND[$i]##*$'\t'} == "$OPT_MACHINE" ]] && { PICK=$i; break; }
+        done
+        [[ -n $PICK ]] || die "--machine $OPT_MACHINE: no disk holds a finished backup of that name"
+    else
+        if [[ ${#FOUND[@]} -eq 1 ]]; then
+            def=1
+        else
+            for i in "${!FOUND_MATCH[@]}"; do
+                [[ ${FOUND_MATCH[$i]} == yes ]] && { n=$((n + 1)); def=$((i + 1)); }
+            done
+            [[ $n -eq 1 ]] || def=
+        fi
+        echo
+        if [[ -n $STICK ]]; then echo "The backups found, this stick's first:"; else echo "The backups found:"; fi
+        menu "$def" "${FOUND_TEXT[@]}"
+    fi
+    IFS=$'\t' read -r BKDEV BKFS BKDISK MID <<<"${FOUND[$PICK]}"
+    say "the backup to restore: $MID, on $BKDEV ($BKFS, disk $BKDISK)"
+    top=$(findmnt -rn -S "$BKDEV" -o TARGET 2>/dev/null | head -n 1)
+    if [[ -n $top ]]; then
+        # Mounted already (from a shell, say): read through a read-only bind.
+        run mount --bind "$top" "$BK" || die "can't bind $top ($BKDEV, mounted already) at $BK"
+        BK_MNT=yes
+        run mount -o remount,bind,ro "$BK" || die "can't make the bind of $top at $BK read-only"
+    else
+        run mount -t "$BKFS" -o "$(fs_opts "$BKFS")" "$BKDEV" "$BK" || die "can't mount $BKDEV read-only (unplugged since it was listed?)"
+        BK_MNT=yes
+    fi
+    [[ -f $BK/$MARK ]] || die "$BKDEV has no $MARK now"
+    d=$(machine_dir "$MID")
+    [[ -f $d/README.txt && -f $(machine_layout "$d") && -f $d/repo/config ]] || die "$BKDEV holds no finished backup $MID now"
+    MACHINES=("$MID")
+    if [[ $BKDISK != "$STICK" ]]; then
+        # shellcheck disable=SC2034  # HOLD_DISKS is bko-stick-lib's (find_disks)
+        HOLD_DISKS=("$BKDISK")
+        BKON=$(disk_words "/dev/$BKDISK")
+        BKPART="$BKDEV on $(disk_words "/dev/$BKDISK")"
+        BKTHING="the disk"
+    fi
 }
 
 # ---- Stacked backups (docs/design/stick-stacks.md, S5) -------------------------
@@ -638,7 +842,7 @@ finish() {
             elif [[ $LOADED == yes ]]; then
                 say "The disks ($(targets_text)) were erased and restored, and their boot loader set up, but the check after failed: read compare-unexpected.txt and the log in $WORK before trusting them."
             else
-                say "The disks ($(targets_text)) may have been erased, and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in ${MREL:-backotter/machines/$MID} on the stick's partition $PARTNO."
+                say "The disks ($(targets_text)) may have been erased, and the restore didn't finish: they won't start as they are.  Run the restore again, or restore by hand: README.txt in ${MREL:-backotter/machines/$MID} on $BKPART."
             fi
             ;;
     esac
@@ -656,6 +860,7 @@ finish() {
     case $RESULT in PASS | DRY) exit 0 ;; esac
     [[ $LOADED == yes ]] && exit 3
     [[ $ERASING == yes ]] && exit 2
+    [[ $TO_MENU == no ]] || exit 4
     exit 1
 }
 
@@ -691,6 +896,16 @@ done
 
 # ---- 1. The stick, and its backups ------------------------------------------------
 
+if [[ $ANY == yes ]]; then
+step "finding the backups on this stick and every other disk"
+for d in "$CFG" "$BK" "$PROBE"; do
+    mkdir -p "$d"
+    ! findmnt -rn "$d" >/dev/null || die "$d is already mounted; reboot the stick and try again"
+done
+! findmnt -rn "$TGT" >/dev/null || die "$TGT is mounted (an earlier restore's?); reboot the stick and try again"
+run lsblk -o NAME,SIZE,TYPE,TRAN,RM,RO,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MODEL,SERIAL
+choose_backup
+else
 step "finding the stick"
 find_stick
 for d in "$CFG" "$BK" "$PROBE"; do
@@ -720,6 +935,7 @@ for f in "$BK"/backotter/machines/*/README.txt "$BK"/backups/machines/*/README.t
 done
 [[ ${#MACHINES[@]} -gt 0 ]] || nobackup "partition $PARTNO has no finished backup"
 say "finished backups: ${MACHINES[*]}"
+fi
 
 step "the tools"
 copy_tools "$CFG"
@@ -734,7 +950,9 @@ find_disks
 [[ ${#INTERNAL[@]} -ge 1 ]] || die "found no internal disk to restore onto"
 [[ ${#EXTERNALS[@]} -eq 0 ]] || say "left alone: ${EXTERNALS[*]} (on USB or an SD card)"
 for d in "${INTERNAL[@]}"; do say "$d: $(disk_words "/dev/$d"); serials: $(serials_of "$d" | tr '\n' ' ')"; done
-if [[ -n $OPT_MACHINE ]]; then
+if [[ $ANY == yes ]]; then
+    :   # picked from the list of every disk's backups (choose_backup)
+elif [[ -n $OPT_MACHINE ]]; then
     [[ " ${MACHINES[*]} " == *" $OPT_MACHINE "* ]] ||
         die "--machine $OPT_MACHINE: the stick has no finished backup of that name (it has: ${MACHINES[*]})"
     MID=$OPT_MACHINE
@@ -768,7 +986,7 @@ REPO=$MDIR/repo
 IFS=$'\t' read -r HOST OS < <(machine_id "$MID")
 [[ $HOST != - ]] || HOST=
 say "the backup: folder $MID: $(machine_text "$MID")"
-printf '\nThe backup of %s (%s) on this stick: %s.\n' "${HOST:-this PC}" "$OS" "$(machine_rest "$MID")" | tee -p -a "$LOG"
+printf '\nThe backup of %s (%s) on %s: %s.\n' "${HOST:-this PC}" "$OS" "$BKON" "$(machine_rest "$MID")" | tee -p -a "$LOG"
 
 # ---- 3. The password, and which backup --------------------------------------------
 
@@ -870,7 +1088,7 @@ else
     if [[ $UNCONFIRMED == yes && $NEWLAYOUT == yes ]]; then
         echo "None of this machine's backups passed its read-back check (each is marked unchecked): its files may still be good."
     elif [[ $UNCONFIRMED == yes ]]; then
-        echo "This backup's read-back check can't be confirmed: the stick doesn't record which backup passed it."
+        echo "This backup's read-back check can't be confirmed: $BKTHING doesn't record which backup passed it."
     fi
     if [[ ${#SNAPS[@]} -gt 1 ]]; then
         read -r -p "Enter: restore it   o: another one " a || die "no answer"
@@ -1229,7 +1447,11 @@ STEP="waiting for confirmation"
          f && /^#   / { print "  " substr($0, 5); next }
          f { exit }' "$WORK/plan.txt"
     echo
-    echo "The stick and any other disk are not written to.  The whole plan: $WORK/plan.txt"
+    if [[ $ANY == yes && $BKDISK != "$STICK" ]]; then
+        echo "Neither ${STICK:+the stick, }the disk holding the backup ($BKDEV) nor any other disk is written to.  The whole plan: $WORK/plan.txt"
+    else
+        echo "The stick and any other disk are not written to.  The whole plan: $WORK/plan.txt"
+    fi
 } | tee -p -a "$LOG"
 if [[ $DRY == yes ]]; then
     STEP=done RESULT=DRY REASON=

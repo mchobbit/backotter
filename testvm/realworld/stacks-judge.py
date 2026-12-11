@@ -10,6 +10,7 @@ run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the rec
   boot O  GUEST's disks (overlays) beside a stick, opened read-only by OLD's `bko-holt source
           open` and dumped in a chroot as bko-stick-lib's chroot_dump does (dump-src-oldopen),
           closed; how many bytes each overlay took is logged (an md bitmap's rewrite: F2/E1);
+          refused on uncovered ESPs alone (F1), opened again with --allow-uncovered (F8);
   boot A  the same with NEW: the source recorded (fsmeta-src, the ESP copies' records
           fsmeta-src-esp-KEY, dump-src), closed, then bko-stick-backup's first backup of
           GUEST (stick-backup-qemu.py's stack_run: NEW on the stick, this checkout's
@@ -90,6 +91,7 @@ def load(name: str, path: str):
 # /run/jrec/out, closed again.  FSMETA=1: fsmeta.py of the tree and of each ESP copy
 # mounted outside it ("extra" entries with "at"), before the chroot dump.
 RECORD = r"""set -u
+OU='@ONLY_UNCOVERED@'
 J=/run/jrec; O=$J/out; mkdir -p -m 700 $J $O $J/bin
 findmnt -rn $J/bin >/dev/null || mount -t tmpfs -o mode=700,size=256M tmpfs $J/bin
 install -m 755 /tmp/jrec-holt $J/bin/bko-holt
@@ -99,6 +101,13 @@ for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks=
 keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
 $H --version | head -n 1
 $H source open $disks $keys --altroot $S --json >$O/open-$L.json; rc=$?
+if [ $rc -ne 0 ] && [ RETRY = 1 ] && python3 -c "$OU" $O/open-$L.json; then
+    # Refused on uncovered ESPs alone (OLD and a root whose /run has contents, F1/F8):
+    # the layout is still a baseline, so open again listing them instead.
+    mv $O/open-$L.json $O/open-$L-refused.json
+    echo "open-refused=$rc (uncovered only: again with --allow-uncovered)"
+    $H source open $disks $keys --altroot $S --allow-uncovered --json >$O/open-$L.json; rc=$?
+fi
 echo "open=$rc"
 if [ $rc -eq 0 ]; then
     if [ FSMETA = 1 ]; then
@@ -127,6 +136,24 @@ else
 fi
 $H source close --json >$O/close-$L.json; echo "close=$?"
 """
+
+# Exit 0 when the open document (argv[1]) was refused and every refusal is "uncovered".
+# No single quotes: it goes into RECORD inside '...'.
+ONLY_UNCOVERED_PY = """import json, sys
+try:
+    r = json.load(open(sys.argv[1])).get("refused") or []
+except Exception:
+    sys.exit(1)
+sys.exit(0 if r and all(x.get("code") == "uncovered" for x in r) else 1)
+"""
+
+
+def record_script(label: str, fsmeta: bool, uncovered_retry: bool = False) -> str:
+    """RECORD for LABEL.  UNCOVERED_RETRY (boot O, OLD's open only): a refusal on uncovered
+    ESPs alone is opened again with --allow-uncovered, the refusal kept as open-LABEL-refused."""
+    assert "'" not in ONLY_UNCOVERED_PY
+    return (RECORD.replace("LABEL", label).replace("FSMETA", "1" if fsmeta else "0")
+            .replace("RETRY", "1" if uncovered_retry else "0").replace("@ONLY_UNCOVERED@", ONLY_UNCOVERED_PY))
 
 
 def run(a: argparse.Namespace) -> int:
@@ -171,7 +198,7 @@ def run(a: argparse.Namespace) -> int:
         subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), *files,
                         "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
 
-    def record(vm, label: str, holt: str, fsmeta: bool) -> bool:
+    def record(vm, label: str, holt: str, fsmeta: bool, uncovered_retry: bool = False) -> bool:
         """The BKOS disks opened by HOLT, recorded as LABEL, the files fetched to OUT_DIR."""
         tmp = f"{w}/jrec-holt"
         shutil.copy(holt, tmp)
@@ -179,7 +206,7 @@ def run(a: argparse.Namespace) -> int:
         subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), tmp,
                         "backotter@127.0.0.1:/tmp/jrec-holt"], check=True, capture_output=True)
         os.remove(tmp)
-        r = vm.root(RECORD.replace("LABEL", label).replace("FSMETA", "1" if fsmeta else "0"), 7200)
+        r = vm.root(record_script(label, fsmeta, uncovered_retry), 7200)
         with open(f"{a.out}/record-{label}.out", "w") as f:
             f.write(r.stdout + r.stderr)
         want = ["open", "dump", "close"] + (["fsmeta"] if fsmeta else [])
@@ -204,7 +231,7 @@ def run(a: argparse.Namespace) -> int:
             if step("boot O", vm.wait_ssh(), "the stick boots"):
                 vm.inject()
                 q.put_keys(vm, gdir)
-                ok &= record(vm, "src-oldopen", holts["old"], fsmeta=False)
+                ok &= record(vm, "src-oldopen", holts["old"], fsmeta=False, uncovered_retry=True)
         finally:
             vm.stop()
         writes = {i: q.own_data(p) for i, p in ov.items()}
@@ -413,6 +440,10 @@ def compare(a: argparse.Namespace) -> int:
     # the disks in serial order, device numbers, udev links and the recording boot's own
     # firmware and command line left out): the stick that recorded them is not the source.
     import tempfile
+    if os.path.exists(os.path.join(out, "open-src-oldopen-refused.json")):
+        res["oldopen_allow_uncovered"] = True
+        print("info dump src-oldopen: OLD refused the source on uncovered ESPs alone (F1) and opened it again with "
+              "--allow-uncovered: a baseline for the layout, none for the ESP copies")
     tmp = tempfile.mkdtemp(prefix="stacks-judge-")
     pre: set[str] = set()
     for name, x, y in (("dump src old", "src", "old"), ("dump src new", "src", "new"), ("dump old new", "old", "new"),

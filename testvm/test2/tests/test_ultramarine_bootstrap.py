@@ -376,6 +376,11 @@ class SmallFiles(Base):
         self.assertIn('os.getxattr(p, "security.selinux", follow_symlinks=False)', TEXT)
         self.assertIn('live setfiles -c "$POL" -r "$SYSROOT" -0 -f - "$FC"', TEXT)
         self.assertIn('[[ $n == 0 ]] || die "$n files still have no SELinux label"', TEXT)
+        # The last count goes through the policy's <<none>> check, against
+        # the pristine image, bound again for it and unbound after.
+        self.assertIn('live python3 -I -c "$POLICY_BLAMES_PY" "$SYSROOT" /tmp/bko-erofs "$FC"', TEXT)
+        last = TEXT[TEXT.index('POLICY_BLAMES_PY" "$SYSROOT"'):TEXT.index('files still have no SELinux label"')]
+        self.assertIn('umount "$L/tmp/bko-erofs"', last)
 
 
 class Passphrase(Base):
@@ -400,6 +405,99 @@ class Passphrase(Base):
             self.assertEqual(rc, 1, p)
             self.assertIn(want, out)
             self.assertNotIn(p.decode("latin-1"), out.replace("ultramarine-bootstrap:", ""))
+
+
+class PolicyBlames(unittest.TestCase):
+    """The last label check, POLICY_BLAMES_PY, run in-process against a
+    stand-in for libselinux's selabel (the file_contexts lines, the last
+    match winning) and for the security.selinux xattrs (no SELinux here).
+    The second QEMU rehearsal stopped on /var/lib/nfs/rpc_pipefs: the
+    policy gives it <<none>> (restorecon leaves it alone) and the image
+    (KIWI's build) has no label on it either, so it stays as the image has
+    it; anything else still without a label stops the run."""
+
+    FC = ["/.*\tsystem_u:object_r:default_t:s0",
+          "/\tsystem_u:object_r:root_t:s0",
+          "/etc(/.*)?\tsystem_u:object_r:etc_t:s0",
+          "/var/tmp/.*\t<<none>>",
+          "/var/lib/nfs(/.*)?\tsystem_u:object_r:var_lib_nfs_t:s0",
+          "/var/lib/nfs/rpc_pipefs(/.*)?\t<<none>>"]
+
+    @staticmethod
+    def snippet():
+        m = re.search(r"^POLICY_BLAMES_PY='(.*?)'$", TEXT, re.M | re.S)
+        assert m, "no POLICY_BLAMES_PY in the script"
+        return m.group(1)
+
+    def run_check(self, root, image, labelled, paths):
+        import errno, io, sys, types
+        from unittest import mock
+        fc = Path(root).parent / "file_contexts"
+        fc.write_text("\n".join(self.FC) + "\n")
+        sel = types.ModuleType("selinux")
+        sel.SELABEL_CTX_FILE, sel.SELABEL_OPT_PATH = 0, 1
+        sel.selinux_opt = type("selinux_opt", (), {})
+
+        def selabel_open(backend, opt, n):
+            self.assertEqual((backend, opt.type, n), (0, 1, 1))
+            return [ln.split("\t") for ln in Path(opt.value).read_text().splitlines()]
+
+        def selabel_lookup(h, path, mode):
+            for rx, ctx in reversed(h):
+                if re.fullmatch(rx, path):
+                    if ctx == "<<none>>":
+                        break
+                    return [0, ctx]
+            raise OSError(errno.ENOENT, "none")
+        sel.selabel_open, sel.selabel_lookup = selabel_open, selabel_lookup
+
+        def getxattr(p, name, follow_symlinks=True):
+            self.assertEqual((name, follow_symlinks), ("security.selinux", False))
+            if not os.path.lexists(p):
+                raise OSError(errno.ENOENT, "missing")
+            if os.fsdecode(p) in labelled:
+                return b"system_u:object_r:etc_t:s0"
+            raise OSError(errno.ENODATA, "no label")
+        stdin = io.TextIOWrapper(io.BytesIO(b"".join(os.fsencode(p) + b"\0" for p in paths)))
+        stdout, stderr = io.TextIOWrapper(io.BytesIO()), io.StringIO()
+        with mock.patch.dict(sys.modules, {"selinux": sel}), mock.patch("os.getxattr", getxattr), \
+                mock.patch.object(sys, "argv", ["-c", str(root), str(image), str(fc)]), \
+                mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", stderr):
+            exec(compile(self.snippet(), "POLICY_BLAMES_PY", "exec"), {"__name__": "__main__"})
+        stdout.flush()
+        blamed = [os.fsdecode(b) for b in stdout.buffer.getvalue().split(b"\0") if b]
+        return blamed, stderr.getvalue()
+
+    def tree(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        root, image = d / "sysroot", d / "image"
+        for top in (root, image):
+            (top / "var/lib/nfs/rpc_pipefs").mkdir(parents=True)
+            (top / "var/tmp").mkdir(parents=True)
+            (top / "etc").mkdir()
+            (top / "etc/hosts").write_text("x\n")
+        return root, image
+
+    def test_rpc_pipefs_as_the_image_has_it(self):
+        root, image = self.tree()
+        p = str(root / "var/lib/nfs/rpc_pipefs")
+        blamed, err = self.run_check(root, image, set(), [p])
+        self.assertEqual(blamed, [])
+        self.assertEqual(err, "    /var/lib/nfs/rpc_pipefs: <<none>> in file_contexts, no label in the image: left so\n")
+
+    def test_what_else_stops_the_run(self):
+        root, image = self.tree()
+        (root / "var/tmp/made-here").write_text("")                  # <<none>>, but not from the image
+        (root / "var/lib/nfs/rpc_pipefs/x").mkdir()                   # <<none>>, the image has a file there
+        (image / "var/lib/nfs/rpc_pipefs/x").write_text("")
+        paths = [str(root), str(root / "etc/hosts"), str(root / "var/lib/nfs"), str(root / "var/tmp/made-here"),
+                 str(root / "var/lib/nfs/rpc_pipefs/x"), str(root / "var/lib/nfs/rpc_pipefs")]
+        # The image's rpc_pipefs labelled: the copy lost it, so it's blamed.
+        blamed, err = self.run_check(root, image, {str(image / "var/lib/nfs/rpc_pipefs")}, paths)
+        self.assertEqual(blamed, paths)
+        self.assertEqual(err, "")
 
 
 class Scripts(unittest.TestCase):

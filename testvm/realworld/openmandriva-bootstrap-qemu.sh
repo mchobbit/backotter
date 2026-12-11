@@ -405,7 +405,7 @@ if ((${#fails[@]} == 0)); then
                  cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits|Payload)|^Key Slot";
                  ls -la /boot /crypto_keyfile.bin; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub;
                  grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub2/grub.cfg; cat /proc/cmdline;
-                 lsinitrd /boot/initrd-$(uname -r).img | grep -E "crypto_keyfile|crypttab"; id tester; rpm -q spice-vdagent virtualbox-guest-additions;
+                 i=/boot/initrd-$(uname -r).img; { bsdtar -tf $i; /usr/lib/dracut/skipcpio $i | bsdtar -tf -; } | grep -E "crypto_keyfile|crypttab"; id tester; rpm -q spice-vdagent virtualbox-guest-additions;
                  grep -E "^\[|Session|User=" /etc/sddm.conf; cat /etc/locale.conf /etc/vconsole.conf /etc/default/keyboard /etc/timezone;
                  readlink /etc/localtime; systemctl list-unit-files --state=enabled --no-legend | head -n 60' >"$W/omv-facts-2.txt" 2>&1 || true
         cat "$W/omv-facts-2.txt" >>"$W/omv-facts.txt"
@@ -441,7 +441,7 @@ if ((${#fails[@]} == 0)); then
             on root "e='/boot/efi/EFI/$EFI_ID' && test -s \"\$e/grubx64.efi\" && cmp -s \"\$e/grubx64.efi\" /boot/efi/EFI/BOOT/bootx64.efi &&
                      test -z \"\$(find /boot/efi -iname 'shim*')\" && test -s /boot/efi/EFI/openmandriva/grub.efi"
         check "the initramfs /boot/initrd-K.img (600): the key file, crypttab" \
-            on root 'i=/boot/initrd-$(uname -r).img && test "$(stat -c %a "$i")" = 600 && l=$(lsinitrd "$i") &&
+            on root 'i=/boot/initrd-$(uname -r).img && test "$(stat -c %a "$i")" = 600 && l=$({ bsdtar -tf "$i"; /usr/lib/dracut/skipcpio "$i" | bsdtar -tf -; } 2>/dev/null; :) &&
                      grep -qE "(^|\s)crypto_keyfile\.bin$" <<<"$l" && grep -qE "(^|\s)etc/crypttab$" <<<"$l"'
         check "no installer or live session left: no calamares, no live user, no live sshd file; sddm Session=plasma, DefaultSession=plasma, no autologin user" \
             on root '! rpm -q calamares >/dev/null && ! rpm -q distro-release-installer >/dev/null && ! getent passwd live >/dev/null &&

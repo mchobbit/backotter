@@ -497,7 +497,7 @@ scan_backups() {
                 TOPDIR=
             fi
             [[ $ours == no ]] || umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
-        done < <(lsblk -lnpro NAME,TYPE "/dev/$d" 2>/dev/null)
+        done < <(lsblk -nrpo NAME,TYPE "/dev/$d" 2>/dev/null)
     done
 }
 

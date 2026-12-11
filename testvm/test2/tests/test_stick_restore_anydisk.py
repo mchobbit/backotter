@@ -73,7 +73,7 @@ if me == "lsblk":
     if s == "-dnro NAME,TYPE":
         for n in fx["order"]:
             print(n, disks[n].get("type", "disk"))
-    elif s.startswith("-lnpro NAME,TYPE /dev/"):
+    elif s.startswith("-nrpo NAME,TYPE /dev/"):   # not -l with -r: util-linux 2.41 refuses both
         n = a[-1][5:]
         print("/dev/" + n, disks[n].get("type", "disk"))
         for p in disks[n].get("parts", []):

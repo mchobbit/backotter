@@ -10,7 +10,12 @@ its default. The result is a stock installer-made system for BackShot1.
 through package_removal and stopped at the script's own image check, which
 was wrong (item 3 below). Rehearsal 4 (kaos-wt-run4, 2026-12-11) got past
 the initramfs, Limine and the NVRAM entry and stopped at the SSH step's
-`sshd -T` check, which was wrong too (item 6 below); not rerun since.
+`sshd -T` check, which was wrong too (item 6 below). Rehearsal 5
+(kaos-wt-run5, 2026-12-11) installed (`BKO-KAOS-INSTALL-OK`), but the
+installed disk never asked for its passphrase: a stock KaOS 2026.11
+"Encrypt system" install with Limine cannot unlock its root, on QEMU and on
+the Thinkpad alike ("The stock install does not unlock", below). Stopped
+there for the user's decision.
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -72,8 +77,9 @@ encrypted.
   and its loader `\limine\BOOTX64.EFI`; there is no `EFI/BOOT` fallback. The
   module then writes `/boot/limine/limine.conf`. Its two entries (normal and
   fallback) carry `quiet cryptdevice=UUID=U:luks-U root=/dev/mapper/luks-U
-  resume=/dev/mapper/luks-U rw`. dracut opens the volume through crypttab and
-  ignores `cryptdevice=`.
+  resume=/dev/mapper/luks-U rw`. dracut ignores `cryptdevice=`, and nothing
+  else on that line or in the images makes it open the volume: the system
+  this makes does not boot (below, "The stock install does not unlock").
 
 **Other modules, as the installer runs them:**
 
@@ -253,6 +259,74 @@ checks). Marked **(read)** below: confirmed from the ISO's files.
 9. **The ISO label:** `KAOS_YYYYMMDD`. **(read)** The first rehearsal
    passed this check.
 
+## The stock install does not unlock (rehearsal 5)
+
+**Seen (kaos-wt-run5, 2026-12-11, copland).** The install ended with
+`BKO-KAOS-INSTALL-OK`. The "kaos" boot loaded Boot0002 "KaOS with Limine
+Bootloader", Limine started the kernel, and then no passphrase prompt came:
+the typer's keys were echoed on the console, and SSH never answered.
+
+**Cause.** KaOS's dracut has no systemd module, so its crypt module (70crypt)
+does not read crypttab to find the volume. Its `parse-crypt.sh` writes the
+udev rule that queues `cryptroot-ask` only for `rd.luks.uuid=`,
+`rd.luks.partuuid=`, `rd.luks.serial=` or `rd.auto`; the image's
+`/etc/crypttab` is read by `cryptroot-ask` only once it runs. In host-only
+mode, `module-setup.sh` would put `rd.luks.uuid=luks-U` in
+`etc/cmdline.d/20-crypt.conf`, but only when `hostonly_cmdline` is yes. The
+installer's dracut module and the linux hook's `dracut-install` (both
+images) pass `--no-hostonly-cmdline`, so `etc/cmdline.d` is empty in both.
+The limine module writes `cryptdevice=`, which is mkinitcpio's and which
+dracut ignores. Nothing asks for the passphrase. dracut waits for
+`/dev/mapper/luks-U` for `rd.retry` (180 s), then cancels the resume wait
+and drops to its emergency shell. `resume=` is not the cause: its wait
+ends as soon as the volume is open. No plymouth is in the images
+(`cryptroot-ask`'s `type plymouth` fails), and the prompt would go to
+`/dev/console`.
+
+**Evidence** (an overlay of run 5's disk; `limine.conf` on the overlay's ESP
+given test entries; `rd.debug` with `console=ttyS0`):
+
+- Stock entry, `rd.debug console=tty0 console=ttyS0,115200 rd.shell` added,
+  `quiet` dropped. The trace of `30-parse-crypt.sh` shows `PARTUUID=`,
+  `SERIAL=`, `LUKS=` empty, `getargbool 0 rd.auto`, then straight to
+  `echo 'LABEL="luks_end"'`: an empty `70-luks.rules`. No `cryptroot-ask`
+  anywhere in the log. The initqueue loops on `devexists-/dev/mapper/luks-U`
+  until `dracut Warning: Could not boot.` and `/dev/mapper/luks-U does not
+  exist`. The fallback image traces the same.
+- The same, with `rd.luks.uuid=luks-U` added: the rule queues
+  `initqueue/settled/cryptroot-ask-nvme0n1p2.sh`, which runs
+  `/sbin/cryptroot-ask /dev/nvme0n1p2 luks-U 0` and waits in `cryptsetup
+  luksOpen -T5 -t 0 /dev/nvme0n1p2 luks-U` for the passphrase.
+- The installer's command line, unchanged but for `rd.luks.uuid=luks-U`,
+  with the rehearsal's typer (20, 30, 45 ... s): root's SSH answered 39 s
+  after power-on, `/` on `/dev/mapper/luks-U`. So the typer, the screen and
+  `resume=` are fine.
+- The installer's command line, unchanged, with the typer: the screen shows
+  each typed passphrase echoed, `dracut Warning: Cancelling resume
+  operation. Device not found.`, `Could not boot.`, `/dev/mapper/luks-U does
+  not exist`, `Dropping to debug shell.`, and the later rounds typed into
+  `dracut:/#` as commands. The serial log shows only the firmware's lines
+  (`quiet`, no `console=ttyS0`).
+
+**The Thinkpad.** Affected too. Nothing here depends on QEMU: the same
+installer writes the same `limine.conf` and the same images (the dracut
+module's and the hook's commands are checked against the ISO), and nvme is
+built in, so the disk is seen; nothing asks for it to be opened. A stock
+KaOS 2026.11 "Encrypt system" install with Limine would show a black screen
+for about three minutes and then dracut's emergency shell.
+
+**Not changed.** `kaos-bootstrap.sh` replays the installer faithfully, and
+BackShot1 needs a stock installer-made system, so it is left as it is; its
+header comment no longer says dracut opens the volume through crypttab. The
+choice is the user's. Ways out, none tried beyond the boot test above: add
+`rd.luks.uuid=luks-U` to both entries of `limine.conf` (the one fix
+proved to boot here; a deviation from the installer, which the rehearsal's
+`limine.conf` check and bs1-manifest's `KAOS_KEPT` would then hold), or
+`rd.auto` there, or a dracut drop-in that puts it in the images
+(`kernel_cmdline+=`; not checked against dracut 112's handling with
+`--no-hostonly-cmdline`). Not known: whether KaOS has fixed this upstream
+since 2026.11.
+
 ## Rehearsal (QEMU, on a KVM host)
 
 `kaos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]` (PORT 2997) runs on a
@@ -373,7 +447,9 @@ system):
     module reads `rd.luks.key=` from the kernel command line in
     `/boot/limine/limine.conf`, and bs1-adopt edits no limine.conf. An
     alternative is a crypttab key field that names the drive, if dracut's
-    `cryptroot-ask` honours it.
+    `cryptroot-ask` honours it. Either needs `cryptroot-ask` to run, which
+    the stock install never makes it do ("The stock install does not
+    unlock").
 - **bs1-manifest.** On a KaOS baseline (linux's `99-linux.hook` and
   `dracut-install` in it), `boot/limine/limine.conf` and
   `boot/limine/BOOTX64.EFI` are held to the baseline's bytes and mtimes
@@ -389,6 +465,8 @@ system):
 
 Still open:
 
+- The user's decision on the stock install that cannot unlock (above); the
+  rehearsal and the real run wait on it.
 - The guest's own os-release (the unit test's copy is the filesystem
   package's, not read from an installed system) and the installed hook
   script's text. Both are checked when the rehearsal first runs.

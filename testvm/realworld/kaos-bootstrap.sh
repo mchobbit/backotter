@@ -48,11 +48,16 @@
 # Limine Bootloader", loader \limine\BOOTX64.EFI: no EFI/BOOT fallback) and
 # writes /boot/limine/limine.conf, its kernel command line "quiet
 # cryptdevice=UUID=<U>:luks-<U> root=/dev/mapper/luks-<U>
-# resume=/dev/mapper/luks-<U> rw" (dracut opens the volume through crypttab;
-# cryptdevice= is mkinitcpio's and nothing reads it).
+# resume=/dev/mapper/luks-<U> rw" (cryptdevice= is mkinitcpio's and nothing
+# reads it).  That system does not boot: dracut without its systemd module
+# starts cryptroot-ask only from rd.luks.uuid= (or rd.auto), --no-hostonly-
+# cmdline keeps rd.luks.uuid out of both images and limine.conf has none, so
+# no passphrase is asked and dracut gives up after rd.retry ("Could not boot",
+# docs/design/kaos.md "The stock install does not unlock").
 #
-# A stock installer-made system: unlocked at boot by the passphrase typed at
-# dracut's prompt, no key file, nothing of BackShot1's in its unlock.  The
+# A stock installer-made system: meant to be unlocked at boot by the
+# passphrase typed at dracut's prompt (above: it is never asked), no key file,
+# nothing of BackShot1's in its unlock.  The
 # user "tester" (usersq.conf's defaultGroups, groups it lacks made by
 # groupadd), its password and root's (setRootPassword true, not reused) random,
 # in /root/tester-password and /root/root-password (mode 600, printed

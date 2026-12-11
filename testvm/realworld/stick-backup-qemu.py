@@ -1795,6 +1795,9 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
                   "exactly one run (one log dir in RAM and one on partition 4)")
         res.check("Q21", "tty1=active" in r.stdout and "tty1-says-running" in r.stdout,
                   "tty1 ran the console too, which says \"The backup is running on ttyS0.\"")
+        # The password files only (the run has ended): first_run_checks reads the snapshot's
+        # system.json with /run/sbk-pw, which the typed run never wrote.
+        vm.inject(scripts=False)
         first_run_checks(vm, res, "Q21", out)
         vm.type("\n")
         try:

@@ -1,0 +1,215 @@
+# A shorter boot menu for the Linux rescue image
+
+Status: spec, approved by the user 2026-12-11 with every recommendation (OQ1-OQ4). Nothing is built; the build waits for the user's "proceed".
+The user proposed this on 2026-12-11 "for discussion"; their answers so far are
+under Decisions. Linux image only (amd64 and arm64, both from `stick/make-img.sh`).
+The other six platforms keep their own loaders and menus.
+
+## Today
+
+`make-img.sh` writes up to nine BackOtter entries, then the stock firmware entries:
+
+| # | Title | id | Kernel extras |
+|---|-------|----|---------------|
+| 0 | BackOtter rescue | `bko-rescue` | none (the default, 10 s) |
+| 1 | BackOtter rescue (run from RAM) | `bko-rescue-toram` | `toram` |
+| 2 | BackOtter rescue (safe graphics) | `bko-rescue-nomodeset` | `nomodeset` |
+| 3 | BackOtter rescue (serial console ttyS0) | `bko-rescue-serial` | `console=tty0 console=ttyS0,115200n8` |
+| 4 | BackOtter rescue (run from RAM, serial console) | `bko-rescue-toram-serial` | both |
+| 5 | Back up this PC to this stick | `bko-backup` | `bko.stick-backup` |
+| 6 | the same, serial | `bko-backup-serial` | |
+| 7 | Restore this PC from this stick | `bko-restore` | `bko.stick-restore`, only if p4 has `restorable.json` |
+| 8 | the same, serial | `bko-restore-serial` | |
+
+GRUB's menu appears only on the screen. A box with no screen boots entry 0
+after 10 s, and entry 0 doesn't put the console on the serial line, so a
+serial-only box shows nothing until someone picks entry 3 blind. `--test`
+images default to entry 3.
+
+## The new menu
+
+Top level (GRUB waits for a key; no timeout):
+
+```
+Restore this PC
+Back up this PC
+Advanced...
+```
+
+**Advanced...** (submenu, id `advanced`); everything here runs from the stick:
+
+```
+Restore this PC (serial console ttyS0)
+Back up this PC (serial console ttyS0)
+Restore this PC
+Back up this PC
+BackOtter menu
+BackOtter menu (safe graphics)
+Reboot
+Something else...
+```
+
+**Something else...** (submenu inside Advanced, id `more`):
+
+```
+BackOtter menu (serial console ttyS0)
+BackOtter menu (run from RAM)
+BackOtter menu (run from RAM, serial console ttyS0)
+UEFI firmware settings          (UEFI only: GRUB's fwsetup)
+the stock firmware entries      (as today: "Boot from next volume" and the like)
+```
+
+"BackOtter menu" is today's console menu (Shell, Allow remote access, Reboot,
+Power off, Back up, Restore), and bko-rescue's TUI once RT13 lands. The shell
+stays the console's item 1, not a GRUB entry. "Reboot" is GRUB's own `reboot`,
+with no Linux boot. On arm64 the serial name is `ttyAMA0`, as today.
+
+### The top two items
+
+- Both boot with `toram`. casper already falls back to the stick when the
+  copy doesn't fit (`toram` needs about 850 MiB free; tested in a 1.5 GB
+  guest). The console says which happened: "Running from RAM: you may
+  unplug the stick once it says so" or "Not enough RAM to copy the stick:
+  running from it; leave it plugged in". This reverses rescue-ram.md's Q1
+  ("run from RAM is never the default"); the copy costs 10-60 s at boot.
+- **Restore this PC** (`bko.restore`) looks for backups on this stick and on
+  every other disk that has a BackOtter backup partition (the
+  `backotter-backup.json` that bko-stick-backup writes; mybig512 has one).
+  It lists what it finds, this stick's first, and restores the one the person
+  picks, with today's password and `ERASE` steps. It is always shown. If it
+  finds no backup it says "No backups found on this stick or any other disk.
+  Plug in the disk that holds one and press Enter, or m for the menu". Under
+  toram the person may pull the stick and plug in the backup disk at that
+  prompt (rescue-ram.md's A100 check did this by hand).
+- **Back up this PC** is today's `bko.stick-backup`, run from RAM, so it
+  doesn't read the squashfs from the stick it's writing.
+- Neither starts writing without the person: the GRUB pick is not consent;
+  the password and `YES` / `ERASE` are (unchanged).
+
+### Headless boxes
+
+1. **GRUB on serial too.** Before the menu:
+   `if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_output console serial; fi`.
+   A person on a serial cable sees the same menu and arrows into Advanced for
+   the serial entries. On a machine with no COM port the test fails and GRUB
+   stays on the screen.
+2. **A per-stick boot default** for boxes reached only over the network.
+   GRUB reads `/backotter/boot.env` on the config partition (p3, FAT) with
+   `load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`.
+   `load_env` with a variable list loads only those two names, never code. It
+   is applied only when `bko_default` is one of the harmless ids:
+   `advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
+   `advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
+   `advanced>more>bko-rescue-toram-serial`. Otherwise it is ignored and GRUB
+   waits as usual: GRUB boots entry 0 for a default it can't find, and entry
+   0 is now Restore. Remote access then needs `authorized_keys` on p3, as today.
+   `bko-holt stick --boot-default ID [--boot-timeout N]` writes the file (GRUB's
+   1024-byte environment block); `--boot-default none` removes it. Absent on
+   every image, so a stick never boots anything by itself unless someone asked.
+3. The tests' `bko_entry` hook comes last and wins over both.
+
+## Entry ids
+
+The ids stay as they are wherever the entry means the same thing, so logs, docs
+and tests keep their words:
+
+| id | Where | Change |
+|----|-------|--------|
+| `bko-restore-ram` | top | new: `toram bko.restore` |
+| `bko-backup-ram` | top | new: `toram bko.stick-backup` |
+| `advanced` | top (submenu) | new |
+| `bko-restore-serial`, `bko-restore` | advanced | now `bko.restore` (any disk), always shown |
+| `bko-backup-serial`, `bko-backup` | advanced | unchanged |
+| `bko-rescue` | advanced | unchanged (title "BackOtter menu") |
+| `bko-rescue-nomodeset` | advanced | unchanged |
+| `bko-reboot` | advanced | new: GRUB `reboot` |
+| `more` | advanced (submenu) | new |
+| `bko-rescue-serial`, `bko-rescue-toram`, `bko-rescue-toram-serial` | more | unchanged |
+| `bko-fwsetup` | more | new, UEFI only |
+
+GRUB names an entry inside a submenu by its path: `advanced>bko-backup`,
+`advanced>more>bko-rescue-serial`. `bko_entry`, `boot.env` and `set default`
+all take that form.
+
+The restore entries are no longer hidden when the stick holds no backup
+(stick-restore-boot.md, "Offered only when the stick holds a backup"): they now
+restore from any disk, so they are always useful. `restorable.json` stays: the
+chooser uses it to put this stick's backup first. `bko.stick-restore` (stick
+only) keeps working for scripts and tests; no GRUB entry uses it.
+
+## The default and the timeout
+
+- Release images: `set timeout=-1`, no default (GRUB highlights the first
+  item and waits).
+- `--test` images: `set timeout=3`, `set default="advanced>more>bko-rescue-serial"`,
+  as today's entry 3.
+- `boot.env` (above) may set a harmless default and a timeout.
+
+## Test and harness changes
+
+- **`boot-test.py`**: `toram_patches` finds `set default=N` and patches the
+  number with the toram entry's position. Submenus break that. make-img.sh
+  instead writes the default line with a fixed 64-byte field
+  (`set default="..."` padded with spaces; GRUB ignores trailing spaces), and
+  boot-test patches in any id path, such as `advanced>more>bko-rescue-toram`.
+  The `--toram` modes keep booting the plain menu from RAM, so their checks
+  are unchanged.
+- **`boot-modes.sh`**: no mode changes. One new check in every Linux mode:
+  the image's menu has the three top items, `timeout=-1` (release) or 3
+  (`--test`), and no restore item hidden behind `restorable.json`.
+- **New modes**: `uefi-backup-ram` (top "Back up" from RAM, on a stick with
+  a spare p4: the backup PASSes while the squashfs comes from RAM),
+  `uefi-restore-ram-otherdisk` (top "Restore" from RAM, the stick pulled,
+  a second disk with a backup partition plugged in, the chooser finds it,
+  the restore PASSes), and `uefi-boot-env` (a `boot.env` naming a harmless
+  id boots it after its timeout; one naming `bko-restore-ram` is ignored and
+  the menu waits).
+- **GRUB on serial**: boot-test reads the serial log already. It checks that
+  GRUB's menu text appears there before the kernel starts.
+- **`testvm/realworld/stick-backup-qemu.py`** and **`test_arm64_image.py`**:
+  `bko_entry` values for advanced entries gain their path
+  (`advanced>bko-backup`, `advanced>bko-restore-serial`). The cases that
+  check the restore entries are hidden without a backup change to "shown,
+  and the chooser says no backups found".
+- The image round's Linux boot check and ImgTest2's `img:linux` add
+  `uefi-backup-ram` (about 3 minutes).
+
+## Open questions (recommendations first)
+
+- **OQ1. Is `load_env` in Ubuntu's signed `grubx64.efi` and `grubaa64.efi`,
+  and allowed under Secure Boot lockdown?** Recommendation: check first
+  (step B1). If not, the per-stick default can't be done in GRUB on SB
+  boots. Fall back to a `boot.cfg` that GRUB `source`s only when it exists
+  and holds exactly one `set bko_default=` line, checked by `regexp` (no
+  other commands run). Ask the user before taking that route.
+- **OQ2. Does GRUB's `serial` work on arm64 UEFI?** Recommendation: on arm64
+  rely on the firmware's own serial mirroring of the EFI console. Skip the
+  `serial` lines there if the module isn't built in.
+- **OQ3. Should the console's item 6 also become "Restore this PC" (any
+  disk)?** Recommendation: yes, so the menu and GRUB say the same, and always
+  shown, for the same reason.
+- **OQ4. Should the serial entries be in RAM too?** The user's sketch puts
+  them on the stick. Recommendation: keep the sketch. A serial operator who
+  wants RAM picks Something else > run from RAM, serial.
+
+## Order of work (after approval; source changes by High-effort Opus subagents)
+
+| Step | What | Where |
+|------|------|-------|
+| B1 | Check OQ1 and OQ2 in a scratch image under QEMU (UEFI, UEFI+SB, BIOS, arm64) | scratch |
+| B2 | The menu, submenus, serial terminal, timeout, fixed-width default line, `boot.env` read | `make-img.sh` |
+| B3 | `bko.restore`: the any-disk chooser | `bko-stick-restore`, `bko-stick-lib`, `console` |
+| B4 | `bko-holt stick --boot-default` | `holt/src` |
+| B5 | Harness: the default patch by id path, the new modes and checks | `boot-test.py`, `boot-modes.sh`, `stick-backup-qemu.py`, `test_arm64_image.py` |
+| B6 | Docs: rescue-ram.md Q1 reversed, stick-restore-boot.md's offer rule, stick-config.md's `boot.env`, README.txt on p3 | `docs/design`, `stick/config-partition` |
+| B7 | A `--test` image on the farm: all Linux boot modes; then the next image round and the A100 by hand | farm, the user |
+
+## Decisions (the user, 2026-12-11)
+
+- **D1.** The top level is Restore, Back up and Advanced; the top two run from RAM,
+  and Advanced runs from the stick (the user's proposal).
+- **D2.** "Restore from local archive" means this stick or any disk, and the item is always shown.
+- **D3.** No timeout: GRUB waits for a key.
+- **D4.** The plain menu (console/TUI) and safe graphics go in Advanced.
+- **D5.** The serial twins stay, in Advanced.
+- **D6.** Headless: GRUB's menu also goes to serial, and a per-stick boot default lives on the config partition.

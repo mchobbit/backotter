@@ -321,7 +321,9 @@ def backup_script(prefix: str, src_id: str | None) -> str:
     lines = [
         f"check {prefix}-run 'printf \"%s\\n\" {BACKUP_PW} >/run/bko-bt-pw; printf \"YES\\n\" | "
         f"bko-stick-backup --password-file /run/bko-bt-pw >/run/bko-bt-backup.out 2>&1; r=$?; "
-        f"grep -E \"RESULT|^Done\" /run/bko-bt-backup.out | tail -n 3; echo \"exit $r\"; test $r = 0'",
+        f"grep -E \"RESULT|^Done\" /run/bko-bt-backup.out | tail -n 3; echo \"exit $r\"; "
+        f"test $r = 0 || grep -hv unmounting /run/backotter/stick-backup/*/run.log | grep -B8 -m 1 \"^[0-9:]*   exit [1-9]\"; "
+        f"test $r = 0'",
         f"check {prefix}-done 'grep -F \"Done: the backup is checked.\" /run/bko-bt-backup.out'",
         f"check {prefix}-p4 'mkdir -p /mnt/bko-bt && mount -o ro LABEL=BKOBACKUP /mnt/bko-bt && "
         f"ls -d /mnt/bko-bt/backotter-backup.json /mnt/bko-bt/restorable.json /mnt/bko-bt/{folder}; "
@@ -889,7 +891,9 @@ def source_disk(tmp: str) -> str:
     root = os.path.join(tmp, "src-root")
     files = {
         "etc/fstab": f"UUID={SRC_FS_UUID} / ext4 defaults 0 1\n",
-        "etc/os-release": 'NAME="BackOtter boot-menu test"\nID=bkotest\nPRETTY_NAME="BackOtter boot-menu test"\n',
+        # A release bko-holt dump supports (osrel.rs; it refuses any other ID), named as the test's.
+        "etc/os-release": 'NAME="Debian GNU/Linux"\nID=debian\nVERSION_ID="13"\n'
+                          'PRETTY_NAME="Debian GNU/Linux 13 (BackOtter boot-menu test)"\n',
         "etc/hostname": SRC_HOST + "\n",
         "var/lib/backotter/install-id": SRC_ID + "\n",
         "home/user/notes.txt": "BackOtter boot-menu: backed up from RAM\n",
@@ -898,6 +902,10 @@ def source_disk(tmp: str) -> str:
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
             f.write(text)
+    # The mount points bko-stick-lib's chroot_dump binds the stick's own onto (an installed
+    # system always has them; mount --rbind fails without them).
+    for d in ("dev", "proc", "sys", "run", "tmp"):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
     fs, disk = os.path.join(tmp, "src-root.ext4"), os.path.join(tmp, "src.raw")
     with open(fs, "wb") as f:
         f.truncate(250 << 20)
@@ -1229,10 +1237,31 @@ def restore_any_disk(con: Console, sock: str, disk: str) -> tuple[list[tuple[str
         con.expect(LOOK_AGAIN, timeout=60, nudge="")
     if i == 1:
         con.send("1\n")   # the one found: the stick is out
-        i = 1 + con.expect(RESTORE_PASSWORD, RESTORE_FAIL_SCREEN, timeout=600, nudge="")
+        # 2 the password, 3 the fail screen: their places in the expect above.
+        i = 2 + con.expect(RESTORE_PASSWORD, RESTORE_FAIL_SCREEN, timeout=600, nudge="")
     checks.append(("restore-found", i == 2, "the chooser found the backup on the disk plugged in" if i == 2
                    else f"no password prompt: {seen()}"))
     if i != 2:
+        if i == 0:
+            # Still "No backups found": what the system sees of the disk, into the serial
+            # log (BKO-DIAG lines), from the shell (m: the menu, 1: the shell).
+            try:
+                con.send("m\n")    # the loop above saw "look again" already
+                con.expect(MENU, timeout=60, nudge="")
+                con.send("1\n")
+                con.expect(PROMPT, timeout=30, nudge="\r")
+                con.send("for d in $(lsblk -lnpo NAME); do echo \"BKO-DIAG $d $(lsblk -dno TYPE,TRAN,RO,SIZE $d)"
+                         " blkid-p=$(blkid -p -o export $d 2>&1 | tr '\\n' ' ') rc=$?\"; done; "
+                         "mkdir -p /mnt/bko-diag; for p in $(blkid -t TYPE=btrfs -o device); do "
+                         "mount -o ro $p /mnt/bko-diag && { echo \"BKO-DIAG $p: $(ls -A /mnt/bko-diag | tr '\\n' ' ')\"; "
+                         "ls -d /mnt/bko-diag/backotter/machines/*/* | sed 's/^/BKO-DIAG /'; umount /mnt/bko-diag; }; done; "
+                         "echo m | bash -x /usr/local/bin/bko-stick-restore --any-disk 2>&1 | "
+                         "grep -E 'blkid|mount|fs_opts|MARK|README|machine_layout|real_disk|lsblk' | head -n 60 | "
+                         "sed 's/^/BKO-DIAG x /'; "
+                         "echo BKO-DIAG-END\n")
+                con.expect(re.compile(rb"BKO-DIAG-END\r?\n"), timeout=60, nudge="")
+            except (EOFError, TimeoutError, OSError) as e:
+                print(f"restore-found: no diagnostics: {e}")
         return checks, False
     con.send(BACKUP_PW + "\n")
     if con.expect(ERASE_PROMPT, RESTORE_FAIL_SCREEN, timeout=1800, nudge="") != 0:
@@ -1406,7 +1435,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 got_restore, at_shell = restore_any_disk(con, sock, other_disk)
                 host += got_restore
                 if at_shell:
-                    type_script(RESTORED_TARGET + DONE_LINE)
+                    # A new shell (the console's item 1): check() again.
+                    type_script(CHECK_FUNCTION + RESTORED_TARGET + DONE_LINE)
             if repo_disk:
                 # Plug the repository disk in (rescue-ram.md, R5d): a USB disk, as a USB SSD
                 # holding the backup would be.

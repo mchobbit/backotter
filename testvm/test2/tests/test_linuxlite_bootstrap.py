@@ -1,0 +1,837 @@
+"""linuxlite-bootstrap.sh (testvm/realworld: Linux Lite 8.2, Ubuntu 26.04.1
+underneath, on the Thinkpad, the Lenovo A100, from the rescue stick, laid
+out as Linux Lite's Calamares 3.3.14 does "Erase disk" with "Encrypt
+system") and its QEMU rehearsal: the arguments, and the installer's rules as
+the script's own functions run them from its text: doAutopartition's table
+(the ESP, the LUKS1 root, the LUKS1 swap sized by swapSuggestion, or none
+when the disk is too small), the fstab module's SSD test, /etc/fstab and
+/etc/crypttab to the byte as the fstab module's Python formats them,
+luksopenswaphookcfg's openswap.conf, the keyboard module's three files,
+GRUB's command line (resume= for the swap) and the grubcfg module's rewrite
+of Linux Lite's own /etc/default/grub (GRUB_ENABLE_CRYPTODISK=y), localecfg's
+locale.gen and locale.conf, the users module's /etc/hosts, the
+displaymanager module's LightDM autologin rewrite of the image's
+lightdm.conf, the passphrase file's shape; Linux Lite's shellprocess list in
+its order.  The rehearsal's BackShot1 phase: what it stages (`backshot1
+stage`'s scripts), the record it wants (family A: GRUB asks before Linux, as
+bs1-luks's lk_grub_luks and bs1-common's grub_luks_reason word it), the four
+boots, each later one typed.  No root, no disk: the script stops at its root
+check.  Everything here runs on bash 3.2."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("linuxlite-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+SCRIPT = TESTVM / "realworld" / "linuxlite-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "linuxlite-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
+BASH = shutil.which("bash")
+TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
+UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+MAP = "luks-" + UUID
+SUUID = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+SMAP = "luks-" + SUUID
+GIB = 1 << 30
+MIB = 1 << 20
+
+FSTAB_HEADER = """# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a device; this may
+# be used with UUID= as a more robust way to name devices that works even if
+# disks are added and removed. See fstab(5).
+#
+# <file system>             <mount point>  <type>  <options>  <dump>  <pass>"""
+
+CRYPTTAB_HEADER = """# /etc/crypttab: mappings for encrypted partitions.
+#
+# Each mapped device will be created in /dev/mapper, so your /etc/fstab
+# should use the /dev/mapper/<name> paths for encrypted devices.
+#
+# See crypttab(5) for the supported syntax.
+#
+# NOTE: You need not list your root (/) partition here, but it must be set up
+#       beforehand by the initramfs (/etc/mkinitcpio.conf). The same applies
+#       to encrypted swap, which should be set up with mkinitcpio-openswap
+#       for resume support.
+#
+# <name>               <device>                         <password> <options>"""
+
+
+def function(name, text=TEXT):
+    """NAME's text from a bash file: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def pinned(name):
+    m = re.search(rf"^{name}=(\S+)$", TEXT, re.M)
+    assert m, f"no {name}= in linuxlite-bootstrap.sh"
+    return m.group(1)
+
+
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
+                    ("ESP_START_MIB", "ESP_MIB", "GPT_TAIL", "REQUIRED_GIB", "ROOT_NAME", "GUID_ESP", "GUID_LINUX"))
+FUNCTIONS = ["die", "check_passphrase", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
+             "crypttab_line", "fstab_text", "crypttab_text", "openswap_text", "xorg_keyboard_text",
+             "default_keyboard_text", "vconsole_rewrite", "grub_cmdline", "grub_default_params",
+             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off"]
+
+
+def fstab_py(device, mountpoint, fs, options, check):
+    """The fstab module's print_fstab_line."""
+    return "{:41} {:<14} {:<7} {:<10} 0 {}".format(device, mountpoint, fs, options, check)
+
+
+def crypttab_py(name, device, password, options):
+    """The fstab module's print_crypttab_line."""
+    return "{:21} {:<45} {} {}".format(name, device, password, options)
+
+
+def qround64(d):
+    """Qt's qRound64 for d >= 0."""
+    return int(d + 0.5)
+
+
+def swap_py(ram, avail):
+    """libcalamares' swapSuggestion for SwapChoice::SmallSwap: the RAM
+    rule, at most 8 GiB, times getTotalMemoryB's 1.1, at most a tenth of the
+    available space."""
+    if ram <= 4 * GIB:
+        s = ram * 2
+    elif ram <= 8 * GIB:
+        s = 8 * GIB
+    else:
+        s = ram
+    s = min(s, 8 * GIB)
+    s = qround64(s * 1.1)
+    return min(s, avail // 10)
+
+
+def layout_py(ss, total, ram):
+    """doAutopartition on UEFI and GPT (PartitionActions.cpp): the ESP at
+    2 MiB, the root to lastSectorForRoot, the swap after it to the last
+    usable sector (the disk's last less 67), when there's room."""
+    first = 2 * MIB // ss
+    esp = 512 * MIB // ss
+    free = first + esp
+    last = total - 67
+    avail = (last - free + 1) * ss
+    swap = swap_py(ram, avail)
+    root_last = last
+    if avail > 12 * GIB + 600 * MIB + swap:
+        root_last = last - (swap // ss + 1)
+    else:
+        swap = 0
+    out = ["label: gpt",
+           f"start={first}, size={esp}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+           f'start={free}, size={root_last - free + 1}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"']
+    if swap:
+        out.append(f"start={root_last + 1}, size={last - root_last}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+    return out
+
+
+class Base(unittest.TestCase):
+    def sh(self, body, stdin=None):
+        script = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, input=stdin, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def out(self, body, stdin=None):
+        rc, out, err = self.sh(body, stdin)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def tmpfile(self, text, suffix=""):
+        with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+
+class Arguments(unittest.TestCase):
+    """Everything before the root check: a good command line gets as far as
+    "run it as root", a bad one stops with its reason first."""
+
+    def run_script(self, *args):
+        r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def accepted(self, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run it as root", out)
+
+    def refused(self, want, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("run it as root", out)
+        self.assertIn(want, out)
+
+    def test_good_command_lines(self):
+        iso = "/mnt/bs1-backup/backshot1/linuxlite/linux-lite-8.2-64bit.iso"
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("BKOLLTEST", iso, "/mnt/bs1-backup/backshot1/keys", "lltest")
+
+    def test_bad_command_lines(self):
+        iso, keys = "/x/l.iso", "/x/keys"
+        self.refused("usage:")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys)
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "l.iso", keys, "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+
+
+SHELLPROCESS = [
+    "readlink -f /etc/localtime | sed s,.*/zoneinfo/,, > /root/.calamares-tz",
+    "/usr/libexec/linuxlite/broadcom-ac-blacklist",
+    "/usr/libexec/linuxlite/calamares-write-language-chain.sh",
+    "systemctl enable lightdm",
+    "systemctl set-default graphical.target",
+    "systemctl enable NetworkManager",
+    "apt purge -y ubiquity",
+    "rm -f /etc/gdm3/custom.conf",
+    "rm -f /etc/mdm/mdm.conf",
+    "rm -f /etc/lightdm/lightdm.conf.d/lightdm-autologin-greeter.conf",
+    "rm -f /etc/lightdm/lightdm.conf.d/99-autologin.conf",
+    "test -f /boot/efi/EFI/Linux_Lite/grub.cfg && install -d /boot/efi/EFI/ubuntu && "
+    "cp -f /boot/efi/EFI/Linux_Lite/grub.cfg /boot/efi/EFI/ubuntu/grub.cfg",
+    "/usr/libexec/linuxlite/choose-apt-mirror.sh",
+    "/usr/libexec/linuxlite/calamares-purge-unused-langpacks.sh",
+    "rm -f /usr/share/applications/calamares.desktop",
+    "apt purge -y calamares calamares-settings-linuxlite",
+    "swapoff /dev/mapper/luks-* 2>/dev/null || true",
+]
+# The ones shellprocess.conf has without a leading "-": their failure stops
+# the installer, so the script lets none of them fail.
+SHELLPROCESS_MUST = {"systemctl enable lightdm", "systemctl set-default graphical.target", "systemctl enable NetworkManager"}
+
+
+class Pins(unittest.TestCase):
+    def test_iso_and_layout_pins(self):
+        self.assertEqual(pinned("ISO_SHA256"), "c0967038ec23522648285d306021829bf4602327a137ecb1bdc3d4be4026e9b0")
+        self.assertEqual((pinned("ESP_START_MIB"), pinned("ESP_MIB"), pinned("GPT_TAIL"), pinned("REQUIRED_GIB")),
+                         ("2", "512", "67", "12"))
+        self.assertEqual((pinned("ROOT_NAME"), pinned("SWAP_LABEL")), ("rootfs", "swap"))
+        self.assertEqual(pinned("EFI_ID"), "Linux_Lite")
+        self.assertEqual((pinned("TZONE"), pinned("LOCALE"), pinned("KB_MODEL"), pinned("KB_LAYOUT")),
+                         ("Europe/Paris", "en_US.UTF-8", "pc105", "us"))
+        self.assertEqual(pinned("USER_GROUPS"), "sudo,adm,cdrom,dip,plugdev,lpadmin,sambashare,users,video")
+        self.assertEqual(pinned("DE_SESSION"), "xfce")
+
+    def test_no_signature_claimed(self):
+        # The vendor publishes a sha256 sum and no signature.
+        self.assertNotRegex(TEXT, r"(?i)\bgpg\b|signature check|verif(y|ies) the signature")
+        self.assertIn("no signature", TEXT)
+
+    def test_kpmcore_commands(self):
+        self.assertIn('cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat --key-file=- "$1" <"$KEY"', TEXT)
+        self.assertIn('live mkfs.fat -F32 -I "$ESP"', TEXT)
+        self.assertIn('live mkfs.ext4 -qF "/dev/mapper/$ROOT_MAP"', TEXT)
+        self.assertIn('live e2label "/dev/mapper/$ROOT_MAP" "$ROOT_NAME"', TEXT)
+        self.assertIn('live mkswap "/dev/mapper/$SWAP_MAP"', TEXT)
+        self.assertIn('live swaplabel --label "$SWAP_LABEL" "/dev/mapper/$SWAP_MAP"', TEXT)
+        self.assertIn("grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=$EFI_ID --force", TEXT)
+        self.assertIn("in_root update-initramfs -k all -c -t", TEXT)
+        self.assertIn("printf 'UMASK=0077\\n' >\"$T/etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf\"", TEXT)
+        self.assertIn('in_root cryptsetup luksAddKey "$p" /crypto_keyfile.bin <"$KEY"', TEXT)
+        self.assertIn("head -c 2048 /dev/urandom >\"$T/crypto_keyfile.bin\"", TEXT)
+        self.assertIn("chpasswd -c YESCRYPT", TEXT)
+        self.assertIn("'--filter=-x trusted.overlay.*' --exclude /proc/ --exclude /sys/ --exclude /dev/", TEXT)
+        # The mount module's swap goes on before the root mount (and so into
+        # /proc/swaps, where cryptroot's hook finds the resume device).
+        self.assertLess(TEXT.index('live swapon "/dev/mapper/$SWAP_MAP"'), TEXT.index('mount -t ext4 -o defaults "/dev/mapper/$ROOT_MAP" "$T"'))
+        # No efivarfs in the target: a sysfs of its own.
+        self.assertIn('mount -t sysfs sys "$T/sys"', TEXT)
+        self.assertNotIn("efivarfs \"$T", TEXT)
+
+    def test_passphrase_only_on_stdin(self):
+        for line in TEXT.splitlines():
+            if re.search(r"\$KEY\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'<"\$KEY"|check_passphrase "\$KEY"|grep -rlaF -f "\$KEY"|^KEY=', line.strip()), line)
+
+    def test_module_order(self):
+        # settings.conf's exec sequence, by each step's marker in the script.
+        marks = ["# --- partition:", "# --- mount ---", "# --- unpackfs ---", "# --- machineid ---", "# --- fstab ---",
+                 "# --- locale (the time zone)", "# --- luksbootkeyfile, luksopenswaphookcfg", "# --- initramfscfg, initramfs",
+                 "# --- users ---", "# --- displaymanager ---", "# --- grubcfg ---", "# --- bootloader ---",
+                 "# --- shellprocess ---", "# --- BackShot1's SSH"]
+        where = [TEXT.index(m) for m in marks]
+        self.assertEqual(where, sorted(where))
+
+    def test_exit_trap_held_to_the_end(self):
+        # The success path keeps cleanup() armed until the last line, so a
+        # failed close still turns the rescue's own swap on again.
+        tail = TEXT[TEXT.index('step "unmounting"'):]
+        self.assertEqual(TEXT.count("trap - EXIT"), 1)
+        order = ['cryptsetup close "$SWAP_MAP"', 'cryptsetup close "$ROOT_MAP"', "host_swaps_back",
+                 "echo BKO-LINUXLITE-INSTALL-OK", "trap - EXIT"]
+        where = [tail.index(o) for o in order]
+        self.assertEqual(where, sorted(where))
+        self.assertEqual(tail.rstrip().splitlines()[-1], "trap - EXIT")
+
+    def test_shellprocess(self):
+        block = TEXT[TEXT.index("# --- shellprocess ---"):TEXT.index("# --- BackShot1's SSH")]
+        got = []
+        for line in block.splitlines():
+            m = re.match(r'^sp (?:"(.*)"|(\S+))( >/dev/null 2>&1)?( \|\| true)?$', line)
+            if m:
+                got.append((m.group(1) or m.group(2), bool(m.group(4))))
+        self.assertEqual([c for c, _ in got], SHELLPROCESS)
+        for cmd, may_fail in got:
+            self.assertEqual(may_fail, cmd not in SHELLPROCESS_MUST, cmd)
+
+    def test_no_family_d_hook(self):
+        # A stock installer-made system: no BackShot1 unlock (family A).
+        self.assertNotIn("keyscript=", TEXT)
+        self.assertNotIn("unlock-key", TEXT)
+
+
+class Layout(Base):
+    def layout(self, ss, total, ram):
+        got = self.out(f"layout_sfdisk {ss} {total} {ram}").splitlines()
+        self.assertEqual(got, layout_py(ss, total, ram))
+        return got
+
+    def test_swap_rule(self):
+        big = 400 * GIB
+        for ram in (2 * GIB, 4 * GIB, 4 * GIB + 1, 6 * GIB, 7_900_000_000, 8 * GIB, 16 * GIB, 64 * GIB):
+            self.assertEqual(self.out(f"swap_bytes {ram} {big}"), f"{swap_py(ram, big)}\n", ram)
+        # 8 GiB times 1.1, qRound64'd; at most a tenth of the free space.
+        self.assertEqual(swap_py(8 * GIB, big), 9448928051)
+        self.assertEqual(self.out(f"swap_bytes {8 * GIB} {big}"), "9448928051\n")
+        self.assertEqual(self.out(f"swap_bytes {8 * GIB} 42410671104"), "4241067110\n")
+
+    def test_rehearsal_disk(self):
+        # The QEMU rehearsal's 40 GiB NVMe and 8 GiB guest: the swap is a
+        # tenth of the free space.
+        got = self.layout(512, 40 * GIB // 512, 8 * GIB - 300 * MIB)
+        self.assertEqual(got[1], "start=4096, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+        self.assertEqual(got[2], 'start=1052672, size=74550007, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"')
+        self.assertEqual(got[3], "start=75602679, size=8283335, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+        # p3 ends 67 sectors before the disk's end.
+        self.assertEqual(75602679 + 8283335, 40 * GIB // 512 - 66)
+
+    def test_a100_disk(self):
+        # A 512 GB NVMe and 8 GiB of RAM: 8 GiB x 1.1.
+        got = self.layout(512, 1000215216, 7_900_000_000)
+        self.assertEqual(int(got[3].split("size=")[1].split(",")[0]), 9448928051 // 512 + 1)
+
+    def test_4096_sectors(self):
+        got = self.layout(4096, 256 * GIB // 4096, 16 * GIB)
+        self.assertEqual(got[1], "start=512, size=131072, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
+        self.assertTrue(got[2].startswith("start=131584, "))
+
+    def test_small_disks(self):
+        # Room for a swap only past 12 GiB + 600 MiB + the swap.
+        self.assertEqual(len(self.layout(512, 16 * GIB // 512, 8 * GIB)), 4)
+        got = self.layout(512, 13 * GIB // 512, 8 * GIB)
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[2], f'start=1052672, size={13 * GIB // 512 - 67 - 1052672 + 1}, '
+                                 'type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="rootfs"')
+
+
+class Ssd(Base):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for disk, rot in (("nvme0n1", "0"), ("sda", "0"), ("sdb", "1"), ("mmcblk0", "0")):
+            q = Path(self.tmp.name, disk, "queue")
+            q.mkdir(parents=True)
+            (q / "rotational").write_text(rot + "\n")
+
+    def test_disk_names(self):
+        out = self.out("for p in /dev/nvme0n1p2 /dev/sda2 /dev/sdb12 /dev/mmcblk0p2 /dev/vda1; do fstab_module_disk $p; done")
+        self.assertEqual(out.splitlines(), ["nvme0n1", "sda", "sdb", "mmcblk0", "vda"])
+
+    def test_ssd(self):
+        d = self.tmp.name
+        out = self.out(f"for x in nvme0n1 sda sdb mmcblk0 vda; do disk_ssd {d} $x; done")
+        self.assertEqual(out.splitlines(), ["yes", "yes", "no", "yes", "no"])
+
+
+class Tabs(Base):
+    def test_line_formats(self):
+        self.assertEqual(self.out(f"fstab_line /dev/mapper/{SMAP} swap swap defaults 0"),
+                         fstab_py(f"/dev/mapper/{SMAP}", "swap", "swap", "defaults", 0) + "\n")
+        self.assertEqual(self.out(f"crypttab_line {MAP} UUID={UUID} none luks"),
+                         crypttab_py(MAP, "UUID=" + UUID, "none", "luks") + "\n")
+
+    def fstab(self, swap, ssd):
+        lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults", 2),
+                 fstab_py(f"/dev/mapper/{MAP}", "/", "ext4", "defaults", 1)]
+        if swap:
+            lines.append(fstab_py(f"/dev/mapper/{SMAP}", "swap", "swap", "defaults", 0))
+        if ssd == "yes":
+            lines.append(fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,noatime,mode=1777", 0))
+        want = FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines)
+        self.assertEqual(self.out(f"fstab_text ABCD-1234 {MAP} '{SMAP if swap else ''}' {ssd}"), want)
+
+    def test_fstab_nvme(self):
+        # The A100 and the rehearsal: the swap, /tmp a tmpfs.
+        self.fstab(True, "yes")
+
+    def test_fstab_hard_disk(self):
+        self.fstab(True, "no")
+
+    def test_fstab_no_swap(self):
+        self.fstab(False, "yes")
+
+    def test_crypttab(self):
+        self.assertEqual(self.out(f"crypttab_text {MAP} {UUID} {SMAP} {SUUID}"),
+                         CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "none", "luks") + "\n"
+                         + crypttab_py(SMAP, "UUID=" + SUUID, "none", "luks") + "\n")
+        self.assertEqual(self.out(f"crypttab_text {MAP} {UUID}"),
+                         CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "none", "luks") + "\n")
+
+    def test_openswap(self):
+        # luksopenswaphookcfg's default lines, its four key=value lines set.
+        self.assertEqual(self.out(f"openswap_text {SUUID} {SMAP} {MAP}"),
+                         f"swap_device=/dev/disk/by-uuid/{SUUID}\ncrypt_swap_name={SMAP}\n"
+                         f"keyfile_device=/dev/mapper/{MAP}\nkeyfile_filename=crypto_keyfile.bin\n"
+                         "# keyfile_device_mount_options\n")
+
+
+class Keyboard(Base):
+    def test_xorg(self):
+        self.assertEqual(self.out("xorg_keyboard_text us ''"),
+                         "# Read and parsed by systemd-localed. It's probably wise not to edit this file\n"
+                         "# manually too freely.\n"
+                         'Section "InputClass"\n'
+                         '        Identifier "system-keyboard"\n'
+                         '        MatchIsKeyboard "on"\n'
+                         '        Option "XkbLayout" "us"\n'
+                         '        Option "XkbVariant" ""\n'
+                         "EndSection\n")
+
+    def test_default_keyboard(self):
+        # The image's file had XKBOPTIONS=""; the module's has none.
+        self.assertEqual(self.out("default_keyboard_text pc105 us ''"),
+                         '# KEYBOARD CONFIGURATION FILE\n\n# Consult the keyboard(5) manual page.\n\n'
+                         'XKBMODEL="pc105"\nXKBLAYOUT="us"\nXKBVARIANT=""\nBACKSPACE="guess"\n')
+
+    def test_vconsole(self):
+        self.assertEqual(self.out("vconsole_rewrite /nonexistent/vconsole.conf us"), "KEYMAP=us\n")
+        f = self.tmpfile("FONT=x\n  KEYMAP=de\n")
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), "FONT=x\nKEYMAP=us\n")
+        f = self.tmpfile("FONT=x\n")
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), "FONT=x\nKEYMAP=us\n")
+
+    def test_vconsole_through_the_link(self):
+        # The image's /etc/vconsole.conf is a link to default/keyboard: the
+        # module writes KEYMAP= through it, then writes /etc/default/keyboard
+        # whole, so the installed system keeps the link and has no KEYMAP=.
+        # The script checks the link before and the result after, in that order.
+        block = TEXT[TEXT.index("# --- locale (the time zone)"):TEXT.index("# --- luksbootkeyfile, luksopenswaphookcfg")]
+        order = ['[[ $(readlink "$T/etc/vconsole.conf") == default/keyboard ]] || die',
+                 'vconsole_rewrite "$T/etc/vconsole.conf"', 'cat "$W/vconsole.conf" >"$T/etc/vconsole.conf"',
+                 'xorg_keyboard_text "$KB_LAYOUT"', 'default_keyboard_text "$KB_MODEL"',
+                 '[[ $(readlink "$T/etc/vconsole.conf") == default/keyboard ]] && ! grep -q \'^KEYMAP=\' "$T/etc/vconsole.conf" ||']
+        where = [block.index(o) for o in order]
+        self.assertEqual(where, sorted(where))
+        # Replayed on a fake root: the link survives and holds no KEYMAP.
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "default").mkdir()
+        (d / "default" / "keyboard").write_text('XKBMODEL="pc105"\nXKBLAYOUT="us"\nXKBVARIANT=""\nXKBOPTIONS=""\n\nBACKSPACE="guess"\n')
+        (d / "vconsole.conf").symlink_to("default/keyboard")
+        self.out(f"vconsole_rewrite {d}/vconsole.conf us >{d}/v.new && cat {d}/v.new >{d}/vconsole.conf")
+        self.assertIn("KEYMAP=us\n", (d / "default" / "keyboard").read_text())
+        self.out(f"default_keyboard_text pc105 us '' >{d}/default/keyboard")
+        self.assertTrue((d / "vconsole.conf").is_symlink())
+        self.assertNotIn("KEYMAP=", (d / "vconsole.conf").read_text())
+        # The rehearsal checks the same.
+        self.assertIn('test "$(readlink /etc/vconsole.conf)" = default/keyboard && ! grep -q "^KEYMAP=" /etc/vconsole.conf', QTEXT)
+        self.assertNotIn("grep -qx KEYMAP=us", QTEXT)
+
+
+# Linux Lite 8.2's /etc/default/grub, as the ISO's squashfs has it.
+GRUB_IMAGE = """# If you change this file, run 'update-grub' afterwards to update
+# /boot/grub/grub.cfg.
+# For full documentation of the options in this file, see:
+#   info -f grub -n 'Simple configuration'
+
+GRUB_DEFAULT=0
+GRUB_TIMEOUT_STYLE=hidden
+GRUB_TIMEOUT=0
+#GRUB_DISTRIBUTOR='Linux Lite'
+#lkm-original# GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"
+GRUB_CMDLINE_LINUX=""
+
+# Linux Lite Grub background
+GRUB_BACKGROUND="/boot/grub_linux_lite.png"
+
+# Uncomment to enable BadRAM filtering, modify to suit your needs
+# This works with Linux (no patch required) and with any kernel that obtains
+# the memory map information from GRUB (GNU Mach, kernel of FreeBSD ...)
+#GRUB_BADRAM="0x01234567,0xfefefefe,0x89abcdef,0xefefefef"
+
+# Uncomment to disable graphical terminal (grub-pc only)
+#GRUB_TERMINAL=console
+
+# The resolution used on graphical terminal
+# note that you can use only modes which your graphic card supports via VBE
+# you can see them in real GRUB with the command `vbeinfo'
+#GRUB_GFXMODE=640x480
+
+# Uncomment if you don't want GRUB to pass "root=UUID=xxx" parameter to Linux
+#GRUB_DISABLE_LINUX_UUID=true
+
+# Uncomment to disable generation of recovery mode menu entries
+#GRUB_DISABLE_RECOVERY="true"
+
+# Uncomment to get a beep at grub start
+#GRUB_INIT_TUNE="480 440 1"
+
+# lite-kernel-manager: GRUB_DISTRIBUTOR override
+GRUB_DISTRIBUTOR="Linux Lite"
+"""
+
+
+class Grub(Base):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.f = Path(self.tmp.name, "grub")
+
+    def test_cmdline(self):
+        self.f.write_text(GRUB_IMAGE)
+        out = self.out(f"grub_cmdline {UUID} {MAP} yes {SMAP} $(grub_default_params {self.f})")
+        self.assertEqual(out, f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash resume=/dev/mapper/{SMAP}\n")
+
+    def test_cmdline_no_swap_no_plymouth_extras(self):
+        out = self.out(f"grub_cmdline {UUID} {MAP} no '' quiet splash resume=/dev/x nomodeset root=/dev/y")
+        self.assertEqual(out, f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} nomodeset\n")
+
+    def rewrite_py(self, text, items):
+        """The grubcfg module's update_existing_config."""
+        out = []
+        items = dict(items)
+        for line in text.splitlines(True):
+            line = line.strip()
+            if "=" in line:
+                key = line.lstrip("#").split("=")[0].strip()
+                if key in items:
+                    out.append(f"{key}={items.pop(key)}")
+                    continue
+            out.append(line)
+        out += [f"{k}={v}" for k, v in items.items()]
+        return "".join(line + "\n" for line in out)
+
+    def test_rewrite_image_file(self):
+        self.f.write_text(GRUB_IMAGE)
+        cmd = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash resume=/dev/mapper/{SMAP}"
+        got = self.out(f"grub_default_rewrite {self.f} '{cmd}' 'Linux Lite' yes")
+        want = self.rewrite_py(GRUB_IMAGE, {"GRUB_CMDLINE_LINUX_DEFAULT": f"'{cmd}'", "GRUB_DISTRIBUTOR": "'Linux Lite'",
+                                            "GRUB_ENABLE_CRYPTODISK": "y"})
+        self.assertEqual(got, want)
+        lines = got.splitlines()
+        # The commented line becomes the setting; lite-kernel-manager's
+        # later one stays; the cryptodisk line goes at the end.
+        self.assertEqual(lines[8], "GRUB_DISTRIBUTOR='Linux Lite'")
+        self.assertEqual(lines[9], "#lkm-original# GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`")
+        self.assertEqual(lines[10], f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd}'")
+        self.assertEqual(lines[-2], 'GRUB_DISTRIBUTOR="Linux Lite"')
+        self.assertEqual(lines[-1], "GRUB_ENABLE_CRYPTODISK=y")
+        self.assertNotIn("SAVEDEFAULT", got)
+
+    def test_rewrite_existing_cryptodisk(self):
+        text = "#GRUB_ENABLE_CRYPTODISK=n\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n"
+        self.f.write_text(text)
+        got = self.out(f"grub_default_rewrite {self.f} 'quiet' 'Linux Lite' yes")
+        self.assertEqual(got, self.rewrite_py(text, {"GRUB_CMDLINE_LINUX_DEFAULT": "'quiet'", "GRUB_DISTRIBUTOR": "'Linux Lite'",
+                                                    "GRUB_ENABLE_CRYPTODISK": "y"}))
+        self.assertTrue(got.startswith("GRUB_ENABLE_CRYPTODISK=y\n"))
+
+
+class Locale(Base):
+    def test_locale_gen_image(self):
+        # The image's locale.gen has en_US.UTF-8 on already: an empty block.
+        f = self.tmpfile("# This file lists locales.\n# de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n# en_US.UTF-8 UTF-8\n", ".gen")
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} en_US.UTF-8"),
+                         "# This file lists locales.\n# de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n# en_US.UTF-8 UTF-8\n"
+                         "\n###\n#\n# Locales enabled by Calamares\n")
+
+    def test_locale_gen_commented(self):
+        f = self.tmpfile("# en_US ISO-8859-1\n# en_US.UTF-8 UTF-8\n", ".gen")
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} en_US.UTF-8"),
+                         "# en_US ISO-8859-1\n# en_US.UTF-8 UTF-8\n\n###\n#\n# Locales enabled by Calamares\nen_US.UTF-8 UTF-8\n")
+
+    def test_locale_gen_script_call(self):
+        # The script's call: LANG en_US (already active in the image's file),
+        # LC_* fr_FR (Europe/Paris's default): only fr_FR's line in the block,
+        # in the file's line order, whatever the arguments' order.
+        text = "# This file lists locales.\n# de_DE.UTF-8 UTF-8\nen_US.UTF-8 UTF-8\n# fr_FR ISO-8859-1\n# fr_FR.UTF-8 UTF-8\n# fr_FR@euro ISO-8859-15\n"
+        f = self.tmpfile(text, ".gen")
+        want = text + "\n###\n#\n# Locales enabled by Calamares\nfr_FR.UTF-8 UTF-8\n"
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} en_US.UTF-8 fr_FR.UTF-8"), want)
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} fr_FR.UTF-8 en_US.UTF-8"), want)
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} fr_FR.UTF-8"), want)
+        self.assertIn('locale_gen_rewrite "$T/etc/locale.gen" "$LOCALE" "$LC_LOCALE"', TEXT)
+
+    def test_locale_gen_missing(self):
+        f = self.tmpfile("en_US.UTF-8 UTF-8\n", ".gen")
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} en_US.UTF-8 fr_FR.UTF-8"),
+                         "en_US.UTF-8 UTF-8\n\n###\n#\n# Locales enabled by Calamares\n# Missing: fr_FR.UTF-8\n")
+
+    def test_locale_conf(self):
+        keys = ["LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY", "LC_NAME",
+                "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]
+        self.assertEqual(self.out("locale_conf_text en_US.UTF-8 fr_FR.UTF-8"),
+                         "LANG=en_US.UTF-8\n" + "".join(f"{k}=fr_FR.UTF-8\n" for k in keys))
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(pinned("LOCALE"), "en_US.UTF-8")
+        self.assertEqual(pinned("LC_LOCALE"), "fr_FR.UTF-8")
+        for target in ('"$T/etc/locale.conf"', '"$T/etc/default/locale"'):
+            self.assertIn(f'locale_conf_text "$LOCALE" "$LC_LOCALE" >{target}', TEXT)
+
+    def test_locale_supported_guard(self):
+        # The LC_* default holds only while SUPPORTED has fr_FR.UTF-8 and no en_FR.
+        self.assertIn("grep -qx 'fr_FR.UTF-8 UTF-8' \"$L/usr/share/i18n/SUPPORTED\"", TEXT)
+        self.assertIn("grep -q '^en_FR' \"$L/usr/share/i18n/SUPPORTED\"", TEXT)
+        self.assertLess(TEXT.index("/usr/share/i18n/SUPPORTED"), TEXT.index('locale_gen_rewrite "$T/etc/locale.gen"'))
+
+    def test_hosts(self):
+        self.assertEqual(self.out("hosts_text thinkpad"),
+                         "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+
+
+# Linux Lite 8.2's /etc/lightdm/lightdm.conf, as the ISO's squashfs has it.
+LIGHTDM_IMAGE = """[LightDM]
+
+[Seat:*]
+user-session=xfce
+allow-guest=false
+autologin-guest=false
+autologin-user=linux
+autologin-user-timeout=0
+greeter-setup-script=/usr/bin/numlockx on
+
+[SeatDefaults]
+allow-guest=false
+autologin-guest=false
+autologin-user=linux
+autologin-user-timeout=0
+"""
+
+
+def set_autologin_py(text):
+    """DMlightdm.set_autologin(username, False, ...) on an existing file."""
+    lines = text.splitlines(True)
+    if "[SeatDefaults]" not in lines and "[Seat:*]" not in lines:
+        lines = ["[Seat:*]\n"] + lines
+    return "".join("#autologin-user=\n" if "autologin-user=" in line else line for line in lines)
+
+
+class Lightdm(Base):
+    def test_image_file(self):
+        f = self.tmpfile(LIGHTDM_IMAGE)
+        got = self.out(f"lightdm_autologin_off {f}")
+        self.assertEqual(got, set_autologin_py(LIGHTDM_IMAGE))
+        # readlines keeps the newlines, so "[Seat:*]" is never "in" them: a
+        # second one goes first.  autologin-user-timeout= stays (no
+        # "autologin-user=" in it).
+        self.assertTrue(got.startswith("[Seat:*]\n[LightDM]\n"))
+        self.assertEqual(got.count("#autologin-user=\n"), 2)
+        self.assertEqual(got.count("autologin-user-timeout=0\n"), 2)
+        self.assertNotRegex(got, r"(?m)^autologin-user=")
+
+    def test_unterminated_last_line(self):
+        # Only an unterminated last line can equal "[Seat:*]" or
+        # "[SeatDefaults]"; the script's awk ends every line it writes.
+        for text in ("a=1\n[Seat:*]", "autologin-user=x\n[SeatDefaults]", "[Seat:*]\nautologin-user=x"):
+            f = self.tmpfile(text)
+            want = set_autologin_py(text)
+            if not want.endswith("\n"):
+                want += "\n"
+            self.assertEqual(self.out(f"lightdm_autologin_off {f}"), want, text)
+        self.assertTrue(set_autologin_py("[Seat:*]\nautologin-user=x").startswith("[Seat:*]\n[Seat:*]\n"))
+        self.assertFalse(set_autologin_py("a=1\n[Seat:*]").startswith("[Seat:*]"))
+
+
+class Passphrase(Base):
+    def check(self, data):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(data)
+        self.addCleanup(os.unlink, f.name)
+        rc, out, err = self.sh(f"check_passphrase {f.name}; echo good")
+        return rc, out + err
+
+    def test_good(self):
+        for p in (b"abcdefgh", b"correct horse battery staple", b"x" * 512, b"~!@#$%^&*()_+ {}"):
+            rc, out = self.check(p)
+            self.assertEqual((rc, out), (0, "good\n"), p)
+
+    def test_bad(self):
+        for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
+                        (b"abcd\nefgh", "newline or CR"), (b"abcd\refgh", "newline or CR"),
+                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII")):
+            rc, out = self.check(p)
+            self.assertEqual(rc, 1, p)
+            self.assertIn(want, out)
+            self.assertNotIn(p.decode("latin-1"), out.replace("linuxlite-bootstrap:", ""))
+
+
+class Scripts(unittest.TestCase):
+    def test_syntax(self):
+        for s in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+
+    def test_qemu_usage(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: linuxlite-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+
+    def test_qemu_drive_layout(self):
+        self.assertIn("P=$B/backshot1/linuxlite", QTEXT)
+        self.assertIn("KD=$B/backshot1/keys", QTEXT)
+        self.assertIn("linuxlite-bootstrap.sh $SERIAL", QTEXT)
+        self.assertIn("BKO-LINUXLITE-INSTALL-OK", QTEXT)
+        self.assertIn("echo BKO-LINUXLITE-INSTALL-OK", TEXT)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOLLTEST HOST=lltest$")
+        self.assertRegex(QTEXT, r"(?m)^PORT=\$\{4:-2986\}$")
+        # Every other rehearsal's default port differs.
+        for other in (TESTVM / "realworld").glob("*-bootstrap-qemu.sh"):
+            if other != QEMU:
+                self.assertNotIn("PORT=${4:-2986}", other.read_text(), other.name)
+
+    def test_ssh_under_timeout(self):
+        self.assertIn('timeout --foreground "${ON_TIMEOUT:-900}" ssh', QTEXT)
+        n = 0
+        for line in QTEXT.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for m in re.finditer(r"(?<![\w.-])(ssh|scp) ", line):
+                n += 1
+                self.assertRegex(line[:m.start()], r"\btimeout\b", line)
+        # on() and the two scp lines at least: the loop never passes empty.
+        self.assertGreaterEqual(n, 3)
+
+
+class RehearsalBs1(unittest.TestCase):
+    """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
+    scripts `backshot1 stage` puts on the drive, the record family A, the
+    four boots."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        stage = (BS1 / "backshot1").read_text()
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M)
+        self.assertTrue(ours)
+        self.assertEqual(ours.group(1).split(), m.group(1).split(","))
+        for x in ours.group(1).split():
+            self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_the_drive_is_a_fake_mybig512(self):
+        self.assertIn("BIG=mybig512", QTEXT)
+        self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
+        self.assertNotIn("mkfs.ext4", QTEXT)
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+
+    def test_four_boots(self):
+        for want in ("vm rescue rescue", "vm linuxlite drive typed", 'vm "$n" "$how" typed',
+                     "later linuxlite-drive drive", "later linuxlite-nodrive -", "adopt linuxlite\n",
+                     "bs1-verify --unlock", "UNLOCK=attended", "no_leak /etc /root /var/log /boot"):
+            self.assertIn(want, QTEXT)
+        # Family A: the drive never opens a volume, so no boot waits for it
+        # untyped, and none says UNLOCK=drive.
+        self.assertNotIn("UNLOCK=drive", QTEXT)
+        self.assertNotIn("vm linuxlite-drive drive\n", QTEXT)
+        # GRUB's prompt on the console (console-boot.py), then the keyboard.
+        self.assertIn('wrap=(python3 "$HERE/../console-boot.py" "$W/console-$1.log" "$PASS" --)', QTEXT)
+        self.assertTrue((TESTVM / "console-boot.py").is_file())
+        self.assertTrue((TESTVM / "omarchy" / "type-luks-passphrase.py").is_file())
+        self.assertIn("Slot [0-9]+ opened", QTEXT)
+        self.assertRegex((TESTVM / "console-boot.py").read_text(), r"enter passphrase")
+
+    def qemu_argv(self, *args):
+        """vm()'s command line (console-boot.py's, then QEMU's), run for
+        real with stand-ins for both."""
+        t = Path(tempfile.mkdtemp(prefix="ll-vm-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "realworld").mkdir()
+        log = t / "argv"
+        for name in ("bin/qemu-system-x86_64", "console-boot.py"):
+            p = t / name
+            p.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >>{log}\n")
+            os.chmod(p, 0o755)
+        (t / "bin/python3").write_text(f"#!/bin/sh\ncase $1 in -c) exit 0 ;; esac\nexec \"$@\"\n")
+        os.chmod(t / "bin/python3", 0o755)
+        script = (f"set -euo pipefail\nW={t} OVMF=/o PORT=29999 INTERNAL=/i.qcow2 HERE={t}/realworld PASS={t}/pass\n"
+                  "SERIAL=BKOLLTEST BIG=mybig512\n" + function("die", QTEXT) + function("vm", QTEXT) +
+                  f"vm {' '.join(args)}\nwait\n")
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{t}/bin:/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return log.read_text().splitlines()
+
+    def test_vm_command_lines(self):
+        argv = self.qemu_argv("rescue", "rescue")
+        self.assertTrue(argv[0].endswith("qemu-system-x86_64"))
+        self.assertIn("nvme,drive=internal,serial=BKOLLTEST", argv)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", argv)
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", argv)
+        self.assertTrue(argv[argv.index("-serial") + 1].endswith("/console-rescue.log"))
+        self.assertIn("nvme,drive=internal,serial=BKOLLTEST", argv)
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", argv)
+        # The installed disk: console-boot.py around QEMU, the console on
+        # stdio, the NVMe first.
+        argv = self.qemu_argv("linuxlite", "drive", "typed")
+        self.assertTrue(argv[0].endswith("console-boot.py"))
+        self.assertEqual(argv[2:4], [argv[2], "--"])
+        self.assertTrue(argv[2].endswith("/pass"))
+        self.assertEqual(argv[argv.index("-serial") + 1], "stdio")
+        self.assertIn("nvme,drive=internal,serial=BKOLLTEST,bootindex=1", argv)
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", argv)
+        self.assertFalse([a for a in argv if "drive=stick" in a])
+        argv = self.qemu_argv("linuxlite-nodrive", "-", "typed")
+        self.assertFalse([a for a in argv if a.startswith("usb-storage")])
+
+    def test_record_wanted(self):
+        """want_family_a against a record as bs1-luks writes one (lk_record,
+        its values lk_q-quoted, sourced and printed by REC_FIELDS), the
+        reason grub_luks_reason's words."""
+        common = (BS1 / "bs1-common").read_text()
+        reason_fn = function("grub_luks_reason", common)
+        luks = (BS1 / "bs1-luks").read_text()
+        self.assertIn("lk_grub_luks \"$vols\"", luks)
+        tmp = Path(tempfile.mkdtemp(prefix="ll-rec-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "grub").write_text("GRUB_ENABLE_CRYPTODISK=y\n")
+        fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
+        script = (f"GRUB_DEFAULTS={tmp}/grub\n{reason_fn}{function('lk_q', luks)}{function('lk_record', luks)}"
+                  f"BACKUP_LABEL=mybig512 LUKS_WAIT=30\n"
+                  f"lk_record A initramfs-tools ext4 '' '' \"$(grub_luks_reason {MAP})\" >{tmp}/rec\n"
+                  f". {tmp}/rec && {fields}\n{function('want_family_a', QTEXT)}want_family_a\n")
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec, want = r.stdout.splitlines()
+        self.assertRegex(rec, want)
+        self.assertTrue(rec.endswith(f"(GRUB_ENABLE_CRYPTODISK=y in {tmp}/grub)"), rec)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -810,6 +810,20 @@ or HoltTest2 `+img` cell re-keys.
   alone ("Device/File/Resource busy") and the release kernel's
   `/dev/dprintf` reaches no port, so Haiku's release boot gets a second
   port (COM2, `/dev/ports/pc_serial1`, `serial2.log`) for the mark.
+  The still screen did not hold (RG1-4's pass, uefi and bios): Haiku's
+  first boot opens an `ssh-keygen` window (openssh's first-boot key
+  script), which leaves the BackOtter Terminal inactive (grey tab) and no
+  window active, so the keys went to the desktop (Tracker), whose Enter
+  opened the Be Book link in WebPositive; the next `1` and Enter went into
+  its address bar. So on Haiku (`FOCUS_CLICK`) the release boot also gets
+  a USB tablet (`usb-tablet` on boot-test.py's controller) and, before
+  each round of typing, clicks the centre of the console's text area (the
+  biggest all-white region of the screendump) until the screen shows an
+  active tab (Haiku's yellow) just above that area (`focus_console`, up to
+  3 clicks, `focus.png` kept); if it never does, nothing is typed and
+  `keyboard-shell` FAILs with what the screen showed. A real user clicks
+  the window too; the image's lost focus at first boot is an image
+  finding, not fixed here.
 - `rg [--host H] l1 P [--real | --set DIR] [--parts
   floor,profiles,release,modes] [--profiles all|NAME,...] [--all-rows]
   [--floor-mib N] [--width W] [--mem M] [--timeout S] [--run RUN]

@@ -356,6 +356,120 @@ class Screen(unittest.TestCase):
         self.assertNotIn("model=", l1.release_nic(2471, False)[1])   # (the machine's default model, as before)
 
 
+BLUE, WHITE, GREY, BLACK = (51, 102, 152), (255, 255, 255), (232, 232, 232), (0, 0, 0)
+TAB_ON = [(255, 203, 0), (255, 210, 40), (255, 220, 87)]   # Haiku's active tab (a gradient)
+
+
+def haiku_screen(w=640, h=400, active=False, other_active=False, browser=False):
+    """A Haiku desktop as the release boot sees it: blue, a light bulb icon (yellow, as the
+    active tab is), the console's Terminal window (a tab, a menu bar, a white text area with
+    lines of text), and another window to the right (the ssh-keygen one).  (w, h, rgb)."""
+    px = [list(BLUE) for _ in range(w * h)]
+
+    def box(x0, y0, x1, y1, c):
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                px[y * w + x] = list(c[(x - x0) % len(c)] if isinstance(c, list) else c)
+    box(100, 4, 112, 20, (255, 246, 179))            # the light bulb
+    box(104, 8, 108, 16, (255, 200, 0))
+    box(10, 4, 90, 18, TAB_ON if active else GREY)   # the Terminal's tab
+    box(40, 8, 70, 14, BLACK)                        # its title
+    box(10, 18, 260, 220, GREY)                      # its frame and menu bar
+    box(14, 34, 256, 216, WHITE)                     # its text area
+    for y in range(38, 120, 12):                     # the menu's lines
+        box(18, y, 160, y + 8, BLACK)
+    box(400, 4, 480, 18, TAB_ON if other_active else GREY)   # the other window
+    box(400, 18, 600, 90, GREY)
+    if browser:   # an active browser over it: its tab, menu, tab bar and toolbars, its page
+        box(10, 4, 120, 18, TAB_ON)
+        box(10, 18, 300, 230, GREY)
+        box(14, 110, 296, 226, WHITE)
+    return w, h, bytes(v for p in px for v in p)
+
+
+class Focus(unittest.TestCase):
+    """Haiku's console is a Terminal window on a desktop: the keys reach it only while it is
+    the active window (its tab yellow), and Haiku's first boot (the ssh-keygen window) leaves
+    no window active, so the keys went to the desktop, which opened the Be Book in WebPositive
+    (rescuegrind1.md §15.5).  The release boot clicks the console's text area and types only
+    once the screen shows its tab active."""
+
+    def test_the_console_area_is_the_terminals_text_area(self):
+        w, h, rgb = haiku_screen()
+        x0, y0, x1, y1, cx, cy = l1.console_area(w, h, rgb)
+        self.assertTrue(14 <= x0 <= 24 and 248 <= x1 <= 256 and 34 <= y0 <= 48 and 208 <= y1 <= 216, (x0, y0, x1, y1))
+        self.assertTrue(x0 <= cx < x1 and y0 <= cy < y1)
+        i = (cy * w + cx) * 3
+        self.assertEqual(rgb[i:i + 3], bytes(WHITE))   # the click lands on the text area's own white
+        self.assertIsNone(l1.console_area(w, h, bytes(BLUE) * (w * h)))   # no window: no area
+
+    def test_the_active_tab_and_whose_it_is(self):
+        w, h, rgb = haiku_screen()
+        area = l1.console_area(w, h, rgb)
+        self.assertIsNone(l1.active_tab(w, h, rgb))   # the light bulb is no tab
+        self.assertFalse(l1.console_focused(area, None, h))
+        w, h, rgb = haiku_screen(active=True)
+        tab = l1.active_tab(w, h, rgb)
+        self.assertTrue(tab and tab[0] <= 12 and tab[2] >= 88 and tab[3] <= 18, tab)
+        self.assertTrue(l1.console_focused(area, tab, h))
+        w, h, rgb = haiku_screen(other_active=True)   # another window is the active one
+        self.assertFalse(l1.console_focused(area, l1.active_tab(w, h, rgb), h))
+        w, h, rgb = haiku_screen(browser=True)   # a browser's page is far below its tab
+        area = l1.console_area(w, h, rgb)
+        self.assertGreaterEqual(area[1], 110)
+        self.assertFalse(l1.console_focused(area, l1.active_tab(w, h, rgb), h))
+
+    def test_click_is_absolute(self):
+        sent = []
+        l1.click(lambda s, c, a: sent.append((c, a)), "/s", 0, 399, 640, 400)
+        self.assertEqual([c for c, _ in sent], ["input-send-event"] * len(sent))
+        ev = [e for _, a in sent for e in a["events"]]
+        self.assertIn({"type": "abs", "data": {"axis": "x", "value": 0}}, ev)
+        self.assertIn({"type": "abs", "data": {"axis": "y", "value": 0x7fff}}, ev)
+        btn = [e["data"]["down"] for e in ev if e["type"] == "btn"]
+        self.assertEqual(btn, [True, False])
+        self.assertTrue(all(e["data"]["button"] == "left" for e in ev if e["type"] == "btn"))
+        self.assertLess(ev.index({"type": "abs", "data": {"axis": "y", "value": 0x7fff}}),
+                        [e["type"] for e in ev].index("btn"))   # moved, then pressed
+
+    def test_focus_console_clicks_until_the_tab_is_active(self):
+        shots = [haiku_screen(), haiku_screen(active=True)]
+        sent, names = [], []
+
+        def shot(name):
+            names.append(name)
+            return shots.pop(0)
+        ok, why = l1.focus_console(lambda s, c, a: sent.append(c), "/s", shot, pause=0)
+        self.assertTrue(ok, why)
+        self.assertIn("1 click", why)
+        self.assertTrue(sent and set(sent) == {"input-send-event"})
+        # already active: no click
+        sent.clear()
+        ok, why = l1.focus_console(lambda s, c, a: sent.append(c), "/s", lambda n: haiku_screen(active=True), pause=0)
+        self.assertTrue(ok)
+        self.assertEqual(sent, [])
+        # never active: False after the tries, each a click; no window: no click at all
+        ok, why = l1.focus_console(lambda s, c, a: sent.append(c), "/s", lambda n: haiku_screen(), tries=3, pause=0)
+        self.assertFalse(ok)
+        self.assertIn("3 click", why)
+        n = len(sent)
+        ok, why = l1.focus_console(lambda s, c, a: sent.append(c), "/s", lambda n: (8, 8, bytes(BLUE) * 64), pause=0)
+        self.assertFalse(ok)
+        self.assertEqual(len(sent), n)
+
+    def test_only_haiku_gets_a_pointer(self):
+        # The click needs an absolute pointer: a USB tablet on boot-test.py's own controller
+        # (id usb), for Haiku only; the other platforms' screens are text consoles.
+        for p in l1.PLATS:
+            args = l1.release_pointer(p)
+            if p in l1.FOCUS_CLICK:
+                self.assertEqual(args, ["-device", "usb-tablet,bus=usb.0"])
+                self.assertIn("qemu-xhci,id=usb", real_cmd(p))
+            else:
+                self.assertEqual(args, [])
+        self.assertEqual(l1.FOCUS_CLICK, {"haiku"})
+
+
 FAKE_BOOT_TEST = r'''
 import re
 MACHINE = {"dragonfly": "pc", "illumos": "pc"}

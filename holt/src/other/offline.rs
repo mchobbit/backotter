@@ -57,9 +57,6 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         // as files, and boot.tinyhat has its MBR code and gap, so neither
         // the ESP's image nor gap_b64 is kept here.
         let tinyhat = is_tinyhat(table.as_ref(), &found);
-        // A disk that may hold Puppy's frugal install (crate::puppy): its
-        // ESP is in the backup tree as files, so its image isn't kept here.
-        let puppy = maybe_puppy(table.as_ref(), &found);
         let mut parts = Vec::new();
         for f in &found {
             let mut extra = Obj::new();
@@ -78,7 +75,9 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                     ),
                 );
             }
-            if !tinyhat && !puppy {
+            // A Puppy frugal install's ESP keeps its image here too until
+            // crate::puppy::offline says it is one (`drop_esp_images`).
+            if !tinyhat {
                 super::esp_image(&src, f, &[], &mut extra);
             }
             if ty == crate::parttable::ESP || ty == "0xef" {
@@ -166,6 +165,8 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
     // Puppy (crate::puppy): its frugal install's ext4 and the ESP.
     if fam.is_none() {
         if let Some(p) = crate::puppy::offline(sys, &disks_json) {
+            // Its ESP is in the backup tree as files: no image of it.
+            let disks_json = drop_esp_images(disks_json, &p.devices);
             let v = puppy_report(sys, &p, disks_json, (bios, uefi), evidence, generated);
             return crate::puppy::refusal(&v).map_or(Ok(v), Err);
         }
@@ -248,23 +249,28 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
     })
 }
 
-/// Whether TABLE and FOUND may be a Puppy frugal install's disk (GPT, an
-/// ESP, an ext4; `crate::puppy::may_be_puppy_disk` on what `read_disk`
-/// found), and no Redox or Sculpt partition: only `crate::puppy::offline`'s
-/// read-only mount of the ext4 says whether it is.
-fn maybe_puppy(table: Option<&Table>, found: &[super::Found]) -> bool {
-    matches!(table, Some(Table::Gpt { .. }))
-        && found.iter().any(|f| {
-            f.field("type")
-                .is_some_and(|t| t.eq_ignore_ascii_case(crate::parttable::ESP))
-        })
-        && found
-            .iter()
-            .any(|f| f.contents.first().is_some_and(|c| c.kind == "ext4"))
-        && !found.iter().any(|f| {
-            f.field("partlabel").unwrap_or("").starts_with("GENODE")
-                || f.contents.first().is_some_and(|c| c.kind == "redoxfs")
-        })
+/// DISKS with no `esp_image` (nor `esp_image_too_big`) on the partitions
+/// named in DEVICES (kernel names): those of a Puppy frugal install
+/// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
+/// Every other disk's ESP keeps its image, for load to write back.
+fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
+    for d in &mut disks {
+        for p in d
+            .get_mut("partitions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let ours = p
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| devices.iter().any(|x| x == n));
+            if let (true, Value::Obj(kv)) = (ours, p) {
+                kv.retain(|(k, _)| k != "esp_image" && k != "esp_image_too_big");
+            }
+        }
+    }
+    disks
 }
 
 /// The report of a Puppy frugal install read offline: its os-release made

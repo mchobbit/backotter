@@ -99,7 +99,8 @@ fn frugal_files(t: &Tree, base: &str) {
 /// TrixiePup64 Wayland 2606 running from puppy-bootstrap.sh's disk (vda)
 /// in PUPMODE MODE: `/` the overlay of the sfs files under the save
 /// folder's upper, the ext4 at /initrd/mnt/dev_save, the ESP mounted
-/// nowhere, /etc/fstab empty, os-release bdrv's (ID=debian).
+/// nowhere, /etc/fstab empty, os-release bdrv's (ID=debian); /run a
+/// directory of the overlay (of the save layer), no tmpfs.
 fn live_tree(mode: u32, more: bool) -> Tree {
     let t = Tree::new("scn-puppy");
     let img = disk(more);
@@ -115,8 +116,7 @@ fn live_tree(mode: u32, more: bool) -> Tree {
         "/proc/self/mountinfo",
         format!(
             "20 1 0:20 / / rw,relatime shared:1 - overlay unionfs rw,lowerdir=/initrd/pup_ro2:/initrd/pup_z,upperdir={save}/upper,workdir={save}/work\n\
-             21 20 254:2 / /initrd/mnt/dev_save rw,relatime shared:2 - ext4 /dev/vda2 rw\n\
-             22 20 0:21 / /run rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,mode=755\n"
+             21 20 254:2 / /initrd/mnt/dev_save rw,relatime shared:2 - ext4 /dev/vda2 rw\n"
         ),
     )
     .file("/sys/firmware/efi/fw_platform_size", "64\n")
@@ -258,6 +258,53 @@ fn puppy_live_refusals() {
     }
 }
 
+/// The frugal install's partition not at /initrd/mnt/dev_save live:
+/// refused, and not read by a mount of dump's own (a live device, and
+/// /run/bko-holt would be in Puppy's save layer): a live Puppy dump makes
+/// no directory and runs no mount.
+#[test]
+fn puppy_live_save_not_mounted_mounts_nothing() {
+    let t = live_tree(12, false);
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file(
+        "/proc/self/mountinfo",
+        mi.lines()
+            .filter(|l| !l.contains("/initrd/mnt/dev_save"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    );
+    let o = crate::rolog::clean_options("ext4");
+    let runner = FakeRunner::default()
+        .with("dumpe2fs -h /dev/vda2", crate::rolog::samples::EXT_CLEAN)
+        .with(&format!("mount -t ext4 -o {o} /dev/vda2 {OWN_SAVE}"), "")
+        .with(&format!("umount {OWN_SAVE}"), "");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let os = crate::puppy::live_os(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-12-11T00:00:00Z");
+    assert_eq!(codes(&v, "refusal_codes"), [code::SAVE_NOT_MOUNTED], "{}", pp(&v).pretty());
+    assert!(!t.p("/run/bko-holt").exists(), "a live Puppy dump made /run/bko-holt");
+    assert!(pp(&v).get("frugal").is_some_and(Value::is_null));
+}
+
+/// Another system's installed root (/etc/fstab and an os-release) that
+/// also holds a frugal Puppy directory isn't taken for Puppy, live.
+#[test]
+fn puppy_live_installed_root_refused() {
+    for os_release in ["etc/os-release", "usr/lib/os-release"] {
+        let t = live_tree(12, false);
+        t.file("/initrd/mnt/dev_save/etc/fstab", "UUID=x / ext4 defaults 0 1\n")
+            .file(&format!("/initrd/mnt/dev_save/{os_release}"), "ID=debian\n");
+        let (v, refused) = live_run(&t);
+        let r = refused.unwrap_or_else(|| panic!("{os_release}: not refused"));
+        assert!(r.contains("installed root") && r.contains("source open"), "{r}");
+        assert_eq!(codes(&v, "refusal_codes"), [code::INSTALLED_ROOT], "{os_release}");
+    }
+    // An fstab alone (no os-release) is no installed root.
+    let t = live_tree(12, false);
+    t.file("/initrd/mnt/dev_save/etc/fstab", "");
+    assert_eq!(live_run(&t).1, None);
+}
+
 /// A Puppy tree without PUPSTATE is not Puppy: its os-release is read as
 /// ever (no boot.puppy).
 #[test]
@@ -322,6 +369,8 @@ fn puppy_offline() {
         bs,
         [("/initrd/mnt/dev_save", "/dev/vdb2"), ("/run/puppy/esp", "/dev/vdb1")]
     );
+    // The ESP is in the backup tree as files: no image of it.
+    assert!(part_of(&v, "vdb1").get("esp_image").is_none());
     // No frugal install: not Puppy, and nothing dump --disk reads.
     let t = Tree::new("scn-puppy-none");
     t.file("/dev/vdb", disk(false)).dir(OWN_PROBE);
@@ -329,6 +378,104 @@ fn puppy_offline() {
     let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-11T00:00:00Z")
         .unwrap_err();
     assert!(e.contains("a Puppy Linux frugal install, nor Tiny Hat's TINYHAT"), "{e}");
+}
+
+/// The partition NAME in the dump V's disks.
+fn part_of<'a>(v: &'a Value, name: &str) -> &'a Value {
+    arr(v, &["storage", "disks"])
+        .iter()
+        .flat_map(|d| arr(d, &["partitions"]))
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// Sculpt OS's disk, enough for `dump --disk` to take it for Sculpt: GPT
+/// with GENODE* holding ext2.
+fn sculpt_disk() -> Vec<u8> {
+    let mut img = vec![0u8; 40960 * 512];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "5eed0000-0000-4000-8000-00000000d15d",
+            parts: vec![(LINUX, "0fc63daf-0000-4000-8000-0000000000c1", 2048, 36863, 0, "GENODE*")],
+        },
+    );
+    put(&mut img, 2048, &crate::probe::ext::sample::image(0, 2, 1, "GENODE"));
+    img
+}
+
+/// `dump --disk` of two disks, one a GPT with an ESP and an ext4 that isn't
+/// Puppy's: its ESP keeps its image (load writes it back), whether the
+/// system is another disk's (Sculpt) or a Puppy frugal install on the
+/// other disk; only the Puppy disk's ESP, in the tree as files, has none.
+#[test]
+fn puppy_offline_esp_image_only_dropped_for_puppy() {
+    // Sculpt on vdb, a GPT with an ESP and an ext4 on vdc: not looked at
+    // for Puppy, and its ESP's image kept.
+    let t = Tree::new("scn-puppy-mixed-sculpt");
+    t.file("/dev/vdb", sculpt_disk()).file("/dev/vdc", disk(false));
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let v = crate::other::offline::report(
+        &sys,
+        &["/dev/vdb".to_string(), "/dev/vdc".to_string()],
+        "2026-12-11T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(s(&v, &["os", "id"]), "sculpt");
+    assert!(!arr(part_of(&v, "vdc1"), &["esp_image"]).is_empty());
+    // Puppy on vdb, a GPT with an ESP and an ext4 with no frugal install
+    // on vdc: Puppy's ESP has no image, vdc's keeps its own.
+    let t = offline_tree();
+    t.file("/dev/vdc", disk(false));
+    let o = crate::rolog::clean_options("ext4");
+    let probe_c = "/run/bko-holt/puppy-probe-vdc2";
+    let runner = offline_runner()
+        .with("dumpe2fs -h /dev/vdc2", crate::rolog::samples::EXT_CLEAN)
+        .with(&format!("mount -t ext4 -o {o} /dev/vdc2 {probe_c}"), "")
+        .with(&format!("umount {probe_c}"), "");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let v = crate::other::offline::report(
+        &sys,
+        &["/dev/vdb".to_string(), "/dev/vdc".to_string()],
+        "2026-12-11T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(s(&v, &["os", "id"]), "puppy");
+    assert!(part_of(&v, "vdb1").get("esp_image").is_none());
+    assert!(!arr(part_of(&v, "vdc1"), &["esp_image"]).is_empty());
+}
+
+/// Offline, an ext4 that is another system's installed root with a frugal
+/// Puppy directory in it is refused, pointing at the installed system; an
+/// ext4 that can't be read is said as part of the look for Puppy.
+#[test]
+fn puppy_offline_installed_root_and_unread() {
+    let t = offline_tree();
+    t.file(&format!("{OWN_PROBE}/etc/fstab"), "UUID=x / ext4 defaults 0 1\n")
+        .file(&format!("{OWN_PROBE}/usr/lib/os-release"), "ID=debian\n");
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-11T00:00:00Z")
+        .unwrap_err();
+    assert!(
+        e.contains("vdb2 holds a frugal Puppy directory (/trixiepup64w)") && e.contains("installed root") && e.contains("source open"),
+        "{e}"
+    );
+    // A link on the way (etc -> elsewhere) is not followed: no root.
+    let t = offline_tree();
+    std::os::unix::fs::symlink("/elsewhere", t.p(&format!("{OWN_PROBE}/etc"))).unwrap();
+    t.file("/elsewhere/fstab", "").file(&format!("{OWN_PROBE}/usr/lib/os-release"), "ID=debian\n");
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let v = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-11T00:00:00Z")
+        .unwrap();
+    assert_eq!(s(&v, &["os", "id"]), "puppy");
+    // The ext4 unreadable (no dumpe2fs to tell its journal's state).
+    let t = Tree::new("scn-puppy-unread");
+    t.file("/dev/vdb", disk(false));
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-11T00:00:00Z")
+        .unwrap_err();
+    assert!(e.starts_with("while looking for a Puppy Linux frugal install"), "{e}");
 }
 
 /// load's plan of V onto vdb, with EXTRA.

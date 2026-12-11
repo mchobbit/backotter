@@ -198,6 +198,20 @@ is refused live: nothing on disk says when Puppy last saved. The stick's
 `dump --disk`: there is no root to chroot the dump into. Items 7 and 8
 remain.
 
+Review fixes (2026-12-11):
+
+- A live dump makes no directory and no mount. Puppy's `/run`, so
+  `/run/bko-holt`, is a directory of the save layer, not a tmpfs. The dump
+  reads the ESP with its own FAT reader and the ext4 where Puppy has it. If
+  the ext4 isn't at `/initrd/mnt/dev_save`, it refuses rather than mount it.
+  `--keep-luks-header` needs `--luks-header-dir` there.
+- An ext4 that is another system's installed root (`/etc/fstab` and an
+  os-release, as `source open` tells a root) is refused even if it holds a
+  frugal directory, live and offline (`installed_root`).
+- `dump --disk` keeps every ESP's `esp_image`. Only the ESP of the disk
+  `puppy::offline` identifies as Puppy loses it, since that ESP is in the
+  tree as files.
+
 1. **Detection and support.** bko-holt refuses Puppy today:
    - it has no SUPPORTED row (`osrel.rs`);
    - os-release says `ID=debian` from bdrv (only the puppy sfs says
@@ -225,6 +239,10 @@ remain.
    always consistent on disk.
 7. **BackShot1 scripts:**
    - `is_puppy` (PUPSTATE);
+   - mounts off the save layer: `TREE` (`/run/bs1-src`) and `RO_MOUNTS`
+     (`/run/bs1-ro`, where the ESP's hint path `/run/puppy/esp` lands) are
+     under Puppy's persistent `/run`. Mount a private tmpfs there first and
+     remove it after, or they end up in the save folder and its backup;
    - skip the root-on-disk checks (`bs1-backup`, `bs1-verify`,
      `bs1-common`);
    - coverage from the layout, with the ESP mounted;

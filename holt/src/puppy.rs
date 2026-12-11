@@ -97,6 +97,9 @@ pub mod code {
     pub const FS_LOG: &str = crate::rolog::FS_LOG;
     /// The partition isn't ext4.
     pub const NOT_EXT4: &str = "not_ext4";
+    /// The partition is another system's installed root (`is_installed_root`)
+    /// that also holds a frugal Puppy directory.
+    pub const INSTALLED_ROOT: &str = "installed_root";
 
     /// Warnings.
     pub const OTHER_MOUNT: &str = "other_mount";
@@ -246,6 +249,33 @@ pub fn is_frugal(names: &[String]) -> bool {
         && names
             .iter()
             .any(|n| n.starts_with("puppy_") && n.ends_with(".sfs"))
+}
+
+/// Whether the file system at BASE is an installed system's root: it has
+/// /etc/fstab and an os-release (/etc/os-release or /usr/lib/os-release),
+/// the test `bko-holt source open` takes a root by.  No link is followed on
+/// the way (`etc`, `usr`, `usr/lib`); the last component may be one
+/// (/etc/os-release is a link to ../usr/lib/os-release).  A frugal Puppy
+/// directory on such a file system is files of that system, not a Puppy
+/// install this module backs up (`code::INSTALLED_ROOT`).
+pub fn is_installed_root(sys: &Sys, base: &str) -> bool {
+    let has = |rel: &str| {
+        let mut at = base.trim_end_matches('/').to_string();
+        let comps: Vec<&str> = rel.split('/').collect();
+        for (i, c) in comps.iter().enumerate() {
+            at = format!("{at}/{c}");
+            if i + 1 < comps.len() && (sys.readlink(&at).is_some() || !sys.is_dir(&at)) {
+                return false;
+            }
+        }
+        sys.exists(&at) || sys.readlink(&at).is_some()
+    };
+    has("etc/fstab") && (has("etc/os-release") || has("usr/lib/os-release"))
+}
+
+/// The refusal of a frugal Puppy directory on DEV, an installed root.
+fn installed_root_refusal(dev: &str, dirs: &str) -> String {
+    format!("Puppy: {dev} holds a frugal Puppy directory ({dirs}) but is itself another system's installed root (/etc/fstab and an os-release): bko-holt backs up that installed system, not a Puppy run from files on it; boot the installed system and dump it, or `bko-holt source open` it from the rescue system")
 }
 
 /// FrugalPup's SAVESPEC: `SS_ID` (the partition's label or UUID) and
@@ -449,6 +479,10 @@ fn join(base: &str, rel: &str) -> String {
 /// as `crate::rolog` makes it (a dirty journal replayed into a throwaway
 /// snapshot, never into the source), removed after; F(None) when that
 /// can't be made (a journal no snapshot can take: its refusal in LOG).
+/// Offline only past the first case: a live dump never gets here with the
+/// partition elsewhere (`build` refuses it unread), so it makes no
+/// directory and no mount on a running Puppy, whose /run is in the save
+/// layer.
 fn with_read<R: Default>(
     sys: &Sys,
     p: &Value,
@@ -934,18 +968,31 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
         said.refuse(code::NOT_FRUGAL, format!("Puppy: PSUBDIR {psubdir:?} has characters load doesn't put in a glob or a path"));
     }
     let save_there = mounted_at(&f.save).iter().any(|x| x == SAVE_AT);
-    if m.live && !save_there {
-        said.refuse(code::SAVE_NOT_MOUNTED, format!("Puppy: {} isn't mounted at {SAVE_AT}, where Puppy's initrd mounts the frugal install's partition: not a running frugal install as this module knows it", name(&f.save)));
-    }
     let mut log = Vec::new();
-    let collected = with_read(sys, &f.save, SAVE_AT, "save", &mut log, |b| match b {
-        Some(base) => collect(sys, base, &psubdir, m, &mut said),
-        None => Collected::default(),
-    });
+    let collected = if m.live && !save_there {
+        // Refused, and not read: live, a mount of dump's own would be of a
+        // device the running system may be writing, and under RUN_DIR,
+        // which on Puppy is a directory of the save layer (/run is no
+        // tmpfs there).  A live dump makes no directory and no mount.
+        said.refuse(code::SAVE_NOT_MOUNTED, format!("Puppy: {} isn't mounted at {SAVE_AT}, where Puppy's initrd mounts the frugal install's partition: not a running frugal install as this module knows it", name(&f.save)));
+        Collected::default()
+    } else {
+        with_read(sys, &f.save, SAVE_AT, "save", &mut log, |b| match b {
+            Some(base) if is_installed_root(sys, base) => {
+                said.refuse(code::INSTALLED_ROOT, installed_root_refusal(&name(&f.save), if psubdir.is_empty() { "/" } else { &psubdir }));
+                Collected::default()
+            }
+            Some(base) => collect(sys, base, &psubdir, m, &mut said),
+            None => Collected::default(),
+        })
+    };
     for r in log {
         said.refuse(code::FS_LOG, r);
     }
-    if collected.frugal.is_null() && !said.refusals.iter().any(|(c, _)| *c == code::FS_LOG) {
+    let said_why = said.refusals.iter().any(|(c, _)| {
+        matches!(*c, code::FS_LOG | code::SAVE_NOT_MOUNTED | code::INSTALLED_ROOT)
+    });
+    if collected.frugal.is_null() && !said_why {
         said.refuse(code::SAVE_UNREAD, format!("Puppy: {} couldn't be read (not mounted at {SAVE_AT}, and a read-only mount failed or dump isn't root)", name(&f.save)));
     }
     // What names the partition's UUID: SAVESPEC and GRUB's configuration.
@@ -1089,30 +1136,48 @@ pub fn may_be_puppy_disk(d: &Value) -> bool {
 /// mounted read-only to look (`crate::rolog`).
 pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
     let mut hits: Vec<(Value, String)> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
     let mut log = Vec::new();
     for d in disks.iter().filter(|d| may_be_puppy_disk(d)) {
         for p in parts(d).filter(|p| fstype(p) == "ext4") {
-            let dirs = with_read(sys, p, "", &format!("probe-{}", name(p)), &mut log, |b| {
-                b.map(|b| frugal_dirs(sys, b)).unwrap_or_default()
-            });
-            hits.extend(dirs.into_iter().map(|x| (p.clone(), x)));
+            let (dirs, root) =
+                with_read(sys, p, "", &format!("probe-{}", name(p)), &mut log, |b| {
+                    b.map(|b| (frugal_dirs(sys, b), is_installed_root(sys, b)))
+                        .unwrap_or_default()
+                });
+            if root && !dirs.is_empty() {
+                let dirs: Vec<&str> = dirs.iter().map(|x| if x.is_empty() { "/" } else { x.as_str() }).collect();
+                roots.push(installed_root_refusal(&name(p), &dirs.join(", ")));
+            } else {
+                hits.extend(dirs.into_iter().map(|x| (p.clone(), x)));
+            }
         }
     }
     let mut said = Said::default();
+    let none = Seen { live: false, pupstate: None, specs: None, psubdir: None };
+    if !roots.is_empty() {
+        for r in roots {
+            said.refuse(code::INSTALLED_ROOT, r);
+        }
+        return Some(build(sys, None, said, &none));
+    }
     let (part, psubdir) = match hits.as_slice() {
         [] => {
             if log.is_empty() {
                 return None;
             }
+            // An ext4 that couldn't be read: whether it holds a frugal
+            // install isn't known (it may well be another system's).
             for r in log {
-                said.refuse(code::FS_LOG, r);
+                let r = r.strip_prefix("Puppy: ").unwrap_or(&r);
+                said.refuse(code::FS_LOG, format!("while looking for a Puppy Linux frugal install (no RedoxFS, GENODE partition or Tiny Hat's TINYHAT is on the disks either): {r}"));
             }
-            return Some(build(sys, None, said, &Seen { live: false, pupstate: None, specs: None, psubdir: None }));
+            return Some(build(sys, None, said, &none));
         }
         [(p, x)] => (p.clone(), x.clone()),
         more => {
             said.refuse(code::DUPLICATE, format!("Puppy: {} frugal installs on the disks ({}): dump --disk the disk of one, or leave one", more.len(), more.iter().map(|(p, x)| format!("{}:{}", name(p), if x.is_empty() { "/" } else { x })).collect::<Vec<_>>().join(", ")));
-            return Some(build(sys, None, said, &Seen { live: false, pupstate: None, specs: None, psubdir: None }));
+            return Some(build(sys, None, said, &none));
         }
     };
     let found = find(disks, &name(&part), &mut said);

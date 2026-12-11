@@ -13,7 +13,8 @@
 //! - systemd's gpt-auto ESP at /boot, else /efi (an empty directory of the
 //!   root, not mounted, no XBOOTLDR on the disk for /boot), when fstab
 //!   mounts no ESP, the root has systemd-gpt-auto-generator and the ESP is
-//!   on the root's disk;
+//!   on the root's disk; with the masks the root's systemd uses (its
+//!   generator's or its libsystemd-shared's text, H3);
 //! - every other ESP nothing mounts (the copies of a RAID's ESP that
 //!   grub-multi-install keeps, proxmox-boot-tool's) on the stick, outside
 //!   the tree (E2, the user 2026-12-10): `ESP_COPIES` under the opener's
@@ -48,6 +49,91 @@ const GPT_AUTO: [&str; 2] = [
     "usr/lib/systemd/system-generators/systemd-gpt-auto-generator",
     "lib/systemd/system-generators/systemd-gpt-auto-generator",
 ];
+
+/// Where a root keeps libsystemd-shared, the library the generator links
+/// (its RUNPATH): Arch's and older Debian's, Fedora's, a /lib of its own;
+/// Debian's multiarch usr/lib/TRIPLET/systemd is found by listing usr/lib.
+const SHARED_DIRS: [&str; 3] = ["usr/lib/systemd", "usr/lib64/systemd", "lib/systemd"];
+
+/// `grep -o -E` for the library's name in the generator (its `DT_NEEDED`):
+/// libsystemd-shared-262-1.so (Arch), libsystemd-shared-257.so (Debian).
+pub(in crate::source) const SHARED_NAME_RE: &str = r"libsystemd-shared-[0-9A-Za-z._+~-]+\.so";
+
+/// `grep -o -E` for the ESP mount options systemd's text holds: the newer
+/// pair (systemd 262 has it in libsystemd-shared's
+/// `esp_or_xbootldr_options`), the older umask (in the generator itself on
+/// old releases, in the library on Debian's 257).
+pub(in crate::source) const MASK_RE: &str = "fmask=0[0-7]{3},dmask=0[0-7]{3}|umask=0[0-7]{3}";
+
+/// The masks systemd has used for an ESP: preferred when one file holds
+/// more than one value of a kind.
+const SYSTEMD_FMASK: &str = "fmask=0177,dmask=0077";
+const SYSTEMD_UMASK: &str = "umask=0077";
+
+/// Options gpt-auto adds to the masks (vfat has nothing to execute).
+const GPT_AUTO_REST: &str = "noexec,nosuid,nodev";
+
+/// The library names in `grep -o` output (`SHARED_NAME_RE`'s), deduplicated,
+/// in order; a name with a slash is no file name and is dropped.
+pub(in crate::source) fn shared_lib_names(grep_out: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in grep_out.lines().map(str::trim) {
+        if l.starts_with("libsystemd-shared-")
+            && std::path::Path::new(l).extension().is_some_and(|e| e == "so")
+            && !l.contains('/')
+            && !v.iter().any(|x| x == l)
+        {
+            v.push(l.to_string());
+        }
+    }
+    v
+}
+
+/// The ESP masks in `grep -o` outputs of `MASK_RE`, one per file searched:
+/// the fmask/dmask pair when any file holds one (only a systemd that mounts
+/// an ESP with it has the string), else the umask; of several values of
+/// the kind found, systemd's own, else the only one.  None: no mask, or
+/// several that aren't systemd's (ambiguous).
+pub(in crate::source) fn esp_masks(outs: &[&str]) -> Option<String> {
+    let mut pairs: Vec<&str> = Vec::new();
+    let mut umasks: Vec<&str> = Vec::new();
+    for l in outs.iter().flat_map(|o| o.lines()).map(str::trim) {
+        if !l.is_ascii() {
+            continue;
+        }
+        let pair = l.len() == SYSTEMD_FMASK.len()
+            && l.starts_with("fmask=0")
+            && l[10..].starts_with(",dmask=0")
+            && l[7..10].bytes().chain(l[18..].bytes()).all(|b| (b'0'..=b'7').contains(&b));
+        let umask = l.len() == SYSTEMD_UMASK.len()
+            && l.starts_with("umask=0")
+            && l[7..].bytes().all(|b| (b'0'..=b'7').contains(&b));
+        let v = if pair {
+            &mut pairs
+        } else if umask {
+            &mut umasks
+        } else {
+            continue;
+        };
+        if !v.contains(&l) {
+            v.push(l);
+        }
+    }
+    let pick = |v: &[&str], known: &str| {
+        if v.contains(&known) {
+            Some(known.to_string())
+        } else if v.len() == 1 {
+            Some(v[0].to_string())
+        } else {
+            None
+        }
+    };
+    if pairs.is_empty() {
+        pick(&umasks, SYSTEMD_UMASK)
+    } else {
+        pick(&pairs, SYSTEMD_FMASK)
+    }
+}
 
 /// clr-boot-manager, where Solus keeps it.
 const CBM: [&str; 2] = ["usr/bin/clr-boot-manager", "usr/sbin/clr-boot-manager"];
@@ -102,13 +188,13 @@ impl Opener<'_> {
         } else if let Some((i, at)) = self.gpt_auto_esp(&esps) {
             let d = esps.remove(i);
             // gpt-auto's own options for an ESP, as the installed systemd has them.
-            let opts = self.gpt_auto_options();
+            let opts = self.gpt_auto_options(&d);
             self.extra_mount(
                 &d,
                 &at,
                 "esp_gpt_auto",
                 "no fstab line: systemd's gpt-auto mounts the root disk's ESP here",
-                opts,
+                &opts,
             )?;
         }
         if esps.is_empty() {
@@ -243,26 +329,115 @@ impl Opener<'_> {
         self.empty_dir("/efi").then(|| (i, "/efi".into()))
     }
 
-    /// The options the installed systemd's gpt-auto generator mounts an ESP
-    /// with: newer ones `fmask=0177,dmask=0077` (files 0600, directories
-    /// 0700), older ones `umask=0077`; the generator's own text says which,
-    /// so the backup records the modes the running system shows.
-    fn gpt_auto_options(&self) -> &'static str {
+    /// The options the installed systemd's gpt-auto generator mounts the
+    /// ESP D with, so the backup records (and load restores) the modes the
+    /// running system shows: newer ones `fmask=0177,dmask=0077` (files
+    /// 0600, directories 0700), older ones `umask=0077`.  The text of the
+    /// root's own generator and of the libsystemd-shared it links says
+    /// which (systemd 262 keeps the string in the library only), never the
+    /// stick's.  Not the version: which release changed it, and what a
+    /// distribution patched, would be a table to keep; the binaries' text
+    /// is what runs.  Nothing found: `umask=0077`, as before, with a note.
+    fn gpt_auto_options(&mut self, d: &Dev) -> String {
         let alt = self.o.altroot.clone();
-        let newer = GPT_AUTO.iter().any(|rel| {
-            self.in_root(&alt, rel).is_some_and(|p| {
-                self.h.lexists(&p)
-                    && self
-                        .cmd(&["grep", "-a", "-q", "-F", "fmask=0177", &p])
-                        .code
-                        == Some(0)
-            })
-        });
-        if newer {
-            "fmask=0177,dmask=0077,noexec,nosuid,nodev"
-        } else {
-            "umask=0077,noexec,nosuid,nodev"
+        let gens: Vec<String> = GPT_AUTO
+            .iter()
+            .filter_map(|rel| self.in_root(&alt, rel))
+            .filter(|p| self.h.lexists(p))
+            .fold(Vec::new(), |mut v, p| {
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+                v
+            });
+        let mut files = gens.clone();
+        if let Some(lib) = self.systemd_shared(&gens) {
+            files.push(lib);
         }
+        let outs: Vec<String> = files
+            .iter()
+            .map(|p| self.cmd(&["grep", "-a", "-o", "-E", MASK_RE, p]).stdout)
+            .collect();
+        let refs: Vec<&str> = outs.iter().map(String::as_str).collect();
+        let shown = |f: &[String]| {
+            f.iter()
+                .map(|p| p.strip_prefix(&alt).unwrap_or(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let masks = if let Some(m) = esp_masks(&refs) {
+            self.note(format!(
+                "{}: gpt-auto's options {m} (from the installed systemd's {})",
+                d.name,
+                shown(&files)
+            ));
+            m
+        } else {
+            self.note(format!(
+                "{}: no ESP mask found in the installed systemd's {} (or several that aren't systemd's); {SYSTEMD_UMASK} assumed, an older gpt-auto's: the backed-up ESP's modes may differ from the running system's",
+                d.name,
+                shown(&files)
+            ));
+            SYSTEMD_UMASK.to_string()
+        };
+        format!("{masks},{GPT_AUTO_REST}")
+    }
+
+    /// The root's libsystemd-shared that the generators GENS link: the
+    /// file of the name they hold (`DT_NEEDED`) in one of `SHARED_DIRS` or a
+    /// usr/lib/TRIPLET/systemd; with no name found, the one such library
+    /// there is (none when there are several).
+    fn systemd_shared(&self, gens: &[String]) -> Option<String> {
+        let alt = self.o.altroot.clone();
+        let mut names: Vec<String> = Vec::new();
+        for g in gens {
+            let o = self.cmd(&["grep", "-a", "-o", "-E", SHARED_NAME_RE, g]);
+            for n in shared_lib_names(&o.stdout) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        let mut dirs: Vec<String> = SHARED_DIRS.iter().map(ToString::to_string).collect();
+        if let Some(ul) = self.in_root(&alt, "usr/lib") {
+            for e in self.h.list(&ul) {
+                if e.contains("-linux-") && !e.contains('/') {
+                    dirs.push(format!("usr/lib/{e}/systemd"));
+                }
+            }
+        }
+        let mut found: Vec<String> = Vec::new();
+        for dir in &dirs {
+            let Some(dp) = self.in_root(&alt, dir) else {
+                continue;
+            };
+            if !self.h.is_real_dir(&dp) {
+                continue;
+            }
+            for n in self.h.list(&dp) {
+                let want = if names.is_empty() {
+                    n.starts_with("libsystemd-shared-")
+                        && std::path::Path::new(&n).extension().is_some_and(|e| e == "so")
+                } else {
+                    names.contains(&n)
+                };
+                if !want {
+                    continue;
+                }
+                if let Some(p) = self
+                    .in_root(&alt, &format!("{dir}/{n}"))
+                    .filter(|p| self.h.lexists(p))
+                {
+                    if !found.contains(&p) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        if names.is_empty() && found.len() != 1 {
+            return None;
+        }
+        found.into_iter().next()
     }
 
     /// D mounted read-only at AT (a path in the tree, a real directory),

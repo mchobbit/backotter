@@ -74,7 +74,11 @@ What changes from the official image:
   Haiku's registrar keeps the users, so the passwords go through `passwd`, on
   a pseudo-terminal (Python's `pty`): editing `/etc/shadow` doesn't reach the
   registrar.  sshd refuses `user` (`PermitRootLogin no`, `AllowUsers
-  backotter`); Haiku has no other uid 0 to refuse.
+  backotter`); Haiku has no other uid 0 to refuse.  It starts sshd only once
+  package_daemon's first-boot processing has added openssh's `sshd` user (up
+  to 60 s; before that sshd exits, "Privilege separation user sshd does not
+  exist"), and says remote access is on only once sshd takes connections on
+  port 22 (up to 20 s), as the BSD images' `remote-access` does (30 s).
 - The boot job: `system/settings/launch/backotter` has launch_daemon run
   `boot` at every boot, once the registrar is up.  It deletes `backotter`,
   `user`'s password, the host keys and the console's note (and stamps

@@ -20,6 +20,47 @@ note=/boot/system/var/run/backotter/remote-access
 
 [ "$(id -u)" -eq 0 ] || { echo "remote-access: must run as uid 0" >&2; exit 1; }
 
+# wait_for_sshd_user SECONDS: until openssh's "sshd" user (sshd's privilege
+# separation) is there, for SECONDS at most.  The package declares it, and
+# package_daemon adds it in its first-boot processing, which runs on its own,
+# a while after the boot (every boot of an image no one has booted yet: each
+# L1 and farm boot).  Without a graphics card the serial console can come
+# first, and sshd then exits: "Privilege separation user sshd does not exist"
+# (RescueGrind1 L1: p03, p07, p08 under uefi, p09 under bios).  package_daemon
+# adds the users first, then runs the packages' first-boot scripts; openssh's
+# (sshd_keymaker.sh) makes only the host keys still missing.
+wait_for_sshd_user() {
+    i=0
+    until id sshd >/dev/null 2>&1; do
+        [ "$i" -gt 0 ] || echo "remote-access: waiting for Haiku's first-boot setup to add the sshd user ..."
+        [ "$i" -lt "$1" ] || { echo "remote-access: no sshd user after $1 s (Haiku's first-boot setup, package_daemon's, hasn't added it)" >&2; return 1; }
+        i=$((i + 1))
+        sleep 1
+    done
+}
+# sshd_answers: something takes connections on port 22.  sshd leaves the
+# foreground before it binds the port, so its start below returns before a
+# client can connect ("Connection refused": RescueGrind1 L1 p15).  Anything
+# but that is sshd's own answer: this probe logs in with nothing (BatchMode,
+# no keys), so "Permission denied" is the usual one.  -F /dev/null: no
+# ssh_config, and no ~/.ssh made on the stick.
+sshd_answers() {
+    out=$(ssh -F /dev/null -o BatchMode=yes -o PubkeyAuthentication=no -o ConnectTimeout=5 \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        "$user@127.0.0.1" true 2>&1 </dev/null) && return 0
+    case $out in *"Connection refused"*) return 1 ;; esac
+    return 0
+}
+# wait_for_sshd SECONDS: until sshd_answers, for SECONDS at most.
+wait_for_sshd() {
+    i=0
+    until sshd_answers; do
+        [ "$i" -lt "$1" ] || { echo "remote-access: sshd isn't taking connections on port 22 after $1 s" >&2; return 1; }
+        i=$((i + 1))
+        sleep 1
+    done
+}
+
 if ! id "$user" >/dev/null 2>&1; then
     useradd -d "$home" -s /bin/bash -n "BackOtter remote access" "$user"
 fi
@@ -56,9 +97,12 @@ sys.exit(0 if status == 0 and sent == 2 else 1)
 EOF
 done
 
+wait_for_sshd_user 60 || exit 1
 ssh-keygen -A >/dev/null
 # Chosen a second time, sshd is already up: only the passwords change.
 ps | grep -q '/bin/sshd\( \|$\)' || /boot/system/bin/sshd
+# "ON" below only once a login can reach sshd.
+wait_for_sshd 20 || exit 1
 
 mkdir -p /boot/system/var/run/backotter
 chmod 700 /boot/system/var/run/backotter

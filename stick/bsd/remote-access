@@ -20,6 +20,30 @@ os=$(uname -s)
 
 [ "$(id -u)" -eq 0 ] || { echo "remote-access: must run as root" >&2; exit 1; }
 
+# sshd_answers: something takes connections on port 22.  sshd leaves the
+# foreground (daemon(3)) before it binds the port, so the start below returns
+# before a client can connect: on one slow CPU a login right after it got
+# "Connection refused" (RescueGrind1 L1: NetBSD p02, DragonFly's bios rows
+# with 1 vCPU).  Anything but that is sshd's own answer: this probe logs in
+# with nothing (BatchMode, no keys), so "Permission denied" is the usual one.
+# -F /dev/null: no ssh_config, and no ~/.ssh made.
+sshd_answers() {
+    out=$(ssh -F /dev/null -o BatchMode=yes -o PubkeyAuthentication=no -o ConnectTimeout=5 \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        "$user@127.0.0.1" true 2>&1 </dev/null) && return 0
+    case $out in *"Connection refused"*) return 1 ;; esac
+    return 0
+}
+# wait_for_sshd SECONDS: until sshd_answers, for SECONDS at most.
+wait_for_sshd() {
+    i=0
+    until sshd_answers; do
+        [ "$i" -lt "$1" ] || { echo "remote-access: sshd isn't taking connections on port 22 after $1 s" >&2; return 1; }
+        i=$((i + 1))
+        sleep 1
+    done
+}
+
 if ! id "$user" >/dev/null 2>&1; then
     case $os in
         FreeBSD|DragonFly) pw useradd "$user" -m -s /bin/sh -G wheel -c "BackOtter remote access" ;;
@@ -57,6 +81,8 @@ case $os in
     SunOS) svcadm enable -st network/ssh ;;
     *) service sshd onestatus >/dev/null 2>&1 || service sshd onestart >/dev/null ;;
 esac
+# "ON" below only once a login can reach sshd.
+wait_for_sshd 30 || exit 1
 
 mkdir -p -m 700 /var/run/backotter
 {

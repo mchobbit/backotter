@@ -170,9 +170,10 @@ opens them read-only on the stick again:
       compare them)
   Q41 D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out;
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
-      restored whole, booted with every member (/proc/mdstat, zpool status); onto the
-      disks the backup has: DEGRADED typed, built degraded, booted; each restore's disks
-      deleted when it ends, the backup's after its last restore (N5)
+      restored whole, booted with every member (/proc/mdstat, zpool status), a SeaBIOS
+      guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
+      first; onto the disks the backup has: DEGRADED typed, built degraded, booted; each
+      restore's disks deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
       enrolment to make again (confirm screen, result screen)
@@ -3593,16 +3594,25 @@ def boot_c_bus(gdir: str, g: str) -> str:
     return guest_disk_bus(gdir) if g.startswith(OWN_BUS_BOOT_PREFIXES) else "nvme"
 
 
-def bkos_boot(i: int, path: str, bus: str = "nvme") -> list[str]:
+def bkos_boot(i: int, path: str, bus: str = "nvme", rank: int | None = None) -> list[str]:
     """bkos(I, PATH) on BUS (nvme or virtio: virtio-blk, the same serial), booted from in
-    index order (SeaBIOS takes the first; OVMF its entries)."""
+    index order (SeaBIOS takes the first; OVMF its entries), or RANK's place in it."""
     d = bkos(i, path)
     if bus == "virtio":
         d[-1] = f"virtio-blk-pci,drive=d{i},serial=BKOS1D{i}"
     elif bus != "nvme":
         raise SystemExit(f"stick-backup-qemu: boot C can't attach disks on bus {bus!r} (nvme or virtio)")
-    d[-1] += f",bootindex={2 + i}"
+    d[-1] += f",bootindex={2 + (i if rank is None else rank)}"
     return d
+
+
+def mbr_boot_code(path: str, dest: str) -> bytes:
+    """The first 440 bytes (the MBR's boot code) of qcow2 disk PATH, through DEST."""
+    qimg("dd", "-f", "qcow2", "-O", "raw", "bs=512", "count=1", f"if={path}", f"of={dest}")
+    with open(dest, "rb") as f:
+        code = f.read(440)
+    os.unlink(dest)
+    return code
 
 
 def fetch(vm: VM, remote: str, dest: str) -> bool:
@@ -3630,7 +3640,8 @@ def manifest(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
 
 def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: tuple[int, ...] = (),
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
-               booted=None, before_tsv: str | None = None, before_root: str | None = None) -> str:
+               booted=None, before_tsv: str | None = None, before_root: str | None = None,
+               both_orders: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3640,7 +3651,10 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     restored system's after its first boot.  BEFORE_ROOT: boot A's record of the source's /
     own metadata (root_record), compared field by field (ROOT_FIELDS) with the restored /,
     read in boot B once the restore has passed, before anything boots the restored disks
-    (stick-backup.md, B1).  Returns the restore's output."""
+    (stick-backup.md, B1).  BOTH_ORDERS (a SeaBIOS guest on several disks): every restored
+    disk's MBR boot code is GRUB's (read on the host), and boot C runs again with the disks'
+    boot order reversed, so the system boots whichever disk is first (Q41 zfsmirror,
+    2026-12-11: GRUB went only on the disk the heal added).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3707,29 +3721,41 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
         vm.stop()
     if rc != 0:
         return out
-    # C: the restored disks booted, the passphrase typed on the serial console.
+    # C: the restored disks booted, the passphrase typed on the serial console; with
+    # BOTH_ORDERS again with the boot order reversed (the last disk first).
     key = os.path.join(gdir, "id_ed25519")
-    wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted-typed.log", os.path.join(gdir, typed[0]), "--"]
-            if typed else None)
     bus = boot_c_bus(gdir, g)
-    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p, bus) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
-            memory=restored_memory(uefi), nic_addr=nic_addr)
-    try:
-        up = vm.wait_ssh(900, "root", key)
-        r = vm.ssh(BOOTED, 120, "root", key)
-        save_out(a, case, f"{rwho}: the restored guest", r.stdout + r.stderr)
-        if res.check(case, up and r.returncode == 0, f"{rwho}: the restored guest boots"
-                     + (" (its passphrase typed on the serial console)" if typed else "") + " and answers over SSH"):
-            if booted is not None:
-                booted(r.stdout)
-        vm.ssh("poweroff", 20, "root", key)
+    orders = [list(blanks)]
+    if both_orders and not uefi and len(blanks) > 1:
+        for i, p in blanks.items():
+            code = mbr_boot_code(p, f"{rtag}-mbr{i}.raw")
+            res.check(case, any(code) and b"GRUB" in code,
+                      f"{rwho}: restored disk {i}'s MBR boot code is GRUB's"
+                      + ("" if any(code) else " (FOUND: zeros)"))
+        orders.append(list(reversed(blanks)))
+    for n, order in enumerate(orders):
+        sfx = "" if n == 0 else "-rev"
+        owho = rwho if len(orders) == 1 else f"{rwho} (disk {order[0]} first)"
+        wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted{sfx}-typed.log", os.path.join(gdir, typed[0]), "--"]
+                if typed else None)
+        vm = VM(a, f"{case}-{who}-booted{sfx}", [bkos_boot(i, blanks[i], bus, rank) for rank, i in enumerate(order)],
+                uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
         try:
-            vm.proc.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            pass
-    finally:
-        vm.kill()
-        vm.console.close()
+            up = vm.wait_ssh(900, "root", key)
+            r = vm.ssh(BOOTED, 120, "root", key)
+            save_out(a, case, f"{owho}: the restored guest", r.stdout + r.stderr)
+            if res.check(case, up and r.returncode == 0, f"{owho}: the restored guest boots"
+                         + (" (its passphrase typed on the serial console)" if typed else "") + " and answers over SSH"):
+                if booted is not None:
+                    booted(r.stdout)
+            vm.ssh("poweroff", 20, "root", key)
+            try:
+                vm.proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            vm.kill()
+            vm.console.close()
     if before_tsv is None:
         return out
     # D: the restored system's files after its first boot, against the source's.
@@ -3833,7 +3859,7 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
             return
         out = restore((1,), pre="1\n",
                       want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                      booted=checks(whole, False, f"{g} whole"))
+                      booted=checks(whole, False, f"{g} whole"), both_orders=True)
         res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
         restore((1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
                 want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED"),
@@ -3849,7 +3875,7 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         if facts.get("id"):
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                    booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"))
+                    booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"), both_orders=True)
     finally:
         backup_done((0,), m)
 

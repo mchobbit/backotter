@@ -3,13 +3,15 @@
 OLD bko-holt and by the NEW one, every tree recorded with fsmeta.py and dumped, then judged.
 
 Usage: stacks-judge.py run TEST_IMG GUEST WORK_DIR OUT_DIR --old OLD_HOLT --new NEW_HOLT
-                           [--vms DIR] [--port N] [--work-max GIB]
+                           [--vms DIR] [--port N] [--work-max GIB] [--backup-by-each]
+                           [--save-repos DIR]
        stacks-judge.py compare OUT_DIR [--json OUT.json]
 
 run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the records in OUT_DIR):
   boot O  GUEST's disks (overlays) beside a stick, opened read-only by OLD's `bko-holt source
           open` and dumped in a chroot as bko-stick-lib's chroot_dump does (dump-src-oldopen),
           closed; how many bytes each overlay took is logged (an md bitmap's rewrite: F2/E1);
+          refused on uncovered ESPs alone (F1), opened again with --allow-uncovered (F8);
   boot A  the same with NEW: the source recorded (fsmeta-src, the ESP copies' records
           fsmeta-src-esp-KEY, dump-src), closed, then bko-stick-backup's first backup of
           GUEST (stick-backup-qemu.py's stack_run: NEW on the stick, this checkout's
@@ -20,6 +22,13 @@ run (on a farm host, under cmp-run.sh --reserve; everything in WORK_DIR, the rec
           root-compare kept; then the restored disks, before they ever boot, opened
           read-only by NEW and recorded as boot A recorded the source (fsmeta-H,
           fsmeta-H-esp-KEY, dump-H); the restored disks deleted.
+--backup-by-each (a change to what the BACKUP records, as H3's ESP masks): boot O is left
+out and boot A runs twice, OLD's first: OLD on its own stick (rt-stick0-old) opens and
+records the source with fsmeta (src-oldopen, as boot A records src) and makes its own
+backup (stack_run's label GUEST-oldbk: backup-old.out); then NEW's as above.  Each boot B
+restores its own bko-holt's backup.  --save-repos DIR: each backup's machine folder and
+test password (stick-backup-qemu.py's save_repo: DIR/GUEST for NEW's, DIR/GUEST-oldbk for
+OLD's), for stacks-d11-compare.py; put DIR in the RAM disk.
 The source is never booted: every record of it reads the same bytes.  Nothing outside
 WORK_DIR and OUT_DIR is written; WORK_DIR is emptied at the end unless the run failed
 (--keep is the caller's: move WORK_DIR to /bkoscratch then).
@@ -70,6 +79,14 @@ INTENDED: dict[str, list[tuple[str, str]]] = {
                     r"boot/grub2|boot/grub2/i386-pc|boot/grub2/x86_64-efi)$", "E4: the alias's mount-point dirs")],
     "solus49": [E3],
     "void-zbm-enc": [E3, (r"^run$", "N3: /run's times kept"), (r"^run/bko-be(/.*)?$", "N3: no /run/bko-be")],
+    "arch-gptauto": [E3, (r"^boot(/.*)?$", "H3: the gpt-auto ESP's masks (fmask=0177,dmask=0077 on systemd 262)")],
+}
+
+# What a change to `source open` itself changes in the source's dump as OLD and NEW open it
+# (boot O or --backup-by-each's src-oldopen against src): DIFF line regexes, by guest.
+INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
+    "arch-gptauto": [(r"^DIFF storage\.mounts\.\d+\.super_options: \"[^\"]*\bfmask=0077,dmask=0077\b[^\"]*\" -> "
+                      r"\"[^\"]*\bfmask=0177,dmask=0077\b", "H3: the gpt-auto ESP mounted with systemd 262's masks")],
 }
 
 
@@ -90,6 +107,7 @@ def load(name: str, path: str):
 # /run/jrec/out, closed again.  FSMETA=1: fsmeta.py of the tree and of each ESP copy
 # mounted outside it ("extra" entries with "at"), before the chroot dump.
 RECORD = r"""set -u
+OU='@ONLY_UNCOVERED@'
 J=/run/jrec; O=$J/out; mkdir -p -m 700 $J $O $J/bin
 findmnt -rn $J/bin >/dev/null || mount -t tmpfs -o mode=700,size=256M tmpfs $J/bin
 install -m 755 /tmp/jrec-holt $J/bin/bko-holt
@@ -99,6 +117,13 @@ for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do disks=
 keys=; for k in /run/sbk-keys/*; do [ -f "$k" ] && keys="$keys --key-file ${k##*/}=$k"; done
 $H --version | head -n 1
 $H source open $disks $keys --altroot $S --json >$O/open-$L.json; rc=$?
+if [ $rc -ne 0 ] && [ RETRY = 1 ] && python3 -c "$OU" $O/open-$L.json; then
+    # Refused on uncovered ESPs alone (OLD and a root whose /run has contents, F1/F8):
+    # the layout is still a baseline, so open again listing them instead.
+    mv $O/open-$L.json $O/open-$L-refused.json
+    echo "open-refused=$rc (uncovered only: again with --allow-uncovered)"
+    $H source open $disks $keys --altroot $S --allow-uncovered --json >$O/open-$L.json; rc=$?
+fi
 echo "open=$rc"
 if [ $rc -eq 0 ]; then
     if [ FSMETA = 1 ]; then
@@ -128,6 +153,24 @@ fi
 $H source close --json >$O/close-$L.json; echo "close=$?"
 """
 
+# Exit 0 when the open document (argv[1]) was refused and every refusal is "uncovered".
+# No single quotes: it goes into RECORD inside '...'.
+ONLY_UNCOVERED_PY = """import json, sys
+try:
+    r = json.load(open(sys.argv[1])).get("refused") or []
+except Exception:
+    sys.exit(1)
+sys.exit(0 if r and all(x.get("code") == "uncovered" for x in r) else 1)
+"""
+
+
+def record_script(label: str, fsmeta: bool, uncovered_retry: bool = False) -> str:
+    """RECORD for LABEL.  UNCOVERED_RETRY (boot O, OLD's open only): a refusal on uncovered
+    ESPs alone is opened again with --allow-uncovered, the refusal kept as open-LABEL-refused."""
+    assert "'" not in ONLY_UNCOVERED_PY
+    return (RECORD.replace("LABEL", label).replace("FSMETA", "1" if fsmeta else "0")
+            .replace("RETRY", "1" if uncovered_retry else "0").replace("@ONLY_UNCOVERED@", ONLY_UNCOVERED_PY))
+
 
 def run(a: argparse.Namespace) -> int:
     q = load("sbq", SBQ)
@@ -137,33 +180,43 @@ def run(a: argparse.Namespace) -> int:
     gdir = os.path.join(a.vms, g)
     ns = argparse.Namespace(img=os.path.abspath(a.img), work=w, key=f"{w}/stick_key", vars=f"{w}/vars.fd",
                             vms=os.path.abspath(a.vms), holt=os.path.abspath(a.new), port=a.port,
-                            keep_failed=False, keep_max=None, work_max=a.work_max, save_repos=None,
+                            keep_failed=False, keep_max=None, work_max=a.work_max,
+                            save_repos=os.path.abspath(a.save_repos) if a.save_repos else None,
                             stack_guests=None, roundtrip_guests=None, holt_only_disk=True)
     ns.holt_sha = subprocess.run(["sha256sum", ns.holt], capture_output=True, text=True, check=True).stdout.split()[0]
     res = q.Results(w)
     q.JANITOR = jan = q.Janitor(ns, res)
     jan.case = "J"
     holts = {"old": os.path.abspath(a.old), "new": os.path.abspath(a.new)}
+    shas = {}
     for k, p in holts.items():
-        sha = subprocess.run(["sha256sum", p], capture_output=True, text=True, check=True).stdout.split()[0]
+        shas[k] = sha = subprocess.run(["sha256sum", p], capture_output=True, text=True, check=True).stdout.split()[0]
         log(f"{k} bko-holt {p}: sha256 {sha}")
-    summary: dict = {"guest": g, "holts": holts, "steps": {}}
+    by_each = bool(a.backup_by_each)
+    if ns.save_repos:
+        os.makedirs(ns.save_repos, exist_ok=True)
+    summary: dict = {"guest": g, "holts": holts, "shas": shas, "backup_by_each": by_each, "steps": {}}
 
     def step(name: str, ok: bool, what: str) -> bool:
         res.check("J", ok, f"{name}: {what}")
         summary["steps"][name] = {"ok": ok, "what": what}
         return ok
 
-    # The stick: the image with an SSH key and NEW in BACKOTTER, as a 64 GiB qcow2.
+    # The stick: the image with an SSH key and NEW in BACKOTTER, as a 64 GiB qcow2
+    # (--backup-by-each: OLD's too, rt-stick0-old).
     raw = f"{w}/stick.raw"
-    if not os.path.exists(f"{w}/rt-stick0.qcow2"):
+    bases = {"new": f"{w}/rt-stick0.qcow2", "old": f"{w}/rt-stick0-old.qcow2"}
+    if not os.path.exists(ns.key):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ns.key], check=True)
-        subprocess.run(["cp", "--sparse=always", ns.img, raw], check=True)
-        subprocess.run([q.ADD_KEY, raw, ns.key + ".pub"], check=True, capture_output=True)
-        q.put_holt(raw, ns.holt)
-        q.qimg("convert", "-O", "qcow2", raw, f"{w}/rt-stick0.qcow2")
-        q.qimg("resize", "-q", f"{w}/rt-stick0.qcow2", "64G")
-        os.remove(raw)
+    for k in (("old", "new") if by_each else ("new",)):
+        if not os.path.exists(bases[k]):
+            subprocess.run(["cp", "--sparse=always", ns.img, raw], check=True)
+            subprocess.run([q.ADD_KEY, raw, ns.key + ".pub"], check=True, capture_output=True)
+            q.put_holt(raw, holts[k])
+            q.qimg("convert", "-O", "qcow2", raw, bases[k])
+            q.qimg("resize", "-q", bases[k], "64G")
+            os.remove(raw)
+            log(f"stick {bases[k]}: {k} bko-holt in BACKOTTER")
     shutil.copy(f"{q.OVMF}/{q.VARS}", ns.vars)
     disks = q.spike().guest_disks(gdir, g)
 
@@ -171,7 +224,7 @@ def run(a: argparse.Namespace) -> int:
         subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), *files,
                         "backotter@127.0.0.1:/tmp/"], check=True, capture_output=True)
 
-    def record(vm, label: str, holt: str, fsmeta: bool) -> bool:
+    def record(vm, label: str, holt: str, fsmeta: bool, uncovered_retry: bool = False) -> bool:
         """The BKOS disks opened by HOLT, recorded as LABEL, the files fetched to OUT_DIR."""
         tmp = f"{w}/jrec-holt"
         shutil.copy(holt, tmp)
@@ -179,7 +232,7 @@ def run(a: argparse.Namespace) -> int:
         subprocess.run(["timeout", "120", "scp", *q.SSH_OPTS, "-i", ns.key, "-P", str(vm.port), tmp,
                         "backotter@127.0.0.1:/tmp/jrec-holt"], check=True, capture_output=True)
         os.remove(tmp)
-        r = vm.root(RECORD.replace("LABEL", label).replace("FSMETA", "1" if fsmeta else "0"), 7200)
+        r = vm.root(record_script(label, fsmeta, uncovered_retry), 7200)
         with open(f"{a.out}/record-{label}.out", "w") as f:
             f.write(r.stdout + r.stderr)
         want = ["open", "dump", "close"] + (["fsmeta"] if fsmeta else [])
@@ -194,40 +247,52 @@ def run(a: argparse.Namespace) -> int:
                     + " ".join(x for x in r.stdout.split() if re.match(r"^(open|fsmeta|dump|close|esp)", x) or "=" in x)[:300])
 
     ok = True
+    tag = f"{w}/j-{g}"
     try:
-        # Boot O: the source as OLD opens it.
-        tag = f"{w}/j-{g}"
-        ov = {i: q.overlay(f"{tag}-o{i}.qcow2", d) for i, d in enumerate(disks)}
-        vm = q.VM(ns, f"J-{g}-oldopen", [q.usb("stick", q.overlay(f"{tag}-ostick.qcow2", f"{w}/rt-stick0.qcow2"))]
-                  + [q.bkos(i, p) for i, p in ov.items()])
-        try:
-            if step("boot O", vm.wait_ssh(), "the stick boots"):
-                vm.inject()
-                q.put_keys(vm, gdir)
-                ok &= record(vm, "src-oldopen", holts["old"], fsmeta=False)
-        finally:
-            vm.stop()
-        writes = {i: q.own_data(p) for i, p in ov.items()}
-        summary["oldopen_overlay_bytes"] = writes
-        log(f"   OLD's open: overlay bytes per disk {writes}")
-        for p in list(ov.values()) + [f"{tag}-ostick.qcow2"]:
-            os.remove(p)
+        if not by_each:
+            # Boot O: the source as OLD opens it.
+            ov = {i: q.overlay(f"{tag}-o{i}.qcow2", d) for i, d in enumerate(disks)}
+            vm = q.VM(ns, f"J-{g}-oldopen", [q.usb("stick", q.overlay(f"{tag}-ostick.qcow2", f"{w}/rt-stick0.qcow2"))]
+                      + [q.bkos(i, p) for i, p in ov.items()])
+            try:
+                if step("boot O", vm.wait_ssh(), "the stick boots"):
+                    vm.inject()
+                    q.put_keys(vm, gdir)
+                    ok &= record(vm, "src-oldopen", holts["old"], fsmeta=False, uncovered_retry=True)
+            finally:
+                vm.stop()
+            writes = {i: q.own_data(p) for i, p in ov.items()}
+            summary["oldopen_overlay_bytes"] = writes
+            log(f"   OLD's open: overlay bytes per disk {writes}")
+            for p in list(ov.values()) + [f"{tag}-ostick.qcow2"]:
+                os.remove(p)
 
-        # Boot A: the source as NEW opens it, recorded, then the backup.
-        def during(vm, names):
-            nonlocal ok
-            ok &= record(vm, "src", holts["new"], fsmeta=True)
-        facts, out = q.stack_run(ns, res, "J", g, during=during, stick_base=f"{w}/rt-stick0.qcow2",
-                                 want_extra=dict(q.STACKS).get(g, ()))
-        with open(f"{a.out}/backup.out", "w") as f:
-            f.write(out)
-        summary["backup_facts"] = {k: facts.get(k) for k in ("id", "tags", "snapshots")}
-        if not step("backup", bool(facts.get("id")), f"NEW's backup, snapshot {facts.get('id')}"):
-            return 1
+        # Boot A: the source as NEW opens it, recorded, then the backup (--backup-by-each:
+        # OLD's first, on its own stick, the source recorded as src-oldopen).
+        sticks = {}
+        for bk in (("old", "new") if by_each else ("new",)):
+            label = "src" if bk == "new" else "src-oldopen"
+            who = g if bk == "new" else f"{g}-oldbk"
+            nsk = argparse.Namespace(**vars(ns))
+            nsk.holt, nsk.holt_sha = holts[bk], shas[bk]
 
-        # Boots B: the restores.
-        stick = f"{w}/j-{g}-stick.qcow2"
+            def during(vm, names, label=label, bk=bk):
+                nonlocal ok
+                ok &= record(vm, label, holts[bk], fsmeta=True, uncovered_retry=bk == "old")
+            facts, out = q.stack_run(nsk, res, "J", g, during=during, stick_base=bases[bk],
+                                     want_extra=dict(q.STACKS).get(g, ()), label=None if bk == "new" else who)
+            with open(f"{a.out}/backup{'' if bk == 'new' else '-old'}.out", "w") as f:
+                f.write(out)
+            summary["backup_facts" + ("" if bk == "new" else "_old")] = {k: facts.get(k) for k in ("id", "tags", "snapshots")}
+            if not step("backup" if bk == "new" else "backup old", bool(facts.get("id")),
+                        f"{bk.upper()}'s backup, snapshot {facts.get('id')}, holt sha256 {shas[bk][:12]} "
+                        f"in the log: {shas[bk] in out}"):
+                return 1
+            sticks[bk] = f"{w}/j-{who}-stick.qcow2"
+
+        # Boots B: the restores (--backup-by-each: each of its own bko-holt's backup).
         for k in ("old", "new"):
+            stick = sticks[k] if by_each else sticks["new"]
             rtag = f"{tag}-{k}"
             blanks = {}
             for i, d in enumerate(disks):
@@ -345,7 +410,16 @@ def compare(a: argparse.Namespace) -> int:
             print(f"info fsjudge src old: rc {rc}: {last}")
         for ln in diffs[:25]:
             print(f"     {k}: {ln}")
+    # --backup-by-each: OLD's own pipeline, the source as OLD opened it against OLD's restore.
+    srco = rec(out, "src-oldopen")
+    if srco:
+        rc, diffs, last = judge_fs(srco, old)
+        res["fsjudge_oldopen_old"] = {"rc": rc, "diffs": diffs[:200], "last": last}
+        print(f"info fsjudge src-oldopen old (OLD's backup and restore): rc {rc}: {last}")
+        for ln in diffs[:25]:
+            print(f"     old: {ln}")
     S, O, N = fm.load_record(src), fm.load_record(old), fm.load_record(new)
+    vfat_modes(out, {"src-oldopen": fm.load_record(srco) if srco else None, "src": S, "old": O, "new": N}, res)
     sn = fm.differences(S, N)
     so = fm.differences(S, O)
     sn_pairs = {(k, p) for k, v in sn.items() for p in v}
@@ -413,6 +487,10 @@ def compare(a: argparse.Namespace) -> int:
     # the disks in serial order, device numbers, udev links and the recording boot's own
     # firmware and command line left out): the stick that recorded them is not the source.
     import tempfile
+    if os.path.exists(os.path.join(out, "open-src-oldopen-refused.json")):
+        res["oldopen_allow_uncovered"] = True
+        print("info dump src-oldopen: OLD refused the source on uncovered ESPs alone (F1) and opened it again with "
+              "--allow-uncovered: a baseline for the layout, none for the ESP copies")
     tmp = tempfile.mkdtemp(prefix="stacks-judge-")
     pre: set[str] = set()
     for name, x, y in (("dump src old", "src", "old"), ("dump src new", "src", "new"), ("dump old new", "old", "new"),
@@ -439,6 +517,15 @@ def compare(a: argparse.Namespace) -> int:
             lines = [ln for ln in lines if ln not in pre]
             for ln in same[:20]:
                 print(f"     pre-existing (the old restore's too) {ln[:250]}")
+        if name == "dump src oldopen newopen":
+            # The opener's own change (INTENDED_OPEN): the source's mounts as each opener mounted them.
+            rx = [(re.compile(r), why) for r, why in INTENDED_OPEN.get(g, [])]
+            meant = [(ln, next((why for r, why in rx if r.search(ln)), None)) for ln in lines]
+            res["dumps"][name]["intended"] = [ln for ln, why in meant if why]
+            for ln, why in meant:
+                if why:
+                    print(f"     intended ({why}) {ln[:250]}")
+            lines = [ln for ln, why in meant if not why]
         check(name, not lines and md[0] == md[1], f"judge.py {x} {y} (normalized): exit {r.returncode}, {len(lines)} DIFF "
               f"line(s); md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
               f"{ {k: v for k, v in md[1].items()} })"[:900])
@@ -451,6 +538,33 @@ def compare(a: argparse.Namespace) -> int:
             json.dump(res, f, indent=1)
     print(f"judge {g}:", "PASS" if good else "FAIL")
     return 0 if good else 1
+
+
+def vfat_modes(out: str, recs: dict, res: dict) -> None:
+    """Each vfat mount's paths (open-src.json's mounts, fstype vfat) with their mode and owner
+    in each record (None: no such record).  vfat stores no modes: a record shows the masks its
+    opener mounted with (src-oldopen: OLD's open; src, old, new: NEW's)."""
+    try:
+        doc = json.load(open(os.path.join(out, "open-src.json")))
+    except (OSError, ValueError):
+        return
+    for m in doc.get("mounts") or []:
+        if m.get("fstype") != "vfat":
+            continue
+        t = str(m.get("target") or "").strip("/")
+        opts = {k: str(next((x.get("options") for x in (json.load(open(os.path.join(out, f"open-{k}.json"))).get("mounts")
+                                                     or []) if str(x.get("target") or "").strip("/") == t), "?"))
+                for k in recs if os.path.exists(os.path.join(out, f"open-{k}.json"))}
+        print(f"info vfat /{t} mounted with: " + "; ".join(f"{k} {v}" for k, v in opts.items()))
+        names = [k for k, r in recs.items() if r is not None]
+        print(f"     {'path':48} " + " ".join(f"{k:>11}" for k in names))
+        rows = {}
+        for p in sorted({p for r in recs.values() if r for p in r if p == t or p.startswith(t + "/")}):
+            cells = [(f"{r[p]['mode']:04o} {r[p]['uid']}:{r[p]['gid']}" if p in r else "-") for k, r in recs.items()
+                     if r is not None]
+            rows[p] = dict(zip(names, cells))
+            print(f"     {p:48} " + " ".join(f"{c:>11}" for c in cells))
+        res.setdefault("vfat_modes", {})["/" + t] = {"options": opts, "paths": rows}
 
 
 def normalized_dump(path: str) -> dict:
@@ -517,6 +631,9 @@ def main() -> int:
     r.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"))
     r.add_argument("--port", type=int, default=2791)
     r.add_argument("--work-max", type=float, metavar="GIB")
+    r.add_argument("--backup-by-each", action="store_true",
+                   help="OLD makes its own backup too, and each restore restores its own bko-holt's")
+    r.add_argument("--save-repos", metavar="DIR", help="each backup's machine folder and test password to DIR")
     c = sub.add_parser("compare")
     c.add_argument("out")
     c.add_argument("--json")

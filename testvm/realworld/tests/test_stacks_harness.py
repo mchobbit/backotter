@@ -227,5 +227,202 @@ class StackGuestsTest(unittest.TestCase):
         self.assertEqual(got.get("want_extra"), ())
 
 
+class Q42ResultScreenTest(unittest.TestCase):
+    """HN6/Q2-H6 (2026-12-11): the result screen's lines carry an HH:MM:SS prefix
+    ("03:16:01 Enrol again: dm_crypt-0: ..."), so a check anchored at "^Enrol again:" never
+    matched and Q42 failed on a restore that passed."""
+
+    LINE = ("Enrol again: dm_crypt-0: its systemd-tpm2 enrolment came back with its kept header, "
+            "but it was made for the old machine")
+
+    def test_timestamped_line(self):
+        self.assertTrue(sbq.names_tpm2_reenrol("03:16:01 RESULT: PASS\n03:16:01 " + self.LINE + "\n"))
+
+    def test_bare_line(self):
+        self.assertTrue(sbq.names_tpm2_reenrol(self.LINE + "\n"))
+
+    def test_after_the_restore_line_is_not_it(self):
+        # The opener's earlier note ("After the restore: dm_crypt-0: its systemd-tpm2 ...")
+        # mustn't stand in for the result screen's line.
+        self.assertFalse(sbq.names_tpm2_reenrol("After the restore: dm_crypt-0: its systemd-tpm2 "
+                                                "enrolment came back with its kept header\n"))
+        self.assertFalse(sbq.names_tpm2_reenrol("03:16:01 Logs: Enrol again: dm_crypt-0: its systemd-tpm2 "
+                                                "enrolment came back with its kept header\n"))
+
+
+class BootAVarsTest(unittest.TestCase):
+    """HN3, Q2-F2 (2026-12-10): boot A ran void-zbm-enc on a fresh OVMF store, so the dump
+    held no ZFSBootMenu entries, load made none, and boot C ended in the UEFI Shell (the
+    guest has no EFI/BOOT fallback).  Boot A now starts from a copy of the guest's own
+    store (--guest-vars, Secure Boot off); boot B from a fresh one, a new machine's."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="sbq-vars-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.gdir = os.path.join(self.root, "void-zbm-enc")
+        self.work = os.path.join(self.root, "work")
+        os.makedirs(self.gdir)
+        os.makedirs(self.work)
+        self.devnull = open(os.devnull, "w")
+        self.addCleanup(self.devnull.close)
+        self._stdout, sys.stdout = sys.stdout, self.devnull
+        self.addCleanup(setattr, sys, "stdout", self._stdout)
+
+    def guest(self, opts, vars_data=b"GUEST-NVRAM"):
+        with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+            f.write(opts + "\n")
+        if vars_data is not None:
+            with open(os.path.join(self.gdir, "uefi-vars.fd"), "wb") as f:
+                f.write(vars_data)
+
+    def test_copy_of_the_guests_own(self):
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        tag = os.path.join(self.work, "q40-void-zbm-enc")
+        got = sbq.boot_a_vars(self.gdir, tag)
+        self.assertEqual(got, f"{tag}-vars.fd")
+        with open(got, "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+        # A copy: what boot A's firmware writes never reaches the guest's store.
+        with open(got, "wb") as f:
+            f.write(b"written by boot A")
+        with open(os.path.join(self.gdir, "uefi-vars.fd"), "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+
+    def test_none_without_own_store(self):
+        tag = os.path.join(self.work, "t")
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # no vm-run-options
+        self.guest("--uefi", None)
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # a fresh store's guest
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd", None)
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # named, not there
+        self.guest("--uefi --guest-vars uefi-vars.fd --guest-tpm aeon.tpm")
+        self.assertIsNone(sbq.boot_a_vars(self.gdir, tag))              # Secure Boot's store
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_stack_run_boots_on_it(self):
+        self.guest("--uefi --no-secure-boot --guest-vars uefi-vars.fd")
+        seen = {}
+
+        class VM:
+            def __init__(self, a, name, disks, **kw):
+                seen.update(kw, name=name)
+
+            def wait_ssh(self):
+                return False        # boot A stops here: nothing else runs
+
+            def stop(self):
+                pass
+        for name, fake in (("VM", VM), ("overlay", lambda path, backing, size=None: path),
+                           ("own_data", lambda p: 0),
+                           ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0"]))):
+            self.addCleanup(setattr, sbq, name, getattr(sbq, name))
+            setattr(sbq, name, fake)
+        a = argparse.Namespace(work=self.work, vms=self.root)
+        sbq.stack_run(a, sbq.Results(self.work), "Q40", "void-zbm-enc")
+        self.assertEqual(seen["vars_file"], os.path.join(self.work, "q40-void-zbm-enc-vars.fd"))
+        with open(seen["vars_file"], "rb") as f:
+            self.assertEqual(f.read(), b"GUEST-NVRAM")
+
+    def test_restore_starts_fresh(self):
+        # Boot B is a new machine's: rt_restore copies OVMF's own store, never the guest's.
+        import inspect
+        src = inspect.getsource(sbq.rt_restore)
+        self.assertIn('shutil.copy(f"{OVMF}/{VARS}", vars_fd)', src)
+        self.assertNotIn("boot_a_vars", src)
+
+class BiosBootMemoryTest(unittest.TestCase):
+    """HN1/Q2-H1 (2026-12-10): boot C of every SeaBIOS guest (rocky10-raid5, rocky10-lvm,
+    fedora44, ubuntu26-zfsmirror) printed "could not read the boot disk": SeaBIOS 1.17
+    can't read an NVMe disk in a 6 GiB q35 VM.  The same restored disks boot to "login:"
+    at 2 GiB (or 3 GiB) on NVMe.  Boot C of a non-UEFI guest runs at vm-run's 2 GiB, on
+    NVMe as before; OVMF keeps 6 GiB."""
+
+    def cmd(self, **kw):
+        a = argparse.Namespace(port=2222, vars="/nonexistent-vars", work=tempfile.mkdtemp(prefix="sbq-mem-"))
+        self.addCleanup(shutil.rmtree, a.work, True)
+        seen = {}
+
+        class Proc:
+            stdout = None
+
+        def popen(cmd, **_):
+            seen["cmd"] = cmd
+            return Proc()
+
+        orig_popen, orig_thread = sbq.subprocess.Popen, sbq.threading.Thread
+        sbq.subprocess.Popen = popen
+        sbq.threading.Thread = lambda **_: types.SimpleNamespace(start=lambda: None)
+        devnull = open(os.devnull, "w")
+        out, sys.stdout = sys.stdout, devnull
+        try:
+            vm = sbq.VM(a, "x", [sbq.bkos_boot(0, "/nonexistent.qcow2")], **kw)
+        finally:
+            sys.stdout = out
+            devnull.close()
+            sbq.subprocess.Popen, sbq.threading.Thread = orig_popen, orig_thread
+        sbq.VM.running.remove(vm)
+        vm.console.close()
+        c = seen["cmd"]
+        return int(c[c.index("-m") + 1]), c
+
+    def test_bios_restored_boot_fits_seabios(self):
+        mib, c = self.cmd(uefi=False, memory=sbq.restored_memory(False))
+        self.assertLessEqual(mib, 3072)
+        self.assertTrue(any(x.startswith("nvme,drive=d0,serial=BKOS1D0") for x in c))
+
+    def test_uefi_keeps_6g(self):
+        self.assertEqual(self.cmd(uefi=True, memory=sbq.restored_memory(True))[0], 6144)
+
+    def test_default_6g(self):
+        self.assertEqual(self.cmd(uefi=False)[0], 6144)
+
+
+class BootCBusTest(unittest.TestCase):
+    """HN2/Q2-H2 (2026-12-10): boot C attached the restored disks as NVMe, and
+    alpine324-luks's and alpine324-lvm's initramfs (mkinitfs features without nvme, as
+    testvm/bootstrap/alpine.sh builds them) found no root.  Boot C boots the Alpine guests on
+    their own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same
+    serials; every other guest on NVMe, as before."""
+
+    def setUp(self):
+        self.gdir = tempfile.mkdtemp(prefix="sbq-bus-")
+        self.addCleanup(shutil.rmtree, self.gdir, True)
+
+    def opts(self, text):
+        with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+            f.write(text)
+
+    def test_default_is_virtio(self):
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "virtio")
+        self.opts("--uefi --no-secure-boot\n")
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "virtio")
+
+    def test_named_bus(self):
+        self.opts("--uefi --disk-bus nvme --disk b.qcow2\n")
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "nvme")
+
+    def test_alpine_guests_on_their_own_bus(self):
+        self.opts("--uefi --no-secure-boot\n")
+        for g in ("alpine324-luks", "alpine324-lvm"):
+            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "virtio")
+
+    def test_others_on_nvme(self):
+        self.opts("--uefi\n")
+        for g in ("ubuntu26-luks", "rocky10-lvm", "leap16"):
+            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "nvme")
+
+    def test_virtio_device(self):
+        d = sbq.bkos_boot(1, "/w/r1.qcow2", "virtio")
+        self.assertIn("virtio-blk-pci,drive=d1,serial=BKOS1D1,bootindex=3", d)
+        self.assertFalse(any(x.startswith("nvme,") for x in d))
+
+    def test_nvme_device(self):
+        self.assertIn("nvme,drive=d0,serial=BKOS1D0,bootindex=2", sbq.bkos_boot(0, "/w/r0.qcow2"))
+
+    def test_other_bus_refused(self):
+        with self.assertRaises(SystemExit):
+            sbq.bkos_boot(0, "/w/r0.qcow2", "sata")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,652 @@
+"""kaos-bootstrap.sh (testvm/realworld: KaOS 2026.11 on the Thinkpad from the
+rescue stick, laid out as KaOS's Calamares does "Erase disk" with "Encrypt
+system": LUKS1, XFS, the ESP at /boot, Limine; docs/design/kaos.md) and its
+QEMU rehearsal: the arguments, and the installer's rules as the script's own
+functions run them from its text: the partition table, the fstab module's
+SSD test, mount options, /etc/fstab and /etc/crypttab to the byte as the
+fstab module's Python formats them, the limine module's command line, disk
+and partition and limine.conf (also as evaluated from a module's syntax
+tree), userkf5's lists, the settings.conf and module-config readers,
+localecfg, keyboard, the users module's /etc/hosts, driver_cleanup's
+removals, the root disk's modules from sysfs, the passphrase file's shape.
+The rehearsal's BackShot1 phase: what it stages (`backshot1 stage`'s
+scripts) and its boots.  No root, no disk: the script stops at its root
+check.  Runs on bash 3.2."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("kaos-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+SCRIPT = TESTVM / "realworld" / "kaos-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "kaos-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
+BASH = shutil.which("bash")
+PY = shutil.which("python3")
+TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
+UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+MAP = "luks-" + UUID
+
+FSTAB_HEADER = """# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a device; this may
+# be used with UUID= as a more robust way to name devices that works even if
+# disks are added and removed. See fstab(5).
+#
+# <file system>             <mount point>  <type>  <options>  <dump>  <pass>"""
+
+CRYPTTAB_HEADER = """# /etc/crypttab: mappings for encrypted partitions.
+#
+# Each mapped device will be created in /dev/mapper, so your /etc/fstab
+# should use the /dev/mapper/<name> paths for encrypted devices.
+#
+# See crypttab(5) for the supported syntax.
+#
+# NOTE: You need not list your root (/) partition here, but it must be set up
+#       beforehand by the initramfs (/etc/mkinitcpio.conf). The same applies
+#       to encrypted swap, which should be set up with mkinitcpio-openswap
+#       for resume support.
+#
+# <name>               <device>                         <password> <options>"""
+
+
+def function(name, text=TEXT):
+    """NAME's text from a bash file: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def pinned(name):
+    m = re.search(rf"^{name}=(\S+|\"[^\"]*\")$", TEXT, re.M)
+    assert m, f"no {name}= in kaos-bootstrap.sh"
+    return m.group(1).strip('"')
+
+
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("ESP_START_MIB", "ESP_MIB", "ESP_NAME", "GUID_ESP", "GUID_LINUX"))
+FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "mount_options", "fstab_line",
+             "crypttab_line", "fstab_text", "crypttab_text", "dracutlukscfg_text", "limine_cmdline", "limine_disk_part",
+             "limine_conf_text", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
+             "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
+             "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
+             "builtin_module", "dinit_service", "inside", "stale_entries"]
+
+
+def fstab_py(device, mountpoint, fs, options, check):
+    """The fstab module's print_fstab_line."""
+    return "{:41} {:<14} {:<7} {:<10} 0 {}".format(device, mountpoint, fs, options, check)
+
+
+def crypttab_py(name, device, password, options):
+    """The fstab module's print_crypttab_line."""
+    return "{:21} {:<45} {} {}".format(name, device, password, options)
+
+
+class Base(unittest.TestCase):
+    def sh(self, body, stdin=None):
+        script = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, input=stdin, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def out(self, body, stdin=None):
+        rc, out, err = self.sh(body, stdin)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def file(self, text, suffix=""):
+        with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+
+class Arguments(unittest.TestCase):
+    """Everything before the root check: a good command line gets as far as
+    "run it as root", a bad one stops with its reason first."""
+
+    def run_script(self, *args):
+        r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def accepted(self, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run it as root", out)
+
+    def refused(self, want, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("run it as root", out)
+        self.assertIn(want, out)
+
+    def test_good_command_lines(self):
+        iso = "/mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso"
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("BKOKAOSTEST", iso, "/mnt/bs1-backup/backshot1/keys", "kaostest")
+
+    def test_bad_command_lines(self):
+        iso, keys = "/x/k.iso", "/x/keys"
+        self.refused("usage:")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys)
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "k.iso", keys, "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+
+
+class Pins(unittest.TestCase):
+    def test_iso_and_layout_pins(self):
+        self.assertEqual(pinned("ISO_SHA256"), "4d55b45c585e83e701be5ba2df0d7dfb0c501f62c4f46d07810497c8a6006757")
+        self.assertEqual(pinned("ISO_NAME"), "KaOS-2026.11-x86_64.iso")
+        self.assertEqual((pinned("ESP_START_MIB"), pinned("ESP_MIB"), pinned("ESP_NAME")), ("2", "512", "KaOS"))
+        self.assertEqual(pinned("LUKS_FORMAT"), "-s 512 --batch-mode --force-password --type luks1")
+        self.assertEqual(pinned("INITRAMFS"), "/boot/initramfs-linux.img")
+        self.assertEqual(pinned("FALLBACK"), "/boot/initramfs-linux-fallback.img")
+        self.assertEqual(pinned("LIMINE_LABEL"), "KaOS with Limine Bootloader")
+        self.assertEqual(pinned("LIMINE_LOADER"), "/limine/BOOTX64.EFI")
+        self.assertEqual(pinned("UNPACK_SOURCE"), "/run/initramfs/live/kdeos/x86_64/root-image.sqfs")
+        self.assertEqual(pinned("DEFAULT_GROUPS").split(),
+                         ["users", "lp", "video", "network", "storage", "wheel", "audio", "lpadmin", "seat"])
+
+    def test_exec_sequence(self):
+        self.assertEqual(pinned("EXEC_SEQUENCE").split(), [
+            "partition", "zfs", "mount", "unpackfs", "machineid", "localeq", "keyboard", "localecfg",
+            "luksbootkeyfile", "luksopenswaphookcfg", "dracutlukscfg", "fstab", "zfshostid", "dracut", "usersq",
+            "networkcfg", "grubconf", "userkf5", "driver_cleanup", "nonfree_drivers", "package_removal", "limine",
+            "refind", "grub", "umount"])
+
+    def test_commands(self):
+        self.assertIn('live mkfs.fat -F32 -I "$ESP"', TEXT)
+        self.assertIn('live cryptsetup $LUKS_FORMAT luksFormat --key-file=- "$ROOTP" <"$KEY"', TEXT)
+        self.assertIn('live mkfs.xfs -f "/dev/mapper/$MAP"', TEXT)
+        self.assertIn('in_root dracut -f --hostonly --no-hostonly-cmdline "$INITRAMFS" --no-early-microcode --zstd --kver "$kver"', TEXT)
+        self.assertIn('live efibootmgr --create --disk "$ldisk" --part "$lpart" --label "$LIMINE_LABEL" --loader "$LIMINE_LOADER"', TEXT)
+        self.assertIn('live sgdisk "--typecode=$lpart:EF00" "$ldisk"', TEXT)
+        self.assertIn("in_root useradd -m -U -s /bin/bash -c", TEXT)
+        # The passphrase only ever on cryptsetup's stdin.
+        for line in TEXT.splitlines():
+            if re.search(r"\$KEY\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'<"\$KEY"|check_passphrase "\$KEY"|grep -rlaF -f "\$KEY"|^KEY=', line.strip()), line)
+
+    def test_stock_unlock_and_dinit(self):
+        # A stock installer-made system: BackShot1's unlock comes later; no systemd.
+        for word in ("keyscript", "unlock-key", "rd.luks.key", "systemctl enable", "GUEST"):
+            self.assertNotIn(word, TEXT)
+        self.assertIn('ln -s "../$1" "$T/etc/dinit.d/boot.d/$1"', TEXT)
+        self.assertIn("echo BKO-KAOS-INSTALL-OK", TEXT)
+
+
+class Layout(Base):
+    def test_sfdisk_512(self):
+        self.assertEqual(self.out("layout_sfdisk 512").splitlines(), [
+            "label: gpt",
+            'start=4096, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="KaOS"',
+            "start=1052672, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"])
+
+    def test_sfdisk_4096(self):
+        self.assertEqual(self.out("layout_sfdisk 4096").splitlines()[1:], [
+            'start=512, size=131072, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="KaOS"',
+            "start=131584, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4"])
+
+
+class Ssd(Base):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for disk, rot in (("nvme0n1", "0"), ("sda", "0"), ("sdb", "1"), ("mmcblk0", "0")):
+            q = Path(self.tmp.name, disk, "queue")
+            q.mkdir(parents=True)
+            (q / "rotational").write_text(rot + "\n")
+
+    def test_disk_names(self):
+        out = self.out("for p in /dev/nvme0n1p2 /dev/sda2 /dev/sdb12 /dev/mmcblk0p2 /dev/vda1; do fstab_module_disk $p; done")
+        self.assertEqual(out.splitlines(), ["nvme0n1", "sda", "sdb", "mmcblk0", "vda"])
+
+    def test_ssd(self):
+        d = self.tmp.name
+        out = self.out(f"for p in /dev/nvme0n1p2 /dev/sda2 /dev/sdb2 /dev/vda2; do disk_ssd {d} $(fstab_module_disk $p); done")
+        self.assertEqual(out.splitlines(), ["yes", "yes", "no", "no"])
+
+    def test_mount_options(self):
+        out = self.out("for fs in efi xfs vfat btrfs btrfs_swap ext4; do echo \"$fs $(mount_options $fs)\"; done")
+        self.assertEqual(out.splitlines(), ["efi defaults,umask=0077", "xfs defaults", "vfat defaults",
+                                            "btrfs defaults,compress=zstd:1", "btrfs_swap defaults,noatime",
+                                            "ext4 defaults"])
+
+
+class Tabs(Base):
+    def test_line_formats(self):
+        self.assertEqual(self.out(f"fstab_line /dev/mapper/{MAP} / xfs defaults 1"),
+                         fstab_py(f"/dev/mapper/{MAP}", "/", "xfs", "defaults", 1) + "\n")
+        self.assertEqual(self.out("fstab_line UUID=ABCD-1234 /boot vfat defaults,umask=0077 2"),
+                         fstab_py("UUID=ABCD-1234", "/boot", "vfat", "defaults,umask=0077", 2) + "\n")
+        self.assertEqual(self.out(f"crypttab_line {MAP} UUID={UUID} none ''"),
+                         crypttab_py(MAP, "UUID=" + UUID, "none", "") + "\n")
+        self.assertTrue(self.out(f"crypttab_line {MAP} UUID={UUID} none ''").endswith("none \n"))
+
+    def fstab(self, ssd):
+        lines = [fstab_py("UUID=ABCD-1234", "/boot", "vfat", "defaults,umask=0077", 2),
+                 fstab_py(f"/dev/mapper/{MAP}", "/", "xfs", "defaults", 1)]
+        if ssd == "yes":
+            lines.append(fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,noatime,mode=1777", 0))
+        got = self.out(f"fstab_text ABCD-1234 {MAP} \"$(mount_options efi)\" \"$(mount_options xfs)\" {ssd}")
+        self.assertEqual(got, FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines))
+
+    def test_fstab_ssd(self):
+        self.fstab("yes")
+
+    def test_fstab_hard_disk(self):
+        self.fstab("no")
+
+    def test_crypttab(self):
+        self.assertEqual(self.out(f"crypttab_text {MAP} {UUID}"),
+                         CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "none", "") + "\n")
+
+    def test_dracutlukscfg(self):
+        self.assertEqual(self.out("dracutlukscfg_text"), textwrap.dedent("""\
+            # Configuration file automatically written by the Calamares system installer
+            # (This file is written once at install time and should be safe to edit.)
+            # Enables support for LUKS full disk encryption with single sign on from GRUB.
+
+            # force installing /etc/crypttab even if hostonly="no"
+            install_items+=" /etc/crypttab "
+            """))
+
+
+# A limine module's create_conf as KaOS's is shaped (strings and .format()s
+# of the joined command line); the script evaluates the ISO's the same way.
+LIMINE_MODULE = '''\
+import os
+
+def create_conf(uuid, conf_path, kernel_line):
+    kernel_cmdline = " ".join(kernel_line)
+    lines = [
+        'timeout 10\\n',
+        'default_entry: 1\\n',
+        '\\n',
+        '/KaOS 2026.11\\n',
+        '    kernel_cmdline: {!s} rw\\n'.format(kernel_cmdline),
+    ]
+    with open(conf_path, "w") as f:
+        for line in lines:
+            f.write(line)
+'''
+
+
+class Limine(Base):
+    CMD = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} resume=/dev/mapper/{MAP}"
+
+    def test_cmdline(self):
+        self.assertEqual(self.out(f"limine_cmdline {UUID} {MAP}"), self.CMD + "\n")
+
+    def test_disk_part(self):
+        out = self.out("for d in /dev/nvme0n1p1 /dev/sda1 /dev/vda1 /dev/mmcblk0p1; do limine_disk_part $d; done")
+        # The module's rule: the last character, the rest less one (two for NVMe).
+        self.assertEqual(out.splitlines(), ["/dev/nvme0n1 1", "/dev/sda 1", "/dev/vda 1", "/dev/mmcblk0p 1"])
+
+    def test_conf_text(self):
+        lines = self.out(f"limine_conf_text '{self.CMD}'").splitlines()
+        self.assertEqual(lines[:3], ["timeout 10", "default_entry: 1", "interface_branding_colour: c6a0f6"])
+        self.assertIn("wallpaper: boot():/limine/wallpaper.jpg", lines)
+        self.assertEqual([x for x in lines if x.startswith("/")], ["/KaOS 2026.11", "/KaOS 2026.11 Fallback"])
+        self.assertEqual([x for x in lines if "module_path" in x],
+                         ["    module_path: boot():/initramfs-linux.img", "    module_path: boot():/initramfs-linux-fallback.img"])
+        self.assertEqual([x for x in lines if "kernel_cmdline" in x], [f"    kernel_cmdline: {self.CMD} rw"] * 2)
+        self.assertEqual([x for x in lines if "kernel_path" in x], ["    kernel_path: boot():/vmlinuz-linux"] * 2)
+
+    @unittest.skipUnless(PY, "no python3")
+    def test_conf_from_module(self):
+        m = self.file(LIMINE_MODULE, ".py")
+        self.assertEqual(self.out(f"limine_conf_py {m} '{self.CMD}' {PY}"),
+                         f"timeout 10\ndefault_entry: 1\n\n/KaOS 2026.11\n    kernel_cmdline: {self.CMD} rw\n")
+
+    @unittest.skipUnless(PY, "no python3")
+    def test_conf_from_module_refuses_what_it_cannot_evaluate(self):
+        m = self.file(LIMINE_MODULE.replace("'default_entry: 1\\n',", "'x {}'.format(uuid, 1),"), ".py")
+        rc, _, err = self.sh(f"limine_conf_py {m} '{self.CMD}' {PY}")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("can't evaluate", err)
+
+
+USERKF5_MODULE = '''\
+common_dirs = ["Desktop", ".config", ".config/autostart"]
+distro_settings = [("kdeglobals", ".config/"), (".bashrc", ""), ("croeso.desktop", ".config/autostart/")]
+def run():
+    pass
+'''
+
+SETTINGS = """\
+modules-search: [ local ]
+sequence:
+- show:
+  - welcomeq
+  - partition
+- exec:
+  - partition
+  - mount    # a comment
+  - unpackfs
+- show:
+  - finishedq
+"""
+
+
+class Readers(Base):
+    @unittest.skipUnless(PY, "no python3")
+    def test_userkf5(self):
+        m = self.file(USERKF5_MODULE, ".py")
+        self.assertEqual(self.out(f"userkf5_py {m} {PY}").splitlines(), [
+            "dir Desktop", "dir .config", "dir .config/autostart",
+            "file kdeglobals .config/", "file .bashrc .", "file croeso.desktop .config/autostart/"])
+
+    def test_settings_exec(self):
+        self.assertEqual(self.out(f"settings_exec {self.file(SETTINGS)}").split(), ["partition", "mount", "unpackfs"])
+
+    def test_yaml(self):
+        f = self.file(textwrap.dedent("""\
+            # comment
+            efi:
+              mountPoint: "/boot"
+              recommendedSize: 512MiB   # the ESP
+              label: "KaOS"
+            luksGeneration: luks1
+            defaultGroups:
+              - users
+              - "wheel"
+            user:
+              shell: /bin/bash
+            """))
+        self.assertEqual(self.out(f"yaml_get {f} efi mountPoint; yaml_get {f} efi recommendedSize; yaml_get {f} efi label; "
+                                  f"yaml_get {f} '' luksGeneration; yaml_get {f} user shell; yaml_list {f} defaultGroups").split(),
+                         ["/boot", "512MiB", "KaOS", "luks1", "/bin/bash", "users", "wheel"])
+        rc, _, _ = self.sh(f"yaml_get {f} '' nothere")
+        self.assertNotEqual(rc, 0)
+        rc, _, _ = self.sh(f"yaml_get {f} efi luksGeneration")
+        self.assertNotEqual(rc, 0)
+
+    def test_mount_conf(self):
+        f = self.file(textwrap.dedent("""\
+            extraMounts:
+                - device: proc
+                  fs: proc
+                  mountPoint: /proc
+            mountOptions:
+                - filesystem: default
+                  options: [ defaults ]
+                - filesystem: efi
+                  options: [ defaults, umask=0077 ]
+                - filesystem: btrfs
+                  options: [ defaults, compress=zstd:1 ]
+            """))
+        self.assertEqual(self.out(f"mount_conf_options {f}").splitlines(),
+                         ["default defaults", "efi defaults,umask=0077", "btrfs defaults,compress=zstd:1"])
+
+
+LOCALE_GEN = """# This file lists locales that you wish to have built.
+#
+#de_DE.UTF-8 UTF-8
+#en_GB.UTF-8 UTF-8
+#en_US ISO-8859-1
+#en_US.UTF-8 UTF-8
+#fr_FR.UTF-8 UTF-8
+"""
+
+
+class Locale(Base):
+    def test_locale_gen(self):
+        f = self.file(LOCALE_GEN, ".gen")
+        self.assertEqual(self.out(f"locale_gen_rewrite {f} en_US.UTF-8"),
+                         LOCALE_GEN + "\n###\n#\n# Locales enabled by Calamares\nen_US.UTF-8 UTF-8\n")
+
+    def test_locale_conf(self):
+        keys = ["LANG", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY", "LC_NAME",
+                "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]
+        self.assertEqual(self.out("locale_conf_text en_US.UTF-8"), "".join(f"{k}=en_US.UTF-8\n" for k in keys))
+
+    def test_vconsole(self):
+        # The filesystem package's file, one with a KEYMAP, none at all.
+        self.assertEqual(self.out(f"vconsole_rewrite {self.file('FONT=' + chr(10) + 'FONT_MAP=' + chr(10))} us"),
+                         "FONT=\nFONT_MAP=\nKEYMAP=us\n")
+        self.assertEqual(self.out(f"vconsole_rewrite {self.file('KEYMAP=de' + chr(10) + 'FONT=x' + chr(10))} us"),
+                         "KEYMAP=us\nFONT=x\n")
+        self.assertEqual(self.out("vconsole_rewrite /nonexistent/vconsole.conf us"), "KEYMAP=us\n")
+
+    def test_keyboard_files(self):
+        x = self.out("x11_keyboard_text us ''")
+        self.assertIn('        Option "XkbLayout" "us"\n        Option "XkbVariant" ""\nEndSection\n', x)
+        self.assertTrue(x.startswith("# Read and parsed by systemd-localed."))
+        self.assertEqual(self.out("default_keyboard_text pc105 us ''"),
+                         '# KEYBOARD CONFIGURATION FILE\n\n# Consult the keyboard(5) manual page.\n\n'
+                         'XKBMODEL="pc105"\nXKBLAYOUT="us"\nXKBVARIANT=""\nBACKSPACE="guess"\n')
+
+    def test_hosts(self):
+        self.assertEqual(self.out("hosts_text thinkpad"),
+                         "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+
+
+class Hardware(Base):
+    def test_used_gfx(self):
+        self.assertEqual(self.out("used_gfx_removals i915").split(),
+                         ["xf86-video-nouveau", "xf86-video-amdgpu", "xf86-video-ati", "xf86-video-vmware"])
+        self.assertEqual(self.out("used_gfx_removals ''").split(),
+                         ["xf86-video-intel", "xf86-video-nouveau", "xf86-video-amdgpu", "xf86-video-ati", "xf86-video-vmware"])
+        self.assertEqual(self.out("used_gfx_removals 'amdgpu radeon'").split(),
+                         ["xf86-video-intel", "xf86-video-nouveau", "xf86-video-vmware"])
+
+    def test_disk_modules(self):
+        t = Path(tempfile.mkdtemp(prefix="kaos-sys-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        for m in ("nvme", "xhci_pci"):
+            (t / "module" / m).mkdir(parents=True)
+            (t / "drivers" / m).mkdir(parents=True)
+            os.symlink(f"../../module/{m}", t / "drivers" / m / "module")
+        ctrl = t / "devices/pci0000:00/0000:00:06.0/0000:01:00.0"
+        dev = ctrl / "nvme/nvme0/nvme0n1"
+        dev.mkdir(parents=True)
+        os.symlink("../../../../drivers/nvme", ctrl / "driver")
+        (t / "block/nvme0n1").mkdir(parents=True)
+        os.symlink("../../devices/pci0000:00/0000:00:06.0/0000:01:00.0/nvme/nvme0", t / "block/nvme0n1/device")
+        self.assertEqual(self.out(f"disk_modules {t}/block/nvme0n1/device").split(), ["nvme"])
+
+
+class Image(Base):
+    """The target's kernel and dinit services, read from a tree laid out as
+    KaOS's packages lay it out (not usr-merged: linux's modules_install puts
+    its modules in /lib/modules)."""
+
+    def tree(self, moddirs=("lib/modules",), kver="6.18.3-1"):
+        t = Path(tempfile.mkdtemp(prefix="kaos-root-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        for m in moddirs:
+            (t / m / kver / "kernel/drivers").mkdir(parents=True)
+            (t / m / kver / "modules.builtin").write_text(
+                "kernel/drivers/nvme/host/nvme.ko\nkernel/drivers/nvme/host/nvme-core.ko\nkernel/fs/ext4/ext4.ko\n")
+            (t / m / f"extramodules-{kver[:4]}").mkdir()
+        return t
+
+    def test_kaos_layout(self):
+        t = self.tree()
+        self.assertEqual(self.out(f"image_kernels {t}"), "lib/modules 6.18.3-1\n")
+        # The built-in lookup at the kernel image_kernels found.
+        b = f"{t}/lib/modules/6.18.3-1/modules.builtin"
+        self.assertEqual(self.out(f"for m in nvme nvme_core ext4 dm_crypt xfs nvm; do builtin_module {b} $m && echo $m; done; true").split(),
+                         ["nvme", "nvme_core", "ext4"])
+
+    def test_usr_merged_and_none(self):
+        self.assertEqual(self.out(f"image_kernels {self.tree(('usr/lib/modules',))}"), "usr/lib/modules 6.18.3-1\n")
+        self.assertEqual(self.out(f"image_kernels {self.tree(('lib/modules', 'usr/lib/modules'))}"), "lib/modules 6.18.3-1\n")
+        empty = Path(tempfile.mkdtemp(prefix="kaos-root-"))
+        self.addCleanup(shutil.rmtree, empty, True)
+        self.assertEqual(self.out(f"image_kernels {empty}"), "")
+
+    def test_two_kernels(self):
+        t = self.tree()
+        (t / "lib/modules/6.17.9-1/kernel").mkdir(parents=True)
+        self.assertEqual(self.out(f"image_kernels {t}").split("\n")[:2], ["lib/modules 6.17.9-1", "lib/modules 6.18.3-1"])
+
+    def test_dinit_service(self):
+        t = self.tree()
+        (t / "etc/dinit.d").mkdir(parents=True)
+        (t / "usr/lib/dinit.d").mkdir(parents=True)
+        (t / "etc/dinit.d/sshd").write_text("type = process\n")
+        (t / "usr/lib/dinit.d/avahi").write_text("type = process\n")
+        self.assertEqual(self.out(f"dinit_service {t} sshd"), "sshd\n")
+        self.assertEqual(self.out(f"dinit_service {t} avahi-daemon avahi"), "avahi\n")
+        self.assertEqual(self.sh(f"dinit_service {t} NetworkManager networkmanager")[0], 1)
+
+    @unittest.skipUnless(subprocess.run(["realpath", "-m", "/x/y"], capture_output=True).returncode == 0,
+                         "no realpath -m (GNU coreutils) here")
+    def test_inside(self):
+        t = self.tree()
+        (t / "etc/ssh").mkdir(parents=True)
+        (t / "etc/fstab").write_text("")
+        os.symlink("../usr/lib/os-release", t / "etc/os-release")
+        self.out(f"inside {t} etc/fstab etc/os-release etc/ssh/sshd_config.d/10-backshot1.conf etc/new etc/.")
+        os.symlink("/etc/hosts", t / "etc/hosts")
+        os.symlink("../../../../../../../../../../etc/crypttab", t / "etc/crypttab")
+        os.symlink("/root", t / "root")
+        for f in ("etc/hosts", "etc/crypttab", "root/.ssh/authorized_keys"):
+            rc, out, err = self.sh(f"inside {t} etc/fstab {f}")
+            self.assertEqual(rc, 1, f)
+            self.assertIn(f"the image's /{f} leads out of the target", err)
+
+
+class Nvram(Base):
+    EFI = ("BootCurrent: 0001\nBootOrder: 0003,0001,0000,0004\n"
+           "Boot0000* KaOS with Limine Bootloader\tHD(1,GPT,11111111-2222-3333-4444-555555555555,0x1000,0x100000)/\\limine\\BOOTX64.EFI\n"
+           "      dp: 04 01 2a 00\n"
+           "Boot0001* BKO rescue\tHD(1,GPT,99999999-2222-3333-4444-555555555555,0x800,0x100000)/\\EFI\\BOOT\\BOOTX64.EFI\n"
+           "Boot0003* Fedora\tHD(1,GPT,AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE,0x800,0x100000)/\\EFI\\fedora\\shimx64.efi\n"
+           "Boot0004* KaOS with Limine Bootloader extra\tHD(1,GPT,77777777-2222-3333-4444-555555555555,0x800,0x1)/\\x.efi\n"
+           "Boot0005* KaOS with Limine Bootloader HD(1,GPT,66666666-2222-3333-4444-555555555555,0x800,0x1)/\\limine\\BOOTX64.EFI\n")
+
+    def test_stale(self):
+        out = self.out("stale_entries 'KaOS with Limine Bootloader' aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee 0f0f0f0f-1111-2222-3333-444444444444",
+                       stdin=self.EFI)
+        self.assertEqual(out.splitlines(), ["0000\tKaOS with Limine Bootloader", "0003\tFedora",
+                                            "0005\tKaOS with Limine Bootloader HD(1,GPT,66666666-2222-3333-4444-555555555555,0x800,0x1)/\\limine\\BOOTX64.EFI"])
+        self.assertEqual(self.out("stale_entries 'KaOS with Limine Bootloader'", stdin="BootOrder: 0001\n"), "")
+
+
+class Order(unittest.TestCase):
+    """What only the ISO can tell is checked before the disk is erased; the
+    firmware's entry is made last."""
+
+    def test_checks_before_the_erase(self):
+        erase = TEXT.index('step "erasing $DISK')
+        for want in ('kern=$(image_kernels "$SQ")', '$SQ/boot/limine/BOOTX64.EFI', 'grep -qF "$FALLBACK" "$SQ/$HOOK"',
+                     'readlink "$SQ/usr/sbin/init"', 'dinit_service "$SQ" sshd', 'dinit_service "$SQ" avahi-daemon avahi',
+                     'dinit_service "$SQ" NetworkManager networkmanager', '[[ -d $SQ/etc/dinit.d/boot.d ]]',
+                     'in_sq sh -c "command -v $t"', 'limine_conf "$(limine_cmdline 00000000',
+                     'old_partuuids=$(lsblk -rno PARTUUID "$DISK"'):
+            self.assertLess(TEXT.index(want), erase, want)
+        self.assertNotIn("usr/lib/modules/$kver", TEXT)
+        self.assertIn("builtin=$T/$MODDIR/$kver/modules.builtin", TEXT)
+
+    def test_nvram_last(self):
+        create = TEXT.index("live efibootmgr --create")
+        for want in ('limine_conf "$(limine_cmdline "$LUKS_UUID" "$MAP")"', 'cat "$W/limine.conf" >"$T/boot/limine/limine.conf"',
+                     'live sgdisk "--typecode=$lpart:EF00"', 'live efibootmgr -q -b "$n" -B'):
+            self.assertLess(TEXT.index(want), create, want)
+
+    def test_closed_before_the_trap_goes(self):
+        tail = TEXT[TEXT.index('step "unmounting"'):]
+        self.assertLess(tail.index('still_mounted "/dev/mapper/$MAP" "$ESP"'), tail.index('cryptsetup close "$MAP"'))
+        self.assertLess(tail.index('cryptsetup close "$MAP"'), tail.index("trap - EXIT"))
+
+
+class Passphrase(Base):
+    def check(self, data):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(data)
+        self.addCleanup(os.unlink, f.name)
+        rc, out, err = self.sh(f"check_passphrase {f.name}; echo good")
+        return rc, out + err
+
+    def test_good(self):
+        for p in (b"abcdefgh", b"correct horse battery staple", b"x" * 512, b"~!@#$%^&*()_+ {}"):
+            self.assertEqual(self.check(p), (0, "good\n"), p)
+
+    def test_bad(self):
+        for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
+                        (b"abcd\nefgh", "newline or CR"), (b"abcd\refgh", "newline or CR"),
+                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII")):
+            rc, out = self.check(p)
+            self.assertEqual(rc, 1, p)
+            self.assertIn(want, out)
+            self.assertNotIn(p.decode("latin-1"), out.replace("kaos-bootstrap:", ""))
+
+
+class Scripts(unittest.TestCase):
+    def test_syntax(self):
+        for s in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+
+    def test_executable(self):
+        for s in (SCRIPT, QEMU):
+            self.assertTrue(os.access(s, os.X_OK), s.name)
+
+    def test_qemu_usage(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: kaos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+
+    def test_qemu_drive_layout(self):
+        self.assertIn("P=$B/backshot1/kaos", QTEXT)
+        self.assertIn("KD=$B/backshot1/keys", QTEXT)
+        self.assertIn("kaos-bootstrap.sh $SERIAL", QTEXT)
+        self.assertIn("BKO-KAOS-INSTALL-OK", QTEXT)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOKAOSTEST HOST=kaostest$")
+        self.assertRegex(QTEXT, r"(?m)^PORT=\$\{4:-2997\}$")
+
+
+class RehearsalBs1(unittest.TestCase):
+    """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
+    scripts `backshot1 stage` puts on the drive, the boots."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        stage = (BS1 / "backshot1").read_text()
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M)
+        self.assertTrue(ours)
+        self.assertEqual(ours.group(1).split(), m.group(1).split(","))
+        for x in ours.group(1).split():
+            self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_the_drive_is_a_fake_mybig512(self):
+        self.assertIn("BIG=mybig512", QTEXT)
+        self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+
+    def test_boots(self):
+        for want in ("vm rescue rescue", "vm kaos drive", "vm kaos-drive drive", "vm kaos-nodrive\n",
+                     "adopt\n", "bs1-verify --unlock", "UNLOCK=drive", "UNLOCK=attended",
+                     "no_leak /etc /root /var/log /boot", "dinitctl status boot"):
+            self.assertIn(want, QTEXT)
+        self.assertNotIn("systemctl is-system-running", QTEXT)
+        # The drive boot types nothing and runs only for a family other than A.
+        drive = QTEXT[QTEXT.index("vm kaos-drive drive"):QTEXT.index("vm kaos-nodrive")]
+        self.assertNotIn("typer ", drive)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ $family != A ]]; then\n    echo "== kaos-drive', QTEXT)
+
+
+if __name__ == "__main__":
+    unittest.main()

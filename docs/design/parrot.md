@@ -1,0 +1,292 @@
+# Parrot OS 7.5 (KDE "home") on the Thinkpad (BackShot1)
+
+2026-12-11. `testvm/realworld/parrot-bootstrap.sh` installs Parrot OS 7.5
+"echo" (`Parrot-home-7.5_amd64.iso`, sha256
+`f712c4ef0e0a47e4b32d67db74fc71d20e1b116a8a6e9f04fb735988a699da8d`) on the
+A100 from the rescue stick. It lays the disk out the way the ISO's own
+installer does when a person picks "Erase disk" and "Encrypt system". That
+installer is Calamares 3.3.14 with kpmcore 24.12.3 and
+`calamares-settings-parrot` 7.5. The result is a stock installer-made system
+for BackShot1. `parrot-bootstrap-qemu.sh` rehearses the install and
+bs1-adopt in QEMU. Unit tests are in
+`testvm/test2/tests/test_parrot_bootstrap.py`.
+
+The script takes the same arguments as kubuntu-bootstrap.sh and
+mocaccino-bootstrap.sh: `SERIAL ISO KEYS_DIR HOSTNAME`. It makes the same
+safety checks. It picks the target disk by serial, and refuses a USB disk, a
+mounted disk, and the disk that holds the stick, the ISO or the keys. Before
+the wipe it stops if an md array or an LVM volume on the disk also sits on
+another disk. It closes or stops the ones that sit only on this disk (crypt,
+LVM, md), children first. Each check stops the run if its own command fails.
+
+Parrot signs `signed-hashes.txt` (key `B7118223 46552E4D 92DA02DF 7A8286AF
+0E81EE4A`). That signature and the ISO's hash were checked when the ISO was
+fetched to cinqcent's `/bkoscratch/rebuild-inputs/parrot7/`. The script
+checks the pinned sha256 again.
+
+## Sources, and what is checked at run time
+
+The replay was written from the ISO's own files, read from its squashfs
+(extracted on cinqcent, never run on a host), and from Calamares v3.3.14's
+C++ source for the modules that have no Python code (partition, mount
+order, luksbootkeyfile, machineid, keyboard, users, initramfs).
+
+At run time the script checks what it relies on against the ISO's live root.
+It stops on any difference:
+
+- The sha256 of the 26 files the replay was written from: the four helper
+  scripts in `/usr/share/calamares/helpers`, the Python modules (mount,
+  unpackfs, fstab, displaymanager, networkcfg, hwclock, localecfg, grubcfg,
+  bootloader, initramfscfg and its `encrypt_hook`, services-systemd,
+  plymouthcfg), `settings.conf`, and the confs of bootloader,
+  displaymanager, fstab, machineid, mount, partition, unpackfs and users.
+- The dpkg versions of `calamares` (3.3.14-1) and `libkpmcore12`
+  (24.12.3-2), for the C++ modules.
+- settings.conf's exec sequence, its branding (`parrot`), and the
+  branding's `bootloaderEntryName` (`Parrot`).
+- The absence of confs for grubcfg, initramfs, initramfscfg,
+  luksbootkeyfile, keyboard, locale, localecfg, networkcfg, hwclock,
+  services-systemd and plymouthcfg (their built-in defaults are used).
+- users.conf's default groups, as a list.
+- In the image: one kernel, no `/etc/default/grub` (grub-efi-amd64's
+  postinst makes it), `/etc/default/grub.d/grub.cfg` present, no
+  `/etc/sddm.conf`, a `/etc/lightdm/lightdm.conf`, sddm and lightdm and no
+  other display manager of the module's list, Plasma's session, no dracut,
+  no `/etc/netplan`, Parrot's archive keyring.
+
+Facts the replay rests on (read from the image, 2026-12-11):
+
+- Kernel `7.2.11+parrot7.1-amd64`; initramfs-tools with
+  `cryptsetup-initramfs` (`CRYPTSETUP=y`); systemd.
+- The image has no `grub-efi-amd64*`, no `efibootmgr` and no
+  `openssh-server`. The ISO's pool (`dists/echo`) has grub-efi-amd64 and
+  efibootmgr, but no openssh-server.
+- `display-manager.service` links to `lightdm.service`. sddm is installed
+  too, but nothing enables it. The display manager is **lightdm** (with
+  lightdm-gtk-greeter as the `lightdm-greeter` alternative).
+- `/etc/default/grub.d/grub.cfg` sets `GRUB_DISTRIBUTOR="Parrot OS 7"`,
+  `GRUB_CMDLINE_LINUX="quiet splash noautomount"`,
+  `GRUB_DISABLE_OS_PROBER=false` and `GRUB_ENABLE_CRYPTODISK=y`.
+- `/etc/vconsole.conf` links to `default/keyboard`; `/etc/default/locale`
+  links to `../locale.conf`; `/etc/resolv.conf` is an empty file; there is
+  no `hwclock` (util-linux-extra isn't installed).
+
+## How the script replays the installer
+
+The live root is the ISO's `live/filesystem.squashfs` under a tmpfs overlay,
+chrooted into, with the ISO bound at `/run/live/medium` as live-boot has it.
+The tools the installer runs on the live system (sfdisk, mkfs, cryptsetup,
+rsync, btrfs, chattr, systemd-machine-id-setup) are the live root's own.
+The exec sequence, in order:
+
+1. **partition** (kpmcore): GPT; the ESP at 2 MiB, 300 MiB, GPT name `EFI`,
+   FAT32 by `mkfs.fat -F32 -I`, no file system label; the root from the
+   next sector to sector total-67 (3.3.14 aligns no end), no GPT name,
+   LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1
+   luksFormat --key-file=-`), opened as `luks-<UUID>`, btrfs by
+   `mkfs.btrfs --force`. No swap (`initialSwapChoice: none`).
+2. **mount**: subvolumes `@` and `@home`; `subvol=/@,defaults` and
+   `subvol=/@home,defaults`; the ESP at `/boot/efi`; mount.conf's extra
+   mounts.
+3. **unpackfs**: `rsync -aHAXSr --filter=-x trusted.overlay.*` with the
+   extra mounts excluded; rc 0 or 23.
+4. **luksbootkeyfile**: `/crypto_keyfile.bin` (2048 random bytes, 600) in a
+   second key slot.
+5. **dpkg-unsafe-io**, **sources-media**: `force-unsafe-io`; the ISO's pool
+   as the only apt source (`deb [trusted=yes] file:/run/live/medium echo
+   main`), sources.list moved aside, `apt update`.
+6. **machineid**: entropy files, `systemd-machine-id-setup --root`, the dbus
+   link.
+7. **fstab**: the lines as the module's Python formats them; `/tmp` a tmpfs
+   on an SSD. crypttab: `luks-<UUID> UUID=<UUID> /crypto_keyfile.bin
+   luks,discard,keyscript=/bin/cat`.
+8. **locale**, **keyboard**, **localecfg**: Europe/Paris, `KEYMAP=us`
+   written through the vconsole.conf link, the X11 file, then
+   `/etc/default/keyboard` over it; locale.gen's Calamares block,
+   locale-gen, locale.conf and `/etc/default/locale` (through its link).
+9. **users**: `tester` in users.conf's groups, a random password in
+   `/root/tester-password` (600), `%sudo ALL=(ALL) ALL`, no root password,
+   the host name and `/etc/hosts`.
+10. **displaymanager**: sddm's `[Autologin] Session=plasma` in a new
+    `/etc/sddm.conf`; lightdm's seds (no match) and its `set_autologin`,
+    which prepends a second `[Seat:*]` line (its check compares lines with
+    their newlines, so it never finds the existing one). No DM is enabled
+    or disabled: lightdm stays.
+11. **networkcfg** (the live session's connections: none; its resolv.conf),
+    **hwclock** (both calls fail; the module goes on), **services-systemd**
+    (nothing).
+12. **bootloader-config** (helper): `UMASK=0077` for the initramfs, `apt-get
+    -y install cryptsetup-initramfs cryptsetup keyutils`, `apt -y install
+    grub-efi-amd64` (pulls efibootmgr as a Recommends), the os-prober sed
+    (no match), `update-grub`.
+13. **grubcfg**: `GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=UUID=<UUID>:luks-<UUID>
+    root=/dev/mapper/luks-<UUID> splash'`, `GRUB_DISTRIBUTOR='Parrot'`,
+    `GRUB_ENABLE_CRYPTODISK=y`.
+14. **bootloader**: `grub-install --target=x86_64-efi
+    --efi-directory=/boot/efi --bootloader-id=Parrot --force`, no fallback
+    copy, `grub-mkconfig -o /boot/grub/grub.cfg`.
+15. **plymouthcfg** (nothing), **initramfscfg** (`encrypt_hook` puts the key
+    file and crypttab in the initramfs), **initramfs** (`update-initramfs -k
+    all -c -t`, mode 600).
+16. **dpkg-unsafe-io-undo**, **sources-media-unmount**: the files moved
+    back. The helper's unmount fails (the medium shows twice in `mount`), so
+    the bind stays until the end, as in the installer.
+17. **sources-final** (helper): ssh disabled; `/boot` given no compression,
+    `chattr +C +m` and its kernels and initramfs rewritten (NOCOW); host name
+    `parrot` and its `/etc/hosts`; sources.list replaced by a comment-only
+    file; the live session's own lightdm.conf rewritten (replayed onto the
+    overlay, which the target never sees); `apt -y purge live-boot
+    live-config live-config-doc live-config-systemd live-tools
+    calamares-settings-parrot`, `apt -y autopurge`.
+18. **umount**.
+
+## Where this is not the installer (deviations)
+
+- **os-prober off while building**: a drop-in
+  `/etc/default/grub.d/zz-bko-build-no-os-prober.cfg` (sorted after the
+  image's `grub.cfg`, which turns os-prober on), removed at the end. The
+  installed system keeps Parrot's `GRUB_DISABLE_OS_PROBER=false`.
+- **policy-rc.d** while building, so the chroot's package scripts start no
+  service; removed at the end.
+- **Stand-ins for the live session**: the systemd random seed (fresh random
+  bytes, mode 600), `/etc/resolv.conf` (the image's empty file, which
+  NetworkManager overwrites at the first boot), NetworkManager connections
+  (the image has none).
+- **BackShot1's host name**: sources-final writes `parrot` over the users
+  module's host name. The script then writes HOSTNAME into `/etc/hostname`
+  and `/etc/hosts`, in sources-final's format.
+- **sshd for BackShot1**: Parrot ships without openssh-server, and the
+  ISO's pool doesn't have it. The installed system has Parrot's
+  repositories (see below), but no network yet. The script installs it from
+  `deb.parrotsec.io` (`echo` and `echo-backports`, `main`, signed by the
+  image's `parrot-archive-keyring.gpg`) through apt directories in the
+  target's `/run` tmpfs, so the installed system's apt lists, cache and
+  sources stay as the installer left them. The image's openssh-client is
+  echo-backports' build (`1:10.3p1-1~bpo13+1`: the image's
+  `preferences.d/parrot-pinning` puts echo-backports at 599, above an
+  installed version), and openssh-server and openssh-sftp-server depend on
+  exactly their own openssh-client version. echo's openssh-server
+  (`1:10.0p1-7+deb13u4`) would need a downgrade, which apt never does at
+  that pin, and the pin keeps echo's version the candidate. So
+  openssh-server, openssh-sftp-server and openssh-client are all named
+  `/echo-backports`; openssh-client moves up to echo-backports' current
+  build (a plain `apt install openssh-server` on the installed system hits
+  the same conflict). The script checks that the three end up one version. The stick's resolv.conf is bound
+  over the target's while apt runs. **This needs a wired network and DNS on
+  the stick.** Then root's `authorized_keys`, `PermitRootLogin
+  prohibit-password` in `sshd_config.d/10-backshot1.conf`, the fixed host
+  key, `ssh-keygen -A`, and ssh and avahi-daemon enabled. (Parrot itself
+  disables ssh: sources-final runs `systemctl disable ssh`.)
+
+## BackShot1: attended (family A)
+
+GRUB asks for the passphrase at every boot: `/boot` is in `@` on the LUKS1
+volume and `GRUB_ENABLE_CRYPTODISK=y`. The initramfs then opens the root
+with `/crypto_keyfile.bin` (keyscript `/bin/cat`), so nobody types twice.
+BackShot1 can't make this hands-free (commit c4917fc).
+
+bs1-luks classifies it as attended, with no code change. The crypttab line
+names `/crypto_keyfile.bin` and keyscript `/bin/cat`, neither of them
+BackShot1's, so the volume opens on its own ("own"); `lk_grub_luks` (GRUB's
+`grub.cfg` on `luks-<UUID>[/@]`, `GRUB_ENABLE_CRYPTODISK=y`) then makes it
+family A with generator initramfs-tools, leaves crypttab and the initramfs
+alone, and `unlock_mode` answers `attended`. It is never family D (D is for
+volumes with no key, which BackShot1's keyscript would unlock).
+`test_parrot_bootstrap.py`'s `Bs1LuksOnParrot` pins this (it needs bash 4:
+it ran on cinqcent, and is skipped on the Mac's bash 3.2):
+
+- the install as made: family A, initramfs-tools, GRUB's reason; nothing
+  changed on a second run;
+- the hint found in `grub.d/grub.cfg` alone;
+- without GRUB reading `/boot` from LUKS: own, not D;
+- `unlock_mode`: `attended`, the root `typed`.
+
+bs1-adopt's `install_tools`: sshd is there (installed above), and python3
+and util-linux are in the image. efibootmgr comes only as grub-efi-amd64-bin's
+Recommends; bs1-adopt has no Parrot case for it (and the system's
+repositories would need the network up when it runs), so the bootstrap
+stops if it is missing after the purge. The rehearsal checks it too.
+
+## Stock oddities kept as they are
+
+- sources-final's `/etc/apt/sources.list` is comments only. The
+  repositories are the image's `/etc/apt/sources.list.d/parrot.sources`
+  (deb822: `echo` and `echo-backports` on `deb.parrot.sh`, `echo-security`
+  on `mirror.parrot.sh`, all enabled), which sources-media moves aside and
+  sources-media-unmount puts back, as the script's replay does. Its apt
+  lists stay empty (the script's apt runs use their own directories).
+- `/etc/lightdm/lightdm.conf` starts with two `[Seat:*]` lines.
+- `/boot` is NOCOW (`chattr +C +m`) with an empty btrfs `compression`
+  property. This is restore-fidelity work for bko-holt: the attributes and
+  the property must come back as they were.
+- `calamares` itself stays installed (only its settings are purged).
+- hwclock fails silently (no hwclock binary).
+
+## Unverified until the rehearsal
+
+These only a real run can show. The script checks most and stops loudly:
+
+1. grub-efi-amd64's postinst in the chroot: whether it runs grub-install or
+   update-grub itself (harmless either way; os-prober is off).
+2. efibootmgr being pulled in as a Recommends and kept by autopurge
+   (checked; the script stops if not).
+3. GRUB's image carrying `cryptomount -u <UUID>` (printed; the rehearsal
+   checks it).
+4. The initramfs opening the root from the key file, so that only GRUB asks
+   (the rehearsal types only at GRUB; a second prompt means no SSH).
+5. kpmcore 24.12's exact `mkfs.fat` arguments (`-F32 -I` assumed, from its
+   strings).
+6. `deb.parrotsec.io` reachable from the stick (the rehearsal checks DNS
+   first).
+7. The purge's initramfs trigger keeping the key file (checked again after
+   the purge).
+
+## Rehearsal
+
+**Not run. It waits for the user's approval.** On a KVM host from
+`testvm/pick-host --reserve 8 12 --guest …`, in `/mnt/bko-ram`, under
+`cmp-run.sh --reserve 8 12` with `WEAR_TAG=parrot:rehearse` and `DISK_DIR`
+on `/bkoscratch` (estimates, as mocaccino's: QEMU's 8 GiB guest; on the RAM
+disk the stick's copy and the fake mybig512 with the 3.3 GiB ISO; the 40G
+qcow2 on `DISK_DIR`). testvm/ goes to `~/backotter-work/parrot-wt`
+on that host; the ISO is on cinqcent in `/bkoscratch/rebuild-inputs/parrot7/`.
+
+```
+cd /mnt/bko-ram && WEAR_TAG=parrot:rehearse DISK_DIR=/bkoscratch/parrot-wt \
+  ~/backotter-work/cmp-run.sh --reserve 8 12 ~/backotter-work/parrot-wt/testvm/realworld/parrot-bootstrap-qemu.sh \
+  <rescue test img> /bkoscratch/rebuild-inputs/parrot7/Parrot-home-7.5_amd64.iso /mnt/bko-ram/parrot-wt
+```
+
+TEST_IMG is a `make-img.sh --test` rescue image. QEMU's user network must
+reach the internet (openssh-server). Port 2977 is used by no other bootstrap
+rehearsal. Three boots:
+
+- **rescue**: the stick installs; nothing left mounted or open; an NVRAM
+  entry for `\EFI\Parrot\grubx64.efi`.
+- **parrot**: from NVRAM, the passphrase typed at GRUB only (console-boot.py
+  on the serial console). Then the layout, fstab, crypttab, GRUB, lightdm,
+  ssh and avahi, efibootmgr, the purge, the user, no passphrase leak; then
+  BackShot1's scripts staged and bs1-adopt twice: family A, initramfs-tools,
+  crypttab unchanged.
+- **parrot-nodrive**: the disk alone, typed at GRUB; `bs1-verify --unlock`
+  says `UNLOCK=attended`.
+
+## Real run (the Thinkpad)
+
+**Not done. It waits for the rehearsal.** The stick needs a wired network.
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/parrot/parrot-bootstrap.sh S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/parrot/Parrot-home-7.5_amd64.iso \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is
+run, and the backup and restore are done by hand (attended), as with
+Manjaro's GRUB cryptodisk run.
+
+## Not done here
+
+- `docs/design/bs1-all.md` has no Parrot row yet.
+- No QEMU guest or Test2 cell for Parrot.

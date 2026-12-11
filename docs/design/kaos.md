@@ -1,0 +1,239 @@
+# KaOS 2026.11 on the Thinkpad (BackShot1)
+
+2026-12-11. `testvm/realworld/kaos-bootstrap.sh` installs KaOS 2026.11 on the
+Thinkpad (Intel N100, Secure Boot off) from the rescue stick, as KaOS's
+Calamares does "Erase disk" with "Encrypt system" and every other choice at
+its default. The result is a stock installer-made system for BackShot1.
+`kaos-bootstrap-qemu.sh` rehearses it in QEMU. The unit tests are in
+`testvm/test2/tests/test_kaos_bootstrap.py`. Status: written, unit-tested and
+`bash -n` clean. Not yet run: the user paused rehearsals.
+
+KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
+dinit as init (not systemd), dracut, and Limine as the default boot loader.
+os-release has `ID=kaos` and no `VERSION_ID`.
+
+## Sources (read-only clones, nothing run from them)
+
+- **KaOS/calamares `eae8e6e`.** `settings.conf`, `src/modules/*/*.conf` and
+  the Python modules: partition, mount, unpackfs, machineid, keyboard,
+  localecfg, dracutlukscfg, fstab, dracut, usersq, networkcfg, userkf5,
+  driver_cleanup, package_removal, limine and umount.
+- **KaOS/live-uefi `db17c8b`.** `build.sh`, `mkkdeosiso`, `options.conf`,
+  `isomounts`, `dracut-live.conf` and `limine-efi.conf`: the ISO's layout,
+  its layers and its label.
+- **KaOS/core `407eb734`.** PKGBUILDs for linux (`99-linux.hook`,
+  `dracut-install`), dracut, dracut-live, limine, dinit, dinit-services,
+  openssh, filesystem and systemd-dinit.
+- **Not available.** The apps repository: kpmcore, networkmanager, avahi,
+  hardware-detection, and limine's own pacman hook.
+
+The ISO's sha256 (`4d55b45c…6757`) is pinned. Its signature, `.iso.sig`
+against `KaOS.asc`, is checked on the build hosts before staging. The key's
+fingerprint has not been recorded yet.
+
+## How the script replays the installer
+
+The script replays `settings.conf`'s exec sequence, in order. The tools it
+uses are the ISO's own: `root-image.sqfs`, with the ISO's other layers
+stacked on top of it as dracut-live's `mount-layers.sh` does, under a tmpfs,
+chrooted into. At run time it reads the ISO's `settings.conf`, module
+configs and module code again. It stops with the reason wherever they differ
+from what it replays: the exec list, each config value it relies on, and the
+pacman, limine, dracut and userkf5 commands word for word. It evaluates the
+limine module's `create_conf` lines from the module's syntax tree and
+compares them with its own `limine.conf` (once before the erase, with a
+placeholder UUID, and again with the volume's).
+
+**Disk** (GPT, UEFI; doAutopartition, no `partitionLayout`):
+
+| # | start | size | type | GPT name | contents | mount |
+|---|---|---|---|---|---|---|
+| 1 | 2 MiB | 512 MiB | ESP (EF00, set again by the limine module's sgdisk) | KaOS | FAT32 (`mkfs.fat -F32 -I`) | /boot, `defaults,umask=0077` |
+| 2 | after p1 | rest | Linux | none | LUKS1 `luks-<UUID>` (`-s 512 --batch-mode --force-password --type luks1`), XFS (`mkfs.xfs -f`) | /, `defaults` |
+
+There is no swap and no `/crypto_keyfile.bin`, because /boot is not
+encrypted.
+
+- **fstab** lists the ESP (pass 2), then / (pass 1). Because the root's
+  disk is an SSD, it also gets `tmpfs /tmp tmpfs defaults,noatime,mode=1777`.
+  Lines are formatted as the fstab module's Python formats them.
+- **crypttab** has one line, `luks-U UUID=U none ` with no options.
+- **dracutlukscfg** writes `calamares-luks.conf` (`install_items+=" /etc/crypttab "`).
+- **The dracut module** builds `/boot/initramfs-linux.img`.
+- **package_removal** then removes init-live and dracut-live. That fires
+  linux's `99-linux.hook`, whose `dracut-install` builds
+  `initramfs-linux.img` and `initramfs-linux-fallback.img` again.
+- **The limine module** runs `sgdisk --typecode=1:EF00` and
+  `efibootmgr --create`. The entry's label is "KaOS with Limine Bootloader"
+  and its loader `\limine\BOOTX64.EFI`; there is no `EFI/BOOT` fallback. The
+  module then writes `/boot/limine/limine.conf`. Its two entries (normal and
+  fallback) carry `quiet cryptdevice=UUID=U:luks-U root=/dev/mapper/luks-U
+  resume=/dev/mapper/luks-U rw`. dracut opens the volume through crypttab and
+  ignores `cryptdevice=`.
+
+**Other modules, as the installer runs them:**
+
+- **machineid:** dbus's machine-id and a new random seed.
+- **localeq:** Europe/Paris.
+- **keyboard:** `vconsole.conf` `KEYMAP=us`, X11 `00-keyboard.conf`, and
+  `/etc/default/keyboard`.
+- **localecfg:** `locale.gen.bak` copied back first, then en_US.UTF-8.
+- **usersq:** `tester`, with the default groups and any that are missing
+  added by groupadd. sudoers gets `%wheel ALL=(ALL) ALL`. Root has its own
+  password. Both passwords are random and kept in `/root/*-password`
+  (mode 600).
+- **networkcfg:** the live resolv.conf.
+- **userkf5:** its skel files come from the live `/etc/skel`. It also sets
+  `setcap` on ping and writes the ISO label to `/etc/KaOS-release`.
+- **driver_cleanup:** removes unused `xf86-video-*` and wacom.
+- **nonfree_drivers:** does nothing, because the licence is declined by
+  default.
+- **package_removal:** removes calamares, welcome, hardware-detection,
+  init-live, dracut-live, grub, refind-efi, zfs-kmod, libreoffice, and
+  virtualbox-guest-utils outside VirtualBox.
+
+**BackShot1 additions:**
+
+- root logs in by key only: a drop-in, only if `sshd_config` includes
+  `sshd_config.d`, and in every case checked with `sshd -T`.
+- The fixed host key.
+- `sshd`, `avahi-daemon` and NetworkManager linked into
+  `/etc/dinit.d/boot.d` (`../NAME`).
+
+**Where the script differs from the installer:**
+
+- dracut runs with `--kver`, because the running kernel is the stick's.
+- Parts of the live session are stood in for:
+  - `/var/log/used_gfx` by the stick's loaded DRM drivers;
+  - `Xorg.0.log` as naming no wacom;
+  - the live resolv.conf by the stick's;
+  - the session log by a one-line note.
+- Passwords are set by `chpasswd -c YESCRYPT`, with SHA512 as fallback,
+  rather than the module's crypt call.
+- The root partition ends where sfdisk puts it, not at Calamares's
+  `lastUsable - 67`.
+- `limine.conf` is written before the NVRAM entry is made (the module does
+  it the other way round), so a stop in between leaves no entry for a loader
+  without its configuration.
+- Before `efibootmgr --create`, firmware entries labelled exactly "KaOS with
+  Limine Bootloader", or naming one of the erased disk's old partitions
+  (their PARTUUIDs are recorded before the erase), are deleted. The
+  installer leaves them; a test machine reinstalled again and again would
+  fill its NVRAM. A run that erased the disk and stopped before the limine
+  step forgets the old partitions' GUIDs; their entries then stay.
+- Files written into the target from outside it are refused if any link on
+  their path leads out of it (`realpath -m`).
+- The run ends only once nothing of the new system is mounted in any mount
+  namespace and the volume is closed; otherwise it says what is left open.
+
+## Unverified until the ISO is read (each one stops the run if wrong)
+
+All of these but the images' contents (3) are checked against the ISO
+(root-image.sqfs, which is all unpackfs copies, and the live layers) before
+the disk is erased, so a wrong guess stops the run with the disk untouched.
+
+1. **kpmcore's LUKS1 arguments.** The script reads libkpmcore's UTF-16
+   strings and stops if `--use-random`, `--key-size`, `--hash` or `--pbkdf`
+   sits by `luks1`. (Kubuntu's kpmcore 25.12 passed them for LUKS2.)
+2. **The kernel and the loader in root-image.** Exactly one kernel, looked
+   for in `/lib/modules` (KaOS is not usr-merged: its linux package's
+   `modules_install` and kmod's default module dir are `/lib/modules`), then
+   `/usr/lib/modules`, with its `modules.builtin` (KaOS builds nvme in, so a
+   hostonly image has no `nvme.ko` and needs none) and `/boot/vmlinuz-linux`.
+   `root-image.sqfs` must have `/boot/limine/BOOTX64.EFI`. The limine package installs
+   `/usr/share/limine/BOOTX64.EFI`; its hook, presumably the step that copies
+   it, was not read.
+3. **The fallback initramfs.** The pacman hook's `dracut-install` must
+   build for root-image's kernel and name `initramfs-linux-fallback.img`
+   (checked before the erase), and both images must be remade after
+   package_removal. Each must hold dracut's crypt module, cryptsetup, the
+   installer's crypttab, `dm_crypt`, `xfs` and the root disk's drivers. The
+   script checks all of this with `lsinitrd`.
+4. **dracut's hostonly default.** `01-kaos.conf` is not installed. The
+   script prints the hostonly settings in effect.
+5. **The ISO's other layers** (`10-overlay.sqfs`: live `/etc/skel` and
+   locale). The script reports them, and checks that every skel file userkf5
+   copies exists.
+6. **dinit service names** for sshd, avahi and NetworkManager (tried as
+   `avahi-daemon`/`avahi` and `NetworkManager`/`networkmanager`),
+   `/etc/dinit.d/boot.d`, and that `/sbin/init` is dinit (dinit's package
+   links it). Also the image's tools (dracut, lsinitrd, pacman, chpasswd,
+   sshd and the rest) and, when `sshd_config` has no Include of
+   `sshd_config.d`, that it sets no other `PermitRootLogin`.
+7. **Config location:** `/etc/calamares` or `/usr/share/calamares`. Both
+   are searched.
+8. **systemd-detect-virt** on the live root, which is needed only in a VM
+   for the VirtualBox test.
+9. **The ISO label:** `KAOS_YYYYMMDD`.
+
+## Rehearsal (QEMU, on a KVM host)
+
+`kaos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]` (PORT 2997) runs on a
+40 GiB NVMe disk with serial `BKOKAOSTEST`, with a fake mybig512 and OVMF's
+Secure Boot build with an empty store. Its boots:
+
+1. **rescue:** the install. Then it checks the teardown and the NVRAM entry.
+2. **kaos:** the passphrase is typed at dracut's prompt. It checks:
+   - dinit `boot` STARTED, no service failed (`dinitctl list`'s `X` state
+     marker, a non-zero exit status, a signal, "could not be launched", or
+     the word "fail"), and the firmware booted
+     `\limine\BOOTX64.EFI`;
+   - the layout above, the ESP's files and `limine.conf`'s command line;
+   - no installer packages, sshd and avahi in `boot.d`, and no leak.
+
+   Then it runs bs1-adopt twice and records the family.
+3. **kaos-drive:** runs only if the family is not A.
+4. **kaos-nodrive:** the passphrase is typed. `bs1-verify --unlock` must say
+   `UNLOCK=attended`, `luks-U typed`.
+
+Order: run the first rehearsal before the real run, then fix what items 1-9
+turn up.
+
+## Real run (the Thinkpad)
+
+Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
+keys in `backshot1/keys/`. Boot the rescue stick, then run as root:
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+`S7XMNF0Y787118` is `thinkpad.conf`'s `INTERNAL_SERIAL`. The run ends with
+`BKO-KAOS-INSTALL-OK`. Every boot is attended (below), so this run goes first
+in a series of restore tests.
+
+## What BackShot1 and bko-holt still need (not changed here)
+
+- **bs1-luks: family A today.**
+  - `lk_generator` answers dracut, but init is dinit, so
+    `lk_dracut_systemd` fails and the result is family A, reason "dracut
+    without its systemd module".
+  - `lk_current_image` also looks for `/boot/initramfs-$(uname -r).img`,
+    while KaOS boots `/boot/initramfs-linux.img`.
+  - Unattended unlock needs a new family for non-systemd dracut. Its crypt
+    module reads `rd.luks.key=` from the kernel command line, which is in
+    `/boot/limine/limine.conf`, and bs1-adopt edits no limine.conf. An
+    alternative is a crypttab key field that names the drive, if dracut's
+    `cryptroot-ask` honours it.
+- **bs1-luks lk_remake.** Its dracut branch runs `dracut --force --kver K`,
+  which writes an image nothing boots. KaOS needs
+  `/usr/share/libalpm/scripts/dracut-install` (both images), or
+  `-f /boot/initramfs-linux.img` plus the fallback.
+- **bs1-adopt** already handles dinit (`dinitctl enable`), elogind sleep and
+  XFS on the drive. No change is needed there for an attended run.
+- **bs1-manifest** lists `boot/limine.conf` but not
+  `boot/limine/limine.conf`. Add the latter, so the cycle compares the
+  command line.
+- **bko-holt.**
+  - `holt/src/osrel.rs` has no `("kaos", "*", "KaOS")` row, so `dump`
+    refuses KaOS. A `"*"` row also covers the missing `VERSION_ID`.
+  - Its initramfs remake has no KaOS path. It should run `dracut-install`,
+    or dracut into `initramfs-linux.img` and its fallback.
+  - `boot.rs` finds Limine by an ESP `limine.conf`. KaOS's is at
+    `ESP:/limine/limine.conf`, which `ends_with("/limine.conf")` matches. The
+    restore's NVRAM entry must name `\limine\BOOTX64.EFI`, which still needs
+    checking.
+- **docs/design/bs1-all.md:** KaOS would be a new row after 40 (EasyOS).

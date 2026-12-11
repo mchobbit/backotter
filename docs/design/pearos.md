@@ -1,0 +1,346 @@
+# pearOS NiceC0re 2026.11 on the Thinkpad (BackShot1)
+
+2026-12-11. `testvm/realworld/pearos-bootstrap.sh` installs pearOS NiceC0re
+2026.11 (`pearOS-NiceC0re-2026.11-x86_64.iso`, sha256
+`9f3cab6015c99cf013d4a0d62a04312809c6a2d21999a00463ebbb6ea125452c`) on the
+A100 from the rescue stick. It lays the disk out the way the ISO's own
+installer does when a person picks "Erase disk" and "Encrypt system". That
+installer is Calamares 3.4.2-3 with kpmcore 26.08.3, and pearOS's own
+shellprocess scripts. The result is a stock installer-made system for
+BackShot1. `pearos-bootstrap-qemu.sh` rehearses the install and bs1-adopt
+in QEMU. Unit tests are in `testvm/test2/tests/test_pearos_bootstrap.py`.
+
+**Nothing has been rehearsed or run.** No QEMU rehearsal, no VM and no
+install has been started: the user asked to be asked first. The Thinkpad
+has not been touched.
+
+The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
+KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
+`ssh_host_ed25519_key{,.pub}` and `disk-passphrase`. The disk checks are
+also the same, plus ZFS:
+
+- It picks the target disk by serial and refuses a USB disk.
+- It refuses a disk that is mounted or that holds the stick, the ISO or the
+  keys. A ZFS dataset holding the ISO or the keys counts as on the disks
+  under its pool's devices.
+- It refuses a disk with a device of an imported ZFS pool on it (lsblk
+  shows no mount point for those; kubuntu-bootstrap.sh doesn't check).
+- Before the wipe, it stops if an md array or an LVM volume on the disk also
+  sits on another disk.
+- It closes or stops the holders that sit only on this disk (crypt, LVM,
+  md), children first.
+- Each check stops the run if its own command fails.
+
+## Release, source, checksum
+
+| Fact | Value | Where it came from |
+|---|---|---|
+| Release | pearOS NiceC0re 2026.11 (os-release `NAME="pearOS NiceC0re"`, `VERSION="26.11"`, `ID=arch`, `IMAGE_VERSION=2026.11`; branding version 26.08) | The squashfs's `/etc/os-release` and `branding.desc` |
+| Source | https://pearos.xyz/nicecore/ (the page signs its download links) | The task brief |
+| Checksum | sha256 `9f3cab60…25452c`, pinned in the script as `ISO_SHA256` | The task brief; it matches the copy on cinqcent |
+| Signature | None. There is no GPG signature, so the pinned sha256 is the only check on the image. | The task brief |
+| Copy | `m@cinqcent.local:/bkoscratch/rebuild-inputs/pearos2611/` | The task brief |
+| Base | Arch, archiso. Kernel `linux-cachyos-lts` 6.18.60-2, mkinitcpio 42.2, GRUB 2.16, cryptsetup 2.8.8, systemd 262.2, Plymouth | The squashfs's pacman database and `/usr/lib/modules` |
+
+Each fact below was read from the ISO itself:
+
+- `arch/x86_64/airootfs.sfs` was extracted on cinqcent, and the facts come
+  from its `/etc/calamares` and `/usr/share/calamares/modules`.
+- The Python modules came from `/usr/lib/calamares/modules/*/main.py`.
+- The C++ modules (partition, keyboard, machineid, luksbootkeyfile,
+  initcpio, removeuser, umount) came from the strings in their plugins.
+- pearOS's own scripts came from `/usr/local/bin` and
+  `/etc/calamares/scripts`.
+
+The script pins every installer file it replays by sha256 (`PINS`, 42
+files). It stops before the erase if any of them differs.
+
+## Layout
+
+UEFI, GPT. This is kpmcore's `doAutopartition` with pearOS's
+`partition.conf`, which sets these options:
+
+- `efi.mountPoint` is `/boot/efi`, `efi.recommendedSize` is 300MiB and
+  `efi.label` is "EFI".
+- There is no `partitionLayout` and no `luksGeneration`. The shipped
+  default conf documents "The default is luks1".
+- `initialSwapChoice` is none, `defaultFileSystemType` is ext4, and LVM is
+  off.
+
+| Part | Start, size | GPT name | Contents | Mount |
+|---|---|---|---|---|
+| p1 | 2 MiB, 300 MiB | `EFI` | FAT32 (`mkfs.fat -F32 -I -v`), no FAT label | `/boot/efi`, `defaults,umask=0077` (mount.conf's efi entry) |
+| p2 | the rest, to `alignEndSectorTo4K(total-67)` | `root` | LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat`), opened as `luks-<UUID>`, holding ext4 (`mkfs.ext4 -qF`) with no label | `/`, `defaults` |
+
+- `/boot` is inside LUKS, so GRUB opens the volume (cryptodisk) and asks for
+  the passphrase.
+- There is no swap.
+- `/tmp` is a tmpfs (`defaults,noatime,mode=1777`) when the root's disk is
+  an SSD. That comes from the ssd entry of fstab.conf's `tmpOptions`. The
+  A100's NVMe is an SSD.
+- `/etc/crypttab` is `luks-<UUID> UUID=<UUID> none luks`. The key field is
+  none because the fstab module runs before luksbootkeyfile, and the
+  options field is the default crypttabOptions.
+- luksbootkeyfile then makes `/crypto_keyfile.bin` (2048 random bytes, mode
+  600) and adds it as a second key slot.
+- initcpiocfg builds `/etc/mkinitcpio.conf` from the live system's file. It
+  sets these lines:
+  - `HOOKS=(base udev autodetect microcode kms modconf block keyboard keymap consolefont plymouth encrypt filesystems fsck)`
+  - `MODULES=()`: the image's `i915 amdgpu vmwgfx virtio_gpu` are dropped.
+  - `FILES=(/crypto_keyfile.bin)`
+  - `BINARIES=()`
+- The initramfs carries the key file, so the encrypt hook opens `/` without
+  asking again. pearOS's encrypt hook is the stock one and uses
+  `/crypto_keyfile.bin` by itself.
+- grubcfg writes these settings:
+  - `GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=UUID=<U>:luks-<U> root=/dev/mapper/luks-<U> splash loglevel=3'`.
+    There is no dracut and no systemd hook, so it uses the `cryptdevice=`
+    form. `loglevel=3` is carried over from the image's own line.
+  - `GRUB_DISTRIBUTOR='pearOS NiceC0re'`. pearOS's alg-finalisation later
+    rewrites it to `"pearOS NiceC0re"`.
+  - `GRUB_ENABLE_CRYPTODISK=y`, written in place of the image's commented
+    line.
+- The bootloader module runs `grub-install --target=x86_64-efi
+  --efi-directory=/boot/efi --bootloader-id=pearOS_NiceC0re --force`. It
+  copies `EFI/pearOS_NiceC0re/grubx64.efi` to `EFI/boot/bootx64.efi`, then
+  runs `grub-mkconfig -o /boot/grub/grub.cfg`.
+
+## How the script replays the installer
+
+The exec sequence is `partition mount unpackfs machineid fstab locale
+keyboard localecfg luksbootkeyfile luksopenswaphookcfg
+shellprocess@algmkinitcpio initcpiocfg initcpio removeuser
+shellprocess@pear-autouser displaymanager networkcfg hwclock
+services-systemd packages shellprocess@chwd grubcfg
+shellprocess@remove-livecd bootloader umount`. The script checks it against
+settings.conf, and the script's header documents each step.
+
+- **Live system.** The live system is the squashfs under a tmpfs overlay,
+  chrooted into. The target is mounted inside it at
+  `/tmp/calamares-root-*`, so that the live tools see it as the installer's
+  do.
+- **pearOS's shellprocess instances.**
+  - The script runs the commands the ISO's own conf files give. It reads
+    them with the live system's python3 and yaml, and their sha256 pins
+    their content.
+  - Each `${ROOT}` is expanded, and each command runs through `/bin/sh -c`
+    under its timeout. Commands for the target run in the target. Commands
+    with dontChroot true run on the live system, where they call
+    `arch-chroot`.
+  - A command with a leading `-` may fail. Any other failure stops the run,
+    as it stops Calamares.
+  - The four instances do this:
+    - **algmkinitcpio:** `alg-preset`, then `alg-remove-nvidia`. The second
+      removes `linux-cachyos-lts-nvidia-open nvidia-utils egl-wayland` when
+      lspci shows no NVIDIA card, which is the case on the A100's N100 and
+      in QEMU.
+    - **pear-autouser:**
+      - Copies the installer files into the target.
+      - Adds the first-login autostart `xyz.pearos-post-install.desktop` to
+        `/etc/skel`.
+      - Makes the user `default`, with password `pearos`, in the groups
+        wheel and autologin.
+      - Runs a `%wheel` sed on sudoers. It matches nothing, because
+        pearOS's sudoers has `(ALL:ALL)`.
+      - Appends `default ALL=(ALL) NOPASSWD:ALL` to `/etc/sudoers`.
+    - **chwd:** `chwd-install`.
+    - **remove-livecd:** `alg-finalisation`.
+- **Python modules.** These are replayed line for line from their 3.4.2
+  code: fstab, localecfg, initcpiocfg, grubcfg, displaymanager, networkcfg,
+  hwclock, packages, mount, unpackfs and bootloader.
+  - **displaymanager:** configures both plasmalogin and SDDM. There is no
+    users module, so there is no autologin user: the module only removes
+    `User=` and sets `Session=plasma`. alg-finalisation then overwrites
+    `/etc/sddm.conf` with `User=default`, `Session=plasma.desktop`.
+  - **packages:** runs `pacman -Rs` on each package in turn. All eight
+    are installed in the image (arch/pkglist.x86_64.txt), so all eight
+    leave the target; a removal that fails (a dependency blocking it)
+    only produces a warning. None of them owns `/usr/local/bin/alg-*`,
+    `/etc/calamares/scripts` or `/usr/share/pearOS-installer`, so the later
+    shellprocess steps still find their files. arch-install-scripts
+    leaves the target, but chwd's `arch-chroot` runs on the live system
+    (`dontChroot: true`), so that step is unaffected.
+- **C++ modules.** These were read from their strings and the 3.4.2
+  behaviour that mocaccino-bootstrap.sh replays:
+  - **machineid:** writes the two entropy files (512 bytes each), runs
+    `systemd-machine-id-setup --root`, and links D-Bus's machine-id to it.
+  - **keyboard:** writes `KEYMAP=us`, the X11 `00-keyboard.conf` and
+    `/etc/default/keyboard`. The last is in 3.4.2's form
+    (SetKeyboardLayoutJob.cpp, writeDefaultKeyboardData): an `XKBOPTIONS`
+    line only with an additional layout, so none here, and
+    `BACKSPACE="guess"` straight after `XKBVARIANT`. The ISO's plugin has
+    `XKBOPTIONS="` but no `XKBOPTIONS=""` literal, which matches that form
+    and not 3.2's.
+  - **locale:** links the zone and writes `/etc/timezone`.
+  - **luksbootkeyfile:** makes the key file described under "Layout".
+  - **initcpio:** runs `mkinitcpio -p linux-cachyos-lts`.
+  - **removeuser:** runs `userdel -f -r liveuser`.
+  - **umount:** copies no log.
+- **What a person picks:** "Erase disk", "Encrypt system" with the
+  passphrase from KEYS_DIR, time zone Europe/Paris, every locale value
+  en_US.UTF-8, and the US keyboard. These are the same choices as the other
+  bootstraps.
+
+Deliberate departures, all listed in the script's header:
+
+1. **BackShot1's own steps, done last:**
+   - `/etc/hostname` becomes HOSTNAME. A stock install keeps the image's
+     "pearOS-Live-System", because there is no users module. pearOS's
+     first-login setup would write the person's choice later.
+   - Root gets `authorized_keys`.
+   - The fixed ed25519 host key is installed, and `ssh-keygen -A` makes the
+     other host keys.
+   - avahi-daemon is enabled (installed, not enabled, in the image).
+   - No sshd drop-in is written. The image's `sshd_config` has no
+     `Include`, so a drop-in would be ignored, and it already says
+     `PermitRootLogin prohibit-password`. sshd.service is already enabled.
+2. **The live session's `/etc/resolv.conf`** (NetworkManager's, from DHCP)
+   is replaced by the stick's own, copied into the live overlay.
+   networkcfg copies it into the target, and arch-chroot binds it for
+   chwd-install.
+3. **rsync's `--progress` is left out.** It only feeds Calamares's progress
+   bar. The squashfs is bind-mounted rather than loop-mounted by unpackfs.
+4. **Processes left in the chroots get TERM before the unmount.** The main
+   one is gpg-agent from alg-finalisation's `pacman-key --init`.
+5. **No os-prober departure is needed.** GRUB 2.16 keeps os-prober off, and
+   the image only has `#GRUB_DISABLE_OS_PROBER=false`. The script still
+   stops if grub.cfg lists another disk's system.
+
+Stock behaviour that is written down and left alone:
+
+- Root's password is empty in the image's `/etc/shadow`.
+- The user `default` has password `pearos` and passwordless sudo.
+- sshd is enabled in the image and accepts passwords, because Arch's
+  `sshd_config` leaves `PasswordAuthentication` at its default. So a stock
+  pearOS install is root-equivalent over SSH to anyone on the LAN who knows
+  the published default. The Thinkpad sits on the user's LAN during a run.
+  The user may want BackShot1 to set `PasswordAuthentication no` as one
+  more departure; that has not been done.
+- tty1 logs root in with no password. The image keeps archiso's
+  `/etc/systemd/system/getty@tty1.service.d/autologin.conf`
+  (`agetty --autologin root`). alg-finalisation removes only SDDM's
+  autologin, `g_wheel`, the polkit rule and root's `.zlogin` and
+  `.automated_script.sh`, and no package the packages module removes owns
+  the drop-in. So anyone at the Thinkpad's console gets a root shell with
+  Ctrl+Alt+F1. It is left stock unless the user decides otherwise.
+- The image also enables other live-session units: choose-mirror,
+  livecd-talk, reflector, cloud-init, systemd-networkd beside
+  NetworkManager (archiso's `20-ethernet.network` is still there), and
+  vboxservice and vmtoolsd.
+- The first boot logs `default` in to Plasma automatically. Plasma then
+  runs `bin_post`, which copies `post_setup` into `/usr/local/bin` with sudo
+  and opens pearOS's Electron first-login setup. A BackShot1 backup taken
+  after that boot includes those changes. The setup itself is a person's
+  step at the desktop and is not run.
+
+## Expected bs1-luks family: A (attended)
+
+The expected record is `family=A generator=mkinitcpio volumes='' own='luks-<U>:<U>'`,
+with the reason `GRUB asks for the passphrase of luks-<U> before Linux:
+/boot is inside LUKS (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)`.
+
+- bs1-luks's mkinitcpio (family E) branch sees `FILES=(/crypto_keyfile.bin)`
+  and an early encrypt hook. It therefore treats the volume as **own**:
+  the initramfs opens it with no one typing.
+- `lk_grub_luks` then puts `grub_luks_reason` first in the unhandled list.
+  GRUB asks before Linux and nothing on the drive can answer it, so the
+  install is **family A**.
+- This is the same case as Manjaro's GRUB cryptodisk: bs1-all.md row 9,
+  commits 490571c (holt's key-file keyslot) and c4917fc (GRUB LUKS
+  attended). backshot1's cycle refuses an attended record ("restore it by
+  hand"), so the backup and restore are done by hand.
+- bs1-adopt's `pkg_install` on pacman (`ID=arch`) has nothing to install:
+  openssh, python, util-linux and avahi are all in the image.
+
+A hands-free pearOS would need what Manjaro or Guix would need: GRUB's
+`cryptomount -k` with a key from the drive, as family G does. It is not
+built.
+
+## What only a rehearsal can tell (unverified)
+
+- The commands the C++ modules run, which come from their strings and the
+  3.4.2 behaviour rather than from source on the ISO:
+  - machineid's entropy size: assumed to be max(poolsize, 512) bytes.
+  - That the keyboard job still writes files when `useLocale1` is on (a
+    Wayland live session).
+  - luksbootkeyfile's `luksAddKey` form.
+  - That initcpio fixes permissions before mkinitcpio runs.
+- That `arch-chroot` from the live overlay works under the stick's kernel.
+  It needs `unshare --pid` and a mount point at the target.
+- What chwd-install gets. It depends on the network and the mirrors, and
+  the image's sync databases date from 2026-11-11. The packages module may
+  already have removed `/etc/calamares/scripts/chwd-install` along with the
+  calamares package; the command is tolerated to fail either way.
+- That `pacman -Rns` of the NVIDIA stack succeeds offline, and what pacman's
+  hooks do meanwhile.
+- That GRUB's prompt reaches OVMF's serial console with the pearOS theme
+  set. The prompt comes from the early config, before the theme loads.
+- That the initramfs really asks nothing. The rehearsal types only at GRUB,
+  so this is checked by the boot reaching SSH.
+- That `lsinitcpio` lists `crypto_keyfile.bin` and `hooks/encrypt` the way
+  the script's check reads them.
+- Which units fail on a stock boot. The rehearsal writes them down and does
+  not check them.
+- Whether systemd-resolved's own mDNS fights avahi for HOSTNAME.local.
+
+## Rehearsal
+
+**Not run. It waits for the user's permission.**
+
+```
+cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
+  ~/backotter-work/cmp-run.sh --reserve 8 12 ~/backotter-work/pearos-wt/testvm/realworld/pearos-bootstrap-qemu.sh \
+  <rescue test img> <ISO> /mnt/bko-ram/pearos-wt
+```
+
+- **Setup:**
+  - Run it on a host from `pick-host --reserve 8 12`.
+  - The guest has 8 GiB of RAM, NVMe serial BKOPEARTEST and host name
+    peartest.
+  - The drive is a fake mybig512, staged as the real one is.
+  - The SSH port is 2971, which no other bootstrap rehearsal uses.
+  - It uses QEMU's user network, which chwd-install needs.
+- **Three boots:**
+  - **rescue:** runs the bootstrap and checks the teardown and the NVRAM
+    entry.
+  - **pearos:** boots from NVRAM, with the passphrase typed at GRUB only.
+    Then it checks the layout, the initramfs and GRUB settings, the
+    removed installer, the user `default` and leaks. bs1-adopt then runs
+    twice and must write the family A record above.
+  - **pearos-nodrive:** `bs1-verify --unlock` must say `UNLOCK=attended`.
+- **Nothing is typed after GRUB.** SDDM's autologin puts the keyboard in
+  Plasma and pearOS's setup window.
+
+## Real run (the Thinkpad)
+
+**Not done. It waits for the rehearsal and the user.**
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/pearos/pearos-bootstrap.sh S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/pearos/pearOS-NiceC0re-2026.11-x86_64.iso \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+The stick needs its wired network for chwd-install. The passphrase is then
+typed at GRUB at each boot, and the backup and restore are done by hand,
+attended, as with Manjaro.
+
+## Other repo changes pearOS support needs (described, not made)
+
+- **bko-holt** (needs the user's approval and an fsmeta/judge comparison):
+  holt re-adds a key file's keyslot only from crypttab's key field
+  (`restored_key_files`). pearOS's crypttab says `none`, while the key file
+  lives in `FILES=` of mkinitcpio.conf. A restore would likely lack the
+  `/crypto_keyfile.bin` slot. The initramfs's encrypt hook would then fail
+  with the key file and ask for the passphrase a second time. That is a
+  fidelity gap. The fix would be to take the key file from mkinitcpio's
+  `FILES` too; holt's keyboard.rs already reads it.
+- **bs1-luks / bs1-common:** nothing is needed for family A. Hands-free
+  would need a GRUB `cryptomount -k` family for mkinitcpio (see above).
+- **testvm/janitor-rules.tsv:** the rehearsal's WORK_DIRs and the NVMe image
+  under DISK_DIR.
+- **backshot1 README and docs/design/bs1-all.md:** a pearOS row (attended,
+  family A) once it has been run.
+- **Optional:** a Test2 guest and its spec.json entries, if the user wants
+  pearOS in the farm.

@@ -1,0 +1,402 @@
+# ZimaOS 1.8.1 on the Thinkpad (BackShot1)
+
+2026-12-11. `testvm/realworld/zimaos-bootstrap.sh` installs ZimaOS 1.8.1
+(IceWhale's NAS system, CasaOS's successor) on the A100 from the rescue
+stick. It lays out the disk the way ZimaOS's own installer does. The result
+is a stock installer-made system for BackShot1, plus an offline seed that
+lets root in over SSH by key. `zimaos-bootstrap-qemu.sh` rehearses it in
+QEMU. Unit tests are in `testvm/test2/tests/test_zimaos_bootstrap.py`.
+
+**Nothing here has been rehearsed or run.** The scripts were written from
+the release's own files, read unprivileged on clementi
+(`~/backotter-work/zimaos-wt`): no VM was started, the bootstrap ran
+nowhere (not on a loop device either), and the Thinkpad was not touched.
+The user asked to be asked before any rehearsal. Each open question below
+needs one.
+
+## The release and how it is checked
+
+- Asset: `zimaos-x86_64-1.8.1_installer.img`, from the GitHub releases of
+  IceWhaleTech/zimaos-rauc. 1,833,979,904 bytes, sha256
+  `cac2fe96ef5207ee3af2cc3c947119cf4ce35356a980615e32e730c27b1b8ec8`.
+  The bootstrap pins both.
+- **Provenance is weak.** The sha256 is GitHub's asset digest, so it shows
+  only that the file was not corrupted in transit. IceWhale signs nothing
+  separately for the installer image.
+- The same release's RAUC bundle (`zimaos-x86_64-1.8.1.raucb`) holds the
+  same three payload hashes in its CMS-signed manifest:
+  - boot.vfat `3748db54...`
+  - kernel.img `6c00cb6e...`
+  - rootfs `8d4c4004...`
+
+  The manifest was read from the bundle's signature block; the bundle
+  itself was not downloaded. The two assets agree.
+- **The RAUC signature is not independent provenance.** The signer is
+  "IceWhale Technology Development-1", issued by "IceWhale Technology OTA
+  Development". The only trust anchor is the keyring inside the same
+  release's rootfs (`/etc/rauc/keyring.pem`). Checking the bundle against
+  it shows only that the two came from the same hands.
+- The bootstrap pins and checks these, and refuses on any mismatch:
+  - each payload file's size;
+  - the three payload hashes, by reading p1-p3 back after the write (the
+    installer's own verify_base_installation);
+  - legacy-installer's sha256
+    (`5a47c7b3...`), so the step-by-step replay below is of that exact
+    script;
+  - genimage-efi.cfg's names, GUIDs and sizes.
+
+## The installer image
+
+IMAGE is a GPT disk with two partitions:
+
+- **p1 `boot`.** EF00, FAT32, label EFI. It holds GRUB (its own
+  grubx64.efi/BOOTX64.EFI), `bzImage` and `rootfs.cpio.xz`. That archive
+  is the installer's own root: an xz newc cpio of 2090 entries, Buildroot,
+  242 MiB unpacked. It has e2fsprogs with its own `/etc/mke2fs.conf`,
+  which adds orphan_file and metadata_csum_seed among others. It also has
+  gdisk's sgdisk, parted's partprobe, util-linux's wipefs and blockdev,
+  efibootmgr, coreutils, and busybox (gzip, sh).
+- **p2 `installer-data`.** 8300, ext4, PARTUUID `3e73355f-...`. Its
+  `/data` holds:
+  - `boot.vfat.gz`: 128 MiB gunzipped. FAT label casaos-boot, serial
+    5A49-4D41 on every install.
+  - `kernel.img`.
+  - `rootfs.squashfs`.
+  - `data.ext4.gz`.
+  - `genimage-efi.cfg` and the `*.size` sidecars.
+
+  There is no `archive-overlay.tar`, so the "additional content" path is
+  never taken.
+
+The GUI mode is the default. It runs
+`/usr/lib/zimaos-installer/legacy-installer` through
+`zimaos-installer-backend --install` (`ZIMAOS_INSTALLER_BACKEND=1`). That
+runs the target checks, the partitioning, the writes, the formats,
+verify_base_installation and register_uefi_boot_entry.
+
+## How the script replays the installer
+
+The script runs the installer root's own tools. It unpacks
+`rootfs.cpio.xz` into a private tmpfs with a small Python newc reader,
+which leaves device nodes out and refuses any path outside the root, then
+chroots into it, as Kubuntu's bootstrap chroots into the ISO's live root.
+The payload is bound read-only at `/DATA`, as the installer has it, from
+a read-only loop device. The steps below follow legacy-installer's line
+numbers:
+
+| Step | legacy-installer | The script |
+|---|---|---|
+| Payload checks | 229-297 | the same checks, plus the pins |
+| Layout | 479-500, 1460-1473 | the same awk (`cfg_size`, `cfg_part_uuid`), compared against the pins |
+| Capacity | 756-795 | `capacity_ok`: each partition rounded up to 2048 sectors, plus 34 sectors, plus 80 MiB |
+| Clear | 1093-1095 | `wipefs --all --force`, `sgdisk --zap-all`, `sgdisk -o` |
+| Partition | 1103-1112 | one `sgdisk -a 2048` call: 8 partitions, names, EF00/8300, fixed GUIDs |
+| Offsets | 1117-1135 | one `sgdisk -p` read |
+| Write | 529-645, 1162-1196 | `dd bs=4M iflag=fullblock oflag=seek_bytes seek=START*SECTOR conv=notrunc,fsync`, boot.vfat through `gzip -dc` (pv left out) |
+| Format | 797-814, 1198-1237 | `mkfs.ext4 -L casaos-overlay -I 256 -E lazy_itable_init=0,lazy_journal_init=0` (p7), the same with `-L casaos-data -m 0` (p8) |
+| Verify | 831-902 | p1-p3 read back and hashed, `sgdisk --verify`, `e2fsck -pf` on p7 and p8 |
+| NVRAM | 91-162, 1258-1262 | `efibootmgr -c -d DISK -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`, first in BootOrder |
+
+The disk afterwards (every partition GUID fixed by genimage-efi.cfg):
+
+| Partition | Name | Size | Content |
+|---|---|---|---|
+| p1 | casaos-boot | 128 MiB, EF00 | boot.vfat: GRUB 2.12 (unsigned), GRUB.CFG, grubenv (`ORDER=A B`, `A_OK=1`) |
+| p2 | casaos-kernel0 | 24 MiB | slot A's bzImage (ext4 image) |
+| p3 | casaos-system0 | 6 GiB | slot A's squashfs root (1.6 GB) |
+| p4 | casaos-kernel1 | 24 MiB | slot B: empty |
+| p5 | casaos-system1 | 6 GiB | slot B: empty |
+| p6 | casaos-bootstate | 8 MiB | empty |
+| p7 | casaos-overlay | 96 MiB | ext4: the /etc overlay (`/mnt/overlay/upper_etc`) |
+| p8 | casaos-data | the rest | ext4: `/var/lib/casaos_data`, bound at `/DATA` (root's home) |
+
+**Boot chain.**
+
+1. GRUB loads grubenv, takes the first slot with OK=1 and TRY<3, and
+   bumps its TRY. With no such slot it boots "Slot A (rescue shell)"
+   (`systemd.unit=recovery.target`, console only, no sshd) if `A_OK=1`
+   (EFI/BOOT/GRUB.CFG). Slot B, with `B_OK=0` after the install, is never
+   picked.
+2. If MACHINE_ID is empty, it adds `systemd.condition-first-boot=true`.
+3. It boots `(hd,gpt2)/bzImage root=PARTUUID=8d3d53e3-... rauc.slot=A`.
+4. `/sbin/init` is a bash script. Its get_device needs **exactly one**
+   blkid match for that PARTUUID, so a second ZimaOS disk drops it to
+   sulogin.
+5. It mounts p7 and builds `/etc` as an overlay: the squashfs's `/etc` as
+   the lower layer, `upper_etc` as the upper.
+6. zimaos-mark-good marks the slot good once its required units are
+   active.
+
+The console is tty1 only, with nothing on serial.
+
+**Where the script is not the installer:**
+
+- It erases the old disk first: each partition's signatures, then the
+  disk's first 4 MiB and last 1 MiB, as the other bootstraps do.
+- It zeroes **p4, p5 and p6 completely**. The installer never writes them,
+  so they would keep the old disk's bytes. zimaos-etc-overlay probes the
+  other slot (p5 when booted from A) with `blkid -p`, and mounts any old
+  squashfs it finds there.
+- It refuses while any other disk carries one of the fixed GUIDs. This is
+  init's get_device rule, checked before anything is written.
+- It deletes NVRAM entries labelled ZimaOS, or naming the old disk's
+  partitions, before `-c`. If no entry results, the script fails; the
+  installer just goes on without one.
+- It refuses unless Secure Boot is off, it is on the rescue stick, and
+  the system booted by UEFI. It also repeats every disk check of
+  kubuntu-bootstrap.sh and steamos-bootstrap.sh:
+  - exactly one disk with the serial;
+  - not USB, not removable;
+  - not the disk holding the image or the keys, not the stick's;
+  - nothing on it mounted;
+  - its `/dev/disk/by-id/*_SERIAL` name (the dd writes go through it).
+- `disk-passphrase` is not used: ZimaOS has no disk encryption here.
+- `--detach` runs it in the background, as steamos-bootstrap.sh's does, so
+  a dropped SSH connection cannot stop it halfway (the old disk already
+  wiped, no NVRAM entry yet). The cheap checks run in the foreground first.
+  The log, pid and exit status are in `/run/bko-zimaos-run/`, and the log
+  is copied beside IMAGE at the end (`install-DATE-exitRC.log`).
+- A `udevadm settle` timeout is not fatal, as in legacy-installer's own
+  `|| true`; the partition checks after each call decide.
+- A disk with an active swap partition is refused as "mounted" (lsblk
+  shows `[SWAP]`); turn the swap off first.
+
+## SSH (BackShot1's seed)
+
+The image ships these SSH settings:
+
+- **sshd is on.** OpenSSH 10.2p1, sshd.service enabled in the lower
+  `/etc`. Its `ExecStartPre=ssh-keygen -A` makes any missing host keys.
+- **Root can't get in.** `sshd_config` has no Include and sets
+  `PermitRootLogin no`, `PasswordAuthentication yes` and `UsePAM yes`.
+  Root's password field is empty and its home is `/DATA`.
+- **One address is throttled.** `PerSourceMaxStartups 3`, `PerSourcePenalties
+  authfail:20s noauth:10s grace-exceeded:45s max:10m min:5s`,
+  `MaxStartups 10:30:20` and `MaxAuthTries 4`.
+
+The seed is written offline, before ZimaOS ever boots. Nothing of ZimaOS
+runs on the rescue.
+
+**`/mnt/overlay/upper_etc` on p7.** All files are root-owned, in the
+lower's modes. On the first boot, `zimaos-etc-overlay prepare` finds an
+upper with no `.etc-state` and imports it as a legacy generation (its
+comment: offline rescue tools know only the fixed `upper_etc` path). It
+then rebuilds the upper as its own generation: copied, validated (passwd,
+group, shadow and hostname readable), then published. The seed therefore
+holds only complete regular files and directories, with no empty file, and
+never `work_etc` or `.etc-state`. It contains:
+
+- `ssh/sshd_config`: the image's file with three lines replaced in place,
+  each under a `# BackShot1 (zimaos-bootstrap.sh), was: ...` comment:
+  - `PermitRootLogin prohibit-password`
+  - `PerSourceMaxStartups none`
+  - `PerSourcePenalties no`
+
+  They are replaced rather than added at the top because sshd keeps the
+  first value of a keyword, and any later PerSourcePenalties option turns
+  penalties back on. The script refuses if a key is not present exactly
+  once as an active line before any Match block, or if the file has an
+  Include. Lines inside a Match block are left alone.
+- `ssh/ssh_host_ed25519_key{,.pub}`: the fixed host key. zimaos-etc-overlay's
+  identity paths carry `ssh_host_*` across generations.
+- `hostname`.
+- `backshot1/zimaos-first-boot-hostname` and
+  `systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf` (see
+  "Host name").
+
+**`/DATA/.ssh/authorized_keys` on p8.** The directory is 700 and the file
+600. p8's root stays 755 root, so sshd's StrictModes accepts it.
+
+The image's own `/root` is in the read-only squashfs and is not used.
+
+### Host name
+
+`first-boot.d/02-set-default-hostname` runs
+`06-generate-device-info --set-default-hostname`. On a board that isn't
+IceWhale's, that runs `update_hostname --force` with "ZimaOS", overriding
+`/etc/hostname`. It runs on the first boot only, from
+casaos-first-boot.service (`ConditionFirstBoot=yes`). Every later boot
+keeps upper_etc's hostname.
+
+The seed's drop-in adds `ExecStartPost=/bin/bash
+/etc/backshot1/zimaos-first-boot-hostname`. That helper sources the
+image's own 06-generate-device-info (which returns before doing anything
+when sourced), then runs `update_hostname --force` with the seeded name.
+It logs to `/var/log/icewhale/first-boot-hostname.log` and restarts avahi.
+The bootstrap first checks that the image has the three things this
+relies on.
+
+### Updates
+
+Updates cannot be held offline. casaos-installer.service ("Installer (and
+Updater)": channel stable, cache `/var/lib/casaos_data/rauc`, mirrors on
+GitHub and Aliyun) is in zimaos-mark-good's `REQUIRED_ACTIVE_UNITS`.
+Masking it would stop slot A from being marked good. After three boots
+A_TRY reaches 3, and since B_OK=0, GRUB boots slot A's rescue shell
+(recovery.target: console only, no sshd), not slot B. A ZimaOS whose slot A
+is never marked good (open question 4) shows the same thing: on the fourth
+boot SSH never answers. No setting turns off its update checks. Updates install when someone clicks Update in the web
+UI, or from `/DATA/.ota/offline`. bs1-common's UPDATERS already lists
+`rauc`, but rauc.service (enabled, D-Bus) only installs what it is given;
+casaos-installer is the service that fetches and starts updates (lack 7).
+
+## What bko-holt and BackShot1 lack
+
+None of this is built. Every item marked **(restore output)** changes what
+a restore writes. Each such change needs the user's approval and an
+fsmeta/judge comparison before it lands (CLAUDE.md, "Restore fidelity
+comes first").
+
+1. **No supported-OS row.** `holt/src/osrel.rs:174-342` (`SUPPORTED`) has
+   no `zimaos` row, and `holt/src/lib.rs:177` (`check_supported`) refuses
+   the dump. os-release has `ID=zimaos`, `VERSION_ID=1.8.1` and no
+   `ID_LIKE`. **(restore output: the row decides what load does)**
+2. **The root and /etc are invisible to the layout.**
+   `holt/src/mounts.rs:72-105` lists `squashfs` and `overlay` in PSEUDO,
+   so the read-only root and the `/etc` overlay say nothing about the
+   layout. The system lives in two raw slots, p3 (a squashfs) and p2 (an
+   ext4 image), plus grubenv's state on p1.
+3. **No squashfs prober.** `holt/src/probe/mod.rs:70-92` has none, so p3
+   and p5 come out as unrecognised content.
+4. **No ZimaOS rule for raw partitions.** `holt/src/rawpart.rs:261-270`
+   (`rule_for`) gives every OS but GNOME OS `Rule::GENERIC`, and
+   `rawpart.rs:83-100` (`MADE`) decides which partitions load makes
+   rather than copies. A ZimaOS rule would copy p1-p3 raw, keep p4-p6
+   empty (the empty slot B and bootstate), and keep every partition GUID
+   and name: GRUB.CFG and init find p3 by PARTUUID, and mnt-boot.mount
+   finds p1 by the FAT label casaos-boot. **(restore output)**
+5. **The data partition looks unrecognised.**
+   `holt/src/load/unrecognised.rs:1-12, 56-60`: with lacks 2-3 unmet, p8
+   is a filesystem mounted at `/var/lib/casaos_data` and bound at
+   `/DATA`, while `/` is a squashfs, so the plan's tree looks like
+   unrecognised content. **(restore output)**
+6. **No ZimaOS boot step.** `holt/src/load/commands.rs:7109-7137`
+   (`boot_stage`) has branches for ostree, ABRoot, snapcore, Tiny Hat,
+   transactional, KDE Linux, GNOME OS and SteamOS, but not ZimaOS.
+   ZimaOS would need:
+   - p1 restored byte for byte, with grubenv's `ORDER`, `A_OK`/`A_TRY`
+     and `MACHINE_ID` kept. A new MACHINE_ID, or an emptied one, re-runs
+     first boot (the host name, `01-enable-local-services`).
+   - No grub-install.
+   - The NVRAM entry made as legacy-installer's register_uefi_boot_entry
+     makes it.
+
+   The mount stage (`commands.rs:6012-6060`) and the NVRAM step
+   (`commands.rs:9412-9416`) assume a writable root with an fstab.
+   **(restore output)**
+7. **bs1-common.** `testvm/realworld/backshot1/bs1-common`:
+   - `:82` REAL_FS has no squashfs.
+   - `:360-403` (internal_mounts) and `:486-532` (check_coverage) will
+     count `/`, `/etc` and `/DATA` wrongly.
+   - `:596-657` (rawpart_stage) makes its mount point with
+     `mkdir -m 700 "$d"` at `:642`, in the running root, which on ZimaOS
+     is the read-only squashfs.
+   - `:270` UPDATERS lacks `casaos-installer` (see "Updates").
+8. **bs1-backup.** `testvm/realworld/backshot1/bs1-backup:217-221` (the
+   tree for slot systems: ostree, ABRoot, SteamOS, sysupdate) and
+   `:641-648` (the raw stage) have no ZimaOS case.
+9. **bs1-verify.** `testvm/realworld/backshot1/bs1-verify:143-160`
+   (updaters_quiet) and `:588-600` (the sysupdate slot checks) have no
+   ZimaOS slot check: booted slot A, grubenv A_OK=1, the same MACHINE_ID.
+10. **bs1-adopt.** `testvm/realworld/backshot1/bs1-adopt`:
+    - `:44-54`: bash is there, but the system's package tools are not.
+    - `:200-251` (image_system) does not know ZimaOS.
+    - `:873-895` (allow_root_key_login) would write sshd_config into
+      the overlay, which is fine, but the in-place throttle lines matter
+      (see "SSH").
+    - `:1184-1195` hard-codes `/root/.ssh`, but root's home is `/DATA`.
+      The squashfs's `/root` is read-only, so adopt fails there.
+11. **bs1-manifest.** `testvm/realworld/backshot1/bs1-manifest:1-90` has
+    no rule for the squashfs root, for the overlay's generation dirs on
+    p7 (whose names change each boot that rebuilds), or for the `/DATA`
+    bind of p8.
+12. **backshot1's connections.** `testvm/realworld/backshot1/backshot1:78-92`
+    opens a new ssh connection per call, with no ControlMaster. Against
+    the image's `PerSourceMaxStartups 3` and PerSourcePenalties this
+    would stall. The seed lifts both; a ZimaOS that resets sshd_config
+    would bring them back.
+
+## Open questions (only a rehearsal can answer)
+
+1. **Can ZimaOS's own services turn SSH off at runtime?** zimaos (Go)
+   has GetSSHStatus/SetSSHStatus and the strings "no user can be used for
+   SSH" and "failed to disable ssh". zimaos-user has "failed to disable
+   sshd service" and TerminateSSHSessions. This cannot be prevented
+   offline. The rehearsal checks SSH again after SETTLE seconds, on the
+   first boot and on a second one.
+2. **Does the seeded upper pass validate on the first boot?** It contains
+   no passwd, group or shadow, so does prepare fill those in from the lower
+   (ensure_accounts)? Does the legacy import keep the modes?
+3. Does the first-boot hostname helper run after 02-set-default-hostname
+   every time, and does avahi announce the new name?
+4. **Is slot A marked good with no web user created?** Does
+   casaos-installer.service stay active offline (slirp has no route to
+   its mirrors)?
+5. Does `ssh-keygen -A` keep the seeded ed25519 key, and does the
+   identity carry-over keep it across the first rebuild?
+6. **After a file-level restore of p7,** do new inode numbers make
+   zimaos-etc-overlay re-import the upper as a legacy generation, and does
+   p7 churn? How much of the 96 MiB do the generations use (require_space)?
+7. Does `/etc/icewhale/LICENSE`, or deviceid-wrapper's device id, change
+   after a restore, and does that matter to the web UI?
+8. Is the first SSH connection still throttled anywhere: by PAM, or by
+   ttyd, which is PartOf sshd?
+9. In QEMU, does the duplicate-PARTUUID rule ever fire? (The rehearsal
+   attaches one ZimaOS disk only, so it should not.)
+
+## Rehearsal (QEMU, on a KVM host), not yet run
+
+```
+testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
+    ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img WORK_DIR [PORT]
+```
+
+- **Hardware.** An 8 GiB guest with a 32 GiB NVMe (serial BKOZIMATEST),
+  OVMF's Secure Boot build with an empty store (off but supported), and a
+  fake mybig512. In the rescue boot only, a 64 MiB USB decoy whose one
+  partition carries casaos-system1's fixed GUID. ZimaOS boots with its own
+  disk alone.
+- **Boot 1, rescue.** First the NVMe is made to look like the Thinkpad's
+  after an earlier BackShot1 OS: a GPT with an ESP, a swap partition (not
+  active), a LUKS2 partition left open and an ext4 one; stale ext4
+  superblocks, outside any old partition, where p4, p5 and p6 will start;
+  NVRAM entries OldOS and ZimaOS on the old ESP. Then the bootstrap in the
+  foreground must refuse the decoy and leave the old disk alone. The
+  decoy's GUIDs are randomised, and the bootstrap runs again with
+  `--detach`, the Thinkpad's command, waited on through its exit file.
+  Then the checks: no mount, no `/run/bko-zimaos`, no loop device, the
+  log on the drive, the LUKS mapping closed, OldOS and the old ZimaOS
+  entry gone, the new entry first, p4-p6 starting where the stale ext4
+  was and carrying no signature, eight casaos-* partitions.
+- **Boot 2, zimaos (the first boot).** Root's SSH by key with the fixed
+  host key, then `systemctl is-system-running --wait`: sshd is not ordered
+  after casaos-first-boot.service, which sets the host name, so the checks
+  wait until startup is done. Then it checks slot A, os-release, the `/etc` overlay, the
+  host name, sshd enabled and active, `sshd -T`, root's key in
+  `/DATA/.ssh`, grubenv's MACHINE_ID, BootCurrent, and the hostname
+  helper's log. Then SSH again after SETTLE seconds, and 12 connections
+  in a row.
+- **Boot 3, zimaos-again.** The same wait and checks, plus: the helper ran once
+  only, and slot A is marked good (`A_OK=1`, `A_TRY=0`).
+- **Records.** The facts for the open questions go to `facts-*.txt`, and
+  screendumps (`screen-*.png`) replace the missing serial console.
+- PORT defaults to 2985.
+
+## Real run (the A100), not yet run
+
+Put `zimaos-bootstrap.sh` and the image in `backshot1/zimaos/` on
+mybig512, beside `backshot1/keys/`. Turn Secure Boot off (it is off on the
+A100 since 2026-12-01). Boot the rescue stick, then, as root:
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+tail -f /run/bko-zimaos-run/install.log      # until /run/bko-zimaos-run/exit appears
+```
+
+The log ends with `BKO-ZIMAOS-INSTALL-OK` and the exit file holds 0. The
+log is also copied to `backshot1/zimaos/install-DATE-exit0.log` on the
+drive. Do not run BackShot1 against it
+until lacks 1-12 above are settled. Most of them need the user's approval.

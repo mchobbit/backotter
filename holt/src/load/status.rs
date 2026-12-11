@@ -254,7 +254,8 @@ fn uuid_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<String> {
 
 /// The mount points of the tree still to mount, of UNMOUNTED (those not
 /// mounted now): the inactive boot environments' under T's `BE_DIR`
-/// (`zfs_be::be_dir`, the family's; `load/zfs_be.rs`) are the restore's only,
+/// (`zfs_be::be_dir`, the family's; `load/zfs_be.rs`) and the tree ESPs
+/// under `boot::TREE_ESP_DIR` (`load/espdir.rs`) are the restore's only,
 /// and the boot stage unmounts them first, so once it has run (`BOOT_RAN`)
 /// they count as done.
 fn tree_unmounted(
@@ -265,9 +266,16 @@ fn tree_unmounted(
 ) -> Vec<String> {
     unmounted
         .iter()
-        .filter(|p| !(boot_ran && in_be_dir(p, target, be_dir)))
+        .filter(|p| !(boot_ran && (in_be_dir(p, target, be_dir) || in_tree_esp_dir(p, target))))
         .cloned()
         .collect()
+}
+
+/// Whether the mount point P is a tree ESP's, right under T's
+/// `boot::TREE_ESP_DIR`.
+fn in_tree_esp_dir(p: &str, target: &str) -> bool {
+    p.strip_prefix(target)
+        .is_some_and(super::espdir::is_tree_esp_path)
 }
 
 /// Whether the mount point P is under T's `BE_DIR`.
@@ -1635,6 +1643,32 @@ mod tests {
         assert_eq!(tree_unmounted(&oi, t, illumos, true), oi[2..].to_vec());
         assert_eq!(tree_unmounted(&gone, t, illumos, true), gone);
         assert_eq!(tree_unmounted(&gone, t, None, true), gone);
+    }
+
+    /// The boot stage unmounts the tree ESPs under /run/bko-esp and removes
+    /// their directories (load/espdir.rs, stick-stacks E2): after it they
+    /// don't make the tree look unmounted, so the boot row can be Done
+    /// (Q40 ubuntu26-raid's "can't tell"); before it they do.  Only one
+    /// directory right under it, in the target.
+    #[test]
+    fn tree_esps_unmounted_by_the_boot_stage() {
+        let t = "/mnt/bko-target";
+        let esps = vec![
+            format!("{t}/run/bko-esp/0b0b0b0b-0000-4000-8000-000000000001"),
+            format!("{t}/run/bko-esp/0b0b0b0b-0000-4000-8000-000000000002"),
+        ];
+        let linux = crate::zfs_be::be_dir(None);
+        assert_eq!(tree_unmounted(&esps, t, linux, false), esps);
+        assert!(tree_unmounted(&esps, t, linux, true).is_empty());
+        assert!(tree_unmounted(&esps, t, None, true).is_empty());
+        let not = vec![
+            format!("{t}/boot/efi"),
+            format!("{t}/run/bko-esp"),
+            format!("{t}/run/bko-esp/a/b"),
+            format!("{t}/run/bko-espx/a"),
+            "/elsewhere/run/bko-esp/a".to_string(),
+        ];
+        assert_eq!(tree_unmounted(&not, t, linux, true), not);
     }
 
     #[test]

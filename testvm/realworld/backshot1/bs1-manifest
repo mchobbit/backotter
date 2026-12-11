@@ -139,6 +139,11 @@ EXPECTED = [
     "root/.config/*", "root/.local/state/*", "root/.local/share/*",
     "tmp/*", "var/tmp/*", "var/cache/*", "var/crash/*", "var/log/*", "var/spool/*", "var/backups/*",
     "var/lib/*", "var/db/dhcpcd/*", "var/snap/*",
+    # openSUSE's var/backups: aaa_base's backup-sysconfig and backup-rpmdb
+    # timers keep their copies there (leap16, stick-stacks Q40 20261210b:
+    # sysconfig-DATE.tar.gz and sysconfig_recent_md5, made at the first boot
+    # whose timer ran).
+    "var/adm/backup/*",
     # Zorin OS 18 has a real /var/lock (no link to /run/lock), and alsactl
     # writes its PID into asound.state.lock and card0.lock there at every
     # boot (zorin-18-20261116-181641).
@@ -304,6 +309,33 @@ SOLUS_PRESENT = ["boot/loader/random-seed"]
 # these files changed.  Only then; bs1-adopt runs them since.
 QOL_TRIGGER = "var/lib/qol-assist/trigger"
 QOL_EXPECTED = ["etc/group", "etc/group-", "etc/gshadow", "etc/gshadow-", QOL_TRIGGER]
+
+# A system backed up before its first boot does that boot's work after the
+# restore: an installer's disk never booted for good, as the test farm's
+# guests are (they run from overlays or with --snapshot: stick-stacks HN4,
+# Q40 20261210b).  Each is told by what the baseline lacks, and only then is
+# its work expected.
+# Ubuntu's: cloud-init's first instance (no var/lib/cloud/instances/ in the
+# baseline, one in the restored system).  Its per-instance modules set the
+# users' passwords and SSH keys, make the host keys anew (ssh_deletekeys),
+# set the locale and timezone, and the installer's cloud-config turns it off
+# after; Python compiles the modules it imported first; snapd seeds its
+# snaps (their units, the root's snap dirs); multipathd and LVM make their
+# directories at their first start (ubuntu26-luks: 48 added, 8 changed).
+CLOUD_INIT_INSTANCES = "var/lib/cloud/instances/"
+CLOUD_INIT_FIRST = [
+    "etc/cloud/cloud-init.disabled", "etc/ssh/sshd_config.d/50-cloud-init.conf", "etc/ssh/ssh_host_*",
+    "etc/shadow", "etc/shadow-", "root/.ssh/authorized_keys", "home/*/.ssh", "home/*/.ssh/authorized_keys",
+    "etc/timezone", "etc/localtime", "etc/locale.conf", "etc/locale.gen", "usr/lib/locale/locale-archive",
+    "usr/lib/python3*/__pycache__*",
+    "etc/systemd/system/*.wants/snap.*", "root/snap", "root/snap/*",
+    "etc/multipath", "etc/multipath/*", "etc/lvm/archive", "etc/lvm/backup", "root/.cache",
+]
+# sshd's first start makes every host key type there is none of (ssh-keygen
+# -A: Arch's sshdgenkeys.service, arch-gptauto's ed25519 and
+# mldsa44_ed25519).  Only with no host key in the baseline: a key it has
+# stays held (EXPECTED's rsa, ecdsa and dsa aside).
+SSH_HOST_KEYS = "etc/ssh/ssh_host_*"
 
 # Proxmox VE (a baseline with pvebanner: docs/design/proxmox.md).  These are
 # written again with the same bytes: pvebanner.service writes etc/issue at
@@ -1791,6 +1823,13 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False):
 
 
 SNAPSHOT = re.compile(r"(.*?)\.snapshots/([0-9]+)(?:/|$)")
+# snapper's comparison of a snapshot pair, filelist-PRE.txt (or .txt.gz) in
+# the later snapshot's directory beside its info.xml: written whenever
+# snapper compares the pair (snapper status or diff, the empty-pre-post
+# cleanup snapper-cleanup.timer runs), so a boot of the restored system may
+# add it or write it again (stick-stacks Q40 leap16, 20261210b: added
+# .snapshots/3/filelist-2.txt.gz).  Gone, it is still a loss.
+SNAPPER_FILELIST = re.compile(r"(?:.*/)?\.snapshots/[0-9]+/filelist-[0-9]+\.txt(?:\.gz)?")
 # AnduinOS's Disk Snapshots Manager (not snapper): System snapshots under
 # deployments/ID/root, Home ones under personal/snapshots/ID/home, and its
 # records beside them.  Its scheduler (hourly, and 2 min after each boot)
@@ -1955,6 +1994,16 @@ def compare(old_path, new_path, reformatted=False):
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
               f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
               f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
+    cloud_first = (not any(p.startswith(CLOUD_INIT_INSTANCES) for p in old)
+                   and any(p.startswith(CLOUD_INIT_INSTANCES) for p in new))
+    keys_first = (not any(fnmatch.fnmatch(p, SSH_HOST_KEYS) for p in old)
+                  and any(fnmatch.fnmatch(p, SSH_HOST_KEYS) for p in new))
+    first_boot = (CLOUD_INIT_FIRST if cloud_first else []) + ([SSH_HOST_KEYS] if keys_first else [])
+    if cloud_first:
+        print(f"first boot: cloud-init's first instance came after the backup (none in the baseline), so its work, "
+              f"snapd's seeding and multipathd's and LVM's first starts are expected: {' '.join(CLOUD_INIT_FIRST)}")
+    if keys_first:
+        print(f"first boot: the baseline has no SSH host key, so those sshd's first start made are expected: {SSH_HOST_KEYS}")
     pve = PROXMOX_REMADE if PROXMOX_SOURCE in old else []
     if pve:
         print(f"Proxmox VE: written again by a boot or the restore, so with new mtimes, but the same otherwise: {' '.join(p for p in pve if p in old)}")
@@ -2018,11 +2067,12 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol
-                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
+                       and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
                        and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
                                                          or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]

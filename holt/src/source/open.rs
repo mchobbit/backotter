@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 
 #[path = "extra.rs"]
 mod extra;
+#[cfg(test)]
+pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.

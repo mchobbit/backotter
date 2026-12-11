@@ -1,0 +1,746 @@
+"""mocaccino-bootstrap.sh (testvm/realworld: MocaccinoOS v26.12 KDE on the
+Thinkpad, the Lenovo A100, from the rescue stick, laid out as MocaccinoOS's
+Calamares 3.4.2 does "Erase disk" with "Encrypt system") and its QEMU
+rehearsal: the arguments, and the installer's rules as the script's own
+functions run them from its text: the partition table (doAutopartition's
+4 KiB-aligned end), /etc/fstab and /etc/crypttab to the byte as the fstab
+module's Python formats them, GRUB's command line and the grubcfg module's
+rewrite of /etc/default/grub (GRUB_ENABLE_CRYPTODISK=y), the mocaccino
+module's locale.gen rewrite against its own Python, the keyboard module's
+files, dracutlukscfg's file, the users module's /etc/hosts, the kernel's
+name as mocaccino-dracut reads it, settings.conf's exec sequence, the
+passphrase file's shape.  The rehearsal: what it stages (`backshot1
+stage`'s scripts), its three boots, family A (attended) as bs1-luks and
+backshot1 have it.  No root, no disk: the script stops at its root check.
+Runs on bash 3.2."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("mocaccino-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+SCRIPT = TESTVM / "realworld" / "mocaccino-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "mocaccino-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
+BASH = shutil.which("bash")
+TEXT = SCRIPT.read_text()
+QTEXT = QEMU.read_text()
+UUID = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+MAP = "luks-" + UUID
+
+FSTAB_HEADER = """# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a device; this may
+# be used with UUID= as a more robust way to name devices that works even if
+# disks are added and removed. See fstab(5).
+#
+# <file system>             <mount point>  <type>  <options>  <dump>  <pass>"""
+
+CRYPTTAB_HEADER = """# /etc/crypttab: mappings for encrypted partitions.
+#
+# Each mapped device will be created in /dev/mapper, so your /etc/fstab
+# should use the /dev/mapper/<name> paths for encrypted devices.
+#
+# See crypttab(5) for the supported syntax.
+#
+# NOTE: You need not list your root (/) partition here, but it must be set up
+#       beforehand by the initramfs (/etc/mkinitcpio.conf). The same applies
+#       to encrypted swap, which should be set up with mkinitcpio-openswap
+#       for resume support.
+#
+# <name>               <device>                         <password> <options>"""
+
+
+def function(name, text=TEXT):
+    """NAME's text from a bash file: one line `NAME() { ...; }`, or from
+    `NAME() {` to the first `}` alone on a line."""
+    m = (re.search(rf"^{re.escape(name)}\(\) {{ .*; }}\n", text, re.M)
+         or re.search(rf"^{re.escape(name)}\(\) {{[^\n]*\n.*?^}}\n", text, re.M | re.S))
+    assert m, f"no function {name}"
+    return m.group(0)
+
+
+def pinned(name):
+    m = re.search(rf"^{name}=(\S+)$", TEXT, re.M)
+    assert m, f"no {name}= in mocaccino-bootstrap.sh"
+    return m.group(1)
+
+
+def quoted(name):
+    m = re.search(rf'^{name}="([^"]*)"$', TEXT, re.M)
+    assert m, f"no {name}=\"...\" in mocaccino-bootstrap.sh"
+    return m.group(1)
+
+
+CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
+                    ("ESP_START_MIB", "ESP_MIB", "GPT_OVERHEAD", "ROOT_NAME", "GUID_ESP", "GUID_LINUX"))
+FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
+             "crypttab_line", "fstab_text", "crypttab_text", "grub_cmdline", "grub_default_params",
+             "grub_default_rewrite", "locale_bases", "mocaccino_locale_gen_rewrite", "locale_conf_text",
+             "vconsole_rewrite", "x11_keyboard_text", "dracut_luks_conf_text", "hosts_text", "kernel_version",
+             "exec_sequence"]
+
+
+def fstab_py(device, mountpoint, fs, options, check):
+    """The fstab module's print_fstab_line."""
+    return "{:41} {:<14} {:<7} {:<10} 0 {}".format(device, mountpoint, fs, options, check)
+
+
+def crypttab_py(name, device, password, options):
+    """The fstab module's print_crypttab_line."""
+    return "{:21} {:<45} {} {}".format(name, device, password, options)
+
+
+def locale_gen_py(lines, locale_conf):
+    """The mocaccino module's setup_locales, step 2 (main.py, as on
+    mocaccinoOS/os-commons e6d2464c8f), on a list of lines."""
+    required_bases = set()
+    for val in locale_conf.values():
+        if val and val not in ("C", "POSIX"):
+            base = val.split(".")[0].split("@")[0]
+            required_bases.add(base)
+    new_lines = []
+    found_bases = set()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            new_lines.append(line)
+            continue
+        content = stripped.lstrip("# ").split()
+        first_word = content[0] if content else ""
+        line_base = first_word.split(".")[0].split("@")[0]
+        if line_base in required_bases:
+            if line_base not in found_bases:
+                new_lines.append(f"{line_base}.UTF-8 UTF-8\n")
+                found_bases.add(line_base)
+        elif not stripped.startswith("#"):
+            new_lines.append(f"# {line}")
+        else:
+            new_lines.append(line)
+    for base in sorted(required_bases):
+        if base not in found_bases:
+            new_lines.append(f"{base}.UTF-8 UTF-8\n")
+    return "".join(new_lines)
+
+
+LOCALE_KEYS = ["LANG", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY", "LC_NAME",
+               "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]
+
+
+class Base(unittest.TestCase):
+    def sh(self, body, stdin=None):
+        script = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, input=stdin, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def out(self, body, stdin=None):
+        rc, out, err = self.sh(body, stdin)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def tmpfile(self, text):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+
+class Arguments(unittest.TestCase):
+    """Everything before the root check: a good command line gets as far as
+    "run it as root", a bad one stops with its reason first."""
+
+    def run_script(self, *args):
+        r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout + r.stderr
+
+    def accepted(self, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("run it as root", out)
+
+    def refused(self, want, *args):
+        rc, out = self.run_script(*args)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("run it as root", out)
+        self.assertIn(want, out)
+
+    def test_good_command_lines(self):
+        iso = "/mnt/bs1-backup/backshot1/mocaccino/MocaccinoOS-KDE-0.20261201.iso"
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("BKOMOCTEST", iso, "/mnt/bs1-backup/backshot1/keys", "moctest")
+
+    def test_bad_command_lines(self):
+        iso, keys = "/x/m.iso", "/x/keys"
+        self.refused("usage:")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys)
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "m.iso", keys, "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+
+
+class Pins(unittest.TestCase):
+    def test_iso_and_layout_pins(self):
+        self.assertEqual(pinned("ISO_SHA256"), "2b0d871f5e167845ce450e876bb506f5b1c3c53db21484ef522d1ac81c59a895")
+        self.assertEqual(pinned("ISO_NAME"), "MocaccinoOS-KDE-0.20261201.iso")
+        self.assertEqual((pinned("ESP_START_MIB"), pinned("ESP_MIB"), pinned("GPT_OVERHEAD")), ("2", "300", "67"))
+        self.assertEqual(pinned("ROOT_NAME"), "root")
+        self.assertEqual((pinned("SWAP_FILE_MIB"), pinned("KEYFILE_BYTES")), ("512", "2048"))
+
+    def test_efi_id_is_the_branding_sanitized(self):
+        # The bootloader module's efi_label: bootloaderEntryName with " /()"
+        # made "_-__".
+        self.assertEqual(quoted("DISTRIBUTOR").translate(str.maketrans(" /()", "_-__")), pinned("EFI_ID"))
+        self.assertEqual(quoted("DISTRIBUTOR"), "Mocaccino Linux")
+
+    def test_installer_lists(self):
+        self.assertEqual(quoted("GROUPS_WANTED").split(),
+                         ["users", "lp", "video", "wheel", "audio", "cdrom", "cdrw", "scanner", "usb", "plugdev",
+                          "vboxusers", "vboxsf", "vboxguest", "messagebus", "lpadmin"])
+        self.assertEqual(quoted("LUET_REMOVE").split(),
+                         ["mocaccino/live-setup", "system/mocaccino-calamares", "apps/calamares", "repository/livecd"])
+        self.assertEqual(quoted("SERVICES").split()[0], "enable:NetworkManager")
+        self.assertIn("disable:cpupower-frequency-set", quoted("SERVICES").split())
+
+    def test_kpmcore_and_module_commands(self):
+        self.assertIn('live cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat --key-file=- "$ROOTP" <"$KEY"', TEXT)
+        self.assertIn('live cryptsetup open --key-file=- "$ROOTP" "$MAP" <"$KEY"', TEXT)
+        self.assertIn('live mkfs.fat -F32 -I -v "$ESP"', TEXT)
+        self.assertIn('live mkfs.ext4 -qF "/dev/mapper/$MAP"', TEXT)
+        self.assertIn('in_root cryptsetup luksAddKey --key-file=- "$ROOTP" /crypto_keyfile.bin <"$KEY"', TEXT)
+        self.assertIn("grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=$EFI_ID --force", TEXT)
+        self.assertIn("grub-mkconfig -o /boot/grub/grub.cfg", TEXT)
+        self.assertIn("mocaccino-dracut --rebuild-all --force", TEXT)
+        self.assertIn("luet_rm kernel/mocaccino-lts-initramfs", TEXT)
+        self.assertIn("useradd -m -U -s /bin/bash -c", TEXT)
+        self.assertIn("printf '%%wheel ALL=(ALL) ALL\\n'", TEXT)
+        # The installer's order: the initramfs package goes, dracut runs,
+        # then the installer's packages go; grubcfg after the mocaccino module.
+        order = ["luet_rm kernel/mocaccino-lts-initramfs", "mocaccino-dracut --rebuild-all --force",
+                 'for p in $LUET_REMOVE; do luet_rm "$p"; done', "grub_default_rewrite \"$GRUB_DEFAULTS\"",
+                 "in_root grub-install", "grub-mkconfig -o"]
+        code = TEXT.index("# --- Arguments")
+        self.assertEqual([TEXT.index(o, code) for o in order], sorted(TEXT.index(o, code) for o in order))
+
+    def test_passphrase_only_on_stdin(self):
+        for line in TEXT.splitlines():
+            if re.search(r"\$KEY\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'<"\$KEY"|check_passphrase "\$KEY"|grep -rlaF -f "\$KEY"|^KEY=', line.strip()), line)
+
+    def test_no_backshot1_unlock(self):
+        # A stock installer-made system: nothing of BackShot1's unlock.
+        code = "\n".join(line for line in TEXT.splitlines() if not line.lstrip().startswith("#"))
+        for word in ("keyscript", "unlock-key", "rd.luks.key", "cryptomount -k"):
+            self.assertNotIn(word, code)
+
+    def test_os_prober_off_and_back(self):
+        self.assertIn('chmod a-x "$prober"', TEXT)
+        self.assertLess(TEXT.index('chmod a-x "$prober"'), TEXT.index("in_root grub-mkconfig"))
+        self.assertLess(TEXT.index("in_root grub-mkconfig"), TEXT.index('chmod "$OSPROBER_MODE" "$prober"'))
+
+
+class Layout(Base):
+    @staticmethod
+    def want(lss, total):
+        mib = 1048576 // lss
+        e = total - 67
+        last = e - (e + 1) % 8 if lss == 512 else e
+        s2 = (2 + 300) * mib
+        return ["label: gpt",
+                f"start={2 * mib}, size={300 * mib}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                f'start={s2}, size={last - s2 + 1}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"']
+
+    def test_sfdisk_512(self):
+        # The rehearsal's 40 GiB disk, and the A100's 512 GB one.
+        for total in (83886080, 1000215216, 1000215215, 1000215211):
+            got = self.out(f"layout_sfdisk 512 {total}").splitlines()
+            self.assertEqual(got, self.want(512, total))
+            end = int(re.search(r"start=(\d+), size=(\d+)", got[2]).group(1)) + int(re.search(r"size=(\d+), type=0FC", got[2]).group(1)) - 1
+            self.assertEqual((end + 1) % 8, 0, "the root ends on a 4 KiB boundary")
+            self.assertLessEqual(end, total - 34, "inside GPT's last usable sector")
+        self.assertEqual(self.out("layout_sfdisk 512 83886080").splitlines()[1:], [
+            "start=4096, size=614400, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            'start=618496, size=83267512, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"'])
+
+    def test_sfdisk_4096(self):
+        self.assertEqual(self.out("layout_sfdisk 4096 10485760").splitlines(), self.want(4096, 10485760))
+        self.assertEqual(self.out("layout_sfdisk 4096 10485760").splitlines()[1:], [
+            "start=512, size=76800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            'start=77312, size=10408382, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"'])
+
+
+class Ssd(Base):
+    def test_fstab_module_disk(self):
+        out = self.out("for p in /dev/nvme0n1p2 /dev/sda2 /dev/sdb12 /dev/mmcblk0p2 /dev/vda1; do fstab_module_disk $p; done")
+        self.assertEqual(out.splitlines(), ["nvme0n1", "sda", "sdb", "mmcblk0", "vda"])
+
+    def test_disk_ssd(self):
+        with tempfile.TemporaryDirectory() as d:
+            for disk, rot in (("nvme0n1", "0"), ("sda", "1")):
+                q = Path(d, disk, "queue")
+                q.mkdir(parents=True)
+                (q / "rotational").write_text(rot + "\n")
+            self.assertEqual(self.out(f"disk_ssd {d} nvme0n1; disk_ssd {d} sda; disk_ssd {d} vdz").split(), ["yes", "no", "no"])
+
+
+class Tabs(Base):
+    def test_line_formats(self):
+        self.assertEqual(self.out(f"fstab_line /dev/mapper/{MAP} / ext4 defaults 1"),
+                         fstab_py(f"/dev/mapper/{MAP}", "/", "ext4", "defaults", 1) + "\n")
+        self.assertEqual(self.out(f"crypttab_line {MAP} UUID={UUID} none luks"),
+                         crypttab_py(MAP, "UUID=" + UUID, "none", "luks") + "\n")
+
+    def fstab(self, ssd):
+        lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults", 2),
+                 fstab_py(f"/dev/mapper/{MAP}", "/", "ext4", "defaults", 1),
+                 fstab_py("/swapfile", "swap", "swap", "defaults", 0)]
+        if ssd == "yes":
+            lines.append(fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,noatime,mode=1777", 0))
+        self.assertEqual(self.out(f"fstab_text ABCD-1234 {MAP} {ssd}"),
+                         FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines))
+
+    def test_fstab_ssd(self):
+        # The A100's NVMe.
+        self.fstab("yes")
+
+    def test_fstab_hard_disk(self):
+        self.fstab("no")
+
+    def test_crypttab(self):
+        self.assertEqual(self.out(f"crypttab_text {MAP} {UUID}"),
+                         CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "none", "luks") + "\n")
+
+    def test_rehearsal_crypttab_pattern(self):
+        r = subprocess.run([BASH, "-c", function("want_crypttab", QTEXT) + f"want_crypttab {UUID}"],
+                           capture_output=True, text=True, timeout=30)
+        line = crypttab_py(MAP, "UUID=" + UUID, "none", "luks")
+        self.assertRegex(line, r.stdout.strip())
+
+
+# MocaccinoOS's /etc/default/grub as its apps/grub package leaves Gentoo's
+# (GRUB_DISTRIBUTOR to Mocaccino, the command line, the background, then two
+# lines appended), shortened.
+GRUB_IMAGE = """# If you change this file, run 'grub-mkconfig -o /boot/grub/grub.cfg' afterwards to update
+# /boot/grub/grub.cfg.
+
+GRUB_DISTRIBUTOR="Mocaccino"
+
+# Default menu entry
+#GRUB_DEFAULT=0
+
+# Append parameters to the linux kernel command line for non-recovery entries
+GRUB_CMDLINE_LINUX_DEFAULT="quiet splash rd.udev.log-priority=3"
+
+# Uncomment to enable cryptodisk
+  #GRUB_ENABLE_CRYPTODISK=y
+
+GRUB_BACKGROUND="/boot/grub/grub-background.png"
+
+GRUB_DISABLE_OS_PROBER=false
+GRUB_DISABLE_BOOTNEXT=true
+"""
+
+
+class Grub(Base):
+    def rewrite_py(self, text, items):
+        """The grubcfg module's update_existing_config."""
+        out = []
+        items = dict(items)
+        for line in text.splitlines(True):
+            line = line.strip()
+            if "=" in line:
+                key = line.lstrip("#").split("=")[0].strip()
+                if key in items:
+                    out.append(f"{key}={items.pop(key)}")
+                    continue
+            out.append(line)
+        out += [f"{k}={v}" for k, v in items.items()]
+        return "".join(line + "\n" for line in out)
+
+    def test_cmdline_dracut_plymouth(self):
+        f = self.tmpfile(GRUB_IMAGE)
+        out = self.out(f"grub_cmdline {UUID} {MAP} yes yes $(grub_default_params {f})")
+        self.assertEqual(out, f"quiet rd.luks.uuid={UUID} splash rd.udev.log-priority=3\n")
+
+    def test_cmdline_no_plymouth(self):
+        out = self.out(f"grub_cmdline {UUID} {MAP} no yes quiet splash rd.udev.log-priority=3 rd.luks.uuid=zz resume=/x")
+        self.assertEqual(out, f"quiet rd.luks.uuid={UUID} rd.udev.log-priority=3\n")
+
+    def test_rewrite_image_file(self):
+        f = self.tmpfile(GRUB_IMAGE)
+        cmd = f"quiet rd.luks.uuid={UUID} splash rd.udev.log-priority=3"
+        got = self.out(f"grub_default_rewrite {f} '{cmd}' 'Mocaccino Linux' yes")
+        want = self.rewrite_py(GRUB_IMAGE, {"GRUB_CMDLINE_LINUX_DEFAULT": f"'{cmd}'",
+                                            "GRUB_DISTRIBUTOR": "'Mocaccino Linux'", "GRUB_ENABLE_CRYPTODISK": "y"})
+        self.assertEqual(got, want)
+        self.assertIn("GRUB_DISTRIBUTOR='Mocaccino Linux'\n", got)
+        # The commented-out line becomes the setting, in its place.
+        self.assertEqual(got.count("GRUB_ENABLE_CRYPTODISK"), 1)
+        self.assertIn("# Uncomment to enable cryptodisk\nGRUB_ENABLE_CRYPTODISK=y\n", got)
+        self.assertIn("GRUB_DISABLE_OS_PROBER=false\n", got)
+
+    def test_rewrite_appends(self):
+        text = "#GRUB_DISTRIBUTOR=x\nGRUB_DISTRIBUTOR=y\nGRUB_SAVEDEFAULT=true\n"
+        f = self.tmpfile(text)
+        got = self.out(f"grub_default_rewrite {f} 'quiet' 'Mocaccino Linux' yes")
+        want = self.rewrite_py(text, {"GRUB_CMDLINE_LINUX_DEFAULT": "'quiet'", "GRUB_DISTRIBUTOR": "'Mocaccino Linux'",
+                                      "GRUB_ENABLE_CRYPTODISK": "y"})
+        self.assertEqual(got, want)
+        # ext4: GRUB_SAVEDEFAULT is left as it was.
+        self.assertIn("GRUB_SAVEDEFAULT=true\n", got)
+        self.assertTrue(got.endswith("GRUB_CMDLINE_LINUX_DEFAULT='quiet'\nGRUB_ENABLE_CRYPTODISK=y\n"))
+
+    def test_rewrite_without_cryptodisk(self):
+        f = self.tmpfile(GRUB_IMAGE)
+        got = self.out(f"grub_default_rewrite {f} quiet 'Mocaccino Linux' no")
+        self.assertIn("#GRUB_ENABLE_CRYPTODISK=y\n", got)
+
+
+# Gentoo's /etc/locale.gen, shortened, with an active line and comments the
+# module's rule touches.
+LOCALE_GEN = """# /etc/locale.gen: list all of the locales you want to have on your system.
+#
+# The format of each line:
+# <locale name> <charset>
+#
+#en_US ISO-8859-1
+#en_US.UTF-8 UTF-8
+#ja_JP.EUC-JP EUC-JP
+#de_DE@euro ISO-8859-15
+# en_US is the default
+C.UTF8 UTF-8
+
+	#\tfr_FR.UTF-8 UTF-8
+"""
+
+
+class Locale(Base):
+    def check_gen(self, text, values):
+        f = self.tmpfile(text)
+        args = " ".join(values)
+        want = locale_gen_py(text.splitlines(True), dict(zip(LOCALE_KEYS, values)))
+        self.assertEqual(self.out(f"mocaccino_locale_gen_rewrite {f} {args}"), want)
+        return want
+
+    def test_locale_gen_en_us(self):
+        want = self.check_gen(LOCALE_GEN, ["en_US.UTF-8"] * 10)
+        self.assertIn("\nen_US.UTF-8 UTF-8\n#ja_JP", want)
+        self.assertNotIn("#en_US", want)
+        self.assertIn("# C.UTF8 UTF-8\n", want)
+
+    def test_locale_gen_mixed_and_appended(self):
+        values = ["en_US.UTF-8", "nl_NL.UTF-8", "C", "POSIX", "de_DE@euro", "en_US.UTF-8", "fr_FR.UTF-8",
+                  "en_US.UTF-8", "pt_BR.UTF-8", "en_US.UTF-8"]
+        want = self.check_gen(LOCALE_GEN, values)
+        self.assertTrue(want.endswith("nl_NL.UTF-8 UTF-8\npt_BR.UTF-8 UTF-8\n"))
+
+    def test_locale_bases(self):
+        self.assertEqual(self.out("locale_bases en_US.UTF-8 C POSIX de_DE@euro sr_RS.UTF-8@latin en_US ''").split(),
+                         ["de_DE", "en_US", "sr_RS"])
+
+    def test_locale_conf(self):
+        self.assertEqual(self.out("locale_conf_text en_US.UTF-8"), "".join(f"{k}=en_US.UTF-8\n" for k in LOCALE_KEYS))
+
+    def test_vconsole(self):
+        self.assertEqual(self.out("vconsole_rewrite /nonexistent/vconsole.conf us"), "KEYMAP=us\n")
+        f = self.tmpfile("FONT=ter-v16n\n  KEYMAP=de\nKEYMAP_TOGGLE=x\nKEYMAP=fr")
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), "FONT=ter-v16n\nKEYMAP=us\nKEYMAP_TOGGLE=x\nKEYMAP=us\n")
+        f = self.tmpfile("FONT=x\n")
+        self.assertEqual(self.out(f"vconsole_rewrite {f} us"), "FONT=x\nKEYMAP=us\n")
+
+    def test_x11_keyboard(self):
+        self.assertEqual(self.out("x11_keyboard_text us ''"),
+                         "# Read and parsed by systemd-localed. It's probably wise not to edit this file\n"
+                         "# manually too freely.\n"
+                         "Section \"InputClass\"\n"
+                         "        Identifier \"system-keyboard\"\n"
+                         "        MatchIsKeyboard \"on\"\n"
+                         "        Option \"XkbLayout\" \"us\"\n"
+                         "        Option \"XkbVariant\" \"\"\n"
+                         "EndSection\n")
+
+    def test_dracut_luks_conf(self):
+        # DracutLuksCfgJob's CONFIG_FILE_HEADER and CONFIG_FILE_CRYPTTAB_KEYFILE_LINE.
+        self.assertEqual(self.out("dracut_luks_conf_text"),
+                         "# Configuration file automatically written by the Calamares system installer\n"
+                         "# (This file is written once at install time and should be safe to edit.)\n"
+                         "# Enables support for LUKS full disk encryption with single sign on from GRUB.\n"
+                         "\n"
+                         "# force installing /etc/crypttab even if hostonly=\"no\", install the keyfile\n"
+                         "install_items+=\" /etc/crypttab /crypto_keyfile.bin \"\n")
+
+    def test_hosts(self):
+        self.assertEqual(self.out("hosts_text thinkpad"),
+                         "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+
+
+SETTINGS = """---
+modules-search: [ local ]
+sequence:
+- show:
+  - welcome
+  - locale
+  - partition
+- exec:
+  - partition
+  - mount
+  - unpackfs
+  - machineid
+  - fstab
+  - locale
+  - keyboard
+  - luksbootkeyfile
+  - dracutlukscfg
+  - users
+  - displaymanager
+  - networkcfg
+  - hwclock
+  - services-systemd
+  - mocaccino
+  - grubcfg
+  - bootloader
+  - umount
+- show:
+  - finished
+branding: default
+"""
+
+
+class Image(Base):
+    def test_exec_sequence(self):
+        f = self.tmpfile(SETTINGS)
+        self.assertEqual(self.out(f"exec_sequence {f}").strip(), quoted("EXEC_SEQUENCE"))
+
+    def test_kernel_version(self):
+        self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18.67-mocaccino"), "vanilla 6.18.67\n")
+        self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18-mocaccino"), "vanilla 6.18\n")
+        for name in ("bzImage", "kernel-vanilla-aarch64-6.18.67-mocaccino", "kernel-vanilla-x86_64-6.18.67",
+                     "vmlinuz-6.18.67", "kernel-vanilla-x86_64--mocaccino"):
+            self.assertEqual(self.out(f"kernel_version {name}"), "", name)
+
+
+class Passphrase(Base):
+    def check(self, data):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(data)
+        self.addCleanup(os.unlink, f.name)
+        rc, out, err = self.sh(f"check_passphrase {f.name}; echo good")
+        return rc, out + err
+
+    def test_good(self):
+        for p in (b"abcdefgh", b"correct horse battery staple", b"x" * 512, b"~!@#$%^&*()_+ {}"):
+            rc, out = self.check(p)
+            self.assertEqual((rc, out), (0, "good\n"), p)
+
+    def test_bad(self):
+        for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
+                        (b"abcd\nefgh", "newline or CR"), (b"abcd\refgh", "newline or CR"),
+                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII")):
+            rc, out = self.check(p)
+            self.assertEqual(rc, 1, p)
+            self.assertIn(want, out)
+            self.assertNotIn(p.decode("latin-1"), out.replace("mocaccino-bootstrap:", ""))
+
+
+class Scripts(unittest.TestCase):
+    def test_syntax(self):
+        for s in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+
+    def test_qemu_usage(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+
+    def test_qemu_drive_layout(self):
+        self.assertIn("P=$B/backshot1/mocaccino", QTEXT)
+        self.assertIn("KD=$B/backshot1/keys", QTEXT)
+        self.assertIn("mocaccino-bootstrap.sh $SERIAL", QTEXT)
+        self.assertIn("BKO-MOCACCINO-INSTALL-OK", QTEXT)
+        self.assertIn("BKO-MOCACCINO-INSTALL-OK", TEXT)
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+class Guards(unittest.TestCase):
+    """The erase's and the writes' guards, as text."""
+
+    def test_holders_checked_before_the_wipe(self):
+        code = TEXT[TEXT.index("# --- partition: erase"):]
+        self.assertIn("also sits on $others: take it down by hand first", code)
+        self.assertIn("crypt|lvm|raid*) ;;", code)
+        self.assertLess(code.index("also sits on $others"), code.index("cryptsetup close"))
+        self.assertLess(code.index("cryptsetup close"), code.index("xargs wipefs -aq"))
+        self.assertLess(code.index('swapoff "$n"'), code.index("cryptsetup close"))
+
+    def test_disk_checks_fail_closed(self):
+        self.assertIn('mps=$(lsblk -nro MOUNTPOINTS "$DISK") || die', TEXT)
+        self.assertIn('local s=${1%%\\[*}', TEXT)
+        self.assertNotIn("2>/dev/null | awk '$2 == \"disk\"", TEXT)
+
+    def test_on_disk(self):
+        # A fake lsblk/losetup/findmnt: /dev/sdb1 on sdb; /dev/md0 on sda and
+        # sdb; /dev/loop0 backed by a file on /dev/sda2.
+        with tempfile.TemporaryDirectory() as t:
+            b = Path(t, "bin")
+            b.mkdir()
+            exe(b / "lsblk", "#!/bin/sh\nfor a; do d=$a; done\ncase $d in\n"
+                "/dev/sdb1) printf '/dev/sdb1 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/md0) printf '/dev/md0 raid1\\n/dev/sda1 part\\n/dev/sda disk\\n/dev/sdb2 part\\n/dev/sdb disk\\n' ;;\n"
+                "/dev/loop0) printf '/dev/loop0 loop\\n' ;;\n"
+                "/dev/sda2) printf '/dev/sda2 part\\n/dev/sda disk\\n' ;;\n"
+                "/dev/odd) printf '/dev/odd mpath\\n' ;;\nesac\n")
+            exe(b / "losetup", "#!/bin/sh\necho '/srv/x.img  '\n")
+            exe(b / "findmnt", "#!/bin/sh\necho '/dev/sda2[/srv]'\n")
+            # [[ -b ]] stands in for the fakes' devices, which don't exist.
+            fn = function("on_disk", TEXT)
+            self.assertIn("[[ -b $s ]] || return 0", fn)
+            fn = fn.replace("[[ -b $s ]]", "[[ $s == /dev/* ]]")
+            for src, disk, want in (("/dev/sdb1", "/dev/sda", 0), ("/dev/sdb1[/@]", "/dev/sdb", 1),
+                                    ("/dev/md0", "/dev/sda", 1), ("/dev/md0", "/dev/nvme0n1", 0),
+                                    ("/dev/loop0", "/dev/sda", 1), ("/dev/loop0", "/dev/sdb", 0),
+                                    ("tmpfs", "/dev/sda", 0), ("/dev/odd", "/dev/sda", 1), ("", "/dev/sda", 1)):
+                r = subprocess.run([BASH, "-c", "set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                                    f"DISK={disk}\n{fn}on_disk '{src}' it; echo fine"],
+                                   capture_output=True, text=True, timeout=30,
+                                   env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(r.returncode, want, (src, disk, r.stdout, r.stderr))
+                self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
+
+    def test_writes_resolve_inside_the_target(self):
+        self.assertNotIn("Calamares.log", "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#")))
+        files = re.search(r'^WRITE_FILES="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+        dirs = re.search(r'^WRITE_DIRS="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+        for f in ("root/.ssh/authorized_keys", "etc/ssh/sshd_config.d/10-backshot1.conf", "etc/fstab", "swapfile"):
+            self.assertIn(f, files)
+        for d in ("etc", "etc/ssh", "etc/default", "root/.ssh"):
+            self.assertIn(d, dirs)
+        self.assertIn('realpath -m -- "$T/$f"', TEXT)
+        self.assertEqual(len(re.findall(r"^check_writes$", TEXT, re.M)), 2)
+        self.assertLess(TEXT.index("luet_rm kernel/mocaccino-lts-initramfs"), [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)][1])
+
+    def test_rehearsal_passphrase_never_on_a_command_line(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn('$(cat "$PASS")', code)
+        self.assertNotRegex(code, r"\$\(<\s*\"?\$PASS")
+
+    def test_rehearsal_port_is_its_own(self):
+        port = re.search(r"^PORT=\$\{4:-(\d+)\}", QTEXT, re.M).group(1)
+        for other in (TESTVM / "realworld").glob("*-bootstrap-qemu.sh"):
+            if other != QEMU:
+                self.assertNotRegex(other.read_text(), rf"^PORT=\$\{{\d:-{port}\}}", other.name)
+        self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
+
+
+class RehearsalBs1(unittest.TestCase):
+    """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
+    scripts `backshot1 stage` puts on the drive, the boots, family A."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        stage = (BS1 / "backshot1").read_text()
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', stage, re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M)
+        self.assertTrue(ours)
+        self.assertEqual(ours.group(1).split(), m.group(1).split(","))
+        for x in ours.group(1).split():
+            self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_the_drive_is_a_fake_mybig512(self):
+        self.assertIn("BIG=mybig512", QTEXT)
+        self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+
+    def test_three_boots(self):
+        for want in ("vm rescue rescue", "vm mocaccino drive typed", "vm mocaccino-nodrive - typed",
+                     "adopt mocaccino\n", "bs1-verify --unlock", "UNLOCK=attended", "no_leak /etc /root /var/log /boot",
+                     "console-boot.py", "type-luks-passphrase.py", "Slot [0-9]+ opened"):
+            self.assertIn(want, QTEXT)
+        # No drive-only boot: family A unlocks nothing from the drive.
+        self.assertNotIn("UNLOCK=drive", QTEXT)
+        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        for f in ("console-boot.py", "omarchy/type-luks-passphrase.py"):
+            self.assertTrue((TESTVM / f).is_file(), f)
+
+    def test_family_a_record(self):
+        r = subprocess.run([BASH, "-c", function("want_family_a", QTEXT) + "want_family_a"],
+                           capture_output=True, text=True, timeout=30)
+        pat = r.stdout.strip()
+        fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
+        # bs1-luks's reason: lk_grub_luks puts GRUB's first.  (Its dracut
+        # branch would say family S here: lk_current_image doesn't know
+        # mocaccino-dracut's initramfs name; docs/design/mocaccino.md.)
+        grub = ("GRUB asks for the passphrase of " + MAP + " before Linux: /boot is inside LUKS"
+                " (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)")
+        rec = f"family=A\ngenerator=dracut\nvolumes=''\nreason='{grub}'\n"
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(rec)
+        self.addCleanup(os.unlink, f.name)
+        out = subprocess.run([BASH, "-c", f'. "{f.name}" && {fields}'], capture_output=True, text=True).stdout.strip()
+        self.assertRegex(out, pat)
+        self.assertNotRegex(out.replace("family=A", "family=S"), pat)
+        dracut_only = out.replace(grub, "dracut without its systemd module (rd.luks.key needs the command line)")
+        self.assertNotRegex(dracut_only, pat)
+
+    def test_bs1_has_family_a_for_this(self):
+        # What docs/design/mocaccino.md says BackShot1 does with this install:
+        # GRUB opening /boot from LUKS is attended (lk_grub_luks, its reason
+        # first), and the cycle refuses an attended run.  lk_current_image
+        # doesn't know /boot/initramfs-vanilla-x86_64-K, so the dracut
+        # branch can't be what makes it attended.
+        luks = (BS1 / "bs1-luks").read_text()
+        self.assertIn("lk_grub_luks", luks)
+        self.assertIn('unhandled=("$(grub_luks_reason "$g")" ${unhandled[@]+"${unhandled[@]}"})', luks)
+        self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
+        img = re.search(r"^lk_current_image\(\) \{.*?^\}", luks, re.M | re.S).group(0)
+        self.assertNotIn("initramfs-vanilla", img)
+        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+
+    def test_vm_typed_wraps_qemu_in_console_boot(self):
+        with tempfile.TemporaryDirectory() as t:
+            b = Path(t, "bin")
+            b.mkdir()
+            log = Path(t, "argv")
+            exe(b / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
+            exe(b / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{log}\n")
+            head = re.search(r"^SERIAL=BKOMOCTEST.*?^KD=.*?\n", QTEXT, re.M | re.S).group(0)
+            for args, wrapped in (("mocaccino drive typed", True), ("rescue rescue", False), ("mocaccino-nodrive - typed", True)):
+                log.unlink(missing_ok=True)
+                r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=2993 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                                    f"{head}{function('vm', QTEXT)}vm {args}\nwait\n"],
+                                   capture_output=True, text=True, timeout=30,
+                                   env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                argv = log.read_text().splitlines()
+                name = args.split()[0]
+                if wrapped:
+                    self.assertEqual(argv[:4], ["/h/../console-boot.py", f"{t}/console-{name}.log", "/p", "--"])
+                    self.assertIn("stdio", argv)
+                else:
+                    self.assertEqual(argv[0], "qemu")
+                    self.assertIn(f"file:{t}/console-{name}.log", argv)
+                drives = " ".join(argv)
+                self.assertEqual("usb-storage,bus=usb.0,drive=big" in drives, args.split()[1] in ("drive", "rescue"))
+                self.assertIn("nvme,drive=internal,serial=BKOMOCTEST", drives)
+
+
+if __name__ == "__main__":
+    unittest.main()

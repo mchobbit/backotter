@@ -1,0 +1,386 @@
+# SparkyLinux 8.4 Xfce on the Thinkpad (BackShot1)
+
+2026-12-11. `testvm/realworld/sparky-bootstrap.sh` installs SparkyLinux 8.4
+"Seven Sisters", the Xfce edition, on the A100 from the rescue stick. It lays
+the disk out the way the ISO's own installer does when a person picks "Erase
+disk" and "Encrypt system". That installer is Calamares 3.3.14 (package
+`calamares 3.3.14~sparky8~4-1`, kpmcore 24.12.3) on Debian 13 trixie, with
+Sparky's own shell-script modules. The result is a stock installer-made
+system for BackShot1. `sparky-bootstrap-qemu.sh` rehearses the install and
+bs1-adopt in QEMU. Unit tests are in
+`testvm/test2/tests/test_sparky_bootstrap.py`.
+
+The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
+KEYS_DIR HOSTNAME`. It makes the same disk-serial safety checks:
+
+- It picks the target disk by serial.
+- It refuses a USB disk, a mounted disk, and the disk holding the ISO, the
+  keys or the stick.
+- Before the wipe it stops if an md array or an LVM volume on the disk also
+  sits on another disk. It closes the holders that sit only on this disk
+  (crypt, LVM, md), children first.
+- Each check stops the run if its own command fails.
+
+Secure Boot is off on the A100 (since 2026-12-01). The firmware still has a
+`SecureBoot` EFI variable, so Sparky's `securebootinstall` and
+`securebootfix` modules run, as they would for a person installing there.
+
+## Release, checksum, signature
+
+| | |
+|---|---|
+| ISO | `sparkylinux-8.4-x86_64-xfce.iso`, 2089811968 bytes |
+| sha256 | `7103af4d18741842202fca3cbe838855c51724d66563931c24522c0437796537` |
+| Download | https://sourceforge.net/projects/sparkylinux/files/xfce/sparkylinux-8.4-x86_64-xfce.iso/download |
+| Signature | Sparky signs the edition's sum list (`xfce.allsums.txt`, signature `xfce.sig`, key `iso.key`). The signature was checked good, by key `1F61A0A8478AE18EA3E77CF9C39D3F722C86EECA`, and the ISO's sha256 is the signed list's. |
+| Copy | chopin, `/bkoscratch/rebuild-inputs/sparky-8.4/` (the ISO, `xfce.allsums.txt`, `xfce.sig`, `iso.key`) |
+| Image | os-release `ID=sparky`, `VERSION_ID="8.4"`, `PRETTY_NAME="SparkyLinux 8.4 (Seven-Sisters)"`; kernel `6.12.101+deb13-amd64`; live-boot (`/run/live/medium`, `/live/filesystem.squashfs`) |
+
+The script checks the ISO's size and sha256 before it does anything else.
+It then checks each installer file it replays by sha256 (`INSTALLER_SUMS`,
+35 files: `settings.conf`, the branding, the module confs, and the module
+code under `/usr/lib/x86_64-linux-gnu/calamares/modules`). If any of them
+differs, the run stops: the replay would no longer be that installer's.
+
+## How the script replays the installer
+
+The live system is the ISO's `live/filesystem.squashfs` under a tmpfs
+overlay, chrooted into, with live-boot's paths bound in. The tools the
+installer runs on the live system (sfdisk, mkfs, cryptsetup, rsync, sed,
+systemd-machine-id-setup) are run from there. The target is mounted inside
+the live root at the installer's `/tmp/calamares-root-XXXXXXXX`.
+
+The exec sequence, from the ISO's `settings.conf`:
+
+```
+partition mount unpackfs machineid fstab locale keyboard localecfg users
+displaymanager networkcfg hwclock services-systemd grubefiinstall packages
+luksbootkeyfile sparkyhooks securebootinstall initramfscfg initramfs grubcfg
+bootloader securebootfix umount
+```
+
+Step by step:
+
+- **partition** (partition.conf: efi block 300 MiB with label `EFI`,
+  `luksGeneration: luks1`, `initialSwapChoice: none`, ext4, no
+  `partitionLayout`):
+
+  | Partition | Start | Size | GPT name | Contents |
+  |---|---|---|---|---|
+  | p1 | 2 MiB (sector 4096) | 300 MiB (614400 sectors) | `EFI` | FAT32, `mkfs.fat -F32 -I -v`, no label, `/boot/efi` |
+  | p2 | 302 MiB (sector 618496) | to sector total−67 | `root` | LUKS1 (`cryptsetup -s 512 --batch-mode --force-password --type luks1 luksFormat`), opened as `luks-<UUID>`, holding ext4 (`mkfs.ext4 -qF`), no label, `/` |
+
+  On a 4096-byte-sector disk: p1 at sector 512, 76800 sectors; p2 from
+  77312. 3.3.14 does not align the root's end to 4 KiB (3.4 does). There is
+  no swap. `/boot` is inside the LUKS volume.
+- **mount**: the partitions, then mount.conf's extra mounts, sorted by mount
+  point. mount.conf has no `mountOptions`, so every mount takes `defaults`.
+- **unpackfs**: `rsync -aHAXSr '--filter=-x trusted.overlay.*'` from
+  `/run/live/rootfs/filesystem.squashfs/` with the module's excludes; exit
+  23 is allowed; `/` is made 755 only if it is 777.
+- **machineid**: in MachineIdJob's order. The entropy files,
+  `/etc/machine-id` and `/var/lib/dbus/machine-id` are removed first. The
+  image's D-Bus file is a regular file holding its fixed ID
+  (`ff8057572243789f9012bd8251a353af`). If it were left there,
+  `systemd-machine-id-setup` would take it, and every install would share
+  the ISO's ID. Then both entropy files are written, `/var/lib/urandom/`
+  made for the first (the image has none). Then a new `/etc/machine-id` by
+  `systemd-machine-id-setup --root` (checked not to be the image's ID), and
+  `/var/lib/dbus/machine-id` linked to it.
+- **fstab**: `/boot/efi` by UUID (check 2), `/` as `/dev/mapper/luks-<UUID>`
+  (check 1), and `/tmp` on a tmpfs, since the root's disk is an SSD.
+  crypttab: `luks-<UUID> UUID=<UUID> none luks,discard,keyscript=/bin/cat`.
+  The fstab module runs before luksbootkeyfile, so the key field is still
+  `none` here. Both files match the module's Python format strings to the
+  byte (unit tests).
+- **locale**: `/etc/localtime` linked to `Europe/Paris`; `/etc/timezone`.
+- **keyboard**: `KEYMAP=us` in `/etc/vconsole.conf`,
+  `/etc/X11/xorg.conf.d/00-keyboard.conf`, and `/etc/default/keyboard`
+  (pc105, us), which is byte for byte the image's own.
+- **localecfg**: `en_US.UTF-8` enabled in `/etc/locale.gen` in the module's
+  "Locales enabled by Calamares" block, `locale-gen`, then `/etc/locale.conf`.
+  `/etc/default/locale` is the image's link to `../locale.conf`, written
+  through.
+- **users**: `wheel` made with `groupadd --system`, then `autologin` (a
+  plain group). `useradd -m -U -s /bin/bash -c tester tester`, added to
+  users.conf's `defaultGroups` and `autologin`, home chowned.
+  `%wheel ALL=(ALL) ALL` in `/etc/sudoers.d/10-installer` (mode 440). One
+  random password for `tester` and for root (`setRootPassword`,
+  `doReusePassword`), as yescrypt (`chpasswd -c YESCRYPT`, checked `$y$`),
+  kept in `/root/tester-password` (mode 600) and printed nowhere. Autologin
+  is on (`doAutologin`'s default). `/etc/hostname` and `/etc/hosts`.
+- **displaymanager**: lightdm only. The script checks that no session the
+  module's list names before Xfce is installed, so the module would pick
+  Xfce. The module's two seds on `lightdm.conf` (`user-session=xfce`,
+  `greeter-session=` the first greeter in `/usr/share/xgreeters`, expected
+  to be `lightdm-greeter`), then `set_autologin`: `[Seat:*]` put first, and
+  every line holding `autologin-user=` made `autologin-user=tester`.
+- **networkcfg**: the live session's NetworkManager connections (none) and
+  its `/etc/resolv.conf` (see the differences).
+- **hwclock**: `hwclock --systohc --utc`, then `--directisa`; failures are
+  ignored, as by the module.
+- **services-systemd**: nothing configured.
+- **grubefiinstall** (`bootloader-eficonfig`): grub-probe replaced by
+  `exit 0`, `EFI/sparky` made on the ESP, the ISO's `/offline/*.deb` copied
+  to `/debs`, then in the chroot `dpkg -i /debs/*.deb; dpkg --configure -a;
+  apt install -f -y`, and grub-probe put back. This puts grub-efi-amd64 and
+  efibootmgr in. grub-pc goes out (grub-efi-amd64 conflicts with and
+  replaces it). The module's status is the last `mv`'s, so dpkg's errors are
+  only logged.
+- **packages**: `apt-get --purge -q -y remove 'sparky-backup-*' 'live-*'
+  calamares`, then `apt-get --purge -q -y autoremove`. These must succeed.
+- **luksbootkeyfile**: `/crypto_keyfile.bin` (`dd bs=512 count=4` from
+  `/dev/urandom`, mode 600), added as a second key slot with `cryptsetup
+  luksAddKey`, the passphrase on its stdin.
+- **sparkyhooks**: `/` chmod 755. Its GRUB check compares a grep's output to
+  `" "` and never appends anything. crypttab: `mv crypttab crypttab.bak`,
+  then `awk '{gsub("none", "/crypto_keyfile.bin", $0); print}'` back into
+  `crypttab`, so the line becomes `luks-<UUID> UUID=<UUID>
+  /crypto_keyfile.bin luks,discard,keyscript=/bin/cat` and `crypttab.bak`
+  stays. The user is the `/etc/passwd` line holding 1000 (the script checks
+  it is exactly `tester`). The live `/etc/skel` is rsynced into its home,
+  then `/tmp/sparkyfix` chowns the home in the chroot.
+- **securebootinstall**: it runs when `/sys/firmware/efi/efivars/SecureBoot-*`
+  exists, which is true with Secure Boot off. It installs the ISO's
+  `/offlinesigned/*.deb` (shim-signed, grub-efi-amd64-signed, fwupd,
+  mokutil and their dependencies) the same way. If `EFI/debian` is missing
+  it makes it and copies `EFI/sparky/*` there.
+- **initramfscfg**: Calamares's `encrypt_hook` into
+  `/usr/share/initramfs-tools/hooks/` (mode 755). It copies
+  `/crypto_keyfile.bin` and `/etc/crypttab` into the image.
+- **initramfs**: `UMASK=0077` in
+  `/etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf`, then
+  `update-initramfs -k all -c -t`. The script checks the image holds
+  `cryptroot/crypttab`, `etc/crypttab` and `crypto_keyfile.bin`.
+- **grubcfg** (`/etc/default/grub` exists, not overwritten): Plymouth is
+  there and dracut is not, so:
+  - `GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=UUID=<UUID>:luks-<UUID> root=/dev/mapper/luks-<UUID> splash'`
+  - `GRUB_DISTRIBUTOR='Sparky'` (the image's line used `lsb_release`)
+  - `GRUB_ENABLE_CRYPTODISK=y`, appended (the image has no line for it)
+- **bootloader**: `grub-install --target=x86_64-efi --efi-directory=/boot/efi
+  --bootloader-id=Sparky --force`; the fallback copy of
+  `EFI/Sparky/grubx64.efi` to `EFI/boot/bootx64.efi`; `grub-mkconfig -o
+  /boot/grub/grub.cfg`. os-prober is off by grub-mkconfig's own default (the
+  image's `GRUB_DISABLE_OS_PROBER=false` line is commented out). The script
+  checks the menu, the `cryptomount -u` line, the NVRAM entry for
+  `\EFI\Sparky\shimx64.efi` or `grubx64.efi` on the ESP, and that no other
+  disk's system is listed. On FAT, `EFI/Sparky` and grubefiinstall's
+  `EFI/sparky` are the same directory.
+- **securebootfix**: `cp EFI/sparky/* EFI/debian/`. Its test is on a
+  literal name, so it always copies.
+- **umount**: the teardown.
+
+Then, for BackShot1 only: openssh-server from Debian's archive, root by key
+only (`PermitRootLogin prohibit-password` in
+`/etc/ssh/sshd_config.d/10-backshot1.conf`), the fixed host key, and `ssh`
+and `avahi-daemon` enabled. The passphrase is read only by cryptsetup, from
+KEYS_DIR on its stdin. The script checks it is in no file of the new
+system's `/etc`, `/root` or `/boot`. It prints `BKO-SPARKY-INSTALL-OK`.
+
+### Where it differs from the installer
+
+These are also listed in the script's header.
+
+- Sparky's process-module scripts are replayed line by line, not run. They
+  find the target with `mount | grep proc | grep calamares`, which would see
+  the rescue's mount table, and they read the medium at `/run/live/medium`
+  (here, the loop-mounted ISO).
+- The in-chroot dpkg runs (grubefiinstall, securebootinstall, and
+  BackShot1's openssh-server) get `DEBIAN_FRONTEND=noninteractive` and no
+  terminal. The installer's get the live session's environment.
+- machineid's entropy step would copy the live session's random seeds.
+  Fresh 512-byte seeds (mode 600) stand in for them, in both entropy files
+  (`/var/lib/urandom/` is made for the first, as the installer makes it).
+- networkcfg would copy NetworkManager's DHCP `/etc/resolv.conf` from the
+  live session. The rescue's resolv.conf, its contents as a plain file,
+  stands in. The image's NetworkManager connections (none) stand in for the
+  live session's.
+- openssh-server is not on the image. The script runs `apt-get update` and
+  `apt-get -y install openssh-server` (this needs the network and may pull
+  newer dependencies from trixie than the ISO has), with a `policy-rc.d`
+  that stops daemons from starting in the chroot. The package lists and
+  downloaded `.deb`s are removed afterwards.
+- No Calamares log is written into the target (no `preservefiles` in the
+  sequence), and the script writes none either.
+
+## How BackShot1 unlocks it
+
+It does not. This is an attended install (family A), as Manjaro's GRUB
+cryptodisk install and MocaccinoOS's are.
+
+**What is typed at the screen.** At each boot, the firmware starts GRUB from
+`\EFI\Sparky\`. If grub-install took the signed path, that is shim with
+Debian's signed GRUB, which reads `EFI/debian/grub.cfg` (securebootfix's
+copy). Otherwise it is an unsigned `grubx64.efi` with its config built in.
+Either way, GRUB asks "Enter passphrase for ..." before Linux, because
+`/boot` is inside the LUKS1 volume. The person types the passphrase there,
+once. The initramfs then opens the same volume by itself: cryptroot reads
+crypttab's `/crypto_keyfile.bin` with `keyscript=/bin/cat`, and
+encrypt_hook put the key file in the image. So no second prompt is
+expected.
+
+**What bs1-adopt records.** Because crypttab's key field is a key file that
+is not BackShot1's, bs1-luks puts the volume in its "own" list (it unlocks
+without anyone typing, once Linux runs). Then `lk_grub_luks` sees, through
+bs1-common's `grub_luks_boot`, that GRUB reads `grub.cfg` from that volume,
+and puts `grub_luks_reason`'s text first in the reason. The record is:
+
+```
+family=A generator=initramfs-tools volumes= reason=GRUB asks for the passphrase of luks-<UUID> before Linux: /boot is inside LUKS (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)
+```
+
+bs1-adopt changes nothing in crypttab or the initramfs. `bs1-verify
+--unlock` says `UNLOCK=attended`. backshot1's cycle refuses an attended
+record ("restore it by hand"), so the backup and restore are run by hand,
+with the passphrase typed at GRUB after the restore too. The unit test
+`AdoptFamilyA` runs bs1-luks's `luks_adopt` on a fake root shaped like this
+install and gets that record (it needs bash 4, so it is skipped on the
+Mac's bash 3.2; it passed on chopin).
+
+**What a hands-free Sparky would need:** a family that rewrites GRUB to
+`cryptomount -k` with a key from the drive, as family G does for Guix,
+while the initramfs keeps using `/crypto_keyfile.bin`. It is not built.
+
+## Rehearsal
+
+**NOT DONE. It waits for the user's permission.**
+
+```
+sparky-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+```
+
+It runs on a KVM host from `testvm/pick-host --reserve 8 12 --guest …`, in
+`/mnt/bko-ram`, under `cmp-run.sh --reserve 8 12` with
+`WEAR_TAG=sparky:rehearse` and `DISK_DIR` on `/bkoscratch`. The figures are
+estimates, matching mocaccino's:
+
+- Memory: QEMU's 8 GiB guest and its overhead.
+- The RAM disk (WORK_DIR): the stick's copy, and the fake mybig512 holding a
+  copy of the 2 GB ISO.
+- `DISK_DIR`: the 40G NVMe qcow2, which an Xfce install grows to about
+  8 GiB. It is deleted on a pass.
+
+The guest needs QEMU's user network to reach Debian's archive (for
+openssh-server). The SSH port defaults to 2992, which no other bootstrap
+rehearsal uses, and `vm()` stops if the port is taken. The firmware is OVMF's
+Secure Boot build with an empty variable store: Secure Boot off but
+supported, as on the A100.
+
+```
+cd /mnt/bko-ram && WEAR_TAG=sparky:rehearse DISK_DIR=/bkoscratch/sparky-wt \
+  ~/backotter-work/cmp-run.sh --reserve 8 12 ~/backotter-work/sparky-wt/testvm/realworld/sparky-bootstrap-qemu.sh \
+  <rescue test img> /bkoscratch/rebuild-inputs/sparky-8.4/sparkylinux-8.4-x86_64-xfce.iso /mnt/bko-ram/sparky-wt
+```
+
+The NVMe disk has serial `BKOSPKTEST`, the host name is `spktest`. The drive
+is a fake mybig512 (GPT, XFS, 12 GiB), staged as the real one is. Three
+boots:
+
+- **rescue**: the stick runs sparky-bootstrap.sh. Then it checks
+  `BKO-SPARKY-INSTALL-OK`, no passphrase in the logs, the teardown (no
+  mounts in any mount namespace, no LUKS mapping, no loop device), the NVRAM
+  entry for `\EFI\Sparky\`, and that the drive unmounts.
+- **sparky** (the disk and the drive, from NVRAM): `testvm/console-boot.py`
+  types the passphrase at GRUB's prompt on the serial console, and nothing
+  else is typed. Root's SSH must answer with the fixed host key, which shows
+  the initramfs asked nothing. Then it checks the boot state, the layout
+  (LUKS1, two key slots, GPT names, ESP start and size, `/tmp` tmpfs, no
+  swap), fstab, crypttab and `crypttab.bak`, the key file, the initramfs,
+  GRUB's settings, the ESP files (`EFI/Sparky`, `EFI/boot/bootx64.efi`,
+  `EFI/debian`), that no installer or live-boot is left, the user, lightdm's
+  autologin, and no passphrase leak. Then bs1-adopt runs twice: the record
+  must be family A as above, crypttab unchanged, and the second run must
+  change nothing.
+- **sparky-nodrive** (the disk alone, typed at GRUB as above):
+  `bs1-verify --unlock` must say `UNLOCK=attended`, and the passphrase must
+  be in no file of `/etc`, `/root`, `/var/log` or `/boot`.
+
+There is no drive-unlock boot: family A unlocks nothing from the drive.
+
+## Real run (the Thinkpad)
+
+**NOT DONE. BLOCKED: bko-holt can't back this system up yet.** `bko-holt
+dump` refuses os-release `ID=sparky`. SparkyLinux is not in
+`holt/src/osrel.rs` `SUPPORTED`, and holt does not count derivatives by
+`ID_LIKE` (`supported()` matches on ID only). Every BackShot1 backup starts
+with `bko-holt dump` (`bs1-backup`), so after bs1-adopt the backup would stop
+with "this is SparkyLinux 8.4 (Seven-Sisters) (ID=sparky, VERSION_ID=8.4),
+and bko-holt dump supports only ... for now". The rehearsal runs only the
+install, bs1-adopt and `bs1-verify --unlock`, never a dump, so its PASS does
+not show this. The real run waits for bko-holt's Sparky support (see "Other
+repo changes"), then the rehearsal, then the user.
+
+Stage the drive: `sparky-bootstrap.sh` and the ISO in
+`backshot1/sparky/` on mybig512, the keys in `backshot1/keys/` (as now).
+Then, on the stick:
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/sparky/sparky-bootstrap.sh S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/sparky/sparkylinux-8.4-x86_64-xfce.iso \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+The stick needs a wired network (openssh-server). Then the Thinkpad boots
+the disk and the person types the passphrase at GRUB, once. bs1-adopt is
+run, and (once bko-holt supports SparkyLinux) the backup and restore are
+done by hand (attended), with the
+passphrase typed at GRUB, as with Manjaro.
+
+## Open doubts (unverified until the rehearsal)
+
+- **mkfs.fat's flags.** kpmcore's FAT32 create is taken as `mkfs.fat -F32
+  -I -v`; whether 24.12.3 passes `-v` (or a sector or cluster size) was not
+  confirmed. It changes no file a restore keeps.
+- **What `apt-get remove 'live-*'` takes.** apt reads the pattern as a regex
+  as well as a glob, so it may also match packages such as `liblivemedia*`
+  and whatever depends on them. The script logs what goes. It does what the
+  installer does either way.
+- **Whether `apt install -f` in grubefiinstall and securebootinstall
+  succeeds offline.** If a dependency is missing it would try the network;
+  failures are only logged, as by the installer. The script then checks
+  that grub-efi and efibootmgr went in.
+- **shim-signed's postinst** runs grub-install itself, because `EFI/sparky`
+  exists. It may fail (no cryptodisk yet) or add an extra NVRAM entry.
+  Harmless, but not known.
+- **Signed or unsigned GRUB.** Whether Debian's grub-install, with the
+  signed packages present, installs shim plus signed GRUB (NVRAM to
+  `shimx64.efi`, `cryptomount` in `EFI/Sparky/grub.cfg`, signed GRUB then
+  reading `EFI/debian/grub.cfg`) or a plain `grubx64.efi` (NVRAM to
+  `grubx64.efi`, `cryptomount` built in). The script accepts either and
+  prints which.
+- **GRUB's prompt on the serial console** in the rehearsal (OVMF's console
+  is carried on QEMU's serial; it worked for mocaccino's design, but is
+  unproven for this one).
+- **The greeter** is taken as the first `/usr/share/xgreeters/*.desktop` in
+  byte order, expected `lightdm-greeter` (Debian's alternative link).
+- **Autologin on** is `doAutologin`'s default; a person may untick it.
+- **resolv.conf and the random seeds** are stand-ins (see the differences).
+- **The `/etc/skel` copy** puts the live root's skel into the home; the live
+  skel and the target's are the same files here (one squashfs), so it should
+  change nothing but owners.
+
+## Other repo changes Sparky support needs (not made)
+
+- **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
+  change expected. Check that bs1-common's distro handling takes `ID=sparky`
+  (os-release `ID_LIKE` is expected to be `debian`).
+- **bko-holt: BLOCKER for BackShot1** (needs the user's approval, an
+  fsmeta/judge comparison and a whole-machine test on a HoltTest guest, since
+  it changes restore output): a `("sparky", "8", "SparkyLinux 8")` row in
+  `holt/src/osrel.rs` `SUPPORTED`. Without it `bko-holt dump` refuses the
+  system and no backup can start. Optionally `"sparky"` in
+  `DEBIAN_GRUB_IDS` (`holt/src/load/commands.rs`), so load runs
+  `update-grub`. Without it load falls back to `grub-mkconfig -o
+  /boot/grub/grub.cfg`, which does the same job.
+- **bko-holt, to check once it is supported**: that the restore keeps
+  `/crypto_keyfile.bin`'s key
+  slot (crypttab's key field names it, so holt's keyfile re-add should see
+  it); that the initramfs remake keeps encrypt_hook's files; and that
+  grub-install is rerun for a new LUKS UUID with `GRUB_ENABLE_CRYPTODISK=y`,
+  in both `EFI/Sparky` and `EFI/debian`.
+- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
+  under DISK_DIR.
+- **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row
+  for SparkyLinux (attended, family A) once the real run is done.
+- **Optional**: a Test2 guest (`sparky84`) if the user wants it in the farm.

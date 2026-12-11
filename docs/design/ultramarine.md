@@ -1,0 +1,294 @@
+# Ultramarine Linux 45 on the Thinkpad (BackShot1)
+
+**Status (2026-12-11): written, not rehearsed.** The QEMU rehearsal
+(`testvm/realworld/ultramarine-bootstrap-qemu.sh`) has **not been run**, and
+no VM has been booted for it. The user asked for a pause before any
+rehearsal, so the rehearsal and the real run both wait for the user's go.
+So far only the unit tests
+(`testvm/test2/tests/test_ultramarine_bootstrap.py`: 39 pass, on the Mac with
+bash 3.2 and on czerny with bash 5), `bash -n` and shellcheck 0.10 have
+passed, on both scripts.
+
+Ultramarine Linux 45 "Cyberdyne", KDE Plasma edition (FyraLabs, based on
+Fedora 45). It is installed on the Lenovo A100 from the BackOtter rescue
+system by `testvm/realworld/ultramarine-bootstrap.sh SERIAL ISO KEYS_DIR
+HOSTNAME`. The result is laid out the way the ISO's own installer leaves it
+for "Use entire disk" with "Encrypt" ticked and every other choice left at
+its default. That installer is Anaconda 45.30 with its Web UI
+(anaconda-webui 90). Secure Boot is off on the A100, as for every A100 run.
+The script prints `BKO-ULTRAMARINE-INSTALL-OK` when it finishes.
+
+- ISO: `ultramarine-45-live-anaconda-x86_64.iso`, 4,304,371,712 bytes,
+  sha256 `98963fed…ee612c8`. It is kept on czerny in
+  `/bkoscratch/rebuild-inputs/ultramarine45/`. FyraLabs publish only a
+  `.sha256sum`, not a signature, and the script checks the hash.
+- The study of the installer is on czerny, in
+  `/bkoscratch/rebuild-inputs/ultramarine45/reference/`. `NOTES.md` gives a
+  file and line for each fact, `src/` holds the installer's sources from the
+  ISO, and `xcheck/` holds the cross-check against the farm guest
+  fedora44-uefi's GPT, which Anaconda made.
+
+## How the script replays the installer
+
+The script uses the same approach as kubuntu-bootstrap.sh. The ISO's
+`LiveOS/squashfs.img` is in fact EROFS (lz4). It is mounted read-only under a
+tmpfs overlay and chrooted into, so the live system's own tools do the work:
+sfdisk, mkfs.vfat, mke2fs, cryptsetup, mkfs.btrfs, rsync, setfiles. The
+target is mounted inside the live root, at the installer's `/mnt/sysroot`.
+Its later steps run in a chroot of the new system, as Anaconda's do. The
+rescue kernel needs the `erofs` module, which the script loads (`modprobe
+erofs`); if EROFS still can't be mounted, the script stops.
+
+The steps below follow the installer's own order: the installation queue,
+then the configuration queue (`boss/installation.py`).
+
+1. **Disk (GPT).** The first usable sector is 34, as parted makes it.
+   - p1: starts at 1 MiB, 600 MiB (500 MiB growing to its 600 MiB
+     maximum), GPT name "EFI System Partition", vfat made with
+     `mkfs.vfat -I --mbr=no`.
+   - p2: 2 GiB of ext4 made with `mke2fs -t ext4`, no name, no label,
+     not encrypted.
+   - p3: the rest of the disk, ending on a MiB boundary, no name.
+
+   On the test's 16 GiB disk, p1 spans sectors 2048–1230847, p2
+   1230848–5425151 and p3 5425152–33552383, the same as fedora44-uefi.
+2. **LUKS2 on p3.** The settings are blivet's:
+   - cipher aes-xts-plain64 with a 512-bit key, and cryptsetup's argon2id;
+   - `--sector-size 512` only when the disk's logical and physical sector
+     sizes differ;
+   - blivet's pbkdf memory cap;
+   - the persistent allow-discards flag.
+
+   The mapping is named `luks-<UUID>`. Inside it is btrfs with the label
+   `ultramarine` and the subvolumes `root` (/) and `home` (/home). There is
+   no swap partition (the system uses zram).
+3. **The payload.** The live payload's three rsync passes copy the pristine
+   image (`live_image/installation.py`):
+   - `-pogAXtlHrDx` with its exclude list;
+   - `/boot/efi` with `-rx`;
+   - the KIWI fixup's `-rx` pass over boot/grub2, etc/sysconfig and
+     usr/lib/grub.
+4. **fstab and crypttab.**
+   - fstab is written the way libmount writes it: one space between fields,
+     sorted by mount point, starting with a blank line. It has four lines,
+     and the image's /var/tmp tmpfs line is gone.
+   - crypttab holds one line, `luks-<U> UUID=<U> none
+     discard,x-initrd.attach`, and is mode 600.
+5. **The boot loader.**
+   - A new machine-id, `/etc/sysconfig/kernel` (`DEFAULTKERNEL=kernel-core`),
+     `kernel-install add` (the BLS entries, dracut, and the 0-rescue entry),
+     then `grub2-mkconfig -o /etc/grub2.cfg`.
+   - Then EFIGRUB's steps:
+     - NVRAM entries labelled `Ultramarine` are removed, and one is made for
+       `\EFI\fedora\shimx64.efi`;
+     - `gen_grub_cfgstub` and `/etc/default/grub` (`GRUB_CMDLINE_LINUX=
+       "rd.luks.uuid=luks-<U> rhgb quiet"`);
+     - grub2-editenv, grub2-set-default and `menu_auto_hide=1`;
+     - grub2-mkconfig, which writes `/etc/kernel/cmdline` and every entry's
+       options line: `root=UUID=<btrfs> ro rootflags=subvol=root
+       rd.luks.uuid=luks-<U> rhgb quiet`.
+6. **The configuration queue.**
+   - Time zone: the `/etc/localtime` link, UTC in `/etc/adjtime`, hwclock,
+     chronyd.
+   - Services: graphical.target, and `/etc/sysconfig/anaconda`.
+   - Localization: `LANG="en_US.UTF-8"`, vconsole `KEYMAP="us"` and
+     `FONT="eurlatgr"`, and localed's `00-keyboard.conf` with the US layout.
+   - Firewall: `firewall-offline-cmd --enabled --service=ssh`. The Web UI
+     never sets a firewall mode, so it stays DEFAULT. NOTES.md misses this
+     step.
+   - Root: `chage -d "" root`.
+   - Initramfs: depmod, then a host-only `dracut -f`.
+   - Because / is btrfs, the boot loader steps run again
+     (FixBTRFSBootloaderTask).
+   - anaconda-ks.cfg and the logs.
+   - The final relabel over restorecon -ir's list of directories.
+7. **The first boot.** The copied `/.unconfigured` makes Taidan, the vendor's
+   setup screen, run before SDDM, and Taidan can't be driven unattended. So
+   the script does Taidan's root steps itself, with fixed answers
+   (libtaidan `helper.rs`):
+   - creates the user `tester` with `useradd -c tester -m -G wheel`, which
+     gives the shell `/usr/bin/zsh` from `/etc/default/useradd`, and adds it
+     to video;
+   - puts a random password in `/root/tester-password` (mode 600; it is
+     never printed);
+   - sets the host name, `LANG=en_US.UTF-8` (localed's form), the time zone
+     Europe/Paris, and NTP;
+   - removes both marker files and disables
+     taidan-initial-setup-reconfiguration, so the system boots to SDDM.
+
+   Root stays locked.
+8. **For BackShot1.**
+   - root logs in by key only (`sshd_config.d/10-backshot1.conf`);
+   - the fixed host key is installed;
+   - sshd and avahi-daemon are enabled (both are in the image);
+   - firewalld's mdns service is added if the zone lacks it.
+
+   No network is needed.
+
+The passphrase is read only by cryptsetup, from the key file on its stdin.
+It is never printed, logged, copied or put on a command line. At the end the
+script checks that it is in no file under /etc, /root, /boot, /var/log,
+/home, /tmp or /var/tmp, and that the initramfs carries no
+crypto_keyfile.bin.
+
+The system is left exactly as a stock installer would leave it:
+- dracut's systemd-cryptsetup asks for the passphrase at boot, through
+  Plymouth;
+- there is no key file, and the script adds no BackShot1 hook.
+
+bs1-adopt then picks **family S** (dracut with systemd). Two facts make that
+work:
+- The command line carries only `rd.luks.uuid`, which doesn't override
+  crypttab. The unit test checks this against bs1-luks's own `over` regex.
+- `lk_tab_edit` rewrites crypttab to the line below. The unit test runs
+  bs1-luks itself, and `lk_put` keeps the file's mode 600.
+
+  ```
+  luks-<U>\tUUID=<U>\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tdiscard,x-initrd.attach,keyfile-timeout=30s
+  ```
+
+### Shared files that need a change (not this session's)
+
+**bko-holt refuses Ultramarine today, so the BackShot1 cycle would stop at
+its first backup.** Ultramarine's os-release says `ID=ultramarine`,
+`VERSION_ID=45`, `ID_LIKE=fedora`. `holt/src/osrel.rs` matches only ID
+against its `SUPPORTED` table ("Derivatives don't count by their
+`ID_LIKE`"), and the table has `fedora 45` but no `ultramarine` row. So
+`check_supported` fails in `bko-holt dump` (holt/src/lib.rs, called by
+bs1-backup's `bko-holt dump --only-disk`), and `load/layout.rs` refuses it
+on restore too. The install, the first boot and bs1-adopt all work without
+it; the rehearsal stops after bs1-adopt and bs1-verify, so it would not show
+this.
+
+The fix, a source change for a High-effort subagent and the user's OK:
+- a row `("ultramarine", "45", "Ultramarine 45")` in `SUPPORTED`;
+- an osrel test or scenario like the other derivatives' (bazzite, pika,
+  anduinos, neon, elementary);
+- then the usual holt build and promotion before the A100 run.
+
+### Where the script is not the installer
+
+- **SELinux labels.** The rescue kernel has no SELinux, so files the script
+  makes get no label when they are made. The relabel works around this:
+  1. It unmounts the target's /dev, /proc, /sys and /run first.
+  2. From the live root, it runs the image's `setfiles` (restorecon's
+     engine), with `-r /mnt/sysroot`, the contexts checked against the
+     image's binary policy (`-c`), over restorecon -ir's list.
+  3. It runs setfiles again over every file still without a
+     `security.selinux` xattr.
+  4. It stops if any file is still unlabelled.
+
+  The ESP is skipped, as restorecon skips a file system that has no labels.
+- **os-prober.** grub2-mkconfig runs with `GRUB_DISABLE_OS_PROBER=true`, so
+  the rescue system and the backup drive stay out of grub.cfg. The script
+  checks that grub.cfg has no `(on /dev/…)` entries.
+- **rsync output.** The rsync passes' file lists go to a log in RAM, and only
+  the totals are printed.
+- **Stand-ins.**
+  - The time zone is Europe/Paris. The installer would geolocate it, and
+    Taidan would ask.
+  - No NetworkManager profile is written. The installer would copy the live
+    session's; NetworkManager makes one for the wired port at boot.
+  - `/root/anaconda-ks.cfg` and `/var/log/anaconda/*` are notes saying this
+    script wrote the system. The first line of anaconda-ks.cfg is still
+    `# Generated by Anaconda 45.30`.
+  - Taidan's answers are the fixed ones above. Its keyboard page is left at
+    the installer's US layout, and its optional dnf, codec and theme steps
+    are skipped.
+
+### To check on the first real install (only the rehearsal or a real run can)
+
+- That the rescue kernel mounts the image's EROFS (lz4, big pclusters).
+- That setfiles labels everything offline on the rescue kernel. The
+  rehearsal checks this by booting enforcing with no AVC denials and by
+  `restorecon -nv` finding nothing to change.
+- That NVRAM entries survive on the A100's firmware: the efibootmgr entry,
+  and the fact that `efibootmgr -B` removes only `Ultramarine` entries. The
+  A100 currently holds about 40 entries.
+- That Plymouth's prompt takes the typed passphrase, and that once adopt has
+  run, the drive's key opens the volume (UNLOCK=drive).
+- That the boot reaches SDDM with Taidan gone, and that firewalld lets in
+  ssh and mdns.
+
+### Safety checks before the erase
+
+- The target is found by serial only; it must be the one disk with that
+  serial, not USB, not mounted, and hold neither the ISO, the keys nor the
+  rescue system. The device behind each path comes from `findmnt -v`, so a
+  btrfs subvolume or bind mount's `[/fsroot]` suffix can't hide it.
+- `mkdir` of the work dir is the lock: a second run stops before it sets its
+  EXIT trap, so it can't tear down the first run's mounts.
+- What sits on the disk's partitions (an old LUKS volume, an LV or md array
+  the rescue activated) is taken down children first; any that also sits on
+  another disk stops the run instead.
+
+## Rehearsal (QEMU, on a KVM host) — not yet run
+
+```
+ultramarine-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+```
+
+Pick the host with `testvm/pick-host`; the ISO is already on czerny. The
+rehearsal uses:
+- TEST_IMG, a rescue image from `make-img.sh --test`;
+- a 40 GiB NVMe disk with serial `BKOUMTEST`, and the host name `umtest`;
+- a fake mybig512: a USB disk with GPT and one 12 GiB XFS partition, staged
+  over SSH like the real drive;
+- OVMF's Secure Boot build with an empty key store (so Secure Boot is off)
+  and 8 GiB of RAM;
+- port 2997 by default;
+- `DISK_DIR=` to put the NVMe disk image on a cooler disk.
+
+It boots four times:
+
+1. **rescue** runs the bootstrap. It then checks the teardown: no mounts, no
+   LUKS mapping and no loop devices left behind, and the NVRAM entry is
+   there.
+2. **ultramarine**: the passphrase is typed blind (Plymouth). Checks:
+   - no failed units; SELinux enforcing with no AVC denials;
+   - the firmware booted `\EFI\fedora\shimx64.efi`;
+   - the GPT layout and sizes; the btrfs subvolumes and their compression;
+     LUKS2 with allow-discards and argon2id; only zram for swap;
+   - fstab and crypttab exactly as the installer writes them;
+     `/etc/default/grub`, `/etc/kernel/cmdline` and the BLS entries; the
+     ESP's files; the dracut modules in the initramfs;
+   - graphical.target and SDDM, with Taidan gone; tester in wheel with zsh;
+     root locked;
+   - sshd, avahi and firewalld running, with ssh and mdns allowed;
+   - labels as restorecon expects them, and the passphrase in no file.
+
+   Then bs1-adopt runs twice. The second run must change nothing. The
+   record must read `family=S generator=dracut volumes=luks-U:U:S
+   label=mybig512 path=/backshot1/keys/disk-passphrase fstype=xfs`, crypttab
+   must match `want_crypttab` and still be mode 600, and the installer's
+   crypttab must be kept for `--luks-off`.
+3. **ultramarine-drive**: nothing typed; it must reach SSH and report
+   UNLOCK=drive.
+4. **ultramarine-nodrive**: the passphrase is typed after the 30 s
+   keyfile-timeout. Expect UNLOCK=attended and no passphrase leak.
+
+## Real run (the A100) — waits for the rehearsal, bko-holt's ultramarine row and the user
+
+First put the files on mybig512:
+- `ultramarine-bootstrap.sh` and the ISO in `backshot1/ultramarine/`;
+- `keys/disk-passphrase` beside the other keys.
+
+Boot the A100 from the rescue stick, with no second BackOtter disk plugged
+in, and run as root:
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+bash /mnt/bs1-backup/backshot1/ultramarine/ultramarine-bootstrap.sh S7XMNF0Y787118 \
+    /mnt/bs1-backup/backshot1/ultramarine/ultramarine-45-live-anaconda-x86_64.iso \
+    /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+It ends with `BKO-ULTRAMARINE-INSTALL-OK`. The first boot asks for the
+passphrase on screen. After that:
+1. Run `backshot1 stage`, then the adopt step (family S).
+2. Reboot once with the drive plugged in and nothing typed.
+3. Run the cycle, as for the other Fedora-family runs
+   (`testvm/realworld/backshot1/README.md`).
+
+The rehearsal's ultramarine, ultramarine-drive and ultramarine-nodrive
+boots cover these steps.

@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# Rehearse centos-bootstrap.sh end to end in QEMU.  NOT RUN YET (written
+# 2026-12-11; the user's go comes first).  The rescue system, booted from a
+# fake mybig512 (the rescue image's partitions 1-3 and an XFS partition 4
+# labelled mybig512 at 16 GiB, as the Thinkpad's drive is since 2026-12-06,
+# so its disk reads as ISO 9660 as a whole), kexecs CentOS Stream 10's
+# Anaconda with the kickstart, which installs onto a blank NVMe disk from the
+# DVD ISO on that drive, "Standard Partition" with "Encrypt my data": three
+# LUKS2 volumes (/ and /home xfs, swap) with one passphrase; the disk then
+# boots from NVRAM, its passphrase typed; then BackShot1's bs1-adopt (family
+# S: crypttab's key field the drive's key, for all three volumes), a boot
+# with nothing typed, and one without the drive.  On a KVM host, as an
+# ordinary user, under testvm's cmp-run.sh --reserve (CLAUDE.md's farm
+# rules; no network needed past QEMU's user network: the DVD has it all):
+#
+#   centos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+#
+# TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
+# written); ISO CentOS-Stream-10-20261207.0-x86_64-dvd1.iso (its size and
+# sha256 are checked by centos-bootstrap.sh).  WORK_DIR gets the keys (a
+# fresh disk-passphrase: 24 lower-case letters and digits, which QEMU's
+# sendkey names as themselves, no final newline), OVMF's variables, console
+# and installer logs, screendumps.  DISK_DIR=DIR (default WORK_DIR) gets the
+# big files: the NVMe disk (80 GiB sparse, serial BKOCENTEST: past the 50
+# GiB Anaconda's automatic partitioning wants before it makes /home) and the
+# fake mybig512 (32 GiB sparse, serial BKOMYBIG512; ~11 GiB written: the
+# ISO).  The firmware is OVMF's Secure Boot build with an empty store, so
+# Secure Boot is off but supported, as on the Thinkpad.  8 GiB of RAM, as
+# the Thinkpad has; -cpu host (CentOS Stream 10 needs x86-64-v3).  Four
+# boots:
+#
+#   rescue  the fake mybig512 (booted) and the blank disk: the drive mounted
+#           and staged over SSH as mybig512 is (the script and the ISO in
+#           backshot1/centos/, the keys in backshot1/keys/); a wrong serial
+#           and the drive's own serial refused; --dry-run (loads the
+#           installer's kernel and unloads it: BKO-CENTOS-KEXEC-DRY, the
+#           disk still blank); then the real run (BKO-CENTOS-KEXEC), and the
+#           installer, watched through Anaconda's virtio log port
+#           (anaconda-rescue.log), until it reboots (QEMU -no-reboot: QEMU
+#           exits).  On a timeout, the installer's /tmp logs over its sshd
+#           (root, the client key) into installer-*.txt: every run here
+#           passes --installer-sshd, which the Thinkpad's run never does
+#           (the installer's root has an empty password; QEMU forwards the
+#           port on the host's loopback only).  Lines of the installer's log
+#           that name the drive's disk with an error go to
+#           installer-drive-errors.txt (the stage2 blivet risk of a hybrid-ISO
+#           drive, docs/design/centos.md).
+#   centos  the disk and the drive, from NVRAM, the passphrase typed on the
+#           keyboard (Plymouth) until root's SSH answers with the fixed host
+#           key; then: the boot finished with no failed unit; CentOS Stream
+#           10; the host name; getenforce Enforcing and no AVC, USER_AVC or
+#           SELINUX_ERR this boot; Anaconda's layout (GPT; a vfat ESP of 500
+#           to 600 MiB at /boot/efi and an xfs /boot of 2 GiB, neither
+#           encrypted; /, /home and the swap each on its own LUKS2 partition
+#           of the disk, opened as luks-<its UUID>, / and /home xfs, the
+#           swap in use; five partitions, no LVM); crypttab's three lines
+#           luks-<UUID> UUID=<UUID> none ...; BLS entries and
+#           rd.luks.uuid=luks-<the root's UUID> on the command line;
+#           dracut's systemd and crypt modules in the running initramfs; the
+#           ESP's EFI/centos shim, GRUB and grub.cfg and EFI/BOOT/BOOTX64.EFI;
+#           the firmware booted \EFI\centos\shimx64.efi; graphical.target and
+#           gdm; sshd, avahi-daemon and firewalld (ssh and mdns) running;
+#           root's password locked; tester in wheel, /root/tester-password
+#           600; /root/anaconda-ks.cfg with autopart --type=plain
+#           --encrypted and no passphrase; no /root/original-ks.cfg; the
+#           SELinux labels of BackShot1's files as the policy has them; the
+#           passphrase in no file of /etc, /root, /boot or /var/log; the
+#           drive's install-*/RESULT BKO-CENTOS-INSTALL-OK, the %post's
+#           BKO-CENTOS-POST-OK in its logs, the passphrase not in them;
+#           every RPM on the ISO signed by the CentOS Official key
+#           (fingerprint pinned below: CentOS publishes no signature for the
+#           ISO itself).  Then BackShot1's scripts staged on the drive as
+#           `backshot1 stage` does (bs1.conf: centest, BKOCENTEST, mybig512);
+#           bs1-adopt (sshd -T lets root in by key; the record family S,
+#           dracut, the three volumes luks-<UUID>:<UUID>:S, the key on
+#           mybig512's XFS; each crypttab line the drive's key and
+#           keyfile-timeout=30s; the remade initramfs's crypttab gives the
+#           root's and the swap's volumes the drive's key); bs1-adopt again
+#           (nothing changed or remade); the passphrase in neither log
+#   centos-drive    the disk and the drive, nothing typed: it answers, and
+#                   bs1-verify --unlock says UNLOCK=drive, each volume drive
+#   centos-nodrive  the disk alone: the passphrase typed after the 30 s
+#                   keyfile-timeout, bs1-verify --unlock (from a copy in
+#                   /run) says it was typed; the passphrase in no file of
+#                   /etc, /root, /var/log or /boot
+#
+# The drive and nodrive boots check again that the boot finished with no
+# failed unit, / on /dev/mapper/luks-<UUID>, and the firmware booted
+# \EFI\centos\shimx64.efi.  Keys typed after the volumes opened land in
+# GDM (a failed login, logged without the text).
+#
+# Prints PASS and exits 0 if all of that held.
+
+# shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
+set -euo pipefail
+IMG=${1:?usage: centos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]}
+ISO=${2:?}
+W=${3:?}
+PORT=${4:-2994}
+HERE=$(cd "$(dirname "$0")" && pwd)
+OVMF=/usr/share/OVMF
+SERIAL=BKOCENTEST HOST=centest
+SIZE=80G                        # the target disk
+BIG=mybig512 BIG_SERIAL=BKOMYBIG512 BIG_GIB=16
+INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-5400}
+# The CentOS Official key (centos.org/keys), which signs CentOS Stream 10's
+# packages.
+CENTOS_KEY_FPR=99DB70FAE1D7CE227FB6488205B555B38483C65D
+B=/mnt/bs1-backup               # where the rescue has the drive, as backshot1's $DRIVE
+P=$B/backshot1/centos
+KD=$B/backshot1/keys
+export PATH=$PATH:/usr/sbin:/sbin
+fails=()
+die() { echo "centos-bootstrap-qemu: $*" >&2; exit 1; }
+check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
+# but the binaries: bs1-adopt and bs1-verify --unlock need none).
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=$BIG
+# The record's fields as the rehearsal prints them (run on the guest after
+# sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must have written
+# (want_record ROOT HOME SWAP, the three volumes' UUIDs): family S, dracut,
+# the key on the drive's XFS; the volumes in the record's (disk) order, so
+# compared as a set (rec_volumes).
+REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
+want_record() {
+    local v
+    v=$(for u in "$@"; do echo "luks-$u:$u:S"; done | LC_ALL=C sort | paste -sd ' ' -)
+    echo "family=S generator=dracut volumes=$v label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"
+}
+# rec_sorted LINE: the record line with its volumes sorted.
+rec_sorted() {
+    local line=$1 v
+    v=${line#*volumes=}; v=${v%% label=*}
+    printf '%s\n' "${line%%volumes=*}volumes=$(tr ' ' '\n' <<<"$v" | LC_ALL=C sort | paste -sd ' ' -) label=${line#* label=}"
+}
+# want_crypttab_re UUID: crypttab's line for luks-UUID after bs1-adopt: the
+# drive's key, Anaconda's options (discard) kept, keyfile-timeout=30s last;
+# tab-separated as bs1-luks's lk_tab_edit writes it.
+want_crypttab_re() { printf '^luks-%s\tUUID=%s\t%s\t([^\t]*,)?keyfile-timeout=30s$' "$1" "$1" "$KEYSPEC"; }
+# VOLS_SH: on the installed system, one line per volume (/, /home, swap):
+# MOUNT MAPPING LUKS_UUID PARTITION FSTYPE LUKS_VERSION.
+# vols_plain FILE: VOLS_SH's output is Anaconda's plain layout: three lines,
+# /, /home and swap, each on its own partition of the NVMe disk, LUKS2,
+# opened as luks-<its UUID>; / and /home xfs, the swap swap.
+vols_plain() {
+    [[ $(wc -l <"$1" | tr -d ' ') == 3 ]] || return 1
+    [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c '^/dev/nvme0n1p[0-9]*$') == 3 ]] || return 1
+    awk 'BEGIN { want["/"] = "xfs"; want["/home"] = "xfs"; want["swap"] = "swap" }
+         !($1 in want) || $3 !~ /^[0-9a-f-]+$/ || $2 != "luks-" $3 || $5 != want[$1] || $6 != 2 { bad = 1 }
+         { seen[$1] = 1 }
+         END { exit bad || !(("/" in seen) && ("/home" in seen) && ("swap" in seen)) }' "$1"
+}
+VOLS_SH='for m in / /home swap; do
+    if [ $m = swap ]; then s=$(swapon --show=NAME --noheadings --raw | head -n 1); else s=$(findmnt -nro SOURCE $m); fi
+    s=$(readlink -f "$s"); p=$(lsblk -nrpso NAME,TYPE "$s" | awk "\$2 == \"part\" { print \$1; exit }")
+    echo "$m $(lsblk -dnro NAME "$s") $(cryptsetup luksUUID "$p" 2>/dev/null) $p $(lsblk -dnro FSTYPE "$s") $(cryptsetup luksDump "$p" 2>/dev/null | sed -n "s/^Version:\s*//p")"
+done'
+
+mkdir -p "$W"
+W=$(cd "$W" && pwd)
+D=${DISK_DIR:-$W}
+mkdir -p "$D"
+D=$(cd "$D" && pwd)
+[[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
+for t in qemu-system-x86_64 qemu-img sgdisk mkfs.xfs ssh-keygen openssl python3; do command -v $t >/dev/null || die "no $t"; done
+K=$W/keys
+rm -rf "$K"; mkdir -m 700 "$K"
+ssh-keygen -q -t ed25519 -N '' -C centos-bootstrap-qemu -f "$K/id_ed25519"
+ssh-keygen -q -t ed25519 -N '' -C root@centos-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
+cp "$K/id_ed25519.pub" "$K/authorized_keys"
+printf 'centos-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
+PASS=$K/disk-passphrase
+(umask 077; openssl rand -base64 64 | tr -dc 'a-z0-9' | head -c 24 >"$PASS")
+[[ $(wc -c <"$PASS") -eq 24 ]] || die "a short passphrase came out of openssl; run again"
+
+# The fake mybig512: the rescue image (its key added) at the start, then, as
+# docs/design/rescue-disk.md R4 made the real one, GPT's backup header moved
+# to the end, partition 4 from 16 GiB (bko-backups) and new GUIDs in one
+# sgdisk call, the image's hybrid MBR put back, and an XFS labelled mybig512
+# in partition 4 (made apart and copied in: mkfs.xfs has no offset).
+BIGRAW=$D/$BIG.raw
+rm -f "$BIGRAW" "$D/$BIG.part" "$W/sector0"
+cp --sparse=always "$IMG" "$BIGRAW"
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$BIGRAW" "$K/id_ed25519.pub" >/dev/null
+(( $(stat -c %s "$BIGRAW") < BIG_GIB * 1073741824 )) || die "$IMG is bigger than $BIG_GIB GiB"
+truncate -s $((BIG_GIB * 2))G "$BIGRAW"
+dd if="$BIGRAW" of="$W/sector0" bs=512 count=1 status=none
+sgdisk -e -a 2048 -n 4:$((BIG_GIB * 2097152)):0 -t 4:8300 -c 4:bko-backups -G "$BIGRAW" >/dev/null
+dd if="$W/sector0" of="$BIGRAW" bs=512 count=1 conv=notrunc status=none
+truncate -s $((BIG_GIB * 1024 - 1))M "$D/$BIG.part"
+mkfs.xfs -q -L "$BIG" "$D/$BIG.part"
+dd if="$D/$BIG.part" of="$BIGRAW" bs=1M seek=$((BIG_GIB * 1024)) conv=notrunc,sparse status=none
+rm -f "$D/$BIG.part"
+INTERNAL=$D/internal.qcow2
+rm -f "$INTERNAL"
+qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
+cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
+
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
+      -o HostKeyAlias=centos-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
+SCP_OPTS=(-q -o BatchMode=yes -i "$K/id_ed25519" -o IdentitiesOnly=yes
+          -o HostKeyAlias=centos-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -P "$PORT")
+# The installer's sshd has a host key of its own, made at its boot.
+IOPTS=(-o BatchMode=yes -o ConnectTimeout=10 -i "$K/id_ed25519" -o IdentitiesOnly=yes
+       -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=ERROR -p "$PORT")
+# on USER CMD...: CMD over ssh, cut off after ON_TIMEOUT s (default 900;
+# ssh to a slirp guest always goes under timeout).
+on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPTS[@]}" "$who@127.0.0.1" "$@"; }
+# put FILE PATH MODE: FILE onto the rescue at PATH (root's), through ssh's stdin.
+put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
+
+qemu_pid=
+vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local big=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL")
+    local more=()
+    case ${2:-} in
+    # The rescue boots from the drive; the installer's log port; its reboot
+    # at the end ends QEMU.
+    rescue) d+=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL,bootindex=1")
+            more=(-no-reboot -device virtio-serial-pci -chardev "file,id=alog,path=$W/anaconda-$1.log"
+                  -device "virtserialport,chardev=alog,name=org.fedoraproject.anaconda.log.0") ;;
+    drive) d+=("${big[@]}") ;;
+    esac
+    rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
+    # shellcheck disable=SC2054  # QEMU's own commas
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
+        -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
+        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
+        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
+        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" \
+        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
+    qemu_pid=$!
+}
+wait_ssh() {     # wait_ssh USER SECONDS
+    local end=$((SECONDS + $2))
+    while ((SECONDS < end)); do
+        kill -0 "$qemu_pid" 2>/dev/null || return 1
+        ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
+        sleep 5
+    done
+    return 1
+}
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+    ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    vm_kill
+}
+# vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
+# screendumps stopped; only then is qemu_pid cleared.
+vm_kill() {
+    shots_stop
+    [[ -n $qemu_pid ]] || return 0
+    if kill -0 "$qemu_pid" 2>/dev/null; then
+        kill "$qemu_pid" 2>/dev/null || true
+        for _ in $(seq 10); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+        kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
+    wait "$qemu_pid" 2>/dev/null || true
+    qemu_pid=
+}
+# typer NAME DELAY...: the passphrase and Enter typed after each DELAY s
+# (Plymouth asks on the screen); typer_stop ends it.
+typer_pid=
+typer() {
+    python3 "$HERE/../omarchy/type-luks-passphrase.py" "$W/monitor-$1.sock" "$PASS" "${@:2}" >"$W/typer-$1.log" 2>&1 &
+    typer_pid=$!
+}
+typer_stop() { [[ -z $typer_pid ]] || kill "$typer_pid" 2>/dev/null || true; typer_pid=; }
+# shot NAME TAG: the screen as WORK_DIR/screen-NAME-TAG.png, through QMP.
+shot() {
+    python3 - "$W/qmp-$1.sock" "$W/screen-$1-$2.png" <<'PY' >/dev/null 2>&1 || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(20)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+def cmd(c, **a):
+    f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+f.readline()
+cmd("qmp_capabilities")
+r = cmd("screendump", filename=sys.argv[2], format="png")
+sys.exit("error" in r)
+PY
+}
+shots_pid=
+shots() {       # shots NAME SECONDS...: one screendump after each, in the background
+    local n=$1 t0=$SECONDS t s; shift
+    shots_stop
+    ( trap '[[ -z ${s:-} ]] || kill "$s" 2>/dev/null; exit 0' TERM
+      for t in "$@"; do
+          sleep $((t0 + t - SECONDS > 0 ? t0 + t - SECONDS : 0)) & s=$!; wait "$s" || true; s=
+          shot "$n" "${t}s"
+      done ) </dev/null >/dev/null 2>&1 &
+    shots_pid=$!
+}
+shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# no_leak DIR...: the passphrase (on ssh's stdin, never a command line) in
+# no file under the installed system's DIRs.
+no_leak() {
+    local out
+    out=$(on root "grep -rlaF -f /dev/stdin $* 2>/dev/null" <"$PASS" || true)
+    [[ -z $out ]] || echo "        in: $out"
+    [[ -z $out ]]
+}
+trap 'typer_stop; vm_kill' EXIT
+
+echo "== rescue: the fake $BIG (booted) and a blank $SERIAL"
+vm rescue rescue
+wait_ssh backotter 400 || die "the rescue never answered on SSH (console-rescue.log)"
+on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue system"
+check "the drive's disk reads as ISO 9660 as a whole (as mybig512 does)" \
+    on backotter "test \"\$(sudo -n blkid -p -s TYPE -o value \$(lsblk -dnrpo NAME,SERIAL | awk '\$2 == \"$BIG_SERIAL\" { print \$1 }'))\" = iso9660"
+on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
+    die "couldn't mount the fake $BIG's partition 4 on the rescue"
+t0=$SECONDS
+put "$HERE/centos-bootstrap.sh" "$P/centos-bootstrap.sh" 755
+put "$ISO" "$P/$(basename "$ISO")" 644
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
+on backotter 'sudo -n sync'
+echo "  staged in $((SECONDS - t0)) s"
+RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd"
+ARGS="$P/$(basename "$ISO") $KD $HOST"
+set +e
+out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
+check "a serial no disk has is refused: $(tail -n 1 <<<"$out")" grep -q 'not exactly one disk has serial NOSUCHSERIAL' <<<"$out"
+out=$(on backotter "sudo -n bash -c '$RUN $BIG_SERIAL $ARGS'" 2>&1)
+check "the drive's own serial is refused: $(tail -n 1 <<<"$out")" grep -q 'is a USB disk' <<<"$out"
+ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$RUN --dry-run $SERIAL $ARGS'" >"$W/bootstrap-dry.log" 2>&1
+rc=$?
+set -e
+echo "  --dry-run: exit $rc (bootstrap-dry.log)"
+check "--dry-run loads the installer and unloads it" grep -qx BKO-CENTOS-KEXEC-DRY "$W/bootstrap-dry.log"
+check "the disk is still blank after it, nothing loaded, /run/bko-centos gone" \
+    on backotter "d=\$(lsblk -dnrpo NAME,SERIAL | awk '\$2 == \"$SERIAL\" { print \$1 }'); test -n \"\$d\" &&
+                  test \"\$(lsblk -nro TYPE \$d | grep -c part)\" = 0 && ! test -e /run/bko-centos && test \"\$(cat /sys/kernel/kexec_loaded)\" = 0"
+((${#fails[@]} == 0)) || { echo "FAILED: ${fails[*]}"; exit 1; }
+
+t0=$SECONDS
+set +e
+ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$RUN $SERIAL $ARGS'" >"$W/bootstrap.log" 2>&1
+rc=$?
+set -e
+echo "  centos-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
+tail -n 4 "$W/bootstrap.log"
+check "centos-bootstrap.sh hands over to the installer" grep -qx BKO-CENTOS-KEXEC "$W/bootstrap.log"
+echo "  the installer: waiting up to $INSTALL_TIMEOUT s for it to finish and reboot (anaconda-rescue.log)"
+shots rescue 120 600 1200 2400
+t0=$SECONDS next=$((SECONDS + 300)) done=no
+while ((SECONDS - t0 < INSTALL_TIMEOUT)); do
+    if ! kill -0 "$qemu_pid" 2>/dev/null; then done=yes; break; fi
+    if ((SECONDS >= next)); then
+        echo "    $((SECONDS - t0)) s: $(grep -aE 'INFO (anaconda|program)' "$W/anaconda-rescue.log" 2>/dev/null | tail -n 1 | cut -c 1-150)"
+        next=$((SECONDS + 300))
+    fi
+    sleep 10
+done
+if [[ $done == no ]]; then
+    echo "  the installer hasn't finished: its logs over its sshd (installer-*.txt)"
+    for f in anaconda program storage packaging; do
+        timeout 60 ssh "${IOPTS[@]}" root@127.0.0.1 "tail -n 200 /tmp/$f.log" >"$W/installer-$f.txt" 2>&1 || true
+    done
+    shot rescue timeout
+    vm_kill
+fi
+qemu_pid=
+check "the installer finished and rebooted within $INSTALL_TIMEOUT s (took $((SECONDS - t0)) s)" test "$done" = yes
+check "the passphrase is in none of the rescue's and the installer's logs" \
+    sh -c "! grep -qaF -f '$PASS' '$W/bootstrap-dry.log' '$W/bootstrap.log' '$W/console-rescue.log' '$W/anaconda-rescue.log'"
+check "no traceback in the installer's log" sh -c "! grep -qa 'Traceback' '$W/anaconda-rescue.log'"
+# The stage2 blivet risk (anaconda-diskroot's bug 1878784 comment): errors
+# naming the drive's disk, its ISO or its mount, set apart for a failure's
+# cause (a diagnostic, not a check: the checks above already fail it).
+grep -aE 'ERR|ERROR|Traceback|[Ee]xception|failed' "$W/anaconda-rescue.log" 2>/dev/null |
+    grep -aE 'iso9660|isodir|/run/install/repo|sd[a-z]|BKOMYBIG512|mybig512|mounted' >"$W/installer-drive-errors.txt" || true
+[[ ! -s $W/installer-drive-errors.txt ]] ||
+    echo "  NOTE  the installer's log has errors about the drive's disk: installer-drive-errors.txt ($(wc -l <"$W/installer-drive-errors.txt") lines)"
+
+BS1=$B/backshot1
+MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
+ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys 2>&1'
+LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* 2>&1'
+ru= hu= su=             # the root's, /home's and the swap's LUKS UUIDs
+# adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
+# mybig512 (the keys are there already, from the rescue boot), then
+# bs1-adopt twice.
+adopt() {
+    local n=$1 names=() rc x u f0=${#fails[@]}
+    check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
+    printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
+    for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
+    check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
+    ((${#fails[@]} == f0)) || return 0
+    on root "chmod 755 $BS1/bs1-*; chmod 700 $BS1/keys; chmod 600 $BS1/keys/*"
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files-0.txt" || true
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt.log" 2>&1
+    rc=$?
+    set -e
+    echo "  bs1-adopt: exit $rc (adopt.log)"
+    grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
+    check "bs1-adopt passes" test "$rc" = 0
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
+    cat "$W/luks-record.txt"
+    check "the record: $(want_record "$ru" "$hu" "$su")" test "$(rec_sorted "$(head -n 1 "$W/luks-record.txt")")" = "$(want_record "$ru" "$hu" "$su")"
+    on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
+    for u in "$ru" "$hu" "$su"; do
+        check "crypttab: luks-$u's key the drive's, Anaconda's options kept, keyfile-timeout=30s" \
+            grep -qE "$(want_crypttab_re "$u")" "$W/crypttab.adopted"
+    done
+    check "crypttab has three lines, as Anaconda's had" test "$(grep -cv '^#' "$W/crypttab.adopted")" = 3
+    on root 'lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img' >"$W/initramfs-crypttab.txt" 2>&1 || true
+    for u in "$ru" "$su"; do
+        check "the remade initramfs's crypttab gives luks-$u (opened there) the drive's key" \
+            grep -qE "^luks-$u[[:space:]]+(UUID=|/dev/disk/by-uuid/)$u[[:space:]]+$KEYSPEC[[:space:]]" "$W/initramfs-crypttab.txt"
+    done
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
+    set +e
+    on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
+    rc=$?
+    set -e
+    on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files-2.txt" || true
+    check "a second bs1-adopt changes nothing and remakes nothing" \
+        sh -c "test $rc = 0 && grep -q \"unchanged; the initramfs isn't remade\" '$W/adopt-2.log' && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+    check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
+}
+
+# booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
+booted() {
+    local n=$1 cur
+    ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
+    on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
+    on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
+    check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
+    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    check "SELinux is enforcing" test "$(on root getenforce)" = Enforcing
+    check "/ is on /dev/mapper/luks-$ru" on root "test \"\$(findmnt -nro SOURCE /)\" = /dev/mapper/luks-$ru"
+    cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
+    check "the firmware booted Boot$cur, \\EFI\\centos\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'EFI.centos.shimx64.efi'"
+}
+
+if ((${#fails[@]} == 0)); then
+    echo "== centos: the disk and $BIG, from NVRAM, the passphrase typed"
+    t0=$SECONDS
+    vm centos drive
+    typer centos 30 45 60 80 100 130 160 200 240
+    shots centos 20 40 70
+    if wait_ssh root 600; then
+        typer_stop
+        echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+        ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
+        on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
+        on root 'cat /etc/os-release; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):"; getenforce; findmnt -R /;
+                 lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,MOUNTPOINTS; swapon --show; cat /etc/fstab /etc/crypttab;
+                 ls -la /boot /boot/loader/entries; cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline;
+                 systemctl get-default; firewall-cmd --list-all; id tester; ls -la /root' >"$W/centos-facts.txt" 2>&1 || true
+        on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/centos-avc.txt" || true
+        on root "$VOLS_SH" >"$W/vols.txt" 2>&1 || true
+        cat "$W/vols.txt"
+        ru=$(awk '$1 == "/" { print $3 }' "$W/vols.txt") hu=$(awk '$1 == "/home" { print $3 }' "$W/vols.txt")
+        su=$(awk '$1 == "swap" { print $3 }' "$W/vols.txt")
+        check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
+        check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
+        check "os-release says CentOS Stream 10" sh -c "grep -qxE 'ID=\"?centos\"?' '$W/centos-facts.txt' && grep -qxE 'VERSION_ID=\"?10\"?' '$W/centos-facts.txt'"
+        check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
+        check "getenforce: Enforcing" test "$(on root getenforce)" = Enforcing
+        check "no AVC, USER_AVC or SELINUX_ERR this boot ($(head -c 200 "$W/centos-avc.txt" | tr '\n' ' '))" grep -q '<no matches>' "$W/centos-avc.txt"
+        check "Anaconda's plain layout: /, /home and the swap each on its own LUKS2 partition of the disk, opened as luks-<its UUID>; / and /home xfs" \
+            vols_plain "$W/vols.txt"
+        check "the ESP vfat (500-600 MiB) at /boot/efi and /boot xfs (2 GiB) on plain partitions of the disk; five partitions, GPT, no LVM" \
+            on root 'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
+                     test "$(lsblk -dno FSTYPE $e)" = vfat && s=$(lsblk -bdno SIZE $e) && test $s -ge 524288000 && test $s -le 629145600 &&
+                     test "$(lsblk -dno FSTYPE $b)" = xfs && s=$(lsblk -bdno SIZE $b) && test $s -ge 2146435072 && test $s -le 2148532224 &&
+                     case $e$b in /dev/nvme0n1p*/dev/nvme0n1p*) ;; *) exit 1 ;; esac &&
+                     test "$(lsblk -dno PTTYPE /dev/nvme0n1)" = gpt && test "$(lsblk -nro TYPE /dev/nvme0n1 | grep -c part)" = 5 &&
+                     ! lsblk -nro TYPE | grep -qx lvm'
+        check "the swap is in use" on root 'test -n "$(swapon --show=NAME --noheadings)"'
+        check "crypttab: three lines, luks-<UUID> UUID=<UUID> none ..., one for each volume ($(on root 'grep -v "^#" /etc/crypttab' | tr -s ' ' | tr '\n' ';'))" \
+            on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 3 && for u in $ru $hu $su; do grep -qE \"^luks-\$u UUID=\$u none( |\\\$)\" /etc/crypttab || exit 1; done"
+        check "BLS entries; rd.luks.uuid=luks-<the root's UUID> on the command line" \
+            on root "ls /boot/loader/entries/*.conf >/dev/null && grep -qw 'rd.luks.uuid=luks-$ru' /proc/cmdline"
+        check "the running initramfs has dracut's systemd and crypt modules, and crypttab" \
+            on root 'i=/boot/initramfs-$(uname -r).img; m=$(lsinitrd -m $i); for x in systemd crypt; do grep -qx $x <<<"$m" || exit 1; done;
+                     lsinitrd -f etc/crypttab $i | grep -q "^luks-"'
+        check "the ESP: EFI/centos's shim, GRUB and grub.cfg, EFI/BOOT/BOOTX64.EFI" \
+            on root 'for f in centos/shimx64.efi centos/grubx64.efi centos/grub.cfg BOOT/BOOTX64.EFI; do test -s /boot/efi/EFI/$f || exit 1; done'
+        cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
+        check "the firmware booted Boot$cur, \\EFI\\centos\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/centos-facts.txt' | grep -qi 'EFI.centos.shimx64.efi'"
+        check "graphical.target, gdm enabled" on root 'test "$(systemctl get-default)" = graphical.target && systemctl is-enabled -q gdm.service'
+        check "sshd, avahi-daemon and firewalld running; firewalld lets ssh and mdns in" \
+            on root 'systemctl is-active -q sshd.service avahi-daemon.service firewalld.service &&
+                     s=" $(firewall-cmd --list-services) "; [[ $s == *" ssh "* && $s == *" mdns "* ]]'
+        check "sshd -T: permitrootlogin prohibit-password (root by key only); root's password locked" \
+            on root 'sshd -T | grep -qixE "permitrootlogin (prohibit-password|without-password)" && getent shadow root | cut -d: -f2 | grep -q "^!"'
+        check "tester in wheel, /root/tester-password 600; no /root/original-ks.cfg" \
+            on root 'id -nG tester | tr " " "\n" | grep -qx wheel && test "$(stat -c %a /root/tester-password)" = 600 && test ! -e /root/original-ks.cfg'
+        # Only the autopart line: anaconda-ks.cfg carries the input's %pre
+        # and %post bodies too, which name the passphrase's file (no_leak
+        # below looks for the passphrase itself in /root).
+        check "/root/anaconda-ks.cfg: autopart --type=plain --encrypted --luks-version=luks2, no --passphrase" \
+            on root 'a=$(grep "^autopart" /root/anaconda-ks.cfg) && [[ " $a " == *" --type=plain "* && " $a " == *" --encrypted "* && " $a " == *" --luks-version=luks2 "* ]] &&
+                     ! grep -qE "^autopart .*--passphrase" /root/anaconda-ks.cfg'
+        check "the SELinux labels of root's keys, the host key and the sshd drop-in are the policy's" \
+            on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh 2>&1)"'
+        check "the passphrase is in no file of /etc, /root, /boot or /var/log" no_leak /etc /root /boot /var/log
+        on root "$MOUNT_BIG && ls -d $P/install-*" >"$W/drive-install.txt" 2>&1 || true
+        idir=$(tail -n 1 "$W/drive-install.txt")
+        check "the drive's ${idir#"$B"/}/RESULT: BKO-CENTOS-INSTALL-OK; the %post's BKO-CENTOS-POST-OK in its logs" \
+            on root "test \"\$(cat $idir/RESULT)\" = BKO-CENTOS-INSTALL-OK && grep -q BKO-CENTOS-POST-OK $idir/ks-script-*.log && test ! -e $idir/SKIPPED"
+        check "the passphrase isn't in the drive's install logs" no_leak "$idir"
+        echo "== centos: the ISO's RPMs against the CentOS Official key (rpm-signatures.txt)"
+        ON_TIMEOUT=3600 on root "bash -s -- $P/$(basename "$ISO") $CENTOS_KEY_FPR" >"$W/rpm-signatures.txt" 2>&1 <<'SH' || true
+set -euo pipefail
+iso=$1 fpr=$2
+m=$(mktemp -d) r=$(mktemp -d) g=$(mktemp -d)
+trap 'umount "$m" 2>/dev/null; rm -rf "$m" "$r" "$g"' EXIT
+k=
+for f in /etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial*; do
+    if [[ $(gpg --homedir "$g" --show-keys --with-colons "$f" 2>/dev/null | awk -F: '/^fpr/ { print $10; exit }') == "$fpr" ]]; then k=$f; fi
+done
+[[ -n $k ]] || { echo "no key file with fingerprint $fpr"; exit 1; }
+echo "key: $k"
+mount -o loop,ro "$iso" "$m"
+rpmdb --root "$r" --initdb
+rpmkeys --root "$r" --import "$k"
+find "$m/BaseOS/Packages" "$m/AppStream/Packages" -name '*.rpm' -print0 | xargs -0 -n 256 rpmkeys --root "$r" --checksig >"$r/out" 2>&1 || true
+echo "rpms=$(find "$m/BaseOS/Packages" "$m/AppStream/Packages" -name '*.rpm' | wc -l) ok=$(grep -c ': digests signatures OK$' "$r/out")"
+grep -v ': digests signatures OK$' "$r/out" | head -n 20 || true
+SH
+        tail -n 3 "$W/rpm-signatures.txt"
+        rpms=$(sed -n 's/^rpms=\([0-9]*\) ok=.*/\1/p' "$W/rpm-signatures.txt") rpmok=$(sed -n 's/^rpms=[0-9]* ok=\([0-9]*\)$/\1/p' "$W/rpm-signatures.txt")
+        check "every RPM on the ISO is signed by the CentOS Official key ($rpmok of $rpms)" \
+            sh -c "test -n '$rpms' && test '$rpms' -gt 1000 && test '$rpms' = '$rpmok'"
+        on root "umount $B" || true
+        echo "== centos: BackShot1's bs1-adopt, twice"
+        if ((${#fails[@]} == 0)); then adopt centos; fi
+        on root "umount $B" || true
+        vm_off root 'systemctl poweroff'
+    else
+        typer_stop
+        echo "  FAIL  the installed disk never answered on SSH (screen-centos-*.png, typer-centos.log)"
+        fails+=(centos-boot)
+    fi
+    vm_kill
+fi
+
+if ((${#fails[@]} == 0)); then
+    echo "== centos-drive: the disk and $BIG, nothing typed"
+    t0=$SECONDS
+    vm centos-drive drive
+    shots centos-drive 20 35 50 80 120
+    if wait_ssh root 400; then
+        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
+        booted centos-drive
+        on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
+        cat "$W/unlock-drive.txt"
+        check "bs1-verify --unlock: UNLOCK=drive, each volume drive" \
+            sh -c "grep -qx UNLOCK=drive '$W/unlock-drive.txt' && grep -qx '  luks-$ru drive' '$W/unlock-drive.txt' &&
+                   grep -qx '  luks-$hu drive' '$W/unlock-drive.txt' && grep -qx '  luks-$su drive' '$W/unlock-drive.txt'"
+        on root "umount $B" || true
+        vm_off root 'systemctl poweroff'
+    else
+        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-centos-drive-*.png)"
+        fails+=(centos-drive-boot)
+    fi
+    vm_kill
+fi
+
+if ((${#fails[@]} == 0)); then
+    echo "== centos-nodrive: the disk alone, the passphrase typed after the 30 s keyfile-timeout"
+    t0=$SECONDS
+    vm centos-nodrive
+    typer centos-nodrive 60 75 90 110 140 170 210 250 290
+    shots centos-nodrive 20 45 70 100 140
+    if wait_ssh root 600; then
+        typer_stop
+        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
+        booted centos-nodrive
+        on root 'mkdir -p -m 700 /run/bs1-check' || true
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
+        cat "$W/unlock-nodrive.txt"
+        check "bs1-verify --unlock: typed, not the drive (UNLOCK=attended, each volume typed)" \
+            sh -c "grep -qx UNLOCK=attended '$W/unlock-nodrive.txt' && grep -qx '  luks-$ru typed' '$W/unlock-nodrive.txt' &&
+                   grep -qx '  luks-$hu typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
+        check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
+        vm_off root 'systemctl poweroff'
+    else
+        typer_stop
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-centos-nodrive-*.png, typer-centos-nodrive.log)"
+        fails+=(centos-nodrive-boot)
+    fi
+    vm_kill
+fi
+
+if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+echo PASS

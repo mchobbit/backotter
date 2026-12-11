@@ -622,6 +622,78 @@ class GcovChurn(unittest.TestCase):
         self.assertNotIn("gcov:", out)
 
 
+class SnapperFilelist(unittest.TestCase):
+    """snapper's comparison of a snapshot pair, kept in the later snapshot's
+    directory beside its info.xml: written whenever snapper compares the
+    pair, so a boot of the restored system may add it (stick-stacks Q40
+    leap16, 20261210b: added .snapshots/3/filelist-2.txt.gz, both snapshots
+    in the baseline).  Only that file, only there."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for n in (2, 3):
+            put(self.root, f".snapshots/{n}/info.xml", f"<snapshot><num>{n}</num></snapshot>")
+            (self.root / f".snapshots/{n}/snapshot").mkdir()
+        put(self.root, "etc/hostname", "leap16\n")
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content):
+        p = self.root / rel
+        p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def test_added_by_a_comparison(self):
+        for name in ("filelist-2.txt.gz", "filelist-2.txt"):
+            with self.subTest(name=name):
+                rc, out = self.compare(lambda: put(self.root, f".snapshots/3/{name}", "x"))
+                self.assertEqual(rc, 0, out)
+                self.assertIn("added: 1, of which unexpected: 0", out)
+                (self.root / ".snapshots/3" / name).unlink()
+
+    def test_another_config_s_snapshots(self):
+        put(self.root, "home/.snapshots/7/info.xml", "<snapshot/>")
+        rc, out = self.compare(lambda: put(self.root, "home/.snapshots/7/filelist-6.txt.gz", "x"))
+        self.assertEqual(rc, 0, out)
+
+    def test_written_again(self):
+        put(self.root, ".snapshots/3/filelist-2.txt.gz", "x")
+        rc, out = self.compare(lambda: self.rewrite(".snapshots/3/filelist-2.txt.gz", "other"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 1, of which unexpected: 0", out)
+
+    def test_gone_is_a_loss(self):
+        put(self.root, ".snapshots/3/filelist-2.txt.gz", "x")
+        rc, out = self.compare(lambda: (self.root / ".snapshots/3/filelist-2.txt.gz").unlink())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing: .snapshots/3/filelist-2.txt.gz", out)
+
+    def test_only_there(self):
+        def change():
+            put(self.root, ".snapshots/3/info.xml.bak", "x")
+            put(self.root, "etc/filelist-2.txt.gz", "x")
+            put(self.root, ".snapshots/3/snapshot/filelist-2.txt.gz", "x")
+            put(self.root, ".snapshots/3/filelist-x.txt.gz", "x")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        for p in (".snapshots/3/info.xml.bak", "etc/filelist-2.txt.gz", ".snapshots/3/snapshot/filelist-2.txt.gz",
+                  ".snapshots/3/filelist-x.txt.gz"):
+            self.assertIn(f"added: {p}", out)
+
+
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}
 
 
@@ -823,6 +895,127 @@ class CompressProperty(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: usr/bin/a", out)
         self.assertIn("xattrs: 1, of which unexpected: 0", out)
+
+
+class FirstBoot(unittest.TestCase):
+    """A system backed up before its first boot (stick-stacks HN4, Q40
+    20261210b: the farm's guests run only from overlays or with --snapshot)
+    does its first boot's work after the restore.  Ubuntu's (cloud-init's
+    first instance, snapd's seeding, multipathd's first start: ubuntu26-luks,
+    48 added and 8 changed) only when the baseline has no cloud-init instance
+    and the restored system has one; sshd's first host keys (arch-gptauto:
+    ed25519 and mldsa44_ed25519) only when the baseline has none; openSUSE's
+    sysconfig backups (leap16) as Debian's var/backups."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for rel in ("etc/shadow", "etc/shadow-", "etc/locale.gen", "etc/localtime", "root/.ssh/authorized_keys",
+                    "etc/ssh/sshd_config", "etc/hostname", "usr/lib/python3.14/pkgutil.py"):
+            put(self.root, rel, f"{rel}\n")
+        # What a real system already has, so only the first boot's own paths are new.
+        for d in ("etc/lvm", "etc/cloud", "etc/ssh/sshd_config.d", "etc/systemd/system/sockets.target.wants",
+                  "home/tester", "usr/lib/locale", "usr/lib/python3.14/email/mime", "var/lib",
+                  "var/adm/backup/sysconfig"):
+            (self.root / d).mkdir(parents=True)
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def ubuntu_first_boot(self, instance=True):
+        if instance:
+            put(self.root, "var/lib/cloud/instances/iid-datasource-none/sem/config_ssh", "")
+        for rel in ("etc/cloud/cloud-init.disabled", "etc/ssh/sshd_config.d/50-cloud-init.conf", "etc/timezone",
+                    "etc/multipath/bindings", "home/tester/.ssh/authorized_keys", "usr/lib/locale/locale-archive",
+                    "usr/lib/python3.14/__pycache__/pkgutil.cpython-314.pyc",
+                    "usr/lib/python3.14/email/mime/__pycache__/base.cpython-314.pyc",
+                    "etc/systemd/system/sockets.target.wants/snap.hwctl.hwctl-daemon.hwctl-socket.socket",
+                    "root/snap/hwctl/common/x"):
+            put(self.root, rel, "new\n")
+        for d in ("etc/lvm/archive", "etc/lvm/backup", "root/.cache"):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        for rel in ("etc/shadow", "etc/shadow-", "etc/locale.gen", "etc/localtime", "root/.ssh/authorized_keys",
+                    "etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub"):
+            self.rewrite(rel, "other\n")
+
+    def test_ubuntu_first_boot(self):
+        put(self.root, "etc/ssh/ssh_host_ed25519_key", "installer's\n")
+        put(self.root, "etc/ssh/ssh_host_ed25519_key.pub", "installer's\n")
+        rc, out = self.compare(self.ubuntu_first_boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("first boot: cloud-init's first instance", out)
+
+    def test_cloud_init_ran_before_the_backup(self):
+        put(self.root, "etc/ssh/ssh_host_ed25519_key", "installer's\n")
+        put(self.root, "var/lib/cloud/instances/iid-datasource-none/sem/config_ssh", "")
+        rc, out = self.compare(self.ubuntu_first_boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("first boot", out)
+        for p in ("etc/shadow", "etc/ssh/ssh_host_ed25519_key", "root/.ssh/authorized_keys"):
+            self.assertIn(f"changed: {p}", out)
+        self.assertIn("added: etc/cloud/cloud-init.disabled", out)
+
+    def test_no_cloud_init_instance_after(self):
+        put(self.root, "etc/ssh/ssh_host_ed25519_key", "installer's\n")
+        rc, out = self.compare(lambda: self.ubuntu_first_boot(instance=False))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/shadow", out)
+        self.assertIn("added: usr/lib/python3.14/__pycache__/pkgutil.cpython-314.pyc", out)
+
+    def test_first_boot_holds_the_rest(self):
+        def change():
+            self.ubuntu_first_boot()
+            self.rewrite("etc/hostname", "other\n")
+            self.rewrite("etc/ssh/sshd_config", "other\n")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/hostname", out)
+        self.assertIn("changed: etc/ssh/sshd_config", out)
+        self.assertIn("changed: 7, of which unexpected: 2", out)
+        self.assertRegex(out, r"added: \d+, of which unexpected: 0\n")
+
+    def test_sshd_first_host_keys(self):
+        def change():
+            for k in ("ed25519", "mldsa44_ed25519"):
+                put(self.root, f"etc/ssh/ssh_host_{k}_key", "k\n")
+                put(self.root, f"etc/ssh/ssh_host_{k}_key.pub", "k\n")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("first boot: the baseline has no SSH host key", out)
+
+    def test_a_kept_host_key_is_held(self):
+        put(self.root, "etc/ssh/ssh_host_ed25519_key", "k\n")
+        def change():
+            self.rewrite("etc/ssh/ssh_host_ed25519_key", "other\n")
+            put(self.root, "etc/ssh/ssh_host_mldsa44_ed25519_key", "k\n")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: etc/ssh/ssh_host_ed25519_key", out)
+        self.assertIn("added: etc/ssh/ssh_host_mldsa44_ed25519_key", out)
+
+    def test_opensuse_sysconfig_backup(self):
+        def change():
+            put(self.root, "var/adm/backup/sysconfig/sysconfig-20261210.tar.gz", "x")
+            put(self.root, "var/adm/backup/sysconfig/sysconfig_recent_md5", "x")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
 
 
 if __name__ == "__main__":

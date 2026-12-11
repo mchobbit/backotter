@@ -2785,18 +2785,13 @@ fn a_gpt_auto_esp_is_mounted_where_systemd_would() {
     assert!(f.called(&format!(
         "mount -t vfat -o ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
     )));
-    // A newer systemd's generator (its text holds fmask=0177): its options.
-    let f = esp_machine(
-        &[
-            ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
-            ("boot/vmlinuz-7.0", ""),
-            ("usr/lib/systemd/system-generators/systemd-gpt-auto-generator", ""),
-        ],
-        false,
-        "",
-    )
-    .words(&["grep", "fmask=0177"], Out::text(""));
-    f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    // Nothing in the generator's text and no library: umask, said so.
+    assert!(gpt_note(&v).contains("no ESP mask found"), "{}", v.pretty());
+    // A generator whose text holds the newer pair: its options.
+    let f = gpt_auto_machine(&[]).words(
+        &["grep", super::open::MASK_RE, &format!("{ALT}/{GEN}")],
+        Out::text("fmask=0177,dmask=0077\n"),
+    );
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert!(f.called(&format!(
@@ -2819,6 +2814,144 @@ fn a_gpt_auto_esp_is_mounted_where_systemd_would() {
             "/run/bko-esp/0a0a0a0a-0000-4000-8000-000000000001".to_string()
         )]
     );
+}
+
+const GEN: &str = "usr/lib/systemd/system-generators/systemd-gpt-auto-generator";
+
+/// A gpt-auto machine as `a_gpt_auto_esp_is_mounted_where_systemd_would`'s
+/// (/efi), the root holding FILES too.
+fn gpt_auto_machine(files: &[(&str, &str)]) -> Fake {
+    let mut root = vec![
+        ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+        ("boot/vmlinuz-7.0", ""),
+        (GEN, ""),
+    ];
+    root.extend_from_slice(files);
+    let f = esp_machine(&root, false, "");
+    f.dirs.borrow_mut().insert(format!("{ALT}/efi"));
+    f
+}
+
+/// The open's note on gpt-auto's options.
+fn gpt_note(v: &Value) -> String {
+    v.get_arr("notes")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|n| n.contains("gpt-auto's options") || n.contains("no ESP mask found"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The `grep -o` of `MASK_RE` on the root's file REL answers T.
+fn masks_in(f: Fake, rel: &str, t: &str) -> Fake {
+    f.words(
+        &["grep", super::open::MASK_RE, &format!("{ALT}/{rel}")],
+        Out::text(t),
+    )
+}
+
+/// The generator names the library LIB (its DT_NEEDED).
+fn links(f: Fake, lib: &str) -> Fake {
+    f.words(
+        &["grep", super::open::SHARED_NAME_RE, &format!("{ALT}/{GEN}")],
+        Out::text(&format!("{lib}\n")),
+    )
+}
+
+/// H3 (stick-stacks, arch-gptauto): systemd 262 keeps gpt-auto's ESP masks
+/// in libsystemd-shared, not the generator; the library the generator
+/// names is searched (a leftover of another release is not), and its
+/// fmask/dmask is what the ESP is mounted with: files 0600, as the running
+/// system shows them.
+#[test]
+fn gpt_auto_masks_from_systemd_262s_shared_library() {
+    let lib = "usr/lib/systemd/libsystemd-shared-262-1.so";
+    let old = "usr/lib/systemd/libsystemd-shared-261-1.so";
+    let f = gpt_auto_machine(&[(lib, ""), (old, "")]);
+    let f = masks_in(f, old, "umask=0077\n");
+    let f = masks_in(f, lib, "fmask=0177,dmask=0077\n");
+    let f = links(f, "libsystemd-shared-262-1.so");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,fmask=0177,dmask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
+    )));
+    assert!(!f.called(&format!("{ALT}/{old}")));
+    let n = gpt_note(&v);
+    assert!(n.contains("fmask=0177,dmask=0077") && n.contains(&format!("/{lib}")), "{n}");
+    // The extra entry records them (load mounts the restore's ESP with them).
+    let e = &v.get_arr("extra").unwrap()[0];
+    assert!(e.get_str("options").unwrap().contains("fmask=0177,dmask=0077"));
+}
+
+/// Debian's 257: libsystemd-shared in the multiarch directory, its text
+/// holding the older umask; an old systemd's generator holding the umask
+/// itself; a library found with no name in the generator, when it is the
+/// only one.
+#[test]
+fn gpt_auto_masks_from_debians_library_and_old_generators() {
+    let lib = "usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-257.so";
+    let f = gpt_auto_machine(&[(lib, "")]);
+    let f = masks_in(f, lib, "umask=0077\n");
+    let f = links(f, "libsystemd-shared-257.so");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called(&format!(
+        "mount -t vfat -o ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1 {ALT}/efi"
+    )));
+    assert!(gpt_note(&v).contains("gpt-auto's options umask=0077"), "{}", v.pretty());
+    // The generator's own umask (systemd before the library had it).
+    let f = masks_in(gpt_auto_machine(&[]), GEN, "umask=0077\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1"));
+    assert!(gpt_note(&v).contains("gpt-auto's options umask=0077"), "{}", v.pretty());
+    // No name in the generator: the one library there is.
+    let lib = "usr/lib64/systemd/libsystemd-shared-258.so";
+    let f = masks_in(gpt_auto_machine(&[(lib, "")]), lib, "fmask=0177,dmask=0077\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("ro,fmask=0177,dmask=0077,noexec,nosuid,nodev,utf8 /dev/vda1"));
+    // ...but of two, none: nothing found, umask with the note.
+    let two = "usr/lib64/systemd/libsystemd-shared-257.so";
+    let f = masks_in(gpt_auto_machine(&[(lib, ""), (two, "")]), lib, "fmask=0177,dmask=0077\n");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("ro,umask=0077,noexec,nosuid,nodev,utf8 /dev/vda1"));
+    assert!(gpt_note(&v).contains("no ESP mask found"), "{}", v.pretty());
+}
+
+#[test]
+fn esp_masks_and_shared_lib_names_parse_grep_output() {
+    use super::open::{esp_masks, shared_lib_names};
+    // The pair wins over a umask, in any file.
+    assert_eq!(
+        esp_masks(&["umask=0077\n", "fmask=0177,dmask=0077\n"]).as_deref(),
+        Some("fmask=0177,dmask=0077")
+    );
+    assert_eq!(esp_masks(&["umask=0077\numask=0077\n"]).as_deref(), Some("umask=0077"));
+    // Another value, the only one: parsed as it is.
+    assert_eq!(esp_masks(&["umask=0022\n"]).as_deref(), Some("umask=0022"));
+    assert_eq!(
+        esp_masks(&["fmask=0133,dmask=0022\n"]).as_deref(),
+        Some("fmask=0133,dmask=0022")
+    );
+    // Several: systemd's own, else none (ambiguous).
+    assert_eq!(esp_masks(&["umask=0022\numask=0077\n"]).as_deref(), Some("umask=0077"));
+    assert_eq!(esp_masks(&["umask=0022\numask=0002\n"]), None);
+    assert_eq!(
+        esp_masks(&["fmask=0133,dmask=0022\nfmask=0177,dmask=0077\n"]).as_deref(),
+        Some("fmask=0177,dmask=0077")
+    );
+    // Nothing, or no mask grep -o could have matched.
+    assert_eq!(esp_masks(&[]), None);
+    assert_eq!(esp_masks(&["", "umask=0088\nfmask=0177\numask=00777\nfmask=0177,dmask=0077x\n"]), None);
+    assert_eq!(
+        shared_lib_names("libsystemd-shared-262-1.so\nlibsystemd-shared-262-1.so\nx/libsystemd-shared-1.so\nlibsystemd-shared-.so.1\n"),
+        ["libsystemd-shared-262-1.so"]
+    );
+    assert!(shared_lib_names("").is_empty());
 }
 
 /// Solus: clr-boot-manager's ESP (its GPT name ESP) at /boot, which

@@ -136,8 +136,10 @@ never printed) nor in what the run printed, and that each run overlay holds no w
       stand-in token imported by a preparing boot), three wrong passphrases
       (LUKS_GUEST_DIR), an md RAID5 that won't start without --force (rocky10-raid5,
       disks 0 and 1 left out), an ext4 nothing mounts (an extra disk beside LUKS_GUEST_DIR),
-      ESP copies over a root whose own /run holds a file (ubuntu26-raid, written by a
-      preparing boot: no tmpfs over it, the copies left to coverage)
+      ESP copies with nowhere to go (ubuntu26-raid, its root given its own /run/bko-esp by
+      a preparing boot: the copies left to coverage); and one PASS beside them: a file in
+      the root's own /run (ubuntu26-raid; E2's copies come from the stick, nothing is
+      mounted over the root's /run), the file in the snapshot with the copies
   Q39 the passphrase on the serial console: menu item 5 (this checkout's scripts put in
       first), the passphrase asked before the password with no keyboard note on ttyS0,
       PASS; then a --dry-run on tty3: the keyboard note right before the passphrase
@@ -149,9 +151,11 @@ stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own f
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
 first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
 --dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
-variable store), the passphrase typed on the serial console by testvm/console-boot.py (a
-luks-keyfile guest's initramfs unlocks by itself: nothing typed), root over SSH with the
-guest's id_ed25519; boot D opens them read-only on the stick again:
+variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; the Alpine guests
+on their own bus, their initramfs having no NVMe driver: OWN_BUS_BOOT_PREFIXES), the passphrase
+typed on the serial console by testvm/console-boot.py (a luks-keyfile guest's initramfs
+unlocks by itself: nothing typed), root over SSH with the guest's id_ed25519; boot D
+opens them read-only on the stick again:
   Q40 each ROUNDTRIP guest (or --roundtrip-guests): bs1-manifest of the source (boot A,
       bko-holt source open) and of the restored system after its first boot (boot D),
       --compare finds nothing unexpected; the restore PASSes with D8's compare 0
@@ -213,14 +217,20 @@ neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
 cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
-backup's after its last restore (N5).  Q40 leap16 peaked at 7.4 GiB with the
-bases (2026-12-10); Q41 ubuntu26-zfsmirror at 30.0 GiB when all its backups and
-restores stayed until it ended (it filled cinqcent's RAM disk), and its peak now
-(a backup and a whole restore onto both disks) is still to be measured: each
-guest's is logged when it ends ("WORK_DIR's peak since the mark").  So
-`--reserve 9 8` without --keep-failed for Q5 and Q35-Q40, and with it
-`--reserve D 8` and `--keep-max` D - 9 (`--reserve 17 8 ... --keep-failed
---keep-max 8`), until Q41's peak is known.
+backup's after its last restore (N5).  Each guest's peak is logged when it
+ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
+kept (2026-12-10, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4 at most,
+Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.5,
+ubuntu26-raid 12.4, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
+ubuntu26-zfsmirror 13.5 and ubuntu26-raid 12.6 (19.2 and 18.4 with 5.8 GiB of
+an earlier failure kept).  So run the stacks cases under
+`cmp-run.sh --reserve 17 8` with `--work-max 17`.  --keep-max counts inside
+--work-max: kept files stay in WORK_DIR while later guests run, so the largest
+later guest's peak plus what is kept must stay under it, and a STOP deletes
+what was kept too.  Keep --keep-max at 2-3 under 17 (3 fits Q41 and every Q40
+guest but solus49, whose 16.3 leaves under 1 GiB: with it in Q40, give
+--keep-max 2 and expect a STOP if a failure was kept before it, or put
+solus49 first, or alone, in --roundtrip-guests), or leave --keep-failed out.
 
 --work-max GIB bounds the run: give it the D of its `cmp-run.sh --reserve D M`
 (cmp-run.sh doesn't pass its figures on).  Once WORK_DIR holds more than that,
@@ -457,11 +467,16 @@ class VM:
 
     def __init__(self, a: argparse.Namespace, name: str, disks: list[list[str]], uefi: bool = True,
                  vars_file: str | None = None, port: int | None = None, extra: list[str] | None = None,
-                 serial: bool = False, wrap: list[str] | None = None):
+                 serial: bool = False, wrap: list[str] | None = None, memory: int = 6144,
+                 nic_addr: int | None = None):
         """SERIAL: the serial console takes input (type) and is watched (expect).  A BIOS
         boot (not UEFI) runs with graphics=off, so that SeaBIOS copies the screen (GRUB's
         menu) to the serial console, as OVMF does.  WRAP: a command QEMU's runs under
         (testvm/console-boot.py LOG KEY --, which owns the serial console then: not SERIAL).
+        MEMORY: the VM's RAM in MiB (restored_memory: a SeaBIOS boot from NVMe needs less).
+        NIC_ADDR: the network card's PCI slot (vmrun_nic_addr: where vm-run puts it, so that
+        a restored system's interface name, enp0sN, matches its network config); else it
+        takes the first slot free after the other devices.
         Raises WorkFull once WORK_DIR is over its bound (Janitor.over)."""
         if JANITOR is not None and JANITOR.over:
             raise WorkFull(JANITOR.over)
@@ -469,17 +484,24 @@ class VM:
         # The serial console's output (all of it), and how far expect has read.
         self.out, self.seen, self.eof = b"", 0, False
         self.cond = threading.Condition()
-        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "6144",
+        cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", str(memory),
                "-display", "none", "-serial", "stdio", "-monitor", "none",
                "-machine", "q35" if uefi else "q35,graphics=off"]
         if uefi:
             cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/{CODE}",
                     "-drive", f"if=pflash,format=raw,unit=1,file={vars_file or a.vars}"]
+        nic = ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
+        if nic_addr is not None:
+            # Before every other PCI device: QEMU gives one without addr= the next free
+            # slot in command-line order, so qemu-xhci or a disk ahead would take NIC_ADDR.
+            nic[-1] += f",addr={nic_addr:#x}"
+            cmd += nic
         cmd += ["-device", "qemu-xhci,id=usb"]
         for d in disks:
             cmd += d
         cmd += extra or []
-        cmd += ["-netdev", f"user,id=n,hostfwd=tcp:127.0.0.1:{self.port}-:22", "-device", "virtio-net-pci,netdev=n"]
+        if nic_addr is None:
+            cmd += nic
         # QMP, for VM.qmp (device_del: a stick pulled out).
         self.qmp_path = f"{a.work}/qmp-{name}.sock"
         if os.path.exists(self.qmp_path):
@@ -904,7 +926,8 @@ def main() -> int:
                     "in Q35-Q41 only the failed guest's")
     ap.add_argument("--keep-max", type=float, metavar="GIB",
                     help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
-                    "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve")
+                    "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve; "
+                    "kept files count inside --work-max (2-3 under --work-max 17 for the stacks cases)")
     ap.add_argument("--work-max", type=float, metavar="GIB",
                     help="stop the run (every guest killed, every disk image deleted) once WORK_DIR holds "
                     "more than GIB: the D of its cmp-run.sh --reserve D M")
@@ -3015,11 +3038,38 @@ def stack_who(guest: str, drop: tuple[int, ...] = (), label: str | None = None) 
     return (label or guest) + (f"-drop{''.join(map(str, drop))}" if drop else "")
 
 
+def boot_a_vars(gdir: str, tag: str) -> str | None:
+    """Boot A's UEFI variable store for the guest in GDIR: a copy (TAG-vars.fd) of the
+    guest's own, the store its vm-run-options names with --guest-vars, when it boots on it
+    with Secure Boot off (--no-secure-boot: the plain OVMF code every VM here runs), as
+    BackShot1's source boots (bs1-qemu.py's own_nvram).  The stick then reads the
+    machine's own NVRAM, as on real hardware, so the dump records the guest's boot entries
+    (void-zbm-enc's ZFSBootMenu ones: it has no EFI/BOOT fallback, docs/design/
+    zfsbootmenu.md Decision 7) and load makes them on the restored disks (HN3, Q2-F2,
+    2026-12-10: on a fresh store there were none, and boot C ended in the UEFI Shell).
+    None for any other guest (VM's default, a.vars).  Boot B stays on a fresh store, a new
+    machine's (rt_restore), so the restored disks boot on the entries load made, never on
+    the source's (compare.py's rule)."""
+    path = os.path.join(gdir, "vm-run-options")
+    if not os.path.exists(path):
+        return None
+    opts = shlex.split(open(path).read())
+    if "--uefi" not in opts or "--no-secure-boot" not in opts or "--guest-vars" not in opts:
+        return None
+    i = opts.index("--guest-vars") + 1
+    own = os.path.join(gdir, opts[i]) if i < len(opts) else ""
+    if not os.path.isfile(own):
+        return None
+    dest = f"{tag}-vars.fd"
+    shutil.copy(own, dest)
+    return dest
+
+
 def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdir: str | None = None,
               drop: tuple[int, ...] = (), keys: str = "file", feed: str = "printf 'YES\\n'", expect: str = "PASS",
               refusal: str | None = None, prep=None, extra: list[list[str]] | None = None, label: str | None = None,
               want_extra: tuple[str, ...] = (), secrets: list[tuple[str, bytes]] | None = None,
-              during=None, stick_base: str | None = None) -> tuple[dict, str]:
+              during=None, stick_base: str | None = None, absent: str = "") -> tuple[dict, str]:
     """One bko-stick-backup run (a first run, on a fresh stick) over GUEST's disks (DROP: left
     out of the VM), its expected end EXPECT (PASS, PARTIAL or REFUSED, then REFUSAL's regex in
     what it printed).  KEYS: "file" (each passphrase file as --key-file NAME=/run/sbk-keys/NAME),
@@ -3029,7 +3079,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
     the logs as the guest's passphrases are.  DURING(vm, names), if given, runs before the
     backup, after the disks are hashed (Q40's baseline).  STICK_BASE: the stick's base
     (default stick-base.qcow2); the stick's overlay is TAG-stick.qcow2 (stack_tag), kept
-    until the case's files go.  Returns partition 4's FACTS (empty after a refusal) and the output."""
+    until the case's files go.  ABSENT: a path FACTS looks for in the snapshot (its "absent").
+    Returns partition 4's FACTS (empty after a refusal) and the output."""
     w = a.work
     gdir = gdir or os.path.join(a.vms, guest)
     who = stack_who(guest, drop, label)
@@ -3042,7 +3093,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         return {}, ""
     run = {i: overlay(f"{tag}-d{i}-run.qcow2", p) for i, p in base.items()}
     stick = overlay(f"{tag}-stick.qcow2", stick_base or f"{w}/stick-base.qcow2")
-    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []))
+    vm = VM(a, f"{case}-{who}", [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()] + (extra or []),
+            vars_file=boot_a_vars(gdir, tag))
     facts, out = {}, ""
     try:
         if not res.check(case, vm.wait_ssh(), f"{who}: the stick boots and answers over SSH"):
@@ -3064,7 +3116,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
                   and after == before, f"{who}: every attached disk hashes the same before and after (sha256 in the stick)")
         closed_checks(vm, res, case, who, state)
         if expect != "REFUSED":
-            facts = get_facts(vm, case, who)
+            facts = get_facts(vm, case, who, absent=absent)
             facts_checks(res, case, who, facts, expect, want_extra)
             save_repo(vm, who)
     finally:
@@ -3245,9 +3297,12 @@ echo "sb $(lsblk -dnro SERIAL /dev/$n) $(cat /sys/class/block/${d#/dev/}/start)"
 [ "${lr:-0}" != 0 ] && echo "logtree $d"
 """
 # A file in the root filesystem's own /run (under the tmpfs a running system mounts
-# there): ubuntu26-raid's root LV mounted read-write on a stick, a file written, unmounted
-# cleanly.  source open won't put its tmpfs for the ESP copies over it (it would hide the
-# file from the backup), so the copies are left to coverage: refused, nothing written.
+# there): ubuntu26-raid's root LV mounted read-write on a stick, a file written ($MORE: and
+# more), unmounted cleanly.  Since E2 the ESP copies are mounted on the stick and backed up
+# as /run/bko-esp/PARTUUID, nothing over the root's /run: backed up, the file with it.  With
+# MORE making the root's own /run/bko-esp (the copies would mix with it), source open leaves
+# the copies to coverage: refused, nothing written (E2's fallback; a root with no /run the
+# same, holt's esp_copies_without_run_or_beside_the_roots_own_bko_esp).
 ROOT_RUN_FILE = r"""mdadm --assemble --scan >/dev/null 2>&1
 vgchange -ay --devicesfile "" >/dev/null 2>&1
 r=
@@ -3258,10 +3313,11 @@ for lv in $(lsblk -lnpo NAME,FSTYPE,TYPE | awk '$2 == "ext4" && $3 == "lvm" { pr
     umount /mnt/q38
 done
 [ -n "$r" ] || { echo "no root LV"; lsblk -f; exit 1; }
-echo bko-q38 >/mnt/q38/run/bko-q38-onrun && sync && umount /mnt/q38 || exit 1
+echo bko-q38 >/mnt/q38/run/bko-q38-onrun $MORE && sync && umount /mnt/q38 || exit 1
 vgchange -an --devicesfile "" >/dev/null 2>&1; mdadm --stop --scan >/dev/null 2>&1
 echo "onrun $r"
 """
+ROOT_RUN_ESP = "&& mkdir /mnt/q38/run/bko-esp && echo bko-q38 >/mnt/q38/run/bko-esp/bko-q38-own"
 # D5: every keyslot bound to a TPM2 token (systemd-cryptenroll's kind), the passphrase
 # keyslots too: no keyslot a passphrase may open, by the opener's rule.  The token is a
 # stand-in (no TPM sealed it); imported with the external token plugins off, so that
@@ -3285,8 +3341,9 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     tree (fedora44, the same after an fsync); every keyslot TPM-bound (LUKS_GUEST_DIR); three
     wrong passphrases (LUKS_GUEST_DIR); an md RAID5 that won't start without --force
     (rocky10-raid5, disks 0 and 1 left out); a filesystem nothing mounts (LUKS_GUEST_DIR with
-    an ext4 disk beside it); ESP copies whose tmpfs would hide a file in the root's own /run
-    (ubuntu26-raid)."""
+    an ext4 disk beside it); ESP copies with nowhere to go, the root having its own
+    /run/bko-esp (ubuntu26-raid, E2's fallback).  And a PASS: a file in the root's own /run
+    (ubuntu26-raid), in the snapshot with the ESP copies (E2: nothing over the root's /run)."""
     case, w = "Q38", a.work
     luks = os.path.abspath(a.luks_dir)
     lg = os.path.basename(luks.rstrip("/"))
@@ -3321,10 +3378,21 @@ def q38(a: argparse.Namespace, res: Results) -> None:
               extra=[bkos(9, ext, "raw")])
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
-    stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-onrun", expect="REFUSED",
-              refusal=r"the installed system doesn't mount /dev/.*?, so it wouldn't be backed up; "
+    # E2's fallback: the root's own /run/bko-esp, so the ESP copies (vfat) have nowhere to go.
+    stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-ownesp", expect="REFUSED",
+              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\), so it wouldn't be backed up; "
                       r"bko-stick-backup backs up only what the installed system mounts",
-              prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-onrun", b, ROOT_RUN_FILE, "onrun", cut=False))
+              prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-ownesp", b,
+                                       ROOT_RUN_FILE.replace("$MORE", ROOT_RUN_ESP), "onrun", cut=False))
+    # E2: a file in the root's own /run is backed up, the ESP copies beside it.
+    facts, out = stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-onrun", want_extra=("esp_copy",),
+                           absent="/run/bko-q38-onrun",
+                           prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-onrun", b,
+                                                    ROOT_RUN_FILE.replace("$MORE", ""), "onrun", cut=False))
+    if out:
+        res.check(case, facts.get("absent") is False, "ubuntu26-raid-onrun: the root's /run/bko-q38-onrun is in the snapshot")
+        res.check(case, re.search(r"^Also backed up, since the machine boots from it: /dev/\S+ at /run/bko-esp/", out, re.M)
+                  is not None, "ubuntu26-raid-onrun: the ESP copies backed up at /run/bko-esp")
 
 
 def q39(a: argparse.Namespace, res: Results) -> None:
@@ -3481,9 +3549,58 @@ def guest_uefi(gdir: str) -> bool:
     return os.path.exists(opts) and "--uefi" in shlex.split(open(opts).read())
 
 
-def bkos_boot(i: int, path: str) -> list[str]:
-    """bkos(I, PATH), booted from in index order (SeaBIOS takes the first; OVMF its entries)."""
+def vmrun_nic_addr(gdir: str) -> int:
+    """The PCI slot vm-run gives the guest's network card (vm-run's -nic, made with the
+    machine, before any -device): 2 on q35 (--uefi or --q35: 1 is the VGA), 3 on vm-run's PC
+    machine (1 is the PIIX3, 2 the VGA).  A guest installed under vm-run may name its
+    interface in its network config: leap16's only NetworkManager profile has
+    interface-name=enp0s2, so boot C's card at 00:04 (after qemu-xhci and the NVMe disks)
+    stayed disconnected and SSH timed out (HN5, Q2-H3, 2026-12-10).  On q35 here, slot N
+    names the interface enp0sN too.  (vm-run-options' --qemu-options devices come before
+    vm-run's own; no ROUNDTRIP guest has any.)"""
+    opts = os.path.join(gdir, "vm-run-options")
+    words = shlex.split(open(opts).read()) if os.path.exists(opts) else []
+    return 2 if "--uefi" in words or "--q35" in words else 3
+
+
+def restored_memory(uefi: bool) -> int:
+    """The RAM (MiB) of boot C, the restored disks booted from NVMe: SeaBIOS 1.17 can't read
+    an NVMe boot disk in a 6 GiB q35 VM ("Boot failed: could not read the boot disk"; HN1,
+    2026-12-10), at 2 or 3 GiB it can.  A non-UEFI guest gets vm-run's 2048, what the guests
+    run with anyway; OVMF keeps 6144."""
+    return 6144 if uefi else 2048
+
+
+def guest_disk_bus(gdir: str) -> str:
+    """The bus the guest's disks are on: vm-run-options' --disk-bus, else vm-run's default
+    (virtio: virtio-blk)."""
+    opts = os.path.join(gdir, "vm-run-options")
+    words = shlex.split(open(opts).read()) if os.path.exists(opts) else []
+    return next((words[i + 1] for i, w in enumerate(words) if w == "--disk-bus" and i + 1 < len(words)), "virtio")
+
+
+# Guests whose initramfs has no NVMe driver: testvm/bootstrap/alpine.sh's mkinitfs features
+# ('ata base ide scsi usb virtio ext4' + lvm, cryptsetup, cryptkey) name no nvme, and load's
+# mkinitfs rebuild keeps the source's features.  Boot C boots these on their own bus (HN2,
+# 2026-12-10: on NVMe their initramfs found no root; the same restored disk boots over
+# virtio-blk); every other guest boots on NVMe, as the stick sees the disks.  Whether load
+# should add the target's disk driver to mkinitfs features is the user's call (restore output).
+OWN_BUS_BOOT_PREFIXES = ("alpine",)
+
+
+def boot_c_bus(gdir: str, g: str) -> str:
+    """The bus boot C attaches G's restored disks on (OWN_BUS_BOOT_PREFIXES)."""
+    return guest_disk_bus(gdir) if g.startswith(OWN_BUS_BOOT_PREFIXES) else "nvme"
+
+
+def bkos_boot(i: int, path: str, bus: str = "nvme") -> list[str]:
+    """bkos(I, PATH) on BUS (nvme or virtio: virtio-blk, the same serial), booted from in
+    index order (SeaBIOS takes the first; OVMF its entries)."""
     d = bkos(i, path)
+    if bus == "virtio":
+        d[-1] = f"virtio-blk-pci,drive=d{i},serial=BKOS1D{i}"
+    elif bus != "nvme":
+        raise SystemExit(f"stick-backup-qemu: boot C can't attach disks on bus {bus!r} (nvme or virtio)")
     d[-1] += f",bootindex={2 + i}"
     return d
 
@@ -3533,6 +3650,9 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     rtag = f"{tag}-onto{''.join(map(str, onto))}"
     rwho = f"{who} onto {','.join(map(str, onto))}"
     uefi = guest_uefi(gdir)
+    # B and C: the card at vm-run's slot (vmrun_nic_addr), in both, so that they keep one PCI
+    # layout (the boot entries load makes in B name the disks' PCI paths).
+    nic_addr = vmrun_nic_addr(gdir)
     secrets = guest_secrets(gdir)
     typed = typed_secret(gdir)
     blanks = {}
@@ -3545,7 +3665,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     out = ""
     # B: the restore.
     vm = VM(a, f"{case}-{who}-restore", [usb("stick", overlay(f"{rtag}-stick.qcow2", f"{tag}-stick.qcow2"))]
-            + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd)
+            + [bkos(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, nic_addr=nic_addr)
     try:
         if not res.check(case, vm.wait_ssh(), f"{rwho}: the stick boots ({'OVMF' if uefi else 'SeaBIOS'}) and answers over SSH"):
             return ""
@@ -3591,7 +3711,9 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     key = os.path.join(gdir, "id_ed25519")
     wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted-typed.log", os.path.join(gdir, typed[0]), "--"]
             if typed else None)
-    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap)
+    bus = boot_c_bus(gdir, g)
+    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p, bus) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
+            memory=restored_memory(uefi), nic_addr=nic_addr)
     try:
         up = vm.wait_ssh(900, "root", key)
         r = vm.ssh(BOOTED, 120, "root", key)
@@ -3798,8 +3920,14 @@ def q42(a: argparse.Namespace, res: Results) -> None:
     sub.vms = os.path.dirname(gdir.rstrip("/"))
     out = rt_restore(sub, res, case, g, want=("After the restore: ", "Enrol again: ", "systemd-tpm2",
                                               "--tpm2-device=auto"))
-    res.check(case, re.search(r"^Enrol again: \S+: its systemd-tpm2 enrolment came back with its kept header", out, re.M)
-              is not None, f"{g}: the result screen names the TPM2 enrolment to make again")
+    res.check(case, names_tpm2_reenrol(out), f"{g}: the result screen names the TPM2 enrolment to make again")
+
+
+def names_tpm2_reenrol(out):
+    """The result screen's "Enrol again:" line for a kept systemd-tpm2 enrolment.  Its lines
+    carry an HH:MM:SS prefix ("03:16:01 Enrol again: dm_crypt-0: ..."), so it is optional."""
+    return re.search(r"^(?:\d\d:\d\d:\d\d )?Enrol again: \S+: its systemd-tpm2 enrolment came back "
+                     r"with its kept header", out, re.M) is not None
 
 
 if __name__ == "__main__":

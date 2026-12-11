@@ -15,8 +15,10 @@ Usage: sudo stacks-d11-compare.py --rustic RUSTIC_BKO --stick DIR --running DIR 
 
 For each vfat filesystem both backups hold, both snapshots' copies are restored (rustic-bko
 restore SNAP:PATH, as root: owners kept) into WORK/stick/PATH and WORK/running/PATH and
-recorded with fsmeta.py; the records must not differ but in atimes and SELinux labels (E5
-below; fsmeta's differences: modes, owners, mtimes, names, content, xattrs).  A vfat
+recorded with fsmeta.py; the records must not differ but in atimes, SELinux labels (E5
+below) and what a boot rewrites (VOLATILE: systemd-boot's loader/random-seed, its content and
+mtime, and its `loader` dir's mtime) (fsmeta's differences: modes, owners, mtimes, names,
+content, xattrs).  A vfat
 filesystem the running system mounts and the stick's backup lacks is a FAIL; one only the stick's has (D9's ESP copies, which nothing
 mounts) is listed.  The mount options of each side are printed beside it.  Exit 0 when
 everything matches, 1 otherwise, 2 on bad usage.
@@ -108,13 +110,33 @@ class Repo:
 # SELinux system reads its policy's genfscon label, which the kernel assigns at mount).
 VFAT_IGNORED = ("selinux",)
 
+# Paths (relative to the vfat filesystem's root) a boot rewrites, so a running system's copy
+# can never match the disk's, and the kinds of difference excused on each: systemd-boot's
+# loader/random-seed on the ESP, refreshed at every boot by systemd-boot and
+# systemd-boot-random-seed.service (a new file renamed over the old one, so the `loader` dir's
+# mtime moves too).  arch-gptauto's D11 run (chopin, 20261210b): the running side's seed and
+# `loader` had stacks-d11-running.sh's own boot's time, the stick's the disk's.  Its mode,
+# owner, presence and every other path still count.
+VOLATILE = {
+    "loader/random-seed": ("content", "mtime"),
+    "loader": ("mtime (dirs)",),
+}
+
 
 def vfat_differences(diff: dict[str, list[str]]) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """fsmeta.differences' DIFF for a vfat filesystem's two copies, split into what counts
-    and what is ignored (atimes; VFAT_IGNORED)."""
-    counted, ignored = {}, {}
+    and what is ignored (atimes; VFAT_IGNORED; VOLATILE, under "volatile" as "PATH (KIND)")."""
+    counted: dict[str, list[str]] = {}
+    ignored: dict[str, list[str]] = {}
     for k, v in diff.items():
-        (ignored if k.startswith("atime") or k in VFAT_IGNORED else counted)[k] = v
+        if k.startswith("atime") or k in VFAT_IGNORED:
+            ignored[k] = v
+            continue
+        for p in v:
+            if k in VOLATILE.get(p, ()):
+                ignored.setdefault("volatile", []).append(f"{p} ({k})")
+            else:
+                counted.setdefault(k, []).append(p)
     return counted, ignored
 
 
@@ -181,7 +203,10 @@ def main() -> int:
         entry["differences"] = {k: {"count": len(v), "examples": v[:5]} for k, v in diff.items()}
         entry["ignored"] = {k: len(v) for k, v in ignored.items() if not k.startswith("atime")}
         for k, n in sorted(entry["ignored"].items()):
-            print(f"     ignored: {k} on {n} paths (vfat holds no xattrs: the running system's policy label)")
+            if k == "volatile":
+                print(f"     ignored: {', '.join(sorted(ignored[k]))} (rewritten at every boot)")
+            else:
+                print(f"     ignored: {k} on {n} paths (vfat holds no xattrs: the running system's policy label)")
         if diff:
             ok = False
             entry["verdict"] = "FAIL"
@@ -190,7 +215,7 @@ def main() -> int:
                 print(f"     {k:18} {len(v):6}  e.g. {', '.join(repr(x) for x in v[:3])}")
         else:
             entry["verdict"] = "identical"
-            print(f"ok   {len(recs['running'])} paths identical (atimes and SELinux labels aside)")
+            print(f"ok   {len(recs['running'])} paths identical (atimes, SELinux labels and the boot's own rewrites aside)")
     out["ok"] = ok
     if a.json:
         with open(a.json, "w") as f:

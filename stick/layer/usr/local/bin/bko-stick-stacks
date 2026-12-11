@@ -196,10 +196,13 @@ def fstab_uuid(spec):
 
 
 def fstab_ids(d, clones, notes):
-    """A vfat or swap fstab line whose UUID no filesystem of the layout has (it
-    was on a disk missing from the backup: the ESP fstab mounts at /boot/efi,
-    on a RAID's first disk) names an added disk's filesystem of that type, the
-    first not named yet: the restored system finds it where its fstab says."""
+    """A vfat or swap fstab line of D (the healed layout) whose UUID no
+    filesystem of the layout has (it was on a disk missing from the backup:
+    the ESP fstab mounts at /boot/efi, on a RAID's first disk) names an added
+    disk's filesystem of that type, the first not named yet: the restored
+    system finds it where its fstab says.  The line resolves to it too, as
+    the dump would have it: load mounts it there for the restore, so the boot
+    stage installs on it (grub-install's --efi-directory /boot/efi)."""
     have = set()
     for k, p in devices(d).values():
         u = ((p if p is not None else k).get("content") or {}).get("uuid")
@@ -216,6 +219,7 @@ def fstab_ids(d, clones, notes):
                 continue
             p["content"]["uuid"] = u
             p["_bko_fstab"] = True
+            e["resolves_to"] = p["name"]
             have.add(u.lower())
             notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
                          f"the disk missing when the backup was made")
@@ -434,7 +438,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
 
     if not found:
         return 3
-    fstab_ids(d, clones, notes)
+    fstab_ids(healed, clones, notes)
     for c in clones.values():
         c.finish(notes)
         storage(healed).setdefault("disks", []).append(c.disk)

@@ -136,8 +136,10 @@ never printed) nor in what the run printed, and that each run overlay holds no w
       stand-in token imported by a preparing boot), three wrong passphrases
       (LUKS_GUEST_DIR), an md RAID5 that won't start without --force (rocky10-raid5,
       disks 0 and 1 left out), an ext4 nothing mounts (an extra disk beside LUKS_GUEST_DIR),
-      ESP copies over a root whose own /run holds a file (ubuntu26-raid, written by a
-      preparing boot: no tmpfs over it, the copies left to coverage)
+      ESP copies with nowhere to go (ubuntu26-raid, its root given its own /run/bko-esp by
+      a preparing boot: the copies left to coverage); and one PASS beside them: a file in
+      the root's own /run (ubuntu26-raid; E2's copies come from the stick, nothing is
+      mounted over the root's /run), the file in the snapshot with the copies
   Q39 the passphrase on the serial console: menu item 5 (this checkout's scripts put in
       first), the passphrase asked before the password with no keyboard note on ttyS0,
       PASS; then a --dry-run on tty3: the keyboard note right before the passphrase
@@ -3019,7 +3021,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
               drop: tuple[int, ...] = (), keys: str = "file", feed: str = "printf 'YES\\n'", expect: str = "PASS",
               refusal: str | None = None, prep=None, extra: list[list[str]] | None = None, label: str | None = None,
               want_extra: tuple[str, ...] = (), secrets: list[tuple[str, bytes]] | None = None,
-              during=None, stick_base: str | None = None) -> tuple[dict, str]:
+              during=None, stick_base: str | None = None, absent: str = "") -> tuple[dict, str]:
     """One bko-stick-backup run (a first run, on a fresh stick) over GUEST's disks (DROP: left
     out of the VM), its expected end EXPECT (PASS, PARTIAL or REFUSED, then REFUSAL's regex in
     what it printed).  KEYS: "file" (each passphrase file as --key-file NAME=/run/sbk-keys/NAME),
@@ -3029,7 +3031,8 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
     the logs as the guest's passphrases are.  DURING(vm, names), if given, runs before the
     backup, after the disks are hashed (Q40's baseline).  STICK_BASE: the stick's base
     (default stick-base.qcow2); the stick's overlay is TAG-stick.qcow2 (stack_tag), kept
-    until the case's files go.  Returns partition 4's FACTS (empty after a refusal) and the output."""
+    until the case's files go.  ABSENT: a path FACTS looks for in the snapshot (its "absent").
+    Returns partition 4's FACTS (empty after a refusal) and the output."""
     w = a.work
     gdir = gdir or os.path.join(a.vms, guest)
     who = stack_who(guest, drop, label)
@@ -3064,7 +3067,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
                   and after == before, f"{who}: every attached disk hashes the same before and after (sha256 in the stick)")
         closed_checks(vm, res, case, who, state)
         if expect != "REFUSED":
-            facts = get_facts(vm, case, who)
+            facts = get_facts(vm, case, who, absent=absent)
             facts_checks(res, case, who, facts, expect, want_extra)
             save_repo(vm, who)
     finally:
@@ -3245,9 +3248,12 @@ echo "sb $(lsblk -dnro SERIAL /dev/$n) $(cat /sys/class/block/${d#/dev/}/start)"
 [ "${lr:-0}" != 0 ] && echo "logtree $d"
 """
 # A file in the root filesystem's own /run (under the tmpfs a running system mounts
-# there): ubuntu26-raid's root LV mounted read-write on a stick, a file written, unmounted
-# cleanly.  source open won't put its tmpfs for the ESP copies over it (it would hide the
-# file from the backup), so the copies are left to coverage: refused, nothing written.
+# there): ubuntu26-raid's root LV mounted read-write on a stick, a file written ($MORE: and
+# more), unmounted cleanly.  Since E2 the ESP copies are mounted on the stick and backed up
+# as /run/bko-esp/PARTUUID, nothing over the root's /run: backed up, the file with it.  With
+# MORE making the root's own /run/bko-esp (the copies would mix with it), source open leaves
+# the copies to coverage: refused, nothing written (E2's fallback; a root with no /run the
+# same, holt's esp_copies_without_run_or_beside_the_roots_own_bko_esp).
 ROOT_RUN_FILE = r"""mdadm --assemble --scan >/dev/null 2>&1
 vgchange -ay --devicesfile "" >/dev/null 2>&1
 r=
@@ -3258,10 +3264,11 @@ for lv in $(lsblk -lnpo NAME,FSTYPE,TYPE | awk '$2 == "ext4" && $3 == "lvm" { pr
     umount /mnt/q38
 done
 [ -n "$r" ] || { echo "no root LV"; lsblk -f; exit 1; }
-echo bko-q38 >/mnt/q38/run/bko-q38-onrun && sync && umount /mnt/q38 || exit 1
+echo bko-q38 >/mnt/q38/run/bko-q38-onrun $MORE && sync && umount /mnt/q38 || exit 1
 vgchange -an --devicesfile "" >/dev/null 2>&1; mdadm --stop --scan >/dev/null 2>&1
 echo "onrun $r"
 """
+ROOT_RUN_ESP = "&& mkdir /mnt/q38/run/bko-esp && echo bko-q38 >/mnt/q38/run/bko-esp/bko-q38-own"
 # D5: every keyslot bound to a TPM2 token (systemd-cryptenroll's kind), the passphrase
 # keyslots too: no keyslot a passphrase may open, by the opener's rule.  The token is a
 # stand-in (no TPM sealed it); imported with the external token plugins off, so that
@@ -3285,8 +3292,9 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     tree (fedora44, the same after an fsync); every keyslot TPM-bound (LUKS_GUEST_DIR); three
     wrong passphrases (LUKS_GUEST_DIR); an md RAID5 that won't start without --force
     (rocky10-raid5, disks 0 and 1 left out); a filesystem nothing mounts (LUKS_GUEST_DIR with
-    an ext4 disk beside it); ESP copies whose tmpfs would hide a file in the root's own /run
-    (ubuntu26-raid)."""
+    an ext4 disk beside it); ESP copies with nowhere to go, the root having its own
+    /run/bko-esp (ubuntu26-raid, E2's fallback).  And a PASS: a file in the root's own /run
+    (ubuntu26-raid), in the snapshot with the ESP copies (E2: nothing over the root's /run)."""
     case, w = "Q38", a.work
     luks = os.path.abspath(a.luks_dir)
     lg = os.path.basename(luks.rstrip("/"))
@@ -3321,10 +3329,21 @@ def q38(a: argparse.Namespace, res: Results) -> None:
               extra=[bkos(9, ext, "raw")])
     res.check(case, spike().sha256(ext) == ext_before, f"{lg}-uncovered: the ext4 disk hashes the same on the host")
     JANITOR.done((case,), "q38-*.raw")
-    stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-onrun", expect="REFUSED",
-              refusal=r"the installed system doesn't mount /dev/.*?, so it wouldn't be backed up; "
+    # E2's fallback: the root's own /run/bko-esp, so the ESP copies (vfat) have nowhere to go.
+    stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-ownesp", expect="REFUSED",
+              refusal=r"the installed system doesn't mount /dev/\S+ \(vfat\), so it wouldn't be backed up; "
                       r"bko-stick-backup backs up only what the installed system mounts",
-              prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-onrun", b, ROOT_RUN_FILE, "onrun", cut=False))
+              prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-ownesp", b,
+                                       ROOT_RUN_FILE.replace("$MORE", ROOT_RUN_ESP), "onrun", cut=False))
+    # E2: a file in the root's own /run is backed up, the ESP copies beside it.
+    facts, out = stack_run(a, res, case, "ubuntu26-raid", label="ubuntu26-raid-onrun", want_extra=("esp_copy",),
+                           absent="/run/bko-q38-onrun",
+                           prep=lambda b: prep_boot(a, res, case, "ubuntu26-raid-onrun", b,
+                                                    ROOT_RUN_FILE.replace("$MORE", ""), "onrun", cut=False))
+    if out:
+        res.check(case, facts.get("absent") is False, "ubuntu26-raid-onrun: the root's /run/bko-q38-onrun is in the snapshot")
+        res.check(case, re.search(r"^Also backed up, since the machine boots from it: /dev/\S+ at /run/bko-esp/", out, re.M)
+                  is not None, "ubuntu26-raid-onrun: the ESP copies backed up at /run/bko-esp")
 
 
 def q39(a: argparse.Namespace, res: Results) -> None:

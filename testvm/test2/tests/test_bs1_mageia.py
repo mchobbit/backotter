@@ -292,7 +292,8 @@ class CurrentImage(Base):
         exe(self.bin / "uname", "#!/bin/sh\necho 6.18.60-desktop-1.mga10\n")
         (self.t / "machine-id").write_text("0123456789abcdef0123456789abcdef\n")
         lib = function(LUKS, "lk_current_image", moves=[('"/boot/', f'"{self.t}/boot/'), ("/etc/machine-id", f"{self.t}/machine-id")])
-        r = self.bash(f"lk_sdbootutil() {{ return 1; }}\n{lib}\nlk_current_image\n")
+        # Not KaOS (whose image lk_current_image takes first, LK_BOOT's).
+        r = self.bash(f"lk_sdbootutil() {{ return 1; }}\nlk_kaos() {{ return 1; }}\nLK_BOOT=/boot\n{lib}\nlk_current_image\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), f"{self.t}/boot/initrd-6.18.60-desktop-1.mga10.img")
 

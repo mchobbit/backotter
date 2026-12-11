@@ -101,17 +101,16 @@ class KaosImages(unittest.TestCase):
     def test_current_image_before_a_stray_one(self):
         # An image named after the running kernel, as lk_current_image looks
         # for first elsewhere: on KaOS, Limine's initramfs-linux.img wins.
-        # Needs a real one in /boot (this host's), as the paths are fixed.
-        strays = sorted(Path("/boot").glob("initrd.img-*")) + sorted(Path("/boot").glob("initramfs-*.img"))
-        strays = [p for p in strays if p.is_file()]
-        if not strays:
-            self.skipTest("no /boot/initrd.img-K or initramfs-K.img on this host")
-        p = strays[0]
-        k = p.name[len("initrd.img-"):] if p.name.startswith("initrd.img-") else p.name[len("initramfs-"):-len(".img")]
-        exe(self.bin / "uname", f"#!/bin/sh\necho '{k}'\n")
-        self.assertEqual(self.sh("lk_current_image"), (0, f"{self.img}\n"))
-        self.osrel.write_text("ID=arch\n")
-        self.assertEqual(self.sh("lk_current_image"), (0, f"{p}\n"))
+        # The fixed candidates under LK_CUR_ROOT, a stray one planted there.
+        for name in (f"initrd.img-{KVER}-none", f"initramfs-{KVER}-none.img"):
+            with self.subTest(name=name):
+                p = self.boot / name
+                p.write_text("stray\n")
+                self.osrel.write_text("ID=kaos\n")
+                self.assertEqual(self.sh(f'LK_CUR_ROOT="{self.t}"; lk_current_image'), (0, f"{self.img}\n"))
+                self.osrel.write_text("ID=arch\n")
+                self.assertEqual(self.sh(f'LK_CUR_ROOT="{self.t}"; lk_current_image'), (0, f"{p}\n"))
+                p.unlink()
 
     def test_remake_by_the_hook(self):
         exe(self.hook, f'#!/bin/sh\necho hook >>"{self.log}"\necho new >"{self.img}"\necho new >"{self.fb}"\n')

@@ -39,8 +39,38 @@ fn run_script(
     tmp: &std::path::Path,
     path: Option<&str>,
 ) -> std::process::Output {
+    run_script_in(&["/bin/sh"], script, bin, root, tmp, path)
+}
+
+/// The shells a script is tried in where the shell matters (traps): /bin/sh
+/// (dash on Debian), and bash and busybox sh where they are installed.
+fn shells() -> Vec<Vec<&'static str>> {
+    let mut v = vec![vec!["/bin/sh"]];
+    for sh in [vec!["bash"], vec!["busybox", "sh"]] {
+        let ok = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            v.push(sh);
+        }
+    }
+    v
+}
+
+/// `run_script` by the shell SH (its program and arguments before -c).
+fn run_script_in(
+    sh: &[&str],
+    script: &str,
+    bin: &str,
+    root: &std::path::Path,
+    tmp: &std::path::Path,
+    path: Option<&str>,
+) -> std::process::Output {
     std::fs::create_dir_all(tmp).unwrap();
-    std::process::Command::new("/bin/sh")
+    std::process::Command::new(sh[0])
+        .args(&sh[1..])
         .args(["-c", script])
         .env("R", root)
         .env("TMPDIR", tmp)
@@ -373,7 +403,7 @@ fn dracut_rebuild_keeps_resume() {
     std::fs::remove_file(&conf).unwrap();
     let failing = fakes(
         t.path(),
-        &[("dracut-rebuild", "exit 4".into()), ("lsinitrd", lsinitrd)],
+        &[("dracut-rebuild", "exit 4".into()), ("lsinitrd", lsinitrd.clone())],
     );
     let was = age(&confd);
     assert_eq!(
@@ -382,6 +412,32 @@ fn dracut_rebuild_keeps_resume() {
     );
     assert!(!conf.exists());
     assert_eq!(mtime(&confd), was);
+    // A TERM while dracut-rebuild runs: the drop-in still goes and the
+    // mtime comes back (an EXIT trap, which dash runs on no fatal signal),
+    // the status 143, in each shell.
+    let killed = fakes(
+        t.path(),
+        &[
+            (
+                "dracut-rebuild",
+                "cat \"$R\"/etc/dracut.conf.d/*.conf; kill -TERM $PPID; echo rebuilt".into(),
+            ),
+            ("lsinitrd", lsinitrd),
+        ],
+    );
+    for sh in shells() {
+        let was = age(&confd);
+        let o = run_script_in(&sh, &script, &killed, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(143), "{sh:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "add_dracutmodules+=\" resume \"\nrebuilt\n",
+            "{sh:?}"
+        );
+        assert!(!conf.exists(), "{sh:?}");
+        assert_eq!(mtime(&confd), was, "{sh:?}");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{sh:?}");
+    }
 }
 
 /// `UPDATE_INITRAMFS_RESUME`: the resume device a restored image's
@@ -1823,13 +1879,14 @@ fn kaos_dracut_remakes_both_images() {
          -rw-r--r--   1 root     root          512 Oct 19 06:31 usr/lib/dracut/hooks/resume\n\
          ========================================================================\n"
     );
-    let lsinitrd = format!("[ \"$1\" = -f ] && exit 1\ncat <<'EOF'\n{listing}EOF\n");
+    // Its 95resume.conf isn't even asked for (lsinitrd -f).
+    let lsinitrd = |listing: &str| format!("[ \"$1\" = -f ] && {{ touch \"$R/asked-f\"; exit 1; }}\ncat <<'EOF'\n{listing}EOF\n");
     // dracut: its arguments and the drop-in printed, the image (the first
     // non-option argument) written.
     let dracut = "echo \"dracut $*\"; [ ! -e \"$R/etc/dracut.conf.d/zz-bko-holt-keep.conf\" ] || cat \"$R/etc/dracut.conf.d/zz-bko-holt-keep.conf\"; \
                   for a; do case $a in -*) ;; *) echo new > \"$a\"; exit 0 ;; esac; done\n"
         .to_string();
-    let bin = fakes(t.path(), &[("dracut", dracut.clone()), ("lsinitrd", lsinitrd)]);
+    let bin = fakes(t.path(), &[("dracut", dracut.clone()), ("lsinitrd", lsinitrd(&listing))]);
     // No hook script, one kernel (and an extramodules dir without kernel/).
     old(&img);
     old(&fb);
@@ -1852,10 +1909,11 @@ fn kaos_dracut_remakes_both_images() {
     assert!(!conf.exists());
     assert_eq!(mtime(&confd), dir_mtime);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    assert!(!r.join("asked-f").exists());
     // Without the hook, linux's files must all be there: no vmlinuz-linux
-    // (or no fallback image) means these aren't the names, and nothing is
-    // made.
-    for gone in [&vmlinuz, &fb] {
+    // (or no fallback image, or no image) means these aren't the names,
+    // and nothing is made.
+    for gone in [&vmlinuz, &fb, &img] {
         old(&img);
         old(&fb);
         old(&vmlinuz);
@@ -1869,10 +1927,16 @@ fn kaos_dracut_remakes_both_images() {
         );
         assert_eq!(String::from_utf8_lossy(&o.stdout), "");
         assert!(!gone.exists());
-        assert_eq!(std::fs::read_to_string(&img).unwrap(), "old");
+        for x in [&img, &fb] {
+            if x != gone {
+                assert_eq!(std::fs::read_to_string(x).unwrap(), "old");
+            }
+        }
         assert!(!conf.exists());
         assert_eq!(mtime(&confd), dir_mtime);
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
+    old(&img);
     old(&fb);
     old(&vmlinuz);
     // Two kernels and no hook: which one vmlinuz-linux is can't be told.
@@ -1916,7 +1980,7 @@ fn kaos_dracut_remakes_both_images() {
     age(&confd);
     // An image lsinitrd can't read (or mkinitcpio's, without dracut): no
     // drop-in at all, dracut.conf.d untouched.
-    let bare = fakes(t.path(), &[("dracut", dracut), ("lsinitrd", "exit 1".into())]);
+    let bare = fakes(t.path(), &[("dracut", dracut.clone()), ("lsinitrd", "exit 1".into())]);
     let o = run_script(&script, &bare, &r, &tmp, None);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n");
@@ -1928,6 +1992,80 @@ fn kaos_dracut_remakes_both_images() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n# theirs\n");
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), "# theirs\n");
     std::fs::remove_file(&conf).unwrap();
+    age(&confd);
+    // A dangling symlink of that name is someone's too: left, no drop-in.
+    std::os::unix::fs::symlink("nowhere.conf", &conf).unwrap();
+    age(&confd);
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n");
+    assert!(conf.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
+    assert_eq!(mtime(&confd), dir_mtime);
+    std::fs::remove_file(&conf).unwrap();
+    // dracut.conf.d there but not a directory: no drop-in, nothing made
+    // or changed, and the step goes on.
+    std::fs::remove_dir(&confd).unwrap();
+    std::fs::write(&confd, "not a dir\n").unwrap();
+    let etc_mtime = age(&etc);
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n");
+    assert_eq!(std::fs::read_to_string(&confd).unwrap(), "not a dir\n");
+    assert_eq!(mtime(&etc), etc_mtime);
+    std::fs::remove_file(&confd).unwrap();
+    std::fs::create_dir_all(&confd).unwrap();
+    age(&confd);
+    // dracut sources the drop-in as bash: a module name outside
+    // [A-Za-z0-9_-] (a quote here) fails the step before anything is
+    // written or run.
+    let bad = format!("lib/modules/{k}/kernel/fs/x\"y.ko.zst");
+    touch(&r, std::slice::from_ref(&bad));
+    let evil = fakes(
+        t.path(),
+        &[("dracut", dracut.clone()), ("lsinitrd", lsinitrd(&listing.replace(&format!("lib/modules/{k}/kernel/drivers/gone.ko.zst"), &bad)))],
+    );
+    old(&img);
+    old(&fb);
+    let o = run_script(&script, &evil, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has a name outside [A-Za-z0-9_-]"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "old");
+    assert!(!conf.exists());
+    assert_eq!(mtime(&confd), dir_mtime);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    std::fs::remove_file(r.join(&bad)).unwrap();
+    // A TERM while the hook runs (the shell's own, after the hook): the
+    // drop-in still goes and the mtimes come back, by the EXIT trap (dash
+    // runs none on a fatal signal), the status 143; dracut.conf.d there,
+    // or made for the drop-in; in each shell.
+    set_hook(&format!(
+        "echo hook; cat {c} 2>/dev/null; kill -TERM $PPID; echo new > {i}; echo new > {f}",
+        c = conf.display(),
+        i = img.display(),
+        f = fb.display()
+    ));
+    for sh in shells() {
+        for made in [false, true] {
+            if made {
+                std::fs::remove_dir(&confd).unwrap();
+            }
+            let (etc_mtime, dir_mtime) = (age(&etc), (!made).then(|| age(&confd)));
+            let o = run_script_in(&sh, &script, &bin, &r, &tmp, None);
+            assert_eq!(o.status.code(), Some(143), "{sh:?}: {}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(String::from_utf8_lossy(&o.stdout), format!("hook\n{keep}"), "{sh:?}");
+            assert!(!conf.exists(), "{sh:?}");
+            assert_eq!(confd.exists(), !made, "{sh:?}");
+            assert_eq!(dir_mtime.map(|_| mtime(&confd)), dir_mtime, "{sh:?}");
+            assert_eq!(mtime(&etc), etc_mtime, "{sh:?}");
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{sh:?}");
+            std::fs::create_dir_all(&confd).unwrap();
+        }
+    }
     age(&confd);
     // Its first dracut failed, its last didn't (the script's status is the
     // last command's): the old image is caught.

@@ -150,6 +150,9 @@ LK_BOOSTER_KEY=/backshot1-key
 LK_BUSYBOX=/usr/bin/busybox
 LK_MODULES_DIR=/lib/modules
 LK_BOOT=/boot
+# lk_current_image's fixed candidates (/boot/initramfs-K.img and the like)
+# are under this root: empty, the system's; a directory for tests.
+LK_CUR_ROOT=
 # KaOS (docs/design/kaos.md): os-release, and linux's pacman hook script
 # (99-linux.hook's), which makes the two images Limine's entries boot.
 LK_OS_RELEASE=/etc/os-release
@@ -503,6 +506,7 @@ lk_current_image() {
     # Mageia's dracut writes /boot/initrd-K.img (docs/design/mageia.md).
     for f in "/boot/initramfs-$k.img" "/boot/initrd.img-$k" "/boot/initrd-$k" "/boot/initrd-$k.img" \
              "/efi/$mid/$k/initrd" "/boot/efi/$mid/$k/initrd" "/boot/$mid/$k/initrd"; do
+        f=${LK_CUR_ROOT-}$f
         [[ -f $f ]] && { echo "$f"; return 0; }
     done
     return 1

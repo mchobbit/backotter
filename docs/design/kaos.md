@@ -274,11 +274,20 @@ system):
   whatever the outcome, the drop-in is removed and `dracut.conf.d` gets back
   its mtime. If `dracut.conf.d` did not exist, it is made, then removed,
   and `/etc` gets back its mtime. A drop-in of that name that the system
-  already has is left alone. `95resume.conf` is not carried over: both
-  commands use `--no-hostonly-cmdline`, so `resume=` comes from
-  `limine.conf`, as on the source. With an image `lsinitrd` cannot read (or
-  mkinitcpio without dracut), no drop-in is written. The mark and the
-  temporary files are removed on every exit path (an EXIT trap).
+  already has is left alone, a dangling symlink included, and so is a
+  `dracut.conf.d` that is not a directory: no drop-in then. dracut sources
+  the drop-in as bash, so a module name outside `[A-Za-z0-9_-]` fails the
+  step before anything is written. `95resume.conf` is not carried over,
+  nor read: both commands use `--no-hostonly-cmdline`, so `resume=` comes
+  from `limine.conf`, as on the source. With an image `lsinitrd` cannot
+  read (or mkinitcpio without dracut), no drop-in is written. The drop-in
+  (with the mtimes put back), the mark and the temporary file are removed
+  on every exit path, a signal's too: an EXIT trap runs the cleanup at most
+  once, and HUP, INT and TERM exit with 129, 130 and 143, since dash runs
+  no EXIT trap on a fatal signal (unit-tested under dash, bash and busybox
+  sh). `DRACUT_REBUILD_RESUME` (EndeavourOS, Garuda) got the same signal
+  handling; `UPDATE_INITRAMFS_RESUME` did not, as its text is in a dozen
+  golden plans.
 - **Limine and the NVRAM entry.** The dump finds Limine by the NVRAM
   entry's `\limine\BOOTX64.EFI` (any `LIMINE` in the loader path; unit
   test in `boot.rs`'s `loader_other_cases`), online or, from the stick, by
@@ -293,7 +302,9 @@ system):
 - **bs1-luks.**
   - `lk_kaos` checks os-release `ID=kaos`.
   - `lk_current_image` returns `/boot/initramfs-linux.img` on KaOS (only
-    there), ahead of any image named after the running kernel.
+    there), ahead of any image named after the running kernel. Its fixed
+    candidates sit under `LK_CUR_ROOT` (empty: the system's), so the unit
+    test plants a stray image in a temporary directory.
   - `lk_remake`, for dracut or mkinitcpio on KaOS, runs `lk_kaos_remake`:
     the hook script, or the two dracut commands, with the same check that
     both images were remade. Without the hook it also needs both images

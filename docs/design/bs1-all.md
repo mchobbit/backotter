@@ -189,6 +189,7 @@ one unpushed commit on 2026-11-17.
 | 45 | SparkyLinux 8.4 Xfce (planned: sparky-bootstrap.sh, a replay of Calamares 3.3.14's encrypted install: 300M ESP, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, initramfs-tools; family A, attended; not rehearsed, needs holt support, [sparky.md](sparky.md)) | none yet | not estimated | to be found | to be found | not estimated |
 | 46 | Xubuntu 26.04.1 LTS (planned: xubuntu-bootstrap.sh, a replay of subiquity's encrypted LVM install: 1075M ESP, 2G ext4 /boot, LUKS -> ubuntu-vg -> ext4 / with /swap.img, shim + GRUB, dracut; family S; not rehearsed, [xubuntu.md](xubuntu.md)) | none yet | not estimated | to be found | to be found | not estimated |
 | 47 | Lubuntu 26.04.1 LTS (planned: lubuntu-bootstrap.sh, a replay of Calamares 3.3.14's encrypted ext4 install: 300M ESP, 4G ext4 /boot, LUKS2 -> ext4 / with a 512M swap file, shim + GRUB, dracut; family S; not rehearsed, [lubuntu.md](lubuntu.md)) | none yet | not estimated | to be found | to be found | not estimated |
+| 48 | Nobara 44 (planned: nobara-bootstrap.sh, a replay of Calamares's default encrypted install: 600M ESP, 2G ext4 /boot, LUKS2 -> LVM root, home, swap and a rollback reserve, ext4, shim + GRUB BLS, dracut; family A until bs1-luks handles rd.luks.options; not rehearsed, needs holt support, [nobara.md](nobara.md)) | none yet | not estimated | to be found | to be found | not estimated |
 
 Each L is the newest run of its stack whose own restore passed, by the
 drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk

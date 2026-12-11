@@ -807,17 +807,41 @@ class Guards(unittest.TestCase):
         files = re.search(r'^WRITE_FILES="([^"]*)"', TEXT, re.M | re.S).group(1).split()
         dirs = re.search(r'^WRITE_DIRS="([^"]*)"', TEXT, re.M | re.S).group(1).split()
         for f in ("root/.ssh/authorized_keys", "etc/fstab", "etc/hostname", "etc/sddm.conf", "etc/plasmalogin.conf",
-                  "etc/mkinitcpio.conf", "etc/default/grub", "crypto_keyfile.bin", "etc/resolv.conf"):
+                  "etc/mkinitcpio.conf", "etc/default/grub", "crypto_keyfile.bin"):
             self.assertIn(f, files)
-        for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "boot/efi"):
+        for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "boot/efi", "var/lib/dbus", "var/lib/urandom",
+                  "var/lib/systemd"):
             self.assertIn(d, dirs)
+        self.assertEqual(quoted("REPLACE_FILES"), "$ENTROPY_FILES etc/machine-id var/lib/dbus/machine-id etc/resolv.conf")
+        self.assertFalse(set(files) & {"etc/machine-id", "var/lib/dbus/machine-id", "etc/resolv.conf"}
+                         | set(files) & set(quoted("ENTROPY_FILES").split()))
         self.assertIn('realpath -m -- "$T/$f"', TEXT)
+        self.assertIn('realpath -m -- "$T/$d"', TEXT)
         # After unpackfs, inside shellprocess (each vendor step), after the
         # packages module, and before BackShot1's writes.
         self.assertEqual(len(re.findall(r"^ *check_writes$", TEXT, re.M)), 4)
         last = [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)][-1]
         self.assertLess(TEXT.index("shellprocess remove-livecd"), last)
         self.assertLess(last, TEXT.index('echo "$HOST" >"$T/etc/hostname"'))
+
+    def test_replaced_files_are_removed_before_they_are_made(self):
+        # REPLACE_FILES' own links aren't checked: each is rm -f'd (which
+        # doesn't follow the link) before anything makes it anew, and nothing
+        # out here touches it through a link before that.
+        code = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        ent_rm = code.index('for f in $ENTROPY_FILES; do rm -f "$T/$f"; done')
+        self.assertLess(ent_rm, code.index('head -c "$eb" /dev/urandom >"$T/$f"'))
+        mid_rm = code.index('rm -f "$T/var/lib/dbus/machine-id" "$T/etc/machine-id"')
+        self.assertLess(mid_rm, code.index('live systemd-machine-id-setup --root="$TL"'))
+        self.assertLess(mid_rm, code.index("in_root ln -sf /etc/machine-id /var/lib/dbus/machine-id"))
+        res_rm = code.index('rm -f "$T/etc/resolv.conf"')
+        self.assertLess(res_rm, code.index('cp -P --preserve=mode "$L/etc/resolv.conf" "$T/etc/resolv.conf"'))
+        for f in ("etc/machine-id", "var/lib/dbus/machine-id", "etc/resolv.conf"):
+            uses = [l.strip() for l in code.splitlines() if f"$T/{f}" in l]
+            for l in uses:
+                self.assertRegex(l, r"^(rm -f |cp -P |\[\[ -s \$T/etc/machine-id \]\])", (f, l))
+        for f in quoted("ENTROPY_FILES").split():
+            self.assertNotIn(f"$T/{f}", code)
 
     def test_rehearsal_passphrase_never_on_a_command_line(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
@@ -831,6 +855,86 @@ class Guards(unittest.TestCase):
             if other != QEMU:
                 self.assertNotRegex(other.read_text(), rf"^PORT=\$\{{\d:-{port}\}}", other.name)
         self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
+
+
+@unittest.skipUnless(subprocess.run(["realpath", "-m", "/x/y"], capture_output=True).returncode == 0,
+                     "no realpath -m (GNU coreutils) here")
+class CheckWrites(unittest.TestCase):
+    """check_writes on a tree: the image's own absolute D-Bus link passes; a
+    link that a write from out here would follow out of the target, or a
+    parent directory that climbs out, stops the run."""
+
+    LISTS = "".join(re.search(rf'^{n}="[^"]*"\n', TEXT, re.M | re.S).group(0)
+                    for n in ("WRITE_FILES", "REPLACE_FILES", "WRITE_DIRS"))
+
+    def tree(self):
+        t = Path(tempfile.mkdtemp(prefix="pearos-target-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        for d in ("etc/default", "etc/ssh", "etc/X11/xorg.conf.d", "etc/NetworkManager/system-connections", "root/.ssh",
+                  "var/lib/dbus", "var/lib/systemd", "boot/efi"):
+            (t / d).mkdir(parents=True)
+        for f in ("etc/fstab", "etc/sddm.conf", "etc/default/grub", "etc/resolv.conf", "etc/machine-id"):
+            (t / f).write_text("")
+        # As the image has it (Arch's dbus), and as machineid leaves it.
+        os.symlink("/etc/machine-id", t / "var/lib/dbus/machine-id")
+        return t
+
+    def run_check(self, t, lists=LISTS):
+        script = (f"set -euo pipefail\n{function('die')}KERNEL_PKG={pinned('KERNEL_PKG')}\n"
+                  f"ENTROPY_FILES=\"{quoted('ENTROPY_FILES')}\"\n{lists}T={t}\nTR=$(realpath \"$T\")\n"
+                  f"{function('check_writes')}check_writes; echo fine")
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout, r.stderr
+
+    def test_image_links_pass(self):
+        t = self.tree()
+        self.assertEqual(self.run_check(t)[:2], (0, "fine\n"))
+        # Links that are removed before they are made anew, or that stay
+        # inside: none is followed out of the target.
+        os.unlink(t / "etc/resolv.conf")
+        os.symlink("/run/systemd/resolve/stub-resolv.conf", t / "etc/resolv.conf")
+        os.unlink(t / "etc/machine-id")
+        os.symlink("/run/machine-id", t / "etc/machine-id")
+        os.symlink("/var/lib/systemd/random-seed", t / "var/lib/systemd/random-seed")
+        os.symlink("../usr/share/x.conf", t / "etc/plasmalogin.conf")
+        os.symlink("ssh", t / "etc/ssh2")
+        self.assertEqual(self.run_check(t)[:2], (0, "fine\n"))
+
+    def test_escapes_refused(self):
+        for path, target, want in (
+                ("etc/sddm.conf", "/etc/sddm.conf", "the image's /etc/sddm.conf resolves to /etc/sddm.conf"),
+                ("etc/fstab", "../../../../../../../../../../etc/fstab", "the image's /etc/fstab resolves to /etc/fstab"),
+                ("etc/default/grub", "/etc/default/grub", "the image's /etc/default/grub resolves to"),
+                ("etc/ssh", "/etc/ssh", "the image's /etc/ssh/ssh_host_ed25519_key resolves to /etc/ssh/"),
+                ("root/.ssh", "/root/.ssh", "the image's /root/.ssh/authorized_keys resolves to /root/.ssh/"),
+                # A replaced file's directory is followed: the rm and the
+                # write would land out there.
+                ("var/lib/dbus", "/var/lib/dbus", "the image's /var/lib/dbus"),
+                ("var/lib/systemd", "../../../../../../../../../../var/lib/systemd", "the image's /var/lib/systemd"),
+                ("etc", "/etc", "the image's /etc/")):
+            t = self.tree()
+            p = t / path
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            elif p.exists() or p.is_symlink():
+                p.unlink()
+            os.symlink(target, p)
+            rc, out, err = self.run_check(t)
+            self.assertEqual((rc, out), (1, ""), (path, target, err))
+            self.assertIn(want, err, (path, target))
+            self.assertIn("outside the target", err, (path, target))
+
+    def test_replaced_files_directory_message(self):
+        t = self.tree()
+        shutil.rmtree(t / "var/lib/dbus")
+        os.symlink("/var/lib/dbus", t / "var/lib/dbus")
+        # WRITE_DIRS lists it too, and is checked first; without that entry
+        # the REPLACE_FILES check still stops it.
+        lists = self.LISTS.replace(" var/lib/dbus var/lib/urandom", " var/lib/urandom")
+        self.assertNotEqual(lists, self.LISTS)
+        rc, out, err = self.run_check(t, lists)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("the image's /var/lib/dbus (holding /var/lib/dbus/machine-id) resolves to /var/lib/dbus, outside the target", err)
 
 
 class RehearsalBs1(unittest.TestCase):

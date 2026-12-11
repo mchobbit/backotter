@@ -82,6 +82,13 @@ INTENDED: dict[str, list[tuple[str, str]]] = {
     "arch-gptauto": [E3, (r"^boot(/.*)?$", "H3: the gpt-auto ESP's masks (fmask=0177,dmask=0077 on systemd 262)")],
 }
 
+# What a change to `source open` itself changes in the source's dump as OLD and NEW open it
+# (boot O or --backup-by-each's src-oldopen against src): DIFF line regexes, by guest.
+INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
+    "arch-gptauto": [(r"^DIFF storage\.mounts\.\d+\.super_options: \"[^\"]*\bfmask=0077,dmask=0077\b[^\"]*\" -> "
+                      r"\"[^\"]*\bfmask=0177,dmask=0077\b", "H3: the gpt-auto ESP mounted with systemd 262's masks")],
+}
+
 
 def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S ") + msg, flush=True)
@@ -510,6 +517,15 @@ def compare(a: argparse.Namespace) -> int:
             lines = [ln for ln in lines if ln not in pre]
             for ln in same[:20]:
                 print(f"     pre-existing (the old restore's too) {ln[:250]}")
+        if name == "dump src oldopen newopen":
+            # The opener's own change (INTENDED_OPEN): the source's mounts as each opener mounted them.
+            rx = [(re.compile(r), why) for r, why in INTENDED_OPEN.get(g, [])]
+            meant = [(ln, next((why for r, why in rx if r.search(ln)), None)) for ln in lines]
+            res["dumps"][name]["intended"] = [ln for ln, why in meant if why]
+            for ln, why in meant:
+                if why:
+                    print(f"     intended ({why}) {ln[:250]}")
+            lines = [ln for ln, why in meant if not why]
         check(name, not lines and md[0] == md[1], f"judge.py {x} {y} (normalized): exit {r.returncode}, {len(lines)} DIFF "
               f"line(s); md members and slots {'the same' if md[0] == md[1] else 'DIFFER'} ({len(md[0])} arrays: "
               f"{ {k: v for k, v in md[1].items()} })"[:900])

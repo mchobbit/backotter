@@ -1100,6 +1100,57 @@ first, 4272c2d1 for the retests).
   ubuntu26-raid, then S7: the image round and the Thinkpad runs, each wipe
   only after the user's yes (D7).
 
+### H3 (20261211)
+
+H3: arch-gptauto's gpt-auto ESP was opened with umask=0077, while
+systemd 262 mounts it with fmask=0177,dmask=0077.  The fix is 8149eebe.
+The user approved it on 2026-12-11, provided an fsmeta/judge comparison of
+old against new came first.  That comparison ran on chopin
+(arch-gptauto's only host) from an export of 08fd160e in
+~/backotter-work/stickstacks-h3-wt, under `cmp-run.sh --reserve` as m,
+WEAR_TAG STICKSTACKS:20261211h3:CELL.  No farm claim and no sync-hosts.
+OLD is bko-holt at 4cbd6b5e (sha256 592cd6dd, the same bytes as
+20261210b's build).  NEW is bko-holt at 08fd160e (sha256 6679ab82).  Each
+run's log shows its sha256.  holt-warm mac-main-h3 (copland) passed 1547
+tests with 0 failures.
+
+**PASS.**
+- Judge: `stacks-judge.py --backup-by-each`.  This mode, added in
+  08fd160e and 7ad64937, has OLD and NEW each make their own backup and
+  restore it.  Both backups and both restores PASS; D8 found 0 unexpected
+  of 41776.  fsjudge of the source against NEW: 0 differences.  OLD's
+  restore against NEW's: 0 unexpected, 13 from the boot stage.  The
+  dumps are the same, apart from one intended line: the ESP's
+  super_options (fmask=0077 becomes 0177).  The restored vfat is the
+  same under both, since vfat stores no modes.  H3 changes only what the
+  snapshot records, and what each restore's D8 holds against it.
+- D11 with the judge's backups: OLD's FAILs on mode for 8 paths; NEW's
+  PASSes, 16 paths identical.
+- D11 proper (Q35 with --save-repos, the running side, the compare) with
+  NEW: PASS.  Q35 passed 20 of 20 checks; 16 paths identical.  The ignored
+  differences are atimes and loader/random-seed (f9402018).
+- Q40 --roundtrip-guests arch-gptauto with NEW: PASS.  The restored guest
+  boots, and bs1-manifest --compare finds nothing unexpected.
+
+/boot modes in each snapshot, and in the running system's own backup.
+Every path is owned by 0:0.
+
+| path | OLD | NEW | running |
+|---|---|---|---|
+| boot, EFI, EFI/BOOT, EFI/Linux, EFI/systemd, loader, loader/entries, loader/keys (dirs) | 0700 | 0700 | 0700 |
+| EFI/BOOT/BOOTX64.EFI | 0700 | 0600 | 0600 |
+| EFI/systemd/systemd-bootx64.efi | 0700 | 0600 | 0600 |
+| initramfs-linux.img | 0700 | 0600 | 0600 |
+| vmlinuz-linux | 0700 | 0600 | 0600 |
+| loader/loader.conf | 0700 | 0600 | 0600 |
+| loader/entries.srel | 0700 | 0600 | 0600 |
+| loader/entries/arch.conf | 0700 | 0600 | 0600 |
+| loader/random-seed | 0700 | 0600 | 0600 |
+
+Records are in chopin:~/backotter-work/stickstacks/20261211h3/: judge/,
+d11cmp-{old,new}.*, modes-*.txt, d11-q35/, d11-compare.*, q40/, steps.txt.
+The RAM bulk was deleted after the pass; nothing went to /bkoscratch.
+
 ## Steps
 
 | | What | Done when | est. |

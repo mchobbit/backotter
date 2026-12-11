@@ -82,8 +82,8 @@ class Base(unittest.TestCase):
         return out
 
     def kickstart(self, serial="S7XMNF0Y787118", host="thinkpad", keys="/backshot1/keys",
-                  out="/backshot1/alma/install-20261211-070000"):
-        return self.out(f"kickstart_text {serial} {host} {keys} {out} '{KEY}'")
+                  out="/backshot1/alma/install-20261211-070000", key=""):
+        return self.out(f"kickstart_text {serial} {host} {keys} {out} '{key}'")
 
 
 class Arguments(unittest.TestCase):
@@ -181,7 +181,13 @@ class Pieces(Base):
     def test_installer_cmdline(self):
         out = self.out(f"installer_cmdline {UUID} /backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso")
         self.assertEqual(out, f"inst.stage2=hd:UUID={UUID}:/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso "
-                              "inst.ks=file:/bko-alma.ks inst.text inst.sshd inst.nosave=input_ks quiet\n")
+                              "inst.ks=file:/bko-alma.ks inst.text inst.nosave=input_ks quiet\n")
+        # The installer's sshd takes empty passwords (root and "install",
+        # lorax's runtime-postinstall): only for the rehearsal's opt-in.
+        self.assertNotIn("inst.sshd", out)
+        sshd = self.out(f"installer_cmdline {UUID} /a.iso sshd")
+        self.assertEqual(sshd, f"inst.stage2=hd:UUID={UUID}:/a.iso inst.ks=file:/bko-alma.ks inst.text inst.sshd "
+                               "inst.nosave=input_ks quiet\n")
         # No inst.repo: Anaconda would resolve the drive through blivet,
         # which can't see partitions of a disk that is ISO 9660 as a whole.
         self.assertNotIn("inst.repo", out)
@@ -214,13 +220,13 @@ class Kickstart(Base):
         lines = [line for line in main.splitlines() if line and not line.startswith("#")]
         self.assertEqual(lines, [
             "text",
+            "xconfig --startxonboot",
             "lang en_US.UTF-8",
             "keyboard --vckeymap=us --xlayouts='us'",
             "timezone Europe/Paris --utc",
             "network --bootproto=dhcp --device=link --onboot=on --activate --hostname=thinkpad",
             "rootpw --lock",
             'user --name=tester --gecos="tester" --groups=wheel --lock',
-            f'sshpw --username=root --sshkey "{KEY}"',
             "%include /tmp/bko-alma-storage.ks",
             "reboot",
         ])
@@ -233,6 +239,19 @@ class Kickstart(Base):
         # Nothing of the passphrase, nothing of a password.
         self.assertNotIn("--passphrase", main)
         self.assertNotIn("--password", ks)
+        self.assertNotIn("sshpw", ks)
+
+    def test_installer_sshd_opt_in(self):
+        ks = self.kickstart(key=KEY)
+        self.assertIn(f'\nsshpw --username=root --sshkey "{KEY}"\n%include /tmp/bko-alma-storage.ks\n', ks)
+        # Off unless ALMA_INSTALLER_SSHD=1, and that refused outside a VM.
+        m = re.search(r'^if \[\[ \$\{ALMA_INSTALLER_SSHD:-\} == 1 \]\]; then\n(.*?)^fi$', TEXT, re.M | re.S)
+        self.assertIsNotNone(m)
+        self.assertIn("systemd-detect-virt --vm", m.group(1))
+        self.assertIn("SSHD=sshd", m.group(1))
+        self.assertIn('installer_cmdline "$DRIVE_UUID" "$ISO_PATH" $SSHD', TEXT)
+        self.assertEqual(TEXT.count("ALMA_INSTALLER_SSHD=1 bash"), 0)
+        self.assertEqual(QTEXT.count("ALMA_INSTALLER_SSHD=1 bash"), 1)
 
     def test_scripts_parse(self):
         for head, body in sections(self.kickstart()):
@@ -250,7 +269,7 @@ class Kickstart(Base):
         for want in ("PermitRootLogin prohibit-password", "firewall-offline-cmd --add-service=mdns",
                      "systemctl enable sshd.service avahi-daemon.service", "/root/tester-password", "chpasswd",
                      "SELINUX=enforcing", "for m in systemd crypt lvm", "/boot/loader/entries", "EFI/almalinux/shimx64.efi",
-                     "/root/original-ks.cfg", "BKO-ALMA-POST-OK"):
+                     "/root/original-ks.cfg", "default.target)\")\" = graphical.target", "BKO-ALMA-POST-OK"):
             self.assertIn(want, post)
         logs = s["%post --nochroot --interpreter=/bin/bash"]
         self.assertIn("out=$d'/backshot1/alma/install-20261211-070000'", logs)
@@ -270,9 +289,13 @@ class Kickstart(Base):
             from pykickstart.parser import KickstartParser
             from pykickstart.version import makeVersion, RHEL10
             h = makeVersion(RHEL10); KickstartParser(h).readKickstart("{d}/ks")
-            print(h.autopart.type, h.autopart.encrypted, h.autopart.passphrase, h.rootpw.lock, h.packages.environment)
+            print(h.autopart.type, h.autopart.encrypted, h.autopart.passphrase, h.rootpw.lock, h.packages.environment,
+                  h.xconfig.startX, h.skipx.skipx, len(h.sshpw.sshUserList))
             """)], capture_output=True, text=True)
-        self.assertEqual(r.stdout, "2 True p a#ss True workstation-product-environment\n", r.stderr)
+        # xconfig.startX is what Anaconda's services module turns into
+        # graphical.target (process_kickstart), before text mode's default
+        # (multi-user.target) can apply.
+        self.assertEqual(r.stdout, "2 True p a#ss True workstation-product-environment True False 0\n", r.stderr)
 
 
 class Pre(Base):
@@ -422,7 +445,7 @@ class Rehearsal(unittest.TestCase):
         self.assertRegex(QTEXT, r"\nSIZE=80G +# the target disk\n")
 
     def test_boots_and_bs1(self):
-        order = [QTEXT.index(s) for s in ("vm rescue rescue", "ALMA_NO_EXEC=1 $RUN", "$RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
+        order = [QTEXT.index(s) for s in ("vm rescue rescue", "ALMA_NO_EXEC=1 $RUN", "$SSHD_RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
                                           "vm alma drive", 'python3 "$HERE/backshot1/bs1-qemu.py"')]
         self.assertEqual(order, sorted(order))
         self.assertIn('--port $((PORT + 1)) --luks-typed --luks-monitor', QTEXT)

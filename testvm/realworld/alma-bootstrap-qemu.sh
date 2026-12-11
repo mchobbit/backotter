@@ -34,8 +34,10 @@
 #           still blank); then the real run (BKO-ALMA-KEXEC), and the
 #           installer, watched through Anaconda's virtio log port
 #           (anaconda-rescue.log), until it reboots (QEMU -no-reboot: QEMU
-#           exits).  On a timeout, the installer's /tmp logs over its sshd
-#           (root, the client key) into installer-*.txt.
+#           exits).  The real run has ALMA_INSTALLER_SSHD=1 (the
+#           installer's sshd, reachable only through QEMU's forward on
+#           127.0.0.1; never on the Thinkpad): on a timeout, the installer's
+#           /tmp logs over it (root, the client key) into installer-*.txt.
 #   alma    the disk and the drive, from NVRAM, the passphrase typed on
 #           the keyboard (Plymouth) until root's SSH answers with the fixed
 #           host key; then: the boot finished with no failed unit;
@@ -251,6 +253,8 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 RUN="cd / && bash $P/alma-bootstrap.sh"
+# The installer's sshd: this rehearsal's opt-in (slirp: 127.0.0.1 only).
+SSHD_RUN="cd / && ALMA_INSTALLER_SSHD=1 bash $P/alma-bootstrap.sh"
 ARGS="$P/$(basename "$ISO") $KD $HOST"
 set +e
 out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
@@ -269,7 +273,7 @@ check "the disk is still blank after it, nothing loaded, /run/bko-alma gone" \
 
 t0=$SECONDS
 set +e
-ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$RUN $SERIAL $ARGS'" >"$W/bootstrap.log" 2>&1
+ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$SSHD_RUN $SERIAL $ARGS'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  alma-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"

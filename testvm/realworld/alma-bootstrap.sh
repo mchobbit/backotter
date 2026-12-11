@@ -53,12 +53,25 @@
 # For BackShot1 (%post): root's authorized_keys, PermitRootLogin
 # prohibit-password in sshd_config.d/10-backshot1.conf, the fixed host key,
 # sshd and avahi-daemon enabled, and firewalld's mdns service (so HOSTNAME.local
-# answers before bs1-adopt, which allows it too).  The installer's own sshd
-# (inst.sshd) lets root in with the first authorized key, to watch it; its
-# logs and the result (BKO-ALMA-INSTALL-OK or FAILED) go to the drive, next
-# to the ISO, in install-<time>/.  The kickstart (no passphrase in it) isn't
+# answers before bs1-adopt, which allows it too).  The installer's logs and
+# the result (BKO-ALMA-INSTALL-OK or FAILED) go to the drive, next to the
+# ISO, in install-<time>/.  The kickstart (no passphrase in it) isn't
 # kept on the new system (inst.nosave=input_ks: as a hand install, only
 # /root/anaconda-ks.cfg, which Anaconda writes without passphrases).
+#
+# The installer's sshd (inst.sshd) is off: AlmaLinux's install image
+# (lorax's runtime-postinstall) gives root an empty password and adds
+# "install", UID 0, with an empty password too, and its sshd_config.anaconda
+# has PermitEmptyPasswords yes; sshpw --sshkey locks root ("*") but not
+# "install".  So nothing on the machine's network can log into the
+# installer.  ALMA_INSTALLER_SSHD=1 (the QEMU rehearsal only, refused on
+# bare metal: systemd-detect-virt) turns it on, root by the first authorized
+# key, to fetch the installer's logs on a timeout.
+#
+# Text mode (inst.text, "text") would make Anaconda set multi-user.target as
+# the default target (startup_utils.set_default_target: text mode and no
+# target from the kickstart); "xconfig --startxonboot" sets graphical.target,
+# as a graphical install of Workstation does (gdm at boot).
 #
 # The passphrase: read on the drive by the kickstart's %pre, which writes the
 # storage lines (with it) to /tmp in the installer's RAM; never printed,
@@ -122,14 +135,17 @@ ssh_key() {
 # carry as it is.
 plain_path() { [[ $1 =~ ^/[A-Za-z0-9._/+-]*$ && $1 != *..* ]]; }
 
-# installer_cmdline DRIVE_UUID ISO_PATH: the installer's kernel command line
+# installer_cmdline DRIVE_UUID ISO_PATH [sshd]: the installer's kernel command line
 # (ISO_PATH on the drive, from its root): the DVD's own entry's
 # (inst.stage2=hd:..., quiet), the drive's file system by UUID and the ISO
-# by path, and the kickstart in the initrd; text mode, the installer's sshd,
-# and no copy of the kickstart on the new system.  No inst.repo: the DNF
-# source is then "the installation image mounted by Dracut".
+# by path, and the kickstart in the initrd; text mode, no copy of the
+# kickstart on the new system; the installer's sshd only with "sshd" (the
+# rehearsal).  No inst.repo: the DNF source is then "the installation image
+# mounted by Dracut".
 installer_cmdline() {
-    printf 'inst.stage2=hd:UUID=%s:%s inst.ks=file:/%s inst.text inst.sshd inst.nosave=input_ks quiet\n' "$1" "$2" "$KS_FILE"
+    local sshd=""
+    [[ ${3:-} == sshd ]] && sshd=" inst.sshd"
+    printf 'inst.stage2=hd:UUID=%s:%s inst.ks=file:/%s inst.text%s inst.nosave=input_ks quiet\n' "$1" "$2" "$KS_FILE" "$sshd"
 }
 
 # udev_rule SERIAL_SHORT: the rule that keeps dracut's anaconda module from
@@ -141,10 +157,11 @@ udev_rule() {
     printf 'SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_SERIAL_SHORT}=="%s", ENV{ID_FS_TYPE}=="iso9660", ENV{ID_FS_TYPE}=""\n' "$1"
 }
 
-# kickstart_text SERIAL HOSTNAME KEYS_PATH OUT_PATH SSH_KEY: the kickstart
+# kickstart_text SERIAL HOSTNAME KEYS_PATH OUT_PATH [SSH_KEY]: the kickstart
 # (KEYS_PATH and OUT_PATH on the drive, from its root; OUT_PATH where the
-# logs and RESULT go).  The storage lines come from %pre (%include), which
-# reads the passphrase on the drive.
+# logs and RESULT go; SSH_KEY root's for the installer's sshd, only with
+# ALMA_INSTALLER_SSHD=1, else no sshpw line).  The storage lines come from
+# %pre (%include), which reads the passphrase on the drive.
 kickstart_text() {
     local ks
     ks=$(cat <<'KS'
@@ -153,14 +170,16 @@ kickstart_text() {
 # LVM, "Encrypt my data", the partitions created automatically; root locked,
 # the administrator @USERNAME@.
 text
+# Text mode would leave the new system at multi-user.target; Workstation's
+# installer boots it to gdm.
+xconfig --startxonboot
 lang @LOCALE@
 keyboard --vckeymap=@KEYMAP@ --xlayouts='@KEYMAP@'
 timezone @TZONE@ --utc
 network --bootproto=dhcp --device=link --onboot=on --activate --hostname=@HOST@
 rootpw --lock
 user --name=@USERNAME@ --gecos="@USERNAME@" --groups=wheel --lock
-# The installer's own sshd (inst.sshd): root by this key only.
-sshpw --username=root --sshkey "@SSHKEY@"
+@SSHPW@
 %include /tmp/bko-alma-storage.ks
 
 %packages
@@ -254,6 +273,7 @@ for f in /boot/efi/EFI/almalinux/shimx64.efi /boot/efi/EFI/almalinux/grubx64.efi
 done
 efibootmgr 2>/dev/null | grep -i 'almalinux' || echo "bko-alma %post: (efibootmgr shows no AlmaLinux entry from in here)"
 test ! -e /root/original-ks.cfg || die "/root/original-ks.cfg is there"
+test "$(basename "$(readlink /etc/systemd/system/default.target)")" = graphical.target || die "the default target isn't graphical.target"
 id -nG '@USERNAME@' | tr ' ' '\n' | grep -qx wheel || die "@USERNAME@ isn't in wheel"
 echo "bko-alma %post: $(grep -v '^#' /etc/crypttab); kernel $kver; BKO-ALMA-POST-OK"
 %end
@@ -294,7 +314,13 @@ KS
     ks=${ks//@KEYMAP@/$KEYMAP}
     ks=${ks//@TZONE@/$TZONE}
     ks=${ks//@ENVIRONMENT@/$ENVIRONMENT}
-    ks=${ks//@SSHKEY@/$5}
+    if [[ -n ${5:-} ]]; then
+        local pw="# The installer's own sshd (ALMA_INSTALLER_SSHD=1, the rehearsal): root by this key."
+        pw+=$'\n'"sshpw --username=root --sshkey \"$5\""
+        ks=${ks//@SSHPW@/"$pw"}
+    else
+        ks=${ks//@SSHPW@$'\n'/}
+    fi
     printf '%s\n' "$ks"
 }
 
@@ -364,7 +390,14 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
 check_passphrase "$KEYS/disk-passphrase"
-SSHKEY=$(ssh_key "$KEYS/authorized_keys")
+SSHKEY="" SSHD=""
+if [[ ${ALMA_INSTALLER_SSHD:-} == 1 ]]; then
+    # Root and "install" have empty passwords in the installer: never on a
+    # real network.
+    v=$(systemd-detect-virt --vm 2>/dev/null || true)
+    [[ -n $v && $v != none ]] || die "ALMA_INSTALLER_SSHD=1 is for the QEMU rehearsal only: the installer's sshd takes empty passwords"
+    SSHKEY=$(ssh_key "$KEYS/authorized_keys") SSHD=sshd
+fi
 for t in lsblk findmnt blkid blockdev udevadm sha256sum python3 mount umount; do
     command -v $t >/dev/null || die "this system has no $t"
 done
@@ -442,7 +475,7 @@ if [[ -n $DRIVE_SERIAL ]]; then
     pairs+=("$W/rule/drive.rules" "$UDEV_RULE")
 fi
 initrd_append "$W/initrd.img" "${pairs[@]}"
-CMDLINE=$(installer_cmdline "$DRIVE_UUID" "$ISO_PATH")
+CMDLINE=$(installer_cmdline "$DRIVE_UUID" "$ISO_PATH" $SSHD)
 echo "the installer's command line: $CMDLINE"
 echo "the kickstart's storage (from %pre): ignoredisk --only-use=<serial $SERIAL's disk>, clearpart --all, autopart --type=lvm --encrypted --luks-version=luks2"
 

@@ -65,7 +65,13 @@ The disk is picked by serial twice:
 The kickstart picks what a person picks:
 
 - Workstation (`@^workstation-product-environment`: GNOME, gdm,
-  graphical.target).
+  graphical.target). The kickstart needs `xconfig --startxonboot` for the
+  last part. Anaconda 40.22.3.57 in text mode
+  (`startup_utils.set_default_target`) sets multi-user.target whenever the
+  kickstart sets no target, and that comes before its "a graphical login is
+  installed" check. With `xconfig --startxonboot`, the services module sets
+  graphical.target, as a graphical install does. `%post` checks
+  default.target.
 - The disk; Custom; LVM; "Encrypt my data" (LUKS2); "Click here to create
   them automatically".
 - Europe/Paris, US keyboard, en_US.UTF-8.
@@ -121,11 +127,25 @@ Each of these has a reason:
   - sshd and avahi-daemon enabled;
   - firewalld's `mdns` service, so `HOSTNAME.local` answers before
     bs1-adopt. bs1-adopt adds the same service; doing it twice is harmless.
-- **Watching the install.** `inst.sshd` plus `sshpw --sshkey` let root into
-  the installer with the first authorized key. The logs and a `RESULT` file
+- **Watching the install.** The logs and a `RESULT` file
   (`BKO-ALMA-INSTALL-OK` or `FAILED`) go to the drive, in
   `backshot1/alma/install-<time>/`. The drive stays read-only except for
   that one copy.
+- **No installer sshd on real hardware.** The installer's sshd is not
+  started unless the run opts in. AlmaLinux 10.3's lorax templates
+  (`70-almalinux/runtime-postinstall.tmpl`) do three things:
+  - they blank root's password;
+  - they add `install`, UID 0, with an empty password;
+  - they install `sshd_config.anaconda` with `PermitRootLogin yes` and
+    `PermitEmptyPasswords yes`.
+
+  `sshpw --username=root --sshkey` sets root's hash to `*` (handle-sshpw,
+  before sshd starts) but leaves `install` open. So with `inst.sshd`, anyone
+  on the Thinkpad's network could get a UID-0 shell in the installer.
+  `ALMA_INSTALLER_SSHD=1` adds `inst.sshd` and the `sshpw` line. The script
+  refuses it unless `systemd-detect-virt --vm` names a VM. Only the QEMU
+  rehearsal sets it, so it can fetch the installer's logs on a timeout;
+  there the sshd is reachable only through QEMU's forward on 127.0.0.1.
 - **Checks.** Before rebooting, `%post` checks: SELinux enforcing; the
   crypttab line; dracut's systemd, crypt and lvm modules and crypttab in the
   initramfs; BLS entries and `rd.luks.uuid`; the ESP's files; no
@@ -203,7 +223,8 @@ bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
 ```
 
 - The script prints `BKO-ALMA-KEXEC`, then SSH drops.
-- Anaconda's sshd answers on the Thinkpad's address while it installs.
+- No SSH while Anaconda installs. Watch the screen, or read the drive's
+  `install-<time>/` afterwards.
 - It reboots into AlmaLinux. That first boot needs the passphrase typed
   (Plymouth), as does every boot until bs1-adopt sets up family S.
 

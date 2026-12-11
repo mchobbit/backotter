@@ -215,14 +215,20 @@ neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
 cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
-backup's after its last restore (N5).  Q40 leap16 peaked at 7.4 GiB with the
-bases (2026-12-10); Q41 ubuntu26-zfsmirror at 30.0 GiB when all its backups and
-restores stayed until it ended (it filled cinqcent's RAM disk), and its peak now
-(a backup and a whole restore onto both disks) is still to be measured: each
-guest's is logged when it ends ("WORK_DIR's peak since the mark").  So
-`--reserve 9 8` without --keep-failed for Q5 and Q35-Q40, and with it
-`--reserve D 8` and `--keep-max` D - 9 (`--reserve 17 8 ... --keep-failed
---keep-max 8`), until Q41's peak is known.
+backup's after its last restore (N5).  Each guest's peak is logged when it
+ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
+kept (2026-12-10, chopin and cinqcent): Q5/Q35 6.0 GiB, Q36-Q39 4.4 at most,
+Q42 10.0; Q40 solus49 16.3 (on both hosts), ubuntu26-zfsmirror 13.5,
+ubuntu26-raid 12.4, ubuntu26-luks 10.0, every other guest 8.3 at most; Q41
+ubuntu26-zfsmirror 13.5 and ubuntu26-raid 12.6 (19.2 and 18.4 with 5.8 GiB of
+an earlier failure kept).  So run the stacks cases under
+`cmp-run.sh --reserve 17 8` with `--work-max 17`.  --keep-max counts inside
+--work-max: kept files stay in WORK_DIR while later guests run, so the largest
+later guest's peak plus what is kept must stay under it, and a STOP deletes
+what was kept too.  Keep --keep-max at 2-3 under 17 (3 fits Q41 and every Q40
+guest but solus49, whose 16.3 leaves under 1 GiB: with it in Q40, give
+--keep-max 2 and expect a STOP if a failure was kept before it, or put
+solus49 first, or alone, in --roundtrip-guests), or leave --keep-failed out.
 
 --work-max GIB bounds the run: give it the D of its `cmp-run.sh --reserve D M`
 (cmp-run.sh doesn't pass its figures on).  Once WORK_DIR holds more than that,
@@ -906,7 +912,8 @@ def main() -> int:
                     "in Q35-Q41 only the failed guest's")
     ap.add_argument("--keep-max", type=float, metavar="GIB",
                     help="with --keep-failed, keep no more than GIB of failed files in all (the rest are "
-                    "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve")
+                    "deleted as if passed): bounds WORK_DIR's use under a cmp-run.sh --reserve; "
+                    "kept files count inside --work-max (2-3 under --work-max 17 for the stacks cases)")
     ap.add_argument("--work-max", type=float, metavar="GIB",
                     help="stop the run (every guest killed, every disk image deleted) once WORK_DIR holds "
                     "more than GIB: the D of its cmp-run.sh --reserve D M")

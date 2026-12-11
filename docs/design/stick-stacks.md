@@ -915,11 +915,13 @@ OK; BKO_HOLT is a linux bko-holt built from HEAD, IMG a current image):
    `cmp-run.sh --reserve 17 8 python3
    $HOME/backotter-work/stickstacks-wt/testvm/realworld/stick-backup-qemu.py IMG
    ~/backotter-work/vms/ubuntu26-uefi ~/backotter-work/vms/ubuntu26-luks
-   /mnt/bko-ram/stacks --holt BKO_HOLT --keep-failed --keep-max 8
+   /mnt/bko-ram/stacks --holt BKO_HOLT --work-max 17 --keep-failed --keep-max 2
    --cases Q5,Q35,Q36,Q37,Q38,Q39,Q40,Q41,Q42` (the script by its absolute
    path: cmp-run.sh runs CMD in ~/backotter-work; one guest's files peak at
-   7.4 GiB with the bases, and --keep-failed keeps a failed guest's only,
-   at most --keep-max GiB in all: the script's docstring).
+   up to 16.3 GiB with the bases (Q40 solus49; Q41 13.5, 2026-12-10), and
+   --keep-failed keeps a failed guest's only, at most --keep-max GiB in
+   all; kept files count inside --work-max, so keep --keep-max at 2-3: the
+   script's docstring).
    Each must PASS; besides each case's own checks, look at:
    - Q35: proxmox9 lists each ESP once in boot.esps; ubuntu26-raid has its
      `esp_copy`; vanilla3 `abroot_init`; solus `esp_cbm` (or v1's refusal on
@@ -1064,6 +1066,13 @@ first, 4272c2d1 for the retests).
   reservation and filled cinqcent's /mnt/bko-ram (ENOSPC at 16:50Z; files
   moved to /bkoscratch by hand).  drop1's restored disks stay until the
   guest ends, outside --keep-max.  Another session may have hit ENOSPC then.
+  Fixed by 826948b3 (one backup and one restore at a time, --work-max).
+  The 20261210b reruns measured it: Q41 13.5 GiB with nothing kept (19.2
+  with 5.8 kept, no STOP under --work-max 22), Q40 solus49 16.3, ubuntu26-raid
+  12.4 (chopin qemu1-logs/q4*/run.log; cinqcent qemu2 B3.log, C2.log).
+  --work-max 17 stopped Q41 at 17.1 with 5.9 kept, as designed (the STOP
+  deleted the kept failure).  So `--reserve 17 8 --work-max 17` with
+  --keep-max 2-3, kept files counting inside it (the script's docstring).
 - F12/H1 (needs the user).  STACKS names solus, the farm has solus49 (run
   through a symlink).  solus49 is on plain disks, so v1 refuses its ESP
   nothing mounts and esp_cbm is not reached: the open question in "S4

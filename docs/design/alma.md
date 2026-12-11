@@ -1,0 +1,219 @@
+# AlmaLinux 10 on the Thinkpad, by its own installer
+
+BackShot1 on AlmaLinux needs the Thinkpad (the Lenovo A100) installed the way
+a person installs AlmaLinux: Anaconda, "Encrypt my data", the partitions
+created automatically, no hand-made layout. `testvm/realworld/alma-bootstrap.sh`
+does that, hands-free, from the BackOtter rescue system. Its QEMU rehearsal is
+`alma-bootstrap-qemu.sh`. Its unit tests are
+`testvm/test2/tests/test_alma_bootstrap.py`.
+
+## The release
+
+AlmaLinux 10.3 (x86_64), `AlmaLinux-10.3-x86_64-dvd.iso`:
+
+- Size: 10 824 908 800 bytes.
+- sha256: `f74ae9c4a8e7e3e70147534856ea276f71649d16c70b7d3ec80d0905a7b93982`.
+- Source: `repo.almalinux.org/almalinux/10.3/isos/x86_64/CHECKSUM`.
+- Verified 2026-12-11: gpgv shows a good signature from "AlmaLinux OS 10
+  <packager@almalinux.org>". The key is RPM-GPG-KEY-AlmaLinux-10, fingerprint
+  `EE6D B7B9 8F5B F5ED D9DA 0DE5 DEE5 C11C C2A1 E572`, the same as on
+  almalinux.org/security.
+- The ISO, CHECKSUM and key are kept in `/bkoscratch/rebuild-inputs/alma10/`.
+- The script pins the size and sha256 and checks both before it does anything.
+
+## The method: Anaconda, kexec'd from the rescue system
+
+Ways we could have done it:
+
+- **Anaconda by kexec (chosen).** The rescue system is Ubuntu's server live
+  system. It has no kexec-tools and no dnf, but it has python3 and a kernel
+  with `kexec_file_load(2)`. The script does this:
+  1. Copies the DVD's `images/pxeboot/vmlinuz` and `initrd.img` to a tmpfs.
+  2. Appends a newc cpio holding the kickstart to the initrd.
+  3. Loads both through ctypes (x86-64 syscall 320).
+  4. Calls `reboot(LINUX_REBOOT_CMD_KEXEC)`. It does not use
+     `systemctl kexec`, because casper's shutdown may wait at "remove the
+     medium".
+
+  Anaconda then boots as it does from the DVD:
+  - Its dracut finds the ISO on the drive
+    (`inst.stage2=hd:UUID=<drive>:/<path>`).
+  - It loop-mounts the ISO as `/run/install/repo`.
+  - It installs from the DVD's BaseOS and AppStream, with no network and no
+    `inst.repo`.
+- **A one-time EFI entry.** This would need a boot loader of the ISO's on a
+  file system the firmware can read. On the Thinkpad that means either the
+  disk being erased or a partition added to mybig512. Rejected.
+- **Replaying the install with `dnf --installroot`.** The rescue system has
+  no dnf. It would also be a re-creation, not the installer. Kept only as a
+  fallback.
+
+The bootstrap itself never writes the target disk. Anaconda erases it.
+
+The disk is picked by serial twice:
+
+- On the rescue: exactly one disk with that serial; not USB; not the disk
+  holding the ISO, the keys or `/cdrom`; nothing on it mounted.
+- In the kickstart's `%pre`, in the installer's own kernel: the same checks,
+  plus "not the drive's disk".
+
+`%pre` writes `ignoredisk --only-use=<that disk>`, `clearpart --all` and the
+`autopart` line.
+
+## What Anaconda makes
+
+The kickstart picks what a person picks:
+
+- Workstation (`@^workstation-product-environment`: GNOME, gdm,
+  graphical.target).
+- The disk; Custom; LVM; "Encrypt my data" (LUKS2); "Click here to create
+  them automatically".
+- Europe/Paris, US keyboard, en_US.UTF-8.
+- Root locked.
+- The administrator `tester` (wheel), with a random password in
+  `/root/tester-password`.
+
+`autopart --type=lvm --encrypted --luks-version=luks2` is the same partitioning
+code as that button, under AlmaLinux's profile (rhel.conf: xfs; `/` up to
+70 GiB, `/home` when 50 GiB are left over, swap). It gives:
+
+| part | what | size | on |
+|---|---|---|---|
+| p1 | ESP, vfat | 600 MiB | /boot/efi |
+| p2 | xfs | 2 GiB | /boot |
+| p3 | LUKS2 → luks-UUID → VG almalinux | rest | |
+| | LV root, xfs | ≤ 70 GiB | / |
+| | LV home, xfs | rest | /home |
+| | LV swap | RAM-sized | swap |
+
+The rest is what Anaconda writes on its own:
+
+- `/etc/crypttab` is `luks-UUID UUID=UUID none discard`.
+- GRUB2 with BLS entries; shim; `\EFI\almalinux\shimx64.efi` in NVRAM.
+- `rd.luks.uuid=luks-UUID rd.lvm.lv=almalinux/root rd.lvm.lv=almalinux/swap`
+  on the kernel's command line.
+- dracut with systemd; Plymouth asks for the passphrase.
+- SELinux enforcing; kdump as Anaconda leaves it.
+
+### What is not the installer's
+
+Each of these has a reason:
+
+- **The passphrase.** `%pre` reads it from `keys/disk-passphrase` on the drive.
+  It quotes it with `shlex.quote` (pykickstart splits lines with shlex,
+  comments on) and writes the storage lines to `/tmp` in the installer's RAM.
+  The passphrase is never on a command line, in the kickstart file, in a log,
+  or on the new system. Anaconda's own `/root/anaconda-ks.cfg` blanks it.
+  `inst.nosave=input_ks` keeps `/root/original-ks.cfg` from being written; a
+  hand install has none either.
+- **mybig512's hybrid ISO.** The rescue disk reads as ISO 9660 as a whole,
+  because its partitions 1-3 are the rescue image. Dracut's anaconda module
+  (`dev_is_on_disk_with_iso9660`) skips every partition of such a disk, so it
+  would never find the ISO on p4. When the drive's disk probes as iso9660,
+  the cpio carries `/etc/udev/rules.d/61-bko-alma-drive.rules`. That rule
+  clears `ID_FS_TYPE` for that disk only, matched by its USB serial and only
+  if it is iso9660. Nothing else changes; blivet still protects the drive,
+  and `ignoredisk` excludes it.
+- **BackShot1's needs (`%post`):**
+  - root's `authorized_keys`;
+  - `PermitRootLogin prohibit-password` in `sshd_config.d/10-backshot1.conf`;
+  - the fixed ed25519 host key from `keys/`;
+  - sshd and avahi-daemon enabled;
+  - firewalld's `mdns` service, so `HOSTNAME.local` answers before
+    bs1-adopt. bs1-adopt adds the same service; doing it twice is harmless.
+- **Watching the install.** `inst.sshd` plus `sshpw --sshkey` let root into
+  the installer with the first authorized key. The logs and a `RESULT` file
+  (`BKO-ALMA-INSTALL-OK` or `FAILED`) go to the drive, in
+  `backshot1/alma/install-<time>/`. The drive stays read-only except for
+  that one copy.
+- **Checks.** Before rebooting, `%post` checks: SELinux enforcing; the
+  crypttab line; dracut's systemd, crypt and lvm modules and crypttab in the
+  initramfs; BLS entries and `rd.luks.uuid`; the ESP's files; no
+  original-ks.cfg.
+
+## BackShot1's unlock: family S, no change needed
+
+dracut with its systemd module is bs1-luks family S:
+
+- crypttab's key field becomes `/backshot1/keys/disk-passphrase:LABEL=mybig512`
+  with `keyfile-timeout=30s`.
+- `lk_remake` reruns `dracut --force` for each kernel.
+- `rd.luks.uuid` does not override crypttab. The `over` pattern matches only
+  `rd.luks.options`, `rd.luks.key` and `rd.luks.crypttab`.
+
+The unit tests run `lk_tab_line` and `lk_tab_edit` on Anaconda's line, and the
+`over` pattern on an EL10 command line. bs1-luks needs no extension. Gentoo's
+systemd LVM-on-LUKS2 and Fedora 45 already passed family S on dracut.
+
+## Rehearsal (not run yet)
+
+`alma-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]` sets up:
+
+- A fake mybig512: the rescue image plus XFS p4 at 16 GiB, made as in
+  rescue-disk.md R4, with the hybrid MBR put back. It is a USB disk with
+  serial BKOMYBIG512, and the rescue boots from it, as on the Thinkpad.
+- A blank 80 GiB NVMe (BKOALMATEST). It must be over 50 GiB, or Anaconda
+  makes no /home.
+- OVMF's Secure Boot build with an empty store, and 8 GiB of RAM.
+
+It runs in this order:
+
+1. **The rescue.** Stage the script, ISO and keys over SSH. Check that a
+   wrong serial and the drive's own serial are refused. Run `ALMA_NO_EXEC=1`
+   (load, unload, disk still blank). Then do the real run.
+2. **The install.** Watch Anaconda's virtio log port until it reboots
+   (QEMU `-no-reboot`; timeout 90 min).
+3. **First boot**, with the passphrase typed (Plymouth). Check:
+   - the layout, crypttab, BLS and command line, dracut modules, ESP files
+     and BootCurrent;
+   - SELinux enforcing and no AVC;
+   - sshd, avahi and firewalld;
+   - no passphrase in `/etc`, `/root`, `/boot`, `/var/log` or the drive's
+     logs;
+   - `RESULT` says `BKO-ALMA-INSTALL-OK`.
+4. **`bs1-qemu.py --luks-typed --luks-monitor`** on the installed disk. It
+   must PASS and say `(LUKS: S)`.
+
+Planned on czerny, in about 1 to 1.5 h once the ISO is there:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=alma:rehearse DISK_DIR=/bkoscratch/alma-wt \
+  ~/backotter-work/cmp-run.sh --reserve 6 12 ~/backotter-work/alma-wt/testvm/realworld/alma-bootstrap-qemu.sh \
+  <rescue test img> /bkoscratch/rebuild-inputs/alma10/AlmaLinux-10.3-x86_64-dvd.iso <tools> /mnt/bko-ram/alma-wt
+```
+
+The bulk goes in `/bkoscratch/alma-wt`: 80G and 32G sparse disks and bs1's
+work dir, about 25 GiB written. Delete it on a pass.
+
+## Real run (the Thinkpad)
+
+Copy these to mybig512's XFS (`LABEL=mybig512`):
+
+- `testvm/realworld/alma-bootstrap.sh` → `backshot1/alma/alma-bootstrap.sh`
+- `AlmaLinux-10.3-x86_64-dvd.iso` → `backshot1/alma/`
+- `backshot1/keys/disk-passphrase` (`printf '%s'`, no newline), next to the
+  existing `authorized_keys` and `ssh_host_ed25519_key{,.pub}`.
+
+On the rescue system, as root:
+
+```
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
+  /mnt/bs1-backup/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys thinkpad
+```
+
+- The script prints `BKO-ALMA-KEXEC`, then SSH drops.
+- Anaconda's sshd answers on the Thinkpad's address while it installs.
+- It reboots into AlmaLinux. That first boot needs the passphrase typed
+  (Plymouth), as does every boot until bs1-adopt sets up family S.
+
+## Unverified until the rehearsal
+
+- That `kexec_file_load` works on the rescue kernel with the AlmaLinux
+  kernel, and that EFI runtime services (efibootmgr in Anaconda) work in the
+  kexec'd kernel. On real hardware the A100's graphics and NIC must also
+  come up after kexec.
+- The udev rule in the installer's initramfs.
+- crypttab's exact options (`discard` is expected).
+- No AVCs from the `%post` additions.
+- The effects of kdump's "auto" reservation.

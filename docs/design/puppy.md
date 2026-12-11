@@ -159,8 +159,13 @@ Secure Boot build with an empty store. It boots four times:
    - a marker is written, then the guest powers off with Puppy's own
      `poweroff`.
 3. **puppy-drive:** with the drive attached. Checks that the marker
-   survived, that Puppy mounts mybig512's XFS, and that BackShot1's scripts
-   stage on it and parse in Puppy's bash.
+   survived, that Puppy mounts mybig512's XFS, that BackShot1's scripts
+   stage on it, that Puppy's python3 runs (bs1-manifest needs it), and that
+   each staged script parses in what its first line names: python3
+   (`ast.parse`, no `.pyc` written) for the python3 scripts and
+   `ostree_paths.py`, `sh -n` for `#!/bin/sh` (`bash -n` for bs1-adopt,
+   which re-execs itself in bash), `bash -n` for `#!/bin/bash` and the
+   sourced bs1-common and bs1-luks; any other `#!` fails.
 4. **puppy-fallback:** with a fresh variable store. Checks that the
    removable path boots it.
 

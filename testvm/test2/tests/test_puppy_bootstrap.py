@@ -7,7 +7,8 @@ grub2 "fs" entry to the byte, dopupdir's SAVESPEC, the NVRAM entries
 dobootpart replaces, /etc/hosts, /etc/hosts.allow (TCP wrappers), the sshd
 drop-in, the apt config, and the start script rc.services runs (sh syntax, no "dbus-daemon" in it, sorted
 right after rc.firewall).  The rehearsal: what it stages (`backshot1
-stage`'s scripts) and its four boots.  No root, no disk: the script stops
+stage`'s scripts), each parsed by what its first line names, and its four
+boots.  No root, no disk: the script stops
 at its root check.  Runs on bash 3.2."""
 
 import os
@@ -380,6 +381,35 @@ class Rehearsal(unittest.TestCase):
         for x in ours.group(1).split():
             self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
         self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_each_staged_script_parses_in_what_its_first_line_names(self):
+        self.assertIn('''check "Puppy's python3 runs (bs1-manifest needs it)" on root "python3 -c 'import sys; print(sys.version_info[:2])'"''', QTEXT)
+        self.assertIn('''check "each staged script parses in Puppy's bash, sh or python3" on root "cd $BS1 && $PARSE_BS1"''', QTEXT)
+        self.assertNotIn('bash -n \\"\\$f\\" || exit 1', QTEXT)
+        m = re.search(r"^PARSE_BS1=\$\(cat <<'SH'\n(.*?)^SH\n\)$", QTEXT, re.M | re.S)
+        self.assertTrue(m, "no PARSE_BS1 heredoc")
+        snippet = m.group(1)
+        names = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M).group(1).split()
+
+        def run(d):
+            return subprocess.run([BASH, "-c", snippet], cwd=d, capture_output=True, text=True, timeout=120)
+
+        with tempfile.TemporaryDirectory() as d:
+            for x in names:
+                shutil.copy(BS1 / f"bs1-{x}", d)
+            shutil.copy(TESTVM / "ostree_paths.py", d)
+            r = run(d)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([], [p.name for p in Path(d).rglob("*") if p.suffix == ".pyc" or p.name == "__pycache__"])
+            for name, body, how in (("bs1-perl", "#!/usr/bin/perl\n1;\n", "nothing parses it: #!/usr/bin/perl"),
+                                    ("bs1-badsh", "#!/bin/sh\nif then\n", "sh"),
+                                    ("bs1-badbash", "#!/bin/bash\n[[ \n", "bash"),
+                                    ("bad.py", "def(:\n", "python3")):
+                Path(d, name).write_text(body)
+                r = run(d)
+                self.assertEqual(r.returncode, 1, name)
+                self.assertIn(f"does not parse: {name} ({how})", r.stdout)
+                os.unlink(Path(d, name))
 
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)

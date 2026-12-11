@@ -184,6 +184,7 @@ one unpushed commit on 2026-11-17.
 | 40 | EasyOS 7.5.7 (planned: dd install, Limine, overlay over easy.sfs; no encryption; not built, needs holt support, [easyos.md](easyos.md)) | none yet | about 1.2G est. | to be found | to be found | not estimated |
 | 41 | Puppy Linux TrixiePup64 Wayland 2606 (planned: puppy-bootstrap.sh, frugal install, ESP + ext4 with a save folder, overlay root, GRUB; no encryption; not rehearsed, needs holt support, [puppy.md](puppy.md)) | none yet | about 1.1G est. | to be found | to be found | not estimated |
 | 42 | MocaccinoOS 26.12 KDE (planned: mocaccino-bootstrap.sh, a replay of Calamares 3.4.2's encrypted install: 300M ESP, LUKS1 ext4 / with a 512M swap file, GRUB cryptodisk, non-systemd dracut; family A, attended; not rehearsed, [mocaccino.md](mocaccino.md)) | none yet | not estimated | to be found | to be found | not estimated |
+| 43 | ZimaOS 1.8.1 (planned: zimaos-bootstrap.sh, a replay of the vendor installer: 8 fixed partitions, squashfs A/B slots, GRUB + RAUC, `/etc` overlay, no encryption; not rehearsed, needs holt support, [zimaos.md](zimaos.md)) | none yet | not estimated | to be found | to be found | not estimated |
 
 Each L is the newest run of its stack whose own restore passed, by the
 drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk

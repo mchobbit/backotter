@@ -165,6 +165,18 @@ fn mageia_release_labels_are_kept() {
     assert!(!release_label("mageia10"));
 }
 
+/// The EL10 rebuilds' ISO volume labels are release labels, on another
+/// system's dump too: Rocky's ("Rocky-10-2-x86_64-dvd") and AlmaLinux's
+/// ("AlmaLinux-10-3-x86_64-dvd", whose first word is "almalinux").
+#[test]
+fn el10_release_labels_are_kept() {
+    let d = parse(r#"{"os": {"id": "debian"}, "storage": {"disks": [{"name": "vda", "serial": "1", "partitions": [{"content": {"type": "iso9660", "label": "AlmaLinux-10-3-x86_64-dvd"}}, {"content": {"type": "iso9660", "label": "Rocky-10-2-x86_64-dvd"}}]}]}}"#).unwrap();
+    let (r, red) = redact(&d);
+    assert_eq!(r.pretty(), d.pretty(), "{}", red.summary(true));
+    assert!(release_label("almalinux-10-3-x86_64-boot"));
+    assert!(!release_label("almalinux-desktop"));
+}
+
 /// Proxmox VE: its installer's default hostname kept (os-release says
 /// Debian, so "proxmox" isn't an os word), and its ISO's names as
 /// release labels.

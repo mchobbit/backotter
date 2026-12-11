@@ -3421,6 +3421,95 @@ fn leap16_bios_is_tumbleweeds() {
     );
 }
 
+/// AlmaLinux 10 on UEFI (docs/design/alma.md): Rocky's and Fedora's arm,
+/// GRUB 2 through shim in EFI/almalinux.  No grub2-install over the
+/// signed files the ESP brings back; dracut, grub2-mkconfig, and the
+/// source's boot entry (\EFI\almalinux\shimx64.efi) made again.
+#[test]
+fn almalinux10_uefi_grub_through_shim() {
+    let entry = r#"{"number": "0002", "description": "AlmaLinux", "file": "\\EFI\\almalinux\\shimx64.efi", "partition": {"device": "vda1"}}"#;
+    let j = sample::bios_mbr()
+        .replace(r#""id": "debian", "version_id": "13""#, r#""id": "almalinux", "version_id": "10.3""#)
+        .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
+        .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
+        .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0002", "boot_order": ["0002"]}}, "esps": [],"#))
+        .replace(r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#, r#""grub": {"dir": "/boot/grub2"}, "initramfs": {"generator": "dracut"}"#);
+    assert!(
+        j.contains(r#""id": "almalinux""#)
+            && j.contains("/boot/grub2")
+            && j.contains("shimx64.efi")
+            && j.contains(r#""via_shim": true"#)
+    );
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = text(b.stage(Stage::Boot));
+    for no in [
+        "grub2-install",
+        "grub-install",
+        "shim-install",
+        "update-grub",
+        "grub-mkconfig",
+    ] {
+        assert!(!bt.contains(no), "{no}: {bt}");
+    }
+    let cfg = "chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg\n";
+    let nvram = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label AlmaLinux --loader '\\EFI\\almalinux\\shimx64.efi'\n";
+    let (d, c, e) = (
+        bt.find("dracut --force").expect(&bt),
+        bt.find(cfg).expect(&bt),
+        bt.find(nvram).expect(&bt),
+    );
+    assert!(d < c && c < e, "{bt}");
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.starts_with("UEFI GRUB 2 through shim (Fedora, Rocky, openSUSE)")),
+        "{:?}",
+        b.notes
+    );
+    // Load takes it by its osrel row, and only by its ID.
+    let other = j.replace(r#""id": "almalinux""#, r#""id": "alma""#);
+    let e = Layout::from_json(crate::json::parse(&other).unwrap())
+        .err()
+        .expect("refused");
+    assert!(
+        e.contains("the source system is alma 10.3") && e.contains("AlmaLinux 10,"),
+        "{e}"
+    );
+}
+
+/// AlmaLinux 10 on BIOS (no guest): the rocky10-lvm guest's dump, named
+/// AlmaLinux 10.3, plans Rocky's boot stage: grub2-install
+/// --target=i386-pc, grub2-mkconfig and dracut.
+#[test]
+fn almalinux10_bios_is_rockys() {
+    let rocky = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/rocky10-lvm/src.json"
+    ))
+    .unwrap();
+    let alma = rocky
+        .replace(
+            "\"id\": \"rocky\",\n    \"version_id\": \"10.2\"",
+            "\"id\": \"almalinux\",\n    \"version_id\": \"10.3\"",
+        )
+        .replace(
+            r#""pretty_name": "Rocky Linux 10.2 (Red Quartz)""#,
+            r#""pretty_name": "AlmaLinux 10.3 (Mauve Lion)""#,
+        );
+    assert!(alma.contains(r#""id": "almalinux""#) && !alma.contains(r#""id": "rocky""#));
+    let (a, b) = (built_from(&rocky, &[]), built_from(&alma, &[]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = text(b.stage(Stage::Boot));
+    assert_eq!(bt, text(a.stage(Stage::Boot)));
+    assert!(
+        bt.contains("grub2-install --target=i386-pc /dev/vdb\n")
+            && bt.contains("grub2-mkconfig -o /boot/grub2/grub.cfg\n")
+            && bt.contains("dracut --force"),
+        "{bt}"
+    );
+}
+
 /// elementary OS (docs/design/elementary.md, decision 5): Ubuntu's
 /// update-grub by its ID, not grub-mkconfig.
 #[test]

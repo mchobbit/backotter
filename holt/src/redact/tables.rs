@@ -295,12 +295,14 @@ pub const STRIP_MIN: usize = 3;
 /// A release medium's volume label: a system's name, its version and an
 /// architecture ("Ubuntu-Server 26.04.1 LTS amd64", "Fedora-S-dvd-x86_64-44").
 pub(super) fn release_label(low: &str) -> bool {
-    const SYSTEMS: [&str; 22] = [
+    const SYSTEMS: [&str; 23] = [
         "ubuntu",
         "debian",
         "fedora",
         "rocky",
         "alma",
+        // AlmaLinux's DVD and boot ISOs: "AlmaLinux-10-3-x86_64-dvd".
+        "almalinux",
         "arch",
         "linuxmint",
         "mint",

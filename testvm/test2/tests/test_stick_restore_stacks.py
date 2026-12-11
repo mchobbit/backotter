@@ -169,6 +169,29 @@ class Heal(unittest.TestCase):
         self.assertEqual(list(root), ["/dev/vda3"])
         self.assertEqual(root["/dev/vda3"]["vdev_type"], "disk")
 
+    def test_zfsmirror_drop1_on_nvme_keeps_a_bios_grub_boot_set(self):
+        # Q41 ubuntu26-zfsmirror drop1 as the stick dumps it: the guest's vda
+        # is nvme0n1 there, debconf still says "/dev/vda, /dev/vdb".  The
+        # added disk is named after the missing leaf (/dev/vdb3) and keeps
+        # the template's MBR boot code (GRUB 2), so bko-holt load's boot
+        # stage, finding /dev/vda stale, puts GRUB on both disks.
+        d = drop_disk(corpus("ubuntu26-zfsmirror"), "vdb")
+        debconf = d["boot"]["grub"]["debconf"]["grub-pc/install_devices"]
+        self.assertEqual(debconf, "/dev/vda, /dev/vdb")
+        text = json.dumps(d)
+        text = re.sub(r"\bvda(\d)", r"nvme0n1p\1", text)
+        text = re.sub(r"\bvda\b", "nvme0n1", text)
+        d = json.loads(text)
+        d["boot"]["grub"]["debconf"]["grub-pc/install_devices"] = debconf
+        r, lines, h, _ = self.heal(d)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([x[1] for x in lines if x[0] == "disk"], ["vdb"])
+        kinds = {k["name"]: (k.get("boot_code") or {}).get("kind") for k in h["storage"]["disks"]}
+        self.assertEqual((kinds["nvme0n1"], kinds["vdb"]), ("grub2", "grub2"))
+        self.assertEqual(h["boot"]["grub"]["debconf"]["grub-pc/install_devices"], "/dev/vda, /dev/vdb")
+        names = {k["name"] for k in h["storage"]["disks"]}
+        self.assertNotIn("vda", names, "debconf's /dev/vda names nothing of the healed layout (stale)")
+
     def test_source_doc_words(self):
         doc = {"degraded": [{"kind": "zfs", "name": "rpool", "health": "DEGRADED", "vdevs": []}]}
         r, lines, _, _ = self.heal(drop_disk(corpus("ubuntu26-zfsmirror"), "vdb"), doc)

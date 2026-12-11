@@ -9287,8 +9287,17 @@ impl Builder<'_> {
         out
     }
 
+    /// The target disks BIOS GRUB goes on: those debconf's
+    /// grub-pc/install_devices names, and, when it names none or names a
+    /// device the layout doesn't have (its answer is stale), each disk whose
+    /// MBR held GRUB 2's boot code too.  A stick backup of a degraded
+    /// ubuntu26-zfsmirror (stick-stacks Q41 drop1) sees the guest's /dev/vda
+    /// as nvme0n1, and the heal names the disk it adds for the missing one
+    /// after the ZFS leaf's /dev/vdb: debconf's "/dev/vda, /dev/vdb" found
+    /// only vdb, and the disk that was in the backup got no boot code.
     fn grub_bios_devices(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut stale = false;
         if let Some(list) =
             self.layout
                 .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
@@ -9298,16 +9307,19 @@ impl Builder<'_> {
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
             {
-                if let Some(d) = self
-                    .names
-                    .src_of_path(p)
-                    .and_then(|src| self.names.dev(&src))
-                {
-                    out.push(d);
+                match self.names.src_of_path(p) {
+                    Some(src) => {
+                        if let Some(d) = self.names.dev(&src) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                    }
+                    None => stale = true,
                 }
             }
         }
-        if out.is_empty() {
+        if out.is_empty() || stale {
             for d in &self.layout.disks {
                 let grub = self
                     .layout
@@ -9316,7 +9328,10 @@ impl Builder<'_> {
                     .and_then(Value::as_str)
                     == Some("grub2");
                 if let (true, Some(t)) = (grub, self.names.mapping.target_of(&d.name)) {
-                    out.push(format!("/dev/{t}"));
+                    let dev = format!("/dev/{t}");
+                    if !out.contains(&dev) {
+                        out.push(dev);
+                    }
                 }
             }
         }

@@ -2897,6 +2897,106 @@ fn bios_grub_device_from_the_mbr() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
 }
 
+/// The corpus's ubuntu26-zfsmirror (BIOS, MBR, GRUB on both disks, debconf
+/// "/dev/vda, /dev/vdb"), built with its disks mapped by `pairs`.
+fn zfsmirror_built(json: &str, pairs: &[(&str, &str)]) -> Built {
+    let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
+    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let m = Mapping {
+        pairs: pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+fn zfsmirror_json() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/ubuntu26-zfsmirror/src.json"
+    ))
+    .unwrap()
+}
+
+/// The disks a build's boot stage runs BIOS grub-install on.
+fn bios_grub_targets(b: &Built) -> Vec<String> {
+    b.stage(Stage::Boot)
+        .iter()
+        .filter(|c| {
+            c.argv.iter().any(|a| a == "grub-install") && c.argv.iter().any(|a| a == "--target=i386-pc")
+        })
+        .map(|c| c.argv.last().unwrap().clone())
+        .collect()
+}
+
+#[test]
+fn bios_grub_on_both_disks_of_a_whole_zfsmirror() {
+    let j = zfsmirror_json();
+    assert!(j.contains(r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#));
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert_eq!(bios_grub_targets(&b), ["/dev/sdq", "/dev/sdr"]);
+}
+
+/// stick-stacks Q41 drop1: the stick dumped ubuntu26-zfsmirror with disk 1
+/// missing; its disk 0, the guest's vda, is nvme0n1 on the stick's QEMU,
+/// and the heal adds a copy of it named after the missing ZFS leaf's
+/// /dev/vdb3, with no links or serial.  debconf's "/dev/vda, /dev/vdb"
+/// then names only the added disk: GRUB went on it alone, and the disk
+/// that was in the backup got zeros for boot code.  /dev/vda names nothing
+/// of the layout, so the answer is stale, and every disk whose MBR held
+/// GRUB 2 gets it, as a whole restore of the guest's own dump does.
+#[test]
+fn bios_grub_on_the_backup_disk_and_the_one_the_heal_added() {
+    let debconf = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
+    let mut j = zfsmirror_json().replace(debconf, "@DEBCONF@");
+    for n in 1..=3 {
+        j = j.replace(&format!("vda{n}"), &format!("nvme0n1p{n}"));
+    }
+    j = j.replace("vda", "nvme0n1").replace("@DEBCONF@", debconf);
+    let mut v = crate::json::parse(&j).unwrap();
+    // The added disk as the heal makes it: no links, no serial.
+    let disks = v
+        .get_mut("storage")
+        .and_then(|s| s.get_mut("disks"))
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    let added = disks
+        .iter_mut()
+        .find(|k| k.get("name").and_then(Value::as_str) == Some("vdb"))
+        .unwrap();
+    assert_eq!(
+        added.at(&["boot_code", "kind"]).and_then(Value::as_str),
+        Some("grub2"),
+        "the heal's copy keeps the template's boot_code"
+    );
+    added.put("links", Value::Arr(vec![]));
+    added.put("serial", Value::Null);
+    let j = v.compact();
+    let b = zfsmirror_built(&j, &[("nvme0n1", "nvme0n1"), ("vdb", "nvme1n1")]);
+    let mut got = bios_grub_targets(&b);
+    got.sort();
+    assert_eq!(got, ["/dev/nvme0n1", "/dev/nvme1n1"]);
+    let bt = text(b.stage(Stage::Boot));
+    assert!(!bt.contains("grub-install --target=i386-pc /dev/vda"), "{bt}");
+}
+
+/// A debconf answer that names every disk of the layout is the list: a
+/// disk whose MBR held GRUB but that debconf leaves out stays as it was.
+#[test]
+fn bios_grub_debconf_whole_answer_is_the_list() {
+    let j = zfsmirror_json().replace(
+        r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#,
+        r#""grub-pc/install_devices": "/dev/vdb""#,
+    );
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
+}
+
 /// zorin18's / is NILFS2, the MBR disk's last partition, to the disk's
 /// end: BIOS grub-install runs through `GRUB_BIOS_NILFS2`
 /// (t2h-20261119T1959-f82c).  A layout without NILFS2 runs it plain.

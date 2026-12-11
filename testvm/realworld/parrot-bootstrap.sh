@@ -63,9 +63,11 @@
 # root password (setRootPassword false); the locale en_US.UTF-8, the time
 # zone Europe/Paris, the US keyboard.  Then, for BackShot1 only: the host name
 # HOSTNAME (sources-final writes "parrot" over the users module's), and
-# openssh-server installed from Parrot's own repository (neither the image
-# nor the ISO's pool has it: this needs a wired network and DNS on the
-# stick), root by key only over SSH, the fixed host key, ssh and
+# openssh-server installed from Parrot's own repository, echo-backports
+# (neither the image nor the ISO's pool has it, and the image's
+# openssh-client is echo-backports' build, which echo's openssh-server can't
+# go with: this needs a wired network and DNS on the stick), root by key
+# only over SSH, the fixed host key, ssh and
 # avahi-daemon enabled (HOSTNAME.local).  The passphrase is read only by
 # cryptsetup, from KEYS_DIR on its stdin: never printed, logged, copied or
 # put on a command line, and checked to be in no file of the new system.
@@ -138,9 +140,17 @@ b12abaa892bbe4e58972c83a4dfaed0f6f6ca828e05333a0ea8e07f08f31e409  /etc/calamares
 # Module confs this replay takes as absent (the modules' built-in defaults).
 CONFS_ABSENT="grubcfg.conf initramfs.conf initramfscfg.conf luksbootkeyfile.conf keyboard.conf locale.conf localecfg.conf networkcfg.conf hwclock.conf services-systemd.conf plymouthcfg.conf"
 # Where the BackShot1 step gets openssh-server (neither the image nor the
-# ISO's pool has it): Parrot's own repository, the image's sources.list line
-# and keyring.
-PARROT_REPO="https://deb.parrotsec.io/parrot echo main"
+# ISO's pool has it): Parrot's own repository, the image's sources.list URI
+# and keyring, its echo and echo-backports suites' main.  The image's
+# openssh-client is echo-backports' (1:10.3p1-1~bpo13+1: the image's
+# parrot-pinning puts echo-backports at 599, above an installed version),
+# and openssh-server and openssh-sftp-server depend on exactly their own
+# openssh-client version, so all three come from echo-backports, named so
+# (that pin keeps echo's, an older version, the candidate otherwise, and
+# apt never downgrades openssh-client to it).
+PARROT_URI=https://deb.parrotsec.io/parrot
+PARROT_SUITES="echo echo-backports"
+SSH_PKGS="openssh-server/echo-backports openssh-sftp-server/echo-backports openssh-client/echo-backports"
 PARROT_KEYRING=/usr/share/keyrings/parrot-archive-keyring.gpg
 # What a person picks in the installer's pages.
 TZONE=Europe/Paris
@@ -396,7 +406,8 @@ final_hosts_text() {
 }
 
 # final_sources_text: calamares-sources-final's /etc/apt/sources.list (no
-# repository in it, and the parrot.sources it names isn't there).
+# repository in it: the system's repositories are the image's
+# sources.list.d/parrot.sources, which sources-media-unmount put back).
 final_sources_text() {
     cat <<'EOF'
 # This file is empty, feel free to
@@ -480,7 +491,7 @@ on_disk() {
         on_disk "$bf" "$2"
     done <<<"$d"
 }
-disks=$(lsblk -dnrpo NAME,TYPE,SERIAL | awk -v s="$SERIAL" '$2 == "disk" && $3 == s { print $1 }')
+disks=$(lsblk -dnrpo NAME,TYPE,SERIAL | awk -v s="$SERIAL" '$2 == "disk" && $3 "" == s "" { print $1 }')
 [[ -n $disks && $(wc -l <<<"$disks") -eq 1 ]] || die "not exactly one disk has serial $SERIAL (found: $(paste -sd ' ' - <<<"${disks:-none}"))"
 DISK=$disks
 [[ $(lsblk -dno TRAN "$DISK" | tr -d ' ') != usb ]] || die "$DISK (serial $SERIAL) is a USB disk"
@@ -694,8 +705,9 @@ echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc), $(du -sh -x "$T" | cut -f
 # would follow them, so that no link (absolute, a relative one climbing out,
 # or a linked parent directory) lands a write on the stick's or the live
 # root's own files.  WRITE_DIRS are directories whose files are removed
-# first and then written.  Checked here and again after the image's own
-# package scripts have run (sources-final), just before the last writes.
+# first and then written.  Checked here, again after the image's own
+# package scripts have run (sources-final), and last after openssh-server's
+# have, just before the last writes.
 TR=$(realpath "$T")
 WRITE_FILES="etc/fstab etc/crypttab etc/locale.gen etc/locale.conf etc/default/locale etc/timezone etc/hostname etc/hosts
     etc/sddm.conf etc/lightdm/lightdm.conf etc/vconsole.conf etc/default/keyboard etc/X11/xorg.conf.d/00-keyboard.conf
@@ -1050,22 +1062,29 @@ step "BackShot1: host name $HOST (sources-final wrote parrot)"
 echo "$HOST" >"$T/etc/hostname"
 final_hosts_text "$HOST" >"$T/etc/hosts"
 
-step "SSH for BackShot1: openssh-server from $PARROT_REPO, root by key only, the fixed host key"
+step "SSH for BackShot1: openssh-server from $PARROT_URI echo-backports, root by key only, the fixed host key"
 # Parrot's own repository, by its keyring, through apt directories in the
 # target's /run (a tmpfs), so its lists, caches and sources stay as the
 # installer left them; the stick's resolver bound over the target's empty
 # /etc/resolv.conf while apt runs.
 A=/run/bko-apt
 mkdir -p "$T$A/lists/partial" "$T$A/cache/archives/partial" "$T$A/sources.list.d"
-printf 'deb [signed-by=%s] %s\n' "$PARROT_KEYRING" "$PARROT_REPO" >"$T$A/sources.list.d/parrot.list"
+for s in $PARROT_SUITES; do
+    printf 'deb [signed-by=%s] %s %s main\n' "$PARROT_KEYRING" "$PARROT_URI" "$s"
+done >"$T$A/sources.list.d/parrot.list"
 cp -L /etc/resolv.conf "$W/resolv.conf"
 mount --bind "$W/resolv.conf" "$T/etc/resolv.conf"
 apt_bko() { in_root apt-get -o "Dir::State::Lists=$A/lists" -o "Dir::Cache=$A/cache" -o Dir::Etc::SourceList=/dev/null \
     -o "Dir::Etc::SourceParts=$A/sources.list.d" "$@"; }
-apt_bko update >"$W/apt-bko.log" 2>&1 || { tail -n 5 "$W/apt-bko.log"; die "apt-get update of $PARROT_REPO failed: does the stick have a network?"; }
-apt_bko -y install openssh-server >>"$W/apt-bko.log" 2>&1 || { tail -n 10 "$W/apt-bko.log"; die "installing openssh-server failed"; }
+apt_bko update >"$W/apt-bko.log" 2>&1 || { tail -n 5 "$W/apt-bko.log"; die "apt-get update of $PARROT_URI ($PARROT_SUITES) failed: does the stick have a network?"; }
+# shellcheck disable=SC2086
+apt_bko -y install $SSH_PKGS >>"$W/apt-bko.log" 2>&1 || { tail -n 10 "$W/apt-bko.log"; die "installing openssh-server failed"; }
 grep -E '^(Setting up) ' "$W/apt-bko.log" | sed 's/^/    /' || true
 umount "$T/etc/resolv.conf"
+check_writes
+v=$(in_root dpkg-query -W -f '${Version} ${Package}\n' openssh-server openssh-sftp-server openssh-client) || die "dpkg-query can't tell openssh's versions"
+echo "$v" | sed 's/^/    /'
+[[ $(awk '{ print $1 }' <<<"$v" | sort -u | wc -l) -eq 1 ]] || die "openssh-server, openssh-sftp-server and openssh-client aren't one version"
 rm -rf "${T:?}$A"
 cmp -s "$L/etc/resolv.conf" "$T/etc/resolv.conf" || die "/etc/resolv.conf isn't networkcfg's copy any more"
 for u in ssh avahi-daemon; do
@@ -1106,8 +1125,8 @@ echo "installed after sources-final's purge: $(paste -sd ' ' - <<<"${left:-none}
 # efibootmgr comes only as grub-efi-amd64-bin's Recommends (from the ISO's
 # pool; no apt.conf.d of the image turns Recommends off), and autopurge
 # keeps it while that recommends it.  BackShot1's bs1-to-stick needs it,
-# and bs1-adopt can't install it here: the installed system has no
-# repository.
+# and bs1-adopt has no Parrot case for it (the system's parrot.sources
+# would need the network up when it runs).
 [[ $(in_root dpkg-query -W -f '${db:Status-Status}' efibootmgr 2>/dev/null) == installed ]] ||
     die "efibootmgr isn't installed (grub-efi-amd64-bin's Recommends): BackShot1 needs it"
 

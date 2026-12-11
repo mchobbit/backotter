@@ -8,7 +8,7 @@
 # this install as attended (family A, for GRUB opening /boot inside LUKS:
 # bs1-luks's reason is grub_luks_reason's; docs/design/parrot.md).  On a
 # KVM host, through QEMU's user network, which must reach the internet: the
-# install fetches openssh-server from deb.parrotsec.io.
+# install fetches openssh-server from deb.parrotsec.io (echo-backports).
 #
 #   parrot-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
 #
@@ -413,10 +413,14 @@ if ((${#fails[@]} == 0)); then
                      test ! -e /etc/default/grub.d/zz-bko-build-no-os-prober.cfg && test ! -e /usr/sbin/policy-rc.d"
         check "the ESP: EFI/Parrot/grubx64.efi" on root 'test -s /boot/efi/EFI/Parrot/grubx64.efi'
         check "efibootmgr is installed (grub-efi-amd64-bin's Recommends; bs1-to-stick needs it)" on root 'command -v efibootmgr >/dev/null'
-        check "sources-final: live-boot and calamares-settings-parrot purged, sources.list without a repository" \
+        check "sources-final: live-boot and calamares-settings-parrot purged, sources.list without a repository, parrot.sources back" \
             on root '! dpkg-query -W -f "\${db:Status-Status}\n" live-boot calamares-settings-parrot 2>/dev/null | grep -qx installed &&
                      ! grep -qE "^[[:space:]]*deb" /etc/apt/sources.list && test ! -e /etc/apt/sources.list.d/parrot-live-media.list &&
+                     test -s /etc/apt/sources.list.d/parrot.sources && test ! -e /etc/apt/parrot.sources.disabled &&
                      test ! -e /etc/dpkg/dpkg.cfg.d/calamares-force-unsafe-io'
+        check "openssh-server, openssh-sftp-server and openssh-client: installed, one version (echo-backports')" \
+            on root 'test "$(dpkg-query -W -f "\${db:Status-Status} \${Version}\n" openssh-server openssh-sftp-server openssh-client | sort -u | wc -l)" = 1 &&
+                     dpkg-query -W -f "\${db:Status-Status}\n" openssh-server | grep -qx installed'
         check "the user tester (sudo), its password in /root/tester-password (600) a SHA-512 hash; root has none" \
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && test "$(stat -c %a /root/tester-password)" = 600 &&
                      case $(getent shadow tester | cut -d: -f2) in "\$6\$"*) ;; *) exit 1 ;; esac &&

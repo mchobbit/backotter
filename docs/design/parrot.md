@@ -155,12 +155,23 @@ The exec sequence, in order:
 - **BackShot1's host name**: sources-final writes `parrot` over the users
   module's host name. The script then writes HOSTNAME into `/etc/hostname`
   and `/etc/hosts`, in sources-final's format.
-- **sshd for BackShot1**: Parrot ships without openssh-server, and neither
-  the ISO's pool nor the installed system has a repository for it. The
-  script installs it from `deb.parrotsec.io` (`echo main`, signed by the
+- **sshd for BackShot1**: Parrot ships without openssh-server, and the
+  ISO's pool doesn't have it. The installed system has Parrot's
+  repositories (see below), but no network yet. The script installs it from
+  `deb.parrotsec.io` (`echo` and `echo-backports`, `main`, signed by the
   image's `parrot-archive-keyring.gpg`) through apt directories in the
   target's `/run` tmpfs, so the installed system's apt lists, cache and
-  sources stay as the installer left them. The stick's resolv.conf is bound
+  sources stay as the installer left them. The image's openssh-client is
+  echo-backports' build (`1:10.3p1-1~bpo13+1`: the image's
+  `preferences.d/parrot-pinning` puts echo-backports at 599, above an
+  installed version), and openssh-server and openssh-sftp-server depend on
+  exactly their own openssh-client version. echo's openssh-server
+  (`1:10.0p1-7+deb13u4`) would need a downgrade, which apt never does at
+  that pin, and the pin keeps echo's version the candidate. So
+  openssh-server, openssh-sftp-server and openssh-client are all named
+  `/echo-backports`; openssh-client moves up to echo-backports' current
+  build (a plain `apt install openssh-server` on the installed system hits
+  the same conflict). The script checks that the three end up one version. The stick's resolv.conf is bound
   over the target's while apt runs. **This needs a wired network and DNS on
   the stick.** Then root's `authorized_keys`, `PermitRootLogin
   prohibit-password` in `sshd_config.d/10-backshot1.conf`, the fixed host
@@ -192,15 +203,18 @@ it ran on cinqcent, and is skipped on the Mac's bash 3.2):
 
 bs1-adopt's `install_tools`: sshd is there (installed above), and python3
 and util-linux are in the image. efibootmgr comes only as grub-efi-amd64-bin's
-Recommends; bs1-adopt has no Parrot case for it and could not install it
-anyway (no repository), so the bootstrap stops if it is missing after the
-purge. The rehearsal checks it too.
+Recommends; bs1-adopt has no Parrot case for it (and the system's
+repositories would need the network up when it runs), so the bootstrap
+stops if it is missing after the purge. The rehearsal checks it too.
 
 ## Stock oddities kept as they are
 
-- The installed system has **no apt repository**: sources-final's
-  sources.list is comments only, and the `parrot.sources` it points at does
-  not exist. (A person adds the repository by hand; BackShot1 needs none.)
+- sources-final's `/etc/apt/sources.list` is comments only. The
+  repositories are the image's `/etc/apt/sources.list.d/parrot.sources`
+  (deb822: `echo` and `echo-backports` on `deb.parrot.sh`, `echo-security`
+  on `mirror.parrot.sh`, all enabled), which sources-media moves aside and
+  sources-media-unmount puts back, as the script's replay does. Its apt
+  lists stay empty (the script's apt runs use their own directories).
 - `/etc/lightdm/lightdm.conf` starts with two `[Seat:*]` lines.
 - `/boot` is NOCOW (`chattr +C +m`) with an empty btrfs `compression`
   property. This is restore-fidelity work for bko-holt: the attributes and

@@ -148,6 +148,18 @@ class Arguments(unittest.TestCase):
         self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
         self.accepted("BKOPARTEST", iso, "/mnt/bs1-backup/backshot1/keys", "partest")
 
+    def test_serial_matched_as_a_string(self):
+        # awk compares numeric-looking fields as numbers unless forced:
+        # 0012345 must not be serial 12345, nor 1E5 100000.
+        line = next(l for l in TEXT.splitlines() if l.startswith("disks=$(lsblk -dnrpo NAME,TYPE,SERIAL"))
+        prog = re.search(r"awk -v s=\"\$SERIAL\" '([^']*)'", line).group(1)
+        lsblk = "/dev/a disk 0012345\n/dev/b disk 1E5\n/dev/c disk S7XMNF0Y787118\n/dev/d part 12345\n/dev/e disk 2345E8761234\n"
+        for awk in sorted({a for a in (shutil.which("awk"), shutil.which("mawk"), shutil.which("gawk")) if a}):
+            for serial, want in (("12345", ""), ("12345.0", ""), ("1.2345e4", ""), ("100000", ""), ("1E999", ""),
+                                 ("0012345", "/dev/a\n"), ("1E5", "/dev/b\n"), ("S7XMNF0Y787118", "/dev/c\n")):
+                got = subprocess.run([awk, "-v", "s=" + serial, prog], input=lsblk, capture_output=True, text=True).stdout
+                self.assertEqual(got, want, (awk, serial))
+
     def test_bad_command_lines(self):
         iso, keys = "/x/p.iso", "/x/keys"
         self.refused("usage:")
@@ -236,7 +248,7 @@ class Pins(unittest.TestCase):
                  "initramfscfg/encrypt_hook\"", "update-initramfs -k all -c -t", "rm \"$T/etc/dpkg/dpkg.cfg.d/calamares-force-unsafe-io\"",
                  "mv \"$T/etc/apt/sources.list.installer\" \"$T/etc/apt/sources.list\"", "systemctl disable ssh",
                  "echo parrot >", "apt -y purge", "apt -y autopurge", "umount \"$T/run/live/medium\"",
-                 "echo \"$HOST\" >\"$T/etc/hostname\"\nfinal_hosts_text \"$HOST\"", "apt_bko -y install openssh-server",
+                 "echo \"$HOST\" >\"$T/etc/hostname\"\nfinal_hosts_text \"$HOST\"", "apt_bko -y install $SSH_PKGS",
                  "systemctl enable ssh.service"]
         code = TEXT.index("# --- Arguments")
         pos = [TEXT.index(o, code) for o in order]
@@ -262,11 +274,27 @@ class Pins(unittest.TestCase):
         on = TEXT.index("echo 'GRUB_DISABLE_OS_PROBER=true'")
         for later in ("in_root apt -y install grub-efi-amd64", "in_root /usr/sbin/update-grub", "in_root grub-mkconfig", "apt -y purge"):
             self.assertLess(on, TEXT.index(later))
-        self.assertLess(TEXT.index("apt_bko -y install openssh-server"), TEXT.index('rm -f "$T/usr/sbin/policy-rc.d" "$no_prober"'))
+        self.assertLess(TEXT.index("apt_bko -y install $SSH_PKGS"), TEXT.index('rm -f "$T/usr/sbin/policy-rc.d" "$no_prober"'))
 
     def test_openssh_from_parrot_through_private_apt_dirs(self):
-        self.assertEqual(quoted("PARROT_REPO"), "https://deb.parrotsec.io/parrot echo main")
+        self.assertEqual(pinned("PARROT_URI"), "https://deb.parrotsec.io/parrot")
+        self.assertEqual(quoted("PARROT_SUITES"), "echo echo-backports")
         self.assertEqual(pinned("PARROT_KEYRING"), "/usr/share/keyrings/parrot-archive-keyring.gpg")
+        self.assertIn("""for s in $PARROT_SUITES; do
+    printf 'deb [signed-by=%s] %s %s main\\n' "$PARROT_KEYRING" "$PARROT_URI" "$s"
+done >"$T$A/sources.list.d/parrot.list"
+""", TEXT)
+        # The image's openssh-client is echo-backports' build, and
+        # openssh-server and openssh-sftp-server want exactly their own
+        # client version: all three from echo-backports, named so (the
+        # image's parrot-pinning keeps echo's, older, the candidate).
+        self.assertEqual(quoted("SSH_PKGS").split(),
+                         ["openssh-server/echo-backports", "openssh-sftp-server/echo-backports",
+                          "openssh-client/echo-backports"])
+        self.assertIn("apt_bko -y install $SSH_PKGS >>", TEXT)
+        self.assertNotIn("-t echo-backports", CODE)
+        self.assertIn("aren't one version", TEXT)
+        self.assertLess(TEXT.index("apt_bko -y install $SSH_PKGS"), TEXT.index("aren't one version"))
         start = TEXT.index("apt_bko() {")
         fn = TEXT[start:TEXT.index('"$@"; }', start)]
         for o in ("Dir::State::Lists=$A/lists", "Dir::Cache=$A/cache", "Dir::Etc::SourceList=/dev/null",
@@ -644,9 +672,15 @@ class Guards(unittest.TestCase):
             self.assertIn(d, dirs)
         self.assertIn('realpath -m -- "$T/$f"', TEXT)
         checks = [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)]
-        self.assertEqual(len(checks), 2)
+        self.assertEqual(len(checks), 3)
         self.assertLess(TEXT.index("apt -y autopurge"), checks[1])
-        self.assertLess(checks[1], TEXT.index('install -m 600 "$KEYS/authorized_keys"'))
+        self.assertLess(checks[1], TEXT.index("apt_bko -y install"))
+        # Last after openssh's maintainer scripts, before this shell's
+        # writes into etc/ssh and root/.ssh.
+        self.assertLess(TEXT.index("apt_bko -y install"), checks[2])
+        for later in ('rm -rf "${T:?}$A"', 'install -d -m 700 "$T/root/.ssh"', 'install -m 600 "$KEYS/authorized_keys"',
+                      '>"$T/etc/ssh/sshd_config.d/10-backshot1.conf"', 'rm -f "$T"/etc/ssh/ssh_host_*'):
+            self.assertLess(checks[2], TEXT.index(later), later)
 
     def test_initrd_checked_twice(self):
         # After update-initramfs, and after the purge's trigger remade it.

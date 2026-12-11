@@ -27,31 +27,31 @@
 #     snapd), pool/ and dists/ (packages for offline installs),
 #     install-sources.yaml (the installer's list of layers), and the stock
 #     base's manifest.full (slim-base-layer.sh writes a new .manifest)
-#   - gets a GRUB menu with BackOtter entries only: normal, run from RAM
-#     (toram, docs/design/rescue-ram.md), safe graphics, serial console
-#     (console=ttyS0, for IPMI serial-over-LAN and tests; ttyAMA0 on arm64,
-#     whose image also keeps the stock menu's $cmdline), and run from RAM on
-#     the serial console;
-#     then "Back up this PC to this stick", normal and serial console, the
-#     same with bko.stick-backup, on which the console starts bko-stick-backup
-#     (docs/design/stick-backup-boot.md); then "Restore this PC from this
-#     stick", normal and serial console, the same with bko.stick-restore, on
-#     which the console starts bko-stick-restore
-#     (docs/design/stick-restore-boot.md).  The restore entries are shown
-#     only when the booted stick holds a backup: they sit inside
-#     `if [ -e (DISK,gpt4)/restorable.json ]`, the file bko-stick-backup
-#     writes after each PASS, DISK being the booted stick's disk as the menu
-#     finds it for live-media= (see "Which stick boots" below).  Under UEFI
-#     the btrfs module is built into Ubuntu's signed GRUB; a BIOS boot reads
-#     the ISO's menu and loads it from the ISO's boot/grub/i386-pc if it is
-#     there.  If the disk can't be told (a CD, an older stick's GRUB) or
-#     btrfs can't be read, the test is false and the entries stay hidden.
-#     Each entry has an --id (bko-rescue, bko-rescue-toram,
-#     bko-rescue-nomodeset, bko-rescue-serial, bko-rescue-toram-serial,
-#     bko-backup, bko-backup-serial, bko-restore,
-#     bko-restore-serial); the default stays the first, and $bko_entry, which
-#     nothing in an image sets, picks another (the QEMU tests set it in their
-#     stick copy's EFI partition grub.cfg)
+#   - gets a GRUB menu with BackOtter entries only (docs/design/boot-menu.md):
+#     at the top "Restore this PC" (bko-restore-ram: toram bko.restore, on
+#     which the console starts the any-disk restore) and "Back up this PC"
+#     (bko-backup-ram: toram bko.stick-backup, on which the console starts
+#     bko-stick-backup, docs/design/stick-backup-boot.md), both run from RAM
+#     (docs/design/rescue-ram.md), and the submenu "Advanced..." (advanced),
+#     whose entries run from the stick: Restore and Back up on the serial
+#     console (bko-restore-serial, bko-backup-serial; console=ttyS0, for IPMI
+#     serial-over-LAN and tests; ttyAMA0 on arm64, whose image also keeps the
+#     stock menu's $cmdline) and on the screen (bko-restore, bko-backup), the
+#     plain BackOtter menu (bko-rescue) and in safe graphics
+#     (bko-rescue-nomodeset), GRUB's reboot (bko-reboot), and the submenu
+#     "Something else..." (more): the BackOtter menu on the serial console
+#     (bko-rescue-serial), run from RAM (bko-rescue-toram) and both
+#     (bko-rescue-toram-serial), GRUB's fwsetup under UEFI (bko-fwsetup) and
+#     the stock menu's firmware entries.  The restore entries are always
+#     shown: bko.restore looks on every disk (restorable.json only puts this
+#     stick's backup first).  GRUB waits for a key (no timeout, no default);
+#     on amd64 its menu is on the first serial port too, when there is one.
+#     A stick's config partition may name a harmless default and a timeout in
+#     backotter/boot.env (bko-holt stick --boot-default), and $bko_entry,
+#     which nothing in an image sets, picks any entry by its path, such as
+#     advanced>bko-backup (the QEMU tests set it in their stick copy's EFI
+#     partition grub.cfg).  The default line is a fixed 64-byte field that
+#     boot-test.py patches in place
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -69,8 +69,8 @@
 # still boot with Secure Boot on.  The EFI partition's only change is that
 # one grub.cfg, which no signature covers.
 #
-# --test makes the serial-console entry the default with a 3-second timeout,
-# for boot-test.py.
+# --test makes the serial-console entry (advanced>more>bko-rescue-serial) the
+# default with a 3-second timeout, for boot-test.py.
 #
 # Needs: xorriso 1.5 or later, dosfstools, mtools, squashfs-tools 4.6 or
 # later, python3 3.11 or later, cpio, and initramfs-tools' unmkinitramfs and
@@ -81,9 +81,11 @@ set -euo pipefail
 PLATFORM=linux                  # the backotter-live-PLATFORM-... in the name
 BASE=ubuntu-server-minimal
 LAYER=$BASE.backotter
-TIMEOUT=10
+TIMEOUT=-1                      # GRUB waits for a key (boot-menu.md, D3)
 CONFIG_MIB=256                  # marker.py's, every image's: the tools take 30, a real-world run's logs tens more
-DEFAULT=0
+DEFAULT=                        # none: GRUB highlights the first entry
+DEFAULT_FIELD=64                # the default line's bytes, padded with spaces, for boot-test.py
+BOOT_ENV_TIMEOUT=10             # boot.env's default without a usable bko_timeout
 CONFIG_PART=3
 BASIC_DATA_GUID=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7   # GPT "Microsoft basic data"
 PATH=$PATH:/usr/sbin:/sbin      # mkfs.vfat, for users whose PATH lacks sbin
@@ -92,7 +94,7 @@ die() { echo "make-img: $*" >&2; exit 1; }
 
 if [[ ${1:-} == --test ]]; then
     TIMEOUT=3
-    DEFAULT=3   # the serial-console entry
+    DEFAULT='advanced>more>bko-rescue-serial'   # the serial-console entry
     shift
 fi
 [[ $# -eq 3 || $# -eq 4 ]] || die "usage: $0 [--test] SOURCE_ISO SLIM_DIR LAYER_DIR [OUT_IMG]"
@@ -301,28 +303,76 @@ elif [ -e "$cmdpath/grub.cfg" ]; then
 fi
 EOF
 
-# The restore entries' test (docs/design/stick-restore-boot.md, "Offered only
-# when the stick holds a backup"), between the backup entries and the
-# firmware's, closed by "    fi" and "fi" after the two entries.  The disk is
-# PIN_CFG's bko_disk, and only when PIN_CFG pinned a partition on it
-# (bko_pin): the booted disk under UEFI (ESP_CFG's bko_boot_disk) and BIOS
-# ($root, hd0 to hd15), with this menu on it; never a CD, never the menu of
-# another stick.  btrfs is in the CD_MODULES Ubuntu builds into its signed
-# grubx64.efi and grubaa64.efi, as regexp and probe are; BIOS GRUB loads it
-# from $prefix/i386-pc, the ISO's, only if it is there.  A missing module or
-# an unknown disk: the test is false, and the entries stay hidden.
-IFS= read -r -d '' RESTORE_CFG <<'EOF' || true
-# Restore entries only when the booted stick holds a backup
-# (docs/design/stick-restore-boot.md): bko-stick-backup writes
-# restorable.json at the top of partition 4 after each PASS.
+# A per-stick boot default (docs/design/boot-menu.md, "Headless boxes"), for
+# boxes reached only over the network: backotter/boot.env on this stick's
+# config partition, GRUB's 1024-byte environment block, which
+# `bko-holt stick --boot-default ID [--boot-timeout N]` writes and no image
+# has.  load_env with a variable list loads only bko_default and
+# bko_timeout, never code (checked under UEFI, Secure Boot lockdown and BIOS,
+# boot-menu.md B1).  The default is taken only when it is one of the harmless
+# ids, the timeout only with it (BOOT_ENV_TIMEOUT if it isn't a number);
+# anything else, and GRUB waits as usual.  Read only from the stick PIN_CFG
+# pinned (bko_pin): never a CD, never another stick's menu.  The -f test keeps
+# a missing file's error off the screen.  regexp and loadenv are in Ubuntu's
+# signed GRUB; BIOS GRUB loads loadenv and fat from the ISO's i386-pc.
+IFS= read -r -d '' BOOT_ENV_CFG <<'EOF' || true
+# A per-stick boot default (docs/design/boot-menu.md): only a harmless id.
+set bko_default=
+set bko_timeout=
 if [ -n "$bko_pin" ]; then
-    if [ "$grub_platform" != "pc" ]; then
-        insmod btrfs
-    elif [ -e "$prefix/i386-pc/btrfs.mod" ]; then
-        insmod btrfs
+    if [ -f "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" ]; then
+        load_env --skip-sig --file "($bko_disk,gpt@CONFIG_PART@)/backotter/boot.env" bko_default bko_timeout
     fi
-    if [ -e "($bko_disk,gpt4)/restorable.json" ]; then
+fi
+if regexp '^(advanced>bko-rescue|advanced>bko-rescue-nomodeset|advanced>more>bko-rescue-serial|advanced>more>bko-rescue-toram|advanced>more>bko-rescue-toram-serial)$' "$bko_default"; then
+    set default="$bko_default"
+    if regexp '^[0-9]+$' "$bko_timeout"; then
+        set timeout="$bko_timeout"
+    else
+        set timeout=@TIMEOUT@
+    fi
+fi
+
 EOF
+BOOT_ENV_CFG=${BOOT_ENV_CFG//@CONFIG_PART@/$CONFIG_PART}
+BOOT_ENV_CFG=${BOOT_ENV_CFG//@TIMEOUT@/$BOOT_ENV_TIMEOUT}
+
+# GRUB's menu on the serial line too (boot-menu.md, "Headless boxes"): a box
+# with only a serial cable sees the same menu.  With no COM port the test
+# fails (one error line), and GRUB stays on the screen.  amd64 only: arm64's
+# UART isn't GRUB's com0, and its firmware mirrors the EFI console to the
+# PL011 itself (boot-menu.md OQ2; B1 couldn't check arm64).
+SERIAL_CFG=
+if [[ $arch == amd64 ]]; then
+    IFS= read -r -d '' SERIAL_CFG <<'EOF' || true
+# GRUB's menu on the first serial port too, when there is one.
+if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_output console serial; fi
+
+EOF
+fi
+
+# The default as a fixed field: `set default="ID"` padded with spaces after
+# the closing quote to DEFAULT_FIELD bytes, so that boot-test.py can write
+# any entry's path inside the quotes without moving the rest of the file.
+printf -v default_line 'set default="%s"' "$DEFAULT"
+((${#default_line} <= DEFAULT_FIELD)) || die "the default line is longer than $DEFAULT_FIELD bytes: $default_line"
+printf -v default_line "%-${DEFAULT_FIELD}s" "$default_line"
+
+# The stock menu's firmware entries ("Boot from next volume" and the like;
+# UEFI only, and arm64's menu, UEFI-only, has no grub_platform test), less
+# its "UEFI Firmware Settings", which bko-fwsetup replaces.
+if [[ $arch == arm64 ]]; then
+    stock_firmware=$(sed -n "/^menuentry 'Boot from next volume'/,\$p" "$work/grub.cfg.stock")
+else
+    stock_firmware=$(sed -n '/^grub_platform/,$p' "$work/grub.cfg.stock")
+fi
+stock_firmware=$(awk '
+    /^[[:space:]]*menuentry[[:space:]]/ && /UEFI Firmware Settings/ { skip = 1 }
+    !skip { print }
+    skip && /^[[:space:]]*}[[:space:]]*$/ { skip = 0 }
+' <<<"$stock_firmware")
+[[ $stock_firmware != *fwsetup* ]] ||
+    die "the stock menu runs fwsetup outside its \"UEFI Firmware Settings\" entry: a new ISO menu?"
 
 entry() {   # entry TITLE ID EXTRA_KERNEL_ARGS
     cat <<EOF
@@ -333,53 +383,75 @@ menuentry "$1" --id $2 {
 }
 EOF
 }
+indent() { sed 's/^./    &/'; }
 {
     cat <<EOF
 set timeout=$TIMEOUT
-set default=$DEFAULT
-# An entry by its --id, for the QEMU tests (docs/design/stick-backup-boot.md).
-if [ -n "\$bko_entry" ]; then set default="\$bko_entry"; set timeout=1; fi
+$default_line
 
 loadfont unicode
 
 set menu_color_normal=white/black
 set menu_color_highlight=black/light-gray
+# The submenus run in their own context, which sees only exported variables.
+export menu_color_normal
+export menu_color_highlight
 
 EOF
+    printf '%s' "$SERIAL_CFG"
     printf '%s' "$PIN_CFG"
     if [[ -n $grub_cmdline ]]; then
         sed -n '/^set cmdline=/,/^fi$/p' "$work/grub.cfg.stock"
+        echo 'export cmdline'
         echo
     fi
-    entry "BackOtter rescue" bko-rescue ""
-    # casper's toram: the squashfs files copied to RAM, so the stick can be
-    # pulled once the system is up (docs/design/rescue-ram.md, R3a); the
-    # serial twin beside the rescue's.  Never the default (Q1).
-    entry "BackOtter rescue (run from RAM)" bko-rescue-toram "toram"
-    entry "BackOtter rescue (safe graphics)" bko-rescue-nomodeset "nomodeset"
-    entry "BackOtter rescue (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
-    entry "BackOtter rescue (run from RAM, serial console $serial)" bko-rescue-toram-serial \
-        "console=tty0 console=$serial,115200n8 toram"
-    # The console starts bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
-    entry "Back up this PC to this stick" bko-backup "bko.stick-backup"
-    entry "Back up this PC to this stick (serial console $serial)" bko-backup-serial \
-        "console=tty0 console=$serial,115200n8 bko.stick-backup"
-    # The console starts bko-stick-restore on bko.stick-restore
-    # (stick-restore-boot.md); the entries only with a backup on the stick.
-    printf '%s' "$RESTORE_CFG"
+    printf '%s' "$BOOT_ENV_CFG"
+    # Last, so that it wins over both defaults above.
+    cat <<'EOF'
+# An entry by its path, for the QEMU tests (docs/design/stick-backup-boot.md):
+# advanced>bko-backup, advanced>more>bko-rescue-serial and the like.
+if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi
+
+EOF
+    # The top two run from RAM (casper's toram: the squashfs files copied
+    # to RAM, or the stick when they don't fit; docs/design/rescue-ram.md).
+    # The console starts the any-disk restore on bko.restore and
+    # bko-stick-backup on bko.stick-backup (stick-backup-boot.md).
+    entry "Restore this PC" bko-restore-ram "toram bko.restore"
+    entry "Back up this PC" bko-backup-ram "toram bko.stick-backup"
+    echo 'submenu "Advanced..." --id advanced {'
     {
-        entry "Restore this PC from this stick" bko-restore "bko.stick-restore"
-        entry "Restore this PC from this stick (serial console $serial)" bko-restore-serial \
-            "console=tty0 console=$serial,115200n8 bko.stick-restore"
-    } | sed 's/^/        /'
-    printf '    fi\nfi\n'
-    # The stock menu's firmware entries (UEFI only; arm64's menu, UEFI-only,
-    # has no grub_platform test).
-    if [[ $arch == arm64 ]]; then
-        sed -n "/^menuentry 'Boot from next volume'/,\$p" "$work/grub.cfg.stock"
-    else
-        sed -n '/^grub_platform/,$p' "$work/grub.cfg.stock"
-    fi
+        entry "Restore this PC (serial console $serial)" bko-restore-serial \
+            "console=tty0 console=$serial,115200n8 bko.restore"
+        entry "Back up this PC (serial console $serial)" bko-backup-serial \
+            "console=tty0 console=$serial,115200n8 bko.stick-backup"
+        entry "Restore this PC" bko-restore "bko.restore"
+        entry "Back up this PC" bko-backup "bko.stick-backup"
+        entry "BackOtter menu" bko-rescue ""
+        entry "BackOtter menu (safe graphics)" bko-rescue-nomodeset "nomodeset"
+        cat <<'EOF'
+menuentry "Reboot" --id bko-reboot {
+    reboot
+}
+EOF
+        echo 'submenu "Something else..." --id more {'
+        {
+            entry "BackOtter menu (serial console $serial)" bko-rescue-serial "console=tty0 console=$serial,115200n8"
+            entry "BackOtter menu (run from RAM)" bko-rescue-toram "toram"
+            entry "BackOtter menu (run from RAM, serial console $serial)" bko-rescue-toram-serial \
+                "console=tty0 console=$serial,115200n8 toram"
+            cat <<'EOF'
+if [ "$grub_platform" = "efi" ]; then
+    menuentry "UEFI firmware settings" --id bko-fwsetup {
+        fwsetup
+    }
+fi
+EOF
+            [[ -z $stock_firmware ]] || printf '%s\n' "$stock_firmware"
+        } | indent
+        echo '}'
+    } | indent
+    echo '}'
 } >"$work/grub.cfg"
 
 # --- The EFI partition: GRUB reads its menu from its own stick ----------------------

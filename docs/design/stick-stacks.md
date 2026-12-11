@@ -849,6 +849,12 @@ Open, for the farm runs to show:
 - The healthy md layout is built `--assume-clean`, as every load-built
   array is.
 - The restored guests boot on NVMe disks (the stick sees them so).
+  Not the Alpine guests (HN2, 2026-12-10): their mkinitfs features
+  (testvm/bootstrap/alpine.sh) have no nvme and load's rebuild keeps
+  them, so boot C boots them on their own bus (virtio-blk, the same
+  serials; stick-backup-qemu.py OWN_BUS_BOOT_PREFIXES).  Whether load
+  should add the target's disk driver to mkinitfs features is open (a
+  restore-output change: the user's call).
 
 ## S4-S5 code (2026-12-09)
 

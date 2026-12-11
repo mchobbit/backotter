@@ -151,7 +151,8 @@ stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own f
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
 first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
 --dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
-variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't), the passphrase
+variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; the Alpine guests
+on their own bus, their initramfs having no NVMe driver: OWN_BUS_BOOT_PREFIXES), the passphrase
 typed on the serial console by testvm/console-boot.py (a luks-keyfile guest's initramfs
 unlocks by itself: nothing typed), root over SSH with the guest's id_ed25519; boot D
 opens them read-only on the stick again:
@@ -3545,9 +3546,36 @@ def restored_memory(uefi: bool) -> int:
     return 6144 if uefi else 2048
 
 
-def bkos_boot(i: int, path: str) -> list[str]:
-    """bkos(I, PATH), booted from in index order (SeaBIOS takes the first; OVMF its entries)."""
+def guest_disk_bus(gdir: str) -> str:
+    """The bus the guest's disks are on: vm-run-options' --disk-bus, else vm-run's default
+    (virtio: virtio-blk)."""
+    opts = os.path.join(gdir, "vm-run-options")
+    words = shlex.split(open(opts).read()) if os.path.exists(opts) else []
+    return next((words[i + 1] for i, w in enumerate(words) if w == "--disk-bus" and i + 1 < len(words)), "virtio")
+
+
+# Guests whose initramfs has no NVMe driver: testvm/bootstrap/alpine.sh's mkinitfs features
+# ('ata base ide scsi usb virtio ext4' + lvm, cryptsetup, cryptkey) name no nvme, and load's
+# mkinitfs rebuild keeps the source's features.  Boot C boots these on their own bus (HN2,
+# 2026-12-10: on NVMe their initramfs found no root; the same restored disk boots over
+# virtio-blk); every other guest boots on NVMe, as the stick sees the disks.  Whether load
+# should add the target's disk driver to mkinitfs features is the user's call (restore output).
+OWN_BUS_BOOT_PREFIXES = ("alpine",)
+
+
+def boot_c_bus(gdir: str, g: str) -> str:
+    """The bus boot C attaches G's restored disks on (OWN_BUS_BOOT_PREFIXES)."""
+    return guest_disk_bus(gdir) if g.startswith(OWN_BUS_BOOT_PREFIXES) else "nvme"
+
+
+def bkos_boot(i: int, path: str, bus: str = "nvme") -> list[str]:
+    """bkos(I, PATH) on BUS (nvme or virtio: virtio-blk, the same serial), booted from in
+    index order (SeaBIOS takes the first; OVMF its entries)."""
     d = bkos(i, path)
+    if bus == "virtio":
+        d[-1] = f"virtio-blk-pci,drive=d{i},serial=BKOS1D{i}"
+    elif bus != "nvme":
+        raise SystemExit(f"stick-backup-qemu: boot C can't attach disks on bus {bus!r} (nvme or virtio)")
     d[-1] += f",bootindex={2 + i}"
     return d
 
@@ -3655,7 +3683,8 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     key = os.path.join(gdir, "id_ed25519")
     wrap = (["python3", CONSOLE_BOOT, f"{w}/console-{case}-{who}-booted-typed.log", os.path.join(gdir, typed[0]), "--"]
             if typed else None)
-    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
+    bus = boot_c_bus(gdir, g)
+    vm = VM(a, f"{case}-{who}-booted", [bkos_boot(i, p, bus) for i, p in blanks.items()], uefi=uefi, vars_file=vars_fd, wrap=wrap,
             memory=restored_memory(uefi))
     try:
         up = vm.wait_ssh(900, "root", key)

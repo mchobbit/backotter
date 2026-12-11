@@ -377,5 +377,52 @@ class BiosBootMemoryTest(unittest.TestCase):
         self.assertEqual(self.cmd(uefi=False)[0], 6144)
 
 
+class BootCBusTest(unittest.TestCase):
+    """HN2/Q2-H2 (2026-12-10): boot C attached the restored disks as NVMe, and
+    alpine324-luks's and alpine324-lvm's initramfs (mkinitfs features without nvme, as
+    testvm/bootstrap/alpine.sh builds them) found no root.  Boot C boots the Alpine guests on
+    their own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same
+    serials; every other guest on NVMe, as before."""
+
+    def setUp(self):
+        self.gdir = tempfile.mkdtemp(prefix="sbq-bus-")
+        self.addCleanup(shutil.rmtree, self.gdir, True)
+
+    def opts(self, text):
+        with open(os.path.join(self.gdir, "vm-run-options"), "w") as f:
+            f.write(text)
+
+    def test_default_is_virtio(self):
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "virtio")
+        self.opts("--uefi --no-secure-boot\n")
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "virtio")
+
+    def test_named_bus(self):
+        self.opts("--uefi --disk-bus nvme --disk b.qcow2\n")
+        self.assertEqual(sbq.guest_disk_bus(self.gdir), "nvme")
+
+    def test_alpine_guests_on_their_own_bus(self):
+        self.opts("--uefi --no-secure-boot\n")
+        for g in ("alpine324-luks", "alpine324-lvm"):
+            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "virtio")
+
+    def test_others_on_nvme(self):
+        self.opts("--uefi\n")
+        for g in ("ubuntu26-luks", "rocky10-lvm", "leap16"):
+            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "nvme")
+
+    def test_virtio_device(self):
+        d = sbq.bkos_boot(1, "/w/r1.qcow2", "virtio")
+        self.assertIn("virtio-blk-pci,drive=d1,serial=BKOS1D1,bootindex=3", d)
+        self.assertFalse(any(x.startswith("nvme,") for x in d))
+
+    def test_nvme_device(self):
+        self.assertIn("nvme,drive=d0,serial=BKOS1D0,bootindex=2", sbq.bkos_boot(0, "/w/r0.qcow2"))
+
+    def test_other_bus_refused(self):
+        with self.assertRaises(SystemExit):
+            sbq.bkos_boot(0, "/w/r0.qcow2", "sata")
+
+
 if __name__ == "__main__":
     unittest.main()

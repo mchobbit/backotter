@@ -92,7 +92,10 @@
 # scripts from starting services while it builds; apt runs with
 # DEBIAN_FRONTEND=noninteractive; the rescue's own swap (zram0) is off while
 # it installs, as the live session has none (its boot line masks
-# swap.target), and comes back after.
+# swap.target), and comes back after (through systemctl, as zram-generator's
+# unit holds it); the claimed swap's swapon runs from the rescue's root, not
+# chrooted into the live root, so the target sees it in /proc/swaps as
+# /dev/dm-N, as in the installer.
 
 set -euo pipefail
 USAGE="usage: linuxlite-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -452,7 +455,7 @@ ESP=$(part 1) ROOTP=$(part 2) SWAPP=$(part 3)
 # $W is a private tmpfs: nothing mounted below it reaches other mount
 # namespaces.  The target is mounted inside the live root, at the
 # installer's /tmp/calamares-root-*, so the live tools see it.
-ROOT_MAP="" SWAP_MAP="" HOST_SWAPS=()
+ROOT_MAP="" SWAP_MAP="" HOST_SWAPS=() PROC_SWAPS=/proc/swaps
 in_chroot_procs() {
     local p r
     for p in /proc/[0-9]*; do
@@ -476,13 +479,50 @@ teardown() {
     fi
     umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
 }
-# host_swaps_back: the rescue's own swap, off while the install ran, on again
-# with the priority it had.
+# swap_unit DEV: the active systemd swap unit that has DEV on (the rescue's
+# zram0 is systemd-zram-generator's dev-zram0.swap), or nothing.
+swap_unit() {
+    local u
+    command -v systemctl >/dev/null && command -v systemd-escape >/dev/null || return 1
+    u=$(systemd-escape -p --suffix=swap "$1" 2>/dev/null) || return 1
+    [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
+    printf '%s\n' "$u"
+}
+# host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
+# each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none).  A
+# swap a systemd unit holds goes off through systemctl: zram-generator's
+# systemd-zram-setup@zram0.service is BindsTo= dev-zram0.swap, so a bare
+# swapoff makes systemd stop it, and its ExecStop resets the device (a later
+# bare swapon then finds no swap header).
+host_swaps_off() {
+    local s prio u
+    while read -r s _ _ _ prio; do
+        [[ $s == /* ]] || continue
+        if u=$(swap_unit "$s"); then
+            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+        else
+            u=-
+            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
+        fi
+        HOST_SWAPS+=("$s $prio $u")
+        echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
+    done < <(tail -n +2 "$1")
+}
+# host_swaps_back: the rescue's own swaps on again: a unit's through
+# systemctl start (zram-generator sets zram0 up anew, and the unit's
+# Priority= applies), a bare one by swapon with the priority it had.  Only
+# warns: the install itself is done.
 host_swaps_back() {
-    local s
-    for s in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
-        if (( ${s##* } >= 0 )); then swapon -p "${s##* }" "${s% *}" || echo "couldn't turn ${s% *} on again" >&2
-        else swapon "${s% *}" || echo "couldn't turn ${s% *} on again" >&2
+    local r s prio u now
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s prio u <<<"$r"
+        if [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
+        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        fi
+        now=$(awk -v d="$s" '$1 == d { print $5 }' "$PROC_SWAPS")
+        if [[ -z $now ]]; then echo "the rescue's swap $s isn't on again" >&2
+        elif (( prio >= 0 && now != prio )); then echo "the rescue's swap $s is on again with priority $now, not $prio" >&2
         fi
     done
     HOST_SWAPS=()
@@ -527,7 +567,7 @@ if [[ -d /run/udev ]]; then mkdir -p "$L/run/udev"; mount --bind /run/udev "$L/r
 mount -t tmpfs -o mode=1777 tmp "$L/tmp"
 mkdir -p "$L/cdrom"; mount --bind "$W/iso" "$L/cdrom"
 live() { chroot "$L" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C "$@"; }
-for t in sfdisk mkfs.fat mkfs.ext4 e2label cryptsetup mkswap swaplabel swapon rsync sed; do
+for t in sfdisk mkfs.fat mkfs.ext4 e2label cryptsetup mkswap swaplabel rsync sed; do
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
 DISTRIBUTOR=$(awk -F'"' '$1 ~ /^[ \t]*bootloaderEntryName:/ { print $2; exit }' "$BRANDING")
@@ -550,15 +590,11 @@ blockdev --rereadpt "$DISK" 2>/dev/null || true
 udevadm settle
 
 # The live session boots with swap.target masked, so the swap the mount
-# module turns on is the only one: initramfs-tools' cryptroot hook takes the
-# biggest in /proc/swaps for the resume device it opens.  The rescue's own
-# (zram0) goes off until the end.
-while read -r s _ _ _ prio; do
-    [[ $s == /* ]] || continue
-    swapoff "$s" || die "couldn't turn the rescue's swap $s off"
-    HOST_SWAPS+=("$s $prio")
-    echo "the rescue's swap $s is off until the end (priority $prio)"
-done < <(tail -n +2 /proc/swaps)
+# module turns on is the only one: cryptsetup-initramfs's cryptroot hook
+# takes the biggest /dev entry of /proc/swaps for the resume device it opens
+# (its get_resume_devno, unlike initramfs-tools' resume hook, doesn't skip
+# zram).  The rescue's own (zram0) goes off until the end.
+host_swaps_off "$PROC_SWAPS"
 
 lss=$(blockdev --getss "$DISK")
 total=$(( $(blockdev --getsize64 "$DISK") / lss ))
@@ -618,7 +654,14 @@ ESP_UUID=$(uuid "$ESP")
 # The claimed swap first (swapon on the live host), then the target at
 # /tmp/calamares-root-*, then extraMounts, all by mount point; no
 # mountOptions, so every mount is "defaults".
-if [[ -n $SWAP_MAP ]]; then live swapon "/dev/mapper/$SWAP_MAP"; fi
+# The swapon runs from the rescue's own root, not chrooted into the live
+# root: /proc/swaps names a swap by its path from the namespace's root,
+# whoever reads it.  The installer's swapon runs in the live session's root
+# namespace, so the target's chroot sees /dev/dm-N there, which its /dev bind
+# resolves; one run in $L would show $L/dev/dm-N, which cryptroot's hook
+# skips (it takes only ^/dev/ lines), and the initramfs would lose the
+# swap's line.  The swapon(2) call is the same: no options, no priority.
+if [[ -n $SWAP_MAP ]]; then swapon "/dev/mapper/$SWAP_MAP"; fi
 fstab_ssd=$(disk_ssd /sys/block "$(fstab_module_disk "$ROOTP")")
 echo "fstab module: $(fstab_module_disk "$ROOTP") ssd=$fstab_ssd"
 TL=$(live mktemp -d /tmp/calamares-root-XXXXXXXX)
@@ -741,6 +784,15 @@ step "initramfscfg and initramfs (update-initramfs -k all -c -t)"
 cp --preserve=mode,timestamps "$KEY_HOOK" "$T/usr/share/initramfs-tools/hooks/encrypt_hook"
 chown 0:0 "$T/usr/share/initramfs-tools/hooks/encrypt_hook"
 chmod 755 "$T/usr/share/initramfs-tools/hooks/encrypt_hook"
+# cryptroot's get_resume_devno, as the target's chroot sees /proc/swaps: its
+# biggest /dev entry must be the claimed swap, as in the installer.
+if [[ -n $SWAP_MAP ]]; then
+    swap_dev=$(realpath "/dev/mapper/$SWAP_MAP")
+    resume_dev=$(in_root sh -c 'grep ^/dev/ /proc/swaps | sort -rnk3 | head -n 1 | cut -d " " -f 1')
+    [[ $resume_dev == "$swap_dev" ]] ||
+        die "the target sees ${resume_dev:-no /dev swap} as /proc/swaps' biggest, not the swap $swap_dev: cryptroot would miss the resume device"
+    echo "resume device as cryptroot's hook sees it: $resume_dev ($SWAP_MAP)"
+fi
 (
     umask 077
     printf 'UMASK=0077\n' >"$T/etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf"
@@ -752,7 +804,7 @@ grep -qE '^(\./)?cryptroot/crypttab$' <<<"$initrd_list" || die "the initramfs ha
 grep -qE '^(\./)?etc/crypttab$' <<<"$initrd_list" || die "the initramfs has no etc/crypttab (encrypt_hook)"
 grep -qE '^(\./)?crypto_keyfile\.bin$' <<<"$initrd_list" || die "the initramfs has no crypto_keyfile.bin (encrypt_hook)"
 # cryptroot's own crypttab: the root's line, and the swap's as the resume
-# device (/proc/swaps' biggest).
+# device (/proc/swaps' biggest /dev entry).
 initrd_tab=$(in_root sh -c 'd=$(mktemp -d /tmp/bko-initrd.XXXXXX) && unmkinitramfs "$1" "$d" &&
     find "$d" -path "*/cryptroot/crypttab" -exec cat {} +; rc=$?; rm -rf "$d"; exit $rc' sh "/boot/initrd.img-$kver")
 sed 's/^/    initramfs: /' <<<"$initrd_tab"

@@ -13,8 +13,11 @@ GRUB asks for the passphrase before Linux, so bs1-adopt records family A.
 typed boots in QEMU. The unit tests are in
 `testvm/test2/tests/test_linuxlite_bootstrap.py`.
 
-**Status:** written and unit-tested only. The rehearsal has not run, and
-nothing has touched the A100. Both wait for the user's approval.
+**Status:** written and unit-tested. The first rehearsal (cage,
+2026-12-11) stopped at the initramfs check: the swap's line was missing from
+cryptroot's crypttab, and the rescue's zram0 didn't come back (both fixed,
+see "Where it is not the installer"; not rerun yet). Nothing has touched the
+A100. Both wait for the user's approval.
 
 ## The ISO
 
@@ -174,9 +177,17 @@ on Ubuntu reads it).
 then `update-initramfs -k all -c -t`. With `-c`, `linux-version` lists
 `/boot/vmlinuz-*`: only `7.3.0-linuxlite`. cryptsetup-initramfs's
 `cryptroot` hook puts the root's line in `cryptroot/crypttab` and also the
-swap's, as the resume device: `get_resume_devno` takes the biggest `/dev`
-entry of `/proc/swaps`, which the mount module's swapon filled. The key file
-is in the image, but crypttab says `none`, so nothing uses it at boot.
+swap's, as the resume device. Its `get_resume_devno` (no uswsusp config, no
+`resume=` on the live command line, no `RESUME` in initramfs-tools' config)
+takes the biggest `/dev` entry of `/proc/swaps` (`grep ^/dev/ /proc/swaps |
+sort -rnk3 | head -n 1`), which the mount module's swapon filled. The kernel
+names each swap there by its path from the mount namespace's root, whoever
+reads it; the swapon ran in the live session's root, so the chroot sees
+`/dev/dm-N`, which its `/dev` bind resolves. initramfs-tools' own `resume`
+hook picks nothing in a chroot (`ischroot`), so the image has no
+`zz-resume-auto`; at boot the resume device comes from GRUB's `resume=`.
+The key file is in the image, but crypttab says `none`, so nothing uses it
+at boot.
 
 **users:** `useradd -m -U -s /bin/bash -c tester tester`, the groups sudo,
 adm, cdrom, dip, plugdev, lpadmin, sambashare, users, video (all already in
@@ -347,16 +358,36 @@ reach the serial port. Extra keys land in LightDM's greeter.
   `DEBIAN_FRONTEND=noninteractive`.
 - The rescue's own swap (zram0) is off while the script installs, and comes
   back after with its priority. The live session has no swap
-  (`systemd.mask=swap.target`), and cryptroot's hook takes the biggest swap
-  in `/proc/swaps` for the resume device. On the rehearsal's 40 GiB disk
-  the LUKS swap (3.95 GiB) would be smaller than the rescue's zram (half the
-  RAM), so the initramfs would lose the swap's line.
+  (`systemd.mask=swap.target`), and cryptroot's `get_resume_devno` takes
+  the biggest `/dev` entry of `/proc/swaps` for the resume device; unlike
+  initramfs-tools' `resume` hook it doesn't skip zram. In the rehearsal the
+  zram (half the RAM, 3.83 GiB) is only a little smaller than the LUKS swap
+  (3.95 GiB); a bigger zram would take the swap's line out of the initramfs.
+  zram0 goes off and on through systemd (`systemctl stop`/`start
+  dev-zram0.swap`): zram-generator 1.2.1 makes
+  `systemd-zram-setup@zram0.service` `BindsTo=dev-zram0.swap`, so a bare
+  `swapoff` makes systemd stop that service, whose `ExecStop` resets the
+  device, and a bare `swapon` later fails with "read swap header failed"
+  (the first rehearsal). `systemctl start` sets zram0 up anew (empty, as a
+  swap may be) with the unit's `Priority=` (100). A swap with no active unit
+  goes off by `swapoff` and on by `swapon -p` with its old priority. The
+  script warns, without failing, if a swap isn't back with its priority.
+- The claimed swap's `swapon` runs on the rescue itself, not chrooted into
+  the live root. The installer's runs in the live session's root namespace,
+  so the target's chroot sees `/dev/dm-N` in `/proc/swaps`. One chrooted
+  into the live root showed `/run/bko-linuxlite/live/dev/dm-N` there, which
+  cryptroot's `^/dev/` skips: the first rehearsal's initramfs had no line
+  for the swap. The swapon(2) call is the same (no options, no priority);
+  only the rescue's util-linux makes it instead of the image's.
 - The script closes both LUKS mappings at the end; the installer leaves
   them open (its umount module does no luksClose). The rescue system
   carries on afterwards. The EXIT trap stays armed until after
   `BKO-LINUXLITE-INSTALL-OK`, so a failed close still turns the rescue's
   swap on again and retries the closes.
 - The script checks things the installer doesn't. It stops if one fails:
+  - before `update-initramfs`, the target's chroot sees the swap's
+    `/dev/dm-N` as `/proc/swaps`' biggest `/dev` entry (the hook's own
+    line);
   - the initramfs's `cryptroot/crypttab` names both volumes;
   - `EFI/ubuntu/grub.cfg` equals `EFI/Linux_Lite/grub.cfg`;
   - no installer package is left;
@@ -501,9 +532,12 @@ items.
 
 ## Open items
 
-- **The rehearsal has not run.** Nothing here has been checked on a booted
-  system: the GRUB prompt on OVMF's serial console, the blind typing's
-  timing behind Plymouth, the sector numbers, cryptroot's resume line.
+- **The rehearsal has not passed.** The first run (cage, 2026-12-11)
+  matched the layout to the sector (sfdisk's lines as above) and copied the
+  image, then stopped at cryptroot's resume line (fixed, not rerun).
+  Nothing here has been checked on a booted system: the GRUB prompt on
+  OVMF's serial console, the blind typing's timing behind Plymouth,
+  cryptroot's resume line in a built initramfs.
 - **`chattr +i` on `ubuntu.sources`** (choose-apt-mirror.sh). Does bko-holt's
   backup record the immutable flag, and its restore put it back? If not,
   verify should show a difference. Restore fidelity says it must be kept. To

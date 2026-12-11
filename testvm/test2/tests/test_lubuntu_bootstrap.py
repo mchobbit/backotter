@@ -637,6 +637,9 @@ class AdoptFamilyS(unittest.TestCase):
         # dracut's image, host-only: systemd among its modules; its
         # etc/crypttab 70crypt's copy of the root's line (the device as
         # /dev/disk/by-uuid/), made from crypttab as it is at the remake.
+        # Read by lsinitrd with GNU cpio (with bsdcpio, macOS's, bs1-luks
+        # reads images with bsdtar).
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
         exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
             #!/bin/sh
             case "$1" in

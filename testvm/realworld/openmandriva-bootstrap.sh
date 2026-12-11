@@ -426,6 +426,74 @@ try_remove_list() {
          END { print "" }' "$1"
 }
 
+# The initramfs, read with the target's own tools.  dracut 112's lsinitrd
+# takes files out with `cpio --extract --to-stdout` (-f's files, -m's
+# modules.txt, the version, the command line), which only GNU cpio has
+# (or 3cpio, which lsinitrd prefers).  The target's cpio is libarchive's
+# bsdcpio (cpio-3.8.9; the image has no GNU cpio), which has no
+# --to-stdout: lsinitrd lists the files, reads none and exits non-zero
+# (the first rehearsal, 2026-12-11).  So, unless the target has GNU cpio
+# or 3cpio, the image is read as lsinitrd reads it, with the target's
+# bsdtar (libarchive: every compression dracut uses): an early cpio
+# (uncompressed, with early_cpio or microcode in it) first, then, past it
+# (dracut's skipcpio), the main archive.
+
+# initrd_lsinitrd: the target's lsinitrd can read images (GNU cpio, or
+# 3cpio).
+initrd_lsinitrd() {
+    in_root sh -c 'command -v 3cpio || cpio --version 2>/dev/null | grep "GNU cpio"' >/dev/null 2>&1
+}
+
+# initrd_skip IMG: the target's skipcpio when IMG (the target's path)
+# starts with an early cpio, else nothing.
+initrd_skip() {
+    local early s
+    [[ $(head -c 6 -- "$T$1" | tr -d '\000') == 07070[12] ]] || return 0
+    early=$(in_root bsdtar -tf "$1") || { echo "the target's bsdtar can't read $1" >&2; return 1; }
+    grep -Eqx '(\./)?(early_cpio|kernel/[^/]+/microcode/[^/]+\.bin)' <<<"$early" || return 0
+    for s in /usr/lib/dracut/src/skipcpio/skipcpio /usr/lib/dracut/skipcpio; do
+        if [[ -x $T$s ]]; then echo "$s"; return 0; fi
+    done
+    echo "$1 starts with an early cpio, but the target has no /usr/lib/dracut/skipcpio to read past it" >&2
+    return 1
+}
+
+# initrd_main IMG SKIP: IMG's main archive (still compressed).
+initrd_main() { if [[ -n $2 ]]; then in_root "$2" "$1"; else in_root cat -- "$1"; fi; }
+
+# initrd_read ls IMG / modules IMG / cat IMG FILE: the image's paths (no
+# leading ./), its dracut modules (modules.txt, or lsinitrd -m's lines), or
+# FILE's bytes (from the main archive).  Non-zero, with a message, when the
+# target's tools can't read the image.
+initrd_read() {
+    local how=$1 img=$2 skip list d
+    if initrd_lsinitrd; then
+        case $how in
+        ls) in_root lsinitrd "$img" | sed -E 's/ -> .*//; s/.* //; s|^\./||' ;;
+        modules) in_root lsinitrd -m "$img" ;;
+        cat) in_root lsinitrd -f "$3" "$img" ;;
+        esac
+        return
+    fi
+    skip=$(initrd_skip "$img") || return 1
+    list=$(initrd_main "$img" "$skip" | in_root bsdtar -tf -) || { echo "the target's bsdtar can't list $img" >&2; return 1; }
+    case $how in
+    ls)
+        { if [[ -n $skip ]]; then in_root bsdtar -tf "$img" || return 1; fi
+          printf '%s\n' "$list"; } | sed 's|^\./||'
+        ;;
+    modules)
+        for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do
+            if grep -Eqx "(\./)?$d/modules\.txt" <<<"$list"; then
+                initrd_main "$img" "$skip" | in_root bsdtar -xOf - "$d/modules.txt"
+                return
+            fi
+        done
+        ;;
+    cat) initrd_main "$img" "$skip" | in_root bsdtar -xOf - "$3" ;;
+    esac
+}
+
 # SDDM_PY (run by the live system's python3, FILE SESSION): the
 # displaymanager module's DMsddm.set_autologin with no autologin user:
 # configparser (strict=False, case kept) reads sddm.conf, [Autologin] made
@@ -921,11 +989,12 @@ step "dracut -f --kver $KVER"
 in_root dracut -f --kver "$KVER"
 IMG=/boot/initrd-$KVER.img
 [[ -s $T$IMG ]] || die "dracut made no $IMG"
-initrd_list=$(in_root lsinitrd "$IMG")
+initrd_list=$(initrd_read ls "$IMG") || die "the target's tools can't list $IMG"
 grep -qE '(^|[[:space:]])crypto_keyfile\.bin$' <<<"$initrd_list" || die "the initramfs has no crypto_keyfile.bin (calamares-luks.conf)"
 grep -qE '(^|[[:space:]])etc/crypttab$' <<<"$initrd_list" || die "the initramfs has no etc/crypttab (calamares-luks.conf)"
-in_root lsinitrd -m "$IMG" | grep -qx systemd || die "the initramfs has no systemd module"
-ict=$(in_root lsinitrd -f etc/crypttab "$IMG")
+initrd_mods=$(initrd_read modules "$IMG") || die "the target's tools can't read $IMG's dracut modules"
+grep -qx systemd <<<"$initrd_mods" || die "the initramfs has no systemd module"
+ict=$(initrd_read cat "$IMG" etc/crypttab) || die "the target's tools can't read etc/crypttab from $IMG"
 grep -qE "^$MAP +UUID=$LUKS_UUID +/crypto_keyfile\.bin +luks$" <<<"$ict" ||
     die "the initramfs's etc/crypttab doesn't open $MAP with the key file"
 echo "initramfs: $IMG opens $MAP with /crypto_keyfile.bin ($(stat -c %a "$T$IMG"))"

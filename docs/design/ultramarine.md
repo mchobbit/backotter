@@ -227,6 +227,17 @@ The fix, a source change for a High-effort subagent and the user's OK:
 
 ## Rehearsal (QEMU, on a KVM host) — not yet run
 
+**First run (2026-12-11, czerny): stopped in the rescue boot by a wrong
+check, not a bad initramfs.** The bootstrap's "checking the boot setup"
+looked for `luks-<U> UUID=<U>` in the initramfs's crypttab. dracut 111's
+host-only filter (`modules.d/70crypt/module-setup.sh`) keeps the line
+(`x-initrd.attach` forces it in), but it rewrites the device field to
+`/dev/disk/by-uuid/<U>`. The saved disk's initramfs holds
+`luks-<U> /dev/disk/by-uuid/<U> none discard,x-initrd.attach`, and
+systemd-cryptsetup with its generators is there. The check now wants
+exactly that line (`initrd_crypttab_text`). Saved state:
+czerny:/bkoscratch/um45-rehearsal-fail-20261211.
+
 ```
 ultramarine-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
 ```

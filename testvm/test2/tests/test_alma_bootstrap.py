@@ -504,7 +504,7 @@ class Rehearsal(unittest.TestCase):
         self.assertRegex(QTEXT, r"\nSIZE=80G +# the target disk\n")
 
     def test_boots_and_bs1(self):
-        order = [QTEXT.index(s) for s in ("vm rescue rescue", "ALMA_NO_EXEC=1 $RUN", "$SSHD_RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
+        order = [QTEXT.index(s) for s in ("vm rescue rescue", "'$DRY_RUN $SERIAL $ARGS'", "$SSHD_RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
                                           "vm alma drive", 'python3 "$HERE/backshot1/bs1-qemu.py"')]
         self.assertEqual(order, sorted(order))
         self.assertIn('--port $((PORT + 1)) --luks-typed --luks-monitor', QTEXT)
@@ -512,6 +512,45 @@ class Rehearsal(unittest.TestCase):
         self.assertIn('cp "$PASS" "$G/console-passphrase"', QTEXT)
         self.assertIn("grep -qx '  (LUKS: S)'", QTEXT)
         self.assertIn('ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
+
+    def test_env_assignments_reach_the_bootstrap(self):
+        # The rehearsal's own ssh commands, run here with a stub sudo and a
+        # stub alma-bootstrap.sh that prints what it got: the dry run must
+        # see ALMA_NO_EXEC=1 (`ALMA_NO_EXEC=1 $RUN` with RUN="cd / && bash
+        # ..." bound it to the cd alone, and the dry run kexec'd Anaconda).
+        code = [ln for ln in QTEXT.splitlines() if not ln.lstrip().startswith("#")]
+        self.assertEqual([ln for ln in code if re.search(r"[A-Z_]+=\S* \$\{?[A-Z_]*RUN\b", ln)], [])
+        defs = re.findall(r"^((?:[A-Z_]*RUN|ARGS)=.*)$", QTEXT, re.M)
+        self.assertEqual(len(defs), 4, defs)
+        calls = {}
+        for line in QTEXT.splitlines():
+            m = re.search(r"""\bon backotter ("sudo -n bash -c '[^'"]*\$[A-Z_]*RUN [^"]*'")""", line)
+            if m:
+                log = re.search(r'"\$W/(bootstrap[-a-z]*\.log)"', line)
+                calls[log.group(1) if log else m.group(1)] = m.group(1)
+        self.assertIn("bootstrap-dry.log", calls)
+        self.assertIn("bootstrap.log", calls)
+        with tempfile.TemporaryDirectory() as d:
+            p, bin_ = Path(d) / "p", Path(d) / "bin"
+            p.mkdir()
+            bin_.mkdir()
+            exe(bin_ / "sudo", '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
+            exe(p / "alma-bootstrap.sh", '#!/bin/sh\necho "cwd=$(pwd) no_exec=${ALMA_NO_EXEC-unset}'
+                                         ' sshd=${ALMA_INSTALLER_SSHD-unset} args=$*"\n')
+            env = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": d}
+            seen = {}
+            for name, cmd in calls.items():
+                body = (f"P={shlex.quote(str(p))} KD=/k HOST=h ISO=/i/x.iso SERIAL=S1 BIG_SERIAL=B1\n"
+                        + "\n".join(defs) + f"\nbash -c {cmd}\n")
+                r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=30, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                seen[name] = r.stdout.strip()
+        args = f"S1 {p}/x.iso /k h"
+        self.assertEqual(seen["bootstrap-dry.log"], f"cwd=/ no_exec=1 sshd=unset args={args}")
+        self.assertEqual(seen["bootstrap.log"], f"cwd=/ no_exec=unset sshd=1 args={args}")
+        for name, out in seen.items():
+            if not name.endswith(".log"):
+                self.assertRegex(out, r"^cwd=/ no_exec=unset sshd=unset args=(NOSUCHSERIAL|B1) ")
 
 
 def modern_bash():

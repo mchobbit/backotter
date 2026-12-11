@@ -253,6 +253,9 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
 RUN="cd / && bash $P/alma-bootstrap.sh"
+# Each env assignment goes right before bash: `ALMA_NO_EXEC=1 $RUN` would bind
+# it to the cd alone, and the "dry" run would kexec the installer.
+DRY_RUN="cd / && ALMA_NO_EXEC=1 bash $P/alma-bootstrap.sh"
 # The installer's sshd: this rehearsal's opt-in (slirp: 127.0.0.1 only).
 SSHD_RUN="cd / && ALMA_INSTALLER_SSHD=1 bash $P/alma-bootstrap.sh"
 ARGS="$P/$(basename "$ISO") $KD $HOST"
@@ -261,7 +264,7 @@ out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
 check "a serial no disk has is refused: $(tail -n 1 <<<"$out")" grep -q 'not exactly one disk has serial NOSUCHSERIAL' <<<"$out"
 out=$(on backotter "sudo -n bash -c '$RUN $BIG_SERIAL $ARGS'" 2>&1)
 check "the drive's own serial is refused: $(tail -n 1 <<<"$out")" grep -q 'is a USB disk' <<<"$out"
-ON_TIMEOUT=1800 on backotter "sudo -n bash -c 'ALMA_NO_EXEC=1 $RUN $SERIAL $ARGS'" >"$W/bootstrap-dry.log" 2>&1
+ON_TIMEOUT=1800 on backotter "sudo -n bash -c '$DRY_RUN $SERIAL $ARGS'" >"$W/bootstrap-dry.log" 2>&1
 rc=$?
 set -e
 echo "  ALMA_NO_EXEC=1: exit $rc (bootstrap-dry.log)"

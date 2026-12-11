@@ -334,18 +334,51 @@ check "the disk carries ZimaOS's eight partitions" on backotter "test \"\$(lsblk
 check "the drive unmounts (the image isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
+# EFIVARS: sh for the guest, which need not have efibootmgr (ZimaOS 1.8.1
+# printed nothing for it). efi_mount mounts efivarfs where the firmware is
+# UEFI and it isn't mounted; efi_words NAME prints the global variable NAME's
+# 2-byte little-endian words after its 4-byte attributes as upper-case hex,
+# one a line (BootCurrent: one; BootOrder: the list). Bytes by od, else by
+# bash's read (a NUL reads as empty: 0).
+EFIVARS=$(cat <<'EOF'
+efi_mount() {
+    if [ -d /sys/firmware/efi ] && ! grep -q '^[^ ]* /sys/firmware/efi/efivars efivarfs ' /proc/mounts; then
+        mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+    fi
+}
+efi_bytes() {
+    od -An -v -tu1 "$1" 2>/dev/null ||
+        LC_ALL=C bash -c "while IFS= read -r -d '' -n 1 c; do printf '%d\n' \"'\$c\"; done" <"$1"
+}
+efi_words() {
+    efi_f=/sys/firmware/efi/efivars/$1-8be4df61-93ca-11d2-aa0d-00e098032b8c
+    [ -r "$efi_f" ] || { echo "efi_words: no $efi_f" >&2; return 1; }
+    efi_i=0 efi_lo=
+    for efi_b in $(efi_bytes "$efi_f"); do
+        efi_i=$((efi_i + 1))
+        [ "$efi_i" -gt 4 ] || continue
+        if [ -z "$efi_lo" ]; then efi_lo=$efi_b; else printf '%02X%02X\n' "$efi_b" "$efi_lo"; efi_lo=; fi
+    done
+}
+EOF
+)
 # zimaos_checks NAME: what both ZimaOS boots must show, and their facts in
-# WORK_DIR/facts-NAME.txt.
+# WORK_DIR/facts-NAME.txt (stderr kept: a missing tool shows).
 zimaos_checks() {
     local n=$1
-    on root 'cat /proc/cmdline; hostname; cat /etc/hostname; grep -E "^(ID|VERSION_ID)=" /etc/os-release
-             findmnt -no FSTYPE,OPTIONS /etc; sshd -T 2>&1 | grep -Ei "^(permitrootlogin|persourcemaxstartups|persourcepenalties|maxstartups|passwordauthentication|authorizedkeysfile) "
+    on root "$EFIVARS"'
+             cat /proc/cmdline; hostname; cat /etc/hostname; grep -E "^(ID|VERSION_ID)=" /etc/os-release
+             findmnt -no FSTYPE,OPTIONS /etc; sshd -T | grep -Ei "^(permitrootlogin|persourcemaxstartups|persourcepenalties|maxstartups|passwordauthentication|authorizedkeysfile) "
              systemctl is-enabled sshd.service; systemctl is-active sshd.service
              systemctl --failed --no-legend; systemctl is-system-running
              ls -la /DATA/.ssh; ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
              grep -a -E "^[A-Z_]+=" /mnt/boot/EFI/BOOT/grubenv; rauc status 2>&1
-             systemctl status --no-pager casaos-first-boot.service casaos-installer.service zimaos-mark-good.service 2>&1 | grep -E "^(●|  *(Loaded|Active):)"
-             cat /var/log/icewhale/first-boot-hostname.log 2>&1; efibootmgr 2>&1 | grep -E "^Boot(Current|Order)"
+             systemctl status --no-pager casaos-first-boot.service casaos-installer.service zimaos-mark-good.service | grep -E "^(●|  *(Loaded|Active):)"
+             cat /var/log/icewhale/first-boot-hostname.log 2>&1
+             echo "efibootmgr: $(command -v efibootmgr || echo none)"
+             echo "efivarfs as booted: $(findmnt -no TARGET,OPTIONS -t efivarfs || echo not mounted)"
+             efi_mount; echo "BootCurrent (efivarfs):" $(efi_words BootCurrent); echo "BootOrder (efivarfs):" $(efi_words BootOrder)
+             if command -v efibootmgr >/dev/null; then efibootmgr | grep -E "^Boot(Current|Order)"; fi
              find /mnt/overlay -maxdepth 2 2>&1 | head -40' >"$W/facts-$n.txt" 2>&1 || true
     check "$n: slot A booted (rauc.slot=A, casaos-system0)" on root "grep -qw rauc.slot=A /proc/cmdline && grep -qi 'root=PARTUUID=$SYSTEM0' /proc/cmdline"
     check "$n: ZimaOS 1.8.1" on root "grep -qx ID=zimaos /etc/os-release && grep -qx VERSION_ID=1.8.1 /etc/os-release"
@@ -357,7 +390,8 @@ zimaos_checks() {
     check "$n: the fixed host key" on root "cmp -s /etc/ssh/ssh_host_ed25519_key.pub - " <"$K/ssh_host_ed25519_key.pub"
     check "$n: root's key in /DATA/.ssh (700, 600)" on root "test \"\$(stat -c %a /DATA/.ssh) \$(stat -c %a /DATA/.ssh/authorized_keys)\" = '700 600'"
     check "$n: grubenv has a MACHINE_ID" on root "grep -aq '^MACHINE_ID=.' /mnt/boot/EFI/BOOT/grubenv"
-    check "$n: the firmware booted the ZimaOS entry" on root "efibootmgr | grep -qx 'BootCurrent: ${entry:-none}'"
+    check "$n: the firmware booted the ZimaOS entry (BootCurrent ${entry:-none}, from efivarfs)" on root "$EFIVARS
+        efi_mount && test \"\$(efi_words BootCurrent)\" = '${entry:-none}'"
 }
 # wait_boot NAME: until systemd's startup is done (is-system-running --wait):
 # sshd answers before casaos-first-boot.service (a oneshot of
@@ -378,12 +412,18 @@ settle_ssh() {
     check "$1: 12 connections in a row from one address ($ok answered)" test "$ok" = 12
 }
 
+# The first boot only after a clean bootstrap (a broken install must not
+# boot); the second whenever the first answered on SSH, so what only it
+# shows (the helper ran once, slot A marked good) is known even when a
+# first-boot check failed.
+zimaos_booted=
 if ((${#fails[@]} == 0)); then
     echo "== zimaos: the disk alone, from NVRAM (its first boot)"
     vm zimaos
     shots zimaos 20 40 60 90 120 180 240 300 420 600
     if wait_ssh root 900; then
         echo "  root's SSH answered"
+        zimaos_booted=1
         wait_boot zimaos
         zimaos_checks zimaos
         check "zimaos: casaos-first-boot.service ran the seed's hostname helper" on root "grep -q 'BackShot1: hostname set to $HOST' /var/log/icewhale/first-boot-hostname.log"
@@ -396,7 +436,7 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if [[ $zimaos_booted ]]; then
     echo "== zimaos-again: the disk alone (not a first boot)"
     vm zimaos-again
     shots zimaos-again 20 60 120 240

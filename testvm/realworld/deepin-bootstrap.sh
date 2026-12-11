@@ -1,0 +1,513 @@
+#!/bin/bash
+# Install deepin 25.3.0 (community, immutable "deepin-immutable") on a real
+# machine from another running Linux (the BackOtter rescue stick), with
+# deepin's own installer backend in a chroot of the ISO's live root:
+# deepin-installer-config, deepin-installer-parted and the installer's hook
+# jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
+# HooksManager runs them.  Groundwork for BackShot1 on the Thinkpad (the
+# Lenovo A100); docs/design/deepin.md has the research.  NOT YET REHEARSED:
+# nothing here has run (deepin-bootstrap-qemu.sh is the rehearsal).  As root,
+# on the rescue:
+#
+#   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
+#
+#   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL)
+#   ISO       deepin-desktop-community-25.3.0-amd64.iso (its SHA-256 is
+#             checked against the one pinned here, from SHA256SUMS beside it
+#             on cdimage.deepin.com; deepin publishes no signature there), on
+#             a disk that isn't SERIAL
+#   KEYS_DIR  authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
+#             (the fixed host key), BackShot1's keys/ on the backup drive; the
+#             desktop user's password is kept there too, in deepin-password
+#             (made on the first run, 0600)
+#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   --luks    the installer's "full disk encryption" (DI_PARTITION_TYPE 2),
+#             its passphrase KEYS_DIR/disk-passphrase's bytes (printf '%s', no
+#             final newline; printable ASCII without ', below)
+#
+# What the installer makes (docs/design/deepin.md, "The layout"): GPT; p1
+# vfat "EFI" 300 MiB at /boot/efi; p2 ext4 "Boot" 4096 MiB at /boot; then
+# SWAP (MemTotal MiB + sqrt(MemTotal MiB x 1024), at most 16 GiB), Roota
+# (ext4, 23552 MiB, the physical root: /ostree/repo and the base deployment)
+# and _dde_data (ext4, the rest, /persistent: the extension layer, the
+# overlay upper dirs of /usr, /etc and /opt, /var, /home, /root).  Without
+# --luks those three are partitions p3-p5.  With --luks they are LVs (in that
+# order) of one VG "vg<seconds>" on one PV, p3 "System", a LUKS2 volume
+# (cryptsetup's defaults but --pbkdf pbkdf2 --pbkdf-memory 512000 --key-size
+# 256, so aes-xts-plain64 with two 128-bit keys; LUKS label System; a token 0
+# "usec-full-crypt" naming keyslot 0) opened as luks_crypt0; /etc/crypttab
+# "luks_crypt0 UUID=... none luks,initramfs,keyscript=/lib/usec-crypt-kit/
+# usec-askpass" (deepin's own askpass, which asks through Plymouth at boot).
+# GRUB with shim in EFI/deepin, the NVRAM entry "deepin"
+# (\EFI\deepin\shimx64.efi), shim also as EFI/boot/bootx64.efi; grub.cfg
+# written by deepin-immutable-ctl admin deploy, with root=UUID= (Roota) and
+# persistent=UUID= (_dde_data); the 6.18 kernel (the ISO's default "Install
+# Deepin 25 with kernel 6.18" entry: its oem hook 04_set_kernel purges the
+# 6.6 one); the desktop user bko.  Then only: root's authorized_keys (in
+# /persistent/root, where fstab binds /root from; root's password stays
+# locked), the fixed host key, openssh-server (deepin's desktop has none: its
+# debs go in through the installer's own oem/deb mechanism, below), ssh
+# enabled, avahi-daemon enabled if it isn't, and the LUKS passphrase scrubbed
+# from the installed /etc/deepin-installer/deepin-installer.conf (the
+# installer copies its whole config there and clears only the user's
+# password).
+#
+# Where this stands in for deepin's GUI (docs/design/deepin.md, "What the
+# bootstrap does"): the GUI's unattended mode (DI_INSTALL_MODE
+# auto-no-first-boot) computes the partition plan (PartitionAutoManager) and
+# writes it to /etc/deepin-installer/partition_policy.json, which the hook
+# 02_parted_manager hands to deepin-installer-parted; partition_policy below
+# writes that file by the same rules.  Settings the GUI's pages would set are
+# set with installer_set (installer_settings).  Departures, each for the
+# machine's sake, not the result's: DI_USE_RTC_TIME_CONFIG false (true shifts
+# the rescue's clock by -8 h and back, runs hwclock --hctosys on it and keeps
+# the RTC in local time), DI_IS_SAVE_AUTHORIZED_DATA_CONFIG false (UOS
+# licence data stashed in sectors 64-2047 of the disk), and
+# DI_PASSWORD_ENCRYPTION_CONFIG false (the user's password is given plain,
+# not encrypted by the GUI).  /proc/cmdline in the chroot is the ISO's 6.18
+# install entry's, not the rescue's.
+#
+# The installer's own side effects on the machine that runs it, which this
+# can't avoid (they are in its hook functions): swapoff -a (the rescue's own
+# swap too), deleting the NVRAM's dump-* variables before grub-install, and
+# the LUKS passphrase on a "bash -c" command line while
+# deepin-installer-parted formats and opens the volume (echo '...' |
+# cryptsetup).  Everything this mounts is in a mount namespace of its own,
+# so nothing of the chroot outlives the run.
+#
+# openssh-server's debs: from ISO's name with .debs for .iso beside it, if
+# its SHA256SUMS checks; otherwise downloaded once (this needs the network)
+# by the live root's apt from DI_APT_SOURCE_DEB (the ISO's oem/settings.ini:
+# deepin's community repository), into lists and caches of its own in the
+# chroot's /run, and kept there for the next run.
+#
+# Prints BKO-DEEPIN-INSTALL-OK.
+
+set -euo pipefail
+ARGS=("$@")
+LUKS=no
+if [[ ${1:-} == --luks ]]; then LUKS=yes; shift; fi
+USAGE="usage: deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]"
+if (($# < 3 || $# > 5)); then echo "$USAGE" >&2; exit 1; fi
+SERIAL=$1
+ISO=$2
+KEYS=$3
+HOST=${4:-thinkpad}
+TZONE=${5:-Europe/Paris}
+ISO_SHA256=580b40c25ab5c437581db27dbd0fa3157499145e76dfcfefa0ec3c69ff3fe4ef
+ISO_NAME=deepin-desktop-community-25.3.0-amd64.iso
+KERNEL_SERIES=6.18
+USERNAME=bko
+SSH_PACKAGES="openssh-server"
+W=/run/bko-deepin
+LIVE=/usr/lib/live/mount/medium          # the installer's DI_LIVE_DIR_ENV
+CONF=/etc/deepin-installer/deepin-installer.conf
+TOOLS=/usr/share/deepin-installer/tools
+CRYPT_MAP=luks_crypt0
+# The ISO's grub.cfg, "Install Deepin 25 with kernel 6.18 desktop", as GRUB
+# hands it to the kernel.
+LIVE_CMDLINE="BOOT_IMAGE=/live/vmlinuz.efi boot=live union=overlay livecd-installer locales=zh_CN.UTF-8 console=tty splash --"
+# The installer's sizes (default_settings.ini, configs/os/Desktop/x86.ini,
+# the ISO's oem/settings.ini), MiB; install checks them against the chroot's
+# merged config before it uses them.
+EFI_MIB=300
+BOOT_MIB=4096
+ROOTA_MIB=23552
+SWAP_MAX_MIB=16384
+
+die() { echo "deepin-bootstrap: $*" >&2; exit 1; }
+step() { echo "== $(date +%T) $*"; }
+
+# check_passphrase FILE: BackShot1's disk-passphrase as deepin can take it:
+# no final newline, printable ASCII (typed at usec-askpass's prompt), no '
+# (deepin-installer-parted puts it between ' ' in a shell line).
+check_passphrase() {
+    local f=$1
+    [[ -s $f ]] || die "--luks needs the passphrase in $f (printf '%s' PASSPHRASE, no final newline)"
+    [[ $(tail -c 1 "$f" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$f ends with a newline: BackShot1's passphrase file has none (printf '%s')"
+    ! LC_ALL=C grep -q '[^ -~]' "$f" || die "$f has a character that isn't printable ASCII: usec-askpass's prompt couldn't take it typed"
+    ! grep -q "'" "$f" || die "$f has a ': deepin-installer-parted runs echo '<passphrase>' | cryptsetup, which a ' breaks"
+}
+
+# swap_mib MEMTOTAL_KB MAX_MIB: CommonFunc::getSwapSize: MemTotal in MiB,
+# plus the square root of (that x 1024), rounded, at most MAX_MIB.
+swap_mib() {
+    awk -v kb="$1" -v max="$2" 'BEGIN { m = int(kb / 1024); s = m + int(sqrt(m * 1024) + 0.5); print (s < max ? s : max) }'
+}
+
+# partition_policy MODE DISK SECTORS SECTOR_SIZE EFI BOOT SWAP ROOTA VG:
+# the operation list deepin's GUI writes to DI_PARTITION_CONFIG for a full
+# disk install (MODE 0) or a full disk encryption install (MODE 2) of an
+# empty GPT disk of SECTORS logical sectors, as JSON (PartitionAutoManager,
+# PartitionFullDiskManager::getSystemPartitionConfig and addFullDiskLVM,
+# PartitionSeniorManager::newPartition, PartitionOperateManager's
+# getOperateJsonObject): partitions from 1 MiB, each aligned to 1 MiB, the
+# last to the last usable sector; sizes in MiB.  No passphrase in it:
+# deepin-installer-parted reads DI_CRYPT_PASSWORD from the config.
+partition_policy() {
+    python3 -I - "$@" <<'PY'
+import json, sys, uuid
+mode, disk, sectors, ss, efi, boot, swap, roota, vg = sys.argv[1:]
+sectors, ss, efi, boot, swap, roota = int(sectors), int(ss), int(efi), int(boot), int(swap), int(roota)
+if mode not in ("0", "2"):
+    sys.exit("partition_policy: MODE is 0 or 2")
+mib = 1024 * 1024 // ss
+last = sectors - 1 - (1 + (16384 + ss - 1) // ss)      # the backup GPT's header and entries
+dev_mib = sectors * ss // (1024 * 1024)
+def uid():
+    return "{%s}" % uuid.uuid4()
+ops = [{"type": "disk", "operate": "edit", "device": disk, "diskType": "gpt", "ptuuid": ""}]
+start = mib
+def part(label, fs, mountpoint, size):
+    global start
+    s = (start + mib - 1) // mib * mib
+    e = last if size is None else s + size * mib - 1
+    if e > last:
+        sys.exit(f"partition_policy: {disk} is too small for {label}")
+    start = e + 1
+    p = {"id": uid(), "type": "partition", "operate": "new", "device": disk, "filesystem": fs,
+         "mountPoint": mountpoint, "label": label, "startPoint": s, "endPoint": e,
+         "size": (e + 1 - s) * ss // (1024 * 1024), "index": -1, "isstartpoint": True,
+         "partType": "primary", "sectorSize": ss, "deviceSize": dev_mib, "path": "",
+         "isneedformat": True, "isCrypt": False, "cryptPassword": "", "isCryptHeader": False,
+         "isNeedCryptHeader": False, "partUuid": ""}
+    ops.append(p)
+    return p
+part("EFI", "vfat", "/boot/efi", efi)
+part("Boot", "ext4", "/boot", boot)
+if mode == "0":
+    part("SWAP", "linux-swap", "swap", swap)
+    part("Roota", "ext4", "/", roota)
+    part("_dde_data", "ext4", "/persistent", None)
+else:
+    pv = part("System", "crypto_luks", "", None)
+    ops.append({"type": "VG", "operate": "new", "id": uid(), "size": pv["size"], "name": vg,
+                "pv": [pv["id"]], "isCryptHeader": False})
+    rest = pv["size"] - swap - roota
+    if rest <= 0:
+        sys.exit(f"partition_policy: {disk} is too small for _dde_data")
+    for label, fs, mountpoint, size in (("SWAP", "linux-swap", "swap", swap), ("Roota", "ext4", "/", roota),
+                                        ("_dde_data", "ext4", "/persistent", rest)):
+        ops.append({"type": "LVM", "operate": "new", "id": uid(), "size": size, "name": label, "label": label,
+                    "path": "", "vg": vg, "filesystem": fs, "mountPoint": mountpoint, "isneedformat": True,
+                    "isCrypt": False, "cryptPassword": "", "isCryptHeader": False})
+print(json.dumps(ops, indent=4))
+PY
+}
+
+# installer_settings MODE DISK HOST TIMEZONE USER: KEY<TAB>VALUE lines, the
+# settings the GUI's pages (and its unattended mode) would set, in the order
+# they are set; no secrets (install adds DI_PASSWORD and DI_CRYPT_PASSWORD).
+installer_settings() {
+    printf '%s\t%s\n' \
+        DI_INSTALL_MODE auto-no-first-boot \
+        DI_PARTITION_TYPE "$1" \
+        DI_DEVICE_LIST "$2" \
+        DI_HOSTNAME "$3" \
+        DI_TIMEZONE "$4" \
+        DI_USERNAME "$5" \
+        DI_LOCALE en_US \
+        DI_LAYOUT us \
+        DI_LAYOUT_VARIANT "" \
+        DI_BOOTLOADER_IS_EFI true \
+        DI_IMMUTABLE_SYSTEM true \
+        DI_IS_INIT_RECOVERY true \
+        DI_IS_AUTO_DECRYPT false \
+        DI_USER_EXPERIENCE false \
+        DI_INSTALL_NVIDIA_DRIVER false \
+        DI_REBOOT_AFTER_SETUP false \
+        DI_USE_RTC_TIME_CONFIG false \
+        DI_IS_SAVE_AUTHORIZED_DATA_CONFIG false \
+        DI_PASSWORD_ENCRYPTION_CONFIG false
+}
+
+# set_kernel_rewrite KVER: the ISO's oem hook in_chroot/04_set_kernel.job
+# (stdin) with `uname -r`, which in this chroot is the rescue's kernel,
+# replaced by KVER, the kernel the ISO's default install entry boots.
+set_kernel_rewrite() {
+    local text
+    text=$(cat)
+    grep -qx 'kernel=`uname -r`' <<<"$text" || die "04_set_kernel.job has no line kernel=\`uname -r\`: not the ISO's"
+    sed "s/^kernel=\`uname -r\`\$/kernel=$1/" <<<"$text"
+}
+
+# root_home: where root's home is on the installed system, from its fstab
+# (stdin): the source of the bind at /root (the installer's
+# "/persistent/root /root none defaults,bind 0 0"), or /root.
+root_home() {
+    awk '$2 == "/root" && $4 ~ /(^|,)bind(,|$)/ { print $1; found = 1; exit } END { if (!found) print "/root" }'
+}
+
+# crypttab_ok MAP: the installed crypttab (stdin) is exactly the line
+# generate_cryttab writes for one full-disk volume.
+crypttab_ok() {
+    grep -v '^\s*#' | grep -v '^\s*$' | grep -qxE "$1 UUID=[0-9a-f-]{36} +none +luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass"
+}
+
+[[ $HOST =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOST\" isn't a plain host name"
+[[ $TZONE =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || die "TIMEZONE \"$TZONE\" isn't a time zone's name"
+[[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a disk serial"
+[[ $(basename "$ISO") == "$ISO_NAME" ]] || die "ISO is $(basename "$ISO"), not $ISO_NAME"
+[[ $EUID -eq 0 ]] || die "run it as root"
+# A mount namespace of its own: the installer mounts and unmounts freely
+# (umount -Rlf /target, binds of /run and /dev), and none of it may reach
+# the rescue's own mounts; whatever is left goes with the namespace.
+if [[ ${BKO_DEEPIN_NS:-} != 1 ]]; then
+    exec unshare --mount --propagation private env BKO_DEEPIN_NS=1 bash "$0" "${ARGS[@]}"
+fi
+[[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
+[[ -s $ISO ]] || die "no $ISO"
+ISO=$(readlink -f "$ISO")
+DEBS=${ISO%.iso}.debs
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do [[ -s $KEYS/$f ]] || die "no $KEYS/$f"; done
+KEY=$KEYS/disk-passphrase
+[[ $LUKS == no ]] || check_passphrase "$KEY"
+for t in sha256sum wipefs blockdev chroot lsblk findmnt efibootmgr systemctl python3 awk cryptsetup vgchange base64 unshare; do
+    command -v $t >/dev/null || die "this system has no $t"
+done
+grep -qw overlay /proc/filesystems || modprobe overlay || die "no overlayfs"
+grep -qw squashfs /proc/filesystems || modprobe squashfs || die "no squashfs"
+! findmnt -rn "$W" >/dev/null || die "$W is mounted already"
+! [[ -e /dev/mapper/$CRYPT_MAP ]] || die "/dev/mapper/$CRYPT_MAP is open already: an earlier run's? cryptsetup close $CRYPT_MAP"
+
+# The disk, by serial and nothing else.
+mapfile -t disks < <(lsblk -dnpo NAME,SERIAL | awk -v s="$SERIAL" '$2 == s { print $1 }')
+[[ ${#disks[@]} -eq 1 ]] || die "${#disks[@]} disks have serial $SERIAL"
+DISK=${disks[0]}
+[[ $(lsblk -dno TRAN "$DISK") != usb ]] || die "$DISK is a USB disk"
+if lsblk -nro MOUNTPOINTS "$DISK" | grep -q .; then die "something on $DISK is mounted"; fi
+iso_src=$(findmnt -nvo SOURCE -T "$ISO")
+iso_disk=$(lsblk -no PKNAME "$iso_src" 2>/dev/null | head -n 1)
+[[ /dev/$iso_disk != "$DISK" ]] || die "$ISO is on $DISK, the disk to erase"
+part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
+
+step "the ISO's SHA-256"
+sum=$(sha256sum "$ISO" | cut -d' ' -f1)
+[[ $sum == "$ISO_SHA256" ]] || die "$ISO's SHA-256 is $sum, not $ISO_SHA256"
+
+mkdir -p "$W"
+mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"
+mkdir -p "$W"/{iso,base,extra,upper,work,root,oem}
+R=$W/root
+VG=
+cleanup() {
+    set +e
+    findmnt -rn "$R/target" >/dev/null && umount -R "$R/target" 2>/dev/null || umount -Rl "$R/target" 2>/dev/null
+    for s in $(lsblk -lnpo NAME "$DISK" 2>/dev/null); do swapoff "$s" 2>/dev/null; done
+    [[ -z $VG ]] || vgchange -an "$VG" >/dev/null 2>&1
+    [[ ! -e /dev/mapper/$CRYPT_MAP ]] || cryptsetup close "$CRYPT_MAP"
+    findmnt -rn "$R" >/dev/null && umount -R "$R"
+    for m in "$W/extra" "$W/base" "$W/iso"; do mountpoint -q "$m" && umount "$m"; done
+    mountpoint -q "$W" && umount "$W"
+    rmdir "$W" 2>/dev/null
+    return 0
+}
+trap cleanup EXIT
+
+step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK"))"
+lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
+for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
+for vg in $(lsblk -lnpo NAME "$DISK" | xargs -r pvs --noheadings -o vg_name 2>/dev/null | sort -u); do vgchange -an "$vg"; done
+for s in $(lsblk -lnpo NAME "$DISK"); do swapoff "$s" 2>/dev/null || true; done
+wipefs -a $(lsblk -lnpo NAME "$DISK" | sort -r) >/dev/null
+sectors512=$(blockdev --getsz "$DISK")
+dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
+dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors512 - 2048)) count=2048 conv=fsync status=none
+blockdev --rereadpt "$DISK"
+udevadm settle
+
+step "the live root's chroot (filesystem-extra over filesystem, as filesystem.module stacks them)"
+mount -o loop,ro "$ISO" "$W/iso"
+[[ $(cat "$W/iso/live/filesystem.module" 2>/dev/null | tr '\n' ' ') == "filesystem.squashfs filesystem-extra.squashfs " ]] ||
+    die "the ISO's live/filesystem.module isn't filesystem.squashfs then filesystem-extra.squashfs"
+mount -o loop,ro -t squashfs "$W/iso/live/filesystem.squashfs" "$W/base"
+mount -o loop,ro -t squashfs "$W/iso/live/filesystem-extra.squashfs" "$W/extra"
+mount -t overlay overlay -o "lowerdir=$W/extra:$W/base,upperdir=$W/upper,workdir=$W/work" "$R"
+grep -qx 'ID=deepin' "$R/usr/lib/os-release" || die "the ISO's live root isn't deepin"
+[[ -x $R/usr/bin/deepin-installer-parted && -x $R/usr/bin/deepin-installer-config && -s $R$TOOLS/scripts/hook_manager.sh ]] ||
+    die "the live root has no deepin-installer (deepin-installer-parted, -config, tools/)"
+[[ -f $R/usr/share/zoneinfo/$TZONE ]] || die "the live root has no time zone $TZONE"
+KVER=$(cd "$R/usr/lib/modules" && ls -d "$KERNEL_SERIES".* 2>/dev/null | head -n 1)
+[[ -n $KVER && -s $R/boot/vmlinuz-$KVER ]] || die "the live root has no $KERNEL_SERIES kernel in /usr/lib/modules and /boot"
+# The live medium where the installer looks for it, read-only, with an oem/
+# of this run's own: the ISO's, plus deb/ (openssh-server's debs, for the
+# hook in_chroot/08_setup_system_package's install_oem_deb_package).
+mkdir -p "$R$LIVE"
+mount --bind "$W/iso" "$R$LIVE"
+cp -a "$W/iso/oem/." "$W/oem/"
+mkdir -p "$W/oem/deb"
+mount --bind "$W/oem" "$R$LIVE/oem"
+mount --rbind /dev "$R/dev"; mount --make-rslave "$R/dev"
+mount -t proc proc "$R/proc"
+printf '%s\n' "$LIVE_CMDLINE" >"$W/cmdline"
+mount --bind "$W/cmdline" "$R/proc/cmdline"
+mount --rbind /sys "$R/sys"; mount --make-rslave "$R/sys"
+findmnt -rn "$R/sys/firmware/efi/efivars" >/dev/null || mount -t efivarfs efivarfs "$R/sys/firmware/efi/efivars"
+mount -t tmpfs -o mode=0755 run "$R/run"
+if [[ -d /run/udev ]]; then mkdir -p "$R/run/udev"; mount --bind /run/udev "$R/run/udev"; fi
+mount -t tmpfs -o mode=1777 tmp "$R/tmp"
+mkdir -p "$R/tmp/.X11-unix"          # setup_mountpoint binds it into the target
+in_r() {
+    chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=C.UTF-8 "$@"
+}
+deepin_sh() {        # deepin_sh SCRIPT: bash in the chroot, the installer's environment and functions loaded
+    in_r bash -c "set -e; source $TOOLS/scripts/init_environment.sh >/dev/null; source \$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh; $1"
+}
+echo "live root: $(sed -n 's/^PRETTY_NAME=//p' "$R/usr/lib/os-release"), immutable base $(cat "$R/etc/immutable.conf/base-name"), kernel $KVER"
+
+step "the installer's config (deepin-installer-config init, then the GUI's settings)"
+deepin_sh "init_config $CONF"
+for k in DI_EFI_SIZE_CONFIG:$EFI_MIB DI_BOOT_SIZE_CONFIG:$BOOT_MIB DI_ROOTA_SIZE_CONFIG:$ROOTA_MIB DI_SWAP_MAX_SIZE_CONFIG:$SWAP_MAX_MIB \
+         DI_BOOTLOADER_OPTION_CONFIG:deepin "DI_DISK_CRYPT_ALGORITHM_CONFIG:--pbkdf-memory 512000 --pbkdf pbkdf2 --key-size 256"; do
+    v=$(deepin_sh "installer_get ${k%%:*}")
+    [[ $v == "${k#*:}" ]] || die "the merged config's ${k%%:*} is \"$v\", not \"${k#*:}\": not the ISO this was written for"
+done
+pwfile=$KEYS/deepin-password
+if [[ ! -s $pwfile ]]; then
+    (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=\n' >"$pwfile")
+    echo "made $USERNAME's password: $pwfile"
+fi
+MODE=0
+[[ $LUKS == no ]] || MODE=2
+# KEY<TAB>VALUE on stdin, so no value is on a command line of this script's
+# (installer_set puts it on deepin-installer-config's, as the installer does).
+{
+    installer_settings "$MODE" "$DISK" "$HOST" "$TZONE" "$USERNAME"
+    printf 'DI_PASSWORD\t%s\n' "$(cat "$pwfile")"
+    [[ $LUKS == no ]] || printf 'DI_CRYPT_PASSWORD\t%s\n' "$(base64 -w 0 <"$KEY")"
+} | deepin_sh 'while IFS=$(printf "\t") read -r k v; do installer_set "$k" "$v"; done'
+deepin_sh 'init_workspace; init_hookslist'
+job=$R$TOOLS/hooks/in_chroot/04_set_kernel.job
+[[ -s $job ]] || die "init_workspace copied no oem hook in_chroot/04_set_kernel.job"
+set_kernel_rewrite "$KVER" <"$job" >"$job.bko" && mv "$job.bko" "$job"
+echo "hooks: $(deepin_sh 'installer_get DI_HOOKS_LIST')"
+
+step "the partition plan, as the GUI's unattended mode writes it"
+ss=$(blockdev --getss "$DISK")
+sectors=$(( $(blockdev --getsize64 "$DISK") / ss ))
+swap=$(swap_mib "$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" "$SWAP_MAX_MIB")
+[[ $LUKS == no ]] || VG=vg$(date +%s)
+policy=$(deepin_sh 'installer_get DI_PARTITION_CONFIG')
+[[ $policy == /etc/deepin-installer/* ]] || die "DI_PARTITION_CONFIG is \"$policy\""
+partition_policy "$MODE" "$DISK" "$sectors" "$ss" "$EFI_MIB" "$BOOT_MIB" "$swap" "$ROOTA_MIB" "${VG:-none}" >"$R$policy"
+python3 -I -c 'import json, sys
+for o in json.load(open(sys.argv[1])):
+    print("  ", o["type"], o.get("label", o.get("name", o.get("device"))), o.get("filesystem", ""), o.get("mountPoint", ""), o.get("size", ""), "MiB" if "size" in o else "")' "$R$policy"
+
+step "openssh-server's debs"
+if [[ -s $DEBS/SHA256SUMS ]] && (cd "$DEBS" && sha256sum -c --quiet SHA256SUMS); then
+    echo "from $DEBS"
+else
+    src=$(deepin_sh 'installer_get DI_APT_SOURCE_DEB')
+    [[ $src == "deb https://community-packages.deepin.com/"* ]] || die "the ISO's DI_APT_SOURCE_DEB is \"$src\""
+    echo "downloading from $src"
+    mkdir -p "$R/run/bko-apt/lists/partial" "$R/run/bko-apt/archives/partial"
+    printf '%s\n' "$src" >"$R/run/bko-apt/sources.list"
+    rm -f "$R/etc/resolv.conf"
+    cat /etc/resolv.conf >"$R/etc/resolv.conf"
+    apt_o=(-o Dir::Etc::SourceList=/run/bko-apt/sources.list -o Dir::Etc::SourceParts=/nonexistent
+           -o Dir::State::Lists=/run/bko-apt/lists -o Dir::Cache::Archives=/run/bko-apt/archives
+           -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+    in_r apt-get "${apt_o[@]}" update
+    # shellcheck disable=SC2086
+    in_r apt-get "${apt_o[@]}" -y --no-install-recommends install --download-only $SSH_PACKAGES
+    rm -rf "$DEBS.part"
+    mkdir -p "$DEBS.part"
+    cp "$R"/run/bko-apt/archives/*.deb "$DEBS.part/"
+    (cd "$DEBS.part" && sha256sum -- *.deb >SHA256SUMS)
+    rm -rf "$DEBS"
+    mv "$DEBS.part" "$DEBS"
+    sync
+fi
+cp "$DEBS"/*.deb "$W/oem/deb/"
+sed 's/^/  /' "$DEBS/SHA256SUMS"
+
+step "the installer's hooks, in DI_HOOKS_LIST's order (HooksManagerPrivate::install)"
+cat >"$R/run/bko-run-hooks.sh" <<'EOF'
+set -e
+source /usr/share/deepin-installer/tools/scripts/init_environment.sh >/dev/null
+source "$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh"
+mkdir -p /var/log/deepin-installer
+IFS=';' read -ra steps <<<"$(installer_get DI_HOOKS_LIST)"
+for d in "${steps[@]}"; do
+    [ -d "$d" ] || continue
+    # QDir::entryInfoList's default order: by name, case ignored, no hidden files.
+    while IFS= read -r job; do
+        echo "BKO-HOOK ${job#$DI_INSTALL_TOOLS_DIR_ENV/}"
+        bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" || { echo "BKO-HOOK-FAILED $job"; exit 1; }
+    done < <(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort -f)
+done
+echo BKO-HOOKS-OK
+EOF
+t0=$(date +%s)
+rc=0
+in_r bash /run/bko-run-hooks.sh 2>&1 | tee "$W/hooks.log" || rc=$?
+echo "the hooks took $(( $(date +%s) - t0 )) s"
+grep -qx BKO-HOOKS-OK "$W/hooks.log" || die "the installer's hooks didn't finish (exit $rc): $(grep -m1 BKO-HOOK-FAILED "$W/hooks.log" || tail -n 3 "$W/hooks.log")"
+
+step "the installed system as the installer left it mounted"
+T=$R/target
+findmnt -rn "$T" >/dev/null && findmnt -rn "$T/persistent" >/dev/null && findmnt -rn "$T/etc" >/dev/null ||
+    die "the installer left no /target with /persistent and /etc mounted"
+grep -qx 'ID=deepin' "$T/usr/lib/os-release" || die "/target isn't deepin"
+if [[ $LUKS == yes ]]; then
+    [[ $(blkid -o value -s TYPE "$(part 3)") == crypto_LUKS ]] || die "$(part 3) isn't LUKS"
+    cryptsetup open --test-passphrase --key-file "$KEY" "$(part 3)" || die "$KEY doesn't open $(part 3)"
+    crypttab_ok "$CRYPT_MAP" <"$T/etc/crypttab" || die "crypttab isn't the installer's one line: $(cat "$T/etc/crypttab")"
+    # The installer copies its config into the target and clears only the
+    # user's password there (clean_password).
+    in_r deepin-installer-config set "/target$CONF" "" DI_CRYPT_PASSWORD ""
+fi
+rh=$(root_home <"$T/etc/fstab")
+install -d -m 700 "$T$rh/.ssh"
+install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
+install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
+install -m 644 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
+[[ -x $T/usr/sbin/sshd ]] || die "openssh-server isn't installed in the target"
+systemctl --root="$T" enable ssh.service
+avahi=$(systemctl --root="$T" is-enabled avahi-daemon.service 2>&1 || true)
+[[ $avahi == enabled ]] || systemctl --root="$T" enable avahi-daemon.service
+mkdir -p "$T/var/log/bko-deepin-install"
+cp "$W/hooks.log" "$T/var/log/bko-deepin-install/"
+if [[ $LUKS == yes ]]; then
+    # The passphrase (and the base64 the config held) in no file of the
+    # installed system's /etc, logs, /boot, root's home or overlay layers.
+    (umask 077; { cat "$KEY"; echo; base64 -w 0 <"$KEY"; echo; } >"$W/leak")
+    leaks=$(grep -rlaF -f "$W/leak" "$T/etc" "$T/var/log" "$T/boot" "$T$rh" "$T/persistent/overlay" 2>/dev/null || true)
+    rm -f "$W/leak"
+    [[ -z $leaks ]] || die "the passphrase is in: $leaks"
+fi
+
+step "facts"
+sed -n 's/^PRETTY_NAME=//p' "$T/usr/lib/os-release"
+echo "hostname: $(cat "$T/etc/hostname"); root's home: $rh; kernel: $(ls "$T/usr/lib/modules" | tr '\n' ' ')"
+sfdisk -d "$DISK"
+lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL,MOUNTPOINTS "$DISK"
+if [[ $LUKS == yes ]]; then
+    cryptsetup luksDump "$(part 3)" | grep -E '^(Version|Label|UUID)|cipher:|PBKDF:|Memory:|Iterations:|^Tokens:|usec|^\s+[0-9]+: (luks2|pbkdf2|usec)' || true
+    lvs -o lv_name,vg_name,lv_size,lv_uuid --units m "$VG" || true
+fi
+cat "$T/etc/fstab"
+[[ ! -s $T/etc/crypttab ]] || cat "$T/etc/crypttab"
+grep -E '^\s*linux\s' "$T/boot/grub/grub.cfg" | head -n 4 || true
+cat "$T/usr/share/initramfs-tools/conf.d/persistent_uuid.conf" 2>/dev/null || true
+cat "$T/persistent/ostree/data/status.list" 2>/dev/null || true
+chroot "$T" deepin-immutable-ctl admin status 2>&1 | head -n 30 || true
+(cd "$T/boot/efi" && find . -type f | sort | xargs -d '\n' sha256sum)
+for u in ssh.service avahi-daemon.service deepin-installer.service deepin-installer-first-boot.service deepin-installer-extra.service; do
+    echo "$u: $(systemctl --root="$T" is-enabled "$u" 2>&1 || true)"
+done
+efibootmgr -v | grep -Ev '^ +(dp|data):' | grep -iE '^Boot(Current|Next|Order)|deepin'
+order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+entry=$(efibootmgr -v | awk 'tolower($0) ~ /deepin/ && tolower($0) ~ /shimx64.efi/ { sub(/^Boot/, "", $1); sub(/\*.*/, "", $1); print $1; exit }')
+[[ -n $entry ]] || die "grub-install made no NVRAM entry for \\EFI\\deepin\\shimx64.efi"
+[[ ${order%%,*} == "$entry" ]] || die "Boot$entry (deepin) isn't first in BootOrder: $order"
+echo "NVRAM: Boot$entry deepin, first in BootOrder"
+
+step "taking the chroot away"
+cp "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null || true
+cleanup
+trap - EXIT
+[[ ! -e /dev/mapper/$CRYPT_MAP ]] || die "$CRYPT_MAP is still open"
+sync
+echo BKO-DEEPIN-INSTALL-OK

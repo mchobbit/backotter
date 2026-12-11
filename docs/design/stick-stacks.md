@@ -1114,7 +1114,7 @@ OLD is bko-holt at 4cbd6b5e (sha256 592cd6dd, the same bytes as
 run's log shows its sha256.  holt-warm mac-main-h3 (copland) passed 1547
 tests with 0 failures.
 
-**PASS.**
+**PASS.**  The user approved the result on 2026-12-11.
 - Judge: `stacks-judge.py --backup-by-each`.  This mode, added in
   08fd160e and 7ad64937, has OLD and NEW each make their own backup and
   restore it.  Both backups and both restores PASS; D8 found 0 unexpected

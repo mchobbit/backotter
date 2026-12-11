@@ -20,6 +20,7 @@ check.  Everything here runs on bash 3.2."""
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -87,7 +88,8 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 FUNCTIONS = ["die", "check_passphrase", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "openswap_text", "xorg_keyboard_text",
              "default_keyboard_text", "vconsole_rewrite", "grub_cmdline", "grub_default_params",
-             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off"]
+             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off",
+             "user_pw_field", "hash_kind"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -691,6 +693,73 @@ class Lightdm(Base):
             self.assertEqual(self.out(f"lightdm_autologin_off {f}"), want, text)
         self.assertTrue(set_autologin_py("[Seat:*]\nautologin-user=x").startswith("[Seat:*]\n[Seat:*]\n"))
         self.assertFalse(set_autologin_py("a=1\n[Seat:*]").startswith("[Seat:*]"))
+
+
+# Linux Lite 8.2's image: no /etc/shadow, every passwd line "x"; useradd
+# then puts "!" in passwd and chpasswd (as the installer's usermod -p) the hash.
+HASH = "$y$j9T$saltsaltsaltsaltsalt0$hashhashhashhashhashhashhashhashhashhashhas"
+
+
+class Passwords(Base):
+    def root(self, passwd, shadow=None):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.mkdir(os.path.join(d, "etc"))
+        Path(d, "etc", "passwd").write_text(passwd)
+        if shadow is not None:
+            Path(d, "etc", "shadow").write_text(shadow)
+        return d
+
+    def field(self, root, user="tester"):
+        return self.out(f"user_pw_field {shlex.quote(root)} {user}").rstrip("\n")
+
+    def test_hash_in_passwd_without_shadow(self):
+        d = self.root(f"root:x:0:0:root:/root:/bin/bash\ntester:{HASH}:1000:1000:tester:/home/tester:/bin/bash\n")
+        self.assertEqual(self.field(d), HASH)
+        self.assertEqual(self.field(d, "root"), "x")
+        self.assertEqual(self.field(d, "nobody"), "")
+        d = self.root("tester:!:1000:1000:tester:/home/tester:/bin/bash\n")
+        self.assertEqual(self.field(d), "!")
+
+    def test_shadow_when_passwd_says_x(self):
+        d = self.root("root:x:0:0::/root:/bin/bash\ntester:x:1000:1000::/home/tester:/bin/bash\n",
+                      f"root:*:20000:0:99999:7:::\ntester:{HASH}:20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), HASH)
+        self.assertEqual(self.field(d, "root"), "*")
+        # A shadow line with an empty field is empty, not passwd's "x".
+        d = self.root("tester:x:1000:1000::/home/tester:/bin/bash\n", "tester::20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), "")
+        # No shadow line: passwd's "x" stays.
+        d = self.root("tester:x:1000:1000::/home/tester:/bin/bash\n", "root:*:20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), "x")
+
+    def test_hash_kind(self):
+        for f, want in ((HASH, "$y$j9T$"), ("$6$salt$hash", "$6$"), ("$y$$", "$y$$"), ("!", "!"), ("!!", "!!"),
+                        ("*", "*"), ("", "empty"), ("x", "x"), ("!" + HASH, "!$y$j9T$"), ("!x", "!x"),
+                        ("plaintext", "an unrecognised field"), ("$nodollar", "an unrecognised field")):
+            got = self.out(f"hash_kind {shlex.quote(f)}")
+            self.assertEqual(got, want + "\n", f)
+            self.assertNotIn("salt", got)
+
+    def test_check_reads_the_files_not_nss(self):
+        self.assertIn("chpasswd -c YESCRYPT", TEXT)
+        self.assertNotRegex(TEXT, r"(?m)^[^#]*getent shadow")
+        self.assertIn('hash=$(user_pw_field "$T" "$USERNAME")', TEXT)
+        self.assertIn("[[ $hash == '$y$j9T$'* ]] ||", TEXT)
+        self.assertIn('$(hash_kind "$hash")', TEXT)
+        # The password only on chpasswd's stdin, never printed.
+        users = TEXT[TEXT.index("# --- users ---"):TEXT.index("# --- displaymanager ---")]
+        for line in users.splitlines():
+            if re.search(r"\$pw\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'^pw=|>"\$T/root/tester-password"$|\| in_root chpasswd -c YESCRYPT$|^unset pw$',
+                                          line.strip()), line)
+        # The hash itself only tested, and named in a message by hash_kind.
+        rest = users.replace("[[ $hash == ", "").replace('$(hash_kind "$hash")', "")
+        self.assertNotRegex(rest, r"\$\{?hash\b")
+        # The rehearsal: passwd's field, shadow's only for an "x" with a line.
+        self.assertNotIn("getent shadow tester | cut", QTEXT)
+        self.assertIn('case $(pwf tester) in "\\$y\\$j9T\\$"*)', QTEXT)
+        self.assertIn('case $(pwf root) in x|"!"*|"*"*)', QTEXT)
 
 
 class Passphrase(Base):

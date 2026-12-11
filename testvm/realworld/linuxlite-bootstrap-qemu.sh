@@ -479,10 +479,14 @@ if ((${#fails[@]} == 0)); then
                      test ! -e /usr/share/applications/calamares.desktop'
         check "choose-apt-mirror.sh's ubuntu.sources, immutable" on root 'lsattr /etc/apt/sources.list.d/ubuntu.sources | cut -d" " -f1 | grep -q i'
         check "the build's os-prober drop-in and policy-rc.d are gone" on root 'test ! -e /etc/default/grub.d/zz-bko-build-no-os-prober.cfg && test ! -e /usr/sbin/policy-rc.d'
+        # The image has no /etc/shadow, so the installer's hash is in
+        # /etc/passwd; a field of "x" is read from shadow if it has a line
+        # (root's "x" with none: no password works, locked).
         check "the user tester (sudo, sambashare), its password yescrypt and in /root/tester-password (600); root locked" \
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && id -nG tester | tr " " "\n" | grep -qx sambashare &&
-                     test "$(stat -c %a /root/tester-password)" = 600 && case $(getent shadow tester | cut -d: -f2) in "\$y\$"*) ;; *) exit 1 ;; esac &&
-                     case $(getent shadow root | cut -d: -f2) in "!"*|"*"*) ;; *) exit 1 ;; esac'
+                     test "$(stat -c %a /root/tester-password)" = 600 &&
+                     pwf() { p=$(getent passwd "$1" | cut -d: -f2); if [ "$p" = x ] && s=$(getent shadow "$1"); then p=$(printf "%s\n" "$s" | cut -d: -f2); fi; printf "%s\n" "$p"; } &&
+                     case $(pwf tester) in "\$y\$j9T\$"*) ;; *) exit 1 ;; esac && case $(pwf root) in x|"!"*|"*"*) ;; *) exit 1 ;; esac'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         echo "  the initramfs's prompts (not checked): $(grep -ciE 'passphrase' "$W/linuxlite-facts.txt" || true) journal lines about a passphrase; typer: $(tr '\n' ' ' <"$W/typer-linuxlite.log")"
         echo "== linuxlite: BackShot1's bs1-adopt, twice"

@@ -16,8 +16,11 @@ typed boots in QEMU. The unit tests are in
 **Status:** written and unit-tested. The first rehearsal (cage,
 2026-12-11) stopped at the initramfs check: the swap's line was missing from
 cryptroot's crypttab, and the rescue's zram0 didn't come back (both fixed,
-see "Where it is not the installer"; not rerun yet). Nothing has touched the
-A100. Both wait for the user's approval.
+see "Where it is not the installer"). The second (cage, 2026-12-11) passed
+those and stopped at the users step's hash check, which asked `getent
+shadow` of an image with no `/etc/shadow` (fixed: the check reads the
+target's files, see "users"; not rerun yet). Nothing has touched the A100.
+Both wait for the user's approval.
 
 ## The ISO
 
@@ -56,6 +59,11 @@ A100. Both wait for the user's approval.
   every install, so no boot is ever a first boot. Every Linux Lite install
   shares that machine-id.
 - `avahi-daemon` is installed but not enabled.
+- There is no `/etc/shadow` and no `/etc/gshadow` (only a 2020
+  `shadow.org`); every `/etc/passwd` line says `x`, and `/etc/passwd` and
+  `/etc/group` are mode 664. `login.defs` has `ENCRYPT_METHOD YESCRYPT` and
+  no `YESCRYPT_COST_FACTOR`; `nsswitch.conf` says `files systemd` for
+  passwd, group and shadow. shadow 4.17.4 (`passwd 1:4.17.4-2ubuntu3`).
 - NetworkManager manages every device. Netplan has renderer networkd and no
   ethernets.
 - The live GRUB command line has `systemd.mask=swap.target`: the live
@@ -192,9 +200,22 @@ at boot.
 **users:** `useradd -m -U -s /bin/bash -c tester tester`, the groups sudo,
 adm, cdrom, dip, plugdev, lpadmin, sambashare, users, video (all already in
 the image), the password hashed by libxcrypt's default (`crypt_gensalt(NULL,
-...)`: yescrypt, `$y$`), `%sudo ALL=(ALL) ALL` in `sudoers.d/10-installer`
+0, ...)`: yescrypt at cost 5, `$y$j9T$`) and set by `usermod -p HASH tester`
+in the target, `%sudo ALL=(ALL) ALL` in `sudoers.d/10-installer`
 (440), `/etc/hostname`, the module's `/etc/hosts` (it replaces the image's
-30 KB hosts file). Root stays locked.
+30 KB hosts file). Root stays locked (`x` in passwd, no shadow line).
+The image has no `/etc/shadow`, so shadow's tools keep passwords in
+`/etc/passwd`: useradd writes `!` there and the installer's usermod the
+hash, in a file that stays mode 664. **A real Linux Lite 8.2 install has
+tester's yescrypt hash world-readable in `/etc/passwd`**; the script keeps
+that, as restore fidelity needs. It sets the password with `chpasswd -c
+YESCRYPT` (no PAM with `-c`; cost 5, as no `YESCRYPT_COST_FACTOR` is set),
+which writes the same field with the password on its stdin rather than a
+hash on a command line. It then reads the field from the target's own
+`/etc/passwd` (or `/etc/shadow`'s line, when passwd says `x` and there is
+one), not through NSS, wants `$y$j9T$`, and names only the field's kind
+(`$6$`, `!`, `x`, `empty`) if not; it also stops if chpasswd made an
+`/etc/shadow` the image didn't have.
 
 **displaymanager** (LightDM, `basicSetup: false`). In the module's order:
 
@@ -447,7 +468,8 @@ The four boots:
      built) and LightDM;
    - the targets and units;
    - no installer package, `ubuntu.sources` immutable;
-   - tester's yescrypt hash, root locked;
+   - tester's yescrypt hash (`$y$j9T$`, from passwd, or shadow when
+     passwd says `x` and shadow has the line), root locked;
    - no passphrase leak.
 
    Then BackShot1 is staged as `backshot1 stage` does, and bs1-adopt runs
@@ -534,7 +556,12 @@ items.
 
 - **The rehearsal has not passed.** The first run (cage, 2026-12-11)
   matched the layout to the sector (sfdisk's lines as above) and copied the
-  image, then stopped at cryptroot's resume line (fixed, not rerun).
+  image, then stopped at cryptroot's resume line (fixed). The second run
+  (cage, 2026-12-11) passed that and stopped at the users step: its check
+  asked `getent shadow tester`, and the image has no `/etc/shadow`, so
+  shadow's chpasswd wrote the hash to `/etc/passwd` and getent found no
+  line (found from the image's files and shadow's rules; the run's disk
+  wasn't opened). Fixed: the check reads the files; not rerun.
   Nothing here has been checked on a booted system: the GRUB prompt on
   OVMF's serial console, the blind typing's timing behind Plymouth,
   cryptroot's resume line in a built initramfs.

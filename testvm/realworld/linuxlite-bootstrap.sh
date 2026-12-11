@@ -410,6 +410,33 @@ lightdm_autologin_off() {
     awk '{ if (index($0, "autologin-user=")) print "#autologin-user="; else print }' "$1"
 }
 
+# user_pw_field ROOT USER: USER's password field as ROOT's own files hold
+# it, read directly (no NSS, nothing run in ROOT): /etc/passwd's, or
+# /etc/shadow's line for USER when that is "x" and there is one.
+user_pw_field() {
+    local f s
+    f=$(awk -F: -v u="$2" '$1 == u { print $2; exit }' "$1/etc/passwd")
+    if [[ $f == x && -f $1/etc/shadow ]]; then
+        s=$(awk -F: -v u="$2" '$1 == u { print "line:" $2; exit }' "$1/etc/shadow")
+        [[ -z $s ]] || f=${s#line:}
+    fi
+    printf '%s\n' "$f"
+}
+
+# hash_kind FIELD: what a password field holds, for a message, never the
+# hash itself: a lock's leading ! or *, then the hash's $id$ (yescrypt's
+# with its parameters, $y$j9T$), or "x", or "empty".
+hash_kind() {
+    # shellcheck disable=SC2016  # the regexes' $ are literal
+    local f=$1 lock="" y='^(\$y\$[^$]*\$)' id='^(\$[^$]*\$)'
+    while [[ $f == [*!]* ]]; do lock=$lock${f:0:1}; f=${f:1}; done
+    if [[ $f =~ $y || $f =~ $id ]]; then echo "$lock${BASH_REMATCH[1]}"
+    elif [[ -z $f ]]; then echo "${lock:-empty}"
+    elif [[ $f == x ]]; then echo "${lock}x"
+    else echo "${lock}an unrecognised field"
+    fi
+}
+
 # --- Arguments --------------------------------------------------------------------------
 [[ $# -eq 4 ]] || die "$USAGE"
 SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
@@ -689,12 +716,12 @@ set -e
 umount "$L/tmp/bko-squashfs"; rmdir "$L/tmp/bko-squashfs"
 [[ $(stat -c %a "$T") != 777 ]] || chmod 755 "$T"
 echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc), $(du -sh -x "$T" | cut -f1) in /"
-# Files written below from outside the target: none may be a link out of it
-# (an absolute link would land on the stick's own file).
+# Files written or read below from outside the target: none may be a link
+# out of it (an absolute link would land on the stick's own file).
 for f in etc/fstab etc/crypttab etc/locale.gen etc/locale.conf etc/default/locale etc/timezone etc/hostname \
     etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard crypto_keyfile.bin \
     etc/openswap.conf usr/share/initramfs-tools/hooks/encrypt_hook etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf \
-    etc/sudoers.d/10-installer root/tester-password etc/lightdm/lightdm.conf etc/default/grub \
+    etc/sudoers.d/10-installer root/tester-password etc/passwd etc/shadow etc/lightdm/lightdm.conf etc/default/grub \
     etc/default/grub.d/zz-bko-build-no-os-prober.cfg usr/sbin/policy-rc.d etc/ssh/sshd_config.d/10-backshot1.conf; do
     [[ ! -L $T/$f || $(readlink "$T/$f") != /* ]] || die "the image's /$f is a link to $(readlink "$T/$f")"
 done
@@ -823,11 +850,25 @@ pw=$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c 1-20)
 printf '%s\n' "$pw" >"$T/root/tester-password"
 umask 022
 chmod 600 "$T/root/tester-password"
-# SetPasswordJob: crypt() with crypt_gensalt(NULL, 0, ...): libxcrypt's
-# default, yescrypt.
+# SetPasswordJob: crypt() with crypt_gensalt(NULL, 0, ...), libxcrypt's
+# default, yescrypt at cost 5 ($y$j9T$), then `usermod -p HASH USER` in the
+# target.  chpasswd -c YESCRYPT (no PAM with -c; login.defs sets no
+# YESCRYPT_COST_FACTOR, so cost 5) writes the same field, the password on
+# its stdin instead of a hash on a command line.  Linux Lite 8.2's image has
+# no /etc/shadow (nor gshadow; only a 2020 shadow.org) and every passwd line
+# says "x": shadow's tools then keep passwords in /etc/passwd itself, so
+# useradd left "!" there and the hash goes there, in the image's 664 file,
+# as the installer's usermod puts it.  The check reads the target's files,
+# not NSS: no shadow, no `getent shadow` line (the second rehearsal).
+shadow_file=passwd; [[ ! -e $T/etc/shadow ]] || shadow_file=shadow
 printf '%s:%s\n' "$USERNAME" "$pw" | in_root chpasswd -c YESCRYPT
 unset pw
-[[ $(in_root getent shadow "$USERNAME" | cut -d: -f2) == '$y$'* ]] || die "$USERNAME's password isn't a yescrypt hash"
+hash=$(user_pw_field "$T" "$USERNAME")
+[[ $hash == '$y$j9T$'* ]] ||
+    die "$USERNAME's password field in /etc/$shadow_file holds $(hash_kind "$hash"), not a yescrypt hash at libxcrypt's default cost (\$y\$j9T\$)"
+[[ $shadow_file == shadow || ! -e $T/etc/shadow ]] || die "chpasswd made an /etc/shadow the image didn't have"
+echo "$USERNAME's password: a $(hash_kind "$hash") hash in /etc/$shadow_file ($(stat -c '%a %U:%G' "$T/etc/$shadow_file"))"
+unset hash
 printf '%%sudo ALL=(ALL) ALL\n' >"$T/etc/sudoers.d/10-installer"
 chmod 440 "$T/etc/sudoers.d/10-installer"
 echo "$HOST" >"$T/etc/hostname"

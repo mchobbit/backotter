@@ -51,7 +51,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       copy-off command it prints, run as printed, copies the repository onto
       another disk, where it checks clean (--read-data); nothing written to the
       stick; --wipe-old-backups passes
-  Q21 the GRUB entry "Back up this PC to this stick (serial console)": the
+  Q21 the GRUB entry Advanced > "Back up this PC (serial console ttyS0)": the
       console starts bko-stick-backup at boot; a first run, the password typed
       twice and YES over the serial console, PASS, and Enter powers the VM off;
       Q1's checks, exactly one run (one log dir) though tty1 ran the console
@@ -70,15 +70,18 @@ stick's RAM, or typed on the serial console (Q21-Q26).
 The restore from the stick (docs/design/stick-restore-boot.md), from a 32 GiB
 copy of the image (r-stick0) and a first run's backup of the plain guest on it
 (r-base, case R), each case over overlays of them:
-  Q32 offered only with a backup: GRUB's menu read off the serial console (under
-      SeaBIOS too: graphics=off copies its screen there) and the console's menu:
-      a fresh stick (OVMF, SeaBIOS) has no restore entry, no item 6, [1-5]; after
-      the first run's PASS (OVMF, SeaBIOS) both entries, item 6, [1-6]; a first
-      run killed in its backup step: none, and bko-stick-restore refuses ("This
-      stick holds no backups"); restorable.json and README.txt's checked
-      snapshot deleted (an older stick): item 6 but no entries, and a --dry-run
-      says the newest backup's check can't be confirmed
-  Q25 the GRUB entry "Restore this PC from this stick (serial console)" onto a
+  Q32 always offered (docs/design/boot-menu.md: GRUB's top item and console item 6
+      restore from this stick or any other disk): GRUB's menu read off the serial
+      console (under SeaBIOS too: GRUB's own serial terminal, and graphics=off
+      copies its screen there) shows "Restore this PC" first, and the console's
+      menu has item 6, [1-6], on a fresh stick (OVMF, SeaBIOS), where item 6 says
+      "No backups found on this stick or any other disk" and m goes back to the
+      menu; after the first run's PASS (OVMF, SeaBIOS); after a first run killed in
+      its backup step, where bko-stick-restore (this stick only) refuses ("This
+      stick holds no backups"); and with restorable.json and README.txt's checked
+      snapshot deleted (an older stick), where a --dry-run says the newest
+      backup's check can't be confirmed
+  Q25 the GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore) onto a
       blank disk of the guest's serial: started at boot, the backup named, the
       password and ERASE typed on the serial console, PASS; D8's compare and
       Q4's (bko-stick-restore stopped by SIGSTOP at its D8 step, the tree
@@ -179,9 +182,10 @@ opens them read-only on the stick again:
       enrolment to make again (confirm screen, result screen)
 
 In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
-"set bko_entry=ID" and "export bko_entry" at the top of the stick copy's EFI
+'set bko_entry="PATH"' and "export bko_entry" at the top of the stick copy's EFI
 partition boot/grub/grub.cfg (partition 2, through qemu-img convert, mtools and
-qemu-io), in a base of the case's own under its boot's overlay, so that the
+qemu-io), PATH the entry's id path in the menu's submenus (docs/design/boot-menu.md:
+advanced>bko-backup-serial, advanced>more>bko-rescue-serial), in a base of the case's own under its boot's overlay, so that the
 overlay still shows what the boot wrote.  What the person types goes in over
 the serial console (QEMU's -serial stdio), the password too: it is never
 written to any disk, the stick's included, nor to the logs.
@@ -275,9 +279,17 @@ ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27",
        "Q14", "Q9", "Q4", "Q11", "Q12", "Q20", "Q15", "Q10"]
 DONE = "Done: the backup is checked.  You can shut down and remove the stick."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
-# [1-5], and [1-6] when the stick holds a finished backup (item 6, the restore:
-# docs/design/stick-restore-boot.md); group 1 is the last item.
+# [1-6]: item 6, "Restore this PC", is always shown since docs/design/boot-menu.md (OQ3; [1-5]
+# on a stick from before, when it held no backup); group 1 is the last item.
 MENU = r"Choose \[1-([56])\]: "
+ITEM6 = re.compile(r"6\) Restore this PC\b")
+# The GRUB entries the cases boot, by their id paths (docs/design/boot-menu.md, "Entry ids").
+ENTRY_BACKUP_SERIAL = "advanced>bko-backup-serial"
+ENTRY_RESTORE_SERIAL = "advanced>bko-restore-serial"
+ENTRY_RESCUE_SERIAL = "advanced>more>bko-rescue-serial"
+# bko-stick-restore --any-disk's (item 6, bko.restore) screens: no backup anywhere, and its list.
+NO_BACKUPS = "No backups found on this stick or any other disk."
+CHOOSER = r"Choose 1-\d+(?: \[\d+\])?: "
 PASS_SCREEN = r"Enter: power off   r: reboot   m: menu "
 # bko-stick-backup's note before a password prompt, on a Linux VT only (stick-backup-boot.md, D5).
 KEYBOARD = "The keyboard is the US layout (type the password with it)."
@@ -704,8 +716,8 @@ def put_holt(raw: str, holt: str) -> None:
 
 
 def set_entry(a: argparse.Namespace, disk: str, entry: str | None) -> None:
-    """Picks DISK's GRUB entry by its --id (docs/design/stick-backup-boot.md): "set
-    bko_entry=ENTRY" and "export bko_entry" at the top of its EFI partition's
+    """Picks DISK's GRUB entry by its id path (docs/design/stick-backup-boot.md and boot-menu.md:
+    advanced>bko-backup-serial): 'set bko_entry="ENTRY"' and "export bko_entry" at the top of its EFI partition's
     boot/grub/grub.cfg (partition 2), which then sources the menu, whose hook makes ENTRY
     the default with a 1 s timeout.  UEFI only.  None: no bko_entry, the menu's own
     default.  DISK is a qcow2 (an overlay of the stick); partition 2 is where stick.raw
@@ -730,7 +742,7 @@ def set_entry(a: argparse.Namespace, disk: str, entry: str | None) -> None:
                              text=True, env=env).stdout
         kept = [ln for ln in old.splitlines(True) if not ln.startswith(("set bko_entry=", "export bko_entry"))]
         with open(cfg, "w") as f:
-            f.write((f"set bko_entry={entry}\nexport bko_entry\n" if entry else "") + "".join(kept))
+            f.write((f'set bko_entry="{entry}"\nexport bko_entry\n' if entry else "") + "".join(kept))
         subprocess.run(["mcopy", "-o", "-i", esp, cfg, "::/boot/grub/grub.cfg"], check=True, capture_output=True, env=env)
         subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {esp} {start * 512} {size * 512}", disk],
                        check=True, capture_output=True)
@@ -1752,7 +1764,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
     from the console's menu item 5, booted from the rescue entry."""
     w = a.work
     internal = overlay(f"{w}/q21-internal.qcow2", guest)
-    vm, stick = serial_vm(a, "Q21", "Q21", f"{w}/q21-base.qcow2", f"{w}/stick-base.qcow2", "bko-backup-serial", internal)
+    vm, stick = serial_vm(a, "Q21", "Q21", f"{w}/q21-base.qcow2", f"{w}/stick-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
         i, _ = vm.expect(r"New password: ", MENU, FAIL_SCREEN, timeout=900)
         if not res.check("Q21", i == 0, "the backup entry starts bko-stick-backup at boot, before any menu"):
@@ -1814,15 +1826,15 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
 
     # ---- Q22: a later run from menu item 5 --------------------------------------
     q22stick = overlay(f"{w}/q22-stick.qcow2", stick)
-    set_entry(a, q22stick, "bko-rescue-serial")
+    set_entry(a, q22stick, ENTRY_RESCUE_SERIAL)
     vm = VM(a, "Q22", [usb("stick", q22stick), nvme(internal)], serial=True)
     try:
         i, m = vm.expect(MENU, r"New password: |The backup's password: ", timeout=900)
         if not res.check("Q22", i == 0, "the rescue entry shows the menu and starts no run"):
             return
         res.check("Q22", "5) Back up this PC to this stick" in vm.since(0), "item 5 is on the menu")
-        res.check("Q22", m.group(1) == b"6" and "6) Restore this PC from this stick" in vm.since(0),
-                  "the stick holds Q21's backup: item 6 too, [1-6]")
+        res.check("Q22", m.group(1) == b"6" and ITEM6.search(vm.since(0)) is not None,
+                  "item 6 too, \"Restore this PC\", [1-6]")
         vm.wait_ssh()
         n0 = snapshots(vm)
         mark = vm.seen
@@ -1859,7 +1871,7 @@ def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
     bko-stick-backup offers its folder menu: Stop), then the menu; nothing written."""
     w = a.work
     internal = overlay(f"{w}/q23-internal.qcow2", guest)
-    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", "bko-backup-serial", internal)
+    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
         i, _ = vm.expect(r"the stick hasn't room", MENU, FAIL_SCREEN, timeout=900)
         if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room"):
@@ -1889,7 +1901,7 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
     again (^D at the menu: systemd restarts its getty) starts no second run."""
     w = a.work
     internal = overlay(f"{w}/q24-internal.qcow2", guest)
-    vm, stick = serial_vm(a, "Q24", "Q24", f"{w}/q24-base.qcow2", f"{w}/stick-base.qcow2", "bko-backup-serial", internal)
+    vm, stick = serial_vm(a, "Q24", "Q24", f"{w}/q24-base.qcow2", f"{w}/stick-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
         type_password(vm, twice=True)
         vm.expect(r"Type YES to go ahead: ", timeout=600)
@@ -1903,8 +1915,8 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.type("\n")
         i, m = vm.expect(MENU, r"New password: ", timeout=60)
         res.check("Q24", i == 0, "Enter shows the menu")
-        res.check("Q24", i == 0 and m.group(1) == b"5" and "6) Restore" not in vm.since(0),
-                  "no backup on the stick: no item 6, [1-5]")
+        res.check("Q24", i == 0 and m.group(1) == b"6" and ITEM6.search(vm.since(0)) is not None,
+                  "no backup on the stick, and item 6 all the same (boot-menu.md, OQ3): [1-6]")
         res.check("Q24", vm.wait_ssh(), "the stick answers over SSH")
         restarts = "systemctl show -p NRestarts --value serial-getty@ttyS0.service"
         r0 = vm.root(restarts).stdout.strip()
@@ -1934,7 +1946,8 @@ ERASE_PROMPT = r"Type ERASE to go on: "
 IGNORED = "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
 NOTHING = "Nothing was changed: the disks are as they were."
 COMPARED = r"compared (\d+) entries: (\d+) unexpected differences, (\d+) expected"
-GRUB_RESTORE = ("Restore this PC from this stick", "Restore this PC from this stick (serial console ttyS0)")
+# GRUB's top level (docs/design/boot-menu.md): the restore and backup run from RAM, then the submenu.
+GRUB_TOP = ("Restore this PC", "Back up this PC", "Advanced...")
 # The restore runs of this boot: their log folders, by their UTC stamps.
 RUNS = "ls /run/backotter/stick-restore 2>/dev/null | grep -cE '^[0-9]{8}-[0-9]{6}$'"
 # The newest run's RESULT file.
@@ -2012,46 +2025,62 @@ def make_rbase(a: argparse.Namespace, res: Results, guest: str) -> bool:
     return ok and not res.fails.get("R")
 
 
-def grub_menu(vm: VM) -> tuple[bool, list[str]]:
-    """Whether GRUB's menu came by on the serial console (its rescue entries), and the
-    restore entries it showed."""
+def grub_menu(vm: VM) -> tuple[bool, bool]:
+    """Whether GRUB's menu came by on the serial console (its three top items,
+    docs/design/boot-menu.md), and whether "Restore this PC" is its first item."""
     text = vm.out.decode(errors="replace")
     # GRUB's part: up to the kernel's first line (the console's menu has an item 6 too).
     text = text[:text.find("Linux version ")] if "Linux version " in text else text
-    seen = "GNU GRUB" in text and "BackOtter rescue (serial console ttyS0)" in text
-    # The longer title holds the shorter: count each where it isn't the serial one.
-    shown = []
-    if re.search(re.escape(GRUB_RESTORE[0]) + r"(?! \(serial)", text):
-        shown.append(GRUB_RESTORE[0])
-    if GRUB_RESTORE[1] in text:
-        shown.append(GRUB_RESTORE[1])
-    return seen, shown
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    seen = "GNU GRUB" in text and all(t in text for t in GRUB_TOP)
+    first = seen and text.find(GRUB_TOP[0]) < text.find(GRUB_TOP[1]) < text.find(GRUB_TOP[2])
+    return seen, first
+
+
+def pick_backup(vm: VM, timeout: float = 600) -> bool:
+    """bko-stick-restore --any-disk's list of the backups found (item 6 and the restore
+    entries, bko.restore: docs/design/boot-menu.md): Enter takes its default, this stick's
+    backup, listed first.  Whether the list came; when the password prompt came first, it is
+    left for the caller's expect."""
+    at = vm.seen
+    i, _ = vm.expect(CHOOSER, r"The backup's password: ", timeout=timeout)
+    if i == 0:
+        vm.type("\n")
+        return True
+    vm.seen = at
+    return False
 
 
 def menu_boot(a: argparse.Namespace, res: Results, case: str, name: str, stick: str, uefi: bool,
-              want_entries: bool, want_item6: bool, after=None) -> None:
+              backups: bool, after=None) -> None:
     """Boots STICK (the menu's default entry: the test image's serial one), reads GRUB's
-    menu and the console's off the serial console: the restore entries there exactly when
-    WANT_ENTRIES, item 6 and [1-6] exactly when WANT_ITEM6.  AFTER(vm), if given, runs over
-    SSH before the VM is stopped."""
+    menu and the console's off the serial console: "Restore this PC" GRUB's first item, and
+    item 6, [1-6], on every stick (docs/design/boot-menu.md, D2 and OQ3).  Without BACKUPS
+    (none on the stick nor the internal disk) item 6 must say "No backups found ...", and m
+    go back to the menu.  AFTER(vm), if given, runs over SSH before the VM is stopped."""
     fw = "OVMF" if uefi else "SeaBIOS"
     internal = overlay(f"{a.work}/{name.lower()}-internal.qcow2", a.guest)
     vm = VM(a, name, [usb("stick", stick), nvme(internal)], uefi=uefi, serial=True)
     try:
         i, m = vm.expect(MENU, r"The backup's password: |New password: ", timeout=900)
-        seen, shown = grub_menu(vm)
+        seen, first = grub_menu(vm)
         save_out(a, case, f"{name}: the serial console to the menu", vm.since(0))
-        res.check(case, seen, f"{name} ({fw}): GRUB's menu on the serial console")
-        if want_entries:
-            res.check(case, seen and len(shown) == 2, f"{name} ({fw}): both restore entries in GRUB's menu ({shown})")
-        else:
-            res.check(case, seen and not shown, f"{name} ({fw}): no restore entry in GRUB's menu ({shown})")
-        item6 = "6) Restore this PC from this stick" in vm.since(0)
+        res.check(case, seen, f"{name} ({fw}): GRUB's menu on the serial console (its three top items)")
+        res.check(case, first, f"{name} ({fw}): \"Restore this PC\" is GRUB's first item, shown on any stick")
         last = m.group(1).decode() if i == 0 else "?"
-        if want_item6:
-            res.check(case, i == 0 and item6 and last == "6", f"{name}: the console's menu has item 6, [1-{last}]")
-        else:
-            res.check(case, i == 0 and not item6 and last == "5", f"{name}: the console's menu has no item 6, [1-{last}]")
+        res.check(case, i == 0 and ITEM6.search(vm.since(0)) is not None and last == "6",
+                  f"{name}: the console's menu has item 6, [1-{last}]")
+        if not backups and i == 0:
+            mark = vm.seen
+            vm.type("6\n")
+            j, _ = vm.expect(re.escape(NO_BACKUPS), CHOOSER, r"The backup's password: ", FAIL_SCREEN, timeout=600)
+            res.check(case, j == 0, f"{name}: item 6 says \"{NO_BACKUPS}\"")
+            if j == 0:
+                vm.expect(r"m: menu ", timeout=60)
+                vm.type("m\n")
+                k, _ = vm.expect(MENU, FAIL_SCREEN, timeout=120)
+                res.check(case, k == 0, f"{name}: m goes back to the menu")
+            save_out(a, case, f"{name}: item 6", vm.since(mark))
         if after is not None:
             res.check(case, vm.wait_ssh(), f"{name}: the stick answers over SSH")
             after(vm)
@@ -2061,15 +2090,16 @@ def menu_boot(a: argparse.Namespace, res: Results, case: str, name: str, stick: 
 
 
 def q32(a: argparse.Namespace, res: Results) -> None:
-    """Restore offered only when the stick holds a finished backup: GRUB's entries (read off
-    the serial console, under OVMF and SeaBIOS) and the console's item 6."""
+    """Restore always offered (docs/design/boot-menu.md): GRUB's top item (read off the serial
+    console, under OVMF and SeaBIOS) and the console's item 6, on a fresh stick (item 6 then
+    says no backup is found), after a first run, after a killed one, and on an older stick."""
     w = a.work
     # 1. A fresh stick: no partition 4.
-    menu_boot(a, res, "Q32", "Q32-fresh-uefi", overlay(f"{w}/q32-fresh.qcow2", f"{w}/r-stick0.qcow2"), True, False, False)
-    menu_boot(a, res, "Q32", "Q32-fresh-bios", overlay(f"{w}/q32-fresh.qcow2", f"{w}/r-stick0.qcow2"), False, False, False)
+    menu_boot(a, res, "Q32", "Q32-fresh-uefi", overlay(f"{w}/q32-fresh.qcow2", f"{w}/r-stick0.qcow2"), True, False)
+    menu_boot(a, res, "Q32", "Q32-fresh-bios", overlay(f"{w}/q32-fresh.qcow2", f"{w}/r-stick0.qcow2"), False, False)
     # 2. After a first run's PASS.
-    menu_boot(a, res, "Q32", "Q32-backup-uefi", overlay(f"{w}/q32-backup.qcow2", f"{w}/r-base.qcow2"), True, True, True)
-    menu_boot(a, res, "Q32", "Q32-backup-bios", overlay(f"{w}/q32-backup.qcow2", f"{w}/r-base.qcow2"), False, True, True)
+    menu_boot(a, res, "Q32", "Q32-backup-uefi", overlay(f"{w}/q32-backup.qcow2", f"{w}/r-base.qcow2"), True, True)
+    menu_boot(a, res, "Q32", "Q32-backup-bios", overlay(f"{w}/q32-backup.qcow2", f"{w}/r-base.qcow2"), False, True)
     # 3. A partition 4 left half-made by a first run whose stick was pulled (Q9's kill).
     half = overlay(f"{w}/q32-half.qcow2", f"{w}/r-stick0.qcow2")
     internal = overlay(f"{w}/q32-internal.qcow2", a.guest)
@@ -2100,7 +2130,8 @@ def q32(a: argparse.Namespace, res: Results) -> None:
         rc, out = vm.restore_tool("Q32")
         res.check("Q32", rc == 1 and "This stick holds no backups" in out and NOTHING in out,
                   f"bko-stick-restore refuses: \"This stick holds no backups\", nothing changed, exit {rc}")
-    menu_boot(a, res, "Q32", "Q32-half-uefi", overlay(f"{w}/q32-half2.qcow2", half), True, False, False, refused)
+    # (Whether the chooser lists a half-made partition 4 is its own business: item 6 isn't opened.)
+    menu_boot(a, res, "Q32", "Q32-half-uefi", overlay(f"{w}/q32-half2.qcow2", half), True, True, refused)
     # 4. A stick whose backups none passed its read-back check: in the one layout
     #    (backup-store.md) the tag says, so the snapshot is tagged bko-unchecked;
     #    restorable.json deleted, README.txt's "Checked snapshot:" line too.
@@ -2126,7 +2157,7 @@ def q32(a: argparse.Namespace, res: Results) -> None:
         rc, out = vm.restore_tool("Q32", "--password-file /run/sbk-pw --dry-run")
         res.check("Q32", rc == 0 and "The newest backup:" in out and "None of this machine's backups passed its read-back check" in out,
                   f"no checked snapshot: the newest is the default, \"None of this machine's backups passed\", exit {rc}")
-    menu_boot(a, res, "Q32", "Q32-old-uefi", overlay(f"{w}/q32-old2.qcow2", old), True, False, True, unconfirmed)
+    menu_boot(a, res, "Q32", "Q32-old-uefi", overlay(f"{w}/q32-old2.qcow2", old), True, True, unconfirmed)
 
 
 def q4_watch(vm: VM) -> None:
@@ -2162,16 +2193,20 @@ echo "let go"
 
 
 def q25(a: argparse.Namespace, res: Results) -> None:
-    """The GRUB entry "Restore this PC from this stick (serial console)": the restore starts at
-    boot, typed over the serial console, onto a blank disk with the guest's serial; PASS;
-    Enter reboots; the restored guest boots."""
+    """The GRUB entry Advanced > "Restore this PC (serial console ttyS0)" (bko.restore, any disk:
+    docs/design/boot-menu.md): the restore starts at boot, its list of the backups found
+    answered with Enter (this stick's, first), typed over the serial console, onto a blank
+    disk with the guest's serial; PASS; Enter reboots; the restored guest boots."""
     w = a.work
     blank = f"{w}/q25-restored.qcow2"
     qimg("create", "-q", "-f", "qcow2", blank, str(virtual_size(a.guest)))
-    vm, stick = serial_vm(a, "Q25", "Q25", f"{w}/q25-base.qcow2", f"{w}/r-base.qcow2", "bko-restore-serial", blank)
+    vm, stick = serial_vm(a, "Q25", "Q25", f"{w}/q25-base.qcow2", f"{w}/r-base.qcow2", ENTRY_RESTORE_SERIAL, blank)
     rebooted = False
     try:
-        i, _ = vm.expect(r"The backup's password: ", MENU, FAIL_SCREEN, timeout=900)
+        i, _ = vm.expect(r"The backup's password: ", MENU, FAIL_SCREEN, CHOOSER, timeout=900)
+        if i == 3:
+            vm.type("\n")   # the list of the backups found: Enter takes this stick's
+            i, _ = vm.expect(r"The backup's password: ", MENU, FAIL_SCREEN, timeout=600)
         found = vm.since(0)
         if not res.check("Q25", i == 0, "the restore entry starts bko-stick-restore at boot, before any menu"):
             save_out(a, "Q25", "the serial console", found)
@@ -2212,8 +2247,8 @@ def q25(a: argparse.Namespace, res: Results) -> None:
                     "echo tty1=$(systemctl is-active getty@tty1.service); "
                     "grep -aqF 'The restore is running on ttyS0.' /dev/vcs1 && echo tty1-says-running")
         log(r.stdout.strip())
-        res.check("Q25", "bko.stick-restore" in r.stdout and "active=tty0 ttyS0" in r.stdout,
-                  "bko.stick-restore on the command line; the primary console ttyS0")
+        res.check("Q25", re.search(r"\bbko\.restore\b", r.stdout) is not None and "active=tty0 ttyS0" in r.stdout,
+                  "bko.restore on the command line; the primary console ttyS0")
         res.check("Q25", "runs=1" in r.stdout and "/run/backotter/boot-backup/ended" in r.stdout,
                   "exactly one run (one log folder)")
         res.check("Q25", "tty1=active" in r.stdout and "tty1-says-running" in r.stdout,
@@ -2258,10 +2293,10 @@ def q26(a: argparse.Namespace, res: Results) -> None:
     getty starts no run."""
     w = a.work
     internal = overlay(f"{w}/q26-internal.qcow2", a.guest)
-    vm, stick = serial_vm(a, "Q26", "Q26", f"{w}/q26-base.qcow2", f"{w}/r-base.qcow2", "bko-rescue-serial", internal)
+    vm, stick = serial_vm(a, "Q26", "Q26", f"{w}/q26-base.qcow2", f"{w}/r-base.qcow2", ENTRY_RESCUE_SERIAL, internal)
     try:
         i, m = vm.expect(MENU, r"The backup's password: ", timeout=900)
-        if not res.check("Q26", i == 0 and m.group(1) == b"6" and "6) Restore this PC from this stick" in vm.since(0),
+        if not res.check("Q26", i == 0 and m.group(1) == b"6" and ITEM6.search(vm.since(0)) is not None,
                          "the rescue entry shows the menu with item 6, [1-6], and starts no run"):
             save_out(a, "Q26", "the serial console", vm.since(0))
             return
@@ -2270,6 +2305,7 @@ def q26(a: argparse.Namespace, res: Results) -> None:
         before = sha_of(vm.root("sha256sum /dev/nvme0n1", 900).stdout)
         mark = vm.seen
         vm.type("6\n")
+        pick_backup(vm)
         for n in (2, 1):
             vm.expect(r"The backup's password: ", timeout=600)
             vm.type(f"wrong-{n}\n")
@@ -3410,7 +3446,7 @@ def q39(a: argparse.Namespace, res: Results) -> None:
         return
     run = {i: overlay(f"{w}/q39-d{i}.qcow2", d) for i, d in enumerate(spike().guest_disks(gdir, g))}
     base = overlay(f"{w}/q39-base.qcow2", f"{w}/stick-base.qcow2")
-    set_entry(a, base, "bko-rescue-serial")
+    set_entry(a, base, ENTRY_RESCUE_SERIAL)
     stick = overlay(f"{w}/q39-stick.qcow2", base)
     vm = VM(a, case, [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()], serial=True)
     try:

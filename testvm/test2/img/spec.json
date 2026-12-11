@@ -5,7 +5,8 @@
   "notes": [
     "A harness or host change alone leaves a cell soft-stale, not due: ImgTest2 tests images built since their last PASS (plan.py's img:new, on the bin group).",
     "img.py's parsing of boot-*.out is the runner, not an input of the cell: a check's own wording is keyed by the checks.sh that prints it.",
-    "Linux's uefi-toram and uefi-toram-repo (docs/design/rescue-ram.md, L5) boot the run-from-RAM entry; their check scripts, and uefi's and theirs swapdisk-checks.sh, are the linux entry's own harness inputs."
+    "Linux's uefi-toram and uefi-toram-repo (docs/design/rescue-ram.md, L5) boot the run-from-RAM entry; their check scripts, and uefi's and theirs swapdisk-checks.sh, are the linux entry's own harness inputs.",
+    "Linux's uefi-backup-ram (docs/design/boot-menu.md) backs a small disk up to the stick from RAM; its checks are boot-test.py's own."
   ],
   "plumbing": ["shared:cmp-run.sh", "shared:testvm/compare/iolog.sh"],
   "soft": ["qemu", "ovmf"],
@@ -27,7 +28,7 @@
   },
   "entries": {
     "linux": {"kind": "image", "plat": "linux", "bins": ["{plat}/restic-bko"],
-              "modes": ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo"],
+              "modes": ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo", "uefi-backup-ram"],
               "harness": ["stick/linux/swapdisk-checks.sh", "stick/linux/toram-checks.sh", "stick/linux/toram-pulled-checks.sh",
                           "stick/linux/ramcopy-checks.sh", "stick/linux/toram-repo-checks.sh", "stick/linux/replug-checks.sh"]},
     "freebsd": {"kind": "image", "plat": "freebsd", "bins": ["{plat}/restic-bko"], "modes": ["bios", "uefi"]},

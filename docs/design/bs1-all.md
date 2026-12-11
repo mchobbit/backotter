@@ -187,6 +187,7 @@ one unpushed commit on 2026-11-17.
 | 43 | ZimaOS 1.8.1 (planned: zimaos-bootstrap.sh, a replay of the vendor installer: 8 fixed partitions, squashfs A/B slots, GRUB + RAUC, `/etc` overlay, no encryption; not rehearsed, needs holt support, [zimaos.md](zimaos.md)) | none yet | not estimated | to be found | to be found | not estimated |
 | 44 | OpenMandriva Lx ROME 26.09 (planned: openmandriva-bootstrap.sh, a replay of Calamares 3.4.3's encrypted install: 300M ESP, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, dracut; family A, attended; not rehearsed, needs holt support, [openmandriva.md](openmandriva.md)) | none yet | not estimated | to be found | to be found | not estimated |
 | 45 | SparkyLinux 8.4 Xfce (planned: sparky-bootstrap.sh, a replay of Calamares 3.3.14's encrypted install: 300M ESP, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, initramfs-tools; family A, attended; not rehearsed, needs holt support, [sparky.md](sparky.md)) | none yet | not estimated | to be found | to be found | not estimated |
+| 46 | Xubuntu 26.04.1 LTS (planned: xubuntu-bootstrap.sh, a replay of subiquity's encrypted LVM install: 1075M ESP, 2G ext4 /boot, LUKS -> ubuntu-vg -> ext4 / with /swap.img, shim + GRUB, dracut; family S; not rehearsed, [xubuntu.md](xubuntu.md)) | none yet | not estimated | to be found | to be found | not estimated |
 
 Each L is the newest run of its stack whose own restore passed, by the
 drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk

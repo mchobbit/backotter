@@ -7,12 +7,9 @@ is a stock installer-made system for BackShot1, plus an offline seed that
 lets root in over SSH by key. `zimaos-bootstrap-qemu.sh` rehearses it in
 QEMU. Unit tests are in `testvm/test2/tests/test_zimaos_bootstrap.py`.
 
-**Nothing here has been rehearsed or run.** The scripts were written from
-the release's own files, read unprivileged on clementi
-(`~/backotter-work/zimaos-wt`): no VM was started, the bootstrap ran
-nowhere (not on a loop device either), and the Thinkpad was not touched.
-The user asked to be asked before any rehearsal. Each open question below
-needs one.
+**Rehearsed in QEMU on 2026-12-11 (chopin): PASS, all three boots, 52
+checks** (see "Rehearsal"). The Thinkpad has not been touched, and bko-holt
+and BackShot1 support (below) is not built.
 
 ## The release and how it is checked
 
@@ -316,7 +313,34 @@ comes first").
     would stall. The seed lifts both; a ZimaOS that resets sshd_config
     would bring them back.
 
-## Open questions (only a rehearsal can answer)
+## Open questions
+
+Answers from the 2026-12-11 rehearsal (records in chopin's
+`/bkoscratch/zimaos-rh1-pass`):
+
+- **1: no, not in the rehearsal.** sshd stayed enabled and active, and root's
+  key still worked 180 s after the boot, on the first boot and the second.
+  12 connections in a row all answered. That is offline (slirp, no route to
+  IceWhale's servers) and with no web user created; a user who signs in to
+  the web UI and turns SSH off is still possible (zimaos's SetSSHStatus).
+- **2: yes.** The first boot imported the seeded upper, published a
+  generation (`/mnt/overlay/.etc-state/generations`), and the seeded
+  `sshd_config`, host key and host name all survived.
+- **3: yes** on the first boot; the helper ran once only (the second boot
+  logged nothing new). Avahi was not checked.
+- **4: yes.** After the first boot, grubenv has `A_OK=1`, `A_TRY=0`,
+  `ORDER=A B`; rauc reports slot A good, B bad (empty).
+  casaos-installer.service stays active (running) offline.
+- **5: yes.** The fixed ed25519 host key was served on both boots.
+- **8: no throttling seen** (12 connections in a row).
+- **Also learned:** ZimaOS has `/usr/sbin/efibootmgr`, but efivarfs is not
+  mounted at boot, so efibootmgr prints nothing until it is mounted.
+  The firmware booted the bootstrap's entry (BootCurrent 0002) both times.
+  MACHINE_ID (`3a635b64...` in this run) was written on the first boot and
+  kept on the second.
+- **Still open:** 6 and 7 need a restore; 9 was not seen (one disk only).
+
+The questions as they were asked:
 
 1. **Can ZimaOS's own services turn SSH off at runtime?** zimaos (Go)
    has GetSSHStatus/SetSSHStatus and the strings "no user can be used for
@@ -344,7 +368,16 @@ comes first").
 9. In QEMU, does the duplicate-PARTUUID rule ever fire? (The rehearsal
    attaches one ZimaOS disk only, so it should not.)
 
-## Rehearsal (QEMU, on a KVM host), not yet run
+## Rehearsal (QEMU, on a KVM host)
+
+**2026-12-11, chopin: PASS** (3rd run), with the Dec 9 test rescue image
+(`images/linux/test/backotter-live-linux-dev.20261209.f5c0310-amd64.img`),
+`cmp-run.sh --reserve 20 10` in `/mnt/bko-ram`, `WEAR_TAG=zimaos:rehearse1`.
+The first two runs failed in the harness only: the stick has no partprobe
+(fixed in 46093af4), and the BootCurrent check used efibootmgr without
+efivarfs mounted, whose failure also skipped the third boot (36ecb255). The
+bootstrap itself needed no change. Records: `/bkoscratch/zimaos-rh1-pass`
+(the second run's: `/bkoscratch/zimaos-rh1-try2`).
 
 ```
 testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \

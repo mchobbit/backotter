@@ -38,12 +38,15 @@
 #   p1  EFI System Partition, vfat, 600 MiB, /boot/efi
 #   p2  xfs, 2 GiB, /boot, not encrypted
 #   p3  LUKS2 (cryptsetup's defaults through blivet: argon2id), opened as
-#       luks-<UUID>, holding the LVM PV of VG almalinux: root (xfs, /, at
+#       luks-<UUID>, holding the LVM PV of VG almalinux_HOSTNAME (autopart
+#       names it after the product and the host name): root (xfs, /, at
 #       most 70 GiB), home (xfs, /home, the rest; only when the VG has 50 GiB
 #       to spare) and swap (RAM-sized)
-# crypttab "luks-<UUID> UUID=<UUID> none discard"; GRUB2 with BLS entries,
-# shim, \EFI\almalinux\shimx64.efi in NVRAM, the kernel's command line with
-# rd.luks.uuid=luks-<UUID> and rd.lvm.lv=, dracut (with systemd) asking for
+# crypttab "luks-<UUID> UUID=<UUID> none discard,x-initrd.attach,
+# link-volume-key=..." (the last for kdump); GRUB2 with BLS entries, shim,
+# \EFI\almalinux\shimx64.efi in NVRAM, the kernel's command line with
+# rd.luks.uuid=luks-<UUID>, rd.lvm.lv= for root and swap and resume=UUID=
+# (the swap's), dracut (with systemd) asking for
 # the passphrase through Plymouth; Software Selection "Workstation" (GNOME,
 # graphical.target); kdump as Anaconda leaves it; SELinux enforcing; the
 # time zone Europe/Paris, US keyboard, en_US.UTF-8; root locked; the user

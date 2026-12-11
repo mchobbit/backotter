@@ -454,6 +454,38 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("grep -qx '  (LUKS: S)'", QTEXT)
         self.assertIn('ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
 
+    def test_autoparts_vg_is_named_after_the_host(self):
+        self.assertIn("\nSERIAL=BKOALMATEST HOST=almatest\nVG=almalinux_$HOST ", QTEXT)
+        for want in ('"/dev/mapper/luks-$u $v"', 'lvs --noheadings -o lv_name "$v"', '"/dev/$v/root"', '"/dev/$v/home"',
+                     '"/dev/$v/swap"', '"rd.lvm.lv=$v/root"', '"rd.lvm.lv=$v/swap"', '"resume=UUID=$s"'):
+            self.assertIn(want, QTEXT)
+        self.assertEqual(QTEXT.count('on root "v=$VG; "'), 2)
+        self.assertNotRegex(QTEXT, r"almalinux[-/](root|home|swap)|lv_name almalinux |luks-\$u almalinux\b")
+
+    def test_only_mcelog_excused_and_only_on_amd(self):
+        m = re.search(r"\n( +vendor=\$\(on root .*?\n +check \"no unit failed: [^\n]*\n)", QTEXT, re.S)
+        self.assertIsNotNone(m)
+        if not BASH4:
+            self.skipTest("needs bash 4 or newer")
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        mce = "mcelog.service loaded failed failed Machine Check Exception Logging Daemon\n"
+        other = "foo.service loaded failed failed Foo\n"
+        for vendor, failed, want in (("AuthenticAMD", mce, "ok excused"), ("AuthenticAMD", "", "ok"),
+                                     ("GenuineIntel", mce, "FAIL"), ("AuthenticAMD", mce + other, "FAIL excused"),
+                                     ("AuthenticAMD", other, "FAIL"), ("", mce, "FAIL")):
+            (d / "failed.txt").write_text(failed)
+            script = ('W=$1; on() { bash -c "$2"; }; check() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+                      + m.group(1).replace('"sed -n', '"echo $VENDOR #'))
+            r = subprocess.run([BASH4, "-c", script, "x", str(d)], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "VENDOR": vendor})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = r.stdout.strip()
+            self.assertTrue(got.startswith(want.split()[0] + " no unit failed:"), (vendor, failed, got))
+            self.assertEqual("excused" in want, "(mcelog.service excused: the CPU is AuthenticAMD" in got, got)
+            self.assertEqual("foo.service" in failed, "foo.service" in got, got)
+            self.assertEqual(want == "FAIL" and "mcelog" in failed, "mcelog.service loaded" in got, got)
+
 
 def modern_bash():
     for b in ("bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"):
@@ -469,12 +501,16 @@ def modern_bash():
 BASH4 = modern_bash()
 KEYSPEC = "/backshot1/keys/disk-passphrase:LABEL=mybig512"
 # Anaconda's CryptTab.crypttab: "%s UUID=%s %s %s\n" % (name, uuid, keyfile
-# or "none", options), the options blivet's LUKS format gives the root's
-# volume on an SSD (discard).
-ANACONDA_TAB = f"{MAP} UUID={UUID} none discard\n"
-EL10_CMDLINE = (f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-6.12.0-211.el10.x86_64 root=/dev/mapper/almalinux-root ro "
-                f"crashkernel=2G-64G:256M,64G-:512M resume=/dev/mapper/almalinux-swap rd.luks.uuid={MAP} "
-                f"rd.lvm.lv=almalinux/root rd.lvm.lv=almalinux/swap rhgb quiet")
+# or "none", options); the options as AlmaLinux 10.3's install wrote them in
+# the QEMU rehearsal: discard (an SSD), x-initrd.attach and kdump's
+# link-volume-key.
+TAB_OPTIONS = f"discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-{UUID}"
+ANACONDA_TAB = f"{MAP} UUID={UUID} none {TAB_OPTIONS}\n"
+# The rehearsal's /proc/cmdline: autopart's VG is almalinux_<host name>.
+SWAP_UUID = "8280cae3-ebfa-491c-9ee5-161e80d4a161"
+EL10_CMDLINE = (f"BOOT_IMAGE=(hd1,gpt2)/vmlinuz-6.12.0-264.16.1.el10_3.x86_64 root=/dev/mapper/almalinux_almatest-root ro "
+                f"crashkernel=2G-64G:256M,64G-:512M resume=UUID={SWAP_UUID} rd.lvm.lv=almalinux_almatest/root "
+                f"rd.luks.uuid={MAP} rd.lvm.lv=almalinux_almatest/swap rhgb quiet")
 
 
 class FamilyS(unittest.TestCase):
@@ -497,11 +533,11 @@ class FamilyS(unittest.TestCase):
         tab.write_text(ANACONDA_TAB)
         r = subprocess.run([BASH4, "-c", f'. "{BS1}/bs1-luks"; lk_tab_line "$1" {MAP} /dev/nvme0n1p3 {UUID}', "x", str(tab)],
                            capture_output=True, text=True, timeout=30)
-        self.assertEqual((r.returncode, r.stdout), (0, "none discard\n"), r.stderr)
+        self.assertEqual((r.returncode, r.stdout), (0, f"none {TAB_OPTIONS}\n"), r.stderr)
         script = f'. "{BS1}/bs1-luks"; LK_KEYSPEC={KEYSPEC}; lk_tab_edit "$1" "$2"'
         r = subprocess.run([BASH4, "-c", script, "x", str(tab), f"{MAP}|S|{UUID}|1|0"], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, f"{MAP}\tUUID={UUID}\t{KEYSPEC}\tdiscard,keyfile-timeout=30s\n")
+        self.assertEqual(r.stdout, f"{MAP}\tUUID={UUID}\t{KEYSPEC}\t{TAB_OPTIONS},keyfile-timeout=30s\n")
 
 
 if __name__ == "__main__":

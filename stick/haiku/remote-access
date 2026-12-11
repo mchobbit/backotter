@@ -16,24 +16,48 @@ set -eu
 PATH=/bin:/boot/system/bin
 user=backotter
 home=/boot/system/var/backotter-home
-note=/boot/system/var/run/backotter/remote-access
+run=/boot/system/var/run/backotter
+note=$run/remote-access
+# sshd's log: -E keeps it off syslog (below).
+sshd_log=$run/sshd.log
+admin=/boot/system/packages/administrative
+# The boot job's stamp (haiku/boot): /tmp is emptied at every boot.
+booted=/tmp/backotter-booted
 
 [ "$(id -u)" -eq 0 ] || { echo "remote-access: must run as uid 0" >&2; exit 1; }
 
-# wait_for_sshd_user SECONDS: until openssh's "sshd" user (sshd's privilege
-# separation) is there, for SECONDS at most.  The package declares it, and
-# package_daemon adds it in its first-boot processing, which runs on its own,
-# a while after the boot (every boot of an image no one has booted yet: each
-# L1 and farm boot).  Without a graphics card the serial console can come
-# first, and sshd then exits: "Privilege separation user sshd does not exist"
-# (RescueGrind1 L1: p03, p07, p08 under uefi, p09 under bios).  package_daemon
-# adds the users first, then runs the packages' first-boot scripts; openssh's
-# (sshd_keymaker.sh) makes only the host keys still missing.
-wait_for_sshd_user() {
+# Haiku's first-boot processing: package_daemon's, on the stick's first boot
+# only (the image has no system/packages/administrative, so package_daemon
+# makes it and asks for that processing: src/servers/package/Volume.cpp,
+# InitPackages).  It is one transaction whose directory,
+# administrative/transaction-N, is there from that request until the last
+# package's first-boot script has run (CommitTransactionHandler: every
+# package's users, groups and writable files first, then their post-install
+# scripts, openssh's sshd_keymaker.sh among them; the directory goes after
+# them).  While it is there, sshd_keymaker.sh may still be writing the very
+# host keys "ssh-keygen -A" below writes, and that sshd is about to read.
+# A transaction directory from before this boot (older than the boot job's
+# stamp by over a minute) is one package_daemon left behind (a failed one),
+# not one it is working on.
+first_boot_busy() {
+    [ -d "$admin" ] || return 0
+    for t in "$admin"/transaction-*; do
+        [ -d "$t" ] || continue
+        b=$(stat -c %Y "$booted" 2>/dev/null) && d=$(stat -c %Y "$t" 2>/dev/null) &&
+            [ $((b - d)) -gt 60 ] && continue
+        return 0
+    done
+    return 1
+}
+# wait_for_first_boot SECONDS: until first_boot_busy isn't, for SECONDS at
+# most, then on all the same: sshd needs nothing from that processing (the
+# image has openssh's "sshd" user: haiku/build.sh, sshd_user), and without a
+# graphics card it can run on far longer (RescueGrind1 L1 p02, p08).
+wait_for_first_boot() {
     i=0
-    until id sshd >/dev/null 2>&1; do
-        [ "$i" -gt 0 ] || echo "remote-access: waiting for Haiku's first-boot setup to add the sshd user ..."
-        [ "$i" -lt "$1" ] || { echo "remote-access: no sshd user after $1 s (Haiku's first-boot setup, package_daemon's, hasn't added it)" >&2; return 1; }
+    while first_boot_busy; do
+        [ "$i" -gt 0 ] || echo "remote-access: waiting for Haiku's first-boot setup (package_daemon's) to finish ..."
+        [ "$i" -lt "$1" ] || { echo "remote-access: Haiku's first-boot setup is still running after $1 s; going on"; return 0; }
         i=$((i + 1))
         sleep 1
     done
@@ -51,11 +75,23 @@ sshd_answers() {
     case $out in *"Connection refused"*) return 1 ;; esac
     return 0
 }
-# wait_for_sshd SECONDS: until sshd_answers, for SECONDS at most.
+# sshd_running: an sshd is up (Haiku's ps cuts each team's command line at 63
+# characters).
+sshd_running() {
+    ps | grep -q '/bin/sshd\( \|$\)'
+}
+# sshd_said: the last of sshd's own log (sshd -E, below), on stderr.
+sshd_said() {
+    [ -s "$sshd_log" ] || return 0
+    tail -n 2 "$sshd_log" | sed 's/^/remote-access: sshd: /' >&2
+}
+# wait_for_sshd SECONDS: until sshd_answers, for SECONDS at most; at once if
+# sshd is gone.  Either way, what sshd said comes last.
 wait_for_sshd() {
     i=0
     until sshd_answers; do
-        [ "$i" -lt "$1" ] || { echo "remote-access: sshd isn't taking connections on port 22 after $1 s" >&2; return 1; }
+        sshd_running || { echo "remote-access: sshd exited without taking connections on port 22" >&2; sshd_said; return 1; }
+        [ "$i" -lt "$1" ] || { echo "remote-access: sshd isn't taking connections on port 22 after $1 s, though it runs" >&2; sshd_said; return 1; }
         i=$((i + 1))
         sleep 1
     done
@@ -69,7 +105,8 @@ chown "$user" "$home"
 # Four groups of four from 31 characters without look-alikes (no i, l, o, 0,
 # 1): about 79 bits.  tr -dc keeps the bytes that are in the alphabet, so each
 # character is uniform over it.
-s=$(LC_ALL=C tr -dc abcdefghjkmnpqrstuvwxyz23456789 </dev/urandom | dd bs=16 count=1 2>/dev/null)
+# (dd's exit stops tr: "write error: Broken pipe", which isn't news.)
+s=$(LC_ALL=C tr -dc abcdefghjkmnpqrstuvwxyz23456789 </dev/urandom 2>/dev/null | dd bs=16 count=1 2>/dev/null)
 [ ${#s} -eq 16 ] || { echo "remote-access: no random password" >&2; exit 1; }
 password=$(echo "$s" | sed 's/\(....\)\(....\)\(....\)\(....\)/\1-\2-\3-\4/')
 for u in "$user" user; do
@@ -97,15 +134,25 @@ sys.exit(0 if status == 0 and sent == 2 else 1)
 EOF
 done
 
-wait_for_sshd_user 60 || exit 1
+wait_for_first_boot 30
+id sshd >/dev/null 2>&1 || { echo "remote-access: no sshd user (the image has one: haiku/build.sh, sshd_user)" >&2; exit 1; }
 ssh-keygen -A >/dev/null
+mkdir -p $run
+chmod 700 $run
+# -E: sshd logs to its own file, not to syslog.  Haiku's syslog() is a
+# write_port to the syslog daemon's port, which waits while that port is
+# full, and sshd's first log line in the background comes before it binds
+# 0.0.0.0 (server_listen: Haiku has no IPV6_V6ONLY, so binding :: first logs
+# that error).  That is the one place sshd can wait between leaving the
+# foreground and binding, and an sshd waiting there is RescueGrind1 L1 PASS2
+# p13: sshd ran, and 127.0.0.1 port 22 refused.  The file also keeps what
+# sshd says once it is in the background, for sshd_said; the boot job
+# deletes it.
 # Chosen a second time, sshd is already up: only the passwords change.
-ps | grep -q '/bin/sshd\( \|$\)' || /boot/system/bin/sshd
+sshd_running || /boot/system/bin/sshd -E "$sshd_log" || { echo "remote-access: sshd didn't start" >&2; sshd_said; exit 1; }
 # "ON" below only once a login can reach sshd.
 wait_for_sshd 20 || exit 1
 
-mkdir -p /boot/system/var/run/backotter
-chmod 700 /boot/system/var/run/backotter
 {
     echo "Remote access is ON.  Connect with:"
     ifconfig | awk -v u="$user" '$1 == "inet" && $2 == "addr:" { a = $3; sub(",", "", a); if (a !~ /^127\./) print "  ssh " u "@" a }'

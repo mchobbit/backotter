@@ -47,12 +47,14 @@ sshd-off)
   ! sshd_up || { echo "sshd is running"; exit 1; }
   ! grep -q "^service ssh" /boot/system/settings/network/services || { echo "network/services starts sshd"; exit 1; }
   ! id backotter >/dev/null 2>&1 || { echo "backotter exists"; exit 1; }
+  # sshd's privilege separation user is the image's (build.sh, sshd_user).
+  id sshd >/dev/null 2>&1 || { echo "no sshd user"; exit 1; }
   # The stick's first boot makes host keys (openssh's first-boot script):
   # that boot's own.  None may be older than the boot job's stamp.
   test -e /tmp/backotter-booted || { echo "no /tmp/backotter-booted"; exit 1; }
   old=$(find /boot/system/settings/ssh -name "ssh_host_*" ! -newer /tmp/backotter-booted)
   test -z "$old" || { echo "host keys from before this boot: $old"; exit 1; }
-  echo "no sshd, no backotter, $(ls /boot/system/settings/ssh/ssh_host_*_key 2>/dev/null | wc -l) host keys, all from this boot" ;;
+  echo "no sshd, no backotter, an sshd user, $(ls /boot/system/settings/ssh/ssh_host_*_key 2>/dev/null | wc -l) host keys, all from this boot" ;;
 boot-reset)
   # What the boot job does at the next boot: no trace of remote access left.
   bash /boot/system/non-packaged/lib/backotter/boot reset

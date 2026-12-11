@@ -74,11 +74,20 @@ What changes from the official image:
   Haiku's registrar keeps the users, so the passwords go through `passwd`, on
   a pseudo-terminal (Python's `pty`): editing `/etc/shadow` doesn't reach the
   registrar.  sshd refuses `user` (`PermitRootLogin no`, `AllowUsers
-  backotter`); Haiku has no other uid 0 to refuse.  It starts sshd only once
-  package_daemon's first-boot processing has added openssh's `sshd` user (up
-  to 60 s; before that sshd exits, "Privilege separation user sshd does not
-  exist"), and says remote access is on only once sshd takes connections on
-  port 22 (up to 20 s), as the BSD images' `remote-access` does (30 s).
+  backotter`); Haiku has no other uid 0 to refuse.  It makes host keys and
+  starts sshd once package_daemon's first-boot processing is over (its
+  `system/packages/administrative/transaction-N` directory gone, so
+  `sshd_keymaker.sh` isn't writing the same keys), or after 30 s all the
+  same; sshd logs to `/boot/system/var/run/backotter/sshd.log` (`-E`), not to
+  syslog, whose port can hold a writer up.  It says remote access is on only
+  once sshd takes connections on port 22 (up to 20 s), as the BSD images'
+  `remote-access` does (30 s); a failure ends with sshd's last two lines.
+- openssh's `sshd` user (sshd's privilege separation) and group are in the
+  image's `passwd`, `group` and `shadow` (`build.sh`, `sshd_user`), as
+  package_daemon's first-boot processing would add them: that processing
+  runs on its own after the boot, and without a graphics card it had not
+  added the user 160 s into a boot (sshd then exits, "Privilege separation
+  user sshd does not exist").  package_daemon finds it there and keeps it.
 - The boot job: `system/settings/launch/backotter` has launch_daemon run
   `boot` at every boot, once the registrar is up.  It deletes `backotter`,
   `user`'s password, the host keys and the console's note (and stamps
@@ -93,9 +102,9 @@ What changes from the official image:
   port the kernel uses.
 - The stick's first boot makes sshd host keys anyway: package_daemon runs
   every package's first-boot script once, openssh's `sshd_keymaker.sh` among
-  them (and the one that creates the `sshd` user, so first-boot processing
-  stays).  Those keys are that boot's own, unique to the stick, and the next
-  boot's reset deletes them; `sshd-off-at-boot` checks that no host key is
+  them (first-boot processing stays: other packages' setup is in it too).
+  Those keys are that boot's own, unique to the stick, and the next boot's
+  reset deletes them; `sshd-off-at-boot` checks that no host key is
   older than the boot job's stamp.
 - On the desktop, the UserBootscript opens the console in a Terminal window
   titled `BackOtter`.  The welcome window (language, keymap, "Install

@@ -1113,3 +1113,43 @@ The six VM platforms' images (stick/bsd/* is their base input; Haiku's
 stick/haiku/** too) are stale until rebuilt. A farm rerun must confirm:
 netbsd p02, haiku p03, p08, p09 (and RG1-3's p07) and dragonfly p09, p14,
 p18 `remote-access` PASS on new images.
+
+PASS2 (rebuilt images): p03, p07, p09, p15 PASS; two Haiku rows still FAIL,
+both `vga none`, both fixed in the image (stick/haiku/), nothing a restore
+writes changes:
+- **p08 (uefi, EHCI, 2 vCPUs): no `sshd` user after 60 s**, 0 host keys,
+  as in all three p08 runs. Not the failing disk or EHCI: every `vga std`
+  row, those with either, had first-boot processing done (5 keys) within
+  ~10 s of login; only `vga none` rows lag (p02: user there, no keys after
+  70 s, every run). Its progress goes to `/var/log/syslog` only, which no
+  record keeps, so where it stalls is unseen; it does not just need longer
+  (p08 had no user 160 s into the boot). Fix: openssh's `sshd` user and
+  group are in the image (build.sh `sshd_user`, as package_daemon would
+  add them: gid from 100, uid from 1000, the recipe's home, shadow `!`);
+  package_daemon finds them and keeps them. `sshd-off-at-boot` checks the
+  user.
+- **p13 (bios, 512 MiB, 4 vCPUs, NVMe): sshd ran but 127.0.0.1:22 refused**
+  for 20 s and again at `root-ssh-refused` (its `sshd_up` passed); sshd
+  printed nothing before leaving the foreground. The one call that can wait
+  between that and its bind is syslog(): Haiku's is a blocking write_port
+  to the syslog daemon's port, and sshd's first background log line
+  (`setsockopt IPV6_V6ONLY: Operation not supported`, binding `::`) comes
+  before it binds 0.0.0.0. Fix: sshd runs with `-E
+  /boot/system/var/run/backotter/sshd.log` (no syslog; the boot job deletes
+  it); `wait_for_sshd` fails at once if sshd is gone, and a failure's last
+  two lines are sshd's own (tr's `Broken pipe` no longer takes one of the
+  check's three). The probe was right here (the check's ssh got the same).
+- **The keymaker race**: keys and sshd now wait (30 s at most, then go on)
+  for package_daemon's first-boot transaction to end: its
+  `system/packages/administrative/transaction-N` directory, there from its
+  request until the last post-install script (sshd_keymaker.sh among them)
+  has run (Volume.cpp, CommitTransactionHandler.cpp). The image has no
+  `administrative` directory, so package_daemon makes it and requests the
+  processing; one older than the boot job's stamp by over a minute is a
+  failed one's leftover. remote-access's budget: 30 + 20 s, under
+  boot-test.py's 120.
+
+The Haiku image is stale again. A farm rerun must confirm haiku p08 and p13
+`sshd-off-at-boot` (an sshd user), `remote-access` and `root-ssh-refused`
+PASS, every other Haiku row still PASSes, and, on a failure, the sshd lines
+in its detail.

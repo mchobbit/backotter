@@ -1783,52 +1783,108 @@ fn fat_time_options() {
 
 /// `KAOS_DRACUT` run by sh over a fake tree ($R for the chroot's /): linux's
 /// pacman hook when the tree has it, else dracut into both named images for
-/// the one kernel; either way both images must come out newer.
+/// the one kernel, only where linux's images and vmlinuz-linux are there;
+/// either way both images must come out newer, with the restored image's
+/// modules and resume module in a drop-in while they are made, and the
+/// drop-in gone after, dracut.conf.d's mtime as it was.
 #[test]
 fn kaos_dracut_remakes_both_images() {
     let t = crate::testutil::TempDir::new("kaos-dracut");
     let r = t.path().join("root");
-    let k = "6.18.9-1";
+    let k = "6.18.9-1-bkotest";
     let (img, fb) = (r.join("boot/initramfs-linux.img"), r.join("boot/initramfs-linux-fallback.img"));
+    let vmlinuz = r.join("boot/vmlinuz-linux");
+    let (etc, confd) = (r.join("etc"), r.join("etc/dracut.conf.d"));
+    let conf = confd.join("zz-bko-holt-keep.conf");
     let script = KAOS_DRACUT
         .replace("/usr/share/", "$R/usr/share/")
         .replace("/boot/", "$R/boot/")
-        .replace("/lib/modules", "$R/lib/modules");
+        .replace("/lib/modules", "$R/lib/modules")
+        .replace("=/etc/", "=$R/etc/")
+        .replace(" /etc", " $R/etc")
+        .replace("\"/$p\"", "\"$R/$p\"");
+    assert_eq!(script.matches("$R/etc").count(), 3, "{script}");
     let tmp = t.path().join("tmp");
     let old = |p: &std::path::Path| {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, "old").unwrap();
         age(p);
     };
-    // dracut: its arguments printed, the image (the first non-option
-    // argument) written.
-    let dracut = "echo \"dracut $*\"; for a; do case $a in -*) ;; *) echo new > \"$a\"; exit 0 ;; esac; done\n".to_string();
-    let bin = fakes(t.path(), &[("dracut", dracut)]);
+    // The restored image's listing: xfs still in the tree, gone.ko not;
+    // dracut's resume module.  No 95resume.conf (--no-hostonly-cmdline).
+    let listing = format!(
+        "Image: /boot/initramfs-linux.img: 18M\n\
+         dracut modules:\n\
+         crypt\n\
+         resume\n\
+         ========================================================================\n\
+         -rw-r--r--   1 root     root        17655 Oct 19 06:31 lib/modules/{k}/kernel/fs/xfs/xfs.ko.zst\n\
+         -rw-r--r--   1 root     root        17655 Oct 19 06:31 lib/modules/{k}/kernel/drivers/gone.ko.zst\n\
+         -rw-r--r--   1 root     root          512 Oct 19 06:31 usr/lib/dracut/hooks/resume\n\
+         ========================================================================\n"
+    );
+    let lsinitrd = format!("[ \"$1\" = -f ] && exit 1\ncat <<'EOF'\n{listing}EOF\n");
+    // dracut: its arguments and the drop-in printed, the image (the first
+    // non-option argument) written.
+    let dracut = "echo \"dracut $*\"; [ ! -e \"$R/etc/dracut.conf.d/zz-bko-holt-keep.conf\" ] || cat \"$R/etc/dracut.conf.d/zz-bko-holt-keep.conf\"; \
+                  for a; do case $a in -*) ;; *) echo new > \"$a\"; exit 0 ;; esac; done\n"
+        .to_string();
+    let bin = fakes(t.path(), &[("dracut", dracut.clone()), ("lsinitrd", lsinitrd)]);
     // No hook script, one kernel (and an extramodules dir without kernel/).
     old(&img);
     old(&fb);
+    old(&vmlinuz);
+    std::fs::create_dir_all(&confd).unwrap();
     touch(&r, &[format!("lib/modules/{k}/kernel/fs/xfs/xfs.ko.zst"), "lib/modules/extramodules-6.18/x.ko".into()]);
+    let dir_mtime = age(&confd);
+    let keep = "add_drivers+=\" xfs \"\nadd_dracutmodules+=\" resume \"\n";
     let o = run_script(&script, &bin, &r, &tmp, None);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         format!(
-            "dracut -f --no-hostonly-cmdline {i} --kver {k}\ndracut -f --no-hostonly --no-hostonly-cmdline {f} --kver {k}\n",
+            "dracut -f --no-hostonly-cmdline {i} --kver {k}\n{keep}dracut -f --no-hostonly --no-hostonly-cmdline {f} --kver {k}\n{keep}",
             i = img.display(),
             f = fb.display()
         )
     );
     assert_eq!(std::fs::read_to_string(&fb).unwrap(), "new\n");
+    assert!(!conf.exists());
+    assert_eq!(mtime(&confd), dir_mtime);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    // Without the hook, linux's files must all be there: no vmlinuz-linux
+    // (or no fallback image) means these aren't the names, and nothing is
+    // made.
+    for gone in [&vmlinuz, &fb] {
+        old(&img);
+        old(&fb);
+        old(&vmlinuz);
+        std::fs::remove_file(gone).unwrap();
+        let o = run_script(&script, &bin, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(&format!("and no {}", gone.display())),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+        assert!(!gone.exists());
+        assert_eq!(std::fs::read_to_string(&img).unwrap(), "old");
+        assert!(!conf.exists());
+        assert_eq!(mtime(&confd), dir_mtime);
+    }
+    old(&fb);
+    old(&vmlinuz);
     // Two kernels and no hook: which one vmlinuz-linux is can't be told.
     old(&img);
-    old(&fb);
     touch(&r, &["lib/modules/6.17.1-1/kernel/x.ko".into()]);
     let o = run_script(&script, &bin, &r, &tmp, None);
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("2 kernels with modules"));
     assert_eq!(std::fs::read_to_string(&img).unwrap(), "old");
-    // The hook script, as linux's package installs it: run, and nothing else.
+    assert!(!conf.exists());
+    // The hook script, as linux's package installs it: run, and nothing
+    // else, with the drop-in there while it runs.
     let hook = r.join("usr/share/libalpm/scripts/dracut-install");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let set_hook = |body: &str| {
@@ -1836,10 +1892,43 @@ fn kaos_dracut_remakes_both_images() {
         let st = std::process::Command::new("chmod").args(["755"]).arg(&hook).status().unwrap();
         assert!(st.success());
     };
-    set_hook(&format!("echo hook; echo new > {i}; echo new > {f}", i = img.display(), f = fb.display()));
+    set_hook(&format!(
+        "echo hook; cat {c} 2>/dev/null; echo new > {i}; echo new > {f}",
+        c = conf.display(),
+        i = img.display(),
+        f = fb.display()
+    ));
     let o = run_script(&script, &bin, &r, &tmp, None);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), format!("hook\n{keep}"));
+    assert!(!conf.exists());
+    assert_eq!(mtime(&confd), dir_mtime);
+    // No dracut.conf.d: made for the drop-in, removed after, /etc's mtime
+    // as it was.
+    std::fs::remove_dir(&confd).unwrap();
+    let etc_mtime = age(&etc);
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), format!("hook\n{keep}"));
+    assert!(!confd.exists());
+    assert_eq!(mtime(&etc), etc_mtime);
+    std::fs::create_dir_all(&confd).unwrap();
+    age(&confd);
+    // An image lsinitrd can't read (or mkinitcpio's, without dracut): no
+    // drop-in at all, dracut.conf.d untouched.
+    let bare = fakes(t.path(), &[("dracut", dracut), ("lsinitrd", "exit 1".into())]);
+    let o = run_script(&script, &bare, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n");
+    assert_eq!(mtime(&confd), dir_mtime);
+    // An administrator's drop-in of that name is left as it is.
+    std::fs::write(&conf, "# theirs\n").unwrap();
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hook\n# theirs\n");
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), "# theirs\n");
+    std::fs::remove_file(&conf).unwrap();
+    age(&confd);
     // Its first dracut failed, its last didn't (the script's status is the
     // last command's): the old image is caught.
     old(&img);
@@ -1852,9 +1941,11 @@ fn kaos_dracut_remakes_both_images() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
-    // The hook's own failure is the step's.
+    // The hook's own failure is the step's, and the drop-in still goes.
     set_hook("exit 5");
     assert_eq!(run_script(&script, &bin, &r, &tmp, None).status.code(), Some(5));
+    assert!(!conf.exists());
+    assert_eq!(mtime(&confd), dir_mtime);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
@@ -1873,7 +1964,7 @@ fn kaos_dracut_and_limine() {
                 r#""efi": null,"#,
                 &format!(
                     r#""efi": {{"boot_current": "0003", "boot_order": ["0003"], "entries": [{{"number": "0003", "description": "KaOS with Limine Bootloader", "file": "\\limine\\BOOTX64.EFI", "partition": {{"device": "vda1"}}}}]}},
-                           "esps": [{{"device": "vda1", "mounted_at": "/boot/efi", "contents": {{"files": [{{"path": "limine/BOOTX64.EFI"}}, {{"path": "limine/limine.conf"}}]}}}}],
+                           "esps": [{{"device": "vda1", "mounted_at": "/boot", "contents": {{"files": []}}}}],
                            "initramfs": {{"generator": "{generator}"}}, "packages": {{"dracut": "110-1", "limine": "10.6.3-1"}},"#
                 ),
             );

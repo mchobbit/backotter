@@ -257,14 +257,24 @@ lk_kaos() {
 # which linux's pacman hook script makes for the kernel its package was
 # built with (dracut -f --no-hostonly-cmdline, and --no-hostonly for the
 # fallback; mkinitcpio -p linux without dracut).  Without the script, the
-# same two dracut commands for the one kernel in LK_MODULES_DIR.  The
-# script returns only its last command's status, so both images must come
-# out newer than a mark made before.
+# same two dracut commands for the one kernel in LK_MODULES_DIR, and only
+# where both images and $LK_BOOT/vmlinuz-linux are there already (otherwise
+# these aren't this system's names: nothing is made).  The script returns
+# only its last command's status, so both images must come out newer than a
+# mark made before.  (Load's drop-in of the restored image's modules isn't
+# needed here: this runs on the booted KaOS, whose host-only dracut sees its
+# own kernel's modules.)
 lk_kaos_remake() {
     local stamp k v n=0 f rc=0
     local i=$LK_BOOT/initramfs-linux.img fb=$LK_BOOT/initramfs-linux-fallback.img
+    if [[ ! -x $LK_KAOS_HOOK ]]; then
+        for f in "$i" "$fb" "$LK_BOOT/vmlinuz-linux"; do
+            [[ -e $f ]] || { lk_err "KaOS: no $LK_KAOS_HOOK, and no $f: not linux's images to remake"; return 1; }
+        done
+    fi
     # Dated 2 s back, past the coarse clock that stamps files.
-    stamp=$(mktemp) && touch -d "@$(($(date +%s) - 2))" "$stamp" || return 1
+    stamp=$(mktemp) || return 1
+    touch -d "@$(($(date +%s) - 2))" "$stamp" || { rm -f "$stamp"; return 1; }
     if [[ -x $LK_KAOS_HOOK ]]; then
         "$LK_KAOS_HOOK" </dev/null || rc=1
     else
@@ -483,6 +493,11 @@ lk_current_image() {
         f=$(lk_sdbu_images | head -n 1)
         [[ -n $f && -f $f ]] && { echo "$f"; return 0; }
     fi
+    # KaOS names its image after the kernel's package (one kernel, linux):
+    # what Limine's first entry boots, before any stray image named after
+    # the running kernel.
+    f=$LK_BOOT/initramfs-linux.img
+    if lk_kaos && [[ -f $f ]]; then echo "$f"; return 0; fi
     k=$(uname -r)
     mid=$(cat /etc/machine-id 2>/dev/null)
     # Mageia's dracut writes /boot/initrd-K.img (docs/design/mageia.md).
@@ -490,10 +505,6 @@ lk_current_image() {
              "/efi/$mid/$k/initrd" "/boot/efi/$mid/$k/initrd" "/boot/$mid/$k/initrd"; do
         [[ -f $f ]] && { echo "$f"; return 0; }
     done
-    # KaOS names its image after the kernel's package (one kernel, linux):
-    # what Limine's first entry boots.
-    f=$LK_BOOT/initramfs-linux.img
-    if lk_kaos && [[ -f $f ]]; then echo "$f"; return 0; fi
     return 1
 }
 

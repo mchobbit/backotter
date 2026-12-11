@@ -65,7 +65,8 @@ class KaosImages(unittest.TestCase):
                                  'for a; do case $a in -*) ;; *) echo new >"$a"; exit 0 ;; esac; done\n')
         self.img = self.boot / "initramfs-linux.img"
         self.fb = self.boot / "initramfs-linux-fallback.img"
-        for p in (self.img, self.fb):
+        self.vmlinuz = self.boot / "vmlinuz-linux"
+        for p in (self.img, self.fb, self.vmlinuz):
             p.write_text("old\n")
             os.utime(p, (1_600_000_000, 1_600_000_000))
 
@@ -97,6 +98,21 @@ class KaosImages(unittest.TestCase):
         self.osrel.write_text("ID=arch\n")
         self.assertEqual(self.sh("lk_current_image")[0], 1)
 
+    def test_current_image_before_a_stray_one(self):
+        # An image named after the running kernel, as lk_current_image looks
+        # for first elsewhere: on KaOS, Limine's initramfs-linux.img wins.
+        # Needs a real one in /boot (this host's), as the paths are fixed.
+        strays = sorted(Path("/boot").glob("initrd.img-*")) + sorted(Path("/boot").glob("initramfs-*.img"))
+        strays = [p for p in strays if p.is_file()]
+        if not strays:
+            self.skipTest("no /boot/initrd.img-K or initramfs-K.img on this host")
+        p = strays[0]
+        k = p.name[len("initrd.img-"):] if p.name.startswith("initrd.img-") else p.name[len("initramfs-"):-len(".img")]
+        exe(self.bin / "uname", f"#!/bin/sh\necho '{k}'\n")
+        self.assertEqual(self.sh("lk_current_image"), (0, f"{self.img}\n"))
+        self.osrel.write_text("ID=arch\n")
+        self.assertEqual(self.sh("lk_current_image"), (0, f"{p}\n"))
+
     def test_remake_by_the_hook(self):
         exe(self.hook, f'#!/bin/sh\necho hook >>"{self.log}"\necho new >"{self.img}"\necho new >"{self.fb}"\n')
         for gen in ("dracut", "mkinitcpio"):
@@ -125,6 +141,20 @@ class KaosImages(unittest.TestCase):
                          f"dracut -f --no-hostonly-cmdline {self.img} --kver {KVER}\n"
                          f"dracut -f --no-hostonly --no-hostonly-cmdline {self.fb} --kver {KVER}\n")
         self.assertEqual(self.fb.read_text(), "new\n")
+
+    def test_without_the_hook_or_linux_s_files(self):
+        # No hook, and an image or vmlinuz-linux missing: these aren't this
+        # system's names, so nothing is made.
+        for gone in (self.vmlinuz, self.fb, self.img):
+            for p in (self.img, self.fb, self.vmlinuz):
+                p.write_text("old\n")
+            gone.unlink()
+            self.log.unlink(missing_ok=True)
+            rc, out = self.sh("lk_remake dracut")
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"and no {gone}", out)
+            self.assertEqual(self.logged(), "")
+            self.assertFalse(gone.exists())
 
     def test_two_kernels_without_the_hook(self):
         (self.mods / "6.17.1-1/kernel").mkdir(parents=True)

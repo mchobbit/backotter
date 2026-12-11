@@ -1175,20 +1175,49 @@ if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"
 /// the first, with `--no-hostonly` for the fallback; mkinitcpio -p linux
 /// where /usr/bin/dracut is missing).  dracut's own choice of path
 /// (`DRACUT_EACH_KERNEL`'s --kver) would write an image nothing boots.
+///
 /// Without the hook script: the same two dracut commands, for the one
 /// kernel with modules in /lib/modules (KaOS isn't usr-merged); more than
-/// one, and which goes with vmlinuz-linux can't be told.  The hook's script
-/// returns only its last command's status, so either way both images must
-/// be newer than a mark made before (dated 2 s back, past the coarse clock
-/// that stamps files), or the step fails.
-pub(crate) const KAOS_DRACUT: &str = "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; f=/boot/initramfs-linux-fallback.img; \
-w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; \
-if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; \
-else n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; n=$((n + 1)); v=${k##*/}; done; \
-if [ \"$n\" -ne 1 ]; then echo \"KaOS: no $h, and $n kernels with modules in /lib/modules, where $i is one kernel's\" >&2; s=1; \
-else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$f\" --kver \"$v\"; s=$?; fi; fi; \
-if [ \"$s\" -eq 0 ]; then for x in \"$i\" \"$f\"; do [ -s \"$x\" ] && [ \"$x\" -nt \"$w\" ] || { echo \"KaOS: $x wasn't remade\" >&2; s=1; }; done; fi; \
-rm -f \"$w\"; exit \"$s\"";
+/// one, and which goes with vmlinuz-linux can't be told.  Only where linux's
+/// files are all there already (both images and /boot/vmlinuz-linux):
+/// otherwise the names are wrong for this system, and the step fails rather
+/// than leave new files in the restored tree.
+///
+/// What `DRACUT_EACH_KERNEL` keeps, kept here too (t2h-20261118T2037-e7d1):
+/// a host-only dracut in the rescue system's chroot takes the rescue
+/// kernel's loaded modules, and what that kernel has built in KaOS's may
+/// have as a module.  The hook takes no arguments, so the restored
+/// `/boot/initramfs-linux.img`'s kernel modules still in the tree
+/// (`dracut_keep_read`!) and its resume module go into a drop-in,
+/// `/etc/dracut.conf.d/zz-bko-holt-keep.conf` (`add_drivers`,
+/// `add_dracutmodules`), while the images are made, and it is removed after;
+/// dracut.conf.d gets back the mtime it had (or, made for it, is removed
+/// and /etc gets its mtime back), as `DRACUT_REBUILD_RESUME` does.  Not the
+/// image's 95resume.conf: both commands are --no-hostonly-cmdline, so
+/// resume= is Limine's command line's, as on the source.
+///
+/// The hook's script returns only its last command's status, so either way
+/// both images must be newer than a mark made before (dated 2 s back, past
+/// the coarse clock that stamps files), or the step fails.  The mark and
+/// the other temporary files go on every exit (trap).
+pub(crate) const KAOS_DRACUT: &str = concat!(
+    "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; j=/boot/initramfs-linux-fallback.img; z=/boot/vmlinuz-linux; ",
+    "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; f=; o=; trap 'rm -f \"$w\" \"$e\" \"$f\"' EXIT; ",
+    "u() { [ -n \"$e\" ] || return 0; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
+    "w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
+    "if [ ! -x \"$h\" ]; then for x in \"$i\" \"$j\" \"$z\"; do [ -e \"$x\" ] || { echo \"KaOS: no $h, and no $x: not linux's images to remake\" >&2; exit 1; }; done; ",
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; n=$((n + 1)); v=${k##*/}; done; ",
+    "[ \"$n\" -eq 1 ] || { echo \"KaOS: no $h, and $n kernels with modules in /lib/modules, where $i is one kernel's\" >&2; exit 1; }; fi; ",
+    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+    "if [ -n \"$m$a\" ] && [ ! -e \"$c\" ]; then e=$(mktemp) || exit; ",
+    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" || exit; else touch -r /etc \"$e\" && mkdir \"$d\" && o=1 || exit; fi; ",
+    "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$a\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$a\"; } > \"$c\" || { u; exit 1; }; fi; ",
+    "if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; ",
+    "else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$j\" --kver \"$v\"; s=$?; fi; ",
+    "u || { echo \"KaOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
+    "if [ \"$s\" -eq 0 ]; then for x in \"$i\" \"$j\"; do [ -s \"$x\" ] && [ \"$x\" -nt \"$w\" ] || { echo \"KaOS: $x wasn't remade\" >&2; s=1; }; done; fi; ",
+    "exit \"$s\""
+);
 
 /// initramfs-tools' update-initramfs, with the resume device kept.  With
 /// RESUME unset (or auto), its resume hook picks the largest swap in

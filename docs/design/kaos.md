@@ -222,9 +222,29 @@ system):
   it runs `mkinitcpio -p linux` when `/usr/bin/dracut` is missing, reads no
   stdin and takes no arguments. Without the script, the stage runs the same
   two dracut commands for the one kernel in `/lib/modules`, and fails if
-  there are several. The script returns only its last command's status, so
-  both images must come out newer than a mark made before the run, or the
-  step fails. No other system's remake changed.
+  there are several. It also fails, and makes nothing, when
+  `/boot/initramfs-linux.img`, the fallback image or `/boot/vmlinuz-linux`
+  is not already there: then those are not this system's names, and the
+  restore gets no new files. The script returns only its last command's
+  status, so both images must come out newer than a mark made before the
+  run, or the step fails. No other system's remake changed.
+- **The restored image's modules are kept**, as `DRACUT_EACH_KERNEL` keeps
+  them (t2h-20261118T2037-e7d1). If KaOS's dracut is host-only, the rescue
+  system's chroot would build an image with the rescue kernel's modules,
+  and a driver built into that kernel but modular on KaOS would be missing.
+  Because the hook takes no arguments, the stage reads the restored
+  `/boot/initramfs-linux.img` with `lsinitrd` before the remake. It writes
+  the image's kernel modules that are still in the tree (`add_drivers+=`),
+  and its `resume` module if it had one (`add_dracutmodules+=`), to a
+  temporary `/etc/dracut.conf.d/zz-bko-holt-keep.conf`. After the remake,
+  whatever the outcome, the drop-in is removed and `dracut.conf.d` gets back
+  its mtime. If `dracut.conf.d` did not exist, it is made, then removed,
+  and `/etc` gets back its mtime. A drop-in of that name that the system
+  already has is left alone. `95resume.conf` is not carried over: both
+  commands use `--no-hostonly-cmdline`, so `resume=` comes from
+  `limine.conf`, as on the source. With an image `lsinitrd` cannot read (or
+  mkinitcpio without dracut), no drop-in is written. The mark and the
+  temporary files are removed on every exit path (an EXIT trap).
 - **Limine and the NVRAM entry.** The dump finds Limine by the NVRAM
   entry's `\limine\BOOTX64.EFI` (any `LIMINE` in the loader path; unit
   test in `boot.rs`'s `loader_other_cases`), online or, from the stick, by
@@ -238,11 +258,14 @@ system):
   `\limine\BOOTX64.EFI` come back (unit test `kaos_dracut_and_limine`).
 - **bs1-luks.**
   - `lk_kaos` checks os-release `ID=kaos`.
-  - `lk_current_image` also returns `/boot/initramfs-linux.img`, on KaOS
-    only.
+  - `lk_current_image` returns `/boot/initramfs-linux.img` on KaOS (only
+    there), ahead of any image named after the running kernel.
   - `lk_remake`, for dracut or mkinitcpio on KaOS, runs `lk_kaos_remake`:
     the hook script, or the two dracut commands, with the same check that
-    both images were remade. It never runs dracut's `--kver` loop.
+    both images were remade. Without the hook it also needs both images
+    and `vmlinuz-linux` to exist already. It never runs dracut's `--kver`
+    loop. It writes no modules drop-in: it runs on the booted KaOS, whose
+    host-only dracut sees KaOS's own kernel.
   - The family stays A: dracut without its systemd module, the passphrase
     typed at every boot. That is accepted for now. Unattended unlock would
     need a new family for non-systemd dracut, which is not built. Its crypt
@@ -252,9 +275,14 @@ system):
     `cryptroot-ask` honours it.
 - **bs1-manifest.** On a KaOS baseline (linux's `99-linux.hook` and
   `dracut-install` in it), `boot/limine/limine.conf` and
-  `boot/limine/BOOTX64.EFI` are held to the baseline's bytes
-  (`KAOS_KEPT`). The cycle thus compares the kernel command line, and vfat
-  can move their mtimes freely. `boot/initramfs-*` was already EXPECTED.
+  `boot/limine/BOOTX64.EFI` are held to the baseline's bytes and mtimes
+  (`KAOS_KEPT`; names matched without regard to case). The cycle thus
+  compares the kernel command line. The mtimes are held too: nothing
+  writes these files, and load mounts the ESP with the source's `tz=` or
+  `time_offset=` (`fat_time_option`), so vfat's local-time stamps read
+  back the same. A KaOS baseline that lacks either file fails the
+  comparison (its ESP was probably not mounted at /boot), as a Solus one
+  does. `boot/initramfs-*` was already EXPECTED.
 - **bs1-adopt** already handles dinit (`dinitctl enable`), elogind sleep and
   XFS on the drive. No change is needed there for an attended run.
 

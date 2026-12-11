@@ -1022,9 +1022,11 @@ class FirstBoot(unittest.TestCase):
 class KaosLimine(unittest.TestCase):
     """KaOS (docs/design/kaos.md): its ESP is /boot, and the restore
     installs no Limine, so boot/limine/limine.conf (the kernel command line)
-    and Limine's binary are held to the baseline's bytes, whatever vfat does
-    to their mtimes; the initramfs images may be remade.  Only on a KaOS
-    baseline (linux's 99-linux.hook and its dracut-install)."""
+    and Limine's binary are held to the baseline's bytes and mtimes (load
+    mounts the ESP with the source's tz=, so vfat's stamps come back the
+    same); a baseline without them fails; the initramfs images may be
+    remade.  Only on a KaOS baseline (linux's 99-linux.hook and its
+    dracut-install)."""
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -1060,14 +1062,38 @@ class KaosLimine(unittest.TestCase):
         self.rewrite("boot/initramfs-linux-fallback.img", "new\n")
 
     def test_restore_remakes_only_the_images(self):
+        rc, out = self.compare(self.remade)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("KaOS: Limine's binary and limine.conf on the ESP at /boot held to the baseline's bytes and mtimes: "
+                      "boot/limine/BOOTX64.EFI boot/limine/limine.conf", out)
+
+    def test_mtime_is_compared(self):
+        # The same bytes, written again: nothing should write them.
         def change():
             self.remade()
-            # vfat's 2 s mtimes: the same bytes with another mtime are kept.
             self.rewrite("boot/limine/limine.conf", "    cmdline: quiet root=/dev/mapper/luks-U rw\n")
         rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: boot/limine/limine.conf", out)
+
+    def test_names_without_regard_to_case(self):
+        efi = self.root / "boot/limine/BOOTX64.EFI"
+        efi.rename(efi.with_name("bootx64.efi"))
+        rc, out = self.compare(self.remade)
         self.assertEqual(rc, 0, out)
-        self.assertIn("KaOS: Limine's binary and limine.conf on the ESP at /boot held to the baseline's bytes: "
-                      "boot/limine/BOOTX64.EFI boot/limine/limine.conf", out)
+        self.assertIn("boot/limine/bootx64.efi", out)
+
+    def test_baseline_without_limine_fails(self):
+        # Its ESP not mounted at /boot at the baseline (or no Limine): the
+        # cycle would hold nothing, so it fails rather than pass.
+        for rel in M.KAOS_KEPT:
+            with self.subTest(rel=rel):
+                saved = (self.root / rel).read_text()
+                (self.root / rel).unlink()
+                rc, out = self.compare(self.remade)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"KaOS: the baseline lacks {rel}", out)
+                put(self.root, rel, saved)
 
     def test_command_line_is_compared(self):
         def change():

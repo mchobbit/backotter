@@ -22,6 +22,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py gnomeos-baseline VERSION=STATE.txt...
        judge.py gnomeos-boot SRC-STATE.txt DST-STATE.txt VERSION
        judge.py rawparts SRC.json DST.json
+       judge.py parrot SRC.txt DST.txt
        judge.py --fit-plan BYTES [--fit-pct PCT | --fit-lv] LAYOUT.json
 
 The fs form judges fsmeta.py's records of the source and the restored disk:
@@ -43,7 +44,11 @@ for a GNOME OS source (judge_gnomeos, GNOMEOS_BOOT_KEYS: cells a and b of
 docs/design/gnome-os.md's HoltTest1), and gnomeos-policy sums up a TPM
 policy record (cells c and d).  The rawparts form holds the restored dump's
 raw GPT partitions (GN3) to the source's: each one's SHA-256 and size, an
-empty slot's GPT entry only (rawpart_diffs).
+empty slot's GPT entry only (rawpart_diffs).  The parrot form holds a
+Parrot OS 7 restore's boot chain record (ht1.sh's PARROT_BOOT, parrot-boot.sh)
+to the source's: the LUKS1 key slots, the initrds, /boot's flags and
+compression property, GRUB's cryptomount, the ESP, the console's prompts
+(judge_parrot); the key slots' known difference is a KNOWN line, not a DIFF.
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -4194,7 +4199,149 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+# Parrot OS 7's boot chain (docs/design/parrot.md, "bko-holt support"): the
+# key slots load makes where the source had 0 (the passphrase) and 1
+# (/crypto_keyfile.bin).  Load's cryptodisk path makes the container with a
+# temporary key in slot 0, adds the passphrase (slot 1, at the source's
+# first slot's iterations) and the key file (slot 2, luksAddKey's own
+# benchmark), then removes the temporary key (the reviewer's reading,
+# 2026-12-12).  Nothing reads the numbers (GRUB and cryptsetup try every
+# slot), but it is restore output that isn't the source's: the user decides
+# on it at the fsmeta/judge review, so other slot numbers (each key still in
+# a slot of its own, the two the only ones) and the key file's slot's
+# iterations are printed as KNOWN, never passed or failed silently.  The
+# passphrase's slot's iterations are the source's (load's
+# --pbkdf-force-iterations): a difference there is a DIFF.
+PARROT_EXPECTED_SLOTS = (("0", "1"), ("1", "2"))   # (passphrase, key file): the source's, load's
+
+
+def parrot_record(path):
+    """parrot-boot.sh's lines, and ht1.sh's prompt counts, as a dict."""
+    r = {"slots": {}, "opens": {}, "initrd": {}, "grubefi": set()}
+    with open(path, errors="replace") as f:
+        for line in f:
+            w = line.split()
+            if not w:
+                continue
+            k, rest = w[0], w[1:]
+            if k == "luks" and len(rest) >= 2:
+                r["luks"] = (rest[0], rest[1], rest[2] if len(rest) > 2 else "")
+            elif k == "slot" and len(rest) == 2:
+                r["slots"][rest[0]] = rest[1]
+            elif k == "opens" and len(rest) == 2:
+                r["opens"][rest[0]] = rest[1]
+            elif k == "initrd" and len(rest) == 4:
+                r["initrd"][rest[0]] = tuple(rest[1:])
+            elif k == "grubefi":
+                if rest[:2] == ["cryptomount", "-u"] and len(rest) == 3:
+                    r["grubefi"].add(rest[2].lower())
+            elif k in ("bootattr", "bootcompression", "esp"):
+                r[k] = " ".join(rest)
+            elif k in ("grub-prompts", "initramfs-prompts") and len(rest) == 1:
+                r[k] = rest[0]
+            elif k == "nvram":
+                r[k] = " ".join(rest)
+    return r
+
+
+def parrot_diffs(s, d):
+    """(DIFF lines, KNOWN lines, ok notes) for the restored record D against the source's S."""
+    bad, known, ok = [], [], []
+    sl, dl = s.get("luks"), d.get("luks")
+    if not sl or sl[1] == "none":
+        bad.append("the source's record has no LUKS container for /")
+        return bad, known, ok
+    if not dl or dl[1] != sl[1]:
+        bad.append(f"/'s LUKS container: {dl[1] if dl else 'none'}, the source's {sl[1]}")
+    elif dl[2] != "1":
+        bad.append(f"/'s LUKS container is LUKS{dl[2] or '?'}, not LUKS1 (GRUB's cryptodisk reads /boot through it)")
+    else:
+        ok.append(f"LUKS1 {dl[1]}")
+    # The slots: two, the passphrase's and the key file's, nothing else.
+    so, do = s["opens"], d["opens"]
+    for side, o, slots in (("source", so, s["slots"]), ("restored", do, d["slots"])):
+        for key in ("passphrase", "keyfile"):
+            if o.get(key, "none") == "none":
+                bad.append(f"the {side}'s {'passphrase' if key == 'passphrase' else '/crypto_keyfile.bin'} opens no key slot")
+        if len(slots) != 2:
+            bad.append(f"the {side} has {len(slots)} enabled key slots ({', '.join(sorted(slots)) or 'none'}), not 2")
+        elif set(slots) != {o.get("passphrase"), o.get("keyfile")}:
+            bad.append(f"the {side}'s enabled slots {', '.join(sorted(slots))} aren't the passphrase's ({o.get('passphrase')}) and the key file's ({o.get('keyfile')}): a temporary key left?")
+    if not bad:
+        sp, sk, dp, dk = so["passphrase"], so["keyfile"], do["passphrase"], do["keyfile"]
+        if (sp, sk) == (dp, dk):
+            ok.append(f"key slots as the source's (passphrase {dp}, key file {dk})")
+        else:
+            why = ("load's temporary key took slot 0 and was removed" if ((sp, sk), (dp, dk)) == PARROT_EXPECTED_SLOTS
+                   else "not the 1 and 2 load was read to make: look at load.log's cryptsetup lines")
+            known.append(f"key slot numbers: the source's passphrase in slot {sp} and /crypto_keyfile.bin in slot {sk}, "
+                         f"the restored disk's in {dp} and {dk} ({why})")
+        si, di = s["slots"][sp], d["slots"][dp]
+        if si != di:
+            bad.append(f"the passphrase's slot: {si} PBKDF2 iterations on the source, {di} restored (GRUB's cryptomount pays it at every boot)")
+        else:
+            ok.append(f"the passphrase's slot at the source's {di} iterations")
+        si, di = s["slots"][sk], d["slots"][dk]
+        if si != di:
+            known.append(f"the key file's slot: {si} PBKDF2 iterations on the source, {di} restored (load's luksAddKey benchmarks its own cost)")
+        else:
+            ok.append(f"the key file's slot at the source's {di} iterations")
+    # The initrds: the source's names, mode 600, each with the key file and crypttab.
+    si, di = s["initrd"], d["initrd"]
+    if sorted(si) != sorted(di) or not di:
+        bad.append(f"initrds: {', '.join(sorted(di)) or 'none'}, the source's {', '.join(sorted(si)) or 'none'}")
+    for name, (mode, kf, ct) in sorted(di.items()):
+        if (mode, kf, ct) != ("600", "keyfile=yes", "crypttab=yes"):
+            bad.append(f"{name}: mode {mode}, {kf}, {ct} (wanted 600 with crypto_keyfile.bin and etc/crypttab)")
+    if not any(b.startswith(("initrds:", "initrd.img-")) for b in bad):
+        ok.append(f"{len(di)} initrd(s) 600 with the key file and crypttab")
+    # /boot: NOCOW and no compression, as the source's (fsmeta's judge lets btrfs's m go).
+    for k, what in (("bootattr", "/boot's flags"), ("bootcompression", "/boot's btrfs compression property")):
+        if s.get(k) != d.get(k) or d.get(k) in (None, "", "unknown"):
+            bad.append(f"{what}: {d.get(k) or 'none'}, the source's {s.get(k) or 'none'}")
+    if s.get("bootattr") == d.get("bootattr") and d.get("bootattr"):
+        ok.append(f"/boot {d['bootattr']}, compression {d.get('bootcompression')}")
+    # GRUB's image opens the restored container itself.
+    for side, r in (("source", s), ("restored", d)):
+        u = (r.get("luks") or ("", ""))[1].lower()
+        if u not in r["grubefi"] and u.replace("-", "") not in r["grubefi"]:
+            bad.append(f"the {side}'s EFI/Parrot/grubx64.efi doesn't embed cryptomount -u {u or '?'} ({', '.join(sorted(r['grubefi'])) or 'none'})")
+    if s.get("esp") != d.get("esp"):
+        bad.append(f"the ESP's EFI/: {d.get('esp') or 'nothing'}, the source's {s.get('esp') or 'nothing'}")
+    # The firmware booted GRUB through NVRAM's Parrot entry (an HD() path to
+    # \EFI\Parrot\grubx64.efi), the same entry on both sides: the restored
+    # disk boots from a copy of the source's store, and there is no EFI/BOOT.
+    want = re.compile(r"^Boot[0-9A-F]{4}\*? Parrot\s.*HD\(.*EFI.Parrot.grubx64\.efi", re.I)
+    for side, r in (("source", s), ("restored", d)):
+        if not want.search(r.get("nvram", "")):
+            bad.append(f"the {side} didn't boot through NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi: {r.get('nvram') or 'no record'}")
+    if s.get("nvram") != d.get("nvram") and want.search(d.get("nvram", "")) and want.search(s.get("nvram", "")):
+        bad.append(f"the restored disk booted through {d.get('nvram')}, the source through {s.get('nvram')}")
+    elif want.search(d.get("nvram", "")):
+        ok.append("booted through NVRAM's Parrot entry")
+    # GRUB asks once; the initramfs never does (the key file opens /).
+    for side, r in (("source", s), ("restored", d)):
+        if r.get("grub-prompts") != "1" or r.get("initramfs-prompts") != "0":
+            bad.append(f"the {side}'s console: GRUB asked {r.get('grub-prompts', '?')} times (wanted 1), the initramfs {r.get('initramfs-prompts', '?')} (wanted 0)")
+    return bad, known, ok
+
+
+def judge_parrot(src_path, dst_path):
+    """A Parrot OS 7 restore's boot chain record against the source's (judge.py
+    parrot): DIFF lines fail; KNOWN lines (PARROT_KNOWN_SLOTS, the key file's
+    slot's cost) are printed for the user's review and don't."""
+    bad, known, ok = parrot_diffs(parrot_record(src_path), parrot_record(dst_path))
+    for b in bad:
+        print(f"DIFF {b}")
+    for k in known:
+        print(f"KNOWN {k}")
+    print(f"{len(bad)} differences, {len(known)} known; " + "; ".join(ok))
+    sys.exit(1 if bad else 0)
+
+
 def main():
+    if sys.argv[1] == "parrot":
+        judge_parrot(*sys.argv[2:4])
     if sys.argv[1] == "esp":
         judge_esp(sys.argv[2])
     if sys.argv[1] == "bes":

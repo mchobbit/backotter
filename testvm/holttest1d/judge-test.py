@@ -6525,5 +6525,194 @@ class MdArrayState(unittest.TestCase):
             self.assertIn("DIFF storage.md_arrays.1.md.array_state", self.bad(self.dump("clean", s), self.dump("clean", "write-pending")))
 
 
+PARROT_UUID = "2794d27a-2003-4fab-a467-8c16062f8a33"
+PARROT_SRC = f"""luks /dev/vda2 {PARROT_UUID} 1
+slot 0 2005678
+slot 1 1998765
+opens keyfile 1
+opens passphrase 0
+initrd initrd.img-7.2.11+parrot7.1-amd64 600 keyfile=yes crypttab=yes
+bootattr ---------------C-----m
+bootcompression unset
+grubefi cryptomount -u {PARROT_UUID}
+esp Parrot 
+grub-prompts 1
+initramfs-prompts 0
+nvram Boot0001* Parrot\tHD(1,GPT,6b1e0c2a-1f3d-4e5a-9b8c-7d6e5f4a3b2c,0x1000,0x96000)/\\EFI\\Parrot\\grubx64.efi
+"""
+# What load makes, as the reviewer read it: the passphrase in slot 1 at the
+# source's first slot's iterations, the key file in slot 2 at its own cost.
+PARROT_LOAD = (PARROT_SRC.replace("slot 0 2005678\nslot 1 1998765\n", "slot 1 2005678\nslot 2 1500000\n")
+               .replace("opens keyfile 1\nopens passphrase 0\n", "opens keyfile 2\nopens passphrase 1\n"))
+PARROT_BOOT = os.path.join(HERE, "parrot-boot.sh")
+
+
+class Parrot(unittest.TestCase):
+    """judge.py parrot (docs/design/parrot.md, "bko-holt support"): a Parrot
+    OS 7 restore's boot chain record held to the source's.  Load's key slot
+    numbers and the key file's slot's cost are KNOWN (printed, passing);
+    everything else HoltTest must show is a DIFF when it is wrong.  And
+    parrot-boot.sh, ht1.sh's PARROT_BOOT, run on stand-ins for the guest's
+    tools, makes the lines the judge reads."""
+
+    def judge(self, src, dst):
+        with tempfile.TemporaryDirectory() as t:
+            a, b = os.path.join(t, "src.txt"), os.path.join(t, "dst.txt")
+            open(a, "w").write(src)
+            open(b, "w").write(dst)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "parrot", a, b], capture_output=True, text=True)
+        self.assertIn(r.returncode, (0, 1), r.stderr)
+        return r.returncode, r.stdout
+
+    def bad(self, dst, want, src=PARROT_SRC):
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF " + want, out)
+        return out
+
+    def test_the_same(self):
+        rc, out = self.judge(PARROT_SRC, PARROT_SRC)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertNotIn("KNOWN", out)
+        self.assertIn("0 differences, 0 known; LUKS1 " + PARROT_UUID, out)
+        self.assertIn("key slots as the source's (passphrase 0, key file 1)", out)
+
+    def test_loads_slots_are_known_not_silent(self):
+        rc, out = self.judge(PARROT_SRC, PARROT_LOAD)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("KNOWN key slot numbers: the source's passphrase in slot 0 and /crypto_keyfile.bin in slot 1, "
+                      "the restored disk's in 1 and 2 (load's temporary key took slot 0 and was removed)", out)
+        self.assertIn("KNOWN the key file's slot: 1998765 PBKDF2 iterations on the source, 1500000 restored", out)
+        self.assertIn("0 differences, 2 known;", out)
+        # Other numbers are KNOWN too, flagged as not what load was read to make.
+        other = PARROT_LOAD.replace("slot 2 1500000", "slot 3 1500000").replace("opens keyfile 2", "opens keyfile 3")
+        rc, out = self.judge(PARROT_SRC, other)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("the restored disk's in 1 and 3 (not the 1 and 2 load was read to make", out)
+
+    def test_slots(self):
+        # A temporary key left: three slots.
+        self.bad(PARROT_LOAD.replace("slot 2 1500000\n", "slot 2 1500000\nslot 0 1000\n"),
+                 "the restored has 3 enabled key slots (0, 1, 2), not 2")
+        # Two slots, but one the key file's and a stray one.
+        self.bad(PARROT_LOAD.replace("slot 1 2005678", "slot 0 2005678"),
+                 "the restored's enabled slots 0, 2 aren't the passphrase's (1) and the key file's (2): a temporary key left?")
+        self.bad(PARROT_LOAD.replace("opens keyfile 2", "opens keyfile none"), "the restored's /crypto_keyfile.bin opens no key slot")
+        self.bad(PARROT_LOAD.replace("opens passphrase 1", "opens passphrase none"), "the restored's passphrase opens no key slot")
+        # The passphrase's slot at another cost than the source's: GRUB's.
+        self.bad(PARROT_LOAD.replace("slot 1 2005678", "slot 1 1000"),
+                 "the passphrase's slot: 2005678 PBKDF2 iterations on the source, 1000 restored")
+
+    def test_container(self):
+        self.bad(PARROT_LOAD.replace(f"/dev/vda2 {PARROT_UUID} 1", f"/dev/vda2 {PARROT_UUID} 2"), "/'s LUKS container is LUKS2, not LUKS1")
+        self.bad(PARROT_LOAD.replace(f"luks /dev/vda2 {PARROT_UUID}", "luks /dev/vda2 0000"), f"/'s LUKS container: 0000, the source's {PARROT_UUID}")
+        rc, out = self.judge("grub-prompts 1\n", PARROT_LOAD)
+        self.assertEqual(rc, 1)
+        self.assertIn("DIFF the source's record has no LUKS container for /", out)
+
+    def test_initrds(self):
+        self.bad(PARROT_LOAD.replace(" 600 keyfile=yes", " 644 keyfile=yes"),
+                 "initrd.img-7.2.11+parrot7.1-amd64: mode 644, keyfile=yes, crypttab=yes (wanted 600 with crypto_keyfile.bin and etc/crypttab)")
+        self.bad(PARROT_LOAD.replace("keyfile=yes", "keyfile=no"), "initrd.img-7.2.11+parrot7.1-amd64: mode 600, keyfile=no")
+        self.bad(PARROT_LOAD.replace("crypttab=yes", "crypttab=no"), "initrd.img-7.2.11+parrot7.1-amd64: mode 600, keyfile=yes, crypttab=no")
+        self.bad(PARROT_LOAD.replace("initrd.img-7.2.11+parrot7.1-amd64", "initrd.img-7.2.12"),
+                 "initrds: initrd.img-7.2.12, the source's initrd.img-7.2.11+parrot7.1-amd64")
+
+    def test_boot_flags_and_property(self):
+        # fsmeta's judge lets a btrfs m go: this one holds /boot's.
+        self.bad(PARROT_LOAD.replace("---------------C-----m", "---------------C------"),
+                 "/boot's flags: ---------------C------, the source's ---------------C-----m")
+        self.bad(PARROT_LOAD.replace("bootcompression unset", "bootcompression 'zstd'"),
+                 "/boot's btrfs compression property: 'zstd', the source's unset")
+        self.bad(PARROT_LOAD.replace("bootcompression unset", "bootcompression unknown"),
+                 "/boot's btrfs compression property: unknown, the source's unknown",
+                 src=PARROT_SRC.replace("bootcompression unset", "bootcompression unknown"))
+
+    def test_grub_image_and_esp(self):
+        out = self.bad(PARROT_LOAD.replace(f"grubefi cryptomount -u {PARROT_UUID}", "grubefi none"),
+                       f"the restored's EFI/Parrot/grubx64.efi doesn't embed cryptomount -u {PARROT_UUID} (none)")
+        self.assertNotIn("the source's EFI/Parrot", out)
+        # GRUB without the dashes is the same volume.
+        rc, out = self.judge(PARROT_SRC, PARROT_LOAD.replace(f"-u {PARROT_UUID}", "-u " + PARROT_UUID.replace("-", "")))
+        self.assertEqual(rc, 0, out)
+        self.bad(PARROT_LOAD.replace("esp Parrot ", "esp BOOT Parrot "), "the ESP's EFI/: BOOT Parrot, the source's Parrot")
+
+    def test_nvram(self):
+        self.bad(PARROT_LOAD.replace("Boot0001* Parrot", "Boot0003* UEFI Misc Device"),
+                 "the restored didn't boot through NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi: Boot0003* UEFI Misc Device")
+        self.bad(PARROT_LOAD.replace("6b1e0c2a", "00000000"), "the restored disk booted through Boot0001* Parrot HD(1,GPT,00000000")
+        self.bad(re.sub(r"(?m)^nvram .*\n", "", PARROT_LOAD), "the restored didn't boot through NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi: no record")
+
+    def test_prompts(self):
+        self.bad(PARROT_LOAD.replace("grub-prompts 1", "grub-prompts 2"),
+                 "the restored's console: GRUB asked 2 times (wanted 1), the initramfs 0 (wanted 0)")
+        self.bad(PARROT_LOAD.replace("initramfs-prompts 0", "initramfs-prompts 1"),
+                 "the restored's console: GRUB asked 1 times (wanted 1), the initramfs 1 (wanted 0)")
+
+    def test_parrot_boot_lines(self):
+        """parrot-boot.sh on stand-ins (findmnt, cryptsetup, lsinitramfs,
+        lsattr), /boot, /run and the key file under a temporary root: the
+        source's record, which judges as the source's."""
+        with tempfile.TemporaryDirectory() as t:
+            b = os.path.join(t, "bin")
+            os.makedirs(os.path.join(t, "boot", "efi", "EFI", "Parrot"))
+            os.makedirs(os.path.join(t, "run"))
+            os.mkdir(b)
+            open(os.path.join(t, "crypto_keyfile.bin"), "wb").write(b"K" * 2048)
+            initrd = os.path.join(t, "boot", "initrd.img-7.2.11+parrot7.1-amd64")
+            open(initrd, "wb").write(b"x")
+            os.chmod(initrd, 0o600)
+            open(os.path.join(t, "boot", "efi", "EFI", "Parrot", "grubx64.efi"), "wb").write(
+                b"\0\0cryptomount -u " + PARROT_UUID.encode() + b"\0set root=\0")
+            dump = (f"LUKS header information for /dev/vda2\n\nVersion:       \t1\nCipher name:   \taes\n"
+                    f"UUID:          \t{PARROT_UUID}\n\n"
+                    "Key Slot 0: ENABLED\n\tIterations:         \t2005678\n\tSalt:               \tab cd\n"
+                    "\tKey material offset:\t8\n\tAF stripes:            \t4000\n"
+                    "Key Slot 1: ENABLED\n\tIterations:         \t1998765\n\tSalt:               \tef 01\n"
+                    "Key Slot 2: DISABLED\nKey Slot 3: DISABLED\n")
+            open(os.path.join(t, "dump"), "w").write(dump)
+            stubs = {
+                "findmnt": f"echo '/dev/mapper/luks-{PARROT_UUID}[/@]'",
+                "cryptsetup": f"""case $1 in
+status) [ "$2" = /dev/mapper/luks-{PARROT_UUID} ] && echo '  device:  /dev/vda2' ;;
+luksUUID) echo {PARROT_UUID} ;;
+luksDump) cat {t}/dump ;;
+open) for a; do case $a in --key-file) k=1 ;; *) [ -n "$k" ] && f=$a && k= ;; esac; done
+      case $(cat "$f") in KK*) echo 'Key slot 1 unlocked.' ;; s3cret) echo 'Key slot 0 unlocked.' ;; *) echo 'No key available'; exit 2 ;; esac
+      echo 'Command successful.' ;;
+esac""",
+                "lsinitramfs": "printf '%s\\n' . crypto_keyfile.bin cryptroot cryptroot/crypttab etc etc/crypttab usr/bin/cat",
+                "lsattr": 'echo "---------------C-----m $2"',
+            }
+            for n, body in stubs.items():
+                f = os.path.join(b, n)
+                open(f, "w").write("#!/bin/sh\n" + body + "\n")
+                os.chmod(f, 0o755)
+            script = (open(PARROT_BOOT).read().replace("/boot", t + "/boot").replace("/run/ht1-parrot-pass", t + "/run/ht1-parrot-pass")
+                      .replace("/crypto_keyfile.bin", t + "/crypto_keyfile.bin"))
+            r = subprocess.run(["sh", "-c", script], input="s3cret", capture_output=True, text=True, timeout=60,
+                               env={"PATH": b + ":/usr/bin:/bin", "LC_ALL": "C"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertEqual(lines[:5], [f"luks /dev/vda2 {PARROT_UUID} 1", "slot 0 2005678", "slot 1 1998765",
+                                         "opens keyfile 1", "opens passphrase 0"])
+            self.assertIn("initrd initrd.img-7.2.11+parrot7.1-amd64 600 keyfile=yes crypttab=yes", lines)
+            self.assertIn("bootattr ---------------C-----m", lines)
+            self.assertTrue(any(l.startswith("bootcompression ") and l != "bootcompression unknown" for l in lines), lines)
+            self.assertIn(f"grubefi cryptomount -u {PARROT_UUID}", lines)
+            self.assertIn("esp Parrot ", lines)
+            self.assertFalse(os.path.exists(os.path.join(t, "run", "ht1-parrot-pass")), "the passphrase's file is left")
+            self.assertNotIn("s3cret", r.stdout + r.stderr)
+            rec = r.stdout + "grub-prompts 1\ninitramfs-prompts 0\n" + PARROT_SRC.splitlines(True)[-1]
+            rc, out = self.judge(rec, rec)
+            self.assertEqual(rc, 0, out)
+            # Without a passphrase (none on stdin): none, never a guess.
+            r = subprocess.run(["sh", "-c", script], input="", capture_output=True, text=True, timeout=60,
+                               env={"PATH": b + ":/usr/bin:/bin", "LC_ALL": "C"})
+            self.assertIn("opens passphrase none", r.stdout.splitlines())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

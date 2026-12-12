@@ -94,6 +94,11 @@
 # what the change predicts; the source's btrfs read-only snapshots are then
 # left out by design, so one missing after the restore isn't a FAIL.
 #
+# HT_GUEST_DIR=DIR reads the guest from DIR (an absolute path, named GUEST,
+# holding GUEST.qcow2 and the files ~/backotter-work/vms/GUEST would hold)
+# instead of ~/backotter-work/vms/GUEST: a guest built on one host and not
+# in the vm-store (an OS branch's: parrot7, docs/design/parrot.md "The
+# parrot7 guest").  The report's note: line names it.
 # HT_HOLT_BIN=DIR takes bko-holt from DIR/bko-holt, else DIR/linux/bko-holt
 # (DIR/PLATFORM/bko-holt in ht1-bsd.sh), instead of holt-bin's: HoltTest2's
 # builds (T2_HOST_ROOT/holt-bin/CODE) or a set laid out as holt-bin is; a
@@ -396,7 +401,14 @@ if [[ -n $JSON_RUN ]]; then
 fi
 # t2-only-end
 
-gkey=$W/vms/$G/id_ed25519
+# GD: the guest's folder (HT_GUEST_DIR's, else vms/GUEST).
+GD=$W/vms/$G
+if [[ -n ${HT_GUEST_DIR:-} ]]; then
+    GD=${HT_GUEST_DIR%/}
+    [[ $GD == /* && ${GD##*/} == "$G" && -f $GD/$G.qcow2 ]] ||
+        { echo "ht1: HT_GUEST_DIR=$HT_GUEST_DIR: an absolute path to a folder named $G, with $G.qcow2 in it" >&2; exit 2; }
+fi
+gkey=$GD/id_ed25519
 rkey=$W/vms/$RESCUER/id_ed25519
 # The guest's disks (vm-run-options' --disk, after its own image) and
 # firmware options (--uefi and the like, for the source and restored boots).
@@ -404,14 +416,14 @@ rkey=$W/vms/$RESCUER/id_ed25519
 # --guest-tpm state (GTPM: aeon's aeon.tpm, which its disk's key is sealed
 # to) too: the source boots on a copy of it, the restored disk on a new
 # machine's TPM (gvars; docs/design/aeon.md, A4).
-imgs=("$W/vms/$G/$G.qcow2") fw=() GVFROM="" GTPM=""
-if [[ -f $W/vms/$G/vm-run-options ]]; then
-    read -ra o < "$W/vms/$G/vm-run-options"
+imgs=("$GD/$G.qcow2") fw=() GVFROM="" GTPM=""
+if [[ -f $GD/vm-run-options ]]; then
+    read -ra o < "$GD/vm-run-options"
     for ((i = 0; i < ${#o[@]}; i++)); do
         case ${o[i]} in
-        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; imgs+=("$d") ;;
-        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GVFROM=$d ;;
-        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$W/vms/$G/$d; GTPM=$d ;;
+        --disk) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; imgs+=("$d") ;;
+        --guest-vars) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GVFROM=$d ;;
+        --guest-tpm) d=${o[++i]}; [[ $d == /* ]] || d=$GD/$d; GTPM=$d ;;
         *) fw+=("${o[i]}") ;;
         esac
     done
@@ -489,7 +501,7 @@ fi
 # OVMF_CODE_4M.fd's), and not for BackShot2, whose NVRAM is its own (tier 2's
 # shared store, judge.py's --nvram-kept and --new-uuids); otherwise each boot
 # has a fresh store, as ever.  GV_ENTRY: the store has an entry on a disk.
-GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd} GV_ENTRY=0
+GVARS=${GVFROM:-$GD/uefi-vars.fd} GV_ENTRY=0
 ((uefi)) && [[ $VARIANT != bs2 && -f $GVARS && " ${fw[*]} " == *" --no-secure-boot "* ]] || GVARS=""
 [[ -n $GVARS ]] && command -v virt-fw-vars >/dev/null &&
     virt-fw-vars -i "$GVARS" --print 2>/dev/null | grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\(' && GV_ENTRY=1
@@ -560,7 +572,7 @@ PY
 # A recovery-key (aeon: tik's, which its kept LUKS2 header still has) serves
 # vm-mount and load too, and is typed at the restored disk's prompts: its
 # TPM2 token doesn't unseal on a new machine's TPM (gvars).
-gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
+gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $GD/$f ]] && gpass=$GD/$f && break; done
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
@@ -577,7 +589,7 @@ HT_ZIP=(src-meta.json dst-meta.json)
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
-dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
+dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB HT_GUEST_DIR; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -997,6 +1009,59 @@ keyfiles_check() {  # the restored guest's, against the source's
         bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -v '^ok ' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
     fi
 }
+# Parrot OS 7 (parrot7: Calamares's LUKS1 with /boot inside, GRUB
+# cryptodisk, /crypto_keyfile.bin in the initramfs; docs/design/parrot.md,
+# "bko-holt support").  What HoltTest must show there that no other check
+# does (KEYFILES has the key file and the passphrase opening the volume and
+# the initramfs asking nothing; the dumps the LUKS1 header, its two slots
+# and their first one's iterations; fsmeta the key file's bytes and mode,
+# the initrds' mode, /boot's C flag, fstab, crypttab, /etc/default/grub,
+# grub.d/grub.cfg and lightdm.conf): PARROT_BOOT (parrot-boot.sh, its lines) records which slot each
+# key opens and every slot's iterations, each initrd's key file and
+# crypttab, /boot's flags (fsmeta's judge lets btrfs's m go) and its
+# compression property, the cryptomount -u GRUB's image embeds (load's
+# grub-install writes it again) and the ESP's EFI/ directories;
+# parrot_record adds the serial console's GRUB and initramfs prompts and
+# the NVRAM entry the guest booted through (NVBOOT: the restored disk boots
+# from a copy of the source's store, so the source's entry must still find
+# GRUB on the restored ESP).
+# parrot_check holds the restored disk's record to the source's (judge.py
+# parrot): a DIFF fails; a KNOWN line (load's key slots numbered 1 and 2
+# where the source's are 0 and 1, and the key file's slot at load's own
+# benchmarked cost) passes, printed as a note for the user to decide at the
+# fsmeta/judge review.
+parrot=0; case $G in parrot*) parrot=1 ;; esac
+PARROT_BOOT=$(<"$HERE/parrot-boot.sh")
+parrot_record() {  # parrot_record source|restored KEY SERIAL-LOG
+    ((parrot)) || return 0
+    local f=$R/logs/$1-parrot.txt
+    if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$PARROT_BOOT" < "$gpass" > "$f" 2>&1; else sshk "$2" "$PARROT_BOOT" < /dev/null > "$f" 2>&1; fi
+    { echo "grub-prompts $(grep -aci 'enter passphrase for' "$3")"; echo "initramfs-prompts $(grep -aci 'please unlock disk' "$3")"
+      printf 'nvram '; sshk "$2" "$NVBOOT" 2>&1 | head -1; } >> "$f"
+}
+parrot_check() {  # the restored guest's, against the source's
+    ((parrot)) || return 0
+    parrot_record restored "$1" "$R/logs/restored-serial.log"
+    local out rc l
+    out=$(python3 "$HERE/judge.py" parrot "$R/logs/source-parrot.txt" "$R/logs/restored-parrot.txt" 2>&1); rc=$?
+    printf '%s\n' "$out" > "$R/logs/judge-parrot.txt"
+    while IFS= read -r l; do say "note: $G: ${l#KNOWN } (KNOWN: a difference load makes by design, approved pending: the user decides at the fsmeta/judge review; logs/judge-parrot.txt)"; done < <(grep '^KNOWN ' <<<"$out")
+    if ((rc == 0)); then
+        ok "$G: $(tail -n 1 <<<"$out")"
+    else
+        bad "$G: $(grep '^DIFF ' <<<"$out" | sed 's/^DIFF //' | head -n 5 | tr '\n' ';' | sed 's/;$//; s/;/; /g') (logs/judge-parrot.txt)"
+    fi
+}
+# Parrot with HT_NVRAM=1: load's own NVRAM entry (made with the source's
+# label, for the ID the source's entry has) in the rescuer's NVRAM.
+parrot_nvram_check() {
+    ((parrot)) && [[ ${HT_NVRAM:-} == 1 ]] || return 0
+    if grep -qiE '^Boot[0-9A-F]{4}\*? Parrot[[:space:]].*EFI.Parrot.grubx64\.efi' "$R/logs/rescuer-nvram.txt"; then
+        ok "$G: load made NVRAM's Parrot entry for \\EFI\\Parrot\\grubx64.efi (HT_NVRAM=1, logs/rescuer-nvram.txt)"
+    else
+        bad "$G: no NVRAM entry Parrot for \\EFI\\Parrot\\grubx64.efi after load (HT_NVRAM=1, logs/rescuer-nvram.txt)"
+    fi
+}
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
 # on the machine with its own key) boots with Secure Boot on, the source and
 # the restored disk alike (both take the guest's options; BackShot2's tier 2
@@ -1007,7 +1072,7 @@ mok=0; [[ " ${fw[*]} " == *" --mok "* ]] && mok=1
 # its own; docs/design/leap16.md, L5) must boot under Secure Boot too, the
 # source and the restored disk alike: sb_check wants "SecureBoot enabled".
 sbreq=0; case $G in leap16*) [[ $uefi == 1 && " ${fw[*]} " != *" --no-secure-boot "* ]] && sbreq=1 ;; esac
-MOKCERT=$W/vms/$G/$G-mok.der
+MOKCERT=$GD/$G-mok.der
 SBSTATE='mokutil --sb-state 2>&1; [ -f /var/lib/shim-signed/mok/MOK.der ] && mokutil --test-key /var/lib/shim-signed/mok/MOK.der 2>&1; true'
 # BackShot2's tier 2 (ht1-bs2.sh's bs2_setup) boots every guest, a --mok one
 # too, with --no-secure-boot (the firmware without Secure Boot): there the
@@ -3204,6 +3269,7 @@ phase_source() {
     tinyhat_record source "$gkey"
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
     keyfiles_record source "$gkey" "$R/logs/source-serial.log"
+    parrot_record source "$gkey" "$R/logs/source-serial.log"
     ((mok || sbreq)) && sshk "$gkey" "$SBSTATE" > "$R/logs/source-sbstate.txt" 2>&1
     selinux_record source "$gkey"
     ((solus)) && sshk "$gkey" "$SOLUS_LOADER" > "$R/logs/source-loader.txt" 2>&1
@@ -3693,6 +3759,7 @@ PY
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
     ! gnomeos_is || gnomeos_load_check
     [[ ${HT_NVRAM:-} != 1 ]] || sshk "$rkey" 'efibootmgr -v' > "$R/logs/rescuer-nvram.txt" 2>&1
+    parrot_nvram_check
     [[ $VARIANT != bs2 ]] || bs2_after_load
     [[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }
     # (bs2: QEMU quits once the targets are let go of and synced: ht1-bs2.sh.)
@@ -3917,6 +3984,7 @@ phase_verify() {
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     lvmid_check "$gkey"
     keyfiles_check "$gkey"
+    parrot_check "$gkey"
     sb_check "$gkey"
     selinux_check "$gkey"
     solus_loader_check "$gkey"

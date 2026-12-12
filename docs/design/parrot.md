@@ -400,16 +400,18 @@ fsmeta/judge comparison, no adversarial review and no A100 run yet.
 **Restore output of other systems:** unchanged. No load code changed, and
 the row matches `ID=parrot` only.
 
-**What HoltTest needs.** The farm has no Parrot guest, and an OS branch
-adds none. So the report asks the user for:
+**What HoltTest needs.** The farm had no Parrot guest, and an OS branch
+normally adds none. The user chose to have one built anyway (2026-12-12):
+"The parrot7 guest" below. What was asked for:
 
 1. A `parrot7` guest (UEFI, Secure Boot off, the Calamares encrypted
    layout above), made from `parrot-bootstrap-qemu.sh`'s install, in
-   HoltTest1Obscure beside `kali`. It needs its RAM row in
-   `testvm/holttest1d/ram-sizes.tsv`, and later its Test2 registration and
-   corpus entry. GRUB asks for the passphrase at every boot, so the
-   guest's boots need typing on the console (console-boot.py, as in the
-   rehearsal). The restore takes `--key-file luks-<UUID>=FILE`.
+   HoltTest1Obscure beside `kali`, with its RAM row in
+   `testvm/holttest1d/ram-sizes.tsv` (done, est.), and later its Test2
+   registration and corpus entry (not done: the main machine's). GRUB asks
+   for the passphrase at every boot, so the guest's boots need typing on
+   the console (console-boot.py, as in the rehearsal). The restore takes
+   `--key-file luks-<UUID>=FILE`.
 2. What HoltTest and the fsmeta/judge comparison must show:
    - the container is LUKS1, with its UUID, cipher, hash, key size and
      offset;
@@ -430,9 +432,142 @@ adds none. So the report asks the user for:
 3. Then the A100 run (BackShot1, attended, as Manjaro's cryptodisk run),
    only when the user says so.
 
+## The parrot7 guest
+
+Wired on `os/parrot` (2026-12-12), not built and not run yet. The user
+chose to have it built although an OS branch adds no farm guests; it is
+HoltTest1's only, unpublished and not registered in Test2.
+
+**The builder.** `testvm/make-parrot.sh NAME ISO TEST_IMG WORK_DIR` (NAME
+is `parrot7`; WORK_DIR's own name must be too). It runs the rehearsal in its
+guest mode, `PARROT_GUEST=NAME` with `PARROT_GUEST_SETUP=FILE` (the farm's
+setup script):
+
+- The stick installs onto a 32 GiB virtio disk (vda, serial BKOPARTEST),
+  with OVMF without Secure Boot, the host name NAME. The rescue boot's checks
+  are the rehearsal's with vda1 and vda2 for nvme0n1p1 and p2. The fstab
+  module's SSD rule reads vda's rotational flag; the /tmp checks follow what
+  bootstrap.log's `fstab module: vda ssd=...` line says (no SSD: no /tmp
+  line).
+- The parrot boot is the disk alone, the passphrase typed at GRUB. After the
+  rehearsal's checks, the setup script runs in adopt's place: root and
+  `tester` get one password (`/root/tester-password` goes), multi-user.target
+  becomes the default (lightdm stays installed and enabled), and
+  `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes after the
+  installer's `GRUB_CMDLINE_LINUX_DEFAULT` words, so that an initramfs prompt
+  (there should be none) would show on the serial console. The guest must
+  power itself off. No drive or nodrive boot, no bs1-adopt; the run prints
+  `INSTALLED`.
+- A check boot then boots the guest alone as `vm-run-options` says, with
+  `--snapshot`. console-boot.py types the passphrase. The serial log must
+  show GRUB's prompt once and no `Please unlock disk`. Then the checks over
+  SSH (`check-boot.txt`): the boot finished, with only cpupower-gui.service
+  excused and only without cpufreq; hostname; default target; the command
+  line; @ and @home on the mapping; LUKS1 with two slots and the key file
+  opening it; crypttab; `\EFI\Parrot\grubx64.efi` booted; /boot's C and
+  m; sshd; the passwords. After that, a leak check and the qcow2 snapshot
+  `fresh-install`.
+
+The guest dir holds `parrot7.qcow2`, `console-passphrase`, `root-password`,
+`id_ed25519` (root's key), `uefi-vars.fd` (grub-install's Parrot entry; no
+EFI/BOOT fallback, as the installer leaves it), `vm-run-options`
+(`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOPARTEST --memory 4096`)
+and the install's logs. `rebuild-one.sh parrot7` has the recipe
+(`--reserve 8 12`; ISO in `/bkoscratch/rebuild-inputs/parrot7`, the rescue
+image in `/bkoscratch/rebuild-inputs/parrot7-rescue/rescue-test.img`).
+
+**Where it lives.** On the host that built it, in
+`/bkoscratch/parrot-wt/vms/parrot7` (janitor: parked, 30 days, archived
+then deleted). Not in vm-store and not in any host's
+`~/backotter-work/vms`. `ht1.sh` reads it with
+`HT_GUEST_DIR=/bkoscratch/parrot-wt/vms/parrot7` (an absolute path to a
+folder named after the guest, holding `GUEST.qcow2`; the report's `note:`
+line names it). Without `HT_GUEST_DIR`, ht1.sh reads `vms/GUEST` as before.
+
+**Building it**, as m, on a KVM host from `testvm/pick-host --reserve 8 12`
+(cinqcent has the ISO). testvm/ is in `~/backotter-work/parrot-wt`:
+
+```
+mkdir -p /mnt/bko-ram/parrot-guest /bkoscratch/parrot-wt/vms && cd /mnt/bko-ram &&
+  WEAR_TAG=parrot:guest TMPDIR=/mnt/bko-ram/parrot-guest ~/backotter-work/cmp-run.sh --reserve 8 12 \
+    ~/backotter-work/parrot-wt/testvm/make-parrot.sh parrot7 \
+    /bkoscratch/rebuild-inputs/parrot7/Parrot-home-7.5_amd64.iso <rescue test img> \
+    /bkoscratch/parrot-wt/vms/parrot7
+```
+
+`ADD_SSH_KEY` names `stick/add-ssh-key.sh` when neither
+`~/backotter-work/parrot-wt/stick/` nor `~/backotter-work/stick/` has it.
+
+**Running HoltTest1.** The promoted bko-holt (main's) has no Parrot row, so
+the run takes os/parrot's build (`build-holt.sh linux` with
+`HOLT_SRC=~/backotter-work/parrot-wt/holt` and
+`HOLT_OUT=/bkoscratch/parrot-wt/holt`, `TMPDIR` in the RAM disk). Then, as
+for any guest ("Running it today: ht1.sh" in testvm/holttest1d/README.md),
+with the figures of `ram-size.sh parrot7` (16 5, est.):
+
+```
+cd ~/backotter-work && WEAR_TAG=ht1:p7a:parrot7 HT_PORT=2691 \
+  HT_GUEST_DIR=/bkoscratch/parrot-wt/vms/parrot7 HT_HOLT=/bkoscratch/parrot-wt/holt/bko-holt \
+  setsid -f ./cmp-run.sh --reserve 16 5 sudo -E ~/backotter-work/parrot-wt/testvm/holttest1d/ht1.sh parrot7 p7a \
+  >/bkoscratch/parrot-wt/ht1-p7a.log 2>&1 </dev/null
+```
+
+A second run with `HT_NVRAM=1` lets load write the rescuer's own (throwaway)
+NVRAM, and checks that it made the Parrot entry for `\EFI\Parrot\grubx64.efi`.
+
+The source's and the restored disk's boots both have the passphrase typed at
+GRUB (console-passphrase). The restore gets
+`--key-file luks-<UUID>=FILE` with the same passphrase, as ht1.sh gives any
+guest with a `console-passphrase`. That is BackShot1's real flow (the typed
+passphrase handed to load, "bko-holt support" above): nothing is asked,
+GRUB's keyslot is the passphrase the user knows, and the key file joins it.
+
+**What it checks, and where.** The list under "What HoltTest needs":
+
+| Item | Where |
+|------|-------|
+| LUKS1, UUID, cipher, hash, key size, offset, slot count, first slot's iterations | the dump compare (generic) and `judge.py parrot` (LUKS1, UUID, exactly two slots) |
+| two keyslots, the passphrase's and the key file's, no temporary key | `judge.py parrot`: each key opens a slot of its own, and those are the only two enabled |
+| GRUB asks once, the initramfs never, SSH comes up | KEYFILES (generic: the key file and the passphrase open the volume, the initramfs asks nothing) and `judge.py parrot` (the serial console's prompt counts) |
+| the initrd 600, holding the key file and crypttab | fsmeta (generic: the mode) and `judge.py parrot` (`lsinitramfs`: `crypto_keyfile.bin` and `etc/crypttab`) |
+| `/crypto_keyfile.bin` byte-identical, mode 600 | fsmeta's judge (generic) |
+| /boot's C and m, its compression property | fsmeta (C; its judge excuses a btrfs `m`) and `judge.py parrot` (`lsattr -d /boot` whole, and the `btrfs.compression` xattr read directly) |
+| `EFI/Parrot/grubx64.efi` embeds `cryptomount -u <UUID>` | `judge.py parrot` (load's grub-install writes the image again, so the generic ESP compare can't hold its bytes) |
+| the ESP's EFI/ directories | `judge.py parrot` (the generic compare excuses an extra EFI/BOOT) |
+| NVRAM's Parrot entry | `judge.py parrot`: both boots came through the same `Parrot` entry, an `HD()` path to `\EFI\Parrot\grubx64.efi` (the restored disk boots from a copy of the source's store; ht1.sh checks only the source's boot generically). With `HT_NVRAM=1`, load's own entry in the rescuer's NVRAM too |
+| fstab, crypttab, `/etc/default/grub`, `grub.d/grub.cfg`, lightdm.conf's two `[Seat:*]` lines | fsmeta's judge (generic: the files' content) |
+
+`testvm/holttest1d/parrot-boot.sh` records the lines on each side (sent as
+ht1.sh's `PARROT_BOOT`, the passphrase on stdin). `logs/judge-parrot.txt`
+holds the verdict: a `DIFF` fails the run.
+
+**The known difference, pending the user's decision.** Load makes the
+container with a temporary key in slot 0. It adds the passphrase in slot 1,
+at the source's first slot's iterations, and the key file in slot 2, at
+luksAddKey's own benchmark. Then it removes the temporary key. The source
+had the passphrase in 0 and the key file in 1. Nothing reads the numbers
+(GRUB and cryptsetup try every slot), but this is restore output that is
+not the source's. `judge.py parrot` prints it as `KNOWN` lines: the slot
+numbers, and the key file slot's iterations, both figures. ht1.sh puts each
+in report.txt as a `note: parrot7: ... (KNOWN: ... approved pending ...)`
+line. The run still passes. Load isn't changed here: the user decides at
+the fsmeta/judge review.
+
+**Left for the main machine.**
+
+- `vm-store publish` from the build dir, or a rebuild there.
+- Test2 registration: `testvm/test2/guest/spec.json` and `classes.json`
+  (1Obscure beside `kali`; spec.json's per-guest files for
+  `holttest1d/parrot-boot.sh`), a stic manifest, a corpus dump
+  (`holt/tests/corpus/README.md`).
+- Moving the guest into `~/backotter-work/vms`.
+- Replacing the RAM row's estimate with the first runs' peaks.
+- Deciding on the key slots' KNOWN difference.
+
 ## Not done here
 
 - `docs/design/bs1-all.md` has no Parrot row yet.
-- No QEMU guest or Test2 cell for Parrot (see "bko-holt support").
+- No Test2 cell for Parrot, and the parrot7 guest is not published (see
+  "The parrot7 guest").
 - bs1-adopt, bs1-common and bs1-luks need no Parrot branch: the rehearsal
   ran them unchanged (family A, initramfs-tools, apt, efibootmgr kept).

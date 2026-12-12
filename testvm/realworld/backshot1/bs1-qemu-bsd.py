@@ -599,7 +599,7 @@ class Rehearsal:
                 self.standin("backotter", False)
             rc, out = self.drv("list")
             check(rc == 0 and run in out, f"{layout} round {i}: list on the stick shows {run}")
-            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
+            rc, out = self.on("backotter", f"mdo sh -c '{TOOLS}; $t/bin/python3 -B -c \"import json, ctypes, subprocess, sys; print(sys.prefix)\"'", 120)
             check(rc == 0 and f"{B}/freebsd/tools/usr/local" in out,
                   f"{layout} round {i}: the relocated python3 finds its standard library ({out.strip()[-80:]})")
             # A tool root cut short: every step on the stick stops, naming

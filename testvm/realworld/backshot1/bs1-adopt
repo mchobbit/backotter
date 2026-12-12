@@ -58,6 +58,9 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 set -euo pipefail
+# Our Python writes no bytecode into the system (bs1-common's rule; its
+# midclt and sqlite3 checks run before bs1-common is sourced).
+export PYTHONDONTWRITEBYTECODE=1
 
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 # shellcheck disable=SC1091

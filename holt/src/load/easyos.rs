@@ -126,6 +126,16 @@ pub struct Want {
     pub whiteouts: String,
 }
 
+/// The shell that removes the empty lost+found mke2fs made at DIR's root:
+/// a directory (no symlink), uid and gid 0, mode 0700, no entries; any
+/// other is left, and said.
+pub(crate) fn lost_found_cmd(dir: &str) -> String {
+    let d = super::shell_quote(&format!("{dir}/lost+found"));
+    format!(
+        "d={d}; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$(stat -c %u:%g:%a \"$d\")\" = 0:0:700 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\"; elif [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"easyos: $d isn't mke2fs's empty lost+found: left\" >&2; fi"
+    )
+}
+
 /// The check of a restored tree at T, as a shell script: the working
 /// partition has the kernel, the initrd and the sfs of the dump's sizes and
 /// SHA-256s, the session `.session/session1/` and an empty
@@ -252,6 +262,25 @@ impl Builder<'_> {
             ));
         }
         out
+    }
+
+    /// After the working partition's mount, before the restore: mke2fs's
+    /// lost+found removed where the source's root had none (the image's
+    /// ext4 hasn't one: `wkg.root_lost_found` false), so the restored root
+    /// has the source's entries and link count (its mtime the restore
+    /// sets after).  Only an empty directory, root's, mode 0700, as mke2fs
+    /// makes it; a dump that doesn't say (older) keeps it.  None where
+    /// nothing is to be done.
+    pub(crate) fn easyos_lost_found(&self, e: &Value, p: &str) -> Option<Cmd> {
+        if wkg_at(e).as_deref() != Some(p)
+            || e.at(&["wkg", "root_lost_found"]) != Some(&Value::Bool(false))
+        {
+            return None;
+        }
+        Some(
+            Cmd::new(&["sh", "-c", &lost_found_cmd(&format!("{}{p}", self.opts.target))])
+                .why("EasyOS: the working partition's root had no lost+found (the image's ext4 has none); mke2fs's, empty, removed before the restore"),
+        )
     }
 
     /// The FAT's mount options for the restore: those of ownership and mode
@@ -532,5 +561,48 @@ mod tests {
         assert_eq!(wkg_at(of(&bad).unwrap()), None);
         let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "../x", "partitions": []}}}"#).unwrap();
         assert_eq!(wkg_dir(of(&bad).unwrap()), None);
+    }
+
+    /// mke2fs's lost+found (empty, root's, 0700) removed; anything else
+    /// at that name left and said: one with entries, another mode or
+    /// owner, a symlink; none there, nothing said.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lost_found_only_mke2fs_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::testutil::Tree::new("easyos-lf");
+        let root = crate::sys::euid() == 0;
+        let at = |n: &str| t.p(n).to_string_lossy().into_owned();
+        let mk = |n: &str, mode: u32| {
+            t.dir(&format!("{n}/lost+found"));
+            std::fs::set_permissions(t.p(&format!("{n}/lost+found")), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // As mke2fs makes it.
+        mk("/a", 0o700);
+        let (ok, _, err) = run(&lost_found_cmd(&at("/a")));
+        assert!(ok, "{err}");
+        // Root's own: removed; anyone else's (the test as a user) left.
+        assert_eq!(t.p("/a/lost+found").exists(), !root, "{err}");
+        assert_eq!(err.contains("left"), !root, "{err}");
+        // With an entry, or of another mode: left.
+        mk("/b", 0o700);
+        t.file("/b/lost+found/#12", "x");
+        mk("/c", 0o755);
+        for d in ["/b", "/c"] {
+            let (ok, _, err) = run(&lost_found_cmd(&at(d)));
+            assert!(ok && err.contains("isn't mke2fs's empty lost+found: left"), "{d}: {err}");
+            assert!(t.p(&format!("{d}/lost+found")).exists());
+        }
+        // A symlink: left, its target too.
+        t.dir("/e/tgt");
+        std::os::unix::fs::symlink(t.p("/e/tgt"), t.p("/e/lost+found")).unwrap();
+        let (_, _, err) = run(&lost_found_cmd(&at("/e")));
+        assert!(err.contains("left") && t.p("/e/lost+found").is_symlink() && t.p("/e/tgt").exists(), "{err}");
+        // None: nothing said.
+        t.dir("/f");
+        let (ok, _, err) = run(&lost_found_cmd(&at("/f")));
+        assert!(ok && err.is_empty(), "{err}");
+        // A name with a quote in it is quoted.
+        assert!(lost_found_cmd("/mnt/x'y").contains(&super::super::shell_quote("/mnt/x'y/lost+found")));
     }
 }

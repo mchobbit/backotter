@@ -6742,6 +6742,10 @@ impl Builder<'_> {
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
             }
+            // EasyOS: mke2fs's lost+found, where the source had none.
+            if let Some(c) = easyos.as_ref().and_then(|e| self.easyos_lost_found(e, &p)) {
+                out.push(c);
+            }
         }
         out
     }

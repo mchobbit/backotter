@@ -252,6 +252,14 @@ Deviations from the plan, each with its reason:
 8. The tree's path for the working partition is `/mnt/<kernel name as
    dumped>` (live `/mnt/nvme0n1p2`; offline the rescue's name for it).
    Nothing in EasyOS reads that path; load mounts it there.
+9a. lost+found (HoltTest1 eo1's fsmeta, 2026-12-12): the image's ext4 has
+   none at its root, and load's mke2fs makes one.  The dump records
+   `wkg.root_lost_found`; where it is false, load's mount stage removes,
+   right after mounting the working partition and before the restore
+   (which then sets the root's mtime), a lost+found that is exactly
+   mke2fs's: a directory, not a link, 0:0, mode 0700, empty.  Anything
+   else there is left and said; a dump without the key (older) changes
+   nothing.
 9. `source open` refuses an EasyOS working partition (`easyos_wkg`) and
    points at `dump --disk`, as it does Puppy's.
 10. BackShot1 scripts: not done on this branch.  The plan builds them on

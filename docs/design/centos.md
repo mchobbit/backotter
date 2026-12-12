@@ -298,7 +298,8 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
     - systemd is init, and the generator is installed and not masked
       (systemd.generator(7)). This is not a container.
     - `systemd.gpt_auto` is not false. The SystemdOptions EFI variable is
-      read first, then /proc/cmdline. `rd.systemd.gpt_auto` counts only in
+      read first, as PID 1's copy in /run/systemd/efivars (there is none
+      under Secure Boot), then /proc/cmdline. `rd.systemd.gpt_auto` counts only in
       the initrd, which never looks for /home.
     - The partition is on the root's disk, found as `blockdev_get_root`
       finds it: one device-mapper level down, on a single disk. The disk is
@@ -312,15 +313,22 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
   - **When it refuses.** The install is attended (family A) when the old
     name or the volume's UUID is used elsewhere: on the command line, in
     fstab, kdump.conf, dracut's configuration, GRUB's defaults,
-    /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. Stock EL10
+    /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. Unit names
+    count too (`luks\x2d…`), in file contents and in path names. Stock EL10
     uses neither. It is also attended when crypttab has two lines for the
     volume.
+  - **A behaviour change.** An S install whose /home-typed partition fstab
+    mounts as `/dev/mapper/luks-<UUID>` used to be adopted. It is now
+    family A (attended). Anaconda's fstab mounts by file system UUID, so
+    stock EL10 is not affected.
   - **Either name.** Whichever unit won this boot's race, the line is found
     by its UUID. It is renamed in place: no second line is added.
   - **The record.** It names the volume `home:<UUID>:S`, so
     `bs1-verify --unlock` reads `keydev-home`. It also has
-    `renamed='home:<UUID>:luks-<UUID>'`.
-  - **Undo.** `--luks-off` puts the original crypttab back.
+    `renamed='home:<UUID>:luks-<UUID>'`, but only for an actual rename.
+  - **Undo.** `--luks-off` puts the original crypttab back. The rehearsal
+    runs it last, in the no-drive boot, and checks that crypttab is as
+    installed.
 - `rd.luks.uuid` does not override crypttab. The `over` pattern matches only
   `rd.luks.options`, `rd.luks.key` and `rd.luks.crypttab`.
 - The root's kdump options stay. `lk_tab_edit` drops only `keyfile-*`
@@ -433,7 +441,9 @@ It runs four boots, as kubuntu.md's rehearsal:
    volume `drive`.
 4. **centos-nodrive.** The disk alone. The passphrase is typed after the
    30 s keyfile-timeout. The result is `UNLOCK=attended`, each volume
-   `typed` (/home's as `home`), and no_leak.
+   `typed` (/home's as `home`), and no_leak. Then `bs1-adopt --luks-off`,
+   from /run: crypttab is as the installer left it, and /etc/backshot1 is
+   gone. It adds no boot.
 
 To be run only after the user says so, on a host picked with
 `testvm/pick-host --reserve 6 12 --guest …`. It runs from a branch-work copy

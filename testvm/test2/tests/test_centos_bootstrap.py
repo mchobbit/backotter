@@ -896,6 +896,13 @@ class Rehearsal(unittest.TestCase):
             self.assertIn(f"grep -qx '  home {word}'", QTEXT)
             self.assertNotIn(f"grep -qx '  luks-$hu {word}'", QTEXT)
         self.assertIn("/home is on /dev/mapper/home", qfunction("booted"))
+        # --luks-off last, in the no-drive boot (no boot follows it): crypttab
+        # back as installed, /home's line luks-<UUID> again.
+        off = QTEXT.index("bash /run/bs1-check/bs1-adopt --luks-off")
+        self.assertLess(QTEXT.index("vm centos-nodrive\n"), off)
+        self.assertLess(off, QTEXT.index("check \"no /etc/backshot1 after --luks-off\""))
+        self.assertIn("cmp -s '$W/crypttab.installed' '$W/crypttab.luks-off'", QTEXT)
+        self.assertIn('"$HERE/backshot1/bs1-luks" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/', QTEXT)
 
     def rpm_sig(self, keys, rpms, listed=None):
         """RPM_SIG_SH run with stub gpg, mount, umount and rpmkeys: KEYS

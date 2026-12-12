@@ -3520,7 +3520,9 @@ class GptAutoFakes(Tmp):
                 f'{t}/boot/loader/entries {t}/etc/systemd/system"\n')
 
     def efi_options(self, text):
-        self.efi.write_bytes(b"\x07\x00\x00\x00" + text.encode("utf-16-le") + b"\x00\x00")
+        """SystemdOptions as proc_cmdline_parse() reads it: PID 1's one-line
+        copy in /run/systemd/efivars (none under Secure Boot)."""
+        self.efi.write_text(text + "\n")
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
@@ -3556,9 +3558,17 @@ class GptAutoName(GptAutoFakes):
                 self.assertEqual(self.name(), want)
 
     def test_the_efi_variable_then_the_command_line(self):
-        self.efi_options("systemd.gpt_auto=0")
+        self.efi_options("quiet systemd.gpt_auto=0")
         self.assertIsNone(self.name())
         self.cmdline.write_text(self.cmdline.read_text().strip() + " systemd.gpt_auto=1\n")
+        self.assertEqual(self.name(), "home")
+
+    def test_the_efi_variables_cache_not_efivarfs(self):
+        # bs1-luks reads PID 1's cache; under Secure Boot PID 1 writes none,
+        # and the variable itself (efivarfs: attributes, UTF-16) is ignored.
+        src = (BS1 / "bs1-luks").read_text()
+        self.assertIn("LK_GA_EFI_OPTIONS=/run/systemd/efivars/SystemdOptions-8cf2644b-4b0b-428f-9387-6d876050dc67\n", src)
+        self.assertFalse(self.efi.exists())
         self.assertEqual(self.name(), "home")
 
     def test_masked_missing_or_not_systemd(self):
@@ -3732,7 +3742,58 @@ class AdoptGptAuto(GptAutoFakes, GrubBlsFakes):
         self.assertNotIn("systemd-gpt-auto-generator", out)
         self.assertEqual(self.files(), before)
 
+    def record_without_gpt_auto(self):
+        """The record and crypttab adopt writes with gpt-auto off, for the
+        same files (then put back as they were)."""
+        cmd = self.t / "proc-cmdline"
+        tab, line = self.tab.read_text(), cmd.read_text()
+        cmd.write_text(line.strip() + " systemd.gpt_auto=0\n")
+        self.ga_adopt()
+        got = (self.rec(), self.tab.read_text())
+        shutil.rmtree(self.t / "etc/backshot1")
+        self.tab.write_text(tab)
+        cmd.write_text(line)
+        (self.t / "etc/dracut.conf.d/90-backshot1.conf").unlink()
+        (self.t / "dracut-calls").unlink()
+        return got
+
+    def test_already_named_home_is_no_rename(self):
+        # crypttab names it home already: the record and crypttab as
+        # without gpt-auto, no renamed=, nothing said.
+        self.tab.write_text(GA_TAB.replace(f"luks-{GA_H} ", "home "))
+        self.opened("home")
+        want = self.record_without_gpt_auto()
+        out = self.ga_adopt()
+        self.assertNotIn("systemd-gpt-auto-generator", out)
+        self.assertNotIn("renamed=", self.rec())
+        self.assertEqual((self.rec(), self.tab.read_text()), want)
+        self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+
+    def test_no_line_gpt_auto_alone_is_no_rename(self):
+        # No crypttab line: gpt-auto alone opened it as home; adopt adds
+        # the line under that name, as it always did.
+        self.tab.write_text("".join(l for l in GA_TAB.splitlines(True) if GA_H not in l))
+        self.opened("home")
+        want = self.record_without_gpt_auto()
+        out = self.ga_adopt()
+        self.assertNotIn("systemd-gpt-auto-generator", out)
+        self.assertNotIn("renamed=", self.rec())
+        self.assertEqual((self.rec(), self.tab.read_text()), want)
+        self.assertIn(f"home\tUUID={GA_H}\t{KEYSPEC}\tkeyfile-timeout=30s\n", self.tab.read_text())
+
+    def test_family_a_later_says_and_records_no_rename(self):
+        # /home would be renamed, but a later volume (not open) makes the
+        # install attended: nothing said of a rename, none recorded.
+        self.vols.append(f"/dev/nvme0n1p6 {OWN} -")
+        before = self.files()
+        out = self.ga_adopt()
+        self.assertIn("family=A\n", self.rec())
+        self.assertNotIn("renamed=", self.rec())
+        self.assertNotIn("is named home", out)
+        self.assertEqual(self.files(), before)
+
     def test_old_name_used_elsewhere_is_attended(self):
+        esc = "luks\\x2d" + GA_H.replace("-", "\\x2d")
         cases = [
             ("fstab", lambda: (self.t / "etc/fstab").write_text(f"/dev/mapper/luks-{GA_H} /home xfs defaults 0 0\n"),
              f"{self.t}/etc/fstab name the volume (luks-{GA_H}, or its UUID)"),
@@ -3740,6 +3801,18 @@ class AdoptGptAuto(GptAutoFakes, GrubBlsFakes):
                                 (self.t / "etc/systemd/system/x.mount").write_text(
                                     f"[Unit]\nRequires=dev-mapper-luks\\x2d{GA_H.replace('-', chr(92) + 'x2d')}.device\n")),
              "x.mount name the volume"),
+            ("a unit, by unit name", lambda: ((self.t / "etc/systemd/system").mkdir(parents=True, exist_ok=True),
+                                              (self.t / "etc/systemd/system/x.service").write_text(
+                                                  f"[Unit]\nAfter=systemd-cryptsetup@{esc}.service\n")),
+             "x.service name the volume"),
+            ("a drop-in directory", lambda: ((self.t / f"etc/systemd/system/systemd-cryptsetup@{esc}.service.d").mkdir(parents=True),
+                                             (self.t / f"etc/systemd/system/systemd-cryptsetup@{esc}.service.d/x.conf").write_text(
+                                                 "[Service]\nTimeoutSec=0\n")),
+             f"systemd-cryptsetup@{esc}.service.d name the volume"),
+            ("a wants link", lambda: ((self.t / "etc/systemd/system/cryptsetup.target.wants").mkdir(parents=True),
+                                      (self.t / f"etc/systemd/system/cryptsetup.target.wants/systemd-cryptsetup@{esc}.service")
+                                      .symlink_to("/usr/lib/systemd/system/nothing.service")),
+             f"cryptsetup.target.wants/systemd-cryptsetup@{esc}.service name the volume"),
             ("the command line", lambda: (self.t / "proc-cmdline").write_text(
                 f"BOOT_IMAGE=/vmlinuz {GA_OPTIONS} rd.luks.uuid=luks-{GA_H}\n"),
              f"rd.luks.uuid=luks-{GA_H} on the command line names luks-{GA_H}"),

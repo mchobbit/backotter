@@ -96,7 +96,9 @@
 #   centos-nodrive  the disk alone: the passphrase typed after the 30 s
 #                   keyfile-timeout, bs1-verify --unlock (from a copy in
 #                   /run) says each volume (home for /home) was typed; the
-#                   passphrase in no file of /etc, /root, /var/log or /boot
+#                   passphrase in no file of /etc, /root, /var/log or /boot;
+#                   then bs1-adopt --luks-off (from /run too): crypttab as
+#                   the installer left it, no /etc/backshot1
 #
 # The drive and nodrive boots check again that the boot finished with no
 # failed unit (mcelog excused as above, gpt-auto's race no more), / on
@@ -776,13 +778,26 @@ if ((${#fails[@]} == 0)); then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
         booted centos-nodrive
         on root 'mkdir -p -m 700 /run/bs1-check' || true
-        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$HERE/backshot1/bs1-adopt" \
+            "$HERE/backshot1/bs1-luks" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
         cat "$W/unlock-nodrive.txt"
         check "bs1-verify --unlock: typed, not the drive, after the 30 s keyfile-timeout (UNLOCK=attended, each volume typed, /home's as home)" \
             sh -c "grep -qx UNLOCK=attended '$W/unlock-nodrive.txt' && grep -qx '  luks-$ru typed' '$W/unlock-nodrive.txt' &&
                    grep -qx '  home typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
+        # Last, as no boot follows: --luks-off puts crypttab back as EL10
+        # wrote it (/home's line luks-<UUID> again), removes the record, and
+        # remakes the initramfs; no reboot.
+        set +e
+        on root 'bash /run/bs1-check/bs1-adopt --luks-off' >"$W/luks-off.log" 2>&1
+        rc=$?
+        set -e
+        on root 'cat /etc/crypttab' >"$W/crypttab.luks-off" 2>&1 || true
+        check "bs1-adopt --luks-off: crypttab as the installer left it (/home's line luks-$hu again), no /etc/backshot1, the initramfs remade (luks-off.log)" \
+            sh -c "test $rc = 0 && cmp -s '$W/crypttab.installed' '$W/crypttab.luks-off' && grep -q 'put back /etc/crypttab' '$W/luks-off.log' &&
+                   grep -q 'remaking the initramfs' '$W/luks-off.log'"
+        check "no /etc/backshot1 after --luks-off" on root 'test ! -e /etc/backshot1'
         vm_off root 'systemctl poweroff'
     else
         no_ssh centos-nodrive

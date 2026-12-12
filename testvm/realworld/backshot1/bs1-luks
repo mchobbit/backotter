@@ -665,7 +665,12 @@ lk_tab_edit() {
 #   /dev/null or an empty file (systemd.generator(7));
 # - not in a container (run(): detect_container());
 # - systemd.gpt_auto isn't false: the SystemdOptions EFI variable's words,
-#   then /proc/cmdline's, the last one winning; a bare systemd.gpt_auto is
+#   then /proc/cmdline's, the last one winning.  The variable as
+#   proc_cmdline_parse() reads it: systemd_efi_options_variable() reads PID
+#   1's copy, /run/systemd/efivars/SystemdOptions-<vendor> (efivars.c),
+#   which cache_efi_options_variable() writes at boot, and not under Secure
+#   Boot (read_efi_options_variable(): -EPERM), so no file, no words.  (Its
+#   SYSTEMD_EFI_OPTIONS environment variable isn't a generator's.)  Then: a bare systemd.gpt_auto is
 #   true, a value parse_boolean() can't read is ignored (1/yes/y/true/t/on,
 #   0/no/n/false/f/off, any case).  rd.systemd.gpt_auto counts only in the
 #   initrd (proc-cmdline.c's mangle_word() drops rd.* words outside it), and
@@ -690,13 +695,14 @@ lk_tab_edit() {
 # boot that skipped it only finds the new name harmless.  Nor is
 # systemd.image_policy=: the default policy allows an encrypted /home.
 LK_GA_GENS="/run/systemd/system-generators /etc/systemd/system-generators /usr/local/lib/systemd/system-generators /usr/lib/systemd/system-generators /lib/systemd/system-generators"
-LK_GA_EFI_OPTIONS=/sys/firmware/efi/efivars/SystemdOptions-8cf2644b-4b0b-428f-9387-6d876050dc67
+LK_GA_EFI_OPTIONS=/run/systemd/efivars/SystemdOptions-8cf2644b-4b0b-428f-9387-6d876050dc67
 LK_GA_VOLATILE=/run/systemd/volatile-root
 LK_SYS_BLOCK=/sys/class/block
 LK_SYS_BTRFS=/sys/fs/btrfs
 # Where a name crypttab gives a volume may be used besides (lk_ga_volume).
 LK_GA_REFS="/etc/fstab /etc/kdump.conf /etc/dracut.conf /etc/dracut.conf.d /etc/default/grub /etc/kernel/cmdline /boot/loader/entries /etc/systemd/system"
-# The record's renamed volumes: " NEW:UUID:OLD" each.
+# The renamed volumes: " NEW:UUID:OLD:DEV" each (the record's renamed=
+# has NEW:UUID:OLD).
 LK_GA_REN=
 
 # lk_ga_on: gpt-auto runs in the booted system, and the command line leaves
@@ -709,8 +715,8 @@ lk_ga_on() {
     done
     [[ -n $g && $(readlink -f "$g") != /dev/null && -s $g ]] || return 1
     ! { command -v systemd-detect-virt >/dev/null && systemd-detect-virt -cq; } || return 1
-    # The EFI variable: 4 bytes of attributes, then UTF-16 text.
-    read -r -d '' -a words < <({ [[ -r $LK_GA_EFI_OPTIONS ]] && tail -c +5 "$LK_GA_EFI_OPTIONS" | tr -d '\0'; echo; cat "$LK_CMDLINE"; } 2>/dev/null | tr -d '"') || true
+    # PID 1's copy of the EFI variable (one line), then the command line.
+    read -r -d '' -a words < <({ [[ -r $LK_GA_EFI_OPTIONS ]] && head -n 1 "$LK_GA_EFI_OPTIONS"; echo; cat "$LK_CMDLINE"; } 2>/dev/null | tr -d '"') || true
     for w in "${words[@]}"; do
         case $w in
         systemd.gpt_auto) on=yes ;;
@@ -815,7 +821,7 @@ lk_tab_names() {
 # in LK_GA_REFS: fstab, kdump, dracut, GRUB, the boot entries, a unit of
 # /etc/systemd/system), which the new name could break.
 lk_ga_volume() {
-    local name=$1 dev=$2 uuid=$3 new names cur old f hits
+    local name=$1 dev=$2 uuid=$3 new names cur old f hits pat p
     new=$(lk_ga_name "$dev") || return 0
     names=$(lk_tab_names "$LK_TAB" "$name" "$dev" "$uuid" "$new")
     if [[ $(grep -c . <<<"$names") -gt 1 ]]; then
@@ -829,8 +835,19 @@ lk_ga_volume() {
     if [[ $cur != - && $cur != "$new" ]]; then
         hits=$(tr -s '[:space:]' '\n' <"$LK_CMDLINE" 2>/dev/null | grep -F -e "$uuid" -e "/dev/mapper/$cur" | paste -s -d ' ' -)
         [[ -z $hits ]] || { echo "bad $hits on the command line names $cur, which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
+        # In the files, and in their paths (drop-in directories, .wants links,
+        # read as names, not followed): /dev/mapper/OLD, or OLD and the UUID
+        # as written or as unit names escape them (dashes as \x2d:
+        # systemd-cryptsetup@luks\x2d<UUID>.service, dev-mapper-....device).
+        pat=("/dev/mapper/$cur" "${cur//-/\\x2d}" "$uuid" "${uuid//-/\\x2d}")
         # shellcheck disable=SC2086
-        hits=$(grep -rlsF -e "/dev/mapper/$cur" -e "dev-mapper-${cur//-/\\x2d}" -e "$uuid" $LK_GA_REFS 2>/dev/null | paste -s -d ' ' -)
+        hits=$({
+            grep -rlsF "${pat[@]/#/-e}" $LK_GA_REFS
+            for p in "${pat[@]:1}"; do
+                p=${p//\\/\\\\}
+                find $LK_GA_REFS \( -name "*$p*" -o -lname "*$p*" \) -print
+            done
+        } 2>/dev/null | LC_ALL=C sort -u | paste -s -d ' ' -)
         [[ -z $hits ]] || { echo "bad $hits name the volume ($cur, or its UUID), which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
     fi
     echo "ok $new ${old:--}"
@@ -2214,8 +2231,8 @@ luks_adopt() {
             bad*) unhandled+=("${ga#bad }"); continue ;;
             ok*)
                 read -r _ ga ga_old <<<"$ga"
-                LK_GA_REN+=" $ga:$uuid:$ga_old"
-                lk_say "$LK_TAB's line for $dev is named $ga, systemd-gpt-auto-generator's name for it (it was ${ga_old/#-/none})"
+                # A rename only where crypttab had the volume by another name.
+                [[ $ga_old == - || $ga_old == "$ga" ]] || LK_GA_REN+=" $ga:$uuid:$ga_old:$dev"
                 ;;
             esac
         fi
@@ -2276,6 +2293,10 @@ luks_adopt() {
         return 0
     fi
     lk_say "family $family (initramfs: $gen): ${vol_list[*]}${own_list:+; own: ${own_list[*]}}"
+    for e in $LK_GA_REN; do
+        IFS=: read -r ga uuid ga_old dev <<<"$e"
+        lk_say "$LK_TAB's line for $dev is named $ga, systemd-gpt-auto-generator's name for it (it was $ga_old)"
+    done
 
     # The record first: D's and E's hooks copy it into the initramfs.
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$gen" "$fstype" "${vol_list[*]}" "${own_list[*]}" "")" || return 1
@@ -2402,7 +2423,7 @@ reason=$(lk_q "$6")
 EOF
     # Family S's crypttab lines renamed for gpt-auto (lk_ga_volume), each
     # NEW:UUID:OLD; only where there are any, so other records stay as they were.
-    [[ $1 != S || -z ${LK_GA_REN:-} ]] || echo "renamed=$(lk_q "${LK_GA_REN# }")"
+    [[ $1 != S || -z ${LK_GA_REN:-} ]] || echo "renamed=$(lk_q "$(for v in $LK_GA_REN; do echo "${v%:*}"; done | paste -s -d ' ' -)")"
 }
 
 # lk_files FAMILY GENERATOR FSTYPE: the script, hooks and drop-ins.

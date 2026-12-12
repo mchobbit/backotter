@@ -968,11 +968,24 @@ timeout. The user chose option A on 2026-12-12.
 - **Refusals.** The install is attended when the old name or the volume's
   UUID is used elsewhere, which the rename could break: the command line,
   fstab, kdump.conf, dracut's configuration, GRUB's defaults,
-  /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. It is also
-  attended when crypttab has more than one line for the volume.
+  /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. Both the
+  plain and the unit-name forms count (dashes escaped as `\x2d`), in the
+  files and in their path names (drop-in directories, `.wants` links). It
+  is also attended when crypttab has more than one line for the volume.
+- **A behaviour change.** Before this, a family S install whose /home-typed
+  partition fstab mounts as `/dev/mapper/luks-<UUID>` was adopted. It is
+  now family A (attended), because the rename would break that mount.
+  Mounts by file system UUID, as Anaconda writes them, are not affected.
+- **SystemdOptions.** It is read as `proc_cmdline_parse()` reads it: PID 1's
+  one-line copy, `/run/systemd/efivars/SystemdOptions-<vendor>` (v257's
+  efivars.c). PID 1 writes no copy under Secure Boot, so there only
+  /proc/cmdline counts.
 - **The record.** It lists the volume under its new name. It gains
-  `renamed='NEW:UUID:OLD ...'`, but only when there is one, so other records
-  stay byte for byte as before. `--luks-off` puts crypttab back from its
+  `renamed='NEW:UUID:OLD ...'` only when a line was actually renamed. A
+  line already named `home`, or no line at all (gpt-auto opened /home
+  alone, and adopt adds the line under that name), is no rename. The rename
+  is logged only once the install is family S. So other records stay byte
+  for byte as before. `--luks-off` puts crypttab back from its
   original.
 - **Unchanged.** Other families, early volumes, and family S volumes gpt-auto
   doesn't open are handled exactly as before.

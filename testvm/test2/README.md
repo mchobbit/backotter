@@ -21,10 +21,10 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 98 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 99 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
-| `GuestTest2All` | the graded audit: all 104 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2All` | the graded audit: all 105 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
 | `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
@@ -457,7 +457,8 @@ notes.  Defaults, overridable in classes.json policy.guest.run: `net_probe_urls`
 A known disk-heavy holt cell has a write allowance (holt/spec.json `write_allow`, a plain
 holt:GUEST cell only): its own bytes in each attempt (wear tags ht1:RUN:GUEST, ht1:RUN-r2:GUEST),
 up to the allowance, don't count toward that rule; what it writes over the allowance, and
-every other cell's bytes, do.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
+every other cell's bytes, do.  holt:kdelinux has 38 GB, est. from its HoltTest1 disk peaks (30.15
+and 30.08 GB, 2026-12-12), for the same reason.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
 (holt_disk_mode) and writes ~30 GB a run (29.57 and 29.98 GB measured, 2026-11-17), so
 without it any HoltTest2 with vanilla3 stopped every later start.  The stop's words and the
 report's budget line still give the true total, the line adding how much of it was allowed.
@@ -534,7 +535,7 @@ with every cell, fixture forks for BKO_GIT, both hosts' facts and seeded rows).
 ## Stand-ins until later pieces
 
 Until M1 affected.sh v1 serves the carry rule and any holt code change outside
-`plan_visible` reaches all 98 sources; until G2 a judge change makes cells due
+`plan_visible` reaches all 99 sources; until G2 a judge change makes cells due
 (`policy.judge_change`); until H3 `+close` is refused, variants run as runs of their
 own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 

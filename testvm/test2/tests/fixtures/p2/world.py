@@ -148,6 +148,13 @@ UEFI.add("kubuntu2604")
 NEW_GUESTS.add("kubuntu2604")
 PM["apt"] += " kubuntu2604"
 PM_OF["kubuntu2604"] = "apt"
+# kdelinux (2026-12-12, docs/design/kde-linux.md K8): SticTest2's (K6), GuestTest2's and a HoltTest2
+# source (1Obscure), UEFI; systemd-sysupdate (LINUX_PMS's sysupdate, above).
+GUESTS.append("kdelinux")
+UEFI.add("kdelinux")
+NEW_GUESTS.add("kdelinux")
+PM["sysupdate"] = "kdelinux"
+PM_OF["kdelinux"] = "sysupdate"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

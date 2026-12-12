@@ -20,7 +20,10 @@
 //! MBR's code and the gap's Limine stage 2 back byte for byte (`bko-holt
 //! boot-areas`, as Tiny Hat's), checks the restored kernel, initrd, sfs,
 //! limine.conf and BOOTX64.EFI against the dump, and keeps its log beside
-//! the working directory, never in the session.
+//! the working directory, never in the session.  For a dump of a running
+//! EasyOS it puts the working directory's two running flags back as a
+//! clean shutdown leaves them (`flags_cmd`: `.fsckme.flg` removed,
+//! `.XLOADED` false); an offline dump's are restored as they are.
 
 use super::commands::{Builder, Cmd, log_copy};
 use crate::easyos::{BOOTX64, ESP_AT, INITRD, LIMINE_CONF, TEMPWORK, UPPER};
@@ -148,6 +151,85 @@ pub(crate) fn lost_found_cmd(dir: &str, mark: &str) -> String {
     let m = super::shell_quote(mark);
     format!(
         "m={m}; [ -e \"$m\" ] || exit 0; d={d}; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$(stat -c %u:%g:%a \"$d\")\" = 0:0:700 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\"; elif [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"easyos: $d isn't mke2fs's empty lost+found: left\" >&2; fi; rm -f \"$m\""
+    )
+}
+
+/// Whether the dump is of a running EasyOS (boot.easyos.live): its
+/// snapshot then holds the running flags (`flags_cmd`).
+fn live(e: &Value) -> bool {
+    e.get("live") == Some(&Value::Bool(true))
+}
+
+/// Where `flags_cmd` keeps the times it puts back, in `RUN_DIR` (gone at a
+/// reboot; the format stage removes them, `easyos_flags_clear`): the
+/// working directory's (before `.fsckme.flg` goes) and `.XLOADED`'s
+/// (before it is written).
+pub(crate) fn flags_refs() -> [String; 2] {
+    [
+        format!("{RUN_DIR}/easyos-wkgdir-times"),
+        format!("{RUN_DIR}/easyos-xloaded-times"),
+    ]
+}
+
+/// The shell that puts the restored working directory DIR (SHOWN in
+/// messages: "easyos/", or "" for the partition's root) back as a clean
+/// shutdown leaves it, for a dump of a running EasyOS, whose snapshot holds
+/// its two running flags (the user's decision, 2026-12-12):
+/// - `.fsckme.flg` (rc.sysinit writes it at each boot; rc.shutdown removes
+///   it, unless it holds `REQUEST`, the shutdown menu's "reboot with a file
+///   system check"): removed, so the restored first boot is no boot after
+///   an improper shutdown (the initrd's init runs `e2fsck -p -f` for one,
+///   whose pass 3 makes the lost+found the source's ext4 hasn't).  One
+///   holding `REQUEST` is kept, as rc.shutdown keeps it.
+/// - `.XLOADED` (xwin writes `true` when X starts and `false`, no newline,
+///   when X exits cleanly; a start that finds `true` waits 30 seconds on
+///   its "X exited uncleanly" dialog): `true` written `false` in place, as
+///   xwin does (the same inode, mode, owner and xattrs).
+///
+/// Nothing else: a flag that isn't there, isn't a regular file, or holds
+/// anything else is left.  The working directory keeps its restored atime
+/// and mtime (`touch -r`, ns), and `.XLOADED` its own: nothing in EasyOS
+/// reads either flag's times, so the bytes are the only change.  Each step
+/// first saves the times it puts back in `flags_refs` and removes them
+/// last, so a boot stage run again (a resume) finds the flags already as
+/// they should be and puts back any times a stop in between left.  Prints
+/// what it did, each line beginning "easyos: running flag" (BackShot1's
+/// bs1-verify reads it in the restored load.log).
+pub(crate) fn flags_cmd(dir: &str, shown: &str) -> String {
+    let [dt, xt] = flags_refs();
+    flags_script(dir, shown, &dt, &xt)
+}
+
+/// `flags_cmd` with the times kept in DT and XT (the tests' own).
+fn flags_script(dir: &str, shown: &str, dt: &str, xt: &str) -> String {
+    let q = super::shell_quote;
+    format!(
+        r#"d={d}; s={s}; dt={dt}; xt={xt}
+mkdir -p -m 700 "${{dt%/*}}" || exit 1
+if [ ! -d "$d" ] || [ -L "$d" ]; then echo "easyos: $d isn't a directory: no running flag reset" >&2; exit 0; fi
+n=.fsckme.flg; f=$d/$n
+if [ -f "$f" ] && [ ! -L "$f" ]; then
+  if grep -q REQUEST "$f"; then echo "easyos: $s$n asks for a file system check at the next boot (REQUEST, the shutdown menu's): kept, as rc.shutdown keeps it"
+  else touch -r "$d" "$dt" && rm -f "$f" && echo "easyos: running flag $s$n removed, as rc.shutdown removes it (the restored first boot runs no e2fsck)" || exit 1
+  fi
+elif [ -e "$f" ] || [ -L "$f" ]; then echo "easyos: $s$n isn't a regular file: left" >&2
+fi
+if [ -e "$dt" ]; then touch -r "$dt" "$d" && rm -f "$dt" || exit 1; fi
+n=.XLOADED; x=$d/$n
+if [ ! -e "$xt" ] && [ -f "$x" ] && [ ! -L "$x" ] && [ "$(stat -c %s "$x")" = 4 ]; then
+  touch -r "$x" "$xt" || exit 1
+  [ "$(cat "$x"; echo .)" = true. ] || {{ touch -r "$xt" "$x"; rm -f "$xt"; }}
+fi
+if [ -e "$xt" ]; then
+  if [ -f "$x" ] && [ ! -L "$x" ]; then printf %s false > "$x" && touch -r "$xt" "$x" && rm -f "$xt" && echo "easyos: running flag $s$n true written false, as xwin writes it when X exits cleanly (no 30-second dialog at the restored first X start)" || exit 1
+  else rm -f "$xt"
+  fi
+fi
+"#,
+        d = q(dir),
+        s = q(shown),
+        dt = q(dt),
+        xt = q(xt),
     )
 }
 
@@ -320,6 +402,38 @@ impl Builder<'_> {
         })
     }
 
+    /// The format stage's command, for a dump of a running EasyOS: the
+    /// times `flags_cmd` saves (`flags_refs`) removed, so none an earlier
+    /// load left in this rescue boot is put on this restore's files.
+    pub(crate) fn easyos_flags_clear(&self) -> Option<Cmd> {
+        let e = of(&self.layout.v)?;
+        if !live(e) {
+            return None;
+        }
+        let [dt, xt] = flags_refs();
+        Some(
+            Cmd::new(&["rm", "-f", &dt, &xt])
+                .why("EasyOS: no times an earlier load saved for the running flags' reset (the boot stage's) are left"),
+        )
+    }
+
+    /// The boot stage's reset of the running flags (`flags_cmd`), for a
+    /// dump of a running EasyOS; None for an offline dump, whose flags (a
+    /// `.fsckme.flg` there is an unclean shutdown's, and EasyOS should check
+    /// its file system) are restored as they are.
+    fn easyos_flags(&mut self, e: &Value) -> Option<Cmd> {
+        if !live(e) {
+            return None;
+        }
+        let (at, dir) = (wkg_at(e)?, wkg_dir(e)?);
+        let shown = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let what = format!(
+            "EasyOS: dumped running, so the restored working directory's running flags are reset as a clean shutdown leaves them: {shown}.fsckme.flg removed (rc.sysinit's: else the restored first boot is one after an improper shutdown, and e2fsck -p -f makes a lost+found the source's ext4 hasn't), unless it asks for a check (REQUEST); {shown}.XLOADED's true written false in place (xwin's: else the restored first X start waits on its 30-second \"X exited uncleanly\" dialog); their times, the working directory's and every other file kept as the backup has them"
+        );
+        self.notes.push(what.clone());
+        Some(Cmd::new(&["sh", "-c", &flags_cmd(&format!("{}{at}/{dir}", self.opts.target).trim_end_matches('/'), &shown)]).why(what))
+    }
+
     /// The FAT's mount options for the restore: those of ownership and mode
     /// the source mounted it with, where it was mounted (FAT keeps neither),
     /// else "defaults" (EasyOS mounts it nowhere).
@@ -490,6 +604,10 @@ impl Builder<'_> {
                 .why("the restored working partition has the kernel, the initrd and the sfs the dump read (sizes and SHA-256s), the session's upper and an empty tempwork, and the FAT limine.conf and BOOTX64.EFI as they were")
                 .warns(),
         );
+        // A running EasyOS's flags, as a clean shutdown leaves them.
+        if let Some(c) = self.easyos_flags(e) {
+            out.push(c);
+        }
         // Limine's MBR code and the gap's stage 2, byte for byte.
         if let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) {
             let disk = s(a, "disk").unwrap_or_default();
@@ -598,6 +716,125 @@ mod tests {
         assert_eq!(wkg_at(of(&bad).unwrap()), None);
         let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "../x", "partitions": []}}}"#).unwrap();
         assert_eq!(wkg_dir(of(&bad).unwrap()), None);
+    }
+
+    /// The (atime, mtime) of P, in ns, and its inode.
+    #[cfg(target_os = "linux")]
+    fn times(p: &std::path::Path) -> (i64, i64, i64, i64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p).unwrap();
+        (m.atime(), m.atime_nsec(), m.mtime(), m.mtime_nsec(), m.ino())
+    }
+
+    /// Sets P's atime and mtime to SECS.123456789 (touch -d).
+    #[cfg(target_os = "linux")]
+    fn set_times(p: &std::path::Path, secs: u64) {
+        let o = std::process::Command::new("touch")
+            .args(["-h", "-d", &format!("@{secs}.123456789")])
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// A running EasyOS's snapshot: rc.sysinit's .fsckme.flg removed,
+    /// xwin's .XLOADED true written false in place (the same inode and
+    /// mode, its times kept), the working directory's times kept; a second
+    /// run (a resume) changes and prints nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn flags_reset_as_a_clean_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::testutil::Tree::new("easyos-flags");
+        let d = t.p("/wkg/easyos");
+        let (dt, xt) = (t.p("/run/dt"), t.p("/run/xt"));
+        let sh = || flags_script(&d.to_string_lossy(), "easyos/", &dt.to_string_lossy(), &xt.to_string_lossy());
+        t.file("/wkg/easyos/.fsckme.flg", "vda2,ext4,")
+            .file("/wkg/easyos/.XLOADED", "true")
+            .file("/wkg/easyos/vmlinuz", "k");
+        std::fs::set_permissions(t.p("/wkg/easyos/.XLOADED"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let x = t.p("/wkg/easyos/.XLOADED");
+        set_times(&x, 1_797_083_567);
+        set_times(&d, 1_797_083_529);
+        let (xb, db) = (times(&x), times(&d));
+        let (ok, out, err) = run(&sh());
+        assert!(ok && err.is_empty(), "{err}");
+        assert!(out.contains("easyos: running flag easyos/.fsckme.flg removed, as rc.shutdown removes it"), "{out}");
+        assert!(out.contains("easyos: running flag easyos/.XLOADED true written false"), "{out}");
+        assert!(!t.p("/wkg/easyos/.fsckme.flg").exists());
+        assert_eq!(times(&x), xb, "the same inode, its atime and mtime kept");
+        assert_eq!(std::fs::read(&x).unwrap(), b"false");
+        set_times(&x, 1_797_083_567);
+        assert_eq!(std::fs::metadata(&x).unwrap().permissions().mode() & 0o7777, 0o644);
+        assert_eq!(times(&d), db, "the working directory's times kept");
+        assert!(!dt.exists() && !xt.exists());
+        assert_eq!(std::fs::read(t.p("/wkg/easyos/vmlinuz")).unwrap(), b"k");
+        // Again (a resume): nothing to do, nothing said.
+        let (ok, out, err) = run(&sh());
+        assert!(ok && out.is_empty() && err.is_empty(), "{out}{err}");
+        assert_eq!((times(&x), times(&d)), (xb, db));
+    }
+
+    /// What isn't a running flag as rc.sysinit and xwin write them is left:
+    /// .fsckme.flg asking for a check (REQUEST, kept as rc.shutdown keeps
+    /// it), .XLOADED false, "true\n" or a link, a .fsckme.flg that is a
+    /// link; neither there: nothing said.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn flags_left_unless_the_running_ones() {
+        let t = crate::testutil::Tree::new("easyos-flags-left");
+        let sh = |d: &str| {
+            let d = t.p(d).to_string_lossy().into_owned();
+            flags_script(&d, "", &t.p("/run/dt").to_string_lossy(), &t.p("/run/xt").to_string_lossy())
+        };
+        t.file("/a/.fsckme.flg", "vda2,ext4,REQUEST").file("/a/.XLOADED", "false");
+        let (ok, out, err) = run(&sh("/a"));
+        assert!(ok && err.is_empty() && out.contains(".fsckme.flg asks for a file system check") && !out.contains("running flag"), "{out}{err}");
+        assert_eq!(std::fs::read(t.p("/a/.fsckme.flg")).unwrap(), b"vda2,ext4,REQUEST");
+        assert_eq!(std::fs::read(t.p("/a/.XLOADED")).unwrap(), b"false");
+        t.file("/b/.XLOADED", "true\n").file("/b/tgt", "true");
+        std::os::unix::fs::symlink(t.p("/b/tgt"), t.p("/b/.fsckme.flg")).unwrap();
+        let (ok, out, err) = run(&sh("/b"));
+        assert!(ok && out.is_empty() && err.contains(".fsckme.flg isn't a regular file: left"), "{out}{err}");
+        assert!(t.p("/b/.fsckme.flg").is_symlink() && std::fs::read(t.p("/b/.XLOADED")).unwrap() == b"true\n");
+        t.file("/c/tgt", "true");
+        std::os::unix::fs::symlink(t.p("/c/tgt"), t.p("/c/.XLOADED")).unwrap();
+        let (ok, out, err) = run(&sh("/c"));
+        assert!(ok && out.is_empty() && err.is_empty(), "{out}{err}");
+        assert_eq!(std::fs::read(t.p("/c/tgt")).unwrap(), b"true");
+        t.dir("/e");
+        let (ok, out, err) = run(&sh("/e"));
+        assert!(ok && out.is_empty() && err.is_empty(), "{out}{err}");
+        assert!(!t.p("/run/dt").exists() && !t.p("/run/xt").exists());
+    }
+
+    /// A stop between the steps, then the boot stage again: the times the
+    /// first run saved are put back (the flag already gone; .XLOADED
+    /// already false).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn flags_resume_puts_the_times_back() {
+        let t = crate::testutil::Tree::new("easyos-flags-resume");
+        let d = t.p("/wkg");
+        let (dt, xt) = (t.p("/run/dt"), t.p("/run/xt"));
+        let sh = || flags_script(&d.to_string_lossy(), "", &dt.to_string_lossy(), &xt.to_string_lossy());
+        t.file("/wkg/.XLOADED", "true").dir("/run");
+        let x = t.p("/wkg/.XLOADED");
+        set_times(&x, 1_797_083_567);
+        set_times(&d, 1_797_083_529);
+        let (xb, db) = (times(&x), times(&d));
+        // The first run stopped after .fsckme.flg's removal and after
+        // .XLOADED's write, before either's times were put back.
+        let o = std::process::Command::new("touch").arg("-r").arg(&d).arg(&dt).output().unwrap();
+        assert!(o.status.success());
+        let o = std::process::Command::new("touch").arg("-r").arg(&x).arg(&xt).output().unwrap();
+        assert!(o.status.success());
+        std::fs::write(&x, "false").unwrap();
+        set_times(&d, 1_800_000_000);
+        let (ok, out, err) = run(&sh());
+        assert!(ok && err.is_empty() && out.contains("running flag .XLOADED true written false"), "{out}{err}");
+        assert_eq!((times(&x), times(&d)), (xb, db));
+        assert!(!dt.exists() && !xt.exists());
     }
 
     /// Runs SCRIPT as root of a user namespace (`unshare -r`: the test's

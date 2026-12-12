@@ -729,7 +729,12 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let assemble = b.assemble();
     b.unrecognised_problems();
     let mut format = b.format();
-    // EasyOS: the mark that this format stage made the working ext4.
+    // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
+    // `flags_cmd`); then the mark that this format stage made the working
+    // ext4, last.
+    if let Some(c) = b.easyos_flags_clear() {
+        format.push(c);
+    }
     if let Some(c) = b.easyos_format_mark(&format) {
         format.push(c);
     }

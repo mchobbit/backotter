@@ -262,7 +262,27 @@ slot as they are. It is listed under "Other repo changes" and is not built.
 
 ## Rehearsal
 
-**Not run. It waits for the user's permission.**
+**PASS, 2026-12-12, on Chopin** (the fourth run; ISO sha256 checked, rescue
+image `backotter-live-linux-dev.20261209.f5c0310`, `cmp-run.sh --reserve 8 12`,
+logs in `chopin:/bkoscratch/mocaccino-wt/run{1..4}`). All three boots passed:
+the install took 390 s; GRUB asked on the serial console and the volume opened
+(slot 0); the layout, fstab, crypttab, key file, dracut conf, GRUB settings,
+ESP files, initramfs (`initramfs-vanilla-x86_64-6.18.65-mocaccino`, with the
+crypt module and crypttab), user and services matched; no unit failed;
+bs1-adopt recorded family A (GRUB's reason first, then dracut's) and a second
+run changed nothing; `bs1-verify --unlock` said `UNLOCK=attended`; the
+passphrase leaked nowhere. Whether the initramfs asks a second time is still
+unknown: the journal has no passphrase line and the typer types blind.
+
+What the earlier runs found, each fixed and committed:
+
+- Run 1: the squashfs has no `/sys`, so the live root's bind mount failed
+  (481855c1, which also accepts sshd_config's quoted `Include`, and checks
+  the initramfs was really remade).
+- Run 2: this OpenSSH's `sshd -T` prints `PermitRootLogin`, mixed case; the
+  rehearsals' check matched lower case only (32282433, all rehearsals).
+- Run 3: the free-port probe failed on the last boot's TIME_WAIT sockets
+  (8876102f, all rehearsals).
 
 ```
 mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]

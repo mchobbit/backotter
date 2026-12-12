@@ -418,6 +418,15 @@ per-hardware copies (2117013e) and what the desktop's start writes
 (628f920f). Logs: Bigfoot `~/backotter-work/easyos-a100/`. The A100 is
 left running the restored EasyOS.
 
+**A100 cycle with the running-flag reset (PASS 2026-12-12, 21:31):** bko-holt
+from 6af7035e (`holt-bin-flags2`, sha256 6085d491…; HoltTest1 eo5 PASS, 0
+differences), the same backup `easyos-7.5.3-20261212-192338`: plan, phase2,
+reboot, verify PASS; load's log says the snapshot's `.fsckme.flg` was removed
+and `.XLOADED` written false, the restored first boot ran no e2fsck, and the
+working partition's root has no lost+found, as the source's; compare 0
+unexpected (missing 1, added 20, changed 1019). Log: Bigfoot
+`~/backotter-work/easyos-a100/cycle3.log`.
+
 **bs1-qemu PASS (2026-12-12, czerny, os/easyos 1c195290, port 3170,
 `--reserve 8 6`):** run `easyos-7.5.3-20261212-135211`, repo 1.1G, one
 restore, PASS; compare: missing 0, added 3, changed 773, none unexpected.

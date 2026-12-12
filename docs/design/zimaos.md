@@ -335,6 +335,34 @@ lives), `command -v python3 findmnt lsblk blkid getfattr unsquashfs`,
 `zimaos-etc-overlay` from the 1.8.1 squashfs: does it compare inode or
 device numbers? That settles most of open question 6 without a restore.
 
+**Step 0 results (2026-12-12, rehearsal PASS on chopin with the Dec 12
+test image; records in chopin's `/bkoscratch/zimaos-step0`):**
+- **p7 and question 6, from zimaos-etc-overlay's source**
+  (`/usr/libexec/zimaos-etc-overlay`, Python, sha256 2dabcd51...). Its
+  `.etc-state/state.json` keeps the active generation's `upper_etc` inode
+  (27 here). At boot, `prepare` compares it with `upper_etc`'s inode; a
+  different one is taken as "offline rescue tools" replaced it: the upper
+  is adopted as a legacy generation and a new one is built, validated and
+  published (the path the seed takes on the first boot). So a file-level
+  restore of p7 always causes one rebuild on the first restored boot; a raw
+  p7 does not. It also hashes the squashfs's inode numbers
+  (`lower_identity`), which a raw p3 keeps.
+- **`/mnt/boot` (p1) is mounted read-write, `sync`,** for the whole run. A
+  live dump needs it remounted read-only (decision 3).
+- **p2 is a squashfs** (`casaos-kernel0`, 24 MiB), not ext4, and is not
+  mounted.
+- **`/var` is a tmpfs.** p7 also holds `var/lib/rauc` and
+  `var/lib/zerotier-one` (bind mounts of p7 subdirs). p8 holds `/DATA`,
+  `/var/lib/casaos_data` and binds of its hidden dirs: `.log` (`/var/log`),
+  `.docker`, `.casaos`, `.icewhale`, `.libvirt`, `.bluetooth`,
+  `.extensions`, `.crash/coredump`.
+- **Tools on ZimaOS:** python3, perl, rsync, getfattr/setfattr, unsquashfs,
+  sgdisk, sfdisk, efibootmgr, e2fsck, fsck.vfat, rauc. Decision 7 is moot:
+  BackShot1 needs no tools root.
+- zimaos-mark-good and zimaos-etc-overlay are not under those unit names
+  (`systemctl cat` found none); mark-good writes grubenv with
+  `grub-editenv` at the path in `/etc/rauc/system.conf`.
+
 bko-holt (`holt/src`; changes restore output, so approval plus an
 fsmeta/judge comparison):
 1. `zimaos.rs` (new). Detection live: os-release `ID=zimaos`, `/` a squashfs
@@ -352,7 +380,7 @@ fsmeta/judge comparison):
 2. p1-p6 raw, by name and fixed GUID, through `rawpart::mark_with` and a
    ZimaOS rule (`report.rs:2360`; `rule_for` and `MADE` unchanged). p1 raw
    though vfat (grubenv, GRUB files and the FAT serial byte for byte), p2
-   raw though ext4, p3 the squashfs, p4-p6 raw too (zeros stage sparse; a
+   (`casaos-kernel0`) a 24 MiB squashfs, not ext4 (step 0), p3 the squashfs, p4-p6 raw too (zeros stage sparse; a
    filled slot B is kept). No squashfs prober: the rule goes by name, so
    other systems' dumps don't change. **(restore output)**
 3. p7 and p8 as files, from where ZimaOS mounts them (`/mnt/overlay`,

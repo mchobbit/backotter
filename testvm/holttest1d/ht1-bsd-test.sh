@@ -21,7 +21,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel)
+want=(geli_provs sr_vols geli_fstab_mp onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put list_tree list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -503,6 +503,29 @@ rk ""; rc=$?
 chk "rescuer_kernel: no answer passes (the disk check is next), and says so" eval '((rc == 0)) && hasx "$R/logs/rescuer-kernel.txt" "rescuer_kernel: uname -v: (no answer)"'
 chk "ht1-bsd.sh: rescuer_ready runs rescuer_kernel for illumos, before the disks" grep -qxF '        rescuer_kernel || return 1' "$BSD"
 chk "ht1-bsd.sh: the illumos rescuer is omnios60" grep -qE '^ +PLAT=illumos RG=omnios60 ' "$BSD"
+
+# rescuer_fma (HT1-RESCUERFMA): the illumos rescuer's fault manager kept in
+# logs/rebuild-fma.txt, and a note when its console showed a ZFS fault.
+# sshk stubbed: it logs the script it was given and answers as fmdump would.
+# shellcheck disable=SC2329,SC2317
+sshk() { printf '%s\n' "$2" > "$R/fma-script"; echo "TIME CLASS"; echo "Dec 12 11:10:56.1 ereport.fs.zfs.io"; }
+fma() { rm -f "$R/report.txt" "$R/logs/rebuild-fma.txt" "$R/fma-script"; PLAT=$1 rescuer_fma key; }
+printf 'omnios60 console login: \nSUNW-MSG-ID: ZFS-8000-FD, TYPE: Fault, VER: 1, SEVERITY: Major\nEVENT-TIME: x\nSUNW-MSG-ID: ZFS-8000-FD, TYPE: Fault, VER: 1, SEVERITY: Major\n' > "$R/logs/rescuer-serial.log"
+fma illumos
+chk "rescuer_fma: the rescuer's answer is in logs/rebuild-fma.txt" hasx "$R/logs/rebuild-fma.txt" "Dec 12 11:10:56.1 ereport.fs.zfs.io"
+chk "rescuer_fma: it asks fmdump -eV for ZFS's reports, fmadm, the error kstats and the pools" eval 'for w in "fmdump -eV -c '"'"'ereport.fs.zfs.*'"'"'" "fmadm faulty" "kstat -p -c device_error" "kstat -p -m vioblk" "::memstat" "zpool status -v"; do grep -qF -- "$w" "$R/fma-script" || exit 1; done'
+chk "rescuer_fma: two FD faults on the console: one note that counts them" eval '[[ $(cat "$R/report.txt") == "note: the rescuer'"'"'s fault manager diagnosed a ZFS fault during the rebuild (ZFS-8000-FD x2): "* ]]'
+chk "rescuer_fma: a note, never a FAIL (the restored pool's health is judged in the verify phase)" eval '! grep -q "^FAIL" "$R/report.txt"'
+printf 'omnios60 console login: \n' > "$R/logs/rescuer-serial.log"
+fma illumos
+chk "rescuer_fma: a quiet console: kept all the same, no note" eval '[[ -s $R/logs/rebuild-fma.txt && ! -e $R/report.txt ]]'
+printf 'SUNW-MSG-ID: ZFS-8000-FD, TYPE: Fault\nSUNW-MSG-ID: ZFS-8000-GH, TYPE: Fault\n' > "$R/logs/rescuer-serial.log"
+fma illumos
+chk "rescuer_fma: two kinds, each counted" eval 'grep -qF "(ZFS-8000-FD x1, ZFS-8000-GH x1)" "$R/report.txt"'
+fma freebsd
+chk "rescuer_fma: not illumos: nothing asked, nothing kept" eval '[[ ! -e $R/fma-script && ! -e $R/logs/rebuild-fma.txt && ! -e $R/report.txt ]]'
+rm -f "$R/logs/rescuer-serial.log"
+chk "ht1-bsd.sh: phase_rebuild calls rescuer_fma right after it keeps load.log" eval 'grep -A1 -F "> \"\$R/logs/rebuild-load.log\"" "$BSD" | grep -qx " *rescuer_fma \"\$rkey\""'
 
 # ---- illumos' inactive boot environments (ht1-illumos-be.sh) ----------
 # (A file of functions only, so it is sourced.)  The layout: oi-1 booted with

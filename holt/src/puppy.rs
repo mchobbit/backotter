@@ -100,6 +100,10 @@ pub mod code {
     /// The partition is another system's installed root (`is_installed_root`)
     /// that also holds a frugal Puppy directory.
     pub const INSTALLED_ROOT: &str = "installed_root";
+    /// The ESP was read and has no `EFI/Puppy/bootx64.efi` (`SHIM`),
+    /// FrugalPup's shim, which the NVRAM entry load makes boots (the
+    /// user's decision, 2026-12-12: refused, not warned).
+    pub const NO_SHIM: &str = "no_shim";
 
     /// Warnings.
     pub const OTHER_MOUNT: &str = "other_mount";
@@ -107,7 +111,6 @@ pub mod code {
     pub const WORK_INDEX: &str = "work_index";
     pub const UNCLEAN: &str = "unclean";
     pub const DISTRO_FROM_NAME: &str = "distro_from_name";
-    pub const NO_SHIM: &str = "no_shim";
 }
 
 // ---- parsers ------------------------------------------------------------
@@ -950,7 +953,7 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
         said.refuse(code::ESP, format!("Puppy: the ESP {} couldn't be read, so what boots this install isn't known", f.esp.as_ref().map(name).unwrap_or_default()));
     }
     if esp.get("read") == Some(&Value::Bool(true)) && esp.get("shim") != Some(&Value::Bool(true)) {
-        said.warn(sys, code::NO_SHIM, format!("Puppy: the ESP has no {SHIM} (FrugalPup's shim for a fixed disk): the NVRAM entry load makes for it would boot nothing"));
+        said.refuse(code::NO_SHIM, format!("Puppy: the ESP {} has no {SHIM} (FrugalPup's shim for a fixed disk), which the NVRAM entry \"{NVRAM_LABEL}\" boots: restored, this install would get no NVRAM entry and boot nothing; put FrugalPup's UEFI boot files back on the ESP, then dump", f.esp.as_ref().map(name).unwrap_or_default()));
     }
     let psubdir = if m.live {
         m.pupstate

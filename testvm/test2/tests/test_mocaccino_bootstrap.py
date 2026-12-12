@@ -17,8 +17,11 @@ Runs on bash 3.2."""
 import os
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -86,7 +89,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "crypttab_line", "fstab_text", "crypttab_text", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_bases", "mocaccino_locale_gen_rewrite", "locale_conf_text",
              "vconsole_rewrite", "x11_keyboard_text", "dracut_luks_conf_text", "hosts_text", "kernel_version",
-             "exec_sequence"]
+             "sshd_includes_dropins", "exec_sequence"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -525,11 +528,126 @@ class Image(Base):
         self.assertEqual(self.out(f"exec_sequence {f}").strip(), quoted("EXEC_SEQUENCE"))
 
     def test_kernel_version(self):
+        # The ISO's own (MocaccinoOS-KDE-0.20261201.iso's rootfs.squashfs).
+        self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18.65-mocaccino"), "vanilla 6.18.65\n")
         self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18.67-mocaccino"), "vanilla 6.18.67\n")
         self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18-mocaccino"), "vanilla 6.18\n")
         for name in ("bzImage", "kernel-vanilla-aarch64-6.18.67-mocaccino", "kernel-vanilla-x86_64-6.18.67",
                      "vmlinuz-6.18.67", "kernel-vanilla-x86_64--mocaccino"):
             self.assertEqual(self.out(f"kernel_version {name}"), "", name)
+
+
+    def test_sshd_include(self):
+        # The ISO's sshd_config: its one active line is the Include, quoted.
+        for text, want in (('#Port 22\nInclude "/etc/ssh/sshd_config.d/*.conf"\n', 0),
+                           ("Include /etc/ssh/sshd_config.d/*.conf\n", 0),
+                           ('  Include  "/etc/ssh/sshd_config.d/*.conf"  \n', 0),
+                           ('#Include "/etc/ssh/sshd_config.d/*.conf"\n', 1),
+                           ('Include "/etc/ssh/other.d/*.conf"\n', 1),
+                           ('Include "/etc/ssh/sshd_config.d/*.conf\n', 1),
+                           ("PermitRootLogin no\n", 1)):
+            f = self.tmpfile(text)
+            rc, _, err = self.sh(f"sshd_includes_dropins {f}")
+            self.assertEqual(rc, want, (text, err))
+        self.assertIn('sshd_includes_dropins "$T/etc/ssh/sshd_config" || die', TEXT)
+
+
+# The top level of the ISO's rootfs.squashfs (unsquashfs -lls), its links
+# left out: no sys.
+SQUASHFS_TOP = "boot dev etc home media mnt opt proc root run tmp usr var".split()
+
+
+class Mounts(unittest.TestCase):
+    """The live root's and the target's mount points, with mount faked: it
+    stops on a mount point that isn't a directory."""
+
+    FAKE_MOUNT = 'mount() { local a; for a; do :; done; [[ -d $a ]] || { echo "mount point $a does not exist"; exit 32; }; }\n'
+
+    def test_live_mount_points_on_the_isos_top_level(self):
+        start = TEXT.index('mkdir -p "$L"/{dev,proc,sys,run,tmp}')
+        end = TEXT.index('\n', TEXT.index('mount --bind "$W/iso" "$L/tmp/mnt/device"'))
+        block = TEXT[start:end + 1]
+        self.assertLess(start, TEXT.index('mount --rbind /sys "$L/sys"'))
+        with tempfile.TemporaryDirectory() as t:
+            live = Path(t, "live")
+            for d in SQUASHFS_TOP:
+                (live / d).mkdir(parents=True)
+            Path(t, "iso").mkdir()
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nL={live} W={t}\n{self.FAKE_MOUNT}{block}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("mounted", r.stdout)
+            self.assertTrue((live / "sys").is_dir())
+            # Without the mkdir, the ISO's tree stops it as the first rehearsal
+            # stopped.
+            shutil.rmtree(live / "sys")
+            unmade = block.replace('mkdir -p "$L"/{dev,proc,sys,run,tmp}', ":")
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nL={live} W={t}\n{self.FAKE_MOUNT}{unmade}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("/sys does not exist", r.stdout)
+
+    def test_target_mount_points_made_first(self):
+        # The mount module's os.makedirs before each mount, /sys included,
+        # which the squashfs hasn't and unpackfs's rsync leaves in place.
+        start = TEXT.index('mount -t ext4 -o defaults "/dev/mapper/$MAP" "$T"')
+        end = TEXT.index('\n', TEXT.index('mount -t efivarfs'))
+        block = TEXT[start:end + 1]
+        with tempfile.TemporaryDirectory() as t:
+            tgt, live = Path(t, "target"), Path(t, "live")
+            tgt.mkdir()
+            (live / "run" / "lock").mkdir(parents=True)
+            # sysfs, faked: efivars is the kernel's, under the fresh /sys mount.
+            fake = self.FAKE_MOUNT + f'mkdir() {{ command mkdir "$@"; [[ $* != *"{tgt}/sys" ]] || command mkdir -p "{tgt}/sys/firmware/efi/efivars"; }}\n'
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nT={tgt} L={live} MAP=m ESP=/dev/x1\n{fake}{block}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for d in ("boot/efi", "dev", "proc", "run/lock", "sys"):
+                self.assertTrue((tgt / d).is_dir(), d)
+        rsync = TEXT[TEXT.index("live rsync -aHAXSr"):]
+        rsync = rsync[:rsync.index('"$TL"')]
+        self.assertNotIn("--delete", rsync)
+        for x in ("/proc/", "/sys/", "/dev/", "/run/", "/run/udev/", "/run/lock/", "/sys/firmware/efi/efivars/"):
+            self.assertIn(f"--exclude {x} ", rsync)
+
+
+class Tools(unittest.TestCase):
+    """What the script runs where: the live root's tools, the image's."""
+
+    def tools(self, start):
+        m = re.search(rf"^for t in ({start}[^;]*); do", TEXT, re.M | re.S)
+        self.assertTrue(m, start)
+        return m.group(1).replace("\\\n", " ").split()
+
+    def test_live_tools(self):
+        # unpackfs stops when the live system has no unsquashfs.
+        self.assertEqual(self.tools("sfdisk"), ["sfdisk", "mkfs.fat", "mkfs.ext4", "cryptsetup", "rsync", "unsquashfs",
+                                                "mkswap", "systemd-machine-id-setup", "python3"])
+
+    def test_image_tools(self):
+        got = self.tools("luet")
+        for t in ("luet", "mocaccino-dracut", "dracut", "lsinitrd", "grub-install", "grub-mkconfig", "efibootmgr",
+                  "locale-gen", "env-update", "chpasswd", "getent", "cryptsetup", "systemctl", "ssh-keygen"):
+            self.assertIn(t, got)
+        code = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        for t in re.findall(r"\bin_root ([a-z][a-z0-9.-]+)", code):
+            if t not in ("sh", "rm", "ln", "chown", "id", "hwclock"):
+                self.assertIn(t, got, t)
+
+    def test_initramfs_rebuilt_not_the_live_one(self):
+        # The live initramfs has mocaccino-dracut's very name: its sum, taken
+        # before the luet uninstall, must differ from the result's.
+        taken = TEXT.index('live_initramfs=$(sha256sum 2>/dev/null <"$T$INITRAMFS"')
+        self.assertLess(taken, TEXT.index("luet_rm kernel/mocaccino-lts-initramfs"))
+        checked = TEXT.index('[[ $(sha256sum <"$T$INITRAMFS" | cut -d\' \' -f1) != "$live_initramfs" ]] ||')
+        self.assertLess(TEXT.index("in_root mocaccino-dracut --rebuild-all --force"), checked)
+        self.assertLess(checked, TEXT.index("in_root lsinitrd -m"))
+
+    def test_rehearsal_initramfs_check(self):
+        # /boot/Initrd (the ISO's link to the live initramfs's name) may stay:
+        # the rebuilt image is told by its crypttab.
+        self.assertNotIn("test ! -e /boot/Initrd", QTEXT)
+        self.assertIn('lsinitrd "$i" | grep -qE "(^|[[:space:]])etc/crypttab$"', QTEXT)
 
 
 class Passphrase(Base):
@@ -573,6 +691,25 @@ class Scripts(unittest.TestCase):
         self.assertIn("mocaccino-bootstrap.sh $SERIAL", QTEXT)
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", QTEXT)
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", TEXT)
+
+    def test_sshd_T_match_is_case_blind(self):
+        # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
+        # (rehearsal): the keyword matches in any case, the line still whole;
+        # the same for every rehearsal with this check.
+        cases = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
+                 ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
+                 ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
+                 ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1))
+        pat = re.compile(r"""check "sshd -T: [^"]*" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"$""", re.M)
+        seen = []
+        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
+            for flags, rx in pat.findall(q.read_text()):
+                seen.append(q.name)
+                self.assertIn("x", flags, q.name)
+                for line, want in cases:
+                    r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
+                    self.assertEqual(r.returncode, want, f"{q.name}: {line}")
+        self.assertIn(QEMU.name, seen)
 
 
 def exe(path, text):
@@ -649,6 +786,66 @@ class Guards(unittest.TestCase):
                 self.assertNotRegex(other.read_text(), rf"^PORT=\$\{{\d:-{port}\}}", other.name)
         self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
 
+    def test_rehearsal_port_probe_passes_time_wait_not_a_listener(self):
+        """Every rehearsal's free-port probe, run as its vm() runs it: a port
+        whose last boot left TIME_WAIT sockets (its ssh sessions through the
+        forward; QEMU's own listener sets SO_REUSEADDR and binds past them)
+        is free, a port with a listener on it (another VM's forward, which
+        sets SO_REUSEADDR too) is taken.  Mocaccino's third boot died on the
+        first before the probe set SO_REUSEADDR."""
+        probe = re.compile(r"""^\s*python3 -c '([^']*)' "\$PORT" 2>/dev/null \|\|\n\s*die "127\.0\.0\.1:\$PORT is taken \(another session's VM\?\)""", re.M)
+        probes = {}
+        for q in sorted((TESTVM / "realworld").glob("*-bootstrap-qemu.sh")):
+            text = q.read_text()
+            if "is taken (another session's VM?)" in text:
+                m = probe.findall(function("vm", text))
+                self.assertEqual(len(m), 1, q.name)
+                probes[q.name] = m[0]
+        self.assertIn(QEMU.name, probes)
+
+        def free(code, port):
+            return subprocess.run([sys.executable, "-c", code, str(port)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=30).returncode == 0
+
+        def listener():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            return s, s.getsockname()[1]
+
+        # A listener, in another process, as another session's QEMU.
+        held = subprocess.Popen([sys.executable, "-c",
+            "import socket, sys; s = socket.socket(); "
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+            "s.bind(('127.0.0.1', 0)); s.listen(); "
+            "print(s.getsockname()[1], flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(held.stdout.readline())
+            for name, code in probes.items():
+                self.assertFalse(free(code, port), f"{name}: a listener on the port")
+        finally:
+            held.stdin.close()
+            held.wait(timeout=30)
+
+        # TIME_WAIT only: the server side closes first, as sshd's end of a
+        # forwarded session does through QEMU.
+        lst, port = listener()
+        cli = socket.create_connection(("127.0.0.1", port))
+        acc, _ = lst.accept()
+        acc.close()
+        time.sleep(0.2)
+        cli.close()
+        lst.close()
+        time.sleep(0.2)
+        if sys.platform.startswith("linux"):
+            # The fixture holds: the probe without SO_REUSEADDR fails here.
+            self.assertFalse(free('import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))', port))
+        for name, code in probes.items():
+            self.assertTrue(free(code, port), f"{name}: only TIME_WAIT on the port")
+
 
 class RehearsalBs1(unittest.TestCase):
     """The rehearsal's BackShot1 phases, as text: the fake mybig512, the
@@ -687,8 +884,9 @@ class RehearsalBs1(unittest.TestCase):
         pat = r.stdout.strip()
         fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
         # bs1-luks's reason: lk_grub_luks puts GRUB's first.  (Its dracut
-        # branch would say family S here: lk_current_image doesn't know
-        # mocaccino-dracut's initramfs name; docs/design/mocaccino.md.)
+        # branch adds its own family-A reason after it: lk_current_image
+        # finds mocaccino-dracut's image, which has no systemd module;
+        # docs/design/mocaccino.md.)
         grub = ("GRUB asks for the passphrase of " + MAP + " before Linux: /boot is inside LUKS"
                 " (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)")
         rec = f"family=A\ngenerator=dracut\nvolumes=''\nreason='{grub}'\n"
@@ -705,14 +903,15 @@ class RehearsalBs1(unittest.TestCase):
         # What docs/design/mocaccino.md says BackShot1 does with this install:
         # GRUB opening /boot from LUKS is attended (lk_grub_luks, its reason
         # first), and the cycle refuses an attended run.  lk_current_image
-        # doesn't know /boot/initramfs-vanilla-x86_64-K, so the dracut
-        # branch can't be what makes it attended.
+        # knows mocaccino-dracut's /boot/initramfs-vanilla-x86_64-K too, so
+        # the dracut branch says family A as well (its image has no systemd
+        # module: test_bs1_mocaccino.py).
         luks = (BS1 / "bs1-luks").read_text()
         self.assertIn("lk_grub_luks", luks)
         self.assertIn('unhandled=("$(grub_luks_reason "$g")" ${unhandled[@]+"${unhandled[@]}"})', luks)
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
         img = re.search(r"^lk_current_image\(\) \{.*?^\}", luks, re.M | re.S).group(0)
-        self.assertNotIn("initramfs-vanilla", img)
+        self.assertIn('"${LK_CUR_ROOT-}/boot/initramfs-"*"-$(uname -m)-$k"', img)
         self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):

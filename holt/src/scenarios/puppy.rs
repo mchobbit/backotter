@@ -28,8 +28,16 @@ fn grub_cfg(uuid: &str) -> String {
 }
 
 /// The ESP FrugalPup makes (FAT, volume id E5B1-0001, no label): shim and
-/// GRUB in EFI/Puppy, the removable copy, /grub.cfg.
-fn esp(uuid: &str) -> Vec<u8> {
+/// GRUB in EFI/Puppy (without SHIM: no EFI/Puppy/bootx64.efi), the
+/// removable copy, /grub.cfg.
+fn esp(uuid: &str, shim: bool) -> Vec<u8> {
+    let mut puppy = vec![
+        file("grubx64.efi", "MZgrub"),
+        file("grub.cfg", "source /grub.cfg\n"),
+    ];
+    if shim {
+        puppy.insert(0, file("bootx64.efi", "MZshim"));
+    }
     fat16(
         32768,
         0xe5b1_0001,
@@ -38,14 +46,7 @@ fn esp(uuid: &str) -> Vec<u8> {
             dir(
                 "EFI",
                 vec![
-                    dir(
-                        "Puppy",
-                        vec![
-                            file("bootx64.efi", "MZshim"),
-                            file("grubx64.efi", "MZgrub"),
-                            file("grub.cfg", "source /grub.cfg\n"),
-                        ],
-                    ),
+                    dir("Puppy", puppy),
                     dir("BOOT", vec![file("BOOTX64.EFI", "MZshim")]),
                 ],
             ),
@@ -57,6 +58,11 @@ fn esp(uuid: &str) -> Vec<u8> {
 /// puppy-bootstrap.sh's disk, shrunk: GPT, p1 the ESP, p2 the ext4 (no
 /// labels); MORE: a third partition (ext4) besides.
 fn disk(more: bool) -> Vec<u8> {
+    disk_with(more, true)
+}
+
+/// `disk`, the ESP with FrugalPup's shim or (SHIM false) without.
+fn disk_with(more: bool, shim: bool) -> Vec<u8> {
     let mut img = vec![0u8; 40960 * 512];
     let mut parts = vec![
         (ESP, ESP_PARTUUID, 2048, 34815, 0, ""),
@@ -73,7 +79,7 @@ fn disk(more: bool) -> Vec<u8> {
             parts,
         },
     );
-    put(&mut img, 2048, &esp(SAVE_UUID));
+    put(&mut img, 2048, &esp(SAVE_UUID, shim));
     put(&mut img, 34816, &ext4_with("", SAVE_UUID));
     if more {
         put(&mut img, 36864, &ext4_with("", "0a1b2c3d-1111-4222-8333-444455557777"));
@@ -102,14 +108,18 @@ fn frugal_files(t: &Tree, base: &str) {
 /// nowhere, /etc/fstab empty, os-release bdrv's (ID=debian); /run a
 /// directory of the overlay (of the save layer), no tmpfs.
 fn live_tree(mode: u32, more: bool) -> Tree {
+    live_tree_on(mode, more, &disk(more))
+}
+
+/// `live_tree` on the disk image IMG.
+fn live_tree_on(mode: u32, more: bool, img: &[u8]) -> Tree {
     let t = Tree::new("scn-puppy");
-    let img = disk(more);
-    t.disk("vda", "254:0", &img, 512)
-        .partition("vda", "vda1", "254:1", 1, 2048, 32768, &img)
-        .partition("vda", "vda2", "254:2", 2, 34816, 2048, &img)
+    t.disk("vda", "254:0", img, 512)
+        .partition("vda", "vda1", "254:1", 1, 2048, 32768, img)
+        .partition("vda", "vda2", "254:2", 2, 34816, 2048, img)
         .file("/sys/block/vda/device/model", "");
     if more {
-        t.partition("vda", "vda3", "254:3", 3, 36864, 2048, &img);
+        t.partition("vda", "vda3", "254:3", 3, 36864, 2048, img);
     }
     let save = format!("/initrd/mnt/dev_save/{PSUB}/dpupt64wsave");
     t.file(
@@ -610,4 +620,49 @@ fn puppy_load_refusals() {
         "{:?}",
         b.problems
     );
+}
+
+/// No EFI/Puppy/bootx64.efi on the ESP (FrugalPup's shim, which the NVRAM
+/// entry boots; the removable copy still there): refused at dump, live and
+/// offline (`no_shim`, the user's decision 2026-12-12), and at load, also
+/// for a dump that didn't refuse it (an older bko-holt's, which warned).
+#[test]
+fn puppy_no_shim_refused() {
+    use crate::load::Stage;
+    let (v, refused) = live_run(&live_tree_on(12, false, &disk_with(false, false)));
+    let r = refused.unwrap_or_else(|| panic!("not refused: {}", pp(&v).pretty()));
+    assert!(r.contains("has no EFI/Puppy/bootx64.efi") && r.contains("Puppy Linux - Grub2"), "{r}");
+    assert_eq!(codes(&v, "refusal_codes"), [code::NO_SHIM]);
+    assert!(codes(&v, "warning_codes").is_empty(), "{:?}", codes(&v, "warning_codes"));
+    assert_eq!(pp(&v).at(&["esp", "shim"]), Some(&Value::Bool(false)));
+    let b = plan_of(&v, &[]);
+    assert!(
+        b.problems
+            .iter()
+            .any(|p| p.starts_with("the dump refused this system: Puppy: the ESP vda1 has no EFI/Puppy/bootx64.efi")),
+        "{:?}",
+        b.problems
+    );
+    // Offline (dump --disk).
+    let t = offline_tree();
+    t.file("/dev/vdb", disk_with(false, false));
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-11T00:00:00Z")
+        .unwrap_err();
+    assert!(e.contains("the ESP vdb1 has no EFI/Puppy/bootx64.efi"), "{e}");
+    // A dump with no refusal but esp.shim false: load refuses it too, and
+    // makes no NVRAM entry, even with --no-nvram.
+    let (mut v, _) = live_run(&live_tree(12, false));
+    *v.at_mut(&["boot", "puppy", "esp", "shim"]).unwrap() = Value::Bool(false);
+    for extra in [&[][..], &["--no-nvram"][..]] {
+        let b = plan_of(&v, extra);
+        assert!(
+            b.problems
+                .iter()
+                .any(|p| p.starts_with("Puppy: the dump says the source's ESP had no EFI/Puppy/bootx64.efi")),
+            "{extra:?}: {:?}",
+            b.problems
+        );
+        assert!(!stage_text(&b, Stage::Boot).contains("efibootmgr"), "{extra:?}");
+    }
 }

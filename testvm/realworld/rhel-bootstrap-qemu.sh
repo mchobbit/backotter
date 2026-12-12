@@ -194,7 +194,10 @@ vm() {      # vm NAME [rescue|anaconda|drive]: starts QEMU in the background
     # The monitor, for the keyboard (type-luks-passphrase.py), and QMP, for
     # screendumps.
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
-    python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
+    # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
+    # sessions through the forward) are no conflict, as they are none to
+    # QEMU's forward; a listening socket (another VM's forward) still is.
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none -no-reboot \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
@@ -400,7 +403,7 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: $(want_record "$uuid")" grep -qxF "$(want_record "$uuid")" "$W/luks-record.txt"

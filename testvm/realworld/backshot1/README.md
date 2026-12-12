@@ -32,6 +32,11 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 ## Before a run
 
 - `bko-holt` must have `dump --only-disk`.
+- The controller is the user's Mac or a Linux machine (Bigfoot).  On Linux it
+  needs libarchive's tar (`bsdtar`, Debian's `libarchive-tools`: `stage`'s
+  stream; GNU tar lacks its options), `ping` (`iputils-ping`), and `arp`
+  (`net-tools`; `find-rescue` adds `/usr/sbin` to PATH for it) or, without it,
+  `ip neigh` (`iproute2`), and mDNS for `thinkpad.local` (avahi, nss-mdns).
 - `make-keys`, once, on the controller, makes BackShot1's own keys in
   `~/.ssh/backshot1`: a login key, and one fixed host key that every install and
   the stick present, pinned under the name `bs1-thinkpad`.  So a reinstall never
@@ -195,9 +200,11 @@ The tree is mounted at `/run/bs1-src` and backed up as `/mnt/bs1-src`
 `find-rescue` tries every address the controller's ARP cache has for each of
 the laptop's MACs (two USB Ethernet adapters and the onboard port), since
 stale entries for the same MAC stay there, and macOS's `arp` writes
-`00:e0:...` as `0:e0:...`.  Only the address that is an unlocked rescue stick
-with the internal disk's serial wins, and only that one is saved for `plan`
-and `phase2`.  It pings the network of the installed system's wired adapter
+`00:e0:...` as `0:e0:...` (on Linux, net-tools' `arp -an`, else `ip neigh`).
+Its ping waits 700 ms an address on macOS (`-W 700 -t 1`) and a second on
+Linux (`-W 1 -w 1`: there -W is seconds and -t the TTL).  Only the address
+that is an unlocked rescue stick with the internal disk's serial wins, and
+only that one is saved for `plan` and `phase2`.  It pings the network of the installed system's wired adapter
 (the one with one of those MACs), as `to-stick` saw it: the whole subnet down
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
@@ -1675,6 +1682,41 @@ data pool, no LUKS, UEFI): debian-12-20261125-170305 restored and booted
 hostname and the paths above that adopt had written.  The restored system,
 adopted again and rebooted, answers as `thinkpad.local` with the fixed key,
 and passes the preflight.
+
+## Puppy Linux: a frugal install, PUPMODE 12
+
+Puppy Linux (docs/design/puppy.md; TrixiePup64 Wayland) is a frugal install.
+The ESP is p1. The ext4 at `/initrd/mnt/dev_save` holds:
+- the kernel, the initrd and the sfs files;
+- the save folder, whose `upper/` is the running overlay's upper.
+
+os-release says Debian (bdrv's). BackShot1 knows Puppy by
+`/etc/rc.d/PUPSTATE` (`is_puppy` in bs1-common), and bko-holt dumps it only
+in PUPMODE 12.
+
+**The tree.** The tree is the layout's: the save partition as mounted, and
+the ESP at `/run/puppy/esp`. Nothing mounts the ESP, so phase 1 mounts it
+read-only as the dump's hint says. The tree is never the merged `/`. The
+root-on-disk checks are of `/initrd/mnt/dev_save`.
+
+**Nothing in the save layer.** Puppy's `/run` is a plain directory in the
+save layer. So `TREE` and `RO_MOUNTS` are each a private tmpfs
+(`puppy_scratch`), and drop_tree unmounts them and removes the mount points.
+
+**Adopt.** puppy-bootstrap.sh sets up SSH, mDNS, the firewall rules and the
+host name offline. `bs1-adopt` installs and changes nothing on Puppy. It
+only checks that setup (`puppy_check`) and names what isn't so.
+
+**The boot and the manifest.** The boot is over when rc.services is
+(`rc.services-finished`). bs1-manifest matches the upper as `/` and expects
+only Puppy's own churn:
+- `fsckme.flg`;
+- the machine-ids, `tmp`, `initrd/`, and the pid files in `run/` and
+  `var/run/`;
+- `run/backshot1.boot`;
+- the save folder's `work/`, which load restores empty (bs1-restore takes
+  its removals out of the diff's count too);
+- load's log at `/initrd/mnt/dev_save/bko-holt`.
 
 ## Keeping a library of backups
 

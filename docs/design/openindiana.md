@@ -430,6 +430,20 @@ Test2's cells are planned and ready: `t2 plan` lists `stic:oi2610`,
     at the end of the rebuild, and no load step reported an error. Booted
     again, the counters were 0 and there were no data errors. It wasn't
     seen again and is unexplained, likely transient I/O on a busy Chopin.
+  - **Seen again 2026-12-12** (t2h-20261212T1054-747b, cinqcent, kept in
+    its /bkoscratch): two FD faults 49 s into load's restore stage, the
+    new pool's vdev label `degraded=1, aux_state=err_exceeded`, health
+    FAIL and judge's 2 fields (that `aux_state` and `health`), every file
+    agreeing. Not Chopin's load: the host logged no I/O error and no OOM,
+    and the same single FD fault (on a vdev other than the new pool's,
+    whose pool then passed) was on the consoles of 6 of 45 oi2610
+    rebuilds kept on 5 hosts, always 30-200 s into restore, and of none of
+    39 omnios60 ones (their restores are 2.7-4.1 GiB, oi2610's 9.6). The
+    errors arise in the rescuer; which errno and vdev weren't kept (its
+    overlay goes when it stops). ht1-bsd.sh's `rescuer_fma` now keeps
+    `fmdump -eV`, `fmadm faulty`, the error and vioblk kstats and
+    `::memstat` in `logs/rebuild-fma.txt` for every illumos rebuild, and
+    notes the fault in the report (HT1-RESCUERFMA).
 - **`+img`, from the rescue image** `backotter-live-illumos-dev.20261116.352eac3`:
   bko-holt 0.2.6 at holt-bin 1628af3, rel9.
   - It was pinned under a private `T2_HOST_ROOT=/bkoscratch/oi-pin`, so

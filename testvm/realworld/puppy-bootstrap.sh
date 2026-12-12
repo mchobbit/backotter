@@ -510,8 +510,8 @@ in_root ssh-keygen -A >/dev/null
 mkdir -p -m 755 "$R/run/sshd"
 in_root /usr/sbin/sshd -t || die "sshd -t refuses the configuration"
 in_root /usr/sbin/sshd -T >"$W/sshd-T.txt" 2>&1 || true
-grep -qxE 'permitrootlogin (without-password|prohibit-password)' "$W/sshd-T.txt" &&
-    grep -qx 'passwordauthentication no' "$W/sshd-T.txt" || die "sshd -T: root isn't key-only"
+grep -qixE 'permitrootlogin (without-password|prohibit-password)' "$W/sshd-T.txt" &&
+    grep -qix 'passwordauthentication no' "$W/sshd-T.txt" || die "sshd -T: root isn't key-only"
 # TCP wrappers: sshd from the network, Puppy's own lines kept, hosts.deny
 # untouched (written through the overlay, so the save layer has it).
 hosts_allow_text <"$R/etc/hosts.allow" >"$W/hosts.allow"
@@ -574,7 +574,7 @@ dumpe2fs -h "$DATA" 2>/dev/null | grep -i '^Filesystem features:'
 sed -n '/^menuentry "Puppy/,/^}/p' "$E/grub.cfg" | grep -E '^\s*(menuentry|linux|initrd) '
 find "$E" -type f | sed "s|^$E||" | sort
 efibootmgr -v | grep -Ev '^ +(dp|data):' || true
-grep -E '^(permitrootlogin|passwordauthentication|port) ' "$W/sshd-T.txt"
+grep -iE '^(permitrootlogin|passwordauthentication|port) ' "$W/sshd-T.txt"
 ssh-keygen -lf "$R/etc/ssh/ssh_host_ed25519_key.pub" 2>/dev/null || cat "$R/etc/ssh/ssh_host_ed25519_key.pub"
 
 step "unmounting"

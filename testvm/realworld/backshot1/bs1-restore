@@ -465,6 +465,20 @@ if grep -qE '^-    "\.bko-holt[/"]' "$ATTEMPT/diff.txt"; then
         say "$raw_gone of the diff's removals are the raw partitions' images and /.bko-holt/rawpart, which load wrote back to their partitions, not files"
     fi
 fi
+# Puppy (docs/design/puppy.md): load restores the save folder's work/
+# empty (holt's puppy_restore_globs: overlayfs's scratch, which it wants
+# empty at mount; its boot stage checks it is), so the diff lists what the
+# backup had under it as removed.  Those only: under the save folder that
+# boot.puppy names, below the ext4 at initrd/mnt/dev_save.
+puppy_work=$(python3 -c 'import json, sys; print((((json.load(open(sys.argv[1])).get("boot") or {}).get("puppy") or {}).get("save") or {}).get("path") or "")' "$RUN/layout.json" 2>/dev/null) || puppy_work=
+if [[ -n $puppy_work ]]; then
+    puppy_work="initrd/mnt/dev_save/${puppy_work#/}/work/"
+    work_gone=$(awk -v p="-    \"$puppy_work" 'index($0, p) == 1 { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+    if [[ $work_gone -gt 0 ]]; then
+        changes=$((changes - work_gone))
+        say "$work_gone of the diff's removals are under Puppy's /$puppy_work, which load restores empty (overlayfs's scratch), not differences"
+    fi
+fi
 # A reformatted btrfs's snapshots and aliases, which the restore left out (load's
 # restore.globs, !DIR/** each): the backup has their files, the new filesystem
 # can't hold them, so the diff lists each as removed.  Only under --reformat: a

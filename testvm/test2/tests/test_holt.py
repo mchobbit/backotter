@@ -2226,5 +2226,70 @@ class Ht1BootState(unittest.TestCase):
         self.assertIn('bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"', self.HT1)
 
 
+class Ht1BootStateS6(unittest.TestCase):
+    """ht1.sh's BOOTSTATE under s6, over a stand-in /proc and stub s6-rc, ps and sleep: it waits while the
+    boot's s6-rc change runs and then while Artix's network-detection shell_up does, which brings the
+    network bundle (mount-net) up by a second s6-rc change after the first has ended
+    (t2h-20261212T0744-5429 choubox: "down mount-net" on the restored side only)."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    SHELL_UP = "sh /etc/s6/sv/network-detection/shell_up"
+
+    def run_s6(self, rc_ticks, up_ticks, other=()):
+        """BOOTSTATE's output and stderr: an s6-rc process for RC_TICKS sleeps, shell_up for UP_TICKS;
+        mount-net down until shell_up ends; OTHER, more lines ps shows all along."""
+        for x in ("rc-status", "dinitctl"):
+            if shutil.which(x):
+                self.skipTest(f"{x} on this machine's PATH")
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "proc/77", "run"):
+                os.makedirs(os.path.join(d, x))
+            with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                f.write("s6-svscan\n")
+            if rc_ticks:
+                with open(os.path.join(d, "proc/77/comm"), "w") as f:
+                    f.write("s6-rc\n")
+            with open(os.path.join(d, "tick"), "w") as f:
+                f.write("0\n")
+            ps_lines = "".join(f"echo '{x}'; " for x in ("s6-svscan -s -c 1000 /run/service",) + tuple(other))
+            stubs = {
+                "s6-rc": f't=$(cat {d}/tick); [ "$1 $2" = "-da list" ] || exit 1; echo dbus-log; [ "$t" -ge {up_ticks} ] || echo mount-net',
+                "ps": f't=$(cat {d}/tick); {ps_lines}[ "$t" -ge {up_ticks} ] || echo "{self.SHELL_UP}"',
+                "sleep": f't=$(($(cat {d}/tick) + 1)); echo $t >{d}/tick; [ $t -lt {rc_ticks} ] || rm -f {d}/proc/77/comm'}
+            for n, body in stubs.items():
+                p = os.path.join(d, "bin", n)
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\n" + body + "\n")
+                os.chmod(p, 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run(["sh", "-c", text], capture_output=True, text=True,
+                               env={"PATH": f"{d}/bin:/usr/bin:/bin:/usr/sbin:/sbin"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.splitlines(), r.stderr
+
+    def test_settled(self):
+        self.assertEqual(self.run_s6(0, 0), (["s6", "down dbus-log"], ""))
+
+    def test_waits_for_the_boots_change(self):
+        self.assertEqual(self.run_s6(3, 0), (["s6", "down dbus-log"], "bootstate: waited 3 s for s6-rc\n"))
+
+    def test_waits_for_network_detection_after_it(self):
+        # the default change over at tick 2, the network bundle's at 5: mount-net is up by then
+        self.assertEqual(self.run_s6(2, 5), (["s6", "down dbus-log"], "bootstate: waited 5 s for s6-rc\n"))
+        self.assertEqual(self.run_s6(0, 4), (["s6", "down dbus-log"], "bootstate: waited 4 s for s6-rc\n"))
+
+    def test_a_network_that_never_comes_is_still_seen(self):
+        # shell_up past the 300 s cap (its own is 60 s): mount-net is read as it is, down
+        self.assertEqual(self.run_s6(0, 400), (["s6", "down dbus-log", "down mount-net"], "bootstate: waited 300 s for s6-rc\n"))
+
+    def test_only_the_helper_itself_counts(self):
+        # the probe's own shell (ssh's bash -c) names the path in its arguments; so may an editor
+        out = self.run_s6(0, 0, other=(f"bash -c if [ -d /run/systemd/system ]; then ... {self.SHELL_UP} ...",
+                                       f"vi {self.SHELL_UP}"))
+        self.assertEqual(out, (["s6", "down dbus-log"], ""))
+
+
 if __name__ == "__main__":
     unittest.main()

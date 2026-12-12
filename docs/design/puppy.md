@@ -7,8 +7,16 @@ internal NVMe, Secure Boot off) from the rescue stick. It leaves the frugal
 install that Puppy's own FrugalPup makes with its defaults, plus a save
 folder made ahead so the first boot is PUPMODE 12 with nothing asked.
 `puppy-bootstrap-qemu.sh` rehearses it in QEMU. Unit tests are in
-`testvm/test2/tests/test_puppy_bootstrap.py`. Neither has run on a KVM host
-or the laptop yet: the rehearsal waits for the user's go.
+`testvm/test2/tests/test_puppy_bootstrap.py`. The rehearsal passed on
+Chopin on 2026-12-11 (third run, all four boots, 38 checks; logs in Chopin's
+`~/backotter-work/puppy-wt/rehearse3`). The first run found that Puppy's TCP
+wrappers refused sshd (9d95947a); the second, that the rehearsal parsed
+BackShot1's Python scripts with bash (58e39698). On the A100 (2026-12-12,
+driven from Bigfoot) the bootstrap ended BKO-PUPPY-INSTALL-OK and BackShot1
+passed: run puppy-2606-20261212-132806, a hands-free cycle, 0 unexpected
+differences on re-verify after 1d273590 (bs1-all.md row 41). The real run
+found the churn rules (58296547, 1d273590), Linux-controller gaps in
+find-rescue (4a05ec96) and Python bytecode written on the target (8b5881c5).
 
 ## Release and verification
 
@@ -185,7 +193,7 @@ bash /mnt/bs1-backup/backshot1/puppy/puppy-bootstrap.sh <NVMe serial> \
 It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
 `BS1_HOST` (default `thinkpad.local`), so pass the matching host name.
 
-## What bko-holt and BackShot1 still need (not built)
+## What bko-holt and BackShot1 needed (built, not yet run on a real Puppy)
 
 Items 1 to 6 are built in bko-holt (2026-12-11, unit and scenario tests
 only; nothing has run on a Puppy disk yet): `holt/src/puppy.rs` (dump:
@@ -196,7 +204,9 @@ whose old "Puppy Linux" entries `efi-dedupe --label` deletes). PUPMODE 13
 is refused live: nothing on disk says when Puppy last saved. The stick's
 `source open` refuses a frugal install (`puppy_frugal`) and points at
 `dump --disk`: there is no root to chroot the dump into. Items 7 and 8
-remain.
+are built in BackShot1 (2026-12-12, unit tests only,
+`testvm/test2/tests/test_bs1_puppy.py` and `test_bs1_manifest.py`'s
+`PuppyChurn`); see the status under each.
 
 Review fixes (2026-12-11):
 
@@ -211,6 +221,14 @@ Review fixes (2026-12-11):
 - `dump --disk` keeps every ESP's `esp_image`. Only the ESP of the disk
   `puppy::offline` identifies as Puppy loses it, since that ESP is in the
   tree as files.
+
+User decisions (2026-12-12):
+
+- No `EFI/Puppy/bootx64.efi` (FrugalPup's shim) on the ESP is refused at
+  dump, live and `dump --disk` (`no_shim`; it was a warning), and load
+  refuses a dump whose `esp.shim` isn't true.
+- Restore keeps removing every other "Puppy Linux" NVRAM entry, as
+  FrugalPup's dobootpart does (`efi-dedupe --label`; no code change).
 
 1. **Detection and support.** bko-holt refuses Puppy today:
    - it has no SUPPORTED row (`osrel.rs`);
@@ -251,6 +269,44 @@ Review fixes (2026-12-11):
    - an adopt branch that installs nothing and only checks;
    - `bs1-common`'s systemd test: Puppy has `systemctl` but runs busybox
      init.
+
+   Status (built, 2026-12-12):
+   - `is_puppy` is PUPSTATE's presence. `puppy_mode` reads PUPMODE
+     without sourcing the file.
+   - `root_mount` on Puppy is `/initrd/mnt/dev_save`. The root-on-disk
+     checks in `bs1-backup` and `bs1-verify` then check the save partition
+     instead of being skipped.
+   - `puppy_scratch` mounts a private tmpfs (`bs1-scratch`, mode 755) at
+     `TREE` and at `RO_MOUNTS`. The mount points live inside it:
+     - the binds' `initrd/mnt/dev_save`;
+     - the ESP's hint, mounted read-only at `RO_MOUNTS/run/puppy/esp` and
+       bound at `TREE/run/puppy/esp` (holt's `ESP_AT`);
+     - the preflight's header directory.
+
+     `drop_tree` unmounts both and removes the two empty mount-point
+     directories. Only those two stay in the upper, and only while a run
+     lasts.
+   - The tree and the coverage check come from the layout
+     (`internal_mounts`). Phase 1 mounts the ESP before `check_coverage`.
+   - `package_list` gives dpkg's lines, then woof's.
+   - `system_settled` waits until no process has `rc.sysinit` or
+     `rc.services` as an argument, then reports `rc.services-finished`.
+   - `failed_units` and `hold_snapshotters` skip `systemctl`.
+   - `bs1-verify` expects the restore log at `/initrd/mnt/dev_save/bko-holt`.
+   - `bs1-restore` subtracts the diff's removals under the save folder's
+     `work/`.
+   - `bs1-adopt` changes nothing on Puppy. `puppy_check` checks:
+     - PUPMODE 12, the save partition, the host name and the keys;
+     - `sshd -t` and `sshd -T`, TCP wrappers, the start script, and
+       Debian's two scripts off;
+     - that sshd and avahi run, the iptables rules, the tools, and
+       bko-holt.
+
+     It names each failure and stops.
+   - Every python3 BackShot1 runs writes no bytecode (`PYTHONDONTWRITEBYTECODE`
+     or `-B`, test_bs1_nopyc.py): the sfs stdlib has no `__pycache__`, so a
+     run wrote 24 `.pyc` into the save layer (Thinkpad, 2026-12-12) and the
+     next verify counted them; BackShot1 must not change what it checks.
 8. **Churn rules for bs1-manifest:**
    - `fsckme.flg` on the save partition (each boot; removed at clean
      shutdown);
@@ -261,34 +317,69 @@ Review fixes (2026-12-11):
      sshd's runtime files;
    - the 30 s firewall watcher's pid file and `/run/backshot1.boot`.
 
+   Status (built, 2026-12-12):
+   - A Puppy baseline is one with a save folder's `upper` directory under
+     `initrd/mnt/dev_save` (`puppy_uppers`).
+   - The upper is matched as `/` for the generic lists (`puppy_logical`).
+   - `puppy_rules` add, by real paths with the prefixes escaped:
+     - `fsckme.flg`, in the partition's root and in the install's
+       directory;
+     - in the upper: the two machine-ids, `tmp` and `tmp/*`, `initrd` and
+       `initrd/*`, `run/*.pid`, `run/*/pid`, `var/run/*.pid`,
+       `var/run/*/pid` and `run/backshot1.boot`;
+     - the save folder's `work/*`.
+   - Added by the restore: `initrd/mnt/dev_save/bko-holt` and what is in
+     it; changed too, as every restore rewrites `load.log` (`puppy-2606-20261212-132806`); gone is still a loss.
+   - Everything else is compared with no exception: the sfs files, the
+     kernel, initrd, SAVESPEC and the ESP.
+   - No socket rule is needed: the manifest leaves sockets out.
+
+   After the first real run (Thinkpad, 2026-12-12,
+   `puppy-2606-20261212-123716`: the restore was right; verify's only FAIL
+   was this list), the upper also gets:
+   - all of `run/*` (`PUPPY_RUN`): udev's database, connman, cups,
+     pipewire and the `/run/dbus` link persist in Puppy's save layer and
+     change at each boot. Puppy only: elsewhere `/run` is a tmpfs no
+     manifest holds, and Guix and PCLinuxOS keep their own rules. The
+     upper's `var/run` keeps only the pid-file rules.
+   - `PUPPY_BOOT`: `etc/rc.d/PUPSTATE`, `etc/rc.d/BOOTCONFIG` (the
+     initrd's init), `etc/issue`, `etc/mousedevice`,
+     `etc/modprobe.d/blacklist.conf`, `mnt/home` (rc.sysinit), `etc/clock`
+     (rc.country), `etc/DISTRO_SPECS` and gdk-pixbuf's `loaders.cache`
+     (rc.update, each boot), by the 2606 ISO's scripts; and, as observed,
+     `etc/keymap`, `dev/null` (a regular file in the upper),
+     `root/.Xauthority` and the drive icons
+     `root/Desktop/particon-*.desktop`.
+
 ## Open and unverified points
 
-None of this has run: no QEMU, no laptop.
+The QEMU rehearsal (2026-12-11, PASS) settled these, in QEMU only:
+
+- shim with Secure Boot off loads GRUB without an SBAT complaint, from
+  `EFI/Puppy` (NVRAM) and from `EFI/BOOT` (empty variable store).
+- The chroot's openssh-server and avahi-daemon postinsts succeed (avahi
+  gets uid 103, gid 109).
+- The rescue kernel mounts the zstd squashfs, and its overlay xattrs don't
+  stop Puppy's overlay.
+- connman brings DHCP up unattended, PAM lets root's SSH session in, and
+  Puppy's kernel mounts mybig512's XFS.
+- First boot's `rc.update` is harmless; the labwc desktop autostarts on
+  tty1 and nothing waits on it.
+- Puppy ships python3 3.13, which bs1-manifest needs.
+
+Still open (the laptop, or BackShot1 on Puppy):
 
 - **Boot chain.**
-  - shim 15.x with Secure Boot off is assumed to load GRUB without an SBAT
-    complaint.
-  - GRUB's `$prefix` is assumed to resolve to the ESP when loaded from
-    `EFI/boot` as well as `EFI/Puppy`.
   - FrugalPup's `signBinary` step (absent on a live session) is skipped.
 - **Packages in the chroot.**
-  - The openssh-server and avahi-daemon postinsts (systemd-sysusers,
-    adduser) are assumed to succeed under the plain chroot.
   - 00puppy's `auto-setup-spot` hook, which is busybox-ash with process
     substitution, is bypassed rather than understood.
   - The archive versions may drift; the fallback upgrades held partners.
-- **The rescue's overlay.**
-  - The rescue kernel must mount zstd squashfs.
-  - Any overlay xattrs it writes (uuid, origin with null-uuid squashfs
-    lowers) are assumed harmless to Puppy's 6.12 overlay, which mounts with
-    `xino=on,metacopy=off` and kernel defaults otherwise.
 - **Runtime.**
-  - connman is assumed to bring wired DHCP up unattended.
+  - Wired DHCP on the laptop's own NIC (connman did it in QEMU).
   - `rc.firewall` is assumed not to be reloaded later in a way that beats
     the watcher.
-  - PAM's session stack (`pam_loginuid`, `pam_systemd` with no logind) is
-    assumed not to refuse root's SSH session.
-  - Puppy's kernel is assumed to have XFS for mybig512.
-- **First boot.** It runs `rc.update` as for an empty save (no
-  `upper/initrd/DISTRO_SPECS` yet), assumed harmless. The labwc desktop
-  still autostarts on tty1.
+- **BackShot1 on Puppy** (7e80f3c7's open points): whether the boot is
+  over once no rc.sysinit or rc.services process is left; per-boot files
+  the churn rules don't cover yet; the two empty mount points under `/run`
+  that are in the save layer while a run lasts.

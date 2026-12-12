@@ -176,7 +176,10 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     # screendumps.
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
     # The port free, so another session's VM on this host is never reached.
-    python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
+    # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
+    # sessions through the forward) are no conflict, as they are none to
+    # QEMU's forward; a listening socket (another VM's forward) still is.
+    python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
     ${wrap[@]+"${wrap[@]}"} qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
@@ -345,7 +348,9 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    # Case-blind keyword: MocaccinoOS 26.12's sshd -T prints "PermitRootLogin"
+    # (rehearsal), older OpenSSH lower-cases it; still whole-line.
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: family A (attended), dracut, GRUB's reason first" grep -qE "$(want_family_a)" "$W/luks-record.txt"
@@ -424,9 +429,12 @@ if ((${#fails[@]} == 0)); then
         check "the ESP: EFI/Mocaccino_Linux/grubx64.efi, and EFI/boot/bootx64.efi the same (installEFIFallback)" \
             on root 'e=/boot/efi/EFI; test -s $e/Mocaccino_Linux/grubx64.efi &&
                      f=$(find $e -maxdepth 2 -iname bootx64.efi | head -n 1) && test -n "$f" && cmp -s $e/Mocaccino_Linux/grubx64.efi "$f"'
-        check "the initramfs: dracut's own (mocaccino-dracut), its crypt module, no live initramfs left" \
-            on root 'ls /boot/initramfs-vanilla-x86_64-*-mocaccino >/dev/null && lsinitrd -m /boot/initramfs-vanilla-x86_64-*-mocaccino | grep -qx crypt &&
-                     test ! -e /boot/Initrd'
+        # The live initramfs had this very name (the ISO's /boot/Initrd links
+        # to it, and may stay if no package owns the link): the rebuilt one is
+        # told by its crypttab, which the live system hasn't.
+        check "the initramfs: dracut's own (mocaccino-dracut), its crypt module and /etc/crypttab, not the live one" \
+            on root 'i=$(ls /boot/initramfs-vanilla-x86_64-*-mocaccino) && test "$(echo "$i" | wc -l)" = 1 && lsinitrd -m "$i" | grep -qx crypt &&
+                     lsinitrd "$i" | grep -qE "(^|[[:space:]])etc/crypttab$"'
         check "no installer left: no calamares, no /etc/calamares, no Installer.desktop for tester" \
             on root '! command -v calamares >/dev/null && test ! -e /etc/calamares &&
                      for f in /home/tester/Desktop/Installer.desktop /etc/skel/Desktop/Installer.desktop; do test ! -e $f && test ! -L $f || exit 1; done'

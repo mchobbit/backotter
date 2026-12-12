@@ -472,30 +472,67 @@ def parted_m(sector, disk_sectors, rows):
     return "\n".join(out) + "\n"
 
 
+# Rehearsal five's table (3c6d9633, chopin:/bkoscratch/openkylin-wt/reh5),
+# parted -m's "unit s print" of the installer's real output, verbatim.
+REH5_TABLE = """BYT;
+/dev/nvme0n1:201326592s:nvme:512:512:gpt:QEMU NVMe Ctrl:;
+1:2048s:1050623s:1048576s:fat32:EFI:boot, esp;
+2:1050624s:5244927s:4194304s:ext4:boot:;
+3:5244928s:201324543s:196079616s::SYSROOT:;
+"""
+
+
 class Table(Base):
     def rows(self, sector, disk):
+        # p3's end as parted 3.6 makes "100%": the last sector before a MiB
+        # boundary within GPT's usable area (disk - 2 - the backup entries'
+        # sectors), checked against parted 3.6 on files of these sizes.
         m = 1048576 // sector
-        last = disk - (34 if sector == 512 else 6)
+        last = disk - 2 - 16384 // sector
+        end = (last + 1) // m * m - 1
         return [(1, m, 513 * m - 1, "fat32", "EFI", "boot, esp"), (2, 513 * m, 2561 * m - 1, "ext4", "boot", ""),
-                (3, 2561 * m, last, "", "SYSROOT", "")]
+                (3, 2561 * m, end, "", "SYSROOT", "")]
+
+    def test_rehearsal_five(self):
+        # The 96 GiB disk is whole MiB, so p3 ends 1 MiB short of it.
+        self.assertTrue(self.ok("table_ok 512", REH5_TABLE))
+        self.assertEqual(parted_m(512, 201326592, self.rows(512, 201326592)).splitlines()[2:],
+                         REH5_TABLE.splitlines()[2:])
+
+    def test_a100(self):
+        # The A100's 512 GB disk: 1000215216 sectors of 512, p3 to 1000214527
+        # (485825 MiB, the design's table).
+        disk = 1000215216
+        rows = self.rows(512, disk)
+        self.assertEqual(rows[2][2], 1000214527)
+        self.assertEqual((rows[2][2] - rows[2][1] + 1) // 2048, 485825)
+        self.assertTrue(self.ok("table_ok 512", parted_m(512, disk, rows)))
 
     def test_512(self):
-        disk = 1000215216
-        self.assertTrue(self.ok("table_ok 512", parted_m(512, disk, self.rows(512, disk))))
+        for disk in (201326592, 1000215216, 976773168, 250069680, 122880033):
+            self.assertTrue(self.ok("table_ok 512", parted_m(512, disk, self.rows(512, disk))), disk)
 
     def test_4096(self):
         disk = 125026902
         self.assertTrue(self.ok("table_ok 4096", parted_m(4096, disk, self.rows(4096, disk))))
 
     def test_wrong(self):
-        disk = 1000215216
-        rows = self.rows(512, disk)
-        for i, bad in ((0, (1, 2048, 1050623, "fat32", "EFI", "")), (1, (2, 1050624, 5244927, "ext4", "BOOT", "")),
-                       (2, (3, 5244928, disk - 10000, "", "SYSROOT", "")), (0, (1, 4096, 1050623, "fat32", "EFI", "esp"))):
-            r = list(rows)
-            r[i] = bad
-            self.assertFalse(self.ok("table_ok 512", parted_m(512, disk, r)), bad)
-        self.assertFalse(self.ok("table_ok 512", parted_m(512, disk, rows[:2])))
+        for disk in (1000215216, 201326592):
+            rows = self.rows(512, disk)
+            end = rows[2][2]
+            for i, bad in ((0, (1, 2048, 1050623, "fat32", "EFI", "")), (1, (2, 1050624, 5244927, "ext4", "BOOT", "")),
+                           (2, (3, 5244928, disk - 10000, "", "SYSROOT", "")), (0, (1, 4096, 1050623, "fat32", "EFI", "esp")),
+                           # GPT's last usable sector, one MiB less, one sector either side, another name.
+                           (2, (3, 5244928, disk - 34, "", "SYSROOT", "")), (2, (3, 5244928, end - 2048, "", "SYSROOT", "")),
+                           (2, (3, 5244928, end - 1, "", "SYSROOT", "")), (2, (3, 5244928, end + 1, "", "SYSROOT", "")),
+                           (2, (3, 5244928, end, "", "ROOT", "")), (2, (3, 5246976, end, "", "SYSROOT", ""))):
+                r = list(rows)
+                r[i] = bad
+                self.assertFalse(self.ok("table_ok 512", parted_m(512, disk, r)), (disk, bad))
+            self.assertFalse(self.ok("table_ok 512", parted_m(512, disk, rows[:2])))
+            self.assertFalse(self.ok("table_ok 512", parted_m(512, disk, rows + [(4, end + 1, end + 2048, "", "x", "")])))
+        # The 96 GiB table read against another disk size.
+        self.assertFalse(self.ok("table_ok 512", REH5_TABLE.replace("201326592s", "201330688s")))
 
 
 class Tabs(Base):
@@ -1091,18 +1128,42 @@ class AfAlg(Base):
         line = next(x for x in QTEXT.splitlines() if x.startswith('check "af_alg_restrict on the rescue is back'))
         self.assertLess(read, run)
         self.assertLess(run, QTEXT.index(line))
-        self.assertIn("AF_ALG_CMD='cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent'", QTEXT)
+        # Read as the bootstrap reads it: as root, after modprobe af_alg (the
+        # file comes with the module; rehearsal five read "absent" before).
+        self.assertIn("""AF_ALG_CMD='sudo -n sh -c "modprobe af_alg 2>/dev/null; """
+                      """cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent"'""", QTEXT)
         self.assertIn("'$af_alg0'", line)
+        # The bootstrap's own reading (af_alg_note's line) is the same value.
+        logged = next(x for x in QTEXT.splitlines() if x.startswith('check "the bootstrap read af_alg_restrict as'))
+        self.assertIn('af_alg_logged "$af_alg0" "$W/bootstrap.log"', logged)
+        self.assertLess(run, QTEXT.index(logged))
+        self.assertLess(QTEXT.index(logged), QTEXT.index(line))
         # Beside the other "nothing left" checks.
         loops = QTEXT.index('check "no loop device is left on the ISO or the squashfs"')
         self.assertLess(loops, QTEXT.index(line))
         self.assertLess(QTEXT.index(line), QTEXT.index("check \"the squashfs's whole copy is beside the ISO\""))
-        # The check's remote command, run here: equal only to what was read.
+        # The check's remote command (without sudo and modprobe), run here:
+        # equal only to what was read.
         cmd = "cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent"
         now = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True).stdout.strip()
         for want, ok in ((now, True), ("9", False)):
             r = subprocess.run([BASH, "-c", f'test "$({cmd})" = \'{want}\''])
             self.assertEqual(r.returncode == 0, ok)
+
+    def test_rehearsal_af_alg_logged(self):
+        fn = function("af_alg_logged", QTEXT)
+        note = function("af_alg_note")
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "bootstrap.log"
+            for value in ("1", "0", "2", ""):
+                out = subprocess.run([BASH, "-c", f"CIPHER={pinned('CIPHER')}\n" + note + f"af_alg_note '{value}'"],
+                                     capture_output=True, text=True).stdout
+                # Rehearsal five's log: the note, then the windows' lines.
+                log.write_text("== 15:37:55 checking\n" + out + "AF_ALG: af_alg_restrict 1 -> 0 for z.sh\n"
+                               "AF_ALG: af_alg_restrict back to 1 (read back)\n")
+                for want in ("1", "0", "2", "absent", "11", "x"):
+                    r = subprocess.run([BASH, "-c", fn + f'af_alg_logged "{want}" "{log}"'])
+                    self.assertEqual(r.returncode == 0, want == (value or "absent"), (value, want))
 
 
 # The ISO's script directories (kylin-os-installer 0.2.2-0k1.19), names only.

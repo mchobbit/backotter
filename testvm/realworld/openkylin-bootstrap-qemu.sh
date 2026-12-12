@@ -280,11 +280,23 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
-# The rescue's af_alg_restrict before the bootstrap ("absent" before kernel
-# 7.3): the bootstrap sets it to 0 for the install only and puts it back.
-AF_ALG_CMD='cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent'
+# The rescue's af_alg_restrict before the bootstrap, read as the bootstrap
+# reads it: after `modprobe af_alg`.  The file comes with the af_alg module
+# (a module on the rescue's kernel): rehearsal five, reading it before that,
+# found none and then, after the bootstrap's modprobe, 1.  "absent" after
+# the modprobe: a kernel without it (before 7.3) or without af_alg.  The
+# bootstrap sets it to 0 for the install only and puts back what it read.
+AF_ALG_CMD='sudo -n sh -c "modprobe af_alg 2>/dev/null; cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent"'
 af_alg0=$(on backotter "$AF_ALG_CMD") && [[ -n $af_alg0 ]] || die "couldn't read the rescue's af_alg_restrict"
 echo "  the rescue's af_alg_restrict: $af_alg0"
+# af_alg_logged VALUE LOG: the bootstrap's own preflight reading (af_alg_note's
+# line), the value its af_alg_restore puts back, is VALUE.
+af_alg_logged() {
+    case $1 in
+    absent) grep -q '^AF_ALG: no /proc/sys/crypto/af_alg_restrict ' "$2" ;;
+    *) [[ $1 =~ ^[0-9]+$ ]] && grep -q "^AF_ALG: af_alg_restrict $1: " "$2" ;;
+    esac
+}
 t0=$SECONDS
 set +e
 ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openkylin-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
@@ -302,6 +314,7 @@ check "no process's mount namespace still holds the target" on backotter "sudo -
 # Not any "squashfs": the rescue's own live layers (/cdrom/casper/ubuntu-server-
 # minimal*.squashfs) are on loop devices too, for good.
 check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|filesystem.squashfs\")\"'"
+check "the bootstrap read af_alg_restrict as $af_alg0 too (what it puts back)" af_alg_logged "$af_alg0" "$W/bootstrap.log"
 check "af_alg_restrict on the rescue is back to its original value ($af_alg0)" on backotter "test \"\$($AF_ALG_CMD)\" = '$af_alg0'"
 check "the squashfs's whole copy is beside the ISO" on backotter "test \"\$(stat -c %s $P/openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs)\" = 7475769344"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true

@@ -401,18 +401,26 @@ swap_lv_mib() {
 
 # table_ok SECTOR_BYTES: parted -m's "unit s print" of the disk (stdin) is
 # 10partition-efi's table: EFI 1 MiB + 512 MiB with the esp flag, boot 2048
-# MiB after it, SYSROOT from there to the end (within the last MiB).
+# MiB after it, SYSROOT from there to where parted's "100%" ends it.  That
+# end (parted 3.6, the live root's; its optimal alignment, 1 MiB here, puts
+# ends on the sector before a MiB boundary) is the last such sector in GPT's
+# usable area, which stops before the backup header and its 128 entries of
+# 128 bytes: disk - 2 - 16384/sector.  So it is 1 MiB short of the end on a
+# disk of whole MiB (rehearsal five's 96 GiB: 201324543 of 201326592), less
+# on others (the A100's 1000215216: 1000214527).  The fs column is empty for
+# SYSROOT (LUKS) and the flags of p1 read "boot, esp" (one GUID, two names).
 table_ok() {
-    local mib=$((1048576 / $1))
-    awk -F: -v m="$mib" -v e="$EFI_MIB" -v b="$BOOT_MIB" '
+    local mib=$((1048576 / $1)) ents=$(((16384 + $1 - 1) / $1))
+    awk -F: -v m="$mib" -v e="$EFI_MIB" -v b="$BOOT_MIB" -v g="$ents" '
         function s(x) { sub(/s$/, "", x); return x + 0 }
         NR == 2 { disk = s($2); next }
         NR > 2 { n++; st[$1] = s($2); en[$1] = s($3); nm[$1] = $6; fl[$1] = $7 }
         END {
             p2 = m * (1 + e); p3 = p2 + m * b
+            end3 = int((disk - 2 - g + 1) / m) * m - 1
             ok = n == 3 && st[1] == m && en[1] == p2 - 1 && nm[1] == "EFI" && fl[1] ~ /esp/ &&
                  st[2] == p2 && en[2] == p3 - 1 && nm[2] == "boot" &&
-                 st[3] == p3 && en[3] >= disk - m && en[3] < disk && nm[3] == "SYSROOT"
+                 st[3] == p3 && en[3] == end3 && end3 > p3 && nm[3] == "SYSROOT"
             exit !ok
         }'
 }

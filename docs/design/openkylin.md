@@ -393,8 +393,21 @@ cryptsetup that needs no AF_ALG: luksDump's cipher (sm4-xts-plain64) and
 key size (256 bits) by the live root's 2.8.4 as before (a header read),
 and the passphrase test (`open --test-passphrase`, which decrypts a
 keyslot) by the rescue's 2.8.7, as restore will. The QEMU rehearsal reads
-`af_alg_restrict` on the rescue before the bootstrap and checks, beside
-its other "nothing left" checks, that it is back to that value after.
+`af_alg_restrict` on the rescue before the bootstrap, as root after
+`modprobe af_alg` as the bootstrap reads it, checks that the bootstrap's
+own `AF_ALG: af_alg_restrict N` line says the same value, and checks,
+beside its other "nothing left" checks, that it is back to that value
+after.
+
+The file comes with the af_alg module, not with the kernel: rehearsal five
+(3c6d9633) read it before the bootstrap without loading af_alg and found
+none, and the same user read a number after the bootstrap's preflight had
+loaded it (the bootstrap's own reading, after its modprobe, was 1, read
+back as 1 after each window). So an absent file means a kernel before 7.3
+only once af_alg is loaded; the bootstrap reads it after its `modprobe
+af_alg`, so its "no file" case and its restore target are right. (Seen on
+the rescue's 7.3.0-11; not checked against the kernel's source, which
+wasn't reachable.)
 
 It couldn't be reproduced off the rescue (no x86 kernel with SM4 within
 reach without a QEMU run). The bootstrap loads `af_alg`, `algif_skcipher` and `sm4_generic` itself,
@@ -443,11 +456,19 @@ data that much smaller.
 |---|---|---|
 | p1 `EFI` | 512 (1-513) | vfat `ESP`, esp flag, /boot/efi |
 | p2 `boot` | 2048 (513-2561) | ext4 `SYSBOOT`, /boot |
-| p3 `SYSROOT` | 485,825 (to the end) | LUKS2 sm4-xts-plain64, `nvme0n1p3_crypt`, PV of `kylin-vg` |
+| p3 `SYSROOT` | 485,825 (to sector 1,000,214,527) | LUKS2 sm4-xts-plain64, `nvme0n1p3_crypt`, PV of `kylin-vg` |
 | LV root | 102,400 | ext4 `SYSROOT`: ostree sysroot, kylin's overlays, /var |
 | LV data | 319,848 (asked 319,845) | ext4 `DATA`: /data, /home, /root |
 | LV backup | 54,268 (asked 54,265) | ext4 `KYLIN-BACKUP`: /backup, noauto |
 | LV swap | 9,292 (100%free; asked 9,316) | swap `SWAP` |
+
+p3's end is parted's `100%` (parted 3.6, the live root's libparted
+2.0.5): the last sector before a MiB boundary (its 1 MiB optimal alignment)
+within GPT's usable area, which ends 33 sectors (512-byte) before the disk
+does. On a disk of whole MiB that is 1 MiB short of the end (the 96 GiB
+rehearsal disk: 201,324,543 of 201,326,592 sectors, seen in rehearsal
+five; parted 3.6 gives the same on a file of either size). `table_ok`
+wants exactly that sector, derived from the disk's size.
 
 Rules (autopart-efi.sh:59-123): backup = disk/9, 16,384 to 102,400; swap =
 MemTotal kB x 12 / 10240, at most 64,000; free = disk - 512 - 2048 - backup

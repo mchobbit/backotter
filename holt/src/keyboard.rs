@@ -215,16 +215,80 @@ fn initramfs_keyed(sys: &Sys) -> bool {
         .iter()
         .any(|l| l.split_whitespace().any(|w| w.starts_with("cryptkey=") || w.starts_with("rd.luks.key=")));
     let conf = with_dropins(sys, "/etc/mkinitcpio.conf", &["/etc/mkinitcpio.conf.d"], ".conf");
-    let files = conf
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter_map(|l| l.strip_prefix("FILES="))
-        .last()
-        .is_some_and(|f| {
-            f.split_whitespace()
-                .any(|w| w.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')) == "/crypto_keyfile.bin")
-        });
+    let files = mkinitcpio_array(&conf, "FILES").is_some_and(|f| f.iter().any(|w| w == "/crypto_keyfile.bin"));
     on_cmdline || files
+}
+
+/// The words of mkinitcpio.conf's (and its drop-ins') last `KEY=(...)`
+/// line, a comment cut off, each word's parentheses and quotes trimmed;
+/// None with no such line.  One line only, as `initramfs_keyed` has always
+/// read FILES (an array over several lines isn't read).
+fn mkinitcpio_array(conf: &str, key: &str) -> Option<Vec<String>> {
+    let prefix = format!("{key}=");
+    conf.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .next_back()
+        .map(|f| {
+            f.split_whitespace()
+                .map(|w| w.trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'')).to_string())
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
+}
+
+/// `boot.initramfs.encrypt_key` (docs/design/pearos.md, "Real run"): the
+/// key file mkinitcpio's `encrypt` hook opens the `cryptdevice=` container
+/// with by itself, which crypttab may not name.  The stock hook uses
+/// /crypto_keyfile.bin from the initramfs when it's there (or
+/// `cryptkey=rootfs:PATH`'s PATH), and mkinitcpio puts it there when FILES
+/// lists it: pearOS's Calamares (luksbootkeyfile) writes crypttab's key
+/// field as `none` and the key file into FILES, so the container has the
+/// key file's keyslot beside the passphrase's, and load must give it back.
+///
+/// `{"file", "present" (a file at the dump), "cryptdevice": [each distinct
+/// cryptdevice= value of the boot entries' and the running kernel's command
+/// lines]}`.  None: no `encrypt` in HOOKS (systemd's `sd-encrypt` reads
+/// crypttab.initramfs and `rd.luks.key=`, never this file by itself), the
+/// file not in FILES, a `cryptkey=` on a device (the hook reads the key
+/// from there, over /crypto_keyfile.bin) or two different ones, or no
+/// `cryptdevice=` (the hook opens nothing).
+pub(crate) fn encrypt_hook_key(sys: &Sys) -> Option<Value> {
+    let conf = with_dropins(sys, "/etc/mkinitcpio.conf", &["/etc/mkinitcpio.conf.d"], ".conf");
+    if !mkinitcpio_array(&conf, "HOOKS")?.iter().any(|h| h == "encrypt") {
+        return None;
+    }
+    let files = mkinitcpio_array(&conf, "FILES")?;
+    let mut lines = boot_cmdlines(sys);
+    lines.extend(small(sys, "/proc/cmdline"));
+    let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let mut keys: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("cryptkey=")).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let file = match keys.as_slice() {
+        [] => "/crypto_keyfile.bin",
+        [k] => k.strip_prefix("rootfs:")?,
+        _ => return None,
+    };
+    if !files.iter().any(|f| f == file) {
+        return None;
+    }
+    let mut devices: Vec<String> = Vec::new();
+    for d in words.iter().filter_map(|w| w.strip_prefix("cryptdevice=")) {
+        if !d.is_empty() && !devices.iter().any(|x| x == d) {
+            devices.push(d.to_string());
+        }
+    }
+    if devices.is_empty() {
+        return None;
+    }
+    Some(
+        Obj::new()
+            .set("file", file)
+            .set("present", sys.is_file(file))
+            .set("cryptdevice", devices)
+            .build(),
+    )
 }
 
 fn linux_console(sys: &Sys) -> Console {
@@ -2131,6 +2195,47 @@ mod tests {
 
     fn sys_of(t: &crate::testutil::Tree) -> Sys {
         Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true)
+    }
+
+    /// `boot.initramfs.encrypt_key` (docs/design/pearos.md): pearOS's
+    /// Calamares, the encrypt hook, /crypto_keyfile.bin in FILES, the
+    /// container named by GRUB's cryptdevice=; `cryptkey=rootfs:` names
+    /// another file; nothing for sd-encrypt, a file FILES doesn't list, a
+    /// cryptkey= on a device, or no cryptdevice=.
+    #[test]
+    fn encrypt_hook_key_pearos() {
+        let u = "5e7a0b1c-2d3e-4f50-8a6b-7c8d9e0f1a2b";
+        let grub = format!("GRUB_ENABLE_CRYPTODISK=y\nGRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=UUID={u}:luks-{u} root=/dev/mapper/luks-{u} splash loglevel=3'\n");
+        let pear = "MODULES=()\nBINARIES=()\nFILES=(/crypto_keyfile.bin)\nHOOKS=(base udev autodetect microcode kms modconf block keyboard keymap consolefont plymouth encrypt filesystems fsck)\n";
+        let key = |conf: &str, grub: &str, files: &[(&str, &str)]| {
+            let t = crate::testutil::Tree::new("kb-encrypt-key");
+            t.file("/etc/mkinitcpio.conf", conf).file("/etc/default/grub", grub);
+            for (f, c) in files {
+                t.file(f, *c);
+            }
+            encrypt_hook_key(&sys_of(&t)).map(|v| v.compact())
+        };
+        let kf = [("/crypto_keyfile.bin", "k")];
+        assert_eq!(
+            key(pear, &grub, &kf).as_deref(),
+            Some(format!(r#"{{"file":"/crypto_keyfile.bin","present":true,"cryptdevice":["UUID={u}:luks-{u}"]}}"#).as_str())
+        );
+        // Not on the disk when the dump was made: said so (load notes it).
+        assert!(key(pear, &grub, &[]).is_some_and(|v| v.contains(r#""present":false"#)));
+        // A drop-in's FILES wins, as mkinitcpio sources it last.
+        assert!(key(pear, &grub, &[kf[0], ("/etc/mkinitcpio.conf.d/k.conf", "FILES=()\n")]).is_none());
+        // cryptkey=rootfs:PATH: that file, when FILES lists it.
+        let other = format!("GRUB_CMDLINE_LINUX=\"cryptdevice=UUID={u}:root cryptkey=rootfs:/etc/root.key\"\n");
+        assert!(key("FILES=(/etc/root.key)\nHOOKS=(base udev encrypt filesystems)\n", &other, &[("/etc/root.key", "k")]).is_some_and(|v| v.contains(r#""file":"/etc/root.key","present":true"#)));
+        assert!(key(pear, &other, &kf).is_none());
+        // A cryptkey= on a device: the hook reads it from there.
+        let dev = format!("GRUB_CMDLINE_LINUX=\"cryptdevice=UUID={u}:root cryptkey=LABEL=usb:vfat:/k\"\n");
+        assert!(key(pear, &dev, &kf).is_none());
+        // sd-encrypt, no encrypt hook, no FILES, no cryptdevice=: nothing.
+        assert!(key("FILES=(/crypto_keyfile.bin)\nHOOKS=(base systemd autodetect block sd-encrypt filesystems)\n", &grub, &kf).is_none());
+        assert!(key("FILES=(/crypto_keyfile.bin)\nHOOKS=(base udev block filesystems)\n", &grub, &kf).is_none());
+        assert!(key("HOOKS=(base udev block encrypt filesystems)\n", &grub, &kf).is_none());
+        assert!(key(pear, "GRUB_ENABLE_CRYPTODISK=y\n", &kf).is_none());
     }
 
     const CET: &str = "CET-1CEST,M3.5.0,M10.5.0/3";

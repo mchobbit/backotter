@@ -1152,6 +1152,11 @@ fn initramfs_json_esps(
     if generator == Some("booster") {
         o.put("booster", booster_json(sys));
     }
+    // mkinitcpio's encrypt hook's own key file, which crypttab may not
+    // name (pearOS): only where there is one, so no other dump changes.
+    if generator == Some("mkinitcpio") {
+        o.put_some("encrypt_key", crate::keyboard::encrypt_hook_key(sys));
+    }
     o.build()
 }
 

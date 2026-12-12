@@ -7706,6 +7706,217 @@ fn luks1_grub_cryptodisk_boot_inside_needs_a_passphrase() {
     );
 }
 
+/// pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run"): its
+/// Calamares makes a LUKS1 root holding /boot (GRUB_ENABLE_CRYPTODISK=y)
+/// with the passphrase in slot 0 and /crypto_keyfile.bin in slot 1, but
+/// writes crypttab's key field as `none`; mkinitcpio's FILES carries the
+/// key file and the stock encrypt hook opens GRUB's `cryptdevice=` with it
+/// by itself.  The restore once made the passphrase's keyslot only, and
+/// the restored initramfs asked for the passphrase again.
+///
+/// Now the dump records the hook's key file (`boot.initramfs.encrypt_key`)
+/// and load gives it its keyslot back, as for crypttab's (Manjaro's): the
+/// temporary key makes the container, assemble asks for the new
+/// passphrase beside it, boot adds the restored key file and removes the
+/// temporary key; with --key-file its keyslot stays and the key file
+/// joins it.  A crypttab key file stays crypttab's, the plan unchanged by
+/// the new field; a key file missing at the dump, another container's
+/// cryptdevice=, sd-encrypt or an older dump (no field): no keyslot added.
+#[test]
+fn luks1_mkinitcpio_files_key_file_pearos() {
+    use crate::load::{
+        Parsed, Stage, codes::ProblemCode, commands, layout::Layout, target::Mapping,
+    };
+    let uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+    let pear_conf = "MODULES=()\nBINARIES=()\nFILES=(/crypto_keyfile.bin)\nHOOKS=(base udev autodetect microcode kms modconf block keyboard keymap consolefont plymouth encrypt filesystems fsck)\n";
+    // The dump: /boot inside the root's container (BOOT_INSIDE), crypttab's
+    // key field KEY, mkinitcpio.conf CONF, GRUB's cryptdevice= CRYPTDEVICE,
+    // the key file on the disk when KEYFILE.
+    let dump = |boot_inside: bool, key: &str, conf: &str, cryptdevice: &str, keyfile: bool| {
+        let t = elementary_with(true, true);
+        t.file("/etc/crypttab", format!("cryptdata UUID={uuid} {key} luks\n"))
+            .file("/etc/mkinitcpio.conf", conf);
+        if boot_inside {
+            t.file(
+                "/proc/self/mountinfo",
+                "26 1 253:1 / / rw,noatime shared:1 - ext4 /dev/mapper/data-root rw,errors=remount-ro\n28 26 254:1 / /boot/efi rw,relatime shared:3 - vfat /dev/vda1 rw,fmask=0077,dmask=0077\n",
+            )
+            .file(
+                "/etc/fstab",
+                format!("UUID={ELEMENTARY_ESP_ID}  /boot/efi  vfat  umask=0077  0  0\n/dev/mapper/data-root  /  ext4  noatime,errors=remount-ro  0  0\n/dev/mapper/data-swap  none  swap  defaults  0  0\n"),
+            );
+        }
+        if keyfile {
+            t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        }
+        let grub = std::fs::read_to_string(t.p("/etc/default/grub")).unwrap();
+        t.file(
+            "/etc/default/grub",
+            format!("{grub}GRUB_CMDLINE_LINUX='cryptdevice={cryptdevice} root=/dev/mapper/data-root'\n"),
+        );
+        let status = std::fs::read_to_string(t.p("/var/lib/dpkg/status")).unwrap();
+        t.file(
+            "/var/lib/dpkg/status",
+            format!("{status}Package: mkinitcpio\nStatus: install ok installed\nArchitecture: amd64\nVersion: 42.2-1\n\n"),
+        );
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "mkinitcpio");
+        v
+    };
+    let pear = |boot_inside: bool| {
+        dump(boot_inside, "none", pear_conf, &format!("UUID={uuid}:cryptdata"), true)
+    };
+    let plan = |v: &Value, extra: &[&str]| {
+        let l = Layout::from_json(v.clone()).unwrap();
+        let args: Vec<String> = ["l.json"]
+            .iter()
+            .chain(extra)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            },
+        );
+        let keys: Vec<(String, &str, bool)> = b
+            .keys
+            .iter()
+            .map(|k| (k.names[0].clone(), k.unlock, k.given))
+            .collect();
+        (
+            b.coded_problems(),
+            keys,
+            plan_text_of(b.stage(Stage::Assemble)),
+            plan_text_of(b.stage(Stage::Boot)),
+            b.notes.clone(),
+        )
+    };
+    let without_field = |v: &Value| {
+        let mut v = v.clone();
+        let i = v.at(&["boot", "initramfs"]).unwrap();
+        let mut o = crate::json::Obj::new();
+        if let Value::Obj(m) = i {
+            for (k, x) in m.iter().filter(|(k, _)| k.as_str() != "encrypt_key") {
+                o.put(k, x.clone());
+            }
+        }
+        v.at_mut(&["boot"]).unwrap().put("initramfs", o.build());
+        v
+    };
+    let tmp = format!("{RUN_DIR}/keys/cryptdata");
+    let v = pear(true);
+    assert_eq!(
+        v.at(&["boot", "initramfs", "encrypt_key"]).map(Value::compact).as_deref(),
+        Some(format!(r#"{{"file":"/crypto_keyfile.bin","present":true,"cryptdevice":["UUID={uuid}:cryptdata"]}}"#).as_str())
+    );
+    // Without --key-file: the temporary key makes it, the new passphrase
+    // is asked for beside it, and boot replaces the temporary key with the
+    // restored key file, before the initramfs and GRUB.
+    let (p, keys, asm, bt, _) = plan(&v, &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
+    assert!(
+        asm.contains(&format!("# cryptdata: mkinitcpio's encrypt hook unlocks it with the key file /crypto_keyfile.bin (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it\ndd if=/dev/urandom of={tmp} bs=64 count=1 status=none\n")),
+        "{asm}"
+    );
+    assert!(
+        asm.contains(&format!(" --pbkdf-force-iterations=7598376 --uuid={uuid} --key-file={tmp} /dev/vdb3\n"))
+            && !asm.contains("asks for the new passphrase\ncryptsetup luksFormat"),
+        "{asm}"
+    );
+    let ask = asm
+        .find(&format!("# cryptdata: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with /crypto_keyfile.bin (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had\ncryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=7598376 /dev/vdb3\n"))
+        .expect(&asm);
+    let open = asm
+        .find(&format!("cryptsetup open --key-file={tmp} /dev/vdb3 cryptdata\n"))
+        .expect(&asm);
+    assert!(ask < open, "{asm}");
+    assert_eq!(asm.matches("luksAddKey").count(), 1, "{asm}");
+    let add = format!(
+        "# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase (unless it opens /dev/vdb3 already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)\nsh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) if [ -e {tmp} ]; then cryptsetup luksAddKey --key-file={tmp} /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin; else cryptsetup luksAddKey /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin; fi || exit ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; [ ! -e {tmp} ] || {{ cryptsetup open --test-passphrase --key-file={tmp} /dev/vdb3 2>/dev/null; s=$?; case $s in 0) cryptsetup luksRemoveKey /dev/vdb3 {tmp} ;; 2) : ;; *) echo \"cryptsetup open --test-passphrase on /dev/vdb3: exit $s\" >&2; exit $s ;; esac; }}'\n"
+    );
+    let at = bt.find(&add).expect(&bt);
+    assert_eq!(bt.matches("luksAddKey --key-file=").count(), 1, "{bt}");
+    let i = bt.find("mkinitcpio -P").expect(&bt);
+    let g = bt.find("grub-install").expect(&bt);
+    assert!(at < i && at < g, "the keyslot before the initramfs and GRUB: {bt}");
+    // --json: nothing prompts; the new passphrase is the one key_needed.
+    let (p, _, _, _, _) = plan(&v, &["--json"]);
+    let k: Vec<_> = p.iter().filter(|x| x.code == ProblemCode::KeyNeeded).collect();
+    assert_eq!(k.len(), 1, "{p:?}");
+    assert_eq!(k[0].str_field("name"), Some("cryptdata"));
+    // --key-file (text or --json): its key makes it and stays, the key
+    // file joins it, nothing asks.
+    for json in [false, true] {
+        let mut a = vec!["--key-file", "cryptdata=/root/disk-passphrase"];
+        if json {
+            a.push("--json");
+        }
+        let (p, keys, asm, bt, _) = plan(&v, &a);
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(keys, [("cryptdata".to_string(), "passphrase", true)]);
+        assert!(!asm.contains("luksAddKey") && !asm.contains(&format!("of={tmp} ")), "{asm}");
+        assert!(
+            bt.contains("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside --key-file's, unless it opens /dev/vdb3 already\nsh -c 'cryptsetup open --test-passphrase --key-file=/mnt/bko-target/crypto_keyfile.bin /dev/vdb3 2>/dev/null; s=$?; case $s in 0) : ;; 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb3 /mnt/bko-target/crypto_keyfile.bin ;; "),
+            "{bt}"
+        );
+        assert!(!bt.contains("luksRemoveKey"), "{bt}");
+    }
+    // An older dump (no encrypt_key): as before, the passphrase only.
+    let old = plan(&without_field(&v), &[]);
+    assert!(old.0.is_empty(), "{:?}", old.0);
+    assert_eq!(old.1, [("cryptdata".to_string(), "passphrase", false)]);
+    assert!(old.2.contains("asks for the new passphrase\ncryptsetup luksFormat"), "{}", old.2);
+    assert!(!old.2.contains("luksAddKey") && !old.3.contains("luksAddKey") && !old.2.contains(&format!("of={tmp} ")), "{}{}", old.2, old.3);
+    // /boot outside the container (no GRUB cryptodisk): the same keyslots,
+    // the source's passphrase kept beside the key file's.
+    let (p, keys, asm, bt, _) = plan(&pear(false), &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
+    assert_eq!(asm.matches("luksAddKey --key-file=").count(), 1, "{asm}");
+    assert!(bt.contains(&add), "{bt}");
+    // cryptdevice= naming it by its UUID under another name: the same.
+    let (_, _, _, bt, _) = plan(&dump(true, "none", pear_conf, &format!("UUID={uuid}:luks-{uuid}"), true), &[]);
+    assert!(bt.contains(&add), "{bt}");
+    // Another container's cryptdevice=: not this one's key file.
+    let other = dump(true, "none", pear_conf, "UUID=0ddc0ffe-0000-4000-8000-000000000001:other", true);
+    assert!(other.at(&["boot", "initramfs", "encrypt_key"]).is_some());
+    let (_, _, asm, bt, notes) = plan(&other, &[]);
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    assert!(!notes.iter().any(|n| n.contains("mkinitcpio")), "{notes:?}");
+    // The key file missing when the dump was made: no keyslot, a note.
+    let missing = dump(true, "none", pear_conf, &format!("UUID={uuid}:cryptdata"), false);
+    assert_eq!(
+        missing.at(&["boot", "initramfs", "encrypt_key", "present"]),
+        Some(&Value::Bool(false))
+    );
+    let (p, keys, asm, bt, notes) = plan(&missing, &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    assert!(notes.iter().any(|n| n == "cryptdata: mkinitcpio's FILES= names /crypto_keyfile.bin for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did"), "{notes:?}");
+    // sd-encrypt: systemd's initramfs never uses it by itself; no field.
+    let sd = dump(true, "none", "FILES=(/crypto_keyfile.bin)\nHOOKS=(base systemd autodetect block sd-encrypt filesystems fsck)\n", &format!("UUID={uuid}:cryptdata"), true);
+    assert!(sd.at(&["boot", "initramfs", "encrypt_key"]).is_none());
+    let (_, _, asm, bt, _) = plan(&sd, &[]);
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    // Manjaro's: crypttab names the key file; the encrypt hook's field is
+    // there too, and changes nothing in the plan.
+    let mj = dump(true, "/crypto_keyfile.bin", pear_conf, &format!("UUID={uuid}:cryptdata"), true);
+    assert!(mj.at(&["boot", "initramfs", "encrypt_key"]).is_some());
+    for extra in [&[][..], &["--key-file", "cryptdata=/root/disk-passphrase"][..]] {
+        let (a, b) = (plan(&mj, extra), plan(&without_field(&mj), extra));
+        assert_eq!((&a.1, &a.2, &a.3, &a.4), (&b.1, &b.2, &b.3, &b.4));
+        assert!(!a.3.contains("mkinitcpio's FILES="), "{}", a.3);
+    }
+}
+
 /// A LUKS name bko-holt can't keep a temporary key under (`..`) and a
 /// crypttab key file: `..` can't be a name under /dev/mapper either, so
 /// the plan refuses it (ext-audit 002) whether it is the container's own

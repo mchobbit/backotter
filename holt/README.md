@@ -419,6 +419,15 @@ hand, then `--only boot`.
   spaces, as systemd-boot joins them, and when it has more than one
   `initrd` line `initrds` lists them all in order (`initrd` is the last
   one's, as before, often the initramfs after a microcode image).
+- `boot.initramfs.encrypt_key`, with mkinitcpio only: the key file its
+  `encrypt` hook opens the `cryptdevice=` container with by itself, when
+  FILES lists it (/crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s PATH):
+  `file`, `present` (there at the dump) and each `cryptdevice=` of the boot
+  entries' and the running kernel's command lines.  pearOS's Calamares
+  writes crypttab's key field as `none` while the container has the key
+  file's keyslot; `load` gives that keyslot back as it does crypttab's key
+  file's, beside a new passphrase.  Not written for `sd-encrypt`, a
+  `cryptkey=` on a device, or with no `cryptdevice=`.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
   the booted deployment, every deployment, the loader entries and the
   deployment each leads to, composefs's and the repository's settings,

@@ -1461,6 +1461,20 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   the key file, and the source had that keyslot beside the key file's.
   Should the temporary key be gone when `boot` adds the key file (a reboot
   cleared `RUN_DIR`), `cryptsetup` asks for that passphrase instead.
+- A container crypttab gives no key file (`none`, or no line) that
+  mkinitcpio's `encrypt` hook opens with a key file of its own (the dump's
+  `boot.initramfs.encrypt_key`: FILES lists /crypto_keyfile.bin, or
+  `cryptkey=rootfs:PATH`'s PATH, and a `cryptdevice=` names the container
+  by its dm name or LUKS UUID; pearOS's Calamares, docs/design/pearos.md)
+  had that key file's keyslot beside the passphrase's.  It is made as a
+  GRUB-read one above: the temporary key and a new passphrase (asked for
+  in `assemble`, or `--key-file`'s), and `boot` adds the restored key file
+  and removes the temporary key.  Its key is still a `passphrase` in the
+  plan's keys.  A key file the dump didn't find is a note, and no keyslot.
+  Not for `sd-encrypt` (systemd's initramfs reads crypttab.initramfs and
+  `rd.luks.key=`, not FILES's file by itself), a `cryptkey=` on a device,
+  or another FILES entry no `cryptkey=rootfs:` names; nor for a dump made
+  before the field existed (2026-12-12).
 
 The new passphrases may differ from the old ones.  `--key-file NAME=FILE`
 gives a container's or encryption root's key from a file instead of a

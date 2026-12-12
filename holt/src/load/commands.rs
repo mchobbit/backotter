@@ -2346,6 +2346,46 @@ impl Builder<'_> {
         open_as.to_string()
     }
 
+    /// The key file mkinitcpio's encrypt hook opens the LUKS device NAME
+    /// (opened as OPEN_AS) with, when crypttab gives it none
+    /// (`Layout::encrypt_hook_key`): (the file, whether the dump saw it).
+    /// The format and the boot stage ask the same: the container's dm and
+    /// crypttab names, its header's LUKS UUID (else the dm's).
+    fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<(String, bool)> {
+        let dm = self
+            .layout
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(name));
+        let dm_name = dm
+            .and_then(|d| d.at(&["dm", "dm_name"]))
+            .and_then(Value::as_str)
+            .unwrap_or(open_as);
+        let uuid = self
+            .layout
+            .slaves(name)
+            .first()
+            .and_then(|u| self.layout.content(u))
+            .and_then(|c| s(c, "uuid"))
+            .or_else(|| {
+                dm.and_then(|d| d.at(&["dm", "luks_uuid"]))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let tab = self
+            .layout
+            .crypttab_entry(dm_name, uuid.as_deref())
+            .or_else(|| self.layout.crypttab_entry(open_as, uuid.as_deref()));
+        if tab
+            .and_then(|e| s(e, "key_file"))
+            .is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
+        {
+            return None;
+        }
+        self.layout
+            .encrypt_hook_key(&[dm_name, open_as], uuid.as_deref())
+    }
+
     /// crypttab line E's key field when it has `keyscript=decrypt_keyctl`
     /// (the name the key is kept under at boot), else None.
     fn keyctl_key(e: &Value) -> Option<String> {
@@ -2854,6 +2894,31 @@ impl Builder<'_> {
                 && temp_key_name(&open_as).is_some()
                 && self.grub_reads_boot_through(&name)
         });
+        // mkinitcpio's encrypt hook opens it with a key file of its own,
+        // which crypttab doesn't name (pearOS's Calamares: crypttab's key
+        // field `none`, /crypto_keyfile.bin in FILES): the source had that
+        // keyslot beside the passphrase's.  Made as a crypttab key file
+        // GRUB reads /boot past is (`cryptodisk`): the temporary key, and
+        // a new passphrase (--key-file's, else asked for in assemble); the
+        // boot stage adds the restored key file (restored_key_files).  The
+        // key is a passphrase still (plan.json's `unlock`), as crypttab
+        // says.
+        let hook_key = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
+            match self.encrypt_hook_key(&name, &open_as) {
+                Some((k, true)) if restorable_key_file(&k) => Some(k),
+                Some((k, true)) => {
+                    self.notes.push(format!("{open_as}: mkinitcpio's encrypt hook opens it with {k:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase"));
+                    None
+                }
+                Some((k, false)) => {
+                    self.notes.push(format!("{open_as}: mkinitcpio's FILES= names {k} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did"));
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
@@ -2932,7 +2997,23 @@ impl Builder<'_> {
                 )));
                 Some(tmp)
             }
-            (None, None) => None,
+            (None, None) => hook_key.as_ref().map(|k| {
+                let tmp = format!(
+                    "{RUN_DIR}/keys/{}",
+                    temp_key_name(&open_as).unwrap_or_default()
+                );
+                out.push(Cmd::new(&[
+                    "mkdir",
+                    "-p",
+                    "-m",
+                    "700",
+                    &format!("{RUN_DIR}/keys"),
+                ]));
+                out.push(Cmd::new(&["dd", "if=/dev/urandom", &format!("of={tmp}"), "bs=64", "count=1", "status=none"]).why(format!(
+                    "{open_as}: mkinitcpio's encrypt hook unlocks it with the key file {k} (FILES=) on the restored system; until that's restored, a temporary key, and a new passphrase beside it"
+                )));
+                tmp
+            }),
         };
         let why = if key.is_none() {
             format!("LUKS{version} on {dev}: asks for the new passphrase")
@@ -2943,7 +3024,7 @@ impl Builder<'_> {
         // temporary key's (the source's first keyslot's): cryptsetup asks
         // for it on the terminal, twice.  The temporary key opens the
         // container until boot replaces it with the restored key file.
-        let ask = (cryptodisk && !given)
+        let ask = ((cryptodisk || hook_key.is_some()) && !given)
             .then(|| key.clone())
             .flatten()
             .map(|tmp| {
@@ -2961,12 +3042,18 @@ impl Builder<'_> {
                         .cloned(),
                 );
                 add.push(dev.clone());
-                Cmd {
-                    argv: add,
-                    why: Some(format!(
+                let why = match &hook_key {
+                    Some(k) => format!(
+                        "{open_as}: crypttab gives it no key file, and mkinitcpio's encrypt hook opens it with {k} (FILES=): asks for the new passphrase, a keyslot beside the key file's, as the source had"
+                    ),
+                    None => format!(
                         "{open_as}: GRUB reads /boot from it (GRUB_ENABLE_CRYPTODISK=y) and asks for a passphrase before crypttab's key file {} can be read: asks for the new passphrase, a keyslot beside the key file's, as the source had",
                         tab_key.as_deref().unwrap_or_default()
-                    )),
+                    ),
+                };
+                Cmd {
+                    argv: add,
+                    why: Some(why),
                     ..Cmd::default()
                 }
             });
@@ -7952,21 +8039,39 @@ impl Builder<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or(&name)
                 .to_string();
-            let Some(e) = self
+            let tab = self
                 .layout
                 .crypttab_entry(
                     &dm_name,
                     dm.at(&["dm", "luks_uuid"]).and_then(Value::as_str),
                 )
-                .cloned()
-            else {
-                continue;
+                .cloned();
+            let open_as = tab
+                .as_ref()
+                .and_then(|e| s(e, "name"))
+                .unwrap_or(dm_name);
+            // crypttab's key file, else the one mkinitcpio's encrypt hook
+            // opens it with (`hook`: pearOS's /crypto_keyfile.bin in FILES,
+            // crypttab's key field `none`), as the format stage found it
+            // (luks: there when the dump was made, a file in the restored
+            // tree, a name a temporary key can be kept under).
+            let (k, hook) = match tab
+                .as_ref()
+                .and_then(|e| s(e, "key_file"))
+                .filter(|k| !matches!(k.as_str(), "none" | "-" | ""))
+            {
+                Some(k) => (k, false),
+                None if tab.as_ref().is_some_and(|e| Self::keyctl_key(e).is_some())
+                    || temp_key_name(&open_as).is_none() =>
+                {
+                    continue;
+                }
+                None => match self.encrypt_hook_key(&name, &open_as) {
+                    Some((k, true)) if restorable_key_file(&k) => (k, true),
+                    _ => continue,
+                },
             };
-            let open_as = s(&e, "name").unwrap_or(dm_name);
-            let Some(k) = s(&e, "key_file").filter(|k| !matches!(k.as_str(), "none" | "-" | ""))
-            else {
-                continue;
-            };
+            let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
             // its key file's among them: nothing to add.
             if self
@@ -8013,6 +8118,11 @@ impl Builder<'_> {
                 .iter()
                 .map(|(n, v)| format!(" --{n}={}", shell_quote(v)))
                 .collect();
+            let of_hook = if hook {
+                " (mkinitcpio's FILES=, which its encrypt hook opens it with)"
+            } else {
+                ""
+            };
             if let Some(given) = self.opts.key_file(&open_as) {
                 // Not a file in the restored tree (Debian's keyscript=
                 // takes a name in the key field, decrypt_derived's or
@@ -8038,7 +8148,7 @@ impl Builder<'_> {
                 );
                 out.push(
                     Cmd::new(&["sh", "-c", &luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice} {u} {r}"))])
-                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside --key-file's, unless it opens {under} already"))
+                        .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
                         .key_step(),
                 );
                 continue;
@@ -8055,12 +8165,18 @@ impl Builder<'_> {
                 continue;
             };
             let tmp = format!("{RUN_DIR}/keys/{safe_open}");
-            // GRUB reads /boot through it: assemble gave it a passphrase of
-            // its own beside the temporary key (luks).  Should the temporary
-            // key be gone by now (a reboot cleared RUN_DIR, and the
-            // container was opened with that passphrase), cryptsetup asks
-            // for the passphrase instead of failing without it.
-            if Self::keyctl_key(&e).is_none() && self.grub_reads_boot_through(&name) {
+            // GRUB reads /boot through it, or the key file is the encrypt
+            // hook's: assemble gave it a passphrase of its own beside the
+            // temporary key (luks).  Should the temporary key be gone by
+            // now (a reboot cleared RUN_DIR, and the container was opened
+            // with that passphrase), cryptsetup asks for the passphrase
+            // instead of failing without it.
+            if hook || (Self::keyctl_key(&e).is_none() && self.grub_reads_boot_through(&name)) {
+                let beside = if hook {
+                    "the new passphrase"
+                } else {
+                    "the passphrase GRUB asks for"
+                };
                 let (r, x, u) = (
                     shell_quote(&format!("{t}{k}")),
                     shell_quote(&tmp),
@@ -8075,7 +8191,7 @@ impl Builder<'_> {
                         luks_key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}; else cryptsetup luksAddKey{new_slice} {u} {r}; fi || exit")),
                         luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
                     )])
-                        .why(format!("{open_as}: the restored key file {k}, a keyslot beside the passphrase GRUB asks for (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
+                        .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
                         .key_step(),
                 );
                 continue;

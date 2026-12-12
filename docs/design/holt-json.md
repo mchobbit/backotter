@@ -163,7 +163,9 @@ Read from the code, so the protocol is built on what's there.
   key file can be read, so assemble's `cryptsetup luksAddKey` asks for a
   new passphrase too (twice), a keyslot that stays beside the key file's;
   under `--json` that is a `key_needed` problem until `--key-file` gives
-  it.
+  it.  The same for a container crypttab gives no key file that
+  mkinitcpio's `encrypt` hook opens with FILES's key file (pearOS:
+  `boot.initramfs.encrypt_key`), its key a `passphrase` as before.
 - **GELI** without a key file: `geli.rs`'s `prompt` runs `sh -c` reading
   `/dev/tty` with echo off, into `RUN_DIR/keys/SRC.pass` (asked once).
   It reads `/dev/tty` itself, so a null stdin doesn't stop it.

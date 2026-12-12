@@ -500,6 +500,40 @@ impl Layout {
             opt.to_string(),
         ))
     }
+
+    /// The key file mkinitcpio's encrypt hook opens a LUKS container with
+    /// by itself (the dump's `boot.initramfs.encrypt_key`: FILES's
+    /// /crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s), when the
+    /// container is the hook's: a `cryptdevice=DEVICE:NAME` whose NAME is
+    /// one of NAMES (its dm name, its crypttab name) or whose DEVICE is
+    /// `UUID=` or /dev/disk/by-uuid/ of LUKS_UUID.  (the file, whether it
+    /// was there at the dump).  crypttab's own key file is another matter
+    /// (callers look there first): this is for a container whose crypttab
+    /// line has none (pearOS's `none`) or that crypttab doesn't name.
+    pub fn encrypt_hook_key(&self, names: &[&str], luks_uuid: Option<&str>) -> Option<(String, bool)> {
+        if self.str_at(&["boot", "initramfs", "generator"]) != Some("mkinitcpio") {
+            return None;
+        }
+        let k = self.v.at(&["boot", "initramfs", "encrypt_key"])?;
+        let file = s(k, "file")?;
+        let present = k.get("present").and_then(Value::as_bool).unwrap_or(false);
+        let ours = k
+            .get("cryptdevice")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|c| {
+                let mut it = c.splitn(3, ':');
+                let (dev, name) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                let by_uuid = dev
+                    .strip_prefix("UUID=")
+                    .or_else(|| dev.strip_prefix("/dev/disk/by-uuid/"));
+                (!name.is_empty() && names.contains(&name))
+                    || luks_uuid.is_some_and(|u| by_uuid.is_some_and(|d| d.eq_ignore_ascii_case(u)))
+            });
+        ours.then_some((file, present))
+    }
 }
 
 /// What `--pools` makes of a layout (`Layout::only_pools`).

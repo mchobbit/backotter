@@ -36,11 +36,13 @@ fn open_as() -> String {
 /// it holding /boot; crypttab's key field the key file with
 /// keyscript=/bin/cat (sparkyhooks' awk, crypttab.bak beside it);
 /// Calamares's encrypt_hook in initramfs-tools' hooks;
-/// `GRUB_ENABLE_CRYPTODISK=y`.  On the ESP, grub-install's EFI/Sparky,
-/// its fallback copy of `grubx64.efi` at EFI/boot/bootx64.efi, and
-/// securebootfix's copy of EFI/Sparky in EFI/debian.  SHIM: the signed path
+/// `GRUB_ENABLE_CRYPTODISK=y`.  On the ESP, GRUB's EFI/sparky (lower case,
+/// as grubefiinstall made it; grub-install --bootloader-id=Sparky reused it,
+/// FAT ignoring case), its fallback copy of `grubx64.efi` at
+/// EFI/boot/bootx64.efi, and securebootfix's copy of EFI/sparky in
+/// EFI/debian; the NVRAM entry says `\EFI\Sparky\...`.  SHIM: the signed path
 /// (shim, Debian's signed GRUB, `MokManager`, `fbx64.efi`, BOOTX64.CSV and
-/// GRUB's stub grub.cfg in EFI/Sparky, NVRAM to shimx64.efi); else the
+/// GRUB's stub grub.cfg in EFI/sparky, NVRAM to shimx64.efi); else the
 /// unsigned one (grubx64.efi alone, NVRAM to it).  Package versions are
 /// shaped like trixie's, not recorded.
 fn tree(shim: bool) -> Tree {
@@ -147,9 +149,11 @@ fn tree(shim: bool) -> Tree {
         .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
         .file("/proc/sys/kernel/hostname", "sparkytest\n")
         .file("/proc/cmdline", format!("BOOT_IMAGE=/boot/vmlinuz-{k} root=/dev/mapper/{name} ro quiet cryptdevice=UUID={LUKS}:{name} root=/dev/mapper/{name} splash\n"));
-    // EFI/Sparky as grub-install left it, and securebootfix's copy of it
-    // in EFI/debian.
-    for dir in ["Sparky", "debian"] {
+    // EFI/sparky as the install has it (grubefiinstall made the lower-case
+    // dir first; grub-install --bootloader-id=Sparky then reused it, FAT
+    // ignoring case), and securebootfix's copy of it in EFI/debian.  The
+    // NVRAM entry above still says \EFI\Sparky.
+    for dir in ["sparky", "debian"] {
         let d = format!("/boot/efi/EFI/{dir}");
         t.file(&format!("{d}/grubx64.efi"), &grub);
         if shim {
@@ -224,7 +228,8 @@ const INSTALL: &str = "chroot /mnt/bko-target grub-install --target=x86_64-efi -
 /// The boot stage's steps, in order: the restored key file's keyslot
 /// (beside the passphrase GRUB asks for, the temporary key removed) before
 /// update-initramfs remakes the image encrypt_hook puts the key file in;
-/// then GRUB into EFI/Sparky (one grub-install, Debian's), its fallback
+/// then GRUB into EFI/sparky (one grub-install, Debian's, bootloader-id
+/// Sparky: FAT ignores case), its fallback
 /// copy renewed, update-grub, and the boot entry to LOADER.  securebootfix's
 /// EFI/debian stays as restored: nothing names it.
 fn boot_steps(bt: &str, loader: &str) {
@@ -243,6 +248,9 @@ fn boot_steps(bt: &str, loader: &str) {
         .find("chroot /mnt/bko-target update-initramfs -u -k all\n")
         .expect(bt);
     let g = bt.find(INSTALL).expect(bt);
+    // grub-install --bootloader-id=Sparky writes into the ESP's EFI/sparky:
+    // FAT ignores case, so the plan's EFI/Sparky (the NVRAM entry's
+    // spelling) and EFI/BOOT are the restored EFI/sparky and EFI/boot.
     let fb = bt
         .find("cp /mnt/bko-target/boot/efi/EFI/Sparky/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n")
         .expect(bt);
@@ -262,15 +270,16 @@ fn boot_steps(bt: &str, loader: &str) {
             && !bt.contains("--bootloader-id=debian")
             && !bt.contains("EFI/debian")
             && !bt.contains("--removable")
+            && !bt.contains("extra-removable")
             && !bt.contains("GRUB_ENABLE_CRYPTODISK"),
         "{bt}"
     );
 }
 
 /// SparkyLinux 8.4's Calamares install read back and planned, the signed
-/// path (shim in EFI/Sparky, NVRAM to shimx64.efi): supported by its ID;
+/// path (shim in EFI/sparky, NVRAM to shimx64.efi): supported by its ID;
 /// the LUKS1 container made again with its UUID (which the GRUB stubs in
-/// EFI/Sparky and EFI/debian name) and the source's costs, the root's ext4
+/// EFI/sparky and EFI/debian name) and the source's costs, the root's ext4
 /// with its UUID; GRUB's passphrase keyslot asked for (cryptodisk), and the
 /// restored `/crypto_keyfile.bin`'s keyslot added before update-initramfs;
 /// update-grub (Debian's GRUB); grub-install with bootloader-id Sparky.
@@ -315,15 +324,17 @@ fn sparky_guest() {
             .unwrap_or_else(|| panic!("{p}: {files:?}"))
     };
     for p in [
-        "EFI/Sparky/shimx64.efi",
+        "EFI/sparky/shimx64.efi",
         "EFI/debian/grub.cfg",
         "EFI/debian/shimx64.efi",
     ] {
         file(p);
     }
+    // The fallback's bytes are GRUB's in both dirs; the dump names the
+    // first in its (case-sensitive) order, EFI/debian before EFI/sparky.
     assert_eq!(
         s(file("EFI/boot/bootx64.efi"), &["same_as"]),
-        "EFI/Sparky/grubx64.efi"
+        "EFI/debian/grubx64.efi"
     );
 
     let b = plan(&v, &[]);
@@ -339,6 +350,10 @@ fn sparky_guest() {
         asm.contains(&format!("cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={tmp}.volume-key --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid={LUKS} --key-file={tmp} /dev/vdb2\n")),
         "{asm}"
     );
+    // Asked for, the passphrase lands in slot 1 (the temporary key holds 0
+    // until the boot stage removes it, the key file going to 2): not the
+    // source's 0 and 1, a known difference awaiting the user
+    // (docs/design/sparky.md, "Awaiting the user").
     let ask = asm
         .find(&format!(
             "cryptsetup luksAddKey --key-file={tmp} --pbkdf-force-iterations=7598376 /dev/vdb2\n"
@@ -371,7 +386,8 @@ fn sparky_guest() {
     assert!(k[0].text.contains("GRUB"), "{}", k[0].text);
 
     // --key-file (BackShot1's typed passphrase): its keyslot is GRUB's, and
-    // the key file joins it; nothing asked, nothing removed.
+    // the key file joins it; nothing asked, nothing removed (slots 0 and 1,
+    // as on the source).
     let b = plan(
         &v,
         &[
@@ -398,7 +414,7 @@ fn sparky_guest() {
     );
 }
 
-/// The unsigned path (grub-install left grubx64.efi alone in EFI/Sparky,
+/// The unsigned path (grub-install left grubx64.efi alone in EFI/sparky,
 /// NVRAM to it): the same plan, the boot entry to grubx64.efi.
 #[test]
 fn sparky_unsigned_grub() {
@@ -413,4 +429,39 @@ fn sparky_unsigned_grub() {
         .collect();
     assert_eq!(keys, vec![(open_as(), "passphrase")]);
     boot_steps(&plan_text_of(b.stage(Stage::Boot)), "grubx64.efi");
+}
+
+/// No NVRAM entry on the layout's disks (the source booted through the
+/// fallback EFI/boot/bootx64.efi, or its NVRAM was cleared): bootloader_id()
+/// has only its ESP scan to go by.  KNOWN GAP, not fixed
+/// (docs/design/sparky.md, "Awaiting the user", "Open items"): the dump
+/// lists the ESP's files in Sys::list's case-sensitive order (EFI/boot,
+/// EFI/debian, EFI/sparky), the scan takes the first dir holding the GRUB
+/// or shim image, EFI/debian (securebootfix's copy), and load plans
+/// `grub-install
+/// --bootloader-id=debian --no-nvram` and the fallback's copy from
+/// EFI/debian/grubx64.efi: securebootfix's EFI/debian rewritten, EFI/sparky
+/// left as restored (no NVRAM entry is made: the source had none).  This
+/// test asserts what is wanted (Sparky, as GRUB_DISTRIBUTOR says); it is
+/// ignored until the user approves a fix.
+#[test]
+#[ignore = "known gap awaiting the user's approval: with no NVRAM entry, load plans grub-install --bootloader-id=debian (docs/design/sparky.md, open items)"]
+fn sparky_no_nvram() {
+    let t = tree(true);
+    for n in ["Boot0001", "BootOrder", "BootCurrent"] {
+        std::fs::remove_file(t.p(&format!(
+            "/sys/firmware/efi/efivars/{n}-{}",
+            crate::efi::GLOBAL
+        )))
+        .unwrap();
+    }
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(s(&v, &["os", "id"]), "sparky");
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = plan_text_of(b.stage(Stage::Boot));
+    assert!(
+        bt.contains(INSTALL) && !bt.contains("--bootloader-id=debian"),
+        "{bt}"
+    );
 }

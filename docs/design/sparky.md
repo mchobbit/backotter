@@ -360,6 +360,62 @@ passphrase typed at GRUB, as with Manjaro.
   skel and the target's are the same files here (one squashfs), so it should
   change nothing but owners.
 
+## Awaiting the user
+
+### Known restore differences
+
+These are restore output that is not the source's. They are expected
+fsmeta/judge differences, the same as `docs/design/parrot.md` records for
+Parrot (on branch `os/parrot`: "The known difference, pending the user's
+decision"). They wait for the user's approval at the fsmeta/judge review.
+Load is not changed for them here.
+
+- **Keyslot numbers, on a restore that asks for the passphrase** (no
+  `--key-file`). The source has the passphrase in slot 0 and
+  `/crypto_keyfile.bin` (Calamares's luksbootkeyfile) in slot 1. Load
+  makes the container with a temporary key in slot 0 (`luksFormat`). The
+  assemble stage adds the asked passphrase in slot 1 (`luksAddKey`, at the
+  source's first slot's iterations). The boot stage adds the key file in
+  slot 2, then removes the temporary key (`luksRemoveKey`, slot 0 freed).
+  So the restore has slots 1 and 2. Nothing reads the numbers: GRUB and
+  cryptsetup try every slot, and boot is unaffected.
+- **The key file slot's PBKDF2 iterations.** They come from the rescue
+  system's `luksAddKey` benchmark, not from the source's slot 1. This is
+  true on both paths.
+- **With `--key-file`** (BackShot1's typed passphrase, as for Parrot),
+  `luksFormat` puts the passphrase in slot 0 and the boot stage the key file
+  in slot 1. That layout matches the source; only the iterations above
+  differ.
+
+A possible generic fix, not made: load could pin the slots. The temporary key
+would go to `--key-slot=7`, the passphrase to `--key-slot=0` and the key file
+to `--key-slot=1`, so slot 7 is the one removed. That changes restore output
+for every LUKS cryptodisk restore that adds a key file (Manjaro's and
+Parrot's as well as Sparky's). It needs the user's approval and an
+fsmeta/judge comparison.
+
+### Open items
+
+- **No NVRAM entry on the layout's disks: load takes `debian` as GRUB's
+  bootloader id.** This was confirmed by the ignored scenario test
+  `scenarios::sparky::sparky_no_nvram`, which is the signed install with
+  Boot0001, BootOrder and BootCurrent removed. When no entry names a disk
+  being restored, `bootloader_id()` (`holt/src/load/commands.rs`) scans the
+  ESP's file list. That list is in `Sys::list`'s case-sensitive order
+  (`EFI/boot`, `EFI/debian`, `EFI/sparky`). The scan takes the first
+  directory holding the GRUB or shim image, which is securebootfix's
+  `EFI/debian`. The plan is then
+  `chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --no-nvram`,
+  and the fallback is copied from `EFI/debian/grubx64.efi`. As a result,
+  securebootfix's `EFI/debian` is rewritten and `EFI/sparky` is left as
+  restored. No NVRAM entry is made, because the source had none. The test
+  asserts what is wanted (`--bootloader-id=Sparky`) and stays `#[ignore]`d
+  until a fix is approved. Proposed fix: when several ESP directories hold
+  the same GRUB, the scan prefers a directory other than `debian`, or the
+  one matching `GRUB_DISTRIBUTOR` (case-insensitively, as FAT does). It
+  changes load logic and so restore output, so it needs the user's
+  approval.
+
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
@@ -394,18 +450,26 @@ passphrase typed at GRUB, as with Manjaro.
       Under `--json` that passphrase is a `key_needed` problem until
       `--key-file` gives it. The boot stage adds the restored
       `/crypto_keyfile.bin` as a keyslot and removes the temporary key,
-      before `update-initramfs -u -k all`.
+      before `update-initramfs -u -k all`. The slot numbers then are not
+      the source's (1 and 2, not 0 and 1), nor is the key file slot's
+      cost. With `--key-file` the numbers match the source's, but the
+      cost still does not. See "Awaiting the user" above.
     - The initramfs: `update-initramfs` runs the restored system's hooks,
       Calamares's `encrypt_hook` in `/usr/share/initramfs-tools/hooks/`
       among them, so the new image carries `/crypto_keyfile.bin` and
       crypttab again (the file's bytes are the restored ones, which now
       have a keyslot).
-    - GRUB: one `grub-install --bootloader-id=Sparky --no-nvram`, the
-      fallback `EFI/BOOT/BOOTX64.EFI` (a copy of `EFI/Sparky/grubx64.efi`
-      on the source) renewed from it, `update-grub` with os-prober off, and
-      the NVRAM entry made again for `\EFI\Sparky\shimx64.efi` (or
-      `grubx64.efi`). `EFI/debian` is not rewritten (not needed, since the
-      UUIDs are kept).
+    - GRUB: one `grub-install --bootloader-id=Sparky --no-nvram` (the
+      bootloader id from the NVRAM entry's `\EFI\Sparky\`; on the ESP it
+      writes into the install's lower-case `EFI/sparky`, since FAT ignores
+      case, and the scenario's ESP has `EFI/sparky` as the install does),
+      the fallback `EFI/BOOT/BOOTX64.EFI` (a copy of GRUB on the source,
+      the same bytes as `EFI/sparky/grubx64.efi` and
+      `EFI/debian/grubx64.efi`) renewed from it, `update-grub` with
+      os-prober off, and the NVRAM entry made again for
+      `\EFI\Sparky\shimx64.efi` (or `grubx64.efi`). `EFI/debian` is not
+      rewritten (not needed, since the UUIDs are kept), as long as the
+      source had an NVRAM entry for the disk (see "Open items" above).
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
   under DISK_DIR.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

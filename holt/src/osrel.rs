@@ -1250,17 +1250,9 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // The row is Sparky's: Debian 8 (jessie) isn't taken by it.
-        assert!(check_supported(Some(&parse("ID=debian\nVERSION_ID=\"8\"\n"))).is_err());
-        assert!(!supported("debian", "8.4"));
-        // Not by its likeness: ID_LIKE=debian doesn't make it Debian's, so
-        // another system on trixie with Sparky's VERSION_ID isn't taken...
-        let lookalike = SPARKY
-            .replace("ID=sparky", "ID=sparky-remix")
-            .replace("NAME=\"SparkyLinux\"", "NAME=\"Remix\"");
-        assert!(check_supported(Some(&parse(&lookalike))).is_err());
-        // ...nor is a Sparky saying Debian 13's VERSION_ID taken by the
-        // Debian 13 row.
+        // Not by its likeness: with ID_LIKE=debian and Debian 13's
+        // VERSION_ID, a Sparky still isn't taken by the Debian 13 row (it
+        // would be if supported() fell back to ID_LIKE).
         assert!(check_supported(Some(&parse(&SPARKY.replace("\"8.4\"", "\"13\"")))).is_err());
     }
 

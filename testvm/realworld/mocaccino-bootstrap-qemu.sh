@@ -424,9 +424,12 @@ if ((${#fails[@]} == 0)); then
         check "the ESP: EFI/Mocaccino_Linux/grubx64.efi, and EFI/boot/bootx64.efi the same (installEFIFallback)" \
             on root 'e=/boot/efi/EFI; test -s $e/Mocaccino_Linux/grubx64.efi &&
                      f=$(find $e -maxdepth 2 -iname bootx64.efi | head -n 1) && test -n "$f" && cmp -s $e/Mocaccino_Linux/grubx64.efi "$f"'
-        check "the initramfs: dracut's own (mocaccino-dracut), its crypt module, no live initramfs left" \
-            on root 'ls /boot/initramfs-vanilla-x86_64-*-mocaccino >/dev/null && lsinitrd -m /boot/initramfs-vanilla-x86_64-*-mocaccino | grep -qx crypt &&
-                     test ! -e /boot/Initrd'
+        # The live initramfs had this very name (the ISO's /boot/Initrd links
+        # to it, and may stay if no package owns the link): the rebuilt one is
+        # told by its crypttab, which the live system hasn't.
+        check "the initramfs: dracut's own (mocaccino-dracut), its crypt module and /etc/crypttab, not the live one" \
+            on root 'i=$(ls /boot/initramfs-vanilla-x86_64-*-mocaccino) && test "$(echo "$i" | wc -l)" = 1 && lsinitrd -m "$i" | grep -qx crypt &&
+                     lsinitrd "$i" | grep -qE "(^|[[:space:]])etc/crypttab$"'
         check "no installer left: no calamares, no /etc/calamares, no Installer.desktop for tester" \
             on root '! command -v calamares >/dev/null && test ! -e /etc/calamares &&
                      for f in /home/tester/Desktop/Installer.desktop /etc/skel/Desktop/Installer.desktop; do test ! -e $f && test ! -L $f || exit 1; done'

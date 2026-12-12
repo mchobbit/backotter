@@ -86,7 +86,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "crypttab_line", "fstab_text", "crypttab_text", "grub_cmdline", "grub_default_params",
              "grub_default_rewrite", "locale_bases", "mocaccino_locale_gen_rewrite", "locale_conf_text",
              "vconsole_rewrite", "x11_keyboard_text", "dracut_luks_conf_text", "hosts_text", "kernel_version",
-             "exec_sequence"]
+             "sshd_includes_dropins", "exec_sequence"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -525,11 +525,126 @@ class Image(Base):
         self.assertEqual(self.out(f"exec_sequence {f}").strip(), quoted("EXEC_SEQUENCE"))
 
     def test_kernel_version(self):
+        # The ISO's own (MocaccinoOS-KDE-0.20261201.iso's rootfs.squashfs).
+        self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18.65-mocaccino"), "vanilla 6.18.65\n")
         self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18.67-mocaccino"), "vanilla 6.18.67\n")
         self.assertEqual(self.out("kernel_version kernel-vanilla-x86_64-6.18-mocaccino"), "vanilla 6.18\n")
         for name in ("bzImage", "kernel-vanilla-aarch64-6.18.67-mocaccino", "kernel-vanilla-x86_64-6.18.67",
                      "vmlinuz-6.18.67", "kernel-vanilla-x86_64--mocaccino"):
             self.assertEqual(self.out(f"kernel_version {name}"), "", name)
+
+
+    def test_sshd_include(self):
+        # The ISO's sshd_config: its one active line is the Include, quoted.
+        for text, want in (('#Port 22\nInclude "/etc/ssh/sshd_config.d/*.conf"\n', 0),
+                           ("Include /etc/ssh/sshd_config.d/*.conf\n", 0),
+                           ('  Include  "/etc/ssh/sshd_config.d/*.conf"  \n', 0),
+                           ('#Include "/etc/ssh/sshd_config.d/*.conf"\n', 1),
+                           ('Include "/etc/ssh/other.d/*.conf"\n', 1),
+                           ('Include "/etc/ssh/sshd_config.d/*.conf\n', 1),
+                           ("PermitRootLogin no\n", 1)):
+            f = self.tmpfile(text)
+            rc, _, err = self.sh(f"sshd_includes_dropins {f}")
+            self.assertEqual(rc, want, (text, err))
+        self.assertIn('sshd_includes_dropins "$T/etc/ssh/sshd_config" || die', TEXT)
+
+
+# The top level of the ISO's rootfs.squashfs (unsquashfs -lls), its links
+# left out: no sys.
+SQUASHFS_TOP = "boot dev etc home media mnt opt proc root run tmp usr var".split()
+
+
+class Mounts(unittest.TestCase):
+    """The live root's and the target's mount points, with mount faked: it
+    stops on a mount point that isn't a directory."""
+
+    FAKE_MOUNT = 'mount() { local a; for a; do :; done; [[ -d $a ]] || { echo "mount point $a does not exist"; exit 32; }; }\n'
+
+    def test_live_mount_points_on_the_isos_top_level(self):
+        start = TEXT.index('mkdir -p "$L"/{dev,proc,sys,run,tmp}')
+        end = TEXT.index('\n', TEXT.index('mount --bind "$W/iso" "$L/tmp/mnt/device"'))
+        block = TEXT[start:end + 1]
+        self.assertLess(start, TEXT.index('mount --rbind /sys "$L/sys"'))
+        with tempfile.TemporaryDirectory() as t:
+            live = Path(t, "live")
+            for d in SQUASHFS_TOP:
+                (live / d).mkdir(parents=True)
+            Path(t, "iso").mkdir()
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nL={live} W={t}\n{self.FAKE_MOUNT}{block}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("mounted", r.stdout)
+            self.assertTrue((live / "sys").is_dir())
+            # Without the mkdir, the ISO's tree stops it as the first rehearsal
+            # stopped.
+            shutil.rmtree(live / "sys")
+            unmade = block.replace('mkdir -p "$L"/{dev,proc,sys,run,tmp}', ":")
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nL={live} W={t}\n{self.FAKE_MOUNT}{unmade}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("/sys does not exist", r.stdout)
+
+    def test_target_mount_points_made_first(self):
+        # The mount module's os.makedirs before each mount, /sys included,
+        # which the squashfs hasn't and unpackfs's rsync leaves in place.
+        start = TEXT.index('mount -t ext4 -o defaults "/dev/mapper/$MAP" "$T"')
+        end = TEXT.index('\n', TEXT.index('mount -t efivarfs'))
+        block = TEXT[start:end + 1]
+        with tempfile.TemporaryDirectory() as t:
+            tgt, live = Path(t, "target"), Path(t, "live")
+            tgt.mkdir()
+            (live / "run" / "lock").mkdir(parents=True)
+            # sysfs, faked: efivars is the kernel's, under the fresh /sys mount.
+            fake = self.FAKE_MOUNT + f'mkdir() {{ command mkdir "$@"; [[ $* != *"{tgt}/sys" ]] || command mkdir -p "{tgt}/sys/firmware/efi/efivars"; }}\n'
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nT={tgt} L={live} MAP=m ESP=/dev/x1\n{fake}{block}echo mounted\n"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for d in ("boot/efi", "dev", "proc", "run/lock", "sys"):
+                self.assertTrue((tgt / d).is_dir(), d)
+        rsync = TEXT[TEXT.index("live rsync -aHAXSr"):]
+        rsync = rsync[:rsync.index('"$TL"')]
+        self.assertNotIn("--delete", rsync)
+        for x in ("/proc/", "/sys/", "/dev/", "/run/", "/run/udev/", "/run/lock/", "/sys/firmware/efi/efivars/"):
+            self.assertIn(f"--exclude {x} ", rsync)
+
+
+class Tools(unittest.TestCase):
+    """What the script runs where: the live root's tools, the image's."""
+
+    def tools(self, start):
+        m = re.search(rf"^for t in ({start}[^;]*); do", TEXT, re.M | re.S)
+        self.assertTrue(m, start)
+        return m.group(1).replace("\\\n", " ").split()
+
+    def test_live_tools(self):
+        # unpackfs stops when the live system has no unsquashfs.
+        self.assertEqual(self.tools("sfdisk"), ["sfdisk", "mkfs.fat", "mkfs.ext4", "cryptsetup", "rsync", "unsquashfs",
+                                                "mkswap", "systemd-machine-id-setup", "python3"])
+
+    def test_image_tools(self):
+        got = self.tools("luet")
+        for t in ("luet", "mocaccino-dracut", "dracut", "lsinitrd", "grub-install", "grub-mkconfig", "efibootmgr",
+                  "locale-gen", "env-update", "chpasswd", "getent", "cryptsetup", "systemctl", "ssh-keygen"):
+            self.assertIn(t, got)
+        code = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        for t in re.findall(r"\bin_root ([a-z][a-z0-9.-]+)", code):
+            if t not in ("sh", "rm", "ln", "chown", "id", "hwclock"):
+                self.assertIn(t, got, t)
+
+    def test_initramfs_rebuilt_not_the_live_one(self):
+        # The live initramfs has mocaccino-dracut's very name: its sum, taken
+        # before the luet uninstall, must differ from the result's.
+        taken = TEXT.index('live_initramfs=$(sha256sum 2>/dev/null <"$T$INITRAMFS"')
+        self.assertLess(taken, TEXT.index("luet_rm kernel/mocaccino-lts-initramfs"))
+        checked = TEXT.index('[[ $(sha256sum <"$T$INITRAMFS" | cut -d\' \' -f1) != "$live_initramfs" ]] ||')
+        self.assertLess(TEXT.index("in_root mocaccino-dracut --rebuild-all --force"), checked)
+        self.assertLess(checked, TEXT.index("in_root lsinitrd -m"))
+
+    def test_rehearsal_initramfs_check(self):
+        # /boot/Initrd (the ISO's link to the live initramfs's name) may stay:
+        # the rebuilt image is told by its crypttab.
+        self.assertNotIn("test ! -e /boot/Initrd", QTEXT)
+        self.assertIn('lsinitrd "$i" | grep -qE "(^|[[:space:]])etc/crypttab$"', QTEXT)
 
 
 class Passphrase(Base):

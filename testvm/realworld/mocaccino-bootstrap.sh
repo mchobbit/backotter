@@ -371,9 +371,16 @@ hosts_text() {
 
 # kernel_version FILE_NAME: the kernel's version from its /boot name as
 # mocaccino-dracut reads it (kernel-TYPE-ARCH-VERSION-mocaccino), with its
-# type: "vanilla 6.18.67"; nothing for any other name.
+# type: "vanilla 6.18.65"; nothing for any other name.
 kernel_version() {
     printf '%s\n' "$1" | sed -n 's/^kernel-\([A-Za-z0-9_]*\)-x86_64-\([0-9][0-9.]*[0-9]\)-mocaccino$/\1 \2/p'
+}
+
+# sshd_includes_dropins FILE: yes (status 0) when FILE has an active
+# Include of /etc/ssh/sshd_config.d/*.conf, its path bare or in double
+# quotes.
+sshd_includes_dropins() {
+    grep -qE '^[[:space:]]*Include[[:space:]]+("/etc/ssh/sshd_config\.d/\*\.conf"|/etc/ssh/sshd_config\.d/\*\.conf)[[:space:]]*$' "$1"
 }
 
 # exec_sequence FILE: settings.conf's "- exec:" module names, in order, on
@@ -509,6 +516,12 @@ MODS=$CAL/modules
 BRAND=$CAL/branding/default/branding.desc
 MOCMOD=$L/usr/lib64/calamares/modules/mocaccino/main.py
 for f in "$CAL/settings.conf" "$BRAND" "$MOCMOD"; do [[ -f $f ]] || die "the live root has no ${f#"$L"}"; done
+# The live session's own mount points.  rootfs.squashfs has no /sys (its
+# top level: boot dev etc home media mnt opt proc root run tmp usr var and
+# the usr links); the live initramfs makes it.  Made here in the overlay's
+# tmpfs upper only: unpackfs copies the squashfs itself, not this overlay,
+# so the target gets /sys as a real install does, from the mount module.
+mkdir -p "$L"/{dev,proc,sys,run,tmp}
 mount --rbind /dev "$L/dev"; mount --make-rslave "$L/dev"
 mount -t proc proc "$L/proc"
 mount --rbind /sys "$L/sys"; mount --make-rslave "$L/sys"
@@ -518,7 +531,9 @@ if [[ -d /run/udev ]]; then mkdir -p "$L/run/udev"; mount --bind /run/udev "$L/r
 mount -t tmpfs -o mode=1777 tmp "$L/tmp"
 mkdir -p "$L/tmp/mnt/device"; mount --bind "$W/iso" "$L/tmp/mnt/device"
 live() { chroot "$L" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C "$@"; }
-for t in sfdisk mkfs.fat mkfs.ext4 cryptsetup rsync mkswap systemd-machine-id-setup python3; do
+# unsquashfs: unpackfs stops before it copies when the live system has none
+# (it only counts the files with it).
+for t in sfdisk mkfs.fat mkfs.ext4 cryptsetup rsync unsquashfs mkswap systemd-machine-id-setup python3; do
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
 
@@ -646,7 +661,12 @@ ESP_UUID=$(blkid -s UUID -o value "$ESP")
 # --- mount ------------------------------------------------------------------------------
 # The partitions and mount.conf's extraMounts, sorted by mount point; no
 # mountOptions, so "defaults" for each (the extra mounts' own options for
-# the binds).  The installer's mount point is tempfile.mkdtemp's.
+# the binds).  The installer's mount point is tempfile.mkdtemp's.  Each
+# mount point is the module's os.makedirs (umask 022: 755); unpackfs's rsync
+# then skips /proc, /sys, /dev and /run (extraMounts' excludes) and deletes
+# nothing, so the new system keeps these: /sys among them, though the
+# squashfs has none.  (chcon --reference, which the module tries, isn't in
+# the image: it only warns.)
 TL=$(live mktemp -d /tmp/calamares-root-XXXXXXXX)
 T=$L$TL
 step "mounting the target at $TL"
@@ -702,7 +722,7 @@ check_writes
 in_root() { chroot "$T" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     HOME=/root LANG=C.UTF-8 "$@"; }
 for t in luet mocaccino-dracut dracut lsinitrd grub-install grub-mkconfig efibootmgr locale-gen env-update groupadd \
-    useradd usermod chpasswd systemctl ssh-keygen sshd which; do
+    useradd usermod chpasswd getent cryptsetup systemctl ssh-keygen sshd which; do
     in_root sh -c "command -v $t" >/dev/null || die "the image has no $t"
 done
 # The kernel luet installed: one, as mocaccino-dracut names it.
@@ -714,6 +734,9 @@ kver=$kv-mocaccino
 INITRAMFS=/boot/initramfs-vanilla-x86_64-$kver
 [[ -d $T/usr/lib/modules/$kver || -d $T/lib/modules/$kver ]] || die "the image has no /usr/lib/modules/$kver"
 echo "kernel: ${kernels[0]##*/} (modules $kver); live initramfs: $(ls "$T$INITRAMFS" "$T/boot/Initrd" 2>/dev/null | sed "s|^$T||" | paste -sd ' ' -)"
+# The live initramfs has the very name mocaccino-dracut writes (/boot/Initrd
+# links to it): its sum, to tell a rebuilt one from it.
+live_initramfs=$(sha256sum 2>/dev/null <"$T$INITRAMFS" | cut -d' ' -f1) || live_initramfs=none
 GRUB_DEFAULTS=$T/etc/default/grub
 [[ -f $GRUB_DEFAULTS ]] || die "the image has no /etc/default/grub (grubcfg would write its own)"
 [[ ! -e $T/etc/sddm.conf || -f $T/etc/sddm.conf ]] || die "the image's /etc/sddm.conf isn't a file"
@@ -894,6 +917,8 @@ for p in $LUET_REMOVE; do luet_rm "$p"; done
 in_root rm -rf /etc/skel/Desktop/Installer.desktop
 in_root env-update >/dev/null 2>&1 || echo "env-update failed (the installer goes on too)"
 [[ -s $T$INITRAMFS ]] || { tail -n 20 "$W/dracut.log"; die "mocaccino-dracut made no $INITRAMFS: the system couldn't boot"; }
+[[ $(sha256sum <"$T$INITRAMFS" | cut -d' ' -f1) != "$live_initramfs" ]] ||
+    { tail -n 20 "$W/dracut.log"; die "$INITRAMFS is still the live initramfs: mocaccino-dracut didn't rebuild it"; }
 in_root lsinitrd -m "$INITRAMFS" >"$W/initrd-modules.txt" 2>&1 || true
 in_root lsinitrd "$INITRAMFS" >"$W/initrd-files.txt" 2>&1 || true
 grep -qx crypt "$W/initrd-modules.txt" || die "the initramfs has no dracut crypt module: it couldn't open the root"
@@ -965,8 +990,9 @@ step "SSH for BackShot1: root by key only, the fixed host key"
 for u in sshd avahi-daemon; do
     [[ -e $T/usr/lib/systemd/system/$u.service || -e $T/lib/systemd/system/$u.service ]] || die "the image has no $u.service"
 done
-grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$T/etc/ssh/sshd_config" ||
-    die "the image's /etc/ssh/sshd_config doesn't include sshd_config.d/*.conf"
+# The image's line is Include "/etc/ssh/sshd_config.d/*.conf" (quoted), the
+# only active line of its sshd_config: the drop-in's PermitRootLogin wins.
+sshd_includes_dropins "$T/etc/ssh/sshd_config" || die "the image's /etc/ssh/sshd_config doesn't include sshd_config.d/*.conf"
 install -d -m 700 "$T/root/.ssh"
 install -m 600 "$KEYS/authorized_keys" "$T/root/.ssh/authorized_keys"
 install -d -m 755 "$T/etc/ssh/sshd_config.d"

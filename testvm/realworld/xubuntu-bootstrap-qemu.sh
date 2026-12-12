@@ -47,7 +47,11 @@
 #            running initrd dracut's (systemd, crypttab's dm_crypt-0, lvm);
 #            GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"; EFI/ubuntu's shim and
 #            GRUB; no installer or live package, cdrom.sources gone,
-#            ubuntu.sources kept; cloud-init ran once and is disabled (the
+#            ubuntu.sources kept; the kernels as curtin's purge leaves them
+#            (the newest running; when that isn't the image's 7.0.0-30, its
+#            signed image purged and linux-image-unsigned-7.0.0-30-generic
+#            installed in its place, with its modules, zfs modules, vmlinuz
+#            and initrd); cloud-init ran once and is disabled (the
 #            locale en_US.UTF-8, the time zone Europe/Paris); the user tester
 #            (the installer's groups); the machine-id, keyboard, netplan
 #            files; sshd and avahi enabled; the os-prober drop-in gone.  Then
@@ -92,6 +96,7 @@ SERIAL=BKOXUBTEST HOST=xubtest
 TDEV=nvme0n1 SIZE=40G           # the target disk
 MAPNAME=dm_crypt-0              # curtin's mapping of the root volume
 LVMAP=/dev/mapper/ubuntu--vg-ubuntu--lv
+IMAGE_KREL=7.0.0-30-generic     # the image's kernel (minimal.squashfs), the live one too (casper/vmlinuz)
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/xubuntu
@@ -385,7 +390,8 @@ if ((${#fails[@]} == 0)); then
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; pvs; vgs; lvs; swapon --show; cat /etc/fstab /etc/crypttab; ls -la /boot;
                  find /boot/efi -type f | sort; ls -la /etc/default/grub.d /etc/dracut.conf.d /etc/cloud/cloud.cfg.d; grep -E "^GRUB_" /etc/default/grub;
                  grep -E "^\s*(menuentry|submenu) " /boot/grub/grub.cfg; cat /proc/cmdline; mokutil --sb-state; id tester; cloud-init status --long;
-                 localectl; timedatectl; ls /etc/apt/sources.list.d; dpkg-query -W "linux-image-*"' >"$W/xubuntu-facts.txt" 2>&1 || true
+                 localectl; timedatectl; ls /etc/apt/sources.list.d;
+                 dpkg-query -W -f "\${db:Status-Abbrev} \${Package} \${Version}\n" "linux-image-*" "linux-modules-*" "linux-main-modules-*"' >"$W/xubuntu-facts.txt" 2>&1 || true
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
         check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
         check "os-release says Ubuntu 26.04" sh -c "grep -qx 'ID=ubuntu' '$W/xubuntu-facts.txt' && grep -qx 'VERSION_ID=\"26.04\"' '$W/xubuntu-facts.txt'"
@@ -428,6 +434,17 @@ if ((${#fails[@]} == 0)); then
                      ! dpkg-query -W -f "\${db:Status-Status} \${Package}\n" casper initramfs-tools cryptsetup-initramfs ubiquity 2>/dev/null | grep -q "^installed " &&
                      test ! -e /etc/apt/sources.list.d/cdrom.sources && test -s /etc/apt/sources.list.d/ubuntu.sources &&
                      test -z "$(dpkg-divert --list /usr/sbin/update-initramfs)" && ! mountpoint -q /cdrom'
+        # curtin's ensure_one_kernel purges the image's kernel when linux-generic
+        # brings a newer one, and apt installs linux-image-unsigned-<old> for
+        # linux-main-modules-zfs-<old>'s "linux-image-<old> |
+        # linux-image-unsigned-<old>": the old kernel stays, unsigned.
+        check "the kernels as curtin's purge leaves them: the newest runs; unless it is $IMAGE_KREL, linux-image-$IMAGE_KREL purged and linux-image-unsigned-$IMAGE_KREL, its modules and zfs modules installed, its vmlinuz and initrd in /boot" \
+            on root 'k='"$IMAGE_KREL"'; r=$(uname -r); st() { dpkg-query -W -f "\${db:Status-Status}" "$1" 2>/dev/null; }
+                     test "$(st linux-image-$r)" = installed && test "$(ls -v /boot/vmlinuz-* | tail -n 1)" = /boot/vmlinuz-$r || exit 1
+                     if [ "$r" = "$k" ]; then test "$(st linux-image-unsigned-$k)" != installed; exit; fi
+                     s=$(st linux-image-$k); test "$s" != installed && test "$s" != config-files || exit 1
+                     for p in linux-image-unsigned-$k linux-modules-$k linux-main-modules-zfs-$k; do test "$(st $p)" = installed || exit 1; done
+                     test -s /boot/vmlinuz-$k && test -s /boot/initrd.img-$k'
         # The marker file makes cloud-init status say "disabled" (status.py's
         # get_bootstatus), never "done": that it ran once, with no error, is
         # boot-finished and result.json.

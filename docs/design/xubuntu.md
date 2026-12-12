@@ -61,6 +61,12 @@ Two points of the first reading were wrong and are corrected here:
   command line (`rd.luks.uuid=`, `rd.lvm.lv=`) and 70crypt copies crypttab
   into the initrd: systemd-cryptsetup in the initrd opens the volume as
   crypttab's `dm_crypt-0`.
+- **The running kernel.** The installer's chroot runs under the live
+  kernel (casper/vmlinuz, 7.0.0-30-generic), the script's under the rescue's.
+  apt and unattended-upgrades keep the booted kernel's packages from
+  auto-removal, so the script hands them that protection for the live kernel
+  through `APT_CONFIG` (see curthooks). Other `uname -r` readers
+  (ubuntu-drivers' warning, postinst messages) see the rescue's kernel.
 - **`/usr/sbin/update-initramfs` exists** (dracut's wrapper). curtin diverts
   it at the start of curthooks (`dpkg-divert --add --rename --divert
   ...curtin-disabled`, then `#!/bin/true`), puts it back at "final kernel
@@ -121,8 +127,44 @@ under 25 GiB.
 - **curthooks**: update-initramfs diverted; cryptsetup, lvm2, efibootmgr,
   grub-efi-amd64, grub-efi-amd64-signed and shim-signed installed (apt
   removes grub-pc, which conflicts); `apt-get install linux-generic`, and if
-  that brought a newer kernel from the archive, the image's kernels purged
-  (`kernel.remove: existing`); the swap file; curtin's write_files (the
+  that brought a newer kernel from the archive, the image's kernels purged.
+  Verified in the snap's code: subiquity's `models/kernel.py` `render()`
+  gives curtin `kernel: {package: linux-generic, remove: existing}` (a list
+  only on the OEM path, `server/controllers/install.py`); curtin's
+  `commands/curthooks.py` `install_kernel` wraps the install in
+  `distro.ensure_one_kernel` (`distro.py`), which lists the `ii` packages
+  providing `linux-image` before and after and, if the set grew, calls
+  `purge_packages(before)`: `run_apt_command("autopurge",
+  assume_downloaded=True)`, that is `eatmydata apt-get --quiet --assume-yes
+  --option=Dpkg::options::=--force-unsafe-io
+  --option=Dpkg::Options::=--force-confold autopurge
+  linux-image-7.0.0-30-generic` (eatmydata because the target has it), no
+  `apt-get update` first, the environment subiquity's plus
+  `DEBIAN_FRONTEND=noninteractive`, in `util.ChrootableTarget`, which binds
+  /dev with a plain `mount --bind` (no /dev/pts, hence apt's "E: Can not
+  write log (Is /dev/pts mounted?)" there too). apt's resolver then installs
+  `linux-image-unsigned-7.0.0-30-generic` in place of the purged signed
+  image, the other half of `linux-main-modules-zfs-7.0.0-30-generic`'s
+  `Depends: linux-image-7.0.0-30-generic |
+  linux-image-unsigned-7.0.0-30-generic` (dpkg warns "removing anyway"
+  first); `purge` and `remove` plan the same. So the old kernel stays,
+  unsigned, with its modules, zfs modules, headers and tools, and
+  `dpkg-reconfigure` makes its initrd. Checked on 2026-12-12 in two chroots
+  of the ISO's minimal and minimal.standard layers after `apt-get install
+  linux-generic` (7.0.0-48): curtin's command and the script's left the same
+  `dpkg -l 'linux-*7.0.0-30*'` (signed image `un`, the unsigned one, modules,
+  zfs, headers and tools `ii`), also with `uname -r` faked to the live
+  kernel. The installer runs all this under the live kernel (7.0.0-30), which
+  apt (libapt's `GetProtectedKernelsFilter`) and unattended-upgrades keep as
+  the booted one; under the rescue's kernel the 7.0.0-30 packages were
+  auto-removable after the purge, and the installer's unattended-upgrades run
+  removed them (rehearsal 1: `linux-image-unsigned-7.0.0-30-generic` left
+  in `rc`, no 7.0.0-30 in /boot). So every apt in the target reads
+  `APT_CONFIG=/run/bko-live-kernel.conf` (the target's /run, a tmpfs),
+  `APT::NeverAutoRemove` entries `^PATTERN-7\.0\.0-30-generic$` for each
+  `APT::VersionedKernelPackages` pattern, the regex libapt adds for a booted
+  kernel; with it nothing is auto-removable, as under the live kernel. The
+  rehearsal checks that state on the installed system; the swap file; curtin's write_files (the
   machine-id 0444, `/etc/default/keyboard` us/pc105, netplan's
   `00-installer-config.yaml` and cloud-init's networking-off file, both 0600);
   fstab; crypttab; update-initramfs back and `dpkg-reconfigure` of each

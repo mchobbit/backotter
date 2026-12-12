@@ -7,7 +7,8 @@ subiquity's scaled partition sizes and curtin's sfdisk script, the VG and LV
 sizes, curtin's mkfs flags, its swap size, fstab and crypttab to the byte,
 GRUB's carried-over command line and the /etc/default/grub rewrite, the
 installer's /etc/hosts, keyboard, netplan and cloud-init files, the user's
-groups, the kernels curtin reconfigures, the unattended-upgrades file, the
+groups, the kernels curtin reconfigures, the live kernel apt keeps as the
+booted one, curtin's purge of the old kernel, the unattended-upgrades file, the
 passphrase file's shape, the order of the steps.  The rehearsal's BackShot1
 phase: what it stages (`backshot1 stage`'s scripts), and bs1-luks's family S
 on the installer's own crypttab ("dm_crypt-0 UUID=UUID none luks") in a fake
@@ -104,7 +105,8 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 FUNCTIONS = ["die", "check_passphrase", "scale_part", "align_up", "align_down", "layout_bytes", "layout_sfdisk",
              "vg_bytes", "lv_bytes", "mkfs_args", "swap_bytes", "volume_spec", "fstab_text", "crypttab_text",
              "carryover_params", "grub_default_replace", "hosts_text", "keyboard_text", "netplan_text",
-             "installer_groups", "linux_images", "uu_conf_text", "cloudinit_py"]
+             "installer_groups", "linux_images", "bzimage_release", "booted_kernel_conf", "uu_conf_text",
+             "cloudinit_py"]
 
 
 # subiquity's sizes, in Python as subiquity computes them (its
@@ -451,6 +453,48 @@ class Files(Base):
              "linux-image-7.0.0-31-generic/ii /fuse-module, linux-image\n")
         self.assertEqual(self.out("linux_images", q), f"linux-image-{KVER}\nlinux-image-7.0.0-31-generic\n")
 
+    def bzimage(self, release):
+        """A file with an x86 boot setup header whose kernel_version string
+        (at its pointer + 0x200) is RELEASE's uname -v-style line."""
+        img = bytearray(0x400)
+        img[0x202:0x206] = b"HdrS"
+        img[0x20E:0x210] = (0x380 - 0x200).to_bytes(2, "little")
+        line = f"{release} (buildd@lcy02-amd64-048) #30-Ubuntu SMP PREEMPT_DYNAMIC".encode() + b"\0junk"
+        img[0x380:0x380 + len(line)] = line
+        d = Path(tempfile.mkdtemp(prefix="xub-bz-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "vmlinuz").write_bytes(bytes(img))
+        return d / "vmlinuz"
+
+    def test_bzimage_release(self):
+        self.assertEqual(self.out(f"bzimage_release '{self.bzimage(KVER)}'"), f"{KVER}\n")
+        self.assertEqual(self.out(f"bzimage_release '{self.bzimage('7.2.12+deb13-amd64')}'"), "7.2.12+deb13-amd64\n")
+        d = Path(tempfile.mkdtemp(prefix="xub-bz-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "not").write_bytes(b"\0" * 0x400)
+        self.assertNotEqual(self.sh(f"bzimage_release '{d / 'not'}'")[0], 0)
+
+    def test_booted_kernel_conf(self):
+        # libapt's kernel protection regex for the booted kernel, as apt-get
+        # -o Debug::pkgAutoRemove=1 prints it in the target (26.04's
+        # APT::VersionedKernelPackages), one NeverAutoRemove entry a pattern.
+        pats = ["linux-.*", "kfreebsd-.*", "gnumach-.*", ".*-modules", ".*-kernel"]
+        out = self.out("booted_kernel_conf " + " ".join(f"'{x}'" for x in [KVER] + pats))
+        self.assertEqual(out, "APT::NeverAutoRemove {\n"
+                              '  "^linux-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^kfreebsd-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^gnumach-.*-7\\.0\\.0-30-generic$";\n'
+                              '  "^.*-modules-7\\.0\\.0-30-generic$";\n'
+                              '  "^.*-kernel-7\\.0\\.0-30-generic$";\n'
+                              "};\n")
+        regexes = re.findall(r'"(.*)";', out)
+        for name in (f"linux-image-unsigned-{KVER}", f"linux-modules-{KVER}", f"linux-main-modules-zfs-{KVER}",
+                     f"linux-headers-{KVER}", f"linux-tools-{KVER}"):
+            self.assertTrue(any(re.match(x, name) for x in regexes), name)
+        for name in ("linux-image-7.0.0-48-generic", "linux-image-7.0.0-300-generic", "linux-image-7x0x0-30-generic"):
+            self.assertFalse(any(re.match(x, name) for x in regexes), name)
+        self.assertIn('"^linux-.*-7\\.2\\.12\\+deb13-amd64$";', self.out("booted_kernel_conf 7.2.12+deb13-amd64 'linux-.*'"))
+
     def test_unattended_upgrades(self):
         out = self.out("uu_conf_text security")
         self.assertIn('Unattended-Upgrade::OnlyOnACPower "false";\n', out)
@@ -542,6 +586,42 @@ class InstallerSteps(unittest.TestCase):
         self.assertIn("oem=$(in_root ubuntu-drivers list-oem) || die", CODE)
         self.assertIn('[[ -z $oem ]] || die "this machine takes OEM metapackages', CODE)
 
+    def test_kernel_purge_as_curtin(self):
+        # curtin's distro.purge_packages: run_apt_command("autopurge",
+        # assume_downloaded=True): eatmydata when the target has it,
+        # run_apt_command's default options, no apt-get update; its output
+        # in the log (apt's resolver installs linux-image-unsigned-<old>).
+        self.assertIn('if in_root sh -c \'command -v eatmydata\' >/dev/null; then emd=(eatmydata); fi', CODE)
+        self.assertIn('    in_root "${emd[@]}" apt-get "${APT_OPTS[@]}" autopurge $before\n', CODE)
+        for line in CODE.splitlines():
+            if "autopurge" in line:
+                self.assertNotIn("/dev/null", line)
+        self.assertNotIn(" purge ", CODE)
+        self.assertIn("APT_OPTS=(--quiet --assume-yes --option=Dpkg::options::=--force-unsafe-io "
+                      "--option=Dpkg::Options::=--force-confold)", CODE)
+        # ensure_one_kernel's before/after: purge only when the install brought a kernel.
+        i = CODE.index("before=$(kernels)")
+        self.assertLess(i, CODE.index("apt_install linux-generic"))
+        self.assertLess(CODE.index("apt_install linux-generic"), CODE.index("after=$(kernels)"))
+
+    def test_chroot_dev_as_curtin(self):
+        # ChrootableTarget: mount --bind /dev (not recursive: no /dev/pts).
+        self.assertIn('mount --bind /dev "$T/dev"\n', CODE)
+        self.assertNotIn('--rbind /dev "$T/dev"', CODE)
+
+    def test_apt_sees_the_live_kernel(self):
+        # The installer's apt and unattended-upgrades run under the live
+        # kernel (casper/vmlinuz), which they keep as the booted one.
+        self.assertIn('LIVE_KREL=$(bzimage_release "$C/vmlinuz") || die', CODE)
+        self.assertRegex(CODE, r"(?m)^APT_LIVE_KERNEL=/run/\S+\.conf$")
+        self.assertIn('DEBIAN_FRONTEND=noninteractive APT_CONFIG="$APT_LIVE_KERNEL" "$@"; }', CODE)
+        self.assertIn('booted_kernel_conf "$LIVE_KREL" "${kpats[@]}" >"$T$APT_LIVE_KERNEL"', CODE)
+        self.assertIn("apt-config dump --format '%v%n' APT::VersionedKernelPackages", CODE)
+        # Written before any in_root, and in the target's /run (a tmpfs).
+        self.assertLess(CODE.index('mount -t tmpfs tmpfs "$T/run"'), CODE.index(': >"$T$APT_LIVE_KERNEL"'))
+        self.assertLess(CODE.index(': >"$T$APT_LIVE_KERNEL"'), CODE.index("in_root "))
+        self.assertLess(CODE.index('>"$T$APT_LIVE_KERNEL"\n'), CODE.index("in_root apt-get update"))
+
     def guard(self, all_vgs, pvs_map):
         """The 'another disk has a VG' guard from the script's text, with
         lsblk, pvs and vgs stubbed on PATH (xargs runs pvs as a program):
@@ -628,6 +708,15 @@ class Scripts(unittest.TestCase):
         self.assertNotIn('"status: done"', QTEXT)
         self.assertIn("/var/lib/cloud/instance/boot-finished", QTEXT)
         self.assertIn("curtin-preserve-sources.cfg", QTEXT)
+
+    def test_qemu_old_kernel_state(self):
+        # The rehearsal's check of what curtin's purge leaves of the image's kernel.
+        self.assertRegex(QTEXT, rf"(?m)^IMAGE_KREL={re.escape(KVER)}\s")
+        for s in ('test "$(st linux-image-$r)" = installed', 'test "$(st linux-image-unsigned-$k)" != installed',
+                  'test "$s" != installed && test "$s" != config-files',
+                  "for p in linux-image-unsigned-$k linux-modules-$k linux-main-modules-zfs-$k; do test \"$(st $p)\" = installed",
+                  "test -s /boot/vmlinuz-$k && test -s /boot/initrd.img-$k"):
+            self.assertIn(s, QTEXT)
 
     def test_qemu_port_is_its_own(self):
         port = re.search(r"(?m)^PORT=\$\{4:-(\d+)\}", QTEXT).group(1)

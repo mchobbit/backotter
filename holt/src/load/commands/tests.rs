@@ -6734,3 +6734,131 @@ fn a_luks_key_test_acts_only_on_its_two_answers() {
         assert!(err.contains(&format!("on /dev/vdb3: exit {code}")), "{err}");
     }
 }
+
+/// LUKS2's persistent flags map to `cryptsetup open`'s options, with
+/// --persistent first; none gives none; one bko-holt doesn't know (or
+/// dm-integrity's no-journal, or not a string) is an error naming it.
+#[test]
+fn luks2_persistent_flags_map_to_open_options() {
+    let c = |j: &str| crate::json::parse(j).unwrap();
+    let all: Vec<&str> = LUKS2_PERSISTENT_FLAGS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        all,
+        [
+            "allow-discards",
+            "same-cpu-crypt",
+            "submit-from-crypt-cpus",
+            "no-read-workqueue",
+            "no-write-workqueue",
+            "high_priority"
+        ]
+    );
+    assert_eq!(
+        luks2_persistent_options(&c(r#"{"config_flags":["allow-discards"]}"#)).unwrap(),
+        ["--persistent", "--allow-discards"]
+    );
+    assert_eq!(
+        luks2_persistent_options(&c(
+            r#"{"config_flags":["allow-discards","same-cpu-crypt","submit-from-crypt-cpus","no-read-workqueue","no-write-workqueue","high_priority","allow-discards"]}"#
+        ))
+        .unwrap(),
+        [
+            "--persistent",
+            "--allow-discards",
+            "--perf-same_cpu_crypt",
+            "--perf-submit_from_crypt_cpus",
+            "--perf-no_read_workqueue",
+            "--perf-no_write_workqueue",
+            "--perf-high_priority"
+        ]
+    );
+    for none in [r#"{"config_flags":[]}"#, r#"{"config_flags":null}"#, "{}"] {
+        assert!(luks2_persistent_options(&c(none)).unwrap().is_empty(), "{none}");
+    }
+    let e = luks2_persistent_options(&c(r#"{"config_flags":["allow-discards","no-journal","inline",7]}"#))
+        .unwrap_err();
+    assert!(
+        e.starts_with(r#"persistent flags "no-journal", "inline", 7 bko-holt can't set (it sets allow-discards, "#),
+        "{e}"
+    );
+    assert!(luks2_persistent_options(&c(r#"{"config_flags":"allow-discards"}"#)).is_err());
+}
+
+/// A LUKS2 source whose header has persistent flags (alma1: Anaconda's
+/// allow-discards) gets them back by `open --persistent` right after
+/// luksFormat, with a why; one with none keeps the plain open; a flag
+/// bko-holt can't set is refused with no luksFormat; LUKS1 has none.
+#[test]
+fn luks2_open_gives_back_persistent_flags() {
+    let all = |b: &Built| {
+        [Stage::Partition, Stage::Assemble, Stage::Format]
+            .iter()
+            .map(|st| text(b.stage(*st)))
+            .collect::<String>()
+    };
+    let luks = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/elementary8-luks/src.json"
+    ))
+    .unwrap();
+    assert_eq!(luks.matches(r#""config_flags": []"#).count(), 1);
+    let plain = built_from(&luks, &[]);
+    assert!(plain.problems.is_empty(), "{:?}", plain.problems);
+    let asm = text(plain.stage(Stage::Assemble));
+    let open: Vec<&str> = asm.lines().filter(|l| l.starts_with("cryptsetup open ")).collect();
+    assert_eq!(open.len(), 1, "{asm}");
+    assert!(!open[0].contains("--persistent"), "{asm}");
+    assert!(!asm.contains("persistent flags"), "{asm}");
+
+    let j = luks.replace(r#""config_flags": []"#, r#""config_flags": ["allow-discards"]"#);
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let asm2 = text(b.stage(Stage::Assemble));
+    let open2: Vec<&str> = asm2.lines().filter(|l| l.starts_with("cryptsetup open ")).collect();
+    assert_eq!(
+        open2,
+        [open[0].replacen("cryptsetup open ", "cryptsetup open --persistent --allow-discards ", 1)],
+        "{asm2}"
+    );
+    assert!(asm2.contains("persistent flags (allow-discards)"), "{asm2}");
+    // Nothing else changes: the same commands with the open's line (and
+    // its why) apart.
+    let strip = |t: &str| {
+        t.lines()
+            .filter(|l| !l.starts_with("cryptsetup open ") && !l.contains("persistent flags"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(&asm), strip(&asm2));
+    // The reopen of later stages (--only) never writes the header again.
+    assert!(
+        !b.open.iter().any(|c| c.shell().contains("--persistent")),
+        "{:?}",
+        b.open
+    );
+
+    let j = luks.replace(r#""config_flags": []"#, r#""config_flags": ["allow-discards", "no-journal"]"#);
+    let b = built_from(&j, &[]);
+    assert!(
+        b.problems.iter().any(|p| p.contains(r#"its header's persistent flag "no-journal" bko-holt can't set"#)),
+        "{:?}",
+        b.problems
+    );
+    assert!(!all(&b).contains("cryptsetup luksFormat"), "{}", all(&b));
+
+    // LUKS1: no persistent flags, whatever the dump says.
+    let guix = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/guix15-luks/src.json"
+    ))
+    .unwrap();
+    let before = text(built_from(&guix, &[]).stage(Stage::Assemble));
+    let j = guix.replace(
+        r#""type": "crypto_LUKS","#,
+        r#""type": "crypto_LUKS", "config_flags": ["allow-discards", "bogus"],"#,
+    );
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty() || before.is_empty(), "{:?}", b.problems);
+    assert_eq!(text(b.stage(Stage::Assemble)), before);
+    assert!(before.contains("cryptsetup open "), "{before}");
+}

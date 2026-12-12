@@ -582,7 +582,7 @@ fn mageia_luks_plain_boot() {
     assert!(
         asm.contains("cryptsetup luksFormat ")
             && asm.contains(&format!(" --uuid={LUKS_UUID} /dev/vdb3\n"))
-            && asm.contains("cryptsetup open /dev/vdb3 crypt_vda3\n"),
+            && asm.contains("cryptsetup open --persistent --allow-discards /dev/vdb3 crypt_vda3\n"),
         "{asm}"
     );
     let bt = boot_stage(&b);

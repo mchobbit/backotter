@@ -7038,7 +7038,7 @@ fn elementary_guest() {
         }
         if luks {
             let open = asm
-                .find("cryptsetup open /dev/vdb3 cryptdata\n")
+                .find("cryptsetup open --persistent --allow-discards /dev/vdb3 cryptdata\n")
                 .expect(&asm);
             assert!(
                 asm.contains("cryptsetup luksFormat ")
@@ -7152,7 +7152,7 @@ fn luks_restored_key_file_with_and_without_key_file() {
     assert!(
         asm.contains(" --key-file=/root/disk-passphrase /dev/vdb3\n")
             && asm
-                .contains("cryptsetup open --key-file=/root/disk-passphrase /dev/vdb3 cryptdata\n"),
+                .contains("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/vdb3 cryptdata\n"),
         "{asm}"
     );
     let add = bt

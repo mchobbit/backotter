@@ -320,6 +320,63 @@ pub(crate) enum HookKey {
     Note(String),
 }
 
+/// LUKS2's persistent activation flags (the header's `config.flags`, as
+/// cryptsetup's `persistent_flags` table spells them) and the `cryptsetup
+/// open` option that asks for each.  `no-journal` (dm-integrity's) isn't
+/// here: load makes no integrity device, and refuses it.
+pub(crate) const LUKS2_PERSISTENT_FLAGS: &[(&str, &str)] = &[
+    ("allow-discards", "--allow-discards"),
+    ("same-cpu-crypt", "--perf-same_cpu_crypt"),
+    ("submit-from-crypt-cpus", "--perf-submit_from_crypt_cpus"),
+    ("no-read-workqueue", "--perf-no_read_workqueue"),
+    ("no-write-workqueue", "--perf-no_write_workqueue"),
+    ("high_priority", "--perf-high_priority"),
+];
+
+/// The `cryptsetup open` options that make a restored LUKS2 header carry
+/// the LUKS2 content C's persistent flags (`config_flags`): `--persistent`
+/// and one option per flag, in the dump's order; empty when it has none
+/// (or none is recorded).  Err names each flag bko-holt can't set (one it
+/// doesn't know, or not a string), so that nothing is silently dropped.
+pub(crate) fn luks2_persistent_options(c: &Value) -> Result<Vec<String>, String> {
+    let flags = match c.get("config_flags") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Arr(f)) => f,
+        Some(v) => return Err(format!("config_flags {} isn't a list", v.compact())),
+    };
+    let mut opts: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
+    for f in flags {
+        match f
+            .as_str()
+            .and_then(|f| LUKS2_PERSISTENT_FLAGS.iter().find(|(n, _)| *n == f))
+        {
+            Some((_, o)) => {
+                if !opts.iter().any(|x| x == o) {
+                    opts.push((*o).to_string());
+                }
+            }
+            None => bad.push(f.compact()),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "persistent flag{} {} bko-holt can't set (it sets {})",
+            if bad.len() == 1 { "" } else { "s" },
+            bad.join(", "),
+            LUKS2_PERSISTENT_FLAGS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !opts.is_empty() {
+        opts.insert(0, "--persistent".into());
+    }
+    Ok(opts)
+}
+
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
 /// same in the format and the boot stage; None for a name that can't be one.
 pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
@@ -2867,6 +2924,23 @@ impl Builder<'_> {
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
+        // LUKS2's persistent flags (the header's config.flags: Anaconda's
+        // allow-discards), written once by `open --persistent` below, as
+        // the installer's `refresh/open --persistent` did (alma1: one more
+        // header write, so the source's sequence_id too).  A flag
+        // bko-holt can't set is refused, before anything is written.
+        // LUKS1 has none.
+        let persistent = if version == "1" {
+            vec![]
+        } else {
+            match luks2_persistent_options(&c) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.problems.push(format!("LUKS2 on {dev}: its header's {e}"));
+                    return;
+                }
+            }
+        };
         let mut a = vec![
             "cryptsetup".to_string(),
             "luksFormat".into(),
@@ -3214,10 +3288,27 @@ impl Builder<'_> {
         if let Some(k) = &key {
             o.push(format!("--key-file={k}"));
         }
+        // The source's persistent flags, into the new header (one write)
+        // and onto this mapping too (allow-discards: the restore's own
+        // writes may discard through it).
+        let why = (!persistent.is_empty()).then(|| {
+            format!(
+                "LUKS2 on {dev}: opened as {open_as}, and its header given the source's persistent flags ({}), as the source's header had them",
+                c.get("config_flags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        o.extend(persistent);
         o.push(dev.clone());
         o.push(open_as.clone());
         out.push(Cmd {
             argv: o,
+            why,
             ..Cmd::default()
         });
         self.closers

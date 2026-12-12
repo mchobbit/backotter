@@ -1,7 +1,17 @@
 # TUXEDO OS on the Thinkpad (A100): bootstrap, then BackShot1
 
-Status 2026-12-11: release and ISO verified. Installer layout not read yet. No
-script written, nothing rehearsed, the A100 not touched.
+Status 2026-12-11: scripts written; QEMU rehearsal PASS, the A100 not touched.
+The installer's layout was read from the ISO (section "Layout");
+`testvm/realworld/tuxedo-bootstrap.sh`, `tuxedo-bootstrap-qemu.sh` and
+`testvm/test2/tests/test_tuxedo_bootstrap.py` (32 tests, green on Bigfoot;
+`bash -n` and shellcheck clean) are written. Rehearsal on Copland
+(pick-host), `cmp-run.sh --reserve 7 9`, WORK_DIR
+`/mnt/bko-ram/tuxedo-rehearse/r1`, `DISK_DIR=/bkoscratch/tuxedo-rehearse/r1`,
+test IMG `backotter-live-linux-dev.20261209.f5c0310-amd64.img`: PASS
+2026-12-11 18:52, 53 checks ok: the install, the boot from
+`\EFI\tuxedo\shimx64.efi` with no failed unit, bs1-adopt (family D, run
+twice, the second a no-op), UNLOCK=drive with mybig512, UNLOCK=attended
+without it, the passphrase in no file.
 
 ## Goal
 
@@ -24,6 +34,224 @@ From the ISO's package manifest: Calamares `1:3.3.14-3~tux1`, kernel
 (package versions; inferred). The vendor pages read say nothing about the
 encrypted layout, so read it from `/etc/calamares` in the ISO's squashfs.
 
+## Layout
+
+Read from the ISO's squashfs (`tuxedo/tuxedo.amd64`, unsquashed on Clementi
+under `/bkoscratch/rebuild-inputs/tuxedo/sq/`). The sources, all in the live
+root:
+
+- `/usr/share/applications/calamares.desktop`: the desktop's "Install" runs
+  `sudo -H /usr/bin/tux-install.sh` (sha256 `7a2cd1ce…`).
+- `/usr/bin/tux-install.sh`: the encrypted install. Calamares's partition
+  module plays no part in it.
+- `/usr/bin/calamares`, a wrapper around `_tuxedo.calamares -d 8`.
+- `/usr/share/tuxedo/calamares-oem/` (`settings.conf`, `modules/*.conf`)
+  and `/usr/lib/x86_64-linux-gnu/calamares/modules/*`.
+- `/usr/sbin/fllclean` (`fllcleanup`'s script, sha256 `41521eaa…`) and
+  `/usr/sbin/fllremovevirt`.
+- The live boot's units: `fll-live-initscripts` (`fll_locales`,
+  `fll_live_adduser`, `fll_xdm`, `locales.csv`), `tuxedo-common-livesettings`
+  and `tuxedo-kde-settings`, and `/etc/default/distro`.
+
+Versions: Calamares `1:3.3.14-3~tux1`, cryptsetup 2.7.0, lvm2 2.03.16,
+parted 3.6, e2fsprogs 1.47.0, rsync 3.2.7, grub-efi-amd64-signed
+2.12-1ubuntu7.3, shim-signed 1.58 and initramfs-tools 0.142ubuntu25.8.
+`/etc/os-release` gives `ID=tuxedo`, `VERSION="24.04.5 LTS"` and
+`VERSION_CODENAME=noble`. initramfs-tools compresses with zstd (the default level).
+
+### What the installer does, in order
+
+1. **Live boot** (FLL, not casper). The ISO's GRUB line is `boot=fll …
+   modprobe.blacklist=nouveau,nvidiafb,nv` with no language entry. Without
+   cheat codes, `fll_locales` makes the session German: de keyboard,
+   Europe/Berlin. `lang=en-us tz=Europe/Paris` gives en_US.utf8, the US
+   keyboard and Paris; `locales.csv`'s own en_US zone, `US/NewYork`, is
+   not a valid zone.
+   - `fll_locales` also purges every NVIDIA package when `lspci` shows no
+     NVIDIA GPU.
+   - It replaces the apt sources with TUXEDO's `*.sources` and makes the
+     SDDM session Wayland.
+   - It puts the Wayland chooser QML into Calamares's branding, so the
+     session page's default is `kwin-wayland`.
+   - The other units add the live user `tux` (already in the image) and
+     write tux's KDE files and SDDM's autologin.
+2. **tux-install.sh** runs with `set -euo pipefail` and English
+   (`LANG=C`), after these answers:
+   - "Yes" to the guided encrypted install;
+   - the disk (asked only when there are two or more of 16 GB and up);
+   - "Use whole disk";
+   - "Accept and continue", which keeps ext4;
+   - the passphrase twice.
+
+   `prepare_disk_full` then runs, its output going to
+   `/var/log/tux-install-log`:
+   - `parted --script /dev/DEV mklabel gpt` with the partitions:
+     - `mkpart primary ext3 1MiB 2049MiB`, named BOOT;
+     - `mkpart primary fat32 2049MiB 2561MiB`, named EFI, with the ESP flag;
+     - `mkpart primary 2561MiB 100%`, named CRYPT.
+   - `echo "$lukspw" | cryptsetup -q luksFormat` with no options: LUKS2,
+     cryptsetup 2.7.0's defaults.
+   - `luksOpen` as `crypt_dev_<DEV>p3`. The `p` is added only when the
+     device name contains `nvm`.
+   - `pvcreate`, `vgcreate system`, then `lvcreate -n root -l 100%FREE
+     system`.
+   - `mkfs.ext4 /dev/system/root`, `mkfs.ext3 -L BOOT` (stdin `y`) and
+     `mkfs.vfat -n EFI`.
+   - It writes `/root/{disk,boot,efi,crypt}`, which are later copied into
+     the system and kept there.
+
+   Then `prepare_target` mounts root at `/mnt` and BOOT at `/mnt/boot`,
+   and `rsync -aAXv / --exclude={/dev/*,/proc/*,/sys/*,/tmp/*,/run/*,/mnt/*,
+   /media/*,/lost+found,/boot/efi,/fll} /mnt` copies the running live
+   system. There is no `-H` and no `-x`. A non-zero exit stops the
+   installer.
+3. **calamares_task**:
+   - mounts the ESP at `/mnt/boot/efi`;
+   - binds `/dev /dev/pts /proc /sys /sys/firmware/efi/efivars /run`, not
+     recursively;
+   - points `/etc/calamares` in the copy at
+     `/usr/share/tuxedo/calamares-oem`;
+   - runs `chroot /mnt calamares`.
+
+   The OEM settings are `dont-chroot: true`, so rootMountPoint is `/`. The
+   pages are welcome, users and the session chooser. The exec modules run
+   in this order:
+   - `fllexclusions` and `fllfixetc` (a new snakeoil certificate; they
+     remove the live user's sudoers file and SDDM's state.conf).
+   - `fllfixhome`: `mv /home/tux /home/<user>`, then removes some of the
+     live user's files.
+   - `removeuser`: `userdel -f -r tux`.
+   - `machineid`.
+   - `users`:
+     - groupadd for each missing default group (only `vboxusers`);
+     - `useradd -m -U -s /bin/bash -c FULL NAME`;
+     - `usermod -aG` with the 13 default groups;
+     - `chown -R`;
+     - `usermod -p <SHA-512 crypt>`;
+     - `usermod -p ! root`;
+     - sudoers `10-installer` (`%sudo ALL=(ALL) ALL`);
+     - `/etc/hostname` and `/etc/hosts`.
+   - `displaymanager`: sddm, `[Autologin] Session=plasma`.
+   - `networkcfg`: writes `01-network-manager-all.yaml`.
+   - `hwclock`.
+   - `services-systemd`: empty.
+   - `fllremovevirt`:
+     - purges attr, cpufrequtils, dialog, fbset, squashfs-tools and others;
+     - purges the guest tools for the hypervisor `virt-what` doesn't see;
+     - copies `copy-guide.desktop` to autostart.
+   - `packages`: the image's stock apt backend, because the wrapper's
+     `pkgs-main.py.orig` is not on the ISO. It try-removes `^fll-*`,
+     `*-livesettings`, setpassword, tuxedo-repair and virt-what, then
+     autoremoves.
+   - `session`: for Wayland it removes state.conf and keeps
+     `Session=plasma`; it also runs `setcap cap_net_raw=ep ping`.
+   - `fllcleanup`, which runs `bash -c fllclean`:
+     - writes `/etc/fstab` and `/etc/crypttab` (below);
+     - `update-initramfs -c -k all`;
+     - `grub-install --boot-directory=/boot --efi-directory=/boot/efi`;
+     - a second `grub-install --removable … --no-uefi-secure-boot --b`. The
+       line is cut short in the file, and `--b` is ambiguous, so it
+       probably fails; the script runs it as it stands;
+     - `dpkg -i` of `tuxedo-webfai-grub` and `tuxedo-grub-theme`;
+     - removes `/usr/share/tuxedo/packages`;
+     - `update-grub`;
+     - `apt-get -y purge *calamares*`.
+4. After Calamares, the wrapper runs `dpkg -i lvm2*.deb`, which fails
+   because fllclean removed the directory; lvm2 is installed anyway. Then
+   `pvscan --cache -aay`.
+
+### The result
+
+- **fstab** (fllclean's `printf` lines, no header):
+  `UUID=<root> / ext4 defaults,noatime 0 1`,
+  `UUID=<BOOT> /boot ext3 defaults,noatime 0 2` and
+  `UUID=<EFI> /boot/efi vfat umask=007 0 0`, with fllclean's runs of
+  spaces. There is no swap and no `/tmp` line.
+- **crypttab**: `crypt_dev_nvme0n1p3<TAB><TAB>UUID=<LUKS><TAB><TAB>none    luks,discard`.
+- **GRUB**: the image's `GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"`, with
+  no `cryptdevice=`. initramfs-tools' cryptroot opens the volume from
+  crypttab, and lvm2's hook finds root.
+  - `grub.d/90-tuxedo.cfg` sets `GRUB_DISTRIBUTOR="TUXEDO OS"` and turns
+    os-prober on.
+  - grub-install's directory is probably `EFI/tuxedo` (GRUB_DISTRIBUTOR,
+    lower-cased up to the first space). The script reads it from the ESP
+    and does not assume it.
+  - fllclean's `sed` on `grub.d/tuxedo.cfg` runs only for removable disks,
+    and that file doesn't exist anyway.
+- **Unlocking** is typed on the console; the image has no Plymouth.
+- **BackShot1**: bs1-luks reads this line as key `none` with options
+  `luks,discard`. Family D appends its keyscript:
+  `crypt_dev_nvme0n1p3<TAB>UUID=<LUKS><TAB>none<TAB>luks,discard,keyscript=/usr/local/lib/backshot1/unlock-key`.
+  The unit tests run this on the exact line, together with `--luks-off`.
+  LVM on LUKS with family D has run before (bs1-all.md rows 2, 15, 16 and
+  24). Nothing in holt/src, the forks or restore output had to change.
+
+### Where tuxedo-bootstrap.sh is not the installer
+
+- The disk is wiped first, as for Kubuntu.
+- The live boot is replayed in a chroot, not booted:
+  - `/proc/cmdline` is a file holding the ISO's line plus
+    `lang=en-us tz=Europe/Paris`.
+  - `fll_locales`' two `hwclock` calls and its `udevadm trigger` are
+    skipped, and `setupcon --save` becomes `--save-only`. These would act
+    on the rescue system.
+  - `set_hidpi` reads the rescue's framebuffer.
+  - The KDE session's own writes are not there.
+- Commands run under the live system's host name, `TUXEDO-LIVE`, set in a
+  UTS namespace.
+- policy-rc.d is in place while building, so maintainer scripts start and
+  stop no services. In the real install they would reach the live
+  session's systemd.
+- Calamares's Python modules run through a stand-in for its API
+  (`cala_runner`, unit-tested). Its three C++ modules run as the commands
+  they issue, which were read from the plugins' strings.
+- `DEBIAN_FRONTEND=noninteractive`.
+- os-prober is off while building.
+- Calamares's `session.log` is a stub.
+- `udevadm settle` runs between the disk commands.
+- A machine with an NVIDIA GPU is refused, because that path depends on
+  `uname -r` of the live kernel.
+
+### Open risks for the rehearsal
+
+- lvm2 run inside the chroot depends on the rescue's udev to make
+  `/dev/system/root`. The rescue has lvm2.
+- Ubuntu's `grub-install` may force `EFI/ubuntu`, and shim's fallback is
+  unknown.
+- apt-get's patterns (`^fll-*`, `*calamares*`): the rehearsal checks that
+  no installer package is left.
+- The online install of `openssh-server` needs TUXEDO's mirrors.
+- Units that fail on non-TUXEDO hardware, such as `tccd`, would turn the
+  "no failed unit" check red.
+
+### Rehearsal
+
+```
+testvm/realworld/tuxedo-bootstrap-qemu.sh TEST_IMG \
+    /bkoscratch/rebuild-inputs/tuxedo/TUXEDO-OS-202610191505.iso WORK_DIR [PORT]
+```
+
+The rehearsal works like Kubuntu's (docs/design/kubuntu.md):
+
+- An NVMe disk with serial `BKOTUXTEST` (40 GiB) and host name `tuxtest`.
+  The default port is 3015.
+- Four boots: rescue, tuxedo (typed, then bs1-adopt twice), tuxedo-drive
+  and tuxedo-nodrive.
+- WORK_DIR is `/mnt/bko-ram/tuxedo-rehearse` and
+  `DISK_DIR=/bkoscratch/tuxedo-rehearse`, as rows in
+  `testvm/janitor-rules.tsv`.
+
+### Real run
+
+- Stage `tuxedo-bootstrap.sh` and the ISO in `backshot1/tuxedo/` on
+  mybig512, next to `keys/`.
+- Boot the rescue stick, mount mybig512 at `/mnt/bs1-backup`, then run
+  `bash /mnt/bs1-backup/backshot1/tuxedo/tuxedo-bootstrap.sh
+  S7XMNF0Y787118 /mnt/bs1-backup/backshot1/tuxedo/TUXEDO-OS-202610191505.iso
+  /mnt/bs1-backup/backshot1/keys thinkpad`. It ends with
+  `BKO-TUXEDO-INSTALL-OK`.
+- Then follow the same BackShot1 steps as for Kubuntu.
+
 ## To do
 
 1. Read the installer's layout from the ISO. If it cannot be bootstrapped, say
@@ -33,6 +261,6 @@ encrypted layout, so read it from `/etc/calamares` in the ISO's squashfs.
    (same disk-serial safety checks; `docs/design/kubuntu.md`). Calamares 3.3.14
    is the version the Kubuntu script replays.
 3. Ask the user before rehearsing.
-4. Rehearse install and BackShot1 in QEMU.
+4. Rehearse install and BackShot1 in QEMU. Done: PASS 2026-12-11 (Copland).
 5. Ask the user before touching the A100.
 6. BackShot1 on the A100; add one row to `docs/design/bs1-all.md`.

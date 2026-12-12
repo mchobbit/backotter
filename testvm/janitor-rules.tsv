@@ -70,6 +70,8 @@
 /bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/h1-raw-*	record	days=7	archive-then-delete	results
+/bkoscratch/tuxedo-rehearse	record	days=14	archive-then-delete	results	*	tuxedo-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/tuxedo-rehearse	record	-	report	-	*	tuxedo-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/tuxedo-rehearse)
 /bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
 {HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
 /bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)

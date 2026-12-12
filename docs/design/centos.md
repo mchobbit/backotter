@@ -727,20 +727,50 @@ the same way.**
 
 **Fix (bs1-luks, `lk_kd_setup`).**
 
-- On family S with dracut, when SELinux is on (`/sys/fs/selinux/enforce`
-  exists) and a volume opens late, bs1-adopt adds the dracut module
-  `98backshot1-keydev` (`add_dracutmodules`, `check` 255).
+- On family S with dracut, when SELinux is on and a volume opens late,
+  bs1-adopt adds the dracut module `98backshot1-keydev`
+  (`add_dracutmodules`, `check` 255).
+- **When SELinux counts as on.** Either selinuxfs is mounted
+  (`/sys/fs/selinux/enforce`), or /etc/selinux/config's last `SELINUX=` is
+  `enforcing` or `permissive`. An adopt run in a boot with `selinux=0`
+  must still serve the next normal boot. The module is not added on every
+  S:dracut install with a late volume: one without SELinux needs no
+  module, and keeping it out leaves those installs as they were.
 - That module writes `/usr/lib/tmpfiles.d/backshot1-keydev.conf` into the
-  image only. Its lines are `d /run/systemd/cryptsetup 0700 root root -`
-  and `d /run/systemd/cryptsetup/keydev-NAME 0700 root root -` for each
-  late volume, with the generator's own mode.
+  image only, not into the root's tmpfiles.d. Its lines are
+  `d /run/systemd/cryptsetup 0700 root root -` and
+  `d /run/systemd/cryptsetup/keydev-NAME 0700 root root -` for each late
+  volume, with the generator's own mode.
 - The initramfs's systemd-tmpfiles-setup makes the directories. The booted
-  system's generator then finds them (EEXIST), and its own tmpfiles never
-  read the file.
-- bs1-adopt says so ("SELinux: the initramfs makes …"). `lk_check` fails
-  when the remade image lacks a line. `--luks-off` removes the module.
-- A late volume whose name is not plain (`[A-Za-z0-9._:+@-]`) makes the
-  install attended.
+  system's own tmpfiles never read the file.
+- **Why search is enough.** At switch-root, systemd's mount_setup relabels
+  /run after it loads the policy. So the directories are `init_var_run_t`
+  in the booted system, like the rest of /run/systemd. The generator's
+  mkdir stops at EEXIST, which Linux returns before any permission check,
+  so it needs no more than search.
+- **Newer policies.** Some label a new `cryptsetup` directory in
+  /run/systemd by name (`init_pid_filetrans`). They are still hit whenever
+  an early volume exists: the initramfs made the directory, and the
+  relabel made it `init_var_run_t`.
+- **Kernel updates.** Later kernel and dracut updates keep the module,
+  because 90-backshot1.conf asks for it. That is intended:
+  `--luks-off` removes both.
+- **Checks.** bs1-adopt says so ("SELinux: the initramfs makes …").
+  `lk_check` fails when the remade image lacks a line. It also fails when
+  the image has no `systemd-tmpfiles` or no
+  `sysinit.target.wants/systemd-tmpfiles-setup.service`, since then
+  nothing would run the file.
+- The module's `depends()` names systemd alone, on purpose. An old dracut
+  whose systemd module lacks systemd-tmpfiles still builds, and the check
+  above refuses that image.
+- **Names.** A late volume whose name is not plain (`[A-Za-z0-9._:-]`) makes
+  the install attended. systemd's `keydev-NAME-umount.service` must be a
+  valid unit name, so `+` and `@` are out.
+- **Not handled:** a late `header=FILE:DEV` line's `headerdev-NAME`. Under
+  a policy that labels /run/systemd/cryptsetup by name, and with no early
+  volume, the module's `d /run/systemd/cryptsetup` line makes that
+  directory `init_var_run_t`, so the generator couldn't add
+  `headerdev-NAME` to it. bs1-adopt makes no headerdev directory.
 - Other families, other generators and installs without SELinux are
   unchanged.
 - Tried on the image: its dracut built an image with the module and the
@@ -748,9 +778,12 @@ the same way.**
 
 **What the rehearsal checks now.**
 
-- In adopt: bs1-adopt says the initramfs makes `keydev-home`, and the
-  remade image's tmpfiles.d file makes it, for /home alone. The second
-  adopt's sums include the module.
+- In adopt:
+  - bs1-adopt says the initramfs makes `keydev-home`;
+  - the remade image's tmpfiles.d file makes it, for /home alone;
+  - the image has systemd-tmpfiles and
+    `sysinit.target.wants/systemd-tmpfiles-setup.service`;
+  - the second adopt's sums include the module.
 - After `--luks-off`: the module is gone.
 - **Capture.** A boot whose SSH never answers now also gets an Esc through
   QEMU's monitor after the last screendump, and then

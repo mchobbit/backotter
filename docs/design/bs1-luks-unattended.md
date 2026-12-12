@@ -1018,20 +1018,47 @@ late volume.
 The fix:
 
 - `lk_kd_setup`'s dracut module `98backshot1-keydev` writes a tmpfiles.d
-  file into the image only. It makes `/run/systemd/cryptsetup` and each late
-  volume's `keydev-NAME`, mode 0700, in the initramfs. The booted system's
-  mkdir then finds them.
-- It applies only when SELinux is on (`/sys/fs/selinux/enforce`) and the
-  generator is dracut.
-- `lk_check` checks the remade image's lines. `--luks-off` removes the
-  module.
-- A late volume with a name that is not plain makes the install attended.
+  file into the image only, not into the root's tmpfiles.d. It makes
+  `/run/systemd/cryptsetup` and each late volume's `keydev-NAME`, mode
+  0700, in the initramfs. The booted system's mkdir then finds them.
+- **Why search is enough.** At switch-root, systemd's mount_setup relabels
+  /run after loading the policy. So the directories are `init_var_run_t`,
+  and the generator's mkdir stops at EEXIST before any permission check.
+- **Newer policies.** Those that label a new `cryptsetup` directory in
+  /run/systemd by name (`init_pid_filetrans`) are still hit whenever an
+  early volume exists: the initramfs made the directory, and the relabel
+  made it `init_var_run_t`.
+- **When it applies.** Only on dracut, and only when SELinux is on. On
+  means selinuxfs is mounted, or /etc/selinux/config's last `SELINUX=` is
+  `enforcing` or `permissive`: an adopt in a `selinux=0` boot must still
+  serve the next normal boot.
+  - The module is not added on every S:dracut install with a late volume.
+    An install without SELinux doesn't need it, and is left as it was.
+- **Checks.** `lk_check` checks the remade image's lines. It also checks
+  that the image has systemd-tmpfiles and
+  `sysinit.target.wants/systemd-tmpfiles-setup.service`. The module's
+  `depends()` names systemd alone, on purpose: an old dracut that lacks
+  systemd-tmpfiles still builds, and this check refuses that image.
+- **Kernel updates.** Later kernel and dracut updates keep the module,
+  because 90-backshot1.conf asks for it (intended). `--luks-off` removes
+  both.
+- **Names.** A late volume whose name is not plain (`[A-Za-z0-9._:-]`)
+  makes the install attended. systemd's `keydev-NAME-umount.service` can
+  hold neither `+` nor `@`.
+- **Not handled:** a late `header=FILE:DEV` line's `headerdev-NAME`. With
+  no early volume and a name-labelling policy, the module's
+  /run/systemd/cryptsetup line leaves that directory `init_var_run_t`, so
+  the generator couldn't add `headerdev-NAME`.
 
 Unit tests (test_bs1_luks.py, `AdoptGptAuto`):
 - the directory for /home, renamed or not, and none for the early volumes;
 - rerun, then off;
 - none without SELinux or without a late volume;
-- `lk_check` failing on an image without the file.
+- SELinux from /etc/selinux/config alone, including permissive, a quoted
+  value, a later `disabled`, and a commented line;
+- a late name with `+` or `@`: attended;
+- `lk_check` failing on an image without the file, and on one without
+  systemd-tmpfiles or its setup unit.
 
 The fake dracut runs the module's `install()`. The image's real dracut and
 systemd-tmpfiles were also tried on the rehearsal's image, in a chroot.

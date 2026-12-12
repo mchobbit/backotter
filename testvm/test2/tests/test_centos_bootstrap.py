@@ -917,6 +917,10 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("lsinitrd -f usr/lib/tmpfiles.d/backshot1-keydev.conf /boot/initramfs-$(uname -r).img", adopt)
         self.assertIn("grep -qxF 'd /run/systemd/cryptsetup/keydev-home 0700 root root -' '$W/initramfs-keydev.txt'", adopt)
         self.assertIn("/usr/lib/dracut/modules.d/98backshot1-keydev/* 2>&1'", QTEXT)
+        # ... and that the image runs it (review of 212c3f21).
+        self.assertIn("lsinitrd /boot/initramfs-$(uname -r).img' 2>&1 | grep -E 'systemd-tmpfiles' >\"$W/initramfs-tmpfiles.txt\"", adopt)
+        self.assertIn("sysinit\\.target\\.wants/systemd-tmpfiles-setup\\.service( -> |\\$)", adopt)
+        self.assertIn("grep -Eq '(^|/)bin/systemd-tmpfiles\\$'", adopt)
         self.assertIn("LK_KD_TMPFILES=usr/lib/tmpfiles.d/backshot1-keydev.conf\n", (BS1 / "bs1-luks").read_text())
         self.assertIn("LK_KD_MOD=98backshot1-keydev\n", (BS1 / "bs1-luks").read_text())
 

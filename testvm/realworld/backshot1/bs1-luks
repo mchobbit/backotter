@@ -181,12 +181,14 @@ LK_KEYSTORE=
 # Family S on dracut under SELinux: BackShot1's module LK_KD_MOD (module
 # "backshot1-keydev") makes, in the initramfs, the directory in LK_KD_DIR a
 # late volume's drive is mounted on in the booted system (lk_kd_setup);
-# LK_KD_NAMES, those volumes' crypttab names; LK_SELINUX_FS, selinuxfs.
+# LK_KD_NAMES, those volumes' crypttab names; LK_SELINUX_FS, selinuxfs;
+# LK_SELINUX_CONF, the policy's configuration (lk_selinux).
 LK_KD_MOD=98backshot1-keydev
 LK_KD_DIR=/run/systemd/cryptsetup
 LK_KD_TMPFILES=usr/lib/tmpfiles.d/backshot1-keydev.conf
 LK_KD_NAMES=
 LK_SELINUX_FS=/sys/fs/selinux
+LK_SELINUX_CONF=/etc/selinux/config
 # Family S on openSUSE's sdbootutil: its boot loader setting.
 LK_SDBU_CONF=/etc/sysconfig/bootloader
 # Family S on dracut with GRUB's BLS entries: GRUB's defaults, the entries,
@@ -1620,10 +1622,41 @@ lk_ks_hook() {
 # opens it, and /home waits with no time limit.  BackShot1's dracut module
 # makes those directories in the initramfs (systemd-tmpfiles-setup there),
 # and /run carries them into the booted system, where the generator's mkdir
-# finds them (EEXIST).  The booted system's own tmpfiles never read the file.
+# finds them (EEXIST).  The file goes into the image only, not into the
+# root's tmpfiles.d, so the booted system's own tmpfiles never read it.
 #
+# Only search is needed in the booted system: systemd's mount_setup
+# relabels /run after loading the policy at switch-root, so the directories
+# are init_var_run_t there like the rest of /run/systemd, and the
+# generator's mkdir stops at EEXIST, which Linux returns before any
+# permission check.  Newer policies that label a new "cryptsetup"
+# directory in /run/systemd by name (init_pid_filetrans) still hit this
+# whenever an early volume exists: the initramfs made the directory, and
+# it was relabelled init_var_run_t.
+#
+# Edge case, not handled: a late line with header=FILE:DEV mounts DEV on
+# /run/systemd/cryptsetup/headerdev-NAME, which the generator makes the same
+# way.  This module's line for /run/systemd/cryptsetup makes that directory
+# init_var_run_t even with no early volume, where a policy that labels it
+# by name (rawhide's) would have let the generator add to it; so such a
+# line's headerdev-NAME would fail.  bs1-adopt makes no headerdev
+# directory.
+#
+# lk_selinux: SELinux is or will be on: selinuxfs is mounted, or the policy's
+# configuration says enforcing or permissive (an adopt in a boot with
+# selinux=0 must still serve the next normal boot).
+lk_selinux() {
+    [[ -e $LK_SELINUX_FS/enforce ]] && return 0
+    [[ -r $LK_SELINUX_CONF ]] || return 1
+    sed -nE 's/^[[:space:]]*SELINUX[[:space:]]*=[[:space:]]*["'\'']?([A-Za-z]+)["'\'']?[[:space:]]*(#.*)?$/\1/p' "$LK_SELINUX_CONF" |
+        tail -n 1 | grep -qixE 'enforcing|permissive'
+}
+
 # lk_kd_setup NAME...: LK_KD_MOD's module-setup.sh, asked for by
-# add_dracutmodules alone (check 255).
+# add_dracutmodules alone (check 255).  depends() names systemd alone, on
+# purpose: an old dracut whose systemd module lacks systemd-tmpfiles still
+# builds, and lk_check refuses an image without systemd-tmpfiles-setup
+# (lk_kd_check).
 lk_kd_setup() {
     local n lines="d $LK_KD_DIR 0700 root root -"
     for n in "$@"; do lines+=$'\n'"d $LK_KD_DIR/keydev-$n 0700 root root -"; done
@@ -1642,6 +1675,22 @@ $lines
 TMPFILES
 }
 EOF
+}
+
+# lk_kd_check IMAGE LIST: the image (LIST, its paths) makes each of
+# LK_KD_NAMES's directories, and runs tmpfiles at all: systemd-tmpfiles and
+# systemd-tmpfiles-setup.service, wanted by sysinit.target.
+lk_kd_check() {
+    local v tab bad=0
+    grep -Eq '(^|/)bin/systemd-tmpfiles$' <<<"$2" || { lk_err "$1 has no systemd-tmpfiles"; bad=1; }
+    grep -Eq '(^|/)systemd/system/sysinit\.target\.wants/systemd-tmpfiles-setup\.service$' <<<"$2" ||
+        { lk_err "$1 doesn't start systemd-tmpfiles-setup.service (sysinit.target.wants)"; bad=1; }
+    tab=$(lk_dracut_cat "$LK_KD_TMPFILES" "$1" 2>/dev/null)
+    for v in $LK_KD_NAMES; do
+        grep -qxF "d $LK_KD_DIR/keydev-$v 0700 root root -" <<<"$tab" ||
+            { lk_err "$1's /$LK_KD_TMPFILES doesn't make $LK_KD_DIR/keydev-$v"; bad=1; }
+    done
+    [[ $bad -eq 0 ]]
 }
 
 # lk_grub_luks VOLS: GRUB with /boot inside LUKS (bs1-common,
@@ -2328,9 +2377,11 @@ luks_adopt() {
     fi
     # S on dracut under SELinux: the late volumes' key drive directories,
     # made in the initramfs (lk_kd_setup).
-    if [[ $family:$gen == S:dracut && -n $LK_LATE_S && -e $LK_SELINUX_FS/enforce ]]; then
+    # Plain names only: systemd's keydev-NAME-umount.service must be a valid
+    # unit name (no "+", no "@").
+    if [[ $family:$gen == S:dracut && -n $LK_LATE_S ]] && lk_selinux; then
         for n in $LK_LATE_S; do
-            if [[ $n =~ ^[A-Za-z0-9._:+@-]+$ ]]; then LK_KD_NAMES+=" $n"
+            if [[ $n =~ ^[A-Za-z0-9._:-]+$ ]]; then LK_KD_NAMES+=" $n"
             else unhandled+=("$LK_TAB names a late volume $n, whose key drive directory ($LK_KD_DIR/keydev-NAME) bs1-adopt makes only for plain names"); fi
         done
     fi
@@ -2646,13 +2697,7 @@ lk_check() {
             done
         fi
         [[ $family:$gen != S:dracut || -z ${LK_GB_UUIDS:-} ]] || lk_gb_image "$img" "$list"
-        if [[ $family:$gen == S:dracut && -n ${LK_KD_NAMES:-} ]]; then
-            tab=$(lk_dracut_cat "$LK_KD_TMPFILES" "$img" 2>/dev/null)
-            for v in $LK_KD_NAMES; do
-                grep -qxF "d $LK_KD_DIR/keydev-$v 0700 root root -" <<<"$tab" ||
-                    { lk_err "$img's /$LK_KD_TMPFILES doesn't make $LK_KD_DIR/keydev-$v"; bad=1; }
-            done
-        fi
+        [[ $family:$gen != S:dracut || -z ${LK_KD_NAMES:-} ]] || lk_kd_check "$img" "$list" || bad=1
         grep -Eq '(^|/)usb-storage\.ko' <<<"$list" || grep -qs '/usb-storage\.ko' /lib/modules/*/modules.builtin ||
             lk_say "  $img: no usb-storage module in it (warning)"
         [[ $bad -eq 0 ]] && lk_say "  $img: ok"

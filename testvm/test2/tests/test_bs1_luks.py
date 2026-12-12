@@ -537,7 +537,7 @@ class AdoptZfsKeystore(Tmp):
             LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
             LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{self.mods}" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
-            LK_SELINUX_FS="{t}/sys/fs/selinux"
+            LK_SELINUX_FS="{t}/sys/fs/selinux" LK_SELINUX_CONF="{t}/etc/selinux/config"
             ZVOL_DIR="{t}/zvol"
             here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
@@ -2683,7 +2683,7 @@ class AdoptSdbootutil(Tmp):
             LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot" LK_SDBU_CONF="{t}/bootloader"
             LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{t}/usr/lib/dracut/modules.d" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
-            LK_SELINUX_FS="{t}/sys/fs/selinux"
+            LK_SELINUX_FS="{t}/sys/fs/selinux" LK_SELINUX_CONF="{t}/etc/selinux/config"
             here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
             is_abroot() {{ false; }}
@@ -2800,7 +2800,8 @@ OWN = "22222222-3333-4444-5555-666666666666"
 # /etc/dracut.conf and its drop-ins, as dracut does) in etc/cmdline.d; and
 # what the install() of BackShot1's backshot1-keydev module, when
 # add_dracutmodules asks for it, writes in $initdir (none with
-# ROOT/dracut-no-modules).
+# ROOT/dracut-no-modules); systemd-tmpfiles and its setup unit, as dracut's
+# systemd module puts them in (none with ROOT/dracut-no-tmpfiles).
 GB_DRACUT = r'''#!/usr/bin/env python3
 import glob, json, os, subprocess, sys, tempfile
 t = %(root)r
@@ -2814,6 +2815,9 @@ mods = subprocess.run(["bash", "-c", 'add_dracutmodules=; for f; do . "$f"; done
 img = {"etc/crypttab": open(os.path.join(t, "etc/crypttab")).read()}
 if kc:
     img["etc/cmdline.d/01-default.conf"] = kc + "\n"
+if not os.path.exists(os.path.join(t, "dracut-no-tmpfiles")):
+    img["usr/bin/systemd-tmpfiles"] = ""
+    img["usr/lib/systemd/system/sysinit.target.wants/systemd-tmpfiles-setup.service"] = ""
 setup = os.path.join(t, "usr/lib/dracut/modules.d/98backshot1-keydev/module-setup.sh")
 if "backshot1-keydev" in mods and not os.path.exists(os.path.join(t, "dracut-no-modules")):
     with tempfile.TemporaryDirectory() as d:
@@ -2914,7 +2918,7 @@ class GrubBlsFakes(Tmp):
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{self.tab}" LK_CRYPTTAB_INI="{t}/etc/crypttab.initramfs" LK_IMG_DIRS="{t}/boot"
             LK_SDBU_CONF="{t}/no-bootloader" LK_UKI_PRESETS="{t}/etc/mkinitcpio.d" LK_MKI_CONF_D="{t}/etc/mkinitcpio.conf.d"
             LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{t}/usr/lib/dracut/modules.d" LK_DRACUT_MAIN="{t}/etc/dracut.conf"
-            LK_SELINUX_FS="{t}/sys/fs/selinux"
+            LK_SELINUX_FS="{t}/sys/fs/selinux" LK_SELINUX_CONF="{t}/etc/selinux/config"
             LK_GRUB_DEFAULT="{self.grub}" LK_GB_ENTRIES="{t}/boot/loader/entries" LK_GB_KCMDLINE="{self.kcmd}" LK_GRUBENV="{self.grubenv}"
             UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
             here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
@@ -3774,6 +3778,55 @@ class AdoptGptAuto(GptAutoFakes, GrubBlsFakes):
         out = self.ga_adopt(rc=1)
         self.assertIn(f"/{self.KD_TMPFILES} doesn't make /run/systemd/cryptsetup/keydev-home", out)
         self.assertIn("the remade initramfs lacks what unlocking from the drive needs", out)
+        self.assertNotIn("systemd-tmpfiles", out)
+
+    def test_selinux_initramfs_without_tmpfiles_fails_the_check(self):
+        # The file is there, but nothing in the image would run it (an old
+        # dracut's systemd module without systemd-tmpfiles).
+        self.selinux()
+        (self.t / "dracut-no-tmpfiles").write_text("")
+        out = self.ga_adopt(rc=1)
+        self.assertIn("has no systemd-tmpfiles", out)
+        self.assertIn("doesn't start systemd-tmpfiles-setup.service (sysinit.target.wants)", out)
+        self.assertNotIn("doesn't make", out)
+
+    def test_selinux_from_its_configuration(self):
+        # An adopt in a boot with selinux=0 (no selinuxfs) still serves the
+        # next normal boot when /etc/selinux/config turns SELinux on.
+        conf = self.t / "etc/selinux/config"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        for text, on in (("SELINUX=enforcing\nSELINUXTYPE=targeted\n", True),
+                         ("SELINUX=permissive\nSELINUXTYPE=targeted\n", True),
+                         ('SELINUX="enforcing" # quoted\n', True),
+                         ("SELINUX=enforcing\nSELINUX=disabled\n", False),
+                         ("SELINUX=disabled\nSELINUXTYPE=targeted\n", False),
+                         ("# SELINUX=enforcing\nSELINUXTYPE=targeted\n", False)):
+            with self.subTest(text):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                shutil.rmtree(self.t / self.KD_MOD, ignore_errors=True)
+                self.conf.unlink(missing_ok=True)
+                self.tab.write_text(GA_TAB)
+                conf.write_text(text)
+                out = self.ga_adopt()
+                self.assertEqual("SELinux: the initramfs makes /run/systemd/cryptsetup/keydev-home" in out, on, out)
+                self.assertEqual(self.KD_TMPFILES in self.image(), on)
+
+    def test_selinux_late_volume_name_not_plain_is_attended(self):
+        # keydev-NAME-umount.service must be a valid unit name: no "+" or "@".
+        self.selinux()
+        for name in ("my+home", "my@home"):
+            with self.subTest(name):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                self.tab.write_text(GA_TAB)
+                (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz {GA_OPTIONS} systemd.gpt_auto=0\n")
+                self.tab.write_text(GA_TAB.replace(f"luks-{GA_H} ", f"{name} "))
+                self.opened(name)
+                before = self.files()
+                out = self.ga_adopt(late=(name,))
+                self.assertIn("family=A\n", self.rec())
+                self.assertIn(f"names a late volume {name}, whose key drive directory", self.rec())
+                self.assertEqual(self.files(), before)
+                self.assertNotIn("SELinux:", out)
 
     def test_gpt_auto_won(self):
         # Rehearsal 2's boot: home open, crypttab's luks-H failed.

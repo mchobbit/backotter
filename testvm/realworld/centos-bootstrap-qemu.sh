@@ -636,6 +636,10 @@ adopt() {
     check "the remade initramfs makes /run/systemd/cryptsetup/keydev-home (/usr/lib/tmpfiles.d/backshot1-keydev.conf), and no other volume's" \
         sh -c "grep -qxF 'd /run/systemd/cryptsetup/keydev-home 0700 root root -' '$W/initramfs-keydev.txt' &&
                test \"\$(grep -c keydev- '$W/initramfs-keydev.txt')\" = 1"
+    on root 'lsinitrd /boot/initramfs-$(uname -r).img' 2>&1 | grep -E 'systemd-tmpfiles' >"$W/initramfs-tmpfiles.txt" || true
+    check "the remade initramfs runs it: systemd-tmpfiles, and systemd-tmpfiles-setup.service in sysinit.target.wants (initramfs-tmpfiles.txt)" \
+        sh -c "grep -Eq '(^|/)bin/systemd-tmpfiles\$' '$W/initramfs-tmpfiles.txt' &&
+               grep -Eq '/systemd/system/sysinit\.target\.wants/systemd-tmpfiles-setup\.service( -> |\$)' '$W/initramfs-tmpfiles.txt'"
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1

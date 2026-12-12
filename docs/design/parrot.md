@@ -231,7 +231,22 @@ stops if it is missing after the purge. The rehearsal checks it too.
 
 ## Unverified until the rehearsal
 
-These only a real run can show. The script checks most and stops loudly:
+These only a real run could show. The script checks most and stops loudly.
+The rehearsal's third run (2026-12-12) answered them:
+
+- 1: no. "Setting up grub-efi-amd64" printed no "Installing for"; the only
+  grub-install was the script's own.
+- 2: yes, efibootmgr 18-2 was installed with it and kept.
+- 3: yes, `cryptomount -u <UUID>` is in `EFI/Parrot/grubx64.efi`.
+- 4: yes. GRUB asked once on the console, nothing was typed after it, and
+  root's SSH came up 51 s after power-on.
+- 5: `-F32 -I` made a FAT32 ESP that boots. That shows the arguments work,
+  not that they are kpmcore's exact ones.
+- 6: yes, and openssh-server, openssh-sftp-server and openssh-client came
+  from echo-backports, in one version.
+- 7: yes, after the purge the initramfs still held the key file, mode 600.
+
+The original list:
 
 1. grub-efi-amd64's postinst in the chroot: whether it runs grub-install or
    update-grub itself (harmless either way; os-prober is off).
@@ -250,7 +265,24 @@ These only a real run can show. The script checks most and stops loudly:
 
 ## Rehearsal
 
-**Not run. It waits for the user's approval.** On a KVM host from
+**PASS, 2026-12-12, on cinqcent** (the third run; ISO sha256 checked, rescue
+image `backotter-live-linux-dev.20261212.cf9c247` (test), `cmp-run.sh
+--reserve 8 12`, port 2977, logs in `cinqcent:/bkoscratch/parrot-wt/run{1..3}`).
+All three boots passed. The install took 519 s, of which the squashfs copy
+took 388 s. bs1-adopt recorded family A (initramfs-tools, GRUB's reason
+first), left crypttab unchanged, and a second run changed nothing.
+`bs1-verify --unlock` said `UNLOCK=attended`. The stock cpupower-gui.service
+failed in both installed boots (no cpufreq in QEMU) and was excused, as
+"Stock oddities" says.
+
+What the earlier runs found, each fixed and committed:
+
+- Run 1: the grub.cfg check put the kernel version (`7.2.11+parrot7.1-amd64`)
+  into an ERE unescaped, so `+` never matched (7531d87f).
+- Run 2: `sshd -T` prints `PermitRootLogin`, mixed case (5409e782, the same
+  hunk as 32282433). cpupower-gui.service failed without cpufreq (bc3d012b).
+
+The setup, as planned: on a KVM host from
 `testvm/pick-host --reserve 8 12 --guest …`, in `/mnt/bko-ram`, under
 `cmp-run.sh --reserve 8 12` with `WEAR_TAG=parrot:rehearse` and `DISK_DIR`
 on `/bkoscratch` (estimates, as mocaccino's: QEMU's 8 GiB guest; on the RAM

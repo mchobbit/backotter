@@ -689,6 +689,25 @@ class Scripts(unittest.TestCase):
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", QTEXT)
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", TEXT)
 
+    def test_sshd_T_match_is_case_blind(self):
+        # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
+        # (rehearsal): the keyword matches in any case, the line still whole;
+        # the same for every rehearsal with this check.
+        cases = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
+                 ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
+                 ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
+                 ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1))
+        pat = re.compile(r"""check "sshd -T: [^"]*" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"$""", re.M)
+        seen = []
+        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
+            for flags, rx in pat.findall(q.read_text()):
+                seen.append(q.name)
+                self.assertIn("x", flags, q.name)
+                for line, want in cases:
+                    r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
+                    self.assertEqual(r.returncode, want, f"{q.name}: {line}")
+        self.assertIn(QEMU.name, seen)
+
 
 def exe(path, text):
     Path(path).write_text(text)

@@ -572,6 +572,63 @@ fn peppermint_shared_esp() {
         );
         assert!(!bt.contains("grub-install"), "{bt}");
     }
+    // A copy group same_as links only through a third file (F2): with
+    // EFI/BOOT/AAA.EFI, BOOTX64.EFI and Windows's bootmgfw.efi all the
+    // same bytes, both point at AAA.EFI; the outside copy is still found.
+    let t = tree();
+    let loader = vec![4u8; 700];
+    t.file("/boot/efi/EFI/BOOT/AAA.EFI", &loader)
+        .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", &loader)
+        .file("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi", &loader);
+    let v = run(&t, true, FakeRunner::default());
+    let same = |p: &str| {
+        arr(&v, &["boot", "esps", "0", "contents", "files"])
+            .iter()
+            .find(|f| s(f, &["path"]) == p)
+            .and_then(|f| f.get("same_as"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    assert_eq!(
+        same("EFI/BOOT/BOOTX64.EFI").as_deref(),
+        Some("EFI/BOOT/AAA.EFI")
+    );
+    assert_eq!(
+        same("EFI/Microsoft/Boot/bootmgfw.efi").as_deref(),
+        Some("EFI/BOOT/AAA.EFI")
+    );
+    let b = plan(&v, &[]);
+    assert!(
+        b.problems.iter().any(|p| p.starts_with("Peppermint OS: its ESP's fallback loader EFI/BOOT/BOOTX64.EFI is a copy of EFI/Microsoft/Boot/bootmgfw.efi")),
+        "{:?}",
+        b.problems
+    );
+    assert!(!plan_text_of(b.stage(Stage::Boot)).contains("grub-install"));
+    // Unsigned GRUB (no grub-efi-amd64-signed, no shim-signed): Debian's
+    // grub-install builds the configuration into the core image at the
+    // fallback path and writes no stub grub.cfg; still Peppermint's, so
+    // removable.  With grub-efi-amd64-signed and no stub: a problem (above).
+    let t = tree();
+    let status = std::fs::read_to_string(t.p("/var/lib/dpkg/status")).unwrap();
+    let kept: Vec<&str> = status
+        .split("\n\n")
+        .filter(|p| {
+            !p.starts_with("Package: grub-efi-amd64-signed\n")
+                && !p.starts_with("Package: shim-signed\n")
+        })
+        .collect();
+    t.file("/var/lib/dpkg/status", kept.join("\n\n"));
+    for f in ["grub.cfg", "grubx64.efi", "mmx64.efi", "BOOTX64.CSV"] {
+        std::fs::remove_file(t.p(&format!("/boot/efi/EFI/BOOT/{f}"))).unwrap();
+    }
+    let v = run(&t, true, FakeRunner::default());
+    assert!(
+        v.at(&["boot", "packages", "grub-efi-amd64-signed"])
+            .is_none()
+    );
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(plan_text_of(b.stage(Stage::Boot)).contains(INSTALL));
     // GRUB_DISTRIBUTOR's first word is Peppermint's too (Debian
     // grub-install's default id): EFI/mint is its, not another system's.
     let t = tree();

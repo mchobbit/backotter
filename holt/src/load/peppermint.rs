@@ -247,29 +247,48 @@ impl Builder<'_> {
         // The fallback loader must be Peppermint's own, as its installer's
         // grub-install --removable left it (the dump records each file's
         // size, and for an EFI binary the file elsewhere on the ESP it's a
-        // byte copy of): GRUB's stub grub.cfg beside it, and not a copy of
-        // another loader outside EFI/BOOT (Windows's bootmgfw.efi,
+        // byte copy of): GRUB's stub grub.cfg beside it on Debian's signed
+        // path, and not a copy of another loader outside EFI/BOOT (Windows's bootmgfw.efi,
         // systemd-boot's systemd-bootx64.efi by bootctl), which
         // grub-install --removable would overwrite.
         let fallback = n.fallback.to_ascii_lowercase();
         if !files.contains(&fallback) {
             return None;
         }
-        // Either way round: the fallback's own same_as, or another file's
-        // naming the fallback.
+        // Its copy group: every file the dump's same_as links join it to,
+        // both ways and transitively (same_as names the first byte-identical
+        // EFI binary only, so two copies of one loader may both point at a
+        // third, EFI/BOOT/AAA.EFI, instead of at each other).
         let inv = self
             .layout
             .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"]);
-        let outside = |p: &str| !p.to_ascii_lowercase().starts_with("efi/boot/");
+        let mut group = vec![fallback.clone()];
+        loop {
+            let before = group.len();
+            for f in inv {
+                let (p, c) = (
+                    path_of(f).to_ascii_lowercase(),
+                    same_of(f).to_ascii_lowercase(),
+                );
+                if c.is_empty() || !(group.contains(&p) || group.contains(&c)) {
+                    continue;
+                }
+                for x in [p, c] {
+                    if !group.contains(&x) {
+                        group.push(x);
+                    }
+                }
+            }
+            if group.len() == before {
+                break;
+            }
+        }
         let copy_of = inv
             .iter()
-            .find(|f| path_of(f).eq_ignore_ascii_case(n.fallback))
-            .map(same_of)
-            .filter(|c| !c.is_empty() && outside(c))
-            .or_else(|| {
-                inv.iter()
-                    .find(|f| outside(path_of(f)) && same_of(f).eq_ignore_ascii_case(n.fallback))
-                    .map(path_of)
+            .map(path_of)
+            .find(|p| {
+                let l = p.to_ascii_lowercase();
+                group.contains(&l) && !l.starts_with("efi/boot/")
             })
             .map(str::to_string);
         if let Some(c) = copy_of {
@@ -278,10 +297,18 @@ impl Builder<'_> {
                 n.fallback
             )));
         }
-        if !files.contains(&"efi/boot/grub.cfg".to_string()) {
+        // Debian's grub-install writes the stub grub.cfg beside it on its
+        // signed path (grub-efi-ARCH-signed installed: shim, or the signed
+        // GRUB); unsigned, the configuration is built into the core image
+        // at the fallback path, and there's none.
+        let signed = self
+            .layout
+            .str_at(&["boot", "packages", &format!("grub-efi-{}-signed", n.debian)])
+            .is_some();
+        if signed && !files.contains(&"efi/boot/grub.cfg".to_string()) {
             return Some(PepGrub::Problem(format!(
-                "Peppermint OS: its ESP has {} but no EFI/BOOT/grub.cfg, the stub its installer's grub-install --removable writes beside it, so whether the fallback loader is Peppermint's GRUB can't be told: grub-install --removable would overwrite it, so load doesn't guess",
-                n.fallback
+                "Peppermint OS: its ESP has {} but no EFI/BOOT/grub.cfg, the stub its installer's grub-install --removable writes beside it with grub-efi-{}-signed installed, so whether the fallback loader is Peppermint's GRUB can't be told: grub-install --removable would overwrite it, so load doesn't guess",
+                n.fallback, n.debian
             )));
         }
         Some(PepGrub::Removable)

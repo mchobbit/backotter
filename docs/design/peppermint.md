@@ -330,15 +330,25 @@ no dpkg diversion):
     absolute symlinks resolve in the restored system. Then update-grub with
     os-prober off.
   - **"Peppermint's own" fallback** (review N2): the dump records each ESP
-    file's size and, for an EFI binary, which other file on the ESP it is
-    a byte copy of (`same_as`). It does not record contents or hashes. So
-    load requires GRUB's stub `EFI/BOOT/grub.cfg` beside the fallback, and
-    the fallback not to be a copy of a loader outside `EFI/BOOT` (either
-    way round). A copy of Windows's `bootmgfw.efi`, a copy of
-    systemd-boot's `systemd-bootx64.efi` made by bootctl, or no stub
-    `grub.cfg` is a plan problem, since grub-install would overwrite
-    another loader. A loader that is no copy and still has a `grub.cfg`
-    beside it would pass; none is known.
+    file's size and, for an EFI binary, the first other file on the ESP it
+    is a byte copy of (`same_as`). It does not record contents or hashes.
+    So load requires two things:
+    - The fallback's copy group, built by following `same_as` links both
+      ways and transitively, has no member outside `EFI/BOOT`. Two copies
+      of one loader may both point at a third (`EFI/BOOT/AAA.EFI`), so a
+      direct link alone would miss the outside copy (review F2).
+    - With grub-efi-amd64-signed installed, GRUB's stub `EFI/BOOT/grub.cfg`
+      beside the fallback. Debian's grub-install writes it only on its
+      signed path (shim, or the signed GRUB). Unsigned, the configuration
+      is built into the core image at the fallback path, so no stub is
+      asked for (review F1).
+
+    A copy of Windows's `bootmgfw.efi`, a copy of systemd-boot's
+    `systemd-bootx64.efi` made by bootctl, or a signed install with no stub
+    is a plan problem, since grub-install would overwrite another loader.
+    A loader that is no copy of anything on the ESP would still pass when
+    a stub `grub.cfg` sits beside it, or on an unsigned system; none is
+    known.
     Without this, the generic GRUB step would add an `EFI/debian`
     directory (`bootloader_id`'s default) that the source didn't have.
   - **Another system's GRUB on the ESP** (say `EFI/ubuntu`) and none of
@@ -371,8 +381,9 @@ no dpkg diversion):
   `peppermint_shared_esp` (Windows with and without its entry, Ubuntu's
   GRUB with and without its entry, Peppermint's and Ubuntu's directories
   in either entry order, a fallback that is a copy of Windows's or
-  systemd-boot's loader, no stub `grub.cfg`, a `GRUB_DISTRIBUTOR`-named
-  directory),
+  systemd-boot's loader, directly or through a third copy in `EFI/BOOT`,
+  a signed install with no stub `grub.cfg`, an unsigned install with
+  none, a `GRUB_DISTRIBUTOR`-named directory),
   `peppermint_load_refuses_other_codenames`). The second also plans the
   same disk with Devuan 6's os-release and checks that everything before
   the boot stage is the same, and that Devuan's boot stage is as before

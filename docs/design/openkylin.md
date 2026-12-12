@@ -404,9 +404,11 @@ and the passphrase test (`open --test-passphrase`, which decrypts a
 keyslot) by the rescue's 2.8.7, as restore will. The QEMU rehearsal reads
 `af_alg_restrict` on the rescue before the bootstrap, as root after
 `modprobe af_alg` as the bootstrap reads it, checks that the bootstrap's
-own `AF_ALG: af_alg_restrict N` line says the same value, and checks,
-beside its other "nothing left" checks, that it is back to that value
-after.
+own `AF_ALG: af_alg_restrict N` line says the same value (reported "not
+reached", not FAIL, when the log has no `AF_ALG:` line at all: the
+bootstrap stopped before its preflight said it, as rehearsal seven did),
+and checks, beside its other "nothing left" checks, that it is back to
+that value after.
 
 The file comes with the af_alg module, not with the kernel: rehearsal five
 (3c6d9633) read it before the bootstrap without loading af_alg and found
@@ -585,8 +587,8 @@ them. In order:
 - The udev job (`/run/udev` bound into the new root, which a live
   session's `/run` carries by itself), and the rescue's own swaps off while
   z.sh runs (a live session has none). z.sh runs with the live root as its
-  mount namespace's root (pivot_root), as in a live session, not in a
-  chroot.
+  mount namespace's root (pivot_root(2), by the rescue's busybox), as in
+  a live session, not in a chroot.
 - `LC_ALL=C.UTF-8` in the installer's environment, not the live session's
   `zh_CN` locale (no script on this path parses translated output; the
   glob order is the same).
@@ -666,6 +668,38 @@ UUID= /data none rw,relatime 0 0
   `/dev` mount alive), which is why the teardown finds the disk's swaps by
   kernel name (`swaps_on`), not by path. The installer's scripts are
   unchanged.
+  Rehearsal seven (8260cda3) stopped at the preflight's tool check, before
+  anything was touched: `this system has no pivot_root`. The rescue
+  (`kubuntu2604-rescue/rescue-test.img`, read from its squashfs layers)
+  has util-linux 2.42.2 without a `pivot_root` command (nor
+  `switch_root`); `unshare` (with `--propagation` and `-R/--root`) and
+  `nsenter`; busybox 1:1.38.0-3ubuntu4 in `/usr/bin`, whose applets
+  include `pivot_root` (no link to it on `PATH`); klibc-utils'
+  `/usr/lib/klibc/bin/pivot_root` (off `PATH`, needs its `klibc-*.so`);
+  python3.14 with `_ctypes` (no `pivot_root` wrapper: a raw `syscall`,
+  whose number is per architecture). The live root has util-linux's
+  `/usr/bin/pivot_root`, dynamically linked against its own libc (it
+  would have to run from the rescue's root before the switch, through the
+  live root's loader and `--library-path`). `unshare --root` is no help:
+  it is a chroot in the new namespace, whose root is still the rescue's,
+  so the kernel prints the same long path. live_pivot now calls
+  `busybox pivot_root . run/bko-pivot` (the one-word change: same
+  arguments, the same pivot_root(2) call, run from the rescue's root by
+  the rescue's own binary and libc; pivot_root(2) moves the calling
+  shell's root and cwd with it), and the preflight checks for `unshare`,
+  `busybox` and its `pivot_root` applet (`busybox --list`) instead of a
+  `pivot_root` command. Evidence: the rescue's own busybox, run by the
+  rescue's loader and libc on Chopin in an unprivileged user and mount
+  namespace, pivoted into a tmpfs (the mount at the namespace's `/` was
+  that tmpfs, and its only mounts those under it); the unit tests do
+  live_pivot in a user namespace with busybox's applet and a `pivot_root`
+  that fails first on `PATH`, and check that the mount at the namespace's
+  `/` is the live root's overlay, a process's root reads `/`, nothing of
+  the rescue's tree is mounted, and that an fd opened on the live root's
+  `/dev` reads `/dev/null` from a chroot below, but the long path after a
+  chroot or `unshare --root`. The rescue's root is casper's overlay, a
+  mount with a parent, so pivot_root(2)'s refusal for a root on rootfs
+  does not apply (not tried on the rescue itself).
 - **The rescue's zram0.** The rescue's swap is zram-generator's
   `dev-zram0.swap` (priority 100). 00umount's `swapoff -a` ran in the live
   root and should have taken it off, but it was on again when genfstab read

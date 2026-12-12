@@ -325,7 +325,13 @@ check "no process's mount namespace still holds the target" on backotter "sudo -
 check "the rescue's swaps are as before the bootstrap ($(paste -sd ';' "$W/swaps-before.txt")): its own back, none of the disk's" \
     sh -c "test \"\$(cat '$W/swaps-after.txt')\" = \"\$(cat '$W/swaps-before.txt')\""
 check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|filesystem.squashfs\")\"'"
-check "the bootstrap read af_alg_restrict as $af_alg0 too (what it puts back)" af_alg_logged "$af_alg0" "$W/bootstrap.log"
+# Not reached when the bootstrap stopped before its preflight said af_alg_restrict
+# (no AF_ALG: line at all; rehearsal seven): its own failure is the FAIL.
+if grep -q '^AF_ALG: ' "$W/bootstrap.log"; then
+    check "the bootstrap read af_alg_restrict as $af_alg0 too (what it puts back)" af_alg_logged "$af_alg0" "$W/bootstrap.log"
+else
+    echo "  --    the bootstrap read af_alg_restrict as $af_alg0 too: not reached (it stopped before its AF_ALG: line)"
+fi
 check "af_alg_restrict on the rescue is back to its original value ($af_alg0)" on backotter "test \"\$($AF_ALG_CMD)\" = '$af_alg0'"
 check "the squashfs's whole copy is beside the ISO" on backotter "test \"\$(stat -c %s $P/openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs)\" = 7475769344"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true

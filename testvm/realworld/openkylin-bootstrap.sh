@@ -733,9 +733,12 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot unshare pivot_root losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate swapon swapoff; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot unshare busybox losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate swapon swapoff; do
     command -v $t >/dev/null || die "this system has no $t"
 done
+# live_pivot's pivot_root(2) is busybox's applet: the rescue (util-linux
+# 2.42, Ubuntu 26.10) has no pivot_root command (rehearsal seven).
+grep -qx pivot_root <<<"$(busybox --list 2>/dev/null)" || die "this system's busybox has no pivot_root applet (live_pivot's pivot_root)"
 cmdline_ok </proc/cmdline || die "the kernel command line has a word that switches the installer's scripts into another mode: $(cat /proc/cmdline)"
 # 10partition-efi's modprobe sm4_generic, in the live root, finds no modules
 # for this kernel (its /lib/modules is the live kernel's), and its grep for
@@ -987,7 +990,10 @@ cat /etc/resolv.conf >"$L/run/systemd/resolve/resolv.conf"
 live() { chroot "$L" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 "$@"; }
 # live_pivot CMD...: CMD in the live root as a live session runs it: in a
 # mount namespace of its own (unshare, every mount private) whose root is
-# the live root, by pivot_root, the rescue's tree detached, not by chroot.
+# the live root, by pivot_root(2), the rescue's tree detached, not by chroot
+# (nor unshare --root, a chroot too).  The rescue has no pivot_root command:
+# its busybox's applet makes the call, run from the rescue's root before the
+# switch; pivot_root(2) moves the calling shell's root and cwd with it.
 # The kernel prints a path outside the reader's root (an fd's, a swap's in
 # /proc/swaps) from its namespace's root: in a chroot of the live root, a
 # swap the installer turns on (13mount-target's swapon of the swap LV) reads
@@ -1002,7 +1008,7 @@ live_pivot() {
 set -e
 readlink /proc/self/ns/mnt >"$1"
 cd "$2"
-pivot_root . "${3#/}"
+busybox pivot_root . "${3#/}"
 shift 2
 exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 \
     /bin/bash -c 'umount -l "$1" && rmdir "$1" && shift && exec "$@"; exit 125' bash "$@"

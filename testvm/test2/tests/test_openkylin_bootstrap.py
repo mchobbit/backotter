@@ -209,6 +209,34 @@ class Pins(unittest.TestCase):
         self.assertIn('live_pivot bash -c "cd $SCRIPTS && exec bash z.sh"', TEXT)
         self.assertNotIn("virtual-machine", function("gui_cfg"))
 
+    def test_rescue_tools(self):
+        # live_pivot's needs, named in the first checks after the arguments,
+        # before anything is loaded, mounted or touched: unshare, and
+        # busybox with its pivot_root applet (the rescue has no pivot_root
+        # command: rehearsal seven stopped there).
+        loop = re.search(r"^for t in ([^;]*); do\n    command -v \$t >/dev/null \|\| die \"this system has no \$t\"\ndone\n", TEXT, re.M)
+        tools = loop.group(1).split()
+        for t in ("unshare", "busybox", "chroot"):
+            self.assertIn(t, tools)
+        self.assertNotIn("pivot_root", tools)
+        applet = re.search(r"^grep -qx pivot_root <<<\"\$\(busybox --list 2>/dev/null\)\" \|\| die .*\n", TEXT, re.M)
+        between = TEXT[loop.end():applet.start()]
+        self.assertTrue(all(x.startswith("#") for x in between.splitlines()), between)
+        args = TEXT.index("# --- Arguments ---")
+        self.assertLess(args, loop.start())
+        first = min(i for i in (TEXT.find(x, args) for x in ("\nmodprobe", "\nfor m in", "\nmount ", "\nlosetup", "cmdline_ok </proc/cmdline")) if i >= 0)
+        self.assertLessEqual(applet.end(), first)
+        self.assertIn("busybox pivot_root . ", function("live_pivot"))
+        self.assertNotRegex(function("live_pivot"), r"(?m)^\s*pivot_root ")
+        for applets, ok in (("chroot\npivot_root\nswitch_root\n", True), ("chroot\nswitch_root\n", False),
+                            ("pivot_root_x\n", False), ("", False)):
+            r = subprocess.run([BASH, "-c", "die() { echo \"$*\" >&2; exit 1; }\n"
+                                f"busybox() {{ [[ $1 == --list ]] && printf '{applets}'; }}\n" + applet.group(0)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode == 0, ok, applets)
+            if not ok:
+                self.assertIn("busybox has no pivot_root applet", r.stderr)
+
     def test_kubuntu_serial_checks(self):
         kub = (TESTVM / "realworld" / "kubuntu-bootstrap.sh").read_text()
         start = kub.index("holder() {")
@@ -1221,8 +1249,16 @@ class AfAlg(Base):
                       """cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent"'""", QTEXT)
         self.assertIn("'$af_alg0'", line)
         # The bootstrap's own reading (af_alg_note's line) is the same value.
-        logged = next(x for x in QTEXT.splitlines() if x.startswith('check "the bootstrap read af_alg_restrict as'))
+        logged = next(x.strip() for x in QTEXT.splitlines() if x.strip().startswith('check "the bootstrap read af_alg_restrict as'))
         self.assertIn('af_alg_logged "$af_alg0" "$W/bootstrap.log"', logged)
+        # Only when the bootstrap got as far as saying it (any AF_ALG: line);
+        # otherwise "not reached", not a FAIL (rehearsal seven stopped at
+        # its tool check, before af_alg_note).
+        guarded = ("if grep -q '^AF_ALG: ' \"$W/bootstrap.log\"; then\n    " + logged + "\nelse\n"
+                   '    echo "  --    the bootstrap read af_alg_restrict as $af_alg0 too: not reached '
+                   '(it stopped before its AF_ALG: line)"\nfi\n')
+        self.assertIn(guarded, QTEXT)
+        self.assertIn("AF_ALG: ", function("af_alg_note").split("\n", 1)[1])
         self.assertLess(run, QTEXT.index(logged))
         self.assertLess(QTEXT.index(logged), QTEXT.index(line))
         # Beside the other "nothing left" checks.
@@ -1580,9 +1616,13 @@ class HostSwaps(unittest.TestCase):
 
 def userns_ok():
     """Whether an unprivileged user may make a user and mount namespace and
-    pivot_root in it here (Linux with unprivileged user namespaces)."""
+    pivot_root in it here (Linux with unprivileged user namespaces), by
+    busybox's applet as live_pivot does."""
     sbin = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
-    if not (shutil.which("unshare", path=sbin) and shutil.which("pivot_root", path=sbin) and shutil.which("chroot", path=sbin)):
+    if not (shutil.which("unshare", path=sbin) and shutil.which("busybox", path=sbin) and shutil.which("chroot", path=sbin)):
+        return False
+    applets = subprocess.run([shutil.which("busybox", path=sbin), "--list"], capture_output=True, text=True).stdout
+    if "pivot_root" not in applets.split():
         return False
     # An overlay too (the live root is one): Linux 5.11 and later.
     probe = ('d=$(mktemp -d) && mkdir "$d/l" "$d/u" "$d/w" "$d/m" && '
@@ -1615,24 +1655,39 @@ class LivePivot(unittest.TestCase):
     on the live root's /dev and read from a chroot below it (genfstab in the
     new root) says /dev/null after live_pivot, and the rescue's long path
     after a chroot (rehearsal six: /run/bko-openkylin/live/dev/dm-4 in
-    fstab).  In an unprivileged user namespace, with a tmpfs live root."""
+    fstab) or unshare --root (a chroot too).  In an unprivileged user
+    namespace, with a tmpfs live root.  The pivot is busybox's applet, as on
+    the rescue, which has no pivot_root command (rehearsal seven): a
+    pivot_root first on PATH fails if anything calls it."""
 
     def run_ns(self, body):
         if not userns_ok():
-            self.skipTest("no unprivileged user and mount namespaces here")
-        with tempfile.TemporaryDirectory() as d:
+            self.skipTest("no unprivileged user and mount namespaces, or no busybox pivot_root, here")
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as shim:
+            fake = Path(shim) / "pivot_root"
+            fake.write_text("#!/bin/sh\necho 'pivot_root command called: the rescue has none' >&2\nexit 127\n")
+            fake.chmod(0o755)
             script = LIVE_SETUP + function("live_pivot") + body
             r = subprocess.run(["unshare", "-rm", "--propagation", "private", "env",
-                                "PATH=/usr/sbin:/usr/bin:/sbin:/bin", BASH, "-c", script, "bash", d],
+                                f"PATH={shim}:/usr/sbin:/usr/bin:/sbin:/bin", BASH, "-c", script, "bash", d],
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.splitlines()
 
     def test_root_is_the_live_root(self):
         out = self.run_ns('live_pivot bash -c \'cat /marker; readlink /proc/self/ns/mnt; '
-                          'cut -d " " -f 2 /proc/self/mounts | grep -c "^$0" || true; ls -A /run; echo "pwd $PWD"; env | sort\' "$W"\n'
+                          'cut -d " " -f 2 /proc/self/mounts | grep -c "^$0" || true; ls -A /run; echo "pwd $PWD"; env | sort; '
+                          'sed -n "s/^[^ ]* [^ ]* [^ ]* \\([^ ]*\\) \\/ .* - \\([^ ]*\\) .*/root-mount \\1 \\2/p" /proc/self/mountinfo; '
+                          'echo "self-root $(readlink /proc/self/root)"\' "$W"\n'
                           'cat "$W/z-ns"\n')
         self.assertEqual(out[0], "live-root")
+        # The namespace's real root: the mount at its "/" is the live root's
+        # overlay, whole (its own root, not a subtree as a bind or chroot
+        # would show), and a process's root reads "/" (not the rescue's
+        # path to it).
+        self.assertIn("root-mount / overlay", out)
+        self.assertEqual([x for x in out if x.startswith("root-mount ")], ["root-mount / overlay"])
+        self.assertIn("self-root /", out)
         # Its namespace's id, where in_chroot_procs reads it.
         self.assertRegex(out[1], r"^mnt:\[\d+\]$")
         self.assertEqual(out[1], out[-1])
@@ -1646,9 +1701,14 @@ class LivePivot(unittest.TestCase):
         self.assertIn("HOME=/root", out)
 
     def test_paths_the_kernel_prints(self):
-        out = self.run_ns('live_pivot sh -c "$NEW"\nchroot "$L" /bin/sh -c "$NEW"\n')
+        out = self.run_ns('live_pivot sh -c "$NEW"\nchroot "$L" /bin/sh -c "$NEW"\n'
+                          'unshare --mount --propagation private --root "$L" /bin/sh -c "$NEW"\n')
         self.assertEqual(out[0], "fd /dev/null")
-        self.assertTrue(out[1].startswith("fd /") and out[1].endswith("/w/live/dev/null"), out[1])
+        # A chroot, and unshare --root (a chroot in a new namespace): the
+        # rescue's long path, as rehearsal six's fstab had.
+        for line in out[1:]:
+            self.assertTrue(line.startswith("fd /") and line.endswith("/w/live/dev/null"), line)
+        self.assertEqual(len(out), 3)
 
     def test_exit_status(self):
         self.assertEqual(self.run_ns('rc=0; live_pivot sh -c "exit 7" || rc=$?; echo "rc $rc"\n'), ["rc 7"])

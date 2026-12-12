@@ -146,7 +146,8 @@ say() {{ printf '%s\\n' "$*"; }}
 die() {{ say "STOPPED: $*"; exit 1; }}
 internal_disk() {{ echo nvme0n1; }}
 disk_of() {{ case $1 in /dev/sdy*) echo sdy ;; *) echo sdz ;; esac; }}
-""")
+DISK_SYS={t.resolve()}/sys
+""" + common_function("disk_serial"))
         (t / "sys/firmware/efi/efivars").mkdir(parents=True)
         (t / "sys/class/block/sdz2").mkdir(parents=True)
         (t / "sys/class/block/sdz2/partition").write_text("2\n")
@@ -399,6 +400,30 @@ class ToStick(StickFakes):
         self.assertIn("--create --disk /dev/sdz --part 2", self.efi_calls())
         self.assert_clean()
 
+    def test_stick_serial_from_sysfs_when_lsblk_has_none(self):
+        # EasyOS 7.5.3 on the A100: lsblk's SERIAL empty for USB disks; the
+        # USB device's iSerial, as udev's usb_id reads it, instead.
+        self.stick_keys()
+        (self.t / "second-stick").touch()
+        lsblk = self.bin / "lsblk"
+        lsblk.write_text(lsblk.read_text().replace('"-dno SERIAL /dev/sdz") echo " STICKZ " ;;', '"-dno SERIAL /dev/sdz") echo ;;'))
+        sys_ = self.t.resolve() / "sys"
+        usb = sys_ / "devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4.1"
+        scsi = usb / "1-4.1:1.0/host0/target0:0:0/0:0:0:0"
+        scsi.mkdir(parents=True)
+        for name, text in (("idVendor", "0bda"), ("idProduct", "9210"), ("serial", "STICKZ")):
+            (usb / name).write_text(text + "\n")
+        (sys_ / "block/sdz").mkdir(parents=True)
+        (sys_ / "block/sdz/device").symlink_to(scsi)
+        r = self.run_it(STICK_SERIAL="STICKZ")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--create --disk /dev/sdz --part 2", self.efi_calls())
+        self.assert_clean()
+        (usb / "serial").unlink()
+        r = self.run_it(STICK_SERIAL="STICKZ")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("/dev/sdz (SanDisk Ultra, serial none) holding /dev/sdz3", r.stdout)
+
     def test_stick_serial_matching_none_stops(self):
         self.stick_keys()
         r = self.run_it(STICK_SERIAL="NOSUCH")
@@ -515,6 +540,12 @@ class ToStick(StickFakes):
         self.assertEqual(self.efi_calls(), "")
         self.assertIn(" oneshot BKO rescue /dev/sdz2 \\EFI\\BOOT\\BOOTX64.EFI", self.efi_calls("efivarfs.log"))
         self.assert_clean()
+
+
+def common_function(name):
+    """NAME's definition in bs1-common."""
+    text = (BS1 / "bs1-common").read_text()
+    return re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0)
 
 
 def bsd_function(name):

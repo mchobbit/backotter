@@ -141,6 +141,23 @@ Every staged step also checks, after DRIVE, that the drive holds
 since it makes the directory. bs1-qemu.py mounts its ext4 drive with
 `-t ext4`, and the rehearsal's mount on the rescue uses `-t xfs`.
 
+### The stick's serial (found on the A100, 2026-12-12)
+The same renamed rules leave udev with no `ID_SERIAL*` for USB disks, so
+lsblk's SERIAL is empty for both the stick and the drive, and the SCSI
+device's own `serial` attribute fails with ENXIO. bs1-to-stick then matched
+no stick against bs1.conf's STICK_SERIAL ("serial none") and stopped.
+
+bs1-to-stick now matches through bs1-common's `disk_serial`. It takes
+lsblk's SERIAL when there is one, as before. Otherwise it reads the iSerial
+the way udev's usb_id makes ID_SERIAL_SHORT for a usb-storage disk: the
+`serial` attribute of the USB device the disk hangs from, which is the
+nearest ancestor of `/sys/block/DISK/device` with `idVendor` and
+`idProduct`. As in usb_id, a control byte, a byte above 0x7f or a comma
+means no serial; outer spaces are trimmed, inner runs become `_`, and any
+other byte outside `[0-9A-Za-z#+.:=@_-]` becomes `_`. So the value equals
+what lsblk shows on distros whose udev does set it (FC27186B4E209 for the
+A100's stick).
+
 ### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
 `is_puppy`), which is the same family (Kauler's init, `DISTRO_SPECS`,

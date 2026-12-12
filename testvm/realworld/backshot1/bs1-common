@@ -53,6 +53,40 @@ must() { run "$@" || die "this failed: $*"; }
 # (thinkpad.localdomain).
 this_host() { local h; h=$(cat /proc/sys/kernel/hostname); printf '%s\n' "${h%%.*}"; }
 
+# disk_serial DISK: DISK's serial as lsblk's SERIAL gives it (for a USB
+# disk udev's ID_SERIAL_SHORT, which usb_id takes from the USB device's
+# iSerial).  Where lsblk has none, because no udev rule set ID_SERIAL*
+# (EasyOS 7.5.3 on the A100, 2026-12-12: SERIAL empty for both USB disks,
+# and the SCSI device's own serial attribute unreadable, ENXIO), the
+# iSerial read as usb_id reads it: the serial attribute of the USB device
+# DISK hangs from, the nearest ancestor of /sys/block/DISK/device with
+# idVendor and idProduct (a hub above it is never asked).  As usb_id, a
+# serial with a control byte, a byte above 0x7f or a comma counts as none;
+# otherwise outer spaces go, inner runs of spaces become one _, and any
+# byte but [0-9A-Za-z#+.:=@_-] becomes _.  Nothing when there is none, or
+# DISK isn't a USB disk.  DISK_SYS moves for the unit tests.
+DISK_SYS=/sys
+disk_serial() {
+    local s p
+    s=$(lsblk -dno SERIAL "/dev/$1" 2>/dev/null | tr -d ' ')
+    if [[ -z $s ]]; then
+        p=$(readlink -f "$DISK_SYS/block/$1/device" 2>/dev/null) || p=
+        while [[ $p == "$DISK_SYS"/devices/?* ]]; do
+            if [[ -f $p/idVendor && -f $p/idProduct ]]; then
+                s=$(cat "$p/serial" 2>/dev/null) || s=
+                if printf '%s' "$s" | LC_ALL=C grep -q "[^ -~$(printf '\177')]\|,"; then
+                    s=
+                else
+                    s=$(printf '%s\n' "$s" | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */_/g' | LC_ALL=C tr -c '0-9A-Za-z#+.:=@_\n-' '_')
+                fi
+                break
+            fi
+            p=${p%/*}
+        done
+    fi
+    printf '%s\n' "$s"
+}
+
 # The one disk with INTERNAL_SERIAL, by name.
 internal_disk() {
     local found d

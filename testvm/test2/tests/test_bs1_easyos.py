@@ -3,13 +3,15 @@ bs1-common's is_easyos (by DISTRO_SPECS, before is_puppy: easy.sfs carries
 PUPSTATE too), the working partition's mount (/mnt/NAME, by wkg_uuid= or
 PUPSTATE's WKG_DEV), the zram refusal, the layout's working partition, the
 tree, the package list, the distro name, the wait for rc.services, and no
-systemd; bs1-backup's, bs1-verify's and bs1-restore's EasyOS arms; and
-bs1-adopt's EasyOS branch (rc.services, easyos_adopt, easyos_check).
+systemd; bs1-backup's, bs1-verify's and bs1-restore's EasyOS arms;
+bs1-adopt's EasyOS branch (rc.services, easyos_adopt, easyos_check); and
+disk_serial, by which bs1-to-stick finds the stick when lsblk has no SERIAL.
 bs1-manifest's EasyOS rules are test_bs1_manifest.py's EasyosChurn.  No
 root, no EasyOS: each function runs from the script's own text with fakes
 for the tools it calls (test_bs1_puppy.py's way)."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -502,6 +504,81 @@ class FsckLostFound(Common):
         self.assertIn('if [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found', block)
         self.assertIn('easyos_fsck_lost_found "$eo_at"', block)
         self.assertIn('test ! -e "$eo_at/lost+found"', block)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class StickSerial(Base):
+    """bs1-common's disk_serial, which bs1-to-stick matches STICK_SERIAL
+    against: lsblk's SERIAL where it has one; else, as udev's usb_id makes
+    ID_SERIAL_SHORT, the iSerial of the USB device the disk hangs from
+    (EasyOS 7.5.3 on the A100: lsblk's SERIAL empty, the SCSI device's
+    serial unreadable).  A fake sysfs tree of the A100's stick."""
+
+    USB = "devices/pci0000:00/0000:00:14.0/usb1"
+    STICK = USB + "/1-4/1-4.1"
+    SCSI = STICK + "/1-4.1:1.0/host0/target0:0:0/0:0:0:0"
+
+    def setUp(self):
+        super().setUp()
+        self.sys = (self.t / "sys").resolve()
+        for d, files in ((self.USB, {"idVendor": "1d6b", "idProduct": "0002", "serial": "0000:00:14.0"}),
+                         (self.USB + "/1-4", {"idVendor": "05e3", "idProduct": "0610"}),
+                         (self.STICK, {"idVendor": "0bda", "idProduct": "9210", "serial": "FC27186B4E209"}),
+                         (self.SCSI, {"vendor": "Realtek", "serial": "nothing"}),
+                         ("devices/pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1", {}),
+                         ("devices/pci0000:00/0000:00:1d.0", {"vendor": "0x144d", "device": "0xa80a"})):
+            (self.sys / d).mkdir(parents=True, exist_ok=True)
+            for name, text in files.items():
+                (self.sys / d / name).write_text(text + "\n")
+        (self.sys / "block/sda").mkdir(parents=True)
+        (self.sys / "block/sda/device").symlink_to(self.sys / self.SCSI)
+        (self.sys / "block/nvme0n1").mkdir(parents=True)
+        (self.sys / "block/nvme0n1/device").symlink_to(self.sys / "devices/pci0000:00/0000:00:1d.0/nvme/nvme0")
+        self.lsblk("")
+
+    def lsblk(self, serial):
+        exe(self.bin / "lsblk", f'#!/bin/sh\necho "lsblk $*" >>{self.log}\nprintf "%s\\n" "{serial}"\n')
+
+    def serial(self, disk="sda"):
+        r = self.bash(f'DISK_SYS="{self.sys}"\n{function(COMMON, "disk_serial")}disk_serial {disk}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def stick_serial(self, text):
+        (self.sys / self.STICK / "serial").write_bytes(text)
+
+    def test_lsblk_first(self):
+        self.lsblk("  SN 1 ")
+        self.assertEqual(self.serial(), "SN1\n")
+        self.assertEqual(self.logged(), ["lsblk -dno SERIAL /dev/sda"])
+
+    def test_the_usb_devices_iserial(self):
+        self.assertEqual(self.serial(), "FC27186B4E209\n")
+
+    def test_as_usb_id_makes_it(self):
+        for text, want in ((b"  AB  CD 9 \n", "AB_CD_9"), (b"ab/c$d#+.:=@_-\n", "ab_c_d#+.:=@_-"), (b"a\x7fb\n", "a_b"),
+                           (b"AB,CD\n", ""), (b"AB\tCD\n", ""), (b"AB\xc3\xa9\n", ""), (b"\n", ""), (b"   \n", "")):
+            with self.subTest(text=text):
+                self.stick_serial(text)
+                self.assertEqual(self.serial(), want + "\n")
+
+    def test_only_the_nearest_usb_device(self):
+        (self.sys / self.STICK / "serial").unlink()
+        self.assertEqual(self.serial(), "\n")
+        if os.geteuid() != 0:
+            self.stick_serial(b"FC27186B4E209\n")
+            os.chmod(self.sys / self.STICK / "serial", 0)
+            self.assertEqual(self.serial(), "\n")
+
+    def test_not_a_usb_disk(self):
+        self.assertEqual(self.serial("nvme0n1"), "\n")
+        self.assertEqual(self.serial("sdz"), "\n")
+
+    def test_to_stick_matches_by_it(self):
+        t = (BS1 / "bs1-to-stick").read_text()
+        self.assertNotIn("lsblk -dno SERIAL", t)
+        self.assertIn('serial=$(disk_serial "$1")', t)
+        self.assertIn('[[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue', t)
 
 
 class Qemu(Base):

@@ -336,7 +336,9 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    # pearOS's OpenSSH prints the keyword as PermitRootLogin, upstream's as
+    # permitrootlogin; the value stays exact.
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE '(permitrootlogin|PermitRootLogin) (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: family A (attended), mkinitcpio, the volume own, GRUB's reason first" grep -qE "$(want_family_a)" "$W/luks-record.txt"

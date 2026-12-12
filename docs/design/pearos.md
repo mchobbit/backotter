@@ -10,9 +10,9 @@ shellprocess scripts. The result is a stock installer-made system for
 BackShot1. `pearos-bootstrap-qemu.sh` rehearses the install and bs1-adopt
 in QEMU. Unit tests are in `testvm/test2/tests/test_pearos_bootstrap.py`.
 
-**Not yet rehearsed through.** The first QEMU rehearsal stopped at the
-write guard (see "Rehearsal"); no install has finished. The Thinkpad has
-not been touched.
+**Not yet rehearsed through.** Rehearsal 1 stopped at the write guard;
+rehearsal 2 installed and adopted, and failed only at a case-sensitive
+sshd -T check (see "Rehearsal"). The Thinkpad has not been touched.
 
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
@@ -304,6 +304,15 @@ target. The guard now has three lists:
 In the image, `var/lib/dbus/machine-id` is the only listed path that is a
 link (`etc/localtime` is one too, but only the target's chroot touches
 it). The next rehearsal waits for the user's permission.
+
+**Rehearsal 2 (2026-12-11)**: the install, the GRUB-only unlock boot (SSH
+52 s after power-on), every layout check and bs1-adopt's family A record
+passed. It failed only at the `sshd -T` check, which wanted a lowercase
+`permitrootlogin`, while pearOS's OpenSSH prints `PermitRootLogin
+prohibit-password` (the setting was right), so the pearos-nodrive boot
+did not run. The check now takes either spelling of the keyword. The only
+failed unit on the stock boot was bootsound.service; chwd installed no
+headers, dkms or nvidia packages (no NVIDIA card).
 
 ```
 cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \

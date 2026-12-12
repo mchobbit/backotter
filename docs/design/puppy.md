@@ -18,6 +18,17 @@ differences on re-verify after 1d273590 (bs1-all.md row 41). The real run
 found the churn rules (58296547, 1d273590), Linux-controller gaps in
 find-rescue (4a05ec96) and Python bytecode written on the target (8b5881c5).
 
+The overlay metadata (item 3 below) was then tested on the A100 (2026-12-12,
+run puppy-2606-20261212-185410, PASS, 0 unexpected): on a fresh bootstrap the
+live system got 6 whiteouts, an opaque directory, a copy-up with a changed
+owner, setuid/setgid/sticky modes, odd owners, a hard link, a FIFO and a
+`user.*` xattr, all through the merged `/`. A listing of the save folder's
+upper before the backup and after the restore matched entry for entry (type,
+mode, owner, rdev, link target, every xattr) outside a boot's own churn. Note:
+even an untouched save layer carries many `trusted.overlay.*` xattrs (`origin`,
+`impure`, `opaque`, `uuid`, `protattr`), so row 41's first run kept those too;
+it had no whiteouts.
+
 ## Release and verification
 
 - `TrixiePup64-Wayland-2606-261203.iso`, 1,077,936,128 bytes, from
@@ -245,7 +256,8 @@ User decisions (2026-12-12):
    - recreate the NVRAM entry.
 3. **The save layer's overlay metadata, kept exactly:** 0:0 whiteout
    devices, `trusted.overlay.*` xattrs (opaque, and any origin/uuid), modes
-   and owners. `work/` is restored empty.
+   and owners. `work/` is restored empty. Verified on the A100 2026-12-12
+   (run puppy-2606-20261212-185410).
 4. **The live `/`.** bko-holt reads the live `/` as an overlay. `mounts.rs`
    skips it as pseudo, and the ESP isn't mounted, so both drop out. It
    should back up `/initrd/mnt/dev_save` (the ext4) and the ESP instead,

@@ -38,10 +38,11 @@
 //!   zimaos-etc-overlay mounts, is fine), or anything held by device-mapper
 //!   or md on p1-p8; live, `/` not the booted slot's squashfs, p7 not at
 //!   /mnt/overlay or p8 not at `/var/lib/casaos_data`; grubenv unreadable;
-//!   offline, anything of the disk mounted read-write, no slot GRUB would
-//!   boot, or no os-release in its squashfs, or one whose `ID` isn't
-//!   zimaos.  Offline, the raw partitions are marked (and hashed) only when
-//!   nothing is refused.
+//!   offline, anything of the disk mounted read-write, or no os-release in
+//!   the squashfs of the slot GRUB boots next (`next_boot`: where grubenv
+//!   selects none, GRUB's first menu entry, slot A's normal boot), or one
+//!   whose `ID` isn't zimaos.  Live and offline, the raw partitions are
+//!   marked (and hashed) only when nothing is refused.
 //!
 //! A disk is `ZimaOS`'s by the installer's fixed PARTUUIDs, never by a
 //! casaos-* GPT name alone: a disk so named with PARTUUIDs of its own is
@@ -114,6 +115,11 @@ pub const FAT_LABEL: &str = "casaos-boot";
 /// On p1.
 pub const GRUBENV: &str = "EFI/BOOT/grubenv";
 pub const GRUB_CFG: &str = "EFI/BOOT/GRUB.CFG";
+/// The SHA-256 of 1.8.1's GRUB.CFG (the installer image's data/boot.vfat.gz,
+/// zimaos-x86_64-1.8.1_installer.img's partition 2), whose slot selection
+/// `next_boot` follows; the dump warns of any other (`code::GRUB_CFG_UNKNOWN`).
+pub const GRUB_CFG_SHA256: &str =
+    "4b38b1045db7f7a4ca975b3ba49671383a5775a92faa9f4da27f526980885a4b";
 pub const FALLBACK: &str = "EFI/BOOT/BOOTX64.EFI";
 /// The grubenv keys GRUB.CFG reads and saves.
 pub const GRUBENV_KEYS: [&str; 6] = ["ORDER", "A_OK", "A_TRY", "B_OK", "B_TRY", "MACHINE_ID"];
@@ -137,7 +143,7 @@ pub const LOG_DIR: &str = ".bko-holt";
 /// boot: an offline restore's gate (`load::zimaos::MARKER_OFFLINE`).
 pub const DATA_LOG: &str = ".log";
 /// GRUB.CFG's tries before a slot is passed over.
-const MAX_TRY: u32 = 3;
+const MAX_TRY: i32 = 3;
 
 /// The codes of boot.zimaos's refusals (`refusal_codes`, beside `refusals`,
 /// in the same order) and of its warnings (`warning_codes`).
@@ -154,8 +160,7 @@ pub mod code {
     /// Device-mapper or md on one of the eight.
     pub const HELD: &str = "held";
     /// Live: `/` isn't the booted slot's squashfs, or the command line's
-    /// `rauc.slot=` and `root=PARTUUID=` disagree; offline: no slot GRUB
-    /// would boot.
+    /// `rauc.slot=` and `root=PARTUUID=` disagree.
     pub const SLOT: &str = "slot";
     /// Live: p7 isn't at /mnt/overlay.
     pub const OVERLAY_NOT_MOUNTED: &str = "overlay_not_mounted";
@@ -174,6 +179,12 @@ pub mod code {
     /// p8 couldn't be read for boot.zimaos.data (whether `.log` is there).
     pub const DATA_UNREAD: &str = "data_unread";
     pub const GRUB_CFG: &str = "grub_cfg";
+    /// GRUB.CFG isn't 1.8.1's (`super::GRUB_CFG_SHA256`), whose slot
+    /// selection `next_boot` follows.
+    pub const GRUB_CFG_UNKNOWN: &str = "grub_cfg_unknown";
+    /// grubenv selects no slot: GRUB boots its first menu entry (slot A's
+    /// normal boot; `NextBoot::fallback`).
+    pub const NEXT_BOOT_FALLBACK: &str = "next_boot_fallback";
     pub const MACHINE_ID: &str = "machine_id";
     pub const FAT_IDS: &str = "fat_ids";
     pub const OVERLAY_UNREAD: &str = "overlay_unread";
@@ -215,51 +226,81 @@ pub fn system_index(slot: &str) -> Option<usize> {
 }
 
 /// GRUB's number of TEXT as GRUB.CFG's `[ ... -eq 1 ]` and `-lt 3` read
-/// it (`grub_strtol`, base 0): leading blanks passed over, a `-`, then
-/// `0x` hexadecimal, a leading `0` (before 0-7) octal, else decimal, up to
-/// the first character that isn't a digit; 0 where there is none (GRUB says
-/// "unrecognized number" and the test goes on with 0); clamped to `i64` as
-/// GRUB clamps to `long`.
-pub fn grub_number(text: &str) -> i64 {
-    let mut t = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    let neg = t.starts_with('-');
-    if neg {
-        t = &t[1..];
-    }
-    let b = t.as_bytes();
-    let (base, digits) = match (b.first(), b.get(1)) {
-        (Some(b'0'), Some(b'x')) => (16, &t[2..]),
-        (Some(b'0'), Some(c)) if (b'0'..=b'7').contains(c) => (8, t),
-        _ => (10, t),
+/// it: commands/test.c's `grub_strtosl` (base 0), a `-` only as TEXT's
+/// very first character, then `grub_strtoul`: blanks (space, tab, CR, LF)
+/// passed over, `0x` hexadecimal, a leading `0` (before 0-7) octal, else
+/// decimal, up to the first character that isn't a digit; 0 where there
+/// is none (GRUB says "unrecognized number" and the test goes on with 0),
+/// all ones past 64 bits (GRUB's "overflow is detected"); the unsigned
+/// value negated after a `-`, and truncated to C's `int` (32 bits), as
+/// `grub_strtosl` returns it.
+pub fn grub_number(text: &str) -> i32 {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
-    let mut n: u64 = 0;
-    for c in digits.chars() {
-        let Some(d) = c.to_digit(base) else { break };
-        n = n
-            .saturating_mul(u64::from(base))
-            .saturating_add(u64::from(d));
+    let rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+    let head = rest.as_bytes();
+    let (base, digits) = match (head.first(), head.get(1)) {
+        (Some(b'0'), Some(b'x')) => (16, &rest[2..]),
+        (Some(b'0'), Some(second)) if (b'0'..=b'7').contains(second) => (8, rest),
+        _ => (10, rest),
+    };
+    let mut value: u64 = 0;
+    for ch in digits.chars() {
+        let Some(digit) = ch.to_digit(base) else {
+            break;
+        };
+        match value
+            .checked_mul(u64::from(base))
+            .and_then(|x| x.checked_add(u64::from(digit)))
+        {
+            Some(x) => value = x,
+            None => {
+                value = u64::MAX;
+                break;
+            }
+        }
     }
-    if neg {
-        0i64.checked_sub_unsigned(n).unwrap_or(i64::MIN)
+    let value = if negative {
+        value.wrapping_neg()
     } else {
-        i64::try_from(n).unwrap_or(i64::MAX)
-    }
+        value
+    };
+    // C's conversion of the `unsigned long` to `int`: its low 32 bits.
+    #[allow(clippy::cast_possible_truncation)]
+    let low = value as u32;
+    i32::from_ne_bytes(low.to_ne_bytes())
 }
 
+/// The menu entry GRUB boots when GRUB.CFG leaves `default` at 99 (out of
+/// range: normal/menu.c's `run_menu` falls back to entry 0): 1.8.1's
+/// first `menuentry`, slot A's normal boot.
+pub const FIRST_ENTRY_SLOT: &str = "A";
+
 /// The slot GRUB.CFG boots next with grubenv ENV, as 1.8.1's GRUB.CFG
-/// selects it (`tests::GRUB_CFG_TEXT`, the installer's boot.vfat's): `set
-/// ORDER="A B"`, the OKs and TRYs 0 and `MACHINE_ID` empty, then `load_env`
-/// (so a key grubenv lacks has that value); `for SLOT in $ORDER`, the
-/// first A or B whose OK `-eq 1` and TRY `-lt 3` (`grub_number`) boots
-/// (another word sets no OK or TRY of its own, so it repeats the test the
-/// word before it failed: passed over); else, `default` still 99, slot A's
-/// rescue shell if `A_OK -eq 1`, then slot B's if `B_OK -eq 1` (B's wins,
-/// the later `if`: rescue true); else none.
+/// selects it (`GRUB_CFG_SHA256`; `tests::GRUB_CFG_TEXT` is that file):
+/// `set default=99`, `ORDER="A B"`, the OKs and TRYs 0 and `MACHINE_ID`
+/// empty, then `load_env` (so a key grubenv lacks has that value); `for
+/// SLOT in $ORDER`, the first A or B whose OK `-eq 1` and TRY `-lt 3`
+/// (`grub_number`) boots, entry 0 or 1 (another word sets no OK or TRY of
+/// its own, so it repeats the test the word before it failed: passed
+/// over); else, `default` still 99, slot A's rescue shell (entry 2) if
+/// `A_OK -eq 1`, then slot B's (entry 3) if `B_OK -eq 1` (B's wins, the
+/// later `if`: rescue true); else `default` stays 99, which is past the
+/// four entries, so GRUB boots the first one (`FIRST_ENTRY_SLOT`): slot
+/// A's normal boot, `fallback` true.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NextBoot {
     pub slot: Option<String>,
     pub rescue: bool,
+    /// No slot selected: `default` 99, GRUB's first menu entry.
+    pub fallback: bool,
 }
+
+/// boot.zimaos.boot.grubenv.next_boot.note when `NextBoot::fallback`.
+pub const FALLBACK_NOTE: &str =
+    "default 99 out of range: GRUB boots the first menu entry (slot A, normal boot)";
 
 pub fn next_boot(env: &Env) -> NextBoot {
     let get = |k: &str| {
@@ -272,23 +313,32 @@ pub fn next_boot(env: &Env) -> NextBoot {
         if !matches!(slot, "A" | "B") {
             continue;
         }
-        if num(&format!("{slot}_OK")) == 1 && num(&format!("{slot}_TRY")) < i64::from(MAX_TRY) {
+        if num(&format!("{slot}_OK")) == 1 && num(&format!("{slot}_TRY")) < MAX_TRY {
             return NextBoot {
                 slot: Some(slot.to_string()),
                 rescue: false,
+                fallback: false,
             };
         }
     }
-    let slot = if num("B_OK") == 1 {
+    let rescue = if num("B_OK") == 1 {
         Some("B")
     } else if num("A_OK") == 1 {
         Some("A")
     } else {
         None
     };
-    NextBoot {
-        slot: slot.map(str::to_string),
-        rescue: slot.is_some(),
+    match rescue {
+        Some(slot) => NextBoot {
+            slot: Some(slot.to_string()),
+            rescue: true,
+            fallback: false,
+        },
+        None => NextBoot {
+            slot: Some(FIRST_ENTRY_SLOT.to_string()),
+            rescue: false,
+            fallback: true,
+        },
     }
 }
 
@@ -676,6 +726,8 @@ fn boot_read(sys: &Sys, disk: &Value, p: &Value) -> Boot {
                         Obj::new()
                             .set("slot", n.slot)
                             .set("rescue", n.rescue)
+                            .set("fallback", n.fallback)
+                            .set("note", n.fallback.then_some(FALLBACK_NOTE))
                             .build()
                     }),
                 ),
@@ -940,6 +992,12 @@ fn check_boot(sys: &Sys, b: &Boot, said: &mut Said) {
     if b.env.is_none() {
         said.refuse(code::GRUBENV, format!("ZimaOS: p1 (casaos-boot) has no {GRUBENV} that could be read: the slots' state and MACHINE_ID aren't known"));
     }
+    if b.env.as_ref().map(next_boot).is_some_and(|n| n.fallback) {
+        said.warn(sys, code::NEXT_BOOT_FALLBACK, format!("ZimaOS: grubenv selects no slot (neither has OK 1 and TRY under {MAX_TRY}, nor OK 1 for its rescue shell), so GRUB.CFG leaves default at 99, past its four entries, and GRUB boots the first: slot A's normal boot (p3); restored as it is"));
+    }
+    if let Some(sha) = s(&b.json, &["grub_cfg", "sha256"]).filter(|x| *x != GRUB_CFG_SHA256) {
+        said.warn(sys, code::GRUB_CFG_UNKNOWN, format!("ZimaOS: {GRUB_CFG}'s SHA-256 is {sha}, not 1.8.1's ({GRUB_CFG_SHA256}): boot.zimaos's next_boot (and offline, the slot whose os-release is read) follows 1.8.1's slot selection, which this one may not; p1 is backed up raw as it is"));
+    }
     if b.env
         .as_ref()
         .is_some_and(|e| e.get("MACHINE_ID").is_none_or(|v| v.trim().is_empty()))
@@ -1012,24 +1070,63 @@ pub struct LiveInput<'a> {
     pub sources: &'a [BackupSource],
 }
 
+/// What `live_pre` found of a running `ZimaOS`, before its raw partitions
+/// are marked: its refusals, the disk, the command line, p1.
+pub struct LivePre {
+    said: Said,
+    found: Option<Found>,
+    cmd: Cmdline,
+    overlay_there: bool,
+    data_there: bool,
+    boot: Option<Boot>,
+}
+
+impl LivePre {
+    /// Whether the live dump is refused: then its raw partitions are not
+    /// marked (nor read for their SHA-256).
+    pub fn refused(&self) -> bool {
+        !self.said.refusals.is_empty()
+    }
+}
+
 /// boot.zimaos of a running `ZimaOS` (os-release's ID), None for any other
-/// system.
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+/// system: `live_pre` of DISKS (not yet marked), then `live_with`.
 pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
-    if i.os_id != Some(OS_ID) {
+    live_pre(sys, i.os_id, i.disks, i.mounts).map(|p| live_with(sys, p, i))
+}
+
+/// The refusals of a running `ZimaOS` (os-release's ID OS_ID; None for
+/// any other system), all of them made before its raw partitions are
+/// marked (`crate::report` marks them only when there are none, as
+/// `offline` does): the layout, how the eight are in use, the slot, where
+/// p7 and p8 are mounted, p1 and its grubenv.
+pub fn live_pre(
+    sys: &Sys,
+    os_id: Option<&str>,
+    disks: &[Value],
+    mounts: &[Mount],
+) -> Option<LivePre> {
+    if os_id != Some(OS_ID) {
         return None;
     }
     let mut said = Said::default();
-    let Some(f) = find(i.disks, &mut said) else {
-        return Some(refused(true, &said));
+    let Some(f) = find(disks, &mut said) else {
+        return Some(LivePre {
+            said,
+            found: None,
+            cmd: Cmdline::default(),
+            overlay_there: false,
+            data_there: false,
+            boot: None,
+        });
     };
-    check_use(&f, i.mounts, true, &mut said);
+    check_use(&f, mounts, true, &mut said);
     // The slot: `/` the booted slot's squashfs, as the command line says.
     let cmd = sys
         .read("/proc/cmdline")
         .map(|t| parse_cmdline(&t))
         .unwrap_or_default();
-    let root = i.mounts.iter().rev().find(|m| m.target == "/");
+    let root = mounts.iter().rev().find(|m| m.target == "/");
     let root_part = root.and_then(|m| (0..8).find(|&k| mount_of(m, &f.parts[k])));
     let slot = cmd.rauc_slot.clone();
     let want = slot.as_deref().and_then(system_index);
@@ -1070,16 +1167,44 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         ),
         _ => {}
     }
-    let overlay_there = root_at(i.mounts, &f.parts[6], OVERLAY_AT);
+    let overlay_there = root_at(mounts, &f.parts[6], OVERLAY_AT);
     if !overlay_there {
         said.refuse(code::OVERLAY_NOT_MOUNTED, format!("ZimaOS: p7 ({}, {}) isn't mounted at {OVERLAY_AT}, where ZimaOS's init mounts it: not a running ZimaOS as this module knows it", name(&f.parts[6]), NAMES[6]));
     }
-    let data_there = root_at(i.mounts, &f.parts[7], DATA_AT);
+    let data_there = root_at(mounts, &f.parts[7], DATA_AT);
     if !data_there {
         said.refuse(code::DATA_NOT_MOUNTED, format!("ZimaOS: p8 ({}, {}) isn't mounted at {DATA_AT}, where ZimaOS mounts it: not a running ZimaOS as this module knows it", name(&f.parts[7]), NAMES[7]));
     }
     let boot = boot_read(sys, &f.disk, &f.parts[0]);
     check_boot(sys, &boot, &mut said);
+    Some(LivePre {
+        said,
+        found: Some(f),
+        cmd,
+        overlay_there,
+        data_there,
+        boot: Some(boot),
+    })
+}
+
+/// boot.zimaos of a running `ZimaOS` from what `live_pre` found (PRE), the
+/// raw partitions marked in `i.disks` unless it refused.
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
+pub fn live_with(sys: &Sys, pre: LivePre, i: &LiveInput<'_>) -> Dump {
+    let LivePre {
+        mut said,
+        found,
+        cmd,
+        overlay_there,
+        data_there,
+        boot,
+    } = pre;
+    let (Some(f), Some(boot)) = (found, boot) else {
+        return refused(true, &said);
+    };
+    // The eight again, as marked (their raw_partition) since live_pre.
+    let f = find(i.disks, &mut Said::default()).unwrap_or(f);
+    let slot = cmd.rauc_slot.clone();
     let overlay = if overlay_there {
         overlay_json(sys, OVERLAY_AT, "where ZimaOS has it")
     } else {
@@ -1136,7 +1261,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         .set("log_dir", LOG_DIR)
         .set("nvram", nvram_json());
     let (json, refusals) = finish(o, &said);
-    Some(Dump {
+    Dump {
         json,
         sources,
         raw_sources: Vec::new(),
@@ -1144,7 +1269,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         boot_device: Some(name(&f.parts[0])),
         os: None,
         refusals,
-    })
+    }
 }
 
 fn nvram_json() -> Value {
@@ -1168,15 +1293,113 @@ fn squashfs_os(sys: &Sys, p: &Value) -> Option<(String, OsRelease)> {
         })
 }
 
-/// Each whole disk of this machine (`/sys/block`) whose GPT could be read,
-/// with its partitions' PARTUUIDs (lower case); and those that couldn't be
-/// opened or read, though they have a size.  `offline` looks for the fixed
-/// PARTUUIDs on all of them, not only on the disks `dump --disk` was given.
-pub fn host_disks(sys: &Sys) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+/// The disks of this machine (`host_disks`): each whole disk whose GPT
+/// could be read, with its partitions' PARTUUIDs (lower case); and each
+/// that couldn't be read, with why.
+pub type HostDisks = (Vec<(String, Vec<String>)>, Vec<(String, String)>);
+
+/// How long `host_disks` waits for all the disks' tables: a dead nbd or
+/// iSCSI disk can block a read for ever.
+pub const HOST_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What reading one disk's table gave: its GPT's PARTUUIDs (lower case),
+/// if it has one that could be read; and a fault, if a read fell short
+/// inside the disk or the disk couldn't be opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableRead {
+    pub uuids: Option<Vec<String>>,
+    pub fault: Option<String>,
+}
+
+/// A source that remembers whether any read inside it came back short (an
+/// I/O error: `ByteSource::read_at` gives fewer bytes then).
+struct ShortReads<'a> {
+    inner: &'a dyn crate::bytes::ByteSource,
+    short: std::cell::Cell<Option<u64>>,
+}
+
+impl crate::bytes::ByteSource for ShortReads<'_> {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        let b = self.inner.read_at(offset, len);
+        let inside = offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= self.inner.size());
+        if b.len() < len && inside && self.short.get().is_none() {
+            self.short.set(Some(offset));
+        }
+        b
+    }
+}
+
+/// SRC's GPT in SS-byte sectors (`TableRead`): a read that falls short
+/// inside SRC is a fault, whatever was read.
+pub fn table_of(src: &dyn crate::bytes::ByteSource, ss: u64) -> TableRead {
+    let w = ShortReads {
+        inner: src,
+        short: std::cell::Cell::new(None),
+    };
+    let uuids = crate::parttable::read_gpt(&w, ss).map(|g| {
+        g.parts
+            .iter()
+            .map(|p| p.uuid.to_ascii_lowercase())
+            .collect()
+    });
+    TableRead {
+        uuids,
+        fault: w
+            .short
+            .get()
+            .map(|at| format!("a read at byte {at} came back short (an I/O error)")),
+    }
+}
+
+/// `table_of` the device node PATH.  Not `Sys::open_dev`, which warns of
+/// each node it can't open: one warning of ours says what that means here.
+pub fn table_at(path: &std::path::Path, ss: u64) -> TableRead {
+    match crate::bytes::FileSource::open(path) {
+        Ok(src) => table_of(&src, ss),
+        Err(e) => TableRead {
+            uuids: None,
+            fault: Some(format!("it can't be opened ({e})")),
+        },
+    }
+}
+
+/// Whether the kernel partitioned the whole disk N: a `/sys/block/N/*/`
+/// with a `partition` file.  A device it didn't (device-mapper, a loop
+/// device without partition scanning, zram, md without partitions) gets
+/// no PARTUUIDs from udev, so neither ZimaOS's init nor by-partuuid could
+/// take one of its partitions.
+fn partitioned(sys: &Sys, n: &str) -> bool {
+    sys.list(&format!("/sys/block/{n}"))
+        .iter()
+        .any(|c| c.starts_with(n) && sys.exists(&format!("/sys/block/{n}/{c}/partition")))
+}
+
+/// Each disk of this machine (`/sys/block`) with a size that the kernel
+/// partitioned (`partitioned`): its GPT's PARTUUIDs, or why it couldn't be
+/// read (it couldn't be opened, a read fell short inside it, or no answer
+/// within `HOST_READ_LIMIT`).  `offline` looks for the fixed PARTUUIDs on
+/// all of them, not only on the disks `dump --disk` was given.
+pub fn host_disks(sys: &Sys) -> HostDisks {
+    host_disks_with(sys, HOST_READ_LIMIT, table_at)
+}
+
+/// `host_disks`, each table read by READ (in a thread of its own, all of
+/// them within LIMIT).
+pub fn host_disks_with(
+    sys: &Sys,
+    limit: std::time::Duration,
+    read: fn(&std::path::Path, u64) -> TableRead,
+) -> HostDisks {
     let (mut out, mut unread) = (Vec::new(), Vec::new());
     if !sys.privileged {
         return (out, unread);
     }
+    let mut jobs = Vec::new();
     for n in sys.list("/sys/block") {
         if !crate::sys::safe_dev_name(&n) {
             continue;
@@ -1185,31 +1408,76 @@ pub fn host_disks(sys: &Sys) -> (Vec<(String, Vec<String>)>, Vec<String>) {
             .read_trim(&format!("/sys/block/{n}/size"))
             .and_then(|t| t.parse::<u64>().ok())
             .unwrap_or(0);
-        if size == 0 {
-            continue; // an empty drive or loop device: no table
+        if size == 0 || !partitioned(sys, &n) {
+            continue; // an empty drive, or no partitions the kernel made
         }
         let ss = sys
             .read_trim(&format!("/sys/block/{n}/queue/logical_block_size"))
             .and_then(|t| t.parse::<u64>().ok())
             .unwrap_or(512)
             .max(512);
-        // Not sys.open_dev, which warns of each node it can't open: one
-        // warning of ours says what that means here.
-        let Ok(src) = crate::bytes::FileSource::open(&sys.p(&format!("/dev/{n}"))) else {
-            unread.push(n);
+        jobs.push((n.clone(), sys.p(&format!("/dev/{n}")), ss));
+    }
+    let deadline = std::time::Instant::now() + limit;
+    let waits: Vec<_> = jobs
+        .into_iter()
+        .map(|(n, path, ss)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("bko-holt-zimaos-gpt".into())
+                .spawn(move || {
+                    let _ = tx.send(read(&path, ss));
+                });
+            (n, rx, spawned.ok())
+        })
+        .collect();
+    for (n, rx, handle) in waits {
+        let Some(handle) = handle else {
+            // No thread to be had: no table read, said so.
+            unread.push((n, "no thread could be started to read it".to_string()));
             continue;
         };
-        if let Some(gpt) = crate::parttable::read_gpt(&src, ss) {
-            out.push((
-                n,
-                gpt.parts
-                    .iter()
-                    .map(|p| p.uuid.to_ascii_lowercase())
-                    .collect(),
-            ));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let got = match rx.recv_timeout(left) {
+            Ok(t) => t,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                unread.push((n, format!("no answer to its reads within {limit:?}")));
+                continue; // the thread is left; it dies with the process
+            }
+            // The reader panicked (a bug): the panic goes on here.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => continue,
+            },
+        };
+        if let Some(why) = got.fault {
+            unread.push((n.clone(), why));
+        }
+        if let Some(u) = got.uuids {
+            out.push((n, u));
         }
     }
     (out, unread)
+}
+
+/// The kernel names of the devices under the whole disks NAMES
+/// (`/sys/block/N/slaves`, all the way down): a multipath or md device's
+/// paths and members, the same disk as the one `dump --disk` was given.
+fn under(sys: &Sys, names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut todo: Vec<String> = names.to_vec();
+    while let Some(n) = todo.pop() {
+        if !crate::sys::safe_dev_name(&n) {
+            continue;
+        }
+        for m in sys.list(&format!("/sys/block/{n}/slaves")) {
+            if !out.contains(&m) && !names.contains(&m) {
+                out.push(m.clone());
+                todo.push(m);
+            }
+        }
+    }
+    out
 }
 
 /// The kernel name of the disk node PATH (`/dev/disk/by-id/...` too, as
@@ -1234,11 +1502,7 @@ pub fn offline(sys: &Sys, disks: &mut [Value]) -> Option<Dump> {
 
 /// `offline`, the machine's disks HOST given (`host_disks`'s).
 #[allow(clippy::too_many_lines)]
-pub fn offline_with(
-    sys: &Sys,
-    disks: &mut [Value],
-    (host, unread): &(Vec<(String, Vec<String>)>, Vec<String>),
-) -> Option<Dump> {
+pub fn offline_with(sys: &Sys, disks: &mut [Value], (host, unread): &HostDisks) -> Option<Dump> {
     if !disks.iter().any(may_be_zimaos_disk) {
         return None;
     }
@@ -1254,10 +1518,13 @@ pub fn offline_with(
     // The fixed PARTUUIDs on a disk of this machine not given to dump
     // --disk: udev's by-partuuid, and the restored system's init, may take
     // that one.
-    let given: Vec<String> = disks
+    // A device-mapper (multipath) or md disk given: its paths or members
+    // are that disk, not others.
+    let mut given: Vec<String> = disks
         .iter()
         .flat_map(|d| [name(d), kernel_name(sys, &node(d))])
         .collect();
+    given.extend(under(sys, &given));
     for (d, uuids) in host.iter().filter(|(d, _)| !given.contains(d)) {
         let hits: Vec<&str> = uuids
             .iter()
@@ -1268,18 +1535,15 @@ pub fn offline_with(
             said.refuse(code::DUPLICATE, format!("ZimaOS: /dev/{d}, a disk of this machine not given to dump --disk, carries ZimaOS's fixed PARTUUIDs too ({}): /dev/disk/by-partuuid and ZimaOS's init may take that disk's partitions for {}'s; detach it (or erase it) and dump again", hits.join(", "), name(&f.disk)));
         }
     }
-    for d in unread.iter().filter(|d| !given.contains(d)) {
-        said.warn(sys, code::HOST_DISK_UNREAD, format!("ZimaOS: /dev/{d} couldn't be read, so whether it carries ZimaOS's fixed PARTUUIDs too isn't known: detach it before the restored system's first boot if it does"));
+    for (d, why) in unread.iter().filter(|(d, _)| !given.contains(d)) {
+        said.warn(sys, code::HOST_DISK_UNREAD, format!("ZimaOS: /dev/{d} couldn't be read ({why}), so whether it carries ZimaOS's fixed PARTUUIDs too isn't known: detach it before the restored system's first boot if it does"));
     }
     let boot = boot_read(sys, &f.disk, &f.parts[0]);
     check_boot(sys, &boot, &mut said);
+    // The slot GRUB boots next: its squashfs's os-release says what this
+    // is (where grubenv selects none, GRUB's first entry, slot A's: warned
+    // in check_boot).
     let next = boot.env.as_ref().map(next_boot).unwrap_or_default();
-    if boot.env.is_some() && next.slot.is_none() {
-        said.refuse(
-            code::SLOT,
-            "ZimaOS: grubenv has no slot GRUB.CFG would boot (neither A_OK nor B_OK is 1)",
-        );
-    }
     let os = next
         .slot
         .as_deref()
@@ -1427,7 +1691,7 @@ pub(crate) mod tests {
     /// `ZimaOS` 1.8.1's GRUB.CFG, whole and byte for byte: EFI/BOOT/GRUB.CFG
     /// of the installer image's data/boot.vfat.gz
     /// (zimaos-x86_64-1.8.1_installer.img, partition 2), SHA-256
-    /// `GRUB_CFG_SHA256`.  `next_boot` follows its selection loop.
+    /// `super::GRUB_CFG_SHA256`.  `next_boot` follows its selection loop.
     pub(crate) const GRUB_CFG_TEXT: &str = r##"set default=99
 set timeout=1
 
@@ -1520,9 +1784,6 @@ menuentry "Slot B (rescue shell)" {
     linux (${boothd},gpt4)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=a3ec664e-32ce-4665-95ea-7ae90ce9aa20 init=/usr/lib/systemd/systemd rauc.slot=B systemd.unit=recovery.target
 }
 "##;
-    pub(crate) const GRUB_CFG_SHA256: &str =
-        "4b38b1045db7f7a4ca975b3ba49671383a5775a92faa9f4da27f526980885a4b";
-
     /// A grubenv block (1024 bytes, `#` padded) with these lines.
     pub(crate) fn grubenv(lines: &str) -> Vec<u8> {
         let mut b = format!("# GRUB Environment Block\n{lines}").into_bytes();
@@ -1546,6 +1807,13 @@ menuentry "Slot B (rescue shell)" {
         let want = |s: Option<&str>, rescue: bool| NextBoot {
             slot: s.map(str::to_string),
             rescue,
+            fallback: false,
+        };
+        // No slot selected: default stays 99, GRUB boots entry 0, slot A.
+        let first = NextBoot {
+            slot: Some("A".into()),
+            rescue: false,
+            fallback: true,
         };
         assert_eq!(nb(&good_env()), want(Some("A"), false));
         // The installer's own: A_OK=1, nothing tried yet, no MACHINE_ID.
@@ -1572,23 +1840,31 @@ menuentry "Slot B (rescue shell)" {
             nb("ORDER=A B\nA_OK=1\nA_TRY=3\nB_OK=1\nB_TRY=3\n"),
             want(Some("B"), true)
         );
-        assert_eq!(nb("ORDER=A B\nA_OK=0\nB_OK=0\n"), want(None, false));
+        assert_eq!(nb("ORDER=A B\nA_OK=0\nB_OK=0\n"), first);
+        // The review's case: A not good, tried out; B never good.
+        assert_eq!(nb("ORDER=A B\nA_OK=0\nA_TRY=3\nB_OK=0\n"), first);
+        assert_eq!(nb("ORDER=\nA_OK=0\nB_OK=0\n"), first);
+        assert_eq!(nb("ORDER=C D\nA_OK=0\nB_OK=2\n"), first);
         // Only A good but used up: A's rescue.
         assert_eq!(
             nb("ORDER=A B\nA_OK=1\nA_TRY=3\nB_OK=0\n"),
             want(Some("A"), true)
         );
         // A value that isn't a number is GRUB's 0: no 1, but under 3.
-        assert_eq!(nb("ORDER=A B\nA_OK=yes\nA_TRY=0\n"), want(None, false));
+        assert_eq!(nb("ORDER=A B\nA_OK=yes\nA_TRY=0\n"), first);
         assert_eq!(nb("A_OK=1\nA_TRY=\n"), want(Some("A"), false));
         assert_eq!(nb("A_OK=1\nA_TRY=x\n"), want(Some("A"), false));
-        // GRUB's strtol: 0x hex, a leading 0 octal, digits up to the first
-        // that isn't one, a sign, leading blanks.
+        // GRUB's grub_strtosl: 0x hex, a leading 0 octal, digits up to the
+        // first that isn't one, a sign (first character only), leading
+        // blanks after it.
         assert_eq!(nb("A_OK=0x1\nA_TRY=0\n"), want(Some("A"), false));
         assert_eq!(nb("A_OK=01\nA_TRY=03\n"), want(Some("A"), true));
         assert_eq!(nb("A_OK=1x\nA_TRY=-5\n"), want(Some("A"), false));
         assert_eq!(nb("A_OK= 1\nA_TRY=2\n"), want(Some("A"), false));
-        assert_eq!(nb("A_OK=0X1\n"), want(None, false));
+        assert_eq!(nb("A_OK=0X1\n"), first);
+        // A blank before the sign: no number, 0.
+        assert_eq!(nb("A_OK=1\nA_TRY= -5\n"), want(Some("A"), false));
+        assert_eq!(nb("A_OK= -1\nB_OK=0\n"), first);
         // Missing keys take GRUB.CFG's `set`s (ORDER "A B", the rest 0).
         assert_eq!(nb("ORDER=A B\nA_OK=1\n"), want(Some("A"), false));
         assert_eq!(nb("B_OK=1\n"), want(Some("B"), false));
@@ -1602,13 +1878,22 @@ menuentry "Slot B (rescue shell)" {
             ("1", 1),
             ("", 0),
             ("  7", 7),
+            ("\t\n\r 7", 7),
+            ("\x0b7", 0),
             ("-2", -2),
+            ("- 2", -2),
+            (" -2", 0),
+            ("--2", 0),
             ("0x1f", 31),
             ("010", 8),
             ("09", 9),
             ("0x", 0),
-            ("99999999999999999999", i64::MAX),
-            ("-99999999999999999999", i64::MIN),
+            // Past 64 bits, all ones; then C's int, the low 32 bits.
+            ("99999999999999999999", -1),
+            ("-99999999999999999999", 1),
+            ("4294967297", 1),
+            ("2147483648", i32::MIN),
+            ("-4294967295", 1),
         ] {
             assert_eq!(grub_number(t), n, "{t:?}");
         }
@@ -1637,6 +1922,40 @@ menuentry "Slot B (rescue shell)" {
             fallback.find("A_OK\" -eq 1").unwrap() < fallback.find("B_OK\" -eq 1").unwrap(),
             "B's rescue is the later `if`"
         );
+        // The menu's entries, as `next_boot` numbers them: INDEX 0 and 1
+        // slot A's and B's normal boots, 2 and 3 their rescue shells; four
+        // only, so a `default` left at 99 is out of range and GRUB's
+        // run_menu boots entry 0, slot A's normal boot (FIRST_ENTRY_SLOT).
+        assert!(GRUB_CFG_TEXT.starts_with("set default=99\n"));
+        for line in [
+            "INDEX=0\n        OK=$A_OK",
+            "INDEX=1\n        OK=$B_OK",
+            "default=$INDEX",
+            "if [ \"$A_OK\" -eq 1 ]; then\n        default=2",
+            "if [ \"$B_OK\" -eq 1 ]; then\n        default=3",
+        ] {
+            assert!(GRUB_CFG_TEXT.contains(line), "{line}");
+        }
+        let titles: Vec<&str> = GRUB_CFG_TEXT
+            .lines()
+            .filter(|l| l.trim_start().starts_with("menuentry "))
+            .collect();
+        assert_eq!(titles.len(), 4, "{titles:?}");
+        assert!(
+            titles[0].starts_with("menuentry \"Slot A (OK="),
+            "{titles:?}"
+        );
+        let e = grub_cfg_entries(GRUB_CFG_TEXT);
+        assert_eq!(e.len(), titles.len());
+        assert_eq!(
+            (e[0].slot.as_deref(), e[0].rescue, e[0].partuuid.as_str()),
+            (Some(FIRST_ENTRY_SLOT), false, GUIDS[2])
+        );
+        assert_eq!(
+            [e[2].slot.as_deref(), e[3].slot.as_deref()],
+            [Some("A"), Some("B")]
+        );
+        assert!(e[2].rescue && e[3].rescue);
     }
 
     #[test]
@@ -1913,6 +2232,60 @@ menuentry "Slot B (rescue shell)" {
         let mut other = part(2, "vda");
         other.put("partlabel", "system0");
         assert!(decide(&other, Use::default(), RAW_OFFLINE).is_none());
+    }
+
+    /// A disk's table read for the host scan: a read that falls short
+    /// inside the disk (EIO) is a fault, whatever GPT was read; a read past
+    /// its end is not.
+    #[test]
+    fn table_of_says_short_reads() {
+        use crate::bytes::{ByteSource, MemSource};
+        /// Every read past sector .1 gives nothing (EIO there).
+        struct Eio(Vec<u8>, u64);
+        impl ByteSource for Eio {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+                if offset + len as u64 > self.1 * 512 {
+                    return Vec::new();
+                }
+                MemSource(self.0.clone()).read_at(offset, len)
+            }
+        }
+        let mut img = vec![0u8; 4096 * 512];
+        crate::parttable::build::write_gpt(
+            &mut img,
+            512,
+            &crate::parttable::build::GptSpec {
+                disk_guid: "11111111-0000-4000-8000-000000000000",
+                parts: vec![(LINUX_FS, GUIDS[2], 2048, 4000, 0, NAMES[2])],
+            },
+        );
+        let t = table_of(&MemSource(img.clone()), 512);
+        assert_eq!(
+            t,
+            TableRead {
+                uuids: Some(vec![GUIDS[2].to_string()]),
+                fault: None
+            }
+        );
+        let t = table_of(&Eio(img.clone(), 1), 512);
+        assert_eq!(t.uuids, None);
+        assert_eq!(
+            t.fault.as_deref(),
+            Some("a read at byte 512 came back short (an I/O error)")
+        );
+        // The backup header unreadable, the primary whole: the GPT, and
+        // the fault.
+        let t = table_of(&Eio(img.clone(), 4095), 512);
+        assert_eq!(t.uuids, Some(vec![GUIDS[2].to_string()]));
+        assert!(t.fault.is_some());
+        // A disk too small for a table: no reads inside it fall short.
+        assert_eq!(
+            table_of(&MemSource(vec![0u8; 1024]), 512),
+            TableRead::default()
+        );
     }
 
     #[test]

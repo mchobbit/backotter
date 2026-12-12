@@ -2355,11 +2355,18 @@ pub fn build_with(
     let mut raw_sources = crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
+    // ZimaOS (crate::zimaos): its refusals, all made before its raw
+    // partitions are marked; None for any other system.
+    let zimaos_pre = crate::zimaos::live_pre(sys, os.and_then(|o| o.get("ID")), &disks, &mountinfo);
     // Raw GPT partitions (crate::rawpart, docs/design/gnome-os.md GN3): by
     // the rule the system's detection chooses.
     raw_sources.extend(match os.and_then(|o| o.get("ID")) {
-        // ZimaOS (crate::zimaos): p1-p6 by name, type and fixed PARTUUID.
-        Some(crate::zimaos::OS_ID) => crate::zimaos::mark(sys, &mut disks, &mountinfo, false),
+        // ZimaOS: p1-p6 by name, type and fixed PARTUUID, marked (and read
+        // for their SHA-256) only when nothing is refused.
+        Some(crate::zimaos::OS_ID) => match &zimaos_pre {
+            Some(z) if !z.refused() => crate::zimaos::mark(sys, &mut disks, &mountinfo, false),
+            _ => Vec::new(),
+        },
         id => crate::rawpart::mark(sys, &mut disks, &mountinfo, &crate::rawpart::rule_for(id)),
     });
     let loops = section(&[Kind::Loop], &|d| {
@@ -2604,15 +2611,18 @@ pub fn build_with(
     // ZimaOS (crate::zimaos): the backup's tree is p7 at /mnt/overlay and
     // p8 at /var/lib/casaos_data (not /DATA, its alias), beside the raw
     // partitions; never the squashfs `/`.
-    let zimaos = crate::zimaos::live(
-        sys,
-        &crate::zimaos::LiveInput {
-            os_id: os.and_then(|o| o.get("ID")),
-            disks: &disks,
-            mounts: &mountinfo,
-            sources: &sources,
-        },
-    );
+    let zimaos = zimaos_pre.map(|z| {
+        crate::zimaos::live_with(
+            sys,
+            z,
+            &crate::zimaos::LiveInput {
+                os_id: os.and_then(|o| o.get("ID")),
+                disks: &disks,
+                mounts: &mountinfo,
+                sources: &sources,
+            },
+        )
+    });
     if let Some(z) = &zimaos {
         sources.clone_from(&z.sources);
     }

@@ -694,25 +694,78 @@ class Scripts(unittest.TestCase):
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", QTEXT)
         self.assertIn("BKO-MOCACCINO-INSTALL-OK", TEXT)
 
-    def test_sshd_T_match_is_case_blind(self):
-        # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
-        # (rehearsal): the keyword matches in any case, the line still whole;
-        # the same for every rehearsal with this check.
-        cases = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
-                 ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
-                 ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
-                 ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1))
-        pat = re.compile(r"""check "sshd -T: [^"]*" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"$""", re.M)
-        seen = []
-        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
-            for flags, rx in pat.findall(q.read_text()):
-                seen.append(q.name)
-                self.assertIn("x", flags, q.name)
-                for line, want in cases:
-                    r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
-                    self.assertEqual(r.returncode, want, f"{q.name}: {line}")
-        self.assertIn(QEMU.name, seen)
+    # The rehearsals' sshd -T root-login check, in either form:
+    #   check "sshd -T: ..." grep -q.. 'RX' "$W/$n-sshd.txt"
+    #   checkv "sshd -T: ..." SHOW grep -q.. 'RX' "$W/$n-sshd.txt"
+    # (checkv NAME SHOW CMD...: SHOW, "..." or '...', is what a failure prints).
+    SSHD_T = re.compile(
+        r"""^\s*(?:check "sshd -T: [^"]*"|checkv "sshd -T: [^"]*" (?:"(?:[^"\\]|\\.)*"|'[^']*'))"""
+        r""" grep (-q\w*) '([^']*)' "\$W/\$n-sshd\.txt"\s*$""", re.M)
+    # Any check or checkv line of that name on the same file: each must parse.
+    SSHD_T_ANY = re.compile(r"""^\s*checkv? "sshd -T: .*"\$W/\$n-sshd\.txt"\s*$""", re.M)
+    # MocaccinoOS 26.12's sshd -T prints "PermitRootLogin prohibit-password"
+    # (rehearsal): the keyword matches in any case, the line still whole.
+    SSHD_T_CASES = (("PermitRootLogin prohibit-password", 0), ("permitrootlogin prohibit-password", 0),
+                    ("PermitRootLogin without-password", 0), ("permitrootlogin without-password", 0),
+                    ("PermitRootLogin yes", 1), ("permitrootlogin no", 1),
+                    ("PermitRootLogin prohibit-password-x", 1), ("# permitrootlogin prohibit-password", 1),
+                    ("xpermitrootlogin prohibit-password", 1))
 
+    def sshd_T_misses(self, flags, rx):
+        """The sample lines on which grep FLAGS RX's status isn't the one wanted."""
+        if "x" not in flags:
+            return ["no -x"]
+        miss = []
+        for line, want in self.SSHD_T_CASES:
+            r = subprocess.run(["grep", flags, rx], input=line + "\n", text=True, capture_output=True)
+            if r.returncode != want:
+                miss.append(line)
+        return miss
+
+    def test_sshd_T_check_forms(self):
+        # Both forms parse, SHOW in either quoting; unrelated checkv lines don't.
+        found = (
+            """    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: root by key" 'grep -i "^permitrootlogin" /etc/ssh/sshd_config' grep -qxE '(permitrootlogin|PermitRootLogin) (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: root by key" "@echo \\"$(cat '$W/$n-sshd.txt')\\"" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""")
+        got = self.SSHD_T.findall(found)
+        self.assertEqual(len(got), 4, got)
+        self.assertEqual(len(self.SSHD_T_ANY.findall(found)), 4)
+        for flags, rx in got:
+            self.assertEqual(self.sshd_T_misses(flags, rx), [], rx)
+        unrelated = (
+            """    checkv "bs1-adopt passes" "@echo 'exit $rc'; tail -n 15 '$W/adopt.log'" test "$rc" = 0\n"""
+            """    checkv "the record: family A (attended)" "@cat '$W/luks-record.txt'" grep -qE "$(want_family_a)" "$W/luks-record.txt"\n"""
+            """    checkv "hostname is $HOST" 'cat /etc/hostname' grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""
+            """    check "sshd -T: PubkeyAuthentication yes" grep -qixE 'pubkeyauthentication yes' "$W/kaos-sshd.txt"\n"""
+            """    check "sshd -T: x" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin prohibit-password' "$W/$n-sshd.txt"\n"""
+            """    checkv "sshd -T: x" grep -qixE 'permitrootlogin prohibit-password' "$W/$n-sshd.txt"\n""")
+        self.assertEqual(self.SSHD_T.findall(unrelated), [])
+        # Near misses in either form are caught: case-sensitive, no -x, too loose.
+        for line in (
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""",
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qiE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n""",
+                """    checkv "sshd -T: r" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin .*' "$W/$n-sshd.txt"\n""",
+                """    check "sshd -T: r" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"\n"""):
+            (flags, rx), = self.SSHD_T.findall(line)
+            self.assertNotEqual(self.sshd_T_misses(flags, rx), [], line)
+
+    def test_sshd_T_match_is_case_blind(self):
+        # Every rehearsal with this check, check or checkv form.
+        seen, bad = [], []
+        for q in sorted(QEMU.parent.glob("*-bootstrap-qemu.sh")):
+            text = q.read_text()
+            got = self.SSHD_T.findall(text)
+            self.assertEqual(len(got), len(self.SSHD_T_ANY.findall(text)),
+                             f"{q.name}: an sshd -T check on $n-sshd.txt this test can't read")
+            for flags, rx in got:
+                seen.append(q.name)
+                miss = self.sshd_T_misses(flags, rx)
+                if miss:
+                    bad.append(f"{q.name}: grep {flags} '{rx}': {miss}")
+        self.assertEqual(bad, [])
+        self.assertIn(QEMU.name, seen)
 
 def exe(path, text):
     Path(path).write_text(text)

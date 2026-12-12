@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 8] = [
+const DEBIAN_GRUB_IDS: [&str; 9] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,6 +25,7 @@ const DEBIAN_GRUB_IDS: [&str; 8] = [
     "elementary",
     "anduinos",
     "kali",
+    "peppermint",
 ];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md
@@ -7797,6 +7798,13 @@ impl Builder<'_> {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
+            // Peppermint OS (load/peppermint.rs): shim and GRUB at the
+            // removable path only, as its installer put them, or a problem
+            // when its GRUB can't be told from another system's on the ESP.
+            ("grub", true) if self.peppermint_grub().is_some() => {
+                let cmds = self.peppermint_grub_cmds(&t);
+                out.extend(cmds);
+            }
             // Not PCLinuxOS's, whatever via_shim says (docs/design/
             // pclinuxos.md): it has no shim, and via_shim says how the
             // source booted, not that shim is installed (a Fedora whose
@@ -9347,7 +9355,7 @@ impl Builder<'_> {
     /// under `TREE_ESP_DIR`.  The dump lists ESPs in
     /// the source's mount order, which its boot decides: a second ESP (a
     /// copy at /boot/efi2, for the other disk) may come first.
-    fn grub_esp(&self) -> String {
+    pub(crate) fn grub_esp(&self) -> String {
         let esps = self.layout.arr(&["boot", "esps"]);
         // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
         // and removes those first.  With only those, none (as a running
@@ -9788,7 +9796,7 @@ impl Builder<'_> {
     /// that booted comes first, then `BootOrder`, then the rest; with none of
     /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
     /// --efi-directory names) first.
-    fn bootloader_id(&self) -> String {
+    pub(crate) fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
             // As the source spells it (BigLinux's EFI/BigLinux): FAT ignores

@@ -4,8 +4,9 @@ Status 2026-12-12: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
 `testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
-fix (aa1ef4d8). The A100 untouched. The real run is BLOCKED on bko-holt (see
-"Real run").
+fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
+`os/peppermint` (2026-12-12, unit tests and a scenario; see "Real run"); the
+real run waits for its review, a HoltTest guest and the user.
 
 ## Decisions (user, 2026-12-11)
 
@@ -280,12 +281,120 @@ The rehearsal makes three boots:
 
 ## Real run (the Thinkpad)
 
-**NOT DONE. BLOCKED: bko-holt can't back this system up yet.** `bko-holt
-dump` refuses os-release `ID="peppermint"`. It is not in
-`holt/src/osrel.rs` `SUPPORTED` (`("devuan", "6", "Devuan 6")` does not
-count), and the os-release has no `VERSION_ID` and no `ID_LIKE`. The
-rehearsal never runs a dump, so its PASS does not show this. The real run
-waits for bko-holt's support, then the rehearsal, then the user.
+**NOT DONE.** bko-holt's support is written (os/peppermint, 2026-12-12,
+user-approved), not yet reviewed or tried on a disk.
+
+**The os-release** (`/usr/lib/os-release` in each ISO's live.squashfs,
+read 2026-12-12; `/etc/os-release` links to it; base-files owns both, with
+no dpkg diversion):
+
+| | Devuan edition | Debian edition |
+|---|---|---|
+| `PRETTY_NAME` | `PeppermintOS Devuan` | `PeppermintOS Debian` |
+| `ID` | `peppermint` | `peppermint` |
+| `VERSION_CODENAME` | `excalibur` | `trixie` |
+| `VERSION_ID`, `ID_LIKE` | none | none |
+
+`/opt/pepconf/os-release` holds the same lines (ID unquoted, other URLs).
+`/etc/debian_version` is 13.5 and `/etc/devuan_version` excalibur.
+
+**What bko-holt now does** (holt/src):
+
+- `osrel.rs`: a row `("peppermint", "", "Peppermint OS (Devuan
+  excalibur)")`, beside Devuan 6's, and `peppermint_codename_ok`:
+  `ID=peppermint` is taken only with `VERSION_CODENAME=excalibur`
+  (`PEPPERMINT_CODENAMES`) and no `VERSION_ID`. The Debian edition
+  (trixie), no codename, another codename, or a `VERSION_ID` are refused,
+  each with a message. `check_supported` (dump) and load's layout check
+  (`load/layout.rs`) both apply it. The Debian edition is not admitted:
+  it is untested (systemd, its own ISO).
+- `load/commands.rs`: `peppermint` joins `DEBIAN_GRUB_IDS`, so grub.cfg is
+  remade by update-grub (as Debian's and Kali's are; it is
+  `grub-mkconfig -o /boot/grub/grub.cfg`).
+- `load/peppermint.rs` (new) and one boot-stage arm in `commands.rs`
+  (`peppermint_grub`). Only GRUB or shim images count, in a directory under
+  `EFI/` other than `BOOT`, on GRUB's ESP or in a boot entry on the disk.
+  Windows's `bootmgfw.efi` and other loaders don't count. Peppermint's own
+  directories are `EFI/peppermint` (pep-grub-tool's `--bootloader-id`) and
+  the first word of `GRUB_DISTRIBUTOR` in lower case (Debian grub-install's
+  default id).
+  - **No directory of Peppermint's or of another system's**, and
+    `EFI/BOOT/BOOTX64.EFI` there (the installer's layout, also beside
+    Windows): load runs `grub-install --target=x86_64-efi
+    --efi-directory=/boot/efi --bootloader-id=peppermint --removable
+    --no-nvram` in the chroot. Then it checks that `EFI/BOOT/BOOTX64.EFI`
+    is a copy of the restored system's own loader: shim (`.signed`, else
+    shim's own), else the signed GRUB, else the `core.efi` grub-install
+    built. Merely existing would prove nothing, since the restore wrote the
+    source's file there first. Then update-grub with os-prober off.
+    Without this, the generic GRUB step would add an `EFI/debian`
+    directory (`bootloader_id`'s default) that the source didn't have.
+  - **Another system's GRUB on the ESP** (say `EFI/ubuntu`) and none of
+    Peppermint's: a plan problem. `EFI/BOOT` may be either's, and the
+    generic step would install into the other system's directory
+    (review B1, 2026-12-12).
+  - **Peppermint's own directory** (grub-install was run since without
+    `--removable`): the generic step, if `bootloader_id` picks that
+    directory. If another system's entry ranks first, a plan problem.
+  - No NVRAM entry is made for Peppermint. The firmware's own entries have
+    no partition, so `efi_entries` skips them. Entries on the disk (OVMF's
+    "UEFI Misc Device" for `EFI\BOOT\BOOTX64.EFI`, Windows Boot Manager)
+    are made again, as for every OS.
+  - `bootloader_id` and `grub_esp` became `pub(crate)` (no change in what
+    they do).
+- Nothing new for LUKS: load's general handling covers it, as for
+  Manjaro's Calamares pattern (`luks1_grub_cryptodisk_boot_inside_needs_a_passphrase`).
+  The LUKS1 container is made with its UUID, cipher, key size, payload
+  offset, keyslot cost (`--pbkdf-force-iterations`) and volume-key digest
+  cost (`luks1-digest`), so crypttab's `luks-UUID` and the stub
+  `grub.cfg`'s `cryptomount -u` stay right. GRUB's prompt gets a
+  passphrase keyslot: `--key-file luks-UUID=FILE`, else asked for in
+  assemble. The restored `/crypto_keyfile.bin` gets its keyslot in the boot
+  stage, before `update-initramfs -u -k all`, whose `encrypt_hook` copies
+  it into the initramfs. The temporary key is removed.
+- `holt/README.md`: the name in its list of supported systems
+  (`tests/readme.rs` holds the list to `SUPPORTED`).
+- Tests: `osrel::tests::peppermint`; `scenarios/peppermint.rs`
+  (`peppermint_guest`, `peppermint_not_removable_only`,
+  `peppermint_shared_esp` (Windows with and without its entry, Ubuntu's
+  GRUB with and without its entry, Peppermint's and Ubuntu's directories
+  in either entry order, a `GRUB_DISTRIBUTOR`-named directory),
+  `peppermint_load_refuses_other_codenames`). The second also plans the
+  same disk with Devuan 6's os-release and checks that everything before
+  the boot stage is the same, and that Devuan's boot stage is as before
+  (grub-mkconfig, `--bootloader-id=debian`).
+
+**Restore output for other OSes is unchanged:** every new branch is gated
+on `ID=peppermint`. The supported-names list in refusal messages gains
+the new name.
+
+**What remains, in order:**
+
+1. Adversarial review of the `holt/src` changes (High effort).
+2. A HoltTest guest. There is none, and an OS branch adds no guests. It
+   needs the main machine to make a `peppermint` guest from the
+   rehearsal's install (`peppermint-bootstrap-qemu.sh`'s disk: UEFI, LUKS1
+   root holding /boot, GRUB's passphrase), publish it to the vm-store, and
+   register it in HoltTest1Obscure (holttest1d README,
+   `testvm/test2/classes.json`, `ram-sizes.tsv`). The passphrase is typed
+   at GRUB by `console-boot.py`, as for `guix15-luks`.
+3. HoltTest1 of `peppermint` on two hosts from `testvm/pick-host`, with
+   this branch's bko-holt as `HT_HOLT`. Then the fsmeta/judge comparison.
+   Expected: `EFI/BOOT/*` rewritten by grub-install with the restored
+   system's own shim, signed GRUB and stub `grub.cfg`. These are
+   byte-identical to the source's only while grub-efi-amd64-signed and
+   shim-signed are the versions that wrote them. After an upgrade the
+   source hadn't yet run grub-install for, the restore gets the newer
+   files, as the generic Debian step does for `EFI/ID`. So the judge must
+   allow `EFI/BOOT`'s content and mtimes to change, not expect identity.
+   `/boot/grub`, the initrd and `var/log/bko-holt` as for others. The user
+   approves the result.
+4. The A100 (BackShot1), only when the user says so.
+
+**Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a
+base-files upgrade from Devuan's archive could put back Devuan's own
+(`ID=devuan`, `VERSION_ID=6`). That system is then taken as Devuan 6, and
+load's generic GRUB step adds `EFI/debian`. Not seen yet.
 
 Stage `peppermint-bootstrap.sh` and the ISO in `backshot1/peppermint/` on
 mybig512, and the keys in `backshot1/keys/`. Then, on the stick, with a
@@ -339,14 +448,9 @@ runs. Backups and restores are attended.
 
 ## Other repo changes Peppermint needs (not made)
 
-- **bko-holt: BLOCKER** (needs the user's approval, an fsmeta/judge
-  comparison and a HoltTest guest): a Peppermint row in `holt/src/osrel.rs`
-  `SUPPORTED`. With no `VERSION_ID`, it needs a match on
-  `VERSION_CODENAME` or on ID alone. Optionally `"peppermint"` in
-  `DEBIAN_GRUB_IDS`. Another session has uncommitted edits in `osrel.rs`.
-- **bko-holt, to check once supported:** that a restore keeps the key-file
-  slot and encrypt_hook's files. It must also rerun
-  `grub-install --removable` for a new LUKS UUID.
+- **bko-holt:** written on os/peppermint (see "Real run"). It still needs
+  the adversarial review, a HoltTest guest and the fsmeta/judge
+  comparison.
 - **bs1-adopt `start_runit`** (needed for the rehearsal to pass): Debian's
   and Devuan's runit layout, as under "Open doubts".
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR.

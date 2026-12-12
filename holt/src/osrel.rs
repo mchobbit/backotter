@@ -222,6 +222,16 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("solus", "4", "Solus 4"),
     ("debian", "12", "Debian 12"),
     ("devuan", "6", "Devuan 6"),
+    // Peppermint OS's Devuan edition (Devuan 6 excalibur underneath, runit
+    // or sysvinit, initramfs-tools; Calamares's encrypted install: a LUKS1
+    // root holding /boot, its key file in crypttab and the initramfs,
+    // GRUB_ENABLE_CRYPTODISK=y, shim and GRUB at the removable path only,
+    // load/peppermint.rs).  Its os-release (ID=peppermint,
+    // VERSION_CODENAME=excalibur) has no VERSION_ID and no ID_LIKE, so ""
+    // here and the codename by peppermint_codename_ok: not the Debian
+    // edition (VERSION_CODENAME=trixie, systemd), untested
+    // (docs/design/peppermint.md).
+    ("peppermint", "", "Peppermint OS (Devuan excalibur)"),
     ("pop", "24", "Pop!_OS 24.04"),
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
@@ -411,6 +421,19 @@ pub fn check_slackware_current_machine(
     Ok(())
 }
 
+/// The `VERSION_CODENAME`s of Peppermint OS bko-holt supports: its
+/// os-release has no `VERSION_ID`, so the codename alone says which edition
+/// it is (excalibur: the Devuan 6 edition; trixie, the Debian edition, isn't
+/// claimed until a restore of it is tested).
+pub const PEPPERMINT_CODENAMES: [&str; 1] = ["excalibur"];
+
+/// False only for Peppermint OS (ID=peppermint) under a `VERSION_CODENAME`
+/// not in `PEPPERMINT_CODENAMES`, or none (`check_supported`; load's layout
+/// check too).  Its row takes it by ID alone.
+pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
+    id != "peppermint" || codename.is_some_and(|c| PEPPERMINT_CODENAMES.contains(&c))
+}
+
 /// Whether ID and `VERSION_ID` name a supported system: the same major version
 /// ("22.3" is Mint 22).  Derivatives don't count by their `ID_LIKE`.
 pub fn supported(id: &str, version_id: &str) -> bool {
@@ -490,6 +513,15 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
         return Err(format!(
             "this is an Ultramarine {ver} atomic edition (ID=ultramarine, VERSION_ID={ver}, OSTREE_VERSION={}), and bko-holt dump supports Ultramarine's Anaconda install only, not its atomic editions",
             os.get("OSTREE_VERSION").unwrap_or("")
+        ));
+    }
+    // Peppermint OS: its Devuan edition only, by VERSION_CODENAME (its row
+    // is by ID, as it has no VERSION_ID).
+    if !peppermint_codename_ok(id, os.get("VERSION_CODENAME")) {
+        return Err(format!(
+            "this is {} (ID=peppermint, VERSION_CODENAME={}), and bko-holt dump supports only Peppermint OS's Devuan edition (VERSION_CODENAME=excalibur)",
+            os.get("PRETTY_NAME").unwrap_or("Peppermint OS").trim(),
+            os.get("VERSION_CODENAME").unwrap_or("")
         ));
     }
     if supported(id, ver) {
@@ -585,7 +617,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Peppermint OS (Devuan excalibur), Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -705,6 +737,69 @@ pub(crate) mod tests {
         assert!(supported_names().contains("Omarchy, KaOS, EndeavourOS"));
         // Not by its likeness.
         assert!(check_supported(Some(&parse("ID=kaos-ish\nID_LIKE=kaos\n"))).is_err());
+    }
+
+    /// Peppermint OS's Devuan edition, /usr/lib/os-release as
+    /// `peppermint_devuan-amd64.iso`'s live.squashfs has it (built
+    /// 2026-07-09, read 2026-12-12; /etc/os-release links to it): no
+    /// `VERSION_ID`, no `ID_LIKE` (docs/design/peppermint.md).
+    pub(crate) const PEPPERMINT_DEVUAN: &str = "PRETTY_NAME=\"PeppermintOS Devuan\"\nNAME=\"Peppermint\"\nID=\"peppermint\"\nVERSION_CODENAME=\"excalibur\"\nHOME_URL=\"https://peppermintos.com\"\nSUPPORT_URL=\"https://sourceforge.net/projects/peppermintos/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/peppermintos/pil/\"\n";
+    /// The Debian edition's, from `peppermint_debian-amd64.iso` (built
+    /// 2026-12-05): the same but for the name and the codename.
+    const PEPPERMINT_DEBIAN: &str = "PRETTY_NAME=\"PeppermintOS Debian\"\nNAME=\"Peppermint\"\nID=\"peppermint\"\nVERSION_CODENAME=\"trixie\"\nHOME_URL=\"https://peppermintos.com\"\nSUPPORT_URL=\"https://sourceforge.net/projects/peppermintos/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/peppermintos/pil/\"\n";
+
+    #[test]
+    fn peppermint() {
+        let o = parse(PEPPERMINT_DEVUAN);
+        assert_eq!(o.get("ID"), Some("peppermint"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("excalibur"));
+        assert_eq!(o.get("VERSION_ID"), None);
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("peppermint", ""));
+        assert!(peppermint_codename_ok("peppermint", Some("excalibur")));
+        assert!(supported_names().contains("Devuan 6, Peppermint OS (Devuan excalibur), Pop!_OS"));
+        // The Debian edition: refused by its codename, and said so.
+        let e = check_supported(Some(&parse(PEPPERMINT_DEBIAN))).unwrap_err();
+        assert!(
+            e.contains("PeppermintOS Debian (ID=peppermint, VERSION_CODENAME=trixie)")
+                && e.contains("only Peppermint OS's Devuan edition (VERSION_CODENAME=excalibur)"),
+            "{e}"
+        );
+        assert!(!peppermint_codename_ok("peppermint", Some("trixie")));
+        // No codename at all, or another one: not claimed.
+        for t in [
+            "ID=peppermint\n",
+            "ID=peppermint\nVERSION_CODENAME=\"\"\n",
+            "ID=peppermint\nVERSION_CODENAME=freia\n",
+            "ID=peppermint\nVERSION_CODENAME=bookworm\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+        // A VERSION_ID it starts writing is checked before it's claimed.
+        let e = check_supported(Some(&parse(&format!(
+            "{PEPPERMINT_DEVUAN}VERSION_ID=\"2027\"\n"
+        ))))
+        .unwrap_err();
+        assert!(e.contains("(ID=peppermint, VERSION_ID=2027)"), "{e}");
+        // Not by its likeness, nor its base: the codename check is
+        // Peppermint's only, and Devuan stays as it was.
+        assert!(
+            check_supported(Some(&parse(
+                "ID=peppermint-ish\nID_LIKE=peppermint\nVERSION_CODENAME=excalibur\n"
+            )))
+            .is_err()
+        );
+        assert!(check_supported(Some(&parse("ID=devuan\nVERSION_CODENAME=excalibur\n"))).is_err());
+        assert!(
+            check_supported(Some(&parse(
+                "ID=devuan\nVERSION_ID=6\nVERSION_CODENAME=excalibur\n"
+            )))
+            .is_ok()
+        );
+        for id in ["debian", "devuan", "kaos", "chimera"] {
+            assert!(peppermint_codename_ok(id, None) && peppermint_codename_ok(id, Some("trixie")));
+        }
     }
 
     /// The gentoo guest's /etc/os-release (baselayout 2.18), the same as the

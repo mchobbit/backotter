@@ -1,0 +1,224 @@
+//! Peppermint OS's Devuan edition in load's boot stage
+//! (docs/design/peppermint.md).  Its installer's pep-grub-tool runs
+//! `grub-install --removable`, so shim (as BOOTX64.EFI), the signed GRUB,
+//! `MokManager`, BOOTX64.CSV and GRUB's stub grub.cfg are at the removable
+//! path, EFI/BOOT, only: no EFI/ID directory and no boot entry of its own.
+//! load puts them there the same way again, with Debian's grub-install in
+//! the chroot (`--removable --no-nvram`), then update-grub with os-prober
+//! off.  The generic GRUB step would add an EFI/debian directory
+//! (`bootloader_id`'s default when no entry or ESP file names one) that the
+//! source didn't have.
+//!
+//! The rest is load's general handling: the LUKS1 root holding /boot is
+//! made again with its UUID (crypttab's luks-UUID and GRUB's stub
+//! cryptomount -u stay right), GRUB's prompt gets a passphrase keyslot
+//! (`GRUB_ENABLE_CRYPTODISK=y`, Manjaro's Calamares pattern) and crypttab's
+//! `/crypto_keyfile.bin` one beside it, before update-initramfs runs
+//! (Calamares's `encrypt_hook` copies the key file into the initramfs).
+
+use super::commands::{Builder, Cmd, safe_target_subpath};
+use crate::json::Value;
+
+/// Peppermint OS's os-release ID.
+pub const OS_ID: &str = "peppermint";
+
+/// The --bootloader-id pep-grub-tool gives grub-install.  With --removable
+/// it names no directory; it's given as the installer gave it.
+pub const BOOTLOADER_ID: &str = "peppermint";
+
+/// How load's boot stage takes Peppermint OS's GRUB on UEFI
+/// (`Builder::peppermint_grub`).
+pub(crate) enum PepGrub {
+    /// At the removable path only: grub-install --removable again.
+    Removable,
+    /// Whose GRUB is Peppermint's can't be told: a plan problem, never a
+    /// guess that writes into another system's directory.
+    Problem(String),
+}
+
+impl Builder<'_> {
+    /// The EFI/ directory names (lower case) that are Peppermint's own:
+    /// pep-grub-tool's --bootloader-id, and Debian grub-install's default,
+    /// the first word of `GRUB_DISTRIBUTOR` in lower case.
+    fn peppermint_dirs(&self) -> Vec<String> {
+        let mut own = vec![BOOTLOADER_ID.to_string()];
+        let d = self
+            .layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .unwrap_or("")
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim();
+        let word = d
+            .split_whitespace()
+            .next()
+            .filter(|w| !w.contains(['`', '$', '(', '/', '\\']))
+            .map(str::to_ascii_lowercase);
+        if let Some(w) = word.filter(|w| !own.contains(w)) {
+            own.push(w);
+        }
+        own
+    }
+
+    /// Peppermint OS on UEFI, unless its GRUB is in a directory of its own
+    /// that the generic GRUB step installs into (`bootloader_id` names
+    /// it): None.  Every directory under EFI/ but BOOT holding a GRUB or
+    /// shim image (on GRUB's ESP, or in a boot entry on the layout's
+    /// disks) counts; other loaders (Windows's bootmgfw.efi) don't.
+    /// - none of Peppermint's own (`peppermint_dirs`) and none of another
+    ///   system's, with the fallback loader there: `Removable`, as
+    ///   pep-grub-tool installs it;
+    /// - none of Peppermint's own but another system's (Ubuntu's EFI/ubuntu
+    ///   on the same ESP): `Problem`, since EFI/BOOT may be either's, and
+    ///   the generic step would install over the other system's GRUB;
+    /// - Peppermint's own, but `bootloader_id` picks another's (its entry
+    ///   ranks first): `Problem`, for the same reason.
+    pub(crate) fn peppermint_grub(&self) -> Option<PepGrub> {
+        if self.layout.str_at(&["os", "id"]) != Some(OS_ID) || !self.layout.uefi() {
+            return None;
+        }
+        let n = self.boot_names();
+        let (grub, shim) = (n.grub.to_ascii_lowercase(), n.shim.to_ascii_lowercase());
+        // The EFI/ directory a GRUB or shim image at P is in, but BOOT.
+        let dir_of = |p: &str| -> Option<String> {
+            let p = p.replace('\\', "/").to_ascii_lowercase();
+            let parts: Vec<&str> = p.split('/').filter(|x| !x.is_empty()).collect();
+            (parts.len() == 3
+                && parts[0] == "efi"
+                && parts[1] != "boot"
+                && (parts[2] == grub || parts[2] == shim))
+                .then(|| parts[1].to_string())
+        };
+        let files: Vec<String> = self
+            .layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
+            .iter()
+            .filter_map(|f| f.get("path").and_then(Value::as_str))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let on_layout = |e: &Value| {
+            e.at(&["partition", "device"])
+                .and_then(Value::as_str)
+                .is_some_and(|part| {
+                    self.layout
+                        .disks
+                        .iter()
+                        .any(|d| d.parts.iter().any(|p| p.name == part))
+                })
+        };
+        let mut dirs: Vec<String> = files.iter().filter_map(|p| dir_of(p)).collect();
+        dirs.extend(
+            self.layout
+                .arr(&["boot", "efi", "entries"])
+                .iter()
+                .filter(|e| on_layout(e))
+                .filter_map(|e| e.get("file").and_then(Value::as_str))
+                .filter_map(dir_of),
+        );
+        dirs.sort();
+        dirs.dedup();
+        let own = self.peppermint_dirs();
+        let (mine, others): (Vec<String>, Vec<String>) =
+            dirs.into_iter().partition(|d| own.contains(d));
+        let list = |v: &[String]| {
+            v.iter()
+                .map(|d| format!("EFI/{d}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !mine.is_empty() {
+            let id = self.bootloader_id();
+            if own.contains(&id.to_ascii_lowercase()) {
+                return None;
+            }
+            return Some(PepGrub::Problem(format!(
+                "Peppermint OS: GRUB's ESP has Peppermint's {} and another system's EFI/{id}, and the boot entries rank EFI/{id} first: load would install Peppermint's GRUB into the other system's directory, so it doesn't guess (give Peppermint its own ESP, or make its entry first)",
+                list(&mine)
+            )));
+        }
+        if !others.is_empty() {
+            return Some(PepGrub::Problem(format!(
+                "Peppermint OS: GRUB's ESP has another system's GRUB ({}) and no directory of Peppermint's ({}), so whether EFI/BOOT is Peppermint's GRUB (its installer's grub-install --removable) can't be told: load won't install into the other system's directory or guess",
+                list(&others),
+                own.iter()
+                    .map(|d| format!("EFI/{d}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            )));
+        }
+        files
+            .contains(&n.fallback.to_ascii_lowercase())
+            .then_some(PepGrub::Removable)
+    }
+
+    /// The boot stage's GRUB for `peppermint_grub`: its problem, or
+    /// grub-install --removable as pep-grub-tool ran it (no NVRAM write
+    /// either way), checked to have left the chroot's own loader at the
+    /// fallback path, then grub.cfg remade.
+    pub(crate) fn peppermint_grub_cmds(&mut self, t: &str) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        match self.peppermint_grub() {
+            None => return out,
+            Some(PepGrub::Problem(p)) => {
+                self.problems.push(p);
+                return out;
+            }
+            Some(PepGrub::Removable) => {}
+        }
+        let n = self.boot_names();
+        let esp = self
+            .layout
+            .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
+            .filter(|m| safe_target_subpath(m))
+            .unwrap_or("/boot/efi")
+            .to_string();
+        self.notes.push(format!("Peppermint OS: shim and GRUB at the removable path only ({}), as its installer's grub-install --removable put them; made there again the same way, with no EFI/{BOOTLOADER_ID} directory and no NVRAM write", n.fallback));
+        out.push(
+            Cmd::new(&[
+                "chroot",
+                t,
+                "grub-install",
+                &format!("--target={}", n.grub_efi_target),
+                &format!("--efi-directory={esp}"),
+                &format!("--bootloader-id={BOOTLOADER_ID}"),
+                "--removable",
+                "--no-nvram",
+            ])
+            .why("Peppermint OS: shim and GRUB at the removable path only, as pep-grub-tool installs them"),
+        );
+        // What Debian's grub-install puts at the fallback path: shim (the
+        // signed one, else shim's own), else the signed GRUB (Secure Boot
+        // without shim), else the core image it just built
+        // (/boot/grub/TARGET/core.efi).  The restore wrote the source's
+        // file there first, so being there proves nothing; being the
+        // chroot's own loader does.
+        let q = |p: &str| super::shell_quote(&format!("{t}{p}"));
+        let fb = q(&format!("{esp}/{}", n.fallback));
+        let cands = [
+            format!("/usr/lib/shim/shim{}.efi.signed", n.efi),
+            format!("/usr/lib/shim/shim{}.efi", n.efi),
+            format!(
+                "/usr/lib/grub/{}-signed/grub{}.efi.signed",
+                n.grub_efi_target, n.efi
+            ),
+            format!("/boot/grub/{}/core.efi", n.grub_efi_target),
+        ];
+        let list = cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" ");
+        out.push(
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "for f in {list}; do [ -f \"$f\" ] && cmp -s {fb} \"$f\" && exit 0; done; echo \"{}: not a copy of the restored system shim, signed GRUB or core.efi after grub-install --removable\" >&2; exit 1",
+                    n.fallback
+                ),
+            ])
+            .why(format!(
+                "{} must be the restored system's own loader after grub-install --removable",
+                n.fallback
+            )),
+        );
+        self.remake_grub_cfg(t, &mut out);
+        out
+    }
+}

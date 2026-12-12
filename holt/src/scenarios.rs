@@ -17,6 +17,7 @@ use crate::testutil::Tree;
 mod bystanders;
 mod espcopies;
 mod gnomeos;
+mod kaos;
 mod mageia;
 mod openindiana;
 mod pclinuxos;

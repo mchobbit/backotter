@@ -14,8 +14,10 @@ the initramfs, Limine and the NVRAM entry and stopped at the SSH step's
 (kaos-wt-run5, 2026-12-11) installed (`BKO-KAOS-INSTALL-OK`), but the
 installed disk never asked for its passphrase: a stock KaOS 2026.11
 "Encrypt system" install with Limine cannot unlock its root, on QEMU and on
-the Thinkpad alike ("The stock install does not unlock", below). Stopped
-there for the user's decision.
+the Thinkpad alike ("The stock install does not unlock", below). The
+user's decision (2026-12-12): the script adds `rd.luks.uuid=luks-U` to both
+entries of `limine.conf`, its one deviation from the installer in the
+installed system. Not rehearsed since.
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -80,6 +82,8 @@ encrypted.
   resume=/dev/mapper/luks-U rw`. dracut ignores `cryptdevice=`, and nothing
   else on that line or in the images makes it open the volume: the system
   this makes does not boot (below, "The stock install does not unlock").
+  The script then adds ` rd.luks.uuid=luks-U` after `rw` in both entries
+  (the user's decision, 2026-12-12).
 
 **Other modules, as the installer runs them:**
 
@@ -126,6 +130,15 @@ encrypted.
   rather than the module's crypt call.
 - The root partition ends where sfdisk puts it, not at Calamares's
   `lastUsable - 67`.
+- `limine.conf` gets `rd.luks.uuid=luks-U` at the end of both entries'
+  command lines (`limine_rd_luks`; "The stock install does not unlock",
+  below). The edit refuses unless there are exactly two `kernel_cmdline:`
+  lines, each naming `root=/dev/mapper/luks-U` and ending in the
+  installer's `rw` or already carrying the token (a second run changes
+  nothing). The module's `limine.conf` is checked to the byte before the
+  edit and the edited one after it, both before the erase (on a made-up
+  UUID) and at the limine step; the written file must then have the token
+  in both entries.
 - `limine.conf` is written before the NVRAM entry is made (the module does
   it the other way round), so a stop in between leaves no entry for a loader
   without its configuration.
@@ -315,17 +328,21 @@ built in, so the disk is seen; nothing asks for it to be opened. A stock
 KaOS 2026.11 "Encrypt system" install with Limine would show a black screen
 for about three minutes and then dracut's emergency shell.
 
-**Not changed.** `kaos-bootstrap.sh` replays the installer faithfully, and
-BackShot1 needs a stock installer-made system, so it is left as it is; its
-header comment no longer says dracut opens the volume through crypttab. The
-choice is the user's. Ways out, none tried beyond the boot test above: add
-`rd.luks.uuid=luks-U` to both entries of `limine.conf` (the one fix
-proved to boot here; a deviation from the installer, which the rehearsal's
-`limine.conf` check and bs1-manifest's `KAOS_KEPT` would then hold), or
-`rd.auto` there, or a dracut drop-in that puts it in the images
-(`kernel_cmdline+=`; not checked against dracut 112's handling with
-`--no-hostonly-cmdline`). Not known: whether KaOS has fixed this upstream
-since 2026.11.
+**Decision (user, 2026-12-12): add `rd.luks.uuid=luks-U` to both entries
+of `limine.conf`.** It is the one fix proved to boot here (above). It is a
+deliberate deviation from the installer, the only one in the installed
+system; everything else on the command line stays the installer's. The
+alternatives were `rd.auto` on the same line, or a dracut drop-in that puts
+it in the images (`kernel_cmdline+=`; not checked against dracut 112's
+handling with `--no-hostonly-cmdline`). Not taken.
+
+`kaos-bootstrap.sh` does it in `limine_rd_luks` and checks the result to the
+byte (above, "Where the script differs from the installer"; its header
+records the deviation). The rehearsal checks that both entries carry the
+token and that every boot's `/proc/cmdline` has it. bs1-manifest's
+`KAOS_KEPT` holds `limine.conf` to the baseline's bytes, and the baseline
+now has the token, so no change was needed there. Not known: whether KaOS
+has fixed this upstream since 2026.11.
 
 ## Rehearsal (QEMU, on a KVM host)
 
@@ -339,7 +356,9 @@ Secure Boot build with an empty store. Its boots:
      marker, a non-zero exit status, a signal, "could not be launched", or
      the word "fail"), and the firmware booted
      `\limine\BOOTX64.EFI`;
-   - the layout above, the ESP's files and `limine.conf`'s command line;
+   - the layout above, the ESP's files and `limine.conf`'s command line
+     (both entries with `rd.luks.uuid=luks-U`), and `rd.luks.uuid=luks-U`
+     on `/proc/cmdline` (every boot);
    - no installer packages, sshd and avahi in `boot.d`, and no leak.
 
    Then it runs bs1-adopt twice and records the family.
@@ -448,25 +467,25 @@ system):
     `/boot/limine/limine.conf`, and bs1-adopt edits no limine.conf. An
     alternative is a crypttab key field that names the drive, if dracut's
     `cryptroot-ask` honours it. Either needs `cryptroot-ask` to run, which
-    the stock install never makes it do ("The stock install does not
-    unlock").
+    the stock install never makes it do; the script's `rd.luks.uuid=` does
+    ("The stock install does not unlock").
 - **bs1-manifest.** On a KaOS baseline (linux's `99-linux.hook` and
   `dracut-install` in it), `boot/limine/limine.conf` and
   `boot/limine/BOOTX64.EFI` are held to the baseline's bytes and mtimes
   (`KAOS_KEPT`; names matched without regard to case). The cycle thus
-  compares the kernel command line. The mtimes are held too: nothing
-  writes these files, and load mounts the ESP with the source's `tz=` or
-  `time_offset=` (`fat_time_option`), so vfat's local-time stamps read
-  back the same. A KaOS baseline that lacks either file fails the
-  comparison (its ESP was probably not mounted at /boot), as a Solus one
+  compares the kernel command line, `rd.luks.uuid=` included. The mtimes are
+  held too: nothing writes these files, and load mounts the ESP with the
+  source's `tz=` or `time_offset=` (`fat_time_option`), so vfat's local-time
+  stamps read back the same. A KaOS baseline that lacks either file fails
+  the comparison (its ESP was probably not mounted at /boot), as a Solus one
   does. `boot/initramfs-*` was already EXPECTED.
 - **bs1-adopt** already handles dinit (`dinitctl enable`), elogind sleep and
   XFS on the drive. No change is needed there for an attended run.
 
 Still open:
 
-- The user's decision on the stock install that cannot unlock (above); the
-  rehearsal and the real run wait on it.
+- The rehearsal with `rd.luks.uuid=` (decided 2026-12-12, above), then the
+  real run.
 - The guest's own os-release (the unit test's copy is the filesystem
   package's, not read from an installed system) and the installed hook
   script's text. Both are checked when the rehearsal first runs.

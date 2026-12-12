@@ -6,7 +6,7 @@ functions run them from its text: the partition table, the fstab module's
 SSD test, mount options, /etc/fstab and /etc/crypttab to the byte as the
 fstab module's Python formats them, the limine module's command line, disk
 and partition and limine.conf (also as evaluated from a module's syntax
-tree), userkf5's lists, the settings.conf and module-config readers,
+tree), the one deviation (rd.luks.uuid= added to both entries), userkf5's lists, the settings.conf and module-config readers,
 localecfg, keyboard, the users module's /etc/hosts, driver_cleanup's
 removals, the root disk's modules from sysfs, the passphrase file's shape.
 The rehearsal's BackShot1 phase: what it stages (`backshot1 stage`'s
@@ -78,7 +78,7 @@ def pinned(name):
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("ESP_START_MIB", "ESP_MIB", "ESP_NAME", "GUID_ESP", "GUID_LINUX"))
 FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "mount_options", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "dracutlukscfg_text", "limine_cmdline", "limine_disk_part",
-             "limine_conf_text", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
+             "limine_conf_text", "limine_rd_luks", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
              "yaml_mentions", "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
              "builtin_module", "initramfs_lacks", "dinit_service", "sshd_option", "inside", "stale_entries"]
@@ -290,6 +290,7 @@ def create_conf(uuid, conf_path, kernel_line):
 
 class Limine(Base):
     CMD = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} resume=/dev/mapper/{MAP}"
+    TOK = f"rd.luks.uuid={MAP}"
 
     def test_cmdline(self):
         self.assertEqual(self.out(f"limine_cmdline {UUID} {MAP}"), self.CMD + "\n")
@@ -308,6 +309,76 @@ class Limine(Base):
                          ["    module_path: boot():/initramfs-linux.img", "    module_path: boot():/initramfs-linux-fallback.img"])
         self.assertEqual([x for x in lines if "kernel_cmdline" in x], [f"    kernel_cmdline: {self.CMD} rw"] * 2)
         self.assertEqual([x for x in lines if "kernel_path" in x], ["    kernel_path: boot():/vmlinuz-linux"] * 2)
+        # EXTRA goes after each entry's "rw"; nothing else changes.
+        extra = self.out(f"limine_conf_text '{self.CMD}' {self.TOK}").splitlines()
+        self.assertEqual([x for x in extra if "kernel_cmdline" in x], [f"    kernel_cmdline: {self.CMD} rw {self.TOK}"] * 2)
+        self.assertEqual([x for x in extra if "kernel_cmdline" not in x], [x for x in lines if "kernel_cmdline" not in x])
+
+    def conf(self, text=None):
+        return self.file(self.out(f"limine_conf_text '{self.CMD}'") if text is None else text, ".conf")
+
+    def test_rd_luks_both_entries(self):
+        f = self.conf()
+        self.out(f"limine_rd_luks {f} {UUID}")
+        self.assertEqual(Path(f).read_text(), self.out(f"limine_conf_text '{self.CMD}' {self.TOK}"))
+        self.assertFalse(os.path.exists(f + ".rd-luks"))
+
+    def test_rd_luks_idempotent(self):
+        f = self.conf()
+        self.out(f"limine_rd_luks {f} {UUID}")
+        once = Path(f).read_text()
+        self.out(f"limine_rd_luks {f} {UUID}")
+        self.assertEqual(Path(f).read_text(), once)
+        # One entry already with it: only the other is edited.
+        stock = self.out(f"limine_conf_text '{self.CMD}'")
+        half = stock.replace(f"{self.CMD} rw\n", f"{self.CMD} rw {self.TOK}\n", 1)
+        self.assertNotEqual(half, stock)
+        f = self.conf(half)
+        self.out(f"limine_rd_luks {f} {UUID}")
+        self.assertEqual(Path(f).read_text(), once)
+
+    def refused(self, text, want, uuid=UUID):
+        f = self.conf(text)
+        rc, _, err = self.sh(f"limine_rd_luks {f} {uuid}")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("can't add rd.luks.uuid= to", err)
+        self.assertIn(want, err)
+        self.assertEqual(Path(f).read_text(), text)
+        self.assertFalse(os.path.exists(f + ".rd-luks"))
+
+    def test_rd_luks_refuses(self):
+        stock = self.out(f"limine_conf_text '{self.CMD}'")
+        lines = stock.splitlines(keepends=True)
+        one = "".join(lines[:lines.index("/KaOS 2026.11 Fallback\n")])
+        self.refused(one, "1 kernel_cmdline lines, not 2")
+        self.refused("".join(x for x in lines if "kernel_cmdline" not in x), "0 kernel_cmdline lines, not 2")
+        self.refused(stock + f"    kernel_cmdline: {self.CMD} rw\n", "3 kernel_cmdline lines, not 2")
+        self.refused(stock.replace(" rw\n", " ro\n"), 'entry 1 does not end in " rw"')
+        self.refused(stock.replace(f" root=/dev/mapper/{MAP} ", " root=/dev/sda2 ", 1), f"entry 1 has no root=/dev/mapper/{MAP}")
+        other = "11111111-4b5a-4968-8776-a5b4c3d2e1f0"
+        self.refused(stock, f"entry 2 has no root=/dev/mapper/luks-{other}", other)
+
+    @unittest.skipUnless(PY, "no python3")
+    def test_limine_conf(self):
+        # The script's limine_conf on a module that writes the stock
+        # limine.conf: checked, then rd.luks.uuid= in both entries.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(f"{d}/m/limine")
+        stock = self.out("limine_conf_text '{!s}'").splitlines()
+        elts = "".join(f"        {(x + chr(10))!r}{'.format(kernel_cmdline)' if '{!s}' in x else ''},\n" for x in stock)
+        Path(f"{d}/m/limine/main.py").write_text(
+            "def create_conf(uuid, conf_path, kernel_line):\n    kernel_cmdline = ' '.join(kernel_line)\n"
+            f"    lines = [\n{elts}    ]\n")
+        body = f"live() {{ \"$@\"; }}\nW={d} MODS={d}/m\n" + function("limine_conf")
+        self.out(body + f"limine_conf {UUID} {MAP}")
+        self.assertEqual(Path(f"{d}/limine.conf").read_text(), self.out(f"limine_conf_text '{self.CMD}' {self.TOK}"))
+        # A module whose limine.conf isn't the stock one stops it.
+        m = Path(f"{d}/m/limine/main.py")
+        m.write_text(m.read_text().replace("timeout 10", "timeout 5"))
+        rc, _, err = self.sh(body + f"limine_conf {UUID} {MAP}")
+        self.assertEqual(rc, 1)
+        self.assertIn("writes another limine.conf than this script knows", err)
 
     @unittest.skipUnless(PY, "no python3")
     def test_conf_from_module(self):
@@ -820,7 +891,7 @@ class Order(unittest.TestCase):
         for want in ('kern=$(image_kernels "$SQ")', '$SQ/boot/limine/BOOTX64.EFI', 'S=$FALLBACK awk',
                      'readlink "$SQ/usr/sbin/init"', 'dinit_service "$SQ" sshd', 'dinit_service "$SQ" avahi-daemon avahi',
                      'dinit_service "$SQ" NetworkManager networkmanager', '[[ -d $SQ/etc/dinit.d/boot.d ]]',
-                     'in_sq sh -c "command -v $t"', 'limine_conf "$(limine_cmdline 00000000',
+                     'in_sq sh -c "command -v $t"', 'limine_conf 00000000-0000-4000-8000-000000000000 luks-00000000',
                      'old_partuuids=$(lsblk -rno PARTUUID "$DISK"'):
             self.assertLess(TEXT.index(want), erase, want)
         self.assertNotIn("usr/lib/modules/$kver", TEXT)
@@ -828,7 +899,8 @@ class Order(unittest.TestCase):
 
     def test_nvram_last(self):
         create = TEXT.index("live efibootmgr --create")
-        for want in ('limine_conf "$(limine_cmdline "$LUKS_UUID" "$MAP")"', 'cat "$W/limine.conf" >"$T/boot/limine/limine.conf"',
+        for want in ('limine_conf "$LUKS_UUID" "$MAP"', 'cat "$W/limine.conf" >"$T/boot/limine/limine.conf"',
+                     'rw rd\\.luks\\.uuid=$MAP" "$T/boot/limine/limine.conf"',
                      'live sgdisk "--typecode=$lpart:EF00"', 'live efibootmgr -q -b "$n" -B'):
             self.assertLess(TEXT.index(want), create, want)
 
@@ -915,6 +987,15 @@ class RehearsalBs1(unittest.TestCase):
         drive = QTEXT[QTEXT.index("vm kaos-drive drive"):QTEXT.index("vm kaos-nodrive")]
         self.assertNotIn("typer ", drive)
         self.assertIn('if ((${#fails[@]} == 0)) && [[ $family != A ]]; then\n    echo "== kaos-drive', QTEXT)
+
+    def test_checks_the_deviation(self):
+        # kaos-bootstrap.sh's one deviation (docs/design/kaos.md): rd.luks.uuid=
+        # in both of limine.conf's entries, and on the booted command line.
+        self.assertIn('resume=/dev/mapper/luks-$u rw rd.luks.uuid=luks-$u" /boot/limine/limine.conf)" = 2', QTEXT)
+        self.assertIn('test "$(grep -c "^    kernel_cmdline: " /boot/limine/limine.conf)" = 2', QTEXT)
+        booted = QTEXT[QTEXT.index("booted() {"):QTEXT.index("\n}\n", QTEXT.index("booted() {"))]
+        self.assertIn("</proc/cmdline | grep -qxF rd.luks.uuid=luks-$uuid", booted)
+        self.assertIn('The one deviation from the installer in the installed system', TEXT)
 
 
 if __name__ == "__main__":

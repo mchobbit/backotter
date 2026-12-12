@@ -55,9 +55,16 @@
 # no passphrase is asked and dracut gives up after rd.retry ("Could not boot",
 # docs/design/kaos.md "The stock install does not unlock").
 #
-# A stock installer-made system: meant to be unlocked at boot by the
-# passphrase typed at dracut's prompt (above: it is never asked), no key file,
-# nothing of BackShot1's in its unlock.  The
+# The one deviation from the installer in the installed system (the user's
+# decision, 2026-12-12, docs/design/kaos.md "The stock install does not
+# unlock"): limine.conf's two entries (normal and fallback) get
+# " rd.luks.uuid=luks-<U>" after the installer's "rw", so that dracut's crypt
+# module queues cryptroot-ask and asks for the passphrase (proved to boot on
+# rehearsal 5's disk).  Everything else on the line is the installer's.
+#
+# An installer-made system otherwise: unlocked at boot by the passphrase
+# typed at dracut's prompt, no key file, nothing of BackShot1's in its
+# unlock.  The
 # user "tester" (usersq.conf's defaultGroups, groups it lacks made by
 # groupadd), its password and root's (setRootPassword true, not reused) random,
 # in /root/tester-password and /root/root-password (mode 600, printed
@@ -92,7 +99,9 @@
 # Xorg.0.log as naming no wacom, the live resolv.conf by the stick's, the
 # ISO's label for userkf5's blkid, the session log by a note); passwords are
 # hashed by chpasswd (yescrypt, as libxcrypt's crypt_gensalt default) rather
-# than usermod -p; limine.conf is written before the NVRAM entry, and before
+# than usermod -p; limine.conf has rd.luks.uuid= (above), is checked to the
+# byte before the erase (on a made-up UUID) and after, and is written before
+# the NVRAM entry, and before
 # it is made the firmware entries labelled "KaOS with Limine Bootloader" or
 # naming one of the erased disk's old partitions are deleted (a test machine
 # is reinstalled again and again; NVRAM is small).
@@ -255,18 +264,44 @@ limine_disk_part() {
     printf '%s %s\n' "$disk" "$p"
 }
 
-# limine_conf_text CMDLINE: the limine module's limine.conf (create_conf's
-# lines in KaOS/calamares eae8e6e), for CMDLINE (limine_cmdline's).
+# limine_conf_text CMDLINE [EXTRA]: the limine module's limine.conf
+# (create_conf's lines in KaOS/calamares eae8e6e), for CMDLINE
+# (limine_cmdline's); EXTRA, if given, after each entry's "rw".
 limine_conf_text() {
     printf '%s\n' "timeout 10" "default_entry: 1" "interface_branding_colour: c6a0f6" "interface_help_colour: c6a0f6" \
         "interface_help_colour_bright: c6a0f6" "remember_last_entry: yes" "term_background: CC000000" \
         "term_foreground: FFFFFF" "term_margin: 100" "wallpaper: boot():/limine/wallpaper.jpg" "" \
         "/KaOS 2026.11" "    comment: KaOS GNU/Linux, with Linux kernel" "    protocol: linux" \
         "    kernel_path: boot():/vmlinuz-linux" "    module_path: boot():/initramfs-linux.img" \
-        "    kernel_cmdline: $1 rw" "" \
+        "    kernel_cmdline: $1 rw${2:+ $2}" "" \
         "/KaOS 2026.11 Fallback" "    comment: KaOS GNU/Linux, with Linux kernel, fallback" "    protocol: linux" \
         "    kernel_path: boot():/vmlinuz-linux" "    module_path: boot():/initramfs-linux-fallback.img" \
-        "    kernel_cmdline: $1 rw"
+        "    kernel_cmdline: $1 rw${2:+ $2}"
+}
+
+# limine_rd_luks FILE LUKS_UUID: not the installer's (the user's decision,
+# 2026-12-12; the header): " rd.luks.uuid=luks-LUKS_UUID" added, in place, to
+# the end of each "    kernel_cmdline: " line of the limine.conf FILE that
+# lacks it.  There must be two such lines (the normal and the fallback
+# entry), each naming root=/dev/mapper/luks-LUKS_UUID and each either ending
+# in the installer's " rw" or carrying the token already (run again, it
+# changes nothing); otherwise FILE is left as it was and the run stops.
+limine_rd_luks() {
+    local f=$1 err
+    err=$(awk -v tok="rd.luks.uuid=luks-$2" -v root="root=/dev/mapper/luks-$2" '
+        /^    kernel_cmdline: / {
+            n++
+            if (!index($0 " ", " " root " ")) { bad = bad "; entry " n " has no " root }
+            else if (index($0 " ", " " tok " ")) { }
+            else if ($0 ~ / rw$/) { $0 = $0 " " tok }
+            else { bad = bad "; entry " n " does not end in \" rw\"" }
+        }
+        { print }
+        END {
+            if (n != 2) bad = bad "; " n + 0 " kernel_cmdline lines, not 2 (normal and fallback)"
+            if (bad != "") { print substr(bad, 3) >"/dev/stderr"; exit 1 }
+        }' "$f" 2>&1 >"$f.rd-luks") || { rm -f "$f.rd-luks"; die "can't add rd.luks.uuid= to $f: $err"; }
+    mv -f "$f.rd-luks" "$f"
 }
 
 # limine_conf_py MODULE CMDLINE PYTHON...: the limine.conf MODULE (the ISO's
@@ -804,14 +839,22 @@ echo "kpmcore's strings by luks1: $kluks"
 ! grep -qwE -- '--use-random|--key-size|--hash|--pbkdf' <<<"$kluks" ||
     die "kpmcore's strings by luks1 have --use-random, --key-size, --hash or --pbkdf: read its luks (LUKS1) class and set LUKS_FORMAT"
 echo "settings: $CAL, modules: $MODS, kpmcore: /$kpm"
-# limine_conf CMDLINE: the ISO's limine module's limine.conf for CMDLINE, in
-# $W/limine.conf; stops unless it is the one this script knows.
+# limine_conf LUKS_UUID MAPPER: the ISO's limine module's limine.conf for the
+# volume LUKS_UUID opened as MAPPER, in $W/limine.conf; stops unless it is
+# the one this script knows.  Then rd.luks.uuid= is added to both entries
+# (limine_rd_luks; not the installer's, the header) and the result is checked
+# to the byte too.
 limine_conf() {
-    limine_conf_py "$MODS/limine/main.py" "$1" live python3 -W ignore >"$W/limine.conf" || die "couldn't read the ISO's limine module"
-    limine_conf_text "$1" >"$W/limine.conf.known"
+    local cmd
+    cmd=$(limine_cmdline "$1" "$2")
+    limine_conf_py "$MODS/limine/main.py" "$cmd" live python3 -W ignore >"$W/limine.conf" || die "couldn't read the ISO's limine module"
+    limine_conf_text "$cmd" >"$W/limine.conf.known"
     cmp -s "$W/limine.conf" "$W/limine.conf.known" || { diff "$W/limine.conf.known" "$W/limine.conf" >&2 || true; die "the ISO's limine module writes another limine.conf than this script knows"; }
+    limine_rd_luks "$W/limine.conf" "$1"
+    limine_conf_text "$cmd" "rd.luks.uuid=luks-$1" >"$W/limine.conf.known"
+    cmp -s "$W/limine.conf" "$W/limine.conf.known" || { diff "$W/limine.conf.known" "$W/limine.conf" >&2 || true; die "limine.conf with rd.luks.uuid= added isn't the one this script knows"; }
 }
-limine_conf "$(limine_cmdline 00000000-0000-4000-8000-000000000000 luks-00000000-0000-4000-8000-000000000000)"
+limine_conf 00000000-0000-4000-8000-000000000000 luks-00000000-0000-4000-8000-000000000000
 
 # --- The image the target gets, before anything is erased -------------------------------
 # unpackfs copies root-image.sqfs alone ($SQ): what the install needs of it,
@@ -1095,8 +1138,12 @@ step "limine: limine.conf, sgdisk, the NVRAM entry"
 read -r ldisk lpart <<<"$(limine_disk_part "$ESP")"
 [[ $ldisk == "$DISK" && $lpart == 1 ]] || die "the limine module would take $ESP as disk $ldisk, partition $lpart"
 [[ -d $T/boot/limine ]] || die "the ESP has no /limine for limine.conf"
-limine_conf "$(limine_cmdline "$LUKS_UUID" "$MAP")"
+limine_conf "$LUKS_UUID" "$MAP"
 cat "$W/limine.conf" >"$T/boot/limine/limine.conf"
+cmp -s "$W/limine.conf" "$T/boot/limine/limine.conf" || die "/boot/limine/limine.conf isn't the one just written"
+[[ $(grep -cxE "    kernel_cmdline: .* rw rd\.luks\.uuid=$MAP" "$T/boot/limine/limine.conf") == 2 ]] ||
+    die "/boot/limine/limine.conf hasn't rd.luks.uuid=$MAP in both entries"
+echo "limine.conf: both entries with rd.luks.uuid=$MAP (not the installer's: docs/design/kaos.md)"
 partuuid=$(blkid -s PARTUUID -o value "$ESP")
 [[ -n $partuuid ]] || die "no PARTUUID for $ESP"
 live sgdisk "--typecode=$lpart:EF00" "$ldisk" >/dev/null

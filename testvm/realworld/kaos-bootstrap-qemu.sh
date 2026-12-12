@@ -33,10 +33,13 @@
 #            failed, the firmware booted \limine\BOOTX64.EFI, and the
 #            installer's layout: / XFS on /dev/mapper/luks-<UUID> (LUKS1),
 #            the ESP vfat (GPT name KaOS, umask=0077) at /boot with the
-#            kernel, both initramfs images and limine/limine.conf
-#            (cryptdevice=), /tmp a tmpfs; crypttab's line with none and no
-#            options, no /crypto_keyfile.bin; no installer package; the user
-#            tester (wheel); sshd and avahi-daemon in dinit's boot.d.  Then
+#            kernel, both initramfs images and limine/limine.conf (the
+#            installer's cryptdevice= line plus rd.luks.uuid=luks-<UUID> in
+#            both entries, the one deviation: docs/design/kaos.md; the
+#            booted command line has it too), /tmp a tmpfs; crypttab's
+#            line with none and no options, no /crypto_keyfile.bin; no
+#            installer package; the user tester (wheel); sshd and
+#            avahi-daemon in dinit's boot.d.  Then
 #            BackShot1's scripts staged on the drive as `backshot1 stage`
 #            does (bs1.conf: kaostest, BKOKAOSTEST, mybig512); bs1-adopt
 #            (sshd -T lets root in by key; the record's family, which is A
@@ -303,7 +306,8 @@ adopt() {
 }
 
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt):
-# dinit's boot service started, none failed, / on the volume, Limine booted.
+# dinit's boot service started, none failed, / on the volume, Limine booted
+# with limine.conf's rd.luks.uuid= (kaos-bootstrap.sh's one deviation).
 booted() {
     local n=$1 cur bad
     on root 'dinitctl status boot; echo; dinitctl list' >"$W/$n-dinit.txt" 2>&1 || true
@@ -315,6 +319,7 @@ booted() {
     bad=$(grep -E '^\[[^]]*X[^]]*\]|exit status: *[1-9]|\(signal|could not be launched' "$W/$n-dinit.txt"; grep -iE 'fail' "$W/$n-dinit.txt") || true
     check "no dinit service failed: $(tr -s ' \n' ' ' <<<"$bad")" test -z "$bad"
     check "/ is on /dev/mapper/luks-$uuid" on root "test \"\$(findmnt -no SOURCE /)\" = /dev/mapper/luks-$uuid"
+    check "the kernel's command line has rd.luks.uuid=luks-$uuid" on root "tr ' ' '\\n' </proc/cmdline | grep -qxF rd.luks.uuid=luks-$uuid"
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\limine\\BOOTX64.EFI" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi '$LOADER'"
 }
@@ -351,10 +356,11 @@ if ((${#fails[@]} == 0)); then
         check "crypttab: luks-<UUID> UUID=<UUID> none, no options; no /crypto_keyfile.bin" \
             on root 'test "$(grep -cv "^#" /etc/crypttab)" = 1 && grep -v "^#" /etc/crypttab | grep -qE "^luks-([0-9a-f-]{36}) +UUID=\1 +none $" &&
                      test ! -e /crypto_keyfile.bin'
-        check "the ESP: vmlinuz-linux, both initramfs images, limine/BOOTX64.EFI, limine.conf with cryptdevice= for luks-<UUID>" \
+        check "the ESP: vmlinuz-linux, both initramfs images, limine/BOOTX64.EFI, limine.conf's two entries with cryptdevice= and rd.luks.uuid= for luks-<UUID>" \
             on root 'for f in vmlinuz-linux initramfs-linux.img initramfs-linux-fallback.img limine/BOOTX64.EFI limine/limine.conf; do test -s /boot/$f || exit 1; done;
                      u=$(findmnt -no SOURCE / | sed "s|^/dev/mapper/luks-||");
-                     grep -qxF "    kernel_cmdline: quiet cryptdevice=UUID=$u:luks-$u root=/dev/mapper/luks-$u resume=/dev/mapper/luks-$u rw" /boot/limine/limine.conf'
+                     test "$(grep -c "^    kernel_cmdline: " /boot/limine/limine.conf)" = 2 &&
+                     test "$(grep -cxF "    kernel_cmdline: quiet cryptdevice=UUID=$u:luks-$u root=/dev/mapper/luks-$u resume=/dev/mapper/luks-$u rw rd.luks.uuid=luks-$u" /boot/limine/limine.conf)" = 2'
         check "no installer or live package is left" \
             on root 'for p in calamares welcome hardware-detection init-live dracut-live grub refind-efi; do pacman -Q $p >/dev/null 2>&1 && exit 1; done; true'
         check "the user tester (wheel), its password in /root/tester-password (600)" \

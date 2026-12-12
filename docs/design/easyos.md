@@ -6,14 +6,13 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 plan below is approved.
 
 Status 2026-12-12 (os/easyos; an earlier state merged into main as
-d5df174a at the user's word): the QEMU rehearsal PASSes; bko-holt's support
-is built, reviewed twice and the findings fixed; HoltTest1 `easyos` PASSes
-(eo3) and the user approved its fsmeta/judge result; the BackShot1 scripts
-are built and **a full BackShot1 cycle in QEMU PASSes** (bs1-qemu.py on
-czerny, 1c195290: adopt, backup, rescue restore, restored boot, verify; 0
-unexpected differences). Open: the A100 run (ask the user first), and a
-user decision on whether load should leave out the running flag
-`.fsckme.flg` (below, "BackShot1 scripts as built").
+d5df174a at the user's word): **BackShot1 PASSes on the A100** (run
+`easyos-7.5.3-20261212-192338`, driven from Bigfoot; re-verify 0 unexpected
+differences after 628f920f). Before it: the QEMU rehearsal, bko-holt's
+support (reviewed twice), HoltTest1 `easyos` (eo3, judge result approved by
+the user) and a full BackShot1 cycle in QEMU all PASS. Open for the user:
+whether load should reset EasyOS's running flags `.fsckme.flg` and
+`.XLOADED` (restore output; below), and merging os/easyos into main.
 
 Status 2026-12-12, later (os/easyos, on Puppy's BackShot1 support): the
 BackShot1 scripts are written and unit-tested ("BackShot1 scripts as
@@ -312,6 +311,23 @@ approval); the BackShot1 scripts' QEMU rehearsals (item 10, below); the
 A100 run.
 
 ## BackShot1 scripts as built (os/easyos, 2026-12-12)
+
+**A100 run (PASS 2026-12-12, from Bigfoot, os/easyos):** bootstrap from the
+rescue stick ended BKO-EASYOS-INSTALL-OK (internal disk S7XMNF0Y787118);
+the firmware's BootOrder reaches the stick before the disk, so a one-time
+BootNext entry "EasyOS (BKO bootstrap)" (HD(1,MBR,...)\EFI\BOOT\BOOTX64.EFI,
+not in BootOrder) booted it; EasyOS answered SSH at 192.168.68.53 (the same
+lease as the rescue) about 80 s later with nothing asked. Conf
+`~/backotter-work/easyos-a100/thinkpad-easyos.conf` (STICK_SERIAL
+FC27186B4E209: the drive also holds a BACKOTTER partition). adopt,
+preflight, phase1 (1.1G) PASS; `cycle RUN 1 --erase-serial S7XMNF0Y787118`:
+to-stick, plan, phase2, reboot, wait-host PASS; verify then re-verify, PASS
+with 0 unexpected (missing 1, added 21, changed 1021, xattrs 1). The real
+run found: BusyBox mounting the hybrid-ISO drive's XFS partition as iso9660
+(f514209e), no USB serials from lsblk on EasyOS (ab6f2d4d), the
+per-hardware copies (2117013e) and what the desktop's start writes
+(628f920f). Logs: Bigfoot `~/backotter-work/easyos-a100/`. The A100 is
+left running the restored EasyOS.
 
 **bs1-qemu PASS (2026-12-12, czerny, os/easyos 1c195290, port 3170,
 `--reserve 8 6`):** run `easyos-7.5.3-20261212-135211`, repo 1.1G, one

@@ -801,6 +801,43 @@ root with one file moved aside stopped `list` naming bs1-tools-check and
 PASS with the new root. `--from` is unit-tested only. For F8: `stage`
 (or `backshot1 tools`) after adopt, on the A100's installed system.
 
+**The full rehearsal again, at HEAD, 2026-12-12 (before F8).** Cinqcent
+(pick-host's choice for `--reserve 16 6`), under `cmp-run.sh --reserve 16
+6`, the 20261212 `--test` image (cf9c247; the 20261207 one was gone from
+the farm), the 15.1 memstick as before, bko-holt and rustic-bko from the
+host's holt-bin and bko-bin:
+
+- `bs1-qemu-bsd.py --layouts all --rounds 3`, a fresh bootstrap, the tool
+  root built by `backshot1 tools` (35 MB of 1002, 155 s; `stage` and the
+  later layouts found it current): first FAIL at `zfs`'s preflight. Since
+  b26dea45 (2026-12-10) the preflight made its LUKS2 header directory with
+  `mktemp -d /run/bs1-hdr.XXXXXX`, and FreeBSD has no /run. Fixed in
+  8c9e7ebb: `SYS_RUN` in bs1-common (`/run`), `/var/run` in
+  bs1-common-freebsd, bs1-backup's `hdr_at=$SYS_RUN`; Linux unchanged
+  (Puppy keeps RO_MOUNTS); test_bs1_freebsd.py `RunDir`. On the A100 it
+  changes only where the preflight's own temporary directory is (made and
+  removed in the preflight, never handed to dump on FreeBSD); nothing on
+  the ESP, NVRAM or the lane drive. The rest of 205ebb34..HEAD was audited
+  for the FreeBSD lane: nothing else reached there breaks.
+- Again from 8c9e7ebb: **PASS, 186 checks, 0 FAIL, 44 min**, WORK_DIR
+  10 GiB at the end. Every F7 check held: each to-stick's BootNext
+  honoured once (BootCurrent 000A "BKO rescue", no BootNext left,
+  BootOrder 0003,0000,0002,0001,0004-0009 as before); each restored boot
+  the source's Boot0003; 11 entries after every round of every layout;
+  the bootstrap's re-made FreeBSD entry took 0003 again for `ufs` and
+  `zfs-geli`; the stand-in refused by every step on both sides (9 on the
+  installed system per layout, 3 on the stick, verify) and its image
+  unchanged; `cycle` refused the attended `zfs-geli` run, whose rounds 2
+  and 3 ran step by step; **7 GELI prompts** (one at the install, two a
+  round), none for `zfs` and `ufs`; a tool root with a file moved aside
+  stopped `list` in each layout; 9 verifies, nothing outside the churn
+  lists (`.sujournal` 3, zpool.cache and etc/zfs/exports 6, the rest as F7).
+- `--tool-root` for real: `--layouts zfs --rounds 1` with a fresh
+  bootstrap and the first run's WORK_DIR/tool-root sent by `backshot1
+  tools --from`: trimmed (nothing to drop), checked and installed in 2 s,
+  `stage` found it current, phase 2 and verify PASS on it: **PASS, 49
+  checks, 0 FAIL, 20 min**, 11 entries, 0 GELI prompts.
+
 F1 and F4 are independent and can run side by side; F2 needs F1; F5 needs
 F4; F6 needs F1 and F5; F7 needs F6; F3 needs F6; F8 needs F2, F3 and F7.
 Nothing writes to the A100's disks, NVRAM or a real USB drive before F3,

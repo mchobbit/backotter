@@ -459,6 +459,20 @@ have. The bootstrap replaces them, as "Then come the BackShot1 additions"
 says; the image's `ssh-keygen -A` (OpenSSH 10.5p1) also makes an
 `ssh_host_mldsa44_ed25519_key`, which no `HostKey` line names.
 
+**Third run (clementi, 2026-12-11): PASS**, with da203a68's fixes, from
+the `--test` rescue image `backotter-live-linux-dev.20261209.f5c0310`.
+All three boots ran (rescue, omv, omv-nodrive): 47 checks ok, none
+failed. The bootstrap passed its `cryptomount -u` grep of `grubx64.efi`.
+The omv boot asked for the passphrase at GRUB only. bs1-adopt gave the
+family A record twice, the second run changing nothing. On the nodrive
+boot `bs1-verify --unlock` said `UNLOCK=attended`, no unit failed, and
+the passphrase was in no file of `/etc`, `/root`, `/var/log` or `/boot`.
+So sshd.socket and sshd.service both enabled (bs1-adopt's
+`start_service`, see "Other repo changes") failed no unit. The pass
+deleted the bulk. Logs, screens and keys are in
+`clementi:/bkoscratch/openmandriva-wt/run3`. The failed runs' state is in
+`run1` and `run2` next to it (18 GB each, no janitor rule yet).
+
 ### The initramfs and bsdcpio
 
 OpenMandriva's `/usr/bin/cpio` is libarchive's bsdcpio (package

@@ -7,7 +7,8 @@ partition table it expects, init's keyboard hardware profile, 03's CONFIG,
 (TCP wrappers), the start script rc.services runs (sh syntax); the guards
 that tie the replay to the initrd's own code.  The rehearsal: what it
 stages (`backshot1 stage`'s scripts), each parsed by what its first line
-names, the kernel-log gap that shows no prompt waited, and its four boots.
+names, the menu choices a boot must not have left, the boot-time bound
+that shows no prompt waited, and its four boots.
 No root, no disk: the script stops at its root check.  Runs on bash 3.2."""
 
 import os
@@ -478,7 +479,8 @@ class Scripts(unittest.TestCase):
 
 class Rehearsal(unittest.TestCase):
     """The rehearsal as text: the fake mybig512, the scripts `backshot1
-    stage` puts on the drive, the prompt gap, the four boots."""
+    stage` puts on the drive, the menu flags, the boot-time bound, the four
+    boots."""
 
     def test_stages_what_backshot1_stage_does(self):
         stage = (BS1 / "backshot1").read_text()
@@ -517,31 +519,40 @@ class Rehearsal(unittest.TestCase):
                 self.assertIn(f"does not parse: {name} ({how})", r.stdout)
                 os.unlink(Path(d, name))
 
-    def gap(self, log):
-        m = re.search(r"^PROMPT_GAP=\$\(cat <<'SH'\n(.*?)^SH\n\)$", QTEXT, re.M | re.S)
-        self.assertTrue(m, "no PROMPT_GAP heredoc")
-        with tempfile.NamedTemporaryFile("w", delete=False) as f:
-            f.write(log)
-        self.addCleanup(os.unlink, f.name)
-        body = f'dmesg() {{ cat "{f.name}"; }}\n' + m.group(1)
-        r = subprocess.run([BASH, "-c", body, "sh", "nvme0n1p2"], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
+    def menu_left(self, files):
+        """MENU_LEFT run on a fake working folder holding FILES {path: text}."""
+        m = re.search(r"^MENU_LEFT=\$\(cat <<'SH'\n(.*?)^SH\n\)$", QTEXT, re.M | re.S)
+        self.assertTrue(m, "no MENU_LEFT heredoc")
+        with tempfile.TemporaryDirectory() as e:
+            for path, text in files.items():
+                Path(e, path).parent.mkdir(parents=True, exist_ok=True)
+                Path(e, path).write_text(text)
+            r = subprocess.run(["sh", "-s", e, "nvme0n1p2"], input=m.group(1), capture_output=True, text=True,
+                               timeout=30)
+        return r.returncode, r.stdout
 
-    def test_prompt_gap(self):
-        log = ("[    0.900000] loop: module loaded\n"
-               "[    1.200000] nvme nvme0: 4/0/0 default/read/poll queues\n"
-               "[    6.512345] EXT4-fs (nvme0n1p2): mounted filesystem 0be90b8b-f199-4087-a35e-8c30e52b6bf4 r/w with ordered data mode. Quota mode: none.\n"
-               "[   38.100000] random: crng init done\n"
-               "[   42.900000] loop0: detected capacity change from 0 to 2097152\n"
-               "[   50.000000] loop1: detected capacity change from 0 to 8\n")
-        self.assertEqual(self.gap(log), "36")
-        # A 300 s prompt shows.
-        self.assertEqual(self.gap(log.replace("[   42.900000] loop0", "[  336.900000] loop0")), "330")
-        # Lines missing: none.
-        self.assertEqual(self.gap(log.replace("EXT4-fs (nvme0n1p2)", "EXT4-fs (sda2)")), "none")
-        self.assertEqual(self.gap("\n".join(ln for ln in log.splitlines() if "loop0" not in ln and "loop1" not in ln)), "none")
+    def test_menu_left(self):
+        normal = {".fsckme.flg": "nvme0n1p2,ext4,", ".easyos-bootcnt": "1", ".session/session1/root/bko-persist": "1"}
+        self.assertEqual(self.menu_left(normal), (0, ""))
+        self.assertEqual(self.menu_left({}), (0, ""))
+        for path, text in ((".fsckme.flg", "nvme0n1p2,ext4,REQUEST"), (".fsckme.flg", "nvme0n1p2,ext4,MAXIMAL"),
+                           (".rollback.flg", ",last"), (".rollback.flg", ""),
+                           (".session/session1/root/bootcnt.txt", "")):
+            rc, out = self.menu_left({**normal, path: text})
+            self.assertEqual(rc, 1, (path, text))
+            self.assertIn(path, out)
+        self.assertIn('on root "sh -s $E ${TDEV}p2" <<<"$MENU_LEFT"', QTEXT)
+
+    def test_boot_time_bound(self):
         self.assertIn('PROMPT_LIMIT:-240', QTEXT)
+        self.assertIn('test "$up" -lt "$LIMIT"', QTEXT)
+        self.assertNotIn("PROMPT_GAP", QTEXT)
+        # Each EasyOS boot that runs booted() hands it its time to SSH.
+        self.assertEqual(QTEXT.count('up=$((SECONDS - t0))'), 2)
+        self.assertIn('booted easyos "$up"', QTEXT)
+        self.assertIn('booted easyos-drive "$up"', QTEXT)
+        # The initrd's timed prompts all wait 240 s or more.
+        self.assertEqual(sorted(set(re.findall(r"read -t (\d+)", QTEXT))), ["15", "300"])
 
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)

@@ -41,11 +41,12 @@
 #            releases, files, .session or containers; nothing asked: one
 #            keymap.* file (04 asked no keyboard: the rescue's profile was
 #            the boot's), CONFIG as written, .qlang en, root's shadow line
-#            still "*" (05 asked no password), no menu choice acted on (no
-#            .rollback.flg, .fsckme.flg, root/bootcnt.txt), and in the
-#            kernel log the initrd went from mounting the working partition
-#            to mounting easy.sfs in under PROMPT_LIMIT s (a prompt waits
-#            300 s; the menu's 15 s and 07new-version's copies fit); a
+#            still "*" (05 asked no password), no menu choice left pending
+#            (MENU_LEFT: no .rollback.flg, .fsckme.flg only rc.sysinit's
+#            running flag, no root/bootcnt.txt), and SSH answered under
+#            PROMPT_LIMIT s after power-on (every timed prompt of the
+#            initrd waits 240 or 300 s, an untimed one for ever; the
+#            menu's 15 s fits); a
 #            marker written to /root; EasyOS's own poweroff then ends the
 #            machine by itself (nothing asked at shutdown)
 #   easyos-drive  the disk and the drive: the marker kept, in
@@ -64,8 +65,13 @@
 #
 # EasyOS's kernel line has no serial console (limine.conf is the image's),
 # so the boot's screen is kept as WORK_DIR/screen-NAME-*.png and the
-# nothing-asked checks read what each prompt would have left behind.
-# PROMPT_LIMIT=SECONDS (default 240) is that kernel-log bound.
+# nothing-asked checks read what each prompt would have left behind, and
+# time the boot: PROMPT_LIMIT=SECONDS (default 240) bounds power-on to SSH
+# answering (wait_ssh's polling only lengthens it).  The initrd's timed
+# prompts: ask-language's dialog --timeout 240, the keyboard's, root's
+# password's and the fscrypt password's read -t 300 (inc/00functions); its
+# untimed ones (03's wantencrypt, the menu once a key stops its timer) never
+# end; the menu's read -t 15 is the one wait a normal boot has.
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead.
 # ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't ../../stick's.
 #
@@ -281,22 +287,30 @@ done
 exit $bad
 SH
 )
-# PROMPT_GAP (run on EasyOS): seconds, in the kernel log, from the initrd's
-# mount of the working partition to the first loop device after it (easy.sfs
-# mounted, after every prompt: language, keyboard, password, menu, root
-# password); "none" when either line is missing.
-PROMPT_GAP=$(cat <<'SH'
-dmesg | awk -v dev="$1" '
-    { t = $0; if (!sub(/^\[ *[0-9]+\.[0-9]+\] /, "", t)) next
-      s = $0; sub(/^\[ */, "", s); sub(/\].*/, "", s) }
-    t0 == "" && t ~ ("^EXT4-fs \\(" dev "\\): mounted filesystem") { t0 = s; next }
-    t0 != "" && t ~ /^loop[0-9]+: / { printf "%d\n", s - t0; f = 1; exit }
-    END { if (!f) print "none" }'
+# MENU_LEFT (run on EasyOS, sh -s E DEV): what a choice in the initrd's
+# menu (inc/00functions menu_delay_func) leaves for later; prints each, and
+# fails if any.  RBSAVED, RBPRISTINE, RBPREVVER: E/.rollback.flg (init's
+# /sbin/rollback removes it the same boot). FSCHECK: E/.fsckme.flg
+# "DEV,ext4,REQUEST" (/sbin/fscheck removes it the same boot); this file is
+# also EasyOS's running flag, "DEV,ext4," from rc.sysinit at every boot
+# (rc.shutdown removes it, or appends MAXIMAL to ask for a check), so only
+# that exact text is fine. NOX: .session/session1/root/bootcnt.txt (root's
+# .profile moves it to /tmp at login). E/.easyos-bootcnt is 06hardware-
+# setup's boot counter, not a menu choice.
+MENU_LEFT=$(cat <<'SH'
+e=$1 dev=$2 bad=0
+if test -e "$e/.rollback.flg"; then echo ".rollback.flg: $(cat "$e/.rollback.flg")"; bad=1; fi
+if test -e "$e/.fsckme.flg" && test "$(cat "$e/.fsckme.flg")" != "$dev,ext4,"; then
+    echo ".fsckme.flg: $(cat "$e/.fsckme.flg")"; bad=1
+fi
+if test -e "$e/.session/session1/root/bootcnt.txt"; then echo ".session/session1/root/bootcnt.txt"; bad=1; fi
+exit $bad
 SH
 )
-# booted NAME: an EasyOS boot's checks (facts in WORK_DIR/NAME-facts.txt).
+# booted NAME UP: an EasyOS boot's checks (facts in WORK_DIR/NAME-facts.txt);
+# UP is the seconds from power-on to SSH answering.
 booted() {
-    local n=$1 gap
+    local n=$1 up=$2
     on root 'mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs -o ro efivarfs /sys/firmware/efi/efivars;
              cat /etc/DISTRO_SPECS /etc/rc.d/PUPSTATE; hostname; cat /proc/cmdline; grep -E " / |zram" /proc/mounts;
              efibootmgr -v | grep -Ev "^ +(dp|data):"; ls -la '"$E"' '"$E"'/sfs/settings/initrd' >"$W/$n-facts.txt" 2>&1 || true
@@ -320,11 +334,9 @@ booted() {
                  grep -qx \"KEYMAP='us'\" CONFIG && grep -qx \"ALLOW_ASK_PW=''\" CONFIG &&
                  grep -qx \"KB_HW_PROFILE='\$(ls -1 keymap.* | sed 's/^keymap\\.//')'\" CONFIG &&
                  test \"\$(cat $E/.qlang)\" = en && grep -q '^root:\\*:' $E/.session/session1/etc/shadow && grep -q '^root:\\*:' /etc/shadow"
-    check "no menu choice acted on (no .rollback.flg, .fsckme.flg, root/bootcnt.txt)" \
-        on root "test ! -e $E/.rollback.flg && test ! -e $E/.fsckme.flg && test ! -e $E/.session/session1/root/bootcnt.txt"
-    gap=$(on root "sh -s $TDEV" <<<"$PROMPT_GAP" 2>/dev/null || echo none)
-    check "the initrd went from mounting ${TDEV}p2 to mounting easy.sfs in ${gap}s (< ${LIMIT}s: no prompt waited)" \
-        sh -c "test '$gap' != none && test '$gap' -lt $LIMIT"
+    check "no menu choice left pending (no .rollback.flg; .fsckme.flg only \"${TDEV}p2,ext4,\"; no root/bootcnt.txt)" \
+        on root "sh -s $E ${TDEV}p2" <<<"$MENU_LEFT"
+    check "SSH answered ${up}s after power-on (< ${LIMIT}s: no prompt of the initrd waited)" test "$up" -lt "$LIMIT"
 }
 # removable NAME: the firmware booted the disk's own option, its removable path.
 removable() {
@@ -339,10 +351,12 @@ if ((${#fails[@]} == 0)); then
     echo "== easyos: the disk alone, nothing typed (the first boot)"
     t0=$SECONDS
     vm easyos
-    shots easyos 10 20 30 45 60 90 120 180 240 360
+    shots easyos 10 20 30 60 120 240
     if wait_ssh root 900; then
-        echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-        booted easyos
+        up=$((SECONDS - t0))
+        shots_stop
+        echo "  ok    root's SSH, with the fixed host key, $up s after power-on"
+        booted easyos "$up"
         removable easyos
         check "p2 grown to the disk's end by the first boot, its ext4 with it" \
             on root "s=\$(cat /sys/block/$TDEV/size); st=\$(cat /sys/block/$TDEV/${TDEV}p2/start); z=\$(cat /sys/block/$TDEV/${TDEV}p2/size);
@@ -374,8 +388,10 @@ if ((${#fails[@]} == 0)); then
     vm easyos-drive drive
     shots easyos-drive 10 20 30 60 120
     if wait_ssh root 600; then
-        echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on"
-        booted easyos-drive
+        up=$((SECONDS - t0))
+        shots_stop
+        echo "  ok    root's SSH, $up s after power-on"
+        booted easyos-drive "$up"
         removable easyos-drive
         check "the marker written before poweroff is in /root, and in .session/session1 itself" \
             on root "test -s /root/bko-persist && test -s $E/.session/session1/root/bko-persist"
@@ -402,6 +418,7 @@ if ((${#fails[@]} == 0)); then
     vm easyos-fallback "" "$W/vars-fallback.fd"
     shots easyos-fallback 10 20 30 60
     if wait_ssh root 600; then
+        shots_stop
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, from a fresh variable store"
         on root 'mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs -o ro efivarfs /sys/firmware/efi/efivars;
                  efibootmgr -v | grep -Ev "^ +(dp|data):"' >"$W/easyos-fallback-facts.txt" 2>&1 || true

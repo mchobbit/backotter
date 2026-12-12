@@ -1,7 +1,9 @@
 # EasyOS on the Thinkpad (bootstrap + BackShot1)
 
 Status 2026-12-11: image downloaded and inspected on Bigfoot (`og1/20261208`);
-it can be bootstrapped with nothing typed (below). Scripts not written yet.
+it can be bootstrapped with nothing typed (below). Scripts not written yet
+(the first writer stopped at a usage limit with nothing saved); the holt
+plan below is approved.
 
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
@@ -100,7 +102,7 @@ Root, key only, replacing the `woofwoof` default. OpenSSH if the image or its
 package manager has it, otherwise seeded offline. Saving at shutdown must work
 unprompted, or BackShot1's reboots lose state or hang.
 
-### Plan for BackShot1 and bko-holt (2026-12-11, waiting for the user's approval)
+### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
 `is_puppy`), which is the same family (Kauler's init, `DISTRO_SPECS`,
 `PUPSTATE`, overlay over sfs files on ext4), with Tiny Hat's MBR/FAT handling

@@ -295,7 +295,23 @@ What the earlier runs found, each fixed and committed:
   restored system. Fixed: `luet_packages` reads a copy, as bko-holt does
   (see "Other repo changes"). The round's checks gained `/run/bs1-luet.*`
   in the probe's copies, bs1-backup's packages.txt listed by luet, and the
-  restored luet.db the source's after bs1-verify. Rerun pending.
+  restored luet.db the source's after bs1-verify.
+- Run 6 (ab9c7c7f, bko-holt's luet also isolated from the source's tmpdir
+  and log): **PASS**, the whole restore round. bs1-verify compared 211,765
+  files, none unexpected; the restored volume is LUKS1 on the source's
+  UUID with both key slots (the passphrase and `/crypto_keyfile.bin` each
+  open it); /boot has the source's one initramfs, remade, with crypt, no
+  systemd, crypttab and the key file; the drop-in gone and dracut.conf.d's
+  mtime the source's; luet.db unchanged on the source and on the restored
+  system; the plan's boot stage in order (luksAddKey, mocaccino-dracut,
+  grub-install, cp, grub-mkconfig, efibootmgr). **The restored initramfs
+  asks for the passphrase a second time** (SSH answered only after the
+  keyboard typed): on the A100 the passphrase is typed twice, at GRUB and
+  at Plymouth.
+- Run 7 (c5a47675: `--logfile ""`, run_env fails closed, the stale-dir
+  cleanup, no luet under `--sysroot`): **PASS**, as run 6; MocaccinoOS's
+  real luet accepts `--logfile ""` and still lists 138 packages from its
+  copy. Logs: `chopin:/bkoscratch/mocaccino-wt/run{5,6,7}/`.
 
 ```
 mocaccino-bootstrap-qemu.sh TEST_IMG ISO [TOOLS_DIR] WORK_DIR [PORT]

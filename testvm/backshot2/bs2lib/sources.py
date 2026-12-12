@@ -67,6 +67,13 @@ EXCLUDE = {
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),
+    "gnomeos51": ("later", "GNOME OS (HoltTest2 sources since 2026-12-12): its /usr slots are raw erofs and dm-verity "
+                           "partitions written back by raw-write and its boots are systemd-sysupdate's UKIs, which no "
+                           "bs2 family models yet (docs/design/gnome-os.md, \"BackShot2\": a sysupdate trait module, "
+                           "with KDE Linux's guest); a later lane"),
+    "gnomeos51-tpm": ("later", "as gnomeos51; and its root is LUKS2 sealed to its own TPM by pcrlock, whose restored "
+                               "boots need ht1.sh's same-TPM and new-TPM cells, which bs2's saved rescuer states don't "
+                               "carry"),
 }
 
 BUILT, SKIPPED = "built", "skipped"

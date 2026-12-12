@@ -8,7 +8,7 @@ sealed to the TPM2 whenever a TPM2 is present. It is written the way
 Vanilla OS (docs/design/vanillaos.md, A/B), Bazzite (docs/design/bazzite.md,
 immutable) and Ubuntu Core (docs/design/ubuntu-core.md, TPM-sealed FDE)
 were, and borrows Aeon's TPM notes (docs/design/aeon.md).
-**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"), GN4 and GN5 (2026-12-09, "What GN4 built", "What GN5 built"), GN6, GN7 and GN8's corpus (2026-12-09, "What GN6 found", "What GN7 found", "What GN8 built"), GN9's docs (2026-12-09). Open: "Finishing plan", "Still open". The
+**Approved by the user 2026-11-27, every recommendation (R1..R12, the last section); building waits until the user says to proceed.** Built so far: GN1 and GN3 (2026-12-02), GN2 (2026-12-08, "What GN2 found"), GN4 and GN5 (2026-12-09, "What GN4 built", "What GN5 built"), GN6, GN7 and GN8's corpus (2026-12-09, "What GN6 found", "What GN7 found", "What GN8 built"), GN9's docs (2026-12-09), GN8's HoltTest2 registration (2026-12-12, "What registration did"). Open: "Finishing plan", "Still open". The
 recommendations (R1..R12) and the open questions (Q1..Q11) are at the end.
 Revised the same day after a code review and a fact review: the GNOME OS
 facts are now GNOME 51's own branch, not master's (below).
@@ -1398,8 +1398,8 @@ and Test2's own tests pass.
   boots, judge.py's rules), and `holds.json` would hold the guest's stic and
   guest cells too. GN5 and GN6 register the GuestTest2 and SticTest2 sides.
 
-**Waited for F7 (GN7's HoltTest1 PASS, done 2026-12-09); now waits on the
-sibling sessions' batched Test2 pass:** the HoltTest2 registration of
+**Waited for F7 (GN7's HoltTest1 PASS, done 2026-12-09); done 2026-12-12
+("What registration did", below):** the HoltTest2 registration of
 both guests in the batched pass: `classes.json` (holt family Obscure,
 `uefi`), holt/spec.json, `estimates.tsv` and `ram-sizes.tsv` from the PASS
 runs, holttest1all.batch's 1Obscure entry, plan.py counts, world.py
@@ -1409,6 +1409,38 @@ scans, `report` naming only the two), and the plans are compared with
 these. Also `holt/src/scenarios/gnomeos.rs` belongs in `holt.plan_visible`
 with the other scenario files (it isn't listed; left for the registration
 pass, which re-blesses gate-nothing-due anyway).
+
+**What registration did** (2026-12-12, branch `os/gnomeos`, Bigfoot as
+controller; no farm-wide run, no t2 batch).
+- **Test2:** `gnomeos51` and `gnomeos51-tpm` are HoltTest2 sources:
+  classes.json holt family Obscure and `uefi`, and
+  `holt/src/scenarios/gnomeos.rs` in `holt.plan_visible`; holt/spec.json
+  entries (kind linux, firmware uefi, harness `nvboot-efivars.sh`, and
+  `console-boot.py` for -tpm's recovery key in cell d); estimates.tsv from
+  GN7's PASS runs (`gn7b` 574 s, 9.57 gm; `gn7e` 671 s, 11.18 gm; gb_disk
+  13.53, the 12.6 GiB RAM-disk peak); ram-sizes.tsv's GN7 rows (15 and 9)
+  unchanged; holttest1all.batch's 1Obscure entry; plan.py's and the tests'
+  counts (98 -> 100 sources, 116 -> 118 holt cells, holt/spec.json 105
+  entries); world.py (`NO_GUEST_SPEC`: HoltTest2 sources, not GuestTest2's,
+  so the "not in any spec" note names them, as the real guest/spec.json
+  has neither); the p2 goldens re-blessed (`T2_GOLDEN=bless`). Not
+  GuestTest2 guests yet (guest/spec.json has no entry), and only chopin and
+  cinqcent hold the two guests, so their cells place there until vm-store
+  links them elsewhere. A HoltTest2 source is a BackShot2 source unless
+  excluded, so both are in `testvm/backshot2/bs2lib/sources.py` EXCLUDE
+  ("later": the sysupdate trait module below), else bs2 would take them
+  and slim them (their 15 GiB rooms are over the small hosts' ceiling).
+- **Re-keyed:** no existing stic, holt, guest or img cell (keys.measure
+  over every spec cell, HEAD against this tree); gate:holt (holt/**: the
+  corpus) and gate:selftest (testvm/test2/**). The two holt cells are new.
+- **The corpus swap:** the dumps are now GN7's PASS runs' source dumps
+  (`collect-dumps.sh --sources`: gnomeos51 `gn7b`, gnomeos51-tpm `gn7e`,
+  both chopin, image same), built twice on cinqcent with the same sha256
+  (src.json `f2d2618f...`, `b313bbfa...`; index.tsv `f8dc35b5...`), leak
+  scans 0 on the six default hosts and Bigfoot (plans too), no recovery
+  key. `report`: `differ` named only the two, the header's dump time alone
+  (plan.json also the ESP's `used_bytes`, 80 -> 100 MB), no invariant; no
+  other plan or plan.json changed.
 
 **BackShot2:** a `sysupdate` trait module in
 `testvm/backshot2/bs2lib/families/` (auto-collected), fixed partitions with
@@ -1671,7 +1703,7 @@ Order (S = serial, P = runs in parallel with the line above):
 | F5 (P) | **Done 2026-12-09** ("What GN5 built"; KDE's K4 had built most shared pieces). GN5 guest tools plus the shared pieces KDE left: `Linux.sysupdate`, `K-uki`, the L rule, `pm sysupdate`, compare.py's raw compare | F1 | 1.5 d |
 | F6 (P) | **Done 2026-12-09** ("What GN6 found": Chopin and Cinqcent, 0 FAIL). GN6 SticTest1 `gnomeos51`, two hosts | F3 | 0.4 d |
 | F7 (S) | **Done 2026-12-09** ("What GN7 found"). GN7 HoltTest1 cells a-d, two hosts. Each failure gets a fixer | F4, F5 | 1.25 d |
-| F8 (P) | **Corpus done 2026-12-09** ("What GN8 built"). GN8 golden plan, corpus, Test2 registration; the HoltTest2 registration and the PASS dumps wait for F7 (done) and now the batched Test2 pass | F4 | 0.4 d |
+| F8 (P) | **Done 2026-12-12** (corpus 2026-12-09, "What GN8 built"; HoltTest2 registration and the PASS dumps 2026-12-12, "What registration did"). GN8 golden plan, corpus, Test2 registration | F4 | 0.4 d |
 | F9 (S) | **Done 2026-12-09** ("What GN10 built": QEMU rehearsal PASS on `gnomeos51` and `gnomeos51-tpm`, Cinqcent; one PID 1 stall on the -tpm guest's first run, not reproduced). GN10 BackShot1 plumbing, including the shared `bs1-sysupdate`, `is_sysupdate`, the adopt guard and the KEPT-rename rule. QEMU rehearsal on both guests | F7 | 2 d |
 | F10 (P) | **Docs done 2026-12-09** (holt/README.md's GNOME OS entry, layload.md's raw partitions, GNOME OS boot arm and kept LUKS2 headers, this doc's status; HoltTest1's and SticTest1's READMEs already had theirs from GN7 and GN6). GN9 docs and memory | F7 | 0.2 d |
 | F11 | GN11 on the A100: the user's hand install (Secure Boot stays off), adopt, cycle, verify, older-slot boot. **Waits for the user** | F9 | 0.75 d + install |
@@ -1680,9 +1712,10 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 
 ### Still open (2026-12-09, after F10)
 
-- **HoltTest2 registration** of `gnomeos51` and `gnomeos51-tpm` (GN8, "Waited
-  for F7" above): waits on the sibling sessions' batched Test2 pass; until
-  then both are corpus dumps only, not HoltTest2 sources.
+- **HoltTest2 registration** of `gnomeos51` and `gnomeos51-tpm`: done
+  2026-12-12 ("What registration did" above), with GN7's PASS dumps in the
+  corpus. Left: their first HoltTest2 run (in the next batched Test2 pass),
+  and the GuestTest2 side (guest/spec.json).
 - **F9 / GN10** is done ("What GN10 built"). Left from it: the PID 1 stall
   seen once on the restored -tpm guest's one-shot boot of 51.1 (cause not
   found, not reproduced); `SYSUPDATE_EXPECTED` measured only on QEMU, so
@@ -1704,7 +1737,7 @@ About 10 working days to F10. F11 is then the user's slot. Each step's code goes
 | GN5 | **Done 2026-12-09** ("What GN5 built"). Guest tools: vm-mount's GNOME OS mode, the `Linux.sysupdate` section (and its name in `test_vm_update.py`), fingerprint/pkgset, `K-uki`, the UKI-aware L rule, the pm in `LINUX_PMS`, compare.py's raw partition compare; tests | 1 d |
 | GN6 | **Done 2026-12-09** ("What GN6 found"). SticTest1 `gnomeos51`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | GN7 | **Done 2026-12-09** ("What GN7 found": both guests PASS on Chopin and Cinqcent; same-TPM unattended; PCR 5 not in the policy). HoltTest1 1Obscure: cells a-d, the same-TPM restored boot in ht1.sh, restored Secure Boot boots on the source's `uefi-vars.fd` (cell c) and a fresh setup-mode store with "auto" re-enrolled (cell d), the raw staging step in ht1.sh, the re-seal step, judge.py's rules, `ram-sizes.tsv`; runs on two hosts | 1.25 d |
-| GN8 | **Corpus done 2026-12-09** ("What GN8 built"; from live dumps, not yet HoltTest2 sources). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
+| GN8 | **Done 2026-12-12** (corpus 2026-12-09, "What GN8 built"; HoltTest2 sources with GN7's PASS dumps 2026-12-12, "What registration did"). Golden plan and the corpus test (`src.json`, `plan.json`, `plan.txt`); Test2 registration in the batched pass (waits for GN7) | 0.4 d |
 | GN9 | **Docs done 2026-12-09** (F10). Docs: holt/README.md's list, layload.md (raw partitions, the sysupdate boot stage), HoltTest1's row, SticTest1's README, memory | 0.2 d |
 | GN10 | **Done 2026-12-09.** BackShot1 fixes: the adopt guard (avahi skipped), the drive's key (the recovery key as `keys/disk-passphrase`, R12), "own via TPM token", the TPM evidence, `is_sysupdate` and its gates, `bs1-sysupdate`, `UPDATERS` (fwupd too), the raw staging step and `unhinted_check`'s exception in bs1-backup, the manifest rules, `package_list`; `bs1-qemu.py` swtpm and vars pass-through (from vm-run's `--guest-tpm`), the new own case; rehearsal on both guests, both PASS | 1.5 d |
 | GN11 | BackShot1 on the A100 (R9): the user's install, adopt, the cycle, verify, the older-slot boot | 0.75 d + the user's install |

@@ -161,6 +161,8 @@ holt	holt:mageia10	6.47	388	0.00	5.05	mageia.md F15: cinqcent mga5a PASS 2026-12
 holt	holt:tinyhat64	4.00	240	0.00	2.20	tinyhat.md TH6/TH7: est. (no timed plain run yet; tinyhat32's cell b took 156-159 s, tinyhat64 adds a SeaBIOS boot and the full dump); gb_disk the RAM-disk peak TH6 measured (1.6-2.2 GiB)
 holt	holt:tinyhat64+bigger	5.00	300	0.00	2.20	tinyhat.md TH6/TH7: est., cell c (+4 GiB, THDATA grown at the first boot): the plain cell + ~1 min of growth and a second boot; gb_disk as the plain cell's (ram-sizes.tsv reserves 8)
 holt	holt:tinyhat64+smaller	4.50	270	0.00	2.20	tinyhat.md TH6/TH7: est., cell d (-2 GiB, FIT_PCT 30): the plain cell + the fitted rebuild
+holt	holt:gnomeos51	9.57	574	0.00	13.53	gnome-os.md GN7: chopin gn7b PASS 2026-12-09, a whole run in RAM 574 s (source 143, backup 77, rebuild 141, verify 213); gb_disk the RAM-disk peak (12.6 GiB, ram-sizes.tsv)
+holt	holt:gnomeos51-tpm	11.18	671	0.00	13.53	gnome-os.md GN7: chopin gn7e PASS 2026-12-09, a whole run in RAM 671 s with cell d's boot (source 198, backup 72, rebuild 144, verify 257; cinqcent gn7d PASS 667 s); gb_disk the RAM-disk peak (12.6 GiB, ram-sizes.tsv)
 holt	holt:debian13-stack+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:aerynos+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)
 holt	holt:mint22+bigger	3.05	183	0.00	-	test2.md HoltTest2All: rebuild x 3.05 (r3all's rebuild + verify, 122 min / 40)

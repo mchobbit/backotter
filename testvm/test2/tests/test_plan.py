@@ -36,7 +36,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 STIC = [g for g in world.stic_guests() if not g.endswith("-arm64")]
 N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
-N_HOLT = 116    # 98 sources, their 11 variant cells and the 7 +reformat-TYPE cells
+N_HOLT = 118    # 100 sources, their 11 variant cells and the 7 +reformat-TYPE cells
 
 
 def by(p):
@@ -713,15 +713,16 @@ class Estimates(unittest.TestCase):
                                                    "holt:hardenedbsd15-zfs", "holt:microos", "holt:solus49", "holt:slackware15", "holt:slackware15-uefi",
                                                    "holt:alpine324-arm64", "holt:debian13-arm64", "holt:debian13-zfs-arm64",
                                                    "holt:fedora44-arm64", "holt:ubuntu26-arm64",
-                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604"):
+                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604",
+                                                   "holt:gnomeos51", "holt:gnomeos51-tpm"):
                 fam[c.split(":")[0]] += e["gm"]     # (test2.md's figures are of the 45 sources)
         # test2.md: SticTest2All 282 gm, the checks of st1_marks.tsv (the later ones' rows are their own runs')
         self.assertAlmostEqual(sum(e["gm"] for c, e in tsv.items() if c.startswith("stic:") and c[5:] in marked), 281.9, delta=0.1)
         self.assertAlmostEqual(fam["holt"], 260.2, delta=0.5)     # test2.md: HoltTest2All ~247 gm
-        # 98 sources and 11 variants (kubuntu2604's an estimate until its first run), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
+        # 100 sources and 11 variants (kubuntu2604's an estimate until its first run; gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 121)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 123)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 13)
 
     def test_pack_and_gate_wall(self):
@@ -1725,7 +1726,7 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 98)
+        self.assertEqual(len(src), 100)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))

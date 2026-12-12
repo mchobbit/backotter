@@ -153,7 +153,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments), Devuan 6, Ubuntu 24.04 and 26.04, Linux Mint 22,
-  Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, Arch Linux, CachyOS, Artix Linux, Omarchy,
+  Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   KaOS (dinit, dracut, Limine; docs/design/kaos.md),
   Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
@@ -232,6 +232,10 @@ elementary OS's are `elementary8`, distinst's layout (ext4 / on LVM, VG
 `elementary8-luks`, the same LVM on LUKS2 with an ext4 /boot, in HoltTest1U:
 `load` runs `grub-install --bootloader-id=ubuntu` and `update-grub`
 (registered, not yet run to a PASS; docs/design/elementary.md);
+TUXEDO OS 24.04's is to be registered (docs/design/tuxedo.md): ext4 on LVM
+(VG `system`) inside LUKS2 with an ext3 /boot, shim in `EFI/tuxedo` and no
+fallback loader: `load` runs `grub-install --bootloader-id=tuxedo` (with
+Ubuntu's `--no-extra-removable`, so none is added) and `update-grub`;
 PikaOS's are `pikaos4`, XFS with rEFInd's NVRAM entry, and `pikaos4-luks`,
 Btrfs on LUKS2 booted from the fallback path, in HoltTest1Obscure: `load`
 rebuilds booster's initramfs and keeps rEFInd's files; Kali's is `kali` in HoltTest1Obscure, UEFI GRUB with no shim on ext4, which `load` reinstalls as Debian's; Proxmox VE's are `proxmox9`, ZFS root on one disk, and `proxmox9-mirror`, a mirror with an ESP on each disk, in HoltTest1D: `dump` reads proxmox-boot-tool's unmounted ESPs, `load` formats them with their volume IDs and has `proxmox-boot-tool init` and `refresh` rebuild them; TrueNAS CE's are `truenas25`, UEFI with three boot environments, and `truenas25-mirror`, BIOS on a mirrored `boot-pool` beside a data pool `load` leaves alone, in HoltTest1D: `dump` backs up the inactive boot environments too, `load` recreates every one read-only as it was and reinstalls TrueNAS's GRUB on each disk and ESP; Garuda's is `garuda`,

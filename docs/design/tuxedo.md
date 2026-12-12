@@ -252,6 +252,112 @@ The rehearsal works like Kubuntu's (docs/design/kubuntu.md):
   `BKO-TUXEDO-INSTALL-OK`.
 - Then follow the same BackShot1 steps as for Kubuntu.
 
+## bko-holt
+
+Written 2026-12-12 on `os/tuxedo`; awaiting adversarial review, HoltTest
+and the fsmeta/judge comparison (gate items 4 and 5).
+
+### Before
+
+`dump` refused it: os-release says `ID=tuxedo`, and bko-holt counts no
+system by its `ID_LIKE` ("this is TUXEDO OS (ID=tuxedo, VERSION_ID=24.04),
+and bko-holt dump supports only ..."); `load` refused a TUXEDO dump the same
+way ("the source system is tuxedo 24.04"). Had the ID been let through,
+`load` would have run `grub-mkconfig` instead of `update-grub` (the Debian
+family is chosen by `os.id`, `DEBIAN_GRUB_IDS`).
+
+### What changed
+
+- `holt/src/osrel.rs`: `SUPPORTED` row `("tuxedo", "24", "TUXEDO OS
+  24.04")`, by the major of `VERSION_ID="24.04"`, after elementary OS.
+  Not 22.04's TUXEDO OS, nor a 26.04 until one is checked; never by
+  `ID_LIKE`.
+- `holt/src/load/commands.rs`:
+  - `tuxedo` joins `DEBIAN_GRUB_IDS`: `update-grub` (reading
+    `grub.d/90-tuxedo.cfg`, so `GRUB_DISTRIBUTOR="TUXEDO OS"` and os-prober
+    on, which load's bind of `true` keeps off while it runs), and Debian's
+    `grub-install` family for `--removable`.
+  - New, for Debian's family on UEFI without `--removable`
+    (`esp_had_no_fallback`, `grub_install_no_extra_removable`): when the
+    dump's inventory of GRUB's ESP is whole (under its 500-file cap) and has
+    no `EFI/BOOT/BOOTX64.EFI`, `grub-install` runs as
+    `case "$(chroot T grub-install --help)" in *--no-extra-removable*)
+    INSTALL --no-extra-removable ;; *) INSTALL ;; esac`. Ubuntu's 2.12
+    writes the fallback path by default (bko-holt's own Ubuntu comments and
+    tests say so; the ISO's `grub-install` has the option), which would add
+    a loader the source never had. Debian's and upstream GRUB's have no
+    such option and write none unasked, so they run as before. No corpus
+    dump of the Debian family lacks a fallback, so no golden plan changes.
+- Nothing else needed a change; the existing Ubuntu path does the rest:
+  - the bootloader ID `tuxedo` comes from NVRAM's `\EFI\tuxedo\shimx64.efi`
+    on the layout's disk (`bootloader_id`), not from GRUB_DISTRIBUTOR;
+    `grub-install --target=x86_64-efi --efi-directory=/boot/efi
+    --bootloader-id=tuxedo --no-nvram`, and the "TUXEDO OS" entry made by
+    efibootmgr on the ESP's partition 2;
+  - LUKS2 is made again with its UUID and header geometry, opened under
+    the source's name `crypt_dev_nvme0n1p3` whatever the new disk is
+    called; key `none` asks for no key file's keyslot; `luks,discard` and
+    BackShot1's `keyscript=` are crypttab options, restored with `/etc`
+    and not acted on; the plan with the keyscript is the stock one's;
+  - the VG `system` (PV UUID, `vgcfgrestore`), ext3 /boot with label BOOT
+    and its UUID, the ESP with its volume ID and label EFI;
+  - `update-initramfs -u -k all` (no swap, so no resume step), whose
+    cryptroot hook takes the keyscript from the restored tree.
+- `holt/src/scenarios/tuxedo.rs` (and its `DUMPS` entry, so fit.rs's
+  all-dumps tests cover it): the install in small on `nvme0n1` (p1 BOOT
+  ext3, p2 EFI, p3 CRYPT, VG `system`/`root`, fllclean's fstab and
+  crypttab, the ISO's os-release, grub defaults and initramfs config).
+  Tests: the read-back; the plan onto `nvme1n1` (order of luksFormat, open,
+  pvcreate, vgcfgrestore; mkfs; update-initramfs, the probe-wrapped
+  grub-install, update-grub, the one entry; no EFI/BOOT write, no
+  grub-mkconfig); the probe's script run by sh over fake grub-installs
+  (Ubuntu's `--help` gets `--no-extra-removable` and no fallback; Debian's
+  runs bare); BackShot1's family D (the keyscript in the options, the same
+  plan; with `--key-file` LUKS made and opened with it, no keyslot added
+  or removed); a source with a fallback (plain grub-install, as on Ubuntu)
+  and `--removable` (Debian-family probe); refusals of 22.04, 26.04 and a
+  `tuxedo-remix` at dump and load. Plus `osrel::tests::tuxedo`.
+
+Restore output changes: TUXEDO OS is now restored at all, and a Debian-
+family UEFI source whose ESP had no fallback loader no longer gets one
+from Ubuntu's `grub-install`. Both wait for the user's approval with
+HoltTest and an fsmeta/judge comparison.
+
+### What HoltTest and the judge comparison must show
+
+- The dump of the rehearsal's install (tuxedo-bootstrap.sh's result):
+  supported, `os.id` tuxedo, the crypttab entry `crypt_dev_<dev>p3` with
+  `luks,discard` (and, after bs1-adopt, the keyscript), VG `system`, ext3
+  /boot, and the ESP inventory: whether `EFI/BOOT/` exists at all. The
+  design above says there is no fallback; whether fllclean's first, plain
+  `grub-install` wrote one by Ubuntu's default is not checked (the
+  rehearsal's checks don't list EFI/BOOT, and its disk is gone).
+- The restore's ESP file for file as the source's: `EFI/tuxedo/`
+  (shimx64, grubx64, mmx64, BOOTX64.CSV, grub.cfg) and no `EFI/BOOT/` when
+  the source had none (or the same files when it had them); the NVRAM
+  entry `\EFI\tuxedo\shimx64.efi`, "TUXEDO OS", first in BootOrder.
+- fsmeta/judge on /, /boot and the ESP: mode, owner, xattrs, ACLs, links
+  and times as the source's, except the files the boot stage rewrites
+  (`/boot/initrd.img-*`, `/boot/grub/grub.cfg`, `/boot/grub/x86_64-efi`,
+  `EFI/tuxedo/*`), which are expected to differ only in content/time.
+- The restored machine boots from `\EFI\tuxedo\shimx64.efi`, asks for
+  the passphrase on the console (stock) or unlocks by the keyscript
+  (family D, UNLOCK=drive), and reaches the desktop with no failed unit.
+
+### Unsettled
+
+- Ubuntu noble's `grub-install` default for the removable path: bko-holt
+  says it writes it; not read from Ubuntu's source here (git.launchpad.net
+  refused the fetch). The probe is right either way, but whether real
+  TUXEDO installs have `EFI/BOOT` decides which arm HoltTest exercises.
+- Not run on x86 here: see the commit for where the tests ran. No HoltTest
+  guest for TUXEDO is registered yet (the bootstrap's image would be its
+  source); that, and its golden plan, come with gate item 5.
+- `/etc/initramfs-tools/conf.d/01-tuxedo` ends without a newline
+  (`COMPRESSLEVEL=17`, so level 17, not the default the design above
+  says); restored as it is, and update-initramfs reads it as the source
+  did.
+
 ## To do
 
 Branch: `os/tuxedo` (worktree `~/git/backotter-os-tuxedo`), cut 2026-12-12
@@ -261,10 +367,9 @@ order:
 1. Design doc with sources, layout and unverified assumptions. Done.
 2. QEMU rehearsal of the bootstrap and BackShot1. Done: PASS 2026-12-11
    (Copland, 53 checks).
-3. bko-holt support: no TUXEDO row in `holt/src/osrel.rs`'s `SUPPORTED`
-   yet; whatever its restore needs (initramfs-tools remake over LUKS2 and
-   LVM `system/root`, GRUB with shim in `EFI/tuxedo`, dpkg), unit tests, a
-   scenario.
+3. bko-holt support: written, awaiting review/HoltTest (section
+   "bko-holt": the `SUPPORTED` row, `update-grub` by its ID, no fallback
+   loader added, `scenarios/tuxedo.rs`).
 4. Adversarial review of every `holt/src` change (High effort).
 5. HoltTest of the restore and an fsmeta/judge comparison; the user
    approves.

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 8] = [
+const DEBIAN_GRUB_IDS: [&str; 9] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,6 +25,8 @@ const DEBIAN_GRUB_IDS: [&str; 8] = [
     "elementary",
     "anduinos",
     "kali",
+    // TUXEDO OS 24.04 (docs/design/tuxedo.md): Ubuntu 24.04's GRUB 2.12.
+    "tuxedo",
 ];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md
@@ -7904,6 +7906,8 @@ impl Builder<'_> {
                 }
                 if self.opts.removable && debian {
                     out.push(self.debian_grub_removable(&a, &t, &esp, &id, via_shim));
+                } else if debian && self.esp_had_no_fallback() {
+                    out.push(Self::grub_install_no_extra_removable(&a, &t, n.fallback));
                 } else {
                     out.push(Cmd {
                         argv: a,
@@ -9389,6 +9393,47 @@ impl Builder<'_> {
                 .str_at(&["boot", "loader", "package"])
                 .is_some_and(|p| p.starts_with("grub-efi-"))
             || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
+    }
+
+    /// Whether the dump's inventory of GRUB's ESP (`grub_esp`) is whole (under
+    /// `esp_inventory`'s 500 files) and has no fallback loader
+    /// (EFI/BOOT/BOOTX64.EFI, BOOTAA64.EFI): the source never had one.
+    /// An ESP without an inventory says nothing.
+    fn esp_had_no_fallback(&self) -> bool {
+        let files = self
+            .layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"]);
+        let fb = self.boot_names().fallback;
+        !files.is_empty()
+            && files.len() < 500
+            && !files
+                .iter()
+                .any(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(fb)))
+    }
+
+    /// grub-install (`a`, its argv) for a source whose ESP had no fallback
+    /// loader (`esp_had_no_fallback`; TUXEDO OS: fllclean's second,
+    /// --removable grub-install is cut short and fails, docs/design/
+    /// tuxedo.md).  Ubuntu's 2.12 writes the fallback path by default, which
+    /// would add one the source never had, so it's told not to by its own
+    /// --no-extra-removable when the restored grub-install's --help lists
+    /// it; Debian's and upstream GRUB's, without that option, write none
+    /// unasked and run as they are.
+    fn grub_install_no_extra_removable(a: &[String], t: &str, fallback: &str) -> Cmd {
+        let install = a
+            .iter()
+            .map(|x| shell_quote(x))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Cmd::new(&[
+            "sh",
+            "-c",
+            &format!(
+                "case \"$(chroot {} grub-install --help 2>&1)\" in *--no-extra-removable*) {install} --no-extra-removable ;; *) {install} ;; esac",
+                shell_quote(t)
+            ),
+        ])
+        .why(format!("the source's ESP had no {fallback}: grub-install writes none (Ubuntu's --no-extra-removable, when its --help lists it)"))
     }
 
     /// Whether the source's ESP had its fallback loader (EFI/BOOT/BOOTX64.EFI,

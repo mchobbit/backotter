@@ -115,7 +115,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// elementary OS 8 (Ubuntu 24.04 underneath, distinst's installer) does too:
 /// LVM VG `data` (LUKS `cryptdata` when encrypted), GRUB through shim in
 /// EFI/ubuntu with its grub.cfg on the ESP; its tests are `elementary8` and
-/// `elementary8-luks` in `HoltTest1U`, docs/design/elementary.md.  Arch
+/// `elementary8-luks` in `HoltTest1U`, docs/design/elementary.md.  TUXEDO
+/// OS 24.04 (Ubuntu 24.04 underneath, its own kernel) does too: LVM VG
+/// `system` inside LUKS2 (`crypt_dev_<dev>`), an ext3 /boot, GRUB through
+/// shim in EFI/tuxedo with no fallback loader (docs/design/tuxedo.md).  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera
@@ -185,6 +188,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Ubuntu 24.04 underneath (ID_LIKE="ubuntu debian"): VERSION_ID is "8"
     // (VERSION="8.1"), so every 8.x point release; OS 9 when a guest shows it.
     ("elementary", "8", "elementary OS 8"),
+    // TUXEDO OS (ID=tuxedo, ID_LIKE="ubuntu debian", VERSION_ID="24.04"):
+    // Ubuntu 24.04 underneath, its own kernel, tux-install.sh's LVM VG
+    // `system` inside LUKS2 with an ext3 /boot, initramfs-tools, GRUB
+    // through shim in EFI/tuxedo (docs/design/tuxedo.md).  By the major;
+    // not 22.04's TUXEDO OS 2/3, nor a 26.04 until one is checked.
+    ("tuxedo", "24", "TUXEDO OS 24.04"),
     // Rolling: Arch's os-release has no VERSION_ID.
     ("arch", "", "Arch Linux"),
     // Each release by its own row, as Debian 12/13 and FreeBSD 14/15 are:
@@ -585,7 +594,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, TUXEDO OS 24.04, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -894,7 +903,7 @@ pub(crate) mod tests {
         assert_eq!(o.get("PRETTY_NAME"), Some("elementary OS 8"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("elementary", "8.1"));
-        assert!(supported_names().contains("KDE neon, elementary OS 8, Arch Linux"));
+        assert!(supported_names().contains("KDE neon, elementary OS 8, TUXEDO OS 24.04, Arch Linux"));
         // Not 7 (Ubuntu 22.04's stack), nor a 9 until a guest shows it.
         let e = check_supported(Some(&parse(
             &ELEMENTARY
@@ -916,6 +925,26 @@ pub(crate) mod tests {
         // Not by its likeness: Ubuntu 24.04 is supported as ubuntu, but
         // another ID_LIKE="ubuntu debian" system claiming VERSION_ID 8 isn't.
         assert!(check_supported(Some(&parse("ID=elementary-remix\nID_LIKE=\"elementary ubuntu debian\"\nVERSION_ID=\"8\"\nUBUNTU_CODENAME=noble\n"))).is_err());
+    }
+
+    /// TUXEDO OS's /usr/lib/os-release (TUXEDO-OS-202610191505.iso's
+    /// squashfs, docs/design/tuxedo.md): `PRETTY_NAME` has no version.
+    pub(crate) const TUXEDO: &str = "NAME=\"TUXEDO OS\"\nVERSION=\"24.04.5 LTS\"\nID=tuxedo\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"TUXEDO OS\"\nVERSION_ID=\"24.04\"\nHOME_URL=\"https://tuxedocomputers.com/\"\nSUPPORT_URL=\"https://support.tuxedocomputers.com/\"\nBUG_REPORT_URL=\"https://gitlab.com/tuxedocomputers/development/tuxedo_os/os\"\nPRIVACY_POLICY_URL=\"https://www.tuxedocomputers.com/en/Privacy-policy.tuxedo\"\nVERSION_CODENAME=noble\nUBUNTU_CODENAME=noble\n";
+
+    /// TUXEDO OS 24.04 by its own row; not 22.04's, nor a 26.04, nor another
+    /// system by its `ID_LIKE`.
+    #[test]
+    fn tuxedo() {
+        let o = parse(TUXEDO);
+        assert_eq!(o.get("ID"), Some("tuxedo"));
+        assert_eq!(o.get("VERSION_ID"), Some("24.04"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("elementary OS 8, TUXEDO OS 24.04, Arch Linux"));
+        for v in ["22.04", "26.04"] {
+            let e = check_supported(Some(&parse(&TUXEDO.replace("24.04", v)))).unwrap_err();
+            assert!(e.contains(&format!("this is TUXEDO OS (ID=tuxedo, VERSION_ID={v})")), "{e}");
+        }
+        assert!(check_supported(Some(&parse("ID=tuxedo-remix\nID_LIKE=\"tuxedo ubuntu debian\"\nVERSION_ID=\"24.04\"\n"))).is_err());
     }
 
     /// `AnduinOS` 2.0.5's /usr/lib/os-release (the anduinos2 guest's ISO,

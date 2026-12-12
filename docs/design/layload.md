@@ -469,6 +469,12 @@ efivarfs bound in):
      `(lvmid/VG-UUID/LV-UUID)` when /boot/grub is on LVM (Gentoo's
      Thinkpad).  On Gentoo through shim it refuses: it would write an
      unsigned GRUB over the signed one.
+     On Debian's family, a source whose ESP had no fallback loader (its
+     inventory whole, under 500 files, with no `EFI/BOOT/BOOTX64.EFI`;
+     TUXEDO OS, whose installer's `--removable` grub-install fails,
+     docs/design/tuxedo.md) gets none: Ubuntu's 2.12 writes it by default,
+     so `grub-install` runs with `--no-extra-removable` when the restored
+     one's `--help` lists it, else as it is.
      The ID keeps its case (BigLinux's `\EFI\BigLinux`).  On BigLinux with
      /boot on btrfs, `btrfs filesystem defragment --nocomp -r` of /boot
      and /usr/share/grub follows, as its installer's `btrfs-fix` does, so

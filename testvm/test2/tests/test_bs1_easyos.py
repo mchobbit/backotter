@@ -177,15 +177,16 @@ class Layout(Common):
 
     def test_reads_boot_easyos(self):
         r = self.run_layout(layout())
-        self.assertEqual(r.stdout, "/mnt/nvme0n1p2\teasyos\tno\n", r.stderr)
+        self.assertEqual(r.stdout, "/mnt/nvme0n1p2\teasyos\tno\tyes\n", r.stderr)
         r = self.run_layout(layout(at="/mnt/sda2", lost_found=True))
-        self.assertEqual(r.stdout, "/mnt/sda2\teasyos\tyes\n", r.stderr)
+        self.assertEqual(r.stdout, "/mnt/sda2\teasyos\tyes\tyes\n", r.stderr)
         lay = layout()
         del lay["boot"]["easyos"]["wkg"]
-        self.assertEqual(self.run_layout(lay).stdout, "/mnt/nvme0n1p2\teasyos\t-\n")
+        self.assertEqual(self.run_layout(lay).stdout, "/mnt/nvme0n1p2\teasyos\t-\t-\n")
         lay = layout()
         lay["boot"]["easyos"]["wkg_dir"] = ""
-        self.assertEqual(self.run_layout(lay).stdout, "/mnt/nvme0n1p2\t.\tno\n")
+        lay["boot"]["easyos"]["wkg"]["fsckme_flg"] = False
+        self.assertEqual(self.run_layout(lay).stdout, "/mnt/nvme0n1p2\t.\tno\tno\n")
 
     def test_nothing_else(self):
         self.assertEqual(self.run_layout({"storage": {}, "boot": {"puppy": {}}}).stdout, "")
@@ -467,6 +468,40 @@ class Adopt(Base):
         self.assertIn("exit 0", block)
         for word in ("pkg_install", "set_hostname", "open_firewall"):
             self.assertNotIn(word, block)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class FsckLostFound(Common):
+    """bs1-common's easyos_fsck_lost_found: e2fsck's lost+found (empty,
+    0700, 0:0, one block), not mke2fs's (16 KiB) nor anything else; and
+    bs1-verify takes it only when the snapshot carried .fsckme.flg."""
+
+    def run_check(self, stat_out, entries=()):
+        lf = self.t / "wkg/lost+found"
+        lf.mkdir(parents=True)
+        for e in entries:
+            (lf / e).write_text("")
+        exe(self.bin / "stat", f'#!/bin/sh\n[ "$1" = -f ] && {{ echo 4096; exit 0; }}\necho "{stat_out}"\n')
+        return self.bash(self.common("easyos_fsck_lost_found") + f'easyos_fsck_lost_found "{self.t}/wkg" && echo fsck')
+
+    def test_e2fsck_made(self):
+        self.assertEqual(self.run_check("700 0 0 4096").stdout, "fsck\n")
+
+    def test_not_e2fsck_made(self):
+        for out, entries in (("700 0 0 16384", ()), ("755 0 0 4096", ()), ("700 1000 0 4096", ()), ("700 0 0 4096", ("x",))):
+            with self.subTest(out=out, entries=entries):
+                self.assertEqual(self.run_check(out, entries).stdout, "")
+                import shutil
+                shutil.rmtree(self.t / "wkg")
+
+    def test_verify_takes_it_only_with_the_flag(self):
+        t = VERIFY.read_text()
+        a = t.index("if is_easyos; then\n    eo_at=$(root_mount)")
+        block = t[a:t.index("elif is_puppy; then", a)]
+        self.assertIn('read -r _ _ eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json")', block)
+        self.assertIn('if [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found', block)
+        self.assertIn('easyos_fsck_lost_found "$eo_at"', block)
+        self.assertIn('test ! -e "$eo_at/lost+found"', block)
 
 
 class Qemu(Base):

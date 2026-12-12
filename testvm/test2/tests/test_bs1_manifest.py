@@ -1534,6 +1534,55 @@ class EasyosChurn(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("EasyOS: the session's upper (mnt/sda2/easyos/.session/session1)", out)
 
+    def remade(self, rel, content=None):
+        # Written again at a boot: the same bytes (or CONTENT), a new mtime.
+        def change():
+            self.boot()
+            self.rewrite(f"{self.UP}/{rel}", content if content is not None else f"{rel} old\n")
+        return self.compare(change)
+
+    def test_boot_copies_with_new_times(self):
+        # 15prepare-switch's copies from the initrd and rc.sysinit's and
+        # 11hardware-profiling's files: the same bytes, new times.
+        for rel in M.EASYOS_REMADE:
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+        rc, out = self.compare(lambda: (self.boot(), [self.rewrite(f"{self.UP}/{r}", f"{r} old\n") for r in M.EASYOS_REMADE]))
+        self.assertEqual(rc, 0, out)
+        self.setUp()
+        for rel in ("usr/sbin/hwclock", "etc/issue"):
+            with self.subTest(rel=rel):
+                put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+                rc, out = self.remade(rel, "other bytes\n")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {self.UP}/{rel}", out)
+                self.setUp()
+        # Outside the upper, the same names are held.
+        put(self.root, f"{self.WD}/etc/issue", "old\n")
+        rc, out = self.compare(lambda: (self.boot(), self.rewrite(f"{self.WD}/etc/issue", "old\n")))
+        self.assertEqual(rc, 1, out)
+
+    def test_xwin_log(self):
+        put(self.root, f"{self.WD}/sfs/settings/xwin.log", "1\n")
+        rc, out = self.compare(lambda: (self.boot(), self.rewrite(f"{self.WD}/sfs/settings/xwin.log", "2\nvirtio_gpu\n")))
+        self.assertEqual(rc, 0, out)
+
+    def test_lost_found_after_the_running_flag(self):
+        # The snapshot held .fsckme.flg: e2fsck's lost+found at the restored
+        # first boot is expected; anything in it is not.
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        rc, out = self.compare(lambda: (self.boot(), (self.root / self.PART / "lost+found").mkdir()))
+        self.assertEqual(rc, 0, out)
+        self.setUp()
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        rc, out = self.compare(lambda: (self.boot(), put(self.root, f"{self.PART}/lost+found/#12", "")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PART}/lost+found/#12", out)
+
+    def test_lost_found_without_the_flag(self):
+        rc, out = self.compare(lambda: (self.boot(), (self.root / self.PART / "lost+found").mkdir()))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PART}/lost+found", out)
+
     def test_rules(self):
         rows = {self.UP: ["40755"], "run/easyos/esp": ["40755"], "mnt/x/.session/session1": ["40755"],
                 "mnt/x/a/b/.session/session1": ["40755"], "mnt/y/easyos/.session/session1": ["100644"]}

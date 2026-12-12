@@ -431,8 +431,20 @@ check "the same swap is in use" swap_same
 if is_easyos; then
     eo_at=$(root_mount)
     check "the restore's log is on the restored working partition ($eo_at/bko-holt)" test -d "$eo_at/bko-holt"
-    if [[ $(easyos_layout "$RUN/layout.json" | cut -f3) == no ]]; then
-        check "the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+    IFS=$'\t' read -r _ _ eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json") || true
+    if [[ ${eo_lf:-} == no ]]; then
+        if [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found && ! -L $eo_at/lost+found ]]; then
+            # The live snapshot holds rc.sysinit's running flag, so EasyOS's
+            # initrd took the restored disk's first boot for one after an
+            # improper shutdown (init: .fsckme.flg -> /sbin/fscheck, e2fsck
+            # -p -f), and e2fsck's pass 3 made /lost+found ("not found.
+            # CREATED."), as the source's own boot after a power cut would.
+            # That one is e2fsck's: empty, 0700, root's, one block (mke2fs's
+            # has 16 KiB, and load removed it).
+            check "the working partition's lost+found is e2fsck's, made at the restored first boot (the snapshot carried EasyOS's running flag .fsckme.flg, so its initrd ran e2fsck -p -f): $(easyos_fsck_said "$eo_at")" easyos_fsck_lost_found "$eo_at"
+        else
+            check "the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        fi
     fi
 elif is_puppy; then
     check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"

@@ -630,6 +630,23 @@ def puppy_rules(uppers):
 #     .session/tempwork, overlayfs's work directory, which the initrd
 #     empties at each boot and load restores empty (holt's
 #     easyos_restore_globs), and .tempwork;
+#   - from the first bs1-qemu run (czerny, 2026-12-12, the easyos guest):
+#     what the initrd's 15prepare-switch copies into the session at each
+#     boot from the initrd (cp -a --remove-destination: hwclock, dialog,
+#     sg_vpd, capsh), and what rc.sysinit writes again at each boot
+#     (etc/issue from DISTRO_NAME and uname; usr/local/bin/defaultconnect,
+#     "exec nm-setup") and 11hardware-profiling's
+#     etc/modprobe.d/ModprobeHardwareProfile (the video and audio PCI ids):
+#     the same bytes on the same machine, with new times (EASYOS_REMADE:
+#     REMADE's rule, in the upper only); and xwin's sfs/settings/xwin.log,
+#     which X's start writes anew (EASYOS_IN_WD);
+# Added only when the baseline has the working directory's .fsckme.flg
+# (EASYOS_FSCK_LF): the working partition's lost+found.  A live snapshot
+# always holds that running flag, so the restored disk's first boot is to
+# EasyOS's initrd one after an improper shutdown: init runs /sbin/fscheck,
+# e2fsck -p -f, whose pass 3 makes the lost+found the source's ext4 never
+# had (load removed mke2fs's).  bs1-verify checks it is e2fsck's (empty,
+# 0700, one block).  Only the directory: anything in it is a difference.
 # Added or changed only (EASYOS_ADDED): load's log beside the working
 # directory (mnt/NAME/bko-holt), as Puppy's; root/.gnupg (05first-boot-extra
 # makes it at a first boot); releases/ (written at a version change or a
@@ -643,7 +660,10 @@ EASYOS_IN_UPPER = ["etc/rc.d/PUPSTATE", "files", "etc/mtab", "var/service", "mnt
                    "etc/pam.d", "etc/pam.d/*", "etc/pam.conf", "etc/keymap", "etc/codepage", "etc/clock",
                    "etc/machine-id", "var/lib/dbus/machine-id", "root/.Xauthority", "tmp", "run/*"]
 EASYOS_IN_WD = [".fsckme.flg", ".easyos-bootcnt", "sfs/settings/initrd/*", ".syslogd.log", ".syslogd.log.bak1",
-                ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*"]
+                ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*",
+                "sfs/settings/xwin.log"]
+EASYOS_REMADE = ["usr/sbin/hwclock", "usr/bin/dialog", "usr/bin/sg_vpd", "usr/sbin/capsh", "etc/issue",
+                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile"]
 EASYOS_ADDED_WD = ["releases", "releases/*"]
 EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*"]
 
@@ -656,9 +676,11 @@ def easyos_uppers(rows):
     return sorted(rel for rel, r in rows.items() if EASYOS_UPPER.fullmatch(rel) and stat.S_ISDIR(int(r[0], 8)))
 
 
-def easyos_rules(uppers):
+def easyos_rules(uppers, rows=None):
     """The boot's churn on EasyOS, and what only a boot or a restore adds or
-    changes, as patterns of the tree's own paths: (EXPECTED, ADDED)."""
+    changes, as patterns of the tree's own paths: (EXPECTED, ADDED).  ROWS,
+    the baseline's: its working directory's .fsckme.flg lets the
+    partition's lost+found be added (EASYOS_FSCK_LF)."""
     pats, added = [], []
     for u in uppers:
         m = EASYOS_UPPER.fullmatch(u)
@@ -666,6 +688,8 @@ def easyos_rules(uppers):
         e = glob.escape(u)
         pats += [f"{e}/{p}" for p in EASYOS_IN_UPPER] + [f"{wd}{p}" for p in EASYOS_IN_WD]
         added += [f"{part}/bko-holt", f"{part}/bko-holt/*"] + [f"{wd}{p}" for p in EASYOS_ADDED_WD] + [f"{e}/{p}" for p in EASYOS_ADDED_UPPER]
+        if rows is not None and f"{m.group(1)}/{m.group(2)}.fsckme.flg" in rows:
+            added.append(f"{part}/lost+found")
     return sorted(set(pats)), sorted(set(added))
 
 
@@ -2269,12 +2293,15 @@ def compare(old_path, new_path, reformatted=False):
         print(f"Puppy: the save folder's upper ({' '.join(pup)}) matched as /; the rest of the frugal install's partition and "
               f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added or changed by the restore: {' '.join(pup_added)}")
     eos = easyos_uppers(old)
+    eos_remade = []
     if eos:
-        eos_expected, eos_added = easyos_rules(eos)
+        eos_expected, eos_added = easyos_rules(eos, old)
+        eos_remade = EASYOS_REMADE
         print(f"EasyOS: the session's upper ({' '.join(eos)}) matched as /; the rest of the working partition and the FAT "
-              f"compared with no exception; a boot's own: {' '.join(eos_expected)}; added or changed only: {' '.join(eos_added)}")
+              f"compared with no exception; a boot's own: {' '.join(eos_expected)}; written again at each boot with the same bytes "
+              f"(in the upper): {' '.join(eos_remade)}; added or changed only: {' '.join(eos_added)}")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
                                                                 steamos, puppy=pup))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])

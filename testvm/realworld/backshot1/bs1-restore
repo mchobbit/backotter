@@ -488,7 +488,7 @@ fi
 # the source's working partition had no lost+found at its root
 # (boot.easyos.wkg.root_lost_found), load's mount stage removed mke2fs's:
 # one there now is a difference, named.
-IFS=$'\t' read -r eo_at eo_dir eo_lf < <(easyos_layout "$RUN/layout.json") || true
+IFS=$'\t' read -r eo_at eo_dir eo_lf _ < <(easyos_layout "$RUN/layout.json") || true
 if [[ -n ${eo_at:-} ]]; then
     [[ $eo_dir != . ]] || eo_dir=
     eo_work="${eo_at#/}/${eo_dir:+$eo_dir/}.session/tempwork/"

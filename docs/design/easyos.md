@@ -332,6 +332,33 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
   (CONFIG, dmesg.early, keymap.*), rc.sysinit's `.syslogd.log*` and
   timeout logs, `.session/tempwork/*`, `.tempwork/*`. Added or changed
   only: `mnt/NAME/bko-holt`, `root/.gnupg`, `releases/`.
+- From the second bs1-qemu run (czerny, 2026-12-12; adopt, backup,
+  restore and the restored boot passed, bs1-verify failed two checks):
+  - lost+found at the restored working partition's root, after its first
+    boot. Cause, from the initrd: a live snapshot always holds
+    `easyos/.fsckme.flg` (rc.sysinit writes it at each boot, rc.shutdown
+    removes it), load restores it, and init (line 318) then takes the
+    restored first boot for one after an improper shutdown:
+    `/sbin/fscheck` runs `e2fsck -p -f`, whose pass 3 makes the missing
+    lost+found ("/lost+found not found.  CREATED.", shown with a local
+    ext4: 0700, root's, one block, where mke2fs's has 16 KiB). HoltTest1
+    compared the disk before booting it, so it never saw this. The source
+    gets one too after any unclean shutdown. bs1-verify now takes a
+    lost+found only when the layout says the snapshot had the flag
+    (`fsckme_flg`) and it is e2fsck's (empty, 0700, 0:0, one block),
+    and says the file system's last check and mount count; bs1-manifest
+    allows the directory alone, added, only when the baseline has the
+    flag. Not changed (restore output, the user's call): load could leave
+    the running flag out, so that the restored first boot runs no fsck
+    and the partition stays without lost+found, as the source's.
+  - Written again at each boot with the same bytes and new times, in the
+    upper (bs1-manifest's EASYOS_REMADE): the initrd's 15prepare-switch
+    copies hwclock, dialog, sg_vpd and capsh from the initrd (`cp -a
+    --remove-destination`); rc.sysinit writes etc/issue and
+    usr/local/bin/defaultconnect; 11hardware-profiling writes
+    etc/modprobe.d/ModprobeHardwareProfile (the PCI ids of the video and
+    audio devices). X's start rewrites `sfs/settings/xwin.log`
+    (EASYOS_IN_WD).
 - bs1-restore: the diff's removals under the layout's
   `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
   `lost+found` at the restored working partition's root where

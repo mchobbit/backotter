@@ -485,7 +485,7 @@ if [[ ${1:-} == --preflight ]]; then
         say "phase 1 mounts the ESP read-only under $RO_MOUNTS, as the layout's mount hint says: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
     fi
     if is_easyos; then
-        IFS=$'\t' read -r eo_at eo_dir eo_lf < <(easyos_layout "$tmp") || true
+        IFS=$'\t' read -r eo_at eo_dir eo_lf _ < <(easyos_layout "$tmp") || true
         [[ -n ${eo_at:-} ]] || { rm -f "$tmp"; die "EasyOS: bko-holt dump's layout has no boot.easyos working partition (a bko-holt without EasyOS support?)"; }
         say "EasyOS $(sed -n "s/^DISTRO_VERSION=//p" "$EASYOS_SPECS" | tr -d "\"'"): the session is written straight to the disk; the tree is the working partition at $eo_at (working directory $eo_dir, lost+found at its root: $eo_lf) and the FAT ($EASYOS_ESP_AT), never the merged /"
         (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }

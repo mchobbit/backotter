@@ -371,11 +371,13 @@ easyos_session_check() {
         { echo "EasyOS: the overlay at / has its upper at ${upper:-nothing}, not $want: the session isn't written straight to the disk (zram mode, or a layout bko-holt doesn't know), so the disk isn't the running system"; return 1; }
 }
 # easyos_layout LAYOUT: boot.easyos's working partition as the dump has it,
-# "WKG_AT<tab>WKG_DIR<tab>LOST_FOUND": its path in the tree (/mnt/NAME), the
-# working directory (easyos; "." for the partition's root: a tab is IFS
-# white space, so an empty field would vanish in read), and whether the partition's root had a
-# lost+found (yes, no, or - for a dump that doesn't say).  Nothing for a
-# layout without boot.easyos, or with a path load wouldn't make.
+# "WKG_AT<tab>WKG_DIR<tab>LOST_FOUND<tab>FSCKME": its path in the tree
+# (/mnt/NAME), the working directory (easyos; "." for the partition's root:
+# a tab is IFS white space, so an empty field would vanish in read), whether
+# the partition's root had a lost+found, and whether the working directory
+# had .fsckme.flg, rc.sysinit's running flag (each yes, no, or - for a dump
+# that doesn't say).  Nothing for a layout without boot.easyos, or with a
+# path load wouldn't make.
 easyos_layout() {
     python3 - "$1" <<'PY' 2>/dev/null
 import json, re, sys
@@ -384,10 +386,25 @@ if isinstance(e, dict):
     at, d = e.get("wkg_at"), e.get("wkg_dir")
     d = d if isinstance(d, str) else ""
     w = e.get("wkg") if isinstance(e.get("wkg"), dict) else {}
-    lf = w.get("root_lost_found")
+    yn = lambda v: "-" if not isinstance(v, bool) else "yes" if v else "no"
     if isinstance(at, str) and re.fullmatch(r"/mnt/[A-Za-z0-9_-]+", at) and all(p not in ("", ".", "..") for p in d.split("/") if d):
-        print(f"{at}\t{d or '.'}\t{'-' if not isinstance(lf, bool) else 'yes' if lf else 'no'}")
+        print(f"{at}\t{d or '.'}\t{yn(w.get('root_lost_found'))}\t{yn(w.get('fsckme_flg'))}")
 PY
+}
+# easyos_fsck_lost_found AT: whether AT/lost+found is what e2fsck's pass 3
+# makes when the root has none: a directory, not a link, empty, mode 0700,
+# 0:0, one block of the file system (mke2fs's is 16 KiB).  easyos_fsck_said
+# AT: what says so, and the file system's last check and mount count.
+easyos_fsck_lost_found() {
+    local lf=$1/lost+found
+    [[ -d $lf && ! -L $lf && -z $(ls -A "$lf") ]] || return 1
+    [[ $(stat -c '%a %u %g %s' "$lf") == "700 0 0 $(stat -f -c %S "$1")" ]]
+}
+easyos_fsck_said() {
+    local dev
+    dev=$(findmnt -nro SOURCE -M "$1" 2>/dev/null) || dev=
+    printf 'lost+found %s, block size %s' "$(stat -c '%a %u:%g %s' "$1/lost+found" 2>/dev/null || echo none)" "$(stat -f -c %S "$1" 2>/dev/null || echo ?)"
+    [[ -z $dev ]] || printf '; %s' "$(dumpe2fs -h "$dev" 2>/dev/null | sed -n 's/^\(Last checked\|Mount count\): *\(.*\)/\1 \2/p' | paste -sd ';' -)"
 }
 root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }

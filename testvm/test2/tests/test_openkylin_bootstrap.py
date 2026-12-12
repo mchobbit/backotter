@@ -18,6 +18,7 @@ root, no disk: the script stops at its root check."""
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -641,18 +642,107 @@ module       : sm4_aesni_avx_x86_64
 type         : skcipher
 """
 
+# cryptsetup 2.8's own output, from its format strings (src/cryptsetup.c
+# action_status; lib/luks2's hdr_dump, luks2_keyslot_dump and the pbkdf2
+# digest's dump), for a 32 MiB file formatted as sm4_use does.  status's
+# "keysize: %d [bits]" is the line rehearsal three's check misread.
+STATUS_28 = """/dev/mapper/{name} is active.
+  type:    LUKS2
+  cipher:  {cipher}
+  keysize: {bits} [bits]
+  key location: keyring
+  device:  /dev/loop0
+  loop:    /tmp/bko-openkylin-sm4/vol
+  sector size:  512 [bytes]
+  offset:  32768 [512-byte units] (16777216 [bytes])
+  size:    32768 [512-byte units] (16777216 [bytes])
+  mode:    read/write
+"""
+# cryptsetup 2.6 and older: "keysize: %d bits".
+STATUS_26 = """/dev/mapper/{name} is active.
+  type:    LUKS2
+  cipher:  {cipher}
+  keysize: {bits} bits
+  key location: keyring
+  device:  /dev/loop0
+  sector size:  512
+  offset:  32768 sectors
+  size:    32768 sectors
+  mode:    read/write
+"""
+LUKSDUMP_28 = """LUKS header information
+Version:       \t2
+Epoch:         \t3
+Metadata area: \t16384 [bytes]
+Keyslots area: \t16744448 [bytes]
+UUID:          \t0f3c1e0a-5a7d-4f53-9d0e-3c3b1b6f8e21
+Label:         \t(no label)
+Subsystem:     \t(no subsystem)
+Flags:       \t(no flags)
+
+Data segments:
+  0: crypt
+\toffset: 16777216 [bytes]
+\tlength: (whole device)
+\tcipher: {cipher}
+\tsector: 512 [bytes]
+
+Keyslots:
+  0: luks2
+\tKey:        {bits} bits
+\tPriority:   normal
+\tCipher:     {cipher}
+\tCipher key: {bits} bits
+\tPBKDF:      pbkdf2
+\tHash:       sha256
+\tIterations: 1000
+\tSalt:       5e 1f 0a 77 c2 93 4d 6b 8e 01 f4 3a 9c 2d 7b 60 
+\t            a4 18 e3 5f 02 bb 71 c9 3e 8d 46 1a f0 95 27 dc 
+\tAF stripes: 4000
+\tAF hash:    sha256
+\tArea offset:32768 [bytes]
+\tArea length:131072 [bytes]
+\tDigest ID:  0
+Tokens:
+Digests:
+  0: pbkdf2
+\tHash:       sha256
+\tIterations: 1000
+\tSalt:       c7 3b 90 1e 4f a2 68 d5 0c 77 e9 14 b3 5a 82 f6 
+\t            19 6e d0 2b 85 c4 3f 7a e1 08 9b 56 2d f3 a0 4c 
+\tDigest:     d2 49 0f 8a 63 b7 1c e5 30 9e 74 a8 05 dd 6b 12 
+\t            8f 23 c6 59 ea 04 b1 7d 96 3a 5f c0 28 e7 41 bd 
+"""
+# Salt and Digest bytes above: what a failure must never echo.
+DUMP_SECRETS = ("5e 1f 0a 77", "c7 3b 90 1e", "d2 49 0f 8a", "Salt", "Digest:")
+# luksFormat --debug's lines that say which crypto did the keyslot:
+# cryptsetup 2.8.7 with AF_ALG refused (its storage wrapper falls back to
+# dm-crypt as root), and 2.8.4's format-time check falling back the same
+# way before its keyslot, which has no fallback.
+DEBUG_287_DMCRYPT = ("# Running command luksFormat.\n# Failed to initialize userspace block cipher.\n"
+                     "# Using temporary dmcrypt to access data.\n# Failed to initialize userspace block cipher.\n"
+                     "# Using temporary dmcrypt to access data.\n# Releasing crypt device vol context.\n")
+DEBUG_284_REFUSED = ("# Running command luksFormat.\n# Checking if cipher sm4-xts-plain64 is usable.\n"
+                     "# Userspace crypto wrapper cannot use sm4-xts-plain64 (-2).\n"
+                     "# Updating keyslot area [0x8000].\n")
+
 # cryptsetup and dd for sm4_use, unprivileged: cryptsetup logs its verb and
-# prints luksDump's and status's lines (their ciphers and key sizes from
-# STUB_DUMP_* / STUB_STATUS_*), fails a verb in STUB_FAIL; dd keeps what is
-# written to /dev/mapper/* in a file and reads it back (STUB_CORRUPT: not).
+# prints luksDump's and status's lines (cryptsetup 2.8's, their ciphers and
+# key sizes from STUB_DUMP_* / STUB_STATUS_*; STUB_STATUS_OLD: 2.6's
+# status), with --debug its STUB_DEBUG lines (stderr), fails a verb in
+# STUB_FAIL; dd keeps what is written to /dev/mapper/* in a file and reads
+# it back (STUB_CORRUPT: not).
 CRYPTSETUP_STUB = r"""#!/bin/bash
 echo "cryptsetup $*" >>"$STUB_LOG"
 v=$1
 for a; do case $a in luksFormat|luksDump|open|status|close) v=$a ;; esac; done
+for a; do [[ $a != --debug ]] || printf '%b' "${STUB_DEBUG:-# Running command $v.\n}" >&2; done
 if [[ $v == "${STUB_FAIL:-}" ]]; then echo "Cannot use sm4-xts-plain64 cipher for keyslot encryption." >&2; exit 1; fi
 case $v in
-    luksDump) printf 'LUKS header information\nVersion:       \t2\nData segments:\n  0: crypt\n\tcipher: %s\n\nKeyslots:\n  0: luks2\n\tKey:        %s bits\n' "${STUB_DUMP_CIPHER:-sm4-xts-plain64}" "${STUB_DUMP_BITS:-256}" ;;
-    status) printf '/dev/mapper/%s is active.\n  type:    LUKS2\n  cipher:  %s\n  keysize: %s bits\n' "${@: -1}" "${STUB_STATUS_CIPHER:-sm4-xts-plain64}" "${STUB_STATUS_BITS:-256}" ;;
+    luksDump) printf '%s' "$STUB_DUMP_TEXT" ;;
+    status) if [[ -n ${STUB_STATUS_OLD:-} ]]; then t=$STUB_STATUS_26; else t=$STUB_STATUS_28; fi
+            t=${t//\{name\}/${@: -1}}; t=${t//\{cipher\}/${STUB_STATUS_CIPHER:-sm4-xts-plain64}}
+            printf '%s' "${t//\{bits\}/${STUB_STATUS_BITS:-256}}" ;;
 esac
 exit 0
 """
@@ -698,7 +788,10 @@ class Sm4(Base):
             (d / "bin" / name).write_text(code)
             (d / "bin" / name).chmod(0o755)
         (d / "log").write_text("")
-        exports = "".join(f"export {k}={v}\n" for k, v in env.items())
+        dump = LUKSDUMP_28.format(cipher=env.pop("STUB_DUMP_CIPHER", "sm4-xts-plain64"),
+                                  bits=env.pop("STUB_DUMP_BITS", "256"))
+        env = {"STUB_DUMP_TEXT": dump, "STUB_STATUS_28": STATUS_28, "STUB_STATUS_26": STATUS_26, **env}
+        exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
         body = (f"export STUB_DIR={d} STUB_LOG={d}/log PATH={d}/bin:$PATH\n{exports}"
                 f"CIPHER={pinned('CIPHER')} KEY_BITS={pinned('KEY_BITS')}\n"
                 + function("sm4_use") + f"sm4_use {d}/scratch\n")
@@ -708,27 +801,54 @@ class Sm4(Base):
     def test_works(self):
         rc, out, log = self.sm4_use()
         self.assertEqual(rc, 0, out)
-        self.assertEqual([x.split()[1] if x.split()[1] != "-q" else "luksFormat" for x in log],
-                         ["luksFormat", "luksDump", "open", "status", "close"])
-        self.assertIn("luksFormat -q --type luks2 -c sm4-xts-plain64 -h sha256 -s 256 ", log[0])
+        self.assertEqual([x.split()[1] for x in log], ["--debug", "luksDump", "open", "status", "close"])
+        self.assertIn("cryptsetup --debug luksFormat -q --type luks2 -c sm4-xts-plain64 -h sha256 -s 256 ", log[0])
         self.assertIn("--key-file key vol", log[0])
+        # Nothing to say when no fallback line was logged.
+        self.assertEqual(out, "")
+
+    def test_status_formats(self):
+        # cryptsetup 2.8's "keysize: 256 [bits]" (rehearsal three's rescue,
+        # 2.8.7, and the live root's 2.8.4) and 2.6's "keysize: 256 bits".
+        for env in ({}, {"STUB_STATUS_OLD": "1"}):
+            rc, out, _ = self.sm4_use(**env)
+            self.assertEqual(rc, 0, (env, out))
+
+    def test_keyslot_crypto_said(self):
+        # Which crypto did the keyslot, from luksFormat's --debug, once each.
+        rc, out, _ = self.sm4_use(STUB_DEBUG=DEBUG_287_DMCRYPT)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines(), ["keyslot crypto: Failed to initialize userspace block cipher.",
+                                            "keyslot crypto: Using temporary dmcrypt to access data."])
+        rc, out, _ = self.sm4_use(STUB_DEBUG=DEBUG_284_REFUSED, STUB_FAIL="luksFormat")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Userspace crypto wrapper cannot use sm4-xts-plain64 (-2).", out)
+        self.assertIn("Cannot use sm4-xts-plain64 cipher for keyslot encryption.", out)
 
     def test_keyslot_cipher_refused(self):
         # The rehearsal's failure: luksFormat can't encrypt its keyslot.
         rc, out, log = self.sm4_use(STUB_FAIL="luksFormat")
         self.assertNotEqual(rc, 0)
         self.assertIn("Cannot use sm4-xts-plain64 cipher for keyslot encryption.", out)
-        # Again with --debug, to say which crypto it tried; nothing opened.
-        self.assertEqual(len(log), 2)
-        self.assertTrue(log[1].startswith("cryptsetup --debug luksFormat -q --type luks2 -c sm4-xts-plain64 "), log)
+        # Run once, with --debug, which says which crypto it tried; nothing opened.
+        self.assertEqual(len(log), 1)
+        self.assertTrue(log[0].startswith("cryptsetup --debug luksFormat -q --type luks2 -c sm4-xts-plain64 "), log)
         self.assertIn("-- cryptsetup --debug luksFormat", out)
 
     def test_not_the_cipher(self):
         rc, out, log = self.sm4_use(STUB_DUMP_CIPHER="aes-xts-plain64")
         self.assertNotEqual(rc, 0)
         self.assertIn("luksDump: no cipher sm4-xts-plain64", out)
+        # The cipher and key-size lines it read, nothing else of the header.
+        self.assertIn("    | \tcipher: aes-xts-plain64", out)
+        self.assertIn("    | \tCipher key: 256 bits", out)
+        for s in DUMP_SECRETS + ("UUID", "Area offset"):
+            self.assertNotIn(s, out)
         rc, out, _ = self.sm4_use(STUB_DUMP_BITS="512")
         self.assertIn("luksDump: no 256-bit key", out)
+        self.assertIn("    | \tKey:        512 bits", out)
+        for s in DUMP_SECRETS:
+            self.assertNotIn(s, out)
 
     def test_mapping_closed_on_failure(self):
         for env, want in (({"STUB_STATUS_CIPHER": "aes-xts-plain64"}, "the mapping isn't sm4-xts-plain64"),
@@ -739,12 +859,29 @@ class Sm4(Base):
             self.assertNotEqual(rc, 0, env)
             self.assertIn(want, out)
             self.assertTrue(log[-1].startswith("cryptsetup close bko-okylin-sm4-"), (env, log))
+        # A failed status check prints every status line it read.
+        rc, out, _ = self.sm4_use(STUB_STATUS_BITS="512")
+        self.assertIn("    |   keysize: 512 [bits]", out)
+        self.assertIn("    |   key location: keyring", out)
+        self.assertIn("    |   cipher:  sm4-xts-plain64", out)
+
+    def test_af_alg_note(self):
+        note = function("af_alg_note")
+        for value, want in (("", "a kernel before 7.3"), ("0", "unrestricted"),
+                            ("1", "no xts(sm4)"), ("2", "AF_ALG off")):
+            rc, out, _ = self.sh(f"CIPHER={pinned('CIPHER')}\n" + note + f"af_alg_note '{value}'")
+            self.assertEqual(rc, 0)
+            self.assertIn(want, out, value)
+        self.assertIn("no dm-crypt fallback before 2.8.7", self.sh(f"CIPHER={pinned('CIPHER')}\n" + note + "af_alg_note 1")[1])
 
     def test_preflight(self):
         pre = TEXT[TEXT.index("# --- Arguments ---"):TEXT.index('step "checking $(basename "$ISO")"')]
         self.assertRegex(pre, r"for m in [^;]*\baf_alg algif_skcipher sm4_generic; do modprobe")
         self.assertIn("sm4=$(kernel_sm4 </proc/crypto) ||", pre)
         self.assertIn('out=$(sm4_use "$sm4_dir") || rc=$?', pre)
+        # af_alg_restrict is read and said, never written.
+        self.assertIn('af_alg_note "$af_alg_restrict"', pre)
+        self.assertNotRegex(TEXT, r">\s*/proc/sys/crypto/af_alg_restrict|sysctl\b")
         self.assertNotIn("grep -qw sm4", TEXT)
         self.assertNotIn("modprobe sm4 ", TEXT)
         # The live root's cryptsetup too, before the erase.

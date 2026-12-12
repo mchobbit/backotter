@@ -251,10 +251,24 @@ in /proc/crypto: **sm4-xts-plain64, 256-bit key, sha256**, LUKS2
 The live root's cryptsetup 2.8.4 uses OpenSSL 3.5.5, which gives it no
 SM4-XTS: run on Chopin (Debian 7.2.12, no SM4 in its kernel),
 `cryptsetup benchmark -c sm4-xts-plain64 -s 256` says "Cannot initialize
-cipher sm4, mode xts" while aes-xts works. So SM4 is the kernel's: the
-keyslot encryption of luksFormat (`luks2_encrypt_to_storage` ->
-`crypt_storage_wrapper_init`) goes to AF_ALG `xts(sm4)`, or as root to a
-temporary dm-crypt mapping, and the volume to dm-crypt. `xts(sm4)` takes its
+cipher sm4, mode xts" while aes-xts works (its OpenSSL backend asks for
+`sm4-128-xts`, a name OpenSSL doesn't have; OpenSSL's own is `SM4-XTS`).
+So SM4 is the kernel's, and how luksFormat reaches it depends on the
+version (read from cryptsetup's source, tags v2.8.4 and v2.8.7):
+
+- 2.8.4 (the live root's): the format-time check (`LUKS_check_cipher` ->
+  `LUKS_decrypt_from_storage`) tries OpenSSL, then AF_ALG `xts(sm4)`, and
+  on ENOENT or ENOTSUP a temporary dm-crypt mapping. The keyslot itself
+  (`luks2_encrypt_to_storage`, built with `ENABLE_AF_ALG`) is encrypted by
+  `crypt_storage_init` only: OpenSSL, then AF_ALG, **no dm-crypt fallback**;
+  its failure is "Cannot use %s-%s cipher for keyslot encryption."
+- 2.8.7 (the rescue's): the keyslot goes through `crypt_storage_wrapper_init`,
+  which falls back to a temporary dm-crypt mapping as root (its release
+  notes: AF_ALG is being deprecated in the kernel). `--debug` then says
+  "Failed to initialize userspace block cipher." and "Using temporary
+  dmcrypt to access data."
+
+The volume itself is always dm-crypt. `xts(sm4)` takes its
 tweak from the single-block cipher `sm4`, which only `sm4_generic` gives;
 `sm4-aesni-avx` and `-avx2` give only `ecb`, `cbc` and `ctr(sm4)`
 skciphers (they speed up the ecb half when loaded). A `grep sm4
@@ -286,18 +300,68 @@ aliases; `sm4_generic` imports the same four symbols in both. No rename, no
 merge, no AVX-only build. So the rescue image has what an sm4-xts-plain64
 volume needs, by its contents.
 
-Why luksFormat still failed is not known yet: AF_ALG `xts(sm4)` and the
-dm-crypt fallback both failed in the chroot. It can't be reproduced off the
-rescue (no x86 kernel with SM4 within reach without a QEMU run). The
-bootstrap now loads `af_alg`, `algif_skcipher` and `sm4_generic` itself,
+Third rehearsal (54a310d4): the preflight's `sm4_use` by the rescue's
+cryptsetup 2.8.7 formatted and opened the volume, then stopped at its own
+`status` check: the check wanted `keysize: 256 bits`, and cryptsetup 2.7
+and later print `keysize: 256 [bits]` (`action_status`; 2.6 and older
+printed `bits`). The script's checks (and the QEMU rehearsal's) now take
+both, and a failed check prints the lines it read (all of `status`'s; only
+luksDump's cipher and key-size lines, never salts or digests).
+
+**Why rehearsal two's luksFormat failed (inferred, until the next rehearsal
+confirms it)**: the kernel's AF_ALG restriction. Kernel 7.3 added
+`/proc/sys/crypto/af_alg_restrict`, default 1: AF_ALG binds only an
+allowlist (unprivileged: `xts(aes)`, `hctr2(aes)`, two adiantum; with
+CAP_SYS_ADMIN also `cbc`/`ctr`/`ecb` of aes and des for iwd and bluez), no
+sm4 of any kind, and refuses the rest with ENOENT; 2 refuses every AF_ALG
+socket (Eric Biggers' patch "crypto: af_alg - Add af_alg_restrict sysctl,
+defaulting to 1", LKML 2026-06; the v7.3 docs, admin-guide/sysctl/crypto).
+The rescue runs 7.3.0-11-generic, openKylin's own live kernel 7.0.0-4 (no
+such restriction). That fits every line seen:
+
+- Rehearsal two, the live root's 2.8.4: the format-time check passed (AF_ALG
+  ENOENT, then its dm-crypt fallback, which worked in the chroot), then the
+  keyslot, which has no fallback in 2.8.4, failed with exactly "Cannot use
+  sm4-xts-plain64 cipher for keyslot encryption."
+- Rehearsal three, the rescue's 2.8.7: luksFormat passed, by 2.8.7's
+  dm-crypt fallback for keyslots, not by AF_ALG.
+
+What it rules out: the chroot's setup. AF_ALG is a socket, not a file under
+`/dev`, `/sys`, `/proc` or `/run`; module autoloads (`net-pf-38` for
+`af_alg`, `algif-skcipher`, `crypto-sm4`) run the kernel's modprobe outside
+the chroot; and dm-crypt worked in it (the check's fallback made and removed
+a mapping through the rbound `/dev/mapper/control`, with `/run/udev`
+bound), so udev and `DM_DISABLE_UDEV`/`--disable-locks` don't matter.
+Rehearsal two's preflight ran `modprobe sm4_generic` first (the `modprobe
+sm4` after `||` only if that failed), and its `grep -w sm4 /proc/crypto`
+passed. `af_alg` and `algif_skcipher` weren't loaded by hand then, but an
+allowlist refusal doesn't depend on that. So no bind or module would fix
+it, and the bootstrap's chroot setup is unchanged.
+
+The bootstrap reads `af_alg_restrict` (never writes it) and logs it
+(`af_alg_note`). `sm4_use` runs luksFormat once with `--debug` and prints
+its "keyslot crypto:" lines, so the next rehearsal shows which path each
+cryptsetup took: the rescue's should say "Using temporary dmcrypt to
+access data.", and the live root's 2.8.4 should fail before the erase with
+"Userspace crypto wrapper cannot use sm4-xts-plain64 (-2)" (ENOENT) and the
+af_alg_restrict note. **To be decided by the user, not done**: the installer
+can't make p3 on a 7.3 rescue while `af_alg_restrict` is 1 or 2. The ways
+out: set it to 0 for the install and put the old value back on exit (it
+loosens a kernel hardening on the live rescue for that time); or give the
+chroot a cryptsetup of 2.8.7 or later (the installer's scripts unchanged,
+but not openKylin's own binary). The A100 is in the same place, since it
+boots the same rescue.
+
+It couldn't be reproduced off the rescue (no x86 kernel with SM4 within
+reach without a QEMU run). The bootstrap loads `af_alg`, `algif_skcipher` and `sm4_generic` itself,
 requires the `sm4` cipher in /proc/crypto (`kernel_sm4`), and makes the
 volume for real twice before touching the disk (`sm4_use`), by the rescue's
 cryptsetup and by the live root's: a LUKS2 file with `-c sm4-xts-plain64
 -h sha256 -s 256` (the keyslot step that failed), luksDump's cipher and key
 size, `cryptsetup open` (dm-crypt), `status`'s cipher and key size, 1 MiB
 written through and read back, closed. A failure refuses with cryptsetup's
-words and a failed luksFormat's `--debug` lines, so the next rehearsal says
-which path failed. Never AES: no code in the script names it (a unit test
+words and luksFormat's `--debug` lines, so the next rehearsal says which
+path failed. Never AES: no code in the script names it (a unit test
 holds that).
 
 CPUs: Chopin's Ryzen 5 5600H (Zen 3) has avx, avx2, aes and vaes, no gfni
@@ -310,8 +374,10 @@ rehearsal and the A100 are alike here.
 **Restore**: bko-holt restoring this system opens or re-creates the LUKS on
 the rescue, with the rescue's cryptsetup and kernel: `sm4_generic` (by the
 `crypto-sm4` alias), `xts` (built in) and `dm_crypt` are there, so restore
-is not blocked by the image's contents. It is proved only when the
-bootstrap's rescue-side `sm4_use` passes. **If it fails with the rescue's
+is not blocked by the image's contents. Its keyslots need no AF_ALG:
+the rescue's 2.8.7 falls back to a temporary dm-crypt mapping as root
+(inferred above; rehearsal three's rescue-side luksFormat and open passed).
+It is proved only when the bootstrap's rescue-side `sm4_use` passes whole. **If it fails with the rescue's
 own cryptsetup, that is a gap in the rescue image and blocks both the
 rehearsal and restore of SM4 volumes**: report it for the image (what
 `--debug` names; the kernel needs `CRYPTO_SM4_GENERIC`, `CRYPTO_XTS`,
@@ -361,7 +427,8 @@ them. In order:
    `sm4_generic` loaded (the live root has no modules for the rescue's
    kernel, so the installer's own modprobe can't load them; without SM4 the
    volume would be AES); the `sm4` cipher must be in /proc/crypto
-   (`kernel_sm4`). No device-mapper device may be open (do_os_prober
+   (`kernel_sm4`); `af_alg_restrict` read and logged, not changed
+   (`af_alg_note`). No device-mapper device may be open (do_os_prober
    removes them all). An sm4-xts-plain64 LUKS2 volume with a 256-bit key
    made, opened and used for real by the rescue's cryptsetup (`sm4_use`,
    above), and again by the live root's once the chroot is up, before the

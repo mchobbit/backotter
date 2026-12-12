@@ -400,7 +400,7 @@ if ((${#fails[@]} == 0)); then
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service'
         check "$MAP: LUKS2 on ${TDEV}p3 (GPT SYSROOT), sm4-xts-plain64, a 256-bit key" \
-            on root "cryptsetup status $MAP | grep -qE '^ +cipher: +sm4-xts-plain64\$' && cryptsetup status $MAP | grep -qE '^ +keysize: +256 bits\$' &&
+            on root "cryptsetup status $MAP | grep -qE '^ +cipher: +sm4-xts-plain64\$' && cryptsetup status $MAP | grep -qE '^ +keysize: +256 (\\[bits\\]|bits)\$' &&
                      test \"\$(cryptsetup luksDump /dev/${TDEV}p3 | sed -n 's/^Version:\\s*//p')\" = 2 && test \"\$(lsblk -dno PARTLABEL /dev/${TDEV}p3)\" = SYSROOT"
         check "kylin-vg's LVs root, data, backup and swap (labels SYSROOT, DATA, KYLIN-BACKUP, SWAP); the swap LV in use" \
             on root 'test "$(lvs --noheadings -o lv_name kylin-vg | tr -d " " | sort | tr "\n" " ")" = "backup data root swap " &&

@@ -174,20 +174,49 @@ kernel_sm4() {
         END { exit !ok }'
 }
 
+# af_alg_note VALUE: what /proc/sys/crypto/af_alg_restrict's VALUE (empty:
+# no such file, a kernel before 7.3) means for the installer's luksFormat.
+# From 7.3 the default 1 lets AF_ALG bind only an allowlist (xts(aes),
+# hctr2(aes), adiantum, and for CAP_SYS_ADMIN some cbc/ctr/ecb for iwd and
+# bluez; no sm4 at all) and refuses the rest with ENOENT; 2 refuses every
+# AF_ALG socket.  cryptsetup 2.8.4 (the live root's) encrypts a LUKS2
+# keyslot only by its crypto library (OpenSSL: no "sm4-128-xts") or AF_ALG,
+# with no dm-crypt fallback; 2.8.7 (the rescue's) falls back to a temporary
+# dm-crypt mapping as root.  Inferred, not yet seen on a rehearsal
+# (docs/design/openkylin.md).
+af_alg_note() {
+    case $1 in
+        "") echo "AF_ALG: no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted" ;;
+        0) echo "AF_ALG: af_alg_restrict 0: unrestricted" ;;
+        1) echo "AF_ALG: af_alg_restrict 1: only its allowlist, no xts(sm4); the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7)" ;;
+        *) echo "AF_ALG: af_alg_restrict $1: AF_ALG off; the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7)" ;;
+    esac
+}
+
 # sm4_use DIR [RUN...]: the volume 10partition-efi makes, made for real, by
 # RUN's cryptsetup (the rescue's, or the live root's by "live"): a LUKS2
 # file in DIR (as RUN sees it) with -c $CIPHER -h sha256 -s $KEY_BITS
 # (luksFormat encrypts its keyslot with that cipher: the step that fails
 # when the kernel can't), its header read back, opened (dm-crypt with that
 # cipher and key size), written through and read back, closed.  The key is
-# random, not the passphrase.  Prints cryptsetup's complaint on a failure,
-# and a failed luksFormat's --debug lines (which crypto it tried).
+# random, not the passphrase.  luksFormat runs with --debug (which never
+# prints a key): on success, its lines that say which crypto did the
+# keyslot (OpenSSL, AF_ALG, or 2.8.7's temporary dm-crypt mapping) are
+# printed as "keyslot crypto: ..."; on a failure, its last 25 lines.  A
+# failed header or status check prints the lines it read: all of status's
+# (status never shows a key), only luksDump's cipher and key-size lines.
+# The formats are cryptsetup 2.8's: src/cryptsetup.c action_status prints
+# "  cipher:  %s-%s" and "  keysize: %d [bits]" (2.6 and older "%d bits");
+# lib/luks2's header dump "\tcipher: %s" and "\tKey:        %u bits".  For
+# XTS, -s 256 is the whole key (two 128-bit halves).
 sm4_use() {
     local d=$1
     shift
     "$@" /bin/sh -c '
         set -eu
         d=$1 c=$2 k=$3 m=bko-okylin-sm4-$$
+        bits="$k (\[bits\]|bits)"
+        said() { echo "$1; it says:"; sed "s/^/    | /" "$2"; exit 1; }
         cd "$d"
         umask 077
         head -c 32 /dev/urandom >key
@@ -195,15 +224,18 @@ sm4_use() {
         truncate -s 32M vol
         f="luksFormat -q --type luks2 -c $c -h sha256 -s $k --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file key vol"
         # f unquoted: its words have no spaces in them.
-        cryptsetup $f || { echo "-- cryptsetup --debug $f:"; cryptsetup --debug $f 2>&1 | grep -vE "^# *\$" | tail -n 25; exit 1; }
+        cryptsetup --debug $f >debug 2>&1 || { echo "-- cryptsetup --debug $f:"; grep -vE "^# *\$" debug | tail -n 25; exit 1; }
+        grep -E "^# (Userspace crypto wrapper cannot use|Could not initialize userspace|Failed to initialize userspace|Using temporary dmcrypt|Dm-crypt backend failed)" debug |
+            awk "!s[\$0]++ { sub(/^# */, \"keyslot crypto: \"); print }"
         cryptsetup luksDump vol >dump
-        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" dump || { echo "luksDump: no cipher $c"; exit 1; }
-        grep -qE "^[[:space:]]+Key:[[:space:]]+$k bits\$" dump || { echo "luksDump: no $k-bit key"; exit 1; }
+        grep -E "^[[:space:]]+(cipher|Cipher|Key|Cipher key):" dump >dump.sizes || true
+        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" dump || said "luksDump: no cipher $c" dump.sizes
+        grep -qE "^[[:space:]]+Key:[[:space:]]+$bits\$" dump || said "luksDump: no $k-bit key" dump.sizes
         cryptsetup open --key-file key vol "$m"
         trap "cryptsetup close $m 2>/dev/null || true" EXIT
         cryptsetup status "$m" >status
-        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" status || { echo "cryptsetup status: the mapping isn'"'"'t $c"; exit 1; }
-        grep -qE "^[[:space:]]+keysize:[[:space:]]+$k bits\$" status || { echo "cryptsetup status: the mapping'"'"'s key isn'"'"'t $k bits"; exit 1; }
+        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" status || said "cryptsetup status: the mapping isn'"'"'t $c" status
+        grep -qE "^[[:space:]]+keysize:[[:space:]]+$bits\$" status || said "cryptsetup status: the mapping'"'"'s key isn'"'"'t $k bits" status
         dd if=data of="/dev/mapper/$m" bs=1M count=1 conv=fsync status=none
         dd if="/dev/mapper/$m" bs=1M count=1 iflag=direct status=none | cmp -s - data || { echo "what was written through the mapping doesn'"'"'t read back"; exit 1; }
         ! cmp -s -n 1048576 -i 16777216:0 vol data || { echo "the volume holds the plaintext"; exit 1; }
@@ -525,6 +557,9 @@ for m in loop squashfs overlay dm_mod dm_crypt xts af_alg algif_skcipher sm4_gen
 sm4=$(kernel_sm4 </proc/crypto) ||
     die "this kernel has no SM4 cipher (/proc/crypto${sm4:+: $(paste -sd ';' - <<<"$sm4")}; modprobe sm4_generic: $(modprobe sm4_generic 2>&1 || true)): the installer would format p3 with AES, not the $CIPHER its live kernel gives"
 echo "the kernel's SM4: $(paste -sd ';' - <<<"$sm4")"
+# Read, not changed: whether the live root's cryptsetup may use AF_ALG.
+af_alg_restrict=$(cat /proc/sys/crypto/af_alg_restrict 2>/dev/null) || af_alg_restrict=
+af_alg_note "$af_alg_restrict"
 # z.sh's do_os_prober removes every device-mapper device it finds.
 if compgen -G '/sys/block/dm-*' >/dev/null; then
     die "device-mapper devices are open ($(cd /sys/block && echo dm-*)): the installer's z.sh removes them all; close them first"
@@ -535,6 +570,7 @@ out=$(sm4_use "$sm4_dir") || rc=$?
 rm -rf "$sm4_dir"
 [[ $rc == 0 ]] || { sed 's/^/  /' <<<"$out" >&2; die "$CIPHER with a $KEY_BITS-bit key doesn't work on this kernel by the rescue's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"; }
 echo "$CIPHER, $KEY_BITS-bit key: a LUKS2 volume made, opened, written and read back by the rescue's cryptsetup"
+[[ -z $out ]] || sed 's/^/  /' <<<"$out"
 
 step "checking $(basename "$ISO")"
 [[ $(stat -c %s "$ISO") == "$ISO_BYTES" ]] || die "$ISO is $(stat -c %s "$ISO") bytes, not $ISO_BYTES"
@@ -722,13 +758,21 @@ for t in parted partprobe cryptsetup pvcreate vgcreate lvcreate mkfs.vfat mkfs.e
 done
 [[ $(live archdetect) == amd64/efi ]] || die "the live root's archdetect says $(live archdetect), not amd64/efi"
 # The same volume by the installer's own cryptsetup (2.8.4, OpenSSL), in
-# the live root, before the disk is touched.
+# the live root, before the disk is touched.  Its keyslot needs AF_ALG
+# xts(sm4) (af_alg_note): no bind or module of the chroot's changes that
+# (AF_ALG is a socket; the kernel's module autoload runs outside the chroot;
+# dm-crypt works in it, as rehearsal two's format-time check showed).
 mkdir -m 700 "$L/tmp/bko-openkylin-sm4"
 rc=0
 out=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?
 rm -rf "$L/tmp/bko-openkylin-sm4"
-[[ $rc == 0 ]] || { sed 's/^/  /' <<<"$out" >&2; die "$CIPHER with a $KEY_BITS-bit key doesn't work by the live root's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"; }
+if [[ $rc != 0 ]]; then
+    sed 's/^/  /' <<<"$out" >&2
+    case $af_alg_restrict in [1-9]*) echo "  $(af_alg_note "$af_alg_restrict"): turning it off for the install is the user's call (docs/design/openkylin.md)" >&2 ;; esac
+    die "$CIPHER with a $KEY_BITS-bit key doesn't work by the live root's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"
+fi
 echo "$CIPHER, $KEY_BITS-bit key: the same by the live root's cryptsetup"
+[[ -z $out ]] || sed 's/^/  /' <<<"$out"
 echo "systemd-detect-virt: $(live systemd-detect-virt 2>/dev/null || true) (not read: the layout is the bare-metal one)"
 # casper's user, whom 00umount runs gsettings as.
 if ! live id -un 1000 >/dev/null 2>&1; then
@@ -816,7 +860,7 @@ table_ok "$lss" <"$W/table" || die "$DISK's table isn't 10partition-efi's: $(tr 
 live cryptsetup luksDump "$(part 3)" >"$W/luksdump"
 grep -qE '^Version:\s+2$' "$W/luksdump" || die "$(part 3) isn't LUKS2"
 grep -qE "^\s+cipher:\s+$CIPHER$" "$W/luksdump" || die "$(part 3)'s cipher isn't $CIPHER: $(grep -E '^\s+cipher:' "$W/luksdump" | head -n 1)"
-grep -qE "^\s+Key:\s+$KEY_BITS bits$" "$W/luksdump" || die "$(part 3)'s volume key isn't $KEY_BITS bits"
+grep -qE "^\s+Key:\s+$KEY_BITS (\[bits\]|bits)$" "$W/luksdump" || die "$(part 3)'s volume key isn't $KEY_BITS bits: $(grep -E '^\s+Key:' "$W/luksdump" | paste -sd ';' -)"
 live cryptsetup open --test-passphrase --key-file=- "$(part 3)" <"$KEY" || die "$KEY doesn't open $(part 3)"
 [[ -e /dev/mapper/$MAP ]] || die "the installer didn't leave $(part 3) open as $MAP"
 live lvs --noheadings --nosuffix --units m -o lv_name,lv_size "$VG" | awk '{ printf "%s %d\n", $1, $2 }' >"$W/lvs"

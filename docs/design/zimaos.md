@@ -447,8 +447,9 @@ boot 3. Offline first (`dump --disk` from the rescue, restore onto a second
 blank NVMe with the source detached, boot), then live. Each checks slot A
 good, the same MACHINE_ID, no first boot, host name, SSH, BootCurrent, no
 legacy re-import, p2-p6 SHA-256s; then fsmeta of p7 and p8 before the first
-restored boot, compared with `judge.py --zimaos` (only `work_etc` may
-differ). A farm guest and a HoltTest entry come later, from the main machine.
+restored boot, compared with `testvm/realworld/zimaos-judge.py fs` (only
+`work_etc` and load's log on p8 may differ; not in `judge.py`, a HoltTest
+key input). A farm guest and a HoltTest entry come later, from the main machine.
 
 Size: holt about 2,100-2,600 lines with tests; BackShot1 about 650; the
 restore rehearsal about 400. About 4 High build agents, 2 adversarial

@@ -1,12 +1,12 @@
 """zimaos-restore-qemu.sh (testvm/realworld: ZimaOS 1.8.1's backup and restore
 with this branch's bko-holt, rehearsed in QEMU from the bootstrap
-rehearsal's disk; docs/design/zimaos.md, plan "Tests") and the judge.py rules
-it needs: the arguments, the phases and boots in order, the expected load
+rehearsal's disk; docs/design/zimaos.md, plan "Tests") and its judges
+(zimaos-judge.py): the arguments, the phases and boots in order, the expected load
 refusal with the source attached and the restore with it detached, what each
 restored boot is held to; zr.sh, its guest side, extracted from the script
 and run here on hand-made layouts (no root, no disk: only its pure helpers);
-and judge.py's `fs --zimaos` (with --zimaos-churn) and `zimaos-etc` forms on
-hand-made fsmeta records."""
+and zimaos-judge.py's `fs` (with --churn) and `etc` forms on hand-made
+fsmeta records; judge.py, a HoltTest key input, carries no ZimaOS rule."""
 
 import copy
 import json
@@ -23,7 +23,8 @@ from pathlib import Path
 TESTVM = Path(__file__).resolve().parents[2]
 QEMU = TESTVM / "realworld" / "zimaos-restore-qemu.sh"
 BOOTSTRAP = TESTVM / "realworld" / "zimaos-bootstrap-qemu.sh"
-JUDGE = TESTVM / "holttest1d" / "judge.py"
+JUDGE = TESTVM / "realworld" / "zimaos-judge.py"
+HOLT_JUDGE = TESTVM / "holttest1d" / "judge.py"
 FSMETA = TESTVM / "compare" / "fsmeta.py"
 BASH = shutil.which("bash")
 QTEXT = QEMU.read_text()
@@ -186,10 +187,15 @@ class Script(unittest.TestCase):
         self.assertIn("p1-p6 byte for byte the source's", QTEXT)
 
     def test_judges(self):
-        self.assertIn("judge_fs offline fs --zimaos", QTEXT)
-        self.assertIn('judge_fs live fs --zimaos --zimaos-churn "$W/live/src-fsmeta-after.json"', QTEXT)
-        self.assertIn('zimaos-etc "$FSMETA" "$W/live/src-etc.json" "$W/live/restored-etc.json"', QTEXT)
+        self.assertIn('ZJUDGE=$HERE/zimaos-judge.py', QTEXT)
+        self.assertIn('python3 -I "$ZJUDGE" fs "$FSMETA"', QTEXT)
+        self.assertRegex(QTEXT, r"(?m)judge_fs offline fs$")
+        self.assertIn('judge_fs live fs --churn "$W/live/src-fsmeta-after.json"', QTEXT)
+        self.assertIn('"$ZJUDGE" etc "$FSMETA" "$W/live/src-etc.json" "$W/live/restored-etc.json"', QTEXT)
         self.assertIn('--churn "$W/offline/restored-etc.json" "$W/live/src-etc.json"', QTEXT)
+        # judge.py, a HoltTest key input, is neither called nor changed for ZimaOS.
+        self.assertNotRegex(QTEXT, r"\$JUDGE\b|--zimaos")
+        self.assertNotRegex(HOLT_JUDGE.read_text(), r"(?i)zimaos")
 
     def test_ssh_under_timeout(self):
         for line in QTEXT.splitlines():
@@ -313,28 +319,44 @@ def restored(src, live=True):
     return a
 
 
-class JudgeZimaOs(unittest.TestCase):
+class JudgeFs(unittest.TestCase):
     def judge(self, before, after, *extra, after_src=None):
         with tempfile.TemporaryDirectory() as tmp:
             s, t, a = (os.path.join(tmp, n) for n in ("src.json", "dst.json", "after.json"))
             for path, d in ((s, before), (t, after), (a, after_src)):
                 if d is not None:
                     Path(path).write_text(json.dumps(d))
-            args = list(extra) + (["--zimaos-churn", a] if after_src is not None else [])
+            args = list(extra) + (["--churn", a] if after_src is not None else [])
             r = subprocess.run([sys.executable, "-I", str(JUDGE), "fs", str(FSMETA), s, t, *args],
                                capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout + r.stderr
 
     def test_a_restore_passes(self):
         for live in (True, False):
-            rc, out = self.judge(zimaos_tree(), restored(zimaos_tree(), live), "--zimaos")
+            rc, out = self.judge(zimaos_tree(), restored(zimaos_tree(), live))
             self.assertEqual(rc, 0, out)
             self.assertIn("0 differences", out)
-            self.assertIn("ZimaOS: no boot-stage excuse but work_etc's contents and load's log on p8", out)
+            self.assertIn("ZimaOS: nothing excused but work_etc's contents and load's log on p8", out)
 
-    def test_not_without_the_flag(self):
-        rc, out = self.judge(zimaos_tree(), restored(zimaos_tree()))
-        self.assertEqual(rc, 1, out)
+    def test_whiteout_links_and_sockets(self):
+        # What no archiver keeps, as judge.py fs excuses it: a whiteout's
+        # hard link to work/work/#N, a socket.
+        src = zimaos_tree()
+        src["mnt/overlay/upper_etc/gone"] = dict(src["mnt/overlay/upper_etc/gone"], links=2)
+        src["var/lib/casaos_data/sock"] = meta("socket")
+        rc, out = self.judge(src, restored(zimaos_tree()))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("relink regular files only", out)
+        self.assertIn("no archiver restores one", out)
+
+    def test_judge_py_has_no_zimaos_rule(self):
+        # The rules live here: judge.py fs fails the same restore.
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t = os.path.join(tmp, "s.json"), os.path.join(tmp, "t.json")
+            Path(s).write_text(json.dumps(zimaos_tree()))
+            Path(t).write_text(json.dumps(restored(zimaos_tree())))
+            r = subprocess.run([sys.executable, "-I", str(HOLT_JUDGE), "fs", str(FSMETA), s, t], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_only_work_etcs_contents(self):
         for path, change in (("mnt/overlay/work_etc", {"mode": 0o700}), ("mnt/overlay/work_etc", {"mtime": 9}),
@@ -346,24 +368,24 @@ class JudgeZimaOs(unittest.TestCase):
                              ("var/lib/casaos_data/.log/journal", {"atime": 7})):
             dst = restored(zimaos_tree())
             dst[path] = dict(dst[path], **change)
-            rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+            rc, out = self.judge(zimaos_tree(), dst)
             self.assertEqual(rc, 1, f"{path} {change}: {out}")
             self.assertIn("DIFF", out)
         dst = restored(zimaos_tree())
         del dst["mnt/overlay/upper_etc/ssh/sshd_config"]
-        rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+        rc, out = self.judge(zimaos_tree(), dst)
         self.assertEqual(rc, 1, out)
         dst = restored(zimaos_tree())
         dst["mnt/overlay/upper_etc/new"] = meta("file")
-        rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+        rc, out = self.judge(zimaos_tree(), dst)
         self.assertEqual(rc, 1, out)
 
     def test_needs_a_zimaos_tree(self):
         src = zimaos_tree()
         del src["mnt/overlay/upper_etc"]
-        rc, out = self.judge(src, src, "--zimaos")
+        rc, out = self.judge(src, src)
         self.assertEqual(rc, 1, out)
-        self.assertIn("--zimaos is for a ZimaOS tree", out)
+        self.assertIn("not a ZimaOS tree", out)
 
     def test_churn(self):
         src = zimaos_tree()
@@ -373,24 +395,25 @@ class JudgeZimaOs(unittest.TestCase):
         dst = restored(src)
         dst["var/lib/casaos_data/.log/journal"] = after["var/lib/casaos_data/.log/journal"]
         dst["var/lib/casaos_data/.log/new.log"] = meta("file")
-        rc, out = self.judge(src, dst, "--zimaos", after_src=after)
+        rc, out = self.judge(src, dst, after_src=after)
         self.assertEqual(rc, 0, out)
         self.assertIn("2 paths changed on the running source during the live backup", out)
         self.assertIn("changed on the running ZimaOS while the live backup read it", out)
         # Without the after record those are real.
-        rc, out = self.judge(src, dst, "--zimaos")
+        rc, out = self.judge(src, dst)
         self.assertEqual(rc, 1, out)
         # A path that didn't change on the source still counts.
         dst["mnt/overlay/upper_etc/hostname"] = dict(dst["mnt/overlay/upper_etc/hostname"], sha256="zz")
-        rc, out = self.judge(src, dst, "--zimaos", after_src=after)
+        rc, out = self.judge(src, dst, after_src=after)
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF content: 1: mnt/overlay/upper_etc/hostname", out)
-        # --zimaos-churn alone means --zimaos.
+        # An unchanged source excuses nothing more.
         rc, out = self.judge(src, restored(src), after_src=src)
         self.assertEqual(rc, 0, out)
+        self.assertIn("0 paths changed on the running source", out)
 
 
-class JudgeZimaOsEtc(unittest.TestCase):
+class JudgeEtc(unittest.TestCase):
     @staticmethod
     def etc():
         return {".": meta("dir"), "hostname": meta("file"), "ssh": meta("dir"), "ssh/sshd_config": meta("file", sha256="cd"),
@@ -405,7 +428,7 @@ class JudgeZimaOsEtc(unittest.TestCase):
                 Path(p).write_text(json.dumps(d))
                 paths.append(p)
             args = paths[:2] + (["--churn"] + paths[2:] if churn else [])
-            r = subprocess.run([sys.executable, "-I", str(JUDGE), "zimaos-etc", str(FSMETA), *args],
+            r = subprocess.run([sys.executable, "-I", str(JUDGE), "etc", str(FSMETA), *args],
                                capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout + r.stderr
 
@@ -444,9 +467,11 @@ class JudgeZimaOsEtc(unittest.TestCase):
         self.assertEqual(rc, 1, out)
 
     def test_usage(self):
-        r = subprocess.run([sys.executable, "-I", str(JUDGE), "zimaos-etc", str(FSMETA), "a"], capture_output=True, text=True, timeout=60)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: judge.py zimaos-etc", r.stderr)
+        for args in (["etc", str(FSMETA), "a"], ["fs", str(FSMETA), "a", "b", "--churn"], ["etc", str(FSMETA), "a", "b", "--churn", "c"],
+                     ["fs", str(FSMETA), "a", "b", "--zimaos"], ["zimaos-etc", str(FSMETA), "a", "b"], []):
+            r = subprocess.run([sys.executable, "-I", str(JUDGE), *args], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0, args)
+            self.assertIn("usage: zimaos-judge.py fs", r.stderr)
 
 
 if __name__ == "__main__":

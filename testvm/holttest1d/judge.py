@@ -7,8 +7,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
-               [--kdelinux VERSION|newest] [--gnomeos] [--zimaos [--zimaos-churn SRC-AFTER.json]]
-       judge.py zimaos-etc FSMETA.py SRC-ETC.json DST-ETC.json [--churn A.json B.json]
+               [--kdelinux VERSION|newest] [--gnomeos]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -44,9 +43,7 @@ for a GNOME OS source (judge_gnomeos, GNOMEOS_BOOT_KEYS: cells a and b of
 docs/design/gnome-os.md's HoltTest1), and gnomeos-policy sums up a TPM
 policy record (cells c and d).  The rawparts form holds the restored dump's
 raw GPT partitions (GN3) to the source's: each one's SHA-256 and size, an
-empty slot's GPT entry only (rawpart_diffs).  The zimaos-etc form holds a
-restored ZimaOS's /etc after its first boot to the source's by content
-(judge_zimaos_etc: zimaos-restore-qemu.sh's live restore).
+empty slot's GPT entry only (rawpart_diffs).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -110,13 +107,6 @@ BackShot2's option sweep (B9) adds what each of load's flags changes on purpose:
                a record without them is refused): the whole ESP at boot/ must be the
                source's bytes, a UKI's counter rename aside, and the staged raw
                images at .bko-holt/rawpart may be missing from the restored record
---zimaos       (fs form) the records are of a ZimaOS source's p7 and p8 at
-               mnt/overlay and var/lib/casaos_data (ZIMAOS_SOURCE's comment;
-               testvm/realworld/zimaos-restore-qemu.sh): only work_etc's contents
-               and load's log on p8 may differ; no BOOT_STAGE rule applies.
-               --zimaos-churn SRC-AFTER.json (a live dump): the source recorded
-               again after the backup; what changed between its two records is
-               excused, counted
 --nvram-kept   tier 2's boots shared one NVRAM with the rescuer: the firmware's
                own boot entries (no HD() path: its disks, network, shell), the
                entries on a disk the machine doesn't have (the rescuer's own:
@@ -2167,94 +2157,8 @@ def root_alias_live(kind, p, before, after, diff, slots):
     return live
 
 
-# A ZimaOS source (docs/design/zimaos.md; testvm/realworld/zimaos-restore-qemu.sh):
-# the records are of p7 (casaos-overlay) and p8 (casaos-data) where ZimaOS
-# mounts them, mnt/overlay and var/lib/casaos_data, the backup's own tree (no
-# /: the system is two raw squashfs slots, which the rehearsal holds to the
-# source by their SHA-256).  The recording mounts them read-only under a
-# scratch root of its own, whose ".", mnt, var and var/lib are on neither
-# partition: left out of both records (ZIMAOS_SCRATCH).  The restore may
-# differ from the source in work_etc's contents only (the /etc overlay's work
-# directory, overlayfs's scratch: load restores it empty, a live dump's p7
-# being files) and in what the zimaos boot stage writes by design: its log
-# on p8 (/DATA/.bko-holt, decision 9) and so p8's root directory's times.
-# No BOOT_STAGE rule applies (nothing else is written: no grub-install, no
-# initramfs, no chroot).  A live dump's source (--zimaos-churn AFTER.json, the
-# same tree recorded again right after the backup, as SRC was right before
-# it) changes as the backup reads it: a path whose entry differs between the
-# two source records, or is in one only, changed on the running ZimaOS while
-# the backup read it, and the backup may hold either state; any difference
-# of it is excused as such, and counted.  Nothing else may differ.
-ZIMAOS_SOURCE = ("mnt/overlay/upper_etc", "var/lib/casaos_data")
-ZIMAOS_SCRATCH = (".", "mnt", "var", "var/lib")
-_ANY_KIND = {"missing", "extra", "type", "content", "mode", "owner", "mtime", "mtime (dirs)", "mtime (symlinks)",
-             "atime", "atime (dirs)", "atime (symlinks)", "symlink target", "device number", "hard links", "selinux",
-             "capability", "acl", "user-xattr", "trusted-xattr", "other-xattr", "inode flags", "project ID",
-             "ZFS DOS flags", "holes lost", "holes lost (sub-block)", "holes gained", "allocation lost"}
-ZIMAOS_STAGE = [
-    (r"^mnt/overlay/work_etc/.", _ANY_KIND,
-     "the /etc overlay's work directory's contents (overlayfs's scratch, which it wants empty at mount): load restores work_etc empty"),
-    (r"^var/lib/casaos_data/\.bko-holt(/|$)", _WRITTEN, "load's own log on p8 (/DATA/.bko-holt), copied in by the zimaos boot stage"),
-    (r"^var/lib/casaos_data$", {"mtime (dirs)", "atime (dirs)"}, "p8's /DATA/.bko-holt made by the zimaos boot stage"),
-]
-ZIMAOS_CHURN_WHY = "changed on the running ZimaOS while the live backup read it (it differs between the source's records before and after the backup)"
-
-
-def zimaos_record(rec):
-    """REC without the recording's scratch root (ZIMAOS_SCRATCH)."""
-    return {p: e for p, e in rec.items() if p not in ZIMAOS_SCRATCH}
-
-
-def zimaos_churn(before, after):
-    """The paths of a live ZimaOS source whose entries differ between its
-    records BEFORE and AFTER the backup, or that are in one only."""
-    return {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
-
-
-# `judge.py zimaos-etc`: the restored ZimaOS's /etc (the merged overlay, read
-# through a read-only bind) after its first boot held to the source's, by
-# content only: a live dump's p7 comes back as files, so that boot adopts the
-# upper as a legacy generation and builds /etc once more (zimaos-etc-overlay;
-# decision 1), whose copies may carry new times.  ZIMAOS_ETC_HELD are the
-# kinds held; the others are counted, not judged.  --churn A B: two records
-# of /etc from two boots that rebuilt nothing (the offline restore's boot,
-# the live source's), whose differing paths are what a boot itself writes
-# in /etc; those are excused, and counted.
-ZIMAOS_ETC_HELD = ("missing", "extra", "type", "content", "mode", "owner", "symlink target", "device number")
-
-
-def judge_zimaos_etc(args):
-    """judge.py zimaos-etc FSMETA.py SRC-ETC.json DST-ETC.json [--churn A.json B.json]."""
-    import importlib.util
-    if len(args) not in (3, 6) or (len(args) == 6 and args[3] != "--churn"):
-        sys.exit("usage: judge.py zimaos-etc FSMETA.py SRC-ETC.json DST-ETC.json [--churn A.json B.json]")
-    spec = importlib.util.spec_from_file_location("fsmeta", args[0])
-    fsmeta = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(fsmeta)
-    before, after = load_json(args[1]), load_json(args[2])
-    churn = zimaos_churn(load_json(args[4]), load_json(args[5])) if len(args) == 6 else set()
-    real, excused, other = {}, {}, {}
-    for kind, paths in fsmeta.differences(before, after).items():
-        for p in paths:
-            if kind not in ZIMAOS_ETC_HELD:
-                other.setdefault(kind, []).append(p)
-            elif p in churn:
-                excused.setdefault(kind, []).append(p)
-            else:
-                real.setdefault(kind, []).append(p)
-    for kind, paths in sorted(real.items()):
-        print(f"DIFF {kind}: {len(paths)}: {', '.join(paths[:5])}{' ...' if len(paths) > 5 else ''}")
-    for kind, paths in sorted(excused.items()):
-        print(f"a boot's own (--churn) {kind}: {len(paths)}: {', '.join(paths[:4])}{' ...' if len(paths) > 4 else ''}")
-    for kind, paths in sorted(other.items()):
-        print(f"not judged ({kind}): {len(paths)}: {', '.join(paths[:4])}{' ...' if len(paths) > 4 else ''}")
-    n = sum(len(v) for v in real.values())
-    print(f"{n} differences in /etc's content, {sum(len(v) for v in excused.values())} a boot's own, of {len(before)} paths")
-    sys.exit(1 if n else 0)
-
-
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False, zimaos=False, zimaos_after=None):
+             gnomeos=False):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -2282,16 +2186,6 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         mb, ma = {gnomeos_path(p) for p in before}, {gnomeos_path(p) for p in after}
         renamed = sorted(p for p in set(before) ^ set(after) if gnomeos_path(p) != p and gnomeos_path(p) in mb & ma)
         before, after = renamed_record(before, gnomeos_path), renamed_record(after, gnomeos_path)
-    # ZimaOS (ZIMAOS_SOURCE's comment): only with --zimaos, never guessed.
-    zim = zimaos or zimaos_after is not None
-    churn = set()
-    if zim:
-        if not all(before.get(p, {}).get("type") == "dir" for p in ZIMAOS_SOURCE):
-            sys.exit(f"judge.py fs: --zimaos is for a ZimaOS tree (p7 at mnt/overlay, p8 at var/lib/casaos_data), and {src_path} has no "
-                     + " or ".join(ZIMAOS_SOURCE) + " directory")
-        before, after = zimaos_record(before), zimaos_record(after)
-        if zimaos_after is not None:
-            churn = zimaos_churn(before, zimaos_record(load_json(zimaos_after)))
     diff = fsmeta.differences(before, after)
     # rEFInd (PikaOS) is kept, not reinstalled: on a source that has it, its
     # ESP files and refind_linux.conf get no boot-stage excuse.
@@ -2317,8 +2211,6 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         own_stage = own_stage + GNOMEOS_STAGE + ([GNOMEOS_RENAMED] if renamed else [])
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
-    if zim:
-        own_stage = own_stage + ZIMAOS_STAGE
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
     if mageia:
@@ -2400,7 +2292,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if (tinyhat or zim) else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -2414,9 +2306,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if (tinyhat or zim) else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
-            if not why and p in churn:
-                why = ZIMAOS_CHURN_WHY
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -2519,10 +2409,6 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
-    if zim:
-        print(f"ZimaOS: no boot-stage excuse but work_etc's contents and load's log on p8: {len(before)} paths of p7 (mnt/overlay) and p8 "
-              f"(var/lib/casaos_data) held to the source's"
-              + (f"; {len(churn)} paths changed on the running source during the live backup (--zimaos-churn)" if zimaos_after is not None else ""))
     n = sum(len(v) for v in real.values())
     print(f"{n} differences, {sum(len(v) for v in allowed.values())} from the boot stage")
     sys.exit(1 if n else 0)
@@ -4335,10 +4221,7 @@ def main():
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
-                 gnomeos="--gnomeos" in rest, zimaos="--zimaos" in rest,
-                 zimaos_after=rest[rest.index("--zimaos-churn") + 1] if "--zimaos-churn" in rest[:-1] else None)
-    if sys.argv[1] == "zimaos-etc":
-        judge_zimaos_etc(sys.argv[2:])
+                 gnomeos="--gnomeos" in rest)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []

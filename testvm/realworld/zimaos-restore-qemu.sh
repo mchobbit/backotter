@@ -74,7 +74,7 @@
 #              --through close --commit`; then, before the restored disk's
 #              first boot: p1-p7 byte for byte the source's (SHA-256: p1 and
 #              p7 raw offline), the GPT the source's, fsmeta of p7 and p8
-#              held to the source's by `judge.py fs --zimaos` (only work_etc's
+#              held to the source's by `zimaos-judge.py fs` (only work_etc's
 #              contents and load's log on p8 may differ), one NVRAM entry
 #              ZimaOS, first in BootOrder.
 #              restored-offline: the target alone, from NVRAM (restored_checks
@@ -90,13 +90,13 @@
 #              rescue-restore-live: the stick, the target (holding the
 #              offline restore: --erase) and the drive: plan, `load --through
 #              close --commit`, p1-p6 the source's, the GPT, fsmeta of p7 and
-#              p8 held to the source's by `judge.py fs --zimaos --zimaos-churn`
+#              p8 held to the source's by `zimaos-judge.py fs --churn`
 #              (what changed on the running source during the backup
 #              excused), the NVRAM entry.
 #              restored-live: the target alone (restored_checks), with one
 #              /etc rebuild expected: .etc-state has a generation the
 #              source's hadn't (the upper adopted as a legacy one), and /etc's
-#              content held to the source's by `judge.py zimaos-etc`, what
+#              content held to the source's by `zimaos-judge.py etc`, what
 #              a boot itself changes in /etc (restored-offline's /etc against
 #              source-live's) excused.
 #
@@ -110,8 +110,8 @@
 # and active.
 #
 # Records in WORK_DIR, beside the bootstrap's: offline/ and live/ (the dumps,
-# plans, load's output, SHA-256s, GPTs, grubenvs, fsmeta records, judge.py's
-# output), facts-NAME.txt for each ZimaOS boot, console-NAME.log (QEMU's
+# plans, load's output, SHA-256s, GPTs, grubenvs, fsmeta records, the
+# judges' output), facts-NAME.txt for each ZimaOS boot, console-NAME.log (QEMU's
 # serial), screen-NAME-*.png (QMP screendumps: ZimaOS prints nothing on
 # serial), qemu-NAME.log, efibootmgr-NAME.txt.  A harness failure (a guest
 # that never answers, a stage that couldn't be done) stops the run at once
@@ -140,7 +140,7 @@ PHASES=${PHASES:-bootstrap offline live}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TESTVM=$(dirname "$HERE")
 FSMETA=$TESTVM/compare/fsmeta.py
-JUDGE=$TESTVM/holttest1d/judge.py
+ZJUDGE=$HERE/zimaos-judge.py      # this rehearsal's judges (not judge.py: a HoltTest key input)
 OVMF=/usr/share/OVMF
 SERIAL=BKOZIMATEST TSERIAL=BKOZIMARESTORE SIZE=32G
 SYSTEM0=8d3d53e3-6d49-4c38-8349-aff6859e82fd    # casaos-system0's fixed partition GUID
@@ -162,7 +162,7 @@ W=$(cd "$W" && pwd)
 [[ -s $IMG ]] || die "no $IMG"
 [[ -f $HOLT && -x $HOLT ]] || die "no bko-holt at $HOLT (the header says how to build it)"
 [[ -z ${RUSTIC:-} || -x $RUSTIC ]] || die "RUSTIC=$RUSTIC isn't an executable file"
-[[ -r $FSMETA && -r $JUDGE ]] || die "no $FSMETA or $JUDGE"
+[[ -r $FSMETA && -r $ZJUDGE && -r $TESTVM/holttest1d/judge.py ]] || die "no $FSMETA, $ZJUDGE or $TESTVM/holttest1d/judge.py (whose helpers it reads)"
 D=${DISK_DIR:-$W}
 mkdir -p "$D"
 D=$(cd "$D" && pwd)
@@ -595,10 +595,10 @@ nvram_checks() {     # nvram_checks NAME ENTRY
 }
 # same_lines A B PATTERN: the lines of files A and B matching PATTERN (ERE) equal, and some.
 same_lines() { local a b; a=$(grep -E "$3" "$1" 2>/dev/null) && b=$(grep -E "$3" "$2" 2>/dev/null) && [[ -n $a && $a == "$b" ]]; }
-# judge_fs RUN NAME ARGS...: judge.py fs on RUN's src and dst records, into RUN/judge-NAME.txt.
+# judge_fs RUN NAME ARGS...: zimaos-judge.py fs on RUN's src and dst records, into RUN/judge-NAME.txt.
 judge_fs() {
     local r=$1 n=$2; shift 2
-    python3 -I "$JUDGE" fs "$FSMETA" "$W/$r/src-fsmeta.json" "$W/$r/dst-fsmeta.json" "$@" >"$W/$r/judge-$n.txt" 2>&1
+    python3 -I "$ZJUDGE" fs "$FSMETA" "$W/$r/src-fsmeta.json" "$W/$r/dst-fsmeta.json" "$@" >"$W/$r/judge-$n.txt" 2>&1
 }
 
 # EFIVARS: sh for ZimaOS, as the bootstrap rehearsal's (it has efibootmgr,
@@ -750,7 +750,7 @@ if has offline; then
         check "offline: p1-p7 byte for byte the source's (SHA-256; p1 and p7 raw)" same_lines "$W/offline/src-sha.txt" "$W/offline/dst-sha.txt" '^p[1-7] '
         check "offline: the GPT the source's (names, types, PARTUUIDs, starts, ends)" same_lines "$W/offline/src-gpt.txt" "$W/offline/dst-gpt.txt" '^p'
         check "offline: grubenv the source's (MACHINE_ID, the slots' state)" same_lines "$W/offline/src-grubenv.txt" "$W/offline/dst-grubenv.txt" '^[A-Z_]+='
-        check "offline: fsmeta of p7 and p8: judge.py fs --zimaos (offline/judge-fs.txt)" judge_fs offline fs --zimaos
+        check "offline: fsmeta of p7 and p8: zimaos-judge.py fs (offline/judge-fs.txt)" judge_fs offline fs
         sed -n '/^DIFF\|differences/p' "$W/offline/judge-fs.txt" | sed 's/^/    /'
         entry_off=$(efi_entry rescue-restore-offline)
         nvram_checks rescue-restore-offline "$entry_off"
@@ -831,8 +831,8 @@ if has live; then
         check "live: p1-p6 byte for byte the source's at its backup (SHA-256)" same_lines "$W/live/src-sha.txt" "$W/live/dst-sha.txt" '^p[1-6] '
         check "live: the GPT the source's" same_lines "$W/live/src-gpt.txt" "$W/live/dst-gpt.txt" '^p'
         check "live: grubenv the source's at its backup" same_lines "$W/live/src-grubenv.txt" "$W/live/dst-grubenv.txt" '^[A-Z_]+='
-        check "live: fsmeta of p7 and p8: judge.py fs --zimaos --zimaos-churn (live/judge-fs.txt)" \
-            judge_fs live fs --zimaos --zimaos-churn "$W/live/src-fsmeta-after.json"
+        check "live: fsmeta of p7 and p8: zimaos-judge.py fs --churn (live/judge-fs.txt)" \
+            judge_fs live fs --churn "$W/live/src-fsmeta-after.json"
         sed -n '/^DIFF\|differences\|ZimaOS:/p' "$W/live/judge-fs.txt" | sed 's/^/    /'
         entry_live=$(efi_entry rescue-restore-live)
         nvram_checks rescue-restore-live "$entry_live"
@@ -850,8 +850,8 @@ if has live; then
             if etc_record "$W/live/restored-etc.json"; then
                 churn=()
                 [[ -s $W/offline/restored-etc.json ]] && churn=(--churn "$W/offline/restored-etc.json" "$W/live/src-etc.json")
-                check "restored-live: /etc's content the source's: judge.py zimaos-etc (live/judge-etc.txt)" \
-                    sh -c 'python3 -I "$@" >"$0" 2>&1' "$W/live/judge-etc.txt" "$JUDGE" zimaos-etc "$FSMETA" "$W/live/src-etc.json" "$W/live/restored-etc.json" ${churn[@]+"${churn[@]}"}
+                check "restored-live: /etc's content the source's: zimaos-judge.py etc (live/judge-etc.txt)" \
+                    sh -c 'python3 -I "$@" >"$0" 2>&1' "$W/live/judge-etc.txt" "$ZJUDGE" etc "$FSMETA" "$W/live/src-etc.json" "$W/live/restored-etc.json" ${churn[@]+"${churn[@]}"}
                 sed -n '/^DIFF\|differences/p' "$W/live/judge-etc.txt" | sed 's/^/    /'
             else
                 echo "  FAIL  couldn't record the restored /etc"

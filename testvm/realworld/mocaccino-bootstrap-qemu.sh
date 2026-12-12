@@ -86,7 +86,11 @@
 #              the dump's boot.initramfs.dracut_key.opens true for the root's
 #              LUKS UUID and boot.packages filled (luet ran on its copy);
 #              /var/luet/db/luet.db's sha256 and mtime the same before and
-#              after, and no /run/bko-holt/luet-db.* left; the plan without
+#              after (bko-holt's dump and bs1-common's package list each run
+#              luet on a copy), and no /run/bko-holt/luet-db.* or
+#              /run/bs1-luet.* left; bs1-backup's packages.txt listed by
+#              luet; the restored system's luet.db the source's, after
+#              bs1-verify's package list; the plan without
 #              problems, its boot stage in order: the key file's luksAddKey,
 #              MOCACCINO_DRACUT (mocaccino-dracut --rebuild-all, /etc/crypttab
 #              /crypto_keyfile.bin), grub-install --bootloader-id=Mocaccino_Linux,
@@ -189,13 +193,14 @@ port_free() {
 # The restore round's facts of a system, as "KEY VALUE..." lines: bs1-qemu.py's
 # --source-probe runs it on the source before the preflight and after
 # bs1-backup, and restored-check on the restored system.  luet's database
-# (sha256, mtime) and any copy of it the dump left in /run/bko-holt; /boot's
+# (sha256, mtime) and any copy of it left in /run (bko-holt's dump's
+# /run/bko-holt/luet-db.PID, bs1-common's luet_packages' /run/bs1-luet.*); /boot's
 # initramfs-* (mtime) and its Initrd and bzImage links; /etc/dracut.conf.d's
 # mtime, and how many zz-bko-holt-keep.conf it has.  Plain sh.
 SOURCE_PROBE='for f in /var/luet/db/luet.db /var/cache/luet/luet.db; do
     [ -f "$f" ] && echo "luetdb $f $(sha256sum <"$f" | cut -d" " -f1) $(stat -c %y "$f" | tr " " _)"
 done
-echo "luetcopies $(ls -d /run/bko-holt/luet-db.* 2>/dev/null | tr "\n" " ")"
+echo "luetcopies $(ls -d /run/bko-holt/luet-db.* /run/bs1-luet.* 2>/dev/null | tr "\n" " ")"
 for f in /boot/initramfs-*; do [ -e "$f" ] && echo "initramfs ${f#/boot/} $(stat -c %Y "$f")"; done
 for l in Initrd bzImage; do echo "link $l $(readlink "/boot/$l" || echo -)"; done
 echo "dracutconfd $(stat -c %y /etc/dracut.conf.d | tr " " _)"
@@ -674,8 +679,9 @@ if [[ -n $TOOLS ]] && ((${#fails[@]} == 0)); then
     sed -n 's/^probe before: //p' "$W/bs1-qemu.log" >"$W/probe-before.txt"
     sed -n 's/^probe after: //p' "$W/bs1-qemu.log" >"$W/probe-after.txt"
     cat "$W/probe-before.txt"
-    check "luet's database, untouched by the dump: sha256 and mtime as before the preflight, after bs1-backup" same luetdb "$W/probe-before.txt" "$W/probe-after.txt"
-    check "no copy of luet's database left in /run/bko-holt after bs1-backup ($(fields luetcopies "$W/probe-after.txt"))" \
+    check "luet's database, untouched by bs1-backup (the dump and its package list read copies): sha256 and mtime as before the preflight" \
+        same luetdb "$W/probe-before.txt" "$W/probe-after.txt"
+    check "no copy of luet's database left in /run after bs1-backup ($(fields luetcopies "$W/probe-after.txt"))" \
         sh -c "grep -q '^luetcopies' '$W/probe-after.txt' && ! grep -q '^luetcopies .*[^ ]' '$W/probe-after.txt'"
     check "the passphrase is in none of bs1-qemu.py's logs" sh -c "! grep -qaF -f '$PASS' '$W/bs1-qemu.log' '$RD'/*.log"
 fi
@@ -730,13 +736,19 @@ if [[ -n $TOOLS && ${bs1_rc:-1} == 0 ]]; then
         check "/boot/Initrd and /boot/bzImage: the source's links ($(fields link "$W/probe-before.txt" | tr '\n' ' '))" same link "$W/probe-before.txt" "$W/probe-restored.txt"
         check "/etc/dracut.conf.d has no zz-bko-holt-keep.conf" test "$(fields keepconf "$W/probe-restored.txt")" = 0
         check "/etc/dracut.conf.d's mtime is the source's ($(fields dracutconfd "$W/probe-before.txt"))" same dracutconfd "$W/probe-before.txt" "$W/probe-restored.txt"
+        check "luet's database is the source's (sha256 and mtime), after bs1-verify listed its packages from a copy" same luetdb "$W/probe-before.txt" "$W/probe-restored.txt"
+        check "no copy of luet's database left in /run on the restored system ($(fields luetcopies "$W/probe-restored.txt"))" \
+            sh -c "grep -q '^luetcopies' '$W/probe-restored.txt' && ! grep -q '^luetcopies .*[^ ]' '$W/probe-restored.txt'"
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
         # The run's dump and plan, from bs1's drive.
         on root "mkdir -p /mnt/bs1-backup && mount LABEL=BKOBACKUPA /mnt/bs1-backup" || true
         on root 'cat /mnt/bs1-backup/backshot1/runs/*/layout.json' >"$W/bs1-layout.json" 2>/dev/null || true
         on root 'cat "$(ls -d /mnt/bs1-backup/backshot1/runs/*/restores/*[0-9] | tail -n 1)/plan.txt"' >"$W/bs1-plan.txt" 2>/dev/null || true
+        on root 'cat /mnt/bs1-backup/backshot1/runs/*/baseline/packages.txt' >"$W/bs1-packages.txt" 2>/dev/null || true
         check "the dump: boot.initramfs.dracut_key.opens true for the root's LUKS UUID ($uuid)" dracut_key_opens "$W/bs1-layout.json" "$uuid"
         check "the dump: boot.packages filled (luet ran on its copy)" packages_filled "$W/bs1-layout.json"
+        check "bs1-backup's package list: luet's, from its copy ($(grep -cE '^[^[:space:]/]+/[^[:space:]]+$' "$W/bs1-packages.txt" || true) packages)" \
+            grep -qE '^[^[:space:]/]+/[^[:space:]]+$' "$W/bs1-packages.txt"
         check "the plan has no problems" sh -c "test -s '$W/bs1-plan.txt' && ! grep -q '^# Problems' '$W/bs1-plan.txt'"
         check "the plan's boot stage, in order: $(plan_boot_in_order "$W/bs1-plan.txt" || true)" plan_boot_in_order "$W/bs1-plan.txt"
         on root "umount /mnt/bs1-backup" || true

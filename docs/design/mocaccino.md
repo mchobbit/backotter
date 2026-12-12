@@ -285,6 +285,17 @@ What the earlier runs found, each fixed and committed:
   rehearsals' check matched lower case only (32282433, all rehearsals).
 - Run 3: the free-port probe failed on the last boot's TIME_WAIT sockets
   (8876102f, all rehearsals).
+- Run 5 (the first restore round, with TOOLS_DIR, 2026-12-12): the backup,
+  restore and restored boot worked, but bs1-verify found one unexpected
+  change, `var/luet/db/luet.db`; the source probe showed its sha256 and
+  mtime changed 11 s into bs1-backup. The writer was bs1-common's
+  `luet_packages` (`luet search --installed` on the live database, which
+  luet opens read-write), not bko-holt's dump (already on a copy).
+  bs1-verify's package list, before its manifest, did the same on the
+  restored system. Fixed: `luet_packages` reads a copy, as bko-holt does
+  (see "Other repo changes"). The round's checks gained `/run/bs1-luet.*`
+  in the probe's copies, bs1-backup's packages.txt listed by luet, and the
+  restored luet.db the source's after bs1-verify. Rerun pending.
 
 ```
 mocaccino-bootstrap-qemu.sh TEST_IMG ISO [TOOLS_DIR] WORK_DIR [PORT]
@@ -386,7 +397,7 @@ Then the rehearsal checks bs1-qemu.py's log:
   `unexpected` count above 0; GRUB asked on `console-restored1.log`.
 - luet's database (`/var/luet/db/luet.db`): the same sha256 and mtime
   before the preflight and after bs1-backup. No `/run/bko-holt/luet-db.*`
-  left after bs1-backup.
+  or `/run/bs1-luet.*` left after bs1-backup.
 - The passphrase is in none of bs1-qemu.py's logs.
 
 Then one more boot, **restored-check**: the restored disk and bs1's drive,
@@ -408,10 +419,13 @@ in `restored-check-facts.txt` and the log. It is recorded, not checked
 - `/boot/Initrd` and `/boot/bzImage` are the source's links;
 - `/etc/dracut.conf.d` has no `zz-bko-holt-keep.conf`, and its mtime is the
   source's (as the probe read it before the preflight);
+- luet's database is the source's (sha256 and mtime, after bs1-verify's
+  package list), and no copy of it is left in /run;
 - the passphrase is in no file of /etc, /root, /var/log or /boot;
 - from bs1's drive: the run's `layout.json` has
   `boot.initramfs.dracut_key.opens` true for the root's UUID and
-  `boot.packages` filled. The newest attempt's `plan.txt` has no problems,
+  `boot.packages` filled, and the baseline's `packages.txt` has luet's
+  `CATEGORY/NAME-VERSION` lines. The newest attempt's `plan.txt` has no problems,
   and its boot stage has, in order: the key file's `luksAddKey`,
   `MOCACCINO_DRACUT` (`mocaccino-dracut --rebuild-all`, given
   `/etc/crypttab /crypto_keyfile.bin`), `grub-install
@@ -519,6 +533,16 @@ Done (2026-12-12; unit tests in `testvm/test2/tests/test_bs1_mocaccino.py`):
   Gentoo release file with luet and no `/var/db/pkg`) comes before the
   Gentoo branch. It lists `luet search --installed --quiet .`, which reads
   only luet's system database, offline, as `CATEGORY/NAME-VERSION` lines.
+  Since run 5, never on the system's database: `luet_db` finds luet.db as
+  bko-holt's `luet_db` does, `luet_packages` copies it into a new mode-700
+  `/run/bs1-luet.XXXXXX` and runs luet with `--system-dbpath` on the copy
+  and `--system-target /`. luet's other writes go there too (luet's
+  master: `TMPDIR`, `LUET_SYSTEM__TMPDIR_BASE` (which luet removes at its
+  end; by default `$TMPDIR/tmpluet`), `LUET_SYSTEM__PKGS_CACHE_PATH`,
+  `LUET_LOGGING__ENABLE_LOGFILE=false` with `LUET_LOGGING__PATH` there,
+  `LUET_NOLOCK=true`). The directory goes on every exit. Without the
+  database, the copy or a luet that succeeds: "luet listed no installed
+  packages".
   Gentoo's branch no longer fails without `/var/db/pkg`; it prints a line
   that says so.
 - **bs1-luks `lk_current_image`:** knows mocaccino-dracut's
@@ -762,6 +786,12 @@ adversarial review (see "Review fixes"). Unit tests only so far
   been run on it. luet may still make its temporary directory under
   $TMPDIR or /tmp (its garbage collector's `tmpluet`), and a luet.yaml
   that turns on its log file would write it; neither is the database.
+  bs1-common's copy (run 5) points both into its own directory; bko-holt's
+  doesn't yet: by luet's master, every command ends by removing
+  `system.tmpdir_base` (`/tmp/tmpluet` by default) on the source, and
+  logs to `/var/log/luet.log` if luet.yaml enables it. A holt change
+  (`holt/src/boot/packages.rs`), not made here. Whether MocaccinoOS's
+  luet release reads these `LUET_*` variables as master does is unverified.
 - **Does the initramfs use the key file?** dracut's crypt module without
   systemd, with crypttab's key field `none` and no `rd.luks.key=`, likely
   asks for the passphrase. The key file would then sit in the image

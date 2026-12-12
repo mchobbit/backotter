@@ -1169,6 +1169,24 @@ class RehearsalRestoreRound(unittest.TestCase):
         # The round's own check of the copies: a line, and nothing on it.
         self.assertIn("! grep -q '^luetcopies .*[^ ]'", QTEXT)
 
+    def test_luet_copies_of_both_readers(self):
+        """Rehearsal run 5: bs1-common's package list changed luet.db during
+        bs1-backup.  The probe lists the copies of bko-holt's dump and of
+        bs1-common's luet_packages; the restored system's luet.db must be the
+        source's after bs1-verify's package list, with no copy left; and
+        bs1-backup's packages.txt is luet's list, read from its copy."""
+        probe = re.search(r"^SOURCE_PROBE='([^']*)'$", QTEXT, re.M).group(1)
+        self.assertIn("ls -d /run/bko-holt/luet-db.* /run/bs1-luet.* 2>/dev/null", probe)
+        self.assertIn('same luetdb "$W/probe-before.txt" "$W/probe-restored.txt"', QTEXT)
+        self.assertIn("! grep -q '^luetcopies .*[^ ]' '$W/probe-restored.txt'", QTEXT)
+        self.assertIn("baseline/packages.txt' >\"$W/bs1-packages.txt\"", QTEXT)
+        self.assertIn("grep -qE '^[^[:space:]/]+/[^[:space:]]+$' \"$W/bs1-packages.txt\"", QTEXT)
+        # The packages.txt check: luet's lines yes, the fallback line no.
+        for text, want in (("apps/grub-2.16-r2+3\nlayers/system-x-0.20261210\n", 0), ("luet listed no installed packages\n", 1)):
+            d = self.files(p=text)
+            r = subprocess.run(["grep", "-qE", "^[^[:space:]/]+/[^[:space:]]+$", f"{d}/p"])
+            self.assertEqual(r.returncode, want, text)
+
     def test_dump_checks(self):
         import json
         u = UUID

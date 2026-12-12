@@ -31,20 +31,41 @@ Files:
 ### The 4 GiB trap
 
 The ISO is made with `genisoimage -allow-limited-size -iso-level 3`
-(`.disk/genisoimage_params.txt`), with no UDF. `/casper/filesystem.squashfs`
-is 7,475,769,344 bytes, past ISO 9660's 4 GiB. Its directory record keeps
-the size modulo 2^32: 3,180,802,048. A loop mount of the ISO shows that cut
-size, and squashfs refuses the file. The bytes are contiguous from 2048-byte
-block 22424 (3,650,278 blocks). Their SHA256,
+(`.disk/genisoimage_params.txt`). `/casper/filesystem.squashfs` is
+7,475,769,344 bytes, past ISO 9660's 4 GiB. Its ISO 9660 directory record
+keeps the size modulo 2^32: 3,180,802,048 (xorriso and isoinfo show that).
+`-allow-limited-size` also implies `-udf`: the ISO has UDF 1.02 (BEA01,
+NSR02, TEA01 at blocks 20-22), whose file entry has the whole size, and
+libblkid calls the ISO `udf`. So a plain `mount -o loop,ro` shows the whole
+file where the kernel has udf.ko (Chopin's 7.2.12+deb13 does; so does the
+rescue's 7.3.0-11-generic, whose squashfs has `fs/udf/udf.ko.zst`), and the
+cut one with `-t iso9660`. The first QEMU rehearsal (Chopin,
+`/bkoscratch/openkylin-wt/reh1`) stopped there: the bootstrap then required
+the cut size, and the rescue's mount (udf, by every sign: the log names
+only the expected size) showed something else. Its other FAILs followed
+from that stop, and its "no loop device is left" one was the check's own:
+it matched any `squashfs`, and the rescue's live layers stay on loop devices
+(`ubuntu-server-minimal*.squashfs`); it now names `filesystem.squashfs`.
+The bytes are contiguous from 2048-byte block 22424 (3,650,278 blocks).
+Their SHA256,
 `b4fef625579eb5e4334c977926f49b7e545629907fb9cef0675680e57f986b8a`, matches
 the ISO's own `SHA256SUMS`.
 
-casper in the ISO's initrd (1.445-ok11.6) does nothing about it:
+The bootstrap therefore depends on no mount's view: it only logs the
+filesystem type and size the kernel shows. It reads the extent's start from
+the ISO's own bytes (`iso_extent`: the primary volume descriptor at block 16,
+then the ISO 9660 directory records of `/casper/filesystem.squashfs`), the
+length from the squashfs superblock there (`squash_extent`: magic `hsqs`,
+`bytes_used` at byte 40, rounded up to 4096 as mksquashfs pads it), which
+must be the pinned 7,475,769,344, and checks the carved bytes against the
+pinned SHA256. It stops only when those bytes are wrong.
+
+casper in the ISO's initrd (1.445-ok11.6) does nothing about the cut:
 `scripts/casper-helpers` `setup_loop` (lines 128-170) loop-mounts the file
-as isofs shows it, with an offset but no size limit, and the kernel's
-isofs.ko looks stock. How the ISO's own live session gets a whole squashfs
-was not found. The bootstrap doesn't depend on it: it copies the bytes
-itself (below).
+as the mounted medium shows it, with an offset but no size limit. The ISO's
+own live session most likely gets the whole squashfs by mounting the medium
+as udf (not checked on a real boot). The bootstrap doesn't depend on it: it
+copies the bytes itself (below).
 
 ## Installer
 
@@ -267,11 +288,16 @@ them. In order:
    volume would be AES). No device-mapper device may be open (do_os_prober
    removes them all). The ISO's size and SHA256.
 2. The disk by serial: Kubuntu's checks, word for word.
-3. A private tmpfs at `/run/bko-openkylin`. The ISO loop-mounted; its cut
-   squashfs and its `SHA256SUMS` line checked. The squashfs copied once,
-   from block 22424, beside the ISO as
+3. A private tmpfs at `/run/bko-openkylin`. The ISO loop-mounted
+   (`losetup --find --show --read-only`; the mount's type and squashfs size
+   only logged); its `SHA256SUMS` line checked. The squashfs copied once,
+   from the extent its ISO 9660 record gives (block 22424) for the length
+   its superblock gives, beside the ISO as
    `openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs`
-   (7 GiB on the backup drive), and checked by SHA256 on every run.
+   (7 GiB on the backup drive), and checked by SHA256 on every run. No loop
+   device may be on the ISO or the copy at the start; the EXIT trap, set
+   before the first mount, unmounts everything and detaches the loop devices
+   on both on every exit, a failure's too.
 4. The live root: that squashfs under a tmpfs overlay, with `/dev`, `/sys`,
    a fresh `/proc` with the ISO's "Install openKylin" command line bound
    over `/proc/cmdline`, `/run`, `/tmp`, `/cdrom` (the ISO, with the whole

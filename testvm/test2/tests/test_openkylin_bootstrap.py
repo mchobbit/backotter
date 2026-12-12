@@ -2,7 +2,9 @@
 Thinkpad, the Lenovo A100, from the rescue stick, by its own installer's
 z.sh and scripts in a chroot of the ISO's live root, "Full install" with
 "Full disk encryption") and its QEMU rehearsal: the arguments, the pins
-(the ISO, its squashfs past ISO 9660's 4 GiB, the live command line), and
+(the ISO, its squashfs past ISO 9660's 4 GiB, the live command line), the
+squashfs's extent read from ISO 9660 records and its superblock (not from a
+mount's view), the EXIT trap's unmounts and loop-device detaches, and
 the script's own functions run from its text: autopart-efi.sh's sizes and
 the LVs lvcreate makes of them, 10partition-efi's partition table as parted
 -m prints it, its crypttab line, 27generate-fstab's mounts, the GUI's edits
@@ -167,15 +169,27 @@ class Pins(unittest.TestCase):
     def test_iso_and_squashfs(self):
         self.assertEqual(pinned("ISO_SHA256"), "637d7ea4755b8aaa9315ed6f0e1423e5635f3834971f1dc27c6d4e6b0e6015f0")
         self.assertEqual(int(pinned("ISO_BYTES")), 7640821760)
-        size, cut = int(pinned("SQUASH_BYTES")), int(pinned("SQUASH_ISO_BYTES"))
-        # genisoimage -allow-limited-size: the directory record keeps the
-        # size modulo 2^32.
-        self.assertEqual(cut, size % 2**32)
+        size = int(pinned("SQUASH_BYTES"))
         self.assertGreater(size, 2**32)
-        start = int(pinned("SQUASH_BLOCK")) * 2048
-        self.assertLessEqual(start + size, int(pinned("ISO_BYTES")))
+        self.assertEqual(size % 4096, 0)
+        # Block 22424 (the ISO's record) and 7475769344 bytes fit in the ISO.
+        self.assertLessEqual(22424 * 2048 + size, int(pinned("ISO_BYTES")))
+        self.assertEqual(pinned("SQUASH_PATH"), "/casper/filesystem.squashfs")
         self.assertEqual(pinned("SQUASH_SHA256"), "b4fef625579eb5e4334c977926f49b7e545629907fb9cef0675680e57f986b8a")
-        self.assertIn('iflag=skip_bytes,count_bytes skip=$((SQUASH_BLOCK * 2048)) count="$SQUASH_BYTES"', TEXT)
+
+    def test_carved_from_the_iso_not_a_mounts_view(self):
+        # Where it starts comes from the ISO's record, how long from the
+        # superblock (must be the pin), and the carved bytes must have the
+        # pinned SHA-256.  What a mount shows (udf: the whole size; isofs:
+        # the size modulo 2^32) is only logged.
+        self.assertNotIn("SQUASH_ISO_BYTES", TEXT)
+        self.assertNotIn("SQUASH_BLOCK", TEXT)
+        self.assertIn('ext=$(squash_extent "$ISO") || exit 1', TEXT)
+        self.assertIn('[[ $sq_bytes == "$SQUASH_BYTES" ]] || die', TEXT)
+        self.assertIn('iflag=skip_bytes,count_bytes skip="$sq_start" count="$SQUASH_BYTES"', TEXT)
+        self.assertIn('$sum == "$SQUASH_SHA256" ]] ||', TEXT)
+        self.assertNotRegex(TEXT, r'\[\[ \$\(stat -c %s "\$W/iso')
+        self.assertIn('echo "the kernel shows the ISO as', TEXT)
 
     def test_installer_choices(self):
         # The ISO's "Install openKylin" GRUB entry; 10partition-efi's SM4
@@ -194,6 +208,217 @@ class Pins(unittest.TestCase):
         start = kub.index("holder() {")
         end = kub.index("part() {", start)
         self.assertIn(kub[start:end], TEXT)
+
+
+def dir_record(name, lba, size, flags):
+    """An ISO 9660 directory record (both-endian extent and size)."""
+    n = len(name)
+    r = bytearray(33 + n + (n + 1) % 2)
+    r[0] = len(r)
+    r[2:6], r[6:10] = lba.to_bytes(4, "little"), lba.to_bytes(4, "big")
+    r[10:14], r[14:18] = size.to_bytes(4, "little"), size.to_bytes(4, "big")
+    r[25] = flags
+    r[28:30], r[30:32] = (1).to_bytes(2, "little"), (1).to_bytes(2, "big")
+    r[32] = n
+    r[33:33 + n] = name
+    return bytes(r)
+
+
+def directory(lba, parent, entries):
+    """A directory's sectors: . and .., then ENTRIES, none across a sector."""
+    def pack(size):
+        out, cur = bytearray(), bytearray()
+        for rec in [dir_record(b"\0", lba, size, 2), dir_record(b"\1", parent, 2048, 2)] + entries:
+            if len(cur) + len(rec) > 2048:
+                out += cur.ljust(2048, b"\0")
+                cur = bytearray()
+            cur += rec
+        return bytes(out + cur.ljust(2048, b"\0"))
+    return pack(len(pack(2048)))
+
+
+class SquashExtent(Base):
+    """iso_extent and squash_extent on ISOs made here: the squashfs's extent
+    from the ISO 9660 records, its length from its superblock, whatever size
+    its record says (and whatever a kernel's mount would show)."""
+    ROOT, CASPER, SQ = 20, 22, 40
+
+    def run_extent(self, iso, call='squash_extent "$ISO"'):
+        script = ("set -euo pipefail\n" + f"SQUASH_PATH={pinned('SQUASH_PATH')}\nISO={iso}\n" + function("die")
+                  + function("iso_dir_lookup") + function("iso_extent") + function("squash_extent") + call + "\n")
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    def make_iso(self, used, record, magic=b"hsqs", fillers=0, squash_name=b"FILESYSTEM.SQUASHFS;1", end=None):
+        casper = directory(self.CASPER, self.ROOT, [dir_record(b"FILLER%03d.TXT;1" % i, 30, 0, 0) for i in range(fillers)]
+                           + [dir_record(squash_name, self.SQ, record, 0)])
+        root = directory(self.ROOT, self.ROOT, [dir_record(b"BOOT", 31, 2048, 2),
+                                                dir_record(b"CASPER", self.CASPER, len(casper), 2)])
+        pvd = bytearray(2048)
+        pvd[0:7] = b"\x01CD001\x01"
+        pvd[156:190] = dir_record(b"\0", self.ROOT, len(root), 2)
+        sb = bytearray(96)
+        sb[0:4] = magic
+        sb[40:48] = used.to_bytes(8, "little")
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            for blk, data in ((16, bytes(pvd)), (17, b"\xffCD001\x01"), (self.ROOT, root), (self.CASPER, casper),
+                              (self.SQ, bytes(sb))):
+                f.seek(blk * 2048)
+                f.write(data)
+            # Sparse past the squashfs's end.
+            f.truncate(end if end is not None else self.SQ * 2048 + (used + 4095) // 4096 * 4096 + 2048)
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_openkylin_wrapped_record(self):
+        # The real ISO's numbers: the record says 3180802048 (modulo 2^32).
+        rc, out, err = self.run_extent(self.make_iso(7475769344, 3180802048))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{self.SQ * 2048} 7475769344 3180802048\n")
+
+    def test_whole_record_and_padding(self):
+        # A record with the whole size, and bytes_used rounded up to 4096.
+        rc, out, err = self.run_extent(self.make_iso(10000, 12288))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{self.SQ * 2048} 12288 12288\n")
+
+    def test_directory_across_sectors(self):
+        # Enough records before it that the squashfs's is in the casper
+        # directory's second sector, after the first one's zero padding.
+        iso = self.make_iso(4096, 4096, fillers=60)
+        rc, out, err = self.run_extent(iso, 'iso_extent "$ISO" /casper/filesystem.squashfs; iso_extent "$ISO" /CASPER/FILLER059.TXT')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{self.SQ} 4096\n30 0\n")
+
+    def test_names(self):
+        # ISO 9660 identifiers in any case, ";1" and a final "." dropped.
+        iso = self.make_iso(4096, 4096, squash_name=b"FILESYSTEM.SQUASHFS.;1")
+        self.assertEqual(self.run_extent(iso)[1], f"{self.SQ * 2048} 4096 4096\n")
+
+    def test_refusals(self):
+        for iso, want in ((self.make_iso(4096, 4096, magic=b"hsqx"), "isn't a squashfs superblock"),
+                          (self.make_iso(4096, 4096, squash_name=b"OTHER.SQUASHFS;1"),
+                           "has no ISO 9660 directory record for /casper/filesystem.squashfs"),
+                          (self.make_iso(7475769344, 3180802048, end=self.SQ * 2048 + 3180802048), "past the end of"),
+                          (self.tmp(bytes(40960)), "has no ISO 9660 directory record")):
+            rc, _, err = self.run_extent(iso)
+            self.assertEqual(rc, 1, err)
+            self.assertIn(want, err)
+        # A file isn't a directory, nor a directory the file.
+        iso = self.make_iso(4096, 4096)
+        self.assertNotEqual(self.run_extent(iso, 'iso_extent "$ISO" /casper/filesystem.squashfs/x')[0], 0)
+        self.assertNotEqual(self.run_extent(iso, 'iso_extent "$ISO" /casper')[0], 0)
+
+    def test_mawk_and_gawk(self):
+        # The rescue's awk is mawk (Ubuntu's), Bigfoot's and Chopin's gawk.
+        iso = self.make_iso(7475769344, 3180802048, fillers=60)
+        ran = 0
+        for awk in ("mawk", "gawk"):
+            path = shutil.which(awk)
+            if not path:
+                continue
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d)
+            os.symlink(path, os.path.join(d, "awk"))
+            rc, out, err = self.run_extent(iso, f'PATH={d}:$PATH; squash_extent "$ISO"')
+            self.assertEqual((rc, out), (0, f"{self.SQ * 2048} 7475769344 3180802048\n"), f"{awk}: {err}")
+            ran += 1
+        if not ran:
+            self.skipTest("neither mawk nor gawk")
+
+    @unittest.skipUnless(shutil.which("xorriso") and shutil.which("mksquashfs"), "no xorriso or mksquashfs")
+    def test_xorriso_iso(self):
+        # A real ISO 9660 (Rock Ridge, Joliet) and a real squashfs: the
+        # extent xorriso reports, the squashfs's own size and bytes.
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "src").mkdir()
+        (d / "src" / "f").write_bytes(os.urandom(50000))
+        (d / "tree" / "casper").mkdir(parents=True)
+        (d / "tree" / ".disk").mkdir()
+        (d / "tree" / ".disk" / "info").write_text("x\n")
+        sq = d / "tree" / "casper" / "filesystem.squashfs"
+        subprocess.run(["mksquashfs", str(d / "src"), str(sq), "-quiet", "-noappend", "-no-progress"],
+                       check=True, capture_output=True)
+        iso = d / "t.iso"
+        subprocess.run(["xorriso", "-as", "mkisofs", "-iso-level", "3", "-J", "-r", "-o", str(iso), str(d / "tree")],
+                       check=True, capture_output=True)
+        rep = subprocess.run(["xorriso", "-indev", str(iso), "-find", "/casper/filesystem.squashfs", "-exec", "report_lba"],
+                             capture_output=True, text=True).stdout
+        lba = int(re.search(r"File data lba:\s*0\s*,\s*(\d+)", rep).group(1))
+        size = sq.stat().st_size
+        self.assertEqual(size % 4096, 0)
+        rc, out, err = self.run_extent(str(iso))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, f"{lba * 2048} {size} {size}\n")
+        with open(iso, "rb") as f:
+            f.seek(lba * 2048)
+            self.assertEqual(f.read(size), sq.read_bytes())
+
+
+LOSETUP_STUB = """#!/bin/bash
+echo "losetup $*" >>"$STUB_LOG"
+case $* in
+    "-lnO NAME -j $STUB_DIR/iso") echo /dev/loop7 ;;
+    "-lnO NAME -j $STUB_DIR/sq") printf '/dev/loop8\\n/dev/loop9\\n' ;;
+esac
+"""
+
+
+class Cleanup(Base):
+    """Every exit after the first mount or loop device undoes them: the EXIT
+    trap is set first, and teardown detaches the run's loop devices whether
+    or not /run/bko-openkylin is still mounted."""
+
+    def test_trap_before_mounts_and_loops(self):
+        trap = TEXT.index("\ntrap cleanup EXIT\n")
+        first = min(m.start() for m in re.finditer(r"^(mount |dev=\$\(losetup )", TEXT, re.M))
+        self.assertLess(trap, first)
+        # No loop device is on the ISO or the copy before the run's own.
+        self.assertLess(TEXT.index('losetup -lnO NAME -j "$f" | paste'), trap)
+        self.assertNotRegex(TEXT, r"-o (ro,)?loop")
+        self.assertEqual(len(re.findall(r'^dev=\$\(losetup --find --show --read-only "\$(ISO|SQUASH)"\)$', TEXT, re.M)), 2)
+        self.assertIn("    free_loops\n}\n", function("teardown"))
+        self.assertIn("    teardown\n", function("cleanup"))
+
+    def stubbed(self, body, mounted):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "bin").mkdir()
+        for name, code in (("losetup", LOSETUP_STUB),
+                           ("findmnt", f"#!/bin/bash\nexit {0 if mounted else 1}\n"),
+                           ("umount", '#!/bin/bash\necho "umount $*" >>"$STUB_LOG"\n')):
+            (d / "bin" / name).write_text(code)
+            (d / "bin" / name).chmod(0o755)
+        (d / "iso").write_text("")
+        (d / "sq").write_text("")
+        self.out(f"export STUB_DIR={d} STUB_LOG={d}/log\nPATH={d}/bin:$PATH W={d}/w ISO={d}/iso SQUASH={d}/sq\n"
+                 + "in_chroot_procs() { :; }\n" + function("free_loops") + function("teardown") + body)
+        return (d / "log").read_text().splitlines(), d
+
+    def detached(self, log):
+        return [x for x in log if x.startswith("losetup -d ")]
+
+    def test_teardown_unmounted(self):
+        log, _ = self.stubbed("teardown\n", mounted=False)
+        self.assertEqual(self.detached(log), ["losetup -d /dev/loop7", "losetup -d /dev/loop8", "losetup -d /dev/loop9"])
+        self.assertFalse([x for x in log if x.startswith("umount")])
+
+    def test_teardown_mounted_unmounts_first(self):
+        log, d = self.stubbed("teardown\n", mounted=True)
+        self.assertEqual(log[0], f"umount -R {d}/w")
+        self.assertEqual(self.detached(log), ["losetup -d /dev/loop7", "losetup -d /dev/loop8", "losetup -d /dev/loop9"])
+
+    def test_before_the_copy_exists(self):
+        log, _ = self.stubbed("unset SQUASH\nfree_loops\n", mounted=False)
+        self.assertEqual(self.detached(log), ["losetup -d /dev/loop7"])
+
+    def test_rehearsal_loop_check(self):
+        # The rescue's own live layers (ubuntu-server-minimal*.squashfs) are
+        # on loop devices for good: the check names the bootstrap's files.
+        line = next(x for x in QTEXT.splitlines() if x.startswith('check "no loop device is left'))
+        self.assertIn("bs1-backup|bko-openkylin|filesystem.squashfs", line)
+        self.assertNotIn('|squashfs\\"', line)
 
 
 class Layout(Base):

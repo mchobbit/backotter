@@ -23,17 +23,22 @@
 #             in openkylin-password (made on the first run, 0600)
 #   HOSTNAME  the installed system's host name
 #
-# The ISO's trap: it is made by genisoimage -allow-limited-size -iso-level 3
-# with no UDF, and /casper/filesystem.squashfs (7,475,769,344 bytes) is past
-# ISO 9660's 4 GiB: its directory record says 3,180,802,048 (the size less 4
-# GiB), so a loop mount of the ISO shows a cut file that squashfs refuses.
-# The bytes are contiguous from 2048-byte block 22424; the first run copies
-# them, checked against the SHA-256 the ISO's own SHA256SUMS gives, beside
-# the ISO as <ISO without .iso>.filesystem.squashfs (7 GiB more on the drive),
-# and every run checks that copy again.  It is the live root here, and it is
-# bound over the ISO's cut file at the live root's /cdrom, so the installer's
-# 16copy-basic-filesystem copies a whole squashfs to the target as on the
-# real medium.
+# The ISO's trap: it is made by genisoimage -allow-limited-size -iso-level 3,
+# and /casper/filesystem.squashfs (7,475,769,344 bytes) is past ISO 9660's 4
+# GiB: its ISO 9660 directory record says 3,180,802,048 (the size less 4
+# GiB).  -allow-limited-size also adds UDF 1.02 (NSR02), whose file entry has
+# the whole size, and libblkid calls the ISO udf: a plain loop mount shows the
+# whole file where the kernel has udf.ko (the rescue, Chopin), the cut one
+# where it reads ISO 9660.  So what a mount shows is only logged.  The bytes
+# are contiguous from the extent the ISO 9660 record gives (iso_extent reads
+# it from the ISO); their length is the squashfs superblock's bytes_used,
+# rounded up to 4096 (squash_extent), which must be the pinned size.  The
+# first run copies them, checked against the pinned SHA-256 (the one the
+# ISO's own SHA256SUMS gives), beside the ISO as <ISO without
+# .iso>.filesystem.squashfs (7 GiB more on the drive), and every run checks
+# that copy again.  It is the live root here, and it is bound over the ISO's
+# file at the live root's /cdrom, so the installer's 16copy-basic-filesystem
+# copies a whole squashfs to the target whichever view the kernel gave.
 #
 # What the installer makes on a UEFI machine (scripts/prepare/10partition-efi,
 # autopart-efi.sh, 13mount-target, 16copy-basic-filesystem), sizes in MiB
@@ -95,11 +100,11 @@ set -euo pipefail
 ISO_NAME=openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso
 ISO_SHA256=637d7ea4755b8aaa9315ed6f0e1423e5635f3834971f1dc27c6d4e6b0e6015f0
 ISO_BYTES=7640821760
-# /casper/filesystem.squashfs: where it is in the ISO, its true size, the
-# size the ISO's directory record gives, its SHA-256 (the ISO's SHA256SUMS).
-SQUASH_BLOCK=22424
+# /casper/filesystem.squashfs: its true size (its superblock's bytes_used,
+# rounded up to 4096) and its SHA-256 (the ISO's SHA256SUMS).  Where it
+# starts (2048-byte block 22424) is read from the ISO (iso_extent).
+SQUASH_PATH=/casper/filesystem.squashfs
 SQUASH_BYTES=7475769344
-SQUASH_ISO_BYTES=3180802048
 SQUASH_SHA256=b4fef625579eb5e4334c977926f49b7e545629907fb9cef0675680e57f986b8a
 OS=openkylin
 SCRIPTS=/usr/share/kylin-os-installer/scripts
@@ -153,6 +158,78 @@ check_passphrase() {
 # swap file, minimal system, OEM, extra hooks).
 cmdline_ok() {
     ! grep -qE 'automatic|ple-mode|test-mode|url=|cfg=|hooks=|factory-backup|auti-mode|auti-only|kyswapfile|kylin-minimal|oem-config/enable=true|auditmode'
+}
+
+# iso_dir_lookup NAME: the record called NAME (its ISO 9660 identifier in any
+# case, without ";1" or a final ".") in the directory whose bytes are on
+# stdin, as od -An -v -tu1 prints them: "EXTENT_BLOCK DATA_LENGTH FLAGS".
+# A record doesn't cross a 2048-byte sector; a zero length pads a sector.
+iso_dir_lookup() {
+    LC_ALL=C awk -v want="$1" '
+        function le32(o) { return b[o] + 256 * (b[o + 1] + 256 * (b[o + 2] + 256 * b[o + 3])) }
+        { for (k = 1; k <= NF; k++) b[n++] = $k + 0 }
+        END {
+            want = toupper(want)
+            i = 0
+            while (i < n) {
+                len = b[i]
+                if (len == 0) { i = (int(i / 2048) + 1) * 2048; continue }
+                if (len < 34 || i + len > n || 33 + b[i + 32] > len) exit 1
+                nl = b[i + 32]
+                if (!(nl == 1 && b[i + 33] <= 1)) {
+                    name = ""
+                    for (j = 0; j < nl; j++) name = name sprintf("%c", b[i + 33 + j])
+                    sub(/;[0-9]*$/, "", name)
+                    sub(/\.$/, "", name)
+                    if (toupper(name) == want) {
+                        printf "%.0f %.0f %d\n", le32(i + 2), le32(i + 10), b[i + 25]
+                        exit 0
+                    }
+                }
+                i += len
+            }
+            exit 1
+        }'
+}
+
+# iso_extent ISO PATH: "EXTENT_BLOCK DATA_LENGTH" of the file PATH (/a/b/c)
+# by the ISO's primary volume descriptor (block 16) and ISO 9660 directory
+# records, read from the ISO's bytes: not what a kernel's isofs or udf shows.
+# DATA_LENGTH is the record's 32 bits (genisoimage -allow-limited-size: the
+# size modulo 2^32).
+iso_extent() {
+    local iso=$1 path=$2 v blk len flags c parts
+    read -r -a v <<<"$(dd if="$iso" bs=2048 skip=16 count=1 status=none | od -An -v -tu1 -N 170 | tr '\n' ' ')"
+    [[ ${#v[@]} -eq 170 && "${v[*]:0:6}" == "1 67 68 48 48 49" ]] || return 1
+    blk=$((v[158] | v[159] << 8 | v[160] << 16 | v[161] << 24))
+    len=$((v[166] | v[167] << 8 | v[168] << 16 | v[169] << 24))
+    flags=2
+    IFS=/ read -r -a parts <<<"${path#/}"
+    for c in "${parts[@]}"; do
+        ((flags & 2 && len > 0 && len <= 16777216)) || return 1
+        read -r blk len flags < <(dd if="$iso" bs=2048 skip="$blk" count=$(((len + 2047) / 2048)) status=none |
+            od -An -v -tu1 | iso_dir_lookup "$c") || return 1
+    done
+    ((!(flags & 2))) || return 1
+    echo "$blk $len"
+}
+
+# squash_extent ISO: "START_BYTE BYTES RECORD_BYTES" of the squashfs at
+# SQUASH_PATH: where it starts by its ISO 9660 record (iso_extent), its
+# length by its superblock (magic hsqs; bytes_used, 64 bits at byte 40)
+# rounded up to 4096 as mksquashfs pads it, and the size the record says.
+squash_extent() {
+    local iso=$1 r blk rec v used k
+    r=$(iso_extent "$iso" "$SQUASH_PATH") || die "$iso has no ISO 9660 directory record for $SQUASH_PATH"
+    read -r blk rec <<<"$r"
+    read -r -a v <<<"$(dd if="$iso" bs=2048 skip="$blk" count=1 status=none | od -An -v -tu1 -N 48 | tr '\n' ' ')"
+    [[ ${#v[@]} -eq 48 && "${v[*]:0:4}" == "104 115 113 115" ]] ||
+        die "block $blk of $iso, where its ISO 9660 record puts $SQUASH_PATH, isn't a squashfs superblock"
+    used=0
+    for k in 7 6 5 4 3 2 1 0; do used=$((used << 8 | v[40 + k])); done
+    ((used > 0 && blk * 2048 + used <= $(stat -c %s "$iso"))) ||
+        die "$SQUASH_PATH's superblock says $used bytes from block $blk: past the end of $iso"
+    echo "$((blk * 2048)) $(((used + 4095) / 4096 * 4096)) $rec"
 }
 
 # layout_mib REAL_MIB MEMTOTAL_KB: autopart-efi.sh's sizes for a full-disk
@@ -446,20 +523,33 @@ in_chroot_procs() {
     done
     return 0
 }
+# free_loops: detach the loop devices on the ISO and on the squashfs's copy,
+# the run's own (it refuses to start while there is one), once the mounts
+# on them are gone; one still busy (a lazy unmount) is left to autoclear.
+free_loops() {
+    local f d
+    for f in "$ISO" "${SQUASH:-}"; do
+        [[ -n $f && -e $f ]] || continue
+        for d in $(losetup -lnO NAME -j "$f" 2>/dev/null); do losetup -d "$d" 2>/dev/null || true; done
+    done
+    return 0
+}
 teardown() {
     local pids
-    findmnt -rn "$W" >/dev/null || return 0
-    pids=$(in_chroot_procs)
-    if [[ -n $pids ]]; then
-        echo "stopping $(wc -w <<<"$pids") processes left in the chroots"
-        # shellcheck disable=SC2086
-        kill $pids 2>/dev/null || true
-        sleep 2
+    if findmnt -rn "$W" >/dev/null; then
         pids=$(in_chroot_procs)
-        # shellcheck disable=SC2086
-        [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
+        if [[ -n $pids ]]; then
+            echo "stopping $(wc -w <<<"$pids") processes left in the chroots"
+            # shellcheck disable=SC2086
+            kill $pids 2>/dev/null || true
+            sleep 2
+            pids=$(in_chroot_procs)
+            # shellcheck disable=SC2086
+            [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
+        fi
+        umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
     fi
-    umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
+    free_loops
 }
 # close_disk: what the installer leaves open on DISK (its swap LV, kylin-vg,
 # the LUKS mapping), closed with the live root's tools while it is there.
@@ -486,36 +576,52 @@ cleanup() {
 umount_checks() { [[ -z ${C:-} ]] || { umount -R "$C" 2>/dev/null || umount -R -l "$C" 2>/dev/null; } ; true; }
 [[ ! -e $W ]] || { findmnt -rn "$W" >/dev/null && die "$W is mounted: another run, or a failed one (umount -R $W)"; rmdir "$W" 2>/dev/null || die "$W is in the way"; }
 [[ ! -e /dev/mapper/$MAP ]] || die "/dev/mapper/$MAP is open already: an earlier run's? cryptsetup close $MAP"
+# The squashfs's copy, beside the ISO.  No loop device may be on either yet:
+# the ones on them at the end are this run's, and cleanup detaches them.
+SQUASH=${ISO%.iso}.filesystem.squashfs
+for f in "$ISO" "$SQUASH"; do
+    [[ -e $f ]] || continue
+    loops=$(losetup -lnO NAME -j "$f" | paste -sd ' ' -)
+    [[ -z $loops ]] || die "$f is on loop device $loops already: an earlier run's? (umount it, losetup -d $loops)"
+done
 C=
 L=
+# From here every exit, a die or set -e's, undoes the mounts and loop devices.
 trap cleanup EXIT
 mkdir -m 700 "$W"
 mount -t tmpfs -o size=2G,mode=0700 bko-openkylin "$W"
 mount --make-private "$W"
 mkdir -p "$W"/{iso,lower,upper,work,live,check}
-mount -o loop,ro "$ISO" "$W/iso"
-[[ $(stat -c %s "$W/iso/casper/filesystem.squashfs") == "$SQUASH_ISO_BYTES" ]] ||
-    die "the ISO's casper/filesystem.squashfs isn't the $SQUASH_ISO_BYTES bytes its directory record says (genisoimage -allow-limited-size)"
+dev=$(losetup --find --show --read-only "$ISO")
+mount -o ro "$dev" "$W/iso"
 grep -qE "^$SQUASH_SHA256 +(\\./|/)?casper/filesystem\\.squashfs\$" "$W/iso/SHA256SUMS" ||
     die "the ISO's SHA256SUMS doesn't give casper/filesystem.squashfs the SHA-256 $SQUASH_SHA256"
+# The kernel's view (udf: the whole size; isofs: the size modulo 2^32) is
+# only logged: the squashfs is carved from the ISO's bytes.
+echo "the kernel shows the ISO as $(findmnt -nro FSTYPE "$W/iso"), with $SQUASH_PATH at $(stat -c %s "$W/iso$SQUASH_PATH") bytes"
 
-step "the squashfs, whole (the ISO's file record cuts it at $SQUASH_ISO_BYTES bytes)"
-SQUASH=${ISO%.iso}.filesystem.squashfs
+step "the squashfs, whole (by its ISO 9660 extent and its superblock, not a mount's view)"
+ext=$(squash_extent "$ISO") || exit 1
+read -r sq_start sq_bytes sq_rec <<<"$ext"
+echo "$SQUASH_PATH: from block $((sq_start / 2048)), $sq_bytes bytes by its superblock (its ISO 9660 record says $sq_rec)"
+[[ $sq_bytes == "$SQUASH_BYTES" ]] || die "$SQUASH_PATH's superblock gives $sq_bytes bytes, not $SQUASH_BYTES"
 if [[ -f $SQUASH && $(stat -c %s "$SQUASH") == "$SQUASH_BYTES" ]] &&
    [[ $(sha256sum "$SQUASH" | awk '{ print $1 }') == "$SQUASH_SHA256" ]]; then
     echo "$SQUASH: checked"
 else
     rm -f "$SQUASH" "$SQUASH.part"
-    dd if="$ISO" of="$SQUASH.part" bs=4M iflag=skip_bytes,count_bytes skip=$((SQUASH_BLOCK * 2048)) count="$SQUASH_BYTES" conv=fsync status=none ||
+    dd if="$ISO" of="$SQUASH.part" bs=4M iflag=skip_bytes,count_bytes skip="$sq_start" count="$SQUASH_BYTES" conv=fsync status=none ||
         die "couldn't copy the squashfs to $SQUASH.part (7 GiB beside the ISO)"
-    [[ $(stat -c %s "$SQUASH.part") == "$SQUASH_BYTES" && $(sha256sum "$SQUASH.part" | awk '{ print $1 }') == "$SQUASH_SHA256" ]] ||
-        die "the bytes at block $SQUASH_BLOCK of the ISO aren't the squashfs SHA256SUMS names"
+    sum=$(sha256sum "$SQUASH.part" | awk '{ print $1 }')
+    [[ $(stat -c %s "$SQUASH.part") == "$SQUASH_BYTES" && $sum == "$SQUASH_SHA256" ]] ||
+        die "the $SQUASH_BYTES bytes from block $((sq_start / 2048)) of the ISO have the SHA-256 $sum, not $SQUASH_SHA256 (SHA256SUMS's)"
     mv "$SQUASH.part" "$SQUASH"
     sync
     echo "$SQUASH: copied from the ISO and checked"
 fi
 [[ $(holder "$(findmnt -nro SOURCE --target "$SQUASH")") != "$DISK" ]] || die "$SQUASH is on $DISK"
-mount -t squashfs -o loop,ro "$SQUASH" "$W/lower"
+dev=$(losetup --find --show --read-only "$SQUASH")
+mount -t squashfs -o ro "$dev" "$W/lower"
 SQ=$W/lower L=$W/live
 mount -t overlay overlay -o "lowerdir=$SQ,upperdir=$W/upper,workdir=$W/work" "$L"
 if ! grep -qx 'ID=openkylin' "$L/usr/lib/os-release" || ! grep -qx 'VERSION_ID="3.0"' "$L/usr/lib/os-release"; then

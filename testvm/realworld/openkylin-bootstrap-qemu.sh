@@ -123,7 +123,7 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 K=$W/keys
-rm -rf "$K"; mkdir -p -m 700 "$K"
+rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C openkylin-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@openkylin-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
@@ -292,7 +292,9 @@ check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SO
 check "no mapping of the disk is left open" on backotter "! ls /dev/mapper | grep -qE '^($MAP|kylin--vg-)'"
 check "nothing of the bootstrap's /run/bko-openkylin is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-openkylin' && ! test -e /run/bko-openkylin"
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-openkylin /proc/[0-9]*/mountinfo'"
-check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|squashfs\")\"'"
+# Not any "squashfs": the rescue's own live layers (/cdrom/casper/ubuntu-server-
+# minimal*.squashfs) are on loop devices too, for good.
+check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|filesystem.squashfs\")\"'"
 check "the squashfs's whole copy is beside the ISO" on backotter "test \"\$(stat -c %s $P/openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs)\" = 7475769344"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\openkylin\\" grep -qiE 'EFI.openkylin.(grub|shim)x64.efi' "$W/efibootmgr-rescue.txt"

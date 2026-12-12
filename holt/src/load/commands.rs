@@ -7173,6 +7173,12 @@ impl Builder<'_> {
         // (load/rootmeta.rs), before the atimes are listed: the boot
         // stage's reads of / move its atime back too.
         out.extend(self.root_meta_cmds());
+        // EasyOS: this restore put the running flags back as the snapshot
+        // has them, so no times a reset saved before it count
+        // (load/easyos.rs, `flags_refs`).
+        if let Some(c) = self.easyos_flags_clear() {
+            out.push(c);
+        }
         out.push(
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),

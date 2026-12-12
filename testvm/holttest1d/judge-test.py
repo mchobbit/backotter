@@ -6744,6 +6744,12 @@ class Easyos(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("not as load's reset of a running EasyOS's flags leaves it", out)
         self.assertIn(f"{self.E}/.fsckme.flg", out)
+        # The working directory's mtime not kept (the removal changed it): a difference.
+        b, a = self.flags()
+        a[self.E]["mtime"] = 9
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mtime (dirs): 1: {self.E}", out)
         # .XLOADED other bytes, or its mtime not kept.
         for change in ({"size": 4, "sha256": self.sha("fals")}, {"mtime": 9}, {"mode": 0o600}):
             b, a = self.flags()

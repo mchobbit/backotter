@@ -2,9 +2,10 @@
 
 Status 2026-12-12: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
-`testvm/test2/tests/test_peppermint_bootstrap.py`). Three QEMU rehearsals,
-none passed yet (see "Rehearsal"); the fourth also needs a bs1-adopt change.
-The A100 untouched. The real run is BLOCKED on bko-holt (see "Real run").
+`testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
+PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
+fix (aa1ef4d8). The A100 untouched. The real run is BLOCKED on bko-holt (see
+"Real run").
 
 ## Decisions (user, 2026-12-11)
 
@@ -185,7 +186,8 @@ avahi-daemon (the image's) serves `HOSTNAME.local`.
 
 ## Rehearsal
 
-Three rehearsals so far on Clementi, none passed:
+Five rehearsals on Clementi; the fifth PASSED. Their logs are in
+`/bkoscratch/peppermint-wt/{fail1..fail4,pass5}` (the images deleted).
 
 1. Stopped after unpackfs (`/etc/localtime` listed in `check_writes`).
 2. Stopped at the packages module's remove (change 4, since dropped).
@@ -209,6 +211,13 @@ Three rehearsals so far on Clementi, none passed:
      disk, with `runit_enable`'s commands applied to it, had root's SSH
      answering 110 s after power-on. ssh, avahi and the gettys were
      running, and ttyS0 showed a login prompt.
+4. Everything passed, bs1-adopt twice included (with bs1-adopt's
+   `start_runit` fixed for Debian runit), but one check: the ESP's. Its
+   `find /boot/efi -maxdepth 1 -iname efi` matched `/boot/efi` itself; the
+   ESP was right (only `EFI/BOOT`). Fixed with `-mindepth 1`.
+5. PASS: the install, the "peppermint" boot (one passphrase, at GRUB),
+   bs1-adopt twice (family A, crypttab unchanged), and the
+   "peppermint-nodrive" boot (`UNLOCK=attended`).
 
 Since the third rehearsal, its checks also include:
 

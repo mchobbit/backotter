@@ -462,6 +462,18 @@ the source's and the restored boots alike, and ht1.sh compares the two.
 25848b09, 2026-12-12), has KaOS (`osrel.rs`) and `KAOS_DRACUT`
 (fa55a1f0..dcb8aa99), so ht1.sh needs no `HT_HOLT`.
 
+**Result (2026-12-12, approved by the user).** The guest was built on
+cinqcent (`~/backotter-work/vms/kaos`, from 81f0214f; not in the vm-store).
+HoltTest1 run `kaos1` (holt-bin 0b642f729731) gave `RESULT: PASS`: the
+refusals and the dry run wrote nothing; partition, assemble (LUKS1),
+format, mount, restore, boot and close passed; the restored disk unlocked
+at dracut's prompt and booted alone through "KaOS with Limine Bootloader".
+fsmeta: 0 differences, 9 from the boot stage (both initramfs images,
+bko-holt's load log, `/tmp`, `/var/tmp`, `/var/log`). judge: 0 differences
+of 762 fields, 10 ignored (usage counters, XFS's allocated-inode count, the
+rebuilt initrd's size, the dumps' times). The user approved this restore
+output on 2026-12-12. Records: cinqcent `/bkoscratch/holttest1d/kaos1`.
+
 ## Real run (the Thinkpad)
 
 Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
@@ -578,9 +590,9 @@ system):
 
 Still open:
 
-- Rehearsal 7, with rehearsal 6's fixes (above), then the real run.
-- The `kaos` HoltTest guest ("HoltTest guest", above): not built yet;
-  then HoltTest1 of the restore, and its fsmeta/judge comparison.
+- Rehearsal 7 PASSed (copland, 2026-12-12); HoltTest1 `kaos1` PASSed and
+  its restore output is approved ("HoltTest guest", above). Next: the real
+  run on the Thinkpad, only when the user says so.
 - The guest's own os-release (the unit test's copy is the filesystem
   package's, not read from an installed system) and the installed hook
   script's text. Both are checked when the rehearsal first runs.

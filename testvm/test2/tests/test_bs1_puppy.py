@@ -48,7 +48,7 @@ class Common(Base):
         lib = "".join(function(COMMON, n) for n in names)
         return (f'PUPSTATE="{st}"\nPUPPY_SAVE_AT=/initrd/mnt/dev_save\nPUPPY_SCRATCH=bs1-scratch\n'
                 'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\nmust() { "$@" || die "this failed: $*"; }\n'
-                f'is_ostree() {{ return 1; }}\n{function(COMMON, "is_puppy")}{pre}\n{lib}')
+                f'is_ostree() {{ return 1; }}\nis_easyos() {{ return 1; }}\n{function(COMMON, "is_puppy")}{pre}\n{lib}')
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -251,9 +251,9 @@ class Scripts(unittest.TestCase):
 
     def test_backup(self):
         t = BACKUP.read_text()
-        self.assertIn("is_abroot || is_steamos || is_puppy || check_coverage", t)
-        self.assertIn("if is_abroot || is_steamos || is_puppy || is_ostree ||", t)
-        self.assertRegex(t, r'if is_puppy; then puppy_scratch "\$RO_MOUNTS"; hdr_at=\$RO_MOUNTS; fi\n'
+        self.assertIn("is_abroot || is_steamos || is_puppy || is_easyos || check_coverage", t)
+        self.assertIn("if is_abroot || is_steamos || is_puppy || is_easyos || is_ostree ||", t)
+        self.assertRegex(t, r'if is_puppy \|\| is_easyos; then puppy_scratch "\$RO_MOUNTS"; hdr_at=\$RO_MOUNTS; fi\n'
                             r' *hdr=\$\(mktemp -d "\$hdr_at/bs1-hdr\.XXXXXX"\)')
         block = t[t.index("step \"Puppy's ESP, read-only\""):]
         block = block[:block.index("\nfi\n")]
@@ -267,7 +267,7 @@ class Scripts(unittest.TestCase):
 
     def test_common_gates(self):
         t = COMMON.read_text()
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
         self.assertRegex(t, r'(?m)^PUPSTATE=/etc/rc\.d/PUPSTATE$')
         self.assertRegex(t, r'(?m)^PUPPY_SAVE_AT=/initrd/mnt/dev_save$')
 

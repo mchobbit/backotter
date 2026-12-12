@@ -1463,5 +1463,339 @@ class PuppyChurn(unittest.TestCase):
         self.assertNotIn("initrd/mnt/dev_save/pup[[]1]/save/upper/var/run/*", rules)
 
 
+class EasyosChurn(unittest.TestCase):
+    """EasyOS (docs/design/easyos.md): the tree is the working partition at
+    mnt/NAME and the FAT at run/easyos/esp.  The session's upper
+    (easyos/.session/session1) is matched as /; its boot's own churn, as
+    traced in 7.5.3's initrd and rc scripts, is expected (EASYOS_IN_UPPER,
+    EASYOS_IN_WD: PUPSTATE, the links rc.sysinit makes again, run/, the
+    machine-ids; .fsckme.flg, .easyos-bootcnt, sfs/settings/initrd/, the
+    syslog, .session/tempwork, which load restores empty), and load's log
+    beside the working directory, GnuPG's directory and releases/, added
+    or changed; the boot's per-hardware copies (modprobe.d.PROFILE/,
+    asound.*.CARD+pci+ID) with their sources' bytes; nothing else, and only on a baseline with such an upper and
+    the FAT.  The partition's name is the baseline's, never assumed."""
+
+    PART = "mnt/nvme0n1p2"
+    WD = "mnt/nvme0n1p2/easyos"
+    UP = "mnt/nvme0n1p2/easyos/.session/session1"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, f"{self.WD}/vmlinuz", "kernel\n")
+        put(self.root, f"{self.WD}/initrd", "initrd\n")
+        put(self.root, f"{self.WD}/easy.sfs", "sfs\n")
+        put(self.root, f"{self.WD}/.zramtl.flg", "0")
+        put(self.root, f"{self.WD}/.easyos-bootcnt", "1\n")
+        put(self.root, f"{self.WD}/sfs/settings/initrd/CONFIG", "KEYMAP='us'\n")
+        put(self.root, f"{self.WD}/sfs/settings/initrd/dmesg.early", "old\n")
+        put(self.root, f"{self.WD}/.syslogd.log", "old\n")
+        put(self.root, f"{self.WD}/.session/tempwork/work/x", "")
+        put(self.root, f"{self.WD}/releases/easy-7.5.3/x", "release\n")
+        put(self.root, "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "MZ\n")
+        put(self.root, "run/easyos/esp/limine.conf", "wkg_uuid=x\n")
+        for rel in ("etc/rc.d/PUPSTATE", "etc/machine-id", "var/lib/dbus/machine-id", "etc/hosts", "etc/pam.d/login",
+                    "etc/clock", "etc/keymap", "run/sshd.pid", "root/.Xauthority"):
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+        put(self.root, f"{self.UP}/etc/hostname", "thinkpad")
+        (self.root / self.UP / "var").mkdir(exist_ok=True)
+        os.symlink("/tmp/var/cache", self.root / self.UP / "var/cache")
+        os.symlink("/mnt/nvme0n1p2/easyos/files", self.root / self.UP / "files")
+
+    compare = PuppyChurn.compare
+    rewrite = PuppyChurn.rewrite
+
+    def boot(self):
+        for rel in ("etc/rc.d/PUPSTATE", "etc/machine-id", "var/lib/dbus/machine-id", "etc/pam.d/login", "etc/clock",
+                    "etc/keymap", "run/sshd.pid", "root/.Xauthority"):
+            self.rewrite(f"{self.UP}/{rel}")
+        for rel in ("var/cache", "files"):
+            target = os.readlink(self.root / self.UP / rel)
+            (self.root / self.UP / rel).unlink()
+            os.symlink(target, self.root / self.UP / rel)
+        put(self.root, f"{self.UP}/run/udev/data/b259:0", "")
+        for rel in (".easyos-bootcnt", "sfs/settings/initrd/CONFIG", "sfs/settings/initrd/dmesg.early", ".syslogd.log"):
+            self.rewrite(f"{self.WD}/{rel}")
+        put(self.root, f"{self.WD}/.syslogd.log.bak1", "rotated\n")
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        shutil.rmtree(self.root / self.WD / ".session/tempwork/work")
+        put(self.root, f"{self.PART}/bko-holt/load.log", "log\n")
+
+    def test_a_boot_is_expected(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"EasyOS: the session's upper ({self.UP}) matched as /", out)
+        self.assertNotIn("Puppy:", out)
+
+    def test_anything_else_is_not(self):
+        for rel in (f"{self.UP}/etc/hosts", f"{self.UP}/etc/hostname", f"{self.WD}/easy.sfs", f"{self.WD}/vmlinuz",
+                    f"{self.WD}/initrd", f"{self.WD}/.zramtl.flg", f"{self.WD}/releases/easy-7.5.3/x",
+                    "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "run/easyos/esp/limine.conf"):
+            with self.subTest(rel=rel):
+                saved = (self.root / rel).read_text()
+
+                def change():
+                    self.boot()
+                    self.rewrite(rel)
+                rc, out = self.compare(change)
+                if rel.endswith("releases/easy-7.5.3/x"):
+                    # releases/ may change (a version change or a rollback
+                    # writes it), but it may not go.
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(rel, out)
+                self.setUp()
+                self.assertEqual((self.root / rel).read_text(), saved)
+
+    def test_losses_are_still_losses(self):
+        for rel in (f"{self.WD}/releases/easy-7.5.3/x", f"{self.UP}/etc/hosts", f"{self.WD}/sfs/settings/initrd/CONFIG"):
+            with self.subTest(rel=rel):
+                def change():
+                    self.boot()
+                    (self.root / rel).unlink()
+                rc, out = self.compare(change)
+                if rel.endswith("initrd/CONFIG"):
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"missing: {rel}", out)
+                self.setUp()
+
+    def test_no_broader_than_the_list(self):
+        # The same churn beside the upper or outside the working directory,
+        # load's log in the working directory rather than beside it, and
+        # neighbours of the lists' paths.
+        for rel in (f"{self.WD}/etc/rc.d/PUPSTATE", f"{self.PART}/.fsckme.flg", f"{self.WD}/bko-holt/load.log",
+                    f"{self.UP}/etc/rc.d/rc.local", f"{self.UP}/etc/pam.dx", f"{self.WD}/sfs/other/x",
+                    f"{self.WD}/.session/session2/x", f"{self.UP}/root/.gnupgx", f"{self.PART}/lost+found/x"):
+            with self.subTest(rel=rel):
+                rc, out = self.compare(lambda: (self.boot(), put(self.root, rel, "x\n")))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"added: {rel}", out)
+                self.setUp()
+
+    def test_added_only(self):
+        # GnuPG's directory (made at a first boot) and a release, added.
+        def change():
+            self.boot()
+            put(self.root, f"{self.UP}/root/.gnupg/pubring.kbx", "")
+            put(self.root, f"{self.WD}/releases/easy-7.5.4/x", "")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+
+    def test_not_without_the_fat(self):
+        shutil.rmtree(self.root / "run/easyos")
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("EasyOS", out)
+
+    def test_another_partition_name(self):
+        # An offline dump's name for the working partition (the rescue's,
+        # docs/design/easyos.md deviation 8): the rules follow the baseline.
+        os.rename(self.root / self.PART, self.root / "mnt/sda2")
+        self.PART, self.WD, self.UP = "mnt/sda2", "mnt/sda2/easyos", "mnt/sda2/easyos/.session/session1"
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("EasyOS: the session's upper (mnt/sda2/easyos/.session/session1)", out)
+
+    MOD = "etc/modprobe.d.8086:54c8+8086:46d1+"
+    SND = "0+pci+8086:54c8"
+
+    def hardware(self):
+        # The A100's session after its first boot: 11hardware-profiling's
+        # profile and its copy of modprobe.d (made before rc.sysinit's
+        # blacklist.conf), 10alsa's profile; no audio copies yet (the first
+        # boot's "hardware changed" branch makes none).
+        put(self.root, f"{self.UP}/etc/modprobe.d/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        put(self.root, f"{self.UP}/etc/modprobe.d/blacklist.conf", "blacklist pcspkr\n")
+        put(self.root, f"{self.UP}/{self.MOD}/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        put(self.root, f"{self.UP}/etc/asound.profile", f"SND_HW_PROFILE='{self.SND}'\n")
+        put(self.root, f"{self.UP}/etc/asound.conf", "")
+        put(self.root, f"{self.UP}/etc/asound.state", "state\n")
+        put(self.root, f"{self.UP}/etc/pulse/default.pa", "load-module x\n")
+        put(self.root, f"{self.UP}/root/.config/pulse/cookie", "c")
+
+    def hardware_boot(self, blacklist="blacklist pcspkr\n"):
+        # The restored system's second boot on the same hardware.
+        self.boot()
+        up = self.root / self.UP
+        self.rewrite(f"{self.UP}/etc/modprobe.d/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        shutil.rmtree(up / self.MOD)
+        shutil.copytree(up / "etc/modprobe.d", up / self.MOD, copy_function=shutil.copy2)
+        self.rewrite(f"{self.UP}/etc/modprobe.d/blacklist.conf", blacklist)
+        self.rewrite(f"{self.UP}/etc/asound.profile", f"SND_HW_PROFILE='{self.SND}'\n")
+        for name in ("asound.conf", "asound.state", "pulse/default.pa"):
+            shutil.copy2(up / "etc" / name, up / "etc" / f"{name}.{self.SND}")
+        shutil.copytree(up / "root/.config/pulse", up / f"root/.config/pulse.{self.SND}", copy_function=shutil.copy2)
+
+    def test_per_hardware_copies(self):
+        # 11hardware-profiling's and 10alsa's copies, as on the A100
+        # (2026-12-12): added or changed with their sources' bytes.
+        self.hardware()
+        rc, out = self.compare(self.hardware_boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a boot's per-hardware copies", out)
+        # blacklist.conf written anew with other bytes: the copy has the
+        # baseline's.
+        self.setUp()
+        self.hardware()
+        rc, out = self.compare(lambda: self.hardware_boot("blacklist other\n"))
+        self.assertEqual(rc, 0, out)
+
+    def test_per_hardware_copies_counted(self):
+        # A copy with other bytes than its source, one with no source, one
+        # gone, a neighbour's name, and the same names outside the upper.
+        up = self.UP
+        cases = (
+            (lambda: put(self.root, f"{up}/etc/asound.state.{self.SND}", "other\n"), f"added: {up}/etc/asound.state.{self.SND}"),
+            (lambda: put(self.root, f"{up}/{self.MOD}/blacklist.conf", "other\n"), f"added: {up}/{self.MOD}/blacklist.conf"),
+            (lambda: put(self.root, f"{up}/{self.MOD}/extra.conf", "x\n"), f"added: {up}/{self.MOD}/extra.conf"),
+            (lambda: put(self.root, f"{up}/etc/asound.state.1+pci+8086:54c8", "x\n"), f"added: {up}/etc/asound.state.1+pci+8086:54c8"),
+            (lambda: put(self.root, f"{up}/etc/asound.conf.bak", ""), f"added: {up}/etc/asound.conf.bak"),
+            (lambda: put(self.root, f"{up}/etc/modprobe.d.custom/blacklist.conf", "blacklist pcspkr\n"),
+             f"added: {up}/etc/modprobe.d.custom/blacklist.conf"),
+            (lambda: put(self.root, f"{self.WD}/etc/asound.conf.{self.SND}", ""), f"added: {self.WD}/etc/asound.conf.{self.SND}"),
+            (lambda: self.rewrite(f"{up}/etc/asound.profile", "SND_HW_PROFILE='0+pci+10de:0fb9'\n"), f"changed: {up}/etc/asound.profile"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            with self.subTest(i=i):
+                self.hardware()
+                rc, out = self.compare(lambda: (self.hardware_boot(), extra()))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(want, out)
+                self.setUp()
+        # A copy the baseline had and the restore lacks.
+        self.hardware()
+        put(self.root, f"{up}/etc/asound.conf.{self.SND}", "")
+        rc, out = self.compare(lambda: (self.hardware_boot(), (self.root / up / f"etc/asound.conf.{self.SND}").unlink()))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {up}/etc/asound.conf.{self.SND}", out)
+
+    def desktop(self):
+        # What the A100's source had from its one X start.
+        put(self.root, f"{self.WD}/.XLOADED", "true")
+        put(self.root, f"{self.UP}/root/.dbus/session-bus/ff2a-0", "DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/dbus-a\n")
+        put(self.root, f"{self.UP}/root/.usb-drive-log-probedisk", "sdb\n")
+        put(self.root, f"{self.UP}/root/.usb-drive-log-probepart", "sdb\n")
+        put(self.root, f"{self.UP}/var/local/pup_event_frontend_scrn_x", "1920")
+        put(self.root, f"{self.UP}/var/local/pup_event_frontend_scrn_y", "1080")
+        put(self.root, f"{self.UP}/root/Choices/ROX-Filer/PuppyPin", "pin new\n")
+        put(self.root, f"{self.UP}/root/Choices/ROX-Filer/PuppyPinBACKUP", "pin old\n")
+        for rel in M.EASYOS_REMADE:
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+
+    def x_start(self):
+        # The restored system's X start: xwin's flag, the session bus, the
+        # probes and the screen size (USB drives and display then), the
+        # desktop's same-bytes rewrites, .xinitrc's PuppyPin copy.
+        self.boot()
+        self.rewrite(f"{self.WD}/.XLOADED", "true")
+        self.rewrite(f"{self.UP}/root/.dbus/session-bus/ff2a-0", "DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/dbus-b\n")
+        self.rewrite(f"{self.UP}/root/.usb-drive-log-probedisk", "sda\nsdb\n")
+        self.rewrite(f"{self.UP}/root/.usb-drive-log-probepart", "sda\nsdb\n")
+        self.rewrite(f"{self.UP}/var/local/pup_event_frontend_scrn_x", "2560")
+        self.rewrite(f"{self.UP}/var/local/pup_event_frontend_scrn_y", "1600")
+        for rel in M.EASYOS_REMADE:
+            self.rewrite(f"{self.UP}/{rel}", f"{rel} old\n")
+        up = self.root / self.UP / "root/Choices/ROX-Filer"
+        shutil.copy2(up / "PuppyPin", up / "PuppyPinBACKUP")
+
+    def test_x_start(self):
+        # The A100's second verify (2026-12-12), X up since the first.
+        self.desktop()
+        rc, out = self.compare(self.x_start)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("root/Choices/ROX-Filer/PuppyPinBACKUP", out)
+
+    def test_x_start_user_state_counted(self):
+        # Osmo's preferences and quicksetup's choices with other bytes,
+        # PuppyPinBACKUP with neither PuppyPin's bytes, and the probes gone.
+        up = self.UP
+        cases = (
+            (lambda: self.rewrite(f"{up}/root/.osmo/config.xml", "other\n"), f"changed: {up}/root/.osmo/config.xml"),
+            (lambda: self.rewrite(f"{up}/var/local/quicksetup-timezone-table-x", "other\n"),
+             f"changed: {up}/var/local/quicksetup-timezone-table-x"),
+            (lambda: self.rewrite(f"{up}/root/Choices/ROX-Filer/PuppyPinBACKUP", "other\n"),
+             f"changed: {up}/root/Choices/ROX-Filer/PuppyPinBACKUP"),
+            (lambda: (self.root / up / "root/.usb-drive-log-probedisk").unlink(), f"missing: {up}/root/.usb-drive-log-probedisk"),
+            (lambda: put(self.root, f"{up}/root/.dbus/other", "x\n"), f"added: {up}/root/.dbus/other"),
+            (lambda: put(self.root, f"{self.WD}/.XLOADEDx", "x"), f"added: {self.WD}/.XLOADEDx"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            with self.subTest(i=i):
+                self.desktop()
+                rc, out = self.compare(lambda: (self.x_start(), extra()))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(want, out)
+                self.setUp()
+
+    def remade(self, rel, content=None):
+        # Written again at a boot: the same bytes (or CONTENT), a new mtime.
+        def change():
+            self.boot()
+            self.rewrite(f"{self.UP}/{rel}", content if content is not None else f"{rel} old\n")
+        return self.compare(change)
+
+    def test_boot_copies_with_new_times(self):
+        # 15prepare-switch's copies from the initrd and rc.sysinit's and
+        # 11hardware-profiling's files: the same bytes, new times.
+        for rel in M.EASYOS_REMADE:
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+        rc, out = self.compare(lambda: (self.boot(), [self.rewrite(f"{self.UP}/{r}", f"{r} old\n") for r in M.EASYOS_REMADE]))
+        self.assertEqual(rc, 0, out)
+        self.setUp()
+        for rel in ("usr/sbin/hwclock", "etc/issue"):
+            with self.subTest(rel=rel):
+                put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+                rc, out = self.remade(rel, "other bytes\n")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {self.UP}/{rel}", out)
+                self.setUp()
+        # Outside the upper, the same names are held.
+        put(self.root, f"{self.WD}/etc/issue", "old\n")
+        rc, out = self.compare(lambda: (self.boot(), self.rewrite(f"{self.WD}/etc/issue", "old\n")))
+        self.assertEqual(rc, 1, out)
+
+    def test_xwin_log(self):
+        put(self.root, f"{self.WD}/sfs/settings/xwin.log", "1\n")
+        rc, out = self.compare(lambda: (self.boot(), self.rewrite(f"{self.WD}/sfs/settings/xwin.log", "2\nvirtio_gpu\n")))
+        self.assertEqual(rc, 0, out)
+
+    def test_lost_found_after_the_running_flag(self):
+        # The snapshot held .fsckme.flg: e2fsck's lost+found at the restored
+        # first boot is expected; anything in it is not.
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        rc, out = self.compare(lambda: (self.boot(), (self.root / self.PART / "lost+found").mkdir()))
+        self.assertEqual(rc, 0, out)
+        self.setUp()
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        rc, out = self.compare(lambda: (self.boot(), put(self.root, f"{self.PART}/lost+found/#12", "")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PART}/lost+found/#12", out)
+
+    def test_lost_found_without_the_flag(self):
+        rc, out = self.compare(lambda: (self.boot(), (self.root / self.PART / "lost+found").mkdir()))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.PART}/lost+found", out)
+
+    def test_rules(self):
+        rows = {self.UP: ["40755"], "run/easyos/esp": ["40755"], "mnt/x/.session/session1": ["40755"],
+                "mnt/x/a/b/.session/session1": ["40755"], "mnt/y/easyos/.session/session1": ["100644"]}
+        self.assertEqual(M.easyos_uppers(rows), [self.UP, "mnt/x/.session/session1"])
+        self.assertEqual(M.easyos_uppers({self.UP: ["40755"]}), [])
+        exp, added = M.easyos_rules(["mnt/vd[1]/easyos/.session/session1"])
+        self.assertIn("mnt/vd[[]1]/easyos/.session/session1/etc/rc.d/PUPSTATE", exp)
+        self.assertIn("mnt/vd[[]1]/easyos/.fsckme.flg", exp)
+        self.assertIn("mnt/vd[[]1]/easyos/.session/tempwork/*", exp)
+        self.assertIn("mnt/vd[[]1]/bko-holt/*", added)
+        self.assertIn("mnt/vd[[]1]/easyos/releases/*", added)
+        self.assertNotIn("mnt/vd[[]1]/easyos/releases/*", exp)
+        exp, _ = M.easyos_rules(["mnt/x/.session/session1"])
+        self.assertIn("mnt/x/.fsckme.flg", exp)
+
+
 if __name__ == "__main__":
     unittest.main()

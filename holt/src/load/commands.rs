@@ -728,7 +728,11 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();
-    let format = b.format();
+    let mut format = b.format();
+    // EasyOS: the mark that this format stage made the working ext4.
+    if let Some(c) = b.easyos_format_mark(&format) {
+        format.push(c);
+    }
     let mount = b.mount();
     let restore = b.restore();
     let boot = b.boot();
@@ -6847,6 +6851,10 @@ impl Builder<'_> {
             // Tiny Hat's TINYHAT: no reserve on this mount (load/tinyhat.rs).
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
+            }
+            // EasyOS: mke2fs's lost+found, where the source had none.
+            if let Some(c) = easyos.as_ref().and_then(|e| self.easyos_lost_found(e, &p)) {
+                out.push(c);
             }
         }
         out

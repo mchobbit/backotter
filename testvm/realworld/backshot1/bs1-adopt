@@ -19,7 +19,11 @@
 # missing; its /etc files go into the update keep list (steamos_keep).  On
 # Puppy Linux (docs/design/puppy.md) it installs and changes nothing:
 # puppy-bootstrap.sh set BackShot1 up offline, and adopt only checks that
-# (puppy_check, below).
+# (puppy_check, below).  On EasyOS (docs/design/easyos.md) it installs
+# nothing either: easyos-bootstrap.sh set BackShot1 up offline; adopt puts
+# back root's keys, the fixed host key and the start script's mode bits if
+# they aren't so, under rc.services (init_system), and checks the rest
+# (easyos_adopt, easyos_check, below).
 #
 # Then, on an install with LUKS, sets its initramfs to unlock with the
 # passphrase in keys/disk-passphrase on this drive, falling back to the prompt
@@ -157,6 +161,11 @@ if (. "$here/bs1-common" && is_truenas); then truenas=yes; fi
 sysupdate=no
 # shellcheck disable=SC1091
 if (. "$here/bs1-common" && is_sysupdate); then sysupdate=yes; fi
+# EasyOS (bs1-common's is_easyos, by DISTRO_SPECS; os-release says Devuan,
+# easy.sfs's, and PUPSTATE is there too, so is_puppy is false), the same way.
+easyos=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_easyos); then easyos=yes; fi
 # Puppy Linux (bs1-common's is_puppy, by PUPSTATE; os-release says Debian,
 # bdrv's), the same way.
 puppy=no
@@ -171,7 +180,10 @@ if (. "$here/bs1-common" && is_puppy); then puppy=yes; fi
 # when that is a link to another init's binary (KaOS: /sbin/init ->
 # /usr/bin/dinit, docs/design/kaos.md): then EXE, PID 1's executable,
 # names it (" (deleted)" after an upgrade replaced the binary).  sysvinit's
-# own is init, busybox's busybox: as before.
+# own is init, busybox's busybox: as before.  EasyOS's is busybox's, and
+# its services are rc.services': it runs every executable /etc/init.d/*
+# with start at boot (rc.shutdown with stop), with no runlevels, no
+# update-rc.d and no service: rc.services, never sysv.
 init_system() {
     local n=$1
     if [[ $n == init && -n ${2:-} ]]; then n=${2##*/}; n=${n% (deleted)}; fi
@@ -179,7 +191,8 @@ init_system() {
     systemd | dinit | runit) echo "$n" ;;
     s6-svscan) echo s6 ;;
     *)
-        if [[ $distro == slackware ]]; then echo rc.d
+        if [[ ${easyos:-no} == yes ]]; then echo rc.services
+        elif [[ $distro == slackware ]]; then echo rc.d
         elif command -v rc-service >/dev/null; then echo openrc
         else echo sysv
         fi
@@ -609,6 +622,15 @@ start_service() {   # start_service NAME...: the first name this system knows
                 sleep 3
                 [[ $(dinit_pid "$s") == "$pid" ]] && return 0
             done
+            ;;
+        rc.services)
+            # EasyOS: executable, so that rc.services starts it at boot (its
+            # mode bits are all there is to enabling it); restarted now, or
+            # started when nothing of it runs.
+            [[ -f /etc/init.d/$s ]] || continue
+            chmod 755 "/etc/init.d/$s"
+            "/etc/init.d/$s" restart || "/etc/init.d/$s" start || continue
+            return 0
             ;;
         rc.d)
             # Executable, so that rc.M (rc.inet2, for sshd) starts it at boot.
@@ -1206,6 +1228,114 @@ adopt_guix() {
 EOF
     guix system reconfigure --allow-downgrades "$sys"
 }
+
+# EasyOS (docs/design/easyos.md): easyos-bootstrap.sh set BackShot1 up in
+# the session offline (root by key only, the fixed host key, "sshd: ALL"
+# in hosts.allow, the start script /etc/init.d/sshd-backshot1 that
+# rc.services runs at every boot, the host name; the image's own
+# /etc/init.d/sshd left off: it fails on 7.5.3).  Adopt installs no
+# package (EasyOS's PKGget isn't one BackShot1 drives, and the image has
+# what the scripts use).  easyos_adopt puts back what a farm guest or a
+# changed drive may lack, each written through the running overlay into
+# the session, only where it isn't so already: the drive's keys in root's
+# authorized_keys, the fixed host key (in place), the start script's mode
+# bits, and then sshd restarted by it (start_service under rc.services).
+# easyos_check then checks and names whatever isn't so: the session written
+# straight to the disk (bko-holt dump's one live mode), the working
+# partition mounted, the host name, the keys, sshd's configuration (sshd -t;
+# sshd -T: root by key only, no passwords), TCP wrappers, the start script
+# on and the image's sshd off, sshd running, the tools the scripts use,
+# and the drive's bko-holt.  No mDNS (the image has no avahi-daemon:
+# BackShot1 reaches EasyOS by its address, BS1_HOST) and no firewall step
+# (the image starts none).  No LUKS step: EasyOS's image is a FAT and a
+# plain ext4, and bko-holt refuses an fscrypt policy.
+EASYOS_START=sshd-backshot1
+EASYOS_IMAGE_SSHD=/etc/init.d/sshd
+EASYOS_HOSTS_ALLOW=/etc/hosts.allow
+easyos_adopt() {
+    local line f changed=no
+    install -d -m 700 /root/.ssh
+    [[ -f /root/.ssh/authorized_keys ]] || install -m 600 /dev/null /root/.ssh/authorized_keys
+    while read -r line; do
+        [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys && continue
+        echo "$line" >>/root/.ssh/authorized_keys
+        echo "added to root's authorized_keys: ${line:0:40}..."
+    done <"$keys/authorized_keys"
+    for f in ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
+        cmp -s "$keys/$f" "/etc/ssh/$f" && continue
+        [[ -e /etc/ssh/$f ]] || install -m "$([[ $f == *.pub ]] && echo 644 || echo 600)" /dev/null "/etc/ssh/$f"
+        cat "$keys/$f" >"/etc/ssh/$f"
+        echo "wrote the fixed host key's /etc/ssh/$f"
+        changed=yes
+    done
+    chmod 600 /etc/ssh/ssh_host_ed25519_key
+    [[ -f /etc/init.d/$EASYOS_START ]] ||
+        { echo "bs1-adopt: no /etc/init.d/$EASYOS_START: this EasyOS isn't as easyos-bootstrap.sh leaves it; install it with that" >&2; return 1; }
+    [[ -x /etc/init.d/$EASYOS_START ]] || changed=yes
+    if [[ $changed == no ]] && running sshd; then
+        echo "unchanged: the host key, and /etc/init.d/$EASYOS_START (executable; sshd runs)"
+        return 0
+    fi
+    "$(command -v sshd || echo /usr/sbin/sshd)" -t || { echo "bs1-adopt: sshd -t refuses the configuration" >&2; return 1; }
+    start_service "$EASYOS_START"
+}
+# (pc runs each check it is given: shellcheck can't see them called.)
+# shellcheck disable=SC2317
+easyos_check() {
+    local bad=0 t h at why
+    pc() {
+        local what=$1
+        shift
+        if "$@" >/dev/null 2>&1; then echo "ok    $what"; else echo "bs1-adopt: FAIL  $what" >&2; bad=1; fi
+    }
+    pc_session() { (. "$here/bs1-common" && easyos_session_check); }
+    pc_keys() {
+        local line
+        [[ -f /root/.ssh/authorized_keys ]] || return 1
+        while read -r line; do
+            [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys || return 1
+        done <"$keys/authorized_keys"
+    }
+    pc_sshd_t() {
+        local t
+        t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
+        grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
+    }
+    pc_host() { local k; k=$(cat /proc/sys/kernel/hostname 2>/dev/null); [[ $(cat /etc/hostname 2>/dev/null) == "$SOURCE_HOST" && ${k%%.*} == "$SOURCE_HOST" ]]; }
+    # shellcheck disable=SC1091
+    at=$( (. "$here/bs1-common" && easyos_wkg_at) ) || at=
+    why=$(pc_session 2>&1) && why= || why=": ${why:0:300}"
+    pc "the session is written straight to the disk (.zramtl.flg 0, / an overlay whose upper is .session/session1)$why" pc_session
+    pc "the working partition is mounted at ${at:-/mnt/? (wkg_uuid= names none)}" findmnt -rn "${at:-/nonexistent}"
+    h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    pc "the host name is $SOURCE_HOST (/etc/hostname, and the kernel's: ${h:-none})" pc_host
+    pc "root's authorized_keys has the drive's keys" pc_keys
+    pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
+    pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+    pc "sshd -t" "$(command -v sshd || echo /usr/sbin/sshd)" -t
+    pc "sshd -T: root by key only, no passwords" pc_sshd_t
+    pc "TCP wrappers let sshd in (\"sshd: ALL\" in $EASYOS_HOSTS_ALLOW)" grep -qx 'sshd: ALL' "$EASYOS_HOSTS_ALLOW"
+    pc "/etc/init.d/$EASYOS_START is executable (rc.services runs it at every boot)" test -x "/etc/init.d/$EASYOS_START"
+    pc "the image's own $EASYOS_IMAGE_SSHD isn't executable (rc.services would run it, and it fails on 7.5.3)" test ! -x "$EASYOS_IMAGE_SSHD"
+    pc "sshd runs" running sshd
+    for t in python3 findmnt lsblk sfdisk blkid dpkg-query modprobe; do
+        pc "$t is there" command -v "$t"
+    done
+    if [[ -d /sys/firmware/efi ]]; then pc "efibootmgr is there" command -v efibootmgr; fi
+    pc "the drive's bko-holt runs here ($here/bin/bko-holt --version)" "$here/bin/bko-holt" --version
+    [[ $bad -eq 0 ]] || { echo "bs1-adopt: this EasyOS isn't as easyos-bootstrap.sh leaves it: put it right, or install it again" >&2; return 1; }
+}
+
+if [[ $easyos == yes ]]; then
+    echo "== EasyOS: root's keys, the fixed host key and sshd's start script (nothing installed)"
+    easyos_adopt || exit 1
+    echo "== EasyOS: easyos-bootstrap.sh's setup, checked"
+    easyos_check || exit 1
+    echo "== LUKS: none on EasyOS"
+    ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+    echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""
+    exit 0
+fi
 
 # Puppy Linux (docs/design/puppy.md): puppy-bootstrap.sh set BackShot1 up
 # in the save layer offline (Puppy's apt's openssh-server, avahi-daemon and

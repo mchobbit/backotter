@@ -492,6 +492,19 @@ fn easyos_load_plan() {
         assert!(m.contains(l), "{l}: {m}");
     }
     assert!(!m.contains("/mnt/bko-target\n"), "{m}");
+    // The source's root had no lost+found: mke2fs's removed right after
+    // the mount, before the restore sets the root's metadata.
+    assert_eq!(eo(&v).at(&["wkg", "root_lost_found"]), Some(&Value::Bool(false)));
+    let ml: Vec<&str> = m.lines().filter(|l| !l.starts_with('#')).collect();
+    let mi = ml.iter().position(|l| l.starts_with("mount -t ext4") && l.ends_with("/mnt/bko-target/mnt/vda2")).unwrap();
+    let mark = crate::load::easyos::lost_found_mark();
+    assert!(ml[mi + 1].starts_with(&format!("sh -c 'm={mark}; [ -e \"$m\" ] || exit 0; d=/mnt/bko-target/mnt/vda2/lost+found; if [ -d")), "{m}");
+    assert_eq!(ml.iter().filter(|l| l.contains("lost+found")).count(), 1, "{m}");
+    // Only after this load's own format stage made the ext4: its mark, the
+    // stage's last command, after the working partition's mke2fs.
+    let fl: Vec<&str> = fmt.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(fl.last().copied(), Some(format!("sh -c 'mkdir -p {} && printf '\\''%s\\n'\\'' /dev/vdb2 > {mark}'", crate::load::RUN_DIR).as_str()), "{fmt}");
+    assert!(fl.iter().any(|l| l.starts_with("mke2fs") || l.starts_with("mkfs.ext4")), "{fmt}");
     let r = stage_text(&b, Stage::Restore);
     assert!(r.contains("EasyOS: leave out /mnt/vda2/easyos/.session/tempwork/** too"), "{r}");
     let b = plan_of(&v, &["--repo", "/run/x/repo", "--snapshot", "latest"]);
@@ -662,4 +675,29 @@ fn easyos_load_from_offline_dump() {
     for no in ["chroot ", "grub-install", "efibootmgr"] {
         assert!(!bt.lines().filter(|l| !l.starts_with('#')).any(|l| l.contains(no)), "{no}: {bt}");
     }
+}
+
+/// A working partition whose root has lost+found (made by another mke2fs):
+/// recorded, and load leaves mke2fs's (the restore's own then); an older
+/// dump that doesn't say leaves it too.  Other systems: never.
+#[test]
+fn easyos_lost_found_kept_where_the_source_had_one() {
+    use crate::load::Stage;
+    let t = live_tree(false, Some("0"));
+    t.dir("/mnt/vda2/lost+found");
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None);
+    assert_eq!(eo(&v).at(&["wkg", "root_lost_found"]), Some(&Value::Bool(true)));
+    let b = plan_of(&v, &[]);
+    assert!(!stage_text(&b, Stage::Mount).contains("lost+found"));
+    assert!(!stage_text(&b, Stage::Format).contains("lost-found"));
+    let (mut v, _) = live_run(&live_tree(false, Some("0")));
+    let w = v.at_mut(&["boot", "easyos", "wkg"]).unwrap();
+    if let Value::Obj(o) = w {
+        o.retain(|(k, _)| k != "root_lost_found");
+    } else {
+        panic!("wkg");
+    }
+    let b = plan_of(&v, &[]);
+    assert!(!stage_text(&b, Stage::Mount).contains("lost+found"));
 }

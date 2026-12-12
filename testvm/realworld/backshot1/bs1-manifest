@@ -106,6 +106,13 @@ save folder's upper is matched against the lists as / (puppy_logical); the
 rest of the partition (the sfs files, the kernel, the initrd, SAVESPEC) and
 the ESP must come back as they were, and only the boot's own churn
 (PUPPY_IN_UPPER and the rest, puppy_rules) is expected besides.
+
+On EasyOS (docs/design/easyos.md), ROOT is the working partition at mnt/NAME
+and the FAT at run/easyos/esp, never the merged /.  The session's upper
+(WKG_DIR/.session/session1) is matched against the lists as / (the same
+mapping as Puppy's); the rest of the working partition and the FAT must
+come back as they were, and only the boot's own churn (EASYOS_IN_UPPER and
+the rest, easyos_rules) is expected besides.
 """
 
 import base64
@@ -599,6 +606,169 @@ def puppy_rules(uppers):
         save = e[:-len("/upper")]
         pats += [f"{e}/{p}" for p in PUPPY_IN_UPPER + PUPPY_RUN + PUPPY_BOOT] + [f"{save}/work/*", f"{save.rpartition('/')[0]}/fsckme.flg"]
     return sorted(set(pats))
+
+
+# EasyOS (docs/design/easyos.md; bs1-common's is_easyos).  The tree is the
+# working partition, the ext4 EasyOS has at mnt/NAME (NAME the kernel's
+# for it on that boot: nvme0n1p2 on the A100, never assumed), and the FAT
+# (Limine) at run/easyos/esp (holt/src/easyos.rs), never the merged /.  The
+# session's upper (WKG_DIR/.session/session1, WKG_DIR easyos) holds the
+# running system's own changes: it is matched against the lists as /, as
+# Puppy's save folder's is (puppy_logical).  Everything else is compared
+# with no exception: easy.sfs, the kernel, the initrd, the sfs files and
+# the FAT come back as they were.  An EasyOS baseline is one with such an
+# upper, as a directory, and run/easyos/esp.  Its boot's own churn, traced
+# in 7.5.3's initrd and rc scripts (easyos_rules; no real run yet: the
+# first one will add what these missed, as Puppy's did):
+#   - in the upper (EASYOS_IN_UPPER), written again at each boot:
+#     etc/rc.d/PUPSTATE (the initrd's 15prepare-switch writes it, rc.sysinit
+#     appends); the session's files link (the initrd's ln -snf); and
+#     rc.sysinit's: etc/mtab (rm, ln), var/service, mnt/wkg and
+#     var/lib/flatpak (ln -snf), var/cache (rm, ln to /tmp/var/cache),
+#     usr/sbin/init, usr/bin/login and usr/sbin/getty (rm, ln), usr/bin/df and
+#     NetworkManager.conf (cp -a), ROX-Filer's PuppyPin (sed -i),
+#     etc/modprobe.d/blacklist.conf (rm, echo), etc/udev/hwdb.bin (rm,
+#     udev-hwdb update), etc/pam.d and etc/pam.conf (written at each
+#     boot); rc.country's etc/keymap, etc/codepage and etc/clock;
+#     etc/machine-id and var/lib/dbus/machine-id (dbusmessagebus's
+#     dbus-uuidgen --ensure and cp -a); root/.Xauthority (X's); tmp (a
+#     tmpfs over it: only the empty directory); and all of run/, a plain
+#     directory in the session as Puppy's is (PUPPY_RUN: sshd's pid file,
+#     udev's database, BackShot1's own tree's mount points);
+#   - in the working directory (EASYOS_IN_WD): .fsckme.flg (rc.sysinit's
+#     running flag, removed at a clean shutdown), .easyos-bootcnt (the
+#     initrd's 06hardware-setup), sfs/settings/initrd/ (the initrd's CONFIG
+#     sed -i, dmesg.early cp -f, part2resize.log; rc.country's
+#     keymap.PROFILE), rc.sysinit's .syslogd.log (written all along) and
+#     its .bak1 and .bak2 (rotated at each boot), and the timeout logs;
+#     .session/tempwork, overlayfs's work directory, which the initrd
+#     empties at each boot and load restores empty (holt's
+#     easyos_restore_globs), and .tempwork;
+#   - from the first bs1-qemu run (czerny, 2026-12-12, the easyos guest):
+#     what the initrd's 15prepare-switch copies into the session at each
+#     boot from the initrd (cp -a --remove-destination: hwclock, dialog,
+#     sg_vpd, capsh), and what rc.sysinit writes again at each boot
+#     (etc/issue from DISTRO_NAME and uname; usr/local/bin/defaultconnect,
+#     "exec nm-setup") and 11hardware-profiling's
+#     etc/modprobe.d/ModprobeHardwareProfile (the video and audio PCI ids):
+#     the same bytes on the same machine, with new times (EASYOS_REMADE:
+#     REMADE's rule, in the upper only); and xwin's sfs/settings/xwin.log,
+#     which X's start writes anew (EASYOS_IN_WD);
+#   - from the first A100 run (2026-12-12, the restored system's second boot
+#     on that hardware): the per-hardware copies.  11hardware-profiling (the
+#     initrd) writes ModprobeHardwareProfile (the video and audio PCI ids,
+#     "8086:54c8+8086:46d1+"), then rm -rf's etc/modprobe.d.PROFILE and
+#     copies etc/modprobe.d to it (cp -a) at each boot, before rc.sysinit
+#     writes blacklist.conf; init.d/10alsa (rc.services) writes
+#     etc/asound.profile (SND_HW_PROFILE='0+pci+8086:54c8', from the cards'
+#     PCI ids) at each boot and, on the same hardware as the last boot,
+#     copies etc/asound.state, etc/asound.conf and etc/pulse/default.pa to
+#     NAME.SND_PROFILE (and root/.config/pulse to pulse.SND_PROFILE, which
+#     root/.config/* covers).  The source's first boot found no profile yet
+#     (its "hardware changed" branch makes no copies), so a restore's boot
+#     adds them; later boots rewrite them.  asound.profile is REMADE (the
+#     same bytes on the same machine); a copy may be added or changed only
+#     when it has its source's bytes, mode and owner, in the baseline or in
+#     the restored tree (easyos_copy_ok): one that differs, or is gone, is
+#     counted.  On other hardware 10alsa resets the live files themselves,
+#     and those are compared as ever;
+#   - from the A100's second verify (2026-12-12, X up on the restored
+#     system): what the desktop's start writes.  The same bytes, new times
+#     (EASYOS_REMADE): /root/Startup/osmo_tray's sed -i of
+#     root/.osmo/config.xml (enable_systray; the organizer's preferences,
+#     so other bytes are counted) and osmo's empty root/.osmo/lock; and
+#     quicksetup's lists (usr/share/i18n/dialog_table_x, var/local's
+#     quickset-keyboard-list, quickset-xrandr-list and
+#     quicksetup-timezone-table-x: written, then sed -i'd to the current
+#     choice), which delayedrun runs at each X start until the first-run
+#     wizard is finished (var/local/delayedrun_firstboot_flag; the
+#     source's never was).  The working directory's .XLOADED
+#     (EASYOS_IN_WD): xwin's running flag, "true" while X runs, removed
+#     when its "X exited uncleanly" dialog ends and written again, "false"
+#     at a clean exit.  .xinitrc's copy of PuppyPin to PuppyPinBACKUP
+#     (cp -a -f) at each X start: EASYOS_COPY;
+# Added only when the baseline has the working directory's .fsckme.flg
+# (EASYOS_FSCK_LF): the working partition's lost+found.  A live snapshot
+# always holds that running flag, so the restored disk's first boot is to
+# EasyOS's initrd one after an improper shutdown: init runs /sbin/fscheck,
+# e2fsck -p -f, whose pass 3 makes the lost+found the source's ext4 never
+# had (load removed mke2fs's).  bs1-verify checks it is e2fsck's (empty,
+# 0700, one block).  Only the directory: anything in it is a difference.
+# Added or changed only (EASYOS_ADDED): load's log beside the working
+# directory (mnt/NAME/bko-holt), as Puppy's; root/.gnupg (05first-boot-extra
+# makes it at a first boot); releases/ (written at a version change or a
+# rollback; a restore makes neither, but a baseline taken before EasyOS's
+# first save of it may lack it); and what follows each X start, not the
+# system's state: root/.dbus/session-bus/* (the session bus's address,
+# new at each start), root/.usb-drive-log-probedisk and -probepart
+# (probedisk's and probepart's lists of the USB drives they saw, plugged
+# then) and var/local/pup_event_frontend_scrn_x and _y (.xinitrc's screen
+# size, the display's then).  Gone, each is still a loss.
+EASYOS_ESP = "run/easyos/esp"
+EASYOS_UPPER = re.compile(r"(mnt/[^/]+)/((?:[^/]+/)?)\.session/session1")
+EASYOS_IN_UPPER = ["etc/rc.d/PUPSTATE", "files", "etc/mtab", "var/service", "mnt/wkg", "var/lib/flatpak", "var/cache",
+                   "usr/sbin/init", "usr/bin/login", "usr/sbin/getty", "usr/bin/df", "etc/NetworkManager/NetworkManager.conf",
+                   "root/Choices/ROX-Filer/PuppyPin", "etc/modprobe.d/blacklist.conf", "etc/udev/hwdb.bin",
+                   "etc/pam.d", "etc/pam.d/*", "etc/pam.conf", "etc/keymap", "etc/codepage", "etc/clock",
+                   "etc/machine-id", "var/lib/dbus/machine-id", "root/.Xauthority", "tmp", "run/*"]
+EASYOS_IN_WD = [".fsckme.flg", ".easyos-bootcnt", "sfs/settings/initrd/*", ".syslogd.log", ".syslogd.log.bak1",
+                ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*",
+                "sfs/settings/xwin.log", ".XLOADED"]
+EASYOS_REMADE = ["usr/sbin/hwclock", "usr/bin/dialog", "usr/bin/sg_vpd", "usr/sbin/capsh", "etc/issue",
+                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile", "etc/asound.profile",
+                 "root/.osmo/config.xml", "root/.osmo/lock", "usr/share/i18n/dialog_table_x",
+                 "var/local/quickset-keyboard-list", "var/local/quickset-xrandr-list", "var/local/quicksetup-timezone-table-x"]
+# A copy a boot or X's start makes in the upper, and what it copies
+# (easyos_copy_ok): 10alsa's NAME.CARD+pci+VVVV:DDDD (or +usb+),
+# 11hardware-profiling's modprobe.d.VVVV:DDDD+...+/NAME, .xinitrc's
+# PuppyPinBACKUP.
+EASYOS_COPY = [(re.compile(r"etc/(asound\.conf|asound\.state|pulse/default\.pa)\.[0-9]+\+(?:pci|usb)\+[0-9a-f]{4}:[0-9a-f]{4}"), "etc/{}"),
+               (re.compile(r"etc/modprobe\.d\.(?:[0-9a-f]{4}:[0-9a-f]{4}\+)+/([^/]+)"), "etc/modprobe.d/{}"),
+               (re.compile(r"root/Choices/ROX-Filer/PuppyPinBACKUP"), "root/Choices/ROX-Filer/PuppyPin")]
+EASYOS_ADDED_WD = ["releases", "releases/*"]
+EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*", "root/.dbus/session-bus/*", "root/.usb-drive-log-probedisk",
+                      "root/.usb-drive-log-probepart", "var/local/pup_event_frontend_scrn_x", "var/local/pup_event_frontend_scrn_y"]
+
+
+def easyos_uppers(rows):
+    """The session's uppers in an EasyOS manifest's ROWS (directories), when
+    the FAT is in it too."""
+    if EASYOS_ESP not in rows:
+        return []
+    return sorted(rel for rel, r in rows.items() if EASYOS_UPPER.fullmatch(rel) and stat.S_ISDIR(int(r[0], 8)))
+
+
+def easyos_rules(uppers, rows=None):
+    """The boot's churn on EasyOS, and what only a boot or a restore adds or
+    changes, as patterns of the tree's own paths: (EXPECTED, ADDED).  ROWS,
+    the baseline's: its working directory's .fsckme.flg lets the
+    partition's lost+found be added (EASYOS_FSCK_LF)."""
+    pats, added = [], []
+    for u in uppers:
+        m = EASYOS_UPPER.fullmatch(u)
+        part, wd = glob.escape(m.group(1)), glob.escape(m.group(1) + "/" + m.group(2))
+        e = glob.escape(u)
+        pats += [f"{e}/{p}" for p in EASYOS_IN_UPPER] + [f"{wd}{p}" for p in EASYOS_IN_WD]
+        added += [f"{part}/bko-holt", f"{part}/bko-holt/*"] + [f"{wd}{p}" for p in EASYOS_ADDED_WD] + [f"{e}/{p}" for p in EASYOS_ADDED_UPPER]
+        if rows is not None and f"{m.group(1)}/{m.group(2)}.fsckme.flg" in rows:
+            added.append(f"{part}/lost+found")
+    return sorted(set(pats)), sorted(set(added))
+
+
+def easyos_copy_ok(label, rel, uppers, old, new):
+    """Whether an added or changed REL in one of EasyOS's UPPERS is a boot's
+    per-hardware copy (EASYOS_COPY) with the bytes, mode and owner of what
+    it copies, in the baseline OLD or the restored NEW."""
+    if label not in ("added", "changed") or not stat.S_ISREG(int(new[rel][0], 8)):
+        return False
+    for u in uppers:
+        if not rel.startswith(u + "/"):
+            continue
+        r = rel[len(u) + 1:]
+        src = next((f"{u}/" + to.format(*m.groups()) for c, to in EASYOS_COPY if (m := c.fullmatch(r))), None)
+        return src is not None and any(src in rows and stat.S_ISREG(int(rows[src][0], 8))
+                                       and rows[src][:4] + rows[src][5:6] == new[rel][:4] + new[rel][5:6] for rows in (old, new))
+    return False
 
 
 def present_same(a, b):
@@ -2206,7 +2376,18 @@ def compare(old_path, new_path, reformatted=False):
     if pup:
         print(f"Puppy: the save folder's upper ({' '.join(pup)}) matched as /; the rest of the frugal install's partition and "
               f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added or changed by the restore: {' '.join(pup_added)}")
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
+    eos = easyos_uppers(old)
+    eos_remade = []
+    if eos:
+        eos_expected, eos_added = easyos_rules(eos, old)
+        eos_remade = EASYOS_REMADE
+        print(f"EasyOS: the session's upper ({' '.join(eos)}) matched as /; the rest of the working partition and the FAT "
+              f"compared with no exception; a boot's own: {' '.join(eos_expected)}; written again at each boot with the same bytes "
+              f"(in the upper): {' '.join(eos_remade)}; added or changed only: {' '.join(eos_added)}; a boot's per-hardware "
+              f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
+              f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
+        pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
+    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
                                                                 steamos, puppy=pup))
     if pear_remade:
         changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
@@ -2240,6 +2421,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
+                       and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))

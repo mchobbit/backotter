@@ -5,11 +5,18 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 (the first writer stopped at a usage limit with nothing saved); the holt
 plan below is approved.
 
-Status 2026-12-12 (os/easyos): the QEMU rehearsal PASSes (below). bko-holt's
-support is built with unit tests and a scenario ("bko-holt support as built",
-below, with the plan's deviations), adversarially reviewed and the findings
-fixed (37cc4cbb); not yet HoltTest'd or judged. BackShot1's scripts wait for
-Puppy's (on og1/20261211, not yet in origin/main).
+Status 2026-12-12 (os/easyos; an earlier state merged into main as
+d5df174a at the user's word): **BackShot1 PASSes on the A100** (run
+`easyos-7.5.3-20261212-192338`, driven from Bigfoot; re-verify 0 unexpected
+differences after 628f920f). Before it: the QEMU rehearsal, bko-holt's
+support (reviewed twice), HoltTest1 `easyos` (eo3, judge result approved by
+the user) and a full BackShot1 cycle in QEMU all PASS. Open for the user:
+whether load should reset EasyOS's running flags `.fsckme.flg` and
+`.XLOADED` (restore output; below), and merging os/easyos into main.
+
+Status 2026-12-12, later (os/easyos, on Puppy's BackShot1 support): the
+BackShot1 scripts are written and unit-tested ("BackShot1 scripts as
+built", below); not yet rehearsed in QEMU, not run on the A100.
 
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
@@ -120,8 +127,35 @@ util-linux's `blkid -c /dev/null -o device -t LABEL=...`, then
 `/usr/lib/udev/rules.d/60-persistent-storage.rules` is renamed `...HIDE`
 (a copy sits in `udevEOS/`, unchecked).
 
-`backshot1`'s DRIVE line already runs `modprobe -q xfs` before
-`mount LABEL=`, so the type guess sees xfs; it stays unrehearsed on EasyOS.
+`backshot1`'s DRIVE line runs `modprobe -q xfs` first. It passed the
+rehearsal, but there the drive is a plain XFS. On the A100 (2026-12-12) the
+drive is a hybrid Ubuntu ISO, with mybig512's XFS on its fourth partition.
+There an untyped `mount LABEL=mybig512` mounted that partition as iso9660,
+read-only, with the ISO's files. adopt then failed with "No such file or
+directory".
+
+Since then the Linux lane's DRIVE line mounts with `mount -t xfs LABEL=`.
+Every staged step also checks, after DRIVE, that the drive holds
+`backshot1/`, and names the file system if not. `stage` skips that check,
+since it makes the directory. bs1-qemu.py mounts its ext4 drive with
+`-t ext4`, and the rehearsal's mount on the rescue uses `-t xfs`.
+
+### The stick's serial (found on the A100, 2026-12-12)
+The same renamed rules leave udev with no `ID_SERIAL*` for USB disks, so
+lsblk's SERIAL is empty for both the stick and the drive, and the SCSI
+device's own `serial` attribute fails with ENXIO. bs1-to-stick then matched
+no stick against bs1.conf's STICK_SERIAL ("serial none") and stopped.
+
+bs1-to-stick now matches through bs1-common's `disk_serial`. It takes
+lsblk's SERIAL when there is one, as before. Otherwise it reads the iSerial
+the way udev's usb_id makes ID_SERIAL_SHORT for a usb-storage disk: the
+`serial` attribute of the USB device the disk hangs from, which is the
+nearest ancestor of `/sys/block/DISK/device` with `idVendor` and
+`idProduct`. As in usb_id, a control byte, a byte above 0x7f or a comma
+means no serial; outer spaces are trimmed, inner runs become `_`, and any
+other byte outside `[0-9A-Za-z#+.:=@_-]` becomes `_`. So the value equals
+what lsblk shows on distros whose udev does set it (FC27186B4E209 for the
+A100's stick).
 
 ### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
@@ -252,21 +286,250 @@ Deviations from the plan, each with its reason:
 8. The tree's path for the working partition is `/mnt/<kernel name as
    dumped>` (live `/mnt/nvme0n1p2`; offline the rescue's name for it).
    Nothing in EasyOS reads that path; load mounts it there.
+9a. lost+found (HoltTest1 eo1's fsmeta, 2026-12-12): the image's ext4 has
+   none at its root, and load's mke2fs makes one.  The dump records
+   `wkg.root_lost_found`; where it is false, load's mount stage removes,
+   right after mounting the working partition and before the restore
+   (which then sets the root's mtime), a lost+found that is exactly
+   mke2fs's: a directory, not a link, 0:0, mode 0700, empty.  Anything
+   else there is left and said; a dump without the key (older) changes
+   nothing.  Only once after this load's own format stage made the ext4:
+   that stage's last command leaves a mark in RUN_DIR
+   (`easyos-mkfs-lost-found`) and the removal consumes it, so a mount stage
+   run again on a resume (or after a reboot) never removes the restored
+   one (review, 2026-12-12).
 9. `source open` refuses an EasyOS working partition (`easyos_wkg`) and
    points at `dump --disk`, as it does Puppy's.
-10. BackShot1 scripts: not done on this branch.  The plan builds them on
-    Puppy's BackShot1 branches (`is_puppy`, the overlay root, the
-    private-tmpfs scratch, the layout's tree; commit 7e80f3c7), which are
-    on `og1/20261211` and not yet in `origin/main`, this branch's base.
-    Written here they would be a second copy of that framework and
-    conflict with it at the merge; they follow once `og1/20261211` is in
-    `origin/main` (merged into os/easyos at a day's start), or sooner if
-    the user says to merge it here.
+10. BackShot1 scripts: written once Puppy's BackShot1 support
+    (7e80f3c7 and the rest, from og1/20261211) was in this branch, on
+    its framework ("BackShot1 scripts as built", below).
 
 Still open for the gate: adversarial review of the holt/src changes; an
 offline test cell from a QEMU install (easyos-bootstrap-qemu.sh) for
 HoltTest; the fsmeta/judge comparison of restore output (the user's
-approval); the BackShot1 scripts (item 10); the A100 run.
+approval); the BackShot1 scripts' QEMU rehearsals (item 10, below); the
+A100 run.
+
+## BackShot1 scripts as built (os/easyos, 2026-12-12)
+
+**A100 run (PASS 2026-12-12, from Bigfoot, os/easyos):** bootstrap from the
+rescue stick ended BKO-EASYOS-INSTALL-OK (internal disk S7XMNF0Y787118);
+the firmware's BootOrder reaches the stick before the disk, so a one-time
+BootNext entry "EasyOS (BKO bootstrap)" (HD(1,MBR,...)\EFI\BOOT\BOOTX64.EFI,
+not in BootOrder) booted it; EasyOS answered SSH at 192.168.68.53 (the same
+lease as the rescue) about 80 s later with nothing asked. Conf
+`~/backotter-work/easyos-a100/thinkpad-easyos.conf` (STICK_SERIAL
+FC27186B4E209: the drive also holds a BACKOTTER partition). adopt,
+preflight, phase1 (1.1G) PASS; `cycle RUN 1 --erase-serial S7XMNF0Y787118`:
+to-stick, plan, phase2, reboot, wait-host PASS; verify then re-verify, PASS
+with 0 unexpected (missing 1, added 21, changed 1021, xattrs 1). The real
+run found: BusyBox mounting the hybrid-ISO drive's XFS partition as iso9660
+(f514209e), no USB serials from lsblk on EasyOS (ab6f2d4d), the
+per-hardware copies (2117013e) and what the desktop's start writes
+(628f920f). Logs: Bigfoot `~/backotter-work/easyos-a100/`. The A100 is
+left running the restored EasyOS.
+
+**bs1-qemu PASS (2026-12-12, czerny, os/easyos 1c195290, port 3170,
+`--reserve 8 6`):** run `easyos-7.5.3-20261212-135211`, repo 1.1G, one
+restore, PASS; compare: missing 0, added 3, changed 773, none unexpected.
+Earlier runs stopped on the avahi check (no avahi in EasyOS, fixed in
+99267a9f) and on bs1-verify (e2fsck's lost+found at the restored first boot
+and seven per-boot rewrites plus xwin.log, accepted in 1c195290). Logs:
+czerny:/bkoscratch/easyos-wt/bs1qemu-{1,2,3-pass}/.
+On Puppy's framework (`is_puppy`'s branches: the layout's tree, the
+private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
+58296547, 8b5881c5, 1d273590, 4a05ec96.
+
+- bs1-common: `is_easyos` as bko-holt's live check, by DISTRO_SPECS's
+  `DISTRO_NAME_NORMAL='EasyOS'`; `is_puppy` is false on EasyOS (easy.sfs
+  carries PUPSTATE). `easyos_wkg_at`: `/mnt/<kernel name>` of the
+  partition `wkg_uuid=` names (blkid, a full probe), else PUPSTATE's
+  WKG_DEV; never assumed (deviation 8). `root_mount` is it.
+  `easyos_session_check`: dump's live rule (`.zramtl.flg` 0,
+  EOS_TOP_LEVEL_ZRAM 0, EOSMODE bit 1 clear, `/`'s overlay upper the
+  working directory's `.session/session1`), in dump's words.
+  `easyos_layout`: boot.easyos's `wkg_at`, `wkg_dir`, `root_lost_found`.
+  The tree is the layout's (the ext4 at `/mnt/NAME`, the FAT at
+  `/run/easyos/esp` by its mount hint), TREE and RO_MOUNTS on
+  `puppy_scratch`'s private tmpfs (EasyOS's /run is in the session);
+  `make_tree` checks the layout's working partition is in it.
+  `system_settled` waits for rc.sysinit and rc.services (the
+  rc.services_ipc helpers never end and don't count); no failed units;
+  packages: dpkg's and `/root/.packages`' woof, devx and user lists;
+  distro name `easyos-7.5.3`.
+- bs1-backup: refuses zram mode at once (`easyos_session_check`); the
+  overlay root is not checked for coverage; phase 1 mounts the FAT
+  read-only on the private tmpfs, then `check_coverage`; `--preflight`
+  says the tree and checks coverage with the dump's hints.
+- bs1-adopt: an EasyOS branch before Puppy's, installing nothing.
+  `init_system` says `rc.services` (never sysv); `start_service` under it
+  sets the init script's mode bits and restarts it. `easyos_adopt` puts
+  back only what isn't so (the drive's keys in root's authorized_keys,
+  the fixed host key, `sshd-backshot1`'s mode bits; sshd restarted only
+  then); `easyos_check` checks easyos-bootstrap.sh's setup and names what
+  isn't so (session on disk, wkg mounted, host name, keys, sshd -t/-T,
+  hosts.allow, the start script on and the image's `/etc/init.d/sshd`
+  off, sshd running, the tools, the drive's bko-holt). No mDNS, no
+  firewall, no LUKS step.
+- bs1-manifest: the session's upper (`mnt/NAME/easyos/.session/session1`,
+  with `run/easyos/esp` in the baseline) is matched as /, through Puppy's
+  mapping. The boot's churn, traced in 7.5.3's initrd and rc scripts (no
+  real run yet; the first will add what these missed, as Puppy's did): in
+  the upper, PUPSTATE, the `files` link, rc.sysinit's links and copies
+  (etc/mtab, var/service, mnt/wkg, var/lib/flatpak, var/cache,
+  usr/sbin/init, usr/bin/login, usr/sbin/getty, usr/bin/df,
+  NetworkManager.conf, PuppyPin, modprobe.d/blacklist.conf, udev's
+  hwdb.bin, etc/pam.d, etc/pam.conf), rc.country's keymap, codepage and
+  clock, the machine-ids, .Xauthority, tmp, all of run/; in the working
+  directory `.fsckme.flg`, `.easyos-bootcnt`, `sfs/settings/initrd/*`
+  (CONFIG, dmesg.early, keymap.*), rc.sysinit's `.syslogd.log*` and
+  timeout logs, `.session/tempwork/*`, `.tempwork/*`. Added or changed
+  only: `mnt/NAME/bko-holt`, `root/.gnupg`, `releases/`.
+- From the second bs1-qemu run (czerny, 2026-12-12; adopt, backup,
+  restore and the restored boot passed, bs1-verify failed two checks):
+  - lost+found at the restored working partition's root, after its first
+    boot. Cause, from the initrd: a live snapshot always holds
+    `easyos/.fsckme.flg` (rc.sysinit writes it at each boot, rc.shutdown
+    removes it), load restores it, and init (line 318) then takes the
+    restored first boot for one after an improper shutdown:
+    `/sbin/fscheck` runs `e2fsck -p -f`, whose pass 3 makes the missing
+    lost+found ("/lost+found not found.  CREATED.", shown with a local
+    ext4: 0700, root's, one block, where mke2fs's has 16 KiB). HoltTest1
+    compared the disk before booting it, so it never saw this. The source
+    gets one too after any unclean shutdown. bs1-verify now takes a
+    lost+found only when the layout says the snapshot had the flag
+    (`fsckme_flg`) and it is e2fsck's (empty, 0700, 0:0, one block),
+    and says the file system's last check and mount count; bs1-manifest
+    allows the directory alone, added, only when the baseline has the
+    flag. Not changed (restore output, the user's call): load could leave
+    the running flag out, so that the restored first boot runs no fsck
+    and the partition stays without lost+found, as the source's.
+  - Written again at each boot with the same bytes and new times, in the
+    upper (bs1-manifest's EASYOS_REMADE): the initrd's 15prepare-switch
+    copies hwclock, dialog, sg_vpd and capsh from the initrd (`cp -a
+    --remove-destination`); rc.sysinit writes etc/issue and
+    usr/local/bin/defaultconnect; 11hardware-profiling writes
+    etc/modprobe.d/ModprobeHardwareProfile (the PCI ids of the video and
+    audio devices). X's start rewrites `sfs/settings/xwin.log`
+    (EASYOS_IN_WD).
+  - The per-hardware copies (the first A100 cycle, 2026-12-12, verify
+    with ab6f2d4d: 4 added and 2 changed outside the lists). The source
+    was booted once on the A100 and backed up; the restored system's boot
+    was its second on that hardware.
+    - 11hardware-profiling (initrd) writes ModprobeHardwareProfile, then at
+      each boot rm -rf's `etc/modprobe.d.<video+audio ids>` (here
+      `8086:54c8+8086:46d1+`) and copies `etc/modprobe.d` to it (BusyBox
+      `cp -a`: mtimes to the second). That copy is made before rc.sysinit
+      writes blacklist.conf (from MODULESCONFIG's SKIPLIST), so the first
+      boot's copy lacked it and the restored boot's has the restored one.
+    - init.d/10alsa (rc.services) writes `etc/asound.profile`
+      (`SND_HW_PROFILE='0+pci+8086:54c8'`) at each boot. On the same
+      hardware as the last boot it copies `etc/asound.state`,
+      `etc/asound.conf`, `etc/pulse/default.pa` to `NAME.<SND profile>`
+      and `root/.config/pulse` to `pulse.<SND profile>`. On a first boot or
+      other hardware it takes its "hardware changed" branch instead: no
+      copies, and the live files reset or restored from that profile's
+      copies. mscw (the sound card wizard) also writes them when the user
+      runs it.
+    - So these copies are derived: each holds the bytes of a live file
+      that is itself compared, and a restore to the same machine loses
+      nothing through them. bs1-manifest now takes `etc/asound.profile` as
+      REMADE (the same bytes on the same machine), and a copy
+      (`etc/{asound.conf,asound.state,pulse/default.pa}.N+pci|usb+VVVV:DDDD`,
+      `etc/modprobe.d.(VVVV:DDDD+)+/NAME`) as added or changed only when it
+      has its source's bytes, mode and owner in the baseline or the
+      restored tree (`easyos_copy_ok`). A copy with other bytes, an extra
+      file in the profile directory, or a copy gone is still counted.
+      `root/.config/pulse.*` was already covered by `root/.config/*`.
+    - The A100's manifests (RUN easyos-7.5.3-20261212-192338) compare
+      clean with this (0 unexpected).
+  - What X's start writes (the A100's second verify with 2117013e, ~9 min
+    after the restored boot, X up since the first: 13 changed outside the
+    lists). 11 of the 13 had the same bytes (from the two manifests):
+    - The same bytes, new times (EASYOS_REMADE):
+      - `/root/Startup/osmo_tray` runs `sed -i` on `root/.osmo/config.xml`
+        (enable_systray) at each desktop start, and osmo makes an empty
+        `root/.osmo/lock`. config.xml holds the organizer's preferences, so
+        other bytes are counted.
+      - quicksetup rewrites its lists: `usr/share/i18n/dialog_table_x`, and
+        `quickset-keyboard-list`, `quickset-xrandr-list` and
+        `quicksetup-timezone-table-x` in `var/local`. Each is written,
+        then `sed -i`'d to the current choice. delayedrun runs quicksetup
+        (the first-run wizard) at each X start until
+        `var/local/delayedrun_firstboot_flag` exists. The source never
+        finished it, so it is open again on the restored desktop. Other
+        choices would be other bytes, and those are counted.
+    - Per start, allowed changed (EASYOS_ADDED; still a loss if gone):
+      - `root/.dbus/session-bus/*`: the session bus's address, new at each
+        start (here 463 to 462 bytes).
+      - `root/.usb-drive-log-probedisk` and `-probepart`: the USB drives
+        that probedisk and probepart saw.
+      - `var/local/pup_event_frontend_scrn_x` and `_y`: .xinitrc's screen
+        size, which follows the display.
+    - The working directory's `.XLOADED` (EASYOS_IN_WD) is xwin's running
+      flag:
+      - xwin writes `true` when X starts, and `false` when X exits cleanly.
+      - A start that finds `true` shows a 30-second "X seems to have exited
+        uncleanly" dialog. The flag is removed when the dialog ends and
+        written again.
+      - A live snapshot always holds `true`, so the restored first X start
+        waits on that dialog (the first verify, ~1 min after the boot,
+        came before X).
+      - As with `.fsckme.flg`, bko-holt load could reset it; that is a
+        change to restore output, so it needs the user's approval, not
+        done.
+    - `root/Choices/ROX-Filer/PuppyPinBACKUP`: `.xinitrc` copies PuppyPin
+      to it at each X start (`cp -a -f`). Here it changed from the
+      source's older copy (0644, 1492 bytes) to the baseline's PuppyPin
+      (0664, 2337 bytes). It is taken only as a copy (`EASYOS_COPY`): with
+      PuppyPin's bytes, mode and owner, in the baseline or the restored
+      tree. Otherwise it is counted.
+    - Both A100 compares (the first and second verify's manifests) are 0
+      unexpected with this.
+- bs1-restore: the diff's removals under the layout's
+  `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
+  `lost+found` at the restored working partition's root where
+  `root_lost_found` is false stops it (load's mount stage should have
+  removed it, 9a).
+- bs1-verify: load's log at `/mnt/NAME/bko-holt`; no `lost+found` there
+  when the source had none; the tree from the restored system's own dump.
+- bs1-qemu.py: the access-time probe on an overlay is also looked for
+  under its upper (EasyOS's `/var/tmp` is in the session). On EasyOS
+  (`EASYOS_PROBE`) it checks no avahi-daemon, at the source or the
+  restored boot, and says the system is reached by its address; the
+  restored boot's disk is found through the working partition
+  (`EASYOS_ROOT`), / being an overlay. Its first run on czerny
+  (2026-12-12) passed bs1-adopt and stopped at "avahi-daemon is running".
+- easyos-bootstrap-qemu.sh: its drive stage also mounts the drive with the
+  backshot1 driver's own DRIVE line (`modprobe -q xfs`, BusyBox's
+  `mount LABEL=`).
+- Tests: testvm/test2/tests/test_bs1_easyos.py and test_bs1_manifest.py's
+  EasyosChurn.
+
+Rehearsals to run before the A100 (1 PASSed on czerny 2026-12-12 with
+8de3201d, the DRIVE line included; 2 stopped at the avahi check, fixed
+since), each from an rsync of
+this branch to `~/backotter-work/easyos-wt` on czerny (the guest and the
+EasyOS bko-holt are there only):
+
+1. The bootstrap rehearsal again (the staged scripts parse; the DRIVE
+   line), about 10-15 min, as "QEMU rehearsal" above:
+   `cmp-run.sh --reserve 5 10`, `WEAR_TAG=easyos:rehearse`,
+   `DISK_DIR=/bkoscratch/easyos-wt`.
+2. The full BackShot1 cycle on the `easyos` guest (backup, rescue
+   restore, verify; adopt first), about 20-30 min, as the README's
+   bs1-qemu.py runs: TOOLS_DIR with the EasyOS bko-holt
+   (`/bkoscratch/easyos-wt/holt-bin/bko-holt`, bba54f10d687) and the
+   host's `bko-bin/linux/rustic-bko`; the guest's 32 GiB disk holds about
+   3 GiB (HoltTest1 ran in `--reserve 6 6`), so `cmp-run.sh --reserve 8 6`,
+   `WEAR_TAG=bs1:easyos`, a port of its own (czerny's range 3100-3199).
+
+Open for the A100 run: the keyboard profile (a USB keyboard present only
+for the rescue costs one 300 s wait at the first boot); the address
+(no mDNS: `BS1_HOST=<IP>`; the rescue's DHCP lease and EasyOS's may
+differ, so a reservation for the A100's MAC helps); the DRIVE line until
+rehearsal 1 passes; the churn list until a real run; nothing holds sleep
+(no logind; a desktop power manager could suspend).
 
 ## QEMU rehearsal (PASS 2026-12-12)
 On czerny (pick-host), under `cmp-run.sh --reserve 5 10` in /mnt/bko-ram,
@@ -299,3 +562,32 @@ offline HoltTest cell.
 Not proven here: the keyboard profile on the A100 (a USB keyboard present
 only for the rescue costs one 300 s wait at the first boot); mDNS (no avahi
 in the image: BackShot1 reaches EasyOS by IP).
+
+## HoltTest1 (PASS 2026-12-12; judge result approved by the user)
+Guest `easyos` in czerny's cache only (`~/backotter-work/vms/easyos/`, made
+by `testvm/make-easyos.sh` from the rehearsal's installed disk, re-keyed
+offline; never in the vm-store), NVMe, UEFI, 4 GiB.
+
+```
+cd ~/backotter-work && WEAR_TAG=easyos:ht1 HT_PORT=2693 HT_HOLT_BIN=/bkoscratch/easyos-wt/holt-bin \
+  ./cmp-run.sh --reserve 6 6 sudo -E ~/backotter-work/easyos-wt/testvm/holttest1d/ht1.sh easyos eoN
+```
+
+- eo1 (bko-holt 099b1e379969): FAIL, one fsmeta DIFF, an extra
+  `lost+found` at the working ext4's root (the vendor's ext4 has none,
+  mke2fs makes one). Fixed in 1869383e (deviation 9a), guarded against a
+  resumed load in 7ef1b103 after review.
+- eo2 (1ceedafbfdc7): PASS. eo3 (bba54f10d687, the final binary): PASS,
+  the same result: the restored disk boots by itself, SSH 46 s after
+  power-on, nothing asked, as the source on every EasyOS key (whiteout and
+  opaque dir included); MBR code and sectors 1-2047, kernel, initrd, sfs,
+  limine.conf, BOOTX64.EFI, both file systems' ids, labels and features
+  (`encrypt`) the source's; fsmeta 0 differences over 1261 held paths, 8
+  boot-stage items excused (two sockets; `.session/tempwork` emptied; load's
+  log in `/mnt/<dev>/bko-holt` and the root's entry for it; one hard-linked
+  whiteout, `session1/usr/share/doc/HOWTO-bash-parameter-expansion.htm`,
+  restored as its own inode: the archivers relink regular files only, a
+  limit shared by every OS); dumps 0 differences, 7 ignored of 564.
+  The user approved this result on 2026-12-12.
+
+Run dirs: czerny:/bkoscratch/holttest1d/eo{1,2,3}/easyos.

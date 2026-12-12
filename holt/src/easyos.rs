@@ -986,6 +986,13 @@ fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Colle
         .set("zramtl", zramtl.as_deref().map(str::trim))
         .set("lockdown_flg", sys.exists(&join(&d, LOCKDOWN)))
         .set("fsckme_flg", fsckme)
+        // Whether the partition's root has lost+found: the image's ext4
+        // (made by its author) has none, and load's mke2fs makes one, which
+        // load then removes (load/easyos.rs, `lost_found_cmd`).
+        .set("root_lost_found", {
+            let lf = join(base, "lost+found");
+            sys.is_dir(&lf) && sys.readlink(&lf).is_none()
+        })
         .set("fscrypt", enc)
         .build();
     // The session: the overlay's upper and its work directory.

@@ -568,6 +568,7 @@ HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
 # (GNOME OS: the raw partitions' images for the backup, rawpart_stage; the
 # restored boots' TPMs and variable stores of cells c and d, gnomeos_cell_c
 # and gnomeos_cell_d.)
+HT_BULK+=(rawvol-stage)   # (the raw volumes' images for the backup: rawvol_stage)
 HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-vars.fd)
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
@@ -660,8 +661,125 @@ rawpart_unstage() {
     if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
     rm -rf "$RAWDEV" "$RAWSTAGE"
 }
+# The raw volumes' images (crate::qubes::raw_volumes: an LV the dump takes
+# as its bytes, not its files: one holding nothing bko-holt recognises,
+# such as Nobara's read-only nobara_reserve, docs/design/nobara.md G7; a
+# partition table; a type load can't make).  The dump lists each as a
+# backup source of fstype raw, from null, at /.bko-holt/raw/VG/LV.img of
+# the backup's tree, which load lists before it erases anything and writes
+# back to its LV (bko-holt raw-write).  Nothing mounts them, so a backup of
+# the mounted tree alone has none, and load refuses it (exit 4, "the raw
+# images in the backup couldn't be checked").  rawvol_source makes
+# /.bko-holt/raw in the live source's root, their mount point, as a backup
+# of the running machine would.  rawvol_stage MOUNTPOINT copies each LV
+# sparse from vm-mount's read-only mapping of it (its state's "lv VG LV
+# DMNAME" line; a group LVM activated itself, /dev/VG/LV) into RAWVOLSTAGE
+# (R's, HT_BULK) as VG/LV.img, each its dump's size, with its SHA-256
+# beside it (LV.img.sha256, which load checks the image by), refusing one
+# the stage's file system has no room for at the LV's full size; gives the
+# stage's root the mount point's mode, owner, xattrs and times (the
+# backup's node of /.bko-holt/raw is the stage's root, and the restore
+# keeps that directory: only what is under it goes to the LVs); and binds
+# it read-only there.  rawvol_unstage unbinds and removes it, after the
+# backup and before fsmeta's record of the source (which the restored
+# tree, without the images, is held to), and from ht_release after a cut.
+# Exit 1 (a FAIL said) when a dump with raw volumes can't be staged.
+RAWVOLSTAGE=$R/rawvol-stage RAWVOL_MAPPER=/dev/mapper
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size).
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# The raw volumes' mount point in the live source (gkey's guest): made when
+# the dump lists any.  Exit 1 (a FAIL said) when it can't be made.
+rawvol_source() {
+    local n
+    [[ -s $R/dumps/src.json ]] || return 0
+    n=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null | grep -c .) || n=0
+    [[ $n -gt 0 ]] || return 0
+    sshk "$gkey" 'mkdir -p /.bko-holt/raw' ||
+        { bad "rawvol: make /.bko-holt/raw in the source's root (the $n raw volumes' mount point for the backup)"; return 1; }
+    ok "rawvol: the dump lists $n raw volumes; /.bko-holt/raw made in the source's root, their images' mount point for the backup"
+}
+rawvol_stage() {
+    local mp=$1 want st vg lv bytes path dev dm img sum have free n=0 err
+    # (No dump, or a broken one: the source phase said so already.)
+    [[ -s $R/dumps/src.json ]] || return 0
+    want=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawvol: dumps/src.json unreadable: no raw volume staged"; return 0; }
+    [[ -n $want ]] || return 0
+    if grep -q '^?' <<<"$want"; then
+        bad "rawvol: a raw volume's source isn't /dev/VG/LV at /.bko-holt/raw/VG/LV.img: $(grep '^?' <<<"$want" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
+    [[ -s $st ]] || { bad "rawvol: no vm-mount state for $mp ($st)"; return 1; }
+    [[ -d $mp/.bko-holt/raw ]] || { bad "rawvol: the source's tree has no .bko-holt/raw to bind the images at (rawvol_source makes it)"; return 1; }
+    rm -rf "$RAWVOLSTAGE"; mkdir -p "$RAWVOLSTAGE"; : > "$R/logs/rawvol-stage.txt"
+    while read -r vg lv bytes path; do
+        [[ $bytes =~ ^[0-9]+$ ]] || { bad "rawvol: $vg/$lv: the dump has no size of it"; rawvol_unstage; return 1; }
+        dm=$(awk -v g="$vg" -v l="$lv" '$1 == "lv" && $2 == g && $3 == l { print $4 }' "$st" | tail -n 1)
+        if [[ -n $dm ]]; then
+            dev=$RAWVOL_MAPPER/$dm
+        elif awk -v g="$vg" '$1 == "vg" && $2 == g { f = 1 } END { exit !f }' "$st"; then
+            dev=/dev/$vg/$lv   # (a group LVM activated itself, under its own names)
+        else
+            bad "rawvol: $vg/$lv: vm-mount set up no volume group $vg ($st)"; rawvol_unstage; return 1
+        fi
+        [[ -r $dev ]] || { bad "rawvol: $vg/$lv: no $dev (not active?)"; rawvol_unstage; return 1; }
+        have=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -L -c %s "$dev")
+        [[ $have == "$bytes" ]] || { bad "rawvol: $vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; rawvol_unstage; return 1; }
+        free=$(df -B1 --output=avail "$RAWVOLSTAGE" | tail -n 1 | tr -d ' ')
+        [[ $free =~ ^[0-9]+$ ]] || free=0
+        ((free > bytes)) ||
+            { bad "rawvol: $vg/$lv: $((bytes >> 20)) MiB wouldn't surely fit in $RAWVOLSTAGE ($((free >> 20)) MiB free; run on /bkoscratch: HT_RAM=0)"; rawvol_unstage; return 1; }
+        img=$RAWVOLSTAGE/${path#/.bko-holt/raw/}
+        mkdir -p "${img%/*}"
+        if ! err=$(cp --sparse=always "$dev" "$img" 2>&1); then
+            bad "rawvol: $vg/$lv: copy $dev: $err"; rawvol_unstage; return 1
+        fi
+        sum=$(sha256sum < "$img" | cut -c1-64)
+        [[ ${#sum} == 64 ]] || { bad "rawvol: $vg/$lv: no SHA-256 of $img"; rawvol_unstage; return 1; }
+        echo "$sum  ${img##*/}" > "$img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >> "$R/logs/rawvol-stage.txt"
+        n=$((n + 1))
+    done <<<"$want"
+    if ! err=$(python3 -I -c "$RAWVOL_META_PY" "$mp/.bko-holt/raw" "$RAWVOLSTAGE" 2>&1); then
+        bad "rawvol: give the stage the mode, owner, xattrs and times of $mp/.bko-holt/raw: $(tail -n 1 <<<"$err")"; rawvol_unstage; return 1
+    fi
+    if ! mount --bind "$RAWVOLSTAGE" "$mp/.bko-holt/raw" || ! mount -o remount,bind,ro,noatime "$mp/.bko-holt/raw"; then
+        bad "rawvol: bind the staged images read-only at $mp/.bko-holt/raw"; rawvol_unstage; return 1
+    fi
+    ok "rawvol: $n raw volumes staged from the source's LVs ($(cut -d' ' -f1 "$R/logs/rawvol-stage.txt" | paste -sd ' ' -); each its dump's size, a .sha256 beside it: $(du -sh "$RAWVOLSTAGE" | cut -f1) on disk) and bound read-only at .bko-holt/raw for the backup"
+}
+rawvol_unstage() {
+    local b=$SRC_MP/.bko-holt/raw
+    if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
+    rm -rf "$RAWVOLSTAGE"
+}
 HT_MOUNTED=""
-ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
+ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rawvol_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -3264,6 +3382,7 @@ phase_source() {
         fi
     fi
     sshk "$gkey" 'rm -f /root/bko-holt'
+    rawvol_source || { vm_down "$gkey"; return; }
     if zbm_is "$R/dumps/src.json"; then zbm_source || { vm_down "$gkey"; return; }; fi
     vm_down "$gkey"
 # t2-only: rolog
@@ -3292,6 +3411,11 @@ phase_backup() {
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
         return
     fi
+    if ! rawvol_stage "$SRC_MP"; then
+        rawpart_unstage
+        (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
+        return
+    fi
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_mounts || return
 # t2-only-end
@@ -3301,6 +3425,8 @@ phase_backup() {
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
+    # (The raw volumes' images are in the backup; the record is of the tree without them, as the restore makes it.)
+    rawvol_unstage
     python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src

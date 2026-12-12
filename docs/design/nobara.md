@@ -294,6 +294,14 @@ review. ultramarine.md and zimaos.md record the same gap.
 - **G7:** nobara_reserve is read-only and has no file system. holt puts
   read-only back after writing, and the tags come back with vgcfgrestore.
   Check dump's warnings and load's plan.txt on the first backup.
+  dump takes it as a raw volume ("nothing bko-holt recognises is on it"):
+  a backup source at `/.bko-holt/raw/<VG>/nobara_reserve.img`, which
+  nothing mounts, so the backup has to stage it. HoltTest1 nob1 (Chopin,
+  2026-12-12) failed load's restore stage (exit 4, "the raw images in the
+  backup couldn't be checked") because ht1.sh staged raw partitions only.
+  ht1.sh now stages raw volumes too (`rawvol_source`, `rawvol_stage`).
+  BackShot1 doesn't yet: bs1-backup's `unhinted_check` stops at preflight,
+  before anything is erased.
 - **G8:** bs1-adopt falls through to `dnf install -y` for `ID=nobara`, and
   its dracut remake is per kernel. Nothing to change.
 - **First boot NVRAM (A100):** the installer's efibootmgr call most likely

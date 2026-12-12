@@ -1381,20 +1381,125 @@ fn partitioned(sys: &Sys, n: &str) -> bool {
 
 /// Each disk of this machine (`/sys/block`) with a size that the kernel
 /// partitioned (`partitioned`): its GPT's PARTUUIDs, or why it couldn't be
-/// read (it couldn't be opened, a read fell short inside it, or no answer
-/// within `HOST_READ_LIMIT`).  `offline` looks for the fixed PARTUUIDs on
-/// all of them, not only on the disks `dump --disk` was given.
+/// read (it couldn't be opened, a read fell short inside it before its
+/// PARTUUIDs were known, or no answer within `HOST_READ_LIMIT`).
+/// `offline` looks for the fixed PARTUUIDs on all of them, not only on the
+/// disks `dump --disk` was given.
 pub fn host_disks(sys: &Sys) -> HostDisks {
-    host_disks_with(sys, HOST_READ_LIMIT, table_at)
+    host_disks_with(sys, HOST_READ_LIMIT, &read_command)
 }
 
-/// `host_disks`, each table read by READ (in a thread of its own, all of
-/// them within LIMIT).
+/// The hidden subcommand that reads one disk's table for `host_disks`, in
+/// a process of its own (`read_gpt_main`); the first word of each line of
+/// its answer.
+pub const READ_GPT: &str = "zimaos-read-gpt";
+
+/// How `host_disks` reads the table of the disk node PATH in SS-byte
+/// sectors: this bko-holt again, as `bko-holt zimaos-read-gpt PATH SS`.
+#[cfg(not(test))]
+pub fn read_command(path: &std::path::Path, ss: u64) -> std::process::Command {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "bko-holt".into());
+    let mut c = std::process::Command::new(exe);
+    c.arg(READ_GPT).arg(path).arg(ss.to_string());
+    c
+}
+
+/// In a test, this test binary running `tests::read_gpt_child` alone, which
+/// answers as `bko-holt zimaos-read-gpt PATH SS` would
+/// (`READ_GPT_CHILD`).
+///
+/// # Panics
+///
+/// Where this test binary has no path.
+#[cfg(test)]
+pub fn read_command(path: &std::path::Path, ss: u64) -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    c.args([
+        "--exact",
+        "zimaos::tests::read_gpt_child",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ])
+    .env(tests::READ_GPT_CHILD, format!("{ss} {}", path.display()));
+    c
+}
+
+/// T as `read_gpt_main` prints it: a `gpt` line with the PARTUUIDs where
+/// there is a GPT, a `fault` line where a read fell short, and `done`.
+pub fn answer_text(t: &TableRead) -> String {
+    let mut out = String::new();
+    if let Some(u) = &t.uuids {
+        out.push_str(READ_GPT);
+        out.push_str(" gpt");
+        for x in u {
+            out.push(' ');
+            out.push_str(x);
+        }
+        out.push('\n');
+    }
+    if let Some(f) = &t.fault {
+        out.push_str(READ_GPT);
+        out.push_str(" fault ");
+        out.push_str(&f.replace(['\n', '\r'], " "));
+        out.push('\n');
+    }
+    out.push_str(READ_GPT);
+    out.push_str(" done\n");
+    out
+}
+
+/// `answer_text` read back from a reader's output TEXT (lines of anything
+/// else ignored); None without its `done` line.
+pub fn parse_answer(text: &str) -> Option<TableRead> {
+    let mut t = TableRead::default();
+    let mut done = false;
+    for l in text.lines() {
+        let Some(rest) = l.strip_prefix(READ_GPT).and_then(|r| r.strip_prefix(' ')) else {
+            continue;
+        };
+        if rest == "done" {
+            done = true;
+        } else if let Some(u) = rest.strip_prefix("gpt") {
+            t.uuids = Some(u.split_whitespace().map(str::to_string).collect());
+        } else if let Some(f) = rest.strip_prefix("fault ") {
+            t.fault = Some(f.to_string());
+        }
+    }
+    done.then_some(t)
+}
+
+/// `bko-holt zimaos-read-gpt DEVICE SS` (not in the usage: `host_disks`
+/// runs it, one process per disk, so that a read that never returns holds
+/// up only that process, which it kills and leaves): DEVICE's GPT in
+/// SS-byte sectors (`table_at`), as `answer_text`.  Exit 0, 2 on bad usage.
+pub fn read_gpt_main(args: &[String]) -> u8 {
+    let [dev, ss] = args else {
+        eprintln!("usage: bko-holt {READ_GPT} DEVICE SECTOR-SIZE");
+        return 2;
+    };
+    let Some(ss) = ss.parse::<u64>().ok().filter(|&n| n >= 512) else {
+        eprintln!("bko-holt {READ_GPT}: bad sector size {ss:?}");
+        return 2;
+    };
+    print!("{}", answer_text(&table_at(std::path::Path::new(dev), ss)));
+    0
+}
+
+/// `host_disks`, each table read by a process of its own (COMMAND's for
+/// the node and its sector size, whose output `parse_answer` reads), all
+/// of them within LIMIT.  A process that hasn't answered by then is killed
+/// and left (never waited on: one blocked in a read of a dead disk can't
+/// die until the read returns, which may be never, and this process ends
+/// without it); those that answered are reaped.
+#[allow(clippy::too_many_lines)]
 pub fn host_disks_with(
     sys: &Sys,
     limit: std::time::Duration,
-    read: fn(&std::path::Path, u64) -> TableRead,
+    command: &dyn Fn(&std::path::Path, u64) -> std::process::Command,
 ) -> HostDisks {
+    use std::io::Read;
+    use std::process::Stdio;
     let (mut out, mut unread) = (Vec::new(), Vec::new());
     if !sys.privileged {
         return (out, unread);
@@ -1419,42 +1524,69 @@ pub fn host_disks_with(
         jobs.push((n.clone(), sys.p(&format!("/dev/{n}")), ss));
     }
     let deadline = std::time::Instant::now() + limit;
-    let waits: Vec<_> = jobs
-        .into_iter()
-        .map(|(n, path, ss)| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new()
-                .name("bko-holt-zimaos-gpt".into())
-                .spawn(move || {
-                    let _ = tx.send(read(&path, ss));
-                });
-            (n, rx, spawned.ok())
-        })
-        .collect();
-    for (n, rx, handle) in waits {
-        let Some(handle) = handle else {
-            // No thread to be had: no table read, said so.
-            unread.push((n, "no thread could be started to read it".to_string()));
-            continue;
-        };
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let got = match rx.recv_timeout(left) {
-            Ok(t) => t,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                unread.push((n, format!("no answer to its reads within {limit:?}")));
-                continue; // the thread is left; it dies with the process
-            }
-            // The reader panicked (a bug): the panic goes on here.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
-                Err(panic) => std::panic::resume_unwind(panic),
-                Ok(()) => continue,
-            },
-        };
-        if let Some(why) = got.fault {
-            unread.push((n.clone(), why));
+    let mut running = Vec::new();
+    for (n, path, ss) in jobs {
+        let spawned = command(&path, ss)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => running.push((n, child)),
+            // No process to be had: no table read, said so.
+            Err(e) => unread.push((n, format!("no process could be started to read it ({e})"))),
         }
-        if let Some(u) = got.uuids {
-            out.push((n, u));
+    }
+    let mut answers = Vec::new();
+    loop {
+        let mut still = Vec::new();
+        for (n, mut child) in running {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // It has exited: all it wrote is in the pipe.
+                    let mut text = String::new();
+                    if let Some(mut o) = child.stdout.take() {
+                        let _ = o.read_to_string(&mut text);
+                    }
+                    answers.push((n, parse_answer(&text).ok_or(status)));
+                }
+                Ok(None) => still.push((n, child)),
+                Err(e) => unread.push((n, format!("its reader couldn't be waited on ({e})"))),
+            }
+        }
+        running = still;
+        if running.is_empty() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Past the limit: killed, reaped if it dies at once, else left (to
+    // init, once this process ends).
+    for (n, child) in &mut running {
+        let _ = child.kill();
+        unread.push((
+            n.clone(),
+            format!("no answer to its reads within {limit:?}"),
+        ));
+    }
+    let grace = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    while !running.is_empty() && std::time::Instant::now() < grace {
+        running.retain_mut(|(_, c)| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+        if !running.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    for (n, got) in answers {
+        match got {
+            Err(status) => unread.push((n, format!("its reader gave no answer ({status})"))),
+            // The PARTUUIDs known (a later read, the backup GPT's, may
+            // have fallen short): looked at, no warning (review M4).
+            Ok(TableRead { uuids: Some(u), .. }) => out.push((n, u)),
+            Ok(TableRead {
+                uuids: None,
+                fault: Some(why),
+            }) => unread.push((n, why)),
+            Ok(_) => {} // no GPT
         }
     }
     (out, unread)
@@ -2286,6 +2418,53 @@ menuentry "Slot B (rescue shell)" {
             table_of(&MemSource(vec![0u8; 1024]), 512),
             TableRead::default()
         );
+    }
+
+    /// Set (to "SS PATH") in `read_gpt_child`'s process (`read_command`).
+    pub(super) const READ_GPT_CHILD: &str = "BKO_HOLT_TEST_ZIMAOS_READ_GPT";
+
+    /// In a process of this test binary that `read_command` started: what
+    /// `bko-holt zimaos-read-gpt PATH SS` prints.  A no-op otherwise.
+    #[test]
+    fn read_gpt_child() {
+        let Some(job) = std::env::var_os(READ_GPT_CHILD) else {
+            return;
+        };
+        let job = job.to_string_lossy().into_owned();
+        let (ss, path) = job.split_once(' ').unwrap();
+        // libtest's "test NAME ... " has no newline yet.
+        println!();
+        assert_eq!(read_gpt_main(&[path.to_string(), ss.to_string()]), 0);
+    }
+
+    /// The reader's answer, printed and read back; usage.
+    #[test]
+    fn read_gpt_answers() {
+        for t in [
+            TableRead::default(),
+            TableRead {
+                uuids: Some(vec![]),
+                fault: None,
+            },
+            TableRead {
+                uuids: Some(vec![GUIDS[0].into(), GUIDS[2].into()]),
+                fault: Some("a read at byte 9 came back short\n(an I/O error)".into()),
+            },
+            TableRead {
+                uuids: None,
+                fault: Some("it can't be opened (No such file or directory (os error 2))".into()),
+            },
+        ] {
+            let text = format!("running 1 test\n{}test result: ok\n", answer_text(&t));
+            let mut want = t.clone();
+            want.fault = want.fault.map(|f| f.replace('\n', " "));
+            assert_eq!(parse_answer(&text), Some(want), "{text}");
+        }
+        assert_eq!(parse_answer("zimaos-read-gpt gpt a\n"), None);
+        assert_eq!(parse_answer(""), None);
+        assert_eq!(read_gpt_main(&[]), 2);
+        assert_eq!(read_gpt_main(&["/dev/null".into(), "x".into()]), 2);
+        assert_eq!(read_gpt_main(&["/dev/null".into(), "0".into()]), 2);
     }
 
     #[test]

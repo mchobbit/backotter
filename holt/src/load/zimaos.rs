@@ -28,13 +28,13 @@
 //!   legacy-installer's `register_uefi_boot_entry` makes it (the old
 //!   "ZimaOS" ones deleted first); the log goes to p8's `.bko-holt`
 //!   (/DATA/.bko-holt), never into p7's `upper_etc`.  The check reads about
-//!   the raw partitions' size (a line on stderr for each).  Where the
-//!   restored system has booted since (this restore's log on p8 has a check
-//!   that passed for this dump, and no restore stage began since; or
-//!   grubenv differs from the dump's only in A_TRY, A_OK, B_TRY, B_OK), its
-//!   mismatches say so instead of sending the user back to the restore
-//!   stage (which would roll p1/p7 back), with the NVRAM entry's
-//!   `efibootmgr` command to run by hand; the stage still stops there.
+//!   the raw partitions' size.  It can't tell a restore that broke off from
+//!   a restored system that has booted since (GRUB and mark-good rewrite
+//!   p1's grubenv, p7 changes on every boot), so a raw partition that isn't
+//!   the dump's always fails it, with both remedies: the restore stage
+//!   again for the one, nothing restored again for the other (and, where
+//!   the plan makes it, the NVRAM entry's `efibootmgr` command to run by
+//!   hand).
 //! - **Refused**: `--new-uuids`; a dump that refused the system; a plan
 //!   whose table isn't the installer's as the dump has it; another disk
 //!   whose files aren't in the backup; and, at plan time (`host_problems`),
@@ -511,9 +511,14 @@ impl Builder<'_> {
             .filter(|(i, ..)| *i < raw_n(z))
             .filter_map(|(_, size, _)| *size)
             .sum();
+        let nvram = self.zimaos_makes_nvram(z);
+        let mut check = vec![exe.as_str(), "zimaos-check", &self.opts.layout, &tdev];
+        if nvram {
+            check.push("--nvram");
+        }
         out.push(
-            Cmd::new(&[exe.as_str(), "zimaos-check", &self.opts.layout, &tdev, &format!("{t}/{LOG}")])
-                .why(format!("the target's own GPT has the installer's eight as the dump has them; every raw partition (p1-p{}) is the dump's byte for byte (its SHA-256: it reads about {}, a line on stderr for each partition), so the restore stage's raw writes all finished; and the restored p1 (read, not mounted) has the dump's {GRUBENV} keys (the slots' state, MACHINE_ID), {GRUB_CFG} (its root=PARTUUIDs the restored slots'), FAT serial and label. Any mismatch stops this stage before the NVRAM entry; where this restore's log on p8 ({LOG_DIR}) or grubenv shows the restored system has booted since, it says so instead of sending you back to the restore stage, and gives the NVRAM entry's command", raw_n(z), about(reads))),
+            Cmd::new(&check)
+                .why(format!("the target's own GPT has the installer's eight as the dump has them; every raw partition (p1-p{}) is the dump's byte for byte (its SHA-256: it reads about {}), so the restore stage's raw writes all finished; and the restored p1 (read, not mounted) has the dump's {GRUBENV} keys (the slots' state, MACHINE_ID), {GRUB_CFG} (its root=PARTUUIDs the restored slots'), FAT serial and label. Any mismatch stops this stage before the NVRAM entry; where a raw partition isn't the dump's, it says what to do if this restore broke off and what to do if the restored ZimaOS has booted since{}", raw_n(z), about(reads), if nvram { " (then with the NVRAM entry's command, to run by hand)" } else { "" })),
         );
         out.extend(self.zimaos_nvram(z, &tdev));
         out.push(
@@ -524,16 +529,22 @@ impl Builder<'_> {
         out
     }
 
+    /// Whether the boot stage makes `ZimaOS`'s NVRAM entry (`zimaos_nvram`):
+    /// not `--no-nvram` nor `--removable`, a UEFI layout, and the dump saw
+    /// p1's `BOOTX64.EFI` (`boot.fallback`).
+    fn zimaos_makes_nvram(&self, z: &Value) -> bool {
+        !self.opts.no_nvram
+            && !self.opts.removable
+            && self.layout.uefi()
+            && z.at(&["boot", "fallback"]) == Some(&Value::Bool(true))
+    }
+
     /// The NVRAM entry legacy-installer's `register_uefi_boot_entry` makes
     /// (`efibootmgr -c -d DISK -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`,
     /// which puts it first in BootOrder), the old "ZimaOS" ones and those
     /// for this partition and loader deleted first.
     fn zimaos_nvram(&mut self, z: &Value, tdev: &str) -> Vec<Cmd> {
-        if self.opts.no_nvram
-            || self.opts.removable
-            || !self.layout.uefi()
-            || z.at(&["boot", "fallback"]) != Some(&Value::Bool(true))
-        {
+        if !self.zimaos_makes_nvram(z) {
             return Vec::new();
         }
         let mut dedupe = efi_dedupe(tdev, 1, NVRAM_LOADER);
@@ -567,90 +578,18 @@ pub fn about(bytes: u64) -> String {
     }
 }
 
-/// How the summary of a check that passed begins (`Checked::summary`,
-/// which the boot stage's log keeps): a later check finds it in the log
-/// copied to p8 (`Context::log`), with the dump's `generated` at its end.
-pub const PASSED: &str = "zimaos: the restored GPT has the installer's eight as the dump has them";
-
 /// What `check_in` knows besides the dump and the disk.
 #[derive(Debug, Default, Clone)]
 pub struct Context {
     /// The target disk's node, for the NVRAM entry's command.
     pub disk: String,
-    /// This restore's log as the boot stage copied it to p8 (`LOG`'s
-    /// load.log), unless a restore stage began in this session after it was
-    /// written (`main_with` leaves it out then).
-    pub log: Option<String>,
-    /// A line on stderr before each raw partition's SHA-256.
+    /// The boot stage makes `ZimaOS`'s NVRAM entry (`zimaos-check
+    /// --nvram`): a mismatch's remedy for a restored system that has booted
+    /// since gives its command, to run by hand.
+    pub nvram: bool,
+    /// A line on stderr before each raw partition's SHA-256 (for the boot
+    /// stage's log).
     pub progress: bool,
-}
-
-/// The grubenv keys GRUB.CFG's `save_env` and RAUC's mark-good write at
-/// each boot (TRY counted up by GRUB, OK and TRY set by mark-good).
-const BOOT_KEYS: [&str; 4] = ["A_TRY", "A_OK", "B_TRY", "B_OK"];
-
-/// Why the restored system has booted since this restore, if something
-/// says so: the log on p8 (CX's) has a check that passed for this dump (its
-/// `generated`), so this restore's boot stage finished; or the restored
-/// grubenv differs from the dump's in `BOOT_KEYS` only.  (After a boot that
-/// RAUC marks good, grubenv's values are often the dump's again: then only
-/// the log tells.)
-fn booted_since(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> Option<String> {
-    let mut why = Vec::new();
-    let generated = layout
-        .get("generated")
-        .and_then(Value::as_str)
-        .filter(|g| !g.trim().is_empty());
-    if let (Some(g), Some(log)) = (generated, cx.log.as_deref()) {
-        let end = format!("dump generated {g}");
-        if log
-            .lines()
-            .any(|l| l.starts_with(PASSED) && l.trim_end().ends_with(&end))
-        {
-            why.push(format!("this restore's boot stage passed this check before: its log on p8 (/DATA/{LOG_DIR}/load.log) says so"));
-        }
-    }
-    let z = of(layout)?;
-    let gpt = crate::parttable::read_gpt(src, ss)?;
-    let p1 = gpt.parts.iter().find(|p| p.number == 1)?;
-    let part = crate::bytes::OffsetSource {
-        inner: src,
-        start: p1.first_lba.checked_mul(ss)?,
-        len: p1
-            .last_lba
-            .checked_sub(p1.first_lba)?
-            .checked_add(1)?
-            .checked_mul(ss)?,
-    };
-    let env = crate::fatfs::Volume::open(&part)
-        .ok()
-        .and_then(|vol| match vol.find(GRUBENV) {
-            Ok(Some(e)) if !e.dir => vol
-                .read_file(&e, 64 << 10)
-                .ok()
-                .map(|b| crate::snapcore::parse_grubenv(&b)),
-            _ => None,
-        });
-    if let Some(env) = env {
-        let differ: Vec<String> = GRUBENV_KEYS
-            .iter()
-            .filter(|k| {
-                env.get(k).map(str::to_string)
-                    != z.at(&["boot", "grubenv", "vars", k])
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-            })
-            .map(|k| format!("{k}={}", env.get(k).unwrap_or("")))
-            .collect();
-        if !differ.is_empty()
-            && differ
-                .iter()
-                .all(|d| BOOT_KEYS.iter().any(|k| d.starts_with(&format!("{k}="))))
-        {
-            why.push(format!("the restored grubenv differs from the dump's only in what GRUB.CFG's save_env and RAUC's mark-good write at each boot ({})", differ.join(" ")));
-        }
-    }
-    (!why.is_empty()).then(|| why.join("; and "))
 }
 
 /// What the check found.
@@ -658,6 +597,9 @@ fn booted_since(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> 
 pub struct Checked {
     pub errors: Vec<String>,
     pub summary: String,
+    /// Where a raw partition isn't the dump's (or p1's files aren't): what
+    /// to do, both ways (`remedy`).
+    pub remedy: Option<String>,
 }
 
 /// The dump's raw images of the eight (`crate::rawpart::of_layout`), by
@@ -707,37 +649,39 @@ pub fn check(layout: &Value, src: &dyn ByteSource, ss: u64) -> Checked {
     check_in(layout, src, ss, &Context::default())
 }
 
-/// `check`, knowing CX: where the restored system has booted since this
-/// restore (`booted_since`), what it wrote since (p1's grubenv, p7) is no
-/// fault: the mismatches say so instead of sending the user back to the
-/// restore stage (which would roll them back), and a last error gives the
-/// NVRAM entry's command, to make it by hand.  Still a failure: the boot
-/// stage stops before the NVRAM entry either way.
-pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> Checked {
-    let booted = booted_since(layout, src, ss, cx);
-    let mut c = check_body(layout, src, ss, cx, booted.as_deref());
-    if let Some(why) = booted.filter(|_| !c.errors.is_empty()) {
+/// What to do about the raw partitions in DIFFER (their names) that
+/// aren't the dump's: the check can't tell a restore that broke off (or was
+/// never booted) from a restored system that has booted since and wrote
+/// them itself, so both remedies, each under its condition; with the NVRAM
+/// entry's command (on CX's disk) where the boot stage makes one.
+fn remedy(differ: &[String], n_raw: usize, cx: &Context) -> String {
+    let (list, verb) = match differ {
+        [one] => (one.clone(), "isn't"),
+        [init @ .., last] => (format!("{} and {last}", init.join(", ")), "aren't"),
+        [] => ("disk".into(), "isn't"),
+    };
+    let nvram = if cx.nvram {
         let disk = if cx.disk.is_empty() {
             "DISK"
         } else {
             cx.disk.as_str()
         };
-        c.errors.push(format!(
-            "the restored system has booted since this restore ({why}): ZimaOS writes p1's grubenv at each boot (GRUB.CFG's save_env, RAUC's mark-good), /etc's overlay (p7) as it runs, and a slot when it updates, so the disk is no longer the dump's, and that is no fault. Don't run the restore stage again (it would roll p1-p{} back to the dump); this stage stops here. To make ZimaOS's NVRAM entry by hand: efibootmgr --create --disk {disk} --part 1 --label {NVRAM_LABEL} --loader '{NVRAM_LOADER}' (first delete the old \"{NVRAM_LABEL}\" entries efibootmgr lists, each with efibootmgr -b NNNN -B)",
-            of(layout).map_or(RAW_LIVE, raw_n)
-        ));
-    }
-    c
+        format!(
+            "; make ZimaOS's NVRAM entry by hand, which this stage would have made: efibootmgr --create --disk {disk} --part 1 --label {NVRAM_LABEL} --loader '{NVRAM_LOADER}' (first delete the old \"{NVRAM_LABEL}\" entries efibootmgr lists, each with efibootmgr -b NNNN -B)"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "the restored {list} {verb} the dump's (said above). If this restore broke off or the restored ZimaOS was never booted: run the restore stage again (load --only restore), then this one. If you have booted the restored ZimaOS since (GRUB and RAUC's mark-good rewrite grubenv on p1, and p7 changes on every boot), the differences are its own: don't restore again (it would roll p1-p{n_raw} back to the dump){nvram}"
+    )
 }
 
+/// `check`, knowing CX (the disk's node, whether the plan makes the NVRAM
+/// entry, progress lines): where a raw partition isn't the dump's (or p1's
+/// grubenv, GRUB.CFG, FAT serial or label, or loader aren't), `remedy`.
 #[allow(clippy::too_many_lines)]
-fn check_body(
-    layout: &Value,
-    src: &dyn ByteSource,
-    ss: u64,
-    cx: &Context,
-    booted: Option<&str>,
-) -> Checked {
+pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> Checked {
     let mut c = Checked::default();
     let Some(z) = of(layout) else {
         c.errors
@@ -815,6 +759,7 @@ fn check_body(
     // off (its marker restored by the archiver before them) stops here.
     let wants = raw_wants(layout);
     let n_raw = raw_n(z);
+    let mut differ: Vec<String> = Vec::new();
     for i in 0..n_raw {
         let what = format!("{} (p{})", NAMES[i], i + 1);
         let Some((_, size, sha)) = wants.iter().find(|(k, ..)| *k == i) else {
@@ -844,19 +789,43 @@ fn check_body(
             None => c.errors.push(format!(
                 "the restored {what} can't be read ({size} bytes at byte {start})"
             )),
-            Some(got) if !got.eq_ignore_ascii_case(sha) => c.errors.push(match booted {
-                None => format!(
-                    "the restored {what} isn't the dump's byte for byte (SHA-256 {got}, the dump's {sha}): the restore stage's raw write of it didn't finish, or something wrote it since; run the restore stage again (load --only restore), then this one"
-                ),
-                Some(_) => format!(
-                    "the restored {what} isn't the dump's byte for byte (SHA-256 {got}, the dump's {sha}): the restored system has booted since this restore and wrote it (said below)"
-                ),
-            }),
+            Some(got) if !got.eq_ignore_ascii_case(sha) => {
+                c.errors.push(format!(
+                    "the restored {what} isn't the dump's byte for byte (SHA-256 {got}, the dump's {sha})"
+                ));
+                differ.push(what);
+            }
             Some(_) => {}
         }
     }
-    let Some((start, len)) = extents[0] else {
-        return c;
+    // p1's files, read; a fault in them (p1 is raw: its SHA-256 differs
+    // too, unless the dump has none) is p1's for `remedy`.
+    let before = c.errors.len();
+    check_p1(&mut c, z, src, &gpt, extents[0], n_raw);
+    if c.errors.len() > before && !differ.iter().any(|d| d.ends_with("(p1)")) {
+        differ.insert(0, format!("{} (p1)", NAMES[0]));
+    }
+    if !differ.is_empty() {
+        c.remedy = Some(remedy(&differ, n_raw, cx));
+    }
+    c
+}
+
+/// The restored p1 at EXTENT of SRC (GPT its table), read with
+/// `crate::fatfs` (never mounted): its FAT serial and label, grubenv's
+/// keys, GRUB.CFG and its `root=PARTUUID`s, and the loader, held to the
+/// dump's (Z); the summary, where they agree.
+#[allow(clippy::too_many_lines)]
+fn check_p1(
+    c: &mut Checked,
+    z: &Value,
+    src: &dyn ByteSource,
+    gpt: &crate::parttable::Gpt,
+    extent: Option<(u64, u64)>,
+    n_raw: usize,
+) {
+    let Some((start, len)) = extent else {
+        return;
     };
     let part1 = crate::bytes::OffsetSource {
         inner: src,
@@ -869,7 +838,7 @@ fn check_body(
             c.errors.push(format!(
                 "the restored p1 isn't a FAT file system this reads: {e}"
             ));
-            return c;
+            return;
         }
     };
     let b = z.get("boot").cloned().unwrap_or(Value::Null);
@@ -955,14 +924,9 @@ fn check_body(
         ));
     }
     c.summary = format!(
-        "{PASSED}; p1-p{n_raw} are the dump's byte for byte (SHA-256); p1's grubenv ({said_env}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's; dump generated {}",
-        want_uuids.join(", "),
-        layout
-            .get("generated")
-            .and_then(Value::as_str)
-            .unwrap_or("-")
+        "zimaos: the restored GPT has the installer's eight as the dump has them; p1-p{n_raw} are the dump's byte for byte (SHA-256); p1's grubenv ({said_env}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's",
+        want_uuids.join(", ")
     );
-    c
 }
 
 /// The logical sector size sysfs under ROOT gives the block device NAME
@@ -1012,59 +976,26 @@ fn target_sector_size(
     })
 }
 
-/// `bko-holt zimaos-check LAYOUT DEVICE [LOGDIR]` (not in the usage: run by
-/// load's boot stage on `ZimaOS`): `check_in` of the target disk DEVICE
+/// `bko-holt zimaos-check LAYOUT DEVICE [--nvram]` (not in the usage: run
+/// by load's boot stage on `ZimaOS`): `check_in` of the target disk DEVICE
 /// against LAYOUT, in DEVICE's own logical sector size, a line on stderr
-/// for each raw partition it reads.  LOGDIR is where the boot stage copies
-/// this restore's log (p8's `LOG_DIR`): its load.log, if there (not a
-/// symbolic link), is `Context::log`, unless this session's restore.started
-/// (`RUN_DIR`) is newer, a restore stage begun since.  Reads and writes
-/// nothing but its report.  Exit 0 when all agree, 1 on a mismatch (each
-/// said), 2 on bad usage, 3 when the layout or the disk can't be read;
-/// anything but 0 fails the boot stage.
+/// for each raw partition it reads (for the boot stage's log).  `--nvram`:
+/// the boot stage makes `ZimaOS`'s NVRAM entry, so a mismatch's remedy
+/// gives its command.  Reads and writes nothing but its report.  Exit 0
+/// when all agree, 1 on a mismatch (each said, then what to do), 2 on bad
+/// usage, 3 when the layout or the disk can't be read; anything but 0
+/// fails the boot stage.
 pub fn main(args: &[String]) -> u8 {
     main_with(args, std::path::Path::new("/"))
 }
 
-/// The last `LOG_TAIL` bytes of LOGDIR/load.log, where neither is a
-/// symbolic link (the restored tree's own could lead anywhere); None when
-/// it isn't there, or a restore stage began after it was written (this
-/// session's restore.started under ROOT, newer than it).
-pub fn earlier_log(dir: &std::path::Path, root: &std::path::Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const LOG_TAIL: u64 = 8 << 20;
-    if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
-        return None;
-    }
-    let file = dir.join("load.log");
-    let meta = std::fs::symlink_metadata(&file).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let started = root.join(super::status::restore_started_marker().trim_start_matches('/'));
-    if let (Ok(m), Ok(log)) = (
-        std::fs::metadata(&started).and_then(|m| m.modified()),
-        meta.modified(),
-    ) {
-        if m > log {
-            return None;
-        }
-    }
-    let mut f = std::fs::File::open(&file).ok()?;
-    f.seek(SeekFrom::Start(meta.len().saturating_sub(LOG_TAIL)))
-        .ok()?;
-    let mut b = Vec::new();
-    f.take(LOG_TAIL).read_to_end(&mut b).ok()?;
-    Some(String::from_utf8_lossy(&b).into_owned())
-}
-
-/// `main`, sysfs and `RUN_DIR` read under SYSFS_ROOT.
+/// `main`, sysfs read under `SYSFS_ROOT`.
 pub fn main_with(args: &[String], sysfs_root: &std::path::Path) -> u8 {
-    let (layout, dev, logdir) = match args {
-        [l, d] => (l, d, None),
-        [l, d, g] => (l, d, Some(g)),
+    let (layout, dev, nvram) = match args {
+        [l, d] => (l, d, false),
+        [l, d, f] if f == "--nvram" => (l, d, true),
         _ => {
-            eprintln!("usage: bko-holt zimaos-check LAYOUT DEVICE [LOGDIR]");
+            eprintln!("usage: bko-holt zimaos-check LAYOUT DEVICE [--nvram]");
             return 2;
         }
     };
@@ -1080,7 +1011,7 @@ pub fn main_with(args: &[String], sysfs_root: &std::path::Path) -> u8 {
         let ss = target_sector_size(path, &src, sysfs_root)?;
         let cx = Context {
             disk: dev.clone(),
-            log: logdir.and_then(|g| earlier_log(std::path::Path::new(g), sysfs_root)),
+            nvram,
             progress: true,
         };
         Ok(check_in(&l.v, &src, ss, &cx))
@@ -1098,6 +1029,9 @@ pub fn main_with(args: &[String], sysfs_root: &std::path::Path) -> u8 {
                 "zimaos: {} mismatches between the dump, the restored GPT, the raw partitions and the restored p1",
                 c.errors.len()
             );
+            if let Some(r) = &c.remedy {
+                eprintln!("zimaos: {r}");
+            }
             1
         }
         Err(e) => {

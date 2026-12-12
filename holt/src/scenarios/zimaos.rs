@@ -923,7 +923,7 @@ fn zimaos_offline_refusals() {
 #[test]
 #[allow(clippy::many_single_char_names)]
 fn zimaos_offline_host_disks() {
-    use crate::zimaos::{TableRead, host_disks, host_disks_with, offline_with, table_at};
+    use crate::zimaos::{host_disks, host_disks_with, offline_with, read_command};
     use std::time::{Duration, Instant};
     let zimg = disk(&good_env(), false);
     let run = |t: &Tree, host: Option<&crate::zimaos::HostDisks>| {
@@ -986,26 +986,26 @@ fn zimaos_offline_host_disks() {
     let (c, w, r, _) = run(&t, None);
     assert!(c.is_empty() && w.is_empty(), "{c:?} {w:?} {r}");
     // Unread: a read that fell short (EIO), an open that failed, a read
-    // that never answered; each said, none waited on past the limit.
-    fn short(p: &std::path::Path, ss: u64) -> TableRead {
+    // that never answered, a reader that died; each said, none waited on
+    // past the limit.  Each disk is read by a process of its own
+    // (`read_command`: here this test binary); these stand in for it.
+    let say = |text: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "printf '%s' \"$1\"", "sh", text]);
+        c
+    };
+    let eio = "zimaos-read-gpt fault a read at byte 512 came back short (an I/O error)\nzimaos-read-gpt done\n";
+    let short = |p: &std::path::Path, ss: u64| {
         if p.ends_with("sdq") {
-            return TableRead {
-                uuids: None,
-                fault: Some("a read at byte 512 came back short (an I/O error)".into()),
-            };
+            say(eio)
+        } else {
+            read_command(p, ss)
         }
-        table_at(p, ss)
-    }
-    fn hung(p: &std::path::Path, ss: u64) -> TableRead {
-        if p.ends_with("sdh") {
-            std::thread::sleep(Duration::from_secs(5));
-        }
-        table_at(p, ss)
-    }
+    };
     let t = offline_tree(&good_env());
     host_disk(&t, "sdq", "", &zimg, &EXTENTS);
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    let h = host_disks_with(&sys, Duration::from_secs(10), short);
+    let h = host_disks_with(&sys, Duration::from_secs(10), &short);
     let (c, w, r, warned) = run(&t, Some(&h));
     assert!(c.is_empty(), "{r}");
     assert_eq!(w, [code::HOST_DISK_UNREAD]);
@@ -1019,32 +1019,74 @@ fn zimaos_offline_host_disks() {
     t.dir("/sys/block/vdb/slaves/sdq");
     let (_, w, ..) = run(&t, Some(&h));
     assert!(w.is_empty(), "{w:?}");
+    // The PARTUUIDs read (the primary GPT), a later read short (the
+    // backup's): known, so no "isn't known" warning; its fixed PARTUUIDs
+    // refused as any other disk's (review M4).
+    let t = offline_tree(&good_env());
+    host_disk(&t, "sdq", "", &zimg, &EXTENTS);
+    let known = format!(
+        "zimaos-read-gpt gpt {}\nzimaos-read-gpt fault a read at byte 9 came back short (an I/O error)\nzimaos-read-gpt done\n",
+        GUIDS.join(" ")
+    );
+    let backup = |p: &std::path::Path, ss: u64| {
+        if p.ends_with("sdq") {
+            say(&known)
+        } else {
+            read_command(p, ss)
+        }
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let h = host_disks_with(&sys, Duration::from_secs(10), &backup);
+    assert!(h.1.is_empty(), "{:?}", h.1);
+    let (c, w, r, _) = run(&t, Some(&h));
+    assert_eq!(c, [code::DUPLICATE], "{r}");
+    assert!(w.is_empty(), "{w:?}");
+    // A read that never answers (killed after the limit, not waited on),
+    // an open that fails (the real reader), a reader that dies.
+    let hung = |p: &std::path::Path, ss: u64| {
+        if p.ends_with("sdh") {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exec sleep 30"]);
+            c
+        } else if p.ends_with("sdd") {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "exit 3"]);
+            c
+        } else {
+            read_command(p, ss)
+        }
+    };
     let t = offline_tree(&good_env());
     host_disk(&t, "sdh", "", &zimg, &EXTENTS);
     host_disk(&t, "sdn", "", &zimg, &EXTENTS);
+    host_disk(&t, "sdd", "", &zimg, &EXTENTS);
     std::fs::remove_file(t.p("/dev/sdn")).unwrap();
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let start = Instant::now();
-    let (host, mut unread) = host_disks_with(&sys, Duration::from_millis(200), hung);
+    let (host, mut unread) = host_disks_with(&sys, Duration::from_millis(500), &hung);
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "{:?}",
         start.elapsed()
     );
-    assert!(host.is_empty(), "{host:?}");
+    assert!(host.iter().all(|(n, _)| n == "vdb"), "{host:?}");
     unread.sort();
-    assert_eq!(unread.len(), 2, "{unread:?}");
+    assert_eq!(unread.len(), 3, "{unread:?}");
     assert_eq!(
         (unread[0].0.as_str(), unread[0].1.as_str()),
-        ("sdh", "no answer to its reads within 200ms")
+        ("sdd", "its reader gave no answer (exit status: 3)")
+    );
+    assert_eq!(
+        (unread[1].0.as_str(), unread[1].1.as_str()),
+        ("sdh", "no answer to its reads within 500ms")
     );
     assert!(
-        unread[1].0 == "sdn" && unread[1].1.starts_with("it can't be opened ("),
+        unread[2].0 == "sdn" && unread[2].1.starts_with("it can't be opened ("),
         "{unread:?}"
     );
     let (c, w, _, warned) = run(&t, Some(&(host, unread)));
     assert!(c.is_empty());
-    assert_eq!(w, [code::HOST_DISK_UNREAD, code::HOST_DISK_UNREAD]);
+    assert_eq!(w, [code::HOST_DISK_UNREAD; 3]);
     assert!(
         warned.contains("/dev/sdh couldn't be read (no answer"),
         "{warned}"
@@ -1228,16 +1270,14 @@ fn common_plan(v: &Value, raw: usize) {
         assert!(!run.contains(no), "{no}: {bt}");
     }
     assert!(
-        run.contains(
-            "zimaos-check /run/x/l.json /dev/vdc /mnt/bko-target/var/lib/casaos_data/.bko-holt"
-        ),
+        run.contains("zimaos-check /run/x/l.json /dev/vdc --nvram"),
         "{bt}"
     );
     assert!(
         bt.contains(&format!(
-            "it reads about {}",
+            "it reads about {})",
             crate::load::zimaos::about(EXTENTS[..raw].iter().map(|(_, n)| n * 512).sum())
-        )),
+        )) && !bt.contains("a line on stderr"),
         "{bt}"
     );
     let dedupe = run
@@ -1260,9 +1300,16 @@ fn common_plan(v: &Value, raw: usize) {
         raw == 6,
         "{r}"
     );
-    // --no-nvram: no entry, said.
+    // --no-nvram: no entry, said; the check gives no entry's command.
     let b = plan_of(v, &["--no-nvram"]);
     assert!(!stage_text(&b, Stage::Boot).contains("efibootmgr"));
+    let run = run_lines(&b, Stage::Boot);
+    assert!(
+        run.contains("zimaos-check /run/x/l.json /dev/vdc") && !run.contains("--nvram"),
+        "{run}"
+    );
+    let b = plan_of(v, &["--removable"]);
+    assert!(!run_lines(&b, Stage::Boot).contains("--nvram"));
     assert!(b.notes.iter().any(|n| n.contains("no NVRAM entry is made")));
     // Each backup source is load's: a raw image written, or a mount point.
     for src in arr(v, &["storage", "backup_sources"]) {
@@ -1588,12 +1635,7 @@ fn zimaos_check_reads_the_restored_disk() {
     let k = at("zimaos-check");
     assert_eq!(
         boot[k].argv[1..],
-        [
-            "zimaos-check",
-            "/run/x/l.json",
-            "/dev/vdc",
-            "/mnt/bko-target/var/lib/casaos_data/.bko-holt"
-        ]
+        ["zimaos-check", "/run/x/l.json", "/dev/vdc", "--nvram"]
     );
     assert!(!boot[k].warns);
     assert!(k < at("efi-dedupe") && k < at("efibootmgr"));
@@ -1611,6 +1653,13 @@ fn zimaos_check_reads_the_restored_disk() {
         "{all}"
     );
     assert_eq!(c.errors.len(), 2, "{all}");
+    assert!(
+        c.remedy
+            .as_deref()
+            .is_some_and(|r| r.starts_with("the restored casaos-boot (p1) isn't the dump's")),
+        "{:?}",
+        c.remedy
+    );
     assert_eq!(crate::load::zimaos::main(&args("/dev/vdd")), 1);
     // A raw write that broke off: slot A's system half written, p1 and
     // the GPT whole.  The restore's marker (upper_etc, written by the
@@ -1623,10 +1672,16 @@ fn zimaos_check_reads_the_restored_disk() {
     let c = check(&v, &FileSource::open(&t.p("/dev/vdt")).unwrap(), 512);
     assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
     assert!(
-        c.errors[0].starts_with("the restored casaos-system0 (p3) isn't the dump's byte for byte")
-            && c.errors[0].contains("run the restore stage again"),
+        c.errors[0].starts_with("the restored casaos-system0 (p3) isn't the dump's byte for byte"),
         "{:?}",
         c.errors
+    );
+    assert!(
+        c.remedy.as_deref().is_some_and(|r| r
+            .starts_with("the restored casaos-system0 (p3) isn't the dump's (said above)")
+            && r.contains("run the restore stage again")),
+        "{:?}",
+        c.remedy
     );
     assert_eq!(crate::load::zimaos::main(&args("/dev/vdt")), 1);
     // Offline, p7 is raw too, and checked so.
@@ -1692,6 +1747,9 @@ fn zimaos_check_reads_the_restored_disk() {
         "{all}"
     );
     assert_eq!(c.errors.len(), 2, "{all}");
+    // The GPT's faults alone: no raw partition differs, so no remedy (the
+    // restore stage doesn't write the table).
+    assert_eq!(c.remedy, None);
     zimaos_check_after_a_boot(&t, &v, &torn_p3(&img));
     // Usage and an unreadable layout.
     assert_eq!(crate::load::zimaos::main(&[]), 2);
@@ -1710,160 +1768,121 @@ fn torn_p3(img: &[u8]) -> Vec<u8> {
     torn
 }
 
-/// zimaos-check once the restored system has booted (review item 3): the
-/// mismatches don't send the user back to the restore stage (which would
-/// roll p1/p7 back), a last error says why and gives the NVRAM entry's
-/// command; still exit 1.  Told by grubenv (only the boot keys differ) or
-/// by this restore's log on p8 (a check that passed for this dump), unless
-/// a restore stage began since (restore.started newer than the log).
+/// `zimaos-check` where the restored system may have booted since (review
+/// items C1, M3): it can't tell that from a restore that broke off (an
+/// in-place restore onto the machine's old `ZimaOS` disk leaves the same
+/// grubenv), so a raw partition that isn't the dump's always fails it,
+/// exit 1, with one remedy naming the partitions and giving both ways:
+/// the restore stage again, or (booted since) nothing restored again and,
+/// only where the plan makes it (`--nvram`), the NVRAM entry's command.
+#[allow(clippy::many_single_char_names)]
 fn zimaos_check_after_a_boot(t: &Tree, v: &Value, torn: &[u8]) {
     use crate::bytes::FileSource;
-    use crate::load::zimaos::{Context, PASSED, check_in, main_with};
-    let fresh = "run the restore stage again (load --only restore)";
-    let booted = "the restored system has booted since this restore";
+    use crate::load::zimaos::{Context, check_in, main_with};
+    let fresh = "If this restore broke off or the restored ZimaOS was never booted: run the restore stage again (load --only restore), then this one.";
+    let booted = "If you have booted the restored ZimaOS since (GRUB and RAUC's mark-good rewrite grubenv on p1, and p7 changes on every boot), the differences are its own: don't restore again";
     let nvram = "efibootmgr --create --disk /dev/vdg --part 1 --label ZimaOS --loader '\\EFI\\BOOT\\BOOTX64.EFI'";
-    let cx = |log: Option<String>| Context {
+    let cx = |nvram: bool| Context {
         disk: "/dev/vdg".into(),
-        log,
+        nvram,
         progress: false,
     };
-    // GRUB counted a try that mark-good hasn't reset: only A_TRY differs.
+    // GRUB counted a try that mark-good hasn't reset (or a restore broke
+    // off onto the old disk): only A_TRY differs.  No excuse either way.
     let env = good_env().replace("A_TRY=0", "A_TRY=1");
     t.file("/dev/vdg", disk(&env, false));
-    let c = check_in(
-        v,
-        &FileSource::open(&t.p("/dev/vdg")).unwrap(),
-        512,
-        &cx(None),
-    );
+    let dev = FileSource::open(&t.p("/dev/vdg")).unwrap();
+    let c = check_in(v, &dev, 512, &cx(true));
     let all = c.errors.join("\n");
     assert!(
-        all.contains("the restored grubenv's A_TRY is \"1\""),
+        all.contains("the restored grubenv's A_TRY is \"1\"")
+            && all.contains("casaos-boot (p1) isn't the dump's byte for byte"),
         "{all}"
     );
+    assert_eq!(c.errors.len(), 2, "{all}");
+    let r = c.remedy.clone().unwrap();
     assert!(
-        all.contains("casaos-boot (p1) isn't the dump's byte for byte") && !all.contains(fresh),
-        "{all}"
+        r.starts_with("the restored casaos-boot (p1) isn't the dump's (said above). ")
+            && r.contains(fresh)
+            && r.contains(booted)
+            && r.contains(nvram)
+            && r.contains("first delete the old \"ZimaOS\" entries"),
+        "{r}"
     );
-    let last = c.errors.last().unwrap();
+    assert!(r.find(fresh) < r.find(booted) && r.find(booted) < r.find(nvram));
+    // No NVRAM entry in the plan: both ways, no efibootmgr.
+    let c = check_in(v, &dev, 512, &cx(false));
+    let r = c.remedy.unwrap();
     assert!(
-        last.starts_with(booted)
-            && last.contains("differs from the dump's only in what GRUB.CFG's save_env and RAUC's mark-good write at each boot (A_TRY=1)")
-            && last.contains("Don't run the restore stage again")
-            && last.contains(nvram),
-        "{last}"
+        r.contains(fresh) && r.contains(booted) && !r.contains("efibootmgr"),
+        "{r}"
     );
-    assert_eq!(c.errors.len(), 3, "{all}");
-    // MACHINE_ID changed too: not a boot's doing, so the restore's advice.
-    let env = good_env()
-        .replace("A_TRY=0", "A_TRY=1")
-        .replace(MACHINE_ID, "00000000000000000000000000000000");
-    t.file("/dev/vdh", disk(&env, false));
+    // Slot A's system changed, grubenv the dump's: p3 named alone.
+    t.file("/dev/vdg", torn);
+    let dev = FileSource::open(&t.p("/dev/vdg")).unwrap();
+    let c = check_in(v, &dev, 512, &cx(true));
+    assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    let r = c.remedy.unwrap();
+    assert!(
+        r.starts_with("the restored casaos-system0 (p3) isn't the dump's (said above)")
+            && r.contains(fresh)
+            && r.contains(booted)
+            && r.contains("roll p1-p6 back")
+            && r.contains(nvram),
+        "{r}"
+    );
+    // p1 and p3 both: one remedy names both.
+    let mut both = torn.to_vec();
+    let env = good_env().replace("A_TRY=0", "A_TRY=1");
+    let fresh_env = disk(&env, false);
+    let (a, n) = EXTENTS[0];
+    let p1 = usize::try_from(a * 512).unwrap()..usize::try_from((a + n) * 512).unwrap();
+    both[p1.clone()].copy_from_slice(&fresh_env[p1]);
+    t.file("/dev/vdh", &both);
     let c = check_in(
         v,
         &FileSource::open(&t.p("/dev/vdh")).unwrap(),
         512,
-        &cx(None),
+        &cx(false),
     );
-    let all = c.errors.join("\n");
-    assert!(all.contains(fresh) && !all.contains(booted), "{all}");
-    // grubenv back as the dump has it (mark-good), slot A's system
-    // changed: only this restore's log on p8 tells.
-    t.file("/dev/vdg", torn);
-    let dev = FileSource::open(&t.p("/dev/vdg")).unwrap();
-    let c = check_in(v, &dev, 512, &cx(None));
-    assert!(c.errors[0].contains(fresh), "{:?}", c.errors);
-    let generated = s(v, &["generated"]).to_string();
-    let passed = format!(
-        "$ bko-holt zimaos-check\n{PASSED}; p1-p6 are the dump's byte for byte; dump generated {generated}\n==== stage boot done\n"
-    );
-    let c = check_in(v, &dev, 512, &cx(Some(passed.clone())));
-    assert_eq!(c.errors.len(), 2, "{:?}", c.errors);
+    let r = c.remedy.unwrap();
     assert!(
-        c.errors[0].starts_with("the restored casaos-system0 (p3) isn't the dump's")
-            && c.errors[0].contains("has booted since this restore and wrote it")
-            && !c.errors[0].contains(fresh),
-        "{:?}",
-        c.errors
+        r.starts_with(
+            "the restored casaos-boot (p1) and casaos-system0 (p3) aren't the dump's (said above)"
+        ),
+        "{r}"
     );
-    assert!(
-        c.errors[1].starts_with(booted)
-            && c.errors[1].contains("its log on p8 (/DATA/.bko-holt/load.log) says so")
-            && c.errors[1].contains(nvram),
-        "{:?}",
-        c.errors
-    );
-    // Another dump's check (the source was itself a restored system): no.
-    let other = passed.replace(&generated, "2026-01-01T00:00:00Z");
-    let c = check_in(v, &dev, 512, &cx(Some(other)));
-    assert!(c.errors[0].contains(fresh), "{:?}", c.errors);
-    // A check that passed is in the log of the summary's own words.
+    // A disk that agrees: no remedy.
     let c = check_in(
         v,
         &FileSource::open(&t.p("/dev/vdc")).unwrap(),
         512,
-        &cx(None),
+        &cx(true),
     );
-    assert!(
-        c.summary.starts_with(PASSED)
-            && c.summary.ends_with(&format!("dump generated {generated}")),
-        "{}",
-        c.summary
-    );
-    // Through the command: LOGDIR's load.log.
-    let logdir = "/mnt/t/var/lib/casaos_data/.bko-holt";
-    t.file(&format!("{logdir}/load.log"), &passed);
+    assert!(c.errors.is_empty() && c.remedy.is_none(), "{c:?}");
+    // Through the command: exit 1 with or without --nvram; 0 on the good
+    // disk; anything else after DEVICE is bad usage.
     let a = |p: &str| t.p(p).to_string_lossy().into_owned();
-    let args = vec![a("/l.json"), a("/dev/vdg"), a(logdir)];
-    assert_eq!(main_with(&args, t.root()), 1);
+    let nv = "--nvram".to_string();
+    assert_eq!(main_with(&[a("/l.json"), a("/dev/vdg")], t.root()), 1);
     assert_eq!(
-        main_with(&[a("/l.json"), a("/dev/vdc"), a(logdir)], t.root()),
+        main_with(&[a("/l.json"), a("/dev/vdg"), nv.clone()], t.root()),
+        1
+    );
+    assert_eq!(
+        main_with(&[a("/l.json"), a("/dev/vdc"), nv.clone()], t.root()),
         0
     );
-    assert_eq!(
-        main_with(
-            &[a("/l.json"), a("/dev/vdc"), a(logdir), a(logdir)],
-            t.root()
-        ),
-        2
-    );
-    // The log through a symbolic link, or older than this session's
-    // restore.started (a restore stage begun since), isn't read: the
-    // check's own words for that are the restore's.
-    let log = t.p(&format!("{logdir}/load.log"));
-    let started = t.p(&crate::load::status::restore_started_marker());
-    std::fs::create_dir_all(started.parent().unwrap()).unwrap();
-    std::fs::write(&started, "layout\n").unwrap();
-    let at = |p: &std::path::Path, secs: u64| {
-        std::fs::File::options()
-            .write(true)
-            .open(p)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
-            .unwrap();
-    };
-    let read = |dir: &str| {
-        let cx = Context {
-            log: crate::load::zimaos::earlier_log(&t.p(dir), t.root()),
-            ..Context::default()
-        };
-        check_in(v, &dev, 512, &cx).errors.join("\n")
-    };
-    at(&log, 2_000_000_000);
-    at(&started, 1_900_000_000);
-    assert!(read(logdir).contains(booted));
-    at(&started, 2_100_000_000);
-    assert!(read(logdir).contains(fresh) && !read(logdir).contains(booted));
-    std::fs::remove_file(&started).unwrap();
-    assert!(read(logdir).contains(booted));
-    t.file("/mnt/u/real.log", &passed);
-    t.symlink(
-        "/mnt/u/d/load.log",
-        &t.p("/mnt/u/real.log").to_string_lossy(),
-    );
-    assert!(read("/mnt/u/d").contains(fresh));
-    t.symlink("/mnt/u/e", &t.p(logdir).to_string_lossy());
-    assert!(read("/mnt/u/e").contains(fresh));
+    for bad in [
+        vec![
+            a("/l.json"),
+            a("/dev/vdc"),
+            a("/mnt/t/var/lib/casaos_data/.bko-holt"),
+        ],
+        vec![a("/l.json"), a("/dev/vdc"), nv.clone(), nv.clone()],
+    ] {
+        assert_eq!(main_with(&bad, t.root()), 2, "{bad:?}");
+    }
 }
 
 /// The target's own logical sector size, never the dump's: the same disk

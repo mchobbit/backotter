@@ -411,6 +411,27 @@ build it on Chopin, publish it (vm-store), run its first HoltTest2 cell with
 `T2_UNHOLD=pearos2611`, add its corpus dump (`holt/tests/corpus/README.md`,
 Adding a source), then delete its holds.json line.
 
+### Built, published, first cell (2026-12-12)
+
+- Build on Chopin (user's choice) from `~/backotter-work/pearos-wt`
+  (os/pearos 5481df10), `cmp-run.sh --reserve 8 10`, Kubuntu's Dec 10
+  `rescue-test.img` copied to `/bkoscratch/rebuild-inputs/pearos2611-rescue/`:
+  install 875 s, every check-boot line ok (LUKS1 with two key slots, one
+  `/crypto_keyfile.bin`; only bootsound.service failed), `pearos2611.qcow2`
+  11G, snapshot `fresh-install`.
+- `vm-store publish pearos2611` on Chopin (user's OK, 2026-12-12):
+  version `ib2aef2dabb498d85`, linked on cinqcent, cage, czerny, choubox
+  and clementi; copland refused for room (84 GiB free against its 100 GiB
+  floor) and was left alone; Bigfoot gets it at the next `vm-store push`.
+- First HoltTest cell by hand on cinqcent (pick-host), ht1.sh from the
+  `-wt` copy, `pear1`, promoted holt-bin 25848b09 (has 8da7317e and
+  4a57881c): **RESULT: PASS**. Every load stage exit 0; the plan
+  re-added the `/crypto_keyfile.bin` keyslot; fsmeta 0 differences (415
+  from the boot stage); the restored disk booted by itself through the
+  source's NVRAM entry and answered SSH; dumps agree (0 differences of 578
+  fields). Ledger row `cinqcent-20261212T171721Z-4d2824dc`; run kept in
+  `cinqcent:/bkoscratch/holttest1d/pear1/pearos2611`.
+
 ## Real run (the Thinkpad)
 
 **Done 2026-12-12, from Bigfoot (linux-og), attended.** Result: the
@@ -528,5 +549,7 @@ attended, as with Manjaro.
   fsmeta/judge comparison of old and new bko-holt stand in for it.
 - **A Test2 guest and its spec.json entries:** wanted (user, 2026-12-12),
   built and registered from this branch (`os/pearos`, on Bigfoot), not
-  handed to the Mac. The builder and the registration are done (held);
-  the build, the publish and the first cell are not ("The farm guest").
+  handed to the Mac. The builder and the registration are done (held),
+  and the guest is built, published and passed its first HoltTest cell
+  (2026-12-12, "The farm guest", "Built, published, first cell"); the
+  corpus dump and releasing the hold are not done.

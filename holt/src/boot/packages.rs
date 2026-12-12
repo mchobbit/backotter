@@ -250,9 +250,57 @@ pub(crate) fn eopkg_packages(sys: &Sys) -> Vec<Package> {
     out
 }
 
-/// Whether this is Gentoo: baselayout's /etc/gentoo-release.
+/// Whether this is Gentoo: baselayout's /etc/gentoo-release, unless
+/// os-release says `MocaccinoOS` (`is_mocaccino`), whose ISO carries that
+/// file too: the os id wins.
 pub(crate) fn is_gentoo(sys: &Sys) -> bool {
-    sys.exists("/etc/gentoo-release")
+    sys.exists("/etc/gentoo-release") && !is_mocaccino(sys)
+}
+
+/// Whether this is `MocaccinoOS` (docs/design/mocaccino.md): os-release's
+/// `ID=mocaccinoos`.  Built from Gentoo's packages (it has
+/// /etc/gentoo-release, no /var/db/pkg), its packages are luet's
+/// (`luet_packages`) and its initramfs mocaccino-dracut's.
+pub(crate) fn is_mocaccino(sys: &Sys) -> bool {
+    crate::osrel::read(sys).is_some_and(|o| o.get("ID") == Some("mocaccinoos"))
+}
+
+/// A luet package's `CATEGORY/NAME-VERSION` (`luet search --installed
+/// --quiet`'s line) split into its bare name, as Portage's are here, and
+/// its version: the version starts after the last dash a digit follows
+/// ("kernel/mocaccino-lts-initramfs-6.12.1" is mocaccino-lts-initramfs
+/// 6.12.1, "layers/system-x-20261201" system-x 20261201).
+pub(crate) fn split_luet(line: &str) -> Option<(&str, &str)> {
+    let (cat, pv) = line.split_once('/')?;
+    let i = pv
+        .char_indices()
+        .filter(|&(i, c)| c == '-' && pv[i + 1..].starts_with(|d: char| d.is_ascii_digit()))
+        .map(|(i, _)| i)
+        .next_back()?;
+    (!cat.is_empty() && i > 0 && !cat.contains(char::is_whitespace) && !pv.contains(char::is_whitespace))
+        .then(|| (&pv[..i], &pv[i + 1..]))
+}
+
+/// Installed packages from luet's system database (`MocaccinoOS`), as luet
+/// itself lists them (`luet search --installed --quiet .`, offline: its
+/// database is a bolt file, /var/luet/db/luet.db, mode 600, read by luet
+/// as root), the way bs1-common's `luet_packages` lists them.  Names are
+/// bare, without the category; luet has no architecture.  Lines that
+/// aren't `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
+/// when luet can't run, or can't open its database (a read-only source:
+/// luet opens it read-write).
+pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
+    let Some(t) = sys.run("luet", &["search", "--installed", "--quiet", "."]) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Package> = t
+        .lines()
+        .filter_map(|l| split_luet(l.trim()))
+        .map(|(n, v)| Package::new(n, v, ""))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Whether `v` is a Portage version without its revision: `N(.N)*[a-z]?`
@@ -368,6 +416,10 @@ pub(crate) fn pkgtools_packages(sys: &Sys) -> Vec<Package> {
 /// The installed packages, from whichever package manager the system has.
 /// Portage first: a Gentoo can have dpkg or rpm emerged as tools.
 pub(crate) fn installed_packages(sys: &Sys) -> Vec<Package> {
+    // MocaccinoOS before it: luet's, though it has /etc/gentoo-release.
+    if is_mocaccino(sys) {
+        return luet_packages(sys);
+    }
     if is_gentoo(sys) {
         return portage_packages(sys);
     }

@@ -31,6 +31,7 @@ pub mod layout;
 pub mod logcopy;
 pub mod luks1digest;
 pub mod mkinitrd_rh;
+pub mod mocaccino;
 pub mod open;
 pub mod ostree;
 pub mod plan;

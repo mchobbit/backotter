@@ -18,6 +18,7 @@ mod bystanders;
 mod espcopies;
 mod gnomeos;
 mod mageia;
+mod mocaccino;
 mod openindiana;
 mod pclinuxos;
 mod puppy;

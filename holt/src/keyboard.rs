@@ -296,6 +296,106 @@ pub(crate) fn encrypt_hook_key(sys: &Sys) -> Option<Value> {
     )
 }
 
+/// The words of every `install_items` assignment in dracut's
+/// configuration CONF (dracut.conf and its drop-ins, in order): `+=` adds,
+/// `=` starts over; a comment cut off, quotes trimmed.
+fn dracut_install_items(conf: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for l in conf.lines() {
+        let l = l.split('#').next().unwrap_or("").trim();
+        let (add, v) = match (l.strip_prefix("install_items+="), l.strip_prefix("install_items=")) {
+            (Some(v), _) => (true, v),
+            (None, Some(v)) => (false, v),
+            _ => continue,
+        };
+        if !add {
+            items.clear();
+        }
+        items.extend(
+            v.trim_matches(|c| matches!(c, '"' | '\'' | ' '))
+                .split_whitespace()
+                .map(str::to_string),
+        );
+    }
+    items
+}
+
+/// `boot.initramfs.dracut_key` (docs/design/mocaccino.md): a key file
+/// dracut's `install_items` carries into the initramfs for the containers
+/// the boot entries name by `rd.luks.uuid=` (or `rd.luks.name=UUID=NAME`),
+/// which crypttab may not name.  `MocaccinoOS`'s Calamares (luksbootkeyfile,
+/// dracutlukscfg) writes crypttab's key field as `none`, puts
+/// /crypto_keyfile.bin into a second keyslot of the LUKS1 root, and
+/// `install_items+=" /etc/crypttab /crypto_keyfile.bin "` into
+/// /etc/dracut.conf.d/calamares-luks.conf: the container has the key
+/// file's keyslot beside the passphrase's, and load must give it back.
+/// (Whether its initramfs opens / with the file by itself, crypttab saying
+/// `none` and no `rd.luks.key=`, isn't known; the keyslot is the source's
+/// either way.)
+///
+/// `{"file", "present" (a file at the dump), "luks_uuid": [each distinct
+/// UUID of the boot entries' `rd.luks.uuid=` (`luks-` taken off) and
+/// `rd.luks.name=UUID=`, as `boot_cmdlines` gives them]}`.  The file:
+/// `rd.luks.key=`'s path when it names one in the initramfs (no key
+/// device), else /crypto_keyfile.bin; either must be in `install_items`.
+/// None: the file not there, an `rd.luks.key=` on a key device or two
+/// different ones, or no container named.
+pub(crate) fn dracut_key(sys: &Sys) -> Option<Value> {
+    let conf = with_dropins(
+        sys,
+        "/etc/dracut.conf",
+        &["/usr/lib/dracut/dracut.conf.d", "/etc/dracut.conf.d"],
+        ".conf",
+    );
+    let items = dracut_install_items(&conf);
+    // The boot entries' command lines only, never /proc/cmdline (as
+    // `encrypt_hook_key`'s).
+    let lines = boot_cmdlines(sys);
+    let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+    let mut keys: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("rd.luks.key=")).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let file = match keys.as_slice() {
+        [] => "/crypto_keyfile.bin",
+        [k] => {
+            let mut it = k.split(':');
+            let path = it.next().unwrap_or("");
+            if it.next().is_some_and(|d| !d.is_empty()) || !path.starts_with('/') {
+                return None;
+            }
+            path
+        }
+        _ => return None,
+    };
+    if !items.iter().any(|f| f == file) {
+        return None;
+    }
+    let mut uuids: Vec<String> = Vec::new();
+    for w in &words {
+        let u = if let Some(u) = w.strip_prefix("rd.luks.uuid=") {
+            u
+        } else if let Some(n) = w.strip_prefix("rd.luks.name=") {
+            n.split('=').next().unwrap_or("")
+        } else {
+            continue;
+        };
+        let u = u.strip_prefix("luks-").unwrap_or(u);
+        if !u.is_empty() && !uuids.iter().any(|x| x.eq_ignore_ascii_case(u)) {
+            uuids.push(u.to_string());
+        }
+    }
+    if uuids.is_empty() {
+        return None;
+    }
+    Some(
+        Obj::new()
+            .set("file", file)
+            .set("present", sys.is_file(file))
+            .set("luks_uuid", uuids)
+            .build(),
+    )
+}
+
 fn linux_console(sys: &Sys) -> Console {
     let cmdline = boot_cmdline_keymap(sys);
     let found = |source: &str, native: Option<String>| Console {

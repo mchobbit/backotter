@@ -505,24 +505,30 @@ impl Layout {
     /// its `cryptdevice=` container with by itself
     /// (`boot.initramfs.encrypt_key`: FILES's /crypto_keyfile.bin, or
     /// `cryptkey=rootfs:PATH`'s): (the file, whether it was there at the
-    /// dump, each `cryptdevice=` value the boot entries give).  Which
-    /// container that is, is the builder's to say (`encrypt_hook_key`).
-    pub fn encrypt_hook_key(&self) -> Option<(String, bool, Vec<String>)> {
-        if self.str_at(&["boot", "initramfs", "generator"]) != Some("mkinitcpio") {
-            return None;
-        }
-        let k = self.v.at(&["boot", "initramfs", "encrypt_key"])?;
+    /// dump, each `cryptdevice=` value the boot entries give, false).
+    /// Which container that is, is the builder's to say
+    /// (`encrypt_hook_key`).  With dracut, its `install_items`' key file
+    /// for the `rd.luks.uuid=` containers (`boot.initramfs.dracut_key`,
+    /// `MocaccinoOS`'s Calamares): each UUID as a `cryptdevice=` device
+    /// (`UUID=U`), and true.
+    pub fn encrypt_hook_key(&self) -> Option<(String, bool, Vec<String>, bool)> {
+        let (field, list, dracut) = match self.str_at(&["boot", "initramfs", "generator"]) {
+            Some("mkinitcpio") => ("encrypt_key", "cryptdevice", false),
+            Some("dracut") => ("dracut_key", "luks_uuid", true),
+            _ => return None,
+        };
+        let k = self.v.at(&["boot", "initramfs", field])?;
         let file = s(k, "file")?;
         let present = k.get("present").and_then(Value::as_bool).unwrap_or(false);
         let devices = k
-            .get("cryptdevice")
+            .get(list)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_string)
+            .map(|d| if dracut { format!("UUID={d}") } else { d.to_string() })
             .collect();
-        Some((file, present, devices))
+        Some((file, present, devices, dracut))
     }
 }
 

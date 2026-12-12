@@ -308,6 +308,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Rolling: VERSION_ID is baselayout's version (2.18), not a release.
     // Funtoo, Calculate and the other ID_LIKE=gentoo systems aren't it.
     ("gentoo", "*", "Gentoo Linux"),
+    // Built from Gentoo's packages (it has /etc/gentoo-release, but is
+    // never taken as Gentoo: the os id wins), luet's packages, dracut by
+    // mocaccino-dracut, GRUB reading /boot from a LUKS1 root
+    // (docs/design/mocaccino.md).  Rolling: no VERSION_ID (CPE_NAME says
+    // rolling), so "*".
+    ("mocaccinoos", "*", "MocaccinoOS"),
     // ostree-based, on Fedora's atomic desktops (Kinoite): ID=bazzite,
     // VERSION_ID the Fedora release.  Silverblue and Kinoite themselves say
     // fedora 44, so the Fedora row takes them (44 only, check_supported);
@@ -585,7 +591,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, MocaccinoOS, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -724,7 +730,7 @@ pub(crate) mod tests {
         // Any baselayout: it isn't a release.
         assert!(supported("gentoo", "2.17"));
         assert!(supported("gentoo", ""));
-        assert!(supported_names().contains("Chimera Linux, Gentoo Linux, Bazzite 44"));
+        assert!(supported_names().contains("Chimera Linux, Gentoo Linux, MocaccinoOS, Bazzite 44"));
         // Not by its likeness: Funtoo and Calculate say ID_LIKE=gentoo.
         for t in [
             "ID=funtoo\nID_LIKE=gentoo\nVERSION_ID=2.4\n",

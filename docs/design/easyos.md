@@ -13,6 +13,10 @@ approved its fsmeta/judge result (eo2's, the same as eo3's). Open: the
 BackShot1 scripts (they need Puppy's BackShot1 support, on og1/20261211,
 in main first) and the A100 run (ask the user first).
 
+Status 2026-12-12, later (os/easyos, on Puppy's BackShot1 support): the
+BackShot1 scripts are written and unit-tested ("BackShot1 scripts as
+built", below); not yet rehearsed in QEMU, not run on the A100.
+
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
 7.5.7 cannot be fetched unattended. The mirrors lag: distro.ibiblio.org and
@@ -268,19 +272,103 @@ Deviations from the plan, each with its reason:
    one (review, 2026-12-12).
 9. `source open` refuses an EasyOS working partition (`easyos_wkg`) and
    points at `dump --disk`, as it does Puppy's.
-10. BackShot1 scripts: not done on this branch.  The plan builds them on
-    Puppy's BackShot1 branches (`is_puppy`, the overlay root, the
-    private-tmpfs scratch, the layout's tree; commit 7e80f3c7), which are
-    on `og1/20261211` and not yet in `origin/main`, this branch's base.
-    Written here they would be a second copy of that framework and
-    conflict with it at the merge; they follow once `og1/20261211` is in
-    `origin/main` (merged into os/easyos at a day's start), or sooner if
-    the user says to merge it here.
+10. BackShot1 scripts: written once Puppy's BackShot1 support
+    (7e80f3c7 and the rest, from og1/20261211) was in this branch, on
+    its framework ("BackShot1 scripts as built", below).
 
 Still open for the gate: adversarial review of the holt/src changes; an
 offline test cell from a QEMU install (easyos-bootstrap-qemu.sh) for
 HoltTest; the fsmeta/judge comparison of restore output (the user's
-approval); the BackShot1 scripts (item 10); the A100 run.
+approval); the BackShot1 scripts' QEMU rehearsals (item 10, below); the
+A100 run.
+
+## BackShot1 scripts as built (os/easyos, 2026-12-12)
+On Puppy's framework (`is_puppy`'s branches: the layout's tree, the
+private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
+58296547, 8b5881c5, 1d273590, 4a05ec96.
+
+- bs1-common: `is_easyos` as bko-holt's live check, by DISTRO_SPECS's
+  `DISTRO_NAME_NORMAL='EasyOS'`; `is_puppy` is false on EasyOS (easy.sfs
+  carries PUPSTATE). `easyos_wkg_at`: `/mnt/<kernel name>` of the
+  partition `wkg_uuid=` names (blkid, a full probe), else PUPSTATE's
+  WKG_DEV; never assumed (deviation 8). `root_mount` is it.
+  `easyos_session_check`: dump's live rule (`.zramtl.flg` 0,
+  EOS_TOP_LEVEL_ZRAM 0, EOSMODE bit 1 clear, `/`'s overlay upper the
+  working directory's `.session/session1`), in dump's words.
+  `easyos_layout`: boot.easyos's `wkg_at`, `wkg_dir`, `root_lost_found`.
+  The tree is the layout's (the ext4 at `/mnt/NAME`, the FAT at
+  `/run/easyos/esp` by its mount hint), TREE and RO_MOUNTS on
+  `puppy_scratch`'s private tmpfs (EasyOS's /run is in the session);
+  `make_tree` checks the layout's working partition is in it.
+  `system_settled` waits for rc.sysinit and rc.services (the
+  rc.services_ipc helpers never end and don't count); no failed units;
+  packages: dpkg's and `/root/.packages`' woof, devx and user lists;
+  distro name `easyos-7.5.3`.
+- bs1-backup: refuses zram mode at once (`easyos_session_check`); the
+  overlay root is not checked for coverage; phase 1 mounts the FAT
+  read-only on the private tmpfs, then `check_coverage`; `--preflight`
+  says the tree and checks coverage with the dump's hints.
+- bs1-adopt: an EasyOS branch before Puppy's, installing nothing.
+  `init_system` says `rc.services` (never sysv); `start_service` under it
+  sets the init script's mode bits and restarts it. `easyos_adopt` puts
+  back only what isn't so (the drive's keys in root's authorized_keys,
+  the fixed host key, `sshd-backshot1`'s mode bits; sshd restarted only
+  then); `easyos_check` checks easyos-bootstrap.sh's setup and names what
+  isn't so (session on disk, wkg mounted, host name, keys, sshd -t/-T,
+  hosts.allow, the start script on and the image's `/etc/init.d/sshd`
+  off, sshd running, the tools, the drive's bko-holt). No mDNS, no
+  firewall, no LUKS step.
+- bs1-manifest: the session's upper (`mnt/NAME/easyos/.session/session1`,
+  with `run/easyos/esp` in the baseline) is matched as /, through Puppy's
+  mapping. The boot's churn, traced in 7.5.3's initrd and rc scripts (no
+  real run yet; the first will add what these missed, as Puppy's did): in
+  the upper, PUPSTATE, the `files` link, rc.sysinit's links and copies
+  (etc/mtab, var/service, mnt/wkg, var/lib/flatpak, var/cache,
+  usr/sbin/init, usr/bin/login, usr/sbin/getty, usr/bin/df,
+  NetworkManager.conf, PuppyPin, modprobe.d/blacklist.conf, udev's
+  hwdb.bin, etc/pam.d, etc/pam.conf), rc.country's keymap, codepage and
+  clock, the machine-ids, .Xauthority, tmp, all of run/; in the working
+  directory `.fsckme.flg`, `.easyos-bootcnt`, `sfs/settings/initrd/*`
+  (CONFIG, dmesg.early, keymap.*), rc.sysinit's `.syslogd.log*` and
+  timeout logs, `.session/tempwork/*`, `.tempwork/*`. Added or changed
+  only: `mnt/NAME/bko-holt`, `root/.gnupg`, `releases/`.
+- bs1-restore: the diff's removals under the layout's
+  `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
+  `lost+found` at the restored working partition's root where
+  `root_lost_found` is false stops it (load's mount stage should have
+  removed it, 9a).
+- bs1-verify: load's log at `/mnt/NAME/bko-holt`; no `lost+found` there
+  when the source had none; the tree from the restored system's own dump.
+- bs1-qemu.py: the access-time probe on an overlay is also looked for
+  under its upper (EasyOS's `/var/tmp` is in the session).
+- easyos-bootstrap-qemu.sh: its drive stage also mounts the drive with the
+  backshot1 driver's own DRIVE line (`modprobe -q xfs`, BusyBox's
+  `mount LABEL=`).
+- Tests: testvm/test2/tests/test_bs1_easyos.py and test_bs1_manifest.py's
+  EasyosChurn.
+
+Rehearsals to run before the A100 (none run yet), each from an rsync of
+this branch to `~/backotter-work/easyos-wt` on czerny (the guest and the
+EasyOS bko-holt are there only):
+
+1. The bootstrap rehearsal again (the staged scripts parse; the DRIVE
+   line), about 10-15 min, as "QEMU rehearsal" above:
+   `cmp-run.sh --reserve 5 10`, `WEAR_TAG=easyos:rehearse`,
+   `DISK_DIR=/bkoscratch/easyos-wt`.
+2. The full BackShot1 cycle on the `easyos` guest (backup, rescue
+   restore, verify; adopt first), about 20-30 min, as the README's
+   bs1-qemu.py runs: TOOLS_DIR with the EasyOS bko-holt
+   (`/bkoscratch/easyos-wt/holt-bin/bko-holt`, bba54f10d687) and the
+   host's `bko-bin/linux/rustic-bko`; the guest's 32 GiB disk holds about
+   3 GiB (HoltTest1 ran in `--reserve 6 6`), so `cmp-run.sh --reserve 8 6`,
+   `WEAR_TAG=bs1:easyos`, a port of its own (czerny's range 3100-3199).
+
+Open for the A100 run: the keyboard profile (a USB keyboard present only
+for the rescue costs one 300 s wait at the first boot); the address
+(no mDNS: `BS1_HOST=<IP>`; the rescue's DHCP lease and EasyOS's may
+differ, so a reservation for the A100's MAC helps); the DRIVE line until
+rehearsal 1 passes; the churn list until a real run; nothing holds sleep
+(no logind; a desktop power manager could suspend).
 
 ## QEMU rehearsal (PASS 2026-12-12)
 On czerny (pick-host), under `cmp-run.sh --reserve 5 10` in /mnt/bko-ram,

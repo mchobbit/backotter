@@ -479,6 +479,28 @@ if [[ -n $puppy_work ]]; then
         say "$work_gone of the diff's removals are under Puppy's /$puppy_work, which load restores empty (overlayfs's scratch), not differences"
     fi
 fi
+# EasyOS (docs/design/easyos.md): load restores the session's
+# .session/tempwork empty (holt's easyos_restore_globs: overlayfs's work
+# directory, which EasyOS's initrd empties at every boot), so the diff
+# lists what the backup had under it as removed.  Those only: under the
+# working directory boot.easyos names, on the working partition at the
+# layout's path for it (/mnt/NAME, the dump's, never assumed).  And where
+# the source's working partition had no lost+found at its root
+# (boot.easyos.wkg.root_lost_found), load's mount stage removed mke2fs's:
+# one there now is a difference, named.
+IFS=$'\t' read -r eo_at eo_dir eo_lf < <(easyos_layout "$RUN/layout.json") || true
+if [[ -n ${eo_at:-} ]]; then
+    [[ $eo_dir != . ]] || eo_dir=
+    eo_work="${eo_at#/}/${eo_dir:+$eo_dir/}.session/tempwork/"
+    work_gone=$(awk -v p="-    \"$eo_work" 'index($0, p) == 1 { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+    if [[ $work_gone -gt 0 ]]; then
+        changes=$((changes - work_gone))
+        say "$work_gone of the diff's removals are under EasyOS's /$eo_work, which load restores empty (overlayfs's work directory), not differences"
+    fi
+    if [[ $eo_lf == no ]] && [[ -e /mnt/bko-target$eo_at/lost+found || -L /mnt/bko-target$eo_at/lost+found ]]; then
+        die "EasyOS: the restored working partition has a lost+found at its root ($eo_at), where the source's had none: load's mount stage should have removed mke2fs's (its log says why it didn't)"
+    fi
+fi
 # A reformatted btrfs's snapshots and aliases, which the restore left out (load's
 # restore.globs, !DIR/** each): the backup has their files, the new filesystem
 # can't hold them, so the diff lists each as removed.  Only under --reformat: a

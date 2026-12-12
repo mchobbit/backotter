@@ -153,10 +153,15 @@ STEAMOS_OTHER = 'r=$(command -v holo-reboot || command -v steamos-reboot) && "$r
 PROBE, PROBE_ATIME = "var/tmp/bs1-atime-probe", "2001-02-03 04:05:06"     # UTC
 # In the guest, after PROBE_DIR=$d: when $d's mount is a bind of a
 # subdirectory (FSROOT r) of a filesystem that is also mounted whole (FSROOT /)
-# at m, the probe's directory under m, as PROBE_ALT.
+# at m, the probe's directory under m, as PROBE_ALT.  When $d is on an overlay
+# whose upper is on a disk (EasyOS's /: its session's .session/session1, which
+# the tree has, not the merged /), the probe's directory under the upper.
 PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE --target "$d"); r=$(findmnt -no FSROOT --target "$d"); '
              'm=$(findmnt -rvno TARGET,FSROOT -S "$s" | awk -v r="$r" \'$2 == "/" && r != "/" { print $1; exit }\'); '
-             '[ -z "$m" ] || echo "PROBE_ALT=${m%/}$r${d#"${t%/}"}"; true; }')
+             '[ -z "$m" ] || echo "PROBE_ALT=${m%/}$r${d#"${t%/}"}"; '
+             '[ -n "$m" ] || { o=$(findmnt -rno FSTYPE,OPTIONS --target "$d" | awk \'$1 == "overlay" { n = split($2, a, ","); '
+             'for (i = 1; i <= n; i++) if (a[i] ~ /^upperdir=/) print substr(a[i], 10) }\'); '
+             '[ -z "$o" ] || echo "PROBE_ALT=${o%/}${d#"${t%/}"}"; }; true; }')
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).

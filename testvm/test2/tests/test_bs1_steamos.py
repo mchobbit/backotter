@@ -1356,8 +1356,8 @@ class TestCommon(unittest.TestCase):
     def test_updaters_and_gates(self):
         common = (BS1 / "bs1-common").read_text()
         self.assertRegex(common, r'(?m)^UPDATERS="[^"]*\batomupd rauc\b')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy; then", common)
-        self.assertIn("if is_abroot || is_steamos || is_puppy; then mount_hints", common)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", common)
+        self.assertIn("if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints", common)
 
 
 class TestAdopt(unittest.TestCase):
@@ -1428,7 +1428,7 @@ class TestWiring(unittest.TestCase):
 
     def test_backup(self):
         t = (BS1 / "bs1-backup").read_text()
-        self.assertIn("is_abroot || is_steamos || is_puppy || check_coverage", t)
+        self.assertIn("is_abroot || is_steamos || is_puppy || is_easyos || check_coverage", t)
         self.assertRegex(t, r"is_ostree \|\| is_abroot \|\| is_steamos")
         # Held and recorded before the dump; refused if they moved.
         self.assertLess(t.index("steamos_hold_updates"), t.index("steamos-after.txt"))

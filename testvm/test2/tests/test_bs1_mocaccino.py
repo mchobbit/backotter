@@ -43,7 +43,7 @@ class PackageList(Base):
     def lib(self):
         moves_m = [("/etc/os-release", str(self.osrel)), ("/etc/gentoo-release", str(self.gentoo)), ("/var/db/pkg", str(self.db))]
         moves_p = [("/etc/gentoo-release", str(self.gentoo)), ("/var/db/pkg", str(self.db))]
-        return ("is_sysupdate() { return 1; }\nis_puppy() { return 1; }\n"
+        return ("is_sysupdate() { return 1; }\nis_easyos() { return 1; }\nis_puppy() { return 1; }\n"
                 + function(COMMON, "is_mocaccino", moves_m) + function(COMMON, "luet_packages")
                 + function(COMMON, "package_list", moves_p))
 

@@ -1397,5 +1397,158 @@ class PuppyChurn(unittest.TestCase):
         self.assertNotIn("initrd/mnt/dev_save/pup[[]1]/save/upper/var/run/*", rules)
 
 
+class EasyosChurn(unittest.TestCase):
+    """EasyOS (docs/design/easyos.md): the tree is the working partition at
+    mnt/NAME and the FAT at run/easyos/esp.  The session's upper
+    (easyos/.session/session1) is matched as /; its boot's own churn, as
+    traced in 7.5.3's initrd and rc scripts, is expected (EASYOS_IN_UPPER,
+    EASYOS_IN_WD: PUPSTATE, the links rc.sysinit makes again, run/, the
+    machine-ids; .fsckme.flg, .easyos-bootcnt, sfs/settings/initrd/, the
+    syslog, .session/tempwork, which load restores empty), and load's log
+    beside the working directory, GnuPG's directory and releases/, added
+    or changed; nothing else, and only on a baseline with such an upper and
+    the FAT.  The partition's name is the baseline's, never assumed."""
+
+    PART = "mnt/nvme0n1p2"
+    WD = "mnt/nvme0n1p2/easyos"
+    UP = "mnt/nvme0n1p2/easyos/.session/session1"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, f"{self.WD}/vmlinuz", "kernel\n")
+        put(self.root, f"{self.WD}/initrd", "initrd\n")
+        put(self.root, f"{self.WD}/easy.sfs", "sfs\n")
+        put(self.root, f"{self.WD}/.zramtl.flg", "0")
+        put(self.root, f"{self.WD}/.easyos-bootcnt", "1\n")
+        put(self.root, f"{self.WD}/sfs/settings/initrd/CONFIG", "KEYMAP='us'\n")
+        put(self.root, f"{self.WD}/sfs/settings/initrd/dmesg.early", "old\n")
+        put(self.root, f"{self.WD}/.syslogd.log", "old\n")
+        put(self.root, f"{self.WD}/.session/tempwork/work/x", "")
+        put(self.root, f"{self.WD}/releases/easy-7.5.3/x", "release\n")
+        put(self.root, "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "MZ\n")
+        put(self.root, "run/easyos/esp/limine.conf", "wkg_uuid=x\n")
+        for rel in ("etc/rc.d/PUPSTATE", "etc/machine-id", "var/lib/dbus/machine-id", "etc/hosts", "etc/pam.d/login",
+                    "etc/clock", "etc/keymap", "run/sshd.pid", "root/.Xauthority"):
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+        put(self.root, f"{self.UP}/etc/hostname", "thinkpad")
+        (self.root / self.UP / "var").mkdir(exist_ok=True)
+        os.symlink("/tmp/var/cache", self.root / self.UP / "var/cache")
+        os.symlink("/mnt/nvme0n1p2/easyos/files", self.root / self.UP / "files")
+
+    compare = PuppyChurn.compare
+    rewrite = PuppyChurn.rewrite
+
+    def boot(self):
+        for rel in ("etc/rc.d/PUPSTATE", "etc/machine-id", "var/lib/dbus/machine-id", "etc/pam.d/login", "etc/clock",
+                    "etc/keymap", "run/sshd.pid", "root/.Xauthority"):
+            self.rewrite(f"{self.UP}/{rel}")
+        for rel in ("var/cache", "files"):
+            target = os.readlink(self.root / self.UP / rel)
+            (self.root / self.UP / rel).unlink()
+            os.symlink(target, self.root / self.UP / rel)
+        put(self.root, f"{self.UP}/run/udev/data/b259:0", "")
+        for rel in (".easyos-bootcnt", "sfs/settings/initrd/CONFIG", "sfs/settings/initrd/dmesg.early", ".syslogd.log"):
+            self.rewrite(f"{self.WD}/{rel}")
+        put(self.root, f"{self.WD}/.syslogd.log.bak1", "rotated\n")
+        put(self.root, f"{self.WD}/.fsckme.flg", "nvme0n1p2,ext4,")
+        shutil.rmtree(self.root / self.WD / ".session/tempwork/work")
+        put(self.root, f"{self.PART}/bko-holt/load.log", "log\n")
+
+    def test_a_boot_is_expected(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"EasyOS: the session's upper ({self.UP}) matched as /", out)
+        self.assertNotIn("Puppy:", out)
+
+    def test_anything_else_is_not(self):
+        for rel in (f"{self.UP}/etc/hosts", f"{self.UP}/etc/hostname", f"{self.WD}/easy.sfs", f"{self.WD}/vmlinuz",
+                    f"{self.WD}/initrd", f"{self.WD}/.zramtl.flg", f"{self.WD}/releases/easy-7.5.3/x",
+                    "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "run/easyos/esp/limine.conf"):
+            with self.subTest(rel=rel):
+                saved = (self.root / rel).read_text()
+
+                def change():
+                    self.boot()
+                    self.rewrite(rel)
+                rc, out = self.compare(change)
+                if rel.endswith("releases/easy-7.5.3/x"):
+                    # releases/ may change (a version change or a rollback
+                    # writes it), but it may not go.
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(rel, out)
+                self.setUp()
+                self.assertEqual((self.root / rel).read_text(), saved)
+
+    def test_losses_are_still_losses(self):
+        for rel in (f"{self.WD}/releases/easy-7.5.3/x", f"{self.UP}/etc/hosts", f"{self.WD}/sfs/settings/initrd/CONFIG"):
+            with self.subTest(rel=rel):
+                def change():
+                    self.boot()
+                    (self.root / rel).unlink()
+                rc, out = self.compare(change)
+                if rel.endswith("initrd/CONFIG"):
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"missing: {rel}", out)
+                self.setUp()
+
+    def test_no_broader_than_the_list(self):
+        # The same churn beside the upper or outside the working directory,
+        # load's log in the working directory rather than beside it, and
+        # neighbours of the lists' paths.
+        for rel in (f"{self.WD}/etc/rc.d/PUPSTATE", f"{self.PART}/.fsckme.flg", f"{self.WD}/bko-holt/load.log",
+                    f"{self.UP}/etc/rc.d/rc.local", f"{self.UP}/etc/pam.dx", f"{self.WD}/sfs/other/x",
+                    f"{self.WD}/.session/session2/x", f"{self.UP}/root/.gnupgx", f"{self.PART}/lost+found/x"):
+            with self.subTest(rel=rel):
+                rc, out = self.compare(lambda: (self.boot(), put(self.root, rel, "x\n")))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"added: {rel}", out)
+                self.setUp()
+
+    def test_added_only(self):
+        # GnuPG's directory (made at a first boot) and a release, added.
+        def change():
+            self.boot()
+            put(self.root, f"{self.UP}/root/.gnupg/pubring.kbx", "")
+            put(self.root, f"{self.WD}/releases/easy-7.5.4/x", "")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+
+    def test_not_without_the_fat(self):
+        shutil.rmtree(self.root / "run/easyos")
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("EasyOS", out)
+
+    def test_another_partition_name(self):
+        # An offline dump's name for the working partition (the rescue's,
+        # docs/design/easyos.md deviation 8): the rules follow the baseline.
+        os.rename(self.root / self.PART, self.root / "mnt/sda2")
+        self.PART, self.WD, self.UP = "mnt/sda2", "mnt/sda2/easyos", "mnt/sda2/easyos/.session/session1"
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("EasyOS: the session's upper (mnt/sda2/easyos/.session/session1)", out)
+
+    def test_rules(self):
+        rows = {self.UP: ["40755"], "run/easyos/esp": ["40755"], "mnt/x/.session/session1": ["40755"],
+                "mnt/x/a/b/.session/session1": ["40755"], "mnt/y/easyos/.session/session1": ["100644"]}
+        self.assertEqual(M.easyos_uppers(rows), [self.UP, "mnt/x/.session/session1"])
+        self.assertEqual(M.easyos_uppers({self.UP: ["40755"]}), [])
+        exp, added = M.easyos_rules(["mnt/vd[1]/easyos/.session/session1"])
+        self.assertIn("mnt/vd[[]1]/easyos/.session/session1/etc/rc.d/PUPSTATE", exp)
+        self.assertIn("mnt/vd[[]1]/easyos/.fsckme.flg", exp)
+        self.assertIn("mnt/vd[[]1]/easyos/.session/tempwork/*", exp)
+        self.assertIn("mnt/vd[[]1]/bko-holt/*", added)
+        self.assertIn("mnt/vd[[]1]/easyos/releases/*", added)
+        self.assertNotIn("mnt/vd[[]1]/easyos/releases/*", exp)
+        exp, _ = M.easyos_rules(["mnt/x/.session/session1"])
+        self.assertIn("mnt/x/.fsckme.flg", exp)
+
+
 if __name__ == "__main__":
     unittest.main()

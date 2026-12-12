@@ -70,6 +70,17 @@
 # RO_MOUNTS, as the layout's mount hint says, before the coverage check;
 # never the merged /.  The root-on-disk check is of /initrd/mnt/dev_save.
 #
+# On EasyOS (docs/design/easyos.md: its drive image, the session written
+# straight to the disk; bs1-common's is_easyos) the same way: the tree is
+# the layout's, the ext4 EasyOS has at /mnt/NAME (the working directory:
+# kernel, initrd, sfs files, releases and the session, whose
+# .session/session1 is the running overlay's upper) and the FAT (Limine) at
+# /run/easyos/esp, which nothing mounts: phase 1 mounts it read-only under
+# RO_MOUNTS, in a tmpfs of its own (EasyOS's /run is in the session), before
+# the coverage check; never the merged /.  It stops at once when the
+# session is in zram (bs1-common's easyos_session_check, bko-holt dump's
+# reason).  The root-on-disk check is of the working partition.
+#
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
 # the coverage check names them, and the dump's boot.proxmox_boot must list
@@ -126,6 +137,8 @@ if [[ $OSTYPE == freebsd* ]]; then
 fi
 [[ $(this_host) == "$SOURCE_HOST" ]] || die "this is $(this_host), not $SOURCE_HOST"
 disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+# EasyOS: only a session written straight to the disk is backed up live.
+if is_easyos; then why=$(easyos_session_check) || die "$why"; fi
 on_disk "$(root_source)" "$disk" || die "$(root_mount) isn't on $disk"
 # An ESP on an automount appears only when something looks at it.
 ls /boot/efi /efi /boot >/dev/null 2>&1
@@ -153,10 +166,10 @@ bsd_be_check() {
 if [[ $OSTYPE == freebsd* ]]; then
     why=$(bsd_be_check) || die "$why"
 fi
-# ABRoot's other root and init LV, SteamOS's other slot and Puppy's ESP are
-# mounted by nothing: checked once the dump has named them (its
-# backup_sources' mount hints), below.
-is_abroot || is_steamos || is_puppy || check_coverage "$disk"
+# ABRoot's other root and init LV, SteamOS's other slot, Puppy's ESP and
+# EasyOS's FAT are mounted by nothing: checked once the dump has named them
+# (its backup_sources' mount hints), below.
+is_abroot || is_steamos || is_puppy || is_easyos || check_coverage "$disk"
 drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
 for b in bko-holt rustic-bko; do [[ -x $BIN/$b ]] || die "no $BIN/$b"; done
 "$BIN/bko-holt" dump --help 2>&1 | grep -q -- --only-disk || die "this bko-holt has no --only-disk"
@@ -387,13 +400,13 @@ PY
 # have to be in the tree, but only ABRoot's, SteamOS's and Puppy's (its
 # ESP) are mounted for it (mount_hints): elsewhere the backup wouldn't hold
 # them, and load would make them empty.  So it stops, naming them; ABRoot,
-# SteamOS and Puppy pass.
+# SteamOS and Puppy pass, and EasyOS (its FAT).
 # FreeBSD's dump has no backup_sources: bsd_be_check, above, is its check.
 #
 # A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
 # /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
 unhinted_check() {
-    if is_abroot || is_steamos || is_puppy || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
+    if is_abroot || is_steamos || is_puppy || is_easyos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
 import json, sys
 left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []
@@ -425,9 +438,10 @@ if [[ ${1:-} == --preflight ]]; then
     # gone with the preflight; under /run, as dump refuses one under a
     # sticky directory such as /tmp (ext-audit 004).
     # On Puppy, /run is in the save layer: in puppy_scratch's tmpfs at
-    # RO_MOUNTS instead (drop_tree, at the exit, takes it away).
+    # RO_MOUNTS instead (drop_tree, at the exit, takes it away).  EasyOS's
+    # /run is in its session.
     hdr_at=/run
-    if is_puppy; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
+    if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
     hdr=$(mktemp -d "$hdr_at/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
     trap 'rm -rf "$hdr"; drop_tree' EXIT
     # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
@@ -469,6 +483,13 @@ if [[ ${1:-} == --preflight ]]; then
         say "Puppy: PUPMODE $(puppy_mode) (bko-holt dump refuses all but 12); the tree is the frugal install's partition at $PUPPY_SAVE_AT and the ESP, never the merged /"
         (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
         say "phase 1 mounts the ESP read-only under $RO_MOUNTS, as the layout's mount hint says: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
+    if is_easyos; then
+        IFS=$'\t' read -r eo_at eo_dir eo_lf < <(easyos_layout "$tmp") || true
+        [[ -n ${eo_at:-} ]] || { rm -f "$tmp"; die "EasyOS: bko-holt dump's layout has no boot.easyos working partition (a bko-holt without EasyOS support?)"; }
+        say "EasyOS $(sed -n "s/^DISTRO_VERSION=//p" "$EASYOS_SPECS" | tr -d "\"'"): the session is written straight to the disk; the tree is the working partition at $eo_at (working directory $eo_dir, lost+found at its root: $eo_lf) and the FAT ($EASYOS_ESP_AT), never the merged /"
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        say "phase 1 mounts the FAT read-only under $RO_MOUNTS, as the layout's mount hint says: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
     fi
     if is_sysupdate; then
         why=$(sysupdate_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
@@ -583,6 +604,17 @@ if is_puppy; then
     # BackShot1's own: Puppy's /run is in the save layer); then nothing on
     # the disk may be left unmounted.
     step "Puppy's ESP, read-only"
+    puppy_scratch "$RO_MOUNTS"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    check_coverage "$disk"
+fi
+if is_easyos; then
+    # The FAT, read-only, for the room count and the tree (in a tmpfs of
+    # BackShot1's own: EasyOS's /run is in the session); then nothing on
+    # the disk may be left unmounted.
+    [[ -n $(easyos_layout "$RUN/layout.json") ]] || die "EasyOS: the layout has no boot.easyos working partition"
+    step "EasyOS's FAT, read-only"
     puppy_scratch "$RO_MOUNTS"
     mount_hints "$disk" "$RUN/layout.json"
     findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"

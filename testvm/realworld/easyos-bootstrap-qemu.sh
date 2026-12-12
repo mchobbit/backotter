@@ -55,9 +55,11 @@
 #            mounts (EasyOS's kernel reads its XFS) and BackShot1's scripts
 #            are staged on it as `backshot1 stage` does; EasyOS's python3
 #            runs and each staged script parses in what its first line
-#            names, as puppy-bootstrap-qemu.sh does it (nothing of BackShot1
-#            runs: bko-holt and BackShot1 don't know EasyOS yet,
-#            docs/design/easyos.md)
+#            names, as puppy-bootstrap-qemu.sh does it; then, the drive
+#            unmounted, the backshot1 driver's own DRIVE line (its
+#            `modprobe -q xfs` and BusyBox's `mount LABEL=`) mounts it again
+#            (nothing else of BackShot1 runs here: bs1-qemu.py's cycle is
+#            the next rehearsal, docs/design/easyos.md)
 #   easyos-fallback  the disk alone with a fresh variable store: EasyOS
 #            needs no NVRAM entry (Limine on the removable path, nothing
 #            registered), so this is the laptop after a firmware reset; SSH
@@ -412,6 +414,11 @@ if ((${#fails[@]} == 0)); then
         check "EasyOS's python3 runs (bs1-manifest needs it)" on root "python3 -c 'import sys; print(sys.version_info[:2])'"
         check "each staged script parses in EasyOS's bash, sh or python3" on root "cd $BS1 && $PARSE_BS1"
         on root "umount $B" || true
+        # The driver's DRIVE line, as `backshot1` builds it for this label.
+        # shellcheck disable=SC2034 # the DRIVE line eval reads it
+        drive_line=$(BACKUP_LABEL=$BIG; eval "$(grep -m 1 '^DRIVE=' "$HERE/backshot1/backshot1")"; echo "$DRIVE")
+        check "the backshot1 driver's DRIVE line mounts the drive (modprobe -q xfs, BusyBox's mount LABEL=)" \
+            on root "$drive_line; mountpoint -q \$d && test -s \$d/backshot1/bs1-common && umount \$d && rmdir \$d"
         vm_off root 'poweroff'
     else
         echo "  FAIL  the disk never answered on SSH again (screen-easyos-drive-*.png)"

@@ -106,6 +106,13 @@ save folder's upper is matched against the lists as / (puppy_logical); the
 rest of the partition (the sfs files, the kernel, the initrd, SAVESPEC) and
 the ESP must come back as they were, and only the boot's own churn
 (PUPPY_IN_UPPER and the rest, puppy_rules) is expected besides.
+
+On EasyOS (docs/design/easyos.md), ROOT is the working partition at mnt/NAME
+and the FAT at run/easyos/esp, never the merged /.  The session's upper
+(WKG_DIR/.session/session1) is matched against the lists as / (the same
+mapping as Puppy's); the rest of the working partition and the FAT must
+come back as they were, and only the boot's own churn (EASYOS_IN_UPPER and
+the rest, easyos_rules) is expected besides.
 """
 
 import base64
@@ -585,6 +592,81 @@ def puppy_rules(uppers):
         save = e[:-len("/upper")]
         pats += [f"{e}/{p}" for p in PUPPY_IN_UPPER + PUPPY_RUN + PUPPY_BOOT] + [f"{save}/work/*", f"{save.rpartition('/')[0]}/fsckme.flg"]
     return sorted(set(pats))
+
+
+# EasyOS (docs/design/easyos.md; bs1-common's is_easyos).  The tree is the
+# working partition, the ext4 EasyOS has at mnt/NAME (NAME the kernel's
+# for it on that boot: nvme0n1p2 on the A100, never assumed), and the FAT
+# (Limine) at run/easyos/esp (holt/src/easyos.rs), never the merged /.  The
+# session's upper (WKG_DIR/.session/session1, WKG_DIR easyos) holds the
+# running system's own changes: it is matched against the lists as /, as
+# Puppy's save folder's is (puppy_logical).  Everything else is compared
+# with no exception: easy.sfs, the kernel, the initrd, the sfs files and
+# the FAT come back as they were.  An EasyOS baseline is one with such an
+# upper, as a directory, and run/easyos/esp.  Its boot's own churn, traced
+# in 7.5.3's initrd and rc scripts (easyos_rules; no real run yet: the
+# first one will add what these missed, as Puppy's did):
+#   - in the upper (EASYOS_IN_UPPER), written again at each boot:
+#     etc/rc.d/PUPSTATE (the initrd's 15prepare-switch writes it, rc.sysinit
+#     appends); the session's files link (the initrd's ln -snf); and
+#     rc.sysinit's: etc/mtab (rm, ln), var/service, mnt/wkg and
+#     var/lib/flatpak (ln -snf), var/cache (rm, ln to /tmp/var/cache),
+#     usr/sbin/init, usr/bin/login and usr/sbin/getty (rm, ln), usr/bin/df and
+#     NetworkManager.conf (cp -a), ROX-Filer's PuppyPin (sed -i),
+#     etc/modprobe.d/blacklist.conf (rm, echo), etc/udev/hwdb.bin (rm,
+#     udev-hwdb update), etc/pam.d and etc/pam.conf (written at each
+#     boot); rc.country's etc/keymap, etc/codepage and etc/clock;
+#     etc/machine-id and var/lib/dbus/machine-id (dbusmessagebus's
+#     dbus-uuidgen --ensure and cp -a); root/.Xauthority (X's); tmp (a
+#     tmpfs over it: only the empty directory); and all of run/, a plain
+#     directory in the session as Puppy's is (PUPPY_RUN: sshd's pid file,
+#     udev's database, BackShot1's own tree's mount points);
+#   - in the working directory (EASYOS_IN_WD): .fsckme.flg (rc.sysinit's
+#     running flag, removed at a clean shutdown), .easyos-bootcnt (the
+#     initrd's 06hardware-setup), sfs/settings/initrd/ (the initrd's CONFIG
+#     sed -i, dmesg.early cp -f, part2resize.log; rc.country's
+#     keymap.PROFILE), rc.sysinit's .syslogd.log (written all along) and
+#     its .bak1 and .bak2 (rotated at each boot), and the timeout logs;
+#     .session/tempwork, overlayfs's work directory, which the initrd
+#     empties at each boot and load restores empty (holt's
+#     easyos_restore_globs), and .tempwork;
+# Added or changed only (EASYOS_ADDED): load's log beside the working
+# directory (mnt/NAME/bko-holt), as Puppy's; root/.gnupg (05first-boot-extra
+# makes it at a first boot); releases/ (written at a version change or a
+# rollback; a restore makes neither, but a baseline taken before EasyOS's
+# first save of it may lack it).  Gone, each is still a loss.
+EASYOS_ESP = "run/easyos/esp"
+EASYOS_UPPER = re.compile(r"(mnt/[^/]+)/((?:[^/]+/)?)\.session/session1")
+EASYOS_IN_UPPER = ["etc/rc.d/PUPSTATE", "files", "etc/mtab", "var/service", "mnt/wkg", "var/lib/flatpak", "var/cache",
+                   "usr/sbin/init", "usr/bin/login", "usr/sbin/getty", "usr/bin/df", "etc/NetworkManager/NetworkManager.conf",
+                   "root/Choices/ROX-Filer/PuppyPin", "etc/modprobe.d/blacklist.conf", "etc/udev/hwdb.bin",
+                   "etc/pam.d", "etc/pam.d/*", "etc/pam.conf", "etc/keymap", "etc/codepage", "etc/clock",
+                   "etc/machine-id", "var/lib/dbus/machine-id", "root/.Xauthority", "tmp", "run/*"]
+EASYOS_IN_WD = [".fsckme.flg", ".easyos-bootcnt", "sfs/settings/initrd/*", ".syslogd.log", ".syslogd.log.bak1",
+                ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*"]
+EASYOS_ADDED_WD = ["releases", "releases/*"]
+EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*"]
+
+
+def easyos_uppers(rows):
+    """The session's uppers in an EasyOS manifest's ROWS (directories), when
+    the FAT is in it too."""
+    if EASYOS_ESP not in rows:
+        return []
+    return sorted(rel for rel, r in rows.items() if EASYOS_UPPER.fullmatch(rel) and stat.S_ISDIR(int(r[0], 8)))
+
+
+def easyos_rules(uppers):
+    """The boot's churn on EasyOS, and what only a boot or a restore adds or
+    changes, as patterns of the tree's own paths: (EXPECTED, ADDED)."""
+    pats, added = [], []
+    for u in uppers:
+        m = EASYOS_UPPER.fullmatch(u)
+        part, wd = glob.escape(m.group(1)), glob.escape(m.group(1) + "/" + m.group(2))
+        e = glob.escape(u)
+        pats += [f"{e}/{p}" for p in EASYOS_IN_UPPER] + [f"{wd}{p}" for p in EASYOS_IN_WD]
+        added += [f"{part}/bko-holt", f"{part}/bko-holt/*"] + [f"{wd}{p}" for p in EASYOS_ADDED_WD] + [f"{e}/{p}" for p in EASYOS_ADDED_UPPER]
+    return sorted(set(pats)), sorted(set(added))
 
 
 def present_same(a, b):
@@ -2186,6 +2268,12 @@ def compare(old_path, new_path, reformatted=False):
     if pup:
         print(f"Puppy: the save folder's upper ({' '.join(pup)}) matched as /; the rest of the frugal install's partition and "
               f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added or changed by the restore: {' '.join(pup_added)}")
+    eos = easyos_uppers(old)
+    if eos:
+        eos_expected, eos_added = easyos_rules(eos)
+        print(f"EasyOS: the session's upper ({' '.join(eos)}) matched as /; the rest of the working partition and the FAT "
+              f"compared with no exception; a boot's own: {' '.join(eos_expected)}; added or changed only: {' '.join(eos_added)}")
+        pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
                                                                 steamos, puppy=pup))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]

@@ -582,7 +582,7 @@ fn mageia_luks_plain_boot() {
     assert!(
         asm.contains("cryptsetup luksFormat ")
             && asm.contains(&format!(" --uuid={LUKS_UUID} /dev/vdb3\n"))
-            && asm.contains("cryptsetup open --persistent --allow-discards /dev/vdb3 crypt_vda3\n"),
+            && asm.contains("cryptsetup open --persistent --allow-discards /dev/vdb3 crypt_vda3\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"),
         "{asm}"
     );
     let bt = boot_stage(&b);

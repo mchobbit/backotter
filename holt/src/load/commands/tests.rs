@@ -6809,6 +6809,11 @@ fn luks2_open_gives_back_persistent_flags() {
     assert_eq!(open.len(), 1, "{asm}");
     assert!(!open[0].contains("--persistent"), "{asm}");
     assert!(!asm.contains("persistent flags"), "{asm}");
+    // No read-back of the flags after a flagless open.
+    assert!(
+        plain.stage(Stage::Assemble).iter().all(|c| c.check.is_none()),
+        "{asm}"
+    );
 
     let j = luks.replace(r#""config_flags": []"#, r#""config_flags": ["allow-discards"]"#);
     let b = built_from(&j, &[]);
@@ -6821,11 +6826,38 @@ fn luks2_open_gives_back_persistent_flags() {
         "{asm2}"
     );
     assert!(asm2.contains("persistent flags (allow-discards)"), "{asm2}");
+    // Right after it, the header read back: its config.flags exactly the
+    // source's (cryptsetup's open exits 0 when it can't write them).
+    let dev = open2[0].rsplit(' ').nth(1).unwrap();
+    let after = &asm2[asm2.find(open2[0]).unwrap() + open2[0].len() + 1..];
+    assert!(
+        after.starts_with(&format!(
+            "# LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent\n\
+             # check: {dev}'s LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"
+        )),
+        "{asm2}"
+    );
+    let checks: Vec<_> = b
+        .stage(Stage::Assemble)
+        .iter()
+        .filter_map(|c| c.check.as_ref())
+        .collect();
+    assert_eq!(
+        checks,
+        [&(
+            dev.to_string(),
+            crate::load::readback::luks2_flags_want(&crate::json::parse(r#"["allow-discards"]"#).unwrap())
+        )]
+    );
     // Nothing else changes: the same commands with the open's line (and
-    // its why) apart.
+    // its why) and the read-back apart.
     let strip = |t: &str| {
         t.lines()
-            .filter(|l| !l.starts_with("cryptsetup open ") && !l.contains("persistent flags"))
+            .filter(|l| {
+                !l.starts_with("cryptsetup open ")
+                    && !l.contains("persistent flags")
+                    && !l.contains("make the flags persistent")
+            })
             .map(str::to_string)
             .collect::<Vec<_>>()
     };

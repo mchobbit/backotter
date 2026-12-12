@@ -7039,7 +7039,7 @@ fn elementary_guest() {
         }
         if luks {
             let open = asm
-                .find("cryptsetup open --persistent --allow-discards /dev/vdb3 cryptdata\n")
+                .find("cryptsetup open --persistent --allow-discards /dev/vdb3 cryptdata\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n")
                 .expect(&asm);
             assert!(
                 asm.contains("cryptsetup luksFormat ")
@@ -7153,7 +7153,7 @@ fn luks_restored_key_file_with_and_without_key_file() {
     assert!(
         asm.contains(" --key-file=/root/disk-passphrase /dev/vdb3\n")
             && asm
-                .contains("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/vdb3 cryptdata\n"),
+                .contains("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/vdb3 cryptdata\n# LUKS2 on /dev/vdb3: cryptsetup open exits 0 even when it can't make the flags persistent\n# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"),
         "{asm}"
     );
     let add = bt

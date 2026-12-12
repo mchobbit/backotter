@@ -3303,6 +3303,7 @@ impl Builder<'_> {
                     .join(", ")
             )
         });
+        let flagged = !persistent.is_empty();
         o.extend(persistent);
         o.push(dev.clone());
         o.push(open_as.clone());
@@ -3311,6 +3312,20 @@ impl Builder<'_> {
             why,
             ..Cmd::default()
         });
+        // cryptsetup's open exits 0 when it can't write the flags ("Device
+        // activated but cannot make flags persistent.") and writes only
+        // those the kernel reports active: the header is read back, its
+        // config.flags held to exactly the source's (readback.rs,
+        // `luks2_flags`).  Only after a flagged open: a flagless or LUKS1
+        // source's steps are as they were.
+        if flagged {
+            let want = super::readback::luks2_flags_want(
+                c.get("config_flags").unwrap_or(&Value::Null),
+            );
+            out.push(Cmd::read_back(&dev, &want).why(format!(
+                "LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent"
+            )));
+        }
         self.closers
             .push(settled(&["cryptsetup", "close", &open_as]));
         self.open_luks(&under, &dev, &open_as, key.as_deref());

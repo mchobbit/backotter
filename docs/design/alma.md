@@ -402,6 +402,16 @@ replace the ram-sizes.tsv estimate.
   header write, as the installer's, so the sequence_id matches too
   (confirmed by alma2). A flag load can't set is refused before
   anything is written. The rescue's own mapping gets the flags as well.
+  Right after that open, a read-back step (bko-holt's own LUKS2 probe on
+  the device, no luksDump) holds the new header's `config.flags` to
+  exactly the source's set, order aside, and fails the assemble stage
+  naming both sets otherwise: cryptsetup's open prints "Device activated
+  but cannot make flags persistent." and still exits 0, and it writes
+  only the flags the kernel reports active. Plan line:
+  `# check: /dev/vdb3's LUKS2 header has exactly the source's persistent
+  flags (allow-discards) (read back by bko-holt's own probe)`. A
+  flagless or LUKS1 source gets no such step, nor does a kept header
+  (luksHeaderRestore). alma2 ran before this check existed.
 - kdump's own image (`initramfs-…kdump.img`, made at the source's first
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see
@@ -436,9 +446,8 @@ not in the vm-store): the passphrase-typed boot passed every rehearsal check.
   Records: cinqcent `/bkoscratch/holttest1d/alma2/alma`.
   The user approved this restore output (fsmeta/judge) on 2026-12-12.
 
-Review notes for later (not blocking): cryptsetup exits 0 when it cannot
-make the flags persistent, so load could check the header after the open;
-an unknown flag refuses the whole restore (a policy choice); and
+Review notes for later (not blocking): an unknown flag refuses the whole
+restore (a policy choice); and
 `testvm/compare/compare.py`'s `luks_format` and its README still say load
 leaves the flags out.
 

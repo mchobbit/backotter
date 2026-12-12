@@ -30,6 +30,10 @@ fi
 
 # No /run: under /var/run, which is on the source's root, so the empty
 # directories are in the backup (var/run/* is on the manifest's churn list).
+# bs1-common's SYS_RUN too: the preflight's header directory goes there
+# (bs1-backup), and is gone with it.
+# shellcheck disable=SC2034
+SYS_RUN=/var/run
 TREE=/var/run/bs1-src
 RO_MOUNTS=/var/run/bs1-ro
 # shellcheck disable=SC2034

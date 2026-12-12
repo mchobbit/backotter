@@ -391,6 +391,17 @@ replace the ram-sizes.tsv estimate.
   rocky10-lvm (the same EL10 dracut, grub2 and BLS) pass under these
   rules. No judge rule is planned: a judge.py change re-keys every
   HoltTest cell.
+- alma1 (2026-12-12) failed judge on the LUKS2 header alone:
+  `config_flags` `allow-discards` absent and `sequence_id` 3 for the
+  source's 4. Anaconda makes the flag persistent (`--persistent
+  --allow-discards`: one more header write), and load made no flag.
+  Fixed in load (2f162e59): for a LUKS2 source with persistent flags,
+  the open after luksFormat is `cryptsetup open --persistent <flag
+  options>` (allow-discards, same-cpu-crypt, submit-from-crypt-cpus,
+  no-read-workqueue, no-write-workqueue, high_priority). That is one
+  header write, as the installer's, so the sequence_id should match too
+  (to confirm on the next run). A flag load can't set is refused before
+  anything is written. The rescue's own mapping gets the flags as well.
 - kdump's own image (`initramfs-…kdump.img`, made at the source's first
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see

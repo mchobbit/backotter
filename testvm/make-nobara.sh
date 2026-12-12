@@ -63,6 +63,12 @@
 #                         rescue stick's serial console; guest-setup.log
 #   check-boot.txt, check-boot-serial.log
 #
+# On a failure, WORK_DIR/failed-<time>/ keeps the rest of the evidence
+# (keep_evidence): the rehearsal's console, QEMU and typer logs, its
+# screenshots and facts, its OVMF variables (vars.fd), the check boot's
+# vm-run.log, and the keys for the disk left in WORK_DIR (internal.qcow2
+# when the install failed).
+#
 # Needs: what nobara-bootstrap-qemu.sh does (qemu-system-x86_64 with KVM,
 # OVMF, qemu-img, mkfs.xfs, sfdisk, ssh, openssl, python3).  Runs as an
 # ordinary user in the kvm group.
@@ -162,8 +168,28 @@ wdir=$(pwd)
 
 work=$(mktemp -d)
 qemu_pid=""
+# keep_evidence: a failure's state into WORK_DIR/failed-<time>/ (the farm's
+# failures go to /bkoscratch, CLAUDE.md), before the work dir goes: the
+# rehearsal's logs, facts, screens and typer log, its OVMF variables, the
+# check boot's vm-run.log, and the keys (the passphrase and SSH key, mode
+# 600, for the disk left in WORK_DIR); never the stick's copy, the fake
+# mybig512 with the ISO, the sockets or setup.sh.
+keep_evidence() {
+    local d f
+    d=$wdir/failed-$(date +%Y%m%dT%H%M%S)
+    mkdir -p "$d"
+    for f in "$work"/nq/*.log "$work"/nq/*.txt "$work"/nq/*.png "$work"/nq/vars.fd "$work"/vm-run.log; do
+        if [[ -f $f ]]; then cp -p "$f" "$d/"; fi
+    done
+    for f in disk-passphrase id_ed25519 id_ed25519.pub; do
+        if [[ -f $work/nq/keys/$f ]]; then install -m 600 "$work/nq/keys/$f" "$d/$f"; fi
+    done
+    echo "make-nobara: the failure's logs, screens and NVRAM are in $d" >&2
+}
 cleanup() {
+    local rc=$?
     [[ -n $qemu_pid ]] && kill "$qemu_pid" 2>/dev/null
+    if ((rc != 0)); then keep_evidence || :; fi
     chmod -R u+w "$work"; rm -rf "$work"
 }
 trap cleanup EXIT

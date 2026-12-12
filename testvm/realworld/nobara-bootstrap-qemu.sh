@@ -94,7 +94,9 @@
 # serial: the farm's bus; the installer's plan refuses a disk under about
 # 98 GiB) and OVMF without Secure Boot (vm-run --no-secure-boot's
 # firmware, on the same variable store); then the nobara boot alone (the
-# disk only, the passphrase typed), its checks made (the partitions are
+# disk only, first in the boot order: that firmware's NVRAM has its "EFI
+# Internal Shell" before the disk's own option; the passphrase typed), its
+# checks made (the partitions are
 # vda1 to vda3), and, in BackShot1's adopt's place, the script
 # NOBARA_GUEST_SETUP=FILE run as root on it (bash -s, its output in
 # WORK_DIR/guest-setup.log), which makes the later boots ask for the
@@ -200,6 +202,14 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     if [[ -n $GUEST ]]; then
         d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
         fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        # The installed disk first (bootindex), past the rescue boot: the
+        # installer's efibootmgr call made no entry, and that firmware's
+        # NVRAM after the rescue boot is UiApp, the stick, then "EFI
+        # Internal Shell" (the Secure Boot build has no shell), with the
+        # disk's own option (EFI/BOOT/BOOTX64.EFI: shim, whose fbx64 makes
+        # Fedora's entry) appended after them: without a bootindex the
+        # firmware starts the shell, which never boots on.
+        [[ ${2:-} == rescue ]] || d[3]+=,bootindex=1
     fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
@@ -289,6 +299,12 @@ shots() {
     shots_pid=$!
 }
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# firmware_boots NAME: what OVMF's boot manager loaded and started, and
+# what failed, from NAME's serial console (for a boot that never answered).
+firmware_boots() {
+    echo "        the firmware's boot options (console-$1.log):"
+    grep -aoE 'BdsDxe: [^[:cntrl:]]*' "$W/console-$1.log" 2>/dev/null | sed 's/^/          /' || echo "          none on the serial console"
+}
 # no_leak DIR...: the passphrase (sent on ssh's stdin, never a command
 # line) in no file under the installed system's DIRs.
 no_leak() {
@@ -423,7 +439,7 @@ if ((${#fails[@]} == 0)); then
         vm nobara drive
     fi
     typer nobara 45 60 75 90 110 140 170 210 250
-    shots nobara 15 30 45 70 100
+    shots nobara 15 30 45 70 100 160 250 400
     if wait_ssh root 600; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
@@ -513,6 +529,7 @@ if ((${#fails[@]} == 0)); then
     else
         typer_stop
         echo "  FAIL  the installed disk never answered on SSH (screen-nobara-*.png, typer-nobara.log)"
+        firmware_boots nobara
         fails+=(nobara-boot)
     fi
     vm_kill
@@ -540,6 +557,7 @@ if ((${#fails[@]} == 0)); then
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-nobara-drive-*.png)"
+        firmware_boots nobara-drive
         fails+=(nobara-drive-boot)
     fi
     vm_kill
@@ -566,6 +584,7 @@ if ((${#fails[@]} == 0)); then
     else
         typer_stop
         echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-nobara-nodrive-*.png, typer-nobara-nodrive.log)"
+        firmware_boots nobara-nodrive
         fails+=(nobara-nodrive-boot)
     fi
     vm_kill

@@ -15,7 +15,9 @@ phase: what it stages (`backshot1 stage`'s scripts), its family S record,
 and bs1-luks's adopt and --luks-off on Nobara's files as the script writes
 them (family S, rd.luks.options taken off GRUB's BLS command line).  The
 nobara44 farm guest (make-nobara.sh, the rehearsal's NOBARA_GUEST mode):
-its QEMU line, its stop before adopt, its first boot's setup script.  No
+its QEMU line (the disk first in the boot order past the rescue boot),
+its stop before adopt, its first boot's setup script, the evidence its
+failure keeps.  No
 root, no disk: the script stops at its root check.  Only the bs1-luks
 tests need bash 4 (skipped without one); the rest runs on bash 3.2."""
 
@@ -723,6 +725,44 @@ echo "$HOST $TDEV [$PS] $SIZE"
         self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
         self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
         self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+        # No bootindex on the NVMe disk in any boot (the Secure Boot build
+        # has no shell to come before it).
+        for what in ("", "drive"):
+            _, argv = self.qemu_argv("", what)
+            self.assertIn("nvme,drive=internal,serial=BKONOBTEST", self.opts(argv, "-device"))
+
+    def test_guest_disk_boots_first_past_the_rescue_boot(self):
+        """OVMF_CODE_4M.fd's NVRAM after the rescue boot (make-nobara's
+        first run, bootstrap.log): UiApp, the stick, "EFI Internal Shell",
+        no entry for the disk (the installer's efibootmgr call fails); with
+        no bootindex the firmware started the shell and the guest never
+        answered.  The disk gets one, past the rescue boot (where the stick
+        has bootindex 1)."""
+        _, argv = self.qemu_argv("nobara44")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKONOBTEST", dev)
+        self.assertEqual([d for d in dev if "bootindex" in d], ["usb-storage,bus=usb.0,drive=stick,bootindex=1"])
+        _, argv = self.qemu_argv("nobara44", "")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKONOBTEST,bootindex=1", dev)
+        self.assertEqual([d for d in dev if "bootindex" in d], ["virtio-blk-pci,drive=internal,serial=BKONOBTEST,bootindex=1"])
+
+    def test_firmware_boots_on_a_failed_boot(self):
+        (self.t / "console-nobara.log").write_bytes(
+            b"\x1b[2J\x1b[01;01HBdsDxe: failed to load Boot0001 \"UEFI QEMU QEMU USB HARDDRIVE 1\" from PciRoot(0x0)/USB(0x0,0x0): Not Found\r\n"
+            b"BdsDxe: loading Boot0002 \"EFI Internal Shell\" from Fv(7cb8)/FvFile(7c04)\r\n"
+            b"BdsDxe: starting Boot0002 \"EFI Internal Shell\" from Fv(7cb8)/FvFile(7c04)\r\n\x1b[0mShell> \r\n")
+        r = self.bash(f"W={self.t}\n{function('firmware_boots', QTEXT)}firmware_boots nobara; firmware_boots none\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "        the firmware's boot options (console-nobara.log):",
+            '          BdsDxe: failed to load Boot0001 "UEFI QEMU QEMU USB HARDDRIVE 1" from PciRoot(0x0)/USB(0x0,0x0): Not Found',
+            '          BdsDxe: loading Boot0002 "EFI Internal Shell" from Fv(7cb8)/FvFile(7c04)',
+            '          BdsDxe: starting Boot0002 "EFI Internal Shell" from Fv(7cb8)/FvFile(7c04)',
+            "        the firmware's boot options (console-none.log):",
+            "          none on the serial console"])
+        for n in ("nobara", "nobara-drive", "nobara-nodrive"):
+            self.assertRegex(QTEXT, rf"FAIL  [^\n]*\n        firmware_boots {n}\n")
 
     def test_guest_hardware(self):
         names, argv = self.qemu_argv("nobara44")
@@ -868,6 +908,47 @@ echo "$HOST $TDEV [$PS] $SIZE"
             r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 1)
             self.assertIn(why, r.stderr)
+
+    def run_cleanup(self, rc):
+        """make-nobara's cleanup trap on exit RC, over a work dir as the
+        rehearsal leaves it; returns WORK_DIR's failed-* dirs."""
+        text = self.MAKE.read_text()
+        self.assertIn("trap cleanup EXIT\n", text)
+        wdir, work = self.t / "wd", self.t / "work"
+        nq = work / "nq"
+        (nq / "keys").mkdir(parents=True)
+        wdir.mkdir()
+        for f in ("console-nobara.log", "qemu-nobara.log", "typer-nobara.log", "bootstrap.log", "efibootmgr-rescue.txt",
+                  "screen-nobara-45s.png", "vars.fd", "stick.img", "stick.qcow2", "mybig512.raw", "monitor-nobara.sock"):
+            (nq / f).write_text(f)
+        for f in ("disk-passphrase", "id_ed25519", "id_ed25519.pub", "ssh_host_ed25519_key"):
+            (nq / "keys" / f).write_text(f)
+        (work / "vm-run.log").write_text("vm-run")
+        (work / "setup.sh").write_text("HASH=x")
+        os.chmod(nq / "bootstrap.log", 0o444)
+        r = self.bash(f"wdir={wdir} work={work} qemu_pid=''\n{function('keep_evidence', text)}{function('cleanup', text)}"
+                      f"trap cleanup EXIT\nexit {rc}\n")
+        self.assertEqual(r.returncode, rc, r.stderr)
+        self.assertFalse(work.exists())
+        return sorted(wdir.glob("failed-*")), r.stderr
+
+    def test_failure_keeps_the_evidence(self):
+        dirs, err = self.run_cleanup(1)
+        self.assertEqual(len(dirs), 1)
+        self.assertRegex(dirs[0].name, r"^failed-\d{8}T\d{6}$")
+        self.assertIn(f"the failure's logs, screens and NVRAM are in {dirs[0]}", err)
+        kept = sorted(p.name for p in dirs[0].iterdir())
+        self.assertEqual(kept, sorted(["console-nobara.log", "qemu-nobara.log", "typer-nobara.log", "bootstrap.log",
+                                       "efibootmgr-rescue.txt", "screen-nobara-45s.png", "vars.fd", "vm-run.log",
+                                       "disk-passphrase", "id_ed25519", "id_ed25519.pub"]))
+        for f in ("disk-passphrase", "id_ed25519", "id_ed25519.pub"):
+            self.assertEqual(os.stat(dirs[0] / f).st_mode & 0o777, 0o600, f)
+        self.assertEqual((dirs[0] / "screen-nobara-45s.png").read_text(), "screen-nobara-45s.png")
+
+    def test_success_keeps_no_failed_dir(self):
+        dirs, err = self.run_cleanup(0)
+        self.assertEqual(dirs, [])
+        self.assertEqual(err, "")
 
     def test_builder_names_what_the_farm_reads(self):
         text = self.MAKE.read_text()

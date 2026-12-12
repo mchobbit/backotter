@@ -655,6 +655,203 @@ rawpart_unstage() {
     RAWPART_STAGE='' RAWPART_MADE=''
 }
 
+# Raw volumes (crate::qubes::raw_volumes: an LV bko-holt dump takes as its
+# bytes, not its files: Nobara's read-only nobara_reserve, which holds no
+# file system, docs/design/nobara.md G7; one holding a partition table or a
+# type load can't make).  The dump lists each as a backup source of fstype
+# raw, from null, at /.bko-holt/raw/VG/LV.img of the backup's tree, which
+# load looks for before it erases anything and writes back to its LV
+# (bko-holt raw-write, checked by the LV.img.sha256 beside it); no mount
+# has it.  As ht1.sh's rawvol_stage (HoltTest1 nob1), but on the drive:
+# rawvol_mountpoint, before the baseline's manifest, makes /.bko-holt/raw
+# in the running root (the tree's bind of / shows it), so that the
+# manifest records it: load restores that directory (only what is under
+# it goes to the LVs), unlike rawpart's.  rawvol_stage LAYOUT STAGE
+# RECORD, after the manifest, copies each LV sparse into STAGE (on the
+# drive) as VG/LV.img, its dump's size, reading the LV and then the copy
+# to one SHA-256 (LV.img.sha256 beside it; RECORD, baseline/rawvol.txt,
+# "VG/LV BYTES SHA256 DEVICE", which bs1-restore holds the restored LV to),
+# refused when the drive hasn't room for the LV's full size; an LV that
+# isn't active is activated for it (lvchange -ay -K) and deactivated
+# again.  STAGE is given the mount point's owner, mode, xattrs and times
+# (the backup's node of /.bko-holt/raw is STAGE's root) and bound read-only
+# at TREE/.bko-holt/raw.  rawvol_unstage undoes all of it, after the backup
+# and on every exit.  rawvol_mountpoint and rawvol_stage run in this shell,
+# not in $(...), so that rawvol_unstage knows what they made: each says what
+# it did, or why not, in RAWVOL_SAY.  Nothing when the layout lists none.
+RAWVOL=.bko-holt/raw
+RAWVOL_ROOT='' RAWVOL_DEVDIR=/dev
+RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED='' RAWVOL_SAY=''
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size):
+# ht1.sh's.
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime: ht1.sh's.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# rawvol_list LAYOUT: RAWVOLS_PY's lines; or why not, and false, for one
+# load couldn't find or the dump has no size of.
+rawvol_list() {
+    local out
+    out=$(python3 -c "$RAWVOLS_PY" "$1") || { echo "can't read the raw volumes in $1"; return 1; }
+    if grep -q '^?' <<<"$out"; then
+        echo "a raw volume's source isn't /dev/VG/LV at /$RAWVOL/VG/LV.img: $(grep '^?' <<<"$out" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    if awk 'NF && $3 !~ /^[0-9]+$/ { f = 1 } END { exit !f }' <<<"$out"; then
+        echo "the dump has no size of the raw volume $(awk 'NF && $3 !~ /^[0-9]+$/ { print $1 "/" $2; exit }' <<<"$out")"; return 1
+    fi
+    [[ -z $out ]] || printf '%s\n' "$out"
+}
+# rawvol_bytes LAYOUT: what the raw volumes hold at their full size, in bytes (0: none).
+rawvol_bytes() {
+    local l
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    awk 'NF { n += $3 } END { print n + 0 }' <<<"$l"
+}
+# rawvol_size DEVICE: its size in bytes.
+rawvol_size() {
+    blockdev --getsize64 "$1" 2>/dev/null || stat -L -c %s "$1"
+}
+# rawvol_preflight LAYOUT: what phase 1 will stage, or why it can't, and
+# false: an active LV whose size isn't the dump's.  Changes nothing.
+rawvol_preflight() {
+    local l vg lv bytes have n=0 off=''
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    [[ -n $l ]] || return 0
+    while read -r vg lv bytes _; do
+        if [[ -e $RAWVOL_DEVDIR/$vg/$lv ]]; then
+            have=$(rawvol_size "$RAWVOL_DEVDIR/$vg/$lv") || have='?'
+            [[ $have == "$bytes" ]] || { echo "the raw volume $vg/$lv holds $have bytes, the dump's LV $bytes"; return 1; }
+        else
+            off+=" $vg/$lv"
+        fi
+        n=$((n + 1))
+    done <<<"$l"
+    echo "phase 1 stages $n raw volumes ($(($(awk '{ n += $3 } END { print n + 0 }' <<<"$l") / 1048576)) MiB at their full size: $(awk '{ printf "%s%s/%s", (n++ ? " " : ""), $1, $2 }' <<<"$l")) sparse on the drive, each checked by its SHA-256, bound read-only at /$RAWVOL${off:+; not active, so phase 1 activates them for the copy (lvchange -ay -K) and deactivates them after:$off}"
+}
+rawvol_mountpoint() {
+    local d
+    RAWVOL_SAY=''
+    for d in "$RAWVOL_ROOT/.bko-holt" "$RAWVOL_ROOT/$RAWVOL"; do
+        [[ -d $d && ! -L $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || { RAWVOL_SAY="$d is there and isn't a directory"; return 1; }
+        mkdir -m 700 "$d" || { RAWVOL_SAY="can't make $d"; return 1; }
+        RAWVOL_MADE="$d $RAWVOL_MADE"
+    done
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL (its bind of / doesn't show /$RAWVOL)"; return 1; }
+    RAWVOL_SAY="/$RAWVOL, the raw volumes' mount point for the backup, is in the running root${RAWVOL_MADE:+ (made: $RAWVOL_MADE)}, so the baseline's manifest has it as the restore brings it back"
+}
+# shellcheck disable=SC2034  # (RAWVOL_SAY: the caller's to say)
+rawvol_stage() {
+    local layout=$1 stage=$2 rec=$3 l vg lv bytes dev have free sum got img err n=0
+    RAWVOL_SAY=''
+    l=$(rawvol_list "$layout") || { RAWVOL_SAY=$l; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL to bind the images at (rawvol_mountpoint makes it)"; return 1; }
+    [[ ! -e $stage ]] || { RAWVOL_SAY="$stage is there already"; return 1; }
+    RAWVOL_STAGE=$stage
+    mkdir -p "$stage" || { RAWVOL_SAY="can't make $stage"; return 1; }
+    : >"$rec" || { RAWVOL_SAY="can't write $rec"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            if lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1; then RAWVOL_ACTIVATED+=" $vg/$lv"; fi
+            udevadm settle </dev/null >/dev/null 2>&1
+            [[ -e $dev ]] || { RAWVOL_SAY="$vg/$lv isn't active, and lvchange -ay -K $vg/$lv didn't make $dev"; return 1; }
+        fi
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; return 1; }
+        # df -Pk: POSIX's columns, in KiB.
+        free=$(df -Pk "$stage" | awk 'NR == 2 { print $4 }')
+        [[ $free =~ ^[0-9]+$ ]] || free=0
+        free=$((free * 1024))
+        ((free > bytes)) || { RAWVOL_SAY="$vg/$lv: $((bytes / 1048576)) MiB wouldn't surely fit on the drive ($((free / 1048576)) MiB free)"; return 1; }
+        img=$stage/$vg/$lv.img
+        mkdir -p "$stage/$vg" || { RAWVOL_SAY="can't make $stage/$vg"; return 1; }
+        # The LV's bytes, then the copy's: one SHA-256, or it moved while copied.
+        sum=$(sha256sum <"$dev" | cut -c1-64)
+        [[ ${#sum} == 64 ]] || { RAWVOL_SAY="$vg/$lv: can't read $dev"; return 1; }
+        err=$(cp --sparse=always "$dev" "$img" 2>&1) || { RAWVOL_SAY="$vg/$lv: copy $dev: $(tail -n 1 <<<"$err")"; return 1; }
+        have=$(stat -c %s "$img")
+        [[ $have == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: the copy holds $have bytes, not $bytes"; return 1; }
+        got=$(sha256sum <"$img" | cut -c1-64)
+        [[ $got == "$sum" ]] || { RAWVOL_SAY="$vg/$lv: the copy's SHA-256 ($got) isn't the LV's ($sum): it changed while it was copied, or the copy isn't its bytes"; return 1; }
+        echo "$sum  $lv.img" >"$img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >>"$rec"
+        n=$((n + 1))
+    done 3<<<"$l"
+    if ! err=$(python3 -c "$RAWVOL_META_PY" "$TREE/$RAWVOL" "$stage" 2>&1); then
+        RAWVOL_SAY="give the stage the owner, mode, xattrs and times of /$RAWVOL: $(tail -n 1 <<<"$err")"; return 1
+    fi
+    if ! { mount --bind "$stage" "$TREE/$RAWVOL" && mount --make-private "$TREE/$RAWVOL" &&
+           mount -o remount,bind,ro "$TREE/$RAWVOL"; }; then
+        RAWVOL_SAY="can't bind $stage read-only at $TREE/$RAWVOL"; return 1
+    fi
+    RAWVOL_SAY="$n raw volumes staged ($(du -sh "$stage" | cut -f1) on the drive), each its dump's size, read to one SHA-256 from the LV and from the copy (beside it, and in ${rec##*/}), and bound read-only at $RAWVOL: $(awk '{ printf "%s%s (%s bytes)", (n++ ? ", " : ""), $1, $2 }' "$rec")"
+}
+rawvol_unstage() {
+    local d l
+    [[ -n $RAWVOL_STAGE$RAWVOL_MADE$RAWVOL_ACTIVATED ]] || return 0
+    if findmnt -rn "$TREE/$RAWVOL" >/dev/null 2>&1; then umount "$TREE/$RAWVOL" 2>/dev/null || umount -l "$TREE/$RAWVOL"; fi
+    [[ -z $RAWVOL_STAGE ]] || rm -rf "$RAWVOL_STAGE"
+    for l in $RAWVOL_ACTIVATED; do
+        lvchange -an "$l" </dev/null >/dev/null 2>&1 || say "couldn't deactivate $l again (phase 1 activated it to copy it)"
+    done
+    for d in $RAWVOL_MADE; do rmdir "$d" 2>/dev/null; done
+    RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED=''
+}
+# rawvol_same LAYOUT RECORD: each raw volume LAYOUT lists, on the restored
+# disk (in the rescue system, after load's restore stage), holds the bytes
+# phase 1 staged: its size and SHA-256 are RECORD's (baseline/rawvol.txt),
+# read from the LV itself, not skipped.  An LV load left inactive is
+# activated (lvchange -ay -K).  A line each, "VG/LV BYTES SHA256 same" or
+# "DIFFERS ...", and false if any differs or can't be read.
+rawvol_same() {
+    local l vg lv bytes want dev have sum bad=0
+    l=$(rawvol_list "$1") || { echo "DIFFERS $l"; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -s $2 ]] || { echo "DIFFERS no record of the staged raw volumes ($2)"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        want=$(awk -v k="$vg/$lv" '$1 == k { print $2, $3 }' "$2" | tail -n 1)
+        [[ -n $want ]] || { echo "DIFFERS $vg/$lv: not in $2"; bad=1; continue; }
+        [[ ${want%% *} == "$bytes" ]] || { echo "DIFFERS $vg/$lv: the record has ${want%% *} bytes, the layout $bytes"; bad=1; continue; }
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1
+            udevadm settle </dev/null >/dev/null 2>&1
+        fi
+        [[ -e $dev ]] || { echo "DIFFERS $vg/$lv: no $dev"; bad=1; continue; }
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { echo "DIFFERS $vg/$lv: $dev holds $have bytes, the source's $bytes"; bad=1; continue; }
+        sum=$(sha256sum <"$dev" | cut -c1-64)
+        [[ $sum == "${want#* }" ]] || { echo "DIFFERS $vg/$lv: $dev's SHA-256 is ${sum:-unreadable}, the source's ${want#* }"; bad=1; continue; }
+        echo "$vg/$lv $bytes $sum same"
+    done 3<<<"$l"
+    return "$bad"
+}
+
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
 distro_name() {
     local f name=linux

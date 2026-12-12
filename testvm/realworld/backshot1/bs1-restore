@@ -465,6 +465,31 @@ if grep -qE '^-    "\.bko-holt[/"]' "$ATTEMPT/diff.txt"; then
         say "$raw_gone of the diff's removals are the raw partitions' images and /.bko-holt/rawpart, which load wrote back to their partitions, not files"
     fi
 fi
+# Raw volumes (Nobara's nobara_reserve: bs1-backup's rawvol_stage put each
+# LV's bytes in the tree at /.bko-holt/raw/VG/LV.img, with LV.img.sha256
+# beside it): load writes each back to its LV and restores /.bko-holt/raw
+# without what is under it, so the diff lists each group's directory, image
+# and .sha256 as removed.  Those are no difference once each restored LV
+# reads to the size and SHA-256 phase 1 read from the source's
+# (baseline/rawvol.txt; rawvol_same): one that doesn't stops it.  Nothing
+# else under .bko-holt is excused.  Linux only: FreeBSD's dump lists none.
+if [[ -z $FREEBSD ]]; then
+    rv_list=$(rawvol_list "$RUN/layout.json") || die "$rv_list"
+    if [[ -n $rv_list ]]; then
+        rv_same=$(rawvol_same "$RUN/layout.json" "$RUN/baseline/rawvol.txt")
+        rc=$?
+        printf '%s\n' "$rv_same" >"$ATTEMPT/rawvol.txt"
+        tee -a "$LOG" <"$ATTEMPT/rawvol.txt"
+        [[ $rc -eq 0 ]] || die "a restored raw volume isn't the source's bytes (rawvol.txt): $(grep -m 1 '^DIFFERS' "$ATTEMPT/rawvol.txt")"
+        # (A directory as rustic-bko diff names it, with its slash or without.)
+        rv_want=$(awk '{ d = "-    \".bko-holt/raw/" $1; print d "\""; print d "/\""; print d "/" $2 ".img\""; print d "/" $2 ".img.sha256\"" }' <<<"$rv_list")
+        rv_gone=$(awk -v want="$rv_want" 'BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) ok[w[i]] = 1 } ok[$0] { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+        if [[ $rv_gone -gt 0 ]]; then
+            changes=$((changes - rv_gone))
+            say "$rv_gone of the diff's removals are the raw volumes' images, their .sha256 and their groups' directories under /.bko-holt/raw, which load wrote back to their LVs, each the source's bytes by its SHA-256 (rawvol.txt)"
+        fi
+    fi
+fi
 # A reformatted btrfs's snapshots and aliases, which the restore left out (load's
 # restore.globs, !DIR/** each): the backup has their files, the new filesystem
 # can't hold them, so the diff lists each as removed.  Only under --reformat: a

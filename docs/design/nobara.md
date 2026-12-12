@@ -300,8 +300,14 @@ review. ultramarine.md and zimaos.md record the same gap.
   2026-12-12) failed load's restore stage (exit 4, "the raw images in the
   backup couldn't be checked") because ht1.sh staged raw partitions only.
   ht1.sh now stages raw volumes too (`rawvol_source`, `rawvol_stage`).
-  BackShot1 doesn't yet: bs1-backup's `unhinted_check` stops at preflight,
-  before anything is erased.
+  BackShot1 does as well (bs1-common's `rawvol_*`, README "Raw volumes").
+  `unhinted_check` lets the source through. Phase 1 makes `/.bko-holt/raw`
+  before the manifest and stages the LV on mybig512 after it: sparse, its
+  dump's size, one SHA-256 read from the LV and from the copy, and refused
+  when the drive lacks room for its full size. It binds the stage
+  read-only in the tree for the backup and unstages it on every exit.
+  bs1-restore holds each restored LV to that SHA-256 before it excuses the
+  diff's removals under `.bko-holt/raw`. Not yet run on the A100.
 - **G8:** bs1-adopt falls through to `dnf install -y` for `ID=nobara`, and
   its dracut remake is per kernel. Nothing to change.
 - **First boot NVRAM (A100):** the installer's efibootmgr call most likely

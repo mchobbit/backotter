@@ -62,6 +62,16 @@
 # the baseline (sysupdate.txt); and fails if a slot's label, a UKI or a
 # boot entry variable moved while it ran.
 #
+# Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
+# rawvol_stage) are LVs the dump lists as their bytes (fstype raw, from null,
+# at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
+# root before the baseline's manifest (the restore brings that directory
+# back); after it, copies each LV sparse onto the drive at its dump's size,
+# read to one SHA-256 from the LV and from the copy (baseline/rawvol.txt,
+# which bs1-restore holds the restored LV to), refusing an LV the drive
+# hasn't room for at its full size; binds the stage read-only there in the
+# tree; and takes it all away after the backup, or on any exit.
+#
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
 # the coverage check names them, and the dump's boot.proxmox_boot must list
@@ -107,7 +117,7 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
-trap 'rawpart_unstage; drop_tree' EXIT
+trap 'rawvol_unstage; rawpart_unstage; drop_tree' EXIT
 trap 'die "interrupted"' INT TERM HUP
 hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
 
@@ -383,12 +393,16 @@ PY
 #
 # A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
 # /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
+# So does a raw volume's (fstype raw: Nobara's nobara_reserve, an image at
+# /.bko-holt/raw/VG/LV.img): rawvol_stage puts it in the tree.
 unhinted_check() {
     if is_abroot || is_steamos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
 import json, sys
+def staged(p):
+    return str(p or "").startswith("/.bko-holt/rawpart/") or str(p or "").startswith("/.bko-holt/raw/")
 left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []
-        if s.get("from") is None and not (s.get("fstype") == "raw" and str(s.get("path") or "").startswith("/.bko-holt/rawpart/"))]
+        if s.get("from") is None and not (s.get("fstype") == "raw" and staged(s.get("path")))]
 if left:
     print(f"bko-holt dump lists sources nothing mounts, which this BackShot1 doesn't mount for the backup, so they'd come back empty: {' '.join(left)}")
     sys.exit(1)
@@ -460,6 +474,8 @@ if [[ ${1:-} == --preflight ]]; then
     fi
     raw=$(rawpart_bytes "$tmp") || { rm -f "$tmp"; die "can't read the raw partitions in the layout"; }
     [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
+    why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+    [[ -z $why ]] || say "$why"
     say "would back up (path in the backup, from):"
     internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
     unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
@@ -518,6 +534,9 @@ why=$(truenas_check "$RUN/layout.json") || die "$why"
 [[ -z $why ]] || say "$why"
 why=$(truenas_adopted) || die "$why"
 why=$(unhinted_check "$RUN/layout.json") || die "$why"
+why=$(rawvol_preflight "$RUN/layout.json") || die "$why"
+[[ -z $why ]] || say "$why"
+rv=$(rawvol_bytes "$RUN/layout.json") || die "$rv"
 keys=$(layout_keys "$RUN/layout.json" "$HERE/keys/disk-passphrase") || die "can't read the layout"
 if [[ -n $keys ]]; then
     [[ -s $HERE/keys/disk-passphrase ]] ||
@@ -562,9 +581,13 @@ if is_steamos; then
 fi
 
 need=$(space_in_use "$disk" "$RUN/layout.json")
+repo=$need
 # Raw partitions: staged on the drive, then backed up from there.
 raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
 need=$((need + 2 * raw))
+# Raw volumes: staged on the drive, room for each at its full size; the
+# backup's room for them is checked again once staged, by what the stage holds.
+need=$((need + rv))
 # df -Pk, not GNU's -B1 --output, which FreeBSD's df (Chimera's) lacks.
 free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
 free=$((${free:-0} * 1024))
@@ -577,6 +600,11 @@ if [[ $OSTYPE == freebsd* ]]; then
     run awk -v t="$TREE" '$2 == t || index($2, t "/") == 1' <(bsd_mounts)
 else
     run findmnt -R "$TREE"
+fi
+# The raw volumes' mount point, before the manifest: the restore brings it back.
+if [[ $rv -gt 0 ]]; then
+    rawvol_mountpoint || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
 fi
 
 step "the baseline"
@@ -648,6 +676,18 @@ if [[ $raw -gt 0 ]]; then
     why=$(rawpart_stage "$RUN/layout.json" "$RUN/rawpart-stage") || die "$why"
     say "$why"
 fi
+# Raw volumes, after the manifest (which has their mount point, empty), into
+# the tree; then the room the backup needs for them, by what the stage holds.
+if [[ $rv -gt 0 ]]; then
+    step "the raw volumes, staged on the drive"
+    rawvol_stage "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+    held=$(du -sk "$RUN/rawvol-stage" | cut -f1)
+    free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
+    free=$((${free:-0} * 1024)) held=$((${held:-0} * 1024))
+    say "the stage holds $((held / 1048576)) MiB on the drive; free now: $((free / 1048576)) MiB"
+    [[ $free -gt $((repo + raw + held)) ]] || die "the backup drive hasn't room for the backup with the staged raw volumes"
+fi
 
 step "backing up"
 pw=$RUN/repo-password
@@ -667,6 +707,10 @@ must "${RUSTIC[@]}" snapshots
 if [[ $raw -gt 0 ]]; then
     rawpart_unstage
     say "the staged raw partitions are in the backup at /$RAWPART; the stage and the mount point are gone again"
+fi
+if [[ $rv -gt 0 ]]; then
+    rawvol_unstage
+    say "the staged raw volumes are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
 fi
 if [[ -f $PVE_DB ]]; then
     pve_db_moved >"$RUN/baseline/pve-db-after.txt" 2>&1

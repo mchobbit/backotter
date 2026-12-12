@@ -72,6 +72,9 @@ pub const LOCKDOWN: &str = ".lockdown.flg";
 pub const FSCKME: &str = ".fsckme.flg";
 /// The folders the first boot puts an fscrypt policy on, with a password.
 pub const FSCRYPT_DIRS: [&str; 4] = ["releases", "files", ".session", "containers"];
+/// At most this many paths named in an fscrypt refusal (the count says the
+/// rest).
+const FSCRYPT_SHOWN: usize = 12;
 /// On the FAT.
 pub const LIMINE_CONF: &str = "limine.conf";
 pub const BOOTX64: &str = "EFI/BOOT/BOOTX64.EFI";
@@ -217,15 +220,42 @@ pub struct Wkg {
 
 pub fn parse_cmdline(text: &str) -> Wkg {
     let mut w = Wkg::default();
-    for word in text.split_whitespace() {
-        let word = word.trim_matches(['"', '\'']);
+    for word in cmdline_words(text) {
         if let Some(u) = word.strip_prefix("wkg_uuid=") {
-            w.uuid = Some(u.to_ascii_lowercase());
+            // An empty value names no partition: as if not given (refused
+            // as missing), never a match for a UUID-less device.
+            w.uuid = Some(u.trim().to_ascii_lowercase()).filter(|u| !u.is_empty());
         } else if let Some(d) = word.strip_prefix("wkg_dir=") {
-            w.dir = Some(norm_dir(d));
+            w.dir = Some(norm_dir(&d));
         }
     }
     w
+}
+
+/// The words of a kernel command line as the kernel splits them
+/// (`next_arg`): white space outside double quotes separates, and the
+/// quotes themselves go (`wkg_uuid="X"` and `"wkg_uuid=X"` are both
+/// `wkg_uuid=X`).
+fn cmdline_words(text: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in text.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            any = true;
+        } else if c.is_whitespace() && !quoted {
+            if any {
+                out.push(std::mem::take(&mut cur));
+                any = false;
+            }
+        } else {
+            cur.push(c);
+            any = true;
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
 }
 
 /// A `wkg_dir` as init has it, without its slashes: `easyos/` is `easyos`.
@@ -309,27 +339,80 @@ fn dir_flags(sys: &Sys, abs: &str) -> Result<Option<u32>, String> {
     crate::load::unflag::Kernel.get(&f).map_err(|e| e.to_string())
 }
 
-/// The folders of the working directory DIR whose flags (FLAGS_OF, by
-/// path) say they have an fscrypt policy (`ENCRYPT_FL`), and those whose
-/// flags couldn't be read; only the folders that are there.
+/// The directories of the partition mounted at BASE, every one the backup
+/// covers, whose flags (FLAGS_OF, by path) say they have an fscrypt policy
+/// (`ENCRYPT_FL`), and those whose flags or entries couldn't be read
+/// ("unknown" is not "no"); as paths relative to BASE.  EasyOS sets its
+/// policies on `FSCRYPT_DIRS`, but easy.sfs ships fscryptctl and the ext4
+/// has `encrypt`, so one may be on any directory.  The walk keeps to
+/// BASE's file system (another mounted there isn't this backup's source)
+/// and follows no symlink.
 pub fn fscrypt_dirs(
     sys: &Sys,
-    dir: &str,
+    base: &str,
     flags_of: &dyn Fn(&str) -> Result<Option<u32>, String>,
 ) -> (Vec<String>, Vec<String>) {
+    use std::os::unix::fs::MetadataExt;
     let (mut enc, mut unread) = (Vec::new(), Vec::new());
-    for d in FSCRYPT_DIRS {
-        let p = join(dir, d);
-        if !sys.is_dir(&p) || sys.readlink(&p).is_some() {
-            continue;
-        }
-        match flags_of(&p) {
-            Ok(Some(f)) if f & ENCRYPT_FL != 0 => enc.push(d.to_string()),
+    let Ok(top) = std::fs::symlink_metadata(sys.p(base)) else {
+        return (enc, unread);
+    };
+    let dev = top.dev();
+    let mut todo = vec![String::new()];
+    while let Some(rel) = todo.pop() {
+        let abs = if rel.is_empty() { base.to_string() } else { join(base, &rel) };
+        let shown = if rel.is_empty() { "/".to_string() } else { rel.clone() };
+        match flags_of(&abs) {
+            Ok(Some(f)) if f & ENCRYPT_FL != 0 => {
+                // Everything below inherits the policy: named once.
+                enc.push(shown);
+                continue;
+            }
             Ok(_) => {}
-            Err(e) => unread.push(format!("{d} ({e})")),
+            Err(e) => {
+                unread.push(format!("{shown} ({e})"));
+                continue;
+            }
         }
+        let rd = match std::fs::read_dir(sys.p(&abs)) {
+            Ok(rd) => rd,
+            Err(e) => {
+                unread.push(format!("{shown} ({e})"));
+                continue;
+            }
+        };
+        let mut subs = Vec::new();
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    unread.push(format!("{shown} ({err})"));
+                    break;
+                }
+            };
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if !m.is_dir() || m.dev() != dev {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            subs.push(if rel.is_empty() { n } else { format!("{rel}/{n}") });
+        }
+        subs.sort_unstable();
+        // Depth first, in name order.
+        todo.extend(subs.into_iter().rev());
     }
     (enc, unread)
+}
+
+/// LIST, at most `FSCRYPT_SHOWN` of it, with how many more.
+fn some_of(list: &[String]) -> String {
+    let mut s = list.iter().take(FSCRYPT_SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if list.len() > FSCRYPT_SHOWN {
+        s.push_str(&format!(" and {} more", list.len() - FSCRYPT_SHOWN));
+    }
+    s
 }
 
 /// The `etc/DISTRO_SPECS` in an initrd that is a plain newc cpio (7.5.3's:
@@ -877,12 +960,13 @@ fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Colle
     if sys.exists(&join(&d, LOCKDOWN)) {
         said.refuse(code::LOCKDOWN, format!("EasyOS: {shown}{LOCKDOWN} is there: the next boot runs in lockdown (the working partition unmounted, everything in RAM), so nothing of it would be on the disk; remove it (the initrd menu's \"Remove lockdown\") and dump then"));
     }
-    let (enc, unread) = fscrypt_dirs(sys, &d, &|p| dir_flags(sys, p));
+    // Every directory of the partition: the backup is all of it.
+    let (enc, unread) = fscrypt_dirs(sys, base, &|p| dir_flags(sys, p));
     if !enc.is_empty() {
-        said.refuse(code::FSCRYPT, format!("EasyOS: an fscrypt policy (EasyOS's folder encryption, set with a boot password) is on {shown}{{{}}}: the files there are kept encrypted on the disk, under keys of that password, and a restore can't make the same encrypted names, contents and policies again, so it wouldn't be the source's; bko-holt supports EasyOS installed with no password (ENTER at the first boot's password prompt)", enc.join(",")));
+        said.refuse(code::FSCRYPT, format!("EasyOS: an fscrypt policy (EasyOS's folder encryption, set with a boot password, or fscryptctl's) is on the working partition's {}: the files there are kept encrypted on the disk, under keys of that password, and a restore can't make the same encrypted names, contents and policies again, so it wouldn't be the source's; bko-holt supports EasyOS installed with no password (ENTER at the first boot's password prompt) and no other policy", some_of(&enc)));
     }
     if !unread.is_empty() {
-        said.refuse(code::FSCRYPT, format!("EasyOS: whether {shown}{{{}}} has an fscrypt policy couldn't be read (their inode flags), so whether the backup would be of encrypted files isn't known", unread.join(", ")));
+        said.refuse(code::FSCRYPT, format!("EasyOS: whether the working partition's {} has an fscrypt policy couldn't be read (its inode flags or its entries), so whether the backup would be of encrypted files isn't known", some_of(&unread)));
     }
     let zramtl = sys.read(&join(&d, ZRAMTL));
     if m.live {
@@ -957,7 +1041,9 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
     }
     let dir = m.wkg.dir.clone().unwrap_or_default();
     if !crate::puppy::safe_rel(&dir) {
+        // Refused before anything is read under it.
         said.refuse(code::NOT_EASYOS, format!("EasyOS: wkg_dir {dir:?} has characters load doesn't put in a glob or a path"));
+        return finish(Obj::new().set("live", m.live), &said, Vec::new(), Vec::new(), None, None);
     }
     let Some(at) = wkg_at(&f.wkg) else {
         said.refuse(code::LAYOUT, format!("EasyOS: the working partition's name {:?} isn't one load puts in a path", name(&f.wkg)));
@@ -1079,7 +1165,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
     let found = match &uuid {
         Some(u) => find(i.disks, u, &mut said),
         None => {
-            said.refuse(code::CMDLINE, format!("EasyOS: the kernel's command line has no wkg_uuid= (Limine's limine.conf of the EasyOS image names the working partition by its UUID): bko-holt reads EasyOS booted from its image's working partition only"));
+            said.refuse(code::CMDLINE, format!("EasyOS: the kernel's command line has no wkg_uuid= (or an empty one; Limine's limine.conf of the EasyOS image names the working partition by its UUID): bko-holt reads EasyOS booted from its image's working partition only"));
             None
         }
     };
@@ -1153,6 +1239,7 @@ pub fn is_wkg_dir(names: &[String]) -> bool {
 pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
     let mut hits: Vec<(String, Wkg)> = Vec::new();
     let mut log = Vec::new();
+    let mut unsafe_dirs: Vec<String> = Vec::new();
     for d in disks.iter().filter(|d| may_be_easyos_disk(d)) {
         for e in parts(d).filter(|p| is_fat(p)) {
             let esp = esp_json(sys, &node(d), e);
@@ -1175,6 +1262,13 @@ pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
                     continue;
                 };
                 let look = dir.clone().unwrap_or_else(|| "easyos".into());
+                if !crate::puppy::safe_rel(&look) {
+                    // Not listed: a path load wouldn't make isn't read.
+                    if !unsafe_dirs.contains(&look) {
+                        unsafe_dirs.push(look);
+                    }
+                    continue;
+                }
                 let ok = with_read(sys, p, "", &format!("probe-{}", name(p)), &mut log, |b| {
                     b.is_some_and(|b| is_wkg_dir(&sys.list(&join(b, &look))))
                 });
@@ -1188,8 +1282,11 @@ pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
     let none = Seen { live: false, specs: None, pupstate: None, wkg: Wkg::default() };
     let (uuid, w) = match hits.as_slice() {
         [] => {
-            if log.is_empty() {
+            if log.is_empty() && unsafe_dirs.is_empty() {
                 return None;
+            }
+            for d in unsafe_dirs {
+                said.refuse(code::NOT_EASYOS, format!("EasyOS: limine.conf's wkg_dir {d:?} has characters load doesn't put in a glob or a path; the working partition wasn't read"));
             }
             for r in log {
                 let r = r.strip_prefix("EasyOS: ").unwrap_or(&r);
@@ -1300,6 +1397,16 @@ pub(crate) mod tests {
         let w = parse_cmdline(&format!("rw intel_iommu=igfx_off wkg_uuid={} wkg_dir=easyos/\n", u.to_uppercase()));
         assert_eq!((w.uuid.as_deref(), w.dir.as_deref()), (Some(u), Some("easyos")));
         assert_eq!(parse_cmdline("quiet"), Wkg::default());
+        // Quotes go as the kernel takes them, per value; an empty
+        // wkg_uuid= names nothing.
+        for q in [format!("wkg_uuid=\"{u}\" wkg_dir=\"easyos/\""), format!("\"wkg_uuid={u}\" \"wkg_dir=easyos\"")] {
+            let w = parse_cmdline(&q);
+            assert_eq!((w.uuid.as_deref(), w.dir.as_deref()), (Some(u), Some("easyos")), "{q}");
+        }
+        assert_eq!(parse_cmdline("rw wkg_uuid= wkg_dir=easyos/").uuid, None);
+        assert_eq!(parse_cmdline("rw wkg_uuid=\"\" quiet").uuid, None);
+        assert_eq!(cmdline_words("a=\"b c\" d"), ["a=b c", "d"]);
+        assert_eq!(limine_wkgs("    cmdline: rw wkg_uuid=\"ABC\" wkg_dir=easyos/\n")[0].uuid.as_deref(), Some("abc"));
         let l = limine_wkgs(&limine_conf(u));
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].uuid.as_deref(), Some(u));
@@ -1315,27 +1422,49 @@ pub(crate) mod tests {
         assert!(zram_refusal(Some("0"), &zr).unwrap().contains("EOSMODE=2"));
     }
 
-    /// An fscrypt policy (FS_ENCRYPT_FL) on any of the four folders is
-    /// found; unreadable flags said; absent folders skipped.
+    /// An fscrypt policy (FS_ENCRYPT_FL) on any directory of the partition
+    /// is found, deep ones too (data/, inside the session), named once
+    /// (not what is under it); unreadable flags said; plain directories
+    /// none.
     #[test]
     #[cfg(target_os = "linux")]
     fn fscrypt_folders() {
         let t = crate::testutil::Tree::new("easyos-fscrypt");
-        t.dir("/w/releases").dir("/w/files").dir("/w/.session");
+        t.dir("/w/easyos/releases")
+            .dir("/w/easyos/files/a")
+            .dir("/w/easyos/.session/session1/root/vault/inner")
+            .dir("/w/easyos/data/photos/2026/private")
+            .dir("/w/easyos/containers/www")
+            .dir("/w/lost+found")
+            .file("/w/easyos/data/x.txt", "x");
         let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let flags = |p: &str| -> Result<Option<u32>, String> {
-            match p.rsplit('/').next() {
-                Some("files") => Ok(Some(ENCRYPT_FL | 0x80000)),
-                Some(".session") => Err("EACCES".into()),
-                _ => Ok(Some(0x80000)),
+            if p.ends_with("/files") || p.ends_with("/vault") || p.ends_with("/2026/private") {
+                Ok(Some(ENCRYPT_FL | 0x80000))
+            } else if p.ends_with("/containers/www") {
+                Err("EACCES".into())
+            } else {
+                Ok(Some(0x80000))
             }
         };
         let (enc, unread) = fscrypt_dirs(&sys, "/w", &flags);
-        assert_eq!(enc, ["files"]);
-        assert_eq!(unread, [".session (EACCES)"]);
+        assert_eq!(
+            enc,
+            [
+                "easyos/.session/session1/root/vault",
+                "easyos/data/photos/2026/private",
+                "easyos/files"
+            ]
+        );
+        assert_eq!(unread, ["easyos/containers/www (EACCES)"]);
+        // The partition's root itself.
+        let (enc, _) = fscrypt_dirs(&sys, "/w", &|p| if p == "/w" { Ok(Some(ENCRYPT_FL)) } else { Ok(None) });
+        assert_eq!(enc, ["/"]);
         // The real flags of plain directories: none encrypted.
         let (enc, unread) = fscrypt_dirs(&sys, "/w", &|p| dir_flags(&sys, p));
         assert!(enc.is_empty() && unread.is_empty(), "{enc:?} {unread:?}");
+        let many: Vec<String> = (0..20).map(|i| format!("d{i}")).collect();
+        assert!(some_of(&many).ends_with("d11 and 8 more"), "{}", some_of(&many));
     }
 
     #[test]

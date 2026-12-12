@@ -220,8 +220,15 @@ Deviations from the plan, each with its reason:
    refuses a DISTRO_VERSION outside 7.5.x and warns (`version`) on one
    other than 7.5.3.
 6. fscrypt: told by the inode flag FS_ENCRYPT_FL (FS_IOC_GETFLAGS) on
-   `releases`, `files`, `.session`, `containers`; flags that can't be read
-   are refused as well (unknown is not "no").
+   every directory of the working partition (the backup is all of it),
+   not only on EasyOS's `releases`, `files`, `.session`, `containers`:
+   easy.sfs ships fscryptctl and the ext4 has `encrypt`, so a policy can
+   be anywhere (review, 2026-12-12).  Flags or entries that can't be read
+   are refused as well (unknown is not "no").  The walk stays on the
+   partition's file system and follows no symlink.
+   The cmdline is split as the kernel splits it (double quotes removed per
+   value); an empty `wkg_uuid=` counts as none.  An unsafe `wkg_dir`
+   (cmdline or limine.conf) is refused before anything under it is read.
 7. Geometry at load: the FAT keeps its start and size, the working
    partition its start; only it may change size (`--fit`).  A restored
    partition of another size is not grown by EasyOS (`inc/01resize-wkg`

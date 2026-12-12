@@ -20,8 +20,9 @@ const MBR_CODE: &[u8] = b"\xfa\xeb\x00LIMINE  LIMINE stage 1";
 const OWN_PROBE: &str = "/run/bko-holt/easyos-probe-vdb2";
 const OWN_WKG: &str = "/run/bko-holt/easyos-wkg";
 
-/// The image's FAT (FAT16, volume id 7F0F-41C8, label EASYOS1): Limine.
-fn fat() -> Vec<u8> {
+/// The image's FAT (FAT16, volume id 7F0F-41C8, label EASYOS1): Limine,
+/// with CONF as limine.conf.
+fn fat(conf: &str) -> Vec<u8> {
     fat16(
         32768,
         0x7f0f_41c8,
@@ -34,7 +35,7 @@ fn fat() -> Vec<u8> {
                     vec![file("BOOTX64.EFI", "MZlimine64"), file("BOOTIA32.EFI", "MZlimine32")],
                 )],
             ),
-            file("limine.conf", limine_conf(WKG_UUID)),
+            file("limine.conf", conf),
             file("limine-bios.sys", "LIMINE stage 3"),
         ],
     )
@@ -59,6 +60,11 @@ fn wkg_fs() -> Vec<u8> {
 /// (type ef, bootable), p2 the ext4; Limine's stage 1 in the MBR and stage
 /// 2 in sectors 1-60; MORE: a third partition (ext4) besides.
 fn disk(more: bool) -> Vec<u8> {
+    disk_conf(more, &limine_conf(WKG_UUID))
+}
+
+/// `disk`, with CONF as the FAT's limine.conf.
+fn disk_conf(more: bool, conf: &str) -> Vec<u8> {
     let mut img = vec![0u8; 40960 * 512];
     img[..MBR_CODE.len()].copy_from_slice(MBR_CODE);
     img[440..444].copy_from_slice(&0x122b_88ebu32.to_le_bytes());
@@ -72,7 +78,7 @@ fn disk(more: bool) -> Vec<u8> {
     let mut stage2 = b"LIMINE stage 2".to_vec();
     stage2.resize(60 * 512, 0x5a);
     put(&mut img, 1, &stage2);
-    put(&mut img, 2048, &fat());
+    put(&mut img, 2048, &fat(conf));
     put(&mut img, 34816, &wkg_fs());
     if more {
         put(&mut img, 36864, &super::ext4_with("", "0a1b2c3d-1111-4222-8333-444455557777"));
@@ -124,11 +130,31 @@ fn live_tree(more: bool, zramtl: Option<&str>) -> Tree {
         t.partition("vda", "vda3", "254:3", 3, 36864, 2048, &img);
     }
     let s1 = "/mnt/vda2/easyos/.session";
+    // As the initrd leaves them (init, inc/09mnt-easy-sfs, inc/layer0):
+    // easy.sfs on loop0 at /easy_ro/easy_sfs, moved with /easy_ro to
+    // /mnt/.easy_ro; /dev, /proc, /sys moved; shmfs on /dev/shm; rc.sysinit's
+    // tmpfs on /tmp.  And a zram swap a user added (EasyOS makes none: its
+    // rc.sysinit swaps on swap partitions or the working partition's
+    // pupswap.swp only).
+    let sfs = format!("/mnt/vda2/{SFS_REL}");
+    t.disk("loop0", "7:0", &[0u8; 4096], 512)
+        .file("/sys/block/loop0/loop/backing_file", format!("{sfs}\n"))
+        .disk("zram0", "252:0", &[0u8; 4096], 4096)
+        .file(
+            "/proc/swaps",
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0                              partition\t4096\t\t0\t\t100\n",
+        );
     t.file(
         "/proc/self/mountinfo",
         format!(
             "20 1 0:20 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/easy_ro/easy_sfs,upperdir={s1}/session1,workdir={s1}/tempwork,xino=on,uuid=null\n\
              21 20 254:2 / /mnt/vda2 rw,noatime shared:2 - ext4 /dev/vda2 rw,commit=30,data=ordered\n\
+             23 20 0:24 / /mnt/.easy_ro rw,relatime shared:4 - tmpfs tmpfs rw,size=1500000k\n\
+             24 23 7:0 / /mnt/.easy_ro/easy_sfs ro,noatime shared:5 - squashfs /dev/loop0 ro,errors=continue\n\
+             25 20 0:5 / /dev rw,nosuid shared:6 - devtmpfs devtmpfs rw,size=4000000k,mode=755\n\
+             26 25 0:25 / /dev/shm rw,relatime shared:7 - tmpfs shmfs rw,size=1000000k\n\
+             27 20 0:26 / /proc rw,relatime shared:8 - proc proc rw\n\
+             28 20 0:27 / /sys rw,relatime shared:9 - sysfs sysfs rw\n\
              22 20 0:22 / /tmp rw shared:3 - tmpfs tmpfs rw,size=1000k\n"
         ),
     )
@@ -251,6 +277,7 @@ fn easyos_live() {
     );
     assert_eq!(u(e, &["boot_areas", "gap", "last_sector"]), 60);
     assert!(codes(&v, "refusal_codes").is_empty());
+    // The sfs's loop mount, /dev/shm, the zram swap: none said.
     assert!(codes(&v, "warning_codes").is_empty(), "{:?}", codes(&v, "warning_codes"));
     let bs: Vec<(&str, Option<&str>, Option<&str>, Option<&str>)> =
         arr(&v, &["storage", "backup_sources"])
@@ -504,6 +531,21 @@ fn easyos_load_refusals() {
         .find(|p| p.starts_with("EasyOS with --new-uuids isn't restored"))
         .unwrap_or_else(|| panic!("{:?}", b.problems));
     assert!(p.contains("wkg_uuid="), "{p}");
+    // The FAT made another size (and moved): the layout's FAT against the
+    // image's, as boot.easyos has it.
+    let mut w = v.clone();
+    let fatp = w.at_mut(&["boot", "easyos", "partitions", "0"]).unwrap();
+    let was = fatp.get("size_bytes").and_then(Value::as_u64).unwrap();
+    *fatp.get_mut("size_bytes").unwrap() = Value::from(was + 1_048_576);
+    *fatp.get_mut("start_bytes").unwrap() = Value::from(4096 * 512_u64);
+    let b = plan_of(&w, &[]);
+    let size = format!("EasyOS: the FAT (vda1) would be {was} bytes instead of the image's {}", was + 1_048_576);
+    assert!(b.problems.iter().any(|p| p.starts_with(&size) && p.contains("--fit")), "{size}: {:?}", b.problems);
+    assert!(
+        b.problems.iter().any(|p| p.starts_with("EasyOS: the FAT (vda1) would start at byte 1048576 instead of the image's 2097152")),
+        "{:?}",
+        b.problems
+    );
     let (v, _) = live_run(&live_tree(false, None));
     let b = plan_of(&v, &[]);
     assert!(
@@ -513,4 +555,111 @@ fn easyos_load_refusals() {
         "{:?}",
         b.problems
     );
+}
+
+/// An fscrypt policy anywhere on the working partition is refused, not
+/// only on EasyOS's four folders: here directories whose flags can't be
+/// read (taken as maybe encrypted), deep in data/ and inside the session.
+/// Run as root they read: then nothing is refused.
+#[test]
+fn easyos_live_fscrypt_anywhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = live_tree(false, Some("0"));
+    t.dir("/mnt/vda2/easyos/data/photos/2026/private")
+        .dir("/mnt/vda2/easyos/.session/session1/root/vault");
+    let locked = [
+        t.p("/mnt/vda2/easyos/data/photos/2026/private"),
+        t.p("/mnt/vda2/easyos/.session/session1/root/vault"),
+    ];
+    for l in &locked {
+        std::fs::set_permissions(l, std::fs::Permissions::from_mode(0)).unwrap();
+    }
+    let root = std::fs::File::open(&locked[0]).is_ok();
+    let (v, r) = live_run(&t);
+    for l in &locked {
+        std::fs::set_permissions(l, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    if root {
+        assert!(codes(&v, "refusal_codes").is_empty());
+        return;
+    }
+    assert_eq!(codes(&v, "refusal_codes"), [code::FSCRYPT]);
+    let r = r.unwrap();
+    assert!(
+        r.contains("easyos/.session/session1/root/vault (") && r.contains("easyos/data/photos/2026/private ("),
+        "{r}"
+    );
+}
+
+/// wkg_dir= with a path load wouldn't make: refused before anything under
+/// it is read, live (the cmdline) and offline (limine.conf).
+#[test]
+fn easyos_unsafe_wkg_dir() {
+    let t = live_tree(false, Some("0"));
+    t.file("/proc/cmdline", format!("rw wkg_uuid={WKG_UUID} wkg_dir=../../etc/\n"));
+    let (v, r) = live_run(&t);
+    assert!(r.unwrap().contains("wkg_dir \"../../etc\""));
+    // And the overlay's upper isn't under it: said too.
+    assert_eq!(codes(&v, "refusal_codes"), [code::SESSION, code::NOT_EASYOS]);
+    assert!(eo(&v).get("wkg").is_none_or(Value::is_null), "{}", eo(&v).pretty());
+    assert!(eo(&v).get("distro").is_none_or(Value::is_null), "{}", eo(&v).pretty());
+    // Offline: limine.conf's; no mount made to look.
+    let t = Tree::new("scn-easyos-unsafe");
+    let conf = limine_conf(WKG_UUID).replace("wkg_dir=easyos/", "wkg_dir=../x/");
+    t.file("/dev/vdb", disk_conf(false, &conf));
+    let sys = Sys::new(
+        t.root(),
+        Box::new(FakeRunner::default().with("dumpe2fs -h /dev/vdb2", crate::rolog::samples::EXT_CLEAN)),
+        true,
+    );
+    let err = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
+        .unwrap_err();
+    assert!(err.contains("limine.conf's wkg_dir \"../x\""), "{err}");
+    assert!(!t.p(OWN_PROBE).exists());
+}
+
+/// A load planned from an offline dump (`dump --disk` of vdb), onto vdc:
+/// the working partition at the tree's /mnt/vdb2, as dump --disk named it.
+#[test]
+fn easyos_load_from_offline_dump() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let t = offline_tree();
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let v = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
+        .unwrap();
+    assert_eq!(crate::other::restored_marker(&v), "mnt/vdb2/easyos/initrd");
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&[
+        "/run/x/l.json".to_string(),
+        "--repo".into(),
+        "/run/x/repo".into(),
+        "--snapshot".into(),
+        "latest".into(),
+    ]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vdb".into(), "vdc".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let part = stage_text(&b, Stage::Partition).to_ascii_lowercase();
+    assert!(part.contains("/dev/vdc1 : start=2048, size=32768, type=ef, bootable"), "{part}");
+    let fmt = stage_text(&b, Stage::Format);
+    assert!(fmt.contains(&format!("-U {WKG_UUID}")) && fmt.contains("-i 7F0F41C8"), "{fmt}");
+    let m = stage_text(&b, Stage::Mount);
+    assert!(m.contains("mount -t ext4 -o defaults /dev/vdc2 /mnt/bko-target/mnt/vdb2\n"), "{m}");
+    assert!(m.contains("/dev/vdc1 /mnt/bko-target/run/easyos/esp\n"), "{m}");
+    let r = stage_text(&b, Stage::Restore);
+    assert!(r.contains("!/mnt/vdb2/easyos/.session/tempwork/**"), "{r}");
+    let bt = stage_text(&b, Stage::Boot);
+    assert!(bt.contains("boot-areas /run/x/l.json vdb /dev/vdc"), "{bt}");
+    assert!(bt.contains("/mnt/bko-target/mnt/vdb2/bko-holt"), "{bt}");
+    for no in ["chroot ", "grub-install", "efibootmgr"] {
+        assert!(!bt.lines().filter(|l| !l.starts_with('#')).any(|l| l.contains(no)), "{no}: {bt}");
+    }
 }

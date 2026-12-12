@@ -1,6 +1,8 @@
 # TUXEDO OS on the Thinkpad (A100): bootstrap, then BackShot1
 
-Status 2026-12-11: scripts written; QEMU rehearsal PASS, the A100 not touched.
+Status 2026-12-12: QEMU rehearsal PASS; bko-holt support written and reviewed;
+HoltTest1 tux1 PASS on Cinqcent (fsmeta/judge awaiting the user's approval);
+the A100 not touched.
 The installer's layout was read from the ISO (section "Layout");
 `testvm/realworld/tuxedo-bootstrap.sh`, `tuxedo-bootstrap-qemu.sh` and
 `testvm/test2/tests/test_tuxedo_bootstrap.py` (32 tests, green on Bigfoot;
@@ -661,13 +663,27 @@ order:
 1. Design doc with sources, layout and unverified assumptions. Done.
 2. QEMU rehearsal of the bootstrap and BackShot1. Done: PASS 2026-12-11
    (Copland, 53 checks).
-3. bko-holt support: written, awaiting review/HoltTest (section
+3. bko-holt support: done (8f89415b, 6ac8f0f3; section
    "bko-holt": the `SUPPORTED` row, `update-grub` by its ID, the fallback
    renewed as on Ubuntu, `scenarios/tuxedo.rs`).
-4. Adversarial review of every `holt/src` change (High effort).
+4. Adversarial review of every `holt/src` change (High effort). Done:
+   its findings (the generic no-fallback probe) fixed in 6ac8f0f3.
 5. HoltTest of the restore and an fsmeta/judge comparison; the user
-   approves. The guest builder and the by-hand run are written ("The farm
-   guest (tuxedo)", "HoltTest"); not built or run yet.
+   approves. Guest built on Cinqcent 2026-12-12 (12G, 9.9 GiB used in / and
+   /boot). HoltTest1 tux1 PASS on Cinqcent 2026-12-12 under
+   `--reserve 16 4` (the D rule gives 15; RAM-disk peak 15.3 GiB, so use
+   17 next time), run dir `cinqcent:/bkoscratch/holttest1d/tux1/tuxedo`,
+   Test2 ledger row cinqcent-20261212T161912Z-9562b5f1:
+   - load's six stages PASS; the restored disk boots by itself through the
+     source's NVRAM entry `\EFI\tuxedo\shimx64.efi`, boot state running,
+     crypt_dev_vda3 open, fstab's three mounts (no swap, as the source);
+   - fsmeta: 0 differences, 306 from the boot stage (291 /boot/grub, 8 ESP
+     loaders incl. EFI/BOOT's renewed shim/fbx64/mmx64 and EFI/tuxedo,
+     the initrd rebuilt, var/log/bko-holt, var/tmp);
+   - judge (dumps): 0 differences, 12 ignored of 782 fields (initrd size,
+     mkfs/VG creation times, usage, the VG's seqno and host, dump time).
+   Waiting for the user's approval of `report.txt`, `logs/fsjudge.txt` and
+   `logs/judge.txt`.
 6. The A100 run (BackShot1), only after the user says so, on the disk
    serial the user confirms.
 7. The row in `docs/design/bs1-all.md`, a memory note, "ready to merge".

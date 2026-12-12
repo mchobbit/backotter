@@ -760,7 +760,10 @@ class RehearsalBs1(unittest.TestCase):
         # Nothing typed after GRUB: the initramfs uses the key file.
         self.assertNotIn("type-luks-passphrase.py", QTEXT)
         self.assertNotIn("UNLOCK=drive", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # Three boots; the parrot7 guest's first boot (PARROT_GUEST) takes
+        # the second's place, the disk alone (class Guest).
+        self.assertEqual(sorted(re.findall(r"^\s*vm (\S+ \S+(?: typed)?)$", QTEXT, re.M)),
+                         ["parrot - typed", "parrot drive typed", "parrot-nodrive - typed", "rescue rescue"])
         self.assertTrue((TESTVM / "console-boot.py").is_file())
 
     def test_family_a_record(self):
@@ -1019,6 +1022,191 @@ class Bs1LuksOnParrot(bs1luks.GrubFakes):
 
 
 BASH_4 = bs1luks.BASH
+
+
+class Guest(unittest.TestCase):
+    """The parrot7 farm guest (HoltTest1's, unpublished): make-parrot.sh
+    around the rehearsal's PARROT_GUEST mode, which a rehearsal never enters
+    (its QEMU line, its checks and its boots stay as they were); the guest's
+    own hardware (a virtio disk, OVMF without Secure Boot), its partitions
+    (vda1, vda2), its stop before BackShot1's adopt and parrot-nodrive, the
+    first boot's setup script (the serial console after the installer's GRUB
+    words), rebuild-one.sh's recipe.  parrot-bootstrap.sh itself has no
+    guest case."""
+
+    MAKE = TESTVM / "make-parrot.sh"
+    HEAD = re.compile(r"^SERIAL=BKOPARTEST.*?^fi\n# The target's partitions.*?\n.*?\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="parrot-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "qemu-argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"PARROT_GUEST": guest, "PARROT_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=2991 INTERNAL=/i.qcow2 HERE={self.t}
+{self.HEAD.search(QTEXT).group(0)}BIG=mybig512
+{function('vm', QTEXT)}vm rescue {what}
+wait
+echo "$HOST $TDEV $SIZE $ESPP $ROOTP"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "partest nvme0n1 40G /dev/nvme0n1p1 /dev/nvme0n1p2")
+        self.assertIn("nvme,drive=internal,serial=BKOPARTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+        # The rehearsal's boots and BackShot1's adopt are still there.
+        for s in ("vm parrot drive typed", "vm parrot-nodrive - typed", "adopt parrot\n"):
+            self.assertIn(s, QTEXT)
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("parrot7")
+        self.assertEqual(names, "parrot7 vda 32G /dev/vda1 /dev/vda2")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPARTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOPARTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone (no backup drive either).
+        _, argv = self.qemu_argv("parrot7", "-")
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+        self.assertIn("        vm parrot - typed\n", QTEXT)
+
+    def test_no_nvme_literal_left(self):
+        # The checks name the target's partitions by ESPP and ROOTP.
+        self.assertNotIn("/dev/nvme0n1p", QTEXT)
+        self.assertNotIn("nvme0n1p1/start", QTEXT)
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"PARROT_GUEST=parrot7\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("PARROT_GUEST needs PARROT_GUEST_SETUP", r.stderr)
+
+    def test_guest_mode_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$PARROT_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm parrot-nodrive - typed"))
+        # adopt runs only outside guest mode, in the same boot.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== parrot: BackShot1's bs1-adopt, twice\"\n            adopt parrot\n", block)
+        self.assertIn('check "the guest powered itself off (a clean disk to keep)" test "$off_clean" = 1', block)
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_guest_ssd_from_the_bootstrap(self):
+        """The /tmp checks follow what the bootstrap's fstab module said of
+        the disk: a virtio disk may be no SSD, and then has no /tmp line."""
+        line = re.search(r"^    ssd=\$\(sed .*\n", QTEXT, re.M).group(0)
+        for said, want in (("fstab module: vda ssd=no\n", "no"), ("fstab module: nvme0n1 ssd=yes\n", "yes")):
+            (self.t / "bootstrap.log").write_text("x\n" + said)
+            r = self.bash(f"W={self.t} TDEV=vda\n{line}echo \"$ssd\"")
+            self.assertEqual(r.stdout.strip(), want, r.stderr)
+        self.assertIn("""tmp_line='! grep -qE "^\\S+ +/tmp " /etc/fstab'""", QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_setup_script(self):
+        s = self.setup_script()
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        self.assertIn("chpasswd -e", s)
+        self.assertIn("rm -f /root/tester-password", s)
+        self.assertIn("systemctl set-default multi-user.target", s)
+        # Its GRUB part, on a copy of the bootstrap's /etc/default/grub, twice:
+        # the farm's words once, after the installer's.
+        cmd = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash"
+        grub = self.t / "grub"
+        grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_DISTRIBUTOR='Parrot'\nGRUB_ENABLE_CRYPTODISK=y\n")
+        cfg = self.t / "grub.cfg"
+        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd} console=tty0 console=ttyS0,115200n8 plymouth.enable=0'"
+        self.assertEqual(grub.read_text().splitlines()[1], want)
+        self.assertIn("GRUB_ENABLE_CRYPTODISK=y", grub.read_text())
+        self.assertIn("splash console=tty0 console=ttyS0,115200n8 plymouth.enable=0", cfg.read_text())
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        iso = self.t / "Parrot-home-7.5_amd64.iso"
+        iso.write_text("")
+        for args, why in ((["parrot", "/x", "/y", "/z/parrot"], "NAME is parrot7"),
+                          (["parrot7", str(iso), "/y", "/z/vms/other"], "WORK_DIR's name should be parrot7"),
+                          (["parrot7", "/nonexistent.iso", "/y", "/z/parrot7"], "no such ISO"),
+                          (["parrot7", str(self.MAKE), "/y", "/z/parrot7"], "the ISO should be Parrot-home-7.5_amd64.iso"),
+                          (["parrot7", str(iso), "/nonexistent.img", "/z/parrot7"], "no such rescue image"),
+                          (["parrot7"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOPARTEST --memory 4096"', text)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOPARTEST ")
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "please unlock disk", "enter passphrase for",
+                  "PARROT_GUEST=$name PARROT_GUEST_SETUP=$work/setup.sh", "cpupower-gui.service"):
+            self.assertIn(f, text)
+        # console-boot.py types at GRUB's prompt, and would see the initramfs's.
+        boot = (TESTVM / "console-boot.py").read_text().lower()
+        self.assertIn("enter passphrase", boot)
+
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "parrot7"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own parrot7", "uses parrot7-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\nparrot7\) +cmd=\(asm \$T/make-parrot\.sh parrot7 \"\$SRC/Parrot-home-7\.5_amd64\.iso\" "
+                               r"\$IN/parrot7-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|parrot7[|)][^\n]*\n")
+
+    def test_not_registered_in_test2(self):
+        """The user's choice (2026-12-12): HoltTest1's guest, unpublished and
+        not in Test2's guests."""
+        for f in (TESTVM / "test2" / "guest" / "spec.json", TESTVM / "test2" / "classes.json"):
+            if f.exists():
+                self.assertNotIn('"parrot7"', f.read_text())
 
 
 if __name__ == "__main__":

@@ -76,6 +76,22 @@
 # GiB ISO; the 40G qcow2, which a full KDE install grows to some 15 GiB, on
 # DISK_DIR).  This script can't tell whether it runs under a reservation.
 #
+# PARROT_GUEST=NAME, for testvm/make-parrot.sh (a rehearsal never sets it),
+# installs HoltTest1's test guest NAME (parrot7): the rescue boot as above,
+# its checks made, with the host name NAME, a 32 GiB virtio disk (vda, the
+# same serial: the farm's bus, so the fstab module's SSD test reads vda's
+# rotational flag, which bootstrap.log's "fstab module:" line says) and OVMF
+# without Secure Boot (vm-run --no-secure-boot's firmware, OVMF_CODE_4M.fd
+# on a plain q35, on the same variable store, so grub-install's Parrot
+# entry is in the store the guest boots from); then the parrot boot alone
+# (the disk only, the passphrase typed at GRUB), its checks made (fstab's
+# /tmp line as the module decides for vda), and, in BackShot1's adopt's
+# place, the script PARROT_GUEST_SETUP=FILE run as root on it (bash -s, its
+# output in WORK_DIR/guest-setup.log), which puts the kernel's console on
+# the serial port too.  No parrot-nodrive boot.  Prints INSTALLED in PASS's
+# place; WORK_DIR/keys (id_ed25519, disk-passphrase), WORK_DIR/vars.fd and
+# DISK_DIR/internal.qcow2 are then the guest's.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -87,7 +103,15 @@ PORT=${4:-2977}                  # a default no other bootstrap rehearsal uses; 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOPARTEST HOST=partest
+GUEST=${PARROT_GUEST:-}         # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
+if [[ -n $GUEST ]]; then
+    [[ -n ${PARROT_GUEST_SETUP:-} && -s $PARROT_GUEST_SETUP ]] ||
+        { echo "parrot-bootstrap-qemu: PARROT_GUEST needs PARROT_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+# The target's partitions, as the stick and the installed system name them.
+case $TDEV in *[0-9]) ESPP=/dev/${TDEV}p1 ROOTP=/dev/${TDEV}p2 ;; *) ESPP=/dev/${TDEV}1 ROOTP=/dev/${TDEV}2 ;; esac
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/parrot
@@ -157,10 +181,14 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the Thinkpad); a guest's: vm-run --no-secure-boot's.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -194,9 +222,11 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 # vm_kill: this QEMU (or console-boot.py, which passes TERM on to it) surely
@@ -304,6 +334,14 @@ check "no process's mount namespace still holds the target" on backotter "sudo -
 check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-parrot|filesystem.squashfs\")\"'"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\Parrot\\grubx64.efi" grep -qi 'EFI.Parrot.grubx64.efi' "$W/efibootmgr-rescue.txt"
+# A guest's /tmp line: the fstab module's SSD test, on vda's rotational flag
+# as the stick read it (bootstrap.log's "fstab module:" line).  NVMe always
+# is one; a virtio disk may not be.
+ssd=yes
+if [[ -n $GUEST ]]; then
+    ssd=$(sed -nE 's/^fstab module: [^ ]+ ssd=(yes|no)$/\1/p' "$W/bootstrap.log" | tail -n 1)
+    check "bootstrap.log says whether $TDEV is an SSD (the fstab module's /tmp rule): ${ssd:-nothing}" test -n "$ssd"
+fi
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
@@ -316,7 +354,7 @@ uuid=
 # bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
-    uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+    uuid=$(on root "cryptsetup luksUUID $ROOTP" || true)
     on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
@@ -390,16 +428,21 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== parrot: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
-    vm parrot drive typed
+    if [[ -n $GUEST ]]; then
+        echo "== parrot: the guest's disk alone, from NVRAM, the passphrase typed at GRUB only"
+        vm parrot - typed
+    else
+        echo "== parrot: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
+        vm parrot drive typed
+    fi
     shots parrot 30 60 90 150 240
     if wait_ssh root 900; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on (nothing typed after GRUB)"
-        uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+        uuid=$(on root "cryptsetup luksUUID $ROOTP" || true)
         booted parrot
         on root 'cat /etc/os-release; hostname; systemctl is-enabled ssh.service avahi-daemon.service; systemctl is-active display-manager.service;
                  readlink /etc/systemd/system/display-manager.service; findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE;
-                 swapon --show; cat /etc/fstab /etc/crypttab; cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot";
+                 swapon --show; cat /etc/fstab /etc/crypttab; cryptsetup luksDump '"$ROOTP"' | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot";
                  ls -la /boot /crypto_keyfile.bin; lsattr -d /boot; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub /etc/default/grub.d/*.cfg;
                  grep -E "^\s*(menuentry|submenu|cryptomount|linux) " /boot/grub/grub.cfg; cat /proc/cmdline; lsinitramfs /boot/initrd.img-* | grep -E "crypt|keyfile|bin/cat";
                  cat /etc/apt/sources.list; ls /etc/apt/sources.list.d; cat /etc/lightdm/lightdm.conf /etc/sddm.conf; command -v efibootmgr;
@@ -413,20 +456,29 @@ if ((${#fails[@]} == 0)); then
         check "/ is btrfs @ and /home @home on luks-<UUID>: LUKS1, no GPT name, no file system label, two key slots" \
             on root 'test "$(findmnt -no FSTYPE /)" = btrfs && test "$(findmnt -no FSTYPE /home)" = btrfs &&
                      findmnt -no OPTIONS / | grep -q "subvol=/@\(,\|$\)" && findmnt -no OPTIONS /home | grep -q "subvol=/@home\(,\|$\)" &&
-                     d=/dev/nvme0n1p2 && test -z "$(lsblk -dno PARTLABEL $d)" &&
+                     d='"$ROOTP"' && test -z "$(lsblk -dno PARTLABEL $d)" &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 && test -z "$(blkid -s LABEL -o value "$(findmnt -no SOURCE / | sed "s/\[.*//")")" &&
                      test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
                      cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin $d'
-        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs, no swap" \
-            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
-                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
-                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs && test -z "$(swapon --show --noheadings)"'
-        check "fstab: subvol=/@,defaults and subvol=/@home,defaults (check 0), the ESP defaults 2, /tmp tmpfs (NVMe: an SSD)" \
+        # /tmp: fstab's tmpfs line when the stick saw an SSD (NVMe always);
+        # a guest's rotational vda gets no line (what systemd mounts on /tmp
+        # then is Parrot's own: not checked).
+        tmp_is='test "$(findmnt -no FSTYPE /tmp)" = tmpfs' tmp_name="/tmp a tmpfs"
+        tmp_line='grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab' tmp_why="/tmp tmpfs (NVMe: an SSD)"
+        if [[ $ssd != yes ]]; then
+            tmp_is=true tmp_name="no /tmp check"
+            tmp_line='! grep -qE "^\S+ +/tmp " /etc/fstab' tmp_why="no /tmp line ($TDEV not an SSD)"
+        fi
+        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), $tmp_name, no swap" \
+            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = '"$ESPP"' &&
+                     test "$(lsblk -dno PARTLABEL '"$ESPP"')" = EFI &&
+                     test "$(cat /sys/class/block/'"${ESPP##*/}"'/start)" = 4096 && test "$(cat /sys/class/block/'"${ESPP##*/}"'/size)" = 614400 &&
+                     '"$tmp_is"' && test -z "$(swapon --show --noheadings)"'
+        check "fstab: subvol=/@,defaults and subvol=/@home,defaults (check 0), the ESP defaults 2, $tmp_why" \
             on root 'grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults +0 2$" /etc/fstab &&
                      grep -qE "^/dev/mapper/luks-\S+ +/ +btrfs +subvol=/@,defaults +0 0$" /etc/fstab &&
                      grep -qE "^/dev/mapper/luks-\S+ +/home +btrfs +subvol=/@home,defaults +0 0$" /etc/fstab &&
-                     grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab && ! grep -q swap /etc/fstab'
+                     '"$tmp_line"' && ! grep -q swap /etc/fstab'
         check "crypttab: luks-<UUID> UUID=<UUID> /crypto_keyfile.bin luks,discard,keyscript=/bin/cat; the key file 600; the initramfs holds it, mode 600" \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && grep -v '^#' /etc/crypttab | grep -qE '$(want_crypttab "$uuid")' &&
                      test \"\$(stat -c %a.%s /crypto_keyfile.bin)\" = 600.2048 &&
@@ -451,16 +503,34 @@ if ((${#fails[@]} == 0)); then
                      case $(getent shadow tester | cut -d: -f2) in "\$6\$"*) ;; *) exit 1 ;; esac &&
                      case $(getent shadow root | cut -d: -f2) in "*"|"!"*) ;; *) exit 1 ;; esac'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== parrot: BackShot1's bs1-adopt, twice"
-        adopt parrot
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$PARROT_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== parrot: BackShot1's bs1-adopt, twice"
+            adopt parrot
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
+        [[ -z $GUEST ]] || check "the guest powered itself off (a clean disk to keep)" test "$off_clean" = 1
     else
         echo "  FAIL  the installed disk never answered on SSH (console-parrot.log, screen-parrot-*.png: did the initramfs ask too?)"
         fails+=(parrot-boot)
     fi
     vm_kill
     unpass
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

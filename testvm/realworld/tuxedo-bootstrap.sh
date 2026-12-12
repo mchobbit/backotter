@@ -51,8 +51,11 @@
 # --boot-directory=/boot --efi-directory=/boot/efi (Ubuntu's: shim and
 # signed GRUB in EFI/<id>, <id> from GRUB_DISTRIBUTOR "TUXEDO OS" in
 # grub.d/90-tuxedo.cfg; the script reads it from the ESP after) and its
-# NVRAM entry; fllclean's second grub-install (--removable ... --b, cut
-# short in the file) is run as it is.
+# NVRAM entry, and (Ubuntu 2.12's default) the fallback EFI/BOOT/BOOTX64.EFI
+# (shim) with fbx64.efi and mmx64.efi; fllclean's second grub-install
+# (--removable ... --b, cut short in the file) is run as it is and fails
+# ("option '--b' is ambiguous"; the QEMU rehearsal's bootstrap.log).
+# tuxedo-webfai-grub then adds EFI/BOOT/iPXE.efi and its NVRAM entry.
 #
 # A stock installer-made system: unlocked at boot by the typed passphrase
 # (cryptroot asks on the console; the image has no Plymouth), no key file,

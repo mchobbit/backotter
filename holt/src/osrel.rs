@@ -118,7 +118,8 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `elementary8-luks` in `HoltTest1U`, docs/design/elementary.md.  TUXEDO
 /// OS 24.04 (Ubuntu 24.04 underneath, its own kernel) does too: LVM VG
 /// `system` inside LUKS2 (`crypt_dev_<dev>`), an ext3 /boot, GRUB through
-/// shim in EFI/tuxedo with no fallback loader (docs/design/tuxedo.md).  Arch
+/// shim in EFI/tuxedo, shim also the fallback loader in EFI/BOOT
+/// (docs/design/tuxedo.md).  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera

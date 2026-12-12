@@ -7,10 +7,15 @@
 //! crypttab `crypt_dev_nvme0n1p3\t\tUUID=…\t\tnone    luks,discard`, no
 //! swap, no key file.  initramfs-tools (cryptroot, lvm2), Ubuntu's shim and
 //! signed GRUB in EFI/tuxedo (`GRUB_DISTRIBUTOR="TUXEDO OS"`), booted from
-//! NVRAM's `\EFI\tuxedo\shimx64.efi`, Secure Boot off, and no fallback
-//! loader: fllclean's second grub-install (the --removable one) is cut
-//! short in the file and fails.  `BackShot1`'s bs1-adopt (family D) appends
-//! its keyscript to the crypttab line and adds its initramfs-tools hook.
+//! NVRAM's `\EFI\tuxedo\shimx64.efi`, Secure Boot off.  The ESP has the
+//! fallback loader, as the QEMU rehearsal's install shows (its
+//! bootstrap.log, 2026-12-11): fllclean's first, plain grub-install writes
+//! shim as EFI/BOOT/BOOTX64.EFI with fbx64.efi and mmx64.efi (Ubuntu's 2.12
+//! writes the removable path by default); its second, cut-short `--b` line
+//! fails.  tuxedo-webfai-grub adds EFI/BOOT/iPXE.efi and its NVRAM entry
+//! "iPXE WebFAI (wired LAN required)", tuxedo-grub-theme the ESP's
+//! `tuxedo/` theme.  `BackShot1`'s bs1-adopt (family D) appends its
+//! keyscript to the crypttab line and adds its initramfs-tools hook.
 
 use super::{arr, efi_load_option, put, run, s, set_at};
 use crate::json::Value;
@@ -28,6 +33,8 @@ const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 const KV: &str = "7.0.0-113038-tuxedo";
 const ESP_PART: &str = "7c3d0e55-0000-4000-8000-000000000002";
 const ESP_ID: &str = "7A3C-1E05";
+/// tuxedo-webfai-grub's boot entry, beside the installer's "TUXEDO OS".
+const IPXE: &str = "iPXE WebFAI (wired LAN required)";
 /// The ext4 root (`ext::sample::image`'s UUID); /boot's ext3 differs.
 const ROOT: &str = "10111213-1415-1617-1819-1a1b1c1d1e1f";
 const BOOT: &str = "b0111213-1415-1617-1819-1a1b1c1d1e1f";
@@ -43,15 +50,11 @@ const OS_RELEASE: &str = crate::osrel::tests::TUXEDO;
 /// What the scenario's ESP and crypttab hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
-    /// The installer's: no fallback loader, crypttab as fllclean wrote it.
+    /// The installer's, crypttab as fllclean wrote it.
     Stock,
     /// After bs1-adopt (family D): the keyscript on the crypttab line, its
     /// initramfs-tools hook, its record and the keyscript itself.
     Bs1,
-    /// The installer's, with a fallback loader (shim at EFI/BOOT, as
-    /// Ubuntu's 2.12 grub-install writes by default): should a real install
-    /// have one after all, it's renewed by grub-install as on Ubuntu.
-    Fallback,
 }
 
 /// TUXEDO OS as tux-install.sh lays it out on nvme0n1, in small.
@@ -120,9 +123,12 @@ fn tuxedo(kind: Kind) -> Tree {
         "insmod part_gpt\ninsmod ext2\nsearch --no-floppy --fs-uuid --set=root {BOOT}\nmenuentry 'TUXEDO OS' {{\n\tlinux\t/vmlinuz-{KV} root=/dev/mapper/system-root ro quiet splash\n\tinitrd\t/initrd.img-{KV}\n}}\n"
     );
     t.file("/sys/firmware/efi/fw_platform_size", "64\n")
-        .file(&var("Boot0001"), efi_load_option("TUXEDO OS", 2, 34816, 71680, ESP_PART, "\\EFI\\tuxedo\\shimx64.efi"))
-        .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0])
-        .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0])
+        // The rehearsal's NVRAM, less QEMU's own entries: "TUXEDO OS"
+        // first, tuxedo-webfai-grub's iPXE entry last in BootOrder.
+        .file(&var("Boot0002"), efi_load_option("TUXEDO OS", 2, 34816, 71680, ESP_PART, "\\EFI\\tuxedo\\shimx64.efi"))
+        .file(&var("Boot0003"), efi_load_option(IPXE, 2, 34816, 71680, ESP_PART, "\\EFI\\BOOT\\iPXE.efi"))
+        .file(&var("BootOrder"), [7u8, 0, 0, 0, 2, 0, 3, 0])
+        .file(&var("BootCurrent"), [6u8, 0, 0, 0, 2, 0])
         .file(&var("SecureBoot"), [6u8, 0, 0, 0, 0])
         .file("/proc/self/mountinfo", "26 1 253:1 / / rw,noatime shared:1 - ext4 /dev/mapper/system-root rw\n27 26 259:1 / /boot rw,noatime shared:2 - ext3 /dev/nvme0n1p1 rw\n28 27 259:2 / /boot/efi rw,relatime shared:3 - vfat /dev/nvme0n1p2 rw,fmask=0007,dmask=0007\n")
         // fllclean's printf lines, its runs of spaces, no header.
@@ -151,14 +157,18 @@ fn tuxedo(kind: Kind) -> Tree {
         .file("/boot/efi/EFI/tuxedo/mmx64.efi", &mm)
         .file("/boot/efi/EFI/tuxedo/BOOTX64.CSV", "shimx64.efi,tuxedo,,This is the boot entry for tuxedo\n")
         .file("/boot/efi/EFI/tuxedo/grub.cfg", format!("search.fs_uuid {BOOT} root \nset prefix=($root)'/grub'\nconfigfile $prefix/grub.cfg\n"))
+        // The fallback, as fllclean's plain grub-install writes it (shim
+        // as BOOTX64.EFI, fallback.efi, MokManager), and iPXE.efi from
+        // tuxedo-webfai-grub.
+        .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", &shim)
+        .file("/boot/efi/EFI/BOOT/fbx64.efi", vec![4u8; 100])
+        .file("/boot/efi/EFI/BOOT/mmx64.efi", &mm)
+        .file("/boot/efi/EFI/BOOT/iPXE.efi", vec![5u8; 150])
+        .file("/boot/efi/tuxedo/theme.txt", "title-text: \"\"\n")
+        .file("/boot/efi/tuxedo/background.jpg", vec![6u8; 50])
         .file("/proc/sys/kernel/osrelease", format!("{KV}\n"))
         .file("/proc/sys/kernel/hostname", "tuxtest\n")
         .file("/proc/cmdline", format!("BOOT_IMAGE=/vmlinuz-{KV} root=/dev/mapper/system-root ro quiet splash\n"));
-    if kind == Kind::Fallback {
-        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", &shim)
-            .file("/boot/efi/EFI/BOOT/fbx64.efi", vec![4u8; 100])
-            .file("/boot/efi/EFI/BOOT/mmx64.efi", &mm);
-    }
     if kind == Kind::Bs1 {
         t.file(KEYSCRIPT, "#!/bin/sh\n")
             .file("/etc/initramfs-tools/hooks/backshot1", "#!/bin/sh\n")
@@ -171,7 +181,8 @@ fn tuxedo(kind: Kind) -> Tree {
         ("grub-efi-amd64-bin", "2.12-1ubuntu7.3"),
         ("grub-common", "2.12-1ubuntu7.3"),
         ("grub2-common", "2.12-1ubuntu7.3"),
-        ("tuxedo-grub-theme", "1.0.0"),
+        ("tuxedo-grub-theme", "1.2~tux5"),
+        ("tuxedo-webfai-grub", "2.4~tux1"),
         (&format!("linux-image-{KV}") as &str, "7.0.0-113038.38tux1"),
         ("initramfs-tools", "0.142ubuntu25.8"),
         ("cryptsetup", "2:2.7.0-1ubuntu4.2"),
@@ -226,8 +237,9 @@ const INSTALL: &str = "chroot /mnt/bko-target grub-install --target=x86_64-efi -
 
 /// The installer's layout read back: supported by its own ID; LUKS2 as
 /// `crypt_dev_nvme0n1p3` with `luks,discard` and key `none`, the VG
-/// `system` on it, ext3 /boot by its label, the ESP's EFI/tuxedo with no
-/// fallback loader, GRUB through shim from `BootCurrent`.
+/// `system` on it, ext3 /boot by its label, the ESP's EFI/tuxedo and its
+/// fallback loader in EFI/BOOT (shim, not a copy of GRUB) beside iPXE.efi,
+/// GRUB through shim from `BootCurrent`, and both boot entries.
 #[test]
 fn tuxedo_read_back() {
     let v = run(&tuxedo(Kind::Stock), true, FakeRunner::default());
@@ -275,8 +287,25 @@ fn tuxedo_read_back() {
     let esp = v.at(&["boot", "esps", "0"]).unwrap();
     assert_eq!(s(esp, &["mounted_at"]), "/boot/efi");
     let files: Vec<&str> = arr(esp, &["contents", "files"]).iter().map(|f| s(f, &["path"])).collect();
-    assert!(files.contains(&"EFI/tuxedo/shimx64.efi") && !files.iter().any(|f| f.starts_with("EFI/BOOT")), "{files:?}");
-    assert_eq!(s(&v, &["boot", "efi", "entries", "0", "file"]), "\\EFI\\tuxedo\\shimx64.efi");
+    for f in [
+        "EFI/BOOT/BOOTX64.EFI",
+        "EFI/BOOT/fbx64.efi",
+        "EFI/BOOT/iPXE.efi",
+        "EFI/BOOT/mmx64.efi",
+        "EFI/tuxedo/BOOTX64.CSV",
+        "EFI/tuxedo/grub.cfg",
+        "EFI/tuxedo/grubx64.efi",
+        "EFI/tuxedo/mmx64.efi",
+        "EFI/tuxedo/shimx64.efi",
+    ] {
+        assert!(files.contains(&f), "{f} not in {files:?}");
+    }
+    // Shim is the fallback, not a copy of GRUB (nothing to renew by hand).
+    let same = |p: &str| arr(esp, &["contents", "files"]).iter().find(|f| s(f, &["path"]) == p).and_then(|f| f.at(&["same_as"])).and_then(Value::as_str);
+    assert_eq!(same("EFI/BOOT/BOOTX64.EFI"), Some("EFI/tuxedo/shimx64.efi"), "{}", esp.compact());
+    let e: Vec<(&str, &str)> = arr(&v, &["boot", "efi", "entries"]).iter().map(|e| (s(e, &["description"]), s(e, &["file"]))).collect();
+    assert_eq!(e, [("TUXEDO OS", "\\EFI\\tuxedo\\shimx64.efi"), (IPXE, "\\EFI\\BOOT\\iPXE.efi")]);
+    assert_eq!(s(&v, &["boot", "efi", "boot_current"]), "0002");
     assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
 }
 
@@ -284,10 +313,10 @@ fn tuxedo_read_back() {
 /// opened under its own name `crypt_dev_nvme0n1p3` (not the new disk's),
 /// the VG `system` restored on it, ext3 /boot with its label; then
 /// update-initramfs, Ubuntu's grub-install into EFI/tuxedo with no NVRAM
-/// write and, as the source's ESP had no fallback loader, none written
-/// (--no-extra-removable when the restored grub-install's --help lists
-/// it), update-grub (not grub-mkconfig), and the "TUXEDO OS" entry made
-/// again for \EFI\tuxedo\shimx64.efi on partition 2.
+/// write and no removable-path option (Ubuntu's 2.12 renews the fallback
+/// itself, by default, as on the source), no copy of GRUB over the
+/// fallback (it's shim), update-grub (not grub-mkconfig), and both boot
+/// entries made again on partition 2, "TUXEDO OS" last so it's first.
 #[test]
 fn tuxedo_plan() {
     let (_, b) = plan(Kind::Stock, &[]);
@@ -313,78 +342,25 @@ fn tuxedo_plan() {
     let bt = text(&b, Stage::Boot);
     // No swap, so no resume device to keep: update-initramfs as it is.
     let i = bt.find("chroot /mnt/bko-target update-initramfs -u -k all\n").expect(&bt);
-    let probe = format!(
-        "sh -c 'case \"$(chroot /mnt/bko-target grub-install --help 2>&1)\" in *--no-extra-removable*) {INSTALL} --no-extra-removable ;; *) {INSTALL} ;; esac'\n"
-    );
-    let g = bt.find(&probe).expect(&bt);
+    let g = bt.find(&format!("\n{INSTALL}\n")).expect(&bt);
     let cfg = bt.find("chroot /mnt/bko-target env LANG=C update-grub\n").expect(&bt);
+    let ipxe = bt
+        .find(&format!("efibootmgr --quiet --create --disk /dev/nvme1n1 --part 2 --label '{IPXE}' --loader '\\EFI\\BOOT\\iPXE.efi'\n"))
+        .expect(&bt);
     let nvram = bt
         .find("efibootmgr --quiet --create --disk /dev/nvme1n1 --part 2 --label 'TUXEDO OS' --loader '\\EFI\\tuxedo\\shimx64.efi'\n")
         .expect(&bt);
-    assert!(i < g && g < cfg && cfg < nvram, "{bt}");
-    assert_eq!(bt.matches("efibootmgr --quiet --create").count(), 1, "{bt}");
+    assert!(i < g && g < cfg && cfg < ipxe && ipxe < nvram, "{bt}");
+    assert_eq!(bt.matches("efibootmgr --quiet --create").count(), 2, "{bt}");
+    assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
     assert!(
-        !bt.contains(&format!("\n{INSTALL}\n"))
-            && !bt.contains("grub-mkconfig")
+        !bt.contains("grub-mkconfig")
             && !bt.contains("--removable")
-            && !bt.contains("--force-extra-removable")
+            && !bt.contains("extra-removable")
             && !bt.lines().any(|l| !l.starts_with('#') && l.contains("EFI/BOOT"))
             && !bt.contains("dracut"),
         "{bt}"
     );
-}
-
-/// The probe's script, run by sh with a fake chroot over fake grub-installs:
-/// Ubuntu's (its --help lists --no-extra-removable, and it writes the
-/// fallback path unless told not to) writes none; Debian's (no such
-/// option) runs as it is.
-#[test]
-fn tuxedo_no_extra_removable_script_runs() {
-    let (_, b) = plan(Kind::Stock, &[]);
-    let cmd = b
-        .stage(Stage::Boot)
-        .iter()
-        .find(|c| c.argv.len() == 3 && c.argv[2].starts_with("case \"$(chroot"))
-        .expect("the script")
-        .argv[2]
-        .clone();
-    let dir = crate::testutil::TempDir::new("tuxrm");
-    let root = dir.path().to_str().unwrap().to_string();
-    let bin = format!("{root}/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    // chroot T CMD ARGS: runs T's fake CMD (only grub-install here).
-    std::fs::write(format!("{bin}/chroot"), format!("#!/bin/sh\nshift\nexec \"{root}/$@\"\n")).unwrap();
-    let run = |help: &str| -> (String, bool) {
-        let t = format!("{root}/mnt/bko-target");
-        let _ = std::fs::remove_dir_all(&t);
-        std::fs::create_dir_all(format!("{t}/boot/efi")).unwrap();
-        let gi = format!("{root}/grub-install");
-        std::fs::write(
-            &gi,
-            format!("#!/bin/sh\nT={t}\nif [ \"$1\" = --help ]; then echo '{help}'; exit 0; fi\necho \"$@\" > {root}/args\nmkdir -p $T/boot/efi/EFI/tuxedo\necho shim > $T/boot/efi/EFI/tuxedo/shimx64.efi\ncase \"$*\" in *--no-extra-removable*) ;; *) mkdir -p $T/boot/efi/EFI/BOOT; cp $T/boot/efi/EFI/tuxedo/shimx64.efi $T/boot/efi/EFI/BOOT/BOOTX64.EFI;; esac\n"),
-        )
-        .unwrap();
-        for f in [&gi, &format!("{bin}/chroot")] {
-            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        }
-        // The plan's paths are /mnt/bko-target's: run it with them under root.
-        let script = cmd.replace("/mnt/bko-target", &t);
-        let o = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .env("PATH", format!("{bin}:/usr/bin:/bin"))
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{o:?}");
-        (
-            std::fs::read_to_string(format!("{root}/args")).unwrap(),
-            std::path::Path::new(&format!("{t}/boot/efi/EFI/BOOT/BOOTX64.EFI")).exists(),
-        )
-    };
-    let (args, fallback) = run("      --no-extra-removable   Do not install bootloader code to the removable media path.");
-    assert!(args.trim_end().ends_with("--bootloader-id=tuxedo --no-nvram --no-extra-removable") && !fallback, "{args}");
-    let (args, _) = run("      --force-extra-removable  force installation to the removable media path also");
-    assert!(args.trim_end().ends_with("--bootloader-id=tuxedo --no-nvram"), "{args}");
 }
 
 /// After `BackShot1`'s bs1-adopt (family D): the keyscript on the crypttab
@@ -418,21 +394,26 @@ fn tuxedo_backshot1_keyscript() {
     assert!(!bt.contains("luksAddKey") && !bt.contains("luksRemoveKey") && !bt.contains(KEYSCRIPT), "{bt}");
 }
 
-/// With a fallback loader on the source's ESP (shim at EFI/BOOT): Ubuntu's
-/// grub-install as on Ubuntu, which renews it; nothing told not to.  With
-/// --removable on the stock layout: the fallback asked for, by the
-/// restored grub-install's own option (Ubuntu's writes it by default).
+/// The fallback is kept and renewed exactly as on Ubuntu's own sources
+/// with one: the same dump read as Ubuntu 24.04 plans the same boot stage
+/// (the bootloader ID comes from NVRAM either way).  With --removable: the
+/// fallback asked for by the restored grub-install's own option (Ubuntu's
+/// --no-extra-removable in its --help: written by default), as on Ubuntu.
 #[test]
-fn tuxedo_fallback_and_removable() {
-    let (_, b) = plan(Kind::Fallback, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(&b, Stage::Boot);
-    assert!(bt.contains(&format!("\n{INSTALL}\n")) && !bt.contains("extra-removable"), "{bt}");
+fn tuxedo_fallback_as_ubuntu() {
+    let (v, b) = plan(Kind::Stock, &[]);
+    let mut u = v.clone();
+    set_at(&mut u, &["os", "id"], Value::Str("ubuntu".into()));
+    let ub = plan_of(&u, &[]).unwrap();
+    assert!(ub.problems.is_empty(), "{:?}", ub.problems);
+    assert_eq!(text(&b, Stage::Boot), text(&ub, Stage::Boot));
     let (_, b) = plan(Kind::Stock, &["--removable"]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let bt = text(&b, Stage::Boot);
     assert!(bt.contains(&format!("*--no-extra-removable*) {INSTALL} ;; ")), "{bt}");
     assert_eq!(bt.matches("grub-install --help").count(), 1, "{bt}");
+    let ub = plan_of(&u, &["--removable"]).unwrap();
+    assert_eq!(bt, text(&ub, Stage::Boot));
 }
 
 /// Refused: a TUXEDO OS that isn't 24.04 (22.04's TUXEDO OS 2/3, a 26.04),

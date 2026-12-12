@@ -455,6 +455,7 @@ pub type Write = (u64, Vec<u8>, &'static str);
 fn areas(v: &Value) -> Option<&Value> {
     of(v)
         .or_else(|| super::tinyhat::of(v))
+        .or_else(|| super::easyos::of(v))
         .and_then(|x| x.get("boot_areas"))
         .filter(|a| !a.is_null())
 }

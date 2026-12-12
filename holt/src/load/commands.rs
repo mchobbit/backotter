@@ -6373,6 +6373,7 @@ impl Builder<'_> {
         let fstab = if super::snapcore::of(&self.layout.v).is_some()
             || super::tinyhat::of(&self.layout.v).is_some()
             || super::puppy::of(&self.layout.v).is_some()
+            || super::easyos::of(&self.layout.v).is_some()
             || own_fstab.is_some()
         {
             &[][..]
@@ -6682,6 +6683,13 @@ impl Builder<'_> {
             let extra = self.puppy_mounts(pp);
             ms.extend(extra);
         }
+        // EasyOS (load/easyos.rs): the working partition and the FAT at the
+        // backup's tree; no fstab of its own and no `/`.
+        let easyos = super::easyos::of(&self.layout.v).cloned();
+        if let Some(e) = &easyos {
+            let extra = self.easyos_mounts(e);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6692,7 +6700,12 @@ impl Builder<'_> {
         // docs/design/stick-stacks.md D9): those a stick backup has under
         // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
         // line mounts.  Not where the system's own module has the tree.
-        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() && puppy.is_none() {
+        if own_fstab.is_none()
+            && snapcore.is_none()
+            && tinyhat.is_none()
+            && puppy.is_none()
+            && easyos.is_none()
+        {
             let extra = self.tree_esp_mounts();
             ms.extend(extra);
             let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
@@ -6707,6 +6720,7 @@ impl Builder<'_> {
             && snapcore.is_none()
             && tinyhat.is_none()
             && puppy.is_none()
+            && easyos.is_none()
         {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
@@ -6747,6 +6761,11 @@ impl Builder<'_> {
                 self.puppy_restore_globs()
                     .iter()
                     .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
+            );
+            v.extend(
+                self.easyos_restore_globs()
+                    .iter()
+                    .map(|g| Cmd::note(format!("EasyOS: leave out {} too (its .session/tempwork restored empty: overlayfs's work directory)", g.trim_start_matches('!')))),
             );
             return v;
         };
@@ -6814,8 +6833,12 @@ impl Builder<'_> {
             .map(str::to_string)
             .collect();
         let raw_globs = self.raw_globs();
-        // Puppy (load/puppy.rs): the save folder's work/ restored empty.
-        let puppy_globs = self.puppy_restore_globs();
+        // Puppy (load/puppy.rs): the save folder's work/ restored empty;
+        // EasyOS (load/easyos.rs): its .session/tempwork likewise.
+        let easyos_globs = self.easyos_restore_globs();
+        let easyos_scratch = !easyos_globs.is_empty();
+        let mut puppy_globs = self.puppy_restore_globs();
+        puppy_globs.extend(easyos_globs);
         // The backup tool's own files in the snapshot, never put in the
         // tree, whatever the layout given says: the copies of the LUKS2
         // headers a dump kept (luksfetch.rs: key material, fetched by
@@ -6950,7 +6973,9 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_puppy {
+                let base = if only_puppy && easyos_scratch {
+                    "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
+                } else if only_puppy {
                     "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
                 } else if only_raw {
                     match (
@@ -7473,6 +7498,9 @@ impl Builder<'_> {
         }
         if let Some(pp) = super::puppy::of(&self.layout.v) {
             return self.puppy_boot(&pp.clone());
+        }
+        if let Some(e) = super::easyos::of(&self.layout.v) {
+            return self.easyos_boot(&e.clone());
         }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
@@ -8407,6 +8435,8 @@ impl Builder<'_> {
             Some("tinyhat")
         } else if super::puppy::of(&self.layout.v).is_some() {
             Some("puppy")
+        } else if super::easyos::of(&self.layout.v).is_some() {
+            Some("easyos")
         } else {
             None
         };

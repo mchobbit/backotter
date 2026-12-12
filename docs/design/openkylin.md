@@ -210,7 +210,16 @@ command line or `enable-swapfile` (:625-632).
 - `27generate-fstab`: `genfstab -p -U /sysroot >/etc/fstab` (:29), cdrom
   lines removed, `/backup` `noauto` (:44-47), `UUID=<data> /data none
   rw,relatime 0 0` (:55-57), `/data/home` and `/data/root` bound on `/home`
-  and `/root` (:60-65).
+  and `/root` (:60-65). genfstab is the ISO's `in_chroot/genfstab`
+  (arch-install-scripts'): each mount under `/sysroot` (findmnt -R) and
+  each swap in `/proc/swaps`, the source by `write_source`, which asks
+  `lsblk -rno UUID` and `LABEL` (lsblk reads them from udev's database,
+  `/run/udev/data`, not by probing) and falls back to the device path when
+  lsblk says nothing. A swap shown as `/dev/dm-N` is first named by its
+  `/sys/class/block/dm-N/dm/name` (`/dev/mapper/kylin--vg-swap`); any other
+  path goes to write_source as it is. Every swap listed is written, with
+  `pri=N` when its priority is not negative. 27generate-fstab's own `/data`
+  UUID is `lsblk -o UUID` of `part-data` too.
 - `30update-initramfs`: `apt purge -y casper`, `update-initramfs -u`
   (ostree-aware in the commit: the image goes under
   `/boot/ostree/openkylin-<bootcsum>/`), `update-grub`, then
@@ -523,30 +532,41 @@ them. In order:
    `cfg_keys_ok`. No `virtual-machine` key: the layout is always the
    bare-metal one. The secrets reach the file from their files, never from
    a command line.
-6. Three jobs of its own among the installer's (none holds a secret):
+6. Four jobs of its own among the installer's (none holds a secret):
    `prepare/11zz-bko-scrub` deletes `encryptyPWD` from both copies of the
-   config right after 10partition-efi; `in_chroot/22zz-bko-scrub` deletes
-   `password` from the new root's copy after 21setup-user;
+   config right after 10partition-efi; `prepare/20zz-bko-udev` binds the
+   live root's `/run/udev` on the new root's right after 20setup-chroot
+   (above, "The fstab a live session writes");
+   `in_chroot/22zz-bko-scrub` deletes `password` from the new root's copy
+   after 21setup-user;
    `in_chroot/98zz-bko-backshot1` adds BackShot1's sshd, root's key, the
    fixed host key, `PermitRootLogin prohibit-password`, and enables ssh and
    avahi-daemon. openssh-server comes from openKylin's archive (the sources
    `.kylin-post-actions` gives the installed system; lists and debs in the
-   live `/run`). The script checks their places in the glob order.
-7. The erase (Kubuntu's), then `bash z.sh`, with `af_alg_restrict` at 0
-   for its run only and put back as soon as it returns.
+   live `/run`). The script checks that each sits right between the two
+   scripts it belongs between (`job_placed`).
+7. The erase (Kubuntu's); the rescue's own swaps off (`host_swaps_off`);
+   then `bash z.sh` in a mount namespace whose root is the live root
+   (`live_pivot`), with `af_alg_restrict` at 0 for its run only and put
+   back as soon as it returns; what z.sh left running in its namespace
+   stopped (so the namespace and its mounts go), `/proc/swaps` logged, the
+   rescue's swaps on again.
 8. Checks of what it made: parted's table, LUKS2 with the cipher and key
    size, the passphrase opens it (by the rescue's cryptsetup), the LV
    sizes against `layout_mib`, every file system's type and label, then a
    read-only view (the root LV, the deployment with `etc-lower` and
    `usr-lower` over its `/etc` and `/usr`):
-   os-release, hostname, crypttab's line, fstab's mounts, the user, sshd
-   and its config, the host key, root's key on DATA, ssh and avahi enabled.
+   os-release, hostname, crypttab's line, fstab's eight lines with their
+   UUIDs (`fstab_ok`, above), the user, sshd and its config, the host key,
+   root's key on DATA, ssh and avahi enabled.
    No secret in any file of the root LV (but the ostree objects and the
    deployments' `/usr`), DATA, /boot, the ESP or backup. The NVRAM entry
    `\EFI\openkylin\grubx64.efi`, first in BootOrder.
-9. The teardown: swap off, `kylin-vg` deactivated, the mapping closed, the
-   chroot's processes stopped and its mounts gone. Logs (secrets filtered
-   out) in `/var/log/bko-openkylin-install/` on the rescue.
+9. The teardown: the checks' mounts, the disk's swaps off (by kernel name),
+   `kylin-vg` deactivated, the mapping closed, the live root's processes
+   stopped and its mounts gone; the EXIT trap does the same on a failure.
+   Logs (secrets filtered out) in `/var/log/bko-openkylin-install/` on the
+   rescue.
    `af_alg_restrict` checked once more against the value read at the
    start. It prints
    `BKO-OPENKYLIN-INSTALL-OK`.
@@ -562,14 +582,139 @@ them. In order:
 - The BackShot1 job (packages and files the GUI's install doesn't have).
 - No VM test: always the bare-metal layout, so the rehearsal's VM gets the
   A100's layout, backup LV included.
+- The udev job (`/run/udev` bound into the new root, which a live
+  session's `/run` carries by itself), and the rescue's own swaps off while
+  z.sh runs (a live session has none). z.sh runs with the live root as its
+  mount namespace's root (pivot_root), as in a live session, not in a
+  chroot.
 - `LC_ALL=C.UTF-8` in the installer's environment, not the live session's
   `zh_CN` locale (no script on this path parses translated output; the
   glob order is the same).
-- The installer's side effects on the machine running it: `swapoff -a`,
+- The installer's side effects on the machine running it: `swapoff -a`
+  (nothing left to take off: the bootstrap took the rescue's off already),
   `hwclock -w`, the NVRAM entry, os-prober in update-grub (grub.cfg may list
   the rescue stick's system, as the GUI's install lists other disks').
 - The jobs' files stay in the new system's copies of the installer's
   directory and `/var/tmp/k-i/`, beside the installer's own.
+
+### The fstab a live session writes
+
+In a live session, udevd runs in the live root, its database is a
+directory of the live `/run`, and 20setup-chroot's `mount --bind /run`
+carries it into the new root, so genfstab's lsblk finds every UUID.
+13mount-target's `swapon` runs in the live root, whose `/dev` is at its
+namespace's root, so `/proc/swaps` says `/dev/dm-4`. casper's 13swap turns
+on only swap partitions of `/dev/[hsv]d*`, and the squashfs has no zram
+generator or other swap service (checked: no zram-generator, no
+zram-config, no systemd-zram-setup; only util-linux's zramctl), so the
+target's swap LV is the only swap. 27generate-fstab then writes (spacing
+aside; the `#` lines are write_source's comments):
+
+```
+# /dev/mapper/kylin--vg-root LABEL=SYSROOT
+UUID=<root LV>   /          ext4  rw,relatime  0 1
+# /dev/nvme0n1p2 LABEL=SYSBOOT
+UUID=<p2>        /boot      ext4  rw,relatime  0 0
+# /dev/nvme0n1p1 LABEL=ESP
+UUID=<p1>        /boot/efi  vfat  rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro  0 0
+# /dev/mapper/kylin--vg-backup LABEL=KYLIN-BACKUP
+UUID=<backup LV> /backup    ext4  noauto  0 0
+# /dev/mapper/kylin--vg-swap LABEL=SWAP
+UUID=<swap LV>   none       swap  defaults  0 0
+UUID=<data LV>   /data      none  rw,relatime  0 0
+/data/home       /home      none  defaults,bind  0 0
+/data/root       /root      none  defaults,bind  0 0
+```
+
+`fstab_ok` wants exactly these eight lines with the UUIDs the rescue's blkid
+reads from the volumes (options checked only for `/backup`, `/data` and the
+binds; `/` must have pass 1).
+
+Rehearsal six (84db6254) ran z.sh to exit 0 and wrote instead, all three
+faults from the bootstrap's environment, none from the installer:
+
+```
+/dev/mapper/kylin--vg-root / ext4 rw,relatime 0 1
+/dev/nvme0n1p2 /boot ext4 rw,relatime 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime,fmask=0022,... 0 0
+/dev/mapper/kylin--vg-backup /backup ext4 noauto 0 0
+/run/bko-openkylin/live/dev/dm-4 none swap defaults 0 0
+/dev/zram0 none swap defaults,pri=100 0 0
+UUID= /data none rw,relatime 0 0
+/data/home /home none defaults,bind 0 0
+/data/root /root none defaults,bind 0 0
+```
+
+- **The swap's path.** 18setup-swapfile returns (no swap file): the swap
+  LV is 13mount-target's `swapon /dev/mapper/kylin--vg-swap`, sourced by
+  z.sh in the live root, outside the new root's chroot. z.sh ran under
+  `chroot $L`, so swapon opened `dm-4` through the live root's `/dev`, a
+  mount at `/run/bko-openkylin/live/dev` of the rescue's namespace.
+  `/proc/swaps` prints that path with d_path, relative to the reader's
+  root, or from the namespace's root when the path is outside the reader's
+  root. genfstab read it in the new root's chroot, outside of which the
+  swap's `/dev` lies, so it got `/run/bko-openkylin/live/dev/dm-4`, which
+  is not `/dev/dm-N`, and lsblk on it found nothing. Fix: z.sh runs under
+  `live_pivot`: `unshare --mount --propagation private`, `pivot_root` into
+  the live root, the rescue's tree detached (`umount -l`), then `env -i`
+  as `live` gives. The live root's `/dev` is then at its namespace's root
+  and `/proc/swaps` says `/dev/dm-4`, as in a live session (checked by
+  experiment in a user namespace: an fd opened that way reads `/dev/null`
+  from a chroot below, and the long path after a chroot; the unit test
+  does the same). Seen from the rescue it is `/dev/dm-4` while the
+  namespace lives and `/dm-4` once it is gone (the swap keeps the detached
+  `/dev` mount alive), which is why the teardown finds the disk's swaps by
+  kernel name (`swaps_on`), not by path. The installer's scripts are
+  unchanged.
+- **The rescue's zram0.** The rescue's swap is zram-generator's
+  `dev-zram0.swap` (priority 100). 00umount's `swapoff -a` ran in the live
+  root and should have taken it off, but it was on again when genfstab read
+  `/proc/swaps`, and at the rescue's shutdown. Why is not known: a bare
+  swapoff makes systemd stop zram-generator's units, which reset the device
+  (linuxlite-bootstrap.sh's first rehearsal), and something during z.sh
+  started it again. Fix: as linuxlite-bootstrap.sh does, the bootstrap
+  takes every swap of the rescue's off before z.sh, a unit's through
+  `systemctl stop`, a bare one by swapoff, logs each (`host_swaps_off`),
+  and puts them back as soon as z.sh returns (`host_swaps_back`; the EXIT
+  trap too). host_swaps_back says loudly if one is on again before it
+  restarts it (it came back during z.sh), and the bootstrap logs
+  `/proc/swaps` as z.sh left it.
+- **No UUIDs.** genfstab and 27generate-fstab take UUIDs from lsblk, and
+  lsblk takes them from udev's database (inferred from lsblk's source and
+  from rehearsal six, where no lsblk in the chroot found one: lsblk
+  probes with libblkid only when udev doesn't know the device at all, and
+  udev knows it from sysfs even with no database entry). The live root's
+  `/run` is the bootstrap's tmpfs with the rescue's `/run/udev` bound on
+  it, and 20setup-chroot's `mount --bind /run` (not `--rbind`) left that
+  bind out of the new root: its `/run/udev` was an empty directory, so
+  every lsblk in the chroot said nothing. All the genfstab lines fell back
+  to device paths (no `# ... LABEL=` comments either), and /data's line
+  got `UUID=`. `/dev/disk/by-uuid` was there (the shared devtmpfs); a
+  `udevadm trigger` would not help (the rescue's database had the UUIDs).
+  A live install writes UUIDs on all those lines, no `/dev/mapper` path.
+  Fix: the job `prepare/20zz-bko-udev`, right after 20setup-chroot, binds
+  the live root's `/run/udev` on the new root's. umount_all's lazy
+  unmount of `/kylin-sysroot` takes it with the rest.
+
+The fourth fault was the bootstrap's: the teardown didn't close the disk
+("Logical volume kylin-vg/root contains a filesystem in use", "Can't
+deactivate volume group "kylin-vg" with 3 open logical volume(s)", "Device
+nvme0n1p3_crypt is still in use"). The swap LV was already off: the check
+step's swapoff ran before the fstab check and didn't fail; with the swap on,
+four LVs would have been open; and the rescue's shutdown deactivated four
+swap units, by their names (inferred) all zram0's: `/dev/zram0`, its
+by-label, by-uuid and by-diskseq links.
+The three open LVs were root, data and backup, mounted read-only under
+`$W/check` for the checks: `umount_checks` ran `umount -R $W/check`, and
+`umount -R` takes only a mount point, which `$W/check` was not, so it did
+nothing. Fixes: `$W/check` is a tmpfs of its own; the EXIT trap stops the
+live root's processes first (those in z.sh's namespace, by its id and its
+overlay root: their root reads `/` from the rescue), then unmounts the
+checks, then `close_disk`: every swap on a device of the disk off (by
+kernel name, so the rescue's zram0 is left alone), `vgchange -an kylin-vg`,
+`cryptsetup close`; after the teardown's unmounts it tries the disk once
+more with the rescue's tools if the mapping is still open, then the
+rescue's swaps go back on.
 
 ## Rehearsal (QEMU, on a KVM host)
 
@@ -627,8 +772,11 @@ no leak).
 - 00umount's `sudo -u openkylin gsettings set ...` runs under z.sh's
   `set -e` with no session bus; in the GUI's run sudo drops the bus too, so
   whatever it does there it does here. The rehearsal will say.
-- `genfstab -p -U /sysroot`'s exact lines (fstab_ok checks the mounts, not
-  the bytes).
+- That the rescue's udev database has every UUID genfstab asks for (as a
+  live session's would) by the time 27generate-fstab runs; fstab_ok fails
+  if not. Why zram0 came back during rehearsal six's z.sh (above).
+- `genfstab -p -U /sysroot`'s exact bytes (fstab_ok checks each line's
+  fields, not the spacing or the comments).
 - How kylin's boot stacks `etc-lower` and `etc-upper` (the script's view
   puts `etc-lower` over the deployment's `/etc`).
 - `/run/ostree-booted` on the booted system (above).

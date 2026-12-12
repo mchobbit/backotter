@@ -4,10 +4,13 @@
 # does a full-disk install ("Full install") with "Full disk encryption"
 # ticked, for BackShot1 (docs/design/openkylin.md).  The installer itself
 # does the work: its driver scripts/z.sh and every prepare, in_chroot and
-# after script, run unchanged in a chroot of the ISO's live root (the
-# squashfs under a tmpfs overlay), as its GUI runs them (/bin/bash z.sh in
-# /usr/share/kylin-os-installer/scripts).  What the GUI does before that is
-# done here: its edits of the preseeded config, /var/log/installer/
+# after script, run unchanged in the ISO's live root (the squashfs under a
+# tmpfs overlay), as its GUI runs them (/bin/bash z.sh in
+# /usr/share/kylin-os-installer/scripts).  z.sh runs in a mount namespace of
+# its own whose root is the live root (live_pivot: pivot_root, not chroot),
+# so that what the kernel shows it is what a live session sees: /proc/swaps
+# names the swap LV /dev/dm-N, as genfstab needs.  What the GUI does before
+# that is done here: its edits of the preseeded config, /var/log/installer/
 # ky-installer.cfg (gui_cfg).  As root, on the rescue:
 #
 #   openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME
@@ -71,6 +74,14 @@
 #                               never reaches the target: the installer copies
 #                               its whole config to the target's /tmp (=
 #                               /var/tmp) and never deletes it there
+#   prepare/20zz-bko-udev       binds the live root's /run/udev (the rescue's
+#                               udev database) on the new root's, which
+#                               20setup-chroot's mount --bind /run leaves
+#                               out: a live session's /run/udev is a
+#                               directory of its /run, so lsblk there reads
+#                               the UUIDs genfstab -U and 27generate-fstab
+#                               write (without it every fstab source is a
+#                               device path and /data's UUID= is empty)
 #   in_chroot/22zz-bko-scrub    deletes the user's password from that copy
 #                               after 21setup-user (its bytes were written
 #                               to the root LV, inside LUKS, by the copy)
@@ -85,8 +96,14 @@
 #                               prohibit-password, ssh and avahi-daemon
 #                               enabled.  Needs the network.
 #
+# The rescue's own swaps (its zram0) are off while z.sh runs and on again as
+# soon as it returns (host_swaps_off, host_swaps_back): a live session has no
+# swap of its own (no zram generator in the squashfs; casper's 13swap takes
+# only swap partitions of /dev/[hsv]d*), so genfstab, which writes every swap
+# in /proc/swaps, must see only the target's.
+#
 # The installer's own side effects on the machine that runs it (in its
-# scripts): swapoff -a (00umount: the rescue's own swap too), dmsetup remove
+# scripts): swapoff -a (00umount; the rescue's are off already), dmsetup remove
 # of every device-mapper device (z.sh do_os_prober; refused below unless there
 # is none), hwclock -w (00setup-timezone), grub-install's NVRAM entry, and
 # os-prober in update-grub (it may list the stick's system in grub.cfg).  The
@@ -144,6 +161,11 @@ AF_ALG_SYSCTL=/proc/sys/crypto/af_alg_restrict
 ARCHIVE="http://archive.build.openkylin.top/openkylin/"
 KEYRING=/usr/share/keyrings/openkylin-archive-keyring.gpg
 W=/run/bko-openkylin
+# Where live_pivot puts the rescue's root for the moment it takes to detach
+# it (in the live root's /run tmpfs, removed at once).
+PIVOT_OLD=/run/bko-pivot
+PROC_SWAPS=/proc/swaps
+HOST_SWAPS=()
 USAGE="usage: openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
 
 die() { echo "openkylin-bootstrap: $*" >&2; exit 1; }
@@ -436,21 +458,117 @@ map_name() {
 # crypttab_line DISK PARTUUID: the line 10partition-efi writes for p3.
 crypttab_line() { echo "$(map_name "$1") PARTUUID=$2 none luks"; }
 
-# fstab_ok: the installed fstab (stdin) has 27generate-fstab's mounts: /,
-# /boot, /boot/efi and a swap (genfstab -U of /sysroot), /backup noauto if
-# there, /data (none, rw,relatime), /home and /root bound from /data.
+# fstab_ok ROOT BOOT ESP BACKUP SWAP DATA: the installed fstab (stdin) is
+# 27generate-fstab's as a live session writes it, with these UUIDs (the root
+# LV's, p2's, p1's, the backup, swap and data LVs'): genfstab -p -U
+# /sysroot's lines, every source UUID= (lsblk's, from udev's database; the
+# "# <device> LABEL=<label>" comment above each is not read), for / (ext4,
+# pass 1), /boot (ext4), /boot/efi (vfat), /backup (ext4, made "noauto 0 0"
+# by its sed) and one swap ("none swap defaults": the swap LV, /dev/dm-N in
+# /proc/swaps, named by its /dev/mapper name, then by UUID); then the /data
+# line (the data LV's UUID, none, rw,relatime) and /home and /root bound
+# from /data.  Nothing else: no device path (lsblk found no UUID), no empty
+# UUID=, no second swap (the rescue's zram0, pri=100), no swap by a path.
 fstab_ok() {
-    awk '$1 !~ /^#/ && NF >= 4 {
-            if ($2 == "/" && $3 == "ext4") r++
-            if ($2 == "/boot" && $3 == "ext4") b++
-            if ($2 == "/boot/efi" && $3 == "vfat") e++
-            if ($3 == "swap") s++
-            if ($2 == "/backup" && $4 != "noauto") bad++
-            if ($2 == "/data" && $1 ~ /^UUID=/ && $3 == "none" && $4 == "rw,relatime") d++
-            if ($1 == "/data/home" && $2 == "/home" && $4 == "defaults,bind") h++
-            if ($1 == "/data/root" && $2 == "/root" && $4 == "defaults,bind") o++
-         }
-         END { exit !(r == 1 && b == 1 && e == 1 && s == 1 && d == 1 && h == 1 && o == 1 && !bad) }'
+    (($# == 6)) && [[ -n $1 && -n $2 && -n $3 && -n $4 && -n $5 && -n $6 ]] || return 1
+    awk -v root="UUID=$1" -v boot="UUID=$2" -v esp="UUID=$3" -v backup="UUID=$4" -v swap="UUID=$5" -v data="UUID=$6" '
+        /^[ \t]*(#|$)/ { next }
+        $1 == root && $2 == "/" && $3 == "ext4" && $6 == "1" { r++; next }
+        $1 == boot && $2 == "/boot" && $3 == "ext4" { b++; next }
+        $1 == esp && $2 == "/boot/efi" && $3 == "vfat" { e++; next }
+        $1 == backup && $2 == "/backup" && $3 == "ext4" && $4 == "noauto" { k++; next }
+        $1 == swap && $2 == "none" && $3 == "swap" && $4 == "defaults" { s++; next }
+        $1 == data && $2 == "/data" && $3 == "none" && $4 == "rw,relatime" { d++; next }
+        $1 == "/data/home" && $2 == "/home" && $3 == "none" && $4 == "defaults,bind" { h++; next }
+        $1 == "/data/root" && $2 == "/root" && $3 == "none" && $4 == "defaults,bind" { o++; next }
+        { bad++ }
+        END { exit !(r == 1 && b == 1 && e == 1 && k == 1 && s == 1 && d == 1 && h == 1 && o == 1 && !bad) }'
+}
+
+# swaps_on KNAMES: the active swap partitions in /proc/swaps (stdin) on one
+# of the block devices KNAMES (kernel names, as lsblk -lnro KNAME gives
+# them: the disk, its partitions, the LUKS mapping, the LVs), as /dev/KNAME,
+# the rescue's own path for swapoff (which finds the swap by its device, not
+# by the path).  /proc/swaps prints the path swapon opened as the reader's
+# root sees it, or from its mount namespace's root when that path is
+# outside it: /dev/dm-4 from a live session (and from z.sh's namespace,
+# live_pivot), /run/bko-openkylin/live/dev/dm-4 for a swapon chrooted into
+# the live root (rehearsal six), /dm-4 once z.sh's namespace is gone (the
+# swap keeps its /dev mount alive, detached).  So the kernel name is the
+# path's last component, after its symlinks where it still resolves to a
+# block device.
+swaps_on() {
+    local s t n k
+    while read -r s t _; do
+        [[ $t == partition && $s == /* ]] || continue
+        n=$(readlink -f -- "$s" 2>/dev/null) && [[ -b $n ]] || n=$s
+        k=${n##*/}
+        if [[ " ${1//$'\n'/ } " == *" $k "* ]]; then echo "/dev/$k"; fi
+    done
+    return 0
+}
+
+# swap_unit DEV: the active systemd swap unit that has DEV on (the rescue's
+# zram0 is systemd-zram-generator's dev-zram0.swap), or nothing.
+swap_unit() {
+    local u
+    command -v systemctl >/dev/null && command -v systemd-escape >/dev/null || return 1
+    u=$(systemd-escape -p --suffix=swap "$1" 2>/dev/null) || return 1
+    [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
+    printf '%s\n' "$u"
+}
+# host_swaps_off SWAPS: the rescue's own swaps (every one in SWAPS, its
+# /proc/swaps, taken before z.sh: the disk has none then) off while z.sh
+# runs, each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for
+# none).  A live session has no swap of its own, and genfstab writes every
+# swap in /proc/swaps into the new fstab (rehearsal six: "/dev/zram0 none
+# swap defaults,pri=100").  A swap a systemd unit holds goes off through
+# systemctl: zram-generator's systemd-zram-setup@zram0.service is BindsTo=
+# dev-zram0.swap, so a bare swapoff makes systemd stop it, and its ExecStop
+# resets the device (linuxlite-bootstrap.sh's first rehearsal).
+host_swaps_off() {
+    local s t prio u
+    while read -r s t _ _ prio; do
+        [[ $s == /* ]] || continue
+        if u=$(swap_unit "$s"); then
+            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+        else
+            u=-
+            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
+        fi
+        HOST_SWAPS+=("$s $prio $u")
+        echo "the rescue's swap $s is off while z.sh runs (priority $prio$([[ $u == - ]] || echo ", $u")): a live session has none"
+    done < <(tail -n +2 "$1")
+}
+# host_swaps_back: the rescue's own swaps on again: a unit's through
+# systemctl start (zram-generator sets zram0 up anew, and the unit's
+# Priority= applies), a bare one by swapon with the priority it had.  One
+# that is on already came back during z.sh, which is said (its line would be
+# in the new fstab).  Only warns: run after z.sh and by the EXIT trap.
+host_swaps_back() {
+    local r s prio u now
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s prio u <<<"$r"
+        if awk -v d="$s" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS"; then
+            echo "!!! the rescue's swap $s was on again before it was turned back on (something started it while z.sh ran)" >&2
+        elif [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
+        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        fi
+        now=$(awk -v d="$s" '$1 == d { print $5 }' "$PROC_SWAPS")
+        if [[ -z $now ]]; then echo "the rescue's swap $s isn't on again" >&2
+        elif (( prio >= 0 && now != prio )); then echo "the rescue's swap $s is on again with priority $now, not $prio" >&2
+        else echo "the rescue's swap $s is on again (priority $now)"
+        fi
+    done
+    HOST_SWAPS=()
+}
+
+# job_placed AFTER JOB BEFORE: JOB comes right after AFTER and right before
+# BEFORE in a stage's directory (stdin: its files in run_scripts_dir's glob
+# order, one per line).
+job_placed() {
+    awk -v a="$1" -v j="$2" -v b="$3" '{ i[$0] = NR } END { exit !(i[a] && i[j] == i[a] + 1 && i[b] == i[j] + 1) }'
 }
 
 
@@ -542,6 +660,22 @@ sed -i '/^encryptyPWD=/d' /tmp/ky-installer.cfg /var/log/installer/ky-installer.
 unset PASSWORD
 EOF
 }
+job_udev() {
+    cat <<'EOF'
+#!/bin/bash
+# BackOtter's openkylin-bootstrap.sh, not the installer's: udev's database
+# in the new root's /run, as a live session has it there.  20setup-chroot
+# binds the live root's /run on the new root's without the mounts below it
+# (mount --bind, not --rbind).  A live session's /run/udev is a directory of
+# that /run; here it is the rescue's /run/udev bound in (the rescue's udevd
+# is the one running), so it is bound once more.  lsblk reads UUIDs and
+# labels from it: genfstab -U's sources and 27generate-fstab's /data UUID.
+bko_root=$(get_value new-root)
+mountpoint -q "$bko_root/run"
+mount --bind /run/udev "$bko_root/run/udev"
+unset bko_root
+EOF
+}
 job_scrub_password() {
     cat <<'EOF'
 #!/bin/bash
@@ -599,7 +733,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot unshare pivot_root losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate swapon swapoff; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 cmdline_ok </proc/cmdline || die "the kernel command line has a word that switches the installer's scripts into another mode: $(cat /proc/cmdline)"
@@ -676,14 +810,38 @@ check_passphrase "$PWFILE"
 
 # --- The live system: the squashfs under a tmpfs, chrooted into ------------------------
 # $W is a private tmpfs: nothing mounted below it reaches other mount
-# namespaces.  The installer's /target and /kylin-sysroot are mounted inside
-# the live root, so they are below it too.
+# namespaces.  The installer's /target and /kylin-sysroot are mounted in
+# z.sh's own namespace (live_pivot), which goes when its last process does.
+# in_chroot_procs: the processes in the live root, by chroot (live, their
+# root under $W) or in z.sh's mount namespace (live_pivot; their root reads
+# "/" from here): that namespace's id, in $W/z-ns, and its root the live
+# root's overlay (a dead namespace's id may be given to another).
 in_chroot_procs() {
-    local p r
+    local p r ns=
+    [[ -s $W/z-ns ]] && ns=$(cat "$W/z-ns" 2>/dev/null)
     for p in /proc/[0-9]*; do
         r=$(readlink "$p/root" 2>/dev/null) || continue
-        [[ $r == "$W"/* ]] && echo "${p#/proc/}"
+        if [[ $r == "$W"/* ]] || { [[ -n $ns ]] && [[ $(readlink "$p/ns/mnt" 2>/dev/null) == "$ns" ]] &&
+               awk -v o="lowerdir=$W/lower" '$5 == "/" && index($0, o) { f = 1 } END { exit !f }' "$p/mountinfo" 2>/dev/null; }; then
+            echo "${p#/proc/}"
+        fi
     done
+    return 0
+}
+# stop_procs: what the installer left running in the live root (after z.sh,
+# as a live session's reboot would end it), stopped: TERM, then KILL.  So
+# z.sh's namespace goes, and with it its mounts of the target.
+stop_procs() {
+    local pids p
+    pids=$(in_chroot_procs)
+    [[ -n $pids ]] || return 0
+    echo "stopping $(wc -w <<<"$pids") processes left in the live root: $(for p in $pids; do cat "/proc/$p/comm" 2>/dev/null; done | paste -sd ' ' -)"
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    sleep 2
+    pids=$(in_chroot_procs)
+    # shellcheck disable=SC2086
+    [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
     return 0
 }
 # free_loops: detach the loop devices on the ISO and on the squashfs's copy,
@@ -698,43 +856,43 @@ free_loops() {
     return 0
 }
 teardown() {
-    local pids
     if findmnt -rn "$W" >/dev/null; then
-        pids=$(in_chroot_procs)
-        if [[ -n $pids ]]; then
-            echo "stopping $(wc -w <<<"$pids") processes left in the chroots"
-            # shellcheck disable=SC2086
-            kill $pids 2>/dev/null || true
-            sleep 2
-            pids=$(in_chroot_procs)
-            # shellcheck disable=SC2086
-            [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
-        fi
+        stop_procs
         umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
     fi
     free_loops
 }
+# disk_knames: the kernel names of DISK and of everything on it (its
+# partitions, the LUKS mapping, the LVs).
+disk_knames() { lsblk -lnro KNAME "$DISK" 2>/dev/null | paste -sd ' ' -; }
 # close_disk: what the installer leaves open on DISK (its swap LV, kylin-vg,
-# the LUKS mapping), closed with the live root's tools while it is there.
+# the LUKS mapping), closed with the live root's tools while it is there:
+# every swap on the disk's devices off (swaps_on: by device, whatever path
+# /proc/swaps gives), then the VG, then the mapping.  The rescue's own swaps
+# are on no device of the disk: left alone.
 close_disk() {
     local s run=()
     [[ -n ${L:-} && -x $L/usr/sbin/cryptsetup ]] && findmnt -rn "$L/dev" >/dev/null && run=(live)
-    for s in $(swapon --show=NAME --noheadings 2>/dev/null); do
-        if lsblk -snlpo NAME "$s" 2>/dev/null | grep -qxF "$DISK"; then swapoff "$s" || true; fi
-    done
+    for s in $(swaps_on "$(disk_knames)" <"$PROC_SWAPS"); do swapoff "$s" || true; done
     if [[ -e /dev/$VG ]] || [[ -e /dev/mapper/${VG//-/--}-root ]]; then "${run[@]}" vgchange -an "$VG" >/dev/null || true; fi
     if [[ -e /dev/mapper/$MAP ]]; then "${run[@]}" cryptsetup close "$MAP" || true; fi
 }
 # cleanup, the EXIT trap: af_alg_restrict back first (a no-op if it is
-# back already), then the mounts and loop devices.  A failed restore makes
-# even a clean exit fail.
+# back already), then what holds the disk (the live root's processes, the
+# checks' mounts, its swap), the disk closed, the mounts and loop devices,
+# the disk closed again by the rescue's tools if the first try left the
+# mapping (a mount the processes held), the rescue's swaps back.  A failed
+# restore makes even a clean exit fail.
 cleanup() {
     local rc=$? af_alg_ok=1
     set +e
     af_alg_restore || af_alg_ok=
+    stop_procs
     umount_checks
     close_disk
     teardown
+    [[ ! -e /dev/mapper/${MAP:-none} ]] || close_disk
+    host_swaps_back
     if findmnt -rno TARGET | grep -q "^$W"; then
         echo "openkylin-bootstrap: $W still has mounts; left in place" >&2
     else
@@ -742,6 +900,9 @@ cleanup() {
     fi
     [[ -n $af_alg_ok || $rc != 0 ]] || exit 1
 }
+# umount_checks: the checks' read-only views, all on the tmpfs at $C (umount
+# -R takes a mount point: rehearsal six's $C was a plain directory, its
+# mounts stayed, and kylin-vg with them).
 umount_checks() { [[ -z ${C:-} ]] || { umount -R "$C" 2>/dev/null || umount -R -l "$C" 2>/dev/null; } ; true; }
 [[ ! -e $W ]] || { findmnt -rn "$W" >/dev/null && die "$W is mounted: another run, or a failed one (umount -R $W)"; rmdir "$W" 2>/dev/null || die "$W is in the way"; }
 [[ ! -e /dev/mapper/$MAP ]] || die "/dev/mapper/$MAP is open already: an earlier run's? cryptsetup close $MAP"
@@ -824,6 +985,33 @@ mount --bind "$SQ" "$L/rofs"
 mkdir -p "$L/run/systemd/resolve"
 cat /etc/resolv.conf >"$L/run/systemd/resolve/resolv.conf"
 live() { chroot "$L" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 "$@"; }
+# live_pivot CMD...: CMD in the live root as a live session runs it: in a
+# mount namespace of its own (unshare, every mount private) whose root is
+# the live root, by pivot_root, the rescue's tree detached, not by chroot.
+# The kernel prints a path outside the reader's root (an fd's, a swap's in
+# /proc/swaps) from its namespace's root: in a chroot of the live root, a
+# swap the installer turns on (13mount-target's swapon of the swap LV) reads
+# /run/bko-openkylin/live/dev/dm-N, and genfstab, in the new root's chroot,
+# matches only /dev/dm-N (rehearsal six wrote that path into fstab).  Here
+# it reads /dev/dm-N, in the namespace and from the rescue alike, and /dm-N
+# once the namespace is gone (swaps_on).  The namespace's id goes to
+# $W/z-ns (in_chroot_procs).  The same environment as live.
+live_pivot() {
+    local inner
+    inner=$(cat <<'EOF'
+set -e
+readlink /proc/self/ns/mnt >"$1"
+cd "$2"
+pivot_root . "${3#/}"
+shift 2
+exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8 \
+    /bin/bash -c 'umount -l "$1" && rmdir "$1" && shift && exec "$@"; exit 125' bash "$@"
+EOF
+)
+    rm -f "$W/z-ns"
+    mkdir -m 700 "$L$PIVOT_OLD"
+    unshare --mount --propagation private -- bash -c "$inner" bash "$W/z-ns" "$L" "$PIVOT_OLD" "$@"
+}
 for t in parted partprobe cryptsetup pvcreate vgcreate lvcreate mkfs.vfat mkfs.ext4 mkswap rsync ostree chattr lsblk fdisk archdetect sudo; do
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
@@ -868,13 +1056,18 @@ scrub() { grep -avF -f "$W/secrets" || true; }
 
 step "this run's jobs among the installer's; BackShot1's keys and apt sources in the live /run"
 job_scrub_passphrase >"$L$SCRIPTS/prepare/11zz-bko-scrub"
+job_udev >"$L$SCRIPTS/prepare/20zz-bko-udev"
 job_scrub_password >"$L$SCRIPTS/in_chroot/22zz-bko-scrub"
 job_backshot1 >"$L$SCRIPTS/in_chroot/98zz-bko-backshot1"
-chmod 755 "$L$SCRIPTS/prepare/11zz-bko-scrub" "$L$SCRIPTS/in_chroot/22zz-bko-scrub" "$L$SCRIPTS/in_chroot/98zz-bko-backshot1"
-# Their places in run_scripts_dir's glob order.
-order=$(live bash -c "cd $SCRIPTS && printf '%s\n' prepare/* | grep -n -E '/(10partition-efi|11zz-bko-scrub|12mkfs-log)\$'; printf '%s\n' in_chroot/* | grep -n -E '/(21setup-user|22zz-bko-scrub|27generate-fstab|97rsync-license|98zz-bko-backshot1|99remove-packages)\$'" | cut -d: -f1 | tr '\n' ' ')
-read -r a b c d e f g h i <<<"$order"
-((a < b && b < c && d < e && e < f && g < h && h < i)) || die "the jobs aren't where they belong in the scripts' order ($order)"
+chmod 755 "$L$SCRIPTS/prepare/11zz-bko-scrub" "$L$SCRIPTS/prepare/20zz-bko-udev" "$L$SCRIPTS/in_chroot/22zz-bko-scrub" "$L$SCRIPTS/in_chroot/98zz-bko-backshot1"
+# Their places in run_scripts_dir's glob order: each right between the two
+# scripts it must come between.
+for x in "prepare 10partition-efi-custom 11zz-bko-scrub 12mkfs-log" "prepare 20setup-chroot 20zz-bko-udev 30mkfs-hw-sde" \
+         "in_chroot 21setup-user 22zz-bko-scrub 27generate-fstab" "in_chroot 97rsync-license 98zz-bko-backshot1 99remove-packages"; do
+    read -r d a j b <<<"$x"
+    live bash -c "cd $SCRIPTS/$d && printf '%s\\n' *" | job_placed "$a" "$j" "$b" ||
+        die "$d/$j isn't right after $a and before $b in the scripts' order: $(live bash -c "cd $SCRIPTS/$d && echo *")"
+done
 install -d -m 700 "$L/run/bko-openkylin/keys"
 install -m 600 "$KEYS/authorized_keys" "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "$L/run/bko-openkylin/keys/"
 mkdir -p "$L/run/bko-openkylin/apt"
@@ -904,15 +1097,25 @@ echo "layout (MiB, disk $REAL_MIB, MemTotal $MEM_KB kB): ESP $efi, /boot $boot; 
 
 # --- The installer ----------------------------------------------------------------------
 step "the installer: bash z.sh in $SCRIPTS (prepare, in_chroot, after, its tail)"
+# The rescue's own swaps off for z.sh (a live session has none: genfstab
+# writes every swap /proc/swaps lists), on again as soon as it returns.
+host_swaps_off "$PROC_SWAPS"
 # af_alg_restrict is 0 for z.sh's run only (10partition-efi's luksFormat and
 # luksOpen of p3, by the live root's 2.8.4), back to its value as soon as
-# z.sh returns, whatever it returned.
+# z.sh returns, whatever it returned.  z.sh in its own mount namespace with
+# the live root as its root (live_pivot).
 t0=$SECONDS
 rc=0
 af_alg_relax "z.sh (its luksFormat and luksOpen of $(part 3))"
-live bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?
+live_pivot bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?
 af_alg_restore || die "AF_ALG: af_alg_restrict didn't go back to $af_alg_restrict after z.sh (above; z.sh exit $rc)"
 echo "z.sh: exit $rc after $((SECONDS - t0)) s"
+# What the installer left running goes (its namespace and that namespace's
+# mounts of the target with it); then the swaps as z.sh left them, and the
+# rescue's own on again.
+stop_procs
+echo "swaps after z.sh: $(tail -n +2 "$PROC_SWAPS" | awk '{ printf "%s%s (%s, priority %s)", NR > 1 ? "; " : "", $1, $2, $5 }')"
+host_swaps_back
 if [[ $rc != 0 || ! -e $L/tmp/z-finished-install ]]; then
     echo "-- z.sh's output (last lines):" >&2
     tail -n 15 "$W/z.log" | scrub >&2
@@ -926,11 +1129,16 @@ grep -E '^(deploy_hashvalue_root|deploy_hashvalue_backup|os_version_name|part-[a
 
 # --- What it made -----------------------------------------------------------------------
 step "the installed system, as the installer left it"
+# close_swap: the swap LV, which 13mount-target turned on, off: every swap
+# on the disk's devices (swaps_on), and none may be left.
 close_swap() {
     local s
-    for s in $(swapon --show=NAME --noheadings 2>/dev/null); do
-        if lsblk -snlpo NAME "$s" 2>/dev/null | grep -qxF "$DISK"; then swapoff "$s"; fi
+    for s in $(swaps_on "$(disk_knames)" <"$PROC_SWAPS"); do
+        swapoff "$s" || die "couldn't turn $s off"
+        echo "$s: swap off"
     done
+    s=$(swaps_on "$(disk_knames)" <"$PROC_SWAPS")
+    [[ -z $s ]] || die "swaps on $DISK still on: $s"
 }
 close_swap
 lss=$(blockdev --getss "$DISK")
@@ -961,7 +1169,9 @@ done
 
 # A read-only view: the root LV, its deployment with kylin's /etc and /usr
 # overlays (the installer's upper dirs as lower layers), the other volumes.
+# All below a tmpfs of their own, so that umount -R takes them all.
 C=$W/check
+mount -t tmpfs -o size=1M,mode=0700 bko-check "$C"
 RT=$C/root
 mkdir -p "$RT" "$C"/{data,boot,esp,backup,etc,usr}
 mount -o ro "$(lv root)" "$RT"
@@ -981,7 +1191,13 @@ grep -qx "ID=$OS" "$C/usr/lib/os-release" || die "the deployment isn't openKylin
 PARTUUID=$(blkid -o value -s PARTUUID "$(part 3)")
 [[ $(grep -v '^\s*#' "$C/etc/crypttab" | grep -v '^\s*$') == "$(crypttab_line "$DISK" "$PARTUUID")" ]] ||
     die "crypttab isn't 10partition-efi's line: $(cat "$C/etc/crypttab")"
-fstab_ok <"$C/etc/fstab" || die "fstab hasn't 27generate-fstab's mounts: $(grep -v '^#' "$C/etc/fstab" | tr -s ' \t' ' ' | tr '\n' ';')"
+# The UUIDs by the rescue's blkid, read from the volumes themselves.
+uuids=()
+for dev in "$(lv root)" "$(part 2)" "$(part 1)" "$(lv backup)" "$(lv swap)" "$(lv data)"; do
+    uuids+=("$(blkid -o value -s UUID "$dev" || true)")
+done
+fstab_ok "${uuids[@]}" <"$C/etc/fstab" ||
+    die "fstab isn't 27generate-fstab's as a live session writes it (UUID= for / ${uuids[0]}, /boot ${uuids[1]}, /boot/efi ${uuids[2]}, /backup ${uuids[3]}, the swap ${uuids[4]}, /data ${uuids[5]}; no other line but /home's and /root's binds): $(grep -v '^#' "$C/etc/fstab" | grep -v '^\s*$' | tr -s ' \t' ' ' | tr '\n' ';')"
 grep -q "^$USERNAME:" "$C/etc/passwd" || die "no user $USERNAME"
 # BackShot1's additions.
 [[ -x $C/usr/sbin/sshd ]] || die "openssh-server isn't installed"

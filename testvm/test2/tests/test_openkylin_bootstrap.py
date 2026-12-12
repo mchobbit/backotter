@@ -11,8 +11,12 @@ the LVs lvcreate makes of them, 10partition-efi's partition table as parted
 of the preseeded config (and the installer's get_value_bytearray reading the
 secrets back), the passphrase's shape, the kernel command line's mode words, the SM4
 checks (kernel_sm4 on /proc/crypto, sm4_use with cryptsetup stubbed),
-the three jobs this run adds to the installer's and their places in its
-glob order.  The rehearsal: what it stages, its disk and drive sizes, and
+the four jobs this run adds to the installer's and their places in its
+glob order; the fstab a live session writes (UUIDs; rehearsal six's
+refused), the disk's swaps found whatever path /proc/swaps gives and closed
+before kylin-vg and the mapping, the rescue's own swaps off for z.sh and on
+again, and z.sh's namespace (live_pivot, in an unprivileged user namespace
+where the machine allows one).  The rehearsal: what it stages, its disk and drive sizes, and
 bs1-luks's lk_tab_edit making the family D crypttab line it expects.  No
 root, no disk: the script stops at its root check."""
 
@@ -60,8 +64,8 @@ def pinned(name, text=TEXT):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "EXTENT_MIB", "LUKS_HDR_MIB"))
 FUNCTIONS = ("die", "check_passphrase", "cmdline_ok", "layout_mib", "lv_mib", "swap_lv_mib", "table_ok",
-             "map_name", "crypttab_line", "fstab_ok", "gui_cfg", "cfg_keys_ok", "job_scrub_passphrase",
-             "job_scrub_password", "job_backshot1")
+             "map_name", "crypttab_line", "fstab_ok", "swaps_on", "job_placed", "gui_cfg", "cfg_keys_ok",
+             "job_scrub_passphrase", "job_udev", "job_scrub_password", "job_backshot1")
 
 # A preseeded ky-installer.cfg shaped as the ISO's (its sections and keys, in
 # its order; its comments are left out).
@@ -202,7 +206,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(pinned("VG"), "kylin-vg")
         self.assertEqual(pinned("LIVE_USER"), "openkylin")
         self.assertEqual((pinned("USERNAME"), pinned("LANGUAGE"), pinned("TZONE")), ("bko", "en_US", "Europe/Paris"))
-        self.assertIn('live bash -c "cd $SCRIPTS && exec bash z.sh"', TEXT)
+        self.assertIn('live_pivot bash -c "cd $SCRIPTS && exec bash z.sh"', TEXT)
         self.assertNotIn("virtual-machine", function("gui_cfg"))
 
     def test_kubuntu_serial_checks(self):
@@ -374,7 +378,9 @@ class Cleanup(Base):
 
     def test_trap_before_mounts_and_loops(self):
         trap = TEXT.index("\ntrap cleanup EXIT\n")
-        first = min(m.start() for m in re.finditer(r"^(mount |dev=\$\(losetup )", TEXT, re.M))
+        # (The jobs' texts, which the installer runs, come before the code.)
+        code = TEXT.index("\n# --- Arguments")
+        first = min(m.start() for m in re.finditer(r"^(mount |dev=\$\(losetup )", TEXT, re.M) if m.start() > code)
         self.assertLess(trap, first)
         # No loop device is on the ISO or the copy before the run's own.
         self.assertLess(TEXT.index('losetup -lnO NAME -j "$f" | paste'), trap)
@@ -395,7 +401,7 @@ class Cleanup(Base):
         (d / "iso").write_text("")
         (d / "sq").write_text("")
         self.out(f"export STUB_DIR={d} STUB_LOG={d}/log\nPATH={d}/bin:$PATH W={d}/w ISO={d}/iso SQUASH={d}/sq\n"
-                 + "in_chroot_procs() { :; }\n" + function("free_loops") + function("teardown") + body)
+                 + "in_chroot_procs() { :; }\n" + function("stop_procs") + function("free_loops") + function("teardown") + body)
         return (d / "log").read_text().splitlines(), d
 
     def detached(self, log):
@@ -542,22 +548,101 @@ class Tabs(Base):
         self.assertEqual(self.out("map_name /dev/nvme0n1; map_name /dev/sda; map_name /dev/mmcblk0"),
                          "nvme0n1p3_crypt\nsda3_crypt\nmmcblk0p3_crypt\n")
 
-    # genfstab -p -U /sysroot's lines, then 27generate-fstab's sed and echo -e.
-    FSTAB = ("# /dev/mapper/kylin--vg-root\nUUID=1111\t/         \text4      \trw,relatime\t0 1\n\n"
-             "# /dev/nvme0n1p2 LABEL=SYSBOOT\nUUID=2222\t/boot     \text4      \trw,relatime\t0 2\n\n"
-             "# /dev/nvme0n1p1 LABEL=ESP\nUUID=3333\t/boot/efi \tvfat      \trw,relatime,fmask=0022\t0 2\n\n"
-             "# /dev/mapper/kylin--vg-backup\nUUID=4444\t/backup     \text4     \tnoauto     \t0 0\n\n"
-             "# /dev/mapper/kylin--vg-swap\nUUID=5555\tnone      \tswap      \tdefaults  \t0 0\n\n"
-             "UUID=6666     \t/data     \tnone     \trw,relatime     \t0 0\n"
-             "/data/home     \t/home     \tnone     \tdefaults,bind     \t0 0\n"
-             "/data/root     \t/root     \tnone     \tdefaults,bind     \t0 0\n")
+    # The UUIDs fstab_ok gets: the root LV, p2, p1, the backup, swap and data LVs.
+    UUIDS = ("0f6c1f6e-6a0e-4c43-9d55-1d7b8a1c2e01", "5d2c7a8b-1e3f-4a5b-8c9d-0e1f2a3b4c02", "A1B2-C3D4",
+             "7e8f9a0b-1c2d-4e3f-a4b5-c6d7e8f9a003", "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e04",
+             "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c05")
 
-    def test_fstab(self):
-        self.assertTrue(self.ok("fstab_ok", self.FSTAB))
-        for drop in ("/home", "\tswap", "/boot/efi"):
-            text = "".join(l + "\n" for l in self.FSTAB.splitlines() if drop not in l)
-            self.assertFalse(self.ok("fstab_ok", text), drop)
-        self.assertFalse(self.ok("fstab_ok", self.FSTAB.replace("noauto", "rw,relatime")))
+    @classmethod
+    def live_fstab(cls):
+        """What 27generate-fstab writes in a live session: genfstab -p -U
+        /sysroot (its header; for each mount and swap, write_source's
+        "# <device> LABEL=<label>" comment and UUID=, printf's padding), the
+        cdrom lines dropped, /backup's sed, the echo -e lines."""
+        root, boot, esp, backup, swap, data = cls.UUIDS
+        head = ("# /etc/fstab: static file system information.\n#\n"
+                "# Use 'blkid' to print the universally unique identifier for a\n"
+                "# device; this may be used with UUID= as a more robust way to name devices\n"
+                "# that works even if disks are added and removed. See fstab(5).\n#\n"
+                "%-15s %-15s %-7s %-15s %-7s %s\n" % ("# <file system>", "<mount point>", "<type>", "<options>", "<dump>", "<pass>"))
+
+        def mnt(dev, label, uuid, target, fstype, opts, pas):
+            return (f"# {dev} LABEL={label}\n" + "%-20s" % f"UUID={uuid}"
+                    + "".join("\t%-10s" % x for x in (target, fstype, opts)) + f"\t0 {pas}\n\n")
+        body = (mnt("/dev/mapper/kylin--vg-root", "SYSROOT", root, "/", "ext4", "rw,relatime", 1)
+                + mnt("/dev/nvme0n1p2", "SYSBOOT", boot, "/boot", "ext4", "rw,relatime", 0)
+                + mnt("/dev/nvme0n1p1", "ESP", esp, "/boot/efi", "vfat",
+                      "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro", 0)
+                # 27generate-fstab's sed on /backup's line.
+                + f"# /dev/mapper/kylin--vg-backup LABEL=KYLIN-BACKUP\n" + "%-20s" % f"UUID={backup}"
+                + "\t/backup     \text4     \tnoauto     \t0 0\n\n"
+                # The swap: /dev/dm-4 in /proc/swaps, its /dev/mapper name, its UUID.
+                + "# /dev/mapper/kylin--vg-swap LABEL=SWAP\n" + "%-20s" % f"UUID={swap}"
+                + "\t%-10s\t%-10s\t%-10s\t0 0\n\n" % ("none", "swap", "defaults"))
+        return (head + body + f"UUID={data}     \t/data     \tnone     \trw,relatime     \t0 0\n"
+                "/data/home     \t/home     \tnone     \tdefaults,bind     \t0 0\n"
+                "/data/root     \t/root     \tnone     \tdefaults,bind     \t0 0\n")
+
+    # Rehearsal six's (84db6254): z.sh chrooted into the live root, lsblk
+    # with no udev database in the new root (every source a device path,
+    # /data's UUID= empty), the swap by its chroot path, the rescue's zram0.
+    REHEARSAL6 = """/dev/mapper/kylin--vg-root / ext4 rw,relatime 0 1
+/dev/nvme0n1p2 /boot ext4 rw,relatime 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro 0 0
+/dev/mapper/kylin--vg-backup /backup ext4 noauto 0 0
+/run/bko-openkylin/live/dev/dm-4 none swap defaults 0 0
+/dev/zram0 none swap defaults,pri=100 0 0
+UUID= /data none rw,relatime 0 0
+/data/home /home none defaults,bind 0 0
+/data/root /root none defaults,bind 0 0
+"""
+
+    def fstab_ok(self, text, uuids=None):
+        return self.ok("fstab_ok " + " ".join(shlex.quote(u) for u in (self.UUIDS if uuids is None else uuids)), text)
+
+    def test_fstab_live(self):
+        good = self.live_fstab()
+        self.assertTrue(self.fstab_ok(good))
+        # Spaces for tabs, no comments: the same lines.
+        flat = "".join(" ".join(l.split()) + "\n" for l in good.splitlines() if l and not l.startswith("#"))
+        self.assertTrue(self.fstab_ok(flat))
+        self.assertEqual(len(flat.splitlines()), 8)
+
+    def test_fstab_rehearsal_six_refused(self):
+        self.assertFalse(self.fstab_ok(self.REHEARSAL6))
+        # Each of its three faults alone is enough.
+        root, boot, esp, backup, swap, data = self.UUIDS
+        good = self.live_fstab()
+        for bad in (good + "/dev/zram0          \tnone      \tswap      \tdefaults,pri=100\t0 0\n",
+                    good.replace(f"UUID={swap}", "/run/bko-openkylin/live/dev/dm-4"),
+                    good.replace(f"UUID={swap}", "/dev/mapper/kylin--vg-swap"),
+                    good.replace(f"UUID={data}     ", "UUID=     "),
+                    good.replace(f"UUID={root}", "/dev/mapper/kylin--vg-root"),
+                    good.replace(f"UUID={boot}", "/dev/nvme0n1p2"),
+                    good.replace(f"UUID={esp}", "/dev/nvme0n1p1"),
+                    good.replace(f"UUID={backup}", "/dev/mapper/kylin--vg-backup")):
+            self.assertFalse(self.fstab_ok(bad), bad)
+
+    def test_fstab_refusals(self):
+        good = self.live_fstab()
+        root, boot, esp, backup, swap, data = self.UUIDS
+        for drop in ("/home", "\tswap", "/boot/efi", "/data     ", "/backup"):
+            text = "".join(l + "\n" for l in good.splitlines() if drop not in l)
+            self.assertFalse(self.fstab_ok(text), drop)
+        self.assertFalse(self.fstab_ok(good.replace("noauto", "rw,relatime")))
+        self.assertFalse(self.fstab_ok(good.replace("rw,relatime\t0 1", "rw,relatime\t0 0")))
+        # Another file system's UUID, a line twice, a line it doesn't write.
+        self.assertFalse(self.fstab_ok(good.replace(f"UUID={root}", f"UUID={data}")))
+        self.assertFalse(self.fstab_ok(good + "/data/root     \t/root     \tnone     \tdefaults,bind     \t0 0\n"))
+        self.assertFalse(self.fstab_ok(good + "tmpfs /tmp tmpfs defaults 0 0\n"))
+        # An empty UUID given (blkid found none) or one missing: no match for "UUID=".
+        self.assertFalse(self.fstab_ok(good.replace(f"UUID={data}", "UUID="), self.UUIDS[:5] + ("",)))
+        self.assertFalse(self.fstab_ok(good, self.UUIDS[:5]))
+
+    def test_fstab_call(self):
+        # The UUIDs in fstab_ok's order, read by the rescue's blkid.
+        self.assertIn('for dev in "$(lv root)" "$(part 2)" "$(part 1)" "$(lv backup)" "$(lv swap)" "$(lv data)"; do', TEXT)
+        self.assertIn('fstab_ok "${uuids[@]}" <"$C/etc/fstab" ||', TEXT)
 
 
 class Config(Base):
@@ -969,9 +1054,11 @@ class AfAlg(Base):
         (d / "w").mkdir()
         read = re.search(r'^af_alg_relaxed=\n.*?^af_alg_note "\$af_alg_restrict"\n', TEXT, re.M | re.S).group(0)
         stubs = ('umount_checks() { :; }\nclose_disk() { :; }\nteardown() { :; }\nfindmnt() { return 1; }\n'
+                 'stop_procs() { :; }\nhost_swaps_back() { :; }\n'
                  'saw() { echo "$* saw $(cat "$AF_ALG_SYSCTL" 2>/dev/null)" >>"$LOG"; }\n'
                  'sm4_use() { saw sm4_use "$@"; [[ -z ${SM4_FAIL:-} ]]; }\n'
                  'live() { saw live "$@"; [[ -z ${Z_FAIL:-} ]]; }\n'
+                 'live_pivot() { saw live_pivot "$@"; [[ -z ${Z_FAIL:-} ]]; }\n'
                  'part() { echo "/dev/vda$1"; }\n'
                  'after() { saw after "$@"; }\n')
         script = (f"AF_ALG_SYSCTL={f} LOG={d}/log W={d}/w SCRIPTS=/s L={d}/w\n"
@@ -993,7 +1080,7 @@ class AfAlg(Base):
             self.assertEqual(rc, 0, err)
             self.assertEqual(left.strip(), value)
             self.assertEqual(log, ["sm4_use /tmp/bko-openkylin-sm4 live saw 0", f"after sm4 saw {value}",
-                                   "live bash -c cd /s && exec bash z.sh saw 0", f"after z saw {value}"])
+                                   "live_pivot bash -c cd /s && exec bash z.sh saw 0", f"after z saw {value}"])
             self.assertIn(f"AF_ALG: af_alg_restrict {value} -> 0 for the live root's sm4_use (the user's decision, 2026-12-12)", out)
             self.assertIn(f"AF_ALG: af_alg_restrict {value} -> 0 for z.sh (its luksFormat and luksOpen of /dev/vda3)", out)
             # Back after each window; the trap's call at exit is a no-op.
@@ -1029,7 +1116,7 @@ class AfAlg(Base):
         self.assertIn("no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted, left alone", out)
         self.assertNotIn("->", out)
         self.assertNotIn("back to", out)
-        self.assertEqual([x.split(" saw")[0] for x in log], ["sm4_use /tmp/bko-openkylin-sm4 live", "live bash -c cd /s && exec bash z.sh"])
+        self.assertEqual([x.split(" saw")[0] for x in log], ["sm4_use /tmp/bko-openkylin-sm4 live", "live_pivot bash -c cd /s && exec bash z.sh"])
 
     def test_zero_left_alone(self):
         rc, out, err, log, left = self.run_af(window(SM4_WINDOW) + window(Z_WINDOW), value="0\n")
@@ -1077,7 +1164,7 @@ class AfAlg(Base):
         sm4 = at("\nout=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?\n")
         erase = at('step "erasing $DISK')
         relax2 = at("\n" + Z_WINDOW)
-        z = at('\nlive bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n')
+        z = at('\nlive_pivot bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n')
         said = at('\necho "z.sh: exit $rc')
         checks = at('step "the installed system')
         # The rescue's own check runs under the value as it is; the trap is
@@ -1092,7 +1179,7 @@ class AfAlg(Base):
         self.assertLess(z, said)
         self.assertLess(said, checks)
         for step in ("\nout=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?\n",
-                     '\nlive bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n'):
+                     '\nlive_pivot bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n'):
             i = at(step)
             before = TEXT[:i].rsplit("\n", 1)[1]
             nxt = TEXT[i + len(step):].split("\n", 1)[0]
@@ -1179,14 +1266,45 @@ IN_CHROOT = ["00setup-timezone", "03setup-locale", "05setup-recovery-flag", "06s
 class Jobs(Base):
     def test_glob_order(self):
         # run_scripts_dir's ${dir}/* under the C.UTF-8 locale the script gives.
-        for names, job, after, before in ((PREPARE, "11zz-bko-scrub", "10partition-efi-custom", "12mkfs-log"),
-                                          (IN_CHROOT, "22zz-bko-scrub", "21setup-user", "27generate-fstab"),
-                                          (IN_CHROOT, "98zz-bko-backshot1", "97rsync-license", "99remove-packages")):
-            got = sorted(names + [job], key=lambda s: s.encode())
+        jobs = (("prepare", PREPARE, "11zz-bko-scrub", "10partition-efi-custom", "12mkfs-log"),
+                ("prepare", PREPARE, "20zz-bko-udev", "20setup-chroot", "30mkfs-hw-sde"),
+                ("in_chroot", IN_CHROOT, "22zz-bko-scrub", "21setup-user", "27generate-fstab"),
+                ("in_chroot", IN_CHROOT, "98zz-bko-backshot1", "97rsync-license", "99remove-packages"))
+        for d, names, job, after, before in jobs:
+            got = sorted(names + [j for dd, _, j, _, _ in jobs if dd == d], key=lambda s: s.encode())
             i = got.index(job)
             self.assertEqual((got[i - 1], got[i + 1]), (after, before), job)
-        for d, j in (("prepare", "11zz-bko-scrub"), ("in_chroot", "22zz-bko-scrub"), ("in_chroot", "98zz-bko-backshot1")):
-            self.assertIn(f'"$L$SCRIPTS/{d}/{j}"', TEXT)
+            self.assertIn(f'"$L$SCRIPTS/{d}/{job}"', TEXT)
+            # The script's own check names the same neighbours, and job_placed
+            # passes on the ISO's listing with every job in, and only there.
+            self.assertIn(f'"{d} {after} {job} {before}"', TEXT)
+            listing = "".join(n + "\n" for n in got)
+            self.assertTrue(self.ok(f"job_placed {after} {job} {before}", listing), job)
+            for wrong in (sorted(names, key=lambda s: s.encode()), [job] + [n for n in got if n != job],
+                          [n for n in got if n != after]):
+                self.assertFalse(self.ok(f"job_placed {after} {job} {before}", "".join(n + "\n" for n in wrong)), (job, wrong))
+
+    def test_udev_job(self):
+        # Sourced by run_scripts_dir after 20setup-chroot, with the
+        # installer's get_value: the live root's /run/udev bound on the new
+        # root's, nothing left in z.sh's shell.
+        job = self.tmp(self.out("job_udev").encode())
+        for mounted, want_rc in ((0, 0), (1, 1)):
+            with tempfile.TemporaryDirectory() as d:
+                stubs = (f'get_value() {{ [ "$1" = new-root ] && echo {d}/kylin-sysroot; }}\n'
+                         f'mountpoint() {{ echo "mountpoint $*" >>{d}/log; return {mounted}; }}\n'
+                         f'mount() {{ echo "mount $*" >>{d}/log; }}\n')
+                r = subprocess.run([BASH, "-c", f"set -e\n{stubs}. {job}\necho ${{bko_root-unset}}"],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                log = Path(f"{d}/log").read_text().splitlines()
+                if mounted == 0:
+                    self.assertEqual(r.stdout, "unset\n")
+                    self.assertEqual(log, [f"mountpoint -q {d}/kylin-sysroot/run",
+                                           f"mount --bind /run/udev {d}/kylin-sysroot/run/udev"])
+                else:
+                    # 20setup-chroot's /run bind isn't there: the install stops.
+                    self.assertEqual(log, [f"mountpoint -q {d}/kylin-sysroot/run"])
 
     def run_job(self, fn, root):
         text = self.out(fn).replace("/tmp/", f"{root}/tmp/").replace("/var/log/", f"{root}/var/log/")
@@ -1227,6 +1345,329 @@ class Jobs(Base):
         self.assertNotIn("passphrase", job)
         self.assertNotRegex(job, r"\(\s*\n|\|\| *true")    # no subshell, no swallowed failure: set -e stops the install
         self.assertIn('echo "deb [signed-by=$KEYRING] $ARCHIVE $s main cross pty"', TEXT)
+
+
+# /proc/swaps as rehearsal six's rescue showed it at genfstab's time: the
+# swap LV by the path swapon opened in a chroot of the live root, the
+# rescue's zram0.
+SWAPS_HEAD = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+REH6_SWAPS = (SWAPS_HEAD + "/run/bko-openkylin/live/dev/dm-4        partition\t9644028\t\t0\t\t-2\n"
+              "/dev/zram0                              partition\t4018552\t\t0\t\t100\n")
+REH6_KNAMES = "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3 dm-0 dm-1 dm-2 dm-3 dm-4"
+
+
+class Swaps(Base):
+    """The disk's swaps found by device whatever path /proc/swaps prints for
+    them, and closed by the teardown and the EXIT trap; the rescue's own
+    swaps left alone there."""
+
+    def on(self, swaps, knames=REH6_KNAMES):
+        return self.out(f"swaps_on {shlex.quote(knames)}", swaps).splitlines()
+
+    def test_swaps_on_every_path_form(self):
+        self.assertEqual(self.on(REH6_SWAPS), ["/dev/dm-4"])
+        # A live session (and z.sh's own namespace), and the rescue once that
+        # namespace is gone (its /dev detached, kept by the swap).
+        for path in ("/dev/dm-4", "/dm-4"):
+            self.assertEqual(self.on(REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", path)), ["/dev/dm-4"], path)
+        # lsblk's KNAMES may come one per line.
+        self.assertEqual(self.on(REH6_SWAPS, REH6_KNAMES.replace(" ", "\n")), ["/dev/dm-4"])
+        # Not on the disk: the rescue's zram0, another disk's partition, a
+        # swap file; dm-40 isn't dm-4.
+        other = (SWAPS_HEAD + "/dev/zram0 partition 1 0 100\n/dev/sdb2 partition 1 0 -3\n"
+                 "/dm-4 file 1 0 -4\n/dev/dm-40 partition 1 0 -5\n")
+        self.assertEqual(self.on(other), [])
+        self.assertEqual(self.on(SWAPS_HEAD), [])
+
+    def test_swaps_on_resolves_links(self):
+        blk = next((f"/dev/{n}" for n in sorted(os.listdir("/dev")) if Path(f"/dev/{n}").is_block_device()), None)
+        if not blk:
+            self.skipTest("no block device here")
+        with tempfile.TemporaryDirectory() as d:
+            os.symlink(blk, f"{d}/kylin--vg-swap")
+            swaps = SWAPS_HEAD + f"{d}/kylin--vg-swap partition 1 0 -2\n"
+            self.assertEqual(self.on(swaps, blk[5:]), [blk])
+            self.assertEqual(self.on(swaps, "kylin--vg-swap"), [])
+
+    def stubbed(self, swaps, body, drop_on_swapoff=True):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "swaps").write_text(swaps)
+        # swapoff of the disk's /dev/dm-4 takes its line out of /proc/swaps.
+        stubs = (f"LOG={d}/log\nPROC_SWAPS={d}/swaps\nDISK=/dev/nvme0n1\n"
+                 f"lsblk() {{ [ \"$*\" = '-lnro KNAME /dev/nvme0n1' ] && printf '%s\\n' {REH6_KNAMES}; }}\n"
+                 "findmnt() { return 1; }\n"
+                 "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; "
+                 + ("[ \"$1\" != /dev/dm-4 ] || sed -i '/dm-4 /d' \"$PROC_SWAPS\"; " if drop_on_swapoff else "")
+                 + "}\n"
+                 "vgchange() { echo \"vgchange $*\" >>\"$LOG\"; }\n"
+                 "cryptsetup() { echo \"cryptsetup $*\" >>\"$LOG\"; }\n")
+        rc, out, err = self.sh(stubs + function("disk_knames") + function("close_disk") + function("close_swap") + body)
+        log = (d / "log").read_text().splitlines() if (d / "log").exists() else []
+        return rc, out, err, log, (d / "swaps").read_text()
+
+    def test_close_disk_swap_then_vg_then_mapping(self):
+        # Rehearsal six's teardown: the swap LV off by device (whatever its
+        # path), then kylin-vg, then the LUKS mapping; zram0 stays.  (VG and
+        # MAP here name devices that exist, for close_disk's -e tests.)
+        if not (Path("/dev/null").exists() and Path("/dev/mapper/control").exists()):
+            self.skipTest("no /dev/mapper/control")
+        for path in ("/run/bko-openkylin/live/dev/dm-4", "/dm-4", "/dev/dm-4"):
+            rc, out, err, log, left = self.stubbed(REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", path),
+                                                   "VG=null MAP=control\nclose_disk\n")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(log, ["swapoff /dev/dm-4", "vgchange -an null", "cryptsetup close control"], path)
+            self.assertEqual(left, SWAPS_HEAD + "/dev/zram0                              partition\t4018552\t\t0\t\t100\n")
+
+    def test_close_disk_never_fails(self):
+        rc, out, err, log, _ = self.stubbed(REH6_SWAPS, "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; return 1; }\n"
+                                            "VG=none-such MAP=none-such\nclose_disk\necho past\n")
+        self.assertEqual((rc, out), (0, "past\n"), err)
+        self.assertEqual(log, ["swapoff /dev/dm-4"])
+
+    def test_close_swap_strict(self):
+        rc, out, err, log, left = self.stubbed(REH6_SWAPS, "close_swap\n")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "/dev/dm-4: swap off\n")
+        self.assertEqual(log, ["swapoff /dev/dm-4"])
+        rc, out, err, log, _ = self.stubbed(REH6_SWAPS, "close_swap\necho past\n", drop_on_swapoff=False)
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("past", out)
+        self.assertIn("swaps on /dev/nvme0n1 still on: /dev/dm-4", err)
+
+    def test_teardown_order(self):
+        # The trap: AF_ALG first; the live root's processes (z.sh's namespace
+        # and its mounts) before the checks' mounts and the disk; the disk
+        # again by the rescue's tools once the mounts are gone; the rescue's
+        # swaps back last.
+        body = [x.strip() for x in function("cleanup").splitlines()]
+        order = ["af_alg_restore || af_alg_ok=", "stop_procs", "umount_checks", "close_disk", "teardown",
+                 '[[ ! -e /dev/mapper/${MAP:-none} ]] || close_disk', "host_swaps_back"]
+        self.assertEqual([x for x in body if x in order], order)
+        # The checks' mounts all on a tmpfs of their own: umount -R takes a
+        # mount point (rehearsal six's $C was a directory: its mounts stayed,
+        # and kylin-vg with them: "3 open logical volume(s)").
+        tmpfs = TEXT.index('\nmount -t tmpfs -o size=1M,mode=0700 bko-check "$C"\n')
+        self.assertLess(TEXT.index("\nC=$W/check\n"), tmpfs)
+        self.assertLess(tmpfs, TEXT.index('\nmount -o ro "$(lv root)" "$RT"\n'))
+        self.assertIn('umount -R "$C"', function("umount_checks"))
+        # The clean run's end: the checks' mounts, then the disk, then a
+        # refusal if the mapping is still open.
+        end = TEXT[TEXT.index('step "closing:'):]
+        self.assertLess(end.index("\numount_checks\n"), end.index("\nclose_disk\n"))
+        self.assertLess(end.index("\nclose_disk\n"), end.index('[[ ! -e /dev/mapper/$MAP ]] || die "$MAP is still open"'))
+
+    def test_in_chroot_procs_without_zsh_namespace(self):
+        # Before live_pivot (no $W/z-ns), only chroots under $W count.
+        with tempfile.TemporaryDirectory() as d:
+            out = self.out(f"W={d}\n" + function("in_chroot_procs") + "in_chroot_procs | wc -l\n")
+            self.assertEqual(out.strip(), "0")
+
+
+class HostSwaps(unittest.TestCase):
+    """The rescue's own swaps, off while z.sh runs and on again after, with
+    stand-ins for systemctl, systemd-escape, swapoff and swapon (as
+    linuxlite-bootstrap.sh's, whose first rehearsal found that a bare
+    swapoff of zram-generator's zram0 resets the device: a unit's swap goes
+    off and on through systemctl).  Rehearsal six's fstab had "/dev/zram0
+    none swap defaults,pri=100": a live session has no swap of its own."""
+
+    def run_sh(self, before, body, units=(), fail="", prio_on_start=100, now=None):
+        """before: /proc/swaps when the swaps go off; now: /proc/swaps when
+        they come back (default: its header only); swapon and systemctl
+        start add their swap's line to it.  Returns rc, stdout, stderr, the
+        commands run."""
+        t = Path(tempfile.mkdtemp(prefix="oky-swaps-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "before").write_text(before)
+        (t / "now").write_text(SWAPS_HEAD if now is None else now)
+        log = t / "log"
+        log.write_text("")
+        stubs = (f"LOG={log}\nPROC_SWAPS={t}/now\n"
+                 "add() { printf '%s partition 1 0 %s\\n' \"$1\" \"$2\" >>\"$PROC_SWAPS\"; }\n"
+                 "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; }\n"
+                 "swapon() { echo \"swapon $*\" >>\"$LOG\"; if [ \"$1\" = -p ]; then add \"$3\" \"$2\"; else add \"$1\" -9; fi; }\n"
+                 "systemd-escape() { [ \"$1 $2\" = '-p --suffix=swap' ] || return 1; local p=${3#/}; "
+                 "printf '%s.swap\\n' \"${p//\\//-}\"; }\n"
+                 "systemctl() { case $1 in show) [ \"$2 $3\" = '--property=ActiveState --value' ] || return 1; "
+                 f"case ' {' '.join(units)} ' in *\" $4 \"*) echo active ;; *) echo inactive ;; esac ;; "
+                 f"{fail or 'no-such-verb'}) echo \"systemctl $*\" >>\"$LOG\"; return 1 ;; "
+                 f"start) echo \"systemctl $*\" >>\"$LOG\"; local d=${{2%.swap}}; add \"/${{d//-//}}\" {prio_on_start} ;; "
+                 "*) echo \"systemctl $*\" >>\"$LOG\" ;; esac; }\n")
+        script = ("set -euo pipefail\nHOST_SWAPS=()\n" + function("die") + function("swap_unit") +
+                  function("host_swaps_off") + function("host_swaps_back") + stubs + body.replace("BEFORE", f"{t}/before"))
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout, r.stderr, log.read_text().splitlines()
+
+    def swaps(self, *entries):
+        return SWAPS_HEAD + "".join(f"{d:<40}partition\t4018552\t\t0\t\t{p}\n" for d, p in entries)
+
+    def test_zram_unit_off_and_on_through_systemctl(self):
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
+                                         'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
+                                         'host_swaps_back\necho "left: ${#HOST_SWAPS[@]}"\n', units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap"])
+        self.assertEqual(out.splitlines(), [
+            "the rescue's swap /dev/zram0 is off while z.sh runs (priority 100, dev-zram0.swap): a live session has none",
+            "</dev/zram0 100 dev-zram0.swap>", "the rescue's swap /dev/zram0 is on again (priority 100)", "left: 0"])
+
+    def test_bare_swaps_by_swapoff_and_swapon(self):
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/sdb2", 5), ("/swapfile", -2)),
+                                         "host_swaps_off BEFORE\nhost_swaps_back\n")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["swapoff /dev/sdb2", "swapoff /swapfile", "swapon -p 5 /dev/sdb2", "swapon /swapfile"])
+
+    def test_none(self):
+        rc, out, err, cmds = self.run_sh(SWAPS_HEAD, "host_swaps_off BEFORE\nhost_swaps_back\necho done\n")
+        self.assertEqual((rc, out, err, cmds), (0, "done\n", "", []))
+
+    def test_came_back_during_zsh_is_said(self):
+        zram = self.swaps(("/dev/zram0", 100))
+        rc, out, err, cmds = self.run_sh(zram, "host_swaps_off BEFORE\nhost_swaps_back\n", units=["dev-zram0.swap"], now=zram)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap"])
+        self.assertIn("!!! the rescue's swap /dev/zram0 was on again before it was turned back on", err)
+
+    def test_back_only_warns(self):
+        zram = self.swaps(("/dev/zram0", 100))
+        body = "host_swaps_off BEFORE\nhost_swaps_back\necho done\n"
+        rc, out, err, _ = self.run_sh(zram, body, units=["dev-zram0.swap"], fail="start")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
+        self.assertIn("couldn't start dev-zram0.swap (/dev/zram0) again", err)
+        self.assertIn("the rescue's swap /dev/zram0 isn't on again", err)
+        rc, out, err, _ = self.run_sh(zram, body, units=["dev-zram0.swap"], prio_on_start=50)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the rescue's swap /dev/zram0 is on again with priority 50, not 100", err)
+
+    def test_off_stops_when_a_swap_stays_on(self):
+        rc, out, err, _ = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
+                                      units=["dev-zram0.swap"], fail="stop")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("past", out)
+        self.assertIn("couldn't stop the rescue's swap /dev/zram0 (dev-zram0.swap)", err)
+
+    def test_around_zsh_and_by_the_trap(self):
+        # Off after the erase, right before z.sh (the disk has no swap then);
+        # back once z.sh's leftovers are stopped, before its exit is judged;
+        # and by the EXIT trap.
+        self.assertEqual(TEXT.count('host_swaps_off "$PROC_SWAPS"'), 1)
+        off = TEXT.index('\nhost_swaps_off "$PROC_SWAPS"\n')
+        z = TEXT.index('\nlive_pivot bash -c "cd $SCRIPTS && exec bash z.sh"')
+        self.assertLess(TEXT.index('step "erasing $DISK'), off)
+        self.assertLess(off, z)
+        after = TEXT[z:]
+        self.assertLess(after.index("\nstop_procs\n"), after.index("\nhost_swaps_back\n"))
+        self.assertLess(after.index("\nhost_swaps_back\n"), after.index("if [[ $rc != 0 || ! -e $L/tmp/z-finished-install ]]"))
+        self.assertLess(after.index("\nclose_swap\n"), after.index('step "facts"'))
+        self.assertIn("host_swaps_back", function("cleanup"))
+        self.assertEqual(pinned("PROC_SWAPS"), "/proc/swaps")
+
+    def test_rehearsal_checks_them(self):
+        # Read before the bootstrap and after it, compared: the rescue's
+        # zram0 back with its priority, no swap of the disk left on.
+        before = QTEXT.index('swaps >"$W/swaps-before.txt"')
+        run = QTEXT.index("bash $P/openkylin-bootstrap.sh $SERIAL")
+        after = QTEXT.index('swaps >"$W/swaps-after.txt"')
+        line = next(x for x in QTEXT.splitlines() if x.startswith('check "the rescue\'s swaps are as before the bootstrap'))
+        self.assertLess(before, run)
+        self.assertLess(run, after)
+        self.assertLess(after, QTEXT.index(line))
+        self.assertIn("swaps-after.txt", QTEXT[QTEXT.index(line):].split("\n", 2)[1])
+
+
+def userns_ok():
+    """Whether an unprivileged user may make a user and mount namespace and
+    pivot_root in it here (Linux with unprivileged user namespaces)."""
+    sbin = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
+    if not (shutil.which("unshare", path=sbin) and shutil.which("pivot_root", path=sbin) and shutil.which("chroot", path=sbin)):
+        return False
+    # An overlay too (the live root is one): Linux 5.11 and later.
+    probe = ('d=$(mktemp -d) && mkdir "$d/l" "$d/u" "$d/w" "$d/m" && '
+             'mount -t overlay o -o "lowerdir=$d/l,upperdir=$d/u,workdir=$d/w" "$d/m"; r=$?; umount "$d/m" 2>/dev/null; '
+             'rm -rf "$d"; exit $r')
+    return subprocess.run(["unshare", "-rm", "sh", "-c", probe], capture_output=True, timeout=30).returncode == 0
+
+
+LIVE_SETUP = r'''
+set -euo pipefail
+B=$1; W=$B/w; L=$W/live; PIVOT_OLD=/run/bko-pivot
+mkdir -p "$W"; mount -t tmpfs w "$W"; mkdir -p "$W"/{lower,upper,work,live}
+mount -t overlay overlay -o "lowerdir=$W/lower,upperdir=$W/upper,workdir=$W/work" "$L"
+mkdir -p "$L"/{usr,dev,proc,run,tmp,new/usr,new/dev,new/proc}
+for d in bin lib lib64 sbin; do ln -s usr/$d "$L/$d"; ln -s usr/$d "$L/new/$d"; done
+mount --rbind /usr "$L/usr"; mount --rbind /dev "$L/dev"; mount --rbind /proc "$L/proc"
+mount -t tmpfs run "$L/run"
+echo live-root >"$L/marker"
+# The installer's chroot of its new root, /dev and /proc bound in; an fd
+# opened on the live root's /dev, read from there.
+NEW='mount --rbind /usr /new/usr; mount --rbind /dev /new/dev; mount --rbind /proc /new/proc; exec 5</dev/null; chroot /new /bin/sh -c "echo fd \$(readlink /proc/self/fd/5)"'
+'''
+
+
+class LivePivot(unittest.TestCase):
+    """z.sh runs in a mount namespace whose root is the live root
+    (live_pivot), not in a chroot of it.  The kernel prints a path outside
+    the reader's root from its namespace's root (d_path, as much for an
+    fd's /proc/PID/fd link as for a swap's /proc/swaps line): an fd opened
+    on the live root's /dev and read from a chroot below it (genfstab in the
+    new root) says /dev/null after live_pivot, and the rescue's long path
+    after a chroot (rehearsal six: /run/bko-openkylin/live/dev/dm-4 in
+    fstab).  In an unprivileged user namespace, with a tmpfs live root."""
+
+    def run_ns(self, body):
+        if not userns_ok():
+            self.skipTest("no unprivileged user and mount namespaces here")
+        with tempfile.TemporaryDirectory() as d:
+            script = LIVE_SETUP + function("live_pivot") + body
+            r = subprocess.run(["unshare", "-rm", "--propagation", "private", "env",
+                                "PATH=/usr/sbin:/usr/bin:/sbin:/bin", BASH, "-c", script, "bash", d],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.splitlines()
+
+    def test_root_is_the_live_root(self):
+        out = self.run_ns('live_pivot bash -c \'cat /marker; readlink /proc/self/ns/mnt; '
+                          'cut -d " " -f 2 /proc/self/mounts | grep -c "^$0" || true; ls -A /run; echo "pwd $PWD"; env | sort\' "$W"\n'
+                          'cat "$W/z-ns"\n')
+        self.assertEqual(out[0], "live-root")
+        # Its namespace's id, where in_chroot_procs reads it.
+        self.assertRegex(out[1], r"^mnt:\[\d+\]$")
+        self.assertEqual(out[1], out[-1])
+        # Nothing of the rescue's tree mounted (not even /run/bko-openkylin),
+        # the rescue's root gone from the live /run.
+        self.assertEqual(out[2], "0")
+        self.assertNotIn("bko-pivot", out)
+        self.assertIn("pwd /", out)
+        # The environment live gives.
+        self.assertIn("LC_ALL=C.UTF-8", out)
+        self.assertIn("HOME=/root", out)
+
+    def test_paths_the_kernel_prints(self):
+        out = self.run_ns('live_pivot sh -c "$NEW"\nchroot "$L" /bin/sh -c "$NEW"\n')
+        self.assertEqual(out[0], "fd /dev/null")
+        self.assertTrue(out[1].startswith("fd /") and out[1].endswith("/w/live/dev/null"), out[1])
+
+    def test_exit_status(self):
+        self.assertEqual(self.run_ns('rc=0; live_pivot sh -c "exit 7" || rc=$?; echo "rc $rc"\n'), ["rc 7"])
+
+    def test_leftovers_found_and_stopped(self):
+        # What z.sh leaves running is in its namespace, whose root reads "/"
+        # from outside: found by the namespace's id and its overlay root,
+        # stopped; nothing else (this shell, outside it) is.
+        out = self.run_ns(function("in_chroot_procs") + function("stop_procs")
+                          + 'live_pivot sh -c "sleep 60 >/dev/null 2>&1 & echo \\$! >/tmp/pid"\n'
+                            'pid=$(cat "$L/tmp/pid")\necho "found $(in_chroot_procs | paste -sd " " -) want $pid"\n'
+                            'readlink /proc/$pid/root\nstop_procs\n'
+                            'if kill -0 $pid 2>/dev/null; then echo alive; else echo gone; fi\n'
+                            'echo "left $(in_chroot_procs | wc -l)"\n')
+        found, want = out[0].split(" want ")
+        self.assertEqual(found, f"found {want}")
+        self.assertEqual(out[1], "/")
+        self.assertEqual(out[2], "stopping 1 processes left in the live root: sleep")
+        self.assertEqual(out[3:], ["gone", "left 0"])
 
 
 class Scripts(unittest.TestCase):

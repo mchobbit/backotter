@@ -42,11 +42,12 @@
 #   rescue     the stick, the blank disk and the drive: openkylin-bootstrap.sh;
 #              then the teardown: nothing of the disk or /run/bko-openkylin
 #              still mounted, in any process's mount namespace, no mapping
-#              of the disk left open, no loop device left on the ISO or the
-#              squashfs, /proc/sys/crypto/af_alg_restrict back to what it
-#              was before the bootstrap (it relaxes it for the install), the
-#              squashfs's copy beside the ISO, an NVRAM entry for
-#              \EFI\openkylin\, and the drive unmounts
+#              of the disk left open, the rescue's swaps as before (its zram0
+#              back, no swap of the disk on), no loop device left on the
+#              ISO or the squashfs, /proc/sys/crypto/af_alg_restrict back
+#              to what it was before the bootstrap (it relaxes it for the
+#              install), the squashfs's copy beside the ISO, an NVRAM entry
+#              for \EFI\openkylin\, and the drive unmounts
 #   openkylin  the disk and the drive, from NVRAM, the passphrase typed blind
 #              (omarchy/type-luks-passphrase.py: cryptroot asks behind
 #              Plymouth's splash) until root's SSH answers with the fixed
@@ -297,6 +298,13 @@ af_alg_logged() {
     *) [[ $1 =~ ^[0-9]+$ ]] && grep -q "^AF_ALG: af_alg_restrict $1: " "$2" ;;
     esac
 }
+# The rescue's own swaps (zram0) and their priorities (a negative one is the
+# kernel's own count, given anew on swapon): the bootstrap turns them off
+# while z.sh runs (a live session has none) and back on after; none of the
+# disk's may be left on.
+swaps() { on backotter 'tail -n +2 /proc/swaps | awk "{ print \$1, (\$5 < 0 ? \"auto\" : \$5) }"'; }
+swaps >"$W/swaps-before.txt" 2>&1 || true
+echo "  the rescue's swaps: $(paste -sd ';' "$W/swaps-before.txt")"
 t0=$SECONDS
 set +e
 ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openkylin-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
@@ -305,6 +313,7 @@ set -e
 echo "  openkylin-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
 grep -E '^(layout|z\.sh|NVRAM)' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
+swaps >"$W/swaps-after.txt" 2>&1 || true
 check "openkylin-bootstrap.sh ran to the end" grep -qx BKO-OPENKYLIN-INSTALL-OK "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|$MAP|kylin--vg'"
@@ -313,6 +322,8 @@ check "nothing of the bootstrap's /run/bko-openkylin is left" on backotter "! fi
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-openkylin /proc/[0-9]*/mountinfo'"
 # Not any "squashfs": the rescue's own live layers (/cdrom/casper/ubuntu-server-
 # minimal*.squashfs) are on loop devices too, for good.
+check "the rescue's swaps are as before the bootstrap ($(paste -sd ';' "$W/swaps-before.txt")): its own back, none of the disk's" \
+    sh -c "test \"\$(cat '$W/swaps-after.txt')\" = \"\$(cat '$W/swaps-before.txt')\""
 check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|filesystem.squashfs\")\"'"
 check "the bootstrap read af_alg_restrict as $af_alg0 too (what it puts back)" af_alg_logged "$af_alg0" "$W/bootstrap.log"
 check "af_alg_restrict on the rescue is back to its original value ($af_alg0)" on backotter "test \"\$($AF_ALG_CMD)\" = '$af_alg0'"

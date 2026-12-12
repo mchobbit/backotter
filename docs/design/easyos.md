@@ -5,13 +5,15 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 (the first writer stopped at a usage limit with nothing saved); the holt
 plan below is approved.
 
-Status 2026-12-12 (os/easyos, merged into main as d5df174a at the user's
-word, then continued): the QEMU rehearsal PASSes; bko-holt's support is
-built, reviewed twice and the findings fixed; **HoltTest1 `easyos` PASSes**
-(run eo3 on czerny, bko-holt bba54f10d687 from 7ef1b103) and the user
-approved its fsmeta/judge result (eo2's, the same as eo3's). Open: the
-BackShot1 scripts (they need Puppy's BackShot1 support, on og1/20261211,
-in main first) and the A100 run (ask the user first).
+Status 2026-12-12 (os/easyos; an earlier state merged into main as
+d5df174a at the user's word): the QEMU rehearsal PASSes; bko-holt's support
+is built, reviewed twice and the findings fixed; HoltTest1 `easyos` PASSes
+(eo3) and the user approved its fsmeta/judge result; the BackShot1 scripts
+are built and **a full BackShot1 cycle in QEMU PASSes** (bs1-qemu.py on
+czerny, 1c195290: adopt, backup, rescue restore, restored boot, verify; 0
+unexpected differences). Open: the A100 run (ask the user first), and a
+user decision on whether load should leave out the running flag
+`.fsckme.flg` (below, "BackShot1 scripts as built").
 
 Status 2026-12-12, later (os/easyos, on Puppy's BackShot1 support): the
 BackShot1 scripts are written and unit-tested ("BackShot1 scripts as
@@ -283,6 +285,14 @@ approval); the BackShot1 scripts' QEMU rehearsals (item 10, below); the
 A100 run.
 
 ## BackShot1 scripts as built (os/easyos, 2026-12-12)
+
+**bs1-qemu PASS (2026-12-12, czerny, os/easyos 1c195290, port 3170,
+`--reserve 8 6`):** run `easyos-7.5.3-20261212-135211`, repo 1.1G, one
+restore, PASS; compare: missing 0, added 3, changed 773, none unexpected.
+Earlier runs stopped on the avahi check (no avahi in EasyOS, fixed in
+99267a9f) and on bs1-verify (e2fsck's lost+found at the restored first boot
+and seven per-boot rewrites plus xwin.log, accepted in 1c195290). Logs:
+czerny:/bkoscratch/easyos-wt/bs1qemu-{1,2,3-pass}/.
 On Puppy's framework (`is_puppy`'s branches: the layout's tree, the
 private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
 58296547, 8b5881c5, 1d273590, 4a05ec96.

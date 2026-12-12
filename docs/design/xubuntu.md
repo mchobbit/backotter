@@ -13,11 +13,10 @@ bs1-adopt adds family S's unlock afterwards. `xubuntu-bootstrap-qemu.sh`
 rehearses the install and BackShot1's adopt and unlock boots in QEMU. Unit
 tests are in `testvm/test2/tests/test_xubuntu_bootstrap.py`.
 
-**Status: nothing has been rehearsed or run yet: no QEMU rehearsal, no run
-on the A100.** Only the unit tests (51, green on the Mac and on Cinqcent,
-where bash 5 and PyYAML run the bs1-luks and cloud-init cases), `bash -n`,
-shellcheck 0.10.0 (clean) and a read-only reading of the ISO have been
-done. The first rehearsal needs the user's go-ahead.
+**Status (2026-12-12): the QEMU rehearsal passes (run 2, Cinqcent, all
+four boots, UNLOCK=drive); no run on the A100 yet.** The work is on branch
+`os/xubuntu` (docs/os-branches.md). Unit tests: 64, green; `bash -n` and
+shellcheck 0.10.0 clean. See "Rehearsal" below for the runs.
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -226,10 +225,10 @@ under 25 GiB.
   settle it; `lv_bytes scaled` is ready if it is SCALED.
 - **No recovery key** (UNVERIFIED). curtin adds one only if the UI sends one;
   the UI's recovery-key pages may be for TPM installs only.
-- **cryptsetup's defaults** (UNVERIFIED). luksFormat runs with no options,
-  as curtin does, so the live cryptsetup 2.8.4's compiled-in defaults apply
-  (expected LUKS2, aes-xts-plain64, argon2id); the script prints luksDump's
-  summary. The key comes on stdin (`--key-file=-`) instead of subiquity's
+- **cryptsetup's defaults** (verified in the rehearsal). luksFormat runs
+  with no options, as curtin does, so the live cryptsetup 2.8.4's
+  compiled-in defaults apply: luksDump shows LUKS2, aes-xts-plain64,
+  argon2id. The key comes on stdin (`--key-file=-`) instead of subiquity's
   temp file: the same bytes.
 - **The wipe.** wipefs on each node, then the first 4 MiB and last 1 MiB
   zeroed, and the new partitions' first MiB; curtin's is
@@ -265,14 +264,20 @@ under 25 GiB.
   leaves it too.
 - **OEM machines.** A machine for which `ubuntu-drivers list-oem` names a
   metapackage is refused (see setup_target and OEM above); the installer
-  would install it and maybe the OEM kernel. Whether the A100 matches one is
-  not known until the script runs there.
+  would install it and maybe the OEM kernel. Checked 2026-12-12 against the
+  apt sources list-oem reads: the archive's resolute and resolute-updates
+  indexes (all four components) have one `oem-*-meta`, `oem-qemu-meta`
+  (`meta(dmi:*:pnUBUNTUQEMUTEST:*)`), and the ISO's pool has none. So the
+  A100 (Lenovo IdeaCentre A100, F0J6006UFR, BIOS O6MKT0DA) matches nothing,
+  as long as no new OEM metapackage reaches the archive: recheck the indexes
+  just before the real run.
 - **Online only.** The script refuses to run unless archive.ubuntu.com
   resolves: the installer's offline path (no updates, no language packs
   beyond the pool) is not replayed.
 - **The bootloader id** (UNVERIFIED). `ubuntu`, from GRUB_DISTRIBUTOR (the
-  image's os-release NAME). Whether grub-multi-install also writes
-  `EFI/BOOT/BOOTX64.EFI` was not checked; nothing depends on it.
+  image's os-release NAME). grub-multi-install also writes
+  `EFI/BOOT/BOOTX64.EFI` (seen in the rehearsal's ESP listing); nothing
+  depends on it.
 
 ## BackShot1's unlock: family S
 
@@ -295,7 +300,7 @@ GRUB's command line (`root=/dev/mapper/ubuntu--vg-ubuntu--lv ro quiet
 splash`) has none of the `rd.luks.*` options that would override crypttab.
 No change to bs1-luks or other existing code was needed.
 
-## Rehearsal (QEMU, on a KVM host): not run yet
+## Rehearsal (QEMU, on a KVM host): PASS (2026-12-12)
 
 ```
 xubuntu-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]     # PORT 2979 by default
@@ -328,6 +333,34 @@ Secure Boot build with an empty store, 8 GiB of RAM, QEMU's user network
 
 No farm guest builder exists for Xubuntu (none was asked for).
 
+Both runs were on Cinqcent (Chopin's RAM disk was full that day), under
+`cmp-run.sh --reserve 10 12` in /mnt/bko-ram, `DISK_DIR=/bkoscratch/xubuntu-wt`,
+from a copy of `os/xubuntu` in `~/backotter-work/xubuntu-wt`, with the test
+image `backotter-live-linux-dev.20261212.cf9c247-amd64.img`. Their logs and
+fact files are kept in `~/backotter-work/xubuntu-wt/runs/run{1,2}/` there.
+
+| run | commit | result |
+| --- | --- | --- |
+| 1 | 25848b09 | PASS, 56 checks; about 28 min, the install 23 min (the root copy 250 s, the postinstall 14 min: language packs and unattended-upgrades). But the facts showed the image's 7.0.0-30 kernel packages gone: see below |
+| 2 | b6aaa87d | PASS, 57 checks (the new old-kernel check included); about 26 min, the install 20.5 min. SSH 21 s after power-on with the drive, nothing typed; 72 s with the passphrase typed after keyfile-timeout |
+
+Run 1's finding: `apt-get install linux-generic` brought 7.0.0-48, and
+curtin's autopurge of 7.0.0-30's signed image installs
+`linux-image-unsigned-7.0.0-30-generic` for the zfs modules' OR dependency,
+as curtin does too (checked in chroots of the ISO's layers). But under the
+rescue stick's kernel apt didn't count 7.0.0-30 as the booted kernel, so
+unattended-upgrades later removed its packages; the installer, running under
+7.0.0-30, keeps them. Fixed in b6aaa87d: every apt in the target reads
+`APT_CONFIG=/run/bko-live-kernel.conf`, which marks the live kernel's
+version as booted, and the xubuntu boot checks the old kernel's package
+state and files in /boot.
+
+Settled by the rehearsal: cryptsetup's defaults (LUKS2, aes-xts-plain64,
+argon2id), `EFI/BOOT/BOOTX64.EFI` written, `ubuntu-drivers list-oem` names
+nothing for a QEMU machine. Still open: the LV sizing policy, a recovery
+key, the mirror, netplan's file, /cdrom (an attended install would settle
+them).
+
 ## Real run (the A100): not run yet
 
 Put `xubuntu-bootstrap.sh` and the ISO in `backshot1/xubuntu/` on mybig512,
@@ -350,7 +383,7 @@ S), one reboot with the drive plugged in and nothing typed, and the cycle
 ## Open points
 
 - The UNVERIFIED items above: the LV sizing policy, a recovery key,
-  cryptsetup's defaults, the mirror, netplan's file, the bootloader id and
-  BOOTX64, /cdrom. One attended install's
+  the mirror, netplan's file, /cdrom. One attended install's
   `/var/log/installer` (curtin's configs and log) would settle most of them.
-- The first QEMU rehearsal, then the real run, each after the user says so.
+- The real run on the A100, after the user says so (the rehearsal passed
+  2026-12-12).

@@ -849,8 +849,14 @@ rf_health() {
 # then one line per failed unit or service that isn't up, sorted.  A
 # restored machine may have no line its source lacked.  Under s6 the boot's
 # s6-rc change may still be running when SSH answers (sshd is a longrun,
-# up before the oneshots behind it, e.g. Artix's mount-net): wait for it to
-# end first, as systemd's is-system-running --wait does (up to 300 s).  So
+# up before the oneshots behind it): wait for it to end first, as systemd's
+# is-system-running --wait does (up to 300 s).  Artix's mount-net isn't in
+# that change: it is in the network bundle, which network-detection's
+# oneshot brings up from a background `sh .../network-detection/shell_up`
+# that polls `ip route` each second (up to 60 s) and then runs its own
+# `s6-rc -bu change network`; between the two changes no s6-rc process
+# runs, so wait while that sh does too (t2h-20261212T0744-5429 choubox:
+# "down mount-net" on the restored side only, with the s6-rc wait alone).  So
 # with OpenRC (while an openrc, or Gentoo's older rc, process runs the
 # runlevel, or rc-status shows a service starting) and dinit (while dinitctl
 # list shows one starting, "<<"), and PCLinuxOS (while its rc, or the prcsys
@@ -868,7 +874,7 @@ elif command -v dinitctl >/dev/null; then
     dinitctl list | awk "!/^\\[[^]]*\\+[^]]*\\]/ {sub(/^\\[[^]]*\\] */, \"\"); print \"down \" \$1}" | sort
 elif command -v s6-rc >/dev/null; then
     echo s6
-    i=0; while [ $i -lt 300 ] && grep -qsx s6-rc /proc/[0-9]*/comm; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for s6-rc" >&2
+    i=0; while [ $i -lt 300 ] && { grep -qsx s6-rc /proc/[0-9]*/comm || ps -e -o args= 2>/dev/null | grep -q "^[^ ]*sh /etc/s6/sv/network-detection/shell_up"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for s6-rc" >&2
     s6-rc -da list | sed "s/^/down /" | sort
 elif command -v herd >/dev/null; then
     # Guix System: herd status lists its services under Started:, Stopped:

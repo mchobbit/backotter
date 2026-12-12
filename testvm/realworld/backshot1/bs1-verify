@@ -58,6 +58,14 @@
 # blessing, no one-shot entry left, the command line).  --boot checks a
 # boot of the other slot (bootctl set-oneshot), or of the default again.
 #
+# On Puppy Linux (docs/design/puppy.md) the files' tree is the layout's,
+# the frugal install's partition and the ESP, mounted read-only under
+# RO_MOUNTS as before the backup (bs1-manifest's Puppy rules: the save
+# folder's upper matched as /, its boot's churn); the root-on-disk check is
+# of /initrd/mnt/dev_save, the boot is over when rc.services is (bs1-common's
+# system_settled), and the restore's log is beside the install's directory,
+# /initrd/mnt/dev_save/bko-holt (load writes nothing into the save folder).
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
 # boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
@@ -311,14 +319,15 @@ fstype_at() {
 # boot_finished STATE RC: whether system_settled (bs1-common), which said
 # STATE and returned RC, saw the boot finish: systemd running or degraded
 # (degraded's failed units are judged by "no unit fails that didn't before
-# the backup"), FreeBSD's rc, Slackware's rc.M or PCLinuxOS's rc done, or
+# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc or Puppy's
+# rc.services done, or
 # no-systemd, an init it can't judge.  Not a boot still "starting" or "initializing" after its
 # 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
 # only "unknown" failed, and those passed.
 boot_finished() {
     if [[ $2 -eq 0 ]]; then
         case $1 in
-            running|degraded|rc-finished|rc.M-finished|rc.d-finished|no-systemd) return 0 ;;
+            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|no-systemd) return 0 ;;
         esac
     fi
     if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
@@ -409,7 +418,11 @@ new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-af
 [[ -z $new_failed ]] || say "failed since the backup: $new_failed"
 check "no unit fails that didn't before the backup" test -z "$new_failed"
 check "the same swap is in use" swap_same
-check "the restore's log is on the restored system" test -d /var/log/bko-holt
+if is_puppy; then
+    check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"
+else
+    check "the restore's log is on the restored system" test -d /var/log/bko-holt
+fi
 if efi_booted && [[ -n $FREEBSD ]]; then
     check "firmware booted the restored ESP's entry" bsd_booted_the_restored_esp
 elif efi_booted; then

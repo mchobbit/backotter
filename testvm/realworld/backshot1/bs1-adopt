@@ -16,7 +16,10 @@
 # that a UEFI boot's ESP is mounted from fstab at /boot/efi.  On an image
 # system (SteamOS: image_system, below) it installs nothing: it never runs
 # the package manager nor makes the root writable, and stops naming what is
-# missing; its /etc files go into the update keep list (steamos_keep).
+# missing; its /etc files go into the update keep list (steamos_keep).  On
+# Puppy Linux (docs/design/puppy.md) it installs and changes nothing:
+# puppy-bootstrap.sh set BackShot1 up offline, and adopt only checks that
+# (puppy_check, below).
 #
 # Then, on an install with LUKS, sets its initramfs to unlock with the
 # passphrase in keys/disk-passphrase on this drive, falling back to the prompt
@@ -151,6 +154,11 @@ if (. "$here/bs1-common" && is_truenas); then truenas=yes; fi
 sysupdate=no
 # shellcheck disable=SC1091
 if (. "$here/bs1-common" && is_sysupdate); then sysupdate=yes; fi
+# Puppy Linux (bs1-common's is_puppy, by PUPSTATE; os-release says Debian,
+# bdrv's), the same way.
+puppy=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_puppy); then puppy=yes; fi
 
 # init_system COMM [EXE]: the init system, by PID 1's name and the distro.
 # Slackware's PID 1 is sysvinit's, but its services aren't in /etc/init.d
@@ -1195,6 +1203,86 @@ adopt_guix() {
 EOF
     guix system reconfigure --allow-downgrades "$sys"
 }
+
+# Puppy Linux (docs/design/puppy.md): puppy-bootstrap.sh set BackShot1 up
+# in the save layer offline (Puppy's apt's openssh-server, avahi-daemon and
+# fdisk, held; root by key only; the fixed host key; "sshd: ALL" in
+# hosts.allow; /etc/init.d/rc.firewall-backshot1, which opens tcp 22 and udp
+# 5353 in front of rc.firewall's DROP and starts sshd and avahi at every
+# boot; the host name).  Adopt installs nothing and changes nothing there:
+# a package from apt would change the held set, and a busybox-init system
+# has no service manager for start_service.  It checks, and names whatever
+# isn't so: PUPMODE 12 (the only one bko-holt dumps), the frugal install's
+# partition at /initrd/mnt/dev_save, the host name, root's keys, the host
+# key, sshd's configuration (sshd -t; sshd -T: root by key only, no
+# passwords), TCP wrappers, the start script (and Debian's own two scripts
+# off), sshd and avahi running, the firewall's two rules, the tools the
+# scripts use, and the drive's bko-holt.  No LUKS step: a Puppy frugal
+# install is a FAT ESP and a plain ext4, and bko-holt refuses anything else.
+# (no_sleep, first, is as on any system: a drop-in only where there is
+# elogind.)
+PUPPY_START=/etc/init.d/rc.firewall-backshot1
+PUPPY_HOSTS_ALLOW=/etc/hosts.allow
+# (pc runs each check it is given: shellcheck can't see them called.)
+# shellcheck disable=SC2317
+puppy_check() {
+    local bad=0 mode t h
+    pc() {
+        local what=$1
+        shift
+        if "$@" >/dev/null 2>&1; then echo "ok    $what"; else echo "bs1-adopt: FAIL  $what" >&2; bad=1; fi
+    }
+    pc_keys() {
+        local line
+        [[ -f /root/.ssh/authorized_keys ]] || return 1
+        while read -r line; do
+            [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys || return 1
+        done <"$keys/authorized_keys"
+    }
+    pc_sshd_t() {
+        local t
+        t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
+        grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
+    }
+    pc_host() { [[ $(cat /etc/hostname 2>/dev/null) == "$SOURCE_HOST" && ${h%%.*} == "$SOURCE_HOST" ]]; }
+    pc_debian_off() { [[ ! -x /etc/init.d/ssh && ! -x /etc/init.d/avahi-daemon ]]; }
+    pc_rules() {
+        command -v iptables >/dev/null || return 1
+        iptables -C INPUT -p tcp --dport 22 -j ACCEPT && iptables -C INPUT -p udp --dport 5353 -j ACCEPT
+    }
+    # shellcheck disable=SC1091
+    mode=$( (. "$here/bs1-common" && puppy_mode) ) || mode=
+    pc "PUPMODE is 12 (PUPSTATE says ${mode:-none}): the save folder is the overlay's upper, written as it goes" test "$mode" = 12
+    pc "the frugal install's partition is mounted at /initrd/mnt/dev_save" findmnt -rn /initrd/mnt/dev_save
+    h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    pc "the host name is $SOURCE_HOST (/etc/hostname, and the kernel's: ${h:-none})" pc_host
+    pc "root's authorized_keys has the drive's keys" pc_keys
+    pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
+    pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+    pc "sshd -t" "$(command -v sshd || echo /usr/sbin/sshd)" -t
+    pc "sshd -T: root by key only, no passwords" pc_sshd_t
+    pc "TCP wrappers let sshd in (\"sshd: ALL\" in $PUPPY_HOSTS_ALLOW)" grep -qx 'sshd: ALL' "$PUPPY_HOSTS_ALLOW"
+    pc "$PUPPY_START is executable (rc.services runs it at every boot)" test -x "$PUPPY_START"
+    pc "Debian's own /etc/init.d/ssh and avahi-daemon aren't executable (rc.services would start them too)" pc_debian_off
+    pc "sshd runs" running sshd
+    pc "avahi-daemon runs ($SOURCE_HOST.local)" running avahi-daemon
+    pc "the firewall lets tcp 22 and udp 5353 in (iptables)" pc_rules
+    for t in python3 findmnt lsblk sfdisk blkid dpkg-query; do
+        pc "$t is there" command -v "$t"
+    done
+    if [[ -d /sys/firmware/efi ]]; then pc "efibootmgr is there" command -v efibootmgr; fi
+    pc "the drive's bko-holt runs here ($here/bin/bko-holt --version)" "$here/bin/bko-holt" --version
+    [[ $bad -eq 0 ]] || { echo "bs1-adopt: this Puppy isn't as puppy-bootstrap.sh leaves it; adopt changes nothing on Puppy: put it right, or install it again" >&2; return 1; }
+}
+
+if [[ $puppy == yes ]]; then
+    echo "== Puppy Linux: puppy-bootstrap.sh's setup, checked (adopt installs and changes nothing here)"
+    puppy_check || exit 1
+    echo "== LUKS: none on a Puppy frugal install"
+    ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+    echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""
+    exit 0
+fi
 
 if [[ $distro == guix ]]; then
     :   # adopt_guix, below: the hostname and the tools are in the configuration

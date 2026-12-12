@@ -196,7 +196,9 @@ whose old "Puppy Linux" entries `efi-dedupe --label` deletes). PUPMODE 13
 is refused live: nothing on disk says when Puppy last saved. The stick's
 `source open` refuses a frugal install (`puppy_frugal`) and points at
 `dump --disk`: there is no root to chroot the dump into. Items 7 and 8
-remain.
+are built in BackShot1 (2026-12-12, unit tests only,
+`testvm/test2/tests/test_bs1_puppy.py` and `test_bs1_manifest.py`'s
+`PuppyChurn`); see the status under each.
 
 Review fixes (2026-12-11):
 
@@ -259,6 +261,40 @@ User decisions (2026-12-12):
    - an adopt branch that installs nothing and only checks;
    - `bs1-common`'s systemd test: Puppy has `systemctl` but runs busybox
      init.
+
+   Status (built, 2026-12-12):
+   - `is_puppy` is PUPSTATE's presence. `puppy_mode` reads PUPMODE
+     without sourcing the file.
+   - `root_mount` on Puppy is `/initrd/mnt/dev_save`. The root-on-disk
+     checks in `bs1-backup` and `bs1-verify` then check the save partition
+     instead of being skipped.
+   - `puppy_scratch` mounts a private tmpfs (`bs1-scratch`, mode 755) at
+     `TREE` and at `RO_MOUNTS`. The mount points live inside it:
+     - the binds' `initrd/mnt/dev_save`;
+     - the ESP's hint, mounted read-only at `RO_MOUNTS/run/puppy/esp` and
+       bound at `TREE/run/puppy/esp` (holt's `ESP_AT`);
+     - the preflight's header directory.
+
+     `drop_tree` unmounts both and removes the two empty mount-point
+     directories. Only those two stay in the upper, and only while a run
+     lasts.
+   - The tree and the coverage check come from the layout
+     (`internal_mounts`). Phase 1 mounts the ESP before `check_coverage`.
+   - `package_list` gives dpkg's lines, then woof's.
+   - `system_settled` waits until no process has `rc.sysinit` or
+     `rc.services` as an argument, then reports `rc.services-finished`.
+   - `failed_units` and `hold_snapshotters` skip `systemctl`.
+   - `bs1-verify` expects the restore log at `/initrd/mnt/dev_save/bko-holt`.
+   - `bs1-restore` subtracts the diff's removals under the save folder's
+     `work/`.
+   - `bs1-adopt` changes nothing on Puppy. `puppy_check` checks:
+     - PUPMODE 12, the save partition, the host name and the keys;
+     - `sshd -t` and `sshd -T`, TCP wrappers, the start script, and
+       Debian's two scripts off;
+     - that sshd and avahi run, the iptables rules, the tools, and
+       bko-holt.
+
+     It names each failure and stops.
 8. **Churn rules for bs1-manifest:**
    - `fsckme.flg` on the save partition (each boot; removed at clean
      shutdown);
@@ -268,6 +304,23 @@ User decisions (2026-12-12):
      `/var/run` pid files and sockets (persistent in Puppy), avahi's and
      sshd's runtime files;
    - the 30 s firewall watcher's pid file and `/run/backshot1.boot`.
+
+   Status (built, 2026-12-12):
+   - A Puppy baseline is one with a save folder's `upper` directory under
+     `initrd/mnt/dev_save` (`puppy_uppers`).
+   - The upper is matched as `/` for the generic lists (`puppy_logical`).
+   - `puppy_rules` add, by real paths with the prefixes escaped:
+     - `fsckme.flg`, in the partition's root and in the install's
+       directory;
+     - in the upper: the two machine-ids, `tmp` and `tmp/*`, `initrd` and
+       `initrd/*`, `run/*.pid`, `run/*/pid`, `var/run/*.pid`,
+       `var/run/*/pid` and `run/backshot1.boot`;
+     - the save folder's `work/*`.
+   - Added by the restore: `initrd/mnt/dev_save/bko-holt` and what is in
+     it.
+   - Everything else is compared with no exception: the sfs files, the
+     kernel, initrd, SAVESPEC and the ESP.
+   - No socket rule is needed: the manifest leaves sockets out.
 
 ## Open and unverified points
 

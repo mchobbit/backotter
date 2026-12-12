@@ -380,7 +380,7 @@ class TestCommon(unittest.TestCase):
         self.assertNotIn("fwupd", m.group(1))
         self.assertRegex(t, r'(?m)^UPDATER_DAEMONS="systemd-sysupdated fwupd"')
         self.assertRegex(t, r'(?m)^SYSUPDATE_MASK="[^"]*fwupd\.service')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy; then", t)
 
     def test_package_list(self):
         su = self.bin / "systemd-sysupdate"
@@ -534,7 +534,7 @@ class TestWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "layout.json"
             p.write_text(json.dumps(corpus()))
-            script = f"is_abroot() {{ return 1; }}\nis_steamos() {{ return 1; }}\nis_ostree() {{ return 1; }}\nOSTYPE=linux\n{lib}\nunhinted_check {p}"
+            script = f"is_abroot() {{ return 1; }}\nis_steamos() {{ return 1; }}\nis_puppy() {{ return 1; }}\nis_ostree() {{ return 1; }}\nOSTYPE=linux\n{lib}\nunhinted_check {p}"
             r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             d2 = corpus()

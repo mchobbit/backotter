@@ -99,11 +99,19 @@ the ESP at boot: docs/design/gnome-os.md), shim, systemd-boot, the UKIs,
 Secure Boot's keys and the extension images are held byte for byte, each
 UKI by its name without a boot counter (SYSUPDATE_* and the comment above
 them).
+
+On Puppy Linux (a frugal install: docs/design/puppy.md), ROOT is the ext4 at
+initrd/mnt/dev_save and the ESP at run/puppy/esp, never the merged /.  The
+save folder's upper is matched against the lists as / (puppy_logical); the
+rest of the partition (the sfs files, the kernel, the initrd, SAVESPEC) and
+the ESP must come back as they were, and only the boot's own churn
+(PUPPY_IN_UPPER and the rest, puppy_rules) is expected besides.
 """
 
 import base64
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import json
 import os
@@ -484,6 +492,61 @@ TRUENAS_EXPECTED = ["audit/*.db-wal", "audit/*.db-shm", "audit/syslog-ng-*.rqf",
 # nor two plain reboots changed a row (2026-11-25).
 TRUENAS_DB_VOLATILE = []
 
+# Puppy Linux (docs/design/puppy.md; bs1-common's is_puppy).  The tree is
+# the frugal install's ext4 at initrd/mnt/dev_save and the ESP at
+# run/puppy/esp (holt/src/puppy.rs), never the merged /.  The save folder's
+# upper (PSUBDIR/PREFIXsave/upper) holds the running system's own changes:
+# it is matched against the lists as / (puppy_logical), as SteamOS's /etc
+# upper is as etc/.  Everything else is compared with no exception: load
+# regenerates nothing on Puppy, so the sfs files, the kernel, the initrd,
+# SAVESPEC, AUTOSAVE and the ESP come back as they were.  A Puppy baseline
+# is one with such an upper, as a directory.  Its boot's own churn, by the
+# upper's and the partition's own paths (puppy_rules):
+#   - fsckme.flg, in the partition's root or the install's directory (where
+#     bko-holt dump looks for it): written at each boot, removed at a clean
+#     shutdown;
+#   - in the upper (PUPPY_IN_UPPER): etc/machine-id and
+#     var/lib/dbus/machine-id, made anew by dbus-uuidgen at each boot (other
+#     bytes, where REMADE wants the same); tmp, emptied at each boot;
+#     initrd/, rc.update's; the pid files in run/ and var/run/, plain
+#     directories in the save layer, not tmpfs: sshd's run/sshd.pid,
+#     avahi's run/avahi-daemon/pid and the 30 s firewall watcher's
+#     run/backshot1-fw.pid among them (their sockets are in no manifest's
+#     rows: read() leaves sockets out); and run/backshot1.boot, the boot_id
+#     rc.firewall-backshot1 keeps;
+#   - the save folder's work/, overlayfs's scratch, which load restores
+#     empty (holt's puppy_restore_globs).
+# Added by the restore (PUPPY_ADDED): load's log beside the install's
+# directory, initrd/mnt/dev_save/bko-holt.
+PUPPY_SAVE_AT = "initrd/mnt/dev_save"
+PUPPY_UPPER = re.compile(r"initrd/mnt/dev_save/((?:[^/]+/)?[^/]+save)/upper")
+PUPPY_IN_UPPER = ["etc/machine-id", "var/lib/dbus/machine-id", "tmp", "tmp/*", "initrd", "initrd/*",
+                  "run/*.pid", "run/*/pid", "var/run/*.pid", "var/run/*/pid", "run/backshot1.boot"]
+PUPPY_ADDED = [f"{PUPPY_SAVE_AT}/bko-holt", f"{PUPPY_SAVE_AT}/bko-holt/*"]
+
+
+def puppy_uppers(rows):
+    """The save folders' uppers in a Puppy manifest's ROWS (directories)."""
+    return sorted(rel for rel, r in rows.items() if PUPPY_UPPER.fullmatch(rel) and stat.S_ISDIR(int(r[0], 8)))
+
+
+def puppy_logical(rel, uppers):
+    """REL as the lists name it on Puppy: below an upper, as its path in /."""
+    for u in uppers:
+        if rel.startswith(u + "/"):
+            return rel[len(u) + 1:]
+    return rel
+
+
+def puppy_rules(uppers):
+    """The boot's churn on Puppy, as patterns of the tree's own paths."""
+    pats = [f"{PUPPY_SAVE_AT}/fsckme.flg"]
+    for u in uppers:
+        e = glob.escape(u)
+        save = e[:-len("/upper")]
+        pats += [f"{e}/{p}" for p in PUPPY_IN_UPPER] + [f"{save}/work/*", f"{save.rpartition('/')[0]}/fsckme.flg"]
+    return sorted(set(pats))
+
 
 def present_same(a, b):
     """A SOLUS_PRESENT path's rows, before and after: both regular files."""
@@ -695,7 +758,9 @@ def abroot_logical(rel, present):
     return ABROOT_HELD + rel
 
 
-def logical(rel, ostree=None, abroot=None, steamos=False):
+def logical(rel, ostree=None, abroot=None, steamos=False, puppy=()):
+    if puppy:
+        rel = puppy_logical(rel, puppy)
     return abroot_logical(ostree_paths.logical(steamos_logical(rel) if steamos else rel, ostree), abroot)
 
 # SteamOS 3 (docs/design/steamos.md, "Per-boot churn and bs1-manifest's
@@ -1800,7 +1865,7 @@ def linked(row):
     return len(row) > 8 and row[7] != "-"
 
 
-def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False):
+def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=False, puppy=()):
     # A directory's size only says how big it has ever been, and its mtime
     # moves whenever something inside it does.
     if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
@@ -1808,7 +1873,7 @@ def same(rel, a, b, store, ostree=None, abroot=None, remade_also=(), steamos=Fal
     remade = (REMADE + STORE_REMADE.get(store, []) + (ostree_paths.REMADE if ostree else []) + (ABROOT_REMADE if abroot else [])
               + list(remade_also))
     # SteamOS's rootfs: nothing is remade there.
-    if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos), pat) for pat in remade):
+    if not (steamos and steamos_strict(rel)) and any(fnmatch.fnmatch(logical(rel, ostree, abroot, steamos, puppy), pat) for pat in remade):
         # Written again by the running system, so its flags are its kernel's.
         return a[:4] + a[5:6] == b[:4] + b[5:6] and links_same(a, b, flags=False)
     return a[:6] == b[:6] and links_same(a, b)
@@ -1830,7 +1895,7 @@ def xattr_diff(a, b):
     return "; ".join(f"{k}: {show(x.get(k))} -> {show(y.get(k))}" for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k))
 
 
-def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False):
+def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=()):
     """Whether a difference at REL is one a boot or the restore makes.  STORE:
     "nixos" or "guix" for a store system, else None.  OSTREE:
     the default deployment (its etc is etc), or "-" (an ostree system's whose
@@ -1838,13 +1903,14 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False):
     new, so the ADDED lists apply too.  ABROOT: the present root's label
     (abroot_logical).  STEAMOS: a SteamOS baseline: steamos_strict's paths
     get nothing, the rest is matched as steamos_logical has it, and
-    STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself."""
+    STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself.
+    PUPPY: a Puppy baseline's save folder uppers, each matched as /."""
     if steamos and steamos_strict(rel):
         return False
     pats = EXPECTED + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
     if added:
         pats = pats + ADDED + (ostree_paths.ADDED if ostree else [])
-    lrel = logical(rel, ostree, abroot, steamos)
+    lrel = logical(rel, ostree, abroot, steamos, puppy)
     if any(fnmatch.fnmatch(lrel, pat) for pat in pats):
         return True
     own = (STEAMOS_EXPECTED + (STEAMOS_ADDED if added else [])) if steamos else []
@@ -2076,8 +2142,13 @@ def compare(old_path, new_path, reformatted=False):
     bsd, bsd_remade = (FREEBSD_EXPECTED, FREEBSD_REMADE) if FREEBSD_SOURCE in old else ([], [])
     if bsd:
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
+    pup = puppy_uppers(old)
+    pup_expected, pup_added = (puppy_rules(pup), PUPPY_ADDED) if pup else ([], [])
+    if pup:
+        print(f"Puppy: the save folder's upper ({' '.join(pup)}) matched as /; the rest of the frugal install's partition and "
+              f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added by the restore: {' '.join(pup_added)}")
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
-                                                                steamos))
+                                                                steamos, puppy=pup))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -2100,7 +2171,9 @@ def compare(old_path, new_path, reformatted=False):
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
-        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos)
+        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup)
+                       and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
+                       and not (label == "added" and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol

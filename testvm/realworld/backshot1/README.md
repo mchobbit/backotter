@@ -1676,6 +1676,41 @@ hostname and the paths above that adopt had written.  The restored system,
 adopted again and rebooted, answers as `thinkpad.local` with the fixed key,
 and passes the preflight.
 
+## Puppy Linux: a frugal install, PUPMODE 12
+
+Puppy Linux (docs/design/puppy.md; TrixiePup64 Wayland) is a frugal install.
+The ESP is p1. The ext4 at `/initrd/mnt/dev_save` holds:
+- the kernel, the initrd and the sfs files;
+- the save folder, whose `upper/` is the running overlay's upper.
+
+os-release says Debian (bdrv's). BackShot1 knows Puppy by
+`/etc/rc.d/PUPSTATE` (`is_puppy` in bs1-common), and bko-holt dumps it only
+in PUPMODE 12.
+
+**The tree.** The tree is the layout's: the save partition as mounted, and
+the ESP at `/run/puppy/esp`. Nothing mounts the ESP, so phase 1 mounts it
+read-only as the dump's hint says. The tree is never the merged `/`. The
+root-on-disk checks are of `/initrd/mnt/dev_save`.
+
+**Nothing in the save layer.** Puppy's `/run` is a plain directory in the
+save layer. So `TREE` and `RO_MOUNTS` are each a private tmpfs
+(`puppy_scratch`), and drop_tree unmounts them and removes the mount points.
+
+**Adopt.** puppy-bootstrap.sh sets up SSH, mDNS, the firewall rules and the
+host name offline. `bs1-adopt` installs and changes nothing on Puppy. It
+only checks that setup (`puppy_check`) and names what isn't so.
+
+**The boot and the manifest.** The boot is over when rc.services is
+(`rc.services-finished`). bs1-manifest matches the upper as `/` and expects
+only Puppy's own churn:
+- `fsckme.flg`;
+- the machine-ids, `tmp`, `initrd/`, and the pid files in `run/` and
+  `var/run/`;
+- `run/backshot1.boot`;
+- the save folder's `work/`, which load restores empty (bs1-restore takes
+  its removals out of the diff's count too);
+- load's log at `/initrd/mnt/dev_save/bko-holt`.
+
 ## Keeping a library of backups
 
 Each backup is a run of its own, named after the distro and the time:

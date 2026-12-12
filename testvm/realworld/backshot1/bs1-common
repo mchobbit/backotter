@@ -255,7 +255,44 @@ sysupdate_hold_updates() {
         say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
     fi
 }
-root_mount() { if is_ostree; then echo /sysroot; else echo /; fi; }
+# Puppy Linux (docs/design/puppy.md: TrixiePup64 Wayland, a frugal install
+# in PUPMODE 12), as bko-holt dump finds it live (holt/src/puppy.rs): by the
+# initrd's record of the boot, PUPSTATE, never by os-release (bdrv's
+# ID=debian).  There is no root on a disk: / is an overlay of the sfs files
+# under the save folder's upper, and /etc/fstab is empty.  The tree is the
+# layout's (internal_mounts): the ext4 Puppy has at PUPPY_SAVE_AT (vmlinuz,
+# initrd.gz, the sfs files, SAVESPEC and the save folder, whose upper/ is
+# the overlay's upper) and the ESP at /run/puppy/esp, which nothing
+# mounts: mount_hints mounts it read-only under RO_MOUNTS, as the dump's
+# hint says.  Never the merged /.  So the root-on-disk checks ask for
+# PUPPY_SAVE_AT (root_mount).  Puppy has bdrv's systemctl, but busybox init
+# is PID 1 (system_settled, failed_units, hold_snapshotters).  PUPSTATE
+# moves for the unit tests.
+PUPSTATE=/etc/rc.d/PUPSTATE
+PUPPY_SAVE_AT=/initrd/mnt/dev_save
+is_puppy() { [[ -f $PUPSTATE ]]; }
+# puppy_mode: PUPSTATE's PUPMODE, read, not sourced (12: the save folder is
+# the overlay's upper, written as it goes; dump refuses any other).
+puppy_mode() { sed -n "s/^PUPMODE=[\"']\{0,1\}\([0-9]*\).*/\1/p" "$PUPSTATE" 2>/dev/null | tail -n 1; }
+# Puppy's /run is a plain directory in the save layer, not a tmpfs, so
+# whatever BackShot1 made under it would be written into the save folder's
+# upper, which is in the backup (docs/design/puppy.md, item 7).
+# puppy_scratch DIR: a small private tmpfs of BackShot1's own at DIR (TREE,
+# RO_MOUNTS), unless it is there already; the tree's and the mount hints'
+# mount points (initrd/mnt/dev_save, run/puppy/esp, where holt's ESP_AT
+# has the ESP) are made in it, and the preflight's header directory.
+# drop_tree unmounts it and removes DIR: only DIR itself, an empty
+# directory, is in the upper while the run lasts (and so in the backup, and
+# in the baseline's manifest; verify makes it again).  Mode 755: TREE's is
+# the backup's root directory.
+PUPPY_SCRATCH=bs1-scratch
+puppy_scratch() {
+    [[ $(findmnt -rno SOURCE -M "$1" 2>/dev/null) == "$PUPPY_SCRATCH" ]] && return 0
+    mkdir -p "$1" || die "can't make $1"
+    must mount -t tmpfs -o mode=755,size=1m "$PUPPY_SCRATCH" "$1"
+    must mount --make-private "$1"
+}
+root_mount() { if is_ostree; then echo /sysroot; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
@@ -288,7 +325,7 @@ RO_MOUNTS=/run/bs1-ro
 SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-snapshots-manager-scheduler"
 hold_snapshotters() {
     local u
-    command -v systemctl >/dev/null || return 0
+    command -v systemctl >/dev/null && ! is_puppy || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -354,13 +391,15 @@ on_disk() {
 # and /efi, the ESP at /esp and home at /home as mounted, and the other
 # slot's rootfs, var and efi at /var/mnt, /var/mnt/var and /var/mnt/efi from
 # RO_MOUNTS.  A sysupdate system's too (is_sysupdate): GNOME OS's physical
-# root at / and its ESP at /boot, as mounted.  A raw partition's source
+# root at / and its ESP at /boot, as mounted.  Puppy's too (is_puppy): the
+# ext4 at /initrd/mnt/dev_save as mounted, and the ESP at /run/puppy/esp
+# from RO_MOUNTS; no /.  A raw partition's source
 # (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
 # mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos || is_sysupdate; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system too), and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system and Puppy too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -569,20 +608,29 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # other slot's bind at $TREE/var/mnt landed on the live /var/mnt too, over the
 # backup drive (/mnt/bs1-backup is var/mnt/bs1-backup there): the run's
 # scripts and its run dir were gone (S9, 2026-12-09).
+# Puppy's tree has no /: TREE and RO_MOUNTS are puppy_scratch's tmpfs, and
+# each bind's mount point (initrd/mnt/dev_save, run/puppy/esp) is made there.
 make_tree() {
     local path from dst list
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
-    if is_abroot || is_steamos; then mount_hints "$@"; fi
+    if is_puppy; then puppy_scratch "$RO_MOUNTS"; fi
+    if is_abroot || is_steamos || is_puppy; then mount_hints "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
     mkdir -p "$TREE"
+    if is_puppy; then puppy_scratch "$TREE"; fi
     while IFS=$'\t' read -r path from _; do
         [[ -n $path ]] || continue
         dst=$TREE${path%/}
+        if is_puppy; then must mkdir -p "$dst"; fi
         must mount --bind "$from" "$dst"
         must mount --make-private "$dst"
         must mount -o remount,bind,ro "$dst"
     done <<<"$list"
-    findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    # Puppy's TREE is a mount of its own (puppy_scratch): the save partition
+    # must be in it.
+    if is_puppy; then findmnt -rn "$TREE$PUPPY_SAVE_AT" >/dev/null || die "$PUPPY_SAVE_AT (on $1) isn't in the tree"
+    else findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    fi
 }
 
 drop_tree() {
@@ -590,6 +638,14 @@ drop_tree() {
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
+    # mount points, out of the save layer's /run again.
+    if [[ $(findmnt -rno SOURCE -M "$RO_MOUNTS" 2>/dev/null) == "$PUPPY_SCRATCH" ]]; then umount "$RO_MOUNTS"; fi
+    if is_puppy; then
+        for m in "$TREE" "$RO_MOUNTS"; do
+            [[ ! -d $m ]] || findmnt -rn "$m" >/dev/null || rmdir "$m" 2>/dev/null || true
+        done
+    fi
     sync
 }
 
@@ -656,8 +712,16 @@ rawpart_unstage() {
 }
 
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
+# Puppy's from DISTRO_SPECS, as bko-holt's os-release for it (puppy-2606),
+# not bdrv's debian-13.
+PUPPY_SPECS=/etc/DISTRO_SPECS
 distro_name() {
     local f name=linux
+    if is_puppy; then
+        name=puppy-$(sed -n "s/^DISTRO_VERSION=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$PUPPY_SPECS" 2>/dev/null | tail -n 1 || true)
+        printf '%s' "${name%-}" | tr -c 'A-Za-z0-9._-' '_'
+        return
+    fi
     for f in /etc/os-release /usr/lib/os-release; do
         [[ -r $f ]] || continue
         name=$(. "$f"; echo "${ID:-linux}${VERSION_ID:+-$VERSION_ID}")
@@ -687,6 +751,17 @@ sysupdate_packages() {
     done
 }
 
+# Puppy (docs/design/puppy.md): dpkg's (bdrv's Debian packages and what
+# Puppy's apt installed: puppy-bootstrap.sh's openssh-server, avahi-daemon
+# and fdisk) and PPM's list of the packages woof built into the sfs files.
+PUPPY_PKGS=/var/packages/woof-installed-packages
+# A line that says so for a list that can't be read (bs1-backup runs this
+# under set -e).
+puppy_packages() {
+    dpkg-query -W -f 'dpkg ${Package}\t${Version}\n' || echo "dpkg: dpkg-query listed nothing"
+    if [[ -r $PUPPY_PKGS ]]; then sed 's/^/woof /' "$PUPPY_PKGS"; else echo "woof: no $PUPPY_PKGS"; fi
+}
+
 # MocaccinoOS (docs/design/mocaccino.md; 26.12's ISO): Gentoo-built, with
 # /etc/gentoo-release, but no /var/db/pkg: its packages are luet's (its
 # database /var/luet/db; layers such as layers/system-x, which provide the
@@ -711,6 +786,8 @@ package_list() {
     # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
     # package managers below; an image could carry one as a tool).
     if is_sysupdate; then sysupdate_packages
+    # Puppy before dpkg, whose list is only part of it.
+    elif is_puppy; then puppy_packages
     # MocaccinoOS before Gentoo: it has /etc/gentoo-release too.  A line that
     # says so if luet lists nothing (bs1-backup runs this under set -e).
     elif is_mocaccino; then luet_packages || echo "luet listed no installed packages"
@@ -788,7 +865,7 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc once it's done; no-systemd at once on any other init.  "unknown" (or the state
+# PCLinuxOS's rc or Puppy's rc.services once it's done; no-systemd at once on any other init.  "unknown" (or the state
 # it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
@@ -813,8 +890,28 @@ bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 =
 rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
 RC_D_RC=/etc/rc.d/rc
 PCLINUXOS_RELEASE=/etc/pclinuxos-release
+# Puppy (is_puppy): busybox init runs rc.sysinit, and rc.services starts
+# every executable /etc/init.d/* one at a time (BackShot1's SSH,
+# rc.firewall-backshot1, among the first), so sshd answers before the rest
+# is through.  The boot is finished when no process's argument is either
+# script, matched whole as rc_d_running matches /etc/rc.d/rc.  bdrv's
+# systemctl is there, but systemd isn't PID 1.
+PUPPY_RC="/etc/rc.d/rc.sysinit /etc/rc.d/rc.services"
+puppy_rc_running() {
+    local r a=()
+    for r in $PUPPY_RC; do a+=(-e "${r//./\\.}"); done
+    grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
+}
 system_settled() {
     local s=''
+    if is_puppy; then
+        for _ in $(seq 60); do
+            puppy_rc_running || { echo rc.services-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
     if [[ $OSTYPE == freebsd* ]]; then
         for _ in $(seq 60); do
             bsd_rc_running || { echo rc-finished; return 0; }
@@ -850,7 +947,9 @@ system_settled() {
 }
 
 failed_units() {
-    if command -v systemctl >/dev/null; then
+    # Puppy's busybox init keeps no failed services: nothing.
+    if is_puppy; then return 0
+    elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one

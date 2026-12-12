@@ -117,7 +117,11 @@ fi
 # (openSUSE Aeon and MicroOS: /mnt is on the read-only root; "mkdir: cannot
 # create directory '/mnt/bs1-backup': Read-only file system", 2026-11-23).
 # No single quote in it: run_on_drive passes it to the stick inside a pair.
-DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q xfs 2>/dev/null; mount LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# The Linux lane's drive is XFS, and mounted as XFS by name: BusyBox's
+# mount (EasyOS) guesses a type from the partition's first bytes, and the
+# A100's drive, a hybrid ISO whose fourth partition is mybig512's XFS, came
+# up as iso9660, read-only, with the ISO's files (2026-12-12).
+DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q xfs 2>/dev/null; mount -t xfs LABEL=$BACKUP_LABEL \$d || exit 1; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted
@@ -134,6 +138,10 @@ if [[ -n $BSD ]]; then
     # tool root's on the drive (run_on_drive).
     HBASH=/usr/local/bin/bash PY3='/usr/local/bin/python3 -B' SUDO=mdo RUNDIR=/var/run/backotter
 fi
+# After DRIVE, before running a staged script: the drive holds backshot1/,
+# else a clear error, not sh's "No such file or directory" (127).  Not for
+# stage, which makes it.  The same rule on quotes.
+STAGED="[ -d \"\$d/backshot1\" ] || { echo \"backshot1: LABEL=$BACKUP_LABEL is mounted at \$d, but holds no backshot1/: the wrong file system (\$(findmnt -nro FSTYPE -M \"\$d\" 2>/dev/null || echo ?)), or nothing staged yet (backshot1 stage)\" >&2; exit 1; }"
 
 # lane_guard WHERE: FreeBSD: D3's guard, by the controller's own conf, before
 # DRIVE's fsck and mount touch the disk that has the lane drive's label.
@@ -145,13 +153,13 @@ lane_guard() {
 # run_on_drive SCRIPT ARGS...: on the installed system or the stick, whichever is up.
 run_on_drive() {
     local script=$1; shift
-    local cmd="$DRIVE; exec $HBASH \"\$d/backshot1/$script\" $*"
+    local cmd="$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/$script\" $*"
     if [[ -n $BSD ]]; then
         if on_host true 2>/dev/null </dev/null; then lane_guard host; on_host "$cmd"; return; fi
         lane_guard rescue
         # The tool root, whole, before its bash runs (bs1-tools-check says
         # what is wrong, and that `tools` on the installed system mends it).
-        cmd="$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\" || exit 3; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
+        cmd="$DRIVE; $STAGED; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\" || exit 3; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
         on_rescue "mdo sh -c '$cmd'"
         return
     fi
@@ -337,7 +345,7 @@ stage)
 adopt)
     old_login_if_new
     lane_guard host
-    on_host "$DRIVE; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
+    on_host "$DRIVE; $STAGED; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 tools)
     [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
@@ -368,15 +376,15 @@ format-lane)
     ;;
 unlock)
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --unlock"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --unlock"
     ;;
 phase1)
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\""
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\""
     ;;
 preflight)
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
     ;;
 to-stick)
     case ${2:-} in
@@ -420,7 +428,7 @@ to-stick)
     [[ -z $BSD ]] || on_host "$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\"" </dev/null ||
         die "not booting the stick: its tool root isn't ready (above): backshot1 tools"
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
     sleep 30
     wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
     ;;
@@ -615,13 +623,13 @@ verify)
     run=$(resolve_run "${2:?usage: backshot1 verify NAME}")
     echo "backup: $run"
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
     ;;
 check-boot)
     run=$(resolve_run "${2:?usage: backshot1 check-boot NAME}")
     echo "backup: $run"
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
 reboot-other)
     # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets

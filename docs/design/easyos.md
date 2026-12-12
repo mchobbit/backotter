@@ -128,8 +128,18 @@ util-linux's `blkid -c /dev/null -o device -t LABEL=...`, then
 `/usr/lib/udev/rules.d/60-persistent-storage.rules` is renamed `...HIDE`
 (a copy sits in `udevEOS/`, unchecked).
 
-`backshot1`'s DRIVE line already runs `modprobe -q xfs` before
-`mount LABEL=`, so the type guess sees xfs; it stays unrehearsed on EasyOS.
+`backshot1`'s DRIVE line runs `modprobe -q xfs` first. It passed the
+rehearsal, but there the drive is a plain XFS. On the A100 (2026-12-12) the
+drive is a hybrid Ubuntu ISO, with mybig512's XFS on its fourth partition.
+There an untyped `mount LABEL=mybig512` mounted that partition as iso9660,
+read-only, with the ISO's files. adopt then failed with "No such file or
+directory".
+
+Since then the Linux lane's DRIVE line mounts with `mount -t xfs LABEL=`.
+Every staged step also checks, after DRIVE, that the drive holds
+`backshot1/`, and names the file system if not. `stage` skips that check,
+since it makes the directory. bs1-qemu.py mounts its ext4 drive with
+`-t ext4`, and the rehearsal's mount on the rescue uses `-t xfs`.
 
 ### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common

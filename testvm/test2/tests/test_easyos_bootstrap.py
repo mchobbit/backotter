@@ -611,5 +611,27 @@ class Rehearsal(unittest.TestCase):
         self.assertNotIn("sendkey", QTEXT)
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class DriveTyped(unittest.TestCase):
+    """The drive is mounted as XFS by name wherever EasyOS (BusyBox's mount,
+    which guessed iso9660 for the A100's hybrid-ISO drive, 2026-12-12) or
+    the rescue mounts it: the driver's DRIVE line the rehearsal runs, and
+    the rehearsal's own mount on the rescue."""
+
+    def test_the_drive_line_the_rehearsal_runs(self):
+        q = QEMU.read_text()
+        m = re.search(r"^ *(drive_line=\$\(BACKUP_LABEL=\$BIG; .*)$", q, re.M)
+        self.assertTrue(m, "no drive_line in the rehearsal")
+        out = subprocess.run([BASH, "-c", f'BIG=mybig512; HERE={QEMU.parent}\n{m.group(1)}\nprintf %s "$drive_line"'],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("modprobe -q xfs 2>/dev/null; mount -t xfs LABEL=mybig512 $d", out.stdout)
+        self.assertNotIn("mount LABEL=", out.stdout)
+
+    def test_no_untyped_label_mount(self):
+        self.assertNotRegex(QEMU.read_text(), r"mount LABEL=\$BIG")
+        self.assertIn("mount -t xfs LABEL=$BIG $B", QEMU.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

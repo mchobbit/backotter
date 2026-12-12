@@ -57,7 +57,7 @@
 #            runs and each staged script parses in what its first line
 #            names, as puppy-bootstrap-qemu.sh does it; then, the drive
 #            unmounted, the backshot1 driver's own DRIVE line (its
-#            `modprobe -q xfs` and BusyBox's `mount LABEL=`) mounts it again
+#            `modprobe -q xfs` and BusyBox's `mount -t xfs LABEL=`) mounts it again
 #            (nothing else of BackShot1 runs here: bs1-qemu.py's cycle is
 #            the next rehearsal, docs/design/easyos.md)
 #   easyos-fallback  the disk alone with a fresh variable store: EasyOS
@@ -238,7 +238,7 @@ on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue
 on backotter 'sudo -n efibootmgr' >"$W/efibootmgr-before.txt" 2>&1 || true
 # The drive staged as mybig512 is (docs/design/easyos.md): the script and
 # the image in backshot1/easyos/, the keys in backshot1/keys/.
-on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
+on backotter "sudo -n bash -c 'mkdir -p $B && mount -t xfs LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
     die "couldn't mount the fake $BIG on the stick"
 t0=$SECONDS
 put "$HERE/easyos-bootstrap.sh" "$P/easyos-bootstrap.sh" 755
@@ -417,7 +417,7 @@ if ((${#fails[@]} == 0)); then
         # The driver's DRIVE line, as `backshot1` builds it for this label.
         # shellcheck disable=SC2034 # the DRIVE line eval reads it
         drive_line=$(BACKUP_LABEL=$BIG; eval "$(grep -m 1 '^DRIVE=' "$HERE/backshot1/backshot1")"; echo "$DRIVE")
-        check "the backshot1 driver's DRIVE line mounts the drive (modprobe -q xfs, BusyBox's mount LABEL=)" \
+        check "the backshot1 driver's DRIVE line mounts the drive (modprobe -q xfs, BusyBox's mount -t xfs LABEL=)" \
             on root "$drive_line; mountpoint -q \$d && test -s \$d/backshot1/bs1-common && umount \$d && rmdir \$d"
         vm_off root 'poweroff'
     else

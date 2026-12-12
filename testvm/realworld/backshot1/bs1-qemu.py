@@ -138,6 +138,9 @@ spec = importlib.util.spec_from_file_location("rw1a", os.path.join(HERE, "..", "
 rw1a = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rw1a)
 
+# The harness's drive is ext4 (mkfs.ext4 -L LABEL, below), mounted as ext4 by name:
+# BusyBox's mount (EasyOS) guesses a type from the first bytes it reads
+# (the A100's hybrid-ISO drive came up as iso9660, 2026-12-12).
 SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
 # vm-run's Secure Boot code (secure_boot).
 SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
@@ -585,7 +588,7 @@ def rollback_boots(root, vm, run, restores, host_key_is_pinned):
     """The restored ostree system's rollback booted once, then its default
     again, each checked by bs1-verify --boot against the baseline.  False if
     the guest stopped answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     _, grubenv = root.run("sha256sum </boot/grub2/grubenv", 30)
     rc, out = root.run(OSTREE_OTHER, 60)
     entry = out.strip().splitlines()[-1] if out.strip() else ""
@@ -622,7 +625,7 @@ def steamos_boots(root, vm, run, restores):
     "Both slots bootable after a restore"), each checked by bs1-verify
     --boot against the baseline's slots.txt.  False if the guest stopped
     answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     for which, said in (("other", "the restored other slot"), ("default", "then the restored default slot")):
         root.run("umount /mnt/bs1-backup", 60)
         up = root.reboot(vm.proc, command=STEAMOS_OTHER)
@@ -641,7 +644,7 @@ def sysupdate_boots(root, vm, run, restores):
     its default again by a plain reboot (the one-shot is spent), each
     checked by bs1-verify --boot against the baseline's sysupdate.txt.
     False if the guest stopped answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     rec = f"/mnt/bs1-backup/backshot1/runs/{run}/baseline/sysupdate.txt"
     _, out = root.run(f"awk '$1 == \"uki\" && / selected=no/ {{ for (i = 3; i <= NF; i++) if ($i ~ /^base=/) print substr($i, 6) }}' {rec}", 60)
     other = [x for x in out.split() if x.endswith(".efi")]
@@ -861,7 +864,7 @@ def main():
             break
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
-    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
+    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
     def boot(name, disks, typed=False, delays=(25, 50, 80), pick=None):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
@@ -1225,7 +1228,7 @@ def main():
             vm.stop()
             return 1
         check(host_key_is_pinned(), "the stick presents the fixed host key")
-        rescue.run(f"sudo -n sh -c 'mkdir -p /mnt/bs1-backup; mount LABEL={LABEL} /mnt/bs1-backup'")
+        rescue.run(f"sudo -n sh -c 'mkdir -p /mnt/bs1-backup; mount -t ext4 LABEL={LABEL} /mnt/bs1-backup'")
         by_name = by_active = None
         if a.bystander:
             by_name, by_active = bystander_seen(rescue)
@@ -1280,7 +1283,7 @@ def main():
                 print("  (no mDNS on EasyOS: reached by its address, as the source was)", flush=True)
             else:
                 check(mdns_up(), "avahi-daemon comes up at boot")
-            rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
+            rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
             check(rc == 0, "bs1-verify passes")
             if rc != 0:
                 root.show(f"tail -n 60 $(ls -d {restores}/*[0-9] | tail -n 1)/verify.log")

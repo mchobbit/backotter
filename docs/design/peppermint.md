@@ -5,8 +5,10 @@ Status 2026-12-12: scripts written and unit-tested
 `testvm/make-peppermint.sh`, `testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
 fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
-`os/peppermint` (2026-12-12, unit tests and a scenario; see "Real run"); the
-real run waits for its review, a HoltTest guest and the user.
+`os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
+was built on Clementi (make-peppermint.sh) and HoltTest1 run `pep1` PASSED on
+Cinqcent (2026-12-12, see "HoltTest"). The fsmeta/judge result waits for the
+user's approval; the A100 run waits for the user.
 
 ## Decisions (user, 2026-12-11)
 
@@ -374,6 +376,29 @@ H=$(testvm/pick-host --reserve 8 12 --hosts clementi) &&
   `/bkoscratch/peppermint-wt/vms/peppermint` on that host.
 
 ## HoltTest (HoltTest1 from the -wt copy)
+
+**Run pep1 (2026-12-12): PASS.** Guest built on Clementi
+(`/bkoscratch/peppermint-wt/vms/peppermint`, the second build; the first fell
+into OVMF's shell, fixed in ac8b9f7a), copied to Cinqcent (sha256 checked) and
+run there with this branch's bko-holt (594369c11a3a, built from the -wt copy),
+`--reserve 15 4`: Clementi's RAM-disk ceiling is 9 GiB. Records:
+`cinqcent:/bkoscratch/holttest1d/pep1/peppermint`; Test2 ledger row
+`cinqcent-20261212T142116Z-b32bf697`.
+
+- Every phase passed: dump, backup (1.9G), the three refusals and the dry run,
+  every load stage, the restored disk booting alone, crypttab's key file and the
+  passphrase both opening the volume (the initramfs asked nothing), health, and
+  the dumps (0 differences, 8 ignored, of 552 fields).
+- fsmeta: 0 differences, 341 from the boot stage: the initrd's content (rebuilt),
+  mtimes in `/boot/grub` and `EFI/BOOT` (BOOTX64.CSV, BOOTX64.EFI, grub.cfg,
+  grubx64.efi, mmx64.efi: the same five names, contents byte-identical, as shim
+  and GRUB weren't upgraded), and `var/log/bko-holt`. No mode change (the initrd
+  stays 600), no `EFI/debian` or `EFI/peppermint`.
+- ht1 reports the boot state as "unknown init": its boot-state check doesn't
+  know Devuan's runit. Not a failure (the same on source and restore).
+- Peak: RAM disk 8.3 GiB, memory 2.5 GiB anon, so ram-sizes.tsv's row would be
+  D 10, M 4 (ceil(1.10 x 8.3 + 0.25)); for the main machine's registration.
+- One host so far.
 
 **How ht1.sh finds a guest.** It reads everything from
 `$W/vms/GUEST/`, with `W=/home/m/backotter-work` fixed in ht1.sh:

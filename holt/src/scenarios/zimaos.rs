@@ -1025,7 +1025,7 @@ fn zimaos_offline_host_disks() {
     let t = offline_tree(&good_env());
     host_disk(&t, "sdq", "", &zimg, &EXTENTS);
     let known = format!(
-        "zimaos-read-gpt gpt {}\nzimaos-read-gpt fault a read at byte 9 came back short (an I/O error)\nzimaos-read-gpt done\n",
+        "zimaos-read-gpt gpt primary {}\nzimaos-read-gpt fault a read at byte 9 came back short (an I/O error)\nzimaos-read-gpt done\n",
         GUIDS.join(" ")
     );
     let backup = |p: &std::path::Path, ss: u64| {
@@ -1041,9 +1041,75 @@ fn zimaos_offline_host_disks() {
     let (c, w, r, _) = run(&t, Some(&h));
     assert_eq!(c, [code::DUPLICATE], "{r}");
     assert!(w.is_empty(), "{w:?}");
+    // The primary GPT short, the PARTUUIDs the backup's (which may be
+    // stale): looked at (refused here), and warned of all the same
+    // (review M-a).
+    let stale = format!(
+        "zimaos-read-gpt gpt backup {}\nzimaos-read-gpt fault a read at byte 512 came back short (an I/O error)\nzimaos-read-gpt done\n",
+        GUIDS.join(" ")
+    );
+    let backup = |p: &std::path::Path, ss: u64| {
+        if p.ends_with("sdq") {
+            say(&stale)
+        } else {
+            read_command(p, ss)
+        }
+    };
+    let h = host_disks_with(&sys, Duration::from_secs(10), &backup);
+    assert_eq!(h.1.len(), 1, "{:?}", h.1);
+    let (c, w, r, warned) = run(&t, Some(&h));
+    assert_eq!(c, [code::DUPLICATE], "{r}");
+    assert_eq!(w, [code::HOST_DISK_UNREAD]);
+    assert!(
+        warned.contains("/dev/sdq couldn't be read (a read at byte 512 came back short (an I/O error); the PARTUUIDs looked at are its backup GPT's, which may be stale)"),
+        "{warned}"
+    );
+    // The backup's PARTUUIDs, none of them the fixed ones: warned only.
+    let none = "zimaos-read-gpt gpt backup\nzimaos-read-gpt fault a read at byte 512 came back short (an I/O error)\nzimaos-read-gpt done\n";
+    let backup = |p: &std::path::Path, ss: u64| {
+        if p.ends_with("sdq") {
+            say(none)
+        } else {
+            read_command(p, ss)
+        }
+    };
+    let h = host_disks_with(&sys, Duration::from_secs(10), &backup);
+    let (c, w, r, _) = run(&t, Some(&h));
+    assert!(c.is_empty(), "{r}");
+    assert_eq!(w, [code::HOST_DISK_UNREAD]);
+    // An answer far over a pipe's buffer: read as it comes (never a
+    // reader blocked on a full pipe until it is killed), kept only up to
+    // its first 64 KiB, so its `done` past that isn't seen (review M-c).
+    let big = |p: &std::path::Path, ss: u64| {
+        if p.ends_with("sdq") {
+            let mut c = std::process::Command::new("sh");
+            c.args([
+                "-c",
+                "i=0; while [ $i -lt 4096 ]; do printf '%0255d\\n' 0; i=$((i+1)); done; echo 'zimaos-read-gpt done'",
+            ]);
+            c
+        } else {
+            read_command(p, ss)
+        }
+    };
+    let h = host_disks_with(&sys, Duration::from_secs(60), &big);
+    assert_eq!(
+        h.1,
+        [(
+            "sdq".to_string(),
+            "its reader gave no answer (exit status: 0)".to_string()
+        )]
+    );
     // A read that never answers (killed after the limit, not waited on),
-    // an open that fails (the real reader), a reader that dies.
-    let hung = |p: &std::path::Path, ss: u64| {
+    // an open that fails, a reader that dies; the given disk's answer
+    // canned, so none of them starts this test binary (no answer within
+    // the limit is a matter of the sleep alone).
+    let given = format!(
+        "zimaos-read-gpt gpt primary {}\nzimaos-read-gpt done\n",
+        GUIDS.join(" ")
+    );
+    let unopened = "zimaos-read-gpt fault it can't be opened (No such file or directory (os error 2))\nzimaos-read-gpt done\n";
+    let hung = |p: &std::path::Path, _: u64| {
         if p.ends_with("sdh") {
             let mut c = std::process::Command::new("sh");
             c.args(["-c", "exec sleep 30"]);
@@ -1052,20 +1118,21 @@ fn zimaos_offline_host_disks() {
             let mut c = std::process::Command::new("sh");
             c.args(["-c", "exit 3"]);
             c
+        } else if p.ends_with("sdn") {
+            say(unopened)
         } else {
-            read_command(p, ss)
+            say(&given)
         }
     };
     let t = offline_tree(&good_env());
     host_disk(&t, "sdh", "", &zimg, &EXTENTS);
     host_disk(&t, "sdn", "", &zimg, &EXTENTS);
     host_disk(&t, "sdd", "", &zimg, &EXTENTS);
-    std::fs::remove_file(t.p("/dev/sdn")).unwrap();
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let start = Instant::now();
-    let (host, mut unread) = host_disks_with(&sys, Duration::from_millis(500), &hung);
+    let (host, mut unread) = host_disks_with(&sys, Duration::from_secs(3), &hung);
     assert!(
-        start.elapsed() < Duration::from_secs(3),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
@@ -1078,7 +1145,7 @@ fn zimaos_offline_host_disks() {
     );
     assert_eq!(
         (unread[1].0.as_str(), unread[1].1.as_str()),
-        ("sdh", "no answer to its reads within 500ms")
+        ("sdh", "no answer to its reads within 3s")
     );
     assert!(
         unread[2].0 == "sdn" && unread[2].1.starts_with("it can't be opened ("),
@@ -1749,6 +1816,50 @@ fn zimaos_check_reads_the_restored_disk() {
     assert_eq!(c.errors.len(), 2, "{all}");
     // The GPT's faults alone: no raw partition differs, so no remedy (the
     // restore stage doesn't write the table).
+    assert_eq!(c.remedy, None);
+    // Only slot A's PARTUUID off in the GPT, p1 the dump's byte for byte:
+    // GRUB.CFG's root=PARTUUID then names no partition of the restored
+    // GPT, which is the GPT's fault, not p1's: no p1 remedy (review M-b).
+    let mut parts: Vec<(&str, &str, u64, u64, u64, &str)> = (0..8)
+        .map(|i| {
+            let (a, n) = EXTENTS[i];
+            (
+                if i == 0 { ESP } else { LINUX },
+                GUIDS[i],
+                a,
+                a + n - 1,
+                0,
+                NAMES[i],
+            )
+        })
+        .collect();
+    parts[2].1 = "0d3d53e3-6d49-4c38-8349-aff6859e82fd";
+    let mut bad = img.clone();
+    write_gpt(
+        &mut bad,
+        512,
+        &GptSpec {
+            disk_guid: "2a2a0000-0000-4000-8000-00000000d15c",
+            parts,
+        },
+    );
+    t.file("/dev/vdi", &bad);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vdi")).unwrap(), 512);
+    let all = c.errors.join("\n");
+    assert!(
+        all.contains("partition 3 is named \"casaos-system0\"")
+            && all.contains("PARTUUID 0d3d53e3-6d49-4c38-8349-aff6859e82fd"),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!(
+            "boots root=PARTUUID={}, which no partition of the restored GPT has",
+            GUIDS[2]
+        )),
+        "{all}"
+    );
+    assert!(!all.contains("isn't the dump's byte for byte"), "{all}");
+    assert_eq!(c.errors.len(), 2, "{all}");
     assert_eq!(c.remedy, None);
     zimaos_check_after_a_boot(&t, &v, &torn_p3(&img));
     // Usage and an unreadable layout.

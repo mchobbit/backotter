@@ -1294,28 +1294,40 @@ fn squashfs_os(sys: &Sys, p: &Value) -> Option<(String, OsRelease)> {
 }
 
 /// The disks of this machine (`host_disks`): each whole disk whose GPT
-/// could be read, with its partitions' PARTUUIDs (lower case); and each
-/// that couldn't be read, with why.
+/// could be read, with those of its partitions' PARTUUIDs that are
+/// `ZimaOS`'s fixed ones (`GUIDS`); and each that couldn't be read (or
+/// whose PARTUUIDs are only its backup GPT's), with why.
 pub type HostDisks = (Vec<(String, Vec<String>)>, Vec<(String, String)>);
 
 /// How long `host_disks` waits for all the disks' tables: a dead nbd or
 /// iSCSI disk can block a read for ever.
 pub const HOST_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// What reading one disk's table gave: its GPT's PARTUUIDs (lower case),
-/// if it has one that could be read; and a fault, if a read fell short
-/// inside the disk or the disk couldn't be opened.
+/// What reading one disk's table gave: those of its GPT's PARTUUIDs that
+/// are `GUIDS` (lower case, each once), if it has a GPT that could be
+/// read; whether they are the primary GPT's (not the backup's, which may
+/// be stale: the primary read short or is damaged); and a fault, if a
+/// read fell short inside the disk, a read was larger than a table needs
+/// (`TABLE_READ_MAX`), or the disk couldn't be opened.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableRead {
     pub uuids: Option<Vec<String>>,
+    pub primary: bool,
     pub fault: Option<String>,
 }
 
+/// The largest single read `table_of` makes of a disk: a GPT's entry
+/// array is 16 KiB on every disk a real installer made (128 entries of
+/// 128 bytes); `crate::parttable` itself allows 16 MiB.
+pub const TABLE_READ_MAX: usize = 1 << 20;
+
 /// A source that remembers whether any read inside it came back short (an
-/// I/O error: `ByteSource::read_at` gives fewer bytes then).
+/// I/O error: `ByteSource::read_at` gives fewer bytes then), and refuses
+/// (gives nothing for) any read over `TABLE_READ_MAX` bytes.
 struct ShortReads<'a> {
     inner: &'a dyn crate::bytes::ByteSource,
     short: std::cell::Cell<Option<u64>>,
+    big: std::cell::Cell<Option<usize>>,
 }
 
 impl crate::bytes::ByteSource for ShortReads<'_> {
@@ -1323,6 +1335,12 @@ impl crate::bytes::ByteSource for ShortReads<'_> {
         self.inner.size()
     }
     fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        if len > TABLE_READ_MAX {
+            if self.big.get().is_none() {
+                self.big.set(Some(len));
+            }
+            return Vec::new();
+        }
         let b = self.inner.read_at(offset, len);
         let inside = offset
             .checked_add(len as u64)
@@ -1335,24 +1353,38 @@ impl crate::bytes::ByteSource for ShortReads<'_> {
 }
 
 /// SRC's GPT in SS-byte sectors (`TableRead`): a read that falls short
-/// inside SRC is a fault, whatever was read.
+/// inside SRC is a fault, whatever was read; so is a table whose entry
+/// array is over `TABLE_READ_MAX` (never read).
 pub fn table_of(src: &dyn crate::bytes::ByteSource, ss: u64) -> TableRead {
     let w = ShortReads {
         inner: src,
         short: std::cell::Cell::new(None),
+        big: std::cell::Cell::new(None),
     };
-    let uuids = crate::parttable::read_gpt(&w, ss).map(|g| {
-        g.parts
-            .iter()
-            .map(|p| p.uuid.to_ascii_lowercase())
-            .collect()
+    let gpt = crate::parttable::read_gpt(&w, ss);
+    let uuids = gpt.as_ref().map(|g| {
+        let mut u: Vec<String> = Vec::new();
+        for p in &g.parts {
+            let x = p.uuid.to_ascii_lowercase();
+            if GUIDS.contains(&x.as_str()) && !u.contains(&x) {
+                u.push(x);
+            }
+        }
+        u
     });
+    let fault = match (w.short.get(), w.big.get()) {
+        (Some(at), _) => Some(format!(
+            "a read at byte {at} came back short (an I/O error)"
+        )),
+        (None, Some(n)) => Some(format!(
+            "its GPT's entry array ({n} bytes) is larger than bko-holt reads of a table ({TABLE_READ_MAX} bytes)"
+        )),
+        (None, None) => None,
+    };
     TableRead {
         uuids,
-        fault: w
-            .short
-            .get()
-            .map(|at| format!("a read at byte {at} came back short (an I/O error)")),
+        primary: gpt.is_some_and(|g| g.primary_ok),
+        fault,
     }
 }
 
@@ -1363,6 +1395,7 @@ pub fn table_at(path: &std::path::Path, ss: u64) -> TableRead {
         Ok(src) => table_of(&src, ss),
         Err(e) => TableRead {
             uuids: None,
+            primary: false,
             fault: Some(format!("it can't be opened ({e})")),
         },
     }
@@ -1380,11 +1413,11 @@ fn partitioned(sys: &Sys, n: &str) -> bool {
 }
 
 /// Each disk of this machine (`/sys/block`) with a size that the kernel
-/// partitioned (`partitioned`): its GPT's PARTUUIDs, or why it couldn't be
-/// read (it couldn't be opened, a read fell short inside it before its
-/// PARTUUIDs were known, or no answer within `HOST_READ_LIMIT`).
-/// `offline` looks for the fixed PARTUUIDs on all of them, not only on the
-/// disks `dump --disk` was given.
+/// partitioned (`partitioned`): its GPT's fixed PARTUUIDs, or why it
+/// couldn't be read (it couldn't be opened, a read fell short inside it
+/// before its primary GPT's PARTUUIDs were known, or no answer within
+/// `HOST_READ_LIMIT`).  `offline` looks for the fixed PARTUUIDs on all of
+/// them, not only on the disks `dump --disk` was given.
 pub fn host_disks(sys: &Sys) -> HostDisks {
     host_disks_with(sys, HOST_READ_LIMIT, &read_command)
 }
@@ -1395,12 +1428,21 @@ pub fn host_disks(sys: &Sys) -> HostDisks {
 pub const READ_GPT: &str = "zimaos-read-gpt";
 
 /// How `host_disks` reads the table of the disk node PATH in SS-byte
-/// sectors: this bko-holt again, as `bko-holt zimaos-read-gpt PATH SS`.
+/// sectors: this bko-holt again, as `bko-holt zimaos-read-gpt PATH SS`
+/// (on Linux by `/proc/self/exe`, which still names this program where
+/// its file has been replaced or deleted since it started).
 #[cfg(not(test))]
 pub fn read_command(path: &std::path::Path, ss: u64) -> std::process::Command {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "bko-holt".into());
+    let proc_exe = std::path::Path::new("/proc/self/exe");
+    let exe = if cfg!(target_os = "linux") && proc_exe.exists() {
+        proc_exe.to_path_buf()
+    } else {
+        std::env::current_exe().unwrap_or_else(|_| "bko-holt".into())
+    };
     let mut c = std::process::Command::new(exe);
     c.arg(READ_GPT).arg(path).arg(ss.to_string());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut c, "bko-holt");
     c
 }
 
@@ -1425,13 +1467,18 @@ pub fn read_command(path: &std::path::Path, ss: u64) -> std::process::Command {
     c
 }
 
-/// T as `read_gpt_main` prints it: a `gpt` line with the PARTUUIDs where
-/// there is a GPT, a `fault` line where a read fell short, and `done`.
+/// T as `read_gpt_main` prints it: a `gpt` line where there is a GPT
+/// (`primary` or `backup`, then its fixed PARTUUIDs: at most eight), a
+/// `fault` line where a read fell short, and `done`.
 pub fn answer_text(t: &TableRead) -> String {
     let mut out = String::new();
     if let Some(u) = &t.uuids {
         out.push_str(READ_GPT);
-        out.push_str(" gpt");
+        out.push_str(if t.primary {
+            " gpt primary"
+        } else {
+            " gpt backup"
+        });
         for x in u {
             out.push(' ');
             out.push_str(x);
@@ -1450,7 +1497,8 @@ pub fn answer_text(t: &TableRead) -> String {
 }
 
 /// `answer_text` read back from a reader's output TEXT (lines of anything
-/// else ignored); None without its `done` line.
+/// else ignored); None without its `done` line, or with a `gpt` line that
+/// says neither `primary` nor `backup`.
 pub fn parse_answer(text: &str) -> Option<TableRead> {
     let mut t = TableRead::default();
     let mut done = false;
@@ -1460,8 +1508,14 @@ pub fn parse_answer(text: &str) -> Option<TableRead> {
         };
         if rest == "done" {
             done = true;
-        } else if let Some(u) = rest.strip_prefix("gpt") {
-            t.uuids = Some(u.split_whitespace().map(str::to_string).collect());
+        } else if let Some(u) = rest.strip_prefix("gpt ") {
+            let mut w = u.split_whitespace();
+            t.primary = match w.next() {
+                Some("primary") => true,
+                Some("backup") => false,
+                _ => return None,
+            };
+            t.uuids = Some(w.map(str::to_string).collect());
         } else if let Some(f) = rest.strip_prefix("fault ") {
             t.fault = Some(f.to_string());
         }
@@ -1472,13 +1526,18 @@ pub fn parse_answer(text: &str) -> Option<TableRead> {
 /// `bko-holt zimaos-read-gpt DEVICE SS` (not in the usage: `host_disks`
 /// runs it, one process per disk, so that a read that never returns holds
 /// up only that process, which it kills and leaves): DEVICE's GPT in
-/// SS-byte sectors (`table_at`), as `answer_text`.  Exit 0, 2 on bad usage.
+/// SS-byte sectors (a power of two, 512 to 65536: `table_at`), as
+/// `answer_text`.  Exit 0, 2 on bad usage.
 pub fn read_gpt_main(args: &[String]) -> u8 {
     let [dev, ss] = args else {
         eprintln!("usage: bko-holt {READ_GPT} DEVICE SECTOR-SIZE");
         return 2;
     };
-    let Some(ss) = ss.parse::<u64>().ok().filter(|&n| n >= 512) else {
+    let Some(ss) = ss
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| (512..=65536).contains(&n) && n.is_power_of_two())
+    else {
         eprintln!("bko-holt {READ_GPT}: bad sector size {ss:?}");
         return 2;
     };
@@ -1486,12 +1545,114 @@ pub fn read_gpt_main(args: &[String]) -> u8 {
     0
 }
 
+/// The most of a reader's answer `host_disks_with` keeps (a real one is
+/// under 1 KiB); the rest is read and dropped, so the reader never blocks
+/// on a full pipe.
+const ANSWER_MAX: u64 = 64 << 10;
+
+/// The `close_range(2)` syscall's number, where holt is built for that
+/// architecture (none on the others: `cloexec_inherited` falls back to
+/// fcntl on each descriptor).
+#[cfg(target_os = "linux")]
+const SYS_CLOSE_RANGE: Option<std::os::raw::c_long> = if cfg!(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "loongarch64"
+)) {
+    Some(436)
+} else {
+    None
+};
+
+/// Sets C to mark every descriptor from 3 up close-on-exec in its child,
+/// just before the exec: a reader stuck in a read of a dead disk then
+/// holds none of the descriptors this process inherited without
+/// `FD_CLOEXEC` (a shell's, a pipe of whatever started bko-holt).  Not
+/// closed outright: std's own exec-error pipe is among them, and it must
+/// stay open until the exec.  `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`
+/// (Linux 5.11 on), else `fcntl(F_SETFD)` on each descriptor up to the
+/// highest this process had open when C was set up.  The hook makes only
+/// async-signal-safe calls (raw syscalls, no allocation).
+#[cfg(target_os = "linux")]
+fn cloexec_inherited(c: &mut std::process::Command) {
+    use std::os::raw::{c_int, c_long, c_uint, c_ulong};
+    use std::os::unix::process::CommandExt;
+    // SAFETY: syscall(2) and fcntl(2) are variadic and have these
+    // signatures in every Linux libc.
+    unsafe extern "C" {
+        fn syscall(n: c_long, ...) -> c_long;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    // The highest descriptor open now (read here, before the fork: the
+    // hook can't allocate); 1023 where /proc can't say.
+    let top: c_int = std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .and_then(|d| {
+            d.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<c_int>().ok())
+                .max()
+        })
+        .unwrap_or(1023)
+        .min(1 << 20);
+    let hook = move || {
+        if let Some(nr) = SYS_CLOSE_RANGE {
+            // SAFETY: close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) takes plain
+            // integers and only sets flags in this (the child's own) file
+            // descriptor table; it fails (ENOSYS, EINVAL) harmlessly on a
+            // kernel without it or without the flag.
+            let rc = unsafe {
+                syscall(
+                    nr,
+                    c_ulong::from(3u32),
+                    c_ulong::from(c_uint::MAX),
+                    c_ulong::from(CLOSE_RANGE_CLOEXEC),
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        for fd in 3..=top {
+            // SAFETY: fcntl(fd, F_SETFD, FD_CLOEXEC) takes plain integers;
+            // on a descriptor that isn't open it fails with EBADF, which
+            // is ignored.
+            let _ = unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+        }
+        Ok(())
+    };
+    // SAFETY: the hook runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed: it makes raw syscalls on
+    // integers it owns (copied in), and allocates and locks nothing.
+    unsafe {
+        c.pre_exec(hook);
+    }
+}
+
+/// One table reader `host_disks_with` started: its disk, the process, its
+/// answer as a thread reads it (whole once the reader closes its output),
+/// and how it exited.
+struct Reader {
+    n: String,
+    child: std::process::Child,
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    text: Option<Vec<u8>>,
+    status: Option<std::process::ExitStatus>,
+}
+
 /// `host_disks`, each table read by a process of its own (COMMAND's for
-/// the node and its sector size, whose output `parse_answer` reads), all
-/// of them within LIMIT.  A process that hasn't answered by then is killed
-/// and left (never waited on: one blocked in a read of a dead disk can't
-/// die until the read returns, which may be never, and this process ends
-/// without it); those that answered are reaped.
+/// the node and its sector size, whose output `parse_answer` reads, a
+/// thread per reader draining it so that no size of answer can block the
+/// reader), all of them within LIMIT.  A process that hasn't answered by
+/// then is killed and left (never waited on: one blocked in a read of a
+/// dead disk can't die until the read returns, which may be never, and
+/// this process ends without it); those that answered are reaped.
 #[allow(clippy::too_many_lines)]
 pub fn host_disks_with(
     sys: &Sys,
@@ -1500,6 +1661,7 @@ pub fn host_disks_with(
 ) -> HostDisks {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::mpsc::TryRecvError;
     let (mut out, mut unread) = (Vec::new(), Vec::new());
     if !sys.privileged {
         return (out, unread);
@@ -1524,69 +1686,135 @@ pub fn host_disks_with(
         jobs.push((n.clone(), sys.p(&format!("/dev/{n}")), ss));
     }
     let deadline = std::time::Instant::now() + limit;
-    let mut running = Vec::new();
+    let mut running: Vec<Reader> = Vec::new();
+    // Killed, to be reaped if they die at once.
+    let mut dropped: Vec<std::process::Child> = Vec::new();
     for (n, path, ss) in jobs {
-        let spawned = command(&path, ss)
-            .stdin(Stdio::null())
+        let mut cmd = command(&path, ss);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(child) => running.push((n, child)),
+            .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        cloexec_inherited(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
             // No process to be had: no table read, said so.
-            Err(e) => unread.push((n, format!("no process could be started to read it ({e})"))),
+            Err(e) => {
+                unread.push((n, format!("no process could be started to read it ({e})")));
+                continue;
+            }
+        };
+        let Some(mut o) = child.stdout.take() else {
+            let _ = child.kill();
+            unread.push((n, "its reader has no output to read".into()));
+            dropped.push(child);
+            continue;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drain = std::thread::Builder::new()
+            .name(format!("{READ_GPT} {n}"))
+            .spawn(move || {
+                let mut b = Vec::new();
+                let _ = (&mut o).take(ANSWER_MAX).read_to_end(&mut b);
+                let _ = std::io::copy(&mut o, &mut std::io::sink());
+                let _ = tx.send(b);
+            });
+        if let Err(e) = drain {
+            let _ = child.kill();
+            unread.push((n, format!("its reader's answer couldn't be read ({e})")));
+            dropped.push(child);
+            continue;
         }
+        running.push(Reader {
+            n,
+            child,
+            rx,
+            text: None,
+            status: None,
+        });
     }
     let mut answers = Vec::new();
     loop {
+        // One whole pass after the deadline too, before any is killed.
+        let last = std::time::Instant::now() >= deadline;
         let mut still = Vec::new();
-        for (n, mut child) in running {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // It has exited: all it wrote is in the pipe.
-                    let mut text = String::new();
-                    if let Some(mut o) = child.stdout.take() {
-                        let _ = o.read_to_string(&mut text);
-                    }
-                    answers.push((n, parse_answer(&text).ok_or(status)));
+        for mut r in running {
+            if r.text.is_none() {
+                match r.rx.try_recv() {
+                    Ok(b) => r.text = Some(b),
+                    // The drain thread died without a word: nothing read.
+                    Err(TryRecvError::Disconnected) => r.text = Some(Vec::new()),
+                    Err(TryRecvError::Empty) => {}
                 }
-                Ok(None) => still.push((n, child)),
-                Err(e) => unread.push((n, format!("its reader couldn't be waited on ({e})"))),
+            }
+            if r.status.is_none() {
+                match r.child.try_wait() {
+                    Ok(s) => r.status = s,
+                    Err(e) => {
+                        let _ = r.child.kill();
+                        unread.push((r.n, format!("its reader couldn't be waited on ({e})")));
+                        dropped.push(r.child);
+                        continue;
+                    }
+                }
+            }
+            match (&r.text, r.status) {
+                // It has exited and its output is closed: all it wrote is
+                // read.
+                (Some(t), Some(status)) => {
+                    answers.push((r.n, parse_answer(&String::from_utf8_lossy(t)).ok_or(status)));
+                }
+                _ => still.push(r),
             }
         }
         running = still;
-        if running.is_empty() || std::time::Instant::now() >= deadline {
+        if running.is_empty() || last {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     // Past the limit: killed, reaped if it dies at once, else left (to
-    // init, once this process ends).
-    for (n, child) in &mut running {
-        let _ = child.kill();
-        unread.push((
-            n.clone(),
-            format!("no answer to its reads within {limit:?}"),
-        ));
+    // init, once this process ends; its drain thread with it).
+    for mut r in running {
+        let _ = r.child.kill();
+        unread.push((r.n, format!("no answer to its reads within {limit:?}")));
+        dropped.push(r.child);
     }
     let grace = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    while !running.is_empty() && std::time::Instant::now() < grace {
-        running.retain_mut(|(_, c)| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
-        if !running.is_empty() {
+    while !dropped.is_empty() && std::time::Instant::now() < grace {
+        dropped.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+        if !dropped.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     for (n, got) in answers {
-        match got {
-            Err(status) => unread.push((n, format!("its reader gave no answer ({status})"))),
-            // The PARTUUIDs known (a later read, the backup GPT's, may
-            // have fallen short): looked at, no warning (review M4).
-            Ok(TableRead { uuids: Some(u), .. }) => out.push((n, u)),
-            Ok(TableRead {
-                uuids: None,
-                fault: Some(why),
-            }) => unread.push((n, why)),
-            Ok(_) => {} // no GPT
+        let TableRead {
+            uuids,
+            primary,
+            fault,
+        } = match got {
+            Ok(t) => t,
+            Err(status) => {
+                unread.push((n, format!("its reader gave no answer ({status})")));
+                continue;
+            }
+        };
+        // Its PARTUUIDs, known (the primary GPT's) or the backup's (may be
+        // stale): looked at either way.
+        let from_backup = uuids.is_some() && !primary;
+        if let Some(u) = uuids {
+            out.push((n.clone(), u));
+        }
+        match fault {
+            // The primary GPT's PARTUUIDs known, a later read (the
+            // backup's) short: no warning (review M4).
+            Some(_) if primary => {}
+            Some(why) if from_backup => unread.push((
+                n,
+                format!("{why}; the PARTUUIDs looked at are its backup GPT's, which may be stale"),
+            )),
+            Some(why) => unread.push((n, why)),
+            None => {}
         }
     }
     (out, unread)
@@ -2368,18 +2596,20 @@ menuentry "Slot B (rescue shell)" {
 
     /// A disk's table read for the host scan: a read that falls short
     /// inside the disk (EIO) is a fault, whatever GPT was read; a read past
-    /// its end is not.
+    /// its end is not.  Only the fixed PARTUUIDs, each once; whether they
+    /// are the primary GPT's or the backup's (review M-a); an entry array
+    /// over `TABLE_READ_MAX` never read, a fault.
     #[test]
     fn table_of_says_short_reads() {
         use crate::bytes::{ByteSource, MemSource};
-        /// Every read past sector .1 gives nothing (EIO there).
-        struct Eio(Vec<u8>, u64);
+        /// Every read touching bytes A..B gives nothing (EIO there).
+        struct Eio(Vec<u8>, u64, u64);
         impl ByteSource for Eio {
             fn size(&self) -> u64 {
                 self.0.len() as u64
             }
             fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
-                if offset + len as u64 > self.1 * 512 {
+                if offset < self.2 && offset + len as u64 > self.1 {
                     return Vec::new();
                 }
                 MemSource(self.0.clone()).read_at(offset, len)
@@ -2391,18 +2621,35 @@ menuentry "Slot B (rescue shell)" {
             512,
             &crate::parttable::build::GptSpec {
                 disk_guid: "11111111-0000-4000-8000-000000000000",
-                parts: vec![(LINUX_FS, GUIDS[2], 2048, 4000, 0, NAMES[2])],
+                parts: vec![
+                    (LINUX_FS, GUIDS[2], 2048, 2999, 0, NAMES[2]),
+                    (
+                        LINUX_FS,
+                        "11111111-0000-4000-8000-000000000001",
+                        3000,
+                        3499,
+                        0,
+                        "data",
+                    ),
+                    (
+                        LINUX_FS,
+                        &GUIDS[2].to_ascii_uppercase(),
+                        3500,
+                        4000,
+                        0,
+                        NAMES[2],
+                    ),
+                ],
             },
         );
-        let t = table_of(&MemSource(img.clone()), 512);
-        assert_eq!(
-            t,
-            TableRead {
-                uuids: Some(vec![GUIDS[2].to_string()]),
-                fault: None
-            }
-        );
-        let t = table_of(&Eio(img.clone(), 1), 512);
+        let whole = TableRead {
+            uuids: Some(vec![GUIDS[2].to_string()]),
+            primary: true,
+            fault: None,
+        };
+        assert_eq!(table_of(&MemSource(img.clone()), 512), whole);
+        let end = img.len() as u64;
+        let t = table_of(&Eio(img.clone(), 512, end), 512);
         assert_eq!(t.uuids, None);
         assert_eq!(
             t.fault.as_deref(),
@@ -2410,13 +2657,52 @@ menuentry "Slot B (rescue shell)" {
         );
         // The backup header unreadable, the primary whole: the GPT, and
         // the fault.
-        let t = table_of(&Eio(img.clone(), 4095), 512);
-        assert_eq!(t.uuids, Some(vec![GUIDS[2].to_string()]));
-        assert!(t.fault.is_some());
+        let t = table_of(&Eio(img.clone(), 4095 * 512, end), 512);
+        assert_eq!(t.uuids, whole.uuids);
+        assert!(t.primary && t.fault.is_some(), "{t:?}");
+        // The primary header unreadable, the backup whole: the backup's
+        // PARTUUIDs, not the primary's, and the fault.
+        let t = table_of(&Eio(img.clone(), 512, 1024), 512);
+        assert_eq!(t.uuids, whole.uuids);
+        assert!(!t.primary, "{t:?}");
+        assert_eq!(
+            t.fault.as_deref(),
+            Some("a read at byte 512 came back short (an I/O error)")
+        );
+        // The primary damaged (its CRC), every read whole: the backup's,
+        // no fault (the kernel takes the backup then too).
+        let mut bad = img.clone();
+        bad[512 + 40] ^= 0xff;
+        let t = table_of(&MemSource(bad), 512);
+        assert_eq!(t.uuids, whole.uuids);
+        assert!(!t.primary && t.fault.is_none(), "{t:?}");
         // A disk too small for a table: no reads inside it fall short.
         assert_eq!(
             table_of(&MemSource(vec![0u8; 1024]), 512),
             TableRead::default()
+        );
+        // An entry array over the cap: never read, a fault.
+        let w = ShortReads {
+            inner: &MemSource(img.clone()),
+            short: std::cell::Cell::new(None),
+            big: std::cell::Cell::new(None),
+        };
+        assert!(w.read_at(1024, TABLE_READ_MAX + 1).is_empty());
+        assert_eq!(w.read_at(1024, 16).len(), 16);
+        assert_eq!(w.big.get(), Some(TABLE_READ_MAX + 1));
+        assert_eq!(w.short.get(), None);
+    }
+
+    /// The real reader's open that fails: a fault, no GPT.
+    #[test]
+    fn table_at_says_a_failed_open() {
+        let t = table_at(std::path::Path::new("/nonexistent/bko-holt-sdn"), 512);
+        assert_eq!(t.uuids, None);
+        assert!(
+            t.fault
+                .as_deref()
+                .is_some_and(|f| f.starts_with("it can't be opened (")),
+            "{t:?}"
         );
     }
 
@@ -2444,14 +2730,27 @@ menuentry "Slot B (rescue shell)" {
             TableRead::default(),
             TableRead {
                 uuids: Some(vec![]),
+                primary: true,
+                fault: None,
+            },
+            TableRead {
+                uuids: Some(vec![]),
+                primary: false,
                 fault: None,
             },
             TableRead {
                 uuids: Some(vec![GUIDS[0].into(), GUIDS[2].into()]),
+                primary: true,
                 fault: Some("a read at byte 9 came back short\n(an I/O error)".into()),
             },
             TableRead {
+                uuids: Some(vec![GUIDS[0].into()]),
+                primary: false,
+                fault: Some("a read at byte 512 came back short (an I/O error)".into()),
+            },
+            TableRead {
                 uuids: None,
+                primary: false,
                 fault: Some("it can't be opened (No such file or directory (os error 2))".into()),
             },
         ] {
@@ -2461,10 +2760,19 @@ menuentry "Slot B (rescue shell)" {
             assert_eq!(parse_answer(&text), Some(want), "{text}");
         }
         assert_eq!(parse_answer("zimaos-read-gpt gpt a\n"), None);
+        // A gpt line that says neither primary nor backup: no answer.
+        assert_eq!(
+            parse_answer("zimaos-read-gpt gpt a\nzimaos-read-gpt done\n"),
+            None
+        );
         assert_eq!(parse_answer(""), None);
         assert_eq!(read_gpt_main(&[]), 2);
         assert_eq!(read_gpt_main(&["/dev/null".into(), "x".into()]), 2);
         assert_eq!(read_gpt_main(&["/dev/null".into(), "0".into()]), 2);
+        // A sector size that isn't a power of two from 512 to 65536.
+        for ss in ["520", "256", "131072", "18446744073709551615"] {
+            assert_eq!(read_gpt_main(&["/dev/null".into(), ss.into()]), 2, "{ss}");
+        }
     }
 
     #[test]

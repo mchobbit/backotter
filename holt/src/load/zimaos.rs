@@ -799,12 +799,16 @@ pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> 
         }
     }
     // p1's files, read; a fault in them (p1 is raw: its SHA-256 differs
-    // too, unless the dump has none) is p1's for `remedy`.
+    // too, unless the dump has none) is p1's for `remedy`.  A GRUB.CFG
+    // root=PARTUUID that no partition of the restored GPT has is the
+    // GPT's (said after, no remedy: the restore stage doesn't write the
+    // table), not p1's (review M-b).
     let before = c.errors.len();
-    check_p1(&mut c, z, src, &gpt, extents[0], n_raw);
+    let gpt_faults = check_p1(&mut c, z, src, &gpt, extents[0], n_raw);
     if c.errors.len() > before && !differ.iter().any(|d| d.ends_with("(p1)")) {
         differ.insert(0, format!("{} (p1)", NAMES[0]));
     }
+    c.errors.extend(gpt_faults);
     if !differ.is_empty() {
         c.remedy = Some(remedy(&differ, n_raw, cx));
     }
@@ -814,7 +818,9 @@ pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> 
 /// The restored p1 at EXTENT of SRC (GPT its table), read with
 /// `crate::fatfs` (never mounted): its FAT serial and label, grubenv's
 /// keys, GRUB.CFG and its `root=PARTUUID`s, and the loader, held to the
-/// dump's (Z); the summary, where they agree.
+/// dump's (Z); the summary, where they agree.  p1's faults go to C; those
+/// of GPT (a GRUB.CFG `root=PARTUUID` none of its partitions has) are
+/// returned, for C after p1's are counted.
 #[allow(clippy::too_many_lines)]
 fn check_p1(
     c: &mut Checked,
@@ -823,9 +829,10 @@ fn check_p1(
     gpt: &crate::parttable::Gpt,
     extent: Option<(u64, u64)>,
     n_raw: usize,
-) {
+) -> Vec<String> {
+    let mut gpt_faults = Vec::new();
     let Some((start, len)) = extent else {
-        return;
+        return gpt_faults;
     };
     let part1 = crate::bytes::OffsetSource {
         inner: src,
@@ -838,7 +845,7 @@ fn check_p1(
             c.errors.push(format!(
                 "the restored p1 isn't a FAT file system this reads: {e}"
             ));
-            return;
+            return gpt_faults;
         }
     };
     let b = z.get("boot").cloned().unwrap_or(Value::Null);
@@ -909,7 +916,7 @@ fn check_p1(
             }
             for u in &got {
                 if !gpt.parts.iter().any(|p| p.uuid.eq_ignore_ascii_case(u)) {
-                    c.errors.push(format!(
+                    gpt_faults.push(format!(
                         "the restored {GRUB_CFG} boots root=PARTUUID={u}, which no partition of the restored GPT has"
                     ));
                 }
@@ -927,6 +934,7 @@ fn check_p1(
         "zimaos: the restored GPT has the installer's eight as the dump has them; p1-p{n_raw} are the dump's byte for byte (SHA-256); p1's grubenv ({said_env}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's",
         want_uuids.join(", ")
     );
+    gpt_faults
 }
 
 /// The logical sector size sysfs under ROOT gives the block device NAME

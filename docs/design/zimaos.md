@@ -493,7 +493,9 @@ noted; 7 is moot after step 0):
   Only where the plan makes the NVRAM entry (`zimaos-check --nvram`: not
   `--no-nvram` or `--removable`, UEFI, the dump saw BOOTX64.EFI) does it
   also give the `efibootmgr --create ...` command. A GPT-only mismatch
-  gets its own message, no remedy. It reads about 12 GiB for a real
+  gets its own message, no remedy; so does a GRUB.CFG `root=PARTUUID`
+  that no partition of the restored GPT has (the GPT's fault, not p1's,
+  when p1 is the dump's). It reads about 12 GiB for a real
   install; the step's why says how much, and a line per raw partition
   goes to the boot stage's log. The check reads the target's GPT in the target's
   own logical sector size (sysfs's `logical_block_size`; an image file's
@@ -507,10 +509,15 @@ noted; 7 is moot after step 0):
   or md disk's slaves are that same disk. Each disk is read by a process of
   its own (hidden `bko-holt zimaos-read-gpt DEV SS`); one that hasn't
   answered within the shared 10 s is killed and left, never waited on, so
-  a read blocked on a dead disk can't hold up the dump's exit. A disk
-  that fails to open, reads short before its PARTUUIDs are known, or
-  doesn't answer gets a `host_disk_unread` warning; one whose primary GPT
-  was read but whose backup GPT read fell short gets none. Live and offline, the raw partitions are marked and hashed only
+  a read blocked on a dead disk can't hold up the dump's exit. The reader
+  prints only the fixed PARTUUIDs it found (at most eight), its output is
+  drained as it comes, and it inherits no descriptor past stderr (all
+  close-on-exec). A disk that fails to open, reads short before its
+  PARTUUIDs are known, or doesn't answer gets a `host_disk_unread`
+  warning; one whose primary GPT was read whole but whose backup GPT read
+  fell short gets none; one whose PARTUUIDs are only its backup GPT's
+  (the primary read short) gets the warning and its PARTUUIDs are looked
+  at too. Live and offline, the raw partitions are marked and hashed only
   when nothing is refused (live: `zimaos::live_pre` runs first). The slot's os-release must say `ID=zimaos`.
 - **The offline gate's file is recorded.** The dump reads p8 (offline
   through its own read-only mount, as for p7) and records whether `.log`

@@ -794,6 +794,17 @@ adversarial review (see "Review fixes"). Unit tests only so far
   only as a realworld bootstrap, not a farm guest. So only the
   MocaccinoOS run itself exercises `Add` on real hardware.
 
+**Judge comparison** (2026-12-12, run `mocj1`): HoltTest1 (`ht1.sh`, all
+phases, judge.py and fsmeta) with this branch's bko-holt `bdcee8e4d0a9`
+(built from c5a47675) and rel18's rustic-bko, from a `mocaccino-wt` copy:
+`endeavouros` and `ubuntu26-luks` on Cinqcent, `gentoo-systemd` on Czerny,
+`fedora44` on Copland, `debian13-stack` on Cage: **all five PASS**.
+gentoo-systemd (dracut, LUKS, `rd.luks.uuid=`, an install_items key file
+crypttab names): fsmeta 0 differences outside the boot stage, and neither
+of its dumps has a `dracut_key` field. Reports in
+`/bkoscratch/holttest1d/mocj1/` on each host. Waiting for the user's
+approval of the restore-output change.
+
 **Review fixes** (2026-12-12, adversarial review of e6e10581):
 
 - `--force` dropped (it made an image for an imageless kernel); the

@@ -466,6 +466,124 @@ class Packages(Base):
         self.assertIn('cp -a "$W/apt-lists" "$T/var/lib/apt/lists"', fn)
 
 
+class RunitEnable(Base):
+    """runit_enable: the runit-helper postinst calls the policy-rc.d denied
+    (it returns before linking the service into
+    /etc/runit/runsvdir/default: the third rehearsal booted with no sshd),
+    run again as dpkg's configure ran them, then trigger_sv setup and
+    upgrade.  The packages' own lines, as Devuan 6's postinsts have them."""
+
+    POSTINSTS = {
+        "runit": ["    NAME='default-syslog' ENABLE='yes' ONUPGRADE='nostop' /usr/lib/runit-helper/runit-helper postinst \"$@\""],
+        "getty-run": [f"    NAME='getty-{t}' ENABLE='{e}' ONUPGRADE='nostop' /usr/lib/runit-helper/runit-helper postinst \"$@\""
+                      for t, e in (("tty1", "yes"), ("tty2", "yes"), ("ttyS0", "yes"), ("hvc0", "no"))],
+        "openssh-server": ["    NAME='ssh' ENABLE='yes' ONUPGRADE='restart' /usr/lib/runit-helper/runit-helper postinst \"$@\""],
+    }
+    GUARD = ("if  [ ! -e /usr/lib/runit-helper/runit-helper ]; then\n"
+             "    echo \"warning: can't find runit-helper, postinst action skipped!\"\nfi\n"
+             "if [ -z \"${DPKG_ROOT:-}\" ] && [ -x /usr/lib/runit-helper/runit-helper ]; then\n")
+
+    def run_enable(self, pkgs, link=True, extra=None, prep=""):
+        t = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, t)
+        info = Path(t, "var/lib/dpkg/info")
+        info.mkdir(parents=True)
+        for p, lines in {**self.POSTINSTS, **(extra or {})}.items():
+            info.joinpath(f"{p}.postinst").write_text(
+                "#!/bin/sh\nset -e\n" + "".join(self.GUARD + line + "\nfi\n" for line in lines))
+        Path(t, "etc/runit/runsvdir/default").mkdir(parents=True)
+        Path(t, "lib/runit").mkdir(parents=True)
+        exe(Path(t, "lib/runit/trigger_sv"), "#!/bin/sh\n")
+        Path(t, "run").mkdir()
+        # in_root: records each call; runit-helper's postinst links an
+        # ENABLE=yes service (unless link is off).
+        stubs = textwrap.dedent(f"""\
+            T={t} W={t} LINK={1 if link else 0}
+            in_root() {{
+                echo "$*" >>"$W/calls"
+                if [[ $* == *"runit-helper postinst configure" && $LINK == 1 ]]; then
+                    local name=${{1#NAME=}} enable=${{2#ENABLE=}}
+                    [[ $enable != yes || -e $T/etc/runit/runsvdir/default/$name ]] ||
+                        ln -s "/etc/sv/$name" "$T/etc/runit/runsvdir/default/$name"
+                fi
+            }}
+            """)
+        body = stubs + prep + function("runit_enable") + f"runit_enable {' '.join(pkgs)}\n"
+        script = "set -euo pipefail\n" + function("die") + \
+            re.search(r"^q=\"'\"\nRUNIT_HELPER_RE=.*\nunset q\n", TEXT, re.M).group(0) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+        calls = Path(t, "calls").read_text() if Path(t, "calls").exists() else ""
+        return r.returncode, r.stdout, r.stderr, calls, t
+
+    def test_reruns_each_call_as_configure(self):
+        code, out, err, calls, t = self.run_enable(["getty-run", "runit", "runit-helper", "runit-init"])
+        self.assertEqual(code, 0, err)
+        want = [f"NAME={n} ENABLE={e} ONUPGRADE=nostop /usr/lib/runit-helper/runit-helper postinst configure"
+                for n, e in (("getty-tty1", "yes"), ("getty-tty2", "yes"), ("getty-ttyS0", "yes"), ("getty-hvc0", "no"),
+                             ("default-syslog", "yes"))]
+        want += ["/lib/runit/trigger_sv setup", "/lib/runit/trigger_sv upgrade"]
+        self.assertEqual(calls.splitlines(), want)
+        self.assertIn("runit-helper again, no policy-rc.d: getty-tty1 getty-tty2 getty-ttyS0 default-syslog in /etc/runit/runsvdir/default", out)
+        self.assertEqual(sorted(os.listdir(Path(t, "etc/runit/runsvdir/default"))),
+                         ["default-syslog", "getty-tty1", "getty-tty2", "getty-ttyS0"])
+
+    def test_ssh_linked(self):
+        code, out, err, calls, t = self.run_enable(["openssh-server"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls.splitlines()[0],
+                         "NAME=ssh ENABLE=yes ONUPGRADE=restart /usr/lib/runit-helper/runit-helper postinst configure")
+        self.assertEqual(os.readlink(Path(t, "etc/runit/runsvdir/default/ssh")), "/etc/sv/ssh")
+
+    def test_no_postinst_or_no_call(self):
+        code, out, err, calls, _ = self.run_enable(["sysuser-helper", "runit-init"], extra={"runit-init": []})
+        self.assertEqual(code, 0, err)
+        self.assertIn("runit-helper again, no policy-rc.d: nothing in", out)
+        self.assertEqual(calls.splitlines(), ["/lib/runit/trigger_sv setup", "/lib/runit/trigger_sv upgrade"])
+
+    def test_unlinked_service_stops(self):
+        code, _, err, _, _ = self.run_enable(["openssh-server"], link=False)
+        self.assertEqual(code, 1)
+        self.assertIn("runit-helper didn't link ssh (openssh-server) into /etc/runit/runsvdir/default", err)
+
+    def test_policy_still_there_stops(self):
+        code, _, err, calls, _ = self.run_enable(["openssh-server"], prep='mkdir -p "$T/usr/sbin"; touch "$T/usr/sbin/policy-rc.d"\n')
+        self.assertEqual(code, 1)
+        self.assertIn("the policy-rc.d is still there", err)
+        self.assertEqual(calls, "")
+
+    def test_runit_running_stops(self):
+        # runit-helper and trigger_sv would start services, in the chroot.
+        code, _, err, calls, _ = self.run_enable(["openssh-server"], prep='touch "$T/run/runit.stopit"\n')
+        self.assertEqual(code, 1)
+        self.assertIn("runit.stopit", err)
+        self.assertEqual(calls, "")
+
+    def test_unknown_call_stops(self):
+        code, _, err, _, _ = self.run_enable(["foo"], extra={
+            "foo": ["    NAME=\"foo\" ENABLE=yes /usr/lib/runit-helper/runit-helper postinst \"$@\""]})
+        self.assertEqual(code, 1)
+        self.assertIn("foo's postinst calls runit-helper postinst in a way this script doesn't know", err)
+
+    def test_after_each_policy_install(self):
+        # After the policy-rc.d is gone, for the packages each install brought.
+        pk = CODE[CODE.index("# --- packages"):CODE.index("# --- update-initramfs -u -k all")]
+        self.assertLess(pk.index('apt_net "$INIT_PKG"'), pk.index("daemons_back"))
+        self.assertLess(pk.index("daemons_back"), pk.index("runit_enable $pkgs_in"))
+        ssh = CODE[CODE.index("# --- BackShot1's SSH"):CODE.index('step "tidying and checking"')]
+        self.assertLess(ssh.index('apt_net "${extra[@]}"'), ssh.index("daemons_back"))
+        self.assertLess(ssh.index("daemons_back"), ssh.index("runit_enable $pkgs_in"))
+        self.assertLess(ssh.index("runit_enable $pkgs_in"), ssh.index("nothing starts ssh at boot"))
+        # The cryptsetup-initramfs .deb has no runit service.
+        self.assertEqual(CODE.count("runit_enable $pkgs_in"), 2)
+
+    def test_ssh_must_be_linked(self):
+        ssh = CODE[CODE.index("# --- BackShot1's SSH"):CODE.index('step "tidying and checking"')]
+        self.assertIn('$(readlink "$T/etc/runit/runsvdir/default/ssh") == /etc/sv/ssh', ssh)
+        # rc2.d's S..ssh isn't enough: runit-default skips a service with an
+        # /etc/sv directory and no link.
+        self.assertNotIn("etc/rc2.d/S[0-9][0-9]", ssh)
+
+
 class Change4Sudoers(unittest.TestCase):
     def test_both_names_removed(self):
         block = CODE[CODE.index("# --- pep-cleanup-tool"):CODE.index("# --- packages")]
@@ -982,6 +1100,26 @@ class RehearsalBs1(unittest.TestCase):
         for x in ours.group(1).split():
             self.assertTrue((BS1 / f"bs1-{x}").is_file(), x)
         self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_ssh_linked_under_runit(self):
+        booted = function("booted", QTEXT)
+        self.assertIn("test \"$(readlink /etc/runit/runsvdir/default/ssh)\" = /etc/sv/ssh", booted)
+
+    def test_no_ssh_says_how_far_the_console_got(self):
+        # Both boots' FAILs say what the serial console showed.
+        self.assertIn("$(no_ssh peppermint)", QTEXT)
+        self.assertIn("$(no_ssh peppermint-nodrive)", QTEXT)
+        fn = function("no_ssh", QTEXT)
+        with tempfile.TemporaryDirectory() as w:
+            def say(console):
+                Path(w, "console-x.log").write_bytes(console)
+                r = subprocess.run([BASH, "-c", fn + 'no_ssh x'], capture_output=True, text=True, env={"W": w, "PATH": os.environ["PATH"]})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout
+            grub = b"Enter passphrase for hd1,gpt2 (92959d64):\r\nAttempting to decrypt master key...\r\nSlot 0 opened\r\n\x1b[0m\x1b[2J"
+            self.assertIn("runit's stage 2 ran", say(grub + b"\r\nPeppermint GNU/Linux peptest ttyS0\r\n\r\npeptest login: "))
+            self.assertIn("GRUB opened the volume, then no login prompt", say(grub))
+            self.assertIn("GRUB never opened the volume", say(b"Enter passphrase for hd1,gpt2 (92959d64):\r\n"))
 
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)

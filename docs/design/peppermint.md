@@ -1,9 +1,10 @@
 # Peppermint OS: bootstrap and BackShot1
 
-Status 2026-12-11: scripts written and unit-tested
+Status 2026-12-12: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
-`testvm/test2/tests/test_peppermint_bootstrap.py`). Not rehearsed, the A100
-untouched. The real run is BLOCKED on bko-holt (see "Real run").
+`testvm/test2/tests/test_peppermint_bootstrap.py`). Three QEMU rehearsals,
+none passed yet (see "Rehearsal"); the fourth also needs a bs1-adopt change.
+The A100 untouched. The real run is BLOCKED on bko-holt (see "Real run").
 
 ## Decisions (user, 2026-12-11)
 
@@ -133,6 +134,19 @@ clean.
   live session's. The rescue's `resolv.conf` replaces the live session's.
 - **apt and dpkg in the target:** they run noninteractive, under a
   `policy-rc.d`. Downloaded .debs are removed afterwards.
+- **runit-helper again (`runit_enable`).** runit-helper's postinst returns
+  at once when the `policy-rc.d` denies the start. That is before it makes
+  cpsv's supervise and log links and, for `ENABLE=yes`, the service's link
+  in `/etc/runit/runsvdir/default`. The installer runs apt with no
+  `policy-rc.d`, so its system has those links. After each install, the
+  script therefore runs again each runit-helper postinst call of the new
+  packages' postinsts, as dpkg's configure ran it (runit's default-syslog;
+  getty-run's tty1 to tty6, ttyv0 and ttyS0; openssh-server's ssh). It then
+  runs `trigger_sv setup` and `upgrade`, which runit's and runit-services'
+  postinsts run, and which the policy denied too. Nothing is started: the
+  target's `/run` is the script's tmpfs, with no `runit.stopit`. The script
+  stops if an `ENABLE=yes` service isn't linked afterwards, and requires
+  `/etc/runit/runsvdir/default/ssh -> /etc/sv/ssh`.
 - **runit-init and openssh-server:** if they do not install from the
   image's apt lists, which expired on 2026-07-16, the script runs
   `apt-get update` and tries again. The image's lists are put back
@@ -171,7 +185,39 @@ avahi-daemon (the image's) serves `HOSTNAME.local`.
 
 ## Rehearsal
 
-**NOT DONE. It waits for the user's permission.**
+Three rehearsals so far on Clementi, none passed:
+
+1. Stopped after unpackfs (`/etc/localtime` listed in `check_writes`).
+2. Stopped at the packages module's remove (change 4, since dropped).
+3. The install passed with every teardown check. The "peppermint" boot
+   then failed: root's SSH never answered.
+   - GRUB asked and opened the volume ("Slot 0 opened"). The serial
+     console then went quiet, because GRUB's menu is gfxterm and Linux runs
+     `quiet splash`. Its screenshots show the menu at 90 s, then black.
+   - The disk, opened offline (`vm-mount --ro`), shows the system did boot:
+     - `/var/log/boot.log` reaches runit's stage 2.
+     - lightdm, Xorg, dbus, elogind and avahi ran.
+     - NetworkManager gave eth0 10.0.2.15.
+   - sshd was never started. `/etc/sv/ssh` had no link in
+     `/etc/runit/runsvdir/default`, nor did default-syslog or any getty but
+     tty1 (the link the package ships). runit-helper's postinst had
+     returned at the `policy-rc.d` ("start action denied"), before it
+     linked them. runit's sysv emulation skips `/etc/rc2.d/S02ssh`:
+     `runit-default` treats a service with an `/etc/sv` directory and no
+     `/etc/service` link as disabled.
+   - The fix is `runit_enable` (above). A diagnostic boot of a copy of the
+     disk, with `runit_enable`'s commands applied to it, had root's SSH
+     answering 110 s after power-on. ssh, avahi and the gettys were
+     running, and ttyS0 showed a login prompt.
+
+Since the third rehearsal, its checks also include:
+
+- `/etc/runit/runsvdir/default/ssh -> /etc/sv/ssh`.
+- When SSH never answers, the FAIL says how far the serial console got:
+  - GRUB never opened the volume;
+  - it opened the volume but no ttyS0 login prompt followed (the initramfs
+    asked, or Linux stopped before stage 2);
+  - or stage 2 ran (getty-run's ttyS0 login prompt) but sshd didn't.
 
 ```
 peppermint-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
@@ -256,12 +302,22 @@ runs. Backups and restores are attended.
   shim as `BOOTX64.EFI` and an early `grub.cfg` with `cryptomount` beside
   it. Whether the signed GRUB, whose prefix is `/EFI/debian`, finds it is
   unproven here. The script accepts shim or a plain GRUB and prints which.
-- **bs1-adopt under Debian's runit:** `start_runit` links into
-  `/var/service` (Void's layout), which Debian's runit lacks (it uses
-  `/etc/service`). The `ln` may fail, while `sv restart ssh` may still work.
-  The rehearsal checks that ssh answers after adopt.
-- **openssh-server's runit service:** the script accepts `/etc/sv/ssh` or
-  an `rc2.d` start link (runit's sysv emulation).
+- **bs1-adopt under Debian's runit: it FAILS today (seen 2026-12-12).**
+  This was seen on the diagnostic boot of the third rehearsal's disk, with
+  the working tree's bs1-* scripts. bs1-adopt exits 1. `start_runit` links
+  into `/var/service` (Void's layout), which Debian's runit lacks. For ssh
+  that only prints an `ln` error, because `sv restart ssh` works. But
+  avahi-daemon's service is runit-services'
+  `/usr/share/runit/sv.current/avahi-daemon`, not `/etc/sv`, so
+  `start_service avahi-daemon avahidaemon` finds neither name. It stops
+  with "couldn't start any of: avahi-daemon avahidaemon", and `start_mdns`
+  fails under `set -e`. A patched `start_runit` passed, ran a second time
+  with no change, and wrote family A as expected. The patch:
+  where there is no `/var/service` but there is an
+  `/etc/runit/runsvdir/default`, use that as the live directory, and take
+  the service from `/usr/share/runit/sv.current` when `/etc/sv` has none.
+  The rehearsal fails at "bs1-adopt passes" until bs1-adopt has this
+  (bs1-* are shared, and not changed here).
 - **runit-init's install with policy-rc.d** and sysvinit-core's removal in
   a chroot: expected to work, not yet seen. Simulated on the image's state
   after the remove and autoremove, apt installs runit-init, runit,
@@ -283,5 +339,7 @@ runs. Backups and restores are attended.
 - **bko-holt, to check once supported:** that a restore keeps the key-file
   slot and encrypt_hook's files. It must also rerun
   `grub-install --removable` for a new LUKS UUID.
+- **bs1-adopt `start_runit`** (needed for the rehearsal to pass): Debian's
+  and Devuan's runit layout, as under "Open doubts".
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR.
 - **bs1-all.md and backshot1/README**: a row once the real run is done.

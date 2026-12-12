@@ -110,7 +110,14 @@
 #   - every apt-get and dpkg run in the target gets DEBIAN_FRONTEND=
 #     noninteractive, no terminal and a policy-rc.d (no daemon started in
 #     the chroot); the downloaded .debs are removed after (the image's own
-#     in /var/cache/apt/archives stay)
+#     in /var/cache/apt/archives stay).  runit-helper's postinst returns at
+#     once when policy-rc.d denies the start, before it links the service
+#     into /etc/runit/runsvdir/default: so after each install, each
+#     runit-helper postinst call of the new packages' postinsts (runit's
+#     default-syslog, getty-run's gettys, openssh-server's ssh) runs again,
+#     as dpkg would have run it, the policy-rc.d gone (runit_enable).  It
+#     starts nothing: the target's /run has no runit.stopit, so it isn't
+#     runit's.  The third rehearsal booted without them: no sshd
 #   - should runit-init not install from the image's apt lists (a .deb gone
 #     from the archive since 2026-07-09), apt-get update and once more, the
 #     image's lists put back after (the user chose runit: it must go in);
@@ -725,6 +732,49 @@ image_debs=$(find "$T/var/cache/apt/archives" -maxdepth 1 -name '*.deb' -printf 
 # run (nothing started in the chroot).
 no_daemons() { printf '#!/bin/sh\nexit 101\n' >"$T/usr/sbin/policy-rc.d"; chmod 755 "$T/usr/sbin/policy-rc.d"; }
 daemons_back() { rm -f "$T/usr/sbin/policy-rc.d"; }
+# runit_enable PKG...: each runit-helper postinst call in the new packages'
+# postinsts (NAME='..' ENABLE='..' ONUPGRADE='..' runit-helper postinst
+# "$@"), run again in the target as dpkg's configure of a fresh install ran
+# it, now that no policy-rc.d denies the start: under the policy-rc.d it
+# returned before cpsv's supervise and log links and, for ENABLE=yes, the
+# service's link in /etc/runit/runsvdir/default (without which runit starts
+# no sshd: the third rehearsal).  It starts nothing, as the target's /run
+# (a tmpfs of this script's) has no runit.stopit.  Each ENABLE=yes service
+# must be linked after.
+q="'"
+RUNIT_HELPER_RE="^[[:space:]]*NAME=${q}([A-Za-z0-9._@-]+)${q} ENABLE=${q}(yes|no)${q} ONUPGRADE=${q}([a-z]*)${q} /usr/lib/runit-helper/runit-helper postinst \"[\$]@\"[[:space:]]*\$"
+unset q
+runit_enable() {
+    local p f line name enable onupgrade calls linked=()
+    [[ ! -e $T/usr/sbin/policy-rc.d ]] || die "runit_enable: the policy-rc.d is still there"
+    [[ ! -e $T/run/runit.stopit ]] || die "the target's /run has runit.stopit: runit-helper would start services"
+    for p in "$@"; do
+        f=$T/var/lib/dpkg/info/$p.postinst
+        [[ -f $f ]] || continue
+        calls=$(grep -c 'runit-helper/runit-helper postinst' "$f") || true
+        while IFS= read -r line; do
+            [[ $line =~ $RUNIT_HELPER_RE ]] || continue
+            name=${BASH_REMATCH[1]} enable=${BASH_REMATCH[2]} onupgrade=${BASH_REMATCH[3]}
+            calls=$((calls - 1))
+            in_root NAME="$name" ENABLE="$enable" ONUPGRADE="$onupgrade" /usr/lib/runit-helper/runit-helper postinst configure \
+                >>"$W/runit-helper.log" 2>&1 || { tail -n 5 "$W/runit-helper.log"; die "runit-helper postinst $name ($p) failed"; }
+            [[ $enable == yes ]] || continue
+            [[ -L $T/etc/runit/runsvdir/default/$name ]] || die "runit-helper didn't link $name ($p) into /etc/runit/runsvdir/default"
+            linked+=("$name")
+        done <"$f"
+        ((calls == 0)) || die "$p's postinst calls runit-helper postinst in a way this script doesn't know"
+    done
+    echo "    runit-helper again, no policy-rc.d: ${linked[*]:-nothing} in /etc/runit/runsvdir/default"
+    # runit's postinst (configure, and triggered by a package's files in
+    # /usr/sbin, /etc/init.d and the like) and runit-services' configure run
+    # trigger_sv setup, which links runit-services' run scripts for what is
+    # installed: denied by the policy-rc.d too (runit's stage 2 runs it again
+    # at every boot).  Its upgrade does nothing where runit isn't running.
+    if [[ -x $T/lib/runit/trigger_sv ]]; then
+        in_root /lib/runit/trigger_sv setup >>"$W/runit-helper.log" 2>&1 || { tail -n 5 "$W/runit-helper.log"; die "trigger_sv setup failed"; }
+        in_root /lib/runit/trigger_sv upgrade >>"$W/runit-helper.log" 2>&1 || { tail -n 5 "$W/runit-helper.log"; die "trigger_sv upgrade failed"; }
+    fi
+}
 # apt_net PKG...: apt-get install PKG... from the image's own lists (as the
 # installer would); if that fails, apt-get update and once more, the image's
 # lists put back after.  The log in $W/apt.log.
@@ -993,10 +1043,13 @@ before=$after
 apt_net "$INIT_PKG" || { tail -n 15 "$W/apt.log"; die "apt-get install $INIT_PKG failed, from the image's lists and after apt-get update"; }
 daemons_back
 after=$(dpkg_state)
-echo "    packages in: $(comm -13 <(echo "$before") <(echo "$after") | paste -sd ' ' -)"
+pkgs_in=$(comm -13 <(echo "$before") <(echo "$after") | paste -sd ' ' -)
+echo "    packages in: $pkgs_in"
 echo "    packages out: $(comm -23 <(echo "$before") <(echo "$after") | paste -sd ' ' -)"
 grep -qx "$INIT_PKG" <<<"$after" || die "$INIT_PKG isn't installed"
 ! grep -qx sysvinit-core <<<"$after" || die "sysvinit-core is still installed"
+# shellcheck disable=SC2086  # the list's words
+runit_enable $pkgs_in
 check_writes
 # luksbootkeyfile ran before fstab (change 3).  luksopenswaphookcfg: no
 # swap; plymouthcfg: no plymouth_theme; shellprocess: no configuration;
@@ -1022,11 +1075,16 @@ extra=()
 for p in openssh-server avahi-daemon; do
     [[ $(in_root dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || extra+=("$p")
 done
+before=$(dpkg_state)
 if [[ ${#extra[@]} -gt 0 ]]; then
     echo "installing ${extra[*]}"
     apt_net "${extra[@]}" || { tail -n 10 "$W/apt.log"; die "apt-get install ${extra[*]} failed (no network?)"; }
 fi
 daemons_back
+pkgs_in=$(comm -13 <(echo "$before") <(dpkg_state) | paste -sd ' ' -)
+echo "    packages in: ${pkgs_in:-none}"
+# shellcheck disable=SC2086  # the list's words
+runit_enable $pkgs_in
 # The .debs this run downloaded (the image's own stay).
 while read -r d; do
     [[ -n $d ]] || continue
@@ -1044,12 +1102,16 @@ rm -f "$T"/etc/ssh/ssh_host_*
 install -m 600 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
 install -m 644 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
 in_root ssh-keygen -A >/dev/null
-# Started at boot: under runit, by its service directory (openssh-server's
-# /etc/sv/ssh) or by runit's sysv emulation of /etc/rc2.d.
-for s in ssh avahi-daemon; do
-    [[ -e $T/etc/sv/$s/run ]] || compgen -G "$T/etc/rc2.d/S[0-9][0-9]$s" >/dev/null ||
-        die "nothing starts $s at boot (no /etc/sv/$s, no /etc/rc2.d/S..$s)"
-done
+# Started at boot by runit: ssh by its link to openssh-server's /etc/sv/ssh
+# in /etc/runit/runsvdir/default (runit_enable).  runit's sysv emulation
+# skips /etc/rc2.d's S..ssh: runit-default calls a service with an /etc/sv
+# directory and no /etc/service link disabled.  avahi-daemon by
+# runit-services' run script, which trigger_sv links in at boot (or a link
+# in default already).
+[[ -e $T/etc/sv/ssh/run && $(readlink "$T/etc/runit/runsvdir/default/ssh") == /etc/sv/ssh ]] ||
+    die "nothing starts ssh at boot: no /etc/runit/runsvdir/default/ssh -> /etc/sv/ssh"
+[[ -L $T/etc/runit/runsvdir/default/avahi-daemon || -e $T/usr/share/runit/sv/avahi-daemon/run ]] ||
+    die "nothing starts avahi-daemon at boot: no runit service for it (runit-services' or a link in /etc/runit/runsvdir/default)"
 
 step "tidying and checking"
 cmp -s "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key" &&

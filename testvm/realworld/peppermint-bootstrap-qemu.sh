@@ -52,7 +52,8 @@
 #              EFI/; cryptsetup-initramfs 2:2.7.5-2; no installer, live-boot
 #              or live user left (nor 99-pep-live); the user tester (sudo,
 #              no autologin), lightdm's Xfce session and greeter; a new
-#              D-Bus machine ID, both random seeds; ssh and avahi running.
+#              D-Bus machine ID, both random seeds; ssh and avahi running,
+#              ssh linked in /etc/runit/runsvdir/default.
 #              Then BackShot1's scripts staged on the drive as `backshot1
 #              stage` does (bs1.conf: peptest, BKOPEPTEST, mybig512);
 #              bs1-adopt (sshd -T lets root in by key; the record family A,
@@ -378,6 +379,21 @@ booted() {
         sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi nvme && ! grep -qi peppermint '$W/$n-facts.txt'"
     check "ssh and avahi-daemon run" \
         on root 'for s in ssh avahi-daemon; do sv status $s 2>/dev/null | grep -q "^run:" || service $s status >/dev/null 2>&1 || exit 1; done'
+    check "runit starts ssh at every boot: /etc/runit/runsvdir/default/ssh -> /etc/sv/ssh (runit-helper's link, which a policy-rc.d denies)" \
+        on root 'test "$(readlink /etc/runit/runsvdir/default/ssh)" = /etc/sv/ssh'
+}
+# no_ssh NAME: why a boot's SSH never answered, as far as the serial console
+# tells: GRUB's prompt (then gfxterm alone: the menu and Linux say nothing
+# there, with quiet splash), and getty-run's getty on ttyS0, which runit's
+# stage 2 starts beside sshd.
+no_ssh() {
+    if grep -qaE '[[:alnum:].-]+ login:' "$W/console-$1.log"; then
+        echo "runit's stage 2 ran (ttyS0's login prompt on the console): is ssh linked in /etc/runit/runsvdir/default?"
+    elif grep -qai 'slot [0-9]* opened' "$W/console-$1.log"; then
+        echo "GRUB opened the volume, then no login prompt on ttyS0: did the initramfs ask too, or Linux stop before runit's stage 2?"
+    else
+        echo "GRUB never opened the volume (did it ask, and was the passphrase typed?)"
+    fi
 }
 
 if ((${#fails[@]} == 0)); then
@@ -453,7 +469,7 @@ if ((${#fails[@]} == 0)); then
         on root "umount $B" || true
         vm_off root 'poweroff'
     else
-        echo "  FAIL  the installed disk never answered on SSH (console-peppermint.log, screen-peppermint-*.png): did the initramfs ask too?"
+        echo "  FAIL  the installed disk never answered on SSH (console-peppermint.log, screen-peppermint-*.png): $(no_ssh peppermint)"
         fails+=(peppermint-boot)
     fi
     vm_kill
@@ -476,7 +492,7 @@ if ((${#fails[@]} == 0)); then
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
         vm_off root 'poweroff'
     else
-        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (console-peppermint-nodrive.log, screen-peppermint-nodrive-*.png)"
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (console-peppermint-nodrive.log, screen-peppermint-nodrive-*.png): $(no_ssh peppermint-nodrive)"
         fails+=(peppermint-nodrive-boot)
     fi
     vm_kill

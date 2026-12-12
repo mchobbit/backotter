@@ -313,6 +313,128 @@ comes first").
     would stall. The seed lifts both; a ZimaOS that resets sshd_config
     would bring them back.
 
+## Plan for BackShot1 and bko-holt (2026-12-12, waiting for the user's approval)
+
+Modelled on three supports: GNOME OS's raw partitions (`holt/src/rawpart.rs`
+`mark_with`, `rawpart-stage`, `load::rawvol`, bs1-common `rawpart_stage`) for
+p1-p6; Puppy's tree with no `/` (`holt/src/puppy.rs`, `load/puppy.rs`,
+BackShot1's scratch tmpfs) for p7 and p8; SteamOS's and sysupdate's slot
+records (`bs1-steamos`, `bs1-sysupdate` record and boot-check) for the checks.
+
+Danger today: none. `ID=zimaos` has no SUPPORTED row, so `check_supported`
+refuses the dump and bs1-backup stops. The danger is landing the row alone:
+the generic path would see no `/` (squashfs is PSEUDO, `mounts.rs:101`),
+format p1 as a new FAT with no grubenv, restore p2's ext4 as files, refuse
+p3 as unrecognised and want an fstab. So the row lands in the same commit
+as the module, reached only through `zimaos::live`/`offline`.
+
+**Step 0 (QEMU facts, before any code).** Add to the rehearsal's facts:
+`findmnt` of every mount (is `/mnt/boot` rw, is p2 mounted, where `/var`
+lives), `command -v python3 findmnt lsblk blkid getfattr unsquashfs`,
+`ls -la /mnt/overlay /mnt/overlay/.etc-state`, and who writes grubenv. Read
+`zimaos-etc-overlay` from the 1.8.1 squashfs: does it compare inode or
+device numbers? That settles most of open question 6 without a restore.
+
+bko-holt (`holt/src`; changes restore output, so approval plus an
+fsmeta/judge comparison):
+1. `zimaos.rs` (new). Detection live: os-release `ID=zimaos`, `/` a squashfs
+   on `casaos-system0` or `casaos-system1`, the cmdline's `rauc.slot=`
+   agreeing with `root=PARTUUID=`. Offline: the eight `casaos-*` names,
+   GUIDs and types, os-release from p3 by `unsquashfs -cat` (as Tiny Hat).
+   `boot.zimaos` in the layout: the slot; grubenv's ORDER, A/B_OK, A/B_TRY
+   and MACHINE_ID, read from p1 with `crate::fatfs` and
+   `snapcore::parse_grubenv`, without mounting; the PARTUUIDs GRUB.CFG
+   names; the FAT serial and label; whether `upper_etc`, `work_etc` and
+   `.etc-state` exist. Refused: a layout other than the installer's eight;
+   p1 mounted read-write; p2-p6 mounted. The osrel row
+   `("zimaos", "1", "ZimaOS 1.8")`, with a `check_supported` clause for
+   1.8.x only.
+2. p1-p6 raw, by name and fixed GUID, through `rawpart::mark_with` and a
+   ZimaOS rule (`report.rs:2360`; `rule_for` and `MADE` unchanged). p1 raw
+   though vfat (grubenv, GRUB files and the FAT serial byte for byte), p2
+   raw though ext4, p3 the squashfs, p4-p6 raw too (zeros stage sparse; a
+   filled slot B is kept). No squashfs prober: the rule goes by name, so
+   other systems' dumps don't change. **(restore output)**
+3. p7 and p8 as files, from where ZimaOS mounts them (`/mnt/overlay`,
+   `/var/lib/casaos_data`; `/DATA` is its alias); no `/` in the tree.
+   Offline through holt's `ro-mount`, as SteamOS. The upper's whiteouts and
+   `trusted.overlay.*` xattrs kept as Puppy's; `work_etc` restored empty.
+   **(restore output)**
+4. `load/zimaos.rs` (new). The GPT exact (names, types, fixed PARTUUIDs,
+   numbers, starts). p7's ext4 made with the dump's UUID, label and
+   features. p1-p7 sizes exact; only p8 may change size, and only under
+   `--fit-largest`/`--fit`. Refused: `--new-uuids`; a target too small; any
+   other disk carrying one of the fixed PARTUUIDs (init would drop to
+   sulogin). The mount stage puts p7 at `mnt/overlay` and p8 at
+   `var/lib/casaos_data`, with no fstab (`commands.rs:6340` own_tree;
+   `load/unrecognised.rs:84` own_tree learns ZimaOS). **(restore output)**
+5. Boot stage: one early `if let` in `boot_stage` (`commands.rs:7458`).
+   Regenerates nothing (no chroot, grub-install or initramfs). Checks the
+   restored grubenv keys and GRUB.CFG's `root=PARTUUID` against the dump.
+   NVRAM as register_uefi_boot_entry: `efi-dedupe --label ZimaOS`, then
+   `efibootmgr -c -d TGT -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`, first.
+   MACHINE_ID kept, so no first boot. The log on p8 (`.bko-holt/`), never in
+   `upper_etc`. **(restore output)**
+6. `scenarios/zimaos.rs`: live and offline dumps and plans, every refusal.
+   `source open` refuses ZimaOS and points at `dump --disk`, as for Puppy.
+
+Live or offline: p2-p6 are not written while ZimaOS runs, and p1 only at
+boot (GRUB's TRY, mark-good). A live dump is sound with `/mnt/boot`
+read-only for the run; `rawpart-stage` still fails if an image changed
+since the dump. p7 stays files, as every live rw filesystem in BackShot1.
+
+BackShot1 scripts (`testvm/realworld/backshot1`), built after Puppy's
+BackShot1 commit (7e80f3c7) reaches origin/main, reusing `puppy_scratch`:
+- bs1-common: `is_zimaos` and its `root_mount`; TREE and RO_MOUNTS in a
+  scratch tmpfs, so `rawpart_stage` no longer makes its dir in the
+  read-only `/`; `internal_mounts` and `check_coverage` from the layout,
+  raw partitions counted; `distro_name` zimaos-1.8.1; the package list is
+  os-release plus RAUC's slot status.
+- Updates: casaos-installer stays out of UPDATERS (always active).
+  `zimaos_hold_updates` waits for this boot's mark-good, checks rauc idle
+  and `/DATA/.ota/offline` empty, then stops and runtime-masks
+  casaos-installer and rauc; `updaters_quiet` judges them by install lines.
+- bs1-backup: preflight from the dump; efivarfs mounted; `/mnt/boot`
+  read-only for the run and back after; the slots recorded; fails if
+  grubenv or the slot moved during the run.
+- `bs1-zimaos` (new, after bs1-sysupdate): `record` (slot, grubenv keys,
+  p1 files' SHA-256, PARTUUIDs, names, types, FAT serial and label,
+  cmdline) and `boot-check` (slot A, A_OK=1, A_TRY=0 after mark-good, the
+  same MACHINE_ID, B_OK as before).
+- bs1-verify: p2-p6 by SHA-256; p1 by its files (grubenv changes at each
+  boot); BootCurrent with efivarfs mounted; the log on p8.
+- bs1-adopt: ZimaOS in `image_system` (installs nothing, names what is
+  missing); root's key in root's home from `getent passwd root` (`/DATA`);
+  the seed's in-place sshd_config lines kept.
+- bs1-manifest: p7 and p8 paths mapped to the running ones; churn:
+  `.etc-state` generations, `work_etc`, casaos logs, docker under `/DATA`.
+- bs1-restore: a tree with no `/`, as Puppy's.
+
+Tests: `zimaos-restore-qemu.sh`, from the bootstrap rehearsal's disk after
+boot 3. Offline first (`dump --disk` from the rescue, restore onto a second
+blank NVMe with the source detached, boot), then live. Each checks slot A
+good, the same MACHINE_ID, no first boot, host name, SSH, BootCurrent, no
+legacy re-import, p2-p6 SHA-256s; then fsmeta of p7 and p8 before the first
+restored boot, compared with `judge.py --zimaos` (only `work_etc` may
+differ). A farm guest and a HoltTest entry come later, from the main machine.
+
+Size: holt about 2,100-2,600 lines with tests; BackShot1 about 650; the
+restore rehearsal about 400. About 4 High build agents, 2 adversarial
+reviews, 2-3 QEMU runs.
+
+Decisions for the user (recommendation first):
+1. p7 as files (raw only if the restore shows a re-import, offline only).
+2. p4-p6 copied raw, not written as zeros.
+3. `/mnt/boot` remounted read-only during a live run, if it is rw.
+4. Only p8 may change size, under `--fit-largest`/`--fit`.
+5. Support 1.8.x only.
+6. Hold updates by stopping and runtime-masking casaos-installer and rauc
+   after this boot's mark-good.
+7. If ZimaOS has no python3 (step 0): a tools root on the drive, as
+   FreeBSD's `bs1-tools`.
+8. No farm guest from this branch; a rehearsal script instead.
+9. The restore log in `/DATA/.bko-holt/` (p8), not on p7.
+
 ## Open questions
 
 Answers from the 2026-12-11 rehearsal (records in chopin's

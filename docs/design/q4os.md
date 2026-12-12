@@ -74,13 +74,19 @@ too small for that.
 - **initramfs** writes `calamares-safe-initramfs.conf` (`UMASK=0077`) and
   runs `update-initramfs -k all -c -t`. cryptsetup-initramfs then opens
   root, and the swap for resume, from the key file with no prompt. Its
-  `RESUME=auto` takes the largest active swap. Once the swap volume is
-  on, the script turns the stick's own swaps (its zram) off until the end,
-  through systemctl where a unit holds them, so the swap volume is the
-  only swap; then it checks that it is the largest. A swapoff that fails
-  (no room for what the swap holds) stops the run. The stick's swaps come
-  back on at the end and in the cleanup after an error (rehearsal run 1
-  found the zram larger than the swap volume).
+  `RESUME=auto` takes the largest `/dev` entry of `/proc/swaps`. The
+  script swaps the volume on from the stick's own root, not chrooted into
+  the live root: the kernel names a swap there by its path from the
+  namespace's root, so a chrooted swapon shows up as
+  `/run/bko-q4os/live/dev/dm-N`, which that `^/dev/` match skips (rehearsal
+  run 2). Once the swap volume is on, the script turns the stick's own
+  swaps (its zram) off until the end, through systemctl where a unit holds
+  them. It knows the swap volume by its major:minor, under any name. Then
+  it checks the swap volume is the largest `/dev` swap, on the stick and
+  again as the target's chroot sees it before update-initramfs. A swapoff
+  that fails (no room for what the swap holds) stops the run. The stick's
+  swaps come back on at the end and in the cleanup after an error
+  (rehearsal run 1 found the zram larger than the swap volume).
 - **grubcfg** has `overwrite: false`, so it edits the image's
   `/etc/default/grub` in place. `GRUB_CMDLINE_LINUX_DEFAULT` becomes
   `'quiet cryptdevice=UUID=<R>:luks-<R> root=/dev/mapper/luks-<R> resume=/dev/mapper/luks-<S> loglevel=3 systemd.log_color=0 systemd.show_status=1'`.

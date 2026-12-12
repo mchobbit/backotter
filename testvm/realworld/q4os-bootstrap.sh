@@ -89,9 +89,11 @@
 # formats are picked, as Kubuntu's run did); /usr/sbin/policy-rc.d keeps
 # package scripts from starting services in the chroot (removed after);
 # the random seeds machineid copies from the live system are fresh random
-# bytes; the stick's own swaps (its zram) are off from the swap volume's
-# swapon to the end, so the swap volume is the only one (the live session
-# has no other), and come back after, on an error too.
+# bytes; the swap volume's swapon runs from the stick's root, not chrooted
+# into the live root, so /proc/swaps names it /dev/dm-N as in the
+# installer; the stick's own swaps (its zram) are off from that swapon to
+# the end, so the swap volume is the only one (the live session has no
+# other), and come back after, on an error too.
 
 set -euo pipefail
 USAGE="usage: q4os-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -403,7 +405,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup find realpath cmp od tac swapoff; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup find realpath cmp od tac stat swapon swapoff; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
@@ -491,8 +493,20 @@ swap_unit() {
     [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
     printf '%s\n' "$u"
 }
+# same_dev A B: A and B are one device: the same path, or block devices with
+# the same major:minor (/proc/swaps names a swap by its path from the root
+# of whoever swapped it on: a swapon chrooted into the live root shows
+# /run/bko-q4os/live/dev/dm-N for /dev/mapper/luks-<S>).
+same_dev() {
+    local a b
+    [[ -n $1 && -n $2 ]] || return 1
+    [[ $1 == "$2" ]] && return 0
+    a=$(stat -Lc '%F %t:%T' "$1" 2>/dev/null) || return 1
+    b=$(stat -Lc '%F %t:%T' "$2" 2>/dev/null) || return 1
+    [[ $a == "block special file "* && $a == "$b" ]]
+}
 # host_swaps_off SWAPS KEEP: every swap in SWAPS (/proc/swaps) but KEEP (the
-# swap volume's /dev/dm-N) off until the end, each recorded in HOST_SWAPS as
+# swap volume, by same_dev) off until the end, each recorded in HOST_SWAPS as
 # "DEV PRIORITY UNIT" (UNIT - for none).  A swap a systemd unit holds goes
 # off through systemctl (linuxlite-bootstrap.sh's way): zram-generator's
 # systemd-zram-setup@zram0.service is BindsTo= dev-zram0.swap, so a bare
@@ -501,11 +515,10 @@ swap_unit() {
 # that fails (no room for it) stops the run, and the cleanup brings back
 # the ones already off.
 host_swaps_off() {
-    local s used prio u r
+    local s used prio u
     while read -r s _ _ used prio; do
         [[ $s == /* ]] || continue
-        r=$(realpath "$s" 2>/dev/null || echo "$s")
-        [[ $r == "$2" ]] && continue
+        if same_dev "$s" "$2"; then continue; fi
         if u=$(swap_unit "$s"); then
             systemctl stop "$u" || die "couldn't stop the stick's swap $s ($u, $used kB in use: no room in RAM or $2 for it?); the cleanup turns the others back on"
         else
@@ -734,17 +747,24 @@ ESP_UUID=$(blkid -s UUID -o value "$ESP")
 # mountOptions, so "defaults" for each.  The mount point is
 # tempfile.mkdtemp's; one whose random part has "proc" in it would make the
 # hooks' grep match a second line, so another is drawn.
-live swapon "/dev/mapper/$SMAP"
+# The swapon runs from the stick's own root, not chrooted into the live
+# root (linuxlite-bootstrap.sh's way): /proc/swaps names a swap by its path
+# from the root of the namespace, whoever reads it.  The installer's runs
+# in the live session's root, so /proc/swaps shows /dev/dm-N, which the
+# target's /dev bind resolves; one in $L would show $L/dev/dm-N, which
+# cryptsetup-initramfs's get_resume_devno skips (it takes only ^/dev/
+# lines), and the initramfs would lose the swap.  The swapon(2) is the same.
+swapon "/dev/mapper/$SMAP"
 SWAPON=/dev/mapper/$SMAP
-# cryptsetup-initramfs takes the largest active swap as the resume device
-# (RESUME=auto): it must be this one, not the stick's zram.  The stick's
-# own swaps go off until the end (after the swap volume is on, so what
-# they hold has room there too), and the swap volume is checked to be the
-# largest.
-host_swaps_off "$PROC_SWAPS" "$(realpath "/dev/mapper/$SMAP")"
+# cryptsetup-initramfs takes the largest active /dev swap as the resume
+# device (RESUME=auto): it must be this one, not the stick's zram.  The
+# stick's own swaps go off until the end (after the swap volume is on, so
+# what they hold has room there too), and the swap volume is checked to be
+# the largest.
+host_swaps_off "$PROC_SWAPS" "/dev/mapper/$SMAP"
 big=$(grep '^/dev/' /proc/swaps | sort -rnk3 | head -n 1 | cut -d ' ' -f 1)
-[[ -n $big && $(realpath "$big") == "$(realpath "/dev/mapper/$SMAP")" ]] ||
-    die "the largest active swap is ${big:-none}, not $SMAP: cryptsetup-initramfs would take it as the resume device (swapoff it first)"
+same_dev "$big" "/dev/mapper/$SMAP" ||
+    die "the largest active /dev swap is ${big:-none}, not $SMAP: cryptsetup-initramfs would take it as the resume device"
 for _ in 1 2 3 4 5; do
     TL=$(live mktemp -d /tmp/calamares-root-XXXXXXXX)
     [[ $TL != *proc* ]] && break
@@ -1003,9 +1023,12 @@ chown 0:0 "$T/usr/share/initramfs-tools/hooks/encrypt_hook"
 chmod 755 "$T/usr/share/initramfs-tools/hooks/encrypt_hook"
 mkdir -p "$T/etc/initramfs-tools/conf.d"
 printf 'UMASK=0077\n' >"$T/etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf"
-big=$(grep '^/dev/' /proc/swaps | sort -rnk3 | head -n 1 | cut -d ' ' -f 1)
-[[ -n $big && $(realpath "$big") == "$(realpath "/dev/mapper/$SMAP")" ]] ||
-    die "the largest active swap is ${big:-none}, not $SMAP: the initramfs wouldn't open the swap for resume"
+# As the target's chroot (update-initramfs's) sees /proc/swaps; its /dev
+# is the stick's.
+big=$(in_root sh -c "grep '^/dev/' /proc/swaps | sort -rnk3 | head -n 1 | cut -d ' ' -f 1")
+same_dev "$big" "/dev/mapper/$SMAP" ||
+    die "the target sees ${big:-no /dev swap} as the largest active /dev swap, not $SMAP: the initramfs wouldn't open the swap for resume"
+echo "resume device as cryptsetup-initramfs sees it: $big ($SMAP)"
 in_root update-initramfs -k all -c -t
 [[ -s $T/boot/initrd.img-$kver ]] || die "no /boot/initrd.img-$kver"
 [[ $(stat -c %a "$T/boot/initrd.img-$kver") == 600 ]] || die "/boot/initrd.img-$kver isn't mode 600 (UMASK=0077)"

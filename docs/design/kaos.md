@@ -399,6 +399,69 @@ SSH answered 41 s after power-on. Four checks failed:
   second adopt followed from it. `start_mdns` also names KaOS's D-Bus
   service, `dbusd`, should D-Bus not be running.
 
+## HoltTest guest
+
+**The exception (user, 2026-12-12).** An OS branch adds no farm guests
+(docs/os-branches.md). For KaOS the user allowed one: a `kaos` guest for
+HoltTest1, built on ONE farm host only and kept there, never put in the
+vm-store (no `vm-store publish`, no other host's copy). It is the
+installer's system as `kaos-bootstrap.sh` leaves it, booted once.
+
+**How it is built.** `GUEST_OUT=DIR kaos-bootstrap-qemu.sh TEST_IMG ISO
+WORK_DIR [PORT]`, DIR `~/backotter-work/vms/kaos` on that host. It is the
+rehearsal's install (the same `kaos-bootstrap.sh`, the same serial check:
+`BKOKAOSTEST`), with three differences:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, the serial
+  given to the device). dracut is host-only, so an NVMe install's images
+  have no `virtio_blk`, and ht1.sh boots every guest on virtio.
+  `kaos-bootstrap.sh`'s own image check then requires the virtio drivers
+  the stick's sysfs names.
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store. The limine
+  module's entry is made in the store HoltTest boots from. `hpet=off`
+  stays (see below).
+- **The boots:** rescue, as in the rehearsal; then `kaos` without the
+  drive, the passphrase typed, with the rehearsal's checks. `/tmp` is
+  checked as the installer decides it: a tmpfs only when the stick saw the
+  disk as an SSD (a virtio disk may be rotational, and then fstab has no
+  `/tmp`). No bs1-adopt, no `kaos-drive`, no `kaos-nodrive`: BackShot1
+  changes the system, and HoltTest restores the installer's.
+
+When every check passes, it reads the store back (virt-fw-vars: the entry
+`KaOS with Limine Bootloader` for `\limine\BOOTX64.EFI` on a partition,
+which is ht1.sh's `GV_ENTRY`). It then makes DIR as `DIR.part` and renames
+it. It refuses a DIR or `DIR.part` that exists. DIR holds what ht1.sh reads
+of a guest's folder:
+
+| file | what |
+|---|---|
+| `kaos.qcow2` | the installed disk after the clean power-off (`qemu-img convert`) |
+| `uefi-vars.fd` | the store, with the Limine entry (there is no EFI/BOOT fallback) |
+| `vm-run-options` | `--uefi --no-secure-boot` |
+| `id_ed25519`, `.pub` | root's login key |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+ht1.sh boots the source and the restored disk each on a copy of
+`uefi-vars.fd` (`--no-secure-boot` and a disk entry are what it needs for
+that). It types `luks-passphrase` on the keyboard through QEMU's monitor
+every 30 s from 25 s until SSH answers. It gives it to `vm-mount --key` and
+to load's `--key-file`.
+
+**Where.** ram-sizes.tsv's `kaos` row is an estimate, D 16 (11G in / after
+the install, as pikaos4-luks). That is over the small hosts' 10 GiB RAM
+disks, and CLAUDE.md does not route around their ceilings, so the guest
+belongs on a big host (Chopin). The rescue image and the ISO are copied
+there from Copland's `~/backotter-work/kaos-wt`.
+
+**dinit's hwclock under HoltTest.** vm-run gives QEMU's HPET, so dinit's
+`hwclock` service fails on HoltTest's boots ("Rehearsal 6"). It fails on
+the source's and the restored boots alike, and ht1.sh compares the two.
+
+**bko-holt.** holt-bin's Linux build, promoted to every host (`COMMIT`
+25848b09, 2026-12-12), has KaOS (`osrel.rs`) and `KAOS_DRACUT`
+(fa55a1f0..dcb8aa99), so ht1.sh needs no `HT_HOLT`.
+
 ## Real run (the Thinkpad)
 
 Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
@@ -516,6 +579,8 @@ system):
 Still open:
 
 - Rehearsal 7, with rehearsal 6's fixes (above), then the real run.
+- The `kaos` HoltTest guest ("HoltTest guest", above): not built yet;
+  then HoltTest1 of the restore, and its fsmeta/judge comparison.
 - The guest's own os-release (the unit test's copy is the filesystem
   package's, not read from an installed system) and the installed hook
   script's text. Both are checked when the rehearsal first runs.

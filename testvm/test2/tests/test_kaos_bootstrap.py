@@ -10,8 +10,9 @@ tree), the one deviation (rd.luks.uuid= added to both entries), userkf5's lists,
 localecfg, keyboard, the users module's /etc/hosts, driver_cleanup's
 removals, the root disk's modules from sysfs, the passphrase file's shape.
 The rehearsal's BackShot1 phase: what it stages (`backshot1 stage`'s
-scripts) and its boots.  No root, no disk: the script stops at its root
-check.  Runs on bash 3.2."""
+scripts) and its boots.  GUEST_OUT: HoltTest1's kaos guest folder from a
+virtio install, as ht1.sh reads one.  No root, no disk: the script stops at
+its root check.  Runs on bash 3.2."""
 
 import os
 import re
@@ -986,7 +987,7 @@ class RehearsalBs1(unittest.TestCase):
         # The drive boot types nothing and runs only for a family other than A.
         drive = QTEXT[QTEXT.index("vm kaos-drive drive"):QTEXT.index("vm kaos-nodrive")]
         self.assertNotIn("typer ", drive)
-        self.assertIn('if ((${#fails[@]} == 0)) && [[ $family != A ]]; then\n    echo "== kaos-drive', QTEXT)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT && $family != A ]]; then\n    echo "== kaos-drive', QTEXT)
 
     def test_checks_the_deviation(self):
         # kaos-bootstrap.sh's one deviation (docs/design/kaos.md): rd.luks.uuid=
@@ -996,6 +997,164 @@ class RehearsalBs1(unittest.TestCase):
         booted = QTEXT[QTEXT.index("booted() {"):QTEXT.index("\n}\n", QTEXT.index("booted() {"))]
         self.assertIn("</proc/cmdline | grep -qxF rd.luks.uuid=luks-$uuid", booted)
         self.assertIn('The one deviation from the installer in the installed system', TEXT)
+
+
+
+HT1 = TESTVM / "holttest1d" / "ht1.sh"
+VMRUN = TESTVM / "vm-run"
+
+
+class GuestOut(unittest.TestCase):
+    """GUEST_OUT=DIR: the rehearsal's install on a virtio disk, made into
+    HoltTest1's guest folder (docs/design/kaos.md "HoltTest guest")."""
+
+    def qsh(self, body, env=None):
+        script = "set -euo pipefail\n" + "".join(function(f, QTEXT) for f in ("die", "target_dev", "guest_out_ok", "guest_dir")) + body
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return Path(d)
+
+    def test_target_dev(self):
+        self.assertEqual(self.qsh("target_dev nvme")[1], "nvme0n1 /dev/nvme0n1p2\n")
+        self.assertEqual(self.qsh("target_dev virtio")[1], "vda /dev/vda2\n")
+        self.assertEqual(self.qsh("target_dev sata")[0], 1)
+
+    def test_guest_out_ok(self):
+        d = self.tmp()
+        self.assertEqual(self.qsh(f"guest_out_ok {d}/kaos")[0], 0)
+        for bad, why in (("Kaos", "plain guest name"), ("-kaos", "plain guest name"), ("ka os", "plain guest name")):
+            rc, _, err = self.qsh(f"guest_out_ok '{d}/{bad}'")
+            self.assertEqual(rc, 1, bad)
+            self.assertIn(why, err)
+        (d / "kaos").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/kaos")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "kaos").rmdir()
+        (d / "kaos.part").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/kaos")
+        self.assertEqual(rc, 1)
+        self.assertIn("kaos.part is left", err)
+
+    def test_guest_dir(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        # qemu-img convert -O qcow2 SRC DST, as a copy that says it ran.
+        (bin_ / "qemu-img").write_text('#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5" && echo converted >>"$5"\n')
+        (bin_ / "qemu-img").chmod(0o755)
+        (d / "internal.qcow2").write_text("disk\n")
+        (d / "vars.fd").write_bytes(b"\0vars")
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA kaos\n")
+        (keys / "disk-passphrase").write_bytes(b"abc123def456ghi789jkl012")
+        out = d / "vms" / "kaos"
+        body = f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}"
+        env = {"PATH": f"{bin_}:{os.environ['PATH']}"}
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["id_ed25519", "id_ed25519.pub", "kaos.qcow2", "luks-passphrase", "uefi-vars.fd", "vm-run-options"])
+        self.assertFalse((d / "vms" / "kaos.part").exists())
+        self.assertEqual((out / "kaos.qcow2").read_text(), "disk\nconverted\n")
+        self.assertEqual((out / "uefi-vars.fd").read_bytes(), b"\0vars")
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot\n")
+        self.assertEqual((out / "luks-passphrase").read_bytes(), b"abc123def456ghi789jkl012")
+        for f, mode in (("luks-passphrase", 0o600), ("id_ed25519", 0o600), ("id_ed25519.pub", 0o644), ("uefi-vars.fd", 0o644)):
+            self.assertEqual((out / f).stat().st_mode & 0o777, mode, f)
+        # Never over a guest that is there.
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+
+    def test_guest_dir_failure_leaves_no_guest(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        (bin_ / "qemu-img").write_text("#!/bin/sh\nexit 1\n")
+        (bin_ / "qemu-img").chmod(0o755)
+        rc, _, _ = self.qsh(f"guest_dir {d}/none {d}/none {d} {d}/none {d}/kaos", {"PATH": f"{bin_}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((d / "kaos").exists())
+
+    def run_qemu(self, env, out):
+        r = subprocess.run([BASH, str(QEMU), "/nonexistent.img", "/nonexistent.iso", str(out)], capture_output=True, text=True,
+                           timeout=30, env={**os.environ, **env})
+        self.assertFalse(out.exists(), "WORK_DIR made before the arguments were checked")
+        return r
+
+    def test_script_refuses_before_making_anything(self):
+        d = self.tmp()
+        r = self.run_qemu({"GUEST_OUT": str(d / "kaos"), "TARGET_BUS": "nvme"}, d / "w")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("GUEST_OUT needs TARGET_BUS=virtio", r.stderr)
+        r = self.run_qemu({"TARGET_BUS": "sata"}, d / "w")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("TARGET_BUS=sata: nvme or virtio", r.stderr)
+        (d / "kaos").mkdir()
+        r = self.run_qemu({"GUEST_OUT": str(d / "kaos")}, d / "w")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists already", r.stderr)
+        # Past those checks it stops at the missing image, WORK_DIR made.
+        r = subprocess.run([BASH, str(QEMU), "/nonexistent.img", "/nonexistent.iso", str(d / "w")], capture_output=True,
+                           text=True, timeout=30, env={**os.environ, "GUEST_OUT": str(d / "kaos2")})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no /nonexistent.img or /nonexistent.iso", r.stderr)
+
+    def test_bus_and_firmware(self):
+        self.assertIn('TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}', QTEXT)
+        vm = function("vm", QTEXT)
+        self.assertIn('nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;', vm)
+        self.assertIn('virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;', vm)
+        # The guest's firmware is vm-run --uefi --no-secure-boot's, its store
+        # the one the rehearsal copies: no SMM, no secure flash.
+        self.assertIn('[[ -z $GUEST_OUT ]] || fw=(-machine q35,hpet=off -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")', vm)
+        self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
+        vr = VMRUN.read_text()
+        self.assertIn("        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd\n", vr)
+        self.assertIn("        args+=(-machine q35)\n", vr)
+        # The rehearsal's own firmware is unchanged.
+        self.assertIn("file=$OVMF/OVMF_CODE_4M.secboot.fd", vm)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOKAOSTEST HOST=kaostest$")
+
+    def test_boots(self):
+        # The guest's boot has no drive and no BackShot1; the rehearsal's
+        # boots are as they were.
+        self.assertIn("        vm kaos\n    else\n", QTEXT)
+        self.assertIn("        vm kaos drive\n", QTEXT)
+        self.assertIn('        if [[ -z $GUEST_OUT ]]; then\n            echo "== kaos: BackShot1\'s bs1-adopt, twice"\n            adopt\n', QTEXT)
+        self.assertIn("if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT && $family != A ]]; then\n", QTEXT)
+        self.assertIn("if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo \"== kaos-nodrive", QTEXT)
+        # The folder only after every check, from the disk and the store
+        # that boot powered off with.
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):]
+        self.assertIn('((${#fails[@]})) ||\n', g)
+        self.assertIn('check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1', g)
+        self.assertIn('kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }', function("vm_off", QTEXT))
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', g)
+        self.assertLess(QTEXT.index('vm_off root "$OFF"'), QTEXT.index('guest_dir "$INTERNAL"'))
+        # /tmp's tmpfs as the installer decides it: by the disk's rotational flag.
+        self.assertIn('[[ $(on backotter "cat /sys/block/$TDEV/queue/rotational" 2>/dev/null) == 0 ]] || ssd=no', QTEXT)
+
+    def test_ht1_reads_this_folder(self):
+        # ht1.sh's guest folder, W/vms/GUEST: the files guest_dir makes.
+        ht1 = HT1.read_text()
+        for want in ('imgs=("$W/vms/$G/$G.qcow2")', "gkey=$W/vms/$G/id_ed25519", 'read -ra o < "$W/vms/$G/vm-run-options"',
+                     "GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", "luks-passphrase", '" ${fw[*]} " == *" --no-secure-boot "*'):
+            self.assertIn(want, ht1)
+        gpass = re.search(r"^gpass=\"\"; for f in ([^;]*); do", ht1, re.M)
+        self.assertTrue(gpass)
+        self.assertIn("luks-passphrase", gpass.group(1).split())
+        # A luks-passphrase is typed on the guest's keyboard (Plymouth's
+        # way; dracut's prompt is on the screen too).
+        self.assertIn("elif [[ ${CONSOLE_KEY:-} == */luks-passphrase ]]; then", ht1)
 
 
 if __name__ == "__main__":

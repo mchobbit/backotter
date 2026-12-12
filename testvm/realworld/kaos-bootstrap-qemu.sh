@@ -58,6 +58,30 @@
 # "!" does).  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't
 # ../../stick's.
 #
+# TARGET_BUS=virtio puts the internal disk on virtio-blk (serial BKOKAOSTEST
+# still, /dev/vda) instead of NVMe; the install is the same.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
+# guest instead: DIR is ~/backotter-work/vms/kaos on the one host that has
+# it (the user's OS-branch exception, 2026-12-12: not in the vm-store,
+# docs/design/kaos.md "HoltTest guest").  On virtio because dracut is
+# host-only: an NVMe install's images have no virtio_blk, and ht1.sh's
+# boots are virtio.  The firmware is vm-run --uefi --no-secure-boot's
+# (OVMF_CODE_4M.fd on a plain q35, no SMM), so the NVRAM entry is made in
+# the variable store that ht1.sh boots the guest on.  The boots: rescue as
+# above; kaos without the drive, the passphrase typed, with the same checks
+# (/tmp on a tmpfs only if the stick saw the disk as an SSD: the installer's
+# rule); no BackShot1 (bs1-adopt changes the system, and HoltTest restores
+# the installer's), no kaos-drive or kaos-nodrive.  On a PASS DIR gets, as
+# ht1.sh reads a guest's folder (DIR's name is the guest's):
+#   NAME.qcow2       the installed disk, after one clean power-off
+#   uefi-vars.fd     OVMF's variables, with "KaOS with Limine Bootloader"
+#                    (there is no EFI/BOOT fallback)
+#   vm-run-options   --uefi --no-secure-boot
+#   id_ed25519{,.pub}  root's login key
+#   luks-passphrase  the volume's passphrase, as typed (no final newline)
+# DIR must not exist; it is made as DIR.part and renamed at the end.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -69,8 +93,9 @@ PORT=${4:-2997}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOKAOSTEST HOST=kaostest
-TDEV=nvme0n1 SIZE=40G
-ROOTP=/dev/${TDEV}p2
+SIZE=40G
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
 LOADER='limine.BOOTX64.EFI'     # \limine\BOOTX64.EFI, as efibootmgr -v prints it (grep -i)
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
@@ -80,6 +105,46 @@ export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "kaos-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# target_dev BUS: "TDEV ROOTP" for the internal disk on BUS (as the stick
+# and the installed system both name it: the stick's own disks are USB).
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 /dev/nvme0n1p2" ;;
+    virtio) echo "vda /dev/vda2" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV ROOTP <<<"$tdev"
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: dracut is host-only, so an NVMe install boots on NVMe only"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
@@ -132,7 +197,11 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # hpet=off: with QEMU's HPET, Linux routes the CMOS RTC's interrupt
     # through its HPET RTC emulation and no update interrupt ever arrives
@@ -143,6 +212,10 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on,hpet=off -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash).
+    # shellcheck disable=SC2054
+    [[ -z $GUEST_OUT ]] || fw=(-machine q35,hpet=off -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -165,9 +238,11 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 vm_kill() {
@@ -261,6 +336,11 @@ check "no loop device is left on the ISO or its layers" on backotter "sudo -n sh
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "the limine module made the NVRAM entry \"KaOS with Limine Bootloader\" for \\limine\\BOOTX64.EFI" \
     sh -c "grep -F 'KaOS with Limine Bootloader' '$W/efibootmgr-rescue.txt' | grep -qi '$LOADER'"
+# The installer's /tmp rule (fstab.conf's tmpOptions.ssd): an SSD's root
+# gets /tmp on a tmpfs.  NVMe always is; a virtio disk may not be.
+ssd=yes
+[[ $(on backotter "cat /sys/block/$TDEV/queue/rotational" 2>/dev/null) == 0 ]] || ssd=no
+[[ $ssd == yes ]] || echo "  note  the stick sees $TDEV as rotational: no /tmp line in fstab, as the installer does"
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
@@ -336,8 +416,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== kaos: the disk and $BIG, from NVRAM, the passphrase typed at dracut's prompt"
-    vm kaos drive
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== kaos: the disk alone (HoltTest's guest), from NVRAM, the passphrase typed at dracut's prompt"
+        vm kaos
+    else
+        echo "== kaos: the disk and $BIG, from NVRAM, the passphrase typed at dracut's prompt"
+        vm kaos drive
+    fi
     typer kaos 20 30 45 60 80 100 130 160 200 240
     shots kaos 15 25 40 70
     if wait_ssh root 500; then
@@ -358,15 +443,22 @@ if ((${#fails[@]} == 0)); then
         # The kernel shows vfat's umask=0077 as fmask=0077,dmask=0077, and
         # hides tmpfs's mode=1777 (its default): /tmp's mode is stat's.
         # start and size are in 512-byte sectors: 2 MiB and 512 MiB.
-        check "the ESP is vfat at /boot, GPT name KaOS, 512 MiB at 2 MiB, fmask=0077,dmask=0077 (umask=0077); /tmp a tmpfs, 1777" \
+        check "the ESP is vfat at /boot, GPT name KaOS, 512 MiB at 2 MiB, fmask=0077,dmask=0077 (umask=0077)" \
             on root "e=\$(findmnt -no SOURCE /boot); test \"\$(findmnt -no FSTYPE /boot)\" = vfat && test \"\$(lsblk -dno PARTLABEL \$e)\" = KaOS &&
                      test \"\$(cat /sys/class/block/\${e##*/}/start)\" = 4096 && test \"\$(cat /sys/class/block/\${e##*/}/size)\" = 1048576 &&
-                     findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx fmask=0077 && findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx dmask=0077 &&
-                     test \"\$(findmnt -no FSTYPE /tmp)\" = tmpfs && test \"\$(stat -c %a /tmp)\" = 1777"
-        check "fstab: the ESP at /boot defaults,umask=0077, / xfs defaults, /tmp tmpfs" \
-            on root 'grep -qE "^UUID=\S+ +/boot +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
-                     grep -qE "^/dev/mapper/luks-\S+ +/ +xfs +defaults +0 1$" /etc/fstab &&
-                     grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab'
+                     findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx fmask=0077 && findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx dmask=0077"
+        if [[ $ssd == yes ]]; then
+            check "/tmp a tmpfs, 1777" on root "test \"\$(findmnt -no FSTYPE /tmp)\" = tmpfs && test \"\$(stat -c %a /tmp)\" = 1777"
+            check "fstab: the ESP at /boot defaults,umask=0077, / xfs defaults, /tmp tmpfs" \
+                on root 'grep -qE "^UUID=\S+ +/boot +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
+                         grep -qE "^/dev/mapper/luks-\S+ +/ +xfs +defaults +0 1$" /etc/fstab &&
+                         grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab'
+        else
+            check "fstab: the ESP at /boot defaults,umask=0077, / xfs defaults, no /tmp (not an SSD)" \
+                on root 'grep -qE "^UUID=\S+ +/boot +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
+                         grep -qE "^/dev/mapper/luks-\S+ +/ +xfs +defaults +0 1$" /etc/fstab &&
+                         ! grep -qE "^\S+ +/tmp " /etc/fstab'
+        fi
         check "crypttab: luks-<UUID> UUID=<UUID> none, no options; no /crypto_keyfile.bin" \
             on root 'test "$(grep -cv "^#" /etc/crypttab)" = 1 && grep -v "^#" /etc/crypttab | grep -qE "^luks-([0-9a-f-]{36}) +UUID=\1 +none $" &&
                      test ! -e /crypto_keyfile.bin'
@@ -380,9 +472,11 @@ if ((${#fails[@]} == 0)); then
         check "the user tester (wheel), its password in /root/tester-password (600)" \
             on root 'id -nG tester | tr " " "\n" | grep -qx wheel && test "$(stat -c %a /root/tester-password)" = 600'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== kaos: BackShot1's bs1-adopt, twice"
-        adopt
-        on root "umount $B" || true
+        if [[ -z $GUEST_OUT ]]; then
+            echo "== kaos: BackShot1's bs1-adopt, twice"
+            adopt
+            on root "umount $B" || true
+        fi
         vm_off root "$OFF"
     else
         typer_stop
@@ -392,7 +486,23 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)) && [[ $family != A ]]; then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by dinit),
+    # and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has \"KaOS with Limine Bootloader\" for \\limine\\BOOTX64.EFI on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} ' | grep -F 'title=\"KaOS with Limine Bootloader\"' | grep -qi 'devpath=Partition(.*limine.BOOTX64.EFI'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+fi
+
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT && $family != A ]]; then
     echo "== kaos-drive: the disk and $BIG, nothing typed (family $family)"
     t0=$SECONDS
     vm kaos-drive drive
@@ -412,7 +522,7 @@ if ((${#fails[@]} == 0)) && [[ $family != A ]]; then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== kaos-nodrive: the disk alone, the passphrase typed"
     t0=$SECONDS
     vm kaos-nodrive

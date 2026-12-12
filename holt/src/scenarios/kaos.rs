@@ -7,7 +7,7 @@ use super::{LINUX, arr, efi_load_option, luks1_header, plan_text_of, put, run_tz
 use crate::efi::GLOBAL;
 use crate::json::Value;
 use crate::load::commands::{Built, DRACUT_EACH_KERNEL, KAOS_DRACUT};
-use crate::load::{Stage, shell_quote};
+use crate::load::{RUN_DIR, Stage, shell_quote};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{fat, xfs};
@@ -29,10 +29,10 @@ const ROOT: &str = "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf";
 /// The limine module's `kernel_cmdline`, with kaos-bootstrap.sh's
 /// `rd.luks.uuid=luks-U` after `rw` (the user's decision, 2026-12-12).
 const CMDLINE: &str = "quiet cryptdevice=UUID=ca051001-6b0a-4d6c-9a2e-8f7e1d2c3b4a:luks-ca051001-6b0a-4d6c-9a2e-8f7e1d2c3b4a root=/dev/mapper/luks-ca051001-6b0a-4d6c-9a2e-8f7e1d2c3b4a resume=/dev/mapper/luks-ca051001-6b0a-4d6c-9a2e-8f7e1d2c3b4a rw rd.luks.uuid=luks-ca051001-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
-/// Calamares's limine module's entry: its label and loader.
 /// `KaOS`'s os-release as its filesystem package writes it: no `VERSION_ID`,
 /// no `ID_LIKE` (osrel.rs's test has the same).
 const OS_RELEASE: &str = "NAME=\"KaOS\"\nPRETTY_NAME=\"KaOS\"\nID=kaos\nBUILD_ID=rolling\nANSI_COLOR=\"1;34\"\nHOME_URL=\"https://kaosx.us/\"\nLOGO=kaos\n";
+/// Calamares's limine module's entry: its label and loader.
 const ENTRY: &str = "KaOS with Limine Bootloader";
 const LOADER: &str = "\\limine\\BOOTX64.EFI";
 
@@ -281,7 +281,21 @@ fn kaos_restore() {
     let keys: Vec<(String, &str, bool)> = b.keys.iter().map(|k| (k.names[0].clone(), k.unlock, k.given)).collect();
     assert_eq!(keys, [(m.clone(), "passphrase", false)]);
     let asm = plan_text_of(b.stage(Stage::Assemble));
-    assert!(asm.contains("--type=luks1") && asm.contains(&format!("--uuid={LUKS}")) && asm.contains("/dev/nvme1n1p2"), "{asm}");
+    // luksFormat with the source header's parameters (luks_header's:
+    // aes-xts-plain64, 512-bit key, sha256, payload at sector 4096, slot
+    // 0's 7598376 iterations), its volume key load's own so that the digest
+    // gets the source's 452753 iterations (luks1-digest).  No --key-file:
+    // crypttab names none, so luksFormat asks for the new passphrase.
+    let vk = format!("{RUN_DIR}/keys/{m}.volume-key");
+    let fl: Vec<&str> = asm.lines().filter(|l| l.starts_with("cryptsetup luksFormat")).collect();
+    assert_eq!(
+        fl,
+        [format!(
+            "cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={vk} --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=7598376 --uuid={LUKS} /dev/nvme1n1p2"
+        )],
+        "{asm}"
+    );
+    assert!(asm.contains(&format!(" luks1-digest /dev/nvme1n1p2 {vk} 452753\n")), "{asm}");
     assert!(asm.contains(&format!("/dev/nvme1n1p2 {m}\n")), "{asm}");
     assert!(!asm.contains("luksAddKey"), "{asm}");
     let fmt = plan_text_of(b.stage(Stage::Format));
@@ -291,7 +305,15 @@ fn kaos_restore() {
     let root = mnt.find(&format!("/dev/mapper/{m} /mnt/bko-target\n")).expect(&mnt);
     let boot = mnt.find("/dev/nvme1n1p1 /mnt/bko-target/boot\n").expect(&mnt);
     assert!(root < boot, "{mnt}");
-    assert!(mnt.contains("time_offset=60"), "{mnt}");
+    // The ESP's own mount gets the source's sys_tz offset (Europe/Paris in
+    // winter, minuteswest -60), and / doesn't: XFS has no such option.
+    let ms: Vec<Vec<String>> = b.stage(Stage::Mount).iter().filter(|c| !c.is_note()).map(|c| c.argv.clone()).collect();
+    let esp = ms.iter().find(|a| a[0] == "mount" && a.len() == 7 && a[5] == "/dev/nvme1n1p1").expect(&mnt);
+    assert_eq!((esp[2].as_str(), esp[6].as_str()), ("vfat", "/mnt/bko-target/boot"), "{esp:?}");
+    assert!(esp[4].split(',').any(|o| o == "time_offset=60"), "{esp:?}");
+    let dm = format!("/dev/mapper/{m}");
+    let rm: Vec<&Vec<String>> = ms.iter().filter(|a| a[0] == "mount" && a.contains(&dm)).collect();
+    assert!(!rm.is_empty() && rm.iter().all(|a| a.iter().all(|x| !x.contains("time_offset="))), "{mnt}");
     let bt = plan_text_of(b.stage(Stage::Boot));
     let remake = format!("chroot /mnt/bko-target sh -c {}\n", shell_quote(KAOS_DRACUT));
     assert_eq!(bt.matches(&remake).count(), 1, "{bt}");

@@ -683,6 +683,32 @@ pending, and the plan says which slot the restored machine boots; on BLS
 it also says that sdbootutil's default (`LoaderEntryDefault`) is NVRAM's,
 not restored, and what a TPM2-sealed LUKS2 root needs after the restore.
 
+#### KDE Linux (systemd-sysupdate, UKIs, etc-mstack)
+
+Detailed in docs/design/kde-linux.md; `load/kdelinux.rs` is the code.
+
+- **Format:** `mkfs.btrfs -O squota` when the source had the `simple_quota`
+  feature. `btrfs_quota` then relies on that alone and never runs a full
+  `quota enable`. Subvolumes are made in path order, nested ones included,
+  and the snapshots' read-only flags are set after the restore.
+- **Mount:** the top level (`subvol=/`) at the target, then the ESP at
+  `@system/boot`.
+- **Gate:** the restored marker is `@system/etc/machine-id` (a file only the
+  restore writes), not `etc.mstack.v`, which the format stage creates.
+- **Boot stage:** no initramfs, no `bootctl install`, no chroot; the ESP, the
+  UKIs, `loader.conf`, the image files and the `/etc` layers come back as
+  they were. A check script requires each UKI's image file at the dumped
+  size, the booted version's UKI and image, each `etc_V.mstack` with its
+  `rw/data`, each `@system/.etc.<epoch>` as a subvolume, the `layer@0`
+  symlink and the two EFI loaders. Then NVRAM entries (unless `--no-nvram`),
+  the log in `@system/var/log/bko-holt`, and the generic tail.
+- **Not restored, said in the plan:** `LoaderConfigTimeout`,
+  `LoaderSystemToken` and `LoaderEntryDefault` (the restored machine boots
+  the newest version).
+- **Refused in v1:** a layout other than RootFSv3 with etc-mstack, a
+  `VARIANT_ID` other than `testing`, BIOS, `--new-uuids`, `--fit-largest`,
+  an active systemd-homed home, and an image file too big for the target.
+
 ### UEFI boot entries
 
 On the same machine with the original partition GUIDs, the firmware's old

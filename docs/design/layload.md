@@ -1464,17 +1464,36 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
 - A container crypttab gives no key file (`none`, or no line) that
   mkinitcpio's `encrypt` hook opens with a key file of its own (the dump's
   `boot.initramfs.encrypt_key`: FILES lists /crypto_keyfile.bin, or
-  `cryptkey=rootfs:PATH`'s PATH, and a `cryptdevice=` names the container
-  by its dm name or LUKS UUID; pearOS's Calamares, docs/design/pearos.md)
-  had that key file's keyslot beside the passphrase's.  It is made as a
-  GRUB-read one above: the temporary key and a new passphrase (asked for
-  in `assemble`, or `--key-file`'s), and `boot` adds the restored key file
-  and removes the temporary key.  Its key is still a `passphrase` in the
-  plan's keys.  A key file the dump didn't find is a note, and no keyslot.
-  Not for `sd-encrypt` (systemd's initramfs reads crypttab.initramfs and
-  `rd.luks.key=`, not FILES's file by itself), a `cryptkey=` on a device,
-  or another FILES entry no `cryptkey=rootfs:` names; nor for a dump made
-  before the field existed (2026-12-12).
+  `cryptkey=rootfs:PATH`'s PATH; pearOS's Calamares, docs/design/pearos.md)
+  had that key file's keyslot beside the passphrase's.  The hook's
+  container is the one under / whose LUKS device a `cryptdevice=` of the
+  boot entries (not /proc/cmdline, the running kernel's) names by its
+  device part: `UUID=`, `PARTUUID=`, `LABEL=` or a /dev path the dump
+  records; the mapper name after it isn't trusted.  Entries naming no
+  container, or one not under /, are stale or another's and left out; the
+  stock hook honours one `cryptdevice=`, so entries naming two containers
+  under / give neither a keyslot, and a note.  The source's header must
+  have had two keyslots or more that no token holds (LUKS1's active ones;
+  LUKS2's not named by a systemd-tpm2, -fido2 or -recovery token), else
+  the key file had none of its own and a note says so.  Such a container
+  is made as a GRUB-read one above: the temporary key and a new
+  passphrase (asked for in `assemble`, or `--key-file`'s), and `boot` adds
+  the restored key file and removes the temporary key.  Its key is still a
+  `passphrase` in the plan's keys.  A key file the dump didn't find is a
+  note, and no keyslot.  Not for `sd-encrypt` (systemd's initramfs reads
+  crypttab.initramfs and `rd.luks.key=`, not FILES's file by itself), a
+  `cryptkey=` on a device, or another FILES entry no `cryptkey=rootfs:`
+  names; nor for a dump made before the field existed (2026-12-12).
+- The restored keyslots of such a container (as on Manjaro's GRUB-read
+  path) aren't the source's slot for slot: without `--key-file`, slot 0 is
+  empty once the temporary key is removed, slot 1 is the new passphrase at
+  the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
+  slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,
+  slot 0 is its key and slot 1 the key file.  Functionally the same: the
+  passphrase opens it at GRUB, the key file in the initramfs.  A
+  `--key-file` holding the key file's own bytes already opens it, so no
+  second keyslot is added and the only one is binary: GRUB's prompt can't
+  be answered by typing.
 
 The new passphrases may differ from the old ones.  `--key-file NAME=FILE`
 gives a container's or encryption root's key from a file instead of a

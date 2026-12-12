@@ -7732,8 +7732,10 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
     // The dump: /boot inside the root's container (BOOT_INSIDE), crypttab's
     // key field KEY, mkinitcpio.conf CONF, GRUB's cryptdevice= CRYPTDEVICE,
     // the key file on the disk when KEYFILE.
-    let dump = |boot_inside: bool, key: &str, conf: &str, cryptdevice: &str, keyfile: bool| {
-        let t = elementary_with(true, true);
+    // An empty CRYPTDEVICE: GRUB's line has none, and /proc/cmdline (the
+    // running kernel's) has the pearOS one, which the dump doesn't read.
+    let dump_with = |luks1: bool, boot_inside: bool, key: &str, conf: &str, cryptdevice: &str, keyfile: bool| {
+        let t = elementary_with(true, luks1);
         t.file("/etc/crypttab", format!("cryptdata UUID={uuid} {key} luks\n"))
             .file("/etc/mkinitcpio.conf", conf);
         if boot_inside {
@@ -7749,11 +7751,15 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         if keyfile {
             t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         }
-        let grub = std::fs::read_to_string(t.p("/etc/default/grub")).unwrap();
-        t.file(
-            "/etc/default/grub",
-            format!("{grub}GRUB_CMDLINE_LINUX='cryptdevice={cryptdevice} root=/dev/mapper/data-root'\n"),
-        );
+        if cryptdevice.is_empty() {
+            t.file("/proc/cmdline", format!("BOOT_IMAGE=/boot/vmlinuz-linux cryptdevice=UUID={uuid}:cryptdata root=/dev/mapper/data-root rw\n"));
+        } else {
+            let grub = std::fs::read_to_string(t.p("/etc/default/grub")).unwrap();
+            t.file(
+                "/etc/default/grub",
+                format!("{grub}GRUB_CMDLINE_LINUX='cryptdevice={cryptdevice} root=/dev/mapper/data-root'\n"),
+            );
+        }
         let status = std::fs::read_to_string(t.p("/var/lib/dpkg/status")).unwrap();
         t.file(
             "/var/lib/dpkg/status",
@@ -7762,6 +7768,9 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         let v = run(&t, true, FakeRunner::default());
         assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "mkinitcpio");
         v
+    };
+    let dump = |boot_inside: bool, key: &str, conf: &str, cryptdevice: &str, keyfile: bool| {
+        dump_with(true, boot_inside, key, conf, cryptdevice, keyfile)
     };
     let pear = |boot_inside: bool| {
         dump(boot_inside, "none", pear_conf, &format!("UUID={uuid}:cryptdata"), true)
@@ -7884,6 +7893,116 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
     // cryptdevice= naming it by its UUID under another name: the same.
     let (_, _, _, bt, _) = plan(&dump(true, "none", pear_conf, &format!("UUID={uuid}:luks-{uuid}"), true), &[]);
     assert!(bt.contains(&add), "{bt}");
+    // The same container by PARTUUID= beside UUID=: one container, the same.
+    let mut two = v.clone();
+    two.at_mut(&["boot", "initramfs", "encrypt_key"]).unwrap().put(
+        "cryptdevice",
+        Value::Arr(vec![format!("UUID={uuid}:cryptdata").into(), "PARTUUID=e1e0e1e0-0000-4000-8000-000000000003:luks".into()]),
+    );
+    assert!(plan(&two, &[]).3.contains(&add));
+    // A stale entry with another UUID and this container's mapper name:
+    // the name isn't trusted, nothing is added.
+    let stale = dump(true, "none", pear_conf, "UUID=0ddc0ffe-0000-4000-8000-000000000002:cryptdata", true);
+    let (_, _, asm, bt, notes) = plan(&stale, &[]);
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    assert!(!notes.iter().any(|n| n.contains("mkinitcpio")), "{notes:?}");
+    // Only /proc/cmdline (the running kernel's) names it: not read, no field.
+    assert!(dump(true, "none", pear_conf, "", true).at(&["boot", "initramfs", "encrypt_key"]).is_none());
+    // One keyslot in the source's header (the key file had none there):
+    // nothing added, a note.
+    let mut one = v.clone();
+    one.at_mut(&["storage", "disks", "0", "partitions", "2", "content"]).unwrap().put("keyslots_active", 1u64);
+    let (p, keys, asm, bt, notes) = plan(&one, &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
+    assert!(asm.contains("asks for the new passphrase\ncryptsetup luksFormat"), "{asm}");
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    assert!(notes.iter().any(|n| n == "cryptdata: mkinitcpio's FILES= carries /crypto_keyfile.bin for its encrypt hook, but the source's LUKS header had 1 keyslot no token holds, so the key file had none of its own there: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did"), "{notes:?}");
+    // Two containers under / (/'s btrfs over cryptdata's LV and a second
+    // LUKS1 container, cryptboot on vda2), each named by a cryptdevice=:
+    // the stock hook opens one, so neither gets a keyslot, and a note.
+    let uuid2 = "b0b01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+    let mut w = v.clone();
+    let parts = ["storage", "disks", "0", "partitions"];
+    let mut luks = w.at(&[&parts[..], &["2", "content"]].concat()).cloned().unwrap();
+    luks.put("uuid", uuid2);
+    let ext = w.at(&[&parts[..], &["1", "content"]].concat()).cloned().unwrap();
+    let mut dm = w.at(&["storage", "dm_devices", "0"]).cloned().unwrap();
+    assert_eq!(dm.at(&["dm", "dm_name"]).and_then(Value::as_str), Some("cryptdata"));
+    dm.put("name", "dm-9");
+    dm.put("path", "/dev/dm-9");
+    dm.put("slaves", Value::Arr(vec!["vda2".into()]));
+    dm.put("holders", Value::Arr(vec![]));
+    dm.put("links", Value::Arr(vec![]));
+    dm.put("content", ext);
+    let size = w.at(&[&parts[..], &["1", "size_bytes"]].concat()).and_then(Value::as_u64).unwrap();
+    dm.put("size_bytes", size - 2 * 1024 * 1024);
+    let d = dm.get_mut("dm").unwrap();
+    d.put("dm_name", "cryptboot");
+    d.put("mapper_path", "/dev/mapper/cryptboot");
+    if d.get("luks_uuid").is_some() {
+        d.put("luks_uuid", uuid2);
+    }
+    if d.get("uuid").is_some() {
+        d.put("uuid", format!("CRYPT-LUKS1-{}-cryptboot", uuid2.replace('-', "")));
+    }
+    let p1 = w.at_mut(&[&parts[..], &["1"]].concat()).unwrap();
+    p1.put("content", luks);
+    p1.put("holders", Value::Arr(vec!["dm-9".into()]));
+    w.at_mut(&["storage", "dm_devices"]).and_then(Value::as_array_mut).unwrap().push(dm);
+    let root = w
+        .at(&["storage", "mounts"])
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+        .and_then(|m| m.get("device").and_then(Value::as_str))
+        .unwrap()
+        .to_string();
+    let fs = crate::json::parse(&format!(
+        r#"{{"uuid": "5e5e5e5e-0000-4000-8000-000000000001", "devices": ["dm-9", "{root}"], "subvolumes": []}}"#
+    ))
+    .unwrap();
+    match w.at_mut(&["storage", "btrfs"]) {
+        Some(Value::Arr(a)) => a.push(fs),
+        _ => w.at_mut(&["storage"]).unwrap().put("btrfs", Value::Arr(vec![fs])),
+    }
+    // cryptboot alone named: it is the hook's (its own key file record).
+    let mut alone = w.clone();
+    alone.at_mut(&["boot", "initramfs", "encrypt_key"]).unwrap().put("cryptdevice", Value::Arr(vec![format!("UUID={uuid2}:cryptboot").into()]));
+    let (_, _, _, bt, _) = plan(&alone, &[]);
+    assert!(bt.contains("# cryptboot: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase"), "{bt}");
+    assert!(!bt.contains("# cryptdata: the restored key file"), "{bt}");
+    w.at_mut(&["boot", "initramfs", "encrypt_key"]).unwrap().put(
+        "cryptdevice",
+        Value::Arr(vec![format!("UUID={uuid}:cryptdata").into(), format!("UUID={uuid2}:cryptboot").into()]),
+    );
+    let (_, _, asm, bt, notes) = plan(&w, &[]);
+    assert!(!bt.contains("/mnt/bko-target/crypto_keyfile.bin") && !asm.contains("(FILES=)"), "{asm}{bt}");
+    for n in ["cryptdata", "cryptboot"] {
+        let want = format!("{n}: the boot entries name more than one container under / (cryptdevice=UUID={uuid2}:cryptboot, cryptdevice=UUID={uuid}:cryptdata), and mkinitcpio's encrypt hook opens one: no keyslot of its key file /crypto_keyfile.bin (FILES=) is added");
+        assert!(notes.contains(&want), "{want}\n{notes:?}");
+    }
+    // LUKS2 (pearOS makes LUKS1; a LUKS2 container the hook opens is the
+    // same): the sample header's one keyslot is systemd-tpm2's token's, so
+    // no keyslot a passphrase or key file opens besides: a note, nothing
+    // added; with two keyslots and no token, the key file's is added.
+    let v2 = dump_with(false, true, "none", pear_conf, &format!("UUID={uuid}:cryptdata"), true);
+    let (_, _, asm, bt, notes) = plan(&v2, &[]);
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    assert!(notes.iter().any(|n| n.contains("the source's LUKS header had 0 keyslots no token holds")), "{notes:?}");
+    let mut v2 = v2;
+    let c = v2.at_mut(&["storage", "disks", "0", "partitions", "2", "content"]).unwrap();
+    let mut k1 = c.at(&["keyslots", "0"]).cloned().unwrap();
+    k1.put("id", "1");
+    c.get_mut("keyslots").and_then(Value::as_array_mut).unwrap().push(k1);
+    c.put("tokens", Value::Arr(vec![]));
+    let (p, keys, asm, bt, _) = plan(&v2, &[]);
+    assert!(p.is_empty(), "{p:?}");
+    assert_eq!(keys, [("cryptdata".to_string(), "passphrase", false)]);
+    assert_eq!(asm.matches("luksAddKey --key-file=").count(), 1, "{asm}");
+    assert!(asm.contains("--type=luks2") && asm.contains("--pbkdf=argon2id"), "{asm}");
+    assert!(bt.contains("# cryptdata: the restored key file /crypto_keyfile.bin (mkinitcpio's FILES=, which its encrypt hook opens it with), a keyslot beside the new passphrase"), "{bt}");
     // Another container's cryptdevice=: not this one's key file.
     let other = dump(true, "none", pear_conf, "UUID=0ddc0ffe-0000-4000-8000-000000000001:other", true);
     assert!(other.at(&["boot", "initramfs", "encrypt_key"]).is_some());

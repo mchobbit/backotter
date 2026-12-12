@@ -247,8 +247,11 @@ fn mkinitcpio_array(conf: &str, key: &str) -> Option<Vec<String>> {
 /// key file's keyslot beside the passphrase's, and load must give it back.
 ///
 /// `{"file", "present" (a file at the dump), "cryptdevice": [each distinct
-/// cryptdevice= value of the boot entries' and the running kernel's command
-/// lines]}`.  None: no `encrypt` in HOOKS (systemd's `sd-encrypt` reads
+/// cryptdevice= value of the boot entries' command lines
+/// (`boot_cmdlines`: /etc/kernel/cmdline, /etc/default/grub, BLS
+/// entries; not /proc/cmdline, the running kernel's)]}`.  Which container
+/// a value names is load's to judge (the stock hook honours one).
+/// None: no `encrypt` in HOOKS (systemd's `sd-encrypt` reads
 /// crypttab.initramfs and `rd.luks.key=`, never this file by itself), the
 /// file not in FILES, a `cryptkey=` on a device (the hook reads the key
 /// from there, over /crypto_keyfile.bin) or two different ones, or no
@@ -259,8 +262,10 @@ pub(crate) fn encrypt_hook_key(sys: &Sys) -> Option<Value> {
         return None;
     }
     let files = mkinitcpio_array(&conf, "FILES")?;
-    let mut lines = boot_cmdlines(sys);
-    lines.extend(small(sys, "/proc/cmdline"));
+    // The boot entries' command lines only, never /proc/cmdline: that is
+    // the running kernel's (a one-off edit at the prompt, or the stick's
+    // under a chroot dump), not what the restored system boots with.
+    let lines = boot_cmdlines(sys);
     let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
     let mut keys: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix("cryptkey=")).collect();
     keys.sort_unstable();
@@ -2236,6 +2241,12 @@ mod tests {
         assert!(key("FILES=(/crypto_keyfile.bin)\nHOOKS=(base udev block filesystems)\n", &grub, &kf).is_none());
         assert!(key("HOOKS=(base udev block encrypt filesystems)\n", &grub, &kf).is_none());
         assert!(key(pear, "GRUB_ENABLE_CRYPTODISK=y\n", &kf).is_none());
+        // /proc/cmdline is the running kernel's, not a boot entry: not read.
+        let proc = format!("BOOT_IMAGE=/vmlinuz-linux cryptdevice=UUID={u}:luks-{u} root=/dev/mapper/luks-{u}\n");
+        assert!(key(pear, "GRUB_ENABLE_CRYPTODISK=y\n", &[kf[0], ("/proc/cmdline", proc.as_str())]).is_none());
+        // Two boot entries' different values: both kept, load judges.
+        let both = format!("{grub}GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/sda2:old\"\n");
+        assert!(key(pear, &both, &kf).is_some_and(|v| v.contains(&format!(r#""cryptdevice":["/dev/sda2:old","UUID={u}:luks-{u}"]"#))), "{:?}", key(pear, &both, &kf));
     }
 
     const CET: &str = "CET-1CEST,M3.5.0,M10.5.0/3";

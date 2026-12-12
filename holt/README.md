@@ -423,10 +423,12 @@ hand, then `--only boot`.
   `encrypt` hook opens the `cryptdevice=` container with by itself, when
   FILES lists it (/crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s PATH):
   `file`, `present` (there at the dump) and each `cryptdevice=` of the boot
-  entries' and the running kernel's command lines.  pearOS's Calamares
+  entries' command lines (not /proc/cmdline).  pearOS's Calamares
   writes crypttab's key field as `none` while the container has the key
   file's keyslot; `load` gives that keyslot back as it does crypttab's key
-  file's, beside a new passphrase.  Not written for `sd-encrypt`, a
+  file's, beside a new passphrase, for the one container under / a
+  `cryptdevice=` names by its device whose source header had two keyslots
+  or more.  Not written for `sd-encrypt`, a
   `cryptkey=` on a device, or with no `cryptdevice=`.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
   the booted deployment, every deployment, the loader entries and the

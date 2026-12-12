@@ -401,7 +401,10 @@ attended, as with Manjaro.
 
 ## Other repo changes pearOS support needs (described, not made unless marked done)
 
-- **bko-holt: done** in 8da7317e (approved by the user 2026-12-12; the
+- **bko-holt: done** in 8da7317e and the review follow-up after it (a
+  keyslot only when the source's header had two or more without a token,
+  the container named by a boot entry's `cryptdevice=` device under /,
+  no /proc/cmdline) (approved by the user 2026-12-12; the
   fsmeta/judge comparison is run by the session that asked for it).
   holt re-added a key file's keyslot only from crypttab's key field
   (`restored_key_files`), while pearOS's crypttab says `none` and the key

@@ -311,6 +311,15 @@ pub(crate) fn luks_key_test(key: &str, u: &str, opens: &str, not: &str) -> Strin
     )
 }
 
+/// What load does with the key file mkinitcpio's encrypt hook opens a
+/// container with (`Builder::encrypt_hook_key`).
+pub(crate) enum HookKey {
+    /// Its keyslot is added (the file's path in the restored tree).
+    Add(String),
+    /// None is, and the plan says why.
+    Note(String),
+}
+
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
 /// same in the format and the boot stage; None for a name that can't be one.
 pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
@@ -2346,12 +2355,27 @@ impl Builder<'_> {
         open_as.to_string()
     }
 
-    /// The key file mkinitcpio's encrypt hook opens the LUKS device NAME
-    /// (opened as OPEN_AS) with, when crypttab gives it none
-    /// (`Layout::encrypt_hook_key`): (the file, whether the dump saw it).
-    /// The format and the boot stage ask the same: the container's dm and
-    /// crypttab names, its header's LUKS UUID (else the dm's).
-    fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<(String, bool)> {
+    /// What load does with the key file mkinitcpio's encrypt hook opens
+    /// the LUKS device NAME (opened as OPEN_AS) with by itself
+    /// (`Layout::encrypt_hook_key`), when crypttab gives it none: None when
+    /// it isn't the hook's container (or crypttab names a key file: that
+    /// one is crypttab's, `restored_key_files`), else `Add` the file's
+    /// keyslot or a `Note` saying why not.  The format and the boot stage
+    /// ask the same, so they agree.
+    ///
+    /// The hook's container: a `cryptdevice=` value whose device part
+    /// names the container's LUKS device (by `UUID=`, `PARTUUID=`,
+    /// `LABEL=` or a /dev path the dump records for it; the mapper name
+    /// after it isn't trusted: a stale or foreign entry could carry it),
+    /// and the container under / (the hook opens the one root= is on).
+    /// The stock hook honours one `cryptdevice=`: should the boot entries
+    /// name two containers under /, neither gets a keyslot (a note says
+    /// so); entries naming no container, or one not under /, are stale or
+    /// another's and are left out.  Its keyslot only when the source's
+    /// header had two keyslots or more that no token holds (LUKS1's active
+    /// ones): the passphrase's and the key file's, as pearOS's Calamares
+    /// makes them; with one, the key file had none of its own there.
+    pub(crate) fn encrypt_hook_key(&self, name: &str, open_as: &str) -> Option<HookKey> {
         let dm = self
             .layout
             .arr(&["storage", "dm_devices"])
@@ -2361,17 +2385,7 @@ impl Builder<'_> {
             .and_then(|d| d.at(&["dm", "dm_name"]))
             .and_then(Value::as_str)
             .unwrap_or(open_as);
-        let uuid = self
-            .layout
-            .slaves(name)
-            .first()
-            .and_then(|u| self.layout.content(u))
-            .and_then(|c| s(c, "uuid"))
-            .or_else(|| {
-                dm.and_then(|d| d.at(&["dm", "luks_uuid"]))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+        let uuid = self.luks_uuid_of(name);
         let tab = self
             .layout
             .crypttab_entry(dm_name, uuid.as_deref())
@@ -2382,8 +2396,135 @@ impl Builder<'_> {
         {
             return None;
         }
+        let (file, present, values) = self.layout.encrypt_hook_key()?;
+        let root = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+            .and_then(|m| s(m, "device"));
+        let mut named: Vec<(String, String)> = values
+            .iter()
+            .filter_map(|c| self.cryptdevice_target(c).map(|n| (n, c.clone())))
+            .filter(|(n, _)| root.clone().is_some_and(|r| self.reaches(r, n)))
+            .collect();
+        if !named.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        named.sort();
+        named.dedup_by(|a, b| a.0 == b.0);
+        if named.len() > 1 {
+            let mut list: Vec<String> = named.iter().map(|(_, c)| format!("cryptdevice={c}")).collect();
+            list.sort();
+            return Some(HookKey::Note(format!("{open_as}: the boot entries name more than one container under / ({}), and mkinitcpio's encrypt hook opens one: no keyslot of its key file {file} (FILES=) is added", list.join(", "))));
+        }
+        if !present {
+            return Some(HookKey::Note(format!("{open_as}: mkinitcpio's FILES= names {file} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did")));
+        }
+        if !restorable_key_file(&file) {
+            return Some(HookKey::Note(format!("{open_as}: mkinitcpio's encrypt hook opens it with {file:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase")));
+        }
+        match self.source_open_keyslots(name) {
+            Some(n) if n >= 2 => Some(HookKey::Add(file)),
+            n => Some(HookKey::Note(format!(
+                "{open_as}: mkinitcpio's FILES= carries {file} for its encrypt hook, but the source's LUKS header had {} keyslot{} no token holds, so the key file had none of its own there: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did",
+                n.map_or_else(|| "no record of the".to_string(), |n| n.to_string()),
+                if n == Some(1) { "" } else { "s" },
+            ))),
+        }
+    }
+
+    /// The LUKS UUID of the container dm device NAME: its header's, else
+    /// the dm's.
+    fn luks_uuid_of(&self, name: &str) -> Option<String> {
         self.layout
-            .encrypt_hook_key(&[dm_name, open_as], uuid.as_deref())
+            .slaves(name)
+            .first()
+            .and_then(|u| self.layout.content(u))
+            .and_then(|c| s(c, "uuid"))
+            .or_else(|| {
+                self.layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+                    .and_then(|d| d.at(&["dm", "luks_uuid"]))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+    }
+
+    /// The keyslots of the source's LUKS header under the container NAME
+    /// that a passphrase or key file opens: LUKS1's active ones, LUKS2's
+    /// that no token holds (systemd-tpm2's, -fido2's, -recovery's are
+    /// another key).  None when the dump doesn't say.
+    fn source_open_keyslots(&self, name: &str) -> Option<u64> {
+        let c = self.layout.slaves(name).first().and_then(|u| self.layout.content(u))?;
+        if s(c, "version").as_deref() == Some("1") {
+            return num(c, "keyslots_active");
+        }
+        let held: BTreeSet<String> = c
+            .get("tokens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("keyslots").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|k| k.as_str().map(str::to_string).or_else(|| k.as_u64().map(|n| n.to_string())))
+            .collect();
+        let slots = c.get("keyslots").and_then(Value::as_array)?;
+        Some(
+            slots
+                .iter()
+                .filter_map(|k| s(k, "id"))
+                .filter(|id| !held.contains(id))
+                .count() as u64,
+        )
+    }
+
+    /// The crypt dm device (its source kernel name) whose LUKS device a
+    /// `cryptdevice=DEVICE:NAME[:OPTIONS]` value's DEVICE names: `UUID=`
+    /// or /dev/disk/by-uuid/ its LUKS UUID, `PARTUUID=` its partition's
+    /// GPT UUID, `LABEL=` its LUKS2 label, or a /dev path the dump records
+    /// for the device (its path or one of its links).  NAME isn't looked
+    /// at.
+    fn cryptdevice_target(&self, value: &str) -> Option<String> {
+        let dev = value.split(':').next().unwrap_or("");
+        if dev.is_empty() {
+            return None;
+        }
+        let eq = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        self.layout
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .filter(|d| d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt"))
+            .filter_map(|d| s(d, "name"))
+            .find(|n| {
+                let Some(u) = self.layout.slaves(n).first().cloned() else {
+                    return false;
+                };
+                let d = self.layout.device(&u);
+                let c = self.layout.content(&u);
+                let links: Vec<&str> = d
+                    .and_then(|d| d.get("links"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if let Some(x) = dev.strip_prefix("UUID=").or_else(|| dev.strip_prefix("/dev/disk/by-uuid/")) {
+                    c.and_then(|c| s(c, "uuid")).is_some_and(|v| eq(&v, x))
+                } else if let Some(x) = dev.strip_prefix("PARTUUID=") {
+                    d.and_then(|d| s(d, "uuid")).is_some_and(|v| eq(&v, x))
+                        || links.iter().any(|l| l.strip_prefix("/dev/disk/by-partuuid/").is_some_and(|v| eq(v, x)))
+                } else if let Some(x) = dev.strip_prefix("LABEL=") {
+                    c.and_then(|c| s(c, "label")).is_some_and(|v| v == x)
+                        || links.contains(&format!("/dev/disk/by-label/{x}").as_str())
+                } else if dev.starts_with("/dev/") {
+                    d.and_then(|d| s(d, "path")).is_some_and(|p| p == dev) || links.contains(&dev)
+                } else {
+                    false
+                }
+            })
     }
 
     /// crypttab line E's key field when it has `keyscript=decrypt_keyctl`
@@ -2905,13 +3046,9 @@ impl Builder<'_> {
         // says.
         let hook_key = if tab_key.is_none() && !keyctl && temp_key_name(&open_as).is_some() {
             match self.encrypt_hook_key(&name, &open_as) {
-                Some((k, true)) if restorable_key_file(&k) => Some(k),
-                Some((k, true)) => {
-                    self.notes.push(format!("{open_as}: mkinitcpio's encrypt hook opens it with {k:?} (FILES=), which isn't a file the restore brings back: no keyslot of it is added, and the restored initramfs asks for the passphrase"));
-                    None
-                }
-                Some((k, false)) => {
-                    self.notes.push(format!("{open_as}: mkinitcpio's FILES= names {k} for its encrypt hook, but there was no such file when the dump was made: no keyslot of it is added, and the restored initramfs asks for the passphrase, as the source's did"));
+                Some(HookKey::Add(k)) => Some(k),
+                Some(HookKey::Note(n)) => {
+                    self.notes.push(n);
                     None
                 }
                 None => None,
@@ -3113,6 +3250,13 @@ impl Builder<'_> {
         let Some(dev) = mount("/boot").or_else(|| mount("/")).and_then(|m| s(m, "device")) else {
             return false;
         };
+        self.reaches(dev, name)
+    }
+
+    /// Whether the source device DEV sits on the device-mapper device NAME,
+    /// at any depth (or is it): LVM on LUKS, every device of a
+    /// multi-device btrfs.
+    fn reaches(&self, dev: String, name: &str) -> bool {
         let mut todo = vec![dev];
         let mut seen = BTreeSet::new();
         while let Some(d) = todo.pop() {
@@ -8067,7 +8211,7 @@ impl Builder<'_> {
                     continue;
                 }
                 None => match self.encrypt_hook_key(&name, &open_as) {
-                    Some((k, true)) if restorable_key_file(&k) => (k, true),
+                    Some(HookKey::Add(k)) => (k, true),
                     _ => continue,
                 },
             };

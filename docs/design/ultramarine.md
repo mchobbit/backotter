@@ -341,6 +341,36 @@ bs1-adopt and the later boots were skipped:
   now unmounts only a mounted drive and says when bs1-adopt is skipped.
   Saved state: czerny:/bkoscratch/um45-rehearsal-fail3-20261211.
 
+**Fourth run (2026-12-12, czerny): install, boot and bs1-adopt were right;
+two checks in the adopt step were wrong.** 41 checks passed, the second
+bs1-adopt changed nothing, and the passphrase leaked nowhere. Two failed,
+so the drive and nodrive boots did not run:
+- `sshd -T` printed `PermitRootLogin prohibit-password`: this OpenSSH
+  spells the keyword in mixed case, and the check wanted lower case. The
+  check now takes either spelling (as pearOS's and KaOS's do); the value
+  stays exact.
+- The SELinux check failed on restorecon's own "No such file or
+  directory" for `/usr/local/lib/backshot1`, which family S never makes.
+  The saved disk, mounted read-only, had every file under the other
+  paths (crypttab, `/etc/backshot1`, `/etc/dracut.conf.d`, `/etc/ssh`,
+  `/root/.ssh`) labelled as its own file_contexts wants. The check
+  (`labels`) now runs restorecon only on paths that exist and keeps its
+  output in `restorecon-adopt.txt` (the boot's own check in
+  `restorecon-ultramarine.txt`).
+- Not covered by the check, and found on the disk: bs1-adopt's
+  `/etc/systemd/sleep.conf.d` and its `90-backshot1.conf` are
+  `unconfined_u:object_r:etc_t:s0`. The policy wants
+  `system_u:object_r:systemd_conf_t:s0` (`/etc/systemd/.+\.conf\.d`), as
+  the shipped `system.conf.d` has. `no_sleep` creates them with
+  `mkdir -p` and `printf >`, and no restorecon follows. etc_t is readable
+  by logind, so nothing breaks, but `restorecon -R /etc` would relabel
+  them. This waits for the user's call.
+- Also on the disk, not seen by the check: two AVC denials at boot
+  (`nnp_transition` and `connectto` for `udevadm settle` in
+  `ultramarine-dgpu-detect.service`). They are in the journal only,
+  logged before auditd started, so `ausearch -ts boot` missed them.
+  Saved state: czerny:/bkoscratch/um45-rehearsal-fail4-20261212.
+
 ## Real run (the A100) — waits for the rehearsal, bko-holt's ultramarine row and the user
 
 First put the files on mybig512:

@@ -157,6 +157,18 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 # put FILE PATH MODE: FILE onto the stick at PATH (root's), through ssh's stdin.
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
+# labels NAME PATH...: restorecon -nvR over those PATHs that exist, its
+# output kept in $W/restorecon-NAME.txt, so a FAIL shows what is mislabelled.
+# A path the run didn't make (/usr/local/lib/backshot1: family S puts nothing
+# there) would otherwise fail the check on restorecon's "No such file" alone
+# (rehearsal 4).  True when ssh ran it, some PATH exists and restorecon would
+# change nothing and said nothing.
+labels() {
+    local n=$1; shift
+    on root "set --; for p in $*; do if test -e \"\$p\"; then set -- \"\$@\" \"\$p\"; fi; done
+             test \$# -gt 0 && restorecon -nvR \"\$@\"" >"$W/restorecon-$n.txt" 2>&1 && test ! -s "$W/restorecon-$n.txt"
+}
+
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
@@ -321,7 +333,9 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     check "bs1-adopt passes" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    # Ultramarine 45's OpenSSH prints the keyword as PermitRootLogin (rehearsal
+    # 4), upstream's as permitrootlogin; the value stays exact.
+    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE '(permitrootlogin|PermitRootLogin) (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     check "the record: $(want_record "$uuid")" grep -qxF "$(want_record "$uuid")" "$W/luks-record.txt"
@@ -334,8 +348,8 @@ adopt() {
     on root 'lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img' >"$W/initramfs-crypttab.txt" 2>&1 || true
     check "the remade initramfs's crypttab gives luks-<UUID> the drive's key" \
         grep -qE "^luks-${uuid}[[:space:]]+(UUID=|/dev/disk/by-uuid/)${uuid}[[:space:]]+${KEYSPEC}[[:space:]]" "$W/initramfs-crypttab.txt"
-    check "SELinux: crypttab's and the remade files' labels are the policy's" \
-        on root 'test -z "$(restorecon -nvR /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh /root/.ssh 2>&1)"'
+    check "SELinux: crypttab's and the remade files' labels are the policy's (restorecon-adopt.txt)" \
+        labels adopt /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh /root/.ssh
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
@@ -472,8 +486,8 @@ if ((${#fails[@]} == 0)); then
         check "sshd, avahi-daemon and firewalld running; firewalld lets ssh and mdns in" \
             on root 'systemctl is-active -q sshd.service avahi-daemon.service firewalld.service &&
                      s=" $(firewall-cmd --list-services) "; [[ $s == *" ssh "* && $s == *" mdns "* ]]'
-        check "the SELinux labels of root's keys, the host key, crypttab, fstab and tester's home are the policy's" \
-            on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab /etc/hostname /home/tester 2>&1)"'
+        check "the SELinux labels of root's keys, the host key, crypttab, fstab and tester's home are the policy's (restorecon-ultramarine.txt)" \
+            labels ultramarine /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab /etc/hostname /home/tester
         check "the passphrase is in no file of /etc, /root, /boot, /var/log, /home or /var/tmp" no_leak /etc /root /boot /var/log /home /var/tmp
         echo "== ultramarine: BackShot1's bs1-adopt, twice"
         # By design, not after a failed check: the run stops after this boot.

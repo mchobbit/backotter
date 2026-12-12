@@ -669,6 +669,83 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn('if ((${#fails[@]} == 0)); then adopt ultramarine; else echo "  (skipped: this boot\'s checks failed)"; fi', QTEXT)
         self.assertIn('on root "! mountpoint -q $B || umount $B" || true', QTEXT)
 
+    def test_sshd_check_takes_either_spelling_of_the_keyword_only(self):
+        # Rehearsal 4: Ultramarine 45's sshd -T prints "PermitRootLogin
+        # prohibit-password"; the value stays exact.
+        m = re.search(r"""grep -qxE '(\(permitrootlogin\|PermitRootLogin\) [^']*)' "\$W/\$n-sshd\.txt"$""", QTEXT, re.M)
+        self.assertTrue(m, "no sshd -T check")
+        self.assertEqual(QTEXT.count("grep -qxE '(permitrootlogin|PermitRootLogin)"), 1)
+        for text, ok in (("PermitRootLogin prohibit-password", True), ("permitrootlogin prohibit-password", True),
+                         ("permitrootlogin without-password", True), ("PermitRootLogin without-password", True),
+                         ("PermitRootLogin yes", False), ("permitrootlogin no", False),
+                         ("PermitRootLogin Prohibit-Password", False), ("PERMITROOTLOGIN prohibit-password", False),
+                         ("PermitRootLogin prohibit-password extra", False), ("", False)):
+            r = subprocess.run(["grep", "-qxE", m.group(1)], input=text + "\n", text=True)
+            self.assertEqual(r.returncode == 0, ok, text)
+
+    def run_labels(self, paths, restorecon, on="shift; sh -c \"$*\""):
+        """labels over PATHS with a stub `on` that runs its command here and a
+        stub restorecon (a shell body); returns (rc, the record, restorecon's
+        arguments)."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "bin").mkdir()
+        rc_stub = d / "bin" / "restorecon"
+        rc_stub.write_text(f'#!/bin/sh\necho "$@" >>"{d}/args"\n{restorecon}\n')
+        rc_stub.chmod(0o755)
+        script = f"W={d}\non() {{ {on}; }}\n" + function("labels", QTEXT) + 'labels adopt "$@"'
+        r = subprocess.run([BASH, "-c", script, "x", *paths], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{d / 'bin'}:{os.environ['PATH']}"})
+        rec = d / "restorecon-adopt.txt"
+        args = d / "args"
+        return r.returncode, rec.read_text() if rec.exists() else None, args.read_text() if args.exists() else None
+
+    def test_labels_skips_paths_that_dont_exist(self):
+        # Rehearsal 4: family S makes no /usr/local/lib/backshot1, and
+        # restorecon's own "No such file or directory" failed the check.
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "crypttab").write_text("x\n")
+        (d / "ssh").mkdir()
+        gone = d / "lib" / "backshot1"
+        rc, rec, args = self.run_labels([str(d / "crypttab"), str(gone), str(d / "ssh")], "exit 0")
+        self.assertEqual((rc, rec), (0, ""))
+        self.assertEqual(args, f"-nvR {d / 'crypttab'} {d / 'ssh'}\n")
+
+    def test_labels_fails_and_keeps_what_restorecon_would_relabel(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "crypttab").write_text("x\n")
+        say = (f"echo 'Would relabel {d}/crypttab from system_u:object_r:user_tmp_t:s0 "
+               "to system_u:object_r:etc_t:s0'")
+        rc, rec, _ = self.run_labels([str(d / "crypttab")], say)
+        self.assertNotEqual(rc, 0)
+        self.assertIn(f"Would relabel {d}/crypttab from system_u:object_r:user_tmp_t:s0", rec)
+        # restorecon's own error, on a path that exists, still fails it.
+        rc, rec, _ = self.run_labels([str(d / "crypttab")], "echo 'restorecon: lstat failed' >&2; exit 255")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("lstat failed", rec)
+
+    def test_labels_fails_when_nothing_ran(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "crypttab").write_text("x\n")
+        # ssh failing without a word, and no path there at all.
+        self.assertNotEqual(self.run_labels([str(d / "crypttab")], "exit 0", on="return 255")[0], 0)
+        rc, _, args = self.run_labels([str(d / "none")], "exit 0")
+        self.assertNotEqual(rc, 0)
+        self.assertIsNone(args)
+
+    def test_both_label_checks_use_labels(self):
+        self.assertNotIn("restorecon -nvR /", QTEXT)
+        # The paths of rehearsal 4's check, unchanged.  Not yet
+        # /etc/systemd/sleep.conf.d: bs1-adopt leaves it etc_t where the
+        # policy wants systemd_conf_t (docs/design/ultramarine.md, Fourth run).
+        self.assertIn("labels adopt /etc/crypttab /etc/backshot1 /etc/dracut.conf.d /usr/local/lib/backshot1 /etc/ssh "
+                      "/root/.ssh\n", QTEXT)
+        self.assertIn("labels ultramarine /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab "
+                      "/etc/hostname /home/tester\n", QTEXT)
+
     def test_installer_line_in_the_rehearsal(self):
         # The rehearsal's view of the installer's crypttab, the script's own.
         r = subprocess.run([BASH, "-c", function("crypttab_text") + f"crypttab_text {UUID}"], capture_output=True, text=True)

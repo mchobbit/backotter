@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1175,9 +1176,11 @@ class PuppyChurn(unittest.TestCase):
     install's ext4 at initrd/mnt/dev_save and the ESP at run/puppy/esp.  Its
     boot's own churn is expected (fsckme.flg; in the save folder's upper the
     machine-ids, tmp, initrd/, the pid files in run/ and var/run/,
-    run/backshot1.boot; the save folder's work/, which load restores empty)
-    and load's log added beside the install's directory; nothing else, and
-    only on a baseline with a save folder's upper."""
+    run/backshot1.boot; the save folder's work/, which load restores empty;
+    and, from the first real run (Thinkpad, 2026-12-12), all of the upper's
+    run/ and the files Puppy's boot writes again: PUPPY_BOOT) and load's log
+    added beside the install's directory; nothing else, and only on a
+    baseline with a save folder's upper."""
 
     SAVE = "initrd/mnt/dev_save"
     PUP = "initrd/mnt/dev_save/trixiepup64w"
@@ -1196,6 +1199,7 @@ class PuppyChurn(unittest.TestCase):
         for rel in ("etc/machine-id", "var/lib/dbus/machine-id", "etc/hosts", "tmp/a", "initrd/x",
                     "run/sshd.pid", "run/avahi-daemon/pid", "run/backshot1-fw.pid", "run/backshot1.boot", "var/run/dbus/pid"):
             put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+        put(self.root, f"{self.UP}/etc/hostname", "thinkpad\n")
 
     def compare(self, change):
         a = self.t / "a.tsv"
@@ -1231,7 +1235,7 @@ class PuppyChurn(unittest.TestCase):
         self.assertIn(f"Puppy: the save folder's upper ({self.UP}) matched as /", out)
 
     def test_anything_else_is_not(self):
-        for rel in (f"{self.UP}/etc/hosts", f"{self.PUP}/puppy_dpupt64w_10.0.12.sfs", f"{self.PUP}/vmlinuz",
+        for rel in (f"{self.UP}/etc/hosts", f"{self.UP}/etc/hostname", f"{self.PUP}/puppy_dpupt64w_10.0.12.sfs", f"{self.PUP}/vmlinuz",
                     f"{self.PUP}/SAVESPEC", "run/puppy/esp/EFI/BOOT/BOOTX64.EFI"):
             with self.subTest(rel=rel):
                 saved = (self.root / rel).read_text()
@@ -1246,13 +1250,78 @@ class PuppyChurn(unittest.TestCase):
                 self.assertEqual((self.root / rel).read_text(), saved)
 
     def test_no_broader_than_the_list(self):
-        # A file in run/ that isn't a pid file, one in the upper's var/log,
-        # a log in the save folder rather than beside the install.
-        for rel in (f"{self.UP}/run/other.txt", f"{self.PUP}/dpupt64wsave/bko-holt/load.log", f"{self.PUP}/x.pid"):
+        # A file in the upper's var/run that isn't a pid file (only run/ is
+        # whole), a log in the save folder rather than beside the install,
+        # a pid file outside the upper, and neighbours of PUPPY_BOOT's
+        # paths: another desktop file, another device, another rc.d file,
+        # another cache beside gdk-pixbuf's, another directory in mnt/.
+        for rel in (f"{self.UP}/var/run/other.txt", f"{self.PUP}/dpupt64wsave/bko-holt/load.log", f"{self.PUP}/x.pid",
+                    f"{self.UP}/root/Desktop/notes.desktop", f"{self.UP}/dev/sda", f"{self.UP}/etc/rc.d/rc.local",
+                    f"{self.UP}/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/other.cache", f"{self.UP}/mnt/data/x",
+                    f"{self.PUP}/run/udev/data/b8:0", f"{self.PUP}/etc/rc.d/PUPSTATE"):
             with self.subTest(rel=rel):
                 rc, out = self.compare(lambda: (self.boot(), put(self.root, rel, "x\n")))
                 self.assertEqual(rc, 1, out)
                 self.assertIn(f"added: {rel}", out)
+                self.setUp()
+
+    # The first real run's churn (Thinkpad, TrixiePup64 2606, 2026-12-12:
+    # puppy-2606-20261212-123716's verify1/compare.txt), by its own paths.
+    A100_CHANGED = ["etc/rc.d/PUPSTATE", "etc/rc.d/BOOTCONFIG", "etc/clock", "etc/issue", "etc/keymap", "etc/mousedevice",
+                    "etc/modprobe.d/blacklist.conf", "root/Desktop/particon-nvme0n1p1.desktop", "root/Desktop/particon-sda1.desktop",
+                    "root/.Xauthority", "dev/null", "run/connman/resolv.conf", "run/cups/certs/0", "run/pipewire/pipewire-0",
+                    "run/udev/data/b259:0", "run/udev/tags/systemd/+block:nvme0n1",
+                    "usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"]
+
+    def a100_baseline(self):
+        for rel in self.A100_CHANGED + ["run/udev/watch/1", "root/Desktop/particon-sdb4.desktop"]:
+            put(self.root, f"{self.UP}/{rel}", "" if rel == "dev/null" else f"{rel} old\n")
+        (self.root / self.UP / "var/run/dbus").mkdir(parents=True, exist_ok=True)
+        os.symlink("/var/run/dbus", self.root / self.UP / "run/dbus")
+        (self.root / self.UP / "mnt").mkdir()
+        os.symlink("/initrd/mnt/dev_save", self.root / self.UP / "mnt/home")
+
+    def a100_boot(self):
+        self.boot()
+        for rel in self.A100_CHANGED:
+            self.rewrite(f"{self.UP}/{rel}", "" if rel == "dev/null" else "new\n")
+        put(self.root, f"{self.UP}/etc/DISTRO_SPECS", "DISTRO_VERSION=2606\n")
+        put(self.root, f"{self.UP}/run/udev/watch.old/1", "")
+        (self.root / self.UP / "run/udev/watch/1").unlink()
+        (self.root / self.UP / "root/Desktop/particon-sdb4.desktop").unlink()
+        put(self.root, f"{self.UP}/root/Desktop/particon-sdc1.desktop", "")
+        for rel, target in (("run/dbus", "var/run/dbus"), ("mnt/home", "/initrd/mnt/dev_save/")):
+            (self.root / self.UP / rel).unlink()
+            os.symlink(target, self.root / self.UP / rel)
+
+    def test_the_first_real_runs_churn_is_expected(self):
+        def counts(out):
+            return {k: (int(n), int(u)) for k, n, u in re.findall(r"^(missing|added|changed): (\d+), of which unexpected: (\d+)$", out, re.M)}
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        plain = counts(out)
+        self.setUp()
+        self.a100_baseline()
+        rc, out = self.compare(self.a100_boot)
+        self.assertEqual(rc, 0, out)
+        # Seen as differences, each of them, and all expected: watch/1 and
+        # an icon gone; watch.old/, watch.old/1, an icon and DISTRO_SPECS
+        # added; A100_CHANGED and the two links changed.
+        self.assertEqual(counts(out), {k: (plain[k][0] + n, 0) for k, n in (("missing", 2), ("added", 4), ("changed", 19))})
+
+    def test_the_first_real_runs_rules_are_the_uppers_own(self):
+        # The same churn beside the upper (in the install's directory, not
+        # the save folder's upper) is still a difference.
+        for rel in ("etc/rc.d/PUPSTATE", "run/udev/data/b259:0", "root/.Xauthority"):
+            with self.subTest(rel=rel):
+                put(self.root, f"{self.PUP}/{rel}", "old\n")
+
+                def change():
+                    self.boot()
+                    self.rewrite(f"{self.PUP}/{rel}")
+                rc, out = self.compare(change)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {self.PUP}/{rel}", out)
                 self.setUp()
 
     def test_not_without_an_upper(self):
@@ -1274,6 +1343,9 @@ class PuppyChurn(unittest.TestCase):
         self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/upper/etc/machine-id", rules)
         self.assertIn("initrd/mnt/dev_save/pup[[]1]/fsckme.flg", rules)
         self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/work/*", rules)
+        self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/upper/run/*", rules)
+        self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/upper/etc/rc.d/PUPSTATE", rules)
+        self.assertNotIn("initrd/mnt/dev_save/pup[[]1]/save/upper/var/run/*", rules)
 
 
 if __name__ == "__main__":

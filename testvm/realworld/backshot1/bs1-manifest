@@ -514,6 +514,36 @@ TRUENAS_DB_VOLATILE = []
 #     run/backshot1-fw.pid among them (their sockets are in no manifest's
 #     rows: read() leaves sockets out); and run/backshot1.boot, the boot_id
 #     rc.firewall-backshot1 keeps;
+#   - and, from the first real run (Thinkpad, TrixiePup64 2606, backup
+#     taken 3 min after Puppy's first boot, puppy-2606-20261212-123716;
+#     each path written after the restored system booted):
+#     - all of run/ (PUPPY_RUN): udev's database (run/udev, watch.old/
+#       included, which udev renames from watch/ at boot keeping the
+#       entries' times), connman's resolv.conf, cups's certs/0,
+#       pipewire's pipewire-0, and rc.sysinit's "ln -snf /var/run/dbus
+#       /run/dbus".  Puppy-only, not in EXPECTED: everywhere else /run is a
+#       tmpfs that is in no manifest, so the rule masks no restore defect,
+#       but on the systems whose run is on disk (Guix: GUIX_EXPECTED's
+#       run/*; PCLinuxOS's var/run, pclos_run_ok) it would change their
+#       rules.  BackShot1's own run/ files (backshot1.boot, the unlock
+#       marks) are read live, never from a manifest, so nothing is kept out
+#       of it.  The upper's var/run (a directory of its own: /run/dbus links
+#       to it) keeps only the pid-file rules: nothing else churned there;
+#     - files Puppy's boot writes again each time (PUPPY_BOOT), by the
+#       sources in the 2606 ISO: etc/rc.d/PUPSTATE and etc/rc.d/BOOTCONFIG (the initrd's
+#       init; rc.sysinit appends to PUPSTATE), etc/issue,
+#       etc/mousedevice, etc/modprobe.d/blacklist.conf and the mnt/home
+#       link (rc.sysinit), etc/clock (rc.country's set_hwclock_type
+#       --hctosys), etc/DISTRO_SPECS (rc.update copies and touches it
+#       at each boot with a save folder, so a backup taken in the first
+#       session lacks it), and gdk-pixbuf's loaders.cache (rc.update runs
+#       update-gdk-pixbuf-loaders at each boot);
+#     - and (PUPPY_BOOT too) as observed on 2026-12-12, the writer not
+#       traced: etc/keymap,
+#       dev/null (a regular empty file in the upper, not the device),
+#       root/.Xauthority (the X session's), and the
+#       desktop's drive icons, root/Desktop/particon-*.desktop, one per
+#       partition of each attached disk (so they come and go with disks);
 #   - the save folder's work/, overlayfs's scratch, which load restores
 #     empty (holt's puppy_restore_globs).
 # Added by the restore (PUPPY_ADDED): load's log beside the install's
@@ -522,6 +552,10 @@ PUPPY_SAVE_AT = "initrd/mnt/dev_save"
 PUPPY_UPPER = re.compile(r"initrd/mnt/dev_save/((?:[^/]+/)?[^/]+save)/upper")
 PUPPY_IN_UPPER = ["etc/machine-id", "var/lib/dbus/machine-id", "tmp", "tmp/*", "initrd", "initrd/*",
                   "run/*.pid", "run/*/pid", "var/run/*.pid", "var/run/*/pid", "run/backshot1.boot"]
+PUPPY_RUN = ["run/*"]
+PUPPY_BOOT = ["etc/rc.d/PUPSTATE", "etc/rc.d/BOOTCONFIG", "etc/issue", "etc/mousedevice", "etc/modprobe.d/blacklist.conf",
+              "mnt/home", "etc/clock", "etc/DISTRO_SPECS", "usr/lib/*/gdk-pixbuf-2.0/2.10.0/loaders.cache",
+              "etc/keymap", "dev/null", "root/.Xauthority", "root/Desktop/particon-*.desktop"]
 PUPPY_ADDED = [f"{PUPPY_SAVE_AT}/bko-holt", f"{PUPPY_SAVE_AT}/bko-holt/*"]
 
 
@@ -544,7 +578,7 @@ def puppy_rules(uppers):
     for u in uppers:
         e = glob.escape(u)
         save = e[:-len("/upper")]
-        pats += [f"{e}/{p}" for p in PUPPY_IN_UPPER] + [f"{save}/work/*", f"{save.rpartition('/')[0]}/fsckme.flg"]
+        pats += [f"{e}/{p}" for p in PUPPY_IN_UPPER + PUPPY_RUN + PUPPY_BOOT] + [f"{save}/work/*", f"{save.rpartition('/')[0]}/fsckme.flg"]
     return sorted(set(pats))
 
 

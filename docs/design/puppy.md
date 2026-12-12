@@ -325,6 +325,23 @@ User decisions (2026-12-12):
      kernel, initrd, SAVESPEC and the ESP.
    - No socket rule is needed: the manifest leaves sockets out.
 
+   After the first real run (Thinkpad, 2026-12-12,
+   `puppy-2606-20261212-123716`: the restore was right; verify's only FAIL
+   was this list), the upper also gets:
+   - all of `run/*` (`PUPPY_RUN`): udev's database, connman, cups,
+     pipewire and the `/run/dbus` link persist in Puppy's save layer and
+     change at each boot. Puppy only: elsewhere `/run` is a tmpfs no
+     manifest holds, and Guix and PCLinuxOS keep their own rules. The
+     upper's `var/run` keeps only the pid-file rules.
+   - `PUPPY_BOOT`: `etc/rc.d/PUPSTATE`, `etc/rc.d/BOOTCONFIG` (the
+     initrd's init), `etc/issue`, `etc/mousedevice`,
+     `etc/modprobe.d/blacklist.conf`, `mnt/home` (rc.sysinit), `etc/clock`
+     (rc.country), `etc/DISTRO_SPECS` and gdk-pixbuf's `loaders.cache`
+     (rc.update, each boot), by the 2606 ISO's scripts; and, as observed,
+     `etc/keymap`, `dev/null` (a regular file in the upper),
+     `root/.Xauthority` and the drive icons
+     `root/Desktop/particon-*.desktop`.
+
 ## Open and unverified points
 
 The QEMU rehearsal (2026-12-11, PASS) settled these, in QEMU only:

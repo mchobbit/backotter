@@ -487,7 +487,12 @@ fi
 # layout's path for it (/mnt/NAME, the dump's, never assumed).  And where
 # the source's working partition had no lost+found at its root
 # (boot.easyos.wkg.root_lost_found), load's mount stage removed mke2fs's:
-# one there now is a difference, named.
+# one there now is a difference, named.  For a dump of a running EasyOS
+# load's boot stage resets the working directory's running flags (holt's
+# load/easyos.rs flags_cmd; the user's decision, 2026-12-12): the diff
+# lists .fsckme.flg as removed and .XLOADED as changed.  Those only, and
+# each only where load's log on the restored partition says it did that
+# (an older bko-holt's restore, or a kept REQUEST flag, says nothing).
 IFS=$'\t' read -r eo_at eo_dir eo_lf _ < <(easyos_layout "$RUN/layout.json") || true
 if [[ -n ${eo_at:-} ]]; then
     [[ $eo_dir != . ]] || eo_dir=
@@ -497,6 +502,14 @@ if [[ -n ${eo_at:-} ]]; then
         changes=$((changes - work_gone))
         say "$work_gone of the diff's removals are under EasyOS's /$eo_work, which load restores empty (overlayfs's work directory), not differences"
     fi
+    for eo_flag in "- .fsckme.flg removed" "M .XLOADED true written false"; do
+        read -r eo_mark eo_name eo_did <<<"$eo_flag"
+        if grep -qxF -e "$eo_mark    \"${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name\"" "$ATTEMPT/diff.txt" &&
+            easyos_flag_said "/mnt/bko-target$eo_at" "${eo_dir:-.}" "$eo_name $eo_did"; then
+            changes=$((changes - 1))
+            say "EasyOS's running flag /${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name: $eo_did by load (its log says; a clean shutdown's), not a difference"
+        fi
+    done
     if [[ $eo_lf == no ]] && [[ -e /mnt/bko-target$eo_at/lost+found || -L /mnt/bko-target$eo_at/lost+found ]]; then
         die "EasyOS: the restored working partition has a lost+found at its root ($eo_at), where the source's had none: load's mount stage should have removed mke2fs's (its log says why it didn't)"
     fi

@@ -6686,6 +6686,92 @@ class Easyos(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("EasyOS", out)
 
+    @staticmethod
+    def sha(text):
+        import hashlib
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def flags_fs(self, before, after, live=True, *extra):
+        """judge.py fs with --easyos-dump of a dump that is LIVE (None: no dump)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            args = list(extra)
+            if live is not None:
+                dump = os.path.join(tmp, "src.json")
+                with open(dump, "w") as f:
+                    json.dump({"boot": {"easyos": {"live": live, "partitions": [{"role": "wkg", "at": "/mnt/nvme0n1p2"}]}}}, f)
+                args += ["--easyos-dump", dump]
+            return self.fs(before, after, *args)
+
+    def flags(self, fsck="nvme0n1p2,ext4,", xloaded="true"):
+        """The source's record with the running flags, and what load's reset leaves."""
+        b = copy.deepcopy(self.SRC)
+        if fsck is not None:
+            b[f"{self.E}/.fsckme.flg"] = meta("file", mode=0o666, size=len(fsck), sha256=self.sha(fsck))
+        if xloaded is not None:
+            b[f"{self.E}/.XLOADED"] = meta("file", size=len(xloaded), sha256=self.sha(xloaded), mtime=7)
+        a = self.restored()
+        a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+        if fsck is not None and "REQUEST" not in fsck:
+            del a[f"{self.E}/.fsckme.flg"]
+        if xloaded == "true":
+            a[f"{self.E}/.XLOADED"].update(size=5, sha256=self.sha("false"))
+        return b, a
+
+    def test_running_flags_reset_for_a_live_dump(self):
+        b, a = self.flags()
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the running flags reset ({self.E}/.fsckme.flg, {self.E}/.XLOADED)", out)
+        self.assertIn("load writes xwin's running flag .XLOADED false", out)
+        # HoltTest1's easyos: the snapshot of a cleanly shut down disk has
+        # .XLOADED true and no .fsckme.flg (the dump is the running system's).
+        b, a = self.flags(fsck=None)
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the running flags reset ({self.E}/.XLOADED)", out)
+        # Neither flag: nothing to reset, nothing said.
+        b, a = self.flags(fsck=None, xloaded=None)
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("running flags", out)
+
+    def test_running_flags_must_have_been_reset(self):
+        # Restored as they were (a bko-holt before the reset): differences.
+        b, _ = self.flags()
+        a = self.restored()
+        a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not as load's reset of a running EasyOS's flags leaves it", out)
+        self.assertIn(f"{self.E}/.fsckme.flg", out)
+        # .XLOADED other bytes, or its mtime not kept.
+        for change in ({"size": 4, "sha256": self.sha("fals")}, {"mtime": 9}, {"mode": 0o600}):
+            b, a = self.flags()
+            a[f"{self.E}/.XLOADED"].update(change)
+            rc, out = self.flags_fs(b, a)
+            self.assertEqual(rc, 1, f"{change}: {out}")
+
+    def test_running_flags_kept_otherwise(self):
+        # A check asked for (REQUEST): kept, and held to the source's.
+        b, a = self.flags(fsck="nvme0n1p2,ext4,REQUEST")
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        del a[f"{self.E}/.fsckme.flg"]
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.E}/.fsckme.flg", out)
+        # An offline dump, or none: the flags held to the source's.
+        for live in (False, None):
+            b, a = self.flags()
+            rc, out = self.flags_fs(b, a, live)
+            self.assertEqual(rc, 1, f"{live}: {out}")
+            self.assertNotIn("running flags reset", out)
+            b, _ = self.flags()
+            a = self.restored()
+            a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+            rc, out = self.flags_fs(b, a, live)
+            self.assertEqual(rc, 0, f"{live}: {out}")
+
     def test_dump_session_counts(self):
         def d(n, w, sha="aa"):
             return {"boot": {"easyos": {"session": {"upper": True, "tempwork": True, "upper_entries": n, "whiteouts": w,

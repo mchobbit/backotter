@@ -17,8 +17,11 @@ Runs on bash 3.2."""
 import os
 import re
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -782,6 +785,66 @@ class Guards(unittest.TestCase):
             if other != QEMU:
                 self.assertNotRegex(other.read_text(), rf"^PORT=\$\{{\d:-{port}\}}", other.name)
         self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
+
+    def test_rehearsal_port_probe_passes_time_wait_not_a_listener(self):
+        """Every rehearsal's free-port probe, run as its vm() runs it: a port
+        whose last boot left TIME_WAIT sockets (its ssh sessions through the
+        forward; QEMU's own listener sets SO_REUSEADDR and binds past them)
+        is free, a port with a listener on it (another VM's forward, which
+        sets SO_REUSEADDR too) is taken.  Mocaccino's third boot died on the
+        first before the probe set SO_REUSEADDR."""
+        probe = re.compile(r"""^\s*python3 -c '([^']*)' "\$PORT" 2>/dev/null \|\|\n\s*die "127\.0\.0\.1:\$PORT is taken \(another session's VM\?\)""", re.M)
+        probes = {}
+        for q in sorted((TESTVM / "realworld").glob("*-bootstrap-qemu.sh")):
+            text = q.read_text()
+            if "is taken (another session's VM?)" in text:
+                m = probe.findall(function("vm", text))
+                self.assertEqual(len(m), 1, q.name)
+                probes[q.name] = m[0]
+        self.assertIn(QEMU.name, probes)
+
+        def free(code, port):
+            return subprocess.run([sys.executable, "-c", code, str(port)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=30).returncode == 0
+
+        def listener():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            return s, s.getsockname()[1]
+
+        # A listener, in another process, as another session's QEMU.
+        held = subprocess.Popen([sys.executable, "-c",
+            "import socket, sys; s = socket.socket(); "
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); "
+            "s.bind(('127.0.0.1', 0)); s.listen(); "
+            "print(s.getsockname()[1], flush=True); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            port = int(held.stdout.readline())
+            for name, code in probes.items():
+                self.assertFalse(free(code, port), f"{name}: a listener on the port")
+        finally:
+            held.stdin.close()
+            held.wait(timeout=30)
+
+        # TIME_WAIT only: the server side closes first, as sshd's end of a
+        # forwarded session does through QEMU.
+        lst, port = listener()
+        cli = socket.create_connection(("127.0.0.1", port))
+        acc, _ = lst.accept()
+        acc.close()
+        time.sleep(0.2)
+        cli.close()
+        lst.close()
+        time.sleep(0.2)
+        if sys.platform.startswith("linux"):
+            # The fixture holds: the probe without SO_REUSEADDR fails here.
+            self.assertFalse(free('import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))', port))
+        for name, code in probes.items():
+            self.assertTrue(free(code, port), f"{name}: only TIME_WAIT on the port")
 
 
 class RehearsalBs1(unittest.TestCase):

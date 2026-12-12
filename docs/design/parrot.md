@@ -434,7 +434,24 @@ normally adds none. The user chose to have one built anyway (2026-12-12):
 
 ## The parrot7 guest
 
-Wired on `os/parrot` (2026-12-12), not built and not run yet. The user
+**Built and HoltTest1 PASS, 2026-12-12, on cinqcent** (run `p7a`; unpublished
+guest in `cinqcent:/bkoscratch/parrot-wt/vms/parrot7`, built by make-parrot.sh
+in 634 s; bko-holt 0.2.6 built from os/parrot at ff750f2b into
+`/bkoscratch/parrot-wt/holt`; log `/bkoscratch/parrot-wt/ht1-p7a.log`; Test2
+ledger row `cinqcent-20261212T145012Z-221fe67e`). Every load stage passed;
+fsmeta found 0 differences (311 from the boot stage); the dumps agree (0 of
+621 fields, 14 ignored); the restored disk booted alone through the source's
+NVRAM `Parrot` entry, GRUB asking once and the initramfs nothing; the key
+file and the passphrase both open the volume. `judge.py parrot`: LUKS1 with
+the source's UUID, key slots as the source's (passphrase 0, key file 1: with
+`--key-file`, as BackShot1 restores, the slot numbering the review feared
+does not happen), the passphrase's slot at the source's 5468452 iterations,
+the initrd 600 with the key file and crypttab, /boot's `C` and `m` flags,
+compression unset as on the source. One KNOWN difference, for the user's
+judge review: the key file's slot has 5817342 PBKDF2 iterations restored
+against 5504334 on the source (load's `luksAddKey` benchmarks its own cost).
+
+The original plan: The user
 chose to have it built although an OS branch adds no farm guests; it is
 HoltTest1's only, unpublished and not registered in Test2.
 

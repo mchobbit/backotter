@@ -1027,5 +1027,133 @@ class RehearsalBs1(unittest.TestCase):
         self.assertTrue(rec.endswith(f"(GRUB_ENABLE_CRYPTODISK=y in {tmp}/grub)"), rec)
 
 
+def language_chain(lang):
+    """Linux Lite's calamares-write-language-chain.sh (shellprocess, its
+    third step): the LANGUAGE line it appends to /etc/default/locale, from
+    LANG (read from the ISO's squashfs, 2026-12-11)."""
+    base = lang.split(".", 1)[0]
+    short = base.split("_", 1)[0]
+    return f"LANGUAGE={base}:en" if short == "en" else f"LANGUAGE={base}:{short}:en"
+
+
+KNOWN_LINE = "user@110.service loaded failed failed User Manager for UID 110"
+PAM_LINE = "user@110.service: Failed to set up PAM session: Operation not permitted"
+
+
+class RehearsalChecks(unittest.TestCase):
+    """The rehearsal's boot checks, run from its text: the locale.conf it
+    wants, the one failed unit the image makes itself (rehearsal run 3), and
+    what a failed check prints."""
+
+    def run_q(self, body, env=None):
+        script = ("set -euo pipefail\nfails=()\n" + function("check", QTEXT) + function("found", QTEXT) +
+                  function("checkv", QTEXT) + function("other_failed", QTEXT) +
+                  function("want_locale_conf", QTEXT) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        return r
+
+    def test_locale_conf_wanted(self):
+        # localecfg's file (the script's own locale_conf_text), then the
+        # helper's LANGUAGE line: eleven lines, as on run 3's disk.
+        r = subprocess.run([BASH, "-c", function("locale_conf_text") + "locale_conf_text en_US.UTF-8 fr_FR.UTF-8"],
+                           capture_output=True, text=True, timeout=30)
+        localecfg = r.stdout
+        want = self.run_q("want_locale_conf\n").stdout
+        self.assertEqual(want, localecfg + language_chain("en_US.UTF-8") + "\n")
+        self.assertEqual(len(want.splitlines()), 11)
+        self.assertTrue(want.endswith("\nLANGUAGE=en_US:en\n"))
+        self.assertEqual(language_chain("fr_FR.UTF-8"), "LANGUAGE=fr_FR:fr:en")
+        self.assertEqual(pinned("LOCALE"), "en_US.UTF-8")
+        # The helper runs in shellprocess, after localecfg wrote the file.
+        self.assertIn("/usr/libexec/linuxlite/calamares-write-language-chain.sh", SHELLPROCESS)
+        self.assertLess(TEXT.index('locale_conf_text "$LOCALE" "$LC_LOCALE" >"$T/etc/default/locale"'),
+                        TEXT.index("sp /usr/libexec/linuxlite/calamares-write-language-chain.sh"))
+        # The check compares the whole file, and no longer counts ten lines.
+        self.assertIn('cmp -s "$W/linuxlite-locale.want" "$W/linuxlite-locale.conf"', QTEXT)
+        self.assertNotIn("wc -l </etc/locale.conf", QTEXT)
+
+    def known_failed(self, passwd_field="x", shadow=False, journal=PAM_LINE):
+        t = Path(tempfile.mkdtemp(prefix="ll-known-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        stubs = {"id": "echo 110",
+                 "getent": f"echo 'lightdm:{passwd_field}:110:122:Light Display Manager:/var/lib/lightdm:/bin/false'",
+                 "journalctl": f"printf '%s\\n' 'something else' '{journal}'"}
+        for name, body in stubs.items():
+            (t / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+            os.chmod(t / "bin" / name, 0o755)
+        if shadow:
+            (t / "shadow").write_text("lightdm:*:20000:0:99999:7:::\n")
+        cmd = re.search(r"^KNOWN_FAILED='(.*?)'$", QTEXT, re.M | re.S).group(1)
+        self.assertIn("test ! -e /etc/shadow", cmd)
+        cmd = cmd.replace("/etc/shadow", str(t / "shadow"))
+        r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{t}/bin:/usr/bin:/bin"})
+        return r.stdout
+
+    def test_known_failed_only_for_its_cause(self):
+        self.assertEqual(self.known_failed(), KNOWN_LINE + "\n")
+        self.assertEqual(self.known_failed(shadow=True), "")
+        self.assertEqual(self.known_failed(passwd_field="!"), "")
+        self.assertEqual(self.known_failed(journal="user@110.service: Main process exited, code=exited, status=1/FAILURE"), "")
+
+    def test_other_failed(self):
+        t = Path(tempfile.mkdtemp(prefix="ll-failed-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        other = "foo.service loaded failed failed Foo"
+        (t / "failed").write_text(f"{KNOWN_LINE}\n{other}\n")
+        (t / "known").write_text(KNOWN_LINE + "\n")
+        (t / "none").write_text("")
+        (t / "only").write_text(KNOWN_LINE + "\n")
+        (t / "uid").write_text(KNOWN_LINE.replace("110", "111") + "\n")
+        r = self.run_q(f"other_failed {t}/failed {t}/known; echo .; other_failed {t}/failed {t}/none; echo .;"
+                       f" other_failed {t}/only {t}/known; echo .; other_failed {t}/uid {t}/known\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"{other}\n.\n{KNOWN_LINE}\n{other}\n.\n.\n{KNOWN_LINE.replace('110', '111')}\n")
+        # booted() checks what is left, and keeps the boot's evidence.
+        booted = function("booted", QTEXT)
+        self.assertIn('on root "$KNOWN_FAILED" >"$W/$n-failed-known.txt"', booted)
+        self.assertIn('test ! -s "$W/$n-failed-other.txt"', booted)
+        self.assertNotIn('test ! -s "$W/$n-failed.txt"', booted)
+        self.assertIn("journalctl -b -p warning -o short-monotonic --no-pager | tail -n 400", booted)
+        self.assertIn('>"$W/$n-journal-warnings.txt"', booted)
+        self.assertIn('>"$W/$n-failed-status.txt"', booted)
+
+    def test_a_failed_check_prints_what_it_found(self):
+        t = Path(tempfile.mkdtemp(prefix="ll-found-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "pass").write_text("sekritpassphrase")
+        lines = "".join(f"line {i}\\n" for i in range(40))
+        r = self.run_q(f"PASS={t}/pass\n"
+                       f"checkv good '@echo never' true\n"
+                       f"checkv bad \"@printf 'value 1\\nthe sekritpassphrase here\\n{lines}'\" false\n"
+                       "printf 'fails: %s\\n' \"${fails[@]}\"\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], "  ok    good")
+        self.assertEqual(out[1], "  FAIL  bad")
+        self.assertEqual(out[2], "        found: value 1")
+        self.assertNotIn("sekrit", r.stdout)
+        self.assertEqual(sum(1 for line in out if line.startswith("        found: ")), 30)
+        self.assertEqual(out[-1], "fails: bad")
+        self.assertNotIn("never", r.stdout)
+
+    def test_every_installed_boot_check_shows(self):
+        # On the installed boots (booted, the first boot's checks, adopt),
+        # every check but those naming their findings already is a checkv.
+        start = QTEXT.index("# adopt NAME:")
+        end = QTEXT.index("# later NAME DRIVE:")
+        plain = [line.strip() for line in QTEXT[start:end].splitlines() if re.match(r"\s*check ", line)]
+        self.assertEqual(sorted(plain), sorted([
+            "check \"BackShot1's scripts staged on the drive\" timeout --foreground 600 scp \"${SCP_OPTS[@]}\" "
+            "\"${names[@]}\" \"$HERE/../ostree_paths.py\" \"$W/bs1.conf\" \"root@127.0.0.1:$BS1/\"",
+            "check \"the boot finished: $(cat \"$W/$n-state.txt\")\" grep -qxE 'running|degraded' \"$W/$n-state.txt\"",
+            "check \"the passphrase is in no file of /etc, /root or /boot\" no_leak /etc /root /boot"]))
+        # The tester's show names the hash's kind, never the hash.
+        show = QTEXT[QTEXT.index('checkv "the user tester'):QTEXT.index("pwf() {")]
+        self.assertIn('echo "$u: $k (from $f)"', show)
+        self.assertNotRegex(show, r'echo[^;]*\$p\b')
+
+
 if __name__ == "__main__":
     unittest.main()

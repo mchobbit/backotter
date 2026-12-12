@@ -40,7 +40,8 @@
 #            (EFI/BOOT/BOOTX64.EFI, Ubuntu's signed GRUB, prefix
 #            /EFI/ubuntu), the passphrase typed at GRUB and twice more,
 #            until root's SSH answers with the fixed host key; then the boot
-#            finished with no failed unit, and the installer's layout: p1
+#            finished with no failed unit but the image's own
+#            user@<lightdm's UID> (KNOWN_FAILED), and the installer's layout: p1
 #            the ESP (vfat, 512 MiB at 2 MiB) at /boot/efi, p2 LUKS1 (GPT
 #            name rootfs, two key slots: the passphrase and
 #            /crypto_keyfile.bin) holding ext4 rootfs at /, p3 LUKS1 holding
@@ -52,7 +53,8 @@
 #            GRUB_ENABLE_CRYPTODISK=y; EFI/Linux_Lite's GRUB and its
 #            grub.cfg copied to EFI/ubuntu, EFI/BOOT/BOOTX64.EFI GRUB; the
 #            keyboard files (vconsole.conf still the image's link, no
-#            KEYMAP=); the locale (LANG en_US, LC_* fr_FR); LightDM (xfce, no autologin) enabled, the
+#            KEYMAP=); the locale (LANG en_US, LC_* fr_FR, LANGUAGE
+#            en_US:en, both built); LightDM (xfce, no autologin) enabled, the
 #            graphical target, NetworkManager; no installer package; the
 #            mirror's ubuntu.sources immutable; the user tester; ssh.socket
 #            and avahi enabled; the os-prober drop-in gone.  Then
@@ -69,9 +71,13 @@
 #                      no file of /etc, /root, /var/log or /boot
 #
 # The later boots each check again that the boot finished with no failed
-# unit, / on /dev/mapper/luks-<UUID>, GRUB asked on the console, and the
-# firmware booted its NVMe entry.  Keys typed after the volumes opened land
-# in LightDM's greeter (a failed login, logged without the text).
+# unit (but the image's own), / on /dev/mapper/luks-<UUID>, GRUB asked on the
+# console, and the firmware booted its NVMe entry.  Keys typed after the
+# volumes opened land in LightDM's greeter (a failed login, logged without
+# the text).  Every booted boot leaves its warnings (journalctl -b -p
+# warning, the last 400 lines) and its failed units' status in WORK_DIR, and
+# a failed check prints what it found ("found:" lines; never the passphrase,
+# a key or a password hash).
 #
 # The caller runs it under a reservation (docs/design/linuxlite.md,
 # "Rehearsal"): it cannot tell.  DISK_DIR=DIR (the run's own) puts the NVMe
@@ -100,6 +106,46 @@ export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "linuxlite-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+# found SHOW: what a failed check found, so a failure needs no disk
+# forensics.  SHOW is a command run as root on the guest, or, with a leading
+# "@", here (bash -c); at most 30 lines, indented, any line holding the
+# passphrase dropped.  SHOWs print values, never a key or a password hash.
+found() {
+    local s=$1
+    { if [[ $s == @* ]]; then bash -c "${s#@}"; else ON_TIMEOUT=120 on root "$s"; fi; } 2>&1 |
+        grep -avF -f "$PASS" | head -n 30 | sed 's/^/        found: /' || true
+}
+# checkv NAME SHOW CMD...: check, and when it fails, found SHOW.
+checkv() {
+    local name=$1 show=$2; shift 2
+    if "$@"; then echo "  ok    $name"; else echo "  FAIL  $name"; fails+=("$name"); found "$show"; fi
+}
+# KNOWN_FAILED (run as root on the guest): the one failed unit the image
+# itself makes on every boot (docs/design/linuxlite.md, "The image"), printed
+# as `systemctl --failed --plain --no-legend` prints it, and only while its
+# cause holds: LightDM's greeter user lightdm says "x" in /etc/passwd and the
+# image has no /etc/shadow, so pam_unix's account step (unix_chkpwd: "could
+# not obtain user info") refuses systemd-user's PAM session and
+# user@<lightdm's UID>.service fails; the journal must say so.  Any other
+# failed unit, or this one for another reason, still fails the boot.
+KNOWN_FAILED='u=$(id -u lightdm) && test "$(getent passwd lightdm | cut -d: -f2)" = x && test ! -e /etc/shadow &&
+    journalctl -b -o cat | grep -qx "user@$u.service: Failed to set up PAM session: Operation not permitted" &&
+    echo "user@$u.service loaded failed failed User Manager for UID $u"'
+# other_failed FAILED KNOWN: FAILED's lines (systemctl --failed's) but those
+# exactly in KNOWN.
+other_failed() { grep -vxF -f "$2" "$1" || true; }
+# want_locale_conf: /etc/locale.conf (and so /etc/default/locale, the
+# image's link to it) as the installer leaves it: localecfg's LANG and the
+# nine LC_* in key order, then the LANGUAGE chain that Linux Lite's
+# calamares-write-language-chain.sh (shellprocess) appends, from LANG.
+want_locale_conf() {
+    local k
+    echo LANG=en_US.UTF-8
+    for k in LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_MONETARY LC_NAME LC_NUMERIC LC_PAPER LC_TELEPHONE LC_TIME; do
+        echo "$k=fr_FR.UTF-8"
+    done
+    echo LANGUAGE=en_US:en
+}
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
@@ -355,7 +401,7 @@ uuid= suuid=
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
     on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
-    check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
+    checkv "the drive mounts on the installed system" "findmnt $B; lsblk -o NAME,LABEL,FSTYPE,SIZE" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
     check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
@@ -367,38 +413,52 @@ adopt() {
     set -e
     echo "  bs1-adopt: exit $rc (adopt.log)"
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
-    check "bs1-adopt passes" test "$rc" = 0
+    checkv "bs1-adopt passes" "@echo 'exit $rc'; tail -n 15 '$W/adopt.log'" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    check "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    checkv "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" "@cat '$W/$n-sshd.txt'" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
-    check "the record: family A (attended), initramfs-tools, no volume, GRUB's reason first" grep -qE "$(want_family_a)" "$W/luks-record.txt"
+    checkv "the record: family A (attended), initramfs-tools, no volume, GRUB's reason first" "@cat '$W/luks-record.txt'" grep -qE "$(want_family_a)" "$W/luks-record.txt"
     on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
-    check "crypttab as the installer wrote it (bs1-adopt left it alone)" cmp -s "$W/crypttab.installed" "$W/crypttab.adopted"
+    checkv "crypttab as the installer wrote it (bs1-adopt left it alone)" "@diff '$W/crypttab.installed' '$W/crypttab.adopted'" cmp -s "$W/crypttab.installed" "$W/crypttab.adopted"
     on root "$ADOPT_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
     rc=$?
     set -e
     on root "$ADOPT_FILES" >"$W/adopt-files-2.txt" || true
-    check "a second bs1-adopt passes and changes nothing" sh -c "test $rc = 0 && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
-    check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
+    checkv "a second bs1-adopt passes and changes nothing" "@echo 'exit $rc'; diff '$W/adopt-files.txt' '$W/adopt-files-2.txt'; tail -n 10 '$W/adopt-2.log'" sh -c "test $rc = 0 && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+    checkv "the passphrase is in neither adopt log" "@grep -laF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
 }
 
-# booted NAME: a boot's checks (facts in WORK_DIR/NAME-facts.txt).
+# booted NAME: a boot's checks (facts in WORK_DIR/NAME-facts.txt; the boot's
+# warnings in NAME-journal-warnings.txt, its failed units' status in
+# NAME-failed-status.txt).
 booted() {
     local n=$1 cur
     ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
+    on root "$KNOWN_FAILED" >"$W/$n-failed-known.txt" 2>/dev/null || true
+    other_failed "$W/$n-failed.txt" "$W/$n-failed-known.txt" >"$W/$n-failed-other.txt"
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; swapon --show; cat /etc/crypttab /proc/cmdline;
              journalctl -b -o cat | grep -iE "passphrase|cryptsetup|cryptroot|resume" | head -n 20' >"$W/$n-facts.txt" 2>&1 || true
+    on root 'journalctl -b -p warning -o short-monotonic --no-pager | tail -n 400' 2>&1 | grep -avF -f "$PASS" >"$W/$n-journal-warnings.txt" || true
+    on root 'systemctl --failed --no-pager; for u in $(systemctl --failed --no-legend --plain | cut -d" " -f1); do echo; systemctl status --no-pager -n 20 "$u"; done' 2>&1 |
+        grep -avF -f "$PASS" >"$W/$n-failed-status.txt" || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
-    check "/ is on /dev/mapper/luks-$uuid" on root "findmnt -no SOURCE / | grep -qx '/dev/mapper/luks-$uuid'"
-    check "GRUB asked for the passphrase on the console" grep -qaiE 'enter passphrase for' "$W/console-$n.log"
-    check "the passphrase isn't on the console" sh -c "! grep -qaF -f '$PASS' '$W/console-$n.log'"
+    [[ ! -s $W/$n-failed-known.txt ]] ||
+        echo "  known $(tr '\n' ' ' <"$W/$n-failed-known.txt")(the image's: lightdm says x in /etc/passwd, no /etc/shadow; docs/design/linuxlite.md)"
+    checkv "no unit failed (but the image's user@<lightdm>): $(tr '\n' ' ' <"$W/$n-failed-other.txt")" \
+        "@cat '$W/$n-failed-status.txt'" test ! -s "$W/$n-failed-other.txt"
+    checkv "/ is on /dev/mapper/luks-$uuid" 'findmnt -no SOURCE,FSTYPE /' \
+        on root "findmnt -no SOURCE / | grep -qx '/dev/mapper/luks-$uuid'"
+    checkv "GRUB asked for the passphrase on the console" "@tail -n 8 '$W/console-$n.log'" \
+        grep -qaiE 'enter passphrase for' "$W/console-$n.log"
+    checkv "the passphrase isn't on the console" "@echo \"\$(grep -caF -f '$PASS' '$W/console-$n.log') line(s) of console-$n.log hold it\"" \
+        sh -c "! grep -qaF -f '$PASS' '$W/console-$n.log'"
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
-    check "the firmware booted Boot$cur, its own NVMe entry (no Linux_Lite entry in NVRAM)" \
+    checkv "the firmware booted Boot$cur, its own NVMe entry (no Linux_Lite entry in NVRAM)" \
+        "@echo 'BootCurrent: $cur'; grep -E '^Boot' '$W/$n-facts.txt'" \
         sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'nvme' && ! grep -qi 'Linux_Lite' '$W/$n-facts.txt'"
 }
 
@@ -422,20 +482,27 @@ if ((${#fails[@]} == 0)); then
                  cat /proc/cmdline; lsattr /etc/apt/sources.list.d/ubuntu.sources; cat /etc/vconsole.conf /etc/default/keyboard;
                  grep -vE "^\s*(#|$)" /etc/lightdm/lightdm.conf; mokutil --sb-state; id tester' >"$W/linuxlite-facts-2.txt" 2>&1 || true
         cat "$W/linuxlite-facts-2.txt" >>"$W/linuxlite-facts.txt"
-        check "os-release says Linux Lite 8.2 on Ubuntu 26.04" sh -c "grep -qx 'PRETTY_NAME=\"Linux Lite 8.2\"' '$W/linuxlite-facts.txt' && grep -qx 'VERSION_ID=\"26.04\"' '$W/linuxlite-facts.txt'"
-        check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
-        check "ssh.socket and avahi are enabled" on root 'systemctl is-enabled -q ssh.socket && systemctl is-enabled -q avahi-daemon.service'
-        check "the ESP: p1, vfat, 512 MiB at 2 MiB, at /boot/efi" \
+        checkv "os-release says Linux Lite 8.2 on Ubuntu 26.04" 'grep -E "^(PRETTY_NAME|VERSION_ID)=" /usr/lib/os-release' sh -c "grep -qx 'PRETTY_NAME=\"Linux Lite 8.2\"' '$W/linuxlite-facts.txt' && grep -qx 'VERSION_ID=\"26.04\"' '$W/linuxlite-facts.txt'"
+        checkv "hostname is $HOST" 'cat /proc/sys/kernel/hostname /etc/hostname' test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
+        checkv "ssh.socket and avahi are enabled" 'for u in ssh.socket avahi-daemon.service; do echo "$u $(systemctl is-enabled $u)"; done' on root 'systemctl is-enabled -q ssh.socket && systemctl is-enabled -q avahi-daemon.service'
+        checkv "the ESP: p1, vfat, 512 MiB at 2 MiB, at /boot/efi" \
+            'findmnt -no SOURCE,FSTYPE /boot/efi; echo "p1 start $(cat /sys/class/block/nvme0n1p1/start) size $(cat /sys/class/block/nvme0n1p1/size) type $(lsblk -dno PARTTYPE /dev/nvme0n1p1)"' \
             on root 'test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 && test "$(findmnt -no FSTYPE /boot/efi)" = vfat &&
                      test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 1048576 &&
                      test "$(lsblk -dno PARTTYPE /dev/nvme0n1p1)" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
-        check "/ is ext4 rootfs on luks-<UUID>: p2, LUKS1, GPT name rootfs, two key slots, one /crypto_keyfile.bin's" \
+        checkv "/ is ext4 rootfs on luks-<UUID>: p2, LUKS1, GPT name rootfs, two key slots, one /crypto_keyfile.bin's" \
+            "d=/dev/nvme0n1p2; findmnt -no SOURCE,FSTYPE /; echo \"label \$(blkid -s LABEL -o value /dev/mapper/luks-$uuid) partlabel \$(lsblk -dno PARTLABEL \$d) type \$(lsblk -dno PARTTYPE \$d)\";
+             cryptsetup luksDump \$d | grep -E '^(Version|Key Slot)'; stat -c '%a %s %n' /crypto_keyfile.bin;
+             cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin \$d && echo 'the key file opens p2' || echo 'the key file does not open p2'" \
             on root "d=/dev/nvme0n1p2; test \"\$(findmnt -no FSTYPE /)\" = ext4 && test \"\$(blkid -s LABEL -o value /dev/mapper/luks-$uuid)\" = rootfs &&
                      test \"\$(lsblk -dno PARTLABEL \$d)\" = rootfs && test \"\$(lsblk -dno PARTTYPE \$d)\" = 0fc63daf-8483-4772-8e79-3d69d8477de4 &&
                      test \"\$(cryptsetup luksDump \$d | sed -n 's/^Version:\s*//p')\" = 1 &&
                      test \"\$(cryptsetup luksDump \$d | grep -c '^Key Slot [0-7]: ENABLED')\" = 2 &&
                      cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin \$d && test \"\$(stat -c %a.%s /crypto_keyfile.bin)\" = 600.2048"
-        check "the swap: p3, LUKS1 (two key slots), label swap, in use, from p2's end to the disk's last sector less 67" \
+        checkv "the swap: p3, LUKS1 (two key slots), label swap, in use, from p2's end to the disk's last sector less 67" \
+            "d=/dev/nvme0n1p3; echo 'luks-$suuid'; cryptsetup luksDump \$d | grep -E '^(Version|Key Slot)'; blkid /dev/mapper/luks-$suuid;
+             echo \"partlabel '\$(lsblk -dno PARTLABEL \$d)'\"; swapon --show; for p in nvme0n1p2 nvme0n1p3; do echo \"\$p start \$(cat /sys/class/block/\$p/start) size \$(cat /sys/class/block/\$p/size)\"; done;
+             echo \"disk size \$(cat /sys/block/nvme0n1/size)\"" \
             on root "d=/dev/nvme0n1p3; m=/dev/mapper/luks-$suuid; test -n '$suuid' &&
                      test \"\$(cryptsetup luksDump \$d | sed -n 's/^Version:\s*//p')\" = 1 &&
                      test \"\$(cryptsetup luksDump \$d | grep -c '^Key Slot [0-7]: ENABLED')\" = 2 &&
@@ -444,48 +511,71 @@ if ((${#fails[@]} == 0)); then
                      swapon --show=NAME --noheadings --raw | xargs -r -n1 readlink -f | grep -qx \"\$(readlink -f \$m)\" &&
                      s2=\$(cat /sys/class/block/nvme0n1p2/start) z2=\$(cat /sys/class/block/nvme0n1p2/size) s3=\$(cat /sys/class/block/nvme0n1p3/start) z3=\$(cat /sys/class/block/nvme0n1p3/size) &&
                      test \$((s2 + z2)) = \$s3 && test \$((s3 + z3)) = \$((\$(cat /sys/block/nvme0n1/size) - 66))"
-        check "fstab: the ESP by UUID (2), / and the swap by mapper, defaults, /tmp tmpfs (NVMe: an SSD)" \
+        checkv "fstab: the ESP by UUID (2), / and the swap by mapper, defaults, /tmp tmpfs (NVMe: an SSD)" \
+            'grep -v "^#" /etc/fstab' \
             on root "grep -qE '^UUID=\S+ +/boot/efi +vfat +defaults +0 2\$' /etc/fstab &&
                      grep -qE '^/dev/mapper/luks-$uuid +/ +ext4 +defaults +0 1\$' /etc/fstab &&
                      grep -qE '^/dev/mapper/luks-$suuid +swap +swap +defaults +0 0\$' /etc/fstab &&
                      grep -qE '^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0\$' /etc/fstab"
-        check "crypttab: luks-<UUID> UUID=<UUID> none luks for / and the swap, nothing else" \
+        checkv "crypttab: luks-<UUID> UUID=<UUID> none luks for / and the swap, nothing else" \
+            'grep -v "^#" /etc/crypttab' \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 2 && grep -qE '^luks-$uuid +UUID=$uuid +none luks\$' /etc/crypttab &&
                      grep -qE '^luks-$suuid +UUID=$suuid +none luks\$' /etc/crypttab"
-        check "openswap.conf: luksopenswaphookcfg's five lines" \
+        checkv "openswap.conf: luksopenswaphookcfg's five lines" \
+            'cat /etc/openswap.conf' \
             on root "test \"\$(cat /etc/openswap.conf)\" = \"\$(printf 'swap_device=/dev/disk/by-uuid/%s\ncrypt_swap_name=luks-%s\nkeyfile_device=/dev/mapper/luks-%s\nkeyfile_filename=crypto_keyfile.bin\n# keyfile_device_mount_options' $suuid $suuid $uuid)\""
-        check "the initramfs: cryptroot's crypttab names / and the swap, the encrypt_hook's key file and crypttab" \
+        checkv "the initramfs: cryptroot's crypttab names / and the swap, the encrypt_hook's key file and crypttab" \
+            'i=/boot/initrd.img-$(uname -r); ls -l $i /usr/share/initramfs-tools/hooks/encrypt_hook; lsinitramfs $i | grep -E "crypto_keyfile.bin|etc/crypttab|cryptroot";
+             d=$(mktemp -d) && unmkinitramfs $i $d && find $d -path "*/cryptroot/crypttab" -exec cat {} +; rm -rf $d' \
             on root "i=/boot/initrd.img-\$(uname -r); lsinitramfs \$i | sed 's|^\./||' | grep -qx crypto_keyfile.bin &&
                      lsinitramfs \$i | sed 's|^\./||' | grep -qx etc/crypttab && test -x /usr/share/initramfs-tools/hooks/encrypt_hook &&
                      d=\$(mktemp -d) && unmkinitramfs \$i \$d && t=\$(find \$d -path '*/cryptroot/crypttab' -exec cat {} +); rm -rf \$d;
                      grep -qE '^luks-$uuid [^ ]+ none' <<<\"\$t\" && grep -qE '^luks-$suuid [^ ]+ none' <<<\"\$t\""
-        check "GRUB: quiet cryptdevice= root= splash resume= on the command line, GRUB_ENABLE_CRYPTODISK=y, GRUB_DISTRIBUTOR 'Linux Lite'" \
+        checkv "GRUB: quiet cryptdevice= root= splash resume= on the command line, GRUB_ENABLE_CRYPTODISK=y, GRUB_DISTRIBUTOR 'Linux Lite'" \
+            'grep -E "^GRUB_(CMDLINE_LINUX_DEFAULT|ENABLE_CRYPTODISK|DISTRIBUTOR)=" /etc/default/grub;
+             echo "grub.cfg: $(grep -cE "^\s*cryptomount -u " /boot/grub/grub.cfg) cryptomount -u line(s), $(grep -c "(on /dev/" /boot/grub/grub.cfg) os-prober line(s)"' \
             on root "grep -qx \"GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=UUID=$uuid:luks-$uuid root=/dev/mapper/luks-$uuid splash resume=/dev/mapper/luks-$suuid'\" /etc/default/grub &&
                      grep -qx GRUB_ENABLE_CRYPTODISK=y /etc/default/grub && grep -qx \"GRUB_DISTRIBUTOR='Linux Lite'\" /etc/default/grub &&
                      grep -qE '^\s*cryptomount -u ' /boot/grub/grub.cfg && ! grep -q '(on /dev/' /boot/grub/grub.cfg"
-        check "the ESP: EFI/Linux_Lite's GRUB, its grub.cfg also in EFI/ubuntu; EFI/BOOT/BOOTX64.EFI is GRUB (installEFIFallback)" \
+        checkv "the ESP: EFI/Linux_Lite's GRUB, its grub.cfg also in EFI/ubuntu; EFI/BOOT/BOOTX64.EFI is GRUB (installEFIFallback)" \
+            'e=/boot/efi/EFI; find /boot/efi -type f | sort; cmp $e/Linux_Lite/grub.cfg $e/ubuntu/grub.cfg && echo "the two grub.cfg: the same";
+             f=$(find $e -maxdepth 2 -iname bootx64.efi | head -n 1); cmp $e/Linux_Lite/grubx64.efi "$f" && echo "$f: Linux_Lite/grubx64.efi"' \
             on root 'e=/boot/efi/EFI; test -s $e/Linux_Lite/grubx64.efi && cmp -s $e/Linux_Lite/grub.cfg $e/ubuntu/grub.cfg &&
                      f=$(find $e -maxdepth 2 -iname bootx64.efi | head -n 1) && test -n "$f" && cmp -s $e/Linux_Lite/grubx64.efi "$f"'
-        check "the keyboard: vconsole.conf still the link to default/keyboard (no KEYMAP=), /etc/default/keyboard and 00-keyboard.conf us" \
+        checkv "the keyboard: vconsole.conf still the link to default/keyboard (no KEYMAP=), /etc/default/keyboard and 00-keyboard.conf us" \
+            'ls -l /etc/vconsole.conf; grep -E "^(KEYMAP|XKB)" /etc/vconsole.conf /etc/default/keyboard; grep -i xkb /etc/X11/xorg.conf.d/00-keyboard.conf' \
             on root 'test "$(readlink /etc/vconsole.conf)" = default/keyboard && ! grep -q "^KEYMAP=" /etc/vconsole.conf && grep -qx "XKBLAYOUT=\"us\"" /etc/default/keyboard &&
                      ! grep -q XKBOPTIONS /etc/default/keyboard && grep -q "Option \"XkbLayout\" \"us\"" /etc/X11/xorg.conf.d/00-keyboard.conf'
-        check "the locale: LANG en_US.UTF-8, every LC_* fr_FR.UTF-8 (default/locale the link), both built by locale-gen" \
-            on root 'test "$(readlink /etc/default/locale)" = ../locale.conf && grep -qx LANG=en_US.UTF-8 /etc/locale.conf &&
-                     test "$(grep -c "^LC_[A-Z]*=fr_FR.UTF-8\$" /etc/locale.conf)" = 9 && test "$(wc -l </etc/locale.conf)" = 10 &&
-                     locale -a | grep -qx en_US.utf8 && locale -a | grep -qx fr_FR.utf8'
-        check "LightDM: [Seat:*] first, user-session=xfce, no autologin user; enabled, the graphical target, NetworkManager" \
+        # localecfg's LANG and nine LC_*, then the LANGUAGE line that
+        # shellprocess's calamares-write-language-chain.sh appends: eleven.
+        want_locale_conf >"$W/linuxlite-locale.want"
+        on root 'cat /etc/locale.conf' >"$W/linuxlite-locale.conf" 2>&1 || true
+        checkv "locale.conf: LANG en_US.UTF-8, every LC_* fr_FR.UTF-8 in key order, then LANGUAGE=en_US:en (calamares-write-language-chain.sh)" \
+            "@diff '$W/linuxlite-locale.want' '$W/linuxlite-locale.conf'" \
+            cmp -s "$W/linuxlite-locale.want" "$W/linuxlite-locale.conf"
+        checkv "the locale: /etc/default/locale the image's link to it; en_US and fr_FR built by locale-gen" \
+            'ls -l /etc/default/locale; grep -vE "^\s*(#|$)" /etc/locale.gen; locale -a | grep -E "^(en_US|fr_FR)"' \
+            on root 'test "$(readlink /etc/default/locale)" = ../locale.conf && locale -a | grep -qx en_US.utf8 && locale -a | grep -qx fr_FR.utf8'
+        checkv "LightDM: [Seat:*] first, user-session=xfce, no autologin user; enabled, the graphical target, NetworkManager" \
+            'head -n 1 /etc/lightdm/lightdm.conf; grep -E "^(user-session|autologin-user)=" /etc/lightdm/lightdm.conf;
+             for u in lightdm.service NetworkManager.service; do echo "$u $(systemctl is-enabled $u)"; done; systemctl get-default' \
             on root 'test "$(head -n 1 /etc/lightdm/lightdm.conf)" = "[Seat:*]" && grep -qx user-session=xfce /etc/lightdm/lightdm.conf &&
                      ! grep -qE "^autologin-user=" /etc/lightdm/lightdm.conf && systemctl is-enabled -q lightdm.service &&
                      test "$(systemctl get-default)" = graphical.target && systemctl is-enabled -q NetworkManager.service'
-        check "no installer left: no calamares packages, no calamares.desktop, no ubiquity" \
+        checkv "no installer left: no calamares packages, no calamares.desktop, no ubiquity" \
+            'dpkg-query -W -f "\${db:Status-Status} \${Package}\n" calamares calamares-settings-linuxlite ubiquity; ls -l /usr/share/applications/calamares.desktop' \
             on root '! dpkg-query -W -f "\${db:Status-Status} \${Package}\n" calamares calamares-settings-linuxlite ubiquity 2>/dev/null | grep -q "^installed " &&
                      test ! -e /usr/share/applications/calamares.desktop'
-        check "choose-apt-mirror.sh's ubuntu.sources, immutable" on root 'lsattr /etc/apt/sources.list.d/ubuntu.sources | cut -d" " -f1 | grep -q i'
-        check "the build's os-prober drop-in and policy-rc.d are gone" on root 'test ! -e /etc/default/grub.d/zz-bko-build-no-os-prober.cfg && test ! -e /usr/sbin/policy-rc.d'
+        checkv "choose-apt-mirror.sh's ubuntu.sources, immutable" 'lsattr /etc/apt/sources.list.d/ubuntu.sources' on root 'lsattr /etc/apt/sources.list.d/ubuntu.sources | cut -d" " -f1 | grep -q i'
+        checkv "the build's os-prober drop-in and policy-rc.d are gone" 'ls -l /etc/default/grub.d/zz-bko-build-no-os-prober.cfg /usr/sbin/policy-rc.d' on root 'test ! -e /etc/default/grub.d/zz-bko-build-no-os-prober.cfg && test ! -e /usr/sbin/policy-rc.d'
         # The image has no /etc/shadow, so the installer's hash is in
         # /etc/passwd; a field of "x" is read from shadow if it has a line
         # (root's "x" with none: no password works, locked).
-        check "the user tester (sudo, sambashare), its password yescrypt and in /root/tester-password (600); root locked" \
+        checkv "the user tester (sudo, sambashare), its password yescrypt and in /root/tester-password (600); root locked" \
+            'id tester; stat -c "%a %U %n" /root/tester-password;
+             for u in tester root; do p=$(getent passwd $u | cut -d: -f2); f=passwd; if [ "$p" = x ] && s=$(getent shadow $u); then p=$(printf "%s\n" "$s" | cut -d: -f2); f=shadow; fi;
+                 case $p in "\$y\$j9T\$"*) k="yescrypt, \$y\$j9T\$" ;; "\$"*) k="another crypt" ;; x) k=x ;; "!"*|"*"*) k=locked ;; "") k=empty ;; *) k=unrecognised ;; esac;
+                 echo "$u: $k (from $f)"; done' \
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && id -nG tester | tr " " "\n" | grep -qx sambashare &&
                      test "$(stat -c %a /root/tester-password)" = 600 &&
                      pwf() { p=$(getent passwd "$1" | cut -d: -f2); if [ "$p" = x ] && s=$(getent shadow "$1"); then p=$(printf "%s\n" "$s" | cut -d: -f2); fi; printf "%s\n" "$p"; } &&

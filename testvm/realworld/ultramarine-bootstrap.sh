@@ -218,6 +218,12 @@ fstab_text() {
 # _adjust_luks_options gives the root's volume.
 crypttab_text() { printf 'luks-%s UUID=%s none discard,x-initrd.attach\n' "$1" "$1"; }
 
+# initrd_crypttab_text LUKS_UUID: that line as host-only dracut 111 copies it
+# into the initramfs (modules.d/70crypt/module-setup.sh): x-initrd.attach
+# makes it keep the line whatever devices it found, and it rewrites the
+# device field UUID=<U> to /dev/disk/by-uuid/<U>, fields one space apart.
+initrd_crypttab_text() { printf 'luks-%s /dev/disk/by-uuid/%s none discard,x-initrd.attach\n' "$1" "$1"; }
+
 # grub_args LUKS_UUID: the kernel arguments Anaconda collects
 # (GRUB_CMDLINE_LINUX): the volume's rd.luks.uuid, then rhgb quiet
 # (Plymouth installed, the console a VT); no crashkernel (kdump off).
@@ -672,9 +678,12 @@ for f in shimx64.efi grubx64.efi; do [[ -s $T/boot/efi/EFI/$EFI_DIR/$f ]] || die
 grep -q "^saved_entry=$mid-$kver\$" "$T/boot/grub2/grubenv" || die "grubenv's saved_entry isn't $mid-$kver"
 initrd_mods=$(in_root lsinitrd -m "/boot/initramfs-$kver.img" 2>/dev/null)
 for m in systemd crypt; do grep -qx "$m" <<<"$initrd_mods" || die "the initramfs has no dracut module $m"; done
-in_root lsinitrd -f etc/crypttab "/boot/initramfs-$kver.img" 2>/dev/null |
-    grep -qE "^luks-${LUKS_UUID}[[:space:]]+UUID=${LUKS_UUID}[[:space:]]" ||
-    die "the initramfs's /etc/crypttab hasn't the volume's line: it couldn't unlock the root"
+initrd_tab=$(in_root lsinitrd -f etc/crypttab "/boot/initramfs-$kver.img" 2>"$W/lsinitrd.err") ||
+    die "lsinitrd can't read the initramfs's /etc/crypttab: $(head -n 3 "$W/lsinitrd.err")"
+if [[ $(grep -cv '^$' <<<"$initrd_tab") != 1 ]] || ! grep -qxF "$(initrd_crypttab_text "$LUKS_UUID")" <<<"$initrd_tab"; then
+    awk '{ print "    initramfs crypttab: " $0 }' <<<"$initrd_tab" >&2
+    die "the initramfs's /etc/crypttab isn't dracut's copy of the volume's line: it couldn't unlock the root"
+fi
 initrd_list=$(in_root lsinitrd "/boot/initramfs-$kver.img" 2>/dev/null) || die "lsinitrd can't list /boot/initramfs-$kver.img"
 ! grep -qE '(^|[[:space:]])(\./)?crypto_keyfile\.bin$' <<<"$initrd_list" || die "the initramfs has a crypto_keyfile.bin"
 partuuid=$(blkid -s PARTUUID -o value "$ESP")

@@ -124,6 +124,8 @@ LK_ITH_HOOK=/etc/initramfs-tools/hooks/backshot1
 LK_CRYPTDISKS="/etc/init.d/cryptdisks-early /etc/init.d/cryptdisks"
 LK_CRYPTDISKS_DEFAULT=/etc/default/cryptdisks
 LK_IMG_DIRS="/boot /efi /boot/efi"
+# dracut's library directory, for its skipcpio (lk_dracut_bsd).
+LK_DRACUT_LIB=/usr/lib/dracut
 # Family S on mkinitcpio's unified kernel images: its presets, the files it
 # bakes the command line from (the first of LK_UKI_FILES, then every *.conf
 # under LK_UKI_DROPIN; the first is the one adopt may rewrite), and the EFI
@@ -294,17 +296,104 @@ lk_images() {
 lk_list() {
     case $1 in
     mkinitcpio) lsinitcpio "$2" ;;
-    dracut) lsinitrd "$2" | sed -E 's/ -> .*//; s/.* //' ;;
+    dracut) lk_dracut_ls "$2" ;;
     initramfs-tools) lsinitramfs "$2" ;;
     booster) booster ls "$2" | sed -E 's/ -> .*//; s|/$||; s|^/||' ;;
     esac 2>/dev/null | sed 's|^\./||'
+}
+
+# dracut's images.  lsinitrd reads them with GNU cpio (or 3cpio, which it
+# prefers): its version, -m's modules.txt, -f's files and the image's
+# command line come out with `cpio --extract --to-stdout`.  OpenMandriva's
+# cpio is libarchive's bsdcpio, which has no --to-stdout ("Option
+# --to-stdout is not supported"), so there lsinitrd lists the files but
+# reads none and exits non-zero (2026-12-11).  Where cpio is bsdcpio and
+# there's no 3cpio, the image is read as lsinitrd reads it, with
+# libarchive's bsdtar: an early cpio (uncompressed, with early_cpio or
+# microcode in it) first, then, past it (dracut's skipcpio), the main
+# archive, whatever its compression.  Elsewhere lsinitrd, as before.
+
+# lk_dracut_bsd: lsinitrd can't read images here (bsdcpio, no 3cpio).
+lk_dracut_bsd() {
+    command -v 3cpio >/dev/null 2>&1 && return 1
+    case $(cpio --version 2>/dev/null) in bsdcpio*) return 0 ;; esac
+    return 1
+}
+
+# lk_dracut_early IMAGE: LK_DRACUT_SKIP, dracut's skipcpio when the image
+# starts with an early cpio (early_cpio or microcode in it), else empty, and
+# LK_DRACUT_EARLY, that cpio's names.
+lk_dracut_early() {
+    local s
+    LK_DRACUT_SKIP='' LK_DRACUT_EARLY=''
+    [[ $(head -c 6 -- "$1" 2>/dev/null | tr -d '\000') == 07070[12] ]] || return 0
+    LK_DRACUT_EARLY=$(bsdtar -tf "$1" 2>/dev/null) || { lk_err "bsdtar can't read $1"; return 1; }
+    if ! grep -Eqx '(\./)?(early_cpio|kernel/[^/]+/microcode/[^/]+\.bin)' <<<"$LK_DRACUT_EARLY"; then
+        LK_DRACUT_EARLY=''
+        return 0
+    fi
+    for s in "$LK_DRACUT_LIB/src/skipcpio/skipcpio" "$LK_DRACUT_LIB/skipcpio"; do
+        [[ -x $s ]] && { LK_DRACUT_SKIP=$s; return 0; }
+    done
+    lk_err "$1 starts with an early cpio, but there's no $LK_DRACUT_LIB/skipcpio to read past it"
+    return 1
+}
+
+# lk_dracut_main IMAGE: after lk_dracut_early, the main archive (still
+# compressed).
+lk_dracut_main() {
+    if [[ -n $LK_DRACUT_SKIP ]]; then "$LK_DRACUT_SKIP" "$1"; else cat -- "$1"; fi
+}
+
+# lk_dracut_ls IMAGE: the image's paths (lsinitrd's listing's last field).
+lk_dracut_ls() {
+    local main
+    if ! lk_dracut_bsd; then
+        lsinitrd "$1" | sed -E 's/ -> .*//; s/.* //'
+        return
+    fi
+    lk_dracut_early "$1" || return 1
+    main=$(lk_dracut_main "$1" | bsdtar -tf -) || { lk_err "bsdtar can't list $1"; return 1; }
+    [[ -z $LK_DRACUT_EARLY ]] || printf '%s\n' "$LK_DRACUT_EARLY"
+    printf '%s\n' "$main"
+}
+
+# lk_dracut_cat FILE IMAGE: FILE's bytes from the image (lsinitrd -f; the
+# main archive's, where dracut puts what it reads).
+lk_dracut_cat() {
+    if ! lk_dracut_bsd; then
+        lsinitrd -f "$1" "$2"
+        return
+    fi
+    lk_dracut_early "$2" || return 1
+    lk_dracut_main "$2" | bsdtar -xOf - "$1"
+}
+
+# lk_dracut_modules IMAGE: the image's dracut modules, one a line (lsinitrd
+# -m, whose own lines name no module).
+lk_dracut_modules() {
+    local list d
+    if ! lk_dracut_bsd; then
+        lsinitrd -m "$1"
+        return
+    fi
+    lk_dracut_early "$1" || return 1
+    list=$(lk_dracut_main "$1" | bsdtar -tf -) || { lk_err "bsdtar can't list $1"; return 1; }
+    for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do
+        if grep -Eqx "(\./)?$d/modules\.txt" <<<"$list"; then
+            lk_dracut_main "$1" | bsdtar -xOf - "$d/modules.txt"
+            return
+        fi
+    done
+    lk_err "$1 has no dracut modules.txt"
+    return 1
 }
 
 # lk_crypttab_in GENERATOR IMAGE: the image's /etc/crypttab.
 lk_crypttab_in() {
     local tmp rc=0
     case $1 in
-    dracut) lsinitrd -f etc/crypttab "$2" 2>/dev/null ;;
+    dracut) lk_dracut_cat etc/crypttab "$2" 2>/dev/null ;;
     mkinitcpio)
         tmp=$(mktemp -d) || return 1
         (cd "$tmp" && lsinitcpio -x "$2" >/dev/null 2>&1) && cat "$tmp/etc/crypttab" 2>/dev/null || rc=1
@@ -476,7 +565,7 @@ lk_mkinitcpio_conf() {
 lk_dracut_systemd() {
     local img
     if img=$(lk_current_image); then
-        lsinitrd -m "$img" 2>/dev/null | grep -x systemd >/dev/null
+        lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null
         return
     fi
     [[ $init == systemd ]] || return 1
@@ -1959,10 +2048,10 @@ lk_check() {
                 grep -Eq "(^|/)hooks/pre-mount/$v\.sh\$" <<<"$list" || { lk_err "$img has no pre-mount hook $v.sh"; bad=1; }
             done
             grep -Eq '(^|/)systemd-cryptsetup$' <<<"$list" || { lk_err "$img has no systemd-cryptsetup"; bad=1; }
-            lsinitrd -m "$img" 2>/dev/null | grep -x systemd >/dev/null || { lk_err "$img has no systemd in it"; bad=1; }
+            lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null || { lk_err "$img has no systemd in it"; bad=1; }
         fi
         if [[ $family == S && -n ${LK_EARLY_S:-} ]]; then
-            [[ $gen != dracut ]] || lsinitrd -m "$img" 2>/dev/null | grep -x systemd >/dev/null ||
+            [[ $gen != dracut ]] || lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null ||
                 { lk_err "$img has no systemd in it"; bad=1; }
             tab=$(lk_crypttab_in "$gen" "$img")
             for v in $LK_EARLY_S; do

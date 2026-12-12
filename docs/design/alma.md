@@ -20,6 +20,10 @@ AlmaLinux 10.3 (x86_64), `AlmaLinux-10.3-x86_64-dvd.iso`:
   almalinux.org/security.
 - The ISO, CHECKSUM and key are kept in `/bkoscratch/rebuild-inputs/alma10/`.
 - The script pins the size and sha256 and checks both before it does anything.
+- The DVD's own metadata: `.treeinfo` carries only the major version
+  (`[release] name = AlmaLinux`, `version = 10`; `[general] arch = x86_64`),
+  which the script checks; `.discinfo` and `media.repo` say `AlmaLinux 10.3`;
+  the volume id is `AlmaLinux-10-3-x86_64-dvd`. The point release is the sha256's.
 
 ## The method: Anaconda, kexec'd from the rescue system
 

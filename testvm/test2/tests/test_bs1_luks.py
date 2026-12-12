@@ -488,6 +488,9 @@ class AdoptZfsKeystore(Tmp):
         # The remade image's listing: BackShot1's hooks only when its module
         # is there and the drop-in asks for it, as dracut would take them.
         rel = str(t).lstrip("/")
+        # GNU cpio, with which lsinitrd reads images (with bsdcpio, macOS's
+        # and OpenMandriva's, bs1-luks reads them with bsdtar instead).
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
         exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
             #!/bin/sh
             [ "$1" = -m ] && {{ printf 'systemd\\nzfs\\n'; exit 0; }}
@@ -2592,7 +2595,9 @@ class AdoptSdbootutil(Tmp):
         exe(self.bin / "bootctl", f'#!/bin/sh\n[ "$1" = --print-boot-path ] && echo "{self.esp}"\n')
         exe(self.bin / "btrfs", f'#!/bin/sh\n[ "$1 $2 $3" = "subvolume show /" ] && cat "{t}/rootsub"\n')
         # lsinitrd: an image's crypttab is its content; dracut's systemd
-        # module; a listing with usb-storage.
+        # module; a listing with usb-storage.  GNU cpio, which lsinitrd
+        # reads with (with bsdcpio bs1-luks reads images with bsdtar).
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
         exe(self.bin / "lsinitrd", textwrap.dedent("""\
             #!/bin/sh
             case "$1" in

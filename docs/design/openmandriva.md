@@ -147,6 +147,14 @@ because luksbootkeyfile made that file before it runs.
   `/boot/efi` already carries an empty `EFI/BOOT` and
   `EFI/openmandriva/grub.efi`, which unpackfs copied, so the case is kept.
   Last, it runs `grub2-mkconfig -o /boot/grub2/grub.cfg`.
+- **The ESP at the end** holds only `EFI/<id>/grubx64.efi` and
+  `EFI/BOOT/bootx64.efi`. `EFI/openmandriva/grub.efi` belongs to grub2-efi
+  (with `grub2-macbless` and `grub2-render-label`), which only calamares
+  requires, and which dnf5's `packages.toml` marks `Dependency`. The
+  packages module's `dnf5 remove calamares` takes it as an unused
+  dependency (`clean_requirements_on_remove=True` in `/etc/dnf/dnf.conf`).
+  grub2, which holds grub2-install and the x86_64-efi modules, is `User`
+  and stays.
 - **At boot.** GRUB asks for the passphrase (cryptodisk: `/boot` is inside
   LUKS1). The initramfs opens the volume from the key file with no second
   prompt.
@@ -167,7 +175,9 @@ shellprocess runs `/usr/sbin/calamares-post-script` in the target, with a
   rehearsal, and goes on the A100
 
 The packages module (dnf5, offline) then removes calamares, console-setup,
-squashfs-tools and distro-release-installer, ignoring failures.
+squashfs-tools and distro-release-installer, one at a time, ignoring
+failures. Each removal also takes the unused dependencies, grub2-efi among
+them (see "Boot").
 
 ## How the script replays the installer
 
@@ -266,7 +276,9 @@ it.
 Last come the checks:
 
 - the passphrase in no file of `/etc`, `/root`, `/boot` or `/var/log`
-- the initramfs holding the key file and crypttab
+- the initramfs holding the key file and crypttab, and dracut's systemd
+  module (read with the target's bsdtar, not lsinitrd: see "The initramfs
+  and bsdcpio")
 - `grubx64.efi` holding `cryptomount -u <UUID>`
 - an NVRAM entry for `\EFI\OpenMandriva_Lx_[GRUB]\grubx64.efi` on the ESP's
   PARTUUID
@@ -337,8 +349,9 @@ Each of these is deliberate:
 ## BackShot1: family A, attended
 
 bs1-adopt finds `dracut`. `lk_current_image` finds `/boot/initrd-$(uname -r).img`
-(Mageia's name), and `lsinitrd -m` lists `systemd`, so this is a family S
-candidate. The root's crypttab line names a key file, `/crypto_keyfile.bin`,
+(Mageia's name), and the image's dracut modules list `systemd` (read with
+bsdtar, as lsinitrd can't read them here: see "The initramfs and
+bsdcpio"), so this is a family S candidate. The root's crypttab line names a key file, `/crypto_keyfile.bin`,
 so the volume is **own**: it opens with no one typing. But GRUB reads
 `/boot` from that LUKS1 volume, and `lk_grub_luks` puts its reason first in
 `unhandled`. `GRUB_DIRS` includes `/boot/grub2`. So the family is **A**:
@@ -400,7 +413,9 @@ The install itself needs no network. There are three boots:
    - LUKS1 with two key slots, the key file opening it
    - fstab (mount.conf's options, discard), crypttab, GRUB's line and
      `/proc/cmdline`
-   - the ESP's files: `bootx64.efi` the same as `grubx64.efi`, no shim
+   - the ESP's files: `bootx64.efi` the same as `grubx64.efi` (by
+     sha256sum: the installed system has no cmp), no shim, no
+     `EFI/openmandriva/grub.efi`, grub2-efi not installed
    - the initramfs (600, with the key file and crypttab)
    - no installer or live session left, and sddm's sessions
    - spice-vdagent kept (QEMU), VirtualBox's guest additions and kpat gone
@@ -411,7 +426,87 @@ The install itself needs no network. There are three boots:
 3. **omv-nodrive:** the disk alone, typed. Checks no failed unit,
    `UNLOCK=attended`, and that the passphrase is in no file.
 
-**Not run yet.** The user said to pause before rehearsing.
+**First run (clementi, 2026-12-11): failed** in the rescue boot, right
+after `dracut -f --kver K`. The target's `lsinitrd` printed
+`cpio: Option --to-stdout is not supported` seven times, and the script
+stopped with no message (set -e on `initrd_list=$(in_root lsinitrd ...)`).
+
+**Second run (clementi, 2026-12-11): two checks failed**, the rest passed.
+The bootstrap ran to its end. The omv boot came from the NVRAM entry, with
+the passphrase typed at GRUB only; the initramfs opened the root with the
+key file, and bs1-adopt gave family A twice. The two failures were the
+rehearsal's own:
+
+- **The ESP check.** It compared the two EFI files with `cmp` in the
+  installed system, which has none (no diffutils): it now compares their
+  sha256sum. And it expected the image's `EFI/openmandriva/grub.efi`, which
+  a real install doesn't keep either: grub2-efi owns it, and goes with
+  calamares (see "Boot"; found with the ISO's own rpmdb and dnf5 state).
+  The check now wants it gone, and grub2-efi not installed. The bootstrap's
+  facts list `rpm -q grub2-efi`.
+- **sshd -T.** OpenMandriva's prints `PermitRootLogin prohibit-password`,
+  in mixed case; the check grepped lower case. It now matches in any case,
+  still the whole line. No other `sshd -T` output is parsed, here or in the
+  backshot1 tools.
+
+sshd -T also printed `Unable to load host key` for the RSA and ECDSA keys.
+That is bs1-adopt's doing, as on every system: it removes them and keeps
+the fixed ed25519 key, and the image's `sshd_config` names all three
+`HostKey`s, so sshd says so and carries on. A real install keeps the ISO's
+three shared keys: sshd-keygen.service only runs when something pulls it
+in, and `sshd@.service` wants an `sshd-keygen.target` the image doesn't
+have. The bootstrap replaces them, as "Then come the BackShot1 additions"
+says; the image's `ssh-keygen -A` (OpenSSH 10.5p1) also makes an
+`ssh_host_mldsa44_ed25519_key`, which no `HostKey` line names.
+
+### The initramfs and bsdcpio
+
+OpenMandriva's `/usr/bin/cpio` is libarchive's bsdcpio (package
+cpio-3.8.9, from libarchive 3.8.9; `/usr/bin/tar` is bsdtar). There is no
+GNU cpio in the image. dracut 112's `lsinitrd` uses GNU cpio (or 3cpio,
+which it prefers, and which the image lacks):
+
+- the listing is `cpio --extract --verbose --quiet --list`. bsdcpio takes
+  it, so the names come out, past the early cpio with dracut's skipcpio.
+- everything else is `cpio --extract --quiet --to-stdout`: the version,
+  the build arguments, `-m`'s `modules.txt`, `-f`'s files, the command
+  line, and the squashfs/erofs images. bsdcpio has no `--to-stdout`, so
+  these print nothing, and lsinitrd exits non-zero.
+
+So on a real install too, `lsinitrd` exits non-zero, `lsinitrd -m` lists
+no module and `lsinitrd -f` prints nothing. dracut itself is not affected:
+it builds the image with bsdcpio (`-o -H newc --null -R 0:0`; names with no
+`./`). With `early_microcode="yes"` there can be an early cpio before the
+main archive, which is zstd.
+
+Checked on clementi with the ISO's own lsinitrd, skipcpio, bsdcpio and
+bsdtar (run from the squashfs through its own loader), on images made the
+way dracut makes them. This reproduces the seven errors.
+
+What changed:
+
+- **openmandriva-bootstrap.sh:** `initrd_read` reads the image as lsinitrd
+  would, with the target's own tools. It checks the first archive with
+  bsdtar; if that has `early_cpio` or microcode, it reads past it with
+  `/usr/lib/dracut/skipcpio`. The main archive is read with bsdtar, which
+  handles zstd. It returns the names, `modules.txt`, or one file. A target
+  with GNU cpio or 3cpio gets lsinitrd. The checks are as strict as before,
+  with the same messages. A failure to read the image now dies with a
+  message.
+- **openmandriva-bootstrap-qemu.sh:** the omv boot's initramfs check and
+  its facts list with `bsdtar -tf` and `skipcpio | bsdtar -tf -`.
+- **backshot1/bs1-luks:** `lk_dracut_ls`, `lk_dracut_cat` and
+  `lk_dracut_modules` are used for dracut's listing, its `etc/crypttab`
+  and its `-m`. Where cpio is bsdcpio and there is no 3cpio, they read
+  with bsdtar the same way (skipcpio from `LK_DRACUT_LIB`). Elsewhere they
+  are lsinitrd, as before. Before this, bs1-adopt found no systemd module
+  here, and so gave dracut's reason ("without its systemd module"). GRUB's
+  reason still replaced it, so the record was the same, family A.
+- **Tests:** `InitrdRead` and `AdoptFamilyABsdcpio` fake a bsdcpio-only
+  target. Their lsinitrd fails as OpenMandriva's does. They use real
+  newc images (an early cpio, then a gzip main archive), and bsdtar (the
+  real one, or a stand-in where there is none). The tests that fake
+  lsinitrd also fake GNU cpio, since macOS's cpio is bsdcpio.
 
 ## Real run (the Thinkpad)
 
@@ -465,6 +560,15 @@ by the post script, as on a real install.
   leaves (and a pass's logs and keys) has no rule yet.
 - **docs/design/bs1-all.md and the backshot1 README:** a row for
   OpenMandriva ROME (attended, family A) once the real run is done.
+- **bko-holt and bsdcpio:** holt runs the target's `lsinitrd`, which can't
+  read files here (see "The initramfs and bsdcpio"). rewrite.rs's image
+  check needs lsinitrd to exit 0, so it fails loudly on every image.
+  commands.rs's `dracut_keep_read` (`DRACUT_EACH_KERNEL`,
+  `DRACUT_ONE_IMAGE`) and `DRACUT_REBUILD_RESUME` find the "dracut modules:"
+  section empty. So they never keep the resume module or its
+  `95resume.conf`, and say nothing. The kernel modules come from the
+  listing, which works. mkinitrd_rh.rs is reached only with Red Hat's
+  mkinitrd installed, which OpenMandriva doesn't have.
 - **bko-holt restore fidelity:** check on the first restore that it gives
   back:
   - the `/crypto_keyfile.bin` key slot, and crypttab naming the key file
@@ -514,7 +618,8 @@ These can only be settled by a rehearsal or a look at a real install:
 - shellcheck 0.10.0 on clementi. The bootstrap gives only notes (SC2015,
   SC2018, SC2019), the same classes as q4os-bootstrap.sh's. The rehearsal
   script gives no findings.
-- The unit tests: 69 tests. On the Mac (bash 3.2, Python 3.14): OK, with 2
+- The unit tests (2026-12-11, after the second run): 86 tests, OK on
+  Bigfoot (bash 5.2), with 1 skipped (Hash). With the bsdcpio tests: 84. Before that: 69 tests. On the Mac (bash 3.2, Python 3.14): OK, with 2
   skipped (AdoptFamilyA, Hash). On clementi (bash 5.2, Python 3.13): OK,
   with 1 skipped (Hash: no libcrypt.so.2 on Debian).
 - The script's settings-check block, run unchanged (with the module and

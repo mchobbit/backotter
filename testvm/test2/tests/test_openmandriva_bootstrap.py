@@ -18,6 +18,7 @@ it for this install (run on a fake root, with bash 4 or later).  No root,
 no disk: the script stops at its root check.  Runs on bash 3.2."""
 
 import ctypes.util
+import gzip
 import os
 import re
 import shutil
@@ -140,6 +141,103 @@ def modern_bash():
 
 
 BASH4 = modern_bash()
+
+
+# dracut's images as OpenMandriva's dracut 112 makes them (with its cpio,
+# bsdcpio): newc, names with no leading ./, an optional early cpio
+# (early_cpio and microcode) before the main archive, compressed (gzip
+# here; OpenMandriva's is zstd, which bsdtar reads the same way).
+def newc(entries):
+    """A newc archive of (name, data or None for a directory)."""
+    out, ino = b"", 1
+    for name, data in entries + [("TRAILER!!!", b"")]:
+        n = name.encode() + b"\0"
+        mode = 0o40755 if data is None else 0o100644
+        data = data or b""
+        if name == "TRAILER!!!":
+            mode = 0
+        h = b"070701" + b"".join(b"%08X" % v for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0))
+        out += h + n + b"\0" * (-(len(h) + len(n)) % 4) + data + b"\0" * (-len(data) % 4)
+        ino += 1
+    return out + b"\0" * (-len(out) % 512)
+
+
+def dracut_image(main, early=True):
+    head = newc([(".", None), ("early_cpio", b"1\n"), ("kernel", None), ("kernel/x86", None),
+                 ("kernel/x86/microcode", None), ("kernel/x86/microcode/GenuineIntel.bin", b"\x01" * 64)]) if early else b""
+    return head + gzip.compress(newc(main), mtime=0)
+
+
+def dracut_main(crypttab, modules="systemd\nsystemd-initrd\ncrypt\nsystemd-cryptsetup\ndm\ndracut-systemd\n", key=True):
+    m = [(".", None), ("etc", None), ("etc/crypttab", crypttab.encode()), ("usr", None), ("usr/lib", None),
+         ("usr/lib/dracut", None), ("usr/lib/dracut/dracut-112-4", b"112-4\n"),
+         ("usr/lib/dracut/modules.txt", modules.encode()),
+         ("usr/lib/modules", None), (f"usr/lib/modules/{KVER}/kernel/drivers/usb/storage/usb-storage.ko.zst", b"ko")]
+    if key:
+        m.insert(1, ("crypto_keyfile.bin", b"\x02" * 2048))
+    return m
+
+
+# Stand-ins where there's no bsdtar (Debian): libarchive's bsdtar -tf
+# FILE|- and -xOf FILE|- NAME... on newc (gzip or not), the first archive
+# only; dracut's skipcpio (past a leading cpio and its zero padding).
+FAKE_BSDTAR = r"""#!/usr/bin/env python3
+import gzip, sys
+a = sys.argv[1:]
+mode, src, names = a[0], a[1], a[2:]
+data = sys.stdin.buffer.read() if src == "-" else open(src, "rb").read()
+if data[:2] == b"\x1f\x8b":
+    data = gzip.decompress(data)
+if data[:6] not in (b"070701", b"070702"):
+    sys.exit("bsdtar: Unrecognized archive format")
+p, found = 0, set()
+while True:
+    h = data[p:p + 110]
+    f = [int(h[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+    size, nsz = f[6], f[11]
+    name = data[p + 110:p + 110 + nsz - 1].decode()
+    p += 110 + nsz
+    p += -p % 4
+    body = data[p:p + size]
+    p += size + (-size % 4)
+    if name == "TRAILER!!!":
+        break
+    n = name[2:] if name.startswith("./") else name
+    if mode == "-tf":
+        print(name)
+    elif n in names:
+        found.add(n)
+        sys.stdout.buffer.write(body)
+rc = 0
+for n in names:
+    if n not in found:
+        print("bsdtar: %s: Not found in archive" % n, file=sys.stderr)
+        rc = 1
+sys.exit(rc)
+"""
+FAKE_SKIPCPIO = r"""#!/usr/bin/env python3
+import sys
+d = open(sys.argv[1], "rb").read()
+p = 0
+if d[:6] == b"070701":
+    p = d.find(b"TRAILER!!!") + 11
+    while p < len(d) and d[p] == 0:
+        p += 1
+sys.stdout.buffer.write(d[p:])
+"""
+# OpenMandriva's lsinitrd with bsdcpio: every --to-stdout fails.
+OM_LSINITRD = "#!/bin/sh\necho 'bsdcpio: Option --to-stdout is not supported' >&2\nexit 2\n"
+BSDCPIO = "#!/bin/sh\necho 'bsdcpio 3.8.9 - libarchive 3.8.9 zlib/1.3.1.zlib-ng liblzma/5.8.4 libzstd/1.5.7'\n"
+GNU_CPIO = "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n"
+
+
+def bsdtar_into(bin_dir):
+    """bin_dir/bsdtar: the real one if there is one (macOS), else the stand-in."""
+    real = shutil.which("bsdtar")
+    if real:
+        os.symlink(real, bin_dir / "bsdtar")
+    else:
+        exe(bin_dir / "bsdtar", FAKE_BSDTAR)
 
 
 class Base(unittest.TestCase):
@@ -813,6 +911,31 @@ class Scripts(unittest.TestCase):
         self.assertIn('echo "mount module: $(fstab_module_disk "$ROOTP") ssd=$ssd: / $ROOT_OPTS, /boot/efi $ESP_OPTS"', TEXT)
         self.assertIn("'^mount module: nvme0n1 ssd=yes: / defaults,noatime,discard,'", QTEXT)
 
+    def test_sshd_T_match_is_case_blind(self):
+        # OpenMandriva's sshd -T prints "PermitRootLogin prohibit-password"
+        # (rehearsal run 2): the check matches in any case, still whole-line.
+        m = re.search(r"check \"sshd -T: [^\"]*\" grep (-q\w*) '([^']*)'", QTEXT)
+        self.assertIsNotNone(m)
+        flags, pat = m.group(1), m.group(2)
+        self.assertIn("i", flags)
+        self.assertIn("x", flags)
+        for line, want in (("PermitRootLogin prohibit-password", 0), ("permitrootlogin without-password", 0),
+                           ("PermitRootLogin yes", 1), ("PermitRootLogin prohibit-password-x", 1)):
+            r = subprocess.run(["grep", flags, pat], input=line + "\n", text=True)
+            self.assertEqual(r.returncode, want, line)
+
+    def test_esp_check_in_target(self):
+        # The installed system has no cmp (no diffutils), and the image's
+        # EFI/openmandriva/grub.efi goes with grub2-efi, which the packages
+        # module's "dnf5 remove calamares" takes as an unused dependency.
+        i = QTEXT.index('check "the ESP: ')
+        block = QTEXT[i:QTEXT.index("\n        check ", i + 1)]
+        self.assertNotRegex(block, r"\bcmp\b")
+        self.assertIn("sha256sum", block)
+        self.assertIn("test ! -e /boot/efi/EFI/openmandriva/grub.efi", block)
+        self.assertIn("! rpm -q grub2-efi", block)
+        self.assertNotIn("test -s /boot/efi/EFI/openmandriva/grub.efi", block)
+
 
 class Guards(unittest.TestCase):
     """The erase's and the writes' guards, as text."""
@@ -1027,6 +1150,114 @@ class RehearsalBs1(unittest.TestCase):
                 self.assertIn("OVMF_CODE_4M.secboot.fd", drives)
 
 
+class InitrdRead(unittest.TestCase):
+    """The dracut step's initramfs checks with the target's own tools: its
+    cpio is bsdcpio, so its lsinitrd reads no file (the first rehearsal):
+    the image is read with bsdtar, past the early cpio with dracut's
+    skipcpio.  A failure dies with a message, not set -e's silence."""
+
+    TAB = f"{MAP} UUID={UUID} /crypto_keyfile.bin luks\n"
+    IMG = f"/boot/initrd-{KVER}.img"
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="omv-initrd-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        self.root = t / "root"
+        self.bin = t / "bin"
+        for d in (self.bin, self.root / "boot", self.root / "usr/lib/dracut"):
+            d.mkdir(parents=True)
+        exe(self.bin / "cpio", BSDCPIO)
+        exe(self.bin / "lsinitrd", OM_LSINITRD)
+        bsdtar_into(self.bin)
+        exe(self.root / "usr/lib/dracut/skipcpio", FAKE_SKIPCPIO)
+        self.img = self.root / self.IMG.lstrip("/")
+
+    def run_sh(self, body):
+        # in_root: the target's paths under T, its tools first in PATH.
+        fake_in_root = ('in_root() { local a=() x; for x in "$@"; do if [[ $x == /* && -e $T$x ]]; then x=$T$x; fi; '
+                        'a+=("$x"); done; PATH="$BIN:$PATH" "${a[@]}"; }\n')
+        script = ("set -euo pipefail\n" + f'T="{self.root}" BIN="{self.bin}" KVER={KVER} MAP={MAP} LUKS_UUID={UUID}\n'
+                  + function("die") + fake_in_root
+                  + "".join(function(f) for f in ("initrd_lsinitrd", "initrd_skip", "initrd_main", "initrd_read")) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout, r.stderr
+
+    def read(self, *args):
+        rc, out, err = self.run_sh("initrd_read " + " ".join(args) + "\n")
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def test_early_and_main(self):
+        self.img.write_bytes(dracut_image(dracut_main(self.TAB)))
+        names = self.read("ls", self.IMG).splitlines()
+        for n in ("early_cpio", "kernel/x86/microcode/GenuineIntel.bin", "crypto_keyfile.bin", "etc/crypttab"):
+            self.assertIn(n, names)
+        self.assertIn("systemd", self.read("modules", self.IMG).splitlines())
+        self.assertEqual(self.read("cat", self.IMG, "etc/crypttab"), self.TAB)
+
+    def test_main_alone_compressed_or_not(self):
+        for data in (dracut_image(dracut_main(self.TAB), early=False), newc(dracut_main(self.TAB))):
+            self.img.write_bytes(data)
+            self.assertIn("crypto_keyfile.bin", self.read("ls", self.IMG).splitlines())
+            self.assertIn("systemd", self.read("modules", self.IMG).splitlines())
+            self.assertEqual(self.read("cat", self.IMG, "etc/crypttab"), self.TAB)
+
+    def test_early_cpio_without_skipcpio(self):
+        self.img.write_bytes(dracut_image(dracut_main(self.TAB)))
+        (self.root / "usr/lib/dracut/skipcpio").unlink()
+        rc, out, err = self.run_sh(f"initrd_read ls {self.IMG}\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no /usr/lib/dracut/skipcpio", err)
+
+    def test_gnu_cpio_keeps_lsinitrd(self):
+        exe(self.bin / "cpio", GNU_CPIO)
+        exe(self.bin / "lsinitrd", '#!/bin/sh\necho "lsinitrd $*"\n')
+        self.assertEqual(self.read("modules", "/boot/i.img"), "lsinitrd -m /boot/i.img\n")
+        self.assertEqual(self.read("cat", "/boot/i.img", "etc/crypttab"), "lsinitrd -f etc/crypttab /boot/i.img\n")
+        self.assertEqual(self.read("ls", "/boot/i.img"), "/boot/i.img\n")
+
+    def step(self):
+        """The dracut step's checks, after dracut -f."""
+        m = re.search(r"^IMG=/boot/initrd-\$KVER\.img\n.*?^    die \"the initramfs's etc/crypttab doesn't open \$MAP with the key file\"\n",
+                      TEXT, re.M | re.S)
+        self.assertIsNotNone(m)
+        self.assertNotIn("lsinitrd", m.group(0))
+        return self.run_sh(m.group(0) + "echo checked\n")
+
+    def test_step_passes(self):
+        self.img.write_bytes(dracut_image(dracut_main(self.TAB)))
+        rc, out, err = self.step()
+        self.assertEqual((rc, out), (0, "checked\n"), err)
+
+    def test_step_dies_with_its_messages(self):
+        for main, msg in ((dracut_main(self.TAB, key=False), "the initramfs has no crypto_keyfile.bin"),
+                          ([e for e in dracut_main(self.TAB) if e[0] != "etc/crypttab"], "the initramfs has no etc/crypttab"),
+                          (dracut_main(self.TAB, modules="crypt\ndm\nsystemd-initrd\n"), "the initramfs has no systemd module"),
+                          ([e for e in dracut_main(self.TAB) if "modules.txt" not in e[0]], "the initramfs has no systemd module"),
+                          (dracut_main(self.TAB.replace("/crypto_keyfile.bin", "none")), "the initramfs's etc/crypttab doesn't open " + MAP)):
+            with self.subTest(msg=msg):
+                self.img.write_bytes(dracut_image(main))
+                rc, out, err = self.step()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("openmandriva-bootstrap: " + msg, err)
+
+    def test_step_dies_when_unreadable(self):
+        for skipcpio in (True, False):
+            with self.subTest(skipcpio=skipcpio):
+                if skipcpio:
+                    self.img.write_bytes(b"070701" + b"0" * 200)
+                else:
+                    (self.root / "usr/lib/dracut/skipcpio").unlink()
+                    self.img.write_bytes(dracut_image(dracut_main(self.TAB)))
+                rc, out, err = self.step()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("openmandriva-bootstrap: the target's tools can't list", err)
+
+    def test_rehearsal_lists_with_bsdtar(self):
+        self.assertNotIn("lsinitrd", QTEXT)
+        self.assertIn('l=$({ bsdtar -tf "$i"; /usr/lib/dracut/skipcpio "$i" | bsdtar -tf -; } 2>/dev/null; :) &&', QTEXT)
+
+
 @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or later")
 class AdoptFamilyA(unittest.TestCase):
     """bs1-luks's luks_adopt on a fake OpenMandriva 26.09 as
@@ -1072,7 +1303,9 @@ class AdoptFamilyA(unittest.TestCase):
         exe(self.bin / "modinfo", "#!/bin/sh\nexit 0\n")
         exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
         # dracut's image, not host-only: systemd among its modules; its
-        # etc/crypttab the installer's file, copied by install_items.
+        # etc/crypttab the installer's file, copied by install_items.  Read
+        # by lsinitrd with GNU cpio here (AdoptFamilyABsdcpio: the target's).
+        exe(self.bin / "cpio", GNU_CPIO)
         exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
             #!/bin/sh
             case "$1" in
@@ -1100,7 +1333,7 @@ class AdoptFamilyA(unittest.TestCase):
             set -uo pipefail
             . "{BS1}/bs1-luks"
             LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
-            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot" LK_DRACUT_LIB="{t}/usr/lib/dracut"
             LK_DRACUT_CONF="{t}/etc/dracut.conf.d/90-backshot1.conf" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
             here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=BKOOMVTEST
             GRUB_DEFAULTS=/etc/default/grub
@@ -1140,6 +1373,55 @@ class AdoptFamilyA(unittest.TestCase):
         self.adopt()
         self.assertEqual((t / "etc/backshot1/luks-unlock").read_text(), rec)
         self.assertEqual((t / "crypttab").read_text(), self.tab)
+
+
+@unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or later")
+class AdoptFamilyABsdcpio(AdoptFamilyA):
+    """The same, with the target's own image tools: cpio is bsdcpio, so its
+    lsinitrd reads no file (OM_LSINITRD), and bs1-luks reads a real image
+    (early cpio, then the main archive) with bsdtar and dracut's skipcpio.
+    The same record.  (Without systemd in modules.txt, lk_dracut_systemd
+    says no; the record is the same, GRUB's reason replacing dracut's.)"""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        exe(self.bin / "cpio", BSDCPIO)
+        exe(self.bin / "lsinitrd", OM_LSINITRD)
+        bsdtar_into(self.bin)
+        (t / "usr/lib/dracut").mkdir(parents=True)
+        exe(t / "usr/lib/dracut/skipcpio", FAKE_SKIPCPIO)
+        self.image()
+
+    def image(self, **kw):
+        (self.t / f"boot/initrd-{KVER}.img").write_bytes(dracut_image(dracut_main(self.tab, **kw)))
+
+    def luks(self, body):
+        t = self.t
+        r = subprocess.run([BASH4, "-c", f'set -uo pipefail\n. "{BS1}/bs1-luks"\nLK_DRACUT_LIB="{t}/usr/lib/dracut"\n{body}'],
+                           capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"})
+        return r.returncode, r.stdout, r.stderr
+
+    def test_reads_the_image(self):
+        img = f"{self.t}/boot/initrd-{KVER}.img"
+        rc, out, err = self.luks(f'lk_list dracut "{img}"')
+        self.assertEqual(rc, 0, err)
+        for n in ("early_cpio", "crypto_keyfile.bin", "etc/crypttab", f"usr/lib/modules/{KVER}/kernel/drivers/usb/storage/usb-storage.ko.zst"):
+            self.assertIn(n, out.splitlines())
+        self.assertEqual(self.luks(f'lk_crypttab_in dracut "{img}"')[1], self.tab)
+        rc, out, err = self.luks(f'lk_dracut_modules "{img}" | grep -x systemd')
+        self.assertEqual((rc, out), (0, "systemd\n"), err)
+        (self.t / "usr/lib/dracut/skipcpio").unlink()
+        rc, out, err = self.luks(f'lk_dracut_modules "{img}"')
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no " + str(self.t) + "/usr/lib/dracut/skipcpio", err)
+
+    def test_systemd_module(self):
+        cur = f'lk_current_image() {{ echo "{self.t}/boot/initrd-{KVER}.img"; }}\n'
+        self.assertEqual(self.luks(cur + "lk_dracut_systemd")[0], 0)
+        self.image(modules="crypt\ndm\n")
+        self.assertEqual(self.luks(cur + "lk_dracut_systemd")[0], 1)
 
 
 if __name__ == "__main__":

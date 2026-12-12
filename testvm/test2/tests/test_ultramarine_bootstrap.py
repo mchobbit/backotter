@@ -70,7 +70,7 @@ CONSTANTS = "".join(line(n) + "\n" for n in
                     ("ESP_MIB", "BOOT_MIB", "ESP_NAME", "GUID_ESP", "GUID_LINUX", "BTRFS_COMPRESS",
                      "ANACONDA_VERSION", "RELABEL_DIRS"))
 FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "luks_sector_args", "luks_memory_kib", "asctime",
-             "fstab_text", "crypttab_text", "grub_args", "grub_defaults_text", "kernel_cmdline",
+             "fstab_text", "crypttab_text", "initrd_crypttab_text", "grub_args", "grub_defaults_text", "kernel_cmdline",
              "sysconfig_kernel_text", "anaconda_sysconfig_text", "adjtime_text", "x11_keyboard_text",
              "efi_entries_named", "relabel_dirs"]
 
@@ -287,6 +287,63 @@ class Tabs(Base):
         # CryptTab.crypttab: "%s UUID=%s %s %s\n", the options
         # _adjust_luks_options adds for the root's volume.
         self.assertEqual(self.out(f"crypttab_text {UUID}"), f"{MAP} UUID={UUID} none discard,x-initrd.attach\n")
+
+    @staticmethod
+    def dracut_crypt_filter(crypttab):
+        """dracut 111's host-only crypttab filter (modules.d/70crypt/
+        module-setup.sh install()) for lines with force or x-initrd.attach:
+        `read -r _mapper _dev _luksfile _luksoptions`, UUID=/PARTUUID=/ID=
+        made /dev/disk/by-*/ paths, then `echo "$_mapper $_dev $_luksfile
+        $_luksoptions"`."""
+        out = []
+        for ln in crypttab.splitlines():
+            f = ln.split(None, 3)
+            if not f or f[0].startswith("#") or len(f) < 2:
+                continue
+            for tag, d in (("PARTUUID=", "by-partuuid"), ("UUID=", "by-uuid"), ("ID=", "by-id")):
+                if f[1].startswith(tag):
+                    f[1] = f"/dev/disk/{d}/{f[1][len(tag):]}"
+            opts = f[3].split(",") if len(f) > 3 else []
+            if "force" in opts or "x-initrd.attach" in opts:
+                out.append(" ".join(f + [""] * (4 - len(f))) + "\n")
+        return "".join(out)
+
+    def test_initrd_crypttab_is_dracuts_copy(self):
+        # The first rehearsal (2026-12-11) died here: the check looked for
+        # "UUID=<U>" in the initramfs's crypttab, but dracut writes the
+        # device as /dev/disk/by-uuid/<U>.
+        installed = self.out(f"crypttab_text {UUID}")
+        want = f"{MAP} /dev/disk/by-uuid/{UUID} none discard,x-initrd.attach\n"
+        self.assertEqual(self.dracut_crypt_filter(installed), want)
+        self.assertEqual(self.out(f"initrd_crypttab_text {UUID}"), want)
+
+    def initrd_check(self, initrd_tab, lsinitrd_rc=0):
+        """The script's check of the initramfs's crypttab, with lsinitrd
+        stubbed to print INITRD_TAB."""
+        m = re.search(r'^initrd_tab=\$\(in_root lsinitrd -f etc/crypttab .*?^fi\n', TEXT, re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as w:
+            body = (f"W={w} LUKS_UUID={UUID} kver=7.3.6-300.fc45.x86_64\n"
+                    f"in_root() {{ printf '%s' \"$TAB\"; return {lsinitrd_rc}; }}\n" + m.group(0) + "echo CHECK-OK\n")
+            script = "set -euo pipefail\n" + "".join(function(f) for f in FUNCTIONS) + body
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "TAB": initrd_tab})
+        return r.returncode == 0 and r.stdout.endswith("CHECK-OK\n"), r.stdout + r.stderr
+
+    def test_initrd_crypttab_check(self):
+        installed = self.out(f"crypttab_text {UUID}")
+        ok, out = self.initrd_check(self.dracut_crypt_filter(installed))
+        self.assertTrue(ok, out)
+        # No line, or another volume's, or a second line: it couldn't
+        # unlock the root as the installer set it up.
+        for bad in ("", self.dracut_crypt_filter(installed.replace(UUID, BTRFS)),
+                    self.dracut_crypt_filter(installed) + f"luks-{BTRFS} /dev/disk/by-uuid/{BTRFS} none\n"):
+            ok, out = self.initrd_check(bad)
+            self.assertFalse(ok, bad)
+            self.assertIn("isn't dracut's copy of the volume's line", out)
+        ok, out = self.initrd_check(self.dracut_crypt_filter(installed), lsinitrd_rc=1)
+        self.assertFalse(ok)
+        self.assertIn("lsinitrd can't read", out)
 
     def test_asctime(self):
         self.assertRegex(self.out("asctime"), r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} [ 123]\d \d\d:\d\d:\d\d \d{4}\n$")

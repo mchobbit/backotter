@@ -15,6 +15,31 @@ Rehearsal 1 stopped at the write guard; rehearsal 2 failed only at a
 case-sensitive sshd -T check (see "Rehearsal"). The Thinkpad has not been
 touched by the rehearsal; the real run is under "Real run".
 
+**os/pearos is ready to merge (2026-12-12).** The OS-branch gate
+(docs/os-branches.md), item by item:
+
+- design doc: this file;
+- QEMU rehearsal: PASS (rehearsal 3, chopin);
+- bko-holt: pearOS's os-release says `ID=arch`, so it is already
+  supported as Arch Linux (no osrel.rs row). The key-file keyslot fix
+  (8da7317e, 4a57881c) has unit tests and a scenario
+  (`luks1_mkinitcpio_files_key_file_pearos`) and passed its adversarial
+  review;
+- restore output: the fsmeta/judge comparison of old and new bko-holt
+  showed no difference; the user approved the change;
+- HoltTest: waived by the user; the farm guest pearos2611 was added
+  anyway (user's override) and its first HoltTest cell PASSed, its corpus
+  dump is in and its hold released;
+- the A100 run: the second restore asked for the passphrase only at GRUB;
+  verify's only unexpected files were pearOS's own boot churn, which
+  bs1-manifest now expects;
+- `docs/design/bs1-all.md` row 50 and a memory note.
+
+`t2 self-test` on the merged head (72881135 + 3d8c8ea3) fails only in
+test_mocaccino_bootstrap, test_rescue_bin and test_img_round_run, which
+failed the same way before this branch's guest work and touch nothing of
+pearOS. The main machine merges it with `--no-ff`.
+
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
 `ssh_host_ed25519_key{,.pub}` and `disk-passphrase`. The disk checks are

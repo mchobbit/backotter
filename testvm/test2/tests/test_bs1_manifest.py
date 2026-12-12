@@ -1608,6 +1608,64 @@ class EasyosChurn(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn(f"missing: {up}/etc/asound.conf.{self.SND}", out)
 
+    def desktop(self):
+        # What the A100's source had from its one X start.
+        put(self.root, f"{self.WD}/.XLOADED", "true")
+        put(self.root, f"{self.UP}/root/.dbus/session-bus/ff2a-0", "DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/dbus-a\n")
+        put(self.root, f"{self.UP}/root/.usb-drive-log-probedisk", "sdb\n")
+        put(self.root, f"{self.UP}/root/.usb-drive-log-probepart", "sdb\n")
+        put(self.root, f"{self.UP}/var/local/pup_event_frontend_scrn_x", "1920")
+        put(self.root, f"{self.UP}/var/local/pup_event_frontend_scrn_y", "1080")
+        put(self.root, f"{self.UP}/root/Choices/ROX-Filer/PuppyPin", "pin new\n")
+        put(self.root, f"{self.UP}/root/Choices/ROX-Filer/PuppyPinBACKUP", "pin old\n")
+        for rel in M.EASYOS_REMADE:
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+
+    def x_start(self):
+        # The restored system's X start: xwin's flag, the session bus, the
+        # probes and the screen size (USB drives and display then), the
+        # desktop's same-bytes rewrites, .xinitrc's PuppyPin copy.
+        self.boot()
+        self.rewrite(f"{self.WD}/.XLOADED", "true")
+        self.rewrite(f"{self.UP}/root/.dbus/session-bus/ff2a-0", "DBUS_SESSION_BUS_ADDRESS=unix:abstract=/tmp/dbus-b\n")
+        self.rewrite(f"{self.UP}/root/.usb-drive-log-probedisk", "sda\nsdb\n")
+        self.rewrite(f"{self.UP}/root/.usb-drive-log-probepart", "sda\nsdb\n")
+        self.rewrite(f"{self.UP}/var/local/pup_event_frontend_scrn_x", "2560")
+        self.rewrite(f"{self.UP}/var/local/pup_event_frontend_scrn_y", "1600")
+        for rel in M.EASYOS_REMADE:
+            self.rewrite(f"{self.UP}/{rel}", f"{rel} old\n")
+        up = self.root / self.UP / "root/Choices/ROX-Filer"
+        shutil.copy2(up / "PuppyPin", up / "PuppyPinBACKUP")
+
+    def test_x_start(self):
+        # The A100's second verify (2026-12-12), X up since the first.
+        self.desktop()
+        rc, out = self.compare(self.x_start)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("root/Choices/ROX-Filer/PuppyPinBACKUP", out)
+
+    def test_x_start_user_state_counted(self):
+        # Osmo's preferences and quicksetup's choices with other bytes,
+        # PuppyPinBACKUP with neither PuppyPin's bytes, and the probes gone.
+        up = self.UP
+        cases = (
+            (lambda: self.rewrite(f"{up}/root/.osmo/config.xml", "other\n"), f"changed: {up}/root/.osmo/config.xml"),
+            (lambda: self.rewrite(f"{up}/var/local/quicksetup-timezone-table-x", "other\n"),
+             f"changed: {up}/var/local/quicksetup-timezone-table-x"),
+            (lambda: self.rewrite(f"{up}/root/Choices/ROX-Filer/PuppyPinBACKUP", "other\n"),
+             f"changed: {up}/root/Choices/ROX-Filer/PuppyPinBACKUP"),
+            (lambda: (self.root / up / "root/.usb-drive-log-probedisk").unlink(), f"missing: {up}/root/.usb-drive-log-probedisk"),
+            (lambda: put(self.root, f"{up}/root/.dbus/other", "x\n"), f"added: {up}/root/.dbus/other"),
+            (lambda: put(self.root, f"{self.WD}/.XLOADEDx", "x"), f"added: {self.WD}/.XLOADEDx"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            with self.subTest(i=i):
+                self.desktop()
+                rc, out = self.compare(lambda: (self.x_start(), extra()))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(want, out)
+                self.setUp()
+
     def remade(self, rel, content=None):
         # Written again at a boot: the same bytes (or CONTENT), a new mtime.
         def change():

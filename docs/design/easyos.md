@@ -427,6 +427,49 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
       `root/.config/pulse.*` was already covered by `root/.config/*`.
     - The A100's manifests (RUN easyos-7.5.3-20261212-192338) compare
       clean with this (0 unexpected).
+  - What X's start writes (the A100's second verify with 2117013e, ~9 min
+    after the restored boot, X up since the first: 13 changed outside the
+    lists). 11 of the 13 had the same bytes (from the two manifests):
+    - The same bytes, new times (EASYOS_REMADE):
+      - `/root/Startup/osmo_tray` runs `sed -i` on `root/.osmo/config.xml`
+        (enable_systray) at each desktop start, and osmo makes an empty
+        `root/.osmo/lock`. config.xml holds the organizer's preferences, so
+        other bytes are counted.
+      - quicksetup rewrites its lists: `usr/share/i18n/dialog_table_x`, and
+        `quickset-keyboard-list`, `quickset-xrandr-list` and
+        `quicksetup-timezone-table-x` in `var/local`. Each is written,
+        then `sed -i`'d to the current choice. delayedrun runs quicksetup
+        (the first-run wizard) at each X start until
+        `var/local/delayedrun_firstboot_flag` exists. The source never
+        finished it, so it is open again on the restored desktop. Other
+        choices would be other bytes, and those are counted.
+    - Per start, allowed changed (EASYOS_ADDED; still a loss if gone):
+      - `root/.dbus/session-bus/*`: the session bus's address, new at each
+        start (here 463 to 462 bytes).
+      - `root/.usb-drive-log-probedisk` and `-probepart`: the USB drives
+        that probedisk and probepart saw.
+      - `var/local/pup_event_frontend_scrn_x` and `_y`: .xinitrc's screen
+        size, which follows the display.
+    - The working directory's `.XLOADED` (EASYOS_IN_WD) is xwin's running
+      flag:
+      - xwin writes `true` when X starts, and `false` when X exits cleanly.
+      - A start that finds `true` shows a 30-second "X seems to have exited
+        uncleanly" dialog. The flag is removed when the dialog ends and
+        written again.
+      - A live snapshot always holds `true`, so the restored first X start
+        waits on that dialog (the first verify, ~1 min after the boot,
+        came before X).
+      - As with `.fsckme.flg`, bko-holt load could reset it; that is a
+        change to restore output, so it needs the user's approval, not
+        done.
+    - `root/Choices/ROX-Filer/PuppyPinBACKUP`: `.xinitrc` copies PuppyPin
+      to it at each X start (`cp -a -f`). Here it changed from the
+      source's older copy (0644, 1492 bytes) to the baseline's PuppyPin
+      (0664, 2337 bytes). It is taken only as a copy (`EASYOS_COPY`): with
+      PuppyPin's bytes, mode and owner, in the baseline or the restored
+      tree. Otherwise it is counted.
+    - Both A100 compares (the first and second verify's manifests) are 0
+      unexpected with this.
 - bs1-restore: the diff's removals under the layout's
   `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
   `lost+found` at the restored working partition's root where

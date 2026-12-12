@@ -658,6 +658,21 @@ def puppy_rules(uppers):
 #     the restored tree (easyos_copy_ok): one that differs, or is gone, is
 #     counted.  On other hardware 10alsa resets the live files themselves,
 #     and those are compared as ever;
+#   - from the A100's second verify (2026-12-12, X up on the restored
+#     system): what the desktop's start writes.  The same bytes, new times
+#     (EASYOS_REMADE): /root/Startup/osmo_tray's sed -i of
+#     root/.osmo/config.xml (enable_systray; the organizer's preferences,
+#     so other bytes are counted) and osmo's empty root/.osmo/lock; and
+#     quicksetup's lists (usr/share/i18n/dialog_table_x, var/local's
+#     quickset-keyboard-list, quickset-xrandr-list and
+#     quicksetup-timezone-table-x: written, then sed -i'd to the current
+#     choice), which delayedrun runs at each X start until the first-run
+#     wizard is finished (var/local/delayedrun_firstboot_flag; the
+#     source's never was).  The working directory's .XLOADED
+#     (EASYOS_IN_WD): xwin's running flag, "true" while X runs, removed
+#     when its "X exited uncleanly" dialog ends and written again, "false"
+#     at a clean exit.  .xinitrc's copy of PuppyPin to PuppyPinBACKUP
+#     (cp -a -f) at each X start: EASYOS_COPY;
 # Added only when the baseline has the working directory's .fsckme.flg
 # (EASYOS_FSCK_LF): the working partition's lost+found.  A live snapshot
 # always holds that running flag, so the restored disk's first boot is to
@@ -669,7 +684,12 @@ def puppy_rules(uppers):
 # directory (mnt/NAME/bko-holt), as Puppy's; root/.gnupg (05first-boot-extra
 # makes it at a first boot); releases/ (written at a version change or a
 # rollback; a restore makes neither, but a baseline taken before EasyOS's
-# first save of it may lack it).  Gone, each is still a loss.
+# first save of it may lack it); and what follows each X start, not the
+# system's state: root/.dbus/session-bus/* (the session bus's address,
+# new at each start), root/.usb-drive-log-probedisk and -probepart
+# (probedisk's and probepart's lists of the USB drives they saw, plugged
+# then) and var/local/pup_event_frontend_scrn_x and _y (.xinitrc's screen
+# size, the display's then).  Gone, each is still a loss.
 EASYOS_ESP = "run/easyos/esp"
 EASYOS_UPPER = re.compile(r"(mnt/[^/]+)/((?:[^/]+/)?)\.session/session1")
 EASYOS_IN_UPPER = ["etc/rc.d/PUPSTATE", "files", "etc/mtab", "var/service", "mnt/wkg", "var/lib/flatpak", "var/cache",
@@ -679,16 +699,21 @@ EASYOS_IN_UPPER = ["etc/rc.d/PUPSTATE", "files", "etc/mtab", "var/service", "mnt
                    "etc/machine-id", "var/lib/dbus/machine-id", "root/.Xauthority", "tmp", "run/*"]
 EASYOS_IN_WD = [".fsckme.flg", ".easyos-bootcnt", "sfs/settings/initrd/*", ".syslogd.log", ".syslogd.log.bak1",
                 ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*",
-                "sfs/settings/xwin.log"]
+                "sfs/settings/xwin.log", ".XLOADED"]
 EASYOS_REMADE = ["usr/sbin/hwclock", "usr/bin/dialog", "usr/bin/sg_vpd", "usr/sbin/capsh", "etc/issue",
-                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile", "etc/asound.profile"]
-# A per-hardware copy in the upper, and what it copies (easyos_copy_ok):
-# 10alsa's NAME.CARD+pci+VVVV:DDDD (or +usb+), 11hardware-profiling's
-# modprobe.d.VVVV:DDDD+...+/NAME.
-EASYOS_COPY = [re.compile(r"etc/(asound\.conf|asound\.state|pulse/default\.pa)\.[0-9]+\+(?:pci|usb)\+[0-9a-f]{4}:[0-9a-f]{4}"),
-               re.compile(r"etc/modprobe\.d\.(?:[0-9a-f]{4}:[0-9a-f]{4}\+)+/([^/]+)")]
+                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile", "etc/asound.profile",
+                 "root/.osmo/config.xml", "root/.osmo/lock", "usr/share/i18n/dialog_table_x",
+                 "var/local/quickset-keyboard-list", "var/local/quickset-xrandr-list", "var/local/quicksetup-timezone-table-x"]
+# A copy a boot or X's start makes in the upper, and what it copies
+# (easyos_copy_ok): 10alsa's NAME.CARD+pci+VVVV:DDDD (or +usb+),
+# 11hardware-profiling's modprobe.d.VVVV:DDDD+...+/NAME, .xinitrc's
+# PuppyPinBACKUP.
+EASYOS_COPY = [(re.compile(r"etc/(asound\.conf|asound\.state|pulse/default\.pa)\.[0-9]+\+(?:pci|usb)\+[0-9a-f]{4}:[0-9a-f]{4}"), "etc/{}"),
+               (re.compile(r"etc/modprobe\.d\.(?:[0-9a-f]{4}:[0-9a-f]{4}\+)+/([^/]+)"), "etc/modprobe.d/{}"),
+               (re.compile(r"root/Choices/ROX-Filer/PuppyPinBACKUP"), "root/Choices/ROX-Filer/PuppyPin")]
 EASYOS_ADDED_WD = ["releases", "releases/*"]
-EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*"]
+EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*", "root/.dbus/session-bus/*", "root/.usb-drive-log-probedisk",
+                      "root/.usb-drive-log-probepart", "var/local/pup_event_frontend_scrn_x", "var/local/pup_event_frontend_scrn_y"]
 
 
 def easyos_uppers(rows):
@@ -726,8 +751,7 @@ def easyos_copy_ok(label, rel, uppers, old, new):
         if not rel.startswith(u + "/"):
             continue
         r = rel[len(u) + 1:]
-        snd, mod = (c.fullmatch(r) for c in EASYOS_COPY)
-        src = f"{u}/etc/{snd.group(1)}" if snd else f"{u}/etc/modprobe.d/{mod.group(1)}" if mod else None
+        src = next((f"{u}/" + to.format(*m.groups()) for c, to in EASYOS_COPY if (m := c.fullmatch(r))), None)
         return src is not None and any(src in rows and stat.S_ISREG(int(rows[src][0], 8))
                                        and rows[src][:4] + rows[src][5:6] == new[rel][:4] + new[rel][5:6] for rows in (old, new))
     return False
@@ -2341,7 +2365,7 @@ def compare(old_path, new_path, reformatted=False):
               f"compared with no exception; a boot's own: {' '.join(eos_expected)}; written again at each boot with the same bytes "
               f"(in the upper): {' '.join(eos_remade)}; added or changed only: {' '.join(eos_added)}; a boot's per-hardware "
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
-              f"etc/modprobe.d.VVVV:DDDD+.../NAME")
+              f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
                                                                 steamos, puppy=pup))

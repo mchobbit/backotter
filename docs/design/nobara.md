@@ -8,10 +8,11 @@ else. Secure Boot stays off. `nobara-bootstrap-qemu.sh` rehearses the
 install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
-**Status:** written, not rehearsed and not run. No VM has been booted for it
-and the A100 has not been touched. G1 is fixed: bs1-luks makes Nobara
-family S (unit tests only so far). One thing still blocks a hands-free
-BackShot1 (see "BackShot1" below): bko-holt refuses `ID=nobara` (G2).
+**Status:** rehearsed (QEMU PASS, 2026-12-11), not yet run on the A100.
+G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
+supports Nobara 44, adversarially reviewed). Next in the gate
+(docs/os-branches.md): HoltTest of the restore and the fsmeta/judge
+comparison, then the A100 run once the user says so.
 
 ## Release and checksum
 
@@ -332,6 +333,18 @@ After adopt it also checks that `rd.luks.options=<UUID>` is gone from
 GRUB's defaults, `/etc/kernel/cmdline`, every entry, 90-nobara-lvm.conf and
 the initramfs, and the drive boot checks `/proc/cmdline`. The rehearsal
 needs the user's approval before it is run.
+
+**Result, 2026-12-11: PASS** on Chopin (`cmp-run.sh --reserve 11 12`, the
+stick and drive in the RAM disk, the 128 GiB disk on `/bkoscratch` by
+`DISK_DIR`), from the committed scripts at d028b7e2 and the rescue test
+image `backotter-live-linux-dev.20261209.f5c0310-amd64.img`. 54 checks ok
+over all four boots: bs1-adopt picked `family=S generator=dracut` and the
+second run changed nothing; the drive boot opened `luks-<UUID>` from the
+drive with nothing typed; the nodrive boot took the typed passphrase after
+the 30 s timeout; each boot came from `\EFI\fedora\shimx64.efi` with no
+failed unit. Logs: Chopin `/bkoscratch/nobara-wt/logs/` (the bulk deleted).
+The run needs about 31 GiB (the install about 22 GiB, the drive with the
+ISO about 9 GiB), more than a 30 GiB RAM disk holds.
 
 ## Real run (the A100)
 

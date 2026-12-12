@@ -180,7 +180,7 @@ The unit tests run `lk_tab_line` and `lk_tab_edit` on Anaconda's line, and the
 `over` pattern on an EL10 command line. bs1-luks needs no extension. Gentoo's
 systemd LVM-on-LUKS2 and Fedora 45 already passed family S on dracut.
 
-## Rehearsal (not run yet)
+## Rehearsal
 
 `alma-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]` sets up:
 
@@ -219,6 +219,40 @@ cd /mnt/bko-ram && WEAR_TAG=alma:rehearse DISK_DIR=/bkoscratch/alma-wt \
 
 The bulk goes in `/bkoscratch/alma-wt`: 80G and 32G sparse disks and bs1's
 work dir, about 25 GiB written. Delete it on a pass.
+
+### Result (2026-12-12): PASS on czerny
+
+Run 6 passed every step, from `~/backotter-work/alma-wt` (og1/20261211)
+under `cmp-run.sh --reserve 6 12`. The rescue image was copland's
+`centos10-rescue/rescue-test.img` of 2026-12-11. The tools were bko-holt
+0.2.6 built from 90f06230 (static, toolchain 1.94.1) and rustic-bko
+0.12.0+backotter.7.
+
+- The installer ran 340 s from the kexec to its reboot.
+- The first boot was typed. bs1-adopt chose family S. The boot with the
+  drive said UNLOCK=drive, and the boot without it asked after the wait.
+- Run `almalinux-10.3-20261212-052106`: 131,604 files compared, 0
+  unexpected. The restored system opened from the drive (UNLOCK=drive) and,
+  without it, asked.
+
+Runs 1 to 5 failed. Their logs are in czerny's `/bkoscratch/alma-wt/fail-*`.
+Each was fixed:
+
+1. The DVD's `.treeinfo` says `version = 10`, not 10.3. The check now takes
+   the major; the sha256 pins the point release (73bd36ce).
+2. The rehearsal's dry run kexec'd for real: `ALMA_NO_EXEC=1 $RUN` bound the
+   variable to `cd` (f5f882b7; on this branch 7c972757).
+3. Two wrong expectations. Autopart's VG is `almalinux_HOST`. `mcelog.service`
+   fails at every boot on an AMD CPU (e30a8c47).
+4. bko-holt dump refused AlmaLinux. 90f06230 adds AlmaLinux 10 beside Rocky
+   Linux 10. Its adversarial review found no restore difference. Not decided
+   yet: AlmaLinux Kitten, image mode (bootc) and a Btrfs install also pass the
+   row, untested.
+5. bs1-verify: EL10's cups-filters touches
+   `/etc/foomatic/hashes.d/hashes.new` at every boot
+   (foomaticrip-upgrade.service; systemd counts a `.new` file as a backup,
+   so the "run once" condition never holds). It is REMADE, mtime only
+   (5ad2220d).
 
 ## Real run (the Thinkpad)
 

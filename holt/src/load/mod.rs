@@ -16,6 +16,7 @@ pub mod abroot;
 pub mod archprofile;
 pub mod atimesback;
 pub mod codes;
+pub mod easyos;
 pub mod commands;
 pub mod efidedupe;
 pub mod espdir;

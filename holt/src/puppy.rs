@@ -218,9 +218,10 @@ pub fn os_release(s: &DistroSpecs) -> OsRelease {
 }
 
 /// The running system's os-release when it is Puppy (PUPSTATE is there),
-/// made from /etc/DISTRO_SPECS (`os_release`); None for any other system.
+/// made from /etc/DISTRO_SPECS (`os_release`); None for any other system,
+/// EasyOS's too (its easy.sfs has a PUPSTATE: `crate::easyos`).
 pub fn live_os(sys: &Sys) -> Option<OsRelease> {
-    if !sys.is_file(PUPSTATE) {
+    if !sys.is_file(PUPSTATE) || crate::easyos::is_easyos(sys) {
         return None;
     }
     let specs = sys
@@ -1069,8 +1070,11 @@ pub struct LiveInput<'a> {
 }
 
 /// boot.puppy of a running Puppy (/etc/rc.d/PUPSTATE is there), None for
-/// any other system.
+/// any other system (EasyOS too: `crate::easyos`).
 pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
+    if crate::easyos::is_easyos(sys) {
+        return None;
+    }
     let text = sys.read(PUPSTATE)?;
     let ps = parse_pupstate(&text);
     let mut said = Said::default();

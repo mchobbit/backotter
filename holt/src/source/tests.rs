@@ -3101,3 +3101,25 @@ fn a_puppy_frugal_install_is_refused_with_the_way_to_read_it() {
     let (_, v) = open(&f, &opts(&["vda"], &[]));
     assert_eq!(refusal(&v).0, "no_root", "{}", v.pretty());
 }
+
+/// EasyOS (crate::easyos): an ext4 with its working directory and no
+/// fstab is no installed root; `source open` says so and how it is read.
+#[test]
+fn an_easyos_working_partition_is_refused_with_the_way_to_read_it() {
+    let f = esp_machine(
+        &[
+            ("easyos/vmlinuz", ""),
+            ("easyos/initrd", ""),
+            ("easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs", ""),
+            ("easyos/releases/easy-7.5.3/vmlinuz", ""),
+            ("easyos/.session/session1/etc/hostname", "easy\n"),
+        ],
+        false,
+        "",
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "easyos_wkg"), "{}", v.pretty());
+    assert!(text.contains("/dev/vda2:/easyos") && text.contains("dump --disk"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+}

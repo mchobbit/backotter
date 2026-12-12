@@ -556,10 +556,16 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> (Value, Env) {
 /// the 440 bytes, and sectors 1 to the last non-zero one, each base64 with
 /// its SHA-256.  Bytes 440-511 (the id and the table) are never in it.
 fn boot_areas(sys: &Sys, disk: &Value) -> Value {
+    boot_areas_of(sys, disk, "Tiny Hat")
+}
+
+/// `boot_areas` for the image WHO names in its warning: Tiny Hat's (GRUB),
+/// and EasyOS's (Limine's BIOS stage 1 and 2: `crate::easyos`).
+pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value, who: &str) -> Value {
     use crate::bytes::{ByteSource, OffsetSource};
     let path = node(disk);
     let Some(src) = sys.open_dev(&path) else {
-        sys.warn(format!("Tiny Hat: {path} couldn't be read, so the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it (BIOS boot of the restored disk needs them; UEFI doesn't)"));
+        sys.warn(format!("{who}: {path} couldn't be read, so the dump has neither the MBR's boot code nor the boot loader's stage in the gap after it (BIOS boot of the restored disk needs them; UEFI doesn't)"));
         return Value::Null;
     };
     let first = parts(disk)

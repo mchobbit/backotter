@@ -212,6 +212,14 @@ Review fixes (2026-12-11):
   `puppy::offline` identifies as Puppy loses it, since that ESP is in the
   tree as files.
 
+User decisions (2026-12-12):
+
+- No `EFI/Puppy/bootx64.efi` (FrugalPup's shim) on the ESP is refused at
+  dump, live and `dump --disk` (`no_shim`; it was a warning), and load
+  refuses a dump whose `esp.shim` isn't true.
+- Restore keeps removing every other "Puppy Linux" NVRAM entry, as
+  FrugalPup's dobootpart does (`efi-dedupe --label`; no code change).
+
 1. **Detection and support.** bko-holt refuses Puppy today:
    - it has no SUPPORTED row (`osrel.rs`);
    - os-release says `ID=debian` from bdrv (only the puppy sfs says

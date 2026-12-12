@@ -548,12 +548,16 @@ them. In order:
    live `/run`). The script checks that each sits right between the two
    scripts it belongs between (`job_placed`).
 7. The erase (Kubuntu's); the rescue's own swaps off (`host_swaps_off`;
-   a unit's masked for the runtime first, so that nothing starts it again);
+   a unit's masked for the runtime first, so that nothing starts it again,
+   then swapoff, then the units bound to it stopped: zram0's setup
+   service, whose reset comes after the swapoff);
    then `bash z.sh` in a mount namespace whose root is the live root
    (`live_pivot`), with `af_alg_restrict` at 0 for its run only and put
    back as soon as it returns; what z.sh left running in its namespace
    stopped (so the namespace and its mounts go), `/proc/swaps` logged, the
-   rescue's swaps unmasked and on again.
+   rescue's swaps unmasked and on again (`host_swaps_back`: a unit's by
+   `systemctl start`, zram0 reset first if it is still set up; each checked
+   for its priority and its units active).
 8. Checks of what it made: parted's table, LUKS2 with the cipher and key
    size, the passphrase opens it (by the rescue's cryptsetup), the LV
    sizes against `layout_mib`, every file system's type and label, then a
@@ -573,7 +577,9 @@ them. In order:
    rescue.
    `af_alg_restrict` checked once more against the value read at the
    start. It prints
-   `BKO-OPENKYLIN-INSTALL-OK`.
+   `BKO-OPENKYLIN-INSTALL-OK`, then exits 3 if a swap of the rescue's
+   didn't come back as it was (said with `!!!` where host_swaps_back ran):
+   the install is good, the rescue isn't as it was.
 
 ### Where it departs from the GUI
 
@@ -828,6 +834,67 @@ z.sh" line was an awk syntax error. Three causes, all the bootstrap's:
   rehearsal: no `>`, `<`, `|` or `?` at the top level of a print's
   arguments (but an explicit `> "/dev/stderr"`), and each parses under
   gawk. There was no other.
+
+### Rehearsal nine
+
+Rehearsal nine (8782eaef) passed the install: BKO-OPENKYLIN-INSTALL-OK, the
+fstab right (no zram0 line), the disk closed, af_alg_restrict back. One check
+failed: the rescue's swaps after the bootstrap were none, not `/dev/zram0
+100`. host_swaps_back's `systemctl start dev-zram0.swap` said "A dependency
+job for dev-zram0.swap failed", within seconds of z.sh's return.
+
+- **The cause (inferred: the rescue's journal went with it, and its
+  console has systemd's status lines only at boot and shutdown).** The
+  failed dependency was the setup service, not `dev-zram0.device`: the
+  failure came at once, not after a device job's 90 s, and the device stays
+  ready unconfigured (the rescue's `99-systemd.rules` has no
+  `SYSTEMD_READY=0` rule for zram, and at boot `dev-zram0.device` was found
+  before the service set zram0 up). The service's `zram-generator
+  --setup-device` writes zram0's `comp_algorithm` and `disksize`, which the
+  kernel refuses (EBUSY) on a zram that is set up already, so zram0 was
+  still set up: the reset of the service's ExecStop (`--reset-device`, a
+  write to zram0's `reset`, refused while anything has the device open)
+  hadn't taken. Why: `systemctl mask --runtime` reloads systemd, and a unit
+  loaded masked has no unit file, so `dev-zram0.swap` had lost its
+  `After=systemd-zram-setup@zram0.service` (the `BindsTo=` stays: it is the
+  service's drop-in). host_swaps_off's `systemctl stop dev-zram0.swap` then
+  stopped the swap and the service (BindsTo=) in one transaction with no
+  order between them, and the service's reset ran while zram0 was still a
+  swap. Rehearsal eight's stop, before the mask existed, had the order: the
+  swapoff, then the reset. `systemctl unmask` reloads too (the start said
+  nothing of a mask).
+- **Fix.** host_swaps_off masks the unit first (as before), then turns the
+  swap off by `swapoff` (the kernel's, done before systemd hears of it),
+  then stops each unit `BindsTo=` it (`systemctl show -p BoundBy`): the
+  setup service's stop, which systemd starts on its own once it sees the
+  swap gone, waited for, so its reset comes after the swapoff. The setup
+  service can't be kept running (its `BindsTo=` stops it whenever the swap
+  goes, however it goes), so zram0 comes back the way it came at boot:
+  host_swaps_back unmasks the unit (and runs `systemctl daemon-reload` if
+  the unit still reads masked), clears the service's failed state, and, if
+  the service is stopped and zram0 still set up (its reset refused: udev's
+  blkid opens the device as the swapoff closes it, a narrow window), resets
+  zram0 itself (`udevadm settle`, `zramctl --reset`, five tries); then
+  `systemctl start dev-zram0.swap`: the service sets zram0 up anew (zstd,
+  half the RAM up to 8 GiB, mkswap) and the unit's swapon gives it
+  `Priority=100` and `Options=discard`, as at boot. This doesn't rest on
+  how systemd orders the stop nor on whether the reset took. Then it checks
+  each swap: on, with its priority, its unit and the units bound to it
+  active. A swap with no active unit goes off by swapoff and on by `swapon
+  -p` with its old priority, as before.
+- **A failure to restore is loud but leaves a good install one.** Each
+  shortfall is said with `!!!` and sets HOST_SWAPS_FAILED; the run goes on
+  (the checks, the teardown), prints `BKO-OPENKYLIN-INSTALL-OK`, then says
+  so once more and exits 3. The EXIT trap's run of host_swaps_back (on a
+  failure, whose exit status stays) does the same checks. Before, a failed
+  restore only warned and the exit was 0.
+- The unit tests' stand-in models the rescue's systemd and zram as read
+  from its layers (the generator run with `ZRAM_GENERATOR_ROOT`): the
+  `BindsTo=` stop when the swap leaves `/proc/swaps`, the reset refused
+  while zram0 is a swap or udev holds it, the setup refused on a zram set
+  up, a masked unit's lost order and refused start, the reload of mask and
+  unmask. It gives rehearsal nine's failure for the old order, and the old
+  host_swaps_off and host_swaps_back fail the new tests.
 
 ## Rehearsal (QEMU, on a KVM host)
 

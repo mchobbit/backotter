@@ -1652,145 +1652,331 @@ class Awk(unittest.TestCase):
             self.assertEqual((r.returncode, r.stderr), (0, ""), prog)
 
 
-class HostSwaps(unittest.TestCase):
-    """The rescue's own swaps, off while z.sh runs and on again after, with
-    stand-ins for systemctl, systemd-escape, swapoff and swapon (as
-    linuxlite-bootstrap.sh's, whose first rehearsal found that a bare
-    swapoff of zram-generator's zram0 resets the device: a unit's swap goes
-    off and on through systemctl).  Rehearsal six's fstab had "/dev/zram0
-    none swap defaults,pri=100": a live session has no swap of its own.
-    Rehearsal eight's had zram0 again ("UUID=... none swap
-    defaults,pri=100"): the rescue's systemd started the stopped unit during
-    z.sh, so it is masked for the runtime until it comes back.  The stand-in
-    systemctl refuses to start a masked unit, as systemd does."""
+# A stand-in for the rescue's systemd, zram-generator's units and the zram
+# driver, as rehearsal nine's rescue has them (read from its squashfs
+# layers; the generator run with ZRAM_GENERATOR_ROOT): dev-zram0.swap
+# Requires= and After= systemd-zram-setup@zram0.service; the service
+# BindsTo=dev-zram0.swap, its ExecStart sets zram0 up (refused, EBUSY, when
+# zram0 is set up already: comp_algorithm and disksize can't change then),
+# its ExecStop resets it (refused while zram0 is open: a swap on it, or
+# udev's blkid right after a swapoff).  A swap unit goes inactive when its
+# device leaves /proc/swaps, and the units BindsTo= it stop then.  systemctl
+# mask and unmask reload systemd (unless NORELOAD), and a unit loaded masked
+# takes no start job and has no dependencies of its own: its stop doesn't
+# wait for its swapoff before the service's reset (rehearsal nine's lost
+# race).  State in $ST: masks (unit files), loaded_masked (as loaded),
+# active, failed, busy (zram0 held by udev); zram0's disksize in
+# $SYS_BLOCK/zram0/disksize.
+SYSTEMD_MODEL = r'''
+inswaps() { awk -v d="$1" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS"; }
+has() { grep -qxF -- "$2" "$ST/$1"; }
+put() { has "$1" "$2" || echo "$2" >>"$ST/$1"; }
+del() { grep -vxF -- "$2" "$ST/$1" >"$ST/tmp" || true; mv "$ST/tmp" "$ST/$1"; }
+add() { printf '%s partition 1 0 %s\n' "$1" "$2" >>"$PROC_SWAPS"; }
+dev_of() { local d=${1%.swap}; echo "/${d//-//}"; }
+svc_of() { case $1 in dev-zram*.swap) local n=${1#dev-}; echo "systemd-zram-setup@${n%.swap}.service" ;; esac; }
+size() { cat "$SYS_BLOCK/$1/disksize"; }
+svc_stop() {
+    has active "$1" || return 0
+    del active "$1"
+    local n=${1#systemd-zram-setup@}; n=${n%.service}
+    if inswaps "/dev/$n" || [ -e "$ST/busy" ]; then echo "reset $n refused" >>"$LOG"; put failed "$1"
+    else echo 0 >"$SYS_BLOCK/$n/disksize"; fi
+}
+svc_start() {
+    local n=${1#systemd-zram-setup@}; n=${n%.service}
+    if [ "$(size "$n")" != 0 ]; then echo "setup $n refused" >>"$LOG"; put failed "$1"; return 1; fi
+    echo 4114612224 >"$SYS_BLOCK/$n/disksize"; del failed "$1"; put active "$1"
+}
+notice() {
+    local u s
+    for u in $(cat "$ST/active"); do
+        case $u in *.swap) if ! inswaps "$(dev_of "$u")"; then del active "$u"; s=$(svc_of "$u"); [ -z "$s" ] || svc_stop "$s"; fi ;; esac
+    done
+}
+kswapoff() { grep -v "^$1 " "$PROC_SWAPS" >"$ST/tmp" || true; mv "$ST/tmp" "$PROC_SWAPS"; [ -z "${UDEV_RACE-}" ] || : >"$ST/busy"; }
+swapoff() { echo "swapoff $*" >>"$LOG"; [ -z "${SWAPOFF_FAIL-}" ] || return 1; kswapoff "$1"; notice; }
+swapon() { echo "swapon $*" >>"$LOG"; if [ "$1" = -p ]; then add "$3" "$2"; else add "$1" -9; fi; }
+reload() { cp "$ST/masks" "$ST/loaded_masked"; }
+udevadm() { echo "udevadm $*" >>"$LOG"; [ -n "${ZRAM_HELD-}" ] || rm -f "$ST/busy"; }
+zramctl() {
+    echo "zramctl $*" >>"$LOG"
+    [ "$1" = --reset ] || return 1
+    if inswaps "$2" || [ -e "$ST/busy" ]; then echo "zramctl: $2: failed to reset: Device or resource busy" >&2; return 1; fi
+    echo 0 >"$SYS_BLOCK/${2#/dev/}/disksize"
+}
+sleep() { echo "sleep $*" >>"$LOG"; }
+systemd-escape() { [ "$1 $2" = '-p --suffix=swap' ] || return 1; local p=${3#/}; printf '%s.swap\n' "${p//\//-}"; }
+systemctl() {
+    [ "$1" = show ] || echo "systemctl $*" >>"$LOG"
+    [ "$1" != "${FAIL-}" ] || return 1
+    local s d p
+    case $1 in
+    show)
+        [ "$3" = --value ] || return 1
+        case $2 in
+        --property=ActiveState) if has active "$4"; then echo active; elif has failed "$4"; then echo failed; else echo inactive; fi ;;
+        --property=BoundBy) svc_of "$4"; [ -n "$(svc_of "$4")" ] || echo ;;
+        --property=LoadState) if has loaded_masked "$4"; then echo masked; else echo loaded; fi ;;
+        *) return 1 ;;
+        esac ;;
+    mask|unmask)
+        [ "$2 $3" = '--runtime --quiet' ] || return 1
+        if [ "$1" = mask ]; then put masks "$4"; else del masks "$4"; fi
+        [ -n "${NORELOAD-}" ] || reload ;;
+    daemon-reload) reload ;;
+    reset-failed) del failed "$2" ;;
+    stop)
+        case $2 in
+        *.swap)
+            s=$(svc_of "$2")
+            if has loaded_masked "$2" && [ -n "$s" ]; then svc_stop "$s"; fi
+            kswapoff "$(dev_of "$2")"; notice ;;
+        *) svc_stop "$2" ;;
+        esac ;;
+    start)
+        if has loaded_masked "$2"; then echo "Failed to start $2: Unit $2 is masked." >&2; return 1; fi
+        case $2 in
+        *.swap)
+            s=$(svc_of "$2"); d=$(dev_of "$2")
+            if [ -n "$s" ] && ! has active "$s"; then
+                svc_start "$s" || { echo "A dependency job for $2 failed. See 'journalctl -xe' for details." >&2; return 1; }
+            fi
+            if [ -n "$s" ] && [ "$(size "${d#/dev/}")" = 0 ]; then echo "Job for $2 failed: read swap header failed." >&2; return 1; fi
+            p=${PRIO_ON_START:-$(awk -v d="$d" '$1 == d { print $5 }' "$BEFORE")}
+            add "$d" "$p"; put active "$2" ;;
+        *) svc_start "$2" ;;
+        esac ;;
+    *) return 1 ;;
+    esac
+}
+'''
+SVC = "systemd-zram-setup@zram0.service"
 
-    def run_sh(self, before, body, units=(), fail="", prio_on_start=100, now=None):
-        """before: /proc/swaps when the swaps go off; now: /proc/swaps when
-        they come back (default: its header only); swapon and systemctl
-        start add their swap's line to it.  Returns rc, stdout, stderr, the
-        commands run."""
+
+class HostSwaps(unittest.TestCase):
+    """The rescue's own swaps, off while z.sh runs and on again after, as
+    they were, against SYSTEMD_MODEL.  linuxlite-bootstrap.sh's first
+    rehearsal found that a swapoff of zram-generator's zram0 makes systemd
+    stop the setup service (BindsTo=), which resets the device.  Rehearsal
+    six's fstab had "/dev/zram0 none swap defaults,pri=100": a live session
+    has no swap of its own.  Rehearsal eight's had zram0 again: the rescue's
+    systemd started the stopped unit during z.sh, so it is masked for the
+    runtime until it comes back.  Rehearsal nine's systemctl stop of the
+    masked unit left zram0 set up (the reset raced the swapoff), and its
+    start failed ("A dependency job for dev-zram0.swap failed")."""
+
+    def run_sh(self, before, body, units=(), now=None, env=""):
+        """before: /proc/swaps when the swaps go off (and, unless NOW, the
+        live one); UNITS: the active swap units (a dev-zram*.swap with its
+        setup service active and zram set up).  Returns rc, stdout, stderr,
+        the commands run, the state after (/proc/swaps's swaps and priorities, the active
+        units, zram0's disksize)."""
         t = Path(tempfile.mkdtemp(prefix="oky-swaps-"))
         self.addCleanup(shutil.rmtree, t, True)
         (t / "before").write_text(before)
-        (t / "now").write_text(SWAPS_HEAD if now is None else now)
-        log = t / "log"
-        log.write_text("")
-        stubs = (f"LOG={log}\nPROC_SWAPS={t}/now\nMASKS={t}/masks\n: >\"$MASKS\"\n"
-                 "add() { printf '%s partition 1 0 %s\\n' \"$1\" \"$2\" >>\"$PROC_SWAPS\"; }\n"
-                 "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; }\n"
-                 "swapon() { echo \"swapon $*\" >>\"$LOG\"; if [ \"$1\" = -p ]; then add \"$3\" \"$2\"; else add \"$1\" -9; fi; }\n"
-                 "systemd-escape() { [ \"$1 $2\" = '-p --suffix=swap' ] || return 1; local p=${3#/}; "
-                 "printf '%s.swap\\n' \"${p//\\//-}\"; }\n"
-                 "systemctl() { case $1 in show) [ \"$2 $3\" = '--property=ActiveState --value' ] || return 1; "
-                 f"case ' {' '.join(units)} ' in *\" $4 \"*) echo active ;; *) echo inactive ;; esac ;; "
-                 f"{fail or 'no-such-verb'}) echo \"systemctl $*\" >>\"$LOG\"; return 1 ;; "
-                 "mask|unmask) echo \"systemctl $*\" >>\"$LOG\"; [ \"$2 $3\" = '--runtime --quiet' ] || return 1; "
-                 "sed -i \"/^$4\\$/d\" \"$MASKS\"; [ $1 = unmask ] || echo \"$4\" >>\"$MASKS\" ;; "
-                 "start) echo \"systemctl $*\" >>\"$LOG\"; if grep -qx \"$2\" \"$MASKS\"; then "
-                 "echo \"Failed to start $2: Unit $2 is masked.\" >&2; return 1; fi; "
-                 f"local d=${{2%.swap}}; add \"/${{d//-//}}\" {prio_on_start} ;; "
-                 "*) echo \"systemctl $*\" >>\"$LOG\" ;; esac; }\n")
-        script = ("set -euo pipefail\nHOST_SWAPS=()\n" + function("die") + function("swap_unit") +
-                  function("host_swaps_off") + function("host_swaps_back") + stubs + body.replace("BEFORE", f"{t}/before"))
+        (t / "now").write_text(before if now is None else now)
+        (t / "log").write_text("")
+        st = t / "st"
+        st.mkdir()
+        for f in ("masks", "loaded_masked", "failed"):
+            (st / f).write_text("")
+        active = list(units) + [SVC for u in units if u.startswith("dev-zram")]
+        (st / "active").write_text("".join(u + "\n" for u in active))
+        (t / "sys" / "zram0").mkdir(parents=True)
+        (t / "sys" / "zram0" / "disksize").write_text("4114612224\n" if "dev-zram0.swap" in units else "0\n")
+        script = ("set -euo pipefail\nHOST_SWAPS=()\nHOST_SWAPS_FAILED=\n"
+                  + "".join(function(f) for f in ("die", "swap_unit", "unit_active", "zram_set_up", "zram_reset",
+                                                  "host_swaps_off", "host_swaps_back"))
+                  + f"LOG={t}/log\nPROC_SWAPS={t}/now\nBEFORE={t}/before\nST={st}\nSYS_BLOCK={t}/sys\n{env}\n"
+                  + SYSTEMD_MODEL + body.replace("BEFORE", f"{t}/before"))
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
-        return r.returncode, r.stdout, r.stderr, log.read_text().splitlines()
+        state = ([f"{x.split()[0]} {x.split()[4]}" for x in (t / "now").read_text().splitlines()[1:]], sorted((st / "active").read_text().split()),
+                 (t / "sys" / "zram0" / "disksize").read_text().strip())
+        return r.returncode, r.stdout, r.stderr, (t / "log").read_text().splitlines(), state
 
     def swaps(self, *entries):
         return SWAPS_HEAD + "".join(f"{d:<40}partition\t4018552\t\t0\t\t{p}\n" for d, p in entries)
 
+    ZRAM = SWAPS_HEAD + ZRAM_LINE
     MASK = "systemctl mask --runtime --quiet dev-zram0.swap"
     UNMASK = "systemctl unmask --runtime --quiet dev-zram0.swap"
+    OFF = [MASK, "swapoff /dev/zram0", f"systemctl stop {SVC}"]
+    BACK = [UNMASK, f"systemctl reset-failed {SVC}", "systemctl start dev-zram0.swap"]
+    AS_BEFORE = (["/dev/zram0 100"], ["dev-zram0.swap", SVC], "4114612224")
+    ON_AGAIN = f"the rescue's swap /dev/zram0 is on again (priority 100, dev-zram0.swap active, {SVC} active)"
 
-    def test_zram_unit_masked_off_and_unmasked_on(self):
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
-                                         'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
-                                         'host_swaps_back\necho "left: ${#HOST_SWAPS[@]}"\n', units=["dev-zram0.swap"])
+    def test_model_fails_rehearsal_nines_order(self):
+        # The stand-in does what rehearsal nine's rescue did with the old
+        # order (mask, systemctl stop, unmask, systemctl start): the reset
+        # refused, zram0 still set up, the setup refused, the start failed.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
+            "systemctl mask --runtime --quiet dev-zram0.swap\nsystemctl stop dev-zram0.swap\n"
+            "systemctl unmask --runtime --quiet dev-zram0.swap\nsystemctl start dev-zram0.swap || echo FAILED\n"),
+            units=["dev-zram0.swap"])
+        self.assertEqual((rc, out), (0, "FAILED\n"), err)
+        self.assertIn("A dependency job for dev-zram0.swap failed.", err)
+        self.assertIn("reset zram0 refused", cmds)
+        self.assertIn("setup zram0 refused", cmds)
+        self.assertEqual(state, ([], [], "4114612224"))
+        # Unmasked, as rehearsal eight's: the swapoff first, then the reset.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "systemctl stop dev-zram0.swap\nsystemctl start dev-zram0.swap\n",
+                                                units=["dev-zram0.swap"])
+        self.assertEqual((rc, err, state), (0, "", self.AS_BEFORE))
+
+    def test_zram_off_and_back_as_before(self):
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
+            'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
+            'echo "during: $(tail -n +2 "$PROC_SWAPS" | wc -l) $(cat "$ST/active" | wc -l) $(cat "$SYS_BLOCK/zram0/disksize")"\n'
+            'host_swaps_back\necho "left: ${#HOST_SWAPS[@]} failed: ${HOST_SWAPS_FAILED:-no}"\n'), units=["dev-zram0.swap"])
         self.assertEqual(rc, 0, err)
         self.assertEqual(err, "")
-        # Masked before the stop (nothing can start it between the two),
-        # unmasked before the start.
-        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK, "systemctl start dev-zram0.swap"])
+        # Masked first (nothing can start it after), the swap off by the
+        # kernel's swapoff, then its setup service stopped (its reset after
+        # the swapoff); unmasked, the service's state cleared, the unit
+        # started (the service sets zram0 up anew, the unit's swapon).
+        self.assertEqual(cmds, self.OFF + self.BACK)
         self.assertEqual(out.splitlines(), [
-            "the rescue's swap /dev/zram0 is off while z.sh runs (priority 100, dev-zram0.swap, masked for the runtime): "
-            "a live session has none",
-            "</dev/zram0 100 dev-zram0.swap>", "the rescue's swap /dev/zram0 is on again (priority 100)", "left: 0"])
+            f"the rescue's swap /dev/zram0 is off while z.sh runs (priority 100, dev-zram0.swap masked for the runtime, "
+            f"{SVC} stopped): a live session has none",
+            f"</dev/zram0 100 dev-zram0.swap {SVC}>", "during: 0 0 0", self.ON_AGAIN, "left: 0 failed: no"])
+        self.assertEqual(state, self.AS_BEFORE)
+
+    def test_a_reset_that_didnt_take_is_done_again(self):
+        # udev's blkid holds zram0 for a moment after the swapoff: the
+        # service's reset is refused, zram0 stays set up.  host_swaps_back
+        # resets it (after udevadm settle) before the start.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "host_swaps_off BEFORE\nhost_swaps_back\n",
+                                                units=["dev-zram0.swap"], env="UDEV_RACE=1")
+        self.assertEqual((rc, err), (0, ""))
+        # (The refused reset is the BindsTo= stop's, as systemd sees the swapoff.)
+        self.assertEqual(cmds, [self.MASK, "swapoff /dev/zram0", "reset zram0 refused", f"systemctl stop {SVC}",
+                                self.UNMASK, f"systemctl reset-failed {SVC}",
+                                           "udevadm settle --timeout=10", "zramctl --reset /dev/zram0",
+                                           "systemctl start dev-zram0.swap"])
+        self.assertIn("the rescue's /dev/zram0 was still set up", out)
+        self.assertEqual(out.splitlines()[-1], self.ON_AGAIN)
+        self.assertEqual(state, self.AS_BEFORE)
+
+    def test_a_reset_refused_throughout_is_loud(self):
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
+            "host_swaps_off BEFORE\nhost_swaps_back\necho \"done ${HOST_SWAPS_FAILED:-no}\"\n"),
+            units=["dev-zram0.swap"], env="UDEV_RACE=1 ZRAM_HELD=1")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done 1"), err)
+        self.assertEqual(cmds.count("zramctl --reset /dev/zram0"), 5)
+        self.assertIn("!!! couldn't reset the rescue's /dev/zram0 (zramctl --reset)", err)
+        self.assertIn("A dependency job for dev-zram0.swap failed.", err)
+        self.assertIn(f"!!! the rescue's swap /dev/zram0 isn't on again, dev-zram0.swap isn't active, {SVC} isn't active",
+                      err)
 
     def test_a_pull_during_zsh_is_refused(self):
         # What started it during rehearsal eight's z.sh (a start job reaching
-        # dev-zram0.swap: swap.target's Wants=, dev-zram0.device's, the setup
-        # service's BindsTo=) gets "Unit is masked"; zram0 stays off until
+        # dev-zram0.swap) gets "Unit is masked"; zram0 stays off until
         # host_swaps_back, and isn't reported as having come back.
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
-                                         "host_swaps_off BEFORE\n"
-                                         "systemctl start dev-zram0.swap 2>/dev/null && echo STARTED || echo REFUSED\n"
-                                         'test "$(tail -n +2 "$PROC_SWAPS")" = "" && echo OFF\n'
-                                         "host_swaps_back\n", units=["dev-zram0.swap"])
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(err, "")
-        self.assertEqual(out.splitlines()[1:4], ["REFUSED", "OFF", "the rescue's swap /dev/zram0 is on again (priority 100)"])
-        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap",
-                                self.UNMASK, "systemctl start dev-zram0.swap"])
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
+            "host_swaps_off BEFORE\nsystemctl start dev-zram0.swap 2>/dev/null && echo STARTED || echo REFUSED\n"
+            'test "$(tail -n +2 "$PROC_SWAPS")" = "" && echo OFF\nhost_swaps_back\n'), units=["dev-zram0.swap"])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out.splitlines()[1:], ["REFUSED", "OFF", self.ON_AGAIN])
+        self.assertEqual(cmds, self.OFF + ["systemctl start dev-zram0.swap"] + self.BACK)
+        self.assertEqual(state, self.AS_BEFORE)
 
-    def test_the_trap_unmasks_and_starts(self):
+    def test_the_trap_brings_it_back(self):
         # A failure while z.sh runs: the EXIT trap (cleanup's host_swaps_back)
-        # unmasks and starts it; a second host_swaps_back does nothing.
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
-                                         "trap 'host_swaps_back; host_swaps_back' EXIT\nhost_swaps_off BEFORE\nexit 3\n",
-                                         units=["dev-zram0.swap"])
-        self.assertEqual(rc, 3, err)
-        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK, "systemctl start dev-zram0.swap"])
-        self.assertIn("the rescue's swap /dev/zram0 is on again (priority 100)", out)
+        # puts it back; a second host_swaps_back does nothing.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "trap 'host_swaps_back; host_swaps_back' EXIT\n"
+                                                "host_swaps_off BEFORE\nexit 3\n", units=["dev-zram0.swap"])
+        self.assertEqual((rc, err), (3, ""))
+        self.assertEqual(cmds, self.OFF + self.BACK)
+        self.assertEqual(out.splitlines()[-1], self.ON_AGAIN)
+        self.assertEqual(state, self.AS_BEFORE)
+
+    def test_an_unmask_without_reload(self):
+        # systemctl unmask reloads systemd; should it not have, the unit
+        # still reads masked, and host_swaps_back reloads.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "host_swaps_off BEFORE\nNORELOAD=1\nhost_swaps_back\n",
+                                                units=["dev-zram0.swap"])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(cmds, self.OFF + [self.UNMASK, "systemctl daemon-reload"] + self.BACK[1:])
+        self.assertEqual(state, self.AS_BEFORE)
 
     def test_bare_swaps_by_swapoff_and_swapon(self):
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/sdb2", 5), ("/swapfile", -2)),
-                                         "host_swaps_off BEFORE\nhost_swaps_back\n")
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(err, "")
+        before = self.swaps(("/dev/sdb2", 5), ("/swapfile", -2))
+        rc, out, err, cmds, state = self.run_sh(before, "host_swaps_off BEFORE\nhost_swaps_back\n")
+        self.assertEqual((rc, err), (0, ""))
         self.assertEqual(cmds, ["swapoff /dev/sdb2", "swapoff /swapfile", "swapon -p 5 /dev/sdb2", "swapon /swapfile"])
+        self.assertEqual(out.splitlines()[-2:], ["the rescue's swap /dev/sdb2 is on again (priority 5)",
+                                                 "the rescue's swap /swapfile is on again (priority -9)"])
+
+    def test_a_unit_with_nothing_bound(self):
+        # An fstab swap's unit: off by swapoff, nothing else stopped; back by
+        # its unit, no reset.
+        rc, out, err, cmds, state = self.run_sh(self.swaps(("/dev/sdb2", 5)), "host_swaps_off BEFORE\nhost_swaps_back\n",
+                                                units=["dev-sdb2.swap"])
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(cmds, ["systemctl mask --runtime --quiet dev-sdb2.swap", "swapoff /dev/sdb2",
+                                "systemctl unmask --runtime --quiet dev-sdb2.swap", "systemctl start dev-sdb2.swap"])
+        self.assertEqual(out.splitlines()[-1], "the rescue's swap /dev/sdb2 is on again (priority 5, dev-sdb2.swap active)")
+        self.assertEqual(state[:2], (["/dev/sdb2 5"], ["dev-sdb2.swap"]))
 
     def test_none(self):
-        rc, out, err, cmds = self.run_sh(SWAPS_HEAD, "host_swaps_off BEFORE\nhost_swaps_back\necho done\n")
+        rc, out, err, cmds, _ = self.run_sh(SWAPS_HEAD, "host_swaps_off BEFORE\nhost_swaps_back\necho done\n")
         self.assertEqual((rc, out, err, cmds), (0, "done\n", "", []))
 
     def test_came_back_during_zsh_is_said(self):
-        # On again before host_swaps_back (not by its unit: masked): said
-        # loudly, unmasked, not started twice.
-        zram = self.swaps(("/dev/zram0", 100))
-        rc, out, err, cmds = self.run_sh(zram, "host_swaps_off BEFORE\nhost_swaps_back\n", units=["dev-zram0.swap"], now=zram)
+        # On again before host_swaps_back (its unit and service started by
+        # something past the mask): said loudly, unmasked, not started twice.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, (
+            "host_swaps_off BEFORE\nadd /dev/zram0 100; put active dev-zram0.swap; put active " + SVC + "\n"
+            "host_swaps_back\necho \"failed: ${HOST_SWAPS_FAILED:-no}\"\n"), units=["dev-zram0.swap"])
         self.assertEqual(rc, 0, err)
-        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK])
+        self.assertEqual(cmds, self.OFF + [self.UNMASK])
         self.assertIn("!!! the rescue's swap /dev/zram0 was on again before it was turned back on", err)
+        self.assertEqual(out.splitlines()[-1], "failed: no")
 
-    def test_back_only_warns(self):
-        zram = self.swaps(("/dev/zram0", 100))
-        body = "host_swaps_off BEFORE\nhost_swaps_back\necho done\n"
-        rc, out, err, _ = self.run_sh(zram, body, units=["dev-zram0.swap"], fail="start")
-        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
-        self.assertIn("couldn't start dev-zram0.swap (/dev/zram0) again", err)
-        self.assertIn("the rescue's swap /dev/zram0 isn't on again", err)
-        rc, out, err, _ = self.run_sh(zram, body, units=["dev-zram0.swap"], prio_on_start=50)
-        self.assertEqual(rc, 0, err)
-        self.assertIn("the rescue's swap /dev/zram0 is on again with priority 50, not 100", err)
-        # An unmask that fails: said, and the start (refused) said too.
-        rc, out, err, cmds = self.run_sh(zram, body, units=["dev-zram0.swap"], fail="unmask")
-        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
-        self.assertIn("couldn't unmask dev-zram0.swap (/dev/zram0): masked until the rescue reboots", err)
-        self.assertIn("the rescue's swap /dev/zram0 isn't on again", err)
+    def test_back_is_loud_and_marks_the_run(self):
+        body = "host_swaps_off BEFORE\nhost_swaps_back\necho \"done ${HOST_SWAPS_FAILED:-no}\"\n"
+        rc, out, err, _, _ = self.run_sh(self.ZRAM, body, units=["dev-zram0.swap"], env="FAIL=start")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done 1"), err)
+        self.assertIn("!!! couldn't start dev-zram0.swap (/dev/zram0) again", err)
+        self.assertIn("!!! the rescue's swap /dev/zram0 isn't on again", err)
+        rc, out, err, _, _ = self.run_sh(self.ZRAM, body, units=["dev-zram0.swap"], env="PRIO_ON_START=50")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done 1"), err)
+        self.assertIn("!!! the rescue's swap /dev/zram0 is on again with priority 50, not 100", err)
+        # An unmask that fails: said, the reload doesn't help, the start is
+        # refused and said too.
+        rc, out, err, cmds, _ = self.run_sh(self.ZRAM, body, units=["dev-zram0.swap"], env="FAIL=unmask")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done 1"), err)
+        self.assertIn("!!! couldn't unmask dev-zram0.swap (/dev/zram0): masked until the rescue reboots", err)
+        self.assertIn("systemctl daemon-reload", cmds)
+        self.assertIn("!!! the rescue's swap /dev/zram0 isn't on again", err)
 
     def test_off_stops_when_a_swap_stays_on(self):
-        # The stop fails: unmasked again, and the bootstrap stops.
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
-                                         units=["dev-zram0.swap"], fail="stop")
+        # The swapoff fails: unmasked again, nothing else stopped, the
+        # bootstrap stops.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "host_swaps_off BEFORE\necho past\n",
+                                                units=["dev-zram0.swap"], env="SWAPOFF_FAIL=1")
         self.assertEqual(rc, 1)
         self.assertNotIn("past", out)
-        self.assertIn("couldn't stop the rescue's swap /dev/zram0 (dev-zram0.swap)", err)
-        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK])
-        # The mask fails: nothing stopped, the bootstrap stops.
-        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
-                                         units=["dev-zram0.swap"], fail="mask")
+        self.assertIn("couldn't turn the rescue's swap /dev/zram0 (dev-zram0.swap) off", err)
+        self.assertEqual(cmds, [self.MASK, "swapoff /dev/zram0", self.UNMASK])
+        self.assertEqual(state, self.AS_BEFORE)
+        # The mask fails: nothing touched, the bootstrap stops.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "host_swaps_off BEFORE\necho past\n",
+                                                units=["dev-zram0.swap"], env="FAIL=mask")
         self.assertEqual(rc, 1)
         self.assertIn("couldn't mask the rescue's swap unit dev-zram0.swap (/dev/zram0) for z.sh", err)
         self.assertEqual(cmds, [self.MASK])
+        self.assertEqual(state, self.AS_BEFORE)
+
+    def test_a_failed_stop_of_the_service_only_warns(self):
+        # The swap is off (what z.sh needs); the service's own stop, which
+        # systemd's BindsTo= has done already, failing is said.
+        rc, out, err, cmds, state = self.run_sh(self.ZRAM, "host_swaps_off BEFORE\nhost_swaps_back\n",
+                                                units=["dev-zram0.swap"], env="FAIL=stop")
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"!!! couldn't stop {SVC}, bound to the rescue's swap /dev/zram0", err)
+        self.assertEqual(state, self.AS_BEFORE)
 
     def test_around_zsh_and_by_the_trap(self):
         # Off after the erase, right before z.sh (the disk has no swap then);
@@ -1807,9 +1993,28 @@ class HostSwaps(unittest.TestCase):
         self.assertLess(after.index("\nclose_swap\n"), after.index('step "facts"'))
         self.assertIn("host_swaps_back", function("cleanup"))
         self.assertEqual(pinned("PROC_SWAPS"), "/proc/swaps")
-        # The mask for the runtime only (gone at the rescue's next boot).
-        self.assertIn('systemctl mask --runtime --quiet "$u"', function("host_swaps_off"))
+        # The mask for the runtime only (gone at the rescue's next boot); no
+        # systemctl stop of a masked swap unit (rehearsal nine).
+        off_fn = function("host_swaps_off")
+        self.assertIn('systemctl mask --runtime --quiet "$u"', off_fn)
+        self.assertNotIn('systemctl stop "$u"', off_fn)
+        self.assertLess(off_fn.index('systemctl mask --runtime'), off_fn.index('swapoff "$s"'))
+        self.assertLess(off_fn.index('swapoff "$s"'), off_fn.index('systemctl stop "$x"'))
         self.assertIn('systemctl unmask --runtime --quiet "$u"', function("host_swaps_back"))
+        # zramctl is the rescue's (util-linux), udevadm a required tool.
+        self.assertIn(" udevadm ", TEXT[TEXT.index("for t in lsblk"):].split("\n", 1)[0])
+
+    def test_a_good_install_stays_one(self):
+        # A swap not back as it was: the install's line is printed all the
+        # same, then the exit is 3; the EXIT trap's run of host_swaps_back
+        # makes a clean exit 3 too.
+        end = TEXT[TEXT.index("\necho BKO-OPENKYLIN-INSTALL-OK\n"):]
+        self.assertIn("if [[ -n $HOST_SWAPS_FAILED ]]; then", end)
+        self.assertIn("    exit 3\n", end)
+        self.assertEqual(TEXT.count("echo BKO-OPENKYLIN-INSTALL-OK"), 1)
+        self.assertRegex(TEXT, r"(?m)^HOST_SWAPS_FAILED=$")
+        cl = function("cleanup")
+        self.assertLess(cl.index("host_swaps_back"), cl.index("[[ -z ${HOST_SWAPS_FAILED:-} || $rc != 0 ]] || exit 3"))
 
     def test_rehearsal_checks_them(self):
         # Read before the bootstrap and after it, compared: the rescue's

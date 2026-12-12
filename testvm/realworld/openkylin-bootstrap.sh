@@ -104,6 +104,10 @@
 # dev-zram0.swap) is masked for the time (systemctl mask --runtime), as the
 # rescue's systemd started it again during rehearsal eight's z.sh; the mask
 # goes when it comes back on (and with a reboot, should the script be killed).
+# It goes off by swapoff, then its setup service (BindsTo= it) is stopped,
+# whose reset of zram0 thus comes after the swapoff; it comes back by
+# systemctl start, as at boot, with zram0 reset first if that reset didn't
+# take (rehearsal nine).
 #
 # The installer's own side effects on the machine that runs it (in its
 # scripts): swapoff -a (00umount; the rescue's are off already), dmsetup remove
@@ -124,7 +128,8 @@
 # trap runs) could leave it at 0; a restore that fails is said loudly, with
 # the command that puts it back, and fails the run.
 #
-# Prints BKO-OPENKYLIN-INSTALL-OK.
+# Prints BKO-OPENKYLIN-INSTALL-OK.  Exits 3 after it if the rescue's own
+# swaps didn't come back as they were (the install is good; said with "!!!").
 
 set -euo pipefail
 
@@ -170,6 +175,7 @@ PIVOT_OLD=/run/bko-pivot
 PROC_SWAPS=/proc/swaps
 SYS_BLOCK=/sys/class/block
 HOST_SWAPS=()
+HOST_SWAPS_FAILED=
 USAGE="usage: openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
 
 die() { echo "openkylin-bootstrap: $*" >&2; exit 1; }
@@ -559,63 +565,136 @@ swap_unit() {
     [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
     printf '%s\n' "$u"
 }
+# unit_active UNIT: systemd has UNIT active.
+unit_active() { [[ $(systemctl show --property=ActiveState --value "$1" 2>/dev/null) == active ]]; }
+# zram_set_up NAME: zram NAME (zram0) is configured (a disksize; the kernel
+# refuses a new comp_algorithm or disksize then, EBUSY, so zram-generator's
+# --setup-device fails on it).
+zram_set_up() { [[ -r $SYS_BLOCK/$1/disksize && $(<"$SYS_BLOCK/$1/disksize") != 0 ]]; }
+# zram_reset NAME: zram NAME unconfigured, as its unit's ExecStop
+# (zram-generator --reset-device) leaves it, by zramctl --reset once udev
+# has let go of it (the kernel refuses a reset, EBUSY, while anything has
+# the device open: a swap on it, or udev's blkid after the swapoff closed
+# it).  A few tries.
+zram_reset() {
+    local _
+    for _ in 1 2 3 4 5; do
+        udevadm settle --timeout=10 >/dev/null 2>&1 || true
+        zramctl --reset "/dev/$1" 2>/dev/null || true
+        zram_set_up "$1" || return 0
+        sleep 1
+    done
+    return 1
+}
 # host_swaps_off SWAPS: the rescue's own swaps (every one in SWAPS, its
 # /proc/swaps, taken before z.sh: the disk has none then) off while z.sh
-# runs, each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for
+# runs, each recorded in HOST_SWAPS as "DEV PRIORITY UNIT BOUND" (UNIT the
+# swap's systemd unit, BOUND the units BindsTo= it, comma-separated; - for
 # none).  A live session has no swap of its own, and genfstab writes every
 # swap in /proc/swaps into the new fstab (rehearsal six: "/dev/zram0 none
-# swap defaults,pri=100").  A swap a systemd unit holds goes off through
-# systemctl: zram-generator's systemd-zram-setup@zram0.service is BindsTo=
-# dev-zram0.swap, so a bare swapoff makes systemd stop it, and its ExecStop
-# resets the device (linuxlite-bootstrap.sh's first rehearsal).  The unit is
-# masked first, for the runtime only (/run/systemd/system), then stopped: a
-# stopped dev-zram0.swap is started again by any job that reaches it, and
-# one did during rehearsal eight's z.sh (zram0 was back with the unit's
-# Priority=100 when genfstab read /proc/swaps).  Its pullers on the rescue:
-# swap.target (zram-generator's swap.target.wants link), dev-zram0.device
-# (systemd makes a device Wants= a swap unit of its node), and
-# systemd-zram-setup@zram0.service (BindsTo=).  A masked unit takes no start
-# job from any of them; host_swaps_back unmasks it.
+# swap defaults,pri=100").
+#
+# The rescue's zram0 is zram-generator's: dev-zram0.swap (Requires= and
+# After= systemd-zram-setup@zram0.service, Priority=100, Options=discard)
+# and the setup service's drop-in BindsTo=dev-zram0.swap; the service's
+# ExecStart sets the device up (comp_algorithm, disksize, mkswap), its
+# ExecStop resets it.  The unit is masked first, for the runtime only
+# (/run/systemd/system): a stopped dev-zram0.swap is started again by any
+# job that reaches it (swap.target's Wants=, dev-zram0.device's, the
+# service's BindsTo=), and one did during rehearsal eight's z.sh.  A masked
+# unit takes no start job, but it has lost its own dependencies (systemctl
+# mask reloads systemd, and a masked unit is loaded with no unit file), so
+# its After= the setup service is gone: rehearsal nine's systemctl stop of
+# the masked unit stopped the service alongside the swap, the service's
+# reset ran while zram0 was still a swap (refused), and zram0 stayed set up,
+# which the service's setup then refused when host_swaps_back started the
+# unit ("A dependency job for dev-zram0.swap failed").  So the swap goes off
+# by swapoff, the kernel's, done before systemd hears of it, and only then
+# is each unit bound to it stopped (systemd's stop job for its BindsTo=,
+# waited for, or a new one): the reset comes after the swapoff.  Whether
+# the reset took is not relied on here; host_swaps_back sees to it.
 host_swaps_off() {
-    local s t prio u
+    local s t prio u b x bs
     while read -r s t _ _ prio; do
         [[ $s == /* ]] || continue
+        b=-
         if u=$(swap_unit "$s"); then
+            read -ra bs <<<"$(systemctl show --property=BoundBy --value "$u" 2>/dev/null)"
+            b=$(IFS=,; echo "${bs[*]-}")
+            [[ -n $b ]] || b=-
             systemctl mask --runtime --quiet "$u" || die "couldn't mask the rescue's swap unit $u ($s) for z.sh"
-            if ! systemctl stop "$u"; then
+            if ! swapoff "$s"; then
                 systemctl unmask --runtime --quiet "$u" || true
-                die "couldn't stop the rescue's swap $s ($u)"
+                die "couldn't turn the rescue's swap $s ($u) off"
             fi
+            for x in ${b//,/ }; do
+                [[ $x == - ]] || systemctl stop "$x" || echo "!!! couldn't stop $x, bound to the rescue's swap $s ($u): its swap is off all the same" >&2
+            done
         else
             u=-
             swapoff "$s" || die "couldn't turn the rescue's swap $s off"
         fi
-        HOST_SWAPS+=("$s $prio $u")
-        echo "the rescue's swap $s is off while z.sh runs (priority $prio$([[ $u == - ]] || echo ", $u, masked for the runtime")): a live session has none"
+        HOST_SWAPS+=("$s $prio $u $b")
+        echo "the rescue's swap $s is off while z.sh runs (priority $prio$([[ $u == - ]] || echo ", $u masked for the runtime")$([[ $b == - ]] || echo ", ${b//,/ and } stopped")): a live session has none"
     done < <(tail -n +2 "$1")
 }
-# host_swaps_back: the rescue's own swaps on again: a unit's unmasked, then
-# through systemctl start (zram-generator sets zram0 up anew, and the unit's
-# Priority= applies), a bare one by swapon with the priority it had.  One
-# that is on already came back during z.sh, which is said (its line would be
-# in the new fstab).  Only warns: run after z.sh and by the EXIT trap.
+# host_swaps_back: the rescue's own swaps on again as they were.  A unit's
+# is unmasked (systemctl unmask reloads systemd; reloaded here if the unit
+# still reads masked), then started by systemctl start, as at boot: its
+# Requires= starts the setup service, which sets zram0 up anew (zstd, the
+# size, mkswap), then the unit's swapon with its Priority= and Options=.
+# That needs zram0 unconfigured when the service is stopped: if the reset of
+# the service's ExecStop didn't take (the device was busy), it is reset here
+# first (zram_reset), the service's failed state cleared.  A bare swap goes
+# on by swapon with the priority it had.  One that is on already came back
+# during z.sh, which is said (its line would be in the new fstab).  Each is
+# checked after: on, with its priority, its unit and the units bound to it
+# active; one that isn't is said with "!!!" and sets HOST_SWAPS_FAILED (the
+# run exits non-zero at its end, after BKO-OPENKYLIN-INSTALL-OK: a good
+# install stays one).  Run after z.sh and by the EXIT trap.
 host_swaps_back() {
-    local r s prio u now
+    local r s prio u b x now bad
     for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
-        read -r s prio u <<<"$r"
+        read -r s prio u b <<<"$r"
+        [[ -n $b ]] || b=-
         if [[ $u != - ]]; then
-            systemctl unmask --runtime --quiet "$u" || echo "couldn't unmask $u ($s): masked until the rescue reboots (systemctl unmask --runtime $u)" >&2
+            systemctl unmask --runtime --quiet "$u" || echo "!!! couldn't unmask $u ($s): masked until the rescue reboots (systemctl unmask --runtime $u)" >&2
+            if [[ $(systemctl show --property=LoadState --value "$u" 2>/dev/null) == masked ]]; then
+                systemctl daemon-reload || echo "!!! couldn't reload systemd ($u still masked)" >&2
+            fi
         fi
         if awk -v d="$s" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS"; then
             echo "!!! the rescue's swap $s was on again before it was turned back on (something started it while z.sh ran)" >&2
-        elif [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
-        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
-        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        elif [[ $u != - ]]; then
+            bad=
+            for x in ${b//,/ }; do [[ $x == - ]] || ! unit_active "$x" || bad=1; done
+            if [[ $b != - && -z $bad ]]; then
+                for x in ${b//,/ }; do [[ $x == - ]] || systemctl reset-failed "$x" >/dev/null 2>&1 || true; done
+                if [[ $s == /dev/zram* ]] && zram_set_up "${s#/dev/}"; then
+                    if zram_reset "${s#/dev/}"; then
+                        echo "the rescue's $s was still set up (the reset as its setup service stopped didn't take): reset, for the service to set it up anew"
+                    else
+                        echo "!!! couldn't reset the rescue's $s (zramctl --reset): its setup service will refuse it" >&2
+                    fi
+                fi
+            fi
+            systemctl start "$u" || echo "!!! couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "!!! couldn't turn $s on again" >&2
+        else swapon "$s" || echo "!!! couldn't turn $s on again" >&2
         fi
         now=$(awk -v d="$s" '$1 == d { print $5 }' "$PROC_SWAPS")
-        if [[ -z $now ]]; then echo "the rescue's swap $s isn't on again" >&2
-        elif (( prio >= 0 && now != prio )); then echo "the rescue's swap $s is on again with priority $now, not $prio" >&2
-        else echo "the rescue's swap $s is on again (priority $now)"
+        bad=
+        if [[ -z $now ]]; then bad="isn't on again"
+        elif (( prio >= 0 && now != prio )); then bad="is on again with priority $now, not $prio"
+        fi
+        for x in $u ${b//,/ }; do
+            [[ $x == - ]] || unit_active "$x" || bad="${bad:+$bad, }$x isn't active"
+        done
+        if [[ -n $bad ]]; then
+            echo "!!! the rescue's swap $s $bad" >&2
+            HOST_SWAPS_FAILED=1
+        else
+            echo "the rescue's swap $s is on again (priority $now$([[ $u == - ]] || echo ", $u active")$([[ $b == - ]] || echo ", ${b//,/ and } active"))"
         fi
     done
     HOST_SWAPS=()
@@ -945,7 +1024,8 @@ close_disk() {
 # checks' mounts, its swap), the disk closed, the mounts and loop devices,
 # the disk closed again by the rescue's tools if the first try left the
 # mapping (a mount the processes held), the rescue's swaps back.  A failed
-# restore makes even a clean exit fail.
+# restore (af_alg_restrict's, or the rescue's swaps') makes even a clean exit
+# fail.
 cleanup() {
     local rc=$? af_alg_ok=1
     set +e
@@ -962,6 +1042,7 @@ cleanup() {
         rmdir "$W" 2>/dev/null
     fi
     [[ -n $af_alg_ok || $rc != 0 ]] || exit 1
+    [[ -z ${HOST_SWAPS_FAILED:-} || $rc != 0 ]] || exit 3
 }
 # umount_checks: the checks' read-only views, all on the tmpfs at $C (umount
 # -R takes a mount point: rehearsal six's $C was a plain directory, its
@@ -1333,3 +1414,9 @@ trap - EXIT
 rmdir "$W" 2>/dev/null || true
 sync
 echo BKO-OPENKYLIN-INSTALL-OK
+# The install is good whatever became of the rescue's own swaps; one not
+# back as it was (host_swaps_back said which, with "!!!") makes the exit 3.
+if [[ -n $HOST_SWAPS_FAILED ]]; then
+    echo "!!! openkylin-bootstrap: the install is done, but the rescue's swaps aren't as they were before it (above)" >&2
+    exit 3
+fi

@@ -146,7 +146,11 @@ command line or `enable-swapfile` (:625-632).
 - `10partition` (BIOS) returns on EFI; `10partition-custom` and
   `10partition-efi-custom` return (`disk-custom` false).
 - `10partition-efi` runs (automatic-installation 1, EFI). It sources
-  `autopart-efi.sh` (:20) for the sizes, then: `parted -s disk mktable gpt`
+  `autopart-efi.sh` (:20) for the sizes (its line 120, `[
+  $data_customize_size -gt 0 ]`, prints `[: false: integer expected`: the
+  GUI leaves `data-customize-size=false`, the test fails as false and
+  `set -e` ignores an `if` test, so the data LV keeps its computed size;
+  the GUI's run prints the same, nothing else follows from it), then: `parted -s disk mktable gpt`
   (:31); `mkpart "EFI" fat32 1MiB 513MiB` (:37); `mkpart "boot" ext4`
   513-2561 MiB (:42); `mkpart "SYSROOT" ext4 2561MiB 100%` (:49, with
   encryption, TPM or LVM). Encryption, no data disk (:53-151):
@@ -244,6 +248,77 @@ The live kernel 7.0.0-4-generic has `CONFIG_CRYPTO_SM4_GENERIC=m` and ships
 in /proc/crypto: **sm4-xts-plain64, 256-bit key, sha256**, LUKS2
 (cryptsetup 2.8.4's default type; argon2id assumed from its defaults).
 
+The live root's cryptsetup 2.8.4 uses OpenSSL 3.5.5, which gives it no
+SM4-XTS: run on Chopin (Debian 7.2.12, no SM4 in its kernel),
+`cryptsetup benchmark -c sm4-xts-plain64 -s 256` says "Cannot initialize
+cipher sm4, mode xts" while aes-xts works. So SM4 is the kernel's: the
+keyslot encryption of luksFormat (`luks2_encrypt_to_storage` ->
+`crypt_storage_wrapper_init`) goes to AF_ALG `xts(sm4)`, or as root to a
+temporary dm-crypt mapping, and the volume to dm-crypt. `xts(sm4)` takes its
+tweak from the single-block cipher `sm4`, which only `sm4_generic` gives;
+`sm4-aesni-avx` and `-avx2` give only `ecb`, `cbc` and `ctr(sm4)`
+skciphers (they speed up the ecb half when loaded). A `grep sm4
+/proc/crypto` matches those too, so it proves nothing about xts.
+
+### SM4 on the BackOtter rescue
+
+Second rehearsal (24d07c6e, Chopin, `-cpu host`): 10partition-efi failed
+with `modprobe: FATAL: Module sm4_generic not found in directory
+/lib/modules/7.3.0-11-generic` and then `Cannot use sm4-xts-plain64 cipher
+for keyslot encryption.` (bootstrap.log lines 75-76). The modprobe line is
+harmless: it is the live root's modprobe, whose /lib/modules has only
+7.0.0-4-generic. The grep matched because the bootstrap's own preflight had
+loaded `sm4_generic` (nothing else puts a word "sm4" in /proc/crypto at
+boot: none of the SM4 modules has an x86cpu alias).
+
+What the rescue (`kubuntu2604-rescue/rescue-test.img`, kernel
+7.3.0-11-generic, cryptsetup 2.8.7, OpenSSL 4.0.3) has, read from its
+squashfs layers: `/boot/config-7.3.0-11-generic` sets `CRYPTO_SM4=m`,
+`CRYPTO_SM4_GENERIC=m`, `CRYPTO_SM4_AESNI_AVX_X86_64=m`,
+`CRYPTO_SM4_AESNI_AVX2_X86_64=m`, `CRYPTO_XTS=y`, `CRYPTO_ECB=y`,
+`CRYPTO_USER_API_SKCIPHER=m`, `DM_CRYPT=m`; `kernel/crypto/sm4.ko.zst` (the
+library), `sm4_generic.ko.zst`, `af_alg`, `algif_skcipher` and
+`arch/x86/crypto/sm4-aesni-avx{,2}-x86_64.ko.zst` are in the base layer, and
+both layers' `modules.dep` and `modules.alias` list them (`crypto-sm4` ->
+all three drivers); `modules.builtin` has `xts` and `ecb`. That is the live
+kernel 7.0.0-4's set line for line: same config lines, same modules, same
+aliases; `sm4_generic` imports the same four symbols in both. No rename, no
+merge, no AVX-only build. So the rescue image has what an sm4-xts-plain64
+volume needs, by its contents.
+
+Why luksFormat still failed is not known yet: AF_ALG `xts(sm4)` and the
+dm-crypt fallback both failed in the chroot. It can't be reproduced off the
+rescue (no x86 kernel with SM4 within reach without a QEMU run). The
+bootstrap now loads `af_alg`, `algif_skcipher` and `sm4_generic` itself,
+requires the `sm4` cipher in /proc/crypto (`kernel_sm4`), and makes the
+volume for real twice before touching the disk (`sm4_use`), by the rescue's
+cryptsetup and by the live root's: a LUKS2 file with `-c sm4-xts-plain64
+-h sha256 -s 256` (the keyslot step that failed), luksDump's cipher and key
+size, `cryptsetup open` (dm-crypt), `status`'s cipher and key size, 1 MiB
+written through and read back, closed. A failure refuses with cryptsetup's
+words and a failed luksFormat's `--debug` lines, so the next rehearsal says
+which path failed. Never AES: no code in the script names it (a unit test
+holds that).
+
+CPUs: Chopin's Ryzen 5 5600H (Zen 3) has avx, avx2, aes and vaes, no gfni
+and no AVX-512 (the guest's console: XSAVE features x87, SSE, AVX only);
+the A100's Intel N100 (Gracemont) has avx, avx2, aes-ni, vaes and gfni, no
+AVX-512 (Intel's specification, not read off the machine). Both can run
+`sm4-aesni-avx2`; neither changes what xts needs (`sm4_generic`). The
+rehearsal and the A100 are alike here.
+
+**Restore**: bko-holt restoring this system opens or re-creates the LUKS on
+the rescue, with the rescue's cryptsetup and kernel: `sm4_generic` (by the
+`crypto-sm4` alias), `xts` (built in) and `dm_crypt` are there, so restore
+is not blocked by the image's contents. It is proved only when the
+bootstrap's rescue-side `sm4_use` passes. **If it fails with the rescue's
+own cryptsetup, that is a gap in the rescue image and blocks both the
+rehearsal and restore of SM4 volumes**: report it for the image (what
+`--debug` names; the kernel needs `CRYPTO_SM4_GENERIC`, `CRYPTO_XTS`,
+`CRYPTO_USER_API_SKCIPHER` and `DM_CRYPT` usable). The only alternative is
+an AES volume, which isn't what the installer makes on the A100: it needs
+the user's decision, not a fallback.
+
 ## The layout on the A100
 
 The A100's Samsung PM9C1a 512 GB (serial S7XMNF0Y787118) is taken as
@@ -282,11 +357,15 @@ them. In order:
    (`check_passphrase`: Kubuntu's rules, plus no `\` or `"`, which QSettings
    escapes, and no leading `-`, which the installer's `echo` would take as
    an option). The rescue's command line must have none of the mode words
-   the scripts grep for (`cmdline_ok`). SM4 must be in /proc/crypto after
-   `modprobe sm4_generic` (the live root has no modules for the rescue's
-   kernel, so the installer's own modprobe can't load it; without SM4 the
-   volume would be AES). No device-mapper device may be open (do_os_prober
-   removes them all). The ISO's size and SHA256.
+   the scripts grep for (`cmdline_ok`). `af_alg`, `algif_skcipher` and
+   `sm4_generic` loaded (the live root has no modules for the rescue's
+   kernel, so the installer's own modprobe can't load them; without SM4 the
+   volume would be AES); the `sm4` cipher must be in /proc/crypto
+   (`kernel_sm4`). No device-mapper device may be open (do_os_prober
+   removes them all). An sm4-xts-plain64 LUKS2 volume with a 256-bit key
+   made, opened and used for real by the rescue's cryptsetup (`sm4_use`,
+   above), and again by the live root's once the chroot is up, before the
+   erase. The ISO's size and SHA256.
 2. The disk by serial: Kubuntu's checks, word for word.
 3. A private tmpfs at `/run/bko-openkylin`. The ISO loop-mounted
    (`losetup --find --show --read-only`; the mount's type and squashfs size

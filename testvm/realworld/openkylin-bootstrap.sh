@@ -46,7 +46,8 @@
 # 512 MiB at 1 MiB, vfat labelled ESP, the esp flag; p2 "boot" 2048 MiB,
 # ext4 SYSBOOT (/boot); p3 "SYSROOT" to the end, LUKS2 (cryptsetup's defaults
 # but -c sm4-xts-plain64 -h sha256 -s 256, when the kernel has SM4, which
-# the live kernel's sm4_generic gives; aes-xts-plain64 -s 512 otherwise)
+# the live kernel's sm4_generic gives; aes-xts-plain64 -s 512 otherwise: so
+# this refuses unless an sm4-xts-plain64 volume works here, sm4_use)
 # opened as <disk>3_crypt (nvme0n1p3_crypt), one PV of the VG kylin-vg with
 # the LVs root (ext4 SYSROOT, at most 102400), data (ext4 DATA, the rest),
 # backup (ext4 KYLIN-BACKUP, disk/9, 16384 to 102400) and swap (SWAP, the
@@ -123,6 +124,7 @@ EFI_MIB=512
 BOOT_MIB=2048
 EXTENT_MIB=4
 LUKS_HDR_MIB=16
+# shellcheck disable=SC2100  # a cipher name, not arithmetic
 CIPHER=sm4-xts-plain64
 KEY_BITS=256
 # openKylin's archive as .kylin-post-actions writes openkylin.sources for the
@@ -158,6 +160,56 @@ check_passphrase() {
 # swap file, minimal system, OEM, extra hooks).
 cmdline_ok() {
     ! grep -qE 'automatic|ple-mode|test-mode|url=|cfg=|hooks=|factory-backup|auti-mode|auti-only|kyswapfile|kylin-minimal|oem-config/enable=true|auditmode'
+}
+
+# kernel_sm4: the SM4 algorithms in /proc/crypto (stdin), one line each,
+# "NAME DRIVER MODULE TYPE"; fails unless the single-block cipher "sm4" is
+# there.  xts(sm4) takes its tweak from that cipher, whatever gives ecb(sm4):
+# sm4_generic gives it (sm4-aesni-avx and -avx2 give only ecb, cbc and ctr
+# skciphers), and a grep for "sm4" matches either.
+kernel_sm4() {
+    awk -F ' *: *' '
+        $1 == "name" { n = $2; d = m = "" } $1 == "driver" { d = $2 } $1 == "module" { m = $2 }
+        $1 == "type" && n ~ /(^|\()sm4(\)|$)/ { print n, d, m, $2; if (n == "sm4" && $2 == "cipher") ok = 1 }
+        END { exit !ok }'
+}
+
+# sm4_use DIR [RUN...]: the volume 10partition-efi makes, made for real, by
+# RUN's cryptsetup (the rescue's, or the live root's by "live"): a LUKS2
+# file in DIR (as RUN sees it) with -c $CIPHER -h sha256 -s $KEY_BITS
+# (luksFormat encrypts its keyslot with that cipher: the step that fails
+# when the kernel can't), its header read back, opened (dm-crypt with that
+# cipher and key size), written through and read back, closed.  The key is
+# random, not the passphrase.  Prints cryptsetup's complaint on a failure,
+# and a failed luksFormat's --debug lines (which crypto it tried).
+sm4_use() {
+    local d=$1
+    shift
+    "$@" /bin/sh -c '
+        set -eu
+        d=$1 c=$2 k=$3 m=bko-okylin-sm4-$$
+        cd "$d"
+        umask 077
+        head -c 32 /dev/urandom >key
+        head -c 1048576 /dev/urandom >data
+        truncate -s 32M vol
+        f="luksFormat -q --type luks2 -c $c -h sha256 -s $k --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file key vol"
+        # f unquoted: its words have no spaces in them.
+        cryptsetup $f || { echo "-- cryptsetup --debug $f:"; cryptsetup --debug $f 2>&1 | grep -vE "^# *\$" | tail -n 25; exit 1; }
+        cryptsetup luksDump vol >dump
+        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" dump || { echo "luksDump: no cipher $c"; exit 1; }
+        grep -qE "^[[:space:]]+Key:[[:space:]]+$k bits\$" dump || { echo "luksDump: no $k-bit key"; exit 1; }
+        cryptsetup open --key-file key vol "$m"
+        trap "cryptsetup close $m 2>/dev/null || true" EXIT
+        cryptsetup status "$m" >status
+        grep -qE "^[[:space:]]+cipher:[[:space:]]+$c\$" status || { echo "cryptsetup status: the mapping isn'"'"'t $c"; exit 1; }
+        grep -qE "^[[:space:]]+keysize:[[:space:]]+$k bits\$" status || { echo "cryptsetup status: the mapping'"'"'s key isn'"'"'t $k bits"; exit 1; }
+        dd if=data of="/dev/mapper/$m" bs=1M count=1 conv=fsync status=none
+        dd if="/dev/mapper/$m" bs=1M count=1 iflag=direct status=none | cmp -s - data || { echo "what was written through the mapping doesn'"'"'t read back"; exit 1; }
+        ! cmp -s -n 1048576 -i 16777216:0 vol data || { echo "the volume holds the plaintext"; exit 1; }
+        cryptsetup close "$m"
+        trap - EXIT
+    ' sm4_use "$d" "$CIPHER" "$KEY_BITS" 2>&1
 }
 
 # iso_dir_lookup NAME: the record called NAME (its ISO 9660 identifier in any
@@ -458,21 +510,31 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup dd stat cmp od modprobe efibootmgr; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup dd stat cmp od modprobe efibootmgr cryptsetup truncate; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 cmdline_ok </proc/cmdline || die "the kernel command line has a word that switches the installer's scripts into another mode: $(cat /proc/cmdline)"
-for m in loop squashfs overlay dm_mod dm_crypt xts; do modprobe "$m" 2>/dev/null || true; done
 # 10partition-efi's modprobe sm4_generic, in the live root, finds no modules
-# for this kernel: SM4 must be there already, as the live kernel's
-# sm4_generic makes it, or the volume would be AES, not what the installer
-# makes on this machine.
-modprobe sm4_generic 2>/dev/null || modprobe sm4 2>/dev/null || true
-grep -qw sm4 /proc/crypto || die "this kernel has no SM4 (/proc/crypto): the installer would format p3 with AES, not the SM4 its live kernel gives"
+# for this kernel (its /lib/modules is the live kernel's), and its grep for
+# sm4 in /proc/crypto then picks the cipher: SM4 must be loaded already, as
+# the live kernel's sm4_generic makes it, or the volume would be AES, not
+# what the installer makes on this machine.  sm4_generic gives the cipher
+# xts(sm4) needs; af_alg and algif_skcipher, cryptsetup's kernel crypto
+# (the live root's OpenSSL backend has no SM4-XTS of its own).
+for m in loop squashfs overlay dm_mod dm_crypt xts af_alg algif_skcipher sm4_generic; do modprobe "$m" 2>/dev/null || true; done
+sm4=$(kernel_sm4 </proc/crypto) ||
+    die "this kernel has no SM4 cipher (/proc/crypto${sm4:+: $(paste -sd ';' - <<<"$sm4")}; modprobe sm4_generic: $(modprobe sm4_generic 2>&1 || true)): the installer would format p3 with AES, not the $CIPHER its live kernel gives"
+echo "the kernel's SM4: $(paste -sd ';' - <<<"$sm4")"
 # z.sh's do_os_prober removes every device-mapper device it finds.
 if compgen -G '/sys/block/dm-*' >/dev/null; then
     die "device-mapper devices are open ($(cd /sys/block && echo dm-*)): the installer's z.sh removes them all; close them first"
 fi
+sm4_dir=$(mktemp -d)
+rc=0
+out=$(sm4_use "$sm4_dir") || rc=$?
+rm -rf "$sm4_dir"
+[[ $rc == 0 ]] || { sed 's/^/  /' <<<"$out" >&2; die "$CIPHER with a $KEY_BITS-bit key doesn't work on this kernel by the rescue's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"; }
+echo "$CIPHER, $KEY_BITS-bit key: a LUKS2 volume made, opened, written and read back by the rescue's cryptsetup"
 
 step "checking $(basename "$ISO")"
 [[ $(stat -c %s "$ISO") == "$ISO_BYTES" ]] || die "$ISO is $(stat -c %s "$ISO") bytes, not $ISO_BYTES"
@@ -659,6 +721,14 @@ for t in parted partprobe cryptsetup pvcreate vgcreate lvcreate mkfs.vfat mkfs.e
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
 [[ $(live archdetect) == amd64/efi ]] || die "the live root's archdetect says $(live archdetect), not amd64/efi"
+# The same volume by the installer's own cryptsetup (2.8.4, OpenSSL), in
+# the live root, before the disk is touched.
+mkdir -m 700 "$L/tmp/bko-openkylin-sm4"
+rc=0
+out=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?
+rm -rf "$L/tmp/bko-openkylin-sm4"
+[[ $rc == 0 ]] || { sed 's/^/  /' <<<"$out" >&2; die "$CIPHER with a $KEY_BITS-bit key doesn't work by the live root's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"; }
+echo "$CIPHER, $KEY_BITS-bit key: the same by the live root's cryptsetup"
 echo "systemd-detect-virt: $(live systemd-detect-virt 2>/dev/null || true) (not read: the layout is the bare-metal one)"
 # casper's user, whom 00umount runs gsettings as.
 if ! live id -un 1000 >/dev/null 2>&1; then

@@ -9,7 +9,8 @@ the script's own functions run from its text: autopart-efi.sh's sizes and
 the LVs lvcreate makes of them, 10partition-efi's partition table as parted
 -m prints it, its crypttab line, 27generate-fstab's mounts, the GUI's edits
 of the preseeded config (and the installer's get_value_bytearray reading the
-secrets back), the passphrase's shape, the kernel command line's mode words,
+secrets back), the passphrase's shape, the kernel command line's mode words, the SM4
+checks (kernel_sm4 on /proc/crypto, sm4_use with cryptsetup stubbed),
 the three jobs this run adds to the installer's and their places in its
 glob order.  The rehearsal: what it stages, its disk and drive sizes, and
 bs1-luks's lk_tab_edit making the family D crypttab line it expects.  No
@@ -598,6 +599,162 @@ class Cmdline(Base):
         for word in ("automatic", "ple-mode", "test-mode", "url=http://x/", "cfg=a.cfg", "factory-backup", "auti-mode",
                      "kyswapfile", "kylin-minimal", "oem-config/enable=true", "auditmode", "hooks=x"):
             self.assertFalse(self.ok("cmdline_ok", f"boot=casper {word} quiet\n"), word)
+
+
+# /proc/crypto as kernel 7.3.0-11-generic (the rescue's) prints it, cut to
+# the fields kernel_sm4 reads: sm4_generic's cipher, sm4-aesni-avx2's ecb,
+# xts over both, and AES's xts.
+CRYPTO_SM4_GENERIC = """name         : sm4
+driver       : sm4-generic
+module       : sm4_generic
+priority     : 100
+type         : cipher
+
+name         : ecb(sm4)
+driver       : ecb-sm4-aesni-avx2
+module       : sm4_aesni_avx2_x86_64
+priority     : 500
+type         : skcipher
+
+name         : xts(sm4)
+driver       : xts(ecb-sm4-aesni-avx2,sm4-generic)
+module       : kernel
+priority     : 500
+type         : skcipher
+
+name         : xts(aes)
+driver       : xts-aes-vaes-avx2
+module       : aesni_intel
+priority     : 600
+type         : skcipher
+"""
+# Only the AVX drivers: a grep for sm4 matches, but xts(sm4) has no cipher
+# for its tweak.
+CRYPTO_SM4_AVX_ONLY = """name         : ecb(sm4)
+driver       : ecb-sm4-aesni-avx
+module       : sm4_aesni_avx_x86_64
+type         : skcipher
+
+name         : ctr(sm4)
+driver       : ctr-sm4-aesni-avx
+module       : sm4_aesni_avx_x86_64
+type         : skcipher
+"""
+
+# cryptsetup and dd for sm4_use, unprivileged: cryptsetup logs its verb and
+# prints luksDump's and status's lines (their ciphers and key sizes from
+# STUB_DUMP_* / STUB_STATUS_*), fails a verb in STUB_FAIL; dd keeps what is
+# written to /dev/mapper/* in a file and reads it back (STUB_CORRUPT: not).
+CRYPTSETUP_STUB = r"""#!/bin/bash
+echo "cryptsetup $*" >>"$STUB_LOG"
+v=$1
+for a; do case $a in luksFormat|luksDump|open|status|close) v=$a ;; esac; done
+if [[ $v == "${STUB_FAIL:-}" ]]; then echo "Cannot use sm4-xts-plain64 cipher for keyslot encryption." >&2; exit 1; fi
+case $v in
+    luksDump) printf 'LUKS header information\nVersion:       \t2\nData segments:\n  0: crypt\n\tcipher: %s\n\nKeyslots:\n  0: luks2\n\tKey:        %s bits\n' "${STUB_DUMP_CIPHER:-sm4-xts-plain64}" "${STUB_DUMP_BITS:-256}" ;;
+    status) printf '/dev/mapper/%s is active.\n  type:    LUKS2\n  cipher:  %s\n  keysize: %s bits\n' "${@: -1}" "${STUB_STATUS_CIPHER:-sm4-xts-plain64}" "${STUB_STATUS_BITS:-256}" ;;
+esac
+exit 0
+"""
+DD_STUB = r"""#!/bin/bash
+for a; do case $a in if=*) i=${a#if=} ;; of=*) o=${a#of=} ;; esac; done
+if [[ ${o:-} == /dev/mapper/* ]]; then cat "$i" >"$STUB_DIR/mapped"; exit 0; fi
+if [[ ${i:-} == /dev/mapper/* ]]; then
+    if [[ -n ${STUB_CORRUPT:-} ]]; then head -c 1048576 /dev/zero; else cat "$STUB_DIR/mapped"; fi
+    exit 0
+fi
+exec /bin/dd "$@"
+"""
+
+
+class Sm4(Base):
+    """The rescue kernel must give the cipher sm4_generic gives (xts(sm4)
+    takes its tweak from it), and an sm4-xts-plain64 LUKS2 volume with a
+    256-bit key must work for real, by the rescue's cryptsetup and by the
+    live root's, before the disk is touched; nothing falls back to AES."""
+
+    def kernel_sm4(self, crypto):
+        rc, out, _ = self.sh(function("kernel_sm4") + "kernel_sm4", crypto)
+        return rc, out.splitlines()
+
+    def test_kernel_sm4(self):
+        rc, lines = self.kernel_sm4(CRYPTO_SM4_GENERIC)
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines, ["sm4 sm4-generic sm4_generic cipher",
+                                 "ecb(sm4) ecb-sm4-aesni-avx2 sm4_aesni_avx2_x86_64 skcipher",
+                                 "xts(sm4) xts(ecb-sm4-aesni-avx2,sm4-generic) kernel skcipher"])
+        rc, lines = self.kernel_sm4(CRYPTO_SM4_AVX_ONLY)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(len(lines), 2)
+        self.assertNotEqual(self.kernel_sm4(CRYPTO_SM4_GENERIC.split("\n\n", 1)[1])[0], 0)
+        self.assertNotEqual(self.kernel_sm4("")[0], 0)
+
+    def sm4_use(self, **env):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "bin").mkdir()
+        (d / "scratch").mkdir()
+        for name, code in (("cryptsetup", CRYPTSETUP_STUB), ("dd", DD_STUB)):
+            (d / "bin" / name).write_text(code)
+            (d / "bin" / name).chmod(0o755)
+        (d / "log").write_text("")
+        exports = "".join(f"export {k}={v}\n" for k, v in env.items())
+        body = (f"export STUB_DIR={d} STUB_LOG={d}/log PATH={d}/bin:$PATH\n{exports}"
+                f"CIPHER={pinned('CIPHER')} KEY_BITS={pinned('KEY_BITS')}\n"
+                + function("sm4_use") + f"sm4_use {d}/scratch\n")
+        rc, out, err = self.sh(body)
+        return rc, out + err, (d / "log").read_text().splitlines()
+
+    def test_works(self):
+        rc, out, log = self.sm4_use()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([x.split()[1] if x.split()[1] != "-q" else "luksFormat" for x in log],
+                         ["luksFormat", "luksDump", "open", "status", "close"])
+        self.assertIn("luksFormat -q --type luks2 -c sm4-xts-plain64 -h sha256 -s 256 ", log[0])
+        self.assertIn("--key-file key vol", log[0])
+
+    def test_keyslot_cipher_refused(self):
+        # The rehearsal's failure: luksFormat can't encrypt its keyslot.
+        rc, out, log = self.sm4_use(STUB_FAIL="luksFormat")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Cannot use sm4-xts-plain64 cipher for keyslot encryption.", out)
+        # Again with --debug, to say which crypto it tried; nothing opened.
+        self.assertEqual(len(log), 2)
+        self.assertTrue(log[1].startswith("cryptsetup --debug luksFormat -q --type luks2 -c sm4-xts-plain64 "), log)
+        self.assertIn("-- cryptsetup --debug luksFormat", out)
+
+    def test_not_the_cipher(self):
+        rc, out, log = self.sm4_use(STUB_DUMP_CIPHER="aes-xts-plain64")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("luksDump: no cipher sm4-xts-plain64", out)
+        rc, out, _ = self.sm4_use(STUB_DUMP_BITS="512")
+        self.assertIn("luksDump: no 256-bit key", out)
+
+    def test_mapping_closed_on_failure(self):
+        for env, want in (({"STUB_STATUS_CIPHER": "aes-xts-plain64"}, "the mapping isn't sm4-xts-plain64"),
+                          ({"STUB_STATUS_BITS": "512"}, "the mapping's key isn't 256 bits"),
+                          ({"STUB_CORRUPT": "1"}, "doesn't read back"),
+                          ({"STUB_FAIL": "status"}, "Cannot use")):
+            rc, out, log = self.sm4_use(**env)
+            self.assertNotEqual(rc, 0, env)
+            self.assertIn(want, out)
+            self.assertTrue(log[-1].startswith("cryptsetup close bko-okylin-sm4-"), (env, log))
+
+    def test_preflight(self):
+        pre = TEXT[TEXT.index("# --- Arguments ---"):TEXT.index('step "checking $(basename "$ISO")"')]
+        self.assertRegex(pre, r"for m in [^;]*\baf_alg algif_skcipher sm4_generic; do modprobe")
+        self.assertIn("sm4=$(kernel_sm4 </proc/crypto) ||", pre)
+        self.assertIn('out=$(sm4_use "$sm4_dir") || rc=$?', pre)
+        self.assertNotIn("grep -qw sm4", TEXT)
+        self.assertNotIn("modprobe sm4 ", TEXT)
+        # The live root's cryptsetup too, before the erase.
+        live = TEXT.index("out=$(sm4_use /tmp/bko-openkylin-sm4 live)")
+        self.assertLess(TEXT.index("\nlive() {"), live)
+        self.assertLess(live, TEXT.index('step "erasing $DISK'))
+        # No AES cipher anywhere but the comments that say what the installer
+        # would do without SM4.
+        code = [x for x in TEXT.splitlines() if not x.lstrip().startswith("#")]
+        self.assertFalse([x for x in code if re.search(r"aes-|\baes\b", x)])
 
 
 # The ISO's script directories (kylin-os-installer 0.2.2-0k1.19), names only.

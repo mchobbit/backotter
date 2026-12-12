@@ -80,6 +80,7 @@
 /mnt/bko-ram/alma-wt	record	-	report	-	*	alma-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/alma-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/pearos-wt	record	-	report	-	*	pearos-bootstrap-qemu.sh's WORK_DIR (chopin); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/pearos-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 /mnt/bko-ram/peppermint-wt	record	-	report	-	*	peppermint-bootstrap-qemu.sh's WORK_DIR (clementi); listed only: /mnt/bko-ram is protected (its runs' logs are kept in /bkoscratch/peppermint-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/easyos-wt	record	-	report	-	*	easyos-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and the installed disk for the offline HoltTest cell are kept in /bkoscratch/easyos-wt, which /bkoscratch/*-wt covers)
 
 # ---- rebuildable caches: deleted
 /bkoscratch/holt-warm/*	cache	days=14	delete	-	*	testvm/holt-warm rebuilds a tag cold

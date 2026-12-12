@@ -5,10 +5,11 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 (the first writer stopped at a usage limit with nothing saved); the holt
 plan below is approved.
 
-Status 2026-12-12 (os/easyos): bko-holt's support built with unit tests and
-a scenario ("bko-holt support as built", below, with the plan's
-deviations); not yet reviewed, HoltTest'd or judged; BackShot1's scripts
-wait for Puppy's (item 10 there).
+Status 2026-12-12 (os/easyos): the QEMU rehearsal PASSes (below). bko-holt's
+support is built with unit tests and a scenario ("bko-holt support as built",
+below, with the plan's deviations), adversarially reviewed and the findings
+fixed (37cc4cbb); not yet HoltTest'd or judged. BackShot1's scripts wait for
+Puppy's (on og1/20261211, not yet in origin/main).
 
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
@@ -267,7 +268,34 @@ offline test cell from a QEMU install (easyos-bootstrap-qemu.sh) for
 HoltTest; the fsmeta/judge comparison of restore output (the user's
 approval); the BackShot1 scripts (item 10); the A100 run.
 
-## To settle in the QEMU rehearsal
-Wired DHCP at boot and any firewall; that no prompt waits (keyboard profile,
-language, root password); that p2 grows at first boot; that EasyOS's own
-poweroff asks nothing with `.zramtl.flg` = 0; the drive's XFS.
+## QEMU rehearsal (PASS 2026-12-12)
+On czerny (pick-host), under `cmp-run.sh --reserve 5 10` in /mnt/bko-ram,
+from `~/backotter-work/easyos-wt` (os/easyos at 5c90a0f5), with the rescue
+test image `backotter-live-linux-dev.20261212.cf9c247-amd64.img`:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=easyos:rehearse DISK_DIR=/bkoscratch/easyos-wt \
+  ~/backotter-work/cmp-run.sh --reserve 5 10 ~/backotter-work/easyos-wt/testvm/realworld/easyos-bootstrap-qemu.sh \
+  ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img \
+  ~/backotter-work/easyos-dl/easy-7.5.3-amd64.img /mnt/bko-ram/easyos-wt
+```
+
+PASS, 45 checks over four boots. Bootstrap 7 s. First boot, nothing typed:
+SSH with the fixed host key 56 s after power-on (each prompt of the initrd
+waits at least 240 s, so none waited; screenshots show only the 15 s menu);
+the removable path booted; p2 grown to the disk's end; upper on disk, no
+zram; NetworkManager's DHCP with no GUI; no firewall; X running; EasyOS's
+own poweroff asked nothing. Second boot with the drive: the marker kept, the
+XFS drive mounts (`modprobe xfs` first: "Mounting a drive"), python3 runs,
+BackShot1's scripts parse. Fallback boot from a fresh variable store: SSH in
+50 s, the marker kept.
+
+Earlier runs, logs in czerny:/bkoscratch/easyos-wt/: fail1-nocpio (the
+rescue has no cpio: the initrd is now read by a python3 newc reader),
+fail2-checks and fail3-xfs (two wrong checks, then the mount). pass4 has
+this run's logs; `internal.qcow2` there is the installed disk, kept for the
+offline HoltTest cell.
+
+Not proven here: the keyboard profile on the A100 (a USB keyboard present
+only for the rescue costs one 300 s wait at the first boot); mDNS (no avahi
+in the image: BackShot1 reaches EasyOS by IP).

@@ -461,5 +461,9 @@ attended, as with Manjaro.
   under DISK_DIR.
 - **backshot1 README and docs/design/bs1-all.md:** a pearOS row (attended,
   family A) once it has been run.
-- **Optional:** a Test2 guest and its spec.json entries, if the user wants
-  pearOS in the farm.
+- **HoltTest (the OS-branch gate's item): waived** by the user on
+  2026-12-12. The A100's second restore with the fixed bko-holt and the
+  fsmeta/judge comparison of old and new bko-holt stand in for it.
+- **A Test2 guest and its spec.json entries:** wanted (user, 2026-12-12),
+  built and registered from this branch (`os/pearos`, on Bigfoot), not
+  handed to the Mac.

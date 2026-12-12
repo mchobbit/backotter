@@ -325,7 +325,114 @@ Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is
 run, and the backup and restore are done by hand (attended), as with
 Manjaro's GRUB cryptodisk run.
 
+## bko-holt support
+
+Made on `os/parrot` (2026-12-12). Unit tests only so far; no HoltTest, no
+fsmeta/judge comparison, no adversarial review and no A100 run yet.
+
+**What was added.** Only the `SUPPORTED` row; load has no Parrot case.
+
+- `holt/src/osrel.rs`: `("parrot", "7", "Parrot OS 7")`, after Kali, with
+  its comment and a sentence in `SUPPORTED`'s doc comment. os-release says
+  `ID=parrot`, `ID_LIKE=debian`, `VERSION_ID="7.5"`,
+  `VERSION_CODENAME=echo`. The row takes `VERSION_ID`'s major, so every 7.x
+  point release (all echo, all on Debian 13 trixie) is taken. 6.x
+  (lorikeet, Debian 12) and an 8 (a new Debian base) are refused until
+  tested. `ID_LIKE` never counts. Tests: `osrel::tests::parrot` (run 3's
+  os-release, the 7.x range, the refusals, a look-alike ID), and
+  `refuses_other_systems` checks the whole list without naming it (the
+  same hunk as `os/mocaccino`'s, so the two merge cleanly). Kali's test
+  no longer names Kali's neighbour in the list.
+- `holt/src/scenarios/parrot.rs`: the install in small (GPT; the ESP
+  "EFI" at 2 MiB; a LUKS1 container, slot 0 the passphrase and slot 1
+  `/crypto_keyfile.bin`; btrfs `@` at / and `@home` at /home; Calamares's
+  fstab, crypttab with `keyscript=/bin/cat`, `/etc/default/grub` and
+  Parrot's `grub.d/grub.cfg`; `encrypt_hook` and `UMASK=0077`; GRUB in
+  EFI/Parrot only; NVRAM's Parrot entry booted), dumped and planned.
+  `parrot_guest` checks the dump and the plan word for word where it
+  matters (below), with and without `--key-file`.
+  `parrot_other_releases_refused` checks that load refuses the same dump
+  as Parrot 6.4 or 8.0, or under another ID.
+- `holt/README.md`: the supported list.
+
+**Already generic, and what the plan does with it** (`parrot_guest`):
+
+- The LUKS1 container is made again as LUKS1, with its UUID, cipher
+  (aes-xts-plain64), hash (sha256), key size (512), payload offset and the
+  first keyslot's iteration count. GRUB 2.14's cryptodisk reads /boot
+  through it, so it must stay LUKS1 with PBKDF2.
+- The key file's keyslot. crypttab names `/crypto_keyfile.bin`
+  (`keyscript=/bin/cat` just cats that path, so it is a file in the
+  restored tree). GRUB reads /boot through the container
+  (`GRUB_ENABLE_CRYPTODISK=y`, read from `/etc/default/grub` and
+  `grub.d/*.cfg`). That takes load's cryptodisk path, made for Manjaro's
+  Calamares (OG4 C-LOAD): the container is made with a temporary key, and
+  assemble asks for a new passphrase (a keyslot at the source's first
+  keyslot's cost) for GRUB's prompt. The boot stage then adds the
+  restored key file's keyslot and removes the temporary key. With
+  `--key-file NAME=FILE` (BackShot1's typed passphrase), that keyslot is
+  GRUB's, nothing is asked, and the key file joins it. Either way the
+  result is what the source had: a passphrase keyslot and the key file's.
+- @ and @home are made again in the btrfs top level and mounted with
+  fstab's `subvol=` options.
+- The initramfs: `update-initramfs -u -k all` in the chroot (no swap, so
+  no resume device to keep), after the key file's keyslot. The restored
+  `/usr/share/initramfs-tools/hooks/encrypt_hook` copies
+  `/crypto_keyfile.bin` and crypttab into the image, and the restored
+  `UMASK=0077` keeps the image at mode 600.
+- GRUB: `grub-install --target=x86_64-efi --efi-directory=/boot/efi
+  --bootloader-id=Parrot --no-nvram`. The ID is spelled as the source
+  spells it, from NVRAM's entry (else the ESP's directory). grub-install's
+  own default would be `parrot`, from `GRUB_DISTRIBUTOR`. Then grub.cfg is
+  remade with os-prober off, and NVRAM's Parrot entry is made again.
+  grub.cfg comes from `grub-mkconfig -o /boot/grub/grub.cfg`, which is
+  exactly what Debian's `update-grub` runs. Parrot isn't added to
+  `DEBIAN_GRUB_IDS` (Kali's way): that would only change the command's
+  name, and the array is shared (`os/peppermint` changes it too). The
+  source had no fallback copy (no EFI/BOOT), so none is written; with
+  `--removable` it is, by the restored grub-install's
+  `--force-extra-removable`, and checked.
+- Nothing in the plan writes crypttab, fstab or `/etc/default/grub`. The
+  `cryptdevice=` and `root=/dev/mapper/...` words in
+  `GRUB_CMDLINE_LINUX_DEFAULT` stay as Calamares wrote them. The LUKS UUID
+  is kept, so they still name the container.
+
+**Restore output of other systems:** unchanged. No load code changed, and
+the row matches `ID=parrot` only.
+
+**What HoltTest needs.** The farm has no Parrot guest, and an OS branch
+adds none. So the report asks the user for:
+
+1. A `parrot7` guest (UEFI, Secure Boot off, the Calamares encrypted
+   layout above), made from `parrot-bootstrap-qemu.sh`'s install, in
+   HoltTest1Obscure beside `kali`. It needs its RAM row in
+   `testvm/holttest1d/ram-sizes.tsv`, and later its Test2 registration and
+   corpus entry. GRUB asks for the passphrase at every boot, so the
+   guest's boots need typing on the console (console-boot.py, as in the
+   rehearsal). The restore takes `--key-file luks-<UUID>=FILE`.
+2. What HoltTest and the fsmeta/judge comparison must show:
+   - the container is LUKS1, with its UUID, cipher, hash, key size and
+     offset;
+   - two keyslots: the passphrase and `/crypto_keyfile.bin`, with no
+     temporary key left;
+   - GRUB asks once, the initramfs opens / from the key file, and SSH comes
+     up;
+   - the new initrd is mode 600 and holds `crypto_keyfile.bin` and
+     `etc/crypttab`;
+   - `/crypto_keyfile.bin` has the same bytes, mode 600;
+   - `/boot`'s `C` and `m` attributes and its empty btrfs `compression`
+     property are back (see "Stock oddities");
+   - `EFI/Parrot/grubx64.efi` embeds `cryptomount -u <UUID>`;
+   - NVRAM's Parrot entry is back;
+   - fstab, crypttab, `/etc/default/grub` and `grub.d/grub.cfg` are
+     unchanged;
+   - lightdm.conf's two `[Seat:*]` lines are still there.
+3. Then the A100 run (BackShot1, attended, as Manjaro's cryptodisk run),
+   only when the user says so.
+
 ## Not done here
 
 - `docs/design/bs1-all.md` has no Parrot row yet.
-- No QEMU guest or Test2 cell for Parrot.
+- No QEMU guest or Test2 cell for Parrot (see "bko-holt support").
+- bs1-adopt, bs1-common and bs1-luks need no Parrot branch: the rehearsal
+  ran them unchanged (family A, initramfs-tools, apt, efibootmgr kept).

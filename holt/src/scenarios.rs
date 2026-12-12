@@ -19,6 +19,7 @@ mod espcopies;
 mod gnomeos;
 mod mageia;
 mod openindiana;
+mod parrot;
 mod pclinuxos;
 mod puppy;
 mod qubes;

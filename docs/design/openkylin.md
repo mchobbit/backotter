@@ -308,8 +308,8 @@ printed `bits`). The script's checks (and the QEMU rehearsal's) now take
 both, and a failed check prints the lines it read (all of `status`'s; only
 luksDump's cipher and key-size lines, never salts or digests).
 
-**Why rehearsal two's luksFormat failed (inferred, until the next rehearsal
-confirms it)**: the kernel's AF_ALG restriction. Kernel 7.3 added
+**Why rehearsal two's luksFormat failed (confirmed by rehearsal four,
+9af84e17)**: the kernel's AF_ALG restriction. Kernel 7.3 added
 `/proc/sys/crypto/af_alg_restrict`, default 1: AF_ALG binds only an
 allowlist (unprivileged: `xts(aes)`, `hctr2(aes)`, two adiantum; with
 CAP_SYS_ADMIN also `cbc`/`ctr`/`ecb` of aes and des for iwd and bluez), no
@@ -317,7 +317,7 @@ sm4 of any kind, and refuses the rest with ENOENT; 2 refuses every AF_ALG
 socket (Eric Biggers' patch "crypto: af_alg - Add af_alg_restrict sysctl,
 defaulting to 1", LKML 2026-06; the v7.3 docs, admin-guide/sysctl/crypto).
 The rescue runs 7.3.0-11-generic, openKylin's own live kernel 7.0.0-4 (no
-such restriction). That fits every line seen:
+such restriction). Inferred after rehearsals two and three:
 
 - Rehearsal two, the live root's 2.8.4: the format-time check passed (AF_ALG
   ENOENT, then its dm-crypt fallback, which worked in the chroot), then the
@@ -325,6 +325,21 @@ such restriction). That fits every line seen:
   sm4-xts-plain64 cipher for keyslot encryption."
 - Rehearsal three, the rescue's 2.8.7: luksFormat passed, by 2.8.7's
   dm-crypt fallback for keyslots, not by AF_ALG.
+
+Confirmed by rehearsal four (9af84e17, Chopin;
+`chopin:/bkoscratch/openkylin-wt/reh4/work/bootstrap.log`), on the rescue's
+kernel 7.3.0-11 with `af_alg_restrict` 1 (the log's `AF_ALG:
+af_alg_restrict 1` line):
+
+- The rescue's cryptsetup 2.8.7 made, opened, wrote and read back the
+  sm4-xts-plain64 volume, its keyslot by "Using temporary dmcrypt to access
+  data." (and "Failed to initialize userspace block cipher."), not by
+  AF_ALG.
+- openKylin's live-root cryptsetup 2.8.4, in the chroot, ran luksFormat up
+  to "# Updating keyslot area [0x8000].", then rolled back ("Rolling back
+  in-memory LUKS2 json metadata.") and ended "Command failed with code -1
+  (wrong or missing parameters)." The bootstrap stopped there, before the
+  erase, as designed.
 
 What it rules out: the chroot's setup. AF_ALG is a socket, not a file under
 `/dev`, `/sys`, `/proc` or `/run`; module autoloads (`net-pf-38` for
@@ -338,19 +353,48 @@ passed. `af_alg` and `algif_skcipher` weren't loaded by hand then, but an
 allowlist refusal doesn't depend on that. So no bind or module would fix
 it, and the bootstrap's chroot setup is unchanged.
 
-The bootstrap reads `af_alg_restrict` (never writes it) and logs it
-(`af_alg_note`). `sm4_use` runs luksFormat once with `--debug` and prints
-its "keyslot crypto:" lines, so the next rehearsal shows which path each
-cryptsetup took: the rescue's should say "Using temporary dmcrypt to
-access data.", and the live root's 2.8.4 should fail before the erase with
-"Userspace crypto wrapper cannot use sm4-xts-plain64 (-2)" (ENOENT) and the
-af_alg_restrict note. **To be decided by the user, not done**: the installer
-can't make p3 on a 7.3 rescue while `af_alg_restrict` is 1 or 2. The ways
-out: set it to 0 for the install and put the old value back on exit (it
-loosens a kernel hardening on the live rescue for that time); or give the
-chroot a cryptsetup of 2.8.7 or later (the installer's scripts unchanged,
-but not openKylin's own binary). The A100 is in the same place, since it
-boots the same rescue.
+**Decision (the user, 2026-12-12): relax the restriction only for the
+install.** The ways out were: set `af_alg_restrict` to 0 for the install and
+put the old value back, or give the chroot a cryptsetup of 2.8.7 or later
+(not openKylin's own binary). The user chose the first, narrowed to the
+steps that need it. `openkylin-bootstrap.sh` now:
+
+- reads `/proc/sys/crypto/af_alg_restrict` once in its preflight and logs
+  it (`af_alg_note`); that value is the one it puts back. No file (a
+  kernel before 7.3) or 0: it changes nothing. A value that isn't a number
+  is refused.
+- sets it to 0 (`af_alg_relax`, which reads it back and logs "af_alg_restrict
+  N -> 0 for ...") for two spans only, and puts the original back right
+  after each (`af_alg_restore`, which reads it back and logs "back to N"):
+  1. the live root's `sm4_use` in the chroot (before the erase);
+  2. z.sh's run (10partition-efi's luksFormat and luksOpen of p3), restored
+     as soon as z.sh returns, whatever it returned, before its exit is
+     looked at.
+- calls `af_alg_restore` first in its EXIT trap too, on every exit (a die,
+  set -e, a signal); it is idempotent, a no-op once the value is back. Only
+  a SIGKILL could leave it at 0.
+- treats a restore that doesn't read back as an error: "!!! AF_ALG: ...
+  the rescue's AF_ALG hardening is still relaxed; put it back by hand (echo
+  N >/proc/sys/crypto/af_alg_restrict) !!!" on stderr; after a step it dies,
+  in the trap it fails even an otherwise clean exit; before
+  `BKO-OPENKYLIN-INSTALL-OK` it checks the value once more.
+
+The window during which the hardening is off is therefore the live root's
+`sm4_use` (seconds) and z.sh's run (the whole install: partitioning,
+luksFormat, the ostree deploy, the in_chroot jobs with BackShot1's apt,
+GRUB; the longest part of the run). Any process on the rescue may bind
+AF_ALG to any algorithm meanwhile; the rescue then runs only this
+bootstrap. The rescue's own `sm4_use` runs before, with the value as it
+was, and must pass by 2.8.7's dm-crypt fallback. Never AES: p3 is
+sm4-xts-plain64 or the run stops.
+
+After z.sh the restriction is back, so the checks of what it made use
+cryptsetup that needs no AF_ALG: luksDump's cipher (sm4-xts-plain64) and
+key size (256 bits) by the live root's 2.8.4 as before (a header read),
+and the passphrase test (`open --test-passphrase`, which decrypts a
+keyslot) by the rescue's 2.8.7, as restore will. The QEMU rehearsal reads
+`af_alg_restrict` on the rescue before the bootstrap and checks, beside
+its other "nothing left" checks, that it is back to that value after.
 
 It couldn't be reproduced off the rescue (no x86 kernel with SM4 within
 reach without a QEMU run). The bootstrap loads `af_alg`, `algif_skcipher` and `sm4_generic` itself,
@@ -376,8 +420,8 @@ the rescue, with the rescue's cryptsetup and kernel: `sm4_generic` (by the
 `crypto-sm4` alias), `xts` (built in) and `dm_crypt` are there, so restore
 is not blocked by the image's contents. Its keyslots need no AF_ALG:
 the rescue's 2.8.7 falls back to a temporary dm-crypt mapping as root
-(inferred above; rehearsal three's rescue-side luksFormat and open passed).
-It is proved only when the bootstrap's rescue-side `sm4_use` passes whole. **If it fails with the rescue's
+(confirmed above: rehearsal four's rescue-side `sm4_use` passed whole,
+under `af_alg_restrict` 1, by "Using temporary dmcrypt to access data"). **If it fails with the rescue's
 own cryptsetup, that is a gap in the rescue image and blocks both the
 rehearsal and restore of SM4 volumes**: report it for the image (what
 `--debug` names; the kernel needs `CRYPTO_SM4_GENERIC`, `CRYPTO_XTS`,
@@ -427,8 +471,9 @@ them. In order:
    `sm4_generic` loaded (the live root has no modules for the rescue's
    kernel, so the installer's own modprobe can't load them; without SM4 the
    volume would be AES); the `sm4` cipher must be in /proc/crypto
-   (`kernel_sm4`); `af_alg_restrict` read and logged, not changed
-   (`af_alg_note`). No device-mapper device may be open (do_os_prober
+   (`kernel_sm4`); `af_alg_restrict` read and logged (`af_alg_note`):
+   the value put back after each span that sets it to 0 (the live root's
+   `sm4_use`, z.sh) and by the EXIT trap. No device-mapper device may be open (do_os_prober
    removes them all). An sm4-xts-plain64 LUKS2 volume with a 256-bit key
    made, opened and used for real by the rescue's cryptsetup (`sm4_use`,
    above), and again by the live root's once the chroot is up, before the
@@ -466,11 +511,13 @@ them. In order:
    avahi-daemon. openssh-server comes from openKylin's archive (the sources
    `.kylin-post-actions` gives the installed system; lists and debs in the
    live `/run`). The script checks their places in the glob order.
-7. The erase (Kubuntu's), then `bash z.sh`.
+7. The erase (Kubuntu's), then `bash z.sh`, with `af_alg_restrict` at 0
+   for its run only and put back as soon as it returns.
 8. Checks of what it made: parted's table, LUKS2 with the cipher and key
-   size, the passphrase opens it, the LV sizes against `layout_mib`, every
-   file system's type and label, then a read-only view (the root LV, the
-   deployment with `etc-lower` and `usr-lower` over its `/etc` and `/usr`):
+   size, the passphrase opens it (by the rescue's cryptsetup), the LV
+   sizes against `layout_mib`, every file system's type and label, then a
+   read-only view (the root LV, the deployment with `etc-lower` and
+   `usr-lower` over its `/etc` and `/usr`):
    os-release, hostname, crypttab's line, fstab's mounts, the user, sshd
    and its config, the host key, root's key on DATA, ssh and avahi enabled.
    No secret in any file of the root LV (but the ostree objects and the
@@ -478,7 +525,9 @@ them. In order:
    `\EFI\openkylin\grubx64.efi`, first in BootOrder.
 9. The teardown: swap off, `kylin-vg` deactivated, the mapping closed, the
    chroot's processes stopped and its mounts gone. Logs (secrets filtered
-   out) in `/var/log/bko-openkylin-install/` on the rescue. It prints
+   out) in `/var/log/bko-openkylin-install/` on the rescue.
+   `af_alg_restrict` checked once more against the value read at the
+   start. It prints
    `BKO-OPENKYLIN-INSTALL-OK`.
 
 ### Where it departs from the GUI

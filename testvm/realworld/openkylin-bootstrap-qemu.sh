@@ -43,8 +43,10 @@
 #              then the teardown: nothing of the disk or /run/bko-openkylin
 #              still mounted, in any process's mount namespace, no mapping
 #              of the disk left open, no loop device left on the ISO or the
-#              squashfs, the squashfs's copy beside the ISO, an NVRAM entry
-#              for \EFI\openkylin\, and the drive unmounts
+#              squashfs, /proc/sys/crypto/af_alg_restrict back to what it
+#              was before the bootstrap (it relaxes it for the install), the
+#              squashfs's copy beside the ISO, an NVRAM entry for
+#              \EFI\openkylin\, and the drive unmounts
 #   openkylin  the disk and the drive, from NVRAM, the passphrase typed blind
 #              (omarchy/type-luks-passphrase.py: cryptroot asks behind
 #              Plymouth's splash) until root's SSH answers with the fixed
@@ -278,6 +280,11 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
+# The rescue's af_alg_restrict before the bootstrap ("absent" before kernel
+# 7.3): the bootstrap sets it to 0 for the install only and puts it back.
+AF_ALG_CMD='cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent'
+af_alg0=$(on backotter "$AF_ALG_CMD") && [[ -n $af_alg0 ]] || die "couldn't read the rescue's af_alg_restrict"
+echo "  the rescue's af_alg_restrict: $af_alg0"
 t0=$SECONDS
 set +e
 ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/openkylin-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
@@ -295,6 +302,7 @@ check "no process's mount namespace still holds the target" on backotter "sudo -
 # Not any "squashfs": the rescue's own live layers (/cdrom/casper/ubuntu-server-
 # minimal*.squashfs) are on loop devices too, for good.
 check "no loop device is left on the ISO or the squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-openkylin|filesystem.squashfs\")\"'"
+check "af_alg_restrict on the rescue is back to its original value ($af_alg0)" on backotter "test \"\$($AF_ALG_CMD)\" = '$af_alg0'"
 check "the squashfs's whole copy is beside the ISO" on backotter "test \"\$(stat -c %s $P/openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs)\" = 7475769344"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\openkylin\\" grep -qiE 'EFI.openkylin.(grub|shim)x64.efi' "$W/efibootmgr-rescue.txt"

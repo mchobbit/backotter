@@ -872,16 +872,24 @@ class Sm4(Base):
             rc, out, _ = self.sh(f"CIPHER={pinned('CIPHER')}\n" + note + f"af_alg_note '{value}'")
             self.assertEqual(rc, 0)
             self.assertIn(want, out, value)
-        self.assertIn("no dm-crypt fallback before 2.8.7", self.sh(f"CIPHER={pinned('CIPHER')}\n" + note + "af_alg_note 1")[1])
+        one = self.sh(f"CIPHER={pinned('CIPHER')}\n" + note + "af_alg_note 1")[1]
+        self.assertIn("no dm-crypt fallback before 2.8.7", one)
+        # What the script does about it, and whose decision it was.
+        self.assertIn("set to 0 only for the live root's sm4_use and z.sh, and back to 1 after each", one)
+        self.assertIn("the user's decision, 2026-12-12", one)
+        self.assertNotIn("the user's call", TEXT)
 
     def test_preflight(self):
         pre = TEXT[TEXT.index("# --- Arguments ---"):TEXT.index('step "checking $(basename "$ISO")"')]
         self.assertRegex(pre, r"for m in [^;]*\baf_alg algif_skcipher sm4_generic; do modprobe")
         self.assertIn("sm4=$(kernel_sm4 </proc/crypto) ||", pre)
         self.assertIn('out=$(sm4_use "$sm4_dir") || rc=$?', pre)
-        # af_alg_restrict is read and said, never written.
+        # af_alg_restrict is read and said here (the rescue's own sm4_use
+        # runs with it as it is); written only by af_alg_relax and
+        # af_alg_restore (AfAlg), never by sysctl or a literal path.
         self.assertIn('af_alg_note "$af_alg_restrict"', pre)
-        self.assertNotRegex(TEXT, r">\s*/proc/sys/crypto/af_alg_restrict|sysctl\b")
+        self.assertNotRegex(pre, r"(?m)^\s*af_alg_relax ")
+        self.assertNotRegex(TEXT, r">\s*/proc/sys/crypto/af_alg_restrict|\bsysctl -|\bsysctl crypto")
         self.assertNotIn("grep -qw sm4", TEXT)
         self.assertNotIn("modprobe sm4 ", TEXT)
         # The live root's cryptsetup too, before the erase.
@@ -892,6 +900,209 @@ class Sm4(Base):
         # would do without SM4.
         code = [x for x in TEXT.splitlines() if not x.lstrip().startswith("#")]
         self.assertFalse([x for x in code if re.search(r"aes-|\baes\b", x)])
+
+
+def window(start):
+    """The script's lines from the one that starts with START to the
+    af_alg_restore line that ends its window, inclusive."""
+    i = TEXT.index("\n" + start) + 1
+    j = TEXT.index("\naf_alg_restore || die ", i) + 1
+    return TEXT[i:TEXT.index("\n", j) + 1]
+
+
+SM4_WINDOW = 'af_alg_relax "the live root\'s sm4_use"'
+Z_WINDOW = 'af_alg_relax "z.sh'
+
+
+class AfAlg(Base):
+    """Kernel 7.3's af_alg_restrict is set to 0 only for the live root's
+    sm4_use and z.sh (the user's decision, 2026-12-12), put back right after
+    each and by the EXIT trap on every exit, and read back; a failed restore
+    is loud and fails the run.  No file (before 7.3): nothing changes."""
+
+    def run_af(self, body, value="1\n"):
+        """BODY after the script's preflight read of af_alg_restrict and its
+        EXIT trap, with a stand-in file for the sysctl (VALUE; None: no
+        file), sm4_use and live stubbed to log the value they ran under."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        f = d / "af_alg_restrict"
+        if value is not None:
+            f.write_text(value)
+        (d / "w").mkdir()
+        read = re.search(r'^af_alg_relaxed=\n.*?^af_alg_note "\$af_alg_restrict"\n', TEXT, re.M | re.S).group(0)
+        stubs = ('umount_checks() { :; }\nclose_disk() { :; }\nteardown() { :; }\nfindmnt() { return 1; }\n'
+                 'saw() { echo "$* saw $(cat "$AF_ALG_SYSCTL" 2>/dev/null)" >>"$LOG"; }\n'
+                 'sm4_use() { saw sm4_use "$@"; [[ -z ${SM4_FAIL:-} ]]; }\n'
+                 'live() { saw live "$@"; [[ -z ${Z_FAIL:-} ]]; }\n'
+                 'part() { echo "/dev/vda$1"; }\n'
+                 'after() { saw after "$@"; }\n')
+        script = (f"AF_ALG_SYSCTL={f} LOG={d}/log W={d}/w SCRIPTS=/s L={d}/w\n"
+                  f"CIPHER={pinned('CIPHER')} KEY_BITS={pinned('KEY_BITS')}\n"
+                  + "".join(function(n) for n in ("af_alg_note", "af_alg_relax", "af_alg_restore", "cleanup"))
+                  + stubs + read + "trap cleanup EXIT\n" + body)
+        rc, out, err = self.sh(script)
+        log = (d / "log").read_text().splitlines() if (d / "log").exists() else []
+        left = f.read_text() if f.is_file() else None
+        return rc, out, err, log, left
+
+    def test_pinned_path(self):
+        self.assertEqual(pinned("AF_ALG_SYSCTL"), "/proc/sys/crypto/af_alg_restrict")
+
+    def test_restored_on_success(self):
+        for value in ("1", "2"):
+            rc, out, err, log, left = self.run_af(
+                window(SM4_WINDOW) + "after sm4\n" + window(Z_WINDOW) + "after z\n", value=value + "\n")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(left.strip(), value)
+            self.assertEqual(log, ["sm4_use /tmp/bko-openkylin-sm4 live saw 0", f"after sm4 saw {value}",
+                                   "live bash -c cd /s && exec bash z.sh saw 0", f"after z saw {value}"])
+            self.assertIn(f"AF_ALG: af_alg_restrict {value} -> 0 for the live root's sm4_use (the user's decision, 2026-12-12)", out)
+            self.assertIn(f"AF_ALG: af_alg_restrict {value} -> 0 for z.sh (its luksFormat and luksOpen of /dev/vda3)", out)
+            # Back after each window; the trap's call at exit is a no-op.
+            self.assertEqual(out.count(f"AF_ALG: af_alg_restrict back to {value} (read back)"), 2)
+
+    def test_restored_right_after_a_failed_step(self):
+        # z.sh failing: put back as soon as it returns, before the script
+        # reports it; likewise the live root's sm4_use.
+        for env in ("Z_FAIL=1", "SM4_FAIL=1"):
+            w = window(Z_WINDOW if env.startswith("Z") else SM4_WINDOW)
+            rc, out, err, log, left = self.run_af(f"{env}\nrc=0\n" + w + 'after\n[[ $rc == 0 ]] || die "it failed"\n')
+            self.assertNotEqual(rc, 0)
+            self.assertIn("it failed", err)
+            self.assertEqual(log[0].rsplit(" ", 1)[1], "0")
+            self.assertEqual(log[1], "after saw 1")
+            self.assertEqual(left.strip(), "1")
+            self.assertEqual(out.count("back to 1 (read back)"), 1)
+
+    def test_restored_on_failure_by_the_trap(self):
+        # A die, set -e, or a signal inside the window: the EXIT trap puts
+        # it back.
+        for fail in ('die "boom"', "false", "kill -TERM $$; sleep 5"):
+            rc, out, err, log, left = self.run_af('af_alg_relax "z.sh"\nafter in\n' + fail + "\nafter not reached\n")
+            self.assertNotEqual(rc, 0, fail)
+            self.assertEqual(log, ["after in saw 0"], fail)
+            self.assertEqual(left.strip(), "1", fail)
+            self.assertIn("AF_ALG: af_alg_restrict back to 1 (read back)", out, fail)
+
+    def test_absent_sysctl(self):
+        rc, out, err, log, left = self.run_af(window(SM4_WINDOW) + window(Z_WINDOW), value=None)
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(left)
+        self.assertIn("no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted, left alone", out)
+        self.assertNotIn("->", out)
+        self.assertNotIn("back to", out)
+        self.assertEqual([x.split(" saw")[0] for x in log], ["sm4_use /tmp/bko-openkylin-sm4 live", "live bash -c cd /s && exec bash z.sh"])
+
+    def test_zero_left_alone(self):
+        rc, out, err, log, left = self.run_af(window(SM4_WINDOW) + window(Z_WINDOW), value="0\n")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(left, "0\n")    # not even rewritten
+        self.assertNotIn("->", out)
+        self.assertNotIn("back to", out)
+
+    def test_unreadable_value_refused(self):
+        rc, out, err, log, left = self.run_af(window(SM4_WINDOW), value="x\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("can't read a number from", err)
+        self.assertEqual(log, [])
+        self.assertEqual(left, "x\n")
+
+    def test_failed_restore_reported(self):
+        # The value can't be put back (the file turns into a directory: a
+        # write and a read that both fail, even as root).
+        brk = 'rm "$AF_ALG_SYSCTL"; mkdir "$AF_ALG_SYSCTL"\n'
+        rc, out, err, log, left = self.run_af('af_alg_relax "z.sh"\n' + brk
+                                              + 'af_alg_restore || die "AF_ALG: didn\'t go back"\necho not reached\n')
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("not reached", out)
+        self.assertIn("didn't go back", err)
+        # Said by the step and again by the trap's retry, with the way back.
+        self.assertEqual(err.count("!!! AF_ALG:"), 2, err)
+        self.assertIn("the rescue's AF_ALG hardening is still relaxed; put it back by hand (echo 1 >", err)
+        self.assertNotIn("back to 1 (read back)", out)
+        # Even an exit that would be clean fails when the trap can't put it back.
+        rc, out, err, _, _ = self.run_af('af_alg_relax "z.sh"\n' + brk + "exit 0\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.count("!!! AF_ALG:"), 1, err)
+        # A value read back wrong is no better than a failed write.
+        rc, out, err, _, _ = self.run_af('af_alg_relax "z.sh"\n'
+                                         'cat() { echo 0; }\naf_alg_restore || die "AF_ALG: no"\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn("reads 0, not 1 as before the install", err)
+
+    def test_order(self):
+        def at(s, after=0):
+            return TEXT.index(s, after)
+        trap = at("\ntrap cleanup EXIT\n")
+        rescue = at('out=$(sm4_use "$sm4_dir") || rc=$?')
+        relax1 = at("\n" + SM4_WINDOW)
+        sm4 = at("\nout=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?\n")
+        erase = at('step "erasing $DISK')
+        relax2 = at("\n" + Z_WINDOW)
+        z = at('\nlive bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n')
+        said = at('\necho "z.sh: exit $rc')
+        checks = at('step "the installed system')
+        # The rescue's own check runs under the value as it is; the trap is
+        # set before the first relax; each relax right before its step, each
+        # restore right after it.
+        self.assertLess(rescue, trap)
+        self.assertLess(trap, relax1)
+        self.assertLess(relax1, sm4)
+        self.assertLess(sm4, erase)
+        self.assertLess(erase, relax2)
+        self.assertLess(relax2, z)
+        self.assertLess(z, said)
+        self.assertLess(said, checks)
+        for step in ("\nout=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?\n",
+                     '\nlive bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?\n'):
+            i = at(step)
+            before = TEXT[:i].rsplit("\n", 1)[1]
+            nxt = TEXT[i + len(step):].split("\n", 1)[0]
+            self.assertTrue(before.startswith("af_alg_relax "), before)
+            self.assertTrue(nxt.startswith("af_alg_restore || die "), nxt)
+        code = [x for x in TEXT.splitlines() if not x.lstrip().startswith("#")]
+        self.assertEqual(len([x for x in code if x.startswith("af_alg_relax ")]), 2)
+        # Written only by the two functions.
+        writes = [x for x in code if '>"$AF_ALG_SYSCTL"' in x]
+        self.assertEqual(len(writes), 2, writes)
+        self.assertIn('echo 0 >"$AF_ALG_SYSCTL"', function("af_alg_relax"))
+        self.assertIn('echo "$af_alg_restrict" >"$AF_ALG_SYSCTL"', function("af_alg_restore"))
+        # The trap puts it back first, before the slower teardown.
+        body = function("cleanup").splitlines()
+        self.assertEqual(body[1:4], ["    local rc=$? af_alg_ok=1", "    set +e", "    af_alg_restore || af_alg_ok="])
+        # Checked once more before the trap goes on a clean run.
+        end = TEXT[at('step "closing:'):]
+        self.assertLess(end.index("af_alg_restore || die "), end.index("\ntrap - EXIT\n"))
+
+    def test_installed_system_checks(self):
+        # luksDump's cipher and key size by the live root's cryptsetup as
+        # before; the passphrase test by the rescue's (2.8.4 decrypts a
+        # keyslot only by AF_ALG, restricted again by then).
+        self.assertIn('live cryptsetup luksDump "$(part 3)" >"$W/luksdump"', TEXT)
+        self.assertIn('grep -qE "^\\s+cipher:\\s+$CIPHER$" "$W/luksdump"', TEXT)
+        self.assertIn('grep -qE "^\\s+Key:\\s+$KEY_BITS (\\[bits\\]|bits)$" "$W/luksdump"', TEXT)
+        self.assertIn('\ncryptsetup open --test-passphrase --key-file=- "$(part 3)" <"$KEY"', TEXT)
+        self.assertNotIn("live cryptsetup open --test-passphrase", TEXT)
+
+    def test_rehearsal_teardown_check(self):
+        read = QTEXT.index('af_alg0=$(on backotter "$AF_ALG_CMD")')
+        run = QTEXT.index("bash $P/openkylin-bootstrap.sh $SERIAL")
+        line = next(x for x in QTEXT.splitlines() if x.startswith('check "af_alg_restrict on the rescue is back'))
+        self.assertLess(read, run)
+        self.assertLess(run, QTEXT.index(line))
+        self.assertIn("AF_ALG_CMD='cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent'", QTEXT)
+        self.assertIn("'$af_alg0'", line)
+        # Beside the other "nothing left" checks.
+        loops = QTEXT.index('check "no loop device is left on the ISO or the squashfs"')
+        self.assertLess(loops, QTEXT.index(line))
+        self.assertLess(QTEXT.index(line), QTEXT.index("check \"the squashfs's whole copy is beside the ISO\""))
+        # The check's remote command, run here: equal only to what was read.
+        cmd = "cat /proc/sys/crypto/af_alg_restrict 2>/dev/null || echo absent"
+        now = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True).stdout.strip()
+        for want, ok in ((now, True), ("9", False)):
+            r = subprocess.run([BASH, "-c", f'test "$({cmd})" = \'{want}\''])
+            self.assertEqual(r.returncode == 0, ok)
 
 
 # The ISO's script directories (kylin-os-installer 0.2.2-0k1.19), names only.

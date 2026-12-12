@@ -94,6 +94,16 @@
 # is on no command line.  The rescue's /proc/cmdline must have none of the
 # words the installer's scripts take as its modes (cmdline_ok).
 #
+# On a kernel with /proc/sys/crypto/af_alg_restrict (7.3 and later; the
+# rescue's), this sets it to 0 for two spans only, the live root's sm4_use
+# and z.sh's run (its luksFormat and luksOpen of p3), and puts the value it
+# read at the start back right after each, and from the EXIT trap on every
+# failure (af_alg_relax, af_alg_restore): the live root's cryptsetup 2.8.4
+# can encrypt an sm4-xts keyslot only by AF_ALG xts(sm4), which 7.3's
+# allowlist refuses.  The user's decision, 2026-12-12.  Only a SIGKILL (no
+# trap runs) could leave it at 0; a restore that fails is said loudly, with
+# the command that puts it back, and fails the run.
+#
 # Prints BKO-OPENKYLIN-INSTALL-OK.
 
 set -euo pipefail
@@ -127,6 +137,8 @@ LUKS_HDR_MIB=16
 # shellcheck disable=SC2100  # a cipher name, not arithmetic
 CIPHER=sm4-xts-plain64
 KEY_BITS=256
+# Kernel 7.3's AF_ALG allowlist switch (af_alg_note, af_alg_relax).
+AF_ALG_SYSCTL=/proc/sys/crypto/af_alg_restrict
 # openKylin's archive as .kylin-post-actions writes openkylin.sources for the
 # installed system (one-line form, for apt's SourceList option).
 ARCHIVE="http://archive.build.openkylin.top/openkylin/"
@@ -182,15 +194,52 @@ kernel_sm4() {
 # AF_ALG socket.  cryptsetup 2.8.4 (the live root's) encrypts a LUKS2
 # keyslot only by its crypto library (OpenSSL: no "sm4-128-xts") or AF_ALG,
 # with no dm-crypt fallback; 2.8.7 (the rescue's) falls back to a temporary
-# dm-crypt mapping as root.  Inferred, not yet seen on a rehearsal
+# dm-crypt mapping as root.  Confirmed by rehearsal four (9af84e17): the
+# rescue's 2.8.7 said "Using temporary dmcrypt to access data", the live
+# root's 2.8.4 failed at "Updating keyslot area" and rolled back
 # (docs/design/openkylin.md).
 af_alg_note() {
     case $1 in
-        "") echo "AF_ALG: no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted" ;;
-        0) echo "AF_ALG: af_alg_restrict 0: unrestricted" ;;
-        1) echo "AF_ALG: af_alg_restrict 1: only its allowlist, no xts(sm4); the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7)" ;;
-        *) echo "AF_ALG: af_alg_restrict $1: AF_ALG off; the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7)" ;;
+        "") echo "AF_ALG: no /proc/sys/crypto/af_alg_restrict (a kernel before 7.3): unrestricted, left alone" ;;
+        0) echo "AF_ALG: af_alg_restrict 0: unrestricted, left alone" ;;
+        1) echo "AF_ALG: af_alg_restrict 1: only its allowlist, no xts(sm4); the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7): set to 0 only for the live root's sm4_use and z.sh, and back to 1 after each (the user's decision, 2026-12-12)" ;;
+        *) echo "AF_ALG: af_alg_restrict $1: AF_ALG off; the live root's cryptsetup 2.8.4 has no other way to encrypt an $CIPHER keyslot (no dm-crypt fallback before 2.8.7): set to 0 only for the live root's sm4_use and z.sh, and back to $1 after each (the user's decision, 2026-12-12)" ;;
     esac
+}
+
+# af_alg_relax WHAT: af_alg_restrict set to 0 for WHAT, and read back (the
+# user's decision, 2026-12-12: the live root's cryptsetup 2.8.4 encrypts an
+# $CIPHER keyslot only by AF_ALG xts(sm4), which 7.3's allowlist
+# refuses).  Only around the live root's sm4_use and z.sh; the rescue's own
+# cryptsetup never needs it.  Nothing to do when the file is absent (a
+# kernel before 7.3) or the value read at the start is 0.  The flag is set
+# before the write, so the EXIT trap's af_alg_restore undoes even a write
+# whose read-back failed.
+af_alg_relax() {
+    [[ -n $af_alg_restrict && $af_alg_restrict != 0 ]] || return 0
+    af_alg_relaxed=1
+    echo 0 >"$AF_ALG_SYSCTL" || die "AF_ALG: couldn't set $AF_ALG_SYSCTL to 0 for $1"
+    [[ $(cat "$AF_ALG_SYSCTL") == 0 ]] || die "AF_ALG: $AF_ALG_SYSCTL reads $(cat "$AF_ALG_SYSCTL"), not 0, after writing 0 for $1"
+    echo "AF_ALG: af_alg_restrict $af_alg_restrict -> 0 for $1 (the user's decision, 2026-12-12)"
+}
+
+# af_alg_restore: af_alg_restrict back to the value read at the start, if
+# af_alg_relax changed it, and read back.  Idempotent: run right after each
+# relaxed step, and by the EXIT trap on every exit whether or not it ran
+# already (a no-op once the value is back).  A value that didn't go back is
+# said loudly on stderr and returns 1 (the flag stays, so the trap tries
+# again).
+af_alg_restore() {
+    [[ -n ${af_alg_relaxed:-} ]] || return 0
+    local now=
+    echo "$af_alg_restrict" >"$AF_ALG_SYSCTL" || true
+    now=$(cat "$AF_ALG_SYSCTL") || true
+    if [[ $now != "$af_alg_restrict" ]]; then
+        echo "openkylin-bootstrap: !!! AF_ALG: $AF_ALG_SYSCTL reads ${now:-nothing}, not $af_alg_restrict as before the install: the rescue's AF_ALG hardening is still relaxed; put it back by hand (echo $af_alg_restrict >$AF_ALG_SYSCTL) !!!" >&2
+        return 1
+    fi
+    af_alg_relaxed=
+    echo "AF_ALG: af_alg_restrict back to $af_alg_restrict (read back)"
 }
 
 # sm4_use DIR [RUN...]: the volume 10partition-efi makes, made for real, by
@@ -557,8 +606,16 @@ for m in loop squashfs overlay dm_mod dm_crypt xts af_alg algif_skcipher sm4_gen
 sm4=$(kernel_sm4 </proc/crypto) ||
     die "this kernel has no SM4 cipher (/proc/crypto${sm4:+: $(paste -sd ';' - <<<"$sm4")}; modprobe sm4_generic: $(modprobe sm4_generic 2>&1 || true)): the installer would format p3 with AES, not the $CIPHER its live kernel gives"
 echo "the kernel's SM4: $(paste -sd ';' - <<<"$sm4")"
-# Read, not changed: whether the live root's cryptsetup may use AF_ALG.
-af_alg_restrict=$(cat /proc/sys/crypto/af_alg_restrict 2>/dev/null) || af_alg_restrict=
+# Whether the live root's cryptsetup may use AF_ALG: the value read here is
+# the one af_alg_restore puts back (af_alg_relax changes it only for the
+# live root's sm4_use and z.sh).  No file: a kernel before 7.3, nothing to
+# change.
+af_alg_relaxed=
+af_alg_restrict=
+if [[ -e $AF_ALG_SYSCTL ]]; then
+    af_alg_restrict=$(cat "$AF_ALG_SYSCTL") && [[ $af_alg_restrict =~ ^[0-9]+$ ]] ||
+        die "AF_ALG: can't read a number from $AF_ALG_SYSCTL (${af_alg_restrict:-nothing})"
+fi
 af_alg_note "$af_alg_restrict"
 # z.sh's do_os_prober removes every device-mapper device it finds.
 if compgen -G '/sys/block/dm-*' >/dev/null; then
@@ -660,8 +717,13 @@ close_disk() {
     if [[ -e /dev/$VG ]] || [[ -e /dev/mapper/${VG//-/--}-root ]]; then "${run[@]}" vgchange -an "$VG" >/dev/null || true; fi
     if [[ -e /dev/mapper/$MAP ]]; then "${run[@]}" cryptsetup close "$MAP" || true; fi
 }
+# cleanup, the EXIT trap: af_alg_restrict back first (a no-op if it is
+# back already), then the mounts and loop devices.  A failed restore makes
+# even a clean exit fail.
 cleanup() {
+    local rc=$? af_alg_ok=1
     set +e
+    af_alg_restore || af_alg_ok=
     umount_checks
     close_disk
     teardown
@@ -670,6 +732,7 @@ cleanup() {
     else
         rmdir "$W" 2>/dev/null
     fi
+    [[ -n $af_alg_ok || $rc != 0 ]] || exit 1
 }
 umount_checks() { [[ -z ${C:-} ]] || { umount -R "$C" 2>/dev/null || umount -R -l "$C" 2>/dev/null; } ; true; }
 [[ ! -e $W ]] || { findmnt -rn "$W" >/dev/null && die "$W is mounted: another run, or a failed one (umount -R $W)"; rmdir "$W" 2>/dev/null || die "$W is in the way"; }
@@ -761,14 +824,18 @@ done
 # the live root, before the disk is touched.  Its keyslot needs AF_ALG
 # xts(sm4) (af_alg_note): no bind or module of the chroot's changes that
 # (AF_ALG is a socket; the kernel's module autoload runs outside the chroot;
-# dm-crypt works in it, as rehearsal two's format-time check showed).
+# dm-crypt works in it, as rehearsal two's format-time check showed).  So
+# af_alg_restrict is 0 for this check only (af_alg_relax), and back to its
+# value right after it.
 mkdir -m 700 "$L/tmp/bko-openkylin-sm4"
 rc=0
+af_alg_relax "the live root's sm4_use"
 out=$(sm4_use /tmp/bko-openkylin-sm4 live) || rc=$?
+af_alg_restore || die "AF_ALG: af_alg_restrict didn't go back to $af_alg_restrict after the live root's sm4_use (above)"
 rm -rf "$L/tmp/bko-openkylin-sm4"
 if [[ $rc != 0 ]]; then
     sed 's/^/  /' <<<"$out" >&2
-    case $af_alg_restrict in [1-9]*) echo "  $(af_alg_note "$af_alg_restrict"): turning it off for the install is the user's call (docs/design/openkylin.md)" >&2 ;; esac
+    case $af_alg_restrict in [1-9]*) echo "  AF_ALG: af_alg_restrict was $af_alg_restrict on this rescue; this script set it to 0 for this check (and sets it to 0 for z.sh, then back to $af_alg_restrict: the user's decision, 2026-12-12), so with AF_ALG xts(sm4) allowed the live root's cryptsetup still failed" >&2 ;; esac
     die "$CIPHER with a $KEY_BITS-bit key doesn't work by the live root's cryptsetup (above): the installer's luksFormat would fail, and nothing here may make p3 AES instead"
 fi
 echo "$CIPHER, $KEY_BITS-bit key: the same by the live root's cryptsetup"
@@ -829,9 +896,14 @@ echo "layout (MiB, disk $REAL_MIB, MemTotal $MEM_KB kB): ESP $efi, /boot $boot; 
 
 # --- The installer ----------------------------------------------------------------------
 step "the installer: bash z.sh in $SCRIPTS (prepare, in_chroot, after, its tail)"
+# af_alg_restrict is 0 for z.sh's run only (10partition-efi's luksFormat and
+# luksOpen of p3, by the live root's 2.8.4), back to its value as soon as
+# z.sh returns, whatever it returned.
 t0=$SECONDS
 rc=0
+af_alg_relax "z.sh (its luksFormat and luksOpen of $(part 3))"
 live bash -c "cd $SCRIPTS && exec bash z.sh" >"$W/z.log" 2>&1 || rc=$?
+af_alg_restore || die "AF_ALG: af_alg_restrict didn't go back to $af_alg_restrict after z.sh (above; z.sh exit $rc)"
 echo "z.sh: exit $rc after $((SECONDS - t0)) s"
 if [[ $rc != 0 || ! -e $L/tmp/z-finished-install ]]; then
     echo "-- z.sh's output (last lines):" >&2
@@ -861,7 +933,11 @@ live cryptsetup luksDump "$(part 3)" >"$W/luksdump"
 grep -qE '^Version:\s+2$' "$W/luksdump" || die "$(part 3) isn't LUKS2"
 grep -qE "^\s+cipher:\s+$CIPHER$" "$W/luksdump" || die "$(part 3)'s cipher isn't $CIPHER: $(grep -E '^\s+cipher:' "$W/luksdump" | head -n 1)"
 grep -qE "^\s+Key:\s+$KEY_BITS (\[bits\]|bits)$" "$W/luksdump" || die "$(part 3)'s volume key isn't $KEY_BITS bits: $(grep -E '^\s+Key:' "$W/luksdump" | paste -sd ';' -)"
-live cryptsetup open --test-passphrase --key-file=- "$(part 3)" <"$KEY" || die "$KEY doesn't open $(part 3)"
+# By the rescue's cryptsetup (2.8.7): opening a keyslot decrypts it, which
+# the live root's 2.8.4 does only by AF_ALG xts(sm4), refused again now that
+# af_alg_restrict is back; 2.8.7 falls back to dm-crypt (its sm4_use above),
+# as restore will.
+cryptsetup open --test-passphrase --key-file=- "$(part 3)" <"$KEY" || die "$KEY doesn't open $(part 3) (by the rescue's cryptsetup)"
 [[ -e /dev/mapper/$MAP ]] || die "the installer didn't leave $(part 3) open as $MAP"
 live lvs --noheadings --nosuffix --units m -o lv_name,lv_size "$VG" | awk '{ printf "%s %d\n", $1, $2 }' >"$W/lvs"
 p3_mib=$(( $(blockdev --getsize64 "$(part 3)") / 1048576 ))
@@ -949,6 +1025,11 @@ close_disk
 [[ ! -e /dev/mapper/$MAP ]] || die "$MAP is still open"
 rm -f "$W/secrets"
 teardown
+# af_alg_restrict as it was at the start (put back after z.sh; this
+# af_alg_restore is a no-op then), checked once more before the trap goes.
+af_alg_restore || die "AF_ALG: af_alg_restrict didn't go back to $af_alg_restrict (above)"
+[[ -z $af_alg_restrict || $(cat "$AF_ALG_SYSCTL") == "$af_alg_restrict" ]] ||
+    die "AF_ALG: $AF_ALG_SYSCTL reads $(cat "$AF_ALG_SYSCTL"), not $af_alg_restrict as at the start"
 trap - EXIT
 rmdir "$W" 2>/dev/null || true
 sync

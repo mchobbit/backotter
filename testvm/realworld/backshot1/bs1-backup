@@ -422,11 +422,12 @@ if [[ ${1:-} == --preflight ]]; then
     say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive"
     tmp=$(mktemp)
     # A sysupdate image's kept LUKS2 headers: in a directory of their own,
-    # gone with the preflight; under /run, as dump refuses one under a
-    # sticky directory such as /tmp (ext-audit 004).
+    # gone with the preflight; under SYS_RUN (/run; FreeBSD's /var/run, as
+    # it has no /run), as dump refuses one under a sticky directory such as
+    # /tmp (ext-audit 004).
     # On Puppy, /run is in the save layer: in puppy_scratch's tmpfs at
     # RO_MOUNTS instead (drop_tree, at the exit, takes it away).
-    hdr_at=/run
+    hdr_at=$SYS_RUN
     if is_puppy; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
     hdr=$(mktemp -d "$hdr_at/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
     trap 'rm -rf "$hdr"; drop_tree' EXIT

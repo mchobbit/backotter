@@ -30,6 +30,11 @@ RUNS=$HERE/runs
 # source by its canonical path (docs/design/bazzite.md, B5).
 TREE=/run/bs1-src
 SNAP=/mnt/bs1-src
+# The system's runtime directory, where a step keeps what it makes for
+# itself alone (the preflight's LUKS2 header directory): /run, which isn't
+# sticky as /tmp is.  bs1-common-freebsd's is /var/run, as FreeBSD has no
+# /run (a mkdir of /run would land in the backup).
+SYS_RUN=/run
 LOG=/dev/null STEP=starting
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }

@@ -277,6 +277,19 @@ bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
 - It reboots into AlmaLinux. That first boot needs the passphrase typed
   (Plymouth), as does every boot until bs1-adopt sets up family S.
 
+### Result (2026-12-12): PASS on the A100
+
+Driven from Bigfoot (`BS1_HOST=192.168.68.54`, a conf with the drive's
+`STICK_SERIAL=FC27186B4E209`, so `stage` keeps it and `to-stick` picks the
+117 GB stick with mybig512 plugged in too).  The first install was rebooted
+by hand about 3 minutes in: with `inst.text quiet` the screen sits still
+while packages install, which looks like a hang.  Leave it about 10 minutes.
+The second ran through (kexec 14:13, typed passphrase, up 14:20).  bs1-adopt
+set family S; the next boot unlocked from the drive.  Phase 1:
+almalinux-10.3-20261212-143523, 121,226 files, 4.5 GiB.  `cycle ... 1`:
+PASS in 5 min, 131,598 files compared, 0 unexpected, UNLOCK=drive, LUKS UUID
+kept, SELinux enforcing.  bko-holt 90f06230, rustic-bko 0.12.0+backotter.7.
+
 ## Unverified until the rehearsal
 
 - That `kexec_file_load` works on the rescue kernel with the AlmaLinux

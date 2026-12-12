@@ -687,8 +687,9 @@ class RehearsalBs1(unittest.TestCase):
         pat = r.stdout.strip()
         fields = re.search(r"^REC_FIELDS='(.*)'$", QTEXT, re.M).group(1)
         # bs1-luks's reason: lk_grub_luks puts GRUB's first.  (Its dracut
-        # branch would say family S here: lk_current_image doesn't know
-        # mocaccino-dracut's initramfs name; docs/design/mocaccino.md.)
+        # branch adds its own family-A reason after it: lk_current_image
+        # finds mocaccino-dracut's image, which has no systemd module;
+        # docs/design/mocaccino.md.)
         grub = ("GRUB asks for the passphrase of " + MAP + " before Linux: /boot is inside LUKS"
                 " (GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub)")
         rec = f"family=A\ngenerator=dracut\nvolumes=''\nreason='{grub}'\n"
@@ -705,14 +706,15 @@ class RehearsalBs1(unittest.TestCase):
         # What docs/design/mocaccino.md says BackShot1 does with this install:
         # GRUB opening /boot from LUKS is attended (lk_grub_luks, its reason
         # first), and the cycle refuses an attended run.  lk_current_image
-        # doesn't know /boot/initramfs-vanilla-x86_64-K, so the dracut
-        # branch can't be what makes it attended.
+        # knows mocaccino-dracut's /boot/initramfs-vanilla-x86_64-K too, so
+        # the dracut branch says family A as well (its image has no systemd
+        # module: test_bs1_mocaccino.py).
         luks = (BS1 / "bs1-luks").read_text()
         self.assertIn("lk_grub_luks", luks)
         self.assertIn('unhandled=("$(grub_luks_reason "$g")" ${unhandled[@]+"${unhandled[@]}"})', luks)
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
         img = re.search(r"^lk_current_image\(\) \{.*?^\}", luks, re.M | re.S).group(0)
-        self.assertNotIn("initramfs-vanilla", img)
+        self.assertIn('"${LK_CUR_ROOT-}/boot/initramfs-"*"-$(uname -m)-$k"', img)
         self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):

@@ -231,12 +231,15 @@ pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CH
         echo "bs1-adopt: BackShot1 installs nothing on an image system (no package manager, no writable root): it needs an image that has $4." >&2
         return 1
     fi
+    # MocaccinoOS by os-release, before Gentoo (it has /etc/gentoo-release,
+    # but no Portage database): luet, by Gentoo's names (luet_add, below).
     # Gentoo first, by os-release: dpkg, rpm or apk may be emerged there as
     # tools.  Binary packages from its binhost, as the install has them;
     # --noreplace leaves one already installed alone, --ask=n stops an
     # EMERGE_DEFAULT_OPTS --ask from waiting for an answer.
     # shellcheck disable=SC2086
-    if [[ $distro == gentoo ]]; then emerge --ask=n --getbinpkg --noreplace $9
+    if [[ $distro == mocaccinoos ]]; then luet_add $9
+    elif [[ $distro == gentoo ]]; then emerge --ask=n --getbinpkg --noreplace $9
     elif [[ $distro == solus ]]; then eopkg_add ${10}
     # Slackware by os-release too: it ships rpm, as a tool.
     elif [[ $distro == slackware ]]; then slk_install ${11}
@@ -256,6 +259,21 @@ pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CH
     elif command -v moss >/dev/null; then moss -y pkg add $7
     else echo "bs1-adopt: no package manager I know; install $1 by hand" >&2; return 1
     fi
+}
+
+# MocaccinoOS (docs/design/mocaccino.md): luet, from MocaccinoOS's desktop
+# repository, which BackShot1's call sites name by the GENTOO column.  Its
+# packages are mostly layers (layers/system-x) that list the Gentoo
+# packages built into them as provides (net-misc/openssh, sys-apps/dbus,
+# sys-apps/util-linux, dev-lang/python), and luet's solver takes a provided
+# name for its provider.  26.12's KDE install has all of them (openssh,
+# python3, util-linux, avahi): the call sites ask only for what is missing.
+# luet install syncs its repositories itself (online); -y asks nothing.
+luet_add() {
+    luet install -y "$@" && return 0
+    echo "bs1-adopt: luet couldn't install $* (MocaccinoOS's repositories name it by Gentoo's name, through a layer's provides)." >&2
+    echo "bs1-adopt: install it by hand (\"luet search NAME\" finds the package that provides it), and run bs1-adopt again." >&2
+    return 1
 }
 
 # Void is rolling and refuses a partial update: on an install older than its
@@ -871,6 +889,7 @@ install_tools() {
         case $distro in
             alpine|chimera) apk_add efibootmgr ;;
             gentoo) emerge --ask=n --getbinpkg --noreplace sys-boot/efibootmgr ;;
+            mocaccinoos) luet_add sys-boot/efibootmgr ;;
             pika) DEBIAN_FRONTEND=noninteractive apt-get install -y efibootmgr ;;
             solus) eopkg_add efibootmgr ;;
             slackware) slk_install efibootmgr efivar popt ;;

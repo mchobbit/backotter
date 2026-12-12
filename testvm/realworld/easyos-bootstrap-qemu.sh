@@ -263,7 +263,16 @@ check "the drive unmounts (the image isn't busy)" on backotter "sudo -n umount $
 vm_off backotter 'sudo -n systemctl poweroff'
 
 BS1=$B/backshot1
-MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
+# MOUNT_BIG (run on EasyOS): the drive at $B.  EasyOS's mount is a script
+# over BusyBox's, which, given no -t, tries only the types already in
+# /proc/filesystems, and xfs is a module (xfs.ko, loaded by nothing before
+# this): so the module first, the device by util-linux's blkid (a full
+# probe, no cache; no /dev/disk/by-label needed), then mount -t xfs.  Its
+# errors stay on stderr; a failure prints what it saw.
+MOUNT_BIG="mkdir -p $B; modprobe xfs; dev=; for i in \$(seq 15); do
+    dev=\$(blkid -c /dev/null -o device -t LABEL=$BIG | head -n 1)
+    [ -n \"\$dev\" ] && mount -t xfs \"\$dev\" $B && break; sleep 2; done
+    mountpoint -q $B || { echo \"MOUNT_BIG: LABEL=$BIG is '\$dev'; xfs in /proc/filesystems: \$(grep -cw xfs /proc/filesystems)\" >&2; blkid >&2; false; }"
 # PARSE_BS1 (run on EasyOS in $BS1): each staged script parsed by the
 # interpreter its first line names, without running it; names each failure.
 PARSE_BS1=$(cat <<'SH'

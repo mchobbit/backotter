@@ -554,6 +554,47 @@ class Rehearsal(unittest.TestCase):
         # The initrd's timed prompts all wait 240 s or more.
         self.assertEqual(sorted(set(re.findall(r"read -t (\d+)", QTEXT))), ["15", "300"])
 
+    def mount_big(self, label_found=True, mount_ok=True):
+        """MOUNT_BIG as the guest runs it, with modprobe, blkid, mount,
+        mountpoint and sleep faked; returns (rc, stderr, calls)."""
+        m = re.search(r'^(MOUNT_BIG=".*?false; \}")$', QTEXT, re.M | re.S)
+        self.assertTrue(m, "no MOUNT_BIG")
+        cmd = subprocess.run([BASH, "-c", 'B=/mnt/bs1-backup BIG=mybig512\n' + m.group(1) + '\nprintf %s "$MOUNT_BIG"'],
+                             capture_output=True, text=True, timeout=30).stdout
+        with tempfile.TemporaryDirectory() as d:
+            log, done = Path(d, "calls"), Path(d, "mounted")
+            fakes = {
+                "modprobe": f'echo "modprobe $*" >>{log}',
+                "blkid": f'echo "blkid $*" >>{log}; ' + ('case "$*" in *"-t LABEL=mybig512"*) echo /dev/sdb1;; esac'
+                                                        if label_found else "exit 2"),
+                "mount": f'echo "mount $*" >>{log}; ' + (f"touch {done}" if mount_ok else "exit 32"),
+                "mountpoint": f"test -e {done}",
+                "sleep": "true",
+                "mkdir": "true",
+            }
+            for name, body in fakes.items():
+                Path(d, name).write_text(f"#!/bin/sh\n{body}\n")
+                os.chmod(Path(d, name), 0o755)
+            env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}"}
+            r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=30, env=env)
+            calls = log.read_text().splitlines() if log.exists() else []
+        return r.returncode, r.stderr, calls
+
+    def test_mount_big(self):
+        rc, err, calls = self.mount_big()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, ["modprobe xfs", "blkid -c /dev/null -o device -t LABEL=mybig512",
+                                 "mount -t xfs /dev/sdb1 /mnt/bs1-backup"])
+        rc, err, calls = self.mount_big(label_found=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("MOUNT_BIG: LABEL=mybig512 is ''", err)
+        self.assertFalse([c for c in calls if c.startswith("mount ")])
+        rc, err, calls = self.mount_big(mount_ok=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(sum(c.startswith("mount -t xfs /dev/sdb1 ") for c in calls), 15)
+        self.assertIn("MOUNT_BIG: LABEL=mybig512 is '/dev/sdb1'", err)
+        self.assertNotIn("2>/dev/null", re.search(r'^MOUNT_BIG=".*?"$', QTEXT, re.M | re.S).group(0))
+
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)

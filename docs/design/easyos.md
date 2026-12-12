@@ -107,6 +107,21 @@ Root, key only, replacing the `woofwoof` default. OpenSSH if the image or its
 package manager has it, otherwise seeded offline. Saving at shutdown must work
 unprompted, or BackShot1's reboots lose state or hang.
 
+### Mounting a drive (found in the rehearsal, 2026-12-12)
+EasyOS's `mount` is a script over BusyBox 1.36.1's. Without `-t`, BusyBox tries
+only the types already in `/proc/filesystems`. XFS is a module (`xfs.ko`, alias
+`fs-xfs`) that isn't loaded at boot, so `mount LABEL=mybig512 DIR` failed in
+the rehearsal. LABEL= itself resolves (BusyBox's volume_id knows XFS).
+
+Mount the drive like this: `modprobe xfs`, then find the device with
+util-linux's `blkid -c /dev/null -o device -t LABEL=...`, then
+`mount -t xfs DEV DIR`. Don't rely on `/dev/disk/by-label`: the stock
+`/usr/lib/udev/rules.d/60-persistent-storage.rules` is renamed `...HIDE`
+(a copy sits in `udevEOS/`, unchecked).
+
+`backshot1`'s DRIVE line already runs `modprobe -q xfs` before
+`mount LABEL=`, so the type guess sees xfs; it stays unrehearsed on EasyOS.
+
 ### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
 `is_puppy`), which is the same family (Kauler's init, `DISTRO_SPECS`,

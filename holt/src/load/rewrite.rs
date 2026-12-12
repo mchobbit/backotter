@@ -437,8 +437,9 @@ pub fn mount_unit(text: &str, c: &Change) -> String {
 
 /// `sh -c SCRIPT sh IMAGE`: a dracut image's names, one a line, read with
 /// bsdtar as `DRACUT_BSDTAR_READ` reads it (`OpenMandriva`, whose lsinitrd
-/// exits non-zero under bsdcpio); non-zero, with a message, when nothing
-/// comes out.
+/// exits non-zero under bsdcpio); non-zero, with a message, when bsdtar
+/// fails (even after some names: `bko_ls` counts bsdtar's status, not
+/// sed's), a tool is missing, or nothing comes out.
 pub(crate) fn bsdtar_list_script() -> String {
     format!(
         "{}l=$(bko_ls \"$1\") && [ -n \"$l\" ] || {{ echo \"bsdtar can't list $1\" >&2; exit 1; }}; printf '%s\\n' \"$l\"",
@@ -2810,8 +2811,9 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
 
     /// `OpenMandriva`'s lister (`bsdtar_list_script`), run by sh with a fake
     /// bsdtar: an image's names, without a leading ./, which `module_in`
-    /// reads as it reads lsinitrd's listing; an image bsdtar can't read
-    /// exits non-zero with a message.
+    /// reads as it reads lsinitrd's listing; an image bsdtar can't read,
+    /// or reads only part of (some names, then a failure), exits non-zero
+    /// with a message.
     #[cfg(unix)]
     #[test]
     fn bsdtar_lists_openmandrivas_images() {
@@ -2822,7 +2824,7 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let fake = bin.join("bsdtar");
         std::fs::write(
             &fake,
-            "#!/bin/sh\n[ \"$1 $2\" = '-tf -' ] || exit 2\ngrep -q good || exit 1\nprintf '%s\\n' ./usr/lib/modules/7.2.7-desktop-1omv2690/kernel/fs/xfs/xfs.ko.zst usr/lib/dracut/modules.txt\n",
+            "#!/bin/sh\n[ \"$1 $2\" = '-tf -' ] || exit 2\nin=$(cat)\ncase $in in *good*|*partial*) ;; *) exit 1 ;; esac\nprintf '%s\\n' ./usr/lib/modules/7.2.7-desktop-1omv2690/kernel/fs/xfs/xfs.ko.zst usr/lib/dracut/modules.txt\ncase $in in *partial*) exit 1 ;; esac\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2847,13 +2849,18 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let mut run = run_at("/nonexistent");
         run.module_in("/boot/initrd-7.2.7-desktop-1omv2690.img", &text, &change());
         assert!(run.errors.is_empty(), "{:?}", run.errors);
-        let o = list(&bad);
-        assert!(!o.status.success());
-        assert!(
-            String::from_utf8_lossy(&o.stderr).contains("bsdtar can't list"),
-            "{}",
-            String::from_utf8_lossy(&o.stderr)
-        );
+        let partial = t.path().join("partial.img");
+        std::fs::write(&partial, "ZSTD partial\n").unwrap();
+        for img in [&bad, &partial] {
+            let o = list(img);
+            assert!(!o.status.success(), "{}", img.display());
+            assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", img.display());
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains("bsdtar can't list"),
+                "{}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
     }
 
     /// An image's file list has the new type's module, or names a kernel

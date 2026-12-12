@@ -582,8 +582,16 @@ by the post script, as on a real install.
     `/boot/initrd-K.img` read the way openmandriva-bootstrap.sh's
     `initrd_read` reads it (skipcpio past an early cpio, then bsdtar): the
     kernel modules still in the tree, the resume module from `modules.txt`
-    and its `95resume.conf`. An image that is there but can't be read is
-    remade plain, with a message on stderr. dracut runs with the restored
+    and its `95resume.conf`. With no `/boot/initrd-K.img`, a line says so
+    and the image read is the one dracut 112's `lsinitrd -k K` would find,
+    in its order (`{/efi,/boot,/boot/efi}/ID/K/initrd`, ID `Default` or the
+    machine-id; `/lib/modules/K/initrd` and `initramfs.img`;
+    `/boot/initramfs-K.img`; `/usr/lib/modules/K/initramfs.img`; the first
+    `/boot/initr*K*`); with none, dracut makes one plain, said too. An
+    image that is there but can't be read (bsdtar fails, even after some
+    names, or lists nothing) is remade plain, with a message on stderr. A
+    missing tool (no bsdtar, or an early cpio and no skipcpio) stops the
+    step before dracut (exit 2), with a message. dracut runs with the restored
     configuration, so `calamares-luks.conf`'s `install_items`
     (`/crypto_keyfile.bin`, `/etc/crypttab`) go in as on the source;
     nothing in holt writes a dracut.conf.d file or passes `-o`, `--omit`
@@ -619,6 +627,11 @@ by the post script, as on a real install.
   cryptomount step). holt/src/scenarios/openmandriva.rs holds
   OpenMandriva's plan. Every changed code path is gated on
   `os.id == "openmandriva"`.
+- **grub2-install without `--force`.** The installer passes `--force`
+  ("Boot"); holt doesn't, as for Mageia. The ISO's
+  `usr/bin/grub2-install` is GRUB without Fedora's patch that refuses EFI
+  installs: the binary has no "should not be used for EFI" or Secure Boot
+  text, so it runs without `--force`, and holt's call is fine.
 - **The run:** `testvm/holt-warm test linux-og-omv -- --no-fail-fast`
   (2026-12-12): lib 1599 passed, 0 failed, 6 ignored; every integration
   test binary (golden_plans, plan_json, readme and the rest) ok.
@@ -627,6 +640,36 @@ So on any other system the commands load runs are the same strings as
 before, and the restore output can only differ by what differs between
 any two runs (times, the remade initramfs's and grub.cfg's bytes). The
 farm comparison below checks that on the restored disks.
+
+### The adversarial review (2026-12-12) and its fixes
+
+The review of 33d6e7f2 found these, all on OpenMandriva-only paths. The
+fixes changed no other system's commands: golden_plans.rs and plan_json.rs
+pass without a re-bless, and `DRACUT_EACH_KERNEL` is unchanged.
+
+1. **A missing tool made a silently degraded image.** With no bsdtar, or an
+   early cpio and no `/usr/lib/dracut/skipcpio`, the image was unreadable,
+   so `DRACUT_EACH_KERNEL_BSDTAR` remade it plain and the step succeeded.
+   On a source with `hostonly=yes`, that remake in the rescue system drops
+   the storage drivers and the resume module. Now `bko_ls` is 2 for a
+   missing tool, and the step stops (exit 2) before dracut with a message.
+   A bad image (bsdtar fails) is still remade plain with a message, and a
+   missing image is still a plain dracut, as with GNU cpio's lsinitrd.
+2. **Only `/boot/initrd-K.img`, and silence without it.** Now a line says
+   the kernel K has no `/boot/initrd-K.img` and what is done instead: the
+   image `lsinitrd -k K` would find is read, in lsinitrd's order (dracut
+   112's `find_initrd_for_kernel_version`; see "bko-holt and bsdcpio"),
+   or, with none, dracut makes one with nothing kept.
+3. **sed's status, not bsdtar's.** `l=$(bko_ls ...)` took sed's exit
+   status, so a partial listing (bsdtar failing midway) counted. The
+   scripts run as `chroot T sh -c` (POSIX sh, no pipefail), so `bko_ls`
+   now keeps bsdtar's listing and status first and runs sed after. This
+   fixes rewrite.rs's `bsdtar_list_script` too.
+
+Tests (holt/src/load/commands/tests.rs, rewrite.rs) run the scripts under
+fakes, in dash, bash and busybox sh: no bsdtar, no skipcpio with an early
+cpio, each of lsinitrd's other places and none, and bsdtar failing after
+some names.
 
 ### The farm comparison (the user's to run)
 
@@ -766,9 +809,12 @@ These can only be settled by a rehearsal or a look at a real install:
 - **The hash method:** libxcrypt's default prefix should be `$y$` on
   OpenMandriva. The rehearsal checks it. The ctypes code was checked
   against Debian's libxcrypt (`$y$`).
-- **grub2-install's embedded config:** that its `grubx64.efi` holds a
-  greppable `cryptomount -u <UUID>` is inferred from GRUB 2.12's
-  `load.cfg`. The script stops if it doesn't, so a false stop is possible.
+- **grub2-install's embedded config (settled):** its `grubx64.efi` holds a
+  greppable `cryptomount -u <UUID>`. openmandriva-bootstrap.sh dies at
+  line 1035 when the grep finds none, and the rehearsal runs that reached
+  grub2-install passed it (the first run stopped earlier, at the image
+  read after dracut, line 992). holt's `cryptomount_check` greps the same
+  way, so it can't stop falsely on this GRUB.
 - **GRUB_DEFAULT=saved with GRUB_SAVEDEFAULT=true** (the image's) and
   grubenv inside LUKS: GRUB may print an error after the menu on each boot.
   console-boot.py nudges Enter after 30 s if the console stalls.

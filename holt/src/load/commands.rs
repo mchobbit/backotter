@@ -1164,23 +1164,31 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
 );
 
 /// sh functions that read a dracut image where lsinitrd can't
-/// (docs/design/openmandriva.md, "The initramfs and bsdcpio"): `bko_main
-/// IMAGE`, the image's main archive, still compressed, read past an early
-/// cpio (uncompressed, with `early_cpio` or microcode in it) by dracut's
-/// skipcpio; `bko_ls IMAGE`, its names (no leading ./), by libarchive's
-/// bsdtar, which takes any compression.  `OpenMandriva`'s cpio is bsdcpio,
-/// which has no --to-stdout: there lsinitrd lists an image but reads no
-/// file of it, so its "dracut modules:" section is empty and -f prints
-/// nothing, and it exits non-zero.  The same reading as
-/// openmandriva-bootstrap.sh's `initrd_read`, which its rehearsal ran.
+/// (docs/design/openmandriva.md, "The initramfs and bsdcpio"): `bko_skip
+/// IMAGE` finds what reads past an early cpio (uncompressed, with
+/// `early_cpio` or microcode in it), dracut's skipcpio, in `bko_y` (empty
+/// when there is none to read past), and is 2, with a message, when there
+/// is one and no skipcpio; `bko_main IMAGE`, the image's main archive,
+/// still compressed; `bko_ls IMAGE`, its names (no leading ./), by
+/// libarchive's bsdtar, which takes any compression.  `bko_ls` is 2 when a
+/// tool is missing (no bsdtar, or `bko_skip`'s 2), 1 when bsdtar fails,
+/// even after some names (a partial listing is no listing: its status is
+/// taken before sed's).  `OpenMandriva`'s cpio is bsdcpio, which has no
+/// --to-stdout: there lsinitrd lists an image but reads no file of it, so
+/// its "dracut modules:" section is empty and -f prints nothing, and it
+/// exits non-zero.  The same reading as openmandriva-bootstrap.sh's
+/// `initrd_read`, which its rehearsal ran.  POSIX sh (no pipefail): the
+/// scripts run as `chroot T sh -c`.
 macro_rules! dracut_bsdtar_read {
     () => {
         concat!(
-            "bko_main() { case $(head -c 6 \"$1\" | tr -d '\\000') in 07070[12]) ",
+            "bko_skip() { bko_y=; case $(head -c 6 \"$1\" | tr -d '\\000') in 07070[12]) ",
             "if bsdtar -tf \"$1\" | grep -Eqx '(\\./)?(early_cpio|kernel/[^/]+/microcode/[^/]+\\.bin)'; then ",
-            "for y in /usr/lib/dracut/skipcpio /usr/lib/dracut/src/skipcpio/skipcpio; do [ -x \"$y\" ] && { \"$y\" \"$1\"; return; }; done; ",
-            "echo \"$1 starts with an early cpio, but there's no /usr/lib/dracut/skipcpio to read past it\" >&2; return 1; fi ;; esac; cat \"$1\"; }; ",
-            "bko_ls() { bko_main \"$1\" | bsdtar -tf - | sed 's|^\\./||'; }; "
+            "for y in /usr/lib/dracut/skipcpio /usr/lib/dracut/src/skipcpio/skipcpio; do [ -x \"$y\" ] && { bko_y=$y; return 0; }; done; ",
+            "echo \"$1 starts with an early cpio, but there's no /usr/lib/dracut/skipcpio to read past it\" >&2; return 2; fi ;; esac; }; ",
+            "bko_main() { bko_skip \"$1\" || return; if [ -n \"$bko_y\" ]; then \"$bko_y\" \"$1\"; else cat \"$1\"; fi; }; ",
+            "bko_ls() { command -v bsdtar >/dev/null || { echo \"there's no bsdtar to read $1 with\" >&2; return 2; }; bko_skip \"$1\" || return; ",
+            "bko_t=$(bko_main \"$1\" | bsdtar -tf -) || return 1; printf '%s\\n' \"$bko_t\" | sed 's|^\\./||'; }; "
         )
     };
 }
@@ -1190,19 +1198,41 @@ pub(crate) const DRACUT_BSDTAR_READ: &str = dracut_bsdtar_read!();
 
 /// `OpenMandriva`'s `DRACUT_EACH_KERNEL` (docs/design/openmandriva.md): the
 /// same dracut for each kernel, with what it keeps of the restored image
-/// (`/boot/initrd-K.img`, where its dracut writes) read by
-/// `dracut_bsdtar_read`! instead of lsinitrd: the kernel modules still in
-/// the tree from the names, the resume module from the image's
+/// read by `dracut_bsdtar_read`! instead of lsinitrd: the kernel modules
+/// still in the tree from the names, the resume module from the image's
 /// `modules.txt` (lsinitrd's own places, in its order) and its
 /// `95resume.conf`.  dracut is still `--force --kver`, so its configuration
 /// is the restored system's: `calamares-luks.conf`'s `install_items` (the
-/// key file and crypttab) go in as on the source.  An image that is there
-/// but can't be read says so and is made again without them, as
-/// `DRACUT_EACH_KERNEL` does with one lsinitrd can't read.
+/// key file and crypttab) go in as on the source.
+///
+/// The image is `/boot/initrd-K.img`, where `OpenMandriva`'s dracut writes.
+/// When that isn't there, a line says so, and the image read is the one
+/// dracut 112's `lsinitrd -k K` would find (its
+/// `find_initrd_for_kernel_version`, in its order: `{/efi,/boot,/boot/efi}/
+/// ID/K/initrd` with ID `Default` or the machine-id, `/lib/modules/K/initrd`
+/// and `initramfs.img`, `/boot/initramfs-K.img`,
+/// `/usr/lib/modules/K/initramfs.img`, then the first of
+/// `/boot/initr*K*`); with none, dracut makes one with nothing kept, as
+/// `DRACUT_EACH_KERNEL` does where lsinitrd finds no image.
+///
+/// An image that is there but can't be read (bsdtar fails, even after some
+/// names, or lists nothing) says so and is made again without them, as
+/// `DRACUT_EACH_KERNEL` does with one lsinitrd can't read.  A missing tool
+/// is not that: with no bsdtar, or an early cpio and no skipcpio, the step
+/// stops (2) before dracut, with a message, since remaking a host-only
+/// image here would drop the source's storage drivers and resume.
 pub(crate) const DRACUT_EACH_KERNEL_BSDTAR: &str = concat!(
     dracut_bsdtar_read!(),
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; i=/boot/initrd-${k##*/}.img; l=; m=; a=; f=; ",
-    "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); [ -n \"$l\" ] || echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; fi; ",
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; i=\"/boot/initrd-${k##*/}.img\"; l=; m=; a=; f=; ",
+    "if [ ! -f \"$i\" ]; then if [ -d \"/efi/Default\" ] || [ -d \"/boot/Default\" ] || [ -d \"/boot/efi/Default\" ]; then u=Default; ",
+    "elif [ -s \"/etc/machine-id\" ]; then read -r u < \"/etc/machine-id\"; [ \"$u\" != uninitialized ] || u=Default; else u=Default; fi; ",
+    "j=; for g in \"/efi/$u/${k##*/}/initrd\" \"/boot/$u/${k##*/}/initrd\" \"/boot/efi/$u/${k##*/}/initrd\" \"$k/initrd\" \"$k/initramfs.img\" \"/boot/initramfs-${k##*/}.img\" \"/usr/lib/modules/${k##*/}/initramfs.img\"; do [ -f \"$g\" ] && { j=$g; break; }; done; ",
+    "[ -n \"$j\" ] || for g in \"/boot/\"initr*\"${k##*/}\"*; do [ -f \"$g\" ] && j=$g; break; done; ",
+    "if [ -n \"$j\" ]; then echo \"${k##*/} has no $i: read $j instead, the image lsinitrd -k finds\" >&2; i=$j; ",
+    "else echo \"${k##*/} has no $i, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\" >&2; fi; fi; ",
+    "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); e=$?; ",
+    "[ \"$e\" -ne 2 ] || { echo \"$i: not read, for want of the tool above: stopped before dracut, which would make it again without its kernel modules and resume\" >&2; exit 2; }; ",
+    "[ \"$e\" -eq 0 ] && [ -n \"$l\" ] || { l=; echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; }; fi; ",
     "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^\\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
     "for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do printf '%s\\n' \"$l\" | grep -qxF \"$d/modules.txt\" || continue; ",
     "if bko_main \"$i\" 2>/dev/null | bsdtar -xOf - \"$d/modules.txt\" 2>/dev/null | grep -qx resume; then a=resume; ",

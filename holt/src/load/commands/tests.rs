@@ -236,8 +236,8 @@ fn dracut_keeps_the_restored_images_modules() {
 /// `DRACUT_EACH_KERNEL`'s, from `/boot/initrd-K.img`: the modules still in
 /// the tree (a leading ./ or none), the resume module from modules.txt (not
 /// from a file named resume) with its 95resume.conf; no image, plain
-/// dracut; an image bsdtar can't read, or an early cpio with no skipcpio,
-/// plain dracut with a message.
+/// dracut with a message; an image bsdtar can't read, plain dracut with a
+/// message; an early cpio with no skipcpio, a stop before dracut (2).
 #[cfg(unix)]
 #[test]
 fn dracut_bsdtar_keeps_the_restored_images_modules() {
@@ -302,13 +302,7 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
         t.path(),
         &[("bsdtar", bsdtar.clone()), ("dracut", dracut)],
     );
-    let script = DRACUT_EACH_KERNEL_BSDTAR
-        .replace("/lib/modules/*", "$R/lib/modules/*")
-        .replace("\"/$p\"", "\"$R/$p\"")
-        .replace("i=/boot/initrd-", "i=$R/boot/initrd-")
-        .replace("for y in /usr/lib/dracut/", "for y in $R/usr/lib/dracut/");
-    assert_eq!(script.matches("$R/").count(), 4, "{script}");
-    assert!(!script.contains("lsinitrd"), "{script}");
+    let script = bsdtar_script_at_r();
     let tmp = t.path().join("tmp");
     let o = run_script(&script, &bin, &r, &tmp, None);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -340,28 +334,39 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     assert_eq!(
         err.lines().collect::<Vec<_>>(),
-        [format!(
-            "{}: bsdtar can't read it: made again without its kernel modules and resume kept",
-            boot(k9).display()
-        )],
+        [
+            format!(
+                "{k6} has no {}, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept",
+                boot(k6).display()
+            ),
+            format!(
+                "{}: bsdtar can't read it: made again without its kernel modules and resume kept",
+                boot(k9).display()
+            )
+        ],
         "{err}"
     );
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
-    // An early cpio with no skipcpio to read past it: k7's image is made
-    // again plain, with a message.
+    // An early cpio with no skipcpio to read past it: a missing tool, not
+    // a bad image; the step stops before k7's dracut, which would drop
+    // what the image kept.
     std::fs::remove_file(&skipcpio).unwrap();
     let o = run_script(&script, &bin, &r, &tmp, None);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(
-        String::from_utf8_lossy(&o.stdout).contains(&format!("[--force][--kver][{k7}]\n")),
-        "{}",
-        String::from_utf8_lossy(&o.stdout)
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!("[--force][--kver][{k6}]\n")
     );
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(
-        String::from_utf8_lossy(&o.stderr).contains("starts with an early cpio, but there's no /usr/lib/dracut/skipcpio"),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
+        err.contains("starts with an early cpio, but there's no /usr/lib/dracut/skipcpio")
+            && err.contains(&format!(
+                "{}: not read, for want of the tool above: stopped before dracut",
+                boot(k7).display()
+            )),
+        "{err}"
     );
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     // No kernel at all: it fails, as DRACUT_EACH_KERNEL does.
     let empty = t.path().join("empty");
     std::fs::create_dir_all(empty.join("lib/modules")).unwrap();
@@ -373,6 +378,175 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     assert_eq!(
         run_script(&script, &failing, &r, &tmp, None).status.code(),
         Some(3)
+    );
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// `DRACUT_EACH_KERNEL_BSDTAR` with $R for the chroot's /: every absolute
+/// path it reads is under $R (messages and skipcpio's second place aside),
+/// and no lsinitrd run.
+fn bsdtar_script_at_r() -> String {
+    let script = DRACUT_EACH_KERNEL_BSDTAR
+        .replace("/lib/modules/*", "$R/lib/modules/*")
+        .replace("\"/$p\"", "\"$R/$p\"")
+        .replace("\"/boot/", "\"$R/boot/")
+        .replace("\"/efi/", "\"$R/efi/")
+        .replace("\"/usr/lib/modules/", "\"$R/usr/lib/modules/")
+        .replace("\"/etc/machine-id\"", "\"$R/etc/machine-id\"")
+        .replace("for y in /usr/lib/dracut/", "for y in $R/usr/lib/dracut/");
+    assert_eq!(script.matches("$R/").count(), 15, "{script}");
+    for p in ["\"/boot", "\"/efi", "\"/etc", "\"/usr", " /lib"] {
+        assert!(!script.contains(p), "{p}: {script}");
+    }
+    assert!(!script.contains("$(lsinitrd"), "{script}");
+    script
+}
+
+/// `DRACUT_EACH_KERNEL_BSDTAR`'s other cases, under fakes: no bsdtar is a
+/// stop before dracut (2), not a plain remake; no `/boot/initrd-K.img` is
+/// said, and the image read is the one dracut 112's `lsinitrd -k` finds,
+/// in its order (the machine-id's, or Default's, then
+/// /boot/initramfs-K.img, then /boot/initr*K*), or none, a plain dracut;
+/// a bsdtar that fails after some names is an image it can't read (plain
+/// dracut, a message), not a listing.  In each of `shells`.
+#[cfg(unix)]
+#[test]
+fn dracut_bsdtar_missing_tools_other_images_partial_lists() {
+    let t = crate::testutil::TempDir::new("dracut-bsdtar-cases");
+    let r = t.path().join("root");
+    let k = "7.2.7-desktop-1omv2690";
+    touch(
+        &r,
+        &[
+            format!("lib/modules/{k}/kernel/fs/xfs/xfs.ko.zst"),
+            format!("lib/modules/{k}/kernel/fs/btrfs/btrfs.ko.zst"),
+        ],
+    );
+    let write = |p: &str, body: &str| {
+        let p = r.join(p);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    };
+    // An image: the names its main archive lists, and bsdtar's status
+    // after them.
+    let image = |names: &str, status: u8| format!("ZSTD\nnames={names}\nstatus={status}\n");
+    let bsdtar = "[ \"$1 $2\" = '-tf -' ] || exit 2\nin=$(cat)\nprintf '%s\\n' \"$in\" | sed -n 's/^names=//p' | tr , '\\n'\nexit $(printf '%s\\n' \"$in\" | sed -n 's/^status=//p')";
+    let dracut = "printf '[%s]' \"$@\"; echo";
+    let bin = fakes(
+        t.path(),
+        &[("bsdtar", bsdtar.into()), ("dracut", dracut.into())],
+    );
+    let script = bsdtar_script_at_r();
+    let tmp = t.path().join("tmp");
+    // Each shell gives the same (OpenMandriva's sh is bash; no pipefail).
+    let run = |bin: &str, path: Option<&str>| {
+        let all: Vec<_> = shells()
+            .iter()
+            .map(|sh| {
+                // By its path: PATH may be BIN alone.
+                let at = ["/usr/bin", "/bin"]
+                    .iter()
+                    .map(|d| std::path::Path::new(d).join(sh[0]))
+                    .find(|p| p.exists())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| sh[0].to_string());
+                let sh: Vec<&str> = std::iter::once(at.as_str()).chain(sh[1..].iter().copied()).collect();
+                let o = run_script_in(&sh, &script, bin, &r, &tmp, path);
+                (
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stdout).into_owned(),
+                    String::from_utf8_lossy(&o.stderr).into_owned(),
+                )
+            })
+            .collect();
+        assert!(all.windows(2).all(|w| w[0] == w[1]), "{all:?}");
+        all.into_iter().next().unwrap()
+    };
+    let xfs = format!("lib/modules/{k}/kernel/fs/xfs/xfs.ko.zst");
+    let btrfs = format!("./lib/modules/{k}/kernel/fs/btrfs/btrfs.ko.zst");
+    let plain = format!("[--force][--kver][{k}]\n");
+    let rp = |p: &str| format!("{}/{p}", r.display());
+
+    // No bsdtar: a missing tool, not a bad image; dracut not run.
+    write(&format!("boot/initrd-{k}.img"), &image(&xfs, 0));
+    let bare = fakes(t.path(), &[("dracut", dracut.into())]);
+    for tool in ["head", "tr", "sed", "grep", "cat", "mktemp", "rm"] {
+        let real = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| std::path::Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("no {tool}"));
+        std::os::unix::fs::symlink(real, std::path::Path::new(&bare).join(tool)).unwrap();
+    }
+    let (code, out, err) = run(&bare, Some(&bare));
+    assert_eq!(code, Some(2), "{err}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains(&format!("there's no bsdtar to read {}", rp(&format!("boot/initrd-{k}.img"))))
+            && err.contains("stopped before dracut"),
+        "{err}"
+    );
+
+    // bsdtar failing after some names: not a listing; plain, with a message.
+    write(&format!("boot/initrd-{k}.img"), &image(&format!("{xfs},{btrfs}"), 1));
+    let (code, out, err) = run(&bin, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, plain);
+    assert_eq!(
+        err,
+        format!(
+            "{}: bsdtar can't read it: made again without its kernel modules and resume kept\n",
+            rp(&format!("boot/initrd-{k}.img"))
+        )
+    );
+    // The same names, bsdtar's status 0: kept.
+    write(&format!("boot/initrd-{k}.img"), &image(&format!("{xfs},{btrfs}"), 0));
+    let (code, out, err) = run(&bin, None);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert_eq!(out, format!("[--force][--kver][{k}][--add-drivers][ xfs btrfs]\n"));
+
+    // No /boot/initrd-K.img: said, and lsinitrd -k's image read instead,
+    // in its order.
+    std::fs::remove_file(r.join(format!("boot/initrd-{k}.img"))).unwrap();
+    let mid = "0e1a2b3c00004000800000000000aa01";
+    write("etc/machine-id", &format!("{mid}\n"));
+    write(&format!("boot/{mid}/{k}/initrd"), &image(&xfs, 0));
+    write(&format!("boot/initramfs-{k}.img"), &image(&btrfs, 0));
+    write(&format!("boot/initrd-{k}.img.bak"), &image(&format!("{xfs},{btrfs}"), 0));
+    let found = |p: &str, drivers: &str| {
+        let (code, out, err) = run(&bin, None);
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            err,
+            format!(
+                "{k} has no {}: read {} instead, the image lsinitrd -k finds\n",
+                rp(&format!("boot/initrd-{k}.img")),
+                rp(p)
+            )
+        );
+        assert_eq!(out, format!("[--force][--kver][{k}][--add-drivers][{drivers}]\n"));
+    };
+    found(&format!("boot/{mid}/{k}/initrd"), " xfs");
+    // "uninitialized" is Default's.
+    write("etc/machine-id", "uninitialized\n");
+    write(&format!("boot/Default/{k}/initrd"), &image(&btrfs, 0));
+    found(&format!("boot/Default/{k}/initrd"), " btrfs");
+    std::fs::remove_dir_all(r.join("boot/Default")).unwrap();
+    std::fs::remove_dir_all(r.join(format!("boot/{mid}"))).unwrap();
+    found(&format!("boot/initramfs-{k}.img"), " btrfs");
+    std::fs::remove_file(r.join(format!("boot/initramfs-{k}.img"))).unwrap();
+    found(&format!("boot/initrd-{k}.img.bak"), " xfs btrfs");
+    // None: plain dracut, said.
+    std::fs::remove_file(r.join(format!("boot/initrd-{k}.img.bak"))).unwrap();
+    let (code, out, err) = run(&bin, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, plain);
+    assert_eq!(
+        err,
+        format!(
+            "{k} has no {}, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\n",
+            rp(&format!("boot/initrd-{k}.img"))
+        )
     );
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }

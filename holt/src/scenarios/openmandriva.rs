@@ -341,8 +341,12 @@ fn openmandriva_uefi_luks1() {
     assert_eq!(bt.matches("grub2-install").count(), 1, "{bt}");
     let all = plan_text(&b);
     assert!(!all.contains(&shell_quote(DRACUT_EACH_KERNEL)), "{all}");
+    // Outside the dracut step, whose fallback names lsinitrd's places
+    // (/boot/initramfs-K.img) and says "lsinitrd -k" without running it.
+    let rest = all.replace(&shell_quote(DRACUT_EACH_KERNEL_BSDTAR), "");
+    assert_ne!(rest, all);
     for not in ["shim", "grub-install", "initramfs-", "lsinitrd", "i386-pc"] {
-        assert!(!all.contains(not), "{not}: {all}");
+        assert!(!rest.contains(not), "{not}: {rest}");
     }
     let notes = b.notes.join("\n");
     assert!(

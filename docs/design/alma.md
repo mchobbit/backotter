@@ -254,6 +254,155 @@ Each was fixed:
    so the "run once" condition never holds). It is REMADE, mtime only
    (5ad2220d).
 
+## HoltTest guest
+
+**The exception (user, 2026-12-12).** An OS branch adds no farm guests
+(docs/os-branches.md). As for KaOS and Peppermint OS, the user allowed one:
+an `alma` guest for HoltTest1, built on ONE farm host only and kept there,
+never put in the vm-store (no `vm-store publish`, no other host's copy). It
+is Anaconda's system as `alma-bootstrap.sh` leaves it, booted once.
+
+**How it is built.** `GUEST_OUT=DIR alma-bootstrap-qemu.sh TEST_IMG ISO -
+WORK_DIR [PORT]`, DIR `~/backotter-work/vms/alma` on that host (TOOLS_DIR is
+bs1-qemu.py's, unused here: `-`). It is the rehearsal's install (the same
+`alma-bootstrap.sh` and kickstart, the same serial checks: `BKOALMATEST`, a
+wrong serial and the drive's own refused, the dry run), with these
+differences:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, partitions
+  vda1 to vda3, the serial given to the device; still 80 GiB, so autopart
+  makes `/home`). EL's dracut is host-only, so an NVMe install's images
+  have no `virtio_blk`, and ht1.sh boots every guest on virtio. The
+  rescue's `lsblk` and the kickstart's `%pre` find the disk by that serial
+  as they find the NVMe's; its `TRAN` is empty, not `usb`.
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store, for every boot.
+  Anaconda's `efibootmgr` makes "AlmaLinux" in the store HoltTest boots
+  from. Shim boots with Secure Boot off as well, and nothing in ht1.sh
+  needs it on; with it on, the rescue's kernel would be locked down and
+  `alma-bootstrap.sh` refuses to kexec.
+- **The boots:** rescue and the installer as in the rehearsal (8 GiB);
+  then `alma` without the drive and with the guest's 4 GiB (vm-run's
+  `--memory 4096`, for GNOME and kdump's reservation; vm-run's default is
+  2 GiB), the passphrase typed (Plymouth), with the rehearsal's checks but
+  the drive's `install-*/RESULT` (the `%post` runs with `--erroronfail`, so
+  an install without `BKO-ALMA-POST-OK` never reboots). No bs1-qemu.py:
+  BackShot1 changes the system, and HoltTest restores the installer's.
+- The store is not replaced before that boot. Peppermint's first guest
+  build fell into OVMF's shell on its rescue boot's store (ac8b9f7a, on
+  os/peppermint), because its installer made no entry. Anaconda's
+  `efibootmgr -c` puts "AlmaLinux" first in BootOrder, and the boot's check
+  that the firmware booted `\EFI\almalinux\shimx64.efi` would fail if it
+  didn't.
+
+When every check passes and systemd powered the guest off by itself, it
+reads the store back (virt-fw-vars: "AlmaLinux" for
+`\EFI\almalinux\shimx64.efi` on a partition, which is ht1.sh's `GV_ENTRY`).
+It then makes DIR as `DIR.part` and renames it. It refuses a DIR or
+`DIR.part` that exists, before it makes anything. DIR holds what ht1.sh
+reads of a guest's folder:
+
+| file | what |
+|---|---|
+| `alma.qcow2` | the installed disk after the clean power-off (`qemu-img convert`) |
+| `uefi-vars.fd` | the store, with "AlmaLinux" (`EFI/BOOT/BOOTX64.EFI`, shim's fallback, is on the ESP too) |
+| `vm-run-options` | `--uefi --no-secure-boot --memory 4096` |
+| `id_ed25519`, `.pub` | root's login key (the kickstart's `authorized_keys`; `PermitRootLogin prohibit-password`) |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+ht1.sh boots the source and the restored disk each on a copy of
+`uefi-vars.fd`. It types `luks-passphrase` on the keyboard through QEMU's
+monitor every 30 s from 25 s until SSH answers, and gives it to
+`vm-mount --key` and to load's `--key-file`. The guest keeps the host name
+`almatest` (VG `almalinux_almatest`) and the rehearsal's fixed host key.
+
+**Where.** ram-sizes.tsv's `alma` row is an estimate, D 11 M 5: ~4.5 GiB
+in `/` after the install, so a ~2 GiB repository and a ~5 GiB restored disk
+(LUKS data doesn't compress), as Peppermint's pep1 (1.9 GiB, peak 8.3 GiB)
+and ubuntu26-luks (8.0 GiB); MEM as kdelinux's 4 GiB guest. D 11 is over
+the small hosts' 10 GiB RAM disks, so the guest belongs on a big host,
+built where HoltTest1 will run it. The ISO (`/bkoscratch/rebuild-inputs/
+alma10/`; the script checks its sha256) and a rescue test image (the
+rehearsal's: copland's `centos10-rescue/rescue-test.img`) go to that host's
+`/bkoscratch/alma-wt/inputs/`. From Bigfoot, in this worktree:
+
+```
+H=$(testvm/pick-host --reserve 11 12 --needs rescuer-uefi --needs debs) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/alma-wt/ &&
+  ssh "$H" 'test ! -e ~/backotter-work/vms/alma && mkdir -p /mnt/bko-ram/alma-guest /bkoscratch/alma-wt/guest &&
+    cd ~/backotter-work && WEAR_TAG=alma:guest setsid -f ./cmp-run.sh --reserve 6 12 \
+      env TMPDIR=/mnt/bko-ram/alma-guest GUEST_OUT=/home/m/backotter-work/vms/alma DISK_DIR=/bkoscratch/alma-wt/guest \
+      /home/m/backotter-work/alma-wt/testvm/realworld/alma-bootstrap-qemu.sh \
+      /bkoscratch/alma-wt/inputs/rescue-test.img /bkoscratch/alma-wt/inputs/AlmaLinux-10.3-x86_64-dvd.iso - \
+      /mnt/bko-ram/alma-guest/w >/bkoscratch/alma-wt/guest-build.log 2>&1 </dev/null'
+```
+
+- `--reserve 6 12` is the rehearsal's: QEMU's 8 GiB in memory; the 80 GiB
+  disk and the fake mybig512 (~12 GiB written: the ISO) on `/bkoscratch`.
+- `TMPDIR` and the script's variables go through `env`, inside the
+  reservation (cmp-run.sh's `sudo -E` drops TMPDIR). cmp-run.sh runs from
+  `~/backotter-work`, so every path is absolute.
+- It ends with `PASS` (the folder made), or `FAILED:` and the checks. On a
+  PASS remove `/mnt/bko-ram/alma-guest` and `/bkoscratch/alma-wt/guest`; on
+  a failure move them to `/bkoscratch/alma-wt/fail-guest-N`.
+- PORT is the rehearsal's 2993 unless given (the guest's build uses no
+  2994: no bs1-qemu.py), so one build or rehearsal per host at a time.
+
+**bko-holt.** AlmaLinux 10 is in `osrel.rs` since 90f06230 (on main), and
+the promoted holt-bin (`COMMIT` 25848b09) has it, so ht1.sh needs no
+`HT_HOLT`; check the host's `~/backotter-work/holt-bin/linux/COMMIT` first.
+To run this branch's own build instead, as Peppermint did:
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/alma-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:alma1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/alma-holt \
+    HOLT_SRC=/home/m/backotter-work/alma-wt/holt HOLT_OUT=/bkoscratch/alma-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/alma-wt/holt-logs /home/m/backotter-work/alma-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/alma-holt'
+```
+
+**The run**, all four phases (`HT_PORT` a free by-hand port from 2690 to
+2699, `alma1` the run's name):
+
+```
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:alma1:alma HT_PORT=2695 HT_HOLT=/bkoscratch/alma-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 11 5 sudo -E /home/m/backotter-work/alma-wt/testvm/holttest1d/ht1.sh alma alma1 \
+    >/bkoscratch/alma-wt/ht1-alma1.log 2>&1 </dev/null'
+```
+
+Without `HT_HOLT=...` it takes the promoted holt-bin. The records end up in
+`/bkoscratch/holttest1d/alma1/alma/` (`report.txt`, whose last line is
+`RESULT:`; `logs/fsjudge.txt`; `logs/judge.txt`). Like any by-hand ht1.sh
+run it writes a HoltTest1 row to that host's Test2 ledger; no Test2 cell
+plans it, since the guest isn't in classes.json. Its first passes' peaks
+replace the ram-sizes.tsv estimate.
+
+**What to watch** (none of it excused yet):
+
+- judge.py's BOOT_STAGE already covers what load's EL path writes:
+  dracut's images (`^boot/initramfs-…`, `var/lib/dracut`), grub2-mkconfig's
+  `/boot/grub2` and the BLS entries' options (`^boot/loader`), the ESP
+  (`^boot/efi[^/]*/EFI`; shim and GRUB come back as restored, only
+  grub.cfg is remade), `/boot`'s times and bko-holt's log, with the
+  policy's SELinux labels for what it wrote (setfiles on `/boot`,
+  `/var/log/bko-holt`, `/etc/kernel`). Not excused: a mode change (EL's
+  initramfs images are 0600, as dracut makes them), `/etc/kernel/cmdline`,
+  and `/etc/lvm/devices` (load puts it back as restored). rocky10 and
+  rocky10-lvm (the same EL10 dracut, grub2 and BLS) pass under these
+  rules. No judge rule is planned: a judge.py change re-keys every
+  HoltTest cell.
+- kdump's own image (`initramfs-…kdump.img`, made at the source's first
+  boot) is rebuilt by kdumpctl at a boot that finds it older than what it
+  watches: on the restored boot, after fsmeta, so only the dumps could see
+  it.
+- ht1.sh's SELinux line (enforcing, no relabel pending, no AVC) is a note
+  for `rocky*` and `fedora*` only; `alma` gets none until ht1.sh's case
+  names it. The rehearsal checks enforcing and no AVC on the source.
+- No holt scenario for AlmaLinux yet: its EL10 path is Rocky 10's, which
+  is a HoltTest guest already. One pinning autopart's LUKS2 header
+  (argon2id, the key slot and the volume key kept) would be kaos.rs's
+  counterpart, if the run shows a need.
+
 ## Real run (the Thinkpad)
 
 Copy these to mybig512's XFS (`LABEL=mybig512`):

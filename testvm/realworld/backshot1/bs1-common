@@ -732,8 +732,12 @@ luet_db() {
 # --system-target / so luet.yaml's rootfs can't move it), and everything
 # else luet could write goes there too: its temporary directories
 # (system.tmpdir_base, which luet removes at its end, and TMPDIR), its
-# package cache directory, its log file (off; its path there too) and no
-# lock.  The directory goes on every exit.  Fails, listing nothing, without
+# package cache directory (luet's master joins even an absolute
+# pkgs_cache_path to the database path: $t/db/$t/cache, in $t all the same),
+# its log file (off, by the environment and by `--logfile ""`, for a luet
+# that ignores the environment's; one without that flag fails, listing
+# nothing; its path there too) and no lock.  The directory goes on every
+# exit.  Fails, listing nothing, without
 # the database, when the copy can't be made, or when luet fails
 # (package_list then says so).
 luet_packages() {
@@ -747,7 +751,7 @@ luet_packages() {
         mkdir "$t/db" "$t/tmp" && cp -- "$db" "$t/db/luet.db" || exit 1
         out=$(TMPDIR="$t/tmp" LUET_SYSTEM__TMPDIR_BASE="$t/tmp/tmpluet" LUET_SYSTEM__PKGS_CACHE_PATH="$t/cache" \
             LUET_LOGGING__ENABLE_LOGFILE=false LUET_LOGGING__PATH="$t/luet.log" LUET_NOLOCK=true \
-            luet search --installed --quiet --system-dbpath "$t/db" --system-target / . </dev/null) || exit 1
+            luet search --installed --quiet --logfile "" --system-dbpath "$t/db" --system-target / . </dev/null) || exit 1
         grep -E '^[^[:space:]/]+/[^[:space:]]+$' <<<"$out"
     )
 }

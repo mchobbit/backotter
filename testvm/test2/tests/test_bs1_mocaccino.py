@@ -51,12 +51,16 @@ class PackageList(Base):
         # As luet would: refuses a database that isn't a copy in the run
         # directory, writes its bolt file and makes its directories there,
         # and its temporary directory, cache and log where it's told.  Its
-        # arguments, environment and the copy's mode go in the log.  A log
+        # arguments, environment and the copy's mode go in the log; a log
+        # file named on the command line (only `--logfile ""`, which turns
+        # it off, is taken) fails it.  A log
         # line luet could print too, which the list drops.
         exe(self.bin / "luet", f"""#!/bin/bash
 log={shlex.quote(str(self.log))}
 echo "$*" >>"$log"
-while [ $# -gt 0 ]; do case $1 in --system-dbpath) db=$2; shift ;; esac; shift; done
+lf=unset
+while [ $# -gt 0 ]; do case $1 in --system-dbpath) db=$2; shift ;; --logfile) lf=$2; shift ;; esac; shift; done
+[ -z "$lf" ] || {{ echo "logfile $lf" >>"$log"; exit 7; }}
 case $db in {shlex.quote(str(self.rundir))}/bs1-luet.*/db) ;; *) echo "dbpath $db" >>"$log"; exit 9 ;; esac
 [ -f "$db/luet.db" ] || exit 8
 echo "copy $(cat "$db/luet.db") $(stat -c %a "$db/luet.db") $(stat -c %a "${{db%/db}}")" >>"$log"
@@ -95,7 +99,7 @@ exit {rc}
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["apps/grub-2.16-r2+3", "layers/system-x-0.20261210"])
         log = self.logged()
-        self.assertRegex(log[0], rf"^search --installed --quiet --system-dbpath {self.rundir}/bs1-luet\.[^/ ]+/db --system-target / \.$")
+        self.assertRegex(log[0], rf"^search --installed --quiet --logfile  --system-dbpath {self.rundir}/bs1-luet\.[^/ ]+/db --system-target / \.$")
         # The copy is luet.db's, mode 600, in a directory of mode 700.
         self.assertEqual(log[1], "copy bolt 600 700")
         # Its temporary directories, cache and log file in the copy's

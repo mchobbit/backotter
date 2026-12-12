@@ -34,11 +34,13 @@ pub trait Runner {
 
     /// As `run`, with ENV's variables set in its environment besides
     /// `run`'s own (luet's temporary, cache and log paths, pointed into
-    /// bko-holt's own directory: `crate::boot::luet_packages`).  A runner
-    /// that runs nothing real (a test's) may leave ENV out.
+    /// bko-holt's own directory: `crate::boot::luet_packages`).  Fails
+    /// closed: a runner that doesn't set ENV runs nothing here (None), so
+    /// a command that needs ENV to keep its writes off the source is never
+    /// run without it.
     fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
-        let _ = env;
-        self.run(prog, args)
+        let _ = (prog, args, env);
+        None
     }
 
     /// The command's standard output whatever its exit status, for a tool
@@ -85,14 +87,7 @@ pub(crate) const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current
 
 impl Runner for RealRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        if prog.contains('/') {
-            return None;
-        }
-        let exe = SYSTEM_PATH
-            .split(':')
-            .map(|d| Path::new(d).join(prog))
-            .find(|p| p.is_file())?;
-        self.exec(&exe, args, &[])
+        self.run_env(prog, args, &[])
     }
 
     fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
@@ -347,8 +342,9 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// `calls`, every command asked, is shared: a test keeps a clone of it to
 /// read once the runner is boxed in a `Sys`.  `envs` the same for each
 /// `run_env`'s command and its variables; `act`, when set, is called with
-/// them before the answer, as the command's own doings (a test's fake
-/// luet writing where its variables point).
+/// them (none for `run`'s) before the answer, as the command's own doings
+/// (a test's fake luet writing where its variables, or luet's defaults,
+/// point).
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
@@ -360,6 +356,24 @@ pub struct FakeRunner {
 }
 
 impl FakeRunner {
+    /// The command recorded in `calls`, `act` called as it (with ENV), and
+    /// its answer: `run`'s and `run_env`'s one way, so a command moved from
+    /// one to the other acts the same.
+    fn answer(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.calls.borrow_mut().push(key.clone());
+        if !self.installed(prog) {
+            return None;
+        }
+        if let Some(act) = &self.act {
+            act(&key, env);
+        }
+        self.answers.get(&key).cloned()
+    }
+
     pub fn with(mut self, cmd: &str, out: &str) -> Self {
         self.answers.insert(cmd.to_string(), out.to_string());
         self
@@ -374,15 +388,7 @@ impl FakeRunner {
 
 impl Runner for FakeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.calls.borrow_mut().push(key.clone());
-        if !self.installed(prog) {
-            return None;
-        }
-        self.answers.get(&key).cloned()
+        self.answer(prog, args, &[])
     }
 
     fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
@@ -391,13 +397,10 @@ impl Runner for FakeRunner {
             .collect::<Vec<_>>()
             .join(" ");
         self.envs.borrow_mut().push((
-            key.clone(),
+            key,
             env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
         ));
-        if let Some(act) = self.act.as_ref().filter(|_| self.installed(prog)) {
-            act(&key, env);
-        }
-        self.run(prog, args)
+        self.answer(prog, args, env)
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -463,6 +466,10 @@ pub struct Sys {
     handles: HashMap<String, crate::ovlorigin::Handle>,
     /// `overlay_upper`'s xattrs for a test, by path and name.
     xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
+    /// what only a command could list (luet's packages) is left out, and
+    /// nothing is made in the tree for one.
+    runs_commands: bool,
 }
 
 impl Sys {
@@ -477,7 +484,21 @@ impl Sys {
             keyboard_desktop: false,
             handles: HashMap::new(),
             xattrs: HashMap::new(),
+            runs_commands: true,
         }
+    }
+
+    /// The tree under DIR as dump's --sysroot describes it: its files only,
+    /// no command run (a runner that answers none), PRIVILEGED or not.
+    pub fn sysroot(dir: impl Into<PathBuf>, privileged: bool) -> Self {
+        let mut s = Self::new(dir, Box::new(FakeRunner::default()), privileged);
+        s.runs_commands = false;
+        s
+    }
+
+    /// Whether commands run at all (not under --sysroot: `Sys::sysroot`).
+    pub fn runs_commands(&self) -> bool {
+        self.runs_commands
     }
 
     /// The running system, as whoever we are.
@@ -1728,6 +1749,23 @@ mod tests {
     use super::*;
     use crate::testutil::Tree;
     use std::cmp::Ordering;
+
+    /// `run_env` fails closed: a runner that only answers `run` runs
+    /// nothing with an env it can't set; a --sysroot runs no command.
+    #[test]
+    fn run_env_fails_closed() {
+        struct Plain;
+        impl Runner for Plain {
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                Some("ran".into())
+            }
+        }
+        assert_eq!(Plain.run("luet", &[]).as_deref(), Some("ran"));
+        assert_eq!(Plain.run_env("luet", &[], &[("TMPDIR", "/x")]), None);
+        let t = Tree::new("run-env");
+        assert!(Sys::new(t.root(), Box::new(FakeRunner::default()), true).runs_commands());
+        assert!(!Sys::sysroot(t.root(), true).runs_commands());
+    }
 
     /// A --sysroot's `tree_handle` asks the kernel only where a filesystem
     /// is mounted (the copy in a test tree isn't).

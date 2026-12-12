@@ -538,9 +538,13 @@ Done (2026-12-12; unit tests in `testvm/test2/tests/test_bs1_mocaccino.py`):
   `/run/bs1-luet.XXXXXX` and runs luet with `--system-dbpath` on the copy
   and `--system-target /`. luet's other writes go there too (luet's
   master: `TMPDIR`, `LUET_SYSTEM__TMPDIR_BASE` (which luet removes at its
-  end; by default `$TMPDIR/tmpluet`), `LUET_SYSTEM__PKGS_CACHE_PATH`,
+  end; by default `$TMPDIR/tmpluet`), `LUET_SYSTEM__PKGS_CACHE_PATH`
+  (master's setCachePath joins even an absolute one to the database path,
+  so `$t/db/$t/cache`: inside the directory all the same),
   `LUET_LOGGING__ENABLE_LOGFILE=false` with `LUET_LOGGING__PATH` there,
-  `LUET_NOLOCK=true`). The directory goes on every exit. Without the
+  `LUET_NOLOCK=true`), and `--logfile ""` turns the log file off on the
+  command line too, for a luet that ignores the env (one without that
+  flag fails, and lists nothing). The directory goes on every exit. Without the
   database, the copy or a luet that succeeds: "luet listed no installed
   packages".
   Gentoo's branch no longer fails without `/var/db/pkg`; it prints a line
@@ -589,12 +593,23 @@ adversarial review (see "Review fixes"). Unit tests only so far
   (`system.database_path` of /etc/luet/luet.yaml, else /var/luet/db or
   /var/cache/luet, each with `luet.db`) into a new mode-700 directory
   `/run/bko-holt/luet-db.PID`, runs luet with `--system-dbpath` that
-  directory and `--system-target /`, and removes the directory. luet's
-  other writes go there too, by the env bs1-common's `luet_packages` sets
-  (`TMPDIR`, `LUET_SYSTEM__TMPDIR_BASE`, `LUET_SYSTEM__PKGS_CACHE_PATH`,
-  `LUET_LOGGING__PATH`, log off, `LUET_NOLOCK`; `boot::luet_env`). Without
-  root, without the database, or when luet fails: no packages, and the
-  dump goes on. load uses packages for little here (only informational on
+  directory and `--system-target /`, and removes the directory (on a panic
+  too; a killed dump's `luet-db.PID`, its PID gone, is removed by the next
+  listing). luet's other writes go there too, by the env bs1-common's
+  `luet_packages` sets (`TMPDIR`, `LUET_SYSTEM__TMPDIR_BASE`,
+  `LUET_SYSTEM__PKGS_CACHE_PATH`, `LUET_LOGGING__PATH`, log off,
+  `LUET_NOLOCK`; `boot::luet_env`), and `--logfile ""` on the command line.
+  The cache path set is DIR/cache, but luet's master joins even an
+  absolute one to its database path (setCachePath tests the empty
+  `cachepath`, not the setting, for `IsAbs`), so it is really
+  DIR/run/bko-holt/luet-db.PID/cache: inside DIR either way. luet runs only
+  through `Runner::run_env`, which fails closed (a runner that can't set
+  the env runs nothing). Without root, under `--sysroot` (which runs no
+  command: nothing is copied into the dumped tree, no `run/bko-holt` made
+  there), without luet installed, without the database, or when luet
+  fails: no packages, and the dump goes on. The stick's dump, chrooted
+  into what `source open` mounted, has the stick's /run bound in, so the
+  copy is never on the source. load uses packages for little here (only informational on
   this OS).
 - **Initramfs generator.** The dump says `generator: dracut` on
   MocaccinoOS, whatever luet calls its package, and records

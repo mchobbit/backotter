@@ -167,11 +167,17 @@ fn luet_copy(t: &Tree) -> String {
     t.p(&format!("/run/bko-holt/luet-db.{}", std::process::id())).display().to_string()
 }
 
+/// luet's command line as `luet_packages` runs it, on the copy in T (its
+/// `--logfile ""` the empty word between two spaces).
+fn luet_cmd(t: &Tree) -> String {
+    format!("luet search --installed --quiet --logfile  --system-dbpath {} --system-target / .", luet_copy(t))
+}
+
 /// luet's listing (of its database's copy), and the key file opening the
 /// LUKS1 root (vda2), as `cryptsetup open --test-passphrase` says.
 fn runner(t: &Tree) -> FakeRunner {
     FakeRunner::default()
-        .with(&format!("luet search --installed --quiet --system-dbpath {} --system-target / .", luet_copy(t)), LUET)
+        .with(&luet_cmd(t), LUET)
         .with(&test_key(t, "/dev/vda2"), "")
 }
 
@@ -395,7 +401,7 @@ fn mocaccino_key_slot_and_image_cases() {
     // The key file didn't open the container when the dump tried it (two
     // keyslots in the header all the same): nothing added, a note.
     let t = mocaccino(true);
-    let r = FakeRunner::default().with(&format!("luet search --installed --quiet --system-dbpath {} --system-target / .", luet_copy(&t)), LUET);
+    let r = FakeRunner::default().with(&luet_cmd(&t), LUET);
     let no = run(&t, true, r);
     assert_eq!(no.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":false}}"#)));
     assert_eq!(no.at(&["storage", "disks", "0", "partitions", "1", "content", "keyslots_active"]).and_then(Value::as_u64), Some(2));
@@ -606,6 +612,51 @@ fn mocaccino_luet_copy() {
     let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
     assert!(crate::boot::luet_packages(&sys).is_empty());
     assert!(!calls.borrow().iter().any(|c| c.starts_with("luet ")), "{:?}", calls.borrow());
+    // Without luet installed, nothing is copied.
+    let t = mocaccino(true);
+    let r = runner(&t).without("luet");
+    let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
+    assert!(crate::boot::luet_packages(&sys).is_empty());
+    assert!(!t.p("/run/bko-holt").exists());
+    // An earlier dump's directory left behind (killed) goes; a running
+    // one's, a link and one not named so stay.
+    let t = mocaccino(true);
+    let stale = t.p("/run/bko-holt/luet-db.99999999");
+    t.file("/run/bko-holt/luet-db.99999999/luet.db", "old").file("/run/bko-holt/luet-db.1/luet.db", "init's").file("/run/bko-holt/luet-dbx/k", "k");
+    std::os::unix::fs::symlink(t.p("/var/luet"), t.p("/run/bko-holt/luet-db.99999998")).unwrap();
+    let sys = crate::sys::Sys::new(t.root(), Box::new(runner(&t)), true);
+    assert!(crate::boot::luet_packages(&sys).iter().any(|p| p.name == "grub"));
+    assert!(!stale.exists());
+    assert!(t.p("/run/bko-holt/luet-db.1/luet.db").exists() && t.p("/run/bko-holt/luet-dbx/k").exists());
+    assert!(std::fs::symlink_metadata(t.p("/run/bko-holt/luet-db.99999998")).is_ok());
+    assert_eq!(std::fs::read(t.p("/var/luet/db/luet.db")).unwrap(), b"bolt");
+    // A panic while luet runs: the directory goes all the same.
+    let t = mocaccino(true);
+    let mut r = runner(&t);
+    r.act = Some(std::rc::Rc::new(|cmd: &str, _: &[(&str, &str)]| assert!(!cmd.starts_with("luet "), "luet panics")));
+    let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::boot::luet_packages(&sys))).is_err());
+    assert!(!Path::new(&luet_copy(&t)).exists());
+    assert_eq!(std::fs::read_dir(t.p("/run/bko-holt")).unwrap().count(), 0);
+}
+
+/// A --sysroot dump (`Sys::sysroot`, as root) runs no command, so it lists
+/// no luet packages and makes nothing in the tree for luet: no copy of its
+/// database, no /run/bko-holt.  The whole dump leaves the tree as it was.
+#[test]
+fn mocaccino_sysroot_untouched() {
+    let t = mocaccino(true);
+    let none = t.p("/nonexistent");
+    let before = tree_state(t.root(), &none);
+    let sys = crate::sys::Sys::sysroot(t.root(), true);
+    assert!(crate::boot::luet_packages(&sys).is_empty());
+    let os = crate::osrel::read(&sys);
+    let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+    assert!(v.at(&["boot", "packages", "grub"]).is_none());
+    assert!(!t.p("/run/bko-holt").exists());
+    let after = tree_state(t.root(), &none);
+    let changed: Vec<_> = before.iter().filter(|l| !after.contains(l)).chain(after.iter().filter(|l| !before.contains(l))).collect();
+    assert!(changed.is_empty(), "{changed:#?}");
 }
 
 /// Every file, directory and link under DIR, but SKIP, with its mode, size,
@@ -643,9 +694,12 @@ fn tree_state(dir: &Path, skip: &Path) -> Vec<String> {
 /// log file pointed into the copy's directory (log off, no lock), as
 /// bs1-common's `luet_packages` does: a fake luet that writes where luet's
 /// master would (`system.tmpdir_base`, `$TMPDIR/tmpluet` by default, made
-/// and removed at its end; its cache; /var/log/luet.log) changes nothing
-/// of the source outside that directory, its /tmp/tmpluet and luet.log
-/// among it, and the directory, with all luet made in it, is gone after.
+/// and removed at its end; its cache, the setting joined to the database
+/// path as master's setCachePath does, so AT/AT/cache; a line in
+/// /var/log/luet.log) changes nothing of the source outside that
+/// directory, its /tmp/tmpluet and luet.log among it, and the directory,
+/// with all luet made in it, is gone after.  It acts in `run` as well, so
+/// luet run without its env (`sys.run`) would change the source.
 fn luet_writes_private() {
     let t = mocaccino(true);
     t.file("/tmp/tmpluet/source-keeps", "mine").file("/var/log/luet.log", "old log\n").dir("/var/cache/luet/packages");
@@ -669,10 +723,13 @@ fn luet_writes_private() {
         let base = get("LUET_SYSTEM__TMPDIR_BASE").unwrap_or_else(|| format!("{tmpdir}/tmpluet"));
         std::fs::create_dir_all(format!("{base}/luet-gc")).unwrap();
         std::fs::write(format!("{base}/luet-gc/x"), "tmp").unwrap();
-        let cache = get("LUET_SYSTEM__PKGS_CACHE_PATH").unwrap_or_else(|| cache_default.clone());
-        std::fs::create_dir_all(format!("{cache}/packages/new")).unwrap();
+        let words: Vec<&str> = cmd.split(' ').collect();
+        let dbpath = words.iter().position(|w| *w == "--system-dbpath").map_or(cache_default.clone(), |i| words[i + 1].to_string());
+        let cache = get("LUET_SYSTEM__PKGS_CACHE_PATH").map_or_else(|| format!("{dbpath}/packages"), |c| format!("{dbpath}{c}"));
+        std::fs::create_dir_all(format!("{cache}/new")).unwrap();
         let logfile = get("LUET_LOGGING__PATH").unwrap_or_else(|| log.clone());
-        std::fs::OpenOptions::new().create(true).append(true).open(&logfile).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&logfile).unwrap();
+        std::io::Write::write_all(&mut f, b"luet search --installed\n").unwrap();
         // luet's end: its tmpdir_base removed.
         std::fs::remove_dir_all(&base).unwrap();
     }));

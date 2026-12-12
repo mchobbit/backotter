@@ -291,36 +291,34 @@ pub(crate) fn split_luet(line: &str) -> Option<(&str, &str)> {
 /// that directory too (`luet_env`): by luet's master, every command ends
 /// by removing its `system.tmpdir_base` (by default `$TMPDIR/tmpluet`,
 /// the source's /tmp/tmpluet), and logs to /var/log/luet.log when
-/// luet.yaml turns its log file on.  Names are bare, without the
-/// category; luet has no architecture.  Lines that aren't
+/// luet.yaml turns its log file on (`--logfile ""` turns it off on the
+/// command line as well, for a luet that doesn't read the environment's;
+/// a luet without that flag fails, and lists nothing).  Names are bare,
+/// without the category; luet has no architecture.  Lines that aren't
 /// `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
-/// without root (the database is root's), without the database, when the
-/// copy can't be made, or when luet fails; the directory, with all luet
-/// made in it, goes after.
+/// without root (the database is root's), under --sysroot (no command
+/// runs: nothing is copied into the tree), without luet or its database,
+/// when the copy can't be made, or when luet fails; the directory, with
+/// all luet made in it, goes after (on a panic too), and an earlier
+/// dump's left behind goes first (`luet_stale`).
 pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
-    if !sys.privileged {
+    if !sys.privileged || !sys.runs_commands() || !sys.installed("luet") {
         return Vec::new();
     }
     let Some(db) = luet_db(sys) else {
         return Vec::new();
     };
+    luet_stale(sys);
     let dir = format!("{}/luet-db.{}", crate::sys::RUN_DIR, std::process::id());
-    let copied = luet_db_copy(sys, &db, &dir);
-    let t = if copied {
+    let _gone = RemovedAfter(sys.p(&dir));
+    let t = if luet_db_copy(sys, &db, &dir) {
         let at = sys.p(&dir).display().to_string();
         let env = luet_env(&at);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        sys.run_env(
-            "luet",
-            &["search", "--installed", "--quiet", "--system-dbpath", &at, "--system-target", "/", "."],
-            &env,
-        )
+        sys.run_env("luet", &luet_args(&at), &env)
     } else {
         None
     };
-    // Only bko-holt's own directory, made just now (or a leftover of the
-    // same name): a link there is removed, never followed.
-    let _ = std::fs::remove_dir_all(sys.p(&dir));
     let Some(t) = t else {
         return Vec::new();
     };
@@ -334,10 +332,60 @@ pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
     out
 }
 
+/// luet's arguments in `luet_packages`, AT its private directory (as luet
+/// sees it): the installed list, quiet, its log file off, on the copy.
+pub(crate) fn luet_args(at: &str) -> [&str; 10] {
+    ["search", "--installed", "--quiet", "--logfile", "", "--system-dbpath", at, "--system-target", "/", "."]
+}
+
+/// The private directory of `luet_packages`, removed when it goes out of
+/// scope, a panic's unwinding too.  Only bko-holt's own directory, made
+/// just now (or a leftover of the same name): a link there is removed,
+/// never followed.
+struct RemovedAfter(std::path::PathBuf);
+
+impl Drop for RemovedAfter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An earlier dump's luet directories (`RUN_DIR/luet-db.PID`) that it
+/// didn't remove (killed): each that is a directory of ours (our uid, not
+/// a link) whose dump isn't running any more (no /proc/PID) goes; none
+/// without /proc, where that can't be told.
+fn luet_stale(sys: &Sys) {
+    use std::os::unix::fs::MetadataExt;
+    if !std::path::Path::new("/proc/self").exists() {
+        return;
+    }
+    let me = std::process::id().to_string();
+    let uid = crate::sys::euid();
+    for name in sys.list(crate::sys::RUN_DIR) {
+        let Some(pid) = name.strip_prefix("luet-db.") else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == me {
+            continue;
+        }
+        if std::path::Path::new("/proc").join(pid).exists() {
+            continue;
+        }
+        let p = sys.p(&format!("{}/{name}", crate::sys::RUN_DIR));
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
 /// luet's environment in `luet_packages`, AT its private directory (as
 /// luet sees it), as bs1-common's `luet_packages` sets it: `TMPDIR` (made
-/// with the copy) and `system.tmpdir_base` under AT/tmp, the package cache
-/// AT/cache, the log file off and AT/luet.log, and no lock.
+/// with the copy) and `system.tmpdir_base` under AT/tmp, the package
+/// cache, the log file off and AT/luet.log, and no lock.  The cache path
+/// is AT/cache; luet's master joins even an absolute one to its database
+/// path (its setCachePath tests the empty `cachepath`, not the setting,
+/// for `IsAbs`), so there it is AT/AT/cache (AT/run/bko-holt/luet-db.PID/cache):
+/// in AT either way.
 pub(crate) fn luet_env(at: &str) -> Vec<(&'static str, String)> {
     vec![
         ("TMPDIR", format!("{at}/tmp")),

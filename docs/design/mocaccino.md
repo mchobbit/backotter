@@ -589,7 +589,10 @@ adversarial review (see "Review fixes"). Unit tests only so far
   (`system.database_path` of /etc/luet/luet.yaml, else /var/luet/db or
   /var/cache/luet, each with `luet.db`) into a new mode-700 directory
   `/run/bko-holt/luet-db.PID`, runs luet with `--system-dbpath` that
-  directory and `--system-target /`, and removes the directory. Without
+  directory and `--system-target /`, and removes the directory. luet's
+  other writes go there too, by the env bs1-common's `luet_packages` sets
+  (`TMPDIR`, `LUET_SYSTEM__TMPDIR_BASE`, `LUET_SYSTEM__PKGS_CACHE_PATH`,
+  `LUET_LOGGING__PATH`, log off, `LUET_NOLOCK`; `boot::luet_env`). Without
   root, without the database, or when luet fails: no packages, and the
   dump goes on. load uses packages for little here (only informational on
   this OS).
@@ -786,11 +789,10 @@ adversarial review (see "Review fixes"). Unit tests only so far
   been run on it. luet may still make its temporary directory under
   $TMPDIR or /tmp (its garbage collector's `tmpluet`), and a luet.yaml
   that turns on its log file would write it; neither is the database.
-  bs1-common's copy (run 5) points both into its own directory; bko-holt's
-  doesn't yet: by luet's master, every command ends by removing
-  `system.tmpdir_base` (`/tmp/tmpluet` by default) on the source, and
-  logs to `/var/log/luet.log` if luet.yaml enables it. A holt change
-  (`holt/src/boot/packages.rs`), not made here. Whether MocaccinoOS's
+  bs1-common's copy (run 5) and bko-holt's dump both point them into
+  their own directory (by luet's master, every command ends by removing
+  `system.tmpdir_base`, `/tmp/tmpluet` by default, and logs to
+  `/var/log/luet.log` if luet.yaml enables it). Whether MocaccinoOS's
   luet release reads these `LUET_*` variables as master does is unverified.
 - **Does the initramfs use the key file?** dracut's crypt module without
   systemd, with crypttab's key field `none` and no `rd.luks.key=`, likely

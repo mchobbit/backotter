@@ -287,11 +287,16 @@ pub(crate) fn split_luet(line: &str) -> Option<(&str, &str)> {
 /// luet opens its bolt file (DB/luet.db, mode 600) read-write, and makes
 /// directories beside it, so it reads a private copy (`luet_db_copy`)
 /// named by `--system-dbpath`, with `--system-target /` so luet's
-/// configuration can't put it elsewhere.  Names are bare, without the
+/// configuration can't put it elsewhere.  luet's other writes go into
+/// that directory too (`luet_env`): by luet's master, every command ends
+/// by removing its `system.tmpdir_base` (by default `$TMPDIR/tmpluet`,
+/// the source's /tmp/tmpluet), and logs to /var/log/luet.log when
+/// luet.yaml turns its log file on.  Names are bare, without the
 /// category; luet has no architecture.  Lines that aren't
 /// `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
 /// without root (the database is root's), without the database, when the
-/// copy can't be made, or when luet fails; the copy goes after.
+/// copy can't be made, or when luet fails; the directory, with all luet
+/// made in it, goes after.
 pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
     if !sys.privileged {
         return Vec::new();
@@ -303,9 +308,12 @@ pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
     let copied = luet_db_copy(sys, &db, &dir);
     let t = if copied {
         let at = sys.p(&dir).display().to_string();
-        sys.run(
+        let env = luet_env(&at);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        sys.run_env(
             "luet",
             &["search", "--installed", "--quiet", "--system-dbpath", &at, "--system-target", "/", "."],
+            &env,
         )
     } else {
         None
@@ -324,6 +332,21 @@ pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
     out.sort();
     out.dedup();
     out
+}
+
+/// luet's environment in `luet_packages`, AT its private directory (as
+/// luet sees it), as bs1-common's `luet_packages` sets it: `TMPDIR` (made
+/// with the copy) and `system.tmpdir_base` under AT/tmp, the package cache
+/// AT/cache, the log file off and AT/luet.log, and no lock.
+pub(crate) fn luet_env(at: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("TMPDIR", format!("{at}/tmp")),
+        ("LUET_SYSTEM__TMPDIR_BASE", format!("{at}/tmp/tmpluet")),
+        ("LUET_SYSTEM__PKGS_CACHE_PATH", format!("{at}/cache")),
+        ("LUET_LOGGING__ENABLE_LOGFILE", "false".to_string()),
+        ("LUET_LOGGING__PATH", format!("{at}/luet.log")),
+        ("LUET_NOLOCK", "true".to_string()),
+    ]
 }
 
 /// The largest luet database `luet_packages` copies (`MocaccinoOS`'s is 16
@@ -360,8 +383,8 @@ pub(crate) fn luet_db(sys: &Sys) -> Option<String> {
 }
 
 /// DB copied into DIR (a new directory, mode 700, under bko-holt's run
-/// directory) as DIR/luet.db, mode 600, read and never written: whether it
-/// was.
+/// directory) as DIR/luet.db, mode 600, read and never written, with
+/// DIR/tmp (mode 700) for luet's `TMPDIR` (`luet_env`): whether it was.
 fn luet_db_copy(sys: &Sys, db: &str, dir: &str) -> bool {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let run = sys.p(crate::sys::RUN_DIR);
@@ -373,7 +396,9 @@ fn luet_db_copy(sys: &Sys, db: &str, dir: &str) -> bool {
     }
     let d = sys.p(dir);
     let _ = std::fs::remove_dir_all(&d);
-    if std::fs::DirBuilder::new().mode(0o700).create(&d).is_err() {
+    if std::fs::DirBuilder::new().mode(0o700).create(&d).is_err()
+        || std::fs::DirBuilder::new().mode(0o700).create(d.join("tmp")).is_err()
+    {
         return false;
     }
     let Ok(from) = std::fs::File::open(sys.p(db)) else {

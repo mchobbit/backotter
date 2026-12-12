@@ -597,6 +597,8 @@ fn mocaccino_luet_copy() {
     assert!(p.iter().any(|p| p.name == "grub"), "{p:?}");
     assert!(!Path::new(&luet_copy(&t)).exists());
     assert_eq!(std::fs::read(t.p("/srv/luet/luet.db")).unwrap(), b"bolt2");
+    // luet's other writes stay in the copy's directory too.
+    luet_writes_private();
     // No database: luet isn't run.
     std::fs::remove_file(t.p("/srv/luet/luet.db")).unwrap();
     let r = runner(&t);
@@ -604,4 +606,102 @@ fn mocaccino_luet_copy() {
     let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
     assert!(crate::boot::luet_packages(&sys).is_empty());
     assert!(!calls.borrow().iter().any(|c| c.starts_with("luet ")), "{:?}", calls.borrow());
+}
+
+/// Every file, directory and link under DIR, but SKIP, with its mode, size,
+/// mtime and (a small file's) bytes or (a link's) target: what a command
+/// that wrote nothing there leaves as it was.
+fn tree_state(dir: &Path, skip: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p == skip {
+                continue;
+            }
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.is_dir() {
+                todo.push(p.clone());
+                String::new()
+            } else if m.is_symlink() {
+                std::fs::read_link(&p).unwrap().display().to_string()
+            } else if m.size() <= 1 << 16 {
+                format!("{:?}", std::fs::read(&p).unwrap())
+            } else {
+                String::new()
+            };
+            out.push(format!("{} {:o} {} {}.{} {what}", p.display(), m.mode(), m.size(), m.mtime(), m.mtime_nsec()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// luet run on the copy gets its temporary directories, package cache and
+/// log file pointed into the copy's directory (log off, no lock), as
+/// bs1-common's `luet_packages` does: a fake luet that writes where luet's
+/// master would (`system.tmpdir_base`, `$TMPDIR/tmpluet` by default, made
+/// and removed at its end; its cache; /var/log/luet.log) changes nothing
+/// of the source outside that directory, its /tmp/tmpluet and luet.log
+/// among it, and the directory, with all luet made in it, is gone after.
+fn luet_writes_private() {
+    let t = mocaccino(true);
+    t.file("/tmp/tmpluet/source-keeps", "mine").file("/var/log/luet.log", "old log\n").dir("/var/cache/luet/packages");
+    // bko-holt's run directory, its own, there before (not compared).
+    t.dir("/run/bko-holt");
+    let at = luet_copy(&t);
+    let (tmp, log) = (t.p("/tmp").display().to_string(), t.p("/var/log/luet.log").display().to_string());
+    let cache_default = t.p("/var/cache/luet").display().to_string();
+    let seen_tmpdir = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = seen_tmpdir.clone();
+    let mut r = runner(&t);
+    let envs = r.envs.clone();
+    r.act = Some(std::rc::Rc::new(move |cmd: &str, env: &[(&str, &str)]| {
+        if !cmd.starts_with("luet ") {
+            return;
+        }
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string());
+        // Go's os.MkdirTemp needs TMPDIR there.
+        let tmpdir = get("TMPDIR").unwrap_or_else(|| tmp.clone());
+        seen.set(Path::new(&tmpdir).is_dir());
+        let base = get("LUET_SYSTEM__TMPDIR_BASE").unwrap_or_else(|| format!("{tmpdir}/tmpluet"));
+        std::fs::create_dir_all(format!("{base}/luet-gc")).unwrap();
+        std::fs::write(format!("{base}/luet-gc/x"), "tmp").unwrap();
+        let cache = get("LUET_SYSTEM__PKGS_CACHE_PATH").unwrap_or_else(|| cache_default.clone());
+        std::fs::create_dir_all(format!("{cache}/packages/new")).unwrap();
+        let logfile = get("LUET_LOGGING__PATH").unwrap_or_else(|| log.clone());
+        std::fs::OpenOptions::new().create(true).append(true).open(&logfile).unwrap();
+        // luet's end: its tmpdir_base removed.
+        std::fs::remove_dir_all(&base).unwrap();
+    }));
+    let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
+    let skip = t.p("/run/bko-holt");
+    let before = tree_state(t.root(), &skip);
+    let p = crate::boot::luet_packages(&sys);
+    assert!(p.iter().any(|p| p.name == "grub"), "{p:?}");
+    assert!(seen_tmpdir.get(), "TMPDIR wasn't there when luet ran");
+    let after = tree_state(t.root(), &skip);
+    let changed: Vec<_> = before.iter().filter(|l| !after.contains(l)).chain(after.iter().filter(|l| !before.contains(l))).collect();
+    assert!(changed.is_empty(), "{changed:#?}");
+    assert_eq!(std::fs::read(t.p("/tmp/tmpluet/source-keeps")).unwrap(), b"mine");
+    let envs = envs.borrow();
+    let luet: Vec<_> = envs.iter().filter(|(c, _)| c.starts_with("luet ")).collect();
+    assert_eq!(luet.len(), 1, "{envs:?}");
+    let want: Vec<(String, String)> = [
+        ("TMPDIR", format!("{at}/tmp")),
+        ("LUET_SYSTEM__TMPDIR_BASE", format!("{at}/tmp/tmpluet")),
+        ("LUET_SYSTEM__PKGS_CACHE_PATH", format!("{at}/cache")),
+        ("LUET_LOGGING__ENABLE_LOGFILE", "false".into()),
+        ("LUET_LOGGING__PATH", format!("{at}/luet.log")),
+        ("LUET_NOLOCK", "true".into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(luet[0].1, want);
+    assert!(!Path::new(&at).exists());
+    // /run/bko-holt itself is bko-holt's: nothing else left in it.
+    assert_eq!(std::fs::read_dir(&skip).unwrap().count(), 0);
 }

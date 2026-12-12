@@ -32,6 +32,15 @@ pub trait Runner {
             .ok_or_else(|| format!("{path} failed"))
     }
 
+    /// As `run`, with ENV's variables set in its environment besides
+    /// `run`'s own (luet's temporary, cache and log paths, pointed into
+    /// bko-holt's own directory: `crate::boot::luet_packages`).  A runner
+    /// that runs nothing real (a test's) may leave ENV out.
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        let _ = env;
+        self.run(prog, args)
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -83,7 +92,18 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        self.exec(&exe, args)
+        self.exec(&exe, args, &[])
+    }
+
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        self.exec(&exe, args, env)
     }
 
     fn run_file(&self, path: &str, args: &[&str]) -> Option<String> {
@@ -91,7 +111,7 @@ impl Runner for RealRunner {
         if !p.is_absolute() || !p.is_file() {
             return None;
         }
-        self.exec(p, args)
+        self.exec(p, args, &[])
     }
 
     fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
@@ -115,7 +135,7 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        self.exec_status(&exe, args).map(|(out, _)| out)
+        self.exec_status(&exe, args, &[]).map(|(out, _)| out)
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -131,20 +151,21 @@ impl Runner for RealRunner {
 }
 
 impl RealRunner {
-    fn exec(&self, exe: &Path, args: &[&str]) -> Option<String> {
-        match self.exec_status(exe, args)? {
+    fn exec(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        match self.exec_status(exe, args, env)? {
             (out, true) => Some(out),
             _ => None,
         }
     }
 
     /// Standard output, and whether it exited 0 (None: it couldn't run, or
-    /// ran out of time).
-    fn exec_status(&self, exe: &Path, args: &[&str]) -> Option<(String, bool)> {
+    /// ran out of time).  ENV's variables are set after PATH and `LC_ALL`.
+    fn exec_status(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<(String, bool)> {
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
             .env("LC_ALL", "C")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -324,12 +345,18 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
 /// has no answer for fails; a program named by `without` isn't installed.
 /// `calls`, every command asked, is shared: a test keeps a clone of it to
-/// read once the runner is boxed in a `Sys`.
+/// read once the runner is boxed in a `Sys`.  `envs` the same for each
+/// `run_env`'s command and its variables; `act`, when set, is called with
+/// them before the answer, as the command's own doings (a test's fake
+/// luet writing where its variables point).
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
+    pub envs: std::rc::Rc<RefCell<Vec<(String, Vec<(String, String)>)>>>,
+    #[allow(clippy::type_complexity)]
+    pub act: Option<std::rc::Rc<dyn Fn(&str, &[(&str, &str)])>>,
 }
 
 impl FakeRunner {
@@ -356,6 +383,21 @@ impl Runner for FakeRunner {
             return None;
         }
         self.answers.get(&key).cloned()
+    }
+
+    fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        let key = std::iter::once(prog)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.envs.borrow_mut().push((
+            key.clone(),
+            env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+        ));
+        if let Some(act) = self.act.as_ref().filter(|_| self.installed(prog)) {
+            act(&key, env);
+        }
+        self.run(prog, args)
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -934,6 +976,11 @@ impl Sys {
 
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run(prog, args)
+    }
+
+    /// As `run`, with ENV's variables set; see `Runner::run_env`.
+    pub fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
+        self.runner.run_env(prog, args, env)
     }
 
     /// Runs a system tool and keeps its output even when it fails; see

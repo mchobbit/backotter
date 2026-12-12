@@ -1,9 +1,9 @@
 #!/bin/bash
 # Install CentOS Stream 10 on a real machine from the BackOtter rescue
 # system, with CentOS's own installer: Anaconda, kexec'd from the rescue
-# system with a kickstart, for BackShot1 (docs/design/centos.md).  NOT
-# REHEARSED YET: written 2026-12-11, nothing run (centos-bootstrap-qemu.sh is
-# the rehearsal).  As root, on the rescue:
+# system with a kickstart, for BackShot1 (docs/design/centos.md).  Its QEMU
+# rehearsal (centos-bootstrap-qemu.sh) installs and boots it (rehearsal 2,
+# 2026-12-12); not run on the A100 yet.  As root, on the rescue:
 #
 #   centos-bootstrap.sh [--dry-run] [--installer-sshd] SERIAL ISO KEYS_DIR HOSTNAME
 #
@@ -67,7 +67,12 @@
 # device, "luks-" + the partition's name, and with --type=plain makes no
 # implicit LVM).  Partition numbers are blivet's choice: the checks find
 # each volume by its mount point.  crypttab "luks-<UUID> UUID=<UUID> none
-# discard" for each; GRUB2 with BLS entries, shim, \EFI\centos\shimx64.efi
+# discard" for each, the root's with x-initrd.attach (Anaconda's storage
+# module) and link-volume-key=@u::%logon:kdump-cryptsetup:vk-<UUID> (the
+# kdump addon's `kdumpctl setup-crypttab`) added; blivet types /'s partition
+# Linux root (x86-64) and /home's Linux /home, the Discoverable Partitions
+# types, so systemd-gpt-auto-generator also opens /home's, as "home", at
+# each boot, racing crypttab's unit (rehearsal 2); GRUB2 with BLS entries, shim, \EFI\centos\shimx64.efi
 # in NVRAM (centos.conf: efi_dir centos), rd.luks.uuid=luks-<UUID> for the
 # volumes the initramfs opens (/ and the swap, resume=), dracut with systemd
 # asking for the passphrase through Plymouth.  Software Selection "Server

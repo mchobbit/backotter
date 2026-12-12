@@ -1,9 +1,13 @@
 # CentOS Stream 10 on the Thinkpad, by its own installer
 
-**Rehearsed once, not passed yet.** The first QEMU rehearsal (2026-12-12,
+**Rehearsed twice, not passed yet.** The first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
-rehearsal"). Nothing has run on the A100.
+rehearsal"). The second answered on SSH and failed three checks before
+bs1-adopt (see "Rehearsal 2"). Two of the causes are fixed in the
+rehearsal. The third is stock CentOS Stream 10 and needs the user's
+decision before BackShot1 can unlock it from the drive: systemd's
+gpt-auto generator opens /home a second time. Nothing has run on the A100.
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -24,11 +28,15 @@ CentOS Stream 10 (x86_64), `CentOS-Stream-10-20261207.0-x86_64-dvd1.iso`:
 - sha256: `108b8940f2dd2fb307237b74da3f27e293714c3a1147f41728fad9f6a334640c`.
 - CentOS publishes no signature file for the ISO. The script pins the size
   and sha256 and checks both before it does anything. The rehearsal checks
-  every RPM in the ISO's BaseOS and AppStream against the CentOS Official
-  key, fingerprint `99DB 70FA E1D7 CE22 7FB6 4882 05B5 55B3 8483 C65D`. It
-  uses the key file the installed system carries
-  (`/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial*`), chosen by that
-  fingerprint.
+  every RPM in the ISO's BaseOS and AppStream (5703: 964 and 4739) against
+  the CentOS Official key, fingerprint
+  `99DB 70FA E1D7 CE22 7FB6 4882 05B5 55B3 8483 C65D`. It uses the key file
+  the installed system carries
+  (`/etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial*`, the one that holds that
+  key alone: `-SHA256`; `-PQC` is another key), imported into an empty
+  keyring of the check's own. With that key alone in the keyring,
+  "digests signatures OK" means the key signed the RPM. A count other than
+  5703 is a HARNESS line: the check broke, and it never passes.
 - CentOS Stream 10 is built for x86-64-v3. The script refuses a CPU without
   avx, avx2, bmi1, bmi2, f16c, fma, abm (LZCNT), movbe or xsave. It has not
   been checked that the A100's CPU has them; the script's check will say.
@@ -173,9 +181,23 @@ So the disk gets, on GPT:
 All three LUKS2 volumes share the one passphrase. Their partition numbers
 are blivet's choice, so every check finds a volume by its mount point.
 
-Expected beyond the layout:
+blivet also gives / and /home the Discoverable Partitions types: Linux
+root (x86-64), `4f68bce3-…`, and Linux /home, `933ac7e1-…` (storage.log:
+"Discovered partition type UUID … for mount '/home'"). The swap's is plain
+Linux data. See "Rehearsal 2" for what that does at boot.
 
-- crypttab has three lines, `luks-<UUID> UUID=<UUID> none discard`.
+Expected beyond the layout (rehearsal 2 saw all of it):
+
+- crypttab has three lines, `luks-<UUID> UUID=<UUID> none discard`, and the
+  root's line has two more options:
+  `discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-<UUID>`.
+  - `x-initrd.attach` is Anaconda's. Its storage module adds it to the
+    volume that holds / ("adding x-initrd.attach option for LUKS device
+    containing / volume").
+  - `link-volume-key` is kdump-utils'. The kdump addon runs
+    `kdumpctl setup-crypttab` before `%post`, so that kdump.service finds
+    the root's volume key in root's keyring and can hand it to the crash
+    kernel.
 - GRUB2 with BLS entries.
 - `rd.luks.uuid=luks-<UUID>` for the volumes the initramfs opens: / and the
   swap (`resume=`).
@@ -247,7 +269,7 @@ is not what BackShot1 expects:
 If all of that holds, and no installer log holds the passphrase, the result
 on the drive is `BKO-CENTOS-INSTALL-OK`.
 
-## BackShot1's unlock: family S, no change needed
+## BackShot1's unlock: family S
 
 dracut with its systemd module is bs1-luks family S. This is the same as
 Fedora 45 and AlmaLinux, but with three volumes instead of one:
@@ -262,6 +284,15 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
   with the same key spec, through its keydev mount.
 - `rd.luks.uuid` does not override crypttab. The `over` pattern matches only
   `rd.luks.options`, `rd.luks.key` and `rd.luks.crypttab`.
+- The root's kdump options stay. `lk_tab_edit` drops only `keyfile-*`
+  options, so the line becomes the drive's key with
+  `discard,x-initrd.attach,link-volume-key=…,keyfile-timeout=30s`.
+  - systemd-cryptsetup links the volume key into the keyring whatever
+    opened the volume, so kdump still finds it.
+  - kdump's own initramfs empties its crypttab (99kdumpbase), so the
+    drive's key spec never reaches the crash kernel.
+  - `kdumpctl setup-crypttab` leaves a line alone when the line already has
+    its option.
 
 `bs1-verify --unlock` reads each volume's
 `/run/systemd/cryptsetup/keydev-NAME` mount from this boot's journal. All
@@ -272,14 +303,18 @@ The unit tests check:
 
 - the `over` pattern against an EL10 command line with two `rd.luks.uuid=`;
 - with bash 4, `lk_tab_line` and `lk_tab_edit` on three Anaconda lines, and
-  that a second edit reproduces the first.
+  that a second edit reproduces the first;
+- with bash 4, the same on EL10's real lines (the root's with the kdump
+  options), against the line the rehearsal expects after bs1-adopt.
 
 The Mac has only bash 3.2, so that bash 4 test skips here. The same two
 functions were run by hand under bash 3.2 on 2026-12-11. They gave
 `none discard` for each line, and three tab-separated lines ending
 `discard,keyfile-timeout=30s`.
 
-No shared BackShot1 file needs a change.
+For the kdump options, no shared BackShot1 file needs a change. For
+/home, family S as it stands does not work on stock EL10: see "Rehearsal 2"
+and its open decision.
 
 ## Rehearsal
 
@@ -303,12 +338,20 @@ It runs four boots, as kubuntu.md's rehearsal:
    /tmp logs are fetched over its sshd.
 2. **centos.** The disk and the drive, booted from NVRAM, with the
    passphrase typed. Checks:
-   - the boot finished and no unit failed;
+   - the boot finished and no unit failed. Two stock failures are excused,
+     each only on its own evidence (`no_failed_unit`; see "Rehearsal 2"):
+     - mcelog.service, when the CPU is AuthenticAMD and mcelog's journal
+       says it refuses it;
+     - before bs1-adopt, the loser of /home's race between crypttab's
+       unit and gpt-auto's, when its journal says the device was in use;
    - CentOS Stream 10 and the host name;
    - Enforcing, and no AVC/USER_AVC/SELINUX_ERR;
-   - the layout in the table above (five partitions, three LUKS2, no LVM);
-   - crypttab, BLS and rd.luks.uuid, the initramfs modules, the ESP files,
-     and BootCurrent = shimx64;
+   - the layout in the table above (five partitions, three LUKS2, no LVM;
+     /home may be open as gpt-auto's `home`);
+   - no gpt-auto unit for /home beside crypttab's. This fails on stock EL10
+     and keeps bs1-adopt from running until the user decides;
+   - crypttab exactly as EL10 writes it (above), BLS and rd.luks.uuid, the
+     initramfs modules, the ESP files, and BootCurrent = shimx64;
    - graphical.target and gdm;
    - sshd, avahi-daemon and firewalld (ssh, mdns);
    - root locked, and tester's password file;
@@ -321,11 +364,13 @@ It runs four boots, as kubuntu.md's rehearsal:
    - no_leak over /etc, /root, /boot and /var/log, and over the drive's
      install logs;
    - `RESULT`;
-   - the ISO's RPM signatures against the CentOS Official key;
+   - every one of the ISO's 5703 RPMs signed by the CentOS Official key
+     (any other count is a HARNESS line);
    - then BackShot1's scripts staged as `backshot1 stage` does, and
      `bs1-adopt` twice:
      - the record is family S, dracut, all three volumes, xfs;
-     - each crypttab line has the drive's key;
+     - each crypttab line has the drive's key, with its options kept
+       (the root's kdump options too) and `keyfile-timeout=30s`;
      - the initramfs crypttab has it for / and swap;
      - the second run is "unchanged; the initramfs isn't remade".
 3. **centos-drive.** Nothing typed. `bs1-verify --unlock` says
@@ -399,6 +444,130 @@ The installed boots also take screendumps later on (up to 450 s).
     installed system see the same hardware. A Thinkpad NIC that comes up
     under another name after the install would get no connection either.
 
+### Rehearsal 2 (2026-12-12, copland, from 38b5a4cb)
+
+Its evidence was read afterwards: the run's work dir, and the installed
+image mounted read-only (vm-mount `--ro`, the passphrase as key). The
+installed system has no persistent journal, so its logs are
+`/var/log/messages` and `/var/log/anaconda/`.
+
+- **Boot 1 (rescue) passed again.** The installer took 370 s.
+- **Boot 2 (centos) answered on SSH 50 s after power-on**, with the fixed
+  host key: the NIC at its fixed slot fixed rehearsal 1's fault. The boot
+  finished `degraded`. These checks passed:
+  - CentOS Stream 10, the host name, Enforcing, no AVC;
+  - the ESP (600 MiB vfat) and /boot (2 GiB xfs), five partitions, GPT,
+    no LVM; the swap in use;
+  - crypttab (the old, looser check); BLS entries with `rd.luks.uuid=` for
+    / and for the swap; dracut's systemd and crypt modules and a crypttab in
+    the initramfs; the ESP's files; BootCurrent = shimx64;
+  - graphical.target and gdm; sshd, avahi-daemon and firewalld;
+    `permitrootlogin prohibit-password`, root locked; tester; anaconda-ks.cfg;
+    the SELinux labels; no_leak; the drive's `RESULT` and its logs.
+- **Three checks failed**, so bs1-adopt and boots 3 and 4 did not run:
+  "no unit failed" (mcelog.service and
+  `systemd-cryptsetup@luks-f64bd032-….service`), "Anaconda's plain layout"
+  (/home open as `home`), and the RPM signatures ("( of )").
+
+**Cause 1: mcelog refuses copland's AMD CPU. VM only; fixed in the check.**
+
+- The journal: "mcelog: ERROR: AMD Processor family 25: mcelog does not
+  support this processor. Please use the edac_mce_amd module instead." Then
+  "CPU is unsupported", exit 1. Copland is an AMD Ryzen 7 255, and QEMU
+  runs with `-cpu host`.
+- The unit is EL10's stock one. It has
+  `ConditionPathExists=!/sys/module/edac_mce_amd/initstate`, so on AMD
+  hardware, where edac_mce_amd loads, it is skipped. A VM loads no
+  edac_mce_amd, so it runs and fails.
+- The A100 is an Intel N100, which mcelog supports, so there it starts
+  (docs/design/steamos.md has the A100's hardware).
+- Nothing on the installed system changes. The rehearsal's `no_failed_unit`
+  excuses mcelog.service only when the CPU is AuthenticAMD and its journal
+  says mcelog refuses it, as the AlmaLinux and Ultramarine rehearsals do. A
+  failed mcelog on an Intel CPU still fails the check.
+
+**Cause 2: gpt-auto opens /home a second time. Stock CentOS Stream 10, and
+the A100 would do the same. Needs the user's decision.**
+
+- **Who opened /home as `home`:** systemd-gpt-auto-generator (systemd
+  257-41.el10). Its unit opened `/dev/disk/by-diskseq/1-part5`, the device
+  path gpt-auto uses. blivet gave /home's partition the Discoverable
+  Partitions type Linux /home (`933ac7e1-2eb4-4f13-b844-0e14e2aef915`).
+  gpt-auto opens a LUKS partition of that type, on the root's disk, as
+  `home`, whatever crypttab says.
+- gpt-auto's man page (on the image) warns of exactly this: it "might
+  create conflicts if the same partition is listed in /etc/crypttab with a
+  different device mapper device name". It finds "the other partitions on
+  the same physical disk as the root partition", with no boot loader
+  support needed. So the A100, booted by GRUB from its NVMe, gets the same.
+- **Why crypttab's unit failed:** both units started at 15:19:17. Both
+  tried the passphrase cached from the initramfs's prompt.
+  `systemd-cryptsetup@home` opened the partition first. crypttab's
+  `luks-f64bd032-…` then got "Cannot use device … which is in use (already
+  mapped or mounted)" and failed, and so did cryptsetup.target's
+  dependency. fstab mounts /home by its XFS UUID, so it mounted from
+  whichever won. Which unit wins is a race, so it can change from boot to
+  boot.
+- **It is not ours.** Nothing in the kickstart, the bootstrap or the
+  rehearsal opens a volume. The command line names only / and the swap.
+  fstab has no mapper names. A person's install, from the same Anaconda
+  with the same profile, gets the same partition types.
+- **What it does to BackShot1** (from the code and this boot's ordering;
+  not run yet):
+  - In this boot, sysinit.target waited for cryptsetup.target: "Reached
+    target sysinit.target" came right after its dependency failed.
+  - After bs1-adopt, crypttab's unit has the drive's key, but gpt-auto's
+    `home` unit has none. With nothing typed, it would ask for a
+    passphrase, with `TimeoutSec=infinity`. cryptsetup.target, sysinit.target
+    and sshd would wait on it, so the drive boot would not answer.
+  - bs1-adopt also names each volume by its open (dm) name. When `home`
+    won the race in the adopt boot, `lk_tab_line` finds crypttab's line by
+    UUID, but `lk_tab_edit` matches by name. It would then append a second
+    line, `home UUID=… <key>`, and leave `luks-<UUID> … none discard`
+    unchanged. The record would name `home`.
+- **What changed now:** the rehearsal accepts /home open as either name.
+  `no_failed_unit` excuses the race's loser in boot 2 only, and only when
+  its journal says "in use". A new check fails while gpt-auto's unit for
+  /home is in effect. bs1-adopt does not run until the decision is made.
+- **The decision.** Choose one of these:
+  - **A (recommended):** bs1-luks, family S. When a late volume's partition
+    has a type gpt-auto opens (Linux /home as `home`; /srv, /var, /var/tmp
+    and swap likewise) and gpt-auto is on, bs1-adopt renames that volume's
+    crypttab line to gpt-auto's name.
+    - crypttab's `systemd-cryptsetup@home.service` (in
+      /run/systemd/generator) then overrides gpt-auto's copy (in
+      generator.late). One unit opens /home, with the drive's key.
+    - It changes only crypttab, which family S edits anyway. The disk and
+      the command line stay as Anaconda left them.
+    - It is a shared-script change with unit tests, and the rehearsal's
+      record and crypttab checks follow it.
+  - **B:** the kickstart adds `systemd.gpt_auto=0` to the kernel command
+    line (`bootloader --append`). The install then differs from a person's
+    by one kernel argument, and BackShot1 needs no change.
+  - **C:** the kickstart's `%post` gives /home's partition the plain Linux
+    data type. The install then differs from a person's in the partition
+    table.
+
+**Cause 3: the RPM check ran rpmdb under SELinux. Fixed in the check.**
+
+- rpm-signatures.txt: "error: can't create transaction lock on
+  /tmp/tmp.…/usr/lib/sysimage/rpm/.rpm.lock (Permission denied)". The check
+  ran as root. The script stopped there, so it printed no count.
+- `/usr/bin/rpmdb` is labelled `rpmdb_exec_t`. The policy has
+  `typetransition unconfined_t rpmdb_exec_t process rpmdb_t`, so
+  `rpmdb --initdb` from root's shell runs in the confined rpmdb_t. That
+  domain may write `tmp_t`, not the `user_tmp_t` directory that root's
+  `mktemp -d` makes. The audit log has no AVC for it: the denial is not
+  audited.
+- The fix is in the check. It does no `rpmdb --initdb`. `rpmkeys` (bin_t:
+  it stays unconfined) makes the database itself on its first `--import`.
+  The check then confirms the keyring holds that one key (`rpmkeys --list`),
+  and compares the RPMs that pass with the list of all of them.
+- This was tried with the image's own rpm 4.19.1.1 (chrooted into the
+  read-only image, no SELinux): 5703 of 5703 OK, in 29 s.
+- The host side counts. Any count other than 5703, none included, is a
+  HARNESS line that fails the run.
+
 ## Real run (the Thinkpad)
 
 Copy these to mybig512's XFS (`LABEL=mybig512`):
@@ -431,18 +600,26 @@ bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
 The first rehearsal settled these: the `.treeinfo` values,
 `graphical-server-environment` in the comps, blivet with the hybrid-ISO
 drive, `systemctl get-default` in the chroot `%post`, and one typed
-passphrase opening all three volumes. Still open:
+passphrase opening all three volumes. The second settled these:
 
-- That boot 2 answers on SSH with the NIC at its fixed slot, and every check
-  after that: none of them has run yet.
-- crypttab's exact options (`discard` is expected).
-- Whether `rd.luks.uuid` names the swap as well as /.
-- /boot's exact size, and the ESP's size.
+- boot 2 answers on SSH with the NIC at its fixed slot;
+- crypttab's exact options, the kdump options on the root's line included;
+- `rd.luks.uuid` names the swap as well as /;
+- /boot is 2 GiB and the ESP 600 MiB;
+- kdump with a LUKS root leaves no failed unit: kdump.service built its
+  initramfs and started.
+
+Still open:
+
+- How BackShot1 handles gpt-auto's second unit for /home (the decision in
+  "Rehearsal 2"). Until then, bs1-adopt, the drive boot and the no-drive
+  boot have not run.
+- The new RPM check under SELinux on the installed system. It was tried
+  only in a chroot without SELinux.
 - That kexec, the kexec'd kernel's EFI runtime services, and the A100's
   graphics and NIC all work on the A100 (as in alma.md). In QEMU the kexec
   and the install worked.
-- Whether kdump with a LUKS root leaves a failed unit. The rehearsal fails
-  on any failed unit.
+- That mcelog starts cleanly on the A100's Intel N100.
 - Keys the typer sends after the volumes opened land at GDM's prompt (the
   first rehearsal's secure log shows them as failed logins for tester).
   Whether the text of one is logged anywhere is still for no_leak over

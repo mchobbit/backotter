@@ -7,11 +7,14 @@ installer's command line, the udev rule for a hybrid-ISO drive, the
 kickstart as pykickstart reads it (when there is one to import) and its %pre
 run against fake disks (the disk by serial and size, the refusals, the
 passphrase quoted for the kickstart's shlex), the cpio appended to the
-initrd, the rehearsal's shape, and bs1-luks's family S on the three crypttab
-lines Anaconda writes.  No root, no disk, no kexec: the script stops at its
-root check.  The bs1-luks part needs bash 4 (skipped without one); the rest
-runs on bash 3.2.  The first QEMU rehearsal (docs/design/centos.md) installed
-and booted, and failed on SSH: the NIC's slot moved (test_nic_at_one_slot)."""
+initrd, the rehearsal's shape and checks, and bs1-luks's family S on the
+three crypttab lines EL10's installer writes.  No root, no disk, no kexec:
+the script stops at its root check.  The bs1-luks part needs bash 4 (skipped
+without one); the rest runs on bash 3.2.  The first QEMU rehearsal
+(docs/design/centos.md) installed and booted, and failed on SSH: the NIC's
+slot moved (test_nic_at_one_slot).  The second answered on SSH and failed
+three checks: mcelog on copland's AMD CPU, crypttab's /home unit beside
+gpt-auto's, and the RPM check's rpmdb under SELinux (Rehearsal tests)."""
 
 import os
 import re
@@ -626,7 +629,8 @@ class Rehearsal(unittest.TestCase):
 
     def test_boots_in_order(self):
         order = [QTEXT.index(s) for s in ("vm rescue rescue", "$RUN --dry-run $SERIAL $ARGS", "$RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
-                                          "vm centos drive", "rpmkeys --root", "adopt centos", "vm centos-drive drive",
+                                          "vm centos drive", "systemd-cryptsetup@home.service)\" !=", '<<<"$RPM_SIG_SH"',
+                                          'rpm_check "$W/rpm-signatures.txt"', "adopt centos", "vm centos-drive drive",
                                           "vm centos-nodrive\n")]
         self.assertEqual(order, sorted(order))
         self.assertIn('ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot', QTEXT)
@@ -689,16 +693,43 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(ok(good.replace("/dev/nvme0n1p4", "/dev/nvme0n1p3")))
         self.assertFalse(ok(good.replace(f"luks-{UUIDS['/home']}", "cs-home")))
         self.assertFalse(ok("".join(good.splitlines(True)[:2])))
+        # Rehearsal 2: /home open as gpt-auto's "home" (it won the race with
+        # crypttab's unit).  Only /home may be.
+        self.assertTrue(ok(good.replace(f"/home luks-{UUIDS['/home']} ", f"/home home ")))
+        self.assertFalse(ok(good.replace(f"/ luks-{UUIDS['/']} ", "/ root ")))
+        self.assertFalse(ok(good.replace(f"swap luks-{UUIDS['swap']} ", "swap swap ")))
 
-    def test_crypttab_re(self):
-        u = UUIDS["/home"]
-        rc, regex = self.run_fn("want_crypttab_re", 'want_crypttab_re "$1"', u)
-        self.assertEqual(rc, 0)
-        line = f"luks-{u}\tUUID={u}\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tdiscard,keyfile-timeout=30s"
-        r = subprocess.run(["grep", "-qE", regex], input=line + "\n", text=True)
-        self.assertEqual(r.returncode, 0, regex)
-        r = subprocess.run(["grep", "-qE", regex], input=line.replace(",keyfile-timeout=30s", "") + "\n", text=True)
-        self.assertEqual(r.returncode, 1)
+    def test_crypttab_lines(self):
+        # What rehearsal 2's installed system had (its UUIDs swapped for the
+        # tests'): Anaconda's discard on each line; on the root's, also
+        # Anaconda's x-initrd.attach and the kdump addon's link-volume-key.
+        ru, hu, su = UUIDS["/"], UUIDS["/home"], UUIDS["swap"]
+        tab = (f"luks-{ru} UUID={ru} none discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-{ru}\n"
+               f"luks-{hu} UUID={hu} none discard\nluks-{su} UUID={su} none discard\n")
+        self.assertEqual(EL10_TAB, tab)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        fns = qfunction("tab_opts") + qfunction("tab_installed")
+
+        def installed(text):
+            (d / "t").write_text(text)
+            r = subprocess.run([BASH, "-c", fns + 'tab_installed "$@"', "x", str(d / "t"), ru, hu, su], timeout=30)
+            return r.returncode == 0
+
+        self.assertTrue(installed(tab))
+        self.assertTrue(installed("# comment\n\n" + "".join(reversed(tab.splitlines(True)))))
+        self.assertFalse(installed(ANACONDA_TAB), "kdump's and x-initrd.attach's options are expected on the root's line")
+        self.assertFalse(installed(tab.replace(f"vk-{ru}", f"vk-{hu}")))
+        self.assertFalse(installed(tab.replace(f"luks-{hu} UUID={hu} none discard", f"luks-{hu} UUID={hu} none discard,x-initrd.attach")))
+        self.assertFalse(installed(tab + f"home UUID={hu} none discard\n"))
+        self.assertFalse(installed("".join(tab.splitlines(True)[:2])))
+        self.assertFalse(installed(tab.replace(" none ", "\tnone ", 1)))
+        # After bs1-adopt: each line the drive's key, its options kept.
+        r = subprocess.run([BASH, "-c", f"KEYSPEC={KEYSPEC}\n" + fns + qfunction("want_crypttab_line")
+                            + 'for u in "$@"; do want_crypttab_line "$u" "$1"; echo; done', "x", ru, hu, su],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, EL10_ADOPTED)
 
     def test_nic_at_one_slot(self):
         # The first rehearsal's boot 2: Anaconda's connection names the
@@ -787,6 +818,170 @@ class Rehearsal(unittest.TestCase):
             self.assertIn(x, body)
 
 
+    def no_failed_unit(self, failed, vendor="", mce="", crypt="", args=()):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        f = d / "failed.txt"
+        f.write_text(failed)
+        stub = ('on() { case $2 in *cpuinfo*) printf "%s\\n" "$VENDOR" ;; *"-u mcelog.service"*) printf "%s\\n" "$MCE" ;; '
+                '*"-u \'systemd-cryptsetup@"*) printf "%s\\n" "$CRYPT" ;; *) return 1 ;; esac; }\n'
+                'check() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n')
+        r = subprocess.run([BASH, "-c", stub + qfunction("no_failed_unit") + 'no_failed_unit "$@"', "x", str(f), *args],
+                           capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "VENDOR": vendor, "MCE": mce, "CRYPT": crypt})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(f.read_text(), failed)
+        return r.stdout.strip()
+
+    def test_only_stock_failures_excused_on_their_evidence(self):
+        # Rehearsal 2's two failed units, as systemctl --failed --plain
+        # printed them on copland (Ryzen 7 255, family 25, -cpu host).
+        hu = UUIDS["/home"]
+        crypt_unit = "systemd-cryptsetup@luks" + "".join("\\x2d" + x for x in hu.split("-")) + ".service"
+        mce = "mcelog.service                       loaded failed failed Machine Check Exception Logging Daemon\n"
+        crypt = f"{crypt_unit} loaded failed failed Cryptography Setup for luks-{hu}\n"
+        other = "foo.service loaded failed failed Foo\n"
+        refuses = ("mcelog: ERROR: AMD Processor family 25: mcelog does not support this processor.  "
+                   "Please use the edac_mce_amd module instead.\nCPU is unsupported")
+        in_use = (f"Set cipher aes, mode xts-plain64, key size 512 bits for device /dev/disk/by-uuid/{hu}.\n"
+                  f"Cannot use device /dev/disk/by-uuid/{hu} which is in use (already mapped or mounted).\n"
+                  "Failed to activate with specified passphrase: Device or resource busy")
+        race = (hu, "home")
+        for failed, vendor, mj, cj, args, want, left in (
+                (mce + crypt, "AuthenticAMD", refuses, in_use, race, "ok", ()),
+                (mce, "AuthenticAMD", refuses, "", (), "ok", ()),
+                ("", "GenuineIntel", "", "", (), "ok", ()),
+                (mce, "GenuineIntel", refuses, "", (), "FAIL", ("mcelog.service",)),
+                (mce, "AuthenticAMD", "exited, status=1", "", (), "FAIL", ("mcelog.service",)),
+                (mce, "", refuses, "", (), "FAIL", ("mcelog.service",)),
+                # The race excused only before bs1-adopt (UUID and name given),
+                # only for the unit that lost (/home open as the other name),
+                # and only when its journal says the device was in use.
+                (crypt, "AuthenticAMD", refuses, in_use, (), "FAIL", (crypt_unit,)),
+                (crypt, "AuthenticAMD", refuses, in_use, (hu, f"luks-{hu}"), "FAIL", (crypt_unit,)),
+                (crypt, "AuthenticAMD", refuses, "Failed to activate: timed out", race, "FAIL", (crypt_unit,)),
+                ("systemd-cryptsetup@home.service loaded failed failed Cryptography Setup for home\n", "", "", in_use,
+                 (hu, f"luks-{hu}"), "ok", ()),
+                (mce + crypt + other, "AuthenticAMD", refuses, in_use, race, "FAIL", ("foo.service",))):
+            got = self.no_failed_unit(failed, vendor, mj, cj, args)
+            case = (failed[:30], vendor, mj[:20], cj[:20], args)
+            self.assertTrue(got.startswith(want + " no unit failed:"), (case, got))
+            listed = got.split("no unit failed:", 1)[1].split(" (", 1)[0].split()
+            self.assertEqual(tuple(u for u in listed if u.endswith(".service")), left, (case, got))
+
+    def test_gpt_auto_check_stops_before_adopt(self):
+        # Stock EL10's /home is opened twice (rehearsal 2); until the user
+        # decides how BackShot1 handles it, the check fails and adopt
+        # doesn't run (it runs only with no failure so far).
+        self.assertIn("systemctl show -P FragmentPath systemd-cryptsetup@home.service)\" != "
+                      "/run/systemd/generator.late/systemd-cryptsetup@home.service", QTEXT)
+        self.assertIn("        if ((${#fails[@]} == 0)); then adopt centos; fi\n", QTEXT)
+        self.assertIn('no_failed_unit "$W/failed.txt" "$hu" "$hmap"\n', QTEXT)
+        self.assertEqual(QTEXT.count('    no_failed_unit "$W/$n-failed.txt"\n'), 1)
+        self.assertNotIn('check "no unit failed', QTEXT.replace(qfunction("no_failed_unit"), ""))
+
+    def rpm_sig(self, keys, rpms, listed=None):
+        """RPM_SIG_SH run with stub gpg, mount, umount and rpmkeys: KEYS
+        {file name: (pub count, fingerprint)}, RPMS {path under the ISO:
+        signed by the CentOS key?}, LISTED what rpmkeys --list says the
+        keyring holds (default: the imported key's own line)."""
+        m = re.search(r"^read -r -d '' RPM_SIG_SH <<'SH' \|\| true\n(.*?\n)SH\n", QTEXT, re.M | re.S)
+        self.assertIsNotNone(m)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        kd, iso, bin_ = d / "rpm-gpg", d / "iso", d / "bin"
+        for x in (kd, iso, bin_):
+            x.mkdir()
+        for name, (pubs, fpr) in keys.items():
+            (kd / name).write_text("key\n")
+            (kd / (name + ".colons")).write_text(
+                "".join(f"pub:-:4096:1:{fpr[-16:]}:1557945113:::-:::scESC::::::23::0:\nfpr:::::::::{fpr}:\n" for _ in range(pubs)))
+        for path, good in rpms.items():
+            (iso / path).parent.mkdir(parents=True, exist_ok=True)
+            (iso / path).write_text("GOOD\n" if good else "BAD\n")
+        exe(bin_ / "gpg", '#!/bin/sh\nfor f; do :; done\ncat "$f.colons" 2>/dev/null\n')
+        exe(bin_ / "mount", '#!/bin/sh\nrmdir "$4" && ln -s "$3" "$4"\n')
+        exe(bin_ / "umount", '#!/bin/sh\n[ -L "$1" ] && rm "$1" && mkdir "$1"\n')
+        listed = "8483c65d-5ccc5b19: CentOS (CentOS Official Signing Key) <security@centos.org> public key" if listed is None else listed
+        exe(bin_ / "rpmkeys", textwrap.dedent(f"""\
+            #!/bin/bash
+            [ "$1" = --root ] || exit 9
+            r=$2; shift 2
+            case $1 in
+            --import) echo "$2" >>"$r/imported" ;;
+            --list) [ -s "$r/imported" ] && printf '%s\\n' {shlex.quote(listed)} ;;
+            --checksig)
+                shift; rc=0
+                for f; do
+                    if [ -s "$r/imported" ] && grep -q GOOD "$f"; then echo "$f: digests signatures OK"
+                    else echo "$f: digests SIGNATURES NOT OK"; rc=1; fi
+                done
+                exit $rc ;;
+            *) exit 9 ;;
+            esac
+            """))
+        script = m.group(1).replace("/etc/pki/rpm-gpg/", f"{kd}/")
+        r = subprocess.run([BASH, "-c", script, "x", str(iso), CENTOS_KEY_FPR], capture_output=True, text=True,
+                           timeout=60, env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+        # The ISO "unmounted" and its mount point gone, the ISO itself kept.
+        self.assertTrue(iso.is_dir())
+        self.assertEqual(sorted(x.name for x in Path(tempfile.gettempdir()).glob("tmp.*") if x.is_symlink()
+                                and os.readlink(x) == str(iso)), [])
+        return r.returncode, r.stdout + r.stderr
+
+    def test_rpm_signatures_script(self):
+        m = re.search(r"^read -r -d '' RPM_SIG_SH <<'SH' \|\| true\n(.*?\n)SH\n", QTEXT, re.M | re.S)
+        code = [ln for ln in m.group(1).splitlines() if not ln.lstrip().startswith("#")]
+        # Rehearsal 2: /usr/bin/rpmdb runs as rpmdb_t, which may not write
+        # mktemp's directory under SELinux.  rpmkeys makes the database.
+        self.assertEqual([ln for ln in code if re.search(r"\brpmdb\b", ln)], [])
+        good = {"BaseOS/Packages/bash-5.2.26-7.el10.x86_64.rpm": True, "BaseOS/Packages/acl-2.4.0-2.el10.x86_64.rpm": True,
+                "AppStream/Packages/gdm-47.0-10.el10.x86_64.rpm": True}
+        ours = {"RPM-GPG-KEY-centosofficial-PQC": (1, "0" * 40), "RPM-GPG-KEY-centosofficial-SHA256": (1, CENTOS_KEY_FPR)}
+        rc, out = self.rpm_sig(ours, good)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("key: ", out)
+        self.assertIn("RPM-GPG-KEY-centosofficial-SHA256\nrpms=3 ok=3\n", out)
+        rc, out = self.rpm_sig(ours, {**good, "AppStream/Packages/evil-1-1.el10.x86_64.rpm": False})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rpms=4 ok=3\n", out)
+        self.assertRegex(out, r"not OK: \S*/AppStream/Packages/evil-1-1.el10.x86_64.rpm\n")
+        # No file with the one key: no count at all.
+        for keys in ({"RPM-GPG-KEY-centosofficial-PQC": (1, "0" * 40)},
+                     {"RPM-GPG-KEY-centosofficial": (2, CENTOS_KEY_FPR)}, {}):
+            rc, out = self.rpm_sig(keys, good)
+            self.assertNotEqual(rc, 0, out)
+            self.assertNotIn("rpms=", out)
+        # A keyring with anything but that key: no count.
+        for listed in ("", "deadbeef-5ccc5b19: Someone else", "8483c65d-5ccc5b19: CentOS\ndeadbeef-1: Someone else"):
+            rc, out = self.rpm_sig(ours, good, listed)
+            self.assertNotEqual(rc, 0, out)
+            self.assertNotIn("rpms=", out)
+            self.assertIn("not 8483c65d alone", out)
+
+    def test_rpm_check_counts_or_harness(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        self.assertRegex(QTEXT, r"\nISO_RPMS=5703\n")
+        stub = ('ISO_RPMS=5703; fails=()\ncheck() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+                'harness() { echo "HARNESS $1"; }\n')
+        for text, want in (("key: k\nrpms=5703 ok=5703\n", "ok every RPM on the ISO (5703"),
+                           ("key: k\nrpms=5703 ok=5702\nnot OK: x.rpm\n", "FAIL every RPM on the ISO (5703"),
+                           # Rehearsal 2's output: the script died before counting.
+                           ("key: /etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial-SHA256\nerror: can't create transaction lock on "
+                            "/tmp/tmp.IHVOQBW6Oy/usr/lib/sysimage/rpm/.rpm.lock (Permission denied)\n",
+                            "HARNESS the RPM check counted no RPMs on the ISO, not its 5703 (error: can't create transaction lock"),
+                           ("rpms=0 ok=0\n", "HARNESS the RPM check counted 0 RPMs"),
+                           ("rpms=12 ok=12\n", "HARNESS the RPM check counted 12 RPMs"),
+                           ("", "HARNESS the RPM check counted no RPMs")):
+            (d / "rpm-signatures.txt").write_text(text)
+            r = subprocess.run([BASH, "-c", stub + qfunction("rpm_check") + 'rpm_check "$1"', "x", str(d / "rpm-signatures.txt")],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.startswith(want), (text, r.stdout))
+            self.assertEqual(r.stdout.count("\n"), 1, r.stdout)
+
+
 def modern_bash():
     for b in ("bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"):
         try:
@@ -803,6 +998,14 @@ KEYSPEC = "/backshot1/keys/disk-passphrase:LABEL=mybig512"
 # Anaconda's CryptTab.crypttab: "%s UUID=%s %s %s\n" % (name, uuid, keyfile
 # or "none", options), one line for each of the three volumes.
 ANACONDA_TAB = "".join(f"luks-{u} UUID={u} none discard\n" for u in UUIDS.values())
+# What the installed system's crypttab is (rehearsal 2): the root's line also
+# has Anaconda's x-initrd.attach and the kdump addon's link-volume-key
+# (`kdumpctl setup-crypttab`, before %post); and bs1-adopt's edit of it.
+KDUMP_OPTS = "x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-"
+EL10_TAB = "".join(f"luks-{u} UUID={u} none discard" + (f",{KDUMP_OPTS}{u}" if m == "/" else "") + "\n"
+                   for m, u in UUIDS.items())
+EL10_ADOPTED = "".join(f"luks-{u}\tUUID={u}\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tdiscard"
+                       + (f",{KDUMP_OPTS}{u}" if m == "/" else "") + ",keyfile-timeout=30s\n" for m, u in UUIDS.items())
 EL10_CMDLINE = (f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-6.12.0-211.el10.x86_64 root=UUID=0a1b2c3d-0000-4000-8000-000000000001 ro "
                 f"crashkernel=2G-64G:256M,64G-:512M resume=UUID=0a1b2c3d-0000-4000-8000-000000000002 "
                 f"rd.luks.uuid=luks-{UUIDS['/']} rd.luks.uuid=luks-{UUIDS['swap']} rhgb quiet")
@@ -841,6 +1044,29 @@ class FamilyS(unittest.TestCase):
         tab.write_text(r.stdout)
         r2 = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
         self.assertEqual(r2.stdout, r.stdout)
+
+    @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+    def test_kdump_options_kept(self):
+        # EL10's root line carries x-initrd.attach and link-volume-key:
+        # family S keeps both (systemd-cryptsetup links the volume key into
+        # the keyring whatever opened the volume, so kdump still finds it;
+        # kdump's own initramfs empties its crypttab), and kdumpctl's
+        # setup-crypttab leaves a line that has its option alone.
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        tab = d / "crypttab"
+        tab.write_text(EL10_TAB)
+        ru = UUIDS["/"]
+        r = subprocess.run([BASH4, "-c", f'. "{BS1}/bs1-luks"; lk_tab_line "$1" luks-{ru} /dev/nvme0n1p4 {ru}', "x", str(tab)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, f"none discard,{KDUMP_OPTS}{ru}\n"), r.stderr)
+        edits = [f"luks-{u}|S|{u}|1|{int(m != '/home')}" for m, u in UUIDS.items()]
+        script = f'. "{BS1}/bs1-luks"; LK_KEYSPEC={KEYSPEC}; lk_tab_edit "$@"'
+        r = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, EL10_ADOPTED), r.stderr)
+        tab.write_text(r.stdout)
+        r2 = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r2.stdout, EL10_ADOPTED)
 
 
 if __name__ == "__main__":

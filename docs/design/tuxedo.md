@@ -356,12 +356,301 @@ HoltTest and an fsmeta/judge comparison.
 
 ### Unsettled
 
-- The unit tests ran on cinqcent (amd64; see the commits). No HoltTest
-  guest for TUXEDO is registered yet (the bootstrap's image would be its
-  source); that, and its golden plan, come with gate item 5.
+- The unit tests ran on cinqcent (amd64; see the commits). The HoltTest
+  guest is `make-tuxedo.sh`'s ("The farm guest (tuxedo)"), built and run by
+  hand from the -wt copy, not registered; its golden plan comes with gate
+  item 5.
 - `/etc/initramfs-tools/conf.d/01-tuxedo` ends without a newline after
   `COMPRESSLEVEL=17` (section "Layout"); restored as it is, and
   update-initramfs reads it as the source did.
+
+## The farm guest (tuxedo)
+
+`testvm/make-tuxedo.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest `tuxedo` from the bootstrap's own install, as `make-kubuntu.sh` builds
+kubuntu2604 and `make-peppermint.sh` builds peppermint (os/peppermint). It
+runs the rehearsal ("Rehearsal") in its guest mode: `TUXEDO_GUEST=NAME` and
+`TUXEDO_GUEST_SETUP=FILE` (the farm's setup script). A rehearsal never sets
+them, and its QEMU line, checks and boots are unchanged. The name has no
+version: osrel.rs takes TUXEDO OS 24.04 only.
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial BKOTUXTEST)
+  with OVMF without Secure Boot (vm-run `--no-secure-boot`'s firmware,
+  `OVMF_CODE_4M.fd` on a plain q35), and the host name NAME. tux-install.sh
+  then names the partitions vda1 (BOOT), vda2 (EFI), vda3 (CRYPT) and the
+  mapping `crypt_dev_vda3`: the "p" goes only into a name with "nvm" in it.
+  fllclean's fstab and crypttab do not depend on the disk's kind, so the
+  rehearsal's byte-exact checks apply unchanged.
+- **The rescue boot** is the rehearsal's, with two more checks of the
+  variable store: BootOrder starts with grub-install's
+  `\EFI\tuxedo\shimx64.efi` entry, and tuxedo-webfai-grub's
+  `\EFI\BOOT\iPXE.efi` entry is there.
+- **Its first boot** is the disk alone, from NVRAM, on the rescue boot's
+  store, with the passphrase typed blind on the keyboard (cryptroot asks on
+  tty0). Unlike peppermint, the store is kept: the installer made NVRAM
+  entries, and the Thinkpad boots through "TUXEDO OS", not through the
+  fallback. Peppermint's first build fell into OVMF's shell (ac8b9f7a on
+  os/peppermint) because its disk had no entry, so OVMF's own entry for it
+  came after the shell. Nobara's had the same failure (a64c7972 on
+  os/nobara). Here grub-install's entry is first in BootOrder, which the
+  rescue boot checks. No boot of the guest has a bootindex (vm-run gives
+  none to a disk with a serial), so OVMF keeps BootOrder as it is. The
+  first boot runs the rehearsal's checks (`booted`, the layout, fllclean's
+  tabs to the byte, the ESP, no installer package, SDDM, tester) on vda.
+- **The setup script** then runs in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes after the
+    installer's `GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"` in
+    `/etc/default/grub`, once. The setup stops if that file has other than
+    one such line, or if `grub.d` (90-tuxedo.cfg) then overrides it. Then
+    update-grub. The last `console=` is where cryptroot asks, so later boots
+    ask on ttyS0. `plymouth.enable=0` does nothing today (the image has no
+    Plymouth) and keeps a Plymouth from an update off the prompt;
+  - `systemctl set-default multi-user.target`, as for kubuntu2604. SDDM and
+    Plasma stay installed.
+
+  Nothing else changes: crypttab, fstab, the initramfs, the ESP and both
+  NVRAM entries stay the installer's. There is no BackShot1 adopt and no
+  drive or nodrive boot. The run prints `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`. `console-boot.py` types `console-passphrase` at
+  `Please unlock disk crypt_dev_vda3:` on the serial port. The checks then
+  run over SSH (`check-boot.txt`):
+  - the boot finished with no failed unit;
+  - the host name and os-release (`ID=tuxedo`, `VERSION_ID="24.04"`);
+  - multi-user.target, and the command line with no `cryptdevice=`;
+  - `/` ext4 on `system-root` over `crypt_dev_vda3` (LUKS2 on vda3),
+    `/boot` vda1 ext3 and `/boot/efi` vda2;
+  - crypttab is fllclean's line and nothing else;
+  - BootCurrent is `\EFI\tuxedo\shimx64.efi`, and the iPXE entry is there;
+  - the ESP: `EFI/BOOT/BOOTX64.EFI` is shim (`cmp` with
+    `EFI/tuxedo/shimx64.efi`), with fbx64, mmx64 and iPXE.efi beside it;
+  - ssh is enabled, root and tester have one password, and there is no
+    `/root/tester-password`.
+
+  It also prints `df -B1 / /boot /boot/efi`, which gives the HoltTest
+  reservation ("HoltTest", below). If virt-fw-vars is there, it checks
+  that `uefi-vars.fd` has an entry on a partition, which is ht1.sh's
+  `GV_ENTRY`. Then the qcow2 snapshot `fresh-install` is taken.
+
+The guest dir holds `tuxedo.qcow2`, `uefi-vars.fd`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key) and `vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096`.
+
+- `uefi-vars.fd` is the install's store: "TUXEDO OS" first, "iPXE WebFAI"
+  last. In ht1.sh it is `GVARS` (`--no-secure-boot` and a store with an
+  entry on a partition). The source and the restored disk each boot on a
+  fresh copy of it, through "TUXEDO OS", as the Thinkpad boots. ht1.sh
+  checks that both came through the same entry.
+- The disk keeps its install serial, as kubuntu2604's and peppermint's do.
+- 4 GiB of guest memory, as kubuntu2604. The install VM has 8 GiB.
+- On a failure, `WORK_DIR/failed-<time>/` keeps the logs, screenshots,
+  facts, `vars.fd`, the check boot's vm-run.log and the keys (mode 600), as
+  make-nobara.sh does. The disk stays in WORK_DIR. The script stops with
+  `make-tuxedo: ...`.
+
+Like kubuntu2604, the guest needs a typed passphrase at every boot. ht1.sh,
+vm-mount and load take `console-passphrase` as they do for that guest, with
+nothing of their own. GRUB asks nothing. initramfs-tools' cryptroot asks
+once, on the serial console.
+
+**The build** runs under `--reserve 8 10`. The rehearsal passed under
+`--reserve 7 9` on Copland ("Status"), with WORK_DIR in the RAM disk and the
+disk on `/bkoscratch`, which is this layout. The RAM disk (`TMPDIR`) holds
+the stick's copy of the test image, and the fake mybig512, which holds the
+5.0 GB ISO, so about 5 GiB plus the image. Memory is the install VM's
+8 GiB plus QEMU's overhead. Each figure gets 1 GiB of headroom, for a newer
+rescue image. The 32 GiB disk (about 15 GiB written) goes to
+`/bkoscratch/tuxedo-wt/vms/tuxedo`.
+
+The ISO is on Clementi, whose RAM disk (9 GiB) can't hold the HoltTest
+run. So the HoltTest host is picked first, and the guest is built there.
+
+From Bigfoot (or any controller), in this worktree. The test image is
+the rehearsal's `backotter-live-linux-dev.20261209.f5c0310-amd64.img`, from
+the host's `~/backotter-work/images/linux/test/`. If the `ls` below
+doesn't find it there, `scp -3` it from a host that has it into
+`/bkoscratch/tuxedo-wt/inputs/` and give that path instead:
+
+```
+cd ~/git/backotter-os-tuxedo
+H=$(testvm/pick-host --reserve 22 4 --needs rescuer-uefi --needs debs) && echo "$H"
+C=$(. testvm/hosts.sh; hosts_get clementi ssh)
+IMG=backotter-live-linux-dev.20261209.f5c0310-amd64.img
+ssh "$H" "df -h /bkoscratch /mnt/bko-ram; ls -l ~/backotter-work/images/linux/test/$IMG"
+rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/tuxedo-wt/
+ssh "$H" 'mkdir -p /bkoscratch/tuxedo-wt/inputs /bkoscratch/tuxedo-wt/vms'
+scp -3 "$C":/bkoscratch/rebuild-inputs/tuxedo/TUXEDO-OS-202610191505.iso "$H":/bkoscratch/tuxedo-wt/inputs/
+ssh "$H" 'cd /bkoscratch/tuxedo-wt/inputs && echo "25d5db9daceea96d332fea826f166890615abfd5f93b943019330e911bd19f26  TUXEDO-OS-202610191505.iso" | sha256sum -c'
+ssh "$H" "cd ~/backotter-work &&
+  WEAR_TAG=tuxedo:guest setsid -f ./cmp-run.sh --reserve 8 10 env TMPDIR=/mnt/bko-ram \
+    ~/backotter-work/tuxedo-wt/testvm/make-tuxedo.sh tuxedo \
+    /bkoscratch/tuxedo-wt/inputs/TUXEDO-OS-202610191505.iso \
+    ~/backotter-work/images/linux/test/$IMG \
+    /bkoscratch/tuxedo-wt/vms/tuxedo \
+    >/bkoscratch/tuxedo-wt/make-tuxedo.log 2>&1 </dev/null"
+ssh "$H" 'tail -n 3 /bkoscratch/tuxedo-wt/make-tuxedo.log'    # once it has finished
+```
+
+- `TMPDIR` goes inside the reservation, because cmp-run.sh's `sudo -E`
+  drops it.
+- The install reaches TUXEDO's archive (openssh-server) through QEMU's user
+  network.
+- It ends with `Done: /bkoscratch/tuxedo-wt/vms/tuxedo/tuxedo.qcow2`, or
+  with `make-tuxedo:` and the log to read. On a failure, read `install.log`
+  and `failed-*/` in the guest dir with grep and tail, never whole. Move
+  the dir away before a rebuild: the script refuses an existing
+  `tuxedo.qcow2`.
+- The guest is not published and not registered. It lives only in
+  `/bkoscratch/tuxedo-wt/vms/tuxedo` on that host. `/bkoscratch/*-wt` is
+  under janitor-rules.tsv (21 days).
+
+## HoltTest (HoltTest1 from the -wt copy)
+
+ht1.sh finds the guest as it found peppermint (os/peppermint,
+docs/design/peppermint.md "HoltTest"). It reads everything from
+`$W/vms/GUEST/`, with `W=/home/m/backotter-work`: `GUEST.qcow2`,
+`vm-run-options` (`--guest-vars` becomes GVFROM and GVARS), `id_ed25519`, and
+`console-passphrase`. It reads no vm-store, classes.json or README. A link
+`~/backotter-work/vms/tuxedo` to the built dir is enough. vm-store's `link`
+leaves a link to somewhere else alone, and `publish --changed` takes no dir
+without an `image-state`. ht1.sh runs from the copy, so its `T` is the
+copy's testvm/ (vm-run, vm-mount, fsmeta.py, judge.py). A UEFI source is
+rebuilt from `rescuer-uefi.qcow2` and `bin/`'s debs, which the pick-host
+above checked (`--needs`).
+
+**The reservation: `--reserve 22 4`, an estimate.** ram-size.sh has no row
+for `tuxedo` and would say D 6, far too small. The figures:
+
+- pikaos4-luks (LUKS, 11G in `/`) peaked at 14.1 GiB, 1.28 times its use.
+  kubuntu2604's row (an Ubuntu Calamares install, about 11 GiB) is D 18.
+- TUXEDO's single 5.0 GB squashfs is the live system that rsync copies.
+  fllremovevirt, the NVIDIA purge and the calamares purge take some of it
+  off, which leaves an estimated 13 to 15 GiB in `/` and `/boot`.
+- So with U the GiB used in `/` and `/boot` (the build's `check-boot.txt`,
+  its `df`): D = ceil(1.10 x 1.3 x U + 0.25). 22 covers U up to 15. If the
+  df says more, raise D by that rule before the run.
+- M 4, as for every 4 GiB guest.
+- D 22 is over the small hosts' RAM disks, which is why pick-host asked for
+  it above and the guest is built on a big host.
+- The run's peak (`report.txt`) replaces the estimate.
+
+**This branch's bko-holt** is needed, because the promoted one refuses
+`ID=tuxedo` (section "bko-holt"). It is built on the host from the copy's
+`holt/` by `build-holt.sh linux` (Rust 1.94.1 via rustup):
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/tuxedo-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:tux1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/tuxedo-holt \
+    HOLT_SRC=$HOME/backotter-work/tuxedo-wt/holt HOLT_OUT=/bkoscratch/tuxedo-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/tuxedo-wt/holt-logs ~/backotter-work/tuxedo-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/tuxedo-holt'
+ssh "$H" 'ls -l /bkoscratch/tuxedo-wt/holt-bin/bko-holt'
+```
+
+**The run.** This links the guest and starts ht1.sh with all four phases.
+`HT_PORT` is a free by-hand port from 2690 to 2699 (2695 here), and `tux1`
+is the run's name:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/tuxedo || ln -sn /bkoscratch/tuxedo-wt/vms/tuxedo ~/backotter-work/vms/tuxedo
+  cd ~/backotter-work && WEAR_TAG=ht1:tux1:tuxedo HT_PORT=2695 HT_HOLT=/bkoscratch/tuxedo-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 22 4 sudo -E ~/backotter-work/tuxedo-wt/testvm/holttest1d/ht1.sh tuxedo tux1 \
+    >/bkoscratch/tuxedo-wt/ht1-tux1.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 1 /bkoscratch/holttest1d/tux1/tuxedo/report.txt'    # once it has finished
+```
+
+Its records end up in `/bkoscratch/holttest1d/tux1/tuxedo/`: `report.txt`,
+whose last line is `RESULT:`, plus `logs/`, `dumps/` and the fsmeta records.
+
+- Like any by-hand ht1.sh run, it writes a HoltTest1 row (rule test1) to
+  that host's Test2 ledger. No Test2 cell plans or reads it.
+- Remove the `vms/tuxedo` link when done, unless the main machine
+  publishes the guest.
+
+**What the comparison must show for TUXEDO.** ht1.sh's verify phase makes
+it. `logs/fsmeta-compare.txt` is the raw comparison of the source's and
+the restored disk's files. `logs/fsjudge.txt` is `judge.py fs`, whose
+`boot stage (WHY): N: PATHS` lines say what each BOOT_STAGE rule excused.
+`logs/judge.txt` compares the two boots' dumps. The user approves
+`report.txt`, `logs/fsjudge.txt` and `logs/judge.txt`. To rerun them on the
+records:
+
+```
+K=/bkoscratch/holttest1d/tux1/tuxedo
+python3 testvm/holttest1d/judge.py fs testvm/compare/fsmeta.py $K/src-meta.json.zst $K/dst-meta.json.zst
+python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
+```
+
+- **fsmeta: 0 differences.** The boot stage may excuse only these, under
+  the existing rules (no judge rule for TUXEDO, and judge.py stays as it
+  is):
+  - `/boot/initrd.img-*`: rebuilt by update-initramfs, content and times;
+  - `/boot/grub/**` (grub.cfg, grubenv, x86_64-efi): rewritten by
+    grub-install and update-grub, on the ext3 `/boot`;
+  - `EFI/tuxedo/*` and the fallback `EFI/BOOT/{BOOTX64.EFI,fbx64.efi,mmx64.efi}`:
+    rewritten by load's one `grub-install --bootloader-id=tuxedo --no-nvram`,
+    which on Ubuntu's 2.12 is expected to renew the fallback too (if it
+    doesn't, those three stay identical, which passes as well). The rule
+    `^boot/efi[^/]*/EFI(/|$)` excuses content, times and new files only.
+    Contents should be byte-identical (no shim or GRUB upgrade since the
+    install), so only mtimes move;
+  - `var/lib/initramfs-tools`, `var/log/bko-holt`, `/boot` and `var/log`'s
+    directory times.
+- **What no rule excuses, and must not change:**
+  - a mode, owner or missing file anywhere. The initrds keep the source's
+    mode: update-initramfs runs in the restored system with its own umask;
+  - `EFI/BOOT/iPXE.efi`, which grub-install never writes. It must not
+    appear in a `boot stage` line, and is identical, times included;
+  - the GRUB theme in the ESP's `tuxedo/` (outside `EFI/`): identical;
+  - `EFI/BOOT` holds the source's four names and `EFI/tuxedo` its five,
+    and there is no `EFI/ubuntu` or other new loader directory. The EFI rule
+    would excuse a new file as "extra", so check the `boot stage` lines and
+    `load.log`;
+  - `/etc` (crypttab, fstab, `grub.d/90-tuxedo.cfg`,
+    `initramfs-tools/conf.d/01-tuxedo` without its final newline): as the
+    source's.
+- **judge (dumps): 0 differences.** Ignored are the fields every run
+  ignores: usage counters, the ESP files' sizes and the rebuilt initrd's
+  size, and the times. The dump must keep `os.id` tuxedo, crypttab's
+  `crypt_dev_vda3` line with `luks,discard`, the VG `system`/`root`, the
+  ext3 `/boot` labelled BOOT with its UUID, the ESP labelled EFI with its
+  volume ID, and the LUKS2 UUID.
+- **The boots.** The restored disk boots alone on a fresh copy of
+  `uefi-vars.fd`, the passphrase typed at cryptroot's prompt. The
+  report's line `the restored disk booted through the source's NVRAM
+  entry` must name `\EFI\tuxedo\shimx64.efi`, as the source's
+  `source booted through its own NVRAM entry` line does. Then health and
+  boot state (systemd's units) as the source's.
+- **What ht1 does not test.** Load runs with `--no-nvram` in ht1, so the
+  two NVRAM entries (TUXEDO OS first in BootOrder, iPXE WebFAI) that load
+  makes on a real machine are not made here. The restored boot uses the
+  source's store. The entries' order is the scenario's test
+  (`scenarios/tuxedo.rs`) until the A100 run.
+
+**What only the main machine can do** (an OS branch publishes and
+registers nothing):
+
+- Build the guest on Chopin's build dir, or take this one, and
+  `vm-store publish tuxedo` through Chopin.
+- Register it:
+  - `testvm/rebuild-one.sh`: the recipe `tuxedo) cmd=(asm
+    $T/make-tuxedo.sh tuxedo "$SRC/TUXEDO-OS-202610191505.iso"
+    $IN/tuxedo-rescue/rescue-test.img "$W") ;;`, reserve 8 10, and its
+    place in the desktop case list.
+  - `testvm/test2/classes.json`: the holt families and the UEFI list.
+  - `testvm/test2/holt/spec.json`: an entry like kubuntu2604's (kind
+    linux, firmware uefi, `console-boot.py`), and
+    `testvm/test2/guest/spec.json`.
+  - `testvm/test2/estimates.tsv`: holt and guest rows.
+  - `testvm/holttest1d/ram-sizes.tsv`: a row of D 22 and M 4 until
+    measured, or tux1's peak by the rule. This is plumbing: it makes the
+    canaries due.
+  - The holttest1d README's row, and
+    `testvm/test2/batches/holttest1all.batch`.
+  - `testvm/test2/holds.json` until its corpus dump is added
+    (`holt/tests/corpus/README.md`).
 
 ## To do
 
@@ -377,7 +666,8 @@ order:
    renewed as on Ubuntu, `scenarios/tuxedo.rs`).
 4. Adversarial review of every `holt/src` change (High effort).
 5. HoltTest of the restore and an fsmeta/judge comparison; the user
-   approves.
+   approves. The guest builder and the by-hand run are written ("The farm
+   guest (tuxedo)", "HoltTest"); not built or run yet.
 6. The A100 run (BackShot1), only after the user says so, on the disk
    serial the user confirms.
 7. The row in `docs/design/bs1-all.md`, a memory note, "ready to merge".

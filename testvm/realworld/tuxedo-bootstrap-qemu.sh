@@ -78,6 +78,24 @@
 # isn't ../../stick's.  PORT (default 3015, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
 #
+# TUXEDO_GUEST=NAME, for testvm/make-tuxedo.sh (a rehearsal never sets it),
+# installs the test guest NAME: the rescue boot as above, its checks made,
+# with the host name NAME, a 32 GiB virtio disk (vda, the same serial: the
+# farm's bus, so tux-install.sh names the partitions vda1-vda3 and the
+# mapping crypt_dev_vda3, no "p") and OVMF without Secure Boot (vm-run
+# --no-secure-boot's firmware, on the same variable store), and two more
+# checks of that store: BootOrder starts with grub-install's
+# \EFI\<id>\shimx64.efi entry (this firmware has an EFI shell, and the
+# guest's every boot is on this store: no bootindex) and tuxedo-webfai-grub's
+# \EFI\BOOT\iPXE.efi entry is there; then the tuxedo boot alone (the disk
+# only, from NVRAM, the passphrase typed), its checks made, and, in
+# BackShot1's adopt's place, the script TUXEDO_GUEST_SETUP=FILE run as root
+# on it (bash -s, its output in WORK_DIR/guest-setup.log), which makes the
+# later boots ask for the passphrase on the serial console.  No drive or
+# nodrive boot.  Prints INSTALLED in PASS's place; WORK_DIR/keys
+# (id_ed25519, disk-passphrase), WORK_DIR/vars.fd (the installer's two
+# entries) and DISK_DIR/internal.qcow2 are then the guest's.
+#
 # Run it under `cmp-run.sh --reserve 10 16` with WEAR_TAG=tuxedo:rehearse,
 # WORK_DIR /mnt/bko-ram/tuxedo-rehearse and DISK_DIR=/bkoscratch/tuxedo-rehearse,
 # on a host `testvm/pick-host --reserve 10 16` gives (estimates: QEMU's 8 GiB
@@ -102,8 +120,17 @@ PORT=${4:-3015}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOTUXTEST HOST=tuxtest
+GUEST=${TUXEDO_GUEST:-}         # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
-CRYPT=crypt_dev_${TDEV}p3       # the installer's name for its LUKS mapping
+if [[ -n $GUEST ]]; then
+    [[ -n ${TUXEDO_GUEST_SETUP:-} && -s $TUXEDO_GUEST_SETUP ]] ||
+        { echo "tuxedo-bootstrap-qemu: TUXEDO_GUEST needs TUXEDO_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+# P1-P3 (BOOT, EFI, CRYPT) as tux-install.sh names them: "p" between only
+# when the name has "nvm" in it (tuxedo-bootstrap.sh's tux_part).
+case $TDEV in *nvm*) P1=${TDEV}p1 P2=${TDEV}p2 P3=${TDEV}p3 ;; *) P1=${TDEV}1 P2=${TDEV}2 P3=${TDEV}3 ;; esac
+CRYPT=crypt_dev_$P3             # the installer's name for its LUKS mapping
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/tuxedo
@@ -128,6 +155,15 @@ want_record() { echo "family=D generator=initramfs-tools volumes=$CRYPT:$1:D lab
 want_crypttab() { printf '%s\tUUID=%s\tnone\tluks,discard,keyscript=/usr/local/lib/backshot1/unlock-key\n' "$CRYPT" "$1"; }
 # installer_crypttab UUID: fllclean's line, as the installer wrote it.
 installer_crypttab() { printf '%s\t\tUUID=%s\t\tnone    luks,discard\n' "$CRYPT" "$1"; }
+# nvram_first FILE ID: in efibootmgr -v's FILE, BootOrder starts with the
+# entry for \EFI\ID\shimx64.efi (a guest's store: before OVMF's shell).
+nvram_first() {
+    local first
+    first=$(sed -n 's/^BootOrder: *\([0-9A-Fa-f]\{4\}\).*/\1/p' "$1")
+    [[ -n $first && -n $2 ]] && grep -E "^Boot$first\*? " "$1" | grep -qiF "\\EFI\\$2\\shimx64.efi"
+}
+# nvram_ipxe FILE: tuxedo-webfai-grub's entry, \EFI\BOOT\iPXE.efi, is in it.
+nvram_ipxe() { grep -E '^Boot[0-9A-Fa-f]{4}' "$1" | grep -qiF '\EFI\BOOT\iPXE.efi'; }
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -178,10 +214,14 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the Thinkpad); a guest's: vm-run --no-secure-boot's, on a virtio disk.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -316,6 +356,13 @@ check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n 
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\${EFI_ID:-?}\\shimx64.efi" \
     sh -c "test -n '$EFI_ID' && grep -qiF '\\EFI\\$EFI_ID\\shimx64.efi' '$W/efibootmgr-rescue.txt'"
+if [[ -n $GUEST ]]; then
+    # The guest boots on this store from now on (vars.fd, then its
+    # uefi-vars.fd), with no bootindex, as vm-run boots it, on a firmware
+    # with an EFI shell: grub-install's entry must come first.
+    check "BootOrder starts with \\EFI\\${EFI_ID:-?}\\shimx64.efi's entry" nvram_first "$W/efibootmgr-rescue.txt" "$EFI_ID"
+    check "tuxedo-webfai-grub's entry \\EFI\\BOOT\\iPXE.efi is in NVRAM" nvram_ipxe "$W/efibootmgr-rescue.txt"
+fi
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
@@ -329,7 +376,7 @@ uuid=
 # bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
-    uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p3" || true)
+    uuid=$(on root "cryptsetup luksUUID /dev/$P3" || true)
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
@@ -381,7 +428,7 @@ adopt() {
 # the installer's crypt mapping, LUKS on the disk's third partition.
 ROOT_ON_LVM='test "$(findmnt -no SOURCE /)" = /dev/mapper/system-root && test "$(findmnt -no FSTYPE /)" = ext4 &&
              dm=$(basename "$(readlink -f /dev/mapper/system-root)") && test "$(ls /sys/block/$dm/slaves)" = "$(basename "$(readlink -f /dev/mapper/'"$CRYPT"')")" &&
-             test "$(cryptsetup status '"$CRYPT"' | sed -n "s/^ *device: *//p")" = /dev/'"${TDEV}p3"
+             test "$(cryptsetup status '"$CRYPT"' | sed -n "s/^ *device: *//p")" = /dev/'"$P3"
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
     local n=$1 cur
@@ -390,15 +437,20 @@ booted() {
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
     check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
-    check "/ is ext4 on /dev/mapper/system-root over $CRYPT (${TDEV}p3)" on root "$ROOT_ON_LVM"
+    check "/ is ext4 on /dev/mapper/system-root over $CRYPT ($P3)" on root "$ROOT_ON_LVM"
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\$EFI_ID\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiF '\\EFI\\$EFI_ID\\shimx64.efi'"
 }
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== tuxedo: the disk and $BIG, from NVRAM, the passphrase typed"
-    vm tuxedo drive
+    if [[ -n $GUEST ]]; then
+        echo "== tuxedo: the guest's disk alone, from NVRAM, the passphrase typed"
+        vm tuxedo
+    else
+        echo "== tuxedo: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm tuxedo drive
+    fi
     typer tuxedo 30 45 60 80 100 130 160 200 240
     shots tuxedo 20 40 70 120
     if wait_ssh root 500; then
@@ -416,15 +468,15 @@ if ((${#fails[@]} == 0)); then
         check "LVM: the VG system, its one LV root on its one PV /dev/mapper/$CRYPT" \
             on root "test \"\$(vgs --noheadings -o vg_name | tr -d ' ')\" = system && test \"\$(lvs --noheadings -o lv_name system | tr -d ' ')\" = root &&
                      test \"\$(pvs --noheadings -o pv_name | tr -d ' ')\" = /dev/mapper/$CRYPT"
-        check "the LUKS2 volume is ${TDEV}p3, GPT name CRYPT" \
-            on root "test \"\$(lsblk -dno PARTLABEL /dev/${TDEV}p3)\" = CRYPT && test \"\$(cryptsetup luksDump /dev/${TDEV}p3 | sed -n 's/^Version:\s*//p')\" = 2"
-        check "/boot is ext3 BOOT on ${TDEV}p1, /boot/efi vfat EFI on ${TDEV}p2 (the ESP), label and GPT name each" \
-            on root "test \"\$(findmnt -no SOURCE /boot)\" = /dev/${TDEV}p1 && test \"\$(findmnt -no FSTYPE /boot)\" = ext3 &&
-                     test \"\$(lsblk -dno LABEL /dev/${TDEV}p1)\" = BOOT && test \"\$(lsblk -dno PARTLABEL /dev/${TDEV}p1)\" = BOOT &&
-                     test \"\$(findmnt -no SOURCE /boot/efi)\" = /dev/${TDEV}p2 && test \"\$(findmnt -no FSTYPE /boot/efi)\" = vfat &&
-                     test \"\$(lsblk -dno LABEL /dev/${TDEV}p2)\" = EFI && test \"\$(lsblk -dno PARTLABEL /dev/${TDEV}p2)\" = EFI &&
-                     test \"\$(lsblk -dno PARTTYPE /dev/${TDEV}p2)\" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
-        on root 'cat /etc/fstab; echo ===; cat /etc/crypttab; echo ===; for d in /dev/mapper/system-root /dev/'"${TDEV}"'p1 /dev/'"${TDEV}"'p2 /dev/'"${TDEV}"'p3; do blkid -s UUID -o value $d; done' \
+        check "the LUKS2 volume is $P3, GPT name CRYPT" \
+            on root "test \"\$(lsblk -dno PARTLABEL /dev/$P3)\" = CRYPT && test \"\$(cryptsetup luksDump /dev/$P3 | sed -n 's/^Version:\s*//p')\" = 2"
+        check "/boot is ext3 BOOT on $P1, /boot/efi vfat EFI on $P2 (the ESP), label and GPT name each" \
+            on root "test \"\$(findmnt -no SOURCE /boot)\" = /dev/$P1 && test \"\$(findmnt -no FSTYPE /boot)\" = ext3 &&
+                     test \"\$(lsblk -dno LABEL /dev/$P1)\" = BOOT && test \"\$(lsblk -dno PARTLABEL /dev/$P1)\" = BOOT &&
+                     test \"\$(findmnt -no SOURCE /boot/efi)\" = /dev/$P2 && test \"\$(findmnt -no FSTYPE /boot/efi)\" = vfat &&
+                     test \"\$(lsblk -dno LABEL /dev/$P2)\" = EFI && test \"\$(lsblk -dno PARTLABEL /dev/$P2)\" = EFI &&
+                     test \"\$(lsblk -dno PARTTYPE /dev/$P2)\" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+        on root 'cat /etc/fstab; echo ===; cat /etc/crypttab; echo ===; for d in /dev/mapper/system-root /dev/'"$P1"' /dev/'"$P2"' /dev/'"$P3"'; do blkid -s UUID -o value $d; done' \
             >"$W/tabs.txt" 2>&1 || true
         check "fstab and crypttab are fllclean's, to the byte" python3 - "$W/tabs.txt" "$CRYPT" <<'PY'
 import sys
@@ -449,9 +501,21 @@ PY
             on root 'id -nG tester | tr " " "\n" | grep -qx sudo && test "$(stat -c %a /root/tester-password)" = 600 &&
                      passwd -S root | grep -q "^root L" && ! id tux >/dev/null 2>&1'
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
-        echo "== tuxedo: BackShot1's bs1-adopt, twice"
-        adopt tuxedo
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$TUXEDO_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== tuxedo: BackShot1's bs1-adopt, twice"
+            adopt tuxedo
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -459,6 +523,11 @@ PY
         fails+=(tuxedo-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

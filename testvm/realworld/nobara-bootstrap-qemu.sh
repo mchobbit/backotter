@@ -85,7 +85,22 @@
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
-# isn't ../../stick's.
+# isn't ../../stick's (a rebuild's fixed copy of testvm/ has no stick/
+# beside it).
+#
+# NOBARA_GUEST=NAME, for testvm/make-nobara.sh (a rehearsal never sets it),
+# installs the test guest NAME: the rescue boot as above, its checks made,
+# with the host name NAME, the same 128 GiB disk on virtio (vda, the same
+# serial: the farm's bus; the installer's plan refuses a disk under about
+# 98 GiB) and OVMF without Secure Boot (vm-run --no-secure-boot's
+# firmware, on the same variable store); then the nobara boot alone (the
+# disk only, the passphrase typed), its checks made (the partitions are
+# vda1 to vda3), and, in BackShot1's adopt's place, the script
+# NOBARA_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log), which makes the later boots ask for the
+# passphrase on the serial console.  No drive or nodrive boot.  Prints
+# INSTALLED in PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase),
+# WORK_DIR/vars.fd and DISK_DIR/internal.qcow2 are then the guest's.
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -98,7 +113,13 @@ PORT=${4:-3014}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKONOBTEST HOST=nobtest
-TDEV=nvme0n1 SIZE=128G           # the target disk
+GUEST=${NOBARA_GUEST:-}         # a guest's install (above)
+TDEV=nvme0n1 PS=p SIZE=128G     # the target disk, and its partitions' infix (nvme0n1p1)
+if [[ -n $GUEST ]]; then
+    [[ -n ${NOBARA_GUEST_SETUP:-} && -s $NOBARA_GUEST_SETUP ]] ||
+        { echo "nobara-bootstrap-qemu: NOBARA_GUEST needs NOBARA_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda PS=
+fi
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/nobara
@@ -172,10 +193,14 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the Thinkpad); a guest's: virtio, and vm-run --no-secure-boot's.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -390,8 +415,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== nobara: the disk and $BIG, the passphrase typed"
-    vm nobara drive
+    if [[ -n $GUEST ]]; then
+        echo "== nobara: the guest's disk alone, the passphrase typed"
+        vm nobara
+    else
+        echo "== nobara: the disk and $BIG, the passphrase typed"
+        vm nobara drive
+    fi
     typer nobara 45 60 75 90 110 140 170 210 250
     shots nobara 15 30 45 70 100
     if wait_ssh root 600; then
@@ -411,15 +441,15 @@ if ((${#fails[@]} == 0)); then
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q sshd.service && systemctl is-enabled -q avahi-daemon.service'
         check "the GPT: EFI (vfat, no label), boot (ext4, no label), \"Nobara LVM (system, home, rollback)\" (LUKS2, type 0fc63daf, 4096-byte sectors)" \
             on root "d=/dev/$TDEV; e=\$(findmnt -no SOURCE /boot/efi); b=\$(findmnt -no SOURCE /boot); p=\$($LUKS_PART);
-                     test \"\$e\" = \${d}p1 && test \"\$b\" = \${d}p2 && test \"\$p\" = \${d}p3 &&
+                     test \"\$e\" = \${d}${PS}1 && test \"\$b\" = \${d}${PS}2 && test \"\$p\" = \${d}${PS}3 &&
                      test \"\$(lsblk -no PARTLABEL \$e)\" = EFI && test \"\$(lsblk -no FSTYPE \$e)\" = vfat && test -z \"\$(lsblk -no LABEL \$e)\" &&
                      test \"\$(lsblk -no PARTLABEL \$b)\" = boot && test \"\$(lsblk -no FSTYPE \$b)\" = ext4 && test -z \"\$(lsblk -no LABEL \$b)\" &&
                      test \"\$(lsblk -dno PARTTYPE \$p)\" = 0fc63daf-8483-4772-8e79-3d69d8477de4 &&
                      test \"\$(cryptsetup luksDump \$p | sed -n 's/^Version:\s*//p')\" = 2 &&
                      cryptsetup luksDump \$p | grep -qE '^\s+sector: 4096 \[bytes\]' && test -e /dev/mapper/luks-\$(cryptsetup luksUUID \$p)"
         check "the ESP starts at 2 MiB and is 600 MiB, /boot 2 GiB" \
-            on root "d=/sys/class/block/${TDEV}; test \$(cat \${d}/${TDEV}p1/start) = 4096 && test \$(cat \${d}/${TDEV}p1/size) = 1228800 &&
-                     test \$(cat \${d}/${TDEV}p2/start) = 1232896 && test \$(cat \${d}/${TDEV}p2/size) = 4194304 && test \$(cat \${d}/${TDEV}p3/start) = 5427200"
+            on root "d=/sys/class/block/${TDEV}; test \$(cat \${d}/${TDEV}${PS}1/start) = 4096 && test \$(cat \${d}/${TDEV}${PS}1/size) = 1228800 &&
+                     test \$(cat \${d}/${TDEV}${PS}2/start) = 1232896 && test \$(cat \${d}/${TDEV}${PS}2/size) = 4194304 && test \$(cat \${d}/${TDEV}${PS}3/start) = 5427200"
         check "the VG nobara_<12 hex> on luks-<UUID>: root, home, swap, nobara_reserve (read-only, tagged nobara.rollback.reserve)" \
             on root 'vg=$(lvs --noheadings -o vg_name "$(findmnt -no SOURCE /)" | tr -d " "); echo "$vg" | grep -qxE "nobara_[0-9a-f]{12}" &&
                      test "$(lvs --noheadings -o lv_name "$vg" | tr -d " " | sort | tr "\n" " ")" = "home nobara_reserve root swap " &&
@@ -464,9 +494,21 @@ if ((${#fails[@]} == 0)); then
         first=$(sed -n 's/^BootOrder: \([0-9A-Fa-f]\{4\}\).*/\1/p' "$W/nobara-facts.txt")
         check "fbx64's entry Boot$first, \\EFI\\fedora\\shimx64.efi, is first in BootOrder" \
             sh -c "test -n '$first' && grep -E '^Boot$first' '$W/nobara-facts.txt' | grep -qi 'EFI.fedora.shimx64.efi'"
-        echo "== nobara: BackShot1's bs1-adopt, twice"
-        adopt nobara
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$NOBARA_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== nobara: BackShot1's bs1-adopt, twice"
+            adopt nobara
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -474,6 +516,11 @@ if ((${#fails[@]} == 0)); then
         fails+=(nobara-boot)
     fi
     vm_kill
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

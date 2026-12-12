@@ -12,7 +12,8 @@ install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
 supports Nobara 44, adversarially reviewed). Next in the gate
 (docs/os-branches.md): HoltTest of the restore and the fsmeta/judge
-comparison, then the A100 run once the user says so.
+comparison (the nobara44 guest's builder is written, not yet run: "The farm
+guest (nobara44)"), then the A100 run once the user says so.
 
 ## Release and checksum
 
@@ -345,6 +346,52 @@ the 30 s timeout; each boot came from `\EFI\fedora\shimx64.efi` with no
 failed unit. Logs: Chopin `/bkoscratch/nobara-wt/logs/` (the bulk deleted).
 The run needs about 31 GiB (the install about 22 GiB, the drive with the
 ISO about 9 GiB), more than a 30 GiB RAM disk holds.
+
+## The farm guest (nobara44)
+
+`testvm/make-nobara.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
+guest nobara44 for HoltTest. It runs the rehearsal above in its guest mode:
+`NOBARA_GUEST=NAME` and `NOBARA_GUEST_SETUP=FILE` (the farm's setup
+script). Without them the rehearsal is unchanged.
+
+- The install goes onto the same 128 GiB disk (sparse, about 22 GiB
+  written; the plan refuses under about 98 GiB), on virtio this time (vda,
+  serial BKONOBTEST, partitions vda1 to vda3), with OVMF without Secure
+  Boot and the host name NAME. The install VM keeps 8 GiB, so the volumes
+  are the rehearsal's. The scratch (stick and drive, about 9 GiB) goes in
+  TMPDIR, the disk in WORK_DIR.
+- The nobara boot is the disk alone, the passphrase typed. The setup script
+  then runs in adopt's place: root and `tester` get one password
+  (`/root/root-password` and `/root/tester-password` go),
+  multi-user.target becomes the default, and
+  `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes at the end
+  of `GRUB_CMDLINE_LINUX_DEFAULT`, `/etc/kernel/cmdline` and every BLS
+  entry's options, then `grub2-mkconfig`. So systemd-cryptsetup asks on the
+  serial console, where console-boot.py types the passphrase. No drive or
+  nodrive boot; the run prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, and checks it over SSH (`check-boot.txt`). Then the qcow2
+  snapshot `fresh-install` is taken.
+
+The guest dir holds `nobara44.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519`, `uefi-vars.fd` and `vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKONOBTEST --memory 4096`.
+Unit tests: `Guest` in `test_nobara_bootstrap.py`.
+
+**HoltTest from this branch.** The guest is not registered in Test2 and
+has no holds.json line: holds.json only holds back a guest that classes.json
+and the specs already name, and registering one (classes.json family F,
+guest/spec.json, holt/spec.json, estimates, ram-sizes.tsv, the
+holttest1all batch, plan.py's source count, the p2 goldens, a corpus dump
+or a hold) is adding a farm guest, which an OS branch doesn't do. So the
+gate's HoltTest is a by-hand HoltTest1 run (`ht1.sh`, as kali's K5), from
+`~/backotter-work/nobara-wt`, with a bko-holt built from this branch
+(`build-holt.sh linux`, `HT_HOLT`), on /bkoscratch (`HT_RAM=0` under
+`cmp-run.sh --reserve-ssd`). ht1.sh reads the guest only from
+`~/backotter-work/vms/nobara44`, so the run needs a link there to the
+build, on that one host, made with the user's OK and removed after. Its
+verify phase is the fsmeta/judge comparison. Registration, a vm-store
+publish and the corpus dump go to the main machine after the merge.
 
 ## Real run (the A100)
 

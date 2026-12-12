@@ -13,7 +13,9 @@ users module's /etc/hosts, the NVIDIA test, the bootloader module's
 partition number, the passphrase file's shape.  The rehearsal's BackShot1
 phase: what it stages (`backshot1 stage`'s scripts), its family S record,
 and bs1-luks's adopt and --luks-off on Nobara's files as the script writes
-them (family S, rd.luks.options taken off GRUB's BLS command line).  No
+them (family S, rd.luks.options taken off GRUB's BLS command line).  The
+nobara44 farm guest (make-nobara.sh, the rehearsal's NOBARA_GUEST mode):
+its QEMU line, its stop before adopt, its first boot's setup script.  No
 root, no disk: the script stops at its root check.  Only the bs1-luks
 tests need bash 4 (skipped without one); the rest runs on bash 3.2."""
 
@@ -662,6 +664,220 @@ class FamilyS(FakesBase):
         r = subprocess.run([BASH4, "-c", script, "x", str(tab), f"{MAP}|S|{UUID}|1|0"], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"{MAP}\tUUID={UUID}\t{KEYSPEC}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n", r.stdout)
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, 0o755)
+
+
+class Guest(unittest.TestCase):
+    """The nobara44 farm guest: make-nobara.sh around the rehearsal's
+    NOBARA_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (the
+    128 GiB disk on virtio, OVMF without Secure Boot), its partitions'
+    names (vda1, not nvme0n1p1), its stop before BackShot1's adopt, the
+    first boot's setup script (the serial console after the installer's
+    words in GRUB's defaults, /etc/kernel/cmdline and every BLS entry), the
+    prompt console-boot.py must see.  nobara-bootstrap.sh itself has no
+    guest case."""
+
+    MAKE = TESTVM / "make-nobara.sh"
+    HEAD = re.compile(r"^SERIAL=BKONOBTEST.*?^fi\n", re.M | re.S)
+    KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="nob-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "qemu-argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"NOBARA_GUEST": guest, "NOBARA_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=3014 INTERNAL=/i.qcow2
+{self.HEAD.search(QTEXT).group(0)}BIG=mybig512
+{function('vm', QTEXT)}vm rescue {what}
+wait
+echo "$HOST $TDEV [$PS] $SIZE"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "nobtest nvme0n1 [p] 128G")
+        self.assertIn("nvme,drive=internal,serial=BKONOBTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("nobara44")
+        # The same 128 GiB: the installer's plan refuses under about 98 GiB.
+        self.assertEqual(names, "nobara44 vda [] 128G")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKONOBTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKONOBTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone.
+        _, argv = self.qemu_argv("nobara44", "")
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"NOBARA_GUEST=nobara44\n{self.HEAD.search(QTEXT).group(0)}", {"NOBARA_GUEST": "nobara44"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("NOBARA_GUEST needs NOBARA_GUEST_SETUP", r.stderr)
+
+    def test_partition_names_follow_the_disk(self):
+        # Every partition the nobara boot's checks name is TDEV + PS + N
+        # (nvme0n1p1 in the rehearsal, vda1 in a guest).
+        self.assertNotRegex(QTEXT, r"\}p[123]\b")
+        for n in "123":
+            self.assertIn(f"\\${{d}}${{PS}}{n}", QTEXT)
+            self.assertIn(f"${{TDEV}}${{PS}}{n}/start", QTEXT)
+
+    def test_guest_mode_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$NOBARA_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm nobara-drive drive"))
+        self.assertLess(stop, QTEXT.index("vm nobara-nodrive\n"))
+        # adopt runs only outside guest mode, in the same boot; the guest's
+        # first boot has no drive.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== nobara: BackShot1's bs1-adopt, twice\"\n            adopt nobara\n", block)
+        first = QTEXT[QTEXT.index('echo "== nobara: the guest'):QTEXT.index("    typer nobara ")]
+        self.assertIn("        vm nobara\n    else\n", first)
+        self.assertIn('"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "plymouth.enable"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def fake_root(self, entries):
+        """The installer's files under self.t (GRUB's defaults as
+        nobara-bootstrap.sh's grub_default_text writes them, its
+        /etc/kernel/cmdline and BLS entries), the setup's tools faked;
+        returns the setup script with its paths moved there."""
+        p = f"rd.lvm.lv={VG}/root rd.lvm.lv={VG}/swap rd.luks.uuid={UUID} rd.luks.options={UUID}=discard,x-initrd.attach"
+        self.cmd = f"quiet rhgb {p} splash resume=UUID={SWAP_UUID}"
+        self.opts_line = f"options root=/dev/mapper/{VG}-root ro {self.cmd}"
+        root = self.t / "r"
+        for d in ("etc/default", "etc/kernel", "boot/loader/entries", "boot/grub2", "root"):
+            (root / d).mkdir(parents=True)
+        (root / "etc/default/grub").write_text(bootstrap_out(f"grub_default_text '{p}' {SWAP_UUID} yes Nobara"))
+        (root / "etc/kernel/cmdline").write_text(f"root=/dev/mapper/{VG}-root ro {self.cmd}\n")
+        for name, opts in entries.items():
+            (root / "boot/loader/entries" / name).write_text(
+                f"title Nobara Linux (7.3.7-201.nobara.fc44.x86_64) 44\nversion 7.3.7\nlinux /vmlinuz-7.3.7\n"
+                f"initrd /initramfs-7.3.7.img\n{self.opts_line if opts is None else opts}\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class nobara\n")
+        for n in ("root-password", "tester-password"):
+            (root / "root" / n).write_text("x\n")
+        for f in ("chpasswd", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "grub2-mkconfig", f"#!/bin/sh\n[ \"$1 $2\" = \"-o /boot/grub2/grub.cfg\" ] || exit 9\n"
+                                         f"echo 'insmod blscfg' >{root}/boot/grub2/grub.cfg\necho done\n")
+        s = self.setup_script()
+        for path in ("/etc/default/grub", "/etc/kernel/cmdline", "/boot/loader/entries", "/root/"):
+            s = s.replace(path, f"{root}{path}")
+        # (grub2-mkconfig's -o stays as it is: the fake checks it.)
+        return root, s.replace("/boot/grub2/grub.cfg || {", f"{root}/boot/grub2/grub.cfg || {{")
+
+    def test_setup_script_adds_the_serial_console_once(self):
+        root, body = self.fake_root({"m-7.3.7-201.nobara.fc44.x86_64.conf": None, "m-0-rescue.conf": None})
+        self.assertIn("chpasswd -e", body)
+        self.assertIn("systemctl set-default multi-user.target", body)
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+        grub = (root / "etc/default/grub").read_text().splitlines()
+        self.assertEqual(grub[6], f"GRUB_CMDLINE_LINUX_DEFAULT='{self.cmd} {self.KARGS}'")
+        self.assertEqual([l for i, l in enumerate(grub) if i != 6][:6], ["GRUB_DEFAULT='saved'", "GRUB_DISABLE_RECOVERY='true'",
+                         "GRUB_DISABLE_SUBMENU='true'", "GRUB_ENABLE_BLSCFG='true'", "GRUB_TERMINAL_OUTPUT='console'", "GRUB_TIMEOUT='5'"])
+        self.assertEqual(grub[7], "GRUB_DISTRIBUTOR='Nobara'")
+        self.assertEqual((root / "etc/kernel/cmdline").read_text(), f"root=/dev/mapper/{VG}-root ro {self.cmd} {self.KARGS}\n")
+        for e in (root / "boot/loader/entries").iterdir():
+            lines = e.read_text().splitlines()
+            self.assertEqual([l for l in lines if l.startswith("options ")], [f"{self.opts_line} {self.KARGS}"], e.name)
+            self.assertIn("grub_users $grub_users", lines)
+        self.assertEqual(list((root / "boot/loader/entries").glob("*.bko-new")), [])
+        self.assertEqual(list((root / "root").iterdir()), [])
+        self.assertIn("insmod blscfg", (root / "boot/grub2/grub.cfg").read_text())
+
+    def test_setup_script_refuses(self):
+        # An entry that takes its options from grubenv's kernelopts, and no
+        # entry at all: nothing would carry the serial console.
+        root, body = self.fake_root({"m-7.3.7.conf": "options $kernelopts"})
+        r = self.bash(body)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("takes $kernelopts from grubenv", r.stdout)
+        shutil.rmtree(self.t / "r")
+        root, body = self.fake_root({})
+        r = self.bash(body)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no BLS entry", r.stdout)
+
+    def test_console_boot_sees_systemds_prompt(self):
+        """console-boot.py types the passphrase at systemd-cryptsetup's
+        prompt (the initramfs asks on the last console=, ttyS0)."""
+        src = (TESTVM / "console-boot.py").read_text()
+        prompt = re.compile(eval(re.search(r"^PROMPT = re\.compile\((rb\".*\")\)$", src, re.M).group(1)))
+        self.assertTrue(prompt.search(f"\r\nPlease enter passphrase for disk {MAP}: ".encode()))
+        self.assertIn("enter passphrase for disk", self.MAKE.read_text())
+        self.assertTrue(self.KARGS.split()[-2].startswith("console=ttyS0"))
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        iso = self.t / "Nobara-44-Desktop-2026-12-04.iso"
+        iso.write_text("")
+        for args, why in ((["nobara43", "/x", "/y", "/z"], "NAME is nobara44"),
+                          (["nobara44", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["nobara44", str(self.MAKE), "/y", "/z"], "the ISO should be Nobara-44-Desktop-2026-12-04.iso"),
+                          (["nobara44", str(iso), "/nonexistent.img", "/z"], "no such rescue image"),
+                          (["nobara44"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn(f'KARGS="{self.KARGS}"', text)
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKONOBTEST --memory 4096"', text)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKONOBTEST ")
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "NOBARA_GUEST=$name NOBARA_GUEST_SETUP=",
+                  "DISK_DIR=$wdir", "realworld/nobara-bootstrap-qemu.sh", "== INSTALLED"):
+            self.assertIn(f, text)
 
 
 if __name__ == "__main__":

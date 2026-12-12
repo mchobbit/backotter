@@ -288,11 +288,22 @@ There are three boots:
 3. **q4os-nodrive:** the disk alone, typed. Checks `UNLOCK=attended`, and
    that the passphrase is in no file.
 
-**Not run yet.** It waits for the user's go.
+**2026-12-12, czerny: PASS** (third run, 47 checks, three boots), with the
+Dec 12 test rescue image
+(`images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img`),
+`cmp-run.sh --reserve 8 12` in `/mnt/bko-ram`, `WEAR_TAG=q4os:rehearse`,
+`DISK_DIR=/bkoscratch/q4os-wt`, from `~/backotter-work/q4os-wt` (branch
+`os/q4os`). The first two runs failed in the bootstrap's swap handling: the
+stick's zram was the largest swap (8f34b32d), and the swap volume, swapped
+on in the live chroot, was then taken for a stick swap (7db778b0). The
+install took 265 s. bs1-adopt recorded `family=A generator=initramfs-tools`
+with both volumes own and GRUB's reason, and `bs1-verify --unlock` said
+`UNLOCK=attended`. Records: `/bkoscratch/q4os-r3-pass` on czerny (the
+failed runs': `/bkoscratch/q4os-r1-fail`, `/bkoscratch/q4os-r2-fail`).
 
 ## Real run (the Thinkpad)
 
-**Not done. It waits for the rehearsal.** Stage `q4os-bootstrap.sh` and the
+**Not done. It waits for the user's go** (the rehearsal has passed). Stage `q4os-bootstrap.sh` and the
 ISO in `backshot1/q4os/` on mybig512, next to `backshot1/keys/`. Then, on the
 stick:
 

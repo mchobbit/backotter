@@ -11,7 +11,12 @@ folder made ahead so the first boot is PUPMODE 12 with nothing asked.
 Chopin on 2026-12-11 (third run, all four boots, 38 checks; logs in Chopin's
 `~/backotter-work/puppy-wt/rehearse3`). The first run found that Puppy's TCP
 wrappers refused sshd (9d95947a); the second, that the rehearsal parsed
-BackShot1's Python scripts with bash (58e39698). The laptop hasn't run it yet.
+BackShot1's Python scripts with bash (58e39698). On the A100 (2026-12-12,
+driven from Bigfoot) the bootstrap ended BKO-PUPPY-INSTALL-OK and BackShot1
+passed: run puppy-2606-20261212-132806, a hands-free cycle, 0 unexpected
+differences on re-verify after 1d273590 (bs1-all.md row 41). The real run
+found the churn rules (58296547, 1d273590), Linux-controller gaps in
+find-rescue (4a05ec96) and Python bytecode written on the target (8b5881c5).
 
 ## Release and verification
 

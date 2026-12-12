@@ -803,7 +803,8 @@ gentoo-systemd (dracut, LUKS, `rd.luks.uuid=`, an install_items key file
 crypttab names): fsmeta 0 differences outside the boot stage, and neither
 of its dumps has a `dracut_key` field. Reports in
 `/bkoscratch/holttest1d/mocj1/` on each host. Waiting for the user's
-approval of the restore-output change.
+approval of the restore-output change. **Approved by the user,
+2026-12-12**, on these results and the QEMU restore round (runs 6, 7).
 
 **Review fixes** (2026-12-12, adversarial review of e6e10581):
 

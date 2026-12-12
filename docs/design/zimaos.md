@@ -651,6 +651,29 @@ testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
   screendumps (`screen-*.png`) replace the missing serial console.
 - PORT defaults to 2985.
 
+## Restore rehearsal (QEMU), first run 2026-12-12 (chopin)
+
+`zimaos-restore-qemu.sh` with this branch's bko-holt at abea6b38 (built by
+`build-holt.sh linux` on chopin), the Dec 12 test image pinned read-only in
+`zimaos-wt/stick/`, `--reserve 20 10`. Records: chopin's
+`/bkoscratch/zimaos-restore1`.
+
+- **bootstrap: PASS.**
+- **offline: PASS, all 29 checks.** `dump --disk` (p1-p7 raw, p8 as files),
+  rawpart-stage, rustic-bko backup and `check --read-data`; load's plan
+  refused with the source attached (exit 4, target left blank); with it
+  detached, `load --through close --commit`; p1-p7 byte for byte, the GPT
+  and grubenv the source's, `zimaos-judge.py fs` on p7/p8; one NVRAM entry
+  ZimaOS, first. The restored disk alone then booted slot A from that
+  entry with no first boot, the same host name, host key and MACHINE_ID,
+  slot A marked good, and no `/etc` rebuild (the generations unchanged).
+- **live: stopped (harness).** ZimaOS 1.8.1's kernel has **no XFS**
+  (neither built in nor a module: its `lib/modules/6.18.9/kernel/fs` has
+  exfat, ntfs3, nfs, smb, udf, hfs/hfsplus, fuse; ext4, btrfs and vfat are
+  built in), so the running ZimaOS can't mount mybig512. This holds on the
+  A100 too: a live BackShot1 phase 1 can't write to mybig512 from ZimaOS.
+  How to handle it is the user's decision (see below).
+
 ## Real run (the A100), not yet run
 
 Put `zimaos-bootstrap.sh` and the image in `backshot1/zimaos/` on

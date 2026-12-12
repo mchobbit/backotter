@@ -55,7 +55,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 109)   # 104 (tinyhat64, kubuntu2604), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 110)   # 105 (tinyhat64, kubuntu2604, pearos2611), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "freebsd15-builder",
@@ -89,7 +89,7 @@ class Spec(unittest.TestCase):
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
                                       "void-zbm", "void-zbm-enc", "freebsd15-geli-bios", "freebsd15-geli-ufs", "slackware15", "slackware15-uefi", "pclinuxos", "pclinuxos-bios", "mageia10",
                                       "alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64",
-                                      "alpine325", "kubuntu2604"]))
+                                      "alpine325", "kubuntu2604", "pearos2611"]))
         for n in new:
             self.assertIn("testvm/test2/guest/new-guest.sh", self.sf.entry(n)["harness"], n)
 

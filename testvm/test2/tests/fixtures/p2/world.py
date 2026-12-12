@@ -148,6 +148,13 @@ UEFI.add("kubuntu2604")
 NEW_GUESTS.add("kubuntu2604")
 PM["apt"] += " kubuntu2604"
 PM_OF["kubuntu2604"] = "apt"
+# pearos2611 (2026-12-12, docs/design/pearos.md): GuestTest2's and a HoltTest2 source (family A),
+# UEFI; no SticTest2 check (no stictest1/pearos2611).
+GUESTS.append("pearos2611")
+UEFI.add("pearos2611")
+NEW_GUESTS.add("pearos2611")
+PM["pacman"] += " pearos2611"
+PM_OF["pearos2611"] = "pacman"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

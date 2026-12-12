@@ -481,15 +481,21 @@ noted; 7 is moot after step 0):
   against the dump's SHA-256, besides the GPT and p1's FAT serial, label,
   grubenv keys and GRUB.CFG. Any mismatch exits 1, which fails the boot
   stage before the NVRAM entry is made (it was never a warning step: exec
-  fails a stage on any non-zero exit). On a fresh restore the message
-  says to run the restore stage again. Where the restored system has
-  booted since (this restore's log on p8, `/DATA/.bko-holt/load.log`, has
-  a passed check for this dump and no restore stage began since; or
-  grubenv differs only in A_TRY, A_OK, B_TRY or B_OK), the message says
-  so, warns that re-running the restore stage would roll p1 and p7 back,
-  and gives the `efibootmgr --create ...` command to run by hand; the
-  check still exits 1. It prints a line per raw partition it hashes (about
-  12 GiB for a real install), and the step's why says how much it reads. The check reads the target's GPT in the target's
+  fails a stage on any non-zero exit). The check can't tell a
+  restore that broke off from a restored system that has booted since (an
+  in-place restore onto the machine's old ZimaOS disk that broke off
+  leaves the same grubenv; a passed line in p8's load.log survives a
+  cut-off `--only restore`), so it never guesses: any raw partition or p1
+  file that isn't the dump's exits 1 with one message naming the
+  partitions and giving both remedies: if this restore broke off or was
+  never booted, run the restore stage again; if the restored ZimaOS has
+  booted since, the differences are its own and nothing is restored again.
+  Only where the plan makes the NVRAM entry (`zimaos-check --nvram`: not
+  `--no-nvram` or `--removable`, UEFI, the dump saw BOOTX64.EFI) does it
+  also give the `efibootmgr --create ...` command. A GPT-only mismatch
+  gets its own message, no remedy. It reads about 12 GiB for a real
+  install; the step's why says how much, and a line per raw partition
+  goes to the boot stage's log. The check reads the target's GPT in the target's
   own logical sector size (sysfs's `logical_block_size`; an image file's
   by where its GPT header is), not the dump's.
 - **Offline, every disk of the rescue system is looked at.** `dump --disk`
@@ -498,9 +504,13 @@ noted; 7 is moot after step 0):
   `/dev/disk/by-partuuid` and ZimaOS's init could take that disk's
   partitions. Only disks the kernel partitioned count, so dm devices,
   loops without partition scanning and zram are skipped; a dm (multipath)
-  or md disk's slaves are that same disk. A disk that fails to open, reads
-  short (EIO) or doesn't answer within 10 s gets a `host_disk_unread`
-  warning. Live and offline, the raw partitions are marked and hashed only
+  or md disk's slaves are that same disk. Each disk is read by a process of
+  its own (hidden `bko-holt zimaos-read-gpt DEV SS`); one that hasn't
+  answered within the shared 10 s is killed and left, never waited on, so
+  a read blocked on a dead disk can't hold up the dump's exit. A disk
+  that fails to open, reads short before its PARTUUIDs are known, or
+  doesn't answer gets a `host_disk_unread` warning; one whose primary GPT
+  was read but whose backup GPT read fell short gets none. Live and offline, the raw partitions are marked and hashed only
   when nothing is refused (live: `zimaos::live_pre` runs first). The slot's os-release must say `ID=zimaos`.
 - **The offline gate's file is recorded.** The dump reads p8 (offline
   through its own read-only mount, as for p7) and records whether `.log`

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rehearse centos-bootstrap.sh end to end in QEMU.  NOT RUN YET (written
-# 2026-12-11; the user's go comes first).  The rescue system, booted from a
+# Rehearse centos-bootstrap.sh end to end in QEMU (first run 2026-12-12 on
+# copland: docs/design/centos.md "First rehearsal").  The rescue system, booted from a
 # fake mybig512 (the rescue image's partitions 1-3 and an XFS partition 4
 # labelled mybig512 at 16 GiB, as the Thinkpad's drive is since 2026-12-06,
 # so its disk reads as ISO 9660 as a whole), kexecs CentOS Stream 10's
@@ -88,6 +88,10 @@
 # failed unit, / on /dev/mapper/luks-<UUID>, and the firmware booted
 # \EFI\centos\shimx64.efi.  Keys typed after the volumes opened land in
 # GDM (a failed login, logged without the text).
+#
+# A boot whose SSH never answers (rescue aside) leaves its probe's ssh
+# errors in ssh-probe-NAME.log, a last screendump screen-NAME-timeout.png and
+# QEMU's slirp table in usernet-NAME.txt (does the guest hold its lease?).
 #
 # Prints PASS and exits 0 if all of that held.
 
@@ -211,6 +215,14 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
+# The NIC at one PCI slot in every boot.  Anaconda's connection is bound to
+# the installer's interface name (interface-name=enp0sN), and "Server with
+# GUI" brings NetworkManager-config-server (no-auto-default=*), so a NIC that
+# comes up under another name gets no connection and no address.  Left to
+# QEMU, the rescue boot's virtio-serial-pci (Anaconda's log port) takes the
+# slot before the NIC: enp0s6 in the installer, enp0s5 in the later boots
+# (the first rehearsal's boot 2: GDM up, sshd listening, no IP).
+NIC_SLOT=0x10
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL")
@@ -231,15 +243,19 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
         -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" \
-        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device "virtio-net-pci,netdev=n,addr=$NIC_SLOT" \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
-wait_ssh() {     # wait_ssh USER SECONDS
-    local end=$((SECONDS + $2))
+# wait_ssh USER SECONDS [NAME]: with NAME, each failed probe's last line of
+# ssh's stderr (seconds since the wait began) in WORK_DIR/ssh-probe-NAME.log.
+wait_ssh() {
+    local end=$((SECONDS + $2)) t0=$SECONDS log=/dev/null err
+    [[ -z ${3:-} ]] || { log=$W/ssh-probe-$3.log; : >"$log"; }
     while ((SECONDS < end)); do
-        kill -0 "$qemu_pid" 2>/dev/null || return 1
-        ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
+        kill -0 "$qemu_pid" 2>/dev/null || { echo "$((SECONDS - t0)) s: QEMU is gone" >>"$log"; return 1; }
+        if err=$(ON_TIMEOUT=30 on "$1" true 2>&1 >/dev/null); then return 0; fi
+        echo "$((SECONDS - t0)) s: $(tail -n 1 <<<"${err:-ssh failed, no message}" | cut -c 1-200)" >>"$log"
         sleep 5
     done
     return 1
@@ -303,6 +319,37 @@ shots() {       # shots NAME SECONDS...: one screendump after each, in the backg
     shots_pid=$!
 }
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# hmp NAME CMD: a monitor command's output, through QMP (the HMP socket is
+# the typer's).
+hmp() {
+    python3 - "$W/qmp-$1.sock" "$2" <<'PY' 2>/dev/null || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(20)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+def cmd(c, **a):
+    f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+f.readline()
+cmd("qmp_capabilities")
+r = cmd("human-monitor-command", **{"command-line": sys.argv[2]})
+sys.stdout.write(r.get("return", "") if isinstance(r.get("return"), str) else json.dumps(r) + "\n")
+PY
+}
+# no_ssh NAME: what a boot whose SSH never answered leaves for its cause:
+# a last screendump, QEMU's slirp table (ssh-probe-NAME.log has the probe's
+# errors).
+no_ssh() {
+    typer_stop
+    shots_stop
+    shot "$1" timeout
+    hmp "$1" "info usernet" >"$W/usernet-$1.txt"
+}
 # no_leak DIR...: the passphrase (on ssh's stdin, never a command line) in
 # no file under the installed system's DIRs.
 no_leak() {
@@ -454,8 +501,8 @@ if ((${#fails[@]} == 0)); then
     t0=$SECONDS
     vm centos drive
     typer centos 30 45 60 80 100 130 160 200 240
-    shots centos 20 40 70
-    if wait_ssh root 600; then
+    shots centos 20 40 70 150 300 450
+    if wait_ssh root 600 centos; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
         ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
@@ -547,8 +594,9 @@ SH
         on root "umount $B" || true
         vm_off root 'systemctl poweroff'
     else
-        typer_stop
-        echo "  FAIL  the installed disk never answered on SSH (screen-centos-*.png, typer-centos.log)"
+        no_ssh centos
+        echo "  FAIL  the installed disk never answered on SSH (ssh-probe-centos.log, usernet-centos.txt, screen-centos-*.png)"
+        tail -n 3 "$W/ssh-probe-centos.log"
         fails+=(centos-boot)
     fi
     vm_kill
@@ -558,8 +606,8 @@ if ((${#fails[@]} == 0)); then
     echo "== centos-drive: the disk and $BIG, nothing typed"
     t0=$SECONDS
     vm centos-drive drive
-    shots centos-drive 20 35 50 80 120
-    if wait_ssh root 400; then
+    shots centos-drive 20 35 50 80 120 240
+    if wait_ssh root 400 centos-drive; then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
         booted centos-drive
         on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
@@ -570,7 +618,9 @@ if ((${#fails[@]} == 0)); then
         on root "umount $B" || true
         vm_off root 'systemctl poweroff'
     else
-        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-centos-drive-*.png)"
+        no_ssh centos-drive
+        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (ssh-probe-centos-drive.log, usernet-centos-drive.txt, screen-centos-drive-*.png)"
+        tail -n 3 "$W/ssh-probe-centos-drive.log"
         fails+=(centos-drive-boot)
     fi
     vm_kill
@@ -581,8 +631,8 @@ if ((${#fails[@]} == 0)); then
     t0=$SECONDS
     vm centos-nodrive
     typer centos-nodrive 60 75 90 110 140 170 210 250 290
-    shots centos-nodrive 20 45 70 100 140
-    if wait_ssh root 600; then
+    shots centos-nodrive 20 45 70 100 140 300 450
+    if wait_ssh root 600 centos-nodrive; then
         typer_stop
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
         booted centos-nodrive
@@ -596,8 +646,9 @@ if ((${#fails[@]} == 0)); then
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
         vm_off root 'systemctl poweroff'
     else
-        typer_stop
-        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-centos-nodrive-*.png, typer-centos-nodrive.log)"
+        no_ssh centos-nodrive
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (ssh-probe-centos-nodrive.log, usernet-centos-nodrive.txt, screen-centos-nodrive-*.png)"
+        tail -n 3 "$W/ssh-probe-centos-nodrive.log"
         fails+=(centos-nodrive-boot)
     fi
     vm_kill

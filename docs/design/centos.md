@@ -1,9 +1,9 @@
 # CentOS Stream 10 on the Thinkpad, by its own installer
 
-**Nothing here has been rehearsed yet.** As of 2026-12-11 the bootstrap
-script, its QEMU rehearsal and its unit tests are written, and the unit tests
-pass on the Mac. No QEMU run, no install on the A100, no run of any kind on
-the farm. The rehearsal waits for the user's go.
+**Rehearsed once, not passed yet.** The first QEMU rehearsal (2026-12-12,
+on copland) installed CentOS Stream 10 and booted it to GDM, but its second
+boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
+rehearsal"). Nothing has run on the A100.
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -103,8 +103,9 @@ mybig512 as a whole-disk iso9660 again, while its p4 is mounted at
 `dracut/anaconda-diskroot` explains why dracut skips such partitions: blivet
 does not recognize them, and "it will fail if one of its partitions is
 already mounted" (bug 1878784). The rule gets dracut past its guard but does
-nothing about that failure. It is unverified whether blivet fails here; the
-rehearsal's fake mybig512 copies the case exactly. If it does fail (a
+nothing about that failure. The first rehearsal, whose fake mybig512 copies
+the case exactly, showed that blivet copes: the install finished with no
+traceback, and `installer-drive-errors.txt` was empty. If it ever does fail (a
 storage traceback before `%pre`'s disk work, RESULT FAILED or the install
 timeout), the fallbacks are:
 
@@ -280,7 +281,7 @@ functions were run by hand under bash 3.2 on 2026-12-11. They gave
 
 No shared BackShot1 file needs a change.
 
-## Rehearsal (not run yet; waits for the user's go)
+## Rehearsal
 
 `centos-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]` sets up:
 
@@ -343,9 +344,60 @@ cd /mnt/bko-ram && WEAR_TAG=centos:rehearse DISK_DIR=/bkoscratch/centos-wt \
   <rescue test img> /bkoscratch/rebuild-inputs/centos10/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bko-ram/centos-wt
 ```
 
-The ISO is not on the farm yet. Fetching it is a download, which waits for
-the user too. The bulk goes in `/bkoscratch/centos-wt`: an 80G and a 32G
-sparse disk, about 25 GiB written. Delete it on a pass.
+The ISO is in `/bkoscratch/rebuild-inputs/centos10/` on the farm. The bulk
+goes in `/bkoscratch/centos-wt`: an 80G and a 32G sparse disk, about 25 GiB
+written. Delete it on a pass.
+
+The virtio NIC sits at one fixed PCI slot (`NIC_SLOT`, `addr=0x10`, so
+`enp0s16`) in every boot. See below for why.
+
+When a boot of the installed system never answers on SSH, the rehearsal
+leaves three things:
+
+- `ssh-probe-<boot>.log`: the last line of each failed probe's ssh error;
+- `screen-<boot>-timeout.png`: a last screendump;
+- `usernet-<boot>.txt`: QEMU's slirp table (`info usernet`).
+
+The installed boots also take screendumps later on (up to 450 s).
+
+### First rehearsal (2026-12-12, copland, from fb95b14b)
+
+- **Boot 1 (rescue) passed.** Every check held. The ISO's `.treeinfo` read
+  `CentOS Stream 10 x86_64`. The installer finished and rebooted in 370 s.
+  `anaconda-rescue.log` had no traceback and no passphrase, and
+  `installer-drive-errors.txt` was empty: the stage2 blivet risk did not
+  trigger. On the drive, `RESULT` said `BKO-CENTOS-INSTALL-OK`, and the
+  `%pre` and all three `%post` scripts logged their OK lines. The chroot
+  `%post` read graphical.target, so Server with GUI is in the DVD's comps.
+- **Boot 2 (centos) failed:** "the installed disk never answered on SSH".
+  QEMU ran its full 600 s (13:32:13 to 13:42:19). The SSH wait did not give
+  up early.
+- **The installed system came up.** Its logs were read afterwards (vm-mount
+  `--ro`, the passphrase as key). The one round typed at 30 s opened /,
+  swap and /home: there was no second prompt, and GDM's session started at
+  41 s. sshd was listening on port 22 at 41 s. The host key, authorized_keys,
+  the sshd_config.d drop-in and their SELinux labels were as the `%post`
+  made them, firewalld allowed ssh, and sshd, firewalld and avahi were
+  enabled. `/var/log/secure` showed no SSH connection at all. The typer's
+  later rounds show there as failed GDM logins for tester, as expected. Its
+  log was empty: it prints nothing unless something goes wrong.
+- **The cause: the NIC changed its name between boots.**
+  - Anaconda wrote one connection, `enp0s6.nmconnection` with
+    `interface-name=enp0s6`, the installer's name for the NIC.
+  - In boot 2 the NIC was `enp0s5`. QEMU hands out PCI slots in the order
+    the devices are given, and the rescue boot's `virtio-serial-pci`
+    (Anaconda's log port) came before the NIC, which pushed it one slot on.
+  - Server with GUI installs NetworkManager-config-server, whose
+    `00-server.conf` sets `no-auto-default=*`. So NetworkManager made no
+    "Wired connection" for enp0s5, and the NIC stayed `disconnected` with no
+    address. slirp's port forward had nothing to reach.
+  - The AlmaLinux rehearsal has the same QEMU lines and passed. Its
+    Workstation environment has no config-server, so NetworkManager's
+    automatic connection covered the renamed NIC.
+  - The fix is in the rehearsal only: the NIC's slot is fixed, as above.
+    The kickstart is unchanged, because the Thinkpad's installer and its
+    installed system see the same hardware. A Thinkpad NIC that comes up
+    under another name after the install would get no connection either.
 
 ## Real run (the Thinkpad)
 
@@ -374,24 +426,24 @@ bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
   passphrase (Plymouth). It is asked once: systemd-cryptsetup tries the
   cached passphrase on the other volumes.
 
-## Unverified until the rehearsal
+## Unverified until the rehearsal passes
 
-- The `.treeinfo` values (`[release] name = CentOS Stream`, `version = 10`).
-  They are expected from the compose, not read from this ISO.
-- That `graphical-server-environment` is in the DVD's comps.
-- That blivet in stage2 copes with the hybrid-ISO drive (see "The drive's
-  disk in stage2").
-- That `systemctl get-default` in the chroot `%post` reads graphical.target
-  (it fails the install otherwise).
+The first rehearsal settled these: the `.treeinfo` values,
+`graphical-server-environment` in the comps, blivet with the hybrid-ISO
+drive, `systemctl get-default` in the chroot `%post`, and one typed
+passphrase opening all three volumes. Still open:
+
+- That boot 2 answers on SSH with the NIC at its fixed slot, and every check
+  after that: none of them has run yet.
 - crypttab's exact options (`discard` is expected).
 - Whether `rd.luks.uuid` names the swap as well as /.
 - /boot's exact size, and the ESP's size.
 - That kexec, the kexec'd kernel's EFI runtime services, and the A100's
-  graphics and NIC all work (as in alma.md).
+  graphics and NIC all work on the A100 (as in alma.md). In QEMU the kexec
+  and the install worked.
 - Whether kdump with a LUKS root leaves a failed unit. The rehearsal fails
   on any failed unit.
-- Keys the typer sends after the volumes opened land at GDM's prompt. no_leak
-  covers /var/log in case one is logged.
-- Whether a passphrase typed in the initramfs, cached in the kernel keyring,
-  opens /home with no second prompt. The nodrive boot's typer keeps typing
-  until SSH answers either way.
+- Keys the typer sends after the volumes opened land at GDM's prompt (the
+  first rehearsal's secure log shows them as failed logins for tester).
+  Whether the text of one is logged anywhere is still for no_leak over
+  /var/log.

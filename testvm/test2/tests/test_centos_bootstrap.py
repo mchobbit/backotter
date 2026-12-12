@@ -10,7 +10,8 @@ passphrase quoted for the kickstart's shlex), the cpio appended to the
 initrd, the rehearsal's shape, and bs1-luks's family S on the three crypttab
 lines Anaconda writes.  No root, no disk, no kexec: the script stops at its
 root check.  The bs1-luks part needs bash 4 (skipped without one); the rest
-runs on bash 3.2.  Nothing here has been rehearsed in QEMU yet."""
+runs on bash 3.2.  The first QEMU rehearsal (docs/design/centos.md) installed
+and booted, and failed on SSH: the NIC's slot moved (test_nic_at_one_slot)."""
 
 import os
 import re
@@ -698,6 +699,92 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(r.returncode, 0, regex)
         r = subprocess.run(["grep", "-qE", regex], input=line.replace(",keyfile-timeout=30s", "") + "\n", text=True)
         self.assertEqual(r.returncode, 1)
+
+    def test_nic_at_one_slot(self):
+        # The first rehearsal's boot 2: Anaconda's connection names the
+        # installer's enp0s6, the NIC came up as enp0s5 (no virtio-serial
+        # port), NetworkManager-config-server's no-auto-default=* left it
+        # without an address.  One fixed slot for the NIC in every boot.
+        self.assertRegex(QTEXT, r"\nNIC_SLOT=0x[0-9a-f]+\n")
+        nets = re.findall(r"-device \"?virtio-net-pci[^ ]*", QTEXT)
+        self.assertEqual(nets, ['-device "virtio-net-pci,netdev=n,addr=$NIC_SLOT"'])
+        slot = int(re.search(r"\nNIC_SLOT=(0x[0-9a-f]+)\n", QTEXT).group(1), 16)
+        # Clear of q35's own devices (00.0 host bridge, 01.0 VGA, 1f.x ICH9)
+        # and of the slots QEMU hands out in order (2 to 6 here).
+        self.assertTrue(8 <= slot < 0x1f, hex(slot))
+
+    def run_wait_ssh(self, script, *args):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        body = (f"W={shlex.quote(str(d))}\nsleep() {{ :; }}\n{script}\n" + qfunction("wait_ssh")
+                + 'command sleep 60 & qemu_pid=$!\nrc=0; wait_ssh root "$@" || rc=$?\nkill $qemu_pid; echo "rc=$rc"\n')
+        r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + body, "x", *args], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout, d
+
+    def test_wait_ssh_logs_the_probes_errors(self):
+        # Two refusals, then an answer: each refusal's last stderr line
+        # logged.  (The probe runs in a command substitution: its count in a
+        # file.)
+        on = ('on() { echo x >>"$W/n"; [[ $(wc -l <"$W/n") -gt 2 ]] && return 0; '
+              'echo "debug noise" >&2; echo "kex_exchange_identification: read: Connection reset by peer" >&2; return 255; }')
+        out, d = self.run_wait_ssh(on, "600", "centos")
+        self.assertEqual(out, "rc=0\n")
+        (d / "n").unlink()
+        log = (d / "ssh-probe-centos.log").read_text().splitlines()
+        self.assertEqual(len(log), 2, log)
+        for line in log:
+            self.assertRegex(line, r"^\d+ s: kex_exchange_identification: read: Connection reset by peer$")
+        # No answer within the time: rc 1, the log kept.
+        out, d = self.run_wait_ssh('on() { echo "ssh: connect to host 127.0.0.1 port 2994: Connection refused" >&2; return 255; }',
+                                   "2", "centos")
+        self.assertEqual(out, "rc=1\n")
+        self.assertIn("Connection refused", (d / "ssh-probe-centos.log").read_text())
+        # Without NAME (the rescue), no log.
+        out, d = self.run_wait_ssh("on() { return 0; }", "10")
+        self.assertEqual((out, list(d.iterdir())), ("rc=0\n", []))
+
+    def test_hmp_through_qmp(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        sock = d / "qmp-centos.sock"
+        server = textwrap.dedent("""\
+            import json, socket, sys
+            s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+            print("up", flush=True)
+            c, _ = s.accept(); f = c.makefile("rw")
+            f.write(json.dumps({"QMP": {}}) + "\\n"); f.flush()
+            for line in f:
+                r = json.loads(line)
+                if r["execute"] == "human-monitor-command":
+                    f.write(json.dumps({"return": "Hub -1 (n):\\n  TCP[HOST_FORWARD] " + r["arguments"]["command-line"] + "\\n"}) + "\\n")
+                else:
+                    f.write(json.dumps({"event": "X"}) + "\\n" + json.dumps({"return": {}}) + "\\n")
+                f.flush()
+            """)
+        p = subprocess.Popen(["python3", "-c", server, str(sock)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stdout.close)
+        self.assertEqual(p.stdout.readline(), "up\n")
+        r = subprocess.run([BASH, "-c", f"W={shlex.quote(str(d))}\n" + qfunction("hmp") + 'hmp centos "info usernet"'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, "Hub -1 (n):\n  TCP[HOST_FORWARD] info usernet\n"), r.stderr)
+        # No QEMU there: nothing, and no failure.
+        r = subprocess.run([BASH, "-c", f"W={shlex.quote(str(d / 'none'))}\n" + qfunction("hmp") + 'hmp centos "info usernet"'],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_a_silent_boot_leaves_its_cause(self):
+        # Each installed-system boot names itself to wait_ssh, and on no
+        # answer leaves a last screendump and the slirp table.
+        for n in ("centos", "centos-drive", "centos-nodrive"):
+            self.assertRegex(QTEXT, rf"if wait_ssh root \d+ {n}; then")
+            self.assertIn(f"        no_ssh {n}\n", QTEXT)
+        self.assertIn('wait_ssh backotter 400 ||', QTEXT)
+        body = qfunction("no_ssh")
+        for x in ("typer_stop", "shots_stop", 'shot "$1" timeout', 'hmp "$1" "info usernet" >"$W/usernet-$1.txt"'):
+            self.assertIn(x, body)
 
 
 def modern_bash():

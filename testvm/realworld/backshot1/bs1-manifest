@@ -546,8 +546,13 @@ TRUENAS_DB_VOLATILE = []
 #       partition of each attached disk (so they come and go with disks);
 #   - the save folder's work/, overlayfs's scratch, which load restores
 #     empty (holt's puppy_restore_globs).
-# Added by the restore (PUPPY_ADDED): load's log beside the install's
-# directory, initrd/mnt/dev_save/bko-holt.
+# Added or changed by the restore (PUPPY_ADDED): load's log beside the
+# install's directory, initrd/mnt/dev_save/bko-holt, and the directory
+# itself.  Every restore writes it again, so a backup of a Puppy an earlier
+# restore made has it already, and the next restore changes it (Thinkpad,
+# 2026-12-12, puppy-2606-20261212-132806: changed bko-holt/load.log), as
+# EXPECTED's var/log/* lets other systems' var/log/bko-holt change.  Gone,
+# it is still a loss.
 PUPPY_SAVE_AT = "initrd/mnt/dev_save"
 PUPPY_UPPER = re.compile(r"initrd/mnt/dev_save/((?:[^/]+/)?[^/]+save)/upper")
 PUPPY_IN_UPPER = ["etc/machine-id", "var/lib/dbus/machine-id", "tmp", "tmp/*", "initrd", "initrd/*",
@@ -2180,7 +2185,7 @@ def compare(old_path, new_path, reformatted=False):
     pup_expected, pup_added = (puppy_rules(pup), PUPPY_ADDED) if pup else ([], [])
     if pup:
         print(f"Puppy: the save folder's upper ({' '.join(pup)}) matched as /; the rest of the frugal install's partition and "
-              f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added by the restore: {' '.join(pup_added)}")
+              f"the ESP compared with no exception; a boot's own: {' '.join(pup_expected)}; added or changed by the restore: {' '.join(pup_added)}")
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
                                                                 steamos, puppy=pup))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
@@ -2207,7 +2212,7 @@ def compare(old_path, new_path, reformatted=False):
         unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup)
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
-                       and not (label == "added" and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
+                       and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))
                        and p not in qol

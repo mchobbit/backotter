@@ -1179,8 +1179,8 @@ class PuppyChurn(unittest.TestCase):
     run/backshot1.boot; the save folder's work/, which load restores empty;
     and, from the first real run (Thinkpad, 2026-12-12), all of the upper's
     run/ and the files Puppy's boot writes again: PUPPY_BOOT) and load's log
-    added beside the install's directory; nothing else, and only on a
-    baseline with a save folder's upper."""
+    beside the install's directory, added or written again; nothing else,
+    and only on a baseline with a save folder's upper."""
 
     SAVE = "initrd/mnt/dev_save"
     PUP = "initrd/mnt/dev_save/trixiepup64w"
@@ -1323,6 +1323,55 @@ class PuppyChurn(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertIn(f"changed: {self.PUP}/{rel}", out)
                 self.setUp()
+
+    # A backup of a Puppy an earlier restore made has load's log already,
+    # and the next restore writes it again (Thinkpad, 2026-12-12,
+    # puppy-2606-20261212-132806: changed initrd/mnt/dev_save/bko-holt/load.log).
+    def restored_baseline(self):
+        put(self.root, f"{self.SAVE}/bko-holt/load.log", "earlier restore's log\n")
+
+    def reload(self):
+        # load writes its log anew (by a rename here).
+        self.boot()
+        new = self.root / self.SAVE / "bko-holt/load.log.new"
+        new.write_text("this restore's log\n")
+        os.replace(new, self.root / self.SAVE / "bko-holt/load.log")
+        t = time.time() + 100
+        os.utime(self.root / self.SAVE / "bko-holt/load.log", (t, t))
+
+    def test_loads_log_rewritten_is_expected(self):
+        self.restored_baseline()
+        rc, out = self.compare(self.reload)
+        self.assertEqual(rc, 0, out)
+        # Seen as a change, which the rule allows.
+        self.setUp()
+        self.restored_baseline()
+        with mock.patch.object(M, "PUPPY_ADDED", []):
+            rc, out = self.compare(self.reload)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.SAVE}/bko-holt/load.log", out)
+
+    def test_loads_log_rewritten_only(self):
+        # Beside it, the save partition is still held: a changed SAVESPEC
+        # is a difference; and load's log gone is a loss.
+        self.restored_baseline()
+
+        def savespec():
+            self.reload()
+            self.rewrite(f"{self.PUP}/SAVESPEC")
+        rc, out = self.compare(savespec)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.PUP}/SAVESPEC", out)
+        self.assertNotIn(f"changed: {self.SAVE}/bko-holt", out)
+        self.setUp()
+        self.restored_baseline()
+
+        def gone():
+            self.boot()
+            (self.root / self.SAVE / "bko-holt/load.log").unlink()
+        rc, out = self.compare(gone)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.SAVE}/bko-holt/load.log", out)
 
     def test_not_without_an_upper(self):
         shutil.rmtree(self.root / self.PUP / "dpupt64wsave")

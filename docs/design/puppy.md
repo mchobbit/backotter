@@ -324,7 +324,7 @@ User decisions (2026-12-12):
        `var/run/*/pid` and `run/backshot1.boot`;
      - the save folder's `work/*`.
    - Added by the restore: `initrd/mnt/dev_save/bko-holt` and what is in
-     it.
+     it; changed too, as every restore rewrites `load.log` (`puppy-2606-20261212-132806`); gone is still a loss.
    - Everything else is compared with no exception: the sfs files, the
      kernel, initrd, SAVESPEC and the ESP.
    - No socket rule is needed: the manifest leaves sockets out.

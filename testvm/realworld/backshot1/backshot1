@@ -183,6 +183,38 @@ net_sweeps() {
     c=$(( c & ~(n - 1) ))
     for ((i = 0; i < n; i++)); do echo "$a.$b.$((c + i))"; done
 }
+# controller_os: find-rescue's tools as the controller has them: the user's
+# Mac, or Linux (Bigfoot, linux-og).  macOS's ping: -W is milliseconds and -t
+# the timeout in seconds.  Linux's (iputils, BusyBox): -W is seconds (700 was
+# 700 s an address) and -t the TTL, so -W 1 and the deadline -w 1 there.
+# Linux's arp (net-tools) is in /usr/sbin, off a user's PATH on Debian.
+controller_os() {
+    PING=(ping -c 1 -W 700 -t 1)
+    if [[ $(uname -s) == Linux ]]; then
+        PING=(ping -c 1 -W 1 -w 1)
+        PATH=$PATH:/usr/sbin:/sbin
+    fi
+}
+# neigh_table: the controller's ARP cache as "ADDRESS MAC" lines, the MAC in
+# lower case with two digits an octet (macOS's arp prints 00:e0:... as
+# 0:e0:...); incomplete and failed entries left out.  arp -an, macOS's
+# "? (ADDR) at MAC on en0 ifscope [ethernet]" or net-tools' "? (ADDR) at MAC
+# [ether] on enp1s0"; without arp, iproute2's "ADDR dev enp1s0 lladdr MAC STALE".
+neigh_table() {
+    if command -v arp >/dev/null; then
+        arp -an | awk '$3 == "at" { gsub(/[()]/, "", $2); print $2, $4 }'
+    else
+        ip -4 neigh show | awk '{ for (i = 2; i < NF; i++) if ($i == "lladdr") { print $1, $(i + 1); break } }'
+    fi | awk '{
+        if (split(tolower($2), o, ":") != 6) next
+        m = ""
+        for (i = 1; i <= 6; i++) {
+            if (o[i] !~ /^[0-9a-f][0-9a-f]?$/) next
+            m = m (i > 1 ? ":" : "") (length(o[i]) == 1 ? "0" : "") o[i]
+        }
+        print $1, m
+    }'
+}
 
 # wait_for WHAT SECONDS HINT COMMAND...: retry COMMAND until it succeeds; when
 # the time is up, say COMMAND's last complaint too.
@@ -405,22 +437,24 @@ release-drive)
     fi
     ;;
 find-rescue)
-    command -v arp >/dev/null || die "needs arp"
+    controller_os
+    command -v ping >/dev/null || die "needs ping (on Linux: iputils-ping)"
+    command -v arp >/dev/null || command -v ip >/dev/null || die "needs arp (on Linux: net-tools) or ip (iproute2)"
     # Only an address that passes the checks below is ever written here.
     rm -f "$STATE/rescue-ip"
     net=$(net_cidr)
     while read -r prefix; do
-        for i in $(seq 1 254); do ping -c 1 -W 700 -t 1 "$prefix.$i" >/dev/null 2>&1 & done
+        for i in $(seq 1 254); do "${PING[@]}" "$prefix.$i" >/dev/null 2>&1 & done
         wait
     done < <(net_sweeps "$net")
     # Every address ARP has for each MAC: stale entries for the same MAC stay in
-    # the cache.  macOS's arp prints 00:e0:... as 0:e0:...
+    # the cache.
+    table=$(neigh_table)
     ips=()
     for m in "${MACS[@]}"; do
-        short=$(sed -E 's/(^|:)0([0-9a-f])/\1\2/g' <<<"$m")
         while read -r a; do
             if [[ -n $a && " ${ips[*]-} " != *" $a "* ]]; then ips+=("$a"); fi
-        done < <(arp -an | awk -v m="$m" -v s=" $short " 'index($0, m) || index($0, s) { gsub(/[()]/, "", $2); print $2 }')
+        done < <(awk -v m="$m" '$2 == m { print $1 }' <<<"$table")
     done
     [[ ${#ips[@]} -gt 0 ]] || die "no answer from the laptop's wired adapters on $net (swept: $(net_sweeps "$net" | sed 's/$/.0\/24/' | paste -sd ' ' -))"
     # Only the stick passes these.

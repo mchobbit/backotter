@@ -107,7 +107,7 @@ BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupda
 # of BackShot1's, the root volume own (FILES puts /crypto_keyfile.bin in
 # the initramfs), GRUB's reason first (lk_grub_luks puts it first).
 REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes own=$own reason=$reason"'
-want_family_a() { echo '^family=A generator=mkinitcpio volumes= own=luks-([0-9a-f-]{36}):\1 reason=GRUB asks for the passphrase of luks-[0-9a-f-]{36} before Linux: /boot is inside LUKS'; }
+want_family_a() { printf '%s\n' '^family=A generator=mkinitcpio volumes= own=luks-([0-9a-f-]{36}):\1 reason=GRUB asks for the passphrase of luks-[0-9a-f-]{36} before Linux: /boot is inside LUKS'; }
 # want_crypttab UUID: crypttab's line as the installer wrote it, which
 # family A leaves alone.
 want_crypttab() { printf 'luks-%s +UUID=%s +none luks$\n' "$1" "$1"; }
@@ -116,7 +116,7 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 K=$W/keys
-rm -rf "$K"; mkdir -p -m 700 "$K"
+rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C pearos-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@pearos-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"

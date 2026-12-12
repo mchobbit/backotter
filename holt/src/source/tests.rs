@@ -3074,3 +3074,30 @@ fn state_tree_esps_are_checked_when_read() {
     assert_eq!(e[0].at, "/run/bko-holt/source/esp/0b0b");
     assert!(super::state::tree_esps_of(&crate::json::parse("{}").unwrap()).is_empty());
 }
+
+/// Puppy Linux (crate::puppy): an ext4 with a frugal install and no fstab
+/// is no installed root; `source open` says so, names it and the way it is
+/// read offline (`dump --disk`), and closes everything.
+#[test]
+fn a_puppy_frugal_install_is_refused_with_the_way_to_read_it() {
+    let d = "trixiepup64w";
+    let f = esp_machine(
+        &[
+            (&format!("{d}/vmlinuz"), ""),
+            (&format!("{d}/initrd.gz"), ""),
+            (&format!("{d}/puppy_dpupt64w_2606.sfs"), ""),
+            (&format!("{d}/dpupt64wsave/upper/etc/hostname"), "pup\n"),
+        ],
+        false,
+        "",
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "puppy_frugal"), "{}", v.pretty());
+    assert!(text.contains("/dev/vda2:/trixiepup64w") && text.contains("dump --disk"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+    // Without the puppy sfs it is no frugal install: no root, as before.
+    let f = esp_machine(&[(&format!("{d}/vmlinuz"), ""), (&format!("{d}/initrd.gz"), "")], false, "");
+    let (_, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(refusal(&v).0, "no_root", "{}", v.pretty());
+}

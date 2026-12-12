@@ -40,14 +40,18 @@
 #           /tmp logs over it (root, the client key) into installer-*.txt.
 #   alma    the disk and the drive, from NVRAM, the passphrase typed on
 #           the keyboard (Plymouth) until root's SSH answers with the fixed
-#           host key; then: the boot finished with no failed unit;
+#           host key; then: the boot finished with no failed unit (but
+#           mcelog.service on an AuthenticAMD CPU: EL's mcelog refuses AMD
+#           family 0x17 and later, and -cpu host passes the host's CPU);
 #           AlmaLinux 10.3; the host name; SELinux enforcing and no AVC,
 #           USER_AVC or SELINUX_ERR this boot; Anaconda's layout (p1 vfat
 #           600 MiB /boot/efi, p2 xfs 2 GiB /boot, p3 LUKS2 holding VG
-#           almalinux's root, home and swap, xfs / and /home, the swap in
+#           almalinux_HOST (autopart's name: the product, then the host
+#           name) with root, home and swap, xfs / and /home, the swap in
 #           use); crypttab's one line luks-<UUID> UUID=<UUID> none ...; BLS
-#           entries and rd.luks.uuid=luks-<UUID> rd.lvm.lv=almalinux/root
-#           on the command line; dracut's systemd, crypt and lvm modules in
+#           entries and rd.luks.uuid=luks-<UUID>, rd.lvm.lv=VG/root,
+#           rd.lvm.lv=VG/swap and resume=UUID=<the swap's> on the command
+#           line; dracut's systemd, crypt and lvm modules in
 #           the running initramfs; the ESP's EFI/almalinux shim, GRUB and
 #           grub.cfg and EFI/BOOT/BOOTX64.EFI; the firmware booted
 #           \EFI\almalinux\shimx64.efi; graphical.target and gdm; sshd,
@@ -73,6 +77,7 @@ PORT=${5:-2993}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOALMATEST HOST=almatest
+VG=almalinux_$HOST              # autopart's VG: blivet's suggest_container_name, product_hostname
 SIZE=80G                        # the target disk
 BIG=mybig512 BIG_SERIAL=BKOMYBIG512 BIG_GIB=16
 INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-5400}
@@ -321,10 +326,22 @@ if ((${#fails[@]} == 0)); then
         on root 'cat /etc/os-release; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):"; getenforce; findmnt -R /;
                  lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,MOUNTPOINTS; swapon --show; lvs; cat /etc/fstab /etc/crypttab;
                  ls -la /boot /boot/loader/entries; cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline;
-                 systemctl get-default; firewall-cmd --list-all; id tester; ls -la /root' >"$W/alma-facts.txt" 2>&1 || true
+                 systemctl get-default; firewall-cmd --list-all; id tester; ls -la /root;
+                 grep -m 1 "^vendor_id" /proc/cpuinfo; journalctl -b -u mcelog.service --no-pager | tail -n 5' >"$W/alma-facts.txt" 2>&1 || true
         on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/alma-avc.txt" || true
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
-        check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
+        # EL's mcelog refuses AMD family 0x17 and later (it points to
+        # edac_mce_amd) and its unit fails at every boot; -cpu host passes
+        # the host's CPU, so on an AuthenticAMD host that one unit is
+        # excused, and only it.
+        vendor=$(on root "sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1" 2>/dev/null || true)
+        failed=$W/failed.txt excused=
+        if [[ $vendor == AuthenticAMD ]] && grep -q '^mcelog\.service ' "$W/failed.txt"; then
+            grep -v '^mcelog\.service ' "$W/failed.txt" >"$W/failed-unexcused.txt" || true
+            failed=$W/failed-unexcused.txt
+            excused=" (mcelog.service excused: the CPU is AuthenticAMD, which EL's mcelog refuses)"
+        fi
+        check "no unit failed: $(tr '\n' ' ' <"$failed")$excused" test ! -s "$failed"
         check "os-release says AlmaLinux 10.3" sh -c "grep -qxE 'ID=\"?almalinux\"?' '$W/alma-facts.txt' && grep -qxE 'VERSION_ID=\"?10.3\"?' '$W/alma-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "SELinux is enforcing" test "$(on root getenforce)" = Enforcing
@@ -334,17 +351,18 @@ if ((${#fails[@]} == 0)); then
                      test "$(lsblk -bdno SIZE,FSTYPE ${d}p2 | tr -s " ")" = "2147483648 xfs" &&
                      test "$(lsblk -dno FSTYPE ${d}p3)" = crypto_LUKS && test "$(cryptsetup luksDump ${d}p3 | sed -n "s/^Version:\s*//p")" = 2 &&
                      test "$(findmnt -no SOURCE /boot/efi)" = ${d}p1 && test "$(findmnt -no SOURCE /boot)" = ${d}p2'
-        check "VG almalinux on /dev/mapper/luks-<UUID>: xfs root at /, xfs home at /home, swap in use" \
-            on root 'u=$(cryptsetup luksUUID /dev/nvme0n1p3); test "$(pvs --noheadings -o pv_name,vg_name | tr -s " " | sed "s/^ //")" = "/dev/mapper/luks-$u almalinux" &&
-                     test "$(lvs --noheadings -o lv_name almalinux | tr -d " " | sort | paste -sd " ")" = "home root swap" &&
-                     test "$(findmnt -no SOURCE,FSTYPE / | tr -s " ")" = "/dev/mapper/almalinux-root xfs" &&
-                     test "$(findmnt -no SOURCE,FSTYPE /home | tr -s " ")" = "/dev/mapper/almalinux-home xfs" &&
-                     test "$(readlink -f "$(swapon --show=NAME --noheadings | head -n 1)")" = "$(readlink -f /dev/mapper/almalinux-swap)"'
+        check "VG $VG on /dev/mapper/luks-<UUID>: xfs root at /, xfs home at /home, swap in use" \
+            on root "v=$VG; "'u=$(cryptsetup luksUUID /dev/nvme0n1p3); test "$(pvs --noheadings -o pv_name,vg_name | tr -s " " | sed "s/^ //; s/ $//")" = "/dev/mapper/luks-$u $v" &&
+                     test "$(lvs --noheadings -o lv_name "$v" | tr -d " " | sort | paste -sd " ")" = "home root swap" &&
+                     test "$(findmnt -no FSTYPE /)" = xfs && test "$(readlink -f "$(findmnt -no SOURCE /)")" = "$(readlink -f "/dev/$v/root")" &&
+                     test "$(findmnt -no FSTYPE /home)" = xfs && test "$(readlink -f "$(findmnt -no SOURCE /home)")" = "$(readlink -f "/dev/$v/home")" &&
+                     test "$(readlink -f "$(swapon --show=NAME --noheadings | head -n 1)")" = "$(readlink -f "/dev/$v/swap")"'
         check "crypttab: one line, luks-<UUID> UUID=<UUID> none ($(on root 'grep -v "^#" /etc/crypttab' | tr -s ' '))" \
             on root 'u=$(cryptsetup luksUUID /dev/nvme0n1p3); test "$(grep -cv "^#" /etc/crypttab)" = 1 && grep -qE "^luks-$u UUID=$u none( |\$)" /etc/crypttab'
-        check "BLS entries; rd.luks.uuid=luks-<UUID> and rd.lvm.lv=almalinux/root on the command line" \
-            on root 'u=$(cryptsetup luksUUID /dev/nvme0n1p3); ls /boot/loader/entries/*.conf >/dev/null &&
-                     grep -qw "rd.luks.uuid=luks-$u" /proc/cmdline && grep -qw "rd.lvm.lv=almalinux/root" /proc/cmdline'
+        check "BLS entries; rd.luks.uuid=luks-<UUID>, rd.lvm.lv=$VG/root and $VG/swap, resume=UUID=<the swap's> on the command line" \
+            on root "v=$VG; "'u=$(cryptsetup luksUUID /dev/nvme0n1p3); s=$(blkid -s UUID -o value "/dev/$v/swap"); test -n "$s" &&
+                     ls /boot/loader/entries/*.conf >/dev/null && grep -qw "rd.luks.uuid=luks-$u" /proc/cmdline &&
+                     grep -qw "rd.lvm.lv=$v/root" /proc/cmdline && grep -qw "rd.lvm.lv=$v/swap" /proc/cmdline && grep -qw "resume=UUID=$s" /proc/cmdline'
         check "the running initramfs has dracut's systemd, crypt and lvm modules, and crypttab" \
             on root 'i=/boot/initramfs-$(uname -r).img; m=$(lsinitrd -m $i); for x in systemd crypt lvm; do grep -qx $x <<<"$m" || exit 1; done;
                      lsinitrd -f etc/crypttab $i | grep -q "^luks-"'

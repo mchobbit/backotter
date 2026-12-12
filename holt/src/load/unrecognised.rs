@@ -86,6 +86,7 @@ fn own_tree(v: &Value) -> bool {
         || super::kdelinux::of(v).is_some()
         || super::snapcore::of(v).is_some()
         || super::tinyhat::of(v).is_some()
+        || super::puppy::of(v).is_some()
 }
 
 /// Whether a mount of type T needs a filesystem on its device: not swap,
@@ -893,6 +894,7 @@ mod tests {
             r#"{"steamos": {}}"#,
             r#"{"snapcore": {}}"#,
             r#"{"tinyhat": {}}"#,
+            r#"{"puppy": {}}"#,
             r#"{"sysupdate": {"kdelinux": {}}}"#,
         ] {
             assert_eq!(named(&j(&format!(r#"{{{mounted}, "boot": {boot}}}"#))), []);

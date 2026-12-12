@@ -32,14 +32,20 @@
 #            UUID; / an overlay whose upper is that folder's upper; the host
 #            name; sshd and avahi-daemon running, tcp 22 and udp 5353 open
 #            with rc.firewall's INPUT policy still DROP; no first-boot
-#            wizard; sshd -T root by key only; sfdisk, lsblk, findmnt and
-#            blkid from util-linux; a marker written to /root; powered off
-#            by Puppy's own poweroff
+#            wizard; sshd -T root by key only; hosts.allow lets sshd in,
+#            hosts.deny still ALL: ALL (TCP wrappers); sfdisk, lsblk,
+#            findmnt and blkid from util-linux; a marker written to /root;
+#            powered off by Puppy's own poweroff
 #   puppy-drive  the disk and the drive, from NVRAM: the marker kept
 #            (PUPMODE 12 wrote it through), PUPMODE 12 again; the drive
 #            mounts (Puppy's kernel reads its XFS) and BackShot1's scripts
-#            are staged on it as `backshot1 stage` does, each parsed by
-#            Puppy's bash (nothing of BackShot1 runs: bko-holt and
+#            are staged on it as `backshot1 stage` does; Puppy's python3
+#            runs (bs1-manifest needs it) and each staged script parses in
+#            what its first line names: python3 (ast.parse, no .pyc
+#            written) for python3 scripts and *.py, `sh -n` for #!/bin/sh
+#            (`bash -n` for bs1-adopt, which re-execs itself in bash),
+#            `bash -n` for #!/bin/bash and the sourced bash files, any
+#            other #! fails (nothing of BackShot1 runs: bko-holt and
 #            BackShot1 don't know Puppy yet, docs/design/puppy.md)
 #   puppy-fallback  the disk alone with a fresh variable store (no NVRAM
 #            entry): the firmware's removable path \EFI\BOOT\BOOTX64.EFI
@@ -230,6 +236,29 @@ vm_off backotter 'sudo -n systemctl poweroff'
 
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
+# PARSE_BS1 (run on Puppy in $BS1): each staged script parsed by the
+# interpreter its first line names, without running it; names each failure.
+PARSE_BS1=$(cat <<'SH'
+bad=0
+for f in bs1-* *.py; do
+    h=$(head -n 1 "$f") || { echo "  unreadable: $f"; bad=1; continue; }
+    case $f:$h in
+    *.py:* | *:'#!/usr/bin/env python3' | *:'#!/usr/bin/python3')
+        how=python3; python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], "rb").read(), sys.argv[1])' "$f" ;;
+    *:'#!/bin/sh')
+        # bs1-adopt starts in sh and re-execs itself in bash before its
+        # bash-only part: bash parses that whole file, sh the rest.
+        if grep -q 'exec bash "$0"' "$f"; then how='bash, after its sh start'; bash -n "$f"
+        else how=sh; sh -n "$f"; fi ;;
+    *:'#!/bin/bash' | *:'#!/usr/bin/env bash' | *:'# '*)
+        how=bash; bash -n "$f" ;;
+    *)
+        how="nothing parses it: $h"; false ;;
+    esac || { echo "  does not parse: $f ($how)"; bad=1; }
+done
+exit $bad
+SH
+)
 # booted NAME: a Puppy boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
     local n=$1
@@ -264,6 +293,9 @@ if ((${#fails[@]} == 0)); then
                      iptables -C INPUT -p udp --dport 5353 -j ACCEPT && ip6tables -C INPUT -p tcp --dport 22 -j ACCEPT'
         on root 'sshd -T' >"$W/puppy-sshd.txt" 2>&1 || true
         check "sshd -T: root by key only, no passwords" sh -c "grep -qxE 'permitrootlogin (prohibit-password|without-password)' '$W/puppy-sshd.txt' && grep -qx 'passwordauthentication no' '$W/puppy-sshd.txt'"
+        check "TCP wrappers: hosts.allow has \"sshd: ALL\" and Puppy's \"ALL: LOCAL\", hosts.deny is still ALL: ALL" \
+            on root 'grep -qx "sshd: ALL" /etc/hosts.allow && grep -qx "ALL: LOCAL" /etc/hosts.allow &&
+                     test "$(grep -Ev "^[[:space:]]*(#|\$)" /etc/hosts.deny)" = "ALL: ALL"'
         check "no first-boot wizard (delayedrun's flag), Debian's ssh and avahi scripts not executable" \
             on root 'test -f /var/local/delayedrun_firstboot_flag && test ! -x /etc/init.d/ssh && test ! -x /etc/init.d/avahi-daemon && test -x /etc/init.d/rc.firewall-backshot1'
         check "sfdisk, lsblk, findmnt and blkid are util-linux's" \
@@ -297,7 +329,8 @@ if ((${#fails[@]} == 0)); then
         names=()
         for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
         check "BackShot1's scripts staged on the drive" timeout --foreground 600 scp "${SCP_OPTS[@]}" "${names[@]}" "$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"
-        check "each parses in Puppy's bash" on root "for f in $BS1/bs1-*; do bash -n \"\$f\" || exit 1; done"
+        check "Puppy's python3 runs (bs1-manifest needs it)" on root "python3 -c 'import sys; print(sys.version_info[:2])'"
+        check "each staged script parses in Puppy's bash, sh or python3" on root "cd $BS1 && $PARSE_BS1"
         on root "umount $B" || true
         vm_off root 'poweroff'
     else

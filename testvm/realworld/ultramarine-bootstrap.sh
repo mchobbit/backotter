@@ -96,8 +96,11 @@
 # files made here get no label when they're made; the final relabel runs the
 # image's setfiles (restorecon's engine) from the live root over restorecon
 # -ir's list (the target's /dev is the rescue's: its mount point only), then
-# over every file still without one, so nothing is left unlabelled; the ESP
-# is skipped, as restorecon skips a file system without labels.
+# over every file still without one, so nothing is left unlabelled but what
+# the policy gives no label (<<none>>) and the image has none for either
+# (/var/lib/nfs/rpc_pipefs: kept as the image has it, where the installer's
+# copy keeps the label the live kernel gave it at mkdir); the ESP is
+# skipped, as restorecon skips a file system without labels.
 # grub2-mkconfig runs with GRUB_DISABLE_OS_PROBER=true (the rescue and the
 # backup drive stay out of grub.cfg).  The rsync passes' file lists go to a
 # log in RAM, not the screen.  Stand-ins: the time zone Europe/Paris (the
@@ -154,7 +157,7 @@ check_passphrase() {
     (( n >= 8 && n <= 512 )) || die "$1 is $n bytes: 8 to 512, please"
     [[ $(tail -c 1 "$1" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$1 ends with a newline: it must be printf '%s' PASSPHRASE"
     [[ $(tr -dc '\r\n' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a newline or CR in it"
-    ! LC_ALL=C grep -q '[^ -~]' "$1" || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
+    [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
 }
 
 # layout_sfdisk SECTOR_BYTES TOTAL_SECTORS: the partition table, as sfdisk
@@ -805,7 +808,51 @@ if (( n > 0 )); then
     live python3 -I -c "$UNLABELLED_PY" "$SYSROOT" | live setfiles -c "$POL" -r "$SYSROOT" -0 -f - "$FC" ||
         die "setfiles over the unlabelled files failed"
 fi
-n=$(live python3 -I -c "$UNLABELLED_PY" "$SYSROOT" | tr -cd '\0' | wc -c | tr -d ' ')
+# policy_blames ROOT IMAGE FC: of the files under ROOT still without a label
+# (NUL-separated, on stdin), the ones to stop for (on stdout).  One is let
+# off, and named on stderr, only when the policy gives it no label
+# (<<none>> in FC, as selabel_lookup and setfiles read it, so restorecon
+# leaves it alone) and the image has it too, of the same type, with no
+# label either (KIWI's setfiles skipped it: /var/lib/nfs/rpc_pipefs,
+# rpc_pipefs's mount point).  The installer's rsync -X copies no label for
+# it either (the source lists none); on the live system's SELinux kernel it
+# keeps the one the kernel gave it at mkdir, which nothing here can know
+# (the live session's context, rsync's timing), so it stays as the image
+# has it.  Anything else without a label stops the run.
+POLICY_BLAMES_PY='import errno, os, stat, sys, selinux
+root, image, fc = sys.argv[1:4]
+opt = selinux.selinux_opt()
+opt.type, opt.value = selinux.SELABEL_OPT_PATH, fc
+h = selinux.selabel_open(selinux.SELABEL_CTX_FILE, opt, 1)
+def policy_none(rel, mode):
+    try:
+        selinux.selabel_lookup(h, rel, mode)
+        return False
+    except OSError as e:
+        if e.errno == errno.ENOENT: return True
+        raise
+def image_bare(rel, mode):
+    p = os.path.join(image, rel.lstrip("/"))
+    try:
+        if stat.S_IFMT(os.lstat(p).st_mode) != stat.S_IFMT(mode): return False
+        os.getxattr(p, "security.selinux", follow_symlinks=False)
+        return False
+    except OSError as e:
+        return e.errno == errno.ENODATA
+broot = os.fsencode(root)
+for b in sys.stdin.buffer.read().split(b"\0"):
+    if not b: continue
+    rel = os.fsdecode(b[len(broot):] or b"/")
+    mode = os.lstat(b).st_mode
+    if policy_none(rel, mode) and image_bare(rel, mode):
+        sys.stderr.write("    %s: <<none>> in file_contexts, no label in the image: left so\n" % rel)
+    else:
+        sys.stdout.buffer.write(b + b"\0")'
+mkdir -p "$L/tmp/bko-erofs"; mount --bind "$SQ" "$L/tmp/bko-erofs"
+n=$(live python3 -I -c "$UNLABELLED_PY" "$SYSROOT" |
+    live python3 -I -c "$POLICY_BLAMES_PY" "$SYSROOT" /tmp/bko-erofs "$FC" | tr -cd '\0' | wc -c | tr -d ' ') ||
+    die "the check for files still without a label failed"
+umount "$L/tmp/bko-erofs"; rmdir "$L/tmp/bko-erofs"
 [[ $n == 0 ]] || die "$n files still have no SELinux label"
 live sh -c "ls -Zd $SYSROOT/etc/crypttab $SYSROOT/root/.ssh/authorized_keys $SYSROOT/etc/ssh/ssh_host_ed25519_key $SYSROOT/home/$USERNAME" |
     sed "s|$SYSROOT||; s/^/    /" || true

@@ -10,9 +10,9 @@ shellprocess scripts. The result is a stock installer-made system for
 BackShot1. `pearos-bootstrap-qemu.sh` rehearses the install and bs1-adopt
 in QEMU. Unit tests are in `testvm/test2/tests/test_pearos_bootstrap.py`.
 
-**Nothing has been rehearsed or run.** No QEMU rehearsal, no VM and no
-install has been started: the user asked to be asked first. The Thinkpad
-has not been touched.
+**Not yet rehearsed through.** The first QEMU rehearsal stopped at the
+write guard (see "Rehearsal"); no install has finished. The Thinkpad has
+not been touched.
 
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
@@ -285,7 +285,25 @@ built.
 
 ## Rehearsal
 
-**Not run. It waits for the user's permission.**
+**Rehearsal 1 (2026-12-11) stopped right after unpackfs**, at the write
+guard: `the image's /var/lib/dbus/machine-id resolves to /etc/machine-id,
+outside the target`. The guard (`check_writes`) resolves every path the
+script writes from outside the target as the script itself would follow
+it, so the image's own absolute link `var/lib/dbus/machine-id ->
+/etc/machine-id` (Arch's dbus) looked like an escape. Nothing writes
+through that link: machineid removes it first and makes it anew in the
+target. The guard now has three lists:
+  - `WRITE_FILES` are written through. The whole path must resolve inside
+    the target, so an absolute link there is still refused.
+  - `REPLACE_FILES` (the entropy files, `etc/machine-id`,
+    `var/lib/dbus/machine-id`, `etc/resolv.conf`) are `rm -f`'d right
+    before they are made anew. Only their directory must resolve inside
+    the target; their own link may point anywhere.
+  - `WRITE_DIRS` must resolve inside the target, as before.
+
+In the image, `var/lib/dbus/machine-id` is the only listed path that is a
+link (`etc/localtime` is one too, but only the target's chroot touches
+it). The next rehearsal waits for the user's permission.
 
 ```
 cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \

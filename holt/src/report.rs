@@ -2307,6 +2307,10 @@ pub fn build_with(
     if !sys.privileged {
         sys.warn("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database");
     }
+    // Puppy (crate::puppy): its os-release is made from DISTRO_SPECS
+    // whatever the caller read (the merged root's is bdrv's ID=debian).
+    let puppy_os = crate::puppy::live_os(sys);
+    let os = puppy_os.as_ref().or(os);
     // Inactive LVs (stopped guests', those with activation skip), active
     // read-only while the dump reads them (crate::qubes).
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
@@ -2584,6 +2588,19 @@ pub fn build_with(
     );
     if let Some(th) = &tinyhat {
         sources = th.sources.clone();
+    }
+    // Puppy (crate::puppy): the backup's tree is the frugal install's
+    // partition at /initrd/mnt/dev_save and the ESP, never the merged
+    // overlay `/` (which mounts.rs leaves out as pseudo anyway).
+    let puppy = crate::puppy::live(
+        sys,
+        &crate::puppy::LiveInput {
+            disks: &disks,
+            sources: &sources,
+        },
+    );
+    if let Some(p) = &puppy {
+        sources = p.sources.clone();
     }
     // systemd-sysupdate (crate::sysupdate): its transfers, versions and
     // UKIs; on KDE Linux the backup tree is the btrfs top level and the
@@ -2890,6 +2907,7 @@ pub fn build_with(
     let boot = crate::transactional::add_to_boot(boot, transactional);
     let boot = crate::snapcore::add_to_boot(boot, snapcore.as_ref());
     let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
+    let boot = crate::puppy::add_to_boot(boot, puppy.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);

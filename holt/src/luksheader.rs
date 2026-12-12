@@ -196,6 +196,13 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
     if names.is_empty() {
         return vec![];
     }
+    // A running Puppy (crate::puppy) keeps /run in its save layer, not on
+    // a tmpfs: the default directory would be saved with the system and
+    // backed up with it.
+    if opts.dir.is_none() && sys.is_file(crate::puppy::PUPSTATE) {
+        sys.warn(format!("--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running Puppy Linux, whose /run is a directory of its save layer, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the save layer); load can't keep them otherwise", names.join(", ")));
+        return vec![];
+    }
     let dir = opts.dir.clone().unwrap_or_else(|| DEFAULT_DIR.to_string());
     let mut out = Vec::new();
     for n in names {
@@ -678,6 +685,33 @@ mod tests {
             "{:?}",
             sys.warnings()
         );
+        // A running Puppy keeps /run in its save layer: nothing is written
+        // to the default directory there, only to one given.
+        t.file(crate::puppy::PUPSTATE, "PUPMODE=12\n");
+        let _ = std::fs::remove_dir_all(t.p("/run"));
+        let backup = || {
+            Sys::new(
+                t.root(),
+                Box::new(Backup {
+                    root: t.root().to_path_buf(),
+                }),
+                true,
+            )
+        };
+        let sys = backup();
+        assert!(capture(&sys, &[&disks], &["vda5".into()], &Options::default()).is_empty());
+        assert!(
+            sys.warnings()[0].contains("running Puppy Linux") && sys.warnings()[0].contains("--luks-header-dir"),
+            "{:?}",
+            sys.warnings()
+        );
+        assert!(!t.p(DEFAULT_DIR).exists());
+        let sys = backup();
+        let opts = Options {
+            keep: vec![],
+            dir: Some("/hdr-puppy".into()),
+        };
+        assert_eq!(capture(&sys, &[&disks], &["vda5".into()], &opts).len(), 1, "{:?}", sys.warnings());
     }
 
     /// `--keep-luks-header all`: every LUKS2 container's header, a LUKS1

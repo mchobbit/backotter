@@ -98,7 +98,7 @@ pub(super) const GENERIC_HOSTS: [&str; 44] = [
 ];
 /// Labels (lower case, trailing digits and '*' dropped) that installers
 /// and partitioners write: kept, because they help and identify no one.
-pub(super) const GENERIC_LABELS: [&str; 100] = [
+pub(super) const GENERIC_LABELS: [&str; 102] = [
     "",
     "efi",
     "esp",
@@ -222,6 +222,11 @@ pub(super) const GENERIC_LABELS: [&str; 100] = [
     "tinyhat",
     "thdata",
     "thconfig",
+    // Puppy Linux: FrugalPup's NVRAM entry ("Puppy Linux - Grub2", trailing
+    // digits dropped) and the label of those it replaces, the same on
+    // every install, which load makes again (crate::puppy).
+    "puppy linux - grub",
+    "puppy linux",
 ];
 /// The qubes Qubes OS 4.3 makes itself (its initial setup's system and
 /// default qubes, its templates, Whonix's): kept in qube names
@@ -290,12 +295,14 @@ pub const STRIP_MIN: usize = 3;
 /// A release medium's volume label: a system's name, its version and an
 /// architecture ("Ubuntu-Server 26.04.1 LTS amd64", "Fedora-S-dvd-x86_64-44").
 pub(super) fn release_label(low: &str) -> bool {
-    const SYSTEMS: [&str; 22] = [
+    const SYSTEMS: [&str; 23] = [
         "ubuntu",
         "debian",
         "fedora",
         "rocky",
         "alma",
+        // AlmaLinux's DVD and boot ISOs: "AlmaLinux-10-3-x86_64-dvd".
+        "almalinux",
         "arch",
         "linuxmint",
         "mint",

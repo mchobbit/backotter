@@ -176,7 +176,10 @@ The fix, a source change for a High-effort subagent and the user's OK:
      image's binary policy (`-c`), over restorecon -ir's list.
   3. It runs setfiles again over every file still without a
      `security.selinux` xattr.
-  4. It stops if any file is still unlabelled.
+  4. It stops if any file is still unlabelled, except a file the policy
+     gives no label (`<<none>>`, so restorecon leaves it alone) that the
+     image has too, of the same type and unlabelled as well. That is only
+     `/var/lib/nfs/rpc_pipefs`, which stays as the image has it.
 
   The ESP is skipped, as restorecon skips a file system that has no labels.
 - **os-prober.** grub2-mkconfig runs with `GRUB_DISABLE_OS_PROBER=true`, so
@@ -277,6 +280,35 @@ It boots four times:
    UNLOCK=drive.
 4. **ultramarine-nodrive**: the passphrase is typed after the 30 s
    keyfile-timeout. Expect UNLOCK=attended and no passphrase leak.
+
+**Second run (2026-12-11, czerny): stopped in the rescue boot by a wrong
+label check.** After both setfiles passes,
+`/var/lib/nfs/rpc_pipefs` was still unlabelled ("1 files still have no
+SELinux label"). The disk was fine: it was a copy of the image as it is.
+- The image (EROFS, KIWI-built) has exactly two unlabelled entries:
+  `/tmp/.XIM-unix`, which the copy leaves out, and `rpc_pipefs`
+  (`dump.erofs`: xattr size 0). The policy maps
+  `/var/lib/nfs/rpc_pipefs(/.*)?` to `<<none>>`, so setfiles and
+  restorecon have no label for it.
+- What the installer does: `rsync -X` copies no label, because EROFS lists
+  none. rsync 3.4/3.5 sets no xattrs on a new item whose source has none
+  (`xattr_diff`), so there is no `lremovexattr(security.selinux)` failure.
+  The directory keeps the label the live kernel gave it at mkdir (the live
+  boots with `enforcing=0`, but SELinux is on), and `restorecon -ir /var/lib`
+  leaves it alone. That label depends on the live session's context and
+  rsync's timing, so the script can't reproduce it. It leaves the directory
+  as the image has it. At run time the directory is `unlabeled_t` (the
+  initial SID `file`), and init_t may mount over it
+  (`non_security_file_type`, `init_create_dirs`).
+- The fix: the final check asks the image's policy through libselinux
+  (`selabel_lookup` on the target's file_contexts). It lets a file off only
+  when the policy says `<<none>>` and the pristine image has the same file,
+  of the same type, also without a label. Every other unlabelled file still
+  stops the run. On the saved disk this lets off `rpc_pipefs` alone. Saved
+  state: czerny:/bkoscratch/um45-rehearsal-fail2-20261211.
+- An fsmeta/judge comparison against a real install will differ on this one
+  directory's `security.selinux`: the real install has the mkdir-time
+  label, and this script leaves none.
 
 ## Real run (the A100) — waits for the rehearsal, bko-holt's ultramarine row and the user
 

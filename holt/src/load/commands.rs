@@ -1057,19 +1057,36 @@ pub fn sfdisk_script(d: &Disk, target: &str, same_size: bool) -> Result<String, 
 pub const ZERO_HEAD: u64 = 4 << 20;
 pub const ZERO_TAIL: u64 = 1 << 20;
 
+/// `dracut_keep_read`!'s first part: `l` and `m`.
+macro_rules! dracut_keep_mods {
+    ($ls:literal) => {
+        concat!(
+            "l=$(lsinitrd ",
+            $ls,
+            " 2>/dev/null); m=; ",
+            "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^.* \\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; "
+        )
+    };
+}
+
 /// What `DRACUT_EACH_KERNEL` and `DRACUT_ONE_IMAGE` read from the restored
 /// image, as sh, one copy for both (`RustAudit1` XH3-01): `l` lsinitrd's
 /// listing of the image `lsinitrd LS` names, `m` its kernel modules still
 /// in the tree, and with dracut's resume module `a=resume` and `f` a
 /// temporary copy of its 95resume.conf (`lsinitrd LSF`), for
-/// `dracut_keep_args`! and `dracut_keep_done`!.
+/// `dracut_keep_args`! and `dracut_keep_done`!.  With `LS` alone, `l`,
+/// `m` and `a` only: no 95resume.conf read, no temporary file
+/// (`KAOS_DRACUT`, whose dracut is --no-hostonly-cmdline).
 macro_rules! dracut_keep_read {
+    ($ls:literal) => {
+        concat!(
+            dracut_keep_mods!($ls),
+            "a=; if printf '%s\\n' \"$l\" | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=resume; fi; "
+        )
+    };
     ($ls:literal, $lsf:literal) => {
         concat!(
-            "l=$(lsinitrd ",
-            $ls,
-            " 2>/dev/null); m=; ",
-            "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^.* \\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
+            dracut_keep_mods!($ls),
             "a=; f=; if printf '%s\\n' \"$l\" | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=resume; r=$(lsinitrd ",
             $lsf,
             " 2>/dev/null); ",
@@ -1161,11 +1178,84 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
 /// after, and dracut.conf.d gets back the mtime it had (a file made and
 /// removed in it changes it, and the restored tree is the source's).
 /// (Their dracut-rebuild passes --no-hostonly-cmdline: resume= is the
-/// kernel command line's.)
-pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; a=; w=; for i in /boot/initramfs-*.img; do case $i in *-fallback.img) continue ;; esac; \
+/// kernel command line's.)  The drop-in goes, and the mtime comes back, on
+/// every exit, a signal's too (an EXIT trap, run once; HUP, INT and TERM
+/// exit 129, 130 and 143, as dash runs no EXIT trap on a fatal signal).
+/// The cleanup ignores those three from its start, so that one arriving
+/// while it runs can't cut it short.
+pub(crate) const DRACUT_REBUILD_RESUME: &str = "c=/etc/dracut.conf.d/zz-bko-holt-resume.conf; a=; w=; g=; \
+u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\"; }; \
+trap 'u; [ -z \"$w\" ] || rm -f \"$w\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
+for i in /boot/initramfs-*.img; do case $i in *-fallback.img) continue ;; esac; \
 if lsinitrd \"$i\" 2>/dev/null | sed -n '/^dracut modules:$/,/^=/p' | grep -qx resume; then a=1; fi; done; \
-if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
-[ -z \"$w\" ] || { rm -f \"$c\" && touch -r \"$w\" \"${c%/*}\" && rm -f \"$w\"; } || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then w=$(mktemp) && touch -r \"${c%/*}\" \"$w\" && g=1 && printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
+u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
+
+/// KaOS (docs/design/kaos.md): the images Limine's two entries boot,
+/// `/boot/initramfs-linux.img` and `/boot/initramfs-linux-fallback.img`,
+/// remade as on the source, by linux's pacman hook (99-linux.hook's
+/// `/usr/share/libalpm/scripts/dracut-install`, which builds both for the
+/// kernel its package was built with: `dracut -f --no-hostonly-cmdline` for
+/// the first, with `--no-hostonly` for the fallback; mkinitcpio -p linux
+/// where /usr/bin/dracut is missing).  dracut's own choice of path
+/// (`DRACUT_EACH_KERNEL`'s --kver) would write an image nothing boots.
+///
+/// Without the hook script: the same two dracut commands, for the one
+/// kernel with modules in /lib/modules (KaOS isn't usr-merged); more than
+/// one, and which goes with vmlinuz-linux can't be told.  Only where linux's
+/// files are all there already (both images and /boot/vmlinuz-linux):
+/// otherwise the names are wrong for this system, and the step fails rather
+/// than leave new files in the restored tree.
+///
+/// What `DRACUT_EACH_KERNEL` keeps, kept here too (t2h-20261118T2037-e7d1):
+/// a host-only dracut in the rescue system's chroot takes the rescue
+/// kernel's loaded modules, and what that kernel has built in KaOS's may
+/// have as a module.  The hook takes no arguments, so the restored
+/// `/boot/initramfs-linux.img`'s kernel modules still in the tree
+/// (`dracut_keep_read`!) and its resume module go into a drop-in,
+/// `/etc/dracut.conf.d/zz-bko-holt-keep.conf` (`add_drivers`,
+/// `add_dracutmodules`), while the images are made, and it is removed after;
+/// dracut.conf.d gets back the mtime it had (or, made for it, is removed
+/// and /etc gets its mtime back), as `DRACUT_REBUILD_RESUME` does.  Not the
+/// image's 95resume.conf (not even read: `dracut_keep_read`! with one
+/// argument): both commands are --no-hostonly-cmdline, so resume= is
+/// Limine's command line's, as on the source.  dracut sources the drop-in
+/// as bash, so a module name outside [A-Za-z0-9_-] fails the step before
+/// anything is written.  A drop-in of that name already there (a dangling
+/// symlink too) is left alone and none is made; so where dracut.conf.d is
+/// there but not a directory.
+///
+/// The hook's script returns only its last command's status, so either way
+/// both images must be newer than a mark made before (dated 2 s back, past
+/// the coarse clock that stamps files), or the step fails.  The drop-in
+/// (with the mtimes put back), the mark and the other temporary file go on
+/// every exit, a signal's too: an EXIT trap, its cleanup run at most once,
+/// and HUP, INT and TERM exit 129, 130 and 143 (dash runs no EXIT trap on a
+/// fatal signal).  Those three are ignored from the cleanup's start, and
+/// while a dracut.conf.d is made for the drop-in until the cleanup knows to
+/// remove it (then trapped again, before the hook or dracut runs, which
+/// would inherit an ignored signal).
+pub(crate) const KAOS_DRACUT: &str = concat!(
+    "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; j=/boot/initramfs-linux-fallback.img; z=/boot/vmlinuz-linux; ",
+    "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; g=; o=; ",
+    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
+    "trap 'u || echo \"KaOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    "w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
+    "if [ ! -x \"$h\" ]; then for x in \"$i\" \"$j\" \"$z\"; do [ -e \"$x\" ] || { echo \"KaOS: no $h, and no $x: not linux's images to remake\" >&2; exit 1; }; done; ",
+    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; n=$((n + 1)); v=${k##*/}; done; ",
+    "[ \"$n\" -eq 1 ] || { echo \"KaOS: no $h, and $n kernels with modules in /lib/modules, where $i is one kernel's\" >&2; exit 1; }; fi; ",
+    dracut_keep_read!("\"$i\""),
+    "if [ -n \"$m$a\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
+    "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"KaOS: a kernel module in $i has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
+    "e=$(mktemp) || exit; ",
+    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$a\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$a\"; } > \"$c\" || exit 1; fi; ",
+    "if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; ",
+    "else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$j\" --kver \"$v\"; s=$?; fi; ",
+    "u || { echo \"KaOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
+    "if [ \"$s\" -eq 0 ]; then for x in \"$i\" \"$j\"; do [ -s \"$x\" ] && [ \"$x\" -nt \"$w\" ] || { echo \"KaOS: $x wasn't remade\" >&2; s=1; }; done; fi; ",
+    "exit \"$s\""
+);
 
 /// initramfs-tools' update-initramfs, with the resume device kept.  With
 /// RESUME unset (or auto), its resume hook picks the largest swap in
@@ -6051,6 +6141,7 @@ impl Builder<'_> {
         }
         let fstab = if super::snapcore::of(&self.layout.v).is_some()
             || super::tinyhat::of(&self.layout.v).is_some()
+            || super::puppy::of(&self.layout.v).is_some()
             || own_fstab.is_some()
         {
             &[][..]
@@ -6353,6 +6444,13 @@ impl Builder<'_> {
             let extra = self.tinyhat_mounts(th);
             ms.extend(extra);
         }
+        // Puppy (load/puppy.rs): the frugal install's ext4 and the ESP at
+        // the backup's tree; its fstab is empty and there is no `/`.
+        let puppy = super::puppy::of(&self.layout.v).cloned();
+        if let Some(pp) = &puppy {
+            let extra = self.puppy_mounts(pp);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6363,7 +6461,7 @@ impl Builder<'_> {
         // docs/design/stick-stacks.md D9): those a stick backup has under
         // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
         // line mounts.  Not where the system's own module has the tree.
-        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() {
+        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() && puppy.is_none() {
             let extra = self.tree_esp_mounts();
             ms.extend(extra);
             let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
@@ -6374,7 +6472,11 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
-        if !ms.iter().any(|(p, _)| p == "/") && snapcore.is_none() && tinyhat.is_none() {
+        if !ms.iter().any(|(p, _)| p == "/")
+            && snapcore.is_none()
+            && tinyhat.is_none()
+            && puppy.is_none()
+        {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
@@ -6410,6 +6512,11 @@ impl Builder<'_> {
             v.extend(self.thin_by_hand_note());
             v.extend(self.rawpart_by_hand_note());
             v.extend(self.root_meta_by_hand_note());
+            v.extend(
+                self.puppy_restore_globs()
+                    .iter()
+                    .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
+            );
             return v;
         };
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -6476,6 +6583,8 @@ impl Builder<'_> {
             .map(str::to_string)
             .collect();
         let raw_globs = self.raw_globs();
+        // Puppy (load/puppy.rs): the save folder's work/ restored empty.
+        let puppy_globs = self.puppy_restore_globs();
         // The backup tool's own files in the snapshot, never put in the
         // tree, whatever the layout given says: the copies of the LUKS2
         // headers a dump kept (luksfetch.rs: key material, fetched by
@@ -6508,7 +6617,13 @@ impl Builder<'_> {
         let only_bko = globs.is_empty()
             && pool_globs.is_empty()
             && reformat_globs.is_empty()
-            && raw_globs.is_empty();
+            && raw_globs.is_empty()
+            && puppy_globs.is_empty();
+        let only_puppy = globs.is_empty()
+            && pool_globs.is_empty()
+            && reformat_globs.is_empty()
+            && raw_globs.is_empty()
+            && !puppy_globs.is_empty();
         let args_only = only_bko;
         let only_raw = globs.is_empty()
             && pool_globs.is_empty()
@@ -6519,6 +6634,7 @@ impl Builder<'_> {
         globs.extend(pool_globs);
         globs.extend(reformat_globs);
         globs.extend(raw_globs);
+        globs.extend(puppy_globs);
         globs.extend(bko_globs);
         globs.splice(0..0, be_globs);
         // A glob without `!` lets only what some glob lets through: `**`
@@ -6603,7 +6719,9 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_raw {
+                let base = if only_puppy {
+                    "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
+                } else if only_raw {
                     match (
                         self.has_raw_volumes(),
                         crate::rawpart::of_layout(&self.layout.v).is_empty(),
@@ -7121,6 +7239,9 @@ impl Builder<'_> {
         }
         if let Some(th) = super::tinyhat::of(&self.layout.v) {
             return self.tinyhat_boot(&th.clone());
+        }
+        if let Some(pp) = super::puppy::of(&self.layout.v) {
+            return self.puppy_boot(&pp.clone());
         }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
@@ -8017,12 +8138,15 @@ impl Builder<'_> {
     }
 
     /// `atimes_cmd` for this layout (Ubuntu Core's tree is under T/run/mnt,
-    /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat).
+    /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
+    /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
         let keep = if super::snapcore::of(&self.layout.v).is_some() {
             Some("mnt")
         } else if super::tinyhat::of(&self.layout.v).is_some() {
             Some("tinyhat")
+        } else if super::puppy::of(&self.layout.v).is_some() {
+            Some("puppy")
         } else {
             None
         };
@@ -8629,6 +8753,14 @@ impl Builder<'_> {
         Some(
             match self.layout.str_at(&["boot", "initramfs", "generator"]) {
                 Some("prebuilt") => return None,
+                // KaOS: linux's pacman hook remakes both images Limine boots
+                // (KAOS_DRACUT); it picks dracut or mkinitcpio itself, as on
+                // the source.
+                Some("dracut" | "mkinitcpio")
+                    if self.layout.str_at(&["os", "id"]) == Some("kaos") =>
+                {
+                    Cmd::new(&["chroot", t, "sh", "-c", KAOS_DRACUT])
+                }
                 Some("mkinitcpio") => Cmd::new(&["chroot", t, "mkinitcpio", "-P"]),
                 // EndeavourOS with GRUB (eos-dracut) and Garuda
                 // (garuda-dracut-support) both name each initramfs after its

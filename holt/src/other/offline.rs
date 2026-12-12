@@ -75,6 +75,8 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
                     ),
                 );
             }
+            // A Puppy frugal install's ESP keeps its image here too until
+            // crate::puppy::offline says it is one (`drop_esp_images`).
             if !tinyhat {
                 super::esp_image(&src, f, &[], &mut extra);
             }
@@ -160,7 +162,16 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
         return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
     }
-    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
+    // Puppy (crate::puppy): its frugal install's ext4 and the ESP.
+    if fam.is_none() {
+        if let Some(p) = crate::puppy::offline(sys, &disks_json) {
+            // Its ESP is in the backup tree as files: no image of it.
+            let disks_json = drop_esp_images(disks_json, &p.devices);
+            let v = puppy_report(sys, &p, disks_json, (bios, uefi), evidence, generated);
+            return crate::puppy::refusal(&v).map_or(Ok(v), Err);
+        }
+    }
+    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
     let (rootdev, rootfs, _uuid) = root.unwrap_or_default();
     let (id, name) = match fam {
         Family::Redox => ("redox", "Redox"),
@@ -236,6 +247,106 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
                 c.kind == "xfs" && c.label.as_deref() == Some(crate::tinyhat::BOOT_LABEL)
             })
     })
+}
+
+/// DISKS with no `esp_image` (nor `esp_image_too_big`) on the partitions
+/// named in DEVICES (kernel names): those of a Puppy frugal install
+/// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
+/// Every other disk's ESP keeps its image, for load to write back.
+fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
+    for d in &mut disks {
+        for p in d
+            .get_mut("partitions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let ours = p
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| devices.iter().any(|x| x == n));
+            if let (true, Value::Obj(kv)) = (ours, p) {
+                kv.retain(|(k, _)| k != "esp_image" && k != "esp_image_too_big");
+            }
+        }
+    }
+    disks
+}
+
+/// The report of a Puppy frugal install read offline: its os-release made
+/// from DISTRO_SPECS, the ext4 and the ESP as the backup's sources (each
+/// with the read-only mount a backup makes for it), boot.puppy.  No fstab:
+/// Puppy's is empty.  The firmware is UEFI where the ESP has FrugalPup's
+/// shim (`EFI/Puppy/bootx64.efi`), which boots by its NVRAM entry.
+pub(crate) fn puppy_report(
+    sys: &Sys,
+    p: &crate::puppy::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    mut evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| p.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = p.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("version_id", g("VERSION_ID"))
+        .set("variant_id", g("VARIANT_ID"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let shim = p.json.at(&["esp", "shim"]) == Some(&Value::Bool(true));
+    if shim {
+        evidence.push(format!("the ESP: {}", crate::puppy::SHIM));
+    }
+    let (mode, boots) = if shim {
+        let mut b = firmware_of(bios, true).1;
+        b.sort();
+        ("uefi", b)
+    } else {
+        firmware_of(bios, uefi)
+    };
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            p.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "grub")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::puppy::add_to_boot(boot, Some(p));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
 }
 
 /// The firmware a disk boots with as `report` tells it: "uefi" only where

@@ -301,6 +301,23 @@ SOLUS_GLOBS = ["boot/EFI/com.solus-project/kernel-com.solus-project.*", "boot/EF
 # is expected too, as a regular file.
 SOLUS_PRESENT = ["boot/loader/random-seed"]
 
+# KaOS 2026.11's ESP is /boot (docs/design/kaos.md), and load's boot stage
+# installs no Limine: its EFI binary and limine/limine.conf come back with
+# the ESP, and only the NVRAM entry is made; the stage remakes only the two
+# initramfs images (EXPECTED's boot/initramfs-*), by linux's pacman hook.
+# So Limine's binary and its limine.conf, which carries the kernel command
+# line, are held to the baseline's bytes and mtime (content, size, type and
+# mtime; mode and owner are the mount options'; names without regard to
+# case).  The mtime too: nothing writes them, the restore puts the source's
+# back, and load mounts the ESP with the source's tz=/time_offset=
+# (fat_time_option), so vfat's local-time stamps read back the same.  A
+# baseline that lacks either is a failure: the cycle would compare nothing.
+# Not boot/limine.conf, which limine-mkinitcpio-hook's systems remake
+# (EXPECTED).  A KaOS baseline is one with linux's 99-linux.hook and its
+# dracut-install script.
+KAOS_SOURCE = ["usr/share/libalpm/hooks/99-linux.hook", "usr/share/libalpm/scripts/dracut-install"]
+KAOS_KEPT = ["boot/limine/limine.conf", "boot/limine/BOOTX64.EFI"]
+
 # Solus's qol-assist: eopkg's updates leave QOL_TRIGGER, and
 # qol-assist-migration.service runs `qol-assist migrate` at the next boot
 # (usermod -aG input, groupmod on users and wheel) and removes it.  A baseline
@@ -464,11 +481,14 @@ def present_same(a, b):
     return stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
 
 
-def held_ok(label, p, old, new, present):
+def held_ok(label, p, old, new, present, timed=()):
     """Whether a held (kept) path's difference is still all right: a changed
-    one with the same type and bytes, or a SOLUS_PRESENT one still (or now,
-    added at a boot) a regular file."""
+    one with the same type and bytes (and, matching a TIMED pattern, the
+    same mtime), or a SOLUS_PRESENT one still (or now, added at a boot) a
+    regular file."""
     if label == "changed":
+        if any(fnmatch.fnmatch(p, pat) for pat in timed):
+            return kept_same(old[p], new[p]) and old[p][4] == new[p][4]
         return kept_same(old[p], new[p]) or (p in present and present_same(old[p], new[p]))
     return label == "added" and p in present and stat.S_ISREG(int(new[p][0], 8))
 
@@ -1971,6 +1991,13 @@ def compare(old_path, new_path, reformatted=False):
         held = held + SOLUS_KEPT
         n = sum(1 for p in old if any(fnmatch.fnmatch(p, pat) for pat in SOLUS_KEPT))
         print(f"Solus: its ESP at /boot held to the baseline's bytes: {n} paths of EFI/com.solus-project, EFI/BOOT, loader/ and solus-enroll-me.cer")
+    kaos, kaos_lacks = [], []
+    if all(p in old for p in KAOS_SOURCE):
+        kaos = [ci_pattern(p) for p in KAOS_KEPT]
+        held = held + kaos
+        found = sorted(p for p in old if kept(p, kaos))
+        kaos_lacks = [p for p, pat in zip(KAOS_KEPT, kaos) if not any(fnmatch.fnmatch(f, pat) for f in found)]
+        print(f"KaOS: Limine's binary and limine.conf on the ESP at /boot held to the baseline's bytes and mtimes: {' '.join(found) or 'none in the baseline'}")
     qol = QOL_EXPECTED if QOL_TRIGGER in old else []
     if qol:
         print(f"Solus: qol-assist's migrations were pending at the backup ({QOL_TRIGGER}), so the first boot's are expected: "
@@ -2061,8 +2088,9 @@ def compare(old_path, new_path, reformatted=False):
     if gcov:
         print(f"gcov: {gcov} counter files (*.gcda) written by a coverage-built program since the backup: expected")
     bad = [f"Solus: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in lacks]
+    bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present)]
+        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos)
                        and p not in snapper
                        and not (steamos and label == "changed" and p in oc and conf_ok(p, old, new, oc, nc))

@@ -1573,7 +1573,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `keystore_missing`, `zfs_failed`, `command_failed`, `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
-  `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  `puppy_frugal` (no installed root but a Puppy Linux frugal install:
+  read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on

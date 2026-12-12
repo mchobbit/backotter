@@ -72,9 +72,9 @@
 #
 # A stock installer-made system: unlocked at boot by the typed passphrase
 # (systemd-cryptsetup in dracut's initramfs asks behind Plymouth), no key
-# file, no BackShot1 unlock (bs1-adopt adds it afterwards; see
-# docs/design/nobara.md for why its family is A until bs1-luks learns to
-# take rd.luks.options off a GRUB/BLS command line).  The user "tester" in
+# file, no BackShot1 unlock (bs1-adopt adds it afterwards: family S, which
+# takes rd.luks.options off GRUB's BLS command line; docs/design/nobara.md,
+# G1).  The user "tester" in
 # users and wheel, a random password in /root/tester-password; root a random
 # password of its own in /root/root-password (setRootPassword true,
 # doReusePassword false; both mode 600, printed nowhere); the locale
@@ -138,7 +138,7 @@ check_passphrase() {
     (( n >= 8 && n <= 512 )) || die "$1 is $n bytes: 8 to 512, please"
     [[ $(tail -c 1 "$1" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$1 ends with a newline: it must be printf '%s' PASSPHRASE"
     [[ $(tr -dc '\r\n' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a newline or CR in it"
-    ! LC_ALL=C grep -q '[^ -~]' "$1" || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
+    [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
 }
 
 # last_usable SECTORS: doAutopartition's last usable sector on a GPT disk of

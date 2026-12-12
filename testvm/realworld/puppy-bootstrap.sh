@@ -49,9 +49,10 @@
 # avahi-daemon (HOSTNAME.local) and fdisk (sfdisk) from Debian trixie by
 # Puppy's apt, at the versions of the installed openssh-client,
 # libavahi-common3 and util-linux, held as Puppy holds every package; root
-# by key only, the fixed host key; /etc/init.d/rc.firewall-backshot1, run by
-# rc.services right after rc.firewall, opens tcp 22 and udp 5353 and starts
-# sshd and avahi; the host name; delayedrun's first-boot flag (no
+# by key only, the fixed host key; "sshd: ALL" added to /etc/hosts.allow
+# (Debian's sshd checks TCP wrappers); /etc/init.d/rc.firewall-backshot1,
+# run by rc.services right after rc.firewall, opens tcp 22 and udp 5353 and
+# starts sshd and avahi; the host name; delayedrun's first-boot flag (no
 # quicksetup, no welcome).  Needs the stick's wired network (the Debian
 # archive).  Prints BKO-PUPPY-INSTALL-OK.
 
@@ -153,6 +154,19 @@ puppy_boot_nums() {
 
 # hosts_text HOSTNAME: the image's /etc/hosts with HOSTNAME for puppypc.
 hosts_text() { printf '127.0.0.1 localhost %s\n::1 localhost %s\n' "$1" "$1"; }
+
+# hosts_allow_text: /etc/hosts.allow (on stdin) as it was, plus "sshd: ALL"
+# unless it has that line.  Debian's sshd checks TCP wrappers (libwrap,
+# daemon name sshd) and Puppy's policy (hosts.deny ALL: ALL, hosts.allow
+# ALL: LOCAL) refuses every network client; hosts.deny stays as it is.
+hosts_allow_text() {
+    local f
+    f=$(cat; echo .)
+    f=${f%.}
+    printf '%s' "$f"
+    [[ -z $f || $f == *$'\n' ]] || echo
+    grep -qx 'sshd: ALL' <<<"$f" || echo 'sshd: ALL'
+}
 
 # sshd_conf_text: BackShot1's drop-in.
 sshd_conf_text() {
@@ -407,13 +421,14 @@ grep -q 'for service_script in /etc/init.d/\*' "$R/etc/rc.d/rc.services" || die 
 [[ -x $R/etc/init.d/rc.firewall ]] || die "the image has no executable /etc/init.d/rc.firewall"
 [[ $(cat "$R/etc/hostname") == puppypc ]] || die "the image's /etc/hostname isn't puppypc"
 # Files written below from outside the root: none may be a link out of it.
-for f in etc/hostname etc/hosts etc/resolv.conf root/.ssh etc/ssh etc/init.d/rc.firewall-backshot1 \
+for f in etc/hostname etc/hosts etc/hosts.allow etc/resolv.conf root/.ssh etc/ssh etc/init.d/rc.firewall-backshot1 \
     var/local/delayedrun_firstboot_flag usr/sbin/policy-rc.d; do
     [[ ! -L $R/$f ]] || die "the image's /$f is a link to $(readlink "$R/$f")"
 done
 [[ ! -e $R/usr/sbin/policy-rc.d && ! -e $R/etc/init.d/rc.firewall-backshot1 ]] ||
     die "the image already has /usr/sbin/policy-rc.d or /etc/init.d/rc.firewall-backshot1"
 [[ -f $R/etc/resolv.conf ]] || die "the image's /etc/resolv.conf isn't a file"
+[[ -f $R/etc/hosts.allow ]] || die "the image's /etc/hosts.allow isn't a file"
 # Its own /dev (a tmpfs with the nodes apt and dpkg use), /proc, and tmpfs
 # where nothing should reach the save layer: /run, /tmp, apt's lists and
 # cache, man-db's index.
@@ -497,6 +512,15 @@ in_root /usr/sbin/sshd -t || die "sshd -t refuses the configuration"
 in_root /usr/sbin/sshd -T >"$W/sshd-T.txt" 2>&1 || true
 grep -qxE 'permitrootlogin (without-password|prohibit-password)' "$W/sshd-T.txt" &&
     grep -qx 'passwordauthentication no' "$W/sshd-T.txt" || die "sshd -T: root isn't key-only"
+# TCP wrappers: sshd from the network, Puppy's own lines kept, hosts.deny
+# untouched (written through the overlay, so the save layer has it).
+hosts_allow_text <"$R/etc/hosts.allow" >"$W/hosts.allow"
+cat "$W/hosts.allow" >"$R/etc/hosts.allow"
+grep -qx 'sshd: ALL' "$R/etc/hosts.allow" || die "/etc/hosts.allow has no \"sshd: ALL\""
+if in_root sh -c 'command -v tcpdmatch' >/dev/null; then
+    tcpd_out=$(in_root tcpdmatch sshd 192.0.2.1 2>&1 || true)
+    grep -qE '^access: +granted' <<<"$tcpd_out" || { echo "$tcpd_out" >&2; die "tcpdmatch: TCP wrappers refuse sshd to 192.0.2.1"; }
+fi
 echo "$HOST" >"$R/etc/hostname"
 hosts_text "$HOST" >"$R/etc/hosts"
 start_script_text >"$R/etc/init.d/rc.firewall-backshot1"

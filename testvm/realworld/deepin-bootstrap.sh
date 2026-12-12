@@ -146,7 +146,7 @@ check_passphrase() {
     local f=$1
     [[ -s $f ]] || die "--luks needs the passphrase in $f (printf '%s' PASSPHRASE, no final newline)"
     [[ $(tail -c 1 "$f" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$f ends with a newline: BackShot1's passphrase file has none (printf '%s')"
-    ! LC_ALL=C grep -q '[^ -~]' "$f" || die "$f has a character that isn't printable ASCII: usec-askpass's prompt couldn't take it typed"
+    [[ $(LC_ALL=C tr -d ' -~' <"$f" | wc -c | tr -d ' ') == 0 ]] || die "$f has a character that isn't printable ASCII: usec-askpass's prompt couldn't take it typed"
     ! grep -q "'" "$f" || die "$f has a ': deepin-installer-parted runs echo '<passphrase>' | cryptsetup, which a ' breaks"
 }
 

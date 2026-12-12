@@ -20,6 +20,7 @@ check.  Everything here runs on bash 3.2."""
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -87,7 +88,8 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 FUNCTIONS = ["die", "check_passphrase", "swap_bytes", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "openswap_text", "xorg_keyboard_text",
              "default_keyboard_text", "vconsole_rewrite", "grub_cmdline", "grub_default_params",
-             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off"]
+             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "hosts_text", "lightdm_autologin_off",
+             "user_pw_field", "hash_kind"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -256,8 +258,16 @@ class Pins(unittest.TestCase):
         self.assertIn("chpasswd -c YESCRYPT", TEXT)
         self.assertIn("'--filter=-x trusted.overlay.*' --exclude /proc/ --exclude /sys/ --exclude /dev/", TEXT)
         # The mount module's swap goes on before the root mount (and so into
-        # /proc/swaps, where cryptroot's hook finds the resume device).
-        self.assertLess(TEXT.index('live swapon "/dev/mapper/$SWAP_MAP"'), TEXT.index('mount -t ext4 -o defaults "/dev/mapper/$ROOT_MAP" "$T"'))
+        # /proc/swaps, where cryptroot's hook finds the resume device).  It
+        # runs from the rescue's own root, as the installer's runs in the live
+        # session's: /proc/swaps names it by its path from the namespace's
+        # root, so a swapon chrooted into the live root would show
+        # /run/bko-linuxlite/live/dev/dm-N to the target, which the hook's
+        # ^/dev/ skips (the first rehearsal's initramfs lost the swap's line).
+        on = 'if [[ -n $SWAP_MAP ]]; then swapon "/dev/mapper/$SWAP_MAP"; fi'
+        self.assertIn(on, TEXT)
+        self.assertLess(TEXT.index(on), TEXT.index('mount -t ext4 -o defaults "/dev/mapper/$ROOT_MAP" "$T"'))
+        self.assertNotRegex(TEXT, r"(?m)^[^#]*\blive swapon\b")
         # No efivarfs in the target: a sysfs of its own.
         self.assertIn('mount -t sysfs sys "$T/sys"', TEXT)
         self.assertNotIn("efivarfs \"$T", TEXT)
@@ -275,6 +285,23 @@ class Pins(unittest.TestCase):
                  "# --- shellprocess ---", "# --- BackShot1's SSH"]
         where = [TEXT.index(m) for m in marks]
         self.assertEqual(where, sorted(where))
+
+    def test_resume_device_checked_as_cryptroot_reads_it(self):
+        # get_resume_devno's RESUME=auto line in Linux Lite 8.2's
+        # /usr/share/initramfs-tools/hooks/cryptroot (cryptsetup-initramfs),
+        # run in the target before update-initramfs: its answer must be the
+        # claimed swap's /dev/dm-N.
+        hook = "grep ^/dev/ /proc/swaps | sort -rnk3 | head -n 1 | cut -d \" \" -f 1"
+        self.assertIn(f"resume_dev=$(in_root sh -c '{hook}')", TEXT)
+        self.assertIn('swap_dev=$(realpath "/dev/mapper/$SWAP_MAP")', TEXT)
+        self.assertIn('[[ $resume_dev == "$swap_dev" ]] ||', TEXT)
+        self.assertLess(TEXT.index("resume_dev=$(in_root"), TEXT.index("in_root update-initramfs -k all -c -t"))
+        # And after: the swap's line in the initramfs's cryptroot/crypttab,
+        # as the installer's has it.
+        self.assertIn("die \"the initramfs's cryptroot/crypttab has no line for the swap $SWAP_MAP (the installer's has it, as the resume device)\"", TEXT)
+        # The rescue's own swaps go off first, before the claimed swap's on.
+        self.assertLess(TEXT.index('host_swaps_off "$PROC_SWAPS"'), TEXT.index('swapon "/dev/mapper/$SWAP_MAP"; fi'))
+        self.assertIn('ROOT_MAP="" SWAP_MAP="" HOST_SWAPS=() PROC_SWAPS=/proc/swaps\n', TEXT)
 
     def test_exit_trap_held_to_the_end(self):
         # The success path keeps cleanup() armed until the last line, so a
@@ -668,6 +695,73 @@ class Lightdm(Base):
         self.assertFalse(set_autologin_py("a=1\n[Seat:*]").startswith("[Seat:*]"))
 
 
+# Linux Lite 8.2's image: no /etc/shadow, every passwd line "x"; useradd
+# then puts "!" in passwd and chpasswd (as the installer's usermod -p) the hash.
+HASH = "$y$j9T$saltsaltsaltsaltsalt0$hashhashhashhashhashhashhashhashhashhashhas"
+
+
+class Passwords(Base):
+    def root(self, passwd, shadow=None):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.mkdir(os.path.join(d, "etc"))
+        Path(d, "etc", "passwd").write_text(passwd)
+        if shadow is not None:
+            Path(d, "etc", "shadow").write_text(shadow)
+        return d
+
+    def field(self, root, user="tester"):
+        return self.out(f"user_pw_field {shlex.quote(root)} {user}").rstrip("\n")
+
+    def test_hash_in_passwd_without_shadow(self):
+        d = self.root(f"root:x:0:0:root:/root:/bin/bash\ntester:{HASH}:1000:1000:tester:/home/tester:/bin/bash\n")
+        self.assertEqual(self.field(d), HASH)
+        self.assertEqual(self.field(d, "root"), "x")
+        self.assertEqual(self.field(d, "nobody"), "")
+        d = self.root("tester:!:1000:1000:tester:/home/tester:/bin/bash\n")
+        self.assertEqual(self.field(d), "!")
+
+    def test_shadow_when_passwd_says_x(self):
+        d = self.root("root:x:0:0::/root:/bin/bash\ntester:x:1000:1000::/home/tester:/bin/bash\n",
+                      f"root:*:20000:0:99999:7:::\ntester:{HASH}:20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), HASH)
+        self.assertEqual(self.field(d, "root"), "*")
+        # A shadow line with an empty field is empty, not passwd's "x".
+        d = self.root("tester:x:1000:1000::/home/tester:/bin/bash\n", "tester::20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), "")
+        # No shadow line: passwd's "x" stays.
+        d = self.root("tester:x:1000:1000::/home/tester:/bin/bash\n", "root:*:20000:0:99999:7:::\n")
+        self.assertEqual(self.field(d), "x")
+
+    def test_hash_kind(self):
+        for f, want in ((HASH, "$y$j9T$"), ("$6$salt$hash", "$6$"), ("$y$$", "$y$$"), ("!", "!"), ("!!", "!!"),
+                        ("*", "*"), ("", "empty"), ("x", "x"), ("!" + HASH, "!$y$j9T$"), ("!x", "!x"),
+                        ("plaintext", "an unrecognised field"), ("$nodollar", "an unrecognised field")):
+            got = self.out(f"hash_kind {shlex.quote(f)}")
+            self.assertEqual(got, want + "\n", f)
+            self.assertNotIn("salt", got)
+
+    def test_check_reads_the_files_not_nss(self):
+        self.assertIn("chpasswd -c YESCRYPT", TEXT)
+        self.assertNotRegex(TEXT, r"(?m)^[^#]*getent shadow")
+        self.assertIn('hash=$(user_pw_field "$T" "$USERNAME")', TEXT)
+        self.assertIn("[[ $hash == '$y$j9T$'* ]] ||", TEXT)
+        self.assertIn('$(hash_kind "$hash")', TEXT)
+        # The password only on chpasswd's stdin, never printed.
+        users = TEXT[TEXT.index("# --- users ---"):TEXT.index("# --- displaymanager ---")]
+        for line in users.splitlines():
+            if re.search(r"\$pw\b", line) and not line.lstrip().startswith("#"):
+                self.assertTrue(re.search(r'^pw=|>"\$T/root/tester-password"$|\| in_root chpasswd -c YESCRYPT$|^unset pw$',
+                                          line.strip()), line)
+        # The hash itself only tested, and named in a message by hash_kind.
+        rest = users.replace("[[ $hash == ", "").replace('$(hash_kind "$hash")', "")
+        self.assertNotRegex(rest, r"\$\{?hash\b")
+        # The rehearsal: passwd's field, shadow's only for an "x" with a line.
+        self.assertNotIn("getent shadow tester | cut", QTEXT)
+        self.assertIn('case $(pwf tester) in "\\$y\\$j9T\\$"*)', QTEXT)
+        self.assertIn('case $(pwf root) in x|"!"*|"*"*)', QTEXT)
+
+
 class Passphrase(Base):
     def check(self, data):
         with tempfile.NamedTemporaryFile("wb", delete=False) as f:
@@ -684,11 +778,111 @@ class Passphrase(Base):
     def test_bad(self):
         for p, want in ((b"short", "8 to 512"), (b"x" * 513, "8 to 512"), (b"abcdefgh\n", "ends with a newline"),
                         (b"abcd\nefgh", "newline or CR"), (b"abcd\refgh", "newline or CR"),
-                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII")):
+                        ("abcdéfgh".encode(), "printable ASCII"), (b"abcd\tefgh", "printable ASCII"),
+                        (b"abcd\x00efgh", "printable ASCII")):
             rc, out = self.check(p)
             self.assertEqual(rc, 1, p)
             self.assertIn(want, out)
             self.assertNotIn(p.decode("latin-1"), out.replace("linuxlite-bootstrap:", ""))
+
+
+class HostSwaps(unittest.TestCase):
+    """The rescue's own swaps, off while the script installs and on again
+    after, with stand-ins for systemctl, systemd-escape, swapoff and swapon.
+    zram-generator's systemd-zram-setup@zram0.service is BindsTo=
+    dev-zram0.swap, so a bare swapoff of zram0 resets the device and a bare
+    swapon then fails ("read swap header failed", the first rehearsal): a
+    unit's swap goes off and on through systemctl."""
+
+    HEAD = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+
+    def swaps(self, *entries):
+        return self.HEAD + "".join(f"{d:<40}partition\t4018552\t\t0\t\t{p}\n" for d, p in entries)
+
+    def run_sh(self, before, after, body, units=(), fail="", path=None):
+        """before: /proc/swaps when the swaps go off; after: when they come
+        back; units: the active swap units; fail: a systemctl verb that fails.
+        Returns rc, stdout, stderr, the commands run."""
+        t = Path(tempfile.mkdtemp(prefix="ll-swaps-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "before").write_text(before)
+        (t / "after").write_text(after)
+        log = t / "log"
+        log.write_text("")
+        stubs = (f"LOG={log}\n"
+                 "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; }\n"
+                 "swapon() { echo \"swapon $*\" >>\"$LOG\"; }\n")
+        if path is None:
+            stubs += ("systemd-escape() { [ \"$1 $2\" = '-p --suffix=swap' ] || return 1; local p=${3#/}; "
+                      "printf '%s.swap\\n' \"${p//\\//-}\"; }\n"
+                      "systemctl() { case $1 in show) [ \"$2 $3\" = '--property=ActiveState --value' ] || return 1; "
+                      f"case ' {' '.join(units)} ' in *\" $4 \"*) echo active ;; *) echo inactive ;; esac ;; "
+                      f"{fail or 'no-such-verb'}) echo \"systemctl $*\" >>\"$LOG\"; return 1 ;; "
+                      "*) echo \"systemctl $*\" >>\"$LOG\" ;; esac; }\n")
+        script = ("set -euo pipefail\nHOST_SWAPS=()\n" + function("die") + function("swap_unit") +
+                  function("host_swaps_off") + function("host_swaps_back") + stubs +
+                  f"PROC_SWAPS={t}/after\n" + body.replace("BEFORE", f"{t}/before"))
+        env = None
+        if path is not None:
+            # No systemd at all: only the tools the functions need.
+            (t / "bin").mkdir()
+            for tool in ("tail", "awk"):
+                os.symlink(shutil.which(tool), t / "bin" / tool)
+            env = {"PATH": str(t / "bin")}
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30, env=env)
+        return r.returncode, r.stdout, r.stderr, log.read_text().splitlines()
+
+    def test_zram_unit_off_and_on_through_systemctl(self):
+        zram = self.swaps(("/dev/zram0", 100))
+        rc, out, err, cmds = self.run_sh(zram, zram, 'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
+                                         'host_swaps_back\necho "left: ${#HOST_SWAPS[@]}"\n', units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap"])
+        self.assertEqual(out.splitlines(), [
+            "the rescue's swap /dev/zram0 is off until the end (priority 100, dev-zram0.swap)",
+            "</dev/zram0 100 dev-zram0.swap>", "left: 0"])
+
+    def test_bare_swaps_by_swapoff_and_swapon(self):
+        # No unit holds them: swapoff, then swapon with the priority it had
+        # (none for the kernel's own negative count).
+        before = self.swaps(("/dev/sdb2", 5), ("/swapfile", -2))
+        after = self.swaps(("/dev/sdb2", 5), ("/swapfile", -3))
+        rc, out, err, cmds = self.run_sh(before, after, "host_swaps_off BEFORE\nhost_swaps_back\n")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(cmds, ["swapoff /dev/sdb2", "swapoff /swapfile", "swapon -p 5 /dev/sdb2", "swapon /swapfile"])
+        self.assertIn("the rescue's swap /dev/sdb2 is off until the end (priority 5)\n", out)
+
+    def test_no_systemd(self):
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)), self.swaps(("/dev/zram0", 100)),
+                                         "host_swaps_off BEFORE\nhost_swaps_back\n", path="bare")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(cmds, ["swapoff /dev/zram0", "swapon -p 100 /dev/zram0"])
+
+    def test_back_only_warns(self):
+        zram = self.swaps(("/dev/zram0", 100))
+        body = "host_swaps_off BEFORE\nhost_swaps_back\necho done\n"
+        rc, out, err, _ = self.run_sh(zram, self.HEAD, body, units=["dev-zram0.swap"])
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
+        self.assertIn("the rescue's swap /dev/zram0 isn't on again", err)
+        rc, out, err, _ = self.run_sh(zram, self.swaps(("/dev/zram0", 50)), body, units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("the rescue's swap /dev/zram0 is on again with priority 50, not 100", err)
+        rc, out, err, _ = self.run_sh(zram, self.HEAD, body, units=["dev-zram0.swap"], fail="start")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("couldn't start dev-zram0.swap (/dev/zram0) again", err)
+
+    def test_off_stops_when_a_swap_stays_on(self):
+        zram = self.swaps(("/dev/zram0", 100))
+        rc, out, err, _ = self.run_sh(zram, zram, "host_swaps_off BEFORE\necho past\n", units=["dev-zram0.swap"], fail="stop")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("past", out)
+        self.assertIn("couldn't stop the rescue's swap /dev/zram0 (dev-zram0.swap)", err)
+
+    def test_cleanup_and_the_end_bring_them_back(self):
+        self.assertIn("host_swaps_back", function("cleanup"))
+        self.assertEqual(TEXT.count('host_swaps_off "$PROC_SWAPS"'), 1)
 
 
 class Scripts(unittest.TestCase):

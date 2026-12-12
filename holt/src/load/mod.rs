@@ -34,6 +34,7 @@ pub mod mkinitrd_rh;
 pub mod open;
 pub mod ostree;
 pub mod plan;
+pub mod puppy;
 pub mod qubes;
 pub mod rawlist;
 pub mod rawvol;

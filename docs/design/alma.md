@@ -91,19 +91,30 @@ code as that button, under AlmaLinux's profile (rhel.conf: xfs; `/` up to
 |---|---|---|---|
 | p1 | ESP, vfat | 600 MiB | /boot/efi |
 | p2 | xfs | 2 GiB | /boot |
-| p3 | LUKS2 → luks-UUID → VG almalinux | rest | |
+| p3 | LUKS2 → luks-UUID → VG almalinux_HOST | rest | |
 | | LV root, xfs | ≤ 70 GiB | / |
 | | LV home, xfs | rest | /home |
 | | LV swap | RAM-sized | swap |
 
 The rest is what Anaconda writes on its own:
 
-- `/etc/crypttab` is `luks-UUID UUID=UUID none discard`.
+- The VG is `almalinux_HOST`: autopart names it after the product and the
+  host name (blivet's `suggest_container_name`), so `almalinux_thinkpad` on
+  the Thinkpad and `almalinux_almatest` in the QEMU rehearsal.
+- `/etc/crypttab` is `luks-UUID UUID=UUID none
+  discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-UUID`
+  (the last option is for kdump).
 - GRUB2 with BLS entries; shim; `\EFI\almalinux\shimx64.efi` in NVRAM.
-- `rd.luks.uuid=luks-UUID rd.lvm.lv=almalinux/root rd.lvm.lv=almalinux/swap`
-  on the kernel's command line.
+- `resume=UUID=SWAP-UUID rd.lvm.lv=almalinux_HOST/root rd.luks.uuid=luks-UUID
+  rd.lvm.lv=almalinux_HOST/swap` on the kernel's command line.
 - dracut with systemd; Plymouth asks for the passphrase.
 - SELinux enforcing; kdump as Anaconda leaves it.
+- mcelog is installed and enabled. On an AMD CPU (family 0x17 and later)
+  EL's mcelog refuses to run (it points to `edac_mce_amd`), so
+  `mcelog.service` fails at every boot. BackShot1's failed-unit baseline
+  absorbs it. The Thinkpad's CPU vendor decides whether it shows there. The
+  QEMU rehearsal passes the host's CPU (`-cpu host`); on an AuthenticAMD host
+  its failed-unit check excuses `mcelog.service`, and only that unit.
 
 ### What is not the installer's
 

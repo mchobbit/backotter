@@ -103,6 +103,10 @@ Into it:
    (`sshd_config.d/10-backshot1.conf`; root's stock password is public).
    It uses the fixed host key, plus `ssh-keygen -A`. `sshd -t` and
    `sshd -T` are checked in the chroot.
+   - `sshd: ALL` is added to `/etc/hosts.allow`. Debian's sshd checks TCP
+     wrappers, and Puppy's `hosts.deny` (`ALL: ALL`) with `hosts.allow`
+     (`ALL: LOCAL`) refused every network client (the first rehearsal).
+     Puppy's lines and `hosts.deny` are kept.
 3. **The start script.** Puppy runs busybox init: `rc.services` starts every
    executable `/etc/init.d/*` in glob order, one at a time, skipping any
    script that names `dbus-daemon`. The script writes
@@ -149,13 +153,19 @@ Secure Boot build with an empty store. It boots four times:
    - sshd and avahi are running, the two rules are open, and the policy is
      still DROP;
    - `sshd -T`;
+   - `hosts.allow` has `sshd: ALL`, and `hosts.deny` is still `ALL: ALL`;
    - the util-linux tools;
    - the packages are held;
    - a marker is written, then the guest powers off with Puppy's own
      `poweroff`.
 3. **puppy-drive:** with the drive attached. Checks that the marker
-   survived, that Puppy mounts mybig512's XFS, and that BackShot1's scripts
-   stage on it and parse in Puppy's bash.
+   survived, that Puppy mounts mybig512's XFS, that BackShot1's scripts
+   stage on it, that Puppy's python3 runs (bs1-manifest needs it), and that
+   each staged script parses in what its first line names: python3
+   (`ast.parse`, no `.pyc` written) for the python3 scripts and
+   `ostree_paths.py`, `sh -n` for `#!/bin/sh` (`bash -n` for bs1-adopt,
+   which re-execs itself in bash), `bash -n` for `#!/bin/bash` and the
+   sourced bs1-common and bs1-luks; any other `#!` fails.
 4. **puppy-fallback:** with a fresh variable store. Checks that the
    removable path boots it.
 
@@ -176,6 +186,31 @@ It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
 `BS1_HOST` (default `thinkpad.local`), so pass the matching host name.
 
 ## What bko-holt and BackShot1 still need (not built)
+
+Items 1 to 6 are built in bko-holt (2026-12-11, unit and scenario tests
+only; nothing has run on a Puppy disk yet): `holt/src/puppy.rs` (dump:
+PUPSTATE live, the frugal directory offline, boot.puppy, the two roots as
+backup sources) and `holt/src/load/puppy.rs` (the mounts, `--new-uuids`
+refused, `work/` restored empty, the boot stage's check and NVRAM entry,
+whose old "Puppy Linux" entries `efi-dedupe --label` deletes). PUPMODE 13
+is refused live: nothing on disk says when Puppy last saved. The stick's
+`source open` refuses a frugal install (`puppy_frugal`) and points at
+`dump --disk`: there is no root to chroot the dump into. Items 7 and 8
+remain.
+
+Review fixes (2026-12-11):
+
+- A live dump makes no directory and no mount. Puppy's `/run`, so
+  `/run/bko-holt`, is a directory of the save layer, not a tmpfs. The dump
+  reads the ESP with its own FAT reader and the ext4 where Puppy has it. If
+  the ext4 isn't at `/initrd/mnt/dev_save`, it refuses rather than mount it.
+  `--keep-luks-header` needs `--luks-header-dir` there.
+- An ext4 that is another system's installed root (`/etc/fstab` and an
+  os-release, as `source open` tells a root) is refused even if it holds a
+  frugal directory, live and offline (`installed_root`).
+- `dump --disk` keeps every ESP's `esp_image`. Only the ESP of the disk
+  `puppy::offline` identifies as Puppy loses it, since that ESP is in the
+  tree as files.
 
 1. **Detection and support.** bko-holt refuses Puppy today:
    - it has no SUPPORTED row (`osrel.rs`);
@@ -204,6 +239,10 @@ It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
    always consistent on disk.
 7. **BackShot1 scripts:**
    - `is_puppy` (PUPSTATE);
+   - mounts off the save layer: `TREE` (`/run/bs1-src`) and `RO_MOUNTS`
+     (`/run/bs1-ro`, where the ESP's hint path `/run/puppy/esp` lands) are
+     under Puppy's persistent `/run`. Mount a private tmpfs there first and
+     remove it after, or they end up in the save folder and its backup;
    - skip the root-on-disk checks (`bs1-backup`, `bs1-verify`,
      `bs1-common`);
    - coverage from the layout, with the ESP mounted;

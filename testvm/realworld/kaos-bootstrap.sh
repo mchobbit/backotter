@@ -48,11 +48,23 @@
 # Limine Bootloader", loader \limine\BOOTX64.EFI: no EFI/BOOT fallback) and
 # writes /boot/limine/limine.conf, its kernel command line "quiet
 # cryptdevice=UUID=<U>:luks-<U> root=/dev/mapper/luks-<U>
-# resume=/dev/mapper/luks-<U> rw" (dracut opens the volume through crypttab;
-# cryptdevice= is mkinitcpio's and nothing reads it).
+# resume=/dev/mapper/luks-<U> rw" (cryptdevice= is mkinitcpio's and nothing
+# reads it).  That system does not boot: dracut without its systemd module
+# starts cryptroot-ask only from rd.luks.uuid= (or rd.auto), --no-hostonly-
+# cmdline keeps rd.luks.uuid out of both images and limine.conf has none, so
+# no passphrase is asked and dracut gives up after rd.retry ("Could not boot",
+# docs/design/kaos.md "The stock install does not unlock").
 #
-# A stock installer-made system: unlocked at boot by the passphrase typed at
-# dracut's prompt, no key file, nothing of BackShot1's in its unlock.  The
+# The one deviation from the installer in the installed system (the user's
+# decision, 2026-12-12, docs/design/kaos.md "The stock install does not
+# unlock"): limine.conf's two entries (normal and fallback) get
+# " rd.luks.uuid=luks-<U>" after the installer's "rw", so that dracut's crypt
+# module queues cryptroot-ask and asks for the passphrase (proved to boot on
+# rehearsal 5's disk).  Everything else on the line is the installer's.
+#
+# An installer-made system otherwise: unlocked at boot by the passphrase
+# typed at dracut's prompt, no key file, nothing of BackShot1's in its
+# unlock.  The
 # user "tester" (usersq.conf's defaultGroups, groups it lacks made by
 # groupadd), its password and root's (setRootPassword true, not reused) random,
 # in /root/tester-password and /root/root-password (mode 600, printed
@@ -87,7 +99,9 @@
 # Xorg.0.log as naming no wacom, the live resolv.conf by the stick's, the
 # ISO's label for userkf5's blkid, the session log by a note); passwords are
 # hashed by chpasswd (yescrypt, as libxcrypt's crypt_gensalt default) rather
-# than usermod -p; limine.conf is written before the NVRAM entry, and before
+# than usermod -p; limine.conf has rd.luks.uuid= (above), is checked to the
+# byte before the erase (on a made-up UUID) and after, and is written before
+# the NVRAM entry, and before
 # it is made the firmware entries labelled "KaOS with Limine Bootloader" or
 # naming one of the erased disk's old partitions are deleted (a test machine
 # is reinstalled again and again; NVRAM is small).
@@ -137,7 +151,7 @@ check_passphrase() {
     (( n >= 8 && n <= 512 )) || die "$1 is $n bytes: 8 to 512, please"
     [[ $(tail -c 1 "$1" | od -An -tx1 | tr -d ' ') != 0a ]] || die "$1 ends with a newline: it must be printf '%s' PASSPHRASE"
     [[ $(tr -dc '\r\n' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a newline or CR in it"
-    ! LC_ALL=C grep -q '[^ -~]' "$1" || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
+    [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: it must be typeable at the boot prompt"
 }
 
 # layout_sfdisk SECTOR_BYTES: the partition table, as sfdisk input: the ESP
@@ -164,7 +178,7 @@ disk_ssd() {
     if [[ -f $1/$2/queue/rotational && $(cat "$1/$2/queue/rotational") == 0 ]]; then echo yes; else echo no; fi
 }
 # mount_options FS: mount.conf's mountOptions (no ssdOptions or hddOptions
-# anywhere): the ESP is "efi"; anything without an entry (xfs, vfat
+# keys outside comments): the ESP is "efi"; anything without an entry (xfs, vfat
 # elsewhere) takes "default".
 mount_options() {
     case $1 in
@@ -250,18 +264,44 @@ limine_disk_part() {
     printf '%s %s\n' "$disk" "$p"
 }
 
-# limine_conf_text CMDLINE: the limine module's limine.conf (create_conf's
-# lines in KaOS/calamares eae8e6e), for CMDLINE (limine_cmdline's).
+# limine_conf_text CMDLINE [EXTRA]: the limine module's limine.conf
+# (create_conf's lines in KaOS/calamares eae8e6e), for CMDLINE
+# (limine_cmdline's); EXTRA, if given, after each entry's "rw".
 limine_conf_text() {
     printf '%s\n' "timeout 10" "default_entry: 1" "interface_branding_colour: c6a0f6" "interface_help_colour: c6a0f6" \
         "interface_help_colour_bright: c6a0f6" "remember_last_entry: yes" "term_background: CC000000" \
         "term_foreground: FFFFFF" "term_margin: 100" "wallpaper: boot():/limine/wallpaper.jpg" "" \
         "/KaOS 2026.11" "    comment: KaOS GNU/Linux, with Linux kernel" "    protocol: linux" \
         "    kernel_path: boot():/vmlinuz-linux" "    module_path: boot():/initramfs-linux.img" \
-        "    kernel_cmdline: $1 rw" "" \
+        "    kernel_cmdline: $1 rw${2:+ $2}" "" \
         "/KaOS 2026.11 Fallback" "    comment: KaOS GNU/Linux, with Linux kernel, fallback" "    protocol: linux" \
         "    kernel_path: boot():/vmlinuz-linux" "    module_path: boot():/initramfs-linux-fallback.img" \
-        "    kernel_cmdline: $1 rw"
+        "    kernel_cmdline: $1 rw${2:+ $2}"
+}
+
+# limine_rd_luks FILE LUKS_UUID: not the installer's (the user's decision,
+# 2026-12-12; the header): " rd.luks.uuid=luks-LUKS_UUID" added, in place, to
+# the end of each "    kernel_cmdline: " line of the limine.conf FILE that
+# lacks it.  There must be two such lines (the normal and the fallback
+# entry), each naming root=/dev/mapper/luks-LUKS_UUID and each either ending
+# in the installer's " rw" or carrying the token already (run again, it
+# changes nothing); otherwise FILE is left as it was and the run stops.
+limine_rd_luks() {
+    local f=$1 err
+    err=$(awk -v tok="rd.luks.uuid=luks-$2" -v root="root=/dev/mapper/luks-$2" '
+        /^    kernel_cmdline: / {
+            n++
+            if (!index($0 " ", " " root " ")) { bad = bad "; entry " n " has no " root }
+            else if (index($0 " ", " " tok " ")) { }
+            else if ($0 ~ / rw$/) { $0 = $0 " " tok }
+            else { bad = bad "; entry " n " does not end in \" rw\"" }
+        }
+        { print }
+        END {
+            if (n != 2) bad = bad "; " n + 0 " kernel_cmdline lines, not 2 (normal and fallback)"
+            if (bad != "") { print substr(bad, 3) >"/dev/stderr"; exit 1 }
+        }' "$f" 2>&1 >"$f.rd-luks") || { rm -f "$f.rd-luks"; die "can't add rd.luks.uuid= to $f: $err"; }
+    mv -f "$f.rd-luks" "$f"
 }
 
 # limine_conf_py MODULE CMDLINE PYTHON...: the limine.conf MODULE (the ISO's
@@ -346,10 +386,18 @@ yaml_list() {
         inl && /^[ \t]+- / { v = $0; sub(/^[ \t]+- [ \t]*/, "", v); sub(/[ \t]+#.*$/, "", v); gsub(/^["\047]|["\047]$/, "", v); print v }' "$1"
 }
 
+# yaml_mentions FILE ERE: true when ERE matches a line of FILE's YAML
+# outside its comments (a comment line, or a trailing " #..."): the stock
+# configs explain unused keys in comments.
+yaml_mentions() {
+    awk -v re="$2" '/^[ \t]*#/ { next } { sub(/[ \t]+#.*$/, "") } $0 ~ re { f = 1 } END { exit !f }' "$1"
+}
+
 # mount_conf_options MOUNT_CONF: "FILESYSTEM OPTIONS" for each of
 # mountOptions' entries, OPTIONS comma-joined.
 mount_conf_options() {
     awk '/^[ \t]*#/ { next }
+         { sub(/[ \t]+#.*$/, "") }
          /^[^ \t]/ { inm = ($0 ~ /^mountOptions:/); next }
          inm && /filesystem:/ { fs = $0; sub(/.*filesystem:[ \t]*/, "", fs); gsub(/["\047 \t]/, "", fs) }
          inm && /^[ \t]+(- )?options:/ { o = $0; sub(/.*options:[ \t]*/, "", o); gsub(/[][ \t"\047]/, "", o); print fs, o }' "$1"
@@ -470,12 +518,45 @@ builtin_module() {
     grep -qE "(^|/)$re\.ko$" "$1"
 }
 
+# initramfs_lacks LIST MODS CRYPTTAB MAP UUID MODULES_BUILTIN MODULE...: what
+# a boot of the LUKS root MAP (UUID) needs that an image lacks, one per line,
+# nothing when it has it all.  LIST is `lsinitrd IMG` (cpio -tv's lines: the
+# mode, owner, size and date first, the path, with no leading /, last), MODS
+# `lsinitrd -m IMG`, CRYPTTAB `lsinitrd -f etc/crypttab IMG`.  The
+# host-only image's crypttab is dracut's: 70crypt keeps the host's LUKS
+# entries and writes UUID= as /dev/disk/by-uuid/; the --no-hostonly one
+# keeps the installer's file.  Modules built in (MODULES_BUILTIN) need no .ko.
+initramfs_lacks() {
+    local list=$1 mods=$2 itab=$3 map=$4 uuid=$5 builtin=$6 m re
+    shift 6
+    grep -qx crypt <<<"$mods" || echo "dracut's crypt module"
+    grep -qE '(^|[[:space:]])/?usr/s?bin/cryptsetup$' <<<"$list" || echo cryptsetup
+    grep -qE "^${map}[[:space:]]+(UUID=|/dev/disk/by-uuid/)${uuid}[[:space:]]+none([[:space:]]|\$)" <<<"$itab" ||
+        echo "the installer's crypttab entry"
+    for m in "$@"; do
+        builtin_module "$builtin" "$m" && continue
+        re=${m//_/[-_]}
+        grep -qE "/$re\.ko(\.[a-z]+)?$" <<<"$list" || echo "$m.ko"
+    done
+    return 0
+}
+
 # dinit_service ROOT NAME...: the first NAME ROOT has a dinit service for.
 dinit_service() {
     local r=$1 n
     shift
     for n in "$@"; do [[ -f $r/etc/dinit.d/$n || -f $r/usr/lib/dinit.d/$n ]] && { echo "$n"; return 0; }; done
     return 1
+}
+
+# sshd_option KEYWORD <SSHD_T: the value(s) `sshd -T` prints for KEYWORD,
+# one a line, lower-cased.  The keyword is matched in any case: KaOS's
+# OpenSSH 10.6p2 prints it as sshd_config spells it ("PermitRootLogin
+# prohibit-password"), where older ones print it lower-cased.  A CR is
+# dropped; a line that isn't KEYWORD VALUE (a warning, by 2>&1) matches no
+# keyword.
+sshd_option() {
+    awk -v k="$1" '{ sub(/\r$/, "") } tolower($1) == tolower(k) && NF > 1 { sub(/^[^ \t]+[ \t]+/, ""); print tolower($0) }'
 }
 
 # inside ROOT PATH...: stop unless each ROOT/PATH, every link on the way
@@ -679,18 +760,18 @@ want "partition.conf efi.label" "$(yaml_get "$c" efi label)" "$ESP_NAME"
 want "partition.conf luksGeneration" "$(yaml_get "$c" "" luksGeneration)" luks1
 want "partition.conf defaultFileSystemType" "$(yaml_get "$c" "" defaultFileSystemType)" xfs
 want "partition.conf initialSwapChoice" "$(yaml_get "$c" "" initialSwapChoice)" none
-! grep -qE '^(partitionLayout|defaultPartitionTableType):' "$c" || die "partition.conf has a partitionLayout or defaultPartitionTableType this script doesn't replay"
+! yaml_mentions "$c" '^(partitionLayout|defaultPartitionTableType)[ \t]*:' || die "partition.conf has a partitionLayout or defaultPartitionTableType this script doesn't replay"
 c=$(conf unpackfs)
-want "unpackfs.conf's sources" "$(grep -E '^[[:space:]]*-?[[:space:]]*source:' "$c" | sed 's/.*source:[[:space:]]*//; s/"//g' | paste -sd ' ' -)" "$UNPACK_SOURCE"
+want "unpackfs.conf's sources" "$(grep -E '^[[:space:]]*-?[[:space:]]*source:' "$c" | sed 's/[[:space:]][[:space:]]*#.*$//; s/.*source:[[:space:]]*//; s/"//g' | paste -sd ' ' -)" "$UNPACK_SOURCE"
 c=$(conf mount)
-! grep -qE 'ssdOptions|hddOptions' "$c" || die "mount.conf has ssdOptions or hddOptions this script doesn't replay"
+! yaml_mentions "$c" '(^|[^A-Za-z0-9_])(ssdOptions|hddOptions)[ \t]*:' || die "mount.conf has ssdOptions or hddOptions this script doesn't replay"
 mo=$(mount_conf_options "$c")
 want "mount.conf's efi options" "$(awk '$1 == "efi" { print $2 }' <<<"$mo")" "$(mount_options efi)"
 want "mount.conf's default options" "$(awk '$1 == "default" { print $2 }' <<<"$mo")" "$(mount_options xfs)"
 want "mount.conf's options for xfs or vfat" "$(awk '$1 == "xfs" || $1 == "vfat" || $1 == "fat32"' <<<"$mo")" ""
 c=$(conf fstab)
 want "fstab.conf crypttabOptions" "$(yaml_get "$c" "" crypttabOptions)" luks
-want "fstab.conf tmpOptions.ssd" "$(awk '/^[ \t]*(#|$)/ { next } /^[^ \t]/ { t = ($0 ~ /^tmpOptions:/) } t && /^[ \t]+ssd:/ { s = 1; next } t && s && /^[ \t]+[a-z]+:[ \t]*$/ { s = 0 } t && s { gsub(/[ \t"]/, ""); print }' "$c" | paste -sd ' ' -)" "tmpfs:true options:defaults,noatime,mode=1777"
+want "fstab.conf tmpOptions.ssd" "$(awk '/^[ \t]*(#|$)/ { next } { sub(/[ \t]+#.*$/, "") } /^[^ \t]/ { t = ($0 ~ /^tmpOptions:/) } t && /^[ \t]+ssd:/ { s = 1; next } t && s && /^[ \t]+[a-z]+:[ \t]*$/ { s = 0 } t && s { gsub(/[ \t"]/, ""); print }' "$c" | paste -sd ' ' -)" "tmpfs:true options:defaults,noatime,mode=1777"
 want "dracut.conf kernelName" "$(yaml_get "$(conf dracut)" "" kernelName)" "$INITRAMFS"
 c=$(conf usersq)
 want "usersq.conf defaultGroups" "$(yaml_list "$c" defaultGroups | paste -sd ' ' -)" "$DEFAULT_GROUPS"
@@ -717,7 +798,8 @@ want "packagechooserq.conf packageChoice" "$(yaml_get "$(conf packagechooserq)" 
 want "umount.conf srcLog" "$(yaml_get "$(conf umount)" "" srcLog)" /home/live/installation.log
 want "umount.conf destLog" "$(yaml_get "$(conf umount)" "" destLog)" /var/log/installation.log
 # The modules' code: the commands replayed below, word for word.
-has() { grep -qF -- "$2" "$L$MODS/$1/main.py" || die "the ISO's $1 module has no $2: read it again"; }
+# Python comment lines don't count (ENVIRON: awk -v would eat the backslashes).
+has() { S=$2 awk 'index($0, ENVIRON["S"]) && $0 !~ /^[ \t]*#/ { f = 1 } END { exit !f }' "$L$MODS/$1/main.py" || die "the ISO's $1 module has no $2: read it again"; }
 has dracut "'--hostonly', '--no-hostonly-cmdline'"
 has dracut "'--no-early-microcode', '--zstd'"
 has package_removal "['pacman', '-Rns', '--noconfirm', 'calamares', 'calamares-debug', 'console-setup']"
@@ -757,14 +839,22 @@ echo "kpmcore's strings by luks1: $kluks"
 ! grep -qwE -- '--use-random|--key-size|--hash|--pbkdf' <<<"$kluks" ||
     die "kpmcore's strings by luks1 have --use-random, --key-size, --hash or --pbkdf: read its luks (LUKS1) class and set LUKS_FORMAT"
 echo "settings: $CAL, modules: $MODS, kpmcore: /$kpm"
-# limine_conf CMDLINE: the ISO's limine module's limine.conf for CMDLINE, in
-# $W/limine.conf; stops unless it is the one this script knows.
+# limine_conf LUKS_UUID MAPPER: the ISO's limine module's limine.conf for the
+# volume LUKS_UUID opened as MAPPER, in $W/limine.conf; stops unless it is
+# the one this script knows.  Then rd.luks.uuid= is added to both entries
+# (limine_rd_luks; not the installer's, the header) and the result is checked
+# to the byte too.
 limine_conf() {
-    limine_conf_py "$MODS/limine/main.py" "$1" live python3 -W ignore >"$W/limine.conf" || die "couldn't read the ISO's limine module"
-    limine_conf_text "$1" >"$W/limine.conf.known"
+    local cmd
+    cmd=$(limine_cmdline "$1" "$2")
+    limine_conf_py "$MODS/limine/main.py" "$cmd" live python3 -W ignore >"$W/limine.conf" || die "couldn't read the ISO's limine module"
+    limine_conf_text "$cmd" >"$W/limine.conf.known"
     cmp -s "$W/limine.conf" "$W/limine.conf.known" || { diff "$W/limine.conf.known" "$W/limine.conf" >&2 || true; die "the ISO's limine module writes another limine.conf than this script knows"; }
+    limine_rd_luks "$W/limine.conf" "$1"
+    limine_conf_text "$cmd" "rd.luks.uuid=luks-$1" >"$W/limine.conf.known"
+    cmp -s "$W/limine.conf" "$W/limine.conf.known" || { diff "$W/limine.conf.known" "$W/limine.conf" >&2 || true; die "limine.conf with rd.luks.uuid= added isn't the one this script knows"; }
 }
-limine_conf "$(limine_cmdline 00000000-0000-4000-8000-000000000000 luks-00000000-0000-4000-8000-000000000000)"
+limine_conf 00000000-0000-4000-8000-000000000000 luks-00000000-0000-4000-8000-000000000000
 
 # --- The image the target gets, before anything is erased -------------------------------
 # unpackfs copies root-image.sqfs alone ($SQ): what the install needs of it,
@@ -787,7 +877,8 @@ HOOK=usr/share/libalpm/scripts/dracut-install
 [[ -f $SQ/usr/share/libalpm/hooks/99-linux.hook && -f $SQ/$HOOK ]] || die "root-image has no linux 99-linux.hook or its dracut-install"
 hk=$(sed -n 's/^KERNEL_VERSION=//p' "$SQ/$HOOK")
 [[ $hk == "$kver" ]] || die "the pacman hook's dracut-install builds for $hk, the image's kernel is $kver"
-grep -qF "$FALLBACK" "$SQ/$HOOK" || die "the pacman hook's dracut-install makes no $FALLBACK, which Limine's second entry names"
+S=$FALLBACK awk 'index($0, ENVIRON["S"]) && $0 !~ /^[ \t]*#/ { f = 1 } END { exit !f }' "$SQ/$HOOK" ||
+    die "the pacman hook's dracut-install makes no $FALLBACK, which Limine's second entry names"
 init=$(readlink "$SQ/usr/sbin/init" 2>/dev/null || readlink "$SQ/sbin/init" 2>/dev/null || true)
 [[ $init == */dinit ]] || die "root-image's /sbin/init is \"${init:-not a link}\", not dinit"
 [[ -f $SQ/etc/ssh/sshd_config ]] || die "root-image has no /etc/ssh/sshd_config"
@@ -803,7 +894,7 @@ dinit_service "$SQ" NetworkManager networkmanager >/dev/null || die "root-image 
 [[ -f $L/etc/locale.gen ]] || die "the live system has no /etc/locale.gen (localecfg would skip locale-gen)"
 echo "kernel $kver (modules in /$MODDIR), init $init"
 echo "dracut's hostonly settings: $(cat "$SQ"/etc/dracut.conf "$SQ"/etc/dracut.conf.d/*.conf "$SQ"/usr/lib/dracut/dracut.conf.d/*.conf 2>/dev/null |
-    grep -E '^[[:space:]]*hostonly' | paste -sd ';' - || true) (none: dracut's own default)"
+    grep -E '^[[:space:]]*hostonly' | paste -sd ';' - || true) (none: dracut's own default, host-only unless hostonly=\"no\")"
 
 # --- partition: erase, the table, the file systems, LUKS1 ------------------------------
 # The old partitions' GUIDs: the firmware entries naming them go at the limine step.
@@ -1030,15 +1121,12 @@ builtin=$T/$MODDIR/$kver/modules.builtin
 need=$(disk_modules "/sys/block/${DISK##*/}/device" | sort -u)
 need=$(printf '%s\n' $need dm_crypt xfs | sort -u)
 for img in "$INITRAMFS" "$FALLBACK"; do
-    list=$(in_root lsinitrd "$img") mods=$(in_root lsinitrd -m "$img") itab=$(in_root lsinitrd -f etc/crypttab "$img")
-    grep -qx crypt <<<"$mods" || die "$img has no dracut crypt module"
-    grep -qE '(^|/)usr/s?bin/cryptsetup$' <<<"$list" || die "$img has no cryptsetup"
-    grep -qE "^$MAP[[:space:]]+UUID=$LUKS_UUID[[:space:]]+none" <<<"$itab" || die "$img's /etc/crypttab isn't the installer's"
-    for m in $need; do
-        re=${m//_/[-_]}
-        builtin_module "$builtin" "$m" && continue
-        grep -qE "/$re\.ko(\.[a-z]+)?$" <<<"$list" || die "$img has no $m.ko, which $DISK's root needs (dracut hostonly from the stick?)"
-    done
+    list=$(in_root lsinitrd "$img") || die "lsinitrd $img failed"
+    mods=$(in_root lsinitrd -m "$img") || die "lsinitrd -m $img failed"
+    itab=$(in_root lsinitrd -f etc/crypttab "$img" || true)
+    # shellcheck disable=SC2086  # need's words
+    lacks=$(initramfs_lacks "$list" "$mods" "$itab" "$MAP" "$LUKS_UUID" "$builtin" $need)
+    [[ -z $lacks ]] || die "$img lacks what a boot of $DISK's root needs: $(paste -sd ';' - <<<"$lacks")$(grep -q '\.ko$' <<<"$lacks" && echo ' (dracut hostonly from the stick?)')"
     echo "$img: $(du -h "$T$img" | cut -f1), crypt, cryptsetup, crypttab, $(paste -sd ' ' - <<<"$need")"
 done
 
@@ -1050,8 +1138,12 @@ step "limine: limine.conf, sgdisk, the NVRAM entry"
 read -r ldisk lpart <<<"$(limine_disk_part "$ESP")"
 [[ $ldisk == "$DISK" && $lpart == 1 ]] || die "the limine module would take $ESP as disk $ldisk, partition $lpart"
 [[ -d $T/boot/limine ]] || die "the ESP has no /limine for limine.conf"
-limine_conf "$(limine_cmdline "$LUKS_UUID" "$MAP")"
+limine_conf "$LUKS_UUID" "$MAP"
 cat "$W/limine.conf" >"$T/boot/limine/limine.conf"
+cmp -s "$W/limine.conf" "$T/boot/limine/limine.conf" || die "/boot/limine/limine.conf isn't the one just written"
+[[ $(grep -cxE "    kernel_cmdline: .* rw rd\.luks\.uuid=$MAP" "$T/boot/limine/limine.conf") == 2 ]] ||
+    die "/boot/limine/limine.conf hasn't rd.luks.uuid=$MAP in both entries"
+echo "limine.conf: both entries with rd.luks.uuid=$MAP (not the installer's: docs/design/kaos.md)"
 partuuid=$(blkid -s PARTUUID -o value "$ESP")
 [[ -n $partuuid ]] || die "no PARTUUID for $ESP"
 live sgdisk "--typecode=$lpart:EF00" "$ldisk" >/dev/null
@@ -1084,9 +1176,13 @@ install -m 600 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed255
 install -m 644 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
 in_root ssh-keygen -A >/dev/null
 sshd_t=$(in_root /usr/sbin/sshd -T 2>&1) || die "sshd -T fails on the new system: $(tail -n 3 <<<"$sshd_t")"
-grep -qxE 'permitrootlogin (prohibit-password|without-password)' <<<"$sshd_t" ||
-    die "sshd -T says $(grep -x 'permitrootlogin.*' <<<"$sshd_t"), and its sshd_config has no Include of sshd_config.d: set root by key only another way"
-grep -qx 'pubkeyauthentication yes' <<<"$sshd_t" || die "sshd -T says public keys are off"
+# One value each, or the check refuses (none: sshd -T printed no such line).
+prl=$(sshd_option PermitRootLogin <<<"$sshd_t")
+[[ $prl == prohibit-password || $prl == without-password ]] ||
+    die "sshd -T says PermitRootLogin \"$(paste -sd ' ' - <<<"$prl")\" (root by key only is prohibit-password): set root by key only another way"
+pka=$(sshd_option PubkeyAuthentication <<<"$sshd_t")
+[[ $pka == yes ]] || die "sshd -T says PubkeyAuthentication \"$(paste -sd ' ' - <<<"$pka")\", not yes: public keys are off"
+echo "sshd -T: PermitRootLogin $prl, PubkeyAuthentication $pka"
 # dinit_enable NAME: NAME in boot.d (the dependency's name is all dinit reads).
 dinit_enable() {
     if [[ -e $T/etc/dinit.d/boot.d/$1 || -L $T/etc/dinit.d/boot.d/$1 ]]; then echo "dinit: $1 was enabled already"

@@ -498,7 +498,8 @@ entropy_bytes() {
 
 # shellprocess_expand COMMAND ROOT: CommandList's macro expansion of one
 # command: ${ROOT} becomes the target's mount point; any other ${...} is
-# one this script doesn't know (it fails).
+# one this script doesn't know (it fails).  The '${...}' are literal text.
+# shellcheck disable=SC2016
 shellprocess_expand() {
     local c=$1
     c=${c//'${ROOT}'/$2}
@@ -564,8 +565,8 @@ on_disk() {
     [[ -n $d ]] || die "can't tell which disk holds $2 ($s)"
     while read -r t l; do
         if [[ $t == disk ]]; then [[ $l != "$DISK" ]] || die "$2 is on $DISK"; continue; fi
-        bf=$(losetup -nO BACK-FILE "$l" | sed 's/[[:space:]]*$//') && [[ $bf == /* ]] ||
-            die "can't tell what file backs $l ($2)"
+        bf=$(losetup -nO BACK-FILE "$l" | sed 's/[[:space:]]*$//') || die "can't tell what file backs $l ($2)"
+        [[ $bf == /* ]] || die "can't tell what file backs $l ($2)"
         bf=$(findmnt -nro SOURCE --target "$bf") || die "findmnt can't tell what holds $l's backing file ($2)"
         on_disk "$bf" "$2"
     done <<<"$d"
@@ -643,8 +644,9 @@ mount -t squashfs -o loop,ro "$SQFS" "$W/lower"
 SQ=$W/lower L=$W/live
 mount -t overlay overlay -o "lowerdir=$SQ,upperdir=$W/upper,workdir=$W/work" "$L"
 osr=$L/etc/os-release; [[ -e $osr ]] || osr=$L/usr/lib/os-release
-grep -qx 'NAME="pearOS NiceC0re"' "$osr" 2>/dev/null && grep -qx 'IMAGE_VERSION=2026.11' "$osr" ||
-    die "the ISO's live root isn't pearOS NiceC0re 2026.11 (its os-release)"
+grep -qx 'NAME="pearOS NiceC0re"' "$osr" 2>/dev/null || die "the ISO's live root isn't pearOS NiceC0re 2026.11 (its os-release)"
+grep -qx 'IMAGE_VERSION=2026.11' "$osr" || die "the ISO's live root isn't pearOS NiceC0re 2026.11 (its os-release)"
+# shellcheck source=/dev/null
 echo "image: $(. "$osr" && echo "${PRETTY_NAME:-$NAME} $IMAGE_VERSION") ($ISO_NAME)"
 CAL=$L/etc/calamares
 MODS=$CAL/modules
@@ -804,26 +806,43 @@ set -e
 [[ $rc2 -eq 0 || $rc2 -eq 23 ]] || die "rsync of the kernel failed with $rc2"
 echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc, $rc2), $(du -sh -x "$T" | cut -f1) in /"
 # Paths written below from outside the target (by this shell, or by the live
-# root's tools, whose / isn't the target's): each must resolve inside the
-# target, its parent directories' links and its own followed as this shell
-# would follow them, so that no link (absolute, a relative one climbing out,
-# or a linked parent directory) lands a write on the stick's or the live
-# root's own files.  WRITE_DIRS are directories whose files are removed
-# first and then written.  Checked here and again after each of the image's
-# own steps (the shellprocess instances, the packages module).
+# root's tools, whose / isn't the target's), so that no link (absolute, a
+# relative one climbing out, or a linked parent directory) lands a write on
+# the stick's or the live root's own files.  Links are judged as this shell
+# (or the live root) follows them, not as a chroot into the target would:
+# from out here an absolute link leads out.
+# - WRITE_FILES are written through (>, cp, install, Python's open): each
+#   must resolve inside the target, its parent directories' links and its
+#   own followed.
+# - REPLACE_FILES are removed (rm -f, which never follows the last link)
+#   right before they are made anew, and nothing out here reads or writes
+#   them through a link: only their directory must resolve inside the
+#   target, and a link of their own may point anywhere.  The image's
+#   var/lib/dbus/machine-id -> /etc/machine-id (Arch's), and the same link
+#   machineid makes in its place, are such links.
+# - WRITE_DIRS are directories whose files are removed first and then
+#   written: each must resolve inside the target.
+# Checked here and again after each of the image's own steps (the
+# shellprocess instances, the packages module).
 TR=$(realpath "$T")
 WRITE_FILES="etc/fstab etc/crypttab etc/locale.gen etc/locale.gen.bak etc/locale.conf etc/default/locale etc/timezone
     etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard etc/mkinitcpio.conf crypto_keyfile.bin
-    etc/plasmalogin.conf etc/sddm.conf etc/resolv.conf etc/default/grub etc/hostname etc/machine-id
-    var/lib/dbus/machine-id var/lib/urandom/random-seed var/lib/systemd/random-seed root/.ssh/authorized_keys
+    etc/plasmalogin.conf etc/sddm.conf etc/default/grub etc/hostname root/.ssh/authorized_keys
     etc/ssh/ssh_host_ed25519_key etc/ssh/ssh_host_ed25519_key.pub boot/vmlinuz-$KERNEL_PKG"
+REPLACE_FILES="$ENTROPY_FILES etc/machine-id var/lib/dbus/machine-id etc/resolv.conf"
 WRITE_DIRS="etc etc/default etc/ssh root/.ssh etc/NetworkManager/system-connections var/lib/dbus var/lib/urandom
     var/lib/systemd etc/X11/xorg.conf.d boot boot/efi"
 check_writes() {
-    local f r
+    local f d r
     for f in $WRITE_FILES $WRITE_DIRS; do
         r=$(realpath -m -- "$T/$f") || die "the image's /$f doesn't resolve (a link loop?)"
         [[ $r == "$TR"/* ]] || die "the image's /$f resolves to $r, outside the target"
+    done
+    for f in $REPLACE_FILES; do
+        d=${f%/*}
+        [[ $d != "$f" ]] || d=.
+        r=$(realpath -m -- "$T/$d") || die "the image's /$d doesn't resolve (a link loop?)"
+        [[ $r == "$TR" || $r == "$TR"/* ]] || die "the image's /$d (holding /$f) resolves to $r, outside the target"
     done
 }
 check_writes
@@ -878,6 +897,8 @@ shellprocess() {
 
 # --- machineid --------------------------------------------------------------------------
 step "machineid, fstab, crypttab"
+# REPLACE_FILES: removed first, so a link of the image's (D-Bus's
+# machine-id) is never followed from out here.
 for f in $ENTROPY_FILES; do rm -f "$T/$f"; done
 rm -f "$T/var/lib/dbus/machine-id" "$T/etc/machine-id"
 eb=$(entropy_bytes "$(cat /proc/sys/kernel/random/poolsize 2>/dev/null || echo 0)")
@@ -1051,7 +1072,7 @@ efi=$T/boot/efi
 cased() {
     local c
     for c in "$1"/*; do
-        [[ -e $c && $(printf '%s' "${c##*/}" | tr 'A-Z' 'a-z') == "$2" ]] && { echo "$c"; return; }
+        [[ -e $c && $(printf '%s' "${c##*/}" | tr '[:upper:]' '[:lower:]') == "$2" ]] && { echo "$c"; return; }
     done
     echo "$1/$2"
 }
@@ -1072,7 +1093,7 @@ fi
 # commented out.
 in_root grub-mkconfig -o /boot/grub/grub.cfg 2>"$W/grub-mkconfig.log" || { tail -n 10 "$W/grub-mkconfig.log"; die "grub-mkconfig failed"; }
 cfg=$T/boot/grub/grub.cfg
-grep -qE "^[[:space:]]*linux[[:space:]]+/boot/vmlinuz-$KERNEL_PKG[[:space:]]" "$cfg" || die "/boot/grub/grub.cfg doesn't boot /boot/vmlinuz-$KERNEL_PKG"
+grep -qE "^[[:space:]]*linux[[:space:]]+/boot/vmlinuz-${KERNEL_PKG}[[:space:]]" "$cfg" || die "/boot/grub/grub.cfg doesn't boot /boot/vmlinuz-$KERNEL_PKG"
 grep -qE "^[[:space:]]*initrd[[:space:]](.*[[:space:]])?/boot/initramfs-$KERNEL_PKG\.img\$" "$cfg" || die "/boot/grub/grub.cfg doesn't load /boot/initramfs-$KERNEL_PKG.img"
 grep -qE "^[[:space:]]*cryptomount -u ($nodash|$LUKS_UUID)" "$cfg" || die "/boot/grub/grub.cfg has no cryptomount for the root's volume"
 ! grep -q '^[[:space:]]*menuentry .*(on /dev/' "$cfg" || die "/boot/grub/grub.cfg lists another disk's system (os-prober ran)"
@@ -1109,8 +1130,9 @@ for u in sshd avahi-daemon; do
 done
 
 step "checking"
-cmp -s "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key" &&
-    cmp -s "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub" ||
+cmp -s "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key" ||
+    die "/etc/ssh/ssh_host_ed25519_key isn't the fixed host key any more"
+cmp -s "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub" ||
     die "/etc/ssh/ssh_host_ed25519_key isn't the fixed host key any more"
 [[ $(stat -c %a "$T/crypto_keyfile.bin") == 600 ]] || die "/crypto_keyfile.bin isn't mode 600"
 INITRAMFS=/boot/initramfs-$KERNEL_PKG.img

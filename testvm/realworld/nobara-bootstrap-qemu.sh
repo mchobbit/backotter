@@ -62,14 +62,16 @@
 #            (sshd -T lets root in by key; the record family S, dracut,
 #            luks-<UUID>:<UUID>:S, the key on mybig512's XFS; crypttab's line
 #            with the drive's key and keyfile-timeout=30s; the installer's
-#            file kept for --luks-off; the remade initramfs has that
-#            crypttab); bs1-adopt again (nothing changed or remade); the
-#            passphrase in neither log.  bs1-adopt picks family A until
-#            bs1-luks takes rd.luks.options off a GRUB/BLS command line
-#            (docs/design/nobara.md, "BackShot1"): until then the record
-#            check fails and the later boots are skipped.
-#   nobara-drive    the disk and the drive, nothing typed: it answers, and
-#                   bs1-verify --unlock says UNLOCK=drive
+#            file kept for --luks-off; rd.luks.options=<UUID> gone from
+#            /etc/default/grub, /etc/kernel/cmdline, every BLS entry and
+#            90-nobara-lvm.conf, rd.luks.uuid kept, the installer's GRUB
+#            defaults kept for --luks-off; the remade initramfs has that
+#            crypttab and no rd.luks.options in etc/cmdline.d); bs1-adopt
+#            again (nothing changed or remade); the passphrase in neither
+#            log.
+#   nobara-drive    the disk and the drive, nothing typed: it answers, its
+#                   /proc/cmdline has no rd.luks.options, and bs1-verify
+#                   --unlock says UNLOCK=drive
 #   nobara-nodrive  the disk alone: the passphrase typed after
 #                   keyfile-timeout's 30 s, bs1-verify --unlock (from a copy
 #                   in /run) says it was typed; the passphrase in no file of
@@ -313,7 +315,7 @@ PLAN=$(sed -n 's/^plan: root=\([0-9]*\) home=\([0-9]*\) reserve=\([0-9]*\) swap=
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
 ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys 2>&1'
-LUKS_FILES='sha256sum /etc/crypttab /boot/initramfs-* /etc/dracut.conf.d/* /etc/backshot1/luks-unlock /etc/backshot1/orig/* 2>&1'
+LUKS_FILES='sha256sum /etc/crypttab /boot/initramfs-* /etc/dracut.conf.d/* /etc/default/grub /etc/kernel/cmdline /boot/loader/entries/* /boot/grub2/grubenv /etc/backshot1/luks-unlock /etc/backshot1/orig/* 2>&1'
 LUKS_PART="lsblk -lnpo NAME,PARTLABEL /dev/$TDEV | awk '/Nobara LVM/ { print \$1 }'"
 uuid=
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
@@ -347,10 +349,21 @@ adopt() {
         on root "grep -v '^#' /etc/backshot1/orig/%etc%crypttab | grep -qxF 'luks-$uuid UUID=$uuid none luks,discard,x-initrd.attach'"
     on root 'lsinitrd -f etc/crypttab "/boot/initramfs-$(uname -r).img"' >"$W/initramfs-crypttab.txt" 2>&1 || true
     check "the remade initramfs has that crypttab" grep -qE "^luks-${uuid}[[:space:]]+(UUID=|/dev/disk/by-uuid/)${uuid}[[:space:]]+/backshot1/keys/disk-passphrase:LABEL=$BIG" "$W/initramfs-crypttab.txt"
+    # rd.luks.options=<UUID> (which would override crypttab's options) off
+    # every command line the next boot or a restore's grub2-mkconfig and
+    # kernel-install read; rd.luks.uuid stays.
+    check "rd.luks.options=<UUID> gone from /etc/default/grub, /etc/kernel/cmdline, every BLS entry and 90-nobara-lvm.conf; rd.luks.uuid kept" \
+        on root "f='/etc/default/grub /etc/kernel/cmdline /etc/dracut.conf.d/90-nobara-lvm.conf'; ls /boot/loader/entries/*.conf >/dev/null &&
+                 ! grep -q 'rd.luks.options=$uuid' \$f /boot/loader/entries/*.conf &&
+                 for e in \$f /boot/loader/entries/*.conf; do grep -q 'rd.luks.uuid=$uuid' \$e || exit 1; done"
+    check "the installer's GRUB defaults kept for --luks-off" \
+        on root "grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=.* rd.luks.options=$uuid=discard,x-initrd.attach ' /etc/backshot1/orig/%etc%default%grub"
     # 90-nobara-lvm.conf's kernel_cmdline, baked into the initramfs: dracut
     # reads it, systemd-cryptsetup-generator reads /proc/cmdline.
     on root 'lsinitrd -f etc/cmdline.d/01-default.conf "/boot/initramfs-$(uname -r).img"' >"$W/initramfs-cmdline.txt" 2>&1 || true
     echo "  the initramfs's etc/cmdline.d/01-default.conf: $(tr '\n' ' ' <"$W/initramfs-cmdline.txt")"
+    check "the initramfs's etc/cmdline.d/01-default.conf has rd.luks.uuid=<UUID> and no rd.luks.options" \
+        sh -c "grep -q 'rd.luks.uuid=$uuid' '$W/initramfs-cmdline.txt' && ! grep -q rd.luks.options '$W/initramfs-cmdline.txt'"
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
@@ -471,6 +484,8 @@ if ((${#fails[@]} == 0)); then
     if wait_ssh root 300; then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
         booted nobara-drive
+        check "/proc/cmdline has rd.luks.uuid=<UUID> and no rd.luks.options" \
+            on root "grep -q 'rd.luks.uuid=$uuid' /proc/cmdline && ! grep -q rd.luks.options /proc/cmdline"
         on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
         cat "$W/unlock-drive.txt"
         check "bs1-verify --unlock: UNLOCK=drive, luks-<UUID> drive" sh -c "grep -qx UNLOCK=drive '$W/unlock-drive.txt' && grep -qx '  luks-$uuid drive' '$W/unlock-drive.txt'"

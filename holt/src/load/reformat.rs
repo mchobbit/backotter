@@ -567,6 +567,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("SteamOS".to_string())
     } else if crate::load::tinyhat::of(v).is_some() {
         Some("Tiny Hat".to_string())
+    } else if crate::load::puppy::of(v).is_some() {
+        Some("Puppy Linux".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
     };

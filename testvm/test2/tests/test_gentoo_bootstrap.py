@@ -265,6 +265,7 @@ class Fakes(unittest.TestCase):
         for bad, why in ((b"abcd1234\n", "ends with a newline"), (b"abc\n1234", "a newline or CR"),
                          (b"abcdefg", "is 7 bytes"), (b"", "is 0 bytes"), (b"x" * 513, "is 513 bytes"),
                          ("pässwörd1".encode(), "isn't printable ASCII"), (b"tab\there1", "isn't printable ASCII"),
+                         (b"nul\x00here1", "isn't printable ASCII"),
                          (b"abcd1234\r", "a newline or CR")):
             with self.subTest(bad=bad):
                 rc, out, err = self.passphrase(bad)

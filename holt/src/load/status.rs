@@ -525,6 +525,7 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // On GNOME OS, the root's etc/machine-id (no fstab; load/gnomeos.rs).
     // On SteamOS, the image's manifest.json on the rootfs at /.
     // On Tiny Hat, TINYHAT's squashfs (it has no `/` of its own).
+    // On Puppy, the frugal install's initrd.gz (load/puppy.rs).
     let restored = tree_up
         && match Family::of_layout(&layout.v) {
             None if crate::load::ostree::of(&layout.v).is_none()
@@ -533,7 +534,8 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
                 && crate::load::kdelinux::of(&layout.v).is_none()
                 && crate::load::gnomeos::of(&layout.v).is_none()
                 && crate::load::steamos::of(&layout.v).is_none()
-                && crate::load::tinyhat::of(&layout.v).is_none() =>
+                && crate::load::tinyhat::of(&layout.v).is_none()
+                && crate::load::puppy::of(&layout.v).is_none() =>
             {
                 sys.exists(&format!("{t}/etc/fstab")) && sys.exists(&format!("{t}/etc/os-release"))
             }

@@ -1406,7 +1406,8 @@ class EasyosChurn(unittest.TestCase):
     machine-ids; .fsckme.flg, .easyos-bootcnt, sfs/settings/initrd/, the
     syslog, .session/tempwork, which load restores empty), and load's log
     beside the working directory, GnuPG's directory and releases/, added
-    or changed; nothing else, and only on a baseline with such an upper and
+    or changed; the boot's per-hardware copies (modprobe.d.PROFILE/,
+    asound.*.CARD+pci+ID) with their sources' bytes; nothing else, and only on a baseline with such an upper and
     the FAT.  The partition's name is the baseline's, never assumed."""
 
     PART = "mnt/nvme0n1p2"
@@ -1533,6 +1534,79 @@ class EasyosChurn(unittest.TestCase):
         rc, out = self.compare(self.boot)
         self.assertEqual(rc, 0, out)
         self.assertIn("EasyOS: the session's upper (mnt/sda2/easyos/.session/session1)", out)
+
+    MOD = "etc/modprobe.d.8086:54c8+8086:46d1+"
+    SND = "0+pci+8086:54c8"
+
+    def hardware(self):
+        # The A100's session after its first boot: 11hardware-profiling's
+        # profile and its copy of modprobe.d (made before rc.sysinit's
+        # blacklist.conf), 10alsa's profile; no audio copies yet (the first
+        # boot's "hardware changed" branch makes none).
+        put(self.root, f"{self.UP}/etc/modprobe.d/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        put(self.root, f"{self.UP}/etc/modprobe.d/blacklist.conf", "blacklist pcspkr\n")
+        put(self.root, f"{self.UP}/{self.MOD}/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        put(self.root, f"{self.UP}/etc/asound.profile", f"SND_HW_PROFILE='{self.SND}'\n")
+        put(self.root, f"{self.UP}/etc/asound.conf", "")
+        put(self.root, f"{self.UP}/etc/asound.state", "state\n")
+        put(self.root, f"{self.UP}/etc/pulse/default.pa", "load-module x\n")
+        put(self.root, f"{self.UP}/root/.config/pulse/cookie", "c")
+
+    def hardware_boot(self, blacklist="blacklist pcspkr\n"):
+        # The restored system's second boot on the same hardware.
+        self.boot()
+        up = self.root / self.UP
+        self.rewrite(f"{self.UP}/etc/modprobe.d/ModprobeHardwareProfile", "ModprobeHardwareProfile='8086:54c8+8086:46d1+'\n")
+        shutil.rmtree(up / self.MOD)
+        shutil.copytree(up / "etc/modprobe.d", up / self.MOD, copy_function=shutil.copy2)
+        self.rewrite(f"{self.UP}/etc/modprobe.d/blacklist.conf", blacklist)
+        self.rewrite(f"{self.UP}/etc/asound.profile", f"SND_HW_PROFILE='{self.SND}'\n")
+        for name in ("asound.conf", "asound.state", "pulse/default.pa"):
+            shutil.copy2(up / "etc" / name, up / "etc" / f"{name}.{self.SND}")
+        shutil.copytree(up / "root/.config/pulse", up / f"root/.config/pulse.{self.SND}", copy_function=shutil.copy2)
+
+    def test_per_hardware_copies(self):
+        # 11hardware-profiling's and 10alsa's copies, as on the A100
+        # (2026-12-12): added or changed with their sources' bytes.
+        self.hardware()
+        rc, out = self.compare(self.hardware_boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a boot's per-hardware copies", out)
+        # blacklist.conf written anew with other bytes: the copy has the
+        # baseline's.
+        self.setUp()
+        self.hardware()
+        rc, out = self.compare(lambda: self.hardware_boot("blacklist other\n"))
+        self.assertEqual(rc, 0, out)
+
+    def test_per_hardware_copies_counted(self):
+        # A copy with other bytes than its source, one with no source, one
+        # gone, a neighbour's name, and the same names outside the upper.
+        up = self.UP
+        cases = (
+            (lambda: put(self.root, f"{up}/etc/asound.state.{self.SND}", "other\n"), f"added: {up}/etc/asound.state.{self.SND}"),
+            (lambda: put(self.root, f"{up}/{self.MOD}/blacklist.conf", "other\n"), f"added: {up}/{self.MOD}/blacklist.conf"),
+            (lambda: put(self.root, f"{up}/{self.MOD}/extra.conf", "x\n"), f"added: {up}/{self.MOD}/extra.conf"),
+            (lambda: put(self.root, f"{up}/etc/asound.state.1+pci+8086:54c8", "x\n"), f"added: {up}/etc/asound.state.1+pci+8086:54c8"),
+            (lambda: put(self.root, f"{up}/etc/asound.conf.bak", ""), f"added: {up}/etc/asound.conf.bak"),
+            (lambda: put(self.root, f"{up}/etc/modprobe.d.custom/blacklist.conf", "blacklist pcspkr\n"),
+             f"added: {up}/etc/modprobe.d.custom/blacklist.conf"),
+            (lambda: put(self.root, f"{self.WD}/etc/asound.conf.{self.SND}", ""), f"added: {self.WD}/etc/asound.conf.{self.SND}"),
+            (lambda: self.rewrite(f"{up}/etc/asound.profile", "SND_HW_PROFILE='0+pci+10de:0fb9'\n"), f"changed: {up}/etc/asound.profile"),
+        )
+        for i, (extra, want) in enumerate(cases):
+            with self.subTest(i=i):
+                self.hardware()
+                rc, out = self.compare(lambda: (self.hardware_boot(), extra()))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(want, out)
+                self.setUp()
+        # A copy the baseline had and the restore lacks.
+        self.hardware()
+        put(self.root, f"{up}/etc/asound.conf.{self.SND}", "")
+        rc, out = self.compare(lambda: (self.hardware_boot(), (self.root / up / f"etc/asound.conf.{self.SND}").unlink()))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {up}/etc/asound.conf.{self.SND}", out)
 
     def remade(self, rel, content=None):
         # Written again at a boot: the same bytes (or CONTENT), a new mtime.

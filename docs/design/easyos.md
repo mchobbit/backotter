@@ -396,6 +396,37 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
     etc/modprobe.d/ModprobeHardwareProfile (the PCI ids of the video and
     audio devices). X's start rewrites `sfs/settings/xwin.log`
     (EASYOS_IN_WD).
+  - The per-hardware copies (the first A100 cycle, 2026-12-12, verify
+    with ab6f2d4d: 4 added and 2 changed outside the lists). The source
+    was booted once on the A100 and backed up; the restored system's boot
+    was its second on that hardware.
+    - 11hardware-profiling (initrd) writes ModprobeHardwareProfile, then at
+      each boot rm -rf's `etc/modprobe.d.<video+audio ids>` (here
+      `8086:54c8+8086:46d1+`) and copies `etc/modprobe.d` to it (BusyBox
+      `cp -a`: mtimes to the second). That copy is made before rc.sysinit
+      writes blacklist.conf (from MODULESCONFIG's SKIPLIST), so the first
+      boot's copy lacked it and the restored boot's has the restored one.
+    - init.d/10alsa (rc.services) writes `etc/asound.profile`
+      (`SND_HW_PROFILE='0+pci+8086:54c8'`) at each boot. On the same
+      hardware as the last boot it copies `etc/asound.state`,
+      `etc/asound.conf`, `etc/pulse/default.pa` to `NAME.<SND profile>`
+      and `root/.config/pulse` to `pulse.<SND profile>`. On a first boot or
+      other hardware it takes its "hardware changed" branch instead: no
+      copies, and the live files reset or restored from that profile's
+      copies. mscw (the sound card wizard) also writes them when the user
+      runs it.
+    - So these copies are derived: each holds the bytes of a live file
+      that is itself compared, and a restore to the same machine loses
+      nothing through them. bs1-manifest now takes `etc/asound.profile` as
+      REMADE (the same bytes on the same machine), and a copy
+      (`etc/{asound.conf,asound.state,pulse/default.pa}.N+pci|usb+VVVV:DDDD`,
+      `etc/modprobe.d.(VVVV:DDDD+)+/NAME`) as added or changed only when it
+      has its source's bytes, mode and owner in the baseline or the
+      restored tree (`easyos_copy_ok`). A copy with other bytes, an extra
+      file in the profile directory, or a copy gone is still counted.
+      `root/.config/pulse.*` was already covered by `root/.config/*`.
+    - The A100's manifests (RUN easyos-7.5.3-20261212-192338) compare
+      clean with this (0 unexpected).
 - bs1-restore: the diff's removals under the layout's
   `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
   `lost+found` at the restored working partition's root where

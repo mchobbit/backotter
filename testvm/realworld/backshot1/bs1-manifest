@@ -640,6 +640,24 @@ def puppy_rules(uppers):
 #     the same bytes on the same machine, with new times (EASYOS_REMADE:
 #     REMADE's rule, in the upper only); and xwin's sfs/settings/xwin.log,
 #     which X's start writes anew (EASYOS_IN_WD);
+#   - from the first A100 run (2026-12-12, the restored system's second boot
+#     on that hardware): the per-hardware copies.  11hardware-profiling (the
+#     initrd) writes ModprobeHardwareProfile (the video and audio PCI ids,
+#     "8086:54c8+8086:46d1+"), then rm -rf's etc/modprobe.d.PROFILE and
+#     copies etc/modprobe.d to it (cp -a) at each boot, before rc.sysinit
+#     writes blacklist.conf; init.d/10alsa (rc.services) writes
+#     etc/asound.profile (SND_HW_PROFILE='0+pci+8086:54c8', from the cards'
+#     PCI ids) at each boot and, on the same hardware as the last boot,
+#     copies etc/asound.state, etc/asound.conf and etc/pulse/default.pa to
+#     NAME.SND_PROFILE (and root/.config/pulse to pulse.SND_PROFILE, which
+#     root/.config/* covers).  The source's first boot found no profile yet
+#     (its "hardware changed" branch makes no copies), so a restore's boot
+#     adds them; later boots rewrite them.  asound.profile is REMADE (the
+#     same bytes on the same machine); a copy may be added or changed only
+#     when it has its source's bytes, mode and owner, in the baseline or in
+#     the restored tree (easyos_copy_ok): one that differs, or is gone, is
+#     counted.  On other hardware 10alsa resets the live files themselves,
+#     and those are compared as ever;
 # Added only when the baseline has the working directory's .fsckme.flg
 # (EASYOS_FSCK_LF): the working partition's lost+found.  A live snapshot
 # always holds that running flag, so the restored disk's first boot is to
@@ -663,7 +681,12 @@ EASYOS_IN_WD = [".fsckme.flg", ".easyos-bootcnt", "sfs/settings/initrd/*", ".sys
                 ".syslogd.log.bak2", ".syslogd-timeout.log", ".udevd-timeout.log", ".session/tempwork/*", ".tempwork/*",
                 "sfs/settings/xwin.log"]
 EASYOS_REMADE = ["usr/sbin/hwclock", "usr/bin/dialog", "usr/bin/sg_vpd", "usr/sbin/capsh", "etc/issue",
-                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile"]
+                 "usr/local/bin/defaultconnect", "etc/modprobe.d/ModprobeHardwareProfile", "etc/asound.profile"]
+# A per-hardware copy in the upper, and what it copies (easyos_copy_ok):
+# 10alsa's NAME.CARD+pci+VVVV:DDDD (or +usb+), 11hardware-profiling's
+# modprobe.d.VVVV:DDDD+...+/NAME.
+EASYOS_COPY = [re.compile(r"etc/(asound\.conf|asound\.state|pulse/default\.pa)\.[0-9]+\+(?:pci|usb)\+[0-9a-f]{4}:[0-9a-f]{4}"),
+               re.compile(r"etc/modprobe\.d\.(?:[0-9a-f]{4}:[0-9a-f]{4}\+)+/([^/]+)")]
 EASYOS_ADDED_WD = ["releases", "releases/*"]
 EASYOS_ADDED_UPPER = ["root/.gnupg", "root/.gnupg/*"]
 
@@ -691,6 +714,23 @@ def easyos_rules(uppers, rows=None):
         if rows is not None and f"{m.group(1)}/{m.group(2)}.fsckme.flg" in rows:
             added.append(f"{part}/lost+found")
     return sorted(set(pats)), sorted(set(added))
+
+
+def easyos_copy_ok(label, rel, uppers, old, new):
+    """Whether an added or changed REL in one of EasyOS's UPPERS is a boot's
+    per-hardware copy (EASYOS_COPY) with the bytes, mode and owner of what
+    it copies, in the baseline OLD or the restored NEW."""
+    if label not in ("added", "changed") or not stat.S_ISREG(int(new[rel][0], 8)):
+        return False
+    for u in uppers:
+        if not rel.startswith(u + "/"):
+            continue
+        r = rel[len(u) + 1:]
+        snd, mod = (c.fullmatch(r) for c in EASYOS_COPY)
+        src = f"{u}/etc/{snd.group(1)}" if snd else f"{u}/etc/modprobe.d/{mod.group(1)}" if mod else None
+        return src is not None and any(src in rows and stat.S_ISREG(int(rows[src][0], 8))
+                                       and rows[src][:4] + rows[src][5:6] == new[rel][:4] + new[rel][5:6] for rows in (old, new))
+    return False
 
 
 def present_same(a, b):
@@ -2299,7 +2339,9 @@ def compare(old_path, new_path, reformatted=False):
         eos_remade = EASYOS_REMADE
         print(f"EasyOS: the session's upper ({' '.join(eos)}) matched as /; the rest of the working partition and the FAT "
               f"compared with no exception; a boot's own: {' '.join(eos_expected)}; written again at each boot with the same bytes "
-              f"(in the upper): {' '.join(eos_remade)}; added or changed only: {' '.join(eos_added)}")
+              f"(in the upper): {' '.join(eos_remade)}; added or changed only: {' '.join(eos_added)}; a boot's per-hardware "
+              f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
+              f"etc/modprobe.d.VVVV:DDDD+.../NAME")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade,
                                                                 steamos, puppy=pup))
@@ -2333,6 +2375,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
+                       and not (eos and easyos_copy_ok(label, p, eos, old, new))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)

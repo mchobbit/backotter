@@ -1900,6 +1900,66 @@ def timeshift_left_out(src):
     return out
 
 
+def _subvol_id(v):
+    i = v.get("id")
+    return i if isinstance(i, int) and not isinstance(i, bool) else None
+
+
+def shared_snapshot_ids(src, dst):
+    """A btrfs snapshot load makes after the main restore, as a snapshot of
+    its restored base so that it shares its extents (a shared snapshot:
+    docs/design/btrfs-snapshots.md, restore step 4), gets the next free ID
+    when a subvolume after it on the source was made first, by format: the
+    plan's note "ID 262 on the source, 268 here" (KDE Linux's
+    @system/.etc.EPOCH, a snapshot of @system/etc, before its
+    etc.mstack.v/ subvolumes).  btrfs IDs can't be set, only burnt up to.
+    Such a subvolume's source ID, and what names it (its level-0 qgroup, a
+    qgroup's parents, a subvolume's parent and top_level, the default
+    subvolume), become its ID here, in SRC, where all of this holds for its
+    filesystem: each moved subvolume is a snapshot on both sides; every
+    other subvolume's ID is past none of theirs here (and is compared as
+    usual); each moved one had a subvolume after it on the source; and the
+    moved ones keep their source order.  Otherwise nothing changes, and the
+    IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
+    ID, ID here) of each moved."""
+    out = []
+    pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
+    for fa, fb in pairs:
+        sa = {str(v.get("path")): v for v in fa.get("subvolumes") or [] if _subvol_id(v) is not None}
+        sb = {str(v.get("path")): v for v in fb.get("subvolumes") or [] if _subvol_id(v) is not None}
+        moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
+                 and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
+        if not moved:
+            continue
+        rest_a = [v["id"] for p, v in sa.items() if p not in moved]
+        rest_b = [v["id"] for p, v in sb.items() if p not in moved]
+        if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
+            continue
+        if sorted(moved, key=lambda p: sa[p]["id"]) != sorted(moved, key=lambda p: sb[p]["id"]):
+            continue
+        m = {sa[p]["id"]: sb[p]["id"] for p in moved}
+        out += [(p, sa[p]["id"], sb[p]["id"]) for p in sorted(moved, key=lambda p: sb[p]["id"])]
+        for v in fa.get("subvolumes") or []:
+            for k in ("id", "parent", "top_level"):
+                if isinstance(v.get(k), int) and v[k] in m:
+                    v[k] = m[v[k]]
+        ds = fa.get("default_subvolume")
+        if isinstance(ds, dict) and isinstance(ds.get("id"), int) and ds["id"] in m:
+            ds["id"] = m[ds["id"]]
+
+        def q(x):
+            lv, _, n = str(x).partition("/")
+            return f"0/{m[int(n)]}" if lv == "0" and n.isdigit() and int(n) in m else x
+        for g in fa.get("qgroups") or []:
+            if "qgroupid" in g:
+                g["qgroupid"] = q(g["qgroupid"])
+            if isinstance(g.get("parents"), list):
+                g["parents"] = [q(x) for x in g["parents"]]
+        if isinstance(fa.get("qgroups"), list):
+            fa["qgroups"].sort(key=lambda g: (str(g.get("qgroupid") or "")[:2], str(g.get("path") or ""), str(g.get("qgroupid") or "")))
+    return out
+
+
 def md_by_name(d):
     """A named md array (Anaconda's /dev/md/boot, /dev/md/pv00) gets its
     kernel number, md127 downwards, in the order the arrays come up at boot,
@@ -4351,6 +4411,11 @@ def main():
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
     timeshift = timeshift_left_out(src)
+    shared_moved = shared_snapshot_ids(src, dst)
+    if shared_moved:
+        print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
+              "(a subvolume after each on the source was made first, by format; load's plan notes it): "
+              + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
     for d in (src, dst):
         if "--removable" in flags:
             drop_removable(d)

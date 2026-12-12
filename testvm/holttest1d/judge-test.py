@@ -4714,6 +4714,84 @@ class TimeshiftLeftOut(unittest.TestCase):
             self.assertNotIn("left out", out)
 
 
+class SharedSnapshotIds(unittest.TestCase):
+    """kdelinux (K7): @system/.etc.EPOCH, a read-write snapshot of
+    @system/etc (ID 262 on the source), is a shared snapshot, made after the
+    main restore, so after etc.mstack.v/'s subvolumes (263..267) that format
+    makes: it gets 268 (load's plan note).  Its ID and its qgroup's are
+    compared as 268; anything else about the IDs still counts."""
+
+    judge = Geli.judge
+    # (path, source ID, ID here, a snapshot's origin's path)
+    SUBS = [("@system", 256, 256, None), ("@system/etc", 257, 257, None), ("@system/srv", 258, 258, None),
+            ("@system/.etc.1795820164", 262, 268, "@system/etc"),
+            ("etc.mstack.v/etc_202611240254.mstack", 263, 263, None), ("@system/home/tester", 264, 264, None),
+            ("etc.mstack.v/etc_202611270255.mstack", 267, 267, "etc.mstack.v/etc_202611240254.mstack")]
+
+    def kde(self, restored, subs=SUBS, qgroups=True, change=None):
+        ids = {p: (b if restored else a) for p, a, b, _ in subs}
+        vs = [{"id": ids[p], "gen": 10, "parent": 5 if "/" not in p else 256, "top_level": 5 if "/" not in p else 256,
+               "uuid": f"u{ids[p]}{'r' if restored else ''}", "parent_uuid": f"u{ids[o]}{'r' if restored else ''}" if o else None,
+               "path": p, "readonly": False, "properties": {"ro": "false"}} for p, _, _, o in sorted(subs, key=lambda s: ids[s[0]])]
+        qs = [{"qgroupid": f"0/{v['id']}", "referenced": 1, "exclusive": 1, "parents": [], "path": v["path"]} for v in vs]
+        if change:
+            change(vs, qs)
+        fs = {"uuid": "2925f3bf-e7f3-40b4-8b04-66046ae6a4c5", "devices": ["vda2"], "mounted": True,
+              "mounted_subvolumes": [{"target": "/", "subvol": "/@system"}], "subvolumes": vs,
+              "default_subvolume": {"id": 5}, "quota_enabled": qgroups, "qgroups": qs if qgroups else None}
+        return dump([disk("vda", 24 * GIB, [part("vda2", 2, 616448, 49711104, btrfs(49711104 * 512), gpt=True)], gpt=True)], btrfs=[fs])
+
+    def test_a_shared_snapshot_made_after_format_takes_the_next_id(self):
+        rc, out = self.judge(self.kde(False), self.kde(True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("compared with their IDs here", out)
+        self.assertIn("@system/.etc.1795820164 262 -> 268", out)
+        self.assertNotIn("DIFF", out)
+
+    def test_without_qgroups_too(self):
+        rc, out = self.judge(self.kde(False, qgroups=False), self.kde(True, qgroups=False))
+        self.assertEqual(rc, 0, out)
+
+    def test_its_qgroup_must_follow(self):
+        def q(vs, qs):
+            next(g for g in qs if g["path"] == "@system/.etc.1795820164")["qgroupid"] = "0/269"
+        rc, out = self.judge(self.kde(False), self.kde(True, change=q))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("qgroupid", out)
+
+    def test_a_subvolume_in_it_follows_it(self):
+        """One nested in it (made before it and moved there, keeping its
+        ID): its parent is the snapshot's ID here, and nothing else."""
+        subs = self.SUBS + [("@system/.etc.1795820164/x", 259, 259, None)]
+
+        def nest(to):
+            def f(vs, qs):
+                v = next(v for v in vs if v["path"] == "@system/.etc.1795820164/x")
+                v["parent"] = v["top_level"] = to
+            return f
+        rc, out = self.judge(self.kde(False, subs, change=nest(262)), self.kde(True, subs, change=nest(268)))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.judge(self.kde(False, subs, change=nest(262)), self.kde(True, subs, change=nest(256)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.btrfs.0.subvolumes.2.parent: 268 -> 256", out)
+
+    def test_differences_that_still_count(self):
+        """Not a snapshot; nothing after it on the source; another
+        subvolume past it here; or two moved out of their order."""
+        plain = [(p, a, b, None if p.startswith("@system/.etc") else o) for p, a, b, o in self.SUBS]
+        last = [s for s in self.SUBS if s[1] < 262 or s[0].startswith("@system/.etc")]
+        past = [(p, a, 269 if a == 263 else b, o) for p, a, b, o in self.SUBS]
+        two = self.SUBS + [("@system/.etc.1795820165", 261, 269, "@system/etc")]
+        for name, subs in (("plain", plain), ("last", last), ("past", past)):
+            rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+            self.assertEqual(rc, 1, f"{name}: {out}")
+            self.assertIn("DIFF storage.btrfs.0.subvolumes", out, name)
+            self.assertNotIn("compared with their IDs here", out, name)
+        rc, out = self.judge(self.kde(False, two), self.kde(True, two))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("compared with their IDs here", out)
+
+
 class EspProxmox(unittest.TestCase):
     """judge.py esp over proxmox9 and proxmox9-mirror's ESPs (P6): rebuilt by
     proxmox-boot-tool, judged by content under their volume IDs."""

@@ -932,3 +932,54 @@ typed, typed without it) and `bs1-qemu.py --virtio --luks-typed --luks-off`
 on `pikaos4-luks` PASS on Chopin (run `pika-4-20261127-064355`, the
 restored system unlocked by the drive, verify 0 unexpected)
 (docs/design/pikaos.md, "Rehearsed").  Not yet run on the Thinkpad.
+
+## Built, family S and systemd-gpt-auto-generator (2026-12-12)
+
+The problem comes from CentOS Stream 10's Standard Partition install
+(docs/design/centos.md, "Rehearsal 2"). blivet gives /home's LUKS partition
+the Discoverable Partitions type Linux /home. systemd-gpt-auto-generator
+then opens it in the booted system as `home`, whatever crypttab says.
+crypttab's unit for the same partition, `luks-<UUID>`, races it at each
+boot. After adopt, gpt-auto's unit would have no key, and it asks with no
+timeout. The user chose option A on 2026-12-12.
+
+- **The fix.** Family S renames such a late volume's crypttab line to
+  gpt-auto's name (`lk_ga_volume`). crypttab's
+  `systemd-cryptsetup@home.service` is in /run/systemd/generator, which has
+  priority over gpt-auto's copy in generator.late (systemd.unit(5)). So
+  crypttab's unit replaces gpt-auto's and opens /home with the drive's key
+  spec.
+- **When it applies.** `lk_ga_name` follows systemd 257:
+  systemd-gpt-auto-generator(8), and upstream v257's gpt-auto-generator.c,
+  dissect-image.c, blockdev-util.c and proc-cmdline.c. All of these must
+  hold:
+  - systemd is init, and the generator is installed and not masked;
+  - this is not a container;
+  - `systemd.gpt_auto` is not false, in the SystemdOptions EFI variable or
+    then /proc/cmdline (`rd.systemd.gpt_auto` counts only in the initrd);
+  - the partition is on the root's disk (`blockdev_get_root`: one dm level
+    down, a single disk) and the disk is GPT;
+  - its type is Linux /home (`home`) or Linux server data (`srv`), with no
+    no-auto attribute, and it is the first partition of that type.
+  - /var, /var/tmp and swap are left out: their rules were not verified.
+- **Only the name field changes.** `lk_tab_edit`'s S edit takes `|NEW|OLD`.
+  It matches the line by the open name, NEW or OLD, so the line is renamed
+  whichever unit won this boot's race, and a rerun reproduces it.
+- **Refusals.** The install is attended when the old name or the volume's
+  UUID is used elsewhere, which the rename could break: the command line,
+  fstab, kdump.conf, dracut's configuration, GRUB's defaults,
+  /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. It is also
+  attended when crypttab has more than one line for the volume.
+- **The record.** It lists the volume under its new name. It gains
+  `renamed='NEW:UUID:OLD ...'`, but only when there is one, so other records
+  stay byte for byte as before. `--luks-off` puts crypttab back from its
+  original.
+- **Unchanged.** Other families, early volumes, and family S volumes gpt-auto
+  doesn't open are handled exactly as before.
+
+Unit tests:
+- test_bs1_luks.py: `TabEdit`'s rename cases, `GptAutoName`, `AdoptGptAuto`
+  on EL10's files, and `AdoptD`'s family D case;
+- test_centos_bootstrap.py: `FamilyS.test_home_renamed_for_gpt_auto`.
+
+Not rehearsed yet: the CentOS rehearsal's drive boot checks it.

@@ -39,6 +39,10 @@
 #      crypttab's options, is taken out of GRUB's defaults, the entries,
 #      /etc/kernel/cmdline, grubenv's kernelopts and dracut's kernel_cmdline
 #      (below, "dracut with GRUB's BLS entries").
+#      A late volume systemd-gpt-auto-generator opens too (a Linux /home or
+#      /srv partition type: Anaconda's /home), under its own name, gets that
+#      name in crypttab, so crypttab's unit replaces gpt-auto's (lk_ga_volume;
+#      the record's renamed=).
 #   D  initramfs-tools' cryptroot: keyscript=/usr/local/lib/backshot1/unlock-key
 #      (bs1-unlock-key), the key field left as it was (none, or
 #      decrypt_keyctl's cache ID, which ours ignores).  A volume with
@@ -609,11 +613,14 @@ lk_on_root() {
 # rd.luks.name= to find the line by; OPTIONS, when given, are the options to
 # start from instead of the line's (the command line's rd.luks.options=, which
 # were in force; "," for none).  Edited lines are tab-separated, so a second
-# run reproduces them exactly.
+# run reproduces them exactly.  An S edit may go on with |NEW|OLD
+# (lk_ga_volume): the line named NAME, NEW or OLD is the volume's, and is
+# renamed NEW.
 lk_tab_edit() {
     local file=$1; shift
     { [[ -f $file ]] && cat "$file"; true; } | awk -v edits="$*" -v key="$LK_KEYSPEC" -v wait="$LUKS_WAIT" -v ks="$UNLOCK_KEY" '
-        BEGIN { n = split(edits, e, " "); for (i = 1; i <= n; i++) { split(e[i], f, "|"); how[f[1]] = f[2]; uuid[f[1]] = f[3]; add[f[1]] = f[4]; fixdev[f[1]] = f[5]; ov[f[1]] = f[6] } }
+        BEGIN { n = split(edits, e, " "); for (i = 1; i <= n; i++) { split(e[i], f, "|"); how[f[1]] = f[2]; uuid[f[1]] = f[3]; add[f[1]] = f[4]; fixdev[f[1]] = f[5]; ov[f[1]] = f[6]
+                if (f[7] != "") { nn[f[1]] = f[7]; alias[f[7]] = f[1]; if (f[8] != "" && f[8] != "-") alias[f[8]] = f[1] } } }
         function fix(name, dev, k, o,    a, m, i, out) {
             if (ov[name] != "") o = ov[name]
             m = split(o == "-" ? "" : o, a, ",")
@@ -626,12 +633,207 @@ lk_tab_edit() {
             }
             if (how[name] == "S") { k = key; out = out (out == "" ? "" : ",") "keyfile-timeout=" wait "s"; if (dev !~ /^(UUID=|\/dev\/disk\/by-uuid\/)/ && fixdev[name] == 1) dev = "UUID=" uuid[name] }
             if (how[name] == "D") out = out (out == "" ? "" : ",") "keyscript=" ks
-            return name "\t" dev "\t" k "\t" out
+            return (name in nn ? nn[name] : name) "\t" dev "\t" k "\t" out
         }
         /^[[:space:]]*(#|$)/ { print; next }
         $1 in how { seen[$1] = 1; print fix($1, $2, NF >= 3 ? $3 : "none", NF >= 4 ? $4 : ""); next }
+        $1 in alias { seen[alias[$1]] = 1; print fix(alias[$1], $2, NF >= 3 ? $3 : "none", NF >= 4 ? $4 : ""); next }
         { print }
         END { for (nm in how) if (!(nm in seen) && add[nm] == 1) print fix(nm, "UUID=" uuid[nm], "none", "") }'
+}
+
+# Family S and systemd-gpt-auto-generator (docs/design/centos.md, "Rehearsal
+# 2").  gpt-auto opens a LUKS partition of the Discoverable Partitions type
+# Linux /home as "home" (and /srv's as "srv") in the booted system, as unit
+# systemd-cryptsetup@home.service, whatever crypttab says; crypttab's unit
+# for the same partition, by another name (Anaconda's luks-<UUID>), races it
+# at each boot, and after adopt gpt-auto's, with no key, would ask with no
+# timeout.  So such a volume's crypttab line takes gpt-auto's name: crypttab's
+# unit, written by systemd-cryptsetup-generator into /run/systemd/generator,
+# then replaces gpt-auto's copy in /run/systemd/generator.late (systemd.unit(5):
+# generator is "medium priority", generator.late "low"), and opens it with the
+# drive's key.  Nothing else changes: fstab mounts by the file system's UUID.
+# Where gpt-auto wouldn't have opened it after all, the new name is harmless.
+#
+# When gpt-auto opens it, as systemd 257 has it (systemd-gpt-auto-generator(8)
+# on the installed CentOS Stream 10 and Debian 13, 257; upstream v257's
+# src/gpt-auto-generator/gpt-auto-generator.c, src/shared/dissect-image.c,
+# src/shared/blockdev-util.c, src/basic/proc-cmdline.c):
+# - systemd is init, and the generator runs: the first of
+#   /run, /etc, /usr/local/lib, /usr/lib/systemd/system-generators/ (and
+#   Debian's /lib) holding systemd-gpt-auto-generator isn't masked, a link to
+#   /dev/null or an empty file (systemd.generator(7));
+# - not in a container (run(): detect_container());
+# - systemd.gpt_auto isn't false: the SystemdOptions EFI variable's words,
+#   then /proc/cmdline's, the last one winning; a bare systemd.gpt_auto is
+#   true, a value parse_boolean() can't read is ignored (1/yes/y/true/t/on,
+#   0/no/n/false/f/off, any case).  rd.systemd.gpt_auto counts only in the
+#   initrd (proc-cmdline.c's mangle_word() drops rd.* words outside it), and
+#   home and srv are found only outside it (run(): add_mounts() when
+#   !in_initrd()), so it changes nothing here;
+# - the partition is on the root's disk: blockdev_get_root() takes
+#   /run/systemd/volatile-root's device, else / (else a separate /usr) when
+#   it's on a single block device (a btrfs on several isn't), one level below
+#   a device-mapper device (its slaves, all on one disk, else the dm device
+#   itself), and enumerate_partitions() its whole disk, which must be GPT;
+#   root= doesn't matter (it turns off root's discovery only);
+# - its partition type is Linux /home (933ac7e1-2eb4-4f13-b844-0e14e2aef915,
+#   "home") or Linux server data (3b8f8425-20e0-4f3b-907f-1a25a76f98e8, "srv"),
+#   without the no-auto attribute (bit 63, SD_GPT_FLAG_NO_AUTO: dissect_image()
+#   skips it), and the first such partition by number ("the first one we see
+#   wins").
+# Left out: /var (its partition UUID must match an HMAC of the machine ID),
+# /var/tmp (the man page says /dev/mapper/tmp, the code var-tmp) and swap
+# (fstab's swap turns it off, and a swap is early anyway): not verified.
+# path_is_busy() (a /home on the root file system with files under it) isn't
+# checked: a daemon-reload, with /home mounted, makes the unit anyway, and a
+# boot that skipped it only finds the new name harmless.  Nor is
+# systemd.image_policy=: the default policy allows an encrypted /home.
+LK_GA_GENS="/run/systemd/system-generators /etc/systemd/system-generators /usr/local/lib/systemd/system-generators /usr/lib/systemd/system-generators /lib/systemd/system-generators"
+LK_GA_EFI_OPTIONS=/sys/firmware/efi/efivars/SystemdOptions-8cf2644b-4b0b-428f-9387-6d876050dc67
+LK_GA_VOLATILE=/run/systemd/volatile-root
+LK_SYS_BLOCK=/sys/class/block
+LK_SYS_BTRFS=/sys/fs/btrfs
+# Where a name crypttab gives a volume may be used besides (lk_ga_volume).
+LK_GA_REFS="/etc/fstab /etc/kdump.conf /etc/dracut.conf /etc/dracut.conf.d /etc/default/grub /etc/kernel/cmdline /boot/loader/entries /etc/systemd/system"
+# The record's renamed volumes: " NEW:UUID:OLD" each.
+LK_GA_REN=
+
+# lk_ga_on: gpt-auto runs in the booted system, and the command line leaves
+# it on.
+lk_ga_on() {
+    local d g='' w v on=yes words=()
+    [[ $init == systemd ]] || return 1
+    for d in $LK_GA_GENS; do
+        if [[ -e $d/systemd-gpt-auto-generator || -L $d/systemd-gpt-auto-generator ]]; then g=$d/systemd-gpt-auto-generator; break; fi
+    done
+    [[ -n $g && $(readlink -f "$g") != /dev/null && -s $g ]] || return 1
+    ! { command -v systemd-detect-virt >/dev/null && systemd-detect-virt -cq; } || return 1
+    # The EFI variable: 4 bytes of attributes, then UTF-16 text.
+    read -r -d '' -a words < <({ [[ -r $LK_GA_EFI_OPTIONS ]] && tail -c +5 "$LK_GA_EFI_OPTIONS" | tr -d '\0'; echo; cat "$LK_CMDLINE"; } 2>/dev/null | tr -d '"') || true
+    for w in "${words[@]}"; do
+        case $w in
+        systemd.gpt_auto) on=yes ;;
+        systemd.gpt_auto=*)
+            v=${w#*=}
+            case ${v,,} in
+            1 | yes | y | true | t | on) on=yes ;;
+            0 | no | n | false | f | off) on=no ;;
+            esac
+            ;;
+        esac
+    done
+    [[ $on == yes ]]
+}
+
+# lk_ga_whole NAME: the whole disk a block device NAME is on (sysfs).
+lk_ga_whole() {
+    if [[ -e $LK_SYS_BLOCK/$1/partition ]]; then basename "$(readlink -f "$LK_SYS_BLOCK/$1/..")"; else echo "$1"; fi
+}
+
+# lk_ga_root_disk: the disk gpt-auto looks on, or false.
+lk_ga_root_disk() {
+    local p s fs uuid n='' k first='' one=yes
+    if [[ -L $LK_GA_VOLATILE ]]; then
+        lk_ga_whole "$(basename "$(readlink -f "$LK_GA_VOLATILE")")"
+        return
+    fi
+    for p in / /usr; do
+        read -r s fs uuid < <(findmnt -nvro SOURCE,FSTYPE,UUID --mountpoint "$p" 2>/dev/null)
+        [[ ${s:-} == /dev/* ]] || continue
+        if [[ $fs == btrfs && -d $LK_SYS_BTRFS/$uuid/devices ]]; then
+            [[ $(find "$LK_SYS_BTRFS/$uuid/devices" -mindepth 1 -maxdepth 1 | wc -l) -eq 1 ]] || return 1
+        fi
+        n=$(basename "$(readlink -f "$s")")
+        break
+    done
+    [[ -n $n ]] || return 1
+    for k in "$LK_SYS_BLOCK/$n/slaves"/*; do
+        [[ -e $k ]] || continue
+        k=${k##*/}
+        if [[ -z $first ]]; then first=$k
+        elif [[ $(lk_ga_whole "$k") != "$(lk_ga_whole "$first")" ]]; then one=no
+        fi
+    done
+    [[ -z $first || $one == no ]] || n=$first
+    lk_ga_whole "$n"
+}
+
+# lk_ga_noauto FLAGS: lsblk's PARTFLAGS (GPT attributes, 0x...) have bit 63.
+lk_ga_noauto() {
+    local f=${1#0x}
+    [[ $1 == 0x* && ${#f} -eq 16 && ${f:0:1} == [89a-fA-F] ]]
+}
+
+# lk_ga_name DEV: the name gpt-auto opens LUKS partition DEV under, or false.
+lk_ga_name() {
+    local n disk t type ga p num best='' bestn=''
+    lk_ga_on || return 1
+    n=$(basename "$(readlink -f "$1")")
+    disk=$(lk_ga_whole "$n")
+    [[ $disk != "$n" && $(lk_ga_root_disk) == "$disk" ]] || return 1
+    [[ $(lsblk -dnro PTTYPE "/dev/$disk" 2>/dev/null) == gpt ]] || return 1
+    type=$(lsblk -dnro PARTTYPE "/dev/$n" 2>/dev/null)
+    type=${type,,}
+    case $type in
+    933ac7e1-2eb4-4f13-b844-0e14e2aef915) ga=home ;;
+    3b8f8425-20e0-4f3b-907f-1a25a76f98e8) ga=srv ;;
+    *) return 1 ;;
+    esac
+    # The first partition of that type, by number, without no-auto.
+    for p in "$LK_SYS_BLOCK/$disk"/*/partition; do
+        [[ -f $p ]] || continue
+        num=$(cat "$p") p=${p%/partition} p=${p##*/}
+        t=$(lsblk -dnro PARTTYPE "/dev/$p" 2>/dev/null)
+        [[ ${t,,} == "$type" ]] || continue
+        lk_ga_noauto "$(lsblk -dnro PARTFLAGS "/dev/$p" 2>/dev/null)" && continue
+        if [[ -z $bestn || $num -lt $bestn ]]; then best=$p bestn=$num; fi
+    done
+    [[ $best == "$n" ]] || return 1
+    echo "$ga"
+}
+
+# lk_tab_names FILE NAME DEV UUID [NEW]: the name of each line of crypttab
+# FILE for the volume (by its name, NEW, its UUID or its device).
+lk_tab_names() {
+    local file=$1 name=$2 dev=$3 uuid=$4 new=${5:-} n d
+    [[ -f $file ]] || return 0
+    while read -r n d _; do
+        [[ -z $n || $n == \#* ]] && continue
+        if [[ $n == "$name" || (-n $new && $n == "$new") || $d == "UUID=$uuid" || $d == "/dev/disk/by-uuid/$uuid" || $(lk_resolve "$d") == "$(readlink -f "$dev")" ]]; then
+            echo "$n"
+        fi
+    done <"$file"
+}
+
+# lk_ga_volume NAME DEV UUID: a late family S volume NAME (its open name) on
+# DEV.  Nothing when gpt-auto doesn't open it; else "ok NEW OLD", NEW
+# gpt-auto's name for it, OLD crypttab's name for it before adopt (from the
+# original adopt kept, - for no line); or "bad WHY" when crypttab's line
+# can't be renamed: there's more than one, or the old name is used
+# elsewhere (/dev/mapper/OLD, or the volume's UUID, on the command line or
+# in LK_GA_REFS: fstab, kdump, dracut, GRUB, the boot entries, a unit of
+# /etc/systemd/system), which the new name could break.
+lk_ga_volume() {
+    local name=$1 dev=$2 uuid=$3 new names cur old f hits
+    new=$(lk_ga_name "$dev") || return 0
+    names=$(lk_tab_names "$LK_TAB" "$name" "$dev" "$uuid" "$new")
+    if [[ $(grep -c . <<<"$names") -gt 1 ]]; then
+        echo "bad $LK_TAB has $(grep -c . <<<"$names") lines for $name ($(paste -s -d ' ' - <<<"$names")), which systemd-gpt-auto-generator also opens as $new: bs1-adopt renames one line only"
+        return 0
+    fi
+    cur=${names:--}
+    f=$(lk_orig_name "$LK_TAB")
+    [[ -f $f ]] || f=$LK_TAB
+    old=$(lk_tab_names "$f" "$name" "$dev" "$uuid" "$new" | head -n 1)
+    if [[ $cur != - && $cur != "$new" ]]; then
+        hits=$(tr -s '[:space:]' '\n' <"$LK_CMDLINE" 2>/dev/null | grep -F -e "$uuid" -e "/dev/mapper/$cur" | paste -s -d ' ' -)
+        [[ -z $hits ]] || { echo "bad $hits on the command line names $cur, which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
+        # shellcheck disable=SC2086
+        hits=$(grep -rlsF -e "/dev/mapper/$cur" -e "dev-mapper-${cur//-/\\x2d}" -e "$uuid" $LK_GA_REFS 2>/dev/null | paste -s -d ' ' -)
+        [[ -z $hits ]] || { echo "bad $hits name the volume ($cur, or its UUID), which bs1-adopt would rename $new in $LK_TAB (systemd-gpt-auto-generator opens it as $new)"; return 0; }
+    fi
+    echo "ok $new ${old:--}"
 }
 
 # The mkinitcpio HOOKS and FILES, read as mkinitcpio reads its configuration.
@@ -2003,12 +2205,26 @@ luks_adopt() {
             done < <(tr -s '[:space:]' '\n' <<<"$gbcmd" | lk_gb_opts "$uuid")
             gb_uuids+=("$uuid")
         fi
-        vol_list+=("$name:$uuid:$how")
+        # S: a late volume systemd-gpt-auto-generator opens too, under its
+        # own name, gets that name in crypttab (lk_ga_volume).
+        local ga='' ga_old=''
+        if [[ $family:$how:$early == S:S:no ]]; then
+            ga=$(lk_ga_volume "$name" "$dev" "$uuid")
+            case $ga in
+            bad*) unhandled+=("${ga#bad }"); continue ;;
+            ok*)
+                read -r _ ga ga_old <<<"$ga"
+                LK_GA_REN+=" $ga:$uuid:$ga_old"
+                lk_say "$LK_TAB's line for $dev is named $ga, systemd-gpt-auto-generator's name for it (it was ${ga_old/#-/none})"
+                ;;
+            esac
+        fi
+        vol_list+=("${ga:-$name}:$uuid:$how")
         fix=0
         [[ $scmd == *"$uuid"* ]] && fix=1
         case $how:$early in
         S:yes) edits_ini+=("$name|S|$uuid|1|$fix"); LK_EARLY_S+=" $name"; xl_vols+=("$name:$uuid") ;;
-        S:no) edits_tab+=("$name|S|$uuid|1|$fix") ;;
+        S:no) edits_tab+=("$name|S|$uuid|1|$fix${ga:+||$ga|$ga_old}") ;;
         D:yes) edits_tab+=("$name|D|$uuid|0|0"); LK_EARLY_D+=" $name" ;;
         D:no) edits_tab+=("$name|D|$uuid|0|0") ;;
         B:*) edits_bls+=("$uuid|$o") ;;
@@ -2184,6 +2400,9 @@ volumes=$(lk_q "$4")
 own=$(lk_q "$5")
 reason=$(lk_q "$6")
 EOF
+    # Family S's crypttab lines renamed for gpt-auto (lk_ga_volume), each
+    # NEW:UUID:OLD; only where there are any, so other records stay as they were.
+    [[ $1 != S || -z ${LK_GA_REN:-} ]] || echo "renamed=$(lk_q "${LK_GA_REN# }")"
 }
 
 # lk_files FAMILY GENERATOR FSTYPE: the script, hooks and drop-ins.

@@ -57,10 +57,11 @@
 #           may be gpt-auto's "home"), / and /home xfs, the swap in use;
 #           five partitions, no LVM); crypttab EL10's three lines exactly
 #           (tab_installed: discard, and on the root's line Anaconda's
-#           x-initrd.attach and kdump's link-volume-key); no unit of
-#           systemd-gpt-auto-generator's for /home beside crypttab's (FAILs
-#           on stock EL10 until the user decides: docs/design/centos.md
-#           "Rehearsal 2"); BLS entries and
+#           x-initrd.attach and kdump's link-volume-key);
+#           systemd-gpt-auto-generator's systemd-cryptsetup@home.service for
+#           /home's partition (generator.late) beside crypttab's, and which
+#           of the two names /home is open as (home-race.txt: the race,
+#           docs/design/centos.md "Rehearsal 2"); BLS entries and
 #           rd.luks.uuid=luks-<the root's UUID> on the command line;
 #           dracut's systemd and crypt modules in the running initramfs; the
 #           ESP's EFI/centos shim, GRUB and grub.cfg and EFI/BOOT/BOOTX64.EFI;
@@ -79,20 +80,27 @@
 #           ISO_RPMS is a HARNESS line, not a pass).  Then BackShot1's scripts staged on the drive as
 #           `backshot1 stage` does (bs1.conf: centest, BKOCENTEST, mybig512);
 #           bs1-adopt (sshd -T lets root in by key; the record family S,
-#           dracut, the three volumes luks-<UUID>:<UUID>:S, the key on
-#           mybig512's XFS; each crypttab line the drive's key, its
-#           options kept and keyfile-timeout=30s added; the remade initramfs's crypttab gives the
+#           dracut, the volumes luks-<UUID>:<UUID>:S for / and the swap and
+#           home:<UUID>:S for /home, renamed=home:<UUID>:luks-<UUID>, the
+#           key on mybig512's XFS; each crypttab line the drive's key, its
+#           options kept and keyfile-timeout=30s added, /home's renamed
+#           home, gpt-auto's name, so that crypttab's unit replaces
+#           gpt-auto's; the remade initramfs's crypttab gives the
 #           root's and the swap's volumes the drive's key); bs1-adopt again
 #           (nothing changed or remade); the passphrase in neither log
-#   centos-drive    the disk and the drive, nothing typed: it answers, and
-#                   bs1-verify --unlock says UNLOCK=drive, each volume drive
+#   centos-drive    the disk and the drive, nothing typed: it answers; /home
+#                   open as home, by crypttab's systemd-cryptsetup@home
+#                   (/run/systemd/generator), with its keydev; bs1-verify
+#                   --unlock says UNLOCK=drive, each volume (home for
+#                   /home) drive
 #   centos-nodrive  the disk alone: the passphrase typed after the 30 s
 #                   keyfile-timeout, bs1-verify --unlock (from a copy in
-#                   /run) says it was typed; the passphrase in no file of
-#                   /etc, /root, /var/log or /boot
+#                   /run) says each volume (home for /home) was typed; the
+#                   passphrase in no file of /etc, /root, /var/log or /boot
 #
 # The drive and nodrive boots check again that the boot finished with no
-# failed unit (mcelog excused as above), / on /dev/mapper/luks-<UUID>, and the firmware booted
+# failed unit (mcelog excused as above, gpt-auto's race no more), / on
+# /dev/mapper/luks-<UUID>, /home on /dev/mapper/home, and the firmware booted
 # \EFI\centos\shimx64.efi.  Keys typed after the volumes opened land in
 # GDM (a failed login, logged without the text).
 #
@@ -137,11 +145,13 @@ KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=$BIG
 # (want_record ROOT HOME SWAP, the three volumes' UUIDs): family S, dracut,
 # the key on the drive's XFS; the volumes in the record's (disk) order, so
 # compared as a set (rec_volumes).
-REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
+# /home's volume is named home, gpt-auto's name for it (bs1-luks
+# lk_ga_volume), and the record's renamed says so.
+REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype renamed=${renamed:-}"'
 want_record() {
     local v
-    v=$(for u in "$@"; do echo "luks-$u:$u:S"; done | LC_ALL=C sort | paste -sd ' ' -)
-    echo "family=S generator=dracut volumes=$v label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"
+    v=$(for u in "$@"; do if [[ $u == "$2" ]]; then echo "home:$u:S"; else echo "luks-$u:$u:S"; fi; done | LC_ALL=C sort | paste -sd ' ' -)
+    echo "family=S generator=dracut volumes=$v label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs renamed=home:$2:luks-$2"
 }
 # rec_sorted LINE: the record line with its volumes sorted.
 rec_sorted() {
@@ -168,17 +178,18 @@ tab_installed() {
     for u in "${@:2}"; do want+="luks-$u UUID=$u none $(tab_opts "$u" "$2")"$'\n'; done
     [[ "$(grep -v -e '^#' -e '^[[:space:]]*$' "$f" | LC_ALL=C sort)" == "$(printf '%s' "$want" | LC_ALL=C sort)" ]]
 }
-# want_crypttab_line UUID ROOT_UUID: crypttab's line for luks-UUID after
-# bs1-adopt: the drive's key, the installer's options kept, keyfile-timeout=30s
-# last; tab-separated as bs1-luks's lk_tab_edit writes it.
-want_crypttab_line() { printf 'luks-%s\tUUID=%s\t%s\t%s,keyfile-timeout=30s' "$1" "$1" "$KEYSPEC" "$(tab_opts "$1" "$2")"; }
+# want_crypttab_line UUID ROOT_UUID [NAME]: crypttab's line for the volume
+# after bs1-adopt: named NAME (luks-UUID; /home's: home), the drive's key, the
+# installer's options kept, keyfile-timeout=30s last; tab-separated as
+# bs1-luks's lk_tab_edit writes it.
+want_crypttab_line() { printf '%s\tUUID=%s\t%s\t%s,keyfile-timeout=30s' "${3:-luks-$1}" "$1" "$KEYSPEC" "$(tab_opts "$1" "$2")"; }
 # vols_plain FILE: VOLS_SH's output is Anaconda's plain layout: three lines,
 # /, /home and swap, each on its own partition of the NVMe disk, LUKS2,
 # opened as luks-<its UUID>; / and /home xfs, the swap swap.  /home may be
 # open as "home" instead: systemd-gpt-auto-generator's name for a LUKS
-# partition of the Linux /home type, which blivet gives /home's; its unit
-# and crypttab's race for the partition at each boot (the gpt-auto check
-# below).
+# partition of the Linux /home type, which blivet gives /home's; before
+# bs1-adopt, its unit and crypttab's race for the partition at each boot
+# (docs/design/centos.md, "Rehearsal 2").
 vols_plain() {
     [[ $(wc -l <"$1" | tr -d ' ') == 3 ]] || return 1
     [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c '^/dev/nvme0n1p[0-9]*$') == 3 ]] || return 1
@@ -198,10 +209,12 @@ vols_plain() {
 #   hardware its unit is skipped (ConditionPathExists=!/sys/module/
 #   edac_mce_amd/initstate), but a VM loads no edac_mce_amd.  The A100's
 #   Intel N100 runs it, so there it must not fail.
-# - before bs1-adopt only (HOME_UUID and HOME_MAP: /home's LUKS UUID and the
-#   name it is open as), the loser of the race for /home's partition
-#   between crypttab's luks-<UUID> and gpt-auto's "home", when its journal
-#   says the device was in use.  The gpt-auto check fails on the cause.
+# - in boot 2 only, before bs1-adopt (HOME_UUID and HOME_MAP: /home's LUKS
+#   UUID and the name it is open as; booted, for the later boots, passes
+#   neither), the loser of the race for /home's partition between
+#   crypttab's luks-<UUID> and gpt-auto's "home", when its journal says the
+#   device was in use.  bs1-adopt names crypttab's line home, so from the
+#   next boot one unit opens it.
 no_failed_unit() {
     local f=$1 hu=${2:-} hmap=${3:-} vendor why lose u ex=() excused=''
     if cut -d' ' -f1 "$f" | grep -qxF mcelog.service; then
@@ -585,10 +598,14 @@ adopt() {
     cat "$W/luks-record.txt"
     check "the record: $(want_record "$ru" "$hu" "$su")" test "$(rec_sorted "$(head -n 1 "$W/luks-record.txt")")" = "$(want_record "$ru" "$hu" "$su")"
     on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
-    for u in "$ru" "$hu" "$su"; do
+    for u in "$ru" "$su"; do
         check "crypttab: luks-$u's key the drive's, the installer's options ($(tab_opts "$u" "$ru")) kept, keyfile-timeout=30s" \
             grep -qxF "$(want_crypttab_line "$u" "$ru")" "$W/crypttab.adopted"
     done
+    check "crypttab: /home's line (luks-$hu) renamed home, gpt-auto's name, the drive's key, discard kept, keyfile-timeout=30s" \
+        grep -qxF "$(want_crypttab_line "$hu" "$ru" home)" "$W/crypttab.adopted"
+    check "bs1-adopt says /home's line is named home, systemd-gpt-auto-generator's name" \
+        grep -qF "is named home, systemd-gpt-auto-generator's name for it (it was luks-$hu)" "$W/adopt.log"
     check "crypttab has three lines, as Anaconda's had" test "$(grep -cv '^#' "$W/crypttab.adopted")" = 3
     on root 'lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img' >"$W/initramfs-crypttab.txt" 2>&1 || true
     for u in "$ru" "$su"; do
@@ -616,6 +633,7 @@ booted() {
     no_failed_unit "$W/$n-failed.txt"
     check "SELinux is enforcing" test "$(on root getenforce)" = Enforcing
     check "/ is on /dev/mapper/luks-$ru" on root "test \"\$(findmnt -nro SOURCE /)\" = /dev/mapper/luks-$ru"
+    check "/home is on /dev/mapper/home (crypttab's name for it since bs1-adopt)" on root 'test "$(findmnt -nro SOURCE /home)" = /dev/mapper/home'
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\centos\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'EFI.centos.shimx64.efi'"
 }
@@ -652,12 +670,13 @@ if ((${#fails[@]} == 0)); then
         # Discoverable Partitions type Linux /home (933ac7e1-...), so
         # systemd-gpt-auto-generator makes systemd-cryptsetup@home.service
         # for it beside crypttab's luks-<UUID>, and the two race for it at
-        # each boot.  After bs1-adopt, gpt-auto's unit has no key: it would
-        # ask for a passphrase with no timeout, and sysinit.target waits for
-        # cryptsetup.target.  So this fails, and bs1-adopt isn't run, until
-        # the user decides how BackShot1 handles it (docs/design/centos.md).
-        check "no unit of systemd-gpt-auto-generator's opens /home's partition beside crypttab's luks-$hu ($(on root 'systemctl show -P FragmentPath systemd-cryptsetup@home.service' 2>&1 | head -n 1))" \
-            on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" != /run/systemd/generator.late/systemd-cryptsetup@home.service'
+        # each boot.  bs1-adopt renames crypttab's line home (the user's
+        # option A, 2026-12-12), so that crypttab's unit replaces gpt-auto's;
+        # here, before it, gpt-auto's unit is in effect, and which name won
+        # this boot is recorded.
+        echo "/home ($hu) is open as ${hmap:-nothing} this boot: $([[ $hmap == home ]] && echo "gpt-auto's unit" || echo "crypttab's unit") won the race" | tee "$W/home-race.txt" | sed 's/^/  NOTE  /'
+        check "systemd-gpt-auto-generator's systemd-cryptsetup@home.service is in effect for /home's partition ($(on root 'systemctl show -P FragmentPath systemd-cryptsetup@home.service' 2>&1 | head -n 1))" \
+            on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" = /run/systemd/generator.late/systemd-cryptsetup@home.service'
         check "the ESP vfat (500-600 MiB) at /boot/efi and /boot xfs (2 GiB) on plain partitions of the disk; five partitions, GPT, no LVM" \
             on root 'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
                      test "$(lsblk -dno FSTYPE $e)" = vfat && s=$(lsblk -bdno SIZE $e) && test $s -ge 524288000 && test $s -le 629145600 &&
@@ -726,11 +745,15 @@ if ((${#fails[@]} == 0)); then
     if wait_ssh root 400 centos-drive; then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
         booted centos-drive
+        check "/home opened as home by crypttab's systemd-cryptsetup@home.service (/run/systemd/generator, not gpt-auto's), with its key device keydev-home" \
+            on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" = /run/systemd/generator/systemd-cryptsetup@home.service &&
+                     systemctl is-active -q systemd-cryptsetup@home.service &&
+                     journalctl -b -o cat --no-pager | grep -qE "^Mounted .*/run/systemd/cryptsetup/keydev-home([ .]|\$)"'
         on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
         cat "$W/unlock-drive.txt"
-        check "bs1-verify --unlock: UNLOCK=drive, each volume drive" \
+        check "bs1-verify --unlock: UNLOCK=drive, each volume drive (/home's as home)" \
             sh -c "grep -qx UNLOCK=drive '$W/unlock-drive.txt' && grep -qx '  luks-$ru drive' '$W/unlock-drive.txt' &&
-                   grep -qx '  luks-$hu drive' '$W/unlock-drive.txt' && grep -qx '  luks-$su drive' '$W/unlock-drive.txt'"
+                   grep -qx '  home drive' '$W/unlock-drive.txt' && grep -qx '  luks-$su drive' '$W/unlock-drive.txt'"
         on root "umount $B" || true
         vm_off root 'systemctl poweroff'
     else
@@ -756,9 +779,9 @@ if ((${#fails[@]} == 0)); then
         timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
         cat "$W/unlock-nodrive.txt"
-        check "bs1-verify --unlock: typed, not the drive (UNLOCK=attended, each volume typed)" \
+        check "bs1-verify --unlock: typed, not the drive, after the 30 s keyfile-timeout (UNLOCK=attended, each volume typed, /home's as home)" \
             sh -c "grep -qx UNLOCK=attended '$W/unlock-nodrive.txt' && grep -qx '  luks-$ru typed' '$W/unlock-nodrive.txt' &&
-                   grep -qx '  luks-$hu typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
+                   grep -qx '  home typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
         vm_off root 'systemctl poweroff'
     else

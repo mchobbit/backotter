@@ -629,7 +629,7 @@ class Rehearsal(unittest.TestCase):
 
     def test_boots_in_order(self):
         order = [QTEXT.index(s) for s in ("vm rescue rescue", "$RUN --dry-run $SERIAL $ARGS", "$RUN $SERIAL $ARGS'\" >\"$W/bootstrap.log\"",
-                                          "vm centos drive", "systemd-cryptsetup@home.service)\" !=", '<<<"$RPM_SIG_SH"',
+                                          "vm centos drive", "systemd-cryptsetup@home.service)\" = /run/systemd/generator.late/", '<<<"$RPM_SIG_SH"',
                                           'rpm_check "$W/rpm-signatures.txt"', "adopt centos", "vm centos-drive drive",
                                           "vm centos-nodrive\n")]
         self.assertEqual(order, sorted(order))
@@ -668,11 +668,12 @@ class Rehearsal(unittest.TestCase):
         ru, hu, su = UUIDS["/"], UUIDS["/home"], UUIDS["swap"]
         rc, want = self.run_fn("want_record", 'want_record "$@"', ru, hu, su)
         self.assertEqual(rc, 0)
-        vols = " ".join(sorted(f"luks-{u}:{u}:S" for u in (ru, hu, su)))
+        # /home's volume is home, gpt-auto's name (bs1-luks lk_ga_volume).
+        vols = " ".join(sorted([f"luks-{ru}:{ru}:S", f"home:{hu}:S", f"luks-{su}:{su}:S"]))
         self.assertEqual(want, f"family=S generator=dracut volumes={vols} label=mybig512 "
-                               "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
-        line = (f"family=S generator=dracut volumes=luks-{su}:{su}:S luks-{ru}:{ru}:S luks-{hu}:{hu}:S label=mybig512 "
-                "path=/backshot1/keys/disk-passphrase fstype=xfs")
+                               f"path=/backshot1/keys/disk-passphrase fstype=xfs renamed=home:{hu}:luks-{hu}\n")
+        line = (f"family=S generator=dracut volumes=luks-{su}:{su}:S luks-{ru}:{ru}:S home:{hu}:S label=mybig512 "
+                f"path=/backshot1/keys/disk-passphrase fstype=xfs renamed=home:{hu}:luks-{hu}")
         rc, got = self.run_fn("rec_sorted", 'rec_sorted "$1"', line)
         self.assertEqual((rc, got), (0, want))
 
@@ -724,12 +725,13 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(installed(tab + f"home UUID={hu} none discard\n"))
         self.assertFalse(installed("".join(tab.splitlines(True)[:2])))
         self.assertFalse(installed(tab.replace(" none ", "\tnone ", 1)))
-        # After bs1-adopt: each line the drive's key, its options kept.
+        # After bs1-adopt: each line the drive's key, its options kept;
+        # /home's named home.
         r = subprocess.run([BASH, "-c", f"KEYSPEC={KEYSPEC}\n" + fns + qfunction("want_crypttab_line")
-                            + 'for u in "$@"; do want_crypttab_line "$u" "$1"; echo; done', "x", ru, hu, su],
-                           capture_output=True, text=True, timeout=30)
+                            + 'for u in "$@"; do want_crypttab_line "$u" "$1" $([[ $u == "$2" ]] && echo home); echo; done',
+                            "x", ru, hu, su], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, EL10_ADOPTED)
+        self.assertEqual(r.stdout, EL10_ADOPTED_HOME)
 
     def test_nic_at_one_slot(self):
         # The first rehearsal's boot 2: Anaconda's connection names the
@@ -869,16 +871,31 @@ class Rehearsal(unittest.TestCase):
             listed = got.split("no unit failed:", 1)[1].split(" (", 1)[0].split()
             self.assertEqual(tuple(u for u in listed if u.endswith(".service")), left, (case, got))
 
-    def test_gpt_auto_check_stops_before_adopt(self):
-        # Stock EL10's /home is opened twice (rehearsal 2); until the user
-        # decides how BackShot1 handles it, the check fails and adopt
-        # doesn't run (it runs only with no failure so far).
-        self.assertIn("systemctl show -P FragmentPath systemd-cryptsetup@home.service)\" != "
+    def test_gpt_auto_and_the_rename(self):
+        # Stock EL10's /home is opened twice before bs1-adopt (rehearsal 2):
+        # boot 2 records which name won and checks gpt-auto's unit is in
+        # effect; the user chose option A (2026-12-12): bs1-adopt names
+        # crypttab's line home, and the drive boot checks crypttab's unit
+        # opened it, with its key device.  The race is excused in boot 2
+        # only.
+        self.assertIn("systemctl show -P FragmentPath systemd-cryptsetup@home.service)\" = "
                       "/run/systemd/generator.late/systemd-cryptsetup@home.service", QTEXT)
+        self.assertIn('tee "$W/home-race.txt"', QTEXT)
         self.assertIn("        if ((${#fails[@]} == 0)); then adopt centos; fi\n", QTEXT)
         self.assertIn('no_failed_unit "$W/failed.txt" "$hu" "$hmap"\n', QTEXT)
         self.assertEqual(QTEXT.count('    no_failed_unit "$W/$n-failed.txt"\n'), 1)
         self.assertNotIn('check "no unit failed', QTEXT.replace(qfunction("no_failed_unit"), ""))
+        adopt = qfunction("adopt")
+        self.assertIn('want_crypttab_line "$hu" "$ru" home', adopt)
+        self.assertIn("is named home, systemd-gpt-auto-generator's name for it (it was luks-$hu)", adopt)
+        self.assertIn("unchanged; the initramfs isn't remade", adopt)
+        self.assertIn("test \"$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)\" = "
+                      "/run/systemd/generator/systemd-cryptsetup@home.service", QTEXT)
+        self.assertIn("keydev-home", QTEXT)
+        for word in ("drive", "typed"):
+            self.assertIn(f"grep -qx '  home {word}'", QTEXT)
+            self.assertNotIn(f"grep -qx '  luks-$hu {word}'", QTEXT)
+        self.assertIn("/home is on /dev/mapper/home", qfunction("booted"))
 
     def rpm_sig(self, keys, rpms, listed=None):
         """RPM_SIG_SH run with stub gpg, mount, umount and rpmkeys: KEYS
@@ -1006,6 +1023,8 @@ EL10_TAB = "".join(f"luks-{u} UUID={u} none discard" + (f",{KDUMP_OPTS}{u}" if m
                    for m, u in UUIDS.items())
 EL10_ADOPTED = "".join(f"luks-{u}\tUUID={u}\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tdiscard"
                        + (f",{KDUMP_OPTS}{u}" if m == "/" else "") + ",keyfile-timeout=30s\n" for m, u in UUIDS.items())
+# And with /home's line named home, gpt-auto's name (bs1-luks lk_ga_volume).
+EL10_ADOPTED_HOME = EL10_ADOPTED.replace(f"luks-{UUIDS['/home']}\t", "home\t")
 EL10_CMDLINE = (f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-6.12.0-211.el10.x86_64 root=UUID=0a1b2c3d-0000-4000-8000-000000000001 ro "
                 f"crashkernel=2G-64G:256M,64G-:512M resume=UUID=0a1b2c3d-0000-4000-8000-000000000002 "
                 f"rd.luks.uuid=luks-{UUIDS['/']} rd.luks.uuid=luks-{UUIDS['swap']} rhgb quiet")
@@ -1067,6 +1086,30 @@ class FamilyS(unittest.TestCase):
         tab.write_text(r.stdout)
         r2 = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
         self.assertEqual(r2.stdout, EL10_ADOPTED)
+
+    @unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+    def test_home_renamed_for_gpt_auto(self):
+        # The edit luks_adopt makes for /home when gpt-auto opens it
+        # (lk_ga_volume: |home|luks-<UUID> on the S edit), whichever name
+        # /home is open as: EL10's lines become EL10_ADOPTED_HOME, the
+        # kdump options kept, and a second run (either name) reproduces it.
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        tab = d / "crypttab"
+        hu = UUIDS["/home"]
+        script = f'. "{BS1}/bs1-luks"; LK_KEYSPEC={KEYSPEC}; lk_tab_edit "$@"'
+        for opened in (f"luks-{hu}", "home"):
+            with self.subTest(opened):
+                tab.write_text(EL10_TAB)
+                edits = [f"luks-{u}|S|{u}|1|{int(m != '/home')}" for m, u in UUIDS.items() if m != "/home"]
+                edits.append(f"{opened}|S|{hu}|1|0||home|luks-{hu}")
+                r = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
+                self.assertEqual((r.returncode, r.stdout), (0, EL10_ADOPTED_HOME), r.stderr)
+                tab.write_text(r.stdout)
+                for again in (f"luks-{hu}", "home"):
+                    edits[-1] = f"{again}|S|{hu}|1|0||home|luks-{hu}"
+                    r2 = subprocess.run([BASH4, "-c", script, "x", str(tab), *edits], capture_output=True, text=True, timeout=30)
+                    self.assertEqual(r2.stdout, EL10_ADOPTED_HOME)
 
 
 if __name__ == "__main__":

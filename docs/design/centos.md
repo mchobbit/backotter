@@ -5,9 +5,11 @@ on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
 rehearsal"). The second answered on SSH and failed three checks before
 bs1-adopt (see "Rehearsal 2"). Two of the causes are fixed in the
-rehearsal. The third is stock CentOS Stream 10 and needs the user's
-decision before BackShot1 can unlock it from the drive: systemd's
-gpt-auto generator opens /home a second time. Nothing has run on the A100.
+rehearsal. The third is stock CentOS Stream 10: systemd's gpt-auto
+generator opens /home a second time. The user chose option A (2026-12-12):
+bs1-adopt now names /home's crypttab line `home`, gpt-auto's name, so one
+unit opens it with the drive's key. The rehearsal checks that, but has not
+been run again yet. Nothing has run on the A100.
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -282,6 +284,43 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
   the drive's key.
 - /home is a late volume. systemd-cryptsetup in the booted system opens it,
   with the same key spec, through its keydev mount.
+- /home's line is renamed `home` (the user's option A, 2026-12-12; see
+  "Rehearsal 2"). systemd-gpt-auto-generator opens /home's partition as
+  `home`, because blivet gives it the Linux /home type. crypttab's
+  `systemd-cryptsetup@home.service`, in /run/systemd/generator, then
+  replaces gpt-auto's copy, in generator.late. One unit opens /home, with
+  the drive's key. How it works:
+  - **When it applies.** bs1-luks's `lk_ga_volume` renames a family S
+    volume's line only when all of these hold. The sources are
+    systemd-gpt-auto-generator(8) on the image (systemd 257) and upstream
+    v257's code.
+    - The volume opens late.
+    - systemd is init, and the generator is installed and not masked
+      (systemd.generator(7)). This is not a container.
+    - `systemd.gpt_auto` is not false. The SystemdOptions EFI variable is
+      read first, then /proc/cmdline. `rd.systemd.gpt_auto` counts only in
+      the initrd, which never looks for /home.
+    - The partition is on the root's disk, found as `blockdev_get_root`
+      finds it: one device-mapper level down, on a single disk. The disk is
+      GPT.
+    - The partition's type is Linux /home (`home`) or Linux server data
+      (`srv`). It has no no-auto attribute, and it is the first partition of
+      that type.
+    - /var, /var/tmp and swap are left out: their rules were not verified.
+  - **What changes.** Only crypttab's name field. fstab mounts /home by its
+    XFS UUID.
+  - **When it refuses.** The install is attended (family A) when the old
+    name or the volume's UUID is used elsewhere: on the command line, in
+    fstab, kdump.conf, dracut's configuration, GRUB's defaults,
+    /etc/kernel/cmdline, the BLS entries or /etc/systemd/system. Stock EL10
+    uses neither. It is also attended when crypttab has two lines for the
+    volume.
+  - **Either name.** Whichever unit won this boot's race, the line is found
+    by its UUID. It is renamed in place: no second line is added.
+  - **The record.** It names the volume `home:<UUID>:S`, so
+    `bs1-verify --unlock` reads `keydev-home`. It also has
+    `renamed='home:<UUID>:luks-<UUID>'`.
+  - **Undo.** `--luks-off` puts the original crypttab back.
 - `rd.luks.uuid` does not override crypttab. The `over` pattern matches only
   `rd.luks.options`, `rd.luks.key` and `rd.luks.crypttab`.
 - The root's kdump options stay. `lk_tab_edit` drops only `keyfile-*`
@@ -296,8 +335,8 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
 
 `bs1-verify --unlock` reads each volume's
 `/run/systemd/cryptsetup/keydev-NAME` mount from this boot's journal. All
-three volumes are expected to say `drive` with the drive in, and `typed`
-without it.
+three volumes (/home's as `home`) are expected to say `drive` with the drive
+in, and `typed` without it.
 
 The unit tests check:
 
@@ -305,16 +344,27 @@ The unit tests check:
 - with bash 4, `lk_tab_line` and `lk_tab_edit` on three Anaconda lines, and
   that a second edit reproduces the first;
 - with bash 4, the same on EL10's real lines (the root's with the kdump
-  options), against the line the rehearsal expects after bs1-adopt.
+  options), against the line the rehearsal expects after bs1-adopt;
+- with bash 4, /home's line renamed `home` on those lines, whichever name
+  /home is open as, and a second edit reproduces it.
+
+test_bs1_luks.py covers the rest:
+- `lk_ga_name` on a fake sysfs, lsblk and generator directory. Its negative
+  cases include `systemd.gpt_auto=0` (on the command line or in the EFI
+  variable), a masked generator, a container, another disk, a root on LVM,
+  a multi-device btrfs root, MBR, the no-auto attribute and a second /home.
+- `luks_adopt` and `--luks-off` on EL10's files, with either name won, the
+  reruns and the reboot. The negative cases are `gpt_auto=0`, a Linux data
+  partition, an early /home, another family, and the refusals.
 
 The Mac has only bash 3.2, so that bash 4 test skips here. The same two
 functions were run by hand under bash 3.2 on 2026-12-11. They gave
 `none discard` for each line, and three tab-separated lines ending
 `discard,keyfile-timeout=30s`.
 
-For the kdump options, no shared BackShot1 file needs a change. For
-/home, family S as it stands does not work on stock EL10: see "Rehearsal 2"
-and its open decision.
+For the kdump options, no shared BackShot1 file needs a change. For /home,
+bs1-luks gained the gpt-auto rename. Other installs, and family S volumes
+that gpt-auto does not open, are handled as before.
 
 ## Rehearsal
 
@@ -348,8 +398,9 @@ It runs four boots, as kubuntu.md's rehearsal:
    - Enforcing, and no AVC/USER_AVC/SELINUX_ERR;
    - the layout in the table above (five partitions, three LUKS2, no LVM;
      /home may be open as gpt-auto's `home`);
-   - no gpt-auto unit for /home beside crypttab's. This fails on stock EL10
-     and keeps bs1-adopt from running until the user decides;
+   - gpt-auto's `systemd-cryptsetup@home.service` is in effect
+     (generator.late), and which name won this boot is written to
+     `home-race.txt`;
    - crypttab exactly as EL10 writes it (above), BLS and rd.luks.uuid, the
      initramfs modules, the ESP files, and BootCurrent = shimx64;
    - graphical.target and gdm;
@@ -368,16 +419,21 @@ It runs four boots, as kubuntu.md's rehearsal:
      (any other count is a HARNESS line);
    - then BackShot1's scripts staged as `backshot1 stage` does, and
      `bs1-adopt` twice:
-     - the record is family S, dracut, all three volumes, xfs;
+     - the record is family S, dracut, all three volumes (/home's as
+       `home`), xfs, `renamed=home:<UUID>:luks-<UUID>`;
      - each crypttab line has the drive's key, with its options kept
        (the root's kdump options too) and `keyfile-timeout=30s`;
+     - /home's line is named `home`, and the log says so;
      - the initramfs crypttab has it for / and swap;
      - the second run is "unchanged; the initramfs isn't remade".
-3. **centos-drive.** Nothing typed. `bs1-verify --unlock` says
-   `UNLOCK=drive`, and each volume `drive`.
+3. **centos-drive.** Nothing typed. No unit failed, and no race is excused.
+   /home is on `/dev/mapper/home`, opened by crypttab's
+   `systemd-cryptsetup@home.service` (/run/systemd/generator) with its
+   `keydev-home` mount. `bs1-verify --unlock` says `UNLOCK=drive`, and each
+   volume `drive`.
 4. **centos-nodrive.** The disk alone. The passphrase is typed after the
    30 s keyfile-timeout. The result is `UNLOCK=attended`, each volume
-   `typed`, and no_leak.
+   `typed` (/home's as `home`), and no_leak.
 
 To be run only after the user says so, on a host picked with
 `testvm/pick-host --reserve 6 12 --guest …`. It runs from a branch-work copy
@@ -524,12 +580,16 @@ the A100 would do the same. Needs the user's decision.**
     won the race in the adopt boot, `lk_tab_line` finds crypttab's line by
     UUID, but `lk_tab_edit` matches by name. It would then append a second
     line, `home UUID=… <key>`, and leave `luks-<UUID> … none discard`
-    unchanged. The record would name `home`.
-- **What changed now:** the rehearsal accepts /home open as either name.
+    unchanged. The record would name `home`. (Fixed with option A: the
+    renamed line is matched by its old name, its new name or its UUID.)
+- **What changed then:** the rehearsal accepts /home open as either name.
   `no_failed_unit` excuses the race's loser in boot 2 only, and only when
-  its journal says "in use". A new check fails while gpt-auto's unit for
-  /home is in effect. bs1-adopt does not run until the decision is made.
-- **The decision.** Choose one of these:
+  its journal says "in use".
+- **The decision: A (the user, 2026-12-12).** It is built as above, in
+  "BackShot1's unlock: family S". Boot 2 now records which name won the
+  race and checks that gpt-auto's unit is in effect, so bs1-adopt runs.
+  The later boots check that crypttab's `home` unit opened /home. The
+  options were:
   - **A (recommended):** bs1-luks, family S. When a late volume's partition
     has a type gpt-auto opens (Linux /home as `home`; /srv, /var, /var/tmp
     and swap likewise) and gpt-auto is on, bs1-adopt renames that volume's
@@ -611,9 +671,12 @@ passphrase opening all three volumes. The second settled these:
 
 Still open:
 
-- How BackShot1 handles gpt-auto's second unit for /home (the decision in
-  "Rehearsal 2"). Until then, bs1-adopt, the drive boot and the no-drive
-  boot have not run.
+- bs1-adopt with the gpt-auto rename (the user's option A), the drive boot
+  and the no-drive boot have not run. In particular, it is not yet seen in
+  a real boot that crypttab's `systemd-cryptsetup@home.service` replaces
+  gpt-auto's, and that gpt-auto's leftover dependencies (its `wants` link
+  from the partition's device, and the job-timeout drop-in for
+  `dev-mapper-home.device`) do no harm.
 - The new RPM check under SELinux on the installed system. It was tried
   only in a chroot without SELinux.
 - That kexec, the kexec'd kernel's EFI runtime services, and the A100's

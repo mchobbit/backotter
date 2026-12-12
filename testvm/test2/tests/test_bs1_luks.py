@@ -121,6 +121,28 @@ class TabEdit(Tmp):
     def test_d_adds_no_line(self):
         self.assertEqual(self.edit("other UUID=x none luks\n", "root|D|abc|0|0"), "other UUID=x none luks\n")
 
+    def test_s_renamed_for_gpt_auto(self):
+        # EL10's /home line, renamed to gpt-auto's "home" (lk_ga_volume):
+        # whether crypttab's luks-<UUID> or gpt-auto's home won the race at
+        # this boot (the edit's NAME is the open one), one line, renamed; a
+        # second run over the result, either way, reproduces it.
+        tab = "luks-abc UUID=abc none discard\nluks-r UUID=r none discard\n"
+        want = f"home\tUUID=abc\t{KEYSPEC}\tdiscard,keyfile-timeout=30s\nluks-r UUID=r none discard\n"
+        for opened in ("luks-abc", "home"):
+            with self.subTest(opened):
+                out = self.edit(tab, f"{opened}|S|abc|1|0||home|luks-abc")
+                self.assertEqual(out, want)
+                for again in ("luks-abc", "home"):
+                    self.assertEqual(self.edit(out, f"{again}|S|abc|1|0||home|luks-abc"), want)
+
+    def test_s_renamed_adds_one_line_under_the_new_name(self):
+        self.assertEqual(self.edit("", "home|S|abc|1|0||home|-"), f"home\tUUID=abc\t{KEYSPEC}\tkeyfile-timeout=30s\n")
+
+    def test_s_without_a_rename_still_matches_by_name_only(self):
+        # As before: no NEW, so a line by another name is another volume's.
+        out = self.edit("luks-abc UUID=abc none discard\n", "home|S|abc|1|0")
+        self.assertEqual(out, f"luks-abc UUID=abc none discard\nhome\tUUID=abc\t{KEYSPEC}\tkeyfile-timeout=30s\n")
+
 
 @unittest.skipUnless(shutil.which("sh"), "no sh")
 class UnlockKey(Tmp):
@@ -2509,6 +2531,18 @@ class AdoptD(Tmp):
         self.assertIn(f"luks-{MX_ROOT}:{MX_ROOT}:D luks-{MX_HOME}:{MX_HOME}:S", out)
         self.assertIn(f"luks-{MX_HOME}\tUUID={MX_HOME}\t{KEYSPEC}\tluks,discard,keyfile-timeout=30s\n", (self.t / "crypttab").read_text())
 
+    def test_systemd_late_volume_of_family_d_keeps_its_name(self):
+        # Family D: no gpt-auto rename (that is S's alone), even for a
+        # volume gpt-auto would open.
+        self.init = "systemd"
+        self.tab = self.tab.replace(f"UUID={MX_ROOT} none {MX_OPTS}", f"UUID={MX_ROOT} none luks,discard")
+        self.tab = self.tab.replace(f"UUID={MX_HOME} none {MX_OPTS}", f"UUID={MX_HOME} none luks,discard")
+        (self.t / "crypttab").write_text(self.tab)
+        out = self.adopt("lk_ga_name() { echo home; }\nluks_adopt")
+        self.assertIn(f"luks-{MX_ROOT}:{MX_ROOT}:D luks-{MX_HOME}:{MX_HOME}:S", out)
+        self.assertIn(f"luks-{MX_HOME}\tUUID={MX_HOME}\t{KEYSPEC}\tluks,discard,keyfile-timeout=30s\n", (self.t / "crypttab").read_text())
+        self.assertNotIn("renamed=", self.rec())
+
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
 class KeyscriptOurs(Tmp):
@@ -3408,6 +3442,324 @@ class AdoptBsd(Tmp):
                            capture_output=True, text=True, env=self.env())
         self.assertEqual(r.returncode, 0)
         self.assertIn("skipped (BS1_LUKS=no)", r.stdout)
+
+
+# systemd-gpt-auto-generator (bs1-luks lk_ga_*, docs/design/centos.md
+# "Rehearsal 2"): EL10's Standard Partition disk, as rehearsal 2's was.
+GA_HOME = "933ac7e1-2eb4-4f13-b844-0e14e2aef915"
+GA_SRV = "3b8f8425-20e0-4f3b-907f-1a25a76f98e8"
+GA_DATA = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+GA_PARTS = {1: "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", 2: GA_DATA, 3: "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+            4: GA_DATA, 5: GA_HOME}
+GA_R, GA_S, GA_H = UUID, OTHER, "33333333-4444-4555-8666-777777777777"
+
+
+class GptAutoFakes(Tmp):
+    """A fake sysfs (LK_SYS_BLOCK), lsblk, findmnt, generator directory and
+    SystemdOptions EFI variable for lk_ga_*: the disk nvme0n1 with GA_PARTS,
+    / on luks-R (dm-0) over nvme0n1p3."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.gens = t / "gens"
+        self.gens.mkdir()
+        exe(self.gens / "systemd-gpt-auto-generator", "#!/bin/sh\n")
+        self.cmdline = t / "proc-cmdline"
+        self.cmdline.write_text("BOOT_IMAGE=(hd0,gpt2)/vmlinuz root=UUID=x ro rd.luks.uuid=luks-R rhgb quiet\n")
+        self.efi = t / "SystemdOptions"
+        self.dev = t / "sys/devices"
+        self.blk = t / "sys/class/block"
+        self.blk.mkdir(parents=True)
+        self.lsblk = t / "lsblk"
+        self.lsblk.mkdir()
+        self.disk("nvme0n1", GA_PARTS)
+        self.dm("luks-R", "nvme0n1p3")
+        self.root("/dev/mapper/luks-R xfs fs-r")
+        exe(self.bin / "lsblk", f'#!/bin/sh\n# lsblk -dnro COLUMN /dev/NAME\ncat "{self.lsblk}/${{3##*/}}.$2" 2>/dev/null\n')
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1 $2" in
+            "-no TARGET") echo "{t}/drive" ;;
+            "-no SOURCE") echo /dev/sdb1 ;;
+            "-no FSTYPE") echo xfs ;;
+            "-nvro SOURCE,FSTYPE,UUID") [ "$4" = / ] && cat "{t}/root-mount" ;;
+            esac
+            exit 0
+            """))
+        exe(self.bin / "systemd-detect-virt", "#!/bin/sh\nexit 1\n")
+
+    def disk(self, name, parts, pttype="gpt", flags=None):
+        d = self.dev / name
+        d.mkdir(parents=True)
+        (self.blk / name).symlink_to(os.path.relpath(d, self.blk))
+        (self.lsblk / f"{name}.PTTYPE").write_text(pttype + "\n")
+        for n, ty in parts.items():
+            p = f"{name}{'p' if name[-1].isdigit() else ''}{n}"
+            (d / p).mkdir()
+            (d / p / "partition").write_text(f"{n}\n")
+            (self.blk / p).symlink_to(os.path.relpath(d / p, self.blk))
+            (self.lsblk / f"{p}.PARTTYPE").write_text(ty + "\n")
+            (self.lsblk / f"{p}.PARTFLAGS").write_text(((flags or {}).get(n, "")) + "\n")
+
+    def dm(self, name, *slaves):
+        d = self.dev / "virtual" / name
+        (d / "slaves").mkdir(parents=True)
+        (self.blk / name).symlink_to(os.path.relpath(d, self.blk))
+        for sl in slaves:
+            (d / "slaves" / sl).symlink_to(os.path.relpath((self.blk / sl).resolve(), d / "slaves"))
+
+    def root(self, line):
+        (self.t / "root-mount").write_text(line + "\n")
+
+    def ga_env(self):
+        t = self.t
+        return (f'LK_GA_GENS="{t}/run-gens {self.gens}" LK_GA_EFI_OPTIONS="{self.efi}" LK_GA_VOLATILE="{t}/volatile-root" '
+                f'LK_SYS_BLOCK="{self.blk}" LK_SYS_BTRFS="{t}/sys/fs/btrfs" LK_CMDLINE="{self.cmdline}" '
+                f'LK_GA_REFS="{t}/etc/fstab {t}/etc/kdump.conf {t}/etc/dracut.conf.d {t}/etc/default/grub {t}/etc/kernel/cmdline '
+                f'{t}/boot/loader/entries {t}/etc/systemd/system"\n')
+
+    def efi_options(self, text):
+        self.efi.write_bytes(b"\x07\x00\x00\x00" + text.encode("utf-16-le") + b"\x00\x00")
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class GptAutoName(GptAutoFakes):
+    """lk_ga_name DEV: the name systemd-gpt-auto-generator (systemd 257)
+    opens a LUKS partition under in the booted system, or none."""
+
+    def name(self, dev="/dev/nvme0n1p5", init="systemd"):
+        script = f'. "{BS1}/bs1-luks"\n{self.ga_env()}init={init}\nlk_ga_name "$1"'
+        r = subprocess.run([BASH, "-c", script, "x", dev], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.stderr, "")
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    def test_el10_home_is_home(self):
+        self.assertEqual(self.name(), "home")
+        self.assertIsNone(self.name("/dev/nvme0n1p3"), "the root's is gpt-auto's only in the initrd")
+        self.assertIsNone(self.name("/dev/nvme0n1p4"), "Linux data: not gpt-auto's")
+
+    def test_srv(self):
+        (self.lsblk / "nvme0n1p4.PARTTYPE").write_text(GA_SRV.upper() + "\n")
+        self.assertEqual(self.name("/dev/nvme0n1p4"), "srv")
+
+    def test_the_command_line(self):
+        base = self.cmdline.read_text().strip()
+        for words, want in (("systemd.gpt_auto=0", None), ("systemd.gpt_auto=No", None), ("systemd.gpt_auto=off", None),
+                            ("systemd.gpt_auto=0 systemd.gpt_auto", "home"), ("systemd.gpt_auto=0 systemd.gpt_auto=1", "home"),
+                            ("systemd.gpt_auto=false systemd.gpt_auto=bogus", None),
+                            ("systemd.gpt_auto=yes", "home"), ('"systemd.gpt_auto=0"', None),
+                            # rd.* counts in the initrd only, which finds no /home.
+                            ("rd.systemd.gpt_auto=0", "home"), ("rd.systemd.gpt_auto=0 systemd.gpt_auto=0", None)):
+            with self.subTest(words):
+                self.cmdline.write_text(f"{base} {words}\n")
+                self.assertEqual(self.name(), want)
+
+    def test_the_efi_variable_then_the_command_line(self):
+        self.efi_options("systemd.gpt_auto=0")
+        self.assertIsNone(self.name())
+        self.cmdline.write_text(self.cmdline.read_text().strip() + " systemd.gpt_auto=1\n")
+        self.assertEqual(self.name(), "home")
+
+    def test_masked_missing_or_not_systemd(self):
+        self.assertIsNone(self.name(init="sysv"))
+        (self.t / "run-gens").mkdir()
+        (self.t / "run-gens/systemd-gpt-auto-generator").symlink_to("/dev/null")
+        self.assertIsNone(self.name(), "masked in /run by /dev/null")
+        (self.t / "run-gens/systemd-gpt-auto-generator").unlink()
+        (self.t / "run-gens/systemd-gpt-auto-generator").write_text("")
+        self.assertIsNone(self.name(), "masked by an empty file")
+        shutil.rmtree(self.t / "run-gens")
+        (self.gens / "systemd-gpt-auto-generator").unlink()
+        self.assertIsNone(self.name(), "no generator")
+
+    def test_in_a_container(self):
+        exe(self.bin / "systemd-detect-virt", "#!/bin/sh\n[ \"$1\" = -cq ]\n")
+        self.assertIsNone(self.name())
+
+    def test_another_disk_than_the_roots(self):
+        self.disk("sda", {1: GA_HOME})
+        self.assertIsNone(self.name("/dev/sda1"))
+        # Unless the root is there.
+        self.dm("luks-B", "sda1")
+        self.root("/dev/mapper/luks-B xfs fs-b")
+        self.assertEqual(self.name("/dev/sda1"), "home")
+        self.assertIsNone(self.name())
+
+    def test_the_roots_disk(self):
+        # A root on a plain partition, on btrfs of one device or of two, on
+        # LVM over LUKS (one level down is still a dm device), over two
+        # disks; /run/systemd/volatile-root.
+        self.root("/dev/nvme0n1p3 xfs fs")
+        self.assertEqual(self.name(), "home")
+        (self.t / "sys/fs/btrfs/fsb/devices/nvme0n1p3").mkdir(parents=True)
+        self.root("/dev/nvme0n1p3 btrfs fsb")
+        self.assertEqual(self.name(), "home")
+        (self.t / "sys/fs/btrfs/fsb/devices/sda1").mkdir()
+        self.assertIsNone(self.name())
+        self.dm("vg-root", "luks-R")
+        self.root("/dev/mapper/vg-root xfs fs")
+        self.assertIsNone(self.name())
+        self.disk("sda", {1: GA_DATA})
+        self.dm("md-root", "nvme0n1p3", "sda1")
+        self.root("/dev/mapper/md-root xfs fs")
+        self.assertIsNone(self.name())
+        self.root("tmpfs tmpfs x")
+        self.assertIsNone(self.name())
+        (self.t / "volatile-root").symlink_to(self.blk / "nvme0n1p3")
+        self.assertEqual(self.name(), "home")
+
+    def test_mbr_or_noauto_or_not_the_first(self):
+        (self.lsblk / "nvme0n1.PTTYPE").write_text("dos\n")
+        self.assertIsNone(self.name())
+        (self.lsblk / "nvme0n1.PTTYPE").write_text("gpt\n")
+        (self.lsblk / "nvme0n1p5.PARTFLAGS").write_text("0x8000000000000000\n")
+        self.assertIsNone(self.name(), "no-auto")
+        (self.lsblk / "nvme0n1p5.PARTFLAGS").write_text("0x1000000000000000\n")
+        self.assertEqual(self.name(), "home", "read-only alone")
+        (self.lsblk / "nvme0n1p4.PARTTYPE").write_text(GA_HOME + "\n")
+        self.assertIsNone(self.name(), "p4 is the first /home")
+        self.assertEqual(self.name("/dev/nvme0n1p4"), "home")
+        (self.lsblk / "nvme0n1p4.PARTFLAGS").write_text("0x8000000000000001\n")
+        self.assertEqual(self.name(), "home", "p4 is no-auto, so p5 is the first")
+
+
+# EL10's crypttab and command line (as test_centos_bootstrap's), on GA_PARTS:
+# / on p3, the swap on p4 (Linux data), /home on p5 (Linux /home).
+GA_KDUMP = "x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-"
+GA_TAB = (f"luks-{GA_R} UUID={GA_R} none discard,{GA_KDUMP}{GA_R}\n"
+          f"luks-{GA_H} UUID={GA_H} none discard\nluks-{GA_S} UUID={GA_S} none discard\n")
+GA_OPTIONS = (f"root=UUID=0a1b2c3d-0000-4000-8000-000000000001 ro crashkernel=2G-64G:256M,64G-:512M "
+              f"resume=UUID=0a1b2c3d-0000-4000-8000-000000000002 rd.luks.uuid=luks-{GA_R} rd.luks.uuid=luks-{GA_S} rhgb quiet")
+GA_ADOPTED = (f"luks-{GA_R}\tUUID={GA_R}\t{KEYSPEC}\tdiscard,{GA_KDUMP}{GA_R},keyfile-timeout=30s\n"
+              f"home\tUUID={GA_H}\t{KEYSPEC}\tdiscard,keyfile-timeout=30s\n"
+              f"luks-{GA_S}\tUUID={GA_S}\t{KEYSPEC}\tdiscard,keyfile-timeout=30s\n")
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptGptAuto(GptAutoFakes, GrubBlsFakes):
+    """luks_adopt and luks_off on CentOS Stream 10's Standard Partition
+    install (rehearsal 2): / and the swap early, /home late on a Linux /home
+    partition, which systemd-gpt-auto-generator opens as "home" beside
+    crypttab's luks-<UUID>.  Its crypttab line becomes "home", whichever of
+    the two won the race at this boot; nothing else changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(GA_TAB, gb_grub(words="", linux=GA_OPTIONS.split(" ro ", 1)[1]), GA_OPTIONS + "\n", GA_OPTIONS,
+                   "# EL10\n", gb_grubenv(""))
+        (self.t / "etc/fstab").write_text("UUID=fs-r / xfs defaults 0 0\nUUID=fs-h /home xfs defaults 0 0\n")
+        self.opened("luks-" + GA_H)
+
+    def opened(self, hmap):
+        self.vols = [f"/dev/nvme0n1p3 {GA_R} luks-{GA_R}", f"/dev/nvme0n1p5 {GA_H} {hmap}", f"/dev/nvme0n1p4 {GA_S} luks-{GA_S}"]
+
+    def ga_adopt(self, what="luks_adopt", rc=0, late=("home", f"luks-{GA_H}")):
+        early = "lk_early() { [[ " + " && ".join(f"$1 != {n}" for n in late) + " ]]; }\n" if late else ""
+        return self.adopt(self.ga_env() + early + what, rc)
+
+    def test_crypttab_won_rerun_reboot_and_off(self):
+        before = self.files()
+        out = self.ga_adopt()
+        self.assertIn(f"family S (initramfs: dracut): luks-{GA_R}:{GA_R}:S home:{GA_H}:S luks-{GA_S}:{GA_S}:S", out)
+        self.assertIn(f"is named home, systemd-gpt-auto-generator's name for it (it was luks-{GA_H})", out)
+        self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+        self.assertIn(f"\nrenamed='home:{GA_H}:luks-{GA_H}'\n", self.rec())
+        self.assertIn(f"\nvolumes='luks-{GA_R}:{GA_R}:S home:{GA_H}:S luks-{GA_S}:{GA_S}:S'\n", self.rec())
+        self.assertEqual(self.dracut_calls(), [f"--force --kver {GB_KV}"])
+        self.assertEqual(self.image()["etc/crypttab"], GA_ADOPTED)
+        adopted = self.files()
+        rec = self.rec()
+        # Again, in the same boot (luks-H still open), and after the reboot
+        # (crypttab's unit opened it as home): unchanged.
+        for hmap in (f"luks-{GA_H}", "home"):
+            self.opened(hmap)
+            out = self.ga_adopt()
+            self.assertIn("unchanged; the initramfs isn't remade", out)
+            self.assertEqual(self.files(), adopted)
+            self.assertEqual(self.rec(), rec)
+            self.assertEqual(len(self.dracut_calls()), 1)
+        out = self.ga_adopt("luks_off")
+        self.assertIn(f"put back {self.tab}", out)
+        self.assertEqual(self.files(), before)
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
+    def test_gpt_auto_won(self):
+        # Rehearsal 2's boot: home open, crypttab's luks-H failed.
+        self.opened("home")
+        out = self.ga_adopt()
+        self.assertIn(f"home:{GA_H}:S", out)
+        self.assertEqual(self.tab.read_text(), GA_ADOPTED)
+        self.assertIn(f"\nrenamed='home:{GA_H}:luks-{GA_H}'\n", self.rec())
+        rec, adopted = self.rec(), self.files()
+        for hmap in ("home", f"luks-{GA_H}"):
+            self.opened(hmap)
+            self.assertIn("unchanged; the initramfs isn't remade", self.ga_adopt())
+            self.assertEqual((self.rec(), self.files()), (rec, adopted))
+
+    def as_before(self, out, late=True):
+        self.assertIn(f"luks-{GA_H}:{GA_H}:S", out)
+        self.assertNotIn("systemd-gpt-auto-generator", out)
+        self.assertEqual(self.tab.read_text(), GA_ADOPTED.replace("home\t", f"luks-{GA_H}\t"))
+        self.assertNotIn("renamed=", self.rec())
+
+    def test_gpt_auto_off_on_the_command_line(self):
+        for words in ("systemd.gpt_auto=0", "systemd.gpt_auto=no"):
+            with self.subTest(words):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                self.tab.write_text(GA_TAB)
+                (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz {GA_OPTIONS} {words}\n")
+                self.as_before(self.ga_adopt())
+
+    def test_not_a_gpt_auto_partition_type(self):
+        (self.lsblk / "nvme0n1p5.PARTTYPE").write_text(GA_DATA + "\n")
+        self.as_before(self.ga_adopt())
+
+    def test_opened_early(self):
+        # The initramfs opens /home too (lk_early): crypttab.initramfs's
+        # business, and gpt-auto finds /home only after it.
+        out = self.ga_adopt(late=())
+        self.assertNotIn("systemd-gpt-auto-generator", out)
+        self.assertIn(f"luks-{GA_H}\tUUID={GA_H}\t{KEYSPEC}\t", self.tab.read_text())
+        self.assertNotIn("renamed=", self.rec())
+
+    def test_another_family(self):
+        # dracut without its systemd module: attended, nothing changes.
+        before = self.files()
+        out = self.ga_adopt("lk_dracut_systemd() { false; }\nluks_adopt")
+        self.assertIn("family=A\n", self.rec())
+        self.assertNotIn("renamed=", self.rec())
+        self.assertNotIn("systemd-gpt-auto-generator", out)
+        self.assertEqual(self.files(), before)
+
+    def test_old_name_used_elsewhere_is_attended(self):
+        cases = [
+            ("fstab", lambda: (self.t / "etc/fstab").write_text(f"/dev/mapper/luks-{GA_H} /home xfs defaults 0 0\n"),
+             f"{self.t}/etc/fstab name the volume (luks-{GA_H}, or its UUID)"),
+            ("a unit", lambda: ((self.t / "etc/systemd/system").mkdir(parents=True, exist_ok=True),
+                                (self.t / "etc/systemd/system/x.mount").write_text(
+                                    f"[Unit]\nRequires=dev-mapper-luks\\x2d{GA_H.replace('-', chr(92) + 'x2d')}.device\n")),
+             "x.mount name the volume"),
+            ("the command line", lambda: (self.t / "proc-cmdline").write_text(
+                f"BOOT_IMAGE=/vmlinuz {GA_OPTIONS} rd.luks.uuid=luks-{GA_H}\n"),
+             f"rd.luks.uuid=luks-{GA_H} on the command line names luks-{GA_H}"),
+            ("two lines", lambda: self.tab.write_text(GA_TAB + f"home UUID={GA_H} none discard\n"),
+             f"has 2 lines for luks-{GA_H} (luks-{GA_H} home)"),
+        ]
+        for name, setup, why in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.t / "etc/backshot1", ignore_errors=True)
+                shutil.rmtree(self.t / "etc/systemd", ignore_errors=True)
+                self.write(GA_TAB, gb_grub(words="", linux=GA_OPTIONS.split(" ro ", 1)[1]), GA_OPTIONS + "\n", GA_OPTIONS,
+                           "# EL10\n", gb_grubenv(""))
+                (self.t / "etc/fstab").write_text("UUID=fs-h /home xfs defaults 0 0\n")
+                setup()
+                before = self.files()
+                out = self.ga_adopt()
+                self.assertIn(why, out)
+                self.assertIn("family=A\n", self.rec())
+                self.assertEqual(self.files(), before, "nothing changes")
+                self.assertEqual(self.dracut_calls(), [])
 
 
 if __name__ == "__main__":

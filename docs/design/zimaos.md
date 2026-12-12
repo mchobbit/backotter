@@ -481,16 +481,27 @@ noted; 7 is moot after step 0):
   against the dump's SHA-256, besides the GPT and p1's FAT serial, label,
   grubenv keys and GRUB.CFG. Any mismatch exits 1, which fails the boot
   stage before the NVRAM entry is made (it was never a warning step: exec
-  fails a stage on any non-zero exit). The message says to run the
-  restore stage again. The check reads the target's GPT in the target's
+  fails a stage on any non-zero exit). On a fresh restore the message
+  says to run the restore stage again. Where the restored system has
+  booted since (this restore's log on p8, `/DATA/.bko-holt/load.log`, has
+  a passed check for this dump and no restore stage began since; or
+  grubenv differs only in A_TRY, A_OK, B_TRY or B_OK), the message says
+  so, warns that re-running the restore stage would roll p1 and p7 back,
+  and gives the `efibootmgr --create ...` command to run by hand; the
+  check still exits 1. It prints a line per raw partition it hashes (about
+  12 GiB for a real install), and the step's why says how much it reads. The check reads the target's GPT in the target's
   own logical sector size (sysfs's `logical_block_size`; an image file's
   by where its GPT header is), not the dump's.
 - **Offline, every disk of the rescue system is looked at.** `dump --disk`
   reads each disk in `/sys/block` for the fixed PARTUUIDs, not only those
   it was given, and refuses (`duplicate`) when another one carries them:
   `/dev/disk/by-partuuid` and ZimaOS's init could take that disk's
-  partitions. The raw partitions are marked and hashed only when nothing
-  is refused. The slot's os-release must say `ID=zimaos`.
+  partitions. Only disks the kernel partitioned count, so dm devices,
+  loops without partition scanning and zram are skipped; a dm (multipath)
+  or md disk's slaves are that same disk. A disk that fails to open, reads
+  short (EIO) or doesn't answer within 10 s gets a `host_disk_unread`
+  warning. Live and offline, the raw partitions are marked and hashed only
+  when nothing is refused (live: `zimaos::live_pre` runs first). The slot's os-release must say `ID=zimaos`.
 - **The offline gate's file is recorded.** The dump reads p8 (offline
   through its own read-only mount, as for p7) and records whether `.log`
   is there (`boot.zimaos.data.log`), as GNOME OS records
@@ -502,9 +513,16 @@ noted; 7 is moot after step 0):
   dump has no MACHINE_ID (grubenv's or the command line's).
 - **The next slot as GRUB.CFG picks it.** `next_boot` follows 1.8.1's
   selection loop (the whole GRUB.CFG is the tests' constant, SHA-256
-  4b38b104...): GRUB's numbers (`grub_strtol`: a non-number is 0, hex and
-  octal prefixes), an ORDER word that isn't A or B passed over, and with
-  no slot good, B's rescue shell if B_OK is 1, else A's if A_OK is 1.
+  4b38b104..., now `zimaos::GRUB_CFG_SHA256`; another GRUB.CFG gets a
+  `grub_cfg_unknown` warning): GRUB's numbers as test.c's `grub_strtosl`
+  reads them (a non-number is 0, hex and octal prefixes, truncated to a
+  32-bit int), an ORDER word that isn't A or B passed over, and with no
+  slot good, B's rescue shell if B_OK is 1, else A's if A_OK is 1. If
+  neither, `default` stays 99, past the four menu entries, so GRUB boots
+  entry 0, slot A's normal boot: `next_boot` says slot A with
+  `fallback: true`, the dump warns `next_boot_fallback`, and the offline
+  dump reads os-release from p3 instead of refusing (`slot` is a live-only
+  refusal now).
 - **Only p8 is fitted.** `--fit-largest` and `--fit` change casaos-data
   (p8) whatever the other partitions' sizes; a raw partition is never
   resized (fit refused one before; now it never picks one on ZimaOS).

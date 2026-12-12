@@ -312,12 +312,11 @@ runs. Backups and restores are attended.
   `start_service avahi-daemon avahidaemon` finds neither name. It stops
   with "couldn't start any of: avahi-daemon avahidaemon", and `start_mdns`
   fails under `set -e`. A patched `start_runit` passed, ran a second time
-  with no change, and wrote family A as expected. The patch:
-  where there is no `/var/service` but there is an
-  `/etc/runit/runsvdir/default`, use that as the live directory, and take
-  the service from `/usr/share/runit/sv.current` when `/etc/sv` has none.
-  The rehearsal fails at "bs1-adopt passes" until bs1-adopt has this
-  (bs1-* are shared, and not changed here).
+  with no change, and wrote family A as expected. Fixed in bs1-adopt
+  (2026-12-12, tests in `test_bs1_runit.py`): where there is no
+  `/var/service` but there is an `/etc/service` (-> runsvdir/current, what
+  `runsvdir -P` and `sv` use), `start_runit` links there, and takes the
+  service from `/usr/share/runit/sv.current` when `/etc/sv` has none.
 - **runit-init's install with policy-rc.d** and sysvinit-core's removal in
   a chroot: expected to work, not yet seen. Simulated on the image's state
   after the remove and autoremove, apt installs runit-init, runit,

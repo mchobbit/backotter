@@ -493,7 +493,15 @@ slk_install() {     # slk_install NAME...: those not installed, from the tree
 
 start_runit() {     # start_runit NAME: a service just linked in takes runsvdir a few seconds to notice
     local dir=/etc/sv live=/var/service i
-    if [[ -d /etc/runit/sv ]]; then dir=/etc/runit/sv live=/run/runit/service; fi   # Artix
+    if [[ -d /etc/runit/sv ]]; then dir=/etc/runit/sv live=/run/runit/service   # Artix
+    elif [[ ! -d $live && -d /etc/service ]]; then
+        # Debian, Devuan: runsvdir -P and sv use /etc/service (-> runsvdir/current,
+        # normally default).  runit-services' services (avahi-daemon) are in
+        # /usr/share/runit/sv.current, with no /etc/sv copy; /etc/sv's win, as
+        # in trigger_sv.
+        live=/etc/service
+        [[ -d $dir/$1 || ! -d /usr/share/runit/sv.current/$1 ]] || dir=/usr/share/runit/sv.current
+    fi
     [[ -d $dir/$1 ]] || return 2
     [[ -e $live/$1 ]] || ln -s "$dir/$1" "$live/"
     for i in $(seq 20); do

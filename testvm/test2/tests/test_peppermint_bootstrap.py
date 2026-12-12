@@ -1495,6 +1495,26 @@ class Guest(unittest.TestCase):
         self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
         self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPEPTEST", self.opts(argv, "-device"))
 
+    def test_guest_first_boot_has_a_fresh_store(self):
+        """The guest's first boot gets a fresh variable store, as vm-run's
+        every boot: the rescue boot's (its BootOrder pruned of the disk by
+        the stick's bootindex) put the disk's entry after OVMF's EFI shell,
+        and the first build's first boot started the shell.  The rehearsal
+        keeps its one store (its Secure Boot firmware has no shell)."""
+        start = QTEXT.index('    if [[ -n $GUEST ]]; then\n        echo "== peppermint: ')
+        block = QTEXT[start:QTEXT.index("    shots peppermint 30 60 90 150\n", start)]
+        ovmf = self.t / "ovmf"
+        ovmf.mkdir()
+        (ovmf / "OVMF_VARS_4M.fd").write_text("fresh\n")
+        for guest, want, boot in (("peppermint", "fresh\n", "vm peppermint - typed"),
+                                  ("", "rescue's\n", "vm peppermint drive typed")):
+            (self.t / "vars.fd").write_text("rescue's\n")
+            r = self.bash(f'W={self.t} OVMF={ovmf} BIG=mybig512 GUEST={guest}\n'
+                          f'vm() {{ echo "vm $*"; cat "$W/vars.fd"; }}\n{block}')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[1:], [boot, want.strip()], guest)
+            self.assertEqual((self.t / "vars.fd").read_text(), want, guest)
+
     def test_firmware_entry_words(self):
         """booted()'s BootCurrent check: OVMF's own entry for each disk."""
         nvme = "Boot0004* UEFI QEMU NVMe Ctrl BKOPEPTEST 1\tPciRoot(0x0)/Pci(0x2,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)"

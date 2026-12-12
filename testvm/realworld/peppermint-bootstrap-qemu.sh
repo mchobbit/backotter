@@ -84,10 +84,11 @@
 # checks made, with the host name NAME, a 32 GiB virtio disk (vda, the same
 # serial: the farm's bus, so the fstab module's SSD test reads vda's
 # rotational flag) and OVMF without Secure Boot (vm-run --no-secure-boot's
-# firmware, on the same variable store); then the peppermint boot alone (the
-# disk only, the passphrase typed at GRUB), its checks made (the fstab and
-# /tmp ones as the module decides for vda; the firmware's own entry for the
-# virtio disk), and, in BackShot1's adopt's place, the script
+# firmware); then the peppermint boot alone (the disk only, on a fresh
+# variable store as vm-run's every boot, the passphrase typed at GRUB), its
+# checks made (the fstab and /tmp ones as the module decides for vda; the
+# firmware's own entry for the virtio disk), and, in BackShot1's adopt's
+# place, the script
 # PEPPERMINT_GUEST_SETUP=FILE run as root on it (bash -s, its output in
 # WORK_DIR/guest-setup.log).  No nodrive boot.  Prints INSTALLED in PASS's
 # place; WORK_DIR/keys (id_ed25519, disk-passphrase) and
@@ -434,6 +435,12 @@ if ((${#fails[@]} == 0)); then
     t0=$SECONDS
     if [[ -n $GUEST ]]; then
         echo "== peppermint: the guest's disk alone, the removable path, the passphrase typed at GRUB only"
+        # A fresh variable store, as vm-run gives the guest's every boot.  The
+        # rescue boot's store (the stick at bootindex 1) has a BootOrder that
+        # QEMU's boot order pruned of the disk, so the disk's new entry came
+        # after the EFI shell, which this firmware has (the Secure Boot build
+        # the rehearsal boots has none), and OVMF started the shell.
+        cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
         vm peppermint - typed
     else
         echo "== peppermint: the disk and $BIG, the removable path, the passphrase typed at GRUB only"

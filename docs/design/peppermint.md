@@ -292,8 +292,15 @@ no version: neither the ISO nor os-release has one.
 - **The install** goes onto a 32 GiB virtio disk (vda, serial BKOPEPTEST)
   with OVMF without Secure Boot (vm-run `--no-secure-boot`'s firmware), and
   the host name NAME. The rescue boot and its checks are the rehearsal's.
-- **Its first boot** is the disk alone, with the passphrase typed at GRUB.
-  It runs the rehearsal's checks, with two changes:
+- **Its first boot** is the disk alone, with the passphrase typed at GRUB,
+  on a fresh variable store, as vm-run gives every boot. The rescue boot's
+  store will not do: QEMU's boot order (the stick at bootindex 1) pruned
+  the disk from its BootOrder, so the disk's new entry came after the EFI
+  shell. OVMF without Secure Boot has a shell, so it started the shell and
+  never reached GRUB (the first build, 2026-12-12). The rehearsal's Secure
+  Boot firmware has no shell, and the rehearsal keeps one store, as the
+  Thinkpad does. The first boot runs the rehearsal's checks, with two
+  changes:
   - The firmware's own entry for the disk is OVMF's "UEFI Misc Device",
     not the NVMe's.
   - The fstab module's SSD test reads vda's rotational flag, which is 1 on

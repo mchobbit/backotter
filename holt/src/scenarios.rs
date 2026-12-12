@@ -15,6 +15,7 @@ use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 mod bystanders;
+mod easyos;
 mod espcopies;
 mod gnomeos;
 mod mageia;

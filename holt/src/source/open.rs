@@ -2200,18 +2200,30 @@ impl<'a> Opener<'a> {
             })?;
         }
         let mut frugal: Vec<String> = Vec::new();
+        let mut easyos: Vec<String> = Vec::new();
         for d in plain {
             let opts = parse::clean_options(&d.fstype);
             match self.probe(
                 &["mount", "-t", &d.fstype, "-o", opts, &d.name, &probe],
                 &probe,
-                |s| (s.is_root(&probe), s.puppy_dirs(&probe)),
+                |s| {
+                    (
+                        s.is_root(&probe),
+                        s.puppy_dirs(&probe),
+                        crate::easyos::is_wkg_dir(&s.h.list(&format!("{probe}/easyos"))),
+                    )
+                },
             )? {
-                Some((false, dirs)) => frugal.extend(
-                    dirs.into_iter()
-                        .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
-                ),
-                Some((true, _)) => cands.push((
+                Some((false, dirs, wkg)) => {
+                    frugal.extend(
+                        dirs.into_iter()
+                            .map(|x| format!("{}:{}", d.name, if x.is_empty() { "/" } else { &x })),
+                    );
+                    if wkg {
+                        easyos.push(format!("{}:/easyos", d.name));
+                    }
+                }
+                Some((true, _, _)) => cands.push((
                     Root {
                         at: RootAt::Dev {
                             dev: d.name.clone(),
@@ -2237,6 +2249,17 @@ impl<'a> Opener<'a> {
                 })?;
             r.abroot = Some(present);
             return Ok(r);
+        }
+        // EasyOS's working partition (crate::easyos): likewise files on a
+        // partition, no installed root.
+        if cands.is_empty() && !easyos.is_empty() {
+            return refuse(
+                "easyos_wkg",
+                format!(
+                    "EasyOS's working partition ({}), not an installed root: there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (the working partition and the FAT, each mounted read-only as its backup source says), and the backup is of those two partitions",
+                    easyos.join(", ")
+                ),
+            );
         }
         // Puppy's frugal install (crate::puppy): files on a partition, no
         // installed root to mount or chroot into, and no fstab.

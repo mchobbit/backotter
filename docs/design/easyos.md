@@ -5,6 +5,12 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 (the first writer stopped at a usage limit with nothing saved); the holt
 plan below is approved.
 
+Status 2026-12-12 (os/easyos): the QEMU rehearsal PASSes (below). bko-holt's
+support is built with unit tests and a scenario ("bko-holt support as built",
+below, with the plan's deviations), adversarially reviewed and the findings
+fixed (37cc4cbb); not yet HoltTest'd or judged. BackShot1's scripts wait for
+Puppy's (on og1/20261211, not yet in origin/main).
+
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
 7.5.7 cannot be fetched unattended. The mirrors lag: distro.ibiblio.org and
@@ -102,6 +108,21 @@ Root, key only, replacing the `woofwoof` default. OpenSSH if the image or its
 package manager has it, otherwise seeded offline. Saving at shutdown must work
 unprompted, or BackShot1's reboots lose state or hang.
 
+### Mounting a drive (found in the rehearsal, 2026-12-12)
+EasyOS's `mount` is a script over BusyBox 1.36.1's. Without `-t`, BusyBox tries
+only the types already in `/proc/filesystems`. XFS is a module (`xfs.ko`, alias
+`fs-xfs`) that isn't loaded at boot, so `mount LABEL=mybig512 DIR` failed in
+the rehearsal. LABEL= itself resolves (BusyBox's volume_id knows XFS).
+
+Mount the drive like this: `modprobe xfs`, then find the device with
+util-linux's `blkid -c /dev/null -o device -t LABEL=...`, then
+`mount -t xfs DEV DIR`. Don't rely on `/dev/disk/by-label`: the stock
+`/usr/lib/udev/rules.d/60-persistent-storage.rules` is renamed `...HIDE`
+(a copy sits in `udevEOS/`, unchecked).
+
+`backshot1`'s DRIVE line already runs `modprobe -q xfs` before
+`mount LABEL=`, so the type guess sees xfs; it stays unrehearsed on EasyOS.
+
 ### Plan for BackShot1 and bko-holt (2026-12-11; approved by the user 2026-12-12)
 Modelled on Puppy's support (holt/src/puppy.rs, load/puppy.rs, bs1-common
 `is_puppy`), which is the same family (Kauler's init, `DISTRO_SPECS`,
@@ -159,7 +180,122 @@ BackShot1 scripts (testvm/realworld/backshot1):
 - bs1-restore and bs1-verify: accept this root; `.session/tempwork` empty
   after load, as Puppy's `work/`.
 
-## To settle in the QEMU rehearsal
-Wired DHCP at boot and any firewall; that no prompt waits (keyboard profile,
-language, root password); that p2 grows at first boot; that EasyOS's own
-poweroff asks nothing with `.zramtl.flg` = 0; the drive's XFS.
+### bko-holt support as built (os/easyos, 2026-12-12)
+`holt/src/easyos.rs` (detection, boot.easyos), `holt/src/load/easyos.rs`
+(mount, restore globs, boot stage), the `("easyos", "7", "EasyOS 7.5")`
+row in `osrel.rs`, `scenarios/easyos.rs`; hooks beside Puppy's in `lib.rs`,
+`report.rs`, `bugreport.rs`, `luksheader.rs`, `source/open.rs`
+(`easyos_wkg`), `other/offline.rs`, `other/mod.rs` and load's
+`commands.rs`, `snapcore.rs` (boot areas), `status.rs`, `unrecognised.rs`,
+`reformat.rs`.  `puppy::live_os` and `puppy::live` say no on EasyOS.
+
+Facts read off the image's own initrd (`inc/07new-version`,
+`inc/09mnt-easy-sfs`, `inc/layer0`-`layer3`, `inc/15prepare-switch`) and
+easy.sfs (`/etc/rc.d/rc.sysinit`), 2026-12-12, that the plan didn't have:
+- The first boot moves `easyos/easy.sfs` to
+  `easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs` (with
+  `releases/easy-7.5.3/{vmlinuz,initrd,easy.sfs ->}` copies), and every
+  later boot deletes an `easyos/easy.sfs` it finds.  An installed EasyOS
+  has no `easyos/easy.sfs`.
+- The initrd rewrites `/etc/rc.d/PUPSTATE`: `PUPMODE=6`, `EOSMODE` (bit 0
+  sfs in RAM, bit 1 session in zram), `WKG_UUID`, `WKG_DEV`, `WKG_DIR`,
+  `EOS_TOP_LEVEL_ZRAM`, `BOOT_LOCK` (lockdown).
+- In zram mode (`layer2`/`layer3`) `.session/session1` is a lower layer
+  and the upper is `/easy_rw/mainrw`.
+- `/run` is a plain directory of the session (rc.sysinit mounts no tmpfs
+  there): a live dump makes no directory or mount under it.
+- The MBR's code is Limine's BIOS stage 1 ("LIMINE"), and sectors 1-60
+  hold its stage 2: the image boots by BIOS as well as by UEFI.
+
+Deviations from the plan, each with its reason:
+1. Offline detection: not "easyos/ has vmlinuz, initrd, easy.sfs" (no
+   booted install has easy.sfs there) but the FAT's limine.conf
+   (`wkg_uuid=`, `wkg_dir=`) naming an ext4 whose working directory has
+   `vmlinuz`, `initrd` and either `easy.sfs` (never booted) or `sfs/` and
+   `releases/`.  The release, and so the sfs's path, comes from the
+   initrd's `etc/DISTRO_SPECS` (a plain newc cpio in 7.5.3, read in Rust);
+   live from `/etc/DISTRO_SPECS`.  The boot stage checks that sfs (size and
+   SHA-256), wherever the dump found it.
+2. Live detection by `DISTRO_NAME_NORMAL='EasyOS'` alone; the cmdline's
+   `wkg_uuid=` is then required, and its absence refused (`cmdline`), so an
+   EasyOS booted otherwise is refused as EasyOS, never read as Puppy or
+   Devuan.  PUPSTATE's `EOS_TOP_LEVEL_ZRAM`/`EOSMODE` bit 1, `BOOT_LOCK`,
+   and the overlay's `upperdir=` (must be
+   `/mnt/<dev>/<wkg_dir>/.session/session1`) are checked besides
+   `.zramtl.flg`.
+3. Added: boot.easyos.boot_areas (the MBR's 440 bytes of code and the gap
+   up to sector 2048, base64 with SHA-256s, Tiny Hat's reader) and the
+   boot stage's `bko-holt boot-areas` writing them back byte for byte.
+   Without it the restored disk would lose the BIOS boot the source had
+   (restore fidelity).  The disk id and the table stay the partition
+   stage's (the MBR label-id, types and boot flag are kept by it).
+4. The kernel and initrd are checked by size and SHA-256 too, and the FAT's
+   limine.conf and BOOTX64.EFI by SHA-256 (the plan said "checks ...
+   against the dump").
+5. The osrel row matches the major (`7`) as every row does; `easyos.rs`
+   refuses a DISTRO_VERSION outside 7.5.x and warns (`version`) on one
+   other than 7.5.3.
+6. fscrypt: told by the inode flag FS_ENCRYPT_FL (FS_IOC_GETFLAGS) on
+   every directory of the working partition (the backup is all of it),
+   not only on EasyOS's `releases`, `files`, `.session`, `containers`:
+   easy.sfs ships fscryptctl and the ext4 has `encrypt`, so a policy can
+   be anywhere (review, 2026-12-12).  Flags or entries that can't be read
+   are refused as well (unknown is not "no").  The walk stays on the
+   partition's file system and follows no symlink.
+   The cmdline is split as the kernel splits it (double quotes removed per
+   value); an empty `wkg_uuid=` counts as none.  An unsafe `wkg_dir`
+   (cmdline or limine.conf) is refused before anything under it is read.
+7. Geometry at load: the FAT keeps its start and size, the working
+   partition its start; only it may change size (`--fit`).  A restored
+   partition of another size is not grown by EasyOS (`inc/01resize-wkg`
+   grows only the image's 1128 MiB p2), said in a note.
+8. The tree's path for the working partition is `/mnt/<kernel name as
+   dumped>` (live `/mnt/nvme0n1p2`; offline the rescue's name for it).
+   Nothing in EasyOS reads that path; load mounts it there.
+9. `source open` refuses an EasyOS working partition (`easyos_wkg`) and
+   points at `dump --disk`, as it does Puppy's.
+10. BackShot1 scripts: not done on this branch.  The plan builds them on
+    Puppy's BackShot1 branches (`is_puppy`, the overlay root, the
+    private-tmpfs scratch, the layout's tree; commit 7e80f3c7), which are
+    on `og1/20261211` and not yet in `origin/main`, this branch's base.
+    Written here they would be a second copy of that framework and
+    conflict with it at the merge; they follow once `og1/20261211` is in
+    `origin/main` (merged into os/easyos at a day's start), or sooner if
+    the user says to merge it here.
+
+Still open for the gate: adversarial review of the holt/src changes; an
+offline test cell from a QEMU install (easyos-bootstrap-qemu.sh) for
+HoltTest; the fsmeta/judge comparison of restore output (the user's
+approval); the BackShot1 scripts (item 10); the A100 run.
+
+## QEMU rehearsal (PASS 2026-12-12)
+On czerny (pick-host), under `cmp-run.sh --reserve 5 10` in /mnt/bko-ram,
+from `~/backotter-work/easyos-wt` (os/easyos at 5c90a0f5), with the rescue
+test image `backotter-live-linux-dev.20261212.cf9c247-amd64.img`:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=easyos:rehearse DISK_DIR=/bkoscratch/easyos-wt \
+  ~/backotter-work/cmp-run.sh --reserve 5 10 ~/backotter-work/easyos-wt/testvm/realworld/easyos-bootstrap-qemu.sh \
+  ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261212.cf9c247-amd64.img \
+  ~/backotter-work/easyos-dl/easy-7.5.3-amd64.img /mnt/bko-ram/easyos-wt
+```
+
+PASS, 45 checks over four boots. Bootstrap 7 s. First boot, nothing typed:
+SSH with the fixed host key 56 s after power-on (each prompt of the initrd
+waits at least 240 s, so none waited; screenshots show only the 15 s menu);
+the removable path booted; p2 grown to the disk's end; upper on disk, no
+zram; NetworkManager's DHCP with no GUI; no firewall; X running; EasyOS's
+own poweroff asked nothing. Second boot with the drive: the marker kept, the
+XFS drive mounts (`modprobe xfs` first: "Mounting a drive"), python3 runs,
+BackShot1's scripts parse. Fallback boot from a fresh variable store: SSH in
+50 s, the marker kept.
+
+Earlier runs, logs in czerny:/bkoscratch/easyos-wt/: fail1-nocpio (the
+rescue has no cpio: the initrd is now read by a python3 newc reader),
+fail2-checks and fail3-xfs (two wrong checks, then the mount). pass4 has
+this run's logs; `internal.qcow2` there is the installed disk, kept for the
+offline HoltTest cell.
+
+Not proven here: the keyboard profile on the A100 (a USB keyboard present
+only for the rescue costs one 300 s wait at the first boot); mDNS (no avahi
+in the image: BackShot1 reaches EasyOS by IP).

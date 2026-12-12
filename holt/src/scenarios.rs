@@ -30,6 +30,7 @@ mod tinyhat;
 mod truenas;
 mod ubuntu_core;
 mod zfsbootmenu;
+mod zimaos;
 
 const MIB: usize = 1 << 20;
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";

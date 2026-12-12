@@ -3101,3 +3101,46 @@ fn a_puppy_frugal_install_is_refused_with_the_way_to_read_it() {
     let (_, v) = open(&f, &opts(&["vda"], &[]));
     assert_eq!(refusal(&v).0, "no_root", "{}", v.pretty());
 }
+
+/// ZimaOS (crate::zimaos): its partitions (fixed PARTUUIDs) and no
+/// installed root; `source open` says so and the way it is read offline
+/// (`dump --disk`), and closes everything.
+#[test]
+fn zimaos_is_refused_with_the_way_to_read_it() {
+    use crate::zimaos::{GUIDS, NAMES};
+    let p = |k: usize, fs: &str| {
+        n(&format!("/dev/vda{}", k + 1), "part", fs)
+            .set("partuuid", GUIDS[k].to_ascii_uppercase())
+            .set("partlabel", NAMES[k])
+    };
+    let disks = vec![
+        n("/dev/vda", "disk", "")
+            .set("serial", "ZIMA1")
+            .kid(p(0, "vfat").uuid("5A49-4D41"))
+            .kid(p(2, "squashfs"))
+            .kid(p(6, "ext4").uuid("O1"))
+            .kid(p(7, "ext4").uuid("D1")),
+    ];
+    let t = tree(&disks);
+    let mut all = vec![stick()];
+    all.extend(disks.iter().cloned());
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&tree(&all)))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda7", &[("upper_etc/hostname", "zima\n")])
+        .content("/dev/vda8", &[(".log/x", "")]);
+    for d in ["/dev/vda1", "/dev/vda3", "/dev/vda7", "/dev/vda8"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    let f = clean_ext(f, &["/dev/vda7", "/dev/vda8"]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "zimaos"), "{}", v.pretty());
+    assert!(
+        text.contains("/dev/vda1") && text.contains("/dev/vda8") && text.contains("dump --disk"),
+        "{text}"
+    );
+    all_closed(&f, &["/dev/vda"]);
+}

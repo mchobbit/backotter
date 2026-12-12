@@ -2249,6 +2249,23 @@ impl<'a> Opener<'a> {
                 ),
             );
         }
+        // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
+        // overlay on p7; no installed root to open, read offline instead.
+        let zima: Vec<&str> = self
+            .devs
+            .iter()
+            .filter(|d| crate::zimaos::GUIDS.contains(&d.partuuid.to_ascii_lowercase().as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        if cands.is_empty() && !zima.is_empty() {
+            return refuse(
+                "zimaos",
+                format!(
+                    "ZimaOS ({}), not an installed root: its / is a read-only squashfs slot and its /etc an overlay, so there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (p1-p7 raw, casaos-data's files)",
+                    zima.join(", ")
+                ),
+            );
+        }
         match cands.len() {
             1 => Ok(cands.remove(0).0),
             0 => refuse(

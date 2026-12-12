@@ -162,6 +162,23 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
         let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
         return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
     }
+    // ZimaOS (crate::zimaos): p1-p7 raw, p8's files; before Puppy's look,
+    // which would mount its ext4s.  Its refusals first, then
+    // check_supported (no supported-OS row yet: refused until load's side
+    // lands with it).
+    if fam.is_none() {
+        if let Some(z) = crate::zimaos::offline(sys, &mut disks_json) {
+            // p1 is raw: no image of it as an ESP.
+            let esp: Vec<String> = z.boot_device.iter().cloned().collect();
+            let disks_json = drop_esp_images(disks_json, &esp);
+            let v = crate::zimaos::report(sys, &z, disks_json, (bios, uefi), evidence, generated);
+            if let Some(e) = crate::zimaos::refusal(&v) {
+                return Err(e);
+            }
+            crate::osrel::check_supported(z.os.as_ref())?;
+            return Ok(v);
+        }
+    }
     // Puppy (crate::puppy): its frugal install's ext4 and the ESP.
     if fam.is_none() {
         if let Some(p) = crate::puppy::offline(sys, &disks_json) {

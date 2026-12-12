@@ -61,6 +61,7 @@ pub(crate) mod tz;
 pub mod xfslog;
 pub(crate) mod zfs_be;
 pub(crate) mod zfsbootmenu;
+pub mod zimaos;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -185,6 +186,7 @@ pub fn dump_with(
     match snapcore::refusal(&v)
         .or_else(|| tinyhat::refusal(&v))
         .or_else(|| puppy::refusal(&v))
+        .or_else(|| zimaos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| report::refusal(&v))
     {

@@ -450,8 +450,11 @@ Size: holt about 2,100-2,600 lines with tests; BackShot1 about 650; the
 restore rehearsal about 400. About 4 High build agents, 2 adversarial
 reviews, 2-3 QEMU runs.
 
-Decisions for the user (recommendation first):
-1. p7 as files (raw only if the restore shows a re-import, offline only).
+Decisions (approved 2026-12-12 with the recommendations, except 1 as
+noted; 7 is moot after step 0):
+1. p7: **decided 2026-12-12 (user): raw in an offline dump (`--disk`),
+   files in a live one** (a file restore costs one `/etc` rebuild on the
+   first restored boot; step 0).
 2. p4-p6 copied raw, not written as zeros.
 3. `/mnt/boot` remounted read-only during a live run, if it is rw.
 4. Only p8 may change size, under `--fit-largest`/`--fit`.

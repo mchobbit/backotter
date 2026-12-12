@@ -97,6 +97,7 @@
 /bkoscratch/kdl-k1	parked	days=2	archive-then-delete	attic	*	KDE Linux, paused to 2027-01-11
 {HOME}/backotter-work/kdl-k1-*	parked	days=2	archive-then-delete	attic
 /bkoscratch/kubuntu2604-build	parked	days=30	archive-then-delete	attic	chopin	kubuntu2604's first build (make-kubuntu.sh, 2026-12-10), not published: vm-store publish from it, or rebuild
+/bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
 
 # ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)
 /bkoscratch/imgspeed*	leftover	days=3	archive-then-delete	attic

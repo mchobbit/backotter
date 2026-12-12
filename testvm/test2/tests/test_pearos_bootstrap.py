@@ -963,7 +963,9 @@ class RehearsalBs1(unittest.TestCase):
                      "console-boot.py"):
             self.assertIn(want, QTEXT)
         self.assertNotIn("UNLOCK=drive", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # (The fourth: PEAROS_GUEST's first boot, the disk alone: class Guest.)
+        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 4)
+        self.assertIn("vm pearos - typed", QTEXT)
         # Nothing typed after GRUB: keys would land in Plasma's autologin
         # session; the initramfs opens the volume with the key file.
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
@@ -1025,6 +1027,278 @@ class RehearsalBs1(unittest.TestCase):
                 drives = " ".join(argv)
                 self.assertEqual("usb-storage,bus=usb.0,drive=big" in drives, args.split()[1] in ("drive", "rescue"))
                 self.assertIn("nvme,drive=internal,serial=BKOPEARTEST", drives)
+
+
+
+class Guest(unittest.TestCase):
+    """The pearos2611 farm guest: make-pearos.sh around the rehearsal's
+    PEAROS_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (a
+    virtio disk, OVMF without Secure Boot), its first boot without the drive
+    and its stop before BackShot1's adopt, the first boot's setup script
+    (the serial console after the installer's GRUB words, the screen kept
+    /dev/console), the check boot's checks, rebuild-one.sh's recipe.
+    pearos-bootstrap.sh itself has no guest case."""
+
+    MAKE = TESTVM / "make-pearos.sh"
+    HEAD = re.compile(r"^SERIAL=BKOPEARTEST.*?^KD=.*?\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="pear-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, args="rescue rescue"):
+        """vm()'s command line (console-boot.py's when typed), the
+        rehearsal's head run for real with GUEST; and HOST TDEV SIZE PT."""
+        exe(self.bin / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"PEAROS_GUEST": guest, "PEAROS_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=2971 INTERNAL=/i.qcow2 HERE=/h PASS=/p
+die() {{ echo "$*" >&2; exit 1; }}
+{self.HEAD.search(QTEXT).group(0)}{function('vm', QTEXT)}vm {args}
+wait
+echo "$HOST $TDEV $SIZE $PT"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "peartest nvme0n1 40G nvme0n1p")
+        self.assertIn("nvme,drive=internal,serial=BKOPEARTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("pearos2611")
+        self.assertEqual(names, "pearos2611 vda 32G vda")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPEARTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOPEARTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone, GRUB's prompt typed by console-boot.py.
+        _, argv = self.qemu_argv("pearos2611", "pearos - typed")
+        self.assertEqual(argv[:4], ["/h/../console-boot.py", f"{self.t}/console-pearos.log", "/p", "--"])
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPEARTEST", self.opts(argv, "-device"))
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"PEAROS_GUEST=pearos2611\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("PEAROS_GUEST needs PEAROS_GUEST_SETUP", r.stderr)
+
+    def test_guest_mode_stops_before_adopt_and_the_nodrive_boot(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$PEAROS_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), QTEXT.index("vm pearos - typed"))
+        self.assertLess(QTEXT.index("vm pearos - typed"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm pearos-nodrive - typed"))
+        # adopt runs only outside guest mode, in the same boot; the guest's
+        # first boot has no drive.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== pearos: BackShot1's bs1-adopt, twice\"\n            adopt pearos\n", block)
+        boot = QTEXT[QTEXT.index("    if [[ -n $GUEST ]]; then\n        echo \"== pearos: the guest's"):]
+        self.assertLess(boot.index("vm pearos - typed"), boot.index("vm pearos drive typed"))
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_layout_checks_name_the_target_partitions(self):
+        code = QTEXT[QTEXT.index("vm pearos - typed"):QTEXT.index("    echo INSTALLED\n")]
+        self.assertNotIn("nvme0n1", code)
+        for want in ('"cryptsetup luksUUID /dev/${PT}2"', '"d=/dev/${PT}2; "', '"e=${PT}1 tmpl=$tmpl; "',
+                     'cat /sys/block/$TDEV/queue/rotational'):
+            self.assertIn(want, code)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "multi-user.target"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = re.search(r"^KARGS=.*\n", text, re.M).group(0)
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_setup_script(self):
+        s = self.setup_script()
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        self.assertIn("chpasswd -e", s)
+        self.assertNotIn("useradd", s)
+        self.assertIn("systemctl set-default multi-user.target", s)
+        # Its GRUB part, on a copy of the installer's /etc/default/grub (as
+        # grubcfg and alg-finalisation leave it), twice: the farm's words
+        # once, after the installer's.
+        cmd = f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash loglevel=3"
+        grub = self.t / "grub"
+        grub.write_text(f"GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR=\"pearOS NiceC0re\"\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\n"
+                        "GRUB_CMDLINE_LINUX=\"\"\nGRUB_ENABLE_CRYPTODISK=y\n")
+        cfg = self.t / "grub.cfg"
+        for f in ("chpasswd", "systemctl", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "grub-mkconfig", "#!/bin/sh\n{ echo '  cryptomount -u 0f1e2d3c4b5a49688776a5b4c3d2e1f0'; "
+            f"sed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/boot\\/vmlinuz-linux-cachyos-lts \\1/p\" {grub}; }} >{cfg}\n")
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd} console=ttyS0,115200n8 console=tty0'"
+        self.assertEqual(grub.read_text().splitlines()[2], want)
+        self.assertIn("loglevel=3 console=ttyS0,115200n8 console=tty0", cfg.read_text())
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+        # A grub.cfg that lost GRUB's cryptomount stops it.
+        exe(self.bin / "grub-mkconfig", f"#!/bin/sh\necho '  linux /boot/vmlinuz {cmd} console=ttyS0,115200n8 console=tty0' >{cfg}\n")
+        r = self.bash(body)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cryptomount -u", r.stdout)
+
+    def test_kargs_keep_the_screen_dev_console(self):
+        """The kernel's console= words: ttyS0 for its messages, tty0 last,
+        so /dev/console (where the encrypt hook would ask) is the screen,
+        which nothing types at: a restore that lost the key file's slot
+        stops there instead of being typed past (pearos.md, bko-holt
+        8da7317e)."""
+        kargs = re.search(r'^KARGS="(.*)"$', self.MAKE.read_text(), re.M).group(1).split()
+        cons = [w for w in kargs if w.startswith("console=")]
+        self.assertEqual(cons[-1], "console=tty0")
+        self.assertTrue(any(w.startswith("console=ttyS0") for w in cons))
+        self.assertNotIn("plymouth.enable=0", kargs)
+
+    def remote(self):
+        """The check boot's script, as ssh hands it to the guest's shell."""
+        text = self.MAKE.read_text()
+        m = re.search(r'timeout 600 "\$\{ssh_root\[@\]\}" ("FAILED_OK=.*?exit \$fail\')', text, re.S)
+        self.assertTrue(m, "no check boot in make-pearos.sh")
+        consts = re.search(r"^FAILED_OK=.*\n", text, re.M).group(0)
+        r = self.bash(f"{consts}printf '%s' {m.group(1)}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def run_checks(self, **facts):
+        """The check boot's checks on the installer's facts (stubbed
+        commands, the guest's files copied in), FACTS overriding them."""
+        f = {"state": "degraded", "failed": "bootsound.service", "slot1": "ENABLED", "host": "pearos2611",
+             "target": "multi-user.target",
+             "cmdline": f"BOOT_IMAGE=/boot/vmlinuz-linux-cachyos-lts root=/dev/mapper/{MAP} rw quiet cryptdevice=UUID={UUID}:{MAP} "
+                        f"root=/dev/mapper/{MAP} splash loglevel=3 console=ttyS0,115200n8 console=tty0",
+             "crypttab": f"{MAP} UUID={UUID} none luks", **facts}
+        root = self.t / "root"
+        root.mkdir(exist_ok=True)
+        (root / "cmdline").write_text(f["cmdline"] + "\n")
+        (root / "crypttab").write_text("# <name> <device> <password> <options>\n" + f["crypttab"] + "\n")
+        (root / "mkinitcpio.conf").write_text("MODULES=()\nBINARIES=()\nFILES=(/crypto_keyfile.bin)\nHOOKS=(base udev autodetect "
+                                              "microcode kms modconf block keyboard keymap consolefont plymouth encrypt filesystems fsck)\n")
+        (root / "fstab").write_text("")
+        failed = f"{f['failed']} loaded failed failed {f['failed']}" if f["failed"] else ""
+        exe(self.bin / "systemctl", f"""#!/bin/sh
+case "$1" in is-system-running) echo {f['state']} ;; --failed) [ -z "{failed}" ] || echo "{failed}" ;;
+get-default) echo {f['target']} ;; is-enabled) exit 0 ;; esac
+""")
+        exe(self.bin / "findmnt", f"""#!/bin/sh
+case "$*" in *"FSTYPE /boot/efi") echo vfat ;; *"FSTYPE /") echo ext4 ;; *"SOURCE /") echo /dev/mapper/{MAP} ;; esac
+""")
+        exe(self.bin / "cryptsetup", f"""#!/bin/sh
+case "$1" in status) echo "  device:  {root / 'vda2'}" ;;
+luksDump) printf 'Version:       \\t1\\nKey Slot 0: ENABLED\\nKey Slot 1: {f['slot1']}\\nKey Slot 2: DISABLED\\n' ;; open) exit 0 ;; esac
+""")
+        exe(self.bin / "efibootmgr", "#!/bin/sh\nprintf '%s\\n' 'BootCurrent: 0002'\n"
+            "printf '%s\\n' 'Boot0002* pearOS_NiceC0re HD(1,GPT,x)/\\EFI\\pearOS_NiceC0re\\grubx64.efi'\n")
+        exe(self.bin / "passwd", "#!/bin/sh\necho 'root P 2026-12-12 -1 -1 -1 -1'\n")
+        exe(self.bin / "hostname", f"#!/bin/sh\necho {f['host']}\n")
+        for n in ("uname", "swapon", "lsblk"):
+            exe(self.bin / n, "#!/bin/sh\n:\n")
+        script = self.remote()
+        for path in ("/proc/cmdline", "/etc/crypttab", "/etc/mkinitcpio.conf", "/etc/fstab"):
+            script = script.replace(path, str(root / path.rsplit("/", 1)[1]))
+        self.assertIn('[ -b \\"\\$d\\" ]', script)
+        script = script.replace('[ -b \\"\\$d\\" ]', '[ -e \\"\\$d\\" ]')    # (a file stands for the block device)
+        (root / "vda2").write_text("")
+        # As ssh runs it: no set -e (the facts' greps may find nothing).
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t)})
+        return r.returncode, [l for l in r.stdout.splitlines() if l.startswith(("ok", "FAIL"))]
+
+    def test_check_boot_passes_on_the_installers_system(self):
+        rc, lines = self.run_checks()
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(len(lines), 10, lines)
+        rc, lines = self.run_checks(state="running", failed="")
+        self.assertEqual(rc, 0, lines)
+
+    def test_check_boot_fails(self):
+        for facts, what in (({"slot1": "DISABLED"}, "two key slots"),
+                            ({"failed": "sshd.service"}, "no unit failed"),
+                            ({"state": "starting"}, "no unit failed"),
+                            ({"target": "graphical.target"}, "multi-user.target"),
+                            ({"host": "peartest"}, "hostname pearos2611"),
+                            ({"cmdline": f"quiet cryptdevice=UUID={UUID}:{MAP} root=/dev/mapper/{MAP} splash loglevel=3"}, "serial console"),
+                            ({"crypttab": f"{MAP} UUID={UUID} /crypto_keyfile.bin luks"}, "crypttab")):
+            rc, lines = self.run_checks(**facts)
+            self.assertEqual(rc, 1, (facts, lines))
+            self.assertEqual([l for l in lines if l.startswith("FAIL")], [l for l in lines if l.startswith("FAIL") and what in l],
+                             (facts, lines))
+            self.assertTrue(any(l.startswith("FAIL") for l in lines), (facts, lines))
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for args, why in ((["pearos", "/x", "/y", "/z"], "NAME is pearos2611"),
+                          (["pearos2611", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["pearos2611"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+        iso = self.t / "other.iso"
+        iso.write_text("")
+        r = subprocess.run([BASH, str(self.MAKE), "pearos2611", str(iso), "/y", "/z"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the ISO should be pearOS-NiceC0re-2026.11-x86_64.iso", r.stderr)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096"', text)
+        self.assertIn(f"ISO_NAME={pinned('ISO_NAME')}\n", text)
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "enter passphrase for hd",
+                  "PEAROS_GUEST=$name PEAROS_GUEST_SETUP=$work/setup.sh", "== INSTALLED ]]"):
+            self.assertIn(f, text)
+        # vm_boot, compare.py and ht1.sh type console-passphrase at GRUB's prompt.
+        boot = (TESTVM / "console-boot.py").read_text()
+        self.assertIn("enter passphrase[^\\n]*", boot)
+
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "pearos2611"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own pearos2611", "uses pearos2611-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\npearos2611\) cmd=\(asm \$T/make-pearos\.sh pearos2611 \"\$SRC/pearOS-NiceC0re-2026\.11-x86_64\.iso\" "
+                               r"\$IN/pearos2611-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|pearos2611[|)]")
+
+    def test_janitor_rule_for_the_first_build(self):
+        rules = (TESTVM / "janitor-rules.tsv").read_text()
+        self.assertRegex(rules, r"(?m)^/bkoscratch/pearos2611-build\tparked\tdays=30\tarchive-then-delete\tattic\tchopin\t")
 
 
 if __name__ == "__main__":

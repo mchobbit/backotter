@@ -764,7 +764,7 @@ echo "$HOST $TDEV $SIZE"
         text = one.read_text()
         self.assertRegex(text, r"\nkubuntu2604\) cmd=\(asm \$T/make-kubuntu\.sh kubuntu2604 \"\$SRC/kubuntu-26\.04\.1-desktop-amd64\.iso\" "
                                r"\$IN/kubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
-        self.assertRegex(text, r"\ncase \$G in [^\n]*\|kubuntu2604\)\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|kubuntu2604[|)]")
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.res = sbq.Results(self.work)
         self.seen = []          # (step, the WORK_DIR files then)
         self.fail_at = None     # a restore's ONTO+DROP that fails
+        self.orders = {}        # a restore's ONTO+DROP: both_orders asked for
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
@@ -98,11 +99,12 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         return {"id": "abc"}, ""
 
     def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
-                   before_tsv=None, before_root=None):
+                   before_tsv=None, before_root=None, both_orders=False):
         who = sbq.stack_who(g, drop)
         onto = (0, 1) if onto is None else onto
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
         self.seen.append((f"restore {rtag}", self.files()))
+        self.orders[rtag] = both_orders
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -123,6 +125,12 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         # Disk 0's backup starts without disk 1's backup or restores.
         self.assertFalse([f for f in steps["backup zm-drop0"] if "drop1" in f])
         self.assertEqual(self.files(), [])
+
+    def test_whole_restores_boot_both_orders(self):
+        # Q41 zfsmirror (2026-12-11): each whole restore boots with either disk first.
+        self.run_guest(self.janitor())
+        self.assertEqual(self.orders, {"q41-zm-drop1-onto01": True, "q41-zm-drop1-onto0": False,
+                                       "q41-zm-drop0-onto01": True})
 
     def test_failed_restore_kept_with_its_backup(self):
         a = self.janitor(keep_failed=True)
@@ -418,6 +426,11 @@ class BootCBusTest(unittest.TestCase):
 
     def test_nvme_device(self):
         self.assertIn("nvme,drive=d0,serial=BKOS1D0,bootindex=2", sbq.bkos_boot(0, "/w/r0.qcow2"))
+
+    def test_rank_reverses_order(self):
+        # Q41 zfsmirror's second boot C: disk 1 first, disk 0 second.
+        self.assertIn("nvme,drive=d1,serial=BKOS1D1,bootindex=2", sbq.bkos_boot(1, "/w/r1.qcow2", rank=0))
+        self.assertIn("nvme,drive=d0,serial=BKOS1D0,bootindex=3", sbq.bkos_boot(0, "/w/r0.qcow2", rank=1))
 
     def test_other_bus_refused(self):
         with self.assertRaises(SystemExit):

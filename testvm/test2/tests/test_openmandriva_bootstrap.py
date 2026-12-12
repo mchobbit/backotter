@@ -911,6 +911,31 @@ class Scripts(unittest.TestCase):
         self.assertIn('echo "mount module: $(fstab_module_disk "$ROOTP") ssd=$ssd: / $ROOT_OPTS, /boot/efi $ESP_OPTS"', TEXT)
         self.assertIn("'^mount module: nvme0n1 ssd=yes: / defaults,noatime,discard,'", QTEXT)
 
+    def test_sshd_T_match_is_case_blind(self):
+        # OpenMandriva's sshd -T prints "PermitRootLogin prohibit-password"
+        # (rehearsal run 2): the check matches in any case, still whole-line.
+        m = re.search(r"check \"sshd -T: [^\"]*\" grep (-q\w*) '([^']*)'", QTEXT)
+        self.assertIsNotNone(m)
+        flags, pat = m.group(1), m.group(2)
+        self.assertIn("i", flags)
+        self.assertIn("x", flags)
+        for line, want in (("PermitRootLogin prohibit-password", 0), ("permitrootlogin without-password", 0),
+                           ("PermitRootLogin yes", 1), ("PermitRootLogin prohibit-password-x", 1)):
+            r = subprocess.run(["grep", flags, pat], input=line + "\n", text=True)
+            self.assertEqual(r.returncode, want, line)
+
+    def test_esp_check_in_target(self):
+        # The installed system has no cmp (no diffutils), and the image's
+        # EFI/openmandriva/grub.efi goes with grub2-efi, which the packages
+        # module's "dnf5 remove calamares" takes as an unused dependency.
+        i = QTEXT.index('check "the ESP: ')
+        block = QTEXT[i:QTEXT.index("\n        check ", i + 1)]
+        self.assertNotRegex(block, r"\bcmp\b")
+        self.assertIn("sha256sum", block)
+        self.assertIn("test ! -e /boot/efi/EFI/openmandriva/grub.efi", block)
+        self.assertIn("! rpm -q grub2-efi", block)
+        self.assertNotIn("test -s /boot/efi/EFI/openmandriva/grub.efi", block)
+
 
 class Guards(unittest.TestCase):
     """The erase's and the writes' guards, as text."""

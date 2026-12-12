@@ -567,8 +567,12 @@ class Scripts(unittest.TestCase):
         r = RESTORE.read_text()
         self.assertIn('"$BK"/backotter/machines/*/README.txt "$BK"/backups/machines/*/README.txt', r)
         self.assertIn(",bko-unchecked,", r)
+        # --any-disk's scan of every disk (boot-menu.md) reads both too; the
+        # console no longer looks in partition 4 (item 6 is always shown).
+        self.assertIn('"$top"/backotter/machines/*/README.txt "$top"/backups/machines/*/README.txt', r)
         c = CONSOLE.read_text()
-        self.assertIn('"$mnt"/backotter/machines/*/README.txt "$mnt"/backups/machines/*/README.txt', c)
+        self.assertNotIn("mount -t btrfs", c)
+        self.assertIn('6) run_restore any ;;', c)
 
 
 def gnu():

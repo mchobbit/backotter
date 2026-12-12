@@ -32,7 +32,10 @@ and found no option for it in either menu.
 
 1. Boot the PC from the stick. At the GRUB menu, pick **Restore this PC
    from this stick**. Or pick a rescue entry, then **6) Restore this PC from
-   this stick** in the console menu.
+   this stick** in the console menu. (Since boot-menu.md, 2026-12-11: GRUB's
+   top item and console item 6 are **Restore this PC**, which finds backups
+   on this stick or any other disk; see "Offered only when the stick holds a
+   backup" below.)
 2. The screen names the backup it found for this PC: hostname, OS, the date
    of the newest backup, and its size. The person may pick an older backup
    instead.
@@ -166,6 +169,17 @@ The default stays entry 0, and the `bko_entry` test hook is unchanged. The
 GRUB pick is not consent. The password and `ERASE` are.
 
 ### Offered only when the stick holds a backup (the user, 2026-12-06)
+
+**Superseded for GRUB and console item 6 on 2026-12-11** (docs/design/
+boot-menu.md, D2 and OQ3). The restore entries and item 6 become "Restore
+this PC" (`bko.restore`): it looks on this stick and on every other disk
+with a BackOtter backup partition, so they are always shown, on any stick.
+With no backup anywhere it says so and waits for a disk to be plugged in.
+`restorable.json` stays, with a new role: the chooser uses it to list this
+stick's backup first; GRUB no longer tests it. `bko.stick-restore` (this
+stick only) and the refusal in `bko-stick-restore` below are unchanged, for
+scripts and tests; no GRUB entry uses it. The rest of this section is the
+2026-12-06 design, kept for the record.
 
 No front end offers a restore from a stick that holds no backup. That
 covers the GRUB entries, console menu item 6, and bko-rescue's TUI once it
@@ -397,7 +411,7 @@ The stick-stacks.md "S5 built" section has the details.
 - **New options:** `--key-file NAME=FILE` and `--passphrase-file FILE`.
   The second is for test benches: it is tried before asking.
 - **Unchanged:** the GRUB and console entries still show only when the stick
-  holds a finished backup.
+  holds a finished backup (until boot-menu.md, 2026-12-11: always shown).
 
 QEMU cases written, not yet run: Q37's dry run, Q40 (round trips), Q41
 (degraded), Q42 (TPM2 re-enrol).

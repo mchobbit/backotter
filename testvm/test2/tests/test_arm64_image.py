@@ -170,6 +170,187 @@ class CheckScript(unittest.TestCase):
                          + ["other-stick-first", "other-stick-menu", "no-live-media", "stick-backup-refuses"])
 
 
+def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None):
+    """A menu of docs/design/boot-menu.md's shape, as make-img.sh writes it (for boot-test.py's
+    menu helpers, without a build)."""
+    def entry(title, eid, args, ind):
+        return (f'{ind}menuentry "{title}" --id {eid} {{\n{ind}    set gfxpayload=keep\n'
+                f"{ind}    linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent $bko_media "
+                f"{args} ---\n{ind}    initrd /casper/initrd\n{ind}}}\n")
+    sc = f"console=tty0 console={serial},115200n8"
+    default = f'set default="{BT.TEST_DEFAULT}"' if test else 'set default=""'
+    harmless = "|".join(BT.HARMLESS)
+    restore = (entry(f"Restore this PC (serial console {serial})", "bko-restore-serial", sc + " bko.restore", "    ")
+               + entry("Restore this PC", "bko-restore", "bko.restore", "    "))
+    if hide_restore:
+        restore = 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n' + restore + "fi\n"
+    return (f"set timeout={timeout or ('3' if test else '-1')}\n{default.ljust(64)}\n"
+            "if serial --unit=0 --speed=115200; then terminal_input console serial; terminal_output console serial; fi\n"
+            "if [ -f ($bko_disk,gpt3)/backotter/boot.env ]; then\n"
+            "    load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout\n"
+            f"    if regexp '^({harmless})$' \"$bko_default\"; then\n"
+            '        set default="$bko_default"\n        set timeout="$bko_timeout"\n    fi\nfi\n'
+            "# An entry by its id path, for the QEMU tests.\n"
+            'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n\n'
+            + entry("Restore this PC", "bko-restore-ram", "toram bko.restore", "")
+            + entry("Back up this PC", "bko-backup-ram", "toram bko.stick-backup", "")
+            + 'submenu "Advanced..." --id advanced {\n'
+            + restore.replace("Restore this PC (serial", "Restore this PC (serial", 1)
+            + entry(f"Back up this PC (serial console {serial})", "bko-backup-serial", sc + " bko.stick-backup", "    ")
+            + entry("Back up this PC", "bko-backup", "bko.stick-backup", "    ")
+            + entry("BackOtter menu", "bko-rescue", "", "    ")
+            + entry("BackOtter menu (safe graphics)", "bko-rescue-nomodeset", "nomodeset", "    ")
+            + '    menuentry "Reboot" --id bko-reboot {\n        reboot\n    }\n'
+            + '    submenu "Something else..." --id more {\n'
+            + entry(f"BackOtter menu (serial console {serial})", "bko-rescue-serial", sc, "        ")
+            + entry("BackOtter menu (run from RAM)", "bko-rescue-toram", "toram", "        ")
+            + entry(f"BackOtter menu (run from RAM, serial console {serial})", "bko-rescue-toram-serial", sc + " toram",
+                    "        ")
+            + '        if [ "$grub_platform" = "efi" ]; then\n'
+            + '        menuentry "UEFI firmware settings" --id bko-fwsetup {\n            fwsetup\n        }\n'
+            + "        menuentry 'Boot from next volume' { exit 1 }\n        fi\n    }\n}\n")
+
+
+class BootMenuHarness(unittest.TestCase):
+    """boot-test.py's side of docs/design/boot-menu.md: entries by id path, the default patched
+    into make-img.sh's fixed field, the menu's shape, GRUB on the serial line, boot.env, and the
+    new modes' flags."""
+
+    def test_menu_items(self):
+        t = {i["path"]: i for i in BT.menu_items(spec_menu())}
+        self.assertEqual([p for p, i in t.items() if i["depth"] == 0], ["bko-restore-ram", "bko-backup-ram", "advanced"])
+        self.assertEqual(t["advanced"]["kind"], "submenu")
+        self.assertEqual(t["advanced>more>bko-rescue-toram-serial"]["depth"], 2)
+        self.assertEqual(t["advanced>more>bko-rescue-toram-serial"]["linux"][-3:], ["console=ttyS0,115200n8", "toram", "---"])
+        self.assertEqual(t["advanced>bko-reboot"]["body"], ["reboot"])
+        self.assertIsNone(t["advanced>bko-reboot"]["linux"])
+        self.assertEqual(t["advanced>more>Boot from next volume"]["body"], ["exit 1"])
+        self.assertEqual(t["advanced>more>bko-fwsetup"]["title"], "UEFI firmware settings")
+        # Quoted ids, a brace inside an entry's lines, comments.
+        got = BT.menu_items("# menuentry \"x\" --id no {\nmenuentry 'A' --id='a' {\n  echo '{'\n}\n"
+                            "submenu \"S\" --id \"s\" {\n  menuentry \"B\" {\n  }\n}\n")
+        self.assertEqual([i["path"] for i in got], ["a", "s", "s>B"])
+
+    def write_img(self, text, at=(4096, 70000)):
+        tmp = tempfile.mkdtemp(prefix="bm-img-")
+        self.addCleanup(shutil.rmtree, tmp)
+        img = os.path.join(tmp, "i.img")
+        b = bytearray(128 << 10)
+        for a in at:
+            b[a:a + len(text)] = text
+        with open(img, "wb") as f:
+            f.write(b)
+        return img, tmp
+
+    def test_default_patches(self):
+        text = spec_menu().encode()
+        img, tmp = self.write_img(text)
+        at = text.index(b'set default="')
+        got = BT.default_patches(img, tmp, BT.TORAM_PATH, text)
+        new = f'set default="{BT.TORAM_PATH}"'.ljust(64).encode()
+        self.assertEqual(got, [(4096 + at, new), (70000 + at, new)])
+        # The field's width is kept: the line after it stays where it was.
+        patched = bytearray(text)
+        patched[at:at + 64] = new
+        self.assertEqual(BT.DEFAULT_FIELD.search(bytes(patched))[1].decode(), BT.TORAM_PATH)
+        self.assertEqual(patched[at + 64:], text[at + 64:])
+        with self.assertRaisesRegex(RuntimeError, "no entry advanced>nothing"):
+            BT.default_patches(img, tmp, "advanced>nothing", text)
+        short = text.replace(f'set default="{BT.TEST_DEFAULT}"'.ljust(64).encode(), f'set default="{BT.TEST_DEFAULT}"'.encode())
+        img2, tmp2 = self.write_img(short)
+        with self.assertRaisesRegex(RuntimeError, "too short"):
+            BT.default_patches(img2, tmp2, BT.TORAM_PATH, short)
+        # An older image's flat menu: the entry's number, as before.
+        old = (b"set timeout=3\nset default=3\n" + b"".join(
+            b'menuentry "%s" --id %s {\n}\n' % (e, e) for e in
+            (b"bko-rescue", b"bko-rescue-toram", b"bko-rescue-nomodeset", b"bko-rescue-serial", b"bko-rescue-toram-serial")))
+        img3, tmp3 = self.write_img(old, at=(512,))
+        self.assertEqual(BT.default_patches(img3, tmp3, BT.TORAM_PATH, old), [(512 + len(b"set timeout=3\nset default="), b"4")])
+        self.assertEqual(BT.toram_patches.__doc__.split()[0], "default_patches")
+
+    def test_menu_shape(self):
+        for test in (True, False):
+            checks = BT.menu_shape_checks(spec_menu(test=test).encode())
+            self.assertEqual([n for n, _, _ in checks], ["menu-top", "menu-timeout", "menu-restore", "menu-paths"])
+            self.assertTrue(all(ok for _, ok, _ in checks), checks)
+        bad = dict((n, ok) for n, ok, _ in BT.menu_shape_checks(spec_menu(hide_restore=True).encode()))
+        self.assertFalse(bad["menu-restore"])
+        bad = dict((n, ok) for n, ok, _ in BT.menu_shape_checks(spec_menu(timeout="10").encode()))
+        self.assertFalse(bad["menu-timeout"])
+        flipped = spec_menu().replace('menuentry "Restore this PC" --id bko-restore-ram', 'menuentry "Restore" --id bko-restore-ram')
+        self.assertFalse(dict((n, ok) for n, ok, _ in BT.menu_shape_checks(flipped.encode()))["menu-top"])
+        gone = spec_menu().replace("--id bko-rescue-toram-serial", "--id x")
+        checks = dict((n, (ok, d)) for n, ok, d in BT.menu_shape_checks(gone.encode()))
+        self.assertEqual(checks["menu-paths"], (False, "missing: advanced>more>bko-rescue-toram-serial"))
+
+    def test_grub_on_the_serial_line(self):
+        grub = (b"\x1b[2J\x1b[1;1H      GNU GRUB  version 2.14\r\n\x1b[7m Restore this PC \x1b[0m\r\n Back up this PC\r\n"
+                b" Advanced...\r\n The highlighted entry will be executed automatically in 5s. \r\x1b[K4s")
+        log = grub + b"\r\nEFI stub: Loaded initrd\r\n[    0.000000] Linux version 7.2\r\nChoose [1-6]: "
+        self.assertEqual(BT.grub_serial_check(log)[:2], ("grub-serial", True))
+        self.assertEqual(BT.grub_countdown(log), 5)
+        # Seen only after the kernel started (the console's own menu): not GRUB's.
+        late = b"EFI stub: Loaded initrd\r\n" + grub
+        name, ok, detail = BT.grub_serial_check(late)
+        self.assertFalse(ok)
+        self.assertIn("Restore this PC", detail)
+        self.assertIsNone(BT.grub_countdown(late))
+
+    def test_boot_env_block(self):
+        b = BT.grub_env_block({"bko_default": "advanced>more>bko-rescue-serial", "bko_timeout": "5"})
+        self.assertEqual(len(b), 1024)
+        self.assertTrue(b.startswith(b"# GRUB Environment Block\nbko_default=advanced>more>bko-rescue-serial\n"
+                                     b"bko_timeout=5\n#"))
+        self.assertEqual(b.rstrip(b"#").count(b"\n"), 3)
+        with self.assertRaises(ValueError):
+            BT.grub_env_block({"x": "y" * 1024})
+
+    def test_the_backup_scripts(self):
+        names = lambda s: [l.split()[1] for l in s.splitlines() if l.startswith("check ")]
+        ram = BT.backup_script("backup-ram", BT.SRC_ID)
+        self.assertEqual(names(ram), ["backup-ram-run", "backup-ram-done", "backup-ram-p4", "backup-ram-from-ram"])
+        self.assertIn(f"backotter/machines/{BT.SRC_ID}/repo", ram)
+        setup = BT.backup_script("setup-backup", None)
+        self.assertEqual(names(setup), ["setup-backup-run", "setup-backup-done", "setup-backup-p4"])
+        for n in ("backup-ram-run", "setup-backup-run"):
+            self.assertGreaterEqual(BT.CHECK_TIMEOUT[n], 1800)
+        for script in (ram, setup, BT.ENV_APPLIED, BT.ENV_IGNORED, BT.RESTORED_TARGET):
+            for line in script.splitlines():
+                self.assertTrue(line.startswith("check "), line)
+                self.assertLess(len(line), 1000, line[:60])
+                # One single-quoted word after the name: check() runs it with sh -c.
+                self.assertEqual(line.count("'"), 2, line)
+        self.assertIn("printf \"YES\\n\" | bko-stick-backup --password-file /run/bko-bt-pw", ram)
+        self.assertEqual(BT.side_log("/o/boot-uefi-boot-env.log", "ignored"), "/o/boot-uefi-boot-env.ignored.log")
+
+    def test_main_takes_the_jobs(self):
+        for flags, job, guest in ((["--backup-ram"], "backup", None), (["--boot-env"], "boot-env", None),
+                                  (["--restore-otherdisk", HERE], "restore", HERE)):
+            with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi"] + flags), \
+                    mock.patch.object(BT, "run", return_value=True) as run:
+                self.assertEqual(BT.main(), 0)
+            self.assertEqual((run.call_args.kwargs["job"], run.call_args.kwargs["guest"], run.call_args.kwargs["ram"]),
+                             (job, guest, None))
+        with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi"]), \
+                mock.patch.object(BT, "run", return_value=True) as run:
+            self.assertEqual(BT.main(), 0)
+        self.assertIsNone(run.call_args.kwargs["job"])
+        for bad in (["--backup-ram", "--zoo", "/z"], ["--restore-otherdisk", HERE, "--zoo", "/z"],
+                    ["--backup-ram", "--toram"], ["--boot-env", "--media", "cdrom"], ["--backup-ram", "--boot-env"],
+                    ["--restore-otherdisk", "/nonexistent/guest"], ["--boot-env", "--swap-disk"]):
+            with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi"] + bad), \
+                    mock.patch.object(BT, "run") as run, mock.patch("sys.stderr"), \
+                    self.assertRaises(SystemExit) as e:
+                BT.main()
+            self.assertEqual(e.exception.code, 2, bad)
+            run.assert_not_called()
+        # --boot-env keeps the zoo.
+        with mock.patch.object(sys, "argv", ["boot-test.py", "i.img", "uefi", "--boot-env", "--zoo", "/z"]), \
+                mock.patch.object(BT, "run", return_value=True) as run:
+            self.assertEqual(BT.main(), 0)
+        self.assertEqual(run.call_args.kwargs["zoo"], "/z")
+
+
 class RepoDisk(unittest.TestCase):
     """boot-test.py --repo-disk (docs/design/rescue-ram.md, R5d): the toram modes' copy of
     the config partition made at boot, and a restore from a disk plugged in after the
@@ -473,60 +654,20 @@ def make_img_cfg(name):
     return cfg.replace("@TIMEOUT@", timeout)
 
 
-# The hook after "set default" (stick-backup-boot.md): $bko_entry, which only
-# the QEMU tests set, picks an entry by its --id.
-HOOK = ('# An entry by its --id, for the QEMU tests (docs/design/stick-backup-boot.md).\n'
-        'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n')
+def tree(grub):
+    """The menu's entries and submenus by their id paths (stick/boot-test.py's menu_items)."""
+    return {i["path"]: i for i in BT.menu_items(grub)}
 
 
-def menu(arch, timeout=10, default=0):
-    """The menu make-img.sh writes: amd64's is what it wrote before A4, with
-    ro-boot.md's "Two sticks" pin (PIN_CFG, $bko_media) since 2026-12-05,
-    stick-backup-boot.md's ids, hook and two backup entries since 2026-12-06,
-    and stick-restore-boot.md's two restore entries, inside RESTORE_CFG's
-    restorable.json test, since the same day; rescue-ram.md's two toram
-    entries since 2026-12-06."""
-    serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
-    pre = "$cmdline " if arch == "arm64" else ""
-
-    def entry(title, eid, args, indent=""):
-        text = (f'menuentry "{title}" --id {eid} {{\n    set gfxpayload=keep\n'
-                f"    linux  /casper/vmlinuz {pre}layerfs-path=ubuntu-server-minimal.backotter.squashfs "
-                f"hostname=backotter nopersistent $bko_media {args} ---\n    initrd /casper/initrd\n}}\n")
-        return "".join(indent + line for line in text.splitlines(True))
-    stock = STOCK_GRUB[arch]
-    head = (f"set timeout={timeout}\nset default={default}\n{HOOK}\nloadfont unicode\n\n"
-            "set menu_color_normal=white/black\nset menu_color_highlight=black/light-gray\n\n")
-    head += make_img_cfg("PIN_CFG")
-    if arch == "arm64":
-        head += stock[stock.index("set cmdline="):stock.index("\nfi\n") + 4] + "\n"
-    firmware = stock[stock.index("grub_platform"):] if arch == "amd64" else \
-        stock[stock.index("menuentry 'Boot from next volume'"):]
-    sc = f"console=tty0 console={serial},115200n8"
-    return (head + entry("BackOtter rescue", "bko-rescue", "")
-            + entry("BackOtter rescue (run from RAM)", "bko-rescue-toram", "toram")
-            + entry("BackOtter rescue (safe graphics)", "bko-rescue-nomodeset", "nomodeset")
-            + entry(f"BackOtter rescue (serial console {serial})", "bko-rescue-serial", sc)
-            + entry(f"BackOtter rescue (run from RAM, serial console {serial})", "bko-rescue-toram-serial",
-                    sc + " toram")
-            + entry("Back up this PC to this stick", "bko-backup", "bko.stick-backup")
-            + entry(f"Back up this PC to this stick (serial console {serial})", "bko-backup-serial",
-                    sc + " bko.stick-backup")
-            + make_img_cfg("RESTORE_CFG")
-            + entry("Restore this PC from this stick", "bko-restore", "bko.stick-restore", " " * 8)
-            + entry(f"Restore this PC from this stick (serial console {serial})", "bko-restore-serial",
-                    sc + " bko.stick-restore", " " * 8)
-            + "    fi\nfi\n"
-            + firmware)
-
-
-def entries(grub):
-    """The menu's entries: {id: (title, the linux line's words)}."""
-    got = {}
-    for m in re.finditer(r'^ *menuentry "([^"]*)" --id (\S+) \{\n(.*?)^ *\}', grub, re.S | re.M):
-        line = re.search(r"^\s*linux\s+(.*)$", m.group(3), re.M).group(1)
-        got[m.group(2)] = (m.group(1), line.split())
-    return got
+def head_lines(grub):
+    """The menu's lines before its first entry or submenu, comments left out."""
+    out = []
+    for line in grub.splitlines():
+        if BT.ENTRY_HEAD.match(line):
+            break
+        if line.strip() and not line.strip().startswith("#"):
+            out.append(line)
+    return out
 
 
 def wr(path, data, mode=0o644):
@@ -774,6 +915,7 @@ class MakeImgMenu(unittest.TestCase):
         tmp, out, r = self.make(arch, *opts, **inputs)
         self.assertEqual(r.returncode, 0, r.stderr)
         (img,) = os.listdir(out)
+        self.img_path, self.tmp = os.path.join(out, img), tmp
         got = os.path.join(tmp, "got")
         subprocess.run(["xorriso", "-osirrox", "on", "-indev", os.path.join(out, img),
                         "-extract", "/boot/grub/grub.cfg", got + "-grub.cfg",
@@ -802,10 +944,82 @@ class MakeImgMenu(unittest.TestCase):
         with open(got + "-grub.cfg") as f, open(got + "-md5sum.txt") as g:
             return img, f.read(), g.read()
 
+    def check_menu(self, grub, arch, test):
+        """docs/design/boot-menu.md's menu: the top, Advanced..., Something else..., each
+        entry's kernel words as its twin's plus its own, the default and timeout, the serial
+        terminal (amd64), the boot.env read and the bko_entry hook, last."""
+        serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
+        shape = BT.menu_shape_checks(grub.encode())
+        self.assertTrue(all(ok for _, ok, _ in shape), shape)
+        t = tree(grub)
+        self.assertEqual([p for p, i in t.items() if i["depth"] == 0], ["bko-restore-ram", "bko-backup-ram", "advanced"])
+        self.assertEqual([t[p]["title"] for p in ("bko-restore-ram", "bko-backup-ram", "advanced")],
+                         ["Restore this PC", "Back up this PC", "Advanced..."])
+        adv = {p: i["title"] for p, i in t.items() if i["depth"] == 1}
+        self.assertEqual(adv, {
+            "advanced>bko-restore-serial": f"Restore this PC (serial console {serial})",
+            "advanced>bko-backup-serial": f"Back up this PC (serial console {serial})",
+            "advanced>bko-restore": "Restore this PC", "advanced>bko-backup": "Back up this PC",
+            "advanced>bko-rescue": "BackOtter menu", "advanced>bko-rescue-nomodeset": "BackOtter menu (safe graphics)",
+            "advanced>bko-reboot": "Reboot", "advanced>more": "Something else..."})
+        self.assertEqual(list(adv), ["advanced>bko-restore-serial", "advanced>bko-backup-serial", "advanced>bko-restore",
+                                     "advanced>bko-backup", "advanced>bko-rescue", "advanced>bko-rescue-nomodeset",
+                                     "advanced>bko-reboot", "advanced>more"])
+        self.assertEqual(t["advanced>more"]["kind"], "submenu")
+        more = {p: i["title"] for p, i in t.items() if i["depth"] == 2 and i["id"] and i["id"].startswith("bko-")}
+        self.assertEqual(more, {
+            "advanced>more>bko-rescue-serial": f"BackOtter menu (serial console {serial})",
+            "advanced>more>bko-rescue-toram": "BackOtter menu (run from RAM)",
+            "advanced>more>bko-rescue-toram-serial": f"BackOtter menu (run from RAM, serial console {serial})",
+            "advanced>more>bko-fwsetup": "UEFI firmware settings"})
+        # The stock firmware entries, as before, in Something else...
+        self.assertIn("advanced>more>Boot from next volume", t)
+        self.assertIn("fwsetup", t["advanced>more>bko-fwsetup"]["body"])
+        self.assertEqual(t["advanced>bko-reboot"]["body"], ["reboot"])
+        self.assertIsNone(t["advanced>bko-reboot"]["linux"])
+        # Each entry: its twin's kernel words and its own (order aside).
+        base = t["advanced>bko-rescue"]["linux"]
+        self.assertEqual(base[-1], "---")
+        sc = ["console=tty0", f"console={serial},115200n8"]
+        own = {"advanced>bko-rescue-nomodeset": ["nomodeset"], "advanced>more>bko-rescue-serial": sc,
+               "advanced>more>bko-rescue-toram": ["toram"], "advanced>more>bko-rescue-toram-serial": sc + ["toram"],
+               "advanced>bko-backup": ["bko.stick-backup"], "advanced>bko-backup-serial": sc + ["bko.stick-backup"],
+               "advanced>bko-restore": ["bko.restore"], "advanced>bko-restore-serial": sc + ["bko.restore"],
+               "bko-backup-ram": ["toram", "bko.stick-backup"], "bko-restore-ram": ["toram", "bko.restore"]}
+        for p, extra in own.items():
+            self.assertEqual(sorted(t[p]["linux"]), sorted(base + extra), p)
+            self.assertEqual(t[p]["linux"][-1], "---", p)
+        live = [ln for ln in grub.splitlines() if not ln.strip().startswith("#")]
+        self.assertFalse([ln for ln in live if "bko.stick-restore" in ln or "restorable.json" in ln])
+        # The head: the default field, 64 bytes; the serial terminal (amd64; arm64 relies on the
+        # firmware's copy of its console, OQ2); boot.env read for two names only and held to
+        # the harmless ids; the tests' hook last.
+        head = head_lines(grub)
+        field = [ln for ln in head if BT.DEFAULT_FIELD.match(ln.encode())]
+        if test or field:   # a release image: no default (an empty field, or none)
+            self.assertEqual(len(field), 1, head)
+            self.assertEqual(len(field[0]), 64, field)
+            self.assertEqual(field[0].rstrip(), f'set default="{BT.TEST_DEFAULT}"' if test else 'set default=""')
+        self.assertEqual(BT.menu_timeout(grub), "3" if test else "-1")
+        text = "\n".join(head)
+        if arch == "amd64":
+            for w in ("serial --unit=0 --speed=115200", "terminal_input console serial", "terminal_output console serial"):
+                self.assertIn(w, text)
+        self.assertRegex(text, r'load_env --skip-sig --file "?\(\$bko_disk,gpt3\)/backotter/boot\.env"? '
+                               r'bko_default bko_timeout\n')
+        for h in BT.HARMLESS:
+            self.assertIn(h, text)
+        self.assertNotIn("bko-restore", text)
+        self.assertNotIn("bko-backup", text)
+        hook = [n for n, ln in enumerate(head) if '[ -n "$bko_entry" ]' in ln]
+        self.assertEqual(len(hook), 1, head)
+        self.assertIn('set default="$bko_entry"', head[hook[0]])
+        self.assertGreater(hook[0], max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
+
     def test_amd64_is_as_before(self):
         img, grub, md5 = self.build("amd64")
         self.assertTrue(img.startswith("backotter-live-linux-dev.") and img.endswith("-amd64.img"), img)
-        self.assertEqual(grub, menu("amd64"))
+        self.check_menu(grub, "amd64", test=False)
         self.assertNotIn("-partition_offset 16", self.layout)
         self.assertIn("  ./boot/grub/grub.cfg\n", md5)
         self.assertNotIn("./pool/", md5)
@@ -894,105 +1108,28 @@ class MakeImgMenu(unittest.TestCase):
         self.assertIn(f"WARN Not enough free memory ({size - 1}k < {size}k)", got)
         self.assertFalse(os.path.exists(medium + "_swap"))
 
-    def test_toram_entries(self):
-        # rescue-ram.md, R3a: "run from RAM" is entry 2, its serial twin
-        # beside the rescue's serial entry, each its rescue twin plus toram;
-        # never the default (Q1), and --test's default still the serial entry.
-        for arch, opts, default in (("amd64", (), 0), ("arm64", ("--test",), 3)):
-            with self.subTest(arch=arch):
-                grub = self.build(arch, *opts)[1]
-                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
-                got = entries(grub)
-                ids = list(got)
-                self.assertEqual(ids[1], "bko-rescue-toram")
-                self.assertEqual(got["bko-rescue-toram"][0], "BackOtter rescue (run from RAM)")
-                self.assertEqual(got["bko-rescue-toram-serial"][0],
-                                 f"BackOtter rescue (run from RAM, serial console {serial})")
-                self.assertEqual(ids.index("bko-rescue-toram-serial"), ids.index("bko-rescue-serial") + 1)
-                for toram, twin in (("bko-rescue-toram", "bko-rescue"), ("bko-rescue-toram-serial", "bko-rescue-serial")):
-                    self.assertEqual(got[toram][1], got[twin][1][:-1] + ["toram", "---"])
-                self.assertEqual([i for i in ids if "toram" in got[i][1]], ["bko-rescue-toram", "bko-rescue-toram-serial"])
-                self.assertEqual(ids[default], "bko-rescue" if default == 0 else "bko-rescue-serial")
-                self.assertTrue(grub.startswith(f"set timeout={3 if opts else 10}\nset default={default}\n"), grub[:80])
-
     def test_amd64_test_menu(self):
-        self.assertEqual(self.build("amd64", "--test")[1], menu("amd64", 3, 3))
-
-    def test_backup_entries(self):
-        # stick-backup-boot.md, test 1: two backup entries, each its rescue
-        # twin plus bko.stick-backup; the default and timeout as before, and
-        # the hook after them.  Both arches, the stock and the --test menu.
-        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 3)):
-            with self.subTest(arch=arch):
-                grub = self.build(arch, *opts)[1]
-                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
-                got = entries(grub)
-                self.assertEqual(list(got), ["bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset",
-                                             "bko-rescue-serial", "bko-rescue-toram-serial",
-                                             "bko-backup", "bko-backup-serial", "bko-restore",
-                                             "bko-restore-serial"])
-                self.assertEqual(got["bko-backup"][0], "Back up this PC to this stick")
-                self.assertEqual(got["bko-backup-serial"][0], f"Back up this PC to this stick (serial console {serial})")
-                for backup, twin in (("bko-backup", "bko-rescue"), ("bko-backup-serial", "bko-rescue-serial")):
-                    words = got[twin][1]
-                    self.assertEqual(words[-1], "---")
-                    self.assertEqual(got[backup][1], words[:-1] + ["bko.stick-backup", "---"])
-                for eid in ("bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset", "bko-rescue-serial",
-                            "bko-rescue-toram-serial"):
-                    self.assertNotIn("bko.stick-backup", got[eid][1])
-                self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
-                # The backup entries come before the firmware's.
-                self.assertLess(grub.index("bko-backup-serial"), grub.index("menuentry 'Boot from next volume'"))
-
-    def test_restore_entries(self):
-        # stick-restore-boot.md, test 1: two restore entries, each its rescue
-        # twin plus bko.stick-restore, inside the restorable.json test on the
-        # booted stick's partition 4, which no other entry is in; the default
-        # and timeout as before.  Both arches, the stock and the --test menu.
-        test = 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n'
-        for arch, opts, timeout, default in (("amd64", (), 10, 0), ("arm64", ("--test",), 3, 3)):
-            with self.subTest(arch=arch):
-                grub = self.build(arch, *opts)[1]
-                serial = {"amd64": "ttyS0", "arm64": "ttyAMA0"}[arch]
-                got = entries(grub)
-                self.assertEqual(got["bko-restore"][0], "Restore this PC from this stick")
-                self.assertEqual(got["bko-restore-serial"][0],
-                                 f"Restore this PC from this stick (serial console {serial})")
-                for restore, twin in (("bko-restore", "bko-rescue"), ("bko-restore-serial", "bko-rescue-serial")):
-                    words = got[twin][1]
-                    self.assertEqual(got[restore][1], words[:-1] + ["bko.stick-restore", "---"])
-                for eid in ("bko-rescue", "bko-rescue-nomodeset", "bko-rescue-serial", "bko-backup",
-                            "bko-backup-serial"):
-                    self.assertNotIn("bko.stick-restore", got[eid][1])
-                # The test's block: RESTORE_CFG (its comment, the pin test
-                # around it, btrfs) to its "fi", which closes nothing else.
-                self.assertEqual(grub.count(test), 1, grub)
-                start = grub.index(make_img_cfg("RESTORE_CFG"))
-                self.assertLess(start, grub.index('if [ -n "$bko_pin" ]; then\n    if [ "$grub_platform" != "pc" ]', start))
-                self.assertLess(start, grub.index(test))
-                end = grub.index("    fi\nfi\n", grub.index(test)) + len("    fi\nfi\n")
-                block = grub[start:end]
-                self.assertEqual(sorted(entries(block)), ["bko-restore", "bko-restore-serial"])
-                self.assertIn("insmod btrfs", block)
-                self.assertIn('elif [ -e "$prefix/i386-pc/btrfs.mod" ]; then', block)
-                outside = grub[:start] + grub[end:]
-                self.assertEqual(list(entries(outside)), ["bko-rescue", "bko-rescue-toram", "bko-rescue-nomodeset",
-                                                          "bko-rescue-serial", "bko-rescue-toram-serial",
-                                                          "bko-backup", "bko-backup-serial"])
-                self.assertNotIn("restorable.json", outside)
-                # After the backup entries, before the firmware's.
-                self.assertLess(grub.index("bko-backup-serial"), start)
-                self.assertLessEqual(end, grub.index("menuentry 'Boot from next volume'"))
-                self.assertTrue(grub.startswith(f"set timeout={timeout}\nset default={default}\n{HOOK}"), grub[:300])
+        grub = self.build("amd64", "--test")[1]
+        self.check_menu(grub, "amd64", test=True)
+        # boot-test.py's default patch: the field, in the image, made another path, its width kept.
+        patches = BT.default_patches(self.img_path, self.tmp, BT.TORAM_PATH)
+        self.assertTrue(patches)
+        with open(self.img_path, "rb") as f:
+            for off, new in patches:
+                f.seek(off)
+                self.assertEqual(f.read(64).decode().rstrip(), f'set default="{BT.TEST_DEFAULT}"')
+                self.assertEqual(new, f'set default="{BT.TORAM_PATH}"'.ljust(64).encode())
 
     def test_arm64(self):
         img, grub, md5 = self.build("arm64", "--test")
         self.assertTrue(img.endswith("-arm64.img"), img)
-        self.assertEqual(grub, menu("arm64", 3, 3))
+        self.check_menu(grub, "arm64", test=True)
         self.assertIn("console=tty0 console=ttyAMA0,115200n8 ---", grub)
         self.assertNotIn("ttyS0", grub)
-        # amd64's firmware-entries test; PIN_CFG's own "pc" test is shared.
-        self.assertNotIn('if [ "$grub_platform" = "efi" ]', grub)
+        # Not amd64's stock firmware block (its bare grub_platform line and test); PIN_CFG's own
+        # "pc" test is shared, and bko-fwsetup's "efi" test is the menu's own.
+        self.assertNotIn("\ngrub_platform\n", grub)
+        self.assertEqual(grub.count('if [ "$grub_platform" = "efi" ]'), 1)
         # The ISO 9660 tree again at partition 1's start, so casper mounts that, not the stick.
         self.assertIn("-partition_offset 16", self.layout)
 
@@ -1002,7 +1139,7 @@ class MakeImgMenu(unittest.TestCase):
         api = holt_api("arm64").replace('"dump_schemas":[1]', '"dump_schemas":[1,2]')
         img, grub, md5 = self.build("arm64", "--test", holt_runs=False, api_file=api)
         self.assertEqual(self.marker["dump_schemas"], [1, 2])
-        self.assertEqual(grub, menu("arm64", 3, 3))
+        self.check_menu(grub, "arm64", test=True)
 
     def test_a_layer_from_before_holt_api_json(self):
         # Its bko-holt runs here when it can, as before ...

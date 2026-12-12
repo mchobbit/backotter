@@ -19,6 +19,8 @@ restore.  BackOtter's backup tool updates it whenever the stick is plugged in.
   backotter/ssh_host_ed25519_key
                             optional, for test benches: the host key the
                             stick presents instead of making a new one
+  backotter/boot.env        optional, Linux stick only: what the boot menu
+                            starts by itself (below)
 
 Editing backotter/settings.json
 
@@ -59,6 +61,28 @@ a URL that holds one.  If the file can't be read, the stick uses no name and
 no override, and still restores from what the backup tool wrote ("bko-holt
 stick --json" says why, with the line).  Eject the stick before unplugging
 it.
+
+Starting by itself: backotter/boot.env
+
+The Linux stick's boot menu waits for a key; it never starts anything on its
+own.  For a machine with no screen or keyboard, reached only over the
+network, boot.env names one menu entry to start after a few seconds.  Write
+it with bko-holt, not a text editor (it is a fixed 1024-byte block):
+
+  bko-holt stick --boot-default 'advanced>bko-rescue' --boot-timeout 10
+  bko-holt stick --boot-default none        (removes it)
+
+Keep the quotes, or the shell reads > as a redirect.  Only entries that
+start the BackOtter menu are allowed:
+
+  advanced>bko-rescue                     BackOtter menu
+  advanced>bko-rescue-nomodeset           the same, safe graphics
+  advanced>more>bko-rescue-serial         the same, serial console
+  advanced>more>bko-rescue-toram          the same, run from RAM
+  advanced>more>bko-rescue-toram-serial   run from RAM, serial console
+
+The menu ignores any other value, so a stick never backs up or restores on
+its own.  To log in over the network, add backotter/authorized_keys too.
 
 BackOtter puts no passwords or private keys here.  A host key is here only if
 someone added one on purpose, with stick/add-ssh-key.sh --host-key.

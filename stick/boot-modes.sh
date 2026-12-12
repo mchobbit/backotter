@@ -2,7 +2,7 @@
 # The boot tests of one image, its modes side by side (docs/design/img-speed.md §9, D8):
 #
 #   boot-modes.sh [--width N] [--ram DIR] [--ram-gib G] [--sha256 HEX] [--manifest FILE]
-#                 [--no-zoo] PLATFORM IMG OUT MODE...
+#                 [--no-zoo] [--guest DIR] PLATFORM IMG OUT MODE...
 #
 # MODE: bios, uefi, uefi-secureboot, cdrom (BIOS, the image as a CD, as a BMC's virtual
 # media may attach it), or cdrom-uefi (the same under UEFI); bios-2stick, uefi-2stick and
@@ -20,7 +20,15 @@
 # R5): the copy of the config partition made at boot, then, the stick pulled, a disk holding
 # a rustic-bko repository plugged in, bko-holt stick reading the copy, and a restore from
 # that disk.  On the Linux image uefi and the *-toram and *-toram-repo modes also attach a
-# disk with a swap partition, which must stay off (--swap-disk).  For each,
+# disk with a swap partition, which must stay off (--swap-disk).  The Linux boot menu's
+# modes (docs/design/boot-menu.md): uefi-backup-ram backs a small internal disk up to the
+# stick while the system runs from RAM (--backup-ram); uefi-restore-ram-otherdisk backs
+# --guest DIR's disks (default BKO_WORK's vms/ubuntu26-uefi) up to a first stick, then boots
+# a second from RAM, pulls it, plugs the first in as another disk and restores from it with
+# the console's "Restore this PC" (--restore-otherdisk DIR; about 5 GiB in TMPDIR); and
+# uefi-boot-env boots a boot.env naming a harmless entry, then one naming bko-restore-ram,
+# which GRUB must ignore (--boot-env).  Every Linux mode also checks the image's menu and
+# GRUB's menu on the serial line (boot-test.py).  For each,
 # boot-test.py (beside this script) writes OUT/boot-MODE.log (the serial console),
 # OUT/boot-MODE.out (its verdicts) and OUT/boot-MODE.rc (its exit status).  At most N
 # modes run at once (default 1: one after another, in the order given).  Each guest has its
@@ -55,7 +63,9 @@
 # only when that wait runs out, or at once after a failed boot, a timeout or a stop; a write
 # the guest still held in its own cache then is never seen.  When ensure fails, or its folder
 # isn't the pin's VID, the modes boot without the zoo and every one fails, with a line in
-# OUT/boot-modes.txt and each OUT/boot-MODE.out saying why.  --no-zoo (by hand only;
+# OUT/boot-modes.txt and each OUT/boot-MODE.out saying why.  uefi-backup-ram and
+# uefi-restore-ram-otherdisk never have the zoo: bko-stick-backup stops at more than one
+# installed system, and the zoo's disks would be more (OUT/boot-modes.txt says so).  --no-zoo (by hand only;
 # img-one.sh never gives it) attaches nothing.  amd64 only: on an arm64 host (Bigfoot, which
 # holds no image store) the zoo isn't attached, and OUT/boot-modes.txt says so.
 #
@@ -65,7 +75,7 @@
 set -u
 HERE=$(dirname "$(realpath "$0")")
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
-WIDTH=1 RAM="" RAMGIB="" SUM="" MF="" ZOO=1
+WIDTH=1 RAM="" RAMGIB="" SUM="" MF="" ZOO=1 GUEST=${BKO_WORK:-$HOME/backotter-work}/vms/ubuntu26-uefi
 while [[ ${1:-} == --* ]]; do
     if [[ $1 == --no-zoo ]]; then ZOO=""; shift; continue; fi
     [[ $# -ge 2 ]] || usage
@@ -75,6 +85,7 @@ while [[ ${1:-} == --* ]]; do
     --ram-gib) RAMGIB=$2 ;;
     --sha256) SUM=$2 ;;
     --manifest) MF=$2 ;;
+    --guest) GUEST=$2 ;;
     *) usage ;;
     esac
     shift 2
@@ -89,9 +100,10 @@ for m in "${MODES[@]}"; do
     case $m in bios|uefi|uefi-secureboot|cdrom|cdrom-uefi) ;;
     bios-2stick|uefi-2stick|uefi-secureboot-2stick|uefi-2stick-oldmenu|\
     bios-toram|uefi-toram|uefi-secureboot-toram|bios-toram-lowmem|uefi-toram-lowmem|uefi-secureboot-toram-lowmem|\
-    bios-toram-repo|uefi-toram-repo|uefi-secureboot-toram-repo)
+    bios-toram-repo|uefi-toram-repo|uefi-secureboot-toram-repo|\
+    uefi-backup-ram|uefi-restore-ram-otherdisk|uefi-boot-env)
         [[ $P == linux ]] || { echo "boot-modes: $m is for the Linux image" >&2; exit 2; } ;;
-    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem or {bios,uefi,uefi-secureboot}-toram-repo, not '$m'" >&2; exit 2 ;;
+    *) echo "boot-modes: MODE: bios, uefi, uefi-secureboot, cdrom, cdrom-uefi, bios-2stick, uefi-2stick, uefi-secureboot-2stick, uefi-2stick-oldmenu, {bios,uefi,uefi-secureboot}-toram, {bios,uefi,uefi-secureboot}-toram-lowmem, {bios,uefi,uefi-secureboot}-toram-repo, uefi-backup-ram, uefi-restore-ram-otherdisk or uefi-boot-env, not '$m'" >&2; exit 2 ;;
     esac
 done
 [[ -f $IMG ]] || { echo "boot-modes: no $IMG" >&2; exit 2; }
@@ -166,6 +178,11 @@ else
     fi
     [[ -z $ZFAIL ]] || note "zoo: FAIL: $ZFAIL; the modes boot without it, and every one fails"
 fi
+# nozoo MODE: true for the modes that boot without the zoo (bko-stick-backup's run).
+nozoo() { [[ $1 == uefi-backup-ram || $1 == uefi-restore-ram-otherdisk ]]; }
+for m in "${MODES[@]}"; do
+    ! nozoo "$m" || note "zoo: not for $m (bko-stick-backup stops at more than one installed system)"
+done
 # The 2-stick modes' second sticks go to TMPDIR (boot-test.py): when that is DIR, they are
 # held to G too.
 TG=()
@@ -182,9 +199,12 @@ boot() {
     *-toram) mm=${m%-toram}; set -- --toram "$@" ;;
     *-toram-lowmem) mm=${m%-toram-lowmem}; set -- --low-memory "$@" ;;
     *-toram-repo) mm=${m%-toram-repo}; set -- --toram --repo-disk "$@" ;;
+    uefi-backup-ram) mm=uefi; set -- --backup-ram "$@" ;;
+    uefi-restore-ram-otherdisk) mm=uefi; set -- --restore-otherdisk "$GUEST" "$@" ;;
+    uefi-boot-env) mm=uefi; set -- --boot-env "$@" ;;
     esac
     [[ $P != linux || ! $m =~ ^(uefi|.*-toram|.*-toram-repo)$ ]] || set -- --swap-disk "$@"
-    [[ -z $ZDIR ]] || set -- --zoo "$ZDIR" "$@"
+    [[ -z $ZDIR ]] || nozoo "$m" || set -- --zoo "$ZDIR" "$@"
     python3 -B "$HERE/boot-test.py" "$SRC" "$mm" --platform "$P" --media "$media" --log "$log" "$@" >"$out" 2>&1 &
 }
 # reap: each finished mode's rc, into OUT/boot-MODE.rc.  Echoes how many still run.
@@ -229,6 +249,7 @@ fi
 [[ -z $copy ]] || rm -f -- "$copy"
 if [[ -n $ZFAIL ]]; then
     for m in "${MODES[@]}"; do
+        ! nozoo "$m" || continue
         echo "ro-boot-zoo: FAIL: not attached: $ZFAIL" >>"$OUT/boot-$m.out"
         [[ $(cat "$OUT/boot-$m.rc" 2>/dev/null) != 0 ]] || echo 1 >"$OUT/boot-$m.rc"
     done

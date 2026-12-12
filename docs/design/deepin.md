@@ -253,8 +253,10 @@ default port 3013):
   on a host from `pick-host --reserve 10 16`, with WORK_DIR
   `/mnt/bko-ram/deepin-rehearse` and `DISK_DIR=/bkoscratch/deepin-rehearse`.
   A pass deletes the bulk (the fake drive with the ISO, the NVMe image, the
-  stick's copy); a failure keeps it. No `testvm/janitor-rules.tsv` rule
-  covers those dirs yet.
+  stick's copy); a failure keeps it, and its WORK_DIR is moved to
+  `/bkoscratch/deepin-rehearse` by hand. `testvm/janitor-rules.tsv` archives
+  `/bkoscratch/deepin-rehearse` (a record, 14 days) and lists
+  `/mnt/bko-ram/deepin-rehearse` (report only: `/mnt/bko-ram` is protected).
 - It uses an 80 GiB NVMe disk with serial `BKODEEPINTEST`, a fake mybig512
   on USB, 8 GiB of RAM, and OVMF's Secure Boot build with an empty store.
 - The rescue boot runs `--luks` and checks that nothing is left mounted or

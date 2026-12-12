@@ -112,6 +112,23 @@ partition (two BackOtter sticks plugged in: BootNext could name the wrong
 one), naming each by /dev name, model and serial; `STICK_SERIAL` in bs1.conf,
 where set, picks the stick by its serial instead.
 
+The rescue image's boot menu (docs/design/boot-menu.md, since 2026-12-11)
+waits for a key; before, it booted "BackOtter rescue" after 10 s, and the
+7-min wait counts on that.  So, once the keys check out and still before any
+boot variable changes, `bs1-to-stick` writes `backotter/boot.env` on the
+stick's BACKOTTER partition naming `advanced>bko-rescue` (the "BackOtter
+menu" entry, which writes nothing without a person) with a 10 s timeout:
+GRUB's 1024-byte environment block, byte for byte what `bko-holt stick
+--boot-default advanced>bko-rescue` writes, which can't run from the
+installed system (it writes only the stick it was started from).  It writes
+it as `boot.env.new`, syncs, renames, and reads it back from a read-only
+mount (where a desktop has BACKOTTER mounted, there); a stick that has it
+already isn't written.  If that fails it stops, BootNext untouched.  The file
+stays on the stick, so it boots the menu by itself after 10 s from then on,
+as the old image did; `bko-holt stick --boot-default none`, run on the
+booted stick, removes it.  The FreeBSD stick has its own loader: nothing is
+written there.
+
 If that doesn't work, the laptop comes back up as it was, and the person boots the
 stick by hand, then runs `find-rescue`.  It needs a UEFI system.  Where
 there's no `efibootmgr` (AerynOS packages none), `bs1-efi` writes the same
@@ -152,8 +169,8 @@ and the controller's two public keys (what `stage` puts in
 `backshot1/keys/`) into a new directory under `/run` on the installed
 system, runs it as root and removes it.  So the same checks hold: one
 BackOtter stick (or `STICK_SERIAL`'s), its own BACKOTTER partition's keys
-against the controller's, a "BKO rescue" entry out of BootOrder, and
-BootNext.  Then it waits for the stick and runs `find-rescue`, as
+against the controller's, `backotter/boot.env`, a "BKO rescue" entry out
+of BootOrder, and BootNext.  Then it waits for the stick and runs `find-rescue`, as
 `to-stick` does.  Linux only (the FreeBSD lane's guard needs the drive).
 This is what was done by hand on 2026-12-07.
 

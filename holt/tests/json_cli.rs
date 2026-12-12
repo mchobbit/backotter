@@ -148,6 +148,7 @@ fn version_json_is_the_api_document() {
             "luks_headers",
             "snapshot_layout",
             "source",
+            "stick_boot",
             "error",
         ] {
             assert!(v.get("documents").and_then(|x| x.get(d)).is_some(), "{d}");
@@ -1058,6 +1059,68 @@ fn stick_is_a_document() {
     let o = run(&["stick", "--json", "--help"], &[], None);
     assert_eq!(o.status.code(), Some(0));
     assert!(out(&o).starts_with("Usage: bko-holt stick --json"));
+}
+
+/// `bko-holt stick --boot-default` (boot-menu.md, B4) as a program: its
+/// refusals before the stick is touched, and on a tree, where nothing
+/// mounts, the write's failure said, exit 1, nothing written.
+#[test]
+fn stick_boot_default_refusals() {
+    use bko_holt::stick::sample;
+    let id = "advanced>bko-rescue";
+    for (args, code) in [
+        (&["--boot-default", "bko-restore-ram"][..], "bad_args"),
+        (&["--boot-default", "advanced>bko-backup"][..], "bad_args"),
+        (&["--boot-timeout", "5"][..], "bad_args"),
+        (&["--boot-default", "none", "--boot-timeout", "5"][..], "bad_args"),
+        (&["--boot-default", id, "--boot-timeout", "0"][..], "bad_args"),
+        (&["--boot-default", id, "--boot-default", id][..], "bad_args"),
+        (
+            &["--boot-default", id, "--copy", sample::LOVELACE, "/tmp/x"][..],
+            "bad_args",
+        ),
+    ] {
+        let mut a = vec!["stick"];
+        a.extend_from_slice(args);
+        a.push("--json");
+        let v = assert_error(&run(&a, &[], None), 2, code);
+        assert!(v.get_str("text").unwrap().starts_with("bko-holt stick"));
+    }
+    // The dry-run lock refuses it.
+    assert_error(
+        &run(
+            &["stick", "--boot-default", id, "--json"],
+            &[("BKO_HOLT_NO_COMMIT", "1")],
+            None,
+        ),
+        2,
+        "no_commit",
+    );
+    // Text mode: the line on stderr, nothing on stdout.
+    let o = run(&["stick", "--boot-default", "bko-backup-ram"], &[], None);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).is_empty());
+    assert!(err(&o).contains("isn't an entry a stick may boot by itself"));
+    // A tree runs no mount: the stick is found and checked, then the write
+    // fails, said, and nothing is left in the tree.
+    let t = sample::linux_tree(&sample::config(sample::three()), None);
+    let root = t.root().to_string_lossy().into_owned();
+    let v = assert_error(
+        &run(
+            &["stick", "--boot-default", id, "--sysroot", &root, "--json"],
+            &[],
+            None,
+        ),
+        1,
+        "boot_write_failed",
+    );
+    assert!(
+        v.get_str("text").unwrap().contains("/dev/sdc3")
+            && v.get_str("text").unwrap().contains("nothing was written"),
+        "{}",
+        v.pretty()
+    );
+    assert!(!t.p("/run/bko-holt").read_dir().is_ok_and(|mut d| d.next().is_some()));
 }
 
 /// `bko-holt stick --copy INSTALL_ID OUT --json` (open question 8): the

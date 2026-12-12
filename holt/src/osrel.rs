@@ -201,6 +201,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (docs/design/ultramarine.md, BackShot1 on the A100).  Its atomic
     // editions aren't claimed by this row (check_supported).
     ("ultramarine", "45", "Ultramarine 45"),
+    // Nobara 44 (GloriousEggroll's Fedora 44 remix; ID=nobara,
+    // ID_LIKE="rhel centos fedora", so the Fedora rows don't take it),
+    // installed by Calamares: ext4 on LVM inside LUKS2 by default, shim
+    // with EFI/fedora, grub2-mkconfig with BLS entries, dracut, SELinux off
+    // (docs/design/nobara.md, BackShot1 on the A100).  Load picks those
+    // tools by the target's files, as for Fedora.
+    ("nobara", "44", "Nobara 44"),
     ("alpine", "3", "Alpine Linux 3"),
     // Rolling, like Arch.  Older installs have no VERSION_ID; ISOs from
     // late 2026 write the snapshot's date (VERSION_ID=20261102, with
@@ -578,7 +585,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -775,7 +782,10 @@ pub(crate) mod tests {
         assert_eq!(o.get("VARIANT_ID"), Some("workstation"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("fedora", "45"));
-        assert!(supported_names().contains("Fedora 44, Fedora 45, Ultramarine 45, Alpine Linux 3"));
+        assert!(
+            supported_names()
+                .contains("Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3")
+        );
     }
 
     /// An Ultramarine 45 /usr/lib/os-release: ID, VERSION_ID (which
@@ -792,7 +802,7 @@ pub(crate) mod tests {
         assert_eq!(o.get("ID_LIKE"), Some("fedora"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("ultramarine", "45"));
-        assert!(supported_names().contains("Fedora 45, Ultramarine 45, Alpine Linux 3"));
+        assert!(supported_names().contains("Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3"));
         // Not the next release until a run shows it; and ID_LIKE=fedora
         // doesn't make it Fedora 44's.
         assert!(check_supported(Some(&parse(&ULTRAMARINE45.replace("45", "46")))).is_err());
@@ -804,6 +814,31 @@ pub(crate) mod tests {
             check_supported(Some(&parse(&atomic)))
                 .unwrap_err()
                 .contains("not its atomic editions")
+        );
+    }
+
+    /// A Nobara 44 /etc/os-release: ID, VERSION_ID and ID_LIKE as
+    /// docs/design/nobara.md read them from the ISO's root file system; the
+    /// other fields in Fedora's shape, not copied from an installed system.
+    const NOBARA44: &str = "NAME=\"Nobara Linux\"\nVERSION=\"44 (KDE Plasma Desktop Edition)\"\nID=nobara\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=44\nPLATFORM_ID=\"platform:f44\"\nPRETTY_NAME=\"Nobara Linux 44 (KDE Plasma Desktop Edition)\"\nANSI_COLOR=\"0;38;2;60;110;180\"\nLOGO=nobara-logo-icon\nCPE_NAME=\"cpe:/o:nobaraproject:nobara:44\"\nDEFAULT_HOSTNAME=\"nobara\"\nHOME_URL=\"https://nobaraproject.org/\"\nVARIANT=\"KDE Plasma Desktop Edition\"\nVARIANT_ID=kde\n";
+
+    #[test]
+    fn nobara44() {
+        let o = parse(NOBARA44);
+        assert_eq!(o.get("ID"), Some("nobara"));
+        assert_eq!(o.get("VERSION_ID"), Some("44"));
+        assert_eq!(o.get("ID_LIKE"), Some("rhel centos fedora"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("nobara", "44"));
+        assert!(supported_names().contains("Ultramarine 45, Nobara 44, Alpine Linux 3"));
+        // Not the next release until a run shows it; and ID_LIKE naming
+        // fedora doesn't make another ID Fedora 44's.
+        assert!(check_supported(Some(&parse(&NOBARA44.replace("44", "45")))).is_err());
+        assert!(
+            check_supported(Some(&parse(
+                "ID=nobaraish\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=44\n"
+            )))
+            .is_err()
         );
     }
 

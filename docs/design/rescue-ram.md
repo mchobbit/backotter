@@ -57,7 +57,8 @@ The image's size becomes resident only with `toram`.
 Add **"BackOtter rescue (run from RAM)"** to `make-img.sh`'s menu:
 
 - id `bko-rescue-toram`, kernel line `toram`, plus a serial twin;
-- not the default entry (Q1).
+- not the default entry (Q1; reversed 2026-12-11: boot-menu.md's top-level items run from
+  RAM).
 
 casper's own `toram`:
 
@@ -469,6 +470,10 @@ on the A100 (2026-12-07). Recommend: nothing more; BackShot1 covers it.
 
 - **Q1.** Is "run from RAM" the default entry? **No:** it adds the copy time (10-60 s,
   depending on the stick) and about 1 GB of RAM. Offer it as entry 2.
+  **Reversed by the user 2026-12-11** (docs/design/boot-menu.md): the top-level
+  "Restore this PC" and "Back up this PC" boot with `toram`; casper falls back to the
+  stick when the copy doesn't fit, and the console says which happened. Advanced runs
+  from the stick, and "BackOtter menu (run from RAM)" moves to Advanced > Something else.
 - **Q2.** zram size cap. **Half of RAM, at most 8 GB.**
 
 ## Not covered

@@ -41,6 +41,13 @@
 //! So OUT is byte for byte the dump only when system.json holds it as dump
 //! printed it; it is always the same JSON.  Only the asked machine's
 //! system.json is read.
+//!
+//! `bko-holt stick --boot-default ID [--boot-timeout N]` and
+//! `--boot-default none` write or remove the stick's `backotter/boot.env`,
+//! its GRUB menu's own default (docs/design/boot-menu.md, step B4): the
+//! one write here, in `boot`.
+
+pub mod boot;
 
 use crate::bytes::{ByteSource, OffsetSource};
 use crate::fatfs::{Entry, Volume};
@@ -51,6 +58,8 @@ use crate::sys::Sys;
 
 pub const USAGE: &str = "Usage: bko-holt stick --json
        bko-holt stick --copy INSTALL_ID OUT --json
+       bko-holt stick --boot-default ID [--boot-timeout N] [--json]
+       bko-holt stick --boot-default none [--json]
 
 Reads the BackOtter rescue stick's config partition (backotter/ on its
 BACKOTTER partition) off the disk this system was started from, without
@@ -70,15 +79,35 @@ stick.
                   (mode 0600) in a directory of bko-holt's own user that no
                   one else may enter.  The document is then
                   `bko-holt-stick-copy`, or `bko-holt-error` saying why not
+  --boot-default ID
+                  Linux sticks: make the stick's boot menu boot entry ID by
+                  itself once it has shown for --boot-timeout seconds, for a
+                  computer reached only over the network.  ID is one of
+                  advanced>bko-rescue, advanced>bko-rescue-nomodeset,
+                  advanced>more>bko-rescue-serial,
+                  advanced>more>bko-rescue-toram and
+                  advanced>more>bko-rescue-toram-serial: the BackOtter menu,
+                  which writes nothing without a person.  Written as
+                  backotter/boot.env on the config partition of the stick
+                  this system was started from (mounted for the write).
+                  `none` removes the file: the menu waits for a key again.
+                  It prints one line, or with --json the document
+                  `bko-holt-stick-boot`
+  --boot-timeout N
+                  with --boot-default ID: the seconds the menu shows first,
+                  1 to 3600 (default 10)
   --sysroot DIR   read a Linux tree under DIR (its proc/, sys/, dev/ and
                   cdrom/) instead of this system, running no commands; for
                   tests
   -h, --help      show this help
 
 Exit status: 0 when the config partition was read (with --copy: and OUT
-written), 1 when it is missing, damaged or unreadable, or with --copy when
-the machine's layout can't be had (the document says why), 2 for bad
-arguments or an OUT that isn't a new file in a private directory.
+written; with --boot-default: and boot.env written or removed), 1 when it
+is missing, damaged or unreadable, or with --copy when the machine's layout
+can't be had (the document says why), or with --boot-default when boot.env
+couldn't be written or removed, 2 for bad arguments, an OUT that isn't a new
+file in a private directory, or --boot-default not as root or under
+BKO_HOLT_NO_COMMIT.
 ";
 
 /// The system.json schemas this bko-holt reads.
@@ -152,8 +181,11 @@ pub fn main(args: &[String]) -> u8 {
     // help is looked for with both left out, so `--copy ID -h` is bad
     // arguments, not the help; --json with the first only, so a --copy
     // short of OUT (`--copy ID --json`) is still refused as JSON.
-    const VALUE_FLAGS: &[&str] = &["--sysroot", "--copy"];
-    if jsonout::asks_for_help(&without_copy_values(args), &["--sysroot"]) {
+    const VALUE_FLAGS: &[&str] = &["--sysroot", "--copy", "--boot-default", "--boot-timeout"];
+    if jsonout::asks_for_help(
+        &without_copy_values(args),
+        &["--sysroot", "--boot-default", "--boot-timeout"],
+    ) {
         print!("{USAGE}");
         return 0;
     }
@@ -173,6 +205,8 @@ pub fn main(args: &[String]) -> u8 {
     }
     let mut sysroot: Option<String> = None;
     let mut copy: Option<(String, String)> = None;
+    let mut boot_default: Option<String> = None;
+    let mut boot_timeout: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -209,6 +243,28 @@ pub fn main(args: &[String]) -> u8 {
                     );
                 }
             },
+            "--boot-default" | "--boot-timeout" => {
+                let slot = if a == "--boot-default" {
+                    &mut boot_default
+                } else {
+                    &mut boot_timeout
+                };
+                if slot.is_some() {
+                    return refuse(
+                        jsonout::ErrorCode::BadArgs,
+                        format!("bko-holt stick: {a} is given twice"),
+                    );
+                }
+                match it.next() {
+                    Some(v) => *slot = Some(v.clone()),
+                    None => {
+                        return refuse(
+                            jsonout::ErrorCode::BadArgs,
+                            format!("bko-holt stick: {a} needs a value"),
+                        );
+                    }
+                }
+            }
             other => {
                 return refuse(
                     jsonout::ErrorCode::BadArgs,
@@ -216,6 +272,16 @@ pub fn main(args: &[String]) -> u8 {
                 );
             }
         }
+    }
+    if boot_default.is_some() || boot_timeout.is_some() {
+        return boot_main(
+            boot_default.as_deref(),
+            boot_timeout.as_deref(),
+            copy.is_some(),
+            sysroot,
+            json,
+            &refuse,
+        );
     }
     if !json {
         eprint!(
@@ -264,6 +330,83 @@ pub fn main(args: &[String]) -> u8 {
             jsonout::write_stdout(&jsonout::error_doc(1, code, &line));
             eprintln!("{line}");
             1
+        }
+    }
+}
+
+/// `stick --boot-default ID [--boot-timeout N]` (`boot`), its arguments
+/// parsed: the exit status.  REFUSE says a refusal of exit 2.
+fn boot_main(
+    id: Option<&str>,
+    timeout: Option<&str>,
+    copy: bool,
+    sysroot: Option<String>,
+    json: bool,
+    refuse: &dyn Fn(jsonout::ErrorCode, String) -> u8,
+) -> u8 {
+    use jsonout::ErrorCode;
+    let Some(id) = id else {
+        return refuse(
+            ErrorCode::BadArgs,
+            "bko-holt stick: --boot-timeout goes with --boot-default".into(),
+        );
+    };
+    if copy {
+        return refuse(
+            ErrorCode::BadArgs,
+            "bko-holt stick: --boot-default and --copy are two commands: give one".into(),
+        );
+    }
+    let choice = match boot::parse_choice(id, timeout) {
+        Ok(c) => c,
+        Err(e) => return refuse(ErrorCode::BadArgs, e),
+    };
+    if let Some(v) = jsonout::no_commit() {
+        return refuse(
+            ErrorCode::NoCommit,
+            format!(
+                "bko-holt stick: {}={v} is set (a dry run), so --boot-default is refused; nothing was written to the stick",
+                jsonout::NO_COMMIT_VAR
+            ),
+        );
+    }
+    let sys = match sysroot {
+        Some(d) => Sys::new(d, Box::new(crate::sys::FakeRunner::default()), true),
+        None => {
+            if let Some(f) = Family::current() {
+                return refuse(
+                    ErrorCode::BadArgs,
+                    format!("bko-holt stick: --boot-default is for the Linux image's boot menu; this is {f:?}, whose image has its own loader"),
+                );
+            }
+            Sys::host()
+        }
+    };
+    let r = boot::set(&sys, &choice);
+    // A refusal's line comes first (it carries the warning it was for).
+    let said = r.as_ref().err().map(|(_, _, line)| line.clone());
+    if let Some(line) = &said {
+        eprintln!("{line}");
+    }
+    for w in sys.warnings() {
+        if !said.as_deref().is_some_and(|l| l.contains(w.as_str())) {
+            eprintln!("bko-holt stick: {w}");
+        }
+    }
+    match r {
+        Ok(doc) => {
+            if json {
+                jsonout::write_stdout(&jsonout::line(&doc));
+            } else {
+                jsonout::write_stdout(&(boot::text(&doc) + "\n"));
+            }
+            0
+        }
+        Err((code, exit, line)) => {
+            if json {
+                jsonout::write_stdout(&jsonout::error_doc(exit, code, &line));
+            }
+            exit
         }
     }
 }
@@ -780,7 +923,9 @@ fn note(code: &str, text: impl Into<String>) -> Value {
         .build()
 }
 
-fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
+/// The image's marker (`marker_path`), read and parsed: `missing` when
+/// this system has none, `damaged` when it can't be taken.
+fn read_marker(sys: &Sys, fam: Option<Family>) -> Result<Marker, NotOk> {
     let mpath = marker_path(fam);
     let text = match sys.read_bytes(mpath) {
         Some(b) if b.len() as u64 > SMALL_MAX => {
@@ -804,8 +949,11 @@ fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
             ));
         }
     };
-    let m = parse_marker(&text)
-        .map_err(|e| not_ok("damaged", format!("{mpath}, the image's marker: {e}")))?;
+    parse_marker(&text).map_err(|e| not_ok("damaged", format!("{mpath}, the image's marker: {e}")))
+}
+
+fn read(sys: &Sys, fam: Option<Family>, d: &mut Doc) -> Result<(), NotOk> {
+    let m = read_marker(sys, fam)?;
     d.partition = Some(m.number);
     d.label = Some(m.label.clone());
     d.image = Obj::new()
@@ -3141,7 +3289,7 @@ pub mod sample {
     /// 32768 sectors (16 MiB) with serial 3F2A-9C71.
     pub fn marker(n: u32) -> String {
         format!(
-            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
+            "{{\n  \"format\": \"backotter-image\",\n  \"schema\": 1,\n  \"image_id\": \"{IMAGE_ID}\",\n  \"built\": \"2026-11-20T10:00:00Z\",\n  \"platform\": \"linux\",\n  \"system_schemas\": [1],\n  \"dump_schemas\": [1],\n  \"holt_features\": [\"no_commit_env\", \"stop\", \"progress\", \"candidates\", \"sizes\", \"stick\", \"recovery_words\", \"stick_copy\", \"luks_headers\", \"snapshot_layout\", \"open_stage\", \"fit_per_disk\", \"fit_fill_lv\", \"layouts_since\", \"stick_boot_default\"],\n  \"config_partition\": {{\"number\": {n}, \"sectors\": 32768, \"label\": \"BACKOTTER\", \"fat_serial\": \"3F2A-9C71\"}}\n}}\n"
         )
     }
 
@@ -4776,7 +4924,7 @@ mod tests {
         );
         // An image from 134286f up to open question 32 (round-20261206,
         // the mybig512 rescue disk): snapshot_layout, but not layouts_since.
-        let mid = parse_marker(&marker(3).replace(", \"layouts_since\"]", "]")).unwrap();
+        let mid = parse_marker(&marker(3).replace(", \"layouts_since\", \"stick_boot_default\"]", "]")).unwrap();
         assert!(mid.holt_features.as_ref().is_some_and(|f| f.iter().any(|x| x == STICK_FEATURE) && !f.iter().any(|x| x == SINCE_FEATURE)));
         assert_eq!(
             schema_warnings(&mid, &sys).iter().map(|w| w.code).collect::<Vec<_>>(),

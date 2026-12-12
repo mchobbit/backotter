@@ -77,6 +77,7 @@ the backup location by hand.
 /backotter/bin/{bko-holt,rustic-bko}     Linux image only
 /backotter/realworld/<date-time>/...     Linux image only; bko-realworld-1a's logs
 /backotter/authorized_keys               Linux and FreeBSD images; optional, see below
+/backotter/boot.env                      Linux image only; optional, GRUB's boot default, see below
 /README.txt        what this partition is, for someone who finds it in a file manager
 ```
 
@@ -103,6 +104,27 @@ across boots.  That's a private key in the open, and for test benches only.
 
 There is no index of machines; the directory listing is the index, so nothing
 can disagree with it.
+
+### boot.env: a per-stick boot default
+
+For boxes reached only over the network (docs/design/boot-menu.md, approved
+2026-12-11).  The Linux image's GRUB menu waits for a key, with no timeout.
+If `/backotter/boot.env` exists, GRUB reads it with
+`load_env --skip-sig --file ($bko_disk,gpt3)/backotter/boot.env bko_default bko_timeout`:
+only those two variables, never commands.  It is a GRUB environment block
+(1024 bytes: a `# GRUB Environment Block` line, then `bko_default=ID` and
+`bko_timeout=N`, padded with `#`).
+
+GRUB uses `bko_default` only when it is one of the harmless ids, which boot
+the BackOtter menu and never back up or restore:
+`advanced>bko-rescue`, `advanced>bko-rescue-nomodeset`,
+`advanced>more>bko-rescue-serial`, `advanced>more>bko-rescue-toram` and
+`advanced>more>bko-rescue-toram-serial`.  Any other value is ignored and the
+menu waits as usual.  Remote access then needs `authorized_keys` as well.
+
+`bko-holt stick --boot-default ID [--boot-timeout N]` writes the file;
+`--boot-default none` removes it.  No image ships one, so a stick boots
+nothing by itself unless someone asked.
 
 ## The image marker, inside the image
 

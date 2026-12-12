@@ -9419,8 +9419,61 @@ impl Builder<'_> {
         out
     }
 
+    /// The source disks GRUB reads /boot from (else /): those under its
+    /// device (md members, device-mapper slaves, a multi-device btrfs's
+    /// devices), or a ZFS mount's pool's.  Empty when the dump doesn't say.
+    fn grub_boot_set_disks(&self) -> Vec<String> {
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let Some(m) = ["/boot", "/"].iter().find_map(|t| {
+            mounts
+                .iter()
+                .find(|m| s(m, "target").as_deref() == Some(*t))
+        }) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut add = |ds: Vec<String>| {
+            for d in ds {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        };
+        if let Some(dev) = s(m, "device") {
+            add(self.disks_under(&dev));
+            if let Some(fs) = self.btrfs_fs_on(&dev) {
+                for d in fs
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    add(self.disks_under(d));
+                }
+            }
+        } else if s(m, "fstype").as_deref() == Some("zfs") {
+            if let Some(src) = s(m, "source") {
+                add(self.pool_disks(src.split('/').next().unwrap_or_default()));
+            }
+        }
+        out
+    }
+
+    /// The target disks BIOS GRUB goes on: those debconf's
+    /// grub-pc/install_devices names.  When it names none, each disk whose
+    /// MBR held GRUB 2's boot code.  When it names some, but also a device
+    /// the layout doesn't have (its answer is stale), each disk GRUB reads
+    /// /boot from whose MBR held GRUB 2 with its core too; a disk outside
+    /// that boot set that debconf leaves out stays as it was.  A stick
+    /// backup of a degraded ubuntu26-zfsmirror (stick-stacks Q41 drop1)
+    /// sees the guest's /dev/vda as nvme0n1, and the heal names the disk it
+    /// adds for the missing one after the ZFS leaf's /dev/vdb: debconf's
+    /// "/dev/vda, /dev/vdb" found only vdb, and the disk that was in the
+    /// backup got no boot code.
     fn grub_bios_devices(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut stale = false;
         if let Some(list) =
             self.layout
                 .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
@@ -9430,25 +9483,39 @@ impl Builder<'_> {
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
             {
-                if let Some(d) = self
-                    .names
-                    .src_of_path(p)
-                    .and_then(|src| self.names.dev(&src))
-                {
-                    out.push(d);
+                match self.names.src_of_path(p) {
+                    Some(src) => {
+                        if let Some(d) = self.names.dev(&src) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                    }
+                    None => stale = true,
                 }
             }
         }
-        if out.is_empty() {
+        let none = out.is_empty();
+        if none || stale {
+            let boot_set = if none {
+                Vec::new()
+            } else {
+                self.grub_boot_set_disks()
+            };
             for d in &self.layout.disks {
-                let grub = self
-                    .layout
-                    .device(&d.name)
-                    .and_then(|v| v.at(&["boot_code", "kind"]))
-                    .and_then(Value::as_str)
-                    == Some("grub2");
+                let code = self.layout.device(&d.name).and_then(|v| v.get("boot_code"));
+                let at = |k: &str| code.and_then(|c| c.get(k));
+                let mut grub = at("kind").and_then(Value::as_str) == Some("grub2");
+                if !none {
+                    grub = grub
+                        && at("grub_core_present").and_then(Value::as_bool) == Some(true)
+                        && boot_set.contains(&d.name);
+                }
                 if let (true, Some(t)) = (grub, self.names.mapping.target_of(&d.name)) {
-                    out.push(format!("/dev/{t}"));
+                    let dev = format!("/dev/{t}");
+                    if !out.contains(&dev) {
+                        out.push(dev);
+                    }
                 }
             }
         }

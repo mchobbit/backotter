@@ -2028,6 +2028,34 @@ class BootModes(unittest.TestCase):
         self.assertEqual(bsd.returncode, 0, bsd.stderr)
         self.assertNotIn("--swap-disk", rd(os.path.join(self.out, "boot-uefi.out")).split())
 
+    def test_boot_menu_modes(self):
+        # docs/design/boot-menu.md: uefi-backup-ram, uefi-restore-ram-otherdisk (--guest DIR, BKO_WORK's
+        # vms/ubuntu26-uefi by default) and uefi-boot-env; the first two never get the zoo.
+        modes = {"uefi-backup-ram": ["--backup-ram"], "uefi-boot-env": ["--boot-env"],
+                 "uefi-restore-ram-otherdisk": ["--restore-otherdisk", "/g/ubuntu26-uefi"]}
+        r = self.run_modes("--guest", "/g/ubuntu26-uefi", modes=tuple(modes))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        notes = rd(os.path.join(self.out, "boot-modes.txt"))
+        zoo = "zoo: ro-boot-zoo@" in notes   # (none on an arm64 host)
+        for m, flags in modes.items():
+            out = rd(os.path.join(self.out, f"boot-{m}.out")).splitlines()[0].split()
+            self.assertEqual(out[1], "uefi", out)
+            at = out.index(flags[0])
+            self.assertEqual(out[at:at + len(flags)], flags, out)
+            self.assertEqual("--zoo" in out, zoo and m == "uefi-boot-env", out)
+            self.assertNotIn("--swap-disk", out)
+        self.assertIn("zoo: not for uefi-backup-ram", notes)
+        self.assertIn("zoo: not for uefi-restore-ram-otherdisk", notes)
+        env = dict(os.environ, STUB="{}", STUB_LOG=self.log, BKO_WORK="/w")
+        r = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "linux", self.img, self.out,
+                            "uefi-restore-ram-otherdisk"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--restore-otherdisk /w/vms/ubuntu26-uefi", rd(os.path.join(self.out, "boot-uefi-restore-ram-otherdisk.out")))
+        for m in modes:
+            bsd = subprocess.run([BASH, os.path.join(self.s, "boot-modes.sh"), "freebsd", self.img, self.out, m],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(bsd.returncode, 2, bsd.stderr)
+
     def test_two_stick_copies_are_held_to_the_ram_gib_when_tmpdir_is_the_ram_dir(self):
         ram = os.path.join(self.t, "ram")
         os.makedirs(ram)
@@ -2111,7 +2139,7 @@ class LanesSize(unittest.TestCase):
         wr(os.path.join(self.here, "img-one.sh"), re.sub(r'(?m)^MODES_linux="[^"]*"', f'MODES_linux="{line}"', self.one))
 
     def test_the_round_tests_the_two_stick_modes(self):
-        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo"$')
+        self.assertRegex(self.one, r'(?m)^MODES_linux="bios uefi uefi-secureboot cdrom uefi-2stick bios-2stick uefi-toram uefi-toram-repo uefi-backup-ram"$')
         self.assertRegex(self.one, r'(?m)^MODES_other="bios uefi"$')
 
     def test_two_stick_copies_on_the_current_numbers(self):
@@ -2276,7 +2304,8 @@ class Spec(unittest.TestCase):
         with open(os.path.join(T2, "img", "spec.json"), encoding="utf-8") as f:
             d = json.load(f)
         self.assertEqual(sorted(d["entries"]), sorted(tool_img.PLATFORMS))
-        self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo"])
+        self.assertEqual(d["entries"]["linux"]["modes"], ["bios", "uefi", "uefi-secureboot", "cdrom", "uefi-toram", "uefi-toram-repo",
+                                                          "uefi-backup-ram"])
         self.assertEqual(d["entries"]["netbsd"]["modes"], ["bios", "uefi"])
         self.assertEqual(d["soft"], ["qemu", "ovmf"])
         self.assertTrue(d["kinds"]["image"]["bins_from_image"])

@@ -1114,7 +1114,7 @@ OLD is bko-holt at 4cbd6b5e (sha256 592cd6dd, the same bytes as
 run's log shows its sha256.  holt-warm mac-main-h3 (copland) passed 1547
 tests with 0 failures.
 
-**PASS.**
+**PASS.**  The user approved the result on 2026-12-11.
 - Judge: `stacks-judge.py --backup-by-each`.  This mode, added in
   08fd160e and 7ad64937, has OLD and NEW each make their own backup and
   restore it.  Both backups and both restores PASS; D8 found 0 unexpected
@@ -1150,6 +1150,40 @@ Every path is owned by 0:0.
 Records are in chopin:~/backotter-work/stickstacks/20261211h3/: judge/,
 d11cmp-{old,new}.*, modes-*.txt, d11-q35/, d11-compare.*, q40/, steps.txt.
 The RAM bulk was deleted after the pass; nothing went to /bkoscratch.
+
+### zfsmirror GRUB (20261211)
+
+The bug: Q41 ubuntu26-zfsmirror drop1 restored onto 0,1 got GRUB only on the
+disk the heal added.  debconf's grub-pc/install_devices still named /dev/vda
+and /dev/vdb, but the stick sees the disk as nvme0n1, so only vdb resolved.
+72400c69 and 06a2e5aa (boot stage only) fix it: when an entry is stale, the
+boot set's GRUB disks are added too.  b4960767 changes the harness.  A
+SeaBIOS guest's whole Q41 restores now check each restored disk's MBR for
+GRUB on the host, then run boot C a second time in reverse order.
+
+The retest ran on cinqcent (from pick-host) at b4960767, exported to
+~/backotter-work/stickstacks-zm-wt.  It ran under `cmp-run.sh --reserve 17 8
+--work-max 17` as m, WEAR_TAG STICKSTACKS:20261211zm:CELL.  No claim, no
+sync-hosts.  bko-holt was built as in 20261210b's prep (sha256 1dfc780e;
+the logs show it).  holt-warm mac-main-zm (copland): 1650 tests, 0 failures.
+
+- Q41 ubuntu26-zfsmirror drop1 onto 0,1: **PASS**.  D8 found 0 unexpected
+  of 152283.  Both disks' MBRs hold GRUB, and the guest boots with either
+  disk first (bootindex d0,d1, then d1,d0: two boot ids).  md0 is [2/2]
+  [UU] and mirror-0 is ONLINE.
+- drop0 onto 0,1: PASS on the same checks, again in both orders.  The
+  only FAIL is the known harness item: the /boot/efi check runs on this
+  BIOS guest, which has no ESP (listed under "Still owed").
+- drop1 onto 0 (DEGRADED): PASS.
+- Q41 ubuntu26-raid: unchanged, 93 checks ok, 0 FAIL.
+- Q40 ubuntu26-zfsmirror (whole disk): PASS, 46 checks ok.  D8 found 0
+  unexpected, the root metadata is exact, the guest boots, and
+  bs1-manifest finds nothing unexpected.
+
+Records are in cinqcent:~/backotter-work/stickstacks/20261211zm/:
+holtbuild.log, bin/, qemu/{Q41,Q40ZM}.log and qemu/*-logs/.  The RAM bulk
+was deleted.  Cinqcent's / (which holds /bkoscratch) was full, with 942 MiB
+free, so Q41's failure state was not kept.
 
 ## Decisions build and farm reruns (20261210b)
 
@@ -1322,7 +1356,8 @@ on purpose); md discard false (F3, informational).
 ### For the user
 
 - E2 changes restore output: /run now carries the source's /run plus
-  /run/bko-esp/<PARTUUID>.  The judge passed; your OK on the result.
+  /run/bko-esp/<PARTUUID>.  The judge passed.  APPROVED by the user,
+  2026-12-11.
 - F2: E4 restores mtime, not atime, on the alias directories.  Fixing it
   changes restore output.
 - H2's reading: a healed disk-0 restore mounts /boot/efi on the added

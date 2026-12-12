@@ -987,6 +987,22 @@ impl Sys {
         words: &RoMountWords,
         f: impl FnOnce(&str) -> R,
     ) -> Option<R> {
+        self.with_mount(ty, opts, dev, at, words, f)
+    }
+
+    /// As `with_ro_mount`, with OPTS as given: a read-write mount when
+    /// they make one (`bko-holt stick --boot-default`'s of the stick's
+    /// config partition, `crate::stick`).  Unmounted, and AT removed, the
+    /// same way.
+    pub fn with_mount<R>(
+        &self,
+        ty: &str,
+        opts: &str,
+        dev: &str,
+        at: &str,
+        words: &RoMountWords,
+        f: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
         if let Err(e) = std::fs::create_dir_all(self.p(at)) {
             self.warn(format!("{}: {e}", words.cant_make));
             return None;

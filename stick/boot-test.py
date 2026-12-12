@@ -5,6 +5,7 @@ Usage: boot-test.py IMG {uefi-secureboot,uefi,bios} [--media {usb,cdrom}]
                      [--log FILE] [--timeout S] [--manifest FILE] [--arch {amd64,arm64}]
                      [--other-stick IMG2 [--no-esp-menu] [--tmp-gib G]] [--zoo DIR]
                      [--toram [--repo-disk] | --low-memory] [--swap-disk]
+                     [--backup-ram | --restore-otherdisk GUEST_DIR | --boot-env]
 
 Watches the first serial port (an image from "make-img.sh --test" boots with a
 console there), picks "Shell" in BackOtter's console menu, runs the checks,
@@ -58,10 +59,25 @@ or at once after a failed boot, a timeout or a stop, is QEMU killed.  Every
 write QEMU was given is in the overlay by then (writethrough); a write the guest
 still held in its own cache when QEMU was killed is not seen.
 
+The Linux menu (docs/design/boot-menu.md) has submenus, and GRUB names an entry
+in one by its id path: advanced>more>bko-rescue-serial.  make-img.sh writes the
+default as a fixed-width field, 'set default="..."' padded with spaces, and
+boot-test makes another path the default by writing it into that field in the
+stick's overlay, the image untouched (default_patches; an older image's
+"set default=N" gets the entry's number, as before).  Every Linux boot also has
+checks made here, printed beside the guest's: menu-top, menu-timeout,
+menu-restore and menu-paths (the image's /boot/grub/grub.cfg, read with xorriso: the top
+items Restore this PC and Back up this PC, both run from RAM, and Advanced...;
+set timeout=-1 and no default on a release image, 3 and
+advanced>more>bko-rescue-serial on a --test one; the restore entries always
+shown, never behind restorable.json; every path the harness boots), and
+grub-serial: GRUB's menu text on the serial log before the kernel's first line
+(GRUB's own serial terminal, or the firmware's copy of its console).
+
 --toram (Linux, USB; docs/design/rescue-ram.md) boots the "run from RAM" serial
-entry, bko-rescue-toram-serial: the menu's "set default=N" (make-img.sh --test's
-serial entry) is made that entry's number in the stick's overlay, the image
-untouched.  linux/toram-checks.sh then checks that casper copied only the
+entry, advanced>more>bko-rescue-toram-serial, made the default in the stick's
+overlay (above): its serial console is what boot-test reads; the top items run
+from RAM through the same casper toram, on the screen.  linux/toram-checks.sh then checks that casper copied only the
 squashfs files and .disk/ into a tmpfs at /cdrom and let go of the stick, that
 the stick tools still find it (bko-stick-lib's live_medium), and records the RAM
 the copy takes.  Then the stick is unplugged (QMP device_del, on a socket in
@@ -95,6 +111,41 @@ pending/ (rescue-ram.md, L2).
 partition 1 is a Linux swap partition, and linux/swapdisk-checks.sh checks that
 it is seen and left off (rescue-ram.md, R4; checks.sh asserts in every mode
 that swapon lists only /dev/zram0).
+
+--backup-ram (Linux, USB; boot-menu.md's uefi-backup-ram) boots the run from
+RAM serial entry with a small internal disk (NVMe, serial BKOSRC, made here: a
+GPT whose ext4 holds /etc/fstab, os-release, a hostname and an install-id,
+what bko-stick-backup takes for an installed system), and after the usual and
+the toram checks runs bko-stick-backup (a password file in RAM, YES on stdin):
+the backup must PASS onto a new partition 4 of the stick while the system runs
+from RAM.  The stick stays in.  The top item "Back up this PC" is the same toram
+boot with bko.stick-backup, but on the screen only, so its command line is
+checked in the menu (menu-top) and its run here.
+
+--restore-otherdisk GUEST_DIR (Linux, USB; uefi-restore-ram-otherdisk) boots
+twice.  First the --test default (serial, from the stick) with GUEST_DIR's
+disks (each *.qcow2 behind an overlay in TMPDIR, NVMe, serials BKOSRC0 on), and
+bko-stick-backup backs them up to the stick; that stick's overlay, its
+partition 4 holding the backup, is kept.  Then a fresh stick boots the run from
+RAM serial entry with blank disks of the same sizes and serials, the usual and
+toram checks run, the stick is pulled (toram-pulled-checks.sh), and the
+console's item 6, "Restore this PC" (bko-stick-restore --any-disk), must say
+"No backups found ...".  The first boot's stick is plugged in (USB, serial
+BKOBKDISK), Enter looks again, the chooser finds its backup, and the restore
+(the password, ERASE) must PASS, its compare clean, onto the blank disks.
+TMPDIR holds the guest's backup twice over (the stick, the restored disks):
+about 5 GiB with ubuntu26-uefi.  The first boot's serial log is LOG with
+".setup" before its suffix.
+
+--boot-env (Linux, USB; uefi-boot-env) boots twice with /backotter/boot.env on
+the config partition (GRUB's 1024-byte environment block, written in the
+stick's overlay).  First it names advanced>more>bko-rescue-serial with
+bko_timeout=5, over a default made advanced>bko-rescue (no serial console):
+GRUB must count down from 5 and the console come up on the serial line, and the
+usual checks run.  Then it names bko-restore-ram, which isn't harmless, with
+bko_timeout=1: GRUB must ignore both, count down from the menu's own timeout
+and boot its own default (the serial entry), which starts no restore.  That
+boot's serial log is LOG with ".ignored" before its suffix.
 
 --manifest FILE also types PLATFORM/manifest.sh after the checks, and writes
 its "BKO-MF KEY VALUE" lines to FILE as a JSON object (ImgTest2's image
@@ -187,8 +238,9 @@ POWEROFF = {"linux": "poweroff", "illumos": "poweroff", "haiku": "shutdown -q"}
 # /etc/casper.conf says "ubuntu", but that copy isn't the one casper reads).
 LIVE_USER = "ubuntu-server"
 PROMPT = re.compile(rb"[$#] $")
-# Linux's console has [1-5] since stick-backup-boot.md (item 5, the backup), and [1-6]
-# when the stick holds a backup (stick-restore-boot.md, item 6, the restore); the others [1-4].
+# Linux's console has [1-6] (item 5, the backup: stick-backup-boot.md; item 6, "Restore this
+# PC", always shown since boot-menu.md's OQ3; [1-5] on an older stick with no backup); the
+# others [1-4].
 MENU = re.compile(rb"Choose \[1-[456]\]: ")
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
@@ -201,11 +253,11 @@ DONE = re.compile(rb"BKO-42-DONE\r?\n")
 # Each check prints one line: "BKO-CHECK <name> <ok|FAIL> <detail>".  The
 # checks themselves are per platform: PLATFORM/checks.sh, then, on a USB
 # stick, PLATFORM/config-checks.sh (the config partition).  The detail is cut
-# to 400 characters: holt-features prints two whole feature lists
+# to 600 characters: holt-features prints two whole feature lists
 # (test_marker.py's test_holt_features_detail_is_kept_whole).
 CHECK_FUNCTION = r"""
 check() { n=$1; shift; if out=$(sh -c "$*" 2>&1); then r=ok; else r=FAIL; fi
-          echo "BKO-CHECK $n $r $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; }
+          echo "BKO-CHECK $n $r $(echo "$out" | tr '\n' ' ' | cut -c1-600)"; }
 """
 # The manifest's lines (--manifest): "BKO-MF <key> <value>", one per mf, "-" for
 # what its command didn't print.  (Its stdin is /dev/null: a command that reads
@@ -219,6 +271,68 @@ DONE_LINE = "echo BKO-$((6 * 7))-DONE"
 # squashfs files and .disk/ (docs/design/rescue-ram.md).
 TORAM_ENTRY = b"bko-rescue-toram-serial"
 TORAM_DROPS = {"ro-boot-initrd", "casper-identity", "marker", "live-media"}
+# The Linux menu (docs/design/boot-menu.md): entries by their id paths, as GRUB names an
+# entry inside a submenu.  TORAM_PATH is TORAM_ENTRY's; TEST_DEFAULT the --test image's
+# default; HARMLESS the ids a boot.env may name; HARNESS_PATHS every path this harness and
+# testvm/realworld/stick-backup-qemu.py boot (menu-paths).
+TORAM_PATH = "advanced>more>bko-rescue-toram-serial"
+TEST_DEFAULT = "advanced>more>bko-rescue-serial"
+TOP_ITEMS = (("bko-restore-ram", "Restore this PC"), ("bko-backup-ram", "Back up this PC"),
+             ("advanced", "Advanced..."))
+HARMLESS = ("advanced>bko-rescue", "advanced>bko-rescue-nomodeset", "advanced>more>bko-rescue-serial",
+            "advanced>more>bko-rescue-toram", "advanced>more>bko-rescue-toram-serial")
+HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "advanced>bko-restore", "advanced>bko-restore-serial",
+                 "advanced>bko-backup", "advanced>bko-backup-serial") + HARMLESS
+# make-img.sh's default line: a fixed-width field, the value padded with spaces after its
+# closing quote (GRUB ignores them); an older image's numbered default.
+DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
+NUMBERED_DEFAULT = re.compile(rb"set timeout=-?\d+\nset default=(\d+)\n")
+ENTRY_HEAD = re.compile(r"""^\s*(menuentry|submenu)\s+(?:"([^"]*)"|'([^']*)')(.*)$""")
+ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
+# GRUB's part of the serial log: up to the kernel's first line (the EFI stub's, or Linux's
+# once console= is the serial port), without terminal escapes; its countdown's seconds.
+KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
+ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
+COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
+# --backup-ram's internal disk and --restore-otherdisk's run (boot-menu.md): the
+# machine's install-id and hostname, the backup's password, and the console's screens.
+SRC_SERIAL = "BKOSRC"
+SRC_ID = "6e6e6e6e-0000-4000-8000-000000000006"
+SRC_FS_UUID = "6e6e6e6e-1111-4000-8000-000000000006"
+SRC_HOST = "bm-source"
+BACKUP_PW = "bko-boot-menu-7"
+BKDISK_SERIAL = "BKOBKDISK"
+NO_BACKUPS = re.compile(rb"No backups found on this stick or any other disk\.")
+CHOOSER = re.compile(rb"Choose 1-\d+(?: \[\d+\])?: ")
+RESTORE_PASSWORD = re.compile(rb"The backup's password: ")
+ERASE_PROMPT = re.compile(rb"Type ERASE to go on: ")
+RESTORE_PASS_SCREEN = re.compile(rb"p: power off   m: menu ")
+RESTORE_FAIL_SCREEN = re.compile(rb"Enter: menu   r: reboot   p: power off ")
+COMPARED = re.compile(rb"compared (\d+) entries: (\d+) unexpected differences")
+# Checks whose command runs long (a whole backup), and how long type_script waits for them.
+CHECK_TIMEOUT = {"backup-ram-run": 1800, "setup-backup-run": 3600}
+
+
+def backup_script(prefix: str, src_id: str | None) -> str:
+    """bko-stick-backup run as checks PREFIX-run, -done, -p4 (and -from-ram, when PREFIX is
+    backup-ram): a password file in RAM, YES on stdin; SRC_ID: the machine folder it must
+    have made (None: any)."""
+    folder = f"backotter/machines/{src_id}/repo" if src_id else "backotter/machines/*/repo"
+    lines = [
+        f"check {prefix}-run 'printf \"%s\\n\" {BACKUP_PW} >/run/bko-bt-pw; printf \"YES\\n\" | "
+        f"bko-stick-backup --password-file /run/bko-bt-pw >/run/bko-bt-backup.out 2>&1; r=$?; "
+        f"grep -E \"RESULT|^Done\" /run/bko-bt-backup.out | tail -n 3; echo \"exit $r\"; "
+        f"test $r = 0 || grep -hv unmounting /run/backotter/stick-backup/*/run.log | grep -B8 -m 1 \"^[0-9:]*   exit [1-9]\"; "
+        f"test $r = 0'",
+        f"check {prefix}-done 'grep -F \"Done: the backup is checked.\" /run/bko-bt-backup.out'",
+        f"check {prefix}-p4 'mkdir -p /mnt/bko-bt && mount -o ro LABEL=BKOBACKUP /mnt/bko-bt && "
+        f"ls -d /mnt/bko-bt/backotter-backup.json /mnt/bko-bt/restorable.json /mnt/bko-bt/{folder}; "
+        f"r=$?; umount /mnt/bko-bt; exit $r'",
+    ]
+    if prefix == "backup-ram":
+        lines.append(f"check {prefix}-from-ram 'f=$(findmnt -no FSTYPE /cdrom); echo \"/cdrom: $f\"; "
+                     f"test \"$f\" = tmpfs'")
+    return "\n".join(lines) + "\n"
 # --repo-disk's machine (rescue-ram.md, R5d): its install ID, hostname, the
 # repository's password, where the guest mounts the disk, and its file's text.
 REPO_ID = "5d5d5d5d-0000-4000-8000-000000000005"
@@ -472,33 +586,187 @@ def write_overlay(qcow: str, backing: str, off: int, data: bytes, tmp: str) -> N
     os.remove(raw)
 
 
-def toram_patches(img: str, tmp: str) -> list[tuple[int, bytes]]:
-    """Where IMG's menu (/boot/grub/grub.cfg, read with xorriso) says "set default=N", and the
-    bytes that make N the index of TORAM_ENTRY among its entries, as GRUB numbers them: in
-    their order (the toram entries come before the restore entries' test)."""
+def menu_items(text: str) -> list[dict]:
+    """GRUB menu TEXT's entries and submenus, in order, each {"kind": menuentry or submenu,
+    "title", "id" (its --id, or None), "path" (the ids, or titles where there is none, from
+    the top, joined by ">": how GRUB names an entry inside a submenu), "depth", "linux" (an
+    entry's linux line's words, or None), "body" (an entry's lines)}.  Comment lines are
+    skipped; a block opens with "{" ending its line (or holds its body between "{" and "}"
+    on that line) and closes at a line of "}"."""
+    items: list[dict] = []
+    stack: list[dict] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = ENTRY_HEAD.match(line)
+        if m and not (stack and stack[-1]["kind"] == "menuentry"):
+            title = m[2] if m[2] is not None else m[3]
+            i = ENTRY_ID.search(m[4])
+            eid = next(g for g in i.groups() if g is not None) if i else None
+            key = eid or title
+            item = {"kind": m[1], "title": title, "id": eid, "depth": len(stack),
+                    "path": ">".join([x["key"] for x in stack] + [key]), "key": key, "linux": None, "body": []}
+            items.append(item)
+            rest = m[4].rstrip()
+            if rest.endswith("{"):
+                stack.append(item)
+            elif "{" in rest and rest.endswith("}"):
+                item["body"].append(rest[rest.index("{") + 1:-1].strip())
+            continue
+        if s == "}" and stack:
+            stack.pop()
+            continue
+        if stack and stack[-1]["kind"] == "menuentry":
+            entry = stack[-1]
+            entry["body"].append(s)
+            words = s.split()
+            if words[0] in ("linux", "linuxefi") and entry["linux"] is None:
+                entry["linux"] = words[1:]
+    for item in items:
+        del item["key"]
+    return items
+
+
+def menu_cfg(img: str, tmp: str) -> bytes:
+    """IMG's menu, /boot/grub/grub.cfg, read with xorriso."""
     cfg = os.path.join(tmp, "grub.cfg")
     subprocess.run(["xorriso", "-osirrox", "on", "-indev", img, "-extract", "/boot/grub/grub.cfg", cfg],
                    check=True, capture_output=True)
     with open(cfg, "rb") as f:
         text = f.read()
-    m = re.match(rb"set timeout=\d+\nset default=(\d+)\n", text)
-    ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) \{', text, re.M)
-    if not m or TORAM_ENTRY not in ids:
-        raise RuntimeError(f"{img}: its menu has no numbered default or no {TORAM_ENTRY.decode()} entry")
-    want = str(ids.index(TORAM_ENTRY)).encode()
-    if len(want) != len(m[1]):
-        raise RuntimeError(f"{img}: default {m[1].decode()} and {TORAM_ENTRY.decode()}'s {want.decode()} differ in length")
-    head = text[:min(len(text), 512)]
-    at = m.start(1)
+    os.remove(cfg)
+    return text
+
+
+def default_patches(img: str, tmp: str, path: str, text: bytes | None = None) -> list[tuple[int, bytes]]:
+    """Where IMG's menu (TEXT, else menu_cfg's) holds its default, and the bytes that make
+    PATH, an entry's id path (docs/design/boot-menu.md), the default: make-img.sh's fixed
+    field, 'set default="PATH"' padded with spaces to its width.  An older image's menu,
+    flat, with "set default=N": N made the number of PATH's last id among its entries, as
+    GRUB numbers them, in their order.  Each copy of the menu's bytes in IMG gets them."""
+    if text is None:
+        text = menu_cfg(img, tmp)
+    m = DEFAULT_FIELD.search(text)
+    if m:
+        paths = [i["path"] for i in menu_items(text.decode(errors="replace"))]
+        if path not in paths:
+            raise RuntimeError(f"{img}: its menu has no entry {path}")
+        at, width = m.start(), m.end() - m.start()
+        new = f'set default="{path}"'.encode()
+        if len(new) > width:
+            raise RuntimeError(f"{img}: its default field ({width} bytes) is too short for {path}")
+        new = new.ljust(width)
+    else:
+        old = NUMBERED_DEFAULT.match(text)
+        ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) \{', text, re.M)
+        last = path.rsplit(">", 1)[-1].encode()
+        if not old or last not in ids:
+            raise RuntimeError(f"{img}: its menu has no default field, nor a numbered default and a "
+                               f"{last.decode()} entry")
+        new = str(ids.index(last)).encode()
+        if len(new) != len(old[1]):
+            raise RuntimeError(f"{img}: default {old[1].decode()} and {last.decode()}'s {new.decode()} differ in length")
+        at = old.start(1)
+    end = text.find(b"\n", at)
+    head = text[:max(min(len(text), 512), len(text) if end < 0 else end)]
     found = []
     with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         i = mm.find(head)
         while i >= 0:
-            found.append((i + at, want))
+            found.append((i + at, new))
             i = mm.find(head, i + 1)
     if not found:
         raise RuntimeError(f"{img}: can't find its menu's bytes")
     return found
+
+
+def toram_patches(img: str, tmp: str) -> list[tuple[int, bytes]]:
+    """default_patches for TORAM_PATH, the run from RAM serial entry."""
+    return default_patches(img, tmp, TORAM_PATH)
+
+
+def menu_timeout(text: str) -> str | None:
+    """The menu's own "set timeout=" (the first at a line's start), or None."""
+    for line in text.splitlines():
+        if line.startswith("set timeout="):
+            return line.split("=", 1)[1].strip().strip('"')
+    return None
+
+
+def menu_shape_checks(text: bytes) -> list[tuple[str, bool, str]]:
+    """The Linux menu's shape (docs/design/boot-menu.md), as (name, ok, detail): menu-top (Restore
+    this PC, Back up this PC, both toram, and the Advanced... submenu, first), menu-timeout
+    (-1 and no default on a release image; 3 and TEST_DEFAULT on a --test one, its field wide
+    enough for any of HARNESS_PATHS), menu-restore (the restore entries bko.restore, never
+    inside a restorable.json test) and menu-paths (every one of HARNESS_PATHS there)."""
+    t = text.decode(errors="replace")
+    items = menu_items(t)
+    by = {i["path"]: i for i in items}
+    out = []
+    top = [i for i in items if i["depth"] == 0]
+    words = lambda p: (by.get(p) or {}).get("linux") or []
+    ok = (tuple((i["id"], i["title"]) for i in top[:3]) == TOP_ITEMS and top[2]["kind"] == "submenu"
+          and {"toram", "bko.restore"} <= set(words("bko-restore-ram"))
+          and {"toram", "bko.stick-backup"} <= set(words("bko-backup-ram")))
+    out.append(("menu-top", ok, "top: " + "; ".join(f"{i['title']} ({i['id']})" for i in top)
+                + f"; bko-restore-ram: {' '.join(words('bko-restore-ram')[-3:])}"
+                + f"; bko-backup-ram: {' '.join(words('bko-backup-ram')[-3:])}"))
+    timeout = menu_timeout(t)
+    m = DEFAULT_FIELD.search(text)
+    default = m[1].decode() if m else None
+    width = len(m[0]) if m else 0
+    need = len('set default=""') + max(len(p) for p in HARNESS_PATHS)
+    if timeout == "-1":
+        kind, ok = "release", not default
+    elif timeout == "3":
+        kind, ok = "--test", default == TEST_DEFAULT and width >= need
+    else:
+        kind, ok = "neither", False
+    out.append(("menu-timeout", ok, f"{kind}: timeout={timeout}, default {default!r}, "
+                                    f"its field {width} bytes (needs {need})"))
+    live = [ln.strip() for ln in t.splitlines() if not ln.strip().startswith("#")]
+    hidden = [ln for ln in live if "restorable.json" in ln]
+    restores = ("bko-restore-ram", "advanced>bko-restore", "advanced>bko-restore-serial")
+    bad = [p for p in restores if "bko.restore" not in words(p) or "bko.stick-restore" in words(p)]
+    out.append(("menu-restore", not hidden and not bad,
+                f"restore entries {', '.join(restores)}: "
+                + (f"not bko.restore: {', '.join(bad)}; " if bad else "bko.restore; ")
+                + (f"behind {hidden[0]}" if hidden else "no restorable.json test")))
+    missing = [p for p in HARNESS_PATHS if p not in by]
+    out.append(("menu-paths", not missing, "missing: " + ", ".join(missing) if missing
+                else f"all {len(HARNESS_PATHS)} the harness boots"))
+    return out
+
+
+def grub_text(log: bytes) -> bytes:
+    """GRUB's part of a serial LOG: up to the kernel's first line (or the console's menu, or a
+    login prompt), its terminal escapes taken out."""
+    m = KERNEL_START.search(log) or MENU.search(log) or LOGIN.search(log)
+    return ESCAPES.sub(b"", log[:m.start()] if m else log)
+
+
+def grub_serial_check(log: bytes) -> tuple[str, bool, str]:
+    """grub-serial: the menu's three top items on the serial line before the kernel's first line."""
+    g = grub_text(log)
+    missing = [title for _, title in TOP_ITEMS if title.encode() not in g]
+    return ("grub-serial", not missing,
+            "GRUB's menu on the serial line before the kernel" if not missing
+            else "not on the serial line before the kernel: " + ", ".join(missing))
+
+
+def grub_countdown(log: bytes) -> int | None:
+    """The seconds GRUB's countdown started from, as the serial LOG shows it, or None."""
+    m = COUNTDOWN.search(grub_text(log))
+    return int(m[1]) if m else None
+
+
+def grub_env_block(values: dict[str, str]) -> bytes:
+    """GRUB's 1024-byte environment block (grub-editenv's format) holding VALUES."""
+    body = ("# GRUB Environment Block\n" + "".join(f"{k}={v}\n" for k, v in values.items())).encode()
+    if len(body) > 1024:
+        raise ValueError("more than GRUB's 1024-byte environment block holds")
+    return body + b"#" * (1024 - len(body))
 
 
 def squashfs_bytes(img: str) -> int:
@@ -565,22 +833,110 @@ def repo_system_json() -> str:
     }, indent=2) + "\n"
 
 
-def repo_setup(img: str, tmp: str) -> tuple[list[tuple[int, bytes]], str, str]:
-    """--repo-disk's: the patches that put REPO_ID's system.json and its .sha256 in IMG's
-    config partition (partition 3: a sparse copy in TMP changed with mtools, compared 64 KiB
-    at a time), the repository disk (a raw file in TMP) and its blob's SHA-256."""
-    import hashlib
+CHUNK = 64 << 10
+
+
+def config_copy(img: str, tmp: str) -> tuple[str, int, int]:
+    """A sparse copy of IMG's config partition (partition 3) in TMP, for mtools: its file,
+    the partition's offset and size."""
     off, size = partition_extent(img, 3)
-    part, chunk = os.path.join(tmp, "config.raw"), 64 << 10
+    part = os.path.join(tmp, "config.raw")
     with open(img, "rb") as src, open(part, "wb") as dst:
         src.seek(off)
-        for _ in range(0, size, chunk):
-            b = src.read(chunk)
+        for _ in range(0, size, CHUNK):
+            b = src.read(CHUNK)
             if b.count(0) == len(b):
                 dst.seek(len(b), 1)
             else:
                 dst.write(b)
         dst.truncate(size)
+    return part, off, size
+
+
+def config_diff(img: str, part: str, off: int, size: int) -> list[tuple[int, bytes]]:
+    """The patches (OFFSET in IMG, BYTES) that make IMG's config partition PART, compared 64
+    KiB at a time."""
+    patches = []
+    with open(img, "rb") as a, open(part, "rb") as b:
+        a.seek(off)
+        for i in range(0, size, CHUNK):
+            x, y = a.read(CHUNK), b.read(CHUNK)
+            if x != y:
+                patches.append((off + i, y))
+    return patches
+
+
+def config_patches(img: str, tmp: str, files: dict[str, bytes]) -> list[tuple[int, bytes]]:
+    """The patches that put FILES ({path on the config partition: bytes}, their folders there
+    already) on IMG's config partition, as mcopy writes them into a copy in TMP."""
+    part, off, size = config_copy(img, tmp)
+    try:
+        for name, data in files.items():
+            f = os.path.join(tmp, "config-file")
+            with open(f, "wb") as w:
+                w.write(data)
+            subprocess.run(["mcopy", "-o", "-i", part, f, "::/" + name.lstrip("/")], check=True,
+                           capture_output=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+            os.remove(f)
+        return config_diff(img, part, off, size)
+    finally:
+        os.remove(part)
+
+
+def source_disk(tmp: str) -> str:
+    """--backup-ram's internal disk: a 256 MiB raw file in TMP, a GPT whose partition 1 is an
+    ext4 (made with mkfs.ext4 -d) holding /etc/fstab (it, by UUID), /etc/os-release,
+    /etc/hostname, /var/lib/backotter/install-id (SRC_ID) and a few files: what
+    bko-stick-backup takes for an installed system (bko-stick-lib's find_roots)."""
+    root = os.path.join(tmp, "src-root")
+    files = {
+        "etc/fstab": f"UUID={SRC_FS_UUID} / ext4 defaults 0 1\n",
+        # A release bko-holt dump supports (osrel.rs; it refuses any other ID), named as the test's.
+        "etc/os-release": 'NAME="Debian GNU/Linux"\nID=debian\nVERSION_ID="13"\n'
+                          'PRETTY_NAME="Debian GNU/Linux 13 (BackOtter boot-menu test)"\n',
+        "etc/hostname": SRC_HOST + "\n",
+        "var/lib/backotter/install-id": SRC_ID + "\n",
+        "home/user/notes.txt": "BackOtter boot-menu: backed up from RAM\n",
+    }
+    for rel, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
+        with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+            f.write(text)
+    # The mount points bko-stick-lib's chroot_dump binds the stick's own onto (an installed
+    # system always has them; mount --rbind fails without them).
+    for d in ("dev", "proc", "sys", "run", "tmp"):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
+    fs, disk = os.path.join(tmp, "src-root.ext4"), os.path.join(tmp, "src.raw")
+    with open(fs, "wb") as f:
+        f.truncate(250 << 20)
+    subprocess.run([shutil.which("mkfs.ext4") or "/sbin/mkfs.ext4", "-q", "-F", "-L", "bkosrc", "-U", SRC_FS_UUID,
+                    "-E", "root_owner=0:0", "-d", root, fs], check=True, capture_output=True)
+    with open(disk, "wb") as f:
+        f.truncate(256 << 20)
+    sgdisk = shutil.which("sgdisk") or "/sbin/sgdisk"
+    subprocess.run([sgdisk, "-n", "1:2048:+250M", "-t", "1:8300", "-c", "1:root", disk], check=True,
+                   capture_output=True)
+    with open(fs, "rb") as src, open(disk, "r+b") as dst:
+        dst.seek(1 << 20)
+        while True:
+            b = src.read(CHUNK)
+            if not b:
+                break
+            if b.count(0) == len(b):
+                dst.seek(len(b), 1)
+            else:
+                dst.write(b)
+    os.remove(fs)
+    shutil.rmtree(root)
+    return disk
+
+
+def repo_setup(img: str, tmp: str) -> tuple[list[tuple[int, bytes]], str, str]:
+    """--repo-disk's: the patches that put REPO_ID's system.json and its .sha256 in IMG's
+    config partition (partition 3: a sparse copy in TMP changed with mtools, compared 64 KiB
+    at a time), the repository disk (a raw file in TMP) and its blob's SHA-256."""
+    import hashlib
+    part, off, size = config_copy(img, tmp)
     body = repo_system_json()
     files = {"system.json": body,
              "system.json.sha256": hashlib.sha256(body.encode()).hexdigest() + "  system.json\n"}
@@ -595,13 +951,7 @@ def repo_setup(img: str, tmp: str) -> tuple[list[tuple[int, bytes]], str, str]:
     rustic = os.path.join(tmp, "rustic-bko")
     subprocess.run(["mcopy", "-i", part, "::/backotter/bin/rustic-bko", rustic], check=True, capture_output=True)
     os.chmod(rustic, 0o755)
-    patches = []
-    with open(img, "rb") as a, open(part, "rb") as b:
-        a.seek(off)
-        for i in range(0, size, chunk):
-            x, y = a.read(chunk), b.read(chunk)
-            if x != y:
-                patches.append((off + i, y))
+    patches = config_diff(img, part, off, size)
     os.remove(part)
     # The backup: hello.txt and a blob of 3 MiB, made the same every time.
     src, root = os.path.join(tmp, "repo-src"), os.path.join(tmp, "repo-root")
@@ -736,15 +1086,43 @@ def qemu_command(img: str, platform: str, mode: str, media: str, tmp: str,
     return cmd
 
 
+# The guest's checks of --boot-env's two boots and of --restore-otherdisk's restored disks.
+ENV_APPLIED = r"""check boot-env-entry 'grep -o "console=[^ ]*" /proc/cmdline | tr "\n" " "; grep -q "console=tty[SA]" /proc/cmdline'""" + "\n"
+ENV_IGNORED = (r"""check boot-env-ignored 'grep -o "toram\|bko\.[a-z.-]*\|console=[^ ]*" /proc/cmdline | tr "\n" " "; """
+               r"""! grep -qw toram /proc/cmdline && ! grep -q "bko\.restore" /proc/cmdline'""" + "\n")
+RESTORED_TARGET = (r"""check restored-target 'lsblk -nro NAME,SERIAL,FSTYPE | tr "\n" ";"; """
+                   r"""d=$(lsblk -dnpro NAME,SERIAL | awk "\$2 ~ /^BKOSRC/ {print \$1}"); test -n "$d" && """
+                   r"""test "$(lsblk -nro FSTYPE $d | grep -c .)" -gt 0'""" + "\n")
+LOOK_AGAIN = re.compile(rb"look again   m: menu ")
+
+
+def side_log(log_path: str, tag: str) -> str:
+    """LOG_PATH with ".TAG" before its suffix: another boot's serial log."""
+    root, ext = os.path.splitext(log_path)
+    return f"{root}.{tag}{ext}"
+
+
+def nvme_args(path: str, fmt: str, serial: str, n: int) -> list[str]:
+    """QEMU's arguments for PATH (FMT) as an NVMe disk with SERIAL, drive bkod<N>."""
+    return ["-drive", f"if=none,id=bkod{n},format={fmt},file={path}", "-device", f"nvme,drive=bkod{n},serial={serial}"]
+
+
 def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
         user: str, manifest: str | None = None, arch: str = "amd64",
         other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-        zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False) -> bool:
+        zoo: str | None = None, ram: str | None = None, swap: bool = False, repo: bool = False,
+        job: str | None = None, guest: str | None = None) -> bool:
     """boot(), with --zoo's disks (stick/zoo_guard.py) attached, each behind its own overlay
-    in a TMPDIR folder of their own; once QEMU has exited, their verdict."""
-    if not zoo:
+    in a TMPDIR folder of their own; once QEMU has exited, their verdict.  JOB: "backup"
+    (--backup-ram), "restore" (--restore-otherdisk, GUEST its folder) or "boot-env"
+    (--boot-env): run_job's boots instead."""
+    def boots(extra: list[str]) -> bool:
+        if job:
+            return run_job(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra, job, guest)
         return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                    ram=ram, swap=swap, repo=repo)
+                    extra, ram=ram, swap=swap, repo=repo)
+    if not zoo:
+        return boots([])
     with tempfile.TemporaryDirectory() as ztmp:
         try:
             extra, ovl = zoo_guard.overlays(zoo, ztmp)
@@ -755,8 +1133,7 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
             # No stick, so no USB controller: one for the zoo's USB stick.
             extra = ["-device", ("qemu-xhci" if arch == "arm64" else USB_CONTROLLER.get(platform, "qemu-xhci"))
                      + ",id=usb"] + extra
-        ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, other, no_esp_menu, tmp_gib,
-                  extra, ram=ram, swap=swap, repo=repo)
+        ok = boots(extra)
         # QEMU has exited (boot() kills it if it hasn't): the overlays hold all it was given.
         zoo_ok, lines = zoo_guard.verdict(ovl)
         for line in lines:
@@ -764,13 +1141,171 @@ def run(img: str, platform: str, mode: str, media: str, log_path: str, timeout: 
         return ok and zoo_ok
 
 
+def run_job(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float, user: str,
+            manifest: str | None, arch: str, extra: list[str], job: str, guest: str | None) -> bool:
+    """The boots of boot-menu.md's new modes (the module's doc: --backup-ram, --restore-otherdisk,
+    --boot-env), their disks and files in a TMPDIR folder of their own."""
+    with tempfile.TemporaryDirectory() as jtmp:
+        try:
+            if job == "backup":
+                src = source_disk(jtmp)
+                return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch,
+                            extra=list(extra) + nvme_args(src, "raw", SRC_SERIAL, 0), ram="toram", job="backup")
+            if job == "boot-env":
+                own = menu_timeout(menu_cfg(img, jtmp).decode(errors="replace"))
+                env = "backotter/boot.env"
+                ok = boot(img, platform, mode, media, log_path, timeout, user, manifest, arch, extra=extra,
+                          default="advanced>bko-rescue", job="env-applied", countdown=("boot-env-countdown", 5),
+                          files={env: grub_env_block({"bko_default": TEST_DEFAULT, "bko_timeout": "5"})})
+                print(f"{mode}: boot.env naming bko-restore-ram, a second boot "
+                      f"(serial log {side_log(log_path, 'ignored')})")
+                ignored = boot(img, platform, mode, media, side_log(log_path, "ignored"), timeout, user, None, arch,
+                               extra=extra, job="env-ignored",
+                               countdown=("boot-env-ignored-countdown", int(own) if own and own.isdigit() else -1),
+                               files={env: grub_env_block({"bko_default": "bko-restore-ram", "bko_timeout": "1"})})
+                return ok and ignored
+            # restore: GUEST's disks backed up to a stick by a first boot, then restored from that
+            # stick, plugged in as another disk, by a second.
+            disks = sorted(os.path.join(guest, f) for f in os.listdir(guest) if f.endswith(".qcow2"))
+            if not disks:
+                print(f"{mode}: no *.qcow2 in {guest}")
+                return False
+            srcs, blanks = [], []
+            for n, d in enumerate(disks):
+                o, b = os.path.join(jtmp, f"src{n}.qcow2"), os.path.join(jtmp, f"target{n}.qcow2")
+                subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", os.path.abspath(d), o],
+                               check=True, capture_output=True)
+                size = json.loads(subprocess.run(["qemu-img", "info", "--output=json", o], check=True,
+                                                 capture_output=True, text=True).stdout)["virtual-size"]
+                subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", b, str(size)], check=True, capture_output=True)
+                srcs += nvme_args(o, "qcow2", f"{SRC_SERIAL}{n}", n)
+                blanks += nvme_args(b, "qcow2", f"{SRC_SERIAL}{n}", n)
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+            print(f"{mode}: can't set the guest up: {e} (see {log_path})")
+            return False
+        saved = os.path.join(jtmp, "backup-stick.qcow2")
+        print(f"{mode}: {guest}'s disks backed up to a first stick (serial log {side_log(log_path, 'setup')})")
+        ok = boot(img, platform, mode, media, side_log(log_path, "setup"), timeout, user, None, arch,
+                  extra=list(extra) + srcs, job="setup", keep_stick=saved)
+        if not ok or not os.path.exists(saved):
+            print(f"{mode}: the first boot's backup failed: no restore (see {side_log(log_path, 'setup')})")
+            return False
+        for n in range(len(disks)):
+            os.remove(os.path.join(jtmp, f"src{n}.qcow2"))
+        return boot(img, platform, mode, media, log_path, timeout, user, manifest, arch,
+                    extra=list(extra) + blanks, ram="toram", job="restore", other_disk=saved)
+
+
+def restore_any_disk(con: Console, sock: str, disk: str) -> tuple[list[tuple[str, bool, str]], bool]:
+    """--restore-otherdisk's restore, the stick pulled, from the console's menu: item 6 says no
+    backup is found; DISK (the first boot's stick, a qcow2) plugged in (QMP, USB, serial
+    BKDISK_SERIAL) and Enter: the chooser finds it, then the password and ERASE.  The checks
+    restore-none-yet, restore-found, restore-pass and restore-compare, and whether it ended at
+    the shell (after a PASS or a FAIL screen: the menu, then item 1)."""
+    checks: list[tuple[str, bool, str]] = []
+    start = con.log.tell()
+
+    def seen(n: int = 300) -> str:
+        con.log.flush()
+        with open(con.log.name, "rb") as f:
+            f.seek(start)
+            text = ESCAPES.sub(b"", f.read()).decode(errors="replace")
+        return " / ".join(ln.strip() for ln in text.splitlines() if ln.strip())[-n:]
+    con.send("exit\n")    # the shell ends: the console's menu again
+    con.expect(MENU, timeout=60, nudge="")
+    con.send("6\n")       # "Restore this PC" (boot-menu.md, OQ3)
+    i = con.expect(NO_BACKUPS, CHOOSER, RESTORE_PASSWORD, RESTORE_FAIL_SCREEN, timeout=600, nudge="")
+    checks.append(("restore-none-yet", i == 0, "item 6, the stick out and no disk: \"No backups found on this "
+                   "stick or any other disk.\"" if i == 0 else f"not \"No backups found\": {seen()}"))
+    if i != 0:
+        return checks, False
+    con.expect(LOOK_AGAIN, timeout=60, nudge="")
+    try:
+        qmp(sock, "blockdev-add", {"driver": "qcow2", "node-name": "bkdisk",
+                                   "file": {"driver": "file", "filename": disk}})
+        qmp(sock, "device_add", {"driver": "usb-storage", "id": "bkdev", "bus": "usb.0", "drive": "bkdisk",
+                                 "serial": BKDISK_SERIAL})
+    except (OSError, RuntimeError, ValueError) as e:
+        raise EOFError(f"can't plug the disk with the backup in: {e}") from e
+    print(f"the disk with the backup plugged in (QMP device_add bkdev, serial {BKDISK_SERIAL})")
+    for _ in range(8):
+        time.sleep(5)     # usb-storage's scan, udev
+        con.send("\n")    # "Enter: look again"
+        i = con.expect(NO_BACKUPS, CHOOSER, RESTORE_PASSWORD, RESTORE_FAIL_SCREEN, timeout=600, nudge="")
+        if i != 0:
+            break
+        con.expect(LOOK_AGAIN, timeout=60, nudge="")
+    if i == 1:
+        con.send("1\n")   # the one found: the stick is out
+        # 2 the password, 3 the fail screen: their places in the expect above.
+        i = 2 + con.expect(RESTORE_PASSWORD, RESTORE_FAIL_SCREEN, timeout=600, nudge="")
+    checks.append(("restore-found", i == 2, "the chooser found the backup on the disk plugged in" if i == 2
+                   else f"no password prompt: {seen()}"))
+    if i != 2:
+        if i == 0:
+            # Still "No backups found": what the system sees of the disk, into the serial
+            # log (BKO-DIAG lines), from the shell (m: the menu, 1: the shell).
+            try:
+                con.send("m\n")    # the loop above saw "look again" already
+                con.expect(MENU, timeout=60, nudge="")
+                con.send("1\n")
+                con.expect(PROMPT, timeout=30, nudge="\r")
+                con.send("for d in $(lsblk -lnpo NAME); do echo \"BKO-DIAG $d $(lsblk -dno TYPE,TRAN,RO,SIZE $d)"
+                         " blkid-p=$(blkid -p -o export $d 2>&1 | tr '\\n' ' ') rc=$?\"; done; "
+                         "mkdir -p /mnt/bko-diag; for p in $(blkid -t TYPE=btrfs -o device); do "
+                         "mount -o ro $p /mnt/bko-diag && { echo \"BKO-DIAG $p: $(ls -A /mnt/bko-diag | tr '\\n' ' ')\"; "
+                         "ls -d /mnt/bko-diag/backotter/machines/*/* | sed 's/^/BKO-DIAG /'; umount /mnt/bko-diag; }; done; "
+                         "echo m | bash -x /usr/local/bin/bko-stick-restore --any-disk 2>&1 | "
+                         "grep -E 'blkid|mount|fs_opts|MARK|README|machine_layout|real_disk|lsblk' | head -n 60 | "
+                         "sed 's/^/BKO-DIAG x /'; "
+                         "echo BKO-DIAG-END\n")
+                con.expect(re.compile(rb"BKO-DIAG-END\r?\n"), timeout=60, nudge="")
+            except (EOFError, TimeoutError, OSError) as e:
+                print(f"restore-found: no diagnostics: {e}")
+        return checks, False
+    con.send(BACKUP_PW + "\n")
+    if con.expect(ERASE_PROMPT, RESTORE_FAIL_SCREEN, timeout=1800, nudge="") != 0:
+        checks.append(("restore-pass", False, f"no ERASE prompt: {seen()}"))
+        return checks, False
+    con.send("ERASE\n")
+    i = con.expect(RESTORE_PASS_SCREEN, RESTORE_FAIL_SCREEN, timeout=7200, nudge="")
+    con.log.flush()
+    with open(con.log.name, "rb") as f:
+        f.seek(start)
+        out = f.read()
+    m = re.search(rb"RESULT: ?(\S+)", out)
+    checks.append(("restore-pass", i == 0 and m is not None and m[1] == b"PASS",
+                   f"RESULT: {m[1].decode(errors='replace') if m else 'none'}" if i == 0 else f"failed: {seen()}"))
+    c = COMPARED.search(out)
+    checks.append(("restore-compare", c is not None and c[2] == b"0",
+                   c[0].decode(errors="replace") if c else "no compare line"))
+    con.send("m\n" if i == 0 else "\n")   # the result screen: the menu
+    con.expect(MENU, timeout=120, nudge="")
+    con.send("1\n")       # the shell again
+    con.expect(PROMPT, timeout=30, nudge="\r")
+    con.send("export TERM=dumb; stty -echo\n")
+    con.expect(PROMPT, timeout=30, nudge="\r")
+    return checks, True
+
+
 def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout: float,
          user: str, manifest: str | None = None, arch: str = "amd64",
          other: str | None = None, no_esp_menu: bool = False, tmp_gib: float | None = None,
-         extra: list[str] = (), ram: str | None = None, swap: bool = False, repo: bool = False) -> bool:
+         extra: list[str] = (), ram: str | None = None, swap: bool = False, repo: bool = False,
+         default: str | None = None, files: dict[str, bytes] | None = None, job: str | None = None,
+         keep_stick: str | None = None, other_disk: str | None = None,
+         countdown: tuple[str, int] | None = None) -> bool:
     """One boot, its checks and its power-off; EXTRA goes on QEMU's command line.  QEMU has
     exited when it returns.  RAM: "toram" (--toram) or "lowmem" (--low-memory); SWAP:
-    --swap-disk; REPO: --repo-disk (with "toram")."""
+    --swap-disk; REPO: --repo-disk (with "toram").  DEFAULT: an id path made the menu's
+    default (RAM makes it TORAM_PATH); FILES: {path: bytes} put on the config partition.
+    JOB (run_job's): "backup" (after the toram checks, backup_script; the stick stays in),
+    "setup" (only backup_script, and the stick's overlay moved to KEEP_STICK once QEMU has
+    exited), "restore" (after the pulled checks, restore_any_disk with OTHER_DISK, then
+    RESTORED_TARGET), "env-applied" (ENV_APPLIED after the checks) or "env-ignored" (only
+    ENV_IGNORED).  COUNTDOWN: (check name, the seconds GRUB's countdown must start from).
+    A Linux boot also gets menu_shape_checks and grub_serial_check, but "setup" and
+    "env-ignored", which are a mode's second boots."""
     with tempfile.TemporaryDirectory() as tmp, open(log_path, "wb") as log:
         booted_id = image_id(img, tmp) if other else None
         try:
@@ -783,9 +1318,25 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             return False
         patches, sock, more = [], os.path.join(tmp, "qmp.sock"), list(extra)
         repo_disk, repo_sha = None, ""
+        host: list[tuple[str, bool, str]] = []
+        shape = platform == "linux" and job not in ("setup", "env-ignored")
         try:
-            if ram:
-                patches = toram_patches(img, tmp)
+            want = TORAM_PATH if ram else default
+            cfg = None
+            if platform == "linux" and (shape or want):
+                try:
+                    cfg = menu_cfg(img, tmp)
+                except (OSError, subprocess.CalledProcessError) as e:
+                    if want:
+                        raise
+                    # The shape checks fail, and the boot goes on.
+                    host.append(("menu-top", False, f"can't read the image's /boot/grub/grub.cfg: {e}"))
+            if shape and cfg is not None:
+                host += menu_shape_checks(cfg)
+            if want:
+                patches = default_patches(img, tmp, want, cfg)
+            if files:
+                patches += config_patches(img, tmp, files)
             if repo:
                 seed, repo_disk, repo_sha = repo_setup(img, tmp)
                 patches += seed
@@ -798,7 +1349,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 mib = low_memory_mib(img)
                 cmd[cmd.index("-m") + 1] = str(mib)
                 print(f"{mode}: low memory: a {mib} MiB guest, casper's copy {squashfs_bytes(img) >> 20} MiB")
-        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+        except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError) as e:
             print(f"{mode}: can't set the guest up: {e} (see {log_path})")
             return False
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -810,6 +1361,15 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                 print(f"{mode}: boot FAILED (see {log_path})")
                 return False
             boot_s = time.monotonic() - start
+            # GRUB's part of the log is in by now: the console's menu or a login prompt is the
+            # live system's.
+            if shape:
+                host.append(grub_serial_check(log_contents(log_path)))
+            if countdown:
+                n = grub_countdown(log_contents(log_path))
+                host.append((countdown[0], n == countdown[1],
+                             f"GRUB counted down from {n if n is not None else '(none seen)'} s, "
+                             f"{'as' if n == countdown[1] else 'not'} {countdown[1]}"))
             if got == 1:
                 # Either agetty's "login: root (automatic login)" on the way
                 # to BackOtter's menu or a root shell, or a real login prompt.
@@ -840,20 +1400,30 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     mf = re.match(r"mf (\S+) ", line)
                     if m:
                         con.expect(re.compile(rb"BKO-CHECK " + re.escape(m[1].encode()) + rb" .*\n"),
-                                   timeout=120)
+                                   timeout=CHECK_TIMEOUT.get(m[1], 120))
                     elif mf:
                         con.expect(re.compile(rb"BKO-MF " + re.escape(mf[1].encode()) + rb" .*\n"),
                                    timeout=120)
                     else:
                         time.sleep(0.1)
                 con.expect(DONE, timeout=120)
-            script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
-                                                   old_menu=no_esp_menu and mode != "bios", ram=ram,
-                                                   swap=swap, repo=repo)
-            if manifest:
-                script += MANIFEST_FUNCTION + manifest_script(platform)
+            if job == "setup":
+                script = CHECK_FUNCTION + backup_script("setup-backup", None)
+            elif job == "env-ignored":
+                script = CHECK_FUNCTION + ENV_IGNORED
+            else:
+                script = CHECK_FUNCTION + check_script(platform, media, arch, booted_id,
+                                                       old_menu=no_esp_menu and mode != "bios", ram=ram,
+                                                       swap=swap, repo=repo)
+                if job == "env-applied":
+                    script += ENV_APPLIED
+                if manifest:
+                    script += MANIFEST_FUNCTION + manifest_script(platform)
             type_script(script + DONE_LINE)
-            if ram == "toram":
+            if job == "backup":
+                # boot-menu.md's uefi-backup-ram: the backup while the system runs from RAM.
+                type_script(backup_script("backup-ram", SRC_ID) + DONE_LINE)
+            elif ram == "toram":
                 # Pull the stick (rescue-ram.md): the system goes on from RAM.
                 try:
                     qmp(sock, "device_del", {"id": "stickdev"})
@@ -861,6 +1431,12 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     raise EOFError(f"can't unplug the stick: {e}") from e
                 print(f"{mode}: the stick unplugged (QMP device_del stickdev)")
                 type_script(named_script(platform, "toram-pulled-checks.sh") + DONE_LINE)
+            if job == "restore":
+                got_restore, at_shell = restore_any_disk(con, sock, other_disk)
+                host += got_restore
+                if at_shell:
+                    # A new shell (the console's item 1): check() again.
+                    type_script(CHECK_FUNCTION + RESTORED_TARGET + DONE_LINE)
             if repo_disk:
                 # Plug the repository disk in (rescue-ram.md, R5d): a USB disk, as a USB SSD
                 # holding the backup would be.
@@ -880,13 +1456,14 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     raise EOFError(f"can't plug the stick in again: {e}") from e
                 print(f"{mode}: the stick plugged in again (QMP device_add stickdev2, drive {drive})")
                 type_script(repo_vars(named_script(platform, "replug-checks.sh")) + DONE_LINE)
-            results = re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n",
-                                 log_contents(log_path))
+            results = [(n.decode(), s == b"ok", d.decode(errors="replace").strip()) for n, s, d in
+                       re.findall(rb"BKO-CHECK (\S+) (ok|FAIL) ?(.*?)\r?\n", log_contents(log_path))]
+            results += host
             print(f"{mode} ({media}): reached login in {boot_s:.0f} s")
             all_ok = bool(results)
-            for name, status, detail in results:
-                all_ok &= status == b"ok"
-                print(f"  {status.decode():4} {name.decode():20} {detail.decode(errors='replace').strip()}")
+            for name, ok, detail in results:
+                all_ok &= ok
+                print(f"  {'ok' if ok else 'FAIL':4} {name:20} {detail}")
             for note in con.notes:
                 print(f"  note: {note}")
             if manifest:
@@ -905,12 +1482,16 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             for note in con.notes:
                 if note != str(e):
                     print(f"  note: {note}")
+            for name, ok, detail in host:
+                print(f"  note: {name} {'ok' if ok else 'FAIL'}: {detail}")
             print(f"{mode}: {e} (see {log_path})")
             return False
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            if keep_stick and os.path.exists(os.path.join(tmp, "stick.qcow2")):
+                shutil.move(os.path.join(tmp, "stick.qcow2"), keep_stick)
 
 
 ARCH_LINE = re.compile(r"\[(amd64|arm64)\] ")
@@ -1053,6 +1634,16 @@ def main() -> int:
                          "backup restores with no stick (Linux, USB)")
     ap.add_argument("--swap-disk", action="store_true",
                     help="attach a disk with a swap partition, and check that it is left off (Linux)")
+    job = ap.add_mutually_exclusive_group()
+    job.add_argument("--backup-ram", action="store_true",
+                     help="boot the \"run from RAM\" serial entry with a small internal disk, and back it up to "
+                          "the stick with bko-stick-backup while the system runs from RAM (Linux, USB)")
+    job.add_argument("--restore-otherdisk", metavar="GUEST_DIR",
+                     help="back GUEST_DIR's disks up to a first stick, then boot a second from RAM, pull it, plug "
+                          "the first in as another disk and restore from it with the console's item 6 (Linux, USB)")
+    job.add_argument("--boot-env", action="store_true",
+                     help="boot with a boot.env naming a harmless entry (it boots after its timeout), then one "
+                          "naming bko-restore-ram (ignored) (Linux, USB)")
     ap.add_argument("--tmp-gib", type=float, metavar="G",
                     help="with --other-stick: make its copies only when they fit in what TMPDIR has left "
                          "of G GiB, else fail the mode before QEMU starts")
@@ -1088,12 +1679,22 @@ def main() -> int:
                  f"an {args.arch} image needs an {args.arch} host, and this one is {host_arch()}")
     if args.swap_disk and args.platform != "linux":
         ap.error("--swap-disk is for the Linux image")
+    job = "backup" if args.backup_ram else "restore" if args.restore_otherdisk else "boot-env" if args.boot_env else None
+    if job and (args.platform != "linux" or args.media != "usb" or args.other_stick or args.toram
+                or args.low_memory or args.swap_disk):
+        ap.error("--backup-ram, --restore-otherdisk and --boot-env are for the Linux image as one USB stick, "
+                 "without --toram, --low-memory or --swap-disk")
+    if job in ("backup", "restore") and args.zoo:
+        # bko-stick-backup stops at more than one installed system: the zoo's would be more.
+        ap.error("--backup-ram and --restore-otherdisk boot without --zoo (its disks would be more installed systems)")
+    if job == "restore" and not os.path.isdir(args.restore_otherdisk):
+        ap.error(f"--restore-otherdisk: no folder {args.restore_otherdisk}")
     ok = run(args.img, args.platform, args.mode, args.media,
              args.log or f"boot-test-{args.mode}-{args.media}.log", args.timeout, args.user,
              args.manifest, args.arch, other=args.other_stick, no_esp_menu=args.no_esp_menu,
              tmp_gib=args.tmp_gib, zoo=args.zoo,
              ram="toram" if args.toram else "lowmem" if args.low_memory else None, swap=args.swap_disk,
-             repo=args.repo_disk)
+             repo=args.repo_disk, job=job, guest=args.restore_otherdisk)
     return 0 if ok else 1
 
 

@@ -153,6 +153,7 @@
                         "testvm/audit/rust-*", "testvm/audit/rust/**", "testvm/audit/test_rust_filter.py",
                         "testvm/audit/audit-hosts.py", "testvm/audit/audit-pick.sh",
                         "testvm/make-gnomeos.sh", "testvm/make-kdelinux.sh", "testvm/make-tinyhat.sh", "testvm/make-mageia-luks.sh", "testvm/make-steamos.sh",
+                        "testvm/make-easyos.sh", "testvm/holttest1d/prep/easyos-overlay.sh",
                         "testvm/vm-mount-vg-wait-test.sh",
                         "testvm/make-debian-hostile.sh"]
   },

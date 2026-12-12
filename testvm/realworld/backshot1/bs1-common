@@ -439,6 +439,21 @@ easyos_fsck_lost_found() {
     [[ -d $lf && ! -L $lf && -z $(ls -A "$lf") ]] || return 1
     [[ $(stat -c '%a %u %g %s' "$lf") == "700 0 0 $(stat -f -c %S "$1")" ]]
 }
+# easyos_flag_said AT DIR WHAT: whether load's log on the restored working
+# partition (AT/bko-holt/load.log) says "easyos: running flag DIR/WHAT"
+# (DIR "." for the root): bko-holt's boot stage resets the working
+# directory's running flags for a dump of a running EasyOS (holt's
+# load/easyos.rs flags_cmd; the user's decision, 2026-12-12) and says so:
+# ".fsckme.flg removed", ".XLOADED true written false".  A load by an older
+# bko-holt, or one that kept a flag asking for a check (REQUEST), says
+# nothing of the kind.  easyos_flag_reset AT DIR: whether it removed
+# .fsckme.flg.
+easyos_flag_said() {
+    local d=$2/
+    [[ $2 != . ]] || d=
+    grep -qF "easyos: running flag $d$3" "$1/bko-holt/load.log" 2>/dev/null
+}
+easyos_flag_reset() { easyos_flag_said "$1" "$2" ".fsckme.flg removed"; }
 easyos_fsck_said() {
     local dev
     dev=$(findmnt -nro SOURCE -M "$1" 2>/dev/null) || dev=

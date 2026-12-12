@@ -68,7 +68,11 @@ power-on; the restored MBR code and gap byte for byte, the dumps' kernel,
 initrd, sfs, `limine.conf` and `BOOTX64.EFI`, and both file systems' ids,
 labels and features (`encrypt` among them) the source's.  `judge.py fs`
 excuses only load's log in `/mnt/<dev>/bko-holt` and `.session/tempwork`,
-which load restores empty.
+which load restores empty, and, the source's dump being of the running
+system (`--easyos-dump`), load's reset of the working directory's running
+flags (the user's decision, 2026-12-12): `.XLOADED` `true` written
+`false`, its times kept, and a `.fsckme.flg` of `DEV,ext4,` removed (the
+guest's snapshot, of its cleanly shut down disk, has none), each required.
 
 **Cinqcent's old runs.** On 2026-11-13 every run dir and run log in
 Cinqcent's `/bkoscratch/holttest1d` moved to

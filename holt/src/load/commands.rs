@@ -729,7 +729,12 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let assemble = b.assemble();
     b.unrecognised_problems();
     let mut format = b.format();
-    // EasyOS: the mark that this format stage made the working ext4.
+    // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
+    // `flags_cmd`); then the mark that this format stage made the working
+    // ext4, last.
+    if let Some(c) = b.easyos_flags_clear() {
+        format.push(c);
+    }
     if let Some(c) = b.easyos_format_mark(&format) {
         format.push(c);
     }
@@ -7168,6 +7173,12 @@ impl Builder<'_> {
         // (load/rootmeta.rs), before the atimes are listed: the boot
         // stage's reads of / move its atime back too.
         out.extend(self.root_meta_cmds());
+        // EasyOS: this restore put the running flags back as the snapshot
+        // has them, so no times a reset saved before it count
+        // (load/easyos.rs, `flags_refs`).
+        if let Some(c) = self.easyos_flags_clear() {
+            out.push(c);
+        }
         out.push(
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),

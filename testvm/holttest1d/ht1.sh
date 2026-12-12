@@ -4074,6 +4074,9 @@ phase_verify() {
         local kdl=(); [[ ! -s $R/logs/source-kdelinux-versions.txt ]] || kdl=(--kdelinux "$(head -n 1 "$R/logs/source-kdelinux-versions.txt")")
         # (GNOME OS: the ESP held to the source's bytes, the staged raw images left out: judge.py's GNOMEOS_SOURCE.)
         ! gnomeos_is || kdl+=(--gnomeos)
+        # (EasyOS: a running one's dump, so load's reset of its running
+        # flags is expected, and required: judge.py's easyos_flags.)
+        ((easyos)) && kdl+=(--easyos-dump "$R/dumps/src.json")
         if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" "${kdl[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else

@@ -74,7 +74,11 @@
 # working partition, the boot is over when rc.services is, the restore's
 # log is beside the working directory (/mnt/NAME/bko-holt), and where the
 # source's working partition had no lost+found at its root (the backup's
-# boot.easyos.wkg.root_lost_found) the restored one has none either.
+# boot.easyos.wkg.root_lost_found) the restored one has none either: load
+# removed the live snapshot's running flag .fsckme.flg (its log says so), so
+# the restored first boot ran no e2fsck.  Only a restore whose log doesn't
+# say so (an older bko-holt; a flag asking for a check, REQUEST) may have
+# e2fsck's lost+found from that boot.
 #
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
@@ -431,16 +435,26 @@ check "the same swap is in use" swap_same
 if is_easyos; then
     eo_at=$(root_mount)
     check "the restore's log is on the restored working partition ($eo_at/bko-holt)" test -d "$eo_at/bko-holt"
-    IFS=$'\t' read -r _ _ eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json") || true
+    IFS=$'\t' read -r _ eo_dir eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json") || true
     if [[ ${eo_lf:-} == no ]]; then
-        if [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found && ! -L $eo_at/lost+found ]]; then
-            # The live snapshot holds rc.sysinit's running flag, so EasyOS's
-            # initrd took the restored disk's first boot for one after an
-            # improper shutdown (init: .fsckme.flg -> /sbin/fscheck, e2fsck
-            # -p -f), and e2fsck's pass 3 made /lost+found ("not found.
-            # CREATED."), as the source's own boot after a power cut would.
-            # That one is e2fsck's: empty, 0700, root's, one block (mke2fs's
-            # has 16 KiB, and load removed it).
+        if [[ ${eo_fsck:-} == yes ]] && easyos_flag_reset "$eo_at" "${eo_dir:-.}"; then
+            # Load removed the snapshot's running flag (bko-holt's boot
+            # stage, for a dump of a running EasyOS; the user's decision,
+            # 2026-12-12), so the restored first boot was no boot after an
+            # improper shutdown and ran no e2fsck: no lost+found, as the
+            # source's.
+            check "the working partition's root has no lost+found, as the source's had none (load removed mke2fs's, and the snapshot's running flag .fsckme.flg, its log says, so the restored first boot ran no e2fsck)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        elif [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found && ! -L $eo_at/lost+found ]]; then
+            # A restore whose log doesn't say load removed the flag (a
+            # bko-holt before 2026-12-12's reset; a flag asking for a check,
+            # REQUEST, which load keeps): the snapshot held rc.sysinit's
+            # running flag, so EasyOS's initrd took the restored disk's
+            # first boot for one after an improper shutdown (init:
+            # .fsckme.flg -> /sbin/fscheck, e2fsck -p -f), and e2fsck's
+            # pass 3 made /lost+found ("not found.  CREATED."), as the
+            # source's own boot after a power cut would.  That one is
+            # e2fsck's: empty, 0700, root's, one block (mke2fs's has 16
+            # KiB, and load removed it).
             check "the working partition's lost+found is e2fsck's, made at the restored first boot (the snapshot carried EasyOS's running flag .fsckme.flg, so its initrd ran e2fsck -p -f): $(easyos_fsck_said "$eo_at")" easyos_fsck_lost_found "$eo_at"
         else
             check "the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"

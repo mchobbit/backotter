@@ -36,7 +36,9 @@
 #              types the passphrase there, and nothing is typed anywhere
 #              else, so the boot reaching root's SSH (the fixed host key)
 #              shows the initramfs didn't ask.  Then the boot finished with no
-#              failed unit, the firmware booted \EFI\Parrot\grubx64.efi,
+#              failed unit (cpupower-gui.service excused only when the guest
+#              has no cpufreq: NAME-cpupower.txt), the firmware booted
+#              \EFI\Parrot\grubx64.efi,
 #              GRUB asked once, and the installer's layout: / btrfs subvol
 #              @ and /home @home on /dev/mapper/luks-<UUID> (LUKS1, no GPT
 #              name, two key slots: the passphrase and /crypto_keyfile.bin),
@@ -348,15 +350,38 @@ adopt() {
     check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
 }
 
+# unexcused FAILED CPUPOWER: FAILED's lines (systemctl --failed --no-legend
+# --plain) less the one failure the rehearsal excuses.  Parrot's stock
+# cpupower-gui.service ("Apply cpupower-gui config at boot") fails when the CPU
+# has no cpufreq driver, as QEMU's hasn't: its line goes only when CPUPOWER's
+# first line, written in the guest, is "cpufreq: none" (no
+# /sys/devices/system/cpu/cpu0/cpufreq).  Any other unit, or cpupower-gui
+# failing with cpufreq there (or CPUPOWER unreadable), stays (docs/design/
+# parrot.md, "Stock oddities kept as they are").
+unexcused() {
+    if head -n 1 "$2" 2>/dev/null | grep -qx 'cpufreq: none'; then
+        grep -v '^cpupower-gui\.service ' "$1" || true
+    else
+        cat "$1"
+    fi
+}
+
 # booted NAME: a boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
-    local n=$1 cur
+    local n=$1 cur left
     ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
+    on root 'if test -d /sys/devices/system/cpu/cpu0/cpufreq; then echo "cpufreq: present"; else echo "cpufreq: none"; fi
+             journalctl -b -u cpupower-gui.service --no-pager | tail -n 30' >"$W/$n-cpupower.txt" 2>&1 || true
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline;
              journalctl -b -o cat | grep -iE "passphrase|cryptsetup|crypto_keyfile" | head -n 20' >"$W/$n-facts.txt" 2>&1 || true
+    # degraded means a unit failed: the next check says whether it is excused.
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    left=$(unexcused "$W/$n-failed.txt" "$W/$n-cpupower.txt")
+    if grep -q '^cpupower-gui\.service ' "$W/$n-failed.txt" && ! grep -q '^cpupower-gui\.service ' <<<"$left"; then
+        echo "  note  cpupower-gui.service failed: no cpufreq in QEMU (stock unit, excused; $n-cpupower.txt)"
+    fi
+    check "no unit failed: $(tr '\n' ' ' <<<"$left")" test -z "$left"
     check "/ is on /dev/mapper/luks-$uuid" on root "findmnt -no SOURCE / | grep -qx '/dev/mapper/luks-$uuid\[/@\]'"
     check "GRUB asked for the passphrase on the console, once" test "$(grep -aciE 'enter passphrase for' "$W/console-$n.log")" = 1
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)

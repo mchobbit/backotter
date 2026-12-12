@@ -221,6 +221,13 @@ stops if it is missing after the purge. The rehearsal checks it too.
   the property must come back as they were.
 - `calamares` itself stays installed (only its settings are purged).
 - hwclock fails silently (no hwclock binary).
+- `cpupower-gui.service` ("Apply cpupower-gui config at boot") is a stock
+  unit and stays as installed. It fails under QEMU, whose CPU has no cpufreq
+  driver (rehearsal run 2, cinqcent: the only failed unit). The rehearsal
+  excuses it only there, when the guest has no
+  `/sys/devices/system/cpu/cpu0/cpufreq` (with a note and the unit's journal
+  in `NAME-cpupower.txt`); any other failed unit, or this one failing with
+  cpufreq present, still fails the check. On the Thinkpad it should run.
 
 ## Unverified until the rehearsal
 

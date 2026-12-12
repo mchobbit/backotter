@@ -807,6 +807,97 @@ class RehearsalBs1(unittest.TestCase):
                 self.assertIn("nvme,drive=internal,serial=BKOPARTEST", drives)
 
 
+CPUPOWER_LINE = "cpupower-gui.service loaded failed failed Apply cpupower-gui config at boot"
+
+
+class RehearsalChecks(unittest.TestCase):
+    """The boot checks that run 2 (cinqcent) failed on a right install: sshd
+    -T's keyword in any case, and cpupower-gui.service excused only without
+    cpufreq."""
+
+    def test_sshd_permitrootlogin_matched_in_any_case(self):
+        m = re.search(r"grep -qixE '(permitrootlogin [^']*)' \"\$W/\$n-sshd.txt\"", QTEXT)
+        self.assertTrue(m, "the sshd -T check isn't a case-blind whole-line grep")
+        pat = m.group(1)
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t, "sshd.txt")
+            for line, ok in (("permitrootlogin prohibit-password", True),
+                             ("PermitRootLogin prohibit-password", True),
+                             ("permitrootlogin without-password", True),
+                             ("PermitRootLogin yes", False),
+                             ("permitrootlogin no", False),
+                             ("PermitRootLogin prohibit-password extra", False)):
+                f.write_text(line + "\n")
+                r = subprocess.run(["grep", "-qixE", pat, str(f)])
+                self.assertEqual(r.returncode == 0, ok, line)
+
+    def unexcused(self, failed, cpupower):
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "failed").write_text(failed)
+            if cpupower is not None:
+                Path(t, "cpupower").write_text(cpupower)
+            r = subprocess.run([BASH, "-c", function("unexcused", QTEXT) + f'unexcused "{t}/failed" "{t}/cpupower"'],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+    def test_cpupower_excused_only_without_cpufreq(self):
+        journal = "Dec 12 cpupower-gui[512]: no cpufreq driver\n"
+        self.assertEqual(self.unexcused(CPUPOWER_LINE + "\n", "cpufreq: none\n" + journal), "")
+        # cpufreq there: a real failure.
+        self.assertEqual(self.unexcused(CPUPOWER_LINE + "\n", "cpufreq: present\n" + journal), CPUPOWER_LINE + "\n")
+        # The evidence missing or garbled: nothing excused.
+        self.assertEqual(self.unexcused(CPUPOWER_LINE + "\n", None), CPUPOWER_LINE + "\n")
+        self.assertEqual(self.unexcused(CPUPOWER_LINE + "\n", "ssh: connect to host 127.0.0.1: refused\ncpufreq: none\n"),
+                         CPUPOWER_LINE + "\n")
+        self.assertEqual(self.unexcused(CPUPOWER_LINE + "\n", ""), CPUPOWER_LINE + "\n")
+
+    def test_cpupower_excuse_is_that_unit_only(self):
+        other = "lightdm.service loaded failed failed Light Display Manager"
+        look = "cpupower-gui-helper.service loaded failed failed Not the unit"
+        for failed, left in ((CPUPOWER_LINE + "\n" + other + "\n", other + "\n"),
+                             (other + "\n", other + "\n"),
+                             (look + "\n", look + "\n"),
+                             ("", "")):
+            self.assertEqual(self.unexcused(failed, "cpufreq: none\n"), left, failed)
+
+    def booted(self, state, failed, cpupower):
+        """booted's output with `on` answering from the given texts."""
+        with tempfile.TemporaryDirectory() as t:
+            for name, text in (("state", state), ("failed", failed), ("cpupower", cpupower)):
+                Path(t, name).write_text(text)
+            on = (f"on() {{ case $2 in *is-system-running*) cat {t}/state ;; *cpufreq*) cat {t}/cpupower ;;\n"
+                  f"  *--failed*) cat {t}/failed ;; *) return 1 ;; esac; }}\n")
+            r = subprocess.run([BASH, "-c", f"W={t} uuid={UUID} fails=()\n{function('check', QTEXT)}{on}"
+                                f"{function('unexcused', QTEXT)}{function('booted', QTEXT)}booted parrot\n"
+                                f"[ -s {t}/parrot-cpupower.txt ] && echo CPUPOWER-SAVED\n"],
+                               capture_output=True, text=True, timeout=30)
+            return r.stdout
+
+    def test_booted_notes_the_excuse_and_counts_the_rest(self):
+        out = self.booted("degraded\n", CPUPOWER_LINE + "\n", "cpufreq: none\n")
+        self.assertIn("  ok    the boot finished: degraded", out)
+        self.assertIn("  note  cpupower-gui.service failed: no cpufreq in QEMU (stock unit, excused; parrot-cpupower.txt)", out)
+        self.assertRegex(out, r"(?m)^  ok    no unit failed: *$")
+        self.assertIn("CPUPOWER-SAVED", out)
+        out = self.booted("degraded\n", CPUPOWER_LINE + "\n", "cpufreq: present\n")
+        self.assertNotIn("  note  cpupower-gui", out)
+        self.assertIn("  FAIL  no unit failed: " + CPUPOWER_LINE, out)
+        other = "lightdm.service loaded failed failed Light Display Manager"
+        out = self.booted("degraded\n", CPUPOWER_LINE + "\n" + other + "\n", "cpufreq: none\n")
+        self.assertIn("  note  cpupower-gui.service failed", out)
+        self.assertIn("  FAIL  no unit failed: " + other, out)
+        out = self.booted("running\n", "", "cpufreq: none\n")
+        self.assertNotIn("  note  ", out)
+        self.assertRegex(out, r"(?m)^  ok    no unit failed: *$")
+
+    def test_cpupower_evidence_saved_before_the_check(self):
+        body = function("booted", QTEXT)
+        self.assertIn("journalctl -b -u cpupower-gui.service --no-pager | tail -n 30", body)
+        self.assertIn("test -d /sys/devices/system/cpu/cpu0/cpufreq", body)
+        self.assertLess(body.index('>"$W/$n-cpupower.txt"'), body.index('check "no unit failed'))
+
+
 PARROT_TAB_OPTS = "luks,discard,keyscript=/bin/cat"
 
 

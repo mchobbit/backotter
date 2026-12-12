@@ -271,6 +271,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // row by the year would refuse every updated machine.  Never by ID_LIKE
     // ("mandriva"): OpenMandriva and the rest aren't it.
     ("pclinuxos", "*", "PCLinuxOS"),
+    // OpenMandriva Lx ROME (Calamares's installer): dnf5 and rpm, dracut
+    // writing /boot/initrd-K.img, GRUB 2 in /boot/grub2 without shim,
+    // libarchive's bsdcpio as cpio (docs/design/openmandriva.md).  Rolling:
+    // VERSION_ID follows the snapshot (26.09), so by ID, and ROME only: its
+    // VERSION_CODENAME=rome is checked in check_supported (OpenMandriva Rock,
+    // the fixed release, isn't it).  No ID_LIKE.
+    ("openmandriva", "*", "OpenMandriva Lx ROME"),
     // dom0 on Fedora 41 (ID=qubes, no ID_LIKE), booting Xen through GRUB 2
     // without shim, its qubes' volumes thin LVs taken as raw images
     // (crate::qubes).  VERSION_ID="4.3": by the major here, and 4.2 or older
@@ -390,6 +397,14 @@ pub fn slackware_current(id: &str, version_id: &str, codename: Option<&str>) -> 
         && SLACKWARE_CURRENT_MAJORS.contains(&version_id.split('.').next().unwrap_or(""))
 }
 
+/// Whether ID and `VERSION_CODENAME` are `OpenMandriva` but not ROME (Rock,
+/// or a codename bko-holt doesn't know): `SUPPORTED`'s row takes
+/// `OpenMandriva` by ID, ROME only (`check_supported`; load's layout check
+/// too).
+pub fn openmandriva_not_rome(id: &str, codename: Option<&str>) -> bool {
+    id == "openmandriva" && codename != Some("rome")
+}
+
 /// Ok unless this is Slackware -current on a MACHINE (`uname -m`) other
 /// than `x86_64`: -current's support was built and checked on
 /// Slackware64-current (ELILO and LILO, `x86_64` kernels) only, and Slackware
@@ -473,6 +488,13 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
     {
         return Err(format!(
             "this is Qubes OS {ver} (ID=qubes, VERSION_ID={ver}), and bko-holt dump supports Qubes OS 4.3 and later only"
+        ));
+    }
+    // OpenMandriva: ROME, the rolling release, only (its row is by ID).
+    if openmandriva_not_rome(id, os.get("VERSION_CODENAME")) {
+        return Err(format!(
+            "this is OpenMandriva Lx {ver} (ID=openmandriva, VERSION_ID={ver}, VERSION_CODENAME={}), and bko-holt dump supports OpenMandriva Lx ROME (VERSION_CODENAME=rome) only, not Rock",
+            os.get("VERSION_CODENAME").unwrap_or("")
         ));
     }
     // Fedora's atomic desktops (Silverblue, Kinoite: ID=fedora with an
@@ -585,7 +607,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, OpenMandriva Lx ROME, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1432,7 +1454,8 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // Not by likeness: OpenMandriva, and a system that only says it's
+        // Not by likeness: an OpenMandriva that isn't ROME (its own row
+        // takes ROME by VERSION_CODENAME), and a system that only says it's
         // like Mageia (ID_LIKE names fedora too, which never counts).
         assert!(
             check_supported(Some(&parse(
@@ -1473,10 +1496,10 @@ pub(crate) mod tests {
             )))
             .is_ok()
         );
-        // Not by likeness: OpenMandriva, a Mageia that isn't 10, and a
-        // system that only says it's like Mandriva.
+        // Not by likeness: a Mageia that isn't 10, and a system that only
+        // says it's like Mandriva.  (OpenMandriva has a row of its own:
+        // ROME only, `openmandriva`.)
         for t in [
-            "ID=openmandriva\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=26.06\n",
             "ID=mageia\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=9\n",
             "ID=remix\nID_LIKE=mandriva\nVERSION_ID=2026\n",
             "ID=pclinuxos-remix\nID_LIKE=\"pclinuxos mandriva\"\nVERSION_ID=2026\n",
@@ -1484,6 +1507,58 @@ pub(crate) mod tests {
             let e = check_supported(Some(&parse(t))).unwrap_err();
             assert!(e.contains("Mageia 10, PCLinuxOS, "), "{e}");
         }
+    }
+
+    /// `OpenMandriva` Lx ROME 26.09's /usr/lib/os-release, as the ISO's live
+    /// root has it (docs/design/openmandriva.md; /etc/os-release links to
+    /// it): no `ID_LIKE`, `VERSION_CODENAME=rome`.
+    const OPENMANDRIVA: &str = "NAME=\"OpenMandriva Lx\"\nVERSION=\"26.09 (ROME) Rolling\"\nID=\"openmandriva\"\nVERSION_ID=\"26.09\"\nBUILD_ID=\"20260915.01\"\nPRETTY_NAME=\"OpenMandriva Lx 26.09 (ROME) Rolling\"\nVERSION_CODENAME=\"rome\"\nANSI_COLOR=\"1;43\"\nLOGO=\"openmandriva\"\nCPE_NAME=\"cpe:/o:openmandriva:openmandriva_lx:26.09\"\nHOME_URL=\"http://openmandriva.org/\"\nBUG_REPORT_URL=\"https://github.com/OpenMandrivaAssociation/distribution/issues\"\n";
+
+    #[test]
+    fn openmandriva() {
+        let o = parse(OPENMANDRIVA);
+        assert_eq!(
+            (
+                o.get("ID"),
+                o.get("VERSION_ID"),
+                o.get("VERSION_CODENAME"),
+                o.get("ID_LIKE")
+            ),
+            (Some("openmandriva"), Some("26.09"), Some("rome"), None)
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported_names().contains("PCLinuxOS, OpenMandriva Lx ROME, "));
+        assert!(supported("openmandriva", "26.09"));
+        // Rolling: the next snapshot's VERSION_ID is still ROME.
+        assert!(
+            check_supported(Some(&parse(
+                &OPENMANDRIVA.replace("VERSION_ID=\"26.09\"", "VERSION_ID=\"27.03\"")
+            )))
+            .is_ok()
+        );
+        // Rock (the fixed release, its own codename), or none at all.
+        for t in [
+            OPENMANDRIVA.replace("VERSION_CODENAME=\"rome\"", "VERSION_CODENAME=\"rock\""),
+            OPENMANDRIVA.replace("VERSION_CODENAME=\"rome\"\n", ""),
+            "ID=openmandriva\nID_LIKE=\"mandriva fedora\"\nVERSION_ID=26.06\n".to_string(),
+        ] {
+            let e = check_supported(Some(&parse(&t))).unwrap_err();
+            assert!(
+                e.contains("ID=openmandriva") && e.contains("ROME (VERSION_CODENAME=rome) only"),
+                "{e}"
+            );
+        }
+        assert!(openmandriva_not_rome("openmandriva", Some("rock")));
+        assert!(openmandriva_not_rome("openmandriva", None));
+        assert!(!openmandriva_not_rome("openmandriva", Some("rome")));
+        assert!(!openmandriva_not_rome("mageia", None));
+        // Not by likeness: ROME's codename on another ID.
+        assert!(
+            check_supported(Some(&parse(
+                "ID=openmandriva-remix\nID_LIKE=openmandriva\nVERSION_ID=26.09\nVERSION_CODENAME=rome\n"
+            )))
+            .is_err()
+        );
     }
 
     #[test]

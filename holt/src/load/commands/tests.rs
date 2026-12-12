@@ -228,6 +228,155 @@ fn dracut_keeps_the_restored_images_modules() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// `DRACUT_EACH_KERNEL_BSDTAR` (`OpenMandriva`, docs/design/openmandriva.md)
+/// run by sh over a fake tree ($R for the chroot's /), with a fake bsdtar
+/// and skipcpio reading stand-in images (an early cpio then the main
+/// archive, or the main archive alone) and a dracut that prints its
+/// arguments and the files it was given to --include.  The same keeping as
+/// `DRACUT_EACH_KERNEL`'s, from `/boot/initrd-K.img`: the modules still in
+/// the tree (a leading ./ or none), the resume module from modules.txt (not
+/// from a file named resume) with its 95resume.conf; no image, plain
+/// dracut; an image bsdtar can't read, or an early cpio with no skipcpio,
+/// plain dracut with a message.
+#[cfg(unix)]
+#[test]
+fn dracut_bsdtar_keeps_the_restored_images_modules() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = crate::testutil::TempDir::new("dracut-bsdtar");
+    let (r, l) = (t.path().join("root"), t.path().join("L"));
+    let (k6, k7, k8, k9) = (
+        "7.2.6-desktop-1omv2690",
+        "7.2.7-desktop-1omv2690",
+        "7.2.8-desktop-1omv2690",
+        "7.2.9-desktop-1omv2690",
+    );
+    touch(
+        &r,
+        &[
+            format!("lib/modules/{k6}/kernel/x"),
+            format!("usr/lib/modules/{k7}/kernel/fs/efivarfs/efivarfs.ko.zst"),
+            format!("lib/modules/{k7}/kernel/drivers/block/loop.ko"),
+            format!("lib/modules/{k8}/kernel/fs/btrfs/btrfs.ko.zst"),
+            format!("lib/modules/{k9}/kernel/y"),
+        ],
+    );
+    let write = |p: std::path::PathBuf, body: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    };
+    let boot = |k: &str| r.join(format!("boot/initrd-{k}.img"));
+    write(
+        boot(k7),
+        &format!("070701\nearly=early_cpio,kernel/x86/microcode/GenuineIntel.bin\nmain={k7}\n"),
+    );
+    write(boot(k8), &format!("ZSTD..\nmain={k8}\n"));
+    write(boot(k9), &format!("ZSTD..\nmain={k9}\n"));
+    write(
+        l.join(format!("{k7}.list")),
+        &format!("early_cpio\n./usr/lib/modules/{k7}/kernel/fs/efivarfs/efivarfs.ko.zst\nlib/modules/{k7}/kernel/drivers/block/loop.ko\nusr/lib/modules/{k7}/kernel/drivers/scsi/gone.ko.xz\nusr/lib/dracut/hooks/resume\nusr/lib/dracut/modules.txt\netc/cmdline.d/95resume.conf\n"),
+    );
+    write(
+        l.join(k7).join("usr/lib/dracut/modules.txt"),
+        "systemd\nresume\nbtrfs\n",
+    );
+    write(
+        l.join(k7).join("etc/cmdline.d/95resume.conf"),
+        " resume=UUID=0e1a2b3c-0000-4000-8000-0000000000aa\n",
+    );
+    // k8's image had no resume module: only a file named resume.
+    write(
+        l.join(format!("{k8}.list")),
+        &format!("lib/modules/{k8}/kernel/fs/btrfs/btrfs.ko.zst\nusr/lib/dracut/hooks/resume\nusr/lib/dracut/modules.txt\n"),
+    );
+    write(l.join(k8).join("usr/lib/dracut/modules.txt"), "systemd\nbtrfs\n");
+    let skipcpio = r.join("usr/lib/dracut/skipcpio");
+    write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
+    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bsdtar = "L=\"$R/../L\"\ncase \"$1\" in\n\
+         -tf) if [ \"$2\" = - ]; then k=$(sed -n 's/^main=//p'); [ -f \"$L/$k.list\" ] || exit 1; cat \"$L/$k.list\"; else sed -n 's/^early=//p' \"$2\" | tr , '\\n'; fi ;;\n\
+         -xOf) k=$(sed -n 's/^main=//p'); [ -f \"$L/$k/$3\" ] || { echo \"bsdtar: $3: Not found in archive\" >&2; exit 1; }; cat \"$L/$k/$3\" ;;\n\
+         *) exit 2 ;;\nesac\n"
+        .to_string();
+    let dracut = "printf '[%s]' \"$@\"; echo\nwhile [ $# -gt 0 ]; do [ \"$1\" = --include ] && echo \"$3: $(cat \"$2\")\"; shift; done\n".to_string();
+    let bin = fakes(
+        t.path(),
+        &[("bsdtar", bsdtar.clone()), ("dracut", dracut)],
+    );
+    let script = DRACUT_EACH_KERNEL_BSDTAR
+        .replace("/lib/modules/*", "$R/lib/modules/*")
+        .replace("\"/$p\"", "\"$R/$p\"")
+        .replace("i=/boot/initrd-", "i=$R/boot/initrd-")
+        .replace("for y in /usr/lib/dracut/", "for y in $R/usr/lib/dracut/");
+    assert_eq!(script.matches("$R/").count(), 4, "{script}");
+    assert!(!script.contains("lsinitrd"), "{script}");
+    let tmp = t.path().join("tmp");
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some(format!("[--force][--kver][{k6}]").as_str()));
+    let second = lines.next().unwrap();
+    let inc = second
+        .find("[--include][")
+        .map(|i| &second[i + 12..])
+        .and_then(|r| r.split(']').next())
+        .unwrap_or_else(|| panic!("{second}"));
+    assert_eq!(
+        second,
+        format!(
+            "[--force][--kver][{k7}][--add-drivers][ efivarfs loop][--add][resume][--include][{inc}][/etc/cmdline.d/95resume.conf]"
+        )
+    );
+    assert_eq!(
+        lines.next(),
+        Some("/etc/cmdline.d/95resume.conf:  resume=UUID=0e1a2b3c-0000-4000-8000-0000000000aa")
+    );
+    assert_eq!(
+        lines.next(),
+        Some(format!("[--force][--kver][{k8}][--add-drivers][ btrfs]").as_str())
+    );
+    assert_eq!(lines.next(), Some(format!("[--force][--kver][{k9}]").as_str()));
+    assert_eq!(lines.next(), None);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [format!(
+            "{}: bsdtar can't read it: made again without its kernel modules and resume kept",
+            boot(k9).display()
+        )],
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    // An early cpio with no skipcpio to read past it: k7's image is made
+    // again plain, with a message.
+    std::fs::remove_file(&skipcpio).unwrap();
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains(&format!("[--force][--kver][{k7}]\n")),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("starts with an early cpio, but there's no /usr/lib/dracut/skipcpio"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // No kernel at all: it fails, as DRACUT_EACH_KERNEL does.
+    let empty = t.path().join("empty");
+    std::fs::create_dir_all(empty.join("lib/modules")).unwrap();
+    assert!(!run_script(&script, &bin, &empty, &tmp, None).status.success());
+    // dracut's failure is the script's, and the file is removed.
+    write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
+    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failing = fakes(t.path(), &[("dracut", "exit 3".into()), ("bsdtar", bsdtar)]);
+    assert_eq!(
+        run_script(&script, &failing, &r, &tmp, None).status.code(),
+        Some(3)
+    );
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
 /// `DRACUT_ONE_IMAGE` run by sh over a fake tree, as Gentoo's boot stage
 /// runs it (KVER and IMAGE its arguments), with a fake lsinitrd (dracut
 /// 112's listing of a host-only image with the resume module, read by

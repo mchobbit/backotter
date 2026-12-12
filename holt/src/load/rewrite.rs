@@ -435,6 +435,17 @@ pub fn mount_unit(text: &str, c: &Change) -> String {
         .collect()
 }
 
+/// `sh -c SCRIPT sh IMAGE`: a dracut image's names, one a line, read with
+/// bsdtar as `DRACUT_BSDTAR_READ` reads it (`OpenMandriva`, whose lsinitrd
+/// exits non-zero under bsdcpio); non-zero, with a message, when nothing
+/// comes out.
+pub(crate) fn bsdtar_list_script() -> String {
+    format!(
+        "{}l=$(bko_ls \"$1\") && [ -n \"$l\" ] || {{ echo \"bsdtar can't list $1\" >&2; exit 1; }}; printf '%s\\n' \"$l\"",
+        super::commands::DRACUT_BSDTAR_READ
+    )
+}
+
 // ---- running it ------------------------------------------------------------
 
 fn read_dir(p: &Path) -> Vec<PathBuf> {
@@ -1175,7 +1186,13 @@ impl Run<'_> {
             );
             return;
         }
+        // OpenMandriva's lsinitrd lists an image but exits non-zero, its
+        // cpio being bsdcpio (docs/design/openmandriva.md): its names are
+        // read with bsdtar instead (`DRACUT_BSDTAR_READ`).
+        let bsdtar = generator == Some("dracut")
+            && layout.at(&["os", "id"]).and_then(Value::as_str) == Some("openmandriva");
         let lister = match generator {
+            Some("dracut") if bsdtar => "bsdtar",
             Some("dracut") => "lsinitrd",
             Some("mkinitcpio") => "lsinitcpio",
             Some("initramfs-tools") => "lsinitramfs",
@@ -1217,9 +1234,15 @@ impl Run<'_> {
                 );
                 continue;
             }
-            let out = std::process::Command::new("chroot")
-                .args([self.t, lister, &inside])
-                .output();
+            let out = if bsdtar {
+                std::process::Command::new("chroot")
+                    .args([self.t, "sh", "-c", &bsdtar_list_script(), "sh", &inside])
+                    .output()
+            } else {
+                std::process::Command::new("chroot")
+                    .args([self.t, lister, &inside])
+                    .output()
+            };
             let text = match out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
                 Ok(o) => {
@@ -2783,6 +2806,54 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             log: String::new(),
             errors: vec![],
         }
+    }
+
+    /// `OpenMandriva`'s lister (`bsdtar_list_script`), run by sh with a fake
+    /// bsdtar: an image's names, without a leading ./, which `module_in`
+    /// reads as it reads lsinitrd's listing; an image bsdtar can't read
+    /// exits non-zero with a message.
+    #[cfg(unix)]
+    #[test]
+    fn bsdtar_lists_openmandrivas_images() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::testutil::TempDir::new("rewrite-bsdtar");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("bsdtar");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\n[ \"$1 $2\" = '-tf -' ] || exit 2\ngrep -q good || exit 1\nprintf '%s\\n' ./usr/lib/modules/7.2.7-desktop-1omv2690/kernel/fs/xfs/xfs.ko.zst usr/lib/dracut/modules.txt\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (good, bad) = (t.path().join("good.img"), t.path().join("bad.img"));
+        std::fs::write(&good, "ZSTD good\n").unwrap();
+        std::fs::write(&bad, "ZSTD\n").unwrap();
+        let list = |img: &Path| {
+            std::process::Command::new("sh")
+                .args(["-c", &bsdtar_list_script(), "sh"])
+                .arg(img)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap()
+        };
+        let o = list(&good);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(
+            text,
+            "usr/lib/modules/7.2.7-desktop-1omv2690/kernel/fs/xfs/xfs.ko.zst\nusr/lib/dracut/modules.txt\n"
+        );
+        let mut run = run_at("/nonexistent");
+        run.module_in("/boot/initrd-7.2.7-desktop-1omv2690.img", &text, &change());
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        let o = list(&bad);
+        assert!(!o.status.success());
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("bsdtar can't list"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
 
     /// An image's file list has the new type's module, or names a kernel

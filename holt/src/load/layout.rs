@@ -305,6 +305,13 @@ impl Layout {
                 "the source system is Slackware -current on {machine}; bko-holt load supports -current on x86_64 (Slackware64-current) only"
             ));
         }
+        // OpenMandriva: its row takes the ID, ROME only (osrel::check_supported).
+        if crate::osrel::openmandriva_not_rome(id, codename) {
+            return Err(format!(
+                "the source system is OpenMandriva Lx {ver} (VERSION_CODENAME={}); bko-holt load supports OpenMandriva Lx ROME (VERSION_CODENAME=rome) only",
+                codename.unwrap_or("")
+            ));
+        }
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }

@@ -51,7 +51,9 @@
 #   openkylin  the disk and the drive, from NVRAM, the passphrase typed blind
 #              (omarchy/type-luks-passphrase.py: cryptroot asks behind
 #              Plymouth's splash) until root's SSH answers with the fixed
-#              host key; then the boot finished with no failed unit, the
+#              host key; then the boot finished with no failed unit but
+#              KNOWN_FAILED's, each for its known cause (every failed
+#              unit's status and journal saved in NAME-failed-units.txt), the
 #              firmware booted \EFI\openkylin\, and the installer's layout:
 #              nvme0n1p3_crypt open with sm4-xts-plain64 (256-bit key), the
 #              LVs root, data, backup and swap of kylin-vg, the swap LV in
@@ -113,10 +115,24 @@ check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
-# have written for UUID with FAMILY (want_record): initramfs-tools, the key
-# on the drive's XFS.
+# have written for UUID with FAMILY (want_record), the key on the drive's
+# XFS either way.  volumes= lists only the volumes BackShot1 unlocks from
+# the drive, as NAME:UUID:HOW (bs1-unlock-key and bs1-common's unlock_mode
+# read it so): family D, the installer's volume by D's keyscript.  Family A
+# unlocks nothing, so bs1-luks writes no volume for any OS (lk_record's
+# VOLUMES ""; unlock_mode says every open volume was typed), and its
+# generator is lk_generator's: "prebuilt" wherever /run/ostree-booted
+# exists, as on openKylin (rehearsal ten), whatever made the initramfs.
+# A's reason is checked apart (OSTREE_REASON).
 REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
-want_record() { echo "family=$2 generator=initramfs-tools volumes=$MAP:$1:$2 label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"; }
+want_record() {
+    case $2 in
+    D) echo "family=D generator=initramfs-tools volumes=$MAP:$1:D label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs" ;;
+    *) echo "family=$2 generator=prebuilt volumes= label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs" ;;
+    esac
+}
+# bs1-luks's reason for family A on an ostree-booted system.
+OSTREE_REASON='ostree (bko-holt load refuses LUKS there)'
 # want_crypttab PARTUUID: crypttab's line after bs1-adopt with family D: the
 # installer's "nvme0n1p3_crypt PARTUUID=<p3> none luks" with BackShot1's
 # keyscript after luks, tab-separated as bs1-luks's lk_tab_edit writes it.
@@ -375,6 +391,7 @@ adopt() {
     family=$(sed -n 's/^family=\([A-Z]\) .*/\1/p' "$W/luks-record.txt")
     echo "  bs1-luks's family: ${family:-none} (the design notes guessed D; A if /run/ostree-booted exists)"
     check "the record: $(want_record "$uuid" "${family:-?}")" grep -qxF "$(want_record "$uuid" "${family:-?}")" "$W/luks-record.txt"
+    [[ $family != A ]] || check "the record's reason: $OSTREE_REASON" on root ". /etc/backshot1/luks-unlock && test \"\$reason\" = '$OSTREE_REASON'"
     on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
     if [[ $family == D ]]; then
         check "crypttab: $MAP's line, its only one, the installer's with BackShot1's keyscript after luks" \
@@ -406,14 +423,50 @@ adopt() {
     check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
 }
 
+# Units stock openKylin 3.0 SP1 fails on every boot, bare metal too, each
+# as UNIT|PATTERN: such a unit is known (written down, not a FAIL) only when
+# its own journal this boot has a line PATTERN matches (grep -E), its known
+# cause; failing for anything else, it is a FAIL like any unit not listed.
+# docs/design/openkylin.md "Rehearsal ten":
+#   dnsmasq.service  the commit has dnsmasq 2.92-ok1 installed and enabled
+#                    (/usr/etc/systemd/system/multi-user.target.wants/), its
+#                    dnsmasq.conf empty: it binds port 53 on every address,
+#                    which systemd-resolved's stub listener (127.0.0.53 and
+#                    .54; resolved enabled too, from sysinit.target) holds.
+#                    Not the bootstrap's: its openssh-server doesn't pull
+#                    dnsmasq in, and it enables only ssh and avahi-daemon.
+KNOWN_FAILED=('dnsmasq.service|failed to create listening socket.*Address already in use')
+# On the guest: each failed unit's status and this boot's journal, under a
+# "==== UNIT" line, then what listens on port 53 (WORK_DIR/NAME-failed-units.txt).
+FAILED_UNITS='for u in $(systemctl --failed --no-legend --plain | awk "{ print \$1 }"); do
+                  echo "==== $u"; systemctl status --no-pager -l "$u"; journalctl -b -u "$u" --no-pager -o short-monotonic | tail -n 80
+              done; echo "==== port 53"; ss -Hlntup "sport = :53"'
+# unknown_failed FAILED UNITS: the units FAILED (systemctl --failed's lines)
+# lists that aren't known: not in KNOWN_FAILED, or with no line in their own
+# "==== UNIT" part of UNITS (FAILED_UNITS's output) that their pattern matches.
+unknown_failed() {
+    local u k pat
+    while read -r u _; do
+        [[ -n $u ]] || continue
+        pat=
+        for k in "${KNOWN_FAILED[@]}"; do [[ ${k%%|*} == "$u" ]] && pat=${k#*|}; done
+        [[ -n $pat ]] && awk -v h="==== $u" '$0 == h { on = 1; next } /^==== / { on = 0 } on' "$2" | grep -qE -- "$pat" && continue
+        echo "$u"
+    done <"$1"
+}
+
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
-    local n=$1 cur
+    local n=$1 cur u unknown known=''
     ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/$n-state.txt" 2>&1 || true
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
+    on root "$FAILED_UNITS" >"$W/$n-failed-units.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    unknown=$(unknown_failed "$W/$n-failed.txt" "$W/$n-failed-units.txt" | paste -sd ' ' -)
+    while read -r u _; do [[ -z $u || " $unknown " == *" $u "* ]] || known+=" $u"; done <"$W/$n-failed.txt"
+    [[ -z $known ]] || echo "  known stock failures, each for its known cause ($n-failed-units.txt):$known"
+    check "no unit failed but the known stock ones: $unknown" test -z "$unknown"
     check "/sysroot is kylin-vg's root LV, in $MAP" on root "test \"\$(findmnt -no SOURCE /sysroot | sed 's/\\[.*//')\" = /dev/mapper/kylin--vg-root && test -e /dev/mapper/$MAP"
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\openkylin\\" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiE 'EFI.openkylin.(grub|shim)x64.efi'"

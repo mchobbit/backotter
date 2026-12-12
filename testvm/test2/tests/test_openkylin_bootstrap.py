@@ -2192,6 +2192,63 @@ class RehearsalBs1(unittest.TestCase):
                          "family=D generator=initramfs-tools volumes=nvme0n1p3_crypt:0f1e:D label=mybig512 "
                          "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
 
+    def test_record_fields_family_a(self):
+        # Rehearsal ten's record, which bs1-luks rightly wrote: family A
+        # unlocks nothing from the drive, so no volume; lk_generator says
+        # prebuilt on any ostree-booted system.
+        self.assertEqual(self.bash("want_record b255 A"),
+                         "family=A generator=prebuilt volumes= label=mybig512 "
+                         "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
+
+    def test_family_a_records_no_volume_in_bs1_luks(self):
+        # What want_record's family A rests on: bs1-luks writes A's record
+        # with an empty volume list, and the ostree reason the rehearsal checks.
+        luks = (BS1 / "bs1-luks").read_text()
+        self.assertIn('lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$gen" "$fstype" "" "${own_list[*]}" "$reason")"', luks)
+        reason = re.search(r"^OSTREE_REASON='([^']*)'$", QTEXT, re.M).group(1)
+        self.assertIn(f'then family=A reason="{reason}"', luks)
+        self.assertRegex(luks, r"if \[\[ -e /run/ostree-booted \]\] \|\| [^\n]*then echo prebuilt")
+
+    def known(self, failed, units):
+        """unknown_failed's output for FAILED (systemctl --failed's text) and
+        UNITS (FAILED_UNITS's), with the rehearsal's KNOWN_FAILED."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "f").write_text(failed)
+        (d / "u").write_text(units)
+        known = re.search(r"^KNOWN_FAILED=\(.*\)$", QTEXT, re.M).group(0)
+        return self.bash(f"{known}\n{function('unknown_failed', QTEXT)}unknown_failed {d}/f {d}/u\n")
+
+    DNSMASQ = "dnsmasq.service loaded failed failed dnsmasq - A lightweight DHCP and caching DNS server\n"
+    DNSMASQ_JOURNAL = ("==== dnsmasq.service\n"
+                       "x dnsmasq.service - dnsmasq - A lightweight DHCP and caching DNS server\n"
+                       "[   12.345678] okytest dnsmasq[812]: dnsmasq: failed to create listening socket for port 53: "
+                       "Address already in use\n"
+                       "[   12.346000] okytest systemd[1]: dnsmasq.service: Failed with result 'exit-code'.\n")
+
+    def test_dnsmasq_known_for_port_53_only(self):
+        # Rehearsal ten's failed unit, for its known cause: known.
+        self.assertEqual(self.known(self.DNSMASQ, self.DNSMASQ_JOURNAL + "==== port 53\nudp UNCONN 127.0.0.53%lo:53\n"), "")
+        # The same unit for another cause, or with no journal: a FAIL.
+        self.assertEqual(self.known(self.DNSMASQ, "==== dnsmasq.service\ndnsmasq: bad option at line 3 of /etc/dnsmasq.conf\n"),
+                         "dnsmasq.service\n")
+        self.assertEqual(self.known(self.DNSMASQ, ""), "dnsmasq.service\n")
+        # The line in another unit's part doesn't count for dnsmasq.
+        self.assertEqual(self.known(self.DNSMASQ, self.DNSMASQ_JOURNAL.replace("==== dnsmasq.service", "==== other.service")),
+                         "dnsmasq.service\n")
+
+    def test_other_failed_units_are_unknown(self):
+        failed = self.DNSMASQ + "kylin-foo.service loaded failed failed Foo\n"
+        self.assertEqual(self.known(failed, self.DNSMASQ_JOURNAL + "==== kylin-foo.service\nAddress already in use\n"),
+                         "kylin-foo.service\n")
+        self.assertEqual(self.known("", ""), "")
+
+    def test_failed_units_captured(self):
+        for want in ('on root "$FAILED_UNITS" >"$W/$n-failed-units.txt"', "systemctl status --no-pager -l", "journalctl -b -u",
+                     'check "no unit failed but the known stock ones: $unknown" test -z "$unknown"'):
+            self.assertIn(want, QTEXT)
+        self.assertNotIn('test ! -s "$W/$n-failed.txt"', QTEXT)
+
     def test_family_d_crypttab_as_lk_tab_edit_writes_it(self):
         luks = (BS1 / "bs1-luks").read_text()
         with tempfile.NamedTemporaryFile("w", delete=False) as f:

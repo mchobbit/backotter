@@ -18,6 +18,7 @@ pub mod bytes;
 #[cfg(test)]
 mod d9;
 pub mod disksel;
+pub mod easyos;
 pub(crate) mod efi;
 pub mod fatfs;
 pub mod json;
@@ -162,9 +163,14 @@ pub fn dump_with(
         }
         return other::dump(sys, fam, &timestamp(), only);
     }
-    // Puppy Linux (crate::puppy): told by /etc/rc.d/PUPSTATE, before its
-    // os-release (bdrv's ID=debian) is read; its own made from DISTRO_SPECS.
-    let os = puppy::live_os(sys).or_else(|| osrel::read(sys));
+    // EasyOS (crate::easyos): told by DISTRO_SPECS first, as easy.sfs has
+    // Puppy's PUPSTATE and Devuan 6's os-release; its own made from
+    // DISTRO_SPECS.  Puppy Linux (crate::puppy): told by
+    // /etc/rc.d/PUPSTATE, before its os-release (bdrv's ID=debian) is
+    // read; its own made from DISTRO_SPECS.
+    let os = easyos::live_os(sys)
+        .or_else(|| puppy::live_os(sys))
+        .or_else(|| osrel::read(sys));
     // Tiny Hat 1.0.6 and older have no os-release of their own (the
     // squashfs's usr/lib/os-release is archlinux32's, ID=arch32; a 64-bit
     // one could say arch): refused by their markers, never taken for Arch
@@ -185,6 +191,7 @@ pub fn dump_with(
     match snapcore::refusal(&v)
         .or_else(|| tinyhat::refusal(&v))
         .or_else(|| puppy::refusal(&v))
+        .or_else(|| easyos::refusal(&v))
         .or_else(|| sysupdate::refusal(&v))
         .or_else(|| report::refusal(&v))
     {

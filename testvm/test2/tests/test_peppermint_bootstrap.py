@@ -627,8 +627,10 @@ class Layout(Base):
         self.assertEqual(self.out("layout_sfdisk 4096 10485760").splitlines(), self.want(4096, 10485760))
 
     def test_rehearsal_checks_the_esp(self):
-        self.assertIn('/sys/class/block/nvme0n1p1/start)" = 4096', QTEXT)
-        self.assertIn('/sys/class/block/nvme0n1p1/size)" = 614400', QTEXT)
+        # ESPP: nvme0n1p1 in a rehearsal, vda1 in a guest's install (Guest below).
+        self.assertIn('/sys/class/block/\'"$ESPP"\'/start)" = 4096', QTEXT)
+        self.assertIn('/sys/class/block/\'"$ESPP"\'/size)" = 614400', QTEXT)
+        self.assertNotIn("nvme0n1p", QTEXT)
 
 
 class EspFilesCheck(unittest.TestCase):
@@ -1173,13 +1175,14 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_three_boots(self):
-        for want in ("vm rescue rescue", "vm peppermint drive typed", "vm peppermint-nodrive - typed",
+        for want in ("vm rescue rescue", "vm peppermint drive typed", "vm peppermint-nodrive - typed", "vm peppermint - typed",
                      "adopt peppermint\n", "bs1-verify --unlock", "UNLOCK=attended", "no_leak /etc /root /var/log /boot",
                      "console-boot.py", "enter passphrase for"):
             self.assertIn(want, QTEXT)
         self.assertNotIn("UNLOCK=drive", QTEXT)
         self.assertNotIn("type-luks-passphrase.py", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # Four vm lines: the peppermint boot's is "- typed" in a guest's install (Guest below).
+        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 4)
         self.assertTrue((TESTVM / "console-boot.py").is_file())
 
     def test_runit_not_systemd_on_the_installed_disk(self):
@@ -1191,7 +1194,8 @@ class RehearsalBs1(unittest.TestCase):
 
     def test_no_nvram_entry(self):
         self.assertIn("made no NVRAM entry", QTEXT)
-        self.assertIn("the NVMe's removable path", QTEXT)
+        self.assertIn('FW_DISK=nvme FW_WHAT="the NVMe\'s"', QTEXT)
+        self.assertIn("$FW_WHAT removable path (no Peppermint entry)", QTEXT)
         self.assertIn("efivarfs", QTEXT)
 
     def test_secure_boot_firmware_empty_store(self):
@@ -1415,13 +1419,253 @@ class MachineId(unittest.TestCase):
             self.assertIn("DIE: the image has an /etc/machine-id", r.stdout)
 
 
+class Guest(unittest.TestCase):
+    """The peppermint farm guest: make-peppermint.sh around the rehearsal's
+    PEPPERMINT_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (a
+    virtio disk, OVMF without Secure Boot), its partition names and the
+    firmware's entry for the disk, its fstab checks for a rotational vda, its
+    stop before BackShot1's adopt and the nodrive boot, the first boot's
+    setup script (the serial console after the installer's GRUB words), the
+    check boot's commands.  peppermint-bootstrap.sh itself has no guest
+    case."""
+
+    MAKE = TESTVM / "make-peppermint.sh"
+    HEAD = re.compile(r"^SERIAL=BKOPEPTEST.*?^KD=.*?\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="pep-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def head(self, guest, tail):
+        """The rehearsal's head run for real, GUEST set or not, then TAIL."""
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"PEPPERMINT_GUEST": guest, "PEPPERMINT_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        return self.bash(f"W={self.t} OVMF=/o PORT=2981 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                         f"{self.HEAD.search(QTEXT).group(0)}{tail}", env)
+
+    def names(self, guest):
+        r = self.head(guest, 'echo "$HOST $TDEV $SIZE $ESPP $ROOTP"; echo "$FW_DISK"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def qemu_argv(self, guest, args):
+        """vm()'s QEMU command line (console-boot.py's, when typed)."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{self.log}\n")
+        exe(self.bin / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        r = self.head(guest, f"{function('vm', QTEXT)}vm {args}\nwait\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        self.assertEqual(self.names(""), ["peptest nvme0n1 40G nvme0n1p1 nvme0n1p2", "nvme"])
+        argv = self.qemu_argv("", "rescue rescue")
+        self.assertIn("nvme,drive=internal,serial=BKOPEPTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+
+    def test_guest_hardware(self):
+        self.assertEqual(self.names("peppermint"),
+                         ["peppermint vda 32G vda1 vda2", "UEFI Misc Device|auto_created_boot_option"])
+        argv = self.qemu_argv("peppermint", "rescue rescue")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPEPTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOPEPTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone, the passphrase typed by console-boot.py.
+        argv = self.qemu_argv("peppermint", "peppermint - typed")
+        self.assertEqual(argv[:4], ["/h/../console-boot.py", f"{self.t}/console-peppermint.log", "/p", "--"])
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOPEPTEST", self.opts(argv, "-device"))
+
+    def test_firmware_entry_words(self):
+        """booted()'s BootCurrent check: OVMF's own entry for each disk."""
+        nvme = "Boot0004* UEFI QEMU NVMe Ctrl BKOPEPTEST 1\tPciRoot(0x0)/Pci(0x2,0x0)/NVMe(0x1,00-00-00-00-00-00-00-00)"
+        misc = "Boot0001* UEFI Misc Device\tPciRoot(0x0)/Pci(0x3,0x0){auto_created_boot_option}"
+        for guest, line, ok in (("", nvme, True), ("", misc, False), ("peppermint", misc, True), ("peppermint", nvme, False)):
+            fw = self.names(guest)[1]
+            r = subprocess.run(["grep", "-qiE", fw], input=line + "\n", text=True)
+            self.assertEqual(r.returncode == 0, ok, (guest, line))
+        self.assertIn("grep -qiE '$FW_DISK'", function("booted", QTEXT))
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"PEPPERMINT_GUEST=peppermint\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("PEPPERMINT_GUEST needs PEPPERMINT_GUEST_SETUP", r.stderr)
+
+    def test_guest_mode_stops_before_adopt_and_nodrive(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$PEPPERMINT_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(QTEXT.index("vm peppermint - typed"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm peppermint-nodrive - typed"))
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== peppermint: BackShot1's bs1-adopt, twice\"\n            adopt peppermint\n", block)
+        self.assertIn("the passphrase is not in guest-setup.log", block)
+
+    def fstab_checks(self):
+        """The rehearsal's fstab checks on the installed system, as commands:
+        (an SSD's, a rotational disk's)."""
+        base = re.search(r"^        FSTAB_OK='(.*?)'\n", QTEXT, re.M | re.S).group(1)
+        ssd = re.search(r'its only lines" \\\n\s*on root "\$FSTAB_OK"\'(.*?)\'\n', QTEXT, re.S).group(1)
+        hdd = re.search(r'a hard disk\), its only lines" \\\n\s*on root "\$FSTAB_OK"\'(.*?)\'\n', QTEXT, re.S).group(1)
+        return base + ssd, base + hdd
+
+    def test_fstab_checks_follow_the_rotational_flag(self):
+        ssd_check, hdd_check = self.fstab_checks()
+        for ssd in ("yes", "no"):
+            fstab = self.t / f"fstab-{ssd}"
+            fstab.write_text(subprocess.run(
+                [BASH, "-c", CONSTANTS + function("fstab_line") + function("fstab_text") + f"fstab_text 1234-ABCD {MAP} {ssd}"],
+                capture_output=True, text=True, check=True).stdout)
+            for check, want in ((ssd_check, ssd == "yes"), (hdd_check, ssd == "no")):
+                r = subprocess.run([BASH, "-c", check.replace("/etc/fstab", str(fstab))], capture_output=True, text=True)
+                self.assertEqual(r.returncode == 0, want, (ssd, check))
+        self.assertIn('rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)', QTEXT)
+        self.assertIn("[[ -z $GUEST ]] || rot=", QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "console=ttyS0"):
+            self.assertNotIn(word, TEXT)
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_setup_script(self):
+        s = self.setup_script()
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        self.assertIn("chpasswd -e", s)
+        self.assertIn("rm -f /root/tester-password", s)
+        self.assertNotIn("systemctl", s)     # runit: nothing of systemd's
+        # Its GRUB part, on the image's /etc/default/grub as the bootstrap
+        # leaves it (GRUB_ENABLE_CRYPTODISK=y appended), twice: the farm's
+        # words once, after the installer's.
+        grub = self.t / "grub"
+        grub.write_text(GRUB_IMAGE + "GRUB_ENABLE_CRYPTODISK=y\n")
+        cfg = self.t / "grub.cfg"
+        for f in ("chpasswd", "rm", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "update-grub", f"#!/bin/sh\n{{ echo '  cryptomount -u 0f1e2d3c4b5a49688776a5b4c3d2e1f0'; "
+                                      f"sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT=\"\\(.*\\)\"$/  linux \\/vmlinuz ro \\1/p' {grub}; }} >{cfg}\n")
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = (GRUB_IMAGE + "GRUB_ENABLE_CRYPTODISK=y\n").replace(
+            'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"',
+            'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash console=tty0 console=ttyS0,115200n8"')
+        # The farm's words, and nothing else of the image's file moved (its trailing blanks too).
+        self.assertEqual(grub.read_text(), want)
+        self.assertIn("ro quiet splash console=tty0 console=ttyS0,115200n8", cfg.read_text())
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+        # Without GRUB_ENABLE_CRYPTODISK=y, GRUB couldn't open /boot: it stops.
+        grub.write_text(GRUB_IMAGE)
+        r = self.bash(body)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("lost GRUB_ENABLE_CRYPTODISK=y", r.stdout)
+
+    def test_check_boot_commands(self):
+        """The check boot's remote script parses, and each check's command too."""
+        text = self.MAKE.read_text()
+        body = re.search(r"\"\$\{ssh_root\[@\]\}\" '(exec 2>&1; fail=0.*?exit \$fail)' </dev/null >check-boot\.txt",
+                         text, re.S).group(1).replace("'\"'\"'", "'")
+        r = subprocess.run([BASH, "-n", "-c", body], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        printed = body.replace('t() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi; }',
+                               't() { printf "%s\\n" "$2"; }')
+        printed = "\n".join(line for line in printed.splitlines() if line.lstrip().startswith(("t ", "t() ")))
+        cmds = subprocess.run([BASH, "-c", printed], capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(len(cmds), 9, cmds)
+        for c in cmds:
+            self.assertEqual(subprocess.run([BASH, "-n", "-c", c], capture_output=True).returncode, 0, c)
+        joined = "\n".join(cmds)
+        self.assertIn('"quiet splash console=tty0 console=ttyS0,115200n8( |\\$)"', joined)
+        self.assertIn('+/crypto_keyfile.bin +luks,keyscript=/bin/cat\\$', joined)
+        self.assertIn("UEFI Misc Device|auto_created_boot_option", joined)
+        self.assertIn("readlink /etc/runit/runsvdir/default/ssh", joined)
+        # The crypttab check against the installer's own line, as the fstab module writes it.
+        tab = self.t / "crypttab"
+        tab.write_text(CRYPTTAB_HEADER + "\n" + crypttab_py(MAP, "UUID=" + UUID, "/crypto_keyfile.bin", OPTIONS) + "\n")
+        c = next(c for c in cmds if "/etc/crypttab" in c).replace("/etc/crypttab", str(tab))
+        self.assertEqual(subprocess.run([BASH, "-c", c]).returncode, 0, c)
+        tab.write_text(crypttab_py(MAP, "UUID=" + UUID, "none", OPTIONS) + "\n")
+        self.assertNotEqual(subprocess.run([BASH, "-c", c]).returncode, 0, c)
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        for args, why in ((["peppermint-luks", "/x", "/y", "/z"], "NAME is peppermint"),
+                          (["peppermint", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["peppermint"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+        iso = self.t / "other.iso"
+        iso.write_text("x")
+        r = subprocess.run([BASH, str(self.MAKE), "peppermint", str(iso), "/y", str(self.t / "w")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the ISO should be peppermint_devuan-amd64.iso", r.stderr)
+        self.assertFalse((self.t / "w").exists())
+
+    def test_builder_shellcheck(self):
+        sc = shutil.which("shellcheck")
+        if not sc:
+            self.skipTest("no shellcheck")
+        r = subprocess.run([sc, "-S", "warning", str(self.MAKE)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        # No --guest-vars: no NVRAM entry to boot through (a fresh store finds EFI/BOOT).
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --disk-serials BKOPEPTEST --memory 4096"', text)
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOPEPTEST ")
+        self.assertIn("ISO_NAME=peppermint_devuan-amd64.iso", text)
+        for f in ("console-passphrase", "root-password", "id_ed25519", "vm-run-options", "PEPPERMINT_GUEST=$name",
+                  "PEPPERMINT_GUEST_SETUP=$work/setup.sh", "qemu-img snapshot -c fresh-install", "console-boot.py",
+                  "enter passphrase for", "== INSTALLED"):
+            self.assertIn(f, text)
+        # ht1.sh types a guest's console-passphrase at every boot, and reads
+        # its vm-run-options and id_ed25519 from ~/backotter-work/vms/GUEST.
+        ht1 = (TESTVM / "holttest1d" / "ht1.sh").read_text()
+        for f in ("console-passphrase", 'gkey=$W/vms/$G/id_ed25519', '$W/vms/$G/vm-run-options', "W=/home/m/backotter-work"):
+            self.assertIn(f, ht1)
+
+
 class BlockedRealRun(unittest.TestCase):
-    # bko-holt dump refuses ID=peppermint: the doc and the rehearsal say so.
-    def test_doc_says_blocked(self):
+    # The real run isn't done: bko-holt's support waits for its review and
+    # HoltTest (os/peppermint); the doc and the rehearsal say so.
+    def test_doc_says_not_done(self):
         doc = DOC.read_text()
         real = doc[doc.index("## Real run"):doc.index("## Open doubts")]
-        self.assertIn("BLOCKED", real)
-        self.assertIn('ID="peppermint"', real)
+        self.assertIn("**NOT DONE.**", real)
+        self.assertIn("`peppermint`", real)
 
     def test_doc_names_the_scripts_and_command(self):
         doc = DOC.read_text()

@@ -67,16 +67,31 @@
 # No drive boot: with family A the drive unlocks nothing (backshot1's cycle
 # refuses an attended run; the restore is done by hand, as Sparky's).
 #
-# This proves the install and bs1-adopt only, never a backup: bko-holt dump
-# refuses ID=peppermint today (not in holt/src/osrel.rs SUPPORTED; the
-# os-release has no VERSION_ID and no ID_LIKE), so BackShot1's real run is
-# BLOCKED until bko-holt supports it (docs/design/peppermint.md, "Real run").
+# This proves the install and bs1-adopt only, never a backup: BackShot1's
+# real run is BLOCKED until bko-holt's support for ID=peppermint (written on
+# os/peppermint: holt/src/osrel.rs, load/peppermint.rs) has passed its
+# review and HoltTest on the guest make-peppermint.sh builds with
+# PEPPERMINT_GUEST (below; docs/design/peppermint.md, "Real run").
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
 # isn't ../../stick's.  PORT (default 2981, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
+#
+# PEPPERMINT_GUEST=NAME, for testvm/make-peppermint.sh (a rehearsal never
+# sets it), installs the test guest NAME: the rescue boot as above, its
+# checks made, with the host name NAME, a 32 GiB virtio disk (vda, the same
+# serial: the farm's bus, so the fstab module's SSD test reads vda's
+# rotational flag) and OVMF without Secure Boot (vm-run --no-secure-boot's
+# firmware, on the same variable store); then the peppermint boot alone (the
+# disk only, the passphrase typed at GRUB), its checks made (the fstab and
+# /tmp ones as the module decides for vda; the firmware's own entry for the
+# virtio disk), and, in BackShot1's adopt's place, the script
+# PEPPERMINT_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log).  No nodrive boot.  Prints INSTALLED in PASS's
+# place; WORK_DIR/keys (id_ed25519, disk-passphrase) and
+# DISK_DIR/internal.qcow2 are then the guest's.
 #
 # Run it under `cmp-run.sh --reserve 8 12` with WEAR_TAG=peppermint:rehearse
 # and DISK_DIR on /bkoscratch, on a host `pick-host --reserve 8 12` gives
@@ -96,7 +111,19 @@ PORT=${4:-2981}                  # a default no other bootstrap rehearsal uses; 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOPEPTEST HOST=peptest
+GUEST=${PEPPERMINT_GUEST:-}     # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
+# FW_DISK: efibootmgr -v's words for the firmware's own entry for the disk,
+# the one that finds EFI/BOOT/BOOTX64.EFI (an ERE); FW_WHAT names it.
+FW_DISK=nvme FW_WHAT="the NVMe's"
+if [[ -n $GUEST ]]; then
+    [[ -n ${PEPPERMINT_GUEST_SETUP:-} && -s $PEPPERMINT_GUEST_SETUP ]] ||
+        { echo "peppermint-bootstrap-qemu: PEPPERMINT_GUEST needs PEPPERMINT_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    # OVMF's own entry for a virtio disk is "UEFI Misc Device" (make-pikaos.sh's check).
+    HOST=$GUEST TDEV=vda SIZE=32G FW_DISK='UEFI Misc Device|auto_created_boot_option' FW_WHAT="the virtio disk's"
+fi
+# The ESP and the LUKS partition, as the bootstrap's part() names them.
+case $TDEV in *[0-9]) ESPP=${TDEV}p1 ROOTP=${TDEV}p2 ;; *) ESPP=${TDEV}1 ROOTP=${TDEV}2 ;; esac
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/peppermint
@@ -169,10 +196,14 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the Thinkpad); a guest's: vm-run --no-secure-boot's, on a virtio disk.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -334,7 +365,7 @@ uuid=
 # bs1-adopt twice.  Sets uuid, the root volume's LUKS UUID.
 adopt() {
     local n=$1 names=() rc x f0=${#fails[@]}
-    uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+    uuid=$(on root "cryptsetup luksUUID /dev/$ROOTP" || true)
     on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
@@ -378,8 +409,8 @@ booted() {
     check "/ is on /dev/mapper/luks-$uuid" on root "findmnt -no SOURCE / | grep -qx '/dev/mapper/luks-$uuid'"
     check "GRUB asked for the passphrase on the console" grep -qaiE 'enter passphrase for' "$W/console-$n.log"
     cur=$(on root "$EFIVARS; efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
-    check "the firmware booted Boot$cur, the NVMe's removable path (no Peppermint entry)" \
-        sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi nvme && ! grep -qi peppermint '$W/$n-facts.txt'"
+    check "the firmware booted Boot$cur, $FW_WHAT removable path (no Peppermint entry)" \
+        sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qiE '$FW_DISK' && ! grep -E '^Boot[0-9A-F]{4}' '$W/$n-facts.txt' | grep -qi peppermint"
     check "ssh and avahi-daemon run" \
         on root 'for s in ssh avahi-daemon; do sv status $s 2>/dev/null | grep -q "^run:" || service $s status >/dev/null 2>&1 || exit 1; done'
     check "runit starts ssh at every boot: /etc/runit/runsvdir/default/ssh -> /etc/sv/ssh (runit-helper's link, which a policy-rc.d denies)" \
@@ -401,15 +432,20 @@ no_ssh() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== peppermint: the disk and $BIG, the removable path, the passphrase typed at GRUB only"
-    vm peppermint drive typed
+    if [[ -n $GUEST ]]; then
+        echo "== peppermint: the guest's disk alone, the removable path, the passphrase typed at GRUB only"
+        vm peppermint - typed
+    else
+        echo "== peppermint: the disk and $BIG, the removable path, the passphrase typed at GRUB only"
+        vm peppermint drive typed
+    fi
     shots peppermint 30 60 90 150
     if wait_ssh root 900; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
-        uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+        uuid=$(on root "cryptsetup luksUUID /dev/$ROOTP" || true)
         booted peppermint
         on root 'cat /etc/os-release; hostname; findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; swapon --show;
-                 cat /etc/fstab /etc/crypttab; cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot";
+                 cat /etc/fstab /etc/crypttab; cryptsetup luksDump /dev/'"$ROOTP"' | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot";
                  ls -la /boot /crypto_keyfile.bin; find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub;
                  grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub/grub.cfg; cat /proc/cmdline;
                  lsinitramfs /boot/initrd.img-* | grep -E "crypt|keyfile" | head -n 20; id tester;
@@ -424,20 +460,34 @@ if ((${#fails[@]} == 0)); then
                      case $(s runit-init) in installed\ *) ;; *) exit 1 ;; esac; case $(s sysvinit-core) in installed\ *) exit 1 ;; esac;
                      test "$(s cryptsetup-initramfs)" = "installed 2:2.7.5-2"'
         check "/ is ext4 on luks-<UUID>: LUKS1, GPT name root, no file system label, two key slots" \
-            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && d=/dev/nvme0n1p2 && test "$(lsblk -dno PARTLABEL $d)" = root &&
+            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && d=/dev/'"$ROOTP"' && test "$(lsblk -dno PARTLABEL $d)" = root &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 && test -z "$(blkid -s LABEL -o value "$(findmnt -no SOURCE /)")" &&
                      test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
                      cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin $d'
+        # The fstab module's SSD test reads the root's disk's rotational
+        # flag: an NVMe's is 0; a guest's vda may say either (1 on the farm),
+        # and with 1 fstab has no /tmp line and /tmp stays on /.
+        rot=0
+        [[ -z $GUEST ]] || rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)
+        ESP_OK='test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/'"$ESPP"' &&
+                     test "$(lsblk -dno PARTLABEL /dev/'"$ESPP"')" = EFI &&
+                     test "$(cat /sys/class/block/'"$ESPP"'/start)" = 4096 && test "$(cat /sys/class/block/'"$ESPP"'/size)" = 614400 &&
+                     test -z "$(swapon --show --noheadings)"'
+        FSTAB_OK='grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults +0 2$" /etc/fstab &&
+                     grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab'
+        if [[ $rot == 0 ]]; then
         check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs, no swap" \
-            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
-                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
-                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs && test -z "$(swapon --show --noheadings)"'
+            on root "$ESP_OK"' && test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
         check "fstab: defaults everywhere, the ESP check 2, / 1, /tmp tmpfs (NVMe: an SSD), its only lines" \
-            on root 'grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults +0 2$" /etc/fstab &&
-                     grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab &&
+            on root "$FSTAB_OK"' &&
                      grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab &&
                      test "$(grep -cv "^#" /etc/fstab)" = 3'
+        else
+        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), no swap ($TDEV rotational $rot: /tmp not a tmpfs line's)" \
+            on root "$ESP_OK"
+        check "fstab: defaults everywhere, the ESP check 2, / 1, no /tmp line ($TDEV rotational $rot: a hard disk), its only lines" \
+            on root "$FSTAB_OK"' && ! grep -q "^tmpfs " /etc/fstab && test "$(grep -cv "^#" /etc/fstab)" = 2'
+        fi
         check "crypttab: the key file in it, its only line; /crypto_keyfile.bin 600, 2048 bytes" \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && grep -v '^#' /etc/crypttab | grep -qE '$(want_crypttab "$uuid")' &&
                      test \"\$(stat -c %a.%s /crypto_keyfile.bin)\" = 600.2048"
@@ -467,9 +517,21 @@ if ((${#fails[@]} == 0)); then
             on root "grep -qxE '[0-9a-f]{32}' /var/lib/dbus/machine-id && test \"\$(cat /var/lib/dbus/machine-id)\" != $IMAGE_MACHINE_ID &&
                      for s in /var/lib/urandom/random-seed /var/lib/systemd/random-seed; do test -s \$s && test \"\$(stat -c %a \$s)\" = 600 || exit 1; done"
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
-        echo "== peppermint: BackShot1's bs1-adopt, twice"
-        adopt peppermint
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$PEPPERMINT_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== peppermint: BackShot1's bs1-adopt, twice"
+            adopt peppermint
+            on root "umount $B" || true
+        fi
         vm_off root 'poweroff'
     else
         echo "  FAIL  the installed disk never answered on SSH (console-peppermint.log, screen-peppermint-*.png): $(no_ssh peppermint)"
@@ -477,6 +539,11 @@ if ((${#fails[@]} == 0)); then
     fi
     vm_kill
     unpass
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

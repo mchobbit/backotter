@@ -2,7 +2,7 @@
 
 Status 2026-12-12: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
-`testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
+`testvm/make-peppermint.sh`, `testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
 fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
 `os/peppermint` (2026-12-12, unit tests and a scenario; see "Real run"); the
@@ -279,6 +279,242 @@ The rehearsal makes three boots:
   unchanged, and the second run must change nothing.
 - **peppermint-nodrive:** `bs1-verify --unlock` must say `UNLOCK=attended`.
 
+## The farm guest (peppermint)
+
+`testvm/make-peppermint.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest `peppermint` from the bootstrap's own install, as
+`make-kubuntu.sh` builds kubuntu2604 (docs/design/kubuntu.md). It runs the
+rehearsal above in its guest mode: `PEPPERMINT_GUEST=NAME` and
+`PEPPERMINT_GUEST_SETUP=FILE` (the farm's setup script). A rehearsal never
+sets them, and its QEMU line, checks and boots are unchanged. The name has
+no version: neither the ISO nor os-release has one.
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial BKOPEPTEST)
+  with OVMF without Secure Boot (vm-run `--no-secure-boot`'s firmware), and
+  the host name NAME. The rescue boot and its checks are the rehearsal's.
+- **Its first boot** is the disk alone, with the passphrase typed at GRUB.
+  It runs the rehearsal's checks, with two changes:
+  - The firmware's own entry for the disk is OVMF's "UEFI Misc Device",
+    not the NVMe's.
+  - The fstab module's SSD test reads vda's rotational flag, which is 1 on
+    the farm. Then fstab has no `/tmp` line and `/tmp` stays on `/`.
+    With 0, the NVMe checks apply.
+- **The setup script** then runs in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - `console=tty0 console=ttyS0,115200n8` goes after the installer's
+    `GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"`, then update-grub. It
+    stops if `GRUB_ENABLE_CRYPTODISK=y` is gone or grub.cfg has no
+    `cryptomount`.
+
+  Nothing else changes: runit, lightdm and Xfce stay, and the initramfs
+  still opens the volume with the key file. There is no nodrive boot. The
+  run prints `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`. `console-boot.py` types `console-passphrase` at GRUB's
+  "Enter passphrase for" prompt; OVMF's console puts it on the serial
+  port, as in the rehearsal. The boot must show ttyS0's
+  `peppermint login:` prompt, and the checks run over SSH
+  (`check-boot.txt`): runit is PID 1, the host name, the command line,
+  the LUKS1 `/` on vda2 and the ESP on vda1, crypttab's key-file line,
+  BootCurrent the firmware's own entry with no NVRAM entry of
+  Peppermint's, ssh running and linked, both passwords, and no
+  `/root/tester-password`. Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+The guest dir holds `peppermint.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key) and `vm-run-options`:
+`--uefi --no-secure-boot --disk-serials BKOPEPTEST --memory 4096`.
+
+- There is no `uefi-vars.fd`. The installer made no NVRAM entry, so a
+  fresh store boots the guest as the Thinkpad boots: the firmware's own
+  entry finds `EFI/BOOT/BOOTX64.EFI`. In ht1.sh this means no `GVARS`, and
+  a fresh store for the source and for the restored disk.
+- The disk keeps its install serial, as kubuntu2604's does, so any by-id
+  name the install recorded stays right (pep-grub-tool's
+  `grub-mkdevicemap -n` writes `/boot/grub/device.map`).
+- 4 GiB, as kubuntu2604. The install VM has 8 GiB.
+
+Like `guix15-luks`, `pikaos4-luks` and kubuntu2604, the guest needs a typed
+passphrase at every boot. ht1.sh, vm-mount and load take
+`console-passphrase` as they do for those guests, with nothing of their
+own. It is typed once, at GRUB; the initramfs asks nothing.
+
+**The build** reserves `--reserve 8 12`, the rehearsal's figures: QEMU's
+8 GiB, the stick's copy and the fake mybig512 with the ISO in `TMPDIR`
+(about 5 GiB), and the disk on `/bkoscratch`. The ISO and the rescue image
+are on Clementi, a non-default host, so it is named. From Bigfoot, in this
+worktree:
+
+```
+H=$(testvm/pick-host --reserve 8 12 --hosts clementi) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/peppermint-wt/ &&
+  ssh "$H" 'mkdir -p /bkoscratch/peppermint-wt/vms && cd ~/backotter-work &&
+    WEAR_TAG=peppermint:guest setsid -f ./cmp-run.sh --reserve 8 12 env TMPDIR=/mnt/bko-ram \
+      ~/backotter-work/peppermint-wt/testvm/make-peppermint.sh peppermint \
+      /bkoscratch/rebuild-inputs/peppermint/peppermint_devuan-amd64.iso \
+      /bkoscratch/rebuild-inputs/peppermint-rescue/rescue-test.img \
+      /bkoscratch/peppermint-wt/vms/peppermint \
+      >/bkoscratch/peppermint-wt/make-peppermint.log 2>&1 </dev/null'
+```
+
+- `TMPDIR` goes inside the reservation, because cmp-run.sh's `sudo -E`
+  drops it.
+- The install reaches Devuan's archive through QEMU's user network.
+- It ends with `Done: .../peppermint.qcow2`, or `make-peppermint:` and
+  the log to read.
+- The guest is not published and not registered. It lives only in
+  `/bkoscratch/peppermint-wt/vms/peppermint` on that host.
+
+## HoltTest (HoltTest1 from the -wt copy)
+
+**How ht1.sh finds a guest.** It reads everything from
+`$W/vms/GUEST/`, with `W=/home/m/backotter-work` fixed in ht1.sh:
+`GUEST.qcow2`, `vm-run-options` (its `--disk`, `--guest-vars`,
+`--guest-tpm`; the rest are firmware options for the source's and the
+restored boots), `id_ed25519`, and the first of `console-passphrase`,
+`zfs-passphrase`, `luks-passphrase`, `luks-keyfile` and `recovery-key`.
+
+- There is no override for another guest dir, and none is needed. ht1.sh
+  reads neither the vm-store nor classes.json or the README. It reads
+  ram-sizes.tsv only through ram-size.sh, for a note when the reservation
+  is smaller than the table's figure.
+- `vms/GUEST` is a vm-store link only on a cache host. vm-store's `link`
+  replaces only its own links into the store: a real dir, or a link to
+  somewhere else, is left alone. `publish --changed` takes only dirs with
+  an `image-state` (vm-update's) or named by `--stateless`.
+- So a link from `~/backotter-work/vms/peppermint` to the built dir is
+  enough. ht1.sh runs from the copy (its `T` is the copy's testvm/:
+  vm-run, vm-mount, fsmeta.py, judge.py), under cmp-run.sh `--reserve`,
+  with nothing published and nothing registered.
+- `ram-size.sh` has no row for the guest and would say D 6, M 4, too small
+  for an Xfce install. So the reservation is given by hand: D 15, M 4,
+  mx25's row (Xfce on Debian: 12.4 GiB left, so ceil(1.10 x (12.4 + 1.0))).
+  That is an estimate, assuming the LUKS1 install is about mx25's size. The
+  run's peak replaces it.
+- A UEFI source is rebuilt from `rescuer-uefi.qcow2`, which also needs
+  `vms/ubuntu26-uefi/id_ed25519`, plus `bin/`'s debs. pick-host checks
+  those with `--needs rescuer-uefi --needs debs`.
+- If the build host has neither, or not the room, pick the host first and
+  build the guest there. Copy the ISO and the rescue image to
+  `/bkoscratch/peppermint-wt/inputs/`, not a built guest. A second host
+  for the second run builds its own guest the same way.
+
+**This branch's bko-holt** is needed, because the promoted one refuses
+`ID=peppermint`. It is built on the host from the copy's `holt/` by
+`build-holt.sh linux` (Rust 1.94.1 via rustup, as for every Linux
+build):
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/peppermint-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:pep1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/peppermint-holt \
+    HOLT_SRC=$HOME/backotter-work/peppermint-wt/holt HOLT_OUT=/bkoscratch/peppermint-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/peppermint-wt/holt-logs ~/backotter-work/peppermint-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/peppermint-holt'
+```
+
+**The run.** This links the guest and starts ht1.sh, all four phases.
+`HT_PORT` is a free by-hand port from 2690 to 2699, and `pep1` is the
+run's name:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/peppermint || ln -sn /bkoscratch/peppermint-wt/vms/peppermint ~/backotter-work/vms/peppermint
+  cd ~/backotter-work && WEAR_TAG=ht1:pep1:peppermint HT_PORT=2694 HT_HOLT=/bkoscratch/peppermint-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 15 4 sudo -E ~/backotter-work/peppermint-wt/testvm/holttest1d/ht1.sh peppermint pep1 \
+    >/bkoscratch/peppermint-wt/ht1-pep1.log 2>&1 </dev/null'
+```
+
+Its records end up in `/bkoscratch/holttest1d/pep1/peppermint/`
+(`report.txt`, whose last line is `RESULT:`; `logs/`; `dumps/`; the fsmeta
+records).
+
+- Like any by-hand ht1.sh run, it writes a HoltTest1 row (rule test1) to
+  that host's Test2 ledger. No Test2 cell plans or reads it, since the
+  guest isn't in classes.json.
+- Remove the `vms/peppermint` link when done, unless the main machine
+  publishes the guest.
+
+**The fsmeta/judge comparison** is ht1.sh's verify phase:
+
+- fsmeta.py records the source's and the restored disk's files
+  (`src-meta.json.zst`, `dst-meta.json.zst`). `logs/fsmeta-compare.txt` is
+  the raw comparison.
+- `judge.py fs` holds every path to the source's, except what load's boot
+  stage writes by design (`BOOT_STAGE`): `logs/fsjudge.txt`.
+- The restored disk then boots alone, the passphrase typed, and is dumped.
+  `judge.py` compares the two dumps: `logs/judge.txt`.
+- The health and boot-state checks follow (runit's services, via
+  `compare/boot-state.sh`).
+
+The user approves `report.txt`, `logs/fsjudge.txt` (its `boot stage
+(WHY): N: PATHS` lines say what each rule excused) and `logs/judge.txt`. To run them again on the
+records:
+
+```
+K=/bkoscratch/holttest1d/pep1/peppermint
+python3 testvm/holttest1d/judge.py fs testvm/compare/fsmeta.py $K/src-meta.json.zst $K/dst-meta.json.zst
+python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
+```
+
+**No judge rule for Peppermint.** What load does to the ESP is already
+allowed, narrowly enough:
+
+- `judge.py fs`: BOOT_STAGE's `^boot/efi[^/]*/EFI(/|$)` (grub-install
+  writes the ESPs' loaders) allows `EFI/BOOT/*`'s content, times and new
+  files, but not a missing file or a mode or owner change. So does
+  `^boot/grub2?(/|$)` for `/boot/grub`, including `device.map`, `grubenv`
+  and `x86_64-efi/core.efi`. The initrds, `var/lib/initramfs-tools` and
+  `var/log/bko-holt` are covered as for every Debian-like guest.
+  debian13-hostile, which is LUKS1 with `/boot` inside and a key file in
+  the initramfs, passes under the same rules (cg2).
+- `judge.py` (dumps): an ESP file is recorded as path, size and
+  `same_as` only. Sizes are ignored
+  (`boot.esps.N.contents.files.N.size`), and with `--removable` alone
+  `EFI/BOOT`'s files are copies of no other file. A shim or GRUB upgrade
+  since the install therefore shows as allowed changes, not DIFFs.
+- A judge.py change would re-key every HoltTest cell, because judge.py is
+  the holt spec's `judge` input. A per-OS rule that allowed nothing new
+  would cost a farm-wide rerun for nothing.
+
+What to watch in the first run, none of it excused:
+
+- The initrds must stay mode 600. The boot stage's update-initramfs runs
+  in the restored system with its own `UMASK`; BOOT_STAGE doesn't excuse
+  a mode.
+- `EFI/BOOT` must hold the same file names as the source's.
+- No `EFI/debian` or `EFI/peppermint` may appear, which would be a "new
+  file" outside `EFI/BOOT`. The EFI rule would excuse it, so check the
+  `boot stage` lines of `logs/fsjudge.txt` and `load.log`'s Peppermint
+  note.
+
+**What only the main machine can do** (an OS branch publishes and
+registers nothing):
+
+- Build the guest on Chopin's build dir, or take this one, and
+  `vm-store publish peppermint` through Chopin.
+- Register it:
+  - `testvm/rebuild-one.sh`: its recipe, `cmd=(asm $T/make-peppermint.sh
+    peppermint "$SRC/peppermint_devuan-amd64.iso"
+    $IN/peppermint-rescue/rescue-test.img "$W")`, reserve 8 12, and its
+    place in the desktop case list.
+  - `testvm/test2/classes.json`: the holt families (1Obscure) and the UEFI
+    list.
+  - `testvm/test2/holt/spec.json`: an entry like kubuntu2604's: kind
+    linux, firmware uefi, harness `nvboot-efivars.sh` and
+    `console-boot.py`.
+  - `testvm/test2/guest/spec.json`.
+  - `testvm/test2/estimates.tsv`: holt and guest rows.
+  - `testvm/holttest1d/ram-sizes.tsv`: a row, D 15 and M 4 until
+    measured. This is plumbing: it makes the four canaries due.
+  - The holttest1d README's 1Obscure row.
+  - `testvm/test2/batches/holttest1all.batch`.
+  - `testvm/test2/holds.json` until its corpus dump is added
+    (`holt/tests/corpus/README.md`).
+  - `testvm/janitor-rules.tsv` for `/bkoscratch/peppermint-wt`.
+
+  None of these is inert, because each puts the guest in a plan or a
+  batch, so this branch makes none of them.
+
 ## Real run (the Thinkpad)
 
 **NOT DONE.** bko-holt's support is written (os/peppermint, 2026-12-12,
@@ -408,15 +644,13 @@ the new name.
 **What remains, in order:**
 
 1. Adversarial review of the `holt/src` changes (High effort).
-2. A HoltTest guest. There is none, and an OS branch adds no guests. It
-   needs the main machine to make a `peppermint` guest from the
-   rehearsal's install (`peppermint-bootstrap-qemu.sh`'s disk: UEFI, LUKS1
-   root holding /boot, GRUB's passphrase), publish it to the vm-store, and
-   register it in HoltTest1Obscure (holttest1d README,
-   `testvm/test2/classes.json`, `ram-sizes.tsv`). The passphrase is typed
-   at GRUB by `console-boot.py`, as for `guix15-luks`.
+2. A HoltTest guest: `make-peppermint.sh` (written 2026-12-12, unit-tested,
+   not yet built; "The farm guest" above). It is built from a -wt copy on
+   a host and used there unpublished. Publishing and registering it are the
+   main machine's ("HoltTest" above).
 3. HoltTest1 of `peppermint` on two hosts from `testvm/pick-host`, with
-   this branch's bko-holt as `HT_HOLT`. Then the fsmeta/judge comparison.
+   this branch's bko-holt as `HT_HOLT` ("HoltTest" above: the exact
+   commands). Then the fsmeta/judge comparison, which needs no new rule.
    Expected: `EFI/BOOT/*` rewritten by grub-install with the restored
    system's own shim, signed GRUB and stub `grub.cfg`. These are
    byte-identical to the source's only while grub-efi-amd64-signed and
@@ -490,5 +724,8 @@ runs. Backups and restores are attended.
   comparison.
 - **bs1-adopt `start_runit`** (needed for the rehearsal to pass): Debian's
   and Devuan's runit layout, as under "Open doubts".
-- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR.
+- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR,
+  and the guest's `/bkoscratch/peppermint-wt`.
+- **The guest's registration and vm-store publish**: the main machine's
+  list under "HoltTest".
 - **bs1-all.md and backshot1/README**: a row once the real run is done.

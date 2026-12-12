@@ -207,7 +207,9 @@ Deliberate departures, all listed in the script's header:
    the image only has `#GRUB_DISABLE_OS_PROBER=false`. The script still
    stops if grub.cfg lists another disk's system.
 
-Stock behaviour that is written down and left alone:
+Stock behaviour that is written down and left alone (the user decided on
+2026-12-12 to keep all of it stock, the SSH password login and tty1's root
+autologin included):
 
 - Root's password is empty in the image's `/etc/shadow`.
 - The user `default` has password `pearos` and passwordless sudo.
@@ -215,15 +217,15 @@ Stock behaviour that is written down and left alone:
   `sshd_config` leaves `PasswordAuthentication` at its default. So a stock
   pearOS install is root-equivalent over SSH to anyone on the LAN who knows
   the published default. The Thinkpad sits on the user's LAN during a run.
-  The user may want BackShot1 to set `PasswordAuthentication no` as one
-  more departure; that has not been done.
+  Kept stock (user, 2026-12-12): BackShot1 does not set
+  `PasswordAuthentication no`.
 - tty1 logs root in with no password. The image keeps archiso's
   `/etc/systemd/system/getty@tty1.service.d/autologin.conf`
   (`agetty --autologin root`). alg-finalisation removes only SDDM's
   autologin, `g_wheel`, the polkit rule and root's `.zlogin` and
   `.automated_script.sh`, and no package the packages module removes owns
   the drop-in. So anyone at the Thinkpad's console gets a root shell with
-  Ctrl+Alt+F1. It is left stock unless the user decides otherwise.
+  Ctrl+Alt+F1. Kept stock (user, 2026-12-12).
 - The image also enables other live-session units: choose-mirror,
   livecd-talk, reflector, cloud-init, systemd-networkd beside
   NetworkManager (archiso's `20-ethernet.network` is still there), and

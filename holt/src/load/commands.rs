@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 8] = [
+const DEBIAN_GRUB_IDS: [&str; 9] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,6 +25,9 @@ const DEBIAN_GRUB_IDS: [&str; 8] = [
     "elementary",
     "anduinos",
     "kali",
+    // SparkyLinux 8: Debian 13's grub-efi-amd64 (and shim-signed with
+    // grub-efi-amd64-signed when its installer put them in).
+    "sparky",
 ];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md

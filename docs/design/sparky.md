@@ -360,25 +360,52 @@ passphrase typed at GRUB, as with Manjaro.
   skel and the target's are the same files here (one squashfs), so it should
   change nothing but owners.
 
-## Other repo changes Sparky support needs (not made)
+## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
   change expected. Check that bs1-common's distro handling takes `ID=sparky`
   (os-release `ID_LIKE` is expected to be `debian`).
-- **bko-holt: BLOCKER for BackShot1** (needs the user's approval, an
-  fsmeta/judge comparison and a whole-machine test on a HoltTest guest, since
-  it changes restore output): a `("sparky", "8", "SparkyLinux 8")` row in
-  `holt/src/osrel.rs` `SUPPORTED`. Without it `bko-holt dump` refuses the
-  system and no backup can start. Optionally `"sparky"` in
-  `DEBIAN_GRUB_IDS` (`holt/src/load/commands.rs`), so load runs
-  `update-grub`. Without it load falls back to `grub-mkconfig -o
-  /boot/grub/grub.cfg`, which does the same job.
-- **bko-holt, to check once it is supported**: that the restore keeps
-  `/crypto_keyfile.bin`'s key
-  slot (crypttab's key field names it, so holt's keyfile re-add should see
-  it); that the initramfs remake keeps encrypt_hook's files; and that
-  grub-install is rerun for a new LUKS UUID with `GRUB_ENABLE_CRYPTODISK=y`,
-  in both `EFI/Sparky` and `EFI/debian`.
+- **bko-holt: made on branch `os/sparky`** (2026-12-12, approved by the
+  user; not on `main` until merged, and still to have an fsmeta/judge
+  comparison and a whole-machine test on a HoltTest guest, since it changes
+  restore output):
+  - `("sparky", "8", "SparkyLinux 8")` in `holt/src/osrel.rs` `SUPPORTED`,
+    after Pop!_OS, so `bko-holt dump` takes `ID=sparky` at any 8.x
+    (unit test `osrel::tests::sparky8`: 8.4 and 8.5 taken, 7 and 9 not,
+    `ID_LIKE=debian` doesn't make it Debian's).
+  - `"sparky"` in `DEBIAN_GRUB_IDS` (`holt/src/load/commands.rs`), so load
+    runs `update-grub` rather than `grub-mkconfig -o /boot/grub/grub.cfg`
+    (the same job) and takes grub-install as Debian's.
+  - The scenario `holt/src/scenarios/sparky.rs` (`sparky_guest`, the signed
+    path; `sparky_unsigned_grub`): this install in small, dumped and
+    planned. It shows what was "to check once supported":
+    - The LUKS1 container is made again with the source's UUID
+      (`luksFormat ... --uuid=`, `luks()` in commands.rs), and the root's
+      ext4 with its own (`mke2fs -U`). So the `cryptomount -u` and
+      `search.fs_uuid` lines in the restored `EFI/debian/grub.cfg`
+      (securebootfix's copy, which load leaves as restored) and in a
+      built-in config still name the right volume. A new LUKS UUID would
+      break them; that does not happen.
+    - The key: as for Manjaro's cryptodisk pattern. luksFormat with a
+      temporary key, then assemble asks for a new passphrase (a keyslot at
+      the source's first keyslot's cost) for GRUB's prompt (`cryptodisk`:
+      crypttab's key field is `/crypto_keyfile.bin`, `keyscript=/bin/cat`
+      is not `decrypt_keyctl`, `GRUB_ENABLE_CRYPTODISK=y`, /boot inside).
+      Under `--json` that passphrase is a `key_needed` problem until
+      `--key-file` gives it. The boot stage adds the restored
+      `/crypto_keyfile.bin` as a keyslot and removes the temporary key,
+      before `update-initramfs -u -k all`.
+    - The initramfs: `update-initramfs` runs the restored system's hooks,
+      Calamares's `encrypt_hook` in `/usr/share/initramfs-tools/hooks/`
+      among them, so the new image carries `/crypto_keyfile.bin` and
+      crypttab again (the file's bytes are the restored ones, which now
+      have a keyslot).
+    - GRUB: one `grub-install --bootloader-id=Sparky --no-nvram`, the
+      fallback `EFI/BOOT/BOOTX64.EFI` (a copy of `EFI/Sparky/grubx64.efi`
+      on the source) renewed from it, `update-grub` with os-prober off, and
+      the NVRAM entry made again for `\EFI\Sparky\shimx64.efi` (or
+      `grubx64.efi`). `EFI/debian` is not rewritten (not needed, since the
+      UUIDs are kept).
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
   under DISK_DIR.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

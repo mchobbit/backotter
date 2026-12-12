@@ -631,6 +631,52 @@ class Layout(Base):
         self.assertIn('/sys/class/block/nvme0n1p1/size)" = 614400', QTEXT)
 
 
+class EspFilesCheck(unittest.TestCase):
+    """The rehearsal's "the ESP: EFI/BOOT/..." check, run on a fake ESP.
+    Rehearsal 4 failed it on a right ESP: `find /boot/efi -maxdepth 1 -iname
+    efi` matched /boot/efi itself first."""
+
+    @staticmethod
+    def command():
+        m = re.search(r'check "the ESP: EFI/BOOT/BOOTX64\.EFI[^"]*" \\\n\s*on root \'([^\']*)\'', QTEXT)
+        assert m, "no ESP files check in peppermint-bootstrap-qemu.sh"
+        return m.group(1)
+
+    def run_on(self, files, dirs=()):
+        with tempfile.TemporaryDirectory() as d:
+            esp = Path(d) / "boot" / "efi"
+            for f in files:
+                (esp / f).parent.mkdir(parents=True, exist_ok=True)
+                (esp / f).write_bytes(b"x")
+            for e in dirs:
+                (esp / e).mkdir(parents=True, exist_ok=True)
+            cmd = self.command()
+            self.assertIn("/boot/efi ", cmd)
+            r = subprocess.run([BASH, "-c", cmd.replace("/boot/efi ", f"{esp} ")], capture_output=True, text=True,
+                               timeout=30)
+            return r.returncode
+
+    # Rehearsal 4's ESP, as find listed it.
+    REAL = ["EFI/BOOT/BOOTX64.CSV", "EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/grub.cfg", "EFI/BOOT/grubx64.efi",
+            "EFI/BOOT/mmx64.efi"]
+
+    def test_the_real_layout_passes(self):
+        self.assertEqual(self.run_on(self.REAL), 0)
+
+    def test_the_start_point_is_not_its_own_match(self):
+        self.assertIn("find /boot/efi -mindepth 1 -maxdepth 1 -iname efi", self.command())
+
+    def test_another_directory_in_efi_fails(self):
+        self.assertNotEqual(self.run_on(self.REAL, dirs=["EFI/debian"]), 0)
+        self.assertNotEqual(self.run_on(self.REAL + ["EFI/debian/shimx64.efi"]), 0)
+
+    def test_a_missing_loader_fails(self):
+        self.assertNotEqual(self.run_on([f for f in self.REAL if f != "EFI/BOOT/grubx64.efi"]), 0)
+        self.assertNotEqual(self.run_on([f for f in self.REAL if f != "EFI/BOOT/BOOTX64.EFI"]), 0)
+        self.assertNotEqual(self.run_on([]), 0)
+        self.assertNotEqual(self.run_on(["BOOT/BOOTX64.EFI", "BOOT/grubx64.efi"]), 0)
+
+
 class Ssd(Base):
     def test_fstab_module_disk(self):
         out = self.out("for p in /dev/nvme0n1p2 /dev/sda2 /dev/sdb12 /dev/mmcblk0p2 /dev/vda1; do fstab_module_disk $p; done")

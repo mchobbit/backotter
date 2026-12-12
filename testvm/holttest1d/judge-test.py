@@ -6525,5 +6525,99 @@ class MdArrayState(unittest.TestCase):
             self.assertIn("DIFF storage.md_arrays.1.md.array_state", self.bad(self.dump("clean", s), self.dump("clean", "write-pending")))
 
 
+class Easyos(unittest.TestCase):
+    """EasyOS (docs/design/easyos.md; HoltTest1's easyos): judge.py fs's
+    easyos stage (load's log beside the working directory, .session/tempwork
+    restored empty, nothing else excused) and the dump form's session counts."""
+
+    W = "mnt/nvme0n1p2"
+    E = W + "/easyos"
+    SFS = E + "/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs"
+    SRC = {"mnt": meta("dir"), W: meta("dir"), E: meta("dir"), f"{E}/vmlinuz": meta("file"), f"{E}/initrd": meta("file"),
+           f"{E}/sfs": meta("dir"), f"{E}/sfs/easyos": meta("dir"), f"{E}/sfs/easyos/devuan": meta("dir"),
+           f"{E}/sfs/easyos/devuan/excalibur": meta("dir"), SFS: meta("file"), f"{E}/.zramtl.flg": meta("file"),
+           f"{E}/.session": meta("dir"), f"{E}/.session/session1": meta("dir"), f"{E}/.session/session1/root": meta("dir", mode=0o700),
+           f"{E}/.session/session1/root/bko-persist": meta("file"),
+           f"{E}/.session/session1/usr": meta("dir", xattrs={"trusted.overlay.opaque": "79"}),
+           f"{E}/.session/session1/usr/gone": meta("chardev", rdev=[0, 0], links=[f"{E}/.session/tempwork/work/#7"]),
+           f"{E}/.session/tempwork": meta("dir"), f"{E}/.session/tempwork/work": meta("dir"),
+           f"{E}/.session/tempwork/work/#7": meta("chardev", rdev=[0, 0], links=[f"{E}/.session/session1/usr/gone"]),
+           "run": meta("dir"), "run/easyos": meta("dir"), "run/easyos/esp": meta("dir"), "run/easyos/esp/limine.conf": meta("file"),
+           "run/easyos/esp/limine-bios.sys": meta("file"), "run/easyos/esp/EFI": meta("dir"), "run/easyos/esp/EFI/BOOT": meta("dir"),
+           "run/easyos/esp/EFI/BOOT/BOOTX64.EFI": meta("file")}
+
+    def fs(self, before, after, *args):
+        return FsReformat.judge(self, before, after, *args)
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    def restored(self):
+        """What load leaves: tempwork empty, the whiteout unlinked, its log in mnt/NAME/bko-holt."""
+        a = {p: copy.deepcopy(m) for p, m in self.SRC.items() if not p.startswith(f"{self.E}/.session/tempwork/")}
+        a[f"{self.E}/.session/session1/usr/gone"] = meta("chardev", rdev=[0, 0])
+        a[f"{self.E}/.session/tempwork"]["mtime"] = 2
+        a[f"{self.W}/bko-holt"] = meta("dir", mode=0o700)
+        a[f"{self.W}/bko-holt/load.log"] = meta("file")
+        a[self.W]["mtime"] = 2
+        return a
+
+    def test_restore_holds_all_but_loads_log_and_tempwork(self):
+        rc, out = self.fs(self.SRC, self.restored())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork", out)
+        self.assertIn("mnt/nvme0n1p2/easyos", out)
+        self.assertIn("load restores .session/tempwork empty", out)
+
+    def test_nothing_else_is_excused(self):
+        for path, change in ((self.SFS, {"sha256": "cd"}), ("run/easyos/esp/EFI/BOOT/BOOTX64.EFI", {"sha256": "cd"}),
+                             ("run/easyos/esp/limine.conf", {"mtime": 5}), (f"{self.E}/initrd", {"mode": 0o600}),
+                             (f"{self.E}/.session/session1/usr", {"xattrs": {}})):
+            a = self.restored()
+            a[path].update(change)
+            rc, out = self.fs(self.SRC, a)
+            self.assertEqual(rc, 1, f"{path}: {out}")
+            self.assertIn(path, out)
+        # The boot stage's generic excuses don't reach it: a var/log/bko-holt or boot/ path still counts.
+        b, a = copy.deepcopy(self.SRC), self.restored()
+        b["boot"] = meta("dir")
+        a["boot"] = meta("dir", mtime=4)
+        rc, out = self.fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF mtime (dirs): 1: boot", out)
+
+    def test_tempwork_must_come_back_empty(self):
+        a = self.restored()
+        a[f"{self.E}/.session/tempwork/work"] = meta("dir")
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("EasyOS's .session/tempwork, which load restores empty", out)
+        a = self.restored()
+        del a[f"{self.E}/.session/tempwork"]
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+
+    def test_required_files(self):
+        for gone in (self.SFS, "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", f"{self.E}/vmlinuz"):
+            src = {p: m for p, m in self.SRC.items() if p != gone}
+            rc, out = self.fs(src, {p: m for p, m in self.restored().items() if p != gone})
+            self.assertEqual(rc, 1, f"{gone}: {out}")
+            self.assertIn("not in the source's record (EasyOS's", out)
+        # No limine.conf: not an EasyOS record, so the generic rules (and no EasyOS line).
+        src = {p: m for p, m in self.SRC.items() if p != "run/easyos/esp/limine.conf"}
+        rc, out = self.fs(src, copy.deepcopy(src))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("EasyOS", out)
+
+    def test_dump_session_counts(self):
+        def d(n, w, sha="aa"):
+            return {"boot": {"easyos": {"session": {"upper": True, "tempwork": True, "upper_entries": n, "whiteouts": w,
+                                                    "tempwork_entries": ["work"] if n == 1000 else []},
+                                        "wkg": {"sfs": {"path": "easyos/sfs/x.sfs", "size_bytes": 9, "sha256": sha}}}}}
+        out = self.good(d(1000, 3), d(1012, 4))
+        self.assertIn("boot.easyos.session.upper_entries", out)
+        self.assertIn("boot.easyos.session.tempwork_entries.0", out)
+        self.assertIn("DIFF boot.easyos.wkg.sfs.sha256", self.bad(d(1000, 3), d(1000, 3, sha="bb")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

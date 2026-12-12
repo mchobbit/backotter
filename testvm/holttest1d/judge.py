@@ -206,6 +206,7 @@ IGNORED = [
     (r"^boot\.truenas\.bes\.\d+\.(origin|clones)(\.|$)", "TrueNAS: a boot environment's clones come back as plain datasets, their origin snapshots not being backed up (the spec's Decision 4; judge.py bes holds the rest)"),
     (r"^boot\.zfsbootmenu\.bes\.\d+\.origin$", "ZFSBootMenu: a clone boot environment comes back as a plain dataset, its origin snapshot not being backed up (docs/design/zfsbootmenu.md, Decision 3a; judge.py zbm holds the rest)"),
     (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's, for load to restore); the restored system's dump isn't asked: the containers themselves (UUID, keyslots, tokens) are compared"),
+    (r"^boot\.easyos\.session\.(upper_entries|whiteouts|other_devices|tempwork_entries(\.\d+)?)$", "EasyOS: the session's counts are the running system's overlay upper and work directory, which change as it runs (judge.py fs holds the restored session's files to the source's)"),
 ]
 
 # With --expect (BackShot2): what a drifted layout can't predict.
@@ -1471,6 +1472,71 @@ def tinyhat_missing(before, arch="x86_64"):
     return out
 
 
+# An EasyOS source (docs/design/easyos.md; HoltTest1's easyos): vm-mount's
+# tree has the working partition (ext4) at mnt/NAME and the FAT, which EasyOS
+# mounts nowhere, at run/easyos/esp.  Load's easyos boot stage regenerates
+# nothing (no fstab, initramfs, loader or NVRAM entry): it writes the MBR's
+# code and the gap back (ht1.sh's easyos_verify holds those) and copies its
+# log beside the working directory (EasyOS's /mnt/NAME/bko-holt); the restore
+# leaves .session/tempwork, overlayfs's work directory, empty.  So the FAT and
+# the working partition are held file by file to the source's, with no
+# BOOT_STAGE excuse (the session's overlay upper, its whiteouts and
+# trusted.overlay.* xattrs among them); the kernel, the initrd, an sfs and
+# the FAT's limine.conf and BOOTX64.EFI must be in the source's record, and
+# the restored tempwork must be an empty directory.  Found by its record
+# alone: a .session/session1 directory under mnt/NAME, and the FAT's
+# limine.conf.
+EASYOS_ESP = "run/easyos/esp"
+EASYOS_UPPER = re.compile(r"^(mnt/[^/]+)/(.+)/\.session/session1$")
+EASYOS_REQUIRED = ("vmlinuz", "initrd")
+EASYOS_ESP_REQUIRED = ("limine.conf", "EFI/BOOT/BOOTX64.EFI")
+
+
+def easyos_trees(before):
+    """An EasyOS record's working directories, as (mnt/NAME, DIR) pairs:
+    none unless the FAT's limine.conf is there too."""
+    if before.get(f"{EASYOS_ESP}/limine.conf", {}).get("type") != "file":
+        return []
+    return sorted({m.groups() for p, e in before.items() if e.get("type") == "dir" for m in [EASYOS_UPPER.match(p)] if m})
+
+
+def easyos_stage(trees):
+    """What load writes in an EasyOS tree, and why (TREES: easyos_trees)."""
+    out = []
+    for wkg, d in trees:
+        w, t = re.escape(wkg), re.escape(f"{wkg}/{d}/.session/tempwork")
+        out += [
+            (rf"^{w}/bko-holt(/|$)", _WRITTEN, "load's own log, copied beside the working directory (EasyOS's /mnt/<dev>/bko-holt) by the easyos boot stage"),
+            (rf"^{w}$", {"mtime (dirs)", "atime (dirs)"}, "bko-holt/ made beside the working directory"),
+            (rf"^{t}/.", {"missing"}, "load restores .session/tempwork empty: overlayfs's work directory, which EasyOS's initrd empties and overlayfs fills again at every mount"),
+            (rf"^{t}$", {"mtime (dirs)", "atime (dirs)"}, "load restores .session/tempwork empty (its entries left out)"),
+        ]
+    return out
+
+
+def easyos_missing(before, trees):
+    """What an EasyOS source's record lacks of the kernel, the initrd, an sfs
+    under sfs/ and the FAT's EASYOS_ESP_REQUIRED."""
+    out = [f"{EASYOS_ESP}/{f}" for f in EASYOS_ESP_REQUIRED if before.get(f"{EASYOS_ESP}/{f}", {}).get("type") != "file"]
+    for wkg, d in trees:
+        out += [f"{wkg}/{d}/{f}" for f in EASYOS_REQUIRED if before.get(f"{wkg}/{d}/{f}", {}).get("type") != "file"]
+        if not any(p.startswith(f"{wkg}/{d}/sfs/") and p.endswith(".sfs") and e.get("type") == "file" for p, e in before.items()):
+            out.append(f"{wkg}/{d}/sfs/**/*.sfs")
+    return out
+
+
+def easyos_tempwork(after, trees):
+    """What isn't as load leaves it in a restored EasyOS record: each
+    .session/tempwork an empty directory."""
+    out = []
+    for wkg, d in trees:
+        t = f"{wkg}/{d}/.session/tempwork"
+        if after.get(t, {}).get("type") != "dir":
+            out.append(t)
+        out += sorted(p for p in after if p.startswith(t + "/"))
+    return out
+
+
 def xfs_attr_bit(src, dst):
     """A restored XFS whose superblock has the ATTR feature bit where the
     source's hasn't: the kernel sets it when the restore makes the first
@@ -2211,6 +2277,10 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         own_stage = own_stage + GNOMEOS_STAGE + ([GNOMEOS_RENAMED] if renamed else [])
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
+    # EasyOS (EASYOS_UPPER's comment): its own stage only, as Tiny Hat's.
+    eos = easyos_trees(before)
+    own_stage = own_stage + easyos_stage(eos)
+    own_only = tinyhat or bool(eos)
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
     if mageia:
@@ -2284,6 +2354,11 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if tinyhat:
         for p in tinyhat_missing(before, th_arch):
             real.setdefault("not in the source's record (Tiny Hat's ESP, TINYHAT and THDATA)", []).append(p)
+    if eos:
+        for p in easyos_missing(before, eos):
+            real.setdefault("not in the source's record (EasyOS's kernel, initrd, sfs and Limine on the FAT)", []).append(p)
+        for p in easyos_tempwork(after, eos):
+            real.setdefault("not an empty directory in the restored record (EasyOS's .session/tempwork, which load restores empty)", []).append(p)
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
@@ -2292,7 +2367,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -2306,7 +2381,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -2406,6 +2481,10 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         held = [p for p in before if p.startswith(("run/tinyhat/", "persist/"))]
         print(f"Tiny Hat: no boot-stage excuse but load's log{' and a boot' + chr(39) + 's churn (--tinyhat-booted)' if th_booted else ''}: "
               f"{len(held)} paths of the ESP, TINYHAT and THDATA held to the source's")
+    if eos:
+        held = [p for p in before if p.startswith(tuple(f"{w}/" for w, _ in eos) + (EASYOS_ESP + "/",))]
+        print(f"EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork: {len(held)} paths of the FAT and the working "
+              f"partition ({', '.join(f'{w}/{d}' for w, d in eos)}: kernel, initrd, sfs, the session's upper) held to the source's")
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")

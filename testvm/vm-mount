@@ -114,6 +114,19 @@
 # directories are home's .steamos/offload); vm-chroot puts them together.
 # VM_MOUNT_STEAMOS_SLOT=A or B: / is that slot instead, for a booted slot
 # that isn't the selected one.
+# EasyOS (docs/design/easyos.md: easyos), found by a FAT partition of an MBR
+# disk whose limine.conf names wkg_uuid=UUID, UUID an ext4 partition of the
+# same disk: there is no root filesystem (/ is an overlay the initrd makes of
+# the sfs and the working directory's .session/session1), so MOUNTPOINT gets
+# a read-only tmpfs (dated 1970) with the ext4 at mnt/NAME and the FAT at
+# run/easyos/esp: the tree bko-holt's dump lists (mount_easyos below).  NAME
+# is VM_MOUNT_EASYOS_WKG, the kernel name the running EasyOS gives the
+# partition and its dump's tree has (ht1.sh reads it off the source's dump),
+# default nvme0n1p2 (the easyos guest's NVMe disk).  With --ro an ext4 whose
+# journal needs recovery (EasyOS's poweroff may leave it so) is read through
+# a throwaway snapshot where the kernel replays it, as Tiny Hat's XFS: the
+# true state, the image never written.  VM_MOUNT_EASYOS_ESP_OPTS: more mount
+# options for the FAT (as Tiny Hat's).  vm-chroot refuses it: no root.
 #
 # / may be a partition, a logical volume, a btrfs subvolume, or a ZFS dataset.  A ZFS pool is
 # imported from the image's partition only, under a temporary name (so it
@@ -1274,6 +1287,53 @@ mount_tinyhat() {
         { undo; die "Tiny Hat: TINYHAT ($tinyhat_boot) holds no tinyhat/root.sfs"; }
 }
 
+# EasyOS (above): a vfat partition of a dos-labelled disk whose limine.conf
+# (looked at read-only first) has wkg_uuid=UUID and wkg_dir=DIR, UUID the
+# ext4 of another partition of that disk.  Its tree on a read-only tmpfs:
+# the ext4 at mnt/NAME (VM_MOUNT_EASYOS_WKG, default nvme0n1p2), the FAT at
+# run/easyos/esp.  Sets easyos_wkg (the ext4's device).
+easyos_wkg=""
+mount_easyos() {
+    local p disk tmp conf u d="" esp="" q name=${VM_MOUNT_EASYOS_WKG:-nvme0n1p2} o=${VM_MOUNT_EASYOS_ESP_OPTS:-} dev
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-easyos.XXXXXX")
+    for p in "${parts[@]}"; do
+        [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == vfat ]] || continue
+        disk=$(lsblk -dno PKNAME "$p" 2>/dev/null || true)
+        [[ -n $disk && $(blkid -p -s PTTYPE -o value "/dev/$disk" 2>/dev/null || true) == dos ]] || continue
+        ro=yes try_mount "$p" "$tmp" "" || continue
+        conf=""; [[ -f $tmp/limine.conf ]] && conf=$(grep -o 'wkg_uuid=[^ ]*\|wkg_dir=[^ ]*' "$tmp/limine.conf" | head -n 2 || true)
+        umount "$tmp"
+        u=$(sed -n 's/^wkg_uuid=//p' <<<"$conf" | tr -d '"') d=$(sed -n 's/^wkg_dir=//p' <<<"$conf" | tr -d '"')
+        [[ -n $u ]] || continue
+        for q in "${parts[@]}"; do
+            [[ $(lsblk -dno PKNAME "$q" 2>/dev/null || true) == "$disk" && $(blkid -s TYPE -o value "$q" 2>/dev/null || true) == ext4 &&
+               $(blkid -s UUID -o value "$q" 2>/dev/null || true) == "$u" ]] || continue
+            [[ -z $easyos_wkg ]] || { rmdir "$tmp"; undo; die "EasyOS: two ext4 of UUID $u on $disk"; }
+            easyos_wkg=$q
+        done
+        [[ -z $easyos_wkg ]] || { esp=$p; break; }
+    done
+    rmdir "$tmp"
+    [[ -n $easyos_wkg ]] || return 1
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { undo; die "EasyOS: VM_MOUNT_EASYOS_WKG: not a kernel name: $name"; }
+    [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "EasyOS: VM_MOUNT_EASYOS_ESP_OPTS: not mount options: $o"; }
+    mount -t tmpfs -o mode=0755,size=1m vm-mount-easyos "$mp" || { undo; die "EasyOS: could not mount a tmpfs at $mp"; }
+    mkdir -p "$mp/mnt/$name" "$mp/run/easyos/esp"
+    touch -d @0 "$mp" "$mp/mnt" "$mp/mnt/$name" "$mp/run" "$mp/run/easyos" "$mp/run/easyos/esp"
+    mount -o remount,ro "$mp"
+    dev=$easyos_wkg
+    if [[ $ro == yes ]] && dumpe2fs -h "$dev" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+        # (The snapshot is Tiny Hat's helper's: a dm snapshot of the partition, vm-umount's "cow".)
+        dev=$(xfs_replay_snapshot "$easyos_wkg") || { undo; die "EasyOS: could not make a throwaway snapshot of $easyos_wkg"; }
+        echo "vm-mount: EasyOS: $easyos_wkg's ext4 journal needs recovery: replayed into a throwaway snapshot ($dev), the image untouched" >&2
+        mount -t ext4 -o ro "$dev" "$mp/mnt/$name" || { undo; die "EasyOS: could not mount $easyos_wkg (its snapshot $dev, journal replayed) at /mnt/$name"; }
+    else
+        mount_fs "$dev" "$mp/mnt/$name" "" || { undo; die "EasyOS: could not mount $easyos_wkg at /mnt/$name"; }
+    fi
+    [[ -n $d && -f $mp/mnt/$name/${d%/}/initrd ]] || { undo; die "EasyOS: the working partition ($easyos_wkg) holds no ${d:-?}/initrd"; }
+    mount_fs "$esp" "$mp/run/easyos/esp" "$o" || { undo; die "EasyOS: could not mount the FAT ($esp) at /run/easyos/esp"; }
+}
+
 # KDE Linux (above): no partition holds an fstab.  The root is what gpt-auto
 # finds: the btrfs on the root-x86-64 partition, or on the LUKS volume in it
 # (open_luks's vm-mount-PID-PARTITION).  Looked at read-only first, so a
@@ -1422,6 +1482,7 @@ if [[ -z $root && -n $tinyhat ]]; then
     mount_tinyhat
     root=$tinyhat_boot
 fi
+if [[ -z $root ]] && mount_easyos; then root=$easyos_wkg; fi
 # (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
 [[ -n $root ]] || { mount_abroot && root=$abroot_root; }
 if [[ -z $root ]] && mount_gnomeos; then root=$gnomeos_root; fi
@@ -1521,13 +1582,14 @@ if command -v zpool >/dev/null; then
 fi
 
 # The guest's other filesystems, parents before children.
-[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $gnomeos_root || -n $steamos || -n $tinyhat ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $gnomeos_root || -n $steamos || -n $tinyhat || -n $easyos_wkg ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
 [[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
 [[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
 [[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
 [[ -z $gnomeos_root ]] || fstab_file=/dev/null       # mount_gnomeos did: GNOME OS has no fstab
 [[ -z $steamos ]] || fstab_file=/dev/null            # mount_steamos did: its fstab names by-partsets links only
 [[ -z $tinyhat ]] || fstab_file=/dev/null            # mount_tinyhat did: Tiny Hat's fstab is comments only
+[[ -z $easyos_wkg ]] || fstab_file=/dev/null         # mount_easyos did: EasyOS's fstab is the session's, not of these
 # The spec fstab gives /: whatever else it names is on the root's device,
 # whatever resolve makes of the name (Guix's installer names every
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
@@ -1674,3 +1736,4 @@ fi
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"
 [[ -z $tinyhat ]] || echo "Tiny Hat: no root filesystem (/ is an overlay of TINYHAT's tinyhat/root.sfs and THDATA's root-*/upper); its three partitions at /run/tinyhat/esp, /run/tinyhat/boot and /persist on a read-only tmpfs"
+[[ -z $easyos_wkg ]] || echo "EasyOS: no root filesystem (/ is an overlay of the sfs and the working directory's .session/session1); the working partition at /mnt/${VM_MOUNT_EASYOS_WKG:-nvme0n1p2} and the FAT at /run/easyos/esp on a read-only tmpfs"

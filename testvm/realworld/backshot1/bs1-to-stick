@@ -32,7 +32,7 @@ stick_cleanup() {
     [[ -n $stick_kt ]] || return 0
     # Never rm -r: $stick_kt/mnt may still be the stick.
     if [[ -n $stick_own ]]; then umount "$stick_kt/mnt" 2>/dev/null; rmdir "$stick_kt/mnt" 2>/dev/null; fi
-    rm -f "$stick_kt/keys" "$stick_kt/want" "$stick_kt/host"
+    rm -f "$stick_kt/keys" "$stick_kt/want" "$stick_kt/host" "$stick_kt/env"
     rmdir "$stick_kt" 2>/dev/null
     stick_kt=''
 }
@@ -90,6 +90,7 @@ check_stick_keys() {
             why+=("backotter/ssh_host_ed25519_key isn't the host key the controller pins (the drive's backshot1/keys/ssh_host_ed25519_key)")
         fi
     fi
+    boot_env_block >"$kt/env" && same_bytes "$kt/env" "$cfg/boot.env" && boot_env_ok=1
     if [[ -n $stick_own ]]; then
         umount "$kt/mnt" || die "can't unmount $config"
         rmdir "$kt/mnt"
@@ -103,6 +104,86 @@ check_stick_keys() {
         die "the stick would boot with SSH off, so BootNext is left alone.  A reflashed stick needs its keys again: $fix"
     fi
     say "the stick's BACKOTTER ($config) has the SSH keys"
+}
+
+# The Linux stick's own boot default (docs/design/boot-menu.md, "Headless
+# boxes" item 2).  Since its menu became the short one (2026-12-11) a release
+# image's GRUB waits for a key; before, it booted entry 0, "BackOtter
+# rescue" (bko-rescue), after 10 s, and the controller's 7-min wait relies on
+# that.  backotter/boot.env names it again, by its new path, with the old
+# 10 s: GRUB's 1024-byte environment block, byte for byte as `bko-holt stick
+# --boot-default advanced>bko-rescue` writes it (holt/src/stick/boot.rs,
+# env_block), which can't run here: it writes only the stick the running
+# system was started from.  The id is one of the harmless five GRUB takes
+# (boot.rs BOOT_DEFAULTS, make-img.sh's regexp): the menu, which writes
+# nothing without a person.  It stays on the stick after the run, as the
+# old image's timeout did; `bko-holt stick --boot-default none`, from the
+# stick, removes it.  An older image never reads it.
+BOOT_ID='advanced>bko-rescue'
+BOOT_TIMEOUT=10
+boot_env_block() {
+    local s=$'# GRUB Environment Block\n'"bko_default=$BOOT_ID"$'\n'"bko_timeout=$BOOT_TIMEOUT"$'\n'
+    printf '%s' "$s"
+    printf "%$((1024 - ${#s}))s" '' | tr ' ' '#'
+}
+# same_bytes A B: whether files A and B hold the same bytes (by cmp, from
+# diffutils; else by bash, after their sizes, for a system without it).
+same_bytes() {
+    [[ -f $1 && -f $2 ]] || return 1
+    if command -v cmp >/dev/null; then cmp -s "$1" "$2"; return; fi
+    [[ $(wc -c <"$1") -eq $(wc -c <"$2") && "$(cat "$1")" == "$(cat "$2")" ]] 2>/dev/null
+}
+# check_stick_keys sets it when the stick's boot.env is the block already.
+boot_env_ok=''
+
+# set_stick_boot_env: writes backotter/boot.env on $config unless it holds
+# the block already: as boot.rs writes it (boot.env.new, synced, renamed,
+# synced, on a `flush` mount), then read back from a read-only mount.
+# Where a desktop has BACKOTTER mounted, there.  Before any boot variable
+# changes: on any failure BootNext is left alone.
+set_stick_boot_env() {
+    local kt m dir
+    if [[ -n $boot_env_ok ]]; then
+        say "the stick's BACKOTTER ($config) boots $BOOT_ID after $BOOT_TIMEOUT s by itself already (backotter/boot.env)"
+        return 0
+    fi
+    kt=$(mktemp -d) || die "can't make a temporary directory"
+    stick_kt=$kt
+    trap stick_cleanup EXIT
+    boot_env_block >"$kt/env" || die "can't make backotter/boot.env in $kt"
+    m=$(findmnt -rno TARGET -S "$config" 2>/dev/null | head -n 1)
+    if [[ -n $m ]]; then
+        dir=$(printf '%b' "$m")
+        say "the stick's BACKOTTER ($config) is mounted at $dir already: writing backotter/boot.env there"
+    else
+        mkdir "$kt/mnt" || die "can't make a mount point in $kt"
+        stick_own=1
+        mount -t vfat -o flush,nosuid,nodev,noexec "$config" "$kt/mnt" ||
+            die "can't mount $config, the stick's BACKOTTER partition, to write backotter/boot.env: BootNext is left alone"
+        dir=$kt/mnt
+    fi
+    [[ -d $dir/backotter ]] || die "$config has no backotter/ directory: BootNext is left alone"
+    rm -f "$dir/backotter/boot.env.new"
+    if ! { cp "$kt/env" "$dir/backotter/boot.env.new" && sync &&
+           mv -f "$dir/backotter/boot.env.new" "$dir/backotter/boot.env" && sync; }; then
+        rm -f "$dir/backotter/boot.env.new"
+        die "can't write backotter/boot.env on $config (the stick would wait at its menu): BootNext is left alone"
+    fi
+    if [[ -n $stick_own ]]; then
+        umount "$kt/mnt" || die "can't unmount $config"
+        mount -t vfat -o ro,nosuid,nodev,noexec "$config" "$kt/mnt" ||
+            die "can't mount $config again to read backotter/boot.env back: BootNext is left alone"
+    fi
+    same_bytes "$kt/env" "$dir/backotter/boot.env" ||
+        die "backotter/boot.env on $config, read back, isn't what was written (the stick may be failing): BootNext is left alone"
+    if [[ -n $stick_own ]]; then
+        umount "$kt/mnt" || die "can't unmount $config"
+        rmdir "$kt/mnt"
+        stick_own=''
+    fi
+    stick_cleanup
+    trap - EXIT
+    say "the stick's BACKOTTER ($config) now boots $BOOT_ID after $BOOT_TIMEOUT s by itself (backotter/boot.env)"
 }
 
 # FreeBSD (docs/design/freebsd-bs1.md): the same, by base efibootmgr, on the
@@ -259,6 +340,7 @@ internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
 [[ $disk != "$internal" ]] || die "the stick can't be the internal disk"
 
 check_stick_keys
+set_stick_boot_env
 
 esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
 [[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP"

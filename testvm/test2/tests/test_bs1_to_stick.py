@@ -34,6 +34,34 @@ if os.geteuid() == 0:
 
 TESTS = Path(__file__).resolve().parent
 BS1 = TESTS.parent.parent / "realworld" / "backshot1"
+REPO = TESTS.parents[2]
+
+
+def boot_rs():
+    """holt/src/stick/boot.rs's BOOT_DEFAULTS, ENV_HEADER and ENV_BLOCK_BYTES, read from it, so
+    bs1-to-stick's boot.env is checked against what `bko-holt stick --boot-default` writes."""
+    text = (REPO / "holt" / "src" / "stick" / "boot.rs").read_text()
+    ids = re.search(r"pub const BOOT_DEFAULTS: &\[&str\] = &\[(.*?)\];", text, re.S).group(1)
+    header = re.search(r'pub const ENV_HEADER: &str = "(.*?)";', text).group(1).replace("\\n", "\n")
+    size = int(re.search(r"pub const ENV_BLOCK_BYTES: usize = (\d+);", text).group(1))
+    return re.findall(r'"([^"]+)"', ids), header, size
+
+
+def grub_envblk(b):
+    """GRUB's environment block B, as grub-editenv and load_env read it: its variables, or
+    AssertionError.  Header first, then NAME=VALUE lines, then '#' to the block's end."""
+    _, header, size = boot_rs()
+    assert len(b) == size, f"{len(b)} bytes, not {size}"
+    assert b.startswith(header.encode()), "no GRUB header"
+    body = b[len(header):].decode("ascii")
+    lines, pad = body.rsplit("\n", 1)
+    assert pad == "#" * len(pad), f"padding isn't all '#': {pad[:20]!r}"
+    env = {}
+    for ln in lines.split("\n"):
+        name, _, value = ln.partition("=")
+        assert name and _ and value == value.rstrip() and "\\" not in value, f"bad line {ln!r}"
+        env[name] = value
+    return env
 
 
 def newest_bash():
@@ -155,11 +183,20 @@ case "$*" in
 esac
 exit 0
 """)
+        # A read-write mount of BACKOTTER is copied back at its umount (the
+        # stick keeps what was written); rw-mount-fails fails only those, and
+        # corrupt-readback spoils boot.env on every read-only one.
         exe(b / "mount", f"""#!/bin/sh
 echo "mount $*" >>{t}/mounts
 for a; do dev=$tgt; tgt=$a; done
+case "$*" in *"-o ro,"*) rw= ;; *) rw=1 ;; esac
 case $dev in
-/dev/sdz3) [ ! -e {t}/mount-fails ] || exit 32; cp -R {t}/backotter-part/. "$tgt"/ ;;
+/dev/sdz3) [ ! -e {t}/mount-fails ] || exit 32
+    [ -z "$rw" ] || [ ! -e {t}/rw-mount-fails ] || exit 32
+    cp -R {t}/backotter-part/. "$tgt"/
+    [ -z "$rw" ] || echo "$tgt" >{t}/rw-at
+    [ -n "$rw" ] || [ ! -e {t}/corrupt-readback ] || [ ! -e "$tgt/backotter/boot.env" ] ||
+        printf x >>"$tgt/backotter/boot.env" ;;
 /dev/sdz2) mkdir -p "$tgt/EFI/BOOT" && : >"$tgt/EFI/BOOT/BOOTX64.EFI" ;;
 *) exit 32 ;;
 esac
@@ -168,6 +205,9 @@ esac
 echo "umount $*" >>{t}/mounts
 # Busy, the first time only.
 if [ -e {t}/umount-fails-once ]; then rm {t}/umount-fails-once; exit 32; fi
+if [ -e {t}/rw-at ] && [ "$(cat {t}/rw-at)" = "$1" ]; then
+    rm -rf {t}/backotter-part && mkdir {t}/backotter-part && cp -R "$1"/. {t}/backotter-part/ && rm {t}/rw-at
+fi
 find "$1" -mindepth 1 -delete
 """)
         exe(b / "python3", f"""#!/bin/sh
@@ -253,6 +293,83 @@ class ToStick(StickFakes):
         self.assertIn("--create --disk /dev/sdz --part 2 --label BKO rescue", calls)
         self.assertIn("--bootnext 0002", calls)
         self.assertIn("rebooting into the stick", r.stdout)
+        self.assert_clean()
+        self.assertEqual(grub_envblk((self.part / "boot.env").read_bytes()),
+                         {"bko_default": "advanced>bko-rescue", "bko_timeout": "10"})
+        self.assertFalse((self.part / "boot.env.new").exists())
+        self.assertIn("now boots advanced>bko-rescue after 10 s by itself", r.stdout)
+        # Keys read-only; boot.env on a flush mount; read back read-only.
+        self.assertEqual([m.split(" /dev/")[0] for m in self.mounts() if m.startswith("mount ") and "/dev/sdz3" in m],
+                         ["mount -t vfat -o ro,nosuid,nodev,noexec",
+                          "mount -t vfat -o flush,nosuid,nodev,noexec",
+                          "mount -t vfat -o ro,nosuid,nodev,noexec"])
+
+    # The stick's boot default (boot-menu.md, "Headless boxes"): a release
+    # image's menu waits for a key, and to-stick's 7-min wait needs it to boot
+    # the rescue menu by itself, as entry 0 did after 10 s before 2026-12-11.
+    def test_boot_env_is_what_bko_holt_writes(self):
+        """The id is one GRUB takes (boot.rs and make-img.sh's regexp agree), the timeout in
+        1..3600, and the bytes boot.rs's env_block gives for them."""
+        ids, header, size = boot_rs()
+        self.stick_keys()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b = (self.part / "boot.env").read_bytes()
+        env = grub_envblk(b)
+        self.assertIn(env["bko_default"], ids)
+        mk = (REPO / "stick" / "make-img.sh").read_text()
+        self.assertIn("|" + env["bko_default"] + "|", "|" + re.search(r"regexp '\^\((.*?)\)\$'", mk).group(1) + "|")
+        self.assertTrue(1 <= int(env["bko_timeout"]) <= 3600)
+        want = f"{header}bko_default={env['bko_default']}\nbko_timeout={env['bko_timeout']}\n".encode()
+        self.assertEqual(b, want.ljust(size, b"#"))
+
+    def test_boot_env_already_there_is_left_alone(self):
+        self.stick_keys()
+        self.run_it()
+        before = (self.part / "boot.env").read_bytes()
+        (self.t / "mounts").unlink()
+        if self.reboots():
+            (self.t / "reboot.log").unlink()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("by itself already", r.stdout)
+        self.assertEqual((self.part / "boot.env").read_bytes(), before)
+        self.assertEqual([m.split(" /dev/")[0] for m in self.mounts() if "/dev/sdz3" in m],
+                         ["mount -t vfat -o ro,nosuid,nodev,noexec"], self.mounts())
+        self.assert_clean()
+
+    def test_another_boot_env_is_replaced(self):
+        self.stick_keys()
+        (self.part / "boot.env").write_bytes(
+            b"# GRUB Environment Block\nbko_default=bko-restore-ram\nbko_timeout=1\n".ljust(1024, b"#"))
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(grub_envblk((self.part / "boot.env").read_bytes())["bko_default"], "advanced>bko-rescue")
+        self.assert_clean()
+
+    def test_no_keys_writes_no_boot_env(self):
+        self.stick_keys(auth=False, host=False)
+        r = self.run_it()
+        self.assert_stopped(r, "no backotter/authorized_keys")
+        self.assertFalse((self.part / "boot.env").exists())
+
+    def test_boot_env_mount_failure_stops_before_efibootmgr(self):
+        self.stick_keys()
+        (self.t / "rw-mount-fails").touch()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("to write backotter/boot.env: BootNext is left alone", r.stdout)
+        self.assertEqual(self.efi_calls(), "")
+        self.assertEqual(self.reboots(), "")
+        self.assert_clean()
+
+    def test_boot_env_read_back_differs_stops(self):
+        self.stick_keys()
+        (self.t / "corrupt-readback").touch()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("read back, isn't what was written", r.stdout)
+        self.assertEqual(self.efi_calls(), "")
         self.assert_clean()
 
     def test_two_sticks_stop_naming_both(self):
@@ -349,6 +466,9 @@ class ToStick(StickFakes):
         self.assertFalse([m for m in self.mounts() if "sdz3" in m or str(at) in m], self.mounts())
         self.assertTrue((at / "backotter" / "authorized_keys").exists(), "the desktop's mount was touched")
         self.assertIn("--bootnext 0002", self.efi_calls())
+        self.assertIn("writing backotter/boot.env there", r.stdout)
+        self.assertEqual(grub_envblk((at / "backotter" / "boot.env").read_bytes())["bko_default"],
+                         "advanced>bko-rescue")
         self.assert_no_temp()
 
     def test_desktop_mounted_stick_without_keys_stops(self):

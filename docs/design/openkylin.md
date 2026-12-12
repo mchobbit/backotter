@@ -1,74 +1,408 @@
 # openKylin: bootstrap install on the A100, then BackShot1
 
-Status (2026-12-11): research only. Nothing downloaded, no scripts written, no
-rehearsal run, the A100 untouched.
+Status (2026-12-12): scripts written, not rehearsed. The installer was
+audited against the real ISO (below). Nothing has run in QEMU, and the A100
+is untouched.
 
 ## Goal
 
 Install openKylin's current release on the Thinkpad (A100) by bootstrap, then
-run BackShot1. Layout: the installer's default, with its encryption option.
-Secure Boot off.
+run BackShot1. Layout: the installer's default full-disk install, with its
+encryption option. Secure Boot off.
 
-Files to add, modelled on the Kubuntu ones (docs/design/kubuntu.md):
+Files:
 
-- `testvm/realworld/openkylin-bootstrap.sh` (`SERIAL ISO KEYS_DIR HOSTNAME`,
-  the same disk-serial safety checks)
-- `testvm/realworld/openkylin-bootstrap-qemu.sh`
+- `testvm/realworld/openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME`
+  (the same disk-serial safety checks as kubuntu-bootstrap.sh)
+- `testvm/realworld/openkylin-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`
 - `testvm/test2/tests/test_openkylin_bootstrap.py`
-- one row of its own in docs/design/bs1-all.md
+- later, at the gate's end: the row in docs/design/bs1-all.md
 
 ## Release and ISO
 
 - openKylin 3.0 SP1, released 2026-11-12.
-- `openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso`, 7.1 GiB.
-- Mirrors:
-  <https://cdimage.debian.org/mirror/openkylin.top/releases/3.0-SP1/> and
-  <https://mirror.sjtu.edu.cn/openkylin-cdimage/3.0-SP1/>.
-- The vendor's download page (<https://www.openkylin.top/downloads/index-en.html>)
-  gives MD5 `953b174011791d3c97540d8d7b87806a` for the x86 SP1 image. No SHA256
-  and no signature were found. The script should check the MD5, then pin the
-  SHA256 computed from the verified file.
+- `openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso`, 7,640,821,760 bytes, on
+  Chopin in `/bkoscratch/rebuild-inputs/openkylin3sp1/`.
+- MD5 `953b174011791d3c97540d8d7b87806a` (the vendor's download page; no
+  SHA256 and no signature published). The file matches it. The script pins
+  its SHA256, `637d7ea4755b8aaa9315ed6f0e1423e5635f3834971f1dc27c6d4e6b0e6015f0`.
+- `.disk/info`: `openKylin "Huanghe" - Build amd64 LIVE Binary 20261110-21:13`.
+
+### The 4 GiB trap
+
+The ISO is made with `genisoimage -allow-limited-size -iso-level 3`
+(`.disk/genisoimage_params.txt`), with no UDF. `/casper/filesystem.squashfs`
+is 7,475,769,344 bytes, past ISO 9660's 4 GiB. Its directory record keeps
+the size modulo 2^32: 3,180,802,048. A loop mount of the ISO shows that cut
+size, and squashfs refuses the file. The bytes are contiguous from 2048-byte
+block 22424 (3,650,278 blocks). Their SHA256,
+`b4fef625579eb5e4334c977926f49b7e545629907fb9cef0675680e57f986b8a`, matches
+the ISO's own `SHA256SUMS`.
+
+casper in the ISO's initrd (1.445-ok11.6) does nothing about it:
+`scripts/casper-helpers` `setup_loop` (lines 128-170) loop-mounts the file
+as isofs shows it, with an offset but no size limit, and the kernel's
+isofs.ko looks stock. How the ISO's own live session gets a whole squashfs
+was not found. The bootstrap doesn't depend on it: it copies the bytes
+itself (below).
 
 ## Installer
 
-`kylin-os-installer`, <https://gitee.com/openkylin/kylin-os-installer>, branch
-`openkylin/huanghe` (newest; changelog 0.2.2-0k1.19). The Qt GUI is a front
-end: the work is done by shell scripts (`scripts/prepare/`, `scripts/in_chroot/`,
-`scripts/after/`) that read `/tmp/ky-installer.cfg`. So it can be run headless,
-or replayed. The driver that sequences the hooks was not read.
+`kylin-os-installer` 0.2.2-0k1.19 (`/usr/bin/kylin-os-installer`, plugins
+`/usr/lib/libKPartition.so.1`, `libPluginService.so.1`). `kylin-installer`
+2.0.2.1 is a different package (the package manager's front end), not the
+OS installer. The live session starts it through
+`kylin-os-installer.service`, `data/start-kylin-os-installer` and the
+autostart entry `/usr/bin/kylin-os-installer-live`, which runs
+`sudo /usr/lib/udisks2/udisks2-inhibit /usr/bin/kylin-os-installer`.
 
-Everything below comes from that branch's source, read over the web. It is NOT
-yet checked against the scripts on the SP1 ISO; do that first.
+Paths below are under `/usr/share/kylin-os-installer/scripts/` in the
+squashfs, unless they say otherwise. Line numbers are the ISO's.
 
-## Default layout, UEFI, encrypted (`encrypty=true`)
+### The driver
 
-| Part | Size | Contents |
+The GUI edits the preseeded `/var/log/installer/ky-installer.cfg` with
+QSettings (a copy of `../ky-installer.cfg`), then runs `/bin/bash z.sh` in
+the scripts directory (libPluginService's strings). z.sh:
+
+- `do_copy_config` (z.sh:14-57): not an automatic install, so
+  `cp /var/log/installer/ky-installer.cfg /tmp` (:51).
+- `do_os_prober` (:705-714, run at :818): `dmsetup remove` of every
+  device-mapper device.
+- `do_select_disk` (:716): only for `automatic` or `ple-mode|test-mode` on
+  the command line.
+- `do_prepare` (:102): `run_scripts_dir prepare`. `run_scripts_dir`
+  (utils:700-711) *sources* each executable file of the directory, in glob
+  order, in z.sh's shell (`set -e`, `set -o pipefail`).
+- `do_run_target` (:212-223): copies `utils` and `/tmp/ky-installer.cfg` to
+  the new root's `/tmp`, `k.sh` and `in_chroot/` to `/tmp/k-i/`, then
+  `chroot $new_root bash /tmp/k-i/k.sh`. k.sh runs
+  `run_scripts_dir /tmp/k-i/in_chroot` (k.sh:100).
+- `do_after` (:226): `run_scripts_dir after`.
+- Then `do_cdrom_post_actions` (`/cdrom/.kylin-post-actions` in the new
+  root), `do_update_installer` (no `/cdrom/patches`), `do_apps_third` (no
+  `/cdrom/apps-third`), `do_copy_overlay_data_backup_deploy` (:332-339:
+  rsync `ovl-<root deployment>` to `ovl-<backup deployment>`),
+  `do_chown_sysroot_permissions` (:342-349: `chattr +i` on the
+  deployments), `do_copy_log` (:429-448: `/var/log/installer` to the new
+  root, then `sed -i` deletes the `password` and `encryptyPWD` lines of that
+  copy), `INSTALL_SUCCESS`, fstab and lsb-release to `/target/etc`
+  (:893-898), `umount_all` (lazy), `do_finished` (touches
+  `/tmp/z-finished-install`).
+
+### What the GUI writes
+
+From libKPartition and libPluginService (disassembled; the strings and the
+`KServer::WriteSettingToIni` calls):
+
+- "Full install" (`MainPartFrame::writeSettingIni`, button 0): `devpath`,
+  `automatic-installation=1`, `factory-backup` (the checkbox; off).
+- `FullPartitionFrame::setEncryptyToDisk`: `[Encrypty]` `encrypty`,
+  `TPMEncrypt`. The full-disk page has the "Full disk encryption" checkbox.
+  The passphrase goes in as `encryptyPWD=@ByteArray(...)`.
+- `FullPartitionFrame::initUI` reads `/var/log/installer/os-prober.log` and
+  writes `virtual-machine=true` when it says so. That line comes from
+  `data/os-prober:349-352` (`systemd-detect-virt`).
+- `clickNextButton`: `data-customize-size` (`false` by default).
+- The user pages: `username`, `password=@ByteArray(...)`, `hostname`,
+  `autologin`, `language`, `timezone`.
+- Never written by the GUI, so the seed's values stay: `lvm=false`,
+  `enable-swapfile=false`, `disk-custom=false`, `data-device=` (empty),
+  `data-unformat=false`, `oem-config=false`, `edition=default`.
+
+utils reads them: `get_value` greps `^key=` (utils:15-20) and
+`get_value_bytearray` strips `@ByteArray(` and the last `)` (utils:22-34);
+`isluks_lvm` is `encrypty` (:694), `tpm` `TPMEncrypt` (:696), `lvm` (:698);
+`is_efi` comes from archdetect, `amd64/efi` (:573-620); `virtual_machine`
+from `virtual-machine` (:622); `is_swapfile` from `kyswapfile` on the
+command line or `enable-swapfile` (:625-632).
+
+### prepare/, in order
+
+- `00umount`: `sudo -u $(id -un 1000) gsettings set
+  org.ukui.flash-disk.autoload ifautoload false`; `swapoff -a`; unmount
+  `/media`, `/target`, `/var/lib/os-prober`; `delete_lvm` on `devpath`.
+- `10partition` (BIOS) returns on EFI; `10partition-custom` and
+  `10partition-efi-custom` return (`disk-custom` false).
+- `10partition-efi` runs (automatic-installation 1, EFI). It sources
+  `autopart-efi.sh` (:20) for the sizes, then: `parted -s disk mktable gpt`
+  (:31); `mkpart "EFI" fat32 1MiB 513MiB` (:37); `mkpart "boot" ext4`
+  513-2561 MiB (:42); `mkpart "SYSROOT" ext4 2561MiB 100%` (:49, with
+  encryption, TPM or LVM). Encryption, no data disk (:53-151):
+  `set 1 esp on`, `partprobe`, `disk=${disk}p` for an NVMe or a name ending
+  in a digit (:58-62), `modprobe sm4_generic || true` (:64), then:
+  - `grep -q sm4 /proc/crypto`: `echo "${PASSWORD}" | cryptsetup -c
+    sm4-xts-plain64 -h sha256 -s 256 luksFormat "${disk}"3 -q`, else
+    `-c aes-xts-plain64 -h sha256 -s 512` (:118-122);
+  - `echo "${PASSWORD}" | cryptsetup luksOpen "${disk}"3
+    "${disk##*/}"3_crypt` (:123), so `nvme0n1p3_crypt`;
+  - `echo "${disk##*/}3_crypt PARTUUID=${root_uuid} none luks"
+    >/etc/crypttab` (:126; the live root's, copied later);
+  - `pvcreate -ffy`, `vgcreate kylin-vg`, `lvcreate --wipesignatures n -L
+    root_size -n root` (:127-129); bare metal: `-L data_size -n data`
+    (:140), `-L backup_size -n backup` (:144), `-l 100%free -n swap`
+    (:145). A VM gets data and swap only (:131-138).
+- `12mkfs-log`: progress text.
+- `13mount-target` (EFI branch :144-258): `mkfs.vfat -n ESP` p1 (:39-46),
+  `mkfs.ext4 -Fq -L SYSBOOT` p2 (:54-61), `-L SYSROOT` root (:216),
+  `-L KYLIN-BACKUP` backup (:220), `-L DATA` data (:226), `mkswap -L SWAP`
+  and `swapon` (:229-232), root on `/target` (:235), the part-* keys into
+  the config (:249-256). `13mount-target-custom`, `-savedata` and
+  `15custom-parted-ui` return.
+- `16copy-basic-filesystem`: rsync `/cdrom/casper/filesystem.squashfs` to
+  `/target/sqfs/data`, mount it, rsync its `sysroot/` (an ostree repo) to
+  `/target` (:306-316); `/boot` (:343-345); `ostree admin deploy` of the
+  ref in `/etc/ostree-release` with `--karg=root=UUID=<root> rw` (:357),
+  `ostree admin pin 0` (:360), a second deploy with `--retain` (:362); the
+  new root is the second deployment, rbound at `/kylin-sysroot` (:379-381);
+  `/rofs/boot/config-*` (:399); ESP, data, `/home` and `/root` bound from
+  data (:410-423); kylin's overlay dirs `ostree/pkgs/ovl-<deployment>/
+  {etc,usr,var}-ovl` (:427-438); the deployment's `/var` moved to the root
+  LV's `/var` and bound (:445-448); overlays on the new root's `/etc`,
+  `/usr` and `/var/lib` with upper dirs `etc-lower`, `usr-lower`,
+  `var-lower/lib` (:452-454), so everything later written there lands in
+  kylin's layers; the root LV on the new root's `/sysroot` (:457-463); the
+  backup LV (:476-483); `ostree-version.info` (:486); the live crypttab
+  into the new root's `/etc` (:489-494); kare dirs and the squashfs copy
+  removed (:509-550); the installer's directory copied into the new root
+  (:707-708).
+- `18setup-swapfile` returns (no swap file); `20setup-chroot` binds `/dev`,
+  `/run`, `/cdrom` and mounts devpts, proc, sysfs and efivarfs in the new
+  root; `30mkfs-hw-sde` and `32copy-kylin-os-installer` return.
+
+### in_chroot/ and after/
+
+- `00setup-timezone` (`/etc/timezone`, the localtime link, `hwclock -w`),
+  `03setup-locale`, `05setup-recovery-flag`, `06setup-hostname`
+  (`/etc/hostname`, `127.0.1.1` in `/etc/hosts`), `15setup-sourceslist`
+  (`deb file:/cdrom huanghe main`, `apt-get update`).
+- `18setup-bootloader`: `MODULES=most` to `dep` (:11-12); `apt install -y
+  grub-efi efibootmgr` from the ISO's pool when absent (:46-48);
+  `grub-install` with no arguments (:49): `EFI/openkylin/grubx64.efi`
+  (GRUB_DISTRIBUTOR's first word, lower case), no shim in the pool.
+- `21setup-user`: `useradd -m -s /bin/bash -u 1000`, `chpasswd`, groups
+  adm cdrom sudo dip plugdev users lpadmin sambashare and others.
+- `27generate-fstab`: `genfstab -p -U /sysroot >/etc/fstab` (:29), cdrom
+  lines removed, `/backup` `noauto` (:44-47), `UUID=<data> /data none
+  rw,relatime 0 0` (:55-57), `/data/home` and `/data/root` bound on `/home`
+  and `/root` (:60-65).
+- `30update-initramfs`: `apt purge -y casper`, `update-initramfs -u`
+  (ostree-aware in the commit: the image goes under
+  `/boot/ostree/openkylin-<bootcsum>/`), `update-grub`, then
+  `mv /boot/grub/grub.cfg /boot/loader/grub.cfg` and a link back (:61-62).
+- `99remove-packages`: purges kylin-os-installer, casper,
+  ukui-installer-wayland and ubiquity when installed. `99setup-edu`
+  (edition default is professional), `99setup-oem-service` returns.
+- after/: `15setup-sourceslist`, `21setup-auditmode` (returns),
+  `95install-third-party-packages` (no third-party dir),
+  `96rsetup-sourceslist`.
+- `/.kylin-post-actions` (ISO root): the installed system's apt sources
+  (`archive.build.openkylin.top` huanghe, -security, -updates; main cross
+  pty; the anything and software PPAs), then `mkinitramfs -o
+  /boot/initrd.img-<k>` for each kernel.
+
+### The installed system
+
+An ostree system ("immutable"): the squashfs's `/sysroot` holds a bare repo
+with one commit, ref `openkylin:openkylin/desktop/v3.0sp1/community/general/
+all/release/amd64`, os name `openkylin`. The commit: kernel 7.0.0-4-generic,
+`/usr/etc/default/grub` (`GRUB_CMDLINE_LINUX_DEFAULT="quiet splash
+loglevel=0  systemd.unified_cgroup_hierarchy=1 psi=1"`,
+`GRUB_DISABLE_OS_PROBER=false`), initramfs-tools 0.150ok3.10 (`MODULES=most`
+before 18setup-bootloader, zstd), cryptsetup 2:2.8.4 with
+cryptsetup-initramfs, lvm2, avahi-daemon (enabled), python3, no
+openssh-server, no efibootmgr. The initramfs's `scripts/local` mounts the
+root LV at `/tmproot` and the deployment from `ostree=`; its
+`init-bottom/system-layer` mounts kylin's overlays. `/etc/resolv.conf` is a
+link to `/run/systemd/resolve/resolv.conf`.
+
+### LUKS cipher
+
+The live kernel 7.0.0-4-generic has `CONFIG_CRYPTO_SM4_GENERIC=m` and ships
+`sm4_generic.ko.zst`, so 10partition-efi's `modprobe sm4_generic` puts sm4
+in /proc/crypto: **sm4-xts-plain64, 256-bit key, sha256**, LUKS2
+(cryptsetup 2.8.4's default type; argon2id assumed from its defaults).
+
+## The layout on the A100
+
+The A100's Samsung PM9C1a 512 GB (serial S7XMNF0Y787118) is taken as
+512,110,190,592 bytes (1,000,215,216 sectors; not recorded in our docs, the
+figure the other bootstrap tests use): `fdisk -s` / 1024 = 488,386 MiB.
+MemTotal for 8 GiB of RAM is taken as 7,950,000 kB. The rescue kernel's
+MemTotal is what counts, and the swap moves by 1.2 MiB per MiB of it.
+steamos.md says the A100 has 16 GB: if so, the swap is about 18.7 GiB and
+data that much smaller.
+
+| | MiB | What |
 |---|---|---|
-| p1 | 512 MiB | vfat `ESP`, /boot/efi |
-| p2 | 2048 MiB | ext4 `SYSBOOT`, /boot, not encrypted |
-| p3 | rest | LUKS, then LVM VG `kylin-vg`: LVs root, data, backup, swap |
+| p1 `EFI` | 512 (1-513) | vfat `ESP`, esp flag, /boot/efi |
+| p2 `boot` | 2048 (513-2561) | ext4 `SYSBOOT`, /boot |
+| p3 `SYSROOT` | 485,825 (to the end) | LUKS2 sm4-xts-plain64, `nvme0n1p3_crypt`, PV of `kylin-vg` |
+| LV root | 102,400 | ext4 `SYSROOT`: ostree sysroot, kylin's overlays, /var |
+| LV data | 319,848 (asked 319,845) | ext4 `DATA`: /data, /home, /root |
+| LV backup | 54,268 (asked 54,265) | ext4 `KYLIN-BACKUP`: /backup, noauto |
+| LV swap | 9,292 (100%free; asked 9,316) | swap `SWAP` |
 
-- `cryptsetup -c aes-xts-plain64 -h sha256 -s 512 luksFormat` (an SM4 variant
-  if /proc/crypto lists sm4, so check which the live kernel picks).
-- Mapping name `<disk>3_crypt`; crypttab `<disk>3_crypt PARTUUID=... none luks`.
-  The script writes the live system's /etc/crypttab; how it reaches the target
-  was not found.
-- Sizes (scripts/autopart-efi.sh), `free` = disk minus ESP, /boot, backup, swap:
-  root = 60% of free, 16 GiB to 100 GiB (50% if that passes 100 GiB with free
-  under 200 GiB); backup = disk/9, 16 to 100 GiB; data = free minus root; swap =
-  1.2 x RAM, at most 64000 MiB.
-- `virtual-machine=true` drops the backup volume. The QEMU rehearsal must
-  produce the bare-metal layout.
-- initramfs-tools (`MODULES=dep`, casper purged, `update-initramfs -u`), GRUB;
-  30update-initramfs moves grub.cfg to /boot/loader/grub.cfg and symlinks it.
-  So hands-free unlock is probably bs1-luks family D.
-- Whether the GUI offers the encryption checkbox on the full-disk path was not
-  checked.
+Rules (autopart-efi.sh:59-123): backup = disk/9, 16,384 to 102,400; swap =
+MemTotal kB x 12 / 10240, at most 64,000; free = disk - 512 - 2048 - backup
+- swap; root = 60% of free, at least 16,384, at most 102,400 (50% of free if
+free < 204,800); data = free - root. lvcreate rounds to 4 MiB extents; the
+swap LV is what is left after LUKS2's 16 MiB header and the PV's 1 MiB.
+
+crypttab: `nvme0n1p3_crypt PARTUUID=<p3's> none luks`.
+
+## How the script installs
+
+`openkylin-bootstrap.sh` runs the installer itself: z.sh and all its
+scripts, unchanged, as root in a chroot of the live root, as the GUI runs
+them. In order:
+
+1. Arguments, root, UEFI, the keys, the passphrase's shape
+   (`check_passphrase`: Kubuntu's rules, plus no `\` or `"`, which QSettings
+   escapes, and no leading `-`, which the installer's `echo` would take as
+   an option). The rescue's command line must have none of the mode words
+   the scripts grep for (`cmdline_ok`). SM4 must be in /proc/crypto after
+   `modprobe sm4_generic` (the live root has no modules for the rescue's
+   kernel, so the installer's own modprobe can't load it; without SM4 the
+   volume would be AES). No device-mapper device may be open (do_os_prober
+   removes them all). The ISO's size and SHA256.
+2. The disk by serial: Kubuntu's checks, word for word.
+3. A private tmpfs at `/run/bko-openkylin`. The ISO loop-mounted; its cut
+   squashfs and its `SHA256SUMS` line checked. The squashfs copied once,
+   from block 22424, beside the ISO as
+   `openKylin-Desktop-V3.0-SP1-20261110-x86_64.filesystem.squashfs`
+   (7 GiB on the backup drive), and checked by SHA256 on every run.
+4. The live root: that squashfs under a tmpfs overlay, with `/dev`, `/sys`,
+   a fresh `/proc` with the ISO's "Install openKylin" command line bound
+   over `/proc/cmdline`, `/run`, `/tmp`, `/cdrom` (the ISO, with the whole
+   squashfs bound over its cut file, so 16copy-basic-filesystem copies the
+   real thing), `/rofs` (the squashfs). casper's live user `openkylin` (uid
+   1000), whom 00umount runs gsettings as.
+5. The GUI's config (`gui_cfg`): the seed with the keys above set
+   (`devpath=/dev/nvme0n1`, `automatic-installation=1`, `encrypty=true`,
+   `TPMEncrypt=false`, the user `bko`, `en_US`, `Europe/Paris`, no
+   autologin, no factory backup, `data-customize-size=false`), checked by
+   `cfg_keys_ok`. No `virtual-machine` key: the layout is always the
+   bare-metal one. The secrets reach the file from their files, never from
+   a command line.
+6. Three jobs of its own among the installer's (none holds a secret):
+   `prepare/11zz-bko-scrub` deletes `encryptyPWD` from both copies of the
+   config right after 10partition-efi; `in_chroot/22zz-bko-scrub` deletes
+   `password` from the new root's copy after 21setup-user;
+   `in_chroot/98zz-bko-backshot1` adds BackShot1's sshd, root's key, the
+   fixed host key, `PermitRootLogin prohibit-password`, and enables ssh and
+   avahi-daemon. openssh-server comes from openKylin's archive (the sources
+   `.kylin-post-actions` gives the installed system; lists and debs in the
+   live `/run`). The script checks their places in the glob order.
+7. The erase (Kubuntu's), then `bash z.sh`.
+8. Checks of what it made: parted's table, LUKS2 with the cipher and key
+   size, the passphrase opens it, the LV sizes against `layout_mib`, every
+   file system's type and label, then a read-only view (the root LV, the
+   deployment with `etc-lower` and `usr-lower` over its `/etc` and `/usr`):
+   os-release, hostname, crypttab's line, fstab's mounts, the user, sshd
+   and its config, the host key, root's key on DATA, ssh and avahi enabled.
+   No secret in any file of the root LV (but the ostree objects and the
+   deployments' `/usr`), DATA, /boot, the ESP or backup. The NVRAM entry
+   `\EFI\openkylin\grubx64.efi`, first in BootOrder.
+9. The teardown: swap off, `kylin-vg` deactivated, the mapping closed, the
+   chroot's processes stopped and its mounts gone. Logs (secrets filtered
+   out) in `/var/log/bko-openkylin-install/` on the rescue. It prints
+   `BKO-OPENKYLIN-INSTALL-OK`.
+
+### Where it departs from the GUI
+
+- The two scrub jobs. Without them the installer leaves the disk passphrase
+  and the user's password in the new system's `/var/tmp/ky-installer.cfg`
+  (do_run_target's copy, never deleted; only systemd-tmpfiles' 30-day age
+  cleans it). The user's password was still written there before
+  22zz-bko-scrub deletes the line: its bytes may stay in free blocks of the
+  root LV, inside LUKS. The passphrase never reaches the disk.
+- The BackShot1 job (packages and files the GUI's install doesn't have).
+- No VM test: always the bare-metal layout, so the rehearsal's VM gets the
+  A100's layout, backup LV included.
+- `LC_ALL=C.UTF-8` in the installer's environment, not the live session's
+  `zh_CN` locale (no script on this path parses translated output; the
+  glob order is the same).
+- The installer's side effects on the machine running it: `swapoff -a`,
+  `hwclock -w`, the NVRAM entry, os-prober in update-grub (grub.cfg may list
+  the rescue stick's system, as the GUI's install lists other disks').
+- The jobs' files stay in the new system's copies of the installer's
+  directory and `/var/tmp/k-i/`, beside the installer's own.
+
+## Rehearsal (QEMU, on a KVM host)
+
+```
+testvm/realworld/openkylin-bootstrap-qemu.sh TEST_IMG \
+    /bkoscratch/rebuild-inputs/openkylin3sp1/openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso WORK_DIR [PORT]
+```
+
+Default port 3016. 8 GiB guest, OVMF with Secure Boot supported but off, a
+96 GiB sparse NVMe disk with serial BKOOKYTEST, and a fake mybig512 of 24
+GiB (the ISO and the squashfs's copy). 96 GiB because the root LV must hold
+the ostree repo (14.2 GiB), the transient 7 GiB squashfs copy, the
+deployments and /var: at 96 GiB it gets about 40.9 GiB (the 16 GiB floor
+is too small). About 30 GiB of the NVMe image and 15 GiB of the drive get
+written: `cmp-run.sh --reserve 50 10`, or `DISK_DIR` on a cool disk.
+
+Four boots (details in the script's header): rescue (the install and the
+teardown checks), openkylin (typed; the layout, cipher, LVs, labels,
+mounts, crypttab, packages, user, no leak; whether `/run/ostree-booted`
+exists; then bs1-adopt twice), openkylin-drive (only with family D:
+nothing typed, `UNLOCK=drive`), openkylin-nodrive (typed, `UNLOCK=attended`,
+no leak).
+
+## BackShot1
+
+- bs1-adopt needs nothing new: os-release `ID=openkylin`, apt-get, python3,
+  avahi-daemon are there, sshd and efibootmgr after the install. No hunk
+  in `bs1-*`.
+- bs1-luks: the installer's crypttab line (with the `luks` option) under
+  family D becomes `nvme0n1p3_crypt PARTUUID=<p3> none
+  luks,keyscript=/usr/local/lib/backshot1/unlock-key` (lk_tab_edit; the
+  test runs it). But bs1-luks gives any system with `/run/ostree-booted`
+  family A (bs1-luks:1818, "bko-holt load refuses LUKS there"). openKylin's
+  initramfs is initramfs-tools, which never runs ostree-prepare-root (its
+  systemd unit wants `/etc/initrd-release`), so whether the marker exists
+  on the booted system is open: the rehearsal reports it and branches on
+  the record's family. Family D if it is absent (initramfs-tools), A if it
+  exists.
+- With family D, bs1-luks's `update-initramfs -u -k all` goes through the
+  commit's ostree-aware update-initramfs, which writes under
+  `/boot/ostree/openkylin-<bootcsum>/`; bs1-luks's `lk_current_image` looks
+  at `/boot/initrd.img-<k>` first, which `.kylin-post-actions` made with
+  mkinitramfs and GRUB doesn't boot. The rehearsal checks the initramfs of
+  the BLS entry it booted.
+- **Blocker for backup and restore**: bko-holt's load refuses ostree with
+  LUKS (`holt/src/load/ostree.rs:143`) and with LVM (`:152`, "its devices
+  file is in a deployment's etc"); holt/README.md:178-181 and
+  testvm/realworld/backshot1/README.md:15-16 say the same. This install has
+  both, plus kylin's own overlay layers (`ostree/pkgs/ovl-*`) that stock
+  ostree knows nothing of. The gate's bko-holt step is real work, not a
+  row in `osrel.rs`.
+
+## Open assumptions
+
+- 00umount's `sudo -u openkylin gsettings set ...` runs under z.sh's
+  `set -e` with no session bus; in the GUI's run sudo drops the bus too, so
+  whatever it does there it does here. The rehearsal will say.
+- `genfstab -p -U /sysroot`'s exact lines (fstab_ok checks the mounts, not
+  the bytes).
+- How kylin's boot stacks `etc-lower` and `etc-upper` (the script's view
+  puts `etc-lower` over the deployment's `/etc`).
+- `/run/ostree-booted` on the booted system (above).
+- GRUB's NVRAM entry name and path (`\EFI\openkylin\grubx64.efi`, from
+  grub-install's rule); Secure Boot off, so no shim.
+- MODULES=dep built under the rescue's kernel, not the live one: dep reads
+  the running system's devices and loaded modules. cryptroot's hook adds
+  the sm4 and xts modules by the crypttab cipher either way. The typed boot
+  proves it.
+- The A100's disk size and RAM (above).
+- openKylin's archive is reachable from the rescue (the BackShot1 job's
+  apt needs it).
 
 ## Rules
 
-- Ask the user before downloading the ISO, before the QEMU rehearsal, and again
-  before touching the A100 (many sessions want it).
-- Rehearse on a host from `testvm/pick-host`, under `cmp-run.sh --reserve` in
-  `/mnt/bko-ram`, from a copy in `~/backotter-work/openkylin-wt`. Check
-  /bkoscratch free space before the download.
+- Ask the user before the QEMU rehearsal, and again before touching the
+  A100 (many sessions want it).
+- Rehearse on a host from `testvm/pick-host`, under `cmp-run.sh --reserve`
+  in `/mnt/bko-ram`, from a copy in `~/backotter-work/openkylin-wt`.

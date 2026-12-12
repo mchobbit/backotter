@@ -411,7 +411,11 @@ replace the ram-sizes.tsv estimate.
   `# check: /dev/vdb3's LUKS2 header has exactly the source's persistent
   flags (allow-discards) (read back by bko-holt's own probe)`. A
   flagless or LUKS1 source gets no such step, nor does a kept header
-  (luksHeaderRestore). alma2 ran before this check existed.
+  (luksHeaderRestore). alma2 ran before this check existed; alma3
+  (2026-12-12, cinqcent, bko-holt ed723d2095fe from 23576cb5) ran it on
+  real cryptsetup and passed: `RESULT: PASS`, fsmeta 0 differences (15
+  from the boot stage), judge 0 differences of 965 fields. Records:
+  cinqcent `/bkoscratch/holttest1d/alma3/alma`.
 - kdump's own image (`initramfs-…kdump.img`, made at the source's first
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
   watches: on the restored boot, after fsmeta, so only the dumps could see
@@ -447,9 +451,13 @@ not in the vm-store): the passphrase-typed boot passed every rehearsal check.
   The user approved this restore output (fsmeta/judge) on 2026-12-12.
 
 Review notes for later (not blocking): an unknown flag refuses the whole
-restore (a policy choice); and
+restore (a policy choice);
 `testvm/compare/compare.py`'s `luks_format` and its README still say load
-leaves the flags out.
+leaves the flags out; and a resumed load (`--through`, bko-rescue's Go on)
+skips an assemble stage whose devices exist, so after a failed flag
+read-back the mapping left open makes the rerun skip the check (the
+existing resume design, as for the format stage's read-backs; the
+review of 23576cb5).
 
 ## Real run (the Thinkpad)
 

@@ -458,7 +458,7 @@ esac
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(log[0], "host: guard")
                 self.assertRegex(log[1], r"^host: .*fsck.*tar -xpf - -C \$d/backshot1$")
-                self.assertRegex(log[2], r'^host: .*fsck.*exec /usr/local/bin/python3 "\$d/backshot1/bs1-tools" '
+                self.assertRegex(log[2], r'^host: .*fsck.*exec /usr/local/bin/python3 -B "\$d/backshot1/bs1-tools" '
                                  + re.escape(how) + r' "\$d/backshot1/freebsd/tools" <0$')
 
     def test_tools_from_a_root(self):

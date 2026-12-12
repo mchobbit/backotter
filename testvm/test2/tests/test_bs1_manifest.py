@@ -1170,5 +1170,111 @@ class KaosLimine(unittest.TestCase):
         self.assertNotIn("KaOS", out)
 
 
+class PuppyChurn(unittest.TestCase):
+    """Puppy Linux (docs/design/puppy.md, item 8): the tree is the frugal
+    install's ext4 at initrd/mnt/dev_save and the ESP at run/puppy/esp.  Its
+    boot's own churn is expected (fsckme.flg; in the save folder's upper the
+    machine-ids, tmp, initrd/, the pid files in run/ and var/run/,
+    run/backshot1.boot; the save folder's work/, which load restores empty)
+    and load's log added beside the install's directory; nothing else, and
+    only on a baseline with a save folder's upper."""
+
+    SAVE = "initrd/mnt/dev_save"
+    PUP = "initrd/mnt/dev_save/trixiepup64w"
+    UP = "initrd/mnt/dev_save/trixiepup64w/dpupt64wsave/upper"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, f"{self.PUP}/vmlinuz", "kernel\n")
+        put(self.root, f"{self.PUP}/puppy_dpupt64w_10.0.12.sfs", "sfs\n")
+        put(self.root, f"{self.PUP}/SAVESPEC", "SS_ID=x\n")
+        put(self.root, f"{self.SAVE}/fsckme.flg", "")
+        put(self.root, "run/puppy/esp/EFI/BOOT/BOOTX64.EFI", "MZ\n")
+        put(self.root, f"{self.PUP}/dpupt64wsave/work/work/x", "")
+        for rel in ("etc/machine-id", "var/lib/dbus/machine-id", "etc/hosts", "tmp/a", "initrd/x",
+                    "run/sshd.pid", "run/avahi-daemon/pid", "run/backshot1-fw.pid", "run/backshot1.boot", "var/run/dbus/pid"):
+            put(self.root, f"{self.UP}/{rel}", f"{rel} old\n")
+
+    def compare(self, change):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def rewrite(self, rel, content="new\n"):
+        put(self.root, rel, content)
+        t = time.time() + 100
+        os.utime(self.root / rel, (t, t))
+
+    def boot(self):
+        for rel in ("etc/machine-id", "var/lib/dbus/machine-id", "initrd/x", "run/sshd.pid", "run/avahi-daemon/pid",
+                    "run/backshot1-fw.pid", "run/backshot1.boot", "var/run/dbus/pid"):
+            self.rewrite(f"{self.UP}/{rel}")
+        (self.root / self.UP / "tmp/a").unlink()
+        put(self.root, f"{self.UP}/tmp/.X0-lock", "")
+        (self.root / self.SAVE / "fsckme.flg").unlink()
+        put(self.root, f"{self.PUP}/fsckme.flg", "")
+        shutil.rmtree(self.root / self.PUP / "dpupt64wsave/work/work")
+        put(self.root, f"{self.SAVE}/bko-holt/load.log", "log\n")
+
+    def test_a_boot_is_expected(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"Puppy: the save folder's upper ({self.UP}) matched as /", out)
+
+    def test_anything_else_is_not(self):
+        for rel in (f"{self.UP}/etc/hosts", f"{self.PUP}/puppy_dpupt64w_10.0.12.sfs", f"{self.PUP}/vmlinuz",
+                    f"{self.PUP}/SAVESPEC", "run/puppy/esp/EFI/BOOT/BOOTX64.EFI"):
+            with self.subTest(rel=rel):
+                saved = (self.root / rel).read_text()
+
+                def change():
+                    self.boot()
+                    self.rewrite(rel)
+                rc, out = self.compare(change)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(rel, out)
+                self.setUp()
+                self.assertEqual((self.root / rel).read_text(), saved)
+
+    def test_no_broader_than_the_list(self):
+        # A file in run/ that isn't a pid file, one in the upper's var/log,
+        # a log in the save folder rather than beside the install.
+        for rel in (f"{self.UP}/run/other.txt", f"{self.PUP}/dpupt64wsave/bko-holt/load.log", f"{self.PUP}/x.pid"):
+            with self.subTest(rel=rel):
+                rc, out = self.compare(lambda: (self.boot(), put(self.root, rel, "x\n")))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"added: {rel}", out)
+                self.setUp()
+
+    def test_not_without_an_upper(self):
+        shutil.rmtree(self.root / self.PUP / "dpupt64wsave")
+
+        def change():
+            (self.root / self.SAVE / "fsckme.flg").unlink()
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("Puppy", out)
+
+    def test_rules(self):
+        self.assertEqual(M.puppy_uppers({f"{self.UP}": ["40755"], "initrd/mnt/dev_save/x/upper": ["40755"],
+                                         "initrd/mnt/dev_save/a/b/c/dpupt64wsave/upper": ["40755"],
+                                         "initrd/mnt/dev_save/fooSave/upper": ["100644"]}), [self.UP])
+        self.assertEqual(M.puppy_logical(f"{self.UP}/etc/machine-id", [self.UP]), "etc/machine-id")
+        self.assertEqual(M.puppy_logical(f"{self.PUP}/vmlinuz", [self.UP]), f"{self.PUP}/vmlinuz")
+        rules = M.puppy_rules(["initrd/mnt/dev_save/pup[1]/save/upper"])
+        self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/upper/etc/machine-id", rules)
+        self.assertIn("initrd/mnt/dev_save/pup[[]1]/fsckme.flg", rules)
+        self.assertIn("initrd/mnt/dev_save/pup[[]1]/save/work/*", rules)
+
+
 if __name__ == "__main__":
     unittest.main()

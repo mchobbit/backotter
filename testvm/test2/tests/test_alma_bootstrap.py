@@ -6,9 +6,10 @@ installer's command line, the udev rule for a hybrid-ISO drive, the
 kickstart as AlmaLinux 10.3's own pykickstart reads it (when there is one
 to import) and its %pre run against fake disks (the disk by serial, the
 refusals, the passphrase quoted for the kickstart's shlex), the cpio
-appended to the initrd, the rehearsal's shape, and bs1-luks's family S on
-the crypttab line Anaconda writes.  No root, no disk, no kexec: the script
-stops at its root check.  The bs1-luks part needs bash 4 (skipped without
+appended to the initrd, the rehearsal's shape, bs1-luks's family S on
+the crypttab line Anaconda writes, and GUEST_OUT: HoltTest1's alma guest
+folder from a virtio install, as ht1.sh reads one.  No root, no disk, no
+kexec: the script stops at its root check.  The bs1-luks part needs bash 4 (skipped without
 one); the rest runs on bash 3.2."""
 
 import os
@@ -636,6 +637,224 @@ class FamilyS(unittest.TestCase):
         r = subprocess.run([BASH4, "-c", script, "x", str(tab), f"{MAP}|S|{UUID}|1|0"], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, f"{MAP}\tUUID={UUID}\t{KEYSPEC}\t{TAB_OPTIONS},keyfile-timeout=30s\n")
+
+
+HT1 = TESTVM / "holttest1d" / "ht1.sh"
+VMRUN = TESTVM / "vm-run"
+
+
+class GuestOut(unittest.TestCase):
+    """GUEST_OUT=DIR: the rehearsal's install on a virtio disk, made into
+    HoltTest1's guest folder (docs/design/alma.md "HoltTest guest")."""
+
+    def qsh(self, body, env=None):
+        script = ("set -euo pipefail\nGUEST_MEM=4096\n"
+                  + "".join(function(f, QTEXT) for f in ("die", "target_dev", "guest_out_ok", "guest_dir")) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return Path(d)
+
+    def test_target_dev(self):
+        self.assertEqual(self.qsh("target_dev nvme")[1], "nvme0n1 /dev/nvme0n1p\n")
+        self.assertEqual(self.qsh("target_dev virtio")[1], "vda /dev/vda\n")
+        self.assertEqual(self.qsh("target_dev sata")[0], 1)
+        # The rehearsal's partitions are named as before: PP1 /dev/nvme0n1p1.
+        self.assertIn("\nLUKSP=${PP}3 ", QTEXT)
+        self.assertNotIn("/dev/nvme0n1p3", QTEXT)
+        self.assertNotIn("d=/dev/nvme0n1;", QTEXT)
+        self.assertEqual(QTEXT.count("cryptsetup luksUUID '\"$LUKSP\"')"), 3)
+        self.assertIn('on root "p=$PP; "\'test "$(lsblk -bdno SIZE,FSTYPE ${p}1 | tr -s " ")" = "629145600 vfat"', QTEXT)
+
+    def test_guest_out_ok(self):
+        d = self.tmp()
+        self.assertEqual(self.qsh(f"guest_out_ok {d}/alma")[0], 0)
+        for bad in ("Alma", "-alma", "al ma"):
+            rc, _, err = self.qsh(f"guest_out_ok '{d}/{bad}'")
+            self.assertEqual(rc, 1, bad)
+            self.assertIn("plain guest name", err)
+        (d / "alma").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/alma")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "alma").rmdir()
+        (d / "alma").symlink_to(d / "nowhere")
+        rc, _, err = self.qsh(f"guest_out_ok {d}/alma")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "alma").unlink()
+        (d / "alma.part").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/alma")
+        self.assertEqual(rc, 1)
+        self.assertIn("alma.part is left", err)
+
+    def test_guest_dir(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        # qemu-img convert -O qcow2 SRC DST, as a copy that says it ran.
+        exe(bin_ / "qemu-img", '#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5" && echo converted >>"$5"\n')
+        (d / "internal.qcow2").write_text("disk\n")
+        (d / "vars.fd").write_bytes(b"\0vars")
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA alma\n")
+        (keys / "disk-passphrase").write_bytes(b"abc123def456ghi789jkl012")
+        out = d / "vms" / "alma"
+        body = f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}"
+        env = {"PATH": f"{bin_}:{os.environ['PATH']}"}
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["alma.qcow2", "id_ed25519", "id_ed25519.pub", "luks-passphrase", "uefi-vars.fd", "vm-run-options"])
+        self.assertFalse((d / "vms" / "alma.part").exists())
+        self.assertEqual((out / "alma.qcow2").read_text(), "disk\nconverted\n")
+        self.assertEqual((out / "uefi-vars.fd").read_bytes(), b"\0vars")
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot --memory 4096\n")
+        self.assertEqual((out / "luks-passphrase").read_bytes(), b"abc123def456ghi789jkl012")
+        self.assertEqual((out / "id_ed25519").read_text(), "private\n")
+        for f, mode in (("luks-passphrase", 0o600), ("id_ed25519", 0o600), ("id_ed25519.pub", 0o644), ("uefi-vars.fd", 0o644)):
+            self.assertEqual(stat.S_IMODE((out / f).stat().st_mode), mode, f)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o755)
+        # Never over a guest that is there.
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+
+    def test_guest_dir_failure_leaves_no_guest(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        exe(bin_ / "qemu-img", "#!/bin/sh\nexit 1\n")
+        rc, _, _ = self.qsh(f"guest_dir {d}/none {d}/none {d} {d}/none {d}/alma", {"PATH": f"{bin_}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((d / "alma").exists())
+
+    def run_qemu(self, env, w, tools="-"):
+        r = subprocess.run([BASH, str(QEMU), "/nonexistent.img", "/nonexistent.iso", tools, str(w)], capture_output=True,
+                           text=True, timeout=30, env={**os.environ, **env})
+        return r
+
+    def test_script_refuses_before_making_anything(self):
+        d = self.tmp()
+        w = d / "w"
+        for env, want in (({"GUEST_OUT": str(d / "alma"), "TARGET_BUS": "nvme"}, "GUEST_OUT needs TARGET_BUS=virtio"),
+                          ({"TARGET_BUS": "sata"}, "TARGET_BUS=sata: nvme or virtio"),
+                          ({"GUEST_OUT": str(d / "Alma")}, "plain guest name")):
+            r = self.run_qemu(env, w)
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(want, r.stderr)
+            self.assertFalse(w.exists(), "WORK_DIR made before the arguments were checked")
+        (d / "alma").mkdir()
+        r = self.run_qemu({"GUEST_OUT": str(d / "alma")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists already", r.stderr)
+        self.assertFalse(w.exists())
+        # Past those checks it stops at the missing image, WORK_DIR made;
+        # the guest's build needs no TOOLS_DIR, the rehearsal does.
+        r = self.run_qemu({"GUEST_OUT": str(d / "alma2")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no /nonexistent.img or /nonexistent.iso", r.stderr)
+        self.assertFalse((d / "alma2").exists())
+        img, iso = d / "x.img", d / "x.iso"
+        img.write_text("x")
+        iso.write_text("x")
+        r = subprocess.run([BASH, str(QEMU), str(img), str(iso), "-", str(w)], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "GUEST_OUT": "", "TARGET_BUS": ""})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no -/bko-holt or -/rustic-bko", r.stderr)
+        self.assertIn('[[ -n $GUEST_OUT || ( -x $TOOLS/bko-holt && -x $TOOLS/rustic-bko ) ]]', QTEXT)
+
+    def test_bus_firmware_and_memory(self):
+        self.assertIn('TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}', QTEXT)
+        vm = function("vm", QTEXT)
+        self.assertIn('nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;', vm)
+        self.assertIn('virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;', vm)
+        # The guest's firmware is vm-run --uefi --no-secure-boot's, its store
+        # the one the rehearsal copies: no SMM, no secure flash.
+        self.assertIn('fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")', vm)
+        self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
+        vr = VMRUN.read_text()
+        self.assertIn("        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd\n", vr)
+        self.assertIn("        args+=(-machine q35)\n", vr)
+        self.assertIn("--memory) memory=", vr)
+        # The rehearsal's own firmware and memory are unchanged; the guest's
+        # boot has its vm-run memory, the installer still 8 GiB.
+        self.assertIn("file=$OVMF/OVMF_CODE_4M.secboot.fd", vm)
+        self.assertIn("-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on", vm)
+        self.assertIn("local more=() mem=8192\n", vm)
+        self.assertIn("[[ ${2:-} == rescue ]] || mem=$GUEST_MEM", vm)
+        self.assertIn('-m "$mem"', vm)
+        self.assertIn('"${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd"', vm)
+        self.assertRegex(QTEXT, r"\nGUEST_MEM=4096 ")
+        self.assertIn("\nSERIAL=BKOALMATEST HOST=almatest\n", QTEXT)
+        # A serial alma-bootstrap.sh takes (the virtio disk's, as lsblk shows it).
+        self.assertRegex("BKOALMATEST", r"^[A-Za-z0-9._-]+$")
+        self.assertLessEqual(len("BKOALMATEST"), 20)   # virtio-blk's serial limit
+
+    def test_boots(self):
+        # The guest's boot has no drive and no BackShot1; the rehearsal's
+        # boots are as they were.
+        self.assertIn("        vm alma\n    else\n", QTEXT)
+        self.assertIn("        vm alma drive\n", QTEXT)
+        drive = QTEXT[QTEXT.index('        if [[ -z $GUEST_OUT ]]; then\n            on root "mkdir -p $B && mount LABEL=$BIG $B'):
+                      QTEXT.index("        vm_off root 'systemctl poweroff'")]
+        self.assertIn("BKO-ALMA-INSTALL-OK", drive)
+        self.assertIn('on root "umount $B"', drive)
+        self.assertIn("if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo \"== bs1:", QTEXT)
+        # The folder only after every check, from the disk and the store
+        # that boot powered off with.
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== bs1:')]
+        self.assertIn('((${#fails[@]})) ||\n', g)
+        self.assertIn('check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1', g)
+        self.assertIn('kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }', function("vm_off", QTEXT))
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', g)
+        self.assertIn("title=\\\"AlmaLinux\\\"", g)
+        self.assertIn("devpath=Partition(.*EFI.almalinux.shimx64.efi", g)
+        self.assertLess(QTEXT.index("vm_off root 'systemctl poweroff'"), QTEXT.index('guest_dir "$INTERNAL"'))
+        # Root's login key is the kickstart's authorized_keys: K/id_ed25519.pub.
+        self.assertIn('cp "$K/id_ed25519.pub" "$K/authorized_keys"', QTEXT)
+        self.assertIn('install -m 600 "$keys/authorized_keys" "$sys/root/.ssh/authorized_keys"', TEXT)
+        self.assertIn("PermitRootLogin prohibit-password", TEXT)
+
+    def test_entry_check_reads_virt_fw_vars(self):
+        # The store check's pipeline on virt-fw-vars' --print lines.
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== bs1:')]
+        m = re.search(r'sh -c "(virt-fw-vars .*?)"\n', g)
+        self.assertIsNotNone(m)
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        good = ('Boot0004 : title="AlmaLinux" devpath=Partition(nr=1,uuid=0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0)'
+                '/FilePath(\\EFI\\almalinux\\shimx64.efi)\n')
+        shell = 'Boot0002 : title="EFI Internal Shell" devpath=FvName(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFileName(...)\n'
+        for lines, ok in ((shell + good, True), (shell, False),
+                          (good.replace("AlmaLinux", "UEFI Misc Device"), False),
+                          (good.replace("shimx64", "grubx64"), False)):
+            exe(bin_ / "virt-fw-vars", "#!/bin/sh\ncat <<'X'\n" + lines + "X\n")
+            cmd = m.group(1).replace("\\\"", '"').replace("'$W/vars.fd'", "/dev/null")
+            r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode == 0, ok, lines)
+
+    def test_ht1_reads_this_folder(self):
+        # ht1.sh's guest folder, W/vms/GUEST: the files guest_dir makes.
+        ht1 = HT1.read_text()
+        for want in ('imgs=("$W/vms/$G/$G.qcow2")', "gkey=$W/vms/$G/id_ed25519", 'read -ra o < "$W/vms/$G/vm-run-options"',
+                     "GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", '" ${fw[*]} " == *" --no-secure-boot "*',
+                     "grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\\(' && GV_ENTRY=1"):
+            self.assertIn(want, ht1)
+        gpass = re.search(r"^gpass=\"\"; for f in ([^;]*); do", ht1, re.M)
+        self.assertTrue(gpass)
+        self.assertIn("luks-passphrase", gpass.group(1).split())
+        # Plymouth asks on the screen: a luks-passphrase is typed on the
+        # guest's keyboard.
+        self.assertIn("elif [[ ${CONSOLE_KEY:-} == */luks-passphrase ]]; then", ht1)
 
 
 if __name__ == "__main__":

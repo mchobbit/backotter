@@ -1,13 +1,15 @@
 # Ultramarine Linux 45 on the Thinkpad (BackShot1)
 
-**Status (2026-12-11): written, not rehearsed.** The QEMU rehearsal
-(`testvm/realworld/ultramarine-bootstrap-qemu.sh`) has **not been run**, and
-no VM has been booted for it. The user asked for a pause before any
-rehearsal, so the rehearsal and the real run both wait for the user's go.
-So far only the unit tests
-(`testvm/test2/tests/test_ultramarine_bootstrap.py`: 39 pass, on the Mac with
-bash 3.2 and on czerny with bash 5), `bash -n` and shellcheck 0.10 have
-passed, on both scripts.
+**Status (2026-12-12): rehearsed, PASS; the A100 run waits for the user.**
+The QEMU rehearsal (`testvm/realworld/ultramarine-bootstrap-qemu.sh`) passed
+on Cinqcent on 2026-12-12 (run 5, 58 checks: rescue install, the installed
+boot with the passphrase typed, bs1-adopt twice, the drive unlock, the
+typed unlock without the drive), with the 2026-12-09 `make-img.sh --test`
+image. Runs 1-4 failed on the rehearsal's or the bootstrap's own checks,
+not on the install (Rehearsal, below). bko-holt's `ultramarine 45` row is in
+(2afa61a5); the A100 needs a bko-holt built with it. Open: bs1-adopt's
+`no_sleep()` leaves /etc/systemd/sleep.conf.d labelled etc_t, not
+systemd_conf_t (Fourth run); the user decides.
 
 Ultramarine Linux 45 "Cyberdyne", KDE Plasma edition (FyraLabs, based on
 Fedora 45). It is installed on the Lenovo A100 from the BackOtter rescue
@@ -371,7 +373,7 @@ so the drive and nodrive boots did not run:
   logged before auditd started, so `ausearch -ts boot` missed them.
   Saved state: czerny:/bkoscratch/um45-rehearsal-fail4-20261212.
 
-## Real run (the A100) — waits for the rehearsal, bko-holt's ultramarine row and the user
+## Real run (the A100) — waits for a bko-holt with the ultramarine row and the user
 
 First put the files on mybig512:
 - `ultramarine-bootstrap.sh` and the ISO in `backshot1/ultramarine/`;

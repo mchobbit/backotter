@@ -50,7 +50,7 @@ def pinned(name):
 
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("P1_START", "P1_SIZE", "P2_START", "P2_SIZE", "SHADOW_DAY"))
-FUNCTIONS = ["die", "mbr_parts", "image_parts", "kb_hw_profile", "config_text", "shadow_text", "sshd_config_text",
+FUNCTIONS = ["die", "initrd_unpacker", "newc_reader_py", "mbr_parts", "image_parts", "kb_hw_profile", "config_text", "shadow_text", "sshd_config_text",
              "hosts_text", "hosts_allow_text", "start_script_text"]
 
 
@@ -217,6 +217,122 @@ class Keyboard(Base):
         # Empty, as init's $(...) has it (keymap. then names the file).
         self.assertEqual(self.out(f'kb_hw_profile "{d}"').strip(), "")
         self.assertEqual(self.out('kb_hw_profile "/nonexistent"').strip(), "")
+
+
+def newc(entries, trailer=True, tail=b""):
+    """A newc archive of ENTRIES: (name, mode, body[, nlink, ino]); name and
+    body bytes or str."""
+    out = bytearray()
+
+    def one(name, mode, body, nlink=1, ino=0):
+        name = name.encode() if isinstance(name, str) else name
+        body = body.encode() if isinstance(body, str) else body
+        hdr = b"070701" + b"".join(b"%08X" % v for v in (ino, mode, 0, 0, nlink, 1700000000, len(body), 0, 0, 0, 0,
+                                                           len(name) + 1, 0))
+        out.extend(hdr + name + b"\0")
+        out.extend(b"\0" * (-len(out) % 4))
+        out.extend(body)
+        out.extend(b"\0" * (-len(out) % 4))
+
+    for e in entries:
+        one(*e)
+    if trailer:
+        one("TRAILER!!!", 0, b"")
+    return bytes(out) + tail
+
+
+class Newc(Base):
+    """newc_reader_py, the rescue's stand-in for cpio -idm: run as the script
+    runs it (python3 -I -c), on crafted archives."""
+
+    def setUp(self):
+        self.src = self.out("newc_reader_py")
+
+    def read(self, archive, *pats):
+        # Each run in a fresh DEST (self.dest), beside which nothing may appear.
+        self.dest = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dest)
+        return subprocess.run([shutil.which("python3"), "-I", "-c", self.src, self.dest, *pats], input=archive,
+                              capture_output=True, timeout=60)
+
+    def test_the_script_runs_it_so(self):
+        self.assertIn('python3 -I -c "$(newc_reader_py)" "$W/ird" init', TEXT)
+        self.assertNotRegex(TEXT, r"(?m)^[^#\n]*\bcpio -i")
+        self.assertNotRegex(TEXT, r"(?m)^for t in [^\n]*\bcpio\b")
+
+    def test_unpacks_what_matches(self):
+        arc = newc([(".", 0o40755, b""), ("skeleton", 0o40755, b""), ("skeleton/files", 0o42770, b""),
+                    ("skeleton/files/a", 0o100640, "hello\n"), ("skeleton/l", 0o120777, "/etc/shadow"),
+                    ("init", 0o100755, "#!/bin/sh\n"), ("inc/03first", 0o100644, "x" * 5),
+                    ("dev/console", 0o20600, b""), ("lib/keymaps/us.gz", 0o100644, b"\x1f\x8b"),
+                    ("h1", 0o100644, b"", 2, 77), ("h2", 0o100644, "linked", 2, 77),
+                    ("other", 0o100644, "not wanted")])
+        r = self.read(arc, "skeleton*", "init", "inc/*", "lib/keymaps/*", "h*", "dev/*")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.decode().strip(), "9 made, 1 skipped")
+        d = Path(self.dest)
+        self.assertEqual((d / "skeleton/files/a").read_text(), "hello\n")
+        self.assertEqual((d / "skeleton/files/a").stat().st_mode & 0o7777, 0o640)
+        self.assertEqual((d / "skeleton/files/a").stat().st_mtime, 1700000000)
+        self.assertEqual((d / "skeleton/files").stat().st_mtime, 1700000000)
+        self.assertEqual(os.readlink(d / "skeleton/l"), "/etc/shadow")
+        self.assertEqual((d / "init").stat().st_mode & 0o7777, 0o755)
+        # inc wasn't in the archive: made as cpio -d makes it.
+        self.assertTrue((d / "inc").is_dir())
+        self.assertEqual((d / "inc/03first").read_text(), "xxxxx")
+        self.assertEqual((d / "h1").read_text(), "linked")
+        self.assertEqual((d / "h1").stat().st_ino, (d / "h2").stat().st_ino)
+        self.assertFalse((d / "other").exists())
+        self.assertFalse((d / "dev/console").exists())
+
+    def test_one_hard_link_wanted(self):
+        arc = newc([("a", 0o100644, b"", 2, 5), ("b", 0o100644, "data", 2, 5)])
+        r = self.read(arc, "a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((Path(self.dest) / "a").read_text(), "data")
+        self.assertFalse((Path(self.dest) / "b").exists())
+
+    def refused(self, arc, want, *pats):
+        r = self.read(arc, *(pats or ("*",)))
+        outside = Path(self.dest).parent / "bko-newc-escape"
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(want, r.stderr.decode())
+        self.assertNotIn("Traceback", r.stderr.decode())
+        self.assertFalse(outside.exists())
+        self.assertFalse(Path("/tmp/bko-newc-escape").exists())
+
+    def test_hostile_archives(self):
+        self.refused(newc([("../bko-newc-escape", 0o100644, "x")]), "unsafe name")
+        self.refused(newc([("a/../../bko-newc-escape", 0o100644, "x")]), "unsafe name")
+        self.refused(newc([("/tmp/bko-newc-escape", 0o100644, "x")]), "absolute name")
+        self.refused(newc([("a//b", 0o100644, "x")]), "unsafe name")
+        # An unwanted hostile name is refused too: nothing is half-trusted.
+        self.refused(newc([("../bko-newc-escape", 0o100644, "x")]), "unsafe name", "init")
+        # A symlink, then a file through it.
+        self.refused(newc([("s", 0o120777, tempfile.gettempdir()), ("s/bko-newc-escape", 0o100644, "x")]),
+                     "isn't a directory")
+        # A symlink, then a file of its name (written through it).
+        self.refused(newc([("s", 0o120777, "/tmp/bko-newc-escape"), ("s", 0o100644, "x")]), "exists already")
+        self.refused(newc([("a", 0o100644, "x"), ("a", 0o100644, "y")]), "exists already")
+        self.refused(newc([("d", 0o40755, b""), ("d", 0o100644, "y")]), "exists already")
+
+    def test_broken_archives(self):
+        good = newc([("a", 0o100644, "hello")])
+        self.refused(good[:-60], "truncated")
+        self.refused(newc([("a", 0o100644, "hello")], trailer=False), "truncated header")
+        self.refused(b"070707" + good[6:], "not a newc header")
+        self.refused(good + newc([("b", 0o100644, "second")]), "data after the trailer")
+        # Zero padding after the trailer is fine (block padding).
+        r = self.read(good + b"\0" * 512, "*")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_unpacker(self):
+        for magic, want in (("303730373031", "cat"), ("303730373032", "cat"), ("1f8b08000000", "gzip -dc"),
+                            ("fd377a585a00", "xz -dc"), ("28b52ffd0458", "zstd -dc")):
+            self.assertEqual(self.out(f"initrd_unpacker {magic}"), want + "\n")
+        for magic in ("303730373037", "425a68393141", ""):
+            rc, out, _ = self.sh(f"initrd_unpacker '{magic}'")
+            self.assertEqual((rc, out), (1, ""))
 
 
 class Files(Base):

@@ -246,6 +246,184 @@ hosts_allow_text() {
     grep -qx 'sshd: ALL' <<<"$f" || echo 'sshd: ALL'
 }
 
+# initrd_unpacker MAGIC: how to read an initrd that starts with MAGIC (its
+# first six bytes, hex): cat for a plain newc cpio (7.5.3's), else the
+# decompressor; nothing (and status 1) for anything else.
+initrd_unpacker() {
+    case $1 in
+        30373037303[12]) echo cat ;;
+        1f8b*) echo "gzip -dc" ;;
+        fd377a585a00) echo "xz -dc" ;;
+        28b52ffd*) echo "zstd -dc" ;;
+        *) return 1 ;;
+    esac
+}
+
+# newc_reader_py: a newc cpio reader for python3 -I -c (the rescue has no
+# cpio): reads one archive on stdin and makes, in DEST (argv 1, a real
+# directory), the entries whose names match a PATTERN (argv 2...; fnmatch,
+# as cpio's: * matches / too), as `cpio -idm` would as root: missing parent
+# directories made (0755 under umask 022), regular files, directories,
+# symlinks and hard links with their mode, owner (when root) and mtime
+# (directories' set last); device nodes, FIFOs and sockets are skipped (the
+# replay reads none).  It refuses, before or while writing: a bad header, a
+# truncated archive, data after the trailer (a second archive), any name
+# that is absolute or has an empty, "." or ".." part, a path whose parent
+# inside DEST isn't a real directory (a symlink planted by an earlier
+# entry), and any path that exists already.  Prints "N made, M skipped".
+newc_reader_py() {
+    cat <<'EOF'
+import fnmatch, os, stat, sys
+
+def die(msg):
+    sys.stderr.write("newc: %s\n" % msg)
+    sys.exit(1)
+
+if len(sys.argv) < 3:
+    die("usage: DEST PATTERN...")
+dest = os.fsencode(sys.argv[1])
+pats = [os.fsencode(p) for p in sys.argv[2:]]
+try:
+    if not stat.S_ISDIR(os.lstat(dest).st_mode):
+        die("%s isn't a directory" % sys.argv[1])
+except FileNotFoundError:
+    die("no %s" % sys.argv[1])
+root = os.geteuid() == 0
+data = sys.stdin.buffer.read()
+
+def clean(name):
+    if name.startswith(b"./"):
+        name = name[2:]
+    if name in (b"", b"."):
+        return None
+    if name.startswith(b"/"):
+        die("absolute name %r" % name)
+    if any(p in (b"", b".", b"..") for p in name.split(b"/")):
+        die("unsafe name %r" % name)
+    return name
+
+def place(rel, isdir=False):
+    cur = dest
+    for part in rel.split(b"/")[:-1]:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            os.mkdir(cur, 0o755)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            die("%r: %r isn't a directory" % (rel, cur))
+    path = os.path.join(dest, rel)
+    if os.path.lexists(path) and not (isdir and stat.S_ISDIR(os.lstat(path).st_mode)):
+        die("%r exists already" % rel)
+    return path
+
+def write(path, body, e):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(body)
+        while view:
+            view = view[os.write(fd, view):]
+        if root:
+            os.fchown(fd, e["uid"], e["gid"])
+        os.fchmod(fd, e["mode"] & 0o7777)
+    finally:
+        os.close(fd)
+    os.utime(path, (e["mtime"], e["mtime"]), follow_symlinks=False)
+
+def oserror(kind, value, tb):
+    if issubclass(kind, OSError):
+        die(str(value))
+    sys.__excepthook__(kind, value, tb)
+
+sys.excepthook = oserror
+pos, made, skipped = 0, 0, 0
+dirs, written, pending = [], {}, {}
+while True:
+    if pos + 110 > len(data):
+        die("truncated header at byte %d" % pos)
+    hdr = data[pos:pos + 110]
+    if hdr[:6] not in (b"070701", b"070702"):
+        die("not a newc header at byte %d" % pos)
+    try:
+        f = [int(hdr[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+    except ValueError:
+        die("bad header at byte %d" % pos)
+    ino, mode, uid, gid, nlink, mtime, size, dmaj, dmin, _, _, namesize, _ = f
+    npos = pos + 110
+    if namesize < 1 or npos + namesize > len(data):
+        die("bad name size at byte %d" % pos)
+    raw = data[npos:npos + namesize]
+    if raw[-1:] != b"\0" or b"\0" in raw[:-1]:
+        die("bad name at byte %d" % pos)
+    dpos = (npos + namesize + 3) & ~3
+    end = dpos + size
+    if end > len(data):
+        die("truncated data for %r" % raw[:-1])
+    body = data[dpos:end]
+    pos = (end + 3) & ~3
+    if raw[:-1] == b"TRAILER!!!":
+        break
+    name = clean(raw[:-1])
+    if name is None:
+        continue
+    want = any(fnmatch.fnmatchcase(name, p) for p in pats)
+    e = {"mode": mode, "uid": uid, "gid": gid, "mtime": mtime}
+    kind = stat.S_IFMT(mode)
+    if kind == stat.S_IFREG and nlink > 1:
+        key = (ino, dmaj, dmin)
+        if key in written:
+            if want:
+                os.link(written[key], place(name))
+                made += 1
+        elif size == 0:
+            if want:
+                pending.setdefault(key, []).append((place(name), e))
+        else:
+            todo = pending.pop(key, [])
+            if want:
+                todo.insert(0, (place(name), e))
+            if todo:
+                write(todo[0][0], body, e)
+                written[key] = todo[0][0]
+                for path, _ in todo[1:]:
+                    os.link(todo[0][0], path)
+                made += len(todo)
+        continue
+    if not want:
+        continue
+    path = place(name, kind == stat.S_IFDIR)
+    if kind == stat.S_IFDIR:
+        if not os.path.lexists(path):
+            os.mkdir(path, 0o700)
+        dirs.append((path, e))
+    elif kind == stat.S_IFREG:
+        write(path, body, e)
+    elif kind == stat.S_IFLNK:
+        os.symlink(body, path)
+        if root:
+            os.lchown(path, uid, gid)
+        os.utime(path, (mtime, mtime), follow_symlinks=False)
+    else:
+        skipped += 1
+        continue
+    made += 1
+if data[pos:].strip(b"\0"):
+    die("data after the trailer at byte %d (a second archive?)" % pos)
+for key, todo in pending.items():
+    write(todo[0][0], b"", todo[0][1])
+    for path, _ in todo[1:]:
+        os.link(todo[0][0], path)
+    made += len(todo)
+for path, e in sorted(dirs, key=lambda d: -d[0].count(b"/")):
+    if root:
+        os.lchown(path, e["uid"], e["gid"])
+    os.chmod(path, e["mode"] & 0o7777)
+    os.utime(path, (e["mtime"], e["mtime"]))
+print("%d made, %d skipped" % (made, skipped))
+EOF
+}
+
 # start_script_text: /etc/init.d/sshd-backshot1.
 start_script_text() {
     cat <<'EOF'
@@ -292,8 +470,8 @@ SERIAL=$1 IMG=$2 KEYS=$3 HOST=$4
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum sfdisk dumpe2fs lsattr losetup chroot mknod cpio cmp \
-    find awk od; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum sfdisk dumpe2fs lsattr losetup chroot mknod cmp \
+    find awk od stat python3; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 for m in loop squashfs overlay vfat ext4; do
@@ -384,7 +562,7 @@ t0=$(date +%s)
 dd if="$IMG" of="$DISK" bs=4M conv=fsync status=none
 cmp -n "$IMG_BYTES" "$IMG" "$DISK" || die "$DISK doesn't read back as $IMG_NAME"
 echo "written and read back in $(( $(date +%s) - t0 )) s"
-blockdev --rereadpt "$DISK" 2>/dev/null || partprobe "$DISK" 2>/dev/null || true
+blockdev --rereadpt "$DISK" 2>/dev/null || true
 udevadm settle
 for _ in $(seq 20); do [[ -b $BOOTP && -b $WKGP ]] && break; sleep 1; udevadm settle; done
 [[ -b $BOOTP && -b $WKGP ]] || die "no $BOOTP and $WKGP after writing the image"
@@ -414,10 +592,13 @@ E=$W/wkg/$WKG_DIR
 [[ -d $E ]] || die "$WKGP has no $WKG_DIR/"
 listing=$(cd "$E" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | paste -sd ' ' -)
 [[ $listing == "easy.sfs initrd vmlinuz" ]] || die "$WKG_DIR/ holds \"$listing\", not just the image's easy.sfs, initrd and vmlinuz"
-[[ $(head -c 6 "$E/initrd") == 070701 ]] || die "$WKG_DIR/initrd isn't a plain newc cpio"
-# Only what the replay reads (cpio's patterns: * matches / too).
-(cd "$W/ird" && cpio -idm --quiet --no-absolute-filenames init 'inc/*' build-choices etc/shadow etc/DISTRO_SPECS \
-    'skeleton*' 'lib/keymaps/*' <"$E/initrd") || die "can't unpack $WKG_DIR/initrd"
+# Only what the replay reads, by newc_reader_py (the rescue has no cpio).
+magic=$(od -An -tx1 -N6 "$E/initrd" | tr -d ' \n')
+unpack=$(initrd_unpacker "$magic") || die "$WKG_DIR/initrd starts with $magic: not a newc cpio, gzip, xz or zstd"
+[[ $unpack == cat ]] || command -v "${unpack%% *}" >/dev/null || die "$WKG_DIR/initrd needs ${unpack%% *}, which this system hasn't"
+# shellcheck disable=SC2086  # the decompressor and its option
+$unpack <"$E/initrd" | python3 -I -c "$(newc_reader_py)" "$W/ird" init 'inc/*' build-choices etc/shadow etc/DISTRO_SPECS \
+    'skeleton*' 'lib/keymaps/*' || die "can't unpack $WKG_DIR/initrd"
 I=$W/ird
 grep -qxE "DISTRO_VERSION=['\"]?${DISTRO_VER}['\"]?" "$I/etc/DISTRO_SPECS" || die "the initrd's DISTRO_SPECS isn't EasyOS $DISTRO_VER"
 for f in init inc/02read-wkg inc/03first-boot-kb-pw inc/04next-boot-kb-pw inc/05first-boot-extra inc/layer0 build-choices etc/shadow; do

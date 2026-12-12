@@ -773,6 +773,24 @@ guest_judge.py (testvm/test2/t2lib) judges a guest image's hook output in
 GuestTest2, not a restore, so it has no part here. A new arm of it is
 needed only when an OpenMandriva guest joins the farm.
 
+**Result (2026-12-12): PASS on all three.** Old holt 25848b09 (the merge
+base) against new holt 564adb39 (with the review fixes 545a8448). Each
+guest was backed up once and restored twice:
+
+| Guest | Host | Both RESULT | judge.py fs | judge.py dump | fsmeta content diffs | stage diffs |
+|---|---|---|---|---|---|---|
+| mageia10 | cinqcent | PASS, PASS | 0 differences (307 boot stage) | 0 of 757 fields | the two initrds, load.log | none |
+| pclinuxos | cinqcent | PASS, PASS | 0 differences (412 boot stage) | 0 of 768 fields | the two initrds, load.log | none |
+| fedora44-uefi | chopin | PASS, PASS | 0 differences (19 boot stage) | 0 of 706 fields | load.log | none |
+
+No command in any stage's output changed. The other differences are
+mtimes and atimes of what the boot stage writes by design. The kept
+results are in `~/backotter-work/omv-cmp/<guest>/` on each host, and the
+driver's logs in Bigfoot's `~/backotter-work/omv-cmp-logs/`. A by-hand
+`ssh … bash -s` heredoc lost its last lines to a command reading stdin,
+so each run's `ht1-debug.sh … done` was run by hand afterwards. All three
+reservations are freed.
+
 ### OpenMandriva itself: the A100's BackShot1 restore
 
 There is no OpenMandriva farm guest, so the first real check is the

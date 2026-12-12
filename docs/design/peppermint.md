@@ -6,8 +6,8 @@ Status 2026-12-12: scripts written and unit-tested
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
 fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
 `os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
-was built on Clementi (make-peppermint.sh) and HoltTest1 run `pep1` PASSED on
-Cinqcent (2026-12-12, see "HoltTest"). The fsmeta/judge result waits for the
+was built on Clementi (make-peppermint.sh) and HoltTest1 PASSED on two hosts:
+`pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The fsmeta/judge result waits for the
 user's approval; the A100 run waits for the user.
 
 ## Decisions (user, 2026-12-11)
@@ -398,7 +398,12 @@ run there with this branch's bko-holt (594369c11a3a, built from the -wt copy),
   know Devuan's runit. Not a failure (the same on source and restore).
 - Peak: RAM disk 8.3 GiB, memory 2.5 GiB anon, so ram-sizes.tsv's row would be
   D 10, M 4 (ceil(1.10 x 8.3 + 0.25)); for the main machine's registration.
-- One host so far.
+- **Run pep2 (Chopin, 2026-12-12): PASS**, the same guest copied from Cinqcent
+  (sha256 checked) and the same bko-holt, `--reserve 10 4`: every phase as
+  pep1's, fsmeta the same 341 boot-stage differences and nothing else, the
+  dumps 0 differences of 552 fields, peak 8.3 GiB. Records:
+  `chopin:/bkoscratch/holttest1d/pep2/peppermint`; Test2 ledger row
+  `chopin-20261212T154002Z-93de3ad8`.
 
 **How ht1.sh finds a guest.** It reads everything from
 `$W/vms/GUEST/`, with `W=/home/m/backotter-work` fixed in ht1.sh:

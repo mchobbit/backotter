@@ -254,13 +254,20 @@ The rehearsal works like Kubuntu's (docs/design/kubuntu.md):
 
 ## To do
 
-1. Read the installer's layout from the ISO. If it cannot be bootstrapped, say
-   why and stop.
-2. `testvm/realworld/tuxedo-bootstrap.sh`, `tuxedo-bootstrap-qemu.sh` and
-   `testvm/test2/tests/test_tuxedo_bootstrap.py`, modelled on the Kubuntu ones
-   (same disk-serial safety checks; `docs/design/kubuntu.md`). Calamares 3.3.14
-   is the version the Kubuntu script replays.
-3. Ask the user before rehearsing.
-4. Rehearse install and BackShot1 in QEMU. Done: PASS 2026-12-11 (Copland).
-5. Ask the user before touching the A100.
-6. BackShot1 on the A100; add one row to `docs/design/bs1-all.md`.
+Branch: `os/tuxedo` (worktree `~/git/backotter-os-tuxedo`), cut 2026-12-12
+from `origin/main`, by the OS-branch flow (docs/os-branches.md). Gate, in
+order:
+
+1. Design doc with sources, layout and unverified assumptions. Done.
+2. QEMU rehearsal of the bootstrap and BackShot1. Done: PASS 2026-12-11
+   (Copland, 53 checks).
+3. bko-holt support: no TUXEDO row in `holt/src/osrel.rs`'s `SUPPORTED`
+   yet; whatever its restore needs (initramfs-tools remake over LUKS2 and
+   LVM `system/root`, GRUB with shim in `EFI/tuxedo`, dpkg), unit tests, a
+   scenario.
+4. Adversarial review of every `holt/src` change (High effort).
+5. HoltTest of the restore and an fsmeta/judge comparison; the user
+   approves.
+6. The A100 run (BackShot1), only after the user says so, on the disk
+   serial the user confirms.
+7. The row in `docs/design/bs1-all.md`, a memory note, "ready to merge".

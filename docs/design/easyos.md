@@ -5,11 +5,13 @@ it can be bootstrapped with nothing typed (below). Scripts not written yet
 (the first writer stopped at a usage limit with nothing saved); the holt
 plan below is approved.
 
-Status 2026-12-12 (os/easyos): the QEMU rehearsal PASSes (below). bko-holt's
-support is built with unit tests and a scenario ("bko-holt support as built",
-below, with the plan's deviations), adversarially reviewed and the findings
-fixed (37cc4cbb); not yet HoltTest'd or judged. BackShot1's scripts wait for
-Puppy's (on og1/20261211, not yet in origin/main).
+Status 2026-12-12 (os/easyos, merged into main as d5df174a at the user's
+word, then continued): the QEMU rehearsal PASSes; bko-holt's support is
+built, reviewed twice and the findings fixed; **HoltTest1 `easyos` PASSes**
+(run eo3 on czerny, bko-holt bba54f10d687 from 7ef1b103) and the user
+approved its fsmeta/judge result (eo2's, the same as eo3's). Open: the
+BackShot1 scripts (they need Puppy's BackShot1 support, on og1/20261211,
+in main first) and the A100 run (ask the user first).
 
 Download, 2026-12-11: easyos.org answers scripted requests (curl) with a
 JavaScript "request is being verified" page, not the file, so the vendor's
@@ -311,3 +313,32 @@ offline HoltTest cell.
 Not proven here: the keyboard profile on the A100 (a USB keyboard present
 only for the rescue costs one 300 s wait at the first boot); mDNS (no avahi
 in the image: BackShot1 reaches EasyOS by IP).
+
+## HoltTest1 (PASS 2026-12-12; judge result approved by the user)
+Guest `easyos` in czerny's cache only (`~/backotter-work/vms/easyos/`, made
+by `testvm/make-easyos.sh` from the rehearsal's installed disk, re-keyed
+offline; never in the vm-store), NVMe, UEFI, 4 GiB.
+
+```
+cd ~/backotter-work && WEAR_TAG=easyos:ht1 HT_PORT=2693 HT_HOLT_BIN=/bkoscratch/easyos-wt/holt-bin \
+  ./cmp-run.sh --reserve 6 6 sudo -E ~/backotter-work/easyos-wt/testvm/holttest1d/ht1.sh easyos eoN
+```
+
+- eo1 (bko-holt 099b1e379969): FAIL, one fsmeta DIFF, an extra
+  `lost+found` at the working ext4's root (the vendor's ext4 has none,
+  mke2fs makes one). Fixed in 1869383e (deviation 9a), guarded against a
+  resumed load in 7ef1b103 after review.
+- eo2 (1ceedafbfdc7): PASS. eo3 (bba54f10d687, the final binary): PASS,
+  the same result: the restored disk boots by itself, SSH 46 s after
+  power-on, nothing asked, as the source on every EasyOS key (whiteout and
+  opaque dir included); MBR code and sectors 1-2047, kernel, initrd, sfs,
+  limine.conf, BOOTX64.EFI, both file systems' ids, labels and features
+  (`encrypt`) the source's; fsmeta 0 differences over 1261 held paths, 8
+  boot-stage items excused (two sockets; `.session/tempwork` emptied; load's
+  log in `/mnt/<dev>/bko-holt` and the root's entry for it; one hard-linked
+  whiteout, `session1/usr/share/doc/HOWTO-bash-parameter-expansion.htm`,
+  restored as its own inode: the archivers relink regular files only, a
+  limit shared by every OS); dumps 0 differences, 7 ignored of 564.
+  The user approved this result on 2026-12-12.
+
+Run dirs: czerny:/bkoscratch/holttest1d/eo{1,2,3}/easyos.

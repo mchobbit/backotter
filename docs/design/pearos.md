@@ -372,7 +372,8 @@ pearOS's own boot rewrites, and the restore lost the key file's keyslot.
 - Restored boot: **the passphrase was asked twice**, at GRUB and again by
   the initramfs's encrypt hook (`luksDump`: Key Slot 0 only, while
   `/crypto_keyfile.bin` and `FILES=` are still there). This is the
-  fidelity gap under "Other repo changes" (bko-holt), now seen.
+  fidelity gap under "Other repo changes" (bko-holt), now seen; fixed
+  in 8da7317e (a backup dumped by that bko-holt or later is needed).
 - avahi on the restored boot hit a host name conflict and took
   `thinkpad-2.local`; a restart of avahi-daemon gave `thinkpad.local`
   back (no file changed).
@@ -398,16 +399,23 @@ The stick needs its wired network for chwd-install. The passphrase is then
 typed at GRUB at each boot, and the backup and restore are done by hand,
 attended, as with Manjaro.
 
-## Other repo changes pearOS support needs (described, not made)
+## Other repo changes pearOS support needs (described, not made unless marked done)
 
-- **bko-holt** (needs the user's approval and an fsmeta/judge comparison):
-  holt re-adds a key file's keyslot only from crypttab's key field
-  (`restored_key_files`). pearOS's crypttab says `none`, while the key file
-  lives in `FILES=` of mkinitcpio.conf. A restore would likely lack the
-  `/crypto_keyfile.bin` slot. The initramfs's encrypt hook would then fail
-  with the key file and ask for the passphrase a second time. That is a
-  fidelity gap. The fix would be to take the key file from mkinitcpio's
-  `FILES` too; holt's keyboard.rs already reads it.
+- **bko-holt: done** in 8da7317e (approved by the user 2026-12-12; the
+  fsmeta/judge comparison is run by the session that asked for it).
+  holt re-added a key file's keyslot only from crypttab's key field
+  (`restored_key_files`), while pearOS's crypttab says `none` and the key
+  file lives in `FILES=` of mkinitcpio.conf, so the restore lacked the
+  `/crypto_keyfile.bin` slot and the encrypt hook asked again. Now dump
+  records `boot.initramfs.encrypt_key` (mkinitcpio, `encrypt` in HOOKS,
+  the hook's key file in FILES, the `cryptdevice=` values of the boot
+  command lines; keyboard.rs's FILES parsing), and load makes the
+  `cryptdevice=` container as a GRUB-read crypttab one: a temporary key
+  plus a new passphrase (or `--key-file`'s), then in boot the restored
+  key file's `luksAddKey` and the temporary key's removal, before
+  mkinitcpio and grub-install (docs/design/layload.md, "Keys follow the
+  original system"). Dumps made before it have no field and restore as
+  before.
 - **bs1-luks / bs1-common:** nothing is needed for family A. Hands-free
   would need a GRUB `cryptomount -k` family for mkinitcpio (see above).
 - **testvm/janitor-rules.tsv:** the rehearsal's WORK_DIRs and the NVMe image

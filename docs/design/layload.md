@@ -1488,11 +1488,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key file dracut's `install_items` carries had (the dump's
   `boot.initramfs.dracut_key`: /crypto_keyfile.bin, or `rd.luks.key=`'s
   path with no key device, in `install_items`; MocaccinoOS's Calamares,
-  docs/design/mocaccino.md): the container under / that an `rd.luks.uuid=`
-  (or `rd.luks.name=UUID=`) of the boot entries names by its LUKS UUID,
-  one only, its source header with two keyslots or more no token holds.
-  Whether that initramfs opens it with the file by itself (crypttab says
-  `none`, no `rd.luks.key=`) doesn't matter: the keyslot was the source's.
+  docs/design/mocaccino.md): each container under / that an `rd.luks.uuid=`
+  (or `rd.luks.name=UUID=`) of the boot entries names by its LUKS UUID
+  (dracut opens them all: no one-container rule), and only where the dump
+  found that the key file opens it (`dracut_key.opens`, `cryptsetup open
+  --test-passphrase`), never by a keyslot count.  A dump without `opens`
+  (older, or not as root) gets a note and no keyslot.  Whether that
+  initramfs opens it with the file by itself (crypttab says `none`, no
+  `rd.luks.key=`) doesn't matter: the keyslot was the source's.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path) aren't the source's slot for slot: without `--key-file`, slot 0 is
   empty once the temporary key is removed, slot 1 is the new passphrase at

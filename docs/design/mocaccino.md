@@ -398,9 +398,10 @@ Not made:
 
 ## bko-holt
 
-Made on `os/mocaccino` (2026-12-12). Unit tests only so far
-(`holt/src/scenarios/mocaccino.rs`, `holt/src/load/mocaccino.rs`); no
-HoltTest, no judge comparison, no A100 run yet.
+Made on `os/mocaccino` (2026-12-12), and revised the same day after an
+adversarial review (see "Review fixes"). Unit tests only so far
+(`holt/src/scenarios/mocaccino.rs`, `holt/src/load/mocaccino.rs`,
+`holt/src/keyboard.rs`); no HoltTest, no judge comparison, no A100 run yet.
 
 **What changed.**
 
@@ -413,41 +414,80 @@ HoltTest, no judge comparison, no A100 run yet.
 - **Packages.** `boot.packages` come from luet: `luet search --installed
   --quiet .` (as bs1-common lists them), each `CATEGORY/NAME-VERSION` line
   split at the last dash a digit follows, the name bare as Portage's are.
-  Nothing when luet fails. load uses packages for little here (only
-  informational on this OS).
+  luet opens its bolt database read-write (storm/bbolt, mode 0600) and
+  makes directories beside it, so the dump never points it at the
+  source's. As root only, it copies the database file
+  (`system.database_path` of /etc/luet/luet.yaml, else /var/luet/db or
+  /var/cache/luet, each with `luet.db`) into a new mode-700 directory
+  `/run/bko-holt/luet-db.PID`, runs luet with `--system-dbpath` that
+  directory and `--system-target /`, and removes the directory. Without
+  root, without the database, or when luet fails: no packages, and the
+  dump goes on. load uses packages for little here (only informational on
+  this OS).
 - **Initramfs generator.** The dump says `generator: dracut` on
   MocaccinoOS, whatever luet calls its package, and records
   `boot.initramfs.mocaccino_dracut` (whether `/usr/bin/mocaccino-dracut`
-  is there).
+  is there) and, with `/etc/mocaccino-dracut.conf` there,
+  `boot.initramfs.mocaccino_dracut_conf`: which of the script's variables
+  the file names (see below), `source` where it sources a file or runs
+  eval, null when it can't be read.
 - **The initramfs remake** (`MOCACCINO_DRACUT` in
   `holt/src/load/commands.rs`, the arm in `holt/src/load/mocaccino.rs`).
-  The boot stage runs `mocaccino-dracut --rebuild-all --force` in the
-  chroot. It never writes `/boot/initramfs-<V>.img`.
+  The boot stage runs `mocaccino-dracut --rebuild-all` in the chroot,
+  without `--force` (see the settled facts). It never writes
+  `/boot/initramfs-<V>.img`.
   - Before it runs, the script reads each restored
     `/boot/initramfs-TYPE-ARCH-K` that has its `/boot/kernel-TYPE-ARCH-K`.
     The kernel modules still in the tree and the resume module go into a
     drop-in, `/etc/dracut.conf.d/zz-bko-holt-keep.conf`, as KaOS's step does,
     since mocaccino-dracut takes no dracut arguments. With two kernels, only
-    the modules `modinfo -k` finds for both are kept. The drop-in is removed
-    after, and dracut.conf.d gets its mtime back.
+    the modules `modinfo -k` finds for both are kept. An image's
+    `etc/cmdline.d/95resume.conf` (host-only dracut's `resume=`) goes in
+    as `kernel_cmdline+=" ... "` (dracut writes it to
+    `etc/cmdline.d/01-default.conf`); the images must agree on it, and it
+    must be letters, digits, spaces and `=/:._,+-`, else the step fails
+    before anything runs. The drop-in is removed after, and
+    dracut.conf.d gets its mtime back.
   - After, each image must be newer than before. It must also still hold
-    what the restored one held of dracut's `crypt` module, `etc/crypttab`
-    and the key file `install_items` carries (`crypto_keyfile.bin`), as
-    lsinitrd lists them. Otherwise the step fails.
+    what the restored one held of dracut's `crypt` module, `etc/crypttab`,
+    the key file `install_items` carries (`crypto_keyfile.bin`, only when
+    it was there at the dump) and each word of its 95resume.conf (in
+    95resume.conf or 01-default.conf), as lsinitrd shows them. And /boot
+    must have no `initramfs-*` it hadn't before the run. Otherwise the
+    step fails.
   - The plan refuses MocaccinoOS when the dump found no mocaccino-dracut,
-    or no kernel in /boot with its image.
-  - Not carried: the images' `95resume.conf`. The installer swaps on
-    `/swapfile`, and host-only dracut writes no `resume=` for a swap file.
+    no kernel in /boot with its image, an /etc/mocaccino-dracut.conf that
+    names `MOCACCINO_INITRD_DIR`, `MOCACCINO_INITRD_PREFIX`,
+    `MOCACCINO_KERNEL_PREFIX`, `MOCACCINO_INITRD_SUFFIX`,
+    `MOC_DEFAULT_KTYPE` or `MOC_ARCH` (or sources a file, or can't be
+    read), or a key file path with white space or one of `* ? [ ] | \`.
+    A conf that names only `MOCACCINO_DRACUT_COMMON_ARGS` (dracut's
+    arguments) is a note: mocaccino-dracut runs with them as the source's
+    did, and the checks after hold.
 - **The key file's keyslot.** The dump records
   `boot.initramfs.dracut_key`, the dracut counterpart of pearOS's
   `encrypt_key`. It holds the key file `install_items` carries
   (`/crypto_keyfile.bin`, or `rd.luks.key=`'s path when no key device is
-  named), whether it was there, and the `rd.luks.uuid=` UUIDs of the boot
-  entries' command lines.
-  - load gives that keyslot back as it does pearOS's. It applies when
-    crypttab gives the container no key file, `rd.luks.uuid=` names it by
-    its LUKS UUID, it is under / (one container only), and the source's
-    header had two keyslots or more.
+  named), whether it was there, the `rd.luks.uuid=` UUIDs of the boot
+  entries' command lines, and `opens`: for each of those containers whose
+  LUKS device the dump finds (the one device under its open dm-crypt
+  mapping, else `/dev/disk/by-uuid/UUID`), whether `cryptsetup open
+  --test-passphrase --key-file FILE DEVICE` opened it. That is run only
+  as root, with the file there, stdin null, nothing printed.
+  `install_items` is read as dracut reads its configuration:
+  /etc/dracut.conf, then the `*.conf` of /etc/dracut.conf.d and
+  /usr/lib/dracut/dracut.conf.d sorted together by name (dracut's
+  `sort -Vu`), an /etc file shadowing the /usr/lib one of its name, `=`
+  starting over and `+=` adding.
+  - load gives that keyslot back as it does pearOS's, for each container
+    crypttab gives no key file, that an `rd.luks.uuid=` names by its LUKS
+    UUID, under /, and that `opens` says the key file opened. dracut opens
+    every `rd.luks.uuid=` container, so there is no one-container rule
+    (mkinitcpio's stays as it was). A container the key file didn't open
+    gets a note and no keyslot. A dump without `opens` (made before it, or
+    without root or cryptsetup) gets a note and no keyslot: the
+    conservative choice, since the source may have had none. No keyslot
+    count stands in for the evidence any more.
   - The container is made with a temporary key. `assemble` asks for a new
     passphrase and adds it beside the temporary key. `boot` adds the
     restored `/crypto_keyfile.bin` and then removes the temporary key.
@@ -457,8 +497,12 @@ HoltTest, no judge comparison, no A100 run yet.
     slot 0 is empty, slot 1 the passphrase, slot 2 the key file.
   - Before this change the restore made the passphrase's keyslot only.
     That was the fidelity gap.
-  - It applies to any dracut system with this layout, not only MocaccinoOS.
-    A crypttab that names the key file (Manjaro's style) is unchanged.
+  - It applies to any dracut system with this layout, not only MocaccinoOS
+    (a Calamares + dracut install with crypttab `none` and
+    `/crypto_keyfile.bin` in `install_items`, such as EndeavourOS or
+    Garuda encrypted the same way), but only ever adds a keyslot the
+    source's key file provably opened. A crypttab that names the key file
+    (Manjaro's style, gentoo-systemd's) is unchanged: crypttab's own path.
 - **GRUB: nothing new.** format keeps the LUKS UUID (`--uuid=`), so
   `rd.luks.uuid=` and the GRUB image's `cryptomount -u` stay true. The
   generic UEFI GRUB arm does the rest:
@@ -473,47 +517,110 @@ HoltTest, no judge comparison, no A100 run yet.
     `\EFI\Mocaccino_Linux\grubx64.efi`.
   - The source's `--force` isn't passed; an EFI install doesn't need it.
 
+**Settled from mocaccino-dracut's source** (the ISO's
+/usr/bin/mocaccino-dracut, read, not run):
+
+- It sources `/etc/mocaccino-dracut.conf` if there, then defaults
+  `MOCACCINO_DRACUT_COMMON_ARGS` (`-H -q -f -o systemd -o systemd-initrd
+  -o systemd-networkd -o dracut-systemd`), `MOCACCINO_INITRD_DIR`
+  (/boot), `MOCACCINO_INITRD_PREFIX` (initramfs),
+  `MOCACCINO_KERNEL_PREFIX` (kernel), `MOCACCINO_INITRD_SUFFIX`
+  (mocaccino), `MOC_DEFAULT_KTYPE` (vanilla) and `MOC_ARCH` (`uname -m`)
+  with `${VAR:-default}`. Hence the plan's refusal above.
+- `--rebuild-all` builds only `/boot/kernel-*-mocaccino` kernels: for
+  each, the version after `kernel-TYPE-ARCH-`. A version with no
+  `initramfs-*-mocaccino` image is skipped ("No image with version V
+  found") unless `--force`, which then takes `MOC_DEFAULT_KTYPE` as its
+  type and makes `initramfs-vanilla-ARCH-V-mocaccino`, a file the source
+  didn't have. So load drops `--force`; the dracut arguments have `-f`
+  already, and a kernel with an image is rebuilt under its own type.
+- It never touches `/boot/Initrd` or `/boot/bzImage`: those links are
+  restored as they were, and still name the remade image and its kernel.
+- It swallows each kernel's dracut failure ("Something is wrong with
+  kernel V but I go ahead") and exits 0. So the checks after it (newer,
+  crypt, crypttab, the key file, resume=, no new image) are the only
+  guard.
+
 **What HoltTest and the judge comparison must show.**
 
 - The plan of a real MocaccinoOS dump shows all of these:
+  - `boot.initramfs.dracut_key.opens` true for the root's LUKS UUID;
   - a temporary key and the new passphrase in `assemble`;
   - in `boot`, in order: the key file's `luksAddKey` and the temporary
     key's removal, `MOCACCINO_DRACUT` with `/etc/crypttab
-    /crypto_keyfile.bin`, grub-install with `Mocaccino_Linux`, the
-    fallback `cp`, grub-mkconfig, efibootmgr;
+    /crypto_keyfile.bin` (and `mocaccino-dracut --rebuild-all`, no
+    `--force`), grub-install with `Mocaccino_Linux`, the fallback `cp`,
+    grub-mkconfig, efibootmgr;
+  - `boot.packages` filled (luet ran on the copy), and on the source
+    `/var/luet/db/luet.db` unchanged (its mtime and sha256 before and
+    after the dump) and no `/run/bko-holt/luet-db.*` left;
   - no problems.
 - After the restore, `cryptsetup luksDump` shows two active keyslots. The
   passphrase opens the volume, and so does `/crypto_keyfile.bin`.
-- `/boot/initramfs-vanilla-x86_64-<V>-mocaccino` is remade. No
-  `/boot/initramfs-<V>.img` exists. The image's `lsinitrd` shows `crypt`,
-  no `systemd`, `etc/crypttab` and `crypto_keyfile.bin`.
+- `/boot/initramfs-vanilla-x86_64-<V>-mocaccino` is remade, and /boot has
+  no `initramfs-*` the source hadn't (no `/boot/initramfs-<V>.img`, no
+  image for a kernel that had none). The image's `lsinitrd` shows
+  `crypt`, no `systemd`, `etc/crypttab` and `crypto_keyfile.bin`; with a
+  swap partition, the source image's resume= on its command line.
+  `/boot/Initrd` and `/boot/bzImage` are the source's links.
 - `/etc/dracut.conf.d` has no `zz-bko-holt-keep.conf`, and its mtime is
   the source's.
 - The restored machine boots: GRUB asks once. Whether the initramfs asks
   again is the open question below.
 - fsmeta/judge, old bko-holt against new, on guests that aren't
-  MocaccinoOS (ubuntu26-luks, debian13-stack, a dracut guest such as
-  fedora or endeavouros): no difference. On a dracut guest whose crypttab
-  names no key file and that has no `install_items` key file, the plan is
-  unchanged.
+  MocaccinoOS: no difference. These must be in it:
+  - **gentoo-systemd** (the one non-MocaccinoOS guest the user's judge
+    comparison must include): dracut, LUKS2 opened at boot by
+    `rd.luks.uuid=`, a key file in `install_items`
+    (`/etc/cryptsetup-keys.d/cryptroot.key`) that crypttab names. It runs
+    the new `dracut_conf` reading and `dracut_key`, and must get no
+    `dracut_key` field (the key file isn't /crypto_keyfile.bin and no
+    `rd.luks.key=` names it) and an unchanged plan;
+  - a dracut guest without LUKS: endeavouros or garuda (Calamares +
+    dracut, not encrypted), fedora44;
+  - ubuntu26-luks and debian13-stack (not dracut), and pearOS's
+    mkinitcpio path in the unit tests (`encrypt_hook_key_pearos`, the
+    pearOS scenario), which must be byte-identical.
+- No farm guest has the layout the new keyslot path is for (dracut,
+  crypttab `none`, `/crypto_keyfile.bin` in `install_items`,
+  `rd.luks.uuid=`): the testvm/test2/holt/spec.json guests with LUKS are
+  debian13-hostile, elementary8-luks, kubuntu2604, pikaos4-luks,
+  guix15-luks, guix15-lvm and gentoo-systemd, none of them that; the
+  endeavouros and garuda guests (make-arch.sh --live) aren't encrypted.
+  OpenMandriva's Calamares has it (test_openmandriva_bootstrap.py), but
+  only as a realworld bootstrap, not a farm guest. So only the
+  MocaccinoOS run itself exercises `Add` on real hardware.
+
+**Review fixes** (2026-12-12, adversarial review of e6e10581):
+
+- `--force` dropped (it made an image for an imageless kernel); the
+  script fails the step on any new /boot/initramfs-*.
+- The keyslot only on evidence (`opens`), per container, no keyslot-count
+  guess; no one-container rule for dracut; an older dump adds none.
+- `/etc/mocaccino-dracut.conf` recorded and refused when it can move or
+  rename the images.
+- Key paths with white space or `* ? [ ] | \` refused at plan time; the
+  key file in the image check only when it was there at the dump.
+- dracut's configuration read in dracut's own order (`dracut_conf`).
+  `with_dropins` is unchanged for its other callers; its dracut caller in
+  keyboard.rs (`initramfs_prompt`, whether a drop-in omits i18n) has the
+  same flaw (no /etc-over-/usr/lib shadowing, no merged sort), left as it
+  is and reported.
+- luet reads a private copy of its database, never the source's.
+- resume= carried through the drop-in and checked.
 
 **Not settled.**
 
 - **luet's listing.** That `luet search --installed --quiet .` prints
   `CATEGORY/NAME-VERSION` comes from bs1-common, not from a holt run on
-  the machine. luet opens its bolt database read-write, as root. So a dump
-  run as non-root, or on a read-only source (the stick's `source open`),
-  lists no packages. load does not depend on them here.
+  the machine; nor has the copy (`--system-dbpath`, `--system-target`)
+  been run on it. luet may still make its temporary directory under
+  $TMPDIR or /tmp (its garbage collector's `tmpluet`), and a luet.yaml
+  that turns on its log file would write it; neither is the database.
 - **Does the initramfs use the key file?** dracut's crypt module without
   systemd, with crypttab's key field `none` and no `rd.luks.key=`, likely
   asks for the passphrase. The key file would then sit in the image
   unused. The rehearsal could not tell (the typer types blind). The
   keyslot is restored either way, since the source had it.
-- **`--rebuild-all`'s kernel list.** It is assumed to remake the image of
-  every `/boot/kernel-*` (the rehearsal had one kernel). An image with no
-  kernel beside it isn't checked. A kernel without an image may get a new
-  one, a file the source didn't have.
-- **`/boot/Initrd` and `/boot/bzImage`.** These links are restored as they
-  were. Whether mocaccino-dracut rewrites them is unknown.
-- **What `/etc/mocaccino-dracut.conf` can change.** It is honoured, since
-  mocaccino-dracut itself runs, but its options are unknown.
+- **An image with no kernel beside it** isn't checked (mocaccino-dracut
+  ignores it too).

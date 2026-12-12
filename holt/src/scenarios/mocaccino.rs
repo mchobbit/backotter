@@ -21,6 +21,7 @@ use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{ext, fat};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
+use std::path::Path;
 
 const MIB: usize = 1 << 20;
 const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
@@ -45,8 +46,24 @@ fn mapper() -> String {
 
 /// The install, the key file there when KEYFILE.
 fn mocaccino(keyfile: bool) -> Tree {
+    mocaccino_with(keyfile, false)
+}
+
+/// A second LUKS1 container (`TWO`, vda3, open as `luks-TWO`, a FAT
+/// inside), crypttab's key field `none` and an `rd.luks.uuid=` of its own.
+const TWO: &str = "40c0ffee-7c1b-4e5d-8b3f-9a8b7c6d5e4f";
+
+/// The install, the key file there when KEYFILE, and with SECOND a second
+/// container (`TWO`) the boot entries name too.
+#[allow(clippy::too_many_lines)]
+fn mocaccino_with(keyfile: bool, second: bool) -> Tree {
     use crate::efi::GLOBAL;
-    let t = Tree::new(if keyfile { "scn-mocaccino" } else { "scn-mocaccino-nokey" });
+    let t = Tree::new(match (keyfile, second) {
+        (_, true) => "scn-mocaccino-two",
+        (true, false) => "scn-mocaccino",
+        (false, false) => "scn-mocaccino-nokey",
+    });
+    let root_end: u64 = if second { 169_999 } else { 204_766 };
     let m = mapper();
     let mut img = vec![0u8; 100 * MIB];
     write_gpt(
@@ -56,20 +73,30 @@ fn mocaccino(keyfile: bool) -> Tree {
             disk_guid: "40c0ffee-0000-4000-8000-00000000d15c",
             parts: vec![
                 (ESP, ESP_PART, 2048, 73727, 0, ""),
-                (LINUX, "40c0ffee-0000-4000-8000-000000000002", 73728, 204_766, 0, ""),
-            ],
+                (LINUX, "40c0ffee-0000-4000-8000-000000000002", 73728, root_end, 0, ""),
+            ]
+            .into_iter()
+            .chain(second.then_some((LINUX, "40c0ffee-0000-4000-8000-000000000003", 170_000, 204_766, 0, "")))
+            .collect(),
         },
     );
+    if second {
+        put(&mut img, 170_000, &luks1_header(TWO));
+    }
     put(&mut img, 2048, &fat::sample::fat32(71680, 0x40c0_0001, ""));
     put(&mut img, 73728, &luks1_header(LUKS));
     let root_fs = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, "");
     let hex = LUKS.replace('-', "");
     let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
     let grub = vec![2u8; 400];
-    let cmdline = format!("quiet rd.luks.uuid={LUKS} splash rd.udev.log-priority=3");
+    let cmdline = if second {
+        format!("quiet rd.luks.uuid={LUKS} rd.luks.uuid={TWO} splash rd.udev.log-priority=3")
+    } else {
+        format!("quiet rd.luks.uuid={LUKS} splash rd.udev.log-priority=3")
+    };
     t.disk("vda", "254:0", &img, 512)
         .partition("vda", "vda1", "254:1", 1, 2048, 71680, &img)
-        .partition("vda", "vda2", "254:2", 2, 73728, 204_767 - 73728, &img)
+        .partition("vda", "vda2", "254:2", 2, 73728, root_end + 1 - 73728, &img)
         .file("/sys/block/vda/device/model", "")
         .symlink(&format!("/dev/disk/by-partuuid/{ESP_PART}"), "../../vda1")
         .disk("dm-0", "253:0", &root_fs, 512)
@@ -99,6 +126,8 @@ fn mocaccino(keyfile: bool) -> Tree {
         .file("/etc/gentoo-release", "Gentoo Base System release 2.18\n")
         .file("/usr/bin/mocaccino-dracut", "#!/bin/sh\n")
         .file("/usr/bin/luet", "")
+        .file("/etc/luet/luet.yaml", "general:\n  debug: false\nsystem:\n  rootfs: /\n  database_path: \"/var/luet/db\"\n  database_engine: \"boltdb\"\n")
+        .file("/var/luet/db/luet.db", "bolt")
         .file(&format!("/boot/kernel-{KNAME}"), vec![b'k'; 30])
         .file(&format!("/boot/initramfs-{KNAME}"), vec![b'i'; 20])
         .symlink("/boot/bzImage", &format!("kernel-{KNAME}"))
@@ -118,11 +147,38 @@ fn mocaccino(keyfile: bool) -> Tree {
     if keyfile {
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
     }
+    if second {
+        let m2 = format!("luks-{TWO}");
+        t.partition("vda", "vda3", "254:3", 3, 170_000, 204_767 - 170_000, &img)
+            .disk("dm-1", "253:1", &fat::sample::fat32(32768, 0x40c0_0002, ""), 512)
+            .file("/sys/block/dm-1/dm/name", format!("{m2}\n"))
+            .file("/sys/block/dm-1/dm/uuid", format!("CRYPT-LUKS1-{}-{m2}\n", TWO.replace('-', "")))
+            .file("/sys/block/dm-1/slaves/vda3", "")
+            .file("/sys/block/vda/vda3/holders/dm-1", "")
+            .symlink(&format!("/dev/mapper/{m2}"), "../dm-1")
+            .file("/etc/crypttab", format!("{m} UUID={LUKS} none luks\n{m2} UUID={TWO} none luks\n"));
+    }
     t
 }
 
-fn runner() -> FakeRunner {
-    FakeRunner::default().with("luet search --installed --quiet .", LUET)
+/// luet's database's private copy (`luet_packages`) in T, as luet is
+/// pointed at it.
+fn luet_copy(t: &Tree) -> String {
+    t.p(&format!("/run/bko-holt/luet-db.{}", std::process::id())).display().to_string()
+}
+
+/// luet's listing (of its database's copy), and the key file opening the
+/// LUKS1 root (vda2), as `cryptsetup open --test-passphrase` says.
+fn runner(t: &Tree) -> FakeRunner {
+    FakeRunner::default()
+        .with(&format!("luet search --installed --quiet --system-dbpath {} --system-target / .", luet_copy(t)), LUET)
+        .with(&test_key(t, "/dev/vda2"), "")
+}
+
+/// The dump's `cryptsetup open --test-passphrase` of `/crypto_keyfile.bin`
+/// on DEV.
+fn test_key(t: &Tree, dev: &str) -> String {
+    format!("cryptsetup open --test-passphrase --key-file {} {dev}", t.p("/crypto_keyfile.bin").display())
 }
 
 /// The plan of dump V, vda going to vdb, with EXTRA arguments.
@@ -140,6 +196,15 @@ fn plan(v: &Value, extra: &[&str]) -> Built {
             ..Mapping::default()
         },
     )
+}
+
+/// V without FIELD in the object at PATH.
+fn without_in(v: &Value, path: &[&str], field: &str) -> Value {
+    let mut v = v.clone();
+    if let Some(Value::Obj(x)) = v.at_mut(path) {
+        x.retain(|(k, _)| k != field);
+    }
+    v
 }
 
 /// The `luet search --installed --quiet` line split as Portage's PF is.
@@ -164,14 +229,18 @@ fn mocaccino_is_its_own_os() {
     assert!(check_supported(Some(&parse(OS_RELEASE))).is_ok());
     assert!(supported("mocaccinoos", ""));
     assert!(supported("mocaccinoos", "26.12"));
+    // Named in the supported list (as a member: the list's order and
+    // neighbours are no OS branch's to pin, docs/os-branches.md).
+    assert!(crate::osrel::SUPPORTED.iter().any(|s| s.2 == "MocaccinoOS"));
+    assert!(crate::osrel::supported_names().contains("MocaccinoOS"));
     // Not by Gentoo's row, nor Gentoo by its.
     assert!(check_supported(Some(&parse("NAME=\"Mocaccino\"\nID=mocaccino\n"))).is_err());
     let t = mocaccino(true);
-    let sys = crate::sys::Sys::new(t.root(), Box::new(runner()), true);
+    let sys = crate::sys::Sys::new(t.root(), Box::new(runner(&t)), true);
     assert!(crate::boot::is_mocaccino(&sys));
     assert!(!crate::boot::is_gentoo(&sys));
     t.file("/etc/os-release", "NAME='Gentoo'\nID='gentoo'\nVERSION_ID='2.18'\n");
-    let sys = crate::sys::Sys::new(t.root(), Box::new(runner()), true);
+    let sys = crate::sys::Sys::new(t.root(), Box::new(runner(&t)), true);
     assert!(!crate::boot::is_mocaccino(&sys));
     assert!(crate::boot::is_gentoo(&sys));
 }
@@ -193,7 +262,11 @@ fn mocaccino_is_its_own_os() {
 /// and the `Mocaccino_Linux` entry is made.
 #[test]
 fn mocaccino_guest() {
-    let v = run(&mocaccino(true), true, runner());
+    let t = mocaccino(true);
+    let v = run(&t, true, runner(&t));
+    // luet read its database's copy, which is gone; the source's is as it was.
+    assert!(!Path::new(&luet_copy(&t)).exists());
+    assert_eq!(std::fs::read(t.p("/var/luet/db/luet.db")).unwrap(), b"bolt");
     assert_eq!(s(&v, &["os", "id"]), "mocaccinoos");
     assert!(v.at(&["os", "version_id"]).is_none_or(Value::is_null), "{}", v.at(&["os"]).unwrap().compact());
     assert_eq!(s(&v, &["boot", "packages", "dracut"]), "112+1");
@@ -208,7 +281,7 @@ fn mocaccino_guest() {
     assert!(i.get("encrypt_key").is_none());
     assert_eq!(
         i.get("dracut_key").map(Value::compact).as_deref(),
-        Some(format!(r#"{{"file":"/crypto_keyfile.bin","present":true,"luks_uuid":["{LUKS}"]}}"#).as_str())
+        Some(format!(r#"{{"file":"/crypto_keyfile.bin","present":true,"luks_uuid":["{LUKS}"],"opens":{{"{LUKS}":true}}}}"#).as_str())
     );
     let kernels = arr(&v, &["boot", "kernels", "installed"]);
     assert_eq!(kernels.len(), 1, "{}", v.at(&["boot", "kernels"]).unwrap().compact());
@@ -253,7 +326,8 @@ fn mocaccino_guest() {
     let dracut = bt
         .find(&format!("chroot /mnt/bko-target sh -c {} sh /etc/crypttab /crypto_keyfile.bin\n", shell_quote(MOCACCINO_DRACUT)))
         .expect(&bt);
-    assert!(bt.contains(&format!("# MocaccinoOS: /boot/initramfs-{KNAME} remade by mocaccino-dracut --rebuild-all --force")), "{bt}");
+    assert!(bt.contains(&format!("# MocaccinoOS: /boot/initramfs-{KNAME} remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one)")), "{bt}");
+    assert!(!bt.contains("--force"), "{bt}");
     let g = bt
         .find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Mocaccino_Linux --no-nvram\n")
         .expect(&bt);
@@ -282,28 +356,21 @@ fn mocaccino_guest() {
 
 /// The key file's keyslot, and the image step, where the record differs:
 /// an older dump without `dracut_key` (the passphrase alone, as before),
-/// a key file missing at the dump or a header with one keyslot (a note,
-/// nothing added), crypttab naming the key file (crypttab's, the field
-/// changes nothing), and a dump with no mocaccino-dracut or no image (a
-/// plan problem).  As Gentoo (os-release's ID=gentoo), the same disk is
-/// Gentoo's: installkernel's name, no mocaccino-dracut.
+/// a key file missing at the dump (a note, nothing added, and the image
+/// check leaves it out), a key file that didn't open the container or a
+/// dump that didn't try (a note, nothing added: no keyslot count stands
+/// in for the evidence), crypttab naming the key file (crypttab's, the
+/// field changes nothing), a key path the image check can't take, and a
+/// dump with no mocaccino-dracut or no image (a plan problem).  As Gentoo
+/// (os-release's ID=gentoo), the same disk is Gentoo's: installkernel's
+/// name, no mocaccino-dracut.
 #[test]
 fn mocaccino_key_slot_and_image_cases() {
     let m = mapper();
     let tmp = format!("{RUN_DIR}/keys/{m}");
-    let v = run(&mocaccino(true), true, runner());
-    let without = |v: &Value, field: &str| {
-        let mut v = v.clone();
-        let i = v.at(&["boot", "initramfs"]).unwrap();
-        let mut o = crate::json::Obj::new();
-        if let Value::Obj(x) = i {
-            for (k, y) in x.iter().filter(|(k, _)| k.as_str() != field) {
-                o.put(k, y.clone());
-            }
-        }
-        v.at_mut(&["boot"]).unwrap().put("initramfs", o.build());
-        v
-    };
+    let t = mocaccino(true);
+    let v = run(&t, true, runner(&t));
+    let without = |v: &Value, field: &str| without_in(v, &["boot", "initramfs"], field);
     // An older dump: no keyslot of the key file, the passphrase only.
     let b = plan(&without(&v, "dracut_key"), &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
@@ -313,7 +380,9 @@ fn mocaccino_key_slot_and_image_cases() {
     // The image step's checks then leave the key file out.
     assert!(bt.contains(&format!("sh -c {} sh /etc/crypttab\n", shell_quote(MOCACCINO_DRACUT))), "{bt}");
     // The key file missing at the dump.
-    let nokey = run(&mocaccino(false), true, runner());
+    let t = mocaccino(false);
+    let nokey = run(&t, true, runner(&t));
+    assert!(nokey.at(&["boot", "initramfs", "dracut_key", "opens"]).is_none());
     assert_eq!(nokey.at(&["boot", "initramfs", "dracut_key", "present"]), Some(&Value::Bool(false)));
     let b = plan(&nokey, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
@@ -321,14 +390,38 @@ fn mocaccino_key_slot_and_image_cases() {
     assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
     let want = format!("{m}: dracut's install_items names /crypto_keyfile.bin, but there was no such file when the dump was made: no keyslot of it is added");
     assert!(b.notes.contains(&want), "{:?}", b.notes);
-    // One keyslot in the source's header.
-    let mut one = v.clone();
-    one.at_mut(&["storage", "disks", "0", "partitions", "1", "content"]).unwrap().put("keyslots_active", 1u64);
-    let b = plan(&one, &[]);
+    // Nor is it in the image check: the restore has no such file.
+    assert!(bt.contains(&format!("sh -c {} sh /etc/crypttab\n", shell_quote(MOCACCINO_DRACUT))), "{bt}");
+    // The key file didn't open the container when the dump tried it (two
+    // keyslots in the header all the same): nothing added, a note.
+    let t = mocaccino(true);
+    let r = FakeRunner::default().with(&format!("luet search --installed --quiet --system-dbpath {} --system-target / .", luet_copy(&t)), LUET);
+    let no = run(&t, true, r);
+    assert_eq!(no.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":false}}"#)));
+    assert_eq!(no.at(&["storage", "disks", "0", "partitions", "1", "content", "keyslots_active"]).and_then(Value::as_u64), Some(2));
+    let b = plan(&no, &[]);
     let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
     assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
-    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but the source's LUKS header had 1 keyslot no token holds, so the key file had none of its own there: no keyslot of it is added");
+    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
     assert!(b.notes.contains(&want), "{:?}", b.notes);
+    // A dump that didn't try (made before `opens`, or without root): the
+    // conservative way, a note and nothing added, two keyslots or not.
+    let b = plan(&without_in(&v, &["boot", "initramfs", "dracut_key"], "opens"), &[]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    assert!(!asm.contains("luksAddKey") && !bt.contains("luksAddKey"), "{asm}{bt}");
+    let want = format!("{m}: dracut's install_items carries /crypto_keyfile.bin, but the dump didn't try whether it opens the source's container (a dump made before it did, or without root or cryptsetup): no keyslot of it is added, as the source may have had none");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
+    let t = mocaccino(true);
+    let unpriv = run(&t, false, runner(&t));
+    assert!(unpriv.at(&["boot", "initramfs", "dracut_key", "opens"]).is_none(), "{}", unpriv.at(&["boot", "initramfs"]).unwrap().compact());
+    // A key path with white space or glob bytes: the image check can't
+    // take it, the plan says so.
+    for bad in ["/crypto keyfile.bin", "/crypto*.bin", "/k[1].bin", "/a|b", "/a\\b"] {
+        let mut k = v.clone();
+        k.at_mut(&["boot", "initramfs", "dracut_key"]).unwrap().put("file", bad);
+        let b = plan(&k, &[]);
+        assert!(b.problems.iter().any(|p| p.starts_with("MocaccinoOS: the key file dracut's install_items carries") && p.contains("can't take as it is")), "{bad}: {:?}", b.problems);
+    }
     // Another container's rd.luks.uuid=: not this one's.
     let mut other = v.clone();
     other.at_mut(&["boot", "initramfs", "dracut_key"]).unwrap().put("luks_uuid", Value::Arr(vec!["0ddc0ffe-0000-4000-8000-000000000001".into()]));
@@ -340,7 +433,7 @@ fn mocaccino_key_slot_and_image_cases() {
     // field changes nothing.
     let t = mocaccino(true);
     t.file("/etc/crypttab", format!("{m} UUID={LUKS} /crypto_keyfile.bin luks\n"));
-    let tab = run(&t, true, runner());
+    let tab = run(&t, true, runner(&t));
     assert!(tab.at(&["boot", "initramfs", "dracut_key"]).is_some());
     let (a, b) = (plan(&tab, &[]), plan(&without(&tab, "dracut_key"), &[]));
     assert_eq!(plan_text_of(a.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Assemble)));
@@ -353,16 +446,162 @@ fn mocaccino_key_slot_and_image_cases() {
     let t = mocaccino(true);
     std::fs::remove_file(t.p(&format!("/boot/initramfs-{KNAME}"))).unwrap();
     std::fs::remove_file(t.p("/boot/Initrd")).unwrap();
-    let b = plan(&run(&t, true, runner()), &[]);
+    let b = plan(&run(&t, true, runner(&t)), &[]);
     assert!(b.problems.iter().any(|p| p.starts_with("MocaccinoOS: no kernel in /boot")), "{:?}", b.problems);
     // The same disk saying ID=gentoo: Gentoo's arm (Portage, which it
     // hasn't), never mocaccino-dracut.
     let t = mocaccino(true);
     t.file("/etc/os-release", "NAME='Gentoo'\nID='gentoo'\nPRETTY_NAME='Gentoo Linux'\nVERSION_ID='2.18'\n");
-    let g = run(&t, true, runner());
+    let g = run(&t, true, runner(&t));
     assert_eq!(s(&g, &["os", "id"]), "gentoo");
     assert!(g.at(&["boot", "initramfs", "mocaccino_dracut"]).is_none());
     assert!(g.at(&["boot", "packages", "grub"]).is_none());
     let bt = plan_text_of(plan(&g, &[]).stage(Stage::Boot));
     assert!(!bt.contains("mocaccino-dracut"), "{bt}");
+}
+
+/// A second kernel in /boot without an image: the dump lists it with no
+/// initrd, and the plan remakes only the image there is (mocaccino-dracut
+/// without `--force`, which would make one for it: the script's check
+/// after fails the step should any new /boot/initramfs-* appear,
+/// `load::mocaccino`'s script test).
+#[test]
+fn mocaccino_kernel_without_image() {
+    let t = mocaccino(true);
+    let lts = "lts-x86_64-6.12.60-mocaccino";
+    t.file(&format!("/boot/kernel-{lts}"), vec![b'k'; 30]).dir("/usr/lib/modules/6.12.60-mocaccino/kernel");
+    let v = run(&t, true, runner(&t));
+    let kernels = arr(&v, &["boot", "kernels", "installed"]);
+    assert_eq!(kernels.len(), 2, "{}", v.at(&["boot", "kernels"]).unwrap().compact());
+    let k = kernels.iter().find(|k| k.get("version").and_then(Value::as_str) == Some(lts)).unwrap();
+    assert!(k.get("initrd_bytes").is_none_or(Value::is_null), "{}", k.compact());
+    let b = plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = plan_text_of(b.stage(Stage::Boot));
+    assert!(bt.contains(&format!("# MocaccinoOS: /boot/initramfs-{KNAME} remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one)")), "{bt}");
+    assert!(!bt.contains(&format!("initramfs-{lts}")) && !bt.contains("initramfs-vanilla-x86_64-6.12.60") && !bt.contains("--force"), "{bt}");
+    assert_eq!(bt.matches("\n# MocaccinoOS: /boot/initramfs-").count(), 1, "{bt}");
+}
+
+/// /etc/mocaccino-dracut.conf: the dump lists which of mocaccino-dracut's
+/// variables it names; the plan refuses one that can move or rename the
+/// images (or sources another file), notes dracut's arguments, and takes
+/// a file of comments alone, or none, as no change.
+#[test]
+fn mocaccino_dracut_conf_cases() {
+    let t = mocaccino(true);
+    let v = run(&t, true, runner(&t));
+    assert!(v.at(&["boot", "initramfs", "mocaccino_dracut_conf"]).is_none());
+    for (conf, field, refused) in [
+        ("# MOCACCINO_INITRD_DIR=/boot/x\n", "[]", false),
+        ("MOCACCINO_INITRD_DIR=/boot/initrds\n", r#"["MOCACCINO_INITRD_DIR"]"#, true),
+        ("export MOC_DEFAULT_KTYPE=lts  # LTS\n", r#"["MOC_DEFAULT_KTYPE"]"#, true),
+        ("MOCACCINO_INITRD_SUFFIX=moc; MOC_ARCH=x86_64\n", r#"["MOCACCINO_INITRD_SUFFIX","MOC_ARCH"]"#, true),
+        ("MOCACCINO_DRACUT_COMMON_ARGS=\"-H -q -f -o systemd\"\n", r#"["MOCACCINO_DRACUT_COMMON_ARGS"]"#, false),
+        (". /etc/mocaccino-dracut.local\n", r#"["source"]"#, true),
+        ("[ -f /x ] && source /x\n", r#"["source"]"#, true),
+    ] {
+        t.file("/etc/mocaccino-dracut.conf", conf);
+        let v = run(&t, true, runner(&t));
+        assert_eq!(v.at(&["boot", "initramfs", "mocaccino_dracut_conf"]).map(Value::compact).as_deref(), Some(field), "{conf}");
+        let b = plan(&v, &[]);
+        let bt = plan_text_of(b.stage(Stage::Boot));
+        if refused {
+            assert!(b.problems.iter().any(|p| p.starts_with("MocaccinoOS: /etc/mocaccino-dracut.conf sets ")), "{conf}: {:?}", b.problems);
+            assert!(!bt.contains("mocaccino-dracut --rebuild-all"), "{bt}");
+        } else {
+            assert!(b.problems.is_empty(), "{conf}: {:?}", b.problems);
+            assert!(bt.contains("mocaccino-dracut --rebuild-all"), "{bt}");
+        }
+        assert_eq!(b.notes.iter().any(|n| n.contains("sets MOCACCINO_DRACUT_COMMON_ARGS")), conf.starts_with("MOCACCINO_DRACUT_COMMON_ARGS"), "{:?}", b.notes);
+    }
+    // Unreadable at the dump: refused too.
+    let mut u = v.clone();
+    u.at_mut(&["boot", "initramfs"]).unwrap().put("mocaccino_dracut_conf", Value::Null);
+    let b = plan(&u, &[]);
+    assert!(b.problems.iter().any(|p| p.starts_with("MocaccinoOS: the dump couldn't read /etc/mocaccino-dracut.conf")), "{:?}", b.problems);
+}
+
+/// Two containers under / (a btrfs over the root's container and a
+/// second one, `TWO`), each named by an `rd.luks.uuid=`: dracut opens
+/// both, so there is no one-container rule; each gets the key file's
+/// keyslot back where the dump found the key file opens it, and a note
+/// where it didn't.
+#[test]
+fn mocaccino_two_containers() {
+    let t = mocaccino_with(true, true);
+    let both = runner(&t).with(&test_key(&t, "/dev/vda3"), "");
+    let v = run(&t, true, both);
+    let k = v.at(&["boot", "initramfs", "dracut_key"]).unwrap();
+    assert_eq!(k.get("luks_uuid").map(Value::compact), Some(format!(r#"["{LUKS}","{TWO}"]"#)));
+    assert_eq!(k.get("opens").map(Value::compact), Some(format!(r#"{{"{LUKS}":true,"{TWO}":true}}"#)));
+    let under_root = |v: &Value| {
+        let mut w = v.clone();
+        let root = w
+            .at(&["storage", "mounts"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))
+            .and_then(|m| m.get("device").and_then(Value::as_str))
+            .unwrap()
+            .to_string();
+        let fs = crate::json::parse(&format!(r#"{{"uuid": "5e5e5e5e-0000-4000-8000-000000000002", "devices": ["dm-1", "{root}"], "subvolumes": []}}"#)).unwrap();
+        match w.at_mut(&["storage", "btrfs"]) {
+            Some(Value::Arr(a)) => a.push(fs),
+            _ => w.at_mut(&["storage"]).unwrap().put("btrfs", Value::Arr(vec![fs])),
+        }
+        w
+    };
+    let m = mapper();
+    let m2 = format!("luks-{TWO}");
+    let b = plan(&under_root(&v), &[]);
+    let (asm, bt) = (plan_text_of(b.stage(Stage::Assemble)), plan_text_of(b.stage(Stage::Boot)));
+    for n in [&m, &m2] {
+        assert!(asm.contains(&format!("# {n}: the source had a keyslot of the key file /crypto_keyfile.bin, which dracut's install_items carries into the initramfs; until that's restored, a temporary key, and a new passphrase beside it\n")), "{n}\n{asm}");
+        assert!(bt.contains(&format!("# {n}: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside the new passphrase")), "{n}\n{bt}");
+    }
+    assert!(!b.notes.iter().any(|n| n.contains("more than one container")), "{:?}", b.notes);
+    // The key file opens the root's container only: TWO gets a note.
+    let t = mocaccino_with(true, true);
+    let v = run(&t, true, runner(&t));
+    assert_eq!(v.at(&["boot", "initramfs", "dracut_key", "opens"]).map(Value::compact), Some(format!(r#"{{"{LUKS}":true,"{TWO}":false}}"#)));
+    let b = plan(&under_root(&v), &[]);
+    let bt = plan_text_of(b.stage(Stage::Boot));
+    assert!(bt.contains(&format!("# {m}: the restored key file /crypto_keyfile.bin (dracut's install_items")), "{bt}");
+    assert!(!bt.contains(&format!("# {m2}: the restored key file")), "{bt}");
+    let want = format!("{m2}: dracut's install_items carries /crypto_keyfile.bin, but it didn't open the source's container when the dump tried it (cryptsetup open --test-passphrase), so the key file had no keyslot there: no keyslot of it is added");
+    assert!(b.notes.contains(&want), "{:?}", b.notes);
+    // TWO not under / (no btrfs over both): its rd.luks.uuid= is left out.
+    let b = plan(&v, &[]);
+    assert!(!b.notes.iter().any(|n| n.starts_with(&format!("{m2}: dracut's"))), "{:?}", b.notes);
+}
+
+/// luet's database: copied, never opened in place (luet opens its bolt
+/// file read-write); without root, nothing is read and luet isn't run.
+#[test]
+fn mocaccino_luet_copy() {
+    let t = mocaccino(true);
+    let r = runner(&t);
+    let calls = r.calls.clone();
+    let v = run(&t, false, r);
+    assert!(v.at(&["boot", "packages", "grub"]).is_none(), "{}", v.at(&["boot", "packages"]).map(Value::compact).unwrap_or_default());
+    assert!(!calls.borrow().iter().any(|c| c.starts_with("luet ")), "{:?}", calls.borrow());
+    // database_path elsewhere: luet.yaml's is the one copied.
+    let t = mocaccino(true);
+    std::fs::remove_file(t.p("/var/luet/db/luet.db")).unwrap();
+    t.file("/etc/luet/luet.yaml", "system:\n  # elsewhere\n  database_path: '/srv/luet'\n").file("/srv/luet/luet.db", "bolt2");
+    let sys = crate::sys::Sys::new(t.root(), Box::new(runner(&t)), true);
+    assert_eq!(crate::boot::luet_db(&sys).as_deref(), Some("/srv/luet/luet.db"));
+    let p = crate::boot::luet_packages(&sys);
+    assert!(p.iter().any(|p| p.name == "grub"), "{p:?}");
+    assert!(!Path::new(&luet_copy(&t)).exists());
+    assert_eq!(std::fs::read(t.p("/srv/luet/luet.db")).unwrap(), b"bolt2");
+    // No database: luet isn't run.
+    std::fs::remove_file(t.p("/srv/luet/luet.db")).unwrap();
+    let r = runner(&t);
+    let calls = r.calls.clone();
+    let sys = crate::sys::Sys::new(t.root(), Box::new(r), true);
+    assert!(crate::boot::luet_packages(&sys).is_empty());
+    assert!(!calls.borrow().iter().any(|c| c.starts_with("luet ")), "{:?}", calls.borrow());
 }

@@ -1,7 +1,7 @@
 //! `load` for `MocaccinoOS` (docs/design/mocaccino.md, "bko-holt"): its
 //! boot stage is Linux's (crypttab's and `install_items`' key files, GRUB,
 //! the boot entries) but for the initramfs, which
-//! `mocaccino-dracut --rebuild-all --force` remakes under `MocaccinoOS`'s own name,
+//! `mocaccino-dracut --rebuild-all` remakes under `MocaccinoOS`'s own name,
 //! `/boot/initramfs-TYPE-ARCH-K` (`MOCACCINO_DRACUT`), never the
 //! `/boot/initramfs-K.img` Gentoo's arm (`gentoo_initramfs`) would make:
 //! `MocaccinoOS` has /etc/gentoo-release, but its os id wins.
@@ -27,9 +27,11 @@ impl Builder<'_> {
     /// `initramfs-TYPE-ARCH-K`, K ending in `-mocaccino`), checking after
     /// that each remade image still has dracut's crypt module, etc/crypttab
     /// and the key file dracut's `install_items` carries
-    /// (`boot.initramfs.dracut_key`), each as the restored one had it.
-    /// Refused at plan time when the dump found no mocaccino-dracut or no
-    /// such image.
+    /// (`boot.initramfs.dracut_key`, when it was there at the dump), each
+    /// as the restored one had it, and its resume= too.  Refused at plan
+    /// time when the dump found no mocaccino-dracut or no such image, when
+    /// /etc/mocaccino-dracut.conf sets (or may set) the images' place or
+    /// names, or when the key file's path has bytes the check can't take.
     pub(crate) fn mocaccino_initramfs(&mut self, t: &str) -> Vec<Cmd> {
         if self.layout.v.at(&["boot", "initramfs", "mocaccino_dracut"]) == Some(&Value::Bool(false)) {
             self.problems.push(format!("MocaccinoOS: the dump found no {}, which makes its initramfs (/boot/initramfs-TYPE-ARCH-K); bko-holt load remakes it with that only", crate::boot::MOCACCINO_DRACUT));
@@ -48,9 +50,39 @@ impl Builder<'_> {
             self.problems.push("MocaccinoOS: no kernel in /boot (kernel-TYPE-ARCH-K, K ending in -mocaccino) has an initramfs-TYPE-ARCH-K, which mocaccino-dracut remakes".into());
             return Vec::new();
         }
+        match self.layout.v.at(&["boot", "initramfs", "mocaccino_dracut_conf"]) {
+            None => {}
+            Some(Value::Arr(a)) => {
+                let set: Vec<&str> = a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|n| *n != "MOCACCINO_DRACUT_COMMON_ARGS")
+                    .collect();
+                if !set.is_empty() {
+                    self.problems.push(format!("MocaccinoOS: {} sets {} (or may: bash sources it), which can move or rename mocaccino-dracut's images and kernels; bko-holt load remakes them, and checks them, only at its defaults (/boot/initramfs-TYPE-ARCH-K beside /boot/kernel-TYPE-ARCH-K, K ending in -mocaccino)", crate::boot::MOCACCINO_DRACUT_CONF, set.join(", ")));
+                    return Vec::new();
+                }
+                if a.iter().any(|n| n.as_str() == Some("MOCACCINO_DRACUT_COMMON_ARGS")) {
+                    self.notes.push(format!("MocaccinoOS: {} sets MOCACCINO_DRACUT_COMMON_ARGS, dracut's arguments; mocaccino-dracut runs with them as the source's did, and each image is checked after", crate::boot::MOCACCINO_DRACUT_CONF));
+                }
+            }
+            Some(_) => {
+                self.problems.push(format!("MocaccinoOS: the dump couldn't read {}, which can move or rename mocaccino-dracut's images; bko-holt load remakes them only at its defaults", crate::boot::MOCACCINO_DRACUT_CONF));
+                return Vec::new();
+            }
+        }
         let mut paths = vec!["/etc/crypttab".to_string()];
-        if let Some((file, _, _, true)) = self.layout.encrypt_hook_key() {
-            if file.len() > 1 && file.starts_with('/') && !file.contains(char::is_whitespace) && !paths.contains(&file) {
+        // The key file install_items carries, checked in the image only
+        // where it was there at the dump (else the restore has none to
+        // put in), and only a path the script's checks take as it is: no
+        // glob or case pattern bytes, no backslash (awk -v reads escapes),
+        // no white space (word splitting).
+        if let Some((file, true, _, true)) = self.layout.encrypt_hook_key() {
+            if !file.starts_with('/') || file.len() < 2 || file.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '|' | '\\')) {
+                self.problems.push(format!("MocaccinoOS: the key file dracut's install_items carries, {file:?}, has white space or one of * ? [ ] | \\ in its path, which the image check after mocaccino-dracut can't take as it is"));
+                return Vec::new();
+            }
+            if !paths.contains(&file) {
                 paths.push(file);
             }
         }
@@ -58,7 +90,7 @@ impl Builder<'_> {
         let mut argv: Vec<&str> = vec!["chroot", t, "sh", "-c", MOCACCINO_DRACUT, "sh"];
         argv.extend(paths.iter().map(String::as_str));
         vec![Cmd::new(&argv).why(format!(
-            "MocaccinoOS: {} remade by mocaccino-dracut --rebuild-all --force, as its installer makes it, with each restored image's kernel modules and resume module kept; each must then be new and hold what the restored one held of dracut's crypt module, {}",
+            "MocaccinoOS: {} remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one), as its installer makes it, with each restored image's kernel modules, resume module and resume= kept; each must then be new and hold what the restored one held of dracut's crypt module, {}, and /boot have no new initramfs-*",
             images.join(", "),
             paths.join(" and ")
         ))]
@@ -71,6 +103,9 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Output, Stdio};
 
+    /// A fake lsinitrd's start: `lsinitrd -f FILE IMAGE` prints nothing
+    /// (no 95resume.conf, no 01-default.conf).
+    const NOF: &str = "case $1 in -f) exit 0 ;; esac; ";
     const KNAME: &str = "vanilla-x86_64-6.18.65-mocaccino";
     const K: &str = "6.18.65-mocaccino";
 
@@ -170,7 +205,7 @@ mod tests {
         let old_l = write_l("old", &old);
         // lsinitrd: the restored image's listing, or NEW's for an image
         // mocaccino-dracut wrote ("new").
-        let lsinitrd = |new: &str| format!("if [ \"$(cat \"$1\")\" = new ]; then cat '{new}'; else cat '{old_l}'; fi");
+        let lsinitrd = |new: &str| format!("{NOF}if [ \"$(cat \"$1\")\" = new ]; then cat '{new}'; else cat '{old_l}'; fi");
         let new_full = write_l("new", &old);
         // mocaccino-dracut: its arguments and the drop-in printed, the
         // kernel's image written.
@@ -206,7 +241,7 @@ mod tests {
         let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", lsinitrd(&new_full))]);
         let o = run(&script, &b, &r, &tmp);
         assert!(o.status.success(), "{}", err(&o));
-        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all --force\n{keep}"));
+        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all\n{keep}"));
         assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n");
         assert!(!conf.exists());
         assert_eq!(mtime(&confd), dir_mtime);
@@ -230,10 +265,10 @@ mod tests {
         reset();
         let ol = write_l("old-bare", &listing(K, &[], &f[..2]));
         let nl = write_l("new-bare", &listing(K, &[], &[]));
-        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", format!("if [ \"$(cat \"$1\")\" = new ]; then cat '{nl}'; else cat '{ol}'; fi"))]);
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", format!("{NOF}if [ \"$(cat \"$1\")\" = new ]; then cat '{nl}'; else cat '{ol}'; fi"))]);
         let o = run(&script, &b, &r, &tmp);
         assert!(o.status.success(), "{}", err(&o));
-        assert_eq!(out(&o), "mocaccino-dracut --rebuild-all --force\nadd_drivers+=\" xfs \"\n");
+        assert_eq!(out(&o), "mocaccino-dracut --rebuild-all\nadd_drivers+=\" xfs \"\n");
 
         // Not remade (mocaccino-dracut exits 0 and writes nothing).
         reset();
@@ -283,7 +318,7 @@ mod tests {
         std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
         std::fs::write(&p2, "").unwrap();
         let ol2 = write_l("old2", &listing(k2, &full, &[&format!("usr/lib/modules/{k2}/kernel/fs/ext4/ext4.ko.zst"), "etc/crypttab", "crypto_keyfile.bin"]));
-        let ls2 = format!("if [ \"$(cat \"$1\")\" = new ]; then cat '{new_full}'; else case $1 in *lts*) cat '{ol2}' ;; *) cat '{old_l}' ;; esac; fi");
+        let ls2 = format!("{NOF}if [ \"$(cat \"$1\")\" = new ]; then cat '{new_full}'; else case $1 in *lts*) cat '{ol2}' ;; *) cat '{old_l}' ;; esac; fi");
         let both = format!(
             "echo \"mocaccino-dracut $*\"; cat '{c}'; echo new > '{}'; echo new > '{}'",
             img.display(),
@@ -295,7 +330,78 @@ mod tests {
         let b = bin(&[("mocaccino-dracut", both), ("lsinitrd", ls2), ("modinfo", modinfo)]);
         let o = run(&script, &b, &r, &tmp);
         assert!(o.status.success(), "{}", err(&o));
-        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all --force\n{keep}"));
+        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all\n{keep}"));
         assert!(!conf.exists());
+
+        // Two kernels with different resume= in their images: one drop-in
+        // can't keep both, nothing runs.
+        reset();
+        std::fs::write(&img2, "old").unwrap();
+        let ls_res2 = format!(
+            "case $1 in -f) case $3 in *lts*) echo resume=UUID=aaaa-0001 ;; *) echo resume=UUID=aaaa-0002 ;; esac; exit 0 ;; esac; case $1 in *lts*) cat '{ol2}' ;; *) cat '{old_l}' ;; esac"
+        );
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", ls_res2), ("modinfo", "exit 0".into())]);
+        let o = run(&script, &b, &r, &tmp);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("etc/cmdline.d/95resume.conf differ"), "{}", err(&o));
+        assert_eq!(out(&o), "");
+
+        // A kernel without an image (the LTS one's image gone): nothing is
+        // made for it (no --force) and the step passes; should an image
+        // for it appear all the same, the step fails.
+        std::fs::remove_file(&img2).unwrap();
+        let dir_mtime = reset();
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", lsinitrd(&new_full))]);
+        let o = run(&script, &b, &r, &tmp);
+        assert!(o.status.success(), "{}", err(&o));
+        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all\n{keep}"));
+        assert!(!img2.exists());
+        assert_eq!(mtime(&confd), dir_mtime);
+        reset();
+        let forced = format!("echo \"mocaccino-dracut $*\"; echo new > '{}'; echo new > '{}'", img.display(), img2.display());
+        let b = bin(&[("mocaccino-dracut", forced), ("lsinitrd", lsinitrd(&new_full))]);
+        let o = run(&script, &b, &r, &tmp);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains(&format!("{} is new: mocaccino-dracut made an image the restored system hadn't", img2.display())), "{}", err(&o));
+        assert!(!err(&o).contains(&format!("{} is new", img.display())), "{}", err(&o));
+        std::fs::remove_file(&img2).unwrap();
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+
+        // The restored image's 95resume.conf: kept by kernel_cmdline+= in
+        // the drop-in, and the remade image must have each word of it on
+        // its command line (95resume.conf or 01-default.conf).
+        let res = |new95: &str, new01: &str, old95: &str| {
+            format!(
+                "case $1 in -f) n=; [ \"$(cat \"$3\")\" = new ] && n=1; case $2 in etc/cmdline.d/95resume.conf) if [ -n \"$n\" ]; then printf '%s' '{new95}'; else printf '%s\\n' '{old95}'; fi ;; etc/cmdline.d/01-default.conf) [ -z \"$n\" ] || printf '%s' '{new01}' ;; esac; exit 0 ;; esac; if [ \"$(cat \"$1\")\" = new ]; then cat '{new_full}'; else cat '{old_l}'; fi"
+            )
+        };
+        let resume = "resume=UUID=40c0-5a5a resume_offset=34816";
+        let keep_res = format!("{keep}kernel_cmdline+=\" {resume} \"\n");
+        let dir_mtime = reset();
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", res("", &format!(" {resume} "), resume))]);
+        let o = run(&script, &b, &r, &tmp);
+        assert!(o.status.success(), "{}", err(&o));
+        assert_eq!(out(&o), format!("mocaccino-dracut --rebuild-all\n{keep_res}"));
+        assert!(!conf.exists());
+        assert_eq!(mtime(&confd), dir_mtime);
+        // In host-only dracut's own 95resume.conf: as good.
+        reset();
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", res(&format!("{resume}\n"), "", resume))]);
+        assert!(run(&script, &b, &r, &tmp).status.success());
+        // Not on the remade image's command line: fails.
+        reset();
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", res("resume=UUID=40c0-5a5a", "", resume))]);
+        let o = run(&script, &b, &r, &tmp);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("has no resume_offset=34816 on its command line (etc/cmdline.d), which the restored one had"), "{}", err(&o));
+        // A 95resume.conf with shell bytes: not put in the drop-in.
+        reset();
+        let b = bin(&[("mocaccino-dracut", md(true)), ("lsinitrd", res("", "", "resume=$(reboot)"))]);
+        let o = run(&script, &b, &r, &tmp);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("has more than letters, digits, spaces"), "{}", err(&o));
+        assert_eq!(out(&o), "");
+        assert!(!conf.exists());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
 }

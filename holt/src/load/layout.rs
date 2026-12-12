@@ -530,6 +530,22 @@ impl Layout {
             .collect();
         Some((file, present, devices, dracut))
     }
+
+    /// Whether dracut's `install_items` key file opened the container
+    /// whose LUKS UUID is UUID when the dump tried it
+    /// (`boot.initramfs.dracut_key.opens`, `cryptsetup open
+    /// --test-passphrase --key-file`): None where it wasn't tried (a dump
+    /// older than the field, one made without root or cryptsetup, or a
+    /// container whose device the dump didn't find).
+    pub fn dracut_key_opens(&self, uuid: &str) -> Option<bool> {
+        match self.v.at(&["boot", "initramfs", "dracut_key", "opens"])? {
+            Value::Obj(o) => o
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(uuid))
+                .and_then(|(_, v)| v.as_bool()),
+            _ => None,
+        }
+    }
 }
 
 /// What `--pools` makes of a layout (`Layout::only_pools`).

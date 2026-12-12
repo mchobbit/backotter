@@ -434,17 +434,27 @@ hand, then `--only boot`.
   `install_items` carries into the initramfs (/crypto_keyfile.bin, or
   `rd.luks.key=`'s path when it names no key device) for the containers
   the boot entries name by `rd.luks.uuid=` or `rd.luks.name=UUID=`:
-  `file`, `present` and `luks_uuid` (each UUID, `luks-` taken off).
+  `file`, `present`, `luks_uuid` (each UUID, `luks-` taken off) and,
+  with the file there and the dump run as root, `opens` (each UUID whose
+  LUKS device the dump found: whether `cryptsetup open --test-passphrase
+  --key-file FILE DEVICE` opened it).  dracut's configuration is read as
+  dracut reads it (/etc/dracut.conf, then /etc/dracut.conf.d and
+  /usr/lib/dracut/dracut.conf.d sorted together, /etc shadowing).
   MocaccinoOS's Calamares writes crypttab's key field as `none`, puts
   /crypto_keyfile.bin in the LUKS1 root's second keyslot and in
-  `install_items`; `load` gives that keyslot back as for
-  `encrypt_key`, for the one container under / so named whose source
-  header had two keyslots or more.
+  `install_items`; `load` gives that keyslot back as for `encrypt_key`,
+  for each container under / so named that `opens` says the key file
+  opened; with no `opens` (an older dump, no root), a note and none.
 - `boot.initramfs.mocaccino_dracut`, on MocaccinoOS (os-release's
   `ID=mocaccinoos`, which wins over its /etc/gentoo-release): whether
   /usr/bin/mocaccino-dracut is there; `load` remakes its
-  /boot/initramfs-TYPE-ARCH-K with it.  Its generator is `dracut`, and
-  `boot.packages` are luet's (`luet search --installed --quiet .`).
+  /boot/initramfs-TYPE-ARCH-K with it.  `boot.initramfs.mocaccino_dracut_conf`,
+  with /etc/mocaccino-dracut.conf there: which of mocaccino-dracut's
+  variables it names (`source` where it sources a file or runs eval; null
+  when unreadable); `load` refuses one that can move or rename the images.
+  Its generator is `dracut`, and `boot.packages` are luet's (`luet search
+  --installed --quiet .`, as root, on a private copy of luet's database:
+  luet opens it read-write).
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
   the booted deployment, every deployment, the loader entries and the
   deployment each leads to, composefs's and the repository's settings,

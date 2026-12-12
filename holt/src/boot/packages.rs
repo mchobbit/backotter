@@ -282,15 +282,38 @@ pub(crate) fn split_luet(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Installed packages from luet's system database (`MocaccinoOS`), as luet
-/// itself lists them (`luet search --installed --quiet .`, offline: its
-/// database is a bolt file, /var/luet/db/luet.db, mode 600, read by luet
-/// as root), the way bs1-common's `luet_packages` lists them.  Names are
-/// bare, without the category; luet has no architecture.  Lines that
-/// aren't `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
-/// when luet can't run, or can't open its database (a read-only source:
-/// luet opens it read-write).
+/// itself lists them (`luet search --installed --quiet .`, as bs1-common's
+/// `luet_packages` lists them), but never from the source's own database:
+/// luet opens its bolt file (DB/luet.db, mode 600) read-write, and makes
+/// directories beside it, so it reads a private copy (`luet_db_copy`)
+/// named by `--system-dbpath`, with `--system-target /` so luet's
+/// configuration can't put it elsewhere.  Names are bare, without the
+/// category; luet has no architecture.  Lines that aren't
+/// `CATEGORY/NAME-VERSION` (luet's messages) are skipped.  Nothing
+/// without root (the database is root's), without the database, when the
+/// copy can't be made, or when luet fails; the copy goes after.
 pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
-    let Some(t) = sys.run("luet", &["search", "--installed", "--quiet", "."]) else {
+    if !sys.privileged {
+        return Vec::new();
+    }
+    let Some(db) = luet_db(sys) else {
+        return Vec::new();
+    };
+    let dir = format!("{}/luet-db.{}", crate::sys::RUN_DIR, std::process::id());
+    let copied = luet_db_copy(sys, &db, &dir);
+    let t = if copied {
+        let at = sys.p(&dir).display().to_string();
+        sys.run(
+            "luet",
+            &["search", "--installed", "--quiet", "--system-dbpath", &at, "--system-target", "/", "."],
+        )
+    } else {
+        None
+    };
+    // Only bko-holt's own directory, made just now (or a leftover of the
+    // same name): a link there is removed, never followed.
+    let _ = std::fs::remove_dir_all(sys.p(&dir));
+    let Some(t) = t else {
         return Vec::new();
     };
     let mut out: Vec<Package> = t
@@ -301,6 +324,73 @@ pub(crate) fn luet_packages(sys: &Sys) -> Vec<Package> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The largest luet database `luet_packages` copies (`MocaccinoOS`'s is 16
+/// MiB).
+const LUET_DB_MAX: u64 = 1 << 30;
+
+/// luet's system database file: `system.database_path` of
+/// /etc/luet/luet.yaml (`MocaccinoOS`: /var/luet/db), else luet's own
+/// defaults (/var/luet/db, /var/cache/luet), each with its luet.db; the
+/// first that is a file.
+pub(crate) fn luet_db(sys: &Sys) -> Option<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    if let Some(t) = sys.read("/etc/luet/luet.yaml") {
+        let mut in_system = false;
+        for l in t.lines() {
+            let l = l.split(" #").next().unwrap_or("").trim_end();
+            if l.trim().is_empty() || l.trim_start().starts_with('#') {
+                continue;
+            }
+            if !l.starts_with([' ', '\t']) {
+                in_system = l.trim() == "system:";
+                continue;
+            }
+            if let Some(v) = l.trim().strip_prefix("database_path:").filter(|_| in_system) {
+                let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                if v.starts_with('/') && !v.split('/').any(|p| p == "..") {
+                    dirs.push(v.trim_end_matches('/').to_string());
+                }
+            }
+        }
+    }
+    dirs.extend(["/var/luet/db".to_string(), "/var/cache/luet".to_string()]);
+    dirs.into_iter().map(|d| format!("{d}/luet.db")).find(|f| sys.is_file(f))
+}
+
+/// DB copied into DIR (a new directory, mode 700, under bko-holt's run
+/// directory) as DIR/luet.db, mode 600, read and never written: whether it
+/// was.
+fn luet_db_copy(sys: &Sys, db: &str, dir: &str) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let run = sys.p(crate::sys::RUN_DIR);
+    if std::fs::symlink_metadata(&run).is_err() {
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&run);
+    }
+    if !std::fs::symlink_metadata(&run).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let d = sys.p(dir);
+    let _ = std::fs::remove_dir_all(&d);
+    if std::fs::DirBuilder::new().mode(0o700).create(&d).is_err() {
+        return false;
+    }
+    let Ok(from) = std::fs::File::open(sys.p(db)) else {
+        return false;
+    };
+    if !from.metadata().is_ok_and(|m| m.is_file() && m.len() <= LUET_DB_MAX) {
+        return false;
+    }
+    let Ok(mut to) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(d.join("luet.db"))
+    else {
+        return false;
+    };
+    std::io::copy(&mut std::io::Read::take(from, LUET_DB_MAX), &mut to).is_ok()
 }
 
 /// Whether `v` is a Portage version without its revision: `N(.N)*[a-z]?`

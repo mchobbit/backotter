@@ -388,6 +388,34 @@ pearOS's own boot rewrites, and the restore lost the key file's keyslot.
   one per login). RESULT: FAIL: 1 checks. bs1-manifest's boot-churn rules
   would need these three for pearOS (not changed).
 
+**Second restore, with the fixed bko-holt (2026-12-12).** The first
+restore's system had one keyslot, so slot 1 was re-added by hand
+(`cryptsetup luksAddKey --key-slot 1 … /crypto_keyfile.bin`) to stand
+for a stock install, and a new backup taken with bko-holt 0b642f72…
+(8da7317e + 4a57881c, staged on mybig512; the old binary kept as
+`bko-holt.prev-20261212`).
+
+- Backup `arch-20261212-055715`; its plan adds the key file's slot
+  (`luksAddKey` of the restored `/crypto_keyfile.bin`) before
+  `mkinitcpio -P` and `grub-install`.
+- `phase2` PASS; the restored header has Key Slots 0 and 1 (as the
+  source), and the passphrase opens it.
+- Restored boot: **the passphrase asked only at GRUB** (the user,
+  watching the screen); the encrypt hook opened the root with the key file.
+  The restored system came up at 192.168.68.69 (`thinkpad.local`).
+- `verify`: 604,485 files compared, 17 missing / 24 added / 450 changed,
+  2 unexpected, both pearOS's own boot churn as before
+  (`usr/local/bin/post_setup`, a new `home/default/.npm/_logs/*-debug-0.log`;
+  reflector did not rewrite the mirrorlist this time). Every other check
+  ok. RESULT: FAIL: 1 checks, for the boot churn only.
+- fsmeta/judge comparison of the old (5ad2220d) and new bko-holt
+  (stacks-judge.py `--backup-by-each`) on ubuntu26-luks (chopin) and
+  debian13-stack (cinqcent): old against new 0 unexpected, 0 intended
+  differences, identical dumps. The only fsjudge FAIL is atime on 5
+  symlinks (dev/fd, dev/std*, run/shm), which the old build shows too
+  (judge.py has no rule for symlink atime). Outputs in
+  `/bkoscratch/pearos-wt/judge-*` on each host.
+
 ```
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/pearos/pearos-bootstrap.sh S7XMNF0Y787118 \
@@ -405,7 +433,8 @@ attended, as with Manjaro.
   keyslot only when the source's header had two or more without a token,
   the container named by a boot entry's `cryptdevice=` device under /,
   no /proc/cmdline) (approved by the user 2026-12-12; the
-  fsmeta/judge comparison is run by the session that asked for it).
+  fsmeta/judge comparison showed no difference and the A100's second
+  restore asked only at GRUB, see "Real run").
   holt re-added a key file's keyslot only from crypttab's key field
   (`restored_key_files`), while pearOS's crypttab says `none` and the key
   file lives in `FILES=` of mkinitcpio.conf, so the restore lacked the

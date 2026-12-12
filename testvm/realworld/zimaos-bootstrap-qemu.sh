@@ -362,8 +362,48 @@ efi_words() {
 }
 EOF
 )
+# STEP0_FACTS: sh for the guest, the facts docs/design/zimaos.md's step 0
+# asks for (mounts, tools, the /etc overlay's state, who writes grubenv,
+# zimaos-etc-overlay). Facts only: no check reads them.
+STEP0_FACTS=$(cat <<'EOF'
+echo "## findmnt (all mounts): TARGET SOURCE FSTYPE OPTIONS FSROOT"
+findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS,FSROOT 2>&1 || true
+echo "## lsblk"
+lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS 2>&1 || true
+echo "## tools"
+for t in python3 python3.11 perl findmnt lsblk blkid getfattr setfattr unsquashfs mksquashfs rsync tar xz zstd sha256sum efibootmgr mount.vfat fsck.vfat e2fsck mkfs.ext4 sgdisk sfdisk rauc; do
+    printf '%s: %s\n' "$t" "$(command -v "$t" || echo none)"
+done
+echo "## /mnt/overlay and .etc-state"
+ls -la /mnt/overlay /mnt/overlay/.etc-state /mnt/overlay/.etc-state/generations 2>&1 || true
+echo "## inode and device of upper_etc, upper_etc/hostname"
+stat -c '%i %d %n' /mnt/overlay/upper_etc /mnt/overlay/upper_etc/hostname 2>&1 || true
+echo "## .etc-state's regular files"
+for f in /mnt/overlay/.etc-state/*; do
+    if [ -f "$f" ]; then echo "--- $f"; cat "$f"; fi
+done 2>/dev/null | head -40 || true
+echo "## who names grubenv"
+grep -rl grubenv /usr/lib/systemd/system /etc/systemd/system /usr/bin /usr/sbin /usr/lib/zimaos* 2>/dev/null | head -20 || true
+echo "## zimaos-mark-good.service"
+systemctl cat zimaos-mark-good.service 2>&1 | head -30 || true
+echo "## zimaos-etc-overlay.service"
+systemctl cat zimaos-etc-overlay.service 2>&1 | head -30 || true
+echo "## zimaos-etc-overlay"
+p=$(command -v zimaos-etc-overlay) || p=
+if [ -n "$p" ]; then
+    echo "path: $p"
+    echo "size: $(wc -c <"$p" 2>&1)"
+    echo "first 4 bytes:"; head -c 4 "$p" 2>&1 | od -c 2>&1
+else
+    echo "zimaos-etc-overlay: none"
+fi
+true
+EOF
+)
 # zimaos_checks NAME: what both ZimaOS boots must show, and their facts in
-# WORK_DIR/facts-NAME.txt (stderr kept: a missing tool shows).
+# WORK_DIR/facts-NAME.txt (stderr kept: a missing tool shows); step 0's facts
+# follow there, and zimaos-etc-overlay, when a script, goes once (the first
+# boot that has it) to WORK_DIR/facts-NAME-etc-overlay.txt.
 zimaos_checks() {
     local n=$1
     on root "$EFIVARS"'
@@ -380,6 +420,12 @@ zimaos_checks() {
              efi_mount; echo "BootCurrent (efivarfs):" $(efi_words BootCurrent); echo "BootOrder (efivarfs):" $(efi_words BootOrder)
              if command -v efibootmgr >/dev/null; then efibootmgr | grep -E "^Boot(Current|Order)"; fi
              find /mnt/overlay -maxdepth 2 2>&1 | head -40' >"$W/facts-$n.txt" 2>&1 || true
+    on root "$STEP0_FACTS" >>"$W/facts-$n.txt" 2>&1 || true
+    if ! compgen -G "$W/facts-*-etc-overlay.txt" >/dev/null; then
+        on root 'p=$(command -v zimaos-etc-overlay) && [ "$(head -c 2 "$p")" = "#!" ] && cat "$p"' \
+            >"$W/facts-$n-etc-overlay.txt" 2>/dev/null || true
+        [ -s "$W/facts-$n-etc-overlay.txt" ] || rm -f "$W/facts-$n-etc-overlay.txt"
+    fi
     check "$n: slot A booted (rauc.slot=A, casaos-system0)" on root "grep -qw rauc.slot=A /proc/cmdline && grep -qi 'root=PARTUUID=$SYSTEM0' /proc/cmdline"
     check "$n: ZimaOS 1.8.1" on root "grep -qx ID=zimaos /etc/os-release && grep -qx VERSION_ID=1.8.1 /etc/os-release"
     check "$n: /etc is the overlay" on root "test \"\$(findmnt -no FSTYPE /etc)\" = overlay"

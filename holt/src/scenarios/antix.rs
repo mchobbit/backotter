@@ -52,10 +52,14 @@ fn antix() -> Tree {
     put(
         &mut img,
         2048,
+        // Debian 13's mke2fs.conf ext4 defaults: has_journal, ext_attr,
+        // resize_inode, dir_index, orphan_file; filetype, extent, 64bit,
+        // flex_bg, metadata_csum_seed; sparse_super, large_file, huge_file,
+        // dir_nlink, extra_isize, metadata_csum.
         &ext::sample::image(
             0x4 | 0x8 | 0x10 | 0x20 | 0x1000,
-            0x2 | 0x40 | 0x80 | 0x200,
-            0x1 | 0x2 | 0x400,
+            0x2 | 0x40 | 0x80 | 0x200 | 0x2000,
+            0x1 | 0x2 | 0x8 | 0x20 | 0x40 | 0x400,
             "rootantiX26",
         ),
     );
@@ -70,7 +74,7 @@ fn antix() -> Tree {
         .file("/run/udev/data/b259:0", format!("S:{BY_ID}\nE:ID_SERIAL_SHORT=BKOANXTEST\nE:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID=5eed0a26\n"))
         .file("/run/udev/data/b259:1", format!("S:disk/by-uuid/{r}\nS:disk/by-label/rootantiX26\nE:ID_FS_TYPE=ext4\nE:ID_FS_UUID={r}\nE:ID_FS_LABEL=rootantiX26\nE:ID_FS_USAGE=filesystem\nE:ID_FS_VERSION=1.0\nE:ID_PART_ENTRY_SCHEME=dos\nE:ID_PART_ENTRY_TYPE=0x83\nE:ID_PART_ENTRY_UUID=5eed0a26-01\nE:ID_PART_ENTRY_FLAGS=0x80\n"))
         .file("/run/udev/data/b259:2", format!("S:disk/by-uuid/{w}\nS:disk/by-label/swapantiX\nE:ID_FS_TYPE=swap\nE:ID_FS_UUID={w}\nE:ID_FS_LABEL=swapantiX\nE:ID_FS_USAGE=other\nE:ID_PART_ENTRY_SCHEME=dos\nE:ID_PART_ENTRY_TYPE=0x83\nE:ID_PART_ENTRY_UUID=5eed0a26-02\n"))
-        .file("/proc/self/mountinfo", "26 1 259:1 / / rw,noatime,lazytime shared:1 - ext4 /dev/nvme0n1p1 rw\n28 26 0:5 / /dev rw - devtmpfs udev rw\n")
+        .file("/proc/self/mountinfo", "26 1 259:1 / / rw,noatime shared:1 - ext4 /dev/nvme0n1p1 rw,lazytime\n28 26 0:5 / /dev rw - devtmpfs udev rw\n")
         .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/dev/nvme0n1p2 partition 13308 0 -2\n")
         .file("/proc/cmdline", format!("BOOT_IMAGE=/boot/vmlinuz-{k} root=UUID={r} ro quiet selinux=0\n"))
         .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
@@ -114,21 +118,26 @@ fn antix() -> Tree {
 /// The antiX machine read back and planned for the same disk, as
 /// `BackShot1`'s bs1-restore maps it.
 fn antix_plan(t: &Tree) -> (Value, Built) {
-    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let v = run(t, true, FakeRunner::default());
+    let b = plan_of(&v);
+    (v, b)
+}
+
+/// The plan for a dumped layout, nvme0n1 mapped onto itself.
+fn plan_of(v: &Value) -> Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
         unreachable!()
     };
-    let b = commands::build(
+    commands::build(
         &l,
         &o,
         &Mapping {
             pairs: vec![("nvme0n1".into(), "nvme0n1".into())],
             ..Mapping::default()
         },
-    );
-    (v, b)
+    )
 }
 
 /// The dump: Debian 13 by its os-release, BIOS, the dos table with its
@@ -173,8 +182,53 @@ fn antix_dump() {
 /// off; nothing of UEFI or systemd (antiX has neither).
 #[test]
 fn antix_plan_is_debian_bios() {
-    let (_, b) = antix_plan(&antix());
+    let (v, b) = antix_plan(&antix());
     assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // GRUB's disk comes from debconf's grub-pc/install_devices (minstall's
+    // by-id link), not from the MBR fallback: the dump carries it, the plan
+    // says so, and with the MBR's GRUB gone from the layout the same
+    // grub-install is still planned.  A name nothing resolves, with no MBR
+    // to fall back on, plans none: the check has teeth.
+    assert_eq!(
+        s(&v, &["boot", "grub", "debconf", "grub-pc/install_devices"]),
+        format!("/dev/{BY_ID}")
+    );
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n
+                .starts_with("debconf's grub-pc/install_devices still names the source's disks")),
+        "{:?}",
+        b.notes
+    );
+    let gi = "chroot /mnt/bko-target grub-install --target=i386-pc /dev/nvme0n1\n";
+    let mut no_mbr = v.clone();
+    no_mbr
+        .at_mut(&["storage", "disks", "0", "boot_code"])
+        .unwrap()
+        .put("kind", "none");
+    let nb = plan_of(&no_mbr);
+    assert!(nb.problems.is_empty(), "{:?}", nb.problems);
+    let nbt: String = nb.stage(Stage::Boot).iter().map(Cmd::shell).collect();
+    assert_eq!(nbt.matches(gi).count(), 1, "{nbt}");
+    no_mbr.at_mut(&["boot", "grub", "debconf"]).unwrap().put(
+        "grub-pc/install_devices",
+        "/dev/disk/by-id/nvme-NOT_THIS_DISK",
+    );
+    let stale = plan_of(&no_mbr);
+    assert!(
+        !plan_text(&stale).contains("grub-install"),
+        "{}",
+        plan_text(&stale)
+    );
+    assert!(
+        stale
+            .problems
+            .iter()
+            .any(|p| p.starts_with("BIOS GRUB: no install device")),
+        "{:?}",
+        stale.problems
+    );
     let p = plan_text(&b);
     for want in [
         "label: dos\nlabel-id: 0x5eed0a26\n",
@@ -197,7 +251,6 @@ fn antix_plan_is_debian_bios() {
     }
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
     let ird = bt.find("update-initramfs -u -k all;").expect(&bt);
-    let gi = "chroot /mnt/bko-target grub-install --target=i386-pc /dev/nvme0n1\n";
     assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
     let g = bt.find(gi).expect(&bt);
     let off = bt.find("# os-prober off").expect(&bt);

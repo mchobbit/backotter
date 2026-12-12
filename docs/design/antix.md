@@ -376,18 +376,36 @@ The only `holt/src` changes are:
       `grub-install --target=i386-pc /dev/nvme0n1`, which comes before
       os-prober off and update-grub;
     - nothing of efibootmgr, x86_64-efi, systemctl,
-      systemd-machine-id-setup, bootctl or swapon.
+      systemd-machine-id-setup, bootctl or swapon;
+    - GRUB's disk comes from debconf's grub-pc/install_devices, not the MBR
+      fallback: the debconf note is in the plan, the same grub-install is
+      planned with the MBR's GRUB taken out of the layout, and a by-id name
+      nothing resolves then plans none.
   - `antix_is_planned_as_debian_13`: the same machine without
     `/etc/lsb-release` and `/etc/antix-version` gets the same plan and
     notes.
 
 **Fidelity gap (reported, not changed).** load's mke2fs keeps the features,
 the UUID, the label and the reserved blocks. It doesn't keep the
-superblock's maximum mount count or check interval. minstall's
-`tune2fs -c0 -C0 -i1m` gives a check interval of 2592000 s. After a restore
-it is mke2fs's default of 0, so there is no time-based fsck at boot. Every
-ext source with a non-default `-c`/`-i` is affected. Keeping them would
-change restore output, so it is left to the user.
+superblock's check interval. minstall's `tune2fs -c0 -C0 -i1m` sets three
+fields:
+- `-c0` stores a maximum mount count of -1, which is also what mke2fs
+  writes by default (`enable_periodic_fsck = 0`), so it survives a restore;
+- `-C0` sets the mount count to 0, as a fresh mke2fs does;
+- `-i1m` sets `s_checkinterval` to 2592000 s. After a restore it is
+  mke2fs's default of 0, so there is no time-based fsck at boot. This is
+  the field that is lost.
+
+holt's probe (`holt/src/probe/ext.rs`) doesn't read the superblock's
+offsets 54 (`s_max_mnt_count`) or 68 (`s_checkinterval`), and `mke2fs()`
+(`holt/src/load/commands.rs`) passes neither `-c` nor `-i`. The same holds
+for the errors behaviour: the probe records it (`errors_behavior`), but load
+never applies it (no `-e`). compare.py reads `dumpe2fs -h` only for the
+features, block and inode size (`testvm/compare/compare.py`, in
+`snapcore_mkfs_cmd`), so it wouldn't flag a lost interval either. Every ext
+source with a non-default `-i` (or `-e`) is affected. A fix changes restore
+output for every ext source, so it waits for the user's approval with an
+fsmeta/judge comparison.
 
 The plan's note "debconf's grub-pc/install_devices still names the source's
 disks" is harmless on the A100: BackShot1 restores to the same disk, whose

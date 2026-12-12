@@ -294,7 +294,9 @@ if [[ $OSTYPE == freebsd* ]]; then
     exit 0
 fi
 
-[[ -d /sys/firmware/efi ]] || die "this system wasn't booted by UEFI"
+# Booted by legacy BIOS (antiX on the A100, by CSM): no NVRAM, so no
+# BootNext; the person boots the stick from the firmware's boot menu.
+[[ -d /sys/firmware/efi ]] || die "this system wasn't booted by UEFI: there is no BootNext to set; boot the stick from the firmware's boot menu (the A100: F12), then backshot1 find-rescue (README, \"Legacy BIOS sources\")"
 if [[ ${BS1_EFI:-} == efivarfs ]] || ! command -v efibootmgr >/dev/null; then via=efivarfs; else via=efibootmgr; fi
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || die "can't reach the firmware's variables"
 

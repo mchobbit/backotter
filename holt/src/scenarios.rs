@@ -14,6 +14,7 @@ use crate::probe::{btrfs, ext, fat, luks, lvm, md, misc, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
+mod antix;
 mod bystanders;
 mod espcopies;
 mod gnomeos;

@@ -1676,6 +1676,50 @@ hostname and the paths above that adopt had written.  The restored system,
 adopted again and rebooted, answers as `thinkpad.local` with the fixed key,
 and passes the preflight.
 
+## Legacy BIOS sources: antiX 26.1, from the stick
+
+antiX 26.1 (docs/design/antix.md) is the first source booted by legacy
+BIOS: the A100 with CSM on, an MBR (dos) disk, GRUB for i386-pc in the MBR
+and the gap after it, ext4 / and a 3 GiB swap partition, no LUKS, runit as
+PID 1 and no systemd.  Its os-release is Debian 13's, so bko-holt restores
+it by Debian's path (`grub-install --target=i386-pc` onto the disk debconf
+names) and the run is named `debian-13-DATE`.  Its installer, minstall, is
+a GUI; `antix-bootstrap.sh` does what it does, from the stick:
+
+    sudo bash /mnt/bs1-backup/backshot1/antix/antix-bootstrap.sh SERIAL \
+        /mnt/bs1-backup/backshot1/antix/antiX-26.1_x64-full.iso /mnt/bs1-backup/backshot1/keys thinkpad
+
+(`testvm/realworld/antix-bootstrap.sh`, copied to the drive's
+`backshot1/antix/` beside the ISO, whose sha256 the script pins; the ISO is
+in `/bkoscratch/rebuild-inputs/antix26` on Chopin).  It erases the disk with
+that serial (never a USB disk), runs the ISO's own parted, mkfs, cp,
+live-to-installed, grub-install and update-grub from a tmpfs overlay of its
+squashfs, adds the controller's key, the fixed host key and avahi-daemon's
+runit link, and ends with `BKO-ANTIX-INSTALL-OK`.  It needs no network.
+
+Before it, in the A100's F1 setup: Secure Boot off, CSM (Legacy support)
+on, boot mode "Legacy first" or "Auto" (not UEFI only), and the NVMe's
+legacy entry before USB in the boot order.  Set it back before the next
+UEFI source.
+
+There is no NVRAM and no BootNext, so `to-stick` and `cycle` refuse (their
+messages point here) and a round goes by hand:
+
+- `stage`, `adopt` (runit: `/etc/service`), `preflight` and `phase1` as
+  usual;
+- reboot the laptop and pick the stick in the F12 menu (by UEFI or by
+  legacy: the restore writes the BIOS loader either way), then
+  `find-rescue`, `plan` and `phase2`;
+- `reboot`: F12's pick was for one boot, so the firmware's boot order
+  brings up the NVMe; then `wait-host` (its efibootmgr line prints nothing)
+  and `verify`.  bs1-verify skips the ESP entry check and the systemd
+  checks.
+
+`testvm/realworld/antix-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]`
+rehearses the install, the antiX boot and `bs1-adopt` under SeaBIOS (NVMe
+serial BKOANXTEST, the fake mybig512).  Written 2026-12-12, not yet run;
+the A100 hasn't been run either.
+
 ## Keeping a library of backups
 
 Each backup is a run of its own, named after the distro and the time:

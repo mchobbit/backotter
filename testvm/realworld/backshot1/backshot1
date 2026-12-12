@@ -536,7 +536,7 @@ EOF
     ! grep -q '^ostree yes' <<<"$info" || die "$run is an ostree system: its rollback visit needs the console; restore it by hand (README, ostree)"
     ! grep -q '^abroot yes' <<<"$info" || die "$run is an ABRoot system: its other root's visit needs the console; restore it by hand (README, ABRoot)"
     [[ $(awk '$1 == "firmware" { print $2 }' <<<"$info") == uefi ]] ||
-        die "$run is of a system not booted by UEFI: to-stick and the restore's BootNext need UEFI"
+        die "$run is of a system not booted by UEFI: to-stick and the restore's BootNext need UEFI; restore it by hand (README, \"Legacy BIOS sources\")"
     for ((i = 1; i <= count; i++)); do
         echo "=== round $i of $count: $run"
         start=$(date +%s)

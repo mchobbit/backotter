@@ -550,7 +550,7 @@ step "facts"
 lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTTYPE,UUID "$DISK"
 live sfdisk -d "$DISK" | grep -vE '^(device|unit|sector-size):'
 findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS "$T"
-grep -E '^GRUB_(DEFAULT|SAVEDEFAULT|CMDLINE_LINUX_DEFAULT|CMDLINE_LINUX)=' "$T/etc/default/grub" || true
+grep -E '^[[:space:]]*GRUB_(DEFAULT|SAVEDEFAULT|CMDLINE_LINUX_DEFAULT|CMDLINE_LINUX)=' "$T/etc/default/grub" || true
 grep -m 4 -E '^\s*(menuentry|linux|initrd)\s' "$T/boot/grub/grub.cfg"
 ls "$T/boot/grub/i386-pc/core.img" "$T"/boot/initrd.img-*
 in_root debconf-show grub-pc 2>/dev/null | grep install_devices || true

@@ -48,6 +48,24 @@ doc and the rehearsal script are written; the rehearsal hasn't run.
     `"quiet selinux=0"`, `GRUB_DISABLE_OS_PROBER=false`, and
     `GRUB_DISTRIBUTOR` comes from lsb-release's PRETTY_NAME
     ("antiX-26.1 Stephen Kapos").
+    The file starts with Debian's `GRUB_DEFAULT=0`. Its "init-diversity
+    default conditions" block comes later: an
+    `if [ -e /usr/lib/init-diversity ] || [ -e /lib/init-diversity ]` whose
+    tab-indented lines set the three values above. A second block,
+    `if [ -e /etc/init-diversity/grub_hide_cmdline_inits ]`, sets them back
+    to 0, false and n, but the squashfs has no such file. So a grep for
+    `^GRUB_` sees only `GRUB_DEFAULT=0`. `/etc/default/grub.d` is empty. The
+    rehearsal's installed `/etc/default/grub` is the squashfs's byte for
+    byte (same md5): bootman's only edit is the `GRUB_CMDLINE_LINUX_DEFAULT`
+    sed (bootman.cpp:416), and nothing in bootman.cpp sets GRUB_DEFAULT or
+    writes grubenv. The squashfs's `/etc/grub.d/00_header` (lines 39 and
+    74) indents the default line: grub.cfg says
+    `   set default="${saved_entry}"`, with three spaces. Each menu entry
+    calls `savedefault`, so GRUB writes `saved_entry=` with the entry's id
+    (`gnulinux-K-advanced-ROOTUUID`) into `/boot/grub/grubenv` at boot.
+    The menu titles are `antiX-26.1 Stephen Kapos, K`, plus a
+    `(sysvinit)`, `(s6-rc)`, `(s6-66)`, `(dinit)` or `(recovery mode)`
+    entry for each kernel.
   - runit's services are in `/etc/sv`; `/etc/service` is runsvdir's
     directory (a link to `/etc/runit/runsvdir/current`, which links to
     `default`). `default` already has ssh, dbus, connman, dhcpcd, slimski,
@@ -532,6 +550,9 @@ Only after the user says so, on the serial the user confirms
     `discard=once` on the A100. The fstab check reads the flag either way.
 11. `/boot/grub/grubenv` (GRUB_SAVEDEFAULT) rewritten at each boot doesn't
     show in the manifest: the same entry each boot, written in place.
+    The rehearsal's second run (2026-12-12) found the entry there after the
+    first boot, `saved_entry=gnulinux-6.6.139-antix.1-amd64-smp-advanced-`
+    and the root's UUID, with grubenv's mtime still the install's.
 12. The rehearsal's rescue boot under SeaBIOS uses `rescue-test.img`'s
     default entry. Its serial-console default (`--test`) works under BIOS
     GRUB as under UEFI.

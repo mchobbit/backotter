@@ -262,7 +262,7 @@ if ((${#fails[@]} == 0)); then
         on root 'cat /usr/lib/os-release /etc/antix-version; hostname; uname -r; cat /proc/1/comm /proc/cmdline; ls /sys/firmware;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID; sfdisk -d /dev/nvme0n1; swapon --show; cat /etc/fstab /etc/crypttab;
                  tune2fs -l "$(findmnt -no SOURCE /)" | grep -E "^(Maximum mount count|Check interval|Filesystem features):";
-                 ls -la /boot /boot/grub; grep -E "^GRUB_" /etc/default/grub; ls -la /etc/default/grub.d; grep -E "^\s*(menuentry|submenu) " /boot/grub/grub.cfg;
+                 ls -la /boot /boot/grub; grep -E "^[[:space:]]*GRUB_" /etc/default/grub; ls -la /etc/default/grub.d; grep -E "^\s*(menuentry|submenu) " /boot/grub/grub.cfg;
                  debconf-show grub-pc; sv status /etc/service/*; id tester; grep -E "^(root|tester):" /etc/shadow | cut -c1-12; grep -E "^127\.0\.1\.1" /etc/hosts;
                  cat /etc/machine-id' >"$W/antix-facts.txt" 2>&1 || true
         check "booted by BIOS (no /sys/firmware/efi)" on root 'test ! -d /sys/firmware/efi'
@@ -297,9 +297,13 @@ if ((${#fails[@]} == 0)); then
                      test -s /boot/grub/i386-pc/core.img && test ! -d /boot/efi/EFI'
         check "grub-pc/install_devices names this disk" \
             on root 'd=$(debconf-show grub-pc | sed -n "s/^[* ] grub-pc\/install_devices: //p"); test -n "$d" && test "$(readlink -f "$d")" = /dev/nvme0n1'
-        check "GRUB_CMDLINE_LINUX_DEFAULT is \"quiet selinux=0\" (and this boot's); init-diversity's saved default" \
+        # 00_header indents its default line ("   set default=..."), and the
+        # init-diversity block indents GRUB_DEFAULT=saved under its "if".
+        check "GRUB_CMDLINE_LINUX_DEFAULT is \"quiet selinux=0\" (and this boot's); init-diversity's saved default, grubenv naming this boot's entry" \
             on root 'grep -qx "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet selinux=0\"" /etc/default/grub && grep -qw selinux=0 /proc/cmdline &&
-                     grep -q "^set default=\"\${saved_entry}\"" /boot/grub/grub.cfg'
+                     grep -qxE "[[:space:]]+GRUB_DEFAULT=saved" /etc/default/grub && test -e /usr/lib/init-diversity &&
+                     grep -qxE "[[:space:]]*set default=\"\\\$\{saved_entry\}\"" /boot/grub/grub.cfg &&
+                     grep -qax "saved_entry=gnulinux-$(uname -r)-advanced-$(findmnt -no UUID /)" /boot/grub/grubenv'
         check "grub.cfg lists no other disk's system; the build's os-prober drop-in is gone" \
             on root '! grep -q "^menuentry .*(on /dev/" /boot/grub/grub.cfg && test ! -e /etc/default/grub.d/zz-bko-build-no-os-prober.cfg'
         check "an initrd for each kernel" on root 'for k in /boot/vmlinuz-*; do test -s "/boot/initrd.img-${k#/boot/vmlinuz-}" || exit 1; done'

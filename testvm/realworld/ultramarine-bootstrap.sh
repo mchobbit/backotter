@@ -72,14 +72,15 @@
 # the final relabel of restorecon -ir's directory list.
 #
 # The first boot: the copied /.unconfigured makes Taidan, the vendor's
-# setup screen, run before SDDM, and it can't be driven unattended.  So its
+# setup screen, run before the display manager (Plasma Login Manager,
+# plasmalogin: the image has no SDDM), and it can't be driven unattended.  So its
 # root steps are stood in for here, with fixed answers (libtaidan helper.rs):
 # the user "tester" (useradd -c tester -m -G wheel: the shell /usr/bin/zsh,
 # /etc/default/useradd's), in video too, a random password in
 # /root/tester-password (mode 600, printed nowhere); the host name HOSTNAME;
 # LANG=en_US.UTF-8 as localed writes it; the time zone Europe/Paris; NTP on;
 # both marker files gone and taidan-initial-setup-reconfiguration disabled,
-# so the system boots to SDDM.  Root stays locked.  Then, for BackShot1
+# so the system boots to Plasma Login.  Root stays locked.  Then, for BackShot1
 # only: root by key only (sshd_config.d/10-backshot1.conf), the fixed host
 # key, sshd and avahi-daemon enabled (both in the image), firewalld's mdns
 # service when the default zone lacks it (HOSTNAME.local).  No network
@@ -739,9 +740,10 @@ cat "$T/etc/kernel/cmdline"
 find "$T/boot/efi" -type f | sed "s|^$T||" | sort
 in_root efibootmgr -v | grep -Ev '^ +(dp|data):' || true
 echo "default target: $(in_root systemctl get-default 2>&1 || true)"
-for u in sshd avahi-daemon firewalld chronyd sddm taidan-initial-setup-reconfiguration; do
+for u in sshd avahi-daemon firewalld chronyd taidan-initial-setup-reconfiguration; do
     echo "$u: $(in_root systemctl is-enabled "$u" 2>&1 || true)"
 done
+echo "display-manager.service: $(readlink "$T/etc/systemd/system/display-manager.service" || echo none)"
 echo "firewalld: $(in_root firewall-offline-cmd --list-services 2>&1 || true)"
 in_root id "$USERNAME"
 getent_shell=$(awk -F: -v u="$USERNAME" '$1 == u { print $7 }' "$T/etc/passwd")

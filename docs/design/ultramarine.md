@@ -103,7 +103,10 @@ then the configuration queue (`boss/installation.py`).
    - anaconda-ks.cfg and the logs.
    - The final relabel over restorecon -ir's list of directories.
 7. **The first boot.** The copied `/.unconfigured` makes Taidan, the vendor's
-   setup screen, run before SDDM, and Taidan can't be driven unattended. So
+   setup screen, run before the display manager, and Taidan can't be driven
+   unattended. The display manager is Plasma Login Manager (`plasmalogin`;
+   the image's `display-manager.service` links to it). The image has no
+   SDDM. So
    the script does Taidan's root steps itself, with fixed answers
    (libtaidan `helper.rs`):
    - creates the user `tester` with `useradd -c tester -m -G wheel`, which
@@ -114,7 +117,8 @@ then the configuration queue (`boss/installation.py`).
    - sets the host name, `LANG=en_US.UTF-8` (localed's form), the time zone
      Europe/Paris, and NTP;
    - removes both marker files and disables
-     taidan-initial-setup-reconfiguration, so the system boots to SDDM.
+     taidan-initial-setup-reconfiguration, so the system boots to Plasma
+     Login.
 
    Root stays locked.
 8. **For BackShot1.**
@@ -210,8 +214,8 @@ The fix, a source change for a High-effort subagent and the user's OK:
   A100 currently holds about 40 entries.
 - That Plymouth's prompt takes the typed passphrase, and that once adopt has
   run, the drive's key opens the volume (UNLOCK=drive).
-- That the boot reaches SDDM with Taidan gone, and that firewalld lets in
-  ssh and mdns.
+- That the boot reaches Plasma Login with Taidan gone, and that firewalld
+  lets in ssh and mdns.
 
 ### Safety checks before the erase
 
@@ -259,14 +263,16 @@ It boots four times:
    LUKS mapping and no loop devices left behind, and the NVRAM entry is
    there.
 2. **ultramarine**: the passphrase is typed blind (Plymouth). Checks:
-   - no failed units; SELinux enforcing with no AVC denials;
+   - no failed units (but mcelog.service where mcelog refuses the host's AMD
+     CPU, see "Third run"); SELinux enforcing with no AVC denials;
    - the firmware booted `\EFI\fedora\shimx64.efi`;
    - the GPT layout and sizes; the btrfs subvolumes and their compression;
      LUKS2 with allow-discards and argon2id; only zram for swap;
    - fstab and crypttab exactly as the installer writes them;
      `/etc/default/grub`, `/etc/kernel/cmdline` and the BLS entries; the
      ESP's files; the dracut modules in the initramfs;
-   - graphical.target and SDDM, with Taidan gone; tester in wheel with zsh;
+   - graphical.target and Plasma Login Manager as the display manager,
+     running, with Taidan gone; tester in wheel with zsh;
      root locked;
    - sshd, avahi and firewalld running, with ssh and mdns allowed;
    - labels as restorecon expects them, and the passphrase in no file.
@@ -309,6 +315,31 @@ SELinux label"). The disk was fine: it was a copy of the image as it is.
 - An fsmeta/judge comparison against a real install will differ on this one
   directory's `security.selinux`: the real install has the mkdir-time
   label, and this script leaves none.
+
+**Third run (2026-12-11, czerny): the install and its boot were right; two
+checks were wrong.** The bootstrap exited 0, the disk booted from NVRAM
+with the passphrase typed, and 29 checks passed. Two failed, so by design
+bs1-adopt and the later boots were skipped:
+- `mcelog.service` failed. Its journal on the saved disk says "AMD
+  Processor family 25: mcelog does not support this processor. Please use
+  the edac_mce_amd module instead." Czerny's CPU is a Ryzen (family 25),
+  and `-cpu host` passes it to the guest. The image ships mcelog enabled
+  (mcelog-213, as Fedora does), and it decodes Intel machine checks only.
+  The A100's N100 is Intel, so it runs there. The rehearsal's
+  `no_failed_unit` now excuses `mcelog.service`, and only that unit, when
+  the guest's CPU is AuthenticAMD and the journal shows that refusal (as
+  alma-bootstrap-qemu.sh does). The drive and nodrive boots use it too.
+- The display-manager check asked for `sddm.service`, but Ultramarine 45's
+  KDE has none: the image ships `plasma-login-manager` and its
+  `display-manager.service` links to `plasmalogin.service`. The journal
+  shows plasmalogin starting with no Taidan. The other conditions held:
+  graphical.target, both markers gone, the trigger disabled. The check now
+  asks for that link and for plasmalogin to be running. `plasma-setup`, in
+  the image but not enabled, stays off.
+- The `umount: /mnt/bs1-backup: no mount point specified` after the checks
+  was harmless: bs1-adopt, which mounts the drive, never ran. The rehearsal
+  now unmounts only a mounted drive and says when bs1-adopt is skipped.
+  Saved state: czerny:/bkoscratch/um45-rehearsal-fail3-20261211.
 
 ## Real run (the A100) — waits for the rehearsal, bko-holt's ultramarine row and the user
 

@@ -36,7 +36,8 @@
 #   ultramarine   the disk and the drive, from NVRAM, the passphrase typed
 #                 blind (omarchy/type-luks-passphrase.py: Plymouth asks)
 #                 until root's SSH answers with the fixed host key; then the
-#                 boot finished with no failed unit, SELinux enforcing with
+#                 boot finished with no failed unit (but mcelog.service where
+#                 mcelog refuses an AMD CPU: no_failed_unit), SELinux enforcing with
 #                 no AVC, the firmware booted \EFI\fedora\shimx64.efi, and
 #                 the installer's layout: the ESP vfat 600 MiB ("EFI System
 #                 Partition") at /boot/efi, /boot ext4 2 GiB, / and /home the
@@ -45,8 +46,9 @@
 #                 allow-discards), zram the only swap; fstab's and crypttab's
 #                 lines, /etc/default/grub's command line, /etc/kernel/
 #                 cmdline and the BLS entries (the kernel's and the rescue
-#                 image's); graphical.target with SDDM, Taidan's marker gone
-#                 and its trigger disabled; tester in wheel with zsh; sshd,
+#                 image's); graphical.target with Plasma Login Manager (the
+#                 image's display manager: it has no SDDM) running, Taidan's
+#                 markers gone and its trigger disabled; tester in wheel with zsh; sshd,
 #                 avahi and firewalld (ssh, mdns) running.  Then BackShot1's
 #                 scripts staged on the drive as `backshot1 stage` does
 #                 (bs1.conf: umtest, BKOUMTEST, mybig512); bs1-adopt (sshd -T
@@ -67,8 +69,8 @@
 # The drive and nodrive boots check again that the boot finished with no
 # failed unit, SELinux enforcing, / on /dev/mapper/luks-<UUID>, and the
 # firmware booted \EFI\fedora\shimx64.efi.  Keys typed after the volume
-# opened land in SDDM's password field (a failed login, logged without the
-# text).
+# opened land in Plasma Login's password field (a failed login, logged
+# without the text).
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
@@ -345,6 +347,29 @@ adopt() {
     check "the passphrase is in neither adopt log" sh -c "! grep -qaF -f '$PASS' '$W/adopt.log' '$W/adopt-2.log'"
 }
 
+# no_failed_unit FILE: the check that no unit failed (FILE: systemctl
+# --failed's lines), with one unit excused, and only where QEMU's -cpu host
+# passes an AMD CPU: mcelog.service, when its journal says mcelog refuses
+# this processor.  Ultramarine installs and enables mcelog (as Fedora's live
+# image has it), which decodes Intel machine checks only; on AMD family 0x17
+# and later it exits 1 at every boot ("AMD Processor family 25: mcelog does
+# not support this processor.  Please use the edac_mce_amd module
+# instead.", rehearsal 3 on czerny).  The A100's Intel N100 runs it, so
+# there it must not fail.
+no_failed_unit() {
+    local f=$1 vendor why excused=
+    if grep -q '^mcelog\.service ' "$f"; then
+        vendor=$(on root "sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1" 2>/dev/null || true)
+        why=$(on root 'journalctl -b -u mcelog.service --no-pager -o cat' 2>/dev/null || true)
+        if [[ $vendor == AuthenticAMD && $why == *"mcelog does not support this processor"* ]]; then
+            grep -v '^mcelog\.service ' "$f" >"${f%.txt}-unexcused.txt" || true
+            f=${f%.txt}-unexcused.txt
+            excused=" (mcelog.service excused: the CPU is AuthenticAMD, which mcelog refuses)"
+        fi
+    fi
+    check "no unit failed: $(tr '\n' ' ' <"$f")$excused" test ! -s "$f"
+}
+
 # booted NAME: a later boot's checks (facts in WORK_DIR/NAME-facts.txt).
 booted() {
     local n=$1 cur
@@ -352,7 +377,7 @@ booted() {
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    no_failed_unit "$W/$n-failed.txt"
     check "SELinux is enforcing" test "$(on root getenforce)" = Enforcing
     check "/ is on /dev/mapper/luks-$uuid" on root "findmnt -no SOURCE / | grep -qE '^/dev/mapper/luks-$uuid\\['"
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
@@ -375,10 +400,11 @@ if ((${#fails[@]} == 0)); then
                  cryptsetup luksDump /dev/nvme0n1p3 | grep -E "^(Version|Flags)|PBKDF|sector"; ls -la /boot /boot/loader/entries;
                  cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline /etc/kernel/cmdline;
                  grep -E "^GRUB_" /etc/default/grub; btrfs subvolume list /; systemctl get-default; firewall-cmd --list-all;
-                 id tester; getent passwd tester; mokutil --sb-state; ls -la /root' >"$W/ultramarine-facts.txt" 2>&1 || true
+                 id tester; getent passwd tester; mokutil --sb-state; ls -la /root; readlink /etc/systemd/system/display-manager.service;
+                 grep -m 1 "^vendor_id" /proc/cpuinfo; journalctl -b -u mcelog.service --no-pager | tail -n 5' >"$W/ultramarine-facts.txt" 2>&1 || true
         on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/ultramarine-avc.txt" || true
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
-        check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
+        no_failed_unit "$W/failed.txt"
         check "os-release says Ultramarine 45" sh -c "grep -qx 'ID=ultramarine' '$W/ultramarine-facts.txt' && grep -qx 'VERSION_ID=45' '$W/ultramarine-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "getenforce: Enforcing" test "$(on root getenforce)" = Enforcing
@@ -432,8 +458,12 @@ if ((${#fails[@]} == 0)); then
         cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
         check "the firmware booted Boot$cur, Ultramarine, \\EFI\\fedora\\shimx64.efi" \
             sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/ultramarine-facts.txt' | grep 'Ultramarine' | grep -qi 'EFI.fedora.shimx64.efi'"
-        check "graphical.target, SDDM enabled; Taidan's markers gone and its trigger disabled" \
-            on root 'test "$(systemctl get-default)" = graphical.target && systemctl is-enabled -q sddm.service &&
+        # Ultramarine 45's KDE has Plasma Login Manager (plasma-login-manager),
+        # not SDDM: the image's display-manager.service is plasmalogin's.
+        check "graphical.target, Plasma Login Manager the display manager and running; Taidan's markers gone and its trigger disabled" \
+            on root 'test "$(systemctl get-default)" = graphical.target &&
+                     test "$(readlink /etc/systemd/system/display-manager.service)" = /usr/lib/systemd/system/plasmalogin.service &&
+                     systemctl is-active -q plasmalogin.service &&
                      test ! -e /.unconfigured && test ! -e /var/.unconfigured &&
                      ! systemctl is-enabled -q taidan-initial-setup-reconfiguration.service'
         check "tester in wheel with /usr/bin/zsh, /root/tester-password 600; root's password locked" \
@@ -446,8 +476,9 @@ if ((${#fails[@]} == 0)); then
             on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh /etc/crypttab /etc/fstab /etc/hostname /home/tester 2>&1)"'
         check "the passphrase is in no file of /etc, /root, /boot, /var/log, /home or /var/tmp" no_leak /etc /root /boot /var/log /home /var/tmp
         echo "== ultramarine: BackShot1's bs1-adopt, twice"
-        if ((${#fails[@]} == 0)); then adopt ultramarine; fi
-        on root "umount $B" || true
+        # By design, not after a failed check: the run stops after this boot.
+        if ((${#fails[@]} == 0)); then adopt ultramarine; else echo "  (skipped: this boot's checks failed)"; fi
+        on root "! mountpoint -q $B || umount $B" || true
         vm_off root 'systemctl poweroff'
     else
         typer_stop

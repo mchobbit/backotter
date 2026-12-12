@@ -622,6 +622,53 @@ class RehearsalBs1(unittest.TestCase):
                          f"family=S generator=dracut volumes={MAP}:{UUID}:S label=mybig512 "
                          "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
 
+    def test_only_mcelog_excused_and_only_where_it_refuses_an_amd_cpu(self):
+        # Rehearsal 3: czerny's Ryzen (family 25) through -cpu host, and
+        # mcelog "does not support this processor"; the A100 is Intel.
+        self.assertEqual(QTEXT.count('no_failed_unit "$W/failed.txt"'), 1)
+        self.assertEqual(QTEXT.count('no_failed_unit "$W/$n-failed.txt"'), 1)
+        self.assertNotIn('check "no unit failed', QTEXT.replace(function("no_failed_unit", QTEXT), ""))
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        mce = "mcelog.service loaded failed failed Machine Check Exception Logging Daemon\n"
+        other = "foo.service loaded failed failed Foo\n"
+        refuses = ("mcelog: ERROR: AMD Processor family 25: mcelog does not support this processor.  "
+                   "Please use the edac_mce_amd module instead.\nCPU is unsupported")
+        stub = ('on() { case $2 in *cpuinfo*) printf "%s\\n" "$VENDOR" ;; *journalctl*) printf "%s\\n" "$JOURNAL" ;; '
+                '*) return 1 ;; esac; }\n'
+                'check() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n')
+        for vendor, journal, failed, want in (
+                ("AuthenticAMD", refuses, mce, "ok excused"), ("AuthenticAMD", refuses, "", "ok"),
+                ("GenuineIntel", refuses, mce, "FAIL"), ("AuthenticAMD", "exited, status=1", mce, "FAIL"),
+                ("AuthenticAMD", refuses, mce + other, "FAIL excused"), ("AuthenticAMD", refuses, other, "FAIL"),
+                ("", refuses, mce, "FAIL")):
+            f = d / "x-failed.txt"
+            f.write_text(failed)
+            r = subprocess.run([BASH, "-c", stub + function("no_failed_unit", QTEXT) + 'no_failed_unit "$1"', "x", str(f)],
+                               capture_output=True, text=True, timeout=30, env={**os.environ, "VENDOR": vendor, "JOURNAL": journal})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = r.stdout.strip()
+            case = (vendor, journal[:20], failed)
+            self.assertTrue(got.startswith(want.split()[0] + " no unit failed:"), (case, got))
+            self.assertEqual("excused" in want, "(mcelog.service excused: the CPU is AuthenticAMD" in got, (case, got))
+            self.assertEqual("foo.service" in failed, "foo.service" in got, (case, got))
+            self.assertEqual(want == "FAIL" and "mcelog" in failed, "mcelog.service loaded" in got, (case, got))
+            self.assertEqual(f.read_text(), failed)
+
+    def test_display_manager_is_plasma_login(self):
+        # Ultramarine 45's KDE ships plasma-login-manager, no SDDM: the
+        # image's display-manager.service links to plasmalogin.service.
+        for t in (TEXT, QTEXT):
+            self.assertNotIn("sddm", t)
+        self.assertIn('test "$(readlink /etc/systemd/system/display-manager.service)" = /usr/lib/systemd/system/plasmalogin.service', QTEXT)
+        self.assertIn("systemctl is-active -q plasmalogin.service", QTEXT)
+        self.assertIn("! systemctl is-enabled -q taidan-initial-setup-reconfiguration.service", QTEXT)
+        self.assertIn('readlink "$T/etc/systemd/system/display-manager.service"', TEXT)
+
+    def test_adopt_only_after_a_clean_boot_and_the_drive_unmounted_only_if_mounted(self):
+        self.assertIn('if ((${#fails[@]} == 0)); then adopt ultramarine; else echo "  (skipped: this boot\'s checks failed)"; fi', QTEXT)
+        self.assertIn('on root "! mountpoint -q $B || umount $B" || true', QTEXT)
+
     def test_installer_line_in_the_rehearsal(self):
         # The rehearsal's view of the installer's crypttab, the script's own.
         r = subprocess.run([BASH, "-c", function("crypttab_text") + f"crypttab_text {UUID}"], capture_output=True, text=True)

@@ -267,7 +267,7 @@ fn peppermint_guest() {
         .expect(&bt);
     let g = bt.find(INSTALL).expect(&bt);
     let chk = bt
-        .find("sh -c 'for f in /mnt/bko-target/usr/lib/shim/shimx64.efi.signed /mnt/bko-target/usr/lib/shim/shimx64.efi /mnt/bko-target/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed /mnt/bko-target/boot/grub/x86_64-efi/core.efi; do [ -f \"$f\" ] && cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI \"$f\" && exit 0; done; echo \"EFI/BOOT/BOOTX64.EFI: not a copy of the restored system shim, signed GRUB or core.efi after grub-install --removable\" >&2; exit 1'\n")
+        .find("chroot /mnt/bko-target sh -c 'for f in /usr/lib/shim/shimx64.efi.signed /usr/lib/shim/shimx64.efi /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed /boot/grub/x86_64-efi/core.efi; do [ -f \"$f\" ] && cmp -s /boot/efi/EFI/BOOT/BOOTX64.EFI \"$f\" && exit 0; done; echo \"EFI/BOOT/BOOTX64.EFI: not a copy of the restored system shim, signed GRUB or core.efi after grub-install --removable\" >&2; exit 1'\n")
         .expect(&bt);
     let off = bt.find("[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober").expect(&bt);
     let cfg = bt
@@ -537,6 +537,40 @@ fn peppermint_shared_esp() {
             );
             assert!(!bt.contains("grub-install"), "{bt}");
         }
+    }
+    // The fallback loader another's (N2): a copy of Windows's
+    // bootmgfw.efi, or of systemd-boot by bootctl; or no GRUB stub
+    // grub.cfg beside it.  A problem each, and no grub-install.
+    for (other, cfg) in [
+        (Some("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi"), true),
+        (Some("/boot/efi/EFI/systemd/systemd-bootx64.efi"), true),
+        (None, false),
+    ] {
+        let t = tree();
+        if let Some(o) = other {
+            let loader = vec![4u8; 700];
+            t.file(o, &loader)
+                .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", &loader);
+        }
+        if !cfg {
+            std::fs::remove_file(t.p("/boot/efi/EFI/BOOT/grub.cfg")).unwrap();
+        }
+        let (b, bt) = boot(&t);
+        let want = match other {
+            Some(o) => format!(
+                "Peppermint OS: its ESP's fallback loader EFI/BOOT/BOOTX64.EFI is a copy of {}, another loader's",
+                o.trim_start_matches("/boot/efi/")
+            ),
+            None => {
+                "Peppermint OS: its ESP has EFI/BOOT/BOOTX64.EFI but no EFI/BOOT/grub.cfg".into()
+            }
+        };
+        assert!(
+            b.problems.iter().any(|p| p.starts_with(&want)),
+            "{want}: {:?}",
+            b.problems
+        );
+        assert!(!bt.contains("grub-install"), "{bt}");
     }
     // GRUB_DISTRIBUTOR's first word is Peppermint's too (Debian
     // grub-install's default id): EFI/mint is its, not another system's.

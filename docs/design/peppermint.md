@@ -319,14 +319,26 @@ no dpkg diversion):
   the first word of `GRUB_DISTRIBUTOR` in lower case (Debian grub-install's
   default id).
   - **No directory of Peppermint's or of another system's**, and
-    `EFI/BOOT/BOOTX64.EFI` there (the installer's layout, also beside
-    Windows): load runs `grub-install --target=x86_64-efi
+    `EFI/BOOT/BOOTX64.EFI` there and Peppermint's own (the installer's
+    layout, also beside Windows): load runs `grub-install --target=x86_64-efi
     --efi-directory=/boot/efi --bootloader-id=peppermint --removable
     --no-nvram` in the chroot. Then it checks that `EFI/BOOT/BOOTX64.EFI`
     is a copy of the restored system's own loader: shim (`.signed`, else
     shim's own), else the signed GRUB, else the `core.efi` grub-install
     built. Merely existing would prove nothing, since the restore wrote the
-    source's file there first. Then update-grub with os-prober off.
+    source's file there first. The comparison runs in the chroot, so
+    absolute symlinks resolve in the restored system. Then update-grub with
+    os-prober off.
+  - **"Peppermint's own" fallback** (review N2): the dump records each ESP
+    file's size and, for an EFI binary, which other file on the ESP it is
+    a byte copy of (`same_as`). It does not record contents or hashes. So
+    load requires GRUB's stub `EFI/BOOT/grub.cfg` beside the fallback, and
+    the fallback not to be a copy of a loader outside `EFI/BOOT` (either
+    way round). A copy of Windows's `bootmgfw.efi`, a copy of
+    systemd-boot's `systemd-bootx64.efi` made by bootctl, or no stub
+    `grub.cfg` is a plan problem, since grub-install would overwrite
+    another loader. A loader that is no copy and still has a `grub.cfg`
+    beside it would pass; none is known.
     Without this, the generic GRUB step would add an `EFI/debian`
     directory (`bootloader_id`'s default) that the source didn't have.
   - **Another system's GRUB on the ESP** (say `EFI/ubuntu`) and none of
@@ -358,11 +370,25 @@ no dpkg diversion):
   (`peppermint_guest`, `peppermint_not_removable_only`,
   `peppermint_shared_esp` (Windows with and without its entry, Ubuntu's
   GRUB with and without its entry, Peppermint's and Ubuntu's directories
-  in either entry order, a `GRUB_DISTRIBUTOR`-named directory),
+  in either entry order, a fallback that is a copy of Windows's or
+  systemd-boot's loader, no stub `grub.cfg`, a `GRUB_DISTRIBUTOR`-named
+  directory),
   `peppermint_load_refuses_other_codenames`). The second also plans the
   same disk with Devuan 6's os-release and checks that everything before
   the boot stage is the same, and that Devuan's boot stage is as before
   (grub-mkconfig, `--bootloader-id=debian`).
+
+**Known limits** (review, 2026-12-12; each fails safe or is unlikely):
+
+- N1: a `GRUB_DISTRIBUTOR` that is a shell expression (Debian's default
+  `` `lsb_release -i -s ...` ``) names no directory, so a Peppermint-owned
+  `EFI/devuan`, say, counts as another system's: a plan problem.
+- N3: `bootloader_id`, the generic step's, picks Windows's directory when
+  Windows's entry ranks first and Peppermint has its own directory: a plan
+  problem, since that is not one of Peppermint's.
+- N4: no fallback loader in the dump's ESP inventory, and no GRUB
+  directory: the generic step runs and makes `EFI/debian`, as before this
+  change.
 
 **Restore output for other OSes is unchanged:** every new branch is gated
 on `ID=peppermint`. The supported-names list in refusal messages gains

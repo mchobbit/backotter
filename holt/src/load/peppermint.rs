@@ -26,6 +26,16 @@ pub const OS_ID: &str = "peppermint";
 /// it names no directory; it's given as the installer gave it.
 pub const BOOTLOADER_ID: &str = "peppermint";
 
+/// An ESP inventory entry's path.
+fn path_of(f: &Value) -> &str {
+    f.get("path").and_then(Value::as_str).unwrap_or("")
+}
+
+/// An ESP inventory entry's `same_as` (the file it's a byte copy of).
+fn same_of(f: &Value) -> &str {
+    f.get("same_as").and_then(Value::as_str).unwrap_or("")
+}
+
 /// How load's boot stage takes Peppermint OS's GRUB on UEFI
 /// (`Builder::peppermint_grub`).
 pub(crate) enum PepGrub {
@@ -66,8 +76,10 @@ impl Builder<'_> {
     /// shim image (on GRUB's ESP, or in a boot entry on the layout's
     /// disks) counts; other loaders (Windows's bootmgfw.efi) don't.
     /// - none of Peppermint's own (`peppermint_dirs`) and none of another
-    ///   system's, with the fallback loader there: `Removable`, as
-    ///   pep-grub-tool installs it;
+    ///   system's, with the fallback loader there and its own (GRUB's
+    ///   stub grub.cfg beside it, and not a copy of a loader outside
+    ///   EFI/BOOT): `Removable`, as pep-grub-tool installs it; another
+    ///   loader's there: `Problem`; no fallback loader: None;
     /// - none of Peppermint's own but another system's (Ubuntu's EFI/ubuntu
     ///   on the same ESP): `Problem`, since EFI/BOOT may be either's, and
     ///   the generic step would install over the other system's GRUB;
@@ -146,9 +158,7 @@ impl Builder<'_> {
                     .join(" or ")
             )));
         }
-        files
-            .contains(&n.fallback.to_ascii_lowercase())
-            .then_some(PepGrub::Removable)
+        self.peppermint_fallback(&files)
     }
 
     /// The boot stage's GRUB for `peppermint_grub`: its problem, or
@@ -191,9 +201,9 @@ impl Builder<'_> {
         // without shim), else the core image it just built
         // (/boot/grub/TARGET/core.efi).  The restore wrote the source's
         // file there first, so being there proves nothing; being the
-        // chroot's own loader does.
-        let q = |p: &str| super::shell_quote(&format!("{t}{p}"));
-        let fb = q(&format!("{esp}/{}", n.fallback));
+        // restored system's own loader does.  Compared in the chroot, so
+        // an absolute symlink resolves in the restored system.
+        let fb = super::shell_quote(&format!("{esp}/{}", n.fallback));
         let cands = [
             format!("/usr/lib/shim/shim{}.efi.signed", n.efi),
             format!("/usr/lib/shim/shim{}.efi", n.efi),
@@ -203,9 +213,15 @@ impl Builder<'_> {
             ),
             format!("/boot/grub/{}/core.efi", n.grub_efi_target),
         ];
-        let list = cands.iter().map(|c| q(c)).collect::<Vec<_>>().join(" ");
+        let list = cands
+            .iter()
+            .map(|c| super::shell_quote(c))
+            .collect::<Vec<_>>()
+            .join(" ");
         out.push(
             Cmd::new(&[
+                "chroot",
+                t,
                 "sh",
                 "-c",
                 &format!(
@@ -220,5 +236,54 @@ impl Builder<'_> {
         );
         self.remake_grub_cfg(t, &mut out);
         out
+    }
+
+    /// `peppermint_grub`'s last step, with no GRUB directory of anyone's on
+    /// the ESP: None without a fallback loader, `Removable` when it's
+    /// Peppermint's own, else `Problem`.  FILES: GRUB's ESP's paths, in
+    /// lower case.
+    fn peppermint_fallback(&self, files: &[String]) -> Option<PepGrub> {
+        let n = self.boot_names();
+        // The fallback loader must be Peppermint's own, as its installer's
+        // grub-install --removable left it (the dump records each file's
+        // size, and for an EFI binary the file elsewhere on the ESP it's a
+        // byte copy of): GRUB's stub grub.cfg beside it, and not a copy of
+        // another loader outside EFI/BOOT (Windows's bootmgfw.efi,
+        // systemd-boot's systemd-bootx64.efi by bootctl), which
+        // grub-install --removable would overwrite.
+        let fallback = n.fallback.to_ascii_lowercase();
+        if !files.contains(&fallback) {
+            return None;
+        }
+        // Either way round: the fallback's own same_as, or another file's
+        // naming the fallback.
+        let inv = self
+            .layout
+            .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"]);
+        let outside = |p: &str| !p.to_ascii_lowercase().starts_with("efi/boot/");
+        let copy_of = inv
+            .iter()
+            .find(|f| path_of(f).eq_ignore_ascii_case(n.fallback))
+            .map(same_of)
+            .filter(|c| !c.is_empty() && outside(c))
+            .or_else(|| {
+                inv.iter()
+                    .find(|f| outside(path_of(f)) && same_of(f).eq_ignore_ascii_case(n.fallback))
+                    .map(path_of)
+            })
+            .map(str::to_string);
+        if let Some(c) = copy_of {
+            return Some(PepGrub::Problem(format!(
+                "Peppermint OS: its ESP's fallback loader {} is a copy of {c}, another loader's, not Peppermint's GRUB: grub-install --removable would overwrite it, so load doesn't guess",
+                n.fallback
+            )));
+        }
+        if !files.contains(&"efi/boot/grub.cfg".to_string()) {
+            return Some(PepGrub::Problem(format!(
+                "Peppermint OS: its ESP has {} but no EFI/BOOT/grub.cfg, the stub its installer's grub-install --removable writes beside it, so whether the fallback loader is Peppermint's GRUB can't be told: grub-install --removable would overwrite it, so load doesn't guess",
+                n.fallback
+            )));
+        }
+        Some(PepGrub::Removable)
     }
 }

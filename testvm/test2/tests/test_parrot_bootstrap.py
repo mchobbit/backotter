@@ -92,7 +92,7 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
                     ("ESP_START_MIB", "ESP_MIB", "GPT_OVERHEAD", "ESP_NAME", "GUID_ESP", "GUID_LINUX", "CRYPTTAB_OPTIONS"))
 FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "grub_cmdline", "grub_default_params",
-             "grub_default_rewrite", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
+             "grub_default_rewrite", "grub_cfg_boots", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "final_hosts_text", "final_sources_text", "exec_sequence"]
 
 
@@ -464,6 +464,30 @@ class Grub(Base):
     def test_rewrite_without_cryptodisk(self):
         f = self.tmpfile("#GRUB_ENABLE_CRYPTODISK=y\n")
         self.assertIn("#GRUB_ENABLE_CRYPTODISK=y\n", self.out(f"grub_default_rewrite {f} quiet Parrot no"))
+
+    def test_cfg_boots_kernel_version_is_a_string(self):
+        # Rehearsal run 1 (2026-12-12): Parrot 7.5's kernel has a + in its
+        # name; as an ERE the literal line never matched.
+        kver = "7.2.11+parrot7.1-amd64"
+        args = f"root=/dev/mapper/{MAP} ro quiet"
+
+        def boots(text, k=kver):
+            return self.sh(f"grub_cfg_boots {self.tmpfile(text)} '{k}'")[0] == 0
+
+        self.assertTrue(boots(f"menuentry 'Parrot' {{\n\tlinux\t/boot/vmlinuz-{kver} {args}\n}}\n"))
+        self.assertTrue(boots(f"  linux /@/boot/vmlinuz-{kver} {args}\n"))
+        self.assertTrue(boots(f"linux /boot/vmlinuz-{kver} \n"))
+        # The + and the .s are themselves, not "one or more" and "any".
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-7.2.11parrot7.1-amd64 {args}\n"))
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-7.2.111parrot7.1-amd64 {args}\n"))
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-7x2.11+parrot7.1-amd64 {args}\n"))
+        # The exact path, then white space; linux itself, first on its line.
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-{kver}\n"))
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-{kver}.old {args}\n"))
+        self.assertFalse(boots(f"\tlinux /x/boot/vmlinuz-{kver} {args}\n"))
+        self.assertFalse(boots(f"\tlinux16 /boot/vmlinuz-{kver} {args}\n"))
+        self.assertFalse(boots(f"\t# linux /boot/vmlinuz-{kver} {args}\n"))
+        self.assertFalse(boots(f"\tlinux /boot/vmlinuz-{kver} {args}\n", "7.2.11+parrot7.1"))
 
 
 # Parrot's /etc/locale.gen (Debian's), shortened: no active line.

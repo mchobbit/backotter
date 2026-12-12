@@ -123,13 +123,16 @@ DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted
 # at /mnt/bs1-backup.  POSIX sh, the same rule on quotes; fsck's words go to
 # stderr, as stage reads d from stdout.
-HBASH=bash PY3=python3 SUDO='sudo -n' RUNDIR=/run/backotter
+# PY3 with -B: python run here, outside bs1-common's PYTHONDONTWRITEBYTECODE,
+# must not cache bytecode into the machine it checks either (Puppy, 2026-12-12:
+# the stdlib's __pycache__ landed in the save layer, and verify counted it).
+HBASH=bash PY3='python3 -B' SUDO='sudo -n' RUNDIR=/run/backotter
 if [[ -n $BSD ]]; then
     lane=/dev/ufs/$BACKUP_LABEL
     DRIVE="d=\$(mount -p | while read -r s m _; do [ \"\$s\" != $lane ] || { echo \"\$m\"; break; }; done); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d || exit 1; fsck -p -t ufs $lane >&2 || { echo \"backshot1: fsck -p $lane failed: is the lane drive plugged in? if it is, fsck_ufs -y it by hand\" >&2; exit 1; }; mount -t ufs $lane \$d || exit 1; fi"
     # bash by its full path: pkg's on the installed system; on the stick the
     # tool root's on the drive (run_on_drive).
-    HBASH=/usr/local/bin/bash PY3=/usr/local/bin/python3 SUDO=mdo RUNDIR=/var/run/backotter
+    HBASH=/usr/local/bin/bash PY3='/usr/local/bin/python3 -B' SUDO=mdo RUNDIR=/var/run/backotter
 fi
 
 # lane_guard WHERE: FreeBSD: D3's guard, by the controller's own conf, before

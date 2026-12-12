@@ -298,6 +298,10 @@ User decisions (2026-12-12):
        bko-holt.
 
      It names each failure and stops.
+   - Every python3 BackShot1 runs writes no bytecode (`PYTHONDONTWRITEBYTECODE`
+     or `-B`, test_bs1_nopyc.py): the sfs stdlib has no `__pycache__`, so a
+     run wrote 24 `.pyc` into the save layer (Thinkpad, 2026-12-12) and the
+     next verify counted them; BackShot1 must not change what it checks.
 8. **Churn rules for bs1-manifest:**
    - `fsckme.flg` on the save partition (each boot; removed at clean
      shutdown);

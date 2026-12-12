@@ -152,14 +152,20 @@ sysupdate=no
 # shellcheck disable=SC1091
 if (. "$here/bs1-common" && is_sysupdate); then sysupdate=yes; fi
 
-# init_system COMM: the init system, by PID 1's name and the distro.
+# init_system COMM [EXE]: the init system, by PID 1's name and the distro.
 # Slackware's PID 1 is sysvinit's, but its services aren't in /etc/init.d
 # (a link to an empty rc.d/init.d): rc.M, rc.inet2 and the rest start each
 # /etc/rc.d/rc.NAME that is executable, and there is no update-rc.d or
-# service.
+# service.  A PID 1 the kernel started as /sbin/init is named init even
+# when that is a link to another init's binary (KaOS: /sbin/init ->
+# /usr/bin/dinit, docs/design/kaos.md): then EXE, PID 1's executable,
+# names it (" (deleted)" after an upgrade replaced the binary).  sysvinit's
+# own is init, busybox's busybox: as before.
 init_system() {
-    case $1 in
-    systemd | dinit | runit) echo "$1" ;;
+    local n=$1
+    if [[ $n == init && -n ${2:-} ]]; then n=${2##*/}; n=${n% (deleted)}; fi
+    case $n in
+    systemd | dinit | runit) echo "$n" ;;
     s6-svscan) echo s6 ;;
     *)
         if [[ $distro == slackware ]]; then echo rc.d
@@ -179,7 +185,7 @@ if [[ $bsd == yes ]]; then
     # guard, so a mybig512 left plugged in is named before anything changes.
     sh "$here/bs1-lane" guard --lane || exit 1
 else
-    init=$(init_system "$(cat /proc/1/comm)")
+    init=$(init_system "$(cat /proc/1/comm)" "$(readlink /proc/1/exe 2>/dev/null || true)")
 fi
 echo "== $distro, under $init"
 echo "== sleep: never, on this testbed"
@@ -918,8 +924,8 @@ start_mdns() {
         s6 repository sync
         s6 set enable dbus
     elif ! running 'dbus-(daemon|broker.*)'; then
-        # Slackware's is rc.messagebus.
-        start_service dbus messagebus
+        # Slackware's is rc.messagebus, KaOS's (dinit) dbusd.
+        start_service dbus messagebus dbusd
     fi
     # A running dbus-daemon needn't read the policy avahi's install just added
     # (Chimera's doesn't), and without it avahi-daemon may not own its name.

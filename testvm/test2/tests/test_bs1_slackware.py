@@ -72,12 +72,14 @@ print(hashlib.md5(sys.stdin.buffer.read()).hexdigest() + "  -")
 
 @unittest.skipUnless(BASH, "needs bash")
 class InitSystem(Base):
-    """Slackware's PID 1 is sysvinit's, but its services are rc.d's."""
+    """Slackware's PID 1 is sysvinit's, but its services are rc.d's; KaOS's
+    /sbin/init is a link to dinit."""
 
-    def init(self, distro, comm, rc_service=False):
+    def init(self, distro, comm, rc_service=False, exe_path=None):
         if rc_service:
             exe(self.bin / "rc-service", "#!/bin/sh\n")
-        r = self.bash(f"distro={distro}\n{function(ADOPT, 'init_system')}\ninit_system {comm}\n")
+        args = comm if exe_path is None else f"{comm} {shlex.quote(exe_path)}"
+        r = self.bash(f"distro={distro}\n{function(ADOPT, 'init_system')}\ninit_system {args}\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
@@ -90,6 +92,74 @@ class InitSystem(Base):
         self.assertEqual(self.init("debian", "systemd"), "systemd")
         self.assertEqual(self.init("artix", "s6-svscan"), "s6")
         self.assertEqual(self.init("void", "runit"), "runit")
+
+    def test_kaos_init_links_to_dinit(self):
+        # KaOS 2026.11: /sbin/init -> /usr/bin/dinit, so PID 1's comm is init
+        # (rehearsal kaos-wt-run6 took it for sysv: "couldn't start any of:
+        # ssh sshd").  Its executable names it.
+        self.assertEqual(self.init("kaos", "init", exe_path="/usr/bin/dinit"), "dinit")
+        self.assertEqual(self.init("kaos", "init", exe_path="/usr/bin/dinit (deleted)"), "dinit")
+        self.assertEqual(self.init("arch", "init", exe_path="/usr/lib/systemd/systemd"), "systemd")
+
+    def test_init_by_its_executable_is_as_before(self):
+        # sysvinit's PID 1 is init itself, busybox's busybox, openrc-init's
+        # openrc-init: each as by its comm alone.
+        self.assertEqual(self.init("devuan", "init", exe_path="/usr/sbin/init"), "sysv")
+        self.assertEqual(self.init("puppy", "init", exe_path="/bin/busybox"), "sysv")
+        self.assertEqual(self.init("slackware", "init", exe_path="/sbin/init"), "rc.d")
+        self.assertEqual(self.init("devuan", "init", exe_path=""), "sysv")
+        self.assertEqual(self.init("gentoo", "init", rc_service=True, exe_path="/sbin/openrc-init"), "openrc")
+        # A comm that names the init already wins over the executable.
+        self.assertEqual(self.init("void", "runit", exe_path="/usr/bin/runit-init"), "runit")
+
+
+@unittest.skipUnless(BASH and Path("/proc/self").is_dir(), "needs bash and /proc")
+class StartDinit(Base):
+    """start_service under dinit (KaOS's sshd in /etc/dinit.d): enabled,
+    restarted, and up once the same live process is there 3 s later.
+    dinitctl is a fake whose "Process ID" is a live process of the test's."""
+
+    def setUp(self):
+        super().setUp()
+        self.etc = self.t / "etc" / "dinit.d"
+        self.etc.mkdir(parents=True)
+        self.lib = self.t / "lib" / "dinit.d"
+        self.lib.mkdir(parents=True)
+        self.log = self.t / "log"
+        self.proc = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(self.proc.wait)
+        self.addCleanup(self.proc.kill)
+        exe(self.bin / "dinitctl", f"""#!/bin/sh
+echo "$*" >>"{self.log}"
+case $1 in
+status) printf 'Service: %s\n    State: STARTED\n    Process ID: {self.proc.pid}\n' "$2" ;;
+esac
+exit 0
+""")
+
+    def start(self, *names):
+        moves = [("/etc/dinit.d/", f"{self.etc}/"), ("/usr/lib/dinit.d/", f"{self.lib}/"), ("sleep 3", "sleep 0")]
+        lib = function(ADOPT, "dinit_pid") + function(ADOPT, "start_service", moves)
+        return self.bash(f'init=dinit\n{lib}\nstart_service {" ".join(names)}\n')
+
+    def test_kaos_sshd(self):
+        (self.etc / "sshd").write_text("type = process\n")
+        r = self.start("ssh", "sshd")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log.read_text().split("\n")[:3], ["enable sshd", "restart sshd", "status sshd"])
+
+    def test_kaos_dbusd(self):
+        # KaOS's D-Bus service is dbusd (bs1-adopt's start_mdns names it third).
+        (self.etc / "dbusd").write_text("type = process\n")
+        r = self.start("dbus", "messagebus", "dbusd")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log.read_text().split("\n")[:2], ["enable dbusd", "restart dbusd"])
+
+    def test_none_there(self):
+        r = self.start("ssh", "sshd")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("couldn't start any of: ssh sshd", r.stderr)
+        self.assertFalse(self.log.exists())
 
 
 @unittest.skipUnless(BASH, "needs bash")

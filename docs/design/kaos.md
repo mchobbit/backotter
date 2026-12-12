@@ -17,7 +17,9 @@ installed disk never asked for its passphrase: a stock KaOS 2026.11
 the Thinkpad alike ("The stock install does not unlock", below). The
 user's decision (2026-12-12): the script adds `rd.luks.uuid=luks-U` to both
 entries of `limine.conf`, its one deviation from the installer in the
-installed system. Not rehearsed since.
+installed system. Rehearsal 6 (kaos-wt-run6, 2026-12-12) installed,
+unlocked at the typed passphrase and booted. Four checks failed, all fixed
+("Rehearsal 6", below); not rehearsed since.
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -369,6 +371,34 @@ Secure Boot build with an empty store. Its boots:
 Order: run the first rehearsal before the real run, then fix what items 1-9
 turn up.
 
+### Rehearsal 6 (kaos-wt-run6, 2026-12-12)
+
+The install, the LUKS unlock (`rd.luks.uuid=`) and the boot worked; root's
+SSH answered 41 s after power-on. Four checks failed:
+
+- **dinit's `hwclock` failed: a QEMU artifact.** The service is
+  `/sbin/hwclock --hctosys` (util-linux; no `/etc/adjtime`, as the
+  installer leaves it: the RTC is UTC). hwclock waits for the RTC's update
+  interrupt and exits 1 when `select()` on `/dev/rtc0` times out after 10 s.
+  With QEMU's HPET that interrupt never arrives: on copland, under the
+  rehearsal's own q35/OVMF/KVM machine, `RTC_UIE_ON` then `select()` timed
+  out twice; with `-machine hpet=off` it fired in 0.13 s. A real RTC ticks,
+  so the Thinkpad is not affected. The rehearsal now runs with `hpet=off`
+  and keeps "no dinit service failed" strict; it also saves each failed
+  service's `dinitctl status` and `catlog` in `NAME-dinit-failed.txt`.
+- **The ESP check was wrong.** The kernel shows `umask=0077` as
+  `fmask=0077,dmask=0077`, and the check grepped for `umask=`. Start
+  (4096 sectors, 2 MiB), size and GPT name were right. It now checks
+  fmask and dmask, and `/tmp`'s mode 1777 by `stat` (tmpfs hides its
+  default `mode=1777` in the options).
+- **bs1-adopt said "kaos, under sysv"** and "couldn't start any of: ssh
+  sshd". KaOS's `/sbin/init` is a link to `/usr/bin/dinit`, so PID 1's
+  comm is `init`. `init_system` now takes PID 1's executable
+  (`/proc/1/exe`) when the comm is `init`; dinit's `start_service` arm was
+  already there. The missing `/etc/backshot1/luks-unlock` and the failed
+  second adopt followed from it. `start_mdns` also names KaOS's D-Bus
+  service, `dbusd`, should D-Bus not be running.
+
 ## Real run (the Thinkpad)
 
 Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
@@ -479,13 +509,13 @@ system):
   stamps read back the same. A KaOS baseline that lacks either file fails
   the comparison (its ESP was probably not mounted at /boot), as a Solus one
   does. `boot/initramfs-*` was already EXPECTED.
-- **bs1-adopt** already handles dinit (`dinitctl enable`), elogind sleep and
-  XFS on the drive. No change is needed there for an attended run.
+- **bs1-adopt** already handled dinit (`dinitctl enable`), elogind sleep and
+  XFS on the drive, but took KaOS's PID 1 (`init`, a link to dinit) for
+  sysvinit until rehearsal 6 (above).
 
 Still open:
 
-- The rehearsal with `rd.luks.uuid=` (decided 2026-12-12, above), then the
-  real run.
+- Rehearsal 7, with rehearsal 6's fixes (above), then the real run.
 - The guest's own os-release (the unit test's copy is the filesystem
   package's, not read from an installed system) and the installed hook
   script's text. Both are checked when the rehearsal first runs.

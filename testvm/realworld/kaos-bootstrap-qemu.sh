@@ -134,8 +134,14 @@ qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # hpet=off: with QEMU's HPET, Linux routes the CMOS RTC's interrupt
+    # through its HPET RTC emulation and no update interrupt ever arrives
+    # (RTC_UIE_ON, then select() on /dev/rtc0 times out after 10 s; with
+    # hpet=off it fires in 0.1 s: copland, QEMU q35+OVMF, 2026-12-12).
+    # util-linux's hwclock --hctosys waits for that tick and fails, so
+    # KaOS's dinit hwclock service failed in rehearsal 6.  A real RTC ticks.
     # shellcheck disable=SC2054  # QEMU's own commas
-    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+    local fw=(-machine q35,smm=on,hpet=off -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
@@ -311,6 +317,10 @@ adopt() {
 booted() {
     local n=$1 cur bad
     on root 'dinitctl status boot; echo; dinitctl list' >"$W/$n-dinit.txt" 2>&1 || true
+    # A failed service's own words: its status and its log buffer (KaOS's
+    # scripted services, hwclock's among them, log to dinit's buffer).
+    on root 'for s in $(dinitctl list | sed -n "s/^\[[^]]*X[^]]*\] \([^ ]*\).*/\1/p"); do
+                 echo "== $s"; dinitctl status "$s"; dinitctl catlog "$s"; done' >"$W/$n-dinit-failed.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "dinit's boot service started" grep -qE 'State: *STARTED' "$W/$n-dinit.txt"
     # dinitctl list marks a failed service X in its state field ("[     {X}]")
@@ -345,10 +355,14 @@ if ((${#fails[@]} == 0)); then
         check "/ is XFS on /dev/mapper/luks-<UUID>, LUKS1 on ${ROOTP##*/} (no GPT name)" \
             on root "test \"\$(findmnt -no FSTYPE /)\" = xfs && test \"\$(cryptsetup luksDump $ROOTP | sed -n 's/^Version:\s*//p')\" = 1 &&
                      test -z \"\$(lsblk -dno PARTLABEL $ROOTP)\" && test \"\$(findmnt -no SOURCE /)\" = /dev/mapper/luks-\$(cryptsetup luksUUID $ROOTP)"
-        check "the ESP is vfat at /boot, GPT name KaOS, 512 MiB at 2 MiB, umask=0077; /tmp a tmpfs" \
+        # The kernel shows vfat's umask=0077 as fmask=0077,dmask=0077, and
+        # hides tmpfs's mode=1777 (its default): /tmp's mode is stat's.
+        # start and size are in 512-byte sectors: 2 MiB and 512 MiB.
+        check "the ESP is vfat at /boot, GPT name KaOS, 512 MiB at 2 MiB, fmask=0077,dmask=0077 (umask=0077); /tmp a tmpfs, 1777" \
             on root "e=\$(findmnt -no SOURCE /boot); test \"\$(findmnt -no FSTYPE /boot)\" = vfat && test \"\$(lsblk -dno PARTLABEL \$e)\" = KaOS &&
                      test \"\$(cat /sys/class/block/\${e##*/}/start)\" = 4096 && test \"\$(cat /sys/class/block/\${e##*/}/size)\" = 1048576 &&
-                     findmnt -no OPTIONS /boot | grep -q 'umask=0077' && test \"\$(findmnt -no FSTYPE /tmp)\" = tmpfs"
+                     findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx fmask=0077 && findmnt -no OPTIONS /boot | tr , '\\n' | grep -qx dmask=0077 &&
+                     test \"\$(findmnt -no FSTYPE /tmp)\" = tmpfs && test \"\$(stat -c %a /tmp)\" = 1777"
         check "fstab: the ESP at /boot defaults,umask=0077, / xfs defaults, /tmp tmpfs" \
             on root 'grep -qE "^UUID=\S+ +/boot +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
                      grep -qE "^/dev/mapper/luks-\S+ +/ +xfs +defaults +0 1$" /etc/fstab &&

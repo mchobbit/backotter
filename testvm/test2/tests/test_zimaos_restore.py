@@ -104,7 +104,13 @@ class Script(unittest.TestCase):
         # How the branch's bko-holt is built, and the reserve the run needs.
         self.assertIn("build-holt.sh linux", head)
         self.assertIn("HOLT_SRC=", head)
-        self.assertIn("--reserve 32 10", head)
+        self.assertIn("--reserve 20 10", head)
+        self.assertNotIn("--reserve 32", QTEXT)
+        # The estimate's breakdown, by phase, as the early check adds it up.
+        for want in ("internal.qcow2 3072", "target.qcow2\n#              3072", "the raw stage 2048", "the repository\n#              2048",
+                     "about 17.9 GiB", "no discard\n#              reaches it through USB"):
+            self.assertIn(want, head)
+        self.assertIn("--reserve 8 10", BOOTSTRAP.read_text().split("\nset -euo pipefail\n", 1)[0])
         self.assertIn("WEAR_TAG=zimaos:", head)
         self.assertIn("PORT defaults to 2973", head)
         self.assertIn("NOT YET\n# RUN.", head)
@@ -141,9 +147,12 @@ class Script(unittest.TestCase):
         # The rescue boots add the stick, first to boot.
         self.assertIn('vm "$n" stick "$@"', QTEXT)
         self.assertIn("bootindex=1", QTEXT)
-        # Only the target is written with zeroes detected.
-        self.assertEqual(QTEXT.count("detect-zeroes=unmap"), 1)
-        self.assertIn("file=$TARGET,discard=unmap,detect-zeroes=unmap", QTEXT)
+        # Every disk with discard and zeroes detected: zeroes allocate nothing.
+        self.assertIn("z=discard=unmap,detect-zeroes=unmap", QTEXT)
+        for f in ("$STICK", "$INTERNAL", "$TARGET", "$W/$BIG.raw"):
+            self.assertIn(f"file={f},$z\"", QTEXT)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*"', QTEXT)), 4)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*,\$z"', QTEXT)), 4)
 
     def test_refusal_then_restore(self):
         off = QTEXT[QTEXT.index("# --- offline"):QTEXT.index("# --- live")]
@@ -161,13 +170,13 @@ class Script(unittest.TestCase):
         self.assertIn("isn't a target, and it carries ZimaOS's fixed PARTUUIDs too", z)
 
     def test_load_command(self):
-        for want in ('--map "$1=/dev/$2" --erase "/dev/$2" --only-disk "$2"', '--snapshot "latest:$SNAP"',
+        for want in ('--map "$1=/dev/$2" --erase "/dev/$2" --only-disk "$2"', '--snapshot "$id:$SNAP"', '--repo "$X/repo" --password-file "$X/repo-password"',
                      '--archiver "$BIN/rustic-bko"', "--through close --commit", "--only status"):
             self.assertIn(want, ZR)
 
     def test_backup_as_backshot1(self):
         for want in ('"$BIN/bko-holt" dump --disk "/dev/$src"', '"$BIN/bko-holt" dump --only-disk "$d"',
-                     '"$BIN/bko-holt" rawpart-stage "$1" "$RUN/stage"', "backup --set-atime yes --as-path \"$SNAP\" \"$TREE\"",
+                     '"$BIN/bko-holt" rawpart-stage "$1" "$RUN/stage"', "backup --json --set-atime yes --as-path \"$SNAP\" \"$TREE\"",
                      "check --read-data", "mount -o remount,ro /mnt/boot", "mount -o remount,rw /mnt/boot",
                      '"$TREE/.bko-holt/rawpart"', "SNAP=/mnt/bko-zr-src"):
             self.assertIn(want, ZR)
@@ -207,7 +216,7 @@ class Script(unittest.TestCase):
     def test_pass_deletes_the_disks(self):
         tail = QTEXT[QTEXT.rindex('if ((${#fails[@]})); then'):]
         self.assertIn('if [[ ${KEEP_DISKS:-} != 1 ]]; then', tail)
-        for f in ('"$INTERNAL"', '"$TARGET"', '"$W/$BIG.raw"', '"$W/stick.img"', '"$W/decoy.raw"'):
+        for f in ('"$INTERNAL"', '"$TARGET"', '"$W/$BIG.raw"', '"$W/stick-key.qcow2"', '"$W/stick.qcow2"', '"$STICK"', '"$W/decoy.raw"'):
             self.assertIn(f, tail)
         self.assertLess(tail.index("exit 1"), tail.index("rm -f"))
         self.assertEqual(QTEXT.rstrip().splitlines()[-1], "echo PASS")
@@ -267,6 +276,90 @@ class ZrHelpers(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("a mount command this rehearsal can't run", r.stderr)
 
+    def test_one_repository(self):
+        # The offline run makes the drive's repository; the live run adds to
+        # it (p1-p6 stored once); each run's snapshot by its ID.
+        off = ZR[ZR.index("offline)    # offline RUN SERIAL"):ZR.index("live)       # live RUN DISK")]
+        live = ZR[ZR.index("live)       # live RUN DISK"):ZR.index("record)     # record RUN NAME SERIAL")]
+        self.assertRegex(off, r"(?m)^    backup new$")
+        self.assertRegex(live, r"(?m)^    backup add$")
+        self.assertIn('-r "$X/repo" --password-file "$X/repo-password"', ZR)
+        self.assertNotIn("$RUN/repo", ZR)
+
+    FAKE_RUSTIC = """#!/bin/bash
+# rustic-bko for the tests: -r REPO ... init|backup|snapshots|check
+while (($#)); do
+    case $1 in
+    -r) repo=$2; shift 2 ;;
+    --password-file) shift 2 ;;
+    init) mkdir -p "$repo"; echo init >>"$repo/log"; exit 0 ;;
+    backup) n=$(grep -c . "$repo/log"); echo backup >>"$repo/log"
+            printf '{\\n  "time": "x",\\n  "id": "%s"\\n}\\n' "$(printf '%064d' 0 | tr 0 "$n")"; exit "${FAIL:-0}" ;;
+    snapshots) cat "$repo/log"; exit 0 ;;
+    *) shift ;;
+    esac
+done
+"""
+
+    def backup_env(self, d):
+        bin_ = Path(d, "backshot1", "zimaos-restore", "bin")
+        bin_.mkdir(parents=True)
+        r = bin_ / "rustic-bko"
+        r.write_text(self.FAKE_RUSTIC)
+        r.chmod(0o755)
+        return Path(d, "backshot1", "zimaos-restore")
+
+    def zr_backup(self, d, run, mode, env=None):
+        body = f'RUN=$X/{run}; mkdir -p "$RUN"; backup {mode}; echo "rc=$?"'
+        e = dict(os.environ, ZR_DRIVE=d, **(env or {}))
+        return subprocess.run([BASH, "-c", ZR_FUNCS + "\n" + body], capture_output=True, text=True, timeout=30, env=e)
+
+    def test_backup_shares_the_repository(self):
+        with tempfile.TemporaryDirectory() as d:
+            x = self.backup_env(d)
+            r = self.zr_backup(d, "offline", "new")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout, r"(?m)^ZR-BACKUP 11111111 ")
+            self.assertEqual((x / "offline" / "snapshot-id").read_text().strip(), "1" * 64)
+            pw = (x / "repo-password").read_text()
+            self.assertRegex(pw, r"^[0-9a-f]{64}$")
+            # live: the same repository, its password, a snapshot of its own.
+            r = self.zr_backup(d, "live", "add")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((x / "live" / "snapshot-id").read_text().strip(), "2" * 64)
+            self.assertEqual((x / "repo-password").read_text(), pw)
+            self.assertEqual((x / "repo" / "log").read_text().split(), ["init", "backup", "backup"])
+            # offline again: a new repository.
+            r = self.zr_backup(d, "offline", "new")
+            self.assertEqual((x / "repo" / "log").read_text().split(), ["init", "backup"])
+            self.assertNotEqual((x / "repo-password").read_text(), pw)
+            # live with no repository makes one.
+            shutil.rmtree(x / "repo")
+            r = self.zr_backup(d, "live", "add")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((x / "repo" / "log").read_text().split(), ["init", "backup"])
+            # A failed backup leaves no snapshot ID behind.
+            r = self.zr_backup(d, "live", "add", {"FAIL": "1"})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("rustic-bko backup", r.stderr)
+            self.assertFalse((x / "live" / "snapshot-id").exists())
+
+    def test_loadcmd_pins_the_runs_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d, "backshot1", "zimaos-restore", "live")
+            run.mkdir(parents=True)
+            body = 'RUN=$X/live; loadcmd nvme0n1 nvme1n1; printf "%s\\n" "${LOAD[@]}"'
+            e = dict(os.environ, ZR_DRIVE=d)
+            r = subprocess.run([BASH, "-c", ZR_FUNCS + "\n" + body], capture_output=True, text=True, timeout=30, env=e)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("no snapshot ID in", r.stderr)
+            (run / "snapshot-id").write_text("ab" * 32 + "\n")
+            r = subprocess.run([BASH, "-c", ZR_FUNCS + "\n" + body], capture_output=True, text=True, timeout=30, env=e)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = r.stdout.splitlines()
+            self.assertEqual(argv[argv.index("--snapshot") + 1], "ab" * 32 + ":/mnt/bko-zr-src")
+            self.assertEqual(argv[argv.index("--repo") + 1], f"{d}/backshot1/zimaos-restore/repo")
+
     def test_steps(self):
         r = subprocess.run([BASH, "-c", ZR, "zr.sh", "nothing", "run"], capture_output=True, text=True, timeout=30,
                            env=dict(os.environ, ZR_DRIVE="/nonexistent"))
@@ -278,6 +371,92 @@ class ZrHelpers(unittest.TestCase):
         self.assertIn("ZR_DRIVE", r.stderr)
         for step in ("disks", "offline", "live", "record", "blank", "load"):
             self.assertRegex(ZR, rf"(?m)^{step}\)\s")
+
+
+FAKE_DF = """#!/bin/sh
+# df -Pk for the tests: FREE_KIB available.
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "fake 99999999 0 ${FREE_KIB:-1024} 1% /"
+"""
+
+
+def fake_df(d):
+    b = Path(d, "fakebin")
+    b.mkdir()
+    (b / "df").write_text(FAKE_DF)
+    (b / "df").chmod(0o755)
+    return str(b) + os.pathsep + os.environ["PATH"]
+
+
+class Space(unittest.TestCase):
+    """The early check: less free than the header's estimate is a harness stop."""
+
+    def run_restore(self, d, phases, free_kib, image_mib=1):
+        img, image, holt = Path(d, "test.img"), Path(d, "inst.img"), Path(d, "bko-holt")
+        img.write_text("x")
+        with open(image, "wb") as f:
+            f.truncate(image_mib * 1048576)
+        holt.write_text("#!/bin/sh\n")
+        holt.chmod(0o755)
+        env = dict(os.environ, PATH=fake_df(d), PHASES=phases, FREE_KIB=str(free_kib))
+        return subprocess.run([BASH, str(QEMU), str(img), str(image), str(holt), str(Path(d, "w"))],
+                              capture_output=True, text=True, timeout=30, env=env)
+
+    def test_restore_estimate(self):
+        # 256 records; bootstrap 512 + IMAGE + 512 and 3072; the stick's
+        # overlay and the staged tools 512 + 512; offline 2048 + 2048 + 128 and 3072; live 2048 + 512 +
+        # 128 and 1024 (MiB).
+        for phases, need in (("bootstrap offline live", 256 + 512 + 1 + 512 + 3072 + 1024 + 4224 + 3072 + 2688 + 1024),
+                             ("offline live", 256 + 1024 + 4224 + 3072 + 2688 + 1024), ("live", 256 + 1024 + 2688 + 1024),
+                             ("bootstrap", 256 + 512 + 1 + 512 + 3072)):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.run_restore(d, phases, 1024)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn(f"needs {need} MiB (the header's estimate)", r.stderr)
+                self.assertIn("HARNESS:", r.stderr)
+        self.assertLess(256 + 512 + 1946 + 512 + 3072 + 1024 + 4224 + 3072 + 2688 + 1024, 20 * 1024)
+        # Enough free: past the check (to the next missing thing).
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_restore(d, "offline live", 20 * 1048576)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertNotIn("the header's estimate", r.stderr)
+            self.assertIn("run the bootstrap phase first", r.stderr)
+
+    def test_bootstrap_estimate(self):
+        with tempfile.TemporaryDirectory() as d:
+            img, image = Path(d, "test.img"), Path(d, "inst.img")
+            img.write_text("x")
+            with open(image, "wb") as f:
+                f.truncate(3 * 1048576)
+            r = subprocess.run([BASH, str(BOOTSTRAP), str(img), str(image), str(Path(d, "w"))], capture_output=True, text=True,
+                               timeout=30, env=dict(os.environ, PATH=fake_df(d), FREE_KIB="1024"))
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("HARNESS:", r.stderr)
+            self.assertIn(f"needs {512 + 3 + 512 + 256 + 3072} MiB (the header's estimate)", r.stderr)
+
+    def test_old_files_count_as_free(self):
+        # room DIR MIB WHAT FILE...: an earlier run's files, replaced, are free.
+        fn = re.search(r"(?ms)^room\(\) \{.*?^\}$", QTEXT).group(0)
+        self.assertEqual(fn, re.search(r"(?ms)^room\(\) \{.*?^\}$", BOOTSTRAP.read_text()).group(0)
+                         .replace('harness "', 'die "'))
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d, "old.qcow2")
+            old.write_bytes(os.urandom(3 * 1048576))
+            env = dict(os.environ, PATH=fake_df(d), FREE_KIB=str(2 * 1024))
+            body = 'die() { echo "HARNESS: $*" >&2; exit 2; }\n' + fn + '\nroom "$1" 4 test "$2" "$1/none"; echo ok'
+            r = subprocess.run([BASH, "-c", body, "x", d, str(old)], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "ok")
+            r = subprocess.run([BASH, "-c", body.replace("room \"$1\" 4", "room \"$1\" 6"), "x", d, str(old)],
+                               capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("2 MiB free (+3 of an earlier run's), and test needs 6 MiB", r.stderr)
+
+    def test_stick_is_the_bootstraps_over_test_img(self):
+        self.assertIn('qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$STICK" 16G', QTEXT)
+        self.assertIn('"full-backing-filename"', QTEXT)
+        self.assertIn("give the TEST_IMG the bootstrap phase had", QTEXT)
+        self.assertNotIn("stick.img\" \"$STICK\"", QTEXT)
 
 
 def meta(kind, **kw):

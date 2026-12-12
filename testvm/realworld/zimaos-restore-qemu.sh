@@ -9,8 +9,9 @@
 #
 #   zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]
 #
-# TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
-# written); IMAGE zimaos-x86_64-1.8.1_installer.img, for the bootstrap phase
+# TEST_IMG is a rescue image from "make-img.sh --test" (read, never
+# written: the bootstrap's stick-key.qcow2 is an overlay over it, so it stays
+# where it is, unchanged, for the whole run and any resumed one); IMAGE zimaos-x86_64-1.8.1_installer.img, for the bootstrap phase
 # ("-" when that phase is left out); HOLT this branch's bko-holt, a static
 # x86_64 Linux build (the stick's own is never run).  Build it on the host
 # from the worktree copy as HoltTest's linux build does (build-holt.sh
@@ -31,19 +32,38 @@
 #
 # Then, all under cmp-run.sh in the RAM disk (WORK_DIR there):
 #
-#   cd /mnt/bko-ram && WEAR_TAG=zimaos:restore1 ~/backotter-work/cmp-run.sh --reserve 32 10 \
+#   cd /mnt/bko-ram && WEAR_TAG=zimaos:restore1 ~/backotter-work/cmp-run.sh --reserve 20 10 \
 #       ~/backotter-work/zimaos-wt/testvm/realworld/zimaos-restore-qemu.sh TEST_IMG \
 #       ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img \
 #       ~/backotter-work/zimaos-wt/holt-out/bko-holt /mnt/bko-ram/zimaos-restore1
 #
-# The reserve, 32 GiB of RAM disk and 10 of memory (one 8 GiB guest at a
-# time, as the bootstrap rehearsal's 20 10): the bootstrap's files (the
-# stick's copy, its 32 GiB qcow2 source disk with ~13 GiB written: p1-p3 and
-# the zeroing of p4-p6; the fake mybig512, 12 GiB sparse raw) ~20 GiB; then
-# the target (a second 32 GiB qcow2, written with discard and zeroes
-# detected, so p4-p6's zeros cost nothing: ~2 GiB), and on the drive two
-# restic repositories (~1.7 GiB each: p3's squashfs barely compresses) and
-# one stage of the raw partitions at a time (sparse, ~1.8 GiB), ~6 GiB more.
+# The reserve, 20 GiB of RAM disk and 10 of memory (one 8 GiB guest at a
+# time).  Every disk is attached with discard=unmap and detect-zeroes=unmap
+# (the bootstrap's too), so zeroes written allocate nothing: the zeroing of
+# p4-p6, mkfs's and ext4's inode tables, load's raw writes.  The most each
+# file should hold at the end, in MiB (the early check's estimate, by phase):
+#   bootstrap  the stick's overlays over TEST_IMG 512 (no copy of it);
+#              internal.qcow2 3072 (p1's FAT 128, p2 24, p3's squashfs
+#              ~1640, p7, p8 and what ZimaOS's boots write there, the old
+#              disk's metadata); mybig512.raw IMAGE's size + 512 (XFS's own,
+#              the keys, the logs); records 256
+#   offline    stick-restore.qcow2 512 (all four rescue boots) and the tools
+#              staged on the drive at each boot 512 (bko-holt, rustic-bko:
+#              rewritten, new blocks each time); target.qcow2
+#              3072 (as internal's); on the drive the raw stage 2048 (p1-p7
+#              sparse: p3's squashfs ~1640, p1, p2, p7) and the repository
+#              2048 (p3's squashfs barely compresses); records 128
+#   live       the stage again 2048 (deleted after each backup, but inside the
+#              drive's XFS: the raw file keeps the blocks, as no discard
+#              reaches it through USB); the live backup into the same
+#              repository 512 (p1-p6 deduplicated, p7 and p8 as files); the
+#              source's boot and the target's second restore over the first
+#              1024; records 128
+# With IMAGE ~1.9 GiB, about 17.9 GiB for all three phases (10.9 of them
+# WORK_DIR's, 7 the NVMe disks', DISK_DIR's when given).  Before anything
+# is written the run stops (exit 2) when WORK_DIR's filesystem (and
+# DISK_DIR's) has less free than its phases' share; the files a phase
+# replaces count as free.
 #
 # The phases (PHASES, default "bootstrap offline live"; a later phase reads
 # the earlier ones' records and disks in WORK_DIR, so a run can go on from
@@ -61,7 +81,9 @@
 #              as BackShot1's (the dump's backup_sources mounted at a tree by
 #              their hints, `bko-holt rawpart-stage` onto the drive bound at
 #              .bko-holt/rawpart, `rustic-bko backup --set-atime yes
-#              --as-path /mnt/bko-zr-src`, `check --read-data`); the source
+#              --as-path /mnt/bko-zr-src` into the drive's repository, made
+#              anew, `check --read-data`; load restores each run's own
+#              snapshot, by its ID); the source
 #              recorded (p1-p7 SHA-256, GPT, grubenv, fsmeta of p7 and p8
 #              read-only, .etc-state's generations, the host name, the
 #              first-boot hostname helper's log); then load's plan with the
@@ -83,8 +105,9 @@
 #              /run/bko-zr/drive): once slot A is marked good, /etc recorded
 #              (fsmeta through a read-only bind); then zr.sh live: /mnt/boot
 #              remounted read-only, `bko-holt dump --only-disk` (live, no
-#              refusal), the backup (p7 and p8 bound read-only from where
-#              ZimaOS mounts them, p1-p6 staged raw), the tree recorded by
+#              refusal), the backup into the offline run's repository (p7
+#              and p8 bound read-only from where ZimaOS mounts them, p1-p6
+#              staged raw), the tree recorded by
 #              fsmeta right before and right after it, p1-p6's SHA-256 while
 #              /mnt/boot is read-only, /mnt/boot read-write again.
 #              rescue-restore-live: the stick, the target (holding the
@@ -151,6 +174,17 @@ SUB=backshot1/zimaos-restore      # this rehearsal's directory on the drive
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "zimaos-restore-qemu: HARNESS: $*" >&2; exit 2; }
+# room DIR MIB WHAT [FILE...]: DIR's filesystem has MIB free, or a harness
+# stop; the FILEs there (an earlier run's, which this one replaces) count as free.
+room() {
+    local free old=0
+    free=$(df -Pk "$1" | awk 'NR == 2 { print int($4 / 1024) }')
+    [[ $free =~ ^[0-9]+$ ]] || die "can't read df of $1"
+    if (($# > 3)); then old=$(du -ck "${@:4}" 2>/dev/null | awk 'END { print int($1 / 1024) }') || true; fi
+    ((free + ${old:-0} >= $2)) || die "$1's filesystem has $free MiB free (+${old:-0} of an earlier run's), and $3 needs $2 MiB (the header's estimate)"
+}
+# mib FILE: FILE's size in MiB, rounded up.
+mib() { echo $(( ($(stat -Lc %s "$1") + 1048575) / 1048576 )); }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 has() { [[ " $PHASES " == *" $1 "* ]]; }
 
@@ -168,9 +202,27 @@ mkdir -p "$D"
 D=$(cd "$D" && pwd)
 INTERNAL=$D/internal.qcow2 TARGET=$D/target.qcow2 STICK=$W/stick-restore.qcow2
 K=$W/keys
-
+IMG=$(realpath "$IMG")
+[[ "$IMG$W$D" != *,* ]] || die "a comma in $IMG, $W or $D (QEMU's option syntax)"
+# The header's estimate (MiB) for the phases run: WORK_DIR's and the NVMe
+# disks', and the files they replace.
+need_w=256 need_d=0 old_w=("$STICK") old_d=()
 if has bootstrap; then
     [[ -s $IMAGE ]] || die "no $IMAGE (the bootstrap phase needs the installer image)"
+    need_w=$((need_w + 512 + $(mib "$IMAGE") + 512)) need_d=$((need_d + 3072))
+    old_w+=("$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/$BIG.raw" "$W/decoy.raw") old_d+=("$INTERNAL")
+fi
+if has offline || has live; then need_w=$((need_w + 512 + 512)); fi
+if has offline; then need_w=$((need_w + 2048 + 2048 + 128)) need_d=$((need_d + 3072)) old_d+=("$TARGET"); fi
+if has live; then need_w=$((need_w + 2048 + 512 + 128)) need_d=$((need_d + 1024)); fi
+if [[ $(stat -c %d "$W") == "$(stat -c %d "$D")" ]]; then
+    room "$W" $((need_w + need_d)) "PHASES=\"$PHASES\"" "${old_w[@]}" ${old_d[@]+"${old_d[@]}"}
+else
+    room "$W" "$need_w" "PHASES=\"$PHASES\" in WORK_DIR" "${old_w[@]}"
+    room "$D" "$need_d" "PHASES=\"$PHASES\"'s NVMe disks (DISK_DIR)" ${old_d[@]+"${old_d[@]}"}
+fi
+
+if has bootstrap; then
     echo "== bootstrap: zimaos-bootstrap-qemu.sh (bootstrap-qemu.log)"
     set +e
     DISK_DIR=$D bash "$HERE/zimaos-bootstrap-qemu.sh" "$IMG" "$IMAGE" "$W" "$PORT" >"$W/bootstrap-qemu.log" 2>&1
@@ -180,11 +232,14 @@ if has bootstrap; then
     [[ $rc == 0 && $(tail -n 1 "$W/bootstrap-qemu.log") == PASS ]] ||
         { echo "FAILED: the bootstrap rehearsal (exit $rc; bootstrap-qemu.log)"; exit 1; }
 fi
-for f in "$INTERNAL" "$W/vars.fd" "$W/stick.img" "$W/$BIG.raw" "$K/id_ed25519" "$K/known_hosts" "$K/ssh_host_ed25519_key.pub"; do
+for f in "$INTERNAL" "$W/vars.fd" "$W/stick-key.qcow2" "$W/$BIG.raw" "$K/id_ed25519" "$K/known_hosts" "$K/ssh_host_ed25519_key.pub"; do
     [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"
 done
+# The bootstrap's stick (its key, over TEST_IMG), under an overlay of this run's own.
+[[ $(qemu-img info -U --output=json "$W/stick-key.qcow2" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("full-backing-filename", ""))') == "$IMG" ]] ||
+    die "$W/stick-key.qcow2 isn't over $IMG: give the TEST_IMG the bootstrap phase had, or run it again (PHASES)"
 rm -f "$STICK"
-qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$STICK" 16G
+qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$STICK" 16G
 mkdir -p "$W/offline" "$W/live"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
@@ -201,15 +256,15 @@ pull() { as "$1" "cat $2" >"$3"; }
 
 qemu_pid=
 vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt, drive
-    local n=$1 a d=()
+    # Zeroes written allocate nothing (the header): every disk with these.
+    local n=$1 a d=() z=discard=unmap,detect-zeroes=unmap
     shift
     for a in "$@"; do
         case $a in
-        stick) d+=(-drive "if=none,id=stick,format=qcow2,file=$STICK" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1") ;;
-        src) d+=(-drive "if=none,id=src,format=qcow2,file=$INTERNAL" -device "nvme,drive=src,serial=$SERIAL") ;;
-        # Zeroes written as zeroes cost nothing (p4-p6, load's raw writes).
-        tgt) d+=(-drive "if=none,id=tgt,format=qcow2,file=$TARGET,discard=unmap,detect-zeroes=unmap" -device "nvme,drive=tgt,serial=$TSERIAL") ;;
-        drive) d+=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512") ;;
+        stick) d+=(-drive "if=none,id=stick,format=qcow2,file=$STICK,$z" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1") ;;
+        src) d+=(-drive "if=none,id=src,format=qcow2,file=$INTERNAL,$z" -device "nvme,drive=src,serial=$SERIAL") ;;
+        tgt) d+=(-drive "if=none,id=tgt,format=qcow2,file=$TARGET,$z" -device "nvme,drive=tgt,serial=$TSERIAL") ;;
+        drive) d+=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw,$z" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512") ;;
         *) die "vm: no attachment $a" ;;
         esac
     done
@@ -315,7 +370,10 @@ disk() {
     echo "$n"
 }
 part() { case $1 in *[0-9]) echo "/dev/${1}p$2" ;; *) echo "/dev/$1$2" ;; esac; }
-rustic() { "$BIN/rustic-bko" -r "$RUN/repo" --password-file "$RUN/repo-password" --no-progress --no-cache "$@"; }
+# The drive's one repository, $X/repo: the offline run makes it, the live
+# run backs up into it too (p1-p6, the same bytes, stored once), each run's
+# own snapshot named by its ID (RUN/snapshot-id).
+rustic() { "$BIN/rustic-bko" -r "$X/repo" --password-file "$X/repo-password" --no-progress --no-cache "$@"; }
 summary() {     # summary LAYOUT: the dump's ZimaOS facts, one ZR-DUMP line
     python3 -I - "$1" <<'PY'
 import json, sys
@@ -394,13 +452,24 @@ stage() {
     must mount --make-private "$TREE/.bko-holt/rawpart"
     must mount -o remount,bind,ro "$TREE/.bko-holt/rawpart"
 }
+# backup new|add: the tree into the repository, made anew (new: the
+# offline run) or as it is (add: the live run; made if there is none), the
+# snapshot's ID into RUN/snapshot-id.
 backup() {
-    (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$RUN/repo-password") || die "can't write the password"
-    rm -rf "$RUN/repo"
-    must rustic init >"$RUN/backup.log" 2>&1
-    rustic backup --set-atime yes --as-path "$SNAP" "$TREE" >>"$RUN/backup.log" 2>&1 || die "rustic-bko backup ($RUN/backup.log)"
+    local id
+    rm -f "$RUN/snapshot-id"
+    : >"$RUN/backup.log"
+    if [[ $1 == new || ! -d $X/repo || ! -s $X/repo-password ]]; then
+        rm -rf "$X/repo"
+        (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$X/repo-password") || die "can't write the password"
+        must rustic init >>"$RUN/backup.log" 2>&1
+    fi
+    rustic backup --json --set-atime yes --as-path "$SNAP" "$TREE" >"$RUN/backup.json" 2>>"$RUN/backup.log" || die "rustic-bko backup ($RUN/backup.log)"
+    id=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$RUN/backup.json" 2>>"$RUN/backup.log")
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || die "no snapshot ID in $RUN/backup.json"
+    echo "$id" >"$RUN/snapshot-id"
     rustic snapshots >>"$RUN/backup.log" 2>&1
-    echo "ZR-BACKUP $(du -sh "$RUN/repo" | cut -f1)"
+    echo "ZR-BACKUP ${id:0:8} $(du -sh "$X/repo" | cut -f1)"
 }
 # record_disk NAME DISK: RUN/NAME-sha.txt (p1-p7's SHA-256, read before
 # anything mounts them) and RUN/NAME-gpt.txt (sgdisk -i of each of the eight).
@@ -448,9 +517,12 @@ record() {
     rmdir "$REC"
     echo "ZR-RECORDED $n $d"
 }
-loadcmd() {     # loadcmd SRCNAME TGT: the load command line, as bs1-restore's
+loadcmd() {     # loadcmd SRCNAME TGT: the load command line, as bs1-restore's (its latest: this run's snapshot)
+    local id
+    id=$(cat "$RUN/snapshot-id" 2>/dev/null)
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || die "no snapshot ID in $RUN/snapshot-id (the run's backup)"
     LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$1=/dev/$2" --erase "/dev/$2" --only-disk "$2"
-          --repo "$RUN/repo" --password-file "$RUN/repo-password" --snapshot "latest:$SNAP" --archiver "$BIN/rustic-bko")
+          --repo "$X/repo" --password-file "$X/repo-password" --snapshot "$id:$SNAP" --archiver "$BIN/rustic-bko")
 }
 
 STEP=${1:?step}; shift
@@ -469,7 +541,7 @@ offline)    # offline RUN SERIAL: dump --disk of that disk, then the backup
     trap drop_tree EXIT
     tree "$RUN/layout.json"
     stage "$RUN/layout.json"
-    backup
+    backup new
     drop_tree; trap - EXIT
     must rustic check --read-data >"$RUN/check.log" 2>&1
     echo "ZR-OFFLINE-OK $src" ;;
@@ -491,7 +563,7 @@ live)       # live RUN DISK: on the running ZimaOS: dump, records, backup
     tree "$RUN/layout.json"
     stage "$RUN/layout.json"
     python3 -I "$BIN/fsmeta.py" record "$TREE" "$RUN/src-fsmeta.json" --skip .bko-holt >"$RUN/src-fsmeta.log" 2>&1 || die "fsmeta.py record ($RUN/src-fsmeta.log)"
-    backup
+    backup add
     python3 -I "$BIN/fsmeta.py" record "$TREE" "$RUN/src-fsmeta-after.json" --skip .bko-holt >>"$RUN/src-fsmeta.log" 2>&1 || die "fsmeta.py record, after ($RUN/src-fsmeta.log)"
     drop_tree
     must mount -o remount,rw /mnt/boot
@@ -870,6 +942,6 @@ fi
 
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 if [[ ${KEEP_DISKS:-} != 1 ]]; then
-    rm -f "$W/stick.img" "$W/stick.qcow2" "$STICK" "$INTERNAL" "$TARGET" "$W/$BIG.raw" "$W/decoy.raw"
+    rm -f "$W/stick-key.qcow2" "$W/stick.qcow2" "$STICK" "$INTERNAL" "$TARGET" "$W/$BIG.raw" "$W/decoy.raw"
 fi
 echo PASS

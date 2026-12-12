@@ -658,5 +658,70 @@ class Scripts(unittest.TestCase):
                 self.assertIn("timeout --foreground", line)
 
 
+SFDISK = shutil.which("sfdisk") or next((p for p in ("/usr/sbin/sfdisk", "/sbin/sfdisk") if os.path.exists(p)), None)
+
+
+class Space(unittest.TestCase):
+    """What keeps the rehearsal small: zeroes allocate nothing, no copy of
+    TEST_IMG (the stick is an overlay over it), an early check of the space."""
+
+    def test_zeroes_allocate_nothing(self):
+        self.assertIn("local z=discard=unmap,detect-zeroes=unmap", QTEXT)
+        for f in ("$INTERNAL", "$W/$BIG.raw", "$W/stick.qcow2"):
+            self.assertIn(f"file={f},$z\"", QTEXT)
+        # The 64 MiB decoy as it was.
+        self.assertIn('file=$W/decoy.raw" -device', QTEXT)
+        # The bootstrap itself zeroes p4-p6 with dd of /dev/zero, which QEMU
+        # turns into unallocated zero clusters; its script is the Thinkpad's.
+        self.assertIn('dd if=/dev/zero of="$(part $i)" bs=1M', SCRIPT.read_text())
+        self.assertIn("p4, p5 and p6 carry no signature (zeroed)", QTEXT)
+
+    def test_no_copy_of_test_img(self):
+        self.assertNotRegex(QTEXT, r'cp "\$IMG"')
+        self.assertIn('qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick-key.qcow2"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$W/stick.qcow2" 16G', QTEXT)
+        head = QTEXT.split("\nset -euo pipefail\n", 1)[0]
+        self.assertIn("--reserve 8 10", head)
+        self.assertIn("(read, never\n# written", head)
+
+    @unittest.skipUnless(SFDISK and shutil.which("qemu-img"), "no sfdisk or qemu-img")
+    def test_stick_overlay(self):
+        # The stick block on a small GPT image, add-ssh-key.sh replaced by one
+        # that writes a marker into partition 3 (as its mcopy does): the
+        # overlay reads as TEST_IMG with that partition keyed, TEST_IMG unchanged.
+        block = QTEXT[QTEXT.index("# The stick, with no copy of TEST_IMG"):QTEXT.index("INTERNAL=$D/internal.qcow2")]
+        with tempfile.TemporaryDirectory() as d:
+            img, w = Path(d, "test.img"), Path(d, "w")
+            w.mkdir()
+            with open(img, "wb") as f:
+                f.write(os.urandom(12 * 1048576))
+            subprocess.run([SFDISK, "-q", "--label", "gpt", str(img)], input="start=2048,size=4096\nsize=4096\nsize=6144\n",
+                           text=True, check=True, capture_output=True)
+            orig = img.read_bytes()
+            fake = Path(d, "add-ssh-key.sh")
+            fake.write_text("#!/bin/bash\nset -e\n[[ $1 == --host-key ]] && shift 2\n"
+                            f"s=$({SFDISK} -J \"$1\" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[\"partitiontable\"][\"partitions\"][2][\"start\"])')\n"
+                            "printf KEYED | dd of=\"$1\" bs=512 seek=$((s + 3)) conv=notrunc status=none\n")
+            fake.chmod(0o755)
+            script = ('set -euo pipefail\ndie() { echo "die: $*" >&2; exit 1; }\n' + block +
+                      'qemu-img convert -f qcow2 -O raw "$W/stick-key.qcow2" "$W/out.raw"\n')
+            env = dict(os.environ, IMG=str(img), W=str(w), K=d, HERE=d, ADD_SSH_KEY=str(fake),
+                       PATH=os.environ["PATH"] + os.pathsep + "/usr/sbin:/sbin")
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(img.read_bytes(), orig)
+            out = Path(w, "out.raw").read_bytes()
+            at = (10240 + 3) * 512     # partition 3's start, and the marker's sectors in
+            self.assertEqual(out, orig[:at] + b"KEYED" + orig[at + 5:])
+            self.assertFalse(Path(w, "stick-keys.raw").exists())
+            info = subprocess.run(["qemu-img", "info", "-U", "--backing-chain", str(Path(w, "stick.qcow2"))],
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn(str(img), info)
+            self.assertIn("stick-key.qcow2", info)
+            self.assertRegex(info, r"virtual size: 16 GiB")
+            # The overlay holds only partition 3's bytes, not a copy.
+            self.assertLess(Path(w, "stick-key.qcow2").stat().st_blocks * 512, 4 * 1048576)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,12 +11,34 @@
 #
 #   zimaos-bootstrap-qemu.sh TEST_IMG IMAGE WORK_DIR [PORT]
 #
-# TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
-# written); IMAGE zimaos-x86_64-1.8.1_installer.img (its sha256 is checked by
-# zimaos-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
-# (with a fresh key added by stick/add-ssh-key.sh), a 32 GiB NVMe disk
+# TEST_IMG is a rescue image from "make-img.sh --test" (read, never
+# written: the stick is TEST_IMG itself under qcow2 overlays, so it must stay
+# where it is, unchanged, while WORK_DIR's disks are in use); IMAGE
+# zimaos-x86_64-1.8.1_installer.img (its sha256 is checked by
+# zimaos-bootstrap.sh).  Everything is written in WORK_DIR: the stick
+# (stick-key.qcow2 over TEST_IMG, holding only stick/add-ssh-key.sh's fresh
+# key, and stick.qcow2 over that for the boot's writes), a 32 GiB NVMe disk
 # (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
 # labelled mybig512, as the Thinkpad's), OVMF's variables, keys, screendumps.
+# Every qcow2 and the fake mybig512 are attached with discard=unmap and
+# detect-zeroes=unmap: zeroes written (the zeroing of p4-p6, mkfs's and
+# ext4's inode tables, the installer's images) allocate nothing and read
+# back as zeroes.
+#
+# Its space, at the end (MiB, the most it should take): the stick's overlays
+# 512; internal.qcow2 3072 (p1's FAT 128, p2 24, p3's squashfs ~1640, p7,
+# p8 and what ZimaOS's two boots write there, the old disk's metadata);
+# mybig512.raw IMAGE's size + 512 (XFS's own, the log, the keys); the
+# records 256.  With IMAGE ~1.9 GiB about 6 GiB; it stops at once (exit 2)
+# when WORK_DIR's filesystem (and DISK_DIR's) has less free.  On the farm,
+# in the RAM disk:
+#
+#   cd /mnt/bko-ram && WEAR_TAG=zimaos:bootstrap1 ~/backotter-work/cmp-run.sh --reserve 8 10 \
+#       ~/backotter-work/zimaos-wt/testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
+#       ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img /mnt/bko-ram/zimaos-bootstrap1
+#
+# (8 GiB of RAM disk, 10 of memory: one 8 GiB guest.)
+#
 # The drive is staged over SSH as mybig512 is: the image and the script in
 # backshot1/zimaos/, the keys in backshot1/keys/.  The firmware is OVMF's
 # Secure Boot build with an empty store, so Secure Boot is off but supported,
@@ -97,11 +119,37 @@ KD=$B/backshot1/keys
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "zimaos-bootstrap-qemu: $*" >&2; exit 1; }
+harness() { echo "zimaos-bootstrap-qemu: HARNESS: $*" >&2; exit 2; }
+# room DIR MIB WHAT [FILE...]: DIR's filesystem has MIB free, or a harness
+# stop; the FILEs there (an earlier run's, which this one replaces) count as free.
+room() {
+    local free old=0
+    free=$(df -Pk "$1" | awk 'NR == 2 { print int($4 / 1024) }')
+    [[ $free =~ ^[0-9]+$ ]] || harness "can't read df of $1"
+    if (($# > 3)); then old=$(du -ck "${@:4}" 2>/dev/null | awk 'END { print int($1 / 1024) }') || true; fi
+    ((free + ${old:-0} >= $2)) || harness "$1's filesystem has $free MiB free (+${old:-0} of an earlier run's), and $3 needs $2 MiB (the header's estimate)"
+}
+# mib FILE: FILE's size in MiB, rounded up.
+mib() { echo $(( ($(stat -Lc %s "$1") + 1048575) / 1048576 )); }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $IMAGE ]] || die "no $IMG or $IMAGE"
+IMG=$(realpath "$IMG")
+D=${DISK_DIR:-$W}
+mkdir -p "$D"
+D=$(cd "$D" && pwd)
+[[ "$IMG$W$D" != *,* ]] || die "a comma in $IMG, $W or $D (QEMU's option syntax)"
+# The header's estimate: WORK_DIR's files, and the NVMe disk where it goes.
+need_w=$((512 + $(mib "$IMAGE") + 512 + 256)) need_d=3072
+old_w=("$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/$BIG.raw" "$W/decoy.raw")
+if [[ $(stat -c %d "$W") == "$(stat -c %d "$D")" ]]; then
+    room "$W" $((need_w + need_d)) "this rehearsal" "${old_w[@]}" "$D/internal.qcow2"
+else
+    room "$W" "$need_w" "this rehearsal's WORK_DIR" "${old_w[@]}"
+    room "$D" "$need_d" "its NVMe disk (DISK_DIR)" "$D/internal.qcow2"
+fi
 K=$W/keys
 rm -rf "$K"; mkdir -m 700 "$K"
 ssh-keygen -q -t ed25519 -N '' -C zimaos-bootstrap-qemu -f "$K/id_ed25519"
@@ -109,12 +157,33 @@ ssh-keygen -q -t ed25519 -N '' -C root@zimaos-bootstrap-qemu -f "$K/ssh_host_ed2
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
 printf 'zimaos-bootstrap-qemu %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$K/known_hosts"
 
-cp "$IMG" "$W/stick.img"
-"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick.img" "$K/id_ed25519.pub" >/dev/null
-qemu-img create -q -f qcow2 -F raw -b "$W/stick.img" "$W/stick.qcow2" 16G
-D=${DISK_DIR:-$W}
-mkdir -p "$D"
-INTERNAL=$(cd "$D" && pwd)/internal.qcow2
+# The stick, with no copy of TEST_IMG: add-ssh-key.sh writes only in
+# partition 3 (BACKOTTER), so it runs on a sparse scratch file holding
+# TEST_IMG's two GPTs and that partition alone; the partition then goes into
+# stick-key.qcow2 (over TEST_IMG, read-only) at its own place, compared
+# there.  stick.qcow2, over stick-key.qcow2, takes the boot's writes.
+rm -f "$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/stick-keys.raw"
+read -r p3s p3n < <(sfdisk -J "$IMG" | python3 -I -c '
+import json, sys
+print(*next((p["start"], p["size"]) for p in json.load(sys.stdin)["partitiontable"]["partitions"] if p["node"].endswith("3")))') ||
+    die "$IMG has no partition 3"
+bytes=$(stat -Lc %s "$IMG")
+truncate -s "$bytes" "$W/stick-keys.raw"
+for r in "0 1048576" "$((bytes - 1048576)) 1048576" "$((p3s * 512)) $((p3n * 512))"; do
+    read -r off len <<<"$r"
+    dd if="$IMG" of="$W/stick-keys.raw" bs=1M iflag=skip_bytes,count_bytes oflag=seek_bytes skip="$off" seek="$off" count="$len" \
+        conv=notrunc,sparse status=none || die "can't read $IMG"
+done
+"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}" --host-key "$K/ssh_host_ed25519_key" "$W/stick-keys.raw" "$K/id_ed25519.pub" >/dev/null
+qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick-key.qcow2"
+p3="driver=raw,offset=$((p3s * 512)),size=$((p3n * 512))"
+qemu-img convert -n --image-opts "$p3,file.driver=file,file.filename=$W/stick-keys.raw" \
+    --target-image-opts "$p3,file.driver=qcow2,file.file.filename=$W/stick-key.qcow2" || die "can't write the key into stick-key.qcow2"
+qemu-img compare -q --image-opts "$p3,file.driver=file,file.filename=$W/stick-keys.raw" \
+    "$p3,file.driver=qcow2,file.file.filename=$W/stick-key.qcow2" || die "stick-key.qcow2's partition 3 isn't the keyed one"
+rm -f "$W/stick-keys.raw"
+qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$W/stick.qcow2" 16G
+INTERNAL=$D/internal.qcow2
 rm -f "$INTERNAL"
 qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
@@ -143,14 +212,16 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
-    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # Zeroes written allocate nothing (the header): discard=unmap,detect-zeroes=unmap.
+    local z=discard=unmap,detect-zeroes=unmap
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL,$z" -device "nvme,drive=internal,serial=$SERIAL")
+    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw,$z" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
     case ${2:-} in
-    rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}"
+    rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2,$z" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}"
                 -drive "if=none,id=decoy,format=raw,file=$W/decoy.raw" -device "usb-storage,bus=usb.0,drive=decoy,serial=BKODECOY") ;;
     esac
     rm -f "$W/qmp-$1.sock"

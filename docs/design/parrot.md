@@ -450,6 +450,7 @@ the initrd 600 with the key file and crypttab, /boot's `C` and `m` flags,
 compression unset as on the source. One KNOWN difference, for the user's
 judge review: the key file's slot has 5817342 PBKDF2 iterations restored
 against 5504334 on the source (load's `luksAddKey` benchmarks its own cost).
+The user accepted that difference on 2026-12-12; load stays as it is.
 
 The original plan: The user
 chose to have it built although an OS branch adds no farm guests; it is

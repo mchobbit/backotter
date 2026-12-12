@@ -1,6 +1,9 @@
 # CentOS Stream 10 on the Thinkpad, by its own installer
 
-**Rehearsed three times, not passed yet.** The first QEMU rehearsal (2026-12-12,
+**The QEMU rehearsal PASSES** (rehearsal 4 from 212c3f21 and rehearsal 5
+from 56719a7e, 2026-12-12, copland; see "Rehearsals 4 and 5"). Nothing has
+run on the A100 yet; that waits for the user's go. How it got there: the
+first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
 rehearsal"). The second answered on SSH and failed three checks before
@@ -11,8 +14,7 @@ bs1-adopt now names /home's crypttab line `home`, gpt-auto's name, so one
 unit opens it with the drive's key. The third passed through bs1-adopt, but
 the drive boot hung (see "Rehearsal 3"): under SELinux, the booted system's
 systemd-cryptsetup-generator may not make /home's key drive directory.
-bs1-adopt now has the initramfs make it. That has not been run again yet.
-Nothing has run on the A100.
+bs1-adopt now has the initramfs make it.
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -792,6 +794,31 @@ the same way.**
   passphrase prompt), which `rhgb quiet` hides. The installed system's
   configuration is not touched.
 
+### Rehearsals 4 and 5 (2026-12-12, copland): PASS
+
+Rehearsal 4 ran 212c3f21 (the keydev module), rehearsal 5 ran 56719a7e (its
+review fixes: the stricter initramfs check, SELinux from its config). Both
+ended `PASS`, exit 0, with 71 and 72 checks ok and no FAIL or HARNESS line:
+
+- rescue, the refusals, `--dry-run`, the kexec and the install (370 s);
+- the installed system's checks, and all 5703 BaseOS and AppStream RPMs
+  signed by the CentOS Official key, now under SELinux on the installed
+  system;
+- in boot 2 crypttab's unit won the /home race both times (rehearsal 3 saw
+  gpt-auto's win), so the rename has run from both starting points;
+- bs1-adopt twice: the rename, the keydev module in the remade initramfs
+  and, in rehearsal 5, systemd-tmpfiles and its `sysinit.target.wants` link
+  found in CentOS's real image;
+- centos-drive: `UNLOCK=drive`, each volume `drive`, /home as `home`,
+  opened by crypttab's `systemd-cryptsetup@home.service` from
+  /run/systemd/generator with the keydev-home mount, and no failed unit:
+  gpt-auto's leftover dependencies did no harm;
+- centos-nodrive: `UNLOCK=attended`, each volume `typed` after the 30 s
+  keyfile-timeout; then `--luks-off` put crypttab back byte for byte.
+
+Each run's logs are in copland's `/bkoscratch/centos-runN-wt`; the disk
+images were deleted.
+
 ## Real run (the Thinkpad)
 
 Copy these to mybig512's XFS (`LABEL=mybig512`):
@@ -819,7 +846,7 @@ bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
   passphrase (Plymouth). It is asked once: systemd-cryptsetup tries the
   cached passphrase on the other volumes.
 
-## Unverified until the rehearsal passes
+## Unverified until the A100 run
 
 The first rehearsal settled these: the `.treeinfo` values,
 `graphical-server-environment` in the comps, blivet with the hybrid-ISO
@@ -835,15 +862,10 @@ passphrase opening all three volumes. The second settled these:
 
 Still open:
 
-- The drive boot and the no-drive boot have not passed. Rehearsal 3 ran
-  bs1-adopt with the gpt-auto rename (it passed), and its drive boot hung
-  on SELinux and the key drive directory. The fix has not been run. In particular, it is not yet seen in
-  a real boot that crypttab's `systemd-cryptsetup@home.service` replaces
-  gpt-auto's, and that gpt-auto's leftover dependencies (its `wants` link
-  from the partition's device, and the job-timeout drop-in for
-  `dev-mapper-home.device`) do no harm.
-- The new RPM check under SELinux on the installed system. It was tried
-  only in a chroot without SELinux.
+Rehearsals 4 and 5 settled the drive and no-drive boots, crypttab's
+`systemd-cryptsetup@home.service` replacing gpt-auto's with no harm from
+gpt-auto's leftovers, and the RPM check under SELinux.
+
 - That kexec, the kexec'd kernel's EFI runtime services, and the A100's
   graphics and NIC all work on the A100 (as in alma.md). In QEMU the kexec
   and the install worked.

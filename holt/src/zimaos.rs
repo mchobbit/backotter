@@ -1,9 +1,7 @@
 //! `ZimaOS` 1.8 (docs/design/zimaos.md): how to tell a system is `ZimaOS`,
 //! which of its partitions a backup takes raw, and what the dump records of
-//! it (boot.zimaos).  The dump side only: load's (`load::zimaos`) and the
-//! supported-OS row come with it later, so until then `check_supported`
-//! refuses a `ZimaOS` dump, live and offline, and this module is reached
-//! only through `live`, `offline` and the tests.
+//! it (boot.zimaos).  The dump side; load's is `load::zimaos`, and the
+//! supported-OS row (`crate::osrel`, 1.8.x only) came with it.
 //!
 //! The installer lays out one GPT disk, eight partitions with fixed names,
 //! types and PARTUUIDs (`NAMES`, `TYPES`, `GUIDS`; genimage-efi.cfg's):

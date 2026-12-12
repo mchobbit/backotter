@@ -1,6 +1,6 @@
-// ---- ZimaOS 1.8.1 (crate::zimaos; the dump side) ------------------------------
+// ---- ZimaOS 1.8.1 (crate::zimaos, load::zimaos) -------------------------------
 
-use super::{LINUX, arr, ext4_with, put, s, u};
+use super::{LINUX, arr, put, s, u};
 use crate::fatfs::testimg::{dir, fat16, file};
 use crate::json::Value;
 use crate::parttable::ESP;
@@ -46,6 +46,25 @@ fn boot_vfat(env: &str) -> Vec<u8> {
             )],
         )],
     )
+}
+
+/// An ext4 as the installer's mkfs.ext4 makes p7 and p8 (its own
+/// mke2fs.conf: orphan_file, metadata_csum and metadata_csum_seed among
+/// the rest), labelled LABEL with UUID, of 256 4 KiB blocks (the shrunk
+/// partitions' 1 MiB).
+fn ext4_zima(label: &str, uuid: &str) -> Vec<u8> {
+    let mut img = crate::probe::ext::sample::image(
+        0x4 | 0x8 | 0x10 | 0x20 | 0x1000,
+        0x2 | 0x40 | 0x80 | 0x200 | 0x2000,
+        0x1 | 0x2 | 0x400,
+        label,
+    );
+    img[1024 + 4..1024 + 8].copy_from_slice(&256u32.to_le_bytes());
+    let b: Vec<u8> = (0..16)
+        .map(|i| u8::from_str_radix(&uuid.replace('-', "")[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    img[1024 + 104..1024 + 120].copy_from_slice(&b);
+    img
 }
 
 /// The slots' bytes: a squashfs's magic, then a pattern.
@@ -94,8 +113,8 @@ fn disk(env: &str, more: bool) -> Vec<u8> {
     put(&mut img, 2048, &boot_vfat(env));
     put(&mut img, 34816, &slot(128, 0x11));
     put(&mut img, 34944, &slot(256, 0x22));
-    put(&mut img, 35648, &ext4_with(NAMES[6], P7_UUID));
-    put(&mut img, 37696, &ext4_with(NAMES[7], P8_UUID));
+    put(&mut img, 35648, &ext4_zima(NAMES[6], P7_UUID));
+    put(&mut img, 37696, &ext4_zima(NAMES[7], P8_UUID));
     img
 }
 
@@ -184,8 +203,7 @@ fn live_tree(more: bool) -> Tree {
     t
 }
 
-/// The report of the tree, as `crate::dump_with` builds it past
-/// check_supported (which refuses ZimaOS until load's side lands), with the
+/// The report of the tree, as `crate::dump_with` builds it, with the
 /// refusal lib would make of it.
 fn live_run(t: &Tree) -> (Value, Option<String>) {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
@@ -237,8 +255,8 @@ fn raw_path(i: usize) -> String {
 /// fixed PARTUUID (each with its exact size and SHA-256), p7 and p8 files
 /// where ZimaOS has them, nothing else in the tree (no `/`, no /DATA, no
 /// bind); boot.zimaos says the slot, grubenv's keys, GRUB.CFG's
-/// PARTUUIDs, the FAT's serial and label and p7's directories.  `dump`
-/// itself still refuses it, at check_supported.
+/// PARTUUIDs, the FAT's serial and label and p7's directories; `dump`
+/// itself takes it (the supported-OS row, 1.8.x).
 #[test]
 fn zimaos_live() {
     let t = live_tree(false);
@@ -377,13 +395,18 @@ fn zimaos_live() {
         notes.contains("trusted.overlay.*") && notes.contains("/DATA is the same file system"),
         "{notes}"
     );
-    // dump refuses it: no supported-OS row yet.
+    // dump takes it (the supported-OS row), and refuses 1.9.
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let d = crate::dump(&sys).unwrap();
+    assert_eq!(zz(&d).get("live"), Some(&Value::Bool(true)));
+    let t = live_tree(false);
+    t.file(
+        "/etc/os-release",
+        "NAME=ZimaOS\nID=zimaos\nVERSION_ID=1.9.0\nPRETTY_NAME=\"ZimaOS 1.9.0\"\n",
+    );
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let e = crate::dump(&sys).unwrap_err();
-    assert!(
-        e.contains("ID=zimaos, VERSION_ID=1.8.1") && e.contains("supports only"),
-        "{e}"
-    );
+    assert!(e.contains("supports ZimaOS 1.8 (1.8.x) only"), "{e}");
 }
 
 /// Each live refusal, coded, saying why; the rest of the dump as it was.
@@ -548,7 +571,7 @@ fn offline_disks(sys: &Sys, dev: &str) -> Vec<Value> {
 /// Offline: p1-p7 raw (p7 too, decision 1), p8's files with the read-only
 /// mount a backup makes for them, os-release out of the slot GRUB boots
 /// next, p7's directories through a read-only mount of dump's own; `dump
-/// --disk` itself refuses it, at check_supported, after its own checks.
+/// --disk` itself takes it (the supported-OS row) after its own checks.
 #[test]
 fn zimaos_offline() {
     let t = offline_tree(&good_env());
@@ -627,15 +650,12 @@ fn zimaos_offline() {
             Value::from("/var/lib/casaos_data")
         ]
     );
-    // The whole of `dump --disk`: refused at check_supported only.
+    // The whole of `dump --disk`: taken (the supported-OS row).
     let t = offline_tree(&good_env());
     let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
-    let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
-        .unwrap_err();
-    assert!(
-        e.contains("ID=zimaos, VERSION_ID=1.8.1") && e.contains("supports only"),
-        "{e}"
-    );
+    let v = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
+        .unwrap();
+    assert_eq!(zz(&v).get("live"), Some(&Value::Bool(false)));
 }
 
 /// Offline refusals: no slot GRUB would boot; no os-release in the slot's
@@ -689,4 +709,527 @@ fn zimaos_offline_refusals() {
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
     let mut disks = offline_disks(&sys, "/dev/vdb");
     assert!(crate::zimaos::offline(&sys, &mut disks).is_none());
+}
+
+// ---- load (load::zimaos) ------------------------------------------------------
+
+/// load's plan of V onto vdb (the source's vda or vdb), with EXTRA.
+fn plan_of(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["/run/x/l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    let src = s(v, &["storage", "disks", "0", "name"]).to_string();
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![(src, "vdc".into())],
+            ..Mapping::default()
+        },
+    )
+}
+
+fn stage_text(b: &crate::load::commands::Built, st: crate::load::Stage) -> String {
+    b.stage(st)
+        .iter()
+        .map(crate::load::commands::Cmd::shell)
+        .collect()
+}
+
+/// The plan's commands of stage ST, comments left out.
+fn run_lines(b: &crate::load::commands::Built, st: crate::load::Stage) -> String {
+    stage_text(b, st)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn live_dump() -> Value {
+    let (v, r) = live_run(&live_tree(false));
+    assert_eq!(r, None);
+    v
+}
+
+fn offline_dump(env: &str) -> Value {
+    let t = offline_tree(env);
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let mut disks = offline_disks(&sys, "/dev/vdb");
+    let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
+    crate::zimaos::report(
+        &sys,
+        &z,
+        disks,
+        (false, true),
+        vec![],
+        "2026-12-12T00:00:00Z",
+    )
+}
+
+/// What every ZimaOS plan has, live or offline: the installer's GPT as the
+/// dump has it, the raw partitions left alone by format and written byte
+/// for byte with their SHA-256 checked, only the tree's ext4s made (their
+/// UUIDs, labels and features the dump's), mounted where ZimaOS has them
+/// with no `/` and no fstab (nothing at /mnt/boot), and a boot stage that
+/// regenerates nothing: the check, the old "ZimaOS" entries deleted and
+/// legacy-installer's made, the log on p8.
+fn common_plan(v: &Value, raw: usize) {
+    use crate::load::Stage;
+    let b = plan_of(v, &["--repo", "/run/x/repo", "--snapshot", "latest"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let part = stage_text(&b, Stage::Partition).to_ascii_lowercase();
+    for i in 0..8 {
+        let (a, n) = EXTENTS[i];
+        let ty = if i == 0 { ESP } else { LINUX };
+        let line = format!(
+            "/dev/vdc{} : start={a}, size={n}, type={ty}, uuid={}, name=\"{}\"",
+            i + 1,
+            GUIDS[i],
+            NAMES[i]
+        );
+        assert!(part.contains(&line.to_ascii_lowercase()), "{line}\n{part}");
+    }
+    assert!(!part.contains("/dev/vdc9"), "{part}");
+    let fmt = run_lines(&b, Stage::Format);
+    for i in 0..8 {
+        let dev = format!("/dev/vdc{}", i + 1);
+        let made: Vec<&str> = fmt
+            .lines()
+            .filter(|l| l.starts_with("mk") && l.split_whitespace().any(|w| w == dev))
+            .collect();
+        if i < raw {
+            assert!(made.is_empty(), "{dev} is raw: {made:?}");
+        } else {
+            let [l] = made.as_slice() else {
+                panic!("{dev}: {fmt}")
+            };
+            let uuid = if i == 6 { P7_UUID } else { P8_UUID };
+            assert!(
+                l.contains(&format!("-U {uuid}")) && l.contains(&format!("-L {}", NAMES[i])),
+                "{l}"
+            );
+            for f in ["orphan_file", "metadata_csum_seed", "metadata_csum"] {
+                assert!(l.contains(f), "{f}: {l}");
+            }
+        }
+    }
+    let m = run_lines(&b, Stage::Mount);
+    let mounts: Vec<&str> = m.lines().filter(|l| l.starts_with("mount ")).collect();
+    let mut want =
+        vec!["mount -t ext4 -o defaults /dev/vdc8 /mnt/bko-target/var/lib/casaos_data".to_string()];
+    if raw == 6 {
+        want.insert(
+            0,
+            "mount -t ext4 -o defaults /dev/vdc7 /mnt/bko-target/mnt/overlay".to_string(),
+        );
+    }
+    assert_eq!(mounts, want, "{m}");
+    let r = run_lines(&b, Stage::Restore);
+    for i in 0..8 {
+        let w = format!("raw-write --size {} ", EXTENTS[i].1 * 512);
+        let dev = format!("/dev/vdc{}", i + 1);
+        let wrote = r
+            .lines()
+            .any(|l| l.contains(&w) && l.contains(&raw_path(i)) && l.contains(&dev));
+        assert_eq!(wrote, i < raw, "p{}: {r}", i + 1);
+    }
+    assert_eq!(
+        r.contains("!/mnt/overlay/work_etc/**"),
+        raw == 6,
+        "work_etc: {r}"
+    );
+    let bt = stage_text(&b, Stage::Boot);
+    let run = run_lines(&b, Stage::Boot);
+    for no in [
+        "chroot",
+        "grub-install",
+        "grub-mkconfig",
+        "grub-editenv",
+        "dracut",
+        "mkinitcpio",
+        "update-initramfs",
+        "--rbind",
+        "mkfs",
+        "mount ",
+    ] {
+        assert!(!run.contains(no), "{no}: {bt}");
+    }
+    assert!(run.contains("zimaos-check /run/x/l.json /dev/vdc"), "{bt}");
+    let dedupe = run
+        .find("efi-dedupe /dev/vdc 1 '\\EFI\\BOOT\\BOOTX64.EFI' --label ZimaOS")
+        .unwrap_or_else(|| panic!("{bt}"));
+    let create = run
+        .find("efibootmgr --quiet --create --disk /dev/vdc --part 1 --label ZimaOS --loader '\\EFI\\BOOT\\BOOTX64.EFI'")
+        .unwrap_or_else(|| panic!("{bt}"));
+    assert!(dedupe < create);
+    assert!(
+        run.contains("log-copy /mnt/bko-target/var/lib/casaos_data /mnt/bko-target/var/lib/casaos_data/.bko-holt"),
+        "{bt}"
+    );
+    assert!(!run.contains("upper_etc/"), "{bt}");
+    // Without --repo, the restore says what to leave out by hand.
+    let b = plan_of(v, &[]);
+    let r = stage_text(&b, Stage::Restore);
+    assert_eq!(
+        r.contains("ZimaOS: leave out /mnt/overlay/work_etc/** too"),
+        raw == 6,
+        "{r}"
+    );
+    // --no-nvram: no entry, said.
+    let b = plan_of(v, &["--no-nvram"]);
+    assert!(!stage_text(&b, Stage::Boot).contains("efibootmgr"));
+    assert!(b.notes.iter().any(|n| n.contains("no NVRAM entry is made")));
+    // Each backup source is load's: a raw image written, or a mount point.
+    for src in arr(v, &["storage", "backup_sources"]) {
+        let path = s(src, &["path"]);
+        if s(src, &["fstype"]) == "raw" {
+            continue; // the raw-writes above
+        }
+        assert!(
+            want.iter()
+                .any(|l| l.ends_with(&format!("/mnt/bko-target{path}"))),
+            "{path}"
+        );
+    }
+    // Redacted for a bug report, it still plans.
+    if let Err(e) = crate::bugreport::check_plan(&v.pretty()) {
+        panic!("redaction: {e}");
+    }
+}
+
+/// A live dump planned (docs/design/zimaos.md, plan items 4-5): p1-p6 raw,
+/// p7 and p8 as files, work_etc restored empty; the gate is p7's upper_etc.
+#[test]
+fn zimaos_load_plan_live() {
+    let v = live_dump();
+    assert_eq!(
+        crate::other::restored_marker(&v),
+        crate::load::zimaos::MARKER_LIVE
+    );
+    common_plan(&v, 6);
+    let b = plan_of(&v, &[]);
+    assert!(
+        b.notes.iter().any(|n| n.contains("builds /etc once more")),
+        "{:?}",
+        b.notes
+    );
+}
+
+/// A dump --disk planned (decision 1): p1-p7 raw, only p8 as files; the
+/// gate is p8's .log.
+#[test]
+fn zimaos_load_plan_offline() {
+    let v = offline_dump(&good_env());
+    assert_eq!(
+        crate::other::restored_marker(&v),
+        crate::load::zimaos::MARKER_OFFLINE
+    );
+    common_plan(&v, 7);
+    let b = plan_of(&v, &[]);
+    assert!(!b.notes.iter().any(|n| n.contains("builds /etc once more")));
+}
+
+/// Set PATH in V to X (a number or a string).
+fn set(v: &mut Value, path: &[&str], x: Value) {
+    let (last, up) = path.split_last().unwrap();
+    let mut at = v;
+    for k in up {
+        at = match at {
+            Value::Obj(o) => o.iter_mut().find(|(n, _)| n == k).map(|(_, x)| x).unwrap(),
+            Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+            _ => panic!("{k}"),
+        };
+    }
+    match at {
+        Value::Obj(o) => {
+            if let Some(e) = o.iter_mut().find(|(n, _)| n == last) {
+                e.1 = x;
+            } else {
+                o.push(((*last).to_string(), x));
+            }
+        }
+        Value::Arr(a) => a[last.parse::<usize>().unwrap()] = x,
+        _ => panic!("{last}"),
+    }
+}
+
+fn problem<'a>(b: &'a crate::load::commands::Built, start: &str) -> &'a str {
+    b.problems
+        .iter()
+        .find(|p| p.contains(start))
+        .unwrap_or_else(|| panic!("{start}: {:?}", b.problems))
+}
+
+/// Every load refusal, each saying why.
+#[test]
+fn zimaos_load_refusals() {
+    let v = live_dump();
+    // --new-uuids.
+    let b = plan_of(&v, &["--new-uuids"]);
+    let p = problem(&b, "ZimaOS with --new-uuids isn't restored");
+    assert!(p.contains("root=PARTUUID="), "{p}");
+    // A dump that refused the system (/mnt/boot read-write).
+    let t = live_tree(false);
+    t.file("/proc/self/mountinfo", mountinfo("rw,relatime,sync"));
+    let (rv, _) = live_run(&t);
+    let b = plan_of(&rv, &[]);
+    problem(&b, "the dump refused this system: ZimaOS: p1");
+    // p3's size changed (an edited layout): raw and the table both say so.
+    let mut e = v.clone();
+    set(
+        &mut e,
+        &["storage", "disks", "0", "partitions", "2", "size_bytes"],
+        Value::from(512u64 * 512),
+    );
+    set(
+        &mut e,
+        &["storage", "disks", "0", "partitions", "2", "sectors"],
+        Value::from(512u64),
+    );
+    let b = plan_of(&e, &[]);
+    let p = problem(&b, "isn't the installer's as the dump has it");
+    assert!(
+        p.contains("casaos-system0 (p3) is 256 KiB in this plan, 128 KiB in the dump"),
+        "{p}"
+    );
+    // p8's size changed: refused without a fit, taken with one; a moved
+    // start never.
+    let mut e = v.clone();
+    for (k, x) in [("size_bytes", 1024u64 * 512), ("sectors", 1024)] {
+        set(
+            &mut e,
+            &["storage", "disks", "0", "partitions", "7", k],
+            Value::from(x),
+        );
+    }
+    let p = problem(
+        &plan_of(&e, &[]),
+        "isn't the installer's as the dump has it",
+    )
+    .to_string();
+    assert!(p.contains("casaos-data (p8) is 512 KiB in this plan, 1 MiB in the dump (only --fit-largest or --fit changes it)"), "{p}");
+    let b = plan_of(&e, &["--fit-largest", "10"]);
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.contains("isn't the installer's")),
+        "{:?}",
+        b.problems
+    );
+    let b = plan_of(&e, &["--fit", "vda=fill"]);
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.contains("isn't the installer's"))
+    );
+    let mut e = v.clone();
+    set(
+        &mut e,
+        &["storage", "disks", "0", "partitions", "7", "start_lba"],
+        Value::from(37760u64),
+    );
+    let p = problem(
+        &plan_of(&e, &["--fit-largest", "10"]),
+        "isn't the installer's",
+    )
+    .to_string();
+    assert!(
+        p.contains(
+            "casaos-data (p8) starts at byte 19333120 in this plan, at 19300352 in the dump"
+        ),
+        "{p}"
+    );
+    // A fixed PARTUUID or name not the installer's.
+    let mut e = v.clone();
+    set(
+        &mut e,
+        &["storage", "disks", "0", "partitions", "4", "partlabel"],
+        Value::from("mine"),
+    );
+    let p = problem(&plan_of(&e, &[]), "isn't the installer's").to_string();
+    assert!(p.contains("is named \"mine\""), "{p}");
+    // Not UEFI.
+    let mut e = v.clone();
+    set(&mut e, &["firmware", "mode"], Value::from("bios"));
+    set(&mut e, &["boot", "loader", "firmware"], Value::from("bios"));
+    problem(&plan_of(&e, &[]), "ZimaOS boots by UEFI only");
+    // p7 taken as files offline, or not raw live.
+    let mut e = v.clone();
+    set(
+        &mut e,
+        &["storage", "disks", "0", "partitions", "1", "raw_partition"],
+        Value::Null,
+    );
+    problem(
+        &plan_of(&e, &[]),
+        "vda2 (casaos-kernel0) is not a raw partition in the dump",
+    );
+    // The gate's file: no upper_etc live; never booted offline.
+    let mut e = v.clone();
+    set(
+        &mut e,
+        &["boot", "zimaos", "overlay", "upper_etc"],
+        Value::Bool(false),
+    );
+    problem(&plan_of(&e, &[]), "the dump didn't see p7's upper_etc");
+    let o = offline_dump("ORDER=A B\nA_OK=1\nA_TRY=0\nB_OK=0\nB_TRY=0\nMACHINE_ID=\n");
+    problem(&plan_of(&o, &[]), "grubenv's MACHINE_ID is empty");
+    // --reformat: refused for ZimaOS as for every system with its own tree.
+    let r = crate::load::reformat::work_out(
+        &v,
+        &[("/var/lib/casaos_data".to_string(), "xfs".to_string())],
+    );
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("--reformat isn't built for ZimaOS")),
+        "{:?}",
+        r.problems
+    );
+}
+
+/// Another disk in the dump (its files not in the backup) refused, with
+/// --leave-out-disk offered.
+#[test]
+fn zimaos_load_other_disk() {
+    let t = live_tree(false);
+    let mut other = vec![0u8; 4096 * 512];
+    write_gpt(
+        &mut other,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-0000-4000-8000-000000000000",
+            parts: vec![(
+                LINUX,
+                "11111111-0000-4000-8000-000000000001",
+                2048,
+                4000,
+                0,
+                "data",
+            )],
+        },
+    );
+    put(
+        &mut other,
+        2048,
+        &ext4_zima("usb", "c0ffee00-0000-4000-8000-000000000001"),
+    );
+    t.disk("vdz", "254:16", &other, 512)
+        .partition("vdz", "vdz1", "254:17", 1, 2048, 1953, &other);
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None, "{}", zz(&v).pretty());
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v.clone()).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["/run/x/l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdc".into()), ("vdz".into(), "vdd".into())],
+            ..Mapping::default()
+        },
+    );
+    let p = problem(&b, "isn't ZimaOS's disk");
+    assert!(p.contains("--leave-out-disk vdz"), "{p}");
+}
+
+/// `bko-holt zimaos-check`: the source's own disk passes as its restore;
+/// a changed MACHINE_ID, GRUB.CFG, partition name or p3 size each fails,
+/// said.
+#[test]
+fn zimaos_check_reads_the_restored_disk() {
+    use crate::bytes::FileSource;
+    use crate::load::zimaos::check;
+    let v = live_dump();
+    let z = v.at(&["boot", "zimaos"]).unwrap();
+    let t = Tree::new("scn-zimaos-check");
+    let img = disk(&good_env(), false);
+    t.file("/dev/vdc", &img);
+    let c = check(z, &FileSource::open(&t.p("/dev/vdc")).unwrap(), 512);
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    assert!(
+        c.summary.contains(&format!("MACHINE_ID={MACHINE_ID}")),
+        "{}",
+        c.summary
+    );
+    // Through the command, as the boot stage runs it.
+    std::fs::write(t.p("/l.json"), v.pretty()).unwrap();
+    let args = |dev: &str| {
+        vec![
+            t.p("/l.json").to_string_lossy().into_owned(),
+            t.p(dev).to_string_lossy().into_owned(),
+        ]
+    };
+    assert_eq!(crate::load::zimaos::main(&args("/dev/vdc")), 0);
+    // Another MACHINE_ID: a first boot, refused.
+    let other = good_env().replace(MACHINE_ID, "00000000000000000000000000000000");
+    t.file("/dev/vdd", disk(&other, false));
+    let c = check(z, &FileSource::open(&t.p("/dev/vdd")).unwrap(), 512);
+    assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    assert!(
+        c.errors[0].starts_with("the restored grubenv's MACHINE_ID is \"000"),
+        "{:?}",
+        c.errors
+    );
+    assert_eq!(crate::load::zimaos::main(&args("/dev/vdd")), 1);
+    // GRUB.CFG's slot A elsewhere.
+    let mut bad = img.clone();
+    let cfg = GRUB_CFG_TEXT.as_bytes();
+    let at = bad.windows(cfg.len()).position(|w| w == cfg).unwrap();
+    let edited = GRUB_CFG_TEXT.replacen("8d3d53e3", "0d3d53e3", 1);
+    bad[at..at + cfg.len()].copy_from_slice(edited.as_bytes());
+    t.file("/dev/vde", &bad);
+    let c = check(z, &FileSource::open(&t.p("/dev/vde")).unwrap(), 512);
+    let all = c.errors.join("\n");
+    assert!(all.contains("GRUB.CFG's SHA-256 is"), "{all}");
+    assert!(
+        all.contains("which no partition of the restored GPT has"),
+        "{all}"
+    );
+    // A partition name and a raw partition's size off the installer's.
+    let mut parts: Vec<(&str, &str, u64, u64, u64, &str)> = (0..8)
+        .map(|i| {
+            let (a, n) = EXTENTS[i];
+            (
+                if i == 0 { ESP } else { LINUX },
+                GUIDS[i],
+                a,
+                a + n - 1,
+                0,
+                NAMES[i],
+            )
+        })
+        .collect();
+    parts[3].5 = "kernel1";
+    parts[2].3 -= 1;
+    let mut bad = img.clone();
+    write_gpt(
+        &mut bad,
+        512,
+        &GptSpec {
+            disk_guid: "2a2a0000-0000-4000-8000-00000000d15c",
+            parts,
+        },
+    );
+    t.file("/dev/vdf", &bad);
+    let c = check(z, &FileSource::open(&t.p("/dev/vdf")).unwrap(), 512);
+    let all = c.errors.join("\n");
+    assert!(all.contains("partition 4 is named \"kernel1\""), "{all}");
+    assert!(
+        all.contains("the restored casaos-system0 is 130560 bytes, the dump's 131072"),
+        "{all}"
+    );
+    assert_eq!(c.errors.len(), 2, "{all}");
+    // Usage and an unreadable layout.
+    assert_eq!(crate::load::zimaos::main(&[]), 2);
+    assert_eq!(
+        crate::load::zimaos::main(&["/nonexistent".into(), "/dev/null".into()]),
+        3
+    );
 }

@@ -1,0 +1,859 @@
+//! `load` for `ZimaOS` 1.8 (docs/design/zimaos.md, "Plan for BackShot1 and
+//! bko-holt", items 4-6; the dump side is `crate::zimaos`).
+//!
+//! - **Partition**: the installer's GPT as the dump has it (the generic
+//!   stage writes every partition's number, start, size, type, PARTUUID and
+//!   name); `zimaos_problems` holds the plan to it: the eight by name, type
+//!   and fixed PARTUUID, nothing else on the disk, every start the dump's,
+//!   p1-p7 the dump's size, and p8 too unless `--fit-largest` or `--fit`
+//!   fits that disk (decision 4).
+//! - **Format**: p1-p6 (p7 too, offline) are raw partitions, which format
+//!   leaves alone; p7 (live) and p8 are made with the dump's UUID, label and
+//!   features (orphan_file, metadata_csum_seed: the installer's
+//!   mke2fs.conf) by the generic `mke2fs`.
+//! - **Mount**: p7 at /mnt/overlay (live only) and p8 at
+//!   /var/lib/casaos_data, the backup's tree; no `/`, no fstab.
+//! - **Restore**: p7's `work_etc` restored empty (live: overlayfs's
+//!   scratch); the raw partitions written byte for byte and checked by
+//!   their SHA-256 (`load::rawvol`).
+//! - **Boot**: regenerates nothing (no chroot, no grub-install, no
+//!   initramfs).  `bko-holt zimaos-check` reads the target's own GPT and
+//!   the restored p1 (not mounted) and holds them to the dump: the eight,
+//!   grubenv's keys (the slots' state, MACHINE_ID: kept, so no first boot),
+//!   GRUB.CFG and its `root=PARTUUID`s, the FAT serial and label.  The NVRAM
+//!   entry is made as legacy-installer's `register_uefi_boot_entry` makes it
+//!   (the old "ZimaOS" ones deleted first), and the log goes to p8's
+//!   `.bko-holt` (/DATA/.bko-holt), never into p7's `upper_etc`.
+//! - **Refused**: `--new-uuids`; a dump that refused the system; a plan
+//!   whose table isn't the installer's as the dump has it; another disk
+//!   whose files aren't in the backup; and, at plan time (`host_problems`),
+//!   any disk on this machine other than the targets carrying one of the
+//!   fixed PARTUUIDs: `ZimaOS`'s init needs exactly one (sulogin otherwise).
+
+use super::commands::{Builder, Cmd, efi_dedupe, log_copy};
+use super::layout::Layout;
+use crate::bytes::ByteSource;
+use crate::json::Value;
+use crate::zimaos::{
+    DATA_AT, ETC_STATE, FALLBACK, GRUB_CFG, GRUBENV, GRUBENV_KEYS, GUIDS, LOG_DIR, NAMES,
+    NVRAM_LABEL, NVRAM_LOADER, OVERLAY_AT, RAW_LIVE, RAW_OFFLINE, TYPES, UPPER, WORK,
+};
+
+/// What a restored tree has once the restore is done, the boot stage's gate
+/// (`crate::other::restored_marker`): live, p7's `upper_etc` (the dump says
+/// it is there: `overlay.upper_etc`); offline (p7 raw, not in the tree),
+/// p8's `.log`, which `ZimaOS` binds at /var/log on every boot (a disk it
+/// never booted, MACHINE_ID empty, is refused).
+pub const MARKER_LIVE: &str = "mnt/overlay/upper_etc";
+pub const MARKER_OFFLINE: &str = "var/lib/casaos_data/.log";
+/// Where the boot stage's log goes: p8's `.bko-holt` (decision 9).
+pub const LOG: &str = "var/lib/casaos_data/.bko-holt";
+
+/// The layout's boot.zimaos, when the source is `ZimaOS`.
+pub fn of(layout: &Value) -> Option<&Value> {
+    layout
+        .at(&["boot", "zimaos"])
+        .filter(|v| v.as_object().is_some())
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether the dump was made on the running system (p7 as files there).
+pub fn live(z: &Value) -> bool {
+    z.get("live") == Some(&Value::Bool(true))
+}
+
+/// `restored_marker` of LAYOUT.
+pub fn marker(layout: &Value) -> &'static str {
+    if of(layout).is_some_and(live) {
+        MARKER_LIVE
+    } else {
+        MARKER_OFFLINE
+    }
+}
+
+/// How many partitions, from p1, the dump took raw.
+fn raw_n(z: &Value) -> usize {
+    if live(z) { RAW_LIVE } else { RAW_OFFLINE }
+}
+
+/// boot.zimaos.partitions' entry of partition I (0 for p1).
+pub fn part(z: &Value, i: usize) -> Option<&Value> {
+    let n = i as u64 + 1;
+    z.get("partitions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|p| p.get("number").and_then(Value::as_u64) == Some(n))
+}
+
+/// The tree's mounts: (index, where), p7 only live.
+fn tree(z: &Value) -> Vec<(usize, &'static str)> {
+    if live(z) {
+        vec![(6, OVERLAY_AT), (7, DATA_AT)]
+    } else {
+        vec![(7, DATA_AT)]
+    }
+}
+
+/// The dump's partition table of the layout's disk holding p1, checked
+/// against the installer's and the dump's own record (boot.zimaos):
+/// GPT, the eight and nothing else, each by name, type and fixed PARTUUID,
+/// every start the dump's, p1-p7 its size, p8 too unless FITTED.  Each
+/// fault, in words.
+pub fn table_faults(z: &Value, d: &super::layout::Disk, fitted: bool) -> Vec<String> {
+    use super::layout::TableKind;
+    let mut out = Vec::new();
+    if d.table.as_ref().map(|t| t.kind) != Some(TableKind::Gpt) {
+        out.push(format!("{}'s partition table isn't GPT", d.name));
+    }
+    let ss = d.sector_size;
+    for i in 0..8 {
+        let n = i as u32 + 1;
+        let Some(p) = d.parts.iter().find(|p| p.number == n) else {
+            out.push(format!("{} has no partition {n} ({})", d.name, NAMES[i]));
+            continue;
+        };
+        let lc = |x: &Option<String>| x.as_deref().unwrap_or("").to_ascii_lowercase();
+        if p.label.as_deref() != Some(NAMES[i])
+            || lc(&p.uuid) != GUIDS[i]
+            || p.ptype.to_ascii_lowercase() != TYPES[i]
+        {
+            out.push(format!(
+                "partition {n} ({}) is named {:?}, of type {}, PARTUUID {}: the installer's is {}, {}, {}",
+                p.name,
+                p.label.as_deref().unwrap_or(""),
+                p.ptype.to_ascii_lowercase(),
+                lc(&p.uuid),
+                NAMES[i],
+                TYPES[i],
+                GUIDS[i]
+            ));
+        }
+        let Some(dp) = part(z, i) else {
+            out.push(format!("boot.zimaos has no partition {n}"));
+            continue;
+        };
+        let want = |k: &str| dp.get(k).and_then(Value::as_u64);
+        let (start, size) = (p.start_lba.checked_mul(ss), p.sectors.checked_mul(ss));
+        if start.is_none() || start != want("start_bytes") {
+            out.push(format!(
+                "{} (p{n}) starts at byte {} in this plan, at {} in the dump",
+                NAMES[i],
+                start.map_or("?".into(), |x| x.to_string()),
+                want("start_bytes").map_or("?".into(), |x| x.to_string())
+            ));
+        }
+        if (i < 7 || !fitted) && (size.is_none() || size != want("size_bytes")) {
+            out.push(format!(
+                "{} (p{n}) is {} in this plan, {} in the dump{}",
+                NAMES[i],
+                size.map_or("?".into(), crate::report::human),
+                want("size_bytes").map_or("?".into(), crate::report::human),
+                if i < 7 {
+                    ""
+                } else {
+                    " (only --fit-largest or --fit changes it)"
+                }
+            ));
+        }
+    }
+    let extra: Vec<String> = d
+        .parts
+        .iter()
+        .filter(|p| !(1..=8).contains(&p.number))
+        .map(|p| format!("{} (partition {})", p.name, p.number))
+        .collect();
+    if !extra.is_empty() {
+        out.push(format!(
+            "partitions besides the installer's eight: {}",
+            extra.join(", ")
+        ));
+    }
+    out
+}
+
+/// The disks among DISKS (kernel name, partition table) that aren't one of
+/// TARGETS and carry one of `ZimaOS`'s fixed PARTUUIDs, each with the
+/// partitions that do.
+pub fn duplicate_disks(
+    disks: &[(String, Option<&crate::parttable::Table>)],
+    targets: &[String],
+) -> Vec<(String, Vec<String>)> {
+    disks
+        .iter()
+        .filter(|(n, _)| !targets.contains(n))
+        .filter_map(|(n, t)| {
+            let Some(crate::parttable::Table::Gpt { gpt, .. }) = t else {
+                return None;
+            };
+            let hits: Vec<String> = gpt
+                .parts
+                .iter()
+                .filter(|p| GUIDS.contains(&p.uuid.to_ascii_lowercase().as_str()))
+                .map(|p| format!("partition {} ({})", p.number, p.uuid.to_ascii_lowercase()))
+                .collect();
+            (!hits.is_empty()).then(|| (n.clone(), hits))
+        })
+        .collect()
+}
+
+/// The plan's problems about this machine (load/plan.rs `check`): on a
+/// `ZimaOS` layout, every disk here other than the targets that carries
+/// one of the fixed PARTUUIDs.  The restored system's init (`get_device`)
+/// needs exactly one blkid match for `root=PARTUUID=`, and drops to
+/// sulogin otherwise; so do two disks of mnt-boot.mount's FAT label.
+pub fn host_problems(
+    layout: &Layout,
+    system: &super::target::System,
+    mapping: &super::target::Mapping,
+) -> Vec<String> {
+    if of(&layout.v).is_none() {
+        return Vec::new();
+    }
+    let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+    let disks: Vec<(String, Option<&crate::parttable::Table>)> = system
+        .disks
+        .iter()
+        .map(|d| (d.b.name.clone(), d.table.as_ref()))
+        .collect();
+    duplicate_disks(&disks, &targets)
+        .into_iter()
+        .map(|(n, hits)| {
+            let desc = system
+                .disk(&n)
+                .map_or_else(|| format!("/dev/{n}"), super::target::TargetDisk::describe);
+            format!(
+                "ZimaOS: {desc} isn't a target, and it carries ZimaOS's fixed PARTUUIDs too ({}): the restored system's init needs root=PARTUUID on exactly one disk, and drops to sulogin with two; detach that disk (or erase it) before the restore and before the restored system's first boot",
+                hits.join(", ")
+            )
+        })
+        .collect()
+}
+
+impl Builder<'_> {
+    /// The layout's disk holding p1 (by the dump's device name).
+    fn zimaos_disk(&self, z: &Value) -> Option<super::layout::Disk> {
+        let dev = part(z, 0).and_then(|p| s(p, "device"))?;
+        self.layout
+            .disks
+            .iter()
+            .find(|d| d.parts.iter().any(|p| p.name == dev))
+            .cloned()
+    }
+
+    /// p7 (live) and p8 at the backup's tree, which no fstab line mounts.
+    pub(crate) fn zimaos_mounts(&mut self, z: &Value) -> Vec<(String, Cmd)> {
+        let t = self.opts.target.clone();
+        let mut out = Vec::new();
+        for (i, at) in tree(z) {
+            let what = format!("p{} ({})", i + 1, NAMES[i]);
+            let Some(x) = part(z, i) else {
+                continue; // zimaos_problems says so
+            };
+            let (Some(src), Some(ty)) = (s(x, "device"), s(x, "fstype").filter(|y| !y.is_empty()))
+            else {
+                self.problems.push(format!(
+                    "ZimaOS: the dump doesn't say which device or filesystem {what} is"
+                ));
+                continue;
+            };
+            let Some(node) = self.names.dev(&src) else {
+                self.problems
+                    .push(format!("ZimaOS: {what} is {src}, which isn't restored"));
+                continue;
+            };
+            out.push((
+                at.to_string(),
+                Cmd::new(&[
+                    "mount",
+                    "-t",
+                    &ty,
+                    "-o",
+                    "defaults",
+                    &node,
+                    &format!("{t}{at}"),
+                ])
+                .why(format!(
+                    "ZimaOS: {what}, at {at} in the backup's tree, where ZimaOS mounts it"
+                )),
+            ));
+        }
+        out
+    }
+
+    /// The restore's globs on `ZimaOS`, live (p7 as files): `work_etc`
+    /// restored empty (the /etc overlay's work directory, overlayfs's
+    /// scratch, which it wants empty at mount), the directory itself kept.
+    pub(crate) fn zimaos_restore_globs(&self) -> Vec<String> {
+        match of(&self.layout.v) {
+            Some(z) if live(z) => vec![format!("!{OVERLAY_AT}/{WORK}/**")],
+            _ => Vec::new(),
+        }
+    }
+
+    /// What load doesn't restore on `ZimaOS` (plan problems), and what the
+    /// plan should say (notes).
+    fn zimaos_problems(&mut self, z: &Value) {
+        for r in strs(z.get("refusals")) {
+            self.problems
+                .push(format!("the dump refused this system: {r}"));
+        }
+        if self.opts.new_uuids {
+            self.problems.push("ZimaOS with --new-uuids isn't restored: its partitions' PARTUUIDs are the installer's fixed ones, which GRUB.CFG (root=PARTUUID=), init and RAUC find the slots by, and p1 and the raw slots come back byte for byte".into());
+        }
+        if !self.layout.uefi() {
+            self.problems.push(
+                "ZimaOS: the dump says the source didn't boot by UEFI, and ZimaOS boots by UEFI only (GRUB's EFI/BOOT/BOOTX64.EFI on p1)".into(),
+            );
+        }
+        let live = live(z);
+        for i in 0..8 {
+            let Some(p) = part(z, i) else {
+                self.problems.push(format!(
+                    "ZimaOS: the dump has no partition {} ({})",
+                    i + 1,
+                    NAMES[i]
+                ));
+                continue;
+            };
+            if s(p, "partuuid").map(|u| u.to_ascii_lowercase()).as_deref() != Some(GUIDS[i])
+                || s(p, "partlabel").as_deref() != Some(NAMES[i])
+            {
+                self.problems.push(format!(
+                    "ZimaOS: the dump's partition {} isn't the installer's {} ({})",
+                    i + 1,
+                    NAMES[i],
+                    GUIDS[i]
+                ));
+            }
+        }
+        // The raw ones: p1-p6 (p7 too offline) raw, the tree's not.
+        let raws: Vec<String> = crate::rawpart::of_layout(&self.layout.v)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .collect();
+        for i in 0..8 {
+            let Some(dev) = part(z, i).and_then(|p| s(p, "device")) else {
+                continue;
+            };
+            let want = i < raw_n(z);
+            if raws.contains(&dev) != want {
+                self.problems.push(format!(
+                    "ZimaOS: {dev} ({}) is {} in the dump, and a {} dump takes it {}",
+                    NAMES[i],
+                    if want {
+                        "not a raw partition"
+                    } else {
+                        "a raw partition"
+                    },
+                    if live { "live" } else { "dump --disk" },
+                    if want {
+                        "raw (byte for byte)"
+                    } else {
+                        "as files"
+                    }
+                ));
+            }
+        }
+        for (i, _) in tree(z) {
+            let Some(p) = part(z, i) else { continue };
+            if s(p, "fstype").as_deref() != Some("ext4") {
+                self.problems.push(format!(
+                    "ZimaOS: {} holds {}, not ext4",
+                    NAMES[i],
+                    s(p, "fstype").unwrap_or_else(|| "nothing known".into())
+                ));
+            }
+            if s(p, "fs_uuid").is_none_or(|u| u.is_empty()) {
+                self.problems.push(format!(
+                    "ZimaOS: the dump has no filesystem UUID of {}, which is made again with it",
+                    NAMES[i]
+                ));
+            }
+        }
+        // The gate's file (`marker`).
+        if live {
+            if z.at(&["overlay", "upper_etc"]) != Some(&Value::Bool(true)) {
+                self.problems.push(format!("ZimaOS: the dump didn't see p7's {UPPER} (the /etc overlay's upper), which the boot stage's gate takes to mean the restore is done: a layout bko-holt hasn't seen"));
+            }
+        } else if z
+            .at(&["boot", "grubenv", "vars", "MACHINE_ID"])
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            self.problems.push(format!("ZimaOS: grubenv's MACHINE_ID is empty: ZimaOS never booted from this disk, so p8 has no .log yet, which the boot stage's gate takes to mean the restore is done ({MARKER_OFFLINE}); boot it once, and dump again"));
+        }
+        // The table: as the dump has it; only p8's size may change.
+        match self.zimaos_disk(z) {
+            None => self
+                .problems
+                .push("ZimaOS: the plan has no disk holding the dump's p1 (casaos-boot)".into()),
+            Some(d) => {
+                let fitted = self.opts.fit_by(&d.name).is_some();
+                let faults = table_faults(z, &d, fitted);
+                if !faults.is_empty() {
+                    self.problems.push(format!(
+                        "ZimaOS: the plan's table of {} isn't the installer's as the dump has it (only casaos-data, p8, may change size, and only under --fit-largest or --fit): {}",
+                        d.name,
+                        faults.join("; ")
+                    ));
+                }
+                let dn = d.name.clone();
+                let others: Vec<String> = self
+                    .layout
+                    .disks
+                    .iter()
+                    .filter(|o| o.used && o.name != dn)
+                    .map(super::layout::Disk::describe)
+                    .collect();
+                if !others.is_empty() {
+                    let names: Vec<&str> = self
+                        .layout
+                        .disks
+                        .iter()
+                        .filter(|o| o.used && o.name != dn)
+                        .map(|o| o.name.as_str())
+                        .collect();
+                    self.problems.push(format!("ZimaOS: the dump has {} too, which isn't ZimaOS's disk: its files aren't in the backup (p7, p8 and the raw partitions only), so a restore would erase its target and leave it empty; to leave it out, give load --leave-out-disk {}; or dump again with --only-disk {dn}", others.join("; "), names.join(" --leave-out-disk ")));
+                }
+            }
+        }
+        if z.at(&["boot", "fallback"]) != Some(&Value::Bool(true)) {
+            self.notes.push(format!("ZimaOS: p1 had no {FALLBACK} when the dump was made, so no NVRAM entry is made for it (it is restored as it was)"));
+        }
+        if self.opts.no_nvram || self.opts.removable {
+            self.notes.push(format!("ZimaOS: no NVRAM entry is made (--no-nvram or --removable): the restored disk boots by p1's {FALLBACK}, the removable path, where the firmware looks for one; nothing is written to p1, which is restored byte for byte"));
+        }
+        if live {
+            self.notes.push(format!("ZimaOS: p7 (casaos-overlay) is restored as files, so its inode numbers are new: zimaos-etc-overlay's {ETC_STATE} record names the old upper_etc's, and the first restored boot adopts the upper as a legacy generation and builds /etc once more (docs/design/zimaos.md, decision 1; a dump --disk takes p7 raw)"));
+        }
+        self.notes.push("ZimaOS: boot the restored disk with the source's disk detached: both carry the installer's fixed PARTUUIDs, and ZimaOS's init drops to sulogin when it finds two".into());
+    }
+
+    /// The boot stage on `ZimaOS` (docs/design/zimaos.md, plan item 5).
+    pub(crate) fn zimaos_boot(&mut self, z: &Value) -> Vec<Cmd> {
+        self.zimaos_problems(z);
+        let t = self.opts.target.clone();
+        let mut out = vec![Cmd::note(format!(
+            "refuses to start unless {t}/{} is there: the restored {}",
+            marker(&self.layout.v),
+            if live(z) {
+                "p7 (the /etc overlay's upper)"
+            } else {
+                "p8 (casaos-data)"
+            }
+        ))];
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        let what = "ZimaOS: p1 (GRUB, GRUB.CFG, grubenv), the slots and the boot state are restored byte for byte, p7 and p8 as files; no grub-install, no initramfs, no chroot (there is no root to chroot into: / is a slot's squashfs): every PARTUUID, the FAT serial and grubenv's MACHINE_ID are kept, so the restored system boots its slot as the source did, with no first boot";
+        self.notes.push(what.into());
+        out.push(Cmd::note(what));
+        let tdev = self
+            .zimaos_disk(z)
+            .and_then(|d| self.names.mapping.target_of(&d.name))
+            .map(|x| format!("/dev/{x}"));
+        let Some(tdev) = tdev else {
+            self.problems
+                .push("ZimaOS: ZimaOS's disk has no target".into());
+            return out;
+        };
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        out.push(
+            Cmd::new(&[exe.as_str(), "zimaos-check", &self.opts.layout, &tdev])
+                .why(format!("the target's own GPT has the installer's eight as the dump has them, and the restored p1 (read, not mounted) has the dump's {GRUBENV} keys (the slots' state, MACHINE_ID), {GRUB_CFG} (its root=PARTUUIDs the restored slots'), FAT serial and label"))
+                .warns(),
+        );
+        out.extend(self.zimaos_nvram(z, &tdev));
+        out.push(
+            log_copy(&format!("{t}{DATA_AT}"), &format!("{t}/{LOG}"))
+                .why(format!("this restore's log, on the restored p8 (ZimaOS's /DATA/{LOG_DIR}), never in p7's {UPPER}")),
+        );
+        out.extend(self.boot_tail(&t));
+        out
+    }
+
+    /// The NVRAM entry legacy-installer's `register_uefi_boot_entry` makes
+    /// (`efibootmgr -c -d DISK -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`,
+    /// which puts it first in BootOrder), the old "ZimaOS" ones and those
+    /// for this partition and loader deleted first.
+    fn zimaos_nvram(&mut self, z: &Value, tdev: &str) -> Vec<Cmd> {
+        if self.opts.no_nvram
+            || self.opts.removable
+            || !self.layout.uefi()
+            || z.at(&["boot", "fallback"]) != Some(&Value::Bool(true))
+        {
+            return Vec::new();
+        }
+        let mut dedupe = efi_dedupe(tdev, 1, NVRAM_LOADER);
+        dedupe
+            .argv
+            .extend(["--label".to_string(), NVRAM_LABEL.to_string()]);
+        vec![
+            dedupe.why(format!("NVRAM's entries for p1 and {NVRAM_LOADER}, and those labelled \"{NVRAM_LABEL}\" (an earlier install's or restore's), deleted, as ZimaOS's bootstrap deletes them before it makes its own")),
+            Cmd::new(&[
+                "efibootmgr", "--quiet", "--create", "--disk", tdev, "--part", "1",
+                "--label", NVRAM_LABEL, "--loader", NVRAM_LOADER,
+            ])
+            .why("ZimaOS: the NVRAM entry legacy-installer's register_uefi_boot_entry makes, first in BootOrder"),
+        ]
+    }
+}
+
+// --- zimaos-check ------------------------------------------------------------
+
+/// What the check found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Checked {
+    pub errors: Vec<String>,
+    pub summary: String,
+}
+
+/// The check of a restored `ZimaOS` disk (`bko-holt zimaos-check`): SRC is
+/// the target disk, SS its sector size, Z the dump's boot.zimaos.  The
+/// disk's own GPT has the installer's eight by number, name, type and fixed
+/// PARTUUID and nothing else, each starting where the dump has it, p1-p7
+/// of its size (p8's is the plan's: `--fit-largest` may change it); p1,
+/// read with `crate::fatfs` (never mounted), has the dump's FAT serial and
+/// label, the grubenv keys GRUB.CFG reads and saves with the dump's values,
+/// a GRUB.CFG of the dump's SHA-256 whose `root=PARTUUID`s are the dump's
+/// (each one a partition of the restored GPT), and the loader where the
+/// dump saw it.
+#[allow(clippy::too_many_lines)]
+pub fn check(z: &Value, src: &dyn ByteSource, ss: u64) -> Checked {
+    let mut c = Checked::default();
+    let Some(gpt) = crate::parttable::read_gpt(src, ss) else {
+        c.errors.push(format!(
+            "the target has no GPT that could be read ({ss}-byte sectors)"
+        ));
+        return c;
+    };
+    let mut p1 = None;
+    for i in 0..8 {
+        let n = i as u32 + 1;
+        let Some(e) = gpt.parts.iter().find(|p| p.number == n) else {
+            c.errors.push(format!(
+                "the restored GPT has no partition {n} ({})",
+                NAMES[i]
+            ));
+            continue;
+        };
+        if e.name != NAMES[i]
+            || e.uuid.to_ascii_lowercase() != GUIDS[i]
+            || e.type_guid.to_ascii_lowercase() != TYPES[i]
+        {
+            c.errors.push(format!(
+                "the restored GPT's partition {n} is named {:?}, of type {}, PARTUUID {}: the installer's is {}, {}, {}",
+                e.name,
+                e.type_guid.to_ascii_lowercase(),
+                e.uuid.to_ascii_lowercase(),
+                NAMES[i],
+                TYPES[i],
+                GUIDS[i]
+            ));
+        }
+        let want = |k: &str| part(z, i).and_then(|p| p.get(k)).and_then(Value::as_u64);
+        let start = e.first_lba.checked_mul(ss);
+        let size = e
+            .last_lba
+            .checked_sub(e.first_lba)
+            .and_then(|x| x.checked_add(1))
+            .and_then(|x| x.checked_mul(ss));
+        if start.is_none() || start != want("start_bytes") {
+            c.errors.push(format!(
+                "the restored {} starts at byte {}, the dump's at {}",
+                NAMES[i],
+                start.map_or("?".into(), |x| x.to_string()),
+                want("start_bytes").map_or("?".into(), |x| x.to_string())
+            ));
+        }
+        if i < 7 && (size.is_none() || size != want("size_bytes")) {
+            c.errors.push(format!(
+                "the restored {} is {} bytes, the dump's {}",
+                NAMES[i],
+                size.map_or("?".into(), |x| x.to_string()),
+                want("size_bytes").map_or("?".into(), |x| x.to_string())
+            ));
+        }
+        if i == 0 {
+            p1 = start.zip(size);
+        }
+    }
+    let extra: Vec<String> = gpt
+        .parts
+        .iter()
+        .filter(|p| !(1..=8).contains(&p.number))
+        .map(|p| format!("{} ({:?})", p.number, p.name))
+        .collect();
+    if !extra.is_empty() {
+        c.errors.push(format!(
+            "the restored GPT has partitions besides the eight: {}",
+            extra.join(", ")
+        ));
+    }
+    let Some((start, len)) = p1 else {
+        return c;
+    };
+    let part1 = crate::bytes::OffsetSource {
+        inner: src,
+        start,
+        len,
+    };
+    let vol = match crate::fatfs::Volume::open(&part1) {
+        Ok(v) => v,
+        Err(e) => {
+            c.errors.push(format!(
+                "the restored p1 isn't a FAT file system this reads: {e}"
+            ));
+            return c;
+        }
+    };
+    let b = z.get("boot").cloned().unwrap_or(Value::Null);
+    let bs = |path: &[&str]| b.at(path).and_then(Value::as_str).map(str::to_string);
+    for (what, got, want) in [
+        ("FAT serial", vol.serial_text(), bs(&["fat_serial"])),
+        ("FAT label", vol.dir_label(), bs(&["fat_label"])),
+    ] {
+        if want.is_some() && got != want {
+            c.errors.push(format!(
+                "the restored p1's {what} is {}, the dump's {}",
+                got.unwrap_or_else(|| "none".into()),
+                want.unwrap_or_default()
+            ));
+        }
+    }
+    let file = |path: &str, max: u64| match vol.find(path) {
+        Ok(Some(e)) if !e.dir => vol.read_file(&e, max).ok(),
+        _ => None,
+    };
+    let mut said_env = String::new();
+    match file(GRUBENV, 64 << 10).map(|x| crate::snapcore::parse_grubenv(&x)) {
+        None => c.errors.push(format!(
+            "the restored p1 has no {GRUBENV} that could be read"
+        )),
+        Some(env) => {
+            let mut kv = Vec::new();
+            for k in GRUBENV_KEYS {
+                let want = bs(&["grubenv", "vars", k]);
+                let got = env.get(k).map(str::to_string);
+                if got != want {
+                    c.errors.push(format!(
+                        "the restored grubenv's {k} is {}, the dump's {}",
+                        got.map_or("unset".into(), |g| format!("{g:?}")),
+                        want.map_or("unset".into(), |w| format!("{w:?}"))
+                    ));
+                }
+                kv.push(format!("{k}={}", env.get(k).unwrap_or("")));
+            }
+            said_env = kv.join(" ");
+        }
+    }
+    let want_uuids: Vec<String> = strs(b.at(&["grub_cfg", "partuuids"]));
+    match file(GRUB_CFG, 1 << 20) {
+        None => c.errors.push(format!(
+            "the restored p1 has no {GRUB_CFG} that could be read"
+        )),
+        Some(cfg) => {
+            let sha = crate::bytes::sha256_hex(&cfg);
+            if let Some(w) = bs(&["grub_cfg", "sha256"]).filter(|w| *w != sha) {
+                c.errors.push(format!(
+                    "the restored {GRUB_CFG}'s SHA-256 is {sha}, the dump's {w}"
+                ));
+            }
+            let mut got: Vec<String> =
+                crate::zimaos::grub_cfg_entries(&String::from_utf8_lossy(&cfg))
+                    .into_iter()
+                    .map(|e| e.partuuid)
+                    .collect();
+            got.sort();
+            got.dedup();
+            if got != want_uuids {
+                c.errors.push(format!(
+                    "the restored {GRUB_CFG} boots root=PARTUUID {}, the dump's {}",
+                    got.join(", "),
+                    want_uuids.join(", ")
+                ));
+            }
+            for u in &got {
+                if !gpt.parts.iter().any(|p| p.uuid.eq_ignore_ascii_case(u)) {
+                    c.errors.push(format!(
+                        "the restored {GRUB_CFG} boots root=PARTUUID={u}, which no partition of the restored GPT has"
+                    ));
+                }
+            }
+        }
+    }
+    if b.get("fallback") == Some(&Value::Bool(true))
+        && !matches!(vol.find(FALLBACK), Ok(Some(e)) if !e.dir)
+    {
+        c.errors.push(format!(
+            "the restored p1 has no {FALLBACK}, the loader the NVRAM entry boots"
+        ));
+    }
+    c.summary = format!(
+        "zimaos: the restored GPT has the installer's eight as the dump has them; p1's grubenv ({said_env}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's",
+        want_uuids.join(", ")
+    );
+    c
+}
+
+/// `bko-holt zimaos-check LAYOUT DEVICE` (not in the usage: run by load's
+/// boot stage on `ZimaOS`): `check` of the target disk DEVICE against
+/// LAYOUT's boot.zimaos.  Reads and writes nothing but its report.  Exit 0
+/// when all agree, 1 on a mismatch (each said), 2 on bad usage, 3 when
+/// the layout or the disk can't be read.
+pub fn main(args: &[String]) -> u8 {
+    let [layout, dev] = args else {
+        eprintln!("usage: bko-holt zimaos-check LAYOUT DEVICE");
+        return 2;
+    };
+    let run = || -> Result<Checked, String> {
+        let text =
+            crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
+                .map_err(|e| format!("{layout}: {e}"))?;
+        let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
+        let l = Layout::from_json(v).map_err(|e| format!("{layout}: {e}"))?;
+        let z = of(&l.v).ok_or_else(|| format!("{layout}: no boot.zimaos (not a ZimaOS dump)"))?;
+        let ss = part(z, 0)
+            .and_then(|p| s(p, "device"))
+            .and_then(|p| l.disks.iter().find(|d| d.parts.iter().any(|x| x.name == p)))
+            .map_or(512, |d| d.sector_size.max(512));
+        let src = crate::bytes::FileSource::open(std::path::Path::new(dev))
+            .map_err(|e| format!("{dev}: {e}"))?;
+        Ok(check(z, &src, ss))
+    };
+    match run() {
+        Ok(c) if c.errors.is_empty() => {
+            println!("{}", c.summary);
+            0
+        }
+        Ok(c) => {
+            for e in &c.errors {
+                eprintln!("zimaos: {e}");
+            }
+            eprintln!(
+                "zimaos: {} mismatches between the dump, the restored GPT and the restored p1",
+                c.errors.len()
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("bko-holt zimaos-check: {e}");
+            3
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpt_of(parts: &[(u32, &str)]) -> crate::parttable::Table {
+        crate::parttable::Table::Gpt {
+            pmbr: crate::parttable::Mbr {
+                disk_signature: 0,
+                boot_code: vec![],
+                parts: vec![],
+                problems: vec![],
+            },
+            gpt: crate::parttable::Gpt {
+                revision: 0x10000,
+                header_size: 92,
+                my_lba: 1,
+                alternate_lba: 0,
+                first_usable_lba: 34,
+                last_usable_lba: 0,
+                disk_guid: String::new(),
+                entries_lba: 2,
+                entry_count: 128,
+                entry_size: 128,
+                primary_ok: true,
+                backup: crate::parttable::GptBackup::Ok,
+                backup_lba: 0,
+                parts: parts
+                    .iter()
+                    .map(|(n, u)| crate::parttable::GptPart {
+                        number: *n,
+                        type_guid: crate::zimaos::LINUX_FS.into(),
+                        uuid: (*u).to_string(),
+                        first_lba: 2048,
+                        last_lba: 4095,
+                        attributes: 0,
+                        name: String::new(),
+                    })
+                    .collect(),
+                problems: vec![],
+            },
+        }
+    }
+
+    /// A disk here that isn't a target and carries a fixed PARTUUID (in any
+    /// case, at any number) is named; a target, or a disk without one, isn't.
+    #[test]
+    fn duplicate_disks_named() {
+        let other = gpt_of(&[
+            (1, "11111111-2222-4333-8444-555555555555"),
+            (9, &GUIDS[4].to_ascii_uppercase()),
+        ]);
+        let clean = gpt_of(&[(1, "11111111-2222-4333-8444-555555555555")]);
+        let target = gpt_of(&[(3, GUIDS[2])]);
+        let disks = vec![
+            ("sda".to_string(), Some(&other)),
+            ("sdb".to_string(), Some(&clean)),
+            ("vdb".to_string(), Some(&target)),
+            ("sdc".to_string(), None),
+        ];
+        let got = duplicate_disks(&disks, &["vdb".to_string()]);
+        assert_eq!(
+            got,
+            [(
+                "sda".to_string(),
+                vec![format!("partition 9 ({})", GUIDS[4])]
+            )]
+        );
+        assert!(duplicate_disks(&disks[1..], &["vdb".into()]).is_empty());
+    }
+
+    /// The supported-OS row: 1.8.x only.
+    #[test]
+    fn supported_is_1_8_only() {
+        use crate::osrel::{check_supported, parse};
+        let os = |v: &str| {
+            parse(&format!(
+                "NAME=ZimaOS\nID=zimaos\nVERSION_ID={v}\nPRETTY_NAME=\"ZimaOS {v}\"\n"
+            ))
+        };
+        for v in ["1.8.1", "1.8", "1.8.0", "1.8.9"] {
+            assert!(check_supported(Some(&os(v))).is_ok(), "{v}");
+        }
+        for v in ["1.7.3", "1.9.0", "2.8.1", "1.80", "1", ""] {
+            let e = check_supported(Some(&os(v))).unwrap_err();
+            assert!(
+                e.contains("ZimaOS 1.8 (1.8.x) only") || e.contains("supports only"),
+                "{v}: {e}"
+            );
+        }
+        assert!(
+            crate::osrel::supported_names()
+                .ends_with(", Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8")
+        );
+    }
+
+    #[test]
+    fn marker_by_liveness() {
+        let l = crate::json::parse(r#"{"boot": {"zimaos": {"live": true}}}"#).unwrap();
+        let o = crate::json::parse(r#"{"boot": {"zimaos": {"live": false}}}"#).unwrap();
+        assert_eq!(crate::other::restored_marker(&l), MARKER_LIVE);
+        assert_eq!(crate::other::restored_marker(&o), MARKER_OFFLINE);
+    }
+}

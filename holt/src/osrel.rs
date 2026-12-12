@@ -175,6 +175,9 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// the ESP and an ext4 of sfs files and the save folder) is the files on
 /// those two partitions (`crate::puppy`), restored as they were with no
 /// chroot, and its NVRAM entry made again (docs/design/puppy.md).
+/// `ZimaOS` 1.8 (the installer's eight GPT partitions with fixed PARTUUIDs)
+/// is p1-p6 raw (p7 too, offline), p7 and p8 as files, nothing regenerated,
+/// and its NVRAM entry made again (`crate::zimaos`, docs/design/zimaos.md).
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -376,6 +379,10 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // by its frugal directory offline, and only TrixiePup64 Wayland
     // (DISTRO_FILE_PREFIX dpupt64w) by its own check (docs/design/puppy.md).
     ("puppy", "2606", "Puppy Linux TrixiePup64 Wayland 2606"),
+    // Raw slots and two ext4s, not an installed root (crate::zimaos): p1-p6
+    // (p7 too offline) byte for byte, p7 and p8 as files; 1.8.x only, by
+    // check_supported's own clause (docs/design/zimaos.md, decision 5).
+    ("zimaos", "1", "ZimaOS 1.8"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -461,6 +468,14 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
                 os.get("VERSION").unwrap_or("")
             ));
         }
+    }
+    // ZimaOS: 1.8.x only (its row takes the major; docs/design/zimaos.md,
+    // decision 5): the layout, grubenv's keys and the overlay's state were
+    // read off 1.8.1, and another minor may lay them out otherwise.
+    if id == crate::zimaos::OS_ID && ver.split('.').take(2).collect::<Vec<_>>() != ["1", "8"] {
+        return Err(format!(
+            "this is ZimaOS {ver} (ID=zimaos, VERSION_ID={ver}), and bko-holt dump supports ZimaOS 1.8 (1.8.x) only"
+        ));
     }
     // Qubes OS: 4.3 and later (its row takes the major); 4.2's support
     // ended 2026-06-21, and its volumes and boot differ.
@@ -585,7 +600,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1567,7 +1582,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1 or Puppy Linux TrixiePup64 Wayland 2606"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

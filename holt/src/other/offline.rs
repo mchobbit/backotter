@@ -164,8 +164,7 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
     }
     // ZimaOS (crate::zimaos): p1-p7 raw, p8's files; before Puppy's look,
     // which would mount its ext4s.  Its refusals first, then
-    // check_supported (no supported-OS row yet: refused until load's side
-    // lands with it).
+    // check_supported (its row: 1.8.x only).
     if fam.is_none() {
         if let Some(z) = crate::zimaos::offline(sys, &mut disks_json) {
             // p1 is raw: no image of it as an ESP.

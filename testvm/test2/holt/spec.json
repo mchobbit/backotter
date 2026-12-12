@@ -136,6 +136,8 @@
     "endeavouros": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "endeavouros-grub": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "manjaro": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
+    "pearos2611": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"],
+                   "notes": "pearOS NiceC0re 2026.11 (os-release ID=arch) as its Calamares lays out Erase disk + Encrypt system (make-pearos.sh, realworld/pearos-bootstrap.sh): ESP at /boot/efi, LUKS1 luks-<UUID> holding ext4 / with /boot inside; GRUB (cryptodisk) asks on OVMF's console, which console-boot.py types vms/pearos2611/console-passphrase at, and mkinitcpio's encrypt hook opens the volume with /crypto_keyfile.bin (FILES=, its second key slot: a restore that loses the slot stops at a prompt on the screen, not the serial port; bko-holt 8da7317e) (docs/design/pearos.md)"},
     "garuda": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "biglinux": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "artix-dinit": {"kind": "linux"},

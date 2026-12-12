@@ -13,7 +13,7 @@ in QEMU. Unit tests are in `testvm/test2/tests/test_pearos_bootstrap.py`.
 **The QEMU rehearsal passed (rehearsal 3, 2026-12-12, all three boots).**
 Rehearsal 1 stopped at the write guard; rehearsal 2 failed only at a
 case-sensitive sshd -T check (see "Rehearsal"). The Thinkpad has not been
-touched: the real run waits for the user.
+touched by the rehearsal; the real run is under "Real run".
 
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
@@ -349,7 +349,43 @@ cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
 
 ## Real run (the Thinkpad)
 
-**Not done. The rehearsal passed; it waits for the user (the A100 is shared).**
+**Done 2026-12-12, from Bigfoot (linux-og), attended.** Result: the
+install, the backup and the restore all ran; verify FAILED on 3 files that
+pearOS's own boot rewrites, and the restore lost the key file's keyslot.
+
+- Install: `pearos-bootstrap.sh` (b7746649) from the stick, 7 min,
+  `BKO-PEAROS-INSTALL-OK`, NVRAM `Boot0027 pearOS_NiceC0re` first. chwd's
+  autoconfigure failed (two mirrors 404 on clang/lld 23.1.4, dkms's CachyOS
+  signature invalid) and alg-finalisation's `pacman-key` called the
+  pearos-trusted keyring's fingerprint invalid; both tolerated, as in a
+  stock install on that day.
+- First boot: the passphrase typed at GRUB only (the initramfs used
+  `/crypto_keyfile.bin`). `backshot1 adopt`: family A, `UNLOCK=attended`;
+  preflight OK (`/` ext4, `/boot/efi` vfat).
+- Backup: `arch-20261212-034945` (bko-holt 744132fc…, rustic-bko
+  0.12.0+backotter.7, scripts from b7746649), `check --read-data` OK.
+- `to-stick` needed `STICK_SERIAL=FC27186B4E209` in the drive's bs1.conf
+  (mybig512 is a BackOtter disk too), and `find-rescue` needs `arp`, which
+  Bigfoot lacks: the stick was found by its MAC by hand (192.168.68.50).
+- Restore: `plan` and `phase2` PASS (only nvme0n1 written). The plan makes
+  LUKS1 with the passphrase's slot only, no `luksAddKey` of the key file.
+- Restored boot: **the passphrase was asked twice**, at GRUB and again by
+  the initramfs's encrypt hook (`luksDump`: Key Slot 0 only, while
+  `/crypto_keyfile.bin` and `FILES=` are still there). This is the
+  fidelity gap under "Other repo changes" (bko-holt), now seen.
+- avahi on the restored boot hit a host name conflict and took
+  `thinkpad-2.local`; a restart of avahi-daemon gave `thinkpad.local`
+  back (no file changed).
+- `verify`: every check ok (host name, root on the restored nvme0n1, no
+  new failed unit, firmware booted the restored entry, package list,
+  `bko-holt dump`), 604,448 files compared, 20 missing / 57 added / 451
+  changed, of which **3 unexpected**, all written by the restored boot
+  itself: `usr/local/bin/post_setup` (pearOS's first-login `bin_post`
+  `sudo cp`s it at each Plasma autologin), `etc/pacman.d/mirrorlist`
+  (`reflector.service`, left enabled by the image) and a new
+  `home/default/.npm/_logs/*-debug-0.log` (the first-login Electron app,
+  one per login). RESULT: FAIL: 1 checks. bs1-manifest's boot-churn rules
+  would need these three for pearOS (not changed).
 
 ```
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup

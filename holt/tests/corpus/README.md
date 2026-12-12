@@ -803,6 +803,21 @@ put back with `luksHeaderRestore` and opened as `root` with `--key-file`)
 and the ESP at /boot, and at boot run `bko-holt gnomeos-check` and make the
 `org.gnome.os` NVRAM entry for `\EFI\org.gnome.os\shimx64.efi`: no chroot,
 no bootctl, no initramfs.
+pearos2611 (`make-pearos.sh`: pearOS NiceC0re 2026.11, Arch-based, as its
+Calamares installs it, replayed; UEFI without Secure Boot, GPT with a FAT32
+ESP at /boot/efi and a LUKS1 root holding ext4, mkinitcpio's `encrypt` hook
+with `/crypto_keyfile.bin` in `FILES=`, GRUB in EFI/pearOS_NiceC0re opening
+the volume itself; docs/design/pearos.md), built on Chopin and published on
+2026-12-12, was added the same day (os/pearos) from its first HoltTest1 run
+`pear1` on cinqcent, PASS, dumped by the promoted holt-bin's bko-holt 0.2.6
+(25848b09, with `boot.initramfs.encrypt_key`), the image the same as the
+run recorded (generation `-`).  Its golden plan makes LUKS1 again with the
+source's cipher, key size and digest iterations (`luks1-digest`), asks for
+the new passphrase for the keyslot GRUB reads, and at boot adds the
+restored `/crypto_keyfile.bin` as a keyslot with the temporary key, then
+runs `mkinitcpio -P`, `grub-install --bootloader-id=pearOS_NiceC0re
+--no-nvram` and `grub-mkconfig`, and makes the `pearOS_NiceC0re` NVRAM
+entry.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at

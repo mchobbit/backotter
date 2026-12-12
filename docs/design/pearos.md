@@ -400,16 +400,17 @@ The guest dir holds `pearos2611.qcow2`, `console-passphrase`,
 No `--disk-serials`: nothing in the install names the disk by its serial
 (fstab and crypttab use UUIDs, and GRUB's image uses `cryptomount -u`).
 
-Test2 registers it as a held guest (`testvm/test2/holds.json`). It is a
+Test2 registered it as a held guest (`testvm/test2/holds.json`) until its
+corpus dump was in; the hold is released (2026-12-12). It is a
 GuestTest2 guest (pacman, S-pac/L-grub/K-pac, `established` false) and a
 HoltTest2 source of family A (`holt/spec.json`: linux, uefi,
 nvboot-efivars.sh and console-boot.py; ht1.sh finds `console-passphrase`
 and types it at the source's and the restored disk's GRUB). The
 holttest1all batch's h1all line has it too. Its estimates and its
-ram-sizes.tsv row (D 19) are omarchy's until measured. To release it:
-build it on Chopin, publish it (vm-store), run its first HoltTest2 cell with
-`T2_UNHOLD=pearos2611`, add its corpus dump (`holt/tests/corpus/README.md`,
-Adding a source), then delete its holds.json line.
+ram-sizes.tsv row (D 19) are omarchy's until measured. Releasing it took:
+build it on Chopin, publish it (vm-store), run its first HoltTest cell, add
+its corpus dump (`holt/tests/corpus/README.md`, Adding a source), then
+delete its holds.json line; all done (below).
 
 ### Built, published, first cell (2026-12-12)
 
@@ -431,6 +432,15 @@ Adding a source), then delete its holds.json line.
   source's NVRAM entry and answered SSH; dumps agree (0 differences of 578
   fields). Ledger row `cinqcent-20261212T171721Z-4d2824dc`; run kept in
   `cinqcent:/bkoscratch/holttest1d/pear1/pearos2611`.
+- Corpus dump (2026-12-12, `holt/tests/corpus/README.md`, Adding a
+  source), on cinqcent (pick-host) from the `-wt` copy:
+  `collect-dumps.sh --sources` took `pear1`'s dump (PASS, image same);
+  corpus_build twice gave the same bytes (14 identifiers, a plan of 128
+  lines, nothing scrubbed or filled, check_plan ok); `--scan` 0 findings
+  on every host and on Bigfoot. golden_plans' `report` named only
+  pearos2611 (`new`, no invariant broken); blessed `plan.txt` and
+  `plan.json`, no other guest's files changed. Then its holds.json line
+  was deleted: Test2 runs its cells now.
 
 ## Real run (the Thinkpad)
 
@@ -549,7 +559,7 @@ attended, as with Manjaro.
   fsmeta/judge comparison of old and new bko-holt stand in for it.
 - **A Test2 guest and its spec.json entries:** wanted (user, 2026-12-12),
   built and registered from this branch (`os/pearos`, on Bigfoot), not
-  handed to the Mac. The builder and the registration are done (held),
+  handed to the Mac. The builder and the registration are done (held until the corpus dump),
   and the guest is built, published and passed its first HoltTest cell
-  (2026-12-12, "The farm guest", "Built, published, first cell"); the
-  corpus dump and releasing the hold are not done.
+  (2026-12-12, "The farm guest", "Built, published, first cell"); its
+  corpus dump is in and the hold released (2026-12-12, same section).

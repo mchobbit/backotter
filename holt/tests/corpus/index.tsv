@@ -74,6 +74,7 @@ omnios60-mirror	chopin	fo3b	PASS	2026-12-03T07:32:09Z	2026-12-03T07:16:33Z	0.2.6
 openbsd8	chopin	r4all	PASS	2026-11-08T02:36:00Z	2026-11-08T02:30:50Z	0.2.4	2fbe8a675e06259fd4ec9432a6fdd36d8c032d5197ef1468e9f1fa6ae5ef12f8	changed	4	ok:4:64	0	1	440	same	ok:3	storage.disks.0.boot_code.code_b64=440/ec9a1ec6
 pclinuxos	cage	pc6b	PASS	2026-12-02T08:33:03Z	2026-12-02T08:28:08Z	0.2.6	3ae8e21b8a23118ae45105a6a6006543d857a58f351c5edd86151ea391103a37	same	13	ok:13:134	0	0	0	same	ok:13	-
 pclinuxos-bios	chopin	pc6a	PASS	2026-12-02T08:24:33Z	2026-12-02T08:18:04Z	0.2.6	f89e31f49f3e15ac498c39b73b63f85b3d2ce12778487dd54154a2f7610b1054	same	7	ok:7:130	0	0	0	same	ok:7	-
+pearos2611	cinqcent	pear1	PASS	2026-12-12T17:17:18Z	2026-12-12T17:09:22Z	0.2.6	-	same	14	ok:14:128	0	0	0	same	ok:14	-
 pikaos4	cinqcent	pk3	dump	-	2026-11-14T01:43:22Z	0.2.6	-	same	16	ok:16:104	0	0	0	same	ok:16	-
 pikaos4-luks	cinqcent	pk4	dump	-	2026-11-14T03:35:09Z	0.2.6	-	same	20	ok:20:114	0	0	0	same	ok:20	-
 pop24	cinqcent	r4all	PASS	2026-11-08T02:17:08Z	2026-11-08T02:10:07Z	0.2.4	75b2064e8ca9961bd2d21a961a82d13fe07d5a3286a88d436209832405aab3af	changed	16	ok:16:82	0	0	0	same	ok:16	-

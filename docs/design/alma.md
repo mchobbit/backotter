@@ -399,8 +399,8 @@ replace the ram-sizes.tsv estimate.
   the open after luksFormat is `cryptsetup open --persistent <flag
   options>` (allow-discards, same-cpu-crypt, submit-from-crypt-cpus,
   no-read-workqueue, no-write-workqueue, high_priority). That is one
-  header write, as the installer's, so the sequence_id should match too
-  (to confirm on the next run). A flag load can't set is refused before
+  header write, as the installer's, so the sequence_id matches too
+  (confirmed by alma2). A flag load can't set is refused before
   anything is written. The rescue's own mapping gets the flags as well.
 - kdump's own image (`initramfs-…kdump.img`, made at the source's first
   boot) is rebuilt by kdumpctl at a boot that finds it older than what it
@@ -413,6 +413,33 @@ replace the ram-sizes.tsv estimate.
   is a HoltTest guest already. One pinning autopart's LUKS2 header
   (argon2id, the key slot and the volume key kept) would be kaos.rs's
   counterpart, if the run shows a need.
+
+### HoltTest1 result (2026-12-12, waiting for the user's approval)
+
+The guest was built on cinqcent (`~/backotter-work/vms/alma`, from eaeb9d9d;
+not in the vm-store): the passphrase-typed boot passed every rehearsal check.
+
+- **alma1** (promoted holt-bin 0b642f729731): `RESULT: FAIL (1)`, the
+  LUKS2 persistent flag above; everything else passed.
+- **alma2** (this branch's bko-holt 2f5fd2a582df, from ffd266f1, with
+  2f162e59's fix; adversarial review: nothing blocking): `RESULT: PASS`.
+  The refusals and the dry run wrote nothing; partition, assemble, format,
+  mount, restore, boot and close passed; the restored disk booted alone
+  through the source's NVRAM entry ("AlmaLinux", `\EFI\almalinux\shimx64.efi`),
+  boot state as the source's, fstab, swap and the LUKS volume up.
+  fsmeta: 0 differences, 15 from the boot stage (the rebuilt initramfs,
+  `/boot/grub2/grub.cfg`, bko-holt's load log, `/tmp` and `/var/tmp`, and
+  five sockets of the running session). judge: 0 differences of 965
+  fields, 14 ignored (usage counters, XFS's allocated-inode count, LVM's
+  creation host, time and seqno, the rebuilt initrd's size, the dumps'
+  times); `config_flags` and `sequence_id` now match. RAM disk peak 7.0 GiB.
+  Records: cinqcent `/bkoscratch/holttest1d/alma2/alma`.
+
+Review notes for later (not blocking): cryptsetup exits 0 when it cannot
+make the flags persistent, so load could check the header after the open;
+an unknown flag refuses the whole restore (a policy choice); and
+`testvm/compare/compare.py`'s `luks_format` and its README still say load
+leaves the flags out.
 
 ## Real run (the Thinkpad)
 

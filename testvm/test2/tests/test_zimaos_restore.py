@@ -1,0 +1,453 @@
+"""zimaos-restore-qemu.sh (testvm/realworld: ZimaOS 1.8.1's backup and restore
+with this branch's bko-holt, rehearsed in QEMU from the bootstrap
+rehearsal's disk; docs/design/zimaos.md, plan "Tests") and the judge.py rules
+it needs: the arguments, the phases and boots in order, the expected load
+refusal with the source attached and the restore with it detached, what each
+restored boot is held to; zr.sh, its guest side, extracted from the script
+and run here on hand-made layouts (no root, no disk: only its pure helpers);
+and judge.py's `fs --zimaos` (with --zimaos-churn) and `zimaos-etc` forms on
+hand-made fsmeta records."""
+
+import copy
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTVM = Path(__file__).resolve().parents[2]
+QEMU = TESTVM / "realworld" / "zimaos-restore-qemu.sh"
+BOOTSTRAP = TESTVM / "realworld" / "zimaos-bootstrap-qemu.sh"
+JUDGE = TESTVM / "holttest1d" / "judge.py"
+FSMETA = TESTVM / "compare" / "fsmeta.py"
+BASH = shutil.which("bash")
+QTEXT = QEMU.read_text()
+
+
+def zr_text():
+    """zr.sh as the script puts it on the drive: the ZR heredoc's body."""
+    m = re.search(r"^ZR=\$\(cat <<'EOS'\n(.*?)\nEOS\n\)$", QTEXT, re.M | re.S)
+    assert m, "no ZR=$(cat <<'EOS' ... EOS) in the script"
+    return m.group(1)
+
+
+ZR = zr_text()
+# zr.sh's functions without its step dispatch (from STEP=... on).
+ZR_FUNCS = ZR[:ZR.index("\nSTEP=")]
+
+
+def zr_fn(body, env=None):
+    """BODY run in bash after zr.sh's functions, with ZR_DRIVE set."""
+    e = dict(os.environ, ZR_DRIVE="/nonexistent", **(env or {}))
+    return subprocess.run([BASH, "-c", ZR_FUNCS + "\n" + body], capture_output=True, text=True, timeout=30, env=e)
+
+
+class Script(unittest.TestCase):
+    def test_syntax_and_mode(self):
+        r = subprocess.run([BASH, "-n", str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(QEMU.stat().st_mode & stat.S_IXUSR)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "zr.sh")
+            p.write_text(ZR + "\n")
+            r = subprocess.run([BASH, "-n", str(p)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "no shellcheck")
+    def test_shellcheck(self):
+        r = subprocess.run(["shellcheck", "-x", str(QEMU)], capture_output=True, text=True, timeout=120,
+                           cwd=str(QEMU.parent))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "zr.sh")
+            p.write_text(ZR + "\n")
+            r = subprocess.run(["shellcheck", "-s", "bash", str(p)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_zr_is_what_bash_makes_of_the_heredoc(self):
+        # The heredoc sits in a command substitution: bash must hand it over
+        # byte for byte (its case patterns' parentheses included).
+        m = re.search(r"^ZR=\$\(cat <<'EOS'\n.*?\nEOS\n\)$", QTEXT, re.M | re.S)
+        r = subprocess.run([BASH, "-c", m.group(0) + '\nprintf "%s" "$ZR"'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, ZR)
+
+    def test_usage(self):
+        r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]", r.stderr)
+
+    def test_bad_phase(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([BASH, str(QEMU), "a", "b", "c", d], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, PHASES="offline restore"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PHASES: bootstrap, offline and live, not restore", r.stderr)
+
+    def test_no_holt_is_a_harness_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d, "img")
+            img.write_text("x")
+            r = subprocess.run([BASH, str(QEMU), str(img), "-", str(Path(d, "none")), str(Path(d, "w"))],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("HARNESS: no bko-holt at", r.stderr)
+
+    def test_header(self):
+        head = QTEXT.split("\nset -euo pipefail\n", 1)[0]
+        # How the branch's bko-holt is built, and the reserve the run needs.
+        self.assertIn("build-holt.sh linux", head)
+        self.assertIn("HOLT_SRC=", head)
+        self.assertIn("--reserve 32 10", head)
+        self.assertIn("WEAR_TAG=zimaos:", head)
+        self.assertIn("PORT defaults to 2973", head)
+        self.assertIn("NOT YET\n# RUN.", head)
+
+    def test_constants(self):
+        self.assertIn("PORT=${5:-2973}", QTEXT)
+        self.assertIn("SERIAL=BKOZIMATEST TSERIAL=BKOZIMARESTORE SIZE=32G", QTEXT)
+        self.assertIn("PHASES=${PHASES:-bootstrap offline live}", QTEXT)
+        # The bootstrap's own serial and host key alias: one machine.
+        b = BOOTSTRAP.read_text()
+        self.assertIn("SERIAL=BKOZIMATEST", b)
+        self.assertIn("HostKeyAlias=zimaos-bootstrap-qemu", QTEXT)
+        self.assertNotIn("2973", b)
+
+    def test_bootstrap_reused_unchanged(self):
+        self.assertIn('DISK_DIR=$D bash "$HERE/zimaos-bootstrap-qemu.sh" "$IMG" "$IMAGE" "$W" "$PORT"', QTEXT)
+        self.assertIn('$(tail -n 1 "$W/bootstrap-qemu.log") == PASS', QTEXT)
+        self.assertIn("INTERNAL=$D/internal.qcow2", QTEXT)
+        # The bootstrap rehearsal keeps its disk and NVRAM: nothing there deletes them.
+        b = BOOTSTRAP.read_text()
+        self.assertNotRegex(b, r"rm -f[^\n]*internal")
+        self.assertNotRegex(b, r"rm -f[^\n]*vars\.fd")
+
+    def test_boots_in_order(self):
+        boots = re.findall(r"^\s*(?:vm|rescue) (\S+)((?: (?:stick|src|tgt|drive))+)$", QTEXT, re.M)
+        self.assertEqual([(n, a.split()) for n, a in boots], [
+            ("rescue-offline", ["src", "tgt", "drive"]),
+            ("rescue-restore-offline", ["tgt", "drive"]),
+            ("restored-offline", ["tgt"]),
+            ("source-live", ["src", "drive"]),
+            ("rescue-restore-live", ["tgt", "drive"]),
+            ("restored-live", ["tgt"]),
+        ])
+        # The rescue boots add the stick, first to boot.
+        self.assertIn('vm "$n" stick "$@"', QTEXT)
+        self.assertIn("bootindex=1", QTEXT)
+        # Only the target is written with zeroes detected.
+        self.assertEqual(QTEXT.count("detect-zeroes=unmap"), 1)
+        self.assertIn("file=$TARGET,discard=unmap,detect-zeroes=unmap", QTEXT)
+
+    def test_refusal_then_restore(self):
+        off = QTEXT[QTEXT.index("# --- offline"):QTEXT.index("# --- live")]
+        refused = off.index("plan refused")
+        detached = off.index("rescue rescue-restore-offline tgt drive")
+        commit = off.index("commit commit")
+        self.assertLess(refused, detached)
+        self.assertLess(detached, commit)
+        self.assertIn("'^ZR-LOAD plan 4 '", off)
+        self.assertIn("isn't a target, and it carries ZimaOS's fixed PARTUUIDs too", off)
+        self.assertIn("ZR-BLANK", off)
+        self.assertIn("'^ZR-LOAD plan 0 '", off)
+        # load's own wording for that problem.
+        z = (TESTVM.parent / "holt" / "src" / "load" / "zimaos.rs").read_text()
+        self.assertIn("isn't a target, and it carries ZimaOS's fixed PARTUUIDs too", z)
+
+    def test_load_command(self):
+        for want in ('--map "$1=/dev/$2" --erase "/dev/$2" --only-disk "$2"', '--snapshot "latest:$SNAP"',
+                     '--archiver "$BIN/rustic-bko"', "--through close --commit", "--only status"):
+            self.assertIn(want, ZR)
+
+    def test_backup_as_backshot1(self):
+        for want in ('"$BIN/bko-holt" dump --disk "/dev/$src"', '"$BIN/bko-holt" dump --only-disk "$d"',
+                     '"$BIN/bko-holt" rawpart-stage "$1" "$RUN/stage"', "backup --set-atime yes --as-path \"$SNAP\" \"$TREE\"",
+                     "check --read-data", "mount -o remount,ro /mnt/boot", "mount -o remount,rw /mnt/boot",
+                     '"$TREE/.bko-holt/rawpart"', "SNAP=/mnt/bko-zr-src"):
+            self.assertIn(want, ZR)
+        # Every bko-holt the guest runs is the staged one ($BIN's): never a
+        # bare bko-holt (the stick's, on its PATH) as a command.
+        self.assertNotRegex(ZR, r"(?m)(^|[;&|(]|\bmust|\$\()\s*bko-holt\b")
+        self.assertGreaterEqual(ZR.count('"$BIN/bko-holt"'), 8)
+
+    def test_restored_checks(self):
+        rc = QTEXT[QTEXT.index("restored_checks() {"):QTEXT.index("# --- offline")]
+        for want in ("rauc.slot=A", "systemd.condition-first-boot", "ConditionResult", "first-boot-hostname.log",
+                     "MACHINE_ID=$mid", "marked_good", "efi_words BootCurrent", "ssh_host_ed25519_key.pub", "B_OK"):
+            self.assertIn(want, rc)
+        self.assertIn("no /etc rebuild (.etc-state's generations the source's)", QTEXT)
+        self.assertIn("/etc rebuilt once: .etc-state has a generation the source's hadn't", QTEXT)
+        self.assertIn("p1-p7 byte for byte the source's", QTEXT)
+        self.assertIn("p1-p6 byte for byte the source's", QTEXT)
+
+    def test_judges(self):
+        self.assertIn("judge_fs offline fs --zimaos", QTEXT)
+        self.assertIn('judge_fs live fs --zimaos --zimaos-churn "$W/live/src-fsmeta-after.json"', QTEXT)
+        self.assertIn('zimaos-etc "$FSMETA" "$W/live/src-etc.json" "$W/live/restored-etc.json"', QTEXT)
+        self.assertIn('--churn "$W/offline/restored-etc.json" "$W/live/src-etc.json"', QTEXT)
+
+    def test_ssh_under_timeout(self):
+        for line in QTEXT.splitlines():
+            if re.search(r"\bssh \"\$\{OPTS", line):
+                self.assertIn("timeout --foreground", line)
+        # QEMU waited on by its own PID; nothing by name.
+        self.assertNotRegex(QTEXT, r"\bp(kill|grep)\b|\bkillall\b")
+
+    def test_pass_deletes_the_disks(self):
+        tail = QTEXT[QTEXT.rindex('if ((${#fails[@]})); then'):]
+        self.assertIn('if [[ ${KEEP_DISKS:-} != 1 ]]; then', tail)
+        for f in ('"$INTERNAL"', '"$TARGET"', '"$W/$BIG.raw"', '"$W/stick.img"', '"$W/decoy.raw"'):
+            self.assertIn(f, tail)
+        self.assertLess(tail.index("exit 1"), tail.index("rm -f"))
+        self.assertEqual(QTEXT.rstrip().splitlines()[-1], "echo PASS")
+
+
+class ZrHelpers(unittest.TestCase):
+    def test_part(self):
+        r = zr_fn("part nvme0n1 3; part sda 7; part mmcblk0 1")
+        self.assertEqual(r.stdout.split(), ["/dev/nvme0n1p3", "/dev/sda7", "/dev/mmcblk0p1"])
+
+    @staticmethod
+    def layout(live):
+        srcs = [{"path": "/var/lib/casaos_data", "from": "/var/lib/casaos_data" if live else None, "fstype": "ext4",
+                 "source": "/dev/nvme0n1p8", "mount": None if live else {
+                     "device": "/dev/nvme0n1p8", "fstype": "ext4", "options": "ro,noload",
+                     "command": ["bko-holt", "ro-mount", "/dev/nvme0n1p8", "/var/lib/casaos_data"]}}]
+        if live:
+            srcs.insert(0, {"path": "/mnt/overlay", "from": "/mnt/overlay", "fstype": "ext4", "source": "/dev/nvme0n1p7", "mount": None})
+        for i in range(1, 7 if live else 8):
+            srcs.append({"path": f"/.bko-holt/rawpart/{i}.img", "from": None, "fstype": "raw", "source": f"/dev/nvme0n1p{i}"})
+        return {"storage": {"backup_sources": srcs},
+                "boot": {"zimaos": {"live": live, "refusals": [], "warning_codes": [], "disk": "nvme0n1", "slot": "A",
+                                    "partitions": [{"number": i} for i in range(1, 9)]}}}
+
+    def run_on(self, fn, layout):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "layout.json")
+            p.write_text(json.dumps(layout))
+            return zr_fn(f'{fn} "$L"', {"L": str(p)})
+
+    def test_summary(self):
+        r = self.run_on("summary", self.layout(False))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "ZR-DUMP live=false refusals=0 warnings=- disk=nvme0n1 slot=A parts=8 raw=7 sources=/var/lib/casaos_data")
+        self.assertRegex(r.stdout, r"^ZR-DUMP live=false refusals=0 .* slot=A parts=8 raw=7 ")
+        r = self.run_on("summary", self.layout(True))
+        self.assertEqual(r.stdout.strip(), "ZR-DUMP live=true refusals=0 warnings=- disk=nvme0n1 slot=A parts=8 raw=6 sources=/mnt/overlay,/var/lib/casaos_data")
+        self.assertRegex(r.stdout, r"^ZR-DUMP .* sources=/mnt/overlay,/var/lib/casaos_data$")
+        lay = self.layout(False)
+        lay["boot"]["zimaos"]["refusals"] = ["ZimaOS: two disks"]
+        r = self.run_on("summary", lay)
+        self.assertIn("refusals=1", r.stdout)
+        self.assertIn("ZR-REFUSAL ZimaOS: two disks", r.stdout)
+
+    def test_sources(self):
+        r = self.run_on("sources", self.layout(False))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(),
+                         ["/var/lib/casaos_data\t-\t/dev/nvme0n1p8\text4\tro,noload\tro-mount\x1f/dev/nvme0n1p8"])
+        r = self.run_on("sources", self.layout(True))
+        self.assertEqual(r.stdout.splitlines(),
+                         ["/mnt/overlay\t/mnt/overlay\t/dev/nvme0n1p7\text4\tro\t-",
+                          "/var/lib/casaos_data\t/var/lib/casaos_data\t/dev/nvme0n1p8\text4\tro\t-"])
+        lay = self.layout(False)
+        lay["storage"]["backup_sources"][0]["mount"]["command"] = ["sh", "-c", "x", "/var/lib/casaos_data"]
+        r = self.run_on("sources", lay)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("a mount command this rehearsal can't run", r.stderr)
+
+    def test_steps(self):
+        r = subprocess.run([BASH, "-c", ZR, "zr.sh", "nothing", "run"], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, ZR_DRIVE="/nonexistent"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("zr: no step nothing", r.stderr)
+        r = subprocess.run([BASH, "-c", ZR, "zr.sh", "disks", "run"], capture_output=True, text=True, timeout=30,
+                           env={k: v for k, v in os.environ.items() if k != "ZR_DRIVE"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ZR_DRIVE", r.stderr)
+        for step in ("disks", "offline", "live", "record", "blank", "load"):
+            self.assertRegex(ZR, rf"(?m)^{step}\)\s")
+
+
+def meta(kind, **kw):
+    """One path's fsmeta.py record (judge-test.py's)."""
+    e = {"type": kind, "mode": 0o755 if kind == "dir" else 0o644, "uid": 0, "gid": 0, "mtime": 1, "atime": 1, "xattrs": {}}
+    if kind == "file":
+        e.update(size=3, sha256="ab", holes=False)
+    if kind == "chardev":
+        e["rdev"] = [0, 0]
+    e.update(kw)
+    return e
+
+
+def zimaos_tree():
+    """p7 and p8 as zimaos-restore-qemu.sh records them, under its scratch root."""
+    return {".": meta("dir", mtime=100), "mnt": meta("dir", mtime=100), "var": meta("dir", mtime=100), "var/lib": meta("dir", mtime=100),
+            "mnt/overlay": meta("dir"), "mnt/overlay/lost+found": meta("dir", mode=0o700),
+            "mnt/overlay/upper_etc": meta("dir"), "mnt/overlay/upper_etc/hostname": meta("file"),
+            "mnt/overlay/upper_etc/gone": meta("chardev", mode=0),
+            "mnt/overlay/upper_etc/ssh": meta("dir"), "mnt/overlay/upper_etc/ssh/sshd_config": meta("file", sha256="cd"),
+            "mnt/overlay/work_etc": meta("dir"), "mnt/overlay/work_etc/work": meta("dir", mode=0),
+            "mnt/overlay/.etc-state": meta("dir"), "mnt/overlay/.etc-state/state.json": meta("file", sha256="ef"),
+            "var/lib/casaos_data": meta("dir"), "var/lib/casaos_data/lost+found": meta("dir", mode=0o700),
+            "var/lib/casaos_data/.ssh": meta("dir", mode=0o700), "var/lib/casaos_data/.ssh/authorized_keys": meta("file", mode=0o600),
+            "var/lib/casaos_data/.log": meta("dir"), "var/lib/casaos_data/.log/journal": meta("file", sha256="01")}
+
+
+def restored(src, live=True):
+    """What the restore leaves: work_etc empty (live), load's log on p8, and a
+    scratch root of the recording's own."""
+    a = copy.deepcopy(src)
+    for p in ("mnt", "var", "var/lib", "."):
+        a[p] = dict(a[p], mtime=200, atime=200)
+    if live:
+        del a["mnt/overlay/work_etc/work"]
+    a["var/lib/casaos_data/.bko-holt"] = meta("dir")
+    a["var/lib/casaos_data/.bko-holt/load.log"] = meta("file")
+    a["var/lib/casaos_data"] = dict(a["var/lib/casaos_data"], mtime=300)
+    return a
+
+
+class JudgeZimaOs(unittest.TestCase):
+    def judge(self, before, after, *extra, after_src=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t, a = (os.path.join(tmp, n) for n in ("src.json", "dst.json", "after.json"))
+            for path, d in ((s, before), (t, after), (a, after_src)):
+                if d is not None:
+                    Path(path).write_text(json.dumps(d))
+            args = list(extra) + (["--zimaos-churn", a] if after_src is not None else [])
+            r = subprocess.run([sys.executable, "-I", str(JUDGE), "fs", str(FSMETA), s, t, *args],
+                               capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_restore_passes(self):
+        for live in (True, False):
+            rc, out = self.judge(zimaos_tree(), restored(zimaos_tree(), live), "--zimaos")
+            self.assertEqual(rc, 0, out)
+            self.assertIn("0 differences", out)
+            self.assertIn("ZimaOS: no boot-stage excuse but work_etc's contents and load's log on p8", out)
+
+    def test_not_without_the_flag(self):
+        rc, out = self.judge(zimaos_tree(), restored(zimaos_tree()))
+        self.assertEqual(rc, 1, out)
+
+    def test_only_work_etcs_contents(self):
+        for path, change in (("mnt/overlay/work_etc", {"mode": 0o700}), ("mnt/overlay/work_etc", {"mtime": 9}),
+                             ("mnt/overlay/upper_etc/hostname", {"sha256": "zz"}),
+                             ("mnt/overlay/upper_etc/gone", {"type": "file", "size": 0, "sha256": "e3", "holes": False}),
+                             ("mnt/overlay/.etc-state/state.json", {"mtime": 5}),
+                             ("var/lib/casaos_data", {"mode": 0o700}),
+                             ("var/lib/casaos_data/.ssh/authorized_keys", {"mode": 0o644}),
+                             ("var/lib/casaos_data/.log/journal", {"atime": 7})):
+            dst = restored(zimaos_tree())
+            dst[path] = dict(dst[path], **change)
+            rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+            self.assertEqual(rc, 1, f"{path} {change}: {out}")
+            self.assertIn("DIFF", out)
+        dst = restored(zimaos_tree())
+        del dst["mnt/overlay/upper_etc/ssh/sshd_config"]
+        rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+        self.assertEqual(rc, 1, out)
+        dst = restored(zimaos_tree())
+        dst["mnt/overlay/upper_etc/new"] = meta("file")
+        rc, out = self.judge(zimaos_tree(), dst, "--zimaos")
+        self.assertEqual(rc, 1, out)
+
+    def test_needs_a_zimaos_tree(self):
+        src = zimaos_tree()
+        del src["mnt/overlay/upper_etc"]
+        rc, out = self.judge(src, src, "--zimaos")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--zimaos is for a ZimaOS tree", out)
+
+    def test_churn(self):
+        src = zimaos_tree()
+        after = copy.deepcopy(src)
+        after["var/lib/casaos_data/.log/journal"] = dict(after["var/lib/casaos_data/.log/journal"], sha256="02", mtime=4)
+        after["var/lib/casaos_data/.log/new.log"] = meta("file")
+        dst = restored(src)
+        dst["var/lib/casaos_data/.log/journal"] = after["var/lib/casaos_data/.log/journal"]
+        dst["var/lib/casaos_data/.log/new.log"] = meta("file")
+        rc, out = self.judge(src, dst, "--zimaos", after_src=after)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2 paths changed on the running source during the live backup", out)
+        self.assertIn("changed on the running ZimaOS while the live backup read it", out)
+        # Without the after record those are real.
+        rc, out = self.judge(src, dst, "--zimaos")
+        self.assertEqual(rc, 1, out)
+        # A path that didn't change on the source still counts.
+        dst["mnt/overlay/upper_etc/hostname"] = dict(dst["mnt/overlay/upper_etc/hostname"], sha256="zz")
+        rc, out = self.judge(src, dst, "--zimaos", after_src=after)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF content: 1: mnt/overlay/upper_etc/hostname", out)
+        # --zimaos-churn alone means --zimaos.
+        rc, out = self.judge(src, restored(src), after_src=src)
+        self.assertEqual(rc, 0, out)
+
+
+class JudgeZimaOsEtc(unittest.TestCase):
+    @staticmethod
+    def etc():
+        return {".": meta("dir"), "hostname": meta("file"), "ssh": meta("dir"), "ssh/sshd_config": meta("file", sha256="cd"),
+                "ssh/ssh_host_ed25519_key": meta("file", mode=0o600), "resolv.conf": meta("symlink", target="/run/resolv.conf"),
+                "adjtime": meta("file", sha256="a1")}
+
+    def judge(self, *recs, churn=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i, d in enumerate(list(recs) + list(churn or [])):
+                p = os.path.join(tmp, f"{i}.json")
+                Path(p).write_text(json.dumps(d))
+                paths.append(p)
+            args = paths[:2] + (["--churn"] + paths[2:] if churn else [])
+            r = subprocess.run([sys.executable, "-I", str(JUDGE), "zimaos-etc", str(FSMETA), *args],
+                               capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_times_not_judged(self):
+        dst = self.etc()
+        dst["hostname"] = dict(dst["hostname"], mtime=9, atime=9)
+        dst["ssh"] = dict(dst["ssh"], mtime=9)
+        rc, out = self.judge(self.etc(), dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not judged (mtime)", out)
+        self.assertIn("0 differences in /etc's content", out)
+
+    def test_content_mode_owner_held(self):
+        for path, change in (("hostname", {"sha256": "zz"}), ("ssh/ssh_host_ed25519_key", {"mode": 0o644}),
+                             ("ssh/sshd_config", {"uid": 1}), ("resolv.conf", {"target": "/etc/x"})):
+            dst = self.etc()
+            dst[path] = dict(dst[path], **change)
+            rc, out = self.judge(self.etc(), dst)
+            self.assertEqual(rc, 1, f"{path}: {out}")
+        dst = self.etc()
+        del dst["adjtime"]
+        rc, out = self.judge(self.etc(), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF missing: 1: adjtime", out)
+
+    def test_churn(self):
+        a, b = self.etc(), self.etc()
+        b["adjtime"] = dict(b["adjtime"], sha256="a2")
+        dst = self.etc()
+        dst["adjtime"] = dict(dst["adjtime"], sha256="a3")
+        rc, out = self.judge(self.etc(), dst, churn=[a, b])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("a boot's own (--churn) content: 1: adjtime", out)
+        dst["hostname"] = dict(dst["hostname"], sha256="zz")
+        rc, out = self.judge(self.etc(), dst, churn=[a, b])
+        self.assertEqual(rc, 1, out)
+
+    def test_usage(self):
+        r = subprocess.run([sys.executable, "-I", str(JUDGE), "zimaos-etc", str(FSMETA), "a"], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("usage: judge.py zimaos-etc", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

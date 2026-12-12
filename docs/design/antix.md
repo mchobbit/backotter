@@ -438,7 +438,10 @@ The default port is 3022.
 
 The guest has 8 GiB of RAM, a 40 GiB NVMe disk with serial BKOANXTEST and the
 fake mybig512 (USB, XFS). The firmware is QEMU's SeaBIOS, with no OVMF and
-no variable store. There are three boots:
+no variable store, and with `-fw_cfg name=opt/org.seabios/pci64,string=no`
+(assumption 3 says why). Its log of each boot is `seabios-NAME.log`, and each
+boot checks that SeaBIOS listed the NVMe as a hard disk, so the boot index
+picked what booted. There are three boots:
 
 1. **rescue.** The stick is boot index 1. The install runs, then the
    teardown checks. The disk must be dos with p1 bootable.
@@ -499,7 +502,18 @@ Only after the user says so, on the serial the user confirms
    one-time F12 boot, so `backshot1 reboot` lands in antiX.
 3. QEMU's SeaBIOS boots the NVMe by bootindex, and the rescue image's BIOS
    path works on USB under SeaBIOS with an xHCI controller. boot-test.py's
-   bios mode uses a USB stick too.
+   bios mode uses a USB stick too. Checked 2026-12-12 on Chopin (QEMU
+   11.1.2, SeaBIOS 1.17.0): the bootindex part holds (the NVMe's
+   `/pci@i0cf8/pci1b36,0010@4/namespace@1,0` matches SeaBIOS's
+   `/pci@i0cf8/*@4`), but only with the NVMe's BAR below 4 GiB. With RAM
+   above 4 GiB (8 GiB on q35) SeaBIOS puts every 64-bit BAR above 4 GiB
+   (`opt/org.seabios/pci64` defaults to on then), and its NVMe driver can't
+   reach one there ("Can not map memory bar over 4Gig"). The NVMe is then no
+   boot disk at all, and the stick boots whatever the boot order. The first
+   rehearsal failed that way. `opt/org.seabios/pci64=no` keeps the BARs below
+   4 GiB, as a real CSM has the NVMe's. stick-backup-qemu.py's
+   `restored_memory` works around the same limit with 2 GiB of RAM. The
+   A100's own CSM is a different BIOS and is not covered by this.
 4. The person picks root and swap by hand. The swap is 3 GiB, SwapMan's
    recommendation for the A100's 8 GiB. The automatic layout would make a
    swap file instead.

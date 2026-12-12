@@ -22,7 +22,10 @@
 # labelled mybig512, as the Thinkpad's), keys, console logs.  The drive is
 # staged over SSH as mybig512 is: the ISO and the script in backshot1/antix/,
 # the keys in backshot1/keys/.  The firmware is QEMU's SeaBIOS (no OVMF, no
-# variable store).  8 GiB of RAM, as the Thinkpad has.  Three boots:
+# variable store), told to keep PCI BARs below 4 GiB (opt/org.seabios/pci64
+# =no: else it can't boot the NVMe at all), its log in seabios-NAME.log; each
+# boot checks it listed the NVMe as a boot disk.  8 GiB of RAM, as the
+# Thinkpad has.  Three boots:
 #
 #   rescue   the stick (boot index 1), the blank disk and the drive:
 #            antix-bootstrap.sh; then the teardown: nothing of the disk or
@@ -66,6 +69,7 @@ PORT=${4:-3022}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SERIAL=BKOANXTEST HOST=anxtest
 TDEV=nvme0n1 SIZE=40G           # the target disk
+SIZE_SECTORS=83886080           # SIZE in 512-byte sectors, as SeaBIOS's log gives it
 SWAP_SECTORS=6291456            # antix-bootstrap.sh's SWAP_MIB, 3072 MiB
 KV=6.6.139-antix.1-amd64-smp    # antiX's "Modern" kernel, update-grub's first entry
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
@@ -84,7 +88,7 @@ mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG && -s $ISO ]] || die "no $IMG or $ISO"
 K=$W/keys
-rm -rf "$K"; mkdir -p -m 700 "$K"
+rm -rf "$K"; mkdir -m 700 "$K"           # $W exists: no -p
 ssh-keygen -q -t ed25519 -N '' -C antix-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@antix-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
@@ -133,8 +137,16 @@ vm() {      # vm NAME rescue|antix: starts QEMU in the background
     esac
     python3 -c 'import socket, sys; socket.socket().bind(("127.0.0.1", int(sys.argv[1])))' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
-    # No pflash: QEMU's own SeaBIOS.
+    # No pflash: QEMU's own SeaBIOS.  opt/org.seabios/pci64=no: with RAM
+    # above 4 GiB (8 GiB on q35) SeaBIOS 1.17 moves every 64-bit BAR above
+    # 4 GiB, the NVMe's BAR0 too, and its NVMe driver can't reach it ("Can
+    # not map memory bar over 4Gig"): the disk is then no boot device at all
+    # and the stick boots whatever its bootindex.  With pci64=no the BARs
+    # stay below 4 GiB (they fit), as a CSM has them, and bootindex decides.
+    # SeaBIOS's own log of each boot: seabios-NAME.log (bios_disk, below).
     qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 4 -m 8192 -display none \
+        -fw_cfg name=opt/org.seabios/pci64,string=no \
+        -chardev "file,id=seabios,path=$W/seabios-$1.log" -device isa-debugcon,iobase=0x402,chardev=seabios \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
@@ -168,6 +180,10 @@ vm_kill() {
     qemu_pid=
 }
 trap vm_kill EXIT
+# bios_disk NAME: SeaBIOS's log of boot NAME lists the NVMe disk as a hard
+# disk (its "drive ... s=SECTORS" line), so that the boot order, not the
+# disk's absence, picked what booted.
+bios_disk() { grep -aqE "^drive 0x[0-9a-f]+: .* s=$SIZE_SECTORS\b" "$W/seabios-$1.log"; }
 # MBR: the disk's first 440 bytes (boot code) and its table, as sha256s.
 MBR='dd if=/dev/nvme0n1 bs=440 count=1 status=none | sha256sum | cut -c1-64; sfdisk -d /dev/nvme0n1 | grep -vE "^(device|unit|sector-size):"'
 
@@ -176,6 +192,7 @@ vm rescue rescue
 wait_ssh backotter 400 || die "the stick never answered on SSH under SeaBIOS (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
 check "the stick booted by BIOS (SeaBIOS)" on backotter 'test ! -d /sys/firmware/efi'
+check "SeaBIOS had the NVMe disk as a boot disk too (seabios-rescue.log)" bios_disk rescue
 on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$BIG $B && mkdir -p $P && install -d -m 700 $KD'" ||
     die "couldn't mount the fake $BIG on the stick"
 t0=$SECONDS
@@ -241,6 +258,7 @@ if ((${#fails[@]} == 0)); then
     vm antix antix
     if wait_ssh root 400; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+        check "SeaBIOS had the NVMe disk as a boot disk (seabios-antix.log)" bios_disk antix
         on root 'cat /usr/lib/os-release /etc/antix-version; hostname; uname -r; cat /proc/1/comm /proc/cmdline; ls /sys/firmware;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID; sfdisk -d /dev/nvme0n1; swapon --show; cat /etc/fstab /etc/crypttab;
                  tune2fs -l "$(findmnt -no SOURCE /)" | grep -E "^(Maximum mount count|Check interval|Filesystem features):";
@@ -298,7 +316,7 @@ if ((${#fails[@]} == 0)); then
         on root "umount $B" || true
         vm_off root 'poweroff'
     else
-        echo "  FAIL  the installed disk never answered on SSH (console-antix.log)"
+        echo "  FAIL  the installed disk never answered on SSH (console-antix.log, seabios-antix.log)"
         fails+=(antix-boot)
     fi
     vm_kill
@@ -309,6 +327,7 @@ if ((${#fails[@]} == 0)); then
     vm rescue2 rescue
     if wait_ssh backotter 400; then
         on backotter "sudo -n sh -c '$MBR'" >"$W/mbr-rescue2.txt" 2>&1 || true
+        check "SeaBIOS had the NVMe disk as a boot disk too (seabios-rescue2.log)" bios_disk rescue2
         check "the stick boots under SeaBIOS ahead of the disk, and reads the disk's MBR as antiX did" \
             sh -c "test -s '$W/mbr-antix.txt' && cmp -s '$W/mbr-antix.txt' '$W/mbr-rescue2.txt'"
         vm_off backotter 'sudo -n systemctl poweroff'

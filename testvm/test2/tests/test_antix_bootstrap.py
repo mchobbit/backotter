@@ -302,6 +302,28 @@ class Scripts(unittest.TestCase):
         self.assertIn('-device "usb-storage,bus=usb.0,drive=stick,bootindex=1"', QTEXT)
         self.assertIn("-m 8192", QTEXT)
 
+    def test_seabios_keeps_the_nvme_bar_below_4g(self):
+        # 8 GiB of RAM: SeaBIOS 1.17 would put the NVMe's 64-bit BAR above
+        # 4 GiB, where its NVMe driver can't boot it, and the stick would win.
+        self.assertIn("-fw_cfg name=opt/org.seabios/pci64,string=no", QCODE)
+        self.assertIn('-chardev "file,id=seabios,path=$W/seabios-$1.log" -device isa-debugcon,iobase=0x402,chardev=seabios', QCODE)
+        size = re.search(r"^TDEV=nvme0n1 SIZE=(\d+)G\b", QTEXT, re.M).group(1)
+        self.assertEqual(int(re.search(r"^SIZE_SECTORS=(\d+)", QTEXT, re.M).group(1)), int(size) << 21)
+        for boot in ("rescue", "antix", "rescue2"):
+            self.assertRegex(QCODE, rf"check \"SeaBIOS had the NVMe disk as a boot disk[^\"]*\" bios_disk {boot}\n")
+
+    def test_bios_disk(self):
+        f = function("bios_disk", QTEXT)
+        disk = "drive 0x000f5170: PCHS=0/0/0 translation=lba LCHS=1024/255/63 s=83886080\n"
+        stick = "drive 0x000f5130: PCHS=0/0/0 translation=lba LCHS=619/64/63 s=2498560\n"
+        with tempfile.TemporaryDirectory() as w:
+            for name, log, want in (("listed", "Booting from Hard Disk...\n" + stick + disk, 0),
+                                    ("unlisted", "Can not map memory bar over 4Gig\n" + stick, 1),
+                                    ("longer", disk.replace("s=83886080", "s=838860800"), 1)):
+                Path(w, f"seabios-{name}.log").write_text(log)
+                r = subprocess.run([BASH, "-c", f"SIZE_SECTORS=83886080 W={w}\n{f}bios_disk {name}"])
+                self.assertEqual(r.returncode, want, name)
+
     def test_disk_dir(self):
         self.assertIn("D=${DISK_DIR:-$W}", QTEXT)
         self.assertIn('INTERNAL=$(cd "$D" && pwd)/internal.qcow2', QTEXT)

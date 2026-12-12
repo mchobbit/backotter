@@ -138,6 +138,18 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   only with `testvm/ottergrind/merge-controller-state` (a union, never a copy
   over), with the user's OK.
 - Before a run on any controller: `testvm/ottergrind/preflight --owner LABEL`.
+- Rescue images (IMG; user, 2026-12-12): Bigfoot (`linux-og`) is the image
+  controller, not the Mac. Image rounds (`img-round.sh`), the holt-bin,
+  bko-bin and rescue-bin refreshes and promotions that feed them
+  (`img-refresh-holt.sh`, `img-refresh-rescue.sh`, `promote-bins.sh`),
+  ImgTest2/ImgTest2All and `img-publish.sh` run from Bigfoot, under its farm
+  claim; the Mac runs none of them. "On the Mac" in those scripts' comments
+  and in img-speed.md now means Bigfoot. Each still needs the user's say-so.
+  A round builds from Bigfoot's branch head with `origin/main` merged in
+  (clean) and pushed first, so the images name a commit that is on origin;
+  sync-hosts from that head while holding the claim. The ledger rows
+  img-round and img-publish read (C4) are Bigfoot's; Mac rows move only with
+  `merge-controller-state` and the user's OK.
 - Procedure: docs/ottergrind1.md. Setup of a new controller:
   docs/ottergrind1-setup.md.
 

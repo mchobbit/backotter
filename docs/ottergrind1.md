@@ -341,3 +341,9 @@ other side's `test2/guest-baselines/` and `test2/ledger/mac.jsonl` into a
 scratch dir and run `testvm/ottergrind/merge-controller-state DIR` (a union
 per guest and rows appended once; never `rsync --update` over the live dir).
 [ottergrind1-setup.md](ottergrind1-setup.md) step 4 has the commands.
+
+**Rescue images** (the user, 2026-12-12): Bigfoot (`linux-og`) is the
+image controller. The bin refreshes and promotions an image round needs, the
+round itself (`stick/img-round.sh`), ImgTest2All and `stick/img-publish.sh`
+run there, never on the Mac, each only when the user says so (as above). See
+CLAUDE.md "Two controllers".

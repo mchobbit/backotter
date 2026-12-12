@@ -124,6 +124,16 @@ finish and to be clean.
   afterwards.
 - **Steps not run:** luksopenswaphookcfg, plymouthcfg and shellprocess do
   nothing here and are not run.
+- **Writes from outside the target** (this shell, or the live root's
+  `sed`) are checked to resolve inside it, after unpackfs and after each
+  package step (`check_writes`). Only those paths are listed: a file
+  written through by path (WRITE_FILES), or the directory a file is made,
+  replaced or removed in (WRITE_DIRS). A file removed before it is written
+  anew (`resolv.conf`, the random seeds, the D-Bus ID, the host keys)
+  counts by its directory. Files that only chrooted tools write are not
+  listed. The first rehearsal stopped right after unpackfs because
+  `/etc/localtime` was listed. It is written only in the chroot, and the
+  image has it as an absolute link to `/usr/share/zoneinfo/Etc/UTC`.
 
 ## How BackShot1 unlocks it
 

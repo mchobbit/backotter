@@ -114,6 +114,11 @@ def crypttab_py(name, device, password, options):
     return "{:21} {:<45} {} {}".format(name, device, password, options)
 
 
+def write_lists():
+    """peppermint-bootstrap.sh's WRITE_FILES and WRITE_DIRS, as words."""
+    return tuple(re.search(rf'^{n}="([^"]*)"', TEXT, re.M | re.S).group(1).split() for n in ("WRITE_FILES", "WRITE_DIRS"))
+
+
 def exe(path, text):
     Path(path).write_text(text)
     os.chmod(path, 0o755)
@@ -746,14 +751,14 @@ class Guards(unittest.TestCase):
                 self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
 
     def test_writes_resolve_inside_the_target(self):
-        files = re.search(r'^WRITE_FILES="([^"]*)"', TEXT, re.M | re.S).group(1).split()
-        dirs = re.search(r'^WRITE_DIRS="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+        files, dirs = write_lists()
         for f in ("root/.ssh/authorized_keys", "etc/ssh/sshd_config.d/10-backshot1.conf", "etc/fstab", "etc/crypttab",
-                  "crypto_keyfile.bin", "usr/sbin/policy-rc.d", "tmp/$CI_DEB", "etc/lightdm/lightdm.conf",
-                  "usr/share/initramfs-tools/hooks/encrypt_hook", "etc/default/grub", "root/tester-password",
-                  "etc/sudoers.d/99-pep-live", "var/lib/dbus/machine-id", "etc/default/locale"):
+                  "usr/sbin/policy-rc.d", "etc/lightdm/lightdm.conf", "usr/share/initramfs-tools/hooks/encrypt_hook",
+                  "etc/default/grub", "root/tester-password", "etc/default/locale", "etc/timezone"):
             self.assertIn(f, files)
-        for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "tmp", "boot/efi/EFI", "var/lib/apt/lists"):
+        for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "tmp", "var/lib/apt", "var/lib/apt/lists",
+                  "var/lib/urandom", "var/lib/systemd", "var/lib/dbus", "etc/sudoers.d", "etc/polkit-1/rules.d",
+                  "usr/share/applications"):
             self.assertIn(d, dirs)
         self.assertIn('realpath -m -- "$T/$f"', TEXT)
         checks = [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)]
@@ -762,6 +767,129 @@ class Guards(unittest.TestCase):
         for after in ('dpkg -i "/tmp/$CI_DEB"', 'apt_net "$INIT_PKG"', 'apt_net "${extra[@]}"'):
             i = TEXT.index(after)
             self.assertTrue(any(c > i for c in checks), after)
+
+    def test_only_outside_writes_listed(self):
+        """What only the target's own tools write is not checked from
+        outside: the image's /etc/localtime is an absolute link to its
+        zoneinfo (the first rehearsal stopped there)."""
+        files, dirs = write_lists()
+        for f in ("etc/localtime", "crypto_keyfile.bin", "boot/efi/EFI", "boot/grub", "boot/grub/grub.cfg"):
+            self.assertNotIn(f, files + dirs)
+        self.assertIn('in_root ln -s -f "/usr/share/zoneinfo/$TZONE" /etc/localtime', CODE)
+        self.assertNotIn("$T/etc/localtime", CODE)
+        self.assertIn("in_root dd if=/dev/urandom of=/crypto_keyfile.bin", CODE)
+        # Each entry is written from outside: by a redirect, cp, install,
+        # mkdir, the live root's sed, or cat after a rewrite.
+        code = "\n".join(l for l in CODE.splitlines() if not l.lstrip().startswith("#"))
+        for f in files:
+            self.assertTrue(re.search(rf'(>|cp .*|install .*|sed -i .*)"\$(T|TL)/{re.escape(f)}"', code)
+                            or (f == "etc/default/grub" and '>"$GRUB_DEFAULTS"' in code), f)
+
+    def test_outside_writes_all_checked(self):
+        """Every file this shell writes into the target is in WRITE_FILES;
+        every one it removes (and may make anew) has its directory in
+        WRITE_DIRS, and isn't in WRITE_FILES (the link is removed, not
+        followed)."""
+        files, dirs = write_lists()
+        code = "\n".join(l for l in CODE.splitlines() if not l.lstrip().startswith("#"))
+        written = set(re.findall(r'>\s*"\$T/([^"$]+)"', code))
+        written |= set(re.findall(r'^\s*(?:cp|install)\b(?!.* -d ).* "\$T/([^"$]+)"$', code, re.M))
+        written |= set(re.findall(r'live sed -i .* "\$TL/([^"$]+)"$', code, re.M))
+        self.assertGreaterEqual(len(written), 15)
+        made = set(re.findall(r'(?:install -d|mkdir -p) (?:-m \d+ )?"\$T/([^"$]+)"', code))
+        for d in ("root/.ssh", "etc/ssh/sshd_config.d", "etc/X11/xorg.conf.d"):
+            self.assertIn(d, made)
+        for d in made - {"boot/efi", "dev", "dev/pts", "proc", "run", "sys"}:
+            self.assertIn(d, dirs, d)
+        for f in written:
+            if f.endswith("/"):
+                self.assertIn(f.rstrip("/"), dirs, f)
+            elif f in ("etc/resolv.conf", "etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub"):
+                continue
+            elif f == "var/lib/apt/lists":
+                self.assertIn(f, dirs)  # put back whole (apt_net)
+            else:
+                self.assertIn(f, files, f)
+        removed = set(re.findall(r'rm -f "\$T/([^"]+)"', code)) | set(re.findall(r'rm -f "\$T"/([^ \n]+)', code))
+        removed |= {"var/lib/urandom/random-seed", "var/lib/systemd/random-seed", "var/lib/dbus/machine-id",
+                    "etc/sudoers.d/pep-live", "etc/polkit-1/rules.d/10-calamares.rules",
+                    "usr/share/applications/install-peppermint.desktop"}
+        for f in ("etc/resolv.conf", "tmp/$CI_DEB", "etc/sudoers.d/99-pep-live", "etc/ssh/ssh_host_*"):
+            self.assertIn(f, removed)
+        for f in removed:
+            if f in ("$e", "$f"):
+                continue
+            d = f.rsplit("/", 1)[0] if "/" in f else ""
+            self.assertIn(d, dirs, f)
+            if f != "usr/sbin/policy-rc.d":
+                self.assertNotIn(f, files, f)
+        self.assertIn('for e in $ENTROPY_FILES var/lib/dbus/machine-id; do rm -f "$T/$e"; done', code)
+        self.assertIn("rm -rf \"$T/var/lib/apt/lists\"", code)
+        for f in ("etc/resolv.conf", "etc/ssh/ssh_host_ed25519_key", "etc/ssh/ssh_host_ed25519_key.pub"):
+            self.assertLess(code.index(f'rm -f "$T/{f}"' if f == "etc/resolv.conf" else 'rm -f "$T"/etc/ssh/ssh_host_*'),
+                            code.index(f'"$T/{f}"\n' if f != "etc/resolv.conf" else 'cp -L /etc/resolv.conf "$T/etc/resolv.conf"'), f)
+
+    def test_check_writes(self):
+        """check_writes on a fake target, as the image has it (absolute
+        links where only the target's tools write, or where this shell
+        removes the link first) and with links that would send a write out."""
+        if subprocess.run(["realpath", "-m", "--", "/nonexistent/x/y"], capture_output=True).returncode != 0:
+            self.skipTest("no GNU realpath -m")
+        start = TEXT.index('TR=$(realpath "$T")\n')
+        snippet = TEXT[start:TEXT.index("\n}\n", TEXT.index("check_writes() {", start)) + 3]
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+
+            def run(links):
+                target = Path(t, "live", "tmp", "calamares-root-x")
+                if target.parent.parent.exists():
+                    shutil.rmtree(target.parent.parent)
+                for d in ("etc/default", "etc/sudoers.d", "etc/lightdm", "etc/ssh", "var/lib/dbus", "tmp", "root",
+                          "usr/share/applications", "usr/share/zoneinfo/Etc", "etc/polkit-1/rules.d"):
+                    (target / d).mkdir(parents=True, exist_ok=True)
+                Path(target, "etc/locale.conf").write_text("LANG=C\n")
+                Path(target, "etc/hostname").write_text("x\n")
+                Path(target, "etc/sudoers.d/99-pep-live").write_text("x\n")
+                # The image's own links.
+                os.symlink("../locale.conf", target / "etc/default/locale")
+                os.symlink("/usr/share/zoneinfo/Etc/UTC", target / "etc/localtime")
+                os.symlink("/usr/share/xgreeters/x.desktop", target / "etc/alternatives-x")
+                for p, to in links.items():
+                    q = target / p
+                    if q.is_symlink() or q.is_file():
+                        q.unlink()
+                    elif q.is_dir():
+                        shutil.rmtree(q)
+                    q.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(to, q)
+                r = subprocess.run([BASH, "-c", "set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                                    f"T={target}\nCI_DEB=c.deb\n{snippet}check_writes; echo fine"],
+                                   capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                return r.returncode, r.stdout
+
+            # As the image has it, and links outside where only the target's
+            # tools write or where the link itself is removed first.
+            for links in ({}, {"etc/resolv.conf": "/run/resolvconf/resolv.conf"},
+                          {"var/lib/dbus/machine-id": "/etc/machine-id"}, {"crypto_keyfile.bin": "/crypto_keyfile.bin"},
+                          {"etc/sudoers.d/99-pep-live": "/etc/sudoers.d/99-pep-live"},
+                          {"tmp/c.deb": "/tmp/c.deb"}, {"etc/ssh/ssh_host_ed25519_key": "/etc/ssh/ssh_host_ed25519_key"},
+                          {"boot/grub": "/boot/grub"}, {"etc/locale.conf": "../usr/lib/locale.conf"}):
+                rc, out = run(links)
+                self.assertEqual((rc, "fine" in out), (0, True), (links, out))
+            # A write through these would leave the target.
+            for links, what in (({"etc/hostname": "/etc/hostname"}, "/etc/hostname"),
+                                ({"etc/fstab": "../../../../../etc/fstab"}, "/etc/fstab"),
+                                ({"etc/sudoers.d": "/etc/sudoers.d"}, "/etc/sudoers.d"),
+                                ({"usr/share/applications": "/usr/share/applications"}, "/usr/share/applications"),
+                                ({"var/lib/urandom": "/var/lib/urandom"}, "/var/lib/urandom"),
+                                ({"etc/locale.conf": "/etc/locale.conf"}, "/etc/locale.conf"),
+                                ({"etc/lightdm/lightdm.conf": "/etc/lightdm/lightdm.conf"}, "/etc/lightdm/lightdm.conf"),
+                                ({"root": "/root"}, "/root"),
+                                ({"var/lib/apt/lists": "/var/lib/apt/lists"}, "/var/lib/apt/lists")):
+                rc, out = run(links)
+                self.assertEqual(rc, 1, (links, out))
+                self.assertRegex(out, rf"^die: the image's {re.escape(what)}(/\S*)? resolves to /\S+, outside the target$")
+                self.assertNotIn(t, out.split(" resolves to ")[1])
 
     def test_rehearsal_passphrase_never_on_a_command_line(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))

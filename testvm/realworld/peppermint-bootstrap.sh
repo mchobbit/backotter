@@ -679,23 +679,30 @@ umount "$L/tmp/bko-squashfs"; rmdir "$L/tmp/bko-squashfs"
 [[ $(stat -c %a "$T") != 777 ]] || chmod 755 "$T"
 echo "copy took $(( $(date +%s) - t0 )) s (rsync $rc), $(du -sh -x "$T" | cut -f1) in /"
 # Paths written below from outside the target (by this shell, or by the live
-# root's tools, whose / isn't the target's): each must resolve inside the
-# target, its parent directories' links and its own followed as this shell
-# would follow them, so that no link (absolute, a relative one climbing out,
-# or a linked parent directory) lands a write on the stick's or the live
-# root's own files.  WRITE_DIRS are directories files are written in.
+# root's tools, whose / isn't the target's) must land inside the target as
+# this shell follows their links, so that no link (absolute, a relative one
+# climbing out, or a linked parent directory) lands a write on the stick's
+# or the live root's own files.  WRITE_FILES are written through (their own
+# link followed): each must resolve inside the target.  WRITE_DIRS are the
+# directories files are made, replaced or removed in: each must resolve
+# inside the target.  A file this shell removes before it writes one anew
+# (rm -f takes a link, not what it points at: /etc/resolv.conf, the random
+# seeds, the D-Bus ID, the host keys, /tmp/$CI_DEB, the live session's files)
+# counts by its directory only.  What only the target's own tools write
+# (in_root, chroot: /etc/localtime, the image's absolute link to its
+# zoneinfo; /crypto_keyfile.bin; GRUB's files) follows the target's links
+# inside the target, and isn't listed.
 # Checked here and again after the image's own packages have run.
 TR=$(realpath "$T")
 WRITE_FILES="etc/fstab etc/crypttab etc/locale.gen etc/locale.conf etc/default/locale etc/timezone
-    etc/localtime etc/hostname etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard
-    etc/default/grub etc/sudoers.d/10-installer etc/sudoers.d/99-pep-live etc/lightdm/lightdm.conf etc/resolv.conf
-    root/tester-password crypto_keyfile.bin var/lib/urandom/random-seed var/lib/systemd/random-seed var/lib/dbus/machine-id
-    usr/sbin/policy-rc.d tmp/$CI_DEB etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf
-    usr/share/initramfs-tools/hooks/encrypt_hook root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf
-    etc/ssh/ssh_host_ed25519_key etc/ssh/ssh_host_ed25519_key.pub"
-WRITE_DIRS="etc etc/default etc/ssh etc/ssh/sshd_config.d root/.ssh etc/NetworkManager/system-connections
-    var/lib/dbus var/lib/apt/lists var/cache/apt/archives tmp etc/X11/xorg.conf.d etc/initramfs-tools/conf.d
-    usr/share/initramfs-tools/hooks etc/sudoers.d boot/efi/EFI boot/grub"
+    etc/hostname etc/hosts etc/vconsole.conf etc/X11/xorg.conf.d/00-keyboard.conf etc/default/keyboard
+    etc/default/grub etc/sudoers.d/10-installer etc/lightdm/lightdm.conf root/tester-password usr/sbin/policy-rc.d
+    etc/initramfs-tools/conf.d/calamares-safe-initramfs.conf usr/share/initramfs-tools/hooks/encrypt_hook
+    root/.ssh/authorized_keys etc/ssh/sshd_config.d/10-backshot1.conf"
+WRITE_DIRS="etc etc/default etc/lightdm etc/ssh etc/ssh/sshd_config.d root root/.ssh etc/NetworkManager/system-connections
+    var/lib/urandom var/lib/systemd var/lib/dbus var/lib/apt var/lib/apt/lists var/cache/apt/archives tmp usr/sbin
+    etc/X11/xorg.conf.d etc/initramfs-tools/conf.d usr/share/initramfs-tools/hooks etc/sudoers.d
+    etc/polkit-1/rules.d usr/share/applications"
 check_writes() {
     local f r
     for f in $WRITE_FILES $WRITE_DIRS; do

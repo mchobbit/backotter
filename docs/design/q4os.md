@@ -74,8 +74,13 @@ too small for that.
 - **initramfs** writes `calamares-safe-initramfs.conf` (`UMASK=0077`) and
   runs `update-initramfs -k all -c -t`. cryptsetup-initramfs then opens
   root, and the swap for resume, from the key file with no prompt. Its
-  `RESUME=auto` takes the largest active swap. The script makes sure that
-  is the swap volume and not the stick's zram.
+  `RESUME=auto` takes the largest active swap. Once the swap volume is
+  on, the script turns the stick's own swaps (its zram) off until the end,
+  through systemctl where a unit holds them, so the swap volume is the
+  only swap; then it checks that it is the largest. A swapoff that fails
+  (no room for what the swap holds) stops the run. The stick's swaps come
+  back on at the end and in the cleanup after an error (rehearsal run 1
+  found the zram larger than the swap volume).
 - **grubcfg** has `overwrite: false`, so it edits the image's
   `/etc/default/grub` in place. `GRUB_CMDLINE_LINUX_DEFAULT` becomes
   `'quiet cryptdevice=UUID=<R>:luks-<R> root=/dev/mapper/luks-<R> resume=/dev/mapper/luks-<S> loglevel=3 systemd.log_color=0 systemd.show_status=1'`.
@@ -164,8 +169,9 @@ What is new for Q4OS:
   users.conf's groups. Any difference stops the run before the disk is
   touched.
 - **Both volumes and the swap.** The swap is sized from the machine's
-  MemTotal (`swap_bytes`), swapped on, and checked to be the largest swap.
-  The teardown swaps it off and closes both volumes.
+  MemTotal (`swap_bytes`), swapped on, and checked to be the largest swap
+  once the stick's own swaps are off. The teardown turns the stick's swaps
+  back on, swaps the volume off and closes both volumes.
 - **After update-initramfs, the initramfs itself is checked.** It must be
   mode 600 and hold the key file, `etc/crypttab`, and `cryptroot/crypttab`
   lines that open both maps with the key file.
@@ -256,7 +262,8 @@ mybig512, 8 GiB of RAM, and OVMF's Secure Boot build with an empty store.
 There are three boots:
 
 1. **rescue:** stages the script, the ISO and the keys as on mybig512, runs
-   q4os-bootstrap.sh, and checks the teardown. It then checks the NVRAM
+   q4os-bootstrap.sh, and checks the teardown (the stick's own swaps on
+   again among it). It then checks the NVRAM
    entry for `\EFI\Q4OS_Andromeda\shimx64.efi`.
 2. **q4os:** the disk and the drive. console-boot.py types the passphrase
    at GRUB's prompt on the serial console, and nothing else is typed:

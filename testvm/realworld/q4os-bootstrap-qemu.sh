@@ -29,7 +29,8 @@
 #   rescue     the stick, the blank disk and the drive: q4os-bootstrap.sh;
 #              then the teardown: nothing of the disk or /run/bko-q4os still
 #              mounted, in any process's mount namespace, no LUKS mapping
-#              left open, no swap of the disk on, no loop device left on the
+#              left open, no swap of the disk on, the stick's own swaps
+#              (its zram) on again, no loop device left on the
 #              ISO or its squashfs, an NVRAM entry for
 #              \EFI\Q4OS_Andromeda\shimx64.efi, and the drive unmounts
 #   q4os       the disk and the drive, from NVRAM.  GRUB's prompt is on
@@ -289,6 +290,9 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
+# The stick's own swaps (its zram): the bootstrap turns them off and back on.
+stick_swaps=$(on backotter 'swapon --show=NAME --noheadings --raw | sort' | paste -sd ' ' -)
+echo "  the stick's swaps: ${stick_swaps:-none}"
 t0=$SECONDS
 set +e
 ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/q4os-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
@@ -302,6 +306,8 @@ check "the initramfs opens both volumes with the key file (cryptroot's crypttab)
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
 check "no swap of the target is on" on backotter "! grep -qE '^/dev/(dm-|mapper/luks-|$TDEV)' /proc/swaps"
+check "the stick's own swaps are on again (${stick_swaps:-none})" \
+    test "$(on backotter 'swapon --show=NAME --noheadings --raw | sort' | paste -sd ' ' -)" = "$stick_swaps"
 check "no LUKS mapping is left open" on backotter "! ls /dev/mapper | grep -q '^luks-'"
 check "nothing of the bootstrap's /run/bko-q4os is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-q4os' && ! test -e /run/bko-q4os"
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-q4os /proc/[0-9]*/mountinfo'"

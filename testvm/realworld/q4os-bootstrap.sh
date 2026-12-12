@@ -89,7 +89,9 @@
 # formats are picked, as Kubuntu's run did); /usr/sbin/policy-rc.d keeps
 # package scripts from starting services in the chroot (removed after);
 # the random seeds machineid copies from the live system are fresh random
-# bytes.
+# bytes; the stick's own swaps (its zram) are off from the swap volume's
+# swapon to the end, so the swap volume is the only one (the live session
+# has no other), and come back after, on an error too.
 
 set -euo pipefail
 USAGE="usage: q4os-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
@@ -456,7 +458,7 @@ SWAP_B=$(swap_bytes "$memkb")
 # namespaces.  The target is mounted inside the live root, at the
 # installer's /tmp/calamares-root-*, so the live tools see it, and the
 # ISO's shell hooks find it as they do (mount | grep proc | grep calamares).
-MAP="" SMAP="" SWAPON=""
+MAP="" SMAP="" SWAPON="" HOST_SWAPS=() PROC_SWAPS=/proc/swaps
 in_chroot_procs() {
     local p r
     for p in /proc/[0-9]*; do
@@ -480,8 +482,63 @@ teardown() {
     fi
     umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
 }
+# swap_unit DEV: the active systemd swap unit that has DEV on (the stick's
+# zram0 is systemd-zram-generator's dev-zram0.swap), or nothing.
+swap_unit() {
+    local u
+    command -v systemctl >/dev/null && command -v systemd-escape >/dev/null || return 1
+    u=$(systemd-escape -p --suffix=swap "$1" 2>/dev/null) || return 1
+    [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
+    printf '%s\n' "$u"
+}
+# host_swaps_off SWAPS KEEP: every swap in SWAPS (/proc/swaps) but KEEP (the
+# swap volume's /dev/dm-N) off until the end, each recorded in HOST_SWAPS as
+# "DEV PRIORITY UNIT" (UNIT - for none).  A swap a systemd unit holds goes
+# off through systemctl (linuxlite-bootstrap.sh's way): zram-generator's
+# systemd-zram-setup@zram0.service is BindsTo= dev-zram0.swap, so a bare
+# swapoff makes systemd stop it, and its ExecStop resets the device.  What
+# a swap holds comes back into RAM (or out to KEEP, on already); a swapoff
+# that fails (no room for it) stops the run, and the cleanup brings back
+# the ones already off.
+host_swaps_off() {
+    local s used prio u r
+    while read -r s _ _ used prio; do
+        [[ $s == /* ]] || continue
+        r=$(realpath "$s" 2>/dev/null || echo "$s")
+        [[ $r == "$2" ]] && continue
+        if u=$(swap_unit "$s"); then
+            systemctl stop "$u" || die "couldn't stop the stick's swap $s ($u, $used kB in use: no room in RAM or $2 for it?); the cleanup turns the others back on"
+        else
+            u=-
+            swapoff "$s" || die "couldn't turn the stick's swap $s off ($used kB in use: no room in RAM or $2 for it?); the cleanup turns the others back on"
+        fi
+        HOST_SWAPS+=("$s $prio $u")
+        echo "the stick's swap $s is off until the end (priority $prio, $used kB were in use$([[ $u == - ]] || echo ", $u"))"
+    done < <(tail -n +2 "$1")
+}
+# host_swaps_back: the stick's own swaps on again: a unit's through
+# systemctl start (zram-generator sets zram0 up anew, and the unit's
+# Priority= applies), a bare one by swapon with the priority it had.  Only
+# warns: the install itself is done.
+host_swaps_back() {
+    local r s prio u now
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s prio u <<<"$r"
+        if [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
+        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        fi
+        now=$(awk -v d="$s" '$1 == d { print $5 }' "$PROC_SWAPS")
+        if [[ -z $now ]]; then echo "the stick's swap $s isn't on again" >&2
+        elif (( prio >= 0 && now != prio )); then echo "the stick's swap $s is on again with priority $now, not $prio" >&2
+        else echo "the stick's swap $s is on again"
+        fi
+    done
+    HOST_SWAPS=()
+}
 cleanup() {
     set +e
+    host_swaps_back
     if [[ -n $SWAPON ]]; then swapoff "$SWAPON"; fi
     teardown
     if [[ -n $SMAP && -e /dev/mapper/$SMAP ]]; then cryptsetup close "$SMAP"; fi
@@ -680,7 +737,11 @@ ESP_UUID=$(blkid -s UUID -o value "$ESP")
 live swapon "/dev/mapper/$SMAP"
 SWAPON=/dev/mapper/$SMAP
 # cryptsetup-initramfs takes the largest active swap as the resume device
-# (RESUME=auto): it must be this one, not the stick's zram.
+# (RESUME=auto): it must be this one, not the stick's zram.  The stick's
+# own swaps go off until the end (after the swap volume is on, so what
+# they hold has room there too), and the swap volume is checked to be the
+# largest.
+host_swaps_off "$PROC_SWAPS" "$(realpath "/dev/mapper/$SMAP")"
 big=$(grep '^/dev/' /proc/swaps | sort -rnk3 | head -n 1 | cut -d ' ' -f 1)
 [[ -n $big && $(realpath "$big") == "$(realpath "/dev/mapper/$SMAP")" ]] ||
     die "the largest active swap is ${big:-none}, not $SMAP: cryptsetup-initramfs would take it as the resume device (swapoff it first)"
@@ -1034,6 +1095,7 @@ df -h "$T" "$T/boot/efi"
 step "unmounting"
 sync
 trap - EXIT
+host_swaps_back
 swapoff "$SWAPON"
 SWAPON=""
 teardown

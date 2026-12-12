@@ -210,6 +210,61 @@ class PlasmaBrowserIntegration(unittest.TestCase):
         self.assertIn(self.OTHER, out)
 
 
+class FoomaticUpgradeMarker(unittest.TestCase):
+    """EL10's foomaticrip-upgrade.service touches its empty marker
+    etc/foomatic/hashes.d/hashes.new at every boot (systemd's
+    ConditionDirectoryNotEmpty ignores *.new): a new mtime alone is
+    expected.  Its bytes, its mode and the rest of hashes.d stay held."""
+
+    MARKER = "etc/foomatic/hashes.d/hashes.new"
+    OTHER = "etc/foomatic/hashes.d/local_hashes"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, self.MARKER)
+        put(self.root, self.OTHER, "0123abcd\n")
+
+    def compare(self, change):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def touch(self, rel, content=None):
+        p = self.root / rel
+        if content is not None:
+            p.write_text(content)
+        t = time.time() + 100
+        os.utime(p, (t, t))
+
+    def test_a_boot(self):
+        rc, out = self.compare(lambda: self.touch(self.MARKER))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 0, of which unexpected: 0", out)
+
+    def test_other_bytes(self):
+        rc, out = self.compare(lambda: self.touch(self.MARKER, "0123abcd\n"))
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f"changed: {self.MARKER}", out)
+
+    def test_another_mode(self):
+        rc, out = self.compare(lambda: os.chmod(self.root / self.MARKER, 0o600))
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f"changed: {self.MARKER}", out)
+
+    def test_the_admins_hashes_are_held(self):
+        rc, out = self.compare(lambda: self.touch(self.OTHER))
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f"changed: {self.OTHER}", out)
+
+
 class SlackwareChurn(unittest.TestCase):
     """Slackware's boot: rc.M's caches and rc.udev's hwdb the same bytes
     again (new mtimes), adjtime and resolv.conf.bak other bytes, and

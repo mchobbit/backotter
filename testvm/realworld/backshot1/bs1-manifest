@@ -254,7 +254,16 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
           # rewritten at two boots in a row of one disk).
           "home/*/.var/app/*/plasma-browser-integration-host",
           "home/*/.var/app/*/NativeMessagingHosts/org.kde.plasma.browser_integration.json",
-          "home/*/.var/app/*/native-messaging-hosts/org.kde.plasma.browser_integration.json"]
+          "home/*/.var/app/*/native-messaging-hosts/org.kde.plasma.browser_integration.json",
+          # EL10's cups-filters (RHEL-93944, 2.0.0-11): cups.service wants
+          # foomaticrip-upgrade.service, meant to run once, which, with no
+          # Foomatic PPD in /etc/cups/ppd, touches this empty marker.  Its
+          # ConditionDirectoryNotEmpty=! ignores names systemd takes for
+          # backups, ".new" among them, so it runs and touches it at every
+          # boot (almalinux-10.3 under bs1-qemu, 2026-12-11: only a new
+          # mtime).  Fedora's (2.0.1-17 on) marks it with
+          # hashes.foomatic-opt-update and ConditionPathExists=!, so runs once.
+          "etc/foomatic/hashes.d/hashes.new"]
 
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,

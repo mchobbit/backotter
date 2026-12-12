@@ -387,8 +387,12 @@ pearOS's own boot rewrites, and the restore lost the key file's keyslot.
   `sudo cp`s it at each Plasma autologin), `etc/pacman.d/mirrorlist`
   (`reflector.service`, left enabled by the image) and a new
   `home/default/.npm/_logs/*-debug-0.log` (the first-login Electron app,
-  one per login). RESULT: FAIL: 1 checks. bs1-manifest's boot-churn rules
-  would need these three for pearOS (not changed).
+  one per login). RESULT: FAIL: 1 checks. bs1-manifest now expects these
+  three on a pearOS baseline (one with `usr/local/bin/post_setup`):
+  post_setup with a new mtime alone (`PEAROS_REMADE`), the npm debug logs
+  made or gone (`PEAROS_EXPECTED`), and the mirrorlist changed only when
+  the baseline has reflector.service enabled in multi-user.target.wants
+  (`PEAROS_BY_WRITER`).
 
 **Second restore, with the fixed bko-holt (2026-12-12).** The first
 restore's system had one keyslot, so slot 1 was re-added by hand
@@ -409,7 +413,8 @@ for a stock install, and a new backup taken with bko-holt 0b642f72…
   2 unexpected, both pearOS's own boot churn as before
   (`usr/local/bin/post_setup`, a new `home/default/.npm/_logs/*-debug-0.log`;
   reflector did not rewrite the mirrorlist this time). Every other check
-  ok. RESULT: FAIL: 1 checks, for the boot churn only.
+  ok. RESULT: FAIL: 1 checks, for the boot churn only (bs1-manifest's
+  pearOS rules, above, now expect it).
 - fsmeta/judge comparison of the old (5ad2220d) and new bko-holt
   (stacks-judge.py `--backup-by-each`) on ubuntu26-luks (chopin) and
   debian13-stack (cinqcent): old against new 0 unexpected, 0 intended

@@ -406,6 +406,72 @@ class MageiaChurn(unittest.TestCase):
         self.assertIn("changed: etc/sysconfig/harddrake2/previous_hw", out)
 
 
+class PearosChurn(unittest.TestCase):
+    """pearOS NiceC0re 2026.11's restored boot (the A100, 2026-12-11 and -12):
+    its first-login setup cp's usr/local/bin/post_setup again (a new mtime
+    alone) and its Electron app's npm adds a debug log at each login;
+    reflector.service, left enabled, rewrites the mirrorlist.  Only on a
+    pearOS baseline (post_setup), the mirrorlist only with reflector's unit
+    enabled."""
+
+    POST = "usr/local/bin/post_setup"
+    LOGS = "home/default/.npm/_logs"
+    MIRRORS = "etc/pacman.d/mirrorlist"
+    REFLECTOR = "etc/systemd/system/multi-user.target.wants/reflector.service"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, self.POST, "#!/bin/bash\n")
+        put(self.root, f"{self.LOGS}/2026-12-11T05_40_01_123Z-debug-0.log", "0 verbose cli\n")
+        put(self.root, self.MIRRORS, "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n")
+        (self.root / self.REFLECTOR).parent.mkdir(parents=True)
+        os.symlink("/usr/lib/systemd/system/reflector.service", self.root / self.REFLECTOR)
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    def login(self):
+        put(self.root, f"{self.LOGS}/2026-12-12T06_10_42_456Z-debug-0.log", "0 verbose cli\n")
+        self.touch(self.MIRRORS, "Server = https://mirror.example.org/archlinux/$repo/os/$arch\n")
+
+    def test_a_boot(self):
+        rc, out = self.compare(lambda: [self.touch(self.POST), self.login()])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pearOS: written again at each login", out)
+        self.assertIn(f"changed, made or gone: home/*/.npm/_logs/*-debug-0.log {self.MIRRORS}", out)
+
+    def test_old_logs_go(self):
+        rc, out = self.compare(lambda: (self.root / self.LOGS / "2026-12-11T05_40_01_123Z-debug-0.log").unlink())
+        self.assertEqual(rc, 0, out)
+
+    def test_post_setup_must_keep_its_bytes(self):
+        rc, out = self.compare(lambda: self.touch(self.POST, "#!/bin/bash\necho other\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.POST}", out)
+
+    def test_other_npm_files_are_held(self):
+        rc, out = self.compare(lambda: put(self.root, f"{self.LOGS}/eresolve-report.txt", "x\n"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"added: {self.LOGS}/eresolve-report.txt", out)
+
+    def test_mirrorlist_without_reflector_is_held(self):
+        (self.root / self.REFLECTOR).unlink()
+        rc, out = self.compare(self.login)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.MIRRORS}", out)
+        self.assertNotIn(f"added: {self.LOGS}", out)
+
+    def test_not_pearos(self):
+        (self.root / self.POST).unlink()
+        rc, out = self.compare(self.login)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("pearOS", out)
+        self.assertIn(f"changed: {self.MIRRORS}", out)
+        self.assertIn(f"added: {self.LOGS}/2026-12-12T06_10_42_456Z-debug-0.log", out)
+
+
 class PclinuxosChurn(unittest.TestCase):
     """PCLinuxOS's boot (a plain reboot of the pclinuxos guest in runlevel 5,
     2026-12-03): mandrake_everytime's etc/issue, issue.net and boot/config

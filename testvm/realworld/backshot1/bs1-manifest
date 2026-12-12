@@ -447,6 +447,20 @@ PCLINUXOS_SOURCE = "etc/pclinuxos-release"
 PCLINUXOS_REMADE = ["etc/issue", "etc/issue.net", "boot/config", ".autofsck", ".cache/dconf/user"]
 PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
 
+# pearOS NiceC0re 2026.11 (docs/design/pearos.md, "Real run" and "Second
+# restore"; a baseline with its first-login setup's usr/local/bin/post_setup).
+# Until a person finishes that setup, each Plasma autologin of "default" runs
+# it again: bin_post sudo cp's post_setup into /usr/local/bin (the same
+# bytes, a new mtime), and its Electron app's npm writes a debug log for that
+# login (the A100, 2026-12-11 and -12: one added each time).
+# reflector.service, which the image leaves enabled, writes the mirrorlist
+# anew at a boot that reaches the mirror status (the first restore's did,
+# the second's didn't): only with that unit enabled in the baseline.
+PEAROS_SOURCE = "usr/local/bin/post_setup"
+PEAROS_REMADE = ["usr/local/bin/post_setup"]
+PEAROS_EXPECTED = ["home/*/.npm/_logs/*-debug-0.log"]
+PEAROS_BY_WRITER = {"etc/systemd/system/multi-user.target.wants/reflector.service": ["etc/pacman.d/mirrorlist"]}
+
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
 # writes part of /etc from that database at every boot, whether it changed
@@ -2062,6 +2076,12 @@ def compare(old_path, new_path, reformatted=False):
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
               f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
+    pear = PEAROS_SOURCE in old
+    pear_remade, pear_expected = (PEAROS_REMADE, PEAROS_EXPECTED) if pear else ([], [])
+    if pear:
+        pear_expected = pear_expected + [pat for src, pats in PEAROS_BY_WRITER.items() if src in old for pat in pats]
+        print(f"pearOS: written again at each login by its first-login setup, so with a new mtime, but the same otherwise: "
+              f"{' '.join(pear_remade)}; changed, made or gone: {' '.join(pear_expected)}")
     if sysupdate:
         held = held + SYSUPDATE_KEPT
     su_expected = SYSUPDATE_EXPECTED if sysupdate else []
@@ -2078,6 +2098,8 @@ def compare(old_path, new_path, reformatted=False):
         print(f"FreeBSD: changed, made or gone at a boot: {' '.join(bsd)}; with a new mtime alone: {' '.join(bsd_remade)}")
     changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade,
                                                                 steamos))
+    if pear_remade:
+        changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos)]
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -2106,6 +2128,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
+                       and not any(fnmatch.fnmatch(p, pat) for pat in pear_expected)
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)

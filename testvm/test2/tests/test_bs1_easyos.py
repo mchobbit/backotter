@@ -11,6 +11,7 @@ for the tools it calls (test_bs1_puppy.py's way)."""
 
 import json
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -466,6 +467,42 @@ class Adopt(Base):
         self.assertIn("exit 0", block)
         for word in ("pkg_install", "set_hostname", "open_firewall"):
             self.assertNotIn(word, block)
+
+
+class Qemu(Base):
+    """bs1-qemu.py on the easyos guest: no avahi-daemon to wait for (reached
+    by its address, said so), and the restored boot's disk found through
+    the working partition, / being an overlay."""
+
+    def consts(self):
+        src = (BS1 / "bs1-qemu.py").read_text()
+        ns = {}
+        exec(src[src.index("EASYOS_PROBE = "):src.index("# Points GRUB")], ns)
+        return src, ns
+
+    def fake(self, specs):
+        (self.t / "etc/rc.d").mkdir(parents=True, exist_ok=True)
+        (self.t / "etc/DISTRO_SPECS").write_text(specs)
+        (self.t / "etc/rc.d/PUPSTATE").write_text(PUPSTATE)
+
+    def sh(self, cmd):
+        return subprocess.run(["sh", "-c", cmd.replace("/etc/", f"{self.t}/etc/")], capture_output=True, text=True)
+
+    def test_probe_and_root(self):
+        _, ns = self.consts()
+        self.fake(SPECS)
+        self.assertEqual(self.sh(ns["EASYOS_PROBE"]).stdout, "easyos-system\n")
+        self.assertEqual(self.sh("r=/; " + ns["EASYOS_ROOT"] + "echo $r").stdout, "/mnt/nvme0n1p2\n")
+        self.fake("DISTRO_NAME='TrixiePup64 Wayland'\n")
+        self.assertEqual(self.sh(ns["EASYOS_PROBE"]).stdout, "")
+        self.assertEqual(self.sh("r=/; " + ns["EASYOS_ROOT"] + "echo $r").stdout, "/\n")
+
+    def test_no_avahi_check_on_easyos(self):
+        src, _ = self.consts()
+        self.assertIn('if easyos:\n        print("  (no mDNS: EasyOS has no avahi-daemon', src)
+        self.assertIn('else:\n        check(mdns_up(), "avahi-daemon is running")', src)
+        self.assertIn('else:\n                check(mdns_up(), "avahi-daemon comes up at boot")', src)
+        self.assertIn('{EASYOS_ROOT}findmnt -no FSTYPE $r', src)
 
 
 if __name__ == "__main__":

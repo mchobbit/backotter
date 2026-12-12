@@ -340,14 +340,21 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
 - bs1-verify: load's log at `/mnt/NAME/bko-holt`; no `lost+found` there
   when the source had none; the tree from the restored system's own dump.
 - bs1-qemu.py: the access-time probe on an overlay is also looked for
-  under its upper (EasyOS's `/var/tmp` is in the session).
+  under its upper (EasyOS's `/var/tmp` is in the session). On EasyOS
+  (`EASYOS_PROBE`) it checks no avahi-daemon, at the source or the
+  restored boot, and says the system is reached by its address; the
+  restored boot's disk is found through the working partition
+  (`EASYOS_ROOT`), / being an overlay. Its first run on czerny
+  (2026-12-12) passed bs1-adopt and stopped at "avahi-daemon is running".
 - easyos-bootstrap-qemu.sh: its drive stage also mounts the drive with the
   backshot1 driver's own DRIVE line (`modprobe -q xfs`, BusyBox's
   `mount LABEL=`).
 - Tests: testvm/test2/tests/test_bs1_easyos.py and test_bs1_manifest.py's
   EasyosChurn.
 
-Rehearsals to run before the A100 (none run yet), each from an rsync of
+Rehearsals to run before the A100 (1 PASSed on czerny 2026-12-12 with
+8de3201d, the DRIVE line included; 2 stopped at the avahi check, fixed
+since), each from an rsync of
 this branch to `~/backotter-work/easyos-wt` on czerny (the guest and the
 EasyOS bko-holt are there only):
 

@@ -259,7 +259,11 @@ Deviations from the plan, each with its reason:
    (which then sets the root's mtime), a lost+found that is exactly
    mke2fs's: a directory, not a link, 0:0, mode 0700, empty.  Anything
    else there is left and said; a dump without the key (older) changes
-   nothing.
+   nothing.  Only once after this load's own format stage made the ext4:
+   that stage's last command leaves a mark in RUN_DIR
+   (`easyos-mkfs-lost-found`) and the removal consumes it, so a mount stage
+   run again on a resume (or after a reboot) never removes the restored
+   one (review, 2026-12-12).
 9. `source open` refuses an EasyOS working partition (`easyos_wkg`) and
    points at `dump --disk`, as it does Puppy's.
 10. BackShot1 scripts: not done on this branch.  The plan builds them on

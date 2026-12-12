@@ -25,6 +25,7 @@
 use super::commands::{Builder, Cmd, log_copy};
 use crate::easyos::{BOOTX64, ESP_AT, INITRD, LIMINE_CONF, TEMPWORK, UPPER};
 use crate::json::Value;
+use super::RUN_DIR;
 
 /// Where the boot stage's log goes: the working partition's root, beside
 /// the working directory (EasyOS's /mnt/<dev>/bko-holt), never in the
@@ -126,13 +127,27 @@ pub struct Want {
     pub whiteouts: String,
 }
 
-/// The shell that removes the empty lost+found mke2fs made at DIR's root:
-/// a directory (no symlink), uid and gid 0, mode 0700, no entries; any
-/// other is left, and said.
-pub(crate) fn lost_found_cmd(dir: &str) -> String {
+/// Whether the dump says the working partition's root had no lost+found.
+fn no_lost_found(e: &Value) -> bool {
+    e.at(&["wkg", "root_lost_found"]) == Some(&Value::Bool(false))
+}
+
+/// The mark the format stage leaves when it made the working partition's
+/// ext4 (`easyos_format_mark`), in `RUN_DIR` (gone at a reboot).
+pub(crate) fn lost_found_mark() -> String {
+    format!("{RUN_DIR}/easyos-mkfs-lost-found")
+}
+
+/// The shell that removes the empty lost+found mke2fs made at DIR's root,
+/// only while MARK is there (the format stage made the file system and no
+/// mount stage since has removed it), and consumes MARK: a directory (no
+/// symlink), uid and gid 0, mode 0700, no entries; any other is left, and
+/// said.
+pub(crate) fn lost_found_cmd(dir: &str, mark: &str) -> String {
     let d = super::shell_quote(&format!("{dir}/lost+found"));
+    let m = super::shell_quote(mark);
     format!(
-        "d={d}; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$(stat -c %u:%g:%a \"$d\")\" = 0:0:700 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\"; elif [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"easyos: $d isn't mke2fs's empty lost+found: left\" >&2; fi"
+        "m={m}; [ -e \"$m\" ] || exit 0; d={d}; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$(stat -c %u:%g:%a \"$d\")\" = 0:0:700 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\"; elif [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"easyos: $d isn't mke2fs's empty lost+found: left\" >&2; fi; rm -f \"$m\""
     )
 }
 
@@ -269,18 +284,40 @@ impl Builder<'_> {
     /// ext4 hasn't one: `wkg.root_lost_found` false), so the restored root
     /// has the source's entries and link count (its mtime the restore
     /// sets after).  Only an empty directory, root's, mode 0700, as mke2fs
-    /// makes it; a dump that doesn't say (older) keeps it.  None where
-    /// nothing is to be done.
+    /// makes it, and only once after this load's own format stage made the
+    /// file system (`lost_found_mark`, which the removal consumes): a
+    /// mount stage run again on a resume (the restore perhaps done) leaves
+    /// whatever is there.  A dump that doesn't say (older) keeps it.  None
+    /// where nothing is to be done.
     pub(crate) fn easyos_lost_found(&self, e: &Value, p: &str) -> Option<Cmd> {
-        if wkg_at(e).as_deref() != Some(p)
-            || e.at(&["wkg", "root_lost_found"]) != Some(&Value::Bool(false))
-        {
+        if wkg_at(e).as_deref() != Some(p) || !no_lost_found(e) {
             return None;
         }
         Some(
-            Cmd::new(&["sh", "-c", &lost_found_cmd(&format!("{}{p}", self.opts.target))])
-                .why("EasyOS: the working partition's root had no lost+found (the image's ext4 has none); mke2fs's, empty, removed before the restore"),
+            Cmd::new(&["sh", "-c", &lost_found_cmd(&format!("{}{p}", self.opts.target), &lost_found_mark())])
+                .why("EasyOS: the working partition's root had no lost+found (the image's ext4 has none); mke2fs's, empty, removed before the restore, once after this load's format stage made it"),
         )
+    }
+
+    /// The format stage's last command, where `easyos_lost_found` has work:
+    /// the mark that this stage made the working partition's ext4 (FORMAT
+    /// has its mke2fs), so mke2fs's lost+found is the only one there.
+    pub(crate) fn easyos_format_mark(&self, format: &[Cmd]) -> Option<Cmd> {
+        let e = of(&self.layout.v)?;
+        if !no_lost_found(e) {
+            return None;
+        }
+        let node = part(e, "wkg")
+            .and_then(|x| s(x, "device"))
+            .and_then(|d| self.names.dev(&d))?;
+        let made = format.iter().any(|c| {
+            matches!(c.argv.first().map(String::as_str), Some("mke2fs" | "mkfs.ext4"))
+                && c.argv.contains(&node)
+        });
+        made.then(|| {
+            Cmd::new(&["sh", "-c", &format!("mkdir -p {RUN_DIR} && printf '%s\\n' {} > {}", super::shell_quote(&node), super::shell_quote(&lost_found_mark()))])
+                .why("EasyOS: this stage made the working partition's ext4, so the mount stage may remove mke2fs's lost+found (the source had none)")
+        })
     }
 
     /// The FAT's mount options for the restore: those of ownership and mode
@@ -563,46 +600,120 @@ mod tests {
         assert_eq!(wkg_dir(of(&bad).unwrap()), None);
     }
 
-    /// mke2fs's lost+found (empty, root's, 0700) removed; anything else
-    /// at that name left and said: one with entries, another mode or
-    /// owner, a symlink; none there, nothing said.
+    /// Runs SCRIPT as root of a user namespace (`unshare -r`: the test's
+    /// own files are 0:0 there), None where there are no user namespaces.
+    #[cfg(target_os = "linux")]
+    fn run_as_ns_root(script: &str) -> Option<(bool, String, String)> {
+        let ok = std::process::Command::new("unshare")
+            .args(["-r", "true"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            return None;
+        }
+        let o = std::process::Command::new("unshare")
+            .args(["-r", "sh", "-c", script])
+            .output()
+            .unwrap();
+        Some((
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ))
+    }
+
+    /// mke2fs's lost+found (empty, root's, 0700) removed while the format
+    /// stage's mark is there, the mark consumed; anything else at that
+    /// name left and said: one with entries, another mode, a symlink; none
+    /// there, nothing said.  Run as root of a user namespace (or as root),
+    /// so the removal itself runs; skipped where neither is to be had.
     #[test]
     #[cfg(target_os = "linux")]
     fn lost_found_only_mke2fs_empty_one() {
         use std::os::unix::fs::PermissionsExt;
         let t = crate::testutil::Tree::new("easyos-lf");
-        let root = crate::sys::euid() == 0;
         let at = |n: &str| t.p(n).to_string_lossy().into_owned();
         let mk = |n: &str, mode: u32| {
             t.dir(&format!("{n}/lost+found"));
             std::fs::set_permissions(t.p(&format!("{n}/lost+found")), std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        // As mke2fs makes it.
+        let as_root = |script: &str| {
+            if crate::sys::euid() == 0 {
+                Some(run(script))
+            } else {
+                run_as_ns_root(script)
+            }
+        };
+        let mark = at("/mark");
+        let with_mark = |d: &str| {
+            t.file("/mark", "/dev/vdb2\n");
+            lost_found_cmd(&at(d), &mark)
+        };
+        // As mke2fs makes it: removed, the mark consumed.
         mk("/a", 0o700);
-        let (ok, _, err) = run(&lost_found_cmd(&at("/a")));
-        assert!(ok, "{err}");
-        // Root's own: removed; anyone else's (the test as a user) left.
-        assert_eq!(t.p("/a/lost+found").exists(), !root, "{err}");
-        assert_eq!(err.contains("left"), !root, "{err}");
+        let Some((ok, _, err)) = as_root(&with_mark("/a")) else {
+            eprintln!("no user namespaces here: lost_found_only_mke2fs_empty_one skipped");
+            return;
+        };
+        assert!(ok && err.is_empty(), "{err}");
+        assert!(!t.p("/a/lost+found").exists() && t.p("/a").is_dir());
+        assert!(!t.p("/mark").exists());
         // With an entry, or of another mode: left.
         mk("/b", 0o700);
         t.file("/b/lost+found/#12", "x");
         mk("/c", 0o755);
         for d in ["/b", "/c"] {
-            let (ok, _, err) = run(&lost_found_cmd(&at(d)));
+            let (ok, _, err) = as_root(&with_mark(d)).unwrap();
             assert!(ok && err.contains("isn't mke2fs's empty lost+found: left"), "{d}: {err}");
             assert!(t.p(&format!("{d}/lost+found")).exists());
         }
         // A symlink: left, its target too.
         t.dir("/e/tgt");
+        std::fs::set_permissions(t.p("/e/tgt"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(t.p("/e/tgt"), t.p("/e/lost+found")).unwrap();
-        let (_, _, err) = run(&lost_found_cmd(&at("/e")));
+        let (_, _, err) = as_root(&with_mark("/e")).unwrap();
         assert!(err.contains("left") && t.p("/e/lost+found").is_symlink() && t.p("/e/tgt").exists(), "{err}");
         // None: nothing said.
         t.dir("/f");
-        let (ok, _, err) = run(&lost_found_cmd(&at("/f")));
+        let (ok, _, err) = as_root(&with_mark("/f")).unwrap();
         assert!(ok && err.is_empty(), "{err}");
         // A name with a quote in it is quoted.
-        assert!(lost_found_cmd("/mnt/x'y").contains(&super::super::shell_quote("/mnt/x'y/lost+found")));
+        assert!(lost_found_cmd("/mnt/x'y", "/run/m").contains(&super::super::shell_quote("/mnt/x'y/lost+found")));
+    }
+
+    /// The resume sequence: format (the mark), mount (mke2fs's lost+found
+    /// removed, the mark consumed), restore (the snapshot's own empty
+    /// 0:0 0700 lost+found, say), a mount stage run again on a resume:
+    /// the restored one stays.  And a mount stage with no format before it
+    /// (a reboot, a resume) removes nothing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lost_found_resume_keeps_the_restored_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::testutil::Tree::new("easyos-lf-resume");
+        let root = t.p("/wkg").to_string_lossy().into_owned();
+        let mark = t.p("/run/mark").to_string_lossy().into_owned();
+        let lf = t.p("/wkg/lost+found");
+        let mke2fs = || {
+            t.dir("/wkg/lost+found");
+            std::fs::set_permissions(&lf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let ns = |s: &str| {
+            if crate::sys::euid() == 0 { Some(run(s)) } else { run_as_ns_root(s) }
+        };
+        // Format: the file system and the mark.
+        mke2fs();
+        t.file("/run/mark", "/dev/vdb2\n");
+        // Mount: removed, mark gone.
+        let Some((ok, _, err)) = ns(&lost_found_cmd(&root, &mark)) else {
+            eprintln!("no user namespaces here: lost_found_resume_keeps_the_restored_one skipped");
+            return;
+        };
+        assert!(ok && err.is_empty() && !lf.exists() && !t.p("/run/mark").exists(), "{err}");
+        // Restore: the snapshot's own, exactly mke2fs's shape.
+        mke2fs();
+        // A resume's mount stage: left.
+        let (ok, _, err) = ns(&lost_found_cmd(&root, &mark)).unwrap();
+        assert!(ok && err.is_empty() && lf.is_dir(), "{err}");
     }
 }

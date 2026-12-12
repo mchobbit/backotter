@@ -349,6 +349,68 @@ cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
 - **Nothing is typed after GRUB.** SDDM's autologin puts the keyboard in
   Plasma and pearOS's setup window.
 
+## The farm guest (pearos2611)
+
+The user decided (2026-12-12) that this branch adds the Test2 guest itself,
+so HoltTest can back up and restore pearOS on the farm.
+`testvm/make-pearos.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest pearos2611 (rebuild-one.sh's recipe, `--reserve 8 10`; the ISO in
+`/bkoscratch/rebuild-inputs/pearos2611`, the rescue image in
+`/bkoscratch/rebuild-inputs/pearos2611-rescue/rescue-test.img`). It runs
+the rehearsal above in its guest mode: `PEAROS_GUEST=NAME` and
+`PEAROS_GUEST_SETUP=FILE` (the farm's setup script).
+
+- The install goes onto a 32 GiB virtio disk (vda, serial BKOPEARTEST)
+  with OVMF without Secure Boot, and the host name NAME. The fstab module
+  reads vda's rotational flag (1 on the farm), so fstab gets no /tmp line;
+  the guest mode's checks follow the flag. The rest is the layout above.
+- The pearos boot is the disk alone, the passphrase typed at GRUB by
+  console-boot.py. SDDM logs `default` in to Plasma as on the A100, so the
+  first-login `bin_post` runs once (its `post_setup` copy and npm log are
+  in the image). The setup script then runs in adopt's place:
+  - root gets a password (`root-password`; the image's is empty, and SSH
+    stays key-only by the image's own `PermitRootLogin prohibit-password`);
+  - multi-user.target becomes the default, so the later boots start no
+    Plasma autologin and no first-login setup;
+  - `console=ttyS0,115200n8 console=tty0` goes after the installer's
+    `GRUB_CMDLINE_LINUX_DEFAULT` words, then `grub-mkconfig`. The kernel's
+    messages reach the serial log, and tty0, the last `console=`, stays
+    /dev/console. The encrypt hook asks nothing while the key file's slot is
+    there; if a restore lost it, the hook would ask on the screen, where
+    nothing types, and the boot fails rather than being typed past
+    (8da7317e's case).
+  No drive or nodrive boot; the run prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, types the passphrase at GRUB's prompt on the serial console
+  (OVMF's console, as in the rehearsal) and checks it over SSH
+  (`check-boot.txt`): no failed unit but bootsound.service, the command
+  line, ext4 on luks-<UUID>, LUKS1 with two key slots (one the key file),
+  crypttab, mkinitcpio.conf, the NVRAM entry booted, and no prompt after
+  GRUB's on the serial log. Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+Everything else stays stock: `default`/`pearos` with NOPASSWD sudo,
+sshd's password logins (the guest is only on QEMU's user network), tty1's
+root autologin, and the live session's units (reflector rewrites the
+mirrorlist at boot, cloud-init, choose-mirror).
+
+The guest dir holds `pearos2611.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key), `uefi-vars.fd` and
+`vm-run-options`: `--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096`.
+No `--disk-serials`: nothing in the install names the disk by its serial
+(fstab and crypttab use UUIDs, and GRUB's image uses `cryptomount -u`).
+
+Test2 registers it as a held guest (`testvm/test2/holds.json`). It is a
+GuestTest2 guest (pacman, S-pac/L-grub/K-pac, `established` false) and a
+HoltTest2 source of family A (`holt/spec.json`: linux, uefi,
+nvboot-efivars.sh and console-boot.py; ht1.sh finds `console-passphrase`
+and types it at the source's and the restored disk's GRUB). The
+holttest1all batch's h1all line has it too. Its estimates and its
+ram-sizes.tsv row (D 19) are omarchy's until measured. To release it:
+build it on Chopin, publish it (vm-store), run its first HoltTest2 cell with
+`T2_UNHOLD=pearos2611`, add its corpus dump (`holt/tests/corpus/README.md`,
+Adding a source), then delete its holds.json line.
+
 ## Real run (the Thinkpad)
 
 **Done 2026-12-12, from Bigfoot (linux-og), attended.** Result: the
@@ -466,4 +528,5 @@ attended, as with Manjaro.
   fsmeta/judge comparison of old and new bko-holt stand in for it.
 - **A Test2 guest and its spec.json entries:** wanted (user, 2026-12-12),
   built and registered from this branch (`os/pearos`, on Bigfoot), not
-  handed to the Mac.
+  handed to the Mac. The builder and the registration are done (held);
+  the build, the publish and the first cell are not ("The farm guest").

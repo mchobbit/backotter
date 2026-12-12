@@ -7,7 +7,9 @@ A100 from the rescue stick. It lays the disk out the way the ISO's own
 installer does when a person picks "Erase disk" and "Encrypt system". That
 installer is Calamares 3.4.2 with MocaccinoOS's own `mocaccino` module. The
 result is a stock installer-made system for BackShot1.
-`mocaccino-bootstrap-qemu.sh` rehearses the install and bs1-adopt in QEMU.
+`mocaccino-bootstrap-qemu.sh` rehearses the install and bs1-adopt in QEMU,
+and with TOOLS_DIR BackShot1's backup and bko-holt restore of it
+("The restore round").
 Unit tests are in `testvm/test2/tests/test_mocaccino_bootstrap.py`.
 
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
@@ -285,8 +287,13 @@ What the earlier runs found, each fixed and committed:
   (8876102f, all rehearsals).
 
 ```
-mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
+mocaccino-bootstrap-qemu.sh TEST_IMG ISO [TOOLS_DIR] WORK_DIR [PORT]
 ```
+
+Without TOOLS_DIR (the form the four runs above used) it makes the three
+boots below. With it, the restore round follows them (see "The restore
+round" below). TOOLS_DIR is the third argument when a fifth follows, or
+when a fourth follows that isn't a port number.
 
 It runs on a KVM host from `testvm/pick-host --reserve 8 12 --guest …`, in
 `/mnt/bko-ram`, under `cmp-run.sh --reserve 8 12` with
@@ -337,6 +344,144 @@ It makes three boots:
   - The passphrase must be in no file under /etc, /root, /var/log or /boot.
 
 There is no drive-only boot: family A unlocks nothing from the drive.
+
+### The restore round (QEMU, before the A100)
+
+**Added 2026-12-12, not run yet.** No farm guest has this layout (see
+"bko-holt" below), so the user chose to test MocaccinoOS's own bko-holt
+restore in QEMU first. With TOOLS_DIR, after the three boots, the
+rehearsal hands the installed disk to `backshot1/bs1-qemu.py`, the way
+`alma-bootstrap-qemu.sh` does:
+
+- **GUEST_DIR** is `WORK_DIR/bs1-guest`: a link to the NVMe qcow2, the
+  rehearsal's client key, the NVRAM the boots left (`uefi-vars.fd`), the
+  passphrase as `console-passphrase`, and `vm-run-options` `--uefi
+  --no-secure-boot`. Its WORK_DIR is `DISK_DIR/bs1`; the round refuses to
+  start without `DISK_DIR`, so its disks never land in the RAM disk. Its port is
+  `BS1_PORT` (default 3096, no rehearsal's default), checked free first.
+- **bs1-qemu.py** runs `--luks-typed --luks-monitor --luks-grub
+  --source-probe WORK_DIR/source-probe.sh`. `--luks-grub` and
+  `--source-probe` are new; other guests run as before without them:
+  - `--luks-grub`: GRUB's prompt is answered on the serial console
+    (console-boot.py). With `--luks-monitor`, the keyboard typer starts
+    only once GRUB's console says `Slot N opened`, for the initramfs
+    behind Plymouth, as this rehearsal's own typed boots do. The source's
+    first boot and the restored boots wait 900 s for SSH, not 420.
+  - `--source-probe FILE`: a script run as root on the source before
+    `bs1-backup --preflight` and after bs1-backup. Its lines go into the log
+    as `probe before:` and `probe after:`.
+- **What bs1-qemu.py does with family A.** It runs bs1-adopt,
+  `bs1-backup --preflight`, bs1-backup, then the rescue's `bs1-restore`
+  onto the same disk and `bs1-verify`, directly over SSH. backshot1's cycle
+  is not involved, so its refusal of an attended record ("restore it by
+  hand") is unchanged. The preflight's `UNLOCK=attended` makes the restored
+  boot typed (`--luks-typed`). bs1-restore passes the drive's passphrase to
+  load as `--key-file`, so the plan keeps that keyslot and adds
+  `/crypto_keyfile.bin` beside it (no temporary key).
+
+Then the rehearsal checks bs1-qemu.py's log:
+
+- bs1-qemu.py passed; its bs1-adopt said `(LUKS: A)`; the preflight said
+  `UNLOCK=attended`; bs1-verify's `files compared:` line, and no
+  `unexpected` count above 0; GRUB asked on `console-restored1.log`.
+- luet's database (`/var/luet/db/luet.db`): the same sha256 and mtime
+  before the preflight and after bs1-backup. No `/run/bko-holt/luet-db.*`
+  left after bs1-backup.
+- The passphrase is in none of bs1-qemu.py's logs.
+
+Then one more boot, **restored-check**: the restored disk and bs1's drive,
+on the NVRAM the run left, with bs1-qemu.py's firmware (OVMF without
+Secure Boot). GRUB is answered on the console, and nothing is typed on the
+keyboard. If root's SSH doesn't answer within 420 s of `Slot N opened`, the
+screen is dumped and the keyboard types. Whether the initramfs asked goes
+in `restored-check-facts.txt` and the log. It is recorded, not checked
+(the open question under "Not settled"). Then it checks:
+
+- / on `luks-<UUID>`, the source's UUID, and `rd.luks.uuid=` on the
+  command line;
+- `cryptsetup luksDump`: LUKS1, two key slots enabled. The passphrase opens
+  the volume (`--test-passphrase`, on stdin), and so does
+  `/crypto_keyfile.bin`;
+- /boot's `initramfs-*` have the source's names (no new image) and are each
+  newer than the source's (remade). Each has dracut's `crypt`, no
+  `systemd`, `etc/crypttab` and `crypto_keyfile.bin` (lsinitrd);
+- `/boot/Initrd` and `/boot/bzImage` are the source's links;
+- `/etc/dracut.conf.d` has no `zz-bko-holt-keep.conf`, and its mtime is the
+  source's (as the probe read it before the preflight);
+- the passphrase is in no file of /etc, /root, /var/log or /boot;
+- from bs1's drive: the run's `layout.json` has
+  `boot.initramfs.dracut_key.opens` true for the root's UUID and
+  `boot.packages` filled. The newest attempt's `plan.txt` has no problems,
+  and its boot stage has, in order: the key file's `luksAddKey`,
+  `MOCACCINO_DRACUT` (`mocaccino-dracut --rebuild-all`, given
+  `/etc/crypttab /crypto_keyfile.bin`), `grub-install
+  --bootloader-id=Mocaccino_Linux`, the fallback's `cp`, `grub-mkconfig`,
+  and efibootmgr's `Mocaccino_Linux` entry. No command has `--force`.
+
+This covers the plan, keyslot, initramfs and boot items of "What HoltTest
+and the judge comparison must show", on a real MocaccinoOS install. It
+replaces neither the fsmeta/judge comparison on the other guests nor the
+user's approval.
+
+**TOOLS_DIR**: bko-holt from this branch, and rustic-bko. The rehearsal
+refuses a bko-holt without `mocaccino-dracut --rebuild-all` in it, which
+holt-bin's promoted build lacks. Build it on the amd64 host from the
+branch's copy in `~/backotter-work/mocaccino-wt` (rsynced there, never
+sync-hosts). Use `build-holt.sh linux`, as holt-bin's builds are made:
+static, `+crt-static`, rustup's Rust 1.94.1. The build's target/ goes in
+the RAM disk under a reservation:
+
+```
+# where the worktree is (~/git/backotter-os-mocaccino), at os/mocaccino's head:
+rsync -a --delete --exclude target --exclude .git ~/git/backotter-os-mocaccino/ m@chopin.local:backotter-work/mocaccino-wt/
+# on chopin, as m:
+mkdir -p /mnt/bko-ram/mocaccino-wt/holt-build /bkoscratch/mocaccino-wt/tools
+cd /mnt/bko-ram && WEAR_TAG=mocaccino:build-holt ~/backotter-work/cmp-run.sh --reserve 3 4 \
+  env TMPDIR=/mnt/bko-ram/mocaccino-wt/holt-build HOLT_SRC=$HOME/backotter-work/mocaccino-wt/holt \
+  HOLT_OUT=/bkoscratch/mocaccino-wt/tools HOLT_LOGS=/bkoscratch/mocaccino-wt/build-holt \
+  $HOME/backotter-work/mocaccino-wt/testvm/holttest1d/build-holt.sh linux
+rm -rf /mnt/bko-ram/mocaccino-wt/holt-build
+cp ~/backotter-work/bko-bin/linux/rustic-bko /bkoscratch/mocaccino-wt/tools/
+```
+
+Then the rehearsal, with the restore round:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=mocaccino:rehearse DISK_DIR=/bkoscratch/mocaccino-wt/disk \
+  ~/backotter-work/cmp-run.sh --reserve 8 12 ~/backotter-work/mocaccino-wt/testvm/realworld/mocaccino-bootstrap-qemu.sh \
+  /bkoscratch/mocaccino-wt/img/backotter-live-linux-dev.20261209.f5c0310-amd64.img \
+  /bkoscratch/mocaccino-wt/iso/MocaccinoOS-KDE-0.20261201.iso \
+  /bkoscratch/mocaccino-wt/tools /mnt/bko-ram/mocaccino-wt
+```
+
+**The reserve stays `8 12`.** These are estimates, since the round hasn't
+run:
+
+- Memory: bs1-qemu.py's guests have 6 GiB and this script's 8 GiB. They
+  run one at a time, so the peak is still one 8 GiB QEMU and its overhead.
+- RAM disk (WORK_DIR): the round adds only logs, keys, screendumps,
+  the NVRAM copy and bs1-qemu.py's log.
+- `DISK_DIR` (`/bkoscratch`, not reserved): bs1-qemu.py's WORK_DIR `bs1/`
+  adds about 15–20 GiB:
+  - the rescue image's copy (1.2 GiB) and its overlay;
+  - the restored disk's overlay, about the install's used size, since the
+    restore writes it all again (a KDE install from a 2.6 GiB ISO: about
+    7–9 GiB);
+  - the drive, a 40G sparse raw with ext4 and its overlay holding the
+    rustic repository (compressed: about 4–6 GiB).
+
+  With the first 40G qcow2 (about 7–9 GiB), that is about 25–30 GiB at the
+  peak. Chopin's /bkoscratch had 257 GiB free on 2026-12-12. Nothing in
+  `bs1/` is deleted by the script: remove `DISK_DIR` after a pass. A
+  failure's state is already on /bkoscratch.
+- Time: the round adds the backup and the restore of about 8 GiB, four
+  more boots (bs1-qemu.py's source, rescue and restored boots, then
+  restored-check), and GRUB's slow unlock at each typed boot. Expect about
+  45–75 minutes more.
+
+New dirs (`/bkoscratch/mocaccino-wt/{disk,tools,build-holt}` and
+`/mnt/bko-ram/mocaccino-wt/holt-build`) fall under janitor-rules.tsv's
+`/bkoscratch/*-wt` and `/mnt/bko-ram/mocaccino-wt` rows.
 
 ## Real run (the Thinkpad)
 
@@ -621,6 +766,8 @@ adversarial review (see "Review fixes"). Unit tests only so far
   systemd, with crypttab's key field `none` and no `rd.luks.key=`, likely
   asks for the passphrase. The key file would then sit in the image
   unused. The rehearsal could not tell (the typer types blind). The
+  restore round's restored-check boot types nothing on the keyboard at
+  first, so it records the answer (not a check). The
   keyslot is restored either way, since the source had it.
 - **An image with no kernel beside it** isn't checked (mocaccino-dracut
   ignores it too).

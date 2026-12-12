@@ -11,8 +11,10 @@ files, dracutlukscfg's file, the users module's /etc/hosts, the kernel's
 name as mocaccino-dracut reads it, settings.conf's exec sequence, the
 passphrase file's shape.  The rehearsal: what it stages (`backshot1
 stage`'s scripts), its three boots, family A (attended) as bs1-luks and
-backshot1 have it.  No root, no disk: the script stops at its root check.
-Runs on bash 3.2."""
+backshot1 have it; with TOOLS_DIR its restore round (bs1-qemu.py
+--luks-grub --source-probe, then restored-check): the arguments, its
+checks' helpers on samples of the dump, the plan and the probe.  No root,
+no disk: the script stops at its root check.  Runs on bash 3.2."""
 
 import os
 import re
@@ -683,7 +685,7 @@ class Scripts(unittest.TestCase):
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+        self.assertIn("usage: mocaccino-bootstrap-qemu.sh TEST_IMG ISO [TOOLS_DIR] WORK_DIR [PORT]", r.stderr)
 
     def test_qemu_drive_layout(self):
         self.assertIn("P=$B/backshot1/mocaccino", QTEXT)
@@ -874,7 +876,8 @@ class RehearsalBs1(unittest.TestCase):
             self.assertIn(want, QTEXT)
         # No drive-only boot: family A unlocks nothing from the drive.
         self.assertNotIn("UNLOCK=drive", QTEXT)
-        self.assertEqual(len(re.findall(r"^\s*vm \S+", QTEXT, re.M)), 3)
+        # The three, and the restore round's restored-check (TOOLS_DIR).
+        self.assertEqual(re.findall(r"^\s*vm (\S+)", QTEXT, re.M), ["rescue", "mocaccino", "mocaccino-nodrive", "restored-check"])
         for f in ("console-boot.py", "omarchy/type-luks-passphrase.py"):
             self.assertTrue((TESTVM / f).is_file(), f)
 
@@ -922,9 +925,10 @@ class RehearsalBs1(unittest.TestCase):
             exe(b / "python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
             exe(b / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' qemu \"$@\" >{log}\n")
             head = re.search(r"^SERIAL=BKOMOCTEST.*?^KD=.*?\n", QTEXT, re.M | re.S).group(0)
-            for args, wrapped in (("mocaccino drive typed", True), ("rescue rescue", False), ("mocaccino-nodrive - typed", True)):
+            for args, wrapped in (("mocaccino drive typed", True), ("rescue rescue", False), ("mocaccino-nodrive - typed", True),
+                                  ("restored-check restored typed", True)):
                 log.unlink(missing_ok=True)
-                r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=2993 INTERNAL=/i.qcow2 HERE=/h PASS=/p\n"
+                r = subprocess.run([BASH, "-c", f"set -euo pipefail\nW={t} OVMF=/o PORT=2993 INTERNAL=/i.qcow2 HERE=/h PASS=/p RD=/rd\n"
                                     f"{head}{function('vm', QTEXT)}vm {args}\nwait\n"],
                                    capture_output=True, text=True, timeout=30,
                                    env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
@@ -939,7 +943,222 @@ class RehearsalBs1(unittest.TestCase):
                     self.assertIn(f"file:{t}/console-{name}.log", argv)
                 drives = " ".join(argv)
                 self.assertEqual("usb-storage,bus=usb.0,drive=big" in drives, args.split()[1] in ("drive", "rescue"))
-                self.assertIn("nvme,drive=internal,serial=BKOMOCTEST", drives)
+                if args.split()[1] == "restored":
+                    # bs1-qemu.py's restored disk, drive, NVRAM and firmware
+                    # (rw1a: no Secure Boot code, no SMM).
+                    self.assertIn("file=/rd/internal.qcow2", drives)
+                    self.assertIn("nvme,drive=internal,serial=BKOINTERNAL", drives)
+                    self.assertIn("file=/rd/drive.qcow2", drives)
+                    self.assertIn("usb-storage,bus=usb.0,drive=bs1drive,serial=BKOBACKUPA", drives)
+                    self.assertIn("if=pflash,format=raw,unit=1,file=/rd/vars.fd", drives)
+                    self.assertIn("file=/o/OVMF_CODE_4M.fd", drives)
+                    self.assertNotIn("secboot", drives)
+                    self.assertEqual(argv[argv.index("-machine") + 1], "q35")
+                else:
+                    self.assertIn("nvme,drive=internal,serial=BKOMOCTEST", drives)
+                    self.assertIn(f"if=pflash,format=raw,unit=1,file={t}/vars.fd", drives)
+                    self.assertIn("file=/o/OVMF_CODE_4M.secboot.fd", drives)
+
+
+
+# A plan's boot stage as bko-holt load prints it for this install with
+# bs1-restore's --key-file (holt/src/scenarios/mocaccino.rs's lines; the
+# script elided).
+PLAN = """# bko-holt load plan for /mnt/bs1-backup/backshot1/runs/r/layout.json
+#
+# Disks:
+#   nvme0n1 -> /dev/nvme0n1
+
+# ---- assemble ----
+cryptsetup luksFormat --type luks1 --uuid=UUID --key-file=/mnt/bs1-backup/backshot1/keys/disk-passphrase /dev/nvme0n1p2
+
+# ---- boot ----
+# luks-UUID: the restored key file /crypto_keyfile.bin (dracut's install_items, which carries it into the initramfs), a keyslot beside --key-file's
+cryptsetup luksAddKey --key-file=/mnt/bs1-backup/backshot1/keys/disk-passphrase /dev/nvme0n1p2 /mnt/bko-target/crypto_keyfile.bin
+# MocaccinoOS: /boot/initramfs-vanilla-x86_64-6.18.65-mocaccino remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one)
+chroot /mnt/bko-target sh -c 'd=/etc/dracut.conf.d; mocaccino-dracut --rebuild-all </dev/null; s=$?' sh /etc/crypttab /crypto_keyfile.bin
+chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Mocaccino_Linux --no-nvram
+# the fallback loader, EFI/boot/bootx64.efi, a copy of GRUB on the source, renewed with it
+cp /mnt/bko-target/boot/efi/EFI/Mocaccino_Linux/grubx64.efi /mnt/bko-target/boot/efi/EFI/boot/bootx64.efi
+GRUB_DISABLE_OS_PROBER=true chroot /mnt/bko-target grub-mkconfig -o /boot/grub/grub.cfg
+efibootmgr --quiet --create --disk /dev/nvme0n1 --part 1 --label Mocaccino_Linux --loader '\\EFI\\Mocaccino_Linux\\grubx64.efi'
+
+# ---- close ----
+umount -R /mnt/bko-target
+
+# Nothing was written."""
+
+PROBE_BEFORE = """luetdb /var/luet/db/luet.db 1f2e3d 2026-12-12_10:00:00.123456789_+0000
+luetcopies 
+initramfs initramfs-vanilla-x86_64-6.18.65-mocaccino 1765533600
+link Initrd initramfs-vanilla-x86_64-6.18.65-mocaccino
+link bzImage kernel-vanilla-x86_64-6.18.65-mocaccino
+dracutconfd 2026-12-12_09:00:00.000000000_+0000
+keepconf 0
+"""
+
+
+class RehearsalRestoreRound(unittest.TestCase):
+    """The restore round (TOOLS_DIR): its arguments, bs1-qemu.py's flags it
+    needs, and its checks' helpers, run from the script's text on samples."""
+
+    def bash(self, body, **kw):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + body], capture_output=True, text=True, timeout=30, **kw)
+
+    def files(self, **texts):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for name, text in texts.items():
+            Path(d, name).write_text(text)
+        return d
+
+    def test_arguments_old_and_new_forms(self):
+        block = re.search(r"^USAGE=.*?^PORT=.*?\n", QTEXT, re.M | re.S).group(0)
+        for args, want in (("img iso /w", "TOOLS= W=/w PORT=2996"),
+                           ("img iso /w 3001", "TOOLS= W=/w PORT=3001"),
+                           ("img iso /t /w", "TOOLS=/t W=/w PORT=2996"),
+                           ("img iso /t /w 3001", "TOOLS=/t W=/w PORT=3001")):
+            r = self.bash(f"set -- {args}\n{block}echo \"TOOLS=$TOOLS W=$W PORT=$PORT\"")
+            self.assertEqual(r.stdout.strip(), want, args + r.stderr)
+        r = self.bash(f"set -- a b c d e f\n{block}echo ran")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("[TOOLS_DIR] WORK_DIR", r.stderr)
+
+    def test_tools_dir_must_hold_this_branchs_bko_holt(self):
+        d = self.files(img="x", iso="x")
+        tools = Path(d, "tools")
+        tools.mkdir()
+        exe(tools / "rustic-bko", "#!/bin/sh\necho rustic-bko 0\n")
+        for body, want in (("#!/bin/sh\necho bko-holt 0\n", "has no MocaccinoOS initramfs step"),):
+            exe(tools / "bko-holt", body)
+            r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", str(tools), f"{d}/w"],
+                               capture_output=True, text=True, timeout=30, env={**os.environ, "DISK_DIR": f"{d}/disk"})
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(want, r.stderr)
+            self.assertFalse(Path(d, "w", "keys").exists(), "refused before anything is made")
+        r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", f"{d}/nosuch", f"{d}/w"], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "DISK_DIR": f"{d}/disk"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no TOOLS_DIR", r.stderr)
+        # bs1-qemu.py's disks never in WORK_DIR (the RAM disk).
+        env = {k: v for k, v in os.environ.items() if k != "DISK_DIR"}
+        r = subprocess.run([BASH, str(QEMU), f"{d}/img", f"{d}/iso", str(tools), f"{d}/w"], capture_output=True, text=True, timeout=30, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("needs DISK_DIR", r.stderr)
+        # The refusal reads what os/mocaccino's binary has: its step's text.
+        self.assertIn('"mocaccino-dracut --rebuild-all </dev/null; s=$?; "',
+                      (TESTVM.parent / "holt" / "src" / "load" / "commands.rs").read_text())
+
+    def test_bs1_qemu_call(self):
+        self.assertIn('python3 "$HERE/backshot1/bs1-qemu.py" "$IMG" "$G" "$TOOLS" "$RD" --port "$BS1_PORT" --luks-typed --luks-monitor --luks-grub \\\n'
+                      '        --source-probe "$W/source-probe.sh"', QTEXT)
+        for want in ('ln -s "$INTERNAL" "$G/mocaccino.qcow2"', 'cp "$W/vars.fd" "$G/uefi-vars.fd"', 'cp "$PASS" "$G/console-passphrase"',
+                     'echo "--uefi --no-secure-boot" >"$G/vm-run-options"', "RD=$D/bs1", "BS1_PORT=${BS1_PORT:-3096}",
+                     "grep -qx '  (LUKS: A)'", "grep -qx 'UNLOCK=attended'", '"$RD/console-restored1.log"'):
+            self.assertIn(want, QTEXT)
+        port = re.search(r"^BS1_PORT=\$\{BS1_PORT:-(\d+)\}", QTEXT, re.M).group(1)
+        for other in (TESTVM / "realworld").glob("*-bootstrap-qemu.sh"):
+            self.assertNotRegex(other.read_text(), rf"PORT=\$\{{\d:-{port}\}}", other.name)
+
+    def test_bs1_qemu_luks_grub_and_source_probe(self):
+        q = (BS1 / "bs1-qemu.py").read_text()
+        for flag in ('"--luks-grub"', '"--source-probe"'):
+            self.assertIn(flag, q)
+        self.assertIn('source_probe("before")\n    rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")', q)
+        self.assertIn('source_probe("after")\n    root.run("umount /mnt/bs1-backup; " + POWEROFF)', q)
+        self.assertIn('print(f"probe {when}: {ln}", flush=True)', q)
+        # The keyboard waits for GRUB's console to say a key slot opened.
+        m = re.search(r"^AFTER_GRUB = \((.*?)\)\n", q, re.M | re.S)
+        code = "".join(eval(x) for x in re.findall(r"r'[^']*'|r\"\"\".*?\"\"\"", m.group(1), re.S))  # noqa: S307 (our own literals)
+        d = self.files(log="GRUB\r\nSlot 1 opened\r\n", empty="nothing yet")
+        r = subprocess.run(["sh", "-c", code, "sh", f"{d}/log", "echo", "typed"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.stdout, "typed\n")
+        p = subprocess.Popen(["sh", "-c", code, "sh", f"{d}/empty", "echo", "typed"], stdout=subprocess.PIPE, text=True)
+        time.sleep(3)
+        self.assertIsNone(p.poll(), "it waits while GRUB hasn't opened a key slot")
+        with open(f"{d}/empty", "a") as f:
+            f.write("\nSlot 0 opened\n")
+        self.assertEqual(p.communicate(timeout=10)[0], "typed\n")
+
+    def test_source_probe_is_plain_sh(self):
+        probe = re.search(r"^SOURCE_PROBE='([^']*)'$", QTEXT, re.M).group(1)
+        r = subprocess.run(["sh", "-n"], input=probe, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        keys = {ln.split()[0] for ln in probe.splitlines() if "echo \"" in ln for ln in [ln[ln.index('echo "') + 6:]]}
+        self.assertEqual(keys, {"luetdb", "luetcopies", "initramfs", "link", "dracutconfd", "keepconf"})
+
+    def helpers(self, *names):
+        return "".join(function(n, QTEXT) for n in names)
+
+    def test_same_and_remade(self):
+        newer = PROBE_BEFORE.replace("1765533600", "1765540000")
+        d = self.files(before=PROBE_BEFORE, after=PROBE_BEFORE, restored=newer,
+                       touched=PROBE_BEFORE.replace("1f2e3d", "999999"), copies=PROBE_BEFORE.replace("luetcopies ", "luetcopies /run/bko-holt/luet-db.42 "),
+                       old=PROBE_BEFORE, extra=newer + "initramfs initramfs-6.18.65-mocaccino.img 1765540000\n",
+                       nolink=newer.replace("link Initrd initramfs-vanilla-x86_64-6.18.65-mocaccino", "link Initrd -"),
+                       empty="")
+        h = self.helpers("fields", "same", "remade")
+
+        def ok(call):
+            return self.bash(h + call).returncode == 0
+        self.assertTrue(ok(f"same luetdb {d}/before {d}/after"))
+        self.assertFalse(ok(f"same luetdb {d}/before {d}/touched"))
+        self.assertFalse(ok(f"same luetdb {d}/empty {d}/empty"), "no database read is no proof")
+        self.assertEqual(self.bash(h + f"fields luetcopies {d}/after").stdout.strip(), "")
+        self.assertEqual(self.bash(h + f"fields luetcopies {d}/copies").stdout.strip(), "/run/bko-holt/luet-db.42")
+        self.assertTrue(ok(f"remade {d}/before {d}/restored"))
+        self.assertFalse(ok(f"remade {d}/before {d}/old"), "not remade: the same mtime")
+        self.assertFalse(ok(f"remade {d}/before {d}/extra"), "a new image")
+        self.assertFalse(ok(f"remade {d}/empty {d}/restored"))
+        self.assertTrue(ok(f"same link {d}/before {d}/restored"))
+        self.assertFalse(ok(f"same link {d}/before {d}/nolink"))
+        self.assertTrue(ok(f"same dracutconfd {d}/before {d}/restored"))
+        # The round's own check of the copies: a line, and nothing on it.
+        self.assertIn("! grep -q '^luetcopies .*[^ ]'", QTEXT)
+
+    def test_dump_checks(self):
+        import json
+        u = UUID
+        good = {"boot": {"packages": {"dracut": "112+1", "grub": "2.12+5"},
+                         "initramfs": {"generator": "dracut", "dracut_key": {"file": "/crypto_keyfile.bin", "present": True,
+                                                                             "luks_uuid": [u], "opens": {u: True}}}}}
+        d = self.files(good=json.dumps(good),
+                       no=json.dumps({**good, "boot": {**good["boot"], "initramfs": {"dracut_key": {"opens": {u: False}}}}}),
+                       older=json.dumps({"boot": {"packages": {}, "initramfs": {"dracut_key": {"present": True}}}}),
+                       bad="not json")
+        h = self.helpers("dracut_key_opens", "packages_filled")
+        self.assertEqual(self.bash(h + f"dracut_key_opens {d}/good {u}").returncode, 0)
+        for f in ("no", "older", "bad"):
+            self.assertNotEqual(self.bash(h + f"dracut_key_opens {d}/{f} {u}").returncode, 0, f)
+        self.assertNotEqual(self.bash(h + f"dracut_key_opens {d}/good 00000000-0000-0000-0000-000000000000").returncode, 0)
+        self.assertEqual(self.bash(h + f"packages_filled {d}/good").returncode, 0)
+        self.assertNotEqual(self.bash(h + f"packages_filled {d}/older").returncode, 0)
+
+    def test_plan_boot_in_order(self):
+        lines = PLAN.splitlines()
+
+        def run(text):
+            d = self.files(plan=text)
+            return self.bash(self.helpers("boot_stage", "plan_boot_in_order") + f"plan_boot_in_order {d}/plan")
+        r = run(PLAN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"^luksAddKey 2, mocaccino-dracut 4, grub-install 5, cp 7, grub-mkconfig 8, efibootmgr 9$")
+        i = {k: next(n for n, ln in enumerate(lines) if k in ln and not ln.startswith("#"))
+             for k in ("luksAddKey", "mocaccino-dracut", "grub-install", "cp ", "grub-mkconfig", "efibootmgr")}
+        # Each one missing, or out of order, fails; so does --force anywhere.
+        for k, n in i.items():
+            self.assertNotEqual(run("\n".join(lines[:n] + lines[n + 1:])).returncode, 0, f"without {k}")
+        swapped = list(lines)
+        swapped[i["grub-install"]], swapped[i["mocaccino-dracut"]] = swapped[i["mocaccino-dracut"]], swapped[i["grub-install"]]
+        self.assertNotEqual(run("\n".join(swapped)).returncode, 0, "grub-install before the initramfs")
+        self.assertNotEqual(run(PLAN.replace("--no-nvram", "--no-nvram --force")).returncode, 0)
+        self.assertNotEqual(run(PLAN.replace("--rebuild-all </dev/null", "--rebuild-all --force </dev/null")).returncode, 0)
+        self.assertNotEqual(run(PLAN.replace("--bootloader-id=Mocaccino_Linux", "--bootloader-id=Mocaccino")).returncode, 0)
+        # A comment that names --force is no command.
+        self.assertEqual(run(PLAN.replace("# MocaccinoOS:", "# MocaccinoOS (no --force):")).returncode, 0)
+        # Only the boot stage counts: the same lines in another stage don't.
+        moved = PLAN.replace("# ---- boot ----", "# ---- mount ----")
+        self.assertNotEqual(run(moved).returncode, 0)
 
 
 if __name__ == "__main__":

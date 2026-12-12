@@ -414,7 +414,7 @@ replace the ram-sizes.tsv estimate.
   (argon2id, the key slot and the volume key kept) would be kaos.rs's
   counterpart, if the run shows a need.
 
-### HoltTest1 result (2026-12-12, waiting for the user's approval)
+### HoltTest1 result (2026-12-12, approved by the user)
 
 The guest was built on cinqcent (`~/backotter-work/vms/alma`, from eaeb9d9d;
 not in the vm-store): the passphrase-typed boot passed every rehearsal check.
@@ -434,6 +434,7 @@ not in the vm-store): the passphrase-typed boot passed every rehearsal check.
   creation host, time and seqno, the rebuilt initrd's size, the dumps'
   times); `config_flags` and `sequence_id` now match. RAM disk peak 7.0 GiB.
   Records: cinqcent `/bkoscratch/holttest1d/alma2/alma`.
+  The user approved this restore output (fsmeta/judge) on 2026-12-12.
 
 Review notes for later (not blocking): cryptsetup exits 0 when it cannot
 make the flags persistent, so load could check the header after the open;

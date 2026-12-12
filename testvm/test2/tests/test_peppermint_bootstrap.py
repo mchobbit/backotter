@@ -4,9 +4,10 @@ out as its Calamares 3.3.14 does "Erase disk" with "Encrypt system") and its
 QEMU rehearsal: the arguments, the pins, the three fixes the user asked for
 (cryptsetup-initramfs from a checked .deb; GRUB_ENABLE_CRYPTODISK=y and a
 checked grub-install --removable; /crypto_keyfile.bin in a key slot before
-crypttab and the initramfs), the two the install needs besides
-(packages.conf's unknown live-config-systemd; pep-cleanup-tool's sudoers
-name), and the installer's rules as the script's own functions run them
+crypttab and the initramfs), the one the install needs besides
+(pep-cleanup-tool's sudoers name), the packages module's remove as the
+installer runs it (its whole list: apt-get leaves the names the image hasn't
+installed, live-config-systemd too, and exits 0), and the installer's rules as the script's own functions run them
 from its text: the partition table, /etc/fstab and /etc/crypttab to the
 byte as the fstab module's Python formats them, localecfg's locale.gen, the
 keyboard module's files, the displaymanager module's lightdm with autologin
@@ -101,7 +102,7 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
 FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "disk_ssd", "fstab_line",
              "crypttab_line", "fstab_text", "crypttab_text", "grub_enable_cryptodisk", "locale_gen_rewrite",
              "locale_conf_text", "keyboard_default_text", "vconsole_rewrite", "x11_keyboard_text",
-             "lightdm_autologin_off", "hosts_text", "exec_sequence", "known_only", "deb_ok"]
+             "lightdm_autologin_off", "hosts_text", "exec_sequence", "deb_ok"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -211,7 +212,13 @@ class Pins(unittest.TestCase):
         self.assertEqual(rm, ["live-boot", "live-boot-doc", "live-config", "live-config-doc", "live-config-systemd",
                               "live-config-systemd", "live-tools", "live-task-localisation", "live-task-recommended",
                               "calamares-settings-debian", "calamares"])
-        self.assertIn(pinned("PKG_UNKNOWN"), rm)
+        # The names the image has installed (its dpkg status): the remove
+        # purges these; apt-get leaves the rest as not installed.
+        installed = quoted("PKG_INSTALLED").split()
+        self.assertEqual(installed, ["calamares", "live-boot", "live-boot-doc", "live-config", "live-config-doc",
+                                     "live-tools"])
+        self.assertEqual(installed, sorted(installed))
+        self.assertTrue(set(installed) < set(rm))
         self.assertEqual(pinned("INIT_PKG"), "runit-init")
 
     def test_installer_sums(self):
@@ -241,7 +248,7 @@ class Pins(unittest.TestCase):
                 "in_root chmod g-rwx,o-rwx /crypto_keyfile.bin",
                 "live rsync -aHAXSr '--filter=-x trusted.overlay.*' --exclude /proc/ --exclude /sys/ --exclude /dev/ --exclude /run/",
                 "in_root dbus-uuidgen --ensure=/var/lib/dbus/machine-id",
-                "in_root apt-get --purge -q -y remove $rm_list",
+                "in_root apt-get --purge -q -y remove $PKG_REMOVE",
                 "in_root apt-get --purge -q -y autoremove",
                 "in_root apt-get -q -y install",
                 "in_root update-initramfs -k all -c -t",
@@ -381,17 +388,73 @@ class Fix3KeyFile(Base):
         self.assertLess(CODE.index('apt_net "$INIT_PKG"'), CODE.index("in_root update-initramfs -u -k all"))
 
 
-class Change4Packages(Base):
-    def test_known_only(self):
-        out = self.out("k() { [[ $1 != live-config-systemd && $1 != gone ]]; }\n"
-                       "known_only k live-boot live-config-systemd live-config-systemd gone calamares")
-        self.assertEqual(out, "live-boot calamares\n")
-        self.assertEqual(self.out("k() { false; }\nknown_only k a b"), "\n")
+class Packages(Base):
+    """The packages module's remove, as PMApt.remove runs it: the whole list
+    (apt-get says "not installed, so not removed" of the names the image
+    hasn't installed, live-config-systemd too, and exits 0), then autoremove;
+    the run stops if the image has other names of the list installed, if the
+    remove takes anything else, or if apt-get fails."""
 
-    def test_only_the_expected_one_left_out(self):
-        self.assertIn('[[ $left == "$PKG_UNKNOWN" ]] || die', CODE)
-        self.assertIn("rm_list=$(known_only known $PKG_REMOVE)", CODE)
-        self.assertIn('apt-cache show --no-all-versions "$1"', CODE)
+    BLOCK = CODE[CODE.index("before=$(dpkg_state)", CODE.index("# --- packages")):
+                 CODE.index("in_root apt-get --purge -q -y autoremove")]
+    OTHERS = ["bash", "live-config-sysvinit", "sysvinit-core"]
+
+    def run_block(self, before, after, rc=0):
+        w = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, w)
+        Path(w, "state").write_text("".join(f"{p}\n" for p in sorted(before)))
+        Path(w, "after").write_text("".join(f"{p}\n" for p in sorted(after)))
+        stubs = textwrap.dedent(f"""\
+            W={w}
+            PKG_REMOVE="{quoted("PKG_REMOVE")}"
+            PKG_INSTALLED="{quoted("PKG_INSTALLED")}"
+            dpkg_state() {{ LC_ALL=C sort "$W/state"; }}
+            no_daemons() {{ :; }}
+            in_root() {{ echo "$*" >>"$W/calls"; echo "Package 'live-config-systemd' is not installed, so not removed";
+                         cp "$W/after" "$W/state"; return {rc}; }}
+            """)
+        code, out, err = self.sh(stubs + self.BLOCK + 'echo "done: $purged"\n')
+        calls = Path(w, "calls").read_text() if Path(w, "calls").exists() else ""
+        return code, out, err, calls
+
+    def test_the_whole_list_and_only_the_installed_go(self):
+        installed = quoted("PKG_INSTALLED").split()
+        code, out, err, calls = self.run_block(installed + self.OTHERS, self.OTHERS)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(calls, "apt-get --purge -q -y remove " + quoted("PKG_REMOVE") + "\n")
+        self.assertIn("    Package 'live-config-systemd' is not installed, so not removed\n", out)
+        self.assertIn("done: " + " ".join(installed) + "\n", out)
+
+    def test_another_installed_name_stops(self):
+        installed = quoted("PKG_INSTALLED").split() + ["calamares-settings-debian"]
+        code, _, err, calls = self.run_block(installed + self.OTHERS, self.OTHERS)
+        self.assertEqual(code, 1)
+        self.assertIn("the image has \"calamares calamares-settings-debian live-boot", err)
+        self.assertEqual(calls, "")
+
+    def test_a_missing_installed_name_stops(self):
+        installed = quoted("PKG_INSTALLED").split()[1:]
+        code, _, err, _ = self.run_block(installed + self.OTHERS, self.OTHERS)
+        self.assertEqual(code, 1)
+        self.assertIn("of packages.conf's remove list, the image has", err)
+
+    def test_the_remove_taking_more_stops(self):
+        installed = quoted("PKG_INSTALLED").split()
+        code, _, err, _ = self.run_block(installed + self.OTHERS, ["bash"])
+        self.assertEqual(code, 1)
+        self.assertIn("the packages module's remove took \"calamares live-boot", err)
+
+    def test_apt_failing_stops(self):
+        installed = quoted("PKG_INSTALLED").split()
+        code, out, err, _ = self.run_block(installed + self.OTHERS, self.OTHERS, rc=100)
+        self.assertEqual(code, 1)
+        self.assertIn("the packages module's remove failed", err)
+
+    def test_nothing_filtered(self):
+        self.assertNotIn("apt-cache", CODE)
+        self.assertNotIn("PKG_UNKNOWN", TEXT)
+        self.assertLess(CODE.index("in_root apt-get --purge -q -y remove $PKG_REMOVE"),
+                        CODE.index("in_root apt-get --purge -q -y autoremove"))
 
     def test_runit_must_go_in(self):
         self.assertIn('grep -qx "$INIT_PKG" <<<"$after" || die', CODE)
@@ -403,7 +466,7 @@ class Change4Packages(Base):
         self.assertIn('cp -a "$W/apt-lists" "$T/var/lib/apt/lists"', fn)
 
 
-class Change5Sudoers(unittest.TestCase):
+class Change4Sudoers(unittest.TestCase):
     def test_both_names_removed(self):
         block = CODE[CODE.index("# --- pep-cleanup-tool"):CODE.index("# --- packages")]
         self.assertIn("etc/sudoers.d/pep-live", block)

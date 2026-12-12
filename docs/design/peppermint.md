@@ -58,14 +58,33 @@ own `pep-grub-tool` and `pep-cleanup-tool` are replayed too.
   `/root/tester-password` (mode 600). Root stays locked.
 - **displaymanager:** lightdm with the Xfce session and `lightdm-greeter`.
   Every `autologin-user=` line is commented out, the live one too.
-- **packages:** `apt-get --purge remove` of live-* and calamares, then
-  autoremove, then `apt-get install runit-init`, which replaces
-  sysvinit-core.
+- **packages:** `apt-get --purge remove` of packages.conf's whole list,
+  then autoremove, then `apt-get install runit-init`, which replaces
+  sysvinit-core (and live-config-sysvinit with it).
+  - The image has six of the list's names installed: calamares, live-boot,
+    live-boot-doc, live-config, live-config-doc and live-tools. The remove
+    purges those and nothing else. Of the other four, apt-get says "not
+    installed, so not removed" and exits 0. One of them,
+    `live-config-systemd`, is not in Devuan's archive, but apt's cache
+    still knows the name from refractasnapshot-base's Recommends. So
+    neither `apt-cache show` nor `apt-get remove` fails on it.
+  - The script passes the list unchanged. It stops if the image has a
+    different set of the names installed, if the remove takes anything
+    else, or if apt-get fails.
+  - The autoremove then takes about 140 packages: calamares's KDE and Qt
+    libraries, rsync, squashfs-tools, live-boot-initramfs-tools and others.
+    No package the later steps use is among them.
+  - The second rehearsal stopped here. An earlier change 4 had assumed
+    that `apt-get remove` exits 100 on `live-config-systemd`, and kept only
+    the names `apt-cache show` accepted. apt-cache accepted every name, so
+    that check failed. apt run on the image's own state (dpkg status,
+    extended_states, lists, apt.conf.d) shows the remove exits 0, so the
+    installer does not stop there and the change is dropped.
 
 ## The fixes
 
-Fixes 1 to 3 are the user's. Changes 4 and 5 are needed for the install to
-finish and to be clean.
+Fixes 1 to 3 are the user's. Change 4 is needed for the install to be
+clean.
 
 1. **cryptsetup-initramfs.** The ISO lacks it, so the initramfs had no
    cryptroot hook. The script fetches `cryptsetup-initramfs_2.7.5-2_all.deb`
@@ -96,11 +115,7 @@ finish and to be clean.
    `update-initramfs -u -k all` runs again. The script then checks the
    initramfs for `cryptroot/crypttab`, `etc/crypttab`, `crypto_keyfile.bin`
    and cryptsetup, with mode 600. GRUB's is the only prompt.
-4. **packages.conf's remove list** names `live-config-systemd`, which
-   Devuan's archive lacks. `apt-get remove` exits 100 and the installer
-   would stop there. The script removes only the names apt knows, and stops
-   if any other name is unknown.
-5. **pep-cleanup-tool** removes `sudoers.d/pep-live`, but the file is
+4. **pep-cleanup-tool** removes `sudoers.d/pep-live`, but the file is
    `99-pep-live` (`pep-live ALL=(ALL) NOPASSWD:ALL`). The script removes
    that file too.
 
@@ -248,7 +263,12 @@ runs. Backups and restores are attended.
 - **openssh-server's runit service:** the script accepts `/etc/sv/ssh` or
   an `rc2.d` start link (runit's sysv emulation).
 - **runit-init's install with policy-rc.d** and sysvinit-core's removal in
-  a chroot: expected to work, not yet seen.
+  a chroot: expected to work, not yet seen. Simulated on the image's state
+  after the remove and autoremove, apt installs runit-init, runit,
+  runit-helper, getty-run, sysuser-helper and runit-services, and removes
+  sysvinit-core and live-config-sysvinit. sysvinit-core is Priority
+  required but neither Essential nor Protected, so `-y` is enough.
+  openssh-server then installs from the image's lists too.
 - **GRUB's prompt on the serial console**, as for Sparky.
 - **Assumptions:** the greeter is the first `/usr/share/xgreeters` entry
   (`lightdm-greeter`); autologin is off; users.conf's `userGroup` is unused.

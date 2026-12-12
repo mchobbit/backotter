@@ -39,9 +39,9 @@
 # takes "defaults"; /tmp a tmpfs when the root's disk is an SSD (fstab.conf's
 # tmpOptions; the A100's NVMe is one).
 #
-# As shipped this install can't boot (docs/design/peppermint.md), and its
-# packages module stops the installer; this script makes these changes to
-# the installer's sequence, and no others but those listed further down:
+# As shipped this install can't boot (docs/design/peppermint.md); this
+# script makes these changes to the installer's sequence, and no others but
+# those listed further down:
 #   1. cryptsetup-initramfs, which the ISO lacks (no cryptroot hook: nothing
 #      in the initramfs could open the root), goes in before initramfscfg:
 #      the exact .deb that matches the image's cryptsetup (2:2.7.5-2),
@@ -65,11 +65,7 @@
 #      after the packages module, update-initramfs -u -k all makes the
 #      initramfs once more and it is checked: cryptroot's crypttab and the
 #      key file are in it, so GRUB's is the only prompt.
-#   4. the packages module's remove: its list names live-config-systemd,
-#      which Devuan's archive doesn't have, so apt-get exits 100 and the
-#      installer stops there (before luksbootkeyfile, and before its own
-#      runit install); the names apt knows are removed, that one is left out.
-#   5. pep-cleanup-tool removes /etc/sudoers.d/pep-live, a name the image
+#   4. pep-cleanup-tool removes /etc/sudoers.d/pep-live, a name the image
 #      doesn't have: the file it means, 99-pep-live (pep-live ALL=(ALL)
 #      NOPASSWD:ALL, for the live user it deletes), is removed too.
 #
@@ -80,9 +76,14 @@
 # (mode 600, printed nowhere), yescrypt; root's stays locked
 # (setRootPassword false); the locale en_US.UTF-8, the time zone
 # Europe/Paris, the US keyboard.  The packages module removes live-* and
-# calamares, then installs runit-init (the package page's runit, a
-# non-critical group: try_install, from the image's own apt lists, so from
-# the network; runit-init replaces sysvinit-core).  A stock installer-made
+# calamares: its whole list, as the installer passes it (apt-get says of
+# the four names the image hasn't installed "not installed, so not removed"
+# and exits 0; live-config-systemd, not in Devuan's archive, is still a name
+# apt's cache has, from refractasnapshot-base's Recommends), then
+# autoremoves (calamares's KDE and Qt libraries, rsync, squashfs-tools and
+# more), then installs runit-init (the package page's runit, a non-critical
+# group: try_install, from the image's own apt lists, so from the network;
+# runit-init replaces sysvinit-core, and live-config-sysvinit with it).  A stock installer-made
 # system otherwise: GRUB asks for the passphrase before Linux (LUKS1,
 # cryptodisk), and the initramfs opens the volume with the key file, so that
 # is the only prompt; BackShot1 can't make it hands-free (family A, as
@@ -94,7 +95,7 @@
 # line, and checked to be in no file of the new system's /etc, /root or
 # /boot.  Prints BKO-PEPPERMINT-INSTALL-OK.
 #
-# Where this is not the installer, besides the five changes:
+# Where this is not the installer, besides the four changes:
 #   - mount.conf's /dev entry has "options: bind" as a string, which the
 #     mount module joins to "b,i,n,d": its mount fails with a warning, and
 #     pep-grub-tool binds /dev (and /dev/pts, /proc, /sys) only for itself.
@@ -150,10 +151,12 @@ GROUPS_WANTED="cdrom floppy sudo audio dip video plugdev netdev lpadmin scanner 
 SUDO_GROUP=sudo
 # The live user, which pep-cleanup-tool deletes.
 LIVE_USER=pep-live
-# packages.conf's remove list, as it has it (live-config-systemd twice), and
-# the one name in it that Devuan's archive doesn't have (change 4).
+# packages.conf's remove list, as it has it (live-config-systemd twice),
+# and the names in it the image has installed (sorted), which the remove
+# purges, and only those: the rest (live-config-systemd, live-task-*,
+# calamares-settings-debian) apt-get leaves as not installed.
 PKG_REMOVE="live-boot live-boot-doc live-config live-config-doc live-config-systemd live-config-systemd live-tools live-task-localisation live-task-recommended calamares-settings-debian calamares"
-PKG_UNKNOWN=live-config-systemd
+PKG_INSTALLED="calamares live-boot live-boot-doc live-config live-config-doc live-tools"
 # netinstall-packages.yaml's runit entry.
 INIT_PKG=runit-init
 # Change 1: the image's cryptsetup, and the cryptsetup-initramfs that goes
@@ -410,15 +413,6 @@ hosts_text() {
 exec_sequence() {
     awk '/^- exec:/ { on = 1; next } /^- / { on = 0 } on && /^ *- / { sub(/^ *- */, ""); sub(/[ \t\r]+$/, ""); printf "%s%s", sep, $0; sep = " " }
          END { print "" }' "$1"
-}
-
-# known_only KNOWN_CMD NAME...: the NAMEs (in order, duplicates kept) for
-# which KNOWN_CMD NAME succeeds (change 4: apt-cache show, in the target).
-known_only() {
-    local k=$1 n out=()
-    shift
-    for n; do if $k "$n"; then out+=("$n"); fi; done
-    echo "${out[*]-}"
 }
 
 # deb_ok FILE BYTES SHA256: FILE is that size and has that SHA-256.
@@ -715,7 +709,7 @@ check_writes
 # stdin from nowhere (no terminal).
 in_root() { chroot "$T" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     HOME=/root LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive "$@" </dev/null; }
-for t in dpkg dpkg-query apt-get apt-cache update-initramfs lsinitramfs grub-install grub-mkdevicemap update-grub \
+for t in dpkg dpkg-query apt-get update-initramfs lsinitramfs grub-install grub-mkdevicemap update-grub \
     locale-gen useradd usermod userdel chpasswd chown dbus-uuidgen ssh-keygen curl which; do
     in_root sh -c "command -v $t" >/dev/null || die "the image has no $t"
 done
@@ -961,31 +955,34 @@ early=$(grep -rlaE "cryptomount -u ($nodash|$LUKS_UUID)" "$efi_dir" 2>/dev/null 
 [[ -n $early ]] || die "nothing on the ESP runs cryptomount for the root's volume: GRUB couldn't read /boot"
 echo "GRUB: BOOTX64.EFI is shim: $signed; cryptomount -u for the root's volume in: $early"
 
-# --- pep-cleanup-tool (and change 5) ------------------------------------------------------
+# --- pep-cleanup-tool (and change 4) ------------------------------------------------------
 step "pep-cleanup-tool: userdel -r $LIVE_USER, its files"
 in_root userdel -r "$LIVE_USER" >"$W/cleanup.log" 2>&1 || true
 for f in etc/sudoers.d/pep-live etc/polkit-1/rules.d/10-calamares.rules usr/share/applications/install-peppermint.desktop; do
     [[ ! -e $T/$f ]] || rm -f "$T/$f"
 done
-# Change 5: the sudoers file the tool means.
+# Change 4: the sudoers file the tool means.
 [[ -f $T/etc/sudoers.d/99-pep-live ]] || die "the image has no /etc/sudoers.d/99-pep-live"
 rm -f "$T/etc/sudoers.d/99-pep-live"
 ! in_root getent passwd "$LIVE_USER" >/dev/null || die "$LIVE_USER is still a user"
 [[ ! -e $T/home/$LIVE_USER ]] || die "/home/$LIVE_USER is still there"
 
-# --- packages (and change 4) --------------------------------------------------------------
+# --- packages -----------------------------------------------------------------------------
 step "packages: apt-get --purge remove the live system and calamares, autoremove; try_install $INIT_PKG"
-known() { in_root apt-cache show --no-all-versions "$1" >/dev/null 2>&1; }
-# shellcheck disable=SC2086  # the list's words
-rm_list=$(known_only known $PKG_REMOVE)
-left=$(comm -23 <(tr ' ' '\n' <<<"$PKG_REMOVE" | sort -u) <(tr ' ' '\n' <<<"$rm_list" | sort -u) | paste -sd ' ' -)
-[[ $left == "$PKG_UNKNOWN" ]] || die "of packages.conf's remove list, apt doesn't know \"$left\" (this script expects \"$PKG_UNKNOWN\" only)"
-echo "    left out of the remove (apt doesn't know it): $left"
+# PMApt.remove: apt-get --purge -q -y remove LIST (the whole list, as the
+# module passes it), then apt-get --purge -q -y autoremove; either failing
+# stops the installer.  What the remove purges is checked both ways.
 before=$(dpkg_state)
+present=$(grep -xF -f <(tr ' ' '\n' <<<"$PKG_REMOVE") <<<"$before" | paste -sd ' ' -) || true
+[[ $present == "$PKG_INSTALLED" ]] || die "of packages.conf's remove list, the image has \"$present\" installed (this script expects \"$PKG_INSTALLED\")"
 no_daemons
-# shellcheck disable=SC2086
-in_root apt-get --purge -q -y remove $rm_list >"$W/packages.log" 2>&1 ||
+# shellcheck disable=SC2086  # the list's words
+in_root apt-get --purge -q -y remove $PKG_REMOVE >"$W/packages.log" 2>&1 ||
     { tail -n 15 "$W/packages.log"; die "the packages module's remove failed"; }
+grep -E "^Package '.*' is not installed, so not removed" "$W/packages.log" | sed 's/^/    /' || true
+mid=$(dpkg_state)
+purged=$(LC_ALL=C comm -23 <(echo "$before") <(echo "$mid") | paste -sd ' ' -)
+[[ $purged == "$PKG_INSTALLED" ]] || die "the packages module's remove took \"$purged\" (this script expects \"$PKG_INSTALLED\")"
 in_root apt-get --purge -q -y autoremove >>"$W/packages.log" 2>&1 ||
     { tail -n 15 "$W/packages.log"; die "the packages module's autoremove failed"; }
 after=$(dpkg_state)

@@ -89,8 +89,99 @@ fn geometry(ty: &str) -> &'static [&'static str] {
     }
 }
 
+/// The key that marks a WANT as the assemble stage's check of a new LUKS2
+/// header's persistent flags (`luks2_flags_want`), not a content to read
+/// back whole; no probe's content has it.
+const FLAGS_CHECK: &str = "readback_of";
+
+/// What the read-back after `cryptsetup open --persistent` (commands.rs,
+/// `luks`) holds the new LUKS2 header to: the source's persistent flags
+/// FLAGS (its `config_flags`), exactly.  cryptsetup's open exits 0 when it
+/// can't write them ("Device activated but cannot make flags persistent.")
+/// and writes only those the kernel reports active.
+pub fn luks2_flags_want(flags: &Value) -> Value {
+    crate::json::Obj::new()
+        .set("type", "crypto_LUKS")
+        .set("version", "2")
+        .set("config_flags", flags.clone())
+        .set(FLAGS_CHECK, "config_flags")
+        .build()
+}
+
+fn is_flags_check(want: &Value) -> bool {
+    want.get(FLAGS_CHECK).and_then(Value::as_str) == Some("config_flags")
+}
+
+/// A content's LUKS2 persistent flags (`config_flags`, the header JSON's
+/// names) as a set: their order and repeats don't count.
+fn flag_set(c: &Value) -> std::collections::BTreeSet<String> {
+    c.get("config_flags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|f| f.as_str().map_or_else(|| f.compact(), str::to_string))
+        .collect()
+}
+
+fn listed(set: &std::collections::BTreeSet<String>) -> String {
+    if set.is_empty() {
+        "none".into()
+    } else {
+        set.iter().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// What differs between the persistent flags the source's LUKS2 header had
+/// (WANT, `luks2_flags_want`) and those the header on DEV has now (GOT, as
+/// the probe reads it): one sentence, naming both sets; nothing when they
+/// are the same set.
+pub fn luks2_flags(dev: &str, want: &Value, got: &Value) -> Vec<String> {
+    let got_ty = got.get("type").and_then(Value::as_str).unwrap_or_default();
+    let got_ver = got.get("version").and_then(Value::as_str).unwrap_or_default();
+    if got_ty != "crypto_LUKS" || got_ver != "2" {
+        return vec![format!(
+            "{dev}: reads back as {}, not the LUKS2 container luksFormat just made",
+            match (got_ty, got_ver) {
+                ("", _) => "nothing bko-holt's probe knows".to_string(),
+                ("crypto_LUKS", v) => format!("LUKS{v}"),
+                (t, _) => t.to_string(),
+            }
+        )];
+    }
+    if let Some(e) = got.get("json_error").and_then(Value::as_str) {
+        return vec![format!(
+            "{dev}: its LUKS2 header's JSON area can't be read back ({e}), so its persistent flags can't be checked"
+        )];
+    }
+    let (w, g) = (flag_set(want), flag_set(got));
+    if w == g {
+        return Vec::new();
+    }
+    let missing: std::collections::BTreeSet<String> = w.difference(&g).cloned().collect();
+    let extra: std::collections::BTreeSet<String> = g.difference(&w).cloned().collect();
+    let mut why = Vec::new();
+    if !missing.is_empty() {
+        why.push(format!("without {}", listed(&missing)));
+    }
+    if !extra.is_empty() {
+        why.push(format!("with {}, which the source's didn't have", listed(&extra)));
+    }
+    vec![format!(
+        "{dev}: its LUKS2 header's persistent flags (config.flags) read back as {}, not the source's {} ({}); cryptsetup open --persistent exits 0 even when it can't write them",
+        listed(&g),
+        listed(&w),
+        why.join(", ")
+    )]
+}
+
 /// The step's line in the plan.
 pub fn line(dev: &str, content: &Value) -> String {
+    if is_flags_check(content) {
+        return format!(
+            "# check: {dev}'s LUKS2 header has exactly the source's persistent flags ({}) (read back by bko-holt's own probe)\n",
+            listed(&flag_set(content))
+        );
+    }
     let ty = content.get("type").and_then(Value::as_str).unwrap_or("?");
     // The open stage's read-back of a container's member (load/open.rs).
     if super::open::is_container(ty) {
@@ -163,6 +254,9 @@ pub fn identity(dev: &str, want: &Value, got: &Value) -> Vec<String> {
 /// What differs between the source's content WANT and GOT, what the probe
 /// reads from DEV now: one sentence each, naming DEV.
 pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
+    if is_flags_check(want) {
+        return luks2_flags(dev, want, got);
+    }
     let ty = want.get("type").and_then(Value::as_str).unwrap_or_default();
     if super::open::is_container(ty) {
         return identity(dev, want, got);
@@ -260,6 +354,11 @@ pub fn check(sys: &Sys, dev: &str, want: &Value) -> Result<(), String> {
     // The signature of the source's type, ahead of any other the probe
     // finds there; without one, the first, which is the difference.
     let Some(made) = found.iter().find(|c| c.kind == ty).or(found.first()) else {
+        if is_flags_check(want) {
+            return Err(format!(
+                "{dev}: bko-holt's probe finds nothing on it, not the LUKS2 container luksFormat just made, so its persistent flags can't be checked"
+            ));
+        }
         if super::open::is_container(ty) {
             return Err(format!(
                 "{dev}: bko-holt's probe finds nothing on it, not the layout's {ty}; left alone, nothing opened on it"
@@ -709,6 +808,88 @@ mod tests {
         assert_eq!(
             check(&s, "/dev/sdq3", &luks).unwrap_err(),
             "/dev/sdq3: bko-holt's probe finds nothing on it, not the layout's crypto_LUKS; left alone, nothing opened on it"
+        );
+    }
+
+    /// The read-back after `cryptsetup open --persistent`: the header's
+    /// persistent flags are exactly the source's, as a set (order and
+    /// repeats don't count); one missing, one more, or both is a
+    /// difference naming both sets; not LUKS2, or a JSON area that doesn't
+    /// read, too.
+    #[test]
+    fn luks2_persistent_flags_read_back() {
+        let v = |t: &str| crate::json::parse(t).unwrap();
+        let want = |f: &str| luks2_flags_want(&v(f));
+        let got = |f: &str| v(&format!(r#"{{"type":"crypto_LUKS","version":"2","uuid":"u","config_flags":{f}}}"#));
+        let ad = want(r#"["allow-discards"]"#);
+        assert_eq!(
+            ad,
+            v(r#"{"type":"crypto_LUKS","version":"2","config_flags":["allow-discards"],"readback_of":"config_flags"}"#)
+        );
+        assert!(differences("/dev/vdb3", &ad, &got(r#"["allow-discards"]"#)).is_empty());
+        // Order and repeats.
+        let two = want(r#"["same-cpu-crypt","allow-discards","same-cpu-crypt"]"#);
+        assert!(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards","same-cpu-crypt"]"#)).is_empty());
+        assert!(luks2_flags("/dev/vdb3", &two, &got(r#"["same-cpu-crypt","allow-discards"]"#)).is_empty());
+        // Missing (cryptsetup's "cannot make flags persistent", or one the
+        // kernel didn't report active).
+        assert_eq!(
+            one(differences("/dev/vdb3", &ad, &got("[]"))),
+            "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as none, not the source's allow-discards (without allow-discards); cryptsetup open --persistent exits 0 even when it can't write them"
+        );
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"2"}"#))),
+            one(luks2_flags("/dev/vdb3", &ad, &got("[]")))
+        );
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards"]"#))),
+            "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as allow-discards, not the source's allow-discards, same-cpu-crypt (without same-cpu-crypt); cryptsetup open --persistent exits 0 even when it can't write them"
+        );
+        // One more.
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &ad, &got(r#"["no-read-workqueue","allow-discards"]"#))),
+            "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as allow-discards, no-read-workqueue, not the source's allow-discards (with no-read-workqueue, which the source's didn't have); cryptsetup open --persistent exits 0 even when it can't write them"
+        );
+        // Both, and a flag that isn't a string.
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards",7]"#))),
+            "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as 7, allow-discards, not the source's allow-discards, same-cpu-crypt (without same-cpu-crypt, with 7, which the source's didn't have); cryptsetup open --persistent exits 0 even when it can't write them"
+        );
+        // Not the LUKS2 container luksFormat made.
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"1","config_flags":["allow-discards"]}"#))),
+            "/dev/vdb3: reads back as LUKS1, not the LUKS2 container luksFormat just made"
+        );
+        assert_eq!(
+            one(differences("/dev/vdb3", &ad, &v(r#"{"type":"ext4"}"#))),
+            "/dev/vdb3: reads back as ext4, not the LUKS2 container luksFormat just made"
+        );
+        assert_eq!(
+            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"2","json_error":"bad at 3","config_flags":["allow-discards"]}"#))),
+            "/dev/vdb3: its LUKS2 header's JSON area can't be read back (bad at 3), so its persistent flags can't be checked"
+        );
+        // The plan's line, and the step is a read-back, not a note.
+        let c = crate::load::commands::Cmd::read_back("/dev/vdb3", &two);
+        assert_eq!(
+            c.shell(),
+            "# check: /dev/vdb3's LUKS2 header has exactly the source's persistent flags (allow-discards, same-cpu-crypt) (read back by bko-holt's own probe)\n"
+        );
+        assert!(!c.is_note());
+        // Read from the device itself: the sample header has allow-discards.
+        use crate::sys::FakeRunner;
+        let t = crate::testutil::Tree::new("load-readback-luks2-flags");
+        t.file("/dev/sdq3", probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(check(&s, "/dev/sdq3", &ad), Ok(()));
+        assert!(
+            check(&s, "/dev/sdq3", &two)
+                .unwrap_err()
+                .starts_with("/dev/sdq3: its LUKS2 header's persistent flags (config.flags) read back as allow-discards, not the source's allow-discards, same-cpu-crypt (without same-cpu-crypt)")
+        );
+        t.file("/dev/sdq3", vec![0u8; 65536]);
+        assert_eq!(
+            check(&s, "/dev/sdq3", &ad).unwrap_err(),
+            "/dev/sdq3: bko-holt's probe finds nothing on it, not the LUKS2 container luksFormat just made, so its persistent flags can't be checked"
         );
     }
 

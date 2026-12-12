@@ -1576,7 +1576,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
-  read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
+  read it with `dump --disk`), `easyos_wkg` (no installed root but
+  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`, `names_differ`, `not_internal`,
   `fstab_device_missing`, `target_unsafe`, `fs_unhandled` (an fstab type
   other than ext2/3/4, XFS, btrfs, vfat; `--allow-uncovered` lists it in
   `unmounted` instead), `uncovered` (a filesystem on

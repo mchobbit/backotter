@@ -1,0 +1,536 @@
+//! `load` for EasyOS (docs/design/easyos.md).  The partition stage makes
+//! the MBR as the dump has it (types, the boot flag, starts; only the
+//! working partition may change size); format keeps the ext4's UUID
+//! (limine.conf's `wkg_uuid=`, by which the initrd finds it), its label and
+//! features (`encrypt` among them), and the FAT's volume id and label, so
+//! `--new-uuids` is refused.  The mount stage mounts the two partitions at
+//! the backup's tree: the ext4 at /mnt/<its source name>, the FAT at
+//! /run/easyos/esp; there is no `/` and no fstab.
+//!
+//! The restore leaves `.session/tempwork` empty (overlayfs's work
+//! directory: `easyos_restore_globs`) and restores everything else as the
+//! backup has it: the session's whiteouts (0:0 character devices) and
+//! `trusted.overlay.*` xattrs, modes, owners, times and links.  easy.sfs is
+//! the same file byte for byte, so an origin naming a lower inode names
+//! the same one after.
+//!
+//! The boot stage regenerates nothing (no chroot, no fstab, no initramfs,
+//! no loader install, no NVRAM entry: Limine boots by the removable path
+//! UEFI takes with no entry, and by BIOS from the MBR's code), writes the
+//! MBR's code and the gap's Limine stage 2 back byte for byte (`bko-holt
+//! boot-areas`, as Tiny Hat's), checks the restored kernel, initrd, sfs,
+//! limine.conf and BOOTX64.EFI against the dump, and keeps its log beside
+//! the working directory, never in the session.
+
+use super::commands::{Builder, Cmd, log_copy};
+use crate::easyos::{BOOTX64, ESP_AT, INITRD, LIMINE_CONF, TEMPWORK, UPPER};
+use crate::json::Value;
+
+/// Where the boot stage's log goes: the working partition's root, beside
+/// the working directory (EasyOS's /mnt/<dev>/bko-holt), never in the
+/// session.
+pub const LOG_IN_WKG: &str = "bko-holt";
+
+/// The layout's boot.easyos, when the source is EasyOS.
+pub fn of(layout: &Value) -> Option<&Value> {
+    layout
+        .at(&["boot", "easyos"])
+        .filter(|v| v.as_object().is_some())
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// boot.easyos's partition of ROLE (esp, wkg).
+pub fn part<'a>(e: &'a Value, role: &str) -> Option<&'a Value> {
+    e.get("partitions")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|x| x.get("role").and_then(Value::as_str) == Some(role))
+}
+
+/// Where the working partition is in the tree, as the dump has it, when it
+/// is one load can put in a path: /mnt/<a kernel name>.
+pub fn wkg_at(e: &Value) -> Option<String> {
+    let at = part(e, "wkg").and_then(|p| s(p, "at"))?;
+    let n = at.strip_prefix("/mnt/")?;
+    crate::sys::safe_name(n, b"-_").then_some(at)
+}
+
+/// The working directory as the dump has it ("" or a relative path).
+fn wkg_dir(e: &Value) -> Option<String> {
+    let d = s(e, "wkg_dir")?;
+    (crate::puppy::safe_rel(&d) && !d.starts_with('/')).then_some(d)
+}
+
+fn in_tree(dir: &str, rel: &str) -> String {
+    if dir.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{dir}/{rel}")
+    }
+}
+
+/// What a restored EasyOS tree has once the restore is done: the working
+/// directory's initrd (`crate::other::restored_marker`; each distinct path
+/// made once and kept for the process).
+pub fn marker(layout: &Value) -> &'static str {
+    use std::sync::Mutex;
+    static MADE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let e = of(layout);
+    let at = e.and_then(wkg_at).unwrap_or_else(|| "/mnt".into());
+    let dir = e.and_then(wkg_dir).unwrap_or_default();
+    let want = format!("{}/{}", at.trim_start_matches('/'), in_tree(&dir, INITRD));
+    let Ok(mut made) = MADE.lock() else {
+        return "mnt";
+    };
+    if let Some(m) = made.iter().find(|m| **m == want) {
+        return m;
+    }
+    let m: &'static str = Box::leak(want.into_boxed_str());
+    made.push(m);
+    m
+}
+
+/// A file the boot stage's check wants: its path in the tree, its size and
+/// SHA-256 (empty: unchecked).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct WantFile {
+    pub path: String,
+    pub size: String,
+    pub sha: String,
+}
+
+/// What the boot stage's check wants of the restored tree.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Want {
+    /// The working partition's place in the tree (/mnt/<dev>).
+    pub wkg_at: String,
+    /// The working directory on it.
+    pub dir: String,
+    /// The kernel, the initrd and the sfs, paths from the partition's root.
+    pub files: Vec<WantFile>,
+    /// The FAT's files, paths from its root.
+    pub esp: Vec<WantFile>,
+    /// The session's whiteouts as the dump counted them (empty: unknown).
+    pub whiteouts: String,
+}
+
+/// The check of a restored tree at T, as a shell script: the working
+/// partition has the kernel, the initrd and the sfs of the dump's sizes and
+/// SHA-256s, the session `.session/session1/` and an empty
+/// `.session/tempwork/`; the FAT has limine.conf and BOOTX64.EFI as the
+/// dump read them.  Nothing is followed through a link.  The session's
+/// whiteouts are counted and said (the live system wrote on after the
+/// dump, so a different count is no mismatch).
+pub fn check_script(t: &str, w: &Want) -> String {
+    let q = super::shell_quote;
+    let line = |kind: &str, f: &WantFile| format!("{kind} {} {} {}\n", q(&f.path), q(&f.size), q(&f.sha));
+    let files: String = w.files.iter().map(|f| line("wf", f)).collect();
+    let esp: String = w.esp.iter().map(|f| line("ef", f)).collect();
+    format!(
+        r#"t=$(readlink -f {t}) || exit 1; errs=; nbad=0
+err() {{ errs="${{errs}}easyos: $*
+"; nbad=$((nbad + 1)); }}
+p=$t{wkg_at}; e=$t{esp_at}; d=$p/{dir}
+file() {{ [ ! -L "$1" ] && [ -f "$1" ]; }}
+dir() {{ [ ! -L "$1" ] && [ -d "$1" ]; }}
+chk() {{
+  if file "$1/$2"; then
+    z=$(stat -c %s "$1/$2"); [ -z "$3" ] || [ "$z" = "$3" ] || err "$4$2 is $z bytes, not the dump's $3"
+    if [ -n "$5" ]; then h=$(sha256sum < "$1/$2" | cut -d' ' -f1); [ "$h" = "$5" ] || err "$4$2's SHA-256 is $h, not the dump's $5"; fi
+  else
+    err "$4no $2"
+  fi
+}}
+wf() {{ chk "$p" "$1" "$2" "the working partition: " "$3"; }}
+ef() {{ chk "$e" "$1" "$2" "the FAT: " "$3"; }}
+{files}{esp}dir "$d/{upper}" || err "the working directory has no {upper}/"
+if dir "$d/{work}"; then [ -z "$(ls -A "$d/{work}")" ] || err "{work}/ isn't empty (overlayfs wants it empty at mount)"; else err "the working directory has no {work}/"; fi
+[ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "easyos: $nbad mismatches in the restored working partition and FAT" >&2; exit 1; }}
+n=$(find "$d/{upper}" -type c -exec stat -c '%t:%T' {{}} + 2>/dev/null | grep -c '^0:0$')
+echo "easyos: the working partition has the kernel, the initrd and the sfs as the dump read them, {upper}/ ($n whiteouts; the dump counted {wo}) and an empty {work}/; the FAT has {nesp} files as the dump read them"
+"#,
+        t = q(t),
+        wkg_at = q(&w.wkg_at),
+        esp_at = ESP_AT,
+        dir = q(&w.dir),
+        upper = UPPER,
+        work = TEMPWORK,
+        nesp = w.esp.len(),
+        wo = if w.whiteouts.is_empty() { "?" } else { &w.whiteouts },
+    )
+}
+
+/// boot.easyos's check wants (`check_script`).
+pub fn want(e: &Value) -> Want {
+    let num = |v: Option<&Value>| v.and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+    let ok = |p: &str| crate::puppy::safe_rel(p) && !p.is_empty();
+    let wf = |v: Option<&Value>| -> Option<WantFile> {
+        let v = v.filter(|v| !v.is_null())?;
+        let path = s(v, "path").filter(|p| ok(p))?;
+        Some(WantFile {
+            path,
+            size: num(v.get("size_bytes")),
+            sha: s(v, "sha256").unwrap_or_default(),
+        })
+    };
+    let ef = |k: &str, path: &str| -> Option<WantFile> {
+        let v = e.at(&["esp", k]).filter(|v| !v.is_null())?;
+        Some(WantFile {
+            path: path.to_string(),
+            size: num(v.get("size_bytes")),
+            sha: s(v, "sha256").unwrap_or_default(),
+        })
+    };
+    Want {
+        wkg_at: wkg_at(e).unwrap_or_default(),
+        dir: wkg_dir(e).unwrap_or_default(),
+        files: ["kernel", "initrd", "sfs"]
+            .iter()
+            .filter_map(|k| wf(e.at(&["wkg", k])))
+            .collect(),
+        esp: [("limine_conf", LIMINE_CONF), ("bootx64", BOOTX64)]
+            .iter()
+            .filter_map(|(k, p)| ef(k, p))
+            .collect(),
+        whiteouts: num(e.at(&["session", "whiteouts"])),
+    }
+}
+
+/// The roles, their names in messages.
+const ROLES: [(&str, &str); 2] = [("esp", "the FAT"), ("wkg", "the working partition")];
+
+impl Builder<'_> {
+    /// The two partitions at the backup's tree, which no fstab line mounts:
+    /// the ext4 plainly, the FAT with the ownership and mode options the
+    /// backup read it with (`easyos_esp_options`).
+    pub(crate) fn easyos_mounts(&mut self, e: &Value) -> Vec<(String, Cmd)> {
+        let t = self.opts.target.clone();
+        let mut out = Vec::new();
+        for (role, what) in ROLES {
+            let Some(x) = part(e, role) else {
+                continue; // easyos_problems says so
+            };
+            let at = if role == "esp" {
+                Some(ESP_AT.to_string())
+            } else {
+                wkg_at(e)
+            };
+            let (Some(src), Some(ty), Some(at)) =
+                (s(x, "device"), s(x, "fstype").filter(|y| !y.is_empty()), at)
+            else {
+                self.problems.push(format!(
+                    "EasyOS: the dump doesn't say which device, filesystem or place {what} is"
+                ));
+                continue;
+            };
+            let Some(node) = self.names.dev(&src) else {
+                self.problems
+                    .push(format!("EasyOS: {what} is {src}, which isn't restored"));
+                continue;
+            };
+            let opts = if ty == "vfat" {
+                self.easyos_esp_options()
+            } else {
+                "defaults".to_string()
+            };
+            out.push((
+                at.clone(),
+                Cmd::new(&["mount", "-t", &ty, "-o", &opts, &node, &format!("{t}{at}")])
+                    .why(format!("EasyOS: {what}, at {at} in the backup's tree")),
+            ));
+        }
+        out
+    }
+
+    /// The FAT's mount options for the restore: those of ownership and mode
+    /// the source mounted it with, where it was mounted (FAT keeps neither),
+    /// else "defaults" (EasyOS mounts it nowhere).
+    fn easyos_esp_options(&self) -> String {
+        const OWNER: [&str; 5] = ["uid=", "gid=", "fmask=", "dmask=", "umask="];
+        let from = self
+            .layout
+            .arr(&["storage", "backup_sources"])
+            .iter()
+            .find(|b| b.get("path").and_then(Value::as_str) == Some(ESP_AT))
+            .and_then(|b| s(b, "from"));
+        let mut kept: Vec<String> = Vec::new();
+        if let Some(m) = from.and_then(|f| {
+            self.layout
+                .arr(&["storage", "mounts"])
+                .iter()
+                .find(|m| s(m, "target").as_deref() == Some(f.as_str()))
+        }) {
+            let all = format!(
+                "{},{}",
+                s(m, "options").unwrap_or_default(),
+                s(m, "super_options").unwrap_or_default()
+            );
+            for o in all.split(',').filter(|o| OWNER.iter().any(|k| o.starts_with(k))) {
+                if !kept.iter().any(|k| k == o) {
+                    kept.push(o.to_string());
+                }
+            }
+        }
+        if kept.is_empty() {
+            "defaults".into()
+        } else {
+            kept.join(",")
+        }
+    }
+
+    /// The restore's globs on EasyOS: `.session/tempwork` restored empty
+    /// (its own metadata kept): overlayfs's work directory, which it wants
+    /// empty at mount.
+    pub(crate) fn easyos_restore_globs(&self) -> Vec<String> {
+        let Some(e) = of(&self.layout.v) else {
+            return Vec::new();
+        };
+        match (wkg_at(e), wkg_dir(e)) {
+            (Some(at), Some(dir)) => vec![format!("!{at}/{}/**", in_tree(&dir, TEMPWORK))],
+            _ => Vec::new(),
+        }
+    }
+
+    /// What load doesn't restore on EasyOS (plan problems), and what the
+    /// plan should say (notes).
+    fn easyos_problems(&mut self, e: &Value) {
+        for r in strs(e.get("refusals")) {
+            self.problems
+                .push(format!("the dump refused this system: {r}"));
+        }
+        if self.opts.new_uuids {
+            self.problems.push("EasyOS with --new-uuids isn't restored: Limine's limine.conf on the FAT names the working partition by its file system UUID (wkg_uuid=), by which EasyOS's initrd finds it, and the restore keeps limine.conf as it was, so a new UUID boots nothing".into());
+        }
+        for (role, what) in ROLES {
+            let Some(p) = part(e, role) else {
+                self.problems.push(format!("EasyOS: the dump has no {what}"));
+                continue;
+            };
+            // The image's geometry: the FAT as it was, the working
+            // partition where it started (only it may change size).
+            let dev = s(p, "device").unwrap_or_default();
+            let dv = self.layout.device(&dev);
+            let now = |k: &str| dv.and_then(|v| v.get(k)).and_then(Value::as_u64);
+            if role == "esp" {
+                if let Some(was) = p.get("size_bytes").and_then(Value::as_u64) {
+                    if now("size_bytes") != Some(was) {
+                        self.problems.push(format!(
+                            "EasyOS: {what} ({dev}) would be {} bytes instead of the image's {was}: only the working partition may change size (--fit-largest or --fit)",
+                            now("size_bytes").map_or_else(|| "of no size the layout says".into(), |n| n.to_string())
+                        ));
+                    }
+                }
+            }
+            if let (Some(was), Some(n)) = (p.get("start_bytes").and_then(Value::as_u64), now("start_bytes")) {
+                if was != n {
+                    self.problems.push(format!("EasyOS: {what} ({dev}) would start at byte {n} instead of the image's {was}"));
+                }
+            }
+        }
+        if let Some(x) = part(e, "wkg") {
+            if s(x, "fstype").as_deref() != Some("ext4") {
+                self.problems.push(format!(
+                    "EasyOS: the working partition is {}, not ext4",
+                    s(x, "fstype").unwrap_or_default()
+                ));
+            }
+        }
+        if wkg_at(e).is_none() || wkg_dir(e).is_none() {
+            self.problems.push(format!(
+                "EasyOS: the dump's working partition's place {:?} or directory {:?} isn't one load puts in a path",
+                part(e, "wkg").and_then(|p| s(p, "at")).unwrap_or_default(),
+                s(e, "wkg_dir").unwrap_or_default()
+            ));
+        }
+        self.easyos_area_problems(e);
+        if self.opts.no_nvram || self.opts.removable {
+            self.notes.push(format!("EasyOS: --no-nvram and --removable change nothing: load makes no UEFI entry (the source needs none: the FAT's {BOOTX64} is the removable path UEFI boots)"));
+        }
+        self.notes.push("EasyOS: boot the restored disk with the source's disk detached: both have the same file system UUIDs, and EasyOS's initrd takes the working partition by its UUID (wkg_uuid=)".into());
+        self.notes.push("EasyOS: its initrd grows the working partition to the disk's end at boot only while it is still the image's size and place (inc/01resize-wkg); a restored partition of another size is left as it is".into());
+    }
+
+    /// The boot areas' problems: what `bko-holt boot-areas` would refuse,
+    /// said at plan time (Limine's stage 1 in the MBR, its stage 2 in the
+    /// gap after it, up to the FAT at sector 2048).
+    fn easyos_area_problems(&mut self, e: &Value) {
+        let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) else {
+            self.notes.push("EasyOS: the dump has neither the MBR's boot code nor Limine's stage 2 in the gap after it, so the restored disk boots by UEFI only".into());
+            return;
+        };
+        let disk = s(a, "disk").unwrap_or_default();
+        let first = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.name == disk)
+            .and_then(|d| d.parts.iter().map(|p| p.start_lba).min());
+        let had = a.get("first_partition_lba").and_then(Value::as_u64);
+        let p1 = crate::tinyhat::P1_START;
+        let gap = a.get("gap").is_some_and(|g| !g.is_null());
+        if gap && (had != Some(p1) || first != Some(p1)) {
+            self.problems.push(format!(
+                "EasyOS: the first partition of {disk} started at sector {} and would start at {}, not at {p1} as in EasyOS's image: the gap after the MBR, where Limine's stage 2 is, isn't written over a partition",
+                had.map_or_else(|| "?".into(), |x| x.to_string()),
+                first.map_or_else(|| "?".into(), |x| x.to_string())
+            ));
+            return;
+        }
+        for (b, h, what) in [
+            (a.get("mbr_code_b64"), a.get("mbr_code_sha256"), "the MBR's boot code"),
+            (a.at(&["gap", "image_b64"]), a.at(&["gap", "sha256"]), "the gap's Limine stage 2"),
+        ] {
+            let Some(text) = b.and_then(Value::as_str) else {
+                continue;
+            };
+            match crate::bytes::unbase64(text) {
+                Some(bytes) if h.and_then(Value::as_str) == Some(crate::bytes::sha256_hex(&bytes).as_str()) => {}
+                Some(_) => self.problems.push(format!("EasyOS: {what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written")),
+                None => self.problems.push(format!("EasyOS: {what} in the dump isn't base64")),
+            }
+        }
+    }
+
+    /// The boot stage on EasyOS (docs/design/easyos.md).
+    pub(crate) fn easyos_boot(&mut self, e: &Value) -> Vec<Cmd> {
+        self.easyos_problems(e);
+        let t = self.opts.target.clone();
+        let mut out = vec![Cmd::note(format!(
+            "refuses to start unless {t}/{} is there: the restored working directory",
+            marker(&self.layout.v)
+        ))];
+        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        let what = "EasyOS: the FAT and the working partition are restored as they were (Limine and limine.conf, the kernel, the initrd, the sfs files, releases, containers, files, the session with its overlay upper, .session/tempwork empty); no fstab, no initramfs, no loader install, no NVRAM entry, no chroot (there is no root to chroot into: / is easy.sfs under the session)";
+        self.notes.push(what.into());
+        out.push(Cmd::note(what));
+        let w = want(e);
+        if w.files.len() < 3 || w.files.iter().chain(&w.esp).any(|f| f.size.is_empty() || f.sha.is_empty()) {
+            self.notes.push("EasyOS: the dump has no size or SHA-256 of some of the kernel, the initrd, the sfs and Limine's files, so those are checked for being there only".into());
+        }
+        out.push(
+            Cmd::new(&["sh", "-c", &check_script(&t, &w)])
+                .why("the restored working partition has the kernel, the initrd and the sfs the dump read (sizes and SHA-256s), the session's upper and an empty tempwork, and the FAT limine.conf and BOOTX64.EFI as they were")
+                .warns(),
+        );
+        // Limine's MBR code and the gap's stage 2, byte for byte.
+        if let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) {
+            let disk = s(a, "disk").unwrap_or_default();
+            match self.names.mapping.target_of(&disk) {
+                Some(tgt) => {
+                    let exe = std::env::current_exe()
+                        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+                    let q = super::shell_quote;
+                    out.push(
+                        Cmd::new(&["sh", "-c", &format!("{} boot-areas {} {} {}", q(&exe), q(&self.opts.layout), q(&disk), q(&format!("/dev/{tgt}")))])
+                            .why(format!("{disk} -> /dev/{tgt}: the MBR's boot code (its first 440 bytes: Limine's stage 1) and the gap after it to the first partition (Limine's stage 2), byte for byte, each checked against its SHA-256; the disk id and the table (bytes 440-511) stay the partition stage's")),
+                    );
+                }
+                None => self.problems.push(format!(
+                    "EasyOS: {disk}, the disk with EasyOS's partitions, isn't mapped to a target"
+                )),
+            }
+        }
+        if let Some(at) = wkg_at(e) {
+            out.push(
+                log_copy(&format!("{t}{at}"), &format!("{t}{at}/{LOG_IN_WKG}"))
+                    .why("this restore's log, on the restored working partition beside the working directory (EasyOS's /mnt/<dev>/bko-holt), outside the session"),
+            );
+        }
+        out.extend(self.boot_tail(&t));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn run(script: &str) -> (bool, String, String) {
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn check_passes_and_fails() {
+        let sfs = b"hsqs easy";
+        let conf = b"timeout: 0\n";
+        let f = |path: &str, b: &[u8]| WantFile {
+            path: path.into(),
+            size: b.len().to_string(),
+            sha: crate::bytes::sha256_hex(b),
+        };
+        let sfs_rel = "easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs";
+        let w = Want {
+            wkg_at: "/mnt/nvme0n1p2".into(),
+            dir: "easyos".into(),
+            files: vec![f("easyos/vmlinuz", b"k"), f("easyos/initrd", b"i"), f(sfs_rel, sfs)],
+            esp: vec![f("limine.conf", conf), f("EFI/BOOT/BOOTX64.EFI", b"MZ")],
+            whiteouts: "0".into(),
+        };
+        let t = crate::testutil::Tree::new("easyos-check");
+        let p = "/mnt/nvme0n1p2";
+        t.file(&format!("{p}/easyos/vmlinuz"), "k")
+            .file(&format!("{p}/easyos/initrd"), "i")
+            .file(&format!("{p}/{sfs_rel}"), sfs)
+            .file(&format!("{p}/easyos/.session/session1/etc/hostname"), "easy\n")
+            .dir(&format!("{p}/easyos/.session/tempwork"))
+            .file("/run/easyos/esp/limine.conf", conf)
+            .file("/run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "MZ");
+        let root = t.root().to_string_lossy().into_owned();
+        let (ok, out, err) = run(&check_script(&root, &w));
+        assert!(ok && err.is_empty(), "{out}{err}");
+        assert!(out.contains("0 whiteouts") && out.contains("the FAT has 2 files"), "{out}");
+        // Four things wrong: the sfs's bytes, tempwork not empty, no
+        // initrd, limine.conf changed.
+        t.file(&format!("{p}/{sfs_rel}"), b"hsqs easY")
+            .file(&format!("{p}/easyos/.session/tempwork/work/x"), "")
+            .file("/run/easyos/esp/limine.conf", "timeout: 5\n");
+        std::fs::remove_file(t.p(&format!("{p}/easyos/initrd"))).unwrap();
+        let (ok, _, err) = run(&check_script(&root, &w));
+        assert!(!ok, "{err}");
+        for want in [
+            "the working partition: no easyos/initrd",
+            "easy_7.5.3_amd64.sfs's SHA-256 is",
+            ".session/tempwork/ isn't empty",
+            "the FAT: limine.conf's SHA-256 is",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+        assert!(err.trim_end().ends_with("easyos: 4 mismatches in the restored working partition and FAT"), "{err}");
+    }
+
+    #[test]
+    fn marker_names_the_initrd() {
+        let v = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "easyos", "partitions": [{"role": "wkg", "at": "/mnt/nvme0n1p2"}]}}}"#).unwrap();
+        assert_eq!(marker(&v), "mnt/nvme0n1p2/easyos/initrd");
+        assert!(std::ptr::eq(marker(&v), marker(&v)));
+        assert_eq!(crate::other::restored_marker(&v), "mnt/nvme0n1p2/easyos/initrd");
+        // A place that isn't /mnt/<name> isn't put in a path.
+        let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "easyos", "partitions": [{"role": "wkg", "at": "/etc/../x"}]}}}"#).unwrap();
+        assert_eq!(wkg_at(of(&bad).unwrap()), None);
+        let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "../x", "partitions": []}}}"#).unwrap();
+        assert_eq!(wkg_dir(of(&bad).unwrap()), None);
+    }
+}

@@ -1,0 +1,1523 @@
+//! EasyOS (docs/design/easyos.md): how to tell a system is EasyOS, and what
+//! the dump records of it (boot.easyos).
+//!
+//! EasyOS is its author's drive image, `dd`'d to the disk: an MBR disk with
+//! a small FAT (p1, type ef, the boot flag, label EASYOS1: Limine, its
+//! `limine.conf` and the removable path `EFI/BOOT/BOOTX64.EFI`; Limine's
+//! BIOS stage 1 in the MBR's code and its stage 2 in the gap after it) and
+//! an ext4, the working partition (p2, label easyos2, the `encrypt`
+//! feature), holding the working directory `easyos/`: `vmlinuz`, `initrd`,
+//! and `easy.sfs` until the first boot moves it to
+//! `sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs`
+//! (`inc/07new-version`), with `.session/session1` (the overlay's upper)
+//! and `.session/tempwork` (its work directory).  Limine's cmdline names
+//! the working partition by its file system UUID (`wkg_uuid=`) and the
+//! directory (`wkg_dir=`).
+//!
+//! The running `/` is an overlay of easy.sfs under `.session/session1`;
+//! the working partition is at `/mnt/<its kernel name>`; the FAT is
+//! mounted nowhere.  easy.sfs carries Puppy's `/etc/rc.d/PUPSTATE` and
+//! Devuan 6's os-release (`ID=devuan`, `VERSION_ID=6`): EasyOS is told
+//! first, by `/etc/DISTRO_SPECS`'s `DISTRO_NAME_NORMAL='EasyOS'`, before
+//! `crate::puppy` and os-release are read, and never taken for either;
+//! offline by the working directory (`vmlinuz`, `initrd` and easy.sfs,
+//! where it is).  Its os-release here is made from DISTRO_SPECS
+//! (`os_release`: ID=easyos).
+//!
+//! The backup's tree is the two partitions, never the merged `/`: the
+//! ext4 where EasyOS has it (`/mnt/<dev>`), and the FAT at
+//! `/run/easyos/esp`, which the backup mounts read-only (`crate::puppy`'s
+//! pattern).  The upper's whiteouts (0:0 character devices) and
+//! `trusted.overlay.*` xattrs are plain files and attributes on the ext4,
+//! kept by the archiver as they are.
+//!
+//! Live, only the mode whose upper is on the disk is dumped: `.zramtl.flg`
+//! saying 0 and the overlay's upper `.session/session1` itself.  The
+//! build's default (`EOS_TOP_LEVEL_ZRAM=1`) keeps changes in zram until
+//! EasyOS saves them at shutdown, so the disk isn't the running system:
+//! refused live, read offline (`dump --disk`).  An fscrypt policy on the
+//! working directory's folders (a boot password) and lockdown are refused
+//! everywhere.
+
+use crate::json::{Obj, Value};
+use crate::mounts::Mount;
+use crate::osrel::OsRelease;
+use crate::report::{BackupSource, MountHint};
+use crate::sys::{RUN_DIR, RoMountWords, Sys};
+
+/// The `ID` of the os-release made from `DISTRO_SPECS` (`os_release`).
+pub const OS_ID: &str = "easyos";
+/// DISTRO_SPECS's `DISTRO_NAME_NORMAL` on EasyOS.
+pub const NAME_NORMAL: &str = "EasyOS";
+/// The release series bko-holt reads, and the release checked.
+pub const SERIES: &str = "7.5";
+pub const CHECKED: &str = "7.5.3";
+/// EasyOS's release file (in easy.sfs; the initrd's copy too).
+pub const DISTRO_SPECS: &str = "/etc/DISTRO_SPECS";
+/// Live: the initrd's record of the boot (WKG_DEV, WKG_DIR, EOSMODE...).
+pub const PUPSTATE: &str = "/etc/rc.d/PUPSTATE";
+pub const CMDLINE: &str = "/proc/cmdline";
+/// The tree's FAT root (nothing mounts it), and where the working
+/// partition is (`/mnt/<kernel name>`).
+pub const ESP_AT: &str = "/run/easyos/esp";
+pub const WKG_PARENT: &str = "/mnt";
+/// In the working directory.
+pub const KERNEL: &str = "vmlinuz";
+pub const INITRD: &str = "initrd";
+pub const IMAGE_SFS: &str = "easy.sfs";
+pub const UPPER: &str = ".session/session1";
+pub const TEMPWORK: &str = ".session/tempwork";
+pub const ZRAMTL: &str = ".zramtl.flg";
+pub const LOCKDOWN: &str = ".lockdown.flg";
+pub const FSCKME: &str = ".fsckme.flg";
+/// The folders the first boot puts an fscrypt policy on, with a password.
+pub const FSCRYPT_DIRS: [&str; 4] = ["releases", "files", ".session", "containers"];
+/// At most this many paths named in an fscrypt refusal (the count says the
+/// rest).
+const FSCRYPT_SHOWN: usize = 12;
+/// On the FAT.
+pub const LIMINE_CONF: &str = "limine.conf";
+pub const BOOTX64: &str = "EFI/BOOT/BOOTX64.EFI";
+pub const BOOTIA32: &str = "EFI/BOOT/BOOTIA32.EFI";
+pub const LIMINE_BIOS: &str = "limine-bios.sys";
+/// The read-only mount a backup makes for the FAT.
+pub const HINT_VFAT_OPTIONS: &str = "ro,nodev,nosuid,noexec";
+/// FS_ENCRYPT_FL: the inode flag of a directory with an fscrypt policy.
+pub const ENCRYPT_FL: u32 = 0x800;
+
+/// The codes of boot.easyos's refusals (`refusal_codes`) and warnings
+/// (`warning_codes`).
+pub mod code {
+    /// Changes kept in zram (live).
+    pub const ZRAM: &str = "zram";
+    /// Lockdown (`.lockdown.flg`, or a boot in lockdown).
+    pub const LOCKDOWN: &str = "lockdown";
+    /// An fscrypt policy on the working directory's folders.
+    pub const FSCRYPT: &str = "fscrypt";
+    /// No `wkg_uuid=` on the kernel's command line (live).
+    pub const CMDLINE: &str = "cmdline";
+    /// The disk isn't the image's layout (MBR, the FAT, the ext4).
+    pub const LAYOUT: &str = "layout";
+    /// No working directory where the cmdline says, or no partition.
+    pub const NOT_EASYOS: &str = "not_easyos";
+    /// No FAT, or not Limine's.
+    pub const FAT: &str = "fat";
+    /// The ext4 isn't at /mnt/<dev> live.
+    pub const WKG_NOT_MOUNTED: &str = "wkg_not_mounted";
+    /// The partition couldn't be read.
+    pub const WKG_UNREAD: &str = "wkg_unread";
+    /// No session (no `.session/session1`), or the overlay's upper isn't it.
+    pub const SESSION: &str = "session";
+    /// Two working directories.
+    pub const DUPLICATE: &str = "duplicate";
+    /// DISTRO_SPECS isn't EasyOS 7.5's.
+    pub const DISTRO: &str = "distro";
+    /// Offline, an ext4 whose journal needs replaying and no snapshot.
+    pub const FS_LOG: &str = crate::rolog::FS_LOG;
+    /// The working partition isn't ext4.
+    pub const NOT_EXT4: &str = "not_ext4";
+    /// The partition is another system's installed root.
+    pub const INSTALLED_ROOT: &str = "installed_root";
+
+    /// Warnings.
+    pub const OTHER_MOUNT: &str = "other_mount";
+    pub const UUID_MISMATCH: &str = "uuid_mismatch";
+    pub const UNCLEAN: &str = "unclean";
+    pub const VERSION: &str = "version";
+    pub const WKG_DEV: &str = "wkg_dev";
+}
+
+// ---- parsers ------------------------------------------------------------
+
+/// What `DISTRO_SPECS` says of the release.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Specs {
+    pub name: Option<String>,
+    pub name_normal: Option<String>,
+    pub version: Option<String>,
+    pub binary_compat: Option<String>,
+    pub compat_version: Option<String>,
+    pub target_arch: Option<String>,
+}
+
+pub fn parse_specs(text: &str) -> Specs {
+    let o = crate::osrel::parse(text);
+    let g = |k: &str| o.get(k).map(str::to_string).filter(|v| !v.is_empty());
+    Specs {
+        name: g("DISTRO_NAME"),
+        name_normal: g("DISTRO_NAME_NORMAL"),
+        version: g("DISTRO_VERSION"),
+        binary_compat: g("DISTRO_BINARY_COMPAT"),
+        compat_version: g("DISTRO_COMPAT_VERSION"),
+        target_arch: g("DISTRO_TARGETARCH"),
+    }
+}
+
+impl Specs {
+    /// Whether these are EasyOS's (`DISTRO_NAME_NORMAL='EasyOS'`).
+    pub fn is_easyos(&self) -> bool {
+        self.name_normal.as_deref() == Some(NAME_NORMAL)
+    }
+
+    /// Where the first boot moved easy.sfs, from the working directory
+    /// (`inc/07new-version`, `inc/09mnt-easy-sfs`):
+    /// `sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs`.
+    pub fn sfs_rel(&self) -> Option<String> {
+        let (b, c, v, a) = (
+            self.binary_compat.as_deref()?,
+            self.compat_version.as_deref()?,
+            self.version.as_deref()?,
+            self.target_arch.as_deref()?,
+        );
+        Some(format!("sfs/easyos/{b}/{c}/easy_{v}_{a}.sfs"))
+    }
+}
+
+/// The os-release the dump records for EasyOS, from DISTRO_SPECS: ID=easyos,
+/// `VERSION_ID` the release (7.5.3).  Never easy.sfs's Devuan one.
+pub fn os_release(s: &Specs) -> OsRelease {
+    let mut v = vec![
+        ("NAME".to_string(), NAME_NORMAL.to_string()),
+        ("ID".to_string(), OS_ID.to_string()),
+    ];
+    if let Some(x) = &s.version {
+        v.push(("VERSION_ID".into(), x.clone()));
+    }
+    if let Some(x) = &s.compat_version {
+        v.push(("VERSION_CODENAME".into(), x.clone()));
+    }
+    let mut pretty = NAME_NORMAL.to_string();
+    if let Some(x) = &s.version {
+        pretty = format!("{pretty} {x}");
+    }
+    if let Some(x) = &s.name {
+        pretty = format!("{pretty} ({x})");
+    }
+    v.push(("PRETTY_NAME".into(), pretty));
+    OsRelease(v)
+}
+
+/// Whether the running system is EasyOS: /etc/DISTRO_SPECS says so.
+pub fn is_easyos(sys: &Sys) -> bool {
+    sys.read(DISTRO_SPECS)
+        .is_some_and(|t| parse_specs(&t).is_easyos())
+}
+
+/// The running system's os-release when it is EasyOS (`is_easyos`), made
+/// from /etc/DISTRO_SPECS (`os_release`); None for any other system.
+pub fn live_os(sys: &Sys) -> Option<OsRelease> {
+    let specs = parse_specs(&sys.read(DISTRO_SPECS)?);
+    specs.is_easyos().then(|| os_release(&specs))
+}
+
+/// The working partition and directory a kernel command line (or a
+/// Limine `cmdline:` value) names: `wkg_uuid=`, `wkg_dir=`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Wkg {
+    pub uuid: Option<String>,
+    pub dir: Option<String>,
+}
+
+pub fn parse_cmdline(text: &str) -> Wkg {
+    let mut w = Wkg::default();
+    for word in cmdline_words(text) {
+        if let Some(u) = word.strip_prefix("wkg_uuid=") {
+            // An empty value names no partition: as if not given (refused
+            // as missing), never a match for a UUID-less device.
+            w.uuid = Some(u.trim().to_ascii_lowercase()).filter(|u| !u.is_empty());
+        } else if let Some(d) = word.strip_prefix("wkg_dir=") {
+            w.dir = Some(norm_dir(&d));
+        }
+    }
+    w
+}
+
+/// The words of a kernel command line as the kernel splits them
+/// (`next_arg`): white space outside double quotes separates, and the
+/// quotes themselves go (`wkg_uuid="X"` and `"wkg_uuid=X"` are both
+/// `wkg_uuid=X`).
+fn cmdline_words(text: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for c in text.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            any = true;
+        } else if c.is_whitespace() && !quoted {
+            if any {
+                out.push(std::mem::take(&mut cur));
+                any = false;
+            }
+        } else {
+            cur.push(c);
+            any = true;
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
+/// A `wkg_dir` as init has it, without its slashes: `easyos/` is `easyos`.
+pub fn norm_dir(d: &str) -> String {
+    d.trim_matches(['"', '\'']).trim_matches('/').to_string()
+}
+
+/// limine.conf's command lines (`cmdline:`, `kernel_cmdline:`), each's
+/// `Wkg`.
+pub fn limine_wkgs(conf: &str) -> Vec<Wkg> {
+    conf.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (k, v) = l.split_once(':')?;
+            matches!(k.trim(), "cmdline" | "kernel_cmdline").then(|| parse_cmdline(v))
+        })
+        .collect()
+}
+
+/// What /etc/rc.d/PUPSTATE says on EasyOS (`inc/15prepare-switch`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Pupstate {
+    pub wkg_uuid: Option<String>,
+    pub wkg_dev: Option<String>,
+    pub wkg_fs: Option<String>,
+    pub wkg_dir: Option<String>,
+    /// Bit 0: easy.sfs copied to RAM; bit 1: the session in zram.
+    pub eosmode: Option<u32>,
+    pub top_level_zram: Option<String>,
+    pub boot_lock: Option<String>,
+}
+
+pub fn parse_pupstate(text: &str) -> Pupstate {
+    let o = crate::osrel::parse(text);
+    let g = |k: &str| o.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    Pupstate {
+        wkg_uuid: g("WKG_UUID").map(|u| u.to_ascii_lowercase()),
+        wkg_dev: g("WKG_DEV").map(|d| d.trim_start_matches("/dev/").to_string()),
+        wkg_fs: g("WKG_FS"),
+        wkg_dir: g("WKG_DIR").map(|d| norm_dir(&d)),
+        eosmode: g("EOSMODE").and_then(|m| m.parse().ok()),
+        top_level_zram: g("EOS_TOP_LEVEL_ZRAM"),
+        boot_lock: g("BOOT_LOCK"),
+    }
+}
+
+/// Why a live dump is refused for where the session is, if it is: the
+/// flag file's text (`.zramtl.flg`, None absent), PUPSTATE's
+/// `EOS_TOP_LEVEL_ZRAM` and `EOSMODE`.  Offline the disk is all there is,
+/// and it is read.
+pub fn zram_refusal(flag: Option<&str>, ps: &Pupstate) -> Option<String> {
+    let flag = flag.map(str::trim);
+    let in_zram = flag != Some("0")
+        || ps.top_level_zram.as_deref().is_some_and(|z| z != "0")
+        || ps.eosmode.is_some_and(|m| m & 2 != 0);
+    in_zram.then(|| format!(
+        "EasyOS: the session is in zram ({}): what changed since the last save is in RAM, and EasyOS writes it to .session/session1 only when it saves (at shutdown, when asked), so the disk isn't the running system and no moment of it can be trusted live. Write 0 to easyos/{ZRAMTL} (EasyOS's own ask-save-zram1 choice: the session written straight to the disk) and reboot, or dump this one offline (`bko-holt dump --disk` from the rescue system) after EasyOS shut down and saved",
+        match flag {
+            None => format!("no {ZRAMTL}: the build's default, EOS_TOP_LEVEL_ZRAM=1"),
+            Some("0") => format!("{ZRAMTL} says 0, but this boot runs with EOS_TOP_LEVEL_ZRAM={} and EOSMODE={}", ps.top_level_zram.as_deref().unwrap_or("?"), ps.eosmode.map_or_else(|| "?".to_string(), |m| m.to_string())),
+            Some(f) => format!("{ZRAMTL} says {f:?}"),
+        }
+    ))
+}
+
+/// The SHA-256 of the file at ABS, None unreadable.
+fn sha(sys: &Sys, abs: &str) -> Option<String> {
+    crate::bytes::sha256_file(&sys.p(abs)).ok()
+}
+
+/// The inode flags of the directory at ABS: Ok(None) where its file system
+/// keeps none (or it isn't there).
+fn dir_flags(sys: &Sys, abs: &str) -> Result<Option<u32>, String> {
+    use crate::load::unflag::Flags;
+    let p = sys.p(abs);
+    let f = match std::fs::File::open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    crate::load::unflag::Kernel.get(&f).map_err(|e| e.to_string())
+}
+
+/// The directories of the partition mounted at BASE, every one the backup
+/// covers, whose flags (FLAGS_OF, by path) say they have an fscrypt policy
+/// (`ENCRYPT_FL`), and those whose flags or entries couldn't be read
+/// ("unknown" is not "no"); as paths relative to BASE.  EasyOS sets its
+/// policies on `FSCRYPT_DIRS`, but easy.sfs ships fscryptctl and the ext4
+/// has `encrypt`, so one may be on any directory.  The walk keeps to
+/// BASE's file system (another mounted there isn't this backup's source)
+/// and follows no symlink.
+pub fn fscrypt_dirs(
+    sys: &Sys,
+    base: &str,
+    flags_of: &dyn Fn(&str) -> Result<Option<u32>, String>,
+) -> (Vec<String>, Vec<String>) {
+    use std::os::unix::fs::MetadataExt;
+    let (mut enc, mut unread) = (Vec::new(), Vec::new());
+    let Ok(top) = std::fs::symlink_metadata(sys.p(base)) else {
+        return (enc, unread);
+    };
+    let dev = top.dev();
+    let mut todo = vec![String::new()];
+    while let Some(rel) = todo.pop() {
+        let abs = if rel.is_empty() { base.to_string() } else { join(base, &rel) };
+        let shown = if rel.is_empty() { "/".to_string() } else { rel.clone() };
+        match flags_of(&abs) {
+            Ok(Some(f)) if f & ENCRYPT_FL != 0 => {
+                // Everything below inherits the policy: named once.
+                enc.push(shown);
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                unread.push(format!("{shown} ({e})"));
+                continue;
+            }
+        }
+        let rd = match std::fs::read_dir(sys.p(&abs)) {
+            Ok(rd) => rd,
+            Err(e) => {
+                unread.push(format!("{shown} ({e})"));
+                continue;
+            }
+        };
+        let mut subs = Vec::new();
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(err) => {
+                    unread.push(format!("{shown} ({err})"));
+                    break;
+                }
+            };
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if !m.is_dir() || m.dev() != dev {
+                continue;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            subs.push(if rel.is_empty() { n } else { format!("{rel}/{n}") });
+        }
+        subs.sort_unstable();
+        // Depth first, in name order.
+        todo.extend(subs.into_iter().rev());
+    }
+    (enc, unread)
+}
+
+/// LIST, at most `FSCRYPT_SHOWN` of it, with how many more.
+fn some_of(list: &[String]) -> String {
+    let mut s = list.iter().take(FSCRYPT_SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if list.len() > FSCRYPT_SHOWN {
+        s.push_str(&format!(" and {} more", list.len() - FSCRYPT_SHOWN));
+    }
+    s
+}
+
+/// The `etc/DISTRO_SPECS` in an initrd that is a plain newc cpio (7.5.3's:
+/// "070701"), None otherwise.  Offline it says which release the initrd
+/// boots, so which sfs it mounts.
+pub fn initrd_specs(b: &[u8]) -> Option<String> {
+    let hex = |s: &[u8]| -> Option<usize> {
+        usize::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok()
+    };
+    let pad = |n: usize| n.div_ceil(4) * 4;
+    let mut off = 0usize;
+    while b.len() >= off.checked_add(110)? {
+        let h = b.get(off..off + 110)?;
+        if !h.starts_with(b"070701") && !h.starts_with(b"070702") {
+            return None;
+        }
+        let fsize = hex(h.get(54..62)?)?;
+        let nsize = hex(h.get(94..102)?)?;
+        let name_end = off.checked_add(110)?.checked_add(nsize)?;
+        let name = b.get(off + 110..name_end.checked_sub(1)?)?;
+        let data = pad(name_end - off) + off;
+        let next = pad(data.checked_add(fsize)?);
+        if name == b"TRAILER!!!" {
+            return None;
+        }
+        let n = name.strip_prefix(b"./").unwrap_or(name);
+        if n == b"etc/DISTRO_SPECS" {
+            return b
+                .get(data..data + fsize)
+                .map(|x| String::from_utf8_lossy(x).into_owned());
+        }
+        off = next;
+    }
+    None
+}
+
+// ---- finding the disk ---------------------------------------------------
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    v.at(path).and_then(Value::as_str)
+}
+
+fn parts(d: &Value) -> impl Iterator<Item = &Value> {
+    d.get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+fn mounted_at(p: &Value) -> Vec<String> {
+    p.get("mounted_at")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn name(v: &Value) -> String {
+    s(v, &["name"]).unwrap_or("").to_string()
+}
+
+/// The node a partition is read through.
+fn node(p: &Value) -> String {
+    s(p, &["path"]).map_or_else(|| format!("/dev/{}", name(p)), str::to_string)
+}
+
+fn fstype(p: &Value) -> &str {
+    s(p, &["content", "type"]).unwrap_or("")
+}
+
+fn fs_uuid(p: &Value) -> String {
+    s(p, &["content", "uuid"]).unwrap_or("").to_ascii_lowercase()
+}
+
+/// The image's FAT: MBR type ef, holding FAT.
+fn is_fat(p: &Value) -> bool {
+    s(p, &["type"]).is_some_and(|t| t.eq_ignore_ascii_case("0xef")) && fstype(p) == "vfat"
+}
+
+/// Where the working partition P is in the tree: /mnt/<its kernel name>,
+/// as EasyOS's initrd mounts it (None for a name that isn't one).
+pub fn wkg_at(p: &Value) -> Option<String> {
+    let n = name(p);
+    crate::sys::safe_name(&n, b"-_").then(|| format!("{WKG_PARENT}/{n}"))
+}
+
+/// What `find` found: the disk, its FAT and the working partition.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub disk: Value,
+    pub wkg: Value,
+    pub esp: Option<Value>,
+}
+
+/// Refusals and warnings, each with its code.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub refusals: Vec<(&'static str, String)>,
+    pub warnings: Vec<(&'static str, String)>,
+}
+
+impl Said {
+    fn refuse(&mut self, code: &'static str, msg: impl Into<String>) {
+        let msg = msg.into();
+        if !self.refusals.iter().any(|(_, m)| *m == msg) {
+            self.refusals.push((code, msg));
+        }
+    }
+
+    fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
+        let msg = msg.into();
+        sys.warn(msg.clone());
+        if !self.warnings.iter().any(|(_, m)| *m == msg) {
+            self.warnings.push((code, msg));
+        }
+    }
+}
+
+/// The disk among DISKS holding the working partition whose file system
+/// UUID is UUID, with its FAT; the layout's faults said in SAID.  None
+/// (said) when no partition has it.
+pub fn find(disks: &[Value], uuid: &str, said: &mut Said) -> Option<Found> {
+    let uuid = uuid.to_ascii_lowercase();
+    let hits: Vec<(Value, Value)> = disks
+        .iter()
+        .flat_map(|d| {
+            let whole = (fs_uuid(d) == uuid).then(|| (d.clone(), d.clone()));
+            whole.into_iter().chain(
+                parts(d)
+                    .filter(|p| fs_uuid(p) == uuid)
+                    .map(|p| (d.clone(), p.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let (disk, wkg) = match hits.as_slice() {
+        [] => {
+            said.refuse(code::NOT_EASYOS, format!("EasyOS: no partition here has the file system UUID {uuid} the kernel's command line names (wkg_uuid=): not EasyOS on a disk bko-holt reads"));
+            return None;
+        }
+        [one] => one.clone(),
+        more => {
+            said.refuse(code::DUPLICATE, format!("EasyOS: {} file systems have the UUID {uuid} ({}): another copy of the EasyOS image is attached (every one has the same UUID), and EasyOS boots from the first it finds; detach it", more.len(), more.iter().map(|(_, p)| name(p)).collect::<Vec<_>>().join(", ")));
+            return None;
+        }
+    };
+    if wkg == disk {
+        said.refuse(code::LAYOUT, format!("EasyOS: the working partition {} is a whole disk, not a partition of EasyOS's MBR image", name(&wkg)));
+        return None;
+    }
+    check_layout(&disk, &wkg, said);
+    let fats: Vec<&Value> = parts(&disk).filter(|p| is_fat(p)).collect();
+    let esp = match fats.as_slice() {
+        [] => {
+            said.refuse(code::FAT, format!("EasyOS: {} has no FAT partition of MBR type ef: bko-holt restores EasyOS's image (Limine on a small FAT, p1) only", name(&disk)));
+            None
+        }
+        [e] => Some((*e).clone()),
+        more => {
+            said.refuse(code::LAYOUT, format!("EasyOS: {} has {} FAT partitions of type ef ({}): the image has one", name(&disk), more.len(), more.iter().map(|p| name(p)).collect::<Vec<_>>().join(", ")));
+            None
+        }
+    };
+    Some(Found { disk, wkg, esp })
+}
+
+/// The disk's faults for this module: not MBR, a working partition that
+/// isn't ext4, or a partition that is neither the FAT, the working
+/// partition nor swap (load would make it again empty).
+fn check_layout(disk: &Value, wkg: &Value, said: &mut Said) {
+    let dn = name(disk);
+    if s(disk, &["partition_table", "type"]) != Some("dos") {
+        said.refuse(code::LAYOUT, format!("EasyOS: {dn}'s partition table is {}, not MBR: bko-holt restores the layout of EasyOS's drive image (MBR, the FAT and the ext4) only", s(disk, &["partition_table", "type"]).unwrap_or("unknown")));
+    }
+    if fstype(wkg) != "ext4" {
+        said.refuse(code::NOT_EXT4, format!("EasyOS: the working partition {} is {}, not ext4: bko-holt reads the image's ext4 only", name(wkg), if fstype(wkg).is_empty() { "of no known type" } else { fstype(wkg) }));
+    }
+    let others: Vec<String> = parts(disk)
+        .filter(|p| name(p) != name(wkg) && !is_fat(p) && fstype(p) != "swap")
+        .map(|p| format!("{} ({})", name(p), if fstype(p).is_empty() { "no file system" } else { fstype(p) }))
+        .collect();
+    if !others.is_empty() {
+        said.refuse(code::LAYOUT, format!("EasyOS: {dn} has other partitions besides the FAT and the working partition ({}): they wouldn't be in the backup, and a restore would make them again empty; back them up on their own, or dump with them on another disk", others.join(", ")));
+    }
+}
+
+// ---- reading -------------------------------------------------------------
+
+fn join(base: &str, rel: &str) -> String {
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        base.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{rel}", base.trim_end_matches('/'))
+    }
+}
+
+/// F(Some(BASE)) with the ext4 P readable at BASE: where it is mounted at
+/// AT (live), else a read-only mount of dump's own under `RUN_DIR`
+/// (`crate::rolog`: a dirty journal replayed into a throwaway snapshot,
+/// never into the source), removed after; F(None) when that can't be made.
+/// Offline only past the first case: a live dump never gets here with the
+/// partition elsewhere (`build` refuses it unread), so it makes no mount on
+/// a running EasyOS, whose /run is a directory of the session.
+fn with_read<R: Default>(
+    sys: &Sys,
+    p: &Value,
+    at: &str,
+    tag: &str,
+    log: &mut Vec<String>,
+    f: impl FnOnce(Option<&str>) -> R,
+) -> R {
+    if !at.is_empty() && mounted_at(p).iter().any(|m| m == at) {
+        return f(Some(at));
+    }
+    if !sys.privileged || !crate::sys::safe_name(&name(p), b"-_") {
+        return f(None);
+    }
+    let own = format!("{RUN_DIR}/easyos-{tag}");
+    let dev = node(p);
+    let words = RoMountWords {
+        cant_make: format!("EasyOS: can't make {own} to read {dev}"),
+        mount_failed: format!("EasyOS: a read-only mount of {dev} at {own} failed, so boot.easyos doesn't say what it holds"),
+        still_mounted: format!("EasyOS: {dev} is still mounted read-only at {own}; `umount {own}` when this dump is done"),
+    };
+    let mut f = Some(f);
+    match crate::rolog::with_ro_mount(sys, fstype(p), &dev, &name(p), &own, &words, |b| {
+        f.take().map(|g| g(Some(b)))
+    }) {
+        Ok(Some(Some(r))) => r,
+        Ok(_) => f.map_or_else(R::default, |g| g(None)),
+        Err(e) => {
+            log.push(format!("EasyOS: {e}"));
+            f.map_or_else(R::default, |g| g(None))
+        }
+    }
+}
+
+/// The FAT's part of boot.easyos, read off the partition P of the disk at
+/// DISK_PATH (`crate::fatfs`): Limine's files, each's SHA-256, and what
+/// limine.conf's command lines name.
+fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
+    use crate::bytes::OffsetSource;
+    let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+    let base = Obj::new()
+        .set("device", name(p))
+        .set("fstype", fstype(p))
+        .set("volume_id", s(p, &["content", "uuid"]))
+        .set("label", s(p, &["content", "label"]));
+    let Some(src) = sys.open_dev(disk_path) else {
+        return base.set("read", false).build();
+    };
+    let part = OffsetSource {
+        inner: &src,
+        start,
+        len: size,
+    };
+    let vol = match crate::fatfs::Volume::open(&part) {
+        Ok(v) => v,
+        Err(e) => {
+            sys.warn(format!(
+                "EasyOS: the FAT {} can't be read ({e}), so boot.easyos doesn't say what it holds",
+                name(p)
+            ));
+            return base.set("read", false).build();
+        }
+    };
+    let bytes = |path: &str| match vol.find(path) {
+        Ok(Some(e)) if !e.dir => vol.read_file(&e, 64 << 20).ok(),
+        _ => None,
+    };
+    let file = |path: &str| {
+        bytes(path).map(|b| {
+            Obj::new()
+                .set("size_bytes", b.len())
+                .set("sha256", crate::bytes::sha256_hex(&b))
+                .build()
+        })
+    };
+    let conf = bytes(LIMINE_CONF).map(|b| String::from_utf8_lossy(&b).into_owned());
+    let wkgs = conf.as_deref().map(limine_wkgs).unwrap_or_default();
+    let mut uuids: Vec<String> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    for w in &wkgs {
+        if let Some(u) = &w.uuid {
+            if !uuids.contains(u) {
+                uuids.push(u.clone());
+            }
+        }
+        if let Some(d) = &w.dir {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+    }
+    base.set("read", true)
+        .set("limine_conf", file(LIMINE_CONF))
+        .set("limine_wkg_uuids", uuids)
+        .set("limine_wkg_dirs", dirs)
+        .set("bootx64", file(BOOTX64))
+        .set("bootia32", file(BOOTIA32))
+        .set("limine_bios_sys", file(LIMINE_BIOS))
+        .build()
+}
+
+/// One of the tree's roots in boot.easyos.partitions.
+fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
+    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+    Obj::new()
+        .set("role", role)
+        .set("device", name(p))
+        .set("disk", name(disk))
+        .set("number", g("number"))
+        .set("type", g("type"))
+        .set("bootable", g("bootable"))
+        .set("start_bytes", g("start_bytes"))
+        .set("size_bytes", g("size_bytes"))
+        .set("fstype", fstype(p))
+        .set("fs_label", s(p, &["content", "label"]))
+        .set("fs_uuid", s(p, &["content", "uuid"]))
+        .set("at", at)
+        .set("mounted_there", mounted_at(p).iter().any(|m| m == at))
+        .build()
+}
+
+const WKG_NOTE: &str = "EasyOS: the working partition (the ext4 EasyOS has at /mnt/<its name>): the working directory's vmlinuz, initrd, sfs files, releases, containers, files and the session, whose .session/session1 is the running system's overlay upper (its 0:0 character-device whiteouts and trusted.overlay.* xattrs kept as they are; read as root) and whose .session/tempwork load restores empty. Read here, never through the merged /";
+const ESP_NOTE: &str = "EasyOS: the FAT (p1: Limine, limine.conf, EFI/BOOT), which EasyOS mounts nowhere: mounted read-only here for the backup and unmounted after (one mounted elsewhere is read there)";
+
+/// The backup's sources: the two roots, sorted by path.  LIVE: the ext4
+/// where EasyOS has it; else with the mount a backup makes for it.
+fn sources_of(f: &Found, at: &str, live: bool) -> Vec<BackupSource> {
+    let mut out = Vec::new();
+    let there = mounted_at(&f.wkg).iter().any(|m| m == at);
+    let ty = fstype(&f.wkg).to_string();
+    out.push(BackupSource {
+        path: at.to_string(),
+        from: (live && there).then(|| at.to_string()),
+        mount: (!(live && there)).then(|| MountHint {
+            device: node(&f.wkg),
+            fstype: ty.clone(),
+            options: crate::rolog::clean_options(&ty).to_string(),
+            command: crate::rolog::hint_command(&ty, &node(&f.wkg), at),
+        }),
+        device: Some(name(&f.wkg)),
+        fstype: ty,
+        source: node(&f.wkg),
+        subvol: None,
+        note: Some(WKG_NOTE.to_string()),
+    });
+    if let Some(e) = &f.esp {
+        let all = mounted_at(e);
+        let from = if all.iter().any(|m| m == ESP_AT) {
+            Some(ESP_AT.to_string())
+        } else {
+            all.first().cloned()
+        };
+        out.push(BackupSource {
+            path: ESP_AT.to_string(),
+            mount: from.is_none().then(|| MountHint {
+                device: node(e),
+                fstype: fstype(e).to_string(),
+                options: HINT_VFAT_OPTIONS.to_string(),
+                command: None,
+            }),
+            from,
+            device: Some(name(e)),
+            fstype: fstype(e).to_string(),
+            source: node(e),
+            subvol: None,
+            note: Some(ESP_NOTE.to_string()),
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// What the live or offline caller knows of the running system.
+struct Seen {
+    live: bool,
+    /// Live: /etc/DISTRO_SPECS.
+    specs: Option<Specs>,
+    pupstate: Option<Pupstate>,
+    /// The kernel's command line's (live) or limine.conf's (offline).
+    wkg: Wkg,
+}
+
+/// What was read off the partition.
+struct Collected {
+    wkg: Value,
+    session: Value,
+    distro: Value,
+    os: Option<OsRelease>,
+    arch: Option<String>,
+    read: bool,
+}
+
+impl Default for Collected {
+    fn default() -> Self {
+        Self {
+            wkg: Value::Null,
+            session: Value::Null,
+            distro: Value::Null,
+            os: None,
+            arch: None,
+            read: false,
+        }
+    }
+}
+
+/// boot.easyos and what goes with it in the rest of the dump.
+pub struct Dump {
+    pub json: Value,
+    /// `storage.backup_sources`: the two roots, in place of the mounts'.
+    pub sources: Vec<BackupSource>,
+    /// The tree's devices (kernel names).
+    pub devices: Vec<String>,
+    /// os-release made from DISTRO_SPECS, and the architecture.
+    pub os: Option<OsRelease>,
+    pub arch: Option<String>,
+    pub refusals: Vec<String>,
+}
+
+fn finish(
+    o: Obj,
+    said: &Said,
+    sources: Vec<BackupSource>,
+    devices: Vec<String>,
+    os: Option<OsRelease>,
+    arch: Option<String>,
+) -> Dump {
+    let refusals: Vec<String> = said.refusals.iter().map(|(_, m)| m.clone()).collect();
+    let json = o
+        .set("refusals", refusals.clone())
+        .set(
+            "refusal_codes",
+            said.refusals.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        )
+        .set(
+            "warning_codes",
+            said.warnings.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+        )
+        .build();
+    Dump {
+        json,
+        sources,
+        devices,
+        os,
+        arch,
+        refusals,
+    }
+}
+
+/// A file's size and SHA-256, or null when it isn't one.
+fn file_json(sys: &Sys, abs: &str, rel: &str) -> Value {
+    if !sys.is_file(abs) || sys.readlink(abs).is_some() {
+        return Value::Null;
+    }
+    Obj::new()
+        .set("path", rel)
+        .set("size_bytes", sys.file_size(abs))
+        .set("sha256", sha(sys, abs))
+        .build()
+}
+
+/// The release in DISTRO_SPECS checked: EasyOS 7.5 for amd64, 7.5.3 the one
+/// tried.
+fn check_specs(sys: &Sys, specs: &Specs, source: &str, said: &mut Said) {
+    if !specs.is_easyos() {
+        said.refuse(code::DISTRO, format!("EasyOS: {source} has no DISTRO_NAME_NORMAL='EasyOS', so which system this is isn't known"));
+    }
+    match specs.version.as_deref() {
+        Some(v) if v.strip_prefix(SERIES).is_some_and(|r| r.starts_with('.')) => {
+            if v != CHECKED {
+                said.warn(sys, code::VERSION, format!("EasyOS: this is {v}; bko-holt's EasyOS support was checked on {CHECKED} (the layout, the session and Limine's files are read as 7.5.3 has them)"));
+            }
+        }
+        Some(v) => said.refuse(code::DISTRO, format!("EasyOS: DISTRO_VERSION is {v}: bko-holt supports EasyOS {SERIES} (Excalibur, checked on {CHECKED}) only")),
+        None => said.refuse(code::DISTRO, format!("EasyOS: no DISTRO_VERSION in {source}")),
+    }
+    if let Some(a) = specs.target_arch.as_deref().filter(|a| *a != "amd64") {
+        said.refuse(code::DISTRO, format!("EasyOS: DISTRO_TARGETARCH is {a}: only amd64 is supported"));
+    }
+}
+
+/// Reads the working directory DIR on the partition at BASE.
+fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Collected {
+    let mut c = Collected {
+        read: true,
+        ..Collected::default()
+    };
+    let d = join(base, dir);
+    let shown = if dir.is_empty() { "/".to_string() } else { format!("{dir}/") };
+    // The release: live /etc/DISTRO_SPECS; offline the initrd's (a plain
+    // cpio), which says which sfs it mounts.
+    let (specs, source) = if m.live {
+        (m.specs.clone().unwrap_or_default(), DISTRO_SPECS.to_string())
+    } else {
+        let from_initrd = sys
+            .read_bytes(&join(&d, INITRD))
+            .as_deref()
+            .and_then(initrd_specs)
+            .map(|t| parse_specs(&t));
+        match from_initrd {
+            Some(sp) => (sp, format!("{shown}{INITRD} etc/DISTRO_SPECS")),
+            None => {
+                said.refuse(code::DISTRO, format!("EasyOS: {shown}{INITRD} isn't a plain cpio with etc/DISTRO_SPECS (as 7.5.3's is), so which release it boots, and so which sfs, isn't known"));
+                (Specs::default(), format!("{shown}{INITRD}"))
+            }
+        }
+    };
+    check_specs(sys, &specs, &source, said);
+    c.arch = Some("x86_64".into());
+    c.distro = Obj::new()
+        .set("source", source)
+        .set("name", specs.name.clone())
+        .set("name_normal", specs.name_normal.clone())
+        .set("version", specs.version.clone())
+        .set("binary_compat", specs.binary_compat.clone())
+        .set("compat_version", specs.compat_version.clone())
+        .set("target_arch", specs.target_arch.clone())
+        .build();
+    c.os = Some(os_release(&specs));
+    // The kernel, the initrd and the sfs the initrd mounts: where the first
+    // boot moved it, else (never booted) easy.sfs in the directory.
+    let kernel = file_json(sys, &join(&d, KERNEL), &join(dir, KERNEL));
+    let initrd = file_json(sys, &join(&d, INITRD), &join(dir, INITRD));
+    let moved = specs.sfs_rel().map(|r| join(dir, &r));
+    let sfs = moved
+        .as_deref()
+        .map(|r| file_json(sys, &join(base, r), r))
+        .filter(|v| !v.is_null())
+        .unwrap_or_else(|| file_json(sys, &join(&d, IMAGE_SFS), &join(dir, IMAGE_SFS)));
+    for (v, what) in [(&kernel, KERNEL), (&initrd, INITRD)] {
+        if v.is_null() {
+            said.refuse(code::NOT_EASYOS, format!("EasyOS: the working directory {shown} has no {what}"));
+        }
+    }
+    if sfs.is_null() {
+        said.refuse(code::NOT_EASYOS, format!("EasyOS: the working directory {shown} has neither {IMAGE_SFS} nor {}: the sfs this initrd mounts isn't there", moved.as_deref().unwrap_or("sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs")));
+    }
+    // Lockdown, fscrypt and the session's mode.
+    if sys.exists(&join(&d, LOCKDOWN)) {
+        said.refuse(code::LOCKDOWN, format!("EasyOS: {shown}{LOCKDOWN} is there: the next boot runs in lockdown (the working partition unmounted, everything in RAM), so nothing of it would be on the disk; remove it (the initrd menu's \"Remove lockdown\") and dump then"));
+    }
+    // Every directory of the partition: the backup is all of it.
+    let (enc, unread) = fscrypt_dirs(sys, base, &|p| dir_flags(sys, p));
+    if !enc.is_empty() {
+        said.refuse(code::FSCRYPT, format!("EasyOS: an fscrypt policy (EasyOS's folder encryption, set with a boot password, or fscryptctl's) is on the working partition's {}: the files there are kept encrypted on the disk, under keys of that password, and a restore can't make the same encrypted names, contents and policies again, so it wouldn't be the source's; bko-holt supports EasyOS installed with no password (ENTER at the first boot's password prompt) and no other policy", some_of(&enc)));
+    }
+    if !unread.is_empty() {
+        said.refuse(code::FSCRYPT, format!("EasyOS: whether the working partition's {} has an fscrypt policy couldn't be read (its inode flags or its entries), so whether the backup would be of encrypted files isn't known", some_of(&unread)));
+    }
+    let zramtl = sys.read(&join(&d, ZRAMTL));
+    if m.live {
+        if let Some(r) = zram_refusal(zramtl.as_deref(), m.pupstate.as_ref().unwrap_or(&Pupstate::default())) {
+            said.refuse(code::ZRAM, r);
+        }
+    }
+    let fsckme = sys.exists(&join(&d, FSCKME));
+    if !m.live && fsckme {
+        said.warn(sys, code::UNCLEAN, format!("EasyOS: {shown}{FSCKME} is there: EasyOS wasn't shut down cleanly, so the session may be as a power cut left it"));
+    }
+    c.wkg = Obj::new()
+        .set("read", true)
+        .set("kernel", kernel)
+        .set("initrd", initrd)
+        .set("sfs", sfs)
+        .set("zramtl", zramtl.as_deref().map(str::trim))
+        .set("lockdown_flg", sys.exists(&join(&d, LOCKDOWN)))
+        .set("fsckme_flg", fsckme)
+        .set("fscrypt", enc)
+        .build();
+    // The session: the overlay's upper and its work directory.
+    let upper = join(&d, UPPER);
+    let work = join(&d, TEMPWORK);
+    if !sys.is_dir(&upper) || sys.readlink(&upper).is_some() {
+        said.refuse(code::SESSION, format!("EasyOS: the working directory {shown} has no {UPPER}/: EasyOS hasn't booted from it, or this is an older layout (before 2025's .session/session1)"));
+    }
+    // overlayfs's own work/ (and whatever a boot left): load restores it
+    // empty, as EasyOS's initrd empties it at each boot; said, no warning.
+    let work_entries = sys.list(&work);
+    let count = sys
+        .is_dir(&upper)
+        .then(|| crate::puppy::count_upper(&sys.p(&upper)))
+        .flatten();
+    c.session = Obj::new()
+        .set("upper", sys.is_dir(&upper))
+        .set("tempwork", sys.is_dir(&work))
+        .set("tempwork_entries", work_entries)
+        .set("upper_entries", count.as_ref().map(|x| x.entries))
+        .set("whiteouts", count.as_ref().map(|x| x.whiteouts))
+        .set("other_devices", count.as_ref().map(|x| x.other_devices))
+        .build();
+    c
+}
+
+fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
+    let Some(f) = f else {
+        if said.refusals.is_empty() {
+            said.refuse(code::NOT_EASYOS, "EasyOS: no working partition was found");
+        }
+        return finish(
+            Obj::new().set("live", m.live),
+            &said,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        );
+    };
+    let disk_name = name(&f.disk);
+    let esp = f
+        .esp
+        .as_ref()
+        .map_or(Value::Null, |p| esp_json(sys, &node(&f.disk), p));
+    let yes = |v: &Value, k: &str| v.get(k).is_some_and(|x| !x.is_null());
+    if f.esp.is_some() {
+        if esp.get("read") != Some(&Value::Bool(true)) {
+            said.refuse(code::FAT, format!("EasyOS: the FAT {} couldn't be read, so what boots this install isn't known", f.esp.as_ref().map(name).unwrap_or_default()));
+        } else if !yes(&esp, "limine_conf") || !yes(&esp, "bootx64") {
+            said.refuse(code::FAT, format!("EasyOS: the FAT {} has no {LIMINE_CONF} or no {BOOTX64}: not the Limine the EasyOS image boots by", f.esp.as_ref().map(name).unwrap_or_default()));
+        }
+    }
+    let dir = m.wkg.dir.clone().unwrap_or_default();
+    if !crate::puppy::safe_rel(&dir) {
+        // Refused before anything is read under it.
+        said.refuse(code::NOT_EASYOS, format!("EasyOS: wkg_dir {dir:?} has characters load doesn't put in a glob or a path"));
+        return finish(Obj::new().set("live", m.live), &said, Vec::new(), Vec::new(), None, None);
+    }
+    let Some(at) = wkg_at(&f.wkg) else {
+        said.refuse(code::LAYOUT, format!("EasyOS: the working partition's name {:?} isn't one load puts in a path", name(&f.wkg)));
+        return finish(Obj::new().set("live", m.live), &said, Vec::new(), Vec::new(), None, None);
+    };
+    let there = mounted_at(&f.wkg).iter().any(|x| *x == at);
+    let mut log = Vec::new();
+    let collected = if m.live && !there {
+        // Refused, and not read: live, a mount of dump's own would be of a
+        // device the running system may be writing, and under RUN_DIR,
+        // which on EasyOS is a directory of the session (no tmpfs).
+        said.refuse(code::WKG_NOT_MOUNTED, format!("EasyOS: {} isn't mounted at {at}, where EasyOS's initrd mounts the working partition: not a running EasyOS as this module knows it", name(&f.wkg)));
+        Collected::default()
+    } else {
+        with_read(sys, &f.wkg, if m.live { &at } else { "" }, "wkg", &mut log, |b| match b {
+            Some(base) if crate::puppy::is_installed_root(sys, base) => {
+                said.refuse(code::INSTALLED_ROOT, format!("EasyOS: {} holds an EasyOS working directory but is itself another system's installed root (/etc/fstab and an os-release): bko-holt backs up that installed system, not EasyOS run from files on it", name(&f.wkg)));
+                Collected::default()
+            }
+            Some(base) => collect(sys, base, &dir, m, &mut said),
+            None => Collected::default(),
+        })
+    };
+    for r in log {
+        said.refuse(code::FS_LOG, r);
+    }
+    let said_why = said.refusals.iter().any(|(c, _)| {
+        matches!(*c, code::FS_LOG | code::WKG_NOT_MOUNTED | code::INSTALLED_ROOT)
+    });
+    if !collected.read && !said_why {
+        said.refuse(code::WKG_UNREAD, format!("EasyOS: {} couldn't be read (not mounted at {at}, and a read-only mount failed or dump isn't root)", name(&f.wkg)));
+    }
+    // What names the working partition's UUID: Limine's cmdline.
+    let uuid = fs_uuid(&f.wkg);
+    let other: Vec<String> = esp
+        .get("limine_wkg_uuids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|u| *u != uuid)
+        .map(str::to_string)
+        .collect();
+    if !other.is_empty() {
+        said.warn(sys, code::UUID_MISMATCH, format!("EasyOS: limine.conf names wkg_uuid={} where the working partition is {uuid}: restored as it is, it finds nothing there", other.join(", ")));
+    }
+    let sources = sources_of(&f, &at, m.live);
+    let devices: Vec<String> = sources.iter().filter_map(|x| x.device.clone()).collect();
+    let mut partitions = Vec::new();
+    if let Some(p) = &f.esp {
+        partitions.push(part_json("esp", &f.disk, p, ESP_AT));
+    }
+    partitions.push(part_json("wkg", &f.disk, &f.wkg, &at));
+    let ps = m.pupstate.as_ref().map(|p| {
+        Obj::new()
+            .set("wkg_uuid", p.wkg_uuid.clone())
+            .set("wkg_dev", p.wkg_dev.clone())
+            .set("wkg_fs", p.wkg_fs.clone())
+            .set("wkg_dir", p.wkg_dir.clone())
+            .set("eosmode", p.eosmode)
+            .set("eos_top_level_zram", p.top_level_zram.clone())
+            .set("boot_lock", p.boot_lock.clone())
+            .build()
+    });
+    let o = Obj::new()
+        .set("live", m.live)
+        .set("disk", disk_name.as_str())
+        .set("wkg_uuid", m.wkg.uuid.clone())
+        .set("wkg_dir", dir.as_str())
+        .set("wkg_at", at.as_str())
+        .set("partitions", partitions)
+        .set("pupstate", ps)
+        .set("distro", collected.distro)
+        .set("wkg", collected.wkg)
+        .set("session", collected.session)
+        .set("esp", esp)
+        .set("boot_areas", crate::tinyhat::boot_areas_of(sys, &f.disk, "EasyOS"));
+    finish(o, &said, sources, devices, collected.os, collected.arch)
+}
+
+/// The live input from the report.
+pub struct LiveInput<'a> {
+    pub disks: &'a [Value],
+    pub mounts: &'a [Mount],
+    /// The generic `backup_sources`, for the warning about what isn't in the tree.
+    pub sources: &'a [BackupSource],
+}
+
+/// The overlay mounted at `/`'s upper directory, from its options.
+fn root_upper(mounts: &[Mount]) -> Option<String> {
+    let m = mounts
+        .iter()
+        .rev()
+        .find(|m| m.target == "/" && m.fstype == "overlay")?;
+    m.super_options
+        .split(',')
+        .find_map(|o| o.strip_prefix("upperdir="))
+        .map(str::to_string)
+}
+
+/// boot.easyos of a running EasyOS (`is_easyos`), None for any other
+/// system.
+pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
+    let specs = parse_specs(&sys.read(DISTRO_SPECS)?);
+    if !specs.is_easyos() {
+        return None;
+    }
+    let mut said = Said::default();
+    let cmd = parse_cmdline(&sys.read(CMDLINE).unwrap_or_default());
+    let ps = sys.read(PUPSTATE).map(|t| parse_pupstate(&t)).unwrap_or_default();
+    if ps.boot_lock.is_some() {
+        said.refuse(code::LOCKDOWN, format!("EasyOS: this boot runs in lockdown (PUPSTATE's BOOT_LOCK={}): the working partition is unmounted and everything is in RAM, so nothing of the running system is on the disk", ps.boot_lock.as_deref().unwrap_or("")));
+    }
+    let uuid = cmd.uuid.clone();
+    let wkg = Wkg {
+        uuid: uuid.clone(),
+        dir: cmd.dir.clone().or_else(|| ps.wkg_dir.clone()),
+    };
+    let found = match &uuid {
+        Some(u) => find(i.disks, u, &mut said),
+        None => {
+            said.refuse(code::CMDLINE, format!("EasyOS: the kernel's command line has no wkg_uuid= (or an empty one; Limine's limine.conf of the EasyOS image names the working partition by its UUID): bko-holt reads EasyOS booted from its image's working partition only"));
+            None
+        }
+    };
+    if let (Some(f), Some(dev)) = (&found, ps.wkg_dev.as_deref()) {
+        if name(&f.wkg) != dev {
+            said.warn(sys, code::WKG_DEV, format!("EasyOS: PUPSTATE's WKG_DEV is {dev}, but the partition with wkg_uuid= is {}", name(&f.wkg)));
+        }
+    }
+    // The overlay's upper must be the session on the working partition:
+    // in zram mode it is zram's, the session a lower layer.
+    if let Some(f) = &found {
+        if let Some(at) = wkg_at(&f.wkg) {
+            let want = join(&join(&at, wkg.dir.as_deref().unwrap_or("")), UPPER);
+            match root_upper(i.mounts) {
+                Some(u) if u.trim_end_matches('/') == want => {}
+                Some(u) => said.refuse(code::SESSION, format!("EasyOS: the overlay at / has its upper at {u}, not {want}: the session isn't written straight to the disk (zram mode, or a layout bko-holt doesn't know), so the disk isn't the running system")),
+                None => said.refuse(code::SESSION, "EasyOS: / isn't an overlay with an upper layer: not EasyOS running from its working partition".to_string()),
+            }
+        }
+    }
+    let m = Seen {
+        live: true,
+        specs: Some(specs),
+        pupstate: Some(ps),
+        wkg,
+    };
+    let mut d = build(sys, found, said, &m);
+    // Every other file system mounted: not in the tree, said now.
+    let others: Vec<&BackupSource> = i
+        .sources
+        .iter()
+        .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
+        .collect();
+    for x in &others {
+        sys.warn(format!("EasyOS: {} ({}) is not in the backup tree, which is the working partition and the FAT only (docs/design/easyos.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));
+    }
+    if !others.is_empty() {
+        add_warning_code(&mut d.json, code::OTHER_MOUNT);
+    }
+    Some(d)
+}
+
+fn add_warning_code(v: &mut Value, c: &str) {
+    if let Some(Value::Arr(a)) = v.get_mut("warning_codes") {
+        if !a.iter().any(|x| x.as_str() == Some(c)) {
+            a.push(Value::from(c));
+        }
+    }
+}
+
+/// Whether a disk read offline may hold EasyOS's image: an MBR table with
+/// a FAT of type ef and an ext4.
+pub fn may_be_easyos_disk(d: &Value) -> bool {
+    s(d, &["partition_table", "type"]) == Some("dos")
+        && parts(d).any(is_fat)
+        && parts(d).any(|p| fstype(p) == "ext4")
+}
+
+/// Whether NAMES (a directory's entries) are an EasyOS working directory's:
+/// the kernel and the initrd, with easy.sfs (never booted) or the `sfs`
+/// folder the first boot moves it to.
+pub fn is_wkg_dir(names: &[String]) -> bool {
+    let has = |n: &str| names.iter().any(|x| x == n);
+    has(KERNEL) && has(INITRD) && (has(IMAGE_SFS) || (has("sfs") && has("releases")))
+}
+
+/// boot.easyos of the disks DISKS read offline (`dump --disk`), None when no
+/// disk holds EasyOS's image.  The FAT's limine.conf says which partition
+/// (wkg_uuid=) and directory (wkg_dir=); the partition is mounted
+/// read-only to look (`crate::rolog`).
+pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
+    let mut hits: Vec<(String, Wkg)> = Vec::new();
+    let mut log = Vec::new();
+    let mut unsafe_dirs: Vec<String> = Vec::new();
+    for d in disks.iter().filter(|d| may_be_easyos_disk(d)) {
+        for e in parts(d).filter(|p| is_fat(p)) {
+            let esp = esp_json(sys, &node(d), e);
+            let uuids: Vec<String> = esp
+                .get("limine_wkg_uuids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            let dir = esp
+                .get("limine_wkg_dirs")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            for u in uuids {
+                let Some(p) = parts(d).find(|p| fs_uuid(p) == u && fstype(p) == "ext4") else {
+                    continue;
+                };
+                let look = dir.clone().unwrap_or_else(|| "easyos".into());
+                if !crate::puppy::safe_rel(&look) {
+                    // Not listed: a path load wouldn't make isn't read.
+                    if !unsafe_dirs.contains(&look) {
+                        unsafe_dirs.push(look);
+                    }
+                    continue;
+                }
+                let ok = with_read(sys, p, "", &format!("probe-{}", name(p)), &mut log, |b| {
+                    b.is_some_and(|b| is_wkg_dir(&sys.list(&join(b, &look))))
+                });
+                if ok && !hits.iter().any(|(x, _)| *x == u) {
+                    hits.push((u, Wkg { uuid: None, dir: Some(look) }));
+                }
+            }
+        }
+    }
+    let mut said = Said::default();
+    let none = Seen { live: false, specs: None, pupstate: None, wkg: Wkg::default() };
+    let (uuid, w) = match hits.as_slice() {
+        [] => {
+            if log.is_empty() && unsafe_dirs.is_empty() {
+                return None;
+            }
+            for d in unsafe_dirs {
+                said.refuse(code::NOT_EASYOS, format!("EasyOS: limine.conf's wkg_dir {d:?} has characters load doesn't put in a glob or a path; the working partition wasn't read"));
+            }
+            for r in log {
+                let r = r.strip_prefix("EasyOS: ").unwrap_or(&r);
+                said.refuse(code::FS_LOG, format!("while looking for EasyOS's working partition: {r}"));
+            }
+            return Some(build(sys, None, said, &none));
+        }
+        [one] => one.clone(),
+        more => {
+            said.refuse(code::DUPLICATE, format!("EasyOS: {} EasyOS working partitions on the disks ({}): dump --disk the disk of one", more.len(), more.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>().join(", ")));
+            return Some(build(sys, None, said, &none));
+        }
+    };
+    let found = find(disks, &uuid, &mut said);
+    let m = Seen {
+        live: false,
+        specs: None,
+        pupstate: None,
+        wkg: Wkg { uuid: Some(uuid), dir: w.dir },
+    };
+    Some(build(sys, found, said, &m))
+}
+
+/// BOOT (the dump's boot section) with boot.easyos in it.
+pub fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
+    if let Some(d) = d {
+        boot.put("easyos", d.json.clone());
+    }
+    boot
+}
+
+/// Why a dump can't be used, when it's EasyOS's and refused.
+pub fn refusal(v: &Value) -> Option<String> {
+    let r: Vec<&str> = v
+        .at(&["boot", "easyos", "refusals"])
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!r.is_empty()).then(|| r.join("; "))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// EasyOS 7.5.3's /etc/DISTRO_SPECS (easy.sfs's and the initrd's), the
+    /// fields read.
+    pub(crate) const SPECS: &str = "#One or more words that identify this distribution:\nDISTRO_NAME='Easy Excalibur64'\nDISTRO_NAME_LONG='Easy Excalibur64'\nDISTRO_NAME_NORMAL='EasyOS'\nDISTRO_NAME_SHORT='Easy'\n#version number of this distribution:\nDISTRO_VERSION=7.5.3\nDISTRO_BINARY_COMPAT='devuan'\nDISTRO_FILE_PREFIX='excalibur64'\nDISTRO_COMPAT_VERSION='excalibur'\nDISTRO_TARGETARCH='amd64'\nDISTRO_DB_SUBNAME='excalibur'\n";
+    /// easy.sfs's /etc/os-release: Devuan's.
+    pub(crate) const DEVUAN: &str = "PRETTY_NAME=\"Devuan GNU/Linux 6 (excalibur)\"\nNAME=\"Devuan GNU/Linux\"\nVERSION_ID=\"6\"\nVERSION=\"6 (excalibur)\"\nVERSION_CODENAME=\"excalibur\"\nID=devuan\nID_LIKE=debian\n";
+    /// The image's limine.conf.
+    pub(crate) fn limine_conf(uuid: &str) -> String {
+        format!("timeout: 0\n\n/EasyOS 7.5.3\n    protocol: linux\n    kernel_path: boot(2):/easyos/vmlinuz\n    cmdline: rw intel_iommu=igfx_off wkg_uuid={uuid} wkg_dir=easyos/\n")
+    }
+    /// PUPSTATE as inc/15prepare-switch writes it, session on the disk.
+    pub(crate) fn pupstate(dev: &str, uuid: &str, eosmode: u32, zram: u32) -> String {
+        format!("PUPMODE=6\nEOSMODE={eosmode}\nWKG_UUID='{uuid}'\nWKG_DEV='{dev}'\nWKG_FS='ext4'\nWKG_DIR='easyos/'\nQSFS_PATH='/mnt/{dev}/easyos/releases/easy-7.5.3/'\nWKGDRV_SPEED=12\nEXTRASFSLIST=''\nEOS_TOP_LEVEL_ZRAM='{zram}'\nEOS_SUPPORT_CONTAINERS='1'\nEOS_LAYERFS='overlay'\nBOOT_PW_FLG=''\nBOOT_CAPS_DROPPED=''\n")
+    }
+
+    /// A newc cpio of FILES (name, bytes), as the initrd is.
+    pub(crate) fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pad = |v: &mut Vec<u8>| {
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+        };
+        let add = |out: &mut Vec<u8>, n: &str, b: &[u8], mode: u32| {
+            out.extend(format!("070701{:08x}{mode:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}", 1, 0, 0, 1, 0, b.len(), 0, 0, 0, 0, n.len() + 1, 0).bytes());
+            out.extend(n.bytes());
+            out.push(0);
+            pad(out);
+            out.extend(b);
+            pad(out);
+        };
+        add(&mut out, ".", b"", 0o40755);
+        for (n, b) in files {
+            add(&mut out, n, b, 0o100644);
+        }
+        add(&mut out, "TRAILER!!!", b"", 0);
+        out
+    }
+
+    #[test]
+    fn specs_and_os_release() {
+        let s = parse_specs(SPECS);
+        assert!(s.is_easyos());
+        assert_eq!(s.version.as_deref(), Some("7.5.3"));
+        assert_eq!(s.sfs_rel().as_deref(), Some("sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs"));
+        let o = os_release(&s);
+        assert_eq!((o.get("ID"), o.get("VERSION_ID")), (Some("easyos"), Some("7.5.3")));
+        assert_eq!(o.get("PRETTY_NAME"), Some("EasyOS 7.5.3 (Easy Excalibur64)"));
+        assert!(crate::osrel::check_supported(Some(&o)).is_ok());
+        // 8.x isn't claimed by the row; Puppy's specs aren't EasyOS's.
+        let mut other = s.clone();
+        other.version = Some("8.0".into());
+        assert!(crate::osrel::check_supported(Some(&os_release(&other))).is_err());
+        assert!(!parse_specs(crate::puppy::tests::SPECS).is_easyos());
+    }
+
+    /// The cmdline and limine.conf name the working partition; PUPSTATE's
+    /// fields read; the zram refusal says why, and 0 (with the boot's own
+    /// mode agreeing) is no refusal.
+    #[test]
+    fn cmdline_pupstate_and_zram() {
+        let u = "0be90b8b-f199-4087-a35e-8c30e52b6bf4";
+        let w = parse_cmdline(&format!("rw intel_iommu=igfx_off wkg_uuid={} wkg_dir=easyos/\n", u.to_uppercase()));
+        assert_eq!((w.uuid.as_deref(), w.dir.as_deref()), (Some(u), Some("easyos")));
+        assert_eq!(parse_cmdline("quiet"), Wkg::default());
+        // Quotes go as the kernel takes them, per value; an empty
+        // wkg_uuid= names nothing.
+        for q in [format!("wkg_uuid=\"{u}\" wkg_dir=\"easyos/\""), format!("\"wkg_uuid={u}\" \"wkg_dir=easyos\"")] {
+            let w = parse_cmdline(&q);
+            assert_eq!((w.uuid.as_deref(), w.dir.as_deref()), (Some(u), Some("easyos")), "{q}");
+        }
+        assert_eq!(parse_cmdline("rw wkg_uuid= wkg_dir=easyos/").uuid, None);
+        assert_eq!(parse_cmdline("rw wkg_uuid=\"\" quiet").uuid, None);
+        assert_eq!(cmdline_words("a=\"b c\" d"), ["a=b c", "d"]);
+        assert_eq!(limine_wkgs("    cmdline: rw wkg_uuid=\"ABC\" wkg_dir=easyos/\n")[0].uuid.as_deref(), Some("abc"));
+        let l = limine_wkgs(&limine_conf(u));
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].uuid.as_deref(), Some(u));
+        let ps = parse_pupstate(&pupstate("nvme0n1p2", u, 0, 0));
+        assert_eq!((ps.wkg_dev.as_deref(), ps.wkg_dir.as_deref(), ps.eosmode), (Some("nvme0n1p2"), Some("easyos"), Some(0)));
+        assert_eq!(ps.boot_lock, None);
+        assert_eq!(zram_refusal(Some("0"), &ps), None);
+        assert_eq!(zram_refusal(Some("0\n"), &ps), None);
+        let r = zram_refusal(None, &ps).unwrap();
+        assert!(r.contains("EOS_TOP_LEVEL_ZRAM=1") && r.contains("offline"), "{r}");
+        assert!(zram_refusal(Some("1"), &ps).unwrap().contains("says \"1\""));
+        let zr = parse_pupstate(&pupstate("nvme0n1p2", u, 2, 1));
+        assert!(zram_refusal(Some("0"), &zr).unwrap().contains("EOSMODE=2"));
+    }
+
+    /// An fscrypt policy (FS_ENCRYPT_FL) on any directory of the partition
+    /// is found, deep ones too (data/, inside the session), named once
+    /// (not what is under it); unreadable flags said; plain directories
+    /// none.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn fscrypt_folders() {
+        let t = crate::testutil::Tree::new("easyos-fscrypt");
+        t.dir("/w/easyos/releases")
+            .dir("/w/easyos/files/a")
+            .dir("/w/easyos/.session/session1/root/vault/inner")
+            .dir("/w/easyos/data/photos/2026/private")
+            .dir("/w/easyos/containers/www")
+            .dir("/w/lost+found")
+            .file("/w/easyos/data/x.txt", "x");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let flags = |p: &str| -> Result<Option<u32>, String> {
+            if p.ends_with("/files") || p.ends_with("/vault") || p.ends_with("/2026/private") {
+                Ok(Some(ENCRYPT_FL | 0x80000))
+            } else if p.ends_with("/containers/www") {
+                Err("EACCES".into())
+            } else {
+                Ok(Some(0x80000))
+            }
+        };
+        let (enc, unread) = fscrypt_dirs(&sys, "/w", &flags);
+        assert_eq!(
+            enc,
+            [
+                "easyos/.session/session1/root/vault",
+                "easyos/data/photos/2026/private",
+                "easyos/files"
+            ]
+        );
+        assert_eq!(unread, ["easyos/containers/www (EACCES)"]);
+        // The partition's root itself.
+        let (enc, _) = fscrypt_dirs(&sys, "/w", &|p| if p == "/w" { Ok(Some(ENCRYPT_FL)) } else { Ok(None) });
+        assert_eq!(enc, ["/"]);
+        // The real flags of plain directories: none encrypted.
+        let (enc, unread) = fscrypt_dirs(&sys, "/w", &|p| dir_flags(&sys, p));
+        assert!(enc.is_empty() && unread.is_empty(), "{enc:?} {unread:?}");
+        let many: Vec<String> = (0..20).map(|i| format!("d{i}")).collect();
+        assert!(some_of(&many).ends_with("d11 and 8 more"), "{}", some_of(&many));
+    }
+
+    #[test]
+    fn initrd_cpio_specs() {
+        let c = cpio(&[("init", b"#!/bin/sh\n"), ("etc/DISTRO_SPECS", SPECS.as_bytes())]);
+        assert_eq!(initrd_specs(&c).as_deref(), Some(SPECS));
+        assert_eq!(initrd_specs(&cpio(&[("init", b"x")])), None);
+        assert_eq!(initrd_specs(&[0x1f, 0x8b, 0, 0]), None);
+        assert_eq!(initrd_specs(&c[..120]), None);
+    }
+
+    #[test]
+    fn wkg_dir_names() {
+        let n = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(is_wkg_dir(&n(&["vmlinuz", "initrd", "easy.sfs"])));
+        assert!(is_wkg_dir(&n(&["vmlinuz", "initrd", "sfs", "releases", ".session"])));
+        assert!(!is_wkg_dir(&n(&["vmlinuz", "initrd.gz", "puppy_dpupt64w_2606.sfs"])));
+        assert!(!is_wkg_dir(&n(&["vmlinuz", "easy.sfs"])));
+    }
+
+    /// The disk's layout: MBR with the FAT and the ext4; GPT, another
+    /// partition (but swap), or another file system refused.
+    #[test]
+    fn layout_checks() {
+        let u = "0be90b8b-f199-4087-a35e-8c30e52b6bf4";
+        let part = |n: &str, ty: &str, fs: &str, uuid: &str| format!(r#"{{"name": "{n}", "number": 1, "type": "{ty}", "content": {{"type": "{fs}", "uuid": "{uuid}"}}}}"#);
+        let disk = |table: &str, ps: &[String]| crate::json::parse(&format!(r#"{{"name": "nvme0n1", "partition_table": {{"type": "{table}"}}, "partitions": [{}]}}"#, ps.join(", "))).unwrap();
+        let fat = part("nvme0n1p1", "0xef", "vfat", "7F0F-41C8");
+        let wkg = part("nvme0n1p2", "0x83", "ext4", u);
+        let codes = |d: &Value| {
+            let mut said = Said::default();
+            let f = find(std::slice::from_ref(d), u, &mut said);
+            (f.map(|f| f.esp.is_some()), said.refusals.iter().map(|(c, _)| *c).collect::<Vec<_>>())
+        };
+        assert_eq!(codes(&disk("dos", &[fat.clone(), wkg.clone()])), (Some(true), vec![]));
+        let swap = part("nvme0n1p3", "0x82", "swap", "");
+        assert_eq!(codes(&disk("dos", &[fat.clone(), wkg.clone(), swap])), (Some(true), vec![]));
+        let home = part("nvme0n1p3", "0x83", "xfs", "x");
+        assert_eq!(codes(&disk("dos", &[fat.clone(), wkg.clone(), home])), (Some(true), vec![code::LAYOUT]));
+        assert_eq!(codes(&disk("gpt", &[fat.clone(), wkg.clone()])).1, vec![code::LAYOUT]);
+        assert_eq!(codes(&disk("dos", &[wkg.clone()])), (Some(false), vec![code::FAT]));
+        let f2 = part("nvme0n1p2", "0x83", "f2fs", u);
+        assert_eq!(codes(&disk("dos", &[fat.clone(), f2])).1, vec![code::NOT_EXT4]);
+        let mut said = Said::default();
+        assert!(find(&[disk("dos", &[fat])], u, &mut said).is_none());
+        assert_eq!(said.refusals[0].0, code::NOT_EASYOS);
+    }
+
+    #[test]
+    fn refusal_reads_the_section() {
+        let v = crate::json::parse(r#"{"boot": {"easyos": {"refusals": ["a", "b"]}}}"#).unwrap();
+        assert_eq!(refusal(&v).as_deref(), Some("a; b"));
+        let none = crate::json::parse(r#"{"boot": {"easyos": {"refusals": []}}}"#).unwrap();
+        assert_eq!(refusal(&none), None);
+    }
+}

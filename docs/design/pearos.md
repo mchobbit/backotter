@@ -10,9 +10,10 @@ shellprocess scripts. The result is a stock installer-made system for
 BackShot1. `pearos-bootstrap-qemu.sh` rehearses the install and bs1-adopt
 in QEMU. Unit tests are in `testvm/test2/tests/test_pearos_bootstrap.py`.
 
-**Not yet rehearsed through.** Rehearsal 1 stopped at the write guard;
-rehearsal 2 installed and adopted, and failed only at a case-sensitive
-sshd -T check (see "Rehearsal"). The Thinkpad has not been touched.
+**The QEMU rehearsal passed (rehearsal 3, 2026-12-12, all three boots).**
+Rehearsal 1 stopped at the write guard; rehearsal 2 failed only at a
+case-sensitive sshd -T check (see "Rehearsal"). The Thinkpad has not been
+touched: the real run waits for the user.
 
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
@@ -314,6 +315,14 @@ did not run. The check now takes either spelling of the keyword. The only
 failed unit on the stock boot was bootsound.service; chwd installed no
 headers, dkms or nvidia packages (no NVIDIA card).
 
+**Rehearsal 3 (2026-12-12, chopin, commit 02c36eb4): PASS.** All three
+boots: the install and its teardown; the GRUB-only unlock boot (every
+layout check, bs1-adopt's family A record, a second bs1-adopt changing
+nothing, `sshd -T` root by key only); and pearos-nodrive (SSH 36 s after
+power-on, `bs1-verify --unlock` says `UNLOCK=attended`, the passphrase in
+no file of /etc, /root, /var/log or /boot). The only failed unit was again
+bootsound.service. Logs: `chopin:/bkoscratch/pearos-wt/pass3/`.
+
 ```
 cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
   ~/backotter-work/cmp-run.sh --reserve 8 12 ~/backotter-work/pearos-wt/testvm/realworld/pearos-bootstrap-qemu.sh \
@@ -340,7 +349,7 @@ cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
 
 ## Real run (the Thinkpad)
 
-**Not done. It waits for the rehearsal and the user.**
+**Not done. The rehearsal passed; it waits for the user (the A100 is shared).**
 
 ```
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup

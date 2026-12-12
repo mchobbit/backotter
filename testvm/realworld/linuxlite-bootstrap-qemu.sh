@@ -415,7 +415,7 @@ adopt() {
     grep -E '^luks: |^bs1-adopt: ' "$W/adopt.log" | tail -n 12 || true
     checkv "bs1-adopt passes" "@echo 'exit $rc'; tail -n 15 '$W/adopt.log'" test "$rc" = 0
     on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
-    checkv "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" "@cat '$W/$n-sshd.txt'" grep -qxE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
+    checkv "sshd -T: permitrootlogin prohibit-password/without-password (root by key only)" "@cat '$W/$n-sshd.txt'" grep -qixE 'permitrootlogin (prohibit-password|without-password)' "$W/$n-sshd.txt"
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     checkv "the record: family A (attended), initramfs-tools, no volume, GRUB's reason first" "@cat '$W/luks-record.txt'" grep -qE "$(want_family_a)" "$W/luks-record.txt"

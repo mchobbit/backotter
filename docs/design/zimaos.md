@@ -374,7 +374,11 @@ fsmeta/judge comparison):
    `snapcore::parse_grubenv`, without mounting; the PARTUUIDs GRUB.CFG
    names; the FAT serial and label; whether `upper_etc`, `work_etc` and
    `.etc-state` exist. Refused: a layout other than the installer's eight;
-   p1 mounted read-write; p2-p6 mounted. The osrel row
+   p1 mounted read-write; p2-p6 mounted read-write (a read-only mount is
+   fine: `/` is the booted slot's squashfs, and zimaos-etc-overlay mounts
+   the other slot's read-only). A disk is ZimaOS's by the fixed PARTUUIDs
+   only; a casaos-* GPT name with PARTUUIDs of its own is just another
+   disk. The osrel row
    `("zimaos", "1", "ZimaOS 1.8")`, with a `check_supported` clause for
    1.8.x only.
 2. p1-p6 raw, by name and fixed GUID, through `rawpart::mark_with` and a
@@ -465,6 +469,49 @@ noted; 7 is moot after step 0):
    FreeBSD's `bs1-tools`.
 8. No farm guest from this branch; a rehearsal script instead.
 9. The restore log in `/DATA/.bko-holt/` (p8), not on p7.
+
+**After the adversarial review of the dump and load commits (3d584810,
+9fef1c97; fixed 2026-12-12 on os/zimaos):**
+- **The boot gate needs the raw writes.** The restored marker (live
+  `mnt/overlay/upper_etc`, offline `var/lib/casaos_data/.log`) is written
+  by the archiver before the raw partitions are, so a text-mode `--through`
+  run after a failed raw write takes the restore as done. `zimaos-check`
+  now hashes every raw partition (p1-p6, p7 too offline) on the target
+  against the dump's SHA-256, besides the GPT and p1's FAT serial, label,
+  grubenv keys and GRUB.CFG. Any mismatch exits 1, which fails the boot
+  stage before the NVRAM entry is made (it was never a warning step: exec
+  fails a stage on any non-zero exit). The message says to run the
+  restore stage again. The check reads the target's GPT in the target's
+  own logical sector size (sysfs's `logical_block_size`; an image file's
+  by where its GPT header is), not the dump's.
+- **Offline, every disk of the rescue system is looked at.** `dump --disk`
+  reads each disk in `/sys/block` for the fixed PARTUUIDs, not only those
+  it was given, and refuses (`duplicate`) when another one carries them:
+  `/dev/disk/by-partuuid` and ZimaOS's init could take that disk's
+  partitions. The raw partitions are marked and hashed only when nothing
+  is refused. The slot's os-release must say `ID=zimaos`.
+- **The offline gate's file is recorded.** The dump reads p8 (offline
+  through its own read-only mount, as for p7) and records whether `.log`
+  is there (`boot.zimaos.data.log`), as GNOME OS records
+  `restored_marker_present`. load refuses an offline dump without it (or
+  one that couldn't read p8), so the gate always opens after a complete
+  restore; an empty MACHINE_ID alone is no longer refused.
+- **MACHINE_ID in bug reports.** boot.zimaos.boot.grubenv also has
+  `machine_id`, the key the redactor learns machine ids by, so a redacted
+  dump has no MACHINE_ID (grubenv's or the command line's).
+- **The next slot as GRUB.CFG picks it.** `next_boot` follows 1.8.1's
+  selection loop (the whole GRUB.CFG is the tests' constant, SHA-256
+  4b38b104...): GRUB's numbers (`grub_strtol`: a non-number is 0, hex and
+  octal prefixes), an ORDER word that isn't A or B passed over, and with
+  no slot good, B's rescue shell if B_OK is 1, else A's if A_OK is 1.
+- **Only p8 is fitted.** `--fit-largest` and `--fit` change casaos-data
+  (p8) whatever the other partitions' sizes; a raw partition is never
+  resized (fit refused one before; now it never picks one on ZimaOS).
+- **A NAS's data disks (M8).** Another disk mounted on the running
+  ZimaOS (a data disk) is not in the backup tree: the live dump warns
+  (`other_mount`), and load's plan has a problem for any other disk in
+  the dump until it is left out with `--leave-out-disk` (or the dump is
+  made with `--only-disk`).
 
 ## Open questions
 

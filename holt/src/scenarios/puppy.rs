@@ -322,7 +322,7 @@ fn puppy_needs_pupstate() {
 /// /dev/vdb`): the ext4 mounted read-only to look for a frugal install and
 /// again to read it, DISTRO_SPECS out of the puppy sfs, both roots with
 /// the read-only mount a backup makes; UEFI by FrugalPup's shim.
-fn offline_tree() -> Tree {
+pub(super) fn offline_tree() -> Tree {
     let t = Tree::new("scn-puppy-offline");
     t.file("/dev/vdb", disk(false));
     frugal_files(&t, OWN_PROBE);
@@ -330,7 +330,7 @@ fn offline_tree() -> Tree {
     t
 }
 
-fn offline_runner() -> FakeRunner {
+pub(super) fn offline_runner() -> FakeRunner {
     let o = crate::rolog::clean_options("ext4");
     FakeRunner::default()
         .with("dumpe2fs -h /dev/vdb2", crate::rolog::samples::EXT_CLEAN)

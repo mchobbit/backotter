@@ -31,13 +31,21 @@
 //!   `crate::puppy`).
 //! - **Refused** (boot.zimaos.refusals): a disk not laid out as the
 //!   installer's eight; `ZimaOS`'s fixed PARTUUIDs on a second disk (init's
-//!   `get_device` needs exactly one); p1 mounted read-write (a live dump
-//!   needs /mnt/boot remounted read-only: `BackShot1` does it); p2-p6 mounted
-//!   read-write, or anything held by device-mapper or md on p1-p8; live,
-//!   `/` not the booted slot's squashfs, p7 not at /mnt/overlay or p8 not
-//!   at `/var/lib/casaos_data`; grubenv unreadable; offline, anything of the
-//!   disk mounted read-write, no slot GRUB would boot, or no os-release in
-//!   its squashfs.
+//!   `get_device` needs exactly one; offline, any disk of the rescue system,
+//!   not only those given to `dump --disk`); p1 mounted read-write (a live
+//!   dump needs /mnt/boot remounted read-only: `BackShot1` does it); p2-p6
+//!   mounted read-write (read-only, as `/` or the other slot's squashfs
+//!   zimaos-etc-overlay mounts, is fine), or anything held by device-mapper
+//!   or md on p1-p8; live, `/` not the booted slot's squashfs, p7 not at
+//!   /mnt/overlay or p8 not at `/var/lib/casaos_data`; grubenv unreadable;
+//!   offline, anything of the disk mounted read-write, no slot GRUB would
+//!   boot, or no os-release in its squashfs, or one whose `ID` isn't
+//!   zimaos.  Offline, the raw partitions are marked (and hashed) only when
+//!   nothing is refused.
+//!
+//! A disk is `ZimaOS`'s by the installer's fixed PARTUUIDs, never by a
+//! casaos-* GPT name alone: a disk so named with PARTUUIDs of its own is
+//! just another disk.
 
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
@@ -125,6 +133,9 @@ pub const NVRAM_LOADER: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 /// The directory of p8 that holds load's log (/DATA/.bko-holt on the
 /// running system; decision 9), never on p7.
 pub const LOG_DIR: &str = ".bko-holt";
+/// The directory of p8 `ZimaOS` binds at /var/log, there from its first
+/// boot: an offline restore's gate (`load::zimaos::MARKER_OFFLINE`).
+pub const DATA_LOG: &str = ".log";
 /// GRUB.CFG's tries before a slot is passed over.
 const MAX_TRY: u32 = 3;
 
@@ -157,6 +168,11 @@ pub mod code {
 
     /// Warnings.
     pub const OTHER_MOUNT: &str = "other_mount";
+    /// Offline: a disk of the rescue system whose table couldn't be read
+    /// for the fixed PARTUUIDs.
+    pub const HOST_DISK_UNREAD: &str = "host_disk_unread";
+    /// p8 couldn't be read for boot.zimaos.data (whether `.log` is there).
+    pub const DATA_UNREAD: &str = "data_unread";
     pub const GRUB_CFG: &str = "grub_cfg";
     pub const MACHINE_ID: &str = "machine_id";
     pub const FAT_IDS: &str = "fat_ids";
@@ -198,12 +214,47 @@ pub fn system_index(slot: &str) -> Option<usize> {
     }
 }
 
-/// The slot GRUB.CFG boots next with grubenv ENV: the first of ORDER whose
-/// OK is 1 and TRY under 3; else, as its rescue entries, B if `B_OK` is 1,
-/// else A if `A_OK` is 1 (rescue true); else none.  A key grubenv lacks
-/// has GRUB.CFG's own default (`set ORDER="A B"`, the OKs and TRYs 0,
-/// before `load_env`); a value that isn't a number is neither 1 nor under
-/// 3 (GRUB's `-eq` and `-lt` fail on it).
+/// GRUB's number of TEXT as GRUB.CFG's `[ ... -eq 1 ]` and `-lt 3` read
+/// it (`grub_strtol`, base 0): leading blanks passed over, a `-`, then
+/// `0x` hexadecimal, a leading `0` (before 0-7) octal, else decimal, up to
+/// the first character that isn't a digit; 0 where there is none (GRUB says
+/// "unrecognized number" and the test goes on with 0); clamped to `i64` as
+/// GRUB clamps to `long`.
+pub fn grub_number(text: &str) -> i64 {
+    let mut t = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let neg = t.starts_with('-');
+    if neg {
+        t = &t[1..];
+    }
+    let b = t.as_bytes();
+    let (base, digits) = match (b.first(), b.get(1)) {
+        (Some(b'0'), Some(b'x')) => (16, &t[2..]),
+        (Some(b'0'), Some(c)) if (b'0'..=b'7').contains(c) => (8, t),
+        _ => (10, t),
+    };
+    let mut n: u64 = 0;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(base) else { break };
+        n = n
+            .saturating_mul(u64::from(base))
+            .saturating_add(u64::from(d));
+    }
+    if neg {
+        0i64.checked_sub_unsigned(n).unwrap_or(i64::MIN)
+    } else {
+        i64::try_from(n).unwrap_or(i64::MAX)
+    }
+}
+
+/// The slot GRUB.CFG boots next with grubenv ENV, as 1.8.1's GRUB.CFG
+/// selects it (`tests::GRUB_CFG_TEXT`, the installer's boot.vfat's): `set
+/// ORDER="A B"`, the OKs and TRYs 0 and `MACHINE_ID` empty, then `load_env`
+/// (so a key grubenv lacks has that value); `for SLOT in $ORDER`, the
+/// first A or B whose OK `-eq 1` and TRY `-lt 3` (`grub_number`) boots
+/// (another word sets no OK or TRY of its own, so it repeats the test the
+/// word before it failed: passed over); else, `default` still 99, slot A's
+/// rescue shell if `A_OK -eq 1`, then slot B's if `B_OK -eq 1` (B's wins,
+/// the later `if`: rescue true); else none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NextBoot {
     pub slot: Option<String>,
@@ -211,23 +262,26 @@ pub struct NextBoot {
 }
 
 pub fn next_boot(env: &Env) -> NextBoot {
-    let num = |k: &str| env.get(k).map_or(Some(0), |v| v.trim().parse::<u32>().ok());
-    for slot in env.get("ORDER").unwrap_or("A B").split_whitespace() {
+    let get = |k: &str| {
+        env.get(k)
+            .unwrap_or(if k == "ORDER" { "A B" } else { "0" })
+            .to_string()
+    };
+    let num = |k: &str| grub_number(&get(k));
+    for slot in get("ORDER").split_whitespace() {
         if !matches!(slot, "A" | "B") {
             continue;
         }
-        if num(&format!("{slot}_OK")) == Some(1)
-            && num(&format!("{slot}_TRY")).is_some_and(|t| t < MAX_TRY)
-        {
+        if num(&format!("{slot}_OK")) == 1 && num(&format!("{slot}_TRY")) < i64::from(MAX_TRY) {
             return NextBoot {
                 slot: Some(slot.to_string()),
                 rescue: false,
             };
         }
     }
-    let slot = if num("B_OK") == Some(1) {
+    let slot = if num("B_OK") == 1 {
         Some("B")
-    } else if num("A_OK") == Some(1) {
+    } else if num("A_OK") == 1 {
         Some("A")
     } else {
         None
@@ -327,11 +381,12 @@ pub fn role_of(p: &Value) -> Option<usize> {
     (0..8).find(|&i| label == NAMES[i] && uuid == GUIDS[i] && ty == TYPES[i])
 }
 
-/// Whether P looks like one of `ZimaOS`'s: a casaos-* GPT name or one of
-/// the fixed PARTUUIDs.
+/// Whether P is one of `ZimaOS`'s: it has one of the installer's fixed
+/// PARTUUIDs (what init, GRUB.CFG and udev's by-partuuid go by).  A
+/// casaos-* GPT name with a PARTUUID of its own is not: just another
+/// disk's partition.
 fn looks_zimaos(p: &Value) -> bool {
-    s(p, &["partlabel"]).is_some_and(|l| l.starts_with("casaos-"))
-        || GUIDS.contains(&lower(p, "uuid").as_str())
+    GUIDS.contains(&lower(p, "uuid").as_str())
 }
 
 /// Whether disk D carries any of `ZimaOS`'s partitions (`looks_zimaos`).
@@ -377,7 +432,7 @@ pub fn find(disks: &[Value], said: &mut Said) -> Option<Found> {
     let ours: Vec<&Value> = disks.iter().filter(|d| may_be_zimaos_disk(d)).collect();
     let disk = match ours.as_slice() {
         [] => {
-            said.refuse(code::LAYOUT, "ZimaOS: no disk here carries the installer's casaos-* partitions: bko-holt reads ZimaOS's own layout (eight GPT partitions with fixed names and PARTUUIDs) only");
+            said.refuse(code::LAYOUT, "ZimaOS: no disk here carries the installer's fixed PARTUUIDs: bko-holt reads ZimaOS's own layout (eight GPT partitions with fixed names, types and PARTUUIDs) only");
             return None;
         }
         [d] => (*d).clone(),
@@ -606,6 +661,15 @@ fn boot_read(sys: &Sys, disk: &Value, p: &Value) -> Boot {
                 .set("path", GRUBENV)
                 .set("read", env.is_some())
                 .set("vars", vars)
+                // MACHINE_ID again under the key the redactor learns machine
+                // ids by (redact/collect.rs), so a bug report's redaction
+                // takes it out wherever it is (vars, the command line).
+                .set(
+                    "machine_id",
+                    env.as_ref()
+                        .and_then(|e| e.get("MACHINE_ID"))
+                        .map(str::to_string),
+                )
                 .set(
                     "next_boot",
                     next.map(|n| {
@@ -672,34 +736,94 @@ fn overlay_json(sys: &Sys, base: &str, how: &str) -> Value {
         .build()
 }
 
-/// p7's directories offline, through a read-only mount of dump's own under
-/// `RUN_DIR` (`crate::rolog`: a dirty journal replayed into a throwaway
-/// snapshot, never into p7); null with a warning when that can't be made.
-fn overlay_offline(sys: &Sys, p: &Value, said: &mut Said) -> Value {
+/// F(base) of partition P (ext4) offline, through a read-only mount of
+/// dump's own at `RUN_DIR`/DIR (`crate::rolog`: a dirty journal replayed
+/// into a throwaway snapshot, never into the partition); `{"read": false}`
+/// when that can't be made, with a warning CODE saying TAIL.
+fn ro_read(
+    sys: &Sys,
+    p: &Value,
+    dir: &str,
+    (code, tail): (&'static str, &str),
+    said: &mut Said,
+    f: impl FnOnce(&str) -> Value,
+) -> Value {
     let dev = node(p);
     if !sys.privileged || !crate::sys::safe_name(&name(p), b"-_") {
         return Obj::new().set("read", false).build();
     }
-    let own = format!("{RUN_DIR}/zimaos-overlay");
+    let own = format!("{RUN_DIR}/{dir}");
     let words = RoMountWords {
         cant_make: format!("ZimaOS: can't make {own} to read {dev}"),
-        mount_failed: format!(
-            "ZimaOS: a read-only mount of {dev} at {own} failed, so boot.zimaos.overlay doesn't say what p7 holds"
-        ),
+        mount_failed: format!("ZimaOS: a read-only mount of {dev} at {own} failed, so {tail}"),
         still_mounted: format!(
             "ZimaOS: {dev} is still mounted read-only at {own}; `umount {own}` when this dump is done"
         ),
     };
-    match crate::rolog::with_ro_mount(sys, "ext4", &dev, &name(p), &own, &words, |b| {
-        overlay_json(sys, b, "read-only mount")
-    }) {
+    match crate::rolog::with_ro_mount(sys, "ext4", &dev, &name(p), &own, &words, f) {
         Ok(Some(v)) => v,
         Ok(None) => Obj::new().set("read", false).build(),
         Err(e) => {
-            said.warn(sys, code::OVERLAY_UNREAD, format!("ZimaOS: p7 (casaos-overlay) isn't read for boot.zimaos.overlay: {e}; it is backed up raw all the same"));
+            said.warn(
+                sys,
+                code,
+                format!("ZimaOS: {} isn't read: {e}, so {tail}", name(p)),
+            );
             Obj::new().set("read", false).build()
         }
     }
+}
+
+/// p7's directories offline (`ro_read`).
+fn overlay_offline(sys: &Sys, p: &Value, said: &mut Said) -> Value {
+    ro_read(
+        sys,
+        p,
+        "zimaos-overlay",
+        (
+            code::OVERLAY_UNREAD,
+            "boot.zimaos.overlay doesn't say what p7 holds; it is backed up raw all the same",
+        ),
+        said,
+        |b| overlay_json(sys, b, "read-only mount"),
+    )
+}
+
+/// What load's boot gate on an offline dump needs to know of p8 at BASE:
+/// whether its `.log` (ZimaOS's /var/log, made on its first boot) is there
+/// (`load::zimaos::MARKER_OFFLINE`), as GNOME OS records
+/// `restored_marker_present`.
+fn data_json(sys: &Sys, base: &str, how: &str) -> Value {
+    Obj::new()
+        .set("read", true)
+        .set("how", how)
+        .set(
+            "log",
+            sys.exists(&format!("{}/{DATA_LOG}", base.trim_end_matches('/'))),
+        )
+        .build()
+}
+
+/// p8's `data_json` offline (`ro_read`).
+fn data_offline(sys: &Sys, p: &Value, said: &mut Said) -> Value {
+    let v = ro_read(
+        sys,
+        p,
+        "zimaos-data",
+        (
+            code::DATA_UNREAD,
+            "whether p8 has .log (the restore's boot gate) isn't known",
+        ),
+        said,
+        |b| data_json(sys, b, "read-only mount"),
+    );
+    if v.get("read") != Some(&Value::Bool(true))
+        && sys.privileged
+        && !said.warnings.iter().any(|(c, _)| *c == code::DATA_UNREAD)
+    {
+        said.warn(sys, code::DATA_UNREAD, format!("ZimaOS: {} (casaos-data) couldn't be read, so whether it has {DATA_LOG} (the restore's boot gate) isn't known; load refuses such a dump", name(p)));
+    }
+    v
 }
 
 /// One partition in boot.zimaos.partitions.
@@ -950,13 +1074,19 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
     if !overlay_there {
         said.refuse(code::OVERLAY_NOT_MOUNTED, format!("ZimaOS: p7 ({}, {}) isn't mounted at {OVERLAY_AT}, where ZimaOS's init mounts it: not a running ZimaOS as this module knows it", name(&f.parts[6]), NAMES[6]));
     }
-    if !root_at(i.mounts, &f.parts[7], DATA_AT) {
+    let data_there = root_at(i.mounts, &f.parts[7], DATA_AT);
+    if !data_there {
         said.refuse(code::DATA_NOT_MOUNTED, format!("ZimaOS: p8 ({}, {}) isn't mounted at {DATA_AT}, where ZimaOS mounts it: not a running ZimaOS as this module knows it", name(&f.parts[7]), NAMES[7]));
     }
     let boot = boot_read(sys, &f.disk, &f.parts[0]);
     check_boot(sys, &boot, &mut said);
     let overlay = if overlay_there {
         overlay_json(sys, OVERLAY_AT, "where ZimaOS has it")
+    } else {
+        Obj::new().set("read", false).build()
+    };
+    let data = if data_there {
+        data_json(sys, DATA_AT, "where ZimaOS has it")
     } else {
         Obj::new().set("read", false).build()
     };
@@ -1001,6 +1131,7 @@ pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
         .set("partitions", partitions)
         .set("boot", boot.json)
         .set("overlay", overlay)
+        .set("data", data)
         .set("data_alias", DATA_ALIAS)
         .set("log_dir", LOG_DIR)
         .set("nvram", nvram_json());
@@ -1037,10 +1168,77 @@ fn squashfs_os(sys: &Sys, p: &Value) -> Option<(String, OsRelease)> {
         })
 }
 
+/// Each whole disk of this machine (`/sys/block`) whose GPT could be read,
+/// with its partitions' PARTUUIDs (lower case); and those that couldn't be
+/// opened or read, though they have a size.  `offline` looks for the fixed
+/// PARTUUIDs on all of them, not only on the disks `dump --disk` was given.
+pub fn host_disks(sys: &Sys) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let (mut out, mut unread) = (Vec::new(), Vec::new());
+    if !sys.privileged {
+        return (out, unread);
+    }
+    for n in sys.list("/sys/block") {
+        if !crate::sys::safe_dev_name(&n) {
+            continue;
+        }
+        let size = sys
+            .read_trim(&format!("/sys/block/{n}/size"))
+            .and_then(|t| t.parse::<u64>().ok())
+            .unwrap_or(0);
+        if size == 0 {
+            continue; // an empty drive or loop device: no table
+        }
+        let ss = sys
+            .read_trim(&format!("/sys/block/{n}/queue/logical_block_size"))
+            .and_then(|t| t.parse::<u64>().ok())
+            .unwrap_or(512)
+            .max(512);
+        // Not sys.open_dev, which warns of each node it can't open: one
+        // warning of ours says what that means here.
+        let Ok(src) = crate::bytes::FileSource::open(&sys.p(&format!("/dev/{n}"))) else {
+            unread.push(n);
+            continue;
+        };
+        if let Some(gpt) = crate::parttable::read_gpt(&src, ss) {
+            out.push((
+                n,
+                gpt.parts
+                    .iter()
+                    .map(|p| p.uuid.to_ascii_lowercase())
+                    .collect(),
+            ));
+        }
+    }
+    (out, unread)
+}
+
+/// The kernel name of the disk node PATH (`/dev/disk/by-id/...` too, as
+/// the system has it: the link followed).
+fn kernel_name(sys: &Sys, path: &str) -> String {
+    std::fs::canonicalize(sys.p(path))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| path.trim_start_matches("/dev/").to_string())
+}
+
 /// boot.zimaos of the disks DISKS read offline (`dump --disk`), None when
-/// none carries `ZimaOS`'s partitions.  Its raw partitions (p1-p7) are
-/// marked in DISKS.
+/// none carries `ZimaOS`'s fixed PARTUUIDs.  Its raw partitions (p1-p7) are
+/// marked in DISKS once nothing is refused.  Every other disk of this
+/// machine is looked at for the fixed PARTUUIDs too (`host_disks`).
 pub fn offline(sys: &Sys, disks: &mut [Value]) -> Option<Dump> {
+    if !disks.iter().any(may_be_zimaos_disk) {
+        return None;
+    }
+    offline_with(sys, disks, &host_disks(sys))
+}
+
+/// `offline`, the machine's disks HOST given (`host_disks`'s).
+#[allow(clippy::too_many_lines)]
+pub fn offline_with(
+    sys: &Sys,
+    disks: &mut [Value],
+    (host, unread): &(Vec<(String, Vec<String>)>, Vec<String>),
+) -> Option<Dump> {
     if !disks.iter().any(may_be_zimaos_disk) {
         return None;
     }
@@ -1049,11 +1247,30 @@ pub fn offline(sys: &Sys, disks: &mut [Value]) -> Option<Dump> {
         .map(|t| crate::mounts::parse_mountinfo(&t))
         .unwrap_or_default();
     let mut said = Said::default();
-    let raw_sources = mark(sys, disks, &mounts, true);
     let Some(f) = find(disks, &mut said) else {
         return Some(refused(false, &said));
     };
     check_use(&f, &mounts, false, &mut said);
+    // The fixed PARTUUIDs on a disk of this machine not given to dump
+    // --disk: udev's by-partuuid, and the restored system's init, may take
+    // that one.
+    let given: Vec<String> = disks
+        .iter()
+        .flat_map(|d| [name(d), kernel_name(sys, &node(d))])
+        .collect();
+    for (d, uuids) in host.iter().filter(|(d, _)| !given.contains(d)) {
+        let hits: Vec<&str> = uuids
+            .iter()
+            .map(String::as_str)
+            .filter(|u| GUIDS.contains(u))
+            .collect();
+        if !hits.is_empty() {
+            said.refuse(code::DUPLICATE, format!("ZimaOS: /dev/{d}, a disk of this machine not given to dump --disk, carries ZimaOS's fixed PARTUUIDs too ({}): /dev/disk/by-partuuid and ZimaOS's init may take that disk's partitions for {}'s; detach it (or erase it) and dump again", hits.join(", "), name(&f.disk)));
+        }
+    }
+    for d in unread.iter().filter(|d| !given.contains(d)) {
+        said.warn(sys, code::HOST_DISK_UNREAD, format!("ZimaOS: /dev/{d} couldn't be read, so whether it carries ZimaOS's fixed PARTUUIDs too isn't known: detach it before the restored system's first boot if it does"));
+    }
     let boot = boot_read(sys, &f.disk, &f.parts[0]);
     check_boot(sys, &boot, &mut said);
     let next = boot.env.as_ref().map(next_boot).unwrap_or_default();
@@ -1068,10 +1285,21 @@ pub fn offline(sys: &Sys, disks: &mut [Value]) -> Option<Dump> {
         .as_deref()
         .and_then(system_index)
         .and_then(|k| squashfs_os(sys, &f.parts[k]));
-    if next.slot.is_some() && os.is_none() {
-        said.refuse(code::OS_RELEASE, format!("ZimaOS: slot {}'s squashfs has no os-release that could be read (`unsquashfs -cat` of usr/lib/os-release and etc/os-release: is squashfs-tools installed?), so which release this is isn't known", next.slot.as_deref().unwrap_or("")));
+    match &os {
+        None if next.slot.is_some() => said.refuse(code::OS_RELEASE, format!("ZimaOS: slot {}'s squashfs has no os-release that could be read (`unsquashfs -cat` of usr/lib/os-release and etc/os-release: is squashfs-tools installed?), so which release this is isn't known", next.slot.as_deref().unwrap_or(""))),
+        Some((from, o)) if o.get("ID") != Some(OS_ID) => said.refuse(code::OS_RELEASE, format!("ZimaOS: slot {}'s os-release ({from}) says ID={}, not {OS_ID}: not ZimaOS as bko-holt knows it, though its disk is laid out as ZimaOS's installer lays it out", next.slot.as_deref().unwrap_or(""), o.get("ID").unwrap_or(""))),
+        _ => {}
     }
     let overlay = overlay_offline(sys, &f.parts[6], &mut said);
+    let data = data_offline(sys, &f.parts[7], &mut said);
+    // The raw partitions, read (and hashed) only now that nothing refuses.
+    let (raw_sources, f) = if said.refusals.is_empty() {
+        let r = mark(sys, disks, &mounts, true);
+        let f = find(disks, &mut Said::default()).unwrap_or(f);
+        (r, f)
+    } else {
+        (Vec::new(), f)
+    };
     let sources = vec![source(&f.parts[7], DATA_AT, None, DATA_NOTE_OFFLINE)];
     let devices = vec![name(&f.parts[7])];
     let partitions: Vec<Value> = (0..8)
@@ -1086,6 +1314,7 @@ pub fn offline(sys: &Sys, disks: &mut [Value]) -> Option<Dump> {
         .set("partitions", partitions)
         .set("boot", boot.json)
         .set("overlay", overlay)
+        .set("data", data)
         .set("data_alias", DATA_ALIAS)
         .set("log_dir", LOG_DIR)
         .set("nvram", nvram_json());
@@ -1195,9 +1424,104 @@ pub fn report(
 pub(crate) mod tests {
     use super::*;
 
-    /// `ZimaOS` 1.8.1's GRUB.CFG (boot.vfat's EFI/BOOT/GRUB.CFG), the lines
-    /// from `regexp` on.
-    pub(crate) const GRUB_CFG_TEXT: &str = "set ORDER=\"A B\"\nset A_OK=0\nset B_OK=0\nset A_TRY=0\nset B_TRY=0\nset MACHINE_ID=\"\"\nload_env\nsave_env A_TRY A_OK B_TRY B_OK ORDER MACHINE_ID\nregexp --set 1:boothd (.+),.+ ${root}\nmenuentry \"Slot A (OK=$A_OK TRY=$A_TRY)\" {\n    linux (${boothd},gpt2)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=8d3d53e3-6d49-4c38-8349-aff6859e82fd rauc.slot=A\n}\nmenuentry \"Slot B (OK=$B_OK TRY=$B_TRY)\" {\n    linux (${boothd},gpt4)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=a3ec664e-32ce-4665-95ea-7ae90ce9aa20 rauc.slot=B\n}\nmenuentry \"Slot A (rescue shell)\" {\n    linux (${boothd},gpt2)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=8d3d53e3-6d49-4c38-8349-aff6859e82fd init=/usr/lib/systemd/systemd rauc.slot=A systemd.unit=recovery.target\n}\nmenuentry \"Slot B (rescue shell)\" {\n    linux (${boothd},gpt4)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=a3ec664e-32ce-4665-95ea-7ae90ce9aa20 init=/usr/lib/systemd/systemd rauc.slot=B systemd.unit=recovery.target\n}\n";
+    /// `ZimaOS` 1.8.1's GRUB.CFG, whole and byte for byte: EFI/BOOT/GRUB.CFG
+    /// of the installer image's data/boot.vfat.gz
+    /// (zimaos-x86_64-1.8.1_installer.img, partition 2), SHA-256
+    /// `GRUB_CFG_SHA256`.  `next_boot` follows its selection loop.
+    pub(crate) const GRUB_CFG_TEXT: &str = r##"set default=99
+set timeout=1
+
+set ORDER="A B"
+set A_OK=0
+set B_OK=0
+set A_TRY=0
+set B_TRY=0
+set MACHINE_ID=""
+load_env
+
+# select bootable slot
+for SLOT in $ORDER; do
+    if [ "$SLOT" == "A" ]; then
+        INDEX=0
+        OK=$A_OK
+        TRY=$A_TRY
+    fi
+    if [ "$SLOT" == "B" ]; then
+        INDEX=1
+        OK=$B_OK
+        TRY=$B_TRY
+    fi
+    if [ "$OK" -eq 1 -a "$TRY" -lt 3 ]; then
+        default=$INDEX
+
+        # increment attempts and save back to slot
+        if [ "$TRY" -eq 1 ]; then
+            TRY=2
+        elif [ "$TRY" -eq 2 ]; then
+            TRY=3
+	else
+            TRY=1
+        fi
+
+	if [ "$SLOT" == "A" ]; then
+            A_TRY=$TRY
+        fi
+	if [ "$SLOT" == "B" ]; then
+            B_TRY=$TRY
+        fi
+
+        break
+    fi
+done
+
+# No bootable slot found, choose rescue...
+if [ "$default" -eq 99 ]; then
+    if [ "$A_OK" -eq 1 ]; then
+        default=2
+    fi
+    if [ "$B_OK" -eq 1 ]; then
+        default=3
+    fi
+fi
+
+if [ "$MACHINE_ID" == "" ]; then
+    boot_condition="systemd.condition-first-boot=true"
+fi
+
+save_env A_TRY A_OK B_TRY B_OK ORDER MACHINE_ID
+
+default_cmdline="rootwait net.naming-scheme=v250 systemd.machine_id=$MACHINE_ID fsck.repair=yes $boot_condition"
+# cmdline.txt belongs to the OS. Keep user additions in a separate file on
+# the shared boot partition so the same parameters apply to both slots.
+file_env -f ($root)/cmdline.txt cmdline
+user_cmdline=""
+if [ -f ($root)/cmdline.user.txt ]; then
+    file_env -f ($root)/cmdline.user.txt user_cmdline
+fi
+
+# root is a full HDD/partition definition in GRUB format like hd0,gpt1
+# We extract the part before the comma to then append our own partition index
+# at the end. This is hacky but the best way I found
+regexp --set 1:boothd (.+),.+ ${root}
+
+menuentry "Slot A (OK=$A_OK TRY=$A_TRY)" {
+    linux (${boothd},gpt2)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=8d3d53e3-6d49-4c38-8349-aff6859e82fd rauc.slot=A
+}
+
+menuentry "Slot B (OK=$B_OK TRY=$B_TRY)" {
+    linux (${boothd},gpt4)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=a3ec664e-32ce-4665-95ea-7ae90ce9aa20 rauc.slot=B
+}
+
+menuentry "Slot A (rescue shell)" {
+    linux (${boothd},gpt2)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=8d3d53e3-6d49-4c38-8349-aff6859e82fd init=/usr/lib/systemd/systemd rauc.slot=A systemd.unit=recovery.target
+}
+
+menuentry "Slot B (rescue shell)" {
+    linux (${boothd},gpt4)/bzImage $default_cmdline $cmdline $user_cmdline root=PARTUUID=a3ec664e-32ce-4665-95ea-7ae90ce9aa20 init=/usr/lib/systemd/systemd rauc.slot=B systemd.unit=recovery.target
+}
+"##;
+    pub(crate) const GRUB_CFG_SHA256: &str =
+        "4b38b1045db7f7a4ca975b3ba49671383a5775a92faa9f4da27f526980885a4b";
 
     /// A grubenv block (1024 bytes, `#` padded) with these lines.
     pub(crate) fn grubenv(lines: &str) -> Vec<u8> {
@@ -1249,13 +1573,70 @@ pub(crate) mod tests {
             want(Some("B"), true)
         );
         assert_eq!(nb("ORDER=A B\nA_OK=0\nB_OK=0\n"), want(None, false));
-        // A value that isn't a number is no 1.
+        // Only A good but used up: A's rescue.
+        assert_eq!(
+            nb("ORDER=A B\nA_OK=1\nA_TRY=3\nB_OK=0\n"),
+            want(Some("A"), true)
+        );
+        // A value that isn't a number is GRUB's 0: no 1, but under 3.
         assert_eq!(nb("ORDER=A B\nA_OK=yes\nA_TRY=0\n"), want(None, false));
-        // Missing keys take GRUB.CFG's defaults (ORDER "A B", the rest 0);
-        // an empty TRY is no number, so not under 3.
+        assert_eq!(nb("A_OK=1\nA_TRY=\n"), want(Some("A"), false));
+        assert_eq!(nb("A_OK=1\nA_TRY=x\n"), want(Some("A"), false));
+        // GRUB's strtol: 0x hex, a leading 0 octal, digits up to the first
+        // that isn't one, a sign, leading blanks.
+        assert_eq!(nb("A_OK=0x1\nA_TRY=0\n"), want(Some("A"), false));
+        assert_eq!(nb("A_OK=01\nA_TRY=03\n"), want(Some("A"), true));
+        assert_eq!(nb("A_OK=1x\nA_TRY=-5\n"), want(Some("A"), false));
+        assert_eq!(nb("A_OK= 1\nA_TRY=2\n"), want(Some("A"), false));
+        assert_eq!(nb("A_OK=0X1\n"), want(None, false));
+        // Missing keys take GRUB.CFG's `set`s (ORDER "A B", the rest 0).
         assert_eq!(nb("ORDER=A B\nA_OK=1\n"), want(Some("A"), false));
         assert_eq!(nb("B_OK=1\n"), want(Some("B"), false));
-        assert_eq!(nb("A_OK=1\nA_TRY=\n"), want(Some("A"), true));
+        // An ORDER word that isn't A or B is passed over; an empty ORDER
+        // selects nothing, so the rescue.
+        assert_eq!(nb("ORDER=C B\nB_OK=1\n"), want(Some("B"), false));
+        assert_eq!(nb("ORDER=A C\nA_OK=1\nA_TRY=3\n"), want(Some("A"), true));
+        assert_eq!(nb("ORDER=\nA_OK=1\n"), want(Some("A"), true));
+        assert_eq!(nb("ORDER=B\nA_OK=1\n"), want(Some("A"), true));
+        for (t, n) in [
+            ("1", 1),
+            ("", 0),
+            ("  7", 7),
+            ("-2", -2),
+            ("0x1f", 31),
+            ("010", 8),
+            ("09", 9),
+            ("0x", 0),
+            ("99999999999999999999", i64::MAX),
+            ("-99999999999999999999", i64::MIN),
+        ] {
+            assert_eq!(grub_number(t), n, "{t:?}");
+        }
+    }
+
+    /// The constant is 1.8.1's GRUB.CFG itself, and its selection loop is
+    /// the one `next_boot` follows.
+    #[test]
+    fn grub_cfg_is_the_releases() {
+        assert_eq!(
+            crate::bytes::sha256_hex(GRUB_CFG_TEXT.as_bytes()),
+            GRUB_CFG_SHA256
+        );
+        for line in [
+            "set ORDER=\"A B\"",
+            "load_env",
+            "for SLOT in $ORDER; do",
+            "if [ \"$OK\" -eq 1 -a \"$TRY\" -lt 3 ]; then",
+            "if [ \"$default\" -eq 99 ]; then",
+            "save_env A_TRY A_OK B_TRY B_OK ORDER MACHINE_ID",
+        ] {
+            assert!(GRUB_CFG_TEXT.contains(line), "{line}");
+        }
+        let fallback = &GRUB_CFG_TEXT[GRUB_CFG_TEXT.find("-eq 99").unwrap()..];
+        assert!(
+            fallback.find("A_OK\" -eq 1").unwrap() < fallback.find("B_OK\" -eq 1").unwrap(),
+            "B's rescue is the later `if`"
+        );
     }
 
     #[test]
@@ -1466,6 +1847,28 @@ pub(crate) mod tests {
         let mut said = Said::default();
         assert!(find(&[installer("vda"), stray], &mut said).is_none());
         assert_eq!(codes(&said), [code::DUPLICATE]);
+        // A casaos-* name with a PARTUUID of its own isn't ZimaOS's: just
+        // another disk, beside the installer's or alone.
+        let named = disk(
+            "sdc",
+            vec![
+                Obj::new()
+                    .set("name", "sdc1")
+                    .set("number", 1u64)
+                    .set("partlabel", "casaos-data")
+                    .set("uuid", "11111111-0000-4000-8000-000000000002")
+                    .set("type", LINUX_FS)
+                    .build(),
+            ],
+        );
+        assert!(!may_be_zimaos_disk(&named));
+        let mut said = Said::default();
+        let f = find(&[named.clone(), installer("vda")], &mut said).unwrap();
+        assert!(said.refusals.is_empty(), "{:?}", said.refusals);
+        assert_eq!(name(&f.disk), "vda");
+        let mut said = Said::default();
+        assert!(find(&[named], &mut said).is_none());
+        assert_eq!(codes(&said), [code::LAYOUT]);
         // None at all.
         let mut said = Said::default();
         assert!(find(&[disk("sda", vec![])], &mut said).is_none());

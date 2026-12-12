@@ -24,8 +24,9 @@ const EXTENTS: [(u64, u64); 8] = [
     (35648, 2048),
     (37696, 2048),
 ];
-/// Where dump's own read-only mount of p7 goes offline.
+/// Where dump's own read-only mounts of p7 and p8 go offline.
 const OWN_OVERLAY: &str = "/run/bko-holt/zimaos-overlay";
+const OWN_DATA: &str = "/run/bko-holt/zimaos-data";
 
 /// boot.vfat as the installer writes it (FAT, serial 5A49-4D41, label
 /// casaos-boot), with grubenv ENV.
@@ -78,15 +79,23 @@ fn slot(n: u64, seed: u8) -> Vec<u8> {
 /// (names, types, fixed PARTUUIDs), p1 boot.vfat, p2 and p3 slot A's
 /// kernel and system, p4-p6 zeros, p7 and p8 ext4; MORE: a ninth.
 fn disk(env: &str, more: bool) -> Vec<u8> {
-    let mut img = vec![0u8; 40960 * 512];
+    disk_on(env, more, 512, 40960 * 512, EXTENTS[7].1)
+}
+
+/// `disk` in SS-byte sectors (the same bytes at the same offsets, only the
+/// GPT's numbers differ), BYTES long, p8 P8 512-byte sectors long.
+fn disk_on(env: &str, more: bool, ss: u64, bytes: usize, p8: u64) -> Vec<u8> {
+    let mut img = vec![0u8; bytes];
+    let k = ss / 512;
     let mut parts: Vec<(&str, &str, u64, u64, u64, &str)> = (0..8)
         .map(|i| {
             let (a, n) = EXTENTS[i];
+            let n = if i == 7 { p8 } else { n };
             (
                 if i == 0 { ESP } else { LINUX },
                 GUIDS[i],
-                a,
-                a + n - 1,
+                a / k,
+                (a + n) / k - 1,
                 0,
                 NAMES[i],
             )
@@ -96,15 +105,15 @@ fn disk(env: &str, more: bool) -> Vec<u8> {
         parts.push((
             LINUX,
             "99999999-0000-4000-8000-000000000009",
-            39744,
-            39871,
+            39744 / k,
+            39872 / k - 1,
             0,
             "mine",
         ));
     }
     write_gpt(
         &mut img,
-        512,
+        usize::try_from(ss).unwrap(),
         &GptSpec {
             disk_guid: "2a2a0000-0000-4000-8000-00000000d15c",
             parts,
@@ -165,11 +174,17 @@ const CMDLINE_A: &str = "BOOT_IMAGE=(hd0,gpt2)/bzImage rootwait net.naming-schem
 /// ZimaOS 1.8.1 running from slot A of zimaos-bootstrap.sh's disk (vda),
 /// /mnt/boot remounted read-only (as BackShot1 does for a live run).
 fn live_tree(more: bool) -> Tree {
+    live_tree_on(more, 40960 * 512, EXTENTS[7].1)
+}
+
+/// `live_tree` on a disk of BYTES, its p8 P8 sectors long.
+fn live_tree_on(more: bool, bytes: usize, p8: u64) -> Tree {
     let t = Tree::new("scn-zimaos");
-    let img = disk(&good_env(), more);
+    let img = disk_on(&good_env(), more, 512, bytes, p8);
     t.disk("vda", "254:0", &img, 512)
         .file("/sys/block/vda/device/model", "QEMU NVMe Ctrl");
     for (i, (a, n)) in EXTENTS.iter().enumerate() {
+        let n = if i == 7 { &p8 } else { n };
         t.partition(
             "vda",
             &format!("vda{}", i + 1),
@@ -303,6 +318,11 @@ fn zimaos_live() {
     for k in ["read", "upper_etc", "work_etc", "etc_state"] {
         assert_eq!(o.get(k), Some(&Value::Bool(true)), "{k}");
     }
+    assert_eq!(z.at(&["data", "log"]), Some(&Value::Bool(true)));
+    assert_eq!(s(b, &["grubenv", "machine_id"]), MACHINE_ID);
+    // A bug report's redaction takes MACHINE_ID out (grubenv's, and the
+    // command line's systemd.machine_id=).
+    no_machine_id_redacted(&v);
     let roles: Vec<(&str, &str, bool)> = arr(z, &["partitions"])
         .iter()
         .map(|p| {
@@ -525,6 +545,8 @@ fn offline_tree(env: &str) -> Tree {
         );
     }
     overlay_files(&t, OWN_OVERLAY);
+    // p8 as dump's own read-only mount sees it: booted once, so .log.
+    t.file(&format!("{OWN_DATA}/.log/casaos/x.log"), "x\n");
     t
 }
 
@@ -538,6 +560,30 @@ fn offline_runner() -> FakeRunner {
         .with("dumpe2fs -h /dev/vdb7", crate::rolog::samples::EXT_CLEAN)
         .with(&format!("mount -t ext4 -o {o} /dev/vdb7 {OWN_OVERLAY}"), "")
         .with(&format!("umount {OWN_OVERLAY}"), "")
+        .with("dumpe2fs -h /dev/vdb8", crate::rolog::samples::EXT_CLEAN)
+        .with(&format!("mount -t ext4 -o {o} /dev/vdb8 {OWN_DATA}"), "")
+        .with(&format!("umount {OWN_DATA}"), "")
+}
+
+/// The redacted text of dump V (a bug report's) has no MACHINE_ID, in any
+/// case or form.
+fn no_machine_id_redacted(v: &Value) {
+    assert!(v.compact().contains(MACHINE_ID), "the dump has it");
+    let (rv, _) = crate::redact::redact(v);
+    let text = rv.pretty().to_ascii_lowercase();
+    assert!(
+        !text.contains(MACHINE_ID),
+        "MACHINE_ID left in the redacted dump"
+    );
+    let dashed = format!(
+        "{}-{}-{}-{}-{}",
+        &MACHINE_ID[0..8],
+        &MACHINE_ID[8..12],
+        &MACHINE_ID[12..16],
+        &MACHINE_ID[16..20],
+        &MACHINE_ID[20..]
+    );
+    assert!(!text.contains(&dashed));
 }
 
 /// The disks' JSON as `crate::other::offline::report` reads them.
@@ -607,6 +653,9 @@ fn zimaos_offline() {
         MACHINE_ID
     );
     assert_eq!(zj.at(&["overlay", "etc_state"]), Some(&Value::Bool(true)));
+    assert_eq!(zj.at(&["data", "log"]), Some(&Value::Bool(true)));
+    assert_eq!(s(zj, &["data", "how"]), "read-only mount");
+    no_machine_id_redacted(&v);
     let img = std::fs::read(t.p("/dev/vdb")).unwrap();
     let parts = arr(&v, &["storage", "disks", "0", "partitions"]);
     for (i, (a, n)) in EXTENTS.iter().enumerate() {
@@ -659,7 +708,10 @@ fn zimaos_offline() {
 }
 
 /// Offline refusals: no slot GRUB would boot; no os-release in the slot's
-/// squashfs; a partition of the disk mounted read-write on the rescue.
+/// squashfs, or one that isn't ZimaOS's; a partition of the disk mounted
+/// read-write on the rescue; the fixed PARTUUIDs on another disk of the
+/// rescue system that dump --disk wasn't given.  A refused dump marks (and
+/// hashes) no raw partition.
 #[test]
 fn zimaos_offline_refusals() {
     let run = |t: &Tree, r: FakeRunner| {
@@ -671,6 +723,12 @@ fn zimaos_offline_refusals() {
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect();
+        if !c.is_empty() {
+            assert!(z.raw_sources.is_empty());
+            for p in arr(&disks[0], &["partitions"]) {
+                assert!(p.get("raw_partition").is_none_or(Value::is_null), "{c:?}");
+            }
+        }
         (c, z.refusals.join("; "))
     };
     let t = offline_tree("ORDER=A B\nA_OK=0\nA_TRY=0\nB_OK=0\nB_TRY=0\n");
@@ -687,6 +745,74 @@ fn zimaos_offline_refusals() {
     let (c, r) = run(&t, offline_runner());
     assert_eq!(c, [code::MOUNTED], "{r}");
     assert!(r.contains("unmount it before dump --disk"), "{r}");
+    // The slot's os-release is another system's: refused here, never
+    // handed to check_supported as that system.
+    let t = offline_tree(&good_env());
+    let deb = offline_runner().with(
+        "unsquashfs -cat /dev/vdb3 usr/lib/os-release",
+        "NAME=Debian\nID=debian\nVERSION_ID=13\nPRETTY_NAME=\"Debian 13\"\n",
+    );
+    let (c, r) = run(&t, deb);
+    assert_eq!(c, [code::OS_RELEASE], "{r}");
+    assert!(r.contains("says ID=debian, not zimaos"), "{r}");
+    let sys = Sys::new(
+        t.root(),
+        Box::new(offline_runner().with(
+            "unsquashfs -cat /dev/vdb3 usr/lib/os-release",
+            "NAME=Debian\nID=debian\nVERSION_ID=13\nPRETTY_NAME=\"Debian 13\"\n",
+        )),
+        true,
+    );
+    let e = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
+        .unwrap_err();
+    assert!(e.contains("says ID=debian"), "{e}");
+    // Another disk of the rescue system (vdz, not given to dump --disk)
+    // with the fixed PARTUUIDs: by-partuuid may resolve to it.
+    let t = offline_tree(&good_env());
+    t.disk("vdz", "254:32", &disk(&good_env(), false), 512);
+    let (c, r) = run(&t, offline_runner());
+    assert_eq!(c, [code::DUPLICATE], "{r}");
+    assert!(
+        r.contains("/dev/vdz, a disk of this machine not given to dump --disk"),
+        "{r}"
+    );
+    // ... and dump --disk's own disk, seen in /sys/block too, isn't one;
+    // nor is a disk with other PARTUUIDs.
+    let t = offline_tree(&good_env());
+    let img = std::fs::read(t.p("/dev/vdb")).unwrap();
+    t.disk("vdb", "254:16", &img, 512);
+    let mut other = vec![0u8; 4096 * 512];
+    write_gpt(
+        &mut other,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-0000-4000-8000-000000000000",
+            parts: vec![(
+                LINUX,
+                "11111111-0000-4000-8000-000000000001",
+                2048,
+                4000,
+                0,
+                "casaos-data",
+            )],
+        },
+    );
+    t.disk("sda", "8:0", &other, 512);
+    let (c, r) = run(&t, offline_runner());
+    assert!(c.is_empty(), "{r}");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let (host, unread) = crate::zimaos::host_disks(&sys);
+    let mut names: Vec<&str> = host.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!((names, unread), (vec!["sda", "vdb"], Vec::<String>::new()));
+    // p8 never booted (no .log): said in boot.zimaos.data, load refuses it.
+    let t = offline_tree(&good_env());
+    std::fs::remove_dir_all(t.p(&format!("{OWN_DATA}/.log"))).unwrap();
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let mut disks = offline_disks(&sys, "/dev/vdb");
+    let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
+    assert!(z.refusals.is_empty());
+    assert_eq!(z.json.at(&["data", "log"]), Some(&Value::Bool(false)));
     // A disk with no ZimaOS partition is none of this module's.
     let t = Tree::new("scn-zimaos-none");
     let mut img = vec![0u8; 4096 * 512];
@@ -1076,8 +1202,31 @@ fn zimaos_load_refusals() {
         Value::Bool(false),
     );
     problem(&plan_of(&e, &[]), "the dump didn't see p7's upper_etc");
+    // Offline, the dump's record of p8's .log (boot.zimaos.data): none, or
+    // not read, refused, so the gate always opens after a whole restore.
+    let mut o = offline_dump(&good_env());
+    set(
+        &mut o,
+        &["boot", "zimaos", "data", "log"],
+        Value::Bool(false),
+    );
+    let p = problem(&plan_of(&o, &[]), "the dump saw no .log on p8").to_string();
+    assert!(p.contains("var/lib/casaos_data/.log"), "{p}");
+    set(
+        &mut o,
+        &["boot", "zimaos", "data", "read"],
+        Value::Bool(false),
+    );
+    problem(&plan_of(&o, &[]), "the dump couldn't read p8");
+    // An empty MACHINE_ID with .log there is no refusal (a first boot
+    // follows, as it would have on the source).
     let o = offline_dump("ORDER=A B\nA_OK=1\nA_TRY=0\nB_OK=0\nB_TRY=0\nMACHINE_ID=\n");
-    problem(&plan_of(&o, &[]), "grubenv's MACHINE_ID is empty");
+    let b = plan_of(&o, &[]);
+    assert!(
+        !b.problems.iter().any(|p| p.contains(".log")),
+        "{:?}",
+        b.problems
+    );
     // --reformat: refused for ZimaOS as for every system with its own tree.
     let r = crate::load::reformat::work_out(
         &v,
@@ -1141,20 +1290,23 @@ fn zimaos_load_other_disk() {
 
 /// `bko-holt zimaos-check`: the source's own disk passes as its restore;
 /// a changed MACHINE_ID, GRUB.CFG, partition name or p3 size each fails,
-/// said.
+/// said, and so does a raw partition whose bytes aren't the dump's (a
+/// restore whose raw write broke off); the boot stage runs it bare, before
+/// the NVRAM entry, so any of these fails the stage there.
 #[test]
 fn zimaos_check_reads_the_restored_disk() {
     use crate::bytes::FileSource;
+    use crate::load::Stage;
     use crate::load::zimaos::check;
     let v = live_dump();
-    let z = v.at(&["boot", "zimaos"]).unwrap();
     let t = Tree::new("scn-zimaos-check");
     let img = disk(&good_env(), false);
     t.file("/dev/vdc", &img);
-    let c = check(z, &FileSource::open(&t.p("/dev/vdc")).unwrap(), 512);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vdc")).unwrap(), 512);
     assert!(c.errors.is_empty(), "{:?}", c.errors);
     assert!(
-        c.summary.contains(&format!("MACHINE_ID={MACHINE_ID}")),
+        c.summary.contains(&format!("MACHINE_ID={MACHINE_ID}"))
+            && c.summary.contains("p1-p6 are the dump's byte for byte"),
         "{}",
         c.summary
     );
@@ -1167,17 +1319,71 @@ fn zimaos_check_reads_the_restored_disk() {
         ]
     };
     assert_eq!(crate::load::zimaos::main(&args("/dev/vdc")), 0);
-    // Another MACHINE_ID: a first boot, refused.
+    // The boot stage: zimaos-check bare (no `|| true`, not a warning
+    // step), before the old entries' removal and the new NVRAM entry, so
+    // its exit 1 below stops the stage before them (exec fails a stage on
+    // any step's non-zero exit).
+    let b = plan_of(&v, &[]);
+    let boot = b.stage(Stage::Boot);
+    let at = |w: &str| {
+        boot.iter()
+            .position(|c| c.argv.iter().any(|a| a == w))
+            .unwrap_or_else(|| panic!("{w}"))
+    };
+    let k = at("zimaos-check");
+    assert_eq!(
+        boot[k].argv[1..],
+        ["zimaos-check", "/run/x/l.json", "/dev/vdc"]
+    );
+    assert!(!boot[k].warns);
+    assert!(k < at("efi-dedupe") && k < at("efibootmgr"));
+    // Another MACHINE_ID: a first boot; the check fails, so the stage does.
     let other = good_env().replace(MACHINE_ID, "00000000000000000000000000000000");
     t.file("/dev/vdd", disk(&other, false));
-    let c = check(z, &FileSource::open(&t.p("/dev/vdd")).unwrap(), 512);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vdd")).unwrap(), 512);
+    let all = c.errors.join("\n");
+    assert!(
+        all.contains("the restored grubenv's MACHINE_ID is \"000"),
+        "{all}"
+    );
+    assert!(
+        all.contains("casaos-boot (p1) isn't the dump's byte for byte"),
+        "{all}"
+    );
+    assert_eq!(c.errors.len(), 2, "{all}");
+    assert_eq!(crate::load::zimaos::main(&args("/dev/vdd")), 1);
+    // A raw write that broke off: slot A's system half written, p1 and
+    // the GPT whole.  The restore's marker (upper_etc, written by the
+    // archiver before the raw writes) says nothing of it; this does.
+    let mut torn = img.clone();
+    let (a, n) = EXTENTS[2];
+    let half = ((a + n / 2) * 512) as usize;
+    torn[half..((a + n) * 512) as usize].fill(0);
+    t.file("/dev/vdt", &torn);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vdt")).unwrap(), 512);
     assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
     assert!(
-        c.errors[0].starts_with("the restored grubenv's MACHINE_ID is \"000"),
+        c.errors[0].starts_with("the restored casaos-system0 (p3) isn't the dump's byte for byte")
+            && c.errors[0].contains("run the restore stage again"),
         "{:?}",
         c.errors
     );
-    assert_eq!(crate::load::zimaos::main(&args("/dev/vdd")), 1);
+    assert_eq!(crate::load::zimaos::main(&args("/dev/vdt")), 1);
+    // Offline, p7 is raw too, and checked so.
+    let o = offline_dump(&good_env());
+    let c = check(&o, &FileSource::open(&t.p("/dev/vdc")).unwrap(), 512);
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    assert!(c.summary.contains("p1-p7 are"), "{}", c.summary);
+    let mut torn = img.clone();
+    torn[(EXTENTS[6].0 * 512 + 2048) as usize] ^= 0xff;
+    t.file("/dev/vdu", &torn);
+    let c = check(&o, &FileSource::open(&t.p("/dev/vdu")).unwrap(), 512);
+    assert_eq!(c.errors.len(), 1, "{:?}", c.errors);
+    assert!(
+        c.errors[0].contains("casaos-overlay (p7) isn't the dump's"),
+        "{:?}",
+        c.errors
+    );
     // GRUB.CFG's slot A elsewhere.
     let mut bad = img.clone();
     let cfg = GRUB_CFG_TEXT.as_bytes();
@@ -1185,7 +1391,7 @@ fn zimaos_check_reads_the_restored_disk() {
     let edited = GRUB_CFG_TEXT.replacen("8d3d53e3", "0d3d53e3", 1);
     bad[at..at + cfg.len()].copy_from_slice(edited.as_bytes());
     t.file("/dev/vde", &bad);
-    let c = check(z, &FileSource::open(&t.p("/dev/vde")).unwrap(), 512);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vde")).unwrap(), 512);
     let all = c.errors.join("\n");
     assert!(all.contains("GRUB.CFG's SHA-256 is"), "{all}");
     assert!(
@@ -1218,7 +1424,7 @@ fn zimaos_check_reads_the_restored_disk() {
         },
     );
     t.file("/dev/vdf", &bad);
-    let c = check(z, &FileSource::open(&t.p("/dev/vdf")).unwrap(), 512);
+    let c = check(&v, &FileSource::open(&t.p("/dev/vdf")).unwrap(), 512);
     let all = c.errors.join("\n");
     assert!(all.contains("partition 4 is named \"kernel1\""), "{all}");
     assert!(
@@ -1231,5 +1437,160 @@ fn zimaos_check_reads_the_restored_disk() {
     assert_eq!(
         crate::load::zimaos::main(&["/nonexistent".into(), "/dev/null".into()]),
         3
+    );
+}
+
+/// The target's own logical sector size, never the dump's: the same disk
+/// in 4096-byte sectors (a 4Kn target of a 512-byte source) checks out in
+/// its sectors and not in the dump's; the command finds it, from an image
+/// by its GPT header, from a block device by sysfs.
+#[test]
+fn zimaos_check_in_the_targets_sectors() {
+    use crate::bytes::FileSource;
+    use crate::load::zimaos::{check, image_sector_size, main, sysfs_sector_size};
+    let v = live_dump();
+    let t = Tree::new("scn-zimaos-check-4k");
+    t.file(
+        "/dev/vdk",
+        disk_on(&good_env(), false, 4096, 40960 * 512, EXTENTS[7].1),
+    );
+    let src = FileSource::open(&t.p("/dev/vdk")).unwrap();
+    assert_eq!(image_sector_size(&src), 4096);
+    let c = check(&v, &src, 4096);
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    let c = check(&v, &src, 512);
+    assert_eq!(
+        c.errors,
+        ["the target has no GPT that could be read (512-byte sectors)"]
+    );
+    std::fs::write(t.p("/l.json"), v.pretty()).unwrap();
+    let a = |p: &str| t.p(p).to_string_lossy().into_owned();
+    assert_eq!(main(&[a("/l.json"), a("/dev/vdk")]), 0);
+    t.disk("nvme1n1", "259:4", &[0u8; 4096], 4096);
+    assert_eq!(sysfs_sector_size(t.root(), "nvme1n1"), Some(4096));
+    assert_eq!(sysfs_sector_size(t.root(), "nvme9n1"), None);
+    let img = disk(&good_env(), false);
+    assert_eq!(image_sector_size(&crate::bytes::MemSource(img)), 512);
+}
+
+/// Offline, a disk whose partition is only named casaos-* (a PARTUUID of
+/// its own) is just another disk: a Puppy disk beside it still goes the
+/// Puppy way, with no boot.zimaos.
+#[test]
+fn zimaos_offline_name_alone_is_not_zimaos() {
+    let t = super::puppy::offline_tree();
+    let mut stray = vec![0u8; 4096 * 512];
+    write_gpt(
+        &mut stray,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-0000-4000-8000-0000000000aa",
+            parts: vec![(
+                LINUX,
+                "11111111-0000-4000-8000-000000000001",
+                2048,
+                4000,
+                0,
+                "casaos-data",
+            )],
+        },
+    );
+    t.file("/dev/vdc", &stray);
+    let sys = Sys::new(t.root(), Box::new(super::puppy::offline_runner()), true);
+    let v = crate::other::offline::report(
+        &sys,
+        &["/dev/vdb".to_string(), "/dev/vdc".to_string()],
+        "2026-12-12T00:00:00Z",
+    )
+    .unwrap();
+    assert_eq!(s(&v, &["os", "id"]), "puppy");
+    assert!(v.at(&["boot", "zimaos"]).is_none());
+    // The stray disk alone: nothing dump --disk reads, ZimaOS named.
+    let t = Tree::new("scn-zimaos-stray");
+    t.file("/dev/vdc", &stray);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let e = crate::other::offline::report(&sys, &["/dev/vdc".to_string()], "2026-12-12T00:00:00Z")
+        .unwrap_err();
+    assert!(
+        e.contains("ZimaOS's installer layout (its fixed PARTUUIDs)"),
+        "{e}"
+    );
+}
+
+/// The fit through `target::prepare` (`fit::fit_each`), as load runs it:
+/// only p8 (casaos-data) changes, never a raw partition, whether p8 is the
+/// largest or (on this small disk) p1 is; p1-p7 keep their starts and
+/// sizes, and the plan built from the fitted layout holds the installer's
+/// table.
+#[test]
+fn zimaos_fit_changes_p8_only() {
+    use crate::load::{Parsed, commands, layout::Layout, parse_args, target};
+    let extents = |l: &Layout| -> Vec<(u32, u64, u64)> {
+        let d = l.disks.iter().find(|d| d.name == "vda").unwrap();
+        let mut v: Vec<(u32, u64, u64)> = d
+            .parts
+            .iter()
+            .map(|p| (p.number, p.start_lba, p.sectors))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let mib = 1u64 << 20;
+    // p8 the largest (20 MB), then p1 (16 MiB, raw) the largest, p8 12 MiB.
+    for (bytes, p8) in [(80000 * 512, 40000u64), (64000 * 512, 24576)] {
+        let (v, r) = live_run(&live_tree_on(false, bytes, p8));
+        assert_eq!(r, None);
+        let l = Layout::from_json(v.clone()).unwrap();
+        let before = extents(&l);
+        for (flags, grow) in [
+            (vec!["--fit", "vda=fill"], 64 * mib),
+            (vec!["--fit-largest", "10"], 2 * mib),
+        ] {
+            let t = Tree::new("scn-zimaos-fit");
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.disk("vdc", "254:32", &vec![0u8; bytes + grow as usize], 512);
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let mut a: Vec<String> = ["/run/x/l.json", "--map", "vda=vdc"]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            a.extend(flags.iter().map(ToString::to_string));
+            let Ok(Parsed::Run(o)) = parse_args(&a) else {
+                unreachable!()
+            };
+            let pr = target::prepare(&l, &o, &sys);
+            let fitp: Vec<&str> = pr
+                .mapping
+                .problems
+                .iter()
+                .map(|p| p.text.as_str())
+                .filter(|t| t.contains("fit"))
+                .collect();
+            assert!(fitp.is_empty(), "{flags:?}: {fitp:?}");
+            let after = extents(&pr.layout);
+            assert_eq!(after[..7], before[..7], "{flags:?}: p1-p7 as they were");
+            assert_eq!(after[7].1, before[7].1, "p8's start");
+            assert!(after[7].2 > before[7].2, "{flags:?}: p8 grew: {after:?}");
+            assert_eq!(
+                crate::load::fit::largest(&v, "vda").map(|x| x.0),
+                Some("vda8".to_string())
+            );
+            let b = commands::build(&pr.layout, &o, &pr.mapping);
+            assert!(
+                !b.problems
+                    .iter()
+                    .any(|p| p.contains("isn't the installer's")),
+                "{:?}",
+                b.problems
+            );
+        }
+    }
+    // Another system's layout: fit::largest as it was (the largest).
+    let (mut v, _) = live_run(&live_tree_on(false, 64000 * 512, 24576));
+    set(&mut v, &["boot", "zimaos"], Value::Null);
+    assert_eq!(
+        crate::load::fit::largest(&v, "vda").map(|x| x.0),
+        Some("vda1".to_string())
     );
 }

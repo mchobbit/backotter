@@ -900,9 +900,32 @@ class Rehearsal(unittest.TestCase):
         # back as installed, /home's line luks-<UUID> again.
         off = QTEXT.index("bash /run/bs1-check/bs1-adopt --luks-off")
         self.assertLess(QTEXT.index("vm centos-nodrive\n"), off)
-        self.assertLess(off, QTEXT.index("check \"no /etc/backshot1 after --luks-off\""))
+        self.assertLess(off, QTEXT.index("check \"no /etc/backshot1, no BackShot1 dracut module after --luks-off\""))
+        self.assertIn("test ! -e /usr/lib/dracut/modules.d/98backshot1-keydev", QTEXT)
         self.assertIn("cmp -s '$W/crypttab.installed' '$W/crypttab.luks-off'", QTEXT)
         self.assertIn('"$HERE/backshot1/bs1-luks" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/', QTEXT)
+
+    def test_keydev_dir_made_in_the_initramfs(self):
+        # Rehearsal 3: under SELinux the booted system's
+        # systemd-cryptsetup-generator can't make /home's key drive
+        # directory, so crypttab's home line got no unit and the drive boot
+        # hung.  adopt checks bs1-adopt says the initramfs makes it, and the
+        # remade initramfs's tmpfiles.d makes it (for /home alone); the
+        # second adopt's sums cover BackShot1's dracut module.
+        adopt = qfunction("adopt")
+        self.assertIn('grep -qF "SELinux: the initramfs makes /run/systemd/cryptsetup/keydev-home," "$W/adopt.log"', adopt)
+        self.assertIn("lsinitrd -f usr/lib/tmpfiles.d/backshot1-keydev.conf /boot/initramfs-$(uname -r).img", adopt)
+        self.assertIn("grep -qxF 'd /run/systemd/cryptsetup/keydev-home 0700 root root -' '$W/initramfs-keydev.txt'", adopt)
+        self.assertIn("/usr/lib/dracut/modules.d/98backshot1-keydev/* 2>&1'", QTEXT)
+        self.assertIn("LK_KD_TMPFILES=usr/lib/tmpfiles.d/backshot1-keydev.conf\n", (BS1 / "bs1-luks").read_text())
+        self.assertIn("LK_KD_MOD=98backshot1-keydev\n", (BS1 / "bs1-luks").read_text())
+
+    def test_no_ssh_shows_plymouth_details(self):
+        # A boot that never answers leaves Plymouth's details view (Esc,
+        # typed only after the timeout) as screen-NAME-details.png.
+        f = qfunction("no_ssh")
+        self.assertLess(f.index('shot "$1" timeout'), f.index('hmp "$1" "sendkey esc"'))
+        self.assertLess(f.index('hmp "$1" "sendkey esc"'), f.index('shot "$1" details'))
 
     def rpm_sig(self, keys, rpms, listed=None):
         """RPM_SIG_SH run with stub gpg, mount, umount and rpmkeys: KEYS

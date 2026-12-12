@@ -1,6 +1,6 @@
 # CentOS Stream 10 on the Thinkpad, by its own installer
 
-**Rehearsed twice, not passed yet.** The first QEMU rehearsal (2026-12-12,
+**Rehearsed three times, not passed yet.** The first QEMU rehearsal (2026-12-12,
 on copland) installed CentOS Stream 10 and booted it to GDM, but its second
 boot failed on SSH: a fault of the rehearsal's QEMU, now fixed (see "First
 rehearsal"). The second answered on SSH and failed three checks before
@@ -8,8 +8,11 @@ bs1-adopt (see "Rehearsal 2"). Two of the causes are fixed in the
 rehearsal. The third is stock CentOS Stream 10: systemd's gpt-auto
 generator opens /home a second time. The user chose option A (2026-12-12):
 bs1-adopt now names /home's crypttab line `home`, gpt-auto's name, so one
-unit opens it with the drive's key. The rehearsal checks that, but has not
-been run again yet. Nothing has run on the A100.
+unit opens it with the drive's key. The third passed through bs1-adopt, but
+the drive boot hung (see "Rehearsal 3"): under SELinux, the booted system's
+systemd-cryptsetup-generator may not make /home's key drive directory.
+bs1-adopt now has the initramfs make it. That has not been run again yet.
+Nothing has run on the A100.
 
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
@@ -284,6 +287,16 @@ Fedora 45 and AlmaLinux, but with three volumes instead of one:
   the drive's key.
 - /home is a late volume. systemd-cryptsetup in the booted system opens it,
   with the same key spec, through its keydev mount.
+- Under SELinux, the initramfs makes that mount's directory,
+  `/run/systemd/cryptsetup/keydev-home` (see "Rehearsal 3"). The booted
+  system's generator may not make it there. BackShot1's dracut module
+  `98backshot1-keydev` (asked for in 90-backshot1.conf) writes
+  `/usr/lib/tmpfiles.d/backshot1-keydev.conf` into the image only. Its
+  lines are `d /run/systemd/cryptsetup 0700 root root -` and one line for
+  each late volume, here `keydev-home`. The initramfs's
+  systemd-tmpfiles-setup makes them, and /run carries them into the booted
+  system. bs1-adopt checks the remade image has the lines. `--luks-off`
+  removes the module.
 - /home's line is renamed `home` (the user's option A, 2026-12-12; see
   "Rehearsal 2"). systemd-gpt-auto-generator opens /home's partition as
   `home`, because blivet gives it the Linux /home type. crypttab's
@@ -371,7 +384,8 @@ functions were run by hand under bash 3.2 on 2026-12-11. They gave
 `discard,keyfile-timeout=30s`.
 
 For the kdump options, no shared BackShot1 file needs a change. For /home,
-bs1-luks gained the gpt-auto rename. Other installs, and family S volumes
+bs1-luks gained the gpt-auto rename, and, under SELinux, the key drive
+directory made in the initramfs. Other installs, and family S volumes
 that gpt-auto does not open, are handled as before.
 
 ## Rehearsal
@@ -638,6 +652,113 @@ the A100 would do the same. Needs the user's decision.**
 - The host side counts. Any count other than 5703, none included, is a
   HARNESS line that fails the run.
 
+### Rehearsal 3 (2026-12-12, copland, from 671c1a4e)
+
+The evidence was read afterwards:
+- the work dir, by grep and tail;
+- the installed image, mounted read-only (vm-mount `--ro`);
+- the image's SELinux policy, from its CIL modules under
+  /var/lib/selinux/targeted/active;
+- the drive's XFS, mounted read-only.
+
+A throwaway qcow2 overlay of the image was then used to run the image's own
+systemd-cryptsetup-generator and dracut in a chroot. The overlay was
+deleted afterwards. The journal is not persistent, and the drive boot
+never reached rsyslog. So the cause comes from the policy and the code, not
+from the boot's log.
+
+- **Boots 1 and 2 and bs1-adopt passed.** gpt-auto's `home` won boot 2's
+  race. The RPM check passed: 5703 of 5703.
+- bs1-adopt passed every check:
+  - /home's line became `home`, with the drive's key and
+    `keyfile-timeout=30s`;
+  - the initramfs's crypttab gives / and the swap the drive's key;
+  - a second bs1-adopt changed nothing.
+- **The drive boot (centos-drive) never answered on SSH.** The probes timed
+  out for 405 s. The console log ends at GRUB's "Booting". Every
+  screendump shows Plymouth's spinner, with no passphrase prompt.
+- **How far it got.** The initramfs did open / and the swap with the
+  drive's key: nothing was typed, and the root file system's
+  `/var/lib/systemd/random-seed` was written 8 s after GRUB. That is the
+  booted system's systemd-random-seed. No file of the boot's after that
+  is on the disk. /var/log/messages ends with boot 2's shutdown, so the
+  boot stopped before rsyslog, in sysinit.
+
+**Cause: SELinux stops systemd-cryptsetup-generator from making
+`/run/systemd/cryptsetup/keydev-home`. Stock policy. The A100 would hang
+the same way.**
+
+- systemd v257's generator (src/cryptsetup/cryptsetup-generator.c,
+  `generate_device_mount`) mounts a line's key device on
+  `/run/systemd/cryptsetup/keydev-NAME`, and mkdirs that directory itself.
+  Only EEXIST is allowed. Any other error fails `create_disk`, and the line
+  gets no unit. The other lines are still done.
+- In the booted system the generator runs as
+  `systemd_cryptsetup_generator_t`
+  (`typetransition initrc_domain systemd_cryptsetup_generator_exec_t`).
+  EL10's policy (the image's CIL) gives that domain, and its attributes
+  (`systemd_generator`, `daemon`, `domain`), only `getattr open search` on
+  /run/systemd's `init_var_run_t`. There is no `add_name` and no `create`.
+  The domain is not permissive.
+- / and the swap open in the initramfs, which has no SELinux policy. There
+  the generator made their directories, and /run carries them into the
+  booted system. There, mkdir finds them (EEXIST, which Linux returns
+  before any permission check), so their lines get units. This is why
+  AlmaLinux's rehearsal, with a single early volume, passed.
+- /home opens late, so `keydev-home` did not exist. In the booted system
+  crypttab's `home` line got no unit. So the unit in effect was
+  gpt-auto's `systemd-cryptsetup@home.service`, from generator.late, with
+  no key. fstab's /home (`x-systemd.device-timeout=0`) and
+  `dev-mapper-home.device` (`JobTimeoutSec=infinity`) wait with no time
+  limit, and sysinit.target and sshd wait with them.
+- gpt-auto's unit then needs a passphrase. No prompt is seen in the
+  screendumps. Either the boot waits on that prompt, or the job waits
+  without one. Which of the two was not settled. Either way nothing opens
+  /home unattended.
+- **Ruled out:**
+  - The initramfs has xfs, usb-storage, uas and sd_mod. Its crypttab gives
+    / and the swap the key, and the initramfs evidently opened them.
+  - The drive's key files have no SELinux label, so they read as
+    `unlabeled_t`. systemd-cryptsetup is `bin_t` and so runs as `init_t`,
+    which may read `unlabeled_t` files and directories, and may mount on
+    `init_var_run_t`. The only denial on the path is the generator's.
+  - The image's own generator, run in a chroot without SELinux, writes the
+    expected units for all three lines.
+
+**Fix (bs1-luks, `lk_kd_setup`).**
+
+- On family S with dracut, when SELinux is on (`/sys/fs/selinux/enforce`
+  exists) and a volume opens late, bs1-adopt adds the dracut module
+  `98backshot1-keydev` (`add_dracutmodules`, `check` 255).
+- That module writes `/usr/lib/tmpfiles.d/backshot1-keydev.conf` into the
+  image only. Its lines are `d /run/systemd/cryptsetup 0700 root root -`
+  and `d /run/systemd/cryptsetup/keydev-NAME 0700 root root -` for each
+  late volume, with the generator's own mode.
+- The initramfs's systemd-tmpfiles-setup makes the directories. The booted
+  system's generator then finds them (EEXIST), and its own tmpfiles never
+  read the file.
+- bs1-adopt says so ("SELinux: the initramfs makes …"). `lk_check` fails
+  when the remade image lacks a line. `--luks-off` removes the module.
+- A late volume whose name is not plain (`[A-Za-z0-9._:+@-]`) makes the
+  install attended.
+- Other families, other generators and installs without SELinux are
+  unchanged.
+- Tried on the image: its dracut built an image with the module and the
+  file. Its systemd-tmpfiles made `keydev-home`, mode 0700, from that file.
+
+**What the rehearsal checks now.**
+
+- In adopt: bs1-adopt says the initramfs makes `keydev-home`, and the
+  remade image's tmpfiles.d file makes it, for /home alone. The second
+  adopt's sums include the module.
+- After `--luks-off`: the module is gone.
+- **Capture.** A boot whose SSH never answers now also gets an Esc through
+  QEMU's monitor after the last screendump, and then
+  `screen-NAME-details.png`. That is Plymouth's details view, with
+  systemd's status lines ("A start job is running for …", or a
+  passphrase prompt), which `rhgb quiet` hides. The installed system's
+  configuration is not touched.
+
 ## Real run (the Thinkpad)
 
 Copy these to mybig512's XFS (`LABEL=mybig512`):
@@ -681,8 +802,9 @@ passphrase opening all three volumes. The second settled these:
 
 Still open:
 
-- bs1-adopt with the gpt-auto rename (the user's option A), the drive boot
-  and the no-drive boot have not run. In particular, it is not yet seen in
+- The drive boot and the no-drive boot have not passed. Rehearsal 3 ran
+  bs1-adopt with the gpt-auto rename (it passed), and its drive boot hung
+  on SELinux and the key drive directory. The fix has not been run. In particular, it is not yet seen in
   a real boot that crypttab's `systemd-cryptsetup@home.service` replaces
   gpt-auto's, and that gpt-auto's leftover dependencies (its `wants` link
   from the partition's device, and the job-timeout drop-in for

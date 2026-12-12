@@ -996,3 +996,44 @@ Unit tests:
 - test_centos_bootstrap.py: `FamilyS.test_home_renamed_for_gpt_auto`.
 
 Not rehearsed yet: the CentOS rehearsal's drive boot checks it.
+
+## Built, family S late volumes under SELinux (2026-12-12)
+
+CentOS Stream 10's rehearsal 3 (docs/design/centos.md, "Rehearsal 3") hung
+in the drive boot, and nothing opened /home. The cause is not CentOS's
+alone. It holds for any family S install on dracut with SELinux on and a
+late volume.
+
+- systemd-cryptsetup-generator mounts a line's key device on
+  `/run/systemd/cryptsetup/keydev-NAME`, and mkdirs that directory itself.
+  Only EEXIST is allowed. On any other error the line gets no unit (v257's
+  `generate_device_mount`).
+- In the booted system, EL10's policy lets the generator's domain
+  (`systemd_cryptsetup_generator_t`) search /run/systemd (`init_var_run_t`),
+  but not add to it.
+- An early volume's directory was made in the initramfs, which has no
+  policy, so it works. A late volume's line gets no unit, and its device
+  waits with no time limit.
+
+The fix:
+
+- `lk_kd_setup`'s dracut module `98backshot1-keydev` writes a tmpfiles.d
+  file into the image only. It makes `/run/systemd/cryptsetup` and each late
+  volume's `keydev-NAME`, mode 0700, in the initramfs. The booted system's
+  mkdir then finds them.
+- It applies only when SELinux is on (`/sys/fs/selinux/enforce`) and the
+  generator is dracut.
+- `lk_check` checks the remade image's lines. `--luks-off` removes the
+  module.
+- A late volume with a name that is not plain makes the install attended.
+
+Unit tests (test_bs1_luks.py, `AdoptGptAuto`):
+- the directory for /home, renamed or not, and none for the early volumes;
+- rerun, then off;
+- none without SELinux or without a late volume;
+- `lk_check` failing on an image without the file.
+
+The fake dracut runs the module's `install()`. The image's real dracut and
+systemd-tmpfiles were also tried on the rehearsal's image, in a chroot.
+
+Not rehearsed yet.

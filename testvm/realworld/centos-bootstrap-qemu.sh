@@ -86,7 +86,10 @@
 #           options kept and keyfile-timeout=30s added, /home's renamed
 #           home, gpt-auto's name, so that crypttab's unit replaces
 #           gpt-auto's; the remade initramfs's crypttab gives the
-#           root's and the swap's volumes the drive's key); bs1-adopt again
+#           root's and the swap's volumes the drive's key, and under SELinux
+#           it makes /run/systemd/cryptsetup/keydev-home, /home's key drive
+#           directory, which the booted system's generator may not make);
+#           bs1-adopt again
 #           (nothing changed or remade); the passphrase in neither log
 #   centos-drive    the disk and the drive, nothing typed: it answers; /home
 #                   open as home, by crypttab's systemd-cryptsetup@home
@@ -98,7 +101,8 @@
 #                   /run) says each volume (home for /home) was typed; the
 #                   passphrase in no file of /etc, /root, /var/log or /boot;
 #                   then bs1-adopt --luks-off (from /run too): crypttab as
-#                   the installer left it, no /etc/backshot1
+#                   the installer left it, no /etc/backshot1 and no
+#                   98backshot1-keydev dracut module
 #
 # The drive and nodrive boots check again that the boot finished with no
 # failed unit (mcelog excused as above, gpt-auto's race no more), / on
@@ -107,8 +111,10 @@
 # GDM (a failed login, logged without the text).
 #
 # A boot whose SSH never answers (rescue aside) leaves its probe's ssh
-# errors in ssh-probe-NAME.log, a last screendump screen-NAME-timeout.png and
-# QEMU's slirp table in usernet-NAME.txt (does the guest hold its lease?).
+# errors in ssh-probe-NAME.log, a last screendump screen-NAME-timeout.png,
+# QEMU's slirp table in usernet-NAME.txt (does the guest hold its lease?),
+# and screen-NAME-details.png: Plymouth's details view after an Esc, with
+# systemd's status lines (what the boot waits for).
 #
 # Prints PASS and exits 0 if all of that held.  A HARNESS line is the
 # rehearsal's own fault (a check that couldn't run), and fails it too.
@@ -488,6 +494,13 @@ no_ssh() {
     shots_stop
     shot "$1" timeout
     hmp "$1" "info usernet" >"$W/usernet-$1.txt"
+    # Esc turns Plymouth's splash into its details view: systemd's status
+    # lines ("A start job is running for ...", a passphrase prompt), which
+    # rhgb quiet hide and the serial console never gets.  Typed only now,
+    # the boot having failed; the installed system's config is untouched.
+    hmp "$1" "sendkey esc" >/dev/null
+    sleep 3
+    shot "$1" details
 }
 # no_leak DIR...: the passphrase (on ssh's stdin, never a command line) in
 # no file under the installed system's DIRs.
@@ -573,7 +586,7 @@ grep -aE 'ERR|ERROR|Traceback|[Ee]xception|failed' "$W/anaconda-rescue.log" 2>/d
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
 ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys 2>&1'
-LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* 2>&1'
+LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* /usr/lib/dracut/modules.d/98backshot1-keydev/* 2>&1'
 ru='' hu='' su='' hmap='' # the root's, /home's and the swap's LUKS UUIDs; the name /home is open as
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
@@ -614,6 +627,15 @@ adopt() {
         check "the remade initramfs's crypttab gives luks-$u (opened there) the drive's key" \
             grep -qE "^luks-$u[[:space:]]+(UUID=|/dev/disk/by-uuid/)$u[[:space:]]+$KEYSPEC[[:space:]]" "$W/initramfs-crypttab.txt"
     done
+    # Rehearsal 3: under SELinux the booted system's
+    # systemd-cryptsetup-generator can't make /home's key drive directory;
+    # the initramfs makes it (bs1-luks, lk_kd_setup).
+    check "bs1-adopt says the initramfs makes /run/systemd/cryptsetup/keydev-home (SELinux)" \
+        grep -qF "SELinux: the initramfs makes /run/systemd/cryptsetup/keydev-home," "$W/adopt.log"
+    on root 'lsinitrd -f usr/lib/tmpfiles.d/backshot1-keydev.conf /boot/initramfs-$(uname -r).img' >"$W/initramfs-keydev.txt" 2>&1 || true
+    check "the remade initramfs makes /run/systemd/cryptsetup/keydev-home (/usr/lib/tmpfiles.d/backshot1-keydev.conf), and no other volume's" \
+        sh -c "grep -qxF 'd /run/systemd/cryptsetup/keydev-home 0700 root root -' '$W/initramfs-keydev.txt' &&
+               test \"\$(grep -c keydev- '$W/initramfs-keydev.txt')\" = 1"
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
@@ -797,7 +819,8 @@ if ((${#fails[@]} == 0)); then
         check "bs1-adopt --luks-off: crypttab as the installer left it (/home's line luks-$hu again), no /etc/backshot1, the initramfs remade (luks-off.log)" \
             sh -c "test $rc = 0 && cmp -s '$W/crypttab.installed' '$W/crypttab.luks-off' && grep -q 'put back /etc/crypttab' '$W/luks-off.log' &&
                    grep -q 'remaking the initramfs' '$W/luks-off.log'"
-        check "no /etc/backshot1 after --luks-off" on root 'test ! -e /etc/backshot1'
+        check "no /etc/backshot1, no BackShot1 dracut module after --luks-off" \
+            on root 'test ! -e /etc/backshot1 && test ! -e /usr/lib/dracut/modules.d/98backshot1-keydev'
         vm_off root 'systemctl poweroff'
     else
         no_ssh centos-nodrive

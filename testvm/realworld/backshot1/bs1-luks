@@ -178,6 +178,15 @@ LK_DRACUT_CONF=/etc/dracut.conf.d/90-backshot1.conf
 LK_DRACUT_MODS=/usr/lib/dracut/modules.d
 LK_KS_MOD=99backshot1
 LK_KEYSTORE=
+# Family S on dracut under SELinux: BackShot1's module LK_KD_MOD (module
+# "backshot1-keydev") makes, in the initramfs, the directory in LK_KD_DIR a
+# late volume's drive is mounted on in the booted system (lk_kd_setup);
+# LK_KD_NAMES, those volumes' crypttab names; LK_SELINUX_FS, selinuxfs.
+LK_KD_MOD=98backshot1-keydev
+LK_KD_DIR=/run/systemd/cryptsetup
+LK_KD_TMPFILES=usr/lib/tmpfiles.d/backshot1-keydev.conf
+LK_KD_NAMES=
+LK_SELINUX_FS=/sys/fs/selinux
 # Family S on openSUSE's sdbootutil: its boot loader setting.
 LK_SDBU_CONF=/etc/sysconfig/bootloader
 # Family S on dracut with GRUB's BLS entries: GRUB's defaults, the entries,
@@ -215,6 +224,7 @@ lk_save() {
 # FAT, which has no modes to set).  LK_CHANGED counts the files changed.
 LK_CHANGED=0
 LK_EARLY_S=
+LK_LATE_S=
 LK_EARLY_D=
 LK_BLS_VOLS=()
 LK_UKI=no
@@ -1597,6 +1607,43 @@ lk_ks_hook() {
         "$UNLOCK_KEY $1"
 }
 
+# Family S, a late volume, SELinux (docs/design/centos.md, "Rehearsal 3").
+# systemd-cryptsetup-generator mounts a crypttab line's key drive (KEY:DEV)
+# on /run/systemd/cryptsetup/keydev-NAME, and makes that directory itself
+# (systemd v257's src/cryptsetup/cryptsetup-generator.c,
+# generate_device_mount: mkdir, EEXIST alone allowed; else create_disk
+# fails and the line gets no unit).  In the booted system under SELinux it
+# runs as systemd_cryptsetup_generator_t, which EL10's policy lets search
+# /run/systemd (init_var_run_t) but not add to it.  A volume the initramfs
+# opens has its directory already, made there (no policy yet); a late one
+# (CentOS's /home) has none, so its line gets no unit: gpt-auto's or none
+# opens it, and /home waits with no time limit.  BackShot1's dracut module
+# makes those directories in the initramfs (systemd-tmpfiles-setup there),
+# and /run carries them into the booted system, where the generator's mkdir
+# finds them (EEXIST).  The booted system's own tmpfiles never read the file.
+#
+# lk_kd_setup NAME...: LK_KD_MOD's module-setup.sh, asked for by
+# add_dracutmodules alone (check 255).
+lk_kd_setup() {
+    local n lines="d $LK_KD_DIR 0700 root root -"
+    for n in "$@"; do lines+=$'\n'"d $LK_KD_DIR/keydev-$n 0700 root root -"; done
+    cat <<EOF
+#!/bin/bash
+# BackShot1 (bs1-adopt): the directories the booted system mounts the backup
+# drive on for the late LUKS volumes' key (bs1-luks, lk_kd_setup), made in
+# the initramfs: under SELinux systemd-cryptsetup-generator can't make them.
+# TESTBED ONLY; bs1-adopt --luks-off removes this module.
+check() { return 255; }
+depends() { echo systemd; return 0; }
+install() {
+    inst_dir /${LK_KD_TMPFILES%/*}
+    cat >"\$initdir/$LK_KD_TMPFILES" <<'TMPFILES'
+$lines
+TMPFILES
+}
+EOF
+}
+
 # lk_grub_luks VOLS: GRUB with /boot inside LUKS (bs1-common,
 # grub_luks_boot) asks for that volume's passphrase before Linux, and
 # nothing adopt writes reaches GRUB: the whole install is attended, however
@@ -2241,7 +2288,7 @@ luks_adopt() {
         [[ $scmd == *"$uuid"* ]] && fix=1
         case $how:$early in
         S:yes) edits_ini+=("$name|S|$uuid|1|$fix"); LK_EARLY_S+=" $name"; xl_vols+=("$name:$uuid") ;;
-        S:no) edits_tab+=("$name|S|$uuid|1|$fix${ga:+||$ga|$ga_old}") ;;
+        S:no) edits_tab+=("$name|S|$uuid|1|$fix${ga:+||$ga|$ga_old}"); LK_LATE_S+=" ${ga:-$name}" ;;
         D:yes) edits_tab+=("$name|D|$uuid|0|0"); LK_EARLY_D+=" $name" ;;
         D:no) edits_tab+=("$name|D|$uuid|0|0") ;;
         B:*) edits_bls+=("$uuid|$o") ;;
@@ -2279,6 +2326,14 @@ luks_adopt() {
         done
         [[ ${#xl_files[@]} -gt 0 || ${#unhandled[@]} -gt 0 ]] || unhandled+=("rd.luks arguments on the command line, but in none of ${ukifiles[*]}")
     fi
+    # S on dracut under SELinux: the late volumes' key drive directories,
+    # made in the initramfs (lk_kd_setup).
+    if [[ $family:$gen == S:dracut && -n $LK_LATE_S && -e $LK_SELINUX_FS/enforce ]]; then
+        for n in $LK_LATE_S; do
+            if [[ $n =~ ^[A-Za-z0-9._:+@-]+$ ]]; then LK_KD_NAMES+=" $n"
+            else unhandled+=("$LK_TAB names a late volume $n, whose key drive directory ($LK_KD_DIR/keydev-NAME) bs1-adopt makes only for plain names"); fi
+        done
+    fi
     if [[ ${#unhandled[@]} -gt 0 ]]; then
         family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
     elif [[ ${#vol_list[@]} -eq 0 ]]; then
@@ -2296,6 +2351,9 @@ luks_adopt() {
     for e in $LK_GA_REN; do
         IFS=: read -r ga uuid ga_old dev <<<"$e"
         lk_say "$LK_TAB's line for $dev is named $ga, systemd-gpt-auto-generator's name for it (it was $ga_old)"
+    done
+    for n in $LK_KD_NAMES; do
+        lk_say "SELinux: the initramfs makes $LK_KD_DIR/keydev-$n, which systemd-cryptsetup-generator may not make in the booted system"
     done
 
     # The record first: D's and E's hooks copy it into the initramfs.
@@ -2444,7 +2502,12 @@ lk_files() {
 add_drivers+=\" ${drivers% } \"
 filesystems+=\" ${3:-ext4} \"${LK_DRACUT_EXTRA:+
 $LK_DRACUT_EXTRA}${LK_KEYSTORE:+
-add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"}" || return 1
+add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"}${LK_KD_NAMES:+
+add_dracutmodules+=\" ${LK_KD_MOD#[0-9][0-9]} \"}" || return 1
+        if [[ -n $LK_KD_NAMES ]]; then
+            # shellcheck disable=SC2086 # the names, one word each
+            lk_put "$LK_DRACUT_MODS/$LK_KD_MOD/module-setup.sh" 755 "$(lk_kd_setup $LK_KD_NAMES)" || return 1
+        fi
         if [[ -n $LK_KEYSTORE ]]; then
             lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/module-setup.sh" 755 "$(lk_ks_setup)" || return 1
@@ -2583,6 +2646,13 @@ lk_check() {
             done
         fi
         [[ $family:$gen != S:dracut || -z ${LK_GB_UUIDS:-} ]] || lk_gb_image "$img" "$list"
+        if [[ $family:$gen == S:dracut && -n ${LK_KD_NAMES:-} ]]; then
+            tab=$(lk_dracut_cat "$LK_KD_TMPFILES" "$img" 2>/dev/null)
+            for v in $LK_KD_NAMES; do
+                grep -qxF "d $LK_KD_DIR/keydev-$v 0700 root root -" <<<"$tab" ||
+                    { lk_err "$img's /$LK_KD_TMPFILES doesn't make $LK_KD_DIR/keydev-$v"; bad=1; }
+            done
+        fi
         grep -Eq '(^|/)usb-storage\.ko' <<<"$list" || grep -qs '/usb-storage\.ko' /lib/modules/*/modules.builtin ||
             lk_say "  $img: no usb-storage module in it (warning)"
         [[ $bad -eq 0 ]] && lk_say "  $img: ok"
@@ -3709,6 +3779,10 @@ luks_off() {
     if [[ -d ${LK_DRACUT_MODS:?}/${LK_KS_MOD:?} ]]; then
         rmdir -- "${LK_DRACUT_MODS:?}/${LK_KS_MOD:?}" 2>/dev/null ||
             lk_say "$LK_DRACUT_MODS/$LK_KS_MOD has files bs1-adopt didn't write; left there"
+    fi
+    if [[ -d ${LK_DRACUT_MODS:?}/${LK_KD_MOD:?} ]]; then
+        rmdir -- "${LK_DRACUT_MODS:?}/${LK_KD_MOD:?}" 2>/dev/null ||
+            lk_say "$LK_DRACUT_MODS/$LK_KD_MOD has files bs1-adopt didn't write; left there"
     fi
     # The hooks' directories, once empty: only BackShot1's own, by its name.
     if [[ $zhooks == /?*/"$LK_ZBM_DIR/$LK_ZBM_HOOKS" && -d $zhooks ]]; then

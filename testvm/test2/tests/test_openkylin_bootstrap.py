@@ -1385,91 +1385,175 @@ class Jobs(Base):
 
 # /proc/swaps as rehearsal six's rescue showed it at genfstab's time: the
 # swap LV by the path swapon opened in a chroot of the live root, the
-# rescue's zram0.
+# rescue's zram0.  Rehearsal eight's after the teardown: the swap LV by its
+# path in z.sh's namespace, gone (its /dev detached), and zram0.
 SWAPS_HEAD = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
-REH6_SWAPS = (SWAPS_HEAD + "/run/bko-openkylin/live/dev/dm-4        partition\t9644028\t\t0\t\t-2\n"
-              "/dev/zram0                              partition\t4018552\t\t0\t\t100\n")
-REH6_KNAMES = "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3 dm-0 dm-1 dm-2 dm-3 dm-4"
+ZRAM_LINE = "/dev/zram0                              partition\t4018552\t\t0\t\t100\n"
+REH6_SWAPS = SWAPS_HEAD + "/run/bko-openkylin/live/dev/dm-4        partition\t9644028\t\t0\t\t-2\n" + ZRAM_LINE
+REH8_SWAPS = SWAPS_HEAD + "/dm-4                                   partition\t9644028\t\t0\t\t-2\n" + ZRAM_LINE
+# The rehearsal's disk as /sys/class/block shows it (KNAME, MAJ:MIN,
+# holders): p3 holds the LUKS mapping dm-0, which holds kylin-vg's four LVs;
+# zram0, another disk and a dm-40 that isn't dm-4 beside them.
+SYS_TREE = {
+    "nvme0n1": ("259:0", []), "nvme0n1p1": ("259:1", []), "nvme0n1p2": ("259:2", []),
+    "nvme0n1p3": ("259:3", ["dm-0"]), "dm-0": ("252:0", ["dm-1", "dm-2", "dm-3", "dm-4"]),
+    "dm-1": ("252:1", []), "dm-2": ("252:2", []), "dm-3": ("252:3", []), "dm-4": ("252:4", []),
+    "zram0": ("251:0", []), "sdb": ("8:16", []), "sdb2": ("8:18", []), "dm-40": ("252:40", []),
+}
+REH_DEVS = ["nvme0n1 259:0 nvme0n1", "nvme0n1p1 259:1 nvme0n1p1", "nvme0n1p2 259:2 nvme0n1p2",
+            "nvme0n1p3 259:3 nvme0n1p3", "dm-0 252:0 dm-0", "dm-1 252:1 dm-1", "dm-2 252:2 dm-2",
+            "dm-3 252:3 dm-3", "dm-4 252:4 dm-4"]
+
+
+def sys_tree(root, tree=SYS_TREE):
+    """A /sys/class/block of TREE under ROOT: each device's dev and uevent,
+    its holders as links, a disk's partitions as directories with a
+    partition file (as the kernel lays them out)."""
+    root = Path(root)
+    for k, (mm, holders) in tree.items():
+        (root / k / "holders").mkdir(parents=True)
+        (root / k / "dev").write_text(mm + "\n")
+        (root / k / "uevent").write_text(f"MAJOR={mm.split(':')[0]}\nMINOR={mm.split(':')[1]}\nDEVNAME={k}\nDEVTYPE=disk\n")
+    for k, (_, holders) in tree.items():
+        for h in holders:
+            os.symlink(f"../../{h}", root / k / "holders" / h)
+    for disk in ("nvme0n1", "sdb"):
+        for k in tree:
+            if k != disk and k.startswith(disk):
+                (root / disk / k).mkdir()
+                (root / disk / k / "partition").write_text("1\n")
+    return root
 
 
 class Swaps(Base):
-    """The disk's swaps found by device whatever path /proc/swaps prints for
-    them, and closed by the teardown and the EXIT trap; the rescue's own
-    swaps left alone there."""
+    """The disk's swaps found by device (major:minor from /sys) whatever
+    path /proc/swaps prints for them, and closed by the teardown and the
+    EXIT trap; the rescue's own swaps left alone there."""
 
-    def on(self, swaps, knames=REH6_KNAMES):
-        return self.out(f"swaps_on {shlex.quote(knames)}", swaps).splitlines()
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="oky-sys-"))
+        self.addCleanup(shutil.rmtree, self.d)
+        self.sys = sys_tree(self.d / "sys")
+
+    def devs(self, disk="/dev/nvme0n1"):
+        return self.out(f"SYS_BLOCK={self.sys}\nDISK={disk} MAP=none-such VG=none-such-vg\n"
+                        + function("disk_devs") + "disk_devs\n").splitlines()
+
+    def on(self, swaps, devs=None):
+        devs = "\n".join(REH_DEVS if devs is None else devs)
+        return self.out(f"SYS_BLOCK={self.sys}\nswaps_on {shlex.quote(devs)}", swaps).splitlines()
+
+    def test_disk_devs_from_sys(self):
+        # The disk, its partitions, down the holders: the mapping and the LVs;
+        # nothing of zram0, sdb or dm-40.
+        self.assertEqual(sorted(self.devs()), sorted(REH_DEVS))
+        self.assertEqual(self.devs("/dev/sdb"), ["sdb 8:16 sdb", "sdb2 8:18 sdb2"])
+        # /sys doesn't know it: nothing (close_swap refuses that).
+        self.assertEqual(self.devs("/dev/nvme9n1"), [])
+        self.assertIn("disk_devs", function("close_disk"))
+        self.assertIn("disk_devs", function("close_swap"))
+        self.assertIn('die "/sys ($SYS_BLOCK) doesn\'t know $DISK"', function("close_swap"))
+        self.assertEqual(pinned("SYS_BLOCK"), "/sys/class/block")
+
+    def test_disk_devs_names_the_node_by_devname(self):
+        (self.sys / "dm-4" / "uevent").write_text("MAJOR=252\nMINOR=4\nDEVNAME=mapper/odd\n")
+        self.assertIn("dm-4 252:4 mapper/odd", self.devs())
+        self.assertEqual(self.on(REH8_SWAPS, [x.replace("dm-4 252:4 dm-4", "dm-4 252:4 mapper/odd") for x in REH_DEVS]),
+                         ["/dev/mapper/odd"])
 
     def test_swaps_on_every_path_form(self):
+        # Rehearsal eight's teardown: "/dm-4" (z.sh's namespace gone) and the
+        # rescue's zram0.
+        self.assertEqual(self.on(REH8_SWAPS), ["/dev/dm-4"])
+        # A chroot of the live root (rehearsal six), a live session and z.sh's
+        # own namespace.
         self.assertEqual(self.on(REH6_SWAPS), ["/dev/dm-4"])
-        # A live session (and z.sh's own namespace), and the rescue once that
-        # namespace is gone (its /dev detached, kept by the swap).
-        for path in ("/dev/dm-4", "/dm-4"):
-            self.assertEqual(self.on(REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", path)), ["/dev/dm-4"], path)
-        # lsblk's KNAMES may come one per line.
-        self.assertEqual(self.on(REH6_SWAPS, REH6_KNAMES.replace(" ", "\n")), ["/dev/dm-4"])
+        self.assertEqual(self.on(REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", "/dev/dm-4")), ["/dev/dm-4"])
+        # Each of the disk's devices, by any path ending in its kernel name.
+        for k in ("nvme0n1", "nvme0n1p1", "nvme0n1p3", "dm-0", "dm-1"):
+            self.assertEqual(self.on(SWAPS_HEAD + f"/gone/{k} partition 1 0 -2\n" + ZRAM_LINE), [f"/dev/{k}"], k)
         # Not on the disk: the rescue's zram0, another disk's partition, a
-        # swap file; dm-40 isn't dm-4.
+        # swap file, a name /sys doesn't know; dm-40 isn't dm-4.
         other = (SWAPS_HEAD + "/dev/zram0 partition 1 0 100\n/dev/sdb2 partition 1 0 -3\n"
-                 "/dm-4 file 1 0 -4\n/dev/dm-40 partition 1 0 -5\n")
+                 "/dm-4 file 1 0 -4\n/dev/dm-40 partition 1 0 -5\n/dev/none-such partition 1 0 -6\n")
         self.assertEqual(self.on(other), [])
         self.assertEqual(self.on(SWAPS_HEAD), [])
+        self.assertEqual(self.on(REH8_SWAPS, []), [])
 
     def test_swaps_on_resolves_links(self):
-        blk = next((f"/dev/{n}" for n in sorted(os.listdir("/dev")) if Path(f"/dev/{n}").is_block_device()), None)
-        if not blk:
-            self.skipTest("no block device here")
-        with tempfile.TemporaryDirectory() as d:
-            os.symlink(blk, f"{d}/kylin--vg-swap")
-            swaps = SWAPS_HEAD + f"{d}/kylin--vg-swap partition 1 0 -2\n"
-            self.assertEqual(self.on(swaps, blk[5:]), [blk])
-            self.assertEqual(self.on(swaps, "kylin--vg-swap"), [])
+        # A path that is a link here: its target's kernel name counts, not the
+        # link's name.
+        nodes = self.d / "dev"
+        (nodes / "mapper").mkdir(parents=True)
+        (nodes / "dm-4").write_text("")
+        os.symlink("../dm-4", nodes / "mapper" / "kylin--vg-swap")
+        self.assertEqual(self.on(SWAPS_HEAD + f"{nodes}/mapper/kylin--vg-swap partition 1 0 -2\n"), ["/dev/dm-4"])
+        os.symlink("../zram0", nodes / "mapper" / "zz")
+        (nodes / "zram0").write_text("")
+        self.assertEqual(self.on(SWAPS_HEAD + f"{nodes}/mapper/zz partition 1 0 -2\n"), [])
+
+    def test_no_lsblk_list_and_raw(self):
+        # Rehearsal eight: "lsblk -lnro KNAME" is refused by util-linux 2.41
+        # and later (--list and --raw are mutually exclusive), and with its
+        # error in /dev/null the teardown found no swap of the disk.
+        for name, text in ((SCRIPT.name, TEXT), (QEMU.name, QTEXT)):
+            for m in re.finditer(r"\blsblk((?:\s+-[A-Za-z]+)+)", text):
+                flags = "".join(x.lstrip("-") for x in m.group(1).split())
+                self.assertFalse("l" in flags and "r" in flags, f"{name}: lsblk{m.group(1)}")
 
     def stubbed(self, swaps, body, drop_on_swapoff=True):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
         (d / "swaps").write_text(swaps)
         # swapoff of the disk's /dev/dm-4 takes its line out of /proc/swaps.
-        stubs = (f"LOG={d}/log\nPROC_SWAPS={d}/swaps\nDISK=/dev/nvme0n1\n"
-                 f"lsblk() {{ [ \"$*\" = '-lnro KNAME /dev/nvme0n1' ] && printf '%s\\n' {REH6_KNAMES}; }}\n"
+        stubs = (f"LOG={d}/log\nPROC_SWAPS={d}/swaps\nSYS_BLOCK={self.sys}\nDISK=/dev/nvme0n1\n"
+                 "lsblk() { echo \"lsblk $*\" >>\"$LOG\"; return 1; }\n"
                  "findmnt() { return 1; }\n"
                  "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; "
-                 + ("[ \"$1\" != /dev/dm-4 ] || sed -i '/dm-4 /d' \"$PROC_SWAPS\"; " if drop_on_swapoff else "")
+                 + ("[ \"$1\" != /dev/dm-4 ] || sed -i '/dm-4 /d' \"$PROC_SWAPS\"; " if drop_on_swapoff else "return 1; ")
                  + "}\n"
                  "vgchange() { echo \"vgchange $*\" >>\"$LOG\"; }\n"
                  "cryptsetup() { echo \"cryptsetup $*\" >>\"$LOG\"; }\n")
-        rc, out, err = self.sh(stubs + function("disk_knames") + function("close_disk") + function("close_swap") + body)
+        rc, out, err = self.sh(stubs + function("disk_devs") + function("close_disk") + function("close_swap") + body)
         log = (d / "log").read_text().splitlines() if (d / "log").exists() else []
         return rc, out, err, log, (d / "swaps").read_text()
 
     def test_close_disk_swap_then_vg_then_mapping(self):
-        # Rehearsal six's teardown: the swap LV off by device (whatever its
-        # path), then kylin-vg, then the LUKS mapping; zram0 stays.  (VG and
-        # MAP here name devices that exist, for close_disk's -e tests.)
+        # Rehearsal eight's teardown: the swap LV off by device (whatever its
+        # path; "/dm-4" was left on), then kylin-vg, then the LUKS mapping;
+        # zram0 stays.  (VG and MAP here name devices that exist, for
+        # close_disk's -e tests.)
         if not (Path("/dev/null").exists() and Path("/dev/mapper/control").exists()):
             self.skipTest("no /dev/mapper/control")
-        for path in ("/run/bko-openkylin/live/dev/dm-4", "/dm-4", "/dev/dm-4"):
-            rc, out, err, log, left = self.stubbed(REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", path),
-                                                   "VG=null MAP=control\nclose_disk\n")
+        for swaps in (REH8_SWAPS, REH6_SWAPS, REH6_SWAPS.replace("/run/bko-openkylin/live/dev/dm-4", "/dev/dm-4")):
+            rc, out, err, log, left = self.stubbed(swaps, "VG=null MAP=control\nclose_disk\n")
             self.assertEqual(rc, 0, err)
-            self.assertEqual(log, ["swapoff /dev/dm-4", "vgchange -an null", "cryptsetup close control"], path)
-            self.assertEqual(left, SWAPS_HEAD + "/dev/zram0                              partition\t4018552\t\t0\t\t100\n")
+            self.assertEqual(out, "/dev/dm-4: swap off\n")
+            self.assertEqual(log, ["swapoff /dev/dm-4", "vgchange -an null", "cryptsetup close control"], swaps)
+            self.assertEqual(left, SWAPS_HEAD + ZRAM_LINE)
 
     def test_close_disk_never_fails(self):
-        rc, out, err, log, _ = self.stubbed(REH6_SWAPS, "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; return 1; }\n"
-                                            "VG=none-such MAP=none-such\nclose_disk\necho past\n")
+        rc, out, err, log, _ = self.stubbed(REH8_SWAPS, "VG=none-such MAP=none-such\nclose_disk\necho past\n",
+                                            drop_on_swapoff=False)
         self.assertEqual((rc, out), (0, "past\n"), err)
         self.assertEqual(log, ["swapoff /dev/dm-4"])
+        self.assertIn("couldn't turn the disk's swap /dev/dm-4 off", err)
+        self.assertIn("swaps on /dev/nvme0n1 still on: /dev/dm-4", err)
 
     def test_close_swap_strict(self):
-        rc, out, err, log, left = self.stubbed(REH6_SWAPS, "close_swap\n")
+        rc, out, err, log, left = self.stubbed(REH8_SWAPS, "close_swap\n")
         self.assertEqual(rc, 0, err)
         self.assertEqual(out, "/dev/dm-4: swap off\n")
         self.assertEqual(log, ["swapoff /dev/dm-4"])
-        rc, out, err, log, _ = self.stubbed(REH6_SWAPS, "close_swap\necho past\n", drop_on_swapoff=False)
+        self.assertEqual(left, SWAPS_HEAD + ZRAM_LINE)
+        rc, out, err, log, _ = self.stubbed(REH8_SWAPS, "close_swap\necho past\n", drop_on_swapoff=False)
         self.assertNotEqual(rc, 0)
         self.assertNotIn("past", out)
-        self.assertIn("swaps on /dev/nvme0n1 still on: /dev/dm-4", err)
+        self.assertIn("couldn't turn /dev/dm-4 off", err)
+        rc, out, err, log, _ = self.stubbed(REH8_SWAPS, "DISK=/dev/nvme9n1\nclose_swap\necho past\n")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("doesn't know /dev/nvme9n1", err)
+        self.assertEqual(log, [])
 
     def test_teardown_order(self):
         # The trap: AF_ALG first; the live root's processes (z.sh's namespace
@@ -1480,6 +1564,10 @@ class Swaps(Base):
         order = ["af_alg_restore || af_alg_ok=", "stop_procs", "umount_checks", "close_disk", "teardown",
                  '[[ ! -e /dev/mapper/${MAP:-none} ]] || close_disk', "host_swaps_back"]
         self.assertEqual([x for x in body if x in order], order)
+        # close_disk: the swaps off before the VG and the mapping.
+        cd = function("close_disk")
+        self.assertLess(cd.index('swapoff "$s"'), cd.index("vgchange -an"))
+        self.assertLess(cd.index("vgchange -an"), cd.index("cryptsetup close"))
         # The checks' mounts all on a tmpfs of their own: umount -R takes a
         # mount point (rehearsal six's $C was a directory: its mounts stayed,
         # and kylin-vg with them: "3 open logical volume(s)").
@@ -1500,13 +1588,81 @@ class Swaps(Base):
             self.assertEqual(out.strip(), "0")
 
 
+def awk_programs(text):
+    """Every awk program in a bash text: single-quoted ones, and the
+    double-quoted ones of an ssh command (their \\$ and \\" unescaped)."""
+    progs = [m.group(1) for m in re.finditer(r"\bawk(?:\s+-v\s+\S+)*\s+'([^']*)'", text)]
+    progs += [m.group(1).replace('\\$', '$').replace('\\"', '"')
+              for m in re.finditer(r'\bawk(?:\s+-v\s+\S+)*\s+"((?:[^"\\]|\\.)*)"', text)]
+    return progs
+
+
+def top_level(stmt):
+    """STMT with its string literals and parenthesized groups taken out."""
+    stmt = re.sub(r'"(?:[^"\\]|\\.)*"', '""', stmt)
+    while True:
+        s = re.sub(r"\([^()]*\)", "", stmt)
+        if s == stmt:
+            return s
+        stmt = s
+
+
+class Awk(unittest.TestCase):
+    """The awk programs, for the rescue's awk (rehearsal eight's said
+    gawk's "awk: cmd. line:1: ... syntax error") and mawk, which takes a bare
+    > in print's arguments as a redirection into a file in the cwd."""
+
+    SWAPS_AFTER = re.search(r'echo "swaps after z\.sh: \$\(tail -n \+2 "\$PROC_SWAPS" \| awk \'([^\']*)\'\)"', TEXT)
+
+    def test_swaps_after_zsh(self):
+        self.assertTrue(self.SWAPS_AFTER, "no swaps-after-z.sh line")
+        prog = self.SWAPS_AFTER.group(1)
+        ran = 0
+        for awk in ("mawk", "gawk"):
+            path = shutil.which(awk)
+            if not path:
+                continue
+            with tempfile.TemporaryDirectory() as cwd:
+                for swaps, want in ((REH8_SWAPS, "/dm-4 (partition, priority -2); /dev/zram0 (partition, priority 100)"),
+                                    (SWAPS_HEAD + ZRAM_LINE, "/dev/zram0 (partition, priority 100)"),
+                                    (SWAPS_HEAD, "none")):
+                    r = subprocess.run(f"tail -n +2 | {path} {shlex.quote(prog)}", shell=True, cwd=cwd,
+                                       input=swaps, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""), awk)
+                self.assertEqual(os.listdir(cwd), [], f"{awk} wrote a file")
+            ran += 1
+        if not ran:
+            self.skipTest("neither mawk nor gawk")
+
+    def test_no_bare_redirect_or_ternary_in_print(self):
+        # Every print and printf at its top level (strings and parenthesized
+        # groups out) has no > or ?, but for an explicit "/dev/stderr".
+        progs = awk_programs(TEXT) + awk_programs(QTEXT)
+        self.assertGreater(len(progs), 10)
+        for prog in progs:
+            for m in re.finditer(r'\bprintf?\b((?:"(?:[^"\\]|\\.)*"|[^;{}\n"])*)', prog):
+                args = m.group(1)
+                if re.search(r'>\s*"/dev/stderr"\s*$', args):
+                    continue
+                self.assertNotRegex(top_level(args), r"[<>?|]", f"awk: {m.group(0)}")
+        if not shutil.which("gawk"):
+            return
+        for prog in progs:
+            r = subprocess.run(["gawk", "-o/dev/null", "--", prog], capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), prog)
+
+
 class HostSwaps(unittest.TestCase):
     """The rescue's own swaps, off while z.sh runs and on again after, with
     stand-ins for systemctl, systemd-escape, swapoff and swapon (as
     linuxlite-bootstrap.sh's, whose first rehearsal found that a bare
     swapoff of zram-generator's zram0 resets the device: a unit's swap goes
     off and on through systemctl).  Rehearsal six's fstab had "/dev/zram0
-    none swap defaults,pri=100": a live session has no swap of its own."""
+    none swap defaults,pri=100": a live session has no swap of its own.
+    Rehearsal eight's had zram0 again ("UUID=... none swap
+    defaults,pri=100"): the rescue's systemd started the stopped unit during
+    z.sh, so it is masked for the runtime until it comes back.  The stand-in
+    systemctl refuses to start a masked unit, as systemd does."""
 
     def run_sh(self, before, body, units=(), fail="", prio_on_start=100, now=None):
         """before: /proc/swaps when the swaps go off; now: /proc/swaps when
@@ -1519,7 +1675,7 @@ class HostSwaps(unittest.TestCase):
         (t / "now").write_text(SWAPS_HEAD if now is None else now)
         log = t / "log"
         log.write_text("")
-        stubs = (f"LOG={log}\nPROC_SWAPS={t}/now\n"
+        stubs = (f"LOG={log}\nPROC_SWAPS={t}/now\nMASKS={t}/masks\n: >\"$MASKS\"\n"
                  "add() { printf '%s partition 1 0 %s\\n' \"$1\" \"$2\" >>\"$PROC_SWAPS\"; }\n"
                  "swapoff() { echo \"swapoff $*\" >>\"$LOG\"; }\n"
                  "swapon() { echo \"swapon $*\" >>\"$LOG\"; if [ \"$1\" = -p ]; then add \"$3\" \"$2\"; else add \"$1\" -9; fi; }\n"
@@ -1528,7 +1684,11 @@ class HostSwaps(unittest.TestCase):
                  "systemctl() { case $1 in show) [ \"$2 $3\" = '--property=ActiveState --value' ] || return 1; "
                  f"case ' {' '.join(units)} ' in *\" $4 \"*) echo active ;; *) echo inactive ;; esac ;; "
                  f"{fail or 'no-such-verb'}) echo \"systemctl $*\" >>\"$LOG\"; return 1 ;; "
-                 f"start) echo \"systemctl $*\" >>\"$LOG\"; local d=${{2%.swap}}; add \"/${{d//-//}}\" {prio_on_start} ;; "
+                 "mask|unmask) echo \"systemctl $*\" >>\"$LOG\"; [ \"$2 $3\" = '--runtime --quiet' ] || return 1; "
+                 "sed -i \"/^$4\\$/d\" \"$MASKS\"; [ $1 = unmask ] || echo \"$4\" >>\"$MASKS\" ;; "
+                 "start) echo \"systemctl $*\" >>\"$LOG\"; if grep -qx \"$2\" \"$MASKS\"; then "
+                 "echo \"Failed to start $2: Unit $2 is masked.\" >&2; return 1; fi; "
+                 f"local d=${{2%.swap}}; add \"/${{d//-//}}\" {prio_on_start} ;; "
                  "*) echo \"systemctl $*\" >>\"$LOG\" ;; esac; }\n")
         script = ("set -euo pipefail\nHOST_SWAPS=()\n" + function("die") + function("swap_unit") +
                   function("host_swaps_off") + function("host_swaps_back") + stubs + body.replace("BEFORE", f"{t}/before"))
@@ -1538,16 +1698,48 @@ class HostSwaps(unittest.TestCase):
     def swaps(self, *entries):
         return SWAPS_HEAD + "".join(f"{d:<40}partition\t4018552\t\t0\t\t{p}\n" for d, p in entries)
 
-    def test_zram_unit_off_and_on_through_systemctl(self):
+    MASK = "systemctl mask --runtime --quiet dev-zram0.swap"
+    UNMASK = "systemctl unmask --runtime --quiet dev-zram0.swap"
+
+    def test_zram_unit_masked_off_and_unmasked_on(self):
         rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
                                          'host_swaps_off BEFORE\nprintf "<%s>\\n" "${HOST_SWAPS[@]}"\n'
                                          'host_swaps_back\necho "left: ${#HOST_SWAPS[@]}"\n', units=["dev-zram0.swap"])
         self.assertEqual(rc, 0, err)
         self.assertEqual(err, "")
-        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap"])
+        # Masked before the stop (nothing can start it between the two),
+        # unmasked before the start.
+        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK, "systemctl start dev-zram0.swap"])
         self.assertEqual(out.splitlines(), [
-            "the rescue's swap /dev/zram0 is off while z.sh runs (priority 100, dev-zram0.swap): a live session has none",
+            "the rescue's swap /dev/zram0 is off while z.sh runs (priority 100, dev-zram0.swap, masked for the runtime): "
+            "a live session has none",
             "</dev/zram0 100 dev-zram0.swap>", "the rescue's swap /dev/zram0 is on again (priority 100)", "left: 0"])
+
+    def test_a_pull_during_zsh_is_refused(self):
+        # What started it during rehearsal eight's z.sh (a start job reaching
+        # dev-zram0.swap: swap.target's Wants=, dev-zram0.device's, the setup
+        # service's BindsTo=) gets "Unit is masked"; zram0 stays off until
+        # host_swaps_back, and isn't reported as having come back.
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
+                                         "host_swaps_off BEFORE\n"
+                                         "systemctl start dev-zram0.swap 2>/dev/null && echo STARTED || echo REFUSED\n"
+                                         'test "$(tail -n +2 "$PROC_SWAPS")" = "" && echo OFF\n'
+                                         "host_swaps_back\n", units=["dev-zram0.swap"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(err, "")
+        self.assertEqual(out.splitlines()[1:4], ["REFUSED", "OFF", "the rescue's swap /dev/zram0 is on again (priority 100)"])
+        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", "systemctl start dev-zram0.swap",
+                                self.UNMASK, "systemctl start dev-zram0.swap"])
+
+    def test_the_trap_unmasks_and_starts(self):
+        # A failure while z.sh runs: the EXIT trap (cleanup's host_swaps_back)
+        # unmasks and starts it; a second host_swaps_back does nothing.
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)),
+                                         "trap 'host_swaps_back; host_swaps_back' EXIT\nhost_swaps_off BEFORE\nexit 3\n",
+                                         units=["dev-zram0.swap"])
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK, "systemctl start dev-zram0.swap"])
+        self.assertIn("the rescue's swap /dev/zram0 is on again (priority 100)", out)
 
     def test_bare_swaps_by_swapoff_and_swapon(self):
         rc, out, err, cmds = self.run_sh(self.swaps(("/dev/sdb2", 5), ("/swapfile", -2)),
@@ -1561,10 +1753,12 @@ class HostSwaps(unittest.TestCase):
         self.assertEqual((rc, out, err, cmds), (0, "done\n", "", []))
 
     def test_came_back_during_zsh_is_said(self):
+        # On again before host_swaps_back (not by its unit: masked): said
+        # loudly, unmasked, not started twice.
         zram = self.swaps(("/dev/zram0", 100))
         rc, out, err, cmds = self.run_sh(zram, "host_swaps_off BEFORE\nhost_swaps_back\n", units=["dev-zram0.swap"], now=zram)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(cmds, ["systemctl stop dev-zram0.swap"])
+        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK])
         self.assertIn("!!! the rescue's swap /dev/zram0 was on again before it was turned back on", err)
 
     def test_back_only_warns(self):
@@ -1577,13 +1771,26 @@ class HostSwaps(unittest.TestCase):
         rc, out, err, _ = self.run_sh(zram, body, units=["dev-zram0.swap"], prio_on_start=50)
         self.assertEqual(rc, 0, err)
         self.assertIn("the rescue's swap /dev/zram0 is on again with priority 50, not 100", err)
+        # An unmask that fails: said, and the start (refused) said too.
+        rc, out, err, cmds = self.run_sh(zram, body, units=["dev-zram0.swap"], fail="unmask")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "done"), err)
+        self.assertIn("couldn't unmask dev-zram0.swap (/dev/zram0): masked until the rescue reboots", err)
+        self.assertIn("the rescue's swap /dev/zram0 isn't on again", err)
 
     def test_off_stops_when_a_swap_stays_on(self):
-        rc, out, err, _ = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
-                                      units=["dev-zram0.swap"], fail="stop")
+        # The stop fails: unmasked again, and the bootstrap stops.
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
+                                         units=["dev-zram0.swap"], fail="stop")
         self.assertEqual(rc, 1)
         self.assertNotIn("past", out)
         self.assertIn("couldn't stop the rescue's swap /dev/zram0 (dev-zram0.swap)", err)
+        self.assertEqual(cmds, [self.MASK, "systemctl stop dev-zram0.swap", self.UNMASK])
+        # The mask fails: nothing stopped, the bootstrap stops.
+        rc, out, err, cmds = self.run_sh(self.swaps(("/dev/zram0", 100)), "host_swaps_off BEFORE\necho past\n",
+                                         units=["dev-zram0.swap"], fail="mask")
+        self.assertEqual(rc, 1)
+        self.assertIn("couldn't mask the rescue's swap unit dev-zram0.swap (/dev/zram0) for z.sh", err)
+        self.assertEqual(cmds, [self.MASK])
 
     def test_around_zsh_and_by_the_trap(self):
         # Off after the erase, right before z.sh (the disk has no swap then);
@@ -1600,6 +1807,9 @@ class HostSwaps(unittest.TestCase):
         self.assertLess(after.index("\nclose_swap\n"), after.index('step "facts"'))
         self.assertIn("host_swaps_back", function("cleanup"))
         self.assertEqual(pinned("PROC_SWAPS"), "/proc/swaps")
+        # The mask for the runtime only (gone at the rescue's next boot).
+        self.assertIn('systemctl mask --runtime --quiet "$u"', function("host_swaps_off"))
+        self.assertIn('systemctl unmask --runtime --quiet "$u"', function("host_swaps_back"))
 
     def test_rehearsal_checks_them(self):
         # Read before the bootstrap and after it, compared: the rescue's

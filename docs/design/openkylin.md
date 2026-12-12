@@ -547,12 +547,13 @@ them. In order:
    `.kylin-post-actions` gives the installed system; lists and debs in the
    live `/run`). The script checks that each sits right between the two
    scripts it belongs between (`job_placed`).
-7. The erase (Kubuntu's); the rescue's own swaps off (`host_swaps_off`);
+7. The erase (Kubuntu's); the rescue's own swaps off (`host_swaps_off`;
+   a unit's masked for the runtime first, so that nothing starts it again);
    then `bash z.sh` in a mount namespace whose root is the live root
    (`live_pivot`), with `af_alg_restrict` at 0 for its run only and put
    back as soon as it returns; what z.sh left running in its namespace
    stopped (so the namespace and its mounts go), `/proc/swaps` logged, the
-   rescue's swaps on again.
+   rescue's swaps unmasked and on again.
 8. Checks of what it made: parted's table, LUKS2 with the cipher and key
    size, the passphrase opens it (by the rescue's cryptsetup), the LV
    sizes against `layout_mib`, every file system's type and label, then a
@@ -564,7 +565,8 @@ them. In order:
    No secret in any file of the root LV (but the ostree objects and the
    deployments' `/usr`), DATA, /boot, the ESP or backup. The NVRAM entry
    `\EFI\openkylin\grubx64.efi`, first in BootOrder.
-9. The teardown: the checks' mounts, the disk's swaps off (by kernel name),
+9. The teardown: the checks' mounts, the disk's swaps off (by device:
+   major:minor from `/sys`),
    `kylin-vg` deactivated, the mapping closed, the live root's processes
    stopped and its mounts gone; the EXIT trap does the same on a failure.
    Logs (secrets filtered out) in `/var/log/bko-openkylin-install/` on the
@@ -586,7 +588,8 @@ them. In order:
   A100's layout, backup LV included.
 - The udev job (`/run/udev` bound into the new root, which a live
   session's `/run` carries by itself), and the rescue's own swaps off while
-  z.sh runs (a live session has none). z.sh runs with the live root as its
+  z.sh runs (a live session has none), zram0's unit masked for the runtime
+  meanwhile. z.sh runs with the live root as its
   mount namespace's root (pivot_root(2), by the rescue's busybox), as in
   a live session, not in a chroot.
 - `LC_ALL=C.UTF-8` in the installer's environment, not the live session's
@@ -666,8 +669,8 @@ UUID= /data none rw,relatime 0 0
   does the same). Seen from the rescue it is `/dev/dm-4` while the
   namespace lives and `/dm-4` once it is gone (the swap keeps the detached
   `/dev` mount alive), which is why the teardown finds the disk's swaps by
-  kernel name (`swaps_on`), not by path. The installer's scripts are
-  unchanged.
+  device (`swaps_on`: major:minor from `/sys`), not by path. The
+  installer's scripts are unchanged.
   Rehearsal seven (8260cda3) stopped at the preflight's tool check, before
   anything was touched: `this system has no pivot_root`. The rescue
   (`kubuntu2604-rescue/rescue-test.img`, read from its squashfs layers)
@@ -745,10 +748,86 @@ nothing. Fixes: `$W/check` is a tmpfs of its own; the EXIT trap stops the
 live root's processes first (those in z.sh's namespace, by its id and its
 overlay root: their root reads `/` from the rescue), then unmounts the
 checks, then `close_disk`: every swap on a device of the disk off (by
-kernel name, so the rescue's zram0 is left alone), `vgchange -an kylin-vg`,
+device, so the rescue's zram0 is left alone), `vgchange -an kylin-vg`,
 `cryptsetup close`; after the teardown's unmounts it tries the disk once
 more with the rescue's tools if the mapping is still open, then the
 rescue's swaps go back on.
+
+### Rehearsal eight
+
+Rehearsal eight (c1f0bae6) ran z.sh to exit 0 in 2219 s, under busybox's
+pivot_root. The fstab had all eight lines with their UUIDs and one more,
+the rescue's zram0 (`UUID=4d86e85a-... none swap defaults,pri=100 0 0`); the
+teardown left the swap LV on (`/dm-4` in the rescue's `/proc/swaps`), so
+`vgchange -an` and `cryptsetup close` failed ("Logical volume kylin-vg/swap
+in use", "Device nvme0n1p3_crypt is still in use"); and the "swaps after
+z.sh" line was an awk syntax error. Three causes, all the bootstrap's:
+
+- **zram0 started again during z.sh.** host_swaps_off had `systemctl stop
+  dev-zram0.swap` (the setup service, BindsTo= it, stopped with it and
+  reset zram0); host_swaps_back found it on already. genfstab writes every
+  swap in `/proc/swaps` (the ISO's `in_chroot/genfstab`, its `</proc/swaps`
+  loop at :485-511, `pri=N` for a priority that isn't negative), so only
+  what is on when 27generate-fstab runs counts, and zram0 was on by then.
+  Its priority, 100, is the unit's `Priority=`: the rescue's systemd
+  started dev-zram0.swap (zram-generator's setup only runs mkswap; z.sh's
+  only swapon is 13mount-target's of the swap LV, priority -2). Which start
+  job did it is not in the logs (the console has systemd's status lines
+  only at boot and shutdown, and the kernel logs no zram swapon). The
+  rescue's units, read from its squashfs layers (systemd 261.3,
+  systemd-zram-generator in the BackOtter layer, the generator run on
+  Chopin with `ZRAM_GENERATOR_ROOT`): `dev-zram0.swap` (`Requires=` and
+  `After=` `systemd-zram-setup@zram0.service`, `Before=swap.target`,
+  `Priority=100`, `Options=discard`), a `swap.target.wants/dev-zram0.swap`
+  link, and the setup service's drop-in `BindsTo=dev-%i.swap`. So three
+  things pull the stopped unit in: `swap.target` (Wants=),
+  `dev-zram0.device` (systemd makes a device `Wants=` a swap unit on its
+  node, so a device that turns up again starts it), and the setup service
+  (BindsTo=). No udev rule of the rescue starts anything for zram (its only
+  zram rules are 60-block's `watch` and `ID_BLOCK_SUBSYSTEM`), but z.sh's
+  partprobe, mkfs, LVM and cryptsetup make plenty of block events (inferred,
+  not proven). Fix: host_swaps_off masks the unit for the runtime
+  (`systemctl mask --runtime`: a link to `/dev/null` in
+  `/run/systemd/system`, which comes before `/run/systemd/generator`), then
+  stops it: a masked unit takes no start job from any of them ("Unit ... is
+  masked"). host_swaps_back unmasks it, then starts it; the EXIT trap runs
+  host_swaps_back too, so a failure in between unmasks it as well; a mask
+  left by a killed script goes with the rescue's next boot. A failed stop
+  unmasks before it stops the bootstrap. The "was on again before it was
+  turned back on" check stays (a bare swapon would still get past a mask).
+- **The swap LV not found by the teardown.** 13mount-target turns it on
+  (`mkswap -L SWAP` and `swapon /dev/mapper/kylin--vg-swap`, :229-232 of
+  the EFI branch) and nothing of the installer's turns it off (00umount's
+  `swapoff -a` comes before; umount_all only unmounts; `umount.sh`'s
+  `swapoff -a` is the GUI's, not z.sh's): a live session reboots. The
+  bootstrap's close_swap, first in the checks, is meant to, and close_disk
+  again in the teardown. Both found nothing: they took the disk's kernel
+  names from `lsblk -lnro KNAME`, which util-linux 2.41 and later refuse
+  ("mutually exclusive arguments: --pairs --tree --list --raw"; the rescue
+  has 2.42.2), with the error in `/dev/null`; the unit test's lsblk
+  stand-in accepted exactly those words. The `/dm-4` path, the awk error and
+  the order against the unmounts had nothing to do with it (the old
+  matching gave `/dev/dm-4` for `/dm-4`). Fix: `disk_devs` reads the disk's
+  devices from `/sys/class/block` (the disk, its partitions, down the
+  `holders` links the LUKS mapping and kylin-vg's LVs, and those two by
+  their `/dev/mapper` names as well), each with its major:minor and its
+  node's name (the uevent's DEVNAME); `swaps_on` matches each swap of
+  `/proc/swaps` by major:minor from `/sys` (of the kernel name of the node
+  its path resolves to on the rescue, else of the path's last component, as
+  for `/dm-4`) and gives `/dev/DEVNAME`, a real node, to swapoff.
+  close_swap stops the bootstrap if `/sys` doesn't know the disk or a swap
+  of it stays on; close_disk says what stays on and goes on to `vgchange
+  -an` and `cryptsetup close`. zram0 is on no device of the disk. A test
+  refuses `-l` with `-r` in any lsblk of the two scripts.
+- **The awk.** `printf "...", NR > 1 ? "; " : "", ...`: in print's
+  arguments a bare `>` is an output redirection. The rescue's awk said
+  "syntax error"; mawk takes it as a redirection into a file named by the
+  ternary. Fix: the ternary in parentheses (and `none` when no swap is on).
+  The tests run that line under mawk and gawk (its output, and no file in
+  the cwd), and check every awk program of the bootstrap and the
+  rehearsal: no `>`, `<`, `|` or `?` at the top level of a print's
+  arguments (but an explicit `> "/dev/stderr"`), and each parses under
+  gawk. There was no other.
 
 ## Rehearsal (QEMU, on a KVM host)
 
@@ -808,7 +887,8 @@ no leak).
   whatever it does there it does here. The rehearsal will say.
 - That the rescue's udev database has every UUID genfstab asks for (as a
   live session's would) by the time 27generate-fstab runs; fstab_ok fails
-  if not. Why zram0 came back during rehearsal six's z.sh (above).
+  if not. Which job started zram0's unit during rehearsal eight's z.sh
+  ("Rehearsal eight", above); the runtime mask holds against any of them.
 - `genfstab -p -U /sysroot`'s exact bytes (fstab_ok checks each line's
   fields, not the spacing or the comments).
 - How kylin's boot stacks `etc-lower` and `etc-upper` (the script's view

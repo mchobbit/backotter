@@ -100,7 +100,10 @@
 # soon as it returns (host_swaps_off, host_swaps_back): a live session has no
 # swap of its own (no zram generator in the squashfs; casper's 13swap takes
 # only swap partitions of /dev/[hsv]d*), so genfstab, which writes every swap
-# in /proc/swaps, must see only the target's.
+# in /proc/swaps, must see only the target's.  A unit's swap (zram0's
+# dev-zram0.swap) is masked for the time (systemctl mask --runtime), as the
+# rescue's systemd started it again during rehearsal eight's z.sh; the mask
+# goes when it comes back on (and with a reboot, should the script be killed).
 #
 # The installer's own side effects on the machine that runs it (in its
 # scripts): swapoff -a (00umount; the rescue's are off already), dmsetup remove
@@ -165,6 +168,7 @@ W=/run/bko-openkylin
 # it (in the live root's /run tmpfs, removed at once).
 PIVOT_OLD=/run/bko-pivot
 PROC_SWAPS=/proc/swaps
+SYS_BLOCK=/sys/class/block
 HOST_SWAPS=()
 USAGE="usage: openkylin-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME"
 
@@ -485,25 +489,63 @@ fstab_ok() {
         END { exit !(r == 1 && b == 1 && e == 1 && k == 1 && s == 1 && d == 1 && h == 1 && o == 1 && !bad) }'
 }
 
-# swaps_on KNAMES: the active swap partitions in /proc/swaps (stdin) on one
-# of the block devices KNAMES (kernel names, as lsblk -lnro KNAME gives
-# them: the disk, its partitions, the LUKS mapping, the LVs), as /dev/KNAME,
-# the rescue's own path for swapoff (which finds the swap by its device, not
-# by the path).  /proc/swaps prints the path swapon opened as the reader's
-# root sees it, or from its mount namespace's root when that path is
-# outside it: /dev/dm-4 from a live session (and from z.sh's namespace,
-# live_pivot), /run/bko-openkylin/live/dev/dm-4 for a swapon chrooted into
-# the live root (rehearsal six), /dm-4 once z.sh's namespace is gone (the
-# swap keeps its /dev mount alive, detached).  So the kernel name is the
-# path's last component, after its symlinks where it still resolves to a
-# block device.
+# disk_devs: DISK and every block device on it, one "KNAME MAJ:MIN DEVNAME"
+# line each, from /sys (SYS_BLOCK): the disk, its partitions, and down the
+# holders links what is held on them (the LUKS mapping, kylin-vg's LVs); the
+# mapping and the VG's LVs by their /dev/mapper names too, should a holders
+# link be missing.  DEVNAME is the node's name under /dev (the uevent's).
+# Nothing when DISK isn't known to /sys.
+disk_devs() {
+    local k d h dn todo=() seen=" " vg=${VG:-none}
+    [[ -n ${DISK:-} ]] || return 0
+    k=$(readlink -f -- "$DISK") && k=${k##*/} || return 0
+    todo=("$k")
+    for d in "$SYS_BLOCK/$k/$k"*; do [[ -e $d/partition ]] && todo+=("${d##*/}"); done
+    for d in /dev/mapper/"${MAP:-none}" /dev/mapper/"${vg//-/--}"-*; do
+        [[ -b $d ]] && h=$(readlink -f -- "$d") && todo+=("${h##*/}")
+    done
+    while ((${#todo[@]})); do
+        k=${todo[0]}
+        todo=("${todo[@]:1}")
+        [[ $seen != *" $k "* && -r $SYS_BLOCK/$k/dev ]] || continue
+        seen+="$k "
+        dn=$(sed -n 's/^DEVNAME=//p' "$SYS_BLOCK/$k/uevent" 2>/dev/null)
+        echo "$k $(<"$SYS_BLOCK/$k/dev") ${dn:-$k}"
+        for h in "$SYS_BLOCK/$k/holders/"*; do [[ -e $h ]] && todo+=("${h##*/}"); done
+    done
+    return 0
+}
+# swaps_on DEVS: the active swap partitions in /proc/swaps (stdin) on one of
+# DEVS (disk_devs's lines), each as /dev/DEVNAME, a real node of the rescue
+# for swapoff (which finds the swap by its device, not by the path).  A
+# swap is matched by its device's major:minor from /sys, not by the path
+# /proc/swaps prints: that is the path swapon opened as the reader's root
+# sees it, or from its mount namespace's root when the path is outside it:
+# /dev/dm-4 from a live session (and from z.sh's namespace, live_pivot),
+# /run/bko-openkylin/live/dev/dm-4 for a swapon chrooted into the live root
+# (rehearsal six), /dm-4 once z.sh's namespace is gone (the swap keeps its
+# /dev mount alive, detached; rehearsal eight).  So the device is the
+# kernel name of the node the path resolves to here, or else the path's last
+# component (a devtmpfs node's name), whichever /sys knows.
 swaps_on() {
-    local s t n k
+    local s t n k mm dk dmm ddn
     while read -r s t _; do
         [[ $t == partition && $s == /* ]] || continue
-        n=$(readlink -f -- "$s" 2>/dev/null) && [[ -b $n ]] || n=$s
-        k=${n##*/}
-        if [[ " ${1//$'\n'/ } " == *" $k "* ]]; then echo "/dev/$k"; fi
+        mm=
+        n=$(readlink -f -- "$s" 2>/dev/null) || n=$s
+        for k in "${n##*/}" "${s##*/}"; do
+            if [[ -n $k && -r $SYS_BLOCK/$k/dev ]]; then mm=$(<"$SYS_BLOCK/$k/dev"); break; fi
+        done
+        if [[ -z $mm ]]; then
+            # A node named otherwise than its kernel name: by its DEVNAME.
+            while read -r dk dmm ddn; do
+                if [[ -n $ddn && ${ddn##*/} == "${s##*/}" ]]; then mm=$dmm; break; fi
+            done <<<"$1"
+        fi
+        [[ -n $mm ]] || continue
+        while read -r dk dmm ddn; do
+            if [[ -n $dk && $dmm == "$mm" ]]; then echo "/dev/$ddn"; fi
+        done <<<"$1"
     done
     return 0
 }
@@ -525,23 +567,35 @@ swap_unit() {
 # swap defaults,pri=100").  A swap a systemd unit holds goes off through
 # systemctl: zram-generator's systemd-zram-setup@zram0.service is BindsTo=
 # dev-zram0.swap, so a bare swapoff makes systemd stop it, and its ExecStop
-# resets the device (linuxlite-bootstrap.sh's first rehearsal).
+# resets the device (linuxlite-bootstrap.sh's first rehearsal).  The unit is
+# masked first, for the runtime only (/run/systemd/system), then stopped: a
+# stopped dev-zram0.swap is started again by any job that reaches it, and
+# one did during rehearsal eight's z.sh (zram0 was back with the unit's
+# Priority=100 when genfstab read /proc/swaps).  Its pullers on the rescue:
+# swap.target (zram-generator's swap.target.wants link), dev-zram0.device
+# (systemd makes a device Wants= a swap unit of its node), and
+# systemd-zram-setup@zram0.service (BindsTo=).  A masked unit takes no start
+# job from any of them; host_swaps_back unmasks it.
 host_swaps_off() {
     local s t prio u
     while read -r s t _ _ prio; do
         [[ $s == /* ]] || continue
         if u=$(swap_unit "$s"); then
-            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+            systemctl mask --runtime --quiet "$u" || die "couldn't mask the rescue's swap unit $u ($s) for z.sh"
+            if ! systemctl stop "$u"; then
+                systemctl unmask --runtime --quiet "$u" || true
+                die "couldn't stop the rescue's swap $s ($u)"
+            fi
         else
             u=-
             swapoff "$s" || die "couldn't turn the rescue's swap $s off"
         fi
         HOST_SWAPS+=("$s $prio $u")
-        echo "the rescue's swap $s is off while z.sh runs (priority $prio$([[ $u == - ]] || echo ", $u")): a live session has none"
+        echo "the rescue's swap $s is off while z.sh runs (priority $prio$([[ $u == - ]] || echo ", $u, masked for the runtime")): a live session has none"
     done < <(tail -n +2 "$1")
 }
-# host_swaps_back: the rescue's own swaps on again: a unit's through
-# systemctl start (zram-generator sets zram0 up anew, and the unit's
+# host_swaps_back: the rescue's own swaps on again: a unit's unmasked, then
+# through systemctl start (zram-generator sets zram0 up anew, and the unit's
 # Priority= applies), a bare one by swapon with the priority it had.  One
 # that is on already came back during z.sh, which is said (its line would be
 # in the new fstab).  Only warns: run after z.sh and by the EXIT trap.
@@ -549,6 +603,9 @@ host_swaps_back() {
     local r s prio u now
     for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
         read -r s prio u <<<"$r"
+        if [[ $u != - ]]; then
+            systemctl unmask --runtime --quiet "$u" || echo "couldn't unmask $u ($s): masked until the rescue reboots (systemctl unmask --runtime $u)" >&2
+        fi
         if awk -v d="$s" '$1 == d { f = 1 } END { exit !f }' "$PROC_SWAPS"; then
             echo "!!! the rescue's swap $s was on again before it was turned back on (something started it while z.sh ran)" >&2
         elif [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
@@ -865,18 +922,21 @@ teardown() {
     fi
     free_loops
 }
-# disk_knames: the kernel names of DISK and of everything on it (its
-# partitions, the LUKS mapping, the LVs).
-disk_knames() { lsblk -lnro KNAME "$DISK" 2>/dev/null | paste -sd ' ' -; }
 # close_disk: what the installer leaves open on DISK (its swap LV, kylin-vg,
 # the LUKS mapping), closed with the live root's tools while it is there:
-# every swap on the disk's devices off (swaps_on: by device, whatever path
-# /proc/swaps gives), then the VG, then the mapping.  The rescue's own swaps
-# are on no device of the disk: left alone.
+# every swap on the disk's devices off (swaps_on: by device from /sys,
+# whatever path /proc/swaps gives, swapoff given the rescue's node), then
+# the VG, then the mapping.  The rescue's own swaps are on no device of the
+# disk: left alone.  Says what stays on; never fails (the EXIT trap's too).
 close_disk() {
-    local s run=()
+    local s devs run=()
     [[ -n ${L:-} && -x $L/usr/sbin/cryptsetup ]] && findmnt -rn "$L/dev" >/dev/null && run=(live)
-    for s in $(swaps_on "$(disk_knames)" <"$PROC_SWAPS"); do swapoff "$s" || true; done
+    devs=$(disk_devs)
+    for s in $(swaps_on "$devs" <"$PROC_SWAPS"); do
+        if swapoff "$s"; then echo "$s: swap off"; else echo "couldn't turn the disk's swap $s off" >&2; fi
+    done
+    s=$(swaps_on "$devs" <"$PROC_SWAPS")
+    [[ -z $s ]] || echo "swaps on $DISK still on: $(paste -sd ' ' - <<<"$s")" >&2
     if [[ -e /dev/$VG ]] || [[ -e /dev/mapper/${VG//-/--}-root ]]; then "${run[@]}" vgchange -an "$VG" >/dev/null || true; fi
     if [[ -e /dev/mapper/$MAP ]]; then "${run[@]}" cryptsetup close "$MAP" || true; fi
 }
@@ -1120,7 +1180,8 @@ echo "z.sh: exit $rc after $((SECONDS - t0)) s"
 # mounts of the target with it); then the swaps as z.sh left them, and the
 # rescue's own on again.
 stop_procs
-echo "swaps after z.sh: $(tail -n +2 "$PROC_SWAPS" | awk '{ printf "%s%s (%s, priority %s)", NR > 1 ? "; " : "", $1, $2, $5 }')"
+# (The ternary in parentheses: a bare > in print's arguments is a redirection.)
+echo "swaps after z.sh: $(tail -n +2 "$PROC_SWAPS" | awk '{ printf "%s%s (%s, priority %s)", (NR > 1 ? "; " : ""), $1, $2, $5 } END { if (!NR) printf "none" }')"
 host_swaps_back
 if [[ $rc != 0 || ! -e $L/tmp/z-finished-install ]]; then
     echo "-- z.sh's output (last lines):" >&2
@@ -1135,15 +1196,23 @@ grep -E '^(deploy_hashvalue_root|deploy_hashvalue_backup|os_version_name|part-[a
 
 # --- What it made -----------------------------------------------------------------------
 step "the installed system, as the installer left it"
-# close_swap: the swap LV, which 13mount-target turned on, off: every swap
-# on the disk's devices (swaps_on), and none may be left.
+# close_swap: the swap LV, which 13mount-target turned on (:229-232, swapon
+# /dev/mapper/kylin--vg-swap) and nothing of the installer's turns off (its
+# only swapoff is 00umount's, before; a live session reboots), off: every
+# swap on the disk's devices (disk_devs, swaps_on), and none may be left.
+# Rehearsal eight's found none: the lsblk that named the disk's devices had
+# both --list and --raw, which util-linux 2.41 and later refuse ("mutually
+# exclusive arguments"), its error went to /dev/null, and the swap LV stayed
+# on to the end.
 close_swap() {
-    local s
-    for s in $(swaps_on "$(disk_knames)" <"$PROC_SWAPS"); do
+    local s devs
+    devs=$(disk_devs)
+    [[ -n $devs ]] || die "/sys ($SYS_BLOCK) doesn't know $DISK"
+    for s in $(swaps_on "$devs" <"$PROC_SWAPS"); do
         swapoff "$s" || die "couldn't turn $s off"
         echo "$s: swap off"
     done
-    s=$(swaps_on "$(disk_knames)" <"$PROC_SWAPS")
+    s=$(swaps_on "$devs" <"$PROC_SWAPS")
     [[ -z $s ]] || die "swaps on $DISK still on: $s"
 }
 close_swap

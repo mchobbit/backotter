@@ -1678,14 +1678,17 @@ class Guest(unittest.TestCase):
             self.assertIn(f, ht1)
 
 
-class BlockedRealRun(unittest.TestCase):
-    # The real run isn't done: bko-holt's support waits for its review and
-    # HoltTest (os/peppermint); the doc and the rehearsal say so.
-    def test_doc_says_not_done(self):
+class RealRun(unittest.TestCase):
+    # BackShot1 passed on the A100 (2026-12-13), after bko-holt's support
+    # passed its review and HoltTest (os/peppermint); the doc records it, and
+    # the rehearsal still proves the install only, never a backup.
+    def test_doc_records_the_pass(self):
         doc = DOC.read_text()
         real = doc[doc.index("## Real run"):doc.index("## Open doubts")]
-        self.assertIn("**NOT DONE.**", real)
+        self.assertIn("**PASS on the A100, 2026-12-13**", real)
+        self.assertIn("peppermint-20261213-035120", real)
         self.assertIn("`peppermint`", real)
+        self.assertNotIn("**NOT DONE.**", real)
 
     def test_doc_names_the_scripts_and_command(self):
         doc = DOC.read_text()
@@ -1693,10 +1696,10 @@ class BlockedRealRun(unittest.TestCase):
                      "WEAR_TAG=peppermint:rehearse", "cmp-run.sh --reserve 8 12"):
             self.assertIn(want, doc)
 
-    def test_rehearsal_header_says_blocked(self):
+    def test_rehearsal_header_says_install_only(self):
         head = QTEXT[:QTEXT.index("set -euo pipefail")]
-        self.assertIn("BLOCKED", head)
         self.assertIn("never a backup", head)
+        self.assertIn("PASSED on the A100", head)
 
 
 if __name__ == "__main__":

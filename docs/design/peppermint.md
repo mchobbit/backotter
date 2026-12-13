@@ -1,14 +1,16 @@
 # Peppermint OS: bootstrap and BackShot1
 
-Status 2026-12-12: scripts written and unit-tested
+Status 2026-12-13: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
 `testvm/make-peppermint.sh`, `testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
-fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
+fix (aa1ef4d8). bko-holt's support is written on
 `os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
 was built on Clementi (make-peppermint.sh) and HoltTest1 PASSED on two hosts:
 `pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The user approved the fsmeta/judge result
 on 2026-12-13; BackShot1 PASSED on the A100 the same day ("Real run").
+Left for the main machine: publish and register the guest, and merge
+`os/peppermint` into `main`.
 
 ## Decisions (user, 2026-12-11)
 
@@ -705,33 +707,30 @@ no dpkg diversion):
 on `ID=peppermint`. The supported-names list in refusal messages gains
 the new name.
 
-**What remains, in order:**
+**Done, in order:**
 
-1. Adversarial review of the `holt/src` changes (High effort).
-2. A HoltTest guest: `make-peppermint.sh` (written 2026-12-12, unit-tested,
-   not yet built; "The farm guest" above). It is built from a -wt copy on
-   a host and used there unpublished. Publishing and registering it are the
-   main machine's ("HoltTest" above).
-3. HoltTest1 of `peppermint` on two hosts from `testvm/pick-host`, with
-   this branch's bko-holt as `HT_HOLT` ("HoltTest" above: the exact
-   commands). Then the fsmeta/judge comparison, which needs no new rule.
-   Expected: `EFI/BOOT/*` rewritten by grub-install with the restored
-   system's own shim, signed GRUB and stub `grub.cfg`. These are
-   byte-identical to the source's only while grub-efi-amd64-signed and
-   shim-signed are the versions that wrote them. After an upgrade the
-   source hadn't yet run grub-install for, the restore gets the newer
-   files, as the generic Debian step does for `EFI/ID`. So the judge must
-   allow `EFI/BOOT`'s content and mtimes to change, not expect identity.
-   `/boot/grub`, the initrd and `var/log/bko-holt` as for others. The user
-   approves the result. **Approved by the user on 2026-12-13** (pep1 and
-   pep2).
-4. The A100 (BackShot1), only when the user says so. Its verify on
-   2026-12-13 failed only on runit-services' boot churn (each started
-   service's `usr/share/runit/sv.now/*/.meta/wtime` and
+1. Adversarial review of the `holt/src` changes (High effort): done
+   2026-12-12, nothing blocking.
+2. A HoltTest guest: `make-peppermint.sh`, built on Clementi 2026-12-12
+   ("The farm guest" above), used from the -wt copy unpublished.
+3. HoltTest1 of `peppermint` on two hosts, with this branch's bko-holt as
+   `HT_HOLT`: PASS, `pep1` (Cinqcent) and `pep2` (Chopin), 2026-12-12
+   ("HoltTest" above). The fsmeta/judge comparison needed no new rule: only
+   the boot stage's `EFI/BOOT`, `/boot/grub`, initrd and `var/log/bko-holt`
+   differences. **Approved by the user on 2026-12-13.**
+4. The A100 (BackShot1): PASS 2026-12-13 (above). Its first verify failed
+   only on runit-services' boot churn (each started service's
+   `usr/share/runit/sv.now/*/.meta/wtime` and
    `etc/runit/override-sysv.d/cups.pkgrunit`), which bs1-manifest now
    excuses on a baseline with `usr/share/runit/sv.now` entries
    (`RUNIT_CHANGED`, `RUNIT_ADDED`: same mode and owner, a new
    `.pkgrunit` only as a regular file).
+
+**Left for the main machine:**
+
+- Publish and register the `peppermint` guest (ram-sizes.tsv D 10, M 4;
+  only Chopin and Cinqcent fit).
+- Merge `os/peppermint` into `main` (`--no-ff`).
 
 **Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a
 base-files upgrade from Devuan's archive could put back Devuan's own

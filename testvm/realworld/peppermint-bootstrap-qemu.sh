@@ -67,11 +67,11 @@
 # No drive boot: with family A the drive unlocks nothing (backshot1's cycle
 # refuses an attended run; the restore is done by hand, as Sparky's).
 #
-# This proves the install and bs1-adopt only, never a backup: BackShot1's
-# real run is BLOCKED until bko-holt's support for ID=peppermint (written on
-# os/peppermint: holt/src/osrel.rs, load/peppermint.rs) has passed its
-# review and HoltTest on the guest make-peppermint.sh builds with
-# PEPPERMINT_GUEST (below; docs/design/peppermint.md, "Real run").
+# This proves the install and bs1-adopt only, never a backup. BackShot1's
+# real run waited for bko-holt's support for ID=peppermint (os/peppermint:
+# holt/src/osrel.rs, load/peppermint.rs) to pass its review and HoltTest on
+# the guest make-peppermint.sh builds with PEPPERMINT_GUEST (below), and
+# PASSED on the A100 on 2026-12-13 (docs/design/peppermint.md, "Real run").
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't

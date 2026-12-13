@@ -24,6 +24,7 @@ pub mod espdir;
 pub mod exec;
 pub mod fatset;
 pub mod fit;
+pub mod gentoo_bls;
 pub mod gnomeos;
 pub mod grubprefix;
 pub mod jsonout;

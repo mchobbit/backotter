@@ -18,6 +18,7 @@ mod bystanders;
 mod dmcrypt;
 mod easyos;
 mod espcopies;
+mod gentoo_bls;
 mod gnomeos;
 mod mageia;
 mod openindiana;
@@ -4158,7 +4159,14 @@ fn gentoo_thinkpad_guest() {
         &["boot", "initramfs", "installkernel", "layout"],
         "bls".into(),
     );
-    assert!(p.len() == 1 && p[0].contains("says layout=bls; bko-holt load supports only installkernel's grub and compat layouts"), "{p:?}");
+    // bls on GRUB: systemd-boot's layout (scenarios/gentoo_bls.rs) with
+    // another loader.
+    assert!(p.len() == 1 && p[0].contains("layout=bls with boot loader grub: bko-holt load supports that layout only with systemd-boot"), "{p:?}");
+    let p = with(
+        &["boot", "initramfs", "installkernel", "layout"],
+        "efistub".into(),
+    );
+    assert!(p.len() == 1 && p[0].contains("says layout=efistub; bko-holt load supports only installkernel's grub and compat layouts"), "{p:?}");
     assert!(
         with(
             &["boot", "initramfs", "installkernel", "layout"],

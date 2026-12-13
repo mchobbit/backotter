@@ -8,6 +8,7 @@ use crate::sys::Sys;
 
 // --- Package databases (boot/packages.rs) ---------------------------------------
 
+mod gentoo_bls;
 mod packages;
 pub(crate) use packages::*;
 
@@ -1694,6 +1695,8 @@ pub(crate) fn boot_json(
     // The machine's boot names (crate::arch): BOOTX64.EFI or BOOTAA64.EFI.
     let names = crate::arch::names_of(sys);
     let mut sd_boot = None;
+    // Where sd_boot was read (an unmounted ESP's: none).
+    let mut sd_boot_at: Option<String> = None;
     // (device, mount point, contents, systemd-boot's files)
     let mut read: Vec<(String, Option<String>, Value, Option<Value>)> = esps
         .iter()
@@ -1757,6 +1760,7 @@ pub(crate) fn boot_json(
             });
         }
         if sd_boot.is_none() {
+            sd_boot_at = mnt.clone().filter(|_| sd.is_some());
             sd_boot = sd;
         }
         esp_list.push(
@@ -1772,6 +1776,7 @@ pub(crate) fn boot_json(
         // Not on ostree: those are ostree's own entries, which GRUB's
         // blscfg reads (boot.ostree.entries).
         sd_boot = systemd_boot_json(sys, "/boot");
+        sd_boot_at = sd_boot.as_ref().map(|_| "/boot".to_string());
     }
     let current_file = efi_boot
         .get("boot_current")
@@ -1828,6 +1833,21 @@ pub(crate) fn boot_json(
         }
     }
     let is_ostree = ostree.is_some();
+    // Gentoo's: on Gentoo only, so no other system's dump changes; its
+    // bls (boot/gentoo_bls.rs, GF5) only where there is one.
+    let gentoo = (is_gentoo(sys) && !is_ostree).then(|| {
+        let mut g = gentoo_json(sys, packages);
+        if let Value::Obj(go) = &mut g {
+            if let Some(b) = sd_boot_at
+                .as_deref()
+                .zip(sd_boot.as_ref())
+                .and_then(|(at, sd)| gentoo_bls::bls_json(sys, at, sd))
+            {
+                go.push(("bls".into(), b));
+            }
+        }
+        g
+    });
     let mut o = Obj::new()
         .set("loader", loader)
         .set("efi", efi_boot)
@@ -1870,10 +1890,7 @@ pub(crate) fn boot_json(
         o.put_some("elilo", elilo_json(sys, esps));
         o.put_some("slackware", slackware_json(sys, packages));
     }
-    // Gentoo's: on Gentoo only, so no other system's dump changes.
-    if is_gentoo(sys) && !is_ostree {
-        o.put("gentoo", gentoo_json(sys, packages));
-    }
+    o.put_some("gentoo", gentoo);
     o.build()
 }
 

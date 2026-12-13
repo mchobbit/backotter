@@ -162,6 +162,13 @@ UEFI.add("gentoo-btrfs")
 NEW_GUESTS.add("gentoo-btrfs")
 PM["portage"] += " gentoo-btrfs"
 PM_OF["gentoo-btrfs"] = "portage"
+# gentoo-sdboot (2026-12-13, docs/design/gentoo-finish.md): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; no SticTest2 check (gentoo's and gentoo-systemd's file systems).
+GUESTS.append("gentoo-sdboot")
+UEFI.add("gentoo-sdboot")
+NEW_GUESTS.add("gentoo-sdboot")
+PM["portage"] += " gentoo-sdboot"
+PM_OF["gentoo-sdboot"] = "portage"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

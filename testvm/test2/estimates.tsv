@@ -135,6 +135,7 @@ holt	holt:chimera-zfs	3.50	210	0.00	-	cinqcent chim3 PASS 2026-11-11, 16:37:57 t
 holt	holt:gentoo	4.00	240	0.00	-	gentoo.md G2b: chimera-uefi's chim4 (3.82 gm, UEFI, LVM) rounded up, until G5's first run (est.)
 holt	holt:cachyos-zfs	3.50	210	0.00	-	as holt:chimera-zfs (cinqcent chim3: UEFI, root on ZFS), until cachyos-zfs's first run (est.)
 holt	holt:gentoo-btrfs	5.00	300	0.00	-	gentoo-finish.md GF4: as holt:gentoo (est.) plus a second kernel's dracut, until its first run (est.)
+holt	holt:gentoo-sdboot	4.50	270	0.00	-	gentoo-finish.md GF5: as holt:gentoo-systemd, two kernels' dracut on the ESP, until its first run (est.)
 holt	holt:gentoo-systemd	4.00	240	0.00	-	gentoo.md G3: as holt:gentoo (chimera-uefi's chim4, UEFI, LVM on LUKS, rounded up), until G5's first run (est.)
 holt	holt:guix15	5.08	305	0.00	6.20	chopin gx6-14 PASS 2026-11-14, phases 305 s (source 64, backup 36, rebuild 129, verify 76, the previous generation booted too), ht1.sh in RAM, RAM-disk peak 5.8 GiB (guix.md GX6)
 holt	holt:guix15-bios	4.02	241	0.00	5.02	chopin gx6-15 PASS 2026-11-14, phases 241 s (source 70, backup 31, rebuild 71, verify 69), ht1.sh in RAM, RAM-disk peak 4.7 GiB (guix.md GX6)
@@ -208,6 +209,7 @@ guest	guest:chimera-uefi	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's sm
 guest	guest:chimera-zfs	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:gentoo	6.50	390	0.00	-	gentoo.md G2b: G1's vm-update --try, 283 s with two source builds, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:gentoo-btrfs	6.50	390	0.00	-	gentoo-finish.md GF4: as guest:gentoo (G1's --try with source builds) (est.)
+guest	guest:gentoo-sdboot	6.50	390	0.00	-	gentoo-finish.md GF5: as guest:gentoo-btrfs (est.)
 guest	guest:gentoo-systemd	6.50	390	0.00	-	gentoo.md G3: as guest:gentoo (G1's --try with source builds; gentoo-systemd's has systemd's too) (est.)
 guest	guest:debian12	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:debian13	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks

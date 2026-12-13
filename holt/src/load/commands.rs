@@ -9320,9 +9320,10 @@ impl Builder<'_> {
                 Some(u) => self.problems.push(format!("Gentoo: {conf} says uki_generator={u}; bko-holt load doesn't make unified kernel images")),
             }
             match s(ik, "layout").as_deref() {
-                Some("grub" | "compat") => {}
-                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
-                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
+                // bls: systemd-boot's (load/gentoo_bls.rs, GF5).
+                Some("grub" | "compat" | "bls") => {}
+                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls layout with systemd-boot")),
+                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls layout with systemd-boot")),
             }
         }
         for k in self
@@ -9332,6 +9333,12 @@ impl Builder<'_> {
         {
             let k = k.as_str().unwrap_or_default();
             self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
+        }
+        // systemd-boot's bls layout: the kernels on the ESP, not in /boot
+        // (load/gentoo_bls.rs).
+        if let Some(l @ "bls") = ik.as_ref().and_then(|ik| s(ik, "layout")).as_deref() {
+            out.extend(self.gentoo_sd_layouts(t, l));
+            return out;
         }
         // A dump without the field (no boot.initramfs.generator) recorded
         // nothing about /boot or dracut: said as that, not as "unknown".

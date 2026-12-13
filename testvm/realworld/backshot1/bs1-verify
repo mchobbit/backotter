@@ -520,13 +520,16 @@ fi
 
 step "the layout, as the restored system sees it"
 # A mount point an earlier run's tree made in the physical root and left
-# there (ostree_mount_points), gone before the dump looks.  One recorded
-# that is there but isn't the directory made: the physical root isn't as
-# the restore left it, and the comparisons after mean nothing.
+# there (ostree_mount_points: an earlier bs1-verify of this restore), gone
+# before the dump looks.  One recorded that is still there (not empty,
+# mounted on, not the directory made, or no way to tell): the physical
+# root may carry a harness's directory, and the comparisons after would
+# mean nothing.  Not the restore's fault, or not known to be: no RESULT
+# (bs1-list: "restored, not verified"), no verdict; once it's checked and
+# its record line deleted, bs1-verify runs again (a directory the restore
+# left is then the mount points' check's FAIL below).
 if is_ostree && ! tree_made_leftovers; then
-    fails=$((fails + 1))
-    echo "FAIL: $fails checks (stopped at the tree's recorded mount points)" >"$ATTEMPT/RESULT"
-    die "a mount point an earlier run's tree recorded is there but isn't the directory it made (said above)"
+    die "a mount point an earlier run's tree recorded is still in the physical root (said above): this restore isn't checked, no RESULT; run bs1-verify again once it's checked and its record line deleted"
 fi
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
 # ostree (openKylin): the restored physical root lacks the mount points the

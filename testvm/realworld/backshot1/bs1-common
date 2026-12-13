@@ -818,16 +818,21 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # lists none, nor where the directory is there already.  Each one made is
 # recorded in $RUN/TREE_MADE_FILE (its path and tree_made_id), before
 # anything is bound on it, so that one a run couldn't take away (a die
-# between, a bind left on it) is the next run's to remove
+# between, a bind left on it) is the next run's to remove, or to stop on
 # (tree_made_leftovers); drop_tree takes its line out when it's gone.
 TREE_MADE=''
 TREE_MADE_FILE=tree-made.tsv
 # tree_made_id DIR: what tells the directory ostree_mount_points made from
 # another at its path: its inode and birth time to the nanosecond (stat's
-# %i:%.9W; the time 0 where the file system keeps none), so an inode used
-# again within the second still tells.  Both stay across a reboot and a
-# write into it; its device number (a dm minor) and ctime don't.
+# %i:%.9W), so an inode used again within the second still tells.  Both
+# stay across a reboot and a write into it; its device number (a dm minor)
+# and ctime don't.  Where the file system keeps no birth time (ext4 with
+# 128-byte inodes, no statx) it is ino:0.000000000, and an rmdir and a
+# mkdir there may get the same inode back: a stranger at the path would
+# match.  tree_made_leftovers never removes on such an id (TREE_MADE_ID_RE
+# is the form; 10d2176c's records were %d:%i:%Z, which it can't read).
 tree_made_id() { stat -c '%i:%.9W' "$1"; }
+TREE_MADE_ID_RE='^[0-9]+:[0-9]+\.[0-9]{9}$'
 ostree_mount_points() {
     local phys list p d up ref id
     list=$(python3 -c '
@@ -909,45 +914,62 @@ tree_made_forget() {
     if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$f"; else rm -f "$f"; fi
 }
 
-# tree_made_leftovers: what an earlier run's ostree_mount_points made and
-# its drop_tree couldn't take away ($RUNS/*/TREE_MADE_FILE).  Each that is
-# still the directory made (tree_made_id as recorded), empty and not a
-# mount point is removed, its parent's times put back, and said; one that
-# isn't empty, or is mounted on, stays recorded and is said; one gone is
-# only taken off the record.  One there that isn't the directory made
-# (another inode or birth time, or not a directory) is left, stays
-# recorded, and is said, FAILED: status 1, which stops the run (the
-# physical root isn't what the restore, or the source, left).  Before the
-# dump: the dump would list a leftover's path as there
-# (boot.ostree.mount_points_absent).
+# tree_made_leftovers: what an earlier run of this distro's
+# ostree_mount_points made and its drop_tree couldn't take away
+# ($RUNS/DISTRO-STAMP/TREE_MADE_FILE, DISTRO this system's distro_name, as
+# bs1-backup names its runs: another OS's record is never this disk's).
+# Each that is still the directory made (tree_made_id as recorded, a birth
+# time known), empty and not a mount point is removed, its parent's times
+# put back, and said; one gone is only taken off the record (said if its
+# record is in an old form).  Any other that is still there stays, stays
+# recorded and is said, FAILED, naming the record file and the line to
+# delete by hand once the directory is checked (and removed): one not
+# empty or mounted on, one that isn't the directory made (another inode or
+# birth time, or not a directory), one whose record has no birth time
+# (ino:0, tree_made_id) or is in an old form (10d2176c's %d:%i:%Z).
+# Status 1 then: the physical root still carries a directory a harness
+# made, or one that may be, so the dump would list its path as there
+# (boot.ostree.mount_points_absent) and neither a backup nor a verify of
+# it means anything.
 tree_made_leftovers() {
-    local f d id now keep rc by bad=0
+    local f d id now keep rc by bad=0 name why
+    name=$(distro_name)
     for f in "$RUNS"/*/"$TREE_MADE_FILE"; do
         [[ -f $f ]] || continue
-        keep='' by=${f%/*}; by=${by##*/}
+        by=${f%/*}; by=${by##*/}
+        [[ $by =~ ^(.+)-[0-9]{8}-[0-9]{6}$ && ${BASH_REMATCH[1]} == "$name" ]] || continue
+        keep=''
         while IFS=$'\t' read -r d id; do
             [[ -n $d ]] || continue
-            [[ -e $d || -L $d ]] || continue
-            if [[ ! -d $d || -L $d ]]; then
-                say "FAILED: $d, which $by's tree made, is there but isn't a directory: left as it is, still recorded"
-                keep+="$d"$'\t'"$id"$'\n'; bad=1; continue
+            if [[ ! -e $d && ! -L $d ]]; then
+                [[ $id =~ $TREE_MADE_ID_RE ]] ||
+                    say "$d, recorded by $by's tree in an old form ($id, not inode:birth), is gone: its line dropped from $f"
+                continue
             fi
-            if mountpoint -q "$d"; then
-                say "$d, which $by's tree made, is mounted on: left as it is"
-                keep+="$d"$'\t'"$id"$'\n'; continue
+            why=''
+            if [[ ! $id =~ $TREE_MADE_ID_RE ]]; then
+                why="recorded by $by's tree in an old form ($id, not inode:birth), is there: nothing tells it's the directory made"
+            elif [[ ! -d $d || -L $d ]]; then
+                why="which $by's tree made, is there but isn't a directory"
+            elif mountpoint -q "$d"; then
+                why="which $by's tree made, is mounted on"
+            else
+                now=$(tree_made_id "$d" 2>/dev/null) || now=unknown
+                if [[ $now != "$id" ]]; then
+                    why="which $by's tree made (inode:birth $id), is another directory now ($now)"
+                elif [[ ${id#*:} =~ ^0\.0+$ ]]; then
+                    why="which $by's tree made, has no birth time on record ($id): a directory made again there may have its inode, so it isn't removed"
+                else
+                    rc=0; rmdir_times_kept "$d" || rc=$?
+                    case $rc in
+                        0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept"; continue ;;
+                        2) say "removed $d, left by $by's tree, but its parent's times couldn't be put back"; continue ;;
+                        *) why="which $by's tree made, isn't empty" ;;
+                    esac
+                fi
             fi
-            now=$(tree_made_id "$d" 2>/dev/null) || now=unknown
-            if [[ $now != "$id" ]]; then
-                say "FAILED: $d, which $by's tree made (inode:birth $id), is another directory now ($now): left as it is, still recorded"
-                keep+="$d"$'\t'"$id"$'\n'; bad=1; continue
-            fi
-            rc=0; rmdir_times_kept "$d" || rc=$?
-            case $rc in
-                0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept" ;;
-                2) say "removed $d, left by $by's tree, but its parent's times couldn't be put back" ;;
-                *) say "$d, left by $by's tree, isn't empty: left as it is"
-                   keep+="$d"$'\t'"$id"$'\n' ;;
-            esac
+            say "FAILED: $d, $why; left as it is, still recorded: check $d (and remove it if a run made it), then delete its line from $f by hand"
+            keep+="$d"$'\t'"$id"$'\n'; bad=1
         done <"$f"
         if [[ -n $keep ]]; then printf '%s' "$keep" >"$f"; else rm -f "$f"; fi
     done
@@ -1024,9 +1046,10 @@ drop_tree() {
     fi
     sync
     # Status 1, said, if one of ostree_mount_points' is left (the next run
-    # removes it, if empty: tree_made_leftovers) or its parent's times
+    # removes it if empty and as made, and stops otherwise:
+    # tree_made_leftovers) or its parent's times
     # weren't put back.
-    [[ -z $TREE_MADE ]] || say "FAILED: the tree's mount points $TREE_MADE are left in the physical root (recorded in ${RUN:-?}/$TREE_MADE_FILE: the next run removes them if empty)"
+    [[ -z $TREE_MADE ]] || say "FAILED: the tree's mount points $TREE_MADE are left in the physical root (recorded in ${RUN:-?}/$TREE_MADE_FILE: the next run removes them if empty and as made, and stops otherwise)"
     [[ -z $bad ]] || say "FAILED: times not put back or not recorded: $bad"
     [[ -z $TREE_MADE && -z $bad ]]
 }

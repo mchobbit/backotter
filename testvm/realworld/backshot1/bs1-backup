@@ -559,11 +559,13 @@ hold_snapshotters
 step "the layout"
 # A mount point an earlier run's tree made in the physical root and left
 # there (ostree_mount_points), gone before the dump looks: it would list
-# the path as there (boot.ostree.mount_points_absent).  One recorded that
-# is there but isn't the directory made: the physical root isn't the
-# source's own, and the backup would mean nothing.
+# the path as there (boot.ostree.mount_points_absent), the restore would
+# make it again (another inode and birth time) and bs1-verify would blame
+# the restore.  One recorded that is still there (not empty, mounted on,
+# not the directory made, or no way to tell): the physical root still
+# carries a harness's directory, or may, and isn't backed up.
 if is_ostree && ! tree_made_leftovers; then
-    die "a mount point an earlier run's tree recorded is there but isn't the directory it made (said above)"
+    die "a mount point an earlier run's tree recorded is still in the physical root (said above): not backed up until it's checked and its record line deleted"
 fi
 # shellcheck disable=SC2046
 "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json" 2>>"$LOG" || die "bko-holt dump failed"

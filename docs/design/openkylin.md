@@ -1363,14 +1363,27 @@ Now:
   is bound on it; `drop_tree` takes its line out once it's gone, and fails
   (said; the run's exit status 1, by the EXIT traps' `drop_tree || exit
   1`) when one stays or its parent's times weren't put back. The next run
-  (bs1-backup before its dump, bs1-verify before its own) removes a
-  recorded leftover that is still the directory made, empty and not
-  mounted on, the parent's times kept, and says so
-  (`tree_made_leftovers`); one not empty stays recorded and said; one
-  there that isn't the directory made (another inode or birth time, or
-  not a directory) stays recorded, is said, FAILED, and stops the run (a
-  physical root with a stranger in it makes the test meaningless).
-  bs1-verify stops (RESULT FAIL) unless the restored system's own dump
+  of the same distro (bs1-backup before its dump, bs1-verify before its
+  own; only `runs/<distro_name>-<stamp>/tree-made.tsv` is read, so one
+  OS's record never stops another's run) removes a recorded leftover that
+  is still the directory made, empty and not mounted on, the parent's
+  times kept, and says so (`tree_made_leftovers`); one gone is only taken
+  off the record. Any other that is still there stays, stays recorded,
+  and is said, FAILED, naming the record file and the line to delete by
+  hand once the directory is checked (and removed): one not empty or
+  mounted on, one that isn't the directory made (another inode or birth
+  time, or not a directory), one whose record has no birth time
+  (`ino:0.000000000`, an ext4 of 128-byte inodes or no statx: an `rmdir`
+  and a `mkdir` may get the inode back, so a stranger would match; never
+  removed), and one in 10d2176c's old `%d:%i:%Z` form (dropped, and said,
+  if its path is gone). Then bs1-backup stops before its dump (a source
+  still carrying a harness's directory isn't backed up: the dump would list
+  /data as there, the restore make it again with a new inode and birth
+  time, and bs1-verify blame the restore); bs1-verify stops with no RESULT
+  (bs1-list: "restored, not verified"), no verdict on the restore, to run
+  again once the record is cleared (a /data the restore left is then the
+  mount points' check's FAIL). bs1-verify stops (RESULT FAIL) unless the
+  restored system's own dump
   lacks the same mount points as the backup's layout
   (`ostree_absent_same`: a /data load left would show nowhere else), and
   counts `drop_tree` as a check before its RESULT.
@@ -1407,6 +1420,13 @@ tree to take away (removed). `initramfs_conf_name_taken` reads
 `[[:alnum:]]` as the C locale has it; mkinitramfs's greps run in the
 system locale (zh_CN.UTF-8 here), which also takes non-ASCII letters: no
 package names a conf.d file so.
+
+The review of 806f4922 found: a leftover `tree_made_leftovers` kept
+(not empty, or mounted on) let bs1-backup go on, so the dump listed
+/data as there and bs1-verify later failed the restore for it; FAILED
+lines named no record file; 10d2176c's `%d:%i:%Z` records never
+matched; a record with no birth time could match a stranger; and every
+distro's runs' records were read. All five are fixed as described above.
 
 **Restore output for other systems** is unchanged: the new dump field is
 one more key; the /var rule needs /var to be the physical root's alias; the

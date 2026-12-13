@@ -55,7 +55,8 @@ then takes the first of:
 1. an existing backup with that layout (docs/design/bs1-all.md's table),
    restored onto the testbed, the run starting from there.  **Untested** for
    mybig512's old runs over the network: their repositories are being copied
-   to Bigfoot's share, for now outside the REST server's tree;
+   to Bigfoot's share, for now outside the REST server's tree.  A backup
+   taken on another testbed: "A backup from another testbed", below;
 2. a `testvm/realworld/*-bootstrap.sh` that installs that layout;
 3. the user's own install: they install it, boot it, run `bs1-adopt` from the
    stick's partition 4 and say so (an encrypted one with the testbed's
@@ -65,6 +66,39 @@ Before anything is erased it says in one line what it resolved: testbed,
 system, layout, source.  A clear match goes ahead; a layout that differs from
 the request is asked about; an unsupported system is refused, with a pointer
 to docs/os-branches.md.  No OS named: the system already installed.
+
+### A backup from another testbed
+
+It comes up under the name that testbed had.  `thinkpad` (a backup from
+before 2026-12-13) is in both `a100.conf` and `x13.conf`, so the driver finds
+it; `a100`, restored on the X13, it doesn't look for.  Its record is saved
+under the other machine's serial, too.  So, for a run `RUN` of the A100's on
+the X13, step by step and not by `cycle`:
+
+1. copy the record, keeping its modes (it holds the repository's password):
+
+       cd ~/backotter-work/backshot1-runs
+       mkdir -m 700 -p 214532A60C34 && cp -Rp S7XMNF0Y787118/RUN 214532A60C34/
+
+2. `put-run RUN`, `to-stick`, `plan RUN`, `phase2 RUN`, `reboot`, all with
+   `--on x13`;
+3. find the restored system's address (the router's list, or `find-rescue`'s:
+   the MAC is the same), and
+
+       BS1_HOST=ADDRESS backshot1 --on x13 wait-host
+       BS1_HOST=ADDRESS backshot1 --on x13 verify RUN
+
+   The address, not `a100.local`, which is the A100's own if it is up.  The
+   disk's serial is checked there as everywhere, and `verify` wants the name
+   the backup had;
+4. `BS1_HOST=ADDRESS backshot1 --on x13 adopt` makes it `x13` (but on EasyOS
+   and Puppy, where adopt sets no name).
+
+`cycle` does only where the one `BS1_HOST` address holds for the system before
+the restore and after it.  An encrypted system looks for the drive it was
+adopted from (`LABEL=bs1-a100`, or `mybig512`), so someone types its
+passphrase until step 4 has moved it to this testbed's.  **Untested** on the
+machines.
 
 ### How the driver keeps them apart
 
@@ -81,6 +115,8 @@ to docs/os-branches.md.  No OS named: the system already installed.
   every step that changes it or the drive, or reboots it.  Every testbed and
   stick presents the one host key, still pinned as `bs1-thinkpad` (a new
   alias would break every controller's `known_hosts`), so the key can't tell.
+  Another testbed up as `thinkpad` meanwhile is passed over: while this one is
+  on its stick the steps go there, and `wait-host` waits for this one's disk.
 - **State** (`rescue-ip`, `net`) is in `$TMPDIR/backshot1-state-SERIAL`, so
   two testbeds' never mix; `BS1_STATE` is used as given.
 - **One driver at a time per testbed**: the steps that change something, and
@@ -95,7 +131,8 @@ was the X13; dated records here and in docs/ keep the old name).
 `--on thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
 machine itself was renamed that day too; its backups from before carry the
 host name `thinkpad`, and restoring one brings the name back, until the next
-`bs1-adopt`.  So a conf's `FORMER_NAMES` are names it may have: the driver tries
+`bs1-adopt` (on EasyOS and Puppy adopt sets no name, and takes the old one).
+So a conf's `FORMER_NAMES` are names it may have: the driver tries
 `a100.local`, then `thinkpad.local`, and takes the one with the right disk;
 phase 1 backs the machine up under either; and `verify` wants the name the
 backup had.  Where both the X13 and the A100 are up as `thinkpad`, avahi calls
@@ -201,7 +238,8 @@ on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
 to `phase1.exit` once it ends.  The controller polls that every 20 s, as
 `phase2` polls `restore.exit`, through dropped connections (it gives up once
 the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
-300; phase 1 then goes on there), then prints the output's last 30 lines,
+300; phase 1 then goes on there, and nobody saves its record here: once it
+has passed, `save-run NAME`, below), then prints the output's last 30 lines,
 `UNLOCK=` and `RUN=` among them, and exits with phase 1's status.  A second
 `--detach` is refused while the first one's pid lives.  It replaces the
 A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
@@ -1803,12 +1841,13 @@ it: the repository on Bigfoot then can't be opened by anyone.  So once
 copies `runs/RUN` without its restores to
 `~/backotter-work/backshot1-runs/SERIAL/RUN` (`BS1_RUNS_DIR` in place of
 `backshot1-runs`'s path), directories 0700, files 0600, and checks
-`layout.json` against `PHASE1_OK`.  It holds the repository's password, so
+`layout.json` against `PHASE1_OK`, the LUKS headers the layout names, and
+that the baseline is there.  It holds the repository's password, so
 keep it as you keep a key.  The record is 35 MiB as a rule (77 runs on
 mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
 `baseline/manifest.tsv`, which `verify` needs and a restore doesn't; the rest
 is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
-more are left out, and it says so.  A copy already there that differs is
+more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.
 
@@ -1816,12 +1855,15 @@ If the copy fails, phase 1 has still passed: it warns, and
 
     backshot1 --on x13 save-run NAME
 
-does it later, as it does for a run from before this.  To restore after the
+does it later, as it does for a run from before this.  `phase2`, and `cycle
+NAME` before its first round, do it for a run that has no copy (phase 1 may
+have ended after its driver), with the same warning.  To restore after the
 stick was written anew, with partition 4 made and `stage` done again:
 
     backshot1 --on x13 put-run NAME
 
-puts the saved run back on the drive, and refuses if the drive has it.  An
+puts the saved run back on the drive, whole or not at all, and refuses if the
+drive has it.  An
 encrypted system's `keys/disk-passphrase` is no part of a run: put it back by
 hand.
 
@@ -2062,7 +2104,10 @@ remakes the initramfs from them, and the restored system unlocks itself too
 initrd the backed-up ESP has, which already has them; on AerynOS the
 backed-up ESP's boot entries carry family B's command line, and its
 `cmdline.d` file comes back with `/etc` for the next `moss boot sync`).  The drive may be
-ext4 or xfs (`mybig512` is xfs; the sticks' partitions are ext4).
+ext4 or xfs (`mybig512` is xfs; the sticks' partitions are ext4).  Run again
+from a drive with another label, `bs1-adopt` moves the system to that one: its
+own key entry (`/backshot1/keys/disk-passphrase:LABEL=...`) is told by its
+path, whatever the label, and any other key file is the system's own.
 How depends on what opens the volume:
 
 | Family | Who | How |

@@ -198,8 +198,8 @@ class DriverGuard(unittest.TestCase):
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
-*'|| exit 96') [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # machine_check
-true) [ ! -e "$T/host-down" ] || exit 255 ;;
+*'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
+true) [ ! -e "$T/$w-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w guard" >>"$T/log"; [ ! -e "$T/refuse" ] ;;
 *fsck*) echo "$w drive" >>"$T/log" ;;
 *) echo "$w other" >>"$T/log" ;;

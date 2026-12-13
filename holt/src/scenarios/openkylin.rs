@@ -288,7 +288,14 @@ pub(crate) fn openkylin_dump() -> Value {
     run(&openkylin_tree(), true, FakeRunner::default())
 }
 
+/// load's plan of V onto nvme1n1, an `NVMe` disk as the source's (the `A100`'s
+/// restore is NVMe to NVMe).
 fn openkylin_plan(v: &Value, extra: &[&str]) -> Built {
+    openkylin_plan_to(v, extra, "nvme1n1", Some("nvme"))
+}
+
+/// load's plan of V onto TGT, whose transport is TRANSPORT (None: not told).
+fn openkylin_plan_to(v: &Value, extra: &[&str], tgt: &str, transport: Option<&str>) -> Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let mut a = vec!["l.json".to_string()];
@@ -300,10 +307,48 @@ fn openkylin_plan(v: &Value, extra: &[&str]) -> Built {
         &l,
         &o,
         &Mapping {
-            pairs: vec![("nvme0n1".into(), "vdb".into())],
+            pairs: vec![("nvme0n1".into(), tgt.into())],
+            transports: transport
+                .map(|x| (tgt.to_string(), x.to_string()))
+                .into_iter()
+                .collect(),
             ..Mapping::default()
         },
     )
+}
+
+/// V with the value at PATH (object keys, array indexes) set to X, a key
+/// that isn't there added.
+fn with_at(v: &Value, path: &[&str], x: Value) -> Value {
+    let mut v = v.clone();
+    let (last, parent) = path.split_last().unwrap();
+    let mut cur = &mut v;
+    for k in parent {
+        cur = match cur {
+            Value::Obj(kv) => &mut kv.iter_mut().find(|(n, _)| n == k).unwrap().1,
+            Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+            _ => panic!("{k}"),
+        };
+    }
+    match cur {
+        Value::Obj(kv) => match kv.iter_mut().find(|(n, _)| n == last) {
+            Some(e) => e.1 = x,
+            None => kv.push(((*last).to_string(), x)),
+        },
+        Value::Arr(a) => a[last.parse::<usize>().unwrap()] = x,
+        _ => panic!("{last}"),
+    }
+    v
+}
+
+/// The index (as a path word) of the entry of V's array at PATH whose KEY
+/// is WANT.
+fn index_of(v: &Value, path: &[&str], key: &str, want: &str) -> String {
+    arr(v, path)
+        .iter()
+        .position(|e| e.get(key).and_then(Value::as_str) == Some(want))
+        .unwrap_or_else(|| panic!("no {key} {want} in {path:?}"))
+        .to_string()
 }
 
 fn stage(b: &Built, st: Stage) -> String {
@@ -328,24 +373,47 @@ fn openkylin_dump_reads_kylins_ostree() {
     assert_eq!(s(&v, &["firmware", "mode"]), "uefi");
     let st = v.get("storage").unwrap();
     assert_eq!(s(st, &["physical_root"]), "/sysroot");
-    let src: Vec<(&str, &str)> = arr(st, &["backup_sources"])
+    let src: Vec<(&str, Option<&str>)> = arr(st, &["backup_sources"])
         .iter()
         .map(|x| {
             (
                 x.get("path").and_then(Value::as_str).unwrap(),
-                x.get("from").and_then(Value::as_str).unwrap(),
+                x.get("from").and_then(Value::as_str),
             )
         })
         .collect();
     assert_eq!(
         src,
         vec![
-            ("/", "/sysroot"),
-            ("/boot", "/boot"),
-            ("/boot/efi", "/boot/efi"),
-            ("/data", "/data")
+            ("/", Some("/sysroot")),
+            ("/backup", None),
+            ("/boot", Some("/boot")),
+            ("/boot/efi", Some("/boot/efi")),
+            ("/data", Some("/data"))
         ]
     );
+    // /backup, fstab's noauto backup LV, with the read-only mount a backup
+    // makes there (the user's decision, 2026-12-13).
+    let kb = st.at(&["backup_sources", "1"]).unwrap();
+    assert_eq!(s(kb, &["device"]), "dm-3");
+    assert_eq!(s(kb, &["fstype"]), "ext4");
+    assert_eq!(s(kb, &["source"]), "/dev/mapper/kylin--vg-backup");
+    assert_eq!(s(kb, &["mount", "device"]), "/dev/mapper/kylin--vg-backup");
+    assert_eq!(s(kb, &["mount", "fstype"]), "ext4");
+    let cmd: Vec<&str> = arr(kb, &["mount", "command"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        cmd,
+        [
+            "bko-holt",
+            "ro-mount",
+            "/dev/mapper/kylin--vg-backup",
+            "/backup"
+        ]
+    );
+    assert!(s(kb, &["note"]).starts_with("openKylin's /backup"));
     let alias = |t: &str| {
         arr(st, &["mounts"])
             .iter()
@@ -392,6 +460,8 @@ fn openkylin_dump_reads_kylins_ostree() {
     assert_eq!(o.get("update_initramfs_ostree"), Some(&Value::Bool(true)));
     let bo = v.get("boot").unwrap();
     assert_eq!(s(bo, &["initramfs", "generator"]), "prebuilt");
+    assert_eq!(s(bo, &["initramfs", "modules"]), "dep");
+    assert_eq!(s(&v, &["storage", "disks", "0", "transport"]), "nvme");
     assert_eq!(
         s(bo, &["packages", "cryptsetup-initramfs"]),
         "2:2.8.4-1ok10"
@@ -404,11 +474,12 @@ fn openkylin_dump_reads_kylins_ostree() {
     );
 }
 
-/// load's plan: no problem; the SM4 container made again by luksFormat
+/// load's plan onto an `NVMe` disk: no problem; SM4 tried on the rescue
+/// before anything is written; the SM4 container made again by luksFormat
 /// with the source's cipher, key size, sector size, keyslot cost and UUID
 /// (no AES anywhere, no header copy: none was kept), kylin-vg with its
-/// UUIDs, each file system with its label and UUID; fstab's tree mounted;
-/// a boot stage that remakes nothing (no chroot, no update-initramfs, no
+/// UUIDs, each file system with its label and UUID; fstab's tree mounted,
+/// /backup too; a boot stage that remakes nothing (no chroot, no update-initramfs, no
 /// grub-install), checks the loader entries, makes the openkylin NVRAM
 /// entry and writes its log into the root LV's top-level /var, which the
 /// running system's /var is.
@@ -446,7 +517,15 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
     ] {
         assert!(fmt.split(' ').any(|x| x == w), "{w}: {fmt}");
     }
-    assert!(fmt.ends_with(" /dev/vdb3"), "{fmt}");
+    assert!(fmt.ends_with(" /dev/nvme1n1p3"), "{fmt}");
+    // The rescue's SM4 before the first wipefs: a throwaway container of
+    // that cipher and key size, made, opened and closed.
+    let part = stage(&b, Stage::Partition);
+    let probe = part
+        .find("--type=luks2 --cipher=sm4-xts-plain64 --key-size=256 --pbkdf=pbkdf2")
+        .unwrap_or_else(|| panic!("{part}"));
+    assert!(part.find("wipefs ").is_some_and(|w| probe < w), "{part}");
+    assert_eq!(part.matches("cryptsetup luksFormat").count(), 1, "{part}");
     let all = plan_text(&b);
     assert!(!all.contains("aes"), "{all}");
     assert!(!all.contains("luksHeaderRestore"), "{all}");
@@ -474,9 +553,12 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
     let m = stage(&b, Stage::Mount);
     for l in [
         "mount -t ext4 -o rw,relatime /dev/mapper/kylin--vg-root /mnt/bko-target\n",
-        "mount -t ext4 -o rw,relatime /dev/vdb2 /mnt/bko-target/boot\n",
-        "/dev/vdb1 /mnt/bko-target/boot/efi\n",
+        "mount -t ext4 -o rw,relatime /dev/nvme1n1p2 /mnt/bko-target/boot\n",
+        "/dev/nvme1n1p1 /mnt/bko-target/boot/efi\n",
         "mount -t ext4 -o rw,relatime /dev/mapper/kylin--vg-data /mnt/bko-target/data\n",
+        // fstab's noauto /backup: mounted for the restore, so its files
+        // (backed up by the dump's mount hint) go back on the backup LV.
+        "mount -t ext4 -o defaults /dev/mapper/kylin--vg-backup /mnt/bko-target/backup\n",
     ] {
         assert!(m.contains(l), "{l}: {m}");
     }
@@ -536,27 +618,7 @@ fn openkylin_refusals() {
         let p = openkylin_plan(v, &[]).problems;
         assert!(p.iter().any(|x| x.contains(want)), "{want}: {p:?}");
     };
-    let with = |path: &[&str], x: Value| {
-        let mut v = v.clone();
-        let (last, parent) = path.split_last().unwrap();
-        let mut cur = &mut v;
-        for k in parent {
-            cur = match cur {
-                Value::Obj(kv) => &mut kv.iter_mut().find(|(n, _)| n == k).unwrap().1,
-                Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
-                _ => panic!("{k}"),
-            };
-        }
-        match cur {
-            Value::Obj(kv) => match kv.iter_mut().find(|(n, _)| n == last) {
-                Some(e) => e.1 = x,
-                None => kv.push(((*last).to_string(), x)),
-            },
-            Value::Arr(a) => a[last.parse::<usize>().unwrap()] = x,
-            _ => panic!("{last}"),
-        }
-        v
-    };
+    let with = |path: &[&str], x: Value| with_at(&v, path, x);
     has(
         &with(
             &["storage", "crypttab", "0", "key_file"],
@@ -597,6 +659,138 @@ fn openkylin_refusals() {
         has(&w, "ostree with LUKS isn't restored unless");
         has(&w, "ostree with LVM isn't restored unless");
     }
+    // An update-initramfs like kylin's on another ostree system: untested,
+    // so refused as before.
+    let w = with(&["os", "id"], Value::Str("fedora".into()));
+    let w = with_at(&w, &["os", "version_id"], Value::Str("44".into()));
+    has(
+        &w,
+        "ostree with LUKS isn't restored unless the system is openKylin",
+    );
+    has(
+        &w,
+        "ostree with LVM isn't restored unless the system is openKylin",
+    );
+    // crypttab's device by a name the restore doesn't keep: the kernel's,
+    // or a link that names the hardware.
+    for d in [
+        "/dev/nvme0n1p3",
+        "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_BKOOKYTEST-part3",
+        "/dev/disk/by-path/pci-0000:00:04.0-nvme-1-part3",
+    ] {
+        has(
+            &with(
+                &["storage", "crypttab", "0", "device"],
+                Value::Str(d.into()),
+            ),
+            &format!("crypttab's nvme0n1p3_crypt names its device as {d:?}"),
+        );
+    }
+    for d in [
+        format!("UUID={LUKS_UUID}"),
+        format!("/dev/disk/by-uuid/{LUKS_UUID}"),
+        format!("/dev/disk/by-partuuid/{P3_PART}"),
+    ] {
+        let p = openkylin_plan(
+            &with(
+                &["storage", "crypttab", "0", "device"],
+                Value::Str(d.clone()),
+            ),
+            &[],
+        )
+        .problems;
+        assert!(p.is_empty(), "{d}: {p:?}");
+    }
+    // mkinitcpio's encrypt hook with a key file of its own (FILES=): its
+    // keyslot would be the temporary key's, which nothing replaces.
+    let w = with(
+        &["boot", "initramfs", "generator"],
+        Value::Str("mkinitcpio".into()),
+    );
+    let w = with_at(
+        &w,
+        &["boot", "initramfs", "encrypt_key"],
+        crate::json::parse(&format!(
+            r#"{{"file": "/crypto_keyfile.bin", "present": true, "cryptdevice": ["UUID={LUKS_UUID}:nvme0n1p3_crypt"]}}"#
+        ))
+        .unwrap(),
+    );
+    has(
+        &w,
+        "mkinitcpio's encrypt hook opens the root container with /crypto_keyfile.bin",
+    );
+}
+
+/// initramfs.conf's MODULES=dep: the restored image has the drivers of the
+/// source's disk only, and nothing remakes it on ostree.  A target of the
+/// source's transport passes (`NVMe` to `NVMe`, as on the `A100`; virtio-blk to
+/// virtio-blk, as `HoltTest1`'s guest); another, or one whose transport
+/// can't be told on either side, is refused; SATA to SATA passes with a
+/// note (the controller's driver isn't in the dump).  MODULES=most is
+/// never refused.
+#[test]
+fn openkylin_modules_dep_and_the_target_transport() {
+    let v = openkylin_dump();
+    let problems =
+        |v: &Value, tgt: &str, tr: Option<&str>| openkylin_plan_to(v, &[], tgt, tr).problems;
+    assert!(problems(&v, "nvme1n1", Some("nvme")).is_empty());
+    let virtio = with_at(
+        &v,
+        &["storage", "disks", "0", "transport"],
+        Value::Str("virtio".into()),
+    );
+    assert!(
+        problems(&virtio, "vdb", Some("virtio")).is_empty(),
+        "{:?}",
+        problems(&virtio, "vdb", Some("virtio"))
+    );
+    for (tgt, tr, want) in [
+        (
+            "vdb",
+            Some("virtio"),
+            "(nvme0n1: nvme), and /dev/vdb is virtio",
+        ),
+        ("sdq", Some("sata"), "(nvme0n1: nvme), and /dev/sdq is sata"),
+        (
+            "sdq",
+            None,
+            "the transport (driver) of /dev/sdq can't be told here",
+        ),
+    ] {
+        let p = problems(&v, tgt, tr);
+        assert!(
+            p.iter()
+                .any(|x| x.contains("initramfs.conf has MODULES=dep") && x.contains(want)),
+            "{tgt}: {p:?}"
+        );
+    }
+    let none = with_at(&v, &["storage", "disks", "0", "transport"], Value::Null);
+    let p = problems(&none, "nvme1n1", Some("nvme"));
+    assert!(
+        p.iter()
+            .any(|x| x.contains("the dump doesn't say which transport nvme0n1 hangs off")),
+        "{p:?}"
+    );
+    let sata = with_at(
+        &v,
+        &["storage", "disks", "0", "transport"],
+        Value::Str("sata".into()),
+    );
+    let b = openkylin_plan_to(&sata, &[], "sdq", Some("sata"));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.iter().any(|n| n.contains(
+            "nvme0n1 and /dev/sdq are both sata, but the host controller's driver isn't in the dump"
+        )),
+        "{:?}",
+        b.notes
+    );
+    let most = with_at(
+        &v,
+        &["boot", "initramfs", "modules"],
+        Value::Str("most".into()),
+    );
+    assert!(problems(&most, "vdb", Some("virtio")).is_empty());
 }
 
 /// The boot stage's ostree check on openKylin's restored /boot, run: the
@@ -660,6 +854,62 @@ fn openkylin_restored_boot_checks() {
         "{e}"
     );
     assert!(e.is_empty(), "{e}");
+}
+
+/// fstab's `none` on /data stays the mount's type with `rbind` or `move`,
+/// and where the dump found no file system to mount on its device (swap,
+/// a LUKS header, nothing): no note, no `-t ext4`.
+#[test]
+fn openkylin_fstab_none_left_alone() {
+    let v = openkylin_dump();
+    let data = index_of(&v, &["storage", "fstab"], "file", "/data");
+    let dm2 = index_of(&v, &["storage", "dm_devices"], "name", "dm-2");
+    let mut cases: Vec<(String, Value)> = ["rw,rbind", "move"]
+        .iter()
+        .map(|o| {
+            (
+                (*o).to_string(),
+                with_at(
+                    &v,
+                    &["storage", "fstab", &data, "options"],
+                    Value::Str((*o).into()),
+                ),
+            )
+        })
+        .collect();
+    for (what, c) in [
+        (
+            "swap",
+            r#"{"type": "swap", "usage": "other", "uuid": "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf"}"#,
+        ),
+        (
+            "LUKS",
+            r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "2c2c2c2c-6b0a-4d6c-9a2e-8f7e1d2c3b4a"}"#,
+        ),
+        ("null", "null"),
+    ] {
+        cases.push((
+            what.to_string(),
+            with_at(
+                &v,
+                &["storage", "dm_devices", &dm2, "content"],
+                crate::json::parse(c).unwrap(),
+            ),
+        ));
+    }
+    for (what, w) in cases {
+        let b = openkylin_plan(&w, &[]);
+        let m = stage(&b, Stage::Mount);
+        assert!(
+            !m.contains("-t ext4 -o rw,relatime /dev/mapper/kylin--vg-data"),
+            "{what}: {m}"
+        );
+        assert!(
+            !b.notes.iter().any(|n| n.contains("has type none")),
+            "{what}: {:?}",
+            b.notes
+        );
+    }
 }
 
 /// fstab's `none` stays the mount's type on a bind line: only a device

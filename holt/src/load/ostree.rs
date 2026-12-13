@@ -146,6 +146,27 @@ fn running_var_in_physical_root(layout: &Layout) -> Option<String> {
     .then(|| rel.to_string())
 }
 
+/// os-release's ID of the one ostree system whose LUKS and LVM load restores
+/// (docs/design/openkylin.md, "bko-holt support").
+const OPENKYLIN: &str = "openkylin";
+
+/// Whether crypttab's device SPEC names something the restore keeps as it
+/// was: `UUID=` (the LUKS header's, given to luksFormat), `PARTUUID=`
+/// (sfdisk's script keeps it), `LABEL=` (the LUKS2 label), or the same by
+/// their /dev/disk/by-uuid, by-partuuid and by-label links.  Not a kernel
+/// name (`/dev/nvme0n1p3`) nor a link that names hardware
+/// (`/dev/disk/by-id/`, `by-path/`).
+fn crypttab_spec_kept(spec: &str) -> bool {
+    ["UUID=", "PARTUUID=", "LABEL="]
+        .iter()
+        .chain(&[
+            "/dev/disk/by-uuid/",
+            "/dev/disk/by-partuuid/",
+            "/dev/disk/by-label/",
+        ])
+        .any(|p| spec.strip_prefix(p).is_some_and(|r| !r.is_empty()))
+}
+
 /// Whether any device of the layout holds a `CONTENT_TYPE` signature.
 fn any_content(layout: &Layout, ty: &str) -> bool {
     all_devices(&layout.v).any(|x| x.at(&["content", "type"]).and_then(Value::as_str) == Some(ty))
@@ -175,15 +196,22 @@ impl Builder<'_> {
         if !self.layout.uefi() {
             self.problems.push("ostree with BIOS boot isn't restored yet: bootupd's core.img is in the BIOS boot partition, which isn't copied".into());
         }
-        // LUKS and LVM: restored only where the system makes its own
-        // initramfs into ostree's bootcsum directory (openKylin's
-        // ostree-aware update-initramfs, boot.ostree.update_initramfs_ostree):
-        // its crypttab, cryptroot and LVM's config are inside that image,
-        // which comes back byte for byte with /boot and opens what the
-        // restore made with the source's UUIDs.  Elsewhere (Fedora's atomic
+        // LUKS and LVM: restored only on openKylin, which makes its own
+        // initramfs into ostree's bootcsum directory (its ostree-aware
+        // update-initramfs, boot.ostree.update_initramfs_ostree): its
+        // crypttab, cryptroot and LVM's config are inside that image, which
+        // comes back byte for byte with /boot and opens what the restore
+        // made with the source's UUIDs.  Elsewhere (Fedora's atomic
         // desktops, Bazzite: the image's own dracut initramfs, rd.luks.uuid=
-        // and rd.lvm.lv= in the BLS options) it's untested, and refused.
-        let ith = o.get("update_initramfs_ostree") == Some(&Value::Bool(true));
+        // and rd.lvm.lv= in the BLS options; another ostree system with an
+        // update-initramfs like kylin's) it's untested, and refused.
+        let own_initramfs = o.get("update_initramfs_ostree") == Some(&Value::Bool(true));
+        let ith = own_initramfs && self.layout.str_at(&["os", "id"]) == Some(OPENKYLIN);
+        // That image, made by initramfs-tools with MODULES=dep, has the
+        // drivers of the disk it was made on only, and nothing remakes it.
+        if own_initramfs && self.layout.str_at(&["boot", "initramfs", "modules"]) == Some("dep") {
+            self.ostree_modules_dep_problems();
+        }
         let crypttab = self
             .layout
             .arr(&["storage", "crypttab"])
@@ -193,7 +221,7 @@ impl Builder<'_> {
             if ith {
                 self.ostree_luks_problems();
             } else {
-                self.problems.push("ostree with LUKS isn't restored unless the system makes its own initramfs under /boot/ostree (openKylin's update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
+                self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
             }
         }
         if any_content(self.layout, "LVM2_member")
@@ -206,7 +234,7 @@ impl Builder<'_> {
                 self.notes.push("ostree with LVM: the volume groups are made again with their names and UUIDs; LVM's config (and a devices file, if any) comes back as restored, in the deployments' etc and inside the initramfs, which nothing remakes".into());
             } else {
                 self.problems.push(
-                    "ostree with LVM isn't restored unless the system makes its own initramfs under /boot/ostree (openKylin's update-initramfs): here its devices file is in a deployment's etc"
+                    "ostree with LVM isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its devices file is in a deployment's etc"
                         .into(),
                 );
             }
@@ -238,15 +266,28 @@ impl Builder<'_> {
     /// back in the image).  Refused: crypttab key files (the boot stage
     /// adds no keyslot for them, and they're in a deployment's etc or
     /// kylin's overlay layers, not at their path in the restored tree), a
-    /// token's keyslot (TPM2, FIDO2, PKCS#11: untested here), and an image
-    /// without cryptroot.
+    /// token's keyslot (TPM2, FIDO2, PKCS#11: untested here), an image
+    /// without cryptroot, mkinitcpio's encrypt-hook key file (its temporary
+    /// key, `Builder::encrypt_hook_key`, would be the only keyslot nothing
+    /// replaces), and a crypttab device that isn't named by `UUID=`,
+    /// `PARTUUID=` or `LABEL=` (`crypttab_spec_kept`): the image's crypttab
+    /// names it as the source's hardware had it.
     fn ostree_luks_problems(&mut self) {
+        if let Some((file, ..)) = self.layout.encrypt_hook_key() {
+            self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
+        }
         for e in self.layout.arr(&["storage", "crypttab"]).to_vec() {
             let name = e
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("?")
                 .to_string();
+            let spec = e.get("device").and_then(Value::as_str).unwrap_or("");
+            if !crypttab_spec_kept(spec) {
+                self.problems.push(format!(
+                    "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID= or LABEL=) is restored: a device path names the source's hardware"
+                ));
+            }
             if let Some(k) = e
                 .get("key_file")
                 .and_then(Value::as_str)
@@ -302,6 +343,51 @@ impl Builder<'_> {
             self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
         }
         self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
+    }
+
+    /// initramfs-tools' MODULES=dep on an ostree system that makes its own
+    /// initramfs (openKylin): the image has the storage drivers of the disk
+    /// it was made on only (the source's `NVMe` or virtio-blk), and on ostree
+    /// the boot stage remakes nothing, so the restored image would find
+    /// its root on a disk of the same transport only.  Each target's
+    /// transport must be its source disk's; one that can't be told on
+    /// either side is refused too.  `NVMe`, virtio-blk, virtio-scsi and Xen
+    /// name their driver; SATA, SCSI, USB and MMC name a bus whose host
+    /// controller's driver (ahci or `ata_piix`, uas or usb-storage, an HBA's)
+    /// the dump doesn't record: a note says so.
+    fn ostree_modules_dep_problems(&mut self) {
+        let disks = self.layout.arr(&["storage", "disks"]).to_vec();
+        let mapping = self.names.mapping;
+        for (src, tgt) in &mapping.pairs {
+            if !self.layout.disk(src).is_some_and(|d| d.used) {
+                continue;
+            }
+            let from = disks
+                .iter()
+                .find(|d| d.get("name").and_then(Value::as_str) == Some(src.as_str()))
+                .and_then(|d| d.get("transport"))
+                .and_then(Value::as_str)
+                .filter(|x| !x.is_empty());
+            let why = "initramfs.conf has MODULES=dep, so the restored initramfs (remade by nothing on ostree) has the storage drivers of the source's disk only";
+            let fix = "restore to a disk on the source's transport, or set MODULES=most on the source, run update-initramfs -u and back up again";
+            match (from, mapping.transport_of(tgt)) {
+                (None, _) => self.problems.push(format!(
+                    "ostree: {why}, and the dump doesn't say which transport {src} hangs off: {fix}"
+                )),
+                (Some(f), None) => self.problems.push(format!(
+                    "ostree: {why} ({src}: {f}), and the transport (driver) of /dev/{tgt} can't be told here: {fix}"
+                )),
+                (Some(f), Some(t)) if f != t => self.problems.push(format!(
+                    "ostree: {why} ({src}: {f}), and /dev/{tgt} is {t}: it wouldn't find its root there; {fix}"
+                )),
+                (Some(f), Some(_)) if !matches!(f, "nvme" | "virtio" | "virtio-scsi" | "xen") => {
+                    self.notes.push(format!(
+                        "ostree: initramfs.conf has MODULES=dep: {src} and /dev/{tgt} are both {f}, but the host controller's driver isn't in the dump; if it differs, the restored initramfs (remade by nothing on ostree) won't find its root"
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Where the restored system's /var is: fstab's /var; else the
@@ -578,6 +664,28 @@ mod tests {
         for bad in ["/root/../var", "/var", "/root", "/root/", "/root//var"] {
             assert_eq!(rel(&bound(bad)), None, "{bad}");
         }
+        // A /var that names the physical root as what it's an alias of, but
+        // is on another device: no.
+        let other_dev = with(
+            &bound("/root/var"),
+            &["storage", "mounts", &var, "devno"],
+            Value::Str("0:999".into()),
+        );
+        assert_eq!(rel(&other_dev), None);
+        // A /var bound from a mount other than the physical root (from
+        // /boot's file system, devno and all): no.
+        let boot = at("/boot");
+        let boot_devno = ms[boot.parse::<usize>().unwrap()]
+            .get("devno")
+            .cloned()
+            .unwrap();
+        let w = with(
+            &bound("/root/var"),
+            &["storage", "mounts", &var, "alias_of"],
+            Value::Str("/boot".into()),
+        );
+        let w = with(&w, &["storage", "mounts", &var, "devno"], boot_devno);
+        assert_eq!(rel(&w), None);
         // Without fstab's /var, the boot stage's log follows it.
         let f: Vec<Value> = v
             .at(&["storage", "fstab"])

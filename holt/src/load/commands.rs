@@ -1544,9 +1544,78 @@ fn release_cmds(steps: &[super::release::Step]) -> Vec<Cmd> {
     out
 }
 
+/// The LUKS ciphers of LAYOUT's containers that aren't AES, each once:
+/// (LUKS version, cipher, volume key bits).  AES is every rescue kernel's;
+/// another (openKylin's sm4-xts-plain64, serpent, twofish, adiantum) may be
+/// missing from the rescue's kernel or unusable by its cryptsetup.
+pub(crate) fn non_aes_ciphers(layout: &Layout) -> Vec<(String, String, Option<u64>)> {
+    let mut out: Vec<(String, String, Option<u64>)> = Vec::new();
+    for c in super::layout::all_devices(&layout.v)
+        .filter_map(|x| x.get("content"))
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+    {
+        let version = s(c, "version").unwrap_or("2".into());
+        let (cipher, bits) = if version == "1" {
+            (s(c, "cipher"), num(c, "key_bits"))
+        } else {
+            let ks = luks_passphrase_keyslot(c);
+            (
+                c.at(&["segments", "0", "encryption"])
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                num(&ks, "key_bits")
+                    .or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits"))),
+            )
+        };
+        let Some(cipher) = cipher.filter(|x| !x.is_empty() && !x.starts_with("aes-")) else {
+            continue;
+        };
+        let e = (version, cipher, bits);
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The partition stage's first steps where the layout has a LUKS cipher
+/// that isn't AES (`non_aes_ciphers`): a throwaway container of that
+/// cipher and key size made in `RUN_DIR`, opened and closed, before
+/// anything is written to a disk, so a rescue whose kernel or cryptsetup
+/// can't use it stops here, not after wipefs.  Not `cryptsetup benchmark`:
+/// it goes through `AF_ALG` only, which kernel 7.3's `af_alg_restrict`
+/// (1 by default) refuses for SM4, where luksFormat and open fall back to
+/// dm-crypt (docs/design/openkylin.md, "SM4 on the `BackOtter` rescue").
+/// Nothing for an AES-only layout.
+pub(crate) fn cipher_probes(layout: &Layout) -> Vec<Cmd> {
+    non_aes_ciphers(layout)
+        .into_iter()
+        .map(|(version, cipher, bits)| {
+            let f = format!("{RUN_DIR}/cipher-probe.img");
+            let n = "bko-holt-cipher-probe";
+            let ks = bits.map(|b| format!(" --key-size={b}")).unwrap_or_default();
+            let what = match bits {
+                Some(b) => format!("{cipher} ({b}-bit key)"),
+                None => cipher.clone(),
+            };
+            let q = shell_quote(&cipher);
+            let msg = shell_quote(&format!(
+                "the rescue can't use the LUKS cipher {what} the source's container has: its kernel lacks it for dm-crypt, or its cryptsetup can't make a keyslot with it; nothing was written to a disk; restore from a rescue that has it"
+            ));
+            let script = format!(
+                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && truncate -s 32M $f && printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type=luks{version} --cipher={q}{ks} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n && cryptsetup close $n || {{ echo {msg} >&2; exit 1; }}"
+            );
+            Cmd::new(&["sh", "-c", &script]).why(format!(
+                "LUKS cipher {what}: the rescue makes, opens and closes a throwaway container with it before any disk is written"
+            ))
+        })
+        .collect()
+}
+
 impl Builder<'_> {
     fn partition(&mut self) -> Vec<Cmd> {
-        let mut out = release_cmds(&self.names.mapping.release);
+        let mut out = cipher_probes(self.layout);
+        out.extend(release_cmds(&self.names.mapping.release));
         if let Some(fam) = self.fam {
             out.extend(self.other_partition(fam));
             return out;

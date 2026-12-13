@@ -129,7 +129,7 @@ Haiku; Redox and Sculpt OS from Linux):
   device isn't known: no dumpe2fs answer) it refuses (exit 1).
   A dump's `backup_sources` hint names it for every such filesystem a
   backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
-  slot, Ubuntu Core's partitions), beside the clean-log `options`, as the
+  slot, Ubuntu Core's partitions, openKylin's noauto /backup), beside the clean-log `options`, as the
   state may change between dump and backup; its last word is the mount
   point, which a backup mounting elsewhere replaces with its own.  dump's
   own mounts of those filesystems go the same way, and leave one unread
@@ -185,8 +185,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
   openKylin 3.0, told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
-  some of their layouts: BIOS boot, LUKS and LVM unless the system makes its
-  own initramfs under /boot/ostree (openKylin's update-initramfs), no
+  some of their layouts: BIOS boot, LUKS and LVM unless the system is
+  openKylin (whose update-initramfs makes its own initramfs under
+  /boot/ostree), no
   separate /boot, composefs `verity` or `signed` ("What load does" below);
 - ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
   thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
@@ -395,7 +396,8 @@ hand, then `--only boot`.
   prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
   first looks for every image in the snapshot.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
-  boot environment that isn't booted) is mounted at `path` for the backup as
+  boot environment that isn't booted, openKylin's backup LV at fstab's
+  `noauto` /backup) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.
 - On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
   of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
@@ -479,13 +481,23 @@ initramfs and deployment are in the restored tree, makes the UEFI entries,
 writes its log with /var/log's SELinux label, and puts the atimes back
 (`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
 required fs-verity, BIOS boot, and an fstab without `/` or without a
-separate /boot; and LUKS and LVM, except where the system makes its own
-initramfs under /boot/ostree (openKylin): there the container and the
-volume groups are made again with the source's UUIDs, cipher (SM4 too) and
-key size, and the initramfs restored as it was opens them by a passphrase,
-its crypttab and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or
-PKCS#11 token, or no cryptsetup-initramfs is still refused there
-(docs/design/openkylin.md, "bko-holt support").
+separate /boot; and LUKS and LVM, except on openKylin, which makes its own
+initramfs under /boot/ostree: there the container and the volume groups
+are made again with the source's UUIDs, cipher (SM4 too) and key size, and
+the initramfs restored as it was opens them by a passphrase, its crypttab
+and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or PKCS#11
+token, mkinitcpio's encrypt-hook key file, a crypttab device not named by
+`UUID=`, `PARTUUID=` or `LABEL=`, or no cryptsetup-initramfs is still
+refused there.  With initramfs.conf's `MODULES=dep` (openKylin's), that
+initramfs has the drivers of the source's disk only, so a target on
+another transport (NVMe to virtio-blk, say), or one whose transport can't
+be told, is refused (docs/design/openkylin.md, "bko-holt support").
+
+On any system, a LUKS cipher that isn't AES (SM4, serpent, twofish,
+adiantum) is tried on the rescue first: the partition stage makes, opens
+and closes a throwaway container of that cipher and key size in
+/run/bko-holt before it writes a disk, and stops there if the rescue's
+kernel or cryptsetup can't use it.
 
 On illumos, the boot environments that aren't booted come back from their
 backup sources: each mounted at `/var/run/bko-be/NAME` under the target for

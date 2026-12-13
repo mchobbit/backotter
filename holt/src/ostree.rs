@@ -315,7 +315,10 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
 /// /boot/ostree (openKylin's: the bootcsum directory of the booted
 /// deployment, docs/design/openkylin.md, "Family D on openKylin's ostree").
 /// The same test as bs1-luks's `lk_ostree_ith`.  Elsewhere (Fedora's atomic
-/// desktops, Bazzite) the initramfs comes with the image: false.
+/// desktops, Bazzite) the initramfs comes with the image: false.  A fact of
+/// the system only: load lifts its LUKS and LVM refusal where this is true
+/// and os-release's ID is `openkylin` (load/ostree.rs), the one system
+/// it was tested on.
 pub(crate) fn update_initramfs_ostree(sys: &Sys) -> bool {
     ["/usr/sbin/update-initramfs", "/sbin/update-initramfs"]
         .iter()

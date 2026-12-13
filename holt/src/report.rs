@@ -22,7 +22,8 @@ use btrfs::btrfs_json;
 pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
-    BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
+    BackupSource, MountHint, backup_sources, kylin_backup, not_backed_up, unmatched_fstab,
+    zfs_mounted_twice,
 };
 use zfs::zfs_json;
 pub use zfs::{parse_zfs_get, parse_zpool_status_text, zfs_section, zfs_tools_json};
@@ -2501,6 +2502,29 @@ pub fn build_with(
         .collect();
     if !tree_sources.is_empty() {
         sources.extend(tree_sources);
+        sources.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    // openKylin's noauto /backup (report/sources.rs `kylin_backup`): with
+    // the read-only mount a backup makes for it, as ABRoot's init LV.
+    let unmounted_fs = |kname: &str| {
+        let d = devs.iter().find(|d| d.b.name == kname)?;
+        if !ctx.mounts_of(sys, d).is_empty() || d.fs_usage().as_deref() != Some("filesystem") {
+            return None;
+        }
+        let ty = d.fs_type().filter(|t| !t.is_empty() && t != "swap")?;
+        let node =
+            d.b.dm_name
+                .as_ref()
+                .map_or_else(|| d.b.dev_path(), |n| format!("/dev/mapper/{n}"));
+        Some((node, ty))
+    };
+    if let Some(kb) = kylin_backup(
+        os.and_then(|o| o.get("ID")),
+        &fstab_resolved,
+        &sources,
+        &unmounted_fs,
+    ) {
+        sources.push(kb);
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
     // ABRoot (crate::abroot): its filesystems by label, as ABRoot finds

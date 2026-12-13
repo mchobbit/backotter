@@ -742,10 +742,10 @@ mybig512, and the keys in `backshot1/keys/`. Then, on the stick, with a
 wired network:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/peppermint/peppermint-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/peppermint/peppermint_devuan-amd64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 Then the person types the passphrase at GRUB once per boot, and bs1-adopt

@@ -276,10 +276,10 @@ rehearsal. Three boots:
 **Not done. It waits for the rehearsal.** The stick needs a wired network.
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/parrot/parrot-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/parrot/Parrot-home-7.5_amd64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is

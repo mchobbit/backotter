@@ -226,6 +226,20 @@ lk_save() {
     if [[ -e $1 ]]; then cp -p "$1" "$o"; else echo "$1" >>"$LUKS_MADE"; fi
 }
 
+# LUKS_DIR/remake-pending, while it exists: something the initramfs is made
+# from was changed and it hasn't been remade since, whatever cut that run
+# short.  LK_CHANGED knows only its own run's writes, so without it the next
+# adopt would find nothing to do.  It holds the family (luks_off's R has
+# GRUB's menu to write too, when the record is gone).  lk_put and lk_put_file
+# make it before they write, when LK_PENDING_FOR names a family.
+LK_PENDING_FOR=
+lk_pending() { [[ -e $LUKS_DIR/remake-pending ]]; }
+lk_mark_pending() {
+    [[ -n ${1:-} ]] && ! lk_pending || return 0
+    mkdir -p "$LUKS_DIR" && echo "$1" >"$LUKS_DIR/remake-pending"
+}
+lk_remade() { rm -f "$LUKS_DIR/remake-pending"; LK_PENDING_FOR=; }
+
 # lk_put FILE MODE CONTENT: writes CONTENT to FILE (and a final newline)
 # unless it's there already; MODE is a new file's (- for none: the ESP's
 # FAT, which has no modes to set).  LK_CHANGED counts the files changed.
@@ -238,6 +252,7 @@ LK_UKI_XLATE=no
 lk_put() {
     local file=$1 mode=$2 content=$3 new=no
     if [[ -f $file ]] && [[ $(cat "$file") == "$content" ]]; then return 0; fi
+    lk_mark_pending "$LK_PENDING_FOR" || return 1
     lk_save "$file" || return 1
     mkdir -p "$(dirname "$file")" || return 1
     [[ -e $file ]] || new=yes
@@ -1022,7 +1037,7 @@ lk_uki_map() {
         luks.key=*)
             rest=${t#*luks.key=} k=$rest
             if [[ $rest =~ ^($LK_UUID_RE)=(.*)$ ]]; then u=${BASH_REMATCH[1]} k=${BASH_REMATCH[2]}; vkey[$u]=$k; fi
-            [[ $k == "$LK_KEYSPEC" ]] || echo "bad $t: a key of its own"
+            lk_key_ours "$k" || echo "bad $t: a key of its own"
             ;;
         *) echo "bad $t: only rd.luks.name, rd.luks.uuid and rd.luks.options are moved into crypttab" ;;
         esac
@@ -1083,6 +1098,7 @@ lk_uki_newfile() {
 # already; WHAT says what came out.
 lk_put_file() {
     cmp -s "$1" "$2" && return 0
+    lk_mark_pending "$LK_PENDING_FOR" || return 1
     lk_save "$1" || return 1
     cat "$2" >"$1" || return 1
     LK_CHANGED=$((LK_CHANGED + 1))
@@ -1300,6 +1316,22 @@ lk_drive() {
     LK_KEYSPEC=$LK_PATH:LABEL=$BACKUP_LABEL
 }
 
+# lk_key_ours KEY: KEY is BackShot1's entry, for this drive or for one it was
+# adopted from before under another label (mybig512, until the testbeds got
+# drives of their own; a backup from then brings it back): its own path on the
+# drive with any label, or what the last record says.  Such an entry is
+# written anew for this drive; any other key file is the user's, and stays.
+lk_key_ours() {
+    local p l
+    [[ $1 != "$LK_KEYSPEC" ]] || return 0
+    if [[ $1 == "$LK_PATH:LABEL="* ]]; then
+        l=${1#"$LK_PATH:LABEL="}
+        [[ ! $l =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+    fi
+    p=$(lk_rec_field path) && l=$(lk_rec_field label) || return 1
+    [[ -n $p && -n $l && $1 == "$p:LABEL=$l" ]]
+}
+
 # Ubuntu's ZFS keystore (26.10's "ZFS + encryption", the Thinkpad
 # 2026-11-19): the pool POOL is natively encrypted, keylocation=
 # file:///run/keystore/POOL/system.key, and that file is on ext4 in LUKS2 on
@@ -1468,8 +1500,9 @@ lk_r_own_key() {
     local w
     for w in $(cat "$LK_CMDLINE") $(lk_r_base | grep -v '^[[:space:]]*#' | tr -s '"'"'"'"' ' '); do
         case $w in
-        rd.luks.key=$LK_KEYSPEC | rd.luks.key.tout=*) ;;
-        rd.luks.key=* | GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
+        rd.luks.key.tout=*) ;;
+        rd.luks.key=*) lk_key_ours "${w#rd.luks.key=}" || { echo "$w"; return 0; } ;;
+        GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
         esac
     done
     return 1
@@ -2097,7 +2130,7 @@ luks_adopt() {
         [[ $family == D && -n $(lk_keyscript "$o") ]] && lk_ks_ours "$o" && kf=no
         # Own: a key file in crypttab (not ours), a token, or (busybox
         # encrypt, Alpine's mkinitfs) a key file built into the initramfs.
-        if [[ -n $line && $kf == yes && $k != none && $k != - && $k != "$LK_KEYSPEC" ]] ||
+        if { [[ -n $line && $kf == yes && $k != none && $k != - ]] && ! lk_key_ours "$k"; } ||
            [[ -n $line && ($o == *tpm2-device=* || $o == *fido2-device=* || $o == *pkcs11-uri=*) ]] ||
            { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; } ||
            { [[ $family:$early == R:no ]] && lk_dmcrypt_own "$name"; }; then
@@ -2219,6 +2252,8 @@ luks_adopt() {
     fi
     lk_say "family $family (initramfs: $gen): ${vol_list[*]}${own_list:+; own: ${own_list[*]}}"
 
+    LK_PENDING_FOR=$family
+    ! lk_pending || lk_say "an earlier run stopped before the initramfs was remade: remaking it"
     # The record first: D's and E's hooks copy it into the initramfs.
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$gen" "$fstype" "${vol_list[*]}" "${own_list[*]}" "")" || return 1
     if [[ ${#edits_tab[@]} -gt 0 || ($LK_INI == "$LK_TAB" && ${#edits_ini[@]} -gt 0) ]]; then
@@ -2277,7 +2312,7 @@ luks_adopt() {
     if [[ $family == P && ${#LK_P_VOLS[@]} -gt 0 ]]; then
         for v in "${LK_P_VOLS[@]}"; do p_uuids+=("${v#*:}"); done
         p_text=$(lk_p_refind_text "$LK_REFIND_CONF" "${p_uuids[@]}")
-        if [[ $LK_CHANGED -eq 0 && $p_text == "$(cat "$LK_REFIND_CONF")" ]]; then
+        if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending && [[ $p_text == "$(cat "$LK_REFIND_CONF")" ]]; then
             lk_say "unchanged; the initramfs isn't remade"
             return 0
         fi
@@ -2293,7 +2328,7 @@ luks_adopt() {
     if [[ $family == R ]]; then
         lk_put "$LK_GRUB_DEFAULT" 644 "$(lk_r_base)
 $(lk_r_block)" || return 1
-        if [[ $LK_CHANGED -eq 0 ]] && lk_r_cfg_check >/dev/null 2>&1; then
+        if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending && lk_r_cfg_check >/dev/null 2>&1; then
             lk_say "unchanged; the initramfs isn't remade"
             return 0
         fi
@@ -2305,7 +2340,7 @@ $(lk_r_block)" || return 1
         return 1
     fi
 
-    if [[ $LK_CHANGED -eq 0 ]]; then
+    if [[ $LK_CHANGED -eq 0 ]] && ! lk_pending; then
         # B: unless an earlier sync didn't take (the boot entries lack it).
         if [[ $family != B || ${#edits_bls[@]} -eq 0 ]] || lk_bls_check "${edits_bls[@]}" >/dev/null 2>&1; then
             lk_say "unchanged; the initramfs isn't remade"
@@ -2340,6 +2375,7 @@ lk_remake_checked() {
     fi
     rm -f "$stamp"
     [[ $rc -eq 0 ]] || return 1
+    lk_remade
     lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
 }
 
@@ -2719,7 +2755,7 @@ lk_nixos() {
         if [[ -z $found ]]; then unhandled+=("$name isn't in boot.initrd.luks.devices (stage 1 doesn't open it)"); continue; fi
         if [[ $found != "$name" ]]; then unhandled+=("$name is $found in boot.initrd.luks.devices"); continue; fi
         # Own: a key file not ours, or a token.
-        if [[ $hw == hw || ($k != - && $k != "$LK_KEYSPEC" && $k != "$LK_NIX_COPY") ]]; then
+        if [[ $hw == hw ]] || { [[ $k != - && $k != "$LK_NIX_COPY" ]] && ! lk_key_ours "$k"; }; then
             own_list+=("$name:$uuid")
             continue
         fi
@@ -3609,11 +3645,13 @@ hooks=$(lk_q "$hdir")" || return 1
     lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
 }
 
-# luks_off: everything luks_adopt wrote, put back, and the initramfs remade.
+# luks_off: everything luks_adopt wrote, put back, and the initramfs remade:
+# also when an earlier run put it back and got no further.
 luks_off() {
     local o f gen changed=0 zhooks='' zesp failed=0 fam
     gen=$(lk_generator)
     fam=$(lk_rec_field family) || fam=
+    if lk_pending; then changed=1 fam=$(cat "$LUKS_DIR/remake-pending"); fi
     # Family Z: the ESP's hook root, and no initramfs to remake (ZFSBootMenu's
     # image comes back from orig/ like any other file).  Only on that ESP,
     # mounted where adopt found it: else nothing changes.
@@ -3634,6 +3672,8 @@ luks_off() {
                 rm -f "$o" && lk_say "left out $f (gone since adopt: its kernel was removed)"
                 continue
             fi
+            # Pending until the remake below, but Z's (which has none).
+            [[ $gen == zfsbootmenu ]] || lk_mark_pending "${fam:-none}" || return 1
             if cat "$o" >"$f" && rm -f "$o"; then
                 lk_say "put back $f" && changed=1
             else
@@ -3651,9 +3691,10 @@ luks_off() {
     if [[ -f $LUKS_MADE ]]; then
         while read -r f; do
             [[ -n $f && -e $f ]] || continue
+            # The record alone (family A or own) changes no initramfs.
+            [[ $f == "$LUKS_REC" || $gen == zfsbootmenu ]] || lk_mark_pending "${fam:-none}" || return 1
             rm -f "$f" || continue
             lk_say "removed $f"
-            # The record alone (family A or own) changes no initramfs.
             [[ $f == "$LUKS_REC" ]] || changed=1
         done <"$LUKS_MADE"
     fi
@@ -3673,11 +3714,13 @@ luks_off() {
         if [[ $changed -eq 1 ]]; then sync; else lk_say "nothing to put back"; fi
     elif [[ $changed -eq 1 ]]; then
         if [[ $gen == prebuilt ]]; then lk_say "writing the boot entries again (moss boot sync)"; else lk_say "remaking the initramfs ($gen)"; fi
-        lk_remake "$gen" || { lk_err "remaking the initramfs failed: run it by hand before rebooting"; return 1; }
+        lk_remake "$gen" || { lk_err "remaking the initramfs failed: run it by hand before rebooting (or bs1-adopt --luks-off again)"; return 1; }
         # R: GRUB's menu without rd.luks.key.
         if [[ $fam == R ]]; then
             lk_r_grub && lk_r_mkconfig || { lk_err "writing GRUB's menu failed: run ${LK_R_MKCONFIG:-grub-mkconfig} by hand before rebooting"; return 1; }
         fi
+        lk_remade
+        rmdir "$LUKS_DIR" 2>/dev/null || true
     else
         lk_say "nothing to put back"
     fi

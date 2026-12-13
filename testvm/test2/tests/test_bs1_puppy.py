@@ -337,14 +337,19 @@ class AdoptCheck(Base):
         for tool in ("findmnt", "lsblk", "sfdisk", "blkid", "dpkg-query", "efibootmgr"):
             exe(self.bin / tool, "#!/bin/sh\n")
 
-    def check(self, running="sshd avahi-daemon"):
+    def test_a_former_name(self):
+        for conf, rc in (("SOURCE_HOST=a100 FORMER_NAMES=pup", 0), ("SOURCE_HOST=a100 FORMER_NAMES=", 1)):
+            r = self.check(conf=conf)
+            self.assertEqual(r.returncode, rc, r.stderr)
+
+    def check(self, running="sshd avahi-daemon", conf=""):
         t = self.t
-        lib = function(ADOPT, "puppy_check", [
-            ("/root/", f"{t}/root/"), ("/proc/sys/kernel/hostname", f"{t}/proc/hostname"),
-            ("/etc/hostname", f"{t}/etc/hostname"), ("/etc/ssh/", f"{t}/etc/ssh/"),
+        kernel = ("/proc/sys/kernel/hostname", f"{t}/proc/hostname")
+        lib = function(ADOPT, "host_name_ours", [kernel, ("/etc/hostname", f"{t}/etc/hostname")]) + function(ADOPT, "puppy_check", [
+            ("/root/", f"{t}/root/"), kernel, ("/etc/ssh/", f"{t}/etc/ssh/"),
             ("/etc/init.d/ssh", f"{t}/etc/init.d/ssh"), ("/etc/init.d/avahi-daemon", f"{t}/etc/init.d/avahi-daemon"),
             ("/sys/firmware/efi", f"{t}/nonexistent")])
-        script = (f'here="{self.here}"\nkeys="{self.here}/keys"\nSOURCE_HOST=pup\n'
+        script = (f'here="{self.here}"\nkeys="{self.here}/keys"\nSOURCE_HOST=pup\n{conf}\n'
                   f'PUPPY_START="{t}/etc/init.d/rc.firewall-backshot1"\nPUPPY_HOSTS_ALLOW="{t}/etc/hosts.allow"\n'
                   f'running() {{ [[ " {running} " == *" $1 "* ]]; }}\n{lib}\npuppy_check')
         return self.bash(script)

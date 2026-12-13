@@ -436,10 +436,10 @@ other keys. Boot the A100 from mybig512's rescue system (the other stick
 unplugged), then run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/nobara/Nobara-44-Desktop-2026-12-04.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It prints the plan, then ends with `BKO-NOBARA-INSTALL-OK`. Unplug mybig512

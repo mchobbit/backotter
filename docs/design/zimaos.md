@@ -817,14 +817,17 @@ REST server, and its stick starts first. What that changed:
   something has it, the guard names the mounts, unmounts them and stops all
   the same: a service of ZimaOS's could have read the keys. It also counts a
   mount only the kernel shows (`/sys/fs/ext4/DEV`), one in a container's
-  mount namespace. No read-only flag or lock is put on the drive.
+  mount namespace, and one that is gone again (the kernel's log); a boot that
+  failed it stays failed. No read-only flag or lock is put on the drive, but
+  no word of the driver mounts it on ZimaOS (`DRIVE` refuses there).
 - **The network repository**, as `bs1-backup` has it: README.md, "ZimaOS",
   "The repository". A half-made one is named and left on the server.
 - **ZimaOS's own NVRAM entry** is found by its label even where the firmware
   put its own "UEFI OS" entry for p1 ahead of it.
 - **`has_disk` on SATA**: where lsblk has no serial for a disk that says
   `ATA`, the driver compares the disk's own (SCSI page 0x80 in sysfs), whole.
-  A USB bridge's number is never taken.
+  A USB bridge's number is never taken. `internal_disk` (bs1-common), by
+  which the scripts on the machine find the disk, does the same.
 
 ## BackShot1 rehearsal (QEMU): PASS 2026-12-13 (cinqcent, rehearsal 5)
 
@@ -928,7 +931,8 @@ $D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
 ```
 
 If `g3.local` doesn't answer, try `BS1_HOST=192.168.68.185`. If that works,
-keep it for the run.
+keep it for the run. If `drive-guard` fails, stop: the keys on the stick count
+as read. It fails for the rest of that boot.
 
 **Step 4. Backup.** Here the switch is first written from ZimaOS, which has not
 been tried on g3.
@@ -938,6 +942,11 @@ $D --on g3 phase1-offline        # ends with RUN=zimaos-1.8.1-STAMP
 RUN=zimaos-1.8.1-STAMP           # the name it printed
 ls /home/m/backotter-work/backshot1-runs/$SER/$RUN/{repo-password,repo-url,PHASE1_OK}
 ```
+
+If the controller gets no whole copy, `phase1-offline` stops with the stick still
+up: `$D --on g3 save-run $RUN`, and once the `ls` is right, `reboot`, `wait-host`
+and `drive-guard` as in step 3. If ZimaOS is up and the `ls` fails, go to the
+stick first (`$D --on g3 to-stick --no-drive`), then `save-run`.
 
 A backup that fails may leave a half-made repository on Bigfoot. The log names
 its URL. Nothing here deletes it, and nor do you: report it to the user.
@@ -963,8 +972,9 @@ $D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
 
 **Stop and ask if:**
 - `drive-guard` fails, at any boot: the setting didn't hold, and the drive's
-  keys and passwords count as read. Don't try again in the same boot: it
-  passes once the drive is unmounted;
+  keys and passwords count as read;
+- the controller has no whole copy of the run, and `save-run` on the stick
+  fails too;
 - the disk isn't `sda` with that serial, or the image's hash differs;
 - TUXEDO's run's hashes differ;
 - the REST server refuses the login;

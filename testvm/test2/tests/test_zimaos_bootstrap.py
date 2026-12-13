@@ -875,19 +875,26 @@ class G3(unittest.TestCase):
         if dev is None:
             self.skipTest("no / in mountinfo")
         with tempfile.TemporaryDirectory() as d:
+            # As util-linux's: -l and -r exclude each other.
             Path(d, "lsblk").write_text(f"""#!/bin/sh
+case $1 in -*l*r*|-*r*l*) echo "lsblk: mutually exclusive arguments" >&2; exit 1 ;; esac
 case "$*" in
 *NAME,SERIAL*) printf 'sda BKOZIMATEST\\nsdb BKOSTICK\\n' ;;
 *NAME,LABEL*) printf 'sdb \\nsdb2 ESP\\nsdb4 bs1-g3test\\n' ;;
 *MAJ:MIN,NAME*) printf '250:1 sdb\\n%s sdb4\\n' "${{DEV4:-250:5}}" ;;
 esac
 """)
-            Path(d, "journalctl").write_text("#!/bin/sh\necho 'EXT4-fs (sda7): mounted filesystem x'\n[ -z \"${WAS:-}\" ] || echo 'EXT4-fs (sdb4): mounted filesystem y r/w'\n")
-            for n in ("lsblk", "journalctl"):
+            log = "[ -n \"${NOLOG:-}\" ] || echo '%sEXT4-fs (sda7): mounted filesystem x'\n[ \"${WAS:-}\" != %s ] || echo '%sEXT4-fs (sdb4): mounted filesystem y r/w'\n"
+            Path(d, "journalctl").write_text("#!/bin/sh\n" + log % ("", "journal", ""))
+            Path(d, "dmesg").write_text("#!/bin/sh\n" + log % ("[    1.5] ", "dmesg", "[   12.25] "))
+            for n in ("lsblk", "journalctl", "dmesg"):
                 Path(d, n).chmod(0o755)
             f = Path(d, "m.txt")
             for env, serial, bad in (({}, "BKOSTICK", []), ({"DEV4": dev}, "BKOSTICK", ["the drive with the keys", "no partition of the stick"]),
-                                     ({"WAS": "1"}, "BKOSTICK", ["the drive with the keys"]), ({}, "OTHER", ["ZimaOS sees the stick"])):
+                                     ({"WAS": "journal"}, "BKOSTICK", ["the drive with the keys"]), ({"WAS": "dmesg"}, "BKOSTICK", ["the drive with the keys"]),
+                                     # No kernel log, or no look: nothing is known.
+                                     ({"NOLOG": "1"}, "BKOSTICK", ["the drive with the keys"]),
+                                     ({}, "OTHER", ["ZimaOS sees the stick", "the drive with the keys", "no partition of the stick"])):
                 e = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], **env)
                 r = subprocess.run(["sh", "-s", "--", serial, "bs1-g3test"], input=heredoc("G3_MOUNTS"), capture_output=True, text=True, timeout=60, env=e)
                 f.write_text(r.stdout + r.stdout)      # two looks
@@ -901,7 +908,24 @@ esac
             # Nothing read (no SSH): no pass.
             f.write_text("")
             v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
-            self.assertIn("FAIL boot: ZimaOS sees the stick", v.stdout)
+            self.assertEqual(len(re.findall("(?m)^FAIL ", v.stdout)), 3, v.stdout)
+            # No mountinfo read, or none of the stick's devices looked for.
+            for scanned in ("SCANNED 0 5", "SCANNED 900 0", ""):
+                f.write_text(f"UPTIME 130\nSTICK sdb\nDRIVE sdb4\n{scanned}\nKLOG 2\n")
+                v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
+                self.assertEqual(re.findall("(?m)^FAIL (.{30})", v.stdout), ["boot: ZimaOS has no partition of"[:30]], v.stdout)
+
+    def test_lsblk_options(self):
+        # util-linux's lsblk refuses -l with -r; so does the real one here.
+        for text in (QTEXT, (QEMU.parent / "zimaos-restore-qemu.sh").read_text(), (QEMU.parent / "zimaos-bootstrap.sh").read_text()):
+            words = re.findall(r"\blsblk((?: -[A-Za-z]+)+)", text)
+            self.assertTrue(words)
+            for w in words:
+                self.assertFalse("l" in w and "r" in w, w)
+        if shutil.which("lsblk"):
+            for opts in set(re.findall(r"lsblk (-ln?p?o) ", QTEXT)):
+                r = subprocess.run(["lsblk", opts, "NAME"], capture_output=True, text=True, timeout=30)
+                self.assertNotIn("mutually exclusive", r.stderr)
 
     def test_grub_seen_leaving(self):
         msg = b"BackShot1: leaving the stick for the internal disk. Press Esc for the rescue\r\n system."

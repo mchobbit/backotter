@@ -393,30 +393,38 @@ EOS
 # partition labelled $2 (DRIVE), by kernel name; each mount of any of it in
 # any process's mount namespace, by device number (MOUNTED NAME TARGET FSTYPE
 # OPTIONS); what this boot's kernel said of its file systems (KERNEL ...: an
-# ext4 mount that is gone again still shows there).
+# ext4 mount that is gone again still shows there).  And that it looked at
+# all: SCANNED, the mountinfo lines read and the stick's devices looked for;
+# KLOG, the kernel log's ext4 mounts, ZimaOS's own p7 and p8 among them.
 G3_MOUNTS=$(cat <<'EOS'
 d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2 == s { print $1 }')
 p=
-[ -z "$d" ] || p=$(lsblk -lnro NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
+[ -z "$d" ] || p=$(lsblk -lno NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
 echo "UPTIME $(cut -d. -f1 /proc/uptime)"
 echo "STICK ${d:-none}"
 echo "DRIVE ${p:-none}"
 [ -n "$d" ] || exit 0
-devs=$(lsblk -lnro MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
+devs=$(lsblk -lno MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
 cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" '
     BEGIN { n = split(devs, w, " "); for (i = 1; i < n; i += 2) dev[w[i]] = w[i + 1] }
-    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }' | sort -u
-{ journalctl -k -b --no-pager -o cat 2>/dev/null || dmesg; } | grep -E "fs \($d[0-9]*\)" | sed 's/^/KERNEL /'
+    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }
+    END { print "SCANNED " NR " " int(n / 2) }' | sort -u
+k=$({ journalctl -k -b --no-pager -o cat; dmesg; } 2>/dev/null | sed 's/^\[[^]]*\] *//')
+echo "KLOG $(printf '%s\n' "$k" | grep -c 'EXT4-fs ([^)]*): mounted')"
+printf '%s\n' "$k" | grep -E "fs \($d[0-9]*\)" | sort -u | sed 's/^/KERNEL /'
 EOS
 )
 # g3_verdict NAME FILE: FILE (G3_MOUNTS's output, once or more) held to what
-# g3 needs: a drive with keys that ZimaOS can read is a FAIL.
+# g3 needs: a drive with keys that ZimaOS can read is a FAIL, and so is a
+# look that read no kernel log or no mounts.
 g3_verdict() {
-    local n=$1 f=$2 p
+    local n=$1 f=$2 p k s
     p=$(sed -n 's/^DRIVE //p' "$f" | tail -n 1)
+    k=$(sed -n 's/^KLOG //p' "$f" | tail -n 1)
+    s=$(sed -n 's/^SCANNED //p' "$f" | tail -n 1)
     check "$n: ZimaOS sees the stick ($STICK_SERIAL) and its partition $BIG (${p:-unread})" bash -c '[[ $1 =~ ^sd[a-z]+4$ ]] && ! grep -qE "^(STICK|DRIVE) none" "$2"' bash "$p" "$f"
-    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it" bash -c '! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f"
-    check "$n: ZimaOS has no partition of the stick mounted" bash -c '[[ -s $1 ]] && ! grep -q "^MOUNTED " "$1"' bash "$f"
+    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it (${k:-0} ext4 mounts in its log)" bash -c '[[ $3 -gt 0 ]] && ! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f" "${k:-0}"
+    check "$n: ZimaOS has no partition of the stick mounted (mounts read, the stick's devices: ${s:-none})" bash -c '[[ $2 =~ ^[1-9][0-9]*\ ([2-9]|[1-9][0-9]+)$ ]] && ! grep -q "^MOUNTED " "$1"' bash "$f" "$s"
     grep '^MOUNTED ' "$f" | sort -u | sed 's/^/    /' || true
 }
 # g3_left CONSOLE: how many times the stick's GRUB said there that it leaves
@@ -493,7 +501,7 @@ set -euo pipefail
 t=$(cd "$(dirname "$0")" && pwd)
 bash "$t/bs1-stick-switch" internal
 d=$(lsblk -dnro NAME,SERIAL | awk -v s="$1" '$2 == s { print $1 }')
-esp=$(lsblk -lnpro NAME,FSTYPE,LABEL "/dev/$d" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
+esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$d" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
 [[ -b $esp ]] || { echo "no ESP on the stick (${d:-none})" >&2; exit 1; }
 python3 -I -B "$t/sysprep.py" "$t/bs1-efi" "$esp"
 EOS

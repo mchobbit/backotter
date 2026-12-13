@@ -1172,11 +1172,11 @@ class G3(unittest.TestCase):
     def test_steps(self):
         run = qfn("g3_run")
         steps = re.findall(r"(?m)^\s*(?:if )?(bs1_step|bs1_wait_host|drv) (g\d\d)-([a-z0-9-]+)(?: ([a-z0-9-]+))?", run)
-        self.assertEqual([s for _, s, _, _ in steps], [f"g{n:02}" for n in range(1, 22)])
+        self.assertEqual([s for _, s, _, _ in steps], [f"g{n:02}" for n in range(1, 24)])
         self.assertEqual([w or n for _, _, n, w in steps], [
             "drive-guard", "to-stick", "stage", "reboot", "wait-host", "drive-guard", "phase1-offline",
             "stage", "reboot", "wait-host", "phase1-offline",
-            "to-stick", "plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check", "cycle-offline", "to-stick"])
+            "to-stick", "plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check", "cycle-offline", "to-stick", "reboot", "wait-host"])
         drv = DRIVER.read_text()
         for _, _, n, w in steps:
             self.assertRegex(drv, rf"(?m)^{re.escape(w or n)}\)$")
@@ -1186,13 +1186,46 @@ class G3(unittest.TestCase):
                 self.assertRegex(line, r"\|\| return 0$" if not re.search(r" g1[89]-", line) else r"\|\| true$")
         # Every ZimaOS boot is watched: one g3_boot for each way back there.
         self.assertEqual(re.findall(r"(?m)^    g3_boot (\S+)$", run),
-                         ["g3-zimaos1", "g3-zimaos2", "g3-zimaos3", "g3-source", "g3-restarted", "g3-round1", "g3-round2"])
+                         ["g3-zimaos1", "g3-zimaos2", "g3-zimaos3", "g3-source", "g3-restarted", "g3-round1", "g3-round2", "g3-guard"])
+        # The guard's word in each log it is in; and its own test after the
+        # last watched boot's verdict (it mounts partition 4).
+        self.assertEqual(re.findall(r"(?m)^    g3_guarded (\d) (\S+)\.log", run),
+                         [("1", "g01-drive-guard"), ("1", "g06-drive-guard"), ("3", "g11-phase1-offline"), ("1", "g18-drive-guard"),
+                          ("1", "g19-boot-check"), ("2", "g20-cycle-offline")])
+        self.assertTrue(run.rstrip("}\n").endswith("g3_boot g3-guard\n    g3_guard_mounted"), run[-200:])
+        self.assertLess(run.index("g3_sentinel end"), run.index('g3_drive_secrets "$run"'))
         # The wrong password first, then the right one; the sentinel twice.
         at = [run.index(x) for x in ("g3_password wrong-password", "g07-phase1-wrong", "g3_password password", "g11-phase1-offline phase1-offline",
                                      "g3_saved ", "g3_restart;", "g3_sentinel round1", "g3_sentinel end")]
         self.assertEqual(at, sorted(at))
         # The refusal's words are bs1-common's.
         self.assertIn("refused the login of %s for %s (HTTP %d)", (QEMU.parent / "backshot1" / "bs1-common").read_text())
+
+    def test_guarded(self):
+        ok = "01:02:03 nothing has the drive (/dev/sdb4) mounted, zimaos-local-storage.service active for 61 s\n"
+        none = "01:02:03 nothing here is labelled bs1-g3test: the drive isn't plugged in, or can't be read\n01:02:03 DRIVE GUARD OK\n"
+        self.assertIn('say "nothing has the drive ($devs) mounted, ', (QEMU.parent / "backshot1" / "bs1-zimaos").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            for text, n, good in ((ok, 1, True), (none, 1, False), (ok + ok, 2, True), (ok, 2, False), ("", 1, False)):
+                Path(d, "x.log").write_text(text)
+                r = self.sh(CHECK + qfn("g3_guarded") + f"\ng3_guarded {n} x.log", env=dict(BS1=d, BIG="bs1-g3test"))
+                self.assertEqual(r.stdout.startswith("ok "), good, (text, n, r.stdout, r.stderr))
+
+    def test_guard_mounted(self):
+        seen = ("!!!! ZimaOS HAS THE DRIVE bs1-g3test MOUNTED: its services can read ...\n"
+                "!!!!   /dev/sdb4 /run/bko-g3-mounted ro,noload\n!!!! unmounted /run/bko-g3-mounted\n")
+        again = "!!!! the drive bs1-g3test isn't mounted now, but: this boot has failed the guard already\n"
+        fn = (CHECK + 'on() { echo "$2" >>"$D/on"; case $2 in mkdir*) [[ $MOUNT == ok ]] ;; *) [[ $GONE == yes ]] ;; esac; }\n'
+              'drv() { if [[ $1 == g24* ]]; then printf %s "$SEEN" >"$BS1/$1.log"; return $RC1; else printf %s "$AGAIN" >"$BS1/$1.log"; return $RC2; fi; }\n'
+              + qfn("g3_guard_mounted") + '\ng3_guard_mounted; echo "fails=${#fails[@]}"')
+        good = dict(MOUNT="ok", GONE="yes", SEEN=seen, AGAIN=again, RC1="1", RC2="1")
+        for change, n in (({}, 0), (dict(MOUNT="no"), 1), (dict(RC1="0"), 1), (dict(RC2="0"), 1), (dict(GONE="no"), 1),
+                          (dict(SEEN="ssh: timed out\n"), 1), (dict(AGAIN=""), 1)):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.sh(fn, env={**good, "D": d, "BS1": d, "BIG": "bs1-g3test", **change})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.count("FAIL"), n, (change, r.stdout))
+                self.assertIn("mount -t ext4 -o ro,noload LABEL=bs1-g3test /run/bko-g3-mounted", Path(d, "on").read_text())
 
     def setup(self, d):
         """bs1_setup and g3_setup in D, over a fake ssh; returns BS1."""
@@ -1299,7 +1332,7 @@ class G3(unittest.TestCase):
             (w / "rest/password").write_text("restpw")
             (w / "bs1/keys/rest-password").write_text("restpw")
             (w / "bs1/saved/S/R/repo-password").write_text("runpw")
-            fn = CHECK + qfn("g3_secrets") + "\ng3_secrets"
+            fn = CHECK + qfn("g3_secret_list") + "\n" + qfn("g3_secrets") + "\ng3_secrets"
             env = dict(W=d, REST=d + "/rest", BS1=d + "/bs1")
             (w / "bs1/a.log").write_text("bs1 says nothing")
             self.assertTrue(self.sh(fn, env=env).stdout.startswith("ok "), "clean")
@@ -1309,7 +1342,33 @@ class G3(unittest.TestCase):
                 out = self.sh(fn, env=env).stdout
                 self.assertTrue(out.startswith("FAIL ") and "b.log" in out, out)
                 self.assertNotIn("restpw", out)
+            (w / "bs1/b.log").unlink()
+            # The controller's copy of the record too, but for its password file.
+            (w / "bs1/saved/S/R/phase1.log").write_text("-p runpw")
+            out = self.sh(fn, env=env).stdout
+            self.assertTrue(out.startswith("FAIL ") and "saved/S/R/phase1.log" in out, out)
         self.assertIn("g3_rest_stop; g3_secrets;", QTEXT)
+
+    def test_drive_secrets(self):
+        fn = (CHECK + 'g3_on_drive() { d=$W/drive bash -c "$1"; }\n' + qfn("g3_secret_list") + "\n" + qfn("g3_drive_secrets")
+              + "\ng3_drive_secrets zimaos-1")
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            run = w / "drive/backshot1/runs/zimaos-1"
+            for p in (w / "rest", w / "bs1/saved/S/zimaos-1", run / "restores/1"):
+                p.mkdir(parents=True)
+            (w / "rest/password").write_text("restpw")
+            for p in (w / "bs1/saved/S/zimaos-1", run):
+                (p / "repo-password").write_text("runpw")
+            env = dict(W=d, REST=d + "/rest", BS1=d + "/bs1")
+            r = self.sh(fn, env=env)
+            self.assertTrue(r.stdout.startswith("ok "), r.stdout + r.stderr)
+            (run / "restores/1/load.log").write_text("x restpw")
+            r = self.sh(fn, env=env)
+            self.assertTrue(r.stdout.startswith("FAIL ") and "restores/1/load.log" in r.stdout, r.stdout + r.stderr)
+            self.assertNotIn("restpw", r.stdout)
+            shutil.rmtree(run)      # not read: no pass
+            self.assertTrue(self.sh(fn, env=env).stdout.startswith("FAIL "))
 
     def test_plain_restart(self):
         on = """on() { case "$1 $2" in

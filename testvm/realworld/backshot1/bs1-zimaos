@@ -11,7 +11,8 @@
 #
 #   bs1-zimaos drive-guard       on ZimaOS (pushed): nothing has the drive
 #                                mounted, the automounter's time given; one
-#                                that is gets unmounted, and exit 1 even so
+#                                that is or was gets unmounted, and exit 1
+#                                even so, for the rest of the boot
 #   bs1-zimaos live              on ZimaOS (pushed; no drive): the gate, and
 #                                the live record (LIVE lines) on stdout
 #   bs1-zimaos backup [--preflight]
@@ -118,8 +119,9 @@ EFIVARS=/sys/firmware/efi/efivars
 ZIMAOS_STORAGE=zimaos-local-storage.service
 ZIMAOS_STORAGE_CONF=/etc/casaos/local-storage.conf
 ZIMAOS_UPTIME=/proc/uptime
-# drive_guard's times, in seconds (see there).
+# drive_guard's times, in seconds, and its mark that this boot failed it.
 GUARD_AGE=60 GUARD_WAIT=300
+GUARD_SEEN=/run/bs1-drive-seen
 ZIMAOS_WAIT=${BS1_ZIMAOS_WAIT:-600}
 ZIMAOS_LIVE_AGE=${BS1_ZIMAOS_LIVE_AGE:-7200}
 LIVE='' ZOUT=''
@@ -261,6 +263,22 @@ drive_live() {
     done
     return 1
 }
+# drive_was_mounted DEV...: why this boot can't pass any more though nothing
+# has the drive (DEVs) mounted now, or false: the guard found a mount before
+# (GUARD_SEEN), or the kernel's log has one, gone again before the guard
+# looked.  That log (the journal's and dmesg's) has the mounts of ZimaOS's own
+# ext4 partitions, p7 and p8: without any, it isn't this whole boot's, and
+# says nothing.
+drive_was_mounted() {
+    local log d l
+    [[ ! -e $GUARD_SEEN ]] || { echo "this boot has failed the guard already: ZimaOS had it mounted"; return 0; }
+    log=$({ journalctl -k -b -o cat --no-pager; dmesg; } 2>/dev/null)
+    grep -q 'EXT4-fs ([^)]*): mounted' <<<"$log" || { echo "the kernel's log has no ext4 mount, not even ZimaOS's own: whether the drive was mounted isn't known"; return 0; }
+    for d; do
+        if l=$(grep -m 1 -iE "(EXT4-fs|XFS) \(${d##*/}\): (un)?mount" <<<"$log"); then echo "this boot's kernel had it mounted: $l"; return 0; fi
+    done
+    return 1
+}
 # storage_age: how long ZIMAOS_STORAGE, the automounter, has been active, in
 # seconds, or nothing and false while it isn't.
 storage_age() {
@@ -275,7 +293,8 @@ storage_age() {
 # mounted, its automounter given the time to do it; else false, having said
 # loudly which mounts there were and unmounted what plain umount would: a
 # drive with keys that ZimaOS could read is a failure of the seed's
-# protection, not a warning, also once unmounted.
+# protection, not a warning, also once unmounted, and for the rest of this
+# boot (drive_was_mounted).
 # The time: the check counts once ZIMAOS_STORAGE has been active GUARD_AGE
 # seconds, and a mount seen before that counts at once.  In the 2026-12-13
 # rehearsal (its automounter on) the stick's partitions were mounted already
@@ -284,27 +303,41 @@ storage_age() {
 # kernel's start: a minute is several times that, for a slower machine and
 # stick.
 # The service must get there within GUARD_WAIT seconds (wait-host returns as
-# soon as sshd answers), or nothing is known, which is false too.
+# soon as sshd answers), or nothing is known, which is false too.  So is a
+# drive that isn't found by then where it is the stick's own (STICK_SWITCH),
+# which is always plugged in.
 drive_guard() {
-    local age='' m end=$((SECONDS + GUARD_WAIT + GUARD_AGE)) n
+    local age='' m w devs end=$((SECONDS + GUARD_WAIT + GUARD_AGE)) n
     say "the drive ($BACKUP_LABEL) mustn't be mounted here: watching until $ZIMAOS_STORAGE has been active for $GUARD_AGE s (USBAutoMount: $(usb_automount))"
     while :; do
         m=$(drive_mounts)
         if [[ -n $m ]] || drive_live; then break; fi
         if age=$(storage_age) && ((age >= GUARD_AGE)); then
-            if [[ -z $(drive_devs) ]]; then
+            devs=$(drive_devs | paste -sd ' ' -)
+            if [[ -n $devs ]]; then
+                # shellcheck disable=SC2086  # one word each
+                if w=$(drive_was_mounted $devs); then
+                    say "!!!! the drive $BACKUP_LABEL isn't mounted now, but: $w (USBAutoMount: $(usb_automount))"
+                    return 1
+                fi
+                say "nothing has the drive ($devs) mounted, $ZIMAOS_STORAGE active for $age s"
+                return 0
+            elif [[ -z ${STICK_SWITCH:-} ]]; then
                 say "nothing here is labelled $BACKUP_LABEL: the drive isn't plugged in, or can't be read"
-            else
-                say "nothing has the drive ($(drive_devs | paste -sd ' ' -)) mounted, $ZIMAOS_STORAGE active for $age s"
+                return 0
             fi
-            return 0
         fi
         if ((SECONDS >= end)); then
+            if [[ -n $age ]] && ((age >= GUARD_AGE)); then
+                say "nothing here is labelled $BACKUP_LABEL, and the drive is the stick's own, always plugged in: whether ZimaOS mounts it isn't known"
+                return 1
+            fi
             say "$ZIMAOS_STORAGE hasn't been active for $GUARD_AGE s after $((GUARD_WAIT + GUARD_AGE)) s of waiting (active for: ${age:-not active}): whether ZimaOS mounts the drive isn't known"
             return 1
         fi
         sleep 2
     done
+    : >"$GUARD_SEEN" || true
     say "!!!! ZimaOS HAS THE DRIVE $BACKUP_LABEL MOUNTED: its services can read the drive's keys/ and runs' passwords (USBAutoMount: $(usb_automount)):"
     if [[ -n $m ]]; then printf '%s\n' "$m" | sed 's/^/!!!!   /' | tee -a "$LOG"; else say "!!!!   in a mount namespace of its own (no mount of it here)"; fi
     # Its mounts are shared and bound: taking one away may take others.

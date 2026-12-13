@@ -375,7 +375,9 @@ esac
 # from the partition's first bytes, and the A100's drive, a hybrid ISO whose
 # fourth partition was mybig512's XFS, came up as iso9660, read-only, with the
 # ISO's files (2026-12-12).
-DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# Never on ZimaOS, whose services, run as root, could read the drive's keys
+# and passwords: refused there for every word, before it is looked for.
+DRIVE="[ \"\$(. /etc/os-release 2>/dev/null; echo \"\$ID\")\" != zimaos ] || { echo \"backshot1: this is ZimaOS, which must not mount the drive (its keys): to-stick --no-drive first, then this again\" >&2; exit 1; }; d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted
@@ -855,11 +857,11 @@ on_stick_drive() {
     return "$rc"
 }
 # Each remote step's bound, in seconds: drive-guard waits up to 360 s for
-# ZimaOS's automounter; live up to 600 s for mark-good and 300 s for the boot
-# to settle; boot-check the same and more; backup and verify-disk read the
-# whole disk and the repository.
+# ZimaOS's automounter; live as long for that, up to 600 s for mark-good and
+# 300 s for the boot to settle; boot-check the same and more; backup and
+# verify-disk read the whole disk and the repository.
 ZIMAOS_GUARD_TIMEOUT=${BS1_ZIMAOS_GUARD_TIMEOUT:-480}
-ZIMAOS_LIVE_TIMEOUT=${BS1_ZIMAOS_LIVE_TIMEOUT:-1200}
+ZIMAOS_LIVE_TIMEOUT=${BS1_ZIMAOS_LIVE_TIMEOUT:-1800}
 ZIMAOS_BOOT_TIMEOUT=${BS1_ZIMAOS_BOOT_TIMEOUT:-1800}
 ZIMAOS_BACKUP_TIMEOUT=${BS1_ZIMAOS_BACKUP_TIMEOUT:-14400}
 ZIMAOS_VERIFY_TIMEOUT=${BS1_ZIMAOS_VERIFY_TIMEOUT:-7200}
@@ -1411,11 +1413,15 @@ phase1-offline)
     run=$(sed -n 's/^RUN=//p' "$ZSTATE/backup.out" | tail -n 1)
     [[ -n $run ]] || die "bs1-zimaos backup printed no RUN="
     # Now, while the drive is on the stick: a network run's password is on it
-    # alone.  A run whose repository is on the drive needs no copy, which is
-    # only said where the conf names a network one.
+    # alone, so no restart into ZimaOS without a whole copy here.  A run whose
+    # repository is on the drive needs none (save_run says so and passes); but
+    # where the conf names a network one, that is a drive staged before it did.
     quiet=quiet
     [[ -z ${BACKUP_REPO:-} ]] || quiet=
-    keep_run "$run" "$quiet"
+    if ! ( save_run "$run" "$quiet" ) ||
+        [[ -n ${BACKUP_REPO:-} && $(cat "$SAVED/$run/repo-url" 2>/dev/null) != "${BACKUP_REPO%/}/$run" ]]; then
+        die "the backup $run passed, but this controller has no whole copy of its record${BACKUP_REPO:+ with its repository at ${BACKUP_REPO%/}/$run}: not restarted, the stick is still up.  Once \"backshot1 save-run $run\" passes: reboot, wait-host, drive-guard"
+    fi
     echo "--- back to ZimaOS (BootNext)"
     "$0" reboot </dev/null || die "the backup $run passed, but the stick wasn't restarted (above)"
     zimaos_wait_host || die "the backup $run passed, but ZimaOS didn't come back, or has the drive mounted (above)"

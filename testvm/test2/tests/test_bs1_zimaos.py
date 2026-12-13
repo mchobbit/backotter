@@ -418,10 +418,13 @@ class StorageSeed(M.Base):
 class Guard(M.Base):
     """drive_guard: the drive isn't mounted on ZimaOS, once its automounter
     has had its time.  T/mounts: findmnt's lines; T/age: the service's
-    age, a line for each poll."""
+    age, a line for each poll.  klog, dmesg: the kernel's log by each."""
+
+    OWN = "EXT4-fs (nvme0n1p8): mounted filesystem 1f r/w with ordered data mode. Quota mode: none."
+    WAS = OWN + "\nEXT4-fs (sda4): mounted filesystem 2e r/w with ordered data mode. Quota mode: none.\nEXT4-fs (sda4): unmounting filesystem 2e."
 
     def guard(self, mounts="", ages="90", busy="", devs="/dev/sda4", live=False, wait=300, conf=SAMPLE.replace("AutoMount=", "AutoMount=False"),
-              appear=""):
+              appear="", klog=OWN, dmesg="", switch="yes"):
         t = self.t
         (t / "mounts").write_text(mounts)
         (t / "ages").write_text(ages)
@@ -444,6 +447,9 @@ is-active) [ "$a" != - ] && echo active || echo activating; [ "$a" != - ] ;;
 show) echo $(( (1000 - a) * 1000000 )) ;;
 esac
 """)
+        for tool, text in (("journalctl", klog), ("dmesg", dmesg)):
+            (t / tool).write_text(text + "\n" if text else "")
+            M.exe(self.bin / tool, f"#!/bin/sh\ncat {t}/{tool}\n")
         # Each wait: the next age, and perhaps a mount.
         M.exe(self.bin / "sleep", f"""#!/bin/sh
 echo "sleep $*" >>{t}/sleeps
@@ -451,9 +457,9 @@ echo "sleep $*" >>{t}/sleeps
 [ -z "{appear}" ] || printf '%s\\n' "{appear}" >>{t}/mounts
 """)
         r = self.bash(f"set +e  # as bs1-common\nLOG=/dev/null BACKUP_LABEL=bs1-g3 DISK_SYS={t}/sys ZIMAOS_UPTIME={t}/uptime "
-                      f"ZIMAOS_STORAGE=zimaos-local-storage.service ZIMAOS_STORAGE_CONF={t}/conf GUARD_AGE=60 GUARD_WAIT={wait}\n"
+                      f"ZIMAOS_STORAGE=zimaos-local-storage.service ZIMAOS_STORAGE_CONF={t}/conf GUARD_AGE=60 GUARD_WAIT={wait} GUARD_SEEN={t}/seen STICK_SWITCH={switch}\n"
                       "say() { echo \"$*\"; }\n"
-                      + zfuncs("usb_automount", "drive_devs", "drive_mounts", "drive_live", "storage_age", "drive_guard")
+                      + zfuncs("usb_automount", "drive_devs", "drive_mounts", "drive_live", "drive_was_mounted", "storage_age", "drive_guard")
                       + "drive_guard; echo rc=$?")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
@@ -508,9 +514,34 @@ echo "sleep $*" >>{t}/sleeps
         self.assertIn("rc=1", out)
 
     def test_no_drive_here(self):
-        out = self.guard(devs="")
+        out = self.guard(devs="", switch="")
         self.assertIn("nothing here is labelled bs1-g3", out)
         self.assertIn("rc=0", out)
+        # The stick's own partition is always there: not found, not known.
+        out = self.guard(devs="", wait=-60)
+        self.assertIn("nothing here is labelled bs1-g3, and the drive is the stick's own", out)
+        self.assertIn("rc=1", out)
+
+    def test_the_boot_stays_failed(self):
+        self.assertIn("rc=1", self.guard(mounts="/dev/sda4 /media/bs1-g3 rw\n"))
+        self.assertEqual(self.lines("mounts"), [])
+        out = self.guard()
+        self.assertIn("isn't mounted now, but: this boot has failed the guard already", out)
+        self.assertIn("rc=1", out)
+
+    def test_a_mount_gone_before_the_first_look(self):
+        for kw in (dict(klog=self.WAS), dict(dmesg="\n".join("[   12.3] " + l for l in self.WAS.splitlines())), dict(klog="", dmesg=self.WAS)):
+            out = self.guard(**kw)
+            self.assertIn("this boot's kernel had it mounted: ", out, kw)
+            self.assertIn("rc=1", out)
+        # Another partition's is none of it.
+        self.assertIn("rc=0", self.guard(klog=self.WAS.replace("sda4", "sda40")))
+
+    def test_no_kernel_log_is_no_answer(self):
+        for klog in ("", "Linux version 6.12"):
+            out = self.guard(klog=klog)
+            self.assertIn("whether the drive was mounted isn't known", out)
+            self.assertIn("rc=1", out)
 
     def test_in_the_words(self):
         text = Z.read_text()
@@ -634,6 +665,40 @@ if [ -n "$3" ]; then sed -n "s|^$3 ||p" {self.t}/serials; else sed 's|^[^ ]* ||'
                    dict(page=s, vendor="JMicron "), dict(page=s, lsblk="OTHER")):
             self.disk("sda", **kw)
             self.assertEqual(self.has(), "rc=96\n", kw)
+
+    def internal(self, body="internal_disk"):
+        """bs1-common's, on the same made-up /sys."""
+        M.exe(self.bin / "lsblk", f"""#!/bin/sh
+case "$1 $2" in
+"-dnro NAME,SERIAL") sed 's|^/dev/||' {self.t}/serials ;;
+"-dno SERIAL") sed -n "s|^$3 ||p" {self.t}/serials ;;
+*) exit 9 ;;
+esac
+""")
+        fn = M.function(COMMON, "internal_disk").replace("/sys/block", f"{self.t}/sys/block")
+        r = self.bash(f"set +e  # as bs1-common\nINTERNAL_SERIAL={self.SERIAL}\n" + fn + body + "; echo rc=$?")
+        self.assertEqual(r.stderr, "")
+        shutil.rmtree(self.t / "sys")
+        (self.t / "serials").unlink()
+        return r.stdout
+
+    def test_internal_disk(self):
+        s = self.SERIAL.encode()
+        self.disk("sda", s.rjust(20), lsblk=self.SERIAL)
+        self.assertEqual(self.internal(), "sda\nrc=0\n")
+        for page in (s.rjust(20), s.ljust(20)):
+            self.disk("sda", b"FC012A3B5455B", "SanDisk ")
+            self.disk("sdb", page)
+            self.disk("sdc", b"OTHER")
+            self.assertEqual(self.internal(), "sdb\nrc=0\n", page)
+        for kw in (dict(page=s + b"1"), dict(page=s[:-1]), dict(page=s + b"\0"), dict(page=b"X\n" + s), dict(page=b""), dict(page=None),
+                   dict(page=s, vendor="JMicron "), dict(page=s, lsblk="OTHER")):
+            self.disk("sda", **kw)
+            self.assertEqual(self.internal(), "rc=1\n", kw)
+        # Two of them: no single disk.
+        self.disk("sda", s)
+        self.disk("sdb", s)
+        self.assertEqual(self.internal(), "rc=1\n")
 
 
 GPT_FIELDS = ("Partition GUID code", "Partition unique GUID", "First sector", "Last sector", "Partition name")
@@ -1357,19 +1422,34 @@ class Restarts(Faked):
         saved.rmdir()
         rec = self.t / "record"
         (rec / "baseline").mkdir(parents=True)
-        for f, v in (("repo-password", "x"), ("repo-url", "rest:u\n"), ("layout.json", "{}"), ("baseline/manifest.tsv", "m\n"),
+        for f, v in (("repo-password", "x"), ("repo-url", f"rest:http://bs1@192.0.2.1:8432/bs1/{RUN}\n"), ("layout.json", "{}"), ("baseline/manifest.tsv", "m\n"),
                      ("baseline/unlock.txt", "none\n"), ("PHASE1_OK", hashlib.sha256(b"{}").hexdigest() + "\n")):
             (rec / f).write_text(v)
         r, log = self.run_it("phase1-offline")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.steps(log)[-7:], ["rescue save-run", "rescue switch internal", "rescue reboot", "sleep 30", *self.GUARD])
         self.assertEqual((saved / "repo-password").read_text(), "x")
-        # A copy that fails is said loudly; the backup stands.
-        shutil.rmtree(saved)
-        (rec / "PHASE1_OK").write_text("0\n")
-        r, log = self.run_it("phase1-offline")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"Do: backshot1 save-run {RUN}", r.stderr)
+        # No whole copy here, no restart: one refused, one of another
+        # repository, and none made (the drive, staged before BACKUP_REPO,
+        # has the repository: save-run's 95).
+
+        def wrong():
+            (rec / "PHASE1_OK").write_text("0\n")
+
+        def elsewhere():
+            (rec / "PHASE1_OK").write_text(hashlib.sha256(b"{}").hexdigest() + "\n")
+            (rec / "repo-url").write_text(f"rest:http://bs1@192.0.2.1:8432/other/{RUN}\n")
+        for change in (wrong, elsewhere, lambda: shutil.rmtree(rec)):
+            shutil.rmtree(saved, ignore_errors=True)
+            change()
+            for f in ("log", "host-down"):
+                (self.t / f).unlink(missing_ok=True)
+            (self.t / "rescue-down").touch()
+            r, log = self.run_it("phase1-offline")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertEqual(self.steps(log)[-1], "rescue save-run")
+            self.assertIn(f"the backup {RUN} passed, but this controller has no whole copy", r.stderr)
+            self.assertNotIn("back to ZimaOS", r.stdout)
 
     def test_phase1_offline_the_drive_mounted_afterwards(self):
         self.switch("")

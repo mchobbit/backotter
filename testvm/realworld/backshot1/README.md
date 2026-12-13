@@ -2229,16 +2229,18 @@ of the rehearsal, with the automounter on, its mounts were there by the end
 of startup, about 15 s after the kernel's start). It waits up to 6 minutes
 for that. A mount is a failure, not a warning: it names each one, unmounts
 what a plain `umount` will, and stops either way. After such a stop the keys on
-the drive count as read. `live` and `boot-check` check the same, and
-`phase1-offline` and `cycle-offline` run `drive-guard` after their
-`wait-host`. Run it yourself after any other `wait-host`. A second try in the
-same boot passes once the drive is unmounted: that says nothing about the
-setting, so don't go on from it.
+the drive count as read, and it fails for the rest of that boot: it keeps a
+mark (`/run/bs1-drive-seen`), and it reads the kernel's log of the boot, where a
+mount that came and went before it looked shows too (a log without
+even ZimaOS's own ext4 mounts is a failure). Where the drive is on the stick
+(`STICK_SWITCH=yes`), not finding it is one as well. `live` and `boot-check`
+check the same, and `phase1-offline` and `cycle-offline` run `drive-guard`
+after their `wait-host`. Run it yourself after any other `wait-host`.
 
 While ZimaOS is up, use only its own words, `to-stick --no-drive`, `reboot` and
 `wait-host`. `stage` without `--rescue`, `list`, `plan`,
-`save-run` and the like mount the drive where they run: use those with the stick
-up.
+`save-run` and the like mount the drive where they run, so on ZimaOS they stop
+("this is ZimaOS, which must not mount the drive"): use those with the stick up.
 
 **Staging.** ZimaOS mustn't stage the drive either. `backshot1 stage
 --rescue TOOLS_DIR` stages it through the stick (`sudo -n`), as the FreeBSD
@@ -2260,14 +2262,16 @@ for ZimaOS runs.
 login before it makes anything, and again just before the init, where
 nothing may be at the run's URL yet. The URL goes into `runs/RUN/repo-url`. The
 drive then needs room for p1-p7's stage alone (about 12.3 GiB), and the run is
-copied to the controller before the restart into ZimaOS (`save-run` does it
-later if that fails). A backup that stops after the init leaves its half-made
-repository on the server and names its URL: nothing deletes it.
+copied to the controller before the restart into ZimaOS. Without a whole copy
+there (or with one of another repository), `phase1-offline` stops and leaves
+the stick up: `save-run RUN`, then `reboot`, `wait-host` and `drive-guard`. A
+backup that stops after the init leaves its half-made repository on the server and names its URL: nothing deletes it.
 
 **Time limits.** Each remote step is bounded, and a step that runs out
 stops with "timed out after N s": `drive-guard` 480 s
-(`BS1_ZIMAOS_GUARD_TIMEOUT`), `live` 1200 s
-(`BS1_ZIMAOS_LIVE_TIMEOUT`; it waits up to 600 s for mark-good),
+(`BS1_ZIMAOS_GUARD_TIMEOUT`), `live` 1800 s
+(`BS1_ZIMAOS_LIVE_TIMEOUT`; it waits up to 360 s for the automounter, 600 s for
+mark-good and 300 s for the boot to settle),
 `boot-check` 1800 s (`BS1_ZIMAOS_BOOT_TIMEOUT`), `backup` 4 h
 (`BS1_ZIMAOS_BACKUP_TIMEOUT`, 14400) and `verify-disk` 2 h
 (`BS1_ZIMAOS_VERIFY_TIMEOUT`, 7200). `to-stick --no-drive`'s push, which

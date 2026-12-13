@@ -247,15 +247,17 @@
 # wrong rest-password, reboot; phase1-offline, which must stop at its check
 # of the server's login with nothing made; stage again with the right one;
 # phase1-offline; a plain `systemctl reboot` on ZimaOS; round 1 word by word,
-# round 2 by cycle-offline, as bs1's; the stick once more.  What fails it
+# round 2 by cycle-offline, as bs1's; the stick once more; ZimaOS a last time,
+# where drive-guard must fail on partition 4 mounted by hand.  What fails it
 # (exit 1), beside all bs1's checks:
 #   - at any ZimaOS boot (the bootstrap's two as well), anything of the stick
 #     mounted in any process's mount namespace, or partition 4 mounted even
 #     for a moment by the kernel's log (the driver's drive-guard would have
-#     unmounted it).  Looked at every 5 s from the end of startup until the
-#     machine is up G3_WATCH s (default 120): rehearsal 5 (2026-12-13, the
-#     automounter still on) had partitions 1-3 mounted by the end of startup
-#     at all its five boots, ~30-40 s after the restart: three times that;
+#     unmounted it), or a look that read no kernel log or no mounts.  Looked
+#     at every 5 s from the end of startup until the machine is up G3_WATCH s
+#     (default 120): rehearsal 5 (2026-12-13, the automounter still on) had
+#     partitions 1-3 mounted by the end of startup at all its five boots,
+#     ~30-40 s after the restart: three times that;
 #   - the stick's GRUB not seen leaving for the internal disk (the serial
 #     console) at any ZimaOS boot, which would mean the switch wasn't tried;
 #   - the sentinel run on partition 4 (planted by the bootstrap, before
@@ -266,8 +268,11 @@
 #     PHASE1_OK) at the moment the driver restarts the stick after phase 1
 #     (the ssh shim notes it: bs1/g3-restarts.txt);
 #   - ZimaOS not back after its own plain restart;
+#   - the driver's guard passing without having found partition 4, passing
+#     with it mounted, or passing later in that boot;
 #   - the REST password or a run's in any log or record here (but for rest/,
-#     the keys/ and bs1/saved/).
+#     the keys/ and the runs' repo-password), or in the run's own directory
+#     on partition 4.
 # Facts only, no check: ZimaOS's lsblk serial of the SATA disk and its
 # vpd_pg80, avahi-daemon, the host name, the automounter's state
 # (bs1/g3-facts-NAME.txt).
@@ -1144,30 +1149,38 @@ EOS
 # partition labelled $2 (DRIVE), by kernel name; each mount of any of it in
 # any process's mount namespace, by device number (MOUNTED NAME TARGET FSTYPE
 # OPTIONS); what this boot's kernel said of its file systems (KERNEL ...: an
-# ext4 mount that is gone again still shows there).
+# ext4 mount that is gone again still shows there).  And that it looked at
+# all: SCANNED, the mountinfo lines read and the stick's devices looked for;
+# KLOG, the kernel log's ext4 mounts, ZimaOS's own p7 and p8 among them.
 G3_MOUNTS=$(cat <<'EOS'
 d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2 == s { print $1 }')
 p=
-[ -z "$d" ] || p=$(lsblk -lnro NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
+[ -z "$d" ] || p=$(lsblk -lno NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
 echo "UPTIME $(cut -d. -f1 /proc/uptime)"
 echo "STICK ${d:-none}"
 echo "DRIVE ${p:-none}"
 [ -n "$d" ] || exit 0
-devs=$(lsblk -lnro MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
+devs=$(lsblk -lno MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
 cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" '
     BEGIN { n = split(devs, w, " "); for (i = 1; i < n; i += 2) dev[w[i]] = w[i + 1] }
-    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }' | sort -u
-{ journalctl -k -b --no-pager -o cat 2>/dev/null || dmesg; } | grep -E "fs \($d[0-9]*\)" | sed 's/^/KERNEL /'
+    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }
+    END { print "SCANNED " NR " " int(n / 2) }' | sort -u
+k=$({ journalctl -k -b --no-pager -o cat; dmesg; } 2>/dev/null | sed 's/^\[[^]]*\] *//')
+echo "KLOG $(printf '%s\n' "$k" | grep -c 'EXT4-fs ([^)]*): mounted')"
+printf '%s\n' "$k" | grep -E "fs \($d[0-9]*\)" | sort -u | sed 's/^/KERNEL /'
 EOS
 )
 # g3_verdict NAME FILE: FILE (G3_MOUNTS's output, once or more) held to what
-# g3 needs: a drive with keys that ZimaOS can read is a FAIL.
+# g3 needs: a drive with keys that ZimaOS can read is a FAIL, and so is a
+# look that read no kernel log or no mounts.
 g3_verdict() {
-    local n=$1 f=$2 p
+    local n=$1 f=$2 p k s
     p=$(sed -n 's/^DRIVE //p' "$f" | tail -n 1)
+    k=$(sed -n 's/^KLOG //p' "$f" | tail -n 1)
+    s=$(sed -n 's/^SCANNED //p' "$f" | tail -n 1)
     check "$n: ZimaOS sees the stick ($STICK_SERIAL) and its partition $BIG (${p:-unread})" bash -c '[[ $1 =~ ^sd[a-z]+4$ ]] && ! grep -qE "^(STICK|DRIVE) none" "$2"' bash "$p" "$f"
-    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it" bash -c '! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f"
-    check "$n: ZimaOS has no partition of the stick mounted" bash -c '[[ -s $1 ]] && ! grep -q "^MOUNTED " "$1"' bash "$f"
+    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it (${k:-0} ext4 mounts in its log)" bash -c '[[ $3 -gt 0 ]] && ! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f" "${k:-0}"
+    check "$n: ZimaOS has no partition of the stick mounted (mounts read, the stick's devices: ${s:-none})" bash -c '[[ $2 =~ ^[1-9][0-9]*\ ([2-9]|[1-9][0-9]+)$ ]] && ! grep -q "^MOUNTED " "$1"' bash "$f" "$s"
     grep '^MOUNTED ' "$f" | sort -u | sed 's/^/    /' || true
 }
 # g3_left CONSOLE: how many times the stick's GRUB said there that it leaves
@@ -1305,6 +1318,36 @@ g3_boot() {
              echo "## local-storage.conf"; cat /etc/casaos/local-storage.conf' >"$BS1/g3-facts-$n.txt" 2>&1 || true
     echo "  $n: lsblk's serial of the SATA disk: $(awk '$1 == "DISK" && $2 ~ /^sd/ && $3 != "usb" { print ($4 == "" ? "none" : $4); exit }' "$BS1/g3-facts-$n.txt"); $(grep -E '^(avahi-daemon|host name|zimaos-local-storage): ' "$BS1/g3-facts-$n.txt" | paste -sd ';' -) (bs1/g3-facts-$n.txt)"
 }
+# g3_guarded N LOG: the driver's LOG has the guard's own word, N times, that
+# it found partition 4 and nothing had it mounted: it passes without a drive
+# too, where the conf's drive may be unplugged.
+g3_guarded() {
+    check "g3: the guard saw $BIG itself, not mounted ($1 times; bs1/$2)" \
+        bash -c '[[ $(grep -cE "nothing has the drive \(/dev/sd[a-z]+4\) mounted" "$1") == "$2" ]]' bash "$BS1/$2" "$1"
+}
+# g3_guard_mounted: on ZimaOS, with partition 4 mounted by hand, read-only
+# and not replayed: the guard must fail, name the mount and take it away, and
+# fail again in the same boot.
+g3_guard_mounted() {
+    local at=/run/bko-g3-mounted
+    if ! on root "mkdir -p $at && mount -t ext4 -o ro,noload LABEL=$BIG $at"; then
+        echo "  FAIL  g3: can't mount $BIG on ZimaOS for the guard to find"
+        fails+=(g3:guard-mount)
+        return 0
+    fi
+    if drv g24-drive-guard-mounted drive-guard; then
+        echo "  FAIL  g3: drive-guard passed with $BIG mounted (bs1/g24-drive-guard-mounted.log)"
+        fails+=(g3:guard-mounted)
+    fi
+    check "g3: drive-guard, $BIG mounted by hand: it says so, with the mount" \
+        bash -c 'grep -q "ZimaOS HAS THE DRIVE $2 MOUNTED" "$1" && grep -qE "!!!!   /dev/sd[a-z]+4 $3 " "$1"' bash "$BS1/g24-drive-guard-mounted.log" "$BIG" "$at"
+    check "g3: and it is unmounted" on root "! grep -q ' $at ' /proc/self/mountinfo"
+    if drv g25-drive-guard-again drive-guard; then
+        echo "  FAIL  g3: drive-guard passed later in a boot it had failed (bs1/g25-drive-guard-again.log)"
+        fails+=(g3:guard-again)
+    fi
+    check "g3: drive-guard again in that boot: still a failure, for the mount it found" grep -q "isn't mounted now, but: " "$BS1/g25-drive-guard-again.log"
+}
 # g3_repos: the repositories on the REST server, by name.
 g3_repos() { (cd "$REST/data" && find . -name config -printf '%h\n' | sed 's|^\./||' | LC_ALL=C sort | paste -sd ' ' -); }
 # g3_restart: a plain restart of ZimaOS by itself; it must come back (another
@@ -1324,13 +1367,28 @@ g3_restart() {
     done
     [[ -n $a && $b =~ ^[0-9a-f-]{36}$ && $b != "$a" ]]
 }
-# g3_secrets: the REST password (as it is, and as HTTP's login has it) and the
-# runs' passwords in no log or record of this run.
-g3_secrets() {
-    local hits
+# g3_secret_list: what no log or record may have, in rest/secrets: the REST
+# password (as it is, and as HTTP's login has it) and the runs' passwords.
+g3_secret_list() {
     (umask 077; { cat "$REST/password"; echo; { printf 'bs1:'; cat "$REST/password"; } | base64 -w 0; echo
         find "$BS1/saved" -name repo-password -exec cat {} \; -exec echo \;; } 2>/dev/null | sed '/^$/d' >"$REST/secrets")
-    hits=$(grep -rlaF -f "$REST/secrets" --exclude-dir=rest --exclude-dir=keys --exclude-dir=saved --exclude='*.qcow2' --exclude='*.raw' --exclude='*.fd' "$W") || true
+}
+# g3_drive_secrets RUN: RUN's directory on the stick's partition 4 (its
+# record, logs and restores) has none of them but in its repo-password.  The
+# list goes over ssh's stdin, never as an argument.
+g3_drive_secrets() {
+    local out
+    g3_secret_list
+    out=$(g3_on_drive "cd \"\$d/backshot1/runs/$1\" && echo \"FILES \$(find . -type f | wc -l)\" && { grep -rlaF -f - --exclude=repo-password . || [[ \$? == 1 ]]; }" <"$REST/secrets") || out=unread
+    check "g3: no password in $1's logs and records on the drive ($(paste -sd ' ' - <<<"$out"))" \
+        bash -c '[[ $1 =~ ^FILES\ [1-9][0-9]*$ && $2 -ge 3 ]]' bash "$out" "$(grep -c . "$REST/secrets")"
+}
+# g3_secrets: nor any log or record of this run here, the controller's copy
+# of the run's record (bs1/saved) but for its repo-password among them.
+g3_secrets() {
+    local hits
+    g3_secret_list
+    hits=$(grep -rlaF -f "$REST/secrets" --exclude-dir=rest --exclude-dir=keys --exclude=repo-password --exclude='*.qcow2' --exclude='*.raw' --exclude='*.fd' "$W") || true
     check "g3: no password in a log or record${hits:+: $(paste -sd ' ' - <<<"$hits")}" test -z "$hits" -a -s "$REST/secrets"
 }
 # g3_run: the steps (the header); a word that fails ends them (a FAIL).
@@ -1344,6 +1402,7 @@ g3_run() {
     [[ $h == "$ZHOST" ]] || die "ZimaOS's host name is $h, not the bootstrap's $ZHOST (bs1.conf's SOURCE_HOST)"
     g3_boot g3-zimaos1
     bs1_step g01-drive-guard drive-guard || return 0
+    g3_guarded 1 g01-drive-guard.log
 
     echo "== g3: the drive staged with a wrong REST password"
     g3_password wrong-password
@@ -1356,6 +1415,7 @@ g3_run() {
     bs1_wait_host g05-wait-host || return 0
     g3_boot g3-zimaos2
     bs1_step g06-drive-guard drive-guard || return 0
+    g3_guarded 1 g06-drive-guard.log
 
     echo "== g3: phase 1 with the wrong REST password must stop at its check"
     if drv g07-phase1-wrong phase1-offline; then
@@ -1377,6 +1437,7 @@ g3_run() {
     g3_boot g3-zimaos3
     n=$(grep -c '^RESTART ' "$BS1/g3-restarts.txt") || true
     bs1_step g11-phase1-offline phase1-offline || return 0
+    g3_guarded 3 g11-phase1-offline.log    # live's start and end, and back in ZimaOS
     run=$(sed -n 's/^RUN=//p' "$BS1/g11-phase1-offline.log" | tail -n 1)
     check "g3: phase1-offline: the live gate passed (LIVE OK)" grep -q 'LIVE OK: ZimaOS 1\.8' "$BS1/g11-phase1-offline.log"
     check "g3: phase1-offline: the backup passed (PHASE 1 OK), its run named from the layout (${run:-none})" \
@@ -1414,12 +1475,15 @@ g3_run() {
     bs1_step g16-reboot reboot || return 0
     bs1_wait_host g17-wait-host || return 0
     bs1_step g18-drive-guard drive-guard || true
+    g3_guarded 1 g18-drive-guard.log
     bs1_step g19-boot-check boot-check "$run" || true
+    g3_guarded 1 g19-boot-check.log
     bs1_round 1 "$run" g19-boot-check.log
     g3_boot g3-round1
 
     echo "== g3-round2: $run again, by cycle-offline"
     bs1_step g20-cycle-offline cycle-offline "$run" 1 --erase-serial "$SERIAL" || return 0
+    g3_guarded 2 g20-cycle-offline.log    # its drive-guard and boot-check
     bs1_round 2 "$run" g20-cycle-offline.log
     g3_boot g3-round2
     check "g3: the NVRAM's Boot#### count holds ($(head -n 1 "$BS1/entries-round1.txt"), then $(head -n 1 "$BS1/entries-round2.txt"))" \
@@ -1430,7 +1494,14 @@ g3_run() {
     echo "== g3: the stick once more, for the sentinel"
     bs1_step g21-to-stick to-stick --no-drive || return 0
     g3_sentinel end
+    g3_drive_secrets "$run"
     check "g3: the repository is still the only one on the REST server" test "$(g3_repos)" = "bs1/$run"
+
+    echo "== g3: the guard itself, on ZimaOS: $BIG mounted by hand"
+    bs1_step g22-reboot reboot || return 0
+    bs1_wait_host g23-wait-host || return 0
+    g3_boot g3-guard
+    g3_guard_mounted
 }
 # g3_saved FILE N RUN: in FILE (g3_setup's notes) the last restart of the
 # stick is after its Nth, and the controller had RUN whole then.

@@ -16,7 +16,7 @@
 //! version tries nothing.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode};
-use super::commands::{self, Built};
+use super::commands::{self, Built, Cmd};
 use super::layout::Layout;
 use super::{Options, Stage, plan, shell_quote};
 use crate::json::Value;
@@ -199,9 +199,9 @@ fn made(built: &Built) -> Vec<Made<'_>> {
             .stages
             .iter()
             .flat_map(|(_, cmds)| cmds)
-            .filter(|m| m.argv.first().is_some_and(|p| p == "mount"))
-            .filter(|m| m.argv.iter().any(|a| devs.contains(&a.as_str())))
-            .filter_map(|m| m.argv.last().map(String::as_str))
+            .filter_map(Cmd::mount_argv)
+            .filter(|m| m.iter().any(|a| devs.contains(&a.as_str())))
+            .filter_map(|m| m.last().map(String::as_str))
             .collect();
         if let (Some(ty), false) = (content.get("type").and_then(Value::as_str), dirs.is_empty()) {
             out.push(Made {
@@ -786,6 +786,25 @@ mod tests {
             .iter()
             .map(|f| f.name)
             .collect()
+    }
+
+    /// A mount run by `sh -c '...; exec "$@"' sh mount ...` (openKylin's
+    /// mount points the physical root lacks, load/ostree.rs
+    /// `ostree_absent_mount_cmds`) is a mount of what format made.
+    #[test]
+    fn a_guarded_mount_counts() {
+        let mut b = built(&pclos(), true);
+        let m = &mut b.stages[1].1[1];
+        let mut argv: Vec<String> = ["sh", "-c", "[ ! -e /x ] || exit 0; exec \"$@\"", "sh"]
+            .map(String::from)
+            .to_vec();
+        argv.append(&mut m.argv);
+        m.argv = argv;
+        let dirs: Vec<Vec<&str>> = made(&b).iter().map(|x| x.dirs.clone()).collect();
+        assert_eq!(dirs, [["/mnt/bko-target"]]);
+        // Another script is no mount.
+        b.stages[1].1[1].argv[2] = "exec \"$@\"; true".into();
+        assert!(made(&b).is_empty());
     }
 
     #[test]

@@ -556,34 +556,57 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
         "{script}"
     );
     // The mount points the physical root lacks: /data made by the mount
-    // stage, unmounted and removed by the boot stage's first steps (the
-    // root's times kept), mounted for certain before the restore.
+    // stage (the root's times kept), neither made nor mounted once the boot
+    // stage has run; unmounted and removed by the boot stage's last steps,
+    // after its atimes are put back (the root's times kept); mounted for
+    // certain before the restore.
     let ms = b.stage(Stage::Mount);
+    let argv2 = |c: &Cmd| c.argv.get(2).cloned().unwrap_or_default();
+    let pass = "[ ! -e /run/bko-holt/boot.done ] || exit 0";
     let i = ms
         .iter()
-        .position(|c| c.argv == ["mkdir", "-p", "/mnt/bko-target/data"])
+        .position(|c| argv2(c).contains("mkdir /mnt/bko-target/data"))
         .unwrap_or_else(|| panic!("{ms:?}"));
     assert_eq!(
-        (ms[i + 1].argv[0].as_str(), ms[i + 1].argv.last().map(String::as_str)),
-        ("mount", Some("/mnt/bko-target/data"))
+        argv2(&ms[i]),
+        format!("{pass}; [ ! -d /mnt/bko-target/data ] || exit 0; [ -d /mnt/bko-target ] || {{ echo '/mnt/bko-target/data: its parent isn'\\''t there to make it in' >&2; exit 1; }}; r=$(mktemp) || exit 1; touch -r /mnt/bko-target \"$r\" || {{ rm -f \"$r\"; exit 1; }}; mkdir /mnt/bko-target/data; s=$?; touch -c -r \"$r\" /mnt/bko-target || s=1; rm -f \"$r\"; exit $s")
     );
+    assert_eq!(&ms[i + 1].argv[..4], ["sh", "-c", &format!("{pass}; exec \"$@\""), "sh"]);
+    assert_eq!(
+        ms[i + 1].mount_argv().map(|a| a.join(" ")),
+        Some("mount -t ext4 -o rw,relatime /dev/mapper/kylin--vg-data /mnt/bko-target/data".into())
+    );
+    // No plain mkdir -p of it, and every other mount point as before.
+    assert!(!ms.iter().any(|c| c.argv == ["mkdir", "-p", "/mnt/bko-target/data"]), "{ms:?}");
+    assert!(ms.iter().any(|c| c.argv == ["mkdir", "-p", "/mnt/bko-target/backup"]), "{ms:?}");
+    assert_eq!(ms.iter().filter(|c| c.argv[0] == "sh").count(), 2, "{ms:?}");
     assert!(
         b.notes.iter().any(|n| n.starts_with("openKylin: the source's physical root has no /data (fstab mounts it on the deployment's root)")),
         "{:?}",
         b.notes
     );
     let boot = b.stage(Stage::Boot);
-    let argv2 = |c: &Cmd| c.argv.get(2).cloned().unwrap_or_default();
     let um = boot
         .iter()
         .position(|c| argv2(c) == "! mountpoint -q /mnt/bko-target/data || umount /mnt/bko-target/data")
         .unwrap_or_else(|| panic!("{boot:?}"));
     assert_eq!(
         argv2(&boot[um + 1]),
-        "[ -d /mnt/bko-target/data ] && [ ! -L /mnt/bko-target/data ] || exit 0; r=$(mktemp) || exit 1; touch -r /mnt/bko-target \"$r\" || { rm -f \"$r\"; exit 1; }; rmdir /mnt/bko-target/data; s=$?; touch -c -r \"$r\" /mnt/bko-target; rm -f \"$r\"; exit $s"
+        "[ -d /mnt/bko-target/data ] && [ ! -L /mnt/bko-target/data ] || exit 0; r=$(mktemp) || exit 1; touch -r /mnt/bko-target \"$r\" || { rm -f \"$r\"; exit 1; }; rmdir /mnt/bko-target/data; s=$?; touch -c -r \"$r\" /mnt/bko-target || s=1; rm -f \"$r\"; exit $s"
     );
+    // After everything that reads the tree, the atimes' put-back included
+    // (its listing has /data's files: their atimes go back too); the
+    // stage's last steps.
+    let back = boot
+        .iter()
+        .position(|c| c.why.as_deref() == Some("the atimes this stage's reads changed, put back"))
+        .unwrap_or_else(|| panic!("{boot:?}"));
+    assert!(boot[back].argv.iter().any(|a| a.contains("atimes.after")), "{:?}", boot[back]);
+    assert_eq!(um, back + 1, "{boot:?}");
+    assert_eq!(boot.len(), um + 2, "{boot:?}");
     assert!(
-        boot.iter().take(um).all(|c| !c.argv.iter().any(|a| a.contains("log-copy") || a.contains("efibootmgr"))),
+        boot.iter().take(um).any(|c| c.argv.iter().any(|a| a.contains("log-copy")))
+            && boot.iter().take(um).any(|c| c.argv.iter().any(|a| a.contains("efibootmgr"))),
         "{boot:?}"
     );
     assert!(!boot.iter().any(|c| argv2(c).contains("/mnt/bko-target/backup")), "{boot:?}");
@@ -1101,6 +1124,132 @@ fn openkylin_mount_points_absent() {
     let b = openkylin_plan(&n, &["--repo", "/srv/repo"]);
     assert!(!stage(&b, Stage::Boot).contains("rmdir"), "{}", stage(&b, Stage::Boot));
     assert!(!b.notes.iter().any(|x| x.starts_with("openKylin: the source's physical root has no")));
+}
+
+/// The mount stage's steps for /data, run by sh with a directory standing
+/// for the target and a file for `status::boot_marker`, `echo` for mount:
+/// the directory made with the root's times kept (a mount stage run again
+/// after a boot stage that failed past its rmdir, with no restore after
+/// it, leaves the boot stage the restored times to save), and mounted;
+/// once the boot stage has run, neither made nor mounted (Go on's open,
+/// mount, close would leave it in the restored physical root).
+#[test]
+fn openkylin_absent_mount_point_steps_run() {
+    use std::process::Command;
+    let b = openkylin_plan(&openkylin_dump(), &[]);
+    let ms = b.stage(Stage::Mount);
+    let i = ms
+        .iter()
+        .position(|c| c.argv.get(2).is_some_and(|a| a.contains("mkdir /mnt/bko-target/data")))
+        .unwrap_or_else(|| panic!("{ms:?}"));
+    let t = Tree::new("okl-absent-run");
+    t.dir("/tgt");
+    let tgt = t.p("/tgt").to_string_lossy().into_owned();
+    let marker = t.p("/boot.done").to_string_lossy().into_owned();
+    let run = |c: &Cmd| {
+        let mut a: Vec<String> = c
+            .argv
+            .iter()
+            .map(|x| {
+                x.replace("/run/bko-holt/boot.done", &marker)
+                    .replace("/mnt/bko-target", &tgt)
+            })
+            .collect();
+        if a.get(4).is_some_and(|x| x == "mount") {
+            a[4] = "echo".into();
+        }
+        let o = Command::new(&a[0]).args(&a[1..]).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let times = || {
+        let o = Command::new("stat").args(["-c", "%X %Y", tgt.as_str()]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let set = Command::new("sh")
+        .args(["-c", "touch -a -d @1000000000 \"$1\" && touch -m -d @1100000000 \"$1\"", "sh", tgt.as_str()])
+        .status()
+        .unwrap();
+    assert!(set.success());
+    assert_eq!(times(), "1000000000 1100000000");
+    let data = t.p("/tgt/data");
+    // No boot stage yet: made, the root's times kept, then mounted.
+    assert_eq!(run(&ms[i]).0, Some(0));
+    assert!(data.is_dir());
+    assert_eq!(times(), "1000000000 1100000000");
+    let (code, out, _) = run(&ms[i + 1]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("-t ext4 -o rw,relatime /dev/mapper/kylin--vg-data {tgt}/data\n"));
+    // Run again with it there: nothing to do.
+    assert_eq!(run(&ms[i]).0, Some(0));
+    assert_eq!(times(), "1000000000 1100000000");
+    // The boot stage has run, and took it away: neither made nor mounted.
+    std::fs::remove_dir(&data).unwrap();
+    t.file("/boot.done", "");
+    assert_eq!(run(&ms[i]), (Some(0), String::new(), String::new()));
+    assert!(!data.exists());
+    assert_eq!(run(&ms[i + 1]), (Some(0), String::new(), String::new()));
+    // No parent to make it in: says so.
+    std::fs::remove_file(t.p("/boot.done")).unwrap();
+    std::fs::remove_dir(t.p("/tgt")).unwrap();
+    let (code, _, err) = run(&ms[i]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("/tgt/data: its parent isn't there to make it in"), "{err}");
+}
+
+/// status's mount row on openKylin: /data, a mount point the physical root
+/// lacks, not mounted is the tree not up until the boot stage has run
+/// (`status::boot_marker`), and done after it, which took /data away; a
+/// mount point the boot stage leaves (/backup) counts either way.
+#[test]
+fn openkylin_status_absent_mount_point_done_after_boot() {
+    use crate::load::layout::Layout;
+    use crate::load::status::{self, State, boot_marker};
+    use crate::load::{Parsed, parse_args};
+    let v = openkylin_dump();
+    let points = openkylin_plan(&v, &[]).mount_points;
+    assert!(points.iter().any(|p| p == "/mnt/bko-target/data"), "{points:?}");
+    assert!(points.iter().any(|p| p == "/mnt/bko-target/backup"), "{points:?}");
+    let t = Tree::new("okl-status");
+    t.disk("nvme1n1", "259:0", &[], 512)
+        .file("/sys/block/nvme1n1/size", "33554432\n");
+    t.file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let mounted = |but: &[&str]| {
+        let mi: String = points
+            .iter()
+            .filter(|p| !but.iter().any(|b| p.ends_with(b)))
+            .enumerate()
+            .map(|(i, p)| format!("{} 1 253:{i} / {p} rw - ext4 /dev/dm-{i} rw\n", 40 + i))
+            .collect();
+        t.file("/proc/self/mountinfo", mi);
+    };
+    let sys = crate::sys::Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let l = Layout::from_json(v).unwrap();
+    let a: Vec<String> = ["l.json", "--map", "nvme0n1=nvme1n1"].map(String::from).to_vec();
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        unreachable!()
+    };
+    let row = || {
+        let r = status::rows(&l, &o, &sys)
+            .0
+            .into_iter()
+            .find(|r| r.0 == Stage::Mount)
+            .unwrap();
+        (r.1, r.2)
+    };
+    mounted(&[]);
+    assert_eq!(row(), (State::Done, String::new()));
+    mounted(&["/data"]);
+    let (st, why) = row();
+    assert_eq!(st, State::Partly);
+    assert_eq!(why, "not mounted: /mnt/bko-target/data");
+    t.file(&boot_marker(), "");
+    assert_eq!(row(), (State::Done, String::new()));
+    mounted(&["/data", "/backup"]);
+    assert_eq!(row().1, "not mounted: /mnt/bko-target/backup");
 }
 
 /// openKylin's noauto /backup source with --only-disk: kept when the

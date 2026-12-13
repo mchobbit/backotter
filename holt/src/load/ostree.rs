@@ -202,10 +202,11 @@ fn lv_paths(layout: &Layout) -> Vec<String> {
 /// openKylin's mount points its physical root lacks
 /// (boot.ostree.mount_points_absent, report.rs `mount_points_absent`:
 /// /data, which kylin-os-installer makes in the deployment only).  The
-/// mount stage makes each (`mkdir -p`) to mount fstab's file system on, so
-/// the archiver fills that file system; the boot stage unmounts it and
-/// removes the directory again (`ostree_absent_unmount_cmds`), so the
-/// restored physical root holds what the source's did.  Deepest first;
+/// mount stage makes each, its parent's times kept, to mount fstab's file
+/// system on (`ostree_absent_mount_cmds`), so the archiver fills that file
+/// system; the boot stage's last steps unmount it and remove the directory
+/// again (`ostree_absent_unmount_cmds`), so the restored physical root
+/// holds what the source's did.  Deepest first;
 /// only paths that are safe under the target, only on openKylin (the one
 /// system whose dump has the field).
 pub(crate) fn absent_mount_points(layout: &Layout) -> Vec<String> {
@@ -240,11 +241,52 @@ fn any_content(layout: &Layout, ty: &str) -> bool {
 }
 
 impl Builder<'_> {
-    /// The boot stage's first steps on openKylin (`absent_mount_points`):
-    /// each such mount unmounted, then its directory removed, its parent's
-    /// times put back as the restore set them.  Guarded, so a second run of
-    /// the stage passes them; an rmdir that fails (something was restored
-    /// into the directory itself) fails the stage, with the times put back.
+    /// The mount stage's steps on openKylin for DIR, the target's P, one
+    /// of `absent_mount_points`, which C mounts: the directory made, its
+    /// parent's times put back (the restore sets them, but a mount stage
+    /// run again after a boot stage that failed past its rmdir has no
+    /// restore after it), then C.  Both pass once the boot stage has run
+    /// (`status::boot_marker`): it took the directory away, and a mount
+    /// stage run again then (Go on's open, mount, close) would leave it
+    /// in the restored physical root.  The mount stays `mount`'s words,
+    /// run by `sh -c '...; exec "$@"'` (`Cmd::mount_argv`).
+    pub(crate) fn ostree_absent_mount_cmds(&self, p: &str, dir: &str, c: Cmd) -> Vec<Cmd> {
+        let marker = super::status::boot_marker();
+        let pass = format!("[ ! -e {} ] || exit 0", super::shell_quote(&marker));
+        let d = super::shell_quote(dir);
+        let up = super::shell_quote(dir.rsplit_once('/').map_or("/", |(a, _)| a));
+        let msg = super::shell_quote(&format!(
+            "{dir}: its parent isn't there to make it in"
+        ));
+        let mkdir = Cmd::new(&[
+            "sh",
+            "-c",
+            &format!(
+                "{pass}; [ ! -d {d} ] || exit 0; [ -d {up} ] || {{ echo {msg} >&2; exit 1; }}; r=$(mktemp) || exit 1; touch -r {up} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; mkdir {d}; s=$?; touch -c -r \"$r\" {up} || s=1; rm -f \"$r\"; exit $s"
+            ),
+        ])
+        .why(format!(
+            "openKylin: the source's physical root has no {p}: made to mount on, its parent's times kept; not once the boot stage has run, which took it away"
+        ));
+        let mut m = c;
+        let mut argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("{pass}; exec \"$@\""),
+            "sh".to_string(),
+        ];
+        argv.append(&mut m.argv);
+        m.argv = argv;
+        vec![mkdir, m]
+    }
+
+    /// The boot stage's last steps on openKylin (`absent_mount_points`),
+    /// after its atimes are put back (`boot_tail`'s first step: that
+    /// listing has the mounts' files, so theirs go back too): each such
+    /// mount unmounted, then its directory removed, its parent's times put
+    /// back as the restore set them.  Guarded, so a second run of the stage
+    /// passes them; an rmdir that fails (something was restored into the
+    /// directory itself), or times that can't be put back, fail the stage.
     pub(crate) fn ostree_absent_unmount_cmds(&self) -> Vec<Cmd> {
         if self.fam.is_some() {
             return Vec::new();
@@ -270,7 +312,7 @@ impl Builder<'_> {
                 "sh",
                 "-c",
                 &format!(
-                    "[ -d {d} ] && [ ! -L {d} ] || exit 0; r=$(mktemp) || exit 1; touch -r {up} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; rmdir {d}; s=$?; touch -c -r \"$r\" {up}; rm -f \"$r\"; exit $s"
+                    "[ -d {d} ] && [ ! -L {d} ] || exit 0; r=$(mktemp) || exit 1; touch -r {up} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; rmdir {d}; s=$?; touch -c -r \"$r\" {up} || s=1; rm -f \"$r\"; exit $s"
                 ),
             ]));
         }
@@ -616,7 +658,14 @@ impl Builder<'_> {
             out.push(log_copy(root, &log).why("this restore's log, on the restored system"));
             out.push(Cmd::new(&["python3", "-c", LABEL_PY, "security.selinux", &format!("{var}/log"), &log, root]).why("the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)"));
         }
-        out.extend(self.boot_tail(&t));
+        // openKylin's mount points the physical root lacks: unmounted and
+        // removed after the atimes step (`boot_tail`'s first), whose
+        // listing still has their files.
+        let mut tail = self.boot_tail(&t);
+        let rest = tail.split_off(1.min(tail.len()));
+        out.extend(tail);
+        out.extend(self.ostree_absent_unmount_cmds());
+        out.extend(rest);
         out
     }
 }

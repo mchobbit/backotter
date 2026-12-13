@@ -118,6 +118,26 @@ impl Cmd {
         }
     }
 
+    /// The words of the `mount` command C runs: its argv, or, for one
+    /// run by `sh -c '...; exec "$@"' sh mount ...` (load/ostree.rs
+    /// `ostree_absent_mount_cmds`), the words after `sh`.  None for any
+    /// other command.
+    pub fn mount_argv(&self) -> Option<&[String]> {
+        match self.argv.as_slice() {
+            [m, ..] if m == "mount" => Some(&self.argv),
+            [sh, c, script, zero, m, ..]
+                if sh == "sh"
+                    && c == "-c"
+                    && zero == "sh"
+                    && m == "mount"
+                    && script.ends_with("; exec \"$@\"") =>
+            {
+                Some(&self.argv[4..])
+            }
+            _ => None,
+        }
+    }
+
     pub fn note(text: impl Into<String>) -> Self {
         Self {
             why: Some(text.into()),
@@ -7004,6 +7024,12 @@ impl Builder<'_> {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
+        // openKylin's mount points the physical root lacks (load/ostree.rs).
+        let absent = if self.fam.is_none() {
+            super::ostree::absent_mount_points(self.layout)
+        } else {
+            Vec::new()
+        };
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -7013,6 +7039,10 @@ impl Builder<'_> {
             };
             self.fat_time(&p, &mut c);
             self.mount_points.push(dir.clone());
+            if c.argv[0] == "mount" && absent.contains(&p) {
+                out.extend(self.ostree_absent_mount_cmds(&p, &dir, c));
+                continue;
+            }
             if c.argv[0] == "mount" || out_mkdir.contains(&dir) {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
@@ -7767,7 +7797,6 @@ impl Builder<'_> {
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
-        first.extend(self.ostree_absent_unmount_cmds());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out

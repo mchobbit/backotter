@@ -252,7 +252,7 @@ class Pins(unittest.TestCase):
         # dpkg runs: back after each, and on a failure (cleanup).
         self.assertEqual(TEXT.count("\nprobe_stub\n") + TEXT.count("\n    probe_stub\n"), 2)
         self.assertEqual(TEXT.count("\nprobe_back\n") + TEXT.count("\n    probe_back\n"), 2)
-        self.assertIn('mv "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("cleanup"))
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("cleanup"))
         self.assertIn('echo "exit 0" >"$T/usr/sbin/grub-probe"', function("probe_stub"))
 
 
@@ -684,23 +684,107 @@ class Guards(unittest.TestCase):
                 self.assertEqual(r.returncode, want, (src, disk, r.stdout, r.stderr))
                 self.assertEqual("fine" in r.stdout, want == 0, (src, disk, r.stdout))
 
+    @staticmethod
+    def write_lists():
+        return [re.search(rf'^{n}="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+                for n in ("WRITE_FILES", "PLACE_FILES", "WRITE_DIRS")]
+
     def test_writes_resolve_inside_the_target(self):
-        files = re.search(r'^WRITE_FILES="([^"]*)"', TEXT, re.M | re.S).group(1).split()
-        dirs = re.search(r'^WRITE_DIRS="([^"]*)"', TEXT, re.M | re.S).group(1).split()
+        files, place, dirs = self.write_lists()
         for f in ("root/.ssh/authorized_keys", "etc/ssh/sshd_config.d/10-backshot1.conf", "etc/fstab", "etc/crypttab",
-                  "etc/crypttab.bak", "crypto_keyfile.bin", "usr/sbin/grub-probe", "usr/sbin/policy-rc.d",
-                  "tmp/efi-install", "tmp/signed-install", "tmp/sparkyfix", "etc/lightdm/lightdm.conf",
-                  "usr/share/initramfs-tools/hooks/encrypt_hook", "etc/default/grub", "root/tester-password"):
+                  "usr/sbin/policy-rc.d", "tmp/efi-install", "tmp/signed-install", "tmp/sparkyfix",
+                  "etc/lightdm/lightdm.conf", "usr/share/initramfs-tools/hooks/encrypt_hook", "etc/default/grub",
+                  "root/tester-password", "etc/timezone", "etc/default/locale", "etc/locale.gen"):
             self.assertIn(f, files)
+        # Replaced (rm -f, mv -T) or made in the chroot: their directory only.
+        for f in ("etc/localtime", "etc/resolv.conf", "etc/crypttab.bak", "crypto_keyfile.bin", "etc/machine-id",
+                  "var/lib/dbus/machine-id", "usr/sbin/grub-probe", "usr/sbin/grub-probe.bak",
+                  "var/lib/urandom/random-seed", "etc/ssh/ssh_host_ed25519_key"):
+            self.assertIn(f, place)
+            self.assertNotIn(f, files)
         for d in ("etc", "etc/ssh", "etc/default", "root/.ssh", "debs", "tmp", "boot/efi/EFI"):
             self.assertIn(d, dirs)
         self.assertIn('realpath -m -- "$T/$f"', TEXT)
+        self.assertIn('realpath -m -- "$T/$d"', TEXT)
         checks = [m.start() for m in re.finditer(r"^check_writes$", TEXT, re.M)]
         self.assertEqual(len(checks), 4)
         # Again after each run of the image's own packages' scripts.
         for after in ("in_root apt-get --purge -q -y autoremove", "in_root /tmp/signed-install", "apt-get -y -q install"):
             i = TEXT.index(after)
             self.assertTrue(any(c > i for c in checks), after)
+
+    def test_place_files_are_replaced(self):
+        """A PLACE_FILES entry's own link is never followed from outside:
+        SetTimezoneJob's rm -f and ln -s in the target (the first rehearsal
+        stopped at the image's absolute /etc/localtime link), mv -T over
+        the others."""
+        self.assertIn('in_root rm -f /etc/localtime || true\nin_root ln -s "/usr/share/zoneinfo/$TZONE" /etc/localtime\n',
+                      TEXT)
+        self.assertNotIn("$T/etc/localtime", TEXT)
+        self.assertNotIn("ln -s -f \"/usr/share/zoneinfo", TEXT)
+        self.assertIn('rm -f "$T/etc/resolv.conf"\n    cp -L /etc/resolv.conf "$T/etc/resolv.conf"', TEXT)
+        self.assertIn('mv -T "$T/etc/crypttab" "$T/etc/crypttab.bak"', TEXT)
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe" "$T/usr/sbin/grub-probe.bak"', function("probe_stub"))
+        self.assertIn('mv -T "$T/usr/sbin/grub-probe.bak" "$T/usr/sbin/grub-probe"', function("probe_back"))
+        self.assertIn('rm -f "$T"/etc/ssh/ssh_host_*\ninstall', TEXT)
+        self.assertIn("in_root ln -sf /etc/machine-id /var/lib/dbus/machine-id", TEXT)
+        self.assertIn("in_root dd if=/dev/urandom of=/crypto_keyfile.bin", TEXT)
+        # No PLACE_FILES entry is written through by a redirect from here
+        # (grub-probe's stub only once the mv has taken the image's away).
+        code = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        for f in self.write_lists()[1]:
+            if f != "usr/sbin/grub-probe":
+                self.assertNotRegex(code, rf'>>?"\$T/{re.escape(f)}"', f)
+        # grub-probe's stub is made only after the mv took the image's away.
+        stub = function("probe_stub")
+        self.assertLess(stub.index("mv -T"), stub.index('>"$T/usr/sbin/grub-probe"'))
+
+    def run_check(self, links):
+        """check_writes from the script's text on a fake target holding
+        LINKS {path: link target}; its status and output."""
+        files, place, dirs = self.write_lists()
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t, "target")
+            for d in ("etc/default", "etc/ssh", "var/lib/dbus", "usr/sbin", "usr/share/zoneinfo/Etc"):
+                (root / d).mkdir(parents=True, exist_ok=True)
+            Path(t, "outside").mkdir()
+            for p, to in links.items():
+                if (root / p).is_dir():
+                    shutil.rmtree(root / p)
+                (root / p).parent.mkdir(parents=True, exist_ok=True)
+                (root / p).symlink_to(to)
+            script = ("set -euo pipefail\ndie() { echo \"die: $*\"; exit 1; }\n"
+                      f"T='{root}'\nTR=$(realpath \"$T\")\nUSERNAME=tester\n"
+                      f"WRITE_FILES='{' '.join(files)}'\nPLACE_FILES='{' '.join(place)}'\n"
+                      f"WRITE_DIRS='{' '.join(dirs).replace('$USERNAME', 'tester')}'\n"
+                      + function("check_writes") + "check_writes\necho fine\n")
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+            return r.returncode, r.stdout
+
+    def test_check_writes_on_a_fake_target(self):
+        # The image's own absolute links on replaced files pass: localtime
+        # (as the Sparky ISO has it), resolv.conf, the D-Bus ID's link.
+        rc, out = self.run_check({"etc/localtime": "/usr/share/zoneinfo/Etc/UTC",
+                                  "etc/resolv.conf": "/run/NetworkManager/resolv.conf",
+                                  "var/lib/dbus/machine-id": "/etc/machine-id",
+                                  "etc/default/locale": "../locale.conf"})
+        self.assertEqual((rc, "fine" in out), (0, True), out)
+        for links, what in (({"etc/fstab": "/etc/fstab"}, "/etc/fstab resolves"),
+                            ({"etc/timezone": "../../outside/tz"}, "/etc/timezone resolves"),
+                            ({"etc/ssh": "/etc/ssh"}, "/etc/ssh/sshd_config.d/10-backshot1.conf resolves"),
+                            ({"var/lib/urandom": "../../../outside"}, "/var/lib/urandom (for"),
+                            ({"usr/sbin/grub-probe.bak": "/usr/sbin"}, None),
+                            ({"etc/localtime": "/usr/share/zoneinfo/Etc/UTC", "etc/default": "/etc/default"},
+                             "/etc/default/locale resolves")):
+            with self.subTest(links=links):
+                rc, out = self.run_check(links)
+                if what is None:
+                    # A link in a PLACE_FILES entry's own name: mv -T replaces it.
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(what, out)
+                    self.assertIn("outside the target", out)
 
     def test_rehearsal_passphrase_never_on_a_command_line(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))

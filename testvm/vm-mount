@@ -1566,6 +1566,22 @@ for p in "${parts[@]}"; do
     [[ $type == btrfs ]] && top=subvolid=5   # the top level, whatever the default
     try_mount "$p" "$mp" "$top" || continue
     fstab=$(guest_file "$mp" /etc/fstab || true)
+# t2-only: kylin
+    # openKylin (docs/design/openkylin.md "HoltTest guest"): its installer's
+    # last steps copy its fstab into the physical root's etc too (/target/etc,
+    # which the running system never reads), so that one was found first and
+    # mount_ostree never ran: no ostree_dep, so none of the openKylin steps
+    # below (/data's mount point, /backup) either (HoltTest1 run oky2: "mount:
+    # .../data: mount point does not exist").  The tree is the default
+    # deployment's, as for any ostree root, its fstab through kylin's
+    # overlays (mount_ostree); the physical root's copy only when no
+    # deployment has one there.  (A t2-only block, which keys no HoltTest
+    # cell: no other system has ostree/pkgs/ovl-*/etc-ovl.)
+    if [[ -n $fstab ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        if mount_ostree "$p" "$type"; then root=$p; break; fi
+        echo "vm-mount: openKylin: no deployment's fstab in kylin's overlays nor its etc: the physical root's /etc/fstab" >&2
+    fi
+# t2-only-end
     if [[ -z $fstab ]] && mount_ostree "$p" "$type"; then root=$p; break; fi
     if [[ -z $fstab && $type == btrfs ]]; then
         # One level down: the subvolume's fstab.
@@ -1671,7 +1687,7 @@ root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_
 # the restored root would show nowhere else.  (A t2-only block, which keys
 # no HoltTest cell: only an ostree root with kylin's overlay dirs.)
 kylin=""
-if [[ -n $ostree_dep ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+if [[ -n $ostree_dep || -d $mp/ostree/deploy ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
     kylin=yes
     kmiss=$(awk '!/^[[:space:]]*(#|$)/ && $2 ~ /^\/[^\/]+$/ && $3 != "swap" && ($1 !~ /^\// || $1 ~ /^\/dev\//) &&
                  (("," $4 ",") !~ /,noauto,/ || $2 == "/backup") { print $2 }' "$fstab_file" |

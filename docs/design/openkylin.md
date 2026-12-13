@@ -1562,7 +1562,33 @@ kylin` blocks):
   overlay (`ostree/pkgs/ovl-CSUM.N/etc-ovl`: etc-tmpupper, etc-upper,
   etc-lower, then the deployment's etc; a whiteout hides the rest:
   `kylin_etc_file`). The installer's fstab is in etc-lower; that order is
-  an assumption the first backup checks.
+  an assumption the first backup checks. The installer also copies that
+  fstab to the physical root's `etc/` (its last steps, `/target/etc`),
+  which the running system never reads; vm-mount's root search finds that
+  one first. So a physical root with `ostree/pkgs/ovl-*/etc-ovl` still goes
+  through `mount_ostree`. The physical root's copy is used only when no
+  deployment has an fstab in its overlays or etc (said on a line). The
+  steps below follow that root, with or without `ostree_dep`. HoltTest1 run
+  oky2 (Chopin, 806f4922) failed without this: vm-mount took the physical
+  copy, so `ostree_dep` was empty and none of the openKylin steps ran.
+  fstab's `/data` then failed ("mount point does not exist"). Checked on
+  that run's source overlay (`vm-mount --ro` from a copy on Chopin). The
+  physical `etc/fstab` is byte-for-byte the two deployments' etc-lower
+  fstab. The default deployment's fstab came from its etc-lower. The tree
+  was the root (the snapshot), `/boot`, `/boot/efi`, `/data`, `/backup`,
+  and the line said `/data`. vm-umount left no mount, nbd device, dm
+  device, copy-on-write file or helper VM, and the overlay's size and
+  mtime were unchanged.
+- `/home` and `/root` are fstab binds of `/data/home` and `/data/root`.
+  vm-mount mounts no bind line for any guest ("skipping /home: /data/home
+  is not on this image"), so the tree's `/home` and `/root` are the
+  physical root's own empty directories. That matches bko-holt dump's
+  backup sources: `/` from /sysroot, and `/data`, which holds `home/` and
+  `root/`. The binds are aliases of /data (`alias_of`), not sources, so
+  their files are backed up and compared once, under `/data`.
+- The verify side is the same: the restored physical root is the backup's
+  `/`, with the same `etc/fstab` copy and overlays, and lacks `data/` once
+  load's boot stage has taken it away.
 - The physical root lacks fstab's `/data` mount point (the installer
   makes `backup/` in it, not `data/`: "Mount points the physical root
   lacks"), which load makes on the target; with `--ro` vm-mount makes it

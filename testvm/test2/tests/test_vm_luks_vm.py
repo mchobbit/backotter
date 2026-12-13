@@ -483,6 +483,85 @@ class KylinEtc(unittest.TestCase):
         self.assertEqual(self.find(), (1, ""))
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class KylinRoot(unittest.TestCase):
+    """HoltTest1 run oky2: openKylin's installer copies its fstab into the
+    physical root's etc too, so vm-mount's root search took that one and
+    never ran mount_ostree: no ostree_dep, so the openKylin steps (/data's
+    mount point made in a snapshot, /backup) never ran, and fstab's /data
+    failed ("mount point does not exist").  The root search's kylin block
+    takes mount_ostree there anyway, and the openKylin steps don't hang on
+    ostree_dep.  Both run from vm-mount's text."""
+
+    def setUp(self):
+        self.mp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.mp)
+        (self.mp / "etc").mkdir()
+        (self.mp / "etc/fstab").write_text("UUID=5b70 / ext4 rw,relatime 0 1\n")
+        (self.mp / "ostree/deploy/openkylin/deploy/ad3f.1/etc").mkdir(parents=True)
+        (self.mp / "ostree/pkgs/ovl-ad3f.1/etc-ovl/etc-lower").mkdir(parents=True)
+
+    def loop_block(self):
+        text = MOUNT.read_text()
+        loop = text[text.index('for p in "${parts[@]}"; do\n    [[ -z $root ]] || break\n'):]
+        loop = loop[:loop.index("\ndone\n")]
+        get = '    fstab=$(guest_file "$mp" /etc/fstab || true)\n'
+        generic = '    if [[ -z $fstab ]] && mount_ostree "$p" "$type"; then root=$p; break; fi\n'
+        self.assertIn(get, loop)
+        self.assertIn(generic, loop)
+        between = loop[loop.index(get) + len(get):loop.index(generic)]
+        blocks = [b for g, b in Blocks().blocks(between) if g == "kylin"]
+        self.assertEqual(len(blocks), 1, "no kylin block between the physical root's fstab and mount_ostree")
+        return blocks[0]
+
+    def search(self, ostree_rc=0, fstab=True):
+        block = self.loop_block()
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nmp={self.mp}\nroot=''\ntype=ext4\n"
+                            f'mount_ostree() {{ echo "mount_ostree $*"; return {ostree_rc}; }}\n'
+                            f"for p in /dev/mapper/vmm-nbd0-kylin--vg-root; do\n"
+                            f"    fstab={self.mp / 'etc/fstab' if fstab else ''}\n{block}"
+                            '    echo "on: fstab=$fstab"\ndone\necho "root=$root"\n'],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout, r.stderr
+
+    def test_physical_fstab_still_takes_mount_ostree(self):
+        out, err = self.search()
+        self.assertEqual(out, "mount_ostree /dev/mapper/vmm-nbd0-kylin--vg-root ext4\n"
+                              "root=/dev/mapper/vmm-nbd0-kylin--vg-root\n")
+        self.assertEqual(err, "")
+
+    def test_no_deployment_fstab_keeps_the_physical_one(self):
+        out, err = self.search(ostree_rc=1)
+        self.assertEqual(out, f"mount_ostree /dev/mapper/vmm-nbd0-kylin--vg-root ext4\n"
+                              f"on: fstab={self.mp}/etc/fstab\nroot=\n")
+        self.assertIn("vm-mount: openKylin: no deployment's fstab", err)
+
+    def test_other_roots_untouched(self):
+        shutil.rmtree(self.mp / "ostree/pkgs")
+        self.assertEqual(self.search(), (f"on: fstab={self.mp}/etc/fstab\nroot=\n", ""))
+        # (No physical fstab: the generic mount_ostree line's, as before.)
+        (self.mp / "ostree/pkgs/ovl-ad3f.1/etc-ovl").mkdir(parents=True)
+        self.assertEqual(self.search(fstab=False), ("on: fstab=\nroot=\n", ""))
+
+    def is_kylin(self, ostree_dep):
+        body = [b for g, b in Blocks().blocks(MOUNT.read_text()) if g == "kylin" and "kmiss=" in b][0]
+        cond = re.search(r"^if (.*); then\n    kylin=yes\n", body, re.M).group(1)
+        r = subprocess.run([BASH, "-c", f"mp={self.mp}\nostree_dep={ostree_dep}\n"
+                            f"if {cond}; then echo yes; else echo no; fi"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_openkylin_steps_without_ostree_dep(self):
+        self.assertEqual(self.is_kylin(""), "yes")
+        self.assertEqual(self.is_kylin("ostree/deploy/openkylin/deploy/ad3f.1"), "yes")
+        shutil.rmtree(self.mp / "ostree/deploy")
+        self.assertEqual(self.is_kylin(""), "no")
+        shutil.rmtree(self.mp / "ostree/pkgs")
+        self.assertEqual(self.is_kylin("ostree/deploy/x/deploy/y.0"), "no")
+
+
 class KylinGrubOther(unittest.TestCase):
     """ht1.sh's OSTREE_OTHER and OSTREE_UNSET for openKylin, on a grub.cfg
     shaped as the oky1 guest's (kylin's grub2-generate: the default's plain

@@ -887,5 +887,70 @@ class TestAtimeProbe(unittest.TestCase):
         self.assertNotIn("rc, out =", q[i + 10:q.index("tree = tree_map(out)")])
 
 
+class TestMountDrive(unittest.TestCase):
+    """bs1-qemu.py's mount_drive: the drive mounted once per boot.  The
+    --adopted path mounted it, then unlock() mounted it again in the same
+    boot; the stacked mount gave bs1-luks's findmnt --target two sources
+    and LUKS (a)'s bs1-adopt refused ("this is unlabelled /dev/sda1
+    /dev/sda1": the KDE rehearsal of 2026-12-13).  Fakes of mount,
+    mountpoint and sleep; the stack's depth in a file."""
+
+    FAKES = {
+        # MOUNT_FAILS: how many tries fail first.
+        "mount": '#!/bin/sh\necho "$*" >>"$FAKE/calls"\nn=$(wc -l <"$FAKE/calls")\n'
+                 '[ "$n" -gt "${MOUNT_FAILS:-0}" ] || exit 32\necho x >>"$FAKE/stack"\n',
+        "mountpoint": '#!/bin/sh\n[ -s "$FAKE/stack" ]\n',
+        "sleep": "#!/bin/sh\nexit 0\n",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.Q = load("bs1_qemu_mount_under_test", BS1 / "bs1-qemu.py")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bs1-mount-", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.fake = os.path.join(self.tmp, "fake")
+        os.makedirs(f"{self.fake}/bin")
+        for name, text in self.FAKES.items():
+            exe(f"{self.fake}/bin/{name}", text)
+        self.at = os.path.join(self.tmp, "mnt")
+
+    def sh(self, fails=0):
+        env = {**os.environ, "FAKE": self.fake, "MOUNT_FAILS": str(fails), "PATH": f"{self.fake}/bin:{os.environ['PATH']}"}
+        return subprocess.run(["sh", "-c", self.Q.mount_drive_cmd(at=self.at)], env=env).returncode
+
+    def read(self, name):
+        try:
+            with open(f"{self.fake}/{name}") as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_mounted_once_per_boot(self):
+        self.assertEqual(self.sh(), 0)
+        self.assertEqual(self.sh(), 0)
+        self.assertEqual(self.sh(), 0)
+        self.assertEqual(self.read("calls"), [f"-t ext4 LABEL=BKOBACKUPA {self.at}"])
+        self.assertEqual(len(self.read("stack")), 1, "a mount stacked on the drive's")
+        self.assertTrue(os.path.isdir(self.at))
+
+    def test_retries_until_it_shows(self):
+        self.assertEqual(self.sh(fails=3), 0)
+        self.assertEqual(len(self.read("calls")), 4)
+        self.assertEqual(len(self.read("stack")), 1)
+
+    def test_never_shows(self):
+        self.assertNotEqual(self.sh(fails=99), 0)
+        self.assertEqual(len(self.read("calls")), 15)
+        self.assertEqual(self.read("stack"), [])
+
+    def test_wired(self):
+        q = (BS1 / "bs1-qemu.py").read_text()
+        self.assertIn("    mount_drive = mount_drive_cmd()\n", q)
+        # The only retrying mount is mount_drive_cmd's.
+        self.assertEqual(q.count("do mount -t ext4 LABEL="), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

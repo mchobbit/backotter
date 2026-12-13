@@ -178,6 +178,20 @@ spec.loader.exec_module(rw1a)
 # BusyBox's mount (EasyOS) guesses a type from the first bytes it reads
 # (the A100's hybrid-ISO drive came up as iso9660, 2026-12-12).
 SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
+
+
+def mount_drive_cmd(label=LABEL, at="/mnt/bs1-backup"):
+    """The guest's shell command that has the drive at AT: mounted, tried
+    for up to 30 s (a USB drive shows late), only if nothing is mounted
+    there yet.  A second mount would stack on the first (the --adopted
+    path's unlock() mounted it in the boot where it was mounted already,
+    and bs1-luks's findmnt --target then gave two sources: KDE rehearsal,
+    2026-12-13), and one umount would leave the other."""
+    return (f"mkdir -p {at}; mountpoint -q {at} || "
+            f"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={label} {at} 2>/dev/null && break; sleep 2; done; "
+            f"mountpoint -q {at}")
+
+
 # vm-run's Secure Boot code (secure_boot).
 SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
 # Guix System (Shepherd) has neither systemctl nor poweroff: its own reboot,
@@ -1073,7 +1087,7 @@ def main():
         os.chmod(passfile, 0o600)
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
-    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
+    mount_drive = mount_drive_cmd()
 
     def boot(name, disks, typed=False, delays=None, pick=None):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the

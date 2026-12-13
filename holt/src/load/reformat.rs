@@ -571,6 +571,8 @@ fn layout_refusal(v: &Value) -> Option<Problem> {
         Some("Puppy Linux".to_string())
     } else if crate::load::zimaos::of(v).is_some() {
         Some("ZimaOS".to_string())
+    } else if crate::load::easyos::of(v).is_some() {
+        Some("EasyOS".to_string())
     } else {
         crate::store::system(id).map(|st| st.name.to_string())
     };

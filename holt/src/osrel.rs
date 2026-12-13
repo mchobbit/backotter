@@ -178,6 +178,11 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// `ZimaOS` 1.8 (the installer's eight GPT partitions with fixed PARTUUIDs)
 /// is p1-p6 raw (p7 too, offline), p7 and p8 as files, nothing regenerated,
 /// and its NVRAM entry made again (`crate::zimaos`, docs/design/zimaos.md).
+/// EasyOS 7.5 (its author's MBR drive image: Limine on a small FAT, and an
+/// ext4 working partition of sfs files and the session) is the files on
+/// those two partitions (`crate::easyos`), restored as they were with
+/// Limine's MBR code and stage 2 in the gap, nothing regenerated
+/// (docs/design/easyos.md).
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -383,6 +388,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (p7 too offline) byte for byte, p7 and p8 as files; 1.8.x only, by
     // check_supported's own clause (docs/design/zimaos.md, decision 5).
     ("zimaos", "1", "ZimaOS 1.8"),
+    // Its author's drive image, not an installed root (crate::easyos): its
+    // os-release is made from DISTRO_SPECS (ID=easyos, VERSION_ID=7.5.3),
+    // never easy.sfs's (Devuan's ID=devuan, VERSION_ID=6); told by
+    // DISTRO_NAME_NORMAL='EasyOS' live, by its working directory offline,
+    // and only 7.5.x by its own check (docs/design/easyos.md).
+    ("easyos", "7", "EasyOS 7.5"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -600,7 +611,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8"), "{e}");
+        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, ZimaOS 1.8 or EasyOS 7.5"), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1582,7 +1593,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, ZimaOS 1.8 or EasyOS 7.5"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

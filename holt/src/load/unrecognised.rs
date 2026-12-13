@@ -88,6 +88,7 @@ fn own_tree(v: &Value) -> bool {
         || super::tinyhat::of(v).is_some()
         || super::puppy::of(v).is_some()
         || super::zimaos::of(v).is_some()
+        || super::easyos::of(v).is_some()
 }
 
 /// Whether a mount of type T needs a filesystem on its device: not swap,

@@ -174,12 +174,16 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   --disk` from the rescue system, docs/design/tinyhat.md), Puppy Linux
   TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
   backup is its ESP and the ext4 holding the sfs files and the save folder,
-  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md)
-  and ZimaOS 1.8 (1.8.x, UEFI: the installer's eight partitions with their
+  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md),
+  ZimaOS 1.8 (1.8.x, UEFI: the installer's eight partitions with their
   fixed PARTUUIDs, p1-p6 raw and the overlay and data ext4s as files, p7
   raw too offline; restored to the dump's exact table, only p8 resized by
   --fit, no grub-install or initramfs, `src/zimaos.rs`, `src/load/zimaos.rs`;
-  live, or offline by `dump --disk`, docs/design/zimaos.md);
+  live, or offline by `dump --disk`, docs/design/zimaos.md)
+  and EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
+  session on the drive, not in zram: its backup is the image's FAT and the
+  ext4 holding the working directory, `src/easyos.rs`; live, or offline by
+  `dump --disk`, docs/design/easyos.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses

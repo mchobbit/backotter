@@ -80,7 +80,7 @@ class Drive(unittest.TestCase):
     def test_mounts_at_mnt(self):
         rc, out, err, calls = self.drive()
         self.assertEqual((rc, out, err), (0, "d=/mnt/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount LABEL={LABEL} /mnt/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /mnt/bs1-backup", f"mount -t xfs LABEL={LABEL} /mnt/bs1-backup"])
         self.assertEqual(calls[0], f"findmnt -nro TARGET -S LABEL={LABEL}")
 
     def test_read_only_mnt_falls_back_to_run(self):
@@ -88,7 +88,7 @@ class Drive(unittest.TestCase):
         mkdir's complaint isn't shown."""
         rc, out, err, calls = self.drive(FAKE_RO="/mnt")
         self.assertEqual((rc, out, err), (0, "d=/run/bs1-backup\n", ""))
-        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", f"mount LABEL={LABEL} /run/bs1-backup"])
+        self.assertEqual(calls[1:], ["mkdir /run/bs1-backup", f"mount -t xfs LABEL={LABEL} /run/bs1-backup"])
 
     def test_neither_can_be_made(self):
         """Stops, saying why, before any mount."""
@@ -111,7 +111,36 @@ class Drive(unittest.TestCase):
             self.log.write_text("")
             rc, out, _, calls = self.drive(FAKE_RO=ro, FAKE_MOUNT_RC="32")
             self.assertEqual((rc, out), (1, ""))
-            self.assertEqual(calls[-1], f"mount LABEL={LABEL} {at}")
+            self.assertEqual(calls[-1], f"mount -t xfs LABEL={LABEL} {at}")
+
+    def test_typed_xfs(self):
+        """The Linux lane's drive is XFS, mounted by type: BusyBox's mount
+        (EasyOS) took the A100's hybrid-ISO drive for iso9660 (2026-12-12)."""
+        text = drive_text()
+        self.assertIn(f"modprobe -q xfs 2>/dev/null; mount -t xfs LABEL={LABEL} $d", text)
+        self.assertNotRegex(text, r"mount LABEL=")
+
+    def test_staged_check(self):
+        """STAGED, after DRIVE before a staged script: a drive without
+        backshot1/ is named, not sh's 127; stage itself goes without it."""
+        src = (BS1 / "backshot1").read_text()
+        m = re.search(r"^STAGED=.*$", src, re.M)
+        out = subprocess.run([BASH, "-c", f'BACKUP_LABEL={LABEL}\n{m.group(0)}\nprintf %s "$STAGED"'],
+                             capture_output=True, text=True, timeout=10)
+        staged = out.stdout
+        self.assertNotIn("'", staged)
+        (self.t / "drv").mkdir()
+        env = {"PATH": str(self.bin), "FAKE_LOG": str(self.log)}
+        r = subprocess.run(["/bin/sh", "-c", f'd={self.t}/drv; {staged}; echo reached'], capture_output=True, text=True, timeout=10, env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"backshot1: LABEL={LABEL} is mounted at {self.t}/drv, but holds no backshot1/", r.stderr)
+        (self.t / "drv/backshot1").mkdir()
+        r = subprocess.run(["/bin/sh", "-c", f'd={self.t}/drv; {staged}; echo reached'], capture_output=True, text=True, timeout=10, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, "reached\n"))
+        for step in ('exec sh \\"\\$d/backshot1/bs1-adopt\\"', 'exec $HBASH \\"\\$d/backshot1/bs1-backup\\" --preflight',
+                     'exec $HBASH \\"\\$d/backshot1/bs1-to-stick\\"', 'exec $HBASH \\"\\$d/backshot1/$script\\" $*'):
+            self.assertIn("$DRIVE; $STAGED; " + step, src)
+        self.assertNotIn("$STAGED; mkdir -p \\$d/backshot1", src)
 
     def test_inside_single_quotes(self):
         """run_on_drive sends it to the stick as sudo -n bash -c '...'."""

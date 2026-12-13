@@ -330,7 +330,8 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// (load/gnomeos.rs), or on `SteamOS` the image's manifest.json
 /// (load/steamos.rs), or on Tiny Hat TINYHAT's squashfs (load/tinyhat.rs),
 /// or on Puppy the frugal install's initrd.gz (load/puppy.rs), or on
-/// `ZimaOS` p7's upper_etc or p8's .log (load/zimaos.rs).
+/// `ZimaOS` p7's upper_etc or p8's .log (load/zimaos.rs), or on
+/// EasyOS the working directory's initrd (load/easyos.rs).
 pub fn restored_marker(layout: &Value) -> &'static str {
     if crate::load::ostree::of(layout).is_some() {
         return crate::load::ostree::MARKER;
@@ -358,6 +359,9 @@ pub fn restored_marker(layout: &Value) -> &'static str {
     }
     if crate::load::zimaos::of(layout).is_some() {
         return crate::load::zimaos::marker(layout);
+    }
+    if crate::load::easyos::of(layout).is_some() {
+        return crate::load::easyos::marker(layout);
     }
     match Family::of_layout(layout) {
         Some(Family::Haiku) => "system",

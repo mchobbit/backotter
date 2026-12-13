@@ -1140,7 +1140,7 @@ mod tests {
         }
         assert!(
             crate::osrel::supported_names()
-                .ends_with(", Puppy Linux TrixiePup64 Wayland 2606 or ZimaOS 1.8")
+                .ends_with(", Puppy Linux TrixiePup64 Wayland 2606, ZimaOS 1.8 or EasyOS 7.5")
         );
     }
 

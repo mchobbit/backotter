@@ -108,7 +108,7 @@ BSD=
 [[ ${LANE_OS:-} != freebsd ]] || BSD=1
 
 # HOSTS: the names the installed system may answer to, its own first, then
-# FORMER_NAMES' (the machine not adopted since it was renamed, or a backup
+# FORMER_NAMES' (a machine not adopted since it was renamed, or a backup
 # from before that restored).  find_host picks one.
 HOSTS=("$SOURCE_HOST.local")
 for h in ${FORMER_NAMES:-}; do HOSTS+=("$h.local"); done

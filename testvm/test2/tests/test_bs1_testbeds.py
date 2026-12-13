@@ -179,7 +179,7 @@ class Selection(Case):
         self.assertIn("testbed choubox isn't ready", self.go("release-drive", conf="choubox")[0].stderr)
 
     def test_thinkpad_conf_still_works_and_says_so_once(self):
-        self.machine("thinkpad.local", A100)     # as the machine answers today
+        self.machine("thinkpad.local", A100)     # a backup from before the rename, restored
         for c in ("thinkpad.conf", "thinkpad", str(self.here / "thinkpad.conf")):
             with self.subTest(conf=c):
                 r, log = self.go("release-drive", conf=c)

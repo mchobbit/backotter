@@ -64,9 +64,9 @@ adapters move between them, so the driver looks for those MACs on each.
 **a100 was `thinkpad`** until 2026-12-13 (and until 2026-11-17 "the Thinkpad"
 was the X13; dated records here and in docs/ keep the old name).
 `BS1_CONF=thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
-machine itself is renamed by its next install or `bs1-adopt`; its backups from
-before that carry the host name `thinkpad`, and restoring one brings the name
-back.  So a conf's `FORMER_NAMES` are names it may still have: the driver tries
+machine itself was renamed that day too; its backups from before carry the
+host name `thinkpad`, and restoring one brings the name back, until the next
+`bs1-adopt`.  So a conf's `FORMER_NAMES` are names it may have: the driver tries
 `a100.local`, then `thinkpad.local`, and takes the one with the right disk;
 phase 1 backs the machine up under either; and `verify` wants the name the
 backup had.  Where both the X13 and the A100 are up as `thinkpad`, avahi calls

@@ -80,7 +80,9 @@ fn tuxedo(kind: Kind) -> Tree {
     boot_fs[1024 + 104] = 0xb0;
     put(&mut img, 2048, &boot_fs);
     put(&mut img, 34816, &fat::sample::fat32(71680, 0x7a3c_1e05, "EFI"));
-    put(&mut img, 106_496, &luks::sample::luks2(LUKS_UUID, ""));
+    // tux-install.sh's plain `cryptsetup -q luksFormat` (cryptsetup 2.7):
+    // no token, no persistent flags (tux1's dump: config_flags []).
+    put(&mut img, 106_496, &luks::sample::luks2_plain(LUKS_UUID, ""));
     // VG `system` with the one LV `root`, all of it (lvcreate -l 100%FREE).
     let mut metadata = lvm::sample::METADATA
         .replacen("vg0 {", "system {", 1)
@@ -325,7 +327,7 @@ fn tuxedo_plan() {
     let lvm = |rest: &str| format!("--devicesfile '' --devices /dev/mapper/{CRYPT} {rest}\n");
     let order = [
         format!(" --uuid={LUKS_UUID} /dev/nvme1n1p3\n"),
-        format!("cryptsetup open --persistent --allow-discards /dev/nvme1n1p3 {CRYPT}\n"),
+        format!("cryptsetup open /dev/nvme1n1p3 {CRYPT}\n"),
         format!("pvcreate {}", lvm(&format!("--uuid Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff --restorefile {}/lvm/system.vg /dev/mapper/{CRYPT}", crate::load::RUN_DIR))),
         format!("vgcfgrestore {}", lvm(&format!("--file {}/lvm/system.vg system", crate::load::RUN_DIR))),
         format!("vgchange {}", lvm("--activate y system")),
@@ -335,6 +337,9 @@ fn tuxedo_plan() {
         at += asm[at..].find(l.as_str()).unwrap_or_else(|| panic!("{l} not after {at}: {asm}")) + l.len();
     }
     assert!(asm.contains("cryptsetup luksFormat ") && asm.contains(" --type=luks2 "), "{asm}");
+    // The source header has no persistent flags (crypttab's `discard` is
+    // not one), so none are written: the open is plain, as on the source.
+    assert!(!asm.contains("--persistent") && !asm.contains("--allow-discards"), "{asm}");
     let f = text(&b, Stage::Format);
     assert!(f.contains("mkfs.ext3 ") || f.contains("-t ext3 "), "{f}");
     assert!(f.contains(" -L BOOT ") && f.contains(&format!(" -U {BOOT} ")), "{f}");
@@ -387,7 +392,7 @@ fn tuxedo_backshot1_keyscript() {
     let asm = text(&b, Stage::Assemble);
     assert!(
         asm.contains(" --key-file=/root/disk-passphrase /dev/nvme1n1p3\n")
-            && asm.contains(&format!("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/nvme1n1p3 {CRYPT}\n")),
+            && asm.contains(&format!("cryptsetup open --key-file=/root/disk-passphrase /dev/nvme1n1p3 {CRYPT}\n")),
         "{asm}"
     );
     let bt = text(&b, Stage::Boot);

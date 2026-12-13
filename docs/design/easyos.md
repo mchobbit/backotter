@@ -13,6 +13,9 @@ support (reviewed twice), HoltTest1 `easyos` (eo3, judge result approved by
 the user) and a full BackShot1 cycle in QEMU all PASS. Open for the user:
 whether load should reset EasyOS's running flags `.fsckme.flg` and
 `.XLOADED` (restore output; below), and merging os/easyos into main.
+The user decided on 2026-12-12 ("Do it"): load resets them for a dump of
+a running EasyOS (deviation 11, below); HoltTest1 (eo4) and BackShot1 are
+to be run again with that bko-holt.
 
 Status 2026-12-12, later (os/easyos, on Puppy's BackShot1 support): the
 BackShot1 scripts are written and unit-tested ("BackShot1 scripts as
@@ -303,6 +306,92 @@ Deviations from the plan, each with its reason:
 10. BackShot1 scripts: written once Puppy's BackShot1 support
     (7e80f3c7 and the rest, from og1/20261211) was in this branch, on
     its framework ("BackShot1 scripts as built", below).
+11. The running flags (restore output; the user's decision, 2026-12-12,
+   "Do it"): a live snapshot always holds the working directory's
+   `.fsckme.flg` (rc.sysinit writes `DEV,ext4,` at each boot, rc.shutdown
+   removes it) and, while X runs, `.XLOADED` `true` (xwin writes `false`,
+   5 bytes, no newline, in place when X exits cleanly). Restored as they
+   were, the restored first boot is one after an improper shutdown (the
+   initrd's init runs `e2fsck -p -f`, whose pass 3 makes a lost+found the
+   source's ext4 hasn't) and the first X start waits on a 30-second "X
+   exited uncleanly" dialog. For a dump of a running EasyOS
+   (`boot.easyos.live`), load's boot stage, after the restore's check and
+   Limine's boot areas (so a failure of this step leaves a disk that
+   boots) and just before the log copy, puts them back as a clean
+   shutdown and X's clean exit leave them (`load/easyos.rs` `flags_cmd`):
+   - `.fsckme.flg`, a regular file holding rc.sysinit's bytes exactly
+     (`DEV,ext4,`, DEV of `[A-Za-z0-9_-]`): removed. One holding `REQUEST`
+     (the shutdown menu's "reboot with a file system check", which
+     rc.shutdown keeps too) is kept; one holding anything else is left,
+     and said. rc.shutdown's other keep, the kernel's fsck warnings of
+     that boot, can't be known and is moot on a new ext4. judge.py states
+     the same rule, DEV being the working partition's name.
+   - `.XLOADED`, a regular file of exactly `true`, written `false` in place
+     (`printf %s false >`), as xwin does: the same inode, mode, owner and
+     xattrs. "As a clean shutdown leaves it" is really "as X's clean exit
+     leaves it": HoltTest1's guest, shut down from the console, keeps
+     `true` through a clean shutdown.
+   - Times: `.XLOADED`'s atime and mtime and the working directory's (the
+     removal would change its mtime) are put back with `touch -r` (ns)
+     from copies taken first; their ctimes change (unavoidable). Nothing
+     in EasyOS reads either flag's times (xwin `cat`s `.XLOADED`, the
+     initrd tests `.fsckme.flg` with `-s`), so keeping them makes the bytes
+     the only change and the restore reproducible (a clean exit would have
+     given the exit's time, which isn't known). Everything else stays as
+     the backup has it. Before each change the step also writes the
+     original times into load.log (`stat`: "easyos: running flags: before
+     the reset, PATH had atime ..., mtime ..."): the saved copies are in
+     `RUN_DIR`, a tmpfs, so a reboot of the rescue in the middle of the
+     step loses them, and the times then stay the change's; the log says
+     what they were.
+   - The working directory is the dump's `wkg_dir` resolved (`cd -P`) and
+     must stay under the working partition's mount point, resolved: a
+     restored link on the way that leads out of it (`a -> /abs` with a
+     `wkg_dir` of `a/easyos`), or a working directory that is itself a
+     link, stops the step with a message and nothing done.
+   - Anything else (a link, other bytes, no flag) is left. A flag the step
+     can't read fails it (exit 1). An offline dump (the source shut down
+     or crashed) restores both as they are: an offline `.fsckme.flg` is an
+     unclean shutdown's, and EasyOS should check its file system then.
+   - `boot.easyos.live` describes the dump, not the snapshot: in
+     production the layout is taken with the snapshot of the running
+     system; HoltTest1 pairs a live dump with a snapshot of the disk after
+     the guest shut down (no `.fsckme.flg`, `.XLOADED` `true`), so there
+     only `.XLOADED` changes.
+   - Resume: the times are saved in `RUN_DIR` (`easyos-wkgdir-times`;
+     `.XLOADED`'s first as `easyos-xloaded-times.new`, promoted to
+     `easyos-xloaded-times` only once its bytes were read as `true`)
+     before each change and removed after the times are back. A boot stage
+     run again finds the flags already reset (nothing done, nothing said),
+     puts back times a stop in between left, writes `false` only over
+     `true`, `false` or nothing (a stop between the truncation and the
+     write), and otherwise leaves `.XLOADED` with its own times and drops
+     the save. The format and restore stages remove the saves
+     (`easyos_flags_clear`; the restore's after the archiver, before the
+     atimes are listed), so no save of another load in the same rescue
+     boot, nor of an earlier restore, is used.
+   - Said: a plan note and the step's comment in `--plan-only` ("EasyOS:
+     dumped running, so the restored working directory's running flags are
+     reset as a clean shutdown leaves them: ..."); the step prints
+     `easyos: running flag easyos/.fsckme.flg removed, ...` and `easyos:
+     running flag easyos/.XLOADED true written false, ...` into load.log
+     (BackShot1's bs1-restore and bs1-verify read those lines in the
+     restored `/mnt/NAME/bko-holt/load.log`). That copy holds this rescue
+     boot's log only: a load resumed after a reboot of the rescue, whose
+     reset ran before the reboot, has no such line there, and bs1 then
+     counts the two flags (and takes e2fsck's lost+found) as for an older
+     bko-holt: a harness-only false FAIL, never a wrong PASS.
+   - Checks: HoltTest1's `judge.py fs --easyos-dump` (ht1.sh passes the
+     source's dump) expects exactly those two changes for a live dump and
+     requires them (`easyos_flags`: `.fsckme.flg` of `DEV,ext4,` missing,
+     `.XLOADED` `true` now `false`, its times kept; the working
+     directory's mtime held to the source's). HoltTest1 eo4 (bko-holt
+     453fef8af7c1) PASSed with it: fsmeta 0 differences, 9 boot-stage
+     items with `.XLOADED`; dumps 0 differences.
+   - Review (2026-12-12, after eo4): the `.new` save, the restore stage's
+     clear, the resolved working directory, the times in load.log, the
+     step after the boot areas, rc.sysinit's bytes only, and a read error
+     failing the step.
 
 Still open for the gate: adversarial review of the holt/src changes; an
 offline test cell from a QEMU install (easyos-bootstrap-qemu.sh) for
@@ -328,6 +417,15 @@ run found: BusyBox mounting the hybrid-ISO drive's XFS partition as iso9660
 per-hardware copies (2117013e) and what the desktop's start writes
 (628f920f). Logs: Bigfoot `~/backotter-work/easyos-a100/`. The A100 is
 left running the restored EasyOS.
+
+**A100 cycle with the running-flag reset (PASS 2026-12-12, 21:31):** bko-holt
+from 6af7035e (`holt-bin-flags2`, sha256 6085d491…; HoltTest1 eo5 PASS, 0
+differences), the same backup `easyos-7.5.3-20261212-192338`: plan, phase2,
+reboot, verify PASS; load's log says the snapshot's `.fsckme.flg` was removed
+and `.XLOADED` written false, the restored first boot ran no e2fsck, and the
+working partition's root has no lost+found, as the source's; compare 0
+unexpected (missing 1, added 20, changed 1019). Log: Bigfoot
+`~/backotter-work/easyos-a100/cycle3.log`.
 
 **bs1-qemu PASS (2026-12-12, czerny, os/easyos 1c195290, port 3170,
 `--reserve 8 6`):** run `easyos-7.5.3-20261212-135211`, repo 1.1G, one
@@ -401,9 +499,14 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
     (`fsckme_flg`) and it is e2fsck's (empty, 0700, 0:0, one block),
     and says the file system's last check and mount count; bs1-manifest
     allows the directory alone, added, only when the baseline has the
-    flag. Not changed (restore output, the user's call): load could leave
-    the running flag out, so that the restored first boot runs no fsck
-    and the partition stays without lost+found, as the source's.
+    flag. Not changed then (restore output, the user's call): load could
+    leave the running flag out, so that the restored first boot runs no
+    fsck and the partition stays without lost+found, as the source's.
+    The user decided so on 2026-12-12 (deviation 11): bs1-verify now
+    expects no lost+found where load's log says it removed the flag
+    (`easyos_flag_reset`), and takes e2fsck's only for a restore whose log
+    doesn't (an older bko-holt, or a kept REQUEST flag). bs1-manifest,
+    which sees only the two manifests, still allows the directory.
   - Written again at each boot with the same bytes and new times, in the
     upper (bs1-manifest's EASYOS_REMADE): the initrd's 15prepare-switch
     copies hwclock, dialog, sg_vpd and capsh from the initrd (`cp -a
@@ -476,8 +579,10 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
         waits on that dialog (the first verify, ~1 min after the boot,
         came before X).
       - As with `.fsckme.flg`, bko-holt load could reset it; that is a
-        change to restore output, so it needs the user's approval, not
-        done.
+        change to restore output, so it needs the user's approval. Done
+        after the user's decision of 2026-12-12 (deviation 11: `true`
+        written `false` for a dump of a running EasyOS). It stays in
+        EASYOS_IN_WD: X's start writes `true` again.
     - `root/Choices/ROX-Filer/PuppyPinBACKUP`: `.xinitrc` copies PuppyPin
       to it at each X start (`cp -a -f`). Here it changed from the
       source's older copy (0644, 1492 bytes) to the baseline's PuppyPin
@@ -490,9 +595,13 @@ private-tmpfs scratch, the overlay root), modelled on its commits 7e80f3c7,
   `<wkg_at>/<wkg_dir>/.session/tempwork/` aren't differences; a
   `lost+found` at the restored working partition's root where
   `root_lost_found` is false stops it (load's mount stage should have
-  removed it, 9a).
+  removed it, 9a). The running flags' reset (deviation 11): the diff's
+  `- <wd>/.fsckme.flg` and `M <wd>/.XLOADED` aren't differences, each only
+  where the restored load.log says load did it (`easyos_flag_said`).
 - bs1-verify: load's log at `/mnt/NAME/bko-holt`; no `lost+found` there
-  when the source had none; the tree from the restored system's own dump.
+  when the source had none (with the flag reset, as load's log says, none
+  even after the first boot; e2fsck's only for a restore whose log
+  doesn't say so); the tree from the restored system's own dump.
 - bs1-qemu.py: the access-time probe on an overlay is also looked for
   under its upper (EasyOS's `/var/tmp` is in the session). On EasyOS
   (`EASYOS_PROBE`) it checks no avahi-daemon, at the source or the

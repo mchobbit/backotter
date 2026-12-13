@@ -689,11 +689,16 @@ def puppy_rules(uppers):
 #     (cp -a -f) at each X start: EASYOS_COPY;
 # Added only when the baseline has the working directory's .fsckme.flg
 # (EASYOS_FSCK_LF): the working partition's lost+found.  A live snapshot
-# always holds that running flag, so the restored disk's first boot is to
-# EasyOS's initrd one after an improper shutdown: init runs /sbin/fscheck,
-# e2fsck -p -f, whose pass 3 makes the lost+found the source's ext4 never
-# had (load removed mke2fs's).  bs1-verify checks it is e2fsck's (empty,
-# 0700, one block).  Only the directory: anything in it is a difference.
+# always holds that running flag; restored by a bko-holt before 2026-12-12
+# (or kept as asking for a check, REQUEST), it makes the restored disk's
+# first boot one after an improper shutdown to EasyOS's initrd: init runs
+# /sbin/fscheck, e2fsck -p -f, whose pass 3 makes the lost+found the
+# source's ext4 never had (load removed mke2fs's).  Load now removes the
+# flag for a dump of a running EasyOS (the user's decision, 2026-12-12),
+# so then there is none: bs1-verify, which reads load's log, holds that
+# (and otherwise that it is e2fsck's: empty, 0700, one block); this
+# compare, which sees only the two manifests, still allows the directory.
+# Only the directory: anything in it is a difference.
 # Added or changed only (EASYOS_ADDED): load's log beside the working
 # directory (mnt/NAME/bko-holt), as Puppy's; root/.gnupg (05first-boot-extra
 # makes it at a first boot); releases/ (written at a version change or a

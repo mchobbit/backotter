@@ -319,7 +319,7 @@ class RestoreWork(Common):
         (self.t / "layout.json").write_text(json.dumps(lay))
         (self.t / "diff.txt").write_text(diff)
         script = (f'RUN="{self.t}"\nATTEMPT="{self.t}"\nchanges=5\nsay() {{ echo "SAY: $*"; }}\ndie() {{ echo "DIE: $*" >&2; exit 1; }}\n'
-                  f'{function(COMMON, "easyos_layout")}{self.block()}echo "changes=$changes"\n')
+                  f'{function(COMMON, "easyos_layout")}{function(COMMON, "easyos_flag_said")}{self.block()}echo "changes=$changes"\n')
         return self.bash(script)
 
     DIFF = ('-    "mnt/nvme0n1p2/easyos/.session/tempwork/work"\n'
@@ -349,6 +349,49 @@ class RestoreWork(Common):
         r = self.run_block({"storage": {}, "boot": {}}, self.DIFF)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("changes=5", r.stdout)
+
+    FLAGS = ('-    "mnt/nvme0n1p2/easyos/.fsckme.flg"\n'
+             'M    "mnt/nvme0n1p2/easyos/.XLOADED"\n')
+
+    def load_log(self, *lines, at="mnt/nvme0n1p2"):
+        d = self.t / "target" / at / "bko-holt"
+        d.mkdir(parents=True, exist_ok=True)
+        # The command's own text is in the log too, with $s$n for the path.
+        (d / "load.log").write_text('sh -c \'...echo "easyos: running flag $s$n removed, as rc.shutdown removes it"\'\n'
+                                    + "".join(f"{x}\n" for x in lines))
+
+    def test_running_flags_reset_by_load(self):
+        """Load's reset of a running EasyOS's flags (its log says so): the
+        diff's .fsckme.flg removed and .XLOADED changed aren't differences."""
+        self.load_log("easyos: running flag easyos/.fsckme.flg removed, as rc.shutdown removes it (the restored first boot runs no e2fsck)",
+                      "easyos: running flag easyos/.XLOADED true written false, as xwin writes it when X exits cleanly")
+        r = self.run_block(layout(), self.FLAGS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("changes=3", r.stdout)
+        self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.fsckme.flg: removed by load", r.stdout)
+        self.assertIn("EasyOS's running flag /mnt/nvme0n1p2/easyos/.XLOADED: true written false by load", r.stdout)
+
+    def test_running_flags_only_where_the_log_says(self):
+        # No such line (an older bko-holt; the command's own text doesn't count).
+        self.load_log()
+        r = self.run_block(layout(), self.FLAGS)
+        self.assertIn("changes=5", r.stdout)
+        self.assertNotIn("running flag", r.stdout)
+        # Only .XLOADED said: only it.
+        self.load_log("easyos: running flag easyos/.XLOADED true written false, as xwin writes it")
+        r = self.run_block(layout(), self.FLAGS)
+        self.assertIn("changes=4", r.stdout)
+        # Other lines of the diff (the flag changed, not removed; another
+        # directory's): counted.
+        self.load_log("easyos: running flag easyos/.fsckme.flg removed", "easyos: running flag easyos/.XLOADED true written false")
+        r = self.run_block(layout(), 'M    "mnt/nvme0n1p2/easyos/.fsckme.flg"\n-    "mnt/nvme0n1p2/other/.XLOADED"\n')
+        self.assertIn("changes=5", r.stdout)
+        # The working directory at the partition's root.
+        lay = layout()
+        lay["boot"]["easyos"]["wkg_dir"] = ""
+        self.load_log("easyos: running flag .fsckme.flg removed")
+        r = self.run_block(lay, '-    "mnt/nvme0n1p2/.fsckme.flg"\n')
+        self.assertIn("changes=4", r.stdout)
 
     def test_lost_found(self):
         (self.t / "target/mnt/nvme0n1p2/lost+found").mkdir(parents=True)
@@ -500,10 +543,57 @@ class FsckLostFound(Common):
         t = VERIFY.read_text()
         a = t.index("if is_easyos; then\n    eo_at=$(root_mount)")
         block = t[a:t.index("elif is_puppy; then", a)]
-        self.assertIn('read -r _ _ eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json")', block)
-        self.assertIn('if [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found', block)
+        self.assertIn('read -r _ eo_dir eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json")', block)
+        self.assertIn('elif [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found', block)
+        self.assertLess(block.index('easyos_flag_reset "$eo_at" "${eo_dir:-.}"'), block.index("easyos_fsck_lost_found"))
         self.assertIn('easyos_fsck_lost_found "$eo_at"', block)
         self.assertIn('test ! -e "$eo_at/lost+found"', block)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class VerifyLostFound(Common):
+    """bs1-verify's EasyOS block, run: where load's log says it removed the
+    snapshot's running flag (2026-12-12's reset), a lost+found at the
+    working partition's root is a failure again; where it doesn't (an
+    older bko-holt), e2fsck's is taken, as before."""
+
+    def run_verify(self, log_lines, lost_found, fsck=True):
+        at = self.t / "mnt/nvme0n1p2"
+        (at / "bko-holt").mkdir(parents=True, exist_ok=True)
+        (at / "bko-holt/load.log").write_text("".join(f"{x}\n" for x in log_lines))
+        if lost_found:
+            (at / "lost+found").mkdir(exist_ok=True)
+        lay = layout()
+        lay["boot"]["easyos"]["wkg"]["fsckme_flg"] = fsck
+        (self.t / "layout.json").write_text(json.dumps(lay))
+        exe(self.bin / "stat", '#!/bin/sh\n[ "$1" = -f ] && { echo 4096; exit 0; }\necho "700 0 0 4096"\n')
+        t = VERIFY.read_text()
+        a = t.index("if is_easyos; then\n    eo_at=$(root_mount)")
+        block = t[a:t.index("elif is_puppy; then", a)] + "fi\n"
+        lib = "".join(function(COMMON, n) for n in ("easyos_layout", "easyos_flag_said", "easyos_flag_reset", "easyos_fsck_lost_found"))
+        script = (f'RUN="{self.t}"\nis_easyos() {{ return 0; }}\nroot_mount() {{ echo "{at}"; }}\n'
+                  'easyos_fsck_said() { echo said; }\n'
+                  'check() { local d=$1; shift; if "$@"; then echo "PASS $d"; else echo "FAIL $d"; fi; }\n'
+                  f'{lib}{block}')
+        r = self.bash(script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    RESET = "easyos: running flag easyos/.fsckme.flg removed, as rc.shutdown removes it (the restored first boot runs no e2fsck)"
+
+    def test_reset_by_load_no_lost_found(self):
+        out = self.run_verify([self.RESET], lost_found=False)
+        self.assertIn("PASS the working partition's root has no lost+found, as the source's had none (load removed mke2fs's, and the snapshot's running flag", out)
+        out = self.run_verify([self.RESET], lost_found=True)
+        self.assertIn("FAIL the working partition's root has no lost+found", out)
+        self.assertNotIn("e2fsck's, made at the restored first boot", out)
+
+    def test_older_restore_takes_e2fscks(self):
+        out = self.run_verify(['echo "easyos: running flag $s$n removed"'], lost_found=True)
+        self.assertIn("PASS the working partition's lost+found is e2fsck's", out)
+        # No flag in the snapshot: none, whatever the log.
+        out = self.run_verify([], lost_found=True, fsck=False)
+        self.assertIn("FAIL the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)", out)
 
 
 @unittest.skipUnless(BASH, "needs bash")

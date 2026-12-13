@@ -7,7 +7,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
-               [--kdelinux VERSION|newest] [--gnomeos]
+               [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -127,6 +127,7 @@ so the list can't grow without anyone seeing it.
 """
 
 import copy
+import hashlib
 import json
 import re
 import sys
@@ -1537,6 +1538,61 @@ def easyos_tempwork(after, trees):
     return out
 
 
+# A running EasyOS's flags (docs/design/easyos.md, deviation 11; the user's
+# decision, 2026-12-12): for a dump of a running EasyOS (--easyos-dump's
+# boot.easyos.live), load's boot stage puts the working directory's two
+# running flags back as a clean shutdown leaves them: rc.sysinit's
+# .fsckme.flg ("DEV,ext4,", DEV the working partition's name) removed, and
+# xwin's .XLOADED "true" written "false" (5 bytes, no newline) in place,
+# with its times, mode and owner, and the working directory's times, kept.
+# So exactly those two changes are expected: .fsckme.flg missing where the
+# source's held "DEV,ext4," (one asking for a check, REQUEST, is kept and
+# held to the source's), and .XLOADED's content where the source's held
+# "true".  Each must have happened: one still as the source had it is a
+# difference.  An offline dump's flags (or a run without --easyos-dump) are
+# held to the source's like every other file.
+EASYOS_XLOADED_TRUE = hashlib.sha256(b"true").hexdigest()
+EASYOS_XLOADED_FALSE = hashlib.sha256(b"false").hexdigest()
+
+
+def easyos_dump(dump_path):
+    """An EasyOS dump's (live, the working partition's names), for
+    easyos_flags: (False, ()) without one or for an offline dump."""
+    if not dump_path:
+        return False, ()
+    e = (load_json(dump_path).get("boot") or {}).get("easyos") or {}
+    names = tuple(p["at"].removeprefix("/mnt/") for p in e.get("partitions") or []
+                  if isinstance(p, dict) and p.get("role") == "wkg" and isinstance(p.get("at"), str))
+    return e.get("live") is True, names
+
+
+def easyos_flags(before, after, trees, live, names=()):
+    """For a running EasyOS's dump (LIVE; NAMES: the dump's names of its
+    working partition), load's reset of its running flags: (STAGE, WRONG,
+    RESET), the expected changes as judge_fs's own-stage rules, the flags
+    that aren't as the reset leaves them, and the flags it resets."""
+    stage, wrong, reset = [], [], []
+    if not live:
+        return stage, wrong, reset
+    for wkg, d in trees:
+        f, x = f"{wkg}/{d}/.fsckme.flg", f"{wkg}/{d}/.XLOADED"
+        plain = {hashlib.sha256(f"{n},ext4,".encode()).hexdigest() for n in (wkg.removeprefix("mnt/"),) + tuple(names)}
+        b = before.get(f) or {}
+        if b.get("type") == "file" and b.get("sha256") in plain:
+            stage.append((rf"^{re.escape(f)}$", {"missing"}, "EasyOS, dumped running: load removes rc.sysinit's running flag .fsckme.flg, as a clean shutdown (rc.shutdown) does, so the restored first boot runs no e2fsck (the user's decision, 2026-12-12)"))
+            reset.append(f)
+            if f in after:
+                wrong.append(f)
+        b = before.get(x) or {}
+        if b.get("type") == "file" and (b.get("size"), b.get("sha256")) == (4, EASYOS_XLOADED_TRUE):
+            stage.append((rf"^{re.escape(x)}$", {"content"}, "EasyOS, dumped running: load writes xwin's running flag .XLOADED false, as X's clean exit does, in place, its times kept (the user's decision, 2026-12-12)"))
+            reset.append(x)
+            a = after.get(x) or {}
+            if a.get("type") != "file" or (a.get("size"), a.get("sha256")) != (5, EASYOS_XLOADED_FALSE):
+                wrong.append(x)
+    return stage, wrong, reset
+
+
 def xfs_attr_bit(src, dst):
     """A restored XFS whose superblock has the ATTR feature bit where the
     source's hasn't: the kernel sets it when the restore makes the first
@@ -2284,7 +2340,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False):
+             gnomeos=False, eos_dump=(False, ())):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -2339,7 +2395,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
     # EasyOS (EASYOS_UPPER's comment): its own stage only, as Tiny Hat's.
     eos = easyos_trees(before)
-    own_stage = own_stage + easyos_stage(eos)
+    eos_flags, eos_wrong, eos_reset = easyos_flags(before, after, eos, *eos_dump)
+    own_stage = own_stage + easyos_stage(eos) + eos_flags
     own_only = tinyhat or bool(eos)
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
@@ -2419,6 +2476,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             real.setdefault("not in the source's record (EasyOS's kernel, initrd, sfs and Limine on the FAT)", []).append(p)
         for p in easyos_tempwork(after, eos):
             real.setdefault("not an empty directory in the restored record (EasyOS's .session/tempwork, which load restores empty)", []).append(p)
+        for p in eos_wrong:
+            real.setdefault("not as load's reset of a running EasyOS's flags leaves it (.fsckme.flg removed, .XLOADED false)", []).append(p)
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
@@ -2543,7 +2602,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
               f"{len(held)} paths of the ESP, TINYHAT and THDATA held to the source's")
     if eos:
         held = [p for p in before if p.startswith(tuple(f"{w}/" for w, _ in eos) + (EASYOS_ESP + "/",))]
-        print(f"EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork: {len(held)} paths of the FAT and the working "
+        reset = f", the running flags reset ({', '.join(eos_reset)})" if eos_reset else ""
+        print(f"EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork{reset}: {len(held)} paths of the FAT and the working "
               f"partition ({', '.join(f'{w}/{d}' for w, d in eos)}: kernel, initrd, sfs, the session's upper) held to the source's")
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
@@ -4356,11 +4416,12 @@ def main():
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
         th_dump = rest[rest.index("--tinyhat-dump") + 1] if "--tinyhat-dump" in rest[:-1] else None
+        eos_dump = rest[rest.index("--easyos-dump") + 1] if "--easyos-dump" in rest[:-1] else None
         judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
-                 gnomeos="--gnomeos" in rest)
+                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump))
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []

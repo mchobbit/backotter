@@ -525,6 +525,32 @@ fn easyos_load_plan() {
     assert!(run.contains("boot-areas /run/x/l.json vda /dev/vdb"), "{bt}");
     assert!(bt.contains("! -path /mnt/bko-target/run/easyos "), "{bt}");
     assert!(bt.contains("/mnt/bko-target/mnt/vda2/bko-holt"), "{bt}");
+    // Dumped running: the running flags reset as a clean shutdown leaves
+    // them, after the restore's check, before the log is copied; said in
+    // the plan's notes and the step's comment (--plan-only prints both).
+    let why = "# EasyOS: dumped running, so the restored working directory's running flags are reset as a clean shutdown leaves them: easyos/.fsckme.flg removed";
+    assert!(bt.contains(why) && bt.contains("easyos/.XLOADED's true written false in place"), "{bt}");
+    let bl: Vec<&str> = bt.lines().filter(|l| !l.starts_with('#')).collect();
+    let fi = bl.iter().position(|l| l.starts_with("sh -c 'p=/mnt/bko-target/mnt/vda2; r=easyos; s=easyos/; ")).unwrap_or_else(|| panic!("{bt}"));
+    let ci = bl.iter().position(|l| l.contains("the dump counted")).unwrap();
+    let ai = bl.iter().position(|l| l.contains(" boot-areas ")).unwrap();
+    let li = bl.iter().position(|l| l.contains("log-copy")).unwrap();
+    assert!(ci < ai && ai < fi && fi < li, "after the boot areas, before the log copy: {bt}");
+    assert!(b.notes.iter().any(|n| n.starts_with("EasyOS: dumped running, so the restored working directory's running flags are reset")), "{:?}", b.notes);
+    // The format stage removes the times an earlier load saved, before its
+    // last command, the lost+found mark.
+    let [dt, xt, xn] = crate::load::easyos::flags_refs();
+    let clear = format!("rm -f {dt} {xt} {xn}");
+    let fmt = stage_text(&b, Stage::Format);
+    let fl: Vec<&str> = fmt.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(fl[fl.len() - 2], clear, "{fmt}");
+    // And the restore stage (with --repo), after the archiver, before the
+    // atimes are listed: a restore made again is a new start for the reset.
+    let br = plan_of(&v, &["--repo", "/run/x/repo", "--snapshot", "latest"]);
+    let rl: Vec<String> = stage_text(&br, Stage::Restore).lines().filter(|l| !l.starts_with('#')).map(str::to_string).collect();
+    let ri = rl.iter().position(|l| *l == clear).unwrap_or_else(|| panic!("{rl:?}"));
+    let arch = rl.iter().position(|l| l.starts_with("rustic-bko") || l.contains(" restore ")).unwrap();
+    assert!(arch < ri && rl[ri + 1].contains("atimes.before"), "{rl:?}");
     // The boot areas boot-areas would write: Limine's stage 1 and 2.
     let w = crate::load::snapcore::boot_area_writes(&v, "vda").unwrap();
     assert_eq!(w.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(), [(0, "the MBR's boot code"), (512, "the gap's core.img (sectors 1 to the first partition)")]);
@@ -637,10 +663,13 @@ fn easyos_unsafe_wkg_dir() {
 fn easyos_load_from_offline_dump() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let t = offline_tree();
+    // Shut down uncleanly: rc.sysinit's running flag still there.
+    t.file(&format!("{OWN_WKG}/easyos/.fsckme.flg"), "vdb2,ext4,");
     let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
     let v = crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-12T00:00:00Z")
         .unwrap();
     assert_eq!(crate::other::restored_marker(&v), "mnt/vdb2/easyos/initrd");
+    assert_eq!(eo(&v).at(&["wkg", "fsckme_flg"]), Some(&Value::Bool(true)));
     let l = Layout::from_json(v.clone()).unwrap();
     let Ok(Parsed::Run(o)) = crate::load::parse_args(&[
         "/run/x/l.json".to_string(),
@@ -675,6 +704,11 @@ fn easyos_load_from_offline_dump() {
     for no in ["chroot ", "grub-install", "efibootmgr"] {
         assert!(!bt.lines().filter(|l| !l.starts_with('#')).any(|l| l.contains(no)), "{no}: {bt}");
     }
+    // Offline: the flags restored as they are (a .fsckme.flg there is an
+    // unclean shutdown's, and EasyOS should check its file system).
+    assert!(!bt.contains("running flag") && !bt.contains(".XLOADED"), "{bt}");
+    assert!(!fmt.contains("easyos-wkgdir-times") && !r.contains("easyos-wkgdir-times"), "{fmt}{r}");
+    assert!(!b.notes.iter().any(|n| n.contains("running flags")), "{:?}", b.notes);
 }
 
 /// A working partition whose root has lost+found (made by another mke2fs):

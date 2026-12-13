@@ -723,5 +723,196 @@ class Space(unittest.TestCase):
             self.assertLess(Path(w, "stick-key.qcow2").stat().st_blocks * 512, 4 * 1048576)
 
 
+def qfn(name):
+    """A function of the rehearsal script, from `NAME() {` to its closing brace."""
+    return re.search(rf"(?ms)^{re.escape(name)}\(\) \{{.*?^\}}$", QTEXT).group(0)
+
+
+def heredoc(var):
+    """VAR=$(cat <<'EOS' ... EOS)'s body."""
+    return re.search(rf"(?ms)^{var}=\$\(cat <<'EOS'\n(.*?)\nEOS\n\)$", QTEXT).group(1)
+
+
+CHECK = 'fails=()\ncheck() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class G3(unittest.TestCase):
+    """G3=1: the testbed g3's layout (SATA, the drive on the stick, the stick first)."""
+
+    def sh(self, script, *args, env=None, cwd=None):
+        e = {**os.environ, **(env or {})}
+        e["PATH"] += os.pathsep + "/usr/sbin:/sbin"
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script, "x", *args], capture_output=True, text=True,
+                              timeout=120, env=e, cwd=cwd)
+
+    def vm_args(self, g3, *args):
+        """What vm() gives QEMU."""
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d, "qemu-system-x86_64")
+            q.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            q.chmod(0o755)
+            r = self.sh(qfn("vm") + '\nvm "$@"; wait; cat "$W/qemu-$1.log"', *args,
+                        env=dict(PATH=d + os.pathsep + os.environ["PATH"], W=d, INTERNAL="/d/internal.qcow2", G3=g3, OVMF="/ovmf", PORT="1",
+                                 SERIAL="BKOZIMATEST", STICK_SERIAL="BKOSTICK", BIG="bs1-g3test" if g3 else "mybig512"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.replace(d, "W")
+
+    def test_vm_unset_is_the_a100s(self):
+        a = self.vm_args("", "rescue", "rescue")
+        z = "discard=unmap,detect-zeroes=unmap"
+        devs = [x for x in a.splitlines() if x.startswith(("if=none", "nvme", "usb-storage", "ide-hd"))]
+        self.assertEqual(devs, [
+            f"if=none,id=internal,format=qcow2,file=/d/internal.qcow2,{z}", "nvme,drive=internal,serial=BKOZIMATEST",
+            f"if=none,id=stick,format=qcow2,file=W/stick.qcow2,{z}", "usb-storage,bus=usb.0,drive=stick,bootindex=1",
+            f"if=none,id=big,format=raw,file=W/mybig512.raw,{z}", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512",
+            "if=none,id=decoy,format=raw,file=W/decoy.raw", "usb-storage,bus=usb.0,drive=decoy,serial=BKODECOY"])
+        a = self.vm_args("", "zimaos")
+        self.assertIn("nvme,drive=internal", a)
+        self.assertNotIn("usb-storage", a)
+
+    def test_vm_g3(self):
+        a = self.vm_args("1", "rescue", "rescue")
+        self.assertIn("\nide-hd,bus=ide.0,drive=internal,serial=BKOZIMATEST\n", a)
+        self.assertIn("\nusb-storage,bus=usb.0,drive=stick,serial=BKOSTICK,bootindex=1\n", a)
+        self.assertIn("drive=decoy", a)
+        self.assertNotRegex(a, "nvme|id=big")
+        # ZimaOS boots with the stick plugged in, and with no bootindex: it
+        # would take ZimaOS's own entry from BootOrder.
+        a = self.vm_args("1", "zimaos")
+        self.assertIn("\nusb-storage,bus=usb.0,drive=stick,serial=BKOSTICK\n", a)
+        self.assertNotRegex(a, "nvme|id=big|bootindex|decoy")
+
+    def test_bad_g3(self):
+        r = subprocess.run([BASH, str(QEMU), "a", "b", "c"], capture_output=True, text=True, timeout=30, env=dict(os.environ, G3="yes"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("HARNESS: G3 is 1 or unset", r.stderr)
+
+    def test_default_has_no_g3_step(self):
+        # Each call of a g3_ function outside them is behind G3.
+        body = re.sub(r"(?ms)^g3_\w+\(\) \{.*?^\}$", "", QTEXT.split("\nset -euo pipefail\n", 1)[1])
+        for line in body.splitlines():
+            if re.search(r"\bg3_\w+", line) and not line.lstrip().startswith(("#", "g3_zimaos ")):
+                self.assertRegex(line, r"^\s*(\[\[ -z \$G3 \]\] \|\||if \[\[ -n \$G3 \]\]; then) ", line)
+        self.assertIn("[[ -n $G3 ]] || return 0", qfn("g3_zimaos"))
+
+    def test_partition_names(self):
+        # The old disk's partitions, and TP: p before the number only after a digit.
+        line = re.search(r"(?m)^case \$d in .*?esac", QTEXT).group(0)
+        for d, p in (("/dev/nvme0n1", "/dev/nvme0n1p"), ("/dev/sda", "/dev/sda")):
+            self.assertEqual(self.sh(f"d={d}\n{line}\necho $p").stdout.strip(), p)
+        self.assertNotIn("${TDEV}p1", QTEXT)
+        on = "harness() { echo \"H $*\"; exit 2; }\non() { printf '%s\\n' \"$OUT\"; }\nSERIAL=BKOZIMATEST\n"
+        r = self.sh(on + qfn("g3_disk") + '\ng3_disk; echo "$TDEV $TP"', env={"OUT": "sda BKOSTICK usb\nsdb BKOZIMATEST sata\nsr0  sata"})
+        self.assertEqual(r.stdout.splitlines()[-1], "sdb sdb", r.stderr)
+        for out in ("sda BKOSTICK usb", "nvme0n1 BKOZIMATEST nvme", "sdb BKOZIMATEST usb"):
+            self.assertEqual(self.sh(on + qfn("g3_disk") + "\ng3_disk", env={"OUT": out}).returncode, 2, out)
+
+    def test_the_stick_first(self):
+        f = qfn("g3_firmware")
+        self.assertIn('bash "$t/bs1-stick-switch" internal', f)
+        self.assertIn('efi.write("SysPrep0000", option)', f)
+        self.assertIn('efi.write("SysPrepOrder", struct.pack("<H", 0))', f)
+        self.assertIn(r'"\\EFI\\BOOT\\BOOTX64.EFI"', f)
+        for n in ("bs1-common", "bs1-efi", "bs1-stick-switch"):
+            self.assertTrue((QEMU.parent / "backshot1" / n).is_file())
+        efi = (QEMU.parent / "backshot1" / "bs1-efi").read_text()
+        for fn in ("ensure_mounted", "load_option", "write", "show_path", "parse_option"):
+            self.assertIn(f"\ndef {fn}(", efi)
+        # Set once the drive is unmounted, before the stick goes off.
+        self.assertLess(QTEXT.index('"the drive unmounts (the image isn\'t busy)"'), QTEXT.index("[[ -z $G3 ]] || g3_firmware"))
+        self.assertLess(QTEXT.index("[[ -z $G3 ]] || g3_firmware"), QTEXT.index("\nvm_off backotter"))
+
+    @unittest.skipUnless(SFDISK and shutil.which("qemu-img"), "no sfdisk or qemu-img")
+    def test_stick_partition_4(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = Path(d, "test.img")
+            with open(img, "wb") as f:
+                f.write(os.urandom(12 * 1048576))
+            subprocess.run([SFDISK, "-q", "--label", "gpt", str(img)], input="start=2048,size=4096\nsize=4096\nsize=6144\n",
+                           text=True, check=True, capture_output=True)
+            orig = img.read_bytes()
+            r = self.sh('qemu-img create -q -f qcow2 -F raw -b "$IMG" "$W/stick.qcow2"\nbytes=$(stat -c %s "$IMG")\n' + qfn("g3_stick") +
+                        '\ng3_stick\nqemu-img convert -O raw "$W/stick.qcow2" "$W/out.raw"', env=dict(W=d, IMG=str(img), G3_STICK_GIB="1"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(img.read_bytes(), orig)
+            self.assertFalse(Path(d, "g3-table.raw").exists())
+            out = Path(d, "out.raw")
+            self.assertEqual(out.stat().st_size, 1 << 30)
+            self.assertIn("No errors", subprocess.run([SFDISK, "--verify", str(out)], capture_output=True, text=True).stdout)
+            parts = re.findall(r"start= *(\d+), size= *(\d+)", subprocess.run([SFDISK, "-d", str(out)], capture_output=True, text=True).stdout)
+            self.assertEqual(parts[:3], [("2048", "4096"), ("6144", "4096"), ("10240", "6144")])
+            self.assertEqual(len(parts), 4)
+            self.assertGreater(int(parts[3][1]) * 512, (1 << 30) - 20 * 1048576)
+            with open(out, "rb") as f:      # the three partitions as they were
+                f.seek(2048 * 512)
+                self.assertEqual(f.read(14336 * 512), orig[2048 * 512:16384 * 512])
+
+    def test_sentinel(self):
+        plant = re.search(r"(?s)<<'EOS' \|\| harness \"can't plant.*?\n(.*?)\nEOS\n", qfn("g3_plant")).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d, "runs", "sentinel-1.0-20260101-000000")
+            r = self.sh(plant, str(run))
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            def record():
+                return self.sh(heredoc("G3_SENTINEL"), str(run)).stdout
+            a = record()
+            self.assertEqual(len(a.splitlines()), 19)
+            self.assertIn('== 19 ]] || harness "the sentinel run\'s record isn\'t whole', qfn("g3_plant"))
+            self.assertNotIn((run / "repo-password").read_text(), a)
+            (run / "layout.json").read_text()
+            self.assertEqual(record(), a)    # reading changes nothing
+            for change in (lambda: (run / "baseline/unlock.txt").chmod(0o600), lambda: (run / "new").write_text("x"),
+                           lambda: (run / "PHASE1_OK").write_text("y"), lambda: (run / "baseline/link").unlink()):
+                before = record()
+                change()
+                self.assertNotEqual(record(), before)
+
+    def test_mounts_seen(self):
+        # G3_MOUNTS against this machine's own mount table: / as if it were the stick's.
+        dev = next((l.split()[2] for l in open("/proc/self/mountinfo") if l.split()[4] == "/"), None)
+        if dev is None:
+            self.skipTest("no / in mountinfo")
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "lsblk").write_text(f"""#!/bin/sh
+case "$*" in
+*NAME,SERIAL*) printf 'sda BKOZIMATEST\\nsdb BKOSTICK\\n' ;;
+*NAME,LABEL*) printf 'sdb \\nsdb2 ESP\\nsdb4 bs1-g3test\\n' ;;
+*MAJ:MIN,NAME*) printf '250:1 sdb\\n%s sdb4\\n' "${{DEV4:-250:5}}" ;;
+esac
+""")
+            Path(d, "journalctl").write_text("#!/bin/sh\necho 'EXT4-fs (sda7): mounted filesystem x'\n[ -z \"${WAS:-}\" ] || echo 'EXT4-fs (sdb4): mounted filesystem y r/w'\n")
+            for n in ("lsblk", "journalctl"):
+                Path(d, n).chmod(0o755)
+            f = Path(d, "m.txt")
+            for env, serial, bad in (({}, "BKOSTICK", []), ({"DEV4": dev}, "BKOSTICK", ["the drive with the keys", "no partition of the stick"]),
+                                     ({"WAS": "1"}, "BKOSTICK", ["the drive with the keys"]), ({}, "OTHER", ["ZimaOS sees the stick"])):
+                e = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], **env)
+                r = subprocess.run(["sh", "-s", "--", serial, "bs1-g3test"], input=heredoc("G3_MOUNTS"), capture_output=True, text=True, timeout=60, env=e)
+                f.write_text(r.stdout + r.stdout)      # two looks
+                self.assertNotIn("sda7", r.stdout)
+                v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
+                self.assertEqual(v.returncode, 0, v.stderr)
+                fails = [l for l in v.stdout.splitlines() if l.startswith("FAIL")]
+                self.assertEqual(len(fails), len(bad), (env, r.stdout, v.stdout))
+                for want, got in zip(bad, fails):
+                    self.assertIn(want, got)
+            # Nothing read (no SSH): no pass.
+            f.write_text("")
+            v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
+            self.assertIn("FAIL boot: ZimaOS sees the stick", v.stdout)
+
+    def test_grub_seen_leaving(self):
+        msg = b"BackShot1: leaving the stick for the internal disk. Press Esc for the rescue\r\n system."
+        self.assertIn(msg[:50].decode(), (QEMU.parent / "backshot1" / "bs1-stick-switch").read_text())
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "c.log")
+            for data, n in ((b"GNU GRUB\r\n\0BackOtter", 0), (b"\x1b[2J\x1b[01;01H" + msg + b"\r\n5 seconds\xff", 1),
+                            (b"a\r\n".join([msg, msg]), 2), (b"BackShot1: leaving \x1b[0mthe sti\r\nck for the internal disk", 1)):
+                f.write_bytes(data)
+                self.assertEqual(self.sh(qfn("g3_left") + '\ng3_left "$1"', str(f)).stdout.strip(), str(n), data)
+
+
 if __name__ == "__main__":
     unittest.main()

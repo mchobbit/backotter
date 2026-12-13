@@ -219,6 +219,65 @@
 # BS1_STEP_LIMIT: seconds for each driver word in bs1 (default 10800).
 # ADD_SSH_KEY goes through to the bootstrap.
 #
+# G3=1: the testbed g3 (GMKtec NucBox G3 Pro) rehearsed, not the A100's
+# layout; unset, nothing of this.  PHASES then defaults to "bootstrap bs1"
+# (offline and live are refused), both with G3=1; the space is the same
+# estimate (256, the bootstrap's and bs1's shares: about 14.6 GiB with that
+# IMAGE, the network repository in the place of the drive's), so --reserve
+# 20 10:
+#
+#   cd /mnt/bko-ram && WEAR_TAG=zimaos:g3reh1 ~/backotter-work/cmp-run.sh --reserve 20 10 \
+#       env G3=1 ~/backotter-work/zimaos-wt/testvm/realworld/zimaos-restore-qemu.sh TEST_IMG \
+#       ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img \
+#       ~/backotter-work/zimaos-wt/holt-out/bko-holt /mnt/bko-ram/zimaos-g3reh1
+#
+# The machine: the internal disk on SATA (AHCI), serial BKOZIMATEST; one USB
+# stick, serial BKOSTICK, whose own partition 4 (ext4, bs1-g3test) is the
+# drive; that stick started first at every boot (zimaos-bootstrap-qemu.sh's
+# header says how), so each way back to ZimaOS goes through its GRUB, as
+# g3.conf's STICK_SWITCH has it.  The conf is g3.conf's keys with these
+# values.  The network repository: this host's restic-rest-server (Debian's
+# package; needed for G3=1 alone) on 127.0.0.1:REST_PORT (default PORT +
+# 10000), which the guest reaches as 10.0.2.2, its data, its login (bs1) and
+# a random password in WORK_DIR/rest; started by this run, stopped by its PID
+# when this script ends, however it does (and by the kernel, setpriv
+# --pdeathsig, should this script be killed).
+#
+# The steps (g3_run): ZimaOS up; to-stick --no-drive, stage --rescue with a
+# wrong rest-password, reboot; phase1-offline, which must stop at its check
+# of the server's login with nothing made; stage again with the right one;
+# phase1-offline; a plain `systemctl reboot` on ZimaOS; round 1 word by word,
+# round 2 by cycle-offline, as bs1's; the stick once more.  What fails it
+# (exit 1), beside all bs1's checks:
+#   - at any ZimaOS boot (the bootstrap's two as well), anything of the stick
+#     mounted in any process's mount namespace, or partition 4 mounted even
+#     for a moment by the kernel's log (the driver's drive-guard would have
+#     unmounted it).  Looked at every 5 s from the end of startup until the
+#     machine is up G3_WATCH s (default 120): rehearsal 5 (2026-12-13, the
+#     automounter still on) had partitions 1-3 mounted by the end of startup
+#     at all its five boots, ~30-40 s after the restart: three times that;
+#   - the stick's GRUB not seen leaving for the internal disk (the serial
+#     console) at any ZimaOS boot, which would mean the switch wasn't tried;
+#   - the sentinel run on partition 4 (planted by the bootstrap, before
+#     ZimaOS first ran) other than g3-sentinel.txt, at round 1 and at the end;
+#   - the run's repository not on the REST server, a repo directory on the
+#     drive, repo-url other than BACKUP_REPO/RUN;
+#   - no whole copy of the run on the controller (its password, repo-url and
+#     PHASE1_OK) at the moment the driver restarts the stick after phase 1
+#     (the ssh shim notes it: bs1/g3-restarts.txt);
+#   - ZimaOS not back after its own plain restart;
+#   - the REST password or a run's in any log or record here (but for rest/,
+#     the keys/ and bs1/saved/).
+# Facts only, no check: ZimaOS's lsblk serial of the SATA disk and its
+# vpd_pg80, avahi-daemon, the host name, the automounter's state
+# (bs1/g3-facts-NAME.txt).
+#
+# What it can't show: g3's own firmware (OVMF runs the stick as a SysPrep
+# entry, so BootCurrent isn't set on the stick, and after GRUB's exit it goes
+# to BootNext, then BootOrder; g3's firmware has the stick first in its own
+# order and entries of its own), g3's disk, stick, network and mDNS, and the
+# real REST server.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -228,6 +287,8 @@ IMAGE=${2:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 HOLT=${3:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 W=${4:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 PORT=${5:-2973}
+G3=${G3:-}
+[[ -z $G3 ]] || PHASES=${PHASES:-bootstrap bs1}
 PHASES=${PHASES:-bootstrap offline bs1}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TESTVM=$(dirname "$HERE")
@@ -242,6 +303,15 @@ ZD=/run/bko-zr/drive              # where ZimaOS has it (its / is a read-only sq
 SUB=backshot1/zimaos-restore      # this rehearsal's directory on the drive
 DRIVER=$HERE/backshot1/backshot1  # BackShot1's driver (the bs1 phase), this checkout's
 ZHOST=zimatest                    # zimaos-bootstrap-qemu.sh's HOST: bs1.conf's SOURCE_HOST
+STICK_SERIAL=BKOSTICK              # G3: the stick's (the conf's STICK_SERIAL)
+G3_STICK_GIB=40                   # G3: its size, as the bootstrap's
+G3_RUN=sentinel-1.0-20260101-000000    # G3: the bootstrap's planted run
+G3_WATCH=${G3_WATCH:-120}         # G3: ZimaOS's mounts are watched until it is up this long
+if [[ -n $G3 ]]; then
+    BIG=bs1-g3test
+    REST_PORT=${REST_PORT:-$((PORT + 10000))}       # the REST server's
+    REST_URL=http://bs1@10.0.2.2:$REST_PORT/bs1     # it, from the guest (slirp's name for this host)
+fi
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "zimaos-restore-qemu: HARNESS: $*" >&2; exit 2; }
@@ -262,6 +332,11 @@ has() { [[ " $PHASES " == *" $1 "* ]]; }
 for p in $PHASES; do
     case $p in bootstrap|offline|live|bs1) ;; *) echo "PHASES: bootstrap, offline, live and bs1, not $p" >&2; exit 2 ;; esac
 done
+case $G3 in ''|1) ;; *) die "G3 is 1 or unset, not \"$G3\"" ;; esac
+if [[ -n $G3 ]]; then
+    if has offline || has live; then die "G3=1 has the phases bootstrap and bs1 only, not PHASES=\"$PHASES\""; fi
+    [[ $G3_WATCH =~ ^[1-9][0-9]*$ && $REST_PORT =~ ^[1-9][0-9]*$ ]] || die "G3_WATCH and REST_PORT are numbers, not \"$G3_WATCH\" and \"$REST_PORT\""
+fi
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
 [[ -s $IMG ]] || die "no $IMG"
@@ -284,6 +359,11 @@ if has bs1; then
         die "the bs1 phase needs libarchive's tar (bsdtar) here, for the driver's stage: apt-get install -y libarchive-tools"
     MAC=$(sed -n 's/^USB_MACS="\([0-9a-f:]\{17\}\)[ "].*/\1/p' "$DRIVER")
     [[ -n $MAC ]] || die "can't read the driver's first MAC (USB_MACS=) in $DRIVER"
+fi
+if [[ -n $G3 ]] && has bs1; then
+    for t in restic-rest-server setpriv; do type -P "$t" >/dev/null || die "G3=1 needs $t here"; done
+    python3 -I -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1])))' "$REST_PORT" 2>/dev/null ||
+        die "port $REST_PORT on 127.0.0.1 is taken (REST_PORT=, the REST server's)"
 fi
 # The header's estimate (MiB) for the phases run: WORK_DIR's and the NVMe
 # disks', and the files they replace.
@@ -313,21 +393,27 @@ fi
 if has bootstrap; then
     echo "== bootstrap: zimaos-bootstrap-qemu.sh (bootstrap-qemu.log)"
     set +e
-    DISK_DIR=$D bash "$HERE/zimaos-bootstrap-qemu.sh" "$IMG" "$IMAGE" "$W" "$PORT" >"$W/bootstrap-qemu.log" 2>&1
+    G3=$G3 DISK_DIR=$D bash "$HERE/zimaos-bootstrap-qemu.sh" "$IMG" "$IMAGE" "$W" "$PORT" >"$W/bootstrap-qemu.log" 2>&1
     rc=$?
     set -e
     grep -E '^(==|  FAIL|PASS|FAILED)' "$W/bootstrap-qemu.log" | tail -n 20 || true
     [[ $rc == 0 && $(tail -n 1 "$W/bootstrap-qemu.log") == PASS ]] ||
         { echo "FAILED: the bootstrap rehearsal (exit $rc; bootstrap-qemu.log)"; exit 1; }
 fi
-for f in "$INTERNAL" "$W/vars.fd" "$W/stick-key.qcow2" "$W/$BIG.raw" "$K/id_ed25519" "$K/known_hosts" "$K/ssh_host_ed25519_key.pub"; do
+BIG_IMG=$W/$BIG.raw
+[[ -z $G3 ]] || BIG_IMG=$W/stick.qcow2    # the drive is on the stick
+for f in "$INTERNAL" "$W/vars.fd" "$W/stick-key.qcow2" "$BIG_IMG" "$K/id_ed25519" "$K/known_hosts" "$K/ssh_host_ed25519_key.pub"; do
     [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"
 done
+if [[ -n $G3 ]]; then
+    [[ -s $W/g3-sentinel.txt && $(qemu-img info -U --output=json "$W/stick.qcow2" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])') == $((G3_STICK_GIB << 30)) ]] ||
+        die "$W/stick.qcow2 isn't a G3=1 bootstrap's: run that phase again (PHASES) with G3=1"
+fi
 if has bs1; then
     for f in "$K/id_ed25519.pub" "$K/ssh_host_ed25519_key"; do [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"; done
     # The header's drive: bs1-zimaos backup asks for ~28 GiB free on it.
-    big=$(stat -c %s "$W/$BIG.raw")
-    ((big >= BIG_GIB << 30)) ||
+    big=$(stat -c %s "$W/$BIG.raw" 2>/dev/null) || true
+    [[ -n $G3 ]] || ((big >= BIG_GIB << 30)) ||
         die "the fake $BIG is $((big >> 20)) MiB, and bs1-zimaos backup asks for ~28 GiB free on it (p1-p7 twice at their full size, and p8's in use): run the bootstrap phase again (PHASES), which makes it $BIG_GIB GiB, sparse"
 fi
 # The bootstrap's stick (its key, over TEST_IMG), under an overlay of this run's own.
@@ -335,6 +421,8 @@ fi
     die "$W/stick-key.qcow2 isn't over $IMG: give the TEST_IMG the bootstrap phase had, or run it again (PHASES)"
 rm -f "$STICK"
 qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick-key.qcow2" "$STICK" 16G
+# G3: over the bootstrap's own stick, which has partition 4 and the switch.
+[[ -z $G3 ]] || { rm -f "$STICK"; qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick.qcow2" "$STICK"; }
 mkdir -p "$W/offline" "$W/live"
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
@@ -350,7 +438,7 @@ put() { ON_TIMEOUT=3600 as "$1" "umask 077 && mkdir -p \"\$(dirname $3)\" && cat
 pull() { as "$1" "cat $2" >"$3"; }
 
 qemu_pid=
-vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt, drive, bs1src, bs1stick
+vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt, drive, bs1src, g3src (on SATA), bs1stick
     # Zeroes written allocate nothing (the header): every disk with these.
     local n=$1 a d=() z=discard=unmap,detect-zeroes=unmap
     shift
@@ -363,6 +451,7 @@ vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt
         # bs1: the source's overlay, and the stick plugged in but not first
         # to boot (BootNext takes the machine there, as on the A100).
         bs1src) d+=(-drive "if=none,id=src,format=qcow2,file=$BS1SRC,$z" -device "nvme,drive=src,serial=$SERIAL") ;;
+        g3src) d+=(-drive "if=none,id=src,format=qcow2,file=$BS1SRC,$z" -device "ide-hd,bus=ide.0,drive=src,serial=$SERIAL") ;;
         bs1stick) d+=(-drive "if=none,id=stick,format=qcow2,file=$STICK,$z" -device "usb-storage,bus=usb.0,drive=stick,serial=BKOSTICK") ;;
         *) die "vm: no attachment $a" ;;
         esac
@@ -1039,6 +1128,316 @@ if has live; then
     fi
 fi
 
+# --- g3 --------------------------------------------------------------------
+# G3=1 (the header): bs1's section on the testbed g3's layout, by its
+# functions.  From here to g3_left's end as zimaos-bootstrap-qemu.sh has it.
+# G3_SENTINEL: sh for the stick, as root: each path of the planted run $1
+# (mode, owner, size, times but the atime, link target), then each file's
+# SHA-256.
+G3_SENTINEL=$(cat <<'EOS'
+cd "$1" || exit 1
+find . -printf '%P %y %m %U:%G %s %T@ %C@ %n %l\n' | LC_ALL=C sort
+find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2
+EOS
+)
+# G3_MOUNTS: sh for ZimaOS, as root: the disk with serial $1 (STICK) and its
+# partition labelled $2 (DRIVE), by kernel name; each mount of any of it in
+# any process's mount namespace, by device number (MOUNTED NAME TARGET FSTYPE
+# OPTIONS); what this boot's kernel said of its file systems (KERNEL ...: an
+# ext4 mount that is gone again still shows there).
+G3_MOUNTS=$(cat <<'EOS'
+d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2 == s { print $1 }')
+p=
+[ -z "$d" ] || p=$(lsblk -lnro NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
+echo "UPTIME $(cut -d. -f1 /proc/uptime)"
+echo "STICK ${d:-none}"
+echo "DRIVE ${p:-none}"
+[ -n "$d" ] || exit 0
+devs=$(lsblk -lnro MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
+cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" '
+    BEGIN { n = split(devs, w, " "); for (i = 1; i < n; i += 2) dev[w[i]] = w[i + 1] }
+    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }' | sort -u
+{ journalctl -k -b --no-pager -o cat 2>/dev/null || dmesg; } | grep -E "fs \($d[0-9]*\)" | sed 's/^/KERNEL /'
+EOS
+)
+# g3_verdict NAME FILE: FILE (G3_MOUNTS's output, once or more) held to what
+# g3 needs: a drive with keys that ZimaOS can read is a FAIL.
+g3_verdict() {
+    local n=$1 f=$2 p
+    p=$(sed -n 's/^DRIVE //p' "$f" | tail -n 1)
+    check "$n: ZimaOS sees the stick ($STICK_SERIAL) and its partition $BIG (${p:-unread})" bash -c '[[ $1 =~ ^sd[a-z]+4$ ]] && ! grep -qE "^(STICK|DRIVE) none" "$2"' bash "$p" "$f"
+    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it" bash -c '! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f"
+    check "$n: ZimaOS has no partition of the stick mounted" bash -c '[[ -s $1 ]] && ! grep -q "^MOUNTED " "$1"' bash "$f"
+    grep '^MOUNTED ' "$f" | sort -u | sed 's/^/    /' || true
+}
+# g3_left CONSOLE: how many times the stick's GRUB said there that it leaves
+# for the internal disk (bs1-stick-switch's words; OVMF's console is the
+# serial port too).
+g3_left() {
+    LC_ALL=C tr -d '\000\r\n' <"$1" | LC_ALL=C sed 's/\x1b\[[0-9;=?]*[A-Za-z]//g' |
+        { LC_ALL=C grep -ao 'leaving the stick for the internal disk' || true; } | wc -l
+}
+# g3_rest_code PASSWORD_FILE: what the REST server says to bs1's login with that password.
+g3_rest_code() {
+    python3 -I - "$REST_PORT" "$1" <<'EOS'
+import base64, sys, urllib.error, urllib.request
+pw = open(sys.argv[2]).read()
+r = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/bs1/none/config",
+                           headers={"Authorization": "Basic " + base64.b64encode(f"bs1:{pw}".encode()).decode()})
+try:
+    print(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=10).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except OSError:
+    print("none")
+EOS
+}
+REST=$W/rest rest_pid=
+# g3_rest_start: the REST server with a login of its own, up and ours: it
+# takes this run's password (404, no such repository) and no other (401).
+g3_rest_start() {
+    local c=
+    rm -rf "$REST"
+    (umask 077
+     mkdir -p "$REST/data"
+     head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$REST/password"
+     head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$REST/wrong-password"
+     python3 -I - "$REST" <<'EOS'
+import base64, hashlib, sys
+d = sys.argv[1]
+h = hashlib.sha1(open(d + "/password", "rb").read()).digest()
+open(d + "/htpasswd", "w").write("bs1:{SHA}" + base64.b64encode(h).decode() + "\n")
+EOS
+    ) || die "can't make the REST server's login"
+    trap 'vm_kill; g3_rest_stop' EXIT
+    setpriv --pdeathsig TERM "$(type -P restic-rest-server)" --path "$REST/data" --listen "127.0.0.1:$REST_PORT" \
+        --private-repos --htpasswd-file "$REST/htpasswd" </dev/null >"$BS1/rest-server.log" 2>&1 &
+    rest_pid=$!
+    for _ in $(seq 30); do
+        kill -0 "$rest_pid" 2>/dev/null || die "the REST server didn't start (bs1/rest-server.log)"
+        c=$(g3_rest_code "$REST/password")
+        [[ $c == none ]] || break
+        sleep 1
+    done
+    [[ $c == 404 && $(g3_rest_code "$REST/wrong-password") == 401 ]] || die "the REST server on 127.0.0.1:$REST_PORT doesn't take this run's login alone (HTTP $c)"
+    echo "  the REST server: 127.0.0.1:$REST_PORT, PID $rest_pid (bs1/rest-server.log)"
+}
+# g3_rest_stop: this run's REST server gone, by its PID.
+g3_rest_stop() {
+    [[ -n $rest_pid ]] || return 0
+    kill "$rest_pid" 2>/dev/null || true
+    for _ in $(seq 10); do kill -0 "$rest_pid" 2>/dev/null || break; sleep 1; done
+    kill -9 "$rest_pid" 2>/dev/null || true
+    wait "$rest_pid" 2>/dev/null || true
+    rest_pid=
+}
+# g3_setup: after bs1_setup: the conf as g3's, and the ssh shim noting, when
+# the driver restarts the stick, which runs the controller has whole copies of.
+g3_setup() {
+    local note
+    printf '%s\n' "# BackShot1's machine in zimaos-restore-qemu.sh with G3=1 (g3.conf's keys)" "TESTBED_READY=yes" \
+        "SOURCE_HOST=$ZHOST" "INTERNAL_SERIAL=$SERIAL" "BACKUP_LABEL=$BIG" "BACKUP_FSTYPE=ext4" "BACKUP_REPO=rest:$REST_URL" \
+        "STICK_SWITCH=yes" "STICK_SERIAL=$STICK_SERIAL" >"$BS1/qemu.conf"
+    : >"$BS1/g3-restarts.txt"
+    note=$(cat <<'EOS'
+case "$*" in *"sudo -n systemctl reboot"*)
+    {
+        echo "RESTART $(date -u +%FT%TZ)"
+        for r in "$saved"/*/*/; do
+            if [[ -s $r/repo-password && -s $r/repo-url && -s $r/PHASE1_OK ]]; then echo "SAVED $(basename "$r")"; fi
+        done
+    } >>"$notes" ;;
+esac
+EOS
+)
+    python3 -I - "$BS1/bin/ssh" "saved=$(printf %q "$BS1/saved") notes=$(printf %q "$BS1/g3-restarts.txt")"$'\n'"$note" <<'EOS' || die "can't add to the ssh shim"
+import sys
+t = open(sys.argv[1]).read()
+at = t.index("exec timeout --foreground")
+open(sys.argv[1], "w").write(t[:at] + sys.argv[2] + "\n" + t[at:])
+EOS
+}
+# g3_password NAME: rest/NAME as the controller's rest-password, which stage
+# puts on the drive.
+g3_password() { (umask 077; cp "$REST/$1" "$BS1/keys/rest-password") && chmod 600 "$BS1/keys/rest-password"; }
+# g3_on_drive SH: SH as root on the stick, $d being where its partition 4 is
+# mounted; where nothing has it, mounted read-only for this alone (the
+# driver writes there, and takes a mount it finds).
+g3_on_drive() {
+    as backotter "d=\$(findmnt -nro TARGET -S LABEL=$BIG | head -n 1)
+        if [[ -z \$d ]]; then
+            d=/run/bko-g3-drive
+            mkdir -p \$d && mount -o ro LABEL=$BIG \$d || exit 1
+            trap 'cd / && umount /run/bko-g3-drive' EXIT
+        fi
+        $1"
+}
+# g3_sentinel WHEN: the planted run, read on the stick, as the bootstrap left it.
+g3_sentinel() {
+    g3_on_drive "set -- \"\$d/backshot1/runs/$G3_RUN\"
+$G3_SENTINEL" >"$BS1/g3-sentinel-$1.txt" 2>&1 || true
+    check "g3: the sentinel run on $BIG is as planted before ZimaOS first ran ($1; bs1/g3-sentinel-$1.txt)" cmp -s "$W/g3-sentinel.txt" "$BS1/g3-sentinel-$1.txt"
+}
+# g3_boot NAME: a ZimaOS boot (up): startup done, the facts, its mounts
+# watched, the stick's GRUB seen leaving once more.
+left_before=0
+g3_boot() {
+    local n=$1 f=$BS1/g3-mounts-$1.txt end=$((SECONDS + G3_WATCH + 60)) up=0 left
+    wait_boot "$n"
+    facts "$n"
+    : >"$f"
+    while :; do
+        on root "sh -s -- $STICK_SERIAL $BIG" <<<"$G3_MOUNTS" >>"$f" 2>&1 || true
+        up=$(sed -n 's/^UPTIME //p' "$f" | tail -n 1)
+        ((${up:-0} < G3_WATCH && SECONDS < end)) || break
+        sleep 5
+    done
+    check "$n: its mounts watched until it was up ${up:-0} s (bs1/g3-mounts-$n.txt)" test "${up:-0}" -ge "$G3_WATCH"
+    g3_verdict "$n" "$f"
+    left=$(g3_left "$W/console-bs1.log")
+    check "$n: the stick's GRUB started first and left for the internal disk ($left_before times before, $left now; console-bs1.log)" test "$left" -gt "$left_before"
+    left_before=$left
+    on root 'echo "## lsblk"; lsblk -dno NAME,TRAN,SERIAL,MODEL; lsblk -dnro NAME,TRAN,SERIAL | sed "s/^/DISK /"
+             for d in /sys/block/sd*; do echo "## $d vpd_pg80: $(tail -c +5 "$d/device/vpd_pg80" 2>&1 | tr -c " -~" "?")"; done
+             echo "avahi-daemon: $(systemctl is-active avahi-daemon) $(systemctl is-enabled avahi-daemon 2>&1)"
+             echo "host name: $(hostname)"
+             echo "zimaos-local-storage: $(systemctl is-active zimaos-local-storage)"
+             echo "## local-storage.conf"; cat /etc/casaos/local-storage.conf' >"$BS1/g3-facts-$n.txt" 2>&1 || true
+    echo "  $n: lsblk's serial of the SATA disk: $(awk '$1 == "DISK" && $2 ~ /^sd/ && $3 != "usb" { print ($4 == "" ? "none" : $4); exit }' "$BS1/g3-facts-$n.txt"); $(grep -E '^(avahi-daemon|host name|zimaos-local-storage): ' "$BS1/g3-facts-$n.txt" | paste -sd ';' -) (bs1/g3-facts-$n.txt)"
+}
+# g3_repos: the repositories on the REST server, by name.
+g3_repos() { (cd "$REST/data" && find . -name config -printf '%h\n' | sed 's|^\./||' | LC_ALL=C sort | paste -sd ' ' -); }
+# g3_restart: a plain restart of ZimaOS by itself; it must come back (another
+# boot, and not the stick).
+g3_restart() {
+    local a b='' end
+    a=$(on root 'cat /proc/sys/kernel/random/boot_id') || true
+    ON_TIMEOUT=60 on root 'systemctl reboot' >/dev/null 2>&1 || true
+    end=$((SECONDS + 900))
+    sleep 20
+    while ((SECONDS < end)); do
+        # The stick first: bs1_off says why.
+        if ON_TIMEOUT=30 on backotter true 2>/dev/null; then b=stick; break; fi
+        b=$(ON_TIMEOUT=30 on root 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) || true
+        [[ -z $b || $b == "$a" ]] || break
+        sleep 5
+    done
+    [[ -n $a && $b =~ ^[0-9a-f-]{36}$ && $b != "$a" ]]
+}
+# g3_secrets: the REST password (as it is, and as HTTP's login has it) and the
+# runs' passwords in no log or record of this run.
+g3_secrets() {
+    local hits
+    (umask 077; { cat "$REST/password"; echo; { printf 'bs1:'; cat "$REST/password"; } | base64 -w 0; echo
+        find "$BS1/saved" -name repo-password -exec cat {} \; -exec echo \;; } 2>/dev/null | sed '/^$/d' >"$REST/secrets")
+    hits=$(grep -rlaF -f "$REST/secrets" --exclude-dir=rest --exclude-dir=keys --exclude-dir=saved --exclude='*.qcow2' --exclude='*.raw' --exclude='*.fd' "$W") || true
+    check "g3: no password in a log or record${hits:+: $(paste -sd ' ' - <<<"$hits")}" test -z "$hits" -a -s "$REST/secrets"
+}
+# g3_run: the steps (the header); a word that fails ends them (a FAIL).
+g3_run() {
+    local run h n
+    vm bs1 g3src bs1stick
+    shots bs1 20 40 60 90 120 180 240 300
+    echo "== g3-zimaos1: ZimaOS, through the stick's GRUB"
+    wait_ssh root 900 || die "ZimaOS never answered with the stick first (screen-bs1-*.png, console-bs1.log): is the stick's switch at \"internal\"?"
+    h=$(on root 'cat /proc/sys/kernel/hostname') || die "can't read ZimaOS's host name"
+    [[ $h == "$ZHOST" ]] || die "ZimaOS's host name is $h, not the bootstrap's $ZHOST (bs1.conf's SOURCE_HOST)"
+    g3_boot g3-zimaos1
+    bs1_step g01-drive-guard drive-guard || return 0
+
+    echo "== g3: the drive staged with a wrong REST password"
+    g3_password wrong-password
+    bs1_step g02-to-stick to-stick --no-drive || return 0
+    bs1_rustic
+    bs1_step g03-stage stage --rescue "$BS1/tools" || return 0
+    h=$(g3_on_drive 'sha256sum "$d/backshot1/bin/bko-holt"' | cut -d' ' -f1) || true
+    check "g3: the drive's backshot1/bin/bko-holt is HOLT (SHA-256)" test "${h:-none}" = "$(sha256sum <"$HOLT" | cut -d' ' -f1)"
+    bs1_step g04-reboot reboot || return 0
+    bs1_wait_host g05-wait-host || return 0
+    g3_boot g3-zimaos2
+    bs1_step g06-drive-guard drive-guard || return 0
+
+    echo "== g3: phase 1 with the wrong REST password must stop at its check"
+    if drv g07-phase1-wrong phase1-offline; then
+        echo "  FAIL  g3: phase 1 passed with a wrong REST password (bs1/g07-phase1-wrong.log)"
+        fails+=(g3:wrong-password)
+        return 0
+    fi
+    check "g3: it was refused by the REST server's login (HTTP 401)" grep -q 'refused the login of bs1.*HTTP 401' "$BS1/g07-phase1-wrong.log"
+    check "g3: no PHASE 1 OK and no run named" bash -c '! grep -qE "PHASE 1 OK|^RUN=" "$1"' bash "$BS1/g07-phase1-wrong.log"
+    h=$(g3_on_drive 'ls -A "$d/backshot1/runs"' | paste -sd ' ' -) || true
+    check "g3: it made no run on the drive (${h:-unread})" test "$h" = "$G3_RUN"
+    check "g3: and nothing on the REST server" test -z "$(g3_repos)"
+
+    echo "== g3: staged again with the right password; phase 1"
+    g3_password password
+    bs1_step g08-stage stage --rescue "$BS1/tools" || return 0
+    bs1_step g09-reboot reboot || return 0
+    bs1_wait_host g10-wait-host || return 0
+    g3_boot g3-zimaos3
+    n=$(grep -c '^RESTART ' "$BS1/g3-restarts.txt") || true
+    bs1_step g11-phase1-offline phase1-offline || return 0
+    run=$(sed -n 's/^RUN=//p' "$BS1/g11-phase1-offline.log" | tail -n 1)
+    check "g3: phase1-offline: the live gate passed (LIVE OK)" grep -q 'LIVE OK: ZimaOS 1\.8' "$BS1/g11-phase1-offline.log"
+    check "g3: phase1-offline: the backup passed (PHASE 1 OK), its run named from the layout (${run:-none})" \
+        bash -c 'grep -q "PHASE 1 OK: " "$1" && [[ $2 =~ ^zimaos-1\.8\.1-[0-9]{8}-[0-9]{6}$ ]]' bash "$BS1/g11-phase1-offline.log" "$run"
+    [[ $run =~ ^[A-Za-z0-9._-]+$ ]] || { echo "  FAIL  g3: no run to restore"; fails+=(g3-run); return 0; }
+    check "g3: the controller had $run's whole record before it restarted the stick (bs1/g3-restarts.txt)" \
+        g3_saved "$BS1/g3-restarts.txt" "$n" "$run"
+    h=$(cat "$BS1/saved/$SERIAL/$run/repo-url" 2>/dev/null) || true
+    check "g3: the record's repo-url is the conf's BACKUP_REPO/RUN (${h:-none})" test "$h" = "rest:$REST_URL/$run"
+    h=$(g3_repos)
+    check "g3: the repository, and no other, is on the REST server (${h:-none})" test "$h" = "bs1/$run"
+    check "g3: it has a snapshot and data there ($(du -sm "$REST/data" | cut -f1) MiB)" \
+        bash -c '[[ -n $(find "$1/snapshots" -type f -size +0) && -n $(find "$1/data" -type f -size +0 | head -n 1) ]]' bash "$REST/data/bs1/$run"
+    g3_boot g3-source
+
+    echo "== g3: a plain restart on ZimaOS"
+    if ! g3_restart; then
+        echo "  FAIL  g3: ZimaOS didn't come back after its own systemctl reboot (console-bs1.log)"
+        fails+=(g3:plain-restart)
+        return 0
+    fi
+    echo "  ok    g3: ZimaOS came back after its own systemctl reboot"
+    g3_boot g3-restarted
+
+    echo "== g3-round1: $run in place, cycle-offline's words one by one"
+    bs1_step g12-to-stick to-stick --no-drive || return 0
+    h=$(g3_on_drive "cat \"\$d/backshot1/runs/$run/repo-url\"") || true
+    check "g3: repo-url on the drive the same (${h:-none})" test "$h" = "rest:$REST_URL/$run"
+    h=$(g3_on_drive 'cd "$d/backshot1/runs" && echo found: && find . -mindepth 2 -maxdepth 2 -name repo') || true
+    check "g3: no run has a repository on the drive" test "$h" = found:
+    g3_sentinel round1
+    bs1_step g13-plan plan "$run" || return 0
+    bs1_step g14-phase2 phase2 "$run" || return 0
+    bs1_step g15-verify-disk verify-disk "$run" || return 0
+    bs1_step g16-reboot reboot || return 0
+    bs1_wait_host g17-wait-host || return 0
+    bs1_step g18-drive-guard drive-guard || true
+    bs1_step g19-boot-check boot-check "$run" || true
+    bs1_round 1 "$run" g19-boot-check.log
+    g3_boot g3-round1
+
+    echo "== g3-round2: $run again, by cycle-offline"
+    bs1_step g20-cycle-offline cycle-offline "$run" 1 --erase-serial "$SERIAL" || return 0
+    bs1_round 2 "$run" g20-cycle-offline.log
+    g3_boot g3-round2
+    check "g3: the NVRAM's Boot#### count holds ($(head -n 1 "$BS1/entries-round1.txt"), then $(head -n 1 "$BS1/entries-round2.txt"))" \
+        bash -c '[[ $(head -n 1 "$1") =~ ^[0-9]+$ ]] && cmp -s "$1" "$2"' bash "$BS1/entries-round1.txt" "$BS1/entries-round2.txt"
+    check "g3: A_TRY doesn't build up: grubenv's slot keys after round 2 are round 1's" \
+        same_lines "$BS1/round1-grubenv.txt" "$BS1/round2-grubenv.txt" '^(ORDER|A_OK|A_TRY|B_OK|B_TRY)='
+
+    echo "== g3: the stick once more, for the sentinel"
+    bs1_step g21-to-stick to-stick --no-drive || return 0
+    g3_sentinel end
+    check "g3: the repository is still the only one on the REST server" test "$(g3_repos)" = "bs1/$run"
+}
+# g3_saved FILE N RUN: in FILE (g3_setup's notes) the last restart of the
+# stick is after its Nth, and the controller had RUN whole then.
+g3_saved() {
+    [[ $(grep -c '^RESTART ' "$1") -gt $2 ]] && awk '/^RESTART /{ s = "" } { s = s $0 "\n" } END { printf "%s", s }' "$1" | grep -qx "SAVED $3"
+}
+
 # --- bs1 -------------------------------------------------------------------
 # BackShot1's ZimaOS lane by its driver (the header's bs1).  BS1: the
 # phase's directory (records, the driver's conf, keys, state and shims).
@@ -1214,6 +1613,7 @@ bs1_off() {
 # bs1_run: the phase on its machine; a word that fails ends it (a FAIL).
 bs1_run() {
     local run h
+    if [[ -n $G3 ]]; then g3_run; return; fi
     vm bs1 bs1src bs1stick drive
     shots bs1 20 40 60 90 120 180 240 300
     echo "== bs1-zimaos1: ZimaOS from NVRAM, the stick and the drive plugged in"
@@ -1272,6 +1672,7 @@ if has bs1; then
         fi
     fi
     bs1_setup
+    [[ -z $G3 ]] || { g3_setup; g3_rest_start; }
     rm -f "$BS1SRC"
     qemu-img create -q -f qcow2 -F qcow2 -b "$INTERNAL" "$BS1SRC"
     cp "$W/vars.fd" "$BS1VARS"
@@ -1279,11 +1680,13 @@ if has bs1; then
     bs1_run
     bs1_off
     VARS=$W/vars.fd
+    [[ -z $G3 ]] || { g3_rest_stop; g3_secrets; }
 fi
 
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 if [[ ${KEEP_DISKS:-} != 1 ]]; then
     rm -f "$W/stick-key.qcow2" "$W/stick.qcow2" "$STICK" "$INTERNAL" "$TARGET" "$W/$BIG.raw" "$W/decoy.raw" "$BS1SRC" "$BS1VARS"
     rm -rf "$W/bs1/tools"
+    [[ -z $G3 ]] || rm -rf "${REST:?}"
 fi
 echo PASS

@@ -155,8 +155,9 @@ class Script(unittest.TestCase):
         self.assertIn("z=discard=unmap,detect-zeroes=unmap", QTEXT)
         for f in ("$STICK", "$INTERNAL", "$TARGET", "$W/$BIG.raw"):
             self.assertIn(f"file={f},$z\"", QTEXT)
-        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*"', QTEXT)), 6)
-        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*,\$z"', QTEXT)), 6)
+        # (Seven: G3=1's SATA disk too.)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*"', QTEXT)), 7)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*,\$z"', QTEXT)), 7)
         # bs1's one machine: the source's overlay, the stick (not first to
         # boot: BootNext takes it there), the drive.
         self.assertRegex(QTEXT, r"(?m)^    vm bs1 bs1src bs1stick drive$")
@@ -709,7 +710,10 @@ class Bs1(unittest.TestCase):
         cyc = drv[drv.index("\ncycle-offline)"):]
         self.assertIn('"$0" to-stick --no-drive', cyc)
         loop = re.search(r"for step in ([a-z0-9 -]+); do", cyc).group(1).split()
-        self.assertEqual(loop, ["plan", "phase2", "verify-disk", "reboot", "wait-host", "boot-check"])
+        # But for drive-guard, which watches an ext4 drive (G3=1's): ZimaOS
+        # can't mount this phase's XFS.
+        self.assertEqual(loop, ["plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check"])
+        loop.remove("drive-guard")
         self.assertEqual([w for n, w, _ in steps if "06" <= n <= "12"], ["to-stick"] + loop)
         # Each word the phase runs is one of the driver's.
         for w in ("to-stick", "stage", "reboot", "wait-host", "phase1-offline", "plan", "phase2", "verify-disk",
@@ -1072,6 +1076,253 @@ class Bs1(unittest.TestCase):
                 if "bsdtar" not in subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout:
                     self.assertEqual(r.returncode, 2)
                     self.assertIn("needs libarchive's tar (bsdtar)", r.stderr)
+
+
+def g3_section():
+    return QTEXT[QTEXT.index("# --- g3 "):QTEXT.index("# --- bs1 ")]
+
+
+def early_defs():
+    """The script's own variables, from OVMF= to fails=(), with its G3 ones."""
+    return QTEXT[QTEXT.index("OVMF=/usr/share/OVMF"):QTEXT.index("\nfails=()\n")]
+
+
+CHECK = 'fails=()\ndie() { echo "HARNESS: $*" >&2; exit 2; }\ncheck() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class G3(unittest.TestCase):
+    """G3=1: BackShot1's lane on the testbed g3's layout, with a network repository."""
+
+    def sh(self, script, *args, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script, "x", *args], capture_output=True, text=True,
+                              timeout=120, env=dict(os.environ, **(env or {})))
+
+    def run_g3(self, d, phases=None, free_kib=1024, **env):
+        img, image, holt = Path(d, "test.img"), Path(d, "inst.img"), Path(d, "bko-holt")
+        img.write_text("x")
+        image.write_bytes(b"x")
+        holt.write_text("#!/bin/sh\n")
+        holt.chmod(0o755)
+        path = fake_df(d)
+        for n in ("restic-rest-server", "setpriv", "bsdtar"):
+            Path(d, "fakebin", n).write_text("#!/bin/sh\nexit 1\n")
+            Path(d, "fakebin", n).chmod(0o755)
+        e = dict(os.environ, PATH=path, FREE_KIB=str(free_kib), G3="1", REST_PORT="39173")
+        e.pop("PHASES", None)
+        if phases is not None:
+            e["PHASES"] = phases
+        e.update(env)
+        return subprocess.run([BASH, str(QEMU), str(img), str(image), str(holt), str(Path(d, "w"))], capture_output=True, text=True,
+                              timeout=30, env=e)
+
+    def test_phases_and_space(self):
+        # bootstrap and bs1 alone; the header's estimate, within the reserve.
+        need = 256 + 512 + 1 + 512 + 3072 + 1024 + 2048 + 2048 + 256 + 256 + 128 + 3072
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_g3(d)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(f'PHASES="bootstrap bs1" needs {need} MiB', r.stderr)
+        self.assertLess(need + 1749, 15 * 1024)
+        head = QTEXT.split("\nset -euo pipefail\n", 1)[0]
+        self.assertIn("about 14.6 GiB", head)
+        self.assertRegex(head, r"WEAR_TAG=zimaos:g3reh1 ~/backotter-work/cmp-run\.sh --reserve 20 10 ")
+        for phases in ("offline bs1", "bootstrap live"):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.run_g3(d, phases)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("G3=1 has the phases bootstrap and bs1 only", r.stderr)
+        for env, msg in (({"G3": "yes"}, "G3 is 1 or unset"), ({"G3_WATCH": "x"}, "G3_WATCH and REST_PORT are numbers")):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.run_g3(d, **env)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(msg, r.stderr)
+        # Without G3, none of its needs, and its variables' defaults as before.
+        self.assertIn("[[ -z $G3 ]] || PHASES=${PHASES:-bootstrap bs1}\nPHASES=${PHASES:-bootstrap offline bs1}\n", QTEXT)
+        r = self.sh('G3=$1 PORT=2973 HERE=/h\n' + early_defs() + '\necho "$BIG ${REST_PORT:-} ${REST_URL:-}"', "")
+        self.assertEqual(r.stdout, "mybig512  \n", r.stderr)
+        r = self.sh('G3=$1 PORT=2973 HERE=/h\n' + early_defs() + '\necho "$BIG ${REST_PORT:-} ${REST_URL:-}"', "1")
+        self.assertEqual(r.stdout, "bs1-g3test 12973 http://bs1@10.0.2.2:12973/bs1\n", r.stderr)
+
+    def test_port_taken(self):
+        import socket
+        with socket.socket() as s, tempfile.TemporaryDirectory() as d:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            r = self.run_g3(d, REST_PORT=str(s.getsockname()[1]))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is taken (REST_PORT=", r.stderr)
+
+    def test_machine(self):
+        self.assertIn('g3src) d+=(-drive "if=none,id=src,format=qcow2,file=$BS1SRC,$z" -device "ide-hd,bus=ide.0,drive=src,serial=$SERIAL")', QTEXT)
+        self.assertIn("\n    vm bs1 g3src bs1stick\n", qfn("g3_run"))
+        self.assertIn('[[ -z $G3 ]] || { rm -f "$STICK"; qemu-img create -q -f qcow2 -F qcow2 -b "$W/stick.qcow2" "$STICK"; }', QTEXT)
+        self.assertIn('G3=$G3 DISK_DIR=$D bash "$HERE/zimaos-bootstrap-qemu.sh"', QTEXT)
+        self.assertIn("if [[ -n $G3 ]]; then g3_run; return; fi\n    vm bs1 bs1src", qfn("bs1_run"))
+        # What both scripts have, the same.
+        b = BOOTSTRAP.read_text()
+        a = "# G3_SENTINEL: sh"
+        part = b[b.index(a):b.index("# g3_disk: TDEV")]
+        self.assertIn("g3_left() {", part)
+        self.assertIn(part, QTEXT)
+        for v in ("G3_STICK_GIB=40", "G3_RUN=sentinel-1.0-20260101-000000", "STICK_SERIAL=BKOSTICK", "bs1-g3test"):
+            self.assertIn(v, b)
+            self.assertIn(v, QTEXT)
+
+    def test_steps(self):
+        run = qfn("g3_run")
+        steps = re.findall(r"(?m)^\s*(?:if )?(bs1_step|bs1_wait_host|drv) (g\d\d)-([a-z0-9-]+)(?: ([a-z0-9-]+))?", run)
+        self.assertEqual([s for _, s, _, _ in steps], [f"g{n:02}" for n in range(1, 22)])
+        self.assertEqual([w or n for _, _, n, w in steps], [
+            "drive-guard", "to-stick", "stage", "reboot", "wait-host", "drive-guard", "phase1-offline",
+            "stage", "reboot", "wait-host", "phase1-offline",
+            "to-stick", "plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check", "cycle-offline", "to-stick"])
+        drv = DRIVER.read_text()
+        for _, _, n, w in steps:
+            self.assertRegex(drv, rf"(?m)^{re.escape(w or n)}\)$")
+        # A word that fails is a FAIL and ends the run, but after the restore.
+        for line in run.splitlines():
+            if re.match(r"\s*bs1_(step|wait_host) ", line):
+                self.assertRegex(line, r"\|\| return 0$" if not re.search(r" g1[89]-", line) else r"\|\| true$")
+        # Every ZimaOS boot is watched: one g3_boot for each way back there.
+        self.assertEqual(re.findall(r"(?m)^    g3_boot (\S+)$", run),
+                         ["g3-zimaos1", "g3-zimaos2", "g3-zimaos3", "g3-source", "g3-restarted", "g3-round1", "g3-round2"])
+        # The wrong password first, then the right one; the sentinel twice.
+        at = [run.index(x) for x in ("g3_password wrong-password", "g07-phase1-wrong", "g3_password password", "g11-phase1-offline phase1-offline",
+                                     "g3_saved ", "g3_restart;", "g3_sentinel round1", "g3_sentinel end")]
+        self.assertEqual(at, sorted(at))
+        # The refusal's words are bs1-common's.
+        self.assertIn("refused the login of %s for %s (HTTP %d)", (QEMU.parent / "backshot1" / "bs1-common").read_text())
+
+    def setup(self, d):
+        """bs1_setup and g3_setup in D, over a fake ssh; returns BS1."""
+        k = Path(d, "keys")
+        k.mkdir()
+        for f in ("id_ed25519", "id_ed25519.pub", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"):
+            (k / f).write_text("ssh-ed25519 AAAA x\n")
+        fb = Path(d, "real")
+        fb.mkdir()
+        for n in ("ssh", "scp"):
+            (fb / n).write_text('#!/bin/sh\ncase "$*" in *backotter.json*) exit 1 ;; esac\necho "real: $*"\n')
+            (fb / n).chmod(0o755)
+        bs1 = Path(d, "bs1")
+        r = self.sh(CHECK + qfn("bs1_setup") + "\n" + qfn("g3_setup") + "\nbs1_setup; g3_setup",
+                    env=dict(PATH=str(fb) + os.pathsep + os.environ["PATH"], BS1=str(bs1), K=str(k), HOLT="/bin/true", RUSTIC="", PORT="2973",
+                             MAC="aa", ZHOST="zimatest", SERIAL="BKOZIMATEST", BIG="bs1-g3test", STICK_SERIAL="BKOSTICK",
+                             REST_URL="http://bs1@10.0.2.2:12973/bs1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return bs1
+
+    def test_conf_is_g3s(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = dict(l.split("=", 1) for l in (self.setup(d) / "qemu.conf").read_text().splitlines() if not l.startswith("#"))
+        g3 = dict(l.split("=", 1) for l in (QEMU.parent / "backshot1" / "g3.conf").read_text().splitlines() if re.match(r"[A-Z_]+=", l))
+        self.assertEqual(set(conf), set(g3) - {"ONBOARD_MACS", "FORMER_NAMES"})
+        for same in ("TESTBED_READY", "BACKUP_FSTYPE", "STICK_SWITCH"):
+            self.assertEqual(conf[same], g3[same])
+        for other in ("SOURCE_HOST", "INTERNAL_SERIAL", "BACKUP_LABEL", "BACKUP_REPO", "STICK_SERIAL"):
+            self.assertNotEqual(conf[other], g3[other])
+        self.assertRegex(conf["BACKUP_REPO"], r"^rest:http://bs1@10\.0\.2\.2:\d+/bs1$")
+
+    def test_restarts_noted(self):
+        saved = qfn("g3_saved")
+        with tempfile.TemporaryDirectory() as d:
+            bs1 = self.setup(d)
+            notes = bs1 / "g3-restarts.txt"
+
+            def ssh(*a):
+                r = subprocess.run([str(bs1 / "bin/ssh"), *a], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("real: -o Port=2973", r.stdout)
+
+            def held(n, run="zimaos-1"):
+                return self.sh(saved + '\ng3_saved "$1" "$2" "$3"', str(notes), str(n), run).returncode == 0
+            ssh("-T", "backotter@127.0.0.1", "cat /etc/hostname")
+            self.assertEqual(notes.read_text(), "")
+            ssh("-T", "backotter@127.0.0.1", "sudo -n systemctl reboot")
+            self.assertFalse(held(0))
+            r = bs1 / "saved/BKOZIMATEST/zimaos-1"
+            r.mkdir(parents=True)
+            for f in ("repo-password", "repo-url"):
+                (r / f).write_text("x")
+            ssh("backotter@127.0.0.1", "sudo -n systemctl reboot")
+            self.assertFalse(held(1))         # no PHASE1_OK: not whole
+            (r / "PHASE1_OK").write_text("x")
+            self.assertFalse(held(2))         # whole now, but saved after that restart
+            ssh("backotter@127.0.0.1", "sudo -n systemctl reboot")
+            self.assertTrue(held(2))
+            self.assertFalse(held(3))         # no restart since
+            self.assertFalse(held(2, "zimaos-2"))
+            self.assertNotIn("x\n", notes.read_text().replace("zimaos-1", ""))
+
+    @unittest.skipUnless(shutil.which("restic-rest-server") and shutil.which("setpriv"), "no restic-rest-server or setpriv")
+    def test_rest_server(self):
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        sec = g3_section()
+        fns = sec[sec.index("# g3_rest_code PASSWORD"):sec.index("# g3_setup: after")]
+        base = CHECK + "vm_kill() { :; }\n" + fns + "\ng3_rest_start\necho PID $rest_pid\n"
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "bs1").mkdir()
+            env = dict(W=d, BS1=d + "/bs1", REST_PORT=str(port))
+            for how, rc in (("g3_rest_stop; [[ -z $rest_pid ]]", 0), ("exit 1", 1), ("die x", 2), ("kill -TERM $$; sleep 5", -15)):
+                r = self.sh(base + how, env=env)
+                self.assertEqual(r.returncode, rc, r.stderr)
+                pid = re.search(r"PID (\d+)$", r.stdout, re.M).group(1)
+                self.assertFalse(Path("/proc", pid).exists(), how)
+                pw = Path(d, "rest/password")
+                self.assertEqual(stat.S_IMODE(pw.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(Path(d, "rest").stat().st_mode), 0o700)
+                self.assertNotIn(pw.read_text(), r.stdout + r.stderr + Path(d, "bs1/rest-server.log").read_text())
+            self.assertNotEqual(pw.read_text(), Path(d, "rest/wrong-password").read_text())
+        self.assertIn('--listen "127.0.0.1:$REST_PORT"', fns)
+
+    def test_rest_server_that_wont_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "bs1").mkdir()
+            for n, body in (("restic-rest-server", "exit 1"), ("setpriv", 'shift 2; exec "$@"')):
+                Path(d, n).write_text(f"#!/bin/sh\n{body}\n")
+                Path(d, n).chmod(0o755)
+            sec = g3_section()
+            r = self.sh(CHECK + "vm_kill() { :; }\n" + sec[sec.index("# g3_rest_code PASSWORD"):sec.index("# g3_setup: after")] + "\ng3_rest_start",
+                        env=dict(PATH=d + os.pathsep + os.environ["PATH"], W=d, BS1=d + "/bs1", REST_PORT="1"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("HARNESS: the REST server didn't start", r.stderr)
+
+    def test_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d)
+            for p in ("rest", "keys", "bs1/keys", "bs1/saved/S/R"):
+                (w / p).mkdir(parents=True)
+            (w / "rest/password").write_text("restpw")
+            (w / "bs1/keys/rest-password").write_text("restpw")
+            (w / "bs1/saved/S/R/repo-password").write_text("runpw")
+            fn = CHECK + qfn("g3_secrets") + "\ng3_secrets"
+            env = dict(W=d, REST=d + "/rest", BS1=d + "/bs1")
+            (w / "bs1/a.log").write_text("bs1 says nothing")
+            self.assertTrue(self.sh(fn, env=env).stdout.startswith("ok "), "clean")
+            import base64
+            for leak in ("x restpw", "x runpw y", base64.b64encode(b"bs1:restpw").decode()):
+                (w / "bs1/b.log").write_text(leak)
+                out = self.sh(fn, env=env).stdout
+                self.assertTrue(out.startswith("FAIL ") and "b.log" in out, out)
+                self.assertNotIn("restpw", out)
+        self.assertIn("g3_rest_stop; g3_secrets;", QTEXT)
+
+    def test_plain_restart(self):
+        on = """on() { case "$1 $2" in
+    "backotter true") [[ $HOW == stick ]] ;;
+    "root systemctl reboot") : >"$D/went" ;;
+    "root cat "*) if [[ -e $D/went && $HOW == new ]]; then echo 22222222-2222-2222-2222-222222222222; else echo 11111111-1111-1111-1111-111111111111; fi ;;
+    esac; }
+sleep() { SECONDS=$((SECONDS + 100)); }
+"""
+        for how, rc in (("new", 0), ("stick", 1), ("same", 1)):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.sh(on + qfn("g3_restart") + "\ng3_restart", env=dict(D=d, HOW=how))
+                self.assertEqual(r.returncode, rc, how + r.stderr)
 
 
 if __name__ == "__main__":

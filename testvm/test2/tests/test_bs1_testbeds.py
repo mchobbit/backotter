@@ -47,6 +47,7 @@ M=$T/m/${who#*@}
 login=pinned takes=pinned
 case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ ! -e "$M/old-login" ] || takes=old
+[ ! -e "$M/no-login" ] || takes=none
 [ $login = $takes ] || { echo "$who: Permission denied" >&2; exit 255; }
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
@@ -63,6 +64,8 @@ esac
 printf '%s\n' "$who $l" >>"$T/log"
 case $l in
 *"bs1-list\" --resolve"*) echo "$RUN" ;;
+*'bs1-list"'*) cat "$T/list"; [ ! -e "$T/list-fails" ] || exit 4 ;;
+*'bs1-backup" --detach') [ ! -e "$T/start-rc" ] || exit "$(cat "$T/start-rc")" ;;
 *guard*|*'sh -s -- '*) cat >/dev/null ;;
 *' -s') cat >/dev/null; printf 'unlock none\nfirmware uefi\n' ;;
 *'phase1.exit 2>'*) [ ! -e "$T/polls-fail" ] || exit 255; echo 0 ;;
@@ -435,6 +438,16 @@ class AnotherUp(Case):
             r, log = self.go(*args)
             self.assertEqual(r.returncode, 1)
             self.assertIn(f"root@thinkpad.local has no disk {A100}, so it isn't a100", r.stderr)
+            self.assertIn("the old login doesn't reach a100.local: ssh: root@a100.local: no route", r.stderr)
+        # This one up, and taking neither login: why, before the refusal.
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/no-login").touch()
+        for args in (["stage", "TOOLS"], ["adopt"]):
+            r, log = self.go(*args)
+            self.assertEqual(r.returncode, 1)
+            why = r.stderr.index("backshot1: the old login doesn't reach a100.local: root@a100.local: Permission denied")
+            self.assertLess(why, r.stderr.index(f"root@thinkpad.local has no disk {A100}, so it isn't a100"))
+            self.assertEqual({ln for ln in log if not ln.endswith(" check")}, set())
 
     def test_a_backup_from_another_testbed(self):
         """README.md, "A backup from another testbed": under that one's name,
@@ -847,7 +860,6 @@ class Saved(Case):
 
         for how, why in ((lambda: (self.run_ / "baseline").chmod(0), "can't copy"),
                          (without("baseline/manifest.tsv"), "it has no baseline/manifest.tsv"),
-                         (without("baseline/unlock.txt"), "it has no baseline/unlock.txt"),
                          (without("hdr 1.img"), "it has no hdr 1.img"),
                          (lambda: put({"hdr 1.img": "torn"}), "its LUKS header hdr 1.img is not the one layout.json names"),
                          (lambda: put(self.layout(good, {"file": "b.img", "sha256": "0"})), "it has no b.img")):
@@ -880,6 +892,53 @@ class Saved(Case):
                 self.assertIn("its record isn't saved here", r.stderr)
                 self.assertIn("backshot1 save-run NAME", r.stderr)
                 self.assertFalse(self.copy.exists())
+
+    def test_the_start_of_a_detached_phase1_is_cut(self):
+        """It may be running: said, and not polled, as an earlier run's
+        phase1.exit could be taken for this one's."""
+        for rc, why in ((255, "the connection to a100.local ended while phase 1 was being started; it may be running there"),
+                        (2, "phase 1 didn't start (above)")):
+            with self.subTest(rc=rc):
+                (self.t / "start-rc").write_text(str(rc))
+                r, log = self.go("phase1", "--detach")
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual("its record isn't saved here" in r.stderr and "backshot1 save-run NAME" in r.stderr, rc == 255)
+                self.assertFalse([ln for ln in log if "phase1.exit" in ln], log)
+                self.assertFalse(self.copy.exists())
+
+    def test_list_names_the_unsaved(self):
+        other = "void-20261119-133257"
+        out = (f"{'RUN':<40} {'REPO':>8} {'RESTORES':>9}  LAST RESTORE\n"
+               f"{other:<40} {'12G':>8} {'0':>9}  never restored\n"
+               f"{RUN:<40} {'network':>8} {'1':>9}  PASS\n\nfree on the drive: 100G\n")
+        (self.t / "list").write_text(out)
+        note = f"backshot1: {RUN}'s record has no copy on this controller: backshot1 save-run {RUN}"
+        r, _ = self.go("list")
+        self.assertEqual((r.returncode, r.stdout), (0, out))
+        self.assertIn(note, r.stderr.splitlines())
+        self.assertNotIn(other, r.stderr)
+        self.assertFalse(self.copy.exists())
+        (self.t / "list-fails").touch()
+        self.assertEqual(self.go("list")[0].returncode, 4)
+        (self.t / "list-fails").unlink()
+        self.phase1()
+        r, _ = self.go("list")
+        self.assertEqual((r.returncode, r.stdout), (0, out))
+        self.assertNotIn("no copy", r.stderr)
+
+    def test_a_run_without_unlock_txt(self):
+        """An older backup: saved and put back, with a note."""
+        (self.run_ / "baseline/unlock.txt").unlink()
+        del self.want["baseline/unlock.txt"]
+        r = self.phase1()
+        self.assertNotIn("WARNING", r.stderr)
+        self.assertIn(f"{RUN} has no baseline/unlock.txt", r.stderr)
+        self.assertEqual(self.files(self.copy), self.want)
+        shutil.rmtree(self.run_)
+        r, _ = self.go("put-run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(self.run_), self.want)
 
     def test_one_lost_ssh_is_no_lost_record(self):
         (self.t / "tails-fail").write_text("x\n" * 3)

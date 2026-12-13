@@ -186,7 +186,7 @@ phase1_detach() {
     mkdir -p -m 700 "$dir" || { echo "can't make $dir" >&2; return 2; }
     pid=$(cat "$dir/phase1.pid" 2>/dev/null)
     if [[ $pid =~ ^[0-9]+$ && ! -e $dir/phase1.exit ]] && kill -0 "$pid" 2>/dev/null; then
-        echo "a detached phase 1 is running already (pid $pid): its output is in $dir/phase1.out" >&2
+        echo "a detached phase 1 is running already (pid $pid): its output is in $dir/phase1.out; nobody may be waiting to save its record: backshot1 save-run NAME, once it has passed" >&2
         return 2
     fi
     rm -f "$dir/phase1.exit" "$dir/phase1.pid"

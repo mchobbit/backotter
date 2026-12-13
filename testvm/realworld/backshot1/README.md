@@ -90,15 +90,23 @@ the X13, step by step and not by `cycle`:
 
    The address, not `a100.local`, which is the A100's own if it is up.  The
    disk's serial is checked there as everywhere, and `verify` wants the name
-   the backup had;
-4. `BS1_HOST=ADDRESS backshot1 --on x13 adopt` makes it `x13` (but on EasyOS
-   and Puppy, where adopt sets no name).
+   the backup had, so it goes before step 4.  Of an encrypted run it calls the
+   checks that the drive's key opened each volume `n/a`, and says in its
+   RESULT how many: they can't pass here (below);
+4. `BS1_HOST=ADDRESS backshot1 --on x13 adopt` makes it `x13`.  EasyOS and
+   Puppy first need that by hand, as adopt sets no name there and refuses one
+   that isn't the testbed's, as phase 1 does.  On the machine, as root:
+
+       echo x13 >/etc/hostname; echo x13 >/proc/sys/kernel/hostname
 
 `cycle` does only where the one `BS1_HOST` address holds for the system before
 the restore and after it.  An encrypted system looks for the drive it was
 adopted from (`LABEL=bs1-a100`, or `mybig512`), so someone types its
-passphrase until step 4 has moved it to this testbed's.  **Untested** on the
-machines.
+passphrase until step 4 has moved it to this testbed's.  The same goes for a
+testbed's own runs from `mybig512`, restored with only the new stick there:
+restore such a run by hand, not by `cycle`, which can't see it (a run's record
+says that the drive opened the volumes, not which label it had) and would stop
+at `wait-host`.  **Untested** on the machines.
 
 ### How the driver keeps them apart
 
@@ -108,7 +116,8 @@ machines.
   (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
   `xfs` (the default), and it is mounted as that by name.
 - **Refused**: a conf with `TESTBED_READY=no` or an empty `BACKUP_LABEL`
-  (choubox is still a farm host with the user's data on it), and one with
+  (choubox, out of the farm since 2026-12-13, still holds the user's data: it
+  stays `no` until the user's own OK for a wipe), and one with
   `BACKUP_REPO` beside scripts too old for it (no `bs1-rustic`).
   `find-rescue` and `wait-host` run all the same.
 - **Which machine** answers is checked by its internal disk's serial before
@@ -241,7 +250,9 @@ the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
 300; phase 1 then goes on there, and nobody saves its record here: once it
 has passed, `save-run NAME`, below), then prints the output's last 30 lines,
 `UNLOCK=` and `RUN=` among them, and exits with phase 1's status.  A second
-`--detach` is refused while the first one's pid lives.  It replaces the
+`--detach` is refused while the first one's pid lives.  If the connection
+drops while it is being started, the driver stops and says that it may be
+running, its record unsaved.  Detaching replaces the
 A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
 failed on its own log written into `/` (Gentoo, below): the output stays in
 `/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up,
@@ -1842,7 +1853,7 @@ copies `runs/RUN` without its restores to
 `~/backotter-work/backshot1-runs/SERIAL/RUN` (`BS1_RUNS_DIR` in place of
 `backshot1-runs`'s path), directories 0700, files 0600, and checks
 `layout.json` against `PHASE1_OK`, the LUKS headers the layout names, and
-that the baseline is there.  It holds the repository's password, so
+that the baseline's manifest is there.  It holds the repository's password, so
 keep it as you keep a key.  The record is 35 MiB as a rule (77 runs on
 mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
 `baseline/manifest.tsv`, which `verify` needs and a restore doesn't; the rest
@@ -1857,7 +1868,8 @@ If the copy fails, phase 1 has still passed: it warns, and
 
 does it later, as it does for a run from before this.  `phase2`, and `cycle
 NAME` before its first round, do it for a run that has no copy (phase 1 may
-have ended after its driver), with the same warning.  To restore after the
+have ended after its driver), with the same warning, and `list` names the
+network runs with no copy on this controller.  To restore after the
 stick was written anew, with partition 4 made and `stage` done again:
 
     backshot1 --on x13 put-run NAME
@@ -2107,7 +2119,9 @@ backed-up ESP's boot entries carry family B's command line, and its
 ext4 or xfs (`mybig512` is xfs; the sticks' partitions are ext4).  Run again
 from a drive with another label, `bs1-adopt` moves the system to that one: its
 own key entry (`/backshot1/keys/disk-passphrase:LABEL=...`) is told by its
-path, whatever the label, and any other key file is the system's own.
+path, whatever the label, and any other key file is the system's own.  An adopt
+(families S, D, E, B, P and R) or a `--luks-off` cut off before the initramfs
+was remade leaves `/etc/backshot1/remake-pending`, and the next one remakes it.
 How depends on what opens the volume:
 
 | Family | Who | How |

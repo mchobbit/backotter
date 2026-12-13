@@ -157,12 +157,15 @@ OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
 # this one's takes it too.  Should the old login not reach this testbed
 # either, back to the machine that answered, for machine_check to name.
 old_login_if_new() {
-    local rc=0 pinned=("${OPTS[@]}")
+    local rc=0 why pinned=("${OPTS[@]}")
     has_disk host 2>/dev/null || rc=$?
     [[ $rc -ne 0 ]] || return 0
     OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
     find_host
     if [[ $rc -eq 96 ]] && ! has_disk host 2>/dev/null; then
+        # The refusal to come names the other machine: say why not this one.
+        why=$(ssh "${OPTS[@]}" "root@${HOSTS[0]}" true 2>&1 </dev/null | tail -n 1) || true
+        [[ -z $why ]] || echo "backshot1: the old login doesn't reach ${HOSTS[0]}: $why" >&2
         OPTS=("${pinned[@]}")
         find_host
     fi
@@ -400,7 +403,8 @@ LEFT_OUT=backshot1-left-out
 # saved_check DIR: why DIR's copy wouldn't do for a restore and its verify,
 # and false: the repository's password and address, the layout, the LUKS
 # headers it names (by their SHA-256, as bko-holt's load checks them), and
-# the baseline.
+# the baseline, by its manifest (runs from before 2026-11-13 have no
+# unlock.txt: save_run says so, as cycle wants one).
 saved_check() {
     python3 -B -c 'import hashlib, json, os, sys
 def read(f):
@@ -410,7 +414,7 @@ def read(f):
     except OSError:
         b = b""
     return b or sys.exit("it has no " + f)
-for f in ("repo-password", "repo-url", "baseline/unlock.txt"):
+for f in ("repo-password", "repo-url"):
     read(f)
 if hashlib.sha256(read("layout.json")).hexdigest() != read("PHASE1_OK").decode("ascii", "replace").strip():
     sys.exit("its layout.json is not the one PHASE1_OK names")
@@ -462,6 +466,8 @@ save_run() {
     fi
     [[ ${st[0]} -eq 0 && ${st[1]} -eq 0 ]] || die "can't copy $run's record from the drive (exit ${st[0]}, tar here ${st[1]})"
     why=$(saved_check "$part") || die "the copy of $run's record won't do: $why"
+    [[ -s $part/baseline/unlock.txt ]] ||
+        echo "backshot1: $run has no baseline/unlock.txt (a backup older than unlocking from the drive, or it is lost): cycle won't take it" >&2
     { find "$part" -type d -exec chmod 700 {} + && find "$part" -type f -exec chmod 600 {} +; } || die "can't set the modes in $part"
     if [[ -e $SAVED/$run ]]; then
         if diff -r "$part" "$SAVED/$run" >/dev/null 2>&1; then
@@ -797,8 +803,12 @@ phase1)
     limit=${BS1_PHASE1_LIMIT:-300}    # minutes
     [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_PHASE1_LIMIT is minutes, not \"$limit\""
     lane_guard host
-    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --detach" </dev/null ||
-        die "phase 1 didn't start (above)"
+    rc=0
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --detach" </dev/null || rc=$?
+    # 255, ssh's own: it may have started.  Not polled: an earlier run's
+    # phase1.exit, if this one never got to remove it, would pass for its.
+    [[ $rc -ne 255 ]] || die "the connection to $HOST ended while phase 1 was being started; it may be running there: $RUNDIR/phase1.out. $UNSAVED"
+    [[ $rc -eq 0 ]] || die "phase 1 didn't start (above)"
     end=$(( $(date +%s) + limit * 60 ))
     status='' misses=0
     until [[ -n $status ]]; do
@@ -955,7 +965,21 @@ find-rescue)
     die "no rescue stick among the laptop's addresses:$why"
     ;;
 list)
-    run_on_drive bs1-list
+    # And which network runs have no copy here (a driver killed during phase 1
+    # says nothing).  Only said: list takes no lock.
+    rc=0
+    run_on_drive bs1-list | {
+        unsaved=()
+        while IFS= read -r line; do
+            printf '%s\n' "$line"
+            read -r run size _ <<<"$line"
+            [[ $size != network || -e $SAVED/$run ]] || unsaved+=("$run")
+        done
+        for run in ${unsaved[@]+"${unsaved[@]}"}; do
+            echo "backshot1: $run's record has no copy on this controller: backshot1 save-run $run" >&2
+        done
+    } || rc=${PIPESTATUS[0]}
+    exit "$rc"
     ;;
 plan)
     run=$(resolve_run "${2:?usage: backshot1 plan NAME}")

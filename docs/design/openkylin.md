@@ -1063,7 +1063,8 @@ What it gives: on the A100, the installed openKylin unlocks
 `nvme0n1p3_crypt` from mybig512 with nothing typed, so BackShot1's boots
 (the baseline, bs1-verify, check-boots) run unattended, with the typed
 prompt after `LUKS_WAIT` without the drive. It doesn't lift the restore
-blocker (bko-holt load still refuses ostree with LUKS and LVM, below);
+blocker by itself (bko-holt load then refused ostree with LUKS and LVM;
+lifted for openKylin since, "bko-holt support" below);
 `/boot`, with the BackShot1 image, is in the backup, and the restore's
 boot stage remakes nothing on ostree, so a restored system would unlock
 the same way once load takes it.
@@ -1150,10 +1151,164 @@ does copy the keyscript through kylin's overlay. (Rehearsal eleven never
 ran: it waited for room on Chopin's /bkoscratch, which earlier rehearsals'
 disks had filled, and was stopped.)
 
-Still open before BackShot1 can pass: bko-holt refuses an ostree system on
-LUKS (`holt/src/load/ostree.rs:143`) and on LVM (`:152`), so backup and
-restore need holt support first. The A100 run is not done; it needs the
-user's go-ahead.
+Still open before BackShot1 can pass: bko-holt support is in (below,
+"bko-holt support"), but HoltTest1 hasn't run it, and /backup's decision is
+the user's. The A100 run is not done; it needs the user's go-ahead.
+
+## bko-holt support (2026-12-13, os/openkylin)
+
+`holt/src/osrel.rs` takes `ID=openkylin` with `VERSION_ID` 3.0 ("openKylin
+3.0"; not 2.x, never checked, nor a 4 until one shows). The dump reads it as
+any ostree system (`boot.ostree`: stateroot `openkylin`, deployments `.0`
+and `.1`, `/boot/loader -> loader.0`, entries `ostree-{1,2}.conf`), plus one
+new field: `boot.ostree.update_initramfs_ostree`, true when
+`/usr/sbin/update-initramfs` writes under `/boot/ostree` (kylin's
+ostree-aware copy; `src/ostree.rs`). The scenario is
+`holt/src/scenarios/openkylin.rs`, built from rehearsal twelve's system
+(nvme0n1, the SM4 container, kylin-vg's four LVs, kylin's overlays, family
+D's crypttab).
+
+**What was lifted.** `src/load/ostree.rs` refused every ostree system with
+LUKS or LVM. It still does, unless `update_initramfs_ostree` is true:
+
+- **LUKS.** The container is made again as on any other system:
+  `cryptsetup luksFormat` with the source's UUID, cipher
+  (`sm4-xts-plain64`), key size (256), sector size, data offset, PBKDF
+  (argon2id, its memory, threads and iterations), hash, metadata and
+  keyslot area sizes; `luksHeaderRestore` instead when `--luks-header-dir`
+  kept the header. The boot stage on ostree remakes nothing (no chroot, no
+  initramfs, no GRUB), and needs to: the initramfs under
+  `/boot/ostree/openkylin-<bootcsum>/` comes back byte for byte with /boot,
+  with initramfs-tools' cryptroot, its crypttab (by PARTUUID, which sfdisk
+  keeps) and, under family D, BackShot1's keyscript inside it. So it opens
+  the new container as it opened the old one. No AF_ALG change: the
+  rescue's cryptsetup 2.8.7 writes the keyslot through its temporary
+  dm-crypt mapping, under `af_alg_restrict` 1 (rehearsal four, "SM4 on the
+  BackOtter rescue" above); restore has no `luksAddKey` on ostree.
+- **LVM.** `pvcreate --uuid ... --restorefile` and `vgcfgrestore` as on any
+  other system, so the VG and LV names and UUIDs (and `/dev/mapper/kylin--vg-*`)
+  are the source's. openKylin has no devices file (lvm.conf's
+  `use_devicesfile` is commented out); a devices file, where one exists,
+  comes back as restored, in the deployments' etc and in the initramfs
+  (initramfs-tools' lvm2 hook copies /etc/lvm), which nothing remakes.
+
+**What stays refused there**, each with its reason in the plan's problems:
+
+- a crypttab key file (key field other than `none`/`-`): the boot stage adds
+  no keyslot for it, and on ostree it is in a deployment's etc or kylin's
+  overlay layers, not at its path in the restored tree;
+- `tpm2-device=`, `fido2-device=`, `pkcs11-uri=` in crypttab, and any LUKS2
+  token on a container: a token's unlocking on ostree is untested;
+- no `cryptsetup-initramfs` among the packages: no cryptroot to open the
+  container;
+- every ostree system whose update-initramfs doesn't write under
+  /boot/ostree (Fedora's atomic desktops, Bazzite: the image's own dracut
+  initramfs, `rd.luks.uuid=` and `rd.lvm.lv=`; docs/design/bazzite.md);
+- the rest as before: BIOS boot, composefs `verity`/`signed`, required
+  fs-verity, no separate /boot, no `/` in fstab.
+
+**Two smaller changes** the plan needed (both in `src/load/`):
+
+- **/var.** openKylin's installer moves the deployment's /var to the root
+  LV's top-level `/var` and binds it; there is no fstab /var. The boot
+  stage's log now goes into the physical root's directory the running /var
+  was bound from, when the dump's /var mount is an alias of
+  `storage.physical_root` on the same device (here `/var` at the target's
+  top); else, as before, into the stateroot's var. Kinoite's /var is a
+  subvolume of its own and is unchanged.
+- **`/data` with fstab type `none`.** kylin's fstab names `/data`
+  (`/dev/mapper/kylin--vg-data`) with type `none`, options `rw,relatime`,
+  not a bind; `mount -t none` fails on the rescue. A type-`none` line
+  without `bind`, `rbind` or `move` is now mounted for the restore with the
+  file system the dump found on its device (ext4), with a note; fstab comes
+  back as it was. No corpus system had such a line, so no golden plan
+  changed. `/home` and `/root` are binds from /data (aliases) and aren't
+  mounted by the restore.
+
+**Restore output for other systems** is unchanged: the new dump field is
+one more key; the /var rule needs /var to be the physical root's alias; the
+`none` rule touches only lines that could never mount before; the golden
+plans pass unchanged.
+
+**Open, for the user** (not changed here):
+
+- **/backup** (`/dev/mapper/kylin--vg-backup`, label KYLIN-BACKUP) is
+  `noauto` and unmounted at dump time, so it isn't backed up: the restore
+  makes it with its UUID and label, empty. The installer's `set_backup`
+  put `backup/current` and `backup/snapshots` there (and `/etc/.bootinfo`
+  names it by UUID); kylin's backup tool's own backups would be lost. A
+  mount hint (as ABRoot's init LV has) would back it up; that is a dump
+  change for one OS and the user's call. BackShot1's bs1-common stops on
+  an unmounted filesystem of the disk ("isn't mounted, so it wouldn't be
+  backed up"), so BackShot1 on the A100 needs that decision first.
+- **kylin's overlays** (`ostree/pkgs/ovl-<deploy>/{etc,usr,var}-ovl/`,
+  `*-upper`, `*-lower`, `*-tmpupper`, `*-work`, mounted `uuid=on`) come back
+  as files under `/`: whiteouts, `trusted.overlay.*` xattrs and all, byte
+  for byte. No `index=` shows in the mount options; if the kernel's default
+  were index on, the restored upper roots' `trusted.overlay.origin` would
+  name the source's inodes and the mount would fail with ESTALE, as on
+  SteamOS (`src/ovlorigin.rs`, which runs only on SteamOS). HoltTest1's
+  boot of the restored disk settles it.
+
+### What HoltTest1 must check
+
+Beyond ht1.sh's usual checks (fsmeta, judge, the restored disk booting
+alone through the source's NVRAM entry):
+
+- the container's `luksDump` as the source's: cipher `sm4-xts-plain64`,
+  key size, UUID, argon2id's cost; the restore on the rescue under
+  `af_alg_restrict` 1 with `sm4_generic` loaded by the kernel's autoload
+  (`crypto-sm4`), not by hand (rehearsal four loaded it by hand first);
+- the restored disk asks for the passphrase (cryptroot, behind Plymouth)
+  and boots the booted deployment (`ostree=` of `ostree-2.conf`), kylin's
+  /etc, /usr and /var/lib overlays mounted, no failed unit but the known
+  dnsmasq;
+- `/data` mounted ext4 from kylin-vg's data LV, `/home` and `/root` bound
+  from it, `/var` the root LV's top-level var with the load log in
+  `/var/log/bko-holt`;
+- kylin-vg's VG and LV UUIDs as the source's; swap on the swap LV
+  (`resume=UUID=` in the entry);
+- fsmeta over `ostree/pkgs/ovl-*`: whiteouts and `trusted.overlay.*` the
+  source's;
+- `/backup` empty, as expected until the user decides.
+
+### HoltTest guest (design, not built)
+
+An OS branch adds no farm guests; as for AlmaLinux ("HoltTest guest" in
+docs/design/alma.md) the user would have to allow one: an `openkylin` guest
+built on one farm host and kept there, never in the vm-store. Not
+implemented here: the bootstrap is NVMe throughout (the qemu script's disk,
+`TDEV=nvme0n1`, the `nvme0n1p3_crypt` name and the checks on it), so it is
+more than a small change.
+
+- **How it would be built.** `GUEST_OUT=DIR openkylin-bootstrap-qemu.sh
+  TEST_IMG ISO - WORK_DIR [PORT]`, DIR `~/backotter-work/vms/openkylin` on a
+  big host (TOOLS_DIR unused: `-`). The rehearsal's rescue boot and install,
+  then one `openkylin` boot without the drive, typed, with the layout
+  checks; no bs1-adopt (BackShot1 changes the system; HoltTest restores the
+  installer's). DIR gets the disk, `OVMF_VARS` and `luks-passphrase`, which
+  ht1.sh types (`type-luks-passphrase.py`, as for alma).
+- **The disk would be virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, so
+  the mapping is `vda3_crypt` and crypttab says so): ht1.sh boots every
+  guest on virtio, and `MODULES=dep` builds the initramfs for the disk the
+  install saw, so an NVMe install has no `virtio_blk`. The serial on the
+  virtio device; the bootstrap's disk check must accept an empty `TRAN`.
+- **The firmware** vm-run's `--uefi --no-secure-boot` store, with
+  grub-install's "openkylin" entry first; 8 GiB of memory for argon2id's
+  1 GiB and the desktop.
+- **Size.** 96 GiB virtual (the root LV floor, above); about 20 GiB written
+  after the install. A `ram-sizes.tsv` row, estimated as alma's from the
+  first run: the SM4 data doesn't compress, so the repository and the
+  restored disk are near the 14-17 GiB of the root LV's files; a big host
+  only.
+- **vm-mount can't open it on the farm hosts as they are.** ht1.sh opens
+  the guest's container on the host (`vm-mount --key`, and the key-file
+  checks' `cryptsetup open --test-passphrase`). Chopin's Debian kernel
+  (7.2.12+deb13-amd64, checked 2026-12-13) has `CONFIG_CRYPTO_SM4_GENERIC`
+  not set and no sm4 module at all, so dm-crypt there can't map
+  `sm4-xts-plain64`. The guest needs either those steps done inside the
+  rescue (whose kernel has `sm4_generic`) or a host kernel with SM4: the
+  user's decision, and the first thing to settle before a HoltTest1 run.
 
 ## Rehearsal (QEMU, on a KVM host)
 
@@ -1199,13 +1354,13 @@ no leak).
   would find `.kylin-post-actions`' `/boot/initrd.img-<k>` first, is
   mkinitcpio's only). The rehearsal checks the initramfs of the BLS entry
   it booted.
-- **Blocker for backup and restore**: bko-holt's load refuses ostree with
-  LUKS (`holt/src/load/ostree.rs:143`) and with LVM (`:152`, "its devices
-  file is in a deployment's etc"); holt/README.md:178-181 and
-  testvm/realworld/backshot1/README.md:15-16 say the same. This install has
-  both, plus kylin's own overlay layers (`ostree/pkgs/ovl-*`) that stock
-  ostree knows nothing of. The gate's bko-holt step is real work, not a
-  row in `osrel.rs`.
+- **Was the blocker for backup and restore**: bko-holt's load refused
+  ostree with LUKS and with LVM. Lifted where the system makes its own
+  initramfs under /boot/ostree ("bko-holt support" above); HoltTest1 has
+  yet to run it. Still open: /backup is `noauto`, so bs1-common's check
+  stops on it ("isn't mounted, so it wouldn't be backed up") until the user
+  decides; testvm/realworld/backshot1/README.md's "without LUKS or LVM"
+  for ostree still holds for Bazzite and Fedora's.
 
 ## Open assumptions
 

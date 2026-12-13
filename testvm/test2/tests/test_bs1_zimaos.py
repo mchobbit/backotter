@@ -1,8 +1,9 @@
 """BackShot1 on ZimaOS, offline only (docs/design/zimaos.md, "BackShot1,
 offline only"): bs1-zimaos's checks, run from the script's own text with
 fakes (the live gate's sshd_config and key reads, grubenv's keys, the live
-record, the dump's layout, the exact manifest comparison, the NVRAM entry),
-and the driver's ZimaOS words against a fake ssh and scp (push_run,
+record, the dump's layout, the exact manifest comparison, the NVRAM entry,
+the guard that ZimaOS hasn't the drive mounted, the network repository),
+zimaos-bootstrap.sh's local-storage.conf seed, has_disk's SATA fallback, and the driver's ZimaOS words against a fake ssh and scp (push_run,
 phase1-offline, verify-disk, boot-check and its pending logs,
 cycle-offline's refusals, stage --rescue on the Linux stick).  No root, no
 ZimaOS, no stick."""
@@ -16,12 +17,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
+import hashlib
+import http.server
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_bs1_mageia as M  # noqa: E402  (skips the module as root)
+import test_bs1_netrepo as N  # noqa: E402  (its fake REST server)
 
 BS1 = M.BS1
 Z = BS1 / "bs1-zimaos"
@@ -42,7 +47,7 @@ class Static(unittest.TestCase):
         self.assertTrue(os.stat(Z).st_mode & stat.S_IXUSR)
         text = Z.read_text()
         self.assertIn('. "$(dirname "$(readlink -f "$0")")/bs1-common"', text)
-        for w in ("live)", "backup)", "verify-disk)", "boot-check)"):
+        for w in ("drive-guard)", "live)", "backup)", "verify-disk)", "boot-check)"):
             self.assertIn("\n" + w, text)
         r = subprocess.run([BASH, "-n", str(Z)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -55,12 +60,13 @@ class Static(unittest.TestCase):
     def test_driver_words(self):
         drv = DRIVER.read_text()
         tail = drv.split("\n*)\n", 1)[0]
-        for w in ("phase1-offline)", "verify-disk)", "boot-check)", "cycle-offline)"):
+        for w in ("drive-guard)", "phase1-offline)", "verify-disk)", "boot-check)", "cycle-offline)"):
             self.assertIn("\n" + w, tail)
-        # cycle, phase1 and verify don't run ZimaOS's words.
-        for word in ("cycle)", "phase1)", "verify)"):
-            body = drv.split("\n" + word, 1)[1].split("\n    ;;", 1)[0]
-            self.assertNotIn("zimaos", body, word)
+        # The other systems' words don't run ZimaOS's.
+        for word in ("cycle)", "phase1)", "verify)", "reboot)", "wait-host)", "to-stick)", "plan)", "phase2)"):
+            body = drv.split("\n" + word, 1)[1].split("\n    ;;\n", 1)[0]
+            self.assertNotIn("zimaos", body.replace("bs1-zimaos,", ""), word)
+            self.assertNotIn("drive-guard", body, word)
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -329,6 +335,306 @@ class Entry(M.Base):
     def test_none(self):
         self.assertIn("no boot entry names /dev/nvme0n1p1", self.entry("BootOrder: 0001\n"))
 
+    def test_the_firmwares_own_entry_first(self):
+        p1 = "\tHD(1,GPT,1111aaaa-0000-0000-0000-000000000001,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
+        nv = "BootOrder: 0005,0003,0004\nBoot0003* ZimaOS" + p1 + "Boot0004* ZimaOS" + p1 + "Boot0005* UEFI OS" + p1
+        self.assertEqual(self.entry(nv), "0003\n")
+        # Out of BootOrder altogether, ZimaOS's is still the one.
+        self.assertEqual(self.entry(nv.replace("0005,0003,0004", "0005")), "0003\n")
+        # A ZimaOS entry of another disk's doesn't count.
+        other = p1.replace("1111aaaa", "9999aaaa")
+        out = self.entry("BootOrder: 0003,0005\nBoot0003* ZimaOS" + other + "Boot0005* UEFI OS" + p1)
+        self.assertIn("Boot0005 names /dev/nvme0n1p1, but isn't labelled ZimaOS", out)
+        self.assertIn("rc=1", out)
+
+
+SAMPLE = """[common]
+RuntimePath=/var/run/casaos
+
+[app]
+LogPath=/var/log/casaos
+LogSaveName=local-storage
+LogFileExt=log
+DBPath=/var/lib/casaos/db
+ShellPath=/usr/share/casaos/shell
+
+[server]
+USBAutoMount=
+SataStartNumber=-1
+DiskSleepWaitTime=0
+NVME=
+; RAID sync speed limits in KiB/s. Both must be positive, with min <= max.
+RaidSpeedLimitMin=500000
+RaidSpeedLimitMax=2000000
+"""
+BOOTSTRAP = BS1.parent / "zimaos-bootstrap.sh"
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class StorageSeed(M.Base):
+    """zimaos-bootstrap.sh's casaos/local-storage.conf: 1.8.1's sample with
+    the USB automounter off."""
+
+    def seed(self, text):
+        f = self.t / "sample"
+        f.write_text(text)
+        r = self.bash(zfuncs("local_storage_seed", path=BOOTSTRAP) + f"local_storage_seed {f} && echo rc=0 >&2 || echo rc=$? >&2")
+        return r.stdout, r.stderr
+
+    def test_one_line_changed(self):
+        out, err = self.seed(SAMPLE)
+        self.assertEqual(err, "rc=0\n")
+        self.assertEqual(out, SAMPLE.replace("USBAutoMount=\n", "USBAutoMount=False\n"))
+
+    def test_refused(self):
+        for text in (SAMPLE.replace("USBAutoMount=\n", ""), SAMPLE + "USBAutoMount=\n",
+                     SAMPLE.replace("USBAutoMount=\n", "USBAutoMount=True\n"), SAMPLE.replace("[server]", "[other]")):
+            out, err = self.seed(text)
+            self.assertIn("rc=3", err, text)
+            self.assertIn("local-storage.conf.sample has", err)
+
+    def test_in_the_bootstrap(self):
+        text = BOOTSTRAP.read_text()
+        # From the installed squashfs's sample, in its mode and its directory's.
+        self.assertIn('local_storage_seed "$L/casaos/local-storage.conf.sample" >"$W/local-storage.conf" || die', text)
+        self.assertIn('install -d -m "$(mode "$L/casaos")" -o 0 -g 0 "$U/casaos"\n'
+                      'install -m "$(mode "$L/casaos/local-storage.conf.sample")" -o 0 -g 0 "$W/local-storage.conf" '
+                      '"$U/casaos/local-storage.conf"\n', text)
+        # Read back before p7 is unmounted.
+        at = text.index("isn't the sample with USBAutoMount=False")
+        self.assertLess(text.index('"$U/casaos/local-storage.conf"\n'), at)
+        self.assertLess(at, text.index('umount "$W/overlay"'))
+        block = text[text.index("# Read back: the sample's lines"):].split("\nbad=", 1)[0]
+        for seeded, ok in ((SAMPLE.replace("USBAutoMount=", "USBAutoMount=False"), True), (SAMPLE, False),
+                           (SAMPLE.replace("USBAutoMount=", "USBAutoMount=False").replace("NVME=", "NVME=1"), False)):
+            for d, v in (("L", SAMPLE), ("U", seeded)):
+                (self.t / d / "casaos").mkdir(parents=True, exist_ok=True)
+                (self.t / d / "casaos" / ("local-storage.conf.sample" if d == "L" else "local-storage.conf")).write_text(v)
+            r = self.bash(f'die() {{ echo "DIE $*"; exit 1; }}\nset -euo pipefail\nL={self.t}/L U={self.t}/U\n' + block + "\necho ok")
+            self.assertEqual(r.stdout == "ok\n", ok, r.stdout + r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Guard(M.Base):
+    """drive_guard: the drive isn't mounted on ZimaOS, once its automounter
+    has had its time.  T/mounts: findmnt's lines; T/age: the service's
+    age, a line for each poll."""
+
+    def guard(self, mounts="", ages="90", busy="", devs="/dev/sda4", live=False, wait=300, conf=SAMPLE.replace("AutoMount=", "AutoMount=False"),
+              appear=""):
+        t = self.t
+        (t / "mounts").write_text(mounts)
+        (t / "ages").write_text(ages)
+        (t / "conf").write_text(conf)
+        (t / "uptime").write_text("1000.25 1.0\n")
+        (t / "sys/fs/ext4/sda4").mkdir(parents=True) if live else None
+        M.exe(self.bin / "blkid", f"#!/bin/sh\n[ \"$*\" = '-c /dev/null -o device -t LABEL=bs1-g3' ] || exit 9\nprintf '{devs}\\n'\n")
+        M.exe(self.bin / "findmnt", f"#!/bin/sh\nfor a; do d=$a; done\ngrep \"^$d[ []\" {t}/mounts\n")
+        M.exe(self.bin / "umount", f"""#!/bin/sh
+echo "umount $*" >>{t}/umounts
+[ "$1" != "{busy}" ] || exit 32
+esc=$(printf '%s' "$1" | sed 's/ /\\\\\\\\x20/g')
+grep -q " $esc " {t}/mounts || exit 32
+sed -i.b "\\| $esc |d" {t}/mounts
+""")
+        M.exe(self.bin / "systemctl", f"""#!/bin/sh
+a=$(head -n 1 {t}/ages)
+case $1 in
+is-active) [ "$a" != - ] && echo active || echo activating; [ "$a" != - ] ;;
+show) echo $(( (1000 - a) * 1000000 )) ;;
+esac
+""")
+        # Each wait: the next age, and perhaps a mount.
+        M.exe(self.bin / "sleep", f"""#!/bin/sh
+echo "sleep $*" >>{t}/sleeps
+[ "$(wc -l <{t}/ages)" -lt 1 ] || sed -i.b 1d {t}/ages
+[ -z "{appear}" ] || printf '%s\\n' "{appear}" >>{t}/mounts
+""")
+        r = self.bash(f"set +e  # as bs1-common\nLOG=/dev/null BACKUP_LABEL=bs1-g3 DISK_SYS={t}/sys ZIMAOS_UPTIME={t}/uptime "
+                      f"ZIMAOS_STORAGE=zimaos-local-storage.service ZIMAOS_STORAGE_CONF={t}/conf GUARD_AGE=60 GUARD_WAIT={wait}\n"
+                      "say() { echo \"$*\"; }\n"
+                      + zfuncs("usb_automount", "drive_devs", "drive_mounts", "drive_live", "storage_age", "drive_guard")
+                      + "drive_guard; echo rc=$?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def lines(self, name):
+        f = self.t / name
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_not_mounted(self):
+        out = self.guard()
+        self.assertIn("USBAutoMount: False", out)
+        self.assertIn("nothing has the drive (/dev/sda4) mounted, zimaos-local-storage.service active for 90 s", out)
+        self.assertIn("rc=0", out)
+        self.assertEqual(self.lines("sleeps") + self.lines("umounts"), [])
+        # Another partition's mount isn't the drive's.
+        self.assertIn("rc=0", self.guard(mounts="/dev/sda2 /media/ESP rw\n/dev/sda40 /media/x rw\n"))
+
+    def test_the_automounter_gets_its_time(self):
+        out = self.guard(ages="-\n-\n5\n59\n60\n")
+        self.assertIn("rc=0", out)
+        self.assertEqual(len(self.lines("sleeps")), 4)
+
+    def test_a_late_mount(self):
+        out = self.guard(ages="5\n7\n9\n", appear="/dev/sda4 /media/bs1-g3 rw,relatime")
+        self.assertIn("ZimaOS HAS THE DRIVE bs1-g3 MOUNTED", out)
+        self.assertIn("rc=1", out)
+
+    def test_mounted_is_a_failure_once_unmounted_too(self):
+        out = self.guard(mounts="/dev/sda4 /DATA/.media/bs1-g3 rw\n/dev/sda4 /media/bs1-g3 rw\n"
+                                "/dev/sda4[/backshot1] /media/a\\x20b rw\n", conf=SAMPLE)
+        self.assertIn("USBAutoMount: unset", out)
+        for want in ("!!!!   /dev/sda4 /media/bs1-g3 rw", "!!!!   /dev/sda4 /DATA/.media/bs1-g3 rw", "!!!! unmounted /media/bs1-g3",
+                     "!!!! unmounted /DATA/.media/bs1-g3", "!!!! unmounted /media/a b", "it is unmounted now", "rc=1"):
+            self.assertIn(want, out)
+        self.assertEqual(self.lines("mounts"), [])
+
+    def test_still_mounted(self):
+        out = self.guard(mounts="/dev/sda4 /media/bs1-g3 rw\n", busy="/media/bs1-g3")
+        self.assertIn("IT IS STILL MOUNTED, unmounting failed: /dev/sda4 /media/bs1-g3 rw", out)
+        self.assertIn("rc=1", out)
+        # Plain umount alone: a lazy one would only hide it.
+        self.assertEqual(set(self.lines("umounts")), {"umount /media/bs1-g3"})
+
+    def test_mounted_in_another_namespace(self):
+        out = self.guard(live=True)
+        self.assertIn("in a mount namespace of its own", out)
+        self.assertIn("rc=1", out)
+
+    def test_no_automounter_is_no_answer(self):
+        out = self.guard(ages="-", wait=-60)
+        self.assertIn("whether ZimaOS mounts the drive isn't known", out)
+        self.assertIn("rc=1", out)
+
+    def test_no_drive_here(self):
+        out = self.guard(devs="")
+        self.assertIn("nothing here is labelled bs1-g3", out)
+        self.assertIn("rc=0", out)
+
+    def test_in_the_words(self):
+        text = Z.read_text()
+        live = text.split("\nword_live() {", 1)[1].split("\n}\n", 1)[0]
+        # Before the long wait, and again just before the record is whole.
+        self.assertLess(live.index("drive_guard || die"), live.index("mark_good_wait"))
+        self.assertLess(live.index('echo "LIVE usbautomount'), live.rindex("drive_guard || die"))
+        self.assertLess(live.rindex("drive_guard || die"), live.index('echo "LIVE result OK"'))
+        boot = text.split("\nword_boot_check() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mounted\" drive_guard\n", boot)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class NetRepo(M.Base):
+    """backup with bs1.conf's BACKUP_REPO, against test_bs1_netrepo's fake
+    REST server (which has a repository at /bs1/have)."""
+
+    def setUp(self):
+        super().setUp()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), N.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.url = f"rest:http://bs1@127.0.0.1:{srv.server_address[1]}/bs1"
+        self.pw = self.t / "rest-password"
+        self.pw.write_text(N.PW)
+
+    def repo(self, body, repo, run=RUN):
+        (self.t / run).mkdir(exist_ok=True)
+        return self.bash(f"set +e  # as bs1-common\nBACKUP_REPO={repo} REST_PASSWORD={self.pw} RUN={self.t}/{run} HERE=/h BIN=/h/bin\n"
+                         'say() { echo "say $*"; }\ndie() { echo "DIE $*"; exit 1; }\n' + N.var(N.COMMON, "REST_CHECK_PY")
+                         + N.bash_functions(N.COMMON, "py_out", "repo_of", "repo_new", "archiver_for", "backup_repo_check", "rest_check", "rustic_in")
+                         + zfuncs("zimaos_need", "zimaos_server", "zimaos_repo_url") + body)
+
+    def test_the_url_is_written(self):
+        r = self.repo('zimaos_server; zimaos_repo_url; rustic_in "$RUN"; echo "${RUSTIC[*]}"', self.url)
+        self.assertEqual((self.t / RUN / "repo-url").read_text(), f"{self.url}/{RUN}\n", r.stdout + r.stderr)
+        self.assertIn("the REST server answers and takes the login", r.stdout)
+        self.assertIn(f"/h/bs1-rustic -r {self.url}/{RUN} --password-file", r.stdout)
+        self.assertNotIn(N.PW, r.stdout + r.stderr)
+
+    def test_a_repository_there_already(self):
+        r = self.repo("zimaos_repo_url; echo init", self.url, run="have")
+        self.assertEqual((r.returncode, r.stdout), (1, f"DIE the REST server has a repository at {self.url}/have already\n"))
+        self.assertFalse((self.t / "have" / "repo-url").exists())
+
+    def test_a_refused_login(self):
+        self.pw.write_text("wrong")
+        for f in ("zimaos_server", "zimaos_repo_url"):
+            r = self.repo(f"{f}; echo init", self.url)
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stdout, r"^DIE the REST server at .* refused the login of bs1")
+            self.assertNotIn("init", r.stdout)
+        self.assertFalse((self.t / RUN / "repo-url").exists())
+
+    def test_on_the_drive_as_before(self):
+        r = self.repo('zimaos_server; zimaos_repo_url; rustic_in "$RUN"; echo "${RUSTIC[*]}"; zimaos_need 100 7', "")
+        self.assertEqual(r.stdout.splitlines(),
+                         [f"/h/bin/rustic-bko -r {self.t}/{RUN}/repo --password-file {self.t}/{RUN}/repo-password --no-progress --no-cache",
+                          "207 p8's files, and p1-p7 twice: staged, then in the repository"], r.stderr)
+        self.assertFalse((self.t / RUN / "repo-url").exists())
+
+    def test_the_room(self):
+        self.assertEqual(self.repo("zimaos_need 100 7", self.url).stdout, "100 p1-p7, staged; the repository is on the network\n")
+
+    def test_order(self):
+        backup = Z.read_text().split("\nword_backup() {", 1)[1].split("\n}\n", 1)[0]
+        # The server first, for --preflight too, before anything is made.
+        self.assertLess(backup.index("zimaos_server"), backup.index("if [[ $pre == --preflight ]]"))
+        self.assertLess(backup.index("zimaos_server"), backup.index("mktemp"))
+        order = [backup.index(x) for x in ("zimaos_repo_url\n", 'rustic_in "$RUN"\n', "BK_RUN=$RUN\n", '"${RUSTIC[@]}" init')]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("bs1-zimaos has no network repositories", Z.read_text() + DRIVER.read_text())
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class HasDisk(M.Base):
+    """has_disk's command, run here on a made-up /sys: a SATA disk lsblk has
+    no serial for is known by its own (SCSI page 0x80), and nothing else is."""
+
+    SERIAL = "TTSMA259LX00914"
+
+    def disk(self, name, page=None, vendor="ATA     ", lsblk=""):
+        d = self.t / "sys/block" / name / "device"
+        d.mkdir(parents=True)
+        (d / "vendor").write_text(vendor + "\n")
+        if page is not None:
+            (d / "vpd_pg80").write_bytes(b"\0\x80\0" + bytes([len(page)]) + page)
+        with open(self.t / "serials", "a") as f:
+            f.write(f"/dev/{name} {lsblk}\n")
+
+    def has(self, shell=None):
+        M.exe(self.bin / "lsblk", f"""#!/bin/sh
+[ "$1 $2" = "-dno SERIAL" ] || exit 9
+if [ -n "$3" ]; then sed -n "s|^$3 ||p" {self.t}/serials; else sed 's|^[^ ]* ||' {self.t}/serials; fi
+""")
+        sh = shutil.which("dash") or "sh"
+        fn = M.function(DRIVER, "has_disk").replace("/sys/block", f"{self.t}/sys/block")
+        r = self.bash(f"BSD='' INTERNAL_SERIAL={self.SERIAL}\non_host() {{ {sh} -c \"$1\"; }}\n" + fn + "has_disk host && echo rc=0 || echo rc=$?")
+        self.assertEqual(r.stderr, "")
+        shutil.rmtree(self.t / "sys")
+        (self.t / "serials").unlink()
+        return r.stdout
+
+    def test_lsblk_has_it(self):
+        self.disk("sda", lsblk=self.SERIAL)
+        self.assertEqual(self.has(), "rc=0\n")
+
+    def test_the_fallback(self):
+        for page in (self.SERIAL.encode().rjust(20), self.SERIAL.encode().ljust(20)):
+            self.disk("sdb", b"FC012A3B5455B", "SanDisk ", "FC012A3B5455B")
+            self.disk("sda", page)
+            self.assertEqual(self.has(), "rc=0\n", page)
+
+    def test_never_another_disk(self):
+        s = self.SERIAL.encode()
+        for kw in (dict(page=s + b"1"), dict(page=b"X" + s), dict(page=s[:-1]), dict(page=s.lower()), dict(page=s + b"\0"),
+                   dict(page=b"X\n" + s), dict(page=b""), dict(page=None),
+                   # A USB bridge's number isn't the disk's; nor is the page
+                   # asked where lsblk has a serial.
+                   dict(page=s, vendor="JMicron "), dict(page=s, lsblk="OTHER")):
+            self.disk("sda", **kw)
+            self.assertEqual(self.has(), "rc=96\n", kw)
+
 
 GPT_FIELDS = ("Partition GUID code", "Partition unique GUID", "First sector", "Last sector", "Partition name")
 DISK_GUID = "8D0C1E2F-0000-4000-8000-00000000AB12"
@@ -528,6 +834,16 @@ class Stops(M.Base):
         self.backup_exit(str(run), link=True)
         self.assertTrue((run / "repo").is_symlink())
 
+    def test_network_repo_is_only_named(self):
+        run = self.t / "runs" / RUN
+        run.mkdir(parents=True)
+        (run / "repo-url").write_text(f"rest:http://bs1@h/bs1/{RUN}\n")
+        out = self.backup_exit(str(run))
+        self.assertIn(f"stays there: rest:http://bs1@h/bs1/{RUN}", out)
+        self.assertTrue((run / "repo" / "data").is_dir(), "nothing deleted")
+        fn = M.function(Z, "backup_exit")
+        self.assertNotRegex(fn, "RUSTIC|curl|DELETE")
+
     def test_no_run_yet(self):
         r = self.bash("RUNS=/nonexistent BK_RUN=\nrawpart_unstage() { :; }\ndrop_tree() { :; }\n" + zfuncs("backup_exit") + "backup_exit && echo ok")
         self.assertEqual(r.stdout, "ok\n", r.stderr)
@@ -603,6 +919,8 @@ case $l in
 true|*"test ! -e"*) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
 *"bs1-zimaos' live"*) echo "$w live" >>"$T/log"; cat "$T/live-out" 2>/dev/null; exit "${FAKE_LIVE_RC:-0}" ;;
+*"bs1-zimaos' drive-guard"*) echo "$w drive-guard" >>"$T/log"; exit "${FAKE_GUARD_RC:-0}" ;;
+*"repo-url ] || exit 95"*) echo "$w save-run" >>"$T/log"; [ -d "$T/record" ] || exit 95; tar -cf - -C "$T/record" . ;;
 *"bs1-zimaos' boot-check"*) echo "$w $l" >>"$T/log"; [ -z "$FAKE_SLOW" ] || { /bin/sleep "$FAKE_SLOW"; exit 124; }; echo "BOOT: ${FAKE_BOOT:-PASS}"; [ "${FAKE_BOOT:-PASS}" = PASS ] ;;
 *bs1-to-stick*) echo "$w to-stick" >>"$T/log"; exit "${FAKE_RC:-0}" ;;
 *bs1-list*) echo "$w bs1-list" >>"$T/log"; echo zimaos-1.8.1-20261213-010203 ;;
@@ -669,7 +987,7 @@ class Driver(Faked):
     def test_usage(self):
         r, _ = self.run_it()
         self.assertEqual(r.returncode, 2)
-        for want in ("backshot1 phase1-offline", "backshot1 verify-disk NAME", "backshot1 boot-check NAME",
+        for want in ("backshot1 drive-guard", "backshot1 phase1-offline", "backshot1 verify-disk NAME", "backshot1 boot-check NAME",
                      "backshot1 cycle-offline NAME COUNT --erase-serial SERIAL", "--on a100-bsd is the FreeBSD lane"):
             self.assertIn(want, r.stdout + r.stderr)
 
@@ -814,14 +1132,25 @@ class Driver(Faked):
                     self.assertEqual((r.returncode, log), (1, []))
                     self.assertIn("is driving thinkpad: pid 1, another: nothing done", r.stderr)
 
-    def test_no_network_repository_yet(self):
-        """Refused on ZimaOS, before anything: the stick's backup would put
-        the repository on the drive."""
+    def test_network_repository_needs_its_password(self):
+        """Said on ZimaOS, before anything; with it, phase1-offline goes on."""
         self.conf.write_text(self.conf.read_text() + "BACKUP_REPO=rest:http://bs1@192.0.2.1:8432/bs1\n")
         r, log = self.run_it("phase1-offline")
         self.assertEqual((r.returncode, log), (1, []))
-        self.assertIn("has no network repositories yet: nothing done", r.stderr)
-        self.assertIn('[[ -z $BACKUP_REPO ]] || die "bs1.conf sets BACKUP_REPO', (BS1 / "bs1-zimaos").read_text())
+        self.assertIn("the REST login's password isn't in", r.stderr)
+        (self.t / "keys/rest-password").write_text("pw")
+        r, log = self.run_it("phase1-offline")
+        self.assertIn("host to-stick", log)
+
+    def test_drive_guard(self):
+        r, log = self.run_it("drive-guard")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log, ["host mktemp", "scp bs1-common bs1-zimaos bs1.conf keys root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/",
+                               "host drive-guard"])
+        self.assertIn("timeout 480 bash '/run/bs1-nodrive.Ab12Cd/bs1-zimaos' drive-guard", (self.t / "cmds").read_text())
+        r, _ = self.run_it("drive-guard", FAKE_GUARD_RC="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Stop here", r.stderr)
 
     def test_to_stick_no_drive_takes_the_switch(self):
         self.conf.write_text(self.conf.read_text() + "STICK_SWITCH=yes\n")
@@ -994,6 +1323,8 @@ class Restarts(Faked):
         return ["host mktemp", f"scp bs1-common bs1-efi {'bs1-stick-switch ' if switch else ''}bs1-to-stick bs1.conf keys {self.D}",
                 "host to-stick", "sleep 30"]
 
+    GUARD = ["host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys {D}", "host drive-guard"]
+
     @staticmethod
     def steps(log):
         return [x for x in log if x not in ("rescue other", "sleep 20")]
@@ -1009,10 +1340,50 @@ class Restarts(Faked):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(self.steps(log),
                                  ["host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys {self.D}", "host live", *self.to_stick(switch),
-                                  "rescue flush RESULT", "rescue backup | LIVE format 1",
-                                  *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30"])
+                                  "rescue flush RESULT", "rescue backup | LIVE format 1", "rescue save-run",
+                                  *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30", *self.GUARD])
+                # The repository on the drive: no copy, and no word of it.
+                self.assertNotIn("record", r.stderr)
                 self.assertEqual(r.stdout.splitlines()[-1], f"RUN={RUN}")
                 self.assertFalse(p.exists())
+
+    def test_phase1_offline_saves_a_network_run_first(self):
+        """Its password is on the drive alone: the copy comes before the
+        restart into ZimaOS."""
+        self.switch("yes")
+        self.conf.write_text(self.conf.read_text() + "BACKUP_REPO=rest:http://bs1@192.0.2.1:8432/bs1\n")
+        (self.t / "keys/rest-password").write_text("pw")
+        saved = self.t / "backotter-work/backshot1-runs/S" / RUN
+        saved.rmdir()
+        rec = self.t / "record"
+        (rec / "baseline").mkdir(parents=True)
+        for f, v in (("repo-password", "x"), ("repo-url", "rest:u\n"), ("layout.json", "{}"), ("baseline/manifest.tsv", "m\n"),
+                     ("baseline/unlock.txt", "none\n"), ("PHASE1_OK", hashlib.sha256(b"{}").hexdigest() + "\n")):
+            (rec / f).write_text(v)
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.steps(log)[-7:], ["rescue save-run", "rescue switch internal", "rescue reboot", "sleep 30", *self.GUARD])
+        self.assertEqual((saved / "repo-password").read_text(), "x")
+        # A copy that fails is said loudly; the backup stands.
+        shutil.rmtree(saved)
+        (rec / "PHASE1_OK").write_text("0\n")
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"Do: backshot1 save-run {RUN}", r.stderr)
+
+    def test_phase1_offline_the_drive_mounted_afterwards(self):
+        self.switch("")
+        r, log = self.run_it("phase1-offline", FAKE_GUARD_RC="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(log[-1], "host drive-guard")
+        self.assertIn(f"the backup {RUN} passed, but ZimaOS didn't come back, or has the drive mounted", r.stderr)
+
+    def test_cycle_offline_stops_at_the_guard(self):
+        self.switch("")
+        r, log = self.run_it("cycle-offline", "zimaos-1.8.1", "2", "--erase-serial", "S", FAKE_GUARD_RC="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("round 1 of 2 failed at drive-guard", r.stderr)
+        self.assertFalse([x for x in log if "boot-check" in x])
 
     def test_phase1_offline_while_the_stick_refuses(self):
         """sshd's penalty right after find-rescue: waited out before the flush
@@ -1050,7 +1421,7 @@ class Restarts(Faked):
                     want += [*self.to_stick(switch), *first, "rescue bs1-list", "rescue plan", "rescue bs1-list", "rescue phase2",
                              "rescue bs1-list", *flush, "rescue verify-disk", "rescue cat zimaos.txt", "rescue cat live.txt",
                              *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30",
-                             "host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys in {self.D}", "host boot-check"]
+                             *self.GUARD, "host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys in {self.D}", "host boot-check"]
                 self.assertEqual(got, want)
                 shutil.rmtree(self.z)
 

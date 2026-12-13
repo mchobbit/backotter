@@ -133,8 +133,8 @@ to docs/os-branches.md.  No OS named: the system already installed.
 ### Putting a bootstrap on the drive
 
 `stage` goes through the installed system; `stage --rescue` goes through the
-booted stick, the FreeBSD lane's or (for ZimaOS, so far only in QEMU) the
-Linux one.  Neither sends a bootstrap.  So on a Linux testbed with no system
+booted stick, the FreeBSD lane's or (for ZimaOS, so far only in QEMU; g3's
+commands are in docs/design/zimaos.md, "Real run") the Linux one.  Neither sends a bootstrap.  So on a Linux testbed with no system
 to keep, the bootstrap, its inputs and the keys go onto the drive by hand,
 from the booted stick, and `stage` waits for the installed system's first
 boot (ZimaOS: `stage --rescue`, from the stick).  For `x13` and KaOS, say, on
@@ -2203,15 +2203,44 @@ only Puppy's own churn:
 ZimaOS 1.8 (docs/design/zimaos.md; `zimaos-bootstrap.sh` installs it) is an
 A/B system. GRUB and grubenv are on p1, slot A's kernel and squashfs on p2
 and p3, and slot B on p4 and p5. The `/etc` overlay's upper is on p7 and
-the data on p8 (`/DATA`). Its kernel has no XFS, so it can't mount the
-drive. So the backup is taken offline, from the stick (`bko-holt dump
+the data on p8 (`/DATA`). It mustn't mount the drive ("The drive and
+ZimaOS", below). So the backup is taken offline, from the stick (`bko-holt dump
 --disk`: p1-p7 raw, p8 as files), and nothing runs from the drive on
 ZimaOS. What runs there is pushed into `/run` over SSH and removed after
-(`push_run`, as `to-stick --no-drive` does). `bs1-zimaos` has the four
+(`push_run`, as `to-stick --no-drive` does). `bs1-zimaos` has the five
 words, and the driver has words of its own for them. `cycle`, `phase1` and
 `verify` aren't for ZimaOS.
 
-**Staging.** ZimaOS can't stage the drive either. `backshot1 stage
+**The drive and ZimaOS.** ZimaOS's kernel has no XFS but it does have ext4,
+so it could read a testbed's drive (partition 4 of the stick), and its USB
+automounter (`zimaos-local-storage`) mounts every USB partition it can,
+read-write. Its services run as root, and the drive holds `keys/` and the
+runs' passwords. So `zimaos-bootstrap.sh`'s seed turns the automounter off by
+the vendor's own setting: `USBAutoMount=False` in
+`/etc/casaos/local-storage.conf`. That the service honours it is for the
+rehearsal to prove. ZimaOS's web page may be able to turn it on again: leave it
+alone during a run.
+
+    backshot1 drive-guard
+
+checks it, on ZimaOS: nothing may have `BACKUP_LABEL` mounted once the
+automounter's service has been active for 60 s (in all five recorded boots
+of the rehearsal, with the automounter on, its mounts were there by the end
+of startup, about 15 s after the kernel's start). It waits up to 6 minutes
+for that. A mount is a failure, not a warning: it names each one, unmounts
+what a plain `umount` will, and stops either way. After such a stop the keys on
+the drive count as read. `live` and `boot-check` check the same, and
+`phase1-offline` and `cycle-offline` run `drive-guard` after their
+`wait-host`. Run it yourself after any other `wait-host`. A second try in the
+same boot passes once the drive is unmounted: that says nothing about the
+setting, so don't go on from it.
+
+While ZimaOS is up, use only its own words, `to-stick --no-drive`, `reboot` and
+`wait-host`. `stage` without `--rescue`, `list`, `plan`,
+`save-run` and the like mount the drive where they run: use those with the stick
+up.
+
+**Staging.** ZimaOS mustn't stage the drive either. `backshot1 stage
 --rescue TOOLS_DIR` stages it through the stick (`sudo -n`), as the FreeBSD
 lane does. Stage again after any change to `bs1-zimaos` (or `bs1-common`):
 `live` and `boot-check` run the controller's copy (pushed), but `backup`
@@ -2224,12 +2253,20 @@ cleaner of the controller may empty: set `BS1_STATE` to a lasting directory,
 one for each testbed (for example `~/backotter-work/backshot1-state-a100`),
 for ZimaOS runs.
 
-**The repository** is on the drive: `bs1-zimaos` has no network repositories
-yet, so `phase1-offline` refuses a conf with `BACKUP_REPO` (a100's, x13's and
-g3's).
+**The repository** is at `BACKUP_REPO/RUN` where the conf has `BACKUP_REPO`
+(a100's, x13's and g3's; "Network repository", above), else on the drive.
+`phase1-offline` stops before it touches the machine if the controller has no
+`rest-password`. `backup` (and its `--preflight`) checks the server and the
+login before it makes anything, and again just before the init, where
+nothing may be at the run's URL yet. The URL goes into `runs/RUN/repo-url`. The
+drive then needs room for p1-p7's stage alone (about 12.3 GiB), and the run is
+copied to the controller before the restart into ZimaOS (`save-run` does it
+later if that fails). A backup that stops after the init leaves its half-made
+repository on the server and names its URL: nothing deletes it.
 
 **Time limits.** Each remote step is bounded, and a step that runs out
-stops with "timed out after N s": `live` 1200 s
+stops with "timed out after N s": `drive-guard` 480 s
+(`BS1_ZIMAOS_GUARD_TIMEOUT`), `live` 1200 s
 (`BS1_ZIMAOS_LIVE_TIMEOUT`; it waits up to 600 s for mark-good),
 `boot-check` 1800 s (`BS1_ZIMAOS_BOOT_TIMEOUT`), `backup` 4 h
 (`BS1_ZIMAOS_BACKUP_TIMEOUT`, 14400) and `verify-disk` 2 h
@@ -2253,8 +2290,10 @@ only sets BootNext, stays unbounded.
    instead. Its record (the `LIVE` lines: the command line, grubenv's keys,
    BootCurrent, sshd, the failed units, `rauc status`) is kept in
    `$STATE/zimaos/live.txt`.
-2. `to-stick --no-drive`. ZimaOS mounts the stick's FAT partitions
-   read-write (`/media/ESP`, `/media/BACKOTTER`); `bs1-to-stick` reads them there.
+2. `to-stick --no-drive`. With the automounter off, `bs1-to-stick` and
+   `bs1-stick-switch` mount the stick's FAT partitions themselves, as on any
+   OS. Where ZimaOS has them mounted (`/media/ESP`, `/media/BACKOTTER`), they
+   use them there.
 3. `bs1-zimaos backup` on the stick, from the drive, the record on stdin.
    It refuses a record older than 2 h (`BS1_ZIMAOS_LIVE_AGE`). Then it
    refuses any refusal of `dump --disk`, a dump that names the drive,
@@ -2282,11 +2321,12 @@ only sets BootNext, stays unbounded.
    - p1-p7 are staged on the drive (`rawpart_stage`, each against its
      dump's SHA-256) and backed up with the tree; `check --read-data`
      passes, and `PHASE1_OK` is written. A stop after the repository's
-     init and before `PHASE1_OK` removes the run's half-made `repo/`; its
-     `run.log` and baseline stay.
+     init and before `PHASE1_OK` removes the run's half-made `repo/` (one on
+     the server stays); its `run.log` and baseline stay.
    - BootNext is then ZimaOS's own entry. Nothing on the internal disk is
      written. `bs1-zimaos backup --preflight` stops after the dump's checks.
-4. `reboot` and `wait-host`: back in ZimaOS. It prints `RUN=`.
+4. The run's copy on the controller (a network repository's only), then
+   `reboot`, `wait-host` and `drive-guard`: back in ZimaOS. It prints `RUN=`.
 
 **The restore and its checks.** From the stick, `plan NAME` and `phase2
 NAME`, as for any run. bs1-restore is unchanged: load writes p1-p7 back
@@ -2307,8 +2347,8 @@ holds the disk to the baseline exactly:
 Its log is the attempt's `verify-disk.log`; a FAIL, or a stop once it
 has chosen the attempt, writes the attempt's `RESULT`. It keeps the run's
 `zimaos.txt` and `live.txt`, the entry and the attempt in
-`$STATE/zimaos/runs/RUN/`. Then `reboot` and `wait-host`, and on the
-restored ZimaOS:
+`$STATE/zimaos/runs/RUN/`. Then `reboot`, `wait-host` and `drive-guard`,
+and on the restored ZimaOS:
 
     backshot1 boot-check NAME
 
@@ -2318,9 +2358,10 @@ pushes `bs1-zimaos boot-check` with those files. It checks:
 - the host name, sshd enabled and active, and MACHINE_ID;
 - slot A marked good within 10 min, `B_OK`, and BootCurrent the entry;
 - `.etc-state`'s generations unchanged (no `/etc` rebuild), no new failed
-  unit, and `rauc status` as in the record.
+  unit, and `rauc status` as in the record;
+- nothing has the drive mounted (as `drive-guard`).
 
-It prints `BOOT: PASS` or `BOOT: FAIL`. ZimaOS can't write the drive, so
+It prints `BOOT: PASS` or `BOOT: FAIL`. ZimaOS mustn't write the drive, so
 its log and `RESULT` wait in `$STATE/zimaos/pending/RUN/ATTEMPT/`. They go
 into the drive's attempt dir at the next stick step (`phase1-offline`,
 `verify-disk`).
@@ -2330,7 +2371,8 @@ into the drive's attempt dir at the next stick step (`phase1-offline`,
     backshot1 cycle-offline NAME COUNT --erase-serial SERIAL
 
 does COUNT rounds of `to-stick --no-drive`, `plan`, `phase2`,
-`verify-disk`, `reboot`, `wait-host` and `boot-check`. Each round restores
+`verify-disk`, `reboot`, `wait-host`, `drive-guard` and `boot-check`. Each
+round restores
 the same run, normally the one `phase1-offline` just took. It counts the
 firmware's entries after each round, as `cycle` does. It reads the drive
 only from the stick, so it checks the run (an offline ZimaOS backup, UEFI)

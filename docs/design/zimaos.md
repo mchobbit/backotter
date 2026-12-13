@@ -197,6 +197,18 @@ never `work_etc` or `.etc-state`. It contains:
 - `ssh/ssh_host_ed25519_key{,.pub}`: the fixed host key. zimaos-etc-overlay's
   identity paths carry `ssh_host_*` across generations.
 - `hostname`.
+- `casaos/local-storage.conf`: the image's own `local-storage.conf.sample`
+  with `USBAutoMount=False` in place of its empty `USBAutoMount=`, made from
+  the sample on the disk and read back (only that line may differ). 1.8.1
+  ships the sample but no `local-storage.conf`, and
+  `zimaos-local-storage.service` runs `zimaos-local-storage -c
+  /etc/casaos/local-storage.conf` (`Restart=always`). That service mounts
+  every USB partition it can read. A testbed's drive is ext4 on the stick and
+  holds keys, so it must not. The script refuses an image whose service,
+  sample or missing conf is otherwise. **That the service honours the
+  setting isn't proven**: its binary has the name and parses booleans, and
+  the g3 rehearsal is to show the effect. `bs1-zimaos`'s guard checks it at
+  each boot.
 - `backshot1/zimaos-first-boot-hostname` and
   `systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf` (see
   "Host name").
@@ -683,7 +695,8 @@ testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
 ## BackShot1, offline only (2026-12-13, approved by the user with the recommended decisions)
 
 Today BackShot1 backs up only a running system: no OS has a rescue-side
-backup. ZimaOS can't mount mybig512 (no XFS), so its lane never runs a
+backup. ZimaOS can't mount mybig512 (no XFS), and mustn't mount a testbed's
+ext4 drive ("On a testbed", below), so its lane never runs a
 script from the drive on ZimaOS. ZimaOS only answers SSH: the controller
 pushes what runs there into `/run`, as `backshot1 to-stick --no-drive`
 already does. The backup, the restore and the file checks all run on the
@@ -789,6 +802,30 @@ Decisions (recommendation first):
 8. The rehearsal as a `bs1` phase of `zimaos-restore-qemu.sh`.
 9. `cycle-offline` allowed; each round restores the run phase 1 just took.
 
+### On a testbed: the drive on the stick, the network repository (2026-12-13)
+
+The decisions above were for mybig512, an XFS drive of its own. A testbed's
+drive is an ext4 partition of the stick, its repositories are on Bigfoot's
+REST server, and its stick starts first. What that changed:
+
+- **ZimaOS is told not to mount USB disks** (the seed's
+  `local-storage.conf`, above), and `drive-guard` checks it: a word of
+  `bs1-zimaos` and the driver, also part of `live` and `boot-check`. Nothing
+  may have `BACKUP_LABEL` mounted once `zimaos-local-storage` has been active
+  for 60 s. Rehearsal 5's records have the automounter's mounts in all five
+  boots by the end of startup, about 15 s after the kernel's start. If
+  something has it, the guard names the mounts, unmounts them and stops all
+  the same: a service of ZimaOS's could have read the keys. It also counts a
+  mount only the kernel shows (`/sys/fs/ext4/DEV`), one in a container's
+  mount namespace. No read-only flag or lock is put on the drive.
+- **The network repository**, as `bs1-backup` has it: README.md, "ZimaOS",
+  "The repository". A half-made one is named and left on the server.
+- **ZimaOS's own NVRAM entry** is found by its label even where the firmware
+  put its own "UEFI OS" entry for p1 ahead of it.
+- **`has_disk` on SATA**: where lsblk has no serial for a disk that says
+  `ATA`, the driver compares the disk's own (SCSI page 0x80 in sysfs), whole.
+  A USB bridge's number is never taken.
+
 ## BackShot1 rehearsal (QEMU): PASS 2026-12-13 (cinqcent, rehearsal 5)
 
 `zimaos-restore-qemu.sh`, the `bs1` phase (PHASES=bs1 on rehearsal 4's
@@ -816,52 +853,122 @@ Records: cinqcent's `/bkoscratch/zimaos-restore5` (zr5.log: 50 ok, 0 FAIL).
   single-address sshd penalty above, a harness-only fix (6c3089b1).
 - Seen, not a problem: ZimaOS never mounts mybig512 (no XFS).
 
-Not covered by QEMU: Lenovo's firmware (BootNext, its own entries), mDNS
+Not covered by that rehearsal: Lenovo's firmware (BootNext, its own entries), mDNS
 names on the LAN, the real disk serial and a used NVMe whose slot B may hold
 old bytes. Nor, since this PASS: the driver as merged with main (2026-12-13:
 `machine_check`, the stick's switch), which has only the fake-ssh tests
 (`test_bs1_zimaos.py`, `Restarts`). Rerun PHASES="bootstrap offline bs1" on it
 before a real machine; its conf has no `STICK_SWITCH`, so g3's switch stays
-uncovered. Next: that, then a testbed, only when the user says so.
+uncovered. Next: the rehearsal's g3 mode (`G3=1`: a SATA disk, an ext4 drive on
+the stick, the switch, a throwaway REST server on the KVM host), which must
+also prove that `USBAutoMount=False` works. Then g3 ("Real run").
 
-## Real run, not yet run
+## Real run: g3, not yet run
 
-On any testbed, only when the user asks for it by name (README.md, "Asking
-for a run"): the bootstrap ERASES the internal disk.
+**Decision: g3 instead of the A100 (user, 2026-12-13, one run).** One run is
+one install, one backup and one restore. A `cycle-offline` round more needs the
+user's word. The install ERASES g3's internal disk: TUXEDO's install goes, its
+backup and the controller's copy of it stay.
 
-**Not before the network repository is done.** `a100.conf`, `x13.conf` and
-`g3.conf` all set `BACKUP_REPO`, and `bs1-zimaos` has no network
-repositories yet, so `phase1-offline` refuses each of them ("nothing done").
-The bootstrap doesn't look at the conf: a ZimaOS installed now could not be
-backed up.
+**Not before the g3 rehearsal (`G3=1`) has passed**, with
+`USBAutoMount=False` shown to work there.
 
 | `--on` | SERIAL (`INTERNAL_SERIAL`) | drive (`BACKUP_LABEL`, ext4, on the stick) | HOSTNAME (`SOURCE_HOST`) |
 |---|---|---|---|
-| `a100` | `S7XMNF0Y787118` | `bs1-a100` | `a100` |
-| `x13` | `214532A60C34` | `bs1-x13` | `x13` |
 | `g3` | `TTSMA259LX00914` | `bs1-g3` | `g3` |
 
-The confs decide, should they differ from this table. Secure Boot must be
-off (the A100's is since 2026-12-01); the bootstrap stops if it is on.
+g3.conf decides, should it differ. Secure Boot must be off: the bootstrap stops
+if it is on. Open no ZimaOS web page during the run.
 
-Boot the rescue stick and put `zimaos-bootstrap.sh` and the image in the
-drive's `backshot1/zimaos/`, beside `backshot1/keys/` (README.md, "Putting a
-bootstrap on the drive"). Then, as root on the stick, for g3:
+**Step 0, on the controller.** `$W/tools` holds the rehearsed x86-64
+`bko-holt` and the `rustic-bko` of
+`/home/m/backotter-work/tuxedo-g3/tools` (not that directory's bko-holt,
+which has no ZimaOS support). The image comes from chopin's
+`~/backotter-work/zimaos-wt/dl/`; check its SHA-256 ("The release and how it is
+checked").
 
 ```
-mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach TTSMA259LX00914 \
-    /mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img \
-    /mnt/bs1-backup/backshot1/keys g3
-tail -f /run/bko-zimaos-run/install.log      # until /run/bko-zimaos-run/exit appears
+R=/home/m/git/backotter-os-zimaos/testvm/realworld; D=$R/backshot1/backshot1
+W=/home/m/backotter-work/zimaos-g3; K=~/.ssh/backshot1; B=/mnt/bs1-backup/backshot1
+IMG=zimaos-x86_64-1.8.1_installer.img; SER=TTSMA259LX00914
+export BS1_HOST=g3.local BS1_STATE=$W/state; mkdir -p $BS1_STATE $W/tools
+[ -s $BS1_STATE/net ] || echo 192.168.68.185/24 >$BS1_STATE/net
+OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile=$K/known_hosts)
+rescue() { ssh "${OPTS[@]}" backotter@$(cat $BS1_STATE/rescue-ip) "$@"; }
+put() { rescue "sudo -n sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+runhash() { rescue "sudo -n sh -c 'cd $B/runs/tuxedo-24.04-20261213-191827 && find . -type f -exec sha256sum {} +'" | sort -k2; }
 ```
 
-The log ends with `BKO-ZIMAOS-INSTALL-OK` and the exit file holds 0. The
-log is also copied to `backshot1/zimaos/install-DATE-exit0.log` on the
-drive.
+**Step 1. To the stick, stage, record TUXEDO's run.**
 
-Then, on the controller, `stage --rescue TOOLS_DIR`, `reboot` (on g3 never
-another way: it sets the stick's switch, README.md, "g3's switch") and
-`wait-host`. On g3, next try `to-stick --no-drive`, `reboot` and `wait-host`
-once, before any `phase2`: the switch, written from ZimaOS, has not been
-tried. After that README.md, "ZimaOS: offline only, from the stick".
+```
+$D --on g3 to-stick --no-drive
+$D --on g3 stage --rescue $W/tools            # mounts partition 4 on the stick
+runhash >$W/tuxedo-before.txt; wc -l $W/tuxedo-before.txt     # must not be 0
+rescue "lsblk -o NAME,SERIAL,TRAN,SIZE,MOUNTPOINTS"           # sda = the serial, sata, unmounted
+rescue "sudo -n mkdir -p $B/zimaos"
+put $R/zimaos-bootstrap.sh zimaos/zimaos-bootstrap.sh; put $W/$IMG zimaos/$IMG
+rescue "sudo -n sha256sum $B/zimaos/$IMG"                     # cac2fe96...
+```
+
+**Step 2. Install. THIS ERASES g3's INTERNAL DISK.**
+
+```
+rescue "sudo -n bash $B/zimaos/zimaos-bootstrap.sh --detach $SER $B/zimaos/$IMG $B/keys g3"
+rescue "sudo -n sh -c 'cat /run/bko-zimaos-run/exit; tail -n 3 /run/bko-zimaos-run/install.log'"   # repeat until: 0, BKO-ZIMAOS-INSTALL-OK
+rescue "sudo -n grep USBAutoMount /run/bko-zimaos-run/install.log"    # local-storage.conf: USBAutoMount=False
+rescue "sudo -n efibootmgr"                                   # ZimaOS first
+```
+
+**Step 3. First boot.** Only by the driver's `reboot`: it sets the stick's
+switch to "internal" (README.md, "g3's switch").
+
+```
+$D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
+```
+
+If `g3.local` doesn't answer, try `BS1_HOST=192.168.68.185`. If that works,
+keep it for the run.
+
+**Step 4. Backup.** Here the switch is first written from ZimaOS, which has not
+been tried on g3.
+
+```
+$D --on g3 phase1-offline        # ends with RUN=zimaos-1.8.1-STAMP
+RUN=zimaos-1.8.1-STAMP           # the name it printed
+ls /home/m/backotter-work/backshot1-runs/$SER/$RUN/{repo-password,repo-url,PHASE1_OK}
+```
+
+A backup that fails may leave a half-made repository on Bigfoot. The log names
+its URL. Nothing here deletes it, and nor do you: report it to the user.
+
+**Step 5. One restore.** Stop at the first failure.
+
+```
+$D --on g3 to-stick --no-drive && $D --on g3 plan $RUN && $D --on g3 phase2 $RUN &&
+$D --on g3 verify-disk $RUN && $D --on g3 reboot && $D --on g3 wait-host &&
+$D --on g3 drive-guard && $D --on g3 boot-check $RUN
+```
+
+**Step 6. Finish.** `plan` is here only because it mounts partition 4 on the
+stick; it changes nothing on the internal disk. The boot check's RESULT reaches
+the drive at a later `phase1-offline` or `verify-disk`. Until then it is in
+`$BS1_STATE/zimaos/pending`: keep that directory.
+
+```
+$D --on g3 to-stick --no-drive && $D --on g3 plan $RUN >/dev/null
+runhash | diff $W/tuxedo-before.txt - && echo "TUXEDO's run is unchanged"
+$D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
+```
+
+**Stop and ask if:**
+- `drive-guard` fails, at any boot: the setting didn't hold, and the drive's
+  keys and passwords count as read. Don't try again in the same boot: it
+  passes once the drive is unmounted;
+- the disk isn't `sda` with that serial, or the image's hash differs;
+- TUXEDO's run's hashes differ;
+- the REST server refuses the login;
+- BootCurrent isn't ZimaOS's entry: the firmware may have started its own
+  "UEFI OS" entry, and `boot-check` then fails though the system is right.
+  Don't loosen the check during the run;
+- ZimaOS doesn't come back: its screen needs a person.

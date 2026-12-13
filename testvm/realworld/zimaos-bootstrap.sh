@@ -1,8 +1,8 @@
 #!/bin/bash
-# Install ZimaOS 1.8.1 on a real machine (the A100) from
+# Install ZimaOS 1.8.1 on a real machine (a BackShot1 testbed) from
 # another running Linux (the BackOtter rescue stick), the way ZimaOS's own
-# installer does it, for BackShot1 (docs/design/zimaos.md).  NOT YET
-# REHEARSED: written from the release's files, never run.  As root, on the
+# installer does it, for BackShot1 (docs/design/zimaos.md).  Rehearsed in
+# QEMU only (2026-12-11; local-storage.conf's seed not yet).  As root, on the
 # rescue:
 #
 #   zimaos-bootstrap.sh [--detach] SERIAL IMAGE KEYS_DIR HOSTNAME
@@ -103,6 +103,14 @@
 #                       carries ssh_host_* across generations; sshd.service's
 #                       ssh-keygen -A makes the other types)
 #      hostname         HOSTNAME
+#      casaos/local-storage.conf  the image's local-storage.conf.sample
+#                       with USBAutoMount=False (there empty, and the image
+#                       has no local-storage.conf): zimaos-local-storage
+#                       mounts every USB partition it can read, read-write,
+#                       and a testbed's backup drive (ext4, on the stick)
+#                       holds keys.  The vendor's own setting; that the
+#                       service honours it is the rehearsal's to prove, and
+#                       bs1-zimaos's drive-guard checks it at every boot
 #      systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf and
 #      backshot1/zimaos-first-boot-hostname: first-boot.d/02-set-default-
 #                       hostname forces the image's default name (ZimaOS on
@@ -286,6 +294,25 @@ sshd_config_seed() {
         }' "$1"
 }
 
+# local_storage_seed SAMPLE: the image's casaos/local-storage.conf.sample with
+# USBAutoMount=False in place of its empty one: once, in [server], and
+# nothing else changed.
+local_storage_seed() {
+    awk '
+        /^[ \t]*\[/ { sect = $0; gsub(/[ \t]/, "", sect) }
+        /^[ \t]*USBAutoMount[ \t]*=/ {
+            n++
+            v = $0; sub(/^[^=]*=/, "", v); gsub(/[ \t]/, "", v)
+            if (sect != "[server]" || v != "") bad = 1
+            print "USBAutoMount=False"
+            next
+        }
+        { print }
+        END {
+            if (n != 1 || bad) { printf "local-storage.conf.sample has %d USBAutoMount lines, not one, empty, in [server]\n", n > "/dev/stderr"; exit 3 }
+        }' "$1"
+}
+
 # hostname_helper HOSTNAME: backshot1/zimaos-first-boot-hostname, run by
 # casaos-first-boot.service's ExecStartPost: the image's own update_hostname
 # (every-boot.d/06-generate-device-info, sourced: it returns before doing
@@ -453,7 +480,7 @@ fi
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup python3 find cmp od awk ssh-keygen install; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup python3 find cmp diff od awk ssh-keygen install; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 ssh-keygen -y -f "$KEYS/ssh_host_ed25519_key" >/dev/null || die "$KEYS/ssh_host_ed25519_key isn't a private key"
@@ -681,7 +708,7 @@ grep -aqx 'ORDER=A B' "$envf" && grep -aqx 'A_OK=1' "$envf" || die "EFI/BOOT/gru
 umount "$W/newesp"
 
 # --- BackShot1's seed, offline ----------------------------------------------------------
-step "the seed: /etc's upper on p7 (sshd_config, the fixed host key, $HOST), root's key on p8"
+step "the seed: /etc's upper on p7 (sshd_config, the fixed host key, $HOST, no USB automount), root's key on p8"
 mount -t squashfs -o ro "$(part 3)" "$W/lower"
 L=$W/lower/etc
 # (Read inside the squashfs only: /etc/os-release is a link to ../usr/lib/os-release.)
@@ -698,6 +725,11 @@ grep -q -- '--set-default-hostname' "$W/lower/usr/libexec/first-boot.d/02-set-de
     grep -qF '"${BASH_SOURCE[0]}" != "$0"' "$W/lower/usr/libexec/every-boot.d/06-generate-device-info" ||
     die "the image's first-boot host name isn't the one this seed undoes"
 sshd_config_seed "$L/ssh/sshd_config" >"$W/sshd_config" || die "can't seed the image's sshd_config"
+if ! grep -qx 'ExecStart=/usr/bin/zimaos-local-storage -c /etc/casaos/local-storage.conf' "$W/lower/usr/lib/systemd/system/zimaos-local-storage.service" ||
+    [[ ! -f $L/casaos/local-storage.conf.sample || -e $L/casaos/local-storage.conf ]]; then
+    die "the image's USB automounter (zimaos-local-storage) isn't the one this seed turns off"
+fi
+local_storage_seed "$L/casaos/local-storage.conf.sample" >"$W/local-storage.conf" || die "can't seed the image's local-storage.conf"
 mode() { stat -c %a "$1"; }
 
 mount -t ext4 "$(part 7)" "$W/overlay"
@@ -710,6 +742,8 @@ install -m 600 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key" "$U/ssh/ssh_host_ed25519_k
 install -m 644 -o 0 -g 0 "$KEYS/ssh_host_ed25519_key.pub" "$U/ssh/ssh_host_ed25519_key.pub"
 echo "$HOST" >"$W/hostname"
 install -m "$(mode "$L/hostname")" -o 0 -g 0 "$W/hostname" "$U/hostname"
+install -d -m "$(mode "$L/casaos")" -o 0 -g 0 "$U/casaos"
+install -m "$(mode "$L/casaos/local-storage.conf.sample")" -o 0 -g 0 "$W/local-storage.conf" "$U/casaos/local-storage.conf"
 install -d -m 755 -o 0 -g 0 "$U/backshot1"
 hostname_helper "$HOST" >"$W/hostname-helper"
 install -m 755 -o 0 -g 0 "$W/hostname-helper" "$U/backshot1/zimaos-first-boot-hostname"
@@ -718,10 +752,14 @@ install -d -m "$(mode "$L/systemd/system")" -o 0 -g 0 "$U/systemd/system"
 install -d -m 755 -o 0 -g 0 "$U/systemd/system/casaos-first-boot.service.d"
 hostname_dropin >"$W/dropin"
 install -m 644 -o 0 -g 0 "$W/dropin" "$U/systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf"
+# Read back: the sample's lines, but for the one.
+d=$(diff "$L/casaos/local-storage.conf.sample" "$U/casaos/local-storage.conf" | grep '^[<>]' || true)
+[[ $d == $'< USBAutoMount=\n> USBAutoMount=False' ]] || die "the seeded local-storage.conf isn't the sample with USBAutoMount=False: $d"
 bad=$(find "$U" \( \( -type f -empty \) -o \( ! -type f ! -type d \) \) -print)
 [[ -z $bad ]] || die "the seed has an empty file or something that isn't a file or a directory: $bad"
 find "$U" -printf '%M %u:%g %s %P\n' | sed 's/^/    upper_etc: /'
 grep -E '^(PermitRootLogin|PerSourceMaxStartups|PerSourcePenalties|PasswordAuthentication|MaxStartups|MaxAuthTries) ' "$U/ssh/sshd_config" | sed 's/^/    sshd_config: /'
+grep '^USBAutoMount=' "$U/casaos/local-storage.conf" | sed 's/^/    local-storage.conf: /'
 umount "$W/overlay"
 
 mount -t ext4 "$(part 8)" "$W/data"

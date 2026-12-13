@@ -2218,9 +2218,18 @@ pub(crate) fn lvm_size(bytes: u64) -> String {
     }
 }
 
+/// The tags of a group or an LV in the dump (`tags`, there only where it
+/// has some), as the metadata text has them: None where it has none.
+fn tags_of(v: &Value) -> Option<Value> {
+    v.get("tags")
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+        .cloned()
+}
+
 /// The volume group as `vgcfgrestore` reads it, from the dump's view of it:
 /// without its thin pools and thin LVs (`thin_of`'s `dropped`), which
-/// lvcreate makes after it.  Err when the group's, a PV's or an LV's name
+/// lvcreate makes after it.  The group's and its LVs' tags are in it, so
+/// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
@@ -2318,6 +2327,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
             .set("id", lv.get("id").cloned().unwrap_or(Value::Null))
             .set("status", Value::Arr(status))
             .set("flags", Value::Arr(flags))
+            .set_some("tags", tags_of(lv))
             .set(
                 "creation_host",
                 lv.get("creation_host").cloned().unwrap_or(Value::Null),
@@ -2344,6 +2354,7 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
             "flags",
             vg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
         )
+        .set_some("tags", tags_of(vg))
         .set("extent_size", ext)
         .set("max_lv", num(vg, "max_lv").unwrap_or(0))
         .set("max_pv", num(vg, "max_pv").unwrap_or(0))

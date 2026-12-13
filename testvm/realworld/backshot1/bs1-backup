@@ -62,6 +62,28 @@
 # the baseline (sysupdate.txt); and fails if a slot's label, a UKI or a
 # boot entry variable moved while it ran.
 #
+# Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
+# rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
+# at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
+# root before the baseline's manifest (the restore brings that directory
+# back); after it, streams each LV straight into the repository, a snapshot
+# of its own at that path, read once to its SHA-256 (baseline/rawvol.txt,
+# which bs1-restore holds the restored LV to; LV.img.sha256, staged on the
+# drive and bound read-only there in the tree); after the tree's backup,
+# merges the snapshots into one (rawvol_merge: none of them may be of an
+# incomplete backup, an error_count or items_incomplete in its summary, as
+# the merged one's summary is new; they're kept as they were in
+# baseline/snapshots-premerge.json), and checks that it holds each image as
+# load will look for it.  An LV that's open or has a holder (mounted, a
+# VM's disk, a dm-crypt on it) isn't streamed: phase 1 stops.  The stage
+# goes on any exit.
+#
+# The repository is runs/RUN/repo on the drive, or with BACKUP_REPO in
+# bs1.conf (README.md, "Network repository") BACKUP_REPO/RUN on a REST
+# server, named in runs/RUN/repo-url; the preflight checks the server
+# answers and takes the login (keys/rest-password), and the drive then
+# needs room for what still goes on it alone (room_need in bs1-common).
+#
 # On Puppy Linux (docs/design/puppy.md: a frugal install in PUPMODE 12;
 # bs1-common's is_puppy) the tree is the layout's: the ext4 Puppy has at
 # /initrd/mnt/dev_save (the sfs files, the kernel, the initrd, SAVESPEC and
@@ -126,7 +148,7 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
-trap 'rawpart_unstage; drop_tree' EXIT
+trap 'rawvol_unstage; rawpart_unstage; drop_tree' EXIT
 trap 'die "interrupted"' INT TERM HUP
 hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
 
@@ -405,12 +427,16 @@ PY
 #
 # A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
 # /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
+# So does a raw volume's (fstype raw: Nobara's nobara_reserve, an image at
+# /.bko-holt/raw/VG/LV.img): rawvol_stream puts it in the repository.
 unhinted_check() {
     if is_abroot || is_steamos || is_puppy || is_easyos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
 import json, sys
+def staged(p):
+    return str(p or "").startswith("/.bko-holt/rawpart/") or str(p or "").startswith("/.bko-holt/raw/")
 left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []
-        if s.get("from") is None and not (s.get("fstype") == "raw" and str(s.get("path") or "").startswith("/.bko-holt/rawpart/"))]
+        if s.get("from") is None and not (s.get("fstype") == "raw" and staged(s.get("path")))]
 if left:
     print(f"bko-holt dump lists sources nothing mounts, which this BackShot1 doesn't mount for the backup, so they'd come back empty: {' '.join(left)}")
     sys.exit(1)
@@ -500,6 +526,18 @@ if [[ ${1:-} == --preflight ]]; then
     fi
     raw=$(rawpart_bytes "$tmp") || { rm -f "$tmp"; die "can't read the raw partitions in the layout"; }
     [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
+    why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+    [[ -z $why ]] || say "$why"
+    if [[ -n $BACKUP_REPO ]]; then
+        why=$(backup_repo_check "$BACKUP_REPO") || { rm -f "$tmp"; die "$why"; }
+        why=$(rest_check "${BACKUP_REPO%/}/bs1-preflight-probe") || { rm -f "$tmp"; die "$why"; }
+        say "the network repository: the REST server answers and takes the login (keys/rest-password); phase 1's repository goes to ${BACKUP_REPO%/}/RUN"
+    fi
+    room=$(room_need "$disk" "$tmp") || { rm -f "$tmp"; die "$room"; }
+    free=$(df -Pk "$HERE" | awk 'NR == 2 { print $4 }')
+    free=$((${free:-0} * 1024))
+    say "room on the drive: phase 1 needs at least $((${room%% *} / 1048576)) MiB (${room#* }); free: $((free / 1048576)) MiB"
+    [[ $free -gt ${room%% *} ]] || { rm -f "$tmp"; die "the backup drive hasn't enough room: $((${room%% *} / 1048576)) MiB needed, $((free / 1048576)) MiB free"; }
     say "would back up (path in the backup, from):"
     internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
     unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
@@ -558,6 +596,9 @@ why=$(truenas_check "$RUN/layout.json") || die "$why"
 [[ -z $why ]] || say "$why"
 why=$(truenas_adopted) || die "$why"
 why=$(unhinted_check "$RUN/layout.json") || die "$why"
+why=$(rawvol_preflight "$RUN/layout.json") || die "$why"
+[[ -z $why ]] || say "$why"
+rv=$(rawvol_bytes "$RUN/layout.json") || die "$rv"
 keys=$(layout_keys "$RUN/layout.json" "$HERE/keys/disk-passphrase") || die "can't read the layout"
 if [[ -n $keys ]]; then
     [[ -s $HERE/keys/disk-passphrase ]] ||
@@ -622,15 +663,17 @@ if is_easyos; then
     check_coverage "$disk"
 fi
 
-need=$(space_in_use "$disk" "$RUN/layout.json")
-# Raw partitions: staged on the drive, then backed up from there.
+# Raw partitions: staged on the drive, then backed up from there (twice
+# with the repository on the drive).  Raw volumes: streamed into the
+# repository at their full size, nothing staged (room_need).
 raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
-need=$((need + 2 * raw))
+room=$(room_need "$disk" "$RUN/layout.json") || die "$room"
+need=${room%% *}
 # df -Pk, not GNU's -B1 --output, which FreeBSD's df (Chimera's) lacks.
 free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
 free=$((${free:-0} * 1024))
-say "in use: $((need / 1048576)) MiB; free on the drive: $((free / 1048576)) MiB"
-[[ $free -gt $need ]] || die "the backup drive hasn't enough room"
+say "needed on the drive: $((need / 1048576)) MiB (${room#* }); free on the drive: $((free / 1048576)) MiB"
+[[ $free -gt $need ]] || die "the backup drive hasn't enough room: $((need / 1048576)) MiB needed, $((free / 1048576)) MiB free"
 
 step "the tree to back up"
 make_tree "$disk" "$RUN/layout.json"
@@ -638,6 +681,11 @@ if [[ $OSTYPE == freebsd* ]]; then
     run awk -v t="$TREE" '$2 == t || index($2, t "/") == 1' <(bsd_mounts)
 else
     run findmnt -R "$TREE"
+fi
+# The raw volumes' mount point, before the manifest: the restore brings it back.
+if [[ $rv -gt 0 ]]; then
+    rawvol_mountpoint || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
 fi
 
 step "the baseline"
@@ -710,11 +758,31 @@ if [[ $raw -gt 0 ]]; then
     say "$why"
 fi
 
-step "backing up"
+# The repository: on the drive, or BACKUP_REPO/RUN on the REST server (its
+# URL in RUN/repo-url, which every later step opens it by).
+step "the repository"
 pw=$RUN/repo-password
 (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$pw") || die "can't write the password"
+if [[ -n $BACKUP_REPO ]]; then
+    url=$(repo_new "$RUN")
+    why=$(backup_repo_check "$url") || die "$why"
+    why=$(rest_check "$url") || die "$why"
+    [[ $why == absent ]] || die "the REST server has a repository at $url already"
+    printf '%s\n' "$url" >"$RUN/repo-url" || die "can't write $RUN/repo-url"
+    say "the repository: $url (the REST login's password from keys/rest-password, by bs1-rustic)"
+fi
 rustic_in "$RUN"
 must "${RUSTIC[@]}" init
+# Raw volumes, after the manifest (which has their mount point, empty):
+# each LV streamed into the repository, a snapshot of its own; its
+# checksum staged and bound in the tree for the tree's backup.
+if [[ $rv -gt 0 ]]; then
+    step "the raw volumes, streamed into the repository"
+    rawvol_stream "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+fi
+
+step "backing up"
 [[ -f $PVE_DB ]] && pve_db_moved >"$RUN/baseline/pve-db-before.txt" 2>&1
 is_truenas && [[ -f $TRUENAS_DB ]] && truenas_db_moved >"$RUN/baseline/truenas-db-before.txt" 2>&1
 # Its rows, for bs1-verify's truenas_db_same: what the backup holds, if the
@@ -728,6 +796,14 @@ must "${RUSTIC[@]}" snapshots
 if [[ $raw -gt 0 ]]; then
     rawpart_unstage
     say "the staged raw partitions are in the backup at /$RAWPART; the stage and the mount point are gone again"
+fi
+if [[ $rv -gt 0 ]]; then
+    rawvol_unstage
+    say "the raw volumes' checksums are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
+    step "the raw volumes' snapshots, merged with the tree's"
+    rawvol_merge "$RUN/layout.json" "$B/snapshots-premerge.json" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+    must "${RUSTIC[@]}" snapshots
 fi
 if [[ -f $PVE_DB ]]; then
     pve_db_moved >"$RUN/baseline/pve-db-after.txt" 2>&1

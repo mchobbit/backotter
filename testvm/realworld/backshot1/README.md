@@ -1546,6 +1546,169 @@ Linux later).  Built 2026-12-09 (GN10):
   as vm-run's options give them; the recovery key from the guest's
   `recovery-key`.
 
+## Raw volumes: Nobara's nobara_reserve
+
+Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file
+system (docs/design/nobara.md, G7).  `bko-holt dump` takes such an LV as a
+raw volume, its bytes rather than its files: a backup source of fstype
+`raw`, from null, at `/.bko-holt/raw/VG/LV.img`, which load looks for in
+the snapshot it restores (its plan lists `/.bko-holt` there, sizes too)
+before it erases anything, and writes back to the LV (`bko-holt
+raw-write`, from the archiver's `dump`, checked against `LV.img.sha256`
+beside it).  Nothing mounts it, so BackShot1 streams it into the
+repository (bs1-common's `rawvol_*`):
+
+- **The preflight** lets these sources through `unhinted_check` and says
+  what phase 1 will stream; it stops on an active LV whose size isn't the
+  dump's, and says which LVs aren't active (phase 1 activates them with
+  `lvchange -ay -K` for the stream and deactivates them after).
+- **Room.**  Nothing of an LV goes on the drive.  With the repository on
+  the drive, the preflight's and phase 1's room check counts each LV once
+  at its full size, as if none of it compressed (the A100's reserve holds
+  old LUKS ciphertext), for the repository's growth; phase 1 checks again
+  before each LV streams.  With a network repository it counts nothing
+  for them ("Network repository", below).
+- **Phase 1**, before the baseline's manifest, makes `/.bko-holt/raw` in
+  the running root (mode 700, unless it is there already).  The restore
+  brings that directory back without what is under it, so the manifest
+  records it and needs no rule of its own.  After the manifest and the
+  repository's `init`, it streams each LV straight into the repository,
+  read once, unless the LV is open or held (`dmsetup info`'s open count,
+  a holder in `/sys/block/dm-N/holders`: mounted, a VM's disk, a dm-crypt
+  on it), which stops it with why, its bytes being liable to change under
+  the read: `RAWVOL_TEE_PY` reads the LV, hashes and counts what it
+  passes on to `rustic-bko backup - --stdin-filename
+  /mnt/bs1-src/.bko-holt/raw/VG/LV.img`, a snapshot of its own.  The
+  stream must be the dump's size; its SHA-256 goes to
+  `baseline/rawvol.txt` and to `RUN/rawvol-stage/VG/LV.img.sha256`, a
+  stage on the drive that holds those checksums alone, gets the mount
+  point's owner, mode, xattrs and times and is bound read-only at
+  `.bko-holt/raw` in the tree.  After the tree's backup it merges the
+  tree's snapshot and the LVs' into one (`rustic-bko merge --delete`, as
+  `bko-stick-backup` merges its ESP copies': a directory both have keeps
+  the tree's node).  It merges only if no snapshot's summary has an
+  `error_count` or `items_incomplete` that isn't 0 (the merged snapshot's
+  summary is new, and would hide them), and keeps them all as they were in
+  `baseline/snapshots-premerge.json`.  Then it checks with `ls --json --long --recursive
+  latest:/mnt/bs1-src/.bko-holt`, as load's plan does, that the one
+  snapshot holds each image at its LV's size with its `.sha256`.  So load
+  and bs1-restore find everything where they did when the images were
+  staged copies (until 2026-12-13); bko-holt is unchanged.  The merged
+  snapshot's paths are `/mnt/bs1-src` and each image's.  The stage, any
+  LV it activated and the mount point it made go away after the backup;
+  the `EXIT` trap does the same on every failure.
+- **bs1-restore** reads each restored LV (in the rescue system, after
+  load's restore stage) and holds its size and SHA-256 to
+  `baseline/rawvol.txt` (`restores/STAMP/rawvol.txt`); one that differs
+  stops it.  Only then are the diff's removals under `.bko-holt/raw` (each
+  group's directory, image and `.sha256`) not counted as differences.
+
+Raw partitions (GNOME OS's /usr slots, "GNOME OS" above) are small and
+still staged on the drive, then backed up: they count twice in the room
+check with the repository on the drive.  Other systems have no raw
+volumes, and nothing changes for them.
+
+## Network repository
+
+When the drive is too small for a run's repository (mybig512 is 461 GB;
+a Nobara's 100 GiB `nobara_reserve` of old ciphertext won't compress), or
+the installed system can't write the drive's XFS (ZimaOS, FreeBSD), the
+repository can live on a REST server
+instead: Bigfoot runs restic's `rest-server` at
+`http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
+under `/bs1/` alone), its data on ZFS at
+`/media/DantePool/backotter-backshots/rest`.  It must not run with
+`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (thinkpad.conf,
+the drive's bs1.conf):
+
+    BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
+
+the base, with the REST login's user and no password; each run's
+repository is `BACKUP_REPO/RUN` (`RUN` the run's name, as on the drive it
+is `runs/RUN/repo`).  Unset, everything is as before.
+
+- **The password.**  The REST login's password is the controller's
+  `~/.ssh/backshot1/rest-password` (no newline).  `backshot1 stage` puts
+  it on the drive as `keys/rest-password`, mode 600 before a byte is in
+  it, through SSH's stdin (or the FreeBSD lane's tar tree), whenever the
+  controller has it, so a run backed up to the server restores whatever
+  the conf says later; with `BACKUP_REPO` set and no such file it stops
+  before it copies anything.  It goes into no argument and no log:
+  every rustic-bko run against a network repository, BackShot1's own and
+  `bko-holt load`'s (its `--archiver`), goes through `bs1-rustic`, which
+  takes the `-r`/`--repository rest:http://bs1@...` argument out and gives
+  rustic-bko the URL with the password, percent-encoded, in
+  `RUSTIC_REPOSITORY`.  rustic-bko prints the URL as `bs1:***@`; load's
+  `--repo` and the logs have the URL with the user alone.  Some of
+  rustic-bko's errors still name the repository as it got it (a backend
+  that won't load, a URL that won't parse), so `bs1-rustic` passes its
+  standard error through a filter that writes the password, raw or
+  percent-encoded, as `***` (its standard output, dump's bytes and ls's
+  JSON, untouched; rustic-bko exec'd, so its exit status and load's stop
+  SIGINT are its own).  A redaction in rustic-bko itself is still wanted:
+  a fork commit, the main machine's.  The password must be printable
+  ASCII (no newline, no NUL): the preflight and `backshot1 stage` refuse
+  any other byte.  The preflight's check reads the password inside Python
+  and sends it in a header.
+- **The repository's own password** is `runs/RUN/repo-password` on the
+  drive, as before.
+- **The drive keeps** everything else: `keys/` (family S, D and Z still
+  read the LUKS key from it at boot), the conf, the tools, and
+  `runs/RUN/` with the layout, the baseline, the logs and the records.
+  Phase 1 writes the run's repository URL in `runs/RUN/repo-url`; every
+  later step opens the repository by it (`repo_of` in bs1-common), not
+  by the conf.  `backshot1 list` shows its size as `network`.
+- **The preflight** checks `BACKUP_REPO` (a `rest:http(s)://USER@HOST/PATH`
+  URL, no password, `keys/rest-password` there) and that the server
+  answers and takes the login (a `HEAD` of a probe repository's
+  `config`: 404 is the login taken, 401 refused), and that the drive has
+  room for what still goes on it: the run's records and the raw
+  partitions' stage.  The server's own free space isn't checked.
+- **Phase 1** checks the login again and that nothing is at
+  `BACKUP_REPO/RUN` yet, writes `repo-url`, and inits there.  A phase 1
+  that stops leaves its repository on the server, as it leaves its run on
+  the drive; nothing deletes either.
+- **bs1-restore**, on the rescue stick (which has the network), checks
+  the server has the run's repository before it reads it all again, and
+  gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
+
+### The server on Bigfoot
+
+Set up 2026-12-13 (Debian's `restic-rest-server` 0.13.0):
+
+- **Dataset:** `zfs create -o compression=zstd -o atime=off -o recordsize=1M
+  DantePool/backotter-backshots`; in it `rest/`, owner `restic-rest-server`,
+  group `m`, mode 2750.  No quota.
+- **`/etc/default/restic-rest-server`:** `BACKUP_DIR` (that `rest/`),
+  `LISTEN=192.168.68.197:8432` and `ARGS="--private-repos --htpasswd-file
+  /etc/restic-rest-server/htpasswd"` (a bcrypt line for `bs1`; root's,
+  group `restic-rest-server`, mode 640).
+- **`/etc/systemd/system/restic-rest-server.socket`:** systemd holds the
+  port (`ListenStream=192.168.68.197:8432`) and hands it to the server.
+  `FreeBind=yes` binds it before DHCP has given Bigfoot the address.
+  Without it the service failed and restarted every 5 s through the LAN
+  outage of 2026-12-13.
+- **`restic-rest-server.service.d/backshot1.conf`:** needs the socket;
+  starts after `zfs-mount.service` and only with the dataset mounted
+  (`AssertPathIsMountPoint`), so it can't write under the mount point; at
+  most 5 starts in 10 minutes, 30 s apart.
+- **If Bigfoot's address changes,** change it in the socket unit,
+  `/etc/default/restic-rest-server` and every conf's `BACKUP_REPO`, then
+  `systemctl daemon-reload` and restart the socket.
+- **The login goes over plain HTTP:** for the LAN only.  The repositories
+  themselves are encrypted by rustic.
+- **To delete a run's repository,** on Bigfoot as root:
+  `rm -rf /media/DantePool/backotter-backshots/rest/bs1/RUN`.  Nothing
+  deletes one by itself.
+- **To check it:** `curl -s -o /dev/null -w '%{http_code}\n'
+  http://192.168.68.197:8432/bs1/x/config` says 401; its log is
+  `journalctl -u restic-rest-server`.
+
+Measured from the A100 with rustic-bko 0.12.0+backotter.8: backups at
+65 MB/s, restores at 110 MB/s.  `bs1-qemu.py --rest-repo URL
+[--rest-password FILE]` rehearses with it (farm hosts' slirp guests reach
+192.168.68.197).
+
 ## Proxmox VE: proxmox-boot-tool's ESPs
 
 Proxmox VE 9 installed on ZFS (docs/design/proxmox.md) boots systemd-boot

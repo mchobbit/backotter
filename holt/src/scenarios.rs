@@ -1008,6 +1008,79 @@ fn luks_lvm() {
     );
 }
 
+/// LVM tags (Nobara's `nobara_reserve`: read-only, no file system, one
+/// tag): `luks_lvm` with a tag on the group, two on `root` and one on
+/// `swap_1`, made read-only and holding nothing bko-holt recognises (a
+/// raw volume).  The dump keeps every tag, and the metadata load gives
+/// vgcfgrestore has them all, so it puts them back: read back as dump
+/// reads a PV, it has the source's group and LVs, tags and all, but for
+/// the read-only LV's WRITE (close's lvchange takes it away again).
+#[test]
+fn luks_lvm_tags() {
+    let t = luks_lvm_tree();
+    let swap_from = "id = \"sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\n";
+    let meta = lvm::sample::METADATA
+        .replacen(
+            "flags = []\nextent_size",
+            "flags = []\ntags = [\"site.lab\"]\nextent_size",
+            1,
+        )
+        .replacen(
+            "id = \"r00t00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\n",
+            "id = \"r00t00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\ntags = [\"os.root\", \"keep\"]\n",
+            1,
+        )
+        .replacen(
+            swap_from,
+            "id = \"sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\nstatus = [\"READ\", \"VISIBLE\"]\nflags = []\ntags = [\"nobara.rollback.reserve\"]\n",
+            1,
+        );
+    assert_eq!(meta.matches("tags = [").count(), 3, "{meta}");
+    t.disk("dm-0", "253:0", &lvm::sample::pv_with(512, 1 << 20, &meta), 512)
+        .disk("dm-2", "253:2", &vec![0u8; 64 * 1024], 512)
+        .file("/etc/fstab", "/dev/mapper/vg0-root / ext4 errors=remount-ro 0 1\n");
+    let v = run(&t, true, FakeRunner::default());
+    let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    let tags = |x: &Value| x.get("tags").map(Value::compact);
+    assert_eq!(tags(vg).as_deref(), Some("[\"site.lab\"]"));
+    let lvs = arr(vg, &["logical_volumes"]);
+    assert_eq!(tags(&lvs[0]).as_deref(), Some("[\"os.root\",\"keep\"]"));
+    assert_eq!(
+        tags(&lvs[1]).as_deref(),
+        Some("[\"nobara.rollback.reserve\"]")
+    );
+    // swap_1 is a raw volume of the backup's.
+    let dms = arr(&v, &["storage", "dm_devices"]);
+    assert!(
+        dms[2].get("raw_volume").is_some_and(|r| !r.is_null()),
+        "{}",
+        dms[2].compact()
+    );
+    // What vgcfgrestore reads, read back as dump reads it.
+    let text = crate::load::commands::vg_metadata(vg).unwrap();
+    let back = lvm::vg_summary(&lvm::parse_config(&text).unwrap()).unwrap();
+    let mut want = vg.clone();
+    set_in(
+        &mut want,
+        &["logical_volumes", "1", "status"],
+        Value::Arr(vec!["READ".into(), "WRITE".into(), "VISIBLE".into()]),
+    );
+    for (k, x) in want.as_object().unwrap() {
+        if k == "logical_volumes" {
+            for (i, lv) in x.as_array().unwrap().iter().enumerate() {
+                let b = &back.get("logical_volumes").unwrap().as_array().unwrap()[i];
+                for (lk, lx) in lv.as_object().unwrap() {
+                    if lk != "active_device" {
+                        assert_eq!(b.get(lk), Some(lx), "LV {i} {lk}: {text}");
+                    }
+                }
+            }
+        } else if !matches!(k.as_str(), "physical_volumes" | "description") {
+            assert_eq!(back.get(k), Some(x), "{k}: {text}");
+        }
+    }
+}
+
 /// The VG UUID of `lvm::sample::THIN`, as device-mapper writes it.
 const THIN_VG: &str = "VoSr00tAAABBBBCCCCDDDDEEEEFFFFFF";
 const THIN_ESP: &str = "7a05e5e5-0000-4000-8000-000000000002";

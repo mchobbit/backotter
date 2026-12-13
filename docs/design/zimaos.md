@@ -789,6 +789,37 @@ Decisions (recommendation first):
 8. The rehearsal as a `bs1` phase of `zimaos-restore-qemu.sh`.
 9. `cycle-offline` allowed; each round restores the run phase 1 just took.
 
+## BackShot1 rehearsal (QEMU): PASS 2026-12-13 (cinqcent, rehearsal 5)
+
+`zimaos-restore-qemu.sh`, the `bs1` phase (PHASES=bs1 on rehearsal 4's
+bootstrap and offline disks, which passed there; rehearsals 2-4 found the
+three fixes below), under `cmp-run.sh --reserve 20 10`, bko-holt built from
+os/zimaos at 84cbfb86 (holt/src as at c237f77d), the Dec 12 test image.
+Records: cinqcent's `/bkoscratch/zimaos-restore5` (zr5.log: 50 ok, 0 FAIL).
+
+- The real `backshot1` driver, unchanged, did every step: to-stick
+  --no-drive, stage --rescue (the drive's bko-holt the build's, by SHA-256),
+  phase1-offline (LIVE OK, PHASE 1 OK, the run named zimaos-1.8.1-...,
+  266 s), then round 1 word by word (plan, phase2 in place 205 s,
+  VERIFY-DISK: PASS, reboot, BOOT: PASS) and round 2 by `cycle-offline ... 1
+  --erase-serial` (PASS in 5 min).
+- After each round: slot A, no first boot, the host name, host key, sshd,
+  MACHINE_ID, A_OK=1/A_TRY=0, BootCurrent the entry load made, B_OK, no
+  `/etc` rebuild, one ZimaOS NVRAM entry first in BootOrder, at most one BKO
+  rescue entry. Across the rounds the Boot#### count held (10, then 10) and
+  grubenv's slot keys stayed the same (A_TRY doesn't build up).
+- What the rehearsals found and fixed: ZimaOS automounts the stick's ESP,
+  BACKOTTER and ISO read-write (three places each), so `bs1-to-stick` reads
+  the ESP where it is mounted (32b788b5); the stand-in mybig512 was too
+  small for backup's honest space check (p1-p7 twice plus p8's files,
+  28 GiB here; kept as is), now a sparse 40 GiB (84cbfb86); and the
+  single-address sshd penalty above, a harness-only fix (6c3089b1).
+- Seen, not a problem: ZimaOS never mounts mybig512 (no XFS).
+
+Not covered by QEMU: Lenovo's firmware (BootNext, its own entries), mDNS
+names on the LAN, the real disk serial and a used NVMe whose slot B may hold
+old bytes. Next: the A100, only when the user says so.
+
 ## Real run (the A100), not yet run
 
 Put `zimaos-bootstrap.sh` and the image in `backshot1/zimaos/` on

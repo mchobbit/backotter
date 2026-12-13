@@ -302,22 +302,38 @@ check_stick_keys
 set_stick_boot_env
 
 # g3's firmware starts the stick whatever BootNext says, so the stick's own
-# switch decides (bs1-stick-switch).  Should anything below fail, it goes back
-# to "internal": the installed system's next restart is its own.
+# switch decides (bs1-stick-switch).  Should that or anything below fail, it
+# goes back to "internal": the installed system's next restart is its own.
+# The trap comes first: bs1-stick-switch may fail after its rename.
+switch_back() {
+    say "putting the stick's switch back to \"internal\""
+    bash "$HERE/bs1-stick-switch" internal ||
+        say "the stick's switch may still be at \"stick\" (above): this machine's next restart may start the stick"
+}
 if [[ -n ${STICK_SWITCH:-} ]]; then
-    bash "$HERE/bs1-stick-switch" stick || die "the stick's switch isn't at \"stick\" (above): no reboot, and BootNext is left alone"
-    trap 'bash "$HERE/bs1-stick-switch" internal' EXIT
+    trap switch_back EXIT
+    bash "$HERE/bs1-stick-switch" stick || die "can't set the stick's switch to \"stick\" (above): no reboot, and no new BootNext"
 fi
 
 esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
 [[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP"
 part=$(cat "/sys/class/block/${esp##*/}/partition")
 
-tmp=$(mktemp -d)
-mount -o ro "$esp" "$tmp" || die "can't mount $esp"
+# With the switch, read where it is mounted already, as bs1-stick-switch wrote
+# it there: Linux won't mount it read-only beside a read-write mount.
+m=''
+[[ -z ${STICK_SWITCH:-} ]] || m=$(findmnt -rno TARGET -S "$esp" 2>/dev/null | head -n 1)
+if [[ -n $m ]]; then
+    tmp=$(printf '%b' "$m")
+else
+    tmp=$(mktemp -d)
+    mount -o ro "$esp" "$tmp" || die "can't mount $esp"
+fi
 found=$(find "$tmp" -maxdepth 3 -iname bootx64.efi | head -n 1)
-umount "$tmp"
-rmdir "$tmp"
+if [[ -z $m ]]; then
+    umount "$tmp"
+    rmdir "$tmp"
+fi
 [[ -n $found ]] || die "$esp has no BOOTX64.EFI"
 loader=${found#"$tmp"}
 loader=${loader//\//\\}

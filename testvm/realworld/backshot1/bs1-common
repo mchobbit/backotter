@@ -132,8 +132,10 @@ stick_words() {
 # a USB stick's iSerial; read from sysfs where udev set none: disk_serial)
 # and against diskinfo's ident on FreeBSD (bs1-to-stick), which for a USB
 # stick is the same iSerial: one value serves both.
+# With STICK_SWITCH (g3) a second BackOtter stick is refused even so: that
+# firmware may start either, and only STICK_SERIAL's has the switch.
 find_stick() {
-    local configs internal c d w n=0 list='' all='' seen=' '
+    local configs internal c d w n=0 sticks=0 list='' all='' seen=' '
     configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
     [[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
     config='' disk=''
@@ -147,6 +149,7 @@ find_stick() {
         fi
         w="$(stick_words "${d:-?}") holding $c"
         all="${all:+$all, }$w"
+        sticks=$((sticks + 1))
         if [[ -n ${STICK_SERIAL:-} ]]; then
             [[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue
         fi
@@ -156,6 +159,7 @@ find_stick() {
     done <<<"$configs"
     [[ -z ${STICK_SERIAL:-} || $n -gt 0 ]] || die "none of the BackOtter sticks plugged in has serial $STICK_SERIAL (bs1.conf's STICK_SERIAL): $all"
     [[ $n -eq 1 ]] || die "$n BackOtter sticks are plugged in: $list.  Unplug all but the rescue stick (BootNext would name one of them), and run this again"
+    [[ -z ${STICK_SWITCH:-} || $sticks -eq 1 ]] || die "$sticks BackOtter sticks are plugged in: $all.  This firmware may start any of them, and only one has the switch: unplug all but $(stick_words "$disk"), and run this again"
     [[ -n $disk && $(lsblk -dno TRAN "/dev/$disk") == usb ]] || die "BACKOTTER is on $config, which isn't a USB disk"
     internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
     [[ $disk != "$internal" ]] || die "the stick can't be the internal disk"

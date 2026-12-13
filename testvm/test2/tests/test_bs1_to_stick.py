@@ -212,7 +212,9 @@ exit 0
         # A read-write mount of BACKOTTER is copied back at its umount (the
         # stick keeps what was written); rw-mount-fails fails only those, and
         # corrupt-readback spoils boot.env on every read-only one.  The ESP the
-        # same: esp-mount-fails, and esp-corrupt names the file to spoil.
+        # same: esp-mount-fails, and esp-corrupt names the file to spoil;
+        # esp-ro-mount-fails-once and esp-umount-fails-once (the read-write
+        # one's) are used up.  Mounted elsewhere, it can't be mounted read-only.
         exe(b / "mount", f"""#!/bin/sh
 echo "mount $*" >>{t}/mounts
 for a; do dev=$tgt; tgt=$a; done
@@ -225,6 +227,8 @@ case $dev in
     [ -n "$rw" ] || [ ! -e {t}/corrupt-readback ] || [ ! -e "$tgt/backotter/boot.env" ] ||
         printf x >>"$tgt/backotter/boot.env" ;;
 /dev/sdz2) [ ! -e {t}/esp-mount-fails ] || exit 32
+    [ -n "$rw" ] || [ ! -e {t}/esp-mounted-at ] || exit 32
+    if [ -z "$rw" ] && [ -e {t}/esp-ro-mount-fails-once ]; then rm {t}/esp-ro-mount-fails-once; exit 32; fi
     cp -R {t}/esp-part/. "$tgt"/
     [ -z "$rw" ] || echo "$tgt" >{t}/esp-rw-at
     [ -n "$rw" ] || [ ! -e {t}/esp-corrupt ] || printf x >>"$tgt/boot/grub/$(cat {t}/esp-corrupt)" ;;
@@ -239,6 +243,7 @@ if [ -e {t}/rw-at ] && [ "$(cat {t}/rw-at)" = "$1" ]; then
     rm -rf {t}/backotter-part && mkdir {t}/backotter-part && cp -R "$1"/. {t}/backotter-part/ && rm {t}/rw-at
 fi
 if [ -e {t}/esp-rw-at ] && [ "$(cat {t}/esp-rw-at)" = "$1" ]; then
+    if [ -e {t}/esp-umount-fails-once ]; then rm {t}/esp-umount-fails-once; exit 32; fi
     rm -rf {t}/esp-part && mkdir {t}/esp-part && cp -R "$1"/. {t}/esp-part/ && rm {t}/esp-rw-at
 fi
 find "$1" -mindepth 1 -delete
@@ -605,10 +610,56 @@ class ToStickSwitch(StickFakes):
                 (self.t / f).write_text(text)
                 r = self.run_it(STICK_SWITCH="yes")
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn("the stick's switch isn't at \"stick\" (above): no reboot, and BootNext is left alone", r.stdout)
+                self.assertIn("can't set the stick's switch to \"stick\" (above): no reboot, and no new BootNext", r.stdout)
+                # Nor can it go back, and it says so.
+                self.assertIn('the stick\'s switch may still be at "stick"', r.stdout.splitlines()[-1])
                 self.assertEqual((self.efi_calls(), self.efi_calls("efivarfs.log"), self.reboots()), ("", "", ""))
                 self.assert_clean()
                 (self.t / f).unlink()
+
+    def test_a_switch_failing_after_its_rename_goes_back(self):
+        self.stick_keys()
+        rest = {"grub.cfg": switch_text("snippet") + esp_cfg(), "bs1-internal.cfg": switch_text("exit_cfg")}
+        for f, why in (("esp-umount-fails-once", "can't unmount /dev/sdz2"),
+                       ("esp-ro-mount-fails-once", "can't mount /dev/sdz2 again to read the switch back")):
+            with self.subTest(f):
+                for name, b in rest.items():
+                    (self.grub / name).write_bytes(b)
+                (self.t / f).touch()
+                r = self.run_it(STICK_SWITCH="yes")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertFalse((self.t / f).exists())
+                self.assertIn(why, r.stdout)
+                self.assertIn('is at "internal"', r.stdout.splitlines()[-1])
+                self.assertEqual(self.grub_dir(), rest)
+                self.assertEqual((self.efi_calls(), self.reboots()), ("", ""))
+                self.assert_no_temp()
+
+    def test_esp_mounted_already(self):
+        """A desktop's read-write mount of the ESP: the switch is set and the
+        loader found there, with no mount of its own."""
+        self.stick_keys()
+        at = self.t / "run" / "media" / "m e" / "ESP"
+        shutil.copytree(self.esp, at)
+        (self.t / "esp-mounted-at").write_text(str(at).replace(" ", "\\x20") + "\n")
+        r = self.run_it(STICK_SWITCH="yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([m for m in self.mounts() if "sdz2" in m or str(at) in m], self.mounts())
+        self.assertIn("--loader \\EFI\\BOOT\\BOOTX64.EFI", self.efi_calls())
+        self.assertTrue((at / "boot/grub/grub.cfg").read_bytes().startswith(switch_text("snippet")))
+        self.assert_no_temp()
+
+    def test_a_second_stick(self):
+        """Refused even with the rescue stick's serial named: the firmware
+        could start the other, which has no switch."""
+        self.stick_keys()
+        (self.t / "second-stick").touch()
+        before = self.grub_dir()
+        r = self.run_it(STICK_SWITCH="yes", STICK_SERIAL="STICKZ")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("2 BackOtter sticks are plugged in", r.stdout)
+        self.assertIn("unplug all but /dev/sdz (SanDisk Ultra, serial STICKZ)", r.stdout)
+        self.assertEqual((self.mounts(), self.efi_calls(), self.reboots(), self.grub_dir()), ([], "", "", before))
 
     def test_no_keys_leaves_the_switch(self):
         self.stick_keys(auth=False)
@@ -713,6 +764,7 @@ class Switch(StickFakes):
         (self.t / "second-stick").touch()
         self.refused("2 BackOtter sticks are plugged in")
         self.refused("none of the BackOtter sticks plugged in has serial NOSUCH", STICK_SERIAL="NOSUCH")
+        self.refused("unplug all but /dev/sdz (SanDisk Ultra, serial STICKZ)", STICK_SERIAL="STICKZ")
         (self.t / "second-stick").unlink()
         (self.t / "internal").write_text("sdz\n")
         self.refused("the stick can't be the internal disk")
@@ -726,8 +778,6 @@ class Switch(StickFakes):
         self.refused("can't mount /dev/sdz2, the stick's ESP")
         (self.t / "esp-mount-fails").unlink()
         self.assertEqual(self.grub_dir(), before)
-        # With its serial named, a second stick doesn't matter.
-        (self.t / "second-stick").touch()
         self.ok("stick", STICK_SERIAL="STICKZ")
 
     def test_not_a_backotter_esp(self):
@@ -740,6 +790,22 @@ class Switch(StickFakes):
         before = self.grub_dir()
         self.refused("has another switch than this script's")
         self.assertEqual(self.grub_dir(), before)
+
+    def test_a_full_esp(self):
+        """A write that stops halfway leaves the old file whole, and no .new."""
+        cp = shutil.which("cp")
+        exe(self.bin / "cp", f"""#!/bin/sh
+case "$2" in */boot/grub/*) head -c 99 "$1" >"$2"; exit 1 ;; esac
+exec {cp} "$@"
+""")
+        new = {"grub.cfg": esp_cfg()}
+        stale = {"grub.cfg": switch_text("snippet") + esp_cfg(), "bs1-internal.cfg": b"an older one\n"}
+        for state, before, f in (("stick", new, "grub.cfg"), ("internal", new, "grub.cfg"), ("internal", stale, "bs1-internal.cfg")):
+            with self.subTest(state=state, f=f):
+                for name, b in before.items():
+                    (self.grub / name).write_bytes(b)
+                self.refused(f"can't write boot/grub/{f} on /dev/sdz2", state)
+                self.assertEqual(self.grub_dir(), before)
 
     def test_read_back(self):
         for state, f in (("stick", "grub.cfg"), ("internal", "grub.cfg"), ("internal", "bs1-internal.cfg"), ("stick", "bs1-internal.cfg")):

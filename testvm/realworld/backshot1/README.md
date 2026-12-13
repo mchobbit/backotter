@@ -65,10 +65,10 @@ on g3 has not been done yet**, nor have the steps below run there.
 BootNext and have none.  `bs1-stick-switch` sets it:
 
 - `to-stick` (with `--no-drive` too) sets it to "stick" once the stick's keys
-  and `boot.env` are right.  If that fails there is no reboot, and BootNext is
-  left alone.  A stick written anew gets the lines by itself there.  Should
-  the installed system still be up after the 7 min, the switch goes back to
-  "internal";
+  and `boot.env` are right.  If that or a later step fails there is no reboot,
+  and the switch goes back to "internal"; also should the installed system
+  still be up after the 7 min.  A stick written anew gets the lines by itself
+  there;
 - `reboot` sets it to "internal", over SSH, so it doesn't matter whether the
   drive is mounted, and restarts only if that worked.  It also deletes
   `to-stick`'s "BKO rescue" entry, with BootNext if it still names that, as
@@ -87,9 +87,11 @@ back to itself.  Three things follow:
   .../backshot1/bs1-stick-switch internal`.
 
 The switch is written only to the stick whose serial is `g3.conf`'s
-`STICK_SERIAL`: another stick for g3 needs its own there.  After a change of
-the conf or the scripts, `stage` again; `to-stick` stops if the drive's are
-from before the switch.
+`STICK_SERIAL`: another stick for g3 needs its own there.  A second BackOtter
+stick plugged in is refused, at `to-stick` and at `reboot`: the firmware could
+start that one, which has no switch.  After a change of the conf or the
+scripts, `stage` again; `to-stick` stops if the drive's are from before the
+switch.
 
 **The X13's stick goes in one of its own USB ports, not a hub**: on a hub it
 dropped off the bus for 10 s (2026-12-13) and took the live system's root with
@@ -367,7 +369,7 @@ reflashed stick without its keys cost two 7-min waits before this
 (2026-11-21).  Before that, it stops if more than one disk has a BACKOTTER
 partition (two BackOtter sticks plugged in: BootNext could name the wrong
 one), naming each by /dev name, model and serial; `STICK_SERIAL` in bs1.conf,
-where set, picks the stick by its serial instead.
+where set, picks the stick by its serial instead (not on g3: "g3's switch").
 
 The rescue image's boot menu (docs/design/boot-menu.md, since 2026-12-11)
 waits for a key; before, it booted "BackOtter rescue" after 10 s, and the

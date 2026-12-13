@@ -114,6 +114,61 @@ internal_disk() {
 
 disk_of() { lsblk -no PKNAME "$1" | head -n 1; }
 
+# stick_words DISK: how the user tells a disk apart, for "unplug ...".
+stick_words() {
+    local model serial
+    model=$(lsblk -dno MODEL "/dev/$1" 2>/dev/null | sed 's/ *$//')
+    serial=$(disk_serial "$1")
+    echo "/dev/$1 (${model:-no model}, serial ${serial:-none})"
+}
+# find_stick: sets config, the stick's BACKOTTER partition, and disk, the
+# stick's disk (sdb), or dies.  Linux; FreeBSD's is bs1-to-stick's own.
+# The stick is what holds the BACKOTTER configuration partition: the only
+# disk that has one, or the one whose serial is STICK_SERIAL when bs1.conf
+# names it.  With two BackOtter sticks plugged in, BootNext could name the
+# wrong one (docs/design/ro-boot.md, "Two sticks").  Disks are counted, not
+# partitions: a disk with two BACKOTTER partitions is still one stick.
+# STICK_SERIAL is matched against lsblk's SERIAL here (udev's ID_SERIAL_SHORT,
+# a USB stick's iSerial; read from sysfs where udev set none: disk_serial)
+# and against diskinfo's ident on FreeBSD (bs1-to-stick), which for a USB
+# stick is the same iSerial: one value serves both.
+find_stick() {
+    local configs internal c d w n=0 list='' all='' seen=' '
+    configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
+    [[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
+    config='' disk=''
+    while read -r c; do
+        [[ -n $c ]] || continue
+        d=$(disk_of "$c")
+        # One disk once; one whose disk can't be told is a stick of its own.
+        if [[ -n $d ]]; then
+            [[ $seen != *" $d "* ]] || continue
+            seen="$seen$d "
+        fi
+        w="$(stick_words "${d:-?}") holding $c"
+        all="${all:+$all, }$w"
+        if [[ -n ${STICK_SERIAL:-} ]]; then
+            [[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue
+        fi
+        n=$((n + 1))
+        list="${list:+$list, }$w"
+        config=$c disk=$d
+    done <<<"$configs"
+    [[ -z ${STICK_SERIAL:-} || $n -gt 0 ]] || die "none of the BackOtter sticks plugged in has serial $STICK_SERIAL (bs1.conf's STICK_SERIAL): $all"
+    [[ $n -eq 1 ]] || die "$n BackOtter sticks are plugged in: $list.  Unplug all but the rescue stick (BootNext would name one of them), and run this again"
+    [[ -n $disk && $(lsblk -dno TRAN "/dev/$disk") == usb ]] || die "BACKOTTER is on $config, which isn't a USB disk"
+    internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+    [[ $disk != "$internal" ]] || die "the stick can't be the internal disk"
+}
+
+# same_bytes A B: whether files A and B hold the same bytes (by cmp, from
+# diffutils; else by bash, after their sizes, for a system without it).
+same_bytes() {
+    [[ -f $1 && -f $2 ]] || return 1
+    if command -v cmp >/dev/null; then cmp -s "$1" "$2"; return; fi
+    [[ $(wc -c <"$1") -eq $(wc -c <"$2") && "$(cat "$1")" == "$(cat "$2")" ]] 2>/dev/null
+}
+
 # The backup drive's own disk, checked: on USB, and not the internal disk.
 backup_disk() {
     local dev disk

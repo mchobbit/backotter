@@ -7,7 +7,8 @@
 # disk changes.  By efibootmgr, or without it (AerynOS packages none) by bs1-efi,
 # through efivarfs, with the same bytes; BS1_EFI=efivarfs takes bs1-efi's way
 # where efibootmgr is there too.  First, it stops unless the stick has the SSH
-# keys that make it start sshd (check_stick_keys).  On FreeBSD, by base
+# keys that make it start sshd (check_stick_keys).  With STICK_SWITCH=yes in
+# bs1.conf (g3) it sets the stick's own switch too.  On FreeBSD, by base
 # efibootmgr, behind bs1-lane's guard (bsd_to_stick, below).
 
 # shellcheck disable=SC1091
@@ -125,13 +126,6 @@ boot_env_block() {
     local s=$'# GRUB Environment Block\n'"bko_default=$BOOT_ID"$'\n'"bko_timeout=$BOOT_TIMEOUT"$'\n'
     printf '%s' "$s"
     printf "%$((1024 - ${#s}))s" '' | tr ' ' '#'
-}
-# same_bytes A B: whether files A and B hold the same bytes (by cmp, from
-# diffutils; else by bash, after their sizes, for a system without it).
-same_bytes() {
-    [[ -f $1 && -f $2 ]] || return 1
-    if command -v cmp >/dev/null; then cmp -s "$1" "$2"; return; fi
-    [[ $(wc -c <"$1") -eq $(wc -c <"$2") && "$(cat "$1")" == "$(cat "$2")" ]] 2>/dev/null
 }
 # check_stick_keys sets it when the stick's boot.env is the block already.
 boot_env_ok=''
@@ -289,6 +283,11 @@ bsd_to_stick() {
     # detaches it from the SSH session.
     daemon -f /bin/sh -c 'sleep 2; exec /sbin/shutdown -r now' </dev/null >/dev/null 2>&1
 }
+case ${STICK_SWITCH:-} in
+'') ;;
+yes) [[ $OSTYPE != freebsd* ]] || die "STICK_SWITCH is the Linux lane's: nothing done" ;;
+*) die "bs1.conf's STICK_SWITCH is yes or unset, not \"$STICK_SWITCH\": nothing done" ;;
+esac
 if [[ $OSTYPE == freebsd* ]]; then
     bsd_to_stick
     exit 0
@@ -298,49 +297,17 @@ fi
 if [[ ${BS1_EFI:-} == efivarfs ]] || ! command -v efibootmgr >/dev/null; then via=efivarfs; else via=efibootmgr; fi
 findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || die "can't reach the firmware's variables"
 
-# The stick is what holds the BACKOTTER configuration partition: the only
-# disk that has one, or the one whose serial is STICK_SERIAL when bs1.conf
-# names it.  With two BackOtter sticks plugged in, BootNext could name the
-# wrong one (docs/design/ro-boot.md, "Two sticks").  Disks are counted, not
-# partitions: a disk with two BACKOTTER partitions is still one stick.
-# STICK_SERIAL is matched against lsblk's SERIAL here (udev's ID_SERIAL_SHORT,
-# a USB stick's iSerial; read from sysfs where udev set none: disk_serial) and against diskinfo's ident on FreeBSD (above),
-# which for a USB stick is the same iSerial: one value serves both.
-# stick_words DISK: how the user tells a disk apart, for "unplug ...".
-stick_words() {
-    local model serial
-    model=$(lsblk -dno MODEL "/dev/$1" 2>/dev/null | sed 's/ *$//')
-    serial=$(disk_serial "$1")
-    echo "/dev/$1 (${model:-no model}, serial ${serial:-none})"
-}
-configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
-[[ -n $configs ]] || die "no stick here: nothing is labelled BACKOTTER"
-config='' disk='' n=0 list='' all='' seen=' '
-while read -r c; do
-    [[ -n $c ]] || continue
-    d=$(disk_of "$c")
-    # One disk once; one whose disk can't be told is a stick of its own.
-    if [[ -n $d ]]; then
-        [[ $seen != *" $d "* ]] || continue
-        seen="$seen$d "
-    fi
-    w="$(stick_words "${d:-?}") holding $c"
-    all="${all:+$all, }$w"
-    if [[ -n ${STICK_SERIAL:-} ]]; then
-        [[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue
-    fi
-    n=$((n + 1))
-    list="${list:+$list, }$w"
-    config=$c disk=$d
-done <<<"$configs"
-[[ -z ${STICK_SERIAL:-} || $n -gt 0 ]] || die "none of the BackOtter sticks plugged in has serial $STICK_SERIAL (bs1.conf's STICK_SERIAL): $all"
-[[ $n -eq 1 ]] || die "$n BackOtter sticks are plugged in: $list.  Unplug all but the rescue stick (BootNext would name one of them), and run this again"
-[[ -n $disk && $(lsblk -dno TRAN "/dev/$disk") == usb ]] || die "BACKOTTER is on $config, which isn't a USB disk"
-internal=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
-[[ $disk != "$internal" ]] || die "the stick can't be the internal disk"
-
+find_stick
 check_stick_keys
 set_stick_boot_env
+
+# g3's firmware starts the stick whatever BootNext says, so the stick's own
+# switch decides (bs1-stick-switch).  Should anything below fail, it goes back
+# to "internal": the installed system's next restart is its own.
+if [[ -n ${STICK_SWITCH:-} ]]; then
+    bash "$HERE/bs1-stick-switch" stick || die "the stick's switch isn't at \"stick\" (above): no reboot, and BootNext is left alone"
+    trap 'bash "$HERE/bs1-stick-switch" internal' EXIT
+fi
 
 esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "ESP" { print $1; exit }')
 [[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP"
@@ -377,6 +344,7 @@ else
     efibootmgr | grep -E '^(BootNext|BootOrder)'
     efibootmgr | grep -E "^Boot$entry"
 fi
+trap - EXIT
 say "rebooting into the stick ($esp, $loader), once"
 # Ubuntu: unattended-upgrades.service holds the shutdown until a running
 # unattended-upgrade finishes, and on a development release that run can

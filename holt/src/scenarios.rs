@@ -14534,3 +14534,93 @@ fn nested_subvolume_older_than_its_parent() {
         "{f}"
     );
 }
+
+/// GF1 review: genkernel 3's leftovers are no kernel's image for the
+/// generator either.  A Gentoo with a hand-built kernel and no initramfs,
+/// no install.conf and initramfs-genkernel-* left in /boot: the generator
+/// is none, not dracut (which would refuse it for want of an image).
+#[test]
+fn gentoo_genkernel_leftovers_make_no_generator() {
+    let k = GENTOO_KV;
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+        for f in [
+            format!("/boot/initramfs-{k}.img"),
+            format!("/boot/initramfs-{k}.img.old"),
+        ] {
+            std::fs::remove_file(t.p(&f)).unwrap();
+        }
+        std::fs::write(
+            t.p("/var/db/pkg/sys-kernel/gentoo-kernel-bin-6.18.63/USE"),
+            "abi_x86_64 amd64 elibc_glibc kernel_linux\n",
+        )
+        .unwrap();
+        for f in ["kernel", "initramfs", "System.map"] {
+            t.file(&format!("/boot/{f}-genkernel-x86_64-6.6.13-gentoo"), "g");
+        }
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "none");
+    let ev = arr(&v, &["boot", "initramfs", "evidence"]);
+    assert_eq!(ev[1].as_str(), Some("/boot has no initramfs-*"));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// GF1 review: a Gentoo dump without boot.initramfs.generator (one that
+/// never recorded it) is refused for that, not with the "unknown"
+/// message's claims about /boot, dracut and genkernel.
+#[test]
+fn gentoo_dump_without_generator_field() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let (mut v, _) = gentoo_plan(|_| {});
+    let Some(Value::Obj(kv)) = v.at_mut(&["boot", "initramfs"]) else {
+        unreachable!()
+    };
+    kv.retain(|(key, _)| key != "generator");
+    let l = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo: the dump records no initramfs generator (no boot.initramfs.generator): bko-holt load can't tell whether the kernels have an initramfs or what made it, and remakes only dracut's (or none); dump the source again with this bko-holt"
+        ]
+    );
+}
+
+/// GF1 review: an unmounted vfat /boot in fstab is taken for an ESP only
+/// on Gentoo (gentoo-systemd's layout); elsewhere (a BIOS machine's vfat
+/// /boot, say) it isn't warned about.  /efi still is.
+#[test]
+fn unmounted_vfat_boot_warns_only_on_gentoo() {
+    let t = gentoo_thinkpad();
+    let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    std::fs::write(
+        t.p("/proc/self/mountinfo"),
+        mi.lines()
+            .filter(|l| !l.contains(" /efi "))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+    std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
+    std::fs::remove_file(t.p("/etc/gentoo-release")).unwrap();
+    let warned = |t: &Tree, at: &str| {
+        arr(&run(t, true, FakeRunner::default()), &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.starts_with(&format!("fstab mounts a vfat {at} ")))
+    };
+    assert!(!warned(&t, "/boot"));
+    std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
+    assert!(warned(&t, "/efi"));
+}

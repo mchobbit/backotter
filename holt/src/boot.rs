@@ -998,10 +998,13 @@ fn gentoo_initramfs(
             .set("uki_generator", key("uki_generator"))
             .build()
     });
-    let in_boot = sys
-        .list("/boot")
-        .iter()
-        .any(|f| f.starts_with("initramfs-") && !f.ends_with(".old"));
+    // genkernel 3's leftovers (initramfs-genkernel-ARCH-K) are no kernel's
+    // image (kernels_json skips them too), so they make no generator.
+    let in_boot = sys.list("/boot").iter().any(|f| {
+        f.starts_with("initramfs-")
+            && !f.starts_with("initramfs-genkernel-")
+            && !f.ends_with(".old")
+    });
     let generator = match (&conf, key("initrd_generator").filter(|g| !g.is_empty())) {
         (Some((p, _)), Some(g)) => {
             why.push(format!("{p} says initrd_generator={g}"));

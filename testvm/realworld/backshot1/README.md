@@ -57,9 +57,10 @@ plugged in:
 So the stick decides.  Its ESP's `boot/grub/grub.cfg` begins with a few lines
 that look for `boot/grub/bs1-internal.cfg`: with that file there the stick
 says "leaving the stick for the internal disk", waits 5 s and leaves; renamed
-to `bs1-internal.off`, the stick starts its rescue system.  By hand this
-worked several times each way, about 40 s a restart.  **A full BackShot1 run
-on g3 has not been done yet**, nor have the steps below run there.
+to `bs1-internal.off`, the stick starts its rescue system.  Tested there the
+same day, four times each way: `bs1-to-stick` (run on g3 through sudo, as its
+Debian isn't adopted, so not by the driver's own `to-stick`), `find-rescue` and
+`reboot`.  **A full BackShot1 run on g3 has not been done yet.**
 
 `STICK_SWITCH=yes` in `g3.conf` turns it on; the X13 and the A100 follow
 BootNext and have none.  `bs1-stick-switch` sets it:

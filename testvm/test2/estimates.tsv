@@ -230,6 +230,7 @@ guest	guest:hardenedbsd15	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 
 guest	guest:hardenedbsd15-zfs	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:kinoite44	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:manjaro	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
+guest	guest:pearos2611	3.30	198	0.00	-	as guest:manjaro (test2.md 1.8 + 1.5 for a new guest's smoke backup), until measured
 guest	guest:microos	4.48	269	0.00	-	aeon.md M1: vm-update --try 149 s on chopin (2.48) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:aeon	5.48	329	0.00	-	aeon.md A1: vm-update --try ok on chopin (build 8, a few minutes; not timed alone) as guest:microos (4.48) + 1 for the larger desktop image (est.)
 guest	guest:garuda	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
@@ -323,6 +324,7 @@ holt	holt:haiku6+img	3.35	201	0.00	-	test2.md ImgTest2 Cost: the panel's figure
 holt	holt:endeavouros	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:endeavouros-grub	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:manjaro	4.00	240	0.00	-	contract: about one Linux source, 11-09
+holt	holt:pearos2611	9.35	561	0.00	-	as holt:omarchy (an Arch-based Plasma desktop on LUKS, ~9 GiB used; pearos.md), until measured
 holt	holt:garuda	4.00	240	0.00	-	contract: about one Linux source, 11-14
 holt	holt:biglinux	4.00	240	0.00	-	contract: about one Linux source, 11-14
 holt	holt:proxmox9	5.82	349	0.00	-	chopin pve6-10 PASS 2026-11-14, 08:39:14 to 08:45:03 (ht1.sh, in RAM; cinqcent pve6-12 314 s)

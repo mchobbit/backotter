@@ -55,10 +55,13 @@ class Table(unittest.TestCase):
         self.assertNotIn("arm64-grub-shim", S.table())                    # (an aarch64 fixture)
         self.assertIsNone(S.classify("nosuch").piece)
         self.assertIn("skipped (A3)", S.classify("cachyos-zfs").phrase())
-        # Only debian13-hostile, guix15-luks and guix15-lvm are LUKS1 among the corpus's LUKS sources:
-        # the rest are LUKS2.
+        # Only debian13-hostile, guix15-luks, guix15-lvm and pearos2611 (GRUB cryptodisk) are LUKS1 among
+        # the corpus's LUKS sources: the rest are LUKS2.
         l1 = [g for g in S.candidates() if any(v != "2" for v in S.luks_versions(S.dump(g)).values())]
-        self.assertEqual(l1, ["debian13-hostile", "guix15-luks", "guix15-lvm"])
+        self.assertEqual(l1, ["debian13-hostile", "guix15-luks", "guix15-lvm", "pearos2611"])
+        c = S.classify("pearos2611")
+        self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
+        self.assertIn("LUKS1", c.why)
         c = S.classify("debian13-hostile")                               # (OtterGrind1 r4 C-GUESTS)
         self.assertEqual((c.status, c.piece), (S.SKIPPED, "later"))
         self.assertIn("LUKS1", c.why)

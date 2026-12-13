@@ -15,6 +15,31 @@ Rehearsal 1 stopped at the write guard; rehearsal 2 failed only at a
 case-sensitive sshd -T check (see "Rehearsal"). The Thinkpad has not been
 touched by the rehearsal; the real run is under "Real run".
 
+**os/pearos is ready to merge (2026-12-12).** The OS-branch gate
+(docs/os-branches.md), item by item:
+
+- design doc: this file;
+- QEMU rehearsal: PASS (rehearsal 3, chopin);
+- bko-holt: pearOS's os-release says `ID=arch`, so it is already
+  supported as Arch Linux (no osrel.rs row). The key-file keyslot fix
+  (8da7317e, 4a57881c) has unit tests and a scenario
+  (`luks1_mkinitcpio_files_key_file_pearos`) and passed its adversarial
+  review;
+- restore output: the fsmeta/judge comparison of old and new bko-holt
+  showed no difference; the user approved the change;
+- HoltTest: waived by the user; the farm guest pearos2611 was added
+  anyway (user's override) and its first HoltTest cell PASSed, its corpus
+  dump is in and its hold released;
+- the A100 run: the second restore asked for the passphrase only at GRUB;
+  verify's only unexpected files were pearOS's own boot churn, which
+  bs1-manifest now expects;
+- `docs/design/bs1-all.md` row 50 and a memory note.
+
+`t2 self-test` on the merged head (72881135 + 3d8c8ea3) fails only in
+test_mocaccino_bootstrap, test_rescue_bin and test_img_round_run, which
+failed the same way before this branch's guest work and touch nothing of
+pearOS. The main machine merges it with `--no-ff`.
+
 The script takes the same arguments as kubuntu-bootstrap.sh: `SERIAL ISO
 KEYS_DIR HOSTNAME`. KEYS_DIR holds the same files: `authorized_keys`,
 `ssh_host_ed25519_key{,.pub}` and `disk-passphrase`. The disk checks are
@@ -349,6 +374,99 @@ cd /mnt/bko-ram && WEAR_TAG=pearos:rehearse DISK_DIR=/bkoscratch/pearos-wt \
 - **Nothing is typed after GRUB.** SDDM's autologin puts the keyboard in
   Plasma and pearOS's setup window.
 
+## The farm guest (pearos2611)
+
+The user decided (2026-12-12) that this branch adds the Test2 guest itself,
+so HoltTest can back up and restore pearOS on the farm.
+`testvm/make-pearos.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest pearos2611 (rebuild-one.sh's recipe, `--reserve 8 10`; the ISO in
+`/bkoscratch/rebuild-inputs/pearos2611`, the rescue image in
+`/bkoscratch/rebuild-inputs/pearos2611-rescue/rescue-test.img`). It runs
+the rehearsal above in its guest mode: `PEAROS_GUEST=NAME` and
+`PEAROS_GUEST_SETUP=FILE` (the farm's setup script).
+
+- The install goes onto a 32 GiB virtio disk (vda, serial BKOPEARTEST)
+  with OVMF without Secure Boot, and the host name NAME. The fstab module
+  reads vda's rotational flag (1 on the farm), so fstab gets no /tmp line;
+  the guest mode's checks follow the flag. The rest is the layout above.
+- The pearos boot is the disk alone, the passphrase typed at GRUB by
+  console-boot.py. SDDM logs `default` in to Plasma as on the A100, so the
+  first-login `bin_post` runs once (its `post_setup` copy and npm log are
+  in the image). The setup script then runs in adopt's place:
+  - root gets a password (`root-password`; the image's is empty, and SSH
+    stays key-only by the image's own `PermitRootLogin prohibit-password`);
+  - multi-user.target becomes the default, so the later boots start no
+    Plasma autologin and no first-login setup;
+  - `console=ttyS0,115200n8 console=tty0` goes after the installer's
+    `GRUB_CMDLINE_LINUX_DEFAULT` words, then `grub-mkconfig`. The kernel's
+    messages reach the serial log, and tty0, the last `console=`, stays
+    /dev/console. The encrypt hook asks nothing while the key file's slot is
+    there; if a restore lost it, the hook would ask on the screen, where
+    nothing types, and the boot fails rather than being typed past
+    (8da7317e's case).
+  No drive or nodrive boot; the run prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, types the passphrase at GRUB's prompt on the serial console
+  (OVMF's console, as in the rehearsal) and checks it over SSH
+  (`check-boot.txt`): no failed unit but bootsound.service, the command
+  line, ext4 on luks-<UUID>, LUKS1 with two key slots (one the key file),
+  crypttab, mkinitcpio.conf, the NVRAM entry booted, and no prompt after
+  GRUB's on the serial log. Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+Everything else stays stock: `default`/`pearos` with NOPASSWD sudo,
+sshd's password logins (the guest is only on QEMU's user network), tty1's
+root autologin, and the live session's units (reflector rewrites the
+mirrorlist at boot, cloud-init, choose-mirror).
+
+The guest dir holds `pearos2611.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key), `uefi-vars.fd` and
+`vm-run-options`: `--uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096`.
+No `--disk-serials`: nothing in the install names the disk by its serial
+(fstab and crypttab use UUIDs, and GRUB's image uses `cryptomount -u`).
+
+Test2 registered it as a held guest (`testvm/test2/holds.json`) until its
+corpus dump was in; the hold is released (2026-12-12). It is a
+GuestTest2 guest (pacman, S-pac/L-grub/K-pac, `established` false) and a
+HoltTest2 source of family A (`holt/spec.json`: linux, uefi,
+nvboot-efivars.sh and console-boot.py; ht1.sh finds `console-passphrase`
+and types it at the source's and the restored disk's GRUB). The
+holttest1all batch's h1all line has it too. Its estimates and its
+ram-sizes.tsv row (D 19) are omarchy's until measured. Releasing it took:
+build it on Chopin, publish it (vm-store), run its first HoltTest cell, add
+its corpus dump (`holt/tests/corpus/README.md`, Adding a source), then
+delete its holds.json line; all done (below).
+
+### Built, published, first cell (2026-12-12)
+
+- Build on Chopin (user's choice) from `~/backotter-work/pearos-wt`
+  (os/pearos 5481df10), `cmp-run.sh --reserve 8 10`, Kubuntu's Dec 10
+  `rescue-test.img` copied to `/bkoscratch/rebuild-inputs/pearos2611-rescue/`:
+  install 875 s, every check-boot line ok (LUKS1 with two key slots, one
+  `/crypto_keyfile.bin`; only bootsound.service failed), `pearos2611.qcow2`
+  11G, snapshot `fresh-install`.
+- `vm-store publish pearos2611` on Chopin (user's OK, 2026-12-12):
+  version `ib2aef2dabb498d85`, linked on cinqcent, cage, czerny, choubox
+  and clementi; copland refused for room (84 GiB free against its 100 GiB
+  floor) and was left alone; Bigfoot gets it at the next `vm-store push`.
+- First HoltTest cell by hand on cinqcent (pick-host), ht1.sh from the
+  `-wt` copy, `pear1`, promoted holt-bin 25848b09 (has 8da7317e and
+  4a57881c): **RESULT: PASS**. Every load stage exit 0; the plan
+  re-added the `/crypto_keyfile.bin` keyslot; fsmeta 0 differences (415
+  from the boot stage); the restored disk booted by itself through the
+  source's NVRAM entry and answered SSH; dumps agree (0 differences of 578
+  fields). Ledger row `cinqcent-20261212T171721Z-4d2824dc`; run kept in
+  `cinqcent:/bkoscratch/holttest1d/pear1/pearos2611`.
+- Corpus dump (2026-12-12, `holt/tests/corpus/README.md`, Adding a
+  source), on cinqcent (pick-host) from the `-wt` copy:
+  `collect-dumps.sh --sources` took `pear1`'s dump (PASS, image same);
+  corpus_build twice gave the same bytes (14 identifiers, a plan of 128
+  lines, nothing scrubbed or filled, check_plan ok); `--scan` 0 findings
+  on every host and on Bigfoot. golden_plans' `report` named only
+  pearos2611 (`new`, no invariant broken); blessed `plan.txt` and
+  `plan.json`, no other guest's files changed. Then its holds.json line
+  was deleted: Test2 runs its cells now.
+
 ## Real run (the Thinkpad)
 
 **Done 2026-12-12, from Bigfoot (linux-og), attended.** Result: the
@@ -387,8 +505,12 @@ pearOS's own boot rewrites, and the restore lost the key file's keyslot.
   `sudo cp`s it at each Plasma autologin), `etc/pacman.d/mirrorlist`
   (`reflector.service`, left enabled by the image) and a new
   `home/default/.npm/_logs/*-debug-0.log` (the first-login Electron app,
-  one per login). RESULT: FAIL: 1 checks. bs1-manifest's boot-churn rules
-  would need these three for pearOS (not changed).
+  one per login). RESULT: FAIL: 1 checks. bs1-manifest now expects these
+  three on a pearOS baseline (one with `usr/local/bin/post_setup`):
+  post_setup with a new mtime alone (`PEAROS_REMADE`), the npm debug logs
+  made or gone (`PEAROS_EXPECTED`), and the mirrorlist changed only when
+  the baseline has reflector.service enabled in multi-user.target.wants
+  (`PEAROS_BY_WRITER`).
 
 **Second restore, with the fixed bko-holt (2026-12-12).** The first
 restore's system had one keyslot, so slot 1 was re-added by hand
@@ -409,7 +531,8 @@ for a stock install, and a new backup taken with bko-holt 0b642f72…
   2 unexpected, both pearOS's own boot churn as before
   (`usr/local/bin/post_setup`, a new `home/default/.npm/_logs/*-debug-0.log`;
   reflector did not rewrite the mirrorlist this time). Every other check
-  ok. RESULT: FAIL: 1 checks, for the boot churn only.
+  ok. RESULT: FAIL: 1 checks, for the boot churn only (bs1-manifest's
+  pearOS rules, above, now expect it).
 - fsmeta/judge comparison of the old (5ad2220d) and new bko-holt
   (stacks-judge.py `--backup-by-each`) on ubuntu26-luks (chopin) and
   debian13-stack (cinqcent): old against new 0 unexpected, 0 intended
@@ -456,5 +579,12 @@ attended, as with Manjaro.
   under DISK_DIR.
 - **backshot1 README and docs/design/bs1-all.md:** a pearOS row (attended,
   family A) once it has been run.
-- **Optional:** a Test2 guest and its spec.json entries, if the user wants
-  pearOS in the farm.
+- **HoltTest (the OS-branch gate's item): waived** by the user on
+  2026-12-12. The A100's second restore with the fixed bko-holt and the
+  fsmeta/judge comparison of old and new bko-holt stand in for it.
+- **A Test2 guest and its spec.json entries:** wanted (user, 2026-12-12),
+  built and registered from this branch (`os/pearos`, on Bigfoot), not
+  handed to the Mac. The builder and the registration are done (held until the corpus dump),
+  and the guest is built, published and passed its first HoltTest cell
+  (2026-12-12, "The farm guest", "Built, published, first cell"); its
+  corpus dump is in and the hold released (2026-12-12, same section).

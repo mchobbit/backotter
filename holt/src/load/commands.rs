@@ -9335,7 +9335,23 @@ impl Builder<'_> {
                     self.problems.push("Gentoo: the initramfs generator is dracut, but no kernel in /boot has an initramfs to remake".into());
                 }
             }
-            "none" => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into()),
+            "none" => {
+                // Kernels with an image in /boot anyway (installkernel's
+                // initrd_generator=none, the images another tool's): said
+                // as seen, not "they boot without one" (GF1).
+                let with_image: Vec<String> = self
+                    .layout
+                    .arr(&["boot", "kernels", "installed"])
+                    .iter()
+                    .filter(|k| k.get("dir").is_none_or(Value::is_null) && k.get("initrd_bytes").is_some_and(|b| !b.is_null()))
+                    .filter_map(|k| s(k, "version"))
+                    .collect();
+                if with_image.is_empty() {
+                    self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into());
+                } else {
+                    self.notes.push(format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)", with_image.join(", ")));
+                }
+            }
             "genkernel" | "ugrd" => self.problems.push(format!("Gentoo: the initramfs is {generator}'s; bko-holt load remakes only dracut's (or none)")),
             // The dump's fallback when /boot has images, no install.conf
             // names their generator, and neither genkernel nor dracut is

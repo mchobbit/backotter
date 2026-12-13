@@ -4184,10 +4184,36 @@ fn gentoo_thinkpad_guest() {
         .map(commands::Cmd::shell)
         .collect();
     assert!(!bt.contains("dracut"), "{bt}");
+    // The kernel still has its image in /boot: the note says so (GF1),
+    // not that it boots without one.
+    assert!(
+        b.notes.iter().any(|n| n == &format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {k}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)")),
+        "{:?}",
+        b.notes
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("boot without one")),
+        "{:?}",
+        b.notes
+    );
+    // With no image in /boot, they boot without one.
+    let (_, b) = gentoo_plan(|t| {
+        t.file(
+            "/usr/lib/kernel/install.conf",
+            "layout=grub\ninitrd_generator=none\nuki_generator=none\n",
+        );
+        for f in [
+            format!("/boot/initramfs-{k}.img"),
+            format!("/boot/initramfs-{k}.img.old"),
+        ] {
+            std::fs::remove_file(t.p(&f)).unwrap();
+        }
+    });
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert!(
         b.notes
             .iter()
-            .any(|n| n.starts_with("Gentoo: no initramfs generator")),
+            .any(|n| n.starts_with("Gentoo: no initramfs generator") && n.ends_with("the kernels boot without one, as on the source")),
         "{:?}",
         b.notes
     );

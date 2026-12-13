@@ -11,7 +11,7 @@ this is how to use it.  The logic is `vmstore.py`; the tests are in `tests/`.
 |---|---|---|
 | mirror | Chopin, `/bkoscratch/bko-store` | the only publisher; pushes to Bigfoot; is also Chopin's cache |
 | master | Bigfoot, `/media/DantePool/bt/BkoStore` (`VM_STORE_BIGFOOT`) | the copy of record; written only by Chopin's push, by rename from `/media/DantePool/bt/.bko-staging`; vm-store never runs there |
-| cache | Cinqcent, Copland, Cage and Choubox (Czerny once racked), `/bkoscratch/bko-cache` | fetches from Chopin with `ensure`, evicts with `gc` |
+| cache | Cinqcent, Copland, Cage, Czerny and Clementi (Choubox until 2026-12-13), `/bkoscratch/bko-cache` | fetches from Chopin with `ensure`, evicts with `gc` |
 
 Bigfoot keeps every version; Chopin and the caches keep only each guest's
 latest (`VM_STORE_KEEP`, below: "Retention").
@@ -313,7 +313,7 @@ and `--dry-run` never does it.  The same is `vm-store relink-caches` by hand:
   whose `vms/G` is already a link into a store is relinked (what `link
   --all` takes), and the others are "skipped".
 - A guest in a host's `cache_skip` (a list of guest names in its hosts.json
-  row; choubox's eight large desktops) is never linked there, by publish or
+  row; only choubox's, a reserved row since 2026-12-13, has one) is never linked there, by publish or
   by hand, even when named: it is "skipped" ("cache_skip in hosts.json"), and
   a host with nothing else to link gets no ssh.  `status --farm` shows such a
   guest missing there as "skipped", not as skew.

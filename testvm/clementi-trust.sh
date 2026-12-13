@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run on the Mac. Adds Clementi's keys to the farm, the way czerny-trust.sh added Czerny's:
-#  - m@clementi into m's authorized_keys on chopin, cinqcent, copland, cage, czerny, choubox and clementi itself
+#  - m@clementi into m's authorized_keys on chopin, cinqcent, copland, cage, czerny and clementi itself
+#    (and on choubox when it ran, 2026-12-04; choubox left the farm 2026-12-13)
 #  - root@clementi into root's authorized_keys on chopin
 #  - Clementi's host keys into m's known_hosts on every peer (and root's on chopin)
 #  - Clementi's own m authorized_keys gets Czerny's set (the Mac, root@bigfoot, every farm m key),
@@ -9,7 +10,7 @@
 # Clementi is reached as root@clementi.local until m's authorized_keys is in place.
 set -u
 S=bak-20261204-clementi
-PEERS="chopin cinqcent copland cage czerny choubox"
+PEERS="chopin cinqcent copland cage czerny"
 SSHO="-o BatchMode=yes -o ConnectTimeout=10"
 MKEY=$(ssh $SSHO root@clementi.local cat /home/m/.ssh/id_ed25519.pub) || { echo "no m@clementi key"; exit 1; }
 RKEY=$(ssh $SSHO root@clementi.local cat /root/.ssh/id_ed25519.pub) || { echo "no root@clementi key"; exit 1; }

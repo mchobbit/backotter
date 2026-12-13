@@ -7,7 +7,7 @@
 # hardenedbsd15-zfs, slackware15*, leap16, elementary8*, pclinuxos*) are in, as the
 # definition says: their FAILs are the README's open rows.
 # No `set hosts`: the batch takes the host table's default hosts (testvm/hosts.json),
-# every one of them, choubox among them since 2026-11-17.
+# every one of them, clementi among them since 2026-12-13.
 set retry 1
 
 ht1 h1obscure pop24 nixos2605 guix15 guix15-bios guix15-luks guix15-lvm guix15-zfs omarchy sculpt2610 redox tumbleweed microos aeon leap16 debian12 chimera chimera-uefi chimera-zfs pikaos4 pikaos4-luks kali vanilla3 solus49 slackware15 slackware15-uefi qubes43 pclinuxos pclinuxos-bios mageia10 tinyhat64 kdelinux

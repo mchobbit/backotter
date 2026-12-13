@@ -6,7 +6,9 @@ Status, 2026-12-11: groundwork only, **not yet rehearsed**. Written:
 `testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Nothing has
 booted or installed: the first rehearsal (2026-12-13) stopped at the check of
 `DI_HOOKS_LIST`, the second at the check that the rescue's swap is gone, both
-before the erase. The findings below come from reading the ISO's files
+before the erase; the third ran the hooks up to
+`before_chroot/13_mount_persistent`, whose `modprobe overlay` found no modules
+for the rescue's kernel. The findings below come from reading the ISO's files
 and deepin-installer's source. bko-holt and BackShot1 are unchanged; the
 last section lists what they lack.
 
@@ -136,7 +138,15 @@ not a hand-made layout, so the install is what deepin's installer produces.
    (`DI_LIVE_DIR_ENV`), and an `oem/` of the run's own made from the ISO's
    plus `deb/`. It mounts `/dev`, `/proc`, `/sys` with efivarfs, a `/run`
    tmpfs with `/run/udev` bound in, and a `/tmp` tmpfs holding `.X11-unix`.
-   A fake `/proc/cmdline` carries the ISO's 6.18 install line.
+   A fake `/proc/cmdline` carries the ISO's 6.18 install line. The rescue's
+   `/lib/modules/$(uname -r)` is bound in read-only, because
+   `deepin-immutable-mount-root` stops unless `modprobe overlay` succeeds;
+   the script runs that same `modprobe` in the chroot before the erase.
+   `/target` doesn't get the directory: nothing the hooks run there calls
+   modprobe (`deepin-immutable-ctl` has no call; the intel-microcode
+   initramfs hook has one, only with `IUCODE_TOOL_SCANCPUS=yes`, which is
+   `no` under deepin's `MODULES=most`), and `update-initramfs -k all` and the
+   ostree commits would pick it up.
 4. `init_config` runs `deepin-installer-config init` and the hardware
    probes. The script checks that the merged sizes and cipher options match
    the ones above, then sets what the GUI's pages would set
@@ -205,6 +215,11 @@ not a hand-made layout, so the install is what deepin's installer produces.
    waits until lsblk shows a type on each, and stops if it shows a swap off
    the disk. The hooks read lsblk right after it (`shrink_filesystem`), and
    the installer's own `udevadm settle` does nothing in a chroot.
+   The jobs run under `bash -e`, which doesn't say where it stopped, so a
+   `BASH_ENV` file in the chroot's `/run` prints a `BKO-ERR` line for each
+   command that fails in a job (its text, variables not expanded). If the run
+   fails from here on, the script prints the mounts, the disk, the target's
+   kernels and the kernel's last messages before it unmounts everything.
 10. With the target still mounted as the installer leaves it, it:
     - checks `user_config/01_bko_password` took the password file;
     - checks the passphrase opens p3 and that crypttab is the one line above;
@@ -212,6 +227,9 @@ not a hand-made layout, so the install is what deepin's installer produces.
       `/etc/deepin-installer/deepin-installer.conf` once more (the
       installer's `clean_password` clears only the user and root passwords);
     - checks every swap line of the installed fstab is on the disk;
+    - checks nothing in the installed system is named after the rescue's
+      kernel (modules, `/boot`, the deployments, the overlay layers,
+      grub.cfg);
     - removes `99-bko-no-os-prober.cfg` (the "First backup" snapshot keeps
       it), and checks the installed `/etc/default/grub` has no `nomodeset`
       (the ostree step's `delete_boot_1` mounts a fresh `/proc` again before

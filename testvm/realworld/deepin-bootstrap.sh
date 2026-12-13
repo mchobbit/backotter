@@ -6,8 +6,8 @@
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
 # docs/design/deepin.md has the research.  NOT YET REHEARSED:
-# the runs so far (deepin-bootstrap-qemu.sh is the rehearsal) stopped
-# before the erase.  As root, on the rescue:
+# no run so far (deepin-bootstrap-qemu.sh is the rehearsal) got to the end
+# of the hooks.  As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
 #
@@ -102,6 +102,19 @@
 # partitions and LVs again before the installer looks at them.  Everything
 # this mounts is in a mount namespace of its own, so nothing of the chroot
 # outlives the run.
+#
+# The kernel that runs is the rescue's, whose modules the live root doesn't
+# have, and the installer's deepin-immutable-mount-root stops unless
+# "modprobe overlay" succeeds: the rescue's /lib/modules/$(uname -r) is bound
+# read-only into the live root.  Not into /target: nothing the hooks run there
+# calls modprobe, and update-initramfs -k all and the ostree commits would
+# pick the directory up.  A check after the hooks looks for that kernel's name
+# in the installed system.
+#
+# If the hooks fail, the log has where (BKO-ERR lines: each command that
+# failed in a job, as written, its variables not expanded) and, before
+# everything is unmounted, the mounts, the disk and the kernel's last
+# messages (evidence).
 #
 # openssh-server's debs: from ISO's name with .debs for .iso beside it, if
 # its SHA256SUMS checks; otherwise downloaded once (this needs the network)
@@ -361,6 +374,42 @@ has_step() {
     [[ ";$(tr -s / <<<"$1");" == *"/hooks/$2;"* ]]
 }
 
+# kernel_traces TARGET RELEASE: what in the installed system at TARGET is
+# named after the kernel RELEASE (the rescue's): a modules directory, an
+# initrd, in /boot, the deployments or the overlay layers, or a grub.cfg that
+# names it.
+kernel_traces() {
+    local d
+    for d in "$1/usr/lib/modules" "$1/boot" "$1/ostree/deploy" "$1/persistent/ostree/data" "$1/persistent/overlay"; do
+        [[ ! -d $d ]] || find "$d" -name "*$2*" -prune -print
+    done
+    [[ ! -f $1/boot/grub/grub.cfg ]] || grep -lF -- "$2" "$1/boot/grub/grub.cfg" || true
+}
+
+# evidence: what a failed run leaves, printed before cleanup unmounts it.  No
+# process list (the LUKS passphrase is on deepin-installer-parted's command
+# lines), and of the installer's config and logs only what holds no secret.
+evidence() {
+    set +e
+    echo "== $(date +%T) what the failed run left, before the clean-up"
+    echo "-- mounts in the live root's chroot"
+    awk -v r="$R/" 'index($5, r) == 1' /proc/self/mountinfo | cut -c1-700
+    echo "-- the disk and the swaps"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS "$DISK"
+    cat /proc/swaps
+    echo "-- space"
+    df -h "$W" "$R/target" "$R/target/boot" "$R/target/boot/efi" "$R/target/persistent" 2>/dev/null
+    echo "-- the installer's devices"
+    grep -hE '^DI_(MOUNTS_POINTS|BOOTLOADER|(ROOT|BOOT|DATA)_DEVICE_CONFIG) *=' "$R$CONF"
+    echo "-- kernels, deployments and boot files in the target"
+    ls -la "$R/target/boot" "$R/target/usr/lib/modules" "$R/target/ostree/deploy/deepin/deploy" "$R/target/persistent/ostree/data" 2>&1
+    echo "-- the end of unsquashfs.log"
+    tail -c 500 "$R/var/log/deepin-installer/unsquashfs.log" 2>/dev/null | tr '\r' '\n' | tail -n 5
+    echo "-- the kernel's last messages"
+    dmesg | tail -n 60
+    echo "== end of what the failed run left"
+}
+
 # take_apart DISK: the swaps on DISK off, its VGs deactivated and its LUKS
 # mappings closed.  Twice, as each can hold the other open (LVM on LUKS,
 # deepin's own layout, needs the VG down first; LUKS on an LV the mapping
@@ -407,6 +456,8 @@ for t in sha256sum wipefs blockdev chroot lsblk findmnt mountpoint efibootmgr sy
 done
 grep -qw overlay /proc/filesystems || modprobe overlay || die "no overlayfs"
 grep -qw squashfs /proc/filesystems || modprobe squashfs || die "no squashfs"
+KREL=$(uname -r)
+[[ -s /lib/modules/$KREL/modules.dep ]] || die "this system has no /lib/modules/$KREL: the installer's modprobe needs it"
 ! findmnt -rn "$W" >/dev/null || die "$W is mounted already"
 ! [[ -e /dev/mapper/$CRYPT_MAP ]] || die "/dev/mapper/$CRYPT_MAP is open already: an earlier run's? cryptsetup close $CRYPT_MAP"
 
@@ -435,6 +486,7 @@ mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"
 mkdir -p "$W"/{iso,base,extra,upper,work,root,oem}
 R=$W/root
 VG=
+HOOKS_BEGUN=
 HOST_SWAPS=()
 cleanup() {
     set +e
@@ -450,7 +502,7 @@ cleanup() {
     host_swaps_back
     return 0
 }
-trap cleanup EXIT
+trap 'st=$?; ((st == 0)) || [[ -z $HOOKS_BEGUN ]] || evidence; cleanup' EXIT
 
 step "the live root's chroot (filesystem-extra over filesystem, as filesystem.module stacks them)"
 mount -o loop,ro "$ISO" "$W/iso"
@@ -483,12 +535,18 @@ mount -t tmpfs -o mode=0755 run "$R/run"
 if [[ -d /run/udev ]]; then mkdir -p "$R/run/udev"; mount --bind /run/udev "$R/run/udev"; fi
 mount -t tmpfs -o mode=1777 tmp "$R/tmp"
 mkdir -p "$R/tmp/.X11-unix"          # setup_mountpoint binds it into the target
+# The running kernel's modules (the header says why); the mount point is made
+# in the overlay's upper layer, in RAM.
+mkdir -p "$R/usr/lib/modules/$KREL"
+mount --bind "/lib/modules/$KREL" "$R/usr/lib/modules/$KREL"
+mount -o remount,bind,ro "$R/usr/lib/modules/$KREL"
 in_r() {
     chroot "$R" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=C.UTF-8 "$@"
 }
 deepin_sh() {        # deepin_sh SCRIPT: bash in the chroot, the installer's environment and functions loaded
     in_r bash -c "set -e; source $TOOLS/scripts/init_environment.sh >/dev/null; source \$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh; $1"
 }
+in_r modprobe overlay || die "the live root's modprobe doesn't find overlay for the running kernel $KREL: deepin-immutable-mount-root would stop"
 # other_swaps: the swaps off DISK, as this system's lsblk shows them, then as
 # the live root's (the installer's) does.  && keeps a failed lsblk a failure.
 other_swaps() {
@@ -654,12 +712,24 @@ other=$(lsblk -rnpo NAME,FSTYPE | awk '$2 == "swap" { print $1 }' | { grep -vxF 
 if [ -n "$other" ]; then echo "deepin-bootstrap: lsblk shows swap off $BKO_DISK:" $other >&2; exit 1; fi
 EOF
 chmod 755 "$R/run/bko-bin/deepin-installer-parted"
+# Read by every bash the hooks start (BASH_ENV), also in /target, where /run
+# is bound: the jobs run under bash -e, which says nothing about the command
+# it stopped at.  Only for hook_manager.sh and the jobs, by their names.
+cat >"$R/run/bko-hook-env" <<'EOF'
+case $0 in
+*/hook_manager.sh|*.job)
+    bko_err() { echo "BKO-ERR $1 $2:$3: ${4%%$'\n'*}" >&2; }
+    set -E
+    trap 'bko_err $? "${BASH_SOURCE[0]}" $LINENO "$BASH_COMMAND"' ERR ;;
+esac
+EOF
 cat >"$R/run/bko-run-hooks.sh" <<'EOF'
 set -e
 source /usr/share/deepin-installer/tools/scripts/init_environment.sh >/dev/null
 source "$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh"
 mkdir -p /var/log/deepin-installer
 export BKO_DISK=$1 PATH=/run/bko-bin:$PATH
+export BASH_ENV=/run/bko-hook-env
 IFS=';' read -ra steps <<<"$(installer_get DI_HOOKS_LIST)"
 for d in "${steps[@]}"; do
     [ -d "$d" ] || continue
@@ -676,6 +746,7 @@ echo BKO-HOOKS-OK
 EOF
 t0=$(date +%s)
 rc=0
+HOOKS_BEGUN=yes
 in_r bash /run/bko-run-hooks.sh "$DISK" 2>&1 | tee "$W/hooks.log" || rc=$?
 echo "the hooks took $(( $(date +%s) - t0 )) s"
 grep -qx BKO-HOOKS-OK "$W/hooks.log" || die "the installer's hooks didn't finish (exit $rc): $(grep -m1 BKO-HOOK-FAILED "$W/hooks.log" || tail -n 3 "$W/hooks.log")"
@@ -704,6 +775,9 @@ for spec in $(fstab_swaps <"$T/etc/fstab"); do
     esac
     [[ -n $dev ]] && grep -qxF "$(readlink -f "$dev")" <<<"$disk_nodes" || die "the installed fstab's swap $spec isn't on $DISK"
 done
+# Nothing of the rescue's kernel (its modules are bound into the live root).
+traces=$(kernel_traces "$T" "$KREL")
+[[ -z $traces ]] || die "the installed system has traces of the rescue's kernel $KREL: $(echo $traces)"
 # 14_zz_bko_target's file goes (the GUI's install has none), and the
 # rescue's own command line (delete_boot_1's fresh /proc) left no nomodeset.
 rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"

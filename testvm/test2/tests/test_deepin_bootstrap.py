@@ -56,7 +56,7 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
              "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "zram_forget",
              "host_swaps_off", "other_swaps",
-             "host_swaps_back", "fstab_swaps", "has_step", "take_apart", "nvram_entry"]
+             "host_swaps_back", "fstab_swaps", "has_step", "kernel_traces", "evidence", "take_apart", "nvram_entry"]
 
 
 class Base(unittest.TestCase):
@@ -296,9 +296,12 @@ class Settings(Base):
             (tools / "scripts" / "hook_manager.sh").write_text('set -e\n. "$1"\n')
             body = re.search(r"bko-run-hooks\.sh\" <<'EOF'\n(.*?)^EOF$", TEXT, re.M | re.S).group(1)
             self.assertIn("mkdir -p /var/log/deepin-installer\n", body)
+            (Path(d) / "hook-env").write_text(re.search(r"bko-hook-env\" <<'EOF'\n(.*?)^EOF$", TEXT, re.M | re.S).group(1))
+            self.assertIn("export BASH_ENV=/run/bko-hook-env\n", body)
             body = (body.replace("/usr/share/deepin-installer/tools", str(tools))
-                    .replace("/var/log/deepin-installer", f"{d}/log"))
-            r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+                    .replace("/var/log/deepin-installer", f"{d}/log").replace("/run/bko-hook-env", f"{d}/hook-env"))
+            r = subprocess.run([BASH, "-c", body], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               stdin=subprocess.DEVNULL, timeout=60)
             return r.returncode, r.stdout.splitlines()
 
     def test_a_job_that_reads_stdin_skips_none(self):
@@ -314,6 +317,24 @@ class Settings(Base):
         self.assertNotIn("ran b", out)
         self.assertNotIn("BKO-HOOKS-OK", out)
         self.assertTrue(out[-1].startswith("BKO-HOOK-FAILED "), out)
+
+    def test_a_failed_job_says_where(self):
+        rc, out = self.run_hooks({"before_chroot/01_a.job": 'secret=hunter2\nf() {\n    local x=1\n    test "$secret" = "$x"\n'
+                                                            '    echo not reached\n}\nf\n'})
+        self.assertEqual(rc, 1)
+        err = [l for l in out if l.startswith("BKO-ERR ")]
+        self.assertTrue(err, out)
+        self.assertRegex(err[0], r'^BKO-ERR 1 \S+/before_chroot/01_a\.job:\d+: test "\$secret" = "\$x"$')
+        self.assertNotIn("hunter2", "\n".join(out))
+        self.assertNotIn("not reached", out)
+
+    def test_the_error_trap_leaves_the_rest_alone(self):
+        # What the job handles itself, and the scripts it starts.
+        rc, out = self.run_hooks({"before_chroot/01_a.job": "false || true\nif false; then :; fi\nx=$(bash -c 'false; echo out' 2>&1)\n"
+                                                            "echo \"ran $x\"\n"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ran out", out)
+        self.assertFalse([l for l in out if l.startswith("BKO-ERR ")], out)
 
     def test_bko_jobs_fall_where_meant(self):
         # The ISO's installer's job names (x/usr/share/deepin-installer/tools/hooks).
@@ -408,7 +429,7 @@ class Disks(Base):
             self.assertNotEqual(self.sh(f"LS='{clean}' INNER='{clean}'\n{stub}{broken}\nforeign=$(other_swaps) || exit 9")[0], 0, broken)
         self.assertIn('foreign=$(other_swaps) || die', TEXT)
         off, erase = TEXT.index("\nhost_swaps_off /proc/swaps\n"), TEXT.index("\nwipefs -a")
-        self.assertLess(TEXT.index("\ntrap cleanup EXIT\n"), off)
+        self.assertLess(re.search(r"^trap '.*; cleanup' EXIT$", TEXT, re.M).start(), off)
         self.assertLess(off, TEXT.index("lsblk still shows swap off $DISK"))
         self.assertLess(TEXT.index("lsblk still shows swap off $DISK"), erase)
 
@@ -525,6 +546,76 @@ lsblk() {{
         self.assertLess(TEXT.index('chmod 755 "$R/run/bko-bin/deepin-installer-parted"'), TEXT.index("in_r bash /run/bko-run-hooks.sh"))
 
 
+class RescueKernel(Base):
+    """The running kernel is the rescue's: its modules for the installer's
+    modprobe in the live root, and nothing of it in the installed system."""
+    REL = "7.3.0-11-generic"
+
+    def test_modules_are_bound_read_only_and_tried_before_the_erase(self):
+        c = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        order = ["KREL=$(uname -r)\n", "[[ -s /lib/modules/$KREL/modules.dep ]] || die", 'KVER=$(cd "$R/usr/lib/modules"',
+                 'mount --bind "/lib/modules/$KREL" "$R/usr/lib/modules/$KREL"\n',
+                 'mount -o remount,bind,ro "$R/usr/lib/modules/$KREL"\n', "in_r modprobe overlay || die", "wipefs -a"]
+        at = [c.index(o) for o in order]
+        self.assertEqual(at, sorted(at))
+        self.assertNotRegex(c, r"/target/\S*lib/modules/\$KREL")
+
+    def test_traces(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            for p in ("usr/lib/modules/6.18.56-amd64-desktop-rolling", "boot/grub", "ostree/deploy/deepin/deploy/c.0/usr/lib/modules",
+                      "persistent/ostree/data/e.0/checkout/usr/lib/modules"):
+                (t / p).mkdir(parents=True)
+            cfg = t / "boot/grub/grub.cfg"
+            cfg.write_text("linux /vmlinuz-6.18.56-amd64-desktop-rolling root=UUID=x\n")
+            self.assertEqual(self.out(f"kernel_traces {d} {self.REL}"), "")
+            for p in (f"usr/lib/modules/{self.REL}", f"boot/initrd.img-{self.REL}",
+                      f"ostree/deploy/deepin/deploy/c.0/usr/lib/modules/{self.REL}",
+                      f"persistent/ostree/data/e.0/checkout/usr/lib/modules/{self.REL}",
+                      f"persistent/overlay/data/usr/lib/modules/{self.REL}"):
+                (t / p).mkdir(parents=True)
+                self.assertEqual(self.out(f"kernel_traces {d} {self.REL}"), f"{d}/{p}\n")
+                (t / p).rmdir()
+            cfg.write_text(f"linux /vmlinuz-{self.REL} root=UUID=x\n")
+            self.assertEqual(self.out(f"kernel_traces {d} {self.REL}"), f"{cfg}\n")
+
+    def test_traces_stop_the_run(self):
+        self.assertIn('traces=$(kernel_traces "$T" "$KREL")\n[[ -z $traces ]] || die', TEXT)
+
+
+class Evidence(Base):
+    """What a failed run prints before cleanup."""
+
+    def test_no_secret_in_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = Path(d) / "etc/deepin-installer.conf"
+            conf.parent.mkdir()
+            conf.write_text('DI_CRYPT_PASSWORD="c2VjcmV0"\nDI_PASSWORD=hunter2\nDI_ROOT_DEVICE_CONFIG="/dev/vg1/Roota"\n'
+                            'DI_MOUNTS_POINTS="/dev/vg1/Roota=/;/dev/nvme0n1p2=/boot"\n')
+            stubs = "lsblk() { echo lsblk; }\ndf() { :; }\ndmesg() { echo last-message; }\ncat() { :; }\nawk() { :; }\n"
+            rc, out, err = self.sh(f"{stubs}W={d} R={d} DISK=/dev/nvme0n1 CONF=/etc/deepin-installer.conf\nevidence\n")
+        self.assertEqual(rc, 0, err)
+        for want in ("DI_ROOT_DEVICE_CONFIG=", "DI_MOUNTS_POINTS=", "last-message", "== end of what the failed run left"):
+            self.assertIn(want, out)
+        for secret in ("c2VjcmV0", "hunter2", "PASSWORD"):
+            self.assertNotIn(secret, out)
+        self.assertNotRegex(function("evidence"), r"\bps\b|cmdline")
+
+    def test_only_a_failure_after_the_hooks_began_and_before_cleanup(self):
+        trap = re.search(r"^trap '.*' EXIT$", TEXT, re.M).group(0)
+        for begun, code, want in (("yes", 3, "evidence\ncleanup\n"), ("", 3, "cleanup\n"), ("yes", 0, "cleanup\n")):
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nevidence() {{ set +e; echo evidence; }}\ncleanup() {{ echo cleanup; return 0; }}\n"
+                                            f"HOOKS_BEGUN={begun}\n{trap}\nexit {code}"], capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (code, want), r.stderr)
+        self.assertLess(TEXT.index("\nHOOKS_BEGUN=yes\n"), TEXT.index("in_r bash /run/bko-run-hooks.sh"))
+        self.assertGreater(TEXT.index("\nHOOKS_BEGUN=yes\n"), TEXT.index("wipefs -a"))
+
+    def test_the_rehearsal_keeps_the_journal(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertLess(code.index('>"$W/journal-rescue.log"'), code.index("vm_off backotter"))
+        self.assertIn("'$W/console-rescue.log' '$W/journal-rescue.log'\"", code)
+
+
 class TakeApart(Base):
     """take_apart with lsblk, pvs, vgchange and cryptsetup over a fake stack:
     a device closes only while nothing lies on it."""
@@ -621,7 +712,7 @@ class Guards(unittest.TestCase):
                       "isn't filesystem.squashfs then filesystem-extra.squashfs", "live root isn't deepin",
                       "has no deepin-installer", "has no time zone", "kernel in /usr/lib/modules and /boot",
                       "not the ISO this was written for", "copied no oem hook", "the jobs below need before_chroot, ostree and user_config",
-                      "DI_PARTITION_CONFIG is", "DI_APT_SOURCE_DEB is", 'cp "$DEBS"/*.deb', "stacked device"):
+                      "doesn't find overlay for the running kernel", "DI_PARTITION_CONFIG is", "DI_APT_SOURCE_DEB is", 'cp "$DEBS"/*.deb', "stacked device"):
             self.assertLess(c.index(guard), erase, guard)
         self.assertLess(erase, c.index("in_r bash /run/bko-run-hooks.sh"))
 

@@ -30,8 +30,10 @@
 #           in any process's mount namespace, no LUKS mapping or VG left
 #           active, no loop device the stick didn't have before, the
 #           stick's own swap on again, an NVRAM entry for
-#           \EFI\deepin\shimx64.efi, the passphrase in neither log, and the
-#           drive unmounts
+#           \EFI\deepin\shimx64.efi, the passphrase in none of the logs
+#           (bootstrap.log, which after a failed hook also has the mounts and
+#           the disk as they were; the console's; the stick's journal,
+#           journal-rescue.log), and the drive unmounts
 #   deepin  the disk and the drive, from NVRAM, the passphrase typed on the
 #           keyboard (omarchy/type-luks-passphrase.py) until root's SSH
 #           answers with the fixed host key.  Then: the installer's first
@@ -306,11 +308,16 @@ ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/deepin-bootstrap.
 rc=$?
 set -e
 echo "  deepin-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
+# The whole journal of the stick, with the kernel's messages (udev, device
+# mapper, overlayfs, AppArmor): the poweroff below ends it.
+on backotter 'sudo -n journalctl -b -o short-precise --no-pager' >"$W/journal-rescue.log" 2>&1 || true
 grep -E '^the hooks took|^BKO-HOOK-FAILED|^NVRAM:' "$W/bootstrap.log" || true
+if ((rc)); then grep -E '^BKO-ERR ' "$W/bootstrap.log" | tail -n 5 || true; fi
+grep -E '^deepin-bootstrap: ' "$W/bootstrap.log" | tail -n 1 || true
 tail -n 3 "$W/bootstrap.log"
 check "deepin-bootstrap.sh ran to the end" grep -qx BKO-DEEPIN-INSTALL-OK "$W/bootstrap.log"
 check "every hook job ran (BKO-HOOKS-OK)" grep -qx BKO-HOOKS-OK "$W/bootstrap.log"
-check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
+check "the passphrase is in none of the three logs" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log' '$W/journal-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/(luks_crypt|vg)'"
 check "no LUKS mapping or LV is left open" on backotter "! ls /dev/mapper | grep -qE '^(luks_crypt|vg[0-9])'"
 check "no process's mount namespace holds /run/bko-deepin" on backotter "sudo -n sh -c '! grep -qs /run/bko-deepin /proc/[0-9]*/mountinfo'"

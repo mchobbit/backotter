@@ -746,6 +746,30 @@ onto the same disk; `verify-disk`; reboot; `boot-check`; then a second
 round (A_TRY doesn't build up, the entry count holds). Unit tests:
 `testvm/test2/tests/test_bs1_zimaos.py`.
 
+Rehearsal 4 (cinqcent, 2026-12-13; `/bkoscratch/zimaos-restore4`) got as
+far as round 1's `phase2`. It failed after 1 s, with only "Connection closed
+by 127.0.0.1 port 2973". The cause was the rehearsal's single address. The
+driver tries `root@HOST` before every word it runs on the stick
+(`resolve_run` and `run_on_drive` call `on_host`, and `find-rescue` calls
+`net_cidr`). In QEMU, HOST is the stick too. The stick's sshd (OpenSSH
+10.5p1, Ubuntu's defaults) applies `PerSourcePenalties invaliduser:5
+min:15`, and every connection through slirp comes from one source. The
+fifth root try came within a few seconds of the first (find-rescue 1,
+`plan` 2, `phase2` 2). It switched on a penalty of about 18 s, so the next
+login, phase2's `bs1-restore --detach`, was dropped. The same sequence was
+replayed against the stick image's own sshd: the fifth try logged
+"activating ipv4 penalty of 17.712 seconds ... attempted authentication by
+invalid user", and the next login was dropped.
+
+The fix is in the harness only. The ssh shim makes no root login while the
+stick answers at the port: a backotter login that finds
+`/cdrom/.disk/backotter.json` answers for it, with ssh's 255. `bs1_off`
+asks backotter first. The A100 doesn't hit this, because there
+`root@thinkpad.local` never reaches the stick. The stick is named
+`backotter` and runs no mDNS, and ZimaOS's avahi withdraws the name when it
+stops in a clean reboot. Two things would expose it: a `BS1_HOST` given as an address that the
+stick takes over by DHCP (same MAC), or a stale mDNS cache.
+
 Size: about 1,100 lines (bs1-zimaos ~450, driver ~120, tests ~200,
 rehearsal ~250); 2 High build agents and 1 High review; 1-2 QEMU runs of
 about an hour. One A100 round is about 30-40 min, only after the user says

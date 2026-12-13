@@ -178,7 +178,11 @@
 #              grubenv's slot keys (A_TRY doesn't build up) as after round 1.
 #              What QEMU can't be, faked around the driver only: its ssh and
 #              scp go to QEMU's port on 127.0.0.1 (shims in bs1/bin, under
-#              timeout), ZimaOS and the stick alike (BS1_HOST=127.0.0.1); the
+#              timeout), ZimaOS and the stick alike (BS1_HOST=127.0.0.1), so
+#              ssh's shim tries no root login while the stick answers there
+#              (bs1_setup: on the A100 root@thinkpad.local never reaches the
+#              stick, and here each try would count toward its sshd's
+#              invalid-user penalty, which shuts every login out); the
 #              stick's sweep (find-rescue) pings nothing (ping is true) and
 #              reads an ARP table of one line, 127.0.0.1 at the driver's first
 #              MAC (BS1_PREFIX=127.0.0); the keys are the bootstrap's
@@ -1057,7 +1061,38 @@ bs1_setup() {
     # the driver's first MAC).  On the driver's PATH only.
     for real in ssh scp; do
         printf '%s\n' '#!/bin/bash' "# The driver's $real, to QEMU's port $PORT, under timeout (zimaos-restore-qemu.sh, bs1)." \
-            "exec timeout --foreground \"\${BS1_QEMU_SSH_TIMEOUT:-7200}\" $(printf %q "$(type -P "$real")") -o Port=$PORT \"\$@\"" >"$BS1/bin/$real"
+            "real=$(printf %q "$(type -P "$real")") port=$PORT" >"$BS1/bin/$real"
+        [[ $real == scp ]] || cat >>"$BS1/bin/$real" <<'EOF'
+# No root login while the stick answers at the port.  The driver tries
+# root@HOST before each word it runs on the stick (resolve_run and
+# run_on_drive's on_host, find-rescue's net_cidr).  On the A100 those never
+# reach the stick: thinkpad.local isn't its name, and it runs no mDNS.  Here
+# HOST is the stick too, and its sshd (OpenSSH 10.5p1: PerSourcePenalties
+# invaliduser:5 min:15) counts each root try against slirp's one source
+# for every connection: the 5th within a few seconds shut every login out
+# for ~18 s, and phase2's bs1-restore got "Connection closed" (rehearsal 4,
+# 2026-12-13).  Root never gets into the stick (PermitRootLogin no,
+# AllowUsers backotter), so a backotter login that finds the stick's
+# marker answers for it: ssh's 255, as a refused login.  While ZimaOS is
+# up that login fails (no such user; the seed has PerSourcePenalties no)
+# and root's goes ahead.  The destination: the first word that is neither
+# an option nor an option's value.
+i=1
+while ((i <= $#)); do
+    case ${!i} in
+        -[BbcDEeFIiJLlmOoPpQRSWw]) i=$((i + 2)) ;;
+        -*) i=$((i + 1)) ;;
+        *) break ;;
+    esac
+done
+if [[ ${!i-} == root@127.0.0.1 ]] &&
+    timeout 60 "$real" -o Port="$port" "${@:1:i-1}" backotter@127.0.0.1 'test -e /cdrom/.disk/backotter.json' </dev/null >/dev/null 2>&1; then
+    echo "root@127.0.0.1: Permission denied (the rescue stick answers at QEMU's port: no root login tried, zimaos-restore-qemu.sh's shim)" >&2
+    exit 255
+fi
+EOF
+        # shellcheck disable=SC2016
+        echo 'exec timeout --foreground "${BS1_QEMU_SSH_TIMEOUT:-7200}" "$real" -o Port="$port" "$@"' >>"$BS1/bin/$real"
         chmod 755 "$BS1/bin/$real"
     done
     ln -s "$(type -P true)" "$BS1/bin/ping"
@@ -1166,9 +1201,12 @@ bs1_round() {
     echo "  $n: $(head -n 1 "$BS1/entries-round$1.txt") Boot#### entries in the NVRAM"
 }
 # bs1_off: the machine off, whichever system is up; then this QEMU gone.
+# The stick's login first: a root try there counts toward its sshd's
+# invalid-user penalty (bs1_setup's ssh shim), a backotter try on ZimaOS
+# toward nothing (the seed's PerSourcePenalties no).
 bs1_off() {
-    if ON_TIMEOUT=30 on root true 2>/dev/null; then vm_off root 'systemctl poweroff'
-    elif ON_TIMEOUT=30 on backotter true 2>/dev/null; then vm_off backotter 'sync; sudo -n systemctl poweroff'
+    if ON_TIMEOUT=30 on backotter true 2>/dev/null; then vm_off backotter 'sync; sudo -n systemctl poweroff'
+    elif ON_TIMEOUT=30 on root true 2>/dev/null; then vm_off root 'systemctl poweroff'
     fi
     vm_kill
 }

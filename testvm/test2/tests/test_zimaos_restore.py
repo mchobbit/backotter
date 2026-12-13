@@ -752,8 +752,16 @@ class Bs1(unittest.TestCase):
         (k / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAhost root@zimaos-bootstrap-qemu\n")
         fb = Path(d, "real")
         fb.mkdir()
+        # The real ssh and scp: each call logged (FAKE_LOG); the shim's
+        # stick probe answers yes only with FAKE_STICK set (else ZimaOS is up:
+        # no backotter there).
         for n in ("ssh", "scp"):
-            (fb / n).write_text(f'#!/bin/sh\necho "REAL-{n} $*"\n')
+            (fb / n).write_text("#!/bin/sh\n"
+                                f'[ -z "$FAKE_LOG" ] || echo "{n} $*" >>"$FAKE_LOG"\n'
+                                'case " $* " in *" backotter@127.0.0.1 test -e /cdrom/.disk/backotter.json "*)\n'
+                                '    [ -n "$FAKE_STICK" ] || exit 1; exit 0 ;;\n'
+                                'esac\n'
+                                f'echo "REAL-{n} $*"\n')
             (fb / n).chmod(0o755)
         holt = Path(d, "bko-holt")
         holt.write_text("#!/bin/sh\n")
@@ -808,6 +816,56 @@ class Bs1(unittest.TestCase):
             self.assertFalse((b / "tools/rustic-bko").exists())
             for sub in ("state", "tmp"):
                 self.assertTrue((b / sub).is_dir())
+
+    def test_ssh_shim_tries_no_root_login_on_the_stick(self):
+        # Rehearsal 4 (2026-12-13): the driver's root@HOST tries reached the
+        # stick at the shared port; its sshd's invalid-user penalty then shut
+        # phase2's own login out ("Connection closed by 127.0.0.1 port 2973").
+        with tempfile.TemporaryDirectory() as d:
+            b, _ = self.setup_env(d)
+            shim = b / "bin/ssh"
+            log = Path(d, "calls")
+            probe = "ssh -o Port=2973 -o BatchMode=yes -i k backotter@127.0.0.1 test -e /cdrom/.disk/backotter.json"
+
+            def run(*args, stick=False):
+                log.write_text("")
+                env = dict(os.environ, FAKE_LOG=str(log))
+                env.pop("FAKE_STICK", None)
+                if stick:
+                    env["FAKE_STICK"] = "1"
+                r = subprocess.run([str(shim), *args], capture_output=True, text=True, timeout=30, env=env)
+                return r, log.read_text().splitlines()
+
+            # The stick answers: no root login at all, ssh's 255 as a refused login.
+            r, calls = run("-o", "BatchMode=yes", "-i", "k", "root@127.0.0.1", "true", stick=True)
+            self.assertEqual(r.returncode, 255)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("root@127.0.0.1: Permission denied", r.stderr)
+            self.assertIn("no root login tried", r.stderr)
+            # The probe: the driver's options before the destination, not its command.
+            self.assertEqual(calls, [probe])
+            # ZimaOS answers (no backotter there): the probe, then root's own login.
+            r, calls = run("-o", "BatchMode=yes", "-i", "k", "root@127.0.0.1", "cat /proc/sys/kernel/hostname")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(calls, [probe, "ssh -o Port=2973 -o BatchMode=yes -i k root@127.0.0.1 cat /proc/sys/kernel/hostname"])
+            self.assertEqual(r.stdout, "REAL-ssh -o Port=2973 -o BatchMode=yes -i k root@127.0.0.1 cat /proc/sys/kernel/hostname\n")
+            # The stick's own login, and any other: straight through, no probe.
+            for who in ("backotter@127.0.0.1", "root@127.0.0.2"):
+                r, calls = run("-o", "BatchMode=yes", who, "true", stick=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(calls, [f"ssh -o Port=2973 -o BatchMode=yes {who} true"])
+            # A command word that merely reads root@127.0.0.1 isn't the destination.
+            r, calls = run("-o", "BatchMode=yes", "backotter@127.0.0.1", "echo", "root@127.0.0.1", stick=True)
+            self.assertEqual(calls, ["ssh -o Port=2973 -o BatchMode=yes backotter@127.0.0.1 echo root@127.0.0.1"])
+            # scp keeps no such rule (the driver copies to root only while the installed system is up).
+            self.assertNotIn("backotter.json", (b / "bin/scp").read_text())
+            # The shim as written passes shellcheck.
+            if shutil.which("shellcheck"):
+                r = subprocess.run(["shellcheck", "-s", "bash", str(shim)], capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stdout)
+        # The harness's own power-off asks the stick's login first.
+        off = qfn("bs1_off")
+        self.assertLess(off.index("on backotter true"), off.index("on root true"))
 
     def test_net_falls_back_to_the_prefix(self):
         # net_cidr: nothing from ZimaOS (no NIC with one of MACS in QEMU),

@@ -446,7 +446,17 @@ stage3() {
     : >"$r/usr/bin/ping"
 }
 curl() { log curl "$@"; }
-bsdtar() { log bsdtar "$@"; stage3; }
+# bsdtar -tf: ugrd's image listed (STUB_UGRD_FILES, else the key file,
+# cryptsetup and btrfs's module); otherwise the stage3 unpacked.
+bsdtar() {
+    log bsdtar "$@"
+    if [[ $1 == -tf ]]; then
+        printf '%s\n' ${STUB_UGRD_FILES:-etc/cryptsetup-keys.d/cryptroot.key usr/bin/cryptsetup usr/lib/modules/k/kernel/fs/btrfs/btrfs.ko.xz}
+    else stage3; fi
+}
+cryptsetup() { log cryptsetup "$@"; }
+mkfs.ext4() { log mkfs.ext4 "$@"; }
+head() { if [[ $* == "-c 64 /dev/urandom" ]]; then printf 'r4nd0m'; else command head "$@"; fi; }
 tar() { log tar "$@"; stage3; }
 KV=6.18.65-gentoo-dist
 # grub_line PREFIX IMAGE KV CMD: grub.cfg's menuentry for one kernel, as
@@ -459,8 +469,9 @@ grub_args() {
     if grep -q 'subvol=@[[:space:]]' "$r/etc/fstab"; then
         prefix=/@/boot
         [[ -n ${STUB_NO_ROOTFLAGS:-} ]] || cmd="rootflags=subvol=@ $cmd"
-    elif grep -Eq '[[:space:]]/boot[[:space:]]+vfat' "$r/etc/fstab"; then prefix=""
     fi
+    # A /boot of its own (the ESP, or ext4): the paths are its own.
+    if grep -Eq '[[:space:]]/boot[[:space:]]+(vfat|ext4)' "$r/etc/fstab"; then prefix=""; fi
 }
 # kernel [VERSION]: what installkernel makes of gentoo-kernel-bin-VERSION,
 # by its USE (package.use): grub writes grub.cfg, compat leaves it to
@@ -544,13 +555,14 @@ chroot() {
             else
                 echo base
                 if grep -q 'btrfs' "$r/etc/fstab"; then echo btrfs; else echo lvm; fi
-                [[ ! -e $r/etc/crypttab ]] || printf 'crypt\nsystemd\n'
+                [[ ! -e $r/etc/crypttab ]] || echo crypt
                 [[ $STUB_INIT != systemd ]] || echo systemd
             fi
         elif [[ $2 == -f ]]; then cat "$r/etc/crypttab"
         else
             echo "-rw-r--r-- 1 root root 1 Jan  1 00:00 etc/crypttab"
-            echo "-rwxr-xr-x 1 root root 1 Jan  1 00:00 usr/lib/systemd/systemd-cryptsetup"
+            if [[ $STUB_INIT == systemd ]]; then echo "-rwxr-xr-x 1 root root 1 Jan  1 00:00 usr/lib/systemd/systemd-cryptsetup"
+            else echo "-rwxr-xr-x 1 root root 1 Jan  1 00:00 sbin/cryptroot-ask"; fi
             [[ ! -e $r/etc/cryptsetup-keys.d ]] || echo "-r-------- 1 root root 1 Jan  1 00:00 etc/cryptsetup-keys.d/cryptroot.key"
         fi ;;
     grub-install)
@@ -572,7 +584,7 @@ def run_gentoo_sh(text, mode, **stub):
     metal-systemd, metal-openrc:
     what gentoo-bootstrap.sh does).  Returns (exit status, the stand-ins'
     log, {path: text} of every file and link under ROOT_MNT, the output)."""
-    init = "openrc" if mode.endswith(("openrc", "btrfs")) else "systemd"
+    init = "openrc" if mode.endswith(("openrc", "btrfs", "luks", "ugrd")) else "systemd"
     settings = {
         "guest-openrc": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-lvm LUKS_KEY='' GUEST_NAME=gentoo "
                         "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vg0/root HOME_PART=/dev/vg0/home LUKS_PART='' BOOT_PART=''",
@@ -588,6 +600,12 @@ def run_gentoo_sh(text, mode, **stub):
                         "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
         "guest-uki": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-uki LUKS_KEY='' GUEST_NAME=gentoo-uki "
                      "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
+        "guest-luks": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-luks-lvm LUKS_KEY=k3y GUEST_NAME=gentoo-luks "
+                      "ESP_PART=/dev/vda1 BOOT_PART=/dev/vda2 DATA_PART=/dev/vda3 LUKS_PART=/dev/vda4 "
+                      "SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART=/dev/vg0/home",
+        "guest-ugrd": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-luks-btrfs LUKS_KEY=k3y GUEST_NAME=gentoo-ugrd "
+                      "ESP_PART=/dev/vda1 BOOT_PART=/dev/vda2 SWAP_PART=/dev/vda3 LUKS_PART=/dev/vda4 "
+                      "ROOT_PART=/dev/mapper/cryptroot HOME_PART='' DATA_PART=''",
     }[mode]
     if mode.startswith("guest"):
         settings += " SERVER=http://10.0.2.2:1 SERIAL_CMDLINE='console=tty0 console=ttyS0,115200n8' ROOT_PASSWORD_HASH=h"
@@ -629,7 +647,8 @@ class GentooShRun(unittest.TestCase):
         return log, files, out
 
     def test_every_mode_reaches_finish(self):
-        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki"):
+        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki",
+                     "guest-luks", "guest-ugrd"):
             with self.subTest(mode=mode):
                 self.ok(mode)
 
@@ -811,6 +830,76 @@ class GentooShRun(unittest.TestCase):
         self.assertNotIn("etc/kernel/cmdline", files)
         self.assertNotIn("grub", log)
 
+    def test_luks_guest(self):
+        """gentoo-luks (GF6a): OpenRC over LUKS2 by dracut's crypt module
+        without systemd (crypttab's key file in the image, cryptroot-ask,
+        rd.luks.uuid), /boot ext4 outside it, and the second LUKS2 that
+        OpenRC's dmcrypt opens from /etc/conf.d/dmcrypt with a key file on /."""
+        log, files, out = self.ok("guest-luks")
+        self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
+        self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
+        self.assertEqual(files["etc/cryptsetup-keys.d/cryptdata.key"], "r4nd0m")
+        self.assertIn("cryptsetup -q luksFormat --type luks2 --key-file @T/root/etc/cryptsetup-keys.d/cryptdata.key /dev/vda3\n"
+                      "cryptsetup open --key-file @T/root/etc/cryptsetup-keys.d/cryptdata.key /dev/vda3 cryptdata\n"
+                      "mkfs.ext4 -q -F /dev/mapper/cryptdata\n"
+                      "mount -t ext4 --mkdir /dev/mapper/cryptdata @T/root/srv/data\n", log)
+        self.assertEqual(files["etc/crypttab"], "cryptroot\tUUID=uuid-vda4\t/etc/cryptsetup-keys.d/cryptroot.key\tluks,discard\n")
+        self.assertIn("\ntarget=cryptdata\nsource='UUID=uuid-vda3'\nkey='/etc/cryptsetup-keys.d/cryptdata.key'\n",
+                      files["etc/conf.d/dmcrypt"])
+        fstab = files["etc/fstab"]
+        self.assertIn("UUID=uuid-vda2  /boot  ext4  defaults,noatime    0 2\n", fstab)
+        self.assertIn("UUID=uuid-home  /home  xfs   defaults,noatime    0 2\n", fstab)
+        self.assertIn("UUID=uuid-cryptdata  /srv/data  ext4  defaults,noatime  0 2\n", fstab)
+        self.assertIn("UUID=uuid-swap  none   swap  sw                  0 0\n", fstab)
+        self.assertIn("in_gentoo rc-update add lvm boot\nin_gentoo rc-update add dmcrypt boot\n", log)
+        self.assertEqual(files["etc/portage/package.use/gentoo-guest"].splitlines()[0], "sys-kernel/installkernel dracut grub")
+        self.assertIn("in_gentoo emerge --noreplace sys-fs/lvm2 sys-fs/xfsprogs sys-fs/dosfstools sys-boot/grub "
+                      "sys-boot/efibootmgr net-misc/dhcpcd net-dns/avahi sys-kernel/installkernel sys-fs/cryptsetup\n", log)
+        cfg = files["boot/grub/grub.cfg"]
+        self.assertRegex(cfg, r"\tlinux\t/vmlinuz-6\.18\.65-gentoo-dist .* rd\.luks\.uuid=uuid-vda4")
+        self.assertIn('install_items+=" /etc/cryptsetup-keys.d/cryptroot.key "', files["etc/dracut.conf.d/10-backotter-luks.conf"])
+        self.assertNotIn("ugrd", log)
+        self.assertIn("grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram", log)
+
+    def test_luks_guest_refuses_systemds_crypt(self):
+        """Under OpenRC the image has no systemd module, and its crypt is
+        cryptroot-ask's."""
+        rc, _, _, out = self.run_mode("guest-luks", STUB_MODULES="'base lvm crypt systemd'")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("has systemd's module under OpenRC", out)
+        rc, _, _, out = self.run_mode("guest-luks", STUB_MODULES="'base lvm'")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("has no crypt module", out)
+
+    def test_ugrd_guest(self):
+        """gentoo-ugrd (GF7, D6): LUKS2 holding btrfs @ and @home, /boot
+        ext4 outside it, installkernel[ugrd,grub] and ugrd's config.toml
+        (the container's UUID, its key file in the image), no crypttab, no
+        rd.luks, no lvm service; the image read back with bsdtar."""
+        log, files, out = self.ok("guest-ugrd")
+        self.assertIn("mount -t btrfs -o noatime,subvol=@ /dev/mapper/cryptroot @T/root\n", log)
+        self.assertEqual(files["etc/portage/package.use/gentoo-guest"].splitlines()[0], "sys-kernel/installkernel ugrd grub")
+        self.assertIn("in_gentoo emerge --noreplace sys-fs/btrfs-progs sys-fs/cryptsetup sys-fs/dosfstools sys-boot/grub "
+                      "sys-boot/efibootmgr net-misc/dhcpcd net-dns/avahi sys-kernel/installkernel sys-kernel/ugrd\n", log)
+        self.assertEqual(files["etc/ugrd/config.toml"].splitlines()[2:], [
+            "[cryptsetup.cryptroot]", 'uuid = "uuid-vda4"',
+            'key_file = "/etc/cryptsetup-keys.d/cryptroot.key"', "include_key = true"])
+        self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
+        self.assertNotIn("etc/crypttab", files)
+        self.assertNotIn("etc/dracut.conf.d/10-backotter-luks.conf", files)
+        self.assertIn("UUID=uuid-vda2  /boot  ext4  defaults,noatime    0 2\n", files["etc/fstab"])
+        self.assertIn("UUID=uuid-cryptroot  /      btrfs  defaults,noatime,subvol=@      0 0\n", files["etc/fstab"])
+        cfg = files["boot/grub/grub.cfg"]
+        self.assertRegex(cfg, r"\tlinux\t/vmlinuz-6\.18\.65-gentoo-dist .*rootflags=subvol=@")
+        self.assertNotIn("rd.luks", cfg)
+        self.assertNotIn("rc-update add lvm", log)
+        self.assertNotIn("lsinitrd", log)
+        self.assertIn("grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram", log)
+        self.assertIn("bsdtar -tf @T/root/boot/initramfs-6.18.65-gentoo-dist.img\n", log)
+        rc, _, _, out = self.run_mode("guest-ugrd", STUB_UGRD_FILES="'usr/bin/cryptsetup x/btrfs.ko'")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("ugrd's initramfs-6.18.65-gentoo-dist.img has no etc/cryptsetup-keys.d/cryptroot.key", out)
+
     def test_new_layouts_in_common_sh(self):
         """common.sh partitions efi-btrfs, efi-root and efi-uki (the last two
         with the x86-64 root type) and mounts their ESP at /efi."""
@@ -826,11 +915,13 @@ class GentooShRun(unittest.TestCase):
         each taking the stage3 of the rebuild-inputs folder it shares."""
         mb = (TESTVM / "make-bootstrap.sh").read_text()
         for g, layout, stage3 in (("gentoo-btrfs", "efi-btrfs", "openrc"), ("gentoo-sdboot", "efi-root", "systemd"),
-                                  ("gentoo-uki", "efi-uki", "systemd")):
-            fs = "btrfs" if g == "gentoo-btrfs" else "ext4"
+                                  ("gentoo-uki", "efi-uki", "systemd"), ("gentoo-luks", "efi-luks-lvm", "openrc"),
+                                  ("gentoo-ugrd", "efi-luks-btrfs", "openrc")):
+            fs = "btrfs" if g in ("gentoo-btrfs", "gentoo-ugrd") else "ext4"
             self.assertIn(f"    {g}) name={g} root_fs={fs} script=gentoo firmware=uefi layout={layout} DISK_SIZE=20G stage3={stage3}\n", mb)
         ro = (TESTVM / "rebuild-one.sh").read_text()
-        for g, src in (("gentoo-btrfs", "gentoo"), ("gentoo-sdboot", "gentoo-systemd"), ("gentoo-uki", "gentoo-systemd")):
+        for g, src in (("gentoo-btrfs", "gentoo"), ("gentoo-sdboot", "gentoo-systemd"), ("gentoo-uki", "gentoo-systemd"),
+                       ("gentoo-luks", "gentoo"), ("gentoo-ugrd", "gentoo")):
             self.assertIn(f'{g}) cmd=(asm $T/make-bootstrap.sh {g} "$W") ;;', ro)
             r = subprocess.run([BASH, str(TESTVM / "rebuild-one.sh"), "--inputs", g], capture_output=True, text=True)
             self.assertEqual(r.stdout.split("\n")[:2], [f"own {g}", f"own {src}"], r.stdout + r.stderr)

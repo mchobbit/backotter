@@ -20,8 +20,8 @@ ARCH='@ARCH@'                          # amd64 (the live system Arch's), or arm6
 SERIAL_TTY='@SERIAL_TTY@'              # ttyS0, or virt's PL011 ttyAMA0
 ROOT_FS='@ROOT_FS@'                    # what make-bootstrap.sh chose for /
 FIRMWARE='@FIRMWARE@'                  # bios (MBR) or uefi (GPT, ESP as /boot)
-LAYOUT='@LAYOUT@'                      # classic, or uefi, lvm, luks (UEFI, ESP at /boot/efi), luks-esp, efi-lvm, efi-btrfs, efi-root, efi-uki, swap-root: below
-LUKS_KEY='@LUKS_KEY@'                  # luks, luks-esp: the key file's contents (no newline)
+LAYOUT='@LAYOUT@'                      # classic, or uefi, lvm, luks (UEFI, ESP at /boot/efi), luks-esp, efi-lvm, efi-btrfs, efi-root, efi-uki, efi-luks-lvm, efi-luks-btrfs, swap-root: below
+LUKS_KEY='@LUKS_KEY@'                  # luks, luks-esp, efi-luks-*: the key file's contents (no newline)
 GUEST_NAME='@HOSTNAME@'
 ROOT_PASSWORD='@ROOT_PASSWORD@'
 ROOT_PASSWORD_HASH='@ROOT_PASSWORD_HASH@'
@@ -69,9 +69,22 @@ fi
 #         it, as gentoo-uki's generic UKI, with no root= of its own, needs);
 #         two names for one disk, by which bootstrap/gentoo.sh tells the
 #         two guests apart
+# and OpenRC's LUKS2 ones (gentoo-finish.md GF6a, GF7), the ESP at /efi
+# and a /boot of their own outside LUKS (GRUB reads no LUKS2 by a key
+# file), LUKS2 opened as cryptroot with LUKS_KEY:
+#   efi-luks-lvm  (gentoo-luks) an ESP of 1 GiB (ESP_PART), /boot 1 GiB
+#         ext4 (BOOT_PART), a second LUKS2 of 1 GiB (DATA_PART, made and
+#         opened by bootstrap/gentoo.sh with a key of its own: OpenRC's
+#         dmcrypt opens it), then LUKS2 for the rest holding vg0's PV: LVs
+#         root (10 GiB, ROOT_FS), home (3 GiB, XFS at /home: HOME_PART)
+#         and swap (1 GiB), the other extents (~3 GiB) free
+#   efi-luks-btrfs  (gentoo-ugrd) an ESP of 1 GiB, /boot 1 GiB ext4, a
+#         swap partition (2 GiB), then LUKS2 for the rest holding one
+#         btrfs (ROOT_PART, ROOT_FS btrfs), whose subvolumes @ (/) and
+#         @home bootstrap/gentoo.sh makes and mounts
 # and Slackware's setup's plainest BIOS disk, no /boot partition:
 #   swap-root  MBR, swap (2 GiB), then / (bootable) for the rest
-BOOT_PART="" ESP_PART="" LUKS_PART="" VG="" HOME_PART=""
+BOOT_PART="" ESP_PART="" LUKS_PART="" VG="" HOME_PART="" DATA_PART=""
 wipefs -q -a "$DISK"
 case $LAYOUT in
 classic)
@@ -140,6 +153,44 @@ EOF
     udevadm settle
     ESP_PART=${DISK}1 SWAP_PART=${DISK}2 ROOT_PART=${DISK}3
     ;;
+efi-luks-lvm|efi-luks-btrfs)
+    if [[ $LAYOUT == efi-luks-lvm ]]; then
+        sfdisk -q "$DISK" <<'EOF'
+label: gpt
+size=1GiB, type=uefi
+size=1GiB, type=linux
+size=1GiB, type=linux
+type=linux
+EOF
+        udevadm settle
+        ESP_PART=${DISK}1 BOOT_PART=${DISK}2 DATA_PART=${DISK}3 LUKS_PART=${DISK}4
+    else
+        sfdisk -q "$DISK" <<'EOF'
+label: gpt
+size=1GiB, type=uefi
+size=1GiB, type=linux
+size=2GiB, type=swap
+type=linux
+EOF
+        udevadm settle
+        ESP_PART=${DISK}1 BOOT_PART=${DISK}2 SWAP_PART=${DISK}3 LUKS_PART=${DISK}4
+    fi
+    [[ -n $LUKS_KEY ]] || { echo "LAYOUT=$LAYOUT without LUKS_KEY"; false; }
+    printf '%s' "$LUKS_KEY" | cryptsetup -q luksFormat --type luks2 --key-file - "$LUKS_PART"
+    printf '%s' "$LUKS_KEY" | cryptsetup open --key-file - "$LUKS_PART" cryptroot
+    if [[ $LAYOUT == efi-luks-lvm ]]; then
+        VG=vg0
+        pvcreate -q -y /dev/mapper/cryptroot
+        vgcreate -q -y "$VG" /dev/mapper/cryptroot
+        lvcreate -q -y -L 10G -n root "$VG"
+        lvcreate -q -y -L 3G -n home "$VG"
+        lvcreate -q -y -L 1G -n swap "$VG"
+        udevadm settle
+        ROOT_PART=/dev/$VG/root HOME_PART=/dev/$VG/home SWAP_PART=/dev/$VG/swap
+    else
+        ROOT_PART=/dev/mapper/cryptroot
+    fi
+    ;;
 lvm|luks|luks-esp)
     if [[ $LAYOUT == lvm ]]; then
         sfdisk -q "$DISK" <<'EOF'
@@ -203,9 +254,20 @@ mkfs_root() {
 # mount_boot: /boot (and the ESP at /boot/efi), once / is mounted at /mnt.
 # efi-lvm: the ESP at /efi, and /home (XFS) too.  efi-btrfs, efi-root,
 # efi-uki: the ESP at /efi (efi-btrfs's /home is a subvolume, mounted with @).
+# efi-luks-lvm, efi-luks-btrfs: /boot (ext4), the ESP at /efi, and
+# efi-luks-lvm's /home (XFS).
 mount_boot() {
     if [[ $LAYOUT == swap-root ]]; then
         :
+    elif [[ $LAYOUT == efi-luks-lvm || $LAYOUT == efi-luks-btrfs ]]; then
+        mkfs.ext4 -q -F "$BOOT_PART"
+        mount -t ext4 --mkdir "$BOOT_PART" /mnt/boot
+        mkfs.fat -F 32 -n EFI "$ESP_PART" >/dev/null
+        mount -t vfat --mkdir "$ESP_PART" /mnt/efi
+        if [[ -n $HOME_PART ]]; then
+            mkfs.xfs -q -f "$HOME_PART"
+            mount -t xfs --mkdir "$HOME_PART" /mnt/home
+        fi
     elif [[ $LAYOUT == efi-lvm ]]; then
         mkfs.fat -F 32 -n EFI "$ESP_PART" >/dev/null
         mount -t vfat --mkdir "$ESP_PART" /mnt/efi
@@ -252,6 +314,8 @@ finish() {
     umount -R /mnt
     if [[ -n $VG ]]; then vgchange -q -a n "$VG" >/dev/null; fi
     if [[ -n $LUKS_PART ]]; then cryptsetup close cryptroot; fi
+    # efi-luks-lvm's second LUKS2, which bootstrap/gentoo.sh opened.
+    if [[ -n $DATA_PART ]]; then cryptsetup close cryptdata; fi
     sync
     echo "BACKOTTER-INSTALL-OK"
     poweroff

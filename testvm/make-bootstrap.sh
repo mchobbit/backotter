@@ -24,6 +24,8 @@
 #   gentoo-btrfs  gentoo-btrfs    btrfs      gentoo's, / and /home btrfs subvolumes, two kernels (below)
 #   gentoo-sdboot gentoo-sdboot   ext4       gentoo-systemd's stage3, systemd-boot, the bls layout (below)
 #   gentoo-uki    gentoo-uki      ext4       gentoo-sdboot's install, the prebuilt generic UKI (below)
+#   gentoo-luks   gentoo-luks     ext4       gentoo's stage3, / on LVM on LUKS2 by dracut without systemd, dmcrypt (below)
+#   gentoo-ugrd   gentoo-ugrd     btrfs      gentoo's stage3, LUKS2 holding btrfs @ and @home, ugrd (below)
 #   artix-dinit   artix-dinit     JFS        Artix's repositories (dinit)
 #   artix-s6      artix-s6        ext4       Artix's repositories (s6)
 #   nixos         nixos2605       bcachefs   NixOS 26.05's nixpkgs
@@ -74,7 +76,8 @@
 #   vm-run-options        (UEFI guests) --uefi --no-secure-boot, for vm-run
 #   portage-tree.json     (the gentoo* guests) the stage3's date and the tree's
 #                         metadata/timestamp.chk
-#   luks-keyfile          (alpine-luks, chimera-uefi, gentoo-systemd) the
+#   luks-keyfile          (alpine-luks, chimera-uefi, gentoo-systemd,
+#                         gentoo-luks, gentoo-ugrd) the
 #                         key that unlocks / (mode 600, no newline), as the
 #                         guest's /crypto_keyfile.bin (Alpine) or
 #                         /etc/cryptsetup-keys.d/cryptroot.key (Chimera,
@@ -118,6 +121,14 @@
 # gentoo-uki (efi-uki) the same with the prebuilt generic UKI in the ESP's
 # EFI/Linux.  gentoo-btrfs takes gentoo's stage3, the others
 # gentoo-systemd's (rebuild-one.sh: their rebuild-inputs folders).
+# OpenRC over LUKS2 (GF6a, GF7), gentoo's stage3, 20 GiB, a 1 GiB ESP at
+# /efi and /boot (1 GiB ext4) outside LUKS: gentoo-luks (LAYOUT
+# efi-luks-lvm) a second LUKS2 of 1 GiB that OpenRC's dmcrypt opens, then
+# LUKS2 holding vg0 (root 10 GiB ext4, home 3 GiB XFS, swap 1 GiB), opened
+# by dracut's crypt module without systemd with the key file in its
+# initramfs; gentoo-ugrd (efi-luks-btrfs) 2 GiB swap, then LUKS2 holding
+# btrfs @ and @home, opened by ugrd's initramfs (installkernel[ugrd,grub])
+# with the key file its config.toml puts in it.
 # bootstrap/common.sh partitions the disk; bootstrap/DISTRO.sh installs.
 # Run it with vm-run, and look inside it while it's off with vm-mount.
 #
@@ -202,7 +213,7 @@ die() { echo "make-bootstrap: $*" >&2; exit 1; }
 
 arch=amd64
 if [[ ${1:-} == --arch ]]; then arch=${2:-}; shift 2 || die "--arch takes amd64 or arm64"; fi
-[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|alpine325|void|chimera|chimera-uefi|gentoo|gentoo-systemd|gentoo-btrfs|gentoo-sdboot|gentoo-uki|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
+[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|alpine325|void|chimera|chimera-uefi|gentoo|gentoo-systemd|gentoo-btrfs|gentoo-sdboot|gentoo-uki|gentoo-luks|gentoo-ugrd|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
 distro=$1
 case $arch in
     amd64) ;;
@@ -241,6 +252,11 @@ case $distro in
         extra=(GENTOO_INIT=systemd) ;;
     gentoo-uki) name=gentoo-uki root_fs=ext4 script=gentoo firmware=uefi layout=efi-uki DISK_SIZE=20G stage3=systemd
         extra=(GENTOO_INIT=systemd) ;;
+    # 20G: 3 GiB of partitions outside LUKS, and gentoo's vg0 in the rest.
+    gentoo-luks) name=gentoo-luks root_fs=ext4 script=gentoo firmware=uefi layout=efi-luks-lvm DISK_SIZE=20G stage3=openrc
+        extra=(GENTOO_INIT=openrc) ;;
+    gentoo-ugrd) name=gentoo-ugrd root_fs=btrfs script=gentoo firmware=uefi layout=efi-luks-btrfs DISK_SIZE=20G stage3=openrc
+        extra=(GENTOO_INIT=openrc) ;;
     artix-dinit) name=artix-dinit root_fs=jfs script=artix extra=(INIT=dinit) ;;
     artix-s6) name=artix-s6 root_fs=ext4 script=artix extra=(INIT=s6) ;;
     nixos) name=nixos2605 root_fs=bcachefs iso_release=$ARCH_ISO_LINUX_6_12
@@ -475,7 +491,7 @@ hash=$(printf '%s' "$password" | openssl passwd -6 -stdin)
 # The LUKS key: printable, and without a newline, so the same bytes unlock it
 # from the guest's key file, from this one (vm-mount --key) and typed.
 luks_key=""
-if [[ $layout == luks || $layout == luks-esp ]]; then
+if [[ $layout == luks || $layout == luks-esp || $layout == efi-luks-* ]]; then
     luks_key=$(openssl rand -base64 32 | tr -d '\n')
     printf '%s' "$luks_key" >luks-keyfile
 fi

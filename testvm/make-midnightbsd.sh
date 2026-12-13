@@ -32,8 +32,10 @@
 # makes in place of freebsd-*): the boot partition (first on zfs; on ufs the
 # installer puts it second, after swap), swap (2 GB), / (ROOT_FS, the rest;
 # ufs with TRIM on, or zfs: pool "zroot" with boot environments), 2 CPUs,
-# 2 GB RAM, the base system with DHCP and sshd and nothing else (no mports);
-# see midnightbsd/installerconfig.  Its console is serial and screen both.
+# 2 GB RAM, the base system with DHCP and sshd and nothing else (no mports),
+# MidnightBSD's default firewall (ipfw, firewall_type DESKTOP, which lets
+# ssh in) and its first-boot questions skipped; see
+# midnightbsd/installerconfig.  Its console is serial and screen both.
 # Its package manager is mport(8).  Run it with vm-run (and vm-run-options).
 # vm-mount can't open it: Linux can't write UFS, and the ZFS pool would have
 # to be imported on this host.

@@ -76,6 +76,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   A controller machine needs no access to Bigfoot. Exception (user, 2026-12-08):
   Bigfoot itself may be the second controller (`linux-og`). As a controller it
   only drives the farm over ssh; the rules above still hold for it.
+  Exception (user, 2026-12-13): the ZFS dataset `DantePool/backotter-backshots`
+  (`/media/DantePool/backotter-backshots`, owner m) is BackShot1's network
+  backup store, for runs where mybig512 is too small or its XFS unusable.
+  Use only that dataset; never touch DantePool's other datasets.
 - Choubox also holds the user's own projects; never touch anything of theirs.
 - Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
   or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in

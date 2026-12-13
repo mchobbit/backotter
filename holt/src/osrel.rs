@@ -263,6 +263,14 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // VERSION_ID="10.3", by the major; never by ID_LIKE.  Load picks those
     // tools by the target's files, as for Rocky.
     ("almalinux", "10", "AlmaLinux 10"),
+    // CentOS Stream 10 (ID="centos", ID_LIKE="rhel fedora", VERSION_ID="10"):
+    // the EL10 base again, Anaconda's "Standard Partition" install (XFS on
+    // three LUKS2 partitions, /, /home and swap, no LVM), shim with
+    // EFI/centos, grub2-mkconfig with BLS entries, dracut, SELinux enforcing
+    // (docs/design/centos.md).  Never by ID_LIKE, and not CentOS Linux 8 or
+    // Stream 9 (their older tools).  Load picks those tools by the target's
+    // files, as for Rocky and AlmaLinux.
+    ("centos", "10", "CentOS Stream 10"),
     // Mageia 10 (DrakX's installer): urpmi and rpm, dracut writing
     // /boot/initrd-K.img, GRUB 2 in /boot/grub2 without shim
     // (docs/design/mageia.md).  VERSION_ID="10", by the major; not 9 (EOL,
@@ -596,7 +604,10 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        assert!(e.contains("Debian 13, Linux Mint 22, Ubuntu 24.04, Ubuntu 26.04, Zorin OS 18, KDE neon, elementary OS 8, Arch Linux, Fedora 44, Fedora 45, Ultramarine 45, Nobara 44, Alpine Linux 3, Artix Linux, AerynOS, Solus 4, Debian 12, Devuan 6, Pop!_OS 24.04, Vanilla OS 3, CachyOS, Void Linux, NixOS 26.05, Guix System, openSUSE Tumbleweed, openSUSE MicroOS, Aeon, openSUSE Leap 16, Rocky Linux 10, AlmaLinux 10, Mageia 10, PCLinuxOS, Qubes OS 4.3, Omarchy, KaOS, EndeavourOS, Manjaro, BigLinux, Garuda Linux, Slackware 15, Chimera Linux, Gentoo Linux, Bazzite 44, PikaOS 4, AnduinOS 2, Kali Linux, KDE Linux, SteamOS 3, GNOME OS 51, FreeBSD 14, FreeBSD 15, HardenedBSD 15, GhostBSD 26, NetBSD 11, AlpineBSD 1, OpenBSD 8, DragonFly 6, Haiku, OmniOS, OpenIndiana, Redox, Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or EasyOS 7.5"), "{e}");
+        // Every row's name, in the table's order: the message is
+        // supported_names() whole (each OS's own test checks its row).
+        assert!(e.contains(&format!("supports only {} for now", supported_names())), "{e}");
+        assert!(SUPPORTED.iter().all(|r| e.contains(r.2)), "{e}");
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1390,7 +1401,7 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&o)).is_ok());
         // Every 10.x point release, by the major.
         assert!(supported("almalinux", "10.0") && supported("almalinux", "10.4"));
-        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, Mageia 10, "));
+        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, "));
         // Not 9 (its older tools) nor an 11 until a guest shows it.
         for v in ["9.7", "11.0"] {
             let e = check_supported(Some(&parse(
@@ -1403,8 +1414,9 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // Never by ID_LIKE: another ID with the same ID_LIKE isn't AlmaLinux,
-        // and CentOS Stream 10 isn't taken by the EL10 rows.
+        // Never by ID_LIKE: another ID with the same ID_LIKE isn't AlmaLinux.
+        // CentOS Stream 10 is supported by its own row (ID=centos, centos10
+        // below), not by the EL10 rows: only that row takes it.
         assert!(
             check_supported(Some(&parse(
                 "ID=\"alma\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"10\"\n"
@@ -1415,8 +1427,55 @@ pub(crate) mod tests {
             check_supported(Some(&parse(
                 "ID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\n"
             )))
-            .is_err()
+            .is_ok()
         );
+        assert_eq!(SUPPORTED.iter().filter(|r| r.0 == "centos").count(), 1);
+    }
+
+    /// CentOS Stream 10's /etc/os-release, as centos-stream-release ships
+    /// it (docs/design/centos.md; the rehearsal's boot 2 read ID and
+    /// VERSION_ID): VERSION_ID is "10" alone, a stream with no point
+    /// releases.
+    const CENTOS10: &str = "NAME=\"CentOS Stream\"\nVERSION=\"10 (Coughlan)\"\nRELEASE_TYPE=development\nID=\"centos\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\nPLATFORM_ID=\"platform:el10\"\nPRETTY_NAME=\"CentOS Stream 10 (Coughlan)\"\nANSI_COLOR=\"0;31\"\nLOGO=\"fedora-logo-icon\"\nCPE_NAME=\"cpe:/o:centos:centos:10\"\nHOME_URL=\"https://centos.org/\"\nVENDOR_NAME=\"CentOS\"\nVENDOR_URL=\"https://centos.org/\"\nBUG_REPORT_URL=\"https://issues.redhat.com/\"\nREDHAT_SUPPORT_PRODUCT=\"Red Hat Enterprise Linux 10\"\nREDHAT_SUPPORT_PRODUCT_VERSION=\"CentOS Stream\"\n";
+
+    #[test]
+    fn centos10() {
+        let o = parse(CENTOS10);
+        assert_eq!(
+            (o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE"), o.get("NAME")),
+            (Some("centos"), Some("10"), Some("rhel fedora"), Some("CentOS Stream"))
+        );
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("centos", "10"));
+        // Its own row, by its ID (membership, not the table's order).
+        assert!(
+            SUPPORTED
+                .iter()
+                .any(|r| *r == ("centos", "10", "CentOS Stream 10"))
+        );
+        assert!(supported_names().contains("CentOS Stream 10"));
+        // Not CentOS Linux 7 or 8, nor Stream 9 (their older tools), nor an
+        // 11 until a guest shows it.
+        for v in ["7", "8", "9", "11"] {
+            let e = check_supported(Some(&parse(
+                &CENTOS10.replace("VERSION_ID=\"10\"", &format!("VERSION_ID=\"{v}\"")),
+            )))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=centos, VERSION_ID={v})"))
+                    && e.contains("CentOS Stream 10"),
+                "{e}"
+            );
+        }
+        // Never by ID_LIKE: RHEL (ID=rhel, ID_LIKE="centos fedora") and
+        // another EL10 rebuild that names centos in its ID_LIKE aren't it.
+        for t in [
+            "ID=\"rhel\"\nID_LIKE=\"centos fedora\"\nVERSION_ID=\"10.1\"\n",
+            "ID=\"circle\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"10\"\n",
+            "ID=\"centos-stream\"\nID_LIKE=\"rhel fedora\"\nVERSION_ID=\"10\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
     }
 
     /// Mageia 10's /etc/os-release (the mageia10 guest, docs/design/mageia.md,
@@ -1431,7 +1490,7 @@ pub(crate) mod tests {
             (Some("mageia"), Some("10"), Some("mandriva fedora"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().contains("Rocky Linux 10, AlmaLinux 10, Mageia 10, "));
+        assert!(supported_names().contains(", Mageia 10, "));
         // 9 (EOL) and an 11 are refused by their own VERSION_ID.
         for v in ["9", "11"] {
             let e = check_supported(Some(&parse(

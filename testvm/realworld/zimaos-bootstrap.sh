@@ -314,8 +314,10 @@ EOF
 
 # hide_drive_dropin UNIT: the drop-in of one of the automounter's two units.
 # A failed ExecStartPre fails the start.  The first is a oneshot, with no time
-# limit; the other's is 60 s (the image's DefaultTimeoutStartSec), which the
-# helper's own up to 60 s would use up.
+# limit; the other's is 60 s (the image's DefaultTimeoutStartSec), and the
+# helper can take 80 s.  The other has Restart=always, and zimaos.target, which
+# mark-good needs, Requires it: RestartMode=direct, or the first failed start
+# fails the target for the whole boot, though the next start is good.
 hide_drive_dropin() {
     cat <<'EOF'
 # BackShot1 (zimaos-bootstrap.sh): not before the backup drive's partition is
@@ -323,7 +325,7 @@ hide_drive_dropin() {
 [Service]
 ExecStartPre=/etc/backshot1/zimaos-hide-drive start
 EOF
-    [[ $1 != zimaos-local-storage.service ]] || echo TimeoutStartSec=120
+    [[ $1 != zimaos-local-storage.service ]] || printf '%s\n' TimeoutStartSec=120 RestartMode=direct
 }
 
 # hide_drive_helper: backshot1/zimaos-hide-drive, which the rule and the
@@ -343,6 +345,8 @@ PATH=/usr/sbin:/usr/bin
 SYS=/sys UPTIME=/proc/uptime
 SEEN=/run/bs1-drive-hidden      # a line for each partition taken away
 UP=30                           # start waits for the stick until then (s)
+TRIES=5                         # start's, a second apart: one bad read of a
+                                # USB stick isn't the end
 
 say() { echo "zimaos-hide-drive: $*"; logger -t bs1-hide-drive -- "$*" 2>/dev/null; }
 
@@ -398,8 +402,14 @@ start)
     udevadm settle --timeout=20 || say "udevadm settle timed out; going on"
     # A stick that the kernel finds only after the service has started would
     # be a race between the rule and the service.
+    failed=0
     while :; do
-        hide_all || { say "zimaos-local-storage doesn't start: it would mount the backup drive"; exit 1; }
+        if ! hide_all; then
+            failed=$((failed + 1))
+            [[ $failed -lt $TRIES ]] || { say "zimaos-local-storage doesn't start: it could mount the backup drive"; exit 1; }
+            sleep 1
+            continue
+        fi
         read -r up _ <"$UPTIME"
         [[ ! -s $SEEN && ${up%%.*} -lt $UP ]] || exit 0
         sleep 1

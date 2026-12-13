@@ -1386,14 +1386,22 @@ EOS
 # g3_readd: partition 4 brought back by hand, twice: the seed's rule must take
 # it away again, and the automounter, which sees the kernel's events too, must
 # not have mounted it, then or in the next 30 s.  partx -a must really have
-# brought it back (the helper counts once more); partprobe may not have.
+# brought it back (the helper counts once more); partprobe may not have, and
+# then says nothing about the rule.
 g3_readd() {
-    local how f
+    local how f back
     for how in partx partprobe; do
         f=$BS1/g3-readd-$how.txt
         on root "sh -s -- $STICK_SERIAL $how" <<<"$G3_READD" >"$f" 2>&1 || true
-        check "g3: $how brings partition 4 back, and the seed takes it away again ($(paste -sd ' ' "$f"))" \
-            bash -c 'grep -qx GONE "$1" && { [[ $2 == partprobe ]] || { grep -qx "EXIT 0" "$1" && awk "/^HIDDEN /{ if (\$2 + 0 > 0 && \$3 + 0 > \$2 + 0) ok = 1 } END { exit !ok }" "$1"; }; }' bash "$f" "$how"
+        back=no
+        ! awk '/^HIDDEN / && $2 + 0 > 0 && $3 + 0 > $2 + 0 { ok = 1 } END { exit !ok }' "$f" || back=yes
+        if [[ $how == partprobe && $back == no ]]; then
+            echo "    recorded only: partprobe gave the seed's rule no partition 4 to take away ($(paste -sd ' ' "$f")): this says nothing about the rule"
+            check "g3: partition 4 isn't in the kernel after partprobe" grep -qx GONE "$f"
+        else
+            check "g3: $how brings partition 4 back, and the seed takes it away again ($(paste -sd ' ' "$f"))" \
+                bash -c 'grep -qx GONE "$1" && [[ $3 == yes ]] && { [[ $2 == partprobe ]] || grep -qx "EXIT 0" "$1"; }' bash "$f" "$how" "$back"
+        fi
         f=$BS1/g3-mounts-readd-$how.txt
         : >"$f"
         for _ in 1 2 3 4 5 6; do

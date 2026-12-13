@@ -242,8 +242,16 @@ the BLKPG ioctl). The stick's table on disk is never written.
   itself (`blkid -p`) and removes a `bs1-*` one. If none has been hidden yet, it
   looks again until the machine has been up 30 s: a stick the kernel finds only
   after the service has started would be a race. If it can't remove or read a
-  partition it exits 1, and the unit doesn't start. `zimaos-local-storage`
-  gets `TimeoutStartSec=120` for this (the image's default is 60 s).
+  partition in five tries, a second apart, it exits 1, and the unit doesn't
+  start. `zimaos-local-storage` gets `TimeoutStartSec=120` for this (the image's
+  default is 60 s).
+- `zimaos-local-storage` also gets `RestartMode=direct`. The image's unit has
+  `Restart=always`, and `zimaos.target` Requires it. In the default mode one
+  failed start fails the target, and with it mark-good (`zimaos-last.service`),
+  for the whole boot, even if the next start 0.1 s later is good. With `direct`
+  they wait for the good one (tried with systemd 257 on stand-in units, not on
+  ZimaOS). While no start is good, slot A isn't marked good, and the third such
+  boot is followed by the rescue shell ("Updates", below): stop, don't restart.
 
 A partition that comes back (a re-read of the table, the stick pulled and
 plugged in) gets the same event and goes again. **There the rule races the
@@ -856,9 +864,10 @@ REST server, and its stick starts first. What that changed:
   drive", above), and `drive-guard` checks it: a word of `bs1-zimaos` and the
   driver, also part of `live` and `boot-check`. Once `zimaos-local-storage` has
   been active for 60 s the partition must be in the stick's own table, not in
-  the kernel, mounted nowhere, and never mounted by this boot's kernel. Without
-  `STICK_SWITCH` a drive that is there and not mounted, or not there, passes
-  too (README.md, "The drive and ZimaOS"). Rehearsal 5's records have the automounter's mounts in all five
+  the kernel, mounted nowhere, and never mounted by this boot's kernel. The same
+  holds on a100 and x13, but there the stick may be unplugged; a USB drive of
+  its own (mybig512) passes when it is there and not mounted (README.md, "The
+  drive and ZimaOS"). Rehearsal 5's records have the automounter's mounts in all five
   boots by the end of startup, about 15 s after the kernel's start. If
   something has it, the guard names the mounts, unmounts them and stops all
   the same: a service of ZimaOS's could have read the keys. It also counts a
@@ -1024,8 +1033,9 @@ $D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
 - `drive-guard` fails, at any boot. If it names a mount, the hiding didn't
   hold, and the drive's keys and passwords count as read. If it says the
   kernel has the partition, or the stick isn't found, or the storage service
-  isn't active, look at `journalctl -b -t bs1-hide-drive` on ZimaOS, and change
-  nothing;
+  isn't active, look at `journalctl -b -t bs1-hide-drive` on ZimaOS, change
+  nothing, and don't restart ZimaOS: with that service down the boot isn't
+  marked good, and after three of them GRUB starts the rescue shell, without SSH;
 - the controller has no whole copy of the run, and `save-run` on the stick
   fails too;
 - the disk isn't `sda` with that serial, or the image's hash differs;

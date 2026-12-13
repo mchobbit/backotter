@@ -2225,8 +2225,12 @@ runs' passwords. Its setting for this, `USBAutoMount=False`, has no effect
   partition 4 as before.
 - The automounter's two units do the same before they start
   (`/etc/backshot1/zimaos-hide-drive start`). They don't start at all if the
-  partition can't be taken away. ZimaOS then has no storage service, and slot
-  A may not be marked good.
+  partition can't be taken away, or a USB partition can't be read, five tries
+  running. systemd starts the main one again and again. While it is down,
+  ZimaOS has no storage service and **slot A isn't marked good**. Every such
+  boot counts, and after three GRUB starts slot A's rescue shell: console only,
+  no SSH. So don't restart ZimaOS to see if it goes away. Stop, and read
+  `journalctl -b -t bs1-hide-drive`.
 - The stick's other partitions stay, and ZimaOS mounts them, read-write.
   `bs1-to-stick` needs the ESP and `BACKOTTER`.
 
@@ -2235,15 +2239,15 @@ The helper logs to the journal (`journalctl -t bs1-hide-drive`) and counts in
 service that reads the whole disk by itself (`/dev/sdb`). Leave ZimaOS's web
 page alone during a run, and don't re-read the stick's table there (`partprobe`,
 pulling the stick and plugging it in): the rule hides the partition again, but
-the automounter sees it at the same moment.
+the automounter sees the same event.
 
     backshot1 drive-guard
 
 checks it, on ZimaOS, once the automounter's service has been active for 60 s
 (in all five recorded boots of a rehearsal with nothing hidden, its mounts
 were there by the end of startup, about 15 s after the kernel's start). It
-waits up to 6 minutes for that. Where the drive is always plugged in
-(`STICK_SWITCH=yes`, g3) it passes only when all of this is so:
+waits up to 6 minutes for that. Where the drive is the stick's own partition 4
+(a label `bs1-*`: a100, x13 and g3) it passes only when all of this is so:
 
 - the stick is there, and its own table, read from the disk, has the partition
   labelled `BACKUP_LABEL`;
@@ -2253,14 +2257,21 @@ waits up to 6 minutes for that. Where the drive is always plugged in
   system's UUID (a log without even ZimaOS's own ext4 mounts is a failure).
 
 It then says "the drive bs1-g3 is hidden". A partition that the kernel has is a
-failure there even if nothing has it mounted, and so is one that isn't found. On
-the other testbeds, where the stick or a separate USB drive may be unplugged,
-it also passes when the drive is there and not mounted ("nothing has the drive
-... mounted": the rule hides only partitions labelled `bs1-*`, not a whole
-disk or another label), and when it isn't there at all.
+failure even if nothing has it mounted. Two other passes:
 
-A mount is always a failure, not a warning: it names each one, unmounts what a
-plain `umount` will, and stops either way. After such a stop the keys on the
+- a100 and x13, whose stick may be unplugged: "the drive ... isn't plugged in".
+  There must be no BackOtter stick at all, no mount left at a directory named
+  after the drive, and no ext4 or XFS mount of any USB disk in this boot's log.
+  Two sticks, or one whose table can't be read, is a failure.
+- A USB drive of its own under another label (`mybig512`, as in the older
+  rehearsals), which the rule doesn't hide: there and not mounted ("nothing has
+  the drive ... mounted"), or not plugged in, by the same checks.
+
+With `STICK_SWITCH=yes` (g3) the stick is always there, so "not plugged in" is a
+failure too.
+
+A mount is always a failure, not a warning: it names it, unmounts what a
+plain `umount` will while the drive is there, and stops either way. After such a stop the keys on the
 drive count as read, and it fails for the rest of that boot: it keeps a mark
 (`/run/bs1-drive-seen`). `live` and `boot-check` check the same, and
 `phase1-offline` and `cycle-offline` run `drive-guard` after their `wait-host`.

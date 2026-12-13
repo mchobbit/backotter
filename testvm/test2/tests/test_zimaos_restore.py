@@ -1250,8 +1250,13 @@ class G3(unittest.TestCase):
                 self.assertEqual(r.stdout.splitlines(), want, (kw, r.stderr))
                 Path(d, "said").write_text(r.stdout)
                 r = self.sh(fn, env=dict(D=d, BS1=d, STICK_SERIAL="BKOSTICK", BIG="bs1-g3test"))
-                # The same words for both ways: partx must have brought it back.
+                # partx must have brought it back.
                 self.assertEqual((r.returncode, r.stdout.count("FAIL")), (0, n), (kw, r.stdout, r.stderr))
+                # partprobe's line says the rule was tried only where it was.
+                said = "g3: partprobe brings partition 4 back, and the seed takes it away again"
+                tried = want[-1] == "HIDDEN 1 2"
+                self.assertEqual((said in r.stdout, "recorded only: partprobe" in r.stdout), (tried, not tried), r.stdout)
+                self.assertEqual("partition 4 isn't in the kernel after partprobe" in r.stdout, not tried)
                 self.assertIn("verdict g3: after partx 6\n", r.stdout)
                 self.assertIn("verdict g3: after partprobe 6\n", r.stdout)
         with tempfile.TemporaryDirectory() as d:

@@ -2760,6 +2760,36 @@ pub fn build_with(
         ),
         None => Value::Null,
     };
+    // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
+    // crypttab's are, each key file's presence (a removable device's
+    // isn't looked for), and what wasn't a plain setting.  Left out when
+    // the file has nothing but comments (the package's stock file).
+    let dmcrypt: Option<Value> = sys.read("/etc/conf.d/dmcrypt").and_then(|t| {
+        let (entries, other) = mounts::parse_dmcrypt(&t);
+        if entries.is_empty() && other.is_empty() {
+            return None;
+        }
+        let entries: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let (to, why) = e
+                    .source
+                    .as_deref()
+                    .map_or((None, None), |d| ctx.resolve_noted(sys, d, None));
+                let present = e
+                    .key_path_mode()
+                    .filter(|(p, m)| *m != "remdev" && p.starts_with('/'))
+                    .map(|(p, _)| sys.is_file(p));
+                with_ambiguous(e.to_json(to.as_deref(), present), why.as_ref())
+            })
+            .collect();
+        Some(
+            Obj::new()
+                .set("entries", entries)
+                .set("other_lines", other)
+                .build(),
+        )
+    });
     let swaps = swaps_json(sys, &ctx);
     let mdadm_conf = sys
         .read("/etc/mdadm/mdadm.conf")
@@ -2838,6 +2868,7 @@ pub fn build_with(
         .set("swaps", swaps)
         .set("fstab", fstab)
         .set("crypttab", crypttab)
+        .set_some("dmcrypt", dmcrypt)
         .set("mdadm_conf", mdadm_conf)
         // The kernel's sys_tz, which the source's vfat mounts without tz=
         // or time_offset= read and wrote FAT's local-time stamps through:

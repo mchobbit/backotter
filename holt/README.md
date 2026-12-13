@@ -347,6 +347,17 @@ hand, then `--only boot`.
   devices (a multi-device btrfs, an md array, each member its own; a
   cloned disk's copy is another), a layer under another of them and a
   classic LVM snapshot beside its origin aren't two.
+- `storage.dmcrypt` (only when /etc/conf.d/dmcrypt has more than
+  comments): OpenRC's dmcrypt service's volumes, read line by line as
+  dmcrypt reads them but never run.  `entries` are in crypttab's shape
+  (`name`, `device` from `source=`, `key_file` as `key=` writes it,
+  `resolves_to`), so load makes and re-keys them as crypttab's, with
+  dmcrypt's own `type` (`target` or `swap`), `key_mode`, `key_present`,
+  `header`, `loop_file`, `remdev` and `cryptsetup_options`;
+  `other_lines` are those that aren't plain settings.  load refuses an
+  entry whose device the layout doesn't restore (or, for a `target=`,
+  that wasn't open when the dump was made), whose key file wasn't there
+  or isn't in the backup, and a detached header or loop file.
 - `storage.sys_tz_minuteswest` (Linux, the running system only): the
   kernel's time zone, minutes west of UTC, as `hwclock --systz` set it.
   Linux's vfat keeps FAT's local-time stamps through it unless the mount

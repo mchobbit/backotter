@@ -279,7 +279,7 @@ pub(crate) fn safe_target_subpath(p: &str) -> bool {
 /// Whether crypttab's key field names a file the restore brings back: an
 /// absolute path in the restored tree, not systemd's path:device form, a
 /// raw key device or a USB stick under /dev, or /proc, /sys or /run.
-fn restorable_key_file(k: &str) -> bool {
+pub(crate) fn restorable_key_file(k: &str) -> bool {
     !k.contains(':')
         && safe_target_subpath(k)
         && !["/dev/", "/proc/", "/sys/", "/run/"]
@@ -691,6 +691,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.unread_problems();
     b.thin_problems();
     b.rawpart_problems();
+    b.dmcrypt_problems();
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
     for p in layout

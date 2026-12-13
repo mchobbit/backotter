@@ -299,6 +299,153 @@ pub struct Swap {
     pub priority: i64,
 }
 
+/// One entry of OpenRC's /etc/conf.d/dmcrypt (sys-fs/cryptsetup's
+/// `dmcrypt` service, Gentoo's and Alpine's): a `target=` (or `swap=`)
+/// line and the settings after it, up to the next one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DmcryptEntry {
+    /// The mapping's name (`target=` or `swap=`).
+    pub name: String,
+    /// `swap=`: dmcrypt runs mkswap on it at every start.
+    pub swap: bool,
+    /// `source=`: a device, or a blkid tag (`UUID=`, `LABEL=`, ...).
+    pub source: Option<String>,
+    /// `key=` as written: `PATH`, or `PATH:MODE` (`reg`, `gpg`, `remdev`).
+    pub key: Option<String>,
+    /// `header=`: a detached LUKS header file.
+    pub header: Option<String>,
+    /// `loop_file=`: a file opened through a loop device.
+    pub loop_file: Option<String>,
+    /// `remdev=`: the removable device the key is on (`key=...:remdev`).
+    pub remdev: Option<String>,
+    /// `options=`: cryptsetup's own command-line options.
+    pub options: Option<String>,
+}
+
+/// The settings dmcrypt reads that change nothing about the volumes
+/// (timeouts, gpg's options, mount hooks, OpenRC's own `rc_` ones).
+const DMCRYPT_OTHER: &[&str] = &[
+    "dmcrypt_key_timeout",
+    "dmcrypt_max_timeout",
+    "dmcrypt_retries",
+    "gpg_options",
+    "pre_mount",
+    "post_mount",
+    "wait",
+];
+
+/// A shell word's value: quotes taken off, a trailing comment after an
+/// unquoted value dropped.  None for what isn't one plain word (`$`,
+/// backquotes, an unclosed quote): dmcrypt evals each line, and that is
+/// shell this reader won't guess at.
+fn shell_value(v: &str) -> Option<String> {
+    let v = v.trim();
+    let (body, rest) = match v.chars().next() {
+        Some(q @ ('\'' | '"')) => {
+            let end = v[1..].find(q)? + 1;
+            (&v[1..end], v[end + 1..].trim())
+        }
+        _ => match v.find(char::is_whitespace) {
+            Some(i) => (&v[..i], v[i..].trim()),
+            None => (v, ""),
+        },
+    };
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    if v.starts_with('\'') {
+        return Some(body.to_string());
+    }
+    (!body.contains(['$', '`', '\\'])).then(|| body.to_string())
+}
+
+/// /etc/conf.d/dmcrypt, read as dmcrypt reads it (one line at a time, a
+/// `target=` or `swap=` line starting an entry) but never run: the
+/// entries, and the lines that are neither blank, a comment, nor one of
+/// the plain settings dmcrypt knows (said, not guessed at).
+pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
+    let mut out: Vec<DmcryptEntry> = Vec::new();
+    let mut other = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let parsed = l
+            .split_once('=')
+            .filter(|(k, _)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+            .and_then(|(k, v)| shell_value(v).map(|v| (k, v)));
+        let Some((k, v)) = parsed else {
+            other.push(l.to_string());
+            continue;
+        };
+        let v = (!v.is_empty()).then_some(v);
+        match k {
+            "target" | "swap" => out.push(DmcryptEntry {
+                name: v.unwrap_or_default(),
+                swap: k == "swap",
+                ..DmcryptEntry::default()
+            }),
+            "source" | "key" | "header" | "loop_file" | "remdev" | "options" => {
+                let Some(e) = out.last_mut() else {
+                    other.push(l.to_string());
+                    continue;
+                };
+                let slot = match k {
+                    "source" => &mut e.source,
+                    "key" => &mut e.key,
+                    "header" => &mut e.header,
+                    "loop_file" => &mut e.loop_file,
+                    "remdev" => &mut e.remdev,
+                    _ => &mut e.options,
+                };
+                *slot = v;
+            }
+            _ if DMCRYPT_OTHER.contains(&k) || k.starts_with("rc_") => {}
+            _ => other.push(l.to_string()),
+        }
+    }
+    (out, other)
+}
+
+impl DmcryptEntry {
+    /// The key file's path and dmcrypt's mode for it (`reg` when none is
+    /// given).
+    pub fn key_path_mode(&self) -> Option<(&str, &str)> {
+        let k = self.key.as_deref()?;
+        Some(match k.rsplit_once(':') {
+            Some((p, m @ ("reg" | "gpg" | "remdev"))) => (p, m),
+            _ => (k, "reg"),
+        })
+    }
+
+    /// The entry as crypttab's are (`name`, `device`, `key_file`,
+    /// `options`, `resolves_to`), so load finds it where it finds those
+    /// (`Layout::crypttab_entry`), plus dmcrypt's own: `type` (`target` or
+    /// `swap`), `key_mode`, `key_present` (the key file was there when the
+    /// dump was made; none for a removable device's), `header`,
+    /// `loop_file`, `remdev` and `cryptsetup_options`.  `key_file` is
+    /// `key=` as written: `PATH:gpg` and `PATH:remdev` aren't files the
+    /// restore can make a keyslot of, as crypttab's `path:device` isn't.
+    /// `options` is `swap` for a `swap=` entry, as crypttab's would say.
+    pub fn to_json(&self, resolves_to: Option<&str>, key_present: Option<bool>) -> Value {
+        Obj::new()
+            .set("name", self.name.as_str())
+            .set("type", if self.swap { "swap" } else { "target" })
+            .set("device", self.source.as_deref())
+            .set("key_file", self.key.as_deref())
+            .set("key_mode", self.key_path_mode().map(|(_, m)| m))
+            .set("key_present", key_present)
+            .set("header", self.header.as_deref())
+            .set("loop_file", self.loop_file.as_deref())
+            .set("remdev", self.remdev.as_deref())
+            .set("cryptsetup_options", self.options.as_deref())
+            .set("options", if self.swap { vec!["swap"] } else { vec![] })
+            .set("resolves_to", resolves_to)
+            .build()
+    }
+}
+
 pub fn parse_swaps(text: &str) -> Vec<Swap> {
     text.lines()
         .skip(1)
@@ -518,6 +665,54 @@ short line
         );
         assert_eq!(c[3].key, "none");
         assert_eq!(c[3].to_json(None).get("options"), Some(&Value::Arr(vec![])));
+    }
+
+    #[test]
+    fn dmcrypt() {
+        let (e, other) = parse_dmcrypt(
+            "# /etc/conf.d/dmcrypt\n#dmcrypt_retries=5\ndmcrypt_key_timeout=1\nsource='/dev/sdz9'\n\n\
+             target=crypthome\nsource='UUID=1111-2222'\nkey='/etc/keys/home.key'\n\
+             target=\"cryptdata\"  # the data volume\nsource=/dev/sdb1\nkey='/root/k.gpg:gpg'\noptions='--readonly'\n\
+             swap=crypt-swap\nsource='/dev/sda2'\nkey=/dev/urandom\nwait=5\n\
+             target=usb\nsource='LABEL=data'\nkey='/keys/usb.key:remdev'\nremdev='LABEL=KEYS'\n\
+             if [ -e /x ]; then target=y; fi\nkey=\"$HOME/k\"\nfoo=bar\n",
+        );
+        assert_eq!(e.len(), 4, "{e:?}");
+        assert_eq!(
+            e[0],
+            DmcryptEntry {
+                name: "crypthome".into(),
+                source: Some("UUID=1111-2222".into()),
+                key: Some("/etc/keys/home.key".into()),
+                ..DmcryptEntry::default()
+            }
+        );
+        assert_eq!(e[0].key_path_mode(), Some(("/etc/keys/home.key", "reg")));
+        assert_eq!(e[1].name, "cryptdata");
+        assert_eq!(e[1].key_path_mode(), Some(("/root/k.gpg", "gpg")));
+        assert_eq!(e[1].options.as_deref(), Some("--readonly"));
+        assert!(e[2].swap);
+        assert_eq!(e[3].key_path_mode(), Some(("/keys/usb.key", "remdev")));
+        assert_eq!(e[3].remdev.as_deref(), Some("LABEL=KEYS"));
+        // A source= before any target=, shell, a $ value, an unknown name.
+        assert_eq!(
+            other,
+            vec![
+                "source='/dev/sdz9'",
+                "if [ -e /x ]; then target=y; fi",
+                "key=\"$HOME/k\"",
+                "foo=bar"
+            ]
+        );
+        let j = e[0].to_json(Some("vda2"), Some(true));
+        assert_eq!(j.get("device").and_then(Value::as_str), Some("UUID=1111-2222"));
+        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/etc/keys/home.key"));
+        assert_eq!(j.get("options"), Some(&Value::Arr(vec![])));
+        assert_eq!(j.get("key_present").and_then(Value::as_bool), Some(true));
+        let j = e[2].to_json(None, None);
+        assert_eq!(j.get("type").and_then(Value::as_str), Some("swap"));
+        assert_eq!(j.get("options"), Some(&Value::from(vec!["swap"])));
+        assert!(j.get("resolves_to").unwrap().is_null());
     }
 
     #[test]

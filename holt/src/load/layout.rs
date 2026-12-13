@@ -451,16 +451,23 @@ impl Layout {
     }
 
     /// The crypttab line for a LUKS container, found by the name it was
-    /// opened under or by its UUID.
+    /// opened under or by its UUID; else OpenRC's dmcrypt entry for it
+    /// (`storage.dmcrypt`, gentoo-finish.md GF6a), which the dump writes
+    /// in crypttab's shape: its key file is restored and given a keyslot
+    /// as crypttab's is.
     pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
-        self.arr(&["storage", "crypttab"]).iter().find(|e| {
+        let names_it = |e: &&Value| {
             e.get("name").and_then(Value::as_str) == Some(dm_name)
                 || luks_uuid.is_some_and(|u| {
                     e.get("device")
                         .and_then(Value::as_str)
                         .is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
                 })
-        })
+        };
+        self.arr(&["storage", "crypttab"])
+            .iter()
+            .find(names_it)
+            .or_else(|| self.arr(&["storage", "dmcrypt", "entries"]).iter().find(names_it))
     }
 
     /// A plain dm-crypt device that crypttab makes afresh at every boot,

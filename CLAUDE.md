@@ -77,11 +77,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   only drives the farm over ssh; the rules above still hold for it.
   Exception (user, 2026-12-13): the ZFS dataset `DantePool/backotter-backshots`
   (`/media/DantePool/backotter-backshots`, owner m) is BackShot1's network
-  backup store, for runs where mybig512 is too small or its XFS unusable.
+  backup store (its REST server), for every testbed.
   Use only that dataset; never touch DantePool's other datasets.
-- Choubox is no longer a farm host (user, 2026-12-13): it is a BackShot1
-  testbed, a disabled row in testvm/hosts.json. It still holds the user's own
-  projects; until the user confirms a wipe, never touch anything of theirs.
+- Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
+  testbed `g3`, renamed that day, a disabled row under its old name in
+  testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
 - Never attach images with raw `qemu-nbd`: take `/run/lock/backotter-nbd.lock`
   or use `vm-mount`. One compare.py at a time. Wrap ssh to a slirp guest in
   `timeout`. Wait on exit files, not `pgrep -f`.
@@ -187,3 +187,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   CarpetBeater, BackShot*) mean their defined runs. Do not widen SweepTest2.
   Exception (user, 2026-12-08): after OtterGrind2's first run, its `rescue`
   and `og2:replay` gate layers join GateTest2 and SweepTest2.
+- BackShot1's testbeds are a100 (once "thinkpad"), x13 and g3 (once
+  "choubox"). A run is asked for as "Run BackShot1 on x13" (user, 2026-12-13);
+  with no testbed named, ask which, never assume one. Naming it is the user's
+  OK to erase that machine's internal disk, for that one run. Stop and ask at
+  anything unexpected: data that doesn't look like a test install, or another
+  session using the machine. A request that names an OS or layout:
+  testvm/realworld/backshot1/README.md, "Asking for a run".

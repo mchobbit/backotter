@@ -42,6 +42,13 @@ changes something, or takes the lock, first prints the testbed's name and its
 disk's serial.  Two USB Ethernet adapters move between the machines, so the
 driver looks for those MACs on each.
 
+**g3 can't finish a run yet** (tested 2026-12-13): with its stick plugged in,
+its firmware ignores BootNext and puts the USB entries back in front of a
+`BootOrder` written from Linux.  So it always starts the stick, and after a
+restore `reboot` would end there, not in the restored system.  The internal
+disk has to come before USB in its BIOS setup; then test that BootNext still
+reaches the stick.  The X13 takes BootNext (its stick, the same day).
+
 ### Asking for a run
 
 "Run BackShot1 on x13" (or a100, or g3) is `--on x13` (user, 2026-12-13).

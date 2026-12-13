@@ -254,7 +254,9 @@ collect_logs() {
 step() {   # STEP HOURS
     local s=$1 deadline=$((SECONDS + $2 * 3600)) rc="" last=$SECONDS
     begin "$s"
-    T=60 vm_ssh "rm -f /usr/obj/bko/$s.rc && cd /usr/src && J=$BUILD_CPUS daemon -o /usr/obj/bko/$s.log /bin/sh /usr/obj/bko/guest.sh $s </dev/null" ||
+    # daemon(8) keeps its own stdout and stderr: on the ssh session's, ssh
+    # would wait for the whole step.
+    T=60 vm_ssh "rm -f /usr/obj/bko/$s.rc && cd /usr/src && J=$BUILD_CPUS daemon -o /usr/obj/bko/$s.log /bin/sh /usr/obj/bko/guest.sh $s </dev/null >/dev/null 2>&1" ||
         die "could not start $s"
     while :; do
         sleep 30

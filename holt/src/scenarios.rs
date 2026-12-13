@@ -3938,39 +3938,48 @@ fn gentoo_thinkpad() -> Tree {
         .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
         .file("/proc/sys/kernel/hostname", "thinkpad\n")
         .file("/proc/cmdline", format!("BOOT_IMAGE=/boot/vmlinuz-{k} root=UUID={root_uuid} ro\n"));
-    for (cat, pf, use_) in [
-        ("sys-boot", "grub-2.16-r1", "device-mapper fonts nls"),
-        ("sys-boot", "grub-themes-gentoo-1.0-r2", ""),
-        ("sys-boot", "efibootmgr-18-r2", ""),
-        ("sys-kernel", "dracut-112", ""),
-        (
-            "sys-kernel",
-            "gentoo-kernel-bin-6.18.63",
-            "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
-        ),
-        ("sys-kernel", "installkernel-70-r1", "dracut grub"),
-        ("sys-kernel", "linux-firmware-20261019", ""),
-        ("sys-fs", "lvm2-2.03.39", "lvm"),
-        ("sys-fs", "xfsprogs-7.2.1", ""),
-        ("sys-fs", "e2fsprogs-1.47.4", ""),
-        ("sys-fs", "dosfstools-4.2", ""),
-        ("sys-apps", "systemd-utils-258.3", "udev"),
-        ("media-fonts", "font-adobe-100dpi-1.0.4", ""),
-        ("acct-group", "avahi-0-r3", ""),
-        ("net-dns", "avahi-0.8-r10", ""),
-    ] {
-        let d = format!("/var/db/pkg/{cat}/{pf}");
-        t.file(&format!("{d}/PF"), format!("{pf}\n"))
-            .file(&format!("{d}/CATEGORY"), format!("{cat}\n"))
-            .file(&format!("{d}/CHOST"), "x86_64-pc-linux-gnu\n")
-            .file(&format!("{d}/USE"), format!("{use_}\n"));
-    }
+    gentoo_packages(
+        &t,
+        &[
+            ("sys-boot", "grub-2.16-r1", "device-mapper fonts nls"),
+            ("sys-boot", "grub-themes-gentoo-1.0-r2", ""),
+            ("sys-boot", "efibootmgr-18-r2", ""),
+            ("sys-kernel", "dracut-112", ""),
+            (
+                "sys-kernel",
+                "gentoo-kernel-bin-6.18.63",
+                "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
+            ),
+            ("sys-kernel", "installkernel-70-r1", "dracut grub"),
+            ("sys-kernel", "linux-firmware-20261019", ""),
+            ("sys-fs", "lvm2-2.03.39", "lvm"),
+            ("sys-fs", "xfsprogs-7.2.1", ""),
+            ("sys-fs", "e2fsprogs-1.47.4", ""),
+            ("sys-fs", "dosfstools-4.2", ""),
+            ("sys-apps", "systemd-utils-258.3", "udev"),
+            ("media-fonts", "font-adobe-100dpi-1.0.4", ""),
+            ("acct-group", "avahi-0-r3", ""),
+            ("net-dns", "avahi-0.8-r10", ""),
+        ],
+    );
     // A merge under way isn't installed.
     t.file(
         "/var/db/pkg/sys-kernel/-MERGING-gentoo-kernel-bin-6.18.64/PF",
         "gentoo-kernel-bin-6.18.64\n",
     );
     t
+}
+
+/// Portage's database entries in `t`: each package's PF, CATEGORY, CHOST
+/// (glibc amd64) and USE.
+fn gentoo_packages(t: &Tree, pkgs: &[(&str, &str, &str)]) {
+    for (cat, pf, use_) in pkgs {
+        let d = format!("/var/db/pkg/{cat}/{pf}");
+        t.file(&format!("{d}/PF"), format!("{pf}\n"))
+            .file(&format!("{d}/CATEGORY"), format!("{cat}\n"))
+            .file(&format!("{d}/CHOST"), "x86_64-pc-linux-gnu\n")
+            .file(&format!("{d}/USE"), format!("{use_}\n"));
+    }
 }
 
 /// The Thinkpad's Gentoo read back and planned: Portage's packages by bare
@@ -4240,6 +4249,256 @@ fn gentoo_plan(change: impl Fn(&Tree)) -> (Value, crate::load::commands::Built) 
             },
         ),
     )
+}
+
+const GENTOO_BTRFS_KV: &str = "6.18.65-gentoo-dist-bin";
+const GENTOO_BTRFS_ESP: &str = "4e5f6a7b-2222-4222-8333-944455556666";
+/// The btrfs (`btrfs::sample::image`'s UUID).
+const GENTOO_BTRFS_ROOT: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+
+/// The A100's OpenRC Gentoo on btrfs in small (gentoo-finish.md GF2; run
+/// `gentoo-2.18-20261201-140722`, `gentoo-bootstrap.sh --init openrc
+/// --layout btrfs`, gentoo.sh's `efi-btrfs`): UEFI, GPT with the ESP at
+/// /efi, a swap partition and one btrfs whose subvolume @ is / (/boot in
+/// it, no /boot of its own) and @home /home, `defaults,noatime`, no
+/// compression; gentoo-kernel-bin by installkernel[dracut,grub], whose
+/// grub-mkconfig names the kernel /@/boot/... with rootflags=subvol=@;
+/// lvm2 only for GRUB's device-mapper (no lvm service), btrfs-progs; GRUB
+/// as `gentoo` from NVRAM.
+fn gentoo_btrfs() -> Tree {
+    use crate::efi::GLOBAL;
+    const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+    let t = Tree::new("scn-gentoo-btrfs");
+    let k = GENTOO_BTRFS_KV;
+    let root = GENTOO_BTRFS_ROOT;
+    let mut img = vec![0u8; 112 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "6f1c2c3d-0000-4000-8000-00000000ffff",
+            parts: vec![
+                (ESP, GENTOO_BTRFS_ESP, 2048, 73727, 0, ""),
+                (
+                    SWAP,
+                    "4e5f6a7b-2222-4222-8333-944455557777",
+                    73728,
+                    81919,
+                    0,
+                    "",
+                ),
+                (
+                    LINUX,
+                    "4e5f6a7b-2222-4222-8333-944455558888",
+                    81920,
+                    204_766,
+                    0,
+                    "",
+                ),
+            ],
+        },
+    );
+    put(&mut img, 2048, &fat::sample::fat32(71680, 0x5678_abcd, ""));
+    put(&mut img, 73728, &misc::sample::swap(1024, ""));
+    put(
+        &mut img,
+        81920,
+        &btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200),
+    );
+    let swap_uuid = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+    let opts = "rw,noatime,ssd,discard=async,space_cache=v2";
+    let v_ = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    t.disk("nvme0n1", "259:0", &img, 512)
+        .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2048, 71680, &img)
+        .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 73728, 8192, &img)
+        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 81920, 122_847, &img)
+        .symlink(&format!("/dev/disk/by-partuuid/{GENTOO_BTRFS_ESP}"), "../../nvme0n1p1")
+        .file("/sys/firmware/efi/fw_platform_size", "64\n")
+        .file(&v_("Boot0001"), efi_load_option("gentoo", 1, 2048, 71680, GENTOO_BTRFS_ESP, "\\EFI\\gentoo\\grubx64.efi"))
+        .file(&v_("BootOrder"), [7u8, 0, 0, 0, 1, 0])
+        .file(&v_("BootCurrent"), [6u8, 0, 0, 0, 1, 0])
+        .file(&v_("SecureBoot"), [6u8, 0, 0, 0, 0])
+        .file(
+            "/proc/self/mountinfo",
+            format!("26 1 0:25 /@ / {opts} shared:1 - btrfs /dev/nvme0n1p3 rw,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@\n27 26 0:25 /@home /home {opts} shared:2 - btrfs /dev/nvme0n1p3 rw,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home\n28 26 259:1 / /efi rw,relatime shared:3 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077\n"),
+        )
+        .file("/proc/swaps", "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/nvme0n1p2                          partition\t4096\t\t0\t\t-2\n")
+        .file(
+            "/etc/fstab",
+            format!("UUID={root}  /      btrfs  defaults,noatime,subvol=@      0 0\nUUID={root}  /home  btrfs  defaults,noatime,subvol=@home  0 0\nUUID=5678-ABCD  /efi   vfat  umask=0077        0 2\nUUID={swap_uuid}  none   swap  sw                0 0\n"),
+        )
+        .file("/etc/os-release", "NAME='Gentoo'\nID='gentoo'\nPRETTY_NAME='Gentoo Linux'\nVERSION='2.18'\nVERSION_ID='2.18'\nHOME_URL='https://www.gentoo.org/'\n")
+        .file("/etc/gentoo-release", "Gentoo Base System release 2.18\n")
+        .symlink("/lib", "usr/lib")
+        .symlink("/bin", "usr/bin")
+        .file("/usr/lib/kernel/install.conf", "# This file is managed by sys-kernel/installkernel\nlayout=grub\ninitrd_generator=dracut\nuki_generator=none\n")
+        .file(&format!("/boot/vmlinuz-{k}"), "k")
+        .file(&format!("/boot/initramfs-{k}.img"), "i")
+        .file(&format!("/boot/config-{k}"), "")
+        .file(&format!("/boot/System.map-{k}"), "")
+        .file("/boot/grub/x86_64-efi/normal.mod", "x")
+        .file("/boot/grub/x86_64-efi/btrfs.mod", "x")
+        .file(
+            "/boot/grub/grub.cfg",
+            format!("insmod part_gpt\ninsmod btrfs\nsearch --no-floppy --fs-uuid --set=root {root}\nmenuentry 'Gentoo GNU/Linux' {{\n\tlinux\t/@/boot/vmlinuz-{k} root=UUID={root} ro rootflags=subvol=@ \n\tinitrd\t/@/boot/initramfs-{k}.img\n}}\n"),
+        )
+        .file("/etc/default/grub", "GRUB_DISTRIBUTOR=\"Gentoo\"\n")
+        .dir(&format!("/usr/lib/modules/{k}/kernel/fs/btrfs"))
+        .file("/efi/EFI/gentoo/grubx64.efi", vec![2u8; 400])
+        .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
+        .file("/proc/sys/kernel/hostname", "thinkpad\n")
+        .file("/proc/cmdline", format!("BOOT_IMAGE=/@/boot/vmlinuz-{k} root=UUID={root} ro rootflags=subvol=@\n"));
+    gentoo_packages(
+        &t,
+        &[
+            ("sys-boot", "grub-2.16-r2", "device-mapper fonts nls"),
+            ("sys-boot", "efibootmgr-18-r2", ""),
+            ("sys-kernel", "dracut-112", ""),
+            (
+                "sys-kernel",
+                "gentoo-kernel-bin-6.18.65",
+                "abi_x86_64 amd64 elibc_glibc initramfs kernel_linux",
+            ),
+            ("sys-kernel", "installkernel-70-r1", "dracut grub"),
+            ("sys-kernel", "linux-firmware-20261127", ""),
+            ("sys-fs", "lvm2-2.03.39", ""),
+            ("sys-fs", "btrfs-progs-6.17", ""),
+            ("sys-fs", "e2fsprogs-1.47.4", ""),
+            ("sys-fs", "dosfstools-4.2", ""),
+            ("sys-apps", "systemd-utils-258.3", "udev"),
+            ("sys-apps", "openrc-0.63", ""),
+        ],
+    );
+    t
+}
+
+/// What btrfs answers on the A100's Gentoo: @ and @home at the top level,
+/// the default the top level, nothing read-only.
+fn gentoo_btrfs_runner() -> FakeRunner {
+    let u = |n: u32| format!("7d9b2c3d-0000-4000-8000-000000000{n}");
+    FakeRunner::default()
+        .with(
+            "btrfs subvolume list -a -p -u -q /",
+            &format!(
+                "ID 256 gen 900 parent 5 top level 5 parent_uuid - uuid {} path <FS_TREE>/@\nID 257 gen 880 parent 5 top level 5 parent_uuid - uuid {} path <FS_TREE>/@home\n",
+                u(256),
+                u(257)
+            ),
+        )
+        .with("btrfs subvolume get-default /", "ID 5 (FS_TREE)\n")
+        .with("btrfs subvolume list -a -r /", "")
+        .with("btrfs property get -t s /", "ro=false\n")
+        .with("btrfs property get -t i /", "")
+        .with("btrfs property get -t s /home", "ro=false\n")
+        .with("btrfs property get -t i /home", "")
+}
+
+/// GF2: the A100's OpenRC Gentoo on btrfs, read back and planned.  The dump
+/// has @ and @home, /boot inside @ (no mount of its own), rootflags=subvol=@
+/// and dracut from installkernel.  The plan makes both subvolumes, mounts @
+/// as the target's / and @home in it, and /efi; then, in the chroot over @,
+/// remakes the initramfs by installkernel's name with the restored image's
+/// kernel modules (btrfs among them; host-only dracut over a btrfs / takes
+/// its `btrfs` module, gentoo.sh's root_module check), installs GRUB in /efi
+/// as `gentoo`, and runs grub-mkconfig, which on @ names the kernel
+/// /@/boot/... and puts rootflags=subvol=@ on its line (gentoo.sh checks
+/// both after its own); then the NVRAM entry.  No LVM, no reformat rewrite
+/// of rootflags, no defragment (no compression).
+#[test]
+fn gentoo_btrfs_subvolumes() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    let k = GENTOO_BTRFS_KV;
+    let root = GENTOO_BTRFS_ROOT;
+    let v = run(&gentoo_btrfs(), true, gentoo_btrfs_runner());
+    assert_eq!(s(&v, &["os", "id"]), "gentoo");
+    assert_eq!(s(&v, &["boot", "loader", "name"]), "grub");
+    assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
+    assert_eq!(s(&v, &["boot", "packages", "btrfs-progs"]), "6.17");
+    // The last word of /proc/cmdline keeps its newline (shell_words splits
+    // on blanks only); load trims the words it reads.
+    assert_eq!(
+        s(&v, &["boot", "cmdline", "storage", "rootflags"]).trim(),
+        "subvol=@"
+    );
+    let subs: Vec<&str> = arr(&v, &["storage", "btrfs", "0", "subvolumes"])
+        .iter()
+        .map(|x| s(x, &["path"]))
+        .collect();
+    assert_eq!(subs, vec!["<FS_TREE>/@", "<FS_TREE>/@home"]);
+    let kernels = arr(&v, &["boot", "kernels", "installed"]);
+    assert_eq!(kernels.len(), 1);
+    assert_eq!(s(&kernels[0], &["version"]), k);
+    assert!(v.at(&["storage", "lvm", "volume_groups", "0"]).is_none());
+    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+
+    let l = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let sh = |st: Stage| -> String { b.stage(st).iter().map(commands::Cmd::shell).collect() };
+    let (f, m, bt) = (sh(Stage::Format), sh(Stage::Mount), sh(Stage::Boot));
+    let top = format!("{RUN_DIR}/btrfs/{root}");
+    assert!(
+        f.contains(&format!("btrfs subvolume create {top}/@\n"))
+            && f.contains(&format!("btrfs subvolume create {top}/@home\n")),
+        "{f}"
+    );
+    // @ is the target's /, /boot in it (no mount of its own), so the
+    // chroot's grub-probe sees /boot at /@/boot on the btrfs.
+    let at = m
+        .find("mount -t btrfs -o noatime,subvol=@ /dev/vda3 /mnt/bko-target\n")
+        .expect(&m);
+    let efi = m
+        .find("mount -t vfat -o umask=0077 /dev/vda1 /mnt/bko-target/efi\n")
+        .expect(&m);
+    let home = m
+        .find("mount -t btrfs -o noatime,subvol=@home /dev/vda3 /mnt/bko-target/home\n")
+        .expect(&m);
+    assert!(at < efi && at < home, "{m}");
+    assert!(!m.contains("/mnt/bko-target/boot"), "{m}");
+    // The source's atime options on / before dracut, then dracut by
+    // installkernel's name with the restored image's modules (btrfs's
+    // among them) over the btrfs /, which host-only dracut gives its
+    // `btrfs` module; GRUB into /efi; grub-mkconfig over @ (its /@/boot
+    // paths and rootflags=subvol=@); the NVRAM entry.
+    let remount = bt
+        .find("mount -o remount,noatime /mnt/bko-target\n")
+        .expect(&bt);
+    let dracut = bt
+        .find(&format!(
+            "chroot /mnt/bko-target sh -c {} sh {k} /boot/initramfs-{k}.img\n",
+            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE)
+        ))
+        .expect(&bt);
+    let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram\n").expect(&bt);
+    let cfg = bt
+        .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
+        .expect(&bt);
+    let nvram = bt.find("efibootmgr --quiet --create --disk /dev/vda --part 1 --label gentoo --loader '\\EFI\\gentoo\\grubx64.efi'\n").expect(&bt);
+    assert!(
+        remount < dracut && dracut < install && install < cfg && cfg < nvram,
+        "{bt}"
+    );
+    assert_eq!(bt.matches(" dracut ").count(), 1, "{bt}");
+    assert!(
+        !bt.contains("defragment")
+            && !bt.contains("vgchange")
+            && !bt.contains("update-grub")
+            && !bt.contains("/@/boot")
+            && !bt.contains("rootflags=subvol"),
+        "{bt}"
+    );
+    assert!(b.notes.is_empty(), "{:?}", b.notes);
 }
 
 /// One dracut command per kernel with an initramfs, in version order; a

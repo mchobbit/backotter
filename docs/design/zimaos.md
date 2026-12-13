@@ -678,7 +678,7 @@ testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
   BackShot1 doesn't use it on ZimaOS, and the rehearsal's live phase is
   left out by default.
 
-## BackShot1, offline only (2026-12-13, waiting for the user's approval)
+## BackShot1, offline only (2026-12-13, approved by the user with the recommended decisions)
 
 Today BackShot1 backs up only a running system: no OS has a rescue-side
 backup. ZimaOS can't mount mybig512 (no XFS), so its lane never runs a

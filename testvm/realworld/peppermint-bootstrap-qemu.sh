@@ -506,7 +506,7 @@ if ((${#fails[@]} == 0)); then
                      ! grep -q cryptdevice= /proc/cmdline && grep -qE '^\s*cryptomount -u ' /boot/grub/grub.cfg && ! grep -q '(on /dev/' /boot/grub/grub.cfg"
         check "the ESP: EFI/BOOT/BOOTX64.EFI (shim) and grubx64.efi, no other directory in EFI/ (--removable)" \
             on root 'e=$(find /boot/efi -mindepth 1 -maxdepth 1 -iname efi | head -n 1) && test -n "$e" &&
-                     b=$(find "$e" -maxdepth 1 -mindepth 1 -type d) && test "$(printf "%s\n" "$b" | wc -l)" = 1 &&
+                     b=$(find "$e" -maxdepth 1 -mindepth 1 -type d) && test "$(printf "%s\n" "$b" | wc -l)" -eq 1 &&
                      test "$(basename "$b" | tr A-Z a-z)" = boot &&
                      test -s "$(find "$b" -maxdepth 1 -iname bootx64.efi | head -n 1)" && test -s "$(find "$b" -maxdepth 1 -iname grubx64.efi | head -n 1)"'
         check "no installer left: no calamares, no live-boot, no pep-live (nor its sudoers file), no install icon" \

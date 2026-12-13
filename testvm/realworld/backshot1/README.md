@@ -66,7 +66,8 @@ then takes the first of:
    mybig512's old runs over the network: their repositories are being copied
    to Bigfoot's share, for now outside the REST server's tree.  A backup
    taken on another testbed: "A backup from another testbed", below;
-2. a `testvm/realworld/*-bootstrap.sh` that installs that layout;
+2. a `testvm/realworld/*-bootstrap.sh` that installs that layout ("Putting a
+   bootstrap on the drive", below);
 3. the user's own install: they install it, boot it, run `bs1-adopt` from the
    stick's partition 4 and say so (an encrypted one with the testbed's
    `keys/disk-passphrase`).
@@ -75,6 +76,37 @@ Before anything is erased it says in one line what it resolved: testbed,
 system, layout, source.  A clear match goes ahead; a layout that differs from
 the request is asked about; an unsupported system is refused, with a pointer
 to docs/os-branches.md.  No OS named: the system already installed.
+
+### Putting a bootstrap on the drive
+
+`stage` goes through the installed system, and `stage --rescue` is the
+FreeBSD lane's alone.  So on a Linux testbed with no system to keep, the
+bootstrap, its inputs and the keys go onto the drive by hand, from the booted
+stick, and `stage` waits for the installed system's first boot.  For `x13` and
+KaOS, say, on the controller:
+
+    cd testvm/realworld
+    backshot1/backshot1 --on x13 find-rescue        # prints RESCUE=ADDRESS
+    K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1
+    rescue() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts backotter@ADDRESS "$@"; }
+    put() { rescue "sudo sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+    rescue "lsblk -dno NAME,SERIAL"                 # x13.conf's INTERNAL_SERIAL is there
+    rescue "sudo sh -c 'mkdir -p /mnt/bs1-backup; mount -t ext4 LABEL=bs1-x13 /mnt/bs1-backup && mkdir -p $B/kaos && mkdir -p -m 700 $B/keys'"
+    put kaos-bootstrap.sh kaos/kaos-bootstrap.sh
+    put KaOS-2026.11-x86_64.iso kaos/KaOS-2026.11-x86_64.iso
+    put $K/id_ed25519.pub keys/authorized_keys
+    put $K/ssh_host_ed25519_key keys/ssh_host_ed25519_key
+    put $K/ssh_host_ed25519_key.pub keys/ssh_host_ed25519_key.pub
+
+An encrypted layout needs `keys/disk-passphrase` there too, with no final
+newline: `put` it from a file, never in an argument.  If the drive is mounted
+elsewhere already (`findmnt -S LABEL=bs1-x13`), that is `B`'s start.  Then the
+bootstrap runs as root on the stick, as its own header says (it ERASES the
+disk), and after the installed system's first boot: `wait-host`,
+`stage TOOLS_DIR`, `adopt`.  TOOLS_DIR's `bko-holt` and `rustic-bko` are the
+testbed's kind, x86-64, whatever the controller is (Bigfoot is arm64); `stage`
+stops if one doesn't run there.  **Untested** as written.
 
 ### A backup from another testbed
 
@@ -359,6 +391,11 @@ This is what was done by hand on 2026-12-07.
 Once `x13.local` answers again:
 
     backshot1 --on x13 verify NAME           the checks; exit 0 and RESULT say PASS
+
+A check that can't look is `n/a`, counted in RESULT and not as passed.  So are
+"the boot finished" and "no unit fails" under OpenRC, runit, s6 and sysvinit;
+Slackware, PCLinuxOS, Puppy and EasyOS have the first alone, Shepherd the
+second alone, systemd, dinit and FreeBSD both.
 
 On an ostree system, then the rollback, as below:
 

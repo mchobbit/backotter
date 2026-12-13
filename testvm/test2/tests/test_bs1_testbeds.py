@@ -52,6 +52,9 @@ case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 true) exit 0 ;;
+# stage's, with T/stage-for-real: the drive's directory, and what it runs there.
+*'; echo "$d"') [ ! -e "$T/stage-for-real" ] || echo "$T/drive" ;;
+*--version*) [ ! -e "$T/stage-for-real" ] || { printf '%s\n' "$who stage" >>"$T/log"; sh -c "$l"; exit; } ;;
 esac
 case $l in
 # save_run's and put_run's, for real, the drive at $T/drive (the fake findmnt).
@@ -637,6 +640,33 @@ class WrongMachine(Case):
         r, log = self.go("phase1", conf=lane)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(self.backup(log))
+
+
+class Stage(Case):
+    def test_binaries_that_dont_run_there(self):
+        """Another machine's bko-holt (Bigfoot's is arm64), or rustic-bko."""
+        self.machine("a100.local", A100)
+        (self.t / "stage-for-real").touch()
+        at = self.t / "drive/backshot1"
+        for d in ("bin", "keys"):
+            (at / d).mkdir(parents=True)
+        (at / "keys/ssh_host_ed25519_key").write_text("x")
+        (at / "bs1-backup").write_text("x")
+        for bad in ("bko-holt", "rustic-bko", None):
+            with self.subTest(bad=bad):
+                for b in ("bko-holt", "rustic-bko"):
+                    # A foreign ELF file: "cannot execute", "Exec format error".
+                    if b == bad:
+                        (at / "bin" / b).write_bytes(b"\x7fELF\x02\x01\x01" + bytes(57))
+                    else:
+                        (at / "bin" / b).write_text(f"#!/bin/sh\necho {b} 1.0\n")
+                r, _ = self.go("stage", "TOOLS")
+                self.assertEqual(r.returncode, 1 if bad else 0, r.stdout + r.stderr)
+                if bad:
+                    self.assertIn(f"backshot1: {bad} doesn't run on this machine", r.stderr)
+                    self.assertIn("staging failed", r.stderr)
+                else:
+                    self.assertIn("bko-holt 1.0\nrustic-bko 1.0\n", r.stdout)
 
 
 class NotReady(Case):

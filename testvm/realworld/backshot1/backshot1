@@ -740,7 +740,8 @@ stage)
     fi
     # The LUKS key too, where it's there already: systemd-cryptsetup warns of
     # one anyone can read.
-    on_host "chmod 755 '$d'/backshot1/bs1-* '$d'/backshot1/bin/*; chmod 600 '$d'/backshot1/keys/ssh_host_ed25519_key; [ ! -e '$d/backshot1/keys/disk-passphrase' ] || chmod 600 '$d/backshot1/keys/disk-passphrase'; '$d/backshot1/bin/bko-holt' --version; '$d/backshot1/bin/rustic-bko' --version; ls -la '$d/backshot1'"
+    on_host "chmod 755 '$d'/backshot1/bs1-* '$d'/backshot1/bin/*; chmod 600 '$d'/backshot1/keys/ssh_host_ed25519_key; [ ! -e '$d/backshot1/keys/disk-passphrase' ] || chmod 600 '$d/backshot1/keys/disk-passphrase'; ls -la '$d/backshot1'; for b in bko-holt rustic-bko; do '$d/backshot1/bin/'\$b --version || { echo \"backshot1: \$b doesn't run on this machine (\$(uname -m)): TOOLS_DIR's is built for another? Stage the right one\" >&2; exit 1; }; done" ||
+        die "staging failed"
     ;;
 adopt)
     old_login_if_new

@@ -8,10 +8,14 @@ else. Secure Boot stays off. `nobara-bootstrap-qemu.sh` rehearses the
 install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
-**Status:** written, not rehearsed and not run. No VM has been booted for it
-and the A100 has not been touched. G1 is fixed: bs1-luks makes Nobara
-family S (unit tests only so far). One thing still blocks a hands-free
-BackShot1 (see "BackShot1" below): bko-holt refuses `ID=nobara` (G2).
+**Status:** rehearsed (QEMU PASS, 2026-12-11) and HoltTested (HoltTest1
+nob3 PASS on Chopin, 2026-12-13: fsmeta 0 differences, judge 0 of 1139
+fields; the user approved the comparison), not yet run on the A100.
+G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
+supports Nobara 44, adversarially reviewed). The restore keeps the LVM
+tags (1fc5aaa3), and the rollback reserve's raw bytes are staged by
+ht1.sh and BackShot1 (02d490e4, db2c5831). Next in the gate
+(docs/os-branches.md): the A100 run once the user says so.
 
 ## Release and checksum
 
@@ -290,8 +294,41 @@ review. ultramarine.md and zimaos.md record the same gap.
   the `luks-<UUID>` mapping name are kept. That is still unverified after
   a restore.
 - **G7:** nobara_reserve is read-only and has no file system. holt puts
-  read-only back after writing, and the tags come back with vgcfgrestore.
+  read-only back after writing, and the tags come back with vgcfgrestore
+  (HoltTest1 nob2 found they didn't: `vg_metadata` left every LV's tags,
+  and the dump the group's, out of its metadata; fixed 2026-12-13).
   Check dump's warnings and load's plan.txt on the first backup.
+  dump takes it as a raw volume ("nothing bko-holt recognises is on it"):
+  a backup source at `/.bko-holt/raw/<VG>/nobara_reserve.img`, which
+  nothing mounts, so the backup has to stage it. HoltTest1 nob1 (Chopin,
+  2026-12-12) failed load's restore stage (exit 4, "the raw images in the
+  backup couldn't be checked") because ht1.sh staged raw partitions only.
+  ht1.sh now stages raw volumes too (`rawvol_source`, `rawvol_stage`).
+  BackShot1 does as well (bs1-common's `rawvol_*`, README "Raw volumes").
+  `unhinted_check` lets the source through. Phase 1 makes `/.bko-holt/raw`
+  before the manifest. After it, phase 1 streams the LV straight into the
+  repository, a snapshot of its own at `/mnt/bs1-src/.bko-holt/raw/VG/LV.img`.
+  The LV is read once, to one SHA-256, and the stream must be the dump's
+  size; an LV that is open or has a holder (mounted, a VM's disk, a
+  dm-crypt on it) isn't streamed. The tree's backup carries the `.sha256`
+  files, and the snapshots are then merged into one, which load restores
+  from, unless one of them records an incomplete backup (`error_count` or
+  `items_incomplete` in its summary, which the merged snapshot's new
+  summary would lose; they're kept in `baseline/snapshots-premerge.json`).
+  bs1-restore holds
+  each restored LV to that SHA-256 before it excuses the diff's removals
+  under `.bko-holt/raw`.
+- **G7, the A100 run of 2026-12-13:** phase 1 then still staged a sparse
+  copy of the LV on mybig512 and backed the copy up. The reserve holds old
+  LUKS ciphertext, which neither the sparse copy nor the repository can
+  shrink, so the run needed about 101 GiB for the stage plus 101 GiB in the
+  repository. It stopped with "the backup drive hasn't room for the backup
+  with the staged raw volumes", although the preflight had passed: only the
+  stage had been counted. So the LV now streams into the repository with
+  nothing staged, and the preflight and phase 1 count it once at its full
+  size. For a drive too small even for that, the repository can live on
+  Bigfoot's rest-server instead (README "Network repository": `BACKUP_REPO`
+  in bs1.conf, the login's password in the drive's `keys/rest-password`).
 - **G8:** bs1-adopt falls through to `dnf install -y` for `ID=nobara`, and
   its dracut remake is per kernel. Nothing to change.
 - **First boot NVRAM (A100):** the installer's efibootmgr call most likely
@@ -333,6 +370,64 @@ GRUB's defaults, `/etc/kernel/cmdline`, every entry, 90-nobara-lvm.conf and
 the initramfs, and the drive boot checks `/proc/cmdline`. The rehearsal
 needs the user's approval before it is run.
 
+**Result, 2026-12-11: PASS** on Chopin (`cmp-run.sh --reserve 11 12`, the
+stick and drive in the RAM disk, the 128 GiB disk on `/bkoscratch` by
+`DISK_DIR`), from the committed scripts at d028b7e2 and the rescue test
+image `backotter-live-linux-dev.20261209.f5c0310-amd64.img`. 54 checks ok
+over all four boots: bs1-adopt picked `family=S generator=dracut` and the
+second run changed nothing; the drive boot opened `luks-<UUID>` from the
+drive with nothing typed; the nodrive boot took the typed passphrase after
+the 30 s timeout; each boot came from `\EFI\fedora\shimx64.efi` with no
+failed unit. Logs: Chopin `/bkoscratch/nobara-wt/logs/` (the bulk deleted).
+The run needs about 31 GiB (the install about 22 GiB, the drive with the
+ISO about 9 GiB), more than a 30 GiB RAM disk holds.
+
+## The farm guest (nobara44)
+
+`testvm/make-nobara.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
+guest nobara44 for HoltTest. It runs the rehearsal above in its guest mode:
+`NOBARA_GUEST=NAME` and `NOBARA_GUEST_SETUP=FILE` (the farm's setup
+script). Without them the rehearsal is unchanged.
+
+- The install goes onto the same 128 GiB disk (sparse, about 22 GiB
+  written; the plan refuses under about 98 GiB), on virtio this time (vda,
+  serial BKONOBTEST, partitions vda1 to vda3), with OVMF without Secure
+  Boot and the host name NAME. The install VM keeps 8 GiB, so the volumes
+  are the rehearsal's. The scratch (stick and drive, about 9 GiB) goes in
+  TMPDIR, the disk in WORK_DIR.
+- The nobara boot is the disk alone, the passphrase typed. The setup script
+  then runs in adopt's place: root and `tester` get one password
+  (`/root/root-password` and `/root/tester-password` go),
+  multi-user.target becomes the default, and
+  `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes at the end
+  of `GRUB_CMDLINE_LINUX_DEFAULT`, `/etc/kernel/cmdline` and every BLS
+  entry's options, then `grub2-mkconfig`. So systemd-cryptsetup asks on the
+  serial console, where console-boot.py types the passphrase. No drive or
+  nodrive boot; the run prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, and checks it over SSH (`check-boot.txt`). Then the qcow2
+  snapshot `fresh-install` is taken.
+
+The guest dir holds `nobara44.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519`, `uefi-vars.fd` and `vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKONOBTEST --memory 4096`.
+Unit tests: `Guest` in `test_nobara_bootstrap.py`.
+
+**HoltTest from this branch.** The guest is not registered in Test2 and
+has no holds.json line: holds.json only holds back a guest that classes.json
+and the specs already name, and registering one (classes.json family F,
+guest/spec.json, holt/spec.json, estimates, ram-sizes.tsv, the
+holttest1all batch, plan.py's source count, the p2 goldens, a corpus dump
+or a hold) is adding a farm guest, which an OS branch doesn't do. So the
+gate's HoltTest is a by-hand HoltTest1 run (`ht1.sh`, as kali's K5), from
+`~/backotter-work/nobara-wt`, with a bko-holt built from this branch
+(`build-holt.sh linux`, `HT_HOLT`), on /bkoscratch (`HT_RAM=0` under
+`cmp-run.sh --reserve-ssd`). ht1.sh reads the guest only from
+`~/backotter-work/vms/nobara44`, so the run needs a link there to the
+build, on that one host, made with the user's OK and removed after. Its
+verify phase is the fsmeta/judge comparison. Registration, a vm-store
+publish and the corpus dump go to the main machine after the merge.
+
 ## Real run (the A100)
 
 Not done yet. When the user says, put `nobara-bootstrap.sh` and the ISO in
@@ -341,10 +436,10 @@ other keys. Boot the A100 from mybig512's rescue system (the other stick
 unplugged), then run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/nobara/Nobara-44-Desktop-2026-12-04.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It prints the plan, then ends with `BKO-NOBARA-INSTALL-OK`. Unplug mybig512

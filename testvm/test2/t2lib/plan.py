@@ -1198,9 +1198,9 @@ class Planner:
 
     def fit_wall(self, v):
         """Keep holt or guest cell V off each host whose max_wall_x (the host table's limit:
-        choubox's, the slowest host, since 2026-11-18) wall_why says V is too long or too slow
+        choubox's, the slowest host, 2026-11-18 to 2026-12-13; no host's now) wall_why says V is too long or too slow
         for, as long as another host of V's is left: the cap moves a cell, never strands it (a
-        run whose only host is capped, --hosts choubox, runs it there).  Its reasons name the
+        run whose only host is capped runs it there).  Its reasons name the
         hosts it is kept off."""
         if len(v.hosts) < 2:
             return
@@ -2408,7 +2408,7 @@ class Planner:
         pc.reasons += soft[:2]
 
     def holt_code_rule(self, v):
-        """bko-holt's code changed: version-only (carried), plan-visible (R15) or all 100 (holt:code)."""
+        """bko-holt's code changed: version-only (carried), plan-visible (R15) or all 105 (holt:code)."""
         P = v.P
         # R14: rows of a build that isn't CODE's (HoltTest1 runs, --holt-bin sets) count only
         # where equal, whatever the tree's diff says; so does any row when the set is a --holt-bin one.
@@ -2954,8 +2954,8 @@ def check_classes(ctx, holt_names=None, notes=None):
     src = set(fam) | set(h.get("no_family", []))
     if len(fam) != len(set(fam)):
         errs.append("holt: a guest in two families")
-    if len(src - arch_block_names(c)) != 100:
-        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 100 (and the arm64 block's)")
+    if len(src - arch_block_names(c)) != 105:
+        errs.append(f"holt: {len(src - arch_block_names(c))} sources, not 105 (and the arm64 block's)")
     known = set(holt_names or ())
     if not known:
         for f in ctx.facts.values():

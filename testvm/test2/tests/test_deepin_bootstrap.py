@@ -1,5 +1,5 @@
 """deepin-bootstrap.sh (testvm/realworld: deepin 25.3.0 community, the
-immutable deepin-immutable system, on the Thinkpad, the Lenovo A100, from the
+immutable deepin-immutable system, on the A100, from the
 rescue stick, with deepin's own installer backend in a chroot of the ISO's
 live root) and its QEMU rehearsal: the arguments, the pins, and the
 installer's rules as the script's own functions run them from its text: the
@@ -90,7 +90,7 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         self.accepted("S7XMNF0Y787118", ISO, KEYS)
-        self.accepted("--luks", "S7XMNF0Y787118", ISO, KEYS, "thinkpad")
+        self.accepted("--luks", "S7XMNF0Y787118", ISO, KEYS, "a100")
         self.accepted("--luks", "BKODEEPINTEST", ISO, KEYS, "deepintest", "Asia/Shanghai")
         self.accepted("BKODEEPINTEST", ISO, KEYS, "deepintest", "America/Argentina/Buenos_Aires")
 
@@ -98,14 +98,14 @@ class Arguments(unittest.TestCase):
         self.refused("usage:")
         self.refused("usage:", "--luks")
         self.refused("usage:", "S7XMNF0Y787118", ISO)
-        self.refused("usage:", "S7XMNF0Y787118", ISO, KEYS, "thinkpad", "Europe/Paris", "extra")
+        self.refused("usage:", "S7XMNF0Y787118", ISO, KEYS, "a100", "Europe/Paris", "extra")
         self.refused("isn't a disk serial", "S7X MNF", ISO, KEYS)
         self.refused("isn't a disk serial", "S7X;rm", ISO, KEYS)
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", ISO, KEYS, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", ISO, KEYS, "-thinkpad")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", ISO, KEYS, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", ISO, KEYS, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", ISO, KEYS, "think.pad")
-        self.refused("isn't a time zone's name", "S7XMNF0Y787118", ISO, KEYS, "thinkpad", "../etc")
-        self.refused("isn't a time zone's name", "S7XMNF0Y787118", ISO, KEYS, "thinkpad", "Europe/Paris;x")
+        self.refused("isn't a time zone's name", "S7XMNF0Y787118", ISO, KEYS, "a100", "../etc")
+        self.refused("isn't a time zone's name", "S7XMNF0Y787118", ISO, KEYS, "a100", "Europe/Paris;x")
         self.refused("not deepin-desktop-community-25.3.0-amd64.iso", "S7XMNF0Y787118", "/x/deepin-25.2.iso", KEYS)
 
 
@@ -214,12 +214,12 @@ class Policy(Base):
 
 class Settings(Base):
     def test_installer_settings(self):
-        lines = self.out("installer_settings 2 /dev/nvme0n1 thinkpad Europe/Paris bko").splitlines()
+        lines = self.out("installer_settings 2 /dev/nvme0n1 a100 Europe/Paris bko").splitlines()
         kv = dict(l.split("\t", 1) for l in lines)
         self.assertEqual(len(kv), len(lines))
         self.assertEqual(lines[0], "DI_INSTALL_MODE\tauto-no-first-boot")
         self.assertEqual({k: kv[k] for k in ("DI_PARTITION_TYPE", "DI_DEVICE_LIST", "DI_HOSTNAME", "DI_TIMEZONE", "DI_USERNAME")},
-                         {"DI_PARTITION_TYPE": "2", "DI_DEVICE_LIST": "/dev/nvme0n1", "DI_HOSTNAME": "thinkpad",
+                         {"DI_PARTITION_TYPE": "2", "DI_DEVICE_LIST": "/dev/nvme0n1", "DI_HOSTNAME": "a100",
                           "DI_TIMEZONE": "Europe/Paris", "DI_USERNAME": "bko"})
         # The departures for the rescue's sake (docs/design/deepin.md).
         for k in ("DI_USE_RTC_TIME_CONFIG", "DI_IS_SAVE_AUTHORIZED_DATA_CONFIG", "DI_PASSWORD_ENCRYPTION_CONFIG",

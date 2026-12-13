@@ -586,7 +586,7 @@ Done when two corpus builds give the same sha256, leakscan finds 0, and
 
 ## BackShot1 (QEMU rehearsal, then the A100)
 
-**The A100** (`thinkpad.conf`: Lenovo A100, Samsung PM9C1a 512 GB serial
+**The A100** (`a100.conf`: Lenovo A100, Samsung PM9C1a 512 GB serial
 `S7XMNF0Y787118`, onboard Ethernet, French keyboard) runs PikaOS on LUKS
 today ([[pikaos-luks-backshot1]]). KDE Linux replaces it.
 
@@ -599,10 +599,12 @@ Then all over SSH:
 
 1. The pinned sysupdate set (`testvm/kdelinux/pins.sh`: V1's `.erofs` and
    `.efi`, V2's three files, `SHA256SUMS` and `.gpg`) in
-   `/mnt/bs1-backup/iso/kdelinux/sysupdate/` on mybig512, or anywhere the
-   stick reads (*check* room: ~16 GB).
+   `/mnt/bs1-backup/iso/kdelinux/sysupdate/` on the drive (`a100.conf`'s
+   `BACKUP_LABEL`: `bs1-a100`, ext4, partition 4 of the A100's own rescue
+   stick since 2026-12-13, no longer mybig512), or anywhere the stick reads
+   (*check* room: ~16 GB).
 2. `sudo bash /mnt/bs1-backup/backshot1/kdelinux/kdelinux-bootstrap.sh
-   --luks S7XMNF0Y787118 SET_DIR KEYS_DIR thinkpad`: refuses a serial no
+   --luks S7XMNF0Y787118 SET_DIR KEYS_DIR a100`: refuses a serial no
    disk or several disks have, a USB disk, a disk with anything mounted or
    open, and a set whose pinned sums don't match, before erasing anything;
    then erases the disk with that serial and runs `install.sh --guest
@@ -616,7 +618,7 @@ Then all over SSH:
 3. The disk boots by its NVRAM entry; each boot asks the passphrase at
    Plymouth (attended, typed where the US keys would be, issue #303),
    until family U is set up by bs1-adopt (below).
-4. `testvm/kdelinux/steps.sh` over SSH, as root (`ssh root@thinkpad bash -s
+4. `testvm/kdelinux/steps.sh` over SSH, as root (`ssh root@a100 bash -s
    -- STEP ARGS <steps.sh`): `first-boot --keep-target V1`, `user-files
    V1`, `transfers`, `update SET_DIR-or-URL` (V2 by systemd-sysupdate,
    with the delta proxy held), then on V2 `version V2`, `user-files V2`,
@@ -677,8 +679,9 @@ unit wins and ignores the key, the fallback is `root=/dev/mapper/root`
 plus `rd.luks.name=UUID=root` (gpt-auto then leaves the root alone), with
 a *check* that `kde-linux-mount-generator` still finds the top level
 without gpt-auto's root. Also *check* the initrd has `usb-storage`/`uas` (the `block` hook) and the drive's
-filesystem module (XFS on mybig512; there is no `autodetect` hook, so
-`filesystems` should carry them all). If either fails, the A100 run is
+filesystem module (XFS on mybig512; ext4 on `bs1-a100`, the A100's drive
+since 2026-12-13; there is no `autodetect` hook, so `filesystems` should
+carry them all). If either fails, the A100 run is
 family A (attended, front-loaded, [[front-load-manual-tests]]).
 
 ### The run
@@ -1310,6 +1313,7 @@ and default versions.  Unit tests alone had passed with each of these:
   level) it is at `/@system/var/tmp` (795b75bc).
 
 Not covered by the rehearsal: a real drive and firmware (the A100), the
-testbed driver's network backup store (os/kde is not yet merged with it), and
+testbed driver's network backup store (merged into os/kde 2026-12-13 with
+origin/main, not yet rehearsed: `bs1-qemu.py --rest-repo`), and
 a system with more or fewer than two versions (bs1-qemu.py expects exactly one
 other UKI).

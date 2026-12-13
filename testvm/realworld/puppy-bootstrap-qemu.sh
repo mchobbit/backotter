@@ -14,7 +14,7 @@
 # by puppy-bootstrap.sh).  Everything is written in WORK_DIR: the stick's
 # copy (with a fresh key added by stick/add-ssh-key.sh), a 32 GiB NVMe disk
 # (serial BKOPUPTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, logs.  The
+# labelled mybig512, as the A100's), OVMF's variables, keys, logs.  The
 # drive is staged over SSH as mybig512 is: the ISO and the script in
 # backshot1/puppy/, the keys in backshot1/keys/.  The firmware is OVMF's
 # Secure Boot build with an empty store, so Secure Boot is off but
@@ -67,7 +67,7 @@ OVMF=/usr/share/OVMF
 SERIAL=BKOPUPTEST HOST=puptest
 TDEV=nvme0n1 SIZE=32G           # the target disk
 PSUB=/trixiepup64w
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/puppy
 KD=$B/backshot1/keys
@@ -243,16 +243,16 @@ bad=0
 for f in bs1-* *.py; do
     h=$(head -n 1 "$f") || { echo "  unreadable: $f"; bad=1; continue; }
     case $f:$h in
-    *.py:* | *:'#!/usr/bin/env python3' | *:'#!/usr/bin/python3')
+    (*.py:* | *:'#!/usr/bin/env python3' | *:'#!/usr/bin/python3')
         how=python3; python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], "rb").read(), sys.argv[1])' "$f" ;;
-    *:'#!/bin/sh')
+    (*:'#!/bin/sh')
         # bs1-adopt starts in sh and re-execs itself in bash before its
         # bash-only part: bash parses that whole file, sh the rest.
         if grep -q 'exec bash "$0"' "$f"; then how='bash, after its sh start'; bash -n "$f"
         else how=sh; sh -n "$f"; fi ;;
-    *:'#!/bin/bash' | *:'#!/usr/bin/env bash' | *:'# '*)
+    (*:'#!/bin/bash' | *:'#!/usr/bin/env bash' | *:'# '*)
         how=bash; bash -n "$f" ;;
-    *)
+    (*)
         how="nothing parses it: $h"; false ;;
     esac || { echo "  does not parse: $f ($how)"; bad=1; }
 done

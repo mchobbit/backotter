@@ -27,14 +27,16 @@
 #              (and the .caibx, if it lists them); install.sh checks the
 #              signature (with the image's own keyring) and V1's erofs's
 #              bytes against it.  On the A100: /mnt/bs1-backup/iso/kdelinux/
-#              sysupdate on mybig512, or anywhere else (the backup repository
-#              may be a network one: nothing here needs the drive).
+#              sysupdate on the drive (a100.conf's BACKUP_LABEL: bs1-a100, the
+#              ext4 partition 4 of the A100's own rescue stick, since
+#              2026-12-13; *check* its room), or anywhere else (the backup
+#              repository is a network one: nothing here needs the drive).
 #   KEYS_DIR   BackShot1's keys/: authorized_keys (root's login; root's
 #              password stays locked), ssh_host_ed25519_key{,.pub} (the fixed
 #              host key) and, with --luks, disk-passphrase (printf '%s', no
 #              final newline, printable ASCII: it is typed at Plymouth's
 #              prompt until bs1-adopt's family U unlocks from the drive)
-#   HOSTNAME   the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME   the installed system's host name (BackShot1's: a100)
 #   --luks     the installer's "Encrypt system": the root partition LUKS2
 #              (install.sh's parameters), its passphrase KEYS_DIR/
 #              disk-passphrase's bytes, given to cryptsetup as a key file:
@@ -66,7 +68,7 @@
 # After it, on the A100 (K11; every boot until bs1-adopt asks the passphrase
 # at Plymouth: typed on the A100's keyboard, issue #303).  STEPS is
 # steps.sh (beside this script on the drive, or testvm/kdelinux/steps.sh),
-# run over SSH as root with the BackShot1 key (ssh root@thinkpad bash -s
+# run over SSH as root with the BackShot1 key (ssh root@a100 bash -s
 # -- STEP ARGS <STEPS), or from the drive mounted on the installed system:
 #   1. reboot into the disk (its NVRAM entry): V1's first boot, counted;
 #      it blesses itself once the display manager is up (~10 s)

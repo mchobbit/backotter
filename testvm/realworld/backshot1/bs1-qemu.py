@@ -2,6 +2,7 @@
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
 Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander] [--rolog DIR]
+                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -16,7 +17,7 @@ bko-holt and rustic-bko.  Three boots, all over SSH with the guest's key:
 The three share one NVRAM, as a laptop's: WORK_DIR/vars.fd, a fresh store, or a
 copy of GUEST_DIR/uefi-vars.fd when the guest has one and boots with Secure Boot
 off (its install's: cachyos-zfs's has Limine's entry).  The source then boots
-through its boot loader's own entry, as the Thinkpad does, and bs1-restore's
+through its boot loader's own entry, as the A100 does, and bs1-restore's
 load recreates that entry for the restored boot.  A source that booted
 through the firmware's own entry for the disk instead (a fresh store, and
 no entry of its own on a partition: manjaro) has none to recreate, so its
@@ -24,6 +25,13 @@ restored boot is given the disk first as the source's was (bootindex): it
 then goes through the ESP's removable-media loader, which load renews.
 Without that, OVMF's shell, ahead of the disk's entry it makes anew at
 that boot, would take the boot.
+
+With --rest-repo URL (rest:http://bs1@192.168.68.197:8432/bs1, Bigfoot's
+rest-server: README.md, "Network repository") the run's repository goes to
+the REST server, not the drive: the conf gets BACKUP_REPO=URL, the drive
+keys/rest-password (--rest-password FILE, ~/.ssh/backshot1/rest-password
+by default), and the guests reach it through slirp.  Each run makes a
+repository there (URL/RUN) that nothing deletes.
 
 The internal disk is the guest's own size.  The backup is checked to be named
 /mnt/bs1-src (the tree is mounted elsewhere: --as-path) and to keep a file's
@@ -64,7 +72,9 @@ unlock from the drive (docs/design/bs1-luks-unattended.md: families S, D, E
 and B; Z, ZFSBootMenu's hooks for ZFS native encryption: void-zbm-enc; S's
 Ubuntu ZFS keystore, dracut hooks around the zfs module's: ubuntu2610-zfsenc;
 G, Guix's GRUB and initrd: guix15-luks, with --virtio; P, booster's FIFO
-key file from BackShot1's preinit: pikaos4-luks, with --virtio),
+key file from BackShot1's preinit: pikaos4-luks, with --virtio; R, dracut
+without systemd reading rd.luks.key from GRUB's command line: gentoo-luks,
+with --strip-embedded-key),
 the source also:
   (a) runs bs1-adopt again, which must change nothing and remake nothing;
   (b) boots with the drive and nothing typed: "bs1-verify --unlock" must say
@@ -82,7 +92,7 @@ own first boot (and an attended run's restored boots) on the serial console
 and 80 s or --luks-type-at's seconds (KDE Linux's rehearsal: none during
 systemd-boot's menu, whose keys are hot keys).
 --strip-embedded-key first takes a guest's own key file out of crypttab and
-the initramfs (gentoo-systemd, chimera-uefi), so it asks like the Thinkpad.
+the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
 Family U (KDE Linux's global addon: kdelinux-bootstrap-qemu.sh, with
@@ -121,6 +131,14 @@ bs1-backup's log shows ro-mount replaying each into a throwaway snapshot;
 the snapshot holds the markers; the source's disk still passes "make-dirty
 --check" once it is off (sudo); and the restored filesystems hold the
 markers, the future root's also read as / of its own boot.
+
+--detach runs phase 1 as "backshot1 phase1 --detach" does (GF3,
+docs/design/gentoo-finish.md): "bs1-backup --detach", then its exit file
+/run/backotter/phase1.exit polled, and RUN= read from the end of
+phase1.out.  --ssh-drop also starts it through a connection that stays open,
+and once phase 1 is backing up ("==== backing up" in phase1.out, before
+phase1.exit) kills that connection's sshd on the guest (SIGKILL: as a
+dropped link leaves it); phase 1 must still pass.
 
 Exits 0 if all of that held.  Nothing outside WORK_DIR is written.
 """
@@ -302,13 +320,13 @@ cat $t'''
 # "--luks-off puts it back".
 # Family Z's are on the ESP: ZFSBootMenu's image and the hooks beside it;
 # the Ubuntu ZFS keystore's, BackShot1's dracut module.
-LUKS_FILES = ("find /etc/backshot1 /etc/crypttab /etc/crypttab.initramfs /etc/dracut.conf.d /etc/mkinitcpio.conf.d "
+LUKS_FILES = ("find /etc/backshot1 /etc/crypttab /etc/crypttab.initramfs /etc/dracut.conf.d /etc/mkinitcpio.conf.d /etc/default/grub "
               "/etc/initcpio /etc/initramfs-tools/hooks /etc/kernel/cmdline.d /usr/local/lib/backshot1 "
               "/usr/lib/dracut/modules.d/99backshot1 /etc/booster.yaml /boot/refind_linux.conf "
               "/boot/efi/EFI/ZBM /efi/EFI/ZBM -type f 2>/dev/null | LC_ALL=C sort | "
               "while read -r f; do echo \"$f $(sha256sum <\"$f\" | cut -c1-16)\"; done")
 # The families that unlock from the drive (bs1-luks).
-DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P")
+DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P", "R")
 # --rolog (docs/design/rolog.md, R4): the dirty maker, and where bs1-backup's
 # tree has each of its ABRoot targets.
 MAKE_DIRTY = os.path.join(HERE, "..", "..", "rolog", "make-dirty")
@@ -735,6 +753,70 @@ def sysupdate_boots(root, vm, run, restores, fresh=None):
     return vm, True
 
 
+P1 = "/run/backotter"
+
+
+def phase1_detached(root, drop):
+    """Phase 1 by "bs1-backup --detach", polled as backshot1 phase1 --detach
+    polls it (GF3); with DROP, started through a connection that stays open
+    and is killed on the guest (its sshd, SIGKILL) once phase 1 is backing
+    up.  (exit status, the end of phase1.out)."""
+    start = "bash /mnt/bs1-backup/backshot1/bs1-backup --detach"
+    holder = None
+    if drop:
+        # $PPID: this connection's sshd on the guest.
+        holder = subprocess.Popen(["timeout", "7200", *root.base, f"{start} && echo $PPID >{P1}/ssh.pid && exec sleep 7200"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        end = time.monotonic() + 120
+        rc, pid = 1, ""
+        while time.monotonic() < end and holder.poll() is None:
+            time.sleep(3)
+            rc, pid = root.run(f"cat {P1}/ssh.pid", 30)
+            if rc == 0 and pid.strip().isdigit():
+                break
+        started = rc == 0 and pid.strip().isdigit()
+        check(started, f"the detached phase 1 starts through a connection that stays open (its sshd {pid.strip() or 'unknown'})")
+        if not started:
+            if holder.poll() is None:
+                holder.kill()
+            print(holder.communicate()[0][-3000:], flush=True)
+            return 1, ""
+    else:
+        rc, said = root.show(start, 120)
+        check(rc == 0, "the detached phase 1 starts")
+        if rc != 0:
+            return rc, said
+    status, dropped = "", False
+    end = time.monotonic() + 5400
+    while not status and time.monotonic() < end:
+        time.sleep(15)
+        if holder is not None and not dropped:
+            _, said = root.run(f"grep -c '==== backing up' {P1}/phase1.out 2>/dev/null; test -e {P1}/phase1.exit && echo ended", 30)
+            n = (said.split() or [""])[0]
+            if "ended" in said:
+                check(False, "the SSH drop came while phase 1 ran (it ended first)")
+                dropped = True
+            elif n.isdigit() and int(n) > 0:
+                rc, _ = root.run(f"kill -KILL $(cat {P1}/ssh.pid)", 30)
+                try:
+                    holder.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+                    holder.wait()
+                check(rc == 0 and holder.returncode != 0, f"the connection that started phase 1 is dropped while it backs up (ssh exit {holder.returncode})")
+                dropped = True
+        rc, out = root.run(f"cat {P1}/phase1.exit", 30)
+        status = out.strip() if rc == 0 else ""
+    if holder is not None:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait()
+        check(dropped, "the SSH drop happened")
+    _, out = root.show(f"tail -n 40 {P1}/phase1.out", 60)
+    check(status.isdigit(), f"phase1.exit says how phase 1 ended: {status or 'nothing within 90 min'}")
+    return (int(status) if status.isdigit() else 1), out
+
+
 def vm_run_options(guest_dir):
     """The guest's vm-run-options, as words."""
     try:
@@ -791,8 +873,17 @@ def main():
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
     ap.add_argument("--bystander", action="store_true", help="at each rescue boot, one more USB disk that bs1-restore must leave byte for byte as it was")
+    ap.add_argument("--detach", action="store_true", help="phase 1 by bs1-backup --detach, polled, as backshot1 phase1 --detach (GF3)")
+    ap.add_argument("--ssh-drop", action="store_true", help="with --detach: kill the connection that started phase 1 while it backs up")
     ap.add_argument("--rolog", metavar="DIR", help="testvm/rolog/make-dirty's records of GUEST_DIR's overlay: also check its dirty ABRoot filesystems (rolog.md R4)")
+    ap.add_argument("--rest-repo", metavar="URL", help="the repository on a REST server: bs1.conf's BACKUP_REPO (rest:http(s)://USER@HOST:PORT/PATH)")
+    ap.add_argument("--rest-password", metavar="FILE", default=os.path.expanduser("~/.ssh/backshot1/rest-password"),
+                    help="with --rest-repo: the REST login's password, staged as keys/rest-password")
     a = ap.parse_args()
+    if a.rest_repo and not (re.match(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$", a.rest_repo) and os.path.isfile(a.rest_password) and os.path.getsize(a.rest_password) > 0):
+        sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
+    if a.ssh_drop and not a.detach:
+        ap.error("--ssh-drop needs --detach")
     os.makedirs(a.work, exist_ok=True)
     dirty = rolog_targets(os.path.join(a.rolog, "targets.tsv")) if a.rolog else []
     if a.rolog and sorted(t["target"] for t in dirty) != sorted(ROLOG_AT):
@@ -1041,7 +1132,7 @@ def main():
         vm.stop()
         sys.exit("the source guest never answered")
     if a.strip_embedded_key:
-        print("== the guest's own LUKS key file out, so it asks as the Thinkpad does", flush=True)
+        print("== the guest's own LUKS key file out, so it asks as the A100 does", flush=True)
         rc, _ = root.show(STRIP_KEY, 1800)
         check(rc == 0, "the guest's key file is out of crypttab and the initramfs")
         if fails:
@@ -1062,8 +1153,10 @@ def main():
     conf = f"{w}/bs1.conf"
     with open(conf, "w") as f:
         f.write(f"SOURCE_HOST={host}\nINTERNAL_SERIAL={SERIAL}\nBACKUP_LABEL={LABEL}\n")
+        if a.rest_repo:
+            f.write(f"BACKUP_REPO={a.rest_repo}\n")
     scp = ["scp", "-q", *SSH, "-i", key, "-P", str(a.port)]
-    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi")]
+    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi", "rustic")]
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
     names.append(os.path.join(HERE, "..", "..", "holttest1d", "judge.py"))  # bs1-manifest's, on KDE Linux
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
@@ -1075,6 +1168,14 @@ def main():
     # restored system unlocks with from the drive.
     if passfile:
         subprocess.run([*scp, passfile, "root@127.0.0.1:/mnt/bs1-backup/backshot1/keys/disk-passphrase"], check=True)
+    # A network repository: the REST login's password, 600 before a byte
+    # is in it, over SSH's stdin.
+    if a.rest_repo:
+        with open(a.rest_password, "rb") as pw:
+            r_ = subprocess.run(["ssh", *SSH, "-i", key, "-p", str(a.port), "root@127.0.0.1",
+                                 "umask 077 && cat >/mnt/bs1-backup/backshot1/keys/rest-password && chmod 600 /mnt/bs1-backup/backshot1/keys/rest-password"],
+                                stdin=pw)
+        check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
     _, luks_before = root.run(LUKS_FILES, 60)
     rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
     check(rc == 0, "bs1-adopt passes")
@@ -1231,13 +1332,19 @@ def main():
         check(not recovery_prompted("source"), "no recovery key prompt on the source's console: the TPM unsealed")
     # An attended run's restored boots need the passphrase typed.
     typed_restore = mode == "attended" and a.luks_typed
-    rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup")
+    if a.detach:
+        rc, out = phase1_detached(root, a.ssh_drop)
+    else:
+        rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup")
     check(rc == 0, "bs1-backup passes")
     run = next((ln[4:].strip() for ln in out.splitlines() if ln.startswith("RUN=")), None)
     check(run is not None, "bs1-backup names its run")
     if run:
         r = f"/mnt/bs1-backup/backshot1/runs/{run}"
-        rustic = f"/mnt/bs1-backup/backshot1/bin/rustic-bko -r {r}/repo --password-file {r}/repo-password --no-progress --no-cache"
+        # The run's repository, on the drive or the REST server (repo-url),
+        # by bs1-rustic, which adds the REST login's password.
+        rustic = (f"/mnt/bs1-backup/backshot1/bs1-rustic -r \"$(head -n 1 {r}/repo-url 2>/dev/null || echo {r}/repo)\""
+                  f" --password-file {r}/repo-password --no-progress --no-cache")
         rc, out = root.run(f"{rustic} snapshots --json 2>/dev/null", 300)
         try:
             # Grouped ({"group_key", "snapshots"}) unless nothing groups them.
@@ -1245,7 +1352,9 @@ def main():
             paths = [p for g in items for sn in (g["snapshots"] if "snapshots" in g else [g]) for p in sn.get("paths", [])]
         except (ValueError, TypeError, AttributeError, IndexError, KeyError):
             paths = out.strip().splitlines()[-3:]
-        check(paths == ["/mnt/bs1-src"], f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
+        # Raw volumes' images (rawvol_merge) add their own paths to it.
+        check(paths[:1] == ["/mnt/bs1-src"] and all(p.startswith("/mnt/bs1-src/.bko-holt/raw/") for p in paths[1:]),
+              f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
             where, missed = "", []
             places = probe_places([probe_dir] + ([probe_alt] if probe_alt else []), tree)

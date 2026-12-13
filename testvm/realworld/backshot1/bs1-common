@@ -1,7 +1,8 @@
 # BackShot1: what bs1-backup, bs1-restore and bs1-verify share.  Sourced.
 #
 # bs1.conf, beside this file, names the machine: SOURCE_HOST, INTERNAL_SERIAL,
-# BACKUP_LABEL.  Everything acts on the disk with that serial, never a /dev name.
+# BACKUP_LABEL, and the names it had before, FORMER_NAMES.  Everything acts
+# on the disk with that serial, never a /dev name.
 
 set -uo pipefail
 # Then NixOS's two, and Guix System's three: neither has any of the others.
@@ -52,6 +53,10 @@ run() {
 must() { run "$@" || die "this failed: $*"; }
 
 [[ $EUID -eq 0 ]] || { echo "$0: run it as root" >&2; exit 2; }
+
+# our_name NAME: NAME is this testbed's, now (SOURCE_HOST) or before it was
+# renamed (FORMER_NAMES: until its next bs1-adopt, or in a backup from then).
+our_name() { [[ -n $1 && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" $1 "* ]]; }
 
 # Artix has no hostname command.  Up to the first dot: Slackware's rc.M sets
 # the kernel's host name to /etc/HOSTNAME's, fully qualified
@@ -569,6 +574,47 @@ on_disk() {
     return 1
 }
 
+# btrfs_subvols DISK: each btrfs filesystem mounted from DISK, its mounts and
+# its subvolumes (btrfs subvolume list -a: nested ones and those nothing
+# mounts too), for bs1-verify's btrfs_subvols_compare (GF3,
+# docs/design/gentoo-finish.md: a nested /srv subvolume nothing checked).
+# Tab-separated lines; KEY names the filesystem by its first mount point in
+# C order, as the restored system mounts it again (not by device, which may
+# change, nor by subvolume ID):
+#   fs KEY DEVICE
+#   mount KEY TARGET FSROOT        (each mount: what the backup reached)
+#   subvol KEY ro|rw PATH          (PATH from the top level, no <FS_TREE>/)
+# Mounts of BackShot1's own (the tree at /run/bs1-src, RO_MOUNTS, the
+# snapshot's /mnt/bs1-src) aren't the system's, and are left out.  Nothing
+# on a system without btrfs; says why on stderr and false if a btrfs is
+# mounted and its subvolumes can't be listed.
+btrfs_subvols() {
+    local disk=$1 mounts dev key out ro
+    mounts=$({ findmnt -rno SOURCE,TARGET,FSROOT -t btrfs || true; } | while read -r src target root; do
+        target=$(printf '%b' "$target")
+        case $target in (/run/bs1-*|/mnt/bs1-*) continue ;; esac
+        on_disk "$src" "$disk" || continue
+        printf '%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")"
+    done | LC_ALL=C sort)
+    [[ -n $mounts ]] || return 0
+    command -v btrfs >/dev/null || { echo "btrfs isn't installed, and $(cut -f2 <<<"$mounts" | paste -sd ' ' -) are btrfs" >&2; return 1; }
+    while read -r dev; do
+        key=$(awk -F'\t' -v d="$dev" '$1 == d { print $2; exit }' <<<"$mounts")
+        printf 'fs\t%s\t%s\n' "$key" "$dev"
+        awk -F'\t' -v d="$dev" -v k="$key" '$1 == d { print "mount\t" k "\t" $2 "\t" $3 }' <<<"$mounts"
+        out=$(btrfs subvolume list -a "$key") || { echo "btrfs subvolume list -a $key failed" >&2; return 1; }
+        ro=$(btrfs subvolume list -a -r "$key") || { echo "btrfs subvolume list -a -r $key failed" >&2; return 1; }
+        ro=$(awk '$1 == "ID" { printf "%s ", $2 }' <<<"$ro")
+        awk -v k="$key" -v ro="$ro" '
+            BEGIN { n = split(ro, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+            $1 == "ID" && (i = index($0, " path ")) {
+                p = substr($0, i + 6)
+                sub(/^<FS_TREE>\//, "", p)
+                print "subvol\t" k "\t" (($2 in r) ? "ro" : "rw") "\t" p
+            }' <<<"$out" | LC_ALL=C sort
+    done < <(cut -f1 <<<"$mounts" | LC_ALL=C sort -u)
+}
+
 # The real filesystems mounted from DISK, parents first: PATH<tab>FROM<tab>FSTYPE,
 # PATH where the tree has it, FROM where the running system mounts it.  They
 # are one path but on ostree, where LAYOUT (bko-holt dump's) is read: its
@@ -633,12 +679,18 @@ PY
 # What the tree's filesystems hold, in bytes, each filesystem counted once:
 # three mounts of one btrfs are one filesystem.  df -Pk, not GNU's -B1
 # --output, which FreeBSD's df (Chimera's) lacks: POSIX's columns, in KiB.
+# "BYTES SKIPPED": SKIPPED, the sources under RO_MOUNTS that aren't mounted
+# yet (the preflight's, on ABRoot, SteamOS, Puppy, EasyOS: phase 1 mounts
+# them), not counted, and no df error for them.
 space_in_use() {
     local from fs kib
     kib=$(internal_mounts "$@" | while IFS=$'\t' read -r _ from fs; do
+        if [[ $from == "$RO_MOUNTS"/* ]] && ! findmnt -rn --mountpoint "$from" >/dev/null 2>&1; then
+            echo "- 0"; continue
+        fi
         df -Pk "$from" | awk 'NR == 2 { print $1, $3 }'
-    done | awk '{ sub(/\[.*/, "", $1) } !seen[$1]++ { n += $2 } END { print n + 0 }') || return
-    echo $((kib * 1024))
+    done | awk '$1 == "-" { s++; next } { sub(/\[.*/, "", $1) } !seen[$1]++ { n += $2 } END { print n + 0, s + 0 }') || return
+    echo "$((${kib%% *} * 1024)) ${kib#* }"
 }
 
 # mount_cbm_esp DISK: Solus keeps its ESP out of fstab, and clr-boot-manager
@@ -910,6 +962,396 @@ rawpart_unstage() {
     RAWPART_STAGE='' RAWPART_MADE=''
 }
 
+# Raw volumes (crate::qubes::raw_volumes: an LV bko-holt dump takes as its
+# bytes, not its files: Nobara's read-only nobara_reserve, which holds no
+# file system, docs/design/nobara.md G7; one holding a partition table or a
+# type load can't make).  The dump lists each as a backup source of fstype
+# raw, from null, at /.bko-holt/raw/VG/LV.img of the backup's tree, which
+# load looks for before it erases anything (in the snapshot it restores,
+# by the archiver's ls, with its size) and writes back to its LV (bko-holt
+# raw-write, by the archiver's dump, checked by the LV.img.sha256 beside
+# it); no mount has it.  rawvol_mountpoint, before the baseline's manifest,
+# makes /.bko-holt/raw in the running root (the tree's bind of / shows it),
+# so that the manifest records it: load restores that directory (only what
+# is under it goes to the LVs), unlike rawpart's.  rawvol_stream LAYOUT
+# STAGE RECORD, after the manifest and the repository's init, streams each
+# LV straight into the repository (RUSTIC), its own snapshot by rustic-bko
+# backup from stdin at SNAP/.bko-holt/raw/VG/LV.img, read once: RAWVOL_TEE_PY
+# reads it, hashes and counts what it passes on, so the SHA-256 is of the
+# very bytes the repository took (LV.img.sha256; RECORD, baseline/rawvol.txt,
+# "VG/LV BYTES SHA256 DEVICE", which bs1-restore holds the restored LV to),
+# and a stream of another size than the dump's LV fails it.  Nothing of the
+# LV lands on the drive, which so needs room for the repository's share
+# alone (with the repository on the drive: each LV at its full size,
+# checked before it streams), not for a copy as well (the A100's run of
+# 2026-12-13 ran out of room with both).  An LV that isn't active is
+# activated for it (lvchange -ay -K) and deactivated again.  STAGE (on the
+# drive) holds the .sha256 files alone, as VG/LV.img.sha256; it is given
+# the mount point's owner, mode, xattrs and times (the backup's node of
+# /.bko-holt/raw is STAGE's root) and bound read-only at TREE/.bko-holt/raw
+# for the tree's backup.  rawvol_merge LAYOUT, after it, merges the tree's
+# snapshot and the LVs' into one (rustic-bko merge --delete, as
+# bko-stick-backup merges its ESP copies' snapshot: a directory both have
+# keeps the tree's node, which has times where the stdin snapshots' made-up
+# directories have none), so the one snapshot load restores from holds the
+# images where it looks, and checks it does, by ls, as load does.
+# rawvol_unstage undoes the stage, the mount point and the activation,
+# after the backup and on every exit.  rawvol_mountpoint and rawvol_stream
+# run in this shell, not in $(...), so that rawvol_unstage knows what they
+# made: each says what it did, or why not, in RAWVOL_SAY.  Nothing when the
+# layout lists none.
+RAWVOL=.bko-holt/raw
+RAWVOL_ROOT='' RAWVOL_DEVDIR=/dev RAWVOL_SYSBLOCK=/sys/block
+# py_out SCRIPT ARGS...: python3 -c SCRIPT ARGS (standard input its own),
+# what it printed; or, when it fails, why, never nothing (the last line of
+# what it printed, and its standard error's last, a traceback's exception),
+# and false.
+py_out() {
+    local out err ef rc=0
+    ef=$(mktemp "${TMPDIR:-/tmp}/bs1-py.XXXXXX") || { echo "no temporary file for python3's standard error"; return 1; }
+    out=$(python3 -c "$@" 2>"$ef") || rc=$?
+    err=$(grep . "$ef" | tail -n 1)
+    rm -f "$ef"
+    if ((rc == 0)); then
+        [[ -z $out ]] || printf '%s\n' "$out"
+        return 0
+    fi
+    out=$(grep . <<<"$out" | tail -n 1)
+    [[ -z $out || -z $err ]] || out+=" ($err)"
+    echo "${out:-${err:-python3 exited $rc and said nothing}}"
+    return 1
+}
+RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED='' RAWVOL_SAY=''
+# A line each: VG LV SIZE_BYTES PATH ("?" first for one that isn't
+# /dev/VG/LV at /.bko-holt/raw/VG/LV.img, SIZE "?" for one with no size):
+# ht1.sh's.
+RAWVOLS_PY='import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get("storage") or {}
+size = {}
+for g in (st.get("lvm") or {}).get("volume_groups") or []:
+    for l in g.get("logical_volumes") or []:
+        size[(g.get("name"), l.get("name"))] = l.get("size_bytes")
+for b in st.get("backup_sources") or []:
+    p, src = str(b.get("path") or ""), str(b.get("source") or "")
+    if b.get("fstype") != "raw" or not p.startswith("/.bko-holt/raw/"):
+        continue
+    w = src[len("/dev/"):].split("/") if src.startswith("/dev/") else []
+    if len(w) != 2 or not all(w) or p != f"/.bko-holt/raw/{w[0]}/{w[1]}.img":
+        print("?", src or "?", "?", p)
+        continue
+    print(w[0], w[1], size.get((w[0], w[1])) or "?", p)'
+# SRC DST: DST (a directory) given SRC's owner, mode, xattrs (ACLs and the
+# SELinux label among them) and atime and mtime: ht1.sh's.
+RAWVOL_META_PY='import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+st = os.lstat(src)
+os.chown(dst, st.st_uid, st.st_gid)
+os.chmod(dst, st.st_mode & 0o7777)
+for n in os.listxattr(src, follow_symlinks=False):
+    os.setxattr(dst, n, os.getxattr(src, n, follow_symlinks=False), follow_symlinks=False)
+os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)'
+# rawvol_list LAYOUT: RAWVOLS_PY's lines; or why not, and false, for one
+# load couldn't find or the dump has no size of.
+rawvol_list() {
+    local out
+    out=$(py_out "$RAWVOLS_PY" "$1") || { echo "can't read the raw volumes in $1: $out"; return 1; }
+    if grep -q '^?' <<<"$out"; then
+        echo "a raw volume's source isn't /dev/VG/LV at /$RAWVOL/VG/LV.img: $(grep '^?' <<<"$out" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
+    fi
+    if awk 'NF && $3 !~ /^[0-9]+$/ { f = 1 } END { exit !f }' <<<"$out"; then
+        echo "the dump has no size of the raw volume $(awk 'NF && $3 !~ /^[0-9]+$/ { print $1 "/" $2; exit }' <<<"$out")"; return 1
+    fi
+    [[ -z $out ]] || printf '%s\n' "$out"
+}
+# rawvol_bytes LAYOUT: what the raw volumes hold at their full size, in bytes (0: none).
+rawvol_bytes() {
+    local l
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    awk 'NF { n += $3 } END { print n + 0 }' <<<"$l"
+}
+# rawvol_size DEVICE: its size in bytes.
+rawvol_size() {
+    blockdev --getsize64 "$1" 2>/dev/null || stat -L -c %s "$1"
+}
+# rawvol_busy DEV: why DEV (/dev/VG/LV) mustn't be read for the stream,
+# and true: its device-mapper device is open (dmsetup's open count: it's
+# mounted, or a program or a VM has it) or held (a holder in sysfs: a
+# dm-crypt, a partition mapping, an md array on it), so its bytes may be
+# changing under the read; or that can't be told.  False, saying nothing,
+# when it's neither.  Before the stream opens it, so its reader isn't
+# counted.
+rawvol_busy() {
+    local node dm name open h holders=''
+    node=$(readlink -f "$1" 2>/dev/null) || node=''
+    dm=${node##*/}
+    [[ $dm =~ ^dm-[0-9]+$ ]] || { echo "$1 isn't a device-mapper device (${node:-unresolved}), so whether it's in use can't be told"; return 0; }
+    name=$(cat "$RAWVOL_SYSBLOCK/$dm/dm/name" 2>/dev/null) || name=''
+    [[ -n $name ]] || { echo "$1 ($dm) has no device-mapper name in $RAWVOL_SYSBLOCK/$dm/dm, so whether it's in use can't be told"; return 0; }
+    open=$(dmsetup info -c --noheadings -o open -- "$name" 2>/dev/null | tr -d ' ') || open=''
+    [[ $open =~ ^[0-9]+$ ]] || { echo "dmsetup info can't tell whether $1 ($dm, $name) is open"; return 0; }
+    ((open == 0)) || { echo "$1 ($dm, $name) is open ($open): mounted, or a program or a VM has it, so its bytes may change while they're read; stop what uses it and back up again"; return 0; }
+    for h in "$RAWVOL_SYSBLOCK/$dm/holders/"*; do
+        [[ -e $h || -L $h ]] || continue
+        holders+=" ${h##*/}$( [[ -r $RAWVOL_SYSBLOCK/${h##*/}/dm/name ]] && printf ' (%s)' "$(cat "$RAWVOL_SYSBLOCK/${h##*/}/dm/name")")"
+    done
+    [[ -z $holders ]] || { echo "$1 ($dm, $name) is held by$holders, so its bytes may change while they're read; close what's on it and back up again"; return 0; }
+    return 1
+}
+# rawvol_preflight LAYOUT: what phase 1 will stage, or why it can't, and
+# false: an active LV whose size isn't the dump's.  Changes nothing.
+rawvol_preflight() {
+    local l vg lv bytes have why n=0 off=''
+    l=$(rawvol_list "$1") || { echo "$l"; return 1; }
+    [[ -n $l ]] || return 0
+    while read -r vg lv bytes _; do
+        if [[ -e $RAWVOL_DEVDIR/$vg/$lv ]]; then
+            have=$(rawvol_size "$RAWVOL_DEVDIR/$vg/$lv") || have='?'
+            [[ $have == "$bytes" ]] || { echo "the raw volume $vg/$lv holds $have bytes, the dump's LV $bytes"; return 1; }
+            if why=$(rawvol_busy "$RAWVOL_DEVDIR/$vg/$lv"); then echo "the raw volume $vg/$lv can't be streamed: $why"; return 1; fi
+        else
+            off+=" $vg/$lv"
+        fi
+        n=$((n + 1))
+    done <<<"$l"
+    echo "phase 1 streams $n raw volumes ($(($(awk '{ n += $3 } END { print n + 0 }' <<<"$l") / 1048576)) MiB at their full size: $(awk '{ printf "%s%s/%s", (n++ ? " " : ""), $1, $2 }' <<<"$l")) from the LV straight into the repository at /$RAWVOL, each read once to its SHA-256, nothing of it staged on the drive${off:+; not active, so phase 1 activates them for the stream (lvchange -ay -K) and deactivates them after:$off}"
+}
+rawvol_mountpoint() {
+    local d
+    RAWVOL_SAY=''
+    for d in "$RAWVOL_ROOT/.bko-holt" "$RAWVOL_ROOT/$RAWVOL"; do
+        [[ -d $d && ! -L $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || { RAWVOL_SAY="$d is there and isn't a directory"; return 1; }
+        mkdir -m 700 "$d" || { RAWVOL_SAY="can't make $d"; return 1; }
+        RAWVOL_MADE="$d $RAWVOL_MADE"
+    done
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL (its bind of / doesn't show /$RAWVOL)"; return 1; }
+    RAWVOL_SAY="/$RAWVOL, the raw volumes' mount point for the backup, is in the running root${RAWVOL_MADE:+ (made: $RAWVOL_MADE)}, so the baseline's manifest has it as the restore brings it back"
+}
+# PATH SUMFILE: PATH's bytes to stdout, read once, and "SHA256 BYTES" of
+# what was passed on in SUMFILE once all of it was (none if it failed).
+RAWVOL_TEE_PY='import hashlib, sys
+src, sumf = sys.argv[1], sys.argv[2]
+h, n, w = hashlib.sha256(), 0, sys.stdout.buffer
+with open(src, "rb", buffering=0) as f:
+    while True:
+        b = f.read(4 << 20)
+        if not b:
+            break
+        h.update(b)
+        n += len(b)
+        w.write(b)
+w.flush()
+with open(sumf, "w") as o:
+    o.write("%s %d\n" % (h.hexdigest(), n))'
+# shellcheck disable=SC2034  # (RAWVOL_SAY: the caller's to say)
+rawvol_stream() {
+    local layout=$1 stage=$2 rec=$3 l vg lv bytes dev have free sum got err a n=0 ondrive=yes
+    local -a pst
+    RAWVOL_SAY=''
+    l=$(rawvol_list "$layout") || { RAWVOL_SAY=$l; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -d $TREE/$RAWVOL ]] || { RAWVOL_SAY="the tree has no $RAWVOL to bind the checksums at (rawvol_mountpoint makes it)"; return 1; }
+    [[ ${#RUSTIC[@]} -gt 0 ]] || { RAWVOL_SAY="no repository to stream the raw volumes into (rustic_in)"; return 1; }
+    for a in "${RUSTIC[@]}"; do [[ $a != rest:* ]] || ondrive=no; done
+    [[ ! -e $stage ]] || { RAWVOL_SAY="$stage is there already"; return 1; }
+    RAWVOL_STAGE=$stage
+    mkdir -p "$stage" || { RAWVOL_SAY="can't make $stage"; return 1; }
+    : >"$rec" || { RAWVOL_SAY="can't write $rec"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            if lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1; then RAWVOL_ACTIVATED+=" $vg/$lv"; fi
+            udevadm settle </dev/null >/dev/null 2>&1
+            [[ -e $dev ]] || { RAWVOL_SAY="$vg/$lv isn't active, and lvchange -ay -K $vg/$lv didn't make $dev"; return 1; }
+        fi
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: $dev holds $have bytes, the dump's LV $bytes"; return 1; }
+        if err=$(rawvol_busy "$dev"); then RAWVOL_SAY="$vg/$lv: not streamed: $err"; return 1; fi
+        # The repository's growth, on the drive: the LV at its full size,
+        # as if none of it compressed (old ciphertext doesn't).  df -Pk:
+        # POSIX's columns, in KiB.
+        if [[ $ondrive == yes ]]; then
+            free=$(df -Pk "$stage" | awk 'NR == 2 { print $4 }')
+            [[ $free =~ ^[0-9]+$ ]] || free=0
+            free=$((free * 1024))
+            ((free > bytes)) || { RAWVOL_SAY="$vg/$lv: $((bytes / 1048576)) MiB wouldn't surely fit in the repository on the drive ($((free / 1048576)) MiB free)"; return 1; }
+        fi
+        mkdir -p "$stage/$vg" || { RAWVOL_SAY="can't make $stage/$vg"; return 1; }
+        rm -f "$stage.sum"
+        say "\$ python3 (RAWVOL_TEE_PY: $dev, read once to its SHA-256) | ${RUSTIC[*]} backup - --stdin-filename $SNAP/$RAWVOL/$vg/$lv.img"
+        python3 -c "$RAWVOL_TEE_PY" "$dev" "$stage.sum" 2>"$stage.err" |
+            "${RUSTIC[@]}" backup - --stdin-filename "$SNAP/$RAWVOL/$vg/$lv.img" >>"$LOG" 2>&1
+        pst=("${PIPESTATUS[@]}")
+        err=$(grep . "$stage.err" 2>/dev/null | tail -n 1)
+        cat "$stage.err" >>"$LOG" 2>/dev/null
+        rm -f "$stage.err"
+        [[ ${pst[0]} -eq 0 ]] || { RAWVOL_SAY="$vg/$lv: reading $dev failed (exit ${pst[0]}: ${err:-it said nothing})"; rm -f "$stage.sum"; return 1; }
+        [[ ${pst[1]} -eq 0 ]] || { RAWVOL_SAY="$vg/$lv: rustic-bko's backup of its stream failed (exit ${pst[1]}; run.log says why)"; rm -f "$stage.sum"; return 1; }
+        read -r sum got _ <"$stage.sum" 2>/dev/null || sum=''
+        rm -f "$stage.sum"
+        [[ $sum =~ ^[0-9a-f]{64}$ ]] || { RAWVOL_SAY="$vg/$lv: no SHA-256 of the stream"; return 1; }
+        [[ $got == "$bytes" ]] || { RAWVOL_SAY="$vg/$lv: the stream held ${got:-?} bytes, not the LV's $bytes"; return 1; }
+        echo "$sum  $lv.img" >"$stage/$vg/$lv.img.sha256"
+        echo "$vg/$lv $bytes $sum $dev" >>"$rec"
+        n=$((n + 1))
+    done 3<<<"$l"
+    if ! err=$(python3 -c "$RAWVOL_META_PY" "$TREE/$RAWVOL" "$stage" 2>&1); then
+        RAWVOL_SAY="give the stage the owner, mode, xattrs and times of /$RAWVOL: $(tail -n 1 <<<"$err")"; return 1
+    fi
+    if ! { mount --bind "$stage" "$TREE/$RAWVOL" && mount --make-private "$TREE/$RAWVOL" &&
+           mount -o remount,bind,ro "$TREE/$RAWVOL"; }; then
+        RAWVOL_SAY="can't bind $stage read-only at $TREE/$RAWVOL"; return 1
+    fi
+    RAWVOL_SAY="$n raw volumes streamed from the LV into the repository, a snapshot each at $SNAP/$RAWVOL/VG/LV.img, each its dump's size and read once to its SHA-256 (in ${rec##*/}, and LV.img.sha256 staged beside it, bound read-only at $RAWVOL for the tree's backup): $(awk '{ printf "%s%s (%s bytes)", (n++ ? ", " : ""), $1, $2 }' "$rec")"
+}
+# The snapshots' IDs for rawvol_merge, from `snapshots --json` on stdin
+# (grouped or not): the tree's (paths SNAP alone) first, then each raw
+# volume's (paths its image alone), in the order argv names the images;
+# or why not, and exit 1: one missing, or twice, or a snapshot of anything
+# else (each run's repository holds this run's alone), or one whose
+# summary has an error_count or items_incomplete that isn't 0 (a backup
+# that left something out: the merge's new summary wouldn't say so).
+RAWVOL_SNAPS_PY='import json, sys
+snap, images = sys.argv[1], sys.argv[2:]
+items = json.load(sys.stdin)
+sns = [s for g in items for s in (g["snapshots"] if isinstance(g, dict) and "snapshots" in g else [g])]
+by, short = {}, []
+for s in sns:
+    by.setdefault(tuple(s.get("paths") or []), []).append(s.get("id") or "?")
+    sm = s.get("summary") or {}
+    for k in ("error_count", "items_incomplete"):
+        if sm.get(k):
+            short.append("%s of %s %s" % (k, (s.get("paths") or ["?"])[0], sm.get(k)))
+out, bad = [], []
+for p in [snap] + images:
+    ids = by.pop((p,), [])
+    if len(ids) != 1:
+        bad.append(f"{len(ids)} snapshots of {p}")
+    else:
+        out.append(ids[0])
+bad += [f"a snapshot of {list(k)}" for k in by]
+if bad:
+    print("the repository should hold one snapshot of the tree and one of each raw volume, and holds " + "; ".join(bad))
+    sys.exit(1)
+if short:
+    print("a snapshot to merge is of an incomplete backup (in its summary: " + "; ".join(short) + "): the merged one would not say so")
+    sys.exit(1)
+print("\n".join(out))'
+# The images in the merged snapshot, from `ls --json --long --recursive
+# latest:SNAP/.bko-holt` on stdin (as load's plan lists them,
+# load/rawlist.rs): each "VG/LV BYTES" of argv must be a file of BYTES at
+# raw/VG/LV.img with raw/VG/LV.img.sha256 beside it.  Says what is amiss,
+# and exit 1.
+RAWVOL_LS_PY='import json, sys
+nodes = json.load(sys.stdin)
+have = {n.get("path"): n for n in nodes if isinstance(n, dict) and n.get("type") == "file"}
+bad = []
+for vl, size in zip(sys.argv[1::2], sys.argv[2::2]):
+    img = have.get(f"raw/{vl}.img")
+    if img is None:
+        bad.append(f"no {vl}.img")
+    elif img.get("size") != int(size):
+        bad.append("%s.img holds %s bytes, not %s" % (vl, img.get("size"), size))
+    if f"raw/{vl}.img.sha256" not in have:
+        bad.append(f"no {vl}.img.sha256")
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)'
+# shellcheck disable=SC2034  # (RAWVOL_SAY: the caller's to say)
+rawvol_merge() {
+    local layout=$1 keep=${2:-} l ids out pairs n
+    RAWVOL_SAY=''
+    l=$(rawvol_list "$layout") || { RAWVOL_SAY=$l; return 1; }
+    [[ -n $l ]] || return 0
+    out=$("${RUSTIC[@]}" snapshots --json 2>>"$LOG") || { RAWVOL_SAY="rustic-bko snapshots failed before the merge"; return 1; }
+    # The snapshots as they were, summaries and all: the merged one has a
+    # summary of its own.
+    if [[ -n $keep ]]; then
+        printf '%s\n' "$out" >"$keep" || { RAWVOL_SAY="can't keep the snapshots before the merge in $keep"; return 1; }
+    fi
+    # shellcheck disable=SC2046  # the images, one word each (no blank in a VG or LV name)
+    ids=$(py_out "$RAWVOL_SNAPS_PY" "$SNAP" $(awk -v s="$SNAP/$RAWVOL" '{ print s "/" $1 "/" $2 ".img" }' <<<"$l") <<<"$out") ||
+        { RAWVOL_SAY=$ids; return 1; }
+    say "\$ ${RUSTIC[*]} merge --delete $(tr '\n' ' ' <<<"$ids")"
+    # shellcheck disable=SC2086  # the IDs, one word each
+    "${RUSTIC[@]}" merge --delete $ids >>"$LOG" 2>&1 || { RAWVOL_SAY="rustic-bko merge failed (run.log says why)"; return 1; }
+    out=$("${RUSTIC[@]}" snapshots --json 2>>"$LOG") || { RAWVOL_SAY="rustic-bko snapshots failed after the merge"; return 1; }
+    n=$(py_out 'import json, sys
+print(sum(len(g["snapshots"]) if isinstance(g, dict) and "snapshots" in g else 1 for g in json.load(sys.stdin)))' <<<"$out") ||
+        { RAWVOL_SAY="can't count the snapshots after the merge: $n"; return 1; }
+    [[ $n == 1 ]] || { RAWVOL_SAY="the repository holds $n snapshots after the merge, not one"; return 1; }
+    out=$("${RUSTIC[@]}" ls --json --long --recursive "latest:$SNAP/.bko-holt" 2>>"$LOG") ||
+        { RAWVOL_SAY="rustic-bko ls of latest:$SNAP/.bko-holt failed after the merge, as load's would"; return 1; }
+    pairs=$(awk '{ print $1 "/" $2, $3 }' <<<"$l")
+    # shellcheck disable=SC2086  # VG/LV BYTES pairs
+    out=$(py_out "$RAWVOL_LS_PY" $pairs <<<"$out") || { RAWVOL_SAY="the merged snapshot's $SNAP/$RAWVOL isn't what load will look for: $out"; return 1; }
+    RAWVOL_SAY="the tree's snapshot and the raw volumes' $(grep -c . <<<"$l") merged into one, which holds each image at /$RAWVOL/VG/LV.img at its LV's size, with its .sha256, as load's plan lists them"
+}
+rawvol_unstage() {
+    local d l
+    [[ -n $RAWVOL_STAGE$RAWVOL_MADE$RAWVOL_ACTIVATED ]] || return 0
+    if findmnt -rn "$TREE/$RAWVOL" >/dev/null 2>&1; then umount "$TREE/$RAWVOL" 2>/dev/null || umount -l "$TREE/$RAWVOL"; fi
+    [[ -z $RAWVOL_STAGE ]] || rm -rf "$RAWVOL_STAGE" "$RAWVOL_STAGE.sum" "$RAWVOL_STAGE.err"
+    for l in $RAWVOL_ACTIVATED; do
+        lvchange -an "$l" </dev/null >/dev/null 2>&1 || say "couldn't deactivate $l again (phase 1 activated it to copy it)"
+    done
+    for d in $RAWVOL_MADE; do rmdir "$d" 2>/dev/null; done
+    RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED=''
+}
+# rawvol_same LAYOUT RECORD: each raw volume LAYOUT lists, on the restored
+# disk (in the rescue system, after load's restore stage), holds the bytes
+# phase 1 staged: its size and SHA-256 are RECORD's (baseline/rawvol.txt),
+# read from the LV itself, not skipped.  An LV load left inactive is
+# activated (lvchange -ay -K).  A line each, "VG/LV BYTES SHA256 same" or
+# "DIFFERS ...", and false if any differs or can't be read.
+rawvol_same() {
+    local l vg lv bytes want dev have sum bad=0
+    l=$(rawvol_list "$1") || { echo "DIFFERS $l"; return 1; }
+    [[ -n $l ]] || return 0
+    [[ -s $2 ]] || { echo "DIFFERS no record of the staged raw volumes ($2)"; return 1; }
+    while read -r vg lv bytes _ <&3; do
+        want=$(awk -v k="$vg/$lv" '$1 == k { print $2, $3 }' "$2" | tail -n 1)
+        [[ -n $want ]] || { echo "DIFFERS $vg/$lv: not in $2"; bad=1; continue; }
+        [[ ${want%% *} == "$bytes" ]] || { echo "DIFFERS $vg/$lv: the record has ${want%% *} bytes, the layout $bytes"; bad=1; continue; }
+        dev=$RAWVOL_DEVDIR/$vg/$lv
+        if [[ ! -e $dev ]]; then
+            lvchange -ay -K "$vg/$lv" </dev/null >/dev/null 2>&1
+            udevadm settle </dev/null >/dev/null 2>&1
+        fi
+        [[ -e $dev ]] || { echo "DIFFERS $vg/$lv: no $dev"; bad=1; continue; }
+        have=$(rawvol_size "$dev") || have='?'
+        [[ $have == "$bytes" ]] || { echo "DIFFERS $vg/$lv: $dev holds $have bytes, the source's $bytes"; bad=1; continue; }
+        sum=$(sha256sum <"$dev" | cut -c1-64)
+        [[ $sum == "${want#* }" ]] || { echo "DIFFERS $vg/$lv: $dev's SHA-256 is ${sum:-unreadable}, the source's ${want#* }"; bad=1; continue; }
+        echo "$vg/$lv $bytes $sum same"
+    done 3<<<"$l"
+    return "$bad"
+}
+
+# room_need DISK LAYOUT: what phase 1 needs free on the drive, as "BYTES
+# WHAT".  With the repository on the drive (BACKUP_REPO unset): what the
+# tree's filesystems hold (space_in_use), each raw partition twice (staged
+# on the drive, then in the repository) and each raw volume once at its
+# full size, as if none of it compressed (streamed into the repository,
+# never staged).  With a network repository the drive holds the run's
+# records and the raw partitions' stage alone.  Or why not, and false.
+room_need() {
+    local raw rv used skip inuse
+    raw=$(rawpart_bytes "$2") || { echo "can't read the raw partitions in $2"; return 1; }
+    rv=$(rawvol_bytes "$2") || { echo "$rv"; return 1; }
+    if [[ -n $BACKUP_REPO ]]; then
+        echo "$raw the raw partitions' stage ($((raw / 1048576)) MiB) alone: the repository is on the network ($BACKUP_REPO)"
+        return 0
+    fi
+    used=$(space_in_use "$1" "$2") || { echo "can't tell what the tree's filesystems hold"; return 1; }
+    skip=${used#* } used=${used%% *}
+    [[ $skip =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || { echo "can't tell what the tree's filesystems hold"; return 1; }
+    inuse="in use $((used / 1048576)) MiB"
+    ((skip == 0)) || inuse="in use at least $((used / 1048576)) MiB ($skip sources under $RO_MOUNTS not counted: phase 1 mounts them)"
+    echo "$((used + 2 * raw + rv)) $inuse, raw partitions $((raw / 1048576)) MiB twice (staged, then in the repository), raw volumes $((rv / 1048576)) MiB (in the repository at their full size, streamed, not staged)"
+}
+
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
 # Puppy's from DISTRO_SPECS, as bko-holt's os-release for it (puppy-2606),
 # not bdrv's debian-13.
@@ -1084,8 +1526,10 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done; no-systemd at once on any other init.  "unknown" (or the state
-# it was still in) and false if the boot didn't finish by then.  bs1-backup
+# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit once no service
+# is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
+# Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
+# the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
 # taken while the source was still "starting" missed a unit that failed a
@@ -1127,8 +1571,42 @@ puppy_rc_running() {
     for r in $PUPPY_RC; do a+=(-e "${r//./\\.}"); done
     grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
 }
+# pid1_name: PID 1's program: its name, or, when the kernel started it as
+# /sbin/init and that is a link to another init (KaOS's, to /usr/bin/dinit),
+# its executable's, as bs1-adopt's init_system reads it.
+PID1=/proc/1
+pid1_name() {
+    local n
+    n=$(cat "$PID1/comm" 2>/dev/null)
+    if [[ $n == init ]]; then n=$(readlink "$PID1/exe" 2>/dev/null) || n=init; n=${n##*/}; n=${n% (deleted)}; fi
+    echo "$n"
+}
+is_dinit() { command -v dinitctl >/dev/null && [[ $(pid1_name) == dinit ]]; }
+# dinit_services changing|failed: the services in that state, from dinitctl
+# list (dinitctl(8)): "[{+}     ] sshd (pid: 314)", a box ten characters
+# wide, with << or >> for a change under way and X for a service that failed
+# to start or whose process ended badly ("[     {X}]", "[[ ]<<   ]").  False
+# when it lists nothing.
+dinit_services() {
+    dinitctl list 2>/dev/null | awk -v want="$1" '
+        { box = substr($0, 1, 10); name = substr($0, 12); sub(/ .*$/, "", name) }
+        want == "changing" && box ~ /<<|>>/ { print name }
+        want == "failed" && box ~ /X/ { print name }
+        END { exit !NR }'
+}
 system_settled() {
     local s=''
+    if is_dinit; then
+        for _ in $(seq 60); do
+            if ! s=$(dinit_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo dinit-finished; return 0
+            else s="dinit: ${s//$'\n'/ } changing"
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
     if is_puppy || is_easyos; then
         for _ in $(seq 60); do
             puppy_rc_running || { echo rc.services-finished; return 0; }
@@ -1174,12 +1652,24 @@ system_settled() {
 failed_units() {
     # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
     if is_puppy || is_easyos; then return 0
+    elif is_dinit; then dinit_services failed | LC_ALL=C sort
     elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one
         # " X NAME" a line, as HoltTest1's ht1.sh reads it.
         herd status 2>/dev/null | awk '/^[A-Z][^:]*:$/ { sec = $0; next } sec == "Failed:" { print $2 }' | LC_ALL=C sort
+    fi
+}
+# failed_units_by: what failed_units asks here, or false where it has nothing
+# to ask, and an empty list says nothing.
+failed_units_by() {
+    if is_puppy || is_easyos; then return 1
+    elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
+    elif is_dinit; then echo dinit
+    elif command -v systemctl >/dev/null; then echo systemd
+    elif command -v herd >/dev/null; then echo shepherd
+    else return 1
     fi
 }
 
@@ -1228,8 +1718,92 @@ layout_is_uefi() {
     python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("firmware", {}).get("mode") == "uefi" else 1)' "$1"
 }
 
+# A network repository (README.md, "Network repository"): BACKUP_REPO in
+# bs1.conf, rest:http(s)://USER@HOST[:PORT]/PATH, the base each run's
+# repository is made under, BACKUP_REPO/RUN, as it is runs/RUN/repo on the
+# drive without it.  No password in it: the REST login's is the drive's
+# keys/rest-password (backshot1 stage puts it there, mode 600), which
+# bs1-rustic puts in the URL it hands rustic-bko in RUSTIC_REPOSITORY, never
+# in an argument or a log.  Phase 1 writes the run's URL in RUN/repo-url, and
+# every later step reads it from there (repo_of), whatever bs1.conf says by
+# then.  The repository's own password is RUN/repo-password either way.
+# Unset: nothing of this, and the repository is on the drive as before.
+BACKUP_REPO=${BACKUP_REPO:-}
+REST_PASSWORD=$HERE/keys/rest-password
+# repo_of RUN_DIR: where that run's repository is: RUN_DIR/repo-url's URL,
+# else RUN_DIR/repo.
+repo_of() {
+    if [[ -s $1/repo-url ]]; then head -n 1 "$1/repo-url"; else printf '%s/repo\n' "$1"; fi
+}
+# repo_new RUN_DIR: where a new run's repository goes: BACKUP_REPO/RUN, or
+# RUN_DIR/repo.
+repo_new() {
+    if [[ -n $BACKUP_REPO ]]; then printf '%s/%s\n' "${BACKUP_REPO%/}" "${1##*/}"; else printf '%s/repo\n' "$1"; fi
+}
+# archiver_for REPO: the program that opens REPO: bs1-rustic for a rest:
+# URL (it adds the REST login's password), rustic-bko itself for the rest.
+archiver_for() {
+    if [[ $1 == rest:* ]]; then printf '%s\n' "$HERE/bs1-rustic"; else printf '%s\n' "$BIN/rustic-bko"; fi
+}
+# backup_repo_check URL: why URL (BACKUP_REPO, or a run's repo-url) isn't
+# one BackShot1 opens, and false: a rest: URL of http or https, a user and
+# no password in it (the password is keys/rest-password's, which must be
+# there), a host and a path.  Nothing for a path on the drive.
+backup_repo_check() {
+    local u=$1
+    [[ $u == rest:* ]] || { [[ $u == /* ]] && return 0; echo "the repository $u is neither a rest: URL nor a path on the drive"; return 1; }
+    [[ $u =~ ^rest:https?://[^/@:]+@[^/@[:space:]]+/[^[:space:]]*[^/[:space:]]$ ]] ||
+        { echo "BACKUP_REPO must be rest:http(s)://USER@HOST[:PORT]/PATH, with the REST login's user, no password and no / at its end (the password is $REST_PASSWORD): $u"; return 1; }
+    [[ -s $REST_PASSWORD ]] || { echo "the network repository's login needs its password in $REST_PASSWORD (backshot1 stage puts it there from the controller's ~/.ssh/backshot1/rest-password)"; return 1; }
+    # tr on the raw bytes (grep would split a line at a NUL): printable
+    # ASCII alone, no newline, no NUL, as rest-server's htpasswd login
+    # takes it.
+    [[ $(LC_ALL=C tr -d ' -~' <"$REST_PASSWORD" | wc -c | tr -d ' ') == 0 ]] ||
+        { echo "$REST_PASSWORD has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): the REST login's password must be printf '%s' PASSWORD, printable ASCII"; return 1; }
+}
+# rest_check URL: whether the REST server at URL (a repository's, rest:...,
+# with its user) answers and takes the login: a HEAD of URL/config with
+# keys/rest-password's password, read inside Python (never an argument).
+# Prints "present" (a repository is there), "absent" (none, the login
+# taken), or why not and false: unreachable, the login refused.
+REST_CHECK_PY='import base64, sys, urllib.error, urllib.parse, urllib.request
+url, pwf = sys.argv[1], sys.argv[2]
+u = urllib.parse.urlsplit(url[len("rest:"):])
+if not u.hostname or u.scheme not in ("http", "https"):
+    print("%s is no rest:http(s)://USER@HOST[:PORT]/PATH URL" % url)
+    sys.exit(1)
+host = u.hostname + (f":{u.port}" if u.port else "")
+plain = urllib.parse.urlunsplit((u.scheme, host, u.path.rstrip("/") + "/config", "", ""))
+req = urllib.request.Request(plain, method="HEAD")
+who = b""
+if u.username:
+    pw = open(pwf, "rb").read().rstrip(b"\n")
+    who = urllib.parse.unquote(u.username).encode()
+    req.add_header("Authorization", "Basic " + base64.b64encode(who + b":" + pw).decode())
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        print("present")
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        print("absent")
+    elif e.code in (401, 403):
+        print("the REST server at %s://%s refused the login of %s for %s (HTTP %d): check %s, and the user in the server htpasswd" % (u.scheme, host, who.decode() or "nobody", u.path, e.code, pwf))
+        sys.exit(1)
+    else:
+        print(f"the REST server at {u.scheme}://{host} answered HTTP {e.code} for {u.path}/config")
+        sys.exit(1)
+except (OSError, ValueError) as e:
+    why = getattr(e, "reason", e)
+    print(f"the REST server at {u.scheme}://{host} does not answer: {why}")
+    sys.exit(1)'
+rest_check() {
+    py_out "$REST_CHECK_PY" "$1" "$REST_PASSWORD"
+}
+
 rustic_in() {       # rustic_in RUN_DIR: sets RUSTIC for that run's repository
-    RUSTIC=("$BIN/rustic-bko" -r "$1/repo" --password-file "$1/repo-password" --no-progress --no-cache)
+    local repo
+    repo=$(repo_of "$1")
+    RUSTIC=("$(archiver_for "$repo")" -r "$repo" --password-file "$1/repo-password" --no-progress --no-cache)
 }
 
 # Unlocking from the backup drive (bs1-luks, bs1-unlock-key,
@@ -1332,7 +1906,7 @@ unlock_klog() {
 }
 
 # unlock_how NAME HOW: how this boot opened the volume the record names, HOW
-# being the record's S, D, E, N, B, Z, G, P or K (family S's Ubuntu ZFS keystore):
+# being the record's S, D, E, N, B, Z, G, P, R, U or K (family S's Ubuntu ZFS keystore):
 # drive (the backup drive's key), typed, or fetched (E, K: the key was
 # copied, but couldn't be tested); or T, an own volume by its TPM2 token
 # (the record's own NAME:UUID:tpm2): own (the token opened it) or typed.
@@ -1351,8 +1925,10 @@ unlock_how() {
         fi
         ;;
     # K: BackShot1's dracut hooks around the zfs module's (bs1-luks,
-    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do.
-    D | E | K)
+    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do;
+    # R: BackShot1's pre-mount hook after dracut's crypt module (bs1-luks,
+    # "Family R").
+    D | E | K | R)
         if [[ -r $UNLOCK_MARK ]]; then
             awk -v n="$name" '$1 == n { h = $2 } END { print (h == "" ? "typed" : h) }' "$UNLOCK_MARK"
         else

@@ -56,7 +56,9 @@ All of C1-C7 are done, with the fixes after them:
   `chimera-uefi-7a5946a2e154e816` still FAILs on the dm device's
   physical_sector_size (4096 expected, 512 found): the case file holds the
   expectation of a generator older than 687b859a (GENERATOR 11); a case made
-  fresh replaces it. Not a bko-holt bug. Case `chimera-uefi-aceaefe152ccb7f6`
+  fresh replaces it. Not a bko-holt bug. Fresh `chimera-uefi` cases at
+  GENERATOR 13 all PASS (run bs2a-20261209-0804: tier 0 60, tier 1 5, tier 2 5;
+  chopin, cinqcent, cage, czerny); the old case file is still on the hosts. Case `chimera-uefi-aceaefe152ccb7f6`
   (G3-clamp) replays PASS at tier 1 (replay-20261207-2121, cinqcent).
 - **BackShot1All** (docs/design/bs1-all.md) has Chimera back as row 36,
   the A100 backup `chimera-20261118-040321`.

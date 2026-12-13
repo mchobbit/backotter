@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rehearse alma-bootstrap.sh end to end in QEMU: the rescue system, booted
 # from a fake mybig512 (the rescue image's partitions 1-3 and an XFS
-# partition 4 labelled mybig512 at 16 GiB, as the Thinkpad's drive is since
+# partition 4 labelled mybig512 at 16 GiB, as the A100's drive is since
 # 2026-12-06, so its disk reads as ISO 9660 as a whole), kexecs AlmaLinux
 # 10.3's Anaconda with the kickstart, which installs onto a blank NVMe disk
 # from the DVD ISO on that drive; the disk then boots from NVRAM, its
@@ -23,7 +23,7 @@
 # mybig512 (32 GiB sparse, serial BKOMYBIG512; ~12 GiB written: the ISO) and
 # bs1-qemu.py's WORK_DIR (bs1/).  The firmware is OVMF's Secure Boot build
 # with an empty store, so Secure Boot is off but supported, as on the
-# Thinkpad.  8 GiB of RAM, as the Thinkpad has.  Three boots, then
+# A100.  8 GiB of RAM, as the A100 has.  Three boots, then
 # bs1-qemu.py:
 #
 #   rescue  the fake mybig512 (booted) and the blank disk: the drive mounted
@@ -36,7 +36,7 @@
 #           (anaconda-rescue.log), until it reboots (QEMU -no-reboot: QEMU
 #           exits).  The real run has ALMA_INSTALLER_SSHD=1 (the
 #           installer's sshd, reachable only through QEMU's forward on
-#           127.0.0.1; never on the Thinkpad): on a timeout, the installer's
+#           127.0.0.1; never on the A100): on a timeout, the installer's
 #           /tmp logs over it (root, the client key) into installer-*.txt.
 #   alma    the disk and the drive, from NVRAM, the passphrase typed on
 #           the keyboard (Plymouth) until root's SSH answers with the fixed

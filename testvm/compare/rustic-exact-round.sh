@@ -964,7 +964,7 @@ step1_start() {
     say "== step 1: build and test the trees as they are (HEAD plus any uncommitted changes)"
     local h=$HOST1 b bp=""
     # Step 1 builds (prep-rustic-src.sh, cargo test): only a build-role host,
-    # of --hosts when it is given (choubox is a default host with no build role).
+    # of --hosts when it is given (a default host need not have the build role; choubox didn't).
     for b in $BUILD_ALL; do [[ -z $POOL || ",$POOL," == *",$b,"* ]] && bp+=${bp:+,}$b; done
     [[ -n $h || -n $bp ]] || die "step 1: no build host among --hosts ($POOL; build hosts: $BUILD_ALL)"
     [[ -n $h ]] || h=$(POOL=$bp place 3 6 "" "")
@@ -1341,7 +1341,7 @@ step4() {
     bh=$(echo "${BUILD_HOSTS:-$BUILD_ALL}" | tr ',' ' ')
     # The job hosts that build nothing get the round's bin from build-round.sh:
     # with or without --build-hosts, since a default host need not be a build
-    # host (choubox has no build role), and place() may give it a job.
+    # host (choubox wasn't one), and place() may give it a job.
     for h in $(echo "${POOL:-$ALL_HOSTS}" | tr ',' ' '); do [[ " $bh " == *" $h "* ]] || dist+=${dist:+,}$h; done
     # restic-bko goes to a build host with Go, which takes go on PATH, else the
     # newest ~/sdk/go*/bin/go (build-round.sh's choice, and BKO_GO doesn't reach

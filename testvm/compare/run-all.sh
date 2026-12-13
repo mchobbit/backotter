@@ -220,14 +220,13 @@ case $prof in
     cinqcent) all="linux sparse freebsd netbsd openbsd_illumos"
         lfs="ext4 f2fs tmpfs jfs" sfs="zfs zfs-nocomp ext4"
         : "${MAX_GUESTS:=3}" "${COUNT_OTHERS:=1}" ;;
-    # The small hosts (copland, cage, czerny: 27 GiB, a 10 GiB RAM disk;
-    # choubox: 15.5 GiB, a 4G one; host ZFS on all since 2026-11-14 or their
-    # joining, guests from the image cache): profiled like Cinqcent, each on
-    # its own range, one job of a kind at a time (JOBS_CAP); default hosts
-    # (copland and cage since 2026-11-14, choubox since 2026-11-17, czerny
-    # since 2026-11-19), choubox no build host.  Their
-    # profile's file systems overlap the big hosts' and each other's: SPLIT
-    # deals a round out without overlap.
+    # The small hosts (copland, cage, czerny, clementi: 27-30 GiB, a 10 GiB
+    # RAM disk; host ZFS on all since 2026-11-14 or their joining, guests
+    # from the image cache): profiled like Cinqcent, each on its own range,
+    # one job of a kind at a time (JOBS_CAP); default hosts (copland and cage
+    # since 2026-11-14, czerny since 2026-11-19, clementi since 2026-12-13).
+    # Their profile's file systems overlap the big hosts' and each other's:
+    # SPLIT deals a round out without overlap.
     small) all="linux sparse"
         lfs="ext4 xfs btrfs f2fs tmpfs jfs" sfs="ext4 xfs btrfs"
         : "${MAX_GUESTS:=3}" "${COUNT_OTHERS:=1}" "${JOBS_CAP:=1}" ;;
@@ -307,7 +306,7 @@ vm = lambda *gs: {"vm:" + g for g in gs}
 # PREFER, those a host with them is chosen for first (netbsd-build: without it, sparse-rt.sh
 # in NetBSD is a lost step); RAM, the GiB of the host's ceiling (ceil:) the step needs: one
 # fs_roundtrip.py in the RAM disk, 6.5 at its peak (GateTest2's loop:linux, 2026-11-24), so no
-# linux step on a host whose ceiling is lower (choubox's 3.0); sparse-rt.sh and the guests'
+# linux step on a host whose ceiling is lower (choubox's was 3.0); sparse-rt.sh and the guests'
 # overlays go to disk when the RAM disk is short; PORTS, the PORT_BASE offsets a guest
 # platform takes (no two on one host).  WEIGHT is a rough size (a guest platform: its steps).
 UNITS = [("linux", n, 1, {"zfs"}, set(), 6.5, ()) for n in ("zfs", "zfs-onto-ext4", "nonroot")] + \

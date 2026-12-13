@@ -583,7 +583,7 @@ open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
 class TestLuks(Tmp):
     """bs1-luks's family U, with fakes."""
 
-    def run_u(self, form="uuid", secure=False, tokens=(), name="root", rootsrc=None):
+    def run_u(self, form="uuid", secure=False, tokens=(), name="root", rootsrc=None, then=""):
         esp = self.t / "esp"
         (esp / "loader").mkdir(parents=True, exist_ok=True)
         stub = self.t / "addonx64.efi.stub"
@@ -612,17 +612,22 @@ class TestLuks(Tmp):
         src = Path(__file__).read_text()
         (self.bin / "ukify.pe").write_text(src[src.index("def pe(cmdline):"):src.index("UKIFY = ")])
         text = (BS1 / "bs1-luks").read_text()
-        lib = "\n".join(re.findall(r"(?m)^lk_u(?:32|16)\(\) \{.*\}$", text)) + "\n" + bash_functions(
-            BS1 / "bs1-luks", "lk_save", "lk_put", "lk_record", "lk_pe_section", "lk_tpm2_token",
-            "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_is_root_dev", "lk_kdelinux")
+        lib = "\n".join(re.findall(r"(?m)^lk_(?:u32|u16|pending|remade)\(\) \{.*\}$", text)) + "\n" + bash_functions(
+            BS1 / "bs1-luks", "lk_save", "lk_mark_pending", "lk_put", "lk_record",
+            "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_is_root_dev",
+            "lk_kdelinux", "lk_rec_field", "luks_off")
         d = self.t / "luks"
         script = (f"set -uo pipefail\nLUKS_DIR={d}\nLUKS_ORIG={d}/orig\nLUKS_MADE={d}/made\nLUKS_REC={d}/luks-unlock\n"
                   f"BACKUP_LABEL=BKOBACKUPA\nLUKS_WAIT=30\nLK_CHANGED=0\nLK_PATH=/backshot1/keys/disk-passphrase\n"
                   f"LK_KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=BKOBACKUPA\nLK_U_ESP={esp}\nLK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi\n"
-                  f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\nLK_MAPPER={mapper}\n"
+                  f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\nLK_MAPPER={mapper}\nLK_PENDING_FOR=\n"
+                  f"UNLOCK_KEY={self.t}/lib/unlock-key\nLK_DRACUT_MODS={self.t}/dracut\nLK_KS_MOD=99backshot1\n"
+                  f"LK_GB_ENTRIES={esp}/loader/entries\nLK_ZBM_DIR=EFI/ZBM\nLK_ZBM_HOOKS=backshot1\n"
+                  "LK_ZBM_KEYHOOK=load-key.d/10-bs1-zfskey\nLK_ZBM_MARKHOOK=boot-sel.d/10-bs1-mark\n"
+                  "lk_generator() { echo none; }\nlk_remake() { echo REMADE; exit 9; }\n"
                   "lk_say() { echo \"luks: $*\"; }\nlk_err() { echo \"ERR: $*\"; }\n"
                   "lk_q() { local s=${1//\\'/\\'\\\\\\'\\'}; printf \"'%s'\" \"$s\"; }\n"
-                  f"{lib}\nlk_kdelinux '/dev/nvme0n1p2 {UUID} {name}' xfs\n")
+                  f"{lib}\nlk_kdelinux '/dev/nvme0n1p2 {UUID} {name}' xfs\n{then}")
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=self.env)
         rec = (d / "luks-unlock").read_text() if (d / "luks-unlock").exists() else ""
         addon = esp / "loader/addons/bs1-luks.addon.efi"
@@ -711,6 +716,19 @@ class TestLuks(Tmp):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("bs1-adopt --luks-off first", r.stdout)
         self.assertIn("family=U", rec)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_luks_off(self):
+        # --luks-off takes the addon and the record away; no initramfs to
+        # remake (it is in the UKI), so nothing is left pending
+        # (LUKS_DIR/remake-pending) and LUKS_DIR goes.
+        r, rec, addon = self.run_u(form="name", then="echo OFF; luks_off\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OFF", r.stdout)
+        self.assertNotIn("REMADE", r.stdout)
+        self.assertFalse(addon.exists())
+        self.assertIn(f"removed {addon}", r.stdout)
+        self.assertFalse((self.t / "luks").exists(), r.stdout)
 
     def test_dispatch_and_off(self):
         t = (BS1 / "bs1-luks").read_text()

@@ -294,6 +294,13 @@ impl Layout {
                 crate::osrel::supported_names()
             ));
         }
+        // Peppermint OS: its Devuan edition only (osrel::peppermint_codename_ok).
+        if !crate::osrel::peppermint_codename_ok(id, codename) {
+            return Err(format!(
+                "the source system is Peppermint OS with VERSION_CODENAME={}; bko-holt load supports only its Devuan edition (VERSION_CODENAME=excalibur)",
+                codename.unwrap_or("")
+            ));
+        }
         // -current on x86_64 only (osrel::check_slackware_current_machine);
         // a dump with no os.machine is from before A3, so x86_64.
         let machine = v

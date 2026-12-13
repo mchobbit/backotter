@@ -1,11 +1,16 @@
 # Peppermint OS: bootstrap and BackShot1
 
-Status 2026-12-12: scripts written and unit-tested
+Status 2026-12-13: scripts written and unit-tested
 (`testvm/realworld/peppermint-bootstrap.sh`, `peppermint-bootstrap-qemu.sh`,
-`testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
+`testvm/make-peppermint.sh`, `testvm/test2/tests/test_peppermint_bootstrap.py`). The QEMU rehearsal
 PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
-fix (aa1ef4d8). The A100 untouched. The real run is BLOCKED on bko-holt (see
-"Real run").
+fix (aa1ef4d8). bko-holt's support is written on
+`os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
+was built on Clementi (make-peppermint.sh) and HoltTest1 PASSED on two hosts:
+`pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The user approved the fsmeta/judge result
+on 2026-12-13; BackShot1 PASSED on the A100 the same day ("Real run").
+Left for the main machine: publish and register the guest, and merge
+`os/peppermint` into `main`.
 
 ## Decisions (user, 2026-12-11)
 
@@ -278,14 +283,459 @@ The rehearsal makes three boots:
   unchanged, and the second run must change nothing.
 - **peppermint-nodrive:** `bs1-verify --unlock` must say `UNLOCK=attended`.
 
+## The farm guest (peppermint)
+
+`testvm/make-peppermint.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest `peppermint` from the bootstrap's own install, as
+`make-kubuntu.sh` builds kubuntu2604 (docs/design/kubuntu.md). It runs the
+rehearsal above in its guest mode: `PEPPERMINT_GUEST=NAME` and
+`PEPPERMINT_GUEST_SETUP=FILE` (the farm's setup script). A rehearsal never
+sets them, and its QEMU line, checks and boots are unchanged. The name has
+no version: neither the ISO nor os-release has one.
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial BKOPEPTEST)
+  with OVMF without Secure Boot (vm-run `--no-secure-boot`'s firmware), and
+  the host name NAME. The rescue boot and its checks are the rehearsal's.
+- **Its first boot** is the disk alone, with the passphrase typed at GRUB,
+  on a fresh variable store, as vm-run gives every boot. The rescue boot's
+  store will not do: QEMU's boot order (the stick at bootindex 1) pruned
+  the disk from its BootOrder, so the disk's new entry came after the EFI
+  shell. OVMF without Secure Boot has a shell, so it started the shell and
+  never reached GRUB (the first build, 2026-12-12). The rehearsal's Secure
+  Boot firmware has no shell, and the rehearsal keeps one store, as the
+  Thinkpad does. The first boot runs the rehearsal's checks, with two
+  changes:
+  - The firmware's own entry for the disk is OVMF's "UEFI Misc Device",
+    not the NVMe's.
+  - The fstab module's SSD test reads vda's rotational flag, which is 1 on
+    the farm. Then fstab has no `/tmp` line and `/tmp` stays on `/`.
+    With 0, the NVMe checks apply.
+- **The setup script** then runs in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - `console=tty0 console=ttyS0,115200n8` goes after the installer's
+    `GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"`, then update-grub. It
+    stops if `GRUB_ENABLE_CRYPTODISK=y` is gone or grub.cfg has no
+    `cryptomount`.
+
+  Nothing else changes: runit, lightdm and Xfce stay, and the initramfs
+  still opens the volume with the key file. There is no nodrive boot. The
+  run prints `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`. `console-boot.py` types `console-passphrase` at GRUB's
+  "Enter passphrase for" prompt; OVMF's console puts it on the serial
+  port, as in the rehearsal. The boot must show ttyS0's
+  `peppermint login:` prompt, and the checks run over SSH
+  (`check-boot.txt`): runit is PID 1, the host name, the command line,
+  the LUKS1 `/` on vda2 and the ESP on vda1, crypttab's key-file line,
+  BootCurrent the firmware's own entry with no NVRAM entry of
+  Peppermint's, ssh running and linked, both passwords, and no
+  `/root/tester-password`. Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+The guest dir holds `peppermint.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key) and `vm-run-options`:
+`--uefi --no-secure-boot --disk-serials BKOPEPTEST --memory 4096`.
+
+- There is no `uefi-vars.fd`. The installer made no NVRAM entry, so a
+  fresh store boots the guest as the Thinkpad boots: the firmware's own
+  entry finds `EFI/BOOT/BOOTX64.EFI`. In ht1.sh this means no `GVARS`, and
+  a fresh store for the source and for the restored disk.
+- The disk keeps its install serial, as kubuntu2604's does, so any by-id
+  name the install recorded stays right (pep-grub-tool's
+  `grub-mkdevicemap -n` writes `/boot/grub/device.map`).
+- 4 GiB, as kubuntu2604. The install VM has 8 GiB.
+
+Like `guix15-luks`, `pikaos4-luks` and kubuntu2604, the guest needs a typed
+passphrase at every boot. ht1.sh, vm-mount and load take
+`console-passphrase` as they do for those guests, with nothing of their
+own. It is typed once, at GRUB; the initramfs asks nothing.
+
+**The build** reserves `--reserve 8 12`, the rehearsal's figures: QEMU's
+8 GiB, the stick's copy and the fake mybig512 with the ISO in `TMPDIR`
+(about 5 GiB), and the disk on `/bkoscratch`. The ISO and the rescue image
+are on Clementi, a non-default host, so it is named. From Bigfoot, in this
+worktree:
+
+```
+H=$(testvm/pick-host --reserve 8 12 --hosts clementi) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/peppermint-wt/ &&
+  ssh "$H" 'mkdir -p /bkoscratch/peppermint-wt/vms && cd ~/backotter-work &&
+    WEAR_TAG=peppermint:guest setsid -f ./cmp-run.sh --reserve 8 12 env TMPDIR=/mnt/bko-ram \
+      ~/backotter-work/peppermint-wt/testvm/make-peppermint.sh peppermint \
+      /bkoscratch/rebuild-inputs/peppermint/peppermint_devuan-amd64.iso \
+      /bkoscratch/rebuild-inputs/peppermint-rescue/rescue-test.img \
+      /bkoscratch/peppermint-wt/vms/peppermint \
+      >/bkoscratch/peppermint-wt/make-peppermint.log 2>&1 </dev/null'
+```
+
+- `TMPDIR` goes inside the reservation, because cmp-run.sh's `sudo -E`
+  drops it.
+- The install reaches Devuan's archive through QEMU's user network.
+- It ends with `Done: .../peppermint.qcow2`, or `make-peppermint:` and
+  the log to read.
+- The guest is not published and not registered. It lives only in
+  `/bkoscratch/peppermint-wt/vms/peppermint` on that host.
+
+## HoltTest (HoltTest1 from the -wt copy)
+
+**Run pep1 (2026-12-12): PASS.** Guest built on Clementi
+(`/bkoscratch/peppermint-wt/vms/peppermint`, the second build; the first fell
+into OVMF's shell, fixed in ac8b9f7a), copied to Cinqcent (sha256 checked) and
+run there with this branch's bko-holt (594369c11a3a, built from the -wt copy),
+`--reserve 15 4`: Clementi's RAM-disk ceiling is 9 GiB. Records:
+`cinqcent:/bkoscratch/holttest1d/pep1/peppermint`; Test2 ledger row
+`cinqcent-20261212T142116Z-b32bf697`.
+
+- Every phase passed: dump, backup (1.9G), the three refusals and the dry run,
+  every load stage, the restored disk booting alone, crypttab's key file and the
+  passphrase both opening the volume (the initramfs asked nothing), health, and
+  the dumps (0 differences, 8 ignored, of 552 fields).
+- fsmeta: 0 differences, 341 from the boot stage: the initrd's content (rebuilt),
+  mtimes in `/boot/grub` and `EFI/BOOT` (BOOTX64.CSV, BOOTX64.EFI, grub.cfg,
+  grubx64.efi, mmx64.efi: the same five names, contents byte-identical, as shim
+  and GRUB weren't upgraded), and `var/log/bko-holt`. No mode change (the initrd
+  stays 600), no `EFI/debian` or `EFI/peppermint`.
+- ht1 reports the boot state as "unknown init": its boot-state check doesn't
+  know Devuan's runit. Not a failure (the same on source and restore).
+- Peak: RAM disk 8.3 GiB, memory 2.5 GiB anon, so ram-sizes.tsv's row would be
+  D 10, M 4 (ceil(1.10 x 8.3 + 0.25)); for the main machine's registration.
+- **Run pep2 (Chopin, 2026-12-12): PASS**, the same guest copied from Cinqcent
+  (sha256 checked) and the same bko-holt, `--reserve 10 4`: every phase as
+  pep1's, fsmeta the same 341 boot-stage differences and nothing else, the
+  dumps 0 differences of 552 fields, peak 8.3 GiB. Records:
+  `chopin:/bkoscratch/holttest1d/pep2/peppermint`; Test2 ledger row
+  `chopin-20261212T154002Z-93de3ad8`.
+
+**How ht1.sh finds a guest.** It reads everything from
+`$W/vms/GUEST/`, with `W=/home/m/backotter-work` fixed in ht1.sh:
+`GUEST.qcow2`, `vm-run-options` (its `--disk`, `--guest-vars`,
+`--guest-tpm`; the rest are firmware options for the source's and the
+restored boots), `id_ed25519`, and the first of `console-passphrase`,
+`zfs-passphrase`, `luks-passphrase`, `luks-keyfile` and `recovery-key`.
+
+- There is no override for another guest dir, and none is needed. ht1.sh
+  reads neither the vm-store nor classes.json or the README. It reads
+  ram-sizes.tsv only through ram-size.sh, for a note when the reservation
+  is smaller than the table's figure.
+- `vms/GUEST` is a vm-store link only on a cache host. vm-store's `link`
+  replaces only its own links into the store: a real dir, or a link to
+  somewhere else, is left alone. `publish --changed` takes only dirs with
+  an `image-state` (vm-update's) or named by `--stateless`.
+- So a link from `~/backotter-work/vms/peppermint` to the built dir is
+  enough. ht1.sh runs from the copy (its `T` is the copy's testvm/:
+  vm-run, vm-mount, fsmeta.py, judge.py), under cmp-run.sh `--reserve`,
+  with nothing published and nothing registered.
+- `ram-size.sh` has no row for the guest and would say D 6, M 4, too small
+  for an Xfce install. So the reservation is given by hand: D 15, M 4,
+  mx25's row (Xfce on Debian: 12.4 GiB left, so ceil(1.10 x (12.4 + 1.0))).
+  That is an estimate, assuming the LUKS1 install is about mx25's size. The
+  run's peak replaces it.
+- A UEFI source is rebuilt from `rescuer-uefi.qcow2`, which also needs
+  `vms/ubuntu26-uefi/id_ed25519`, plus `bin/`'s debs. pick-host checks
+  those with `--needs rescuer-uefi --needs debs`.
+- If the build host has neither, or not the room, pick the host first and
+  build the guest there. Copy the ISO and the rescue image to
+  `/bkoscratch/peppermint-wt/inputs/`, not a built guest. A second host
+  for the second run builds its own guest the same way.
+
+**This branch's bko-holt** is needed, because the promoted one refuses
+`ID=peppermint`. It is built on the host from the copy's `holt/` by
+`build-holt.sh linux` (Rust 1.94.1 via rustup, as for every Linux
+build):
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/peppermint-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:pep1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/peppermint-holt \
+    HOLT_SRC=$HOME/backotter-work/peppermint-wt/holt HOLT_OUT=/bkoscratch/peppermint-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/peppermint-wt/holt-logs ~/backotter-work/peppermint-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/peppermint-holt'
+```
+
+**The run.** This links the guest and starts ht1.sh, all four phases.
+`HT_PORT` is a free by-hand port from 2690 to 2699, and `pep1` is the
+run's name:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/peppermint || ln -sn /bkoscratch/peppermint-wt/vms/peppermint ~/backotter-work/vms/peppermint
+  cd ~/backotter-work && WEAR_TAG=ht1:pep1:peppermint HT_PORT=2694 HT_HOLT=/bkoscratch/peppermint-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 15 4 sudo -E ~/backotter-work/peppermint-wt/testvm/holttest1d/ht1.sh peppermint pep1 \
+    >/bkoscratch/peppermint-wt/ht1-pep1.log 2>&1 </dev/null'
+```
+
+Its records end up in `/bkoscratch/holttest1d/pep1/peppermint/`
+(`report.txt`, whose last line is `RESULT:`; `logs/`; `dumps/`; the fsmeta
+records).
+
+- Like any by-hand ht1.sh run, it writes a HoltTest1 row (rule test1) to
+  that host's Test2 ledger. No Test2 cell plans or reads it, since the
+  guest isn't in classes.json.
+- Remove the `vms/peppermint` link when done, unless the main machine
+  publishes the guest.
+
+**The fsmeta/judge comparison** is ht1.sh's verify phase:
+
+- fsmeta.py records the source's and the restored disk's files
+  (`src-meta.json.zst`, `dst-meta.json.zst`). `logs/fsmeta-compare.txt` is
+  the raw comparison.
+- `judge.py fs` holds every path to the source's, except what load's boot
+  stage writes by design (`BOOT_STAGE`): `logs/fsjudge.txt`.
+- The restored disk then boots alone, the passphrase typed, and is dumped.
+  `judge.py` compares the two dumps: `logs/judge.txt`.
+- The health and boot-state checks follow (runit's services, via
+  `compare/boot-state.sh`).
+
+The user approves `report.txt`, `logs/fsjudge.txt` (its `boot stage
+(WHY): N: PATHS` lines say what each rule excused) and `logs/judge.txt`. To run them again on the
+records:
+
+```
+K=/bkoscratch/holttest1d/pep1/peppermint
+python3 testvm/holttest1d/judge.py fs testvm/compare/fsmeta.py $K/src-meta.json.zst $K/dst-meta.json.zst
+python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
+```
+
+**No judge rule for Peppermint.** What load does to the ESP is already
+allowed, narrowly enough:
+
+- `judge.py fs`: BOOT_STAGE's `^boot/efi[^/]*/EFI(/|$)` (grub-install
+  writes the ESPs' loaders) allows `EFI/BOOT/*`'s content, times and new
+  files, but not a missing file or a mode or owner change. So does
+  `^boot/grub2?(/|$)` for `/boot/grub`, including `device.map`, `grubenv`
+  and `x86_64-efi/core.efi`. The initrds, `var/lib/initramfs-tools` and
+  `var/log/bko-holt` are covered as for every Debian-like guest.
+  debian13-hostile, which is LUKS1 with `/boot` inside and a key file in
+  the initramfs, passes under the same rules (cg2).
+- `judge.py` (dumps): an ESP file is recorded as path, size and
+  `same_as` only. Sizes are ignored
+  (`boot.esps.N.contents.files.N.size`), and with `--removable` alone
+  `EFI/BOOT`'s files are copies of no other file. A shim or GRUB upgrade
+  since the install therefore shows as allowed changes, not DIFFs.
+- A judge.py change would re-key every HoltTest cell, because judge.py is
+  the holt spec's `judge` input. A per-OS rule that allowed nothing new
+  would cost a farm-wide rerun for nothing.
+
+What to watch in the first run, none of it excused:
+
+- The initrds must stay mode 600. The boot stage's update-initramfs runs
+  in the restored system with its own `UMASK`; BOOT_STAGE doesn't excuse
+  a mode.
+- `EFI/BOOT` must hold the same file names as the source's.
+- No `EFI/debian` or `EFI/peppermint` may appear, which would be a "new
+  file" outside `EFI/BOOT`. The EFI rule would excuse it, so check the
+  `boot stage` lines of `logs/fsjudge.txt` and `load.log`'s Peppermint
+  note.
+
+**What only the main machine can do** (an OS branch publishes and
+registers nothing):
+
+- Build the guest on Chopin's build dir, or take this one, and
+  `vm-store publish peppermint` through Chopin.
+- Register it:
+  - `testvm/rebuild-one.sh`: its recipe, `cmd=(asm $T/make-peppermint.sh
+    peppermint "$SRC/peppermint_devuan-amd64.iso"
+    $IN/peppermint-rescue/rescue-test.img "$W")`, reserve 8 12, and its
+    place in the desktop case list.
+  - `testvm/test2/classes.json`: the holt families (1Obscure) and the UEFI
+    list.
+  - `testvm/test2/holt/spec.json`: an entry like kubuntu2604's: kind
+    linux, firmware uefi, harness `nvboot-efivars.sh` and
+    `console-boot.py`.
+  - `testvm/test2/guest/spec.json`.
+  - `testvm/test2/estimates.tsv`: holt and guest rows.
+  - `testvm/holttest1d/ram-sizes.tsv`: a row, D 15 and M 4 until
+    measured. This is plumbing: it makes the four canaries due.
+  - The holttest1d README's 1Obscure row.
+  - `testvm/test2/batches/holttest1all.batch`.
+  - `testvm/test2/holds.json` until its corpus dump is added
+    (`holt/tests/corpus/README.md`).
+  - `testvm/janitor-rules.tsv` for `/bkoscratch/peppermint-wt`.
+
+  None of these is inert, because each puts the guest in a plan or a
+  batch, so this branch makes none of them.
+
 ## Real run (the Thinkpad)
 
-**NOT DONE. BLOCKED: bko-holt can't back this system up yet.** `bko-holt
-dump` refuses os-release `ID="peppermint"`. It is not in
-`holt/src/osrel.rs` `SUPPORTED` (`("devuan", "6", "Devuan 6")` does not
-count), and the os-release has no `VERSION_ID` and no `ID_LIKE`. The
-rehearsal never runs a dump, so its PASS does not show this. The real run
-waits for bko-holt's support, then the rehearsal, then the user.
+**PASS on the A100, 2026-12-13** (driven from Bigfoot; bs1-all row 52).
+
+- Bootstrap from the rescue stick (192.168.68.53) onto S7XMNF0Y787118:
+  `BKO-PEPPERMINT-INSTALL-OK` in 4.5 min (03:34-03:38 UTC; the log is
+  the drive's `backshot1/peppermint/install-20261213.log`). The disk held
+  EasyOS before. First boot: passphrase typed at GRUB, up as "PeppermintOS
+  Devuan".
+- `stage` (bko-holt 594369c1, HoltTest's), `adopt` (family A, avahi under
+  runit), reboot (typed), `preflight` OK, `phase1`:
+  peppermint-20261213-035120, 174,559 files, 4.7 GiB, repo 2.0G.
+- `plan` and `phase2`: 0 differences (154,005 files, 9,906 dirs, 20,554
+  symlinks); the boot stage ran Peppermint's arm (`grub-install --removable
+  --no-nvram`, the BOOTX64.EFI copy check, update-grub) and remade the
+  firmware's "UEFI OS" entry. The restored system booted from it
+  (BootCurrent 0029), passphrase typed at GRUB.
+- `verify`: first FAIL on 11 runit-services boot writes only, then, with
+  bs1-manifest's runit-services rule (9b088df5), PASS: 184,465 files
+  compared, 0 unexpected, `UNLOCK=attended`.
+
+Controller notes (Bigfoot, not fixed here): `thinkpad.local` does not
+resolve until adopt starts avahi, so stage and adopt ran with
+`BS1_HOST=192.168.68.53`; mybig512 has its own BACKOTTER partition, so
+`to-stick` needs a conf with `STICK_SERIAL=FC27186B4E209` (as Alma's run);
+`find-rescue` needs `arp` (Bigfoot has no net-tools) and its sweep's
+`ping -W 700` is 700 s on Linux, so its two checks were run by hand and
+the address saved in `$TMPDIR/backshot1-state/rescue-ip`.
+
+Before the run: bko-holt's support was written (os/peppermint, 2026-12-12,
+user-approved) and reviewed.
+
+**The os-release** (`/usr/lib/os-release` in each ISO's live.squashfs,
+read 2026-12-12; `/etc/os-release` links to it; base-files owns both, with
+no dpkg diversion):
+
+| | Devuan edition | Debian edition |
+|---|---|---|
+| `PRETTY_NAME` | `PeppermintOS Devuan` | `PeppermintOS Debian` |
+| `ID` | `peppermint` | `peppermint` |
+| `VERSION_CODENAME` | `excalibur` | `trixie` |
+| `VERSION_ID`, `ID_LIKE` | none | none |
+
+`/opt/pepconf/os-release` holds the same lines (ID unquoted, other URLs).
+`/etc/debian_version` is 13.5 and `/etc/devuan_version` excalibur.
+
+**What bko-holt now does** (holt/src):
+
+- `osrel.rs`: a row `("peppermint", "", "Peppermint OS (Devuan
+  excalibur)")`, beside Devuan 6's, and `peppermint_codename_ok`:
+  `ID=peppermint` is taken only with `VERSION_CODENAME=excalibur`
+  (`PEPPERMINT_CODENAMES`) and no `VERSION_ID`. The Debian edition
+  (trixie), no codename, another codename, or a `VERSION_ID` are refused,
+  each with a message. `check_supported` (dump) and load's layout check
+  (`load/layout.rs`) both apply it. The Debian edition is not admitted:
+  it is untested (systemd, its own ISO).
+- `load/commands.rs`: `peppermint` joins `DEBIAN_GRUB_IDS`, so grub.cfg is
+  remade by update-grub (as Debian's and Kali's are; it is
+  `grub-mkconfig -o /boot/grub/grub.cfg`).
+- `load/peppermint.rs` (new) and one boot-stage arm in `commands.rs`
+  (`peppermint_grub`). Only GRUB or shim images count, in a directory under
+  `EFI/` other than `BOOT`, on GRUB's ESP or in a boot entry on the disk.
+  Windows's `bootmgfw.efi` and other loaders don't count. Peppermint's own
+  directories are `EFI/peppermint` (pep-grub-tool's `--bootloader-id`) and
+  the first word of `GRUB_DISTRIBUTOR` in lower case (Debian grub-install's
+  default id).
+  - **No directory of Peppermint's or of another system's**, and
+    `EFI/BOOT/BOOTX64.EFI` there and Peppermint's own (the installer's
+    layout, also beside Windows): load runs `grub-install --target=x86_64-efi
+    --efi-directory=/boot/efi --bootloader-id=peppermint --removable
+    --no-nvram` in the chroot. Then it checks that `EFI/BOOT/BOOTX64.EFI`
+    is a copy of the restored system's own loader: shim (`.signed`, else
+    shim's own), else the signed GRUB, else the `core.efi` grub-install
+    built. Merely existing would prove nothing, since the restore wrote the
+    source's file there first. The comparison runs in the chroot, so
+    absolute symlinks resolve in the restored system. Then update-grub with
+    os-prober off.
+  - **"Peppermint's own" fallback** (review N2): the dump records each ESP
+    file's size and, for an EFI binary, the first other file on the ESP it
+    is a byte copy of (`same_as`). It does not record contents or hashes.
+    So load requires two things:
+    - The fallback's copy group, built by following `same_as` links both
+      ways and transitively, has no member outside `EFI/BOOT`. Two copies
+      of one loader may both point at a third (`EFI/BOOT/AAA.EFI`), so a
+      direct link alone would miss the outside copy (review F2).
+    - With grub-efi-amd64-signed installed, GRUB's stub `EFI/BOOT/grub.cfg`
+      beside the fallback. Debian's grub-install writes it only on its
+      signed path (shim, or the signed GRUB). Unsigned, the configuration
+      is built into the core image at the fallback path, so no stub is
+      asked for (review F1).
+
+    A copy of Windows's `bootmgfw.efi`, a copy of systemd-boot's
+    `systemd-bootx64.efi` made by bootctl, or a signed install with no stub
+    is a plan problem, since grub-install would overwrite another loader.
+    A loader that is no copy of anything on the ESP would still pass when
+    a stub `grub.cfg` sits beside it, or on an unsigned system; none is
+    known.
+    Without this, the generic GRUB step would add an `EFI/debian`
+    directory (`bootloader_id`'s default) that the source didn't have.
+  - **Another system's GRUB on the ESP** (say `EFI/ubuntu`) and none of
+    Peppermint's: a plan problem. `EFI/BOOT` may be either's, and the
+    generic step would install into the other system's directory
+    (review B1, 2026-12-12).
+  - **Peppermint's own directory** (grub-install was run since without
+    `--removable`): the generic step, if `bootloader_id` picks that
+    directory. If another system's entry ranks first, a plan problem.
+  - No NVRAM entry is made for Peppermint. The firmware's own entries have
+    no partition, so `efi_entries` skips them. Entries on the disk (OVMF's
+    "UEFI Misc Device" for `EFI\BOOT\BOOTX64.EFI`, Windows Boot Manager)
+    are made again, as for every OS.
+  - `bootloader_id` and `grub_esp` became `pub(crate)` (no change in what
+    they do).
+- Nothing new for LUKS: load's general handling covers it, as for
+  Manjaro's Calamares pattern (`luks1_grub_cryptodisk_boot_inside_needs_a_passphrase`).
+  The LUKS1 container is made with its UUID, cipher, key size, payload
+  offset, keyslot cost (`--pbkdf-force-iterations`) and volume-key digest
+  cost (`luks1-digest`), so crypttab's `luks-UUID` and the stub
+  `grub.cfg`'s `cryptomount -u` stay right. GRUB's prompt gets a
+  passphrase keyslot: `--key-file luks-UUID=FILE`, else asked for in
+  assemble. The restored `/crypto_keyfile.bin` gets its keyslot in the boot
+  stage, before `update-initramfs -u -k all`, whose `encrypt_hook` copies
+  it into the initramfs. The temporary key is removed.
+- `holt/README.md`: the name in its list of supported systems
+  (`tests/readme.rs` holds the list to `SUPPORTED`).
+- Tests: `osrel::tests::peppermint`; `scenarios/peppermint.rs`
+  (`peppermint_guest`, `peppermint_not_removable_only`,
+  `peppermint_shared_esp` (Windows with and without its entry, Ubuntu's
+  GRUB with and without its entry, Peppermint's and Ubuntu's directories
+  in either entry order, a fallback that is a copy of Windows's or
+  systemd-boot's loader, directly or through a third copy in `EFI/BOOT`,
+  a signed install with no stub `grub.cfg`, an unsigned install with
+  none, a `GRUB_DISTRIBUTOR`-named directory),
+  `peppermint_load_refuses_other_codenames`). The second also plans the
+  same disk with Devuan 6's os-release and checks that everything before
+  the boot stage is the same, and that Devuan's boot stage is as before
+  (grub-mkconfig, `--bootloader-id=debian`).
+
+**Known limits** (review, 2026-12-12; each fails safe or is unlikely):
+
+- N1: a `GRUB_DISTRIBUTOR` that is a shell expression (Debian's default
+  `` `lsb_release -i -s ...` ``) names no directory, so a Peppermint-owned
+  `EFI/devuan`, say, counts as another system's: a plan problem.
+- N3: `bootloader_id`, the generic step's, picks Windows's directory when
+  Windows's entry ranks first and Peppermint has its own directory: a plan
+  problem, since that is not one of Peppermint's.
+- N4: no fallback loader in the dump's ESP inventory, and no GRUB
+  directory: the generic step runs and makes `EFI/debian`, as before this
+  change.
+
+**Restore output for other OSes is unchanged:** every new branch is gated
+on `ID=peppermint`. The supported-names list in refusal messages gains
+the new name.
+
+**Done, in order:**
+
+1. Adversarial review of the `holt/src` changes (High effort): done
+   2026-12-12, nothing blocking.
+2. A HoltTest guest: `make-peppermint.sh`, built on Clementi 2026-12-12
+   ("The farm guest" above), used from the -wt copy unpublished.
+3. HoltTest1 of `peppermint` on two hosts, with this branch's bko-holt as
+   `HT_HOLT`: PASS, `pep1` (Cinqcent) and `pep2` (Chopin), 2026-12-12
+   ("HoltTest" above). The fsmeta/judge comparison needed no new rule: only
+   the boot stage's `EFI/BOOT`, `/boot/grub`, initrd and `var/log/bko-holt`
+   differences. **Approved by the user on 2026-12-13.**
+4. The A100 (BackShot1): PASS 2026-12-13 (above). Its first verify failed
+   only on runit-services' boot churn (each started service's
+   `usr/share/runit/sv.now/*/.meta/wtime` and
+   `etc/runit/override-sysv.d/cups.pkgrunit`), which bs1-manifest now
+   excuses on a baseline with `usr/share/runit/sv.now` entries
+   (`RUNIT_CHANGED`, `RUNIT_ADDED`: same mode and owner, a new
+   `.pkgrunit` only as a regular file).
+
+**Left for the main machine:**
+
+- Publish and register the `peppermint` guest (ram-sizes.tsv D 10, M 4;
+  only Chopin and Cinqcent fit).
+- Merge `os/peppermint` into `main` (`--no-ff`).
+
+**Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a
+base-files upgrade from Devuan's archive could put back Devuan's own
+(`ID=devuan`, `VERSION_ID=6`). That system is then taken as Devuan 6, and
+load's generic GRUB step adds `EFI/debian`. Not seen yet.
 
 Stage `peppermint-bootstrap.sh` and the ISO in `backshot1/peppermint/` on
 mybig512, and the keys in `backshot1/keys/`. Then, on the stick, with a
@@ -339,15 +789,13 @@ runs. Backups and restores are attended.
 
 ## Other repo changes Peppermint needs (not made)
 
-- **bko-holt: BLOCKER** (needs the user's approval, an fsmeta/judge
-  comparison and a HoltTest guest): a Peppermint row in `holt/src/osrel.rs`
-  `SUPPORTED`. With no `VERSION_ID`, it needs a match on
-  `VERSION_CODENAME` or on ID alone. Optionally `"peppermint"` in
-  `DEBIAN_GRUB_IDS`. Another session has uncommitted edits in `osrel.rs`.
-- **bko-holt, to check once supported:** that a restore keeps the key-file
-  slot and encrypt_hook's files. It must also rerun
-  `grub-install --removable` for a new LUKS UUID.
+- **bko-holt:** written on os/peppermint (see "Real run"). It still needs
+  the adversarial review, a HoltTest guest and the fsmeta/judge
+  comparison.
 - **bs1-adopt `start_runit`** (needed for the rehearsal to pass): Debian's
   and Devuan's runit layout, as under "Open doubts".
-- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR.
+- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and DISK_DIR,
+  and the guest's `/bkoscratch/peppermint-wt`.
+- **The guest's registration and vm-store publish**: the main machine's
+  list under "HoltTest".
 - **bs1-all.md and backshot1/README**: a row once the real run is done.

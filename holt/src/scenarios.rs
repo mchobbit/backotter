@@ -21,6 +21,7 @@ mod gnomeos;
 mod mageia;
 mod openindiana;
 mod pclinuxos;
+mod peppermint;
 mod puppy;
 mod qubes;
 mod rawpart;

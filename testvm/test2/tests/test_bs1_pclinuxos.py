@@ -126,15 +126,15 @@ class Adopt(OwnPath):
         f = self.t / "network"
         f.write_text(text)
         before = f.stat().st_ino
-        r = self.bash(f'distro={distro}\nSOURCE_HOST=thinkpad\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "sysconfig_hostname")}\nsysconfig_hostname\n')
+        r = self.bash(f'distro={distro}\nSOURCE_HOST=a100\nSYSCONFIG_NETWORK="{f}"\n{function(ADOPT, "sysconfig_hostname")}\nsysconfig_hostname\n')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(f.stat().st_ino, before)
         return f.read_text(), r.stdout
 
     def test_rewritten_then_left(self):
-        new = "HOSTNAME=thinkpad\nNETWORKING=yes\nCRDA_DOMAIN=US\n"
+        new = "HOSTNAME=a100\nNETWORKING=yes\nCRDA_DOMAIN=US\n"
         self.assertEqual(self.hostname("pclinuxos", "HOSTNAME=pclinuxos\nNETWORKING=yes\nCRDA_DOMAIN=US\n"),
-                         (new, f"{self.t}/network: HOSTNAME=thinkpad\n"))
+                         (new, f"{self.t}/network: HOSTNAME=a100\n"))
         self.assertEqual(self.hostname("pclinuxos", new), (new, ""))
 
     def test_another_distro_is_left(self):
@@ -408,7 +408,7 @@ for x in $n $with; do grep -v "^/dev/$x " {state} >{state}.new; mv {state}.new {
         self.assertLess(text.index("seed-oldos.sh"), text.index('kill "\\$(cat /run/bko-pclinuxos/pid)"'))
         self.assertLess(text.index("^exit 143 after "), text.index('>"$W/detach.txt"'))
 
-    def test_rehearsal_runs_the_thinkpad_line(self):
+    def test_rehearsal_runs_the_a100_line(self):
         text = REHEARSAL.read_text()
         self.assertIn("bash $P/pclinuxos-bootstrap.sh --detach $SERIAL $P/$ISO $KD $HOST", text)
         self.assertIn("SERIAL=BKOPCLTEST", text)

@@ -19,7 +19,7 @@
 #              backshot1/freebsd/media
 #   KEYS_DIR   authorized_keys (root's login) and ssh_host_ed25519_key{,.pub}
 #              (the fixed host key): the lane drive's backshot1/keys
-#   HOSTNAME   the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME   the installed system's host name (BackShot1's: a100)
 #
 # It refuses unless this is the FreeBSD rescue stick booted by UEFI, D3's
 # guard (bs1-lane guard --lane, by the bs1.conf beside backshot1/'s scripts)

@@ -383,10 +383,10 @@ Boot the A100 from the rescue stick, with no second BackOtter disk plugged
 in, and run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/ultramarine/ultramarine-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/ultramarine/ultramarine-45-live-anaconda-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It ends with `BKO-ULTRAMARINE-INSTALL-OK`. The first boot asks for the

@@ -14,7 +14,7 @@
 # by puppy-bootstrap.sh).  Everything is written in WORK_DIR: the stick's
 # copy (with a fresh key added by stick/add-ssh-key.sh), a 32 GiB NVMe disk
 # (serial BKOPUPTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, logs.  The
+# labelled mybig512, as the A100's), OVMF's variables, keys, logs.  The
 # drive is staged over SSH as mybig512 is: the ISO and the script in
 # backshot1/puppy/, the keys in backshot1/keys/.  The firmware is OVMF's
 # Secure Boot build with an empty store, so Secure Boot is off but
@@ -67,7 +67,7 @@ OVMF=/usr/share/OVMF
 SERIAL=BKOPUPTEST HOST=puptest
 TDEV=nvme0n1 SIZE=32G           # the target disk
 PSUB=/trixiepup64w
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as a100.conf's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/puppy
 KD=$B/backshot1/keys

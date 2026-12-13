@@ -13,7 +13,7 @@
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL): an
 #             NVMe disk, /dev/disk/by-id/nvme-*_SERIAL (the pool's vdev), and
 #             not the disk the backup drive is on
-#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100; TIMEZONE default Europe/Paris
 #   --inputs  the directory with the two inputs (default <drive>/backshot1/void-zbm)
 #   --detach  in the background, past a dropped SSH connection: the log, pid
 #             and exit status in /run/bko-void-zbm/ (install.log, pid, exit)
@@ -139,7 +139,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#pos[@]} -ge 1 && ${#pos[@]} -le 3 ]] || die "$USAGE"
 SERIAL=${pos[0]}
-HOSTNAME_=${pos[1]:-thinkpad}
+HOSTNAME_=${pos[1]:-a100}
 TZ_=${pos[2]:-Europe/Paris}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
 [[ $HOSTNAME_ =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOSTNAME_\" isn't a plain host name"

@@ -20,7 +20,7 @@
 #             as the NVRAM (so a writable directory)
 #   KEYS_DIR  BackShot1's keys/ on the backup drive: authorized_keys (root's
 #             login) and ssh_host_ed25519_key{,.pub} (the fixed host key)
-#   HOSTNAME  the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME  the installed system's host name (BackShot1's: a100)
 #   --detach  in the background, past a dropped SSH connection: the log, pid
 #             and exit status in /run/bko-pclinuxos/ (install.log, pid,
 #             exit; exit is written last)

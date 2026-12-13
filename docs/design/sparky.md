@@ -318,7 +318,7 @@ Then, on the stick:
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/sparky/sparky-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/sparky/sparkylinux-8.4-x86_64-xfce.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 The stick needs a wired network (openssh-server). Then the Thinkpad boots

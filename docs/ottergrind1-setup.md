@@ -23,7 +23,7 @@ Needed: git, python3 3.10 or newer (t2 is stdlib only), bash, openssh
 client, rsync, tar, sha256sum or shasum. Useful: jq (agents' one-liners),
 flock and GNU timeout (a few unit tests skip without them), xz (one test),
 shellcheck (fixers lint shell). No Go, Rust or QEMU: those run on the hosts.
-To drive BackShot1's Thinkpad (testvm/realworld/backshot1/README.md), a Linux
+To drive BackShot1's testbeds (testvm/realworld/backshot1/README.md), a Linux
 controller also needs bsdtar (`libarchive-tools`), ping (`iputils-ping`) and
 net-tools (`arp`) or iproute2 (`ip neigh`).
 

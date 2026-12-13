@@ -584,7 +584,7 @@ Done when two corpus builds give the same sha256, leakscan finds 0, and
 
 ## BackShot1 (QEMU rehearsal, then the A100)
 
-**The A100** (`thinkpad.conf`: Lenovo A100, Samsung PM9C1a 512 GB serial
+**The A100** (`a100.conf`: Lenovo A100, Samsung PM9C1a 512 GB serial
 `S7XMNF0Y787118`, onboard Ethernet, French keyboard) runs PikaOS on LUKS
 today ([[pikaos-luks-backshot1]]). KDE Linux replaces it.
 
@@ -598,7 +598,7 @@ Then all over SSH:
 1. The ISO, its `SHA256SUMS` and `.gpg` copied to
    `/mnt/bs1-backup/iso/kdelinux/` on mybig512 (8.2 GB; *check* room).
 2. `sudo bash /mnt/bs1-backup/backshot1/kdelinux/kdelinux-bootstrap.sh
-   --luks S7XMNF0Y787118 ISO KEYS_DIR thinkpad`: erases the disk with that
+   --luks S7XMNF0Y787118 ISO KEYS_DIR a100`: erases the disk with that
    serial and runs `install.sh --luks` with BackShot1's
    `keys/disk-passphrase` as the key file (no final newline, never
    printed), then installs the fixed host key and `authorized_keys`,

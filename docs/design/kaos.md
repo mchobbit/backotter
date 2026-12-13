@@ -408,10 +408,10 @@ keys in `backshot1/keys/`. Boot the rescue stick, then run as root:
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
-`S7XMNF0Y787118` is `thinkpad.conf`'s `INTERNAL_SERIAL`. The run ends with
+`S7XMNF0Y787118` is `a100.conf`'s `INTERNAL_SERIAL`. The run ends with
 `BKO-KAOS-INSTALL-OK`. Every boot is attended (below), so this run goes first
 in a series of restore tests.
 

@@ -545,7 +545,7 @@ for a stock install, and a new backup taken with bko-holt 0b642f72…
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/pearos/pearos-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/pearos/pearOS-NiceC0re-2026.11-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 The stick needs its wired network for chwd-install. The passphrase is then

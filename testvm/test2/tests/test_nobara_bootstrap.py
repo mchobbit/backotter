@@ -1,5 +1,5 @@
-"""nobara-bootstrap.sh (testvm/realworld: Nobara 44 on the Thinkpad, the
-Lenovo A100, from the rescue stick, laid out as Nobara's Calamares does
+"""nobara-bootstrap.sh (testvm/realworld: Nobara 44 on the
+A100, from the rescue stick, laid out as Nobara's Calamares does
 "Erase disk" with "Encrypt system", its default: ext4 with LVM in LUKS2, a
 plain ext4 /boot) and its QEMU rehearsal: the arguments, and the installer's
 rules as the script's own functions run them from its text: the partition
@@ -175,21 +175,21 @@ class Arguments(unittest.TestCase):
         # Made-up serials and paths that can't exist: nothing past the root
         # check could find a disk or an ISO.
         iso = "/nonexistent/bko-test/Nobara-44-Desktop-2026-12-04.iso"
-        self.accepted("BKOTESTNOSUCHDISK1", iso, "/nonexistent/bko-test/keys", "thinkpad")
+        self.accepted("BKOTESTNOSUCHDISK1", iso, "/nonexistent/bko-test/keys", "a100")
         self.accepted("BKOTESTNOSUCHDISK2", iso, "/nonexistent/bko-test/keys", "nobtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/n.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "n.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "n.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -422,9 +422,9 @@ class InstallerFiles(Base):
         keys = ["LANG", "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY", "LC_NAME",
                 "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME"]
         self.assertEqual(self.out("locale_conf_text en_US.UTF-8"), "".join(f"{k}=en_US.UTF-8\n" for k in keys))
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
     def test_nvidia(self):
         def dev(name, vendor, cls):

@@ -423,7 +423,7 @@ It goes onto the A100 from the stick, without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/pika/pika-bootstrap.sh SERIAL \
         /mnt/bs1-backup/iso/pikaos4/PikaOS-Nest-GNOME-4.0-amd64-v3-26.08.20-4.iso \
-        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/pika-bootstrap.sh` and `testvm/pika/install.sh`, copied
 to the drive's `backshot1/pika/`).  It erases the disk with that serial
@@ -448,7 +448,7 @@ command with `--luks` first:
 
     sudo bash /mnt/bs1-backup/backshot1/pika/pika-bootstrap.sh --luks SERIAL \
         /mnt/bs1-backup/iso/pikaos4/PikaOS-Nest-GNOME-4.0-amd64-v3-26.08.20-4.iso \
-        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys a100
 
 It is the GTK installer's "Automatic" Btrfs layout with encryption on
 (install.sh's `btrfs-luks`, the `pikaos4-luks` guest's, but with rEFInd's
@@ -485,7 +485,7 @@ Ubuntu's shim, and keeps Btrfs snapshots with its Disk Snapshots Manager
 without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/anduinos/anduinos-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/iso/anduinos2/AnduinOS-2.0.5-amd64.iso /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/iso/anduinos2/AnduinOS-2.0.5-amd64.iso /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/anduinos-bootstrap.sh` and `testvm/anduinos/plan.py`,
 copied to the drive's `backshot1/anduinos/`).  It erases the disk with that
@@ -507,7 +507,7 @@ Calamares, a GUI.  `neon-bootstrap.sh` does what neon's Calamares does,
 from the stick and without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/neon/neon-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/neon/neon-user-desk-20261025-1825.iso /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/neon/neon-user-desk-20261025-1825.iso /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/neon-bootstrap.sh`, copied to the drive's
 `backshot1/neon/` beside the ISO, whose sha256 the script pins).  It erases the
@@ -537,7 +537,7 @@ Slackware's setup is a dialog-driven ramdisk with no answer file.
 slackware64-current since 2026-11-22, from one pinned tree:
 
     sudo bash /mnt/bs1-backup/backshot1/slackware/slackware-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/keys thinkpad /mnt/bs1-backup/slackware-cache current-20261121
+        /mnt/bs1-backup/backshot1/keys a100 /mnt/bs1-backup/slackware-cache current-20261121
 
 Leave out the last argument (RELEASE) for 15.0.
 (`testvm/realworld/slackware-bootstrap.sh`; the copy on the backup drive
@@ -703,7 +703,7 @@ the address `find-rescue` saved, with the drive mounted at `/mnt/bs1-backup`).
 Without encryption (the layout in the script's header):
 
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys a100
 
 With the root on LUKS1 (`--luks`: `guix15-luks`'s layout, the ESP and swap
 plain), in three steps.  The passphrase is typed by the person, never read
@@ -712,7 +712,7 @@ from a file, so the middle step is theirs:
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh --luks prepare SERIAL
     sudo cryptsetup luksFormat --type luks1 ... /dev/nvme0n1p3 && sudo cryptsetup open /dev/nvme0n1p3 cryptroot
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh --luks install SERIAL \
-        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys a100
 
 `prepare` wipes and partitions the disk and prints the exact `cryptsetup`
 line.  Type the passphrase in `keys/disk-passphrase`, or adopt's LUKS step
@@ -779,7 +779,7 @@ Then `backshot1 to-stick` (it works from Void's live ISO as well: plain
 `reboot`, the live system's efibootmgr), and on the stick, detached, since
 it takes a while (two DKMS builds of zfs, ~1.5 GB of packages):
 
-    sudo bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL a100
 
 (or from a copy in the stick's `/tmp`: it finds LABEL=mybig512 and mounts it
 at `/mnt/bs1-backup` itself).  It refuses a SERIAL that isn't exactly one
@@ -865,7 +865,7 @@ wired network: the tree, the binary packages and the few source builds'
 distfiles are Gentoo's live ones, as the guest's are, since the binhost
 follows the live tree):
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
 drive's or the stick's disk; a stick booted without UEFI or with Secure
@@ -968,7 +968,7 @@ Staged as above, from the Mac's checkout:
 
 Then on the stick:
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 a100
 
 Wait for `/run/bko-gentoo/exit` as above.  Then reboot (the `gentoo`
 entry is first), `backshot1 wait-host`, `stage`, `adopt`, `preflight`,
@@ -1072,7 +1072,7 @@ address `find-rescue` saved), from the Mac's checkout:
 Then on the stick, detached:
 
     sudo bash /mnt/bs1-backup/backshot1/mageia/mageia-bootstrap.sh --luks --detach SERIAL \
-      /mnt/bs1-backup/backshot1/mageia /mnt/bs1-backup/backshot1/keys thinkpad
+      /mnt/bs1-backup/backshot1/mageia /mnt/bs1-backup/backshot1/keys a100
 
 It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
 stick's or the one INPUTS_DIR or KEYS_DIR is on; a stick booted without
@@ -1153,7 +1153,7 @@ stick, by the same `testvm/pclinuxos/install.sh` as the test guests:
 
     sudo bash /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos-bootstrap.sh --detach SERIAL \
         /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos64-kde-2026.11.iso \
-        /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/keys a100
 
 It fetches nothing.  The drive needs, in `backshot1/pclinuxos/`, the script,
 `install.sh`, the ISO (4.0 GiB) and `rpms/` with the pinned openssh-server
@@ -1415,7 +1415,7 @@ yet, and `steamos-bootstrap-qemu.sh` not yet run.
 `/bkoscratch/rebuild-inputs/steamos3/` (the script pins its SHA-256).  On the
 stick, with Secure Boot off in the firmware (steamcl isn't signed):
 
-    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It refuses a serial that isn't exactly one internal disk (or is the drive's
 or the stick's), a stick not booted by UEFI or with Secure Boot on, and an

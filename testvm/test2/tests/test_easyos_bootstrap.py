@@ -88,23 +88,23 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         img = "/mnt/bs1-backup/backshot1/easyos/easy-7.5.3-amd64.img"
-        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOEASYTEST", img, "/mnt/bs1-backup/backshot1/keys", "easytest")
 
     def test_bad_command_lines(self):
         img, keys = "/x/e.img", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", img, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", img, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "think.pad")
         # rc.sysinit swaps EASYPC (any case on the command line) for a random name.
         self.refused("random name", "S7XMNF0Y787118", img, keys, "easypc")
-        self.refused("absolute paths", "S7XMNF0Y787118", "e.img", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "e.img", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "a100")
 
 
 class Pins(unittest.TestCase):

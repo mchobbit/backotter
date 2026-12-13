@@ -17,7 +17,7 @@
 #
 #   SERIAL    the one disk to ERASE, by serial number (lsblk -dno SERIAL):
 #             not a USB disk, not the stick's, not the backup drive's
-#   HOSTNAME  the installed system's host name, default thinkpad
+#   HOSTNAME  the installed system's host name, default a100
 #   --init    systemd (the default: LUKS2 holding LVM, --layout luks-esp)
 #             or openrc (btrfs, --layout btrfs); --layout is the init's own
 #             and may be left out
@@ -191,7 +191,7 @@ fi
 gentoo_layout=luks-esp root_fs=ext4
 [[ $layout != btrfs ]] || gentoo_layout=efi-btrfs root_fs=btrfs
 SERIAL=${pos[0]}
-HOSTNAME_=${pos[1]:-thinkpad}
+HOSTNAME_=${pos[1]:-a100}
 [[ $SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "SERIAL \"$SERIAL\" isn't a plain serial number"
 [[ $HOSTNAME_ =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "HOSTNAME \"$HOSTNAME_\" isn't a plain host name"
 CMDLINE=${BKO_GENTOO_CMDLINE:-}

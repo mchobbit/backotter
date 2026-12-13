@@ -425,7 +425,7 @@ A100 since 2026-12-01). Boot the rescue stick, then, as root:
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 tail -f /run/bko-zimaos-run/install.log      # until /run/bko-zimaos-run/exit appears
 ```
 

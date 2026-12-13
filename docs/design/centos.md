@@ -361,7 +361,7 @@ On the rescue system, as root:
 ```
 mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/centos/centos-bootstrap.sh S7XMNF0Y787118 \
-  /mnt/bs1-backup/backshot1/centos/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bs1-backup/backshot1/keys thinkpad
+  /mnt/bs1-backup/backshot1/centos/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bs1-backup/backshot1/keys a100
 ```
 
 - `--dry-run` first, if wanted (as an argument: `sudo` keeps it).

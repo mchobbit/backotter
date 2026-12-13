@@ -14,7 +14,7 @@
 # easyos-bootstrap.sh).  Everything is written in WORK_DIR: the stick's copy
 # (with a fresh key added by stick/add-ssh-key.sh), a 32 GiB NVMe disk
 # (serial BKOEASYTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, logs,
+# labelled mybig512, as the A100's), OVMF's variables, keys, logs,
 # screenshots.  The drive is staged over SSH as mybig512 is: the image and
 # the script in backshot1/easyos/, the keys in backshot1/keys/.  The firmware
 # is OVMF's Secure Boot build with an empty store, so Secure Boot is off but
@@ -92,7 +92,7 @@ TDEV=nvme0n1 SIZE=32G           # the target disk
 WKG_UUID=0be90b8b-f199-4087-a35e-8c30e52b6bf4
 E=/mnt/${TDEV}p2/easyos         # the working folder, as EasyOS has it mounted
 LIMIT=${PROMPT_LIMIT:-240}
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as a100.conf's
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/easyos
 KD=$B/backshot1/keys

@@ -202,7 +202,7 @@ bash /mnt/bs1-backup/backshot1/puppy/puppy-bootstrap.sh <NVMe serial> \
 ```
 
 It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
-`BS1_HOST` (default `thinkpad.local`), so pass the matching host name.
+`BS1_HOST` (default `a100.local`, the testbed's name), so pass the matching host name.
 
 ## What bko-holt and BackShot1 needed (built, not yet run on a real Puppy)
 

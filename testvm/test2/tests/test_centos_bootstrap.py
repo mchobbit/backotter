@@ -1,4 +1,4 @@
-"""centos-bootstrap.sh (testvm/realworld: CentOS Stream 10 on the Thinkpad,
+"""centos-bootstrap.sh (testvm/realworld: CentOS Stream 10 on the A100,
 the Lenovo A100, from the rescue system, by Anaconda itself: its installer
 kexec'd with a kickstart, "Standard Partition" with "Encrypt my data" made
 automatically: three LUKS2 partitions, /, /home and swap, no LVM) and its
@@ -88,7 +88,7 @@ class Base(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         return out
 
-    def kickstart(self, serial="S7XMNF0Y787118", host="thinkpad", keys="/backshot1/keys",
+    def kickstart(self, serial="S7XMNF0Y787118", host="a100", keys="/backshot1/keys",
                   out="/backshot1/centos/install-20261211-070000", size=DISK_BYTES, sshd=0):
         return self.out(f"kickstart_text {serial} {host} {keys} {out} '{KEY}' {size} {sshd}")
 
@@ -103,7 +103,7 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/centos/" + ISO[0]
-        for args in (("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad"),
+        for args in (("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100"),
                      ("BKOCENTEST", iso, "/mnt/bs1-backup/backshot1/keys", "centest")):
             for opts in ((), ("--dry-run",), ("--installer-sshd",), ("--dry-run", "--installer-sshd")):
                 rc, out = self.run_script(*opts, *args)
@@ -113,7 +113,7 @@ class Arguments(unittest.TestCase):
     def test_dry_run_is_an_argument(self):
         # The old variable: sudo's env_reset would drop it and the real
         # kexec would follow, so it's refused outright.
-        args = ("S7XMNF0Y787118", "/x/a.iso", "/x/keys", "thinkpad")
+        args = ("S7XMNF0Y787118", "/x/a.iso", "/x/keys", "a100")
         r = subprocess.run([BASH, str(SCRIPT), *args], capture_output=True, text=True, timeout=30,
                            env={**os.environ, "CENTOS_NO_EXEC": "1"})
         self.assertEqual(r.returncode, 1)
@@ -125,13 +125,13 @@ class Arguments(unittest.TestCase):
     def test_bad_command_lines(self):
         iso, keys = "/x/a.iso", "/x/keys"
         for want, args in (("usage:", ()), ("usage:", ("S7XMNF0Y787118", iso, keys)),
-                           ("usage:", ("S7XMNF0Y787118", iso, keys, "thinkpad", "extra")),
-                           ("isn't a plain serial number", ("S7X MNF", iso, keys, "thinkpad")),
-                           ("isn't a plain serial number", ("S7X;rm", iso, keys, "thinkpad")),
-                           ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "Thinkpad")),
+                           ("usage:", ("S7XMNF0Y787118", iso, keys, "a100", "extra")),
+                           ("isn't a plain serial number", ("S7X MNF", iso, keys, "a100")),
+                           ("isn't a plain serial number", ("S7X;rm", iso, keys, "a100")),
+                           ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "A100")),
                            ("isn't a plain host name", ("S7XMNF0Y787118", iso, keys, "think.pad")),
-                           ("absolute paths", ("S7XMNF0Y787118", "a.iso", keys, "thinkpad")),
-                           ("absolute paths", ("S7XMNF0Y787118", iso, "keys", "thinkpad"))):
+                           ("absolute paths", ("S7XMNF0Y787118", "a.iso", keys, "a100")),
+                           ("absolute paths", ("S7XMNF0Y787118", iso, "keys", "a100"))):
             rc, out = self.run_script(*args)
             self.assertEqual(rc, 1, out)
             self.assertNotIn("run it as root", out)
@@ -263,7 +263,7 @@ class Kickstart(Base):
             "lang en_US.UTF-8",
             "keyboard --vckeymap=us --xlayouts='us'",
             "timezone Europe/Paris --utc",
-            "network --bootproto=dhcp --device=link --onboot=on --activate --hostname=thinkpad",
+            "network --bootproto=dhcp --device=link --onboot=on --activate --hostname=a100",
             "rootpw --lock",
             'user --name=tester --gecos="tester" --groups=wheel --lock',
             "%include /tmp/bko-centos-storage.ks",

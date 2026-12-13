@@ -248,7 +248,7 @@ The rehearsal works like Kubuntu's (docs/design/kubuntu.md):
 - Boot the rescue stick, mount mybig512 at `/mnt/bs1-backup`, then run
   `bash /mnt/bs1-backup/backshot1/tuxedo/tuxedo-bootstrap.sh
   S7XMNF0Y787118 /mnt/bs1-backup/backshot1/tuxedo/TUXEDO-OS-202610191505.iso
-  /mnt/bs1-backup/backshot1/keys thinkpad`. It ends with
+  /mnt/bs1-backup/backshot1/keys a100`. It ends with
   `BKO-TUXEDO-INSTALL-OK`.
 - Then follow the same BackShot1 steps as for Kubuntu.
 

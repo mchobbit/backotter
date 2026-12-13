@@ -66,6 +66,12 @@ chmod 600 /root/.ssh/authorized_keys
 # sshd refuses root by default; the first setting in the file wins.
 printf '%s\n' '' '# BackOtter test guest' 'PermitRootLogin prohibit-password' >>/etc/ssh/sshd_config
 
+# MidnightBSD's rc.d/firstboot asks on the console, at the first boot and
+# with no time limit, for a package mirror region, bsdstats, hw-probe,
+# Ravenports and a desktop; the boot waits for the answers.  Its receipt
+# says they were given (all "no", the mirror left as it is).
+touch /etc/fbreceipt
+
 # Loader and kernel on the serial console as well as the screen, so vm-run's
 # terminal (and --serial-log) shows the boot and a login prompt.
 cat >>/boot/loader.conf <<'EOF'

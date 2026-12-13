@@ -1,14 +1,20 @@
 # deepin 25.3.0 on the Thinkpad: groundwork for BackShot1
 
-Status, 2026-12-11: groundwork only, **not yet rehearsed**. Written:
+Status, 2026-12-13: groundwork only, **no rehearsal PASS yet**. Written:
 `testvm/realworld/deepin-bootstrap.sh` (the install),
 `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
-`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Nothing has
-booted or installed: the first rehearsal (2026-12-13) stopped at the check of
+`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Four
+rehearsals ran on 2026-12-13. The first stopped at the check of
 `DI_HOOKS_LIST`, the second at the check that the rescue's swap is gone, both
 before the erase; the third ran the hooks up to
 `before_chroot/13_mount_persistent`, whose `modprobe overlay` found no modules
-for the rescue's kernel. The findings below come from reading the ISO's files
+for the rescue's kernel. The fourth installed (`BKO-DEEPIN-INSTALL-OK`, hooks
+309 s), booted from NVRAM and answered on SSH 35 s after power-on, unlocked by
+typing. Two checks then failed, both on wrong expectations of the harness
+(`persistent=` and the masked cleanup timer, below), and the untyped boot
+didn't run; the harness is changed, and not run since. Nothing has been
+installed on real hardware. Apart from what is marked as seen in run 4, the
+findings below come from reading the ISO's files
 and deepin-installer's source. bko-holt and BackShot1 are unchanged; the
 last section lists what they lack.
 
@@ -43,11 +49,17 @@ deepin 25 is image-based and built on ostree (deepin calls it 磐石,
 - **_dde_data** is mounted at `/persistent`. It holds the extension repo
   (`persistent/ostree/repo`, checked out at
   `persistent/ostree/data/<c>.0/checkout`), the upper dirs of the overlays
-  for `/usr`, `/etc` and `/opt`
-  (`/persistent/overlay/data/<id>/<dir>-upper`), `/var`, `/home` and
-  `/root`.
-- The initramfs script `scripts/ostree` reads `root=` and `persistent=`
-  (the latter also from `conf.d/persistent_uuid.conf`). It runs
+  for `/usr`, `/etc` and `/opt` (`/persistent/overlay/data/layer-<hash>/<dir>`
+  on the running system; `<ext>.0/<dir>-upper` there is a lower layer),
+  `/var`, `/home` and `/root`.
+- The initramfs script `scripts/ostree` takes `root=` from the command line
+  and _dde_data's UUID from the initrd's `conf/conf.d/persistent_uuid.conf`,
+  which wins over a `persistent=` on the command line. The installer's
+  `add_persistent_conf` writes that file
+  (`/usr/share/initramfs-tools/conf.d/persistent_uuid.conf`,
+  `PERSISTENT=UUID=<_dde_data>`), and `deepin-immutable-grub-generate` writes
+  no `persistent=` into grub.cfg. So `/proc/cmdline` has none (run 4), and a
+  GUI install, which runs the same jobs, has none either. The script runs
   `deepin-immutable-mount-root --root= --persistent= --kmsg`, a 1234-line
   sh script that builds the overlays, then writes `/run/ostree-booted`.
   `init-bottom/immutable` runs `deepin-immutable-writable trigger`.
@@ -62,6 +74,13 @@ deepin 25 is image-based and built on ostree (deepin calls it 磐石,
 - `/usr/local` is a bind of `/var/usrlocal` (on `_dde_data`), mounted over
   the read-only `/usr` overlay (`deepin-immutable-mount-root:986-1000`), so
   it is writable and persistent.
+- `deepin-immutable-cleanup.timer` runs `deepin-immutable-ctl admin deploy
+  --auto-refresh --wait-boot` 5 minutes after each boot, so the deployments
+  can change then. `admin deploy --backup` first masks that timer with
+  `systemctl mask --runtime` (read in the binary) and leaves it so until the
+  next boot; `systemctl --failed` then shows it as `masked failed failed`.
+  The first boot does this on any install, at the end of
+  deepin-installer-extra.service (`first_backup`).
 - The overlays of `/usr` and `/etc` are mounted with `redirect_dir=on`
   (`:810-818`); `/opt`'s with `redirect_dir=on` or `off` by a capability
   gate. No `index=` or `metacopy=` is passed, and the 6.18 kernel builds
@@ -292,47 +311,97 @@ default port 3013):
 - The rescue boot runs `--luks` and checks that nothing is left mounted or
   open in any namespace.
 - The deepin boot types the passphrase blind for usec-askpass's Plymouth
-  prompt (`omarchy/type-luks-passphrase.py`), waits for root's SSH, and
-  checks the layout (root= and persistent= UUIDs against Roota's and
-  `_dde_data`'s on the VG on `luks_crypt0`) and services above. It records
-  what `bs1-verify --unlock` and the journal's lines about usec-askpass say
-  without checking them.
+  prompt (`omarchy/type-luks-passphrase.py`), waits for root's SSH and the
+  installer's first-boot work, and checks the layout (root='s UUID against
+  Roota's and `persistent_uuid.conf`'s against `_dde_data`'s, on the VG on
+  `luks_crypt0`, and what is mounted at `/` and `/persistent`) and services
+  above. The only failed unit it lets pass is the masked cleanup timer (see
+  "The system"). It records what `bs1-verify --unlock` and the journal's
+  lines about usec-askpass say without checking them.
+- The settled boot is a second typed one, with the same checks and no failed
+  unit at all. It is the system a backup would see: the initrds written again
+  and the installer purged.
+- Both write `facts-NAME.log` (read-only commands, for the unknowns below)
+  and `journal-NAME.log`.
 - A last boot of the same disk types nothing and must not answer on SSH
-  for the deepin boot's time plus two minutes (at least 240 s): evidence
+  for the typed boots' time plus two minutes (at least 240 s): evidence
   the unlock was attended, not a silent TPM or key-file path. The serial
   log can't show the prompt: deepin's command line has no `console=ttyS0`.
+- The settled and the untyped boot run whenever the deepin boot answered on
+  SSH, whatever its checks said.
 - It does not run bs1-adopt, which was never tried on deepin (item 10).
+
+## Seen in QEMU run 4 (2026-12-13)
+
+On the first boot, with no TPM, `--luks`, 80 GiB and 8 GiB of RAM:
+
+- **Hooks.** All of them finish in the chroot, `grub2
+  -prepare-gfxmode-detect`, `admin deploy`, `undeploy 1` and the remounts of
+  `/target` included. The 5 `BKO-ERR` lines are harmless: `timedatectl`
+  twice, `systemctl is-enabled` of disabled units three times.
+- **openssh-server** 1:10.0p1-7+deb13u4deepin11 installs cleanly. Its unit
+  is `ssh.service`.
+- **Mounts.** `/` is Roota (ext4, rw), `/persistent` is `_dde_data` (ext4,
+  rw) and `/persistent/ostree` a read-only bind of its `/ostree`. `/usr` is
+  an overlay mounted **ro**, `/opt` and `/etc` overlays mounted rw. Each has
+  three lower layers, from the top: `overlay/data/<ext>.0/<dir>-upper` and
+  `ostree/data/<ext>.0/checkout/<dir>` under `/persistent`, then
+  `ostree/deploy/deepin/deploy/<base>.N/<dir>` on Roota. The upper is
+  `overlay/data/layer-<hash>/<dir>`, the work dir
+  `overlay/data/<ext>.0/<dir>-work`. The options show `redirect_dir=on` on
+  all three and neither `index=` nor `metacopy=`.
+  `/var`, `/home`, `/root` and `/usr/local` (`/var/usrlocal`) are
+  directories of `_dde_data`. `/ostree` and `/sysroot/ostree` are read-only
+  binds of Roota's `/ostree`. `/boot` is p2; `/boot/efi` is an automount of
+  p1.
+- **fstab** names `/`, `/persistent`, `/boot`, `/boot/efi` (noauto,
+  x-systemd.automount) and the swap by UUID, then the binds of
+  `/persistent/home` and `/persistent/root`. **crypttab** is the one line
+  above. LUKS2 is labelled `System`: aes-xts-plain64, pbkdf2, token 0
+  `usec-full-crypt`.
+- **grub.cfg**: `linux /boot/vmlinuz-6.18.56-amd64-desktop-rolling
+  root=UUID=<Roota> ostree=auto … luks.crypttab=n`, with `/boot/boot` a link
+  to `.`. The initrd is `/boot/initrd.img-6.18.56-amd64-desktop-rolling`; its
+  line in grub.cfg wasn't recorded.
+- **Initramfs.** The first boot regenerates it: deepin-installer-extra runs
+  `update-initramfs -k all -u`. It then makes the "First backup", after which
+  there are two deployments.
+- **usec-askpass with no TPM** takes the passphrase typed at Plymouth's
+  prompt.
+- **dpkg's database** is `/usr/lib/dpkg/var`, in the `/usr` overlay. On the
+  ISO `/var/lib/dpkg` is a link to it (read there, not on the booted system).
+- **Packages.** `apt`, `apt-get`, `dpkg` and `update-initramfs` are diverted
+  to `immutable-adapter.sh`, which runs `deepin-immutable-ctl admin exec --
+  <command>.real` in immutable mode (read in its files, not seen run).
+- **The desktop** logs `bko` in by itself, and mounted the USB drive at
+  `/media/bko/mybig512`. BackShot1 must expect its drive mounted there.
 
 ## Unknowns that need a run
 
-- Whether the hooks finish in a chroot under `bash -e`. In particular:
-  - `setup_grub_theme`'s `/usr/lib/deepin-daemon/grub2
-    -prepare-gfxmode-detect`, which may want X or D-Bus;
-  - `deepin-immutable-ctl admin deploy` and `undeploy 1` against the
-    rescue's kernel;
-  - the ostree job's remount of `/target`.
+The harness now records facts for those marked (F).
+
 - Whether the GUI's unattended mode sets keys this script does not, such as
   `DI_COMPONENT_PACKAGES`, `DI_CM_*` or `DI_FULLDISK_MULTIDISK_DEVICE`.
 - Whether the plan's sectors match the GUI's exactly. The rules are taken
   from source, not observed.
-- Whether openssh-server from the community repository installs cleanly
-  into the target (dependencies, its postinst under the overlay, ssh's unit
-  name).
 - What the installed system looks like booted:
-  - the mountinfo layout, and that the overlays show `index=off` and
-    `metacopy=off` as the source says (`redirect_dir=on` is set by
-    `deepin-immutable-mount-root` itself);
-  - the fstab text and the initrd path in grub.cfg;
-  - whether deploy or update regenerates the initramfs (and drops an
-    initramfs-tools hook);
-  - whether a plain `apt-get install` works on the booted system, with
-    `/usr` read-only, or needs `deepin-immutable-ctl` or
-    `deepin-immutable-writable` first;
-  - churn per boot under `/persistent`;
-  - where the dpkg database lives;
-  - lastore's updater units;
-  - what usec-full-crypt and usec-askpass do with no TPM, and whether a
-    keyscript other than usec-askpass still boots.
+  - the overlay module's `index` and `metacopy` defaults (F);
+  - the `initrd` line of grub.cfg, and the UUID the running initrd used for
+    `/persistent` (F);
+  - whether a later deploy or update also regenerates the initramfs, and
+    whether any of these drops an initramfs-tools hook;
+  - whether an `apt-get install` works on the booted system. (F) has only
+    whether `/usr` can be written and what `apt-get.real -s` says;
+  - churn per boot under `/persistent` (F, as counts of the files written
+    since the boot);
+  - which of lastore's updater units are enabled, and the timers (F). The ISO
+    has lastore-daemon, -smartmirror-daemon, -after-upgrade-check,
+    -auto-download, -abort-auto-download and -build-system-info;
+  - whether a keyscript other than usec-askpass still boots.
+- What usec-askpass does where there is a TPM. The installer binds nothing to
+  it (`DI_IS_AUTO_DECRYPT` is false, so crypttab has no `tpm2-device=`), but
+  with a TPM it adds `rng_core.default_quality=1000` to the kernel's command
+  line, and the askpass has TPM and PIN paths of its own.
 
 ## What bko-holt and BackShot1 are missing
 
@@ -388,7 +457,8 @@ more.
    `holt/src/load/ostree.rs:219-250` `ostree_boot`:
    - put back `/boot` and the ESP verbatim (shim, grub, `grub.efi`,
      `usec-crypt`);
-   - check that grub.cfg's `root=` and `persistent=` UUIDs and crypttab
+   - check that grub.cfg's `root=` UUID, the initrd's
+     `persistent_uuid.conf` (grub.cfg has no `persistent=`) and crypttab
      still match;
    - recreate the `deepin` NVRAM entry (`efi_entries`) and log to
      `/persistent/var/log`.
@@ -487,7 +557,7 @@ UUIDs are always kept: `--new-uuids` is refused at
       `default_deployment()` (`:158-170`), finding no BLS entry with
       `ostree=`, returns the only deployment; `logical()` then maps its
       `etc/` to `/etc`. That is wrong for deepin, whose live `/etc` is the
-      overlay with its upper in `/persistent/overlay/data/<id>/etc-upper`:
+      overlay with its upper in `/persistent/overlay/data/layer-<hash>/etc`:
       deepin's paths are mislabelled, not missed. deepin has to be told
       apart (by `persistent/ostree/data` or `status.list`, say) and mapped
       from the overlay uppers.

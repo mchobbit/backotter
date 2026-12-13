@@ -4,7 +4,7 @@
 # and its "full disk encryption" (--luks), from the ISO on a fake mybig512;
 # then that disk boots GRUB (shim) by the NVRAM entry the installer made, the
 # passphrase typed blind on the keyboard for usec-askpass's Plymouth prompt.
-# NOT YET RUN to the end (docs/design/deepin.md).  On a KVM host, through QEMU's user
+# NOT YET RUN to a PASS (docs/design/deepin.md).  On a KVM host, through QEMU's user
 # network (the bootstrap downloads openssh-server's debs once, into the
 # drive, beside the ISO):
 #
@@ -23,7 +23,7 @@
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
 # off but supported, as on the A100.  8 GiB of RAM, as the A100 has
-# (the installer sizes swap from it).  Three boots:
+# (the installer sizes swap from it).  Four boots:
 #
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh
 #           --luks; then nothing of the disk or /run/bko-deepin still mounted
@@ -38,24 +38,34 @@
 #           keyboard (omarchy/type-luks-passphrase.py) until root's SSH
 #           answers with the fixed host key.  Then: the installer's first
 #           boot work ended (deepin-installer-extra.service), the boot
-#           finished with no failed unit, the firmware booted \EFI\deepin\shimx64.efi,
+#           finished with no failed unit (but the one deepin's own deploy
+#           leaves, only_deepins_mask below), the firmware booted
+#           \EFI\deepin\shimx64.efi,
 #           os-release ID=deepin, the host name, /run/ostree-booted (the
 #           marker bko-holt's ostree::detect reads), the layout (p3 LUKS2
 #           labelled System with the usec-full-crypt token, luks_crypt0, one
 #           VG on luks_crypt0 with the LVs SWAP, Roota and _dde_data in that
-#           order, root=UUID= on the command line Roota's and Roota mounted,
-#           persistent=UUID= _dde_data's and /persistent mounted from it),
+#           order, root=UUID= on the command line Roota's and Roota mounted
+#           at /, persistent_uuid.conf's UUID _dde_data's and /persistent
+#           mounted from it),
 #           crypttab's one line, sshd and avahi enabled, the installer's
 #           services off, the passphrase in no file of /etc, /root, /var/log,
 #           /boot, /persistent/overlay or the ostree repos, and what
 #           BackShot1's bs1-verify --unlock and the journal's lines about
 #           usec-askpass and luks_crypt0 say (written down, not checked:
 #           bs1-luks has no deepin family yet, see the design note)
+#   settled the same again, typed: every check once more, and no failed unit
+#           at all.  This is the system a backup would see: the first boot
+#           wrote the initrds again, purged the installer and deployed
 #   locked  the same disk again, nothing typed: no SSH while QEMU runs for
-#           the deepin boot's time to SSH plus 2 minutes (at least 240 s), so
-#           the disk waits for its passphrase and the deepin boot's
+#           the typed boots' time to SSH plus 2 minutes (at least 240 s), so
+#           the disk waits for its passphrase and the typed boots'
 #           unlock came from the typing (the screens show the prompt).  Last,
 #           as QEMU is killed there.
+#
+# The last two run whenever the first typed boot answered on SSH, whatever
+# its checks said.  Of each typed boot, facts-NAME.log has the facts read there
+# and journal-NAME.log its journal.  All that is read-only on the system.
 #
 # An install-and-boot rehearsal only: no backup, restore or verify.  A
 # BackShot1 rehearsal of deepin needs bko-holt's and BackShot1's deepin work
@@ -286,6 +296,116 @@ no_leak() {
     [[ -z $out ]] || echo "        in: $out"
     [[ -z $out ]]
 }
+# only_deepins_mask FILE: FILE ("systemctl --failed --plain --no-legend") has
+# no failed unit, or only deepin-immutable-cleanup.timer, masked.  That one is
+# deepin's own: every "deepin-immutable-ctl admin deploy --backup", which
+# deepin-installer-extra ends with on any install, first runs "systemctl mask
+# --runtime deepin-immutable-cleanup.timer" and never unmasks it, and the
+# running timer then counts as failed.  The mask is in /run, so the next boot
+# has neither (the settled boot's check).
+only_deepins_mask() {
+    ! awk '{ $1 = $1 } NF && $0 !~ /^deepin-immutable-cleanup\.timer masked failed failed( |$)/' "$1" | grep -q .
+}
+# facts: what the booted system shows, for the design note's unknowns.  It only
+# reads: no touch, no apt-get (deepin's is a wrapper that enters
+# deepin-immutable-ctl; apt-get.real -s, with no cache written, isn't), and
+# access(2) says whether /usr can be written.
+FACTS='r() { echo "--- $*"; "$@" 2>&1; }
+r cat /usr/lib/os-release; r cat /proc/cmdline; r cat /etc/fstab; r cat /etc/crypttab; r hostname
+echo "--- efibootmgr"; efibootmgr -v | grep -Ev "^ +(dp|data):"
+r findmnt -R / -o TARGET,SOURCE,FSTYPE,OPTIONS
+r lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL,UUID
+echo "--- luksDump"; cryptsetup luksDump /dev/nvme0n1p3 | grep -E "^(Version|Label)|cipher:|PBKDF:|usec"
+r lvs --units m; r swapon --show
+r cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf
+r cat /persistent/ostree/data/status.list; r deepin-immutable-ctl admin status; r deepin-immutable-ctl --immutable-status
+r ls -la /boot /boot/immutable /boot/usec-crypt /run/ostree-booted /persistent /persistent/overlay/data
+echo "--- grub.cfg"; grep -E "^\s*(menuentry|submenu|linux|initrd)\s" /boot/grub/grub.cfg | cut -c1-400
+r ls /etc/default/grub.d
+for d in / /usr /etc /opt /var /usr/local /boot; do [ -w "$d" ] && echo "--- $d: writable" || echo "--- $d: read-only"; done
+r grep -H . /sys/module/overlay/parameters/index /sys/module/overlay/parameters/metacopy /sys/module/overlay/parameters/redirect_dir
+r ls -ld /var/lib/dpkg /usr/lib/dpkg/var /usr/bin/apt-get /usr/bin/apt-get.real; r readlink -f /var/lib/dpkg/status; r dpkg-query -W openssh-server deepin-immutable-ctl
+echo "--- apt-get.real -s"; apt-get.real -s -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= install --reinstall openssh-server 2>&1 | tail -n 8
+r systemctl list-unit-files --no-pager --no-legend "lastore*" "deepin-immutable*" "deepin-installer*" "apt-daily*" ssh.service avahi-daemon.service
+r systemctl list-timers --all --no-pager
+r ls -la /run/systemd/system/deepin-immutable-cleanup.timer
+echo "--- mount-root in the initramfs"; journalctl -b -k -o cat --no-pager | grep deepin-immutable-mount-root | cut -c1-400 | head -n 40
+echo "--- the initrd"; lsinitramfs "/boot/initrd.img-$(uname -r)" | grep -E "persistent_uuid|usec|deepin-immutable|cryptroot|overlay\.ko|conf/conf\.d"
+echo "--- deepin-installer-extra.log"; base64 -d /var/log/deepin-installer/deepin-installer-extra.log 2>/dev/null | grep -aiE "update-initramfs|first backup|finalize|warning|error" | cut -c1-300 | head -n 40
+echo "--- TPM"; ls /dev | grep -E "tpm|tcm" || echo none
+echo "--- files under /persistent written since this boot"; find /persistent -xdev -type f -newermt "@$(sed -n "s/^btime //p" /proc/stat)" 2>/dev/null | cut -d/ -f1-6 | sort | uniq -c | sort -rn | head -n 40'
+
+# system_checks NAME: the checks of the booted system, its facts and its
+# journal, as facts-NAME.log and journal-NAME.log.
+system_checks() {
+    local n=$1 state cur
+    state=$(ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' 2>/dev/null || true)
+    on root 'systemctl --failed --no-legend --plain' >"$W/failed-$n.log" 2>&1 || echo "systemctl --failed didn't run" >>"$W/failed-$n.log"
+    on root "$FACTS" >"$W/facts-$n.log" 2>&1 || true
+    on root 'journalctl -b -o short-precise --no-pager' >"$W/journal-$n.log" 2>&1 || true
+    check "$n: the boot finished: $state" grep -qxE 'running|degraded' <<<"$state"
+    if [[ $n == deepin ]]; then
+        check "$n: no unit failed but deepin's own masked timer: $(tr '\n' ' ' <"$W/failed-$n.log")" only_deepins_mask "$W/failed-$n.log"
+        if [[ -s $W/failed-$n.log ]]; then
+            check "$n: that mask is in /run only, gone with this boot" \
+                on root 'u=deepin-immutable-cleanup.timer; test "$(readlink /run/systemd/system/$u)" = /dev/null && ! test -e /etc/systemd/system/$u && ! test -L /etc/systemd/system/$u'
+        fi
+    else
+        check "$n: no unit failed: $(tr '\n' ' ' <"$W/failed-$n.log")" test ! -s "$W/failed-$n.log"
+    fi
+    check "$n: os-release says ID=deepin" grep -qx 'ID=deepin' "$W/facts-$n.log"
+    check "$n: hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
+    check "$n: /run/ostree-booted is there (what ostree::detect reads)" on root 'test -e /run/ostree-booted'
+    check "$n: p3 is LUKS2 labelled System with a usec-full-crypt token, open as luks_crypt0" \
+        on root 'd=/dev/nvme0n1p3; test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 2 &&
+                 test "$(cryptsetup luksDump $d | sed -n "s/^Label:\s*//p")" = System &&
+                 cryptsetup luksDump $d | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
+    check "$n: one VG on luks_crypt0 holds the LVs SWAP, Roota and _dde_data, in that order" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe "$vg" | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
+    check "$n: root=UUID= is Roota's, mounted at /" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 r=$(blkid -o value -s UUID "/dev/$vg/Roota") && test -n "$r" && grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline &&
+                 test "$(findmnt -nro UUID,FSROOT -M /)" = "$r /"'
+    # deepin-immutable-grub-generate writes no persistent= (its line is "linux
+    # %s/vmlinuz-%s root=%s %s"): the installer puts the UUID in this file, the
+    # initramfs-tools copy it into the initrd, and scripts/ostree there takes
+    # it before any persistent= of the command line.
+    check "$n: persistent_uuid.conf names _dde_data, mounted whole at /persistent" \
+        on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
+                 p=$(blkid -o value -s UUID "/dev/$vg/_dde_data") && test -n "$p" &&
+                 test "$(cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf)" = "PERSISTENT=UUID=$p" &&
+                 test "$(findmnt -nro UUID,FSROOT -M /persistent)" = "$p /"'
+    on root 'cat /etc/crypttab' >"$W/crypttab.txt" 2>&1 || true
+    check "$n: crypttab is luks_crypt0 UUID=... none luks,initramfs,keyscript=usec-askpass, its only line" \
+        sh -c 'test "$(grep -cvE "^\s*(#|$)" "$1")" = 1 && grep -vE "^\s*(#|$)" "$1" | grep -qE "$2"' sh "$W/crypttab.txt" "$(want_crypttab)"
+    cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
+    check "$n: the firmware booted Boot$cur, \\EFI\\deepin\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/facts-$n.log' | grep -qi 'EFI.deepin.shimx64.efi'"
+    check "$n: sshd and avahi are enabled, the installer's services aren't" \
+        on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service &&
+                 ! systemctl is-enabled -q deepin-installer.service 2>/dev/null && ! systemctl is-enabled -q deepin-installer-first-boot.service 2>/dev/null &&
+                 ! systemctl is-enabled -q deepin-installer-extra.service 2>/dev/null'
+    check "$n: the installed config holds no DI_CRYPT_PASSWORD" on root '! grep -qE "^DI_CRYPT_PASSWORD *= *\"?[^\" ]" /etc/deepin-installer/deepin-installer.conf'
+    check "$n: the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
+        no_leak /etc /root /var/log /boot /persistent/overlay /ostree /persistent/ostree
+}
+# typed_boot NAME: the disk and the drive from NVRAM, the passphrase typed;
+# fails if root's SSH doesn't answer.
+typed_boot() {
+    local n=$1 t=$SECONDS
+    vm "$n" drive
+    typer "$n" 20 30 40 55 70 90 120 160 200
+    shots "$n" 20 45 90 150 240
+    if ! wait_ssh root 900; then
+        echo "  FAIL  $n: the installed disk never answered on SSH (console-$n.log, screen-$n-*.png, typer-$n.log)"
+        fails+=("$n-boot")
+        return 1
+    fi
+    typer_stop
+    t=$((SECONDS - t))
+    ((t <= boot_s)) || boot_s=$t
+    echo "  ok    $n: root's SSH, with the fixed host key, $t s after power-on"
+}
 trap 'vm_kill' EXIT
 
 echo "== rescue: the stick, a blank $SERIAL and $BIG"
@@ -330,55 +450,15 @@ check "openssh-server's debs were kept beside the ISO" on backotter "test -s $P/
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 
+reached=no
 if ((${#fails[@]} == 0)); then
-    t0=$SECONDS
     echo "== deepin: the disk and $BIG, from NVRAM, the passphrase typed on the keyboard"
-    vm deepin drive
-    typer deepin 20 30 40 55 70 90 120 160 200
-    shots deepin 20 45 90 150 240
-    if wait_ssh root 900; then
-        typer_stop
-        boot_s=$((SECONDS - t0))
-        echo "  ok    root's SSH, with the fixed host key, $boot_s s after power-on"
+    if typed_boot deepin; then
+        reached=yes
         t1=$SECONDS
         check "the installer's first boot work ended (deepin-installer-extra.service)" first_boot_done
         echo "  it took $((SECONDS - t1)) s"
-        ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
-        on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
-        on root 'cat /usr/lib/os-release /proc/cmdline /etc/fstab /etc/crypttab; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):";
-                 findmnt -R / -o TARGET,SOURCE,FSTYPE,OPTIONS; lsblk -o NAME,SIZE,TYPE,FSTYPE,FSVER,LABEL,PARTLABEL;
-                 cryptsetup luksDump /dev/nvme0n1p3 | grep -E "^(Version|Label)|cipher:|PBKDF:|usec"; lvs --units m; swapon --show;
-                 cat /persistent/ostree/data/status.list; deepin-immutable-ctl admin status; ls -la /boot /run/ostree-booted;
-                 systemctl is-enabled ssh.service avahi-daemon.service deepin-installer.service deepin-installer-first-boot.service' >"$W/deepin-facts.txt" 2>&1 || true
-        check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
-        check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
-        check "os-release says ID=deepin" grep -qx 'ID=deepin' "$W/deepin-facts.txt"
-        check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
-        check "/run/ostree-booted is there (what ostree::detect reads)" on root 'test -e /run/ostree-booted'
-        check "p3 is LUKS2 labelled System with a usec-full-crypt token, open as luks_crypt0" \
-            on root 'd=/dev/nvme0n1p3; test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 2 &&
-                     test "$(cryptsetup luksDump $d | sed -n "s/^Label:\s*//p")" = System &&
-                     cryptsetup luksDump $d | grep -q usec-full-crypt && test -e /dev/mapper/luks_crypt0'
-        check "one VG on luks_crypt0 holds the LVs SWAP, Roota and _dde_data, in that order" \
-            on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
-                     test "$(lvs --noheadings -o lv_name,seg_start_pe --sort seg_start_pe "$vg" | awk "{print \$1}" | tr "\n" " ")" = "SWAP Roota _dde_data "'
-        check "root=UUID= is Roota's (mounted), persistent=UUID= _dde_data's, at /persistent" \
-            on root 'vg=$(pvs --noheadings -o vg_name /dev/mapper/luks_crypt0 | tr -d " ") && test -n "$vg" &&
-                     r=$(blkid -o value -s UUID "/dev/$vg/Roota") && p=$(blkid -o value -s UUID "/dev/$vg/_dde_data") &&
-                     test -n "$r" && test -n "$p" &&
-                     grep -qE "(^| )root=UUID=$r( |\$)" /proc/cmdline && grep -qE "(^| )persistent=UUID=$p( |\$)" /proc/cmdline &&
-                     findmnt -rn -S "UUID=$r" >/dev/null && test "$(findmnt -no UUID /persistent)" = "$p"'
-        on root 'cat /etc/crypttab' >"$W/crypttab.txt" 2>&1 || true
-        check "crypttab is luks_crypt0 UUID=... none luks,initramfs,keyscript=usec-askpass, its only line" \
-            sh -c 'test "$(grep -cvE "^\s*(#|$)" "$1")" = 1 && grep -vE "^\s*(#|$)" "$1" | grep -qE "$2"' sh "$W/crypttab.txt" "$(want_crypttab)"
-        cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
-        check "the firmware booted Boot$cur, \\EFI\\deepin\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/deepin-facts.txt' | grep -qi 'EFI.deepin.shimx64.efi'"
-        check "sshd and avahi are enabled, the installer's services aren't" \
-            on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service &&
-                     ! systemctl is-enabled -q deepin-installer.service 2>/dev/null && ! systemctl is-enabled -q deepin-installer-first-boot.service 2>/dev/null'
-        check "the installed config holds no DI_CRYPT_PASSWORD" on root '! grep -qE "^DI_CRYPT_PASSWORD *= *\"?[^\" ]" /etc/deepin-installer/deepin-installer.conf'
-        check "the passphrase is in no file of /etc, /root, /var/log, /boot, /persistent/overlay or the ostree repos" \
-            no_leak /etc /root /var/log /boot /persistent/overlay /ostree /persistent/ostree
+        system_checks deepin
         on root 'journalctl -b -o cat --no-pager | grep -iE "usec-askpass|luks_crypt0|ask-password|cryptsetup" | head -n 20' >"$W/unlock-journal.txt" 2>&1 || true
         echo "  the journal on the unlock (not checked): $(tr '\n' ' ' <"$W/unlock-journal.txt" | cut -c1-600)"
         on root 'mkdir -p -m 700 /run/bs1-check' || true
@@ -387,9 +467,19 @@ if ((${#fails[@]} == 0)); then
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock.txt" 2>&1 || true
         echo "  bs1-verify --unlock (not checked): $(tr '\n' ' ' <"$W/unlock.txt")"
         vm_off root 'systemctl poweroff'
-    else
-        echo "  FAIL  the installed disk never answered on SSH (console-deepin.log, screen-deepin-*.png, typer-deepin.log)"
-        fails+=(deepin-boot)
+    fi
+    vm_kill
+fi
+
+# The boots below don't wait for the checks above: a failed one must not hide
+# their results.
+if [[ $reached == yes ]]; then
+    echo "== settled: the same again, after the installer's first boot work"
+    if typed_boot settled; then
+        # Within 5 minutes of the boot: then deepin-immutable-cleanup.timer
+        # may start a deploy, which masks it (only_deepins_mask).
+        system_checks settled
+        vm_off root 'systemctl poweroff'
     fi
     vm_kill
 fi
@@ -397,9 +487,9 @@ fi
 # The control: nothing typed, the same disk must not come up.  Last, since
 # QEMU is killed at the prompt (a boot after that one might find GRUB's
 # record of a failed boot).
-if ((${#fails[@]} == 0)); then
+if [[ $reached == yes ]]; then
     echo "== locked: the disk and $BIG, nothing typed"
-    # Long enough for the typed boot's time to SSH and two minutes more.
+    # Long enough for the slower typed boot's time to SSH and two minutes more.
     wait_s=$((boot_s + 120 > 240 ? boot_s + 120 : 240))
     vm locked drive
     shots locked 60 150 $((wait_s - 10))
@@ -409,6 +499,7 @@ if ((${#fails[@]} == 0)); then
     vm_kill
     check "untyped, the disk waits for its passphrase: no SSH in $wait_s s, QEMU up (screen-locked-*.png)" test "$locked" = yes
 fi
+check "the passphrase is in none of the logs kept" sh -c "! grep -qaF -f '$PASS' '$W'/*.log"
 
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 # A pass deletes the bulk (and the copies of the keys on the fake drive).

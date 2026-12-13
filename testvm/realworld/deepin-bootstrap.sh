@@ -5,9 +5,9 @@
 # deepin-installer-config, deepin-installer-parted and the installer's hook
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
-# docs/design/deepin.md has the research.  NOT YET REHEARSED:
-# no run so far (deepin-bootstrap-qemu.sh is the rehearsal) got to the end
-# of the hooks.  As root, on the rescue:
+# docs/design/deepin.md has the research.  NOT YET REHEARSED to a
+# PASS of deepin-bootstrap-qemu.sh, though its run 4 (2026-12-13) installed
+# and booted, unlocked by typing.  As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
 #
@@ -20,7 +20,8 @@
 #             (the fixed host key), BackShot1's keys/ on the backup drive; the
 #             desktop user's password is kept there too, in deepin-password
 #             (made on the first run, 0600)
-#   HOSTNAME  default a100; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100: on another testbed give its name (x13), which
+#             BackShot1 then looks for; TIMEZONE default Europe/Paris
 #   --luks    the installer's "full disk encryption" (DI_PARTITION_TYPE 2),
 #             its passphrase KEYS_DIR/disk-passphrase's bytes (printf '%s', no
 #             final newline; printable ASCII without ', below)
@@ -40,10 +41,11 @@
 # usec-askpass" (deepin's own askpass, which asks through Plymouth at boot).
 # GRUB with shim in EFI/deepin, the NVRAM entry "deepin"
 # (\EFI\deepin\shimx64.efi), shim also as EFI/boot/bootx64.efi; grub.cfg
-# written by deepin-immutable-ctl admin deploy, with root=UUID= (Roota) and
-# persistent=UUID= (_dde_data); the 6.18 kernel (the ISO's default "Install
-# Deepin 25 with kernel 6.18" entry: its oem hook 04_set_kernel purges the
-# 6.6 one); the desktop user bko.  Then only: root's authorized_keys (in
+# written by deepin-immutable-ctl admin deploy, with root=UUID= (Roota);
+# _dde_data's UUID is in the initrd, not on the command line (from
+# /usr/share/initramfs-tools/conf.d/persistent_uuid.conf); the 6.18 kernel
+# (the ISO's default "Install Deepin 25 with kernel 6.18" entry: its oem hook
+# 04_set_kernel purges the 6.6 one); the desktop user bko.  Then only: root's authorized_keys (in
 # /persistent/root, where fstab binds /root from; root's password stays
 # locked), the fixed host key, openssh-server (deepin's desktop has none: its
 # debs go in through the installer's own oem/deb mechanism, below), ssh

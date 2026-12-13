@@ -779,8 +779,12 @@ class Scripts(unittest.TestCase):
 
     def test_rehearsal_layout_checks(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
-        self.assertIn('grep -qE "(^| )root=UUID=$r( |\\$)" /proc/cmdline && grep -qE "(^| )persistent=UUID=$p( |\\$)" /proc/cmdline &&', code)
-        self.assertIn('test "$(findmnt -no UUID /persistent)" = "$p"', code)
+        self.assertIn('grep -qE "(^| )root=UUID=$r( |\\$)" /proc/cmdline &&', code)
+        self.assertIn('test "$(findmnt -nro UUID,FSROOT -M /)" = "$r /"', code)
+        # grub.cfg has no persistent= on any deepin 25 (the initrd's own file has it).
+        self.assertNotIn("persistent=UUID=$p", code.lower().replace('"persistent=uuid=$p"', ""))
+        self.assertIn('test "$(cat /usr/share/initramfs-tools/conf.d/persistent_uuid.conf)" = "PERSISTENT=UUID=$p"', code)
+        self.assertIn('test "$(findmnt -nro UUID,FSROOT -M /persistent)" = "$p /"', code)
         self.assertIn("pvs --noheadings -o vg_name /dev/mapper/luks_crypt0", code)
         self.assertNotRegex(code, r"_dde_data;\n")
 
@@ -801,7 +805,8 @@ class Scripts(unittest.TestCase):
 
     def test_rehearsal_waits_for_the_first_boot_work(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
-        self.assertLess(code.index("(deepin-installer-extra.service)\" first_boot_done"), code.index("vm_off root 'systemctl poweroff'"))
+        self.assertLess(code.index("(deepin-installer-extra.service)\" first_boot_done"), code.index("system_checks deepin\n"))
+        self.assertLess(code.index("system_checks deepin\n"), code.index("vm_off root 'systemctl poweroff'"))
         for said, rc in (("inactive", 0), ("failed", 1)):
             body = f"on() {{ echo {said}; return 3; }}\nsleep() {{ :; }}\n{function('first_boot_done', QTEXT)}first_boot_done"
             r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + body], capture_output=True, text=True, timeout=30)
@@ -811,11 +816,62 @@ class Scripts(unittest.TestCase):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
         self.assertIn("vm locked drive", code)
         self.assertIn('if ! wait_ssh root "$wait_s" && kill -0 "$qemu_pid" 2>/dev/null; then locked=yes; fi', code)
-        self.assertLess(code.index("vm deepin drive"), code.index("vm locked drive"))
+        self.assertLess(code.index("typed_boot deepin"), code.index("typed_boot settled"))
+        self.assertLess(code.index("typed_boot settled"), code.index("vm locked drive"))
         self.assertNotIn("typer locked", code)
         tail = code[code.rindex('if ((${#fails[@]})); then echo "FAILED'):]
         self.assertIn('rm -f "$W/$BIG.raw" "$INTERNAL" "$W/stick.qcow2" "$W/stick.img"', tail)
         self.assertLess(tail.index("rm -f"), tail.index("echo PASS"))
+
+    def test_only_deepins_own_failed_unit_is_let_pass(self):
+        ours = "deepin-immutable-cleanup.timer masked failed failed deepin-immutable-cleanup.timer\n"      # run 4's failed.txt
+        for text, rc in (("", 0), (ours, 0), (ours.replace(" masked", "   masked"), 0), (ours + "cups.service loaded failed failed CUPS\n", 1),
+                         ("deepin-immutable-cleanup.timer loaded failed failed x\n", 1),
+                         ("deepin-immutable-cleanup.service masked failed failed x\n", 1), ("systemctl --failed didn't run\n", 1)):
+            with tempfile.NamedTemporaryFile("w") as f:
+                f.write(text)
+                f.flush()
+                r = subprocess.run([BASH, "-c", f"set -euo pipefail\n{function('only_deepins_mask', QTEXT)}only_deepins_mask {f.name}"],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, rc, text)
+        checks = function("system_checks", QTEXT)
+        self.assertIn('if [[ $n == deepin ]]; then\n        check "$n: no unit failed but', checks)
+        self.assertIn('    else\n        check "$n: no unit failed: ', checks)
+
+    def flow(self, reach, bad=""):
+        """The rehearsal from the first typed boot to its end, over stubs:
+        REACH the boots that answer on SSH, BAD a boot whose checks fail."""
+        body = QTEXT[QTEXT.index("\nreached=no\n"):QTEXT.index("# A pass deletes the bulk")]
+        with tempfile.TemporaryDirectory() as d:
+            stub = f"""set -euo pipefail
+W={d} HERE={d} PASS={d}/none B=/b BIG=big HOST=h SERIAL=s boot_s=35 fails=() SCP_OPTS=(-q) qemu_pid=$$
+{function('check', QTEXT)}
+vm() {{ echo "vm $1"; }}
+on() {{ :; }}; vm_off() {{ :; }}; vm_kill() {{ :; }}; shots() {{ :; }}; shot() {{ :; }}; timeout() {{ :; }}; first_boot_done() {{ :; }}; sh() {{ :; }}
+wait_ssh() {{ return 1; }}
+typed_boot() {{ echo "typed $1"; [[ " {reach} " == *" $1 "* ]] || {{ fails+=("$1-boot"); return 1; }}; }}
+system_checks() {{ echo "checks $1"; [[ $1 != "{bad}" ]] || fails+=("$1: bad"); }}
+"""
+            r = subprocess.run([BASH, "-c", stub + body], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, [l for l in r.stdout.splitlines() if l.startswith(("typed", "checks", "vm "))]
+
+    def test_a_failed_check_hides_no_later_boot(self):
+        every = ["typed deepin", "checks deepin", "typed settled", "checks settled", "vm locked"]
+        self.assertEqual(self.flow("deepin settled"), (0, every))
+        self.assertEqual(self.flow("deepin settled", bad="deepin"), (1, every))
+        self.assertEqual(self.flow("deepin"), (1, [l for l in every if l != "checks settled"]))
+        self.assertEqual(self.flow(""), (1, ["typed deepin"]))
+
+    def test_the_facts_only_read(self):
+        facts = re.search(r"^FACTS='(.*?)'$", QTEXT, re.M | re.S).group(1)
+        self.assertNotIn("'", facts)
+        r = subprocess.run([BASH, "-n"], input=facts, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotRegex(facts.replace("mount-root", ""), r"\b(touch|mount|remount|mkdir|rm|systemctl (start|stop|restart|enable|disable|mask|unmask)|deploy -|update-initramfs -)\b")
+        # deepin's apt-get goes through deepin-immutable-ctl; only the real one, simulating, with no cache written.
+        self.assertEqual(re.findall(r"; (apt-get\S* \S+)", facts), ["apt-get.real -s"])
+        self.assertNotRegex(facts.replace("2>&1", "").replace("2>/dev/null", ""), r">\s*[/\w]")
 
     def test_rehearsal_ssh_is_timed(self):
         self.assertIn('timeout --foreground "${ON_TIMEOUT:-900}" ssh', function("on", QTEXT))

@@ -152,8 +152,10 @@ bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a 
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
 
-- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments), Devuan 6, Ubuntu 24.04 and 26.04, Linux Mint 22,
-  Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, Arch Linux, CachyOS, Artix Linux, Omarchy,
+- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments), Devuan 6,
+  Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
+  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   KaOS (dinit, dracut, Limine; docs/design/kaos.md),
   Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
@@ -229,9 +231,26 @@ HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
 has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
-root on ZFS; Gentoo's are `gentoo`, the Thinkpad's OpenRC install in small,
-and `gentoo-systemd`, LVM on LUKS, in HoltTest1G, and BackShot1 is its test
-on the Thinkpad itself; Solus's is `solus49` in HoltTest1Obscure, ext4 under Secure Boot with its ESP at /boot and out of fstab: `dump` refuses until the ESP is mounted (`clr-boot-manager mount-boot`), `load` keeps clr-boot-manager's shim, systemd-boot, kernels and entries from the restored ESP and makes only the NVRAM entry; Slackware's are `slackware15`, LILO in the MBR with the huge kernel and no initrd, and `slackware15-uefi`, ELILO in `EFI/Slackware` with mkinitrd's initrd on XFS, in HoltTest1Obscure (not run yet; golden plans from live dumps): `load` reruns `lilo` on a copy of lilo.conf with root= by name, or remakes the initrd and copies it to the ESP, and restores onto disks that keep the source's device names (Slackware -current too, by its VERSION_CODENAME, with geninitrd's `/boot/initrd-VERSION.img`: the Thinkpad's pinned snapshot, `bs1-slackware-current` in the corpus); AnduinOS's is `anduinos2` in HoltTest1U, Btrfs
+root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
+and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, before
+docs/design/gentoo-finish.md's GF1 and not rerun since), and BackShot1
+passed on the first Thinkpad (OpenRC, LVM) and twice on the A100 (systemd
+with LVM on LUKS2, `gentoo-2.18-20261127-203852`; OpenRC on btrfs,
+`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (code only, not yet run on
+the farm) `load` also puts dracut's image's mode and owner back
+(`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
+installkernel's `bls` layout under systemd-boot (only this machine's
+entry token's entries; a reinstalled ESP is refused), keeps the prebuilt
+`generic-uki` of the `uki` layout as restored, remakes ugrd's images in
+the chroot (untested in a rescue chroot until `gentoo-ugrd` runs), and
+reads, checks and re-keys OpenRC's `/etc/conf.d/dmcrypt` volumes
+(`storage.dmcrypt`); it refuses on Gentoo a ZFS root, split-usr, Secure
+Boot with the owner's own keys and no shim, a missing ESP that fstab
+names, genkernel, an unknown generator, and dracut- or ukify-made UKIs,
+and notes a musl CHOST as untested.  Their guests, `gentoo-btrfs`,
+`gentoo-sdboot`, `gentoo-uki`, `gentoo-luks` and `gentoo-ugrd`, are in
+HoltTest1G but held: not built yet (docs/design/gentoo.md, "Status");
+Solus's is `solus49` in HoltTest1Obscure, ext4 under Secure Boot with its ESP at /boot and out of fstab: `dump` refuses until the ESP is mounted (`clr-boot-manager mount-boot`), `load` keeps clr-boot-manager's shim, systemd-boot, kernels and entries from the restored ESP and makes only the NVRAM entry; Slackware's are `slackware15`, LILO in the MBR with the huge kernel and no initrd, and `slackware15-uefi`, ELILO in `EFI/Slackware` with mkinitrd's initrd on XFS, in HoltTest1Obscure (not run yet; golden plans from live dumps): `load` reruns `lilo` on a copy of lilo.conf with root= by name, or remakes the initrd and copies it to the ESP, and restores onto disks that keep the source's device names (Slackware -current too, by its VERSION_CODENAME, with geninitrd's `/boot/initrd-VERSION.img`: the Thinkpad's pinned snapshot, `bs1-slackware-current` in the corpus); AnduinOS's is `anduinos2` in HoltTest1U, Btrfs
 under Secure Boot, whose MOK-signed GRUB `load` keeps from the restored ESP;
 KDE neon's is `neon24` in HoltTest1U, ext4 under Secure Boot through shim in
 `EFI/neon`: `load` runs `grub-install --bootloader-id=neon` and `update-grub`
@@ -241,6 +260,11 @@ elementary OS's are `elementary8`, distinst's layout (ext4 / on LVM, VG
 `elementary8-luks`, the same LVM on LUKS2 with an ext4 /boot, in HoltTest1U:
 `load` runs `grub-install --bootloader-id=ubuntu` and `update-grub`
 (registered, not yet run to a PASS; docs/design/elementary.md);
+TUXEDO OS 24.04's is to be registered (docs/design/tuxedo.md): ext4 on LVM
+(VG `system`) inside LUKS2 with an ext3 /boot, shim in `EFI/tuxedo` and as
+the fallback loader in `EFI/BOOT`: `load` runs `grub-install
+--bootloader-id=tuxedo` (Ubuntu's, which renews the fallback) and
+`update-grub`;
 PikaOS's are `pikaos4`, XFS with rEFInd's NVRAM entry, and `pikaos4-luks`,
 Btrfs on LUKS2 booted from the fallback path, in HoltTest1Obscure: `load`
 rebuilds booster's initramfs and keeps rEFInd's files; Kali's is `kali` in HoltTest1Obscure, UEFI GRUB with no shim on ext4, which `load` reinstalls as Debian's; Proxmox VE's are `proxmox9`, ZFS root on one disk, and `proxmox9-mirror`, a mirror with an ESP on each disk, in HoltTest1D: `dump` reads proxmox-boot-tool's unmounted ESPs, `load` formats them with their volume IDs and has `proxmox-boot-tool init` and `refresh` rebuild them; TrueNAS CE's are `truenas25`, UEFI with three boot environments, and `truenas25-mirror`, BIOS on a mirrored `boot-pool` beside a data pool `load` leaves alone, in HoltTest1D: `dump` backs up the inactive boot environments too, `load` recreates every one read-only as it was and reinstalls TrueNAS's GRUB on each disk and ESP; Garuda's is `garuda`,
@@ -352,6 +376,24 @@ hand, then `--only boot`.
   devices (a multi-device btrfs, an md array, each member its own; a
   cloned disk's copy is another), a layer under another of them and a
   classic LVM snapshot beside its origin aren't two.
+- `storage.dmcrypt` (only when /etc/conf.d/dmcrypt has more than
+  comments): OpenRC's dmcrypt service's volumes, read line by line as
+  dmcrypt reads them but never run.  `entries` are in crypttab's shape
+  (`name`, `device` from `source=`, `key_file`, `resolves_to`), so load
+  makes and re-keys them as crypttab's, with dmcrypt's own `type`
+  (`target` or `swap`), `key_path` and `key_mode` (`key=` split at its
+  last `:` as dmcrypt splits it), `key_present`, `header`, `loop_file`,
+  `remdev` and `cryptsetup_options`; `other_lines` are those that
+  aren't plain settings.  `key_file` is a `reg` key's path; a gpg key
+  is `PATH:gpg`, and a key on `remdev=`'s removable device `PATH:REMDEV`
+  (crypttab's `path:device`), which load asks --key-file for.  A
+  `swap=` with no `key=` is dmcrypt's random-key swap (`-d
+  /dev/urandom` unless its `options=` say otherwise), left to the
+  restored dmcrypt.  load refuses an entry whose device the layout
+  doesn't restore (or, for a `target=`, that wasn't open when the dump
+  was made), whose key file wasn't there or isn't in the backup, a key
+  mode dmcrypt refuses (only `gpg` and `reg`), and a detached header or
+  loop file.
 - `storage.sys_tz_minuteswest` (Linux, the running system only): the
   kernel's time zone, minutes west of UTC, as `hwclock --systz` set it.
   Linux's vfat keeps FAT's local-time stamps through it unless the mount
@@ -439,6 +481,17 @@ hand, then `--only boot`.
   `cryptdevice=` names by its device whose source header had two keyslots
   or more.  Not written for `sd-encrypt`, a
   `cryptkey=` on a device, or with no `cryptdevice=`.
+- `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
+  built for) and `split_usr` (/bin not a link into /usr); with
+  installkernel's `bls` layout, `bls` (the ESP the entries were read on,
+  `machine_id`, `entry_token`, and each entry's kernel, version, token,
+  initrd and its size, and whether its modules are there); and
+  `generic_uki: true` when a distribution kernel has USE=generic-uki.
+  `boot.initramfs.ugrd`, when /etc/ugrd/config.toml exists: its
+  `[cryptsetup.NAME]` containers in crypttab's shape (`key_present` too),
+  so load re-keys them as crypttab's; `key_type` is the container's own
+  or the top-level `cryptsetup_key_type`, and a container with one
+  (gpg's) needs --key-file.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
   the booted deployment, every deployment, the loader entries and the
   deployment each leads to, composefs's and the repository's settings,

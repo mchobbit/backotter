@@ -19,7 +19,7 @@
 # (stick-key.qcow2 over TEST_IMG, holding only stick/add-ssh-key.sh's fresh
 # key, and stick.qcow2 over that for the boot's writes), a 32 GiB NVMe disk
 # (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 40 GiB XFS partition
-# labelled mybig512, as the Thinkpad's, in a sparse file), OVMF's variables,
+# labelled mybig512, as the A100's was, in a sparse file), OVMF's variables,
 # keys, screendumps.
 # Every qcow2 and the fake mybig512 are attached with discard=unmap and
 # detect-zeroes=unmap: zeroes written (the zeroing of p4-p6, mkfs's and
@@ -43,13 +43,13 @@
 # The drive is staged over SSH as mybig512 is: the image and the script in
 # backshot1/zimaos/, the keys in backshot1/keys/.  The firmware is OVMF's
 # Secure Boot build with an empty store, so Secure Boot is off but supported,
-# as on the Thinkpad (ZimaOS's GRUB isn't signed).  8 GiB of RAM.  ZimaOS
+# as on the A100 (ZimaOS's GRUB isn't signed).  8 GiB of RAM.  ZimaOS
 # boots with only its own disk attached: its early init needs
 # root=PARTUUID on one disk only.  Three boots:
 #
 #   rescue   the stick, the disk, the drive and a 64 MiB decoy (USB, one
 #            partition carrying casaos-system1's fixed GUID).  First the
-#            old disk, made on the stick, as the Thinkpad's NVMe holds an
+#            old disk, made on the stick, as the A100's NVMe holds an
 #            earlier BackShot1 OS: a GPT with an ESP, a swap partition, a
 #            LUKS2 partition left open (its ext4 inside, unmounted) and an
 #            ext4 one; stale ext4 superblocks, outside any old partition,
@@ -58,7 +58,7 @@
 #            old ESP.  Then zimaos-bootstrap.sh in the foreground, which must
 #            refuse the decoy's fixed GUID and leave the old disk as it was;
 #            the decoy's GUIDs randomised; then zimaos-bootstrap.sh --detach
-#            (the Thinkpad's command), waited on through /run/bko-zimaos-run/
+#            (the A100's command), waited on through /run/bko-zimaos-run/
 #            exit.  Then the teardown: nothing of the disk or /run/bko-zimaos
 #            still mounted, in any process's mount namespace, no loop device
 #            left on the image, the log copied onto the drive, the old LUKS
@@ -113,7 +113,7 @@ SYSTEM1=a3ec664e-32ce-4665-95ea-7ae90ce9aa20    # casaos-system1's: the decoy's
 # Where p4, p5 and p6 start, in MiB (1 MiB, then 128M, 24M, 6144M, 24M,
 # 6144M, sgdisk -a 2048): the old disk's stale ext4 goes there.
 STALE_MIB=(6297 6321 12465)
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 BIG_GIB=40                     # its XFS partition's size (below; zimaos-restore-qemu.sh's too)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/zimaos
@@ -381,7 +381,7 @@ check "the refusal left the old disk as it was" on backotter "test -e /dev/mappe
 [[ -z $decoy ]] || on backotter "sudo -n sh -c 'sgdisk -G $decoy >/dev/null && { blockdev --rereadpt $decoy 2>/dev/null || partx -u $decoy; }; udevadm settle; udevadm trigger --action=change $decoy*; udevadm settle'" || true
 check "the decoy's GUIDs randomised" on backotter "! lsblk -rno PARTUUID | grep -qix $SYSTEM1"
 
-# The install, detached as on the Thinkpad, waited on through its exit file.
+# The install, detached as on the A100, waited on through its exit file.
 t0=$SECONDS
 on backotter "sudo -n bash -c 'cd / && bash $P/zimaos-bootstrap.sh --detach $SERIAL $P/$(basename "$IMAGE") $KD $HOST'" >"$W/bootstrap-start.log" 2>&1 ||
     die "zimaos-bootstrap.sh --detach didn't start (bootstrap-start.log)"

@@ -31,7 +31,7 @@ Checks:
             WARNs (unpushed fork commits: another controller cannot have
             them, so fork-keyed gate rows differ).  --no-forks: WARN.
   notify    pushover.sh found, or T2_NOTIFY=0 / T2_PUSHOVER=none (WARN only).
-  ssh       every host of --hosts (default OtterGrind1's seven) answers ssh
+  ssh       every host of --hosts (default OtterGrind1's six) answers ssh
             BatchMode as its testvm/hosts.json ssh destination.  A host that
             is down or not on the farm yet: leave it out of --hosts here and
             of the workflow's hosts arg.
@@ -55,7 +55,7 @@ import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-OG_HOSTS = "chopin,cinqcent,cage,czerny,choubox,copland,clementi"
+OG_HOSTS = "chopin,cinqcent,cage,czerny,copland,clementi"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15"]
 results = []
 

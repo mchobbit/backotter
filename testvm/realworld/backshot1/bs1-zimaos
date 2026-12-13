@@ -507,6 +507,8 @@ word_backup() {
     trap 'rawpart_unstage; drop_tree' EXIT
     step "preflight"
     [[ -f $STICK_MARKER ]] || die "this isn't the BackOtter rescue stick (no $STICK_MARKER): ZimaOS is backed up from the stick"
+    # The run's repository would land on the drive without a word.
+    [[ -z $BACKUP_REPO ]] || die "bs1.conf sets BACKUP_REPO, and bs1-zimaos has no network repositories yet: nothing done"
     [[ ! -t 0 ]] || die "bs1-zimaos live's record goes on stdin (backshot1 phase1-offline sends it)"
     LIVE=$(grep '^LIVE ' || true)
     why=$(live_check)

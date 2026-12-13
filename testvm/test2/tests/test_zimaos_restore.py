@@ -724,12 +724,13 @@ class Bs1(unittest.TestCase):
     def test_driver_env(self):
         d = qfn("drv")
         for want in ('PATH="$BS1/bin:$PATH"', 'BS1_CONF="$BS1/qemu.conf"', 'BS1_KEYS="$BS1/keys"', 'BS1_STATE="$BS1/state"',
-                     "BS1_HOST=127.0.0.1", "BS1_PREFIX=127.0.0", 'TMPDIR="$BS1/tmp"', 'timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER"',
+                     "BS1_HOST=127.0.0.1", "BS1_PREFIX=127.0.0", 'BS1_LOCK_DIR="$BS1/lock"', 'BS1_RUNS_DIR="$BS1/saved"', 'TMPDIR="$BS1/tmp"', 'timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER"',
                      "</dev/null"):
             self.assertIn(want, d)
         # Each knob is the driver's own.
         drv = DRIVER.read_text()
-        for want in ("${BS1_CONF:-", "${BS1_HOST:-", "${BS1_STATE:-", "${BS1_KEYS:-", "${BS1_PREFIX:-}", "HostKeyAlias=bs1-thinkpad"):
+        for want in ("${BS1_CONF:-", "${BS1_HOST:-", "${BS1_STATE:-", "${BS1_KEYS:-", "${BS1_PREFIX:-}", "${BS1_LOCK_DIR:-", "${BS1_RUNS_DIR:-",
+                     "HostKeyAlias=bs1-thinkpad"):
             self.assertIn(want, drv)
         # No bs1-zimaos knob forced: its waits, ages and paths are as on the A100.
         for knob in ("BS1_ZIMAOS_WAIT", "BS1_ZIMAOS_LIVE_AGE", "ZIMAOS_GRUBENV", "STICK_MARKER", "BS1_EFI"):
@@ -781,13 +782,13 @@ class Bs1(unittest.TestCase):
 
     def test_setup(self):
         drv = DRIVER.read_text()
-        macs = re.search(r"(?m)^MACS=\(([^)]*)\)", drv).group(1).split()
+        macs = re.search(r'(?m)^USB_MACS="([^"]*)"', drv).group(1).split()
         with tempfile.TemporaryDirectory() as d:
             b, out = self.setup_env(d)
             self.assertIn(f"MAC {macs[0]}", out)
             # The conf: the bootstrap's ZimaOS (zimaos-bootstrap-qemu.sh's HOST and serial), the fake mybig512.
             conf = (b / "qemu.conf").read_text()
-            for want in ("SOURCE_HOST=zimatest", "INTERNAL_SERIAL=BKOZIMATEST", "BACKUP_LABEL=mybig512"):
+            for want in ("SOURCE_HOST=zimatest", "INTERNAL_SERIAL=BKOZIMATEST", "BACKUP_LABEL=mybig512", "BACKUP_FSTYPE=xfs"):
                 self.assertIn(want + "\n", conf)
             self.assertIn("HOST=zimatest", BOOTSTRAP.read_text())
             r = subprocess.run([BASH, "-c", f'. {b}/qemu.conf; echo "$SOURCE_HOST $INTERNAL_SERIAL $BACKUP_LABEL"'],

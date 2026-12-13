@@ -765,7 +765,7 @@ The fix is in the harness only. The ssh shim makes no root login while the
 stick answers at the port: a backotter login that finds
 `/cdrom/.disk/backotter.json` answers for it, with ssh's 255. `bs1_off`
 asks backotter first. The A100 doesn't hit this, because there
-`root@thinkpad.local` never reaches the stick. The stick is named
+`root@a100.local` never reaches the stick. The stick is named
 `backotter` and runs no mDNS, and ZimaOS's avahi withdraws the name when it
 stops in a clean reboot. Two things would expose it: a `BS1_HOST` given as an address that the
 stick takes over by DHCP (same MAC), or a stale mDNS cache.
@@ -827,10 +827,10 @@ mybig512, beside `backshot1/keys/`. Turn Secure Boot off (it is off on the
 A100 since 2026-12-01). Boot the rescue stick, then, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 tail -f /run/bko-zimaos-run/install.log      # until /run/bko-zimaos-run/exit appears
 ```
 

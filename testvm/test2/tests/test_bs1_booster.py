@@ -276,6 +276,29 @@ class AdoptP(base.Tmp):
     def rec(self):
         return (self.t / "etc/backshot1/luks-unlock").read_text()
 
+    def test_cut_off_before_the_remake(self):
+        """The next adopt remakes the initramfs, though it has nothing left
+        to write; so does the next --luks-off."""
+        cut = "lk_remake() { exit 9; }; "
+        pending = self.t / "etc/backshot1/remake-pending"
+        self.adopt()
+        with (self.here / "bs1-unlock-key").open("a") as f:
+            f.write("# newer\n")
+        self.adopt(cut + "luks_adopt", rc=9)
+        n = len(self.builds())
+        out = self.adopt()
+        self.assertIn("an earlier run stopped before the initramfs was remade", out)
+        self.assertGreater(len(self.builds()), n)
+        self.assertFalse(pending.exists())
+        n = len(self.builds())
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(len(self.builds()), n)
+        self.adopt(cut + "luks_off", rc=9)
+        self.assertEqual(len(self.builds()), n)
+        self.assertIn("remaking the initramfs", self.adopt("luks_off"))
+        self.assertGreater(len(self.builds()), n)
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
     def test_adopt_rerun_and_off(self):
         t = self.t
         out = self.adopt()

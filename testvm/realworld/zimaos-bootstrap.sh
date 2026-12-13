@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install ZimaOS 1.8.1 on a real machine (the Thinkpad, the Lenovo A100) from
+# Install ZimaOS 1.8.1 on a real machine (the A100) from
 # another running Linux (the BackOtter rescue stick), the way ZimaOS's own
 # installer does it, for BackShot1 (docs/design/zimaos.md).  NOT YET
 # REHEARSED: written from the release's files, never run.  As root, on the

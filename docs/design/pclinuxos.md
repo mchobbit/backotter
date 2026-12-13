@@ -697,7 +697,7 @@ KDE neon. PCLinuxOS has no shim.
 
     sudo bash /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos-bootstrap.sh SERIAL \
         /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos64-kde-2026.11.iso \
-        /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/keys a100
 
 **What `testvm/realworld/pclinuxos-bootstrap.sh` does**, modelled on
 `neon-bootstrap.sh`:
@@ -719,7 +719,7 @@ KDE neon. PCLinuxOS has no shim.
    - `mkinitrd`'s image is checked for `nvme` and `nvme_core`;
    - os-prober stays off through a grub.d drop-in, so the stick and
      mybig512 stay out of grub.cfg.
-6. Identity: hostname `thinkpad` in `/etc/hostname` and in
+6. Identity: hostname `a100` in `/etc/hostname` and in
    `/etc/sysconfig/network`. Root logs in by key only. The fixed host key
    is installed with mode 600 and owner 0, and the `tester` user gets a
    random password kept in `/root`.

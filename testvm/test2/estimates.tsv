@@ -46,6 +46,7 @@ stic	stic:mint22	13.57	814	0.00	-	st1_marks.tsv: median of 6 exit-0 runs
 stic	stic:microos	3.83	230	0.00	-	aeon.md M4: SticTest1 microos, 223 s on chopin (st1-m4a) and 233 s on cinqcent (st1-m4b), the reservation's wait not counted
 stic	stic:aeon	5.00	300	0.00	-	est. (no run yet): stic:microos (230 s, M4) and the larger ESP (4 GiB FAT, 72 MB of kernels) rounded up, as stictest1/README.md's estimate, until A3's first run (aeon.md)
 stic	stic:kdelinux	2.83	170	0.00	-	kde-linux.md K6: chopin, cinqcent 2026-12-03, 157-176 s
+stic	stic:gentoo-btrfs	6.00	360	0.00	-	gentoo-finish.md GF4: as stic:garuda (300 s) and its 1 GiB ESPs and /boot, until its first run (est.)
 stic	stic:gnomeos51	6.50	390	0.00	-	gnome-os.md GN6: chopin, cinqcent 2026-12-09, 383-388 s
 stic	stic:mageia10	5.40	324	0.00	-	mageia.md F14: t2s-20261203T1006-33d8 PASS on cage 2026-12-03 (rel16, both archivers), 5.4 gm
 stic	stic:mx25	11.90	714	0.00	-	st1_marks.tsv: median of 5 exit-0 runs
@@ -133,6 +134,11 @@ holt	holt:chimera-uefi	3.82	229	0.00	-	chopin chim4 PASS 2026-11-11, 16:49:05 to
 holt	holt:chimera-zfs	3.50	210	0.00	-	cinqcent chim3 PASS 2026-11-11, 16:37:57 to 16:41:27 (ht1.sh, in RAM)
 holt	holt:gentoo	4.00	240	0.00	-	gentoo.md G2b: chimera-uefi's chim4 (3.82 gm, UEFI, LVM) rounded up, until G5's first run (est.)
 holt	holt:cachyos-zfs	3.50	210	0.00	-	as holt:chimera-zfs (cinqcent chim3: UEFI, root on ZFS), until cachyos-zfs's first run (est.)
+holt	holt:gentoo-btrfs	5.00	300	0.00	-	gentoo-finish.md GF4: as holt:gentoo (est.) plus a second kernel's dracut, until its first run (est.)
+holt	holt:gentoo-sdboot	4.50	270	0.00	-	gentoo-finish.md GF5: as holt:gentoo-systemd, two kernels' dracut on the ESP, until its first run (est.)
+holt	holt:gentoo-luks	4.50	270	0.00	-	gentoo-finish.md GF6a: as holt:gentoo-systemd (LUKS, LVM) plus a second LUKS volume's re-key, until its first run (est.)
+holt	holt:gentoo-ugrd	5.00	300	0.00	-	gentoo-finish.md GF7: as holt:gentoo-btrfs (est.), ugrd in place of dracut, until its first run (est.)
+holt	holt:gentoo-uki	4.00	240	0.00	-	gentoo-finish.md GF8: as holt:gentoo-sdboot less its dracut runs (the UKI is kept), until its first run (est.)
 holt	holt:gentoo-systemd	4.00	240	0.00	-	gentoo.md G3: as holt:gentoo (chimera-uefi's chim4, UEFI, LVM on LUKS, rounded up), until G5's first run (est.)
 holt	holt:guix15	5.08	305	0.00	6.20	chopin gx6-14 PASS 2026-11-14, phases 305 s (source 64, backup 36, rebuild 129, verify 76, the previous generation booted too), ht1.sh in RAM, RAM-disk peak 5.8 GiB (guix.md GX6)
 holt	holt:guix15-bios	4.02	241	0.00	5.02	chopin gx6-15 PASS 2026-11-14, phases 241 s (source 70, backup 31, rebuild 71, verify 69), ht1.sh in RAM, RAM-disk peak 4.7 GiB (guix.md GX6)
@@ -144,6 +150,7 @@ holt	holt:leap16	8.95	537	0.00	5.85	leap16.md L5: l5-1 chopin's phases 537 s (so
 holt	holt:truenas25	15.00	900	0.00	25.13	chopin tn6-8 PASS 2026-11-14, its phases 900 s (source 85, backup 312, rebuild 217, verify 286; cinqcent's tn6-7 784 s), ht1.sh in RAM, RAM-disk peak 23.4 GiB (truenas.md T6)
 holt	holt:uc24	4.00	240	0.00	-	ubuntu-core.md: no HoltTest1 run yet (est.): an 8 GiB disk with ~2.2 GiB used, about one Linux source
 holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all chopin: UEFI, Secure Boot), until A5's first run (est.)
+holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-12-12, its phases 1458 s (cinqcent's k7f 603 s), ht1.sh on /bkoscratch only (HT_RAM=0, D 32 over every RAM-disk ceiling): gb and gb_disk its disk peak, 29,447,496 KiB (ram-sizes.tsv kdelinux)
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
 holt	holt:elementary8	9.03	542	0.00	-	chopin elem6c2 2026-11-14, 18:06:47Z to its ledger row at 18:15:49Z, all four phases (ht1.sh, in RAM; it FAILed only on the dumps' grub.cfg, os-prober's leak, since fixed: elementary.md E6), until a PASS (est.)
@@ -204,6 +211,11 @@ guest	guest:chimera	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke b
 guest	guest:chimera-uefi	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:chimera-zfs	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:gentoo	6.50	390	0.00	-	gentoo.md G2b: G1's vm-update --try, 283 s with two source builds, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
+guest	guest:gentoo-btrfs	6.50	390	0.00	-	gentoo-finish.md GF4: as guest:gentoo (G1's --try with source builds) (est.)
+guest	guest:gentoo-sdboot	6.50	390	0.00	-	gentoo-finish.md GF5: as guest:gentoo-btrfs (est.)
+guest	guest:gentoo-luks	6.50	390	0.00	-	gentoo-finish.md GF6a: as guest:gentoo-btrfs (est.)
+guest	guest:gentoo-ugrd	6.50	390	0.00	-	gentoo-finish.md GF7: as guest:gentoo-btrfs (est.)
+guest	guest:gentoo-uki	6.50	390	0.00	-	gentoo-finish.md GF8: as guest:gentoo-btrfs (est.)
 guest	guest:gentoo-systemd	6.50	390	0.00	-	gentoo.md G3: as guest:gentoo (G1's --try with source builds; gentoo-systemd's has systemd's too) (est.)
 guest	guest:debian12	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:debian13	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
@@ -237,6 +249,7 @@ guest	guest:garuda	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke ba
 guest	guest:biglinux	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:mint22	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
+guest	guest:kdelinux	25.00	1500	0.00	-	kde-linux.md K4: vm-update --try 23 min on chopin 2026-12-03 (a whole ~8 GB version) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:elementary8	18.27	1096	0.00	-	elementary.md E1: vm-update --try 976 s on chopin (16.27, 543 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)

@@ -7,6 +7,7 @@ phase1-offline, verify-disk, boot-check and its pending logs,
 cycle-offline's refusals, stage --rescue on the Linux stick).  No root, no
 ZimaOS, no stick."""
 
+import fcntl
 import json
 import os
 import shutil
@@ -577,6 +578,8 @@ for a; do l=$a; done
 printf '%s\n' "$l" >>"$T/cmds"
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
+# has_disk's: whose disk WHO has (T/WHO-disk: another machine's).
+*'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-disk" ] || exit 96; exit 0 ;;
 true|*"test ! -e"*) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
 *"bs1-zimaos' live"*) echo "$w live" >>"$T/log"; cat "$T/live-out" 2>/dev/null; exit "${FAKE_LIVE_RC:-0}" ;;
@@ -645,7 +648,7 @@ class Driver(unittest.TestCase):
         r, _ = self.run_it()
         self.assertEqual(r.returncode, 2)
         for want in ("backshot1 phase1-offline", "backshot1 verify-disk NAME", "backshot1 boot-check NAME",
-                     "backshot1 cycle-offline NAME COUNT --erase-serial SERIAL", "BS1_CONF=thinkpad-bsd.conf is the FreeBSD lane"):
+                     "backshot1 cycle-offline NAME COUNT --erase-serial SERIAL", "--on a100-bsd is the FreeBSD lane"):
             self.assertIn(want, r.stdout + r.stderr)
 
     def test_boot_check_pass(self):
@@ -740,12 +743,85 @@ class Driver(unittest.TestCase):
             self.assertEqual(log, [], args)
 
     def test_freebsd_lane_refused(self):
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("LANE_OS=freebsd\nSOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         for args in (("phase1-offline",), ("verify-disk", "x"), ("boot-check", "x"), ("cycle-offline", "x", "1", "--erase-serial", "S")):
             r, log = self.run_it(*args)
             self.assertEqual(r.returncode, 1, args)
             self.assertIn("is the Linux lane's (ZimaOS)", r.stdout + r.stderr, args)
             self.assertEqual(log, [], args)
+
+    def test_another_machine_is_refused(self):
+        """Each word by the disk, as main's steps of its kind: nothing runs on a
+        machine without it."""
+        self.kept()
+        (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
+        for who, argss in (("host", (("phase1-offline",), ("boot-check", RUN), ("cycle-offline", RUN, "1", "--erase-serial", "S"))),
+                           ("rescue", (("verify-disk", RUN), ("stage", "--rescue", str(self.t / "tools"))))):
+            (self.t / f"{who}-disk").touch()
+            (self.t / "tools").mkdir(exist_ok=True)
+            for b in ("bko-holt", "rustic-bko"):
+                M.exe(self.t / "tools" / b, "#!/bin/sh\n")
+            for args in argss:
+                with self.subTest(args=args):
+                    r, log = self.run_it(*args)
+                    self.assertEqual((r.returncode, log), (1, []), r.stderr)
+                    self.assertIn("has no disk S, so it isn't thinkpad (c.conf): nothing done", r.stderr)
+            (self.t / f"{who}-disk").unlink()
+
+    def test_a_testbed_that_isnt_ready(self):
+        self.kept()
+        self.conf.write_text(self.conf.read_text() + "TESTBED_READY=no\n")
+        for args in (("phase1-offline",), ("verify-disk", RUN), ("boot-check", RUN), ("cycle-offline", RUN, "1", "--erase-serial", "S")):
+            with self.subTest(args=args):
+                r, log = self.run_it(*args)
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn("isn't ready (TESTBED_READY=no", r.stderr)
+
+    def test_the_lock(self):
+        """Every word takes the testbed's lock, as phase1 and cycle do."""
+        self.kept()
+        d = self.t / "backotter-work/backshot1-locks"
+        d.mkdir(parents=True)
+        with open(d / "S.lock", "w") as f:
+            f.write("pid 1, another")
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_EX)
+            for args in (("phase1-offline",), ("verify-disk", RUN), ("boot-check", RUN), ("cycle-offline", RUN, "1", "--erase-serial", "S")):
+                with self.subTest(args=args):
+                    r, log = self.run_it(*args)
+                    self.assertEqual((r.returncode, log), (1, []))
+                    self.assertIn("is driving thinkpad: pid 1, another: nothing done", r.stderr)
+
+    def test_no_network_repository_yet(self):
+        """Refused on ZimaOS, before anything: the stick's backup would put
+        the repository on the drive."""
+        self.conf.write_text(self.conf.read_text() + "BACKUP_REPO=rest:http://bs1@192.0.2.1:8432/bs1\n")
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("has no network repositories yet: nothing done", r.stderr)
+        self.assertIn('[[ -z $BACKUP_REPO ]] || die "bs1.conf sets BACKUP_REPO', (BS1 / "bs1-zimaos").read_text())
+
+    def test_to_stick_no_drive_takes_the_switch(self):
+        self.conf.write_text(self.conf.read_text() + "STICK_SWITCH=yes\n")
+        _, log = self.run_it("to-stick", "--no-drive")
+        self.assertEqual(log[:3], ["host mktemp", "scp bs1-common bs1-efi bs1-stick-switch bs1-to-stick bs1.conf keys "
+                                   "root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/", "host to-stick"])
+
+    @unittest.skipUnless(BSDTAR, "stage needs bsdtar")
+    def test_stage_rescue_takes_the_switch(self):
+        (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
+        (self.t / "tools").mkdir()
+        for b in ("bko-holt", "rustic-bko"):
+            M.exe(self.t / "tools" / b, "#!/bin/sh\n")
+        conf = self.conf.read_text()
+        for switch in ("", "yes"):
+            self.conf.write_text(conf + f"STICK_SWITCH={switch}\n")
+            r, _ = self.run_it("stage", "--rescue", str(self.t / "tools"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with tarfile.open(self.t / "stage.tar") as tf:
+                names = {m.name.lstrip("./") for m in tf.getmembers()}
+            self.assertEqual("bs1-stick-switch" in names, bool(switch))
+            self.assertIn("bs1-rustic", names)
 
     @unittest.skipUnless(BSDTAR, "stage needs bsdtar")
     def test_stage_rescue_on_linux(self):

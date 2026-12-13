@@ -67,7 +67,7 @@ class Refusals(unittest.TestCase):
         self.assertIn("usage: freebsd-bootstrap.sh SERIAL LAYOUT MEDIA_DIR KEYS_DIR HOSTNAME", r.stderr)
 
     def test_not_freebsd(self):
-        r = self.run_it("S", "zfs", "/m", "/k", "thinkpad")
+        r = self.run_it("S", "zfs", "/m", "/k", "a100")
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, r"this is \w+, not FreeBSD")
 
@@ -166,7 +166,7 @@ class StageRescue(unittest.TestCase):
             exe(self.t / "tools" / b, "#!/bin/sh\n")
         (self.t / "tools/freebsd/media/offline/packagesite.pkg").write_text("p\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         # The stick: the guard passes; the stage command's stdin is the tar.
         exe(self.t / "bin/ssh", """#!/bin/sh
 for a; do l=$a; done

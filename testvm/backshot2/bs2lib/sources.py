@@ -64,6 +64,9 @@ EXCLUDE = {
     "tinyhat64": ("later", "nothing of BackShot2 is written for or run on Tiny Hat yet (docs/design/tinyhat.md): "
                           "its XFS TINYHAT holds 25 MiB free and its root is an overlay, which BackShot2's layout "
                           "drift (bytes used x1.1) doesn't fit; a later lane"),
+    "kdelinux": ("later", "nothing of BackShot2 is written for or run on KDE Linux yet: its /usr is an erofs image "
+                          "file a version, which a slim can't touch, and its family needs a sysupdate trait "
+                          "(docs/design/kde-linux.md, Tests: BackShot2): a later lane"),
     "debian13-4kn": ("later", "a disk of 4096-byte sectors (OtterGrind1 r4 C-GUESTS, 2026-12-04): nothing of BackShot2 "
                               "is run on one yet, its geometry edits and saved rescuer states are 512-byte disks': "
                               "a later lane"),

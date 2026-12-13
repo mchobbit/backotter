@@ -180,7 +180,7 @@
 #              scp go to QEMU's port on 127.0.0.1 (shims in bs1/bin, under
 #              timeout), ZimaOS and the stick alike (BS1_HOST=127.0.0.1), so
 #              ssh's shim tries no root login while the stick answers there
-#              (bs1_setup: on the A100 root@thinkpad.local never reaches the
+#              (bs1_setup: on the A100 root@a100.local never reaches the
 #              stick, and here each try would count toward its sshd's
 #              invalid-user penalty, which shuts every login out); the
 #              stick's sweep (find-rescue) pings nothing (ping is true) and
@@ -277,13 +277,13 @@ K=$W/keys
 IMG=$(realpath "$IMG")
 [[ "$IMG$W$D" != *,* ]] || die "a comma in $IMG, $W or $D (QEMU's option syntax)"
 # bs1: the driver, libarchive's tar for its stage (tar_tree), and the MAC
-# its find-rescue looks for (the first of its MACS), for the ARP shim.
+# its find-rescue looks for (the first of its USB_MACS), for the ARP shim.
 if has bs1; then
     [[ -x $DRIVER ]] || die "no BackShot1 driver at $DRIVER"
     tar --version 2>/dev/null | grep -q bsdtar || command -v bsdtar >/dev/null ||
         die "the bs1 phase needs libarchive's tar (bsdtar) here, for the driver's stage: apt-get install -y libarchive-tools"
-    MAC=$(sed -n 's/^MACS=(\([0-9a-f:]\{17\}\)[ )].*/\1/p' "$DRIVER")
-    [[ -n $MAC ]] || die "can't read the driver's first MAC (MACS=) in $DRIVER"
+    MAC=$(sed -n 's/^USB_MACS="\([0-9a-f:]\{17\}\)[ "].*/\1/p' "$DRIVER")
+    [[ -n $MAC ]] || die "can't read the driver's first MAC (USB_MACS=) in $DRIVER"
 fi
 # The header's estimate (MiB) for the phases run: WORK_DIR's and the NVMe
 # disks', and the files they replace.
@@ -1049,8 +1049,8 @@ bs1_setup() {
     rm -rf "$BS1"
     mkdir -p "$BS1/bin" "$BS1/keys" "$BS1/state" "$BS1/tmp" "$BS1/tools"
     # The machine: the bootstrap's ZimaOS, its disk, the fake mybig512.
-    printf '%s\n' "# BackShot1's machine in zimaos-restore-qemu.sh's bs1 phase (thinkpad.conf's keys)" \
-        "SOURCE_HOST=$ZHOST" "INTERNAL_SERIAL=$SERIAL" "BACKUP_LABEL=$BIG" >"$BS1/qemu.conf"
+    printf '%s\n' "# BackShot1's machine in zimaos-restore-qemu.sh's bs1 phase (a100.conf's keys, but its repository on the drive, an XFS)" \
+        "SOURCE_HOST=$ZHOST" "INTERNAL_SERIAL=$SERIAL" "BACKUP_LABEL=$BIG" "BACKUP_FSTYPE=xfs" >"$BS1/qemu.conf"
     # The bootstrap's keys, where the driver looks (BS1_KEYS): ZimaOS and
     # the stick present its host key, pinned under the driver's alias.
     cp "$K/id_ed25519" "$K/id_ed25519.pub" "$K/ssh_host_ed25519_key" "$K/ssh_host_ed25519_key.pub" "$BS1/keys/"
@@ -1066,7 +1066,7 @@ bs1_setup() {
 # No root login while the stick answers at the port.  The driver tries
 # root@HOST before each word it runs on the stick (resolve_run and
 # run_on_drive's on_host, find-rescue's net_cidr).  On the A100 those never
-# reach the stick: thinkpad.local isn't its name, and it runs no mDNS.  Here
+# reach the stick: a100.local isn't its name, and it runs no mDNS.  Here
 # HOST is the stick too, and its sshd (OpenSSH 10.5p1: PerSourcePenalties
 # invaliduser:5 min:15) counts each root try against slirp's one source
 # for every connection: the 5th within a few seconds shut every login out
@@ -1113,11 +1113,12 @@ bs1_rustic() {
     chmod 755 "$BS1/tools/rustic-bko"
 }
 # drv NAME WORD ARGS...: the driver's WORD, as the controller runs it, with
-# the phase's conf, keys, state and shims; its output in bs1/NAME.log.
+# the phase's conf, keys, state, lock and shims; its output in bs1/NAME.log.
 drv() {
     local n=$1 rc=0 t0=$SECONDS
     shift
     env PATH="$BS1/bin:$PATH" BS1_CONF="$BS1/qemu.conf" BS1_KEYS="$BS1/keys" BS1_STATE="$BS1/state" \
+        BS1_LOCK_DIR="$BS1/lock" BS1_RUNS_DIR="$BS1/saved" \
         BS1_HOST=127.0.0.1 BS1_PREFIX=127.0.0 TMPDIR="$BS1/tmp" \
         timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER" "$@" </dev/null >"$BS1/$n.log" 2>&1 || rc=$?
     echo "  backshot1 $*: exit $rc, $((SECONDS - t0)) s (bs1/$n.log)"

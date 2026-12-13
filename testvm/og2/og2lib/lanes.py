@@ -11,7 +11,7 @@ class (CAPS) and the narrow lane's own rules allow it:
   chopin    narrow: host jobs only (no guests at peak: its cooler)
   cinqcent  narrow: one VM job, or host jobs
   fault guests: idle lanes and cinqcent's narrow lane, never chopin's narrow lane
-  choubox, bigfoot: no lane at all (Test2 only; the controller)
+  bigfoot: no lane at all (the controller); choubox, out of the farm, is in no table here
 
 LANES and CAPS can be replaced from the workflow's `lanes` arg (a JSON file of
 the same shape: {host: {"narrow": [S, D, M], "wide": [S, D, M], "does": [...]}}).
@@ -33,7 +33,6 @@ LANES = {
     "czerny":   {NARROW: (0, 0.0, 0.0), WIDE: (4, 8.0, 12.0)},
     "clementi": {NARROW: (0, 0.0, 0.0), WIDE: (4, 8.0, 12.0)},
     "cage":     {NARROW: (0, 0.0, 0.0), WIDE: (4, 8.0, 11.0)},
-    "choubox":  {NARROW: (0, 0.0, 0.0), WIDE: (0, 0.0, 0.0)},
     "bigfoot":  {NARROW: (0, 0.0, 0.0), WIDE: (0, 0.0, 0.0)},
 }
 _COMMON = ("minimize", "replay", "build", "noop")
@@ -44,7 +43,6 @@ CAPS = {
     "czerny": ("fuzz", "prop", "guest", "fault", "faultguest", "rescuer", "layout", "mutants") + _COMMON,
     "clementi": ("fuzz", "prop", "guest", "fault", "faultguest", "rescuer", "layout", "mutants") + _COMMON,
     "cage": ("fuzz", "prop", "guest", "fault", "faultguest", "rescuer", "layout", "mutants") + _COMMON,
-    "choubox": (),
     "bigfoot": (),
 }
 # Unit tags a host refuses: chopin runs S2's host properties, not the [bb] P8/P9 (cinqcent's and

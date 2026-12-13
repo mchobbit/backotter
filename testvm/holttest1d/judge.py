@@ -389,9 +389,6 @@ BOOT_STAGE = [
     (r"^boot/grub2?(/|$)", _WRITTEN | {"missing"}, "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
-    # Gentoo: load runs dracut itself, whose images are 0600 (its umask
-    # 077); installkernel had left the source's 0644 (gentoo, G5's g5-1).
-    (r"^boot/initramfs-[^/]*-gentoo[^/]*\.img$", {"mode"}, "dracut makes Gentoo's initramfs 0600 where installkernel had left it 0644"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
     # rm -f, dd and chmod 0644 on /boot/vmlinuz-PKGBASE before the images
     # (garuda, GA4's ga4-2): the same bytes in a new file, so only its times

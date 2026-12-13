@@ -156,7 +156,7 @@ NEW_GUESTS.add("kdelinux")
 PM["sysupdate"] = "kdelinux"
 PM_OF["kdelinux"] = "sysupdate"
 # gentoo-btrfs (2026-12-13, docs/design/gentoo-finish.md GF4): GuestTest2's and a HoltTest2 source
-# (family G), UEFI, held until built; SticTest2's check comes with its stictest1 directory.
+# (family G), UEFI, held until built; SticTest2's too (testvm/stictest1/gentoo-btrfs).
 GUESTS.append("gentoo-btrfs")
 UEFI.add("gentoo-btrfs")
 NEW_GUESTS.add("gentoo-btrfs")

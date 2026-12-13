@@ -17,7 +17,7 @@ current: 0   not runnable: gate:loop:linux@copland (copland is not in --hosts); 
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 SticTest2 plan: round rel4 (~/backotter-work/roundrel4/bin), base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 87 of 87 checks, est. 601.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:aeon                any      new       no PASS yet  5.0 gm  tsv
   stic:aerynos             any      new       no PASS yet  2.2 gm  tsv
   stic:alpine324           any      new       no PASS yet  2.6 gm  tsv
@@ -48,6 +48,7 @@ due: 86 of 86 checks, est. 595.5 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   stic:freebsd15-ufs       any      new       no PASS yet  6.5 gm  tsv
   stic:garuda              any      new       no PASS yet  5.0 gm  README
   stic:gentoo              any      new       no PASS yet  4.5 gm  README
+  stic:gentoo-btrfs        any      new       no PASS yet  6.0 gm  tsv
   stic:gentoo-systemd      any      new       no PASS yet  3.8 gm  README
   stic:ghostbsd26          any      new       no PASS yet  6.5 gm  tsv
   stic:ghostbsd26-zfs      any      new       no PASS yet  12.5 gm  tsv
@@ -351,4 +352,4 @@ not runnable: img:dragonfly (dragonfly/bko-holt 29a491194633: no PASS at its dig
 not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest; run t2 HoltTest2 omnios60; illumos/restic-bko 0d82a9690d13: no PASS at its digest; run t2 SticTest2 ROUND omnios60; illumos/rustic-bko 5a87834d6355: no PASS at its digest; run t2 SticTest2 ROUND omnios60)
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 sweep: SweepTest2 never ran, due now
-combined: 323 due, 1860.5 gm, 19904 s wall, 60.8 GB, ['gate:selftest'] left over
+combined: 324 due, 1866.5 gm, 19958 s wall, 60.8 GB, ['gate:selftest'] left over

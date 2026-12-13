@@ -13,8 +13,10 @@ unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_lubuntu_bootstrap.py`.
 
 **Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below).
-No real run on the A100 has happened yet. The farm guest lubuntu2604 has a
-builder (`testvm/make-lubuntu.sh`, below); it has not been built yet.**
+The farm guest lubuntu2604 was built on 2026-12-13 (`testvm/make-lubuntu.sh`,
+below), and HoltTest1 lub1 passed on Chopin, with fsmeta differences from
+the boot stage only; that result awaits the user's approval. No real run on
+the A100 has happened yet.**
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -401,7 +403,7 @@ from 2690 to 2699, and `lub1` is the run's name:
 ```
 ssh "$H" 'test -e ~/backotter-work/vms/lubuntu2604 || ln -sn /bkoscratch/lubuntu-wt/vms/lubuntu2604 ~/backotter-work/vms/lubuntu2604
   cd ~/backotter-work && WEAR_TAG=ht1:lub1:lubuntu2604 HT_PORT=2695 \
-    setsid -f ./cmp-run.sh --reserve 12 4 sudo -E /home/m/backotter-work/lubuntu-wt/testvm/holttest1d/ht1.sh lubuntu2604 lub1 \
+    setsid -f ./cmp-run.sh --reserve 15 4 sudo -E /home/m/backotter-work/lubuntu-wt/testvm/holttest1d/ht1.sh lubuntu2604 lub1 \
     >/bkoscratch/lubuntu-wt/ht1-lub1.log 2>&1 </dev/null'
 ```
 
@@ -424,6 +426,42 @@ What to watch in the first run: the initrd dracut remakes (mode, and
 `systemd-ask-password-console` and the crypttab still in it), the restored
 boot asking on ttyS0 again, `EFI/ubuntu` and `EFI/BOOT` with the same file
 names as the source's, and the `boot stage` lines of `logs/fsjudge.txt`.
+
+### Result, 2026-12-13: HoltTest1 lub1 PASS (awaiting the user's approval)
+
+The guest was built on Czerny (make-lubuntu.sh at 980cedbd, the test image
+`dev.20261212.cf9c247`). The install took 402 s, and the check boot saw
+systemd's `Please enter passphrase for disk` on ttyS0. The guest was copied
+to Chopin, because pick-host fits D 12 or more only on Chopin and Cinqcent.
+lub1 ran there under `--reserve 14 4`, with the promoted bko-holt
+`0b642f729731` and rustic-bko from bko-bin round rel18. Its records are in
+`chopin:/bkoscratch/holttest1d/lub1/lubuntu2604/`.
+
+- **Peak:** the RAM disk peaked at 13.2 GiB and memory at 2.5 GiB (anon).
+  So the reservation is D 15, M 4 (`ceil(1.10 x 13.2 + 0.25)`). The
+  estimated D 12 would have been too small.
+- **Source:** it booted through its own NVRAM entry (Boot0003,
+  `\EFI\ubuntu\shimx64.efi`), the passphrase typed on ttyS0. The rustic-bko
+  backup was 4.0 GB.
+- **Rebuild:** the three refusals exited 4, and the dry run wrote nothing.
+  partition, assemble, format, mount, restore, boot and close all exited 0.
+- **fsmeta:** 0 differences, and 333 entries from the boot stage only:
+  - 309 for grub-install and update-grub rewriting `/boot/grub`;
+  - 8 for the ESP loaders under `EFI/ubuntu` and `EFI/BOOT`;
+  - 2 for the initrd remade by dracut;
+  - 8 for dracut's console-setup module in `var/lib/dracut`;
+  - 6 for `tmp`, `var/tmp`, `var/log` and load's log.
+- **Dumps:** 0 differences of 851 fields. The 40 ignored fields are the
+  standard ones: free blocks, mkfs times, snap loop devices, the dump's own
+  time, and the initrd's size.
+- **Restored disk:** it booted by itself through the source's NVRAM entry,
+  with the passphrase typed on ttyS0, and its boot state was `running`. 3
+  fstab mounts, swap on, the LUKS volume open.
+- **findmnt:** `findmnt --verify` reports 1 error and 1 warning, the same
+  on the source as on the restore. It is the stock layout's, not
+  bko-holt's.
+
+No judge rule was needed, and no bko-holt change was made.
 
 **Left for the main machine** (an OS branch publishes and registers
 nothing):

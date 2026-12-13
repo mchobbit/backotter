@@ -8,7 +8,7 @@ fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
 `os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
 was built on Clementi (make-peppermint.sh) and HoltTest1 PASSED on two hosts:
 `pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The user approved the fsmeta/judge result
-on 2026-12-13; the A100 run waits for the user.
+on 2026-12-13; BackShot1 PASSED on the A100 the same day ("Real run").
 
 ## Decisions (user, 2026-12-11)
 
@@ -554,8 +554,35 @@ registers nothing):
 
 ## Real run (the Thinkpad)
 
-**NOT DONE.** bko-holt's support is written (os/peppermint, 2026-12-12,
-user-approved), not yet reviewed or tried on a disk.
+**PASS on the A100, 2026-12-13** (driven from Bigfoot; bs1-all row 52).
+
+- Bootstrap from the rescue stick (192.168.68.53) onto S7XMNF0Y787118:
+  `BKO-PEPPERMINT-INSTALL-OK` in 4.5 min (03:34-03:38 UTC; the log is
+  the drive's `backshot1/peppermint/install-20261213.log`). The disk held
+  EasyOS before. First boot: passphrase typed at GRUB, up as "PeppermintOS
+  Devuan".
+- `stage` (bko-holt 594369c1, HoltTest's), `adopt` (family A, avahi under
+  runit), reboot (typed), `preflight` OK, `phase1`:
+  peppermint-20261213-035120, 174,559 files, 4.7 GiB, repo 2.0G.
+- `plan` and `phase2`: 0 differences (154,005 files, 9,906 dirs, 20,554
+  symlinks); the boot stage ran Peppermint's arm (`grub-install --removable
+  --no-nvram`, the BOOTX64.EFI copy check, update-grub) and remade the
+  firmware's "UEFI OS" entry. The restored system booted from it
+  (BootCurrent 0029), passphrase typed at GRUB.
+- `verify`: first FAIL on 11 runit-services boot writes only, then, with
+  bs1-manifest's runit-services rule (9b088df5), PASS: 184,465 files
+  compared, 0 unexpected, `UNLOCK=attended`.
+
+Controller notes (Bigfoot, not fixed here): `thinkpad.local` does not
+resolve until adopt starts avahi, so stage and adopt ran with
+`BS1_HOST=192.168.68.53`; mybig512 has its own BACKOTTER partition, so
+`to-stick` needs a conf with `STICK_SERIAL=FC27186B4E209` (as Alma's run);
+`find-rescue` needs `arp` (Bigfoot has no net-tools) and its sweep's
+`ping -W 700` is 700 s on Linux, so its two checks were run by hand and
+the address saved in `$TMPDIR/backshot1-state/rescue-ip`.
+
+Before the run: bko-holt's support was written (os/peppermint, 2026-12-12,
+user-approved) and reviewed.
 
 **The os-release** (`/usr/lib/os-release` in each ISO's live.squashfs,
 read 2026-12-12; `/etc/os-release` links to it; base-files owns both, with

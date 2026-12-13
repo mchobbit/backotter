@@ -4,8 +4,8 @@
 # deepin's own installer backend in a chroot of the ISO's live root:
 # deepin-installer-config, deepin-installer-parted and the installer's hook
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
-# HooksManager runs them.  Groundwork for BackShot1 on the Thinkpad (the
-# Lenovo A100); docs/design/deepin.md has the research.  NOT YET REHEARSED:
+# HooksManager runs them.  Groundwork for BackShot1 on the A100;
+# docs/design/deepin.md has the research.  NOT YET REHEARSED:
 # nothing here has run (deepin-bootstrap-qemu.sh is the rehearsal).  As root,
 # on the rescue:
 #
@@ -20,7 +20,7 @@
 #             (the fixed host key), BackShot1's keys/ on the backup drive; the
 #             desktop user's password is kept there too, in deepin-password
 #             (made on the first run, 0600)
-#   HOSTNAME  default thinkpad; TIMEZONE default Europe/Paris
+#   HOSTNAME  default a100; TIMEZONE default Europe/Paris
 #   --luks    the installer's "full disk encryption" (DI_PARTITION_TYPE 2),
 #             its passphrase KEYS_DIR/disk-passphrase's bytes (printf '%s', no
 #             final newline; printable ASCII without ', below)
@@ -113,7 +113,7 @@ if (($# < 3 || $# > 5)); then echo "$USAGE" >&2; exit 1; fi
 SERIAL=$1
 ISO=$2
 KEYS=$3
-HOST=${4:-thinkpad}
+HOST=${4:-a100}
 TZONE=${5:-Europe/Paris}
 ISO_SHA256=580b40c25ab5c437581db27dbd0fa3157499145e76dfcfefa0ec3c69ff3fe4ef
 ISO_NAME=deepin-desktop-community-25.3.0-amd64.iso

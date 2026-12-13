@@ -1,5 +1,5 @@
-"""zimaos-bootstrap.sh (testvm/realworld: ZimaOS 1.8.1 on the Thinkpad, the
-Lenovo A100, from the rescue stick, laid out as ZimaOS's own installer's
+"""zimaos-bootstrap.sh (testvm/realworld: ZimaOS 1.8.1 on the
+A100, from the rescue stick, laid out as ZimaOS's own installer's
 legacy-installer does in its backend mode) and its QEMU rehearsal: the
 arguments, the pins, and the installer's rules as the script's own functions
 run them from its text: genimage-efi.cfg read by the installer's get_size and
@@ -188,25 +188,25 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         img = "/mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img"
-        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOZIMATEST", img, "/mnt/bs1-backup/backshot1/keys", "zimatest")
-        self.accepted("--detach", "S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("--detach", "S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
 
     def test_bad_command_lines(self):
         img, keys = "/x/z.img", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", img, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "--bogus", img, keys, "thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", img, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "a100")
+        self.refused("isn't a plain serial number", "--bogus", img, keys, "a100")
         self.refused("usage:", "--detach", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", "--detach", img, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", "--detach", img, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "z.img", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "z.img", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -523,9 +523,9 @@ class SshdSeed(Base):
 
 class Hostname(Base):
     def test_helper(self):
-        text = self.out("hostname_helper thinkpad")
+        text = self.out("hostname_helper a100")
         self.assertTrue(text.startswith("#!/bin/bash\n"))
-        self.assertIn("\nHOSTNAME=thinkpad\n", text)
+        self.assertIn("\nHOSTNAME=a100\n", text)
         self.assertIn(". /usr/libexec/every-boot.d/06-generate-device-info || exit 1\n", text)
         self.assertIn("update_hostname --force || exit 1\n", text)
         self.assertIn('_tmp=$(mktemp /tmp/zimaos-release.XXXXXX)', text)

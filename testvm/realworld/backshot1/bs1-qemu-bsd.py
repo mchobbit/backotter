@@ -289,6 +289,7 @@ class Rehearsal:
         os.makedirs(os.path.join(self.w, "tmp"), exist_ok=True)
         self.env = dict(os.environ, BS1_CONF=os.path.join(self.w, "bs1.conf"), BS1_KEYS=self.k,
                         BS1_STATE=os.path.join(self.w, "state"), BS1_HOST="127.0.0.1", BS1_PREFIX="127.0.0",
+                        BS1_LOCK_DIR=os.path.join(self.w, "lock"),    # rehearsals share one serial
                         TMPDIR=os.path.join(self.w, "tmp"), PATH=f"{self.w}/bin:{os.environ['PATH']}")
 
     # ---- the driver, ssh, the console
@@ -416,7 +417,7 @@ class Rehearsal:
         rc, _ = self.drv("list")
         check(rc == 0, f"{layout}: the stick mounts the lane drive (list)")
         t0 = time.monotonic()
-        rc, out = self.on("backotter", f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys thinkpad", 300)
+        rc, out = self.on("backotter", f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {SERIAL} {layout} {B}/freebsd/media {B}/keys a100", 300)
         with open(os.path.join(self.w, f"bootstrap-{layout}.start"), "w") as f:
             f.write(out)
         if not check(rc == 0, f"{layout}: freebsd-bootstrap.sh started, detached"):

@@ -19,15 +19,15 @@
 # linuxlite-bootstrap.sh).  Everything is written in WORK_DIR: the stick's
 # copy (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB NVMe disk
 # (serial BKOLLTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, console
+# labelled mybig512, as the A100's), OVMF's variables, keys, console
 # logs, screendumps.  The drive is staged over SSH as mybig512 is: the ISO
 # and the script in backshot1/linuxlite/, the keys in backshot1/keys/ with a
 # fresh disk-passphrase (24 lower-case letters and digits, which QEMU's
 # sendkey names as themselves and GRUB's serial terminal takes as typed; no
 # final newline, as BackShot1 keeps it).  The firmware is OVMF's Secure Boot
 # build with an empty store, so Secure Boot is off but supported, as on the
-# Thinkpad (Linux Lite's kernel is unsigned: it needs Secure Boot off).
-# 8 GiB of RAM, as the Thinkpad has.  Four boots:
+# A100 (Linux Lite's kernel is unsigned: it needs Secure Boot off).
+# 8 GiB of RAM, as the A100 has.  Four boots:
 #
 #   rescue   the stick, the blank disk and the drive: linuxlite-bootstrap.sh;
 #            then the teardown: nothing of the disk or /run/bko-linuxlite
@@ -92,7 +92,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOLLTEST HOST=lltest
 TDEV=nvme0n1 SIZE=40G           # the target disk
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/linuxlite
 KD=$B/backshot1/keys
@@ -159,7 +159,7 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
     # Secure Boot's firmware with an empty store (off, but supported, as on
-    # the Thinkpad).
+    # the A100).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")

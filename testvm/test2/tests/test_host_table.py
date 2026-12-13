@@ -3,10 +3,10 @@ list, range and profile derived from it equals the constants the scripts had bef
 (chopin and cinqcent the default hosts, copland and cage known), copland out of the farm
 from 2026-11-29 to 2026-12-02 (its RAM went to cage; back with a new stick), with
 bigfoot, the arm64 host, known since 2026-11-14 (an amd64-only list leaves it out),
-choubox, a small amd64 cache host, known and default since 2026-11-17, and czerny, a small
-amd64 build and cache host, known and default since 2026-11-19, and clementi, a small amd64
-build and cache host like czerny, known since 2026-12-04 (enabled, not default: the user decides
-after its trial runs).
+czerny, a small amd64 build and cache host, known and default since 2026-11-19, and clementi,
+one like it, known since 2026-12-04 and default since 2026-12-13.  choubox, a small amd64 cache
+host, known and default from 2026-11-17, is a reserved row since 2026-12-13 (a BackShot1
+testbed): no host, its name and ranges taken.
 An alternative table (BKO_HOSTS_JSON) shows that the consumers follow it: czerny reserved
 again (enabled false) drops out of every list, range and profile, and a host without the
 build role is refused."""
@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ REPO = os.path.dirname(TESTVM)
 sys.path.insert(0, T2)
 
 import t2lib  # noqa: E402
-from t2lib import gate, plan  # noqa: E402
+from t2lib import gate, leakscan, plan  # noqa: E402
 from t2lib import hosts as H  # noqa: E402
 
 TABLE = os.path.join(TESTVM, "hosts.json")
@@ -42,15 +43,14 @@ BEFORE_DRIVE = {   # drive.py's HOSTS before the table
     "cage": dict(ssh="m@cage.local", slot_range="3000-3099", ports=(3080, 3099)),
 }
 CZERNY_DRIVE = dict(ssh="m@czerny.local", slot_range="3100-3199", ports=(3180, 3199))
-CHOUBOX_DRIVE = dict(ssh="m@choubox.local", slot_range="3300-3399", ports=(3380, 3399))
 CLEMENTI_DRIVE = dict(ssh="m@clementi.local", slot_range="3400-3499", ports=(3480, 3499))
 BIGFOOT_DRIVE = dict(ssh="m@bigfoot.local", slot_range="3200-3299", ports=(3280, 3299))
-KNOWN = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi", "bigfoot")
+KNOWN = ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi", "bigfoot")
 ROWS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi", "bigfoot")   # every row, reserved ones too
-# The default hosts: copland and cage since 2026-11-14 (copland out 2026-11-29 to 2026-12-02), choubox
-# since 2026-11-17 and czerny since 2026-11-19 (clementi, enabled 2026-12-04, waits for the user; bigfoot waits for HostTest2: docs/design/arm64.md
+# The default hosts: copland and cage since 2026-11-14 (copland out 2026-11-29 to 2026-12-02), czerny
+# since 2026-11-19 and clementi since 2026-12-13 (bigfoot waits for HostTest2: docs/design/arm64.md
 # A6, testvm/HOSTS.md).
-DEFAULTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox")
+DEFAULTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi")
 BEFORE_GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
                          "bin:static", "bin:version")
                         + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in DEFAULTS) + ("selftest",))
@@ -141,9 +141,8 @@ class Table(unittest.TestCase):
         self.assertEqual(H.names(all_=True), ROWS)
         self.assertEqual(H.known(), KNOWN)
         self.assertEqual(H.defaults(), DEFAULTS)
-        self.assertEqual(H.names(cls="small"), ("copland", "cage", "czerny", "choubox", "clementi", "bigfoot"))
-        self.assertEqual(H.names(arch="amd64"),
-                         ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi"))
+        self.assertEqual(H.names(cls="small"), ("copland", "cage", "czerny", "clementi", "bigfoot"))
+        self.assertEqual(H.names(arch="amd64"), DEFAULTS)
         self.assertEqual(H.names(arch="arm64"), ("bigfoot",))
         self.assertEqual(H.names(cls="big"), ("chopin", "cinqcent"))
         # all four amd64 hosts build a round's units since 2026-11-14, czerny since 2026-11-19, clementi 2026-12-04
@@ -151,7 +150,7 @@ class Table(unittest.TestCase):
         self.assertEqual(H.with_role("fleet"), ("chopin",))
         self.assertEqual(H.with_role("store-mirror"), ("chopin",))
         self.assertEqual(H.with_role("bigfoot-link"), ("chopin",))
-        self.assertEqual(H.with_role("cache"), ("cinqcent", "copland", "cage", "czerny", "choubox", "clementi"))
+        self.assertEqual(H.with_role("cache"), ("cinqcent", "copland", "cage", "czerny", "clementi"))
 
     def test_czerny_is_a_default_host(self):
         """Enabled 2026-11-19 with cage's roles, and default the same day (the user's choice)."""
@@ -164,17 +163,58 @@ class Table(unittest.TestCase):
         self.assertEqual(H.limits("czerny"), H.limits("copland"))
         with self.assertRaisesRegex(H.HostsError,
                                     r"no such host chopin2 \(known: chopin, cinqcent, copland, cage, czerny, "
-                                    r"choubox, clementi, bigfoot\)"):
+                                    r"clementi, bigfoot\)"):
             H.row("chopin2")
 
-    def test_clementi_is_a_host_not_a_default_one(self):
-        """Enabled 2026-12-04 with czerny's roles and class, its own range; not default (the
-        user decides, after its trial runs), so a run names it (--hosts)."""
+    def test_clementi_is_a_default_host(self):
+        """Enabled 2026-12-04 with czerny's roles and class, its own range; default since
+        2026-12-13 (the user's choice)."""
         r = H.row("clementi.local")
         self.assertEqual((r["slot_range"], r["stic_ports"], r["class"], r["roles"], r["default"], r["enabled"]),
-                         ("3400-3499", [3480, 3499], "small", ["build", "cache"], False, True))
-        self.assertNotIn("clementi", H.defaults())
+                         ("3400-3499", [3480, 3499], "small", ["build", "cache"], True, True))
+        self.assertIn("clementi", H.defaults())
         self.assertEqual(H.limits("clementi"), H.limits("czerny"))
+
+    def test_choubox_is_a_reserved_row(self):
+        """Out of the farm 2026-12-13 (the user's choice: a BackShot1 testbed): no host, but its
+        name and ranges stay taken, and what reads old data naming it (a ledger row, a plan, a
+        wear line) still gets its limits, class rank and architecture."""
+        r = H.row("choubox", all_=True)
+        self.assertEqual((r["slot_range"], r["stic_ports"], r["default"], r["enabled"]),
+                         ("3300-3399", [3380, 3399], False, False))
+        self.assertIsNone(H.find("choubox"))
+        self.assertIsNone(H.host_class("choubox"))
+        with self.assertRaisesRegex(H.HostsError, "choubox is not enabled"):
+            H.ssh("choubox")
+        self.assertEqual(H.limit("choubox", "stic_slots"), 1)
+        self.assertEqual(H.host_arch("choubox"), "amd64")
+        self.assertEqual(H.tie_order(["choubox", "clementi", "chopin"]), ["chopin", "choubox", "clementi"])
+        self.assertIn("overlaps choubox's", " | ".join(H.check_table(
+            self.with_row(clementi={"slot_range": "3300-3399", "stic_ports": [3380, 3399]}))))
+
+    @staticmethod
+    def with_row(**changes):
+        t = table()
+        for n, c in changes.items():
+            row_of(t, n).update(c)
+        return t
+
+    def test_the_lists_by_hand_follow_the_table(self):
+        """OtterGrind1's hosts, the telemetry's and the farm monitor's are written out in their
+        files: each names the live table's default hosts.  leakscan knows every row's name, the
+        reserved ones too (a host out of the farm is still a private name)."""
+        def found(pattern, *rel):
+            with open(os.path.join(TESTVM, *rel), encoding="utf-8") as f:
+                m = re.findall(pattern, f.read(), re.M)
+            self.assertEqual(len(m), 1, (rel, m))
+            return sorted(re.split(r"[ ,]+", m[0]))
+        want = sorted(DEFAULTS)
+        self.assertEqual(found(r'^OG_HOSTS = "([a-z,]+)"$', "ottergrind", "preflight"), want)
+        self.assertEqual(found(r"^const HOSTS = A\.hosts \|\| '([a-z,]+)'$", "ottergrind", "ottergrind1.js"), want)
+        self.assertEqual(found(r"^    hosts=\(([a-z ]+)\)$", "telemetry", "telemetry-setup.sh"), want)
+        with open(os.path.join(TESTVM, "farm-monitor", "hosts"), encoding="utf-8") as f:
+            self.assertEqual(sorted(x.split()[0] for x in f if x.strip() and not x.startswith("#")), want)
+        self.assertEqual(leakscan.HOSTS, ROWS)
 
     def test_a_reserved_row_is_no_host(self):
         alt = AltTable(reserve_czerny)
@@ -265,7 +305,7 @@ class Table(unittest.TestCase):
             reserve_czerny(alt.t)
             with open(alt.path, "w") as f:
                 json.dump(alt.t, f, indent=2)   # another size, so another key whatever the clock
-            self.assertEqual(H.known(H.load(alt.path))[-4:], ("cage", "choubox", "clementi", "bigfoot"))
+            self.assertEqual(H.known(H.load(alt.path))[-3:], ("cage", "clementi", "bigfoot"))
             with mock.patch.dict(os.environ, alt.env()):
                 self.assertEqual(H.path(), alt.path)
                 self.assertNotIn("czerny", H.known())
@@ -300,12 +340,12 @@ class Table(unittest.TestCase):
             e.pop(H.ENV, None)
             r = subprocess.run([sys.executable, "-I", "-B", py] + list(args), capture_output=True, text=True, env=e)
             return r.returncode, r.stdout, r.stderr
-        self.assertEqual(run("names"), (0, "chopin\ncinqcent\ncopland\ncage\nczerny\nchoubox\nclementi\nbigfoot\n", ""))
+        self.assertEqual(run("names"), (0, "chopin\ncinqcent\ncopland\ncage\nczerny\nclementi\nbigfoot\n", ""))
         self.assertEqual(run("names", "--default"), (0, "".join(h + "\n" for h in DEFAULTS), ""))
         self.assertEqual(run("names", "--all")[1].split(), list(ROWS))
         self.assertEqual(run("names", "--role", "fleet", "--field", "ssh"), (0, "m@chopin.local\n", ""))
         self.assertEqual(run("names", "--class", "small", "--field", "slot_range"),
-                         (0, "2800-2899\n3000-3099\n3100-3199\n3300-3399\n3400-3499\n3200-3299\n", ""))
+                         (0, "2800-2899\n3000-3099\n3100-3199\n3400-3499\n3200-3299\n", ""))
         self.assertEqual(run("get", "copland.local", "slot_range"), (0, "2800-2899\n", ""))
         self.assertEqual(run("get", "chopin", "roles"), (0, "build fleet store-mirror bigfoot-link\n", ""))
         self.assertEqual(run("get", "chopin", "ip"), (0, "192.168.68.184\n", ""))
@@ -315,12 +355,12 @@ class Table(unittest.TestCase):
         self.assertEqual(run("get", "czerny", "roles"), (0, "build cache\n", ""))
         rc, out, err = run("get", "nope", "ssh")
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("no such host nope (known: chopin, cinqcent, copland, cage, czerny, choubox, clementi, bigfoot)", err)
+        self.assertIn("no such host nope (known: chopin, cinqcent, copland, cage, czerny, clementi, bigfoot)", err)
         self.assertEqual(run("get", "chopin", "bogus")[0], 2)
         self.assertEqual(run("names", "--role")[0], 2)
         self.assertEqual(run("frob")[0], 2)
         self.assertEqual(run("phrase"),
-                         (0, "chopin, cinqcent, copland, cage, czerny, choubox, clementi or bigfoot\n", ""))
+                         (0, "chopin, cinqcent, copland, cage, czerny, clementi or bigfoot\n", ""))
         self.assertEqual(run("check"), (0, TABLE + "\n", ""))
 
 
@@ -337,7 +377,7 @@ class DerivedEqualsBefore(unittest.TestCase):
 
     def test_drive(self):
         drive = load("ht_drive", os.path.join(TESTVM, "stictest1", "drive.py"), {H.ENV: TABLE})
-        self.assertEqual(drive.HOSTS, dict(BEFORE_DRIVE, czerny=CZERNY_DRIVE, choubox=CHOUBOX_DRIVE,
+        self.assertEqual(drive.HOSTS, dict(BEFORE_DRIVE, czerny=CZERNY_DRIVE,
                                               clementi=CLEMENTI_DRIVE, bigfoot=BIGFOOT_DRIVE))
         self.assertEqual(list(drive.HOSTS), list(KNOWN))
         self.assertEqual(drive.DEFAULT_HOSTS, DEFAULTS)
@@ -351,7 +391,7 @@ class DerivedEqualsBefore(unittest.TestCase):
         # (Since 2026-11-13 a run's hosts are every enabled amd64 one; HOME's leads stay chopin and cinqcent.)
         self.assertEqual(bs2.RUN_HOSTS,
                          {h: f"m@{h}.local"
-                          for h in ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi")})
+                          for h in ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi")})
         self.assertEqual(list(dict.fromkeys(bs2.HOME.values())), ["chopin", "cinqcent"])
 
     def test_guest_slot(self):
@@ -438,10 +478,10 @@ class DerivedEqualsBefore(unittest.TestCase):
         self.assertIn("ports 2750+, at most 6 guests (others counted: 0, 2750-2759)", head[0])
 
     def test_run_all_refuses_unknown_hosts(self):
-        for h in ("nosuch", "chopin2", "cinqcentx"):   # once: chopin* and cinqcent* matched by prefix
+        for h in ("nosuch", "chopin2", "cinqcentx", "choubox"):   # once: chopin* and cinqcent* matched by prefix
             r, _ = self.run_all(h)
             self.assertEqual(r.returncode, 2, h)
-            self.assertIn(f"no such host: {h} (--host chopin, cinqcent, copland, cage, czerny, choubox, clementi or "
+            self.assertIn(f"no such host: {h} (--host chopin, cinqcent, copland, cage, czerny, clementi or "
                           "bigfoot)",
                           r.stderr)
         # Bigfoot, an arm64 host: its profile (A6) runs the host steps only, on linux-arm64's binaries
@@ -472,7 +512,7 @@ class DerivedEqualsBefore(unittest.TestCase):
 
     def test_sync_hosts_default(self):
         self.assertEqual(self.sync_hosts(), ["m@chopin.local", "m@cinqcent.local", "m@copland.local", "m@cage.local",
-                                             "m@czerny.local", "m@choubox.local", "m@clementi.local",
+                                             "m@czerny.local", "m@clementi.local",
                                              "m@bigfoot.local"])   # code only: the arm64 host gets it too
 
 
@@ -491,7 +531,7 @@ class FollowsTheTable(unittest.TestCase):
         self.assertNotIn("czerny", drive.HOSTS)
         self.assertEqual(drive.DEFAULT_HOSTS, tuple(h for h in DEFAULTS if h != "czerny"))
         self.assertEqual(H.known(H.load(self.alt.path)),
-                         ("chopin", "cinqcent", "copland", "cage", "choubox", "clementi", "bigfoot"))
+                         ("chopin", "cinqcent", "copland", "cage", "clementi", "bigfoot"))
         with mock.patch.dict(os.environ, self.alt.env()):
             self.assertIsNone(H.host_class("czerny"))
             e = {"reserve": [14, 4], "host_reserve": {"small": [8.5, 4]}}
@@ -517,7 +557,7 @@ class FollowsTheTable(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("no such host: czerny", r.stderr)
         self.assertEqual(DerivedEqualsBefore.sync_hosts(self, self.alt.env())[-3:],
-                         ["m@choubox.local", "m@clementi.local", "m@bigfoot.local"])
+                         ["m@cage.local", "m@clementi.local", "m@bigfoot.local"])
 
     def test_run_all_big_host_without_a_profile(self):
         alt = AltTable(lambda t: row_of(t, "czerny").update({"class": "big"}))

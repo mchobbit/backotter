@@ -724,5 +724,5 @@ order:
    chose: PASS 2026-12-13 (section "Real run"). The user, 2026-12-13: it
    counts as the gate's A100 run.
 7. The row in `docs/design/bs1-all.md` (53) and a memory note: done.
-   "Ready to merge" waits only for `origin/main`, whose merge into this
-   branch conflicts (2026-12-13).
+   `origin/main` merged in 2026-12-13 (six conflicts, both sides kept; holt
+   suite 1765 passed, 0 failed, 9 ignored). Ready to merge.

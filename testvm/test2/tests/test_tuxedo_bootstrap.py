@@ -1,5 +1,5 @@
-"""tuxedo-bootstrap.sh (testvm/realworld: TUXEDO OS on the Thinkpad, the
-Lenovo A100, from the rescue stick, laid out as its tux-install.sh does the
+"""tuxedo-bootstrap.sh (testvm/realworld: TUXEDO OS on the
+A100, from the rescue stick, laid out as its tux-install.sh does the
 encrypted whole-disk install: parted, LUKS2, LVM system/root ext4, rsync of
 the live system, Calamares's OEM modules) and its QEMU rehearsal: the
 arguments, the disk-serial checks (Kubuntu's, unchanged), and the
@@ -131,21 +131,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/tuxedo/TUXEDO-OS-202610191505.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOTUXTEST", iso, "/mnt/bs1-backup/backshot1/keys", "tuxtest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/t.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "t.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "t.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Safety(unittest.TestCase):
@@ -268,9 +268,9 @@ class Tabs(Base):
             self.assertIn(f, py)
 
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
 
 class LiveBoot(Base):
@@ -455,7 +455,6 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
         self.assertNotIn("mkfs.ext4", QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm tuxedo drive", "vm tuxedo-drive drive", "vm tuxedo-nodrive\n",

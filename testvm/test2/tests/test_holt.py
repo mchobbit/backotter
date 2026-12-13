@@ -719,7 +719,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 104)   # 99 (tinyhat64, kubuntu2604, pearos2611), and A6's five arm64 sources
+        self.assertEqual(len(names), 110)   # 105 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -2289,6 +2289,81 @@ class Ht1BootStateS6(unittest.TestCase):
         out = self.run_s6(0, 0, other=(f"bash -c if [ -d /run/systemd/system ]; then ... {self.SHELL_UP} ...",
                                        f"vi {self.SHELL_UP}"))
         self.assertEqual(out, (["s6", "down dbus-log"], ""))
+
+
+
+class Ht1BootStatePid1(unittest.TestCase):
+    """ht1.sh's BOOTSTATE takes systemd's branch when systemd is PID 1, not for /run/systemd/system alone:
+    KaOS's dinit makes that directory, with no systemctl there (run kaos1: "as the source's ()").  Over a
+    stand-in /proc and /run, and a PATH of stubs and the few tools BOOTSTATE calls."""
+
+    HT1 = open(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8").read()
+    TOOLS = ("awk", "cat", "grep", "readlink", "sed", "sort")
+    STUBS = {"systemctl": 'case $1 in is-system-running) echo degraded ;; --failed) echo "b.service loaded failed"; echo "a.service loaded failed" ;; esac',
+             "timeout": 'shift; exec "$@"',
+             "dinitctl": 'echo "[{+}     ] sshd (pid: 314)"; echo "[     X] hwclock"; echo "[{ }     ] late"',
+             "rc-status": '[ "$1" != -a ] || { echo "Runlevel: default"; echo " sshd [  started  ]"; echo " ntpd [  stopped  ]"; }',
+             "s6-rc": "echo dbus-log", "ps": "exit 0", "sleep": "exit 0",
+             "herd": 'printf "Started:\\n + sshd\\nStopped:\\n - x\\n"'}
+    SYSTEMD = ["degraded", "a.service", "b.service"]
+    DINIT = ["dinit", "down hwclock", "down late"]
+
+    def run_it(self, comm, exe, cmds, rundir=True):
+        """BOOTSTATE's output: PID 1's COMM and EXE (None: can't be read), the init tools CMDS there."""
+        text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            for x in ("bin", "proc/1", "run"):
+                os.makedirs(os.path.join(d, x))
+            if rundir:
+                os.makedirs(os.path.join(d, "run/systemd/system"))
+            if comm is not None:
+                with open(os.path.join(d, "proc/1/comm"), "w") as f:
+                    f.write(comm + "\n")
+            if exe is not None:
+                os.symlink(exe, os.path.join(d, "proc/1/exe"))
+            for n in self.TOOLS:
+                os.symlink(shutil.which(n), os.path.join(d, "bin", n))
+            for n in ("timeout", "ps", "sleep") + tuple(cmds):
+                with open(os.path.join(d, "bin", n), "w") as f:
+                    f.write("#!/bin/sh\n" + self.STUBS[n] + "\n")
+                os.chmod(os.path.join(d, "bin", n), 0o755)
+            text = text.replace("/proc/", f"{d}/proc/").replace("/run/systemd/", f"{d}/run/systemd/")
+            r = subprocess.run(["/bin/sh", "-c", text], capture_output=True, text=True, env={"PATH": f"{d}/bin"})
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            return r.stdout.splitlines()
+
+    def test_kaos(self):
+        # its systemd-dinit package has no systemctl; one left there would change nothing
+        for exe in ("/usr/bin/dinit", "/usr/bin/dinit (deleted)"):
+            for cmds in (("dinitctl",), ("dinitctl", "systemctl")):
+                with self.subTest(exe=exe, cmds=cmds):
+                    self.assertEqual(self.run_it("init", exe, cmds), self.DINIT)
+        self.assertEqual(self.run_it("init", None, ("dinitctl",)), self.DINIT)
+
+    def test_systemd(self):
+        # by its name, or by its executable under another one; other inits' tools beside it change nothing
+        for comm, exe in (("systemd", "/usr/lib/systemd/systemd"), ("systemd", None), ("init", "/usr/lib/systemd/systemd"),
+                          ("init", "/usr/lib/systemd/systemd (deleted)"), ("other", "/nix/store/x-systemd-258/lib/systemd/systemd")):
+            with self.subTest(comm=comm, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, ("systemctl", "dinitctl", "rc-status")), self.SYSTEMD)
+
+    def test_pid_1_that_cannot_be_told(self):
+        for comm, exe in ((None, None), ("init", None), ("init", "/usr/sbin/init")):
+            with self.subTest(comm=comm, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, ("systemctl", "dinitctl")), self.SYSTEMD)
+                self.assertEqual(self.run_it(comm, exe, ("dinitctl",)), self.DINIT)
+
+    def test_the_other_inits(self):
+        # as before: no /run/systemd/system there, and the branch is the tool's
+        for comm, exe, cmd, want in (("init", "/usr/bin/openrc-init", "rc-status", ["openrc", "down ntpd"]),
+                                     ("init", "/bin/busybox", "rc-status", ["openrc", "down ntpd"]),
+                                     ("dinit", "/usr/bin/dinit", "dinitctl", self.DINIT),
+                                     ("s6-svscan", "/usr/bin/s6-svscan", "s6-rc", ["s6", "down dbus-log"]),
+                                     ("shepherd", "/gnu/store/x-guile-3.0.9/bin/guile", "herd", ["shepherd", "down x"])):
+            with self.subTest(cmd=cmd, exe=exe):
+                self.assertEqual(self.run_it(comm, exe, (cmd,), rundir=False), want)
+        self.assertEqual(self.run_it("runit", "/usr/bin/runit", (), rundir=False), ["unknown init"])
 
 
 if __name__ == "__main__":

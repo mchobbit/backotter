@@ -195,14 +195,14 @@ to `backshot1/keys/`. Boot the laptop from the rescue stick, with the wired
 network up, then run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/puppy/puppy-bootstrap.sh <NVMe serial> \
     /mnt/bs1-backup/backshot1/puppy/TrixiePup64-Wayland-2606-261203.iso \
     /mnt/bs1-backup/backshot1/keys <host>
 ```
 
 It ends with `BKO-PUPPY-INSTALL-OK`. BackShot1 reaches the machine as
-`BS1_HOST` (default `thinkpad.local`), so pass the matching host name.
+`BS1_HOST` (default `a100.local`, the testbed's name), so pass the matching host name.
 
 ## What bko-holt and BackShot1 needed (built, not yet run on a real Puppy)
 

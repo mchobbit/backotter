@@ -1,0 +1,712 @@
+// ---- openKylin 3.0 SP1 (docs/design/openkylin.md, "bko-holt support") ----
+
+use super::{MIB, arr, efi_load_option, plan_text, put, run, s};
+use crate::json::Value;
+use crate::load::commands::{Built, Cmd};
+use crate::load::{Stage, shell_quote};
+use crate::parttable::ESP;
+use crate::parttable::build::{GptSpec, write_gpt};
+use crate::probe::{ext, fat, luks, lvm, misc};
+use crate::sys::FakeRunner;
+use crate::testutil::Tree;
+
+const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+/// The commit's checksum (the deployments' names) and the bootcsum
+/// (/boot/ostree/openkylin-BOOTCSUM), rehearsal twelve's.
+const CSUM: &str = "ad3fdfa781884d9f210df086aec21e8e16ce20f0b719307d07f2745b536ea85b";
+const BOOTCSUM: &str = "0c11417ffd99ab6cbd263d86ab2c007aeb34a1c48aeaf853463bb3c62f6453ee";
+const KV: &str = "7.0.0-4-generic";
+/// The PARTUUIDs, the LUKS2 UUID, the file systems' UUIDs (`ext::sample`'s
+/// with the first byte changed), the ESP's volume ID.
+const ESP_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250001";
+const BOOT_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250002";
+const P3_PART: &str = "0c0c0c0c-28fe-4272-915d-af240c250003";
+const LUKS_UUID: &str = "1c1c1c1c-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+const ROOT: &str = "5b111213-1415-1617-1819-1a1b1c1d1e1f";
+const BOOT: &str = "78111213-1415-1617-1819-1a1b1c1d1e1f";
+const DATA: &str = "0b111213-1415-1617-1819-1a1b1c1d1e1f";
+const BACKUP: &str = "f9111213-1415-1617-1819-1a1b1c1d1e1f";
+/// `misc::sample::swap`'s UUID.
+const SWAP: &str = "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf";
+const ESP_ID: u32 = 0xc5cd_29d5;
+/// kylin-vg's UUID, as device-mapper writes it.
+const VG: &str = "KyLnVG0000111122223333444455555a";
+/// The crypttab bs1-adopt leaves (family D), and the installer's.
+const CRYPTTAB_D: &str = "nvme0n1p3_crypt\tPARTUUID=0c0c0c0c-28fe-4272-915d-af240c250003\tnone\tluks,keyscript=/usr/local/lib/backshot1/unlock-key\n";
+
+/// A LUKS2 header as 10partition-efi's luksFormat makes it on openKylin
+/// (`-c sm4-xts-plain64 -h sha256 -s 256`, cryptsetup 2.8's argon2id): one
+/// keyslot, no token, no persistent flag, 512-byte sectors.
+fn luks2_sm4(uuid: &str) -> Vec<u8> {
+    let mut img = luks::sample::luks2(uuid, "");
+    let json = r#"{"keyslots":{"0":{"type":"luks2","key_size":32,"af":{"type":"luks1","stripes":4000,"hash":"sha256"},"area":{"type":"raw","offset":"32768","size":"258048","encryption":"sm4-xts-plain64","key_size":32},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"sm4-xts-plain64","sector_size":512}},"digests":{"0":{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":129774,"salt":"eA==","digest":"eA=="}},"config":{"json_size":"12288","keyslots_size":"16744448"}}"#;
+    for off in [0usize, 16384] {
+        let area = &mut img[off + 4096..off + 16384];
+        area.fill(0);
+        area[..json.len()].copy_from_slice(json.as_bytes());
+    }
+    img
+}
+
+/// `ext::sample`'s ext4 with LABEL and UUID's first byte FIRST.
+fn ext4(label: &str, first: u8) -> Vec<u8> {
+    let mut i = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, label);
+    i[1024 + 104] = first;
+    i
+}
+
+/// kylin-vg's metadata: one PV (the LUKS mapping), LVs root, data, backup
+/// and swap, in that order (10partition-efi's lvcreates).
+fn vg_text() -> String {
+    let lv = |name: &str, id: &str, start: u32, count: u32| {
+        format!(
+            "\n{name} {{\nid = \"{id}\"\nstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\nflags = []\ncreation_time = 1797079570\ncreation_host = \"openkylin\"\nsegment_count = 1\n\nsegment1 {{\nstart_extent = 0\nextent_count = {count}\n\ntype = \"striped\"\nstripe_count = 1\n\nstripes = [\n\"pv0\", {start}\n]\n}}\n}}\n"
+        )
+    };
+    format!(
+        "kylin-vg {{\nid = \"KyLnVG-0000-1111-2222-3333-4444-55555a\"\nseqno = 5\nformat = \"lvm2\"\nstatus = [\"RESIZEABLE\", \"READ\", \"WRITE\"]\nflags = []\nextent_size = 8192\nmax_lv = 0\nmax_pv = 0\nmetadata_copies = 0\n\nphysical_volumes {{\n\npv0 {{\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"\ndevice = \"/dev/mapper/nvme0n1p3_crypt\"\n\nstatus = [\"ALLOCATABLE\"]\nflags = []\ndev_size = 200000\npe_start = 2048\npe_count = 24\n}}\n}}\n\nlogical_volumes {{\n{}{}{}{}}}\n}}\n",
+        lv("root", "r00t00-aaaa-bbbb-cccc-dddd-eeee-ffffff", 0, 10),
+        lv("data", "d4t400-aaaa-bbbb-cccc-dddd-eeee-ffffff", 10, 6),
+        lv("backup", "b4ckup-aaaa-bbbb-cccc-dddd-eeee-ffffff", 16, 4),
+        lv("swap", "sw4p00-aaaa-bbbb-cccc-dddd-eeee-ffffff", 20, 4),
+    )
+}
+
+/// openKylin 3.0 SP1 as the bootstrap installs it on the A100 and
+/// rehearsal twelve booted it (docs/design/openkylin.md, "The installed
+/// system", "The layout on the A100", "The fstab a live session writes"),
+/// in small, after bs1-adopt (family D): GPT with the ESP (vfat `ESP`), an
+/// ext4 /boot (`SYSBOOT`) and LUKS2 sm4-xts-plain64 opened as
+/// `nvme0n1p3_crypt`, the PV of kylin-vg (root, data, backup, swap).  The
+/// root LV is ostree's physical root at /sysroot: two deployments of one
+/// commit under ostree/deploy/openkylin (.1 booted, the default), kylin's
+/// overlays in ostree/pkgs, /var the LV's top-level var; `/` the booted
+/// deployment, /etc, /usr and /var/lib kylin's overlays; /data the data LV
+/// with /home and /root bound from it; /backup noauto.  GRUB (no shim) in
+/// EFI/openkylin, /boot/loader -> loader.0 with ostree-1.conf and
+/// ostree-2.conf, kylin's ostree-aware update-initramfs, dpkg's database.
+fn openkylin_tree() -> Tree {
+    use crate::efi::GLOBAL;
+    let (c, b, k) = (CSUM, BOOTCSUM, KV);
+    let t = Tree::new("scn-openkylin3");
+    let mut img = vec![0u8; 100 * MIB];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "0c0c0c0c-0000-4000-8000-00000000d15c",
+            parts: vec![
+                (ESP, ESP_PART, 2048, 34815, 0, "EFI"),
+                (LINUX, BOOT_PART, 34816, 67583, 0, "boot"),
+                (LINUX, P3_PART, 67584, 204_766, 0, "SYSROOT"),
+            ],
+        },
+    );
+    put(&mut img, 2048, &fat::sample::fat32(32768, ESP_ID, "ESP"));
+    put(&mut img, 34816, &ext4("SYSBOOT", 0x78));
+    put(&mut img, 67584, &luks2_sm4(LUKS_UUID));
+    let pv = lvm::sample::pv_with(512, 1 << 20, &vg_text());
+    let hex = LUKS_UUID.replace('-', "");
+    t.file("/etc/os-release", crate::osrel::tests::OPENKYLIN3)
+        .file("/usr/lib/os-release", crate::osrel::tests::OPENKYLIN3)
+        .disk("nvme0n1", "259:0", &img, 512)
+        .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2048, 32768, &img)
+        .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 34816, 32768, &img)
+        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 67584, 137_183, &img)
+        .file("/sys/block/nvme0n1/device/model", "QEMU NVMe Ctrl\n")
+        .file("/sys/block/nvme0n1/nvme0n1p3/holders/dm-0", "")
+        .symlink(
+            &format!("/dev/disk/by-partuuid/{ESP_PART}"),
+            "../../nvme0n1p1",
+        )
+        .symlink(
+            &format!("/dev/disk/by-partuuid/{BOOT_PART}"),
+            "../../nvme0n1p2",
+        )
+        .symlink(
+            &format!("/dev/disk/by-partuuid/{P3_PART}"),
+            "../../nvme0n1p3",
+        )
+        .disk("dm-0", "253:0", &pv, 512)
+        .file("/sys/block/dm-0/dm/name", "nvme0n1p3_crypt\n")
+        .file(
+            "/sys/block/dm-0/dm/uuid",
+            format!("CRYPT-LUKS2-{hex}-nvme0n1p3_crypt\n"),
+        )
+        .file("/sys/block/dm-0/slaves/nvme0n1p3", "")
+        .symlink("/dev/mapper/nvme0n1p3_crypt", "../dm-0");
+    for (i, (lv, id, image)) in [
+        ("root", "r00t00", ext4("SYSROOT", 0x5b)),
+        ("data", "d4t400", ext4("DATA", 0x0b)),
+        ("backup", "b4ckup", ext4("KYLIN-BACKUP", 0xf9)),
+        ("swap", "sw4p00", misc::sample::swap(16, "SWAP")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dm = format!("dm-{}", i + 1);
+        t.disk(&dm, &format!("253:{}", i + 1), &image, 512)
+            .file(
+                &format!("/sys/block/{dm}/dm/name"),
+                format!("kylin--vg-{lv}\n"),
+            )
+            .file(
+                &format!("/sys/block/{dm}/dm/uuid"),
+                format!("LVM-{VG}{id}aaaabbbbccccddddeeeeffffff\n"),
+            )
+            .file(&format!("/sys/block/{dm}/slaves/dm-0"), "")
+            .file(&format!("/sys/block/dm-0/holders/{dm}"), "")
+            .symlink(&format!("/dev/mapper/kylin--vg-{lv}"), &format!("../{dm}"));
+    }
+    let dep = |n: u32| format!("/ostree/deploy/openkylin/deploy/{c}.{n}");
+    let ovl = format!("/root/sysroot/ostree/pkgs/ovl-{c}.1");
+    let overlay = |what: &str, sub: &str| {
+        format!(
+            "lowerdir={ovl}/{what}-ovl/{what}-upper{sub}:{ovl}/{what}-ovl/{what}-lower{sub}:/root/{what}{sub},upperdir={ovl}/{what}-ovl/{what}-tmpupper{sub},workdir={ovl}/{what}-ovl/{what}-work{sub},uuid=on"
+        )
+    };
+    let mountinfo = format!(
+        "24 1 253:1 {d1} / rw,relatime shared:1 - ext4 /dev/mapper/kylin--vg-root rw
+25 24 253:1 {d1}/usr /usr ro,relatime shared:2 - ext4 /dev/mapper/kylin--vg-root rw
+26 25 0:30 / /usr rw,relatime shared:3 - overlay overlay rw,{usr}
+27 24 253:1 / /sysroot rw,relatime shared:4 - ext4 /dev/mapper/kylin--vg-root rw
+28 24 253:1 /var /var rw,relatime shared:5 - ext4 /dev/mapper/kylin--vg-root rw
+29 28 0:31 / /var/lib rw,relatime shared:6 - overlay overlay rw,{varlib}
+30 24 0:32 / /etc rw,relatime shared:7 - overlay overlay rw,{etc}
+31 24 0:5 / /dev rw,nosuid,relatime shared:8 - devtmpfs udev rw
+32 24 253:2 / /data rw,relatime shared:9 - ext4 /dev/mapper/kylin--vg-data rw
+33 24 253:2 /home /home rw,relatime shared:10 - ext4 /dev/mapper/kylin--vg-data rw
+34 24 253:2 /root /root rw,relatime shared:11 - ext4 /dev/mapper/kylin--vg-data rw
+35 24 259:2 / /boot rw,relatime shared:12 - ext4 /dev/nvme0n1p2 rw
+36 35 259:1 / /boot/efi rw,relatime shared:13 - vfat /dev/nvme0n1p1 rw,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro
+",
+        d1 = dep(1),
+        usr = overlay("usr", ""),
+        varlib = overlay("var", "/lib"),
+        etc = overlay("etc", ""),
+    );
+    let fstab = format!(
+        "# /etc/fstab: static file system information.\n#\n# /dev/mapper/kylin--vg-root LABEL=SYSROOT\nUUID={ROOT}\t/         \text4      \trw,relatime\t0 1\n\n# /dev/nvme0n1p2 LABEL=SYSBOOT\nUUID={BOOT}\t/boot     \text4      \trw,relatime\t0 0\n\n# /dev/nvme0n1p1 LABEL=ESP\nUUID=C5CD-29D5      \t/boot/efi \tvfat      \trw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro\t0 0\n\n# /dev/mapper/kylin--vg-backup LABEL=KYLIN-BACKUP\nUUID={BACKUP}\t/backup     \text4     \tnoauto     \t0 0\n\n# /dev/mapper/kylin--vg-swap LABEL=SWAP\nUUID={SWAP}\tnone      \tswap      \tdefaults  \t0 0\n\nUUID={DATA}     \t/data     \tnone     \trw,relatime     \t0 0\n/data/home     \t/home     \tnone     \tdefaults,bind     \t0 0\n/data/root     \t/root     \tnone     \tdefaults,bind     \t0 0\n"
+    );
+    let bls = |n: u32, ser: u32, other: u32| {
+        format!(
+            "title openkylin v3.0sp1 community amd64\nversion {n}\noptions root=UUID={ROOT} rw ostree=/ostree/boot.0/openkylin/{b}/{ser}\nlinux /ostree/openkylin-{b}/vmlinuz-{k}\ninitrd /ostree/openkylin-{b}/initramfs-{k}.img\naboot {}/usr/lib/ostree-boot/aboot.img\nabootcfg {}/usr/lib/ostree-boot/aboot.cfg\n",
+            dep(other),
+            dep(other)
+        )
+    };
+    let dpkg: String = [
+        ("grub-efi-amd64", "2.12-ok5.12"),
+        ("grub-efi-amd64-bin", "2.12-ok5.12"),
+        ("grub-common", "2.12-ok5.12"),
+        ("efibootmgr", "18-ok2"),
+        ("initramfs-tools", "0.150ok3.10"),
+        ("cryptsetup", "2:2.8.4-1ok10"),
+        ("cryptsetup-bin", "2:2.8.4-1ok10"),
+        ("cryptsetup-initramfs", "2:2.8.4-1ok10"),
+        ("lvm2", "2.03.31-ok1"),
+        ("e2fsprogs", "1.47.2-ok3"),
+        ("dosfstools", "4.2-ok1"),
+        ("ostree", "2024.5-1ok22update6"),
+        ("linux-image-7.0.0-4-generic", "7.0.0-4.4"),
+    ]
+    .iter()
+    .map(|(p, v)| {
+        format!("Package: {p}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n\n")
+    })
+    .collect();
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{GLOBAL}");
+    let sysroot = |p: &str| format!("/sysroot{p}");
+    t.file("/proc/self/mountinfo", mountinfo)
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/dev/dm-4 partition 9617404 0 -2\n")
+        .file("/proc/cmdline", format!("BOOT_IMAGE=/ostree/openkylin-{b}/vmlinuz-{k} root=UUID={ROOT} rw ostree=/ostree/boot.0/openkylin/{b}/0 quiet splash loglevel=0 systemd.unified_cgroup_hierarchy=1 psi=1\n"))
+        .file("/proc/sys/kernel/osrelease", format!("{k}\n"))
+        .file("/proc/sys/kernel/hostname", "okytest\n")
+        .file("/run/ostree-booted", "")
+        .file("/etc/fstab", &fstab)
+        .file("/etc/crypttab", CRYPTTAB_D)
+        .file("/etc/ostree-release", "version=openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n")
+        .file("/etc/default/grub", "GRUB_DEFAULT=0\nGRUB_DISTRIBUTOR=`( . /etc/os-release; echo ${NAME:-openKylin} ) 2>/dev/null || echo openKylin`\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet splash loglevel=0  systemd.unified_cgroup_hierarchy=1 psi=1\"\nGRUB_DISABLE_OS_PROBER=false\n")
+        .file("/etc/initramfs-tools/initramfs.conf", "MODULES=dep\nCOMPRESS=zstd\n")
+        .file("/usr/sbin/update-initramfs", "#!/bin/sh\nif [ -e /etc/ostree-release ] && [ -d /boot/ostree ]; then\n\tBOOTDIR=\"/boot/ostree/${osname}-${bootcsum}\"\nfi\n")
+        .file("/var/lib/dpkg/status", dpkg)
+        .dir(&format!("/usr/lib/modules/{k}/kernel"))
+        .file("/usr/local/lib/backshot1/unlock-key", "#!/bin/sh\n")
+        // The physical root: the repository, both deployments with their
+        // etc, kylin's overlay layers (the installer's crypttab in
+        // etc-lower, bs1-adopt's in etc-tmpupper), the top-level var.
+        .file(&sysroot("/ostree/repo/config"), "[core]\nrepo_version=1\nmode=bare\n")
+        .file(&sysroot("/ostree/repo/objects/03/ce65e1429cd57bf8e169ef1eb52ede93040a1cc054cf160b1d1f8dafb5b3a2.file"), "x")
+        .file(&sysroot(&format!("{}/etc/fstab", dep(0))), "")
+        .file(&sysroot(&format!("{}/etc/fstab", dep(1))), "")
+        .file(&sysroot(&format!("{}/usr/etc/default/grub", dep(1))), "")
+        .file(&sysroot(&format!("{}.origin", dep(0))), "[origin]\nrefspec=openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n")
+        .file(&sysroot(&format!("{}.origin", dep(1))), "[origin]\nrefspec=openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n")
+        .file(&sysroot(&format!("/ostree/pkgs/ovl-{c}.1/etc-ovl/etc-lower/crypttab")), "nvme0n1p3_crypt PARTUUID=0c0c0c0c-28fe-4272-915d-af240c250003 none luks\n")
+        .file(&sysroot(&format!("/ostree/pkgs/ovl-{c}.1/etc-ovl/etc-tmpupper/crypttab")), CRYPTTAB_D)
+        .dir(&sysroot(&format!("/ostree/pkgs/ovl-{c}.0/etc-ovl/etc-lower")))
+        .dir(&sysroot("/ostree/deploy/openkylin/var"))
+        .dir(&sysroot("/var/log"))
+        .dir(&sysroot("/var/lib"))
+        .symlink(&sysroot("/ostree/boot.0"), "boot.0.1")
+        .symlink(&sysroot(&format!("/ostree/boot.0.1/openkylin/{b}/0")), &format!("../../../deploy/openkylin/deploy/{c}.1"))
+        .symlink(&sysroot(&format!("/ostree/boot.0.1/openkylin/{b}/1")), &format!("../../../deploy/openkylin/deploy/{c}.0"))
+        // /boot and the ESP.
+        .symlink("/boot/boot", ".")
+        .symlink("/boot/loader", "loader.0")
+        .file("/boot/loader.0/entries/ostree-1.conf", bls(1, 1, 0))
+        .file("/boot/loader.0/entries/ostree-2.conf", bls(2, 0, 1))
+        .file("/boot/loader.0/grub.cfg", "insmod blscfg\nblscfg\n")
+        .symlink("/boot/grub/grub.cfg", "../loader/grub.cfg")
+        .file("/boot/grub/x86_64-efi/normal.mod", "x")
+        .file(&format!("/boot/ostree/openkylin-{b}/vmlinuz-{k}"), vec![b'k'; 19])
+        .file(&format!("/boot/ostree/openkylin-{b}/initramfs-{k}.img"), vec![b'i'; 24])
+        .file(&format!("/boot/config-{k}"), "")
+        .file(&format!("/boot/initrd.img-{k}"), vec![b'j'; 23])
+        .file("/boot/efi/EFI/openkylin/grubx64.efi", vec![2u8; 400])
+        .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![2u8; 400])
+        .file("/sys/firmware/efi/fw_platform_size", "64\n")
+        .file(
+            &var("Boot0002"),
+            efi_load_option(
+                "openkylin",
+                1,
+                2048,
+                32768,
+                ESP_PART,
+                "\\EFI\\openkylin\\grubx64.efi",
+            ),
+        )
+        .file(&var("BootOrder"), [7u8, 0, 0, 0, 2, 0])
+        .file(&var("BootCurrent"), [6u8, 0, 0, 0, 2, 0])
+        .file(&var("SecureBoot"), [6u8, 0, 0, 0, 0]);
+    t
+}
+
+/// The dump of `openkylin_tree`.
+pub(crate) fn openkylin_dump() -> Value {
+    run(&openkylin_tree(), true, FakeRunner::default())
+}
+
+fn openkylin_plan(v: &Value, extra: &[&str]) -> Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vdb".into())],
+            ..Mapping::default()
+        },
+    )
+}
+
+fn stage(b: &Built, st: Stage) -> String {
+    b.stage(st).iter().map(Cmd::shell).collect()
+}
+
+/// The dump: supported by its ID; kylin's ostree told by /run/ostree-booted,
+/// its physical root the root LV at /sysroot; the backup tree is fstab's
+/// (/, /boot, /boot/efi, /data), `/`, /usr, /var and the binds of /data
+/// aliases; the SM4 LUKS2 container and kylin-vg; crypttab (bs1-adopt's,
+/// read through kylin's /etc overlay) resolved to p3; boot.ostree with
+/// stateroot openkylin, .1 booted, loader.0, and the ostree-aware
+/// update-initramfs.
+#[test]
+fn openkylin_dump_reads_kylins_ostree() {
+    let v = openkylin_dump();
+    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+    assert_eq!(
+        (s(&v, &["os", "id"]), s(&v, &["os", "version_id"])),
+        ("openkylin", "3.0")
+    );
+    assert_eq!(s(&v, &["firmware", "mode"]), "uefi");
+    let st = v.get("storage").unwrap();
+    assert_eq!(s(st, &["physical_root"]), "/sysroot");
+    let src: Vec<(&str, &str)> = arr(st, &["backup_sources"])
+        .iter()
+        .map(|x| {
+            (
+                x.get("path").and_then(Value::as_str).unwrap(),
+                x.get("from").and_then(Value::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        src,
+        vec![
+            ("/", "/sysroot"),
+            ("/boot", "/boot"),
+            ("/boot/efi", "/boot/efi"),
+            ("/data", "/data")
+        ]
+    );
+    let alias = |t: &str| {
+        arr(st, &["mounts"])
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+            .and_then(|m| m.get("alias_of"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    for t in ["/", "/var"] {
+        assert_eq!(alias(t).as_deref(), Some("/sysroot"), "{t}");
+    }
+    for t in ["/home", "/root"] {
+        assert_eq!(alias(t).as_deref(), Some("/data"), "{t}");
+    }
+    let p3 = st.at(&["disks", "0", "partitions", "2"]).unwrap();
+    assert_eq!(s(p3, &["content", "type"]), "crypto_LUKS");
+    assert_eq!(s(p3, &["content", "uuid"]), LUKS_UUID);
+    assert_eq!(
+        s(p3, &["content", "segments", "0", "encryption"]),
+        "sm4-xts-plain64"
+    );
+    assert!(arr(p3, &["content", "tokens"]).is_empty());
+    assert_eq!(s(st, &["crypttab", "0", "name"]), "nvme0n1p3_crypt");
+    assert_eq!(s(st, &["crypttab", "0", "resolves_to"]), "nvme0n1p3");
+    // The key field `none`: no key file.
+    assert!(st.at(&["crypttab", "0", "key_file"]).unwrap().is_null());
+    let vg = st.at(&["lvm", "volume_groups", "0"]).unwrap();
+    assert_eq!(s(vg, &["name"]), "kylin-vg");
+    let lvs: Vec<&str> = arr(vg, &["logical_volumes"])
+        .iter()
+        .map(|l| l.get("name").and_then(Value::as_str).unwrap())
+        .collect();
+    assert_eq!(lvs, ["root", "data", "backup", "swap"]);
+    let o = v.at(&["boot", "ostree"]).unwrap();
+    assert_eq!(o.get("booted"), Some(&Value::Bool(true)));
+    assert_eq!(s(o, &["stateroot"]), "openkylin");
+    assert_eq!(
+        s(o, &["booted_deployment"]),
+        format!("/ostree/deploy/openkylin/deploy/{CSUM}.1")
+    );
+    assert_eq!(s(o, &["boot_loader"]), "loader.0");
+    assert_eq!(arr(o, &["entries"]).len(), 2);
+    assert_eq!(o.get("bootupd_state"), Some(&Value::Bool(false)));
+    assert_eq!(o.get("update_initramfs_ostree"), Some(&Value::Bool(true)));
+    let bo = v.get("boot").unwrap();
+    assert_eq!(s(bo, &["initramfs", "generator"]), "prebuilt");
+    assert_eq!(
+        s(bo, &["packages", "cryptsetup-initramfs"]),
+        "2:2.8.4-1ok10"
+    );
+    let kern = arr(bo, &["kernels", "installed"]);
+    assert!(
+        kern.iter().any(|x| x.get("dir").and_then(Value::as_str)
+            == Some(format!("/boot/ostree/openkylin-{BOOTCSUM}").as_str())),
+        "{kern:?}"
+    );
+}
+
+/// load's plan: no problem; the SM4 container made again by luksFormat
+/// with the source's cipher, key size, sector size, keyslot cost and UUID
+/// (no AES anywhere, no header copy: none was kept), kylin-vg with its
+/// UUIDs, each file system with its label and UUID; fstab's tree mounted;
+/// a boot stage that remakes nothing (no chroot, no update-initramfs, no
+/// grub-install), checks the loader entries, makes the openkylin NVRAM
+/// entry and writes its log into the root LV's top-level /var, which the
+/// running system's /var is.
+#[test]
+fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
+    let v = openkylin_dump();
+    let b = openkylin_plan(&v, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    for n in [
+        "ostree with LUKS: the container is made again",
+        "ostree with LVM: the volume groups are made again",
+    ] {
+        assert!(
+            b.notes.iter().any(|x| x.starts_with(n)),
+            "{n}: {:?}",
+            b.notes
+        );
+    }
+    let asm = stage(&b, Stage::Assemble);
+    let fmt = asm
+        .lines()
+        .find(|l| l.starts_with("cryptsetup luksFormat "))
+        .unwrap_or_else(|| panic!("{asm}"));
+    for w in [
+        "--type=luks2",
+        "--cipher=sm4-xts-plain64",
+        "--key-size=256",
+        "--sector-size=512",
+        "--pbkdf=argon2id",
+        "--pbkdf-memory=1048576",
+        "--pbkdf-parallel=4",
+        "--pbkdf-force-iterations=4",
+        "--hash=sha256",
+        &format!("--uuid={LUKS_UUID}"),
+    ] {
+        assert!(fmt.split(' ').any(|x| x == w), "{w}: {fmt}");
+    }
+    assert!(fmt.ends_with(" /dev/vdb3"), "{fmt}");
+    let all = plan_text(&b);
+    assert!(!all.contains("aes"), "{all}");
+    assert!(!all.contains("luksHeaderRestore"), "{all}");
+    assert!(all.contains("nvme0n1p3_crypt"), "{all}");
+    assert!(all.contains("kylin-vg"), "{all}");
+    for (label, uuid) in [
+        ("SYSROOT", ROOT),
+        ("DATA", DATA),
+        ("KYLIN-BACKUP", BACKUP),
+        ("SYSBOOT", BOOT),
+    ] {
+        let l = all
+            .lines()
+            .find(|l| l.starts_with("mke2fs ") && l.contains(&format!(" -U {uuid} ")))
+            .unwrap_or_else(|| panic!("{label}: {all}"));
+        assert!(
+            l.contains(&format!(" -L {} ", shell_quote(label))) && l.contains(" -t ext4 "),
+            "{label}: {l}"
+        );
+    }
+    assert!(all.contains(&format!("mkswap -U {SWAP} ")), "{all}");
+    // fstab's tree: the root LV at the target, /boot, the ESP, and /data,
+    // whose fstab type `none` is no file system: mounted as the ext4 it is.
+    // /home and /root are binds of /data's directories, not mounted.
+    let m = stage(&b, Stage::Mount);
+    for l in [
+        "mount -t ext4 -o rw,relatime /dev/mapper/kylin--vg-root /mnt/bko-target\n",
+        "mount -t ext4 -o rw,relatime /dev/vdb2 /mnt/bko-target/boot\n",
+        "/dev/vdb1 /mnt/bko-target/boot/efi\n",
+        "mount -t ext4 -o rw,relatime /dev/mapper/kylin--vg-data /mnt/bko-target/data\n",
+    ] {
+        assert!(m.contains(l), "{l}: {m}");
+    }
+    assert!(
+        !m.contains("-t none")
+            && !m.contains("/mnt/bko-target/home")
+            && !m.contains("/mnt/bko-target/root\n"),
+        "{m}"
+    );
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("fstab's /data has type none on dm-2, which isn't a bind: mounted for the restore as ext4")),
+        "{:?}",
+        b.notes
+    );
+    // Boot: nothing remade, nothing run in the restored system.
+    let bt = stage(&b, Stage::Boot);
+    let run: String = bt
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for no in [
+        "chroot",
+        "update-initramfs",
+        "mkinitramfs",
+        "dracut",
+        "grub-install",
+        "update-grub",
+        "grub-mkconfig",
+        "luksAddKey",
+        "luksRemoveKey",
+        "lvm-devices",
+    ] {
+        assert!(!run.contains(no), "{no}: {bt}");
+    }
+    assert!(
+        bt.contains("t=$(readlink -f /mnt/bko-target) || exit 1; want=loader.0;"),
+        "{bt}"
+    );
+    assert!(
+        bt.contains("--label openkylin --loader '\\EFI\\openkylin\\grubx64.efi'\n"),
+        "{bt}"
+    );
+    assert!(
+        bt.contains(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n"),
+        "{bt}"
+    );
+}
+
+/// What stays refused on openKylin's ostree: a crypttab key file, a
+/// token's unlocking, an image without cryptroot; and LUKS or LVM on an
+/// ostree system whose initramfs comes with the image.
+#[test]
+fn openkylin_refusals() {
+    let v = openkylin_dump();
+    let has = |v: &Value, want: &str| {
+        let p = openkylin_plan(v, &[]).problems;
+        assert!(p.iter().any(|x| x.contains(want)), "{want}: {p:?}");
+    };
+    let with = |path: &[&str], x: Value| {
+        let mut v = v.clone();
+        let (last, parent) = path.split_last().unwrap();
+        let mut cur = &mut v;
+        for k in parent {
+            cur = match cur {
+                Value::Obj(kv) => &mut kv.iter_mut().find(|(n, _)| n == k).unwrap().1,
+                Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+                _ => panic!("{k}"),
+            };
+        }
+        match cur {
+            Value::Obj(kv) => match kv.iter_mut().find(|(n, _)| n == last) {
+                Some(e) => e.1 = x,
+                None => kv.push(((*last).to_string(), x)),
+            },
+            Value::Arr(a) => a[last.parse::<usize>().unwrap()] = x,
+            _ => panic!("{last}"),
+        }
+        v
+    };
+    has(
+        &with(
+            &["storage", "crypttab", "0", "key_file"],
+            Value::Str("/etc/keys/root.key".into()),
+        ),
+        "opens with the key file \"/etc/keys/root.key\"",
+    );
+    has(
+        &with(
+            &["storage", "crypttab", "0", "options"],
+            crate::json::parse(r#"["luks", "tpm2-device=auto"]"#).unwrap(),
+        ),
+        "has tpm2-device=auto",
+    );
+    has(
+        &with(
+            &[
+                "storage",
+                "disks",
+                "0",
+                "partitions",
+                "2",
+                "content",
+                "tokens",
+            ],
+            crate::json::parse(r#"[{"type": "systemd-tpm2", "keyslots": ["0"]}]"#).unwrap(),
+        ),
+        "has tokens (systemd-tpm2)",
+    );
+    has(
+        &with(&["boot", "packages", "cryptsetup-initramfs"], Value::Null),
+        "no cryptsetup-initramfs",
+    );
+    // The image's own initramfs (Fedora's atomic desktops), or a dump from
+    // before the field: LUKS and LVM refused as before.
+    for x in [Value::Bool(false), Value::Null] {
+        let w = with(&["boot", "ostree", "update_initramfs_ostree"], x);
+        has(&w, "ostree with LUKS isn't restored unless");
+        has(&w, "ostree with LVM isn't restored unless");
+    }
+}
+
+/// The boot stage's ostree check on openKylin's restored /boot, run: the
+/// loader.0 entries (ostree-1.conf and ostree-2.conf, with kylin's aboot
+/// lines) lead through boot.0 to both deployments, and their kernel and
+/// initramfs are in the bootcsum directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn openkylin_restored_boot_checks() {
+    let t = crate::testutil::TempDir::new("openkylin-check");
+    let root = t.path().to_str().unwrap().to_string();
+    let (c, b, k) = (CSUM, BOOTCSUM, KV);
+    let mk = |p: &str| std::fs::create_dir_all(format!("{root}/{p}")).unwrap();
+    let file = |p: &str, x: &str| {
+        let p = format!("{root}/{p}");
+        std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap();
+        std::fs::write(p, x).unwrap();
+    };
+    let link = |p: &str, to: &str| {
+        let p = format!("{root}/{p}");
+        std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, p).unwrap();
+    };
+    for n in [0, 1] {
+        mk(&format!("ostree/deploy/openkylin/deploy/{c}.{n}/etc"));
+    }
+    link("ostree/boot.0", "boot.0.1");
+    link(
+        &format!("ostree/boot.0.1/openkylin/{b}/0"),
+        &format!("../../../deploy/openkylin/deploy/{c}.1"),
+    );
+    link(
+        &format!("ostree/boot.0.1/openkylin/{b}/1"),
+        &format!("../../../deploy/openkylin/deploy/{c}.0"),
+    );
+    link("boot/loader", "loader.0");
+    for (n, ser) in [(1, 1), (2, 0)] {
+        file(
+            &format!("boot/loader.0/entries/ostree-{n}.conf"),
+            &format!(
+                "title openkylin\nversion {n}\noptions root=UUID={ROOT} rw ostree=/ostree/boot.0/openkylin/{b}/{ser}\nlinux /ostree/openkylin-{b}/vmlinuz-{k}\ninitrd /ostree/openkylin-{b}/initramfs-{k}.img\naboot /ostree/deploy/openkylin/deploy/{c}.0/usr/lib/ostree-boot/aboot.img\n"
+            ),
+        );
+    }
+    file(&format!("boot/ostree/openkylin-{b}/vmlinuz-{k}"), "k");
+    file(&format!("boot/ostree/openkylin-{b}/initramfs-{k}.img"), "i");
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            &crate::load::ostree::check_script(&root, Some("loader.0")),
+        ])
+        .output()
+        .unwrap();
+    let (o, e) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{o}{e}");
+    assert_eq!(
+        o, "ostree: 2 loader entries, each with its kernel, initramfs and deployment\n",
+        "{e}"
+    );
+    assert!(e.is_empty(), "{e}");
+}
+
+/// fstab's `none` stays the mount's type on a bind line: only a device
+/// line that isn't one is mounted as the file system the dump found.
+#[test]
+fn openkylin_fstab_none_bind_left_alone() {
+    let mut v = openkylin_dump();
+    let Some(Value::Arr(fstab)) = v.at(&["storage", "fstab"]).cloned() else {
+        panic!("no fstab")
+    };
+    let fstab: Vec<Value> = fstab
+        .into_iter()
+        .map(|mut e| {
+            if e.get("file").and_then(Value::as_str) == Some("/data") {
+                if let Value::Obj(kv) = &mut e {
+                    for (k, x) in kv.iter_mut() {
+                        if k == "options" {
+                            *x = Value::Str("rw,bind".into());
+                        }
+                    }
+                }
+            }
+            e
+        })
+        .collect();
+    if let Value::Obj(kv) = &mut v {
+        for (k, st) in kv.iter_mut() {
+            if k == "storage" {
+                if let Value::Obj(skv) = st {
+                    for (sk, x) in skv.iter_mut() {
+                        if sk == "fstab" {
+                            *x = Value::Arr(fstab.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let b = openkylin_plan(&v, &[]);
+    let m = stage(&b, Stage::Mount);
+    assert!(
+        !m.contains("-t ext4 -o rw,bind /dev/mapper/kylin--vg-data"),
+        "{m}"
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("has type none")),
+        "{:?}",
+        b.notes
+    );
+}

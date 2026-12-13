@@ -105,6 +105,47 @@ for d, _, files in os.walk(top):
         os.setxattr(p, name, v, follow_symlinks=False)
 ";
 
+/// The physical root's directory the running system's /var was bound from,
+/// from the top of the physical root ("/var" on openKylin, whose installer
+/// moves the deployment's /var to the root LV's top and binds it), when the
+/// dump's /var mount is an alias of the physical root's mount
+/// (`storage.physical_root`) and sits under that mount's own root.  None
+/// otherwise (fstab's /var, a btrfs subvolume of its own: Kinoite's), or
+/// when the path has a `.` or `..` component.
+fn running_var_in_physical_root(layout: &Layout) -> Option<String> {
+    let phys = layout.str_at(&["storage", "physical_root"])?;
+    let mounts = layout.arr(&["storage", "mounts"]);
+    let target = |t: &str| {
+        mounts
+            .iter()
+            .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+    };
+    let pm = target(phys)?;
+    let vm = target("/var")?;
+    if vm.get("alias_of").and_then(Value::as_str) != Some(phys)
+        || vm.get("devno").is_none()
+        || vm.get("devno") != pm.get("devno")
+    {
+        return None;
+    }
+    let (pr, vr) = (
+        pm.get("root").and_then(Value::as_str)?,
+        vm.get("root").and_then(Value::as_str)?,
+    );
+    let rel = if pr == "/" {
+        vr
+    } else {
+        vr.strip_prefix(pr.trim_end_matches('/'))?
+    };
+    (rel.starts_with('/')
+        && rel.len() > 1
+        && rel
+            .split('/')
+            .skip(1)
+            .all(|c| !c.is_empty() && c != "." && c != ".."))
+    .then(|| rel.to_string())
+}
+
 /// Whether any device of the layout holds a `CONTENT_TYPE` signature.
 fn any_content(layout: &Layout, ty: &str) -> bool {
     all_devices(&layout.v).any(|x| x.at(&["content", "type"]).and_then(Value::as_str) == Some(ty))
@@ -134,13 +175,26 @@ impl Builder<'_> {
         if !self.layout.uefi() {
             self.problems.push("ostree with BIOS boot isn't restored yet: bootupd's core.img is in the BIOS boot partition, which isn't copied".into());
         }
+        // LUKS and LVM: restored only where the system makes its own
+        // initramfs into ostree's bootcsum directory (openKylin's
+        // ostree-aware update-initramfs, boot.ostree.update_initramfs_ostree):
+        // its crypttab, cryptroot and LVM's config are inside that image,
+        // which comes back byte for byte with /boot and opens what the
+        // restore made with the source's UUIDs.  Elsewhere (Fedora's atomic
+        // desktops, Bazzite: the image's own dracut initramfs, rd.luks.uuid=
+        // and rd.lvm.lv= in the BLS options) it's untested, and refused.
+        let ith = o.get("update_initramfs_ostree") == Some(&Value::Bool(true));
         let crypttab = self
             .layout
             .arr(&["storage", "crypttab"])
             .iter()
             .any(|e| e.get("name").is_some());
         if any_content(self.layout, "crypto_LUKS") || crypttab {
-            self.problems.push("ostree with LUKS isn't restored yet: its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
+            if ith {
+                self.ostree_luks_problems();
+            } else {
+                self.problems.push("ostree with LUKS isn't restored unless the system makes its own initramfs under /boot/ostree (openKylin's update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
+            }
         }
         if any_content(self.layout, "LVM2_member")
             || !self
@@ -148,10 +202,14 @@ impl Builder<'_> {
                 .arr(&["storage", "lvm", "volume_groups"])
                 .is_empty()
         {
-            self.problems.push(
-                "ostree with LVM isn't restored yet: its devices file is in a deployment's etc"
-                    .into(),
-            );
+            if ith {
+                self.notes.push("ostree with LVM: the volume groups are made again with their names and UUIDs; LVM's config (and a devices file, if any) comes back as restored, in the deployments' etc and inside the initramfs, which nothing remakes".into());
+            } else {
+                self.problems.push(
+                    "ostree with LVM isn't restored unless the system makes its own initramfs under /boot/ostree (openKylin's update-initramfs): here its devices file is in a deployment's etc"
+                        .into(),
+                );
+            }
         }
         let fstab = |f: &str| {
             self.layout
@@ -170,8 +228,86 @@ impl Builder<'_> {
         }
     }
 
-    /// Where the restored system's /var is: fstab's /var, or else the
-    /// stateroot's own var, which ostree binds there at boot.
+    /// LUKS on an ostree system that makes its own initramfs (openKylin):
+    /// what the restore can't give back there, since the boot stage runs
+    /// nothing in the restored system and remakes no initramfs.  The
+    /// restored image unlocks the container load made again (its UUID,
+    /// cipher, key size and keyslot cost the source's) with initramfs-tools'
+    /// cryptroot and the crypttab inside it, by a passphrase (crypttab's
+    /// key field `none`; a keyscript such as `BackShot1`'s family D one comes
+    /// back in the image).  Refused: crypttab key files (the boot stage
+    /// adds no keyslot for them, and they're in a deployment's etc or
+    /// kylin's overlay layers, not at their path in the restored tree), a
+    /// token's keyslot (TPM2, FIDO2, PKCS#11: untested here), and an image
+    /// without cryptroot.
+    fn ostree_luks_problems(&mut self) {
+        for e in self.layout.arr(&["storage", "crypttab"]).to_vec() {
+            let name = e
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            if let Some(k) = e
+                .get("key_file")
+                .and_then(Value::as_str)
+                .filter(|k| !matches!(*k, "none" | "-" | ""))
+            {
+                self.problems.push(format!(
+                    "ostree: crypttab's {name} opens with the key file {k:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree"
+                ));
+            }
+            let opts: Vec<String> = e
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if let Some(o) = opts.iter().find(|o| {
+                ["tpm2-device", "fido2-device", "pkcs11-uri"]
+                    .iter()
+                    .any(|k| o.split('=').next() == Some(*k))
+            }) {
+                self.problems.push(format!(
+                    "ostree: crypttab's {name} has {o}; a token's unlocking on ostree is untested"
+                ));
+            }
+        }
+        for c in all_devices(&self.layout.v)
+            .filter_map(|x| x.get("content"))
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+        {
+            let types: Vec<&str> = c
+                .get("tokens")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.get("type").and_then(Value::as_str))
+                .collect();
+            if !types.is_empty() {
+                self.problems.push(format!(
+                    "ostree: the LUKS2 container {} has tokens ({}); a token's unlocking on ostree is untested",
+                    c.get("uuid").and_then(Value::as_str).unwrap_or("?"),
+                    types.join(", ")
+                ));
+            }
+        }
+        if self
+            .layout
+            .v
+            .at(&["boot", "packages", "cryptsetup-initramfs"])
+            .is_none_or(Value::is_null)
+        {
+            self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
+        }
+        self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
+    }
+
+    /// Where the restored system's /var is: fstab's /var; else the
+    /// physical root's directory the running /var was bound from
+    /// (`running_var_in_physical_root`: openKylin's top-level /var); else
+    /// the stateroot's own var, which ostree binds there at boot.
     fn ostree_var(&mut self, o: &Value) -> Option<String> {
         let t = &self.opts.target;
         if self
@@ -181,6 +317,9 @@ impl Builder<'_> {
             .any(|e| e.get("file").and_then(Value::as_str) == Some("/var"))
         {
             return Some(format!("{t}/var"));
+        }
+        if let Some(rel) = running_var_in_physical_root(self.layout) {
+            return Some(format!("{t}{rel}"));
         }
         let Some(stateroot) = o
             .get("stateroot")
@@ -390,6 +529,70 @@ mod tests {
         );
         // --no-nvram: no UEFI entries.
         assert!(!text(plan(&v, &["--no-nvram"]).stage(Stage::Boot)).contains("efibootmgr"));
+    }
+
+    /// The running /var bound from a directory of the physical root (as
+    /// openKylin's is, from the root LV's top-level var): that directory,
+    /// from the physical root's top; never one outside the physical root's
+    /// mount, through a `..`, or of a /var that isn't the physical root's
+    /// alias.
+    #[test]
+    fn running_var_bound_from_the_physical_root() {
+        let v = kinoite();
+        let ms = v
+            .at(&["storage", "mounts"])
+            .and_then(Value::as_array)
+            .unwrap();
+        let at = |t: &str| {
+            ms.iter()
+                .position(|m| m.get("target").and_then(Value::as_str) == Some(t))
+                .unwrap()
+                .to_string()
+        };
+        let (var, sysroot) = (at("/var"), at("/sysroot"));
+        let devno = ms[sysroot.parse::<usize>().unwrap()]
+            .get("devno")
+            .cloned()
+            .unwrap();
+        let bound = |root: &str| {
+            let w = with(
+                &v,
+                &["storage", "mounts", &var, "alias_of"],
+                Value::Str("/sysroot".into()),
+            );
+            let w = with(&w, &["storage", "mounts", &var, "devno"], devno.clone());
+            with(
+                &w,
+                &["storage", "mounts", &var, "root"],
+                Value::Str(root.into()),
+            )
+        };
+        let rel = |v: &Value| running_var_in_physical_root(&Layout::from_json(v.clone()).unwrap());
+        // Kinoite's own /var is a subvolume of its own: no.
+        assert_eq!(rel(&v), None);
+        assert_eq!(rel(&bound("/root/var")).as_deref(), Some("/var"));
+        assert_eq!(
+            rel(&bound("/root/ostree/deploy/default/var")).as_deref(),
+            Some("/ostree/deploy/default/var")
+        );
+        for bad in ["/root/../var", "/var", "/root", "/root/", "/root//var"] {
+            assert_eq!(rel(&bound(bad)), None, "{bad}");
+        }
+        // Without fstab's /var, the boot stage's log follows it.
+        let f: Vec<Value> = v
+            .at(&["storage", "fstab"])
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter(|e| e.get("file").and_then(Value::as_str) != Some("/var"))
+            .cloned()
+            .collect();
+        let w = with(&bound("/root/var"), &["storage", "fstab"], Value::Arr(f));
+        let bt = text(plan(&w, &[]).stage(Stage::Boot));
+        assert!(
+            bt.contains(" log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n"),
+            "{bt}"
+        );
     }
 
     /// Without fstab's /var, the log goes into the stateroot's var.

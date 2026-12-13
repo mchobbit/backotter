@@ -20,6 +20,7 @@ mod espcopies;
 mod gnomeos;
 mod mageia;
 mod openindiana;
+mod openkylin;
 mod pclinuxos;
 mod puppy;
 mod qubes;

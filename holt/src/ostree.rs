@@ -304,9 +304,23 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
         .set("prepare_root", prepare)
         .set("repo", repo)
         .set("bootupd_state", sys.is_file("/boot/bootupd-state.json"))
+        .set("update_initramfs_ostree", update_initramfs_ostree(sys))
         .set("grubenv", grubenv)
         .set("image", bootc_image(sys))
         .build()
+}
+
+/// Whether the system makes its own initramfs where ostree's loader entries
+/// boot it: an initramfs-tools `update-initramfs` that writes under
+/// /boot/ostree (openKylin's: the bootcsum directory of the booted
+/// deployment, docs/design/openkylin.md, "Family D on openKylin's ostree").
+/// The same test as bs1-luks's `lk_ostree_ith`.  Elsewhere (Fedora's atomic
+/// desktops, Bazzite) the initramfs comes with the image: false.
+pub(crate) fn update_initramfs_ostree(sys: &Sys) -> bool {
+    ["/usr/sbin/update-initramfs", "/sbin/update-initramfs"]
+        .iter()
+        .find_map(|p| sys.read(p))
+        .is_some_and(|t| t.contains("/boot/ostree"))
 }
 
 /// The booted image as `bootc status --json` names it, when bootc is there.
@@ -468,5 +482,36 @@ mod tests {
             (None, None, 2)
         );
         assert_eq!(pr(None, None), (None, None, 0));
+    }
+
+    /// openKylin's update-initramfs writes under /boot/ostree (bs1-luks's
+    /// `lk_ostree_ith`); Debian's stock one, dracut alone (Fedora's atomic
+    /// desktops) or none isn't that.
+    #[test]
+    fn update_initramfs_ostree_by_its_text() {
+        let has = |files: &[(&str, &str)]| {
+            let t = Tree::new("ostree-update-initramfs");
+            for (p, x) in files {
+                t.file(p, x);
+            }
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            (
+                update_initramfs_ostree(&s),
+                json(&s, "/sysroot").get("update_initramfs_ostree").cloned(),
+            )
+        };
+        let kylin = "#!/bin/sh\nif [ -e /etc/ostree-release ] && [ -d /boot/ostree ]; then\n\tBOOTDIR=\"/boot/ostree/${osname}-${bootcsum}\"\nfi\n";
+        let debian = "#!/bin/sh\nBOOTDIR=/boot\n";
+        assert_eq!(
+            has(&[("/usr/sbin/update-initramfs", kylin)]),
+            (true, Some(Value::Bool(true)))
+        );
+        assert!(has(&[("/sbin/update-initramfs", kylin)]).0);
+        assert_eq!(
+            has(&[("/usr/sbin/update-initramfs", debian)]),
+            (false, Some(Value::Bool(false)))
+        );
+        assert!(!has(&[("/usr/bin/dracut", "x")]).0);
+        assert!(!has(&[]).0);
     }
 }

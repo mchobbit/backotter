@@ -6399,6 +6399,36 @@ impl Builder<'_> {
         });
     }
 
+    /// The type the mount stage mounts fstab entry E (at FILE, on SRC) with:
+    /// fstab's TY, except fstab's `none` on a device that isn't a bind or
+    /// a move (openKylin's `UUID=... /data none rw,relatime`), where the
+    /// kernel has no file system "none" to mount: the file system the dump
+    /// found on SRC, said in a note.  The restored fstab is the source's,
+    /// unchanged.
+    fn fstab_none_type(&mut self, e: &Value, file: &str, src: &str, ty: String) -> String {
+        if ty != "none"
+            || s(e, "options")
+                .unwrap_or_default()
+                .split(',')
+                .any(|o| matches!(o, "bind" | "rbind" | "move"))
+        {
+            return ty;
+        }
+        let Some(found) = self
+            .layout
+            .content(src)
+            .filter(|c| s(c, "usage").as_deref() == Some("filesystem"))
+            .and_then(|c| s(c, "type"))
+            .filter(|t| t != "swap" && !t.is_empty())
+        else {
+            return ty;
+        };
+        self.notes.push(format!(
+            "fstab's {file} has type none on {src}, which isn't a bind: mounted for the restore as {found}, the file system the dump found there; fstab comes back as it was"
+        ));
+        found
+    }
+
     /// The device (kernel name) the dump's mounts show at FILE, for fstab
     /// entry E of type TY whose spec didn't resolve: the file system itself
     /// (no bind or alias: its root, or the btrfs subvolume E's `subvol=`
@@ -6571,6 +6601,7 @@ impl Builder<'_> {
                     s(e, "spec").unwrap_or_default()
                 ));
             }
+            let ty = self.fstab_none_type(e, &file, &src, ty);
             let mut opts = mount_options(&s(e, "options").unwrap_or_default());
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /

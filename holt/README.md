@@ -178,12 +178,16 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   and EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
   session on the drive, not in zram: its backup is the image's FAT and the
   ext4 holding the working directory, `src/easyos.rs`; live, or offline by
-  `dump --disk`, docs/design/easyos.md);
-- ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
-  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
+  `dump --disk`, docs/design/easyos.md), and openKylin 3.0 (3.0 SP1 checked:
+  kylin's ostree with its own overlays, on LVM inside an SM4 LUKS2
+  container; docs/design/openkylin.md);
+- ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
+  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
+  openKylin 3.0, told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
-  some of their layouts: BIOS boot, LUKS, LVM, no separate /boot, composefs
-  `verity` or `signed` ("What load does" below);
+  some of their layouts: BIOS boot, LUKS and LVM unless the system makes its
+  own initramfs under /boot/ostree (openKylin's update-initramfs), no
+  separate /boot, composefs `verity` or `signed` ("What load does" below);
 - ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
   thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
   `dump` reads the root that isn't running and the init LV through its own
@@ -434,10 +438,12 @@ hand, then `--only boot`.
   `cryptdevice=` names by its device whose source header had two keyslots
   or more.  Not written for `sd-encrypt`, a
   `cryptkey=` on a device, or with no `cryptdevice=`.
-- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
-  the booted deployment, every deployment, the loader entries and the
-  deployment each leads to, composefs's and the repository's settings,
-  bootupd's state file, grubenv's boot counting keys, and bootc's image.
+- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
+  openKylin): the booted deployment, every deployment, the loader entries
+  and the deployment each leads to, composefs's and the repository's
+  settings, bootupd's state file, whether `update-initramfs` writes under
+  /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
+  and bootc's image.
 
 ## What load does
 
@@ -472,8 +478,14 @@ Its boot stage regenerates nothing and runs no chroot: /boot, the ESP and
 initramfs and deployment are in the restored tree, makes the UEFI entries,
 writes its log with /var/log's SELinux label, and puts the atimes back
 (`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
-required fs-verity, BIOS boot, LUKS, LVM, and an fstab without `/` or
-without a separate /boot.
+required fs-verity, BIOS boot, and an fstab without `/` or without a
+separate /boot; and LUKS and LVM, except where the system makes its own
+initramfs under /boot/ostree (openKylin): there the container and the
+volume groups are made again with the source's UUIDs, cipher (SM4 too) and
+key size, and the initramfs restored as it was opens them by a passphrase,
+its crypttab and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or
+PKCS#11 token, or no cryptsetup-initramfs is still refused there
+(docs/design/openkylin.md, "bko-holt support").
 
 On illumos, the boot environments that aren't booted come back from their
 backup sources: each mounted at `/var/run/bko-be/NAME` under the target for

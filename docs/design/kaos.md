@@ -19,7 +19,11 @@ user's decision (2026-12-12): the script adds `rd.luks.uuid=luks-U` to both
 entries of `limine.conf`, its one deviation from the installer in the
 installed system. Rehearsal 6 (kaos-wt-run6, 2026-12-12) installed,
 unlocked at the typed passphrase and booted. Four checks failed, all fixed
-("Rehearsal 6", below); not rehearsed since.
+("Rehearsal 6", below). Rehearsal 7 (copland, 2026-12-12) PASSed, 43 checks.
+Rehearsal 8 (cinqcent, 2026-12-13, 79377dde: the NVMe behind a PCIe root
+port) PASSed, 45 checks, 0 FAIL; its logs are in cinqcent
+`/bkoscratch/kaos-wt/run8-logs`. The real run on x13 PASSed the same day
+("Result: x13", below).
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -399,21 +403,168 @@ SSH answered 41 s after power-on. Four checks failed:
   second adopt followed from it. `start_mdns` also names KaOS's D-Bus
   service, `dbusd`, should D-Bus not be running.
 
-## Real run (the Thinkpad)
+## HoltTest guest
 
-Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
-keys in `backshot1/keys/`. Boot the rescue stick, then run as root:
+**The exception (user, 2026-12-12).** An OS branch adds no farm guests
+(docs/os-branches.md). For KaOS the user allowed one: a `kaos` guest for
+HoltTest1, built on ONE farm host only and kept there, never put in the
+vm-store (no `vm-store publish`, no other host's copy). It is the
+installer's system as `kaos-bootstrap.sh` leaves it, booted once.
+
+**How it is built.** `GUEST_OUT=DIR kaos-bootstrap-qemu.sh TEST_IMG ISO
+WORK_DIR [PORT]`, DIR `~/backotter-work/vms/kaos` on that host. It is the
+rehearsal's install (the same `kaos-bootstrap.sh`, the same serial check:
+`BKOKAOSTEST`), with three differences:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, the serial
+  given to the device). dracut is host-only, so an NVMe install's images
+  have no `virtio_blk`, and ht1.sh boots every guest on virtio.
+  `kaos-bootstrap.sh`'s own image check then requires the virtio drivers
+  the stick's sysfs names.
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store. The limine
+  module's entry is made in the store HoltTest boots from. `hpet=off`
+  stays (see below).
+- **The boots:** rescue, as in the rehearsal; then `kaos` without the
+  drive, the passphrase typed, with the rehearsal's checks. `/tmp` is
+  checked as the installer decides it: a tmpfs only when the stick saw the
+  disk as an SSD (a virtio disk may be rotational, and then fstab has no
+  `/tmp`). No bs1-adopt, no `kaos-drive`, no `kaos-nodrive`: BackShot1
+  changes the system, and HoltTest restores the installer's.
+
+When every check passes, it reads the store back (virt-fw-vars: the entry
+`KaOS with Limine Bootloader` for `\limine\BOOTX64.EFI` on a partition,
+which is ht1.sh's `GV_ENTRY`). It then makes DIR as `DIR.part` and renames
+it. It refuses a DIR or `DIR.part` that exists. DIR holds what ht1.sh reads
+of a guest's folder:
+
+| file | what |
+|---|---|
+| `kaos.qcow2` | the installed disk after the clean power-off (`qemu-img convert`) |
+| `uefi-vars.fd` | the store, with the Limine entry (there is no EFI/BOOT fallback) |
+| `vm-run-options` | `--uefi --no-secure-boot` |
+| `id_ed25519`, `.pub` | root's login key |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+ht1.sh boots the source and the restored disk each on a copy of
+`uefi-vars.fd` (`--no-secure-boot` and a disk entry are what it needs for
+that). It types `luks-passphrase` on the keyboard through QEMU's monitor
+every 30 s from 25 s until SSH answers. It gives it to `vm-mount --key` and
+to load's `--key-file`.
+
+**Where.** ram-sizes.tsv's `kaos` row is measured, D 16 (kaos2's RAM-disk
+peak, 14.0 GiB). That is over the small hosts' 10 GiB RAM
+disks, and CLAUDE.md does not route around their ceilings, so the guest
+belongs on a big host (it was built on Cinqcent). The rescue image and the ISO are copied
+there from Copland's `~/backotter-work/kaos-wt`.
+
+**dinit's hwclock under HoltTest.** vm-run gives QEMU's HPET, so dinit's
+`hwclock` service fails on HoltTest's boots ("Rehearsal 6"). It fails on
+the source's and the restored boots alike, and ht1.sh compares the two.
+
+**bko-holt.** holt-bin's Linux build, promoted to every host (`COMMIT`
+25848b09, 2026-12-12), has KaOS (`osrel.rs`) and `KAOS_DRACUT`
+(fa55a1f0..dcb8aa99), so ht1.sh needs no `HT_HOLT`.
+
+**Result (2026-12-12, approved by the user).** The guest was built on
+cinqcent (`~/backotter-work/vms/kaos`, from 81f0214f; not in the vm-store).
+HoltTest1 run `kaos1` (holt-bin 0b642f729731) gave `RESULT: PASS`: the
+refusals and the dry run wrote nothing; partition, assemble (LUKS1),
+format, mount, restore, boot and close passed; the restored disk unlocked
+at dracut's prompt and booted alone through "KaOS with Limine Bootloader".
+fsmeta: 0 differences, 9 from the boot stage (both initramfs images,
+bko-holt's load log, `/tmp`, `/var/tmp`, `/var/log`). judge: 0 differences
+of 762 fields, 10 ignored (usage counters, XFS's allocated-inode count, the
+rebuilt initrd's size, the dumps' times). The user approved this restore
+output on 2026-12-12. Records: cinqcent `/bkoscratch/holttest1d/kaos1`.
+
+kaos1's boot-state check compared nothing ("boot state as the source's ()"):
+dinit's `rcboot.sh` makes `/run/systemd/system`, so ht1.sh's `BOOTSTATE`
+asked a `systemctl` that KaOS doesn't have, on both sides. Fixed 2026-12-13:
+systemd must be PID 1, and KaOS gets the dinit branch (8d34ec22). The rerun
+`kaos2` (cinqcent, 2026-12-13, the same holt-bin) gave `RESULT: PASS`, with
+the same fsmeta and judge figures, and its check lists `down hwclock` (QEMU's
+HPET, "Rehearsal 6") on the source and the restored system alike.
+
+## Disk and network drivers (2026-12-13)
+
+Found by tracing the x13 run on paper, before it ran. After package_removal
+the script looks in both images for the drivers of the disk and of every
+device above it, by the names the stick's sysfs gives. x13's NVMe is behind a
+PCIe root port, whose driver `pcieport` is the module `pcieportdrv`: built in,
+but with no `.ko` and no line in `modules.builtin`. The check would have
+stopped the run with the disk erased and no `limine.conf`, NVRAM entry or
+SSH. The earlier rehearsals had the NVMe directly on the root bus.
+
+- A name for which KaOS's kernel has neither a `.ko` nor a `modules.builtin`
+  line is dropped and printed, as bko-holt's `mkinitrd_rh.rs` does. The disk's
+  own driver and its controller's are never dropped: without them the run
+  stops, as it does when no driver is left. A module that exists but isn't in
+  an image still stops it.
+- The same list is worked out before the erase against `root-image.sqfs`'s
+  kernel (`dm_crypt` and `xfs` too), and so is the driver of every network
+  interface that has a device and a carrier (x13's is `cdc_ncm`, a USB
+  adapter). One that is missing stops the run with the disk untouched.
+- The NVMe rehearsal puts the disk behind a `pcie-root-port`, at the same PCI
+  address in every boot, and checks that `bootstrap.log` says `pcieportdrv`
+  was dropped. Rehearsal 8 (2026-12-13) PASSed with this change.
+
+## Real run (a named testbed: x13)
+
+The testbed is the one the user names; `x13.conf` (on `main`) has its serial
+and drive label. `kaos-bootstrap.sh` and the ISO go in `backshot1/kaos/` and
+the keys in `backshot1/keys/` on `bs1-x13`, partition 4 (ext4) of x13's own
+rescue stick. Boot that stick, then run as root, detached, so that a dropped
+SSH session doesn't stop it:
 
 ```
-mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
-    /mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys a100
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-x13 /mnt/bs1-backup
+rm -f /run/kaos-bootstrap.log /run/kaos-bootstrap.exit
+setsid -f sh -c 'd=/mnt/bs1-backup/backshot1
+    bash $d/kaos/kaos-bootstrap.sh 214532A60C34 $d/kaos/KaOS-2026.11-x86_64.iso $d/keys x13
+    echo $? >/run/kaos-bootstrap.exit' </dev/null >/run/kaos-bootstrap.log 2>&1
 ```
 
-`S7XMNF0Y787118` is `a100.conf`'s `INTERNAL_SERIAL`. The run ends with
-`BKO-KAOS-INSTALL-OK`. Every boot is attended (below), so this run goes first
-in a series of restore tests.
+It is done when `/run/kaos-bootstrap.exit` exists: it must say 0, and the log
+must have the line `BKO-KAOS-INSTALL-OK`. Then, BootNext to the new entry, so
+that the firmware doesn't start the stick again:
+
+```
+n=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} KaOS with Limine Bootloader.*/\1/p')
+echo "$n"                      # exactly one number
+efibootmgr -n "$n" && umount /mnt/bs1-backup && systemctl reboot
+```
+
+Someone at the machine types the passphrase (`keys/disk-passphrase`'s; it is
+written nowhere else) at dracut's prompt. Every boot is attended (below), so
+this run goes first in a series of restore tests.
+
+### Result: x13, 2026-12-13, PASS
+
+The user ruled on 2026-12-13 that this run counts as the gate's "A100 run"
+(docs/os-branches.md): KaOS needs no run on the A100 before it merges.
+
+Run `kaos-20261213-162117` (attended; the user typed the passphrase at three
+boots). The bootstrap was 79377dde, the driver og1's 17ddf4b1 (its bs1-*
+staged again from 9ef16a87 for `verify`), bko-holt 0b642f729731,
+rustic-bko 0.12.0+backotter.8.
+
+- Install: about 5.5 min from the stick. `pcieportdrv` was met and dropped,
+  as foreseen; the host-only image and cdc_ncm (a USB adapter) worked.
+- Phase 1: 295868 files, 9.6 GiB, 3.5 GiB in the repository on Bigfoot's
+  REST server; `check --read-data` passed. The first run of a network
+  repository through phase 1, plan, phase 2 and verify.
+- Phase 2: `bko-holt load` wiped and rebuilt the disk (the restore stage 88 s),
+  `rustic-bko diff` 0 differences, RESULT: PASS.
+- verify on the first boot: RESULT: PASS. 312157 files compared, 0 missing,
+  2 added and 19 changed, none unexpected; booted from the restored ESP's
+  entry; the package list is the same. One check was n/a (failed services:
+  the baseline was taken by a driver that didn't ask dinit); by hand,
+  `dinitctl list` was the same before and after, all 41 services up.
+- The stick must be in a laptop port: on a USB hub it dropped off the bus for
+  10 s before the install, and the live system lost its root.
+- Records: Bigfoot `~/backotter-work/backshot1-runs/214532A60C34/`, the
+  restore's in `~/backotter-work/kaos-tools/x13-restore`.
 
 ## BackShot1 and bko-holt on KaOS
 
@@ -513,12 +664,19 @@ system):
   XFS on the drive, but took KaOS's PID 1 (`init`, a link to dinit) for
   sysvinit until rehearsal 6 (above).
 
+Settled on the installed x13 system (2026-12-13):
+
+- os-release: `VERSION="2026"`, `PRETTY_NAME="KaOS (2026)"`, `BUILD_ID=rolling`,
+  no `VERSION_ID` (the scenario's copy differs in the fields bko-holt
+  doesn't match on).
+- The hook script is as described above: `dracut -f --no-hostonly-cmdline
+  --omit "systemd ..."` for the main image, `--no-hostonly` added for the
+  fallback, for the one `KERNEL_VERSION` written in it.
+- The dump names dracut as the generator and limine as the loader.
+
 Still open:
 
-- Rehearsal 7, with rehearsal 6's fixes (above), then the real run.
-- The guest's own os-release (the unit test's copy is the filesystem
-  package's, not read from an installed system) and the installed hook
-  script's text. Both are checked when the rehearsal first runs.
-- Whether the dump names dracut or mkinitcpio as the generator. Both lead
-  to the same remake.
-- **docs/design/bs1-all.md:** KaOS would be a new row after 40 (EasyOS).
+- **Unattended unlock.** bs1-luks's family R (dracut without systemd) writes
+  `rd.luks.key=` through GRUB only, so KaOS is family A. A Limine path would
+  make it unattended; the user decides.
+- A dump with no BootCurrent doesn't identify Limine, and load refuses it.

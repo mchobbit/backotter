@@ -541,6 +541,9 @@ this run goes first in a series of restore tests.
 
 ### Result: x13, 2026-12-13, PASS
 
+The user ruled on 2026-12-13 that this run counts as the gate's "A100 run"
+(docs/os-branches.md): KaOS needs no run on the A100 before it merges.
+
 Run `kaos-20261213-162117` (attended; the user typed the passphrase at three
 boots). The bootstrap was 79377dde, the driver og1's 17ddf4b1 (its bs1-*
 staged again from 9ef16a87 for `verify`), bko-holt 0b642f729731,

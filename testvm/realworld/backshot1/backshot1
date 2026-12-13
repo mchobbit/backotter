@@ -19,7 +19,9 @@
 #                                 run bs1-adopt on the machine, over the old login
 #   backshot1 unlock              how this boot opened the LUKS volumes: UNLOCK=drive...
 #   backshot1 preflight           check everything phase1 needs; changes nothing
-#   backshot1 phase1              back up the running system; prints RUN=...
+#   backshot1 phase1 [--detach]   back up the running system; prints RUN=...
+#                                 --detach: apart from the SSH session, polled,
+#                                 past a dropped connection
 #   backshot1 list                the backups on the drive, and how each last restored
 #   backshot1 to-stick [--no-drive]
 #                                 reboot the machine into the rescue stick, once,
@@ -47,10 +49,12 @@
 #
 # Hands-free (README.md, "The hands-free cycle"):
 #
-#   backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
+#   backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 #                                 COUNT rounds of to-stick, plan, phase2, reboot,
 #                                 wait-host, verify: WIPES the internal disk each
-#                                 round; stops at the first failure
+#                                 round; stops at the first failure.  --phase1
+#                                 in place of NAME: a new backup first (phase1
+#                                 --detach), which the rounds restore
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
@@ -117,20 +121,31 @@ fi
 # (openSUSE Aeon and MicroOS: /mnt is on the read-only root; "mkdir: cannot
 # create directory '/mnt/bs1-backup': Read-only file system", 2026-11-23).
 # No single quote in it: run_on_drive passes it to the stick inside a pair.
-DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q xfs 2>/dev/null; mount LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# The Linux lane's drive is XFS, and mounted as XFS by name: BusyBox's
+# mount (EasyOS) guesses a type from the partition's first bytes, and the
+# A100's drive, a hybrid ISO whose fourth partition is mybig512's XFS, came
+# up as iso9660, read-only, with the ISO's files (2026-12-12).
+DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q xfs 2>/dev/null; mount -t xfs LABEL=$BACKUP_LABEL \$d || exit 1; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted
 # at /mnt/bs1-backup.  POSIX sh, the same rule on quotes; fsck's words go to
 # stderr, as stage reads d from stdout.
-HBASH=bash PY3=python3 SUDO='sudo -n' RUNDIR=/run/backotter
+# PY3 with -B: python run here, outside bs1-common's PYTHONDONTWRITEBYTECODE,
+# must not cache bytecode into the machine it checks either (Puppy, 2026-12-12:
+# the stdlib's __pycache__ landed in the save layer, and verify counted it).
+HBASH=bash PY3='python3 -B' SUDO='sudo -n' RUNDIR=/run/backotter
 if [[ -n $BSD ]]; then
     lane=/dev/ufs/$BACKUP_LABEL
     DRIVE="d=\$(mount -p | while read -r s m _; do [ \"\$s\" != $lane ] || { echo \"\$m\"; break; }; done); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d || exit 1; fsck -p -t ufs $lane >&2 || { echo \"backshot1: fsck -p $lane failed: is the lane drive plugged in? if it is, fsck_ufs -y it by hand\" >&2; exit 1; }; mount -t ufs $lane \$d || exit 1; fi"
     # bash by its full path: pkg's on the installed system; on the stick the
     # tool root's on the drive (run_on_drive).
-    HBASH=/usr/local/bin/bash PY3=/usr/local/bin/python3 SUDO=mdo RUNDIR=/var/run/backotter
+    HBASH=/usr/local/bin/bash PY3='/usr/local/bin/python3 -B' SUDO=mdo RUNDIR=/var/run/backotter
 fi
+# After DRIVE, before running a staged script: the drive holds backshot1/,
+# else a clear error, not sh's "No such file or directory" (127).  Not for
+# stage, which makes it.  The same rule on quotes.
+STAGED="[ -d \"\$d/backshot1\" ] || { echo \"backshot1: LABEL=$BACKUP_LABEL is mounted at \$d, but holds no backshot1/: the wrong file system (\$(findmnt -nro FSTYPE -M \"\$d\" 2>/dev/null || echo ?)), or nothing staged yet (backshot1 stage)\" >&2; exit 1; }"
 
 # lane_guard WHERE: FreeBSD: D3's guard, by the controller's own conf, before
 # DRIVE's fsck and mount touch the disk that has the lane drive's label.
@@ -142,13 +157,13 @@ lane_guard() {
 # run_on_drive SCRIPT ARGS...: on the installed system or the stick, whichever is up.
 run_on_drive() {
     local script=$1; shift
-    local cmd="$DRIVE; exec $HBASH \"\$d/backshot1/$script\" $*"
+    local cmd="$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/$script\" $*"
     if [[ -n $BSD ]]; then
         if on_host true 2>/dev/null </dev/null; then lane_guard host; on_host "$cmd"; return; fi
         lane_guard rescue
         # The tool root, whole, before its bash runs (bs1-tools-check says
         # what is wrong, and that `tools` on the installed system mends it).
-        cmd="$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\" || exit 3; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
+        cmd="$DRIVE; $STAGED; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\" || exit 3; t=\$d/backshot1/freebsd/tools/usr/local; export LD_LIBRARY_PATH=\$t/lib; exec \$t/bin/bash \"\$d/backshot1/$script\" $*"
         on_rescue "mdo sh -c '$cmd'"
         return
     fi
@@ -182,6 +197,38 @@ net_sweeps() {
     n=$(( 1 << (24 - len) ))
     c=$(( c & ~(n - 1) ))
     for ((i = 0; i < n; i++)); do echo "$a.$b.$((c + i))"; done
+}
+# controller_os: find-rescue's tools as the controller has them: the user's
+# Mac, or Linux (Bigfoot, linux-og).  macOS's ping: -W is milliseconds and -t
+# the timeout in seconds.  Linux's (iputils, BusyBox): -W is seconds (700 was
+# 700 s an address) and -t the TTL, so -W 1 and the deadline -w 1 there.
+# Linux's arp (net-tools) is in /usr/sbin, off a user's PATH on Debian.
+controller_os() {
+    PING=(ping -c 1 -W 700 -t 1)
+    if [[ $(uname -s) == Linux ]]; then
+        PING=(ping -c 1 -W 1 -w 1)
+        PATH=$PATH:/usr/sbin:/sbin
+    fi
+}
+# neigh_table: the controller's ARP cache as "ADDRESS MAC" lines, the MAC in
+# lower case with two digits an octet (macOS's arp prints 00:e0:... as
+# 0:e0:...); incomplete and failed entries left out.  arp -an, macOS's
+# "? (ADDR) at MAC on en0 ifscope [ethernet]" or net-tools' "? (ADDR) at MAC
+# [ether] on enp1s0"; without arp, iproute2's "ADDR dev enp1s0 lladdr MAC STALE".
+neigh_table() {
+    if command -v arp >/dev/null; then
+        arp -an | awk '$3 == "at" { gsub(/[()]/, "", $2); print $2, $4 }'
+    else
+        ip -4 neigh show | awk '{ for (i = 2; i < NF; i++) if ($i == "lladdr") { print $1, $(i + 1); break } }'
+    fi | awk '{
+        if (split(tolower($2), o, ":") != 6) next
+        m = ""
+        for (i = 1; i <= 6; i++) {
+            if (o[i] !~ /^[0-9a-f][0-9a-f]?$/) next
+            m = m (i > 1 ? ":" : "") (length(o[i]) == 1 ? "0" : "") o[i]
+        }
+        print $1, m
+    }'
 }
 
 # wait_for WHAT SECONDS HINT COMMAND...: retry COMMAND until it succeeds; when
@@ -218,12 +265,14 @@ stage_tree() {
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
     cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
+    cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
     cp "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "$t/keys/"
     chmod 755 "$t"/bs1-* "$t"/bin/*
     chmod 600 "$t/keys/ssh_host_ed25519_key"
+    if [[ -s $KEYS/rest-password ]]; then (umask 077; cat "$KEYS/rest-password" >"$t/keys/rest-password"); fi
     if [[ -d $tools/freebsd ]]; then
         mkdir -p "$t/freebsd"
         for x in "$tools"/freebsd/*; do
@@ -253,9 +302,23 @@ tar_tree() {
     COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
 rescue_up() { "$0" find-rescue </dev/null; }
+# The REST login's password for a network repository (README.md, "Network
+# repository"): KEYS/rest-password, staged as the drive's keys/rest-password
+# (mode 600) whenever the controller has it, so a run backed up to the
+# network restores whatever the conf says later.  The conf's BACKUP_REPO
+# needs it.
+rest_password_check() {
+    [[ -z ${BACKUP_REPO:-} || -s $KEYS/rest-password ]] ||
+        die "$conf sets BACKUP_REPO=$BACKUP_REPO, and the REST login's password isn't in $KEYS/rest-password"
+    # Printable ASCII alone (tr on the raw bytes, as d028b7e2's passphrase
+    # check: grep would split a line at a NUL), as the login takes it.
+    [[ ! -s $KEYS/rest-password || $(LC_ALL=C tr -d ' -~' <"$KEYS/rest-password" | wc -c | tr -d ' ') == 0 ]] ||
+        die "$KEYS/rest-password has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): it must be printf '%s' PASSWORD, printable ASCII"
+}
 
 case ${1:-} in
 stage)
+    rest_password_check
     if [[ ${2:-} == --rescue ]]; then
         # FreeBSD: no installed system yet, so through the stick, as root by
         # mdo, behind the guard (D3).
@@ -290,11 +353,18 @@ stage)
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
     scp -q "${OPTS[@]}" "$KEYS/id_ed25519.pub" "root@$HOST:$d/backshot1/keys/authorized_keys"
     scp -q "${OPTS[@]}" "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "root@$HOST:$d/backshot1/keys/"
+    # The REST login's password, made 600 before a byte is in it; over
+    # SSH's stdin, never an argument.
+    if [[ -s $KEYS/rest-password ]]; then
+        on_host "umask 077 && cat >'$d/backshot1/keys/rest-password' && chmod 600 '$d/backshot1/keys/rest-password'" <"$KEYS/rest-password" ||
+            die "can't stage the REST login's password"
+    fi
     # The LUKS key too, where it's there already: systemd-cryptsetup warns of
     # one anyone can read.
     on_host "chmod 755 '$d'/backshot1/bs1-* '$d'/backshot1/bin/*; chmod 600 '$d'/backshot1/keys/ssh_host_ed25519_key; [ ! -e '$d/backshot1/keys/disk-passphrase' ] || chmod 600 '$d/backshot1/keys/disk-passphrase'; '$d/backshot1/bin/bko-holt' --version; '$d/backshot1/bin/rustic-bko' --version; ls -la '$d/backshot1'"
@@ -302,7 +372,7 @@ stage)
 adopt)
     old_login_if_new
     lane_guard host
-    on_host "$DRIVE; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
+    on_host "$DRIVE; $STAGED; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 tools)
     [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
@@ -333,15 +403,49 @@ format-lane)
     ;;
 unlock)
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --unlock"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --unlock"
     ;;
 phase1)
+    case ${2:-} in
+    '')
+        lane_guard host
+        on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\""
+        exit
+        ;;
+    --detach) [[ $# -eq 2 ]] || die "usage: backshot1 phase1 [--detach]" ;;
+    *) die "usage: backshot1 phase1 [--detach]" ;;
+    esac
+    # Detached (GF3): bs1-backup --detach starts phase 1 apart from the SSH
+    # session, then this polls its exit file, as phase2 does the restore's,
+    # so a dropped connection or a suspended controller doesn't stop it.
+    # Bounded, so a machine that hangs doesn't keep a cycle waiting for ever.
+    limit=${BS1_PHASE1_LIMIT:-300}    # minutes
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_PHASE1_LIMIT is minutes, not \"$limit\""
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\""
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --detach" </dev/null ||
+        die "phase 1 didn't start (above)"
+    end=$(( $(date +%s) + limit * 60 ))
+    status='' misses=0
+    until [[ -n $status ]]; do
+        sleep 20
+        # The remote side always succeeds, so a failure here is ssh's.
+        if out=$(on_host "cat $RUNDIR/phase1.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
+            status=$out misses=0
+        elif (( ++misses >= 30 )); then
+            die "$HOST stopped answering (30 tries, 10 min) during phase 1; it may still be running there: $RUNDIR/phase1.out"
+        fi
+        [[ -n $status || $(date +%s) -lt $end ]] || die "no phase1.exit from $HOST within $limit min (BS1_PHASE1_LIMIT); it may still be running there: $RUNDIR/phase1.out"
+    done
+    [[ $status =~ ^[0-9]+$ ]] || die "$RUNDIR/phase1.exit says \"$status\""
+    # Its last lines, UNLOCK= and RUN= among them once it passed.
+    tail=$(on_host "tail -n 30 $RUNDIR/phase1.out" </dev/null) || die "can't read $RUNDIR/phase1.out on $HOST (phase 1 exited $status)"
+    printf '%s\n' "$tail"
+    [[ $status -ne 0 ]] || grep -q '^RUN=' <<<"$tail" || die "phase 1 passed, but the end of $RUNDIR/phase1.out has no RUN= line"
+    exit "$status"
     ;;
 preflight)
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\" --preflight"
     ;;
 to-stick)
     case ${2:-} in
@@ -385,7 +489,7 @@ to-stick)
     [[ -z $BSD ]] || on_host "$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\"" </dev/null ||
         die "not booting the stick: its tool root isn't ready (above): backshot1 tools"
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
     sleep 30
     wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
     ;;
@@ -405,22 +509,24 @@ release-drive)
     fi
     ;;
 find-rescue)
-    command -v arp >/dev/null || die "needs arp"
+    controller_os
+    command -v ping >/dev/null || die "needs ping (on Linux: iputils-ping)"
+    command -v arp >/dev/null || command -v ip >/dev/null || die "needs arp (on Linux: net-tools) or ip (iproute2)"
     # Only an address that passes the checks below is ever written here.
     rm -f "$STATE/rescue-ip"
     net=$(net_cidr)
     while read -r prefix; do
-        for i in $(seq 1 254); do ping -c 1 -W 700 -t 1 "$prefix.$i" >/dev/null 2>&1 & done
+        for i in $(seq 1 254); do "${PING[@]}" "$prefix.$i" >/dev/null 2>&1 & done
         wait
     done < <(net_sweeps "$net")
     # Every address ARP has for each MAC: stale entries for the same MAC stay in
-    # the cache.  macOS's arp prints 00:e0:... as 0:e0:...
+    # the cache.
+    table=$(neigh_table)
     ips=()
     for m in "${MACS[@]}"; do
-        short=$(sed -E 's/(^|:)0([0-9a-f])/\1\2/g' <<<"$m")
         while read -r a; do
             if [[ -n $a && " ${ips[*]-} " != *" $a "* ]]; then ips+=("$a"); fi
-        done < <(arp -an | awk -v m="$m" -v s=" $short " 'index($0, m) || index($0, s) { gsub(/[()]/, "", $2); print $2 }')
+        done < <(awk -v m="$m" '$2 == m { print $1 }' <<<"$table")
     done
     [[ ${#ips[@]} -gt 0 ]] || die "no answer from the laptop's wired adapters on $net (swept: $(net_sweeps "$net" | sed 's/$/.0\/24/' | paste -sd ' ' -))"
     # Only the stick passes these.
@@ -501,7 +607,7 @@ wait-host)
     on_host 'cat /proc/sys/kernel/hostname; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; if command -v efibootmgr >/dev/null; then efibootmgr | head -n 1; fi' </dev/null
     ;;
 cycle)
-    usage="usage: backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]..."
+    usage="usage: backshot1 cycle NAME|--phase1 COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]..."
     name=${2:?$usage}
     count=${3:?$usage}
     shift 3
@@ -517,7 +623,16 @@ cycle)
     [[ $erase == "$INTERNAL_SERIAL" ]] || die "cycle wipes the internal disk each round: name it, --erase-serial $INTERNAL_SERIAL"
     [[ $count =~ ^[1-9][0-9]*$ ]] || die "COUNT must be a positive integer, not \"$count\""
     host_up || die "the installed system ($HOST) doesn't answer: the cycle starts from it"
-    run=$(resolve_run "$name")
+    if [[ $name == --phase1 ]]; then
+        # A new backup first, detached (phase1 --detach), and the rounds
+        # restore that run.  The refusals below then read its baseline.
+        echo "--- phase 1"
+        "$0" phase1 --detach </dev/null | tee "$STATE/cycle-phase1.out" || die "phase 1 failed: no cycle"
+        run=$(sed -n 's/^RUN=//p' "$STATE/cycle-phase1.out" | tail -n 1)
+        [[ -n $run ]] || die "phase 1 named no run: no cycle"
+    else
+        run=$(resolve_run "$name")
+    fi
     # Refuse, before anything changes, what needs a person each round.
     info=$(on_host "$HBASH -s" <<EOF
 $DRIVE
@@ -578,13 +693,13 @@ verify)
     run=$(resolve_run "${2:?usage: backshot1 verify NAME}")
     echo "backup: $run"
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
     ;;
 check-boot)
     run=$(resolve_run "${2:?usage: backshot1 check-boot NAME}")
     echo "backup: $run"
     lane_guard host
-    on_host "$DRIVE; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
+    on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
 reboot-other)
     # SteamOS's own tool (docs/design/steamos.md, Decision 7): it sets
@@ -601,7 +716,7 @@ reboot-other)
     "$0" wait-host
     ;;
 *)
-    sed -n '2,58p' "$0"
+    sed -n '2,62p' "$0"
     exit 2
     ;;
 esac

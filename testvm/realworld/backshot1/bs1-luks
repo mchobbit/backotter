@@ -85,12 +85,25 @@
 #      USB modules and the drive's file system.  The images are remade
 #      (booster build, as the restore does) and checked before
 #      refind_linux.conf names the preinit (below, "Family P").
+#   R  dracut without systemd, under an init that isn't systemd (Gentoo's
+#      OpenRC, Void's runit), booted by GRUB whose menu grub-mkconfig writes
+#      from /etc/default/grub (not its BLS entries): dracut's crypt module
+#      takes rd.luks.key=PATH:LABEL=LABEL and rd.luks.key.tout=WAIT from
+#      GRUB_CMDLINE_LINUX, which a block of BackShot1's at the end of
+#      /etc/default/grub adds to; then grub-mkconfig, and every linux line
+#      of the menu is checked.  BackShot1's dracut module (LK_KS_MOD) adds a
+#      pre-mount hook, bs1-unlock-key --dracut-done, that marks each volume
+#      drive or typed in /run/backshot1-unlock (below, "Family R").  A
+#      volume OpenRC's dmcrypt opens after the initramfs with a key file of
+#      its own on / (/etc/conf.d/dmcrypt's key=) is own; any other late one
+#      is attended.
 #   Z  ZFSBootMenu, with ZFS native encryption and no LUKS: a load-key.d hook
 #      (bs1-unlock-key --zfs) and a boot-sel.d hook on the ESP, which
 #      zbm.hookroot= in VMLINUZ.EFI's embedded command line names (below,
 #      "Family Z").  ZFS encryption without ZFSBootMenu changes nothing and
 #      writes no record, as before: attended.
-#   A  attended: anything else (non-systemd dracut, mkinitfs, ostree), and
+#   A  attended: anything else (non-systemd dracut under systemd or without
+#      GRUB's /etc/default/grub, mkinitfs, ostree), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
 #      Nothing changes; the record says why.
@@ -185,6 +198,13 @@ LK_GB_ENTRIES=/boot/loader/entries
 LK_GB_KCMDLINE=/etc/kernel/cmdline
 LK_GRUBENV=/boot/grub2/grubenv
 LK_DRACUT_MAIN=/etc/dracut.conf
+# Family R: GRUB's menu, where grub-mkconfig writes it (the first that
+# exists), and OpenRC's dmcrypt configuration (its own late volumes).
+LK_GRUB_CFGS="/boot/grub/grub.cfg /boot/grub2/grub.cfg"
+LK_DMCRYPT=/etc/conf.d/dmcrypt
+LK_R_MKCONFIG=
+LK_R_CFG=
+LK_R_WHY=
 LK_GB=no
 LK_GB_UUIDS=
 
@@ -1384,6 +1404,131 @@ lk_ks_hook() {
         "$UNLOCK_KEY $1"
 }
 
+# Family R: dracut without systemd (gentoo-finish.md GF6b; the contingency
+# of docs/design/bs1-luks-unattended.md).  Its crypt module reads no key
+# field but a key file's from crypttab (none for a typed volume), and takes
+# the command line's rd.luks.key=PATH:DEV: its udev rule probes DEV for
+# PATH as each block device appears (probe-keydev, which writes
+# /tmp/luks.keys), and cryptroot-ask, before it asks, reads the key from
+# there, retrying once a second rd.luks.key.tout times (dracut's
+# modules.d/*crypt: parse-keydev.sh, parse-crypt.sh, cryptroot-ask.sh).  A
+# key that doesn't fit, or no drive by then: it asks, as before.  GRUB
+# gives the command line: GRUB_CMDLINE_LINUX in /etc/default/grub, which
+# grub-mkconfig writes into each linux line of the menu.  OpenRC has no
+# journal to tell how a volume opened, so BackShot1's dracut module adds a
+# pre-mount hook (after every volume the initramfs opens is open):
+# bs1-unlock-key --dracut-done marks NAME drive when dracut found the key
+# on the drive (/tmp/luks.keys) and that key opens the volume, else typed.
+# The restore: bko-holt load remakes the initramfs from the restored
+# drop-in and module, and the restored /etc/default/grub and menu keep
+# rd.luks.key.
+
+# lk_r_grub: GRUB whose menu grub-mkconfig writes from /etc/default/grub:
+# sets LK_R_MKCONFIG and LK_R_CFG; else LK_R_WHY says why not, and false.
+lk_r_grub() {
+    local c v
+    LK_R_MKCONFIG='' LK_R_CFG='' LK_R_WHY=''
+    if [[ ! -f $LK_GRUB_DEFAULT ]]; then
+        LK_R_WHY="no $LK_GRUB_DEFAULT, where bs1-adopt would give dracut rd.luks.key"
+        return 1
+    fi
+    v=$(set +eu; . "$LK_GRUB_DEFAULT" >/dev/null 2>&1; echo "${GRUB_ENABLE_BLSCFG:-}")
+    if [[ $v == true ]]; then
+        LK_R_WHY="GRUB's BLS entries (GRUB_ENABLE_BLSCFG=true) carry command lines of their own, which bs1-adopt doesn't give rd.luks.key"
+        return 1
+    fi
+    for c in grub-mkconfig grub2-mkconfig; do
+        command -v "$c" >/dev/null && { LK_R_MKCONFIG=$c; break; }
+    done
+    [[ -n $LK_R_MKCONFIG ]] || { LK_R_WHY="no grub-mkconfig to write $LK_GRUB_DEFAULT's command line into GRUB's menu"; return 1; }
+    for c in $LK_GRUB_CFGS; do
+        [[ -f $c ]] && { LK_R_CFG=$c; break; }
+    done
+    [[ -n $LK_R_CFG ]] || { LK_R_WHY="no GRUB menu (${LK_GRUB_CFGS// / or }) for grub-mkconfig to write"; return 1; }
+}
+
+# lk_r_block: BackShot1's lines at the end of /etc/default/grub.
+lk_r_block() {
+    printf '%s\n' "# BackShot1 (bs1-adopt): dracut's crypt module reads the LUKS key from the" \
+        "# backup drive (rd.luks.key), trying for $LUKS_WAIT s before it asks." \
+        "# TESTBED ONLY; bs1-adopt --luks-off takes it out." \
+        "GRUB_CMDLINE_LINUX=\"\${GRUB_CMDLINE_LINUX:+\$GRUB_CMDLINE_LINUX }rd.luks.key=$LK_KEYSPEC rd.luks.key.tout=$LUKS_WAIT\""
+}
+
+# lk_r_base: /etc/default/grub as it was before adopt (its saved original).
+lk_r_base() {
+    local o
+    o=$(lk_orig_name "$LK_GRUB_DEFAULT")
+    if [[ -f $o ]]; then cat "$o"; else cat "$LK_GRUB_DEFAULT"; fi
+}
+
+# lk_r_own_key: an rd.luks.key= that isn't BackShot1's, on this boot's
+# command line or in /etc/default/grub as it was: printed, and true.
+lk_r_own_key() {
+    local w
+    for w in $(cat "$LK_CMDLINE") $(lk_r_base | grep -v '^[[:space:]]*#' | tr -s '"'"'"'"' ' '); do
+        case $w in
+        rd.luks.key=$LK_KEYSPEC | rd.luks.key.tout=*) ;;
+        rd.luks.key=* | GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# lk_r_cfg_check: every linux line of GRUB's menu has BackShot1's
+# rd.luks.key (and there is one).
+lk_r_cfg_check() {
+    awk -v k="rd.luks.key=$LK_KEYSPEC" '
+        $1 ~ /^linux(16|efi)?$/ { n++; if (index($0 " ", " " k " ") == 0) { bad++; print "  " $0 } }
+        END { exit !(n > 0 && bad == 0) }' "$LK_R_CFG" || {
+        lk_err "$LK_R_CFG has a linux line without rd.luks.key=$LK_KEYSPEC, or none"
+        return 1
+    }
+}
+
+# lk_r_mkconfig: GRUB's menu written again from /etc/default/grub.
+lk_r_mkconfig() {
+    lk_say "writing GRUB's menu ($LK_R_MKCONFIG -o $LK_R_CFG)"
+    "$LK_R_MKCONFIG" -o "$LK_R_CFG"
+}
+
+# lk_dmcrypt_own NAME: OpenRC's dmcrypt opens NAME (target=NAME in
+# /etc/conf.d/dmcrypt) with a key file of its own on the root file system
+# (key='PATH', or PATH:reg; not gpg's or a removable device's, which ask or
+# wait), that is there.
+lk_dmcrypt_own() {
+    local k
+    [[ $init == openrc && -f $LK_DMCRYPT ]] || return 1
+    k=$(awk -v n="$1" '
+        { sub(/^[[:space:]]+/, "") }
+        /^#/ { next }
+        /^(target|swap)=/ { v = substr($0, index($0, "=") + 1); gsub(/["'"'"']/, "", v); t = v; next }
+        /^key=/ && t == n { v = substr($0, index($0, "=") + 1); gsub(/["'"'"']/, "", v); k = v }
+        END { print k }' "$LK_DMCRYPT")
+    k=${k%:reg}
+    [[ $k == /* && $k != *:* && -s $k ]]
+}
+
+# lk_r_setup: LK_KS_MOD's module-setup.sh for family R.
+lk_r_setup() {
+    cat <<EOF
+#!/bin/bash
+# BackShot1 (bs1-adopt), family R: after dracut's crypt module opened the
+# volumes (rd.luks.key on GRUB's command line), a pre-mount hook marks in
+# /run/backshot1-unlock whether the backup drive's key opened each.
+# TESTBED ONLY; bs1-adopt --luks-off removes this module.
+check() { return 255; }
+depends() { echo crypt; return 0; }
+install() {
+    inst_simple $LUKS_REC
+    inst_script $UNLOCK_KEY
+    inst_multiple mount umount modprobe sleep cat mkdir rmdir rm
+    inst_multiple -o cryptsetup blkid
+    inst_hook pre-mount 95 "\$moddir/backshot1-unlock-done.sh"
+}
+EOF
+}
+
 # lk_grub_luks VOLS: GRUB with /boot inside LUKS (bs1-common,
 # grub_luks_boot) asks for that volume's passphrase before Linux, and
 # nothing adopt writes reaches GRUB: the whole install is attended, however
@@ -1769,7 +1914,7 @@ lk_sysupdate() {
 # luks_adopt: the step itself.  False, having changed nothing, if it can't.
 luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
-    local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f
+    local vol_list=() own_list=() edits_tab=() edits_ini=() edits_bls=() unhandled=() early hooks='' files='' cd cdname fix re f own
     local xl_vols=() xl_files=() xl_dir='' xl_kind xl_rest xl_o i e n why
     if [[ ${BS1_LUKS:-yes} == no ]]; then lk_say "skipped (BS1_LUKS=no)"; return 0; fi
     disk=$(internal_disk) || { lk_err "no single disk has serial $INTERNAL_SERIAL"; return 1; }
@@ -1841,7 +1986,10 @@ luks_adopt() {
             if lk_sdbootutil && findmnt --fstab -no OPTIONS / 2>/dev/null | tr ',' '\n' | grep -qx ro; then
                 family=A reason="sdbootutil on a transactional system (/ read-only in fstab): bs1-adopt doesn't remake its snapshots' initrds"
             elif lk_dracut_systemd; then family=S
-            else family=A reason="dracut without its systemd module (rd.luks.key needs the command line)"
+            elif [[ $init == systemd ]]; then family=A reason="dracut without its systemd module (rd.luks.key needs the command line)"
+            elif ! lk_r_grub; then family=A reason="dracut without its systemd module, and $LK_R_WHY"
+            elif own=$(lk_r_own_key); then family=A reason="dracut without its systemd module, and $own of its own on the command line, which bs1-adopt doesn't replace"
+            else family=R
             fi
             ;;
         initramfs-tools) family=D ;;
@@ -1951,7 +2099,8 @@ luks_adopt() {
         # encrypt, Alpine's mkinitfs) a key file built into the initramfs.
         if [[ -n $line && $kf == yes && $k != none && $k != - && $k != "$LK_KEYSPEC" ]] ||
            [[ -n $line && ($o == *tpm2-device=* || $o == *fido2-device=* || $o == *pkcs11-uri=*) ]] ||
-           { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; }; then
+           { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; } ||
+           { [[ $family:$early == R:no ]] && lk_dmcrypt_own "$name"; }; then
             own_list+=("$name:$uuid")
             continue
         fi
@@ -1973,6 +2122,7 @@ luks_adopt() {
             ;;
         S:*) how=S ;;
         B:yes) how=B ;;
+        R:yes) how=R ;;
         P:yes)
             why=$(lk_p_volume "$uuid" "$name")
             case $why in
@@ -1994,6 +2144,8 @@ luks_adopt() {
                 elif ! lk_on_root "$UNLOCK_KEY"; then unhandled+=("$name is opened by cryptdisks after the initramfs, but $UNLOCK_KEY isn't on the root file system")
                 else how=D
                 fi
+            elif [[ $family == R && -f $LK_DMCRYPT ]] && grep -Eq "^[[:space:]]*(target|swap)=[\"']?$name[\"']?[[:space:]]*\$" "$LK_DMCRYPT"; then
+                unhandled+=("$name is opened after the initramfs by OpenRC's dmcrypt, without a key file of its own on / ($LK_DMCRYPT)")
             else unhandled+=("$name is opened after the initramfs, without systemd")
             fi
             ;;
@@ -2137,6 +2289,22 @@ luks_adopt() {
         return 1
     fi
 
+    # R: /etc/default/grub's block, then the images, then GRUB's menu.
+    if [[ $family == R ]]; then
+        lk_put "$LK_GRUB_DEFAULT" 644 "$(lk_r_base)
+$(lk_r_block)" || return 1
+        if [[ $LK_CHANGED -eq 0 ]] && lk_r_cfg_check >/dev/null 2>&1; then
+            lk_say "unchanged; the initramfs isn't remade"
+            return 0
+        fi
+        if lk_remake_checked "$family" "$gen" && lk_r_mkconfig && lk_r_cfg_check; then
+            return 0
+        fi
+        lk_err "putting everything back"
+        luks_off
+        return 1
+    fi
+
     if [[ $LK_CHANGED -eq 0 ]]; then
         # B: unless an earlier sync didn't take (the boot entries lack it).
         if [[ $family != B || ${#edits_bls[@]} -eq 0 ]] || lk_bls_check "${edits_bls[@]}" >/dev/null 2>&1; then
@@ -2201,7 +2369,7 @@ lk_files() {
     # there, so its add_drivers stays as it was and a rerun doesn't remake it.
     mods=$(lk_modules "${3:-}") drivers=$(lk_modules)
     case $1 in
-    D | E) lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1 ;;
+    D | E | R) lk_put "$UNLOCK_KEY" 755 "$(cat "$here/bs1-unlock-key")" || return 1 ;;
     esac
     case $1:$2 in
     S:dracut)
@@ -2217,6 +2385,16 @@ add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"}" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-keystore.sh" 755 "$(lk_ks_hook --keystore "before the zfs module's 90-zfs-load-key.sh opens it, the drive's key as systemd-cryptsetup's key file for it")" || return 1
             lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-keystore-done.sh" 755 "$(lk_ks_hook --keystore-done "after 90-zfs-load-key.sh, whether that key opened it; the key taken away")" || return 1
         fi
+        ;;
+    R:dracut)
+        lk_put "$LK_DRACUT_CONF" 644 "# BackShot1 (bs1-adopt): what reading the LUKS key from the backup drive takes,
+# and BackShot1's module, which marks how each volume opened.
+# TESTBED ONLY; bs1-adopt --luks-off removes it.
+add_drivers+=\" ${drivers% } \"
+filesystems+=\" ${3:-ext4} \"
+add_dracutmodules+=\" ${LK_KS_MOD#[0-9][0-9]} \"" || return 1
+        lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/module-setup.sh" 755 "$(lk_r_setup)" || return 1
+        lk_put "$LK_DRACUT_MODS/$LK_KS_MOD/backshot1-unlock-done.sh" 755 "$(lk_ks_hook --dracut-done "after dracut's crypt module opened the volumes, whether the drive's key opened each")" || return 1
         ;;
     S:mkinitcpio)
         local m q=
@@ -2323,6 +2501,7 @@ lk_check() {
         # A volume cryptdisks opens late reads the keyscript from /.
         D:*) [[ -z ${LK_EARLY_D:-} ]] || want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
         E:*) want=(hooks/bs1key "${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
+        R:*) want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}") ;;
         esac
         [[ $family == S && -n ${LK_KEYSTORE:-} ]] && want=("${UNLOCK_KEY#/}" "${LUKS_REC#/}")
         for v in "${want[@]}"; do
@@ -2336,6 +2515,14 @@ lk_check() {
             done
             grep -Eq '(^|/)systemd-cryptsetup$' <<<"$list" || { lk_err "$img has no systemd-cryptsetup"; bad=1; }
             lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null || { lk_err "$img has no systemd in it"; bad=1; }
+        fi
+        # R: BackShot1's pre-mount hook, and dracut's crypt module without
+        # systemd's (whose systemd-cryptsetup reads crypttab instead).
+        if [[ $family == R ]]; then
+            grep -Eq '(^|/)hooks/pre-mount/95-backshot1-unlock-done\.sh$' <<<"$list" || { lk_err "$img has no pre-mount hook 95-backshot1-unlock-done.sh"; bad=1; }
+            v=$(lk_dracut_modules "$img" 2>/dev/null)
+            grep -x crypt <<<"$v" >/dev/null || { lk_err "$img has no crypt module"; bad=1; }
+            ! grep -x systemd <<<"$v" >/dev/null || { lk_err "$img has systemd in it: family S's, not R's"; bad=1; }
         fi
         if [[ $family == S && -n ${LK_EARLY_S:-} ]]; then
             [[ $gen != dracut ]] || lk_dracut_modules "$img" 2>/dev/null | grep -x systemd >/dev/null ||
@@ -3424,8 +3611,9 @@ hooks=$(lk_q "$hdir")" || return 1
 
 # luks_off: everything luks_adopt wrote, put back, and the initramfs remade.
 luks_off() {
-    local o f gen changed=0 zhooks='' zesp failed=0
+    local o f gen changed=0 zhooks='' zesp failed=0 fam
     gen=$(lk_generator)
+    fam=$(lk_rec_field family) || fam=
     # Family Z: the ESP's hook root, and no initramfs to remake (ZFSBootMenu's
     # image comes back from orig/ like any other file).  Only on that ESP,
     # mounted where adopt found it: else nothing changes.
@@ -3486,6 +3674,10 @@ luks_off() {
     elif [[ $changed -eq 1 ]]; then
         if [[ $gen == prebuilt ]]; then lk_say "writing the boot entries again (moss boot sync)"; else lk_say "remaking the initramfs ($gen)"; fi
         lk_remake "$gen" || { lk_err "remaking the initramfs failed: run it by hand before rebooting"; return 1; }
+        # R: GRUB's menu without rd.luks.key.
+        if [[ $fam == R ]]; then
+            lk_r_grub && lk_r_mkconfig || { lk_err "writing GRUB's menu failed: run ${LK_R_MKCONFIG:-grub-mkconfig} by hand before rebooting"; return 1; }
+        fi
     else
         lk_say "nothing to put back"
     fi

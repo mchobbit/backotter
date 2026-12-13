@@ -17,7 +17,7 @@ copied from Chopin, and the finished guest shipped to Chopin for its vm-store pu
       both; exit 0 only when all are equal.  --dry-run: say what would be copied.
   rebuild-on build GUEST --reserve D M [--host H] [--dir DIR] [--testvm PATH] [--tag TAG] [--no-wait]
       the host: H, else the one pick-host --reserve D M chooses among the table's default amd64
-      build hosts (role build: not choubox); then inputs (as above), and on the host
+      build hosts (role build); then inputs (as above), and on the host
       rebuild-one.sh from a fixed copy of testvm/ in DIR (default /bkoscratch/rebuild, so the
       guest lands in DIR/vms/GUEST), under that host's cmp-run.sh with GUEST=D%M (D GiB of RAM
       disk, M of memory; WEAR_TAG rebuild:TAG), detached.  The copy is the host's synced

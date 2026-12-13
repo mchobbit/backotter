@@ -61,8 +61,8 @@ host_of() {
     local tag=$1 repick=$2 f=$STATE/$1.host h=""
     if [[ $repick != 1 && -s $f ]]; then read -r h <"$f"; fi
     if [[ -z $h ]]; then
-        # The build hosts alone (the table's build role): choubox, say, is a
-        # default host but no build host, and pick-host's own default would take it.
+        # The build hosts alone (the table's build role): a default host need not be
+        # a build host (choubox wasn't), and pick-host's own default would take it.
         local b
         b=$(python3 -I -B "$HOSTS_PY" names --default --role build --arch amd64 | paste -sd, -)
         [[ -n $b ]] || { echo "holt-warm: no default amd64 build host in the table" >&2; return 1; }

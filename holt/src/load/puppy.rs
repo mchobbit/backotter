@@ -338,6 +338,11 @@ impl Builder<'_> {
         if save_path(p).is_none() {
             self.problems.push("Puppy: the dump has no save folder load can name (its path), so its work/ can't be restored empty".into());
         }
+        // Dump refuses it (no_shim); a dump without that refusal (an older
+        // bko-holt's, which only warned) is refused here all the same.
+        if part(p, "esp").is_some() && p.at(&["esp", "shim"]) != Some(&Value::Bool(true)) {
+            self.problems.push(format!("Puppy: the dump says the source's ESP had no {SHIM} (FrugalPup's shim, which the NVRAM entry \"{NVRAM_LABEL}\" boots): restored, it would get no NVRAM entry and boot nothing"));
+        }
         if self.opts.no_nvram || self.opts.removable {
             self.notes.push(format!("Puppy: no NVRAM entry is made (--no-nvram or --removable): the restored disk boots by {FALLBACK} only where the source's ESP had it"));
         }
@@ -384,8 +389,7 @@ impl Builder<'_> {
             return Vec::new();
         }
         if !w.shim {
-            self.notes.push(format!("Puppy: the source's ESP had no {SHIM}, so no NVRAM entry is made for it"));
-            return Vec::new();
+            return Vec::new(); // puppy_problems refuses it
         }
         let Some(dev) = part(p, "esp").and_then(|x| s(x, "device")) else {
             return Vec::new();

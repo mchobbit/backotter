@@ -333,6 +333,81 @@ fn dracut_one_image_keeps_modules_and_resume() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here
+/// one that writes the image under its umask 077) leaves IMAGE 0600, and
+/// the image gets back the mode and owner it had (0644 and this user's);
+/// with no image before, dracut's mode stays; dracut's failure is the
+/// script's, and then nothing is put back.  Everything else is
+/// `DRACUT_ONE_IMAGE`'s, which this script holds whole.
+#[test]
+fn dracut_one_image_keeps_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let inner = DRACUT_ONE_IMAGE
+        .strip_prefix("k=$1; i=$2; ")
+        .and_then(|r| r.strip_suffix("exit \"$s\""))
+        .unwrap();
+    assert!(DRACUT_ONE_IMAGE_KEEP_MODE.contains(inner));
+    let t = crate::testutil::TempDir::new("dracut-one-mode");
+    let (r, k) = (t.path().join("root"), "6.18.63-gentoo-dist-bin");
+    std::fs::create_dir_all(&r).unwrap();
+    let boot = t.path().join("boot");
+    std::fs::create_dir_all(&boot).unwrap();
+    let img = boot.join(format!("initramfs-{k}.img"));
+    std::fs::write(&img, "old").unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dracut = "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo new > \"$i\"\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", dracut.to_string()),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    let with =
+        |i: &std::path::Path| format!("set -- {k} {}; {DRACUT_ONE_IMAGE_KEEP_MODE}", i.display());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n");
+    assert_eq!(mode(&img), 0o644);
+    let (me, was) = (
+        std::fs::metadata(&boot).unwrap(),
+        std::fs::metadata(&img).unwrap(),
+    );
+    assert_eq!((was.uid(), was.gid()), (me.uid(), me.gid()));
+    // A 0640 image stays 0640.
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        run_script(&with(&img), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&img), 0o640);
+    // No image before: dracut's 0600.
+    let new = boot.join("initramfs-new.img");
+    assert!(
+        run_script(&with(&new), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&new), 0o600);
+    // dracut fails: its status, and the image (its own now) as it left it.
+    let failing =
+        "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo half > \"$i\"; exit 3\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", failing.to_string()),
+        ],
+    );
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
 /// `DRACUT_REBUILD_RESUME`: a drop-in adds the resume module while
 /// dracut-rebuild runs when a host-only image had it (a fallback's
 /// doesn't count), and is removed after; one already there stays.
@@ -2694,6 +2769,51 @@ fn plain_dm_crypt_swap_with_a_random_key_is_left_to_crypttab() {
         "{:?}",
         b.problems
     );
+}
+
+/// OpenRC's dmcrypt (Gentoo, Alpine) `swap=crypt-swap` with no `key=`, as
+/// the stock /etc/conf.d/dmcrypt's swap example has it: dmcrypt opens it
+/// with its default options `-c aes -h sha1 -d /dev/urandom`, so it is
+/// the random-key plain swap above, made at every boot by the restored
+/// dmcrypt.  Options of its own naming a random key file are too; ones
+/// naming none (a passphrase at every boot) stay a Problem.
+#[test]
+fn dmcrypt_keyless_swap_is_a_random_key_plain_swap() {
+    let layout = |opts: &str| {
+        sample::bios_mbr()
+            .replace(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": null"#,
+            )
+            .replace(
+                r#""dm_devices": []"#,
+                r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1999634432, "slaves": ["vda2"], "holders": [],
+                        "content": {"type": "swap", "usage": "other", "uuid": "de0ff632-a412-4f03-bc76-41b6f2566ced", "label": null, "version": "1"},
+                        "dm": {"dm_name": "crypt-swap", "dm_uuid": "CRYPT-PLAIN-crypt-swap", "mapper_path": "/dev/mapper/crypt-swap", "target": "crypt", "crypt_type": "PLAIN"}}]"#,
+            )
+            .replace(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "/dev/mapper/crypt-swap", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "dm-0"}"#,
+            )
+            .replace(
+                r#""crypttab": null"#,
+                &format!(r#""crypttab": null, "dmcrypt": {{"entries": [{{"name": "crypt-swap", "type": "swap", "device": "/dev/vda2", "key_file": null, "key_path": null, "key_mode": null, "key_present": null, "header": null, "loop_file": null, "remdev": null, "cryptsetup_options": {opts}, "options": ["swap"], "resolves_to": "vda2"}}], "other_lines": []}}"#),
+            )
+    };
+    let j = layout("null");
+    assert!(j.contains("\"dmcrypt\": {") && j.contains("CRYPT-PLAIN-crypt-swap"));
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let all: String = b.stages.iter().map(|(_, c)| text(c)).collect();
+    assert!(!all.contains("cryptsetup") && !all.contains("mkswap"), "{all}");
+    assert!(b.notes.iter().any(|n| n
+        == "dm-0 (crypt-swap): plain dm-crypt that /etc/conf.d/dmcrypt makes at every boot with a random key from /dev/urandom (swap): nothing is made on vda2 but the partition (its ends zeroed, as every new partition's); the restored system's /etc/conf.d/dmcrypt makes it at its first boot"), "{:?}", b.notes);
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512 --key-file=/dev/random""#), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("random key from /dev/random (swap)")), "{:?}", b.notes);
+    // Options of its own with no key file: a passphrase, not a random key.
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512""#), &[]);
+    assert!(b.problems.iter().any(|p| p == "dm-0: vda2 doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"), "{:?}", b.problems);
 }
 
 /// LUKS1, as Guix's installer makes it (Guix's cryptsetup is built
@@ -5706,6 +5826,34 @@ fn vg_text() {
     // A writable LV without the flag: no lvchange.
     let cl = closers(&vg);
     assert!(!cl.iter().any(|c| c.contains("lvchange")), "{cl:?}");
+    // Tags (Nobara's read-only nobara_reserve has one): the group's and
+    // the LV's are in the metadata, vgcfgrestore's to put back, the
+    // read-only LV's too; none where there are none, and close does what
+    // it did without them.
+    assert!(!t.contains("tags"), "{t}");
+    let tagged = crate::json::parse(
+        &ro_skip
+            .compact()
+            .replacen("\"flags\":[],", "\"flags\":[],\"tags\":[\"site.lab\"],", 1)
+            .replacen(
+                "\"flags\":[\"ACTIVATION_SKIP\"],",
+                "\"flags\":[\"ACTIVATION_SKIP\"],\"tags\":[\"nobara.rollback.reserve\",\"b\"],",
+                1,
+            ),
+    )
+    .unwrap();
+    let tt = vg_metadata(&tagged).unwrap();
+    assert!(
+        tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
+        "{tt}"
+    );
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert_eq!(
+        tt.replace("\ttags = [\"site.lab\"]\n", "")
+            .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
+        rt
+    );
+    assert_eq!(closers(&tagged), closers(&ro_skip));
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its
@@ -6733,4 +6881,164 @@ fn a_luks_key_test_acts_only_on_its_two_answers() {
         assert_eq!((st, out.as_str()), (Some(i32::from(code)), ""), "{code}");
         assert!(err.contains(&format!("on /dev/vdb3: exit {code}")), "{err}");
     }
+}
+
+/// LUKS2's persistent flags map to `cryptsetup open`'s options, with
+/// --persistent first; none gives none; one bko-holt doesn't know (or
+/// dm-integrity's no-journal, or not a string) is an error naming it.
+#[test]
+fn luks2_persistent_flags_map_to_open_options() {
+    let c = |j: &str| crate::json::parse(j).unwrap();
+    let all: Vec<&str> = LUKS2_PERSISTENT_FLAGS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        all,
+        [
+            "allow-discards",
+            "same-cpu-crypt",
+            "submit-from-crypt-cpus",
+            "no-read-workqueue",
+            "no-write-workqueue",
+            "high_priority"
+        ]
+    );
+    assert_eq!(
+        luks2_persistent_options(&c(r#"{"config_flags":["allow-discards"]}"#)).unwrap(),
+        ["--persistent", "--allow-discards"]
+    );
+    assert_eq!(
+        luks2_persistent_options(&c(
+            r#"{"config_flags":["allow-discards","same-cpu-crypt","submit-from-crypt-cpus","no-read-workqueue","no-write-workqueue","high_priority","allow-discards"]}"#
+        ))
+        .unwrap(),
+        [
+            "--persistent",
+            "--allow-discards",
+            "--perf-same_cpu_crypt",
+            "--perf-submit_from_crypt_cpus",
+            "--perf-no_read_workqueue",
+            "--perf-no_write_workqueue",
+            "--perf-high_priority"
+        ]
+    );
+    for none in [r#"{"config_flags":[]}"#, r#"{"config_flags":null}"#, "{}"] {
+        assert!(luks2_persistent_options(&c(none)).unwrap().is_empty(), "{none}");
+    }
+    let e = luks2_persistent_options(&c(r#"{"config_flags":["allow-discards","no-journal","inline",7]}"#))
+        .unwrap_err();
+    assert!(
+        e.starts_with(r#"persistent flags "no-journal", "inline", 7 bko-holt can't set (it sets allow-discards, "#),
+        "{e}"
+    );
+    assert!(luks2_persistent_options(&c(r#"{"config_flags":"allow-discards"}"#)).is_err());
+}
+
+/// A LUKS2 source whose header has persistent flags (alma1: Anaconda's
+/// allow-discards) gets them back by `open --persistent` right after
+/// luksFormat, with a why; one with none keeps the plain open; a flag
+/// bko-holt can't set is refused with no luksFormat; LUKS1 has none.
+#[test]
+fn luks2_open_gives_back_persistent_flags() {
+    let all = |b: &Built| {
+        [Stage::Partition, Stage::Assemble, Stage::Format]
+            .iter()
+            .map(|st| text(b.stage(*st)))
+            .collect::<String>()
+    };
+    let luks = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/elementary8-luks/src.json"
+    ))
+    .unwrap();
+    assert_eq!(luks.matches(r#""config_flags": []"#).count(), 1);
+    let plain = built_from(&luks, &[]);
+    assert!(plain.problems.is_empty(), "{:?}", plain.problems);
+    let asm = text(plain.stage(Stage::Assemble));
+    let open: Vec<&str> = asm.lines().filter(|l| l.starts_with("cryptsetup open ")).collect();
+    assert_eq!(open.len(), 1, "{asm}");
+    assert!(!open[0].contains("--persistent"), "{asm}");
+    assert!(!asm.contains("persistent flags"), "{asm}");
+    // No read-back of the flags after a flagless open.
+    assert!(
+        plain.stage(Stage::Assemble).iter().all(|c| c.check.is_none()),
+        "{asm}"
+    );
+
+    let j = luks.replace(r#""config_flags": []"#, r#""config_flags": ["allow-discards"]"#);
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let asm2 = text(b.stage(Stage::Assemble));
+    let open2: Vec<&str> = asm2.lines().filter(|l| l.starts_with("cryptsetup open ")).collect();
+    assert_eq!(
+        open2,
+        [open[0].replacen("cryptsetup open ", "cryptsetup open --persistent --allow-discards ", 1)],
+        "{asm2}"
+    );
+    assert!(asm2.contains("persistent flags (allow-discards)"), "{asm2}");
+    // Right after it, the header read back: its config.flags exactly the
+    // source's (cryptsetup's open exits 0 when it can't write them).
+    let dev = open2[0].rsplit(' ').nth(1).unwrap();
+    let after = &asm2[asm2.find(open2[0]).unwrap() + open2[0].len() + 1..];
+    assert!(
+        after.starts_with(&format!(
+            "# LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent\n\
+             # check: {dev}'s LUKS2 header has exactly the source's persistent flags (allow-discards) (read back by bko-holt's own probe)\n"
+        )),
+        "{asm2}"
+    );
+    let checks: Vec<_> = b
+        .stage(Stage::Assemble)
+        .iter()
+        .filter_map(|c| c.check.as_ref())
+        .collect();
+    assert_eq!(
+        checks,
+        [&(
+            dev.to_string(),
+            crate::load::readback::luks2_flags_want(&crate::json::parse(r#"["allow-discards"]"#).unwrap())
+        )]
+    );
+    // Nothing else changes: the same commands with the open's line (and
+    // its why) and the read-back apart.
+    let strip = |t: &str| {
+        t.lines()
+            .filter(|l| {
+                !l.starts_with("cryptsetup open ")
+                    && !l.contains("persistent flags")
+                    && !l.contains("make the flags persistent")
+            })
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(&asm), strip(&asm2));
+    // The reopen of later stages (--only) never writes the header again.
+    assert!(
+        !b.open.iter().any(|c| c.shell().contains("--persistent")),
+        "{:?}",
+        b.open
+    );
+
+    let j = luks.replace(r#""config_flags": []"#, r#""config_flags": ["allow-discards", "no-journal"]"#);
+    let b = built_from(&j, &[]);
+    assert!(
+        b.problems.iter().any(|p| p.contains(r#"its header's persistent flag "no-journal" bko-holt can't set"#)),
+        "{:?}",
+        b.problems
+    );
+    assert!(!all(&b).contains("cryptsetup luksFormat"), "{}", all(&b));
+
+    // LUKS1: no persistent flags, whatever the dump says.
+    let guix = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/guix15-luks/src.json"
+    ))
+    .unwrap();
+    let before = text(built_from(&guix, &[]).stage(Stage::Assemble));
+    let j = guix.replace(
+        r#""type": "crypto_LUKS","#,
+        r#""type": "crypto_LUKS", "config_flags": ["allow-discards", "bogus"],"#,
+    );
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty() || before.is_empty(), "{:?}", b.problems);
+    assert_eq!(text(b.stage(Stage::Assemble)), before);
+    assert!(before.contains("cryptsetup open "), "{before}");
 }

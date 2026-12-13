@@ -14,6 +14,9 @@ main, and the two dump bugs K1 found in K2 fixed and proven on the guest; K4
 built and proven on the guest ("What K4 found"), K5 ("What K5 found"); K6 built
 and passing on two hosts ("What K6 found"). K7-K10 approved 2026-12-03 and paused
 until 2026-12-07; K11 waits for the user.
+Status 2026-12-12: K7 run and passing, both guests on two hosts, and
+restic-bko's compare on `kdelinux-luks` run ("What K7 found"); K8 done the same
+day ("What K8 did"): `kdelinux` is a HoltTest2 source and a GuestTest2 guest.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -724,8 +727,8 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 | K4 | Guest tools: vm-mount's mode and vm-chroot's composed view, `Linux.sysupdate`, pkgset/fingerprint, `K-uki` with `KERNELS_MAX["K-uki"]`, compare.py's tree; tests. **Built 2026-12-03**: "What K4 found" | 0.75 d |
 | K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*). **Built 2026-12-03**: "What K5 found" | 0.5 d |
 | K6 | SticTest1 `kdelinux`, both archivers, two hosts, 0 FAIL | 0.4 d |
-| K7 | HoltTest1 1Obscure: both guests, the two-version boot by oneshot, judge.py's path mapping and `KDELINUX_KEPT`, `ram-sizes.tsv`; runs on two hosts | 0.75 d |
-| K8 | Golden plans and the corpus test; Test2 registration in the batched pass | 0.4 d |
+| K7 | HoltTest1 1Obscure: both guests, the two-version boot by oneshot, judge.py's path mapping and `KDELINUX_KEPT`, `ram-sizes.tsv`; runs on two hosts. **Run 2026-12-12, PASS on Chopin and Cinqcent**: "What K7 found" | 0.75 d |
+| K8 | Golden plans and the corpus test; Test2 registration in the batched pass. **Done 2026-12-12** (`kdelinux`): "What K8 did" | 0.4 d |
 | K9 | Docs: holt/README.md, layload.md (the KDE Linux boot stage, squota), HoltTest1's row, SticTest1's README, BackShot1's README section, memory | 0.15 d |
 | K10 | BackShot1 plumbing: `is_kdelinux`, `bs1-sysupdate` (shared), the adopt guard, the manifest rules, family U in bs1-luks, bs1-adopt and bs1-verify, `kdelinux-bootstrap.sh` and `-qemu.sh`, bs1-qemu.py's oneshot arm; family U's one-cryptsetup-unit check first, before family U is built out; rehearsals PASS on `kdelinux-luks` | 1.25 d |
 | K11 | BackShot1 on the A100: install from the stick, adopt (family U), backup, restore, verify, the older version's boot | 0.75 d (+~15 min of the user's time) |
@@ -1162,8 +1165,94 @@ Built and run 2026-12-03: `testvm/stictest1/kdelinux`, rel16's archivers
   `running`, nothing new in boot; differences as rustic-bko's (3 sockets missing, 1
   directory mtime) (`cmp-kdelinux.log`).
 - **Not run:** restic-bko's compare on `kdelinux-luks` (stopped by the farm pause
-  until 2026-12-09 06:00; run it first when K7 starts).
+  until 2026-12-09 06:00; run it first when K7 starts). Run with K7: "What K7 found".
 - **K-uki and GNOME OS's partitions:** `check-image.sh` now prints `part TYPE PATH`
   (blkid's type) for each partition of a version, and the judge wants an image
   partition, not only a verity hash one (tests: a pair passes, either half alone
   fails). Not yet tried on a GNOME OS guest; reviewed by nobody but its tests.
+
+## What K7 found
+
+Run 2026-12-12 by the linux-og controller: HoltTest1 (1Obscure), bko-holt
+0b642f729731 and rel18's rustic-bko, the guests at 202611270255 (and
+202611240254, `kdelinux`'s V1).
+
+- **PASS on two hosts, both guests.** `kdelinux`: run `k7e` on Chopin and `k7f`
+  on Cinqcent; `kdelinux-luks`: `k7d` on Cinqcent and `k7g` on Chopin. Each:
+  every load stage, fsmeta (0 differences, 6 from the boot stage), the
+  restored disk booted alone through the source's NVRAM entry, the boot state
+  as the source's (`running`), the dumps agree (0 differences of 938 fields,
+  919 for `-luks`). `kdelinux`'s source booted V2, V1 by `bootctl set-oneshot`
+  and V2 again; the restored disk booted V2, then V1 by set-oneshot, each with
+  the source's IMAGE_VERSION, `/usr` on its own `kde-linux_V.erofs`,
+  `/etc/bko-version`, command line and versions (`judge.py kdelinux-boot`).
+  `kdelinux-luks`'s passphrase was typed by `console-boot.py` on both sides.
+- **The first runs FAILed on one subvolume ID** (`k7a` Cinqcent, `kdelinux`;
+  `k7b` Chopin, `kdelinux-luks`), nothing else: `@system/.etc.<epoch>`, a
+  read-write snapshot of `@system/etc` (ID 262 on the source), is a shared
+  snapshot, which load makes after the main restore, so after the five
+  `etc.mstack.v/` subvolumes format makes (263-267), and it takes the next
+  free ID (268 on `k7a`, 267 on `k7b`). btrfs IDs can't be set, and the
+  boot doesn't care: V1's set-oneshot boot of the restored disk worked on the
+  real guest. Fixed in the judge, not in load (586cdf35): judge.py's
+  `shared_snapshot_ids()` compares such a subvolume (its level-0 qgroup and
+  what names it) by its ID here, only when each moved one is a snapshot on
+  both sides, had a subvolume after it on the source, is past every other ID
+  here, and the moved ones keep their source order; it prints which moved.
+  `k7a`'s and `k7b`'s dumps pass with it; `k7e`-`k7g` ran with it.
+- **Peaks** (ram-sizes.tsv, from `peaks.tsv`): `kdelinux` 28.1 GiB (`k7e`) and
+  28.0 GiB (`k7f`) of disk on `/bkoscratch` (HT_RAM=0, DISK_OVER=1: over every
+  host's RAM-disk ceiling, as the estimate said), memory 2.6 GiB anon;
+  `kdelinux-luks` 18.5 GiB of RAM disk on both hosts (24 reserved), memory
+  2.6 GiB anon. The rows are now D 32 and 21, MEM 4 (`ceil(1.10 x peak +
+  0.25)`; `ceil(1.10 x anon)`, floor 4), each host has one whole pass of each,
+  so ram-size.sh takes the larger of the row and that pass until a second.
+  The rustic-bko repositories: 9.0-9.3 GiB (`kdelinux`), 7.3 GiB (`-luks`).
+  Walls: `kdelinux` 1458 s on Chopin and 603 s on Cinqcent, `-luks` 381 and
+  397 s.
+- **restic-bko compare on `kdelinux-luks`** (the one "Before K7" left): backup
+  48.7 s, 8700 MB, restore 39.8 s, boots `running`; differences as
+  rustic-bko's: 3 sockets missing, 1 directory mtime.
+- Not done here: K8 (the golden plans and the corpus, the Test2
+  registration), K9-K11.
+
+## What K8 did
+
+2026-12-12, on the linux-og controller (Bigfoot), nothing run on the farm.
+
+- **The corpus dump** `holt/tests/corpus/kdelinux/` from K7's `k7f` (Cinqcent,
+  PASS; collect-dumps.sh's newest PASS of `k7e` and `k7f`), collected and built
+  on Bigfoot in a private directory, deleted after: two corpus builds, the same
+  sha256 (src.json `b29ceb3e...`), 26 identifiers, check_plan ok, 0 e-mails
+  scrubbed, no boot-code blobs. leakscan: 0 findings with Bigfoot's strings, the
+  raw dump's identifiers and the git e-mail, the plans included. Not done: the
+  scan with chopin's, cinqcent's and the small hosts' own strings
+  (`collect-dumps.sh --scan` runs leakscan on each host).
+- **The golden plan** (216 lines, `report`: the only plan that differs, new, no
+  invariant broken; `bless` changed no other plan): `mkfs.btrfs -O ...,squota`,
+  the subvolumes in path order (`@system`, `@system/etc`, the systemd ones,
+  `etc_V1.mstack`, the tester home and its `.snapshots`), a placeholder for the
+  source's ID 262 deleted before quotas, the shared snapshots
+  (`etc_V2.mstack`, `@system/.etc.<epoch>`, the snapper snapshot) by the
+  restore, the read-only flags after; the boot stage restores the ESP, UKIs,
+  `loader.conf`, image files and /etc layers as they were and makes the two
+  systemd-boot NVRAM entries: no chroot, no `bootctl install`, no initramfs.
+  plan.json was blessed on aarch64 with `here.arch` set back to `x86_64`, as in
+  every other plan.json; plan_json.rs's check passes only on x86_64, so it is
+  unchecked here but for that line.
+- **Test2:** `classes.json` (`holt.families.Obscure`, `holt.uefi`), the
+  holttest1all batch's 1Obscure line, `holt/spec.json` (linux, uefi,
+  nvboot-efivars.sh; `write_allow` 38 GB est. from K7's disk peaks, for the
+  write stop rule, as vanilla3's), `guest/spec.json` (`pm` `sysupdate`,
+  `S-none`, `L-sd`, `K-uki`, `B-lin`, `M-none`, `fw` `uefi`, memory 4096,
+  `ram_gib` 10 for a --try's ~8 GB version, established false),
+  `estimates.tsv` (holt from `k7e`: 24.3 gm, 30.15 GB on /bkoscratch; guest est.
+  25 gm), `plan.py`'s source count 98 -> 99 with the README and tests, the p2
+  fixture world, the p2 goldens re-blessed (`not in any spec` now names only
+  gnomeos51), and BackShot2's `EXCLUDE` (bs2lib/sources.py: a later lane, the
+  sysupdate trait; else its slim step would take it). `t2 plan HoltTest2 kdelinux`: due, `fresh:names`, on cinqcent
+  (only Chopin and Cinqcent have the guest), 24.3 gm; `t2 plan GuestTest2
+  kdelinux`: due, 25.0 gm.
+- **Not registered:** `kdelinux-luks` (the spec's Test2 lines name `kdelinux`
+  only; its cell would need `console-boot.py` for the typed passphrase). No
+  HoltTest2 or GuestTest2 run yet.

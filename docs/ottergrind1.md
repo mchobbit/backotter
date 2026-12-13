@@ -37,7 +37,7 @@ and in UTC.
 | Hard stop | `hard_stop` (default report_by + 30 min) | Nothing of this run may be live then (other sessions' scheduled tasks). |
 | Run label | `label` (required) | Names the notes dir, e.g. `r5` or `20261212`. |
 | Claim owner | `claim_owner` (required) | This controller's farm-claim label, e.g. `mac-main`, `linux-og`. |
-| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,choubox,copland,clementi`) | Named on every run. Clementi is enabled but not default, so a run that does not name it leaves it out. Bigfoot is never a test host. |
+| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,copland,clementi`) | Named on every run. These are the table's default hosts (Clementi since 2026-12-13; Choubox left the farm that day). Bigfoot is never a test host. |
 | Bin round | `round` (e.g. `rel16`; default: the promoted round) | Never promoted or rebuilt by the loop. |
 | Images | `images` (e.g. `dev.20261201.bf65165`; default: current) | Never rebuilt by the loop. |
 | Branch | `branch` (default `main`) | The second controller uses `og1/<YYYYMMDD>` ("Two controllers"). |
@@ -186,7 +186,7 @@ physical testbeds.
 
        ```sh
        cd ~/backotter-work/loop-wt && nohup python3 ~/git/backotter/testvm/ottergrind/t2-detached.py \
-           ./testvm/test2/t2 HoltTest2 stale --hosts chopin,cinqcent,cage,czerny,choubox,copland,clementi \
+           ./testvm/test2/t2 HoltTest2 stale --hosts chopin,cinqcent,cage,czerny,copland,clementi \
            --harness-stop 4 > NOTES_DIR/out/c2-holt.log 2>&1 &
        echo "$! holt NOTES_DIR/out/c2-holt.log" >> NOTES_DIR/out/c2.pids
        ```

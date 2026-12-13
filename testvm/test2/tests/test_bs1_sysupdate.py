@@ -380,7 +380,7 @@ class TestCommon(unittest.TestCase):
         self.assertNotIn("fwupd", m.group(1))
         self.assertRegex(t, r'(?m)^UPDATER_DAEMONS="systemd-sysupdated fwupd"')
         self.assertRegex(t, r'(?m)^SYSUPDATE_MASK="[^"]*fwupd\.service')
-        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate; then", t)
+        self.assertIn("if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then", t)
 
     def test_package_list(self):
         su = self.bin / "systemd-sysupdate"
@@ -525,8 +525,10 @@ class TestWiring(unittest.TestCase):
         self.assertLess(t.index('bs1-manifest" "$TREE" "$B/manifest.tsv"'), t.index('rawpart_stage "$RUN/layout.json"'))
         self.assertLess(t.index('rawpart_stage "$RUN/layout.json"'), t.index('backup --set-atime yes'))
         self.assertLess(t.index('backup --set-atime yes'), t.index("    rawpart_unstage\n"))
-        self.assertIn("trap 'rawpart_unstage; drop_tree' EXIT", t)
-        self.assertIn("need=$((need + 2 * raw))", t)
+        self.assertIn("rawpart_unstage; drop_tree' EXIT", t)
+        # Twice in the room check: staged, then in the repository on the drive (room_need).
+        self.assertIn('room=$(room_need "$disk" "$RUN/layout.json")', t)
+        self.assertIn("echo \"$((used + 2 * raw + rv)) ", (BS1 / "bs1-common").read_text())
         self.assertIn('startswith("/.bko-holt/rawpart/")', t)
 
     def test_unhinted_check(self):
@@ -534,7 +536,7 @@ class TestWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "layout.json"
             p.write_text(json.dumps(corpus()))
-            script = f"is_abroot() {{ return 1; }}\nis_steamos() {{ return 1; }}\nis_ostree() {{ return 1; }}\nOSTYPE=linux\n{lib}\nunhinted_check {p}"
+            script = f"is_abroot() {{ return 1; }}\nis_steamos() {{ return 1; }}\nis_puppy() {{ return 1; }}\nis_easyos() {{ return 1; }}\nis_ostree() {{ return 1; }}\nOSTYPE=linux\n{lib}\nunhinted_check {p}"
             r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             d2 = corpus()

@@ -12,7 +12,7 @@ platform's action, deals the build units and writes RUN/plan.json.
 1. Facts.  One ssh per host, all at once: pick-host's room probe (cmp-run.sh --free and
    --ceiling, the load) and stick/img_round_facts.py (each platform's three digests, the
    current images and their provenance, the bko-bin and holt-bin SHA256SUMS digests).  The
-   hosts are the build-role hosts of testvm/hosts.json (D4: not choubox), or --hosts; the
+   hosts are the build-role hosts of testvm/hosts.json (D4), or --hosts; the
    reference host (--ref, default the fleet host, Chopin) is always asked too, since the
    plan's inputs are its (C7: Chopin's working copy of a guest, its server/slim link, the
    stick/ synced there).  --remote-env sets the hosts' S, BKO_IMG_DIR, BKO_DIGEST_CACHE ...

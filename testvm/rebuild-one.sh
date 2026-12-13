@@ -54,6 +54,9 @@ shares() {
     tinyhat64|tinyhat32) echo tinyhat ;;    # built from the tinyhat folder's written images
     alpine325) echo alpine324 ;;            # built with alpine324's Arch ISO and keys
     arch-gptauto) echo arch ;;              # built from arch's ISO and key
+    gentoo-btrfs) echo gentoo ;;            # gentoo's OpenRC stage3
+    gentoo-luks|gentoo-ugrd) echo gentoo ;; # gentoo's OpenRC stage3
+    gentoo-sdboot|gentoo-uki) echo gentoo-systemd ;;   # gentoo-systemd's systemd stage3
     esac
 }
 MODE=build
@@ -161,6 +164,14 @@ gentoo)     cmd=(asm $T/make-bootstrap.sh gentoo "$W") ;;
 # gentoo-systemd: the same, with the systemd stage3 from
 # /bkoscratch/rebuild-inputs/gentoo-systemd.
 gentoo-systemd) cmd=(asm $T/make-bootstrap.sh gentoo-systemd "$W") ;;
+# gentoo-btrfs (gentoo's stage3), gentoo-sdboot and gentoo-uki (gentoo-systemd's),
+# from the rebuild-inputs folder each shares (shares()).
+gentoo-btrfs) cmd=(asm $T/make-bootstrap.sh gentoo-btrfs "$W") ;;
+gentoo-sdboot) cmd=(asm $T/make-bootstrap.sh gentoo-sdboot "$W") ;;
+gentoo-uki) cmd=(asm $T/make-bootstrap.sh gentoo-uki "$W") ;;
+# gentoo-luks and gentoo-ugrd (gentoo-finish.md GF6a, GF7): gentoo's stage3.
+gentoo-luks) cmd=(asm $T/make-bootstrap.sh gentoo-luks "$W") ;;
+gentoo-ugrd) cmd=(asm $T/make-bootstrap.sh gentoo-ugrd "$W") ;;
 artix-dinit|artix-s6) cmd=(asm $T/make-bootstrap.sh $G "$W") ;;
 nixos2605)  cmd=(asm $T/make-bootstrap.sh nixos "$W") ;;
 # slackware15, slackware15-uefi: Slackware 15.0's frozen tree (series a, ap,
@@ -248,6 +259,16 @@ mageia10-luks) cmd=(asm $T/make-mageia-luks.sh mageia10-luks "$SRC/Mageia-10-Liv
 # a new LUKS passphrase, console-passphrase, each build.  It installs in an
 # 8 GiB VM, with ~7 GiB of scratch in /mnt/bko-ram and the disk in W: reserve 10 10.
 kubuntu2604) cmd=(asm $T/make-kubuntu.sh kubuntu2604 "$SRC/kubuntu-26.04.1-desktop-amd64.iso" $IN/kubuntu2604-rescue/rescue-test.img "$W") ;;
+# pearos2611: BackShot1's pearos-bootstrap.sh (Calamares 3.4.2's "Erase disk"
+# + "Encrypt system": LUKS1 with /boot inside, GRUB cryptodisk, replayed from
+# the ISO's own squashfs) from pearOS NiceC0re 2026.11's ISO in
+# /bkoscratch/rebuild-inputs/pearos2611 (its sha256 pinned in the bootstrap;
+# no signature exists), on a rescue image from "make-img.sh --test" in
+# /bkoscratch/rebuild-inputs/pearos2611-rescue; the ISO's packages, and
+# chwd-install's from the network at the rebuild; a new LUKS passphrase,
+# console-passphrase, each build.  It installs in an 8 GiB VM, with ~6 GiB of
+# scratch in /mnt/bko-ram and the disk in W: reserve 8 10.
+pearos2611) cmd=(asm $T/make-pearos.sh pearos2611 "$SRC/pearOS-NiceC0re-2026.11-x86_64.iso" $IN/pearos2611-rescue/rescue-test.img "$W") ;;
 # guix15, guix15-bios, guix15-luks, guix15-lvm, guix15-zfs: from Guix's
 # 1.5.0 installation ISO in /bkoscratch/rebuild-inputs/guix15 (its SHA-256
 # pinned in the builder, its .sig checked on download), with 1.5.0's
@@ -346,7 +367,7 @@ IMG=$G; case $G in freebsd15-ufs|freebsd15-geli|freebsd15-geli-bios|freebsd15-ge
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|pearos2611)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;

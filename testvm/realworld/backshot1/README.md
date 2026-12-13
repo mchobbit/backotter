@@ -32,6 +32,11 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 ## Before a run
 
 - `bko-holt` must have `dump --only-disk`.
+- The controller is the user's Mac or a Linux machine (Bigfoot).  On Linux it
+  needs libarchive's tar (`bsdtar`, Debian's `libarchive-tools`: `stage`'s
+  stream; GNU tar lacks its options), `ping` (`iputils-ping`), and `arp`
+  (`net-tools`; `find-rescue` adds `/usr/sbin` to PATH for it) or, without it,
+  `ip neigh` (`iproute2`), and mDNS for `thinkpad.local` (avahi, nss-mdns).
 - `make-keys`, once, on the controller, makes BackShot1's own keys in
   `~/.ssh/backshot1`: a login key, and one fixed host key that every install and
   the stick present, pinned under the name `bs1-thinkpad`.  So a reinstall never
@@ -92,6 +97,30 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 
     backshot1 stage TOOLS_DIR     scripts and tools onto the backup drive
     backshot1 phase1              back up; check --read-data; prints RUN=...
+
+or, where the SSH connection may drop during phase 1 (a long backup, Wi-Fi,
+a controller that sleeps):
+
+    backshot1 phase1 --detach     the same, apart from the SSH session, polled
+
+`phase1 --detach` (GF3, docs/design/gentoo-finish.md) is phase 2's pattern
+on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
+-f` (FreeBSD: `daemon`), on systemd inside a scope of its own (`systemd-run
+--scope`, out of the SSH session's, which logind kills at its end where
+`KillUserProcesses` is set), and returns; its output goes to
+`/run/backotter/phase1.out` (FreeBSD: `/var/run/backotter`), its exit status
+to `phase1.exit` once it ends.  The controller polls that every 20 s, as
+`phase2` polls `restore.exit`, through dropped connections (it gives up once
+the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
+300; phase 1 then goes on there), then prints the output's last 30 lines,
+`UNLOCK=` and `RUN=` among them, and exits with phase 1's status.  A second
+`--detach` is refused while the first one's pid lives.  It replaces the
+A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
+failed on its own log written into `/` (Gentoo, below): the output stays in
+`/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up,
+nor on EasyOS, whose `/run` is in its session on the working partition.
+So far tested by `test_bs1_phase1_detach.py` only: its `bs1-qemu.py`
+rehearsals (`--detach --ssh-drop`, gentoo-finish.md GF3) haven't run yet.
 
 The person clicks Done, which authorizes erasing the internal disk.  The stick and
 the backup drive stay plugged in.
@@ -195,9 +224,11 @@ The tree is mounted at `/run/bs1-src` and backed up as `/mnt/bs1-src`
 `find-rescue` tries every address the controller's ARP cache has for each of
 the laptop's MACs (two USB Ethernet adapters and the onboard port), since
 stale entries for the same MAC stay there, and macOS's `arp` writes
-`00:e0:...` as `0:e0:...`.  Only the address that is an unlocked rescue stick
-with the internal disk's serial wins, and only that one is saved for `plan`
-and `phase2`.  It pings the network of the installed system's wired adapter
+`00:e0:...` as `0:e0:...` (on Linux, net-tools' `arp -an`, else `ip neigh`).
+Its ping waits 700 ms an address on macOS (`-W 700 -t 1`) and a second on
+Linux (`-W 1 -w 1`: there -W is seconds and -t the TTL).  Only the address
+that is an unlocked rescue stick with the internal disk's serial wins, and
+only that one is saved for `plan` and `phase2`.  It pings the network of the installed system's wired adapter
 (the one with one of those MACs), as `to-stick` saw it: the whole subnet down
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
@@ -228,7 +259,9 @@ Then:
     backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--erase-serial`, the internal
+`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
+a new backup first, with `phase1 --detach`, and the rounds restore that run
+(the refusals below then read its baseline).  `--erase-serial`, the internal
 disk's serial number from `thinkpad.conf`, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
@@ -856,7 +889,12 @@ boots by the `gentoo` entry as the A100 will): run
 `gentoo-2.18-20261127-200627`, 36 checks ok, the backup 4.3 GiB of 236,219
 files, `bs1-verify` PASS (273,211 files compared, nothing unexpected),
 the restored system booted from NVRAM and unlocked by the drive
-(`UNLOCK=drive`), and asked without it.  Not yet run on the A100.
+(`UNLOCK=drive`), and asked without it.
+
+On the A100, 2026-11-27: run `gentoo-2.18-20261127-203852` PASS, family S
+(docs/design/gentoo-finish.md, which names it; its numbers were kept on
+the Mac, not here).  Its backup is on mybig512, for the Gentoo row that
+gentoo-finish.md's GF9 brings back into BackShot1All.
 
 ### OpenRC on btrfs (`--init openrc --layout btrfs`)
 
@@ -929,7 +967,8 @@ preflight ok; run `gentoo-2.18-20261201-140722` PASS hands-free (268,178
 files compared, nothing unexpected; the round 5 min).  The run before it,
 `gentoo-2.18-20261201-135939`, failed only on `root/bs1-phase1.log`, a log
 the controller had the detached backup write into `/` while it was backed
-up: keep such a log in `/run`.
+up: keep such a log in `/run`.  `phase1 --detach` (GF3, above) now does
+that.  Its backup is on mybig512, for GF9's other Gentoo row.
 
 ## Mageia: DrakX, msec and shorewall
 
@@ -1539,6 +1578,169 @@ Linux later).  Built 2026-12-09 (GN10):
   as vm-run's options give them; the recovery key from the guest's
   `recovery-key`.
 
+## Raw volumes: Nobara's nobara_reserve
+
+Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file
+system (docs/design/nobara.md, G7).  `bko-holt dump` takes such an LV as a
+raw volume, its bytes rather than its files: a backup source of fstype
+`raw`, from null, at `/.bko-holt/raw/VG/LV.img`, which load looks for in
+the snapshot it restores (its plan lists `/.bko-holt` there, sizes too)
+before it erases anything, and writes back to the LV (`bko-holt
+raw-write`, from the archiver's `dump`, checked against `LV.img.sha256`
+beside it).  Nothing mounts it, so BackShot1 streams it into the
+repository (bs1-common's `rawvol_*`):
+
+- **The preflight** lets these sources through `unhinted_check` and says
+  what phase 1 will stream; it stops on an active LV whose size isn't the
+  dump's, and says which LVs aren't active (phase 1 activates them with
+  `lvchange -ay -K` for the stream and deactivates them after).
+- **Room.**  Nothing of an LV goes on the drive.  With the repository on
+  the drive, the preflight's and phase 1's room check counts each LV once
+  at its full size, as if none of it compressed (the A100's reserve holds
+  old LUKS ciphertext), for the repository's growth; phase 1 checks again
+  before each LV streams.  With a network repository it counts nothing
+  for them ("Network repository", below).
+- **Phase 1**, before the baseline's manifest, makes `/.bko-holt/raw` in
+  the running root (mode 700, unless it is there already).  The restore
+  brings that directory back without what is under it, so the manifest
+  records it and needs no rule of its own.  After the manifest and the
+  repository's `init`, it streams each LV straight into the repository,
+  read once, unless the LV is open or held (`dmsetup info`'s open count,
+  a holder in `/sys/block/dm-N/holders`: mounted, a VM's disk, a dm-crypt
+  on it), which stops it with why, its bytes being liable to change under
+  the read: `RAWVOL_TEE_PY` reads the LV, hashes and counts what it
+  passes on to `rustic-bko backup - --stdin-filename
+  /mnt/bs1-src/.bko-holt/raw/VG/LV.img`, a snapshot of its own.  The
+  stream must be the dump's size; its SHA-256 goes to
+  `baseline/rawvol.txt` and to `RUN/rawvol-stage/VG/LV.img.sha256`, a
+  stage on the drive that holds those checksums alone, gets the mount
+  point's owner, mode, xattrs and times and is bound read-only at
+  `.bko-holt/raw` in the tree.  After the tree's backup it merges the
+  tree's snapshot and the LVs' into one (`rustic-bko merge --delete`, as
+  `bko-stick-backup` merges its ESP copies': a directory both have keeps
+  the tree's node).  It merges only if no snapshot's summary has an
+  `error_count` or `items_incomplete` that isn't 0 (the merged snapshot's
+  summary is new, and would hide them), and keeps them all as they were in
+  `baseline/snapshots-premerge.json`.  Then it checks with `ls --json --long --recursive
+  latest:/mnt/bs1-src/.bko-holt`, as load's plan does, that the one
+  snapshot holds each image at its LV's size with its `.sha256`.  So load
+  and bs1-restore find everything where they did when the images were
+  staged copies (until 2026-12-13); bko-holt is unchanged.  The merged
+  snapshot's paths are `/mnt/bs1-src` and each image's.  The stage, any
+  LV it activated and the mount point it made go away after the backup;
+  the `EXIT` trap does the same on every failure.
+- **bs1-restore** reads each restored LV (in the rescue system, after
+  load's restore stage) and holds its size and SHA-256 to
+  `baseline/rawvol.txt` (`restores/STAMP/rawvol.txt`); one that differs
+  stops it.  Only then are the diff's removals under `.bko-holt/raw` (each
+  group's directory, image and `.sha256`) not counted as differences.
+
+Raw partitions (GNOME OS's /usr slots, "GNOME OS" above) are small and
+still staged on the drive, then backed up: they count twice in the room
+check with the repository on the drive.  Other systems have no raw
+volumes, and nothing changes for them.
+
+## Network repository
+
+When the drive is too small for a run's repository (mybig512 is 461 GB;
+a Nobara's 100 GiB `nobara_reserve` of old ciphertext won't compress), or
+the installed system can't write the drive's XFS (ZimaOS, FreeBSD), the
+repository can live on a REST server
+instead: Bigfoot runs restic's `rest-server` at
+`http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
+under `/bs1/` alone), its data on ZFS at
+`/media/DantePool/backotter-backshots/rest`.  It must not run with
+`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (thinkpad.conf,
+the drive's bs1.conf):
+
+    BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
+
+the base, with the REST login's user and no password; each run's
+repository is `BACKUP_REPO/RUN` (`RUN` the run's name, as on the drive it
+is `runs/RUN/repo`).  Unset, everything is as before.
+
+- **The password.**  The REST login's password is the controller's
+  `~/.ssh/backshot1/rest-password` (no newline).  `backshot1 stage` puts
+  it on the drive as `keys/rest-password`, mode 600 before a byte is in
+  it, through SSH's stdin (or the FreeBSD lane's tar tree), whenever the
+  controller has it, so a run backed up to the server restores whatever
+  the conf says later; with `BACKUP_REPO` set and no such file it stops
+  before it copies anything.  It goes into no argument and no log:
+  every rustic-bko run against a network repository, BackShot1's own and
+  `bko-holt load`'s (its `--archiver`), goes through `bs1-rustic`, which
+  takes the `-r`/`--repository rest:http://bs1@...` argument out and gives
+  rustic-bko the URL with the password, percent-encoded, in
+  `RUSTIC_REPOSITORY`.  rustic-bko prints the URL as `bs1:***@`; load's
+  `--repo` and the logs have the URL with the user alone.  Some of
+  rustic-bko's errors still name the repository as it got it (a backend
+  that won't load, a URL that won't parse), so `bs1-rustic` passes its
+  standard error through a filter that writes the password, raw or
+  percent-encoded, as `***` (its standard output, dump's bytes and ls's
+  JSON, untouched; rustic-bko exec'd, so its exit status and load's stop
+  SIGINT are its own).  A redaction in rustic-bko itself is still wanted:
+  a fork commit, the main machine's.  The password must be printable
+  ASCII (no newline, no NUL): the preflight and `backshot1 stage` refuse
+  any other byte.  The preflight's check reads the password inside Python
+  and sends it in a header.
+- **The repository's own password** is `runs/RUN/repo-password` on the
+  drive, as before.
+- **The drive keeps** everything else: `keys/` (family S, D and Z still
+  read the LUKS key from it at boot), the conf, the tools, and
+  `runs/RUN/` with the layout, the baseline, the logs and the records.
+  Phase 1 writes the run's repository URL in `runs/RUN/repo-url`; every
+  later step opens the repository by it (`repo_of` in bs1-common), not
+  by the conf.  `backshot1 list` shows its size as `network`.
+- **The preflight** checks `BACKUP_REPO` (a `rest:http(s)://USER@HOST/PATH`
+  URL, no password, `keys/rest-password` there) and that the server
+  answers and takes the login (a `HEAD` of a probe repository's
+  `config`: 404 is the login taken, 401 refused), and that the drive has
+  room for what still goes on it: the run's records and the raw
+  partitions' stage.  The server's own free space isn't checked.
+- **Phase 1** checks the login again and that nothing is at
+  `BACKUP_REPO/RUN` yet, writes `repo-url`, and inits there.  A phase 1
+  that stops leaves its repository on the server, as it leaves its run on
+  the drive; nothing deletes either.
+- **bs1-restore**, on the rescue stick (which has the network), checks
+  the server has the run's repository before it reads it all again, and
+  gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
+
+### The server on Bigfoot
+
+Set up 2026-12-13 (Debian's `restic-rest-server` 0.13.0):
+
+- **Dataset:** `zfs create -o compression=zstd -o atime=off -o recordsize=1M
+  DantePool/backotter-backshots`; in it `rest/`, owner `restic-rest-server`,
+  group `m`, mode 2750.  No quota.
+- **`/etc/default/restic-rest-server`:** `BACKUP_DIR` (that `rest/`),
+  `LISTEN=192.168.68.197:8432` and `ARGS="--private-repos --htpasswd-file
+  /etc/restic-rest-server/htpasswd"` (a bcrypt line for `bs1`; root's,
+  group `restic-rest-server`, mode 640).
+- **`/etc/systemd/system/restic-rest-server.socket`:** systemd holds the
+  port (`ListenStream=192.168.68.197:8432`) and hands it to the server.
+  `FreeBind=yes` binds it before DHCP has given Bigfoot the address.
+  Without it the service failed and restarted every 5 s through the LAN
+  outage of 2026-12-13.
+- **`restic-rest-server.service.d/backshot1.conf`:** needs the socket;
+  starts after `zfs-mount.service` and only with the dataset mounted
+  (`AssertPathIsMountPoint`), so it can't write under the mount point; at
+  most 5 starts in 10 minutes, 30 s apart.
+- **If Bigfoot's address changes,** change it in the socket unit,
+  `/etc/default/restic-rest-server` and every conf's `BACKUP_REPO`, then
+  `systemctl daemon-reload` and restart the socket.
+- **The login goes over plain HTTP:** for the LAN only.  The repositories
+  themselves are encrypted by rustic.
+- **To delete a run's repository,** on Bigfoot as root:
+  `rm -rf /media/DantePool/backotter-backshots/rest/bs1/RUN`.  Nothing
+  deletes one by itself.
+- **To check it:** `curl -s -o /dev/null -w '%{http_code}\n'
+  http://192.168.68.197:8432/bs1/x/config` says 401; its log is
+  `journalctl -u restic-rest-server`.
+
+Measured from the A100 with rustic-bko 0.12.0+backotter.8: backups at
+65 MB/s, restores at 110 MB/s.  `bs1-qemu.py --rest-repo URL
+[--rest-password FILE]` rehearses with it (farm hosts' slirp guests reach
+192.168.68.197).
+
 ## Proxmox VE: proxmox-boot-tool's ESPs
 
 Proxmox VE 9 installed on ZFS (docs/design/proxmox.md) boots systemd-boot
@@ -1676,6 +1878,41 @@ hostname and the paths above that adopt had written.  The restored system,
 adopted again and rebooted, answers as `thinkpad.local` with the fixed key,
 and passes the preflight.
 
+## Puppy Linux: a frugal install, PUPMODE 12
+
+Puppy Linux (docs/design/puppy.md; TrixiePup64 Wayland) is a frugal install.
+The ESP is p1. The ext4 at `/initrd/mnt/dev_save` holds:
+- the kernel, the initrd and the sfs files;
+- the save folder, whose `upper/` is the running overlay's upper.
+
+os-release says Debian (bdrv's). BackShot1 knows Puppy by
+`/etc/rc.d/PUPSTATE` (`is_puppy` in bs1-common), and bko-holt dumps it only
+in PUPMODE 12.
+
+**The tree.** The tree is the layout's: the save partition as mounted, and
+the ESP at `/run/puppy/esp`. Nothing mounts the ESP, so phase 1 mounts it
+read-only as the dump's hint says. The tree is never the merged `/`. The
+root-on-disk checks are of `/initrd/mnt/dev_save`.
+
+**Nothing in the save layer.** Puppy's `/run` is a plain directory in the
+save layer. So `TREE` and `RO_MOUNTS` are each a private tmpfs
+(`puppy_scratch`), and drop_tree unmounts them and removes the mount points.
+
+**Adopt.** puppy-bootstrap.sh sets up SSH, mDNS, the firewall rules and the
+host name offline. `bs1-adopt` installs and changes nothing on Puppy. It
+only checks that setup (`puppy_check`) and names what isn't so.
+
+**The boot and the manifest.** The boot is over when rc.services is
+(`rc.services-finished`). bs1-manifest matches the upper as `/` and expects
+only Puppy's own churn:
+- `fsckme.flg`;
+- the machine-ids, `tmp`, `initrd/`, and the pid files in `run/` and
+  `var/run/`;
+- `run/backshot1.boot`;
+- the save folder's `work/`, which load restores empty (bs1-restore takes
+  its removals out of the diff's count too);
+- load's log at `/initrd/mnt/dev_save/bko-holt`.
+
 ## Keeping a library of backups
 
 Each backup is a run of its own, named after the distro and the time:
@@ -1715,9 +1952,10 @@ How depends on what opens the volume:
 | N | NixOS (systemd or scripted stage 1) | `/etc/nixos/backshot1-luks.nix`, imported by `backshot1.nix` while it exists, sets each typed `boot.initrd.luks.devices` volume's `keyFile`: systemd stage 1 the same `PATH:LABEL=` form and `keyFileTimeout = 30`; scripted stage 1 a copy its `preOpenCommands` take off the drive (mounted read-only, `norecovery` for xfs), with `fallbackToPassword`; then `nixos-rebuild switch` |
 | B | AerynOS: systemd in the initramfs that comes prebuilt with the kernel (it reads no crypttab of the system's), the kernel command line written by blsforme from `/etc/kernel/cmdline.d` | `/etc/kernel/cmdline.d/90-backshot1-luks.cmdline` gives each volume the initramfs opens `rd.luks.uuid=UUID rd.luks.key=UUID=/backshot1/keys/disk-passphrase:LABEL=mybig512 rd.luks.options=UUID=OPTIONS,keyfile-timeout=30s`, OPTIONS those the other `cmdline.d` files already give it (one `rd.luks.options=` for the volume, since the last wins); then `moss boot sync`, and every boot entry on the ESP must carry the key and those options as the last of each; a volume the booted system opens is S's |
 | P | booster (PikaOS), its command line rEFInd's `/boot/refind_linux.conf` | booster reads a key file only from inside its image, once, as the volume appears, before the drive is there; so each `refind_linux.conf` line that opens the volume gets `rdinit=/usr/local/lib/backshot1/booster-preinit rd.luks.key=UUID=/backshot1-key.UUID` (and `booster.log=warning` on a `quiet` line).  The preinit makes that key file a FIFO, starts `bs1-unlock-key --booster-run` in the background and execs booster's `/init`; the helper writes the drive's key into the FIFO booster is waiting on (`/run/backshot1-unlock`: `NAME drive`), or ends it empty after 30 s without the drive, and booster asks; no FIFO is ever left for no one to write.  `/etc/booster.yaml`'s `extra_files` gain busybox, the preinit, the script and the record, its `modules_force_load` the USB modules and the drive's file system; each kernel's image is remade (`booster build`) and checked before `refind_linux.conf` is written (below) |
+| R | dracut without systemd under OpenRC or runit (Gentoo `gentoo-luks`, Void), GRUB's menu from `/etc/default/grub` (not BLS) | a block at the end of `/etc/default/grub` adds `rd.luks.key=/backshot1/keys/disk-passphrase:LABEL=mybig512 rd.luks.key.tout=30` to `GRUB_CMDLINE_LINUX`; dracut's crypt module probes the drive for the key and tries it before it asks.  BackShot1's dracut module (`99backshot1`, `add_dracutmodules`) adds a pre-mount hook, `bs1-unlock-key --dracut-done`, that marks each volume in `/run/backshot1-unlock` (`drive` when dracut found the key on the drive and it opens the volume).  The images are remade and checked, then `grub-mkconfig`, and every `linux` line of the menu must carry the key.  A volume OpenRC's `dmcrypt` opens later with a key file of its own on `/` is own; any other late one is attended.  New with docs/design/gentoo-finish.md's GF6b: tested by `test_bs1_luks.py` only, its `bs1-qemu.py` rehearsal on `gentoo-luks` waits for that guest's build |
 | Z | ZFSBootMenu with ZFS native encryption (passphrase) and no LUKS: `void-zbm-enc`, the ZFSBootMenu guide's install | ZFSBootMenu hooks on the ESP in `EFI/ZBM/backshot1/` (a `load-key.d` hook made from `bs1-unlock-key --zfs`, and a `boot-sel.d` hook), named by `zbm.hookroot=UUID=ESP//EFI/ZBM/backshot1 zbm.wait_for=UUID=ESP` added to `EFI/ZBM/VMLINUZ.EFI`'s embedded command line (below) |
 | G | Guix System: GRUB opens /boot's and the store's LUKS1 volume, then the initrd opens it again (`guix15-luks`, Guix's installer's encrypted layout) | `/etc/backshot1/luks.scm`, applied by adopt's `system.scm` while it exists: a boot loader inheriting `grub-efi-bootloader` that writes `EFI/Guix/grubx64.efi` again with BackShot1's script (`cryptomount -k` with the drive's key, else the prompt), `extra-initrd` with the key in a cpio and each volume's `#:key-file`; then `guix system reconfigure` (below) |
-| A | non-systemd dracut, Alpine's mkinitfs, ostree; ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
+| A | non-systemd dracut under systemd, or without GRUB's `/etc/default/grub` (family R's), Alpine's mkinitfs, ostree; ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
 
 A volume that already opens with no one typing (a key file of its own in the
 initramfs, TPM2, FIDO2; on B an `rd.luks.key=` of its own in another
@@ -1999,7 +2237,7 @@ say how the system unlocks, `UNLOCK=`:
 
 - `drive`: the drive's key opened every typed volume at this boot (the
   journal's key-device mount for S, B and NixOS's systemd stage 1,
-  `/run/backshot1-unlock` for D, E, S's Ubuntu keystore and NixOS's
+  `/run/backshot1-unlock` for D, E, R, S's Ubuntu keystore and NixOS's
   scripted stage 1, and
   `bs1.zbm=ROOT:drive` on `/proc/cmdline` for Z, whose volumes are the ZFS
   encryption roots that ask; `backshot1 unlock` shows it);
@@ -2117,6 +2355,26 @@ phase 1 records each EFI binary's embedded ids in the baseline's
 `lvmid.txt`, and `verify` checks that every one is now the restored LV's
 `lvs -o vg_uuid,lv_uuid` (the restore's `lvmid-after.txt`), as HoltTest1's
 ht1.sh does.
+
+The btrfs subvolumes (GF3, docs/design/gentoo-finish.md; the A100's OpenRC
+run had a nested `/srv` subvolume nothing checked): phase 1 records each
+btrfs filesystem on the internal disk, its mounts and `btrfs subvolume list
+-a` (nested ones and those nothing mounts too, each read-only or not) in the
+baseline's `btrfs-subvolumes.txt`, and `verify`, on every system, ostree's
+too, records them again (`btrfs-subvolumes-after.txt`) and compares the set
+by path and read-only flag, never by ID (`btrfs-subvolumes-compare.txt`).
+Each filesystem is found by where it is mounted.  Only what the backup
+reached counts: a subvolume under one of the baseline's mounts of it
+(Timeshift's, at the top level outside every mount, are not), and never one
+a snapshotter owns, under a `.snapshots` directory, under
+`timeshift-btrfs/`, or under whatever is mounted at `/.snapshots`
+(AnduinOS's `@snapshots`), which may come and go between phase 1 and
+`verify`.  A subvolume missing, new or with its read-only flag changed
+fails `verify`; a filesystem `--reformat` remade isn't compared.  A
+baseline from before this (every backup on mybig512 until GF3) has no
+record: `verify` says it skips the check, and passes or fails on the rest.
+So far tested by `test_bs1_btrfs_subvols.py` only (a missing nested
+subvolume, a baseline without the record); no rehearsal has run it yet.
 That's a check on the whole trip, `bko-holt`'s boot stage and the live backup
 included; SticTest1 is what tests `rustic-bko` itself, inode flags too.  A
 baseline taken before this has no attributes, and only the rest is compared.
@@ -2132,7 +2390,11 @@ more USB disk at the rescue boots, 2 GiB, raw (a btrfs labelled
 `BKOBACKUP`, an ext4, and an LVM PV of the group `bkobystander` with an
 ext4 LV): `bs1-restore` must log it as a bystander, never make it a target,
 leave its LV as active as it was, and leave the file's sha256 as it was.
-Add 2 to D for it.
+Add 2 to D for it.  `--detach` runs phase 1 as `phase1 --detach` does
+(`bs1-backup --detach`, its exit file polled, `RUN=` from the output's
+end); `--ssh-drop` with it starts phase 1 through a connection that stays
+open and, once phase 1 is backing up, kills that connection's sshd on the
+guest (SIGKILL, as a dropped link leaves it): phase 1 must still pass.
 
 **Where to run one.**  On any amd64 farm host that caches the guest, not
 just Chopin and Cinqcent, where the rehearsals below ran by habit.  Place it

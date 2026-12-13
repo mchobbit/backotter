@@ -2310,7 +2310,9 @@ pub fn build_with(
     // Puppy (crate::puppy): its os-release is made from DISTRO_SPECS
     // whatever the caller read (the merged root's is bdrv's ID=debian).
     let puppy_os = crate::puppy::live_os(sys);
-    let os = puppy_os.as_ref().or(os);
+    // EasyOS (crate::easyos): likewise, never easy.sfs's Devuan one.
+    let easyos_os = crate::easyos::live_os(sys);
+    let os = easyos_os.as_ref().or(puppy_os.as_ref()).or(os);
     // Inactive LVs (stopped guests', those with activation skip), active
     // read-only while the dump reads them (crate::qubes).
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
@@ -2444,11 +2446,14 @@ pub fn build_with(
         None => Value::Null,
     };
     // An ESP that fstab mounts but that isn't mounted (Gentoo's /efi, after
-    // a boot that didn't mount it): the dump would have no ESP, a backup
-    // none of its files, and load nowhere to put the loader.  Said now.
+    // a boot that didn't mount it, or on Gentoo only a vfat /boot,
+    // gentoo-systemd's; elsewhere a vfat /boot may be no ESP, as on a BIOS
+    // machine): the dump would have no ESP, a backup none of its files, and
+    // load nowhere to put the loader.  Said now.
+    let gentoo = crate::boot::is_gentoo(sys);
     for e in fstab_entries.iter().flatten() {
         if e.vfstype == "vfat"
-            && matches!(e.file.as_str(), "/efi" | "/boot/efi")
+            && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
             && !mountinfo.iter().any(|m| m.target == e.file)
         {
             sys.warn(format!(
@@ -2602,6 +2607,19 @@ pub fn build_with(
     if let Some(p) = &puppy {
         sources = p.sources.clone();
     }
+    // EasyOS (crate::easyos): the working partition at /mnt/<dev> and the
+    // FAT, never the merged overlay `/`.
+    let easyos = crate::easyos::live(
+        sys,
+        &crate::easyos::LiveInput {
+            disks: &disks,
+            mounts: &mountinfo,
+            sources: &sources,
+        },
+    );
+    if let Some(e) = &easyos {
+        sources = e.sources.clone();
+    }
     // systemd-sysupdate (crate::sysupdate): its transfers, versions and
     // UKIs; on KDE Linux the backup tree is the btrfs top level and the
     // ESP, replacing the generic sources.
@@ -2742,6 +2760,39 @@ pub fn build_with(
         ),
         None => Value::Null,
     };
+    // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
+    // crypttab's are, each key file's presence (one on remdev='s
+    // removable device, or under a key mode dmcrypt refuses, isn't looked
+    // for), and what wasn't a plain setting.  Left out when
+    // the file has nothing but comments (the package's stock file).
+    let dmcrypt: Option<Value> = sys.read("/etc/conf.d/dmcrypt").and_then(|t| {
+        let (entries, other) = mounts::parse_dmcrypt(&t);
+        if entries.is_empty() && other.is_empty() {
+            return None;
+        }
+        let entries: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                let (to, why) = e
+                    .source
+                    .as_deref()
+                    .map_or((None, None), |d| ctx.resolve_noted(sys, d, None));
+                let present = e
+                    .key_path_mode()
+                    .filter(|(p, _)| {
+                        e.key_mode_known() && e.remdev.is_none() && p.starts_with('/')
+                    })
+                    .map(|(p, _)| sys.is_file(p));
+                with_ambiguous(e.to_json(to.as_deref(), present), why.as_ref())
+            })
+            .collect();
+        Some(
+            Obj::new()
+                .set("entries", entries)
+                .set("other_lines", other)
+                .build(),
+        )
+    });
     let swaps = swaps_json(sys, &ctx);
     let mdadm_conf = sys
         .read("/etc/mdadm/mdadm.conf")
@@ -2820,6 +2871,7 @@ pub fn build_with(
         .set("swaps", swaps)
         .set("fstab", fstab)
         .set("crypttab", crypttab)
+        .set_some("dmcrypt", dmcrypt)
         .set("mdadm_conf", mdadm_conf)
         // The kernel's sys_tz, which the source's vfat mounts without tz=
         // or time_offset= read and wrote FAT's local-time stamps through:
@@ -2908,6 +2960,7 @@ pub fn build_with(
     let boot = crate::snapcore::add_to_boot(boot, snapcore.as_ref());
     let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
     let boot = crate::puppy::add_to_boot(boot, puppy.as_ref());
+    let boot = crate::easyos::add_to_boot(boot, easyos.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);

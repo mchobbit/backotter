@@ -7,7 +7,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
-               [--kdelinux VERSION|newest] [--gnomeos]
+               [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -127,6 +127,7 @@ so the list can't grow without anyone seeing it.
 """
 
 import copy
+import hashlib
 import json
 import re
 import sys
@@ -206,6 +207,7 @@ IGNORED = [
     (r"^boot\.truenas\.bes\.\d+\.(origin|clones)(\.|$)", "TrueNAS: a boot environment's clones come back as plain datasets, their origin snapshots not being backed up (the spec's Decision 4; judge.py bes holds the rest)"),
     (r"^boot\.zfsbootmenu\.bes\.\d+\.origin$", "ZFSBootMenu: a clone boot environment comes back as a plain dataset, its origin snapshot not being backed up (docs/design/zfsbootmenu.md, Decision 3a; judge.py zbm holds the rest)"),
     (r"^storage\.luks_headers(\.|$)", "the LUKS2 headers the source's dump was asked to keep (--keep-luks-header: aeon's, for load to restore); the restored system's dump isn't asked: the containers themselves (UUID, keyslots, tokens) are compared"),
+    (r"^boot\.easyos\.session\.(upper_entries|whiteouts|other_devices|tempwork_entries(\.\d+)?)$", "EasyOS: the session's counts are the running system's overlay upper and work directory, which change as it runs (judge.py fs holds the restored session's files to the source's)"),
 ]
 
 # With --expect (BackShot2): what a drifted layout can't predict.
@@ -387,9 +389,6 @@ BOOT_STAGE = [
     (r"^boot/grub2?(/|$)", _WRITTEN | {"missing"}, "grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
-    # Gentoo: load runs dracut itself, whose images are 0600 (its umask
-    # 077); installkernel had left the source's 0644 (gentoo, G5's g5-1).
-    (r"^boot/initramfs-[^/]*-gentoo[^/]*\.img$", {"mode"}, "dracut makes Gentoo's initramfs 0600 where installkernel had left it 0644"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
     # rm -f, dd and chmod 0644 on /boot/vmlinuz-PKGBASE before the images
     # (garuda, GA4's ga4-2): the same bytes in a new file, so only its times
@@ -1471,6 +1470,126 @@ def tinyhat_missing(before, arch="x86_64"):
     return out
 
 
+# An EasyOS source (docs/design/easyos.md; HoltTest1's easyos): vm-mount's
+# tree has the working partition (ext4) at mnt/NAME and the FAT, which EasyOS
+# mounts nowhere, at run/easyos/esp.  Load's easyos boot stage regenerates
+# nothing (no fstab, initramfs, loader or NVRAM entry): it writes the MBR's
+# code and the gap back (ht1.sh's easyos_verify holds those) and copies its
+# log beside the working directory (EasyOS's /mnt/NAME/bko-holt); the restore
+# leaves .session/tempwork, overlayfs's work directory, empty.  So the FAT and
+# the working partition are held file by file to the source's, with no
+# BOOT_STAGE excuse (the session's overlay upper, its whiteouts and
+# trusted.overlay.* xattrs among them); the kernel, the initrd, an sfs and
+# the FAT's limine.conf and BOOTX64.EFI must be in the source's record, and
+# the restored tempwork must be an empty directory.  Found by its record
+# alone: a .session/session1 directory under mnt/NAME, and the FAT's
+# limine.conf.
+EASYOS_ESP = "run/easyos/esp"
+EASYOS_UPPER = re.compile(r"^(mnt/[^/]+)/(.+)/\.session/session1$")
+EASYOS_REQUIRED = ("vmlinuz", "initrd")
+EASYOS_ESP_REQUIRED = ("limine.conf", "EFI/BOOT/BOOTX64.EFI")
+
+
+def easyos_trees(before):
+    """An EasyOS record's working directories, as (mnt/NAME, DIR) pairs:
+    none unless the FAT's limine.conf is there too."""
+    if before.get(f"{EASYOS_ESP}/limine.conf", {}).get("type") != "file":
+        return []
+    return sorted({m.groups() for p, e in before.items() if e.get("type") == "dir" for m in [EASYOS_UPPER.match(p)] if m})
+
+
+def easyos_stage(trees):
+    """What load writes in an EasyOS tree, and why (TREES: easyos_trees)."""
+    out = []
+    for wkg, d in trees:
+        w, t = re.escape(wkg), re.escape(f"{wkg}/{d}/.session/tempwork")
+        out += [
+            (rf"^{w}/bko-holt(/|$)", _WRITTEN, "load's own log, copied beside the working directory (EasyOS's /mnt/<dev>/bko-holt) by the easyos boot stage"),
+            (rf"^{w}$", {"mtime (dirs)", "atime (dirs)"}, "bko-holt/ made beside the working directory"),
+            (rf"^{t}/.", {"missing"}, "load restores .session/tempwork empty: overlayfs's work directory, which EasyOS's initrd empties and overlayfs fills again at every mount"),
+            (rf"^{t}$", {"mtime (dirs)", "atime (dirs)"}, "load restores .session/tempwork empty (its entries left out)"),
+        ]
+    return out
+
+
+def easyos_missing(before, trees):
+    """What an EasyOS source's record lacks of the kernel, the initrd, an sfs
+    under sfs/ and the FAT's EASYOS_ESP_REQUIRED."""
+    out = [f"{EASYOS_ESP}/{f}" for f in EASYOS_ESP_REQUIRED if before.get(f"{EASYOS_ESP}/{f}", {}).get("type") != "file"]
+    for wkg, d in trees:
+        out += [f"{wkg}/{d}/{f}" for f in EASYOS_REQUIRED if before.get(f"{wkg}/{d}/{f}", {}).get("type") != "file"]
+        if not any(p.startswith(f"{wkg}/{d}/sfs/") and p.endswith(".sfs") and e.get("type") == "file" for p, e in before.items()):
+            out.append(f"{wkg}/{d}/sfs/**/*.sfs")
+    return out
+
+
+def easyos_tempwork(after, trees):
+    """What isn't as load leaves it in a restored EasyOS record: each
+    .session/tempwork an empty directory."""
+    out = []
+    for wkg, d in trees:
+        t = f"{wkg}/{d}/.session/tempwork"
+        if after.get(t, {}).get("type") != "dir":
+            out.append(t)
+        out += sorted(p for p in after if p.startswith(t + "/"))
+    return out
+
+
+# A running EasyOS's flags (docs/design/easyos.md, deviation 11; the user's
+# decision, 2026-12-12): for a dump of a running EasyOS (--easyos-dump's
+# boot.easyos.live), load's boot stage puts the working directory's two
+# running flags back as a clean shutdown leaves them: rc.sysinit's
+# .fsckme.flg ("DEV,ext4,", DEV the working partition's name) removed, and
+# xwin's .XLOADED "true" written "false" (5 bytes, no newline) in place,
+# with its times, mode and owner, and the working directory's times, kept.
+# So exactly those two changes are expected: .fsckme.flg missing where the
+# source's held "DEV,ext4," (one asking for a check, REQUEST, is kept and
+# held to the source's), and .XLOADED's content where the source's held
+# "true".  Each must have happened: one still as the source had it is a
+# difference.  An offline dump's flags (or a run without --easyos-dump) are
+# held to the source's like every other file.
+EASYOS_XLOADED_TRUE = hashlib.sha256(b"true").hexdigest()
+EASYOS_XLOADED_FALSE = hashlib.sha256(b"false").hexdigest()
+
+
+def easyos_dump(dump_path):
+    """An EasyOS dump's (live, the working partition's names), for
+    easyos_flags: (False, ()) without one or for an offline dump."""
+    if not dump_path:
+        return False, ()
+    e = (load_json(dump_path).get("boot") or {}).get("easyos") or {}
+    names = tuple(p["at"].removeprefix("/mnt/") for p in e.get("partitions") or []
+                  if isinstance(p, dict) and p.get("role") == "wkg" and isinstance(p.get("at"), str))
+    return e.get("live") is True, names
+
+
+def easyos_flags(before, after, trees, live, names=()):
+    """For a running EasyOS's dump (LIVE; NAMES: the dump's names of its
+    working partition), load's reset of its running flags: (STAGE, WRONG,
+    RESET), the expected changes as judge_fs's own-stage rules, the flags
+    that aren't as the reset leaves them, and the flags it resets."""
+    stage, wrong, reset = [], [], []
+    if not live:
+        return stage, wrong, reset
+    for wkg, d in trees:
+        f, x = f"{wkg}/{d}/.fsckme.flg", f"{wkg}/{d}/.XLOADED"
+        plain = {hashlib.sha256(f"{n},ext4,".encode()).hexdigest() for n in (wkg.removeprefix("mnt/"),) + tuple(names)}
+        b = before.get(f) or {}
+        if b.get("type") == "file" and b.get("sha256") in plain:
+            stage.append((rf"^{re.escape(f)}$", {"missing"}, "EasyOS, dumped running: load removes rc.sysinit's running flag .fsckme.flg, as a clean shutdown (rc.shutdown) does, so the restored first boot runs no e2fsck (the user's decision, 2026-12-12)"))
+            reset.append(f)
+            if f in after:
+                wrong.append(f)
+        b = before.get(x) or {}
+        if b.get("type") == "file" and (b.get("size"), b.get("sha256")) == (4, EASYOS_XLOADED_TRUE):
+            stage.append((rf"^{re.escape(x)}$", {"content"}, "EasyOS, dumped running: load writes xwin's running flag .XLOADED false, as X's clean exit does, in place, its times kept (the user's decision, 2026-12-12)"))
+            reset.append(x)
+            a = after.get(x) or {}
+            if a.get("type") != "file" or (a.get("size"), a.get("sha256")) != (5, EASYOS_XLOADED_FALSE):
+                wrong.append(x)
+    return stage, wrong, reset
+
+
 def xfs_attr_bit(src, dst):
     """A restored XFS whose superblock has the ATTR feature bit where the
     source's hasn't: the kernel sets it when the restore makes the first
@@ -1834,6 +1953,66 @@ def timeshift_left_out(src):
     return out
 
 
+def _subvol_id(v):
+    i = v.get("id")
+    return i if isinstance(i, int) and not isinstance(i, bool) else None
+
+
+def shared_snapshot_ids(src, dst):
+    """A btrfs snapshot load makes after the main restore, as a snapshot of
+    its restored base so that it shares its extents (a shared snapshot:
+    docs/design/btrfs-snapshots.md, restore step 4), gets the next free ID
+    when a subvolume after it on the source was made first, by format: the
+    plan's note "ID 262 on the source, 268 here" (KDE Linux's
+    @system/.etc.EPOCH, a snapshot of @system/etc, before its
+    etc.mstack.v/ subvolumes).  btrfs IDs can't be set, only burnt up to.
+    Such a subvolume's source ID, and what names it (its level-0 qgroup, a
+    qgroup's parents, a subvolume's parent and top_level, the default
+    subvolume), become its ID here, in SRC, where all of this holds for its
+    filesystem: each moved subvolume is a snapshot on both sides; every
+    other subvolume's ID is past none of theirs here (and is compared as
+    usual); each moved one had a subvolume after it on the source; and the
+    moved ones keep their source order.  Otherwise nothing changes, and the
+    IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
+    ID, ID here) of each moved."""
+    out = []
+    pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
+    for fa, fb in pairs:
+        sa = {str(v.get("path")): v for v in fa.get("subvolumes") or [] if _subvol_id(v) is not None}
+        sb = {str(v.get("path")): v for v in fb.get("subvolumes") or [] if _subvol_id(v) is not None}
+        moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
+                 and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
+        if not moved:
+            continue
+        rest_a = [v["id"] for p, v in sa.items() if p not in moved]
+        rest_b = [v["id"] for p, v in sb.items() if p not in moved]
+        if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
+            continue
+        if sorted(moved, key=lambda p: sa[p]["id"]) != sorted(moved, key=lambda p: sb[p]["id"]):
+            continue
+        m = {sa[p]["id"]: sb[p]["id"] for p in moved}
+        out += [(p, sa[p]["id"], sb[p]["id"]) for p in sorted(moved, key=lambda p: sb[p]["id"])]
+        for v in fa.get("subvolumes") or []:
+            for k in ("id", "parent", "top_level"):
+                if isinstance(v.get(k), int) and v[k] in m:
+                    v[k] = m[v[k]]
+        ds = fa.get("default_subvolume")
+        if isinstance(ds, dict) and isinstance(ds.get("id"), int) and ds["id"] in m:
+            ds["id"] = m[ds["id"]]
+
+        def q(x):
+            lv, _, n = str(x).partition("/")
+            return f"0/{m[int(n)]}" if lv == "0" and n.isdigit() and int(n) in m else x
+        for g in fa.get("qgroups") or []:
+            if "qgroupid" in g:
+                g["qgroupid"] = q(g["qgroupid"])
+            if isinstance(g.get("parents"), list):
+                g["parents"] = [q(x) for x in g["parents"]]
+        if isinstance(fa.get("qgroups"), list):
+            fa["qgroups"].sort(key=lambda g: (str(g.get("qgroupid") or "")[:2], str(g.get("path") or ""), str(g.get("qgroupid") or "")))
+    return out
+
+
 def md_by_name(d):
     """A named md array (Anaconda's /dev/md/boot, /dev/md/pv00) gets its
     kernel number, md127 downwards, in the order the arrays come up at boot,
@@ -2158,7 +2337,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False):
+             gnomeos=False, eos_dump=(False, ())):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -2211,6 +2390,11 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         own_stage = own_stage + GNOMEOS_STAGE + ([GNOMEOS_RENAMED] if renamed else [])
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
+    # EasyOS (EASYOS_UPPER's comment): its own stage only, as Tiny Hat's.
+    eos = easyos_trees(before)
+    eos_flags, eos_wrong, eos_reset = easyos_flags(before, after, eos, *eos_dump)
+    own_stage = own_stage + easyos_stage(eos) + eos_flags
+    own_only = tinyhat or bool(eos)
     real, allowed = {}, {}
     renewed = set()   # (Mageia's fallback copies of GRUB, with the new GRUB's bytes)
     if mageia:
@@ -2284,6 +2468,13 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if tinyhat:
         for p in tinyhat_missing(before, th_arch):
             real.setdefault("not in the source's record (Tiny Hat's ESP, TINYHAT and THDATA)", []).append(p)
+    if eos:
+        for p in easyos_missing(before, eos):
+            real.setdefault("not in the source's record (EasyOS's kernel, initrd, sfs and Limine on the FAT)", []).append(p)
+        for p in easyos_tempwork(after, eos):
+            real.setdefault("not an empty directory in the restored record (EasyOS's .session/tempwork, which load restores empty)", []).append(p)
+        for p in eos_wrong:
+            real.setdefault("not as load's reset of a running EasyOS's flags leaves it (.fsckme.flg removed, .XLOADED false)", []).append(p)
     def is_kept(kind, q):
         return (refind and re.search(REFIND_KEPT, q)) or (anduin and re.search(ANDUINOS_KEPT, q)) or (abroot and re.search(ABROOT_KEPT, q)) \
             or (solus and re.search(SOLUS_KEPT, q)) or (kdelinux and re.search(KDELINUX_KEPT, q)) or (opensuse and re.search(OPENSUSE_KEPT, q)) or (zbm and re.search(ZBM_KEPT, q)) \
@@ -2292,7 +2483,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             or (mageia and ((re.search(MAGEIA_KEPT, q) and q not in renewed) or (q == MAGEIA_GRUBENV and kind in MAGEIA_GRUBENV_HELD)))
 
     def stage_why(kind, q):
-        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE)
+        return next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE)
                      if kind in kinds and re.search(r, q)), None)
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
@@ -2306,7 +2497,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 # Load's cp and touch -r of the remade initrd; its bytes are judged above.
                 why = "load copies the remade /boot/initrd.gz over the ESP's (as eliloconfig does)" if kind in ("content", "mtime", "atime") else None
             elif not why and not kept:
-                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if tinyhat else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
+                why = next((w for r, kinds, w in (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else [] if own_only else BOOT_STAGE) if kind in kinds and re.search(r, p)), None)
             if not why and not kept and not tu:
                 # The booted root seen again through its snapper slot
                 # (openSUSE's / is the subvolume .snapshots/N/snapshot, and
@@ -2406,6 +2597,11 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         held = [p for p in before if p.startswith(("run/tinyhat/", "persist/"))]
         print(f"Tiny Hat: no boot-stage excuse but load's log{' and a boot' + chr(39) + 's churn (--tinyhat-booted)' if th_booted else ''}: "
               f"{len(held)} paths of the ESP, TINYHAT and THDATA held to the source's")
+    if eos:
+        held = [p for p in before if p.startswith(tuple(f"{w}/" for w, _ in eos) + (EASYOS_ESP + "/",))]
+        reset = f", the running flags reset ({', '.join(eos_reset)})" if eos_reset else ""
+        print(f"EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork{reset}: {len(held)} paths of the FAT and the working "
+              f"partition ({', '.join(f'{w}/{d}' for w, d in eos)}: kernel, initrd, sfs, the session's upper) held to the source's")
     if snapcore:
         held = [p for p in before if re.search(SNAPCORE_HELD, p)]
         print(f"Ubuntu Core: no boot-stage excuse but load's log: {len(held)} paths of ubuntu-seed, ubuntu-boot, the .snaps, modeenv and state.json held to the source's")
@@ -4217,11 +4413,12 @@ def main():
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
         th_dump = rest[rest.index("--tinyhat-dump") + 1] if "--tinyhat-dump" in rest[:-1] else None
+        eos_dump = rest[rest.index("--easyos-dump") + 1] if "--easyos-dump" in rest[:-1] else None
         judge_fs(*sys.argv[2:5], no_atime="--no-atime" in rest, new_uuids="--new-uuids" in rest,
                  reforms=reformat_args(rest), swaps=swap_files_of(swaps_dump),
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
-                 gnomeos="--gnomeos" in rest)
+                 gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump))
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
@@ -4272,6 +4469,11 @@ def main():
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
     timeshift = timeshift_left_out(src)
+    shared_moved = shared_snapshot_ids(src, dst)
+    if shared_moved:
+        print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
+              "(a subvolume after each on the source was made first, by format; load's plan notes it): "
+              + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
     for d in (src, dst):
         if "--removable" in flags:
             drop_removable(d)

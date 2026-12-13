@@ -8,6 +8,8 @@
 # run 2026-12-12 (chopin): bootstrap and offline PASS; live stopped, as
 # ZimaOS's kernel has no XFS (docs/design/zimaos.md, "Restore rehearsal"),
 # so BackShot1 backs ZimaOS up offline only and live runs only when named.
+# Then BackShot1's own ZimaOS lane (bs1, below: docs/design/zimaos.md,
+# "BackShot1, offline only"), by its driver, end to end on one machine.
 # On a KVM host, through QEMU's user network, as an ordinary user:
 #
 #   zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]
@@ -40,6 +42,9 @@
 #       ~/backotter-work/zimaos-wt/dl/zimaos-x86_64-1.8.1_installer.img \
 #       ~/backotter-work/zimaos-wt/holt-out/bko-holt /mnt/bko-ram/zimaos-restore1
 #
+# The bs1 phase also needs libarchive's tar on this host (the driver's stage
+# sends the drive's tree by it): bsdtar, from libarchive-tools.
+#
 # The reserve, 20 GiB of RAM disk and 10 of memory (one 8 GiB guest at a
 # time).  Every disk is attached with discard=unmap and detect-zeroes=unmap
 # (the bootstrap's too), so zeroes written allocate nothing: the zeroing of
@@ -62,16 +67,24 @@
 #              repository 512 (p1-p6 deduplicated, p7 and p8 as files); the
 #              source's boot and the target's second restore over the first
 #              1024; records 128
-# With IMAGE ~1.9 GiB, about 17.9 GiB for all three phases (10.9 of them
-# WORK_DIR's, 7 the NVMe disks', DISK_DIR's when given).  Before anything
-# is written the run stops (exit 2) when WORK_DIR's filesystem (and
-# DISK_DIR's) has less free than its phases' share; the files a phase
-# replaces count as free.
+#   bs1        on the drive BackShot1's run: the raw stage 2048 and its own
+#              repository 2048; the drive's backshot1/ (stage --rescue: the
+#              tools, the scripts) 256; the stick's overlay, three more boots
+#              256; records 128; bs1-internal.qcow2, the source's overlay
+#              (two restores in place) 3072, in the room of target.qcow2,
+#              which bs1 deletes first when the offline phase is in PHASES
+#              and passed (not with KEEP_DISKS=1)
+# With IMAGE ~1.9 GiB, about 17.9 GiB for the first three phases (10.9 of
+# them WORK_DIR's, 7 the NVMe disks', DISK_DIR's when given), about 18.9
+# GiB for the default "bootstrap offline bs1", about 22.5 GiB for all four
+# (--reserve 24 10 then).  Before anything is written the run stops (exit
+# 2) when WORK_DIR's filesystem (and DISK_DIR's) has less free than its
+# phases' share; the files a phase replaces count as free.
 #
-# The phases (PHASES, default "bootstrap offline"; live only when named:
-# PHASES="bootstrap offline live", or "live" alone; a later phase reads
-# the earlier ones' records and disks in WORK_DIR, so a run can go on from
-# where one stopped):
+# The phases (PHASES, default "bootstrap offline bs1"; live only when named:
+# PHASES="bootstrap offline live bs1", or "live" alone; they run in that
+# order; a later phase reads the earlier ones' records and disks in
+# WORK_DIR, so a run can go on from where one stopped):
 #
 #   bootstrap  zimaos-bootstrap-qemu.sh TEST_IMG IMAGE WORK_DIR PORT, unchanged
 #              (its own three boots: the install, then two ZimaOS boots); it
@@ -127,6 +140,37 @@
 #              a boot itself changes in /etc (restored-offline's /etc against
 #              source-live's) excused.
 #
+#   bs1        BackShot1's ZimaOS lane, by this checkout's driver
+#              (backshot1/backshot1) and its scripts, unchanged, as on the
+#              A100: one QEMU for the whole phase, ZimaOS (bs1-internal.qcow2
+#              over the source, serial BKOZIMATEST, the NVRAM a copy of
+#              vars.fd), the stick (no bootindex: the firmware boots NVRAM's
+#              BootOrder, and BootNext alone takes it to the stick) and the
+#              drive; every reboot is the driver's, hands-free.
+#              ZimaOS's first boot (findmnt: does it mount the stick or the
+#              drive?  mounts-NAME.txt at each ZimaOS boot); `to-stick
+#              --no-drive`, `stage --rescue TOOLS` (HOLT, rustic-bko),
+#              `reboot`, `wait-host`; `phase1-offline` (bs1-zimaos live
+#              pushed, to-stick, bs1-zimaos backup on the stick, back to
+#              ZimaOS by BootNext); round 1, cycle-offline's words one by
+#              one: to-stick --no-drive, plan (bs1-restore --plan-only),
+#              phase2 (in place, --erase-serial BKOZIMATEST), verify-disk,
+#              reboot, wait-host, boot-check, then restored_checks against
+#              the run's baseline (zimaos.txt, as verify-disk kept it); round
+#              2: `cycle-offline RUN 1 --erase-serial BKOZIMATEST`, the same
+#              run again, restored_checks; then the NVRAM's Boot#### count and
+#              grubenv's slot keys (A_TRY doesn't build up) as after round 1.
+#              What QEMU can't be, faked around the driver only: its ssh and
+#              scp go to QEMU's port on 127.0.0.1 (shims in bs1/bin, under
+#              timeout), ZimaOS and the stick alike (BS1_HOST=127.0.0.1); the
+#              stick's sweep (find-rescue) pings nothing (ping is true) and
+#              reads an ARP table of one line, 127.0.0.1 at the driver's first
+#              MAC (BS1_PREFIX=127.0.0); the keys are the bootstrap's
+#              (HostKeyAlias bs1-thinkpad), the conf bs1/qemu.conf (host name
+#              zimatest, BKOZIMATEST, mybig512).  A driver word that fails is
+#              a FAIL; its output is in bs1/NN-WORD.log, its state in
+#              bs1/state (BS1_STATE).
+#
 # restored_checks, on each restored boot: root's SSH by key with the fixed
 # host key (the bootstrap's); slot A booted (rauc.slot=A, casaos-system0's
 # PARTUUID); no first boot (no systemd.condition-first-boot on the command
@@ -136,7 +180,7 @@
 # NVRAM entry load made (BootCurrent, read through efivarfs); sshd enabled
 # and active.
 #
-# Records in WORK_DIR, beside the bootstrap's: offline/ and live/ (the dumps,
+# Records in WORK_DIR, beside the bootstrap's: offline/, live/ and bs1/ (the dumps,
 # plans, load's output, SHA-256s, GPTs, grubenvs, fsmeta records, the
 # judges' output), facts-NAME.txt for each ZimaOS boot, console-NAME.log (QEMU's
 # serial), screen-NAME-*.png (QMP screendumps: ZimaOS prints nothing on
@@ -144,14 +188,15 @@
 # that never answers, a stage that couldn't be done) stops the run at once
 # (exit 2, "HARNESS:"); a check that fails is a FAIL (exit 1) and the run
 # goes on to what still makes sense.  A PASS deletes the disk images (the
-# stick's copy, both NVMe disks, the drive, the bootstrap's decoy) unless
-# KEEP_DISKS=1, and keeps the records; a failure keeps everything, for
-# /bkoscratch.  Every ssh to a guest runs under timeout; QEMU is waited on by
-# its own PID, never by name.
+# stick's copy, the NVMe disks and bs1's overlay and NVRAM, the drive, the
+# bootstrap's decoy) unless KEEP_DISKS=1, and keeps the records; a failure
+# keeps everything, for /bkoscratch.  Every ssh to a guest runs under
+# timeout; QEMU is waited on by its own PID, never by name.
 #
 # PORT defaults to 2973, which nothing else uses (the bootstrap phase runs
 # on it too).  RUSTIC=FILE: the rustic-bko to stage (default: the stick's).
-# DISK_DIR=DIR: both NVMe disks' images there (a cool disk).
+# DISK_DIR=DIR: the NVMe disks' images there (a cool disk).
+# BS1_STEP_LIMIT: seconds for each driver word in bs1 (default 10800).
 # ADD_SSH_KEY goes through to the bootstrap.
 #
 # Prints PASS and exits 0 if all of that held.
@@ -163,7 +208,7 @@ IMAGE=${2:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 HOLT=${3:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 W=${4:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 PORT=${5:-2973}
-PHASES=${PHASES:-bootstrap offline}
+PHASES=${PHASES:-bootstrap offline bs1}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TESTVM=$(dirname "$HERE")
 FSMETA=$TESTVM/compare/fsmeta.py
@@ -175,6 +220,8 @@ BIG=mybig512
 B=/mnt/bs1-backup                 # where the stick has the drive, as the bootstrap's
 ZD=/run/bko-zr/drive              # where ZimaOS has it (its / is a read-only squashfs)
 SUB=backshot1/zimaos-restore      # this rehearsal's directory on the drive
+DRIVER=$HERE/backshot1/backshot1  # BackShot1's driver (the bs1 phase), this checkout's
+ZHOST=zimatest                    # zimaos-bootstrap-qemu.sh's HOST: bs1.conf's SOURCE_HOST
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "zimaos-restore-qemu: HARNESS: $*" >&2; exit 2; }
@@ -193,7 +240,7 @@ check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("
 has() { [[ " $PHASES " == *" $1 "* ]]; }
 
 for p in $PHASES; do
-    case $p in bootstrap|offline|live) ;; *) echo "PHASES: bootstrap, offline and live, not $p" >&2; exit 2 ;; esac
+    case $p in bootstrap|offline|live|bs1) ;; *) echo "PHASES: bootstrap, offline, live and bs1, not $p" >&2; exit 2 ;; esac
 done
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -205,9 +252,19 @@ D=${DISK_DIR:-$W}
 mkdir -p "$D"
 D=$(cd "$D" && pwd)
 INTERNAL=$D/internal.qcow2 TARGET=$D/target.qcow2 STICK=$W/stick-restore.qcow2
+BS1SRC=$D/bs1-internal.qcow2 BS1VARS=$W/bs1-vars.fd VARS=$W/vars.fd
 K=$W/keys
 IMG=$(realpath "$IMG")
 [[ "$IMG$W$D" != *,* ]] || die "a comma in $IMG, $W or $D (QEMU's option syntax)"
+# bs1: the driver, libarchive's tar for its stage (tar_tree), and the MAC
+# its find-rescue looks for (the first of its MACS), for the ARP shim.
+if has bs1; then
+    [[ -x $DRIVER ]] || die "no BackShot1 driver at $DRIVER"
+    tar --version 2>/dev/null | grep -q bsdtar || command -v bsdtar >/dev/null ||
+        die "the bs1 phase needs libarchive's tar (bsdtar) here, for the driver's stage: apt-get install -y libarchive-tools"
+    MAC=$(sed -n 's/^MACS=(\([0-9a-f:]\{17\}\)[ )].*/\1/p' "$DRIVER")
+    [[ -n $MAC ]] || die "can't read the driver's first MAC (MACS=) in $DRIVER"
+fi
 # The header's estimate (MiB) for the phases run: WORK_DIR's and the NVMe
 # disks', and the files they replace.
 need_w=256 need_d=0 old_w=("$STICK") old_d=()
@@ -216,9 +273,16 @@ if has bootstrap; then
     need_w=$((need_w + 512 + $(mib "$IMAGE") + 512)) need_d=$((need_d + 3072))
     old_w+=("$W/stick.img" "$W/stick-key.qcow2" "$W/stick.qcow2" "$W/$BIG.raw" "$W/decoy.raw") old_d+=("$INTERNAL")
 fi
-if has offline || has live; then need_w=$((need_w + 512 + 512)); fi
+if has offline || has live || has bs1; then need_w=$((need_w + 512 + 512)); fi
 if has offline; then need_w=$((need_w + 2048 + 2048 + 128)) need_d=$((need_d + 3072)) old_d+=("$TARGET"); fi
 if has live; then need_w=$((need_w + 2048 + 512 + 128)) need_d=$((need_d + 1024)); fi
+# bs1's overlay takes the target's room when bs1 deletes it (the offline
+# phase's, passed; never with KEEP_DISKS=1).
+if has bs1; then
+    need_w=$((need_w + 2048 + 2048 + 256 + 256 + 128)) old_w+=("$BS1VARS") old_d+=("$BS1SRC")
+    if [[ ${KEEP_DISKS:-} == 1 ]] || ! has offline; then need_d=$((need_d + 3072)); fi
+    if [[ ${KEEP_DISKS:-} != 1 ]] && ! has offline; then old_d+=("$TARGET"); fi
+fi
 if [[ $(stat -c %d "$W") == "$(stat -c %d "$D")" ]]; then
     room "$W" $((need_w + need_d)) "PHASES=\"$PHASES\"" "${old_w[@]}" ${old_d[@]+"${old_d[@]}"}
 else
@@ -239,6 +303,9 @@ fi
 for f in "$INTERNAL" "$W/vars.fd" "$W/stick-key.qcow2" "$W/$BIG.raw" "$K/id_ed25519" "$K/known_hosts" "$K/ssh_host_ed25519_key.pub"; do
     [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"
 done
+if has bs1; then
+    for f in "$K/id_ed25519.pub" "$K/ssh_host_ed25519_key"; do [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"; done
+fi
 # The bootstrap's stick (its key, over TEST_IMG), under an overlay of this run's own.
 [[ $(qemu-img info -U --output=json "$W/stick-key.qcow2" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("full-backing-filename", ""))') == "$IMG" ]] ||
     die "$W/stick-key.qcow2 isn't over $IMG: give the TEST_IMG the bootstrap phase had, or run it again (PHASES)"
@@ -259,7 +326,7 @@ put() { ON_TIMEOUT=3600 as "$1" "umask 077 && mkdir -p \"\$(dirname $3)\" && cat
 pull() { as "$1" "cat $2" >"$3"; }
 
 qemu_pid=
-vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt, drive
+vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt, drive, bs1src, bs1stick
     # Zeroes written allocate nothing (the header): every disk with these.
     local n=$1 a d=() z=discard=unmap,detect-zeroes=unmap
     shift
@@ -269,18 +336,22 @@ vm() {      # vm NAME ATTACH...: QEMU in the background; ATTACH: stick, src, tgt
         src) d+=(-drive "if=none,id=src,format=qcow2,file=$INTERNAL,$z" -device "nvme,drive=src,serial=$SERIAL") ;;
         tgt) d+=(-drive "if=none,id=tgt,format=qcow2,file=$TARGET,$z" -device "nvme,drive=tgt,serial=$TSERIAL") ;;
         drive) d+=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw,$z" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512") ;;
+        # bs1: the source's overlay, and the stick plugged in but not first
+        # to boot (BootNext takes the machine there, as on the A100).
+        bs1src) d+=(-drive "if=none,id=src,format=qcow2,file=$BS1SRC,$z" -device "nvme,drive=src,serial=$SERIAL") ;;
+        bs1stick) d+=(-drive "if=none,id=stick,format=qcow2,file=$STICK,$z" -device "usb-storage,bus=usb.0,drive=stick,serial=BKOSTICK") ;;
         *) die "vm: no attachment $a" ;;
         esac
     done
     # Secure Boot's firmware with an empty store (off, but supported), and
-    # the bootstrap's NVRAM: one machine throughout.
+    # the bootstrap's NVRAM (VARS; bs1's copy of it in bs1): one machine throughout.
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
     rm -f "$W/qmp-$n.sock"
     qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -qmp "unix:$W/qmp-$n.sock,server,nowait" \
-        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$VARS" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$n.log" </dev/null >"$W/qemu-$n.log" 2>&1 &
@@ -944,8 +1015,216 @@ if has live; then
     fi
 fi
 
+# --- bs1 -------------------------------------------------------------------
+# BackShot1's ZimaOS lane by its driver (the header's bs1).  BS1: the
+# phase's directory (records, the driver's conf, keys, state and shims).
+BS1=$W/bs1
+# bs1_setup: the driver's conf, keys and shims, and the tools stage sends.
+bs1_setup() {
+    local real
+    rm -rf "$BS1"
+    mkdir -p "$BS1/bin" "$BS1/keys" "$BS1/state" "$BS1/tmp" "$BS1/tools"
+    # The machine: the bootstrap's ZimaOS, its disk, the fake mybig512.
+    printf '%s\n' "# BackShot1's machine in zimaos-restore-qemu.sh's bs1 phase (thinkpad.conf's keys)" \
+        "SOURCE_HOST=$ZHOST" "INTERNAL_SERIAL=$SERIAL" "BACKUP_LABEL=$BIG" >"$BS1/qemu.conf"
+    # The bootstrap's keys, where the driver looks (BS1_KEYS): ZimaOS and
+    # the stick present its host key, pinned under the driver's alias.
+    cp "$K/id_ed25519" "$K/id_ed25519.pub" "$K/ssh_host_ed25519_key" "$K/ssh_host_ed25519_key.pub" "$BS1/keys/"
+    chmod 600 "$BS1/keys/id_ed25519" "$BS1/keys/ssh_host_ed25519_key"
+    printf 'bs1-thinkpad %s\n' "$(cut -d' ' -f1,2 "$K/ssh_host_ed25519_key.pub")" >"$BS1/keys/known_hosts"
+    # ssh and scp to QEMU's port, under timeout (ZimaOS and the stick are
+    # both 127.0.0.1 there); find-rescue's ping and ARP table (the stick at
+    # the driver's first MAC).  On the driver's PATH only.
+    for real in ssh scp; do
+        printf '%s\n' '#!/bin/bash' "# The driver's $real, to QEMU's port $PORT, under timeout (zimaos-restore-qemu.sh, bs1)." \
+            "exec timeout --foreground \"\${BS1_QEMU_SSH_TIMEOUT:-7200}\" $(printf %q "$(type -P "$real")") -o Port=$PORT \"\$@\"" >"$BS1/bin/$real"
+        chmod 755 "$BS1/bin/$real"
+    done
+    ln -s "$(type -P true)" "$BS1/bin/ping"
+    printf '%s\n' '#!/bin/sh' "# find-rescue's ARP table in QEMU: the stick, behind the port on 127.0.0.1 (zimaos-restore-qemu.sh, bs1)." \
+        "echo '? (127.0.0.1) at $MAC [ether] on lo'" >"$BS1/bin/arp"
+    chmod 755 "$BS1/bin/arp"
+    # What stage --rescue sends: this branch's bko-holt, rustic-bko (RUSTIC's,
+    # else the stick's: bs1_rustic).
+    ln -s "$(realpath "$HOLT")" "$BS1/tools/bko-holt"
+    [[ -z ${RUSTIC:-} ]] || ln -s "$(realpath "$RUSTIC")" "$BS1/tools/rustic-bko"
+}
+# bs1_rustic: the stick's rustic-bko into the tools, unless RUSTIC gave one.
+bs1_rustic() {
+    [[ ! -e $BS1/tools/rustic-bko ]] || return 0
+    if ! on backotter 'cat "$(command -v rustic-bko)"' >"$BS1/tools/rustic-bko" || [[ ! -s $BS1/tools/rustic-bko ]]; then
+        die "the stick has no rustic-bko (give RUSTIC=FILE)"
+    fi
+    chmod 755 "$BS1/tools/rustic-bko"
+}
+# drv NAME WORD ARGS...: the driver's WORD, as the controller runs it, with
+# the phase's conf, keys, state and shims; its output in bs1/NAME.log.
+drv() {
+    local n=$1 rc=0 t0=$SECONDS
+    shift
+    env PATH="$BS1/bin:$PATH" BS1_CONF="$BS1/qemu.conf" BS1_KEYS="$BS1/keys" BS1_STATE="$BS1/state" \
+        BS1_HOST=127.0.0.1 BS1_PREFIX=127.0.0 TMPDIR="$BS1/tmp" \
+        timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER" "$@" </dev/null >"$BS1/$n.log" 2>&1 || rc=$?
+    echo "  backshot1 $*: exit $rc, $((SECONDS - t0)) s (bs1/$n.log)"
+    grep -E '^(RUN=|ENTRY=|backshot1:|=== |.*(PHASE 1 OK|VERIFY-DISK:|BOOT:|LIVE OK))' "$BS1/$n.log" | tail -n 8 | sed 's/^/    /' || true
+    shot bs1 "$n"
+    return "$rc"
+}
+# bs1_step NAME WORD ARGS...: drv, and a FAIL (false) if the word fails.
+bs1_step() {
+    if drv "$@"; then echo "  ok    bs1: backshot1 ${*:2}"; return 0; fi
+    echo "  FAIL  bs1: backshot1 ${*:2} (bs1/$1.log)"
+    fails+=("bs1:$1")
+    return 1
+}
+# bs1_wait_host NAME: the driver's wait-host; when its 630 s weren't
+# enough, that is a FAIL, and up to 600 s more so the rest can go on.
+bs1_wait_host() {
+    bs1_step "$1" wait-host && return 0
+    echo "    waiting up to 600 s more for ZimaOS, so the rest can go on"
+    wait_ssh root 600
+}
+# USBMOUNTS: sh for ZimaOS: the USB disks' partitions, and which are mounted.
+USBMOUNTS=$(cat <<'EOF'
+for d in $(lsblk -dnro NAME,TRAN | awk '$2 == "usb" { print $1 }'); do
+    lsblk -rno NAME,FSTYPE,LABEL "/dev/$d" | sed "s|^|usb $d: |"
+    findmnt -rno SOURCE,TARGET,FSTYPE,OPTIONS | awk -v d="/dev/$d" 'index($1, d) == 1 { print "MOUNTED " $0 }'
+done
+EOF
+)
+# bs1_mounts NAME: whether this ZimaOS boot mounted anything of the stick
+# or the drive (bs1/mounts-NAME.txt).
+bs1_mounts() {
+    on root "$USBMOUNTS" >"$BS1/mounts-$1.txt" 2>&1 || true
+    if grep -q '^MOUNTED ' "$BS1/mounts-$1.txt"; then
+        echo "  $1: ZimaOS has mounted these of the USB disks (bs1/mounts-$1.txt):"
+        sed -n 's/^MOUNTED /    /p' "$BS1/mounts-$1.txt"
+    else
+        echo "  $1: ZimaOS mounted nothing of the stick or the drive (bs1/mounts-$1.txt)"
+    fi
+}
+# bs1_boot NAME: a ZimaOS boot recorded: startup done, facts, bs1_mounts.
+bs1_boot() { wait_boot "$1"; facts "$1"; bs1_mounts "$1"; }
+# bs1_baseline RUN: restored_checks' source records (bs1/src-*.txt) from
+# the run's baseline, zimaos.txt as verify-disk kept it in the driver's state.
+bs1_baseline() {
+    local z=$BS1/state/zimaos/runs/$1/zimaos.txt
+    [[ -s $z ]] || return 1
+    sed -n 's/^grubenv //p' "$z" >"$BS1/src-grubenv.txt"
+    sed -n 's/^hostname //p' "$z" >"$BS1/src-hostname.txt"
+    sed -n 's/^helper //p' "$z" >"$BS1/src-helper.txt"
+    sed -n 's/^generation //p' "$z" | LC_ALL=C sort >"$BS1/src-generations.txt"
+}
+# EFICOUNT: sh for ZimaOS: the firmware's Boot#### entries in efivarfs (cycle's count).
+EFICOUNT='efi_mount; ls /sys/firmware/efi/efivars | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c$"'
+# bs1_round N RUN LOG: round N's restored ZimaOS (up), against the run's
+# baseline: the boot check's verdict in LOG, restored_checks, the NVRAM.
+bs1_round() {
+    local n=bs1-round$1 e f
+    check "$n: the driver's boot-check said BOOT: PASS (bs1/$3)" grep -q 'BOOT: PASS' "$BS1/$3"
+    if ! bs1_baseline "$2" || [[ ! -s $BS1/state/zimaos/runs/$2/entry ]]; then
+        echo "  FAIL  $n: no baseline and entry in the driver's state (verify-disk keeps them)"
+        fails+=("$n-state")
+        return 0
+    fi
+    e=$(tr 'a-f' 'A-F' <"$BS1/state/zimaos/runs/$2/entry")
+    wait_boot "$n"
+    bs1_mounts "$n"
+    restored_checks "$n" bs1 "$e"
+    { on root 'ls -1A /mnt/overlay/.etc-state/generations' 2>/dev/null || true; } | LC_ALL=C sort >"$BS1/round$1-generations-all.txt"
+    check "$n: no /etc rebuild (.etc-state's generations the baseline's)" cmp -s "$BS1/src-generations.txt" "$BS1/round$1-generations-all.txt"
+    for f in restored-generations.txt restored-state.json restored-grubenv.txt; do
+        mv -f "$BS1/$f" "$BS1/round$1-${f#restored-}" 2>/dev/null || true
+    done
+    on root "$EFIVARS"'
+             efi_mount; efibootmgr -v' >"$W/efibootmgr-$n.txt" 2>&1 || true
+    nvram_checks "$n" "$e"
+    check "$n: one BKO rescue entry at most (to-stick replaces the stick's)" \
+        test "$(grep -cE '^Boot[0-9A-F]{4}\*? BKO rescue' "$W/efibootmgr-$n.txt")" -le 1
+    on root "$EFIVARS
+             $EFICOUNT" >"$BS1/entries-round$1.txt" 2>&1 || true
+    echo "  $n: $(head -n 1 "$BS1/entries-round$1.txt") Boot#### entries in the NVRAM"
+}
+# bs1_off: the machine off, whichever system is up; then this QEMU gone.
+bs1_off() {
+    if ON_TIMEOUT=30 on root true 2>/dev/null; then vm_off root 'systemctl poweroff'
+    elif ON_TIMEOUT=30 on backotter true 2>/dev/null; then vm_off backotter 'sync; sudo -n systemctl poweroff'
+    fi
+    vm_kill
+}
+# bs1_run: the phase on its machine; a word that fails ends it (a FAIL).
+bs1_run() {
+    local run h
+    vm bs1 bs1src bs1stick drive
+    shots bs1 20 40 60 90 120 180 240 300
+    echo "== bs1-zimaos1: ZimaOS from NVRAM, the stick and the drive plugged in"
+    wait_ssh root 900 || die "ZimaOS never answered with the stick and the drive plugged in (screen-bs1-*.png): did the firmware boot the stick?"
+    h=$(on root 'cat /proc/sys/kernel/hostname') || die "can't read ZimaOS's host name"
+    [[ $h == "$ZHOST" ]] || die "ZimaOS's host name is $h, not the bootstrap's $ZHOST (bs1.conf's SOURCE_HOST)"
+    bs1_boot bs1-zimaos1
+
+    echo "== bs1: the drive staged from the stick (ZimaOS can't mount it)"
+    bs1_step 01-to-stick to-stick --no-drive || return 0
+    bs1_rustic
+    bs1_step 02-stage stage --rescue "$BS1/tools" || return 0
+    h=$(as backotter "d=\$(findmnt -nro TARGET -S LABEL=$BIG | head -n 1) && sha256sum \"\$d/backshot1/bin/bko-holt\"" | cut -d' ' -f1) || true
+    check "bs1: the drive's backshot1/bin/bko-holt is HOLT (SHA-256)" test "${h:-none}" = "$(sha256sum <"$HOLT" | cut -d' ' -f1)"
+    bs1_step 03-reboot reboot || return 0
+    bs1_wait_host 04-wait-host || return 0
+    bs1_boot bs1-zimaos2
+
+    echo "== bs1: phase 1, offline (the live gate on ZimaOS, the backup on the stick)"
+    bs1_step 05-phase1-offline phase1-offline || return 0
+    run=$(sed -n 's/^RUN=//p' "$BS1/05-phase1-offline.log" | tail -n 1)
+    check "bs1: phase1-offline: the live gate passed (LIVE OK)" grep -q 'LIVE OK: ZimaOS 1\.8' "$BS1/05-phase1-offline.log"
+    check "bs1: phase1-offline: the backup passed (PHASE 1 OK), its run named from the layout (${run:-none})" \
+        bash -c 'grep -q "PHASE 1 OK: " "$1" && [[ $2 =~ ^zimaos-1\.8\.1-[0-9]{8}-[0-9]{6}$ ]]' bash "$BS1/05-phase1-offline.log" "$run"
+    [[ $run =~ ^[A-Za-z0-9._-]+$ ]] || { echo "  FAIL  bs1: no run to restore"; fails+=(bs1-run); return 0; }
+    bs1_boot bs1-source
+
+    echo "== bs1-round1: $run in place, cycle-offline's words one by one"
+    bs1_step 06-to-stick to-stick --no-drive || return 0
+    bs1_step 07-plan plan "$run" || return 0
+    bs1_step 08-phase2 phase2 "$run" || return 0
+    bs1_step 09-verify-disk verify-disk "$run" || return 0
+    bs1_step 10-reboot reboot || return 0
+    bs1_wait_host 11-wait-host || return 0
+    bs1_step 12-boot-check boot-check "$run" || true
+    bs1_round 1 "$run" 12-boot-check.log
+
+    echo "== bs1-round2: $run again, by cycle-offline"
+    bs1_step 13-cycle-offline cycle-offline "$run" 1 --erase-serial "$SERIAL" || return 0
+    bs1_round 2 "$run" 13-cycle-offline.log
+    check "bs1: the NVRAM's Boot#### count holds ($(head -n 1 "$BS1/entries-round1.txt"), then $(head -n 1 "$BS1/entries-round2.txt"))" \
+        bash -c '[[ $(head -n 1 "$1") =~ ^[0-9]+$ ]] && cmp -s "$1" "$2"' bash "$BS1/entries-round1.txt" "$BS1/entries-round2.txt"
+    check "bs1: A_TRY doesn't build up: grubenv's slot keys after round 2 are round 1's" \
+        same_lines "$BS1/round1-grubenv.txt" "$BS1/round2-grubenv.txt" '^(ORDER|A_OK|A_TRY|B_OK|B_TRY)='
+}
+if has bs1; then
+    echo "== bs1: BackShot1's ZimaOS lane by its driver ($DRIVER)"
+    # The offline restore's target, checked, makes room for bs1's overlay;
+    # kept with KEEP_DISKS=1 or after a FAIL.
+    if [[ -e $TARGET ]]; then
+        if [[ ${KEEP_DISKS:-} != 1 && ${#fails[@]} == 0 ]]; then
+            rm -f "$TARGET"
+            echo "  target.qcow2 deleted: bs1's overlay takes its room"
+        else
+            room "$D" 3072 "bs1's overlay beside target.qcow2 (kept)" "$BS1SRC"
+        fi
+    fi
+    bs1_setup
+    rm -f "$BS1SRC"
+    qemu-img create -q -f qcow2 -F qcow2 -b "$INTERNAL" "$BS1SRC"
+    cp "$W/vars.fd" "$BS1VARS"
+    VARS=$BS1VARS
+    bs1_run
+    bs1_off
+    VARS=$W/vars.fd
+fi
+
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 if [[ ${KEEP_DISKS:-} != 1 ]]; then
-    rm -f "$W/stick-key.qcow2" "$W/stick.qcow2" "$STICK" "$INTERNAL" "$TARGET" "$W/$BIG.raw" "$W/decoy.raw"
+    rm -f "$W/stick-key.qcow2" "$W/stick.qcow2" "$STICK" "$INTERNAL" "$TARGET" "$W/$BIG.raw" "$W/decoy.raw" "$BS1SRC" "$BS1VARS"
+    rm -rf "$W/bs1/tools"
 fi
 echo PASS

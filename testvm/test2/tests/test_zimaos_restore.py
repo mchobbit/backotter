@@ -88,7 +88,7 @@ class Script(unittest.TestCase):
             r = subprocess.run([BASH, str(QEMU), "a", "b", "c", d], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PHASES="offline restore"))
         self.assertEqual(r.returncode, 2)
-        self.assertIn("PHASES: bootstrap, offline and live, not restore", r.stderr)
+        self.assertIn("PHASES: bootstrap, offline, live and bs1, not restore", r.stderr)
 
     def test_no_holt_is_a_harness_stop(self):
         with tempfile.TemporaryDirectory() as d:
@@ -119,9 +119,10 @@ class Script(unittest.TestCase):
     def test_constants(self):
         self.assertIn("PORT=${5:-2973}", QTEXT)
         self.assertIn("SERIAL=BKOZIMATEST TSERIAL=BKOZIMARESTORE SIZE=32G", QTEXT)
-        # live only when named (ZimaOS's kernel has no XFS: BackShot1 is offline only).
-        self.assertIn("PHASES=${PHASES:-bootstrap offline}", QTEXT)
-        self.assertIn('PHASES, default "bootstrap offline"; live only when named', QTEXT)
+        # live only when named (ZimaOS's kernel has no XFS: BackShot1 is
+        # offline only); BackShot1's own lane (bs1) by default.
+        self.assertIn("PHASES=${PHASES:-bootstrap offline bs1}\n", QTEXT)
+        self.assertIn('PHASES, default "bootstrap offline bs1"; live only when named', QTEXT)
         # The bootstrap's own serial and host key alias: one machine.
         b = BOOTSTRAP.read_text()
         self.assertIn("SERIAL=BKOZIMATEST", b)
@@ -154,8 +155,11 @@ class Script(unittest.TestCase):
         self.assertIn("z=discard=unmap,detect-zeroes=unmap", QTEXT)
         for f in ("$STICK", "$INTERNAL", "$TARGET", "$W/$BIG.raw"):
             self.assertIn(f"file={f},$z\"", QTEXT)
-        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*"', QTEXT)), 4)
-        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*,\$z"', QTEXT)), 4)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*"', QTEXT)), 6)
+        self.assertEqual(len(re.findall(r'-drive "if=none,[^"]*,\$z"', QTEXT)), 6)
+        # bs1's one machine: the source's overlay, the stick (not first to
+        # boot: BootNext takes it there), the drive.
+        self.assertRegex(QTEXT, r"(?m)^    vm bs1 bs1src bs1stick drive$")
 
     def test_refusal_then_restore(self):
         off = QTEXT[QTEXT.index("# --- offline"):QTEXT.index("# --- live")]
@@ -654,6 +658,291 @@ class JudgeEtc(unittest.TestCase):
             r = subprocess.run([sys.executable, "-I", str(JUDGE), *args], capture_output=True, text=True, timeout=60)
             self.assertNotEqual(r.returncode, 0, args)
             self.assertIn("usage: zimaos-judge.py fs", r.stderr)
+
+
+DRIVER = TESTVM / "realworld" / "backshot1" / "backshot1"
+BS1_ZIMAOS = TESTVM / "realworld" / "backshot1" / "bs1-zimaos"
+
+
+def qfn(name, text=QTEXT):
+    """A function of TEXT (the script's, by default), from `NAME() {` to its closing brace."""
+    m = re.search(rf"(?ms)^{re.escape(name)}\(\) \{{.*?^\}}$", text)
+    assert m, f"no {name}() in the text"
+    return m.group(0)
+
+
+def bs1_section():
+    return QTEXT[QTEXT.index("# --- bs1 "):QTEXT.rindex('if ((${#fails[@]})); then')]
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Bs1(unittest.TestCase):
+    """The bs1 phase: BackShot1's ZimaOS lane rehearsed by its own driver."""
+
+    def test_after_the_other_phases(self):
+        for a, b in (("# --- offline", "# --- live"), ("# --- live", "# --- bs1 "), ("# --- bs1 ", "echo PASS")):
+            self.assertLess(QTEXT.index(a), QTEXT.index(b))
+        self.assertIn("DRIVER=$HERE/backshot1/backshot1", QTEXT)
+        self.assertTrue(DRIVER.is_file())
+
+    def test_driver_words_in_order(self):
+        sec = bs1_section()
+        steps = re.findall(r"(?m)^\s*bs1_(?:step|wait_host) (\d\d)-(\S+)(.*?)(?: \|\| .*)?$", sec)
+        self.assertEqual([(n, w, a.strip()) for n, w, a in steps], [
+            ("01", "to-stick", "to-stick --no-drive"),
+            ("02", "stage", 'stage --rescue "$BS1/tools"'),
+            ("03", "reboot", "reboot"),
+            ("04", "wait-host", ""),
+            ("05", "phase1-offline", "phase1-offline"),
+            ("06", "to-stick", "to-stick --no-drive"),
+            ("07", "plan", 'plan "$run"'),
+            ("08", "phase2", 'phase2 "$run"'),
+            ("09", "verify-disk", 'verify-disk "$run"'),
+            ("10", "reboot", "reboot"),
+            ("11", "wait-host", ""),
+            ("12", "boot-check", 'boot-check "$run"'),
+            ("13", "cycle-offline", 'cycle-offline "$run" 1 --erase-serial "$SERIAL"'),
+        ])
+        self.assertIn("bs1_step \"$1\" wait-host", qfn("bs1_wait_host"))
+        # Round 1 is cycle-offline's round, word for word.
+        drv = DRIVER.read_text()
+        cyc = drv[drv.index("\ncycle-offline)"):]
+        self.assertIn('"$0" to-stick --no-drive', cyc)
+        loop = re.search(r"for step in ([a-z0-9 -]+); do", cyc).group(1).split()
+        self.assertEqual(loop, ["plan", "phase2", "verify-disk", "reboot", "wait-host", "boot-check"])
+        self.assertEqual([w for n, w, _ in steps if "06" <= n <= "12"], ["to-stick"] + loop)
+        # Each word the phase runs is one of the driver's.
+        for w in ("to-stick", "stage", "reboot", "wait-host", "phase1-offline", "plan", "phase2", "verify-disk",
+                  "boot-check", "cycle-offline", "find-rescue"):
+            self.assertRegex(drv, rf"(?m)^{re.escape(w)}\)$")
+        # Every word that fails is a FAIL, and ends the phase but for boot-check
+        # (the restored ZimaOS is up: the rest is still checked).
+        self.assertEqual(len(re.findall(r"\|\| return 0$", sec, re.M)), 13)
+        self.assertIn('bs1_step 12-boot-check boot-check "$run" || true', sec)
+        self.assertIn('fails+=("bs1:$1")', qfn("bs1_step"))
+
+    def test_driver_env(self):
+        d = qfn("drv")
+        for want in ('PATH="$BS1/bin:$PATH"', 'BS1_CONF="$BS1/qemu.conf"', 'BS1_KEYS="$BS1/keys"', 'BS1_STATE="$BS1/state"',
+                     "BS1_HOST=127.0.0.1", "BS1_PREFIX=127.0.0", 'TMPDIR="$BS1/tmp"', 'timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER"',
+                     "</dev/null"):
+            self.assertIn(want, d)
+        # Each knob is the driver's own.
+        drv = DRIVER.read_text()
+        for want in ("${BS1_CONF:-", "${BS1_HOST:-", "${BS1_STATE:-", "${BS1_KEYS:-", "${BS1_PREFIX:-}", "HostKeyAlias=bs1-thinkpad"):
+            self.assertIn(want, drv)
+        # No bs1-zimaos knob forced: its waits, ages and paths are as on the A100.
+        for knob in ("BS1_ZIMAOS_WAIT", "BS1_ZIMAOS_LIVE_AGE", "ZIMAOS_GRUBENV", "STICK_MARKER", "BS1_EFI"):
+            self.assertNotIn(knob, QTEXT)
+        # The stick plugged in, not first to boot; the source an overlay; the NVRAM a copy.
+        self.assertRegex(QTEXT, r'bs1stick\) d\+=\(-drive "if=none,id=stick,format=qcow2,file=\$STICK,\$z" -device "usb-storage,bus=usb\.0,drive=stick,serial=BKOSTICK"\)')
+        self.assertRegex(QTEXT, r'bs1src\) d\+=\(-drive "if=none,id=src,format=qcow2,file=\$BS1SRC,\$z" -device "nvme,drive=src,serial=\$SERIAL"\)')
+        self.assertIn('qemu-img create -q -f qcow2 -F qcow2 -b "$INTERNAL" "$BS1SRC"', QTEXT)
+        self.assertIn('cp "$W/vars.fd" "$BS1VARS"', QTEXT)
+        self.assertIn('-drive "if=pflash,format=raw,unit=1,file=$VARS"', QTEXT)
+        self.assertEqual(QTEXT.count("bootindex="), 1)
+
+    def setup_env(self, d):
+        """bs1_setup run in D, with a fake K, HOLT and real ssh/scp; returns BS1."""
+        k = Path(d, "keys")
+        k.mkdir()
+        for f in ("id_ed25519", "ssh_host_ed25519_key"):
+            (k / f).write_text("PRIVATE " + f + "\n")
+        (k / "id_ed25519.pub").write_text("ssh-ed25519 AAAAuser zimaos-bootstrap-qemu\n")
+        (k / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAhost root@zimaos-bootstrap-qemu\n")
+        fb = Path(d, "real")
+        fb.mkdir()
+        for n in ("ssh", "scp"):
+            (fb / n).write_text(f'#!/bin/sh\necho "REAL-{n} $*"\n')
+            (fb / n).chmod(0o755)
+        holt = Path(d, "bko-holt")
+        holt.write_text("#!/bin/sh\n")
+        holt.chmod(0o755)
+        m = re.search(r"(?m)^    MAC=\$\((.*)\)$", QTEXT).group(1)
+        body = "\n".join([
+            'die() { echo "HARNESS: $*" >&2; exit 2; }',
+            f'W={d}/w K={k} HOLT={holt} PORT=2973 SERIAL=BKOZIMATEST BIG=mybig512 DRIVER={DRIVER}',
+            re.search(r"(?m)^ZHOST=\S+", QTEXT).group(0),
+            "BS1=$W/bs1",
+            f"MAC=$({m})",
+            qfn("bs1_setup"), "bs1_setup", 'echo "MAC $MAC"'])
+        r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PATH=f"{fb}{os.pathsep}{os.environ['PATH']}"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return Path(d, "w", "bs1"), r.stdout
+
+    def test_setup(self):
+        drv = DRIVER.read_text()
+        macs = re.search(r"(?m)^MACS=\(([^)]*)\)", drv).group(1).split()
+        with tempfile.TemporaryDirectory() as d:
+            b, out = self.setup_env(d)
+            self.assertIn(f"MAC {macs[0]}", out)
+            # The conf: the bootstrap's ZimaOS (zimaos-bootstrap-qemu.sh's HOST and serial), the fake mybig512.
+            conf = (b / "qemu.conf").read_text()
+            for want in ("SOURCE_HOST=zimatest", "INTERNAL_SERIAL=BKOZIMATEST", "BACKUP_LABEL=mybig512"):
+                self.assertIn(want + "\n", conf)
+            self.assertIn("HOST=zimatest", BOOTSTRAP.read_text())
+            r = subprocess.run([BASH, "-c", f'. {b}/qemu.conf; echo "$SOURCE_HOST $INTERNAL_SERIAL $BACKUP_LABEL"'],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), "zimatest BKOZIMATEST mybig512")
+            # The keys where the driver looks, its alias pinned to the bootstrap's host key.
+            self.assertEqual((b / "keys/known_hosts").read_text(), "bs1-thinkpad ssh-ed25519 AAAAhost\n")
+            for f in ("id_ed25519", "ssh_host_ed25519_key"):
+                self.assertEqual(stat.S_IMODE((b / "keys" / f).stat().st_mode), 0o600)
+            for f in ("id_ed25519.pub", "ssh_host_ed25519_key.pub"):
+                self.assertTrue((b / "keys" / f).is_file())
+            # ssh and scp to QEMU's port, under timeout.
+            for n in ("ssh", "scp"):
+                self.assertIn("timeout --foreground", (b / "bin" / n).read_text())
+                r = subprocess.run([str(b / "bin" / n), "-o", "BatchMode=yes", "root@127.0.0.1", "true"], capture_output=True,
+                                   text=True, timeout=30)
+                self.assertEqual(r.stdout.strip(), f"REAL-{n} -o Port=2973 -o BatchMode=yes root@127.0.0.1 true")
+            # find-rescue's sweep: ping answers at once; the driver's own
+            # neigh_table reads the ARP shim as the stick at its first MAC.
+            self.assertEqual(subprocess.run([str(b / "bin/ping"), "-c", "1", "127.0.0.9"], timeout=30).returncode, 0)
+            r = subprocess.run([BASH, "-c", qfn("neigh_table", drv) + "\nneigh_table"], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, PATH=f"{b}/bin{os.pathsep}{os.environ['PATH']}"))
+            self.assertEqual(r.stdout, f"127.0.0.1 {macs[0]}\n", r.stderr)
+            # What stage --rescue sends: this branch's bko-holt.
+            self.assertEqual(os.path.realpath(b / "tools/bko-holt"), os.path.realpath(Path(d, "bko-holt")))
+            self.assertFalse((b / "tools/rustic-bko").exists())
+            for sub in ("state", "tmp"):
+                self.assertTrue((b / sub).is_dir())
+
+    def test_net_falls_back_to_the_prefix(self):
+        # net_cidr: nothing from ZimaOS (no NIC with one of MACS in QEMU),
+        # so BS1_PREFIX; net_sweeps sweeps its /24.
+        drv = DRIVER.read_text()
+        body = "on_host() { return 1; }\nSTATE=$1\n" + qfn("net_cidr", drv) + "\n" + qfn("net_sweeps", drv) + "\nnet_sweeps $(net_cidr)"
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([BASH, "-c", body, "x", d], capture_output=True, text=True, timeout=30,
+                               env=dict(os.environ, BS1_PREFIX="127.0.0"))
+        self.assertEqual(r.stdout, "127.0.0\n", r.stderr)
+
+    def test_baseline(self):
+        # restored_checks' source records from the run's zimaos.txt (bs1-zimaos's zimaos_baseline).
+        z = "\n".join(["format 1", "disk nvme0n1", "gpt p1 Partition name: 'casaos-boot'", "fat uuid 1234-ABCD",
+                       "grubenv ORDER=A B", "grubenv A_OK=1", "grubenv A_TRY=0", "grubenv B_OK=0", "grubenv MACHINE_ID=abc",
+                       "raw p1 134217728 aa", "generation 2", "generation 10", "hostname zimatest", "helper 1"]) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d, "bs1/state/zimaos/runs/zimaos-1.8.1-20261213-010203")
+            run.mkdir(parents=True)
+            (run / "zimaos.txt").write_text(z)
+            r = subprocess.run([BASH, "-c", f"BS1={d}/bs1\n" + qfn("bs1_baseline") + "\nbs1_baseline zimaos-1.8.1-20261213-010203 && echo ok; bs1_baseline none || echo no"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout, "ok\nno\n", r.stderr)
+            b = Path(d, "bs1")
+            self.assertEqual((b / "src-grubenv.txt").read_text(), "ORDER=A B\nA_OK=1\nA_TRY=0\nB_OK=0\nMACHINE_ID=abc\n")
+            self.assertEqual((b / "src-hostname.txt").read_text(), "zimatest\n")
+            self.assertEqual((b / "src-helper.txt").read_text(), "1\n")
+            self.assertEqual((b / "src-generations.txt").read_text(), "10\n2\n")
+        # zimaos_baseline writes those lines.
+        zb = qfn("zimaos_baseline", BS1_ZIMAOS.read_text())
+        for want in ('"hostname ', '"helper ', "sed 's/^/generation /'"):
+            self.assertIn(want, zb)
+        self.assertIn("sed 's/^/grubenv /'", qfn("disk_facts", BS1_ZIMAOS.read_text()))
+
+    def test_rounds(self):
+        rnd = qfn("bs1_round")
+        for want in ("grep -q 'BOOT: PASS'", 'restored_checks "$n" bs1 "$e"', 'nvram_checks "$n" "$e"', "BKO rescue", "$EFICOUNT",
+                     "ls -1A /mnt/overlay/.etc-state/generations", "state/zimaos/runs/$2/entry"):
+            self.assertIn(want, rnd)
+        sec = bs1_section()
+        self.assertIn('bs1_round 1 "$run" 12-boot-check.log', sec)
+        self.assertIn('bs1_round 2 "$run" 13-cycle-offline.log', sec)
+        # The second round against the first: the entry count holds, A_TRY doesn't build up.
+        self.assertIn('"$BS1/entries-round1.txt" "$BS1/entries-round2.txt"', sec)
+        self.assertIn("same_lines \"$BS1/round1-grubenv.txt\" \"$BS1/round2-grubenv.txt\" '^(ORDER|A_OK|A_TRY|B_OK|B_TRY)='", sec)
+        # cycle's count, as the driver's efi_entry_count has it.
+        drv = DRIVER.read_text()
+        self.assertIn("Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c", qfn("efi_entry_count", drv))
+        self.assertIn("Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c$", QTEXT)
+        # Each ZimaOS boot records whether it mounted the stick or the drive.
+        self.assertEqual(len(re.findall(r"(?m)^    bs1_boot bs1-", sec)), 3)
+        self.assertIn('bs1_mounts "$n"', rnd)
+        self.assertIn('TRAN | awk \'$2 == "usb"', QTEXT)
+        # The phase checks the staged bko-holt is HOLT, and the run's name.
+        self.assertIn("the drive's backshot1/bin/bko-holt is HOLT (SHA-256)", sec)
+        self.assertIn(r"^zimaos-1\.8\.1-[0-9]{8}-[0-9]{6}$", sec)
+
+    def test_round_check_helpers(self):
+        # bs1_round's NVRAM and generation checks on records as ZimaOS gives them.
+        nv = "BootCurrent: 0003\nBootOrder: 0003,0001,0004\nBoot0001* UEFI QEMU USB HARDDRIVE\nBoot0003* ZimaOS\tHD(1,GPT,x)/File(\\EFI\\BOOT\\BOOTX64.EFI)\nBoot0004 BKO rescue\tHD(2,GPT,y)\n"
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "efibootmgr-bs1-round1.txt").write_text(nv)
+            body = "\n".join([f"W={d}", "fails=()", qfn("check"), qfn("nvram_checks"),
+                              'nvram_checks bs1-round1 0003',
+                              "check one-bko test \"$(grep -cE '^Boot[0-9A-F]{4}\\*? BKO rescue' \"$W/efibootmgr-bs1-round1.txt\")\" -le 1",
+                              'echo "fails ${#fails[@]}"'])
+            r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=30)
+            self.assertIn("fails 0", r.stdout, r.stdout + r.stderr)
+            Path(d, "efibootmgr-bs1-round1.txt").write_text(nv + "Boot0005* BKO rescue\tHD(2,GPT,y)\n")
+            r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=30)
+            self.assertIn("FAIL  one-bko", r.stdout)
+
+    def test_space(self):
+        # bs1: the drive's stage and repository 2048 + 2048, its backshot1/
+        # 256, the stick's three boots 256, records 128 (WORK_DIR); the
+        # overlay 3072 in the room of the offline phase's target, deleted
+        # first (KEEP_DISKS=1 keeps it: 3072 more).
+        base = 256 + 512 + 1 + 512 + 3072 + 1024 + 4224 + 3072
+        bs1 = 2048 + 2048 + 256 + 256 + 128
+        for phases, env, need in ((None, {}, base + bs1), ("bootstrap offline bs1", {}, base + bs1),
+                                  ("bootstrap offline bs1", {"KEEP_DISKS": "1"}, base + bs1 + 3072),
+                                  ("bs1", {}, 256 + 1024 + bs1 + 3072),
+                                  ("bootstrap offline live bs1", {}, base + 2688 + 1024 + bs1)):
+            with tempfile.TemporaryDirectory() as d:
+                img, image, holt = Path(d, "test.img"), Path(d, "inst.img"), Path(d, "bko-holt")
+                img.write_text("x")
+                with open(image, "wb") as f:
+                    f.truncate(1048576)
+                holt.write_text("#!/bin/sh\n")
+                holt.chmod(0o755)
+                path = fake_df(d)
+                Path(d, "fakebin", "bsdtar").write_text("#!/bin/sh\n")
+                Path(d, "fakebin", "bsdtar").chmod(0o755)
+                e = {k: v for k, v in os.environ.items() if k not in ("PHASES", "KEEP_DISKS")}
+                e.update(PATH=path, FREE_KIB="1024", **env)
+                if phases:
+                    e["PHASES"] = phases
+                r = subprocess.run([BASH, str(QEMU), str(img), str(image), str(holt), str(Path(d, "w"))],
+                                   capture_output=True, text=True, timeout=30, env=e)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn(f"needs {need} MiB (the header's estimate)", r.stderr, (phases, env))
+        # The default within --reserve 20 10 (IMAGE 1946 MiB, as the header's).
+        self.assertLess(base - 1 + 1946 + bs1, 20 * 1024)
+        self.assertIn("about 18.9\n# GiB for the default", QTEXT)
+        self.assertIn("--reserve 24 10 then", QTEXT)
+
+    def test_target_and_disks(self):
+        sec = bs1_section()
+        self.assertIn('if [[ ${KEEP_DISKS:-} != 1 && ${#fails[@]} == 0 ]]; then\n            rm -f "$TARGET"', sec)
+        self.assertIn('room "$D" 3072 "bs1\'s overlay beside target.qcow2 (kept)" "$BS1SRC"', sec)
+        tail = QTEXT[QTEXT.rindex('if ((${#fails[@]})); then'):]
+        for f in ('"$BS1SRC"', '"$BS1VARS"', 'rm -rf "$W/bs1/tools"'):
+            self.assertIn(f, tail)
+        self.assertIn("BS1SRC=$D/bs1-internal.qcow2 BS1VARS=$W/bs1-vars.fd VARS=$W/vars.fd", QTEXT)
+        # The machine off at the end, whichever system is up; QEMU by its PID.
+        self.assertIn("bs1_run\n    bs1_off\n", sec)
+        self.assertIn("vm_kill", qfn("bs1_off"))
+
+    def test_needs_bsdtar(self):
+        self.assertIn("apt-get install -y libarchive-tools", QTEXT)
+        # tar_tree's own rule: libarchive's tar, as tar or as bsdtar.
+        self.assertIn("bsdtar", qfn("tar_tree", DRIVER.read_text()))
+        early = QTEXT[:QTEXT.index("need_w=256")]
+        self.assertIn("tar --version 2>/dev/null | grep -q bsdtar || command -v bsdtar >/dev/null ||", early)
+        if shutil.which("bsdtar") is None:
+            with tempfile.TemporaryDirectory() as d:
+                img, holt = Path(d, "test.img"), Path(d, "bko-holt")
+                img.write_text("x")
+                holt.write_text("#!/bin/sh\n")
+                holt.chmod(0o755)
+                r = subprocess.run([BASH, str(QEMU), str(img), "-", str(holt), str(Path(d, "w"))], capture_output=True, text=True,
+                                   timeout=30, env=dict(os.environ, PHASES="bs1"))
+                if "bsdtar" not in subprocess.run(["tar", "--version"], capture_output=True, text=True).stdout:
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn("needs libarchive's tar (bsdtar)", r.stderr)
 
 
 if __name__ == "__main__":

@@ -4471,6 +4471,105 @@ fn gentoo_generator_without_installkernel() {
     assert_eq!(ev[0], "/etc/kernel/install.conf says initrd_generator=ugrd");
 }
 
+/// GF1 (f), D4: what Gentoo's support leaves out is said at plan time.
+/// The dump's boot.gentoo has the packages' CHOST and whether /usr is
+/// split; load refuses split-usr and a ZFS root, and notes a musl CHOST as
+/// untested.  A merged-usr glibc Gentoo on ext4 gets none of them.
+#[test]
+fn gentoo_out_of_scope_at_plan_time() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let none_of_them = |b: &commands::Built| {
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(
+            !b.notes.iter().any(|n| n.contains("musl")),
+            "{:?}",
+            b.notes
+        );
+    };
+    let (v, b) = gentoo_plan(|_| {});
+    assert_eq!(s(&v, &["boot", "gentoo", "chost"]), "x86_64-pc-linux-gnu");
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(false))
+    );
+    none_of_them(&b);
+    // Merged-usr's /bin -> usr/bin.
+    let (v, b) = gentoo_plan(|t| {
+        t.symlink("/bin", "usr/bin").dir("/usr/bin");
+    });
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(false))
+    );
+    none_of_them(&b);
+    // split-usr: /bin a directory of its own.
+    let (v, b) = gentoo_plan(|t| {
+        t.dir("/bin");
+    });
+    assert_eq!(
+        v.at(&["boot", "gentoo", "split_usr"]),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo with split /usr (/bin isn't a link into /usr) isn't supported by bko-holt load: only merged-usr, the 23.0 profiles' layout"
+        ]
+    );
+    // musl: a note, not a refusal.
+    let (v, b) = gentoo_plan(|t| {
+        for cat in std::fs::read_dir(t.p("/var/db/pkg")).unwrap() {
+            for pf in std::fs::read_dir(cat.unwrap().path()).unwrap() {
+                let c = pf.unwrap().path().join("CHOST");
+                if c.exists() {
+                    std::fs::write(c, "x86_64-gentoo-linux-musl\n").unwrap();
+                }
+            }
+        }
+    });
+    assert_eq!(
+        s(&v, &["boot", "gentoo", "chost"]),
+        "x86_64-gentoo-linux-musl"
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.contains(
+            &"Gentoo on musl (CHOST x86_64-gentoo-linux-musl): untested; bko-holt load plans it as it plans a glibc Gentoo".to_string()
+        ),
+        "{:?}",
+        b.notes
+    );
+    // A ZFS root.
+    let (v, _) = gentoo_plan(|_| {});
+    let j = v.compact();
+    let root = "\"target\":\"/\",\"source\":\"/dev/mapper/vg0-root\",\"fstype\":\"ext4\"";
+    assert!(j.contains(root), "{j}");
+    let z = crate::json::parse(&j.replacen(
+        root,
+        "\"target\":\"/\",\"source\":\"rpool/ROOT/gentoo\",\"fstype\":\"zfs\"",
+        1,
+    ))
+    .unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &Layout::from_json(z).unwrap(),
+        &o,
+        &Mapping {
+            pairs: vec![("nvme0n1".into(), "vda".into())],
+            ..Mapping::default()
+        },
+    );
+    assert!(
+        b.problems.contains(
+            &"Gentoo on a ZFS root isn't supported by bko-holt load (its plan would be dracut and the generic ZFS path, which no Gentoo has been tested on)".to_string()
+        ),
+        "{:?}",
+        b.problems
+    );
+}
+
 /// GF1 (c), D3: a Gentoo whose firmware has Secure Boot on and that boots
 /// without shim (the owner's own keys) is refused, as through shim is;
 /// with Secure Boot off it plans.

@@ -1859,7 +1859,43 @@ pub(crate) fn boot_json(
         o.put_some("elilo", elilo_json(sys, esps));
         o.put_some("slackware", slackware_json(sys, packages));
     }
+    // Gentoo's: on Gentoo only, so no other system's dump changes.
+    if is_gentoo(sys) && !is_ostree {
+        o.put("gentoo", gentoo_json(sys, packages));
+    }
     o.build()
+}
+
+/// boot.gentoo, on Gentoo only (docs/design/gentoo-finish.md, GF1 and D4):
+/// `chost`, the CHOST most of Portage's installed packages were built for
+/// (their /var/db/pkg CHOST files; null with none), whose musl (`-linux-musl...`) load
+/// notes as untested; and `split_usr`, whether /bin is a directory rather
+/// than a link into /usr (merged-usr, the 23.0 profiles'), which load
+/// refuses.
+pub(crate) fn gentoo_json(sys: &Sys, packages: &[Package]) -> Value {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for p in packages.iter().filter(|p| !p.arch.is_empty()) {
+        match counts.iter_mut().find(|(a, _)| *a == p.arch) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((&p.arch, 1)),
+        }
+    }
+    // The most packages' CHOST; of two as many, the first seen.
+    let chost = counts
+        .iter()
+        .fold(None::<(&str, usize)>, |best, &(a, n)| match best {
+            Some((_, m)) if m >= n => best,
+            _ => Some((a, n)),
+        })
+        .map(|(a, _)| a);
+    let split_usr = match sys.readlink("/bin") {
+        Some(t) => !t.trim_start_matches('/').starts_with("usr/"),
+        None => sys.is_dir("/bin"),
+    };
+    Obj::new()
+        .set("chost", chost)
+        .set("split_usr", split_usr)
+        .build()
 }
 
 /// `AnduinOS`'s Machine Owner Key: anduinos-secureboot-toolkit makes it at

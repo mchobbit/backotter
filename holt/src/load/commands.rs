@@ -7741,6 +7741,7 @@ impl Builder<'_> {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
         } else if gentoo {
+            self.gentoo_out_of_scope();
             let cmds = self.gentoo_initramfs(&t);
             out.extend(cmds);
         } else if solus {
@@ -9264,6 +9265,28 @@ impl Builder<'_> {
             s(e, "type").as_deref() == Some("swap")
                 && s(e, "spec").is_some_and(|sp| !sp.starts_with('/') || sp.starts_with("/dev/"))
         })
+    }
+
+    /// What Gentoo's support leaves out, said at plan time rather than at
+    /// run time or not at all (docs/design/gentoo-finish.md, GF1 and D4): a
+    /// ZFS root (dracut and the generic ZFS path, untested) and split-usr
+    /// (`boot.gentoo.split_usr`; the boot stage's os-prober bind fails on
+    /// it) are refused; a musl CHOST is noted as untested.
+    fn gentoo_out_of_scope(&mut self) {
+        if self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .any(|m| s(m, "target").as_deref() == Some("/") && s(m, "fstype").as_deref() == Some("zfs"))
+        {
+            self.problems.push("Gentoo on a ZFS root isn't supported by bko-holt load (its plan would be dracut and the generic ZFS path, which no Gentoo has been tested on)".into());
+        }
+        if self.layout.v.at(&["boot", "gentoo", "split_usr"]).and_then(Value::as_bool) == Some(true) {
+            self.problems.push("Gentoo with split /usr (/bin isn't a link into /usr) isn't supported by bko-holt load: only merged-usr, the 23.0 profiles' layout".into());
+        }
+        if let Some(c) = self.layout.str_at(&["boot", "gentoo", "chost"]).filter(|c| c.contains("-linux-musl")) {
+            self.notes.push(format!("Gentoo on musl (CHOST {c}): untested; bko-holt load plans it as it plans a glibc Gentoo"));
+        }
     }
 
     /// Gentoo's initramfs step (docs/design/gentoo.md, decisions 2, 3 and

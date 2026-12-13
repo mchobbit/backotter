@@ -1573,6 +1573,36 @@
    },
    "notes": "docs/design/kali.md: kali-rolling built by make-debian.sh --kali (testvm/debian/preseed.cfg), UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot), GRUB in EFI/kali; its one apt source has no -security suite (guest/limits.json); established false until its first GuestTest2 run"
   },
+  "kdelinux": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "ram_gib": 10,
+   "harness": [
+    "testvm/make-kdelinux.sh",
+    "testvm/kdelinux/**",
+    "stick/add-ssh-key.sh",
+    "testvm/update/in-guest.sh#Linux.sysupdate",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#sysupdate"
+   ],
+   "checks": {
+    "pm": "sysupdate",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-sd",
+     "kernel": "K-uki",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "KDE Linux (docs/design/kde-linux.md, K4 and K8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --memory 4096), systemd-boot with a Type #2 UKI a version, an erofs image file a version on the btrfs top level; two versions kept (InstancesMax=2 by an /etc/sysupdate.d override). vm-update's Linux.sysupdate: updatectl update, the newest version booted and its UKI blessed after the reboot (K-uki: one UKI a version, each .osrel's IMAGE_VERSION matched); no package source (S-none), no fstab (M-none). A --try downloads a whole version (~8 GB: 8007 MiB of overlay, 23 min on chopin 2026-12-03), so ram_gib 10. established false until its first GuestTest2 run"
+  },
   "kinoite44": {
    "kind": "ssh",
    "plat": "linux",

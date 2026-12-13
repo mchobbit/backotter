@@ -15,7 +15,8 @@ built and proven on the guest ("What K4 found"), K5 ("What K5 found"); K6 built
 and passing on two hosts ("What K6 found"). K7-K10 approved 2026-12-03 and paused
 until 2026-12-07; K11 waits for the user.
 Status 2026-12-12: K7 run and passing, both guests on two hosts, and
-restic-bko's compare on `kdelinux-luks` run ("What K7 found"); K8 next.
+restic-bko's compare on `kdelinux-luks` run ("What K7 found"); K8 done the same
+day ("What K8 did"): `kdelinux` is a HoltTest2 source and a GuestTest2 guest.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -727,7 +728,7 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 | K5 | `kdelinux-luks`: install.sh `--luks`, the typed passphrase (`console-passphrase`, through the console addon with Plymouth off, or QMP keys: *check*). **Built 2026-12-03**: "What K5 found" | 0.5 d |
 | K6 | SticTest1 `kdelinux`, both archivers, two hosts, 0 FAIL | 0.4 d |
 | K7 | HoltTest1 1Obscure: both guests, the two-version boot by oneshot, judge.py's path mapping and `KDELINUX_KEPT`, `ram-sizes.tsv`; runs on two hosts. **Run 2026-12-12, PASS on Chopin and Cinqcent**: "What K7 found" | 0.75 d |
-| K8 | Golden plans and the corpus test; Test2 registration in the batched pass | 0.4 d |
+| K8 | Golden plans and the corpus test; Test2 registration in the batched pass. **Done 2026-12-12** (`kdelinux`): "What K8 did" | 0.4 d |
 | K9 | Docs: holt/README.md, layload.md (the KDE Linux boot stage, squota), HoltTest1's row, SticTest1's README, BackShot1's README section, memory | 0.15 d |
 | K10 | BackShot1 plumbing: `is_kdelinux`, `bs1-sysupdate` (shared), the adopt guard, the manifest rules, family U in bs1-luks, bs1-adopt and bs1-verify, `kdelinux-bootstrap.sh` and `-qemu.sh`, bs1-qemu.py's oneshot arm; family U's one-cryptsetup-unit check first, before family U is built out; rehearsals PASS on `kdelinux-luks` | 1.25 d |
 | K11 | BackShot1 on the A100: install from the stick, adopt (family U), backup, restore, verify, the older version's boot | 0.75 d (+~15 min of the user's time) |
@@ -1214,3 +1215,45 @@ Run 2026-12-12 by the linux-og controller: HoltTest1 (1Obscure), bko-holt
   rustic-bko's: 3 sockets missing, 1 directory mtime.
 - Not done here: K8 (the golden plans and the corpus, the Test2
   registration), K9-K11.
+
+## What K8 did
+
+2026-12-12, on the linux-og controller (Bigfoot), nothing run on the farm.
+
+- **The corpus dump** `holt/tests/corpus/kdelinux/` from K7's `k7f` (Cinqcent,
+  PASS; collect-dumps.sh's newest PASS of `k7e` and `k7f`), collected and built
+  on Bigfoot in a private directory, deleted after: two corpus builds, the same
+  sha256 (src.json `b29ceb3e...`), 26 identifiers, check_plan ok, 0 e-mails
+  scrubbed, no boot-code blobs. leakscan: 0 findings with Bigfoot's strings, the
+  raw dump's identifiers and the git e-mail, the plans included. Not done: the
+  scan with chopin's, cinqcent's and the small hosts' own strings
+  (`collect-dumps.sh --scan` runs leakscan on each host).
+- **The golden plan** (216 lines, `report`: the only plan that differs, new, no
+  invariant broken; `bless` changed no other plan): `mkfs.btrfs -O ...,squota`,
+  the subvolumes in path order (`@system`, `@system/etc`, the systemd ones,
+  `etc_V1.mstack`, the tester home and its `.snapshots`), a placeholder for the
+  source's ID 262 deleted before quotas, the shared snapshots
+  (`etc_V2.mstack`, `@system/.etc.<epoch>`, the snapper snapshot) by the
+  restore, the read-only flags after; the boot stage restores the ESP, UKIs,
+  `loader.conf`, image files and /etc layers as they were and makes the two
+  systemd-boot NVRAM entries: no chroot, no `bootctl install`, no initramfs.
+  plan.json was blessed on aarch64 with `here.arch` set back to `x86_64`, as in
+  every other plan.json; plan_json.rs's check passes only on x86_64, so it is
+  unchecked here but for that line.
+- **Test2:** `classes.json` (`holt.families.Obscure`, `holt.uefi`), the
+  holttest1all batch's 1Obscure line, `holt/spec.json` (linux, uefi,
+  nvboot-efivars.sh; `write_allow` 38 GB est. from K7's disk peaks, for the
+  write stop rule, as vanilla3's), `guest/spec.json` (`pm` `sysupdate`,
+  `S-none`, `L-sd`, `K-uki`, `B-lin`, `M-none`, `fw` `uefi`, memory 4096,
+  `ram_gib` 10 for a --try's ~8 GB version, established false),
+  `estimates.tsv` (holt from `k7e`: 24.3 gm, 30.15 GB on /bkoscratch; guest est.
+  25 gm), `plan.py`'s source count 98 -> 99 with the README and tests (99 ->
+  100 when re-applied on os/kde, 2026-12-13: main had added pearos2611), the p2
+  fixture world, the p2 goldens re-blessed (`not in any spec` now names only
+  gnomeos51), and BackShot2's `EXCLUDE` (bs2lib/sources.py: a later lane, the
+  sysupdate trait; else its slim step would take it). `t2 plan HoltTest2 kdelinux`: due, `fresh:names`, on cinqcent
+  (only Chopin and Cinqcent have the guest), 24.3 gm; `t2 plan GuestTest2
+  kdelinux`: due, 25.0 gm.
+- **Not registered:** `kdelinux-luks` (the spec's Test2 lines name `kdelinux`
+  only; its cell would need `console-boot.py` for the typed passphrase). No
+  HoltTest2 or GuestTest2 run yet.

@@ -292,7 +292,7 @@ if ((${#fails[@]} == 0)); then
             on root 'iptables -S INPUT | grep -qx -- "-P INPUT DROP" && iptables -C INPUT -p tcp --dport 22 -j ACCEPT &&
                      iptables -C INPUT -p udp --dport 5353 -j ACCEPT && ip6tables -C INPUT -p tcp --dport 22 -j ACCEPT'
         on root 'sshd -T' >"$W/puppy-sshd.txt" 2>&1 || true
-        check "sshd -T: root by key only, no passwords" sh -c "grep -qxE 'permitrootlogin (prohibit-password|without-password)' '$W/puppy-sshd.txt' && grep -qx 'passwordauthentication no' '$W/puppy-sshd.txt'"
+        check "sshd -T: root by key only, no passwords" sh -c "grep -qixE 'permitrootlogin (prohibit-password|without-password)' '$W/puppy-sshd.txt' && grep -qix 'passwordauthentication no' '$W/puppy-sshd.txt'"
         check "TCP wrappers: hosts.allow has \"sshd: ALL\" and Puppy's \"ALL: LOCAL\", hosts.deny is still ALL: ALL" \
             on root 'grep -qx "sshd: ALL" /etc/hosts.allow && grep -qx "ALL: LOCAL" /etc/hosts.allow &&
                      test "$(grep -Ev "^[[:space:]]*(#|\$)" /etc/hosts.deny)" = "ALL: ALL"'

@@ -535,7 +535,8 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
                 && crate::load::gnomeos::of(&layout.v).is_none()
                 && crate::load::steamos::of(&layout.v).is_none()
                 && crate::load::tinyhat::of(&layout.v).is_none()
-                && crate::load::puppy::of(&layout.v).is_none() =>
+                && crate::load::puppy::of(&layout.v).is_none()
+                && crate::load::easyos::of(&layout.v).is_none() =>
             {
                 sys.exists(&format!("{t}/etc/fstab")) && sys.exists(&format!("{t}/etc/os-release"))
             }

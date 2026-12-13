@@ -7,7 +7,7 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 ## Repo and git
 - The main machine is the user's Mac (farm-claim label `mac-main`). There,
   work on `main` and commit there; do not create your own branches or
-  worktree branches. Any other machine, for any work, works on a branch and
+  worktree branches, except an OS branch (see "OS branches"). Any other machine, for any work, works on a branch and
   never commits to `main` (see "Two controllers"); if you cannot tell which
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine only).
@@ -149,9 +149,29 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (clean) and pushed first, so the images name a commit that is on origin;
   sync-hosts from that head while holding the claim. The ledger rows
   img-round and img-publish read (C4) are Bigfoot's; Mac rows move only with
-  `merge-controller-state` and the user's OK.
+  `merge-controller-state` and the user's OK. Every t2 run of a round
+  (HoltTest2, SticTest2, ImgTest2All and their prerequisites) runs from the
+  clean worktree `~/backotter-work/loop-wt`, checked out (detached) at the
+  branch head, never from the shared checkout: a PASS from a copy with
+  another session's uncommitted files doesn't count for ImgTest2 or C4
+  (the committed rule). Copy the bin round to every host t2 will use
+  (`build-round.sh --dist-only`, e.g. Choubox) before SticTest2.
 - Procedure: docs/ottergrind1.md. Setup of a new controller:
   docs/ottergrind1-setup.md.
+
+## OS branches
+- A new Linux OS for bko-holt's supported list is developed on its own branch
+  `os/<name>` (e.g. `os/mocaccino`), in its own worktree
+  `~/git/backotter-os-<name>`, on any machine, only when the user's prompt
+  says so and names the base. Procedure, gate and the session prompt:
+  docs/os-branches.md (user, 2026-12-12).
+- An OS branch commits only to itself (never `main`, `og1/*`, `og2/*`, never
+  the forks), merges `origin/main` in at each day's start (clean merges
+  only), and is pushed only when the user asks. It never runs
+  `testvm/sync-hosts.sh`, takes the farm claim, publishes images or adds
+  guests; it tests from a `~/backotter-work/<name>-wt` copy.
+- It merges when the OS passes the gate in docs/os-branches.md; the main
+  machine merges it into `main` (`--no-ff`) and deletes it.
 
 ## Naming
 - BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.

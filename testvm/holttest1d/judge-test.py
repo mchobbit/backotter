@@ -4714,6 +4714,84 @@ class TimeshiftLeftOut(unittest.TestCase):
             self.assertNotIn("left out", out)
 
 
+class SharedSnapshotIds(unittest.TestCase):
+    """kdelinux (K7): @system/.etc.EPOCH, a read-write snapshot of
+    @system/etc (ID 262 on the source), is a shared snapshot, made after the
+    main restore, so after etc.mstack.v/'s subvolumes (263..267) that format
+    makes: it gets 268 (load's plan note).  Its ID and its qgroup's are
+    compared as 268; anything else about the IDs still counts."""
+
+    judge = Geli.judge
+    # (path, source ID, ID here, a snapshot's origin's path)
+    SUBS = [("@system", 256, 256, None), ("@system/etc", 257, 257, None), ("@system/srv", 258, 258, None),
+            ("@system/.etc.1795820164", 262, 268, "@system/etc"),
+            ("etc.mstack.v/etc_202611240254.mstack", 263, 263, None), ("@system/home/tester", 264, 264, None),
+            ("etc.mstack.v/etc_202611270255.mstack", 267, 267, "etc.mstack.v/etc_202611240254.mstack")]
+
+    def kde(self, restored, subs=SUBS, qgroups=True, change=None):
+        ids = {p: (b if restored else a) for p, a, b, _ in subs}
+        vs = [{"id": ids[p], "gen": 10, "parent": 5 if "/" not in p else 256, "top_level": 5 if "/" not in p else 256,
+               "uuid": f"u{ids[p]}{'r' if restored else ''}", "parent_uuid": f"u{ids[o]}{'r' if restored else ''}" if o else None,
+               "path": p, "readonly": False, "properties": {"ro": "false"}} for p, _, _, o in sorted(subs, key=lambda s: ids[s[0]])]
+        qs = [{"qgroupid": f"0/{v['id']}", "referenced": 1, "exclusive": 1, "parents": [], "path": v["path"]} for v in vs]
+        if change:
+            change(vs, qs)
+        fs = {"uuid": "2925f3bf-e7f3-40b4-8b04-66046ae6a4c5", "devices": ["vda2"], "mounted": True,
+              "mounted_subvolumes": [{"target": "/", "subvol": "/@system"}], "subvolumes": vs,
+              "default_subvolume": {"id": 5}, "quota_enabled": qgroups, "qgroups": qs if qgroups else None}
+        return dump([disk("vda", 24 * GIB, [part("vda2", 2, 616448, 49711104, btrfs(49711104 * 512), gpt=True)], gpt=True)], btrfs=[fs])
+
+    def test_a_shared_snapshot_made_after_format_takes_the_next_id(self):
+        rc, out = self.judge(self.kde(False), self.kde(True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("compared with their IDs here", out)
+        self.assertIn("@system/.etc.1795820164 262 -> 268", out)
+        self.assertNotIn("DIFF", out)
+
+    def test_without_qgroups_too(self):
+        rc, out = self.judge(self.kde(False, qgroups=False), self.kde(True, qgroups=False))
+        self.assertEqual(rc, 0, out)
+
+    def test_its_qgroup_must_follow(self):
+        def q(vs, qs):
+            next(g for g in qs if g["path"] == "@system/.etc.1795820164")["qgroupid"] = "0/269"
+        rc, out = self.judge(self.kde(False), self.kde(True, change=q))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("qgroupid", out)
+
+    def test_a_subvolume_in_it_follows_it(self):
+        """One nested in it (made before it and moved there, keeping its
+        ID): its parent is the snapshot's ID here, and nothing else."""
+        subs = self.SUBS + [("@system/.etc.1795820164/x", 259, 259, None)]
+
+        def nest(to):
+            def f(vs, qs):
+                v = next(v for v in vs if v["path"] == "@system/.etc.1795820164/x")
+                v["parent"] = v["top_level"] = to
+            return f
+        rc, out = self.judge(self.kde(False, subs, change=nest(262)), self.kde(True, subs, change=nest(268)))
+        self.assertEqual(rc, 0, out)
+        rc, out = self.judge(self.kde(False, subs, change=nest(262)), self.kde(True, subs, change=nest(256)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.btrfs.0.subvolumes.2.parent: 268 -> 256", out)
+
+    def test_differences_that_still_count(self):
+        """Not a snapshot; nothing after it on the source; another
+        subvolume past it here; or two moved out of their order."""
+        plain = [(p, a, b, None if p.startswith("@system/.etc") else o) for p, a, b, o in self.SUBS]
+        last = [s for s in self.SUBS if s[1] < 262 or s[0].startswith("@system/.etc")]
+        past = [(p, a, 269 if a == 263 else b, o) for p, a, b, o in self.SUBS]
+        two = self.SUBS + [("@system/.etc.1795820165", 261, 269, "@system/etc")]
+        for name, subs in (("plain", plain), ("last", last), ("past", past)):
+            rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+            self.assertEqual(rc, 1, f"{name}: {out}")
+            self.assertIn("DIFF storage.btrfs.0.subvolumes", out, name)
+            self.assertNotIn("compared with their IDs here", out, name)
+        rc, out = self.judge(self.kde(False, two), self.kde(True, two))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("compared with their IDs here", out)
+
+
 class EspProxmox(unittest.TestCase):
     """judge.py esp over proxmox9 and proxmox9-mirror's ESPs (P6): rebuilt by
     proxmox-boot-tool, judged by content under their volume IDs."""
@@ -6712,6 +6790,192 @@ esac""",
             r = subprocess.run(["sh", "-c", script], input="", capture_output=True, text=True, timeout=60,
                                env={"PATH": b + ":/usr/bin:/bin", "LC_ALL": "C"})
             self.assertIn("opens passphrase none", r.stdout.splitlines())
+
+
+class Easyos(unittest.TestCase):
+    """EasyOS (docs/design/easyos.md; HoltTest1's easyos): judge.py fs's
+    easyos stage (load's log beside the working directory, .session/tempwork
+    restored empty, nothing else excused) and the dump form's session counts."""
+
+    W = "mnt/nvme0n1p2"
+    E = W + "/easyos"
+    SFS = E + "/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs"
+    SRC = {"mnt": meta("dir"), W: meta("dir"), E: meta("dir"), f"{E}/vmlinuz": meta("file"), f"{E}/initrd": meta("file"),
+           f"{E}/sfs": meta("dir"), f"{E}/sfs/easyos": meta("dir"), f"{E}/sfs/easyos/devuan": meta("dir"),
+           f"{E}/sfs/easyos/devuan/excalibur": meta("dir"), SFS: meta("file"), f"{E}/.zramtl.flg": meta("file"),
+           f"{E}/.session": meta("dir"), f"{E}/.session/session1": meta("dir"), f"{E}/.session/session1/root": meta("dir", mode=0o700),
+           f"{E}/.session/session1/root/bko-persist": meta("file"),
+           f"{E}/.session/session1/usr": meta("dir", xattrs={"trusted.overlay.opaque": "79"}),
+           f"{E}/.session/session1/usr/gone": meta("chardev", rdev=[0, 0], links=[f"{E}/.session/tempwork/work/#7"]),
+           f"{E}/.session/tempwork": meta("dir"), f"{E}/.session/tempwork/work": meta("dir"),
+           f"{E}/.session/tempwork/work/#7": meta("chardev", rdev=[0, 0], links=[f"{E}/.session/session1/usr/gone"]),
+           "run": meta("dir"), "run/easyos": meta("dir"), "run/easyos/esp": meta("dir"), "run/easyos/esp/limine.conf": meta("file"),
+           "run/easyos/esp/limine-bios.sys": meta("file"), "run/easyos/esp/EFI": meta("dir"), "run/easyos/esp/EFI/BOOT": meta("dir"),
+           "run/easyos/esp/EFI/BOOT/BOOTX64.EFI": meta("file")}
+
+    def fs(self, before, after, *args):
+        return FsReformat.judge(self, before, after, *args)
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    def restored(self):
+        """What load leaves: tempwork empty, the whiteout unlinked, its log in mnt/NAME/bko-holt."""
+        a = {p: copy.deepcopy(m) for p, m in self.SRC.items() if not p.startswith(f"{self.E}/.session/tempwork/")}
+        a[f"{self.E}/.session/session1/usr/gone"] = meta("chardev", rdev=[0, 0])
+        a[f"{self.E}/.session/tempwork"]["mtime"] = 2
+        a[f"{self.W}/bko-holt"] = meta("dir", mode=0o700)
+        a[f"{self.W}/bko-holt/load.log"] = meta("file")
+        a[self.W]["mtime"] = 2
+        return a
+
+    def test_restore_holds_all_but_loads_log_and_tempwork(self):
+        rc, out = self.fs(self.SRC, self.restored())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("EasyOS: no boot-stage excuse but load's log and the emptied .session/tempwork", out)
+        self.assertIn("mnt/nvme0n1p2/easyos", out)
+        self.assertIn("load restores .session/tempwork empty", out)
+
+    def test_nothing_else_is_excused(self):
+        for path, change in ((self.SFS, {"sha256": "cd"}), ("run/easyos/esp/EFI/BOOT/BOOTX64.EFI", {"sha256": "cd"}),
+                             ("run/easyos/esp/limine.conf", {"mtime": 5}), (f"{self.E}/initrd", {"mode": 0o600}),
+                             (f"{self.E}/.session/session1/usr", {"xattrs": {}})):
+            a = self.restored()
+            a[path].update(change)
+            rc, out = self.fs(self.SRC, a)
+            self.assertEqual(rc, 1, f"{path}: {out}")
+            self.assertIn(path, out)
+        # The boot stage's generic excuses don't reach it: a var/log/bko-holt or boot/ path still counts.
+        b, a = copy.deepcopy(self.SRC), self.restored()
+        b["boot"] = meta("dir")
+        a["boot"] = meta("dir", mtime=4)
+        rc, out = self.fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF mtime (dirs): 1: boot", out)
+
+    def test_tempwork_must_come_back_empty(self):
+        a = self.restored()
+        a[f"{self.E}/.session/tempwork/work"] = meta("dir")
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("EasyOS's .session/tempwork, which load restores empty", out)
+        a = self.restored()
+        del a[f"{self.E}/.session/tempwork"]
+        rc, out = self.fs(self.SRC, a)
+        self.assertEqual(rc, 1, out)
+
+    def test_required_files(self):
+        for gone in (self.SFS, "run/easyos/esp/EFI/BOOT/BOOTX64.EFI", f"{self.E}/vmlinuz"):
+            src = {p: m for p, m in self.SRC.items() if p != gone}
+            rc, out = self.fs(src, {p: m for p, m in self.restored().items() if p != gone})
+            self.assertEqual(rc, 1, f"{gone}: {out}")
+            self.assertIn("not in the source's record (EasyOS's", out)
+        # No limine.conf: not an EasyOS record, so the generic rules (and no EasyOS line).
+        src = {p: m for p, m in self.SRC.items() if p != "run/easyos/esp/limine.conf"}
+        rc, out = self.fs(src, copy.deepcopy(src))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("EasyOS", out)
+
+    @staticmethod
+    def sha(text):
+        import hashlib
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def flags_fs(self, before, after, live=True, *extra):
+        """judge.py fs with --easyos-dump of a dump that is LIVE (None: no dump)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            args = list(extra)
+            if live is not None:
+                dump = os.path.join(tmp, "src.json")
+                with open(dump, "w") as f:
+                    json.dump({"boot": {"easyos": {"live": live, "partitions": [{"role": "wkg", "at": "/mnt/nvme0n1p2"}]}}}, f)
+                args += ["--easyos-dump", dump]
+            return self.fs(before, after, *args)
+
+    def flags(self, fsck="nvme0n1p2,ext4,", xloaded="true"):
+        """The source's record with the running flags, and what load's reset leaves."""
+        b = copy.deepcopy(self.SRC)
+        if fsck is not None:
+            b[f"{self.E}/.fsckme.flg"] = meta("file", mode=0o666, size=len(fsck), sha256=self.sha(fsck))
+        if xloaded is not None:
+            b[f"{self.E}/.XLOADED"] = meta("file", size=len(xloaded), sha256=self.sha(xloaded), mtime=7)
+        a = self.restored()
+        a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+        if fsck is not None and "REQUEST" not in fsck:
+            del a[f"{self.E}/.fsckme.flg"]
+        if xloaded == "true":
+            a[f"{self.E}/.XLOADED"].update(size=5, sha256=self.sha("false"))
+        return b, a
+
+    def test_running_flags_reset_for_a_live_dump(self):
+        b, a = self.flags()
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the running flags reset ({self.E}/.fsckme.flg, {self.E}/.XLOADED)", out)
+        self.assertIn("load writes xwin's running flag .XLOADED false", out)
+        # HoltTest1's easyos: the snapshot of a cleanly shut down disk has
+        # .XLOADED true and no .fsckme.flg (the dump is the running system's).
+        b, a = self.flags(fsck=None)
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"the running flags reset ({self.E}/.XLOADED)", out)
+        # Neither flag: nothing to reset, nothing said.
+        b, a = self.flags(fsck=None, xloaded=None)
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("running flags", out)
+
+    def test_running_flags_must_have_been_reset(self):
+        # Restored as they were (a bko-holt before the reset): differences.
+        b, _ = self.flags()
+        a = self.restored()
+        a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not as load's reset of a running EasyOS's flags leaves it", out)
+        self.assertIn(f"{self.E}/.fsckme.flg", out)
+        # The working directory's mtime not kept (the removal changed it): a difference.
+        b, a = self.flags()
+        a[self.E]["mtime"] = 9
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mtime (dirs): 1: {self.E}", out)
+        # .XLOADED other bytes, or its mtime not kept.
+        for change in ({"size": 4, "sha256": self.sha("fals")}, {"mtime": 9}, {"mode": 0o600}):
+            b, a = self.flags()
+            a[f"{self.E}/.XLOADED"].update(change)
+            rc, out = self.flags_fs(b, a)
+            self.assertEqual(rc, 1, f"{change}: {out}")
+
+    def test_running_flags_kept_otherwise(self):
+        # A check asked for (REQUEST): kept, and held to the source's.
+        b, a = self.flags(fsck="nvme0n1p2,ext4,REQUEST")
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 0, out)
+        del a[f"{self.E}/.fsckme.flg"]
+        rc, out = self.flags_fs(b, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 1: {self.E}/.fsckme.flg", out)
+        # An offline dump, or none: the flags held to the source's.
+        for live in (False, None):
+            b, a = self.flags()
+            rc, out = self.flags_fs(b, a, live)
+            self.assertEqual(rc, 1, f"{live}: {out}")
+            self.assertNotIn("running flags reset", out)
+            b, _ = self.flags()
+            a = self.restored()
+            a.update({p: copy.deepcopy(m) for p, m in b.items() if p.endswith((".fsckme.flg", ".XLOADED"))})
+            rc, out = self.flags_fs(b, a, live)
+            self.assertEqual(rc, 0, f"{live}: {out}")
+
+    def test_dump_session_counts(self):
+        def d(n, w, sha="aa"):
+            return {"boot": {"easyos": {"session": {"upper": True, "tempwork": True, "upper_entries": n, "whiteouts": w,
+                                                    "tempwork_entries": ["work"] if n == 1000 else []},
+                                        "wkg": {"sfs": {"path": "easyos/sfs/x.sfs", "size_bytes": 9, "sha256": sha}}}}}
+        out = self.good(d(1000, 3), d(1012, 4))
+        self.assertIn("boot.easyos.session.upper_entries", out)
+        self.assertIn("boot.easyos.session.tempwork_entries.0", out)
+        self.assertIn("DIFF boot.easyos.wkg.sfs.sha256", self.bad(d(1000, 3), d(1000, 3, sha="bb")))
 
 
 if __name__ == "__main__":

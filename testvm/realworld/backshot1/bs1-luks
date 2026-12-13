@@ -509,6 +509,12 @@ lk_current_image() {
         f=${LK_CUR_ROOT-}$f
         [[ -f $f ]] && { echo "$f"; return 0; }
     done
+    # MocaccinoOS's mocaccino-dracut writes /boot/initramfs-TYPE-ARCH-K
+    # (initramfs-vanilla-x86_64-6.18.65-mocaccino; docs/design/mocaccino.md),
+    # without dracut's systemd modules (-o on its command line only).
+    for f in "${LK_CUR_ROOT-}/boot/initramfs-"*"-$(uname -m)-$k"; do
+        [[ -f $f ]] && { echo "$f"; return 0; }
+    done
     return 1
 }
 

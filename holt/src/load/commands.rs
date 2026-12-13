@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 8] = [
+const DEBIAN_GRUB_IDS: [&str; 9] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -25,6 +25,7 @@ const DEBIAN_GRUB_IDS: [&str; 8] = [
     "elementary",
     "anduinos",
     "kali",
+    "peppermint",
 ];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md
@@ -318,6 +319,63 @@ pub(crate) enum HookKey {
     Add(String),
     /// None is, and the plan says why.
     Note(String),
+}
+
+/// LUKS2's persistent activation flags (the header's `config.flags`, as
+/// cryptsetup's `persistent_flags` table spells them) and the `cryptsetup
+/// open` option that asks for each.  `no-journal` (dm-integrity's) isn't
+/// here: load makes no integrity device, and refuses it.
+pub(crate) const LUKS2_PERSISTENT_FLAGS: &[(&str, &str)] = &[
+    ("allow-discards", "--allow-discards"),
+    ("same-cpu-crypt", "--perf-same_cpu_crypt"),
+    ("submit-from-crypt-cpus", "--perf-submit_from_crypt_cpus"),
+    ("no-read-workqueue", "--perf-no_read_workqueue"),
+    ("no-write-workqueue", "--perf-no_write_workqueue"),
+    ("high_priority", "--perf-high_priority"),
+];
+
+/// The `cryptsetup open` options that make a restored LUKS2 header carry
+/// the LUKS2 content C's persistent flags (`config_flags`): `--persistent`
+/// and one option per flag, in the dump's order; empty when it has none
+/// (or none is recorded).  Err names each flag bko-holt can't set (one it
+/// doesn't know, or not a string), so that nothing is silently dropped.
+pub(crate) fn luks2_persistent_options(c: &Value) -> Result<Vec<String>, String> {
+    let flags = match c.get("config_flags") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Arr(f)) => f,
+        Some(v) => return Err(format!("config_flags {} isn't a list", v.compact())),
+    };
+    let mut opts: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
+    for f in flags {
+        match f
+            .as_str()
+            .and_then(|f| LUKS2_PERSISTENT_FLAGS.iter().find(|(n, _)| *n == f))
+        {
+            Some((_, o)) => {
+                if !opts.iter().any(|x| x == o) {
+                    opts.push((*o).to_string());
+                }
+            }
+            None => bad.push(f.compact()),
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "persistent flag{} {} bko-holt can't set (it sets {})",
+            if bad.len() == 1 { "" } else { "s" },
+            bad.join(", "),
+            LUKS2_PERSISTENT_FLAGS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !opts.is_empty() {
+        opts.insert(0, "--persistent".into());
+    }
+    Ok(opts)
 }
 
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
@@ -671,7 +729,16 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let partition = b.partition();
     let assemble = b.assemble();
     b.unrecognised_problems();
-    let format = b.format();
+    let mut format = b.format();
+    // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
+    // `flags_cmd`); then the mark that this format stage made the working
+    // ext4, last.
+    if let Some(c) = b.easyos_flags_clear() {
+        format.push(c);
+    }
+    if let Some(c) = b.easyos_format_mark(&format) {
+        format.push(c);
+    }
     let mount = b.mount();
     let restore = b.restore();
     let boot = b.boot();
@@ -2867,6 +2934,23 @@ impl Builder<'_> {
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
+        // LUKS2's persistent flags (the header's config.flags: Anaconda's
+        // allow-discards), written once by `open --persistent` below, as
+        // the installer's `refresh/open --persistent` did (alma1: one more
+        // header write, so the source's sequence_id too).  A flag
+        // bko-holt can't set is refused, before anything is written.
+        // LUKS1 has none.
+        let persistent = if version == "1" {
+            vec![]
+        } else {
+            match luks2_persistent_options(&c) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.problems.push(format!("LUKS2 on {dev}: its header's {e}"));
+                    return;
+                }
+            }
+        };
         let mut a = vec![
             "cryptsetup".to_string(),
             "luksFormat".into(),
@@ -3214,12 +3298,44 @@ impl Builder<'_> {
         if let Some(k) = &key {
             o.push(format!("--key-file={k}"));
         }
+        // The source's persistent flags, into the new header (one write)
+        // and onto this mapping too (allow-discards: the restore's own
+        // writes may discard through it).
+        let why = (!persistent.is_empty()).then(|| {
+            format!(
+                "LUKS2 on {dev}: opened as {open_as}, and its header given the source's persistent flags ({}), as the source's header had them",
+                c.get("config_flags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        let flagged = !persistent.is_empty();
+        o.extend(persistent);
         o.push(dev.clone());
         o.push(open_as.clone());
         out.push(Cmd {
             argv: o,
+            why,
             ..Cmd::default()
         });
+        // cryptsetup's open exits 0 when it can't write the flags ("Device
+        // activated but cannot make flags persistent.") and writes only
+        // those the kernel reports active: the header is read back, its
+        // config.flags held to exactly the source's (readback.rs,
+        // `luks2_flags`).  Only after a flagged open: a flagless or LUKS1
+        // source's steps are as they were.
+        if flagged {
+            let want = super::readback::luks2_flags_want(
+                c.get("config_flags").unwrap_or(&Value::Null),
+            );
+            out.push(Cmd::read_back(&dev, &want).why(format!(
+                "LUKS2 on {dev}: cryptsetup open exits 0 even when it can't make the flags persistent"
+            )));
+        }
         self.closers
             .push(settled(&["cryptsetup", "close", &open_as]));
         self.open_luks(&under, &dev, &open_as, key.as_deref());
@@ -6373,6 +6489,7 @@ impl Builder<'_> {
         let fstab = if super::snapcore::of(&self.layout.v).is_some()
             || super::tinyhat::of(&self.layout.v).is_some()
             || super::puppy::of(&self.layout.v).is_some()
+            || super::easyos::of(&self.layout.v).is_some()
             || own_fstab.is_some()
         {
             &[][..]
@@ -6682,6 +6799,13 @@ impl Builder<'_> {
             let extra = self.puppy_mounts(pp);
             ms.extend(extra);
         }
+        // EasyOS (load/easyos.rs): the working partition and the FAT at the
+        // backup's tree; no fstab of its own and no `/`.
+        let easyos = super::easyos::of(&self.layout.v).cloned();
+        if let Some(e) = &easyos {
+            let extra = self.easyos_mounts(e);
+            ms.extend(extra);
+        }
         // Solus: the ESP at /boot, which fstab leaves out
         // (docs/design/solus.md): the restore puts its files back on it.
         if self.solus_cbm() && !ms.iter().any(|(p, _)| p == "/boot") {
@@ -6692,7 +6816,12 @@ impl Builder<'_> {
         // docs/design/stick-stacks.md D9): those a stick backup has under
         // /run/bko-esp, and gpt-auto's at /efi or /boot, which no fstab
         // line mounts.  Not where the system's own module has the tree.
-        if own_fstab.is_none() && snapcore.is_none() && tinyhat.is_none() && puppy.is_none() {
+        if own_fstab.is_none()
+            && snapcore.is_none()
+            && tinyhat.is_none()
+            && puppy.is_none()
+            && easyos.is_none()
+        {
             let extra = self.tree_esp_mounts();
             ms.extend(extra);
             let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
@@ -6707,6 +6836,7 @@ impl Builder<'_> {
             && snapcore.is_none()
             && tinyhat.is_none()
             && puppy.is_none()
+            && easyos.is_none()
         {
             self.problems
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
@@ -6728,6 +6858,10 @@ impl Builder<'_> {
             if tinyhat.is_some() && p == crate::tinyhat::BOOT_AT {
                 out.push(super::tinyhat::no_reserve(&dir));
             }
+            // EasyOS: mke2fs's lost+found, where the source had none.
+            if let Some(c) = easyos.as_ref().and_then(|e| self.easyos_lost_found(e, &p)) {
+                out.push(c);
+            }
         }
         out
     }
@@ -6747,6 +6881,11 @@ impl Builder<'_> {
                 self.puppy_restore_globs()
                     .iter()
                     .map(|g| Cmd::note(format!("Puppy: leave out {} too (its save folder's work/ restored empty: overlayfs's scratch)", g.trim_start_matches('!')))),
+            );
+            v.extend(
+                self.easyos_restore_globs()
+                    .iter()
+                    .map(|g| Cmd::note(format!("EasyOS: leave out {} too (its .session/tempwork restored empty: overlayfs's work directory)", g.trim_start_matches('!')))),
             );
             return v;
         };
@@ -6814,8 +6953,12 @@ impl Builder<'_> {
             .map(str::to_string)
             .collect();
         let raw_globs = self.raw_globs();
-        // Puppy (load/puppy.rs): the save folder's work/ restored empty.
-        let puppy_globs = self.puppy_restore_globs();
+        // Puppy (load/puppy.rs): the save folder's work/ restored empty;
+        // EasyOS (load/easyos.rs): its .session/tempwork likewise.
+        let easyos_globs = self.easyos_restore_globs();
+        let easyos_scratch = !easyos_globs.is_empty();
+        let mut puppy_globs = self.puppy_restore_globs();
+        puppy_globs.extend(easyos_globs);
         // The backup tool's own files in the snapshot, never put in the
         // tree, whatever the layout given says: the copies of the LUKS2
         // headers a dump kept (luksfetch.rs: key material, fetched by
@@ -6950,7 +7093,9 @@ impl Builder<'_> {
             let why = if only_bko {
                 format!("left out of the restore: {bko_why}")
             } else {
-                let base = if only_puppy {
+                let base = if only_puppy && easyos_scratch {
+                    "left out of the restore: what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
+                } else if only_puppy {
                     "left out of the restore: what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
                 } else if only_raw {
                     match (
@@ -7029,6 +7174,12 @@ impl Builder<'_> {
         // (load/rootmeta.rs), before the atimes are listed: the boot
         // stage's reads of / move its atime back too.
         out.extend(self.root_meta_cmds());
+        // EasyOS: this restore put the running flags back as the snapshot
+        // has them, so no times a reset saved before it count
+        // (load/easyos.rs, `flags_refs`).
+        if let Some(c) = self.easyos_flags_clear() {
+            out.push(c);
+        }
         out.push(
             Cmd::new(&["sh", "-c", &self.atimes(&self.opts.target, "before")])
                 .why("the atimes the restore set, for boot to put back after its reads"),
@@ -7474,6 +7625,9 @@ impl Builder<'_> {
         if let Some(pp) = super::puppy::of(&self.layout.v) {
             return self.puppy_boot(&pp.clone());
         }
+        if let Some(e) = super::easyos::of(&self.layout.v) {
+            return self.easyos_boot(&e.clone());
+        }
         if let Some(x) = super::transactional::of(&self.layout.v) {
             return self.transactional_boot(&x.clone());
         }
@@ -7795,6 +7949,13 @@ impl Builder<'_> {
             // Qubes OS (load/qubes.rs): GRUB 2 without shim, Xen's menu.
             ("grub", true) if self.is_qubes() => {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
+                out.extend(cmds);
+            }
+            // Peppermint OS (load/peppermint.rs): shim and GRUB at the
+            // removable path only, as its installer put them, or a problem
+            // when its GRUB can't be told from another system's on the ESP.
+            ("grub", true) if self.peppermint_grub().is_some() => {
+                let cmds = self.peppermint_grub_cmds(&t);
                 out.extend(cmds);
             }
             // Not PCLinuxOS's, whatever via_shim says (docs/design/
@@ -8407,6 +8568,8 @@ impl Builder<'_> {
             Some("tinyhat")
         } else if super::puppy::of(&self.layout.v).is_some() {
             Some("puppy")
+        } else if super::easyos::of(&self.layout.v).is_some() {
+            Some("easyos")
         } else {
             None
         };
@@ -9347,7 +9510,7 @@ impl Builder<'_> {
     /// under `TREE_ESP_DIR`.  The dump lists ESPs in
     /// the source's mount order, which its boot decides: a second ESP (a
     /// copy at /boot/efi2, for the other disk) may come first.
-    fn grub_esp(&self) -> String {
+    pub(crate) fn grub_esp(&self) -> String {
         let esps = self.layout.arr(&["boot", "esps"]);
         // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
         // and removes those first.  With only those, none (as a running
@@ -9788,7 +9951,7 @@ impl Builder<'_> {
     /// that booted comes first, then `BootOrder`, then the rest; with none of
     /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
     /// --efi-directory names) first.
-    fn bootloader_id(&self) -> String {
+    pub(crate) fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
             // As the source spells it (BigLinux's EFI/BigLinux): FAT ignores

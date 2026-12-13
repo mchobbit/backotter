@@ -295,6 +295,20 @@ class Evidence(Tmp):
         self.mark.write_text("root drive\nroot typed\n")
         self.assertEqual(self.call("unlock_how root E"), "typed\n")
 
+    def test_r_reads_the_last_mark(self):
+        self.assertEqual(self.call("unlock_how cryptroot R"), "typed\n")
+        self.mark.write_text("cryptroot drive\n")
+        self.assertEqual(self.call("unlock_how cryptroot R"), "drive\n")
+        self.mark.write_text("cryptroot fetched\n")
+        self.assertEqual(self.call("unlock_how cryptroot R"), "fetched\n")
+
+    def test_r_mode_drive_with_a_dmcrypt_volume_own(self):
+        self.names = "cryptroot\ncryptdata"
+        self.record("R", volumes="cryptroot:abc:R", own="cryptdata:def")
+        self.mark.write_text("cryptroot drive\n")
+        self.assertEqual(self.call("unlock_mode nvme0n1"),
+                         "drive: the backup drive's key opened every typed volume at this boot (family R)\n  cryptroot drive\n  cryptdata own\n")
+
     def test_mode_drive(self):
         self.record("D", volumes="root:abc:D")
         self.mark.write_text("root drive\n")
@@ -718,6 +732,316 @@ class UnlockKeyKeystore(Tmp):
         self.assertEqual(self.run_key("--keystore").returncode, 0)
         self.assertFalse(self.key.exists())
         self.assertEqual(self.marks(), [])
+
+
+class UnlockKeyDracutDone(Tmp):
+    """bs1-unlock-key --dracut-done (family R): BackShot1's pre-mount hook
+    after dracut's crypt module, which read rd.luks.key itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.t / "root"
+        for d in ("etc/backshot1", "run", "tmp", "dev/disk/by-label", "dev/disk/by-uuid", "dev/mapper", "drive/backshot1/keys"):
+            (self.root / d).mkdir(parents=True)
+        (self.root / "drive/backshot1/keys/disk-passphrase").write_text("s3cret")
+        (self.root / f"dev/disk/by-uuid/{UUID}").write_text("")
+        exe(self.bin / "mount", f'#!/bin/sh\nfor d; do :; done\ncp -R "{self.root}/drive/." "$d/"\n')
+        exe(self.bin / "umount", '#!/bin/sh\nrm -rf "$1"/*\n')
+        exe(self.bin / "modprobe", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "sleep", f'#!/bin/sh\necho slept >>"{self.t}/slept"\n')
+        exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{self.t}/cryptsetup-calls"\nexit "$(cat "{self.t}/cryptsetup-rc" 2>/dev/null || echo 0)"\n')
+        (self.root / "etc/backshot1/luks-unlock").write_text(
+            f"family=R\nlabel=mybig512\npath=/backshot1/keys/disk-passphrase\nfstype=ext4\nwait=30\nvolumes='cryptroot:{UUID}:R'\nown='cryptdata:{OTHER}'\n")
+
+    def found(self):
+        """The drive came, and dracut's probe-keydev found the key on it."""
+        (self.root / "dev/disk/by-label/mybig512").write_text("")
+        (self.root / "tmp/luks.keys").write_text("*:/dev/sdb1:/backshot1/keys/disk-passphrase\n")
+
+    def opened(self):
+        (self.root / "dev/mapper/cryptroot").write_text("")
+
+    def run_done(self):
+        r = subprocess.run(["sh", str(BS1 / "bs1-unlock-key"), "--dracut-done"], capture_output=True, text=True,
+                           env=self.env(BS1_UNLOCK_ROOT=str(self.root)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.root / "run/backshot1-unlock"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_the_drive_opened_it(self):
+        self.found()
+        self.opened()
+        self.assertEqual(self.run_done(), ["cryptroot drive"])
+        self.assertIn(f"--test-passphrase --key-file {self.root}/run/backshot1-key.", (self.t / "cryptsetup-calls").read_text())
+        self.assertIn(f" {self.root}/dev/disk/by-uuid/{UUID}\n", (self.t / "cryptsetup-calls").read_text())
+        self.assertEqual([p.name for p in (self.root / "run").iterdir()], ["backshot1-unlock"], "no key left in /run")
+        self.assertFalse((self.t / "slept").exists(), "the hook never waits for the drive")
+
+    def test_no_key_found_was_typed(self):
+        (self.root / "dev/disk/by-label/mybig512").write_text("")
+        self.opened()
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+        self.assertFalse((self.t / "cryptsetup-calls").exists())
+
+    def test_a_key_that_doesnt_fit_was_typed(self):
+        self.found()
+        self.opened()
+        (self.t / "cryptsetup-rc").write_text("2")
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+
+    def test_cryptsetup_that_cant_tell_is_fetched(self):
+        self.found()
+        self.opened()
+        (self.t / "cryptsetup-rc").write_text("127")
+        self.assertEqual(self.run_done(), ["cryptroot fetched"])
+
+    def test_not_open_was_typed(self):
+        self.found()
+        self.assertEqual(self.run_done(), ["cryptroot typed"])
+
+    def test_own_volumes_are_not_marked(self):
+        self.found()
+        self.opened()
+        (self.root / "dev/mapper/cryptdata").write_text("")
+        self.assertEqual(self.run_done(), ["cryptroot drive"])
+
+
+GENTOO_GRUB = 'GRUB_DISTRIBUTOR="Gentoo"\nGRUB_CMDLINE_LINUX="console=ttyS0,115200 rd.luks.uuid=' + UUID + '"\nGRUB_TIMEOUT=2\n'
+GENTOO_DMCRYPT = ("# /etc/conf.d/dmcrypt\n\n# target=crypt-home\n# source='/dev/sda5'\n\n"
+                  "target=cryptdata\nsource='UUID=" + OTHER + "'\nkey='{key}'\n")
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptR(Tmp):
+    """luks_adopt and luks_off on a fake gentoo-luks (gentoo-finish.md GF6a,
+    GF6b): OpenRC, dracut without systemd opening / (cryptroot, its
+    crypttab key field none once its own key file is out), GRUB's menu from
+    /etc/default/grub, and /srv/data's LUKS2 opened by OpenRC's dmcrypt with
+    a key file on /.  Family R: rd.luks.key through GRUB_CMDLINE_LINUX and
+    grub-mkconfig, BackShot1's dracut module with its pre-mount hook; the
+    dmcrypt volume own."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cret")
+        for d in ("boot/grub", "etc/default", "etc/conf.d", "etc/cryptsetup-keys.d"):
+            (t / d).mkdir(parents=True)
+        self.grub = t / "etc/default/grub"
+        self.grub.write_text(GENTOO_GRUB)
+        self.cfg = t / "boot/grub/grub.cfg"
+        self.cfg.write_text("old menu\n")
+        self.datakey = t / "etc/cryptsetup-keys.d/cryptdata.key"
+        self.datakey.write_text("r4nd0m")
+        self.dmcrypt = t / "etc/conf.d/dmcrypt"
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=self.datakey))
+        self.tab = f"cryptroot\tUUID={UUID}\tnone\tluks,discard\n"
+        (t / "crypttab").write_text(self.tab)
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro console=ttyS0,115200 rd.luks.uuid={UUID}\n")
+        self.mods = t / "usr/lib/dracut/modules.d"
+        self.mods.mkdir(parents=True)
+        self.conf = t / "etc/dracut.conf.d/90-backshot1.conf"
+        self.ours = self.mods / "99backshot1"
+        self.init = "openrc"
+        self.vols = f"/dev/vda4 {UUID} cryptroot\n/dev/vda3 {OTHER} cryptdata"
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            case "$1 $2" in
+            "-no TARGET") echo "{t}/drive" ;;
+            "-no SOURCE") echo /dev/sdb1 ;;
+            "-no FSTYPE") echo ext4 ;;
+            esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
+        exe(self.bin / "cryptsetup", f'#!/bin/sh\necho "$@" >>"{t}/cryptsetup-calls"\nexit 0\n')
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
+        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # grub-mkconfig: a linux line per kernel, with /etc/default/grub's
+        # GRUB_CMDLINE_LINUX (sourced, as grub-mkconfig does).
+        exe(self.bin / "grub-mkconfig", textwrap.dedent(f"""\
+            #!/bin/bash
+            [ "$1" = -o ] || exit 2
+            echo "$2" >>"{t}/mkconfigs"
+            . "{self.grub}"
+            [ -e "{t}/mkconfig-drops" ] && GRUB_CMDLINE_LINUX=
+            {{ printf 'menuentry Gentoo {{\n\tlinux\t/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro %s\n\tinitrd\t/initramfs-6.18.65-gentoo-dist.img\n}}\n' "$GRUB_CMDLINE_LINUX"
+              printf 'menuentry recovery {{\n\tlinux\t/vmlinuz-6.18.65-gentoo-dist root=UUID=r ro single %s\n}}\n' "$GRUB_CMDLINE_LINUX"; }} >"$2"
+            """))
+        rel = str(t).lstrip("/")
+        exe(self.bin / "cpio", "#!/bin/sh\necho 'cpio (GNU cpio) 2.15'\n")
+        # The remade image: dracut's crypt and lvm, no systemd; BackShot1's
+        # hook, script and record when its module is there and asked for.
+        exe(self.bin / "lsinitrd", textwrap.dedent(f"""\
+            #!/bin/sh
+            [ "$1" = -m ] && {{ printf 'base\ncrypt\nlvm\n'; [ -e "{t}/with-systemd" ] && echo systemd; exit 0; }}
+            echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 sbin/cryptroot-ask"
+            [ -e "{t}/no-hooks" ] && exit 0
+            if [ -f "{self.ours}/module-setup.sh" ] && grep -q 'add_dracutmodules+=" backshot1 "' "{self.conf}"; then
+                echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 var/lib/dracut/hooks/pre-mount/95-backshot1-unlock-done.sh"
+                echo "-rwxr-xr-x 1 root root 1 Dec 13 00:00 {rel}/usr/local/lib/backshot1/unlock-key"
+                echo "-rw-r--r-- 1 root root 1 Dec 13 00:00 {rel}/etc/backshot1/luks-unlock"
+            fi
+            """))
+
+    def adopt(self, what="luks_adopt", rc=0):
+        t = self.t
+        script = textwrap.dedent(f"""\
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{self.mods}" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            LK_GRUB_DEFAULT="{self.grub}" LK_GRUB_CFGS="{t}/boot/grub/grub.cfg {t}/boot/grub2/grub.cfg" LK_DMCRYPT="{self.dmcrypt}"
+            here="{self.here}" init={self.init} BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            internal_disk() {{ echo vda; }}
+            is_abroot() {{ false; }}
+            lk_generator() {{ echo dracut; }}
+            lk_dracut_systemd() {{ [ -e "{t}/with-systemd" ]; }}
+            lk_luks_volumes() {{ printf '%s\\n' "{self.vols}"; }}
+            lk_early() {{ [[ $1 == cryptroot ]]; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; date >"{t}/boot/initramfs-6.18.65-gentoo-dist.img"; }}
+            {what}
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertNotIn("command not found", r.stderr)
+        return r.stdout + r.stderr
+
+    def count(self, name):
+        p = self.t / name
+        return len(p.read_text().splitlines()) if p.exists() else 0
+
+    def rec(self):
+        return (self.t / "etc/backshot1/luks-unlock").read_text().replace("'\\''", "'")
+
+    def test_adopt_rerun_and_off(self):
+        t = self.t
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R; own: cryptdata:{OTHER}", out)
+        rec = self.rec()
+        self.assertIn("family=R\n", rec)
+        self.assertIn(f"volumes='cryptroot:{UUID}:R'\n", rec)
+        self.assertIn(f"own='cryptdata:{OTHER}'\n", rec)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB + textwrap.dedent(f"""\
+            # BackShot1 (bs1-adopt): dracut's crypt module reads the LUKS key from the
+            # backup drive (rd.luks.key), trying for 30 s before it asks.
+            # TESTBED ONLY; bs1-adopt --luks-off takes it out.
+            GRUB_CMDLINE_LINUX="${{GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }}rd.luks.key={KEYSPEC} rd.luks.key.tout=30"
+            """))
+        cfg = self.cfg.read_text()
+        self.assertEqual(cfg.count(f"rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n"), 2, cfg)
+        conf = self.conf.read_text()
+        self.assertIn('add_dracutmodules+=" backshot1 "', conf)
+        self.assertIn('filesystems+=" ext4 "', conf)
+        setup = (self.ours / "module-setup.sh").read_text()
+        self.assertIn("depends() { echo crypt; return 0; }", setup)
+        self.assertIn('inst_hook pre-mount 95 "$moddir/backshot1-unlock-done.sh"', setup)
+        self.assertNotIn("zfs", setup)
+        self.assertTrue((self.ours / "backshot1-unlock-done.sh").read_text().endswith(f"{t}/usr/local/lib/backshot1/unlock-key --dracut-done\n"))
+        self.assertEqual((t / "usr/local/lib/backshot1/unlock-key").read_text(), (BS1 / "bs1-unlock-key").read_text())
+        self.assertEqual((t / "crypttab").read_text(), self.tab, "dracut without systemd reads no crypttab key spec")
+        self.assertEqual(self.dmcrypt.read_text(), GENTOO_DMCRYPT.format(key=self.datakey))
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (1, 1))
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (1, 1))
+        # Rebooted: this boot's command line has BackShot1's key, which is no
+        # key of the system's own.
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz root=UUID=r ro rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n")
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+
+        self.adopt("luks_off")
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertNotIn("rd.luks.key", self.cfg.read_text(), "--luks-off writes GRUB's menu again")
+        self.assertFalse(self.ours.exists())
+        self.assertFalse(self.conf.exists())
+        self.assertFalse((t / "usr/local/lib/backshot1/unlock-key").exists())
+        self.assertFalse((t / "etc/backshot1").exists())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (2, 2))
+
+    def test_a_menu_that_lost_the_key_is_written_again(self):
+        self.adopt()
+        self.cfg.write_text("menuentry x {\n\tlinux\t/vmlinuz ro\n}\n")
+        out = self.adopt()
+        self.assertIn("writing GRUB's menu", out)
+        self.assertIn(f"rd.luks.key={KEYSPEC}", self.cfg.read_text())
+
+    def test_a_menu_without_the_key_puts_everything_back(self):
+        (self.t / "mkconfig-drops").write_text("")
+        out = self.adopt(rc=1)
+        self.assertIn("has a linux line without rd.luks.key", out)
+        self.assertIn("putting everything back", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertFalse(self.ours.exists())
+        self.assertFalse((self.t / "etc/backshot1").exists())
+
+    def test_an_image_without_the_hook_puts_everything_back(self):
+        (self.t / "no-hooks").write_text("")
+        out = self.adopt(rc=1)
+        self.assertIn("has no pre-mount hook 95-backshot1-unlock-done.sh", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
+        self.assertEqual(self.count("mkconfigs"), 1, "only --luks-off's: the menu never had the key")
+
+    def attended(self, why):
+        before = self.grub.read_text() if self.grub.exists() else None
+        out = self.adopt()
+        self.assertIn("luks: A: ", out)
+        self.assertIn("family=A\n", self.rec())
+        self.assertIn(why, self.rec())
+        self.assertEqual(self.grub.read_text() if self.grub.exists() else None, before)
+        self.assertFalse(self.ours.exists())
+        self.assertFalse(self.conf.exists())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (0, 0))
+
+    def test_under_systemd_as_before(self):
+        self.init = "systemd"
+        self.attended("reason='dracut without its systemd module (rd.luks.key needs the command line)'")
+
+    def test_no_grub_defaults(self):
+        self.grub.unlink()
+        self.attended("dracut without its systemd module, and no ")
+
+    def test_grub_bls(self):
+        self.grub.write_text(GENTOO_GRUB + "GRUB_ENABLE_BLSCFG=true\n")
+        self.attended("GRUB's BLS entries (GRUB_ENABLE_BLSCFG=true)")
+
+    def test_no_grub_menu(self):
+        self.cfg.unlink()
+        self.attended("no GRUB menu")
+
+    def test_an_rd_luks_key_of_its_own(self):
+        self.grub.write_text(GENTOO_GRUB.replace("console=", "rd.luks.key=/k:/dev/sdc1 console="))
+        self.attended("rd.luks.key=/k:/dev/sdc1 of its own")
+
+    def test_dmcrypt_without_a_key_file_is_attended(self):
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=self.datakey).replace(f"key='{self.datakey}'\n", ""))
+        self.attended("cryptdata is opened after the initramfs by OpenRC's dmcrypt, without a key file of its own on /")
+
+    def test_dmcrypt_gpg_key_is_attended(self):
+        self.dmcrypt.write_text(GENTOO_DMCRYPT.format(key=f"{self.datakey}:gpg"))
+        self.attended("cryptdata is opened after the initramfs by OpenRC's dmcrypt, without a key file")
+
+    def test_root_alone(self):
+        self.vols = f"/dev/vda4 {UUID} cryptroot"
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R\n", out)
+
+    def test_runit_void(self):
+        # Void: runit, no dmcrypt; the same family.
+        self.init = "runit"
+        self.vols = f"/dev/vda4 {UUID} cryptroot"
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R", out)
+        self.assertIn(f"rd.luks.key={KEYSPEC}", self.cfg.read_text())
+
+    def test_root_with_its_own_key_file_is_own(self):
+        (self.t / "crypttab").write_text(f"cryptroot\tUUID={UUID}\t/etc/cryptsetup-keys.d/cryptroot.key\tluks,discard\n")
+        out = self.adopt()
+        self.assertIn("luks: own: every LUKS volume unlocks with no one typing", out)
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")

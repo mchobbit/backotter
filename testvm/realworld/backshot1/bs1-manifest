@@ -447,6 +447,23 @@ PCLINUXOS_SOURCE = "etc/pclinuxos-release"
 PCLINUXOS_REMADE = ["etc/issue", "etc/issue.net", "boot/config", ".autofsck", ".cache/dconf/user"]
 PCLINUXOS_EXPECTED = ["etc/adjtime", ".dbus/session-bus/*"]
 
+# Debian-family runit with runit-services (Devuan 6's runit-init, Peppermint
+# OS: docs/design/peppermint.md; a baseline with entries under
+# usr/share/runit/sv.now, the layout runit-services' runscripts use, which
+# neither Void's nor Artix's runit has), by a boot of the A100 after the
+# restore (BackShot1 verify, 2026-12-13: these 11 paths and nothing else
+# failed).  When a runscript starts its service it writes the start time
+# (an epoch, 11 bytes) to the service's .meta/wtime, so other bytes and
+# mtime at every boot; and runit's override of the sysv script writes the
+# service's empty etc/runit/override-sysv.d/NAME.pkgrunit when the runit
+# service is used, so a new mtime, or the file new at a service's first
+# start.  Changed only as a regular file of the same mode and owner; one
+# directory level each (no deeper path matches); a .pkgrunit added only as
+# a regular file.  Anything else of the runit tree is held.
+RUNIT_SOURCE = "usr/share/runit/sv.now"
+RUNIT_CHANGED = ["usr/share/runit/sv.now/*/.meta/wtime", "etc/runit/override-sysv.d/*.pkgrunit"]
+RUNIT_ADDED = ["etc/runit/override-sysv.d/*.pkgrunit"]
+
 # TrueNAS Community Edition 25.10 (docs/design/truenas.md; a baseline with
 # the middleware's client and its configuration database).  Its middleware
 # writes part of /etc from that database at every boot, whether it changed
@@ -510,6 +527,18 @@ def pclos_run_ok(label, rel, old):
     if not rel.startswith("var/run/"):
         return False
     return label == "added" or not stat.S_ISDIR(int(old[rel][0], 8)) or rel.startswith("var/run/user/")
+
+
+def runit_ok(label, rel, old, new):
+    """Whether REL's difference is runit-services' boot churn: a RUNIT_CHANGED
+    file changed, still a regular file of the same mode and owner, or a
+    RUNIT_ADDED one added as a regular file.  A pattern's * stands for one
+    name: REL has as many slashes as the pattern."""
+    def match(pats):
+        return [pat for pat in pats if fnmatch.fnmatch(rel, pat) and rel.count("/") == pat.count("/")]
+    if label == "changed":
+        return bool(match(RUNIT_CHANGED)) and tn_changed_ok(rel, old[rel], new[rel], RUNIT_CHANGED)
+    return label == "added" and bool(match(RUNIT_ADDED)) and stat.S_ISREG(int(new[rel][0], 8))
 
 
 def solus_lacks(rows):
@@ -2062,6 +2091,10 @@ def compare(old_path, new_path, reformatted=False):
     if pclos:
         print(f"PCLinuxOS: written again at every boot, so with new mtimes, but the same otherwise: {' '.join(pclos_remade)}; "
               f"other bytes expected: {' '.join(pclos_expected)} and var/run/* but its directories")
+    runit = any(p.startswith(RUNIT_SOURCE + "/") for p in old)
+    if runit:
+        print(f"runit-services: other bytes expected, same mode and owner: {' '.join(RUNIT_CHANGED)}; "
+              f"added as a regular file: {' '.join(RUNIT_ADDED)}")
     if sysupdate:
         held = held + SYSUPDATE_KEPT
     su_expected = SYSUPDATE_EXPECTED if sysupdate else []
@@ -2106,6 +2139,7 @@ def compare(old_path, new_path, reformatted=False):
                        and p not in qol
                        and not any(fnmatch.fnmatch(p, pat) for pat in slk_expected + mga_expected + pclos_expected + tn_expected + bsd + su_expected + first_boot)
                        and not (pclos and pclos_run_ok(label, p, old))
+                       and not (runit and runit_ok(label, p, old, new))
                        and not (label == "changed" and tn_changed_ok(p, old[p], new[p], tn_changed))
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)

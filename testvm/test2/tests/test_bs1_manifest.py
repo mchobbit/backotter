@@ -406,6 +406,85 @@ class MageiaChurn(unittest.TestCase):
         self.assertIn("changed: etc/sysconfig/harddrake2/previous_hw", out)
 
 
+class RunitServicesChurn(unittest.TestCase):
+    """runit-services' boot (Peppermint OS on Devuan 6's runit-init, the
+    A100's BackShot1 verify, 2026-12-13): each started service's
+    .meta/wtime with a new start time, and cups.pkgrunit touched; only on a
+    baseline with usr/share/runit/sv.now entries."""
+
+    SVCS = ["avahi-daemon", "bluetooth", "cron", "cups", "dbus", "elogind", "lightdm", "network-manager",
+            "smartmontools", "uuidd"]
+    PKGRUNIT = "etc/runit/override-sysv.d/cups.pkgrunit"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for s in self.SVCS:
+            put(self.root, self.wtime(s), "1797130000\n")
+            put(self.root, f"usr/share/runit/sv.now/{s}/run", "#!/usr/bin/env /lib/runit/invoke-run\n")
+        put(self.root, self.PKGRUNIT)
+        put(self.root, "etc/runit/runsvdir/default/.keep")
+
+    compare = SlackwareChurn.compare
+    touch = SlackwareChurn.touch
+
+    @staticmethod
+    def wtime(s):
+        return f"usr/share/runit/sv.now/{s}/.meta/wtime"
+
+    def boot(self):
+        for s in self.SVCS:
+            self.touch(self.wtime(s), "1797134716\n")
+        self.touch(self.PKGRUNIT)
+
+    def test_a_boot(self):
+        rc, out = self.compare(self.boot)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("runit-services: other bytes expected", out)
+        self.assertIn("changed: 11, of which unexpected: 0", out)
+
+    def test_pkgrunit_first_made_at_a_boot(self):
+        rc, out = self.compare(lambda: put(self.root, "etc/runit/override-sysv.d/bluetooth.pkgrunit"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added: 1, of which unexpected: 0", out)
+
+    def test_another_mode_is_a_change(self):
+        def change():
+            self.touch(self.wtime("cron"), "1797134716\n")
+            os.chmod(self.root / self.wtime("cron"), 0o600)
+            os.chmod(self.root / self.PKGRUNIT, 0o600)
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.wtime('cron')}", out)
+        self.assertIn(f"changed: {self.PKGRUNIT}", out)
+
+    def test_the_rest_is_held(self):
+        # The run script, a deeper wtime, a new wtime and a new file beside
+        # the .pkgrunits that isn't one.
+        def change():
+            self.touch("usr/share/runit/sv.now/cron/run", "#!/bin/sh\n")
+            put(self.root, "usr/share/runit/sv.now/cron/log/.meta/wtime", "1797134716\n")
+            put(self.root, self.wtime("ssh"), "1797134716\n")
+            put(self.root, "etc/runit/override-sysv.d/cups.other", "")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: usr/share/runit/sv.now/cron/run", out)
+        self.assertIn("added: usr/share/runit/sv.now/cron/log/.meta/wtime", out)
+        self.assertIn(f"added: {self.wtime('ssh')}", out)
+        self.assertIn("added: etc/runit/override-sysv.d/cups.other", out)
+
+    def test_not_runit_services(self):
+        # Void's runit: the same tree elsewhere, no sv.now.
+        shutil.move(str(self.root / "usr/share/runit/sv.now"), str(self.root / "usr/share/runit/sv"))
+        rc, out = self.compare(lambda: [self.touch("usr/share/runit/sv/cron/.meta/wtime", "1797134716\n"),
+                                        self.touch(self.PKGRUNIT, "x")])
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("runit-services", out)
+        self.assertIn("changed: usr/share/runit/sv/cron/.meta/wtime", out)
+        self.assertIn(f"changed: {self.PKGRUNIT}", out)
+
+
 class PclinuxosChurn(unittest.TestCase):
     """PCLinuxOS's boot (a plain reboot of the pclinuxos guest in runlevel 5,
     2026-12-03): mandrake_everytime's etc/issue, issue.net and boot/config

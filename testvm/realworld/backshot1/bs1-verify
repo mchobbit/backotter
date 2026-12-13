@@ -153,6 +153,10 @@ check() {       # check WHAT COMMAND...
     local what=$1; shift
     if "$@" >>"$LOG" 2>&1; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi
 }
+na=0
+# not_applicable WHAT: a check that can say nothing here, told and counted
+# apart: neither passed nor failed.
+not_applicable() { say "  n/a   $1"; na=$((na + 1)); }
 trap drop_tree EXIT
 
 # The updaters stopped for this boot (SteamOS's also masked, in /run), then:
@@ -491,20 +495,33 @@ if [[ -s $ATTEMPT/reformat ]]; then
 fi
 # The baseline's volumes the drive's key opened: so must it now, at the
 # restored system's boot, from its remade initramfs (a baseline older than
-# this has no unlock.txt).
+# this has no unlock.txt).  But a system adopted from a drive with another
+# label (mybig512, another testbed's) looks for that one, so its passphrase
+# is typed here until bs1-adopt runs from this drive: no fault of the restore,
+# and no pass.  By its own record; with no label to read there, as ever.
 if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
     unlock_now=$(unlock_mode "$disk")
     printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
+    other=$(luks_rec label) || other=
+    [[ $other != "$BACKUP_LABEL" ]] || other=
     # FreeBSD family F (D7): the loader's local.lua says in kenv bs1.unlock
     # that it found the drive's key.
     vol=LUKS
     if [[ -n $FREEBSD ]]; then
         vol=GELI
-        # shellcheck disable=SC2016
-        check "the loader read the lane drive's key at this boot (kenv bs1.unlock=$(kenv -q bs1.unlock 2>/dev/null))" sh -c 'case $(kenv -q bs1.unlock) in drive*) ;; *) exit 1 ;; esac'
+        if [[ -n $other ]]; then
+            not_applicable "the loader read the lane drive's key at this boot: the restored system looks for it on LABEL=$other, not $BACKUP_LABEL"
+        else
+            # shellcheck disable=SC2016
+            check "the loader read the lane drive's key at this boot (kenv bs1.unlock=$(kenv -q bs1.unlock 2>/dev/null))" sh -c 'case $(kenv -q bs1.unlock) in drive*) ;; *) exit 1 ;; esac'
+        fi
     fi
     while read -r name how; do
         [[ $how == drive ]] || continue
+        if [[ -n $other ]]; then
+            not_applicable "$vol $name was opened by the backup drive's key: the restored system looks for it on LABEL=$other, the drive it was adopted from, and this one is $BACKUP_LABEL (bs1-adopt, after this, moves it)"
+            continue
+        fi
         check "$vol $name was opened by the backup drive's key, not typed" grep -qx "  $name drive" "$ATTEMPT/unlock-after.txt"
     done < <(tail -n +2 "$RUN/baseline/unlock.txt")
 fi
@@ -771,6 +788,7 @@ if is_sysupdate; then
 fi
 
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
+[[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"
 echo "$r" >"$ATTEMPT/RESULT"
 printf '\n' | tee -a "$LOG"
 say "RESULT: $r"

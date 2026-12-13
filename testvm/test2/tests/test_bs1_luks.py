@@ -386,6 +386,60 @@ OTHER = "11111111-2222-3333-4444-555555555555"
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
+class VerifyOtherDrive(Tmp):
+    """bs1-verify's "opened by the backup drive's key" checks and its RESULT,
+    as written: a restored record that names another drive's label makes them
+    not applicable, said and counted; else they are as strict as ever."""
+
+    def verify(self, label, now="typed", freebsd="", kenv=""):
+        t = self.t
+        (t / "baseline").mkdir(exist_ok=True)
+        (t / "baseline/unlock.txt").write_text("drive: the backup drive's key opened every typed volume at this boot (family D)\n"
+                                               "  root drive\n  home drive\n  data own\n")
+        rec = t / "luks-unlock"
+        rec.unlink(missing_ok=True)
+        if label is not None:
+            rec.write_text(f"family=D\nlabel='{label}'\n" if label else "family=D\n")
+        exe(self.bin / "kenv", f"#!/bin/sh\necho '{kenv}'\n")
+        v = (BS1 / "bs1-verify").read_text()
+        a = v.index('if [[ $(head -n 1 "$RUN/baseline/unlock.txt"')
+        block = v[a:v.index("# Own by a TPM2 token", a)]
+        end = v[v.rindex("if [[ $fails -eq 0 ]]; then r=PASS"):]
+        counters = v[v.index("fails=0\ncheck() {"):v.index("trap drop_tree EXIT")]
+        script = (f'set -uo pipefail\nRUN="{t}" ATTEMPT="{t}" LOG="{t}/verify.log" LUKS_REC="{rec}" BACKUP_LABEL=bs1-x13 FREEBSD={freebsd} disk=d\n'
+                  'say() { echo "$*" | tee -a "$LOG"; }\n'
+                  f'unlock_mode() {{ printf "x: y\\n  root {now}\\n  home {now}\\n  data own\\n"; }}\n'
+                  + functions(BS1 / "bs1-common", "luks_rec") + counters + block + end)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.stderr, "")
+        self.assertTrue((t / "RESULT").exists(), r)
+        return r.returncode, r.stdout, (t / "RESULT").read_text().strip()
+
+    def test_another_drives_label(self):
+        for freebsd, n in (("", 2), ("1", 3)):
+            for now in ("typed", "drive"):
+                with self.subTest(freebsd=freebsd, now=now):
+                    rc, out, result = self.verify("mybig512", now, freebsd)
+                    self.assertEqual((rc, result), (0, f"PASS ({n} not applicable, NOT checked: see n/a in verify.log)"), out)
+                    self.assertEqual(out.count("  n/a   "), n)
+                    self.assertIn("root was opened by the backup drive's key: the restored system looks for it on LABEL=mybig512", out)
+                    self.assertIn(f"RESULT: {result}", out)
+                    self.assertNotIn("  ok ", out)
+
+    def test_strict_otherwise(self):
+        """This drive's label, a record without one, and no record."""
+        for label in ("bs1-x13", "", None):
+            with self.subTest(label=label):
+                rc, out, result = self.verify(label)
+                self.assertEqual((rc, result), (1, "FAIL: 2 checks"), out)
+                rc, out, result = self.verify(label, "drive")
+                self.assertEqual((rc, result), (0, "PASS"), out)
+                self.assertNotIn("n/a", out)
+                self.assertEqual(self.verify(label, "drive", "1")[2], "FAIL: 1 checks")
+                self.assertEqual(self.verify(label, "drive", "1", "drive x")[2], "PASS")
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
 class ZvolDevices(Tmp):
     """disk_devices and luks_devices: a pool's ZFS volumes count as its
     disk's (Ubuntu's keystore, LUKS on rpool/keystore, holding rpool's key:
@@ -924,6 +978,30 @@ class AdoptR(Tmp):
 
     def rec(self):
         return (self.t / "etc/backshot1/luks-unlock").read_text().replace("'\\''", "'")
+
+    def test_cut_off_before_the_remake(self):
+        """The next adopt remakes the initramfs, though it has nothing left
+        to write; so does the next --luks-off."""
+        cut = "lk_remake() { exit 9; }; "
+        pending = self.t / "etc/backshot1/remake-pending"
+        self.adopt()
+        with (self.here / "bs1-unlock-key").open("a") as f:
+            f.write("# newer\n")
+        self.adopt(cut + "luks_adopt", rc=9)
+        n = self.count("remakes")
+        out = self.adopt()
+        self.assertIn("an earlier run stopped before the initramfs was remade", out)
+        self.assertGreater(self.count("remakes"), n)
+        self.assertFalse(pending.exists())
+        n = self.count("remakes")
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(self.count("remakes"), n)
+        self.adopt(cut + "luks_off", rc=9)
+        self.assertEqual(self.count("remakes"), n)
+        self.assertIn("remaking the initramfs", self.adopt("luks_off"))
+        self.assertGreater(self.count("remakes"), n)
+        self.assertNotIn("rd.luks.key", self.cfg.read_text())
+        self.assertFalse((self.t / "etc/backshot1").exists())
 
     def test_adopt_rerun_and_off(self):
         t = self.t
@@ -2731,6 +2809,26 @@ class AdoptD(Tmp):
         self.assertFalse((self.t / "usr/local/lib/backshot1/unlock-key").exists())
         self.assertFalse((self.t / "etc/initramfs-tools/hooks/backshot1").exists())
         self.assertEqual(self.remakes(), 0)
+
+    def test_cut_off_before_the_remake(self):
+        """The next adopt remakes the initramfs, though it has nothing left
+        to write; so does the next --luks-off."""
+        cut = "lk_remake() { exit 9; }; "
+        pending = self.t / "etc/backshot1/remake-pending"
+        self.adopt(cut + "luks_adopt", rc=9)
+        n = self.remakes()
+        out = self.adopt()
+        self.assertIn("an earlier run stopped before the initramfs was remade", out)
+        self.assertGreater(self.remakes(), n)
+        self.assertFalse(pending.exists())
+        n = self.remakes()
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(self.remakes(), n)
+        self.adopt(cut + "luks_off", rc=9)
+        self.assertEqual(self.remakes(), n)
+        self.assertIn("remaking the initramfs", self.adopt("luks_off"))
+        self.assertGreater(self.remakes(), n)
+        self.assertFalse((self.t / "etc/backshot1").exists())
 
     def test_mx_decrypt_keyctl_root_and_cryptdisks_home(self):
         t = self.t

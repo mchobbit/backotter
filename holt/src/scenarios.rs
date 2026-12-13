@@ -31,6 +31,7 @@ mod steamos;
 mod tinyhat;
 mod truenas;
 mod ubuntu_core;
+mod ugrd;
 mod zfsbootmenu;
 
 const MIB: usize = 1 << 20;
@@ -4137,7 +4138,8 @@ fn gentoo_thinkpad_guest() {
         p,
         vec!["Gentoo: the initramfs is genkernel's; bko-holt load remakes only dracut's (or none)"]
     );
-    assert!(with(&["boot", "initramfs", "generator"], "ugrd".into())[0].contains("ugrd's"));
+    // ugrd is remade (scenarios/ugrd.rs), by the ugrd installed: here none is.
+    assert!(with(&["boot", "initramfs", "generator"], "ugrd".into())[0].contains("sys-kernel/ugrd isn't installed"));
     assert!(
         with(&["boot", "initramfs", "generator"], "mkinitcpio".into())[0]
             .contains("initramfs generator mkinitcpio isn't one")

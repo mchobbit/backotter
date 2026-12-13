@@ -1061,14 +1061,17 @@ fn gentoo_initramfs(
         .into_iter()
         .filter(|k| sys.is_file(&format!("/lib/modules/{k}/initrd")))
         .collect();
-    (
-        Some(generator),
-        vec![
-            ("installkernel", installkernel.into()),
-            ("evidence", why.into()),
-            ("lib_modules_initrd", lib_initrd.into()),
-        ],
-    )
+    let mut fields = vec![
+        ("installkernel", installkernel.into()),
+        ("evidence", why.into()),
+        ("lib_modules_initrd", lib_initrd.into()),
+    ];
+    // ugrd's containers and key files (boot/ugrd.rs), when it has a
+    // configuration: only then, so no other Gentoo dump changes.
+    if let Some(u) = ugrd::json(sys) {
+        fields.push(("ugrd", u));
+    }
+    (Some(generator), fields)
 }
 
 /// `initramfs_json` with no ESPs mounted, for the tests.
@@ -1966,6 +1969,7 @@ pub(crate) fn refind_json(sys: &Sys) -> Option<Value> {
 
 mod mkinitrd_rh;
 mod slackware;
+mod ugrd;
 pub(crate) use mkinitrd_rh::*;
 pub(crate) use slackware::*;
 

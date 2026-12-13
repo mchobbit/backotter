@@ -9299,8 +9299,9 @@ impl Builder<'_> {
     /// /lib/modules/K/initrd.  Its host-only image keeps what the restored
     /// one had and the rescue system's chroot can't show it (the modules,
     /// the resume module and resume=; and its mode and owner, which dracut's
-    /// umask would make 0600: `DRACUT_ONE_IMAGE_KEEP_MODE`).  `none` makes nothing.  Everything else is
-    /// refused by name: genkernel, ugrd, a unified kernel image, an
+    /// umask would make 0600: `DRACUT_ONE_IMAGE_KEEP_MODE`).  `none` makes nothing.  ugrd
+    /// remakes its own (load/ugrd.rs, GF7).  Everything else is
+    /// refused by name: genkernel, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
     /// /lib/modules/K/initrd.  installkernel's .old copies come back with
     /// /boot as they were.
@@ -9378,7 +9379,8 @@ impl Builder<'_> {
                     self.notes.push(format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)", with_image.join(", ")));
                 }
             }
-            Some(g @ ("genkernel" | "ugrd")) => self.problems.push(format!("Gentoo: the initramfs is {g}'s; bko-holt load remakes only dracut's (or none)")),
+            Some("ugrd") => out.extend(self.gentoo_ugrd(t)),
+            Some("genkernel") => self.problems.push("Gentoo: the initramfs is genkernel's; bko-holt load remakes only dracut's (or none)".into()),
             // The dump's fallback when /boot has images, no install.conf
             // names their generator, and neither genkernel nor dracut is
             // installed (GF1): a dracut image in their place would be

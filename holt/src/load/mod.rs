@@ -55,6 +55,7 @@ pub mod target;
 pub mod tinyhat;
 pub mod transactional;
 pub mod truenas;
+pub mod ugrd;
 pub mod umounttree;
 pub mod unflag;
 pub(crate) mod unrecognised;

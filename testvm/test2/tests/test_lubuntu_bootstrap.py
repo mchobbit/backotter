@@ -15,7 +15,9 @@ installer's own crypttab (its "luks-UUID UUID=UUID none " line, no options
 and a trailing space) and command line in a fake root, against what the
 rehearsal then checks on the guest (want_crypttab, want_record).  No root,
 no disk, no VM: the script stops at its root check.  Only that bs1-luks run
-needs bash 4 (it is skipped without one); the rest runs on bash 3.2."""
+needs bash 4 (it is skipped without one); the rest runs on bash 3.2.  The
+lubuntu2604 farm guest (class Guest): make-lubuntu.sh around the
+rehearsal's LUBUNTU_GUEST mode."""
 
 import os
 import re
@@ -547,7 +549,8 @@ class RehearsalBs1(unittest.TestCase):
         self.assertTrue(delays)
         # The nodrive boot types only after keyfile-timeout's 30 s.
         self.assertGreaterEqual(min(int(d) for d in delays.group(1).split()), 60)
-        self.assertNotIn("GUEST", QTEXT)
+        # The guest mode (class Guest) is entered only with LUBUNTU_GUEST.
+        self.assertEqual(re.findall(r"\bGUEST=.*", QTEXT), ['GUEST=${LUBUNTU_GUEST:-}        # a guest\'s install (above)'])
 
     def test_record_fields(self):
         r = subprocess.run([BASH, "-c", f"BIG=mybig512\n{function('want_record', QTEXT)}want_record {UUID}"],
@@ -721,6 +724,271 @@ class AdoptFamilyS(unittest.TestCase):
         script = f'. "{BS1}/bs1-luks"; lk_tab_line "$1" {MAP} /dev/nvme0n1p3 {UUID}'
         r = subprocess.run([BASH4, "-c", script, "x", str(self.t / "crypttab")], capture_output=True, text=True, timeout=30)
         self.assertEqual((r.returncode, r.stdout), (0, "none -\n"), r.stderr)
+
+
+class Guest(unittest.TestCase):
+    """The lubuntu2604 farm guest: make-lubuntu.sh around the rehearsal's
+    LUBUNTU_GUEST mode, which a rehearsal never enters (its QEMU line, its
+    checks and its boots stay as they were); the guest's own hardware (a
+    virtio disk, OVMF without Secure Boot), the fstab check for vda's
+    rotational flag, its stop before BackShot1's adopt, the first boot's
+    setup script (dracut's console agent checked, the serial console after
+    the installer's GRUB words), systemd's prompt as console-boot.py reads
+    it, rebuild-one.sh's recipe.  lubuntu-bootstrap.sh itself has no guest
+    case."""
+
+    MAKE = TESTVM / "make-lubuntu.sh"
+    HEAD = re.compile(r"^SERIAL=BKOLUBTEST.*?^fi\n", re.M | re.S)
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="lub-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.log = self.t / "qemu-argv"
+
+    def bash(self, script, env=None):
+        return subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                                   "HOME": str(self.t), **(env or {})})
+
+    def qemu_argv(self, guest, what="rescue"):
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"LUBUNTU_GUEST": guest, "LUBUNTU_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=2999 INTERNAL=/i.qcow2
+{self.HEAD.search(QTEXT).group(0)}BIG=mybig512
+{function('vm', QTEXT)}vm rescue {what}
+wait
+echo "$HOST $TDEV $SIZE"
+""", env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip(), self.log.read_text().splitlines()
+
+    @staticmethod
+    def opts(argv, flag):
+        return [b for a, b in zip(argv, argv[1:]) if a == flag]
+
+    def test_rehearsal_unchanged(self):
+        names, argv = self.qemu_argv("")
+        self.assertEqual(names, "lubtest nvme0n1 40G")
+        self.assertIn("nvme,drive=internal,serial=BKOLUBTEST", self.opts(argv, "-device"))
+        self.assertEqual(self.opts(argv, "-machine"), ["q35,smm=on"])
+        self.assertIn("driver=cfi.pflash01,property=secure,value=on", self.opts(argv, "-global"))
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", self.opts(argv, "-drive"))
+        # The installed system's boot: the disk and the drive.
+        _, argv = self.qemu_argv("", "drive")
+        self.assertIn("usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512", self.opts(argv, "-device"))
+        self.assertIn('        echo "== lubuntu: the disk and $BIG, from NVRAM, the passphrase typed"\n        vm lubuntu drive\n', QTEXT)
+
+    def test_guest_hardware(self):
+        names, argv = self.qemu_argv("lubuntu2604")
+        self.assertEqual(names, "lubuntu2604 vda 32G")
+        dev = self.opts(argv, "-device")
+        self.assertIn("virtio-blk-pci,drive=internal,serial=BKOLUBTEST", dev)
+        self.assertNotIn("nvme,drive=internal,serial=BKOLUBTEST", dev)
+        self.assertIn("usb-storage,bus=usb.0,drive=stick,bootindex=1", dev)
+        self.assertEqual(self.opts(argv, "-machine"), ["q35"])
+        self.assertEqual(self.opts(argv, "-global"), [])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", self.opts(argv, "-drive"))
+        self.assertIn(f"if=pflash,format=raw,unit=1,file={self.t}/vars.fd", self.opts(argv, "-drive"))
+        # The first boot: the disk alone.
+        _, argv = self.qemu_argv("lubuntu2604", "")
+        self.assertEqual([d for d in self.opts(argv, "-device") if d.startswith("usb-storage")], [])
+        self.assertIn('        echo "== lubuntu: the guest\'s disk alone, from NVRAM, the passphrase typed"\n        vm lubuntu\n', QTEXT)
+
+    def test_guest_keeps_the_rescue_boots_store(self):
+        """The guest's first boot is from NVRAM, on the rescue boot's store,
+        as kubuntu2604's: grub-install's efibootmgr put the ubuntu entry
+        first in its BootOrder (the rescue boot checks the entry; the boot
+        checks BootCurrent is it), so OVMF's shell, which this firmware has,
+        comes after it.  peppermint's fresh store (ac8b9f7a) was for a
+        removable-path boot with no NVRAM entry; a fresh store here would
+        lose the ubuntu entry that uefi-vars.fd keeps for the farm."""
+        self.assertEqual(QTEXT.count('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"'), 1)
+        self.assertLess(QTEXT.index('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"'), QTEXT.index("vm rescue rescue"))
+        self.assertIn("grub-install made an NVRAM entry for", QTEXT)
+        self.assertIn('cp "$work/kq/vars.fd" uefi-vars.fd', self.MAKE.read_text())
+
+    def test_guest_mode_needs_its_setup(self):
+        r = self.bash(f"LUBUNTU_GUEST=lubuntu2604\n{self.HEAD.search(QTEXT).group(0)}")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("LUBUNTU_GUEST needs LUBUNTU_GUEST_SETUP", r.stderr)
+
+    def test_guest_mode_stops_before_adopt_and_the_later_boots(self):
+        setup = QTEXT.index("ON_TIMEOUT=1800 on root 'bash -s' <\"$LUBUNTU_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("vm rescue rescue"), setup)
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm lubuntu-drive drive"))
+        self.assertLess(stop, QTEXT.index("vm lubuntu-nodrive\n"))
+        # adopt runs only outside guest mode, in the same boot.
+        block = QTEXT[QTEXT.index('        if [[ -n $GUEST ]]; then\n            echo "== $GUEST'):stop]
+        self.assertIn("        else\n            echo \"== lubuntu: BackShot1's bs1-adopt, twice\"\n            adopt lubuntu\n", block)
+        self.assertIn('"${ADD_SSH_KEY:-$HERE/../../stick/add-ssh-key.sh}"', QTEXT)
+        self.assertIn('qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"', QTEXT)
+
+    def test_the_bootstrap_has_no_guest_case(self):
+        for word in ("GUEST", "ttyS0", "plymouth.enable", "rd.plymouth"):
+            self.assertNotIn(word, TEXT)
+
+    def fstab_check(self, rot, ssd):
+        """The guest's fstab check (run here, on a file) on the fstab the
+        bootstrap writes for vda3 when vda's rotational flag says SSD's."""
+        fstab, flag = self.t / "fstab", self.t / "rotational"
+        flag.write_text(f"{rot}\n")
+        funcs = "".join(function(f) for f in ("mount_options", "fstab_line", "fstab_text"))
+        r = self.bash(funcs + f"o=$(mount_options ext4 {ssd}); e=$(mount_options efi {ssd})\n"
+                      f"fstab_text ESPU BOOTU {MAP} $o $o $e {ssd} >{fstab}\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start = QTEXT.index("        rot=$(on root")
+        block = QTEXT[start:QTEXT.index("\n        fi\n", start)]
+        block = block.replace("/sys/block/$TDEV/queue/rotational", str(flag)).replace("/etc/fstab", str(fstab))
+        self.assertEqual(block.count(str(fstab)), 6)
+        r = self.bash('check() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fi; }\n'
+                      'on() { shift; bash -c "$1"; }\nTDEV=vda\n' + block + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_guest_fstab_check(self):
+        # The farm's virtio disks say rotational 1: a hard disk's fstab.
+        self.assertTrue(self.fstab_check(1, "no").startswith("ok "))
+        self.assertTrue(self.fstab_check(0, "yes").startswith("ok "))
+        # The other's fstab fails it.
+        self.assertTrue(self.fstab_check(1, "yes").startswith("FAIL "))
+        self.assertTrue(self.fstab_check(0, "no").startswith("FAIL "))
+        # vda3's disk is vda for both modules (no NVMe slip).
+        r = self.bash(function("mount_module_disk") + function("fstab_module_disk") +
+                      "mount_module_disk /dev/vda3; fstab_module_disk /dev/vda3")
+        self.assertEqual(r.stdout, "vda\nvda\n")
+
+    def setup_script(self):
+        text = self.MAKE.read_text()
+        consts = "".join(re.search(rf"^{n}=.*\n", text, re.M).group(0) for n in ("USERNAME", "KARGS"))
+        r = self.bash(consts + function("setup_script", text) + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def run_setup(self, units=True):
+        s = self.setup_script()
+        cmd = f"quiet rd.luks.uuid={UUID} splash"
+        grub = self.t / "grub"
+        grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_CMDLINE_LINUX=\"\"\nGRUB_DISTRIBUTOR='Ubuntu'\n")
+        cfg = self.t / "grub.cfg"
+        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
+        # lsinitrd on dracut's host-only initrd: -m its modules, else its files.
+        files = ["usr/lib/systemd/systemd-cryptsetup"]
+        if units:
+            files += ["usr/bin/systemd-tty-ask-password-agent", "usr/lib/systemd/system/systemd-ask-password-console.path",
+                      "usr/lib/systemd/system/systemd-ask-password-console.service"]
+        listing = "".join(f"-rw-r--r--   1 root     root          544 Aug 26 12:00 {f}\n" for f in files)
+        (self.t / "listing").write_text(listing)
+        exe(self.bin / "lsinitrd", f'#!/bin/sh\nif [ "$1" = -m ]; then printf "systemd\\nsystemd-cryptsetup\\ncrypt\\n"; '
+                                   f'else cat {self.t}/listing; fi\n')
+        if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:
+            # BSD sed (the Mac's): its -i takes a suffix; the guest's is GNU's.
+            exe(self.bin / "sed", '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n')
+        body = s.replace("f=/etc/default/grub", f"f={grub}").replace("/boot/grub/grub.cfg", str(cfg))
+        return cmd, grub, cfg, body
+
+    def test_setup_script(self):
+        cmd, grub, cfg, body = self.run_setup()
+        self.assertTrue(body.startswith("HASH=") and "set -euo pipefail\n" in body)
+        self.assertIn("chpasswd -e", body)
+        self.assertIn("systemctl set-default multi-user.target", body)
+        # Its GRUB part, on a copy of the installer's /etc/default/grub (as
+        # grub_default_rewrite leaves it), twice: the farm's words once, after
+        # the installer's.
+        for _ in range(2):
+            r = self.bash(body)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        kargs = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0"
+        self.assertEqual(grub.read_text().splitlines()[1], f"GRUB_CMDLINE_LINUX_DEFAULT='{cmd} {kargs}'")
+        self.assertIn(f"splash {kargs}", cfg.read_text())
+        self.assertIn("initrd modules: systemd systemd-cryptsetup crypt", r.stdout)
+        self.assertNotIn("$6$salt", r.stdout + r.stderr)
+
+    def test_setup_refuses_an_initrd_without_the_console_agent(self):
+        _, grub, _, body = self.run_setup(units=False)
+        before = grub.read_text()
+        r = self.bash(body)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has no systemd-ask-password-console", r.stdout)
+        self.assertEqual(grub.read_text(), before)
+
+    def test_kernel_words(self):
+        """Lubuntu's initrd is dracut's: systemd-cryptsetup asks through
+        systemd's agents.  The serial console is the last console=
+        (/dev/console, where systemd-ask-password-console asks); Plymouth is
+        off for plymouth-start.service (plymouth.enable=0) and for dracut's
+        plymouth module (rd.plymouth=0), as mageia10-luks's guest has it."""
+        kargs = re.search(r'^KARGS="(.*)"$', self.MAKE.read_text(), re.M).group(1).split()
+        consoles = [k for k in kargs if k.startswith("console=")]
+        self.assertEqual(consoles[-1], "console=ttyS0,115200n8")
+        self.assertIn("plymouth.enable=0", kargs)
+        self.assertIn("rd.plymouth=0", kargs)
+
+    def test_console_boot_types_at_systemds_prompt(self):
+        """console-boot.py's PROMPT takes systemd-ask-password-console's
+        question (as KDE Linux's ttyS0 shows it), and the builder's check
+        greps a word of it."""
+        cb = (TESTVM / "console-boot.py").read_text()
+        prompt = re.compile(eval(re.search(r"^PROMPT = re\.compile\((rb\".*\")\)$", cb, re.M).group(1)))
+        ansi = re.compile(eval(re.search(r"^ANSI = re\.compile\((rb\".*\")\)$", cb, re.M).group(1)))
+        line = ("\x1b[0;1;39m\U0001f510 Please enter passphrase for disk lubuntu_2604 (" + MAP +
+                "): (press TAB for no echo) \x1b[0m").encode()
+        self.assertTrue(prompt.search(ansi.sub(b"", b"[  OK  ] Started units.\r\n" + line)))
+        self.assertIn("grep -aqi 'enter passphrase for disk' check-boot-serial.log", self.MAKE.read_text())
+        self.assertIn(b"enter passphrase for disk", line.lower())
+
+    def test_builder_parses_and_refuses(self):
+        r = subprocess.run([BASH, "-n", str(self.MAKE)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.access(self.MAKE, os.X_OK))
+        for args, why in ((["lubuntu26", "/x", "/y", "/z"], "NAME is lubuntu2604"),
+                          (["lubuntu2604", "/nonexistent.iso", "/y", "/z"], "no such ISO"),
+                          (["lubuntu2604"], "usage:")):
+            r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+        iso = self.t / "kubuntu-26.04.1-desktop-amd64.iso"
+        iso.write_text("")
+        r = subprocess.run([BASH, str(self.MAKE), "lubuntu2604", str(iso), "/y", "/z"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the ISO should be lubuntu-26.04.1-desktop-amd64.iso", r.stderr)
+
+    def test_builder_names_what_the_farm_reads(self):
+        text = self.MAKE.read_text()
+        self.assertIn('RUN_OPTIONS="--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOLUBTEST --memory 4096"', text)
+        # The serial the install disk had: debconf's grub-efi/install_devices
+        # names the ESP as /dev/disk/by-id/virtio-BKOLUBTEST-part1.
+        self.assertRegex(QTEXT, r"(?m)^SERIAL=BKOLUBTEST ")
+        self.assertIn("grub-efi/install_devices", TEXT)
+        for f in ("console-passphrase", "uefi-vars.fd", "root-password", "id_ed25519", "vm-run-options",
+                  "qemu-img snapshot -c fresh-install", "console-boot.py", "realworld/lubuntu-bootstrap-qemu.sh",
+                  "LUBUNTU_GUEST=$name LUBUNTU_GUEST_SETUP=$work/setup.sh", 'ISO_NAME=lubuntu-26.04.1-desktop-amd64.iso'):
+            self.assertIn(f, text)
+        self.assertNotRegex(text, r"(?i)kubuntu(?!2604's)")
+
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "lubuntu2604"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own lubuntu2604", "uses lubuntu2604-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\nlubuntu2604\) cmd=\(asm \$T/make-lubuntu\.sh lubuntu2604 \"\$SRC/lubuntu-26\.04\.1-desktop-amd64\.iso\" "
+                               r"\$IN/lubuntu2604-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|lubuntu2604[|)]")
+
+    def test_janitor_rule(self):
+        rules = (TESTVM / "janitor-rules.tsv").read_text().splitlines()
+        mine = [r.split("\t") for r in rules if r.startswith("/bkoscratch/lubuntu-wt\t")]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0][:6], ["/bkoscratch/lubuntu-wt", "parked", "days=30", "archive-then-delete", "attic", "*"])
+        # Above the general /bkoscratch/*-wt rule (the first match decides).
+        self.assertLess(rules.index("\t".join(mine[0])), [i for i, r in enumerate(rules) if r.startswith("/bkoscratch/*-wt\t")][0])
 
 
 if __name__ == "__main__":

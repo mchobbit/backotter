@@ -13,7 +13,8 @@ unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_lubuntu_bootstrap.py`.
 
 **Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below).
-No real run on the A100 has happened yet.**
+No real run on the A100 has happened yet. The farm guest lubuntu2604 has a
+builder (`testvm/make-lubuntu.sh`, below); it has not been built yet.**
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
 its disk-serial checks, its KEYS_DIR contract and its BackShot1 additions.
@@ -252,6 +253,198 @@ The postinst open point: the install log shows a single `grub-install`
 (`Installing for x86_64-efi platform. Installation finished. No error
 reported.`), just after shim-signed's setup. The debconf answer
 `grub-efi/install_devices` names the NVMe ESP.
+
+## The farm guest (lubuntu2604)
+
+`testvm/make-lubuntu.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU farm
+guest lubuntu2604 for HoltTest1, as `make-kubuntu.sh` builds kubuntu2604
+(docs/design/kubuntu.md). It runs the rehearsal above in its guest mode:
+`LUBUNTU_GUEST=NAME` and `LUBUNTU_GUEST_SETUP=FILE` (the farm's setup
+script). A rehearsal never sets them, and its QEMU line, checks and boots
+are unchanged. rebuild-one.sh has its recipe (`--reserve 10 10`; the ISO in
+`/bkoscratch/rebuild-inputs/lubuntu2604`, the rescue image in
+`/bkoscratch/rebuild-inputs/lubuntu2604-rescue/rescue-test.img`), as for
+kubuntu2604 and pearos2611.
+
+- **The install** goes onto a 32 GiB virtio disk (vda, serial BKOLUBTEST)
+  with OVMF without Secure Boot (vm-run `--no-secure-boot`'s firmware), and
+  the host name NAME. The rescue boot and its checks are the rehearsal's.
+- **Its first boot** is the disk alone, from NVRAM, the passphrase typed
+  behind Plymouth as in the rehearsal. It keeps the rescue boot's variable
+  store, as kubuntu2604's build did: grub-install's efibootmgr puts the
+  ubuntu entry first in BootOrder, so OVMF's shell (this firmware has one)
+  comes after it. Peppermint's guest needed a fresh store (ac8b9f7a on
+  os/peppermint) because it boots the removable path with no NVRAM entry
+  of its own; here a fresh store would lose the entry that `uefi-vars.fd`
+  keeps for the farm. The boot's "the firmware booted ...shimx64.efi" check
+  catches the other case. The rehearsal's checks run, with one change:
+  - Both of the installer's SSD tests read vda's rotational flag (no NVMe
+    slip: vda3's disk is vda for the mount module too). The farm's virtio
+    disks say 1, so `/` and `/boot` get `defaults` and fstab has no `/tmp`
+    line; Ubuntu 26.04's systemd mounts a tmpfs on `/tmp` anyway (as on
+    kubuntu2604). With 0, `/` and `/boot` get `discard` and fstab gets the
+    tmpfs line. The check follows the flag.
+- **The setup script** then runs in bs1-adopt's place:
+  - root and `tester` get one password (SHA-512), and
+    `/root/tester-password` goes;
+  - it stops unless the running initrd (dracut's, host-only) holds
+    `systemd-ask-password-console.path`, its `.service` and
+    `systemd-tty-ask-password-agent`, and logs the initrd's dracut modules;
+  - `console=tty0 console=ttyS0,115200n8 plymouth.enable=0 rd.plymouth=0`
+    goes after the installer's `GRUB_CMDLINE_LINUX_DEFAULT='quiet
+    rd.luks.uuid=<UUID> splash'`, then update-grub;
+  - multi-user.target becomes the default (no SDDM).
+
+  There is no drive or nodrive boot. The run prints `INSTALLED`.
+- **The check boot** boots the guest as `vm-run-options` says, with
+  `--snapshot`. console-boot.py types `console-passphrase` at systemd's
+  prompt on the serial console, which must show there ("Please enter
+  passphrase for disk"). The checks run over SSH (`check-boot.txt`): no
+  failed unit, the host name, multi-user.target, the command line, ext4 `/`
+  on `luks-<UUID>` with ext4 `/boot` and the vfat ESP, `/swapfile`,
+  crypttab's installer line, dracut's initrd with systemd, BootCurrent
+  `\EFI\ubuntu\shimx64.efi`, sshd enabled, both passwords, no
+  `/root/tester-password`. Then the qcow2 snapshot `fresh-install` is
+  taken.
+
+**How the passphrase reaches ttyS0 (dracut, not initramfs-tools).**
+Kubuntu's initrd is initramfs-tools', whose cryptroot asks on
+`/dev/console`. Lubuntu's is dracut's: systemd-cryptsetup asks through
+systemd's password agents. With Plymouth running, Plymouth's agent asks on
+the screen, which is where the rehearsal types. With Plymouth off,
+systemd-ask-password-console asks on `/dev/console`, the last `console=`,
+ttyS0. Plymouth is turned off twice: `plymouth.enable=0` stops plymouth's
+own `plymouth-start.service`, and `rd.plymouth=0` stops dracut's plymouth
+module. These are the words mageia10-luks's guest builder uses for the
+same kind of dracut initrd (`mageia-bootstrap-qemu.sh`). KDE Linux's guest
+showed systemd asking on ttyS0 with `plymouth.enable=0` (kde-linux.md, "Who
+asks for the passphrase"). console-boot.py's `enter passphrase` pattern
+takes systemd's prompt, and the unit tests check this. Nothing here has
+booted Lubuntu yet, so the first build is the proof. If the prompt never
+reaches ttyS0, the check boot fails with "systemd-cryptsetup's passphrase
+prompt never showed on the serial console". If the initrd lacks the
+console agent, the setup fails first.
+
+The guest dir holds `lubuntu2604.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519` (root's key), `uefi-vars.fd` and
+`vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOLUBTEST --memory 4096`.
+
+- The disk keeps its install serial, as kubuntu2604's does. The bootstrap
+  records the ESP in debconf's `grub-efi/install_devices` as
+  `/dev/disk/by-id/virtio-BKOLUBTEST-part1`, and every
+  grub-efi-amd64-signed or shim-signed upgrade mounts that path.
+- The guest has 4 GiB of RAM, as kubuntu2604. The install VM has 8 GiB.
+
+**bko-holt needs no change.** Lubuntu's os-release says `ID=ubuntu`,
+`VERSION_ID="26.04"`, which `holt/src/osrel.rs` already supports (Ubuntu
+26.04). load's boot stage remakes a dracut initrd with `dracut --force
+--kver K` (`DRACUT_EACH_KERNEL`), which writes `/boot/initrd.img-K` through
+`01-debian.conf`, as for AnduinOS 2 (Ubuntu 26.04 with dracut). So
+HoltTest1 runs the farm's promoted bko-holt (holt-bin's), with no
+`HT_HOLT`.
+
+### Building it
+
+The build host is the HoltTest1 host, so the guest needn't be copied. It
+needs `rescuer-uefi` and `debs` for HoltTest1, and room for both jobs: the
+build (`--reserve 10 10`, the rebuild recipe's: QEMU's 8 GiB, ~7 GiB of
+scratch in `/mnt/bko-ram`) and HoltTest1 (`--reserve 12 4`, below). The ISO
+is on Czerny (`/bkoscratch/rebuild-inputs/lubuntu2604/`). The rescue test
+image is the one kubuntu2604 and pearos2611 were built with, on Chopin. Both
+are copied to the host's `/bkoscratch/lubuntu-wt/inputs/`. The guest's dir
+(make-lubuntu.sh's WORK_DIR, where the disk is made) is
+`/bkoscratch/lubuntu-wt/vms/lubuntu2604`. From Bigfoot, in this worktree
+(`~/git/backotter-os-lubuntu`):
+
+```
+H=$(testvm/pick-host --reserve 12 10 --needs rescuer-uefi --needs debs) && echo "$H" &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/lubuntu-wt/ &&
+  ssh "$H" 'mkdir -p /bkoscratch/lubuntu-wt/inputs /bkoscratch/lubuntu-wt/vms' &&
+  scp -3 czerny:/bkoscratch/rebuild-inputs/lubuntu2604/lubuntu-26.04.1-desktop-amd64.iso "$H":/bkoscratch/lubuntu-wt/inputs/ &&
+  scp -3 chopin:/bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img "$H":/bkoscratch/lubuntu-wt/inputs/rescue-test.img
+ssh "$H" 'test ! -e /bkoscratch/lubuntu-wt/vms/lubuntu2604/lubuntu2604.qcow2 && mkdir -p /mnt/bko-ram/lubuntu-guest &&
+  cd ~/backotter-work && WEAR_TAG=lubuntu:guest setsid -f ./cmp-run.sh --reserve 10 10 env TMPDIR=/mnt/bko-ram/lubuntu-guest \
+    /home/m/backotter-work/lubuntu-wt/testvm/make-lubuntu.sh lubuntu2604 \
+    /bkoscratch/lubuntu-wt/inputs/lubuntu-26.04.1-desktop-amd64.iso \
+    /bkoscratch/lubuntu-wt/inputs/rescue-test.img \
+    /bkoscratch/lubuntu-wt/vms/lubuntu2604 \
+    >/bkoscratch/lubuntu-wt/make-lubuntu.log 2>&1 </dev/null'
+```
+
+- If `H` is Czerny, the ISO copy can be skipped, and the ISO's own path
+  given instead.
+- `TMPDIR` goes inside the reservation, because cmp-run.sh's `sudo -E`
+  drops it. cmp-run.sh runs from `~/backotter-work`, so every path is
+  absolute. The builder's scratch dir in it is removed when it ends; then
+  `rmdir /mnt/bko-ram/lubuntu-guest`.
+- The install reaches Ubuntu's archive (apt-get update, openssh-server)
+  through QEMU's user network.
+- It ends with `Done: .../lubuntu2604.qcow2 ...`, or with `make-lubuntu:`
+  and the log to read (`install.log`, `bootstrap.log`, `guest-setup.log`,
+  `check-boot.txt`, `check-boot-serial.log` in the guest's dir).
+- The guest is not published and not registered. It lives only in
+  `/bkoscratch/lubuntu-wt/vms/lubuntu2604` on that host
+  (janitor-rules.tsv: `/bkoscratch/lubuntu-wt`, parked, 30 days).
+
+### HoltTest (HoltTest1 from the -wt copy)
+
+ht1.sh reads a guest only from `~/backotter-work/vms/GUEST/` (the qcow2,
+`vm-run-options`, `id_ed25519`, `console-passphrase`, and the
+`--guest-vars` store), and reads neither the vm-store nor classes.json. A
+link from `~/backotter-work/vms/lubuntu2604` to the built dir is therefore
+enough. vm-store's `link` leaves a link to somewhere else alone. ht1.sh
+runs from the copy (its `T` is the copy's testvm/), under cmp-run.sh
+`--reserve`, with the promoted bko-holt. `HT_PORT` is a free by-hand port
+from 2690 to 2699, and `lub1` is the run's name:
+
+```
+ssh "$H" 'test -e ~/backotter-work/vms/lubuntu2604 || ln -sn /bkoscratch/lubuntu-wt/vms/lubuntu2604 ~/backotter-work/vms/lubuntu2604
+  cd ~/backotter-work && WEAR_TAG=ht1:lub1:lubuntu2604 HT_PORT=2695 \
+    setsid -f ./cmp-run.sh --reserve 12 4 sudo -E /home/m/backotter-work/lubuntu-wt/testvm/holttest1d/ht1.sh lubuntu2604 lub1 \
+    >/bkoscratch/lubuntu-wt/ht1-lub1.log 2>&1 </dev/null'
+```
+
+- The reservation is an estimate, because ram-sizes.tsv has no row for
+  the guest. D 12, M 4 sits between ubuntu26-luks's measured 8.0 GiB peak
+  (D 10) and kubuntu2604's estimated D 18 (Plasma on btrfs). Lubuntu's
+  LXQt install on ext4 in LUKS2 is a little larger than Ubuntu's, and its
+  restored disk doesn't compress. The run's peak replaces this figure.
+- ht1.sh types `console-passphrase` (through console-boot.py) at the
+  source's and the restored disk's systemd prompt on ttyS0.
+- Its records end up in `/bkoscratch/holttest1d/lub1/lubuntu2604/`
+  (`report.txt`, whose last line is `RESULT:`; `logs/`, with
+  `fsjudge.txt` and `judge.txt`; `dumps/`; the fsmeta records). Like any
+  by-hand ht1.sh run, it writes a HoltTest1 row (rule test1) to that host's
+  Test2 ledger. No Test2 cell plans it.
+- Remove the `vms/lubuntu2604` link when done, unless the main machine
+  publishes the guest.
+
+What to watch in the first run: the initrd dracut remakes (mode, and
+`systemd-ask-password-console` and the crypttab still in it), the restored
+boot asking on ttyS0 again, `EFI/ubuntu` and `EFI/BOOT` with the same file
+names as the source's, and the `boot stage` lines of `logs/fsjudge.txt`.
+
+**Left for the main machine** (an OS branch publishes and registers
+nothing):
+
+- `vm-store publish lubuntu2604` through Chopin, from a build on Chopin
+  (rebuild-one.sh's recipe) or from this one.
+- `testvm/test2/guest/spec.json`: an entry like kubuntu2604's, with
+  `"memory": 4096` and its harness list with lubuntu's names:
+  `make-lubuntu.sh`, `realworld/lubuntu-bootstrap.sh` and
+  `-qemu.sh`, `omarchy/type-luks-passphrase.py`, `stick/add-ssh-key.sh`,
+  `backshot1/bs1-common`, `bs1-verify` and `ostree_paths.py` (check-manifests
+  `--spec` follows the rehearsal's references, though the guest mode stops
+  before the paths that use the last three), and the update and
+  boot-state entries.
+- `testvm/test2/holt/spec.json`: linux, uefi, `nvboot-efivars.sh` and
+  `console-boot.py`, as ubuntu26-luks's entry.
+- `testvm/test2/classes.json`, `testvm/test2/estimates.tsv`,
+  `testvm/holttest1d/ram-sizes.tsv` (a row from this run's peak), the
+  holttest1d README's family row, `testvm/test2/batches/holttest1all.batch`,
+  and `testvm/test2/holds.json` until its corpus dump is added
+  (`holt/tests/corpus/README.md`).
 
 ## Real run (the A100): not run yet
 

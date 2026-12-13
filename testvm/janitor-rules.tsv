@@ -80,6 +80,7 @@
 /mnt/bko-ram/alma-wt	record	-	report	-	*	alma-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/alma-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/pearos-wt	record	-	report	-	*	pearos-bootstrap-qemu.sh's WORK_DIR (chopin); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/pearos-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 /mnt/bko-ram/peppermint-wt	record	-	report	-	*	peppermint-bootstrap-qemu.sh's WORK_DIR (clementi); listed only: /mnt/bko-ram is protected (its runs' logs are kept in /bkoscratch/peppermint-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/easyos-wt	record	-	report	-	*	easyos-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and the installed disk for the offline HoltTest cell are kept in /bkoscratch/easyos-wt, which /bkoscratch/*-wt covers)
 /mnt/bko-ram/mocaccino-wt	record	-	report	-	*	mocaccino-bootstrap-qemu.sh's WORK_DIR (docs/design/mocaccino.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/mocaccino-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
 
 # ---- rebuildable caches: deleted
@@ -96,6 +97,7 @@
 /bkoscratch/kdl-k1	parked	days=2	archive-then-delete	attic	*	KDE Linux, paused to 2027-01-11
 {HOME}/backotter-work/kdl-k1-*	parked	days=2	archive-then-delete	attic
 /bkoscratch/kubuntu2604-build	parked	days=30	archive-then-delete	attic	chopin	kubuntu2604's first build (make-kubuntu.sh, 2026-12-10), not published: vm-store publish from it, or rebuild
+/bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
 
 # ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)
 /bkoscratch/imgspeed*	leftover	days=3	archive-then-delete	attic

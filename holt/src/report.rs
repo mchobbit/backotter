@@ -2310,7 +2310,9 @@ pub fn build_with(
     // Puppy (crate::puppy): its os-release is made from DISTRO_SPECS
     // whatever the caller read (the merged root's is bdrv's ID=debian).
     let puppy_os = crate::puppy::live_os(sys);
-    let os = puppy_os.as_ref().or(os);
+    // EasyOS (crate::easyos): likewise, never easy.sfs's Devuan one.
+    let easyos_os = crate::easyos::live_os(sys);
+    let os = easyos_os.as_ref().or(puppy_os.as_ref()).or(os);
     // Inactive LVs (stopped guests', those with activation skip), active
     // read-only while the dump reads them (crate::qubes).
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
@@ -2601,6 +2603,19 @@ pub fn build_with(
     );
     if let Some(p) = &puppy {
         sources = p.sources.clone();
+    }
+    // EasyOS (crate::easyos): the working partition at /mnt/<dev> and the
+    // FAT, never the merged overlay `/`.
+    let easyos = crate::easyos::live(
+        sys,
+        &crate::easyos::LiveInput {
+            disks: &disks,
+            mounts: &mountinfo,
+            sources: &sources,
+        },
+    );
+    if let Some(e) = &easyos {
+        sources = e.sources.clone();
     }
     // systemd-sysupdate (crate::sysupdate): its transfers, versions and
     // UKIs; on KDE Linux the backup tree is the btrfs top level and the
@@ -2908,6 +2923,7 @@ pub fn build_with(
     let boot = crate::snapcore::add_to_boot(boot, snapcore.as_ref());
     let boot = crate::tinyhat::add_to_boot(boot, tinyhat.as_ref());
     let boot = crate::puppy::add_to_boot(boot, puppy.as_ref());
+    let boot = crate::easyos::add_to_boot(boot, easyos.as_ref());
     let boot = crate::qubes::add_to_boot(boot, crate::qubes::xen_json(sys));
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);

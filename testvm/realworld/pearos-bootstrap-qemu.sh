@@ -71,6 +71,19 @@
 # isn't ../../stick's.  PORT (default 2971, which no other bootstrap
 # rehearsal takes) must be free on 127.0.0.1; vm() checks it.
 #
+# PEAROS_GUEST=NAME, for testvm/make-pearos.sh (a rehearsal never sets it),
+# installs the test guest NAME: the rescue boot as above, its checks made,
+# with the host name NAME, a 32 GiB virtio disk (vda, the same serial: the
+# farm's bus, so the fstab module reads vda's rotational flag for /tmp)
+# and OVMF without Secure Boot (vm-run --no-secure-boot's firmware, on the
+# same variable store); then the pearos boot alone (the disk only, the
+# passphrase typed at GRUB), its checks made (the ESP's and /tmp's as the
+# modules decide for vda), and, in BackShot1's adopt's place, the script
+# PEAROS_GUEST_SETUP=FILE run as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log).  No pearos-nodrive boot.  Prints INSTALLED in
+# PASS's place; WORK_DIR/keys (id_ed25519, disk-passphrase), WORK_DIR/vars.fd
+# and DISK_DIR/internal.qcow2 are then the guest's.
+#
 # Run it under `cmp-run.sh --reserve 8 12` with WEAR_TAG=pearos:rehearse
 # and DISK_DIR on /bkoscratch, on a host `pick-host --reserve 8 12` gives
 # (estimates, as mocaccino's: QEMU's 8 GiB and its overhead; in WORK_DIR the
@@ -89,7 +102,15 @@ PORT=${4:-2971}                  # a default no other bootstrap rehearsal uses; 
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOPEARTEST HOST=peartest
+GUEST=${PEAROS_GUEST:-}         # a guest's install (above)
 TDEV=nvme0n1 SIZE=40G           # the target disk
+if [[ -n $GUEST ]]; then
+    [[ -n ${PEAROS_GUEST_SETUP:-} && -s $PEAROS_GUEST_SETUP ]] ||
+        { echo "pearos-bootstrap-qemu: PEAROS_GUEST needs PEAROS_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda SIZE=32G
+fi
+# The target's partitions are /dev/${PT}N (nvme0n1p1, vda1).
+case $TDEV in *[0-9]) PT=${TDEV}p ;; *) PT=$TDEV ;; esac
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/pearos
@@ -164,6 +185,11 @@ vm() {      # vm NAME [rescue|drive|-] [typed]: starts QEMU in the background
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # A guest's: the farm's virtio disk and vm-run --no-secure-boot's firmware.
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -374,16 +400,21 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== pearos: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
-    vm pearos drive typed
+    if [[ -n $GUEST ]]; then
+        echo "== pearos: the guest's disk alone, from NVRAM, the passphrase typed at GRUB only"
+        vm pearos - typed
+    else
+        echo "== pearos: the disk and $BIG, from NVRAM, the passphrase typed at GRUB only"
+        vm pearos drive typed
+    fi
     shots pearos 30 60 90 150 240
     if wait_ssh root 900; then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on, nothing typed after GRUB"
-        uuid=$(on root 'cryptsetup luksUUID /dev/nvme0n1p2' || true)
+        uuid=$(on root "cryptsetup luksUUID /dev/${PT}2" || true)
         booted pearos
-        on root 'cat /etc/os-release; hostname; systemctl is-enabled sshd.service avahi-daemon.service;
+        on root "d=/dev/${PT}2; "'cat /etc/os-release; hostname; systemctl is-enabled sshd.service avahi-daemon.service;
                  findmnt -R /; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE; swapon --show; cat /etc/fstab /etc/crypttab;
-                 cryptsetup luksDump /dev/nvme0n1p2 | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot"; ls -la /boot /crypto_keyfile.bin;
+                 cryptsetup luksDump $d | grep -E "^(Version|Cipher|Hash|MK bits)|^Key Slot"; ls -la /boot /crypto_keyfile.bin;
                  find /boot/efi -type f | sort; grep -E "^GRUB_" /etc/default/grub; grep -E "^\s*(menuentry|submenu|cryptomount) " /boot/grub/grub.cfg;
                  grep -E "^(MODULES|BINARIES|FILES|HOOKS)=" /etc/mkinitcpio.conf; cat /proc/cmdline; id default;
                  cat /etc/sddm.conf; grep -E "^default " /etc/sudoers; pacman -Q chwd linux-cachyos-lts-nvidia-open linux-cachyos-lts-headers 2>&1' >"$W/pearos-facts-2.txt" 2>&1 || true
@@ -392,19 +423,28 @@ if ((${#fails[@]} == 0)); then
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q sshd.service && systemctl is-enabled -q avahi-daemon.service'
         check "/ is ext4 on luks-<UUID>: LUKS1, GPT name root, no file system label, two key slots" \
-            on root 'test "$(findmnt -no FSTYPE /)" = ext4 && d=/dev/nvme0n1p2 && test "$(lsblk -dno PARTLABEL $d)" = root &&
+            on root "d=/dev/${PT}2; "'test "$(findmnt -no FSTYPE /)" = ext4 && test "$(lsblk -dno PARTLABEL $d)" = root &&
                      test "$(cryptsetup luksDump $d | sed -n "s/^Version:\s*//p")" = 1 && test -z "$(blkid -s LABEL -o value "$(findmnt -no SOURCE /)")" &&
                      test "$(cryptsetup luksDump $d | grep -c "^Key Slot [0-7]: ENABLED")" = 2 &&
                      cryptsetup open --test-passphrase --key-file=/crypto_keyfile.bin $d'
-        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs, no swap" \
-            on root 'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/nvme0n1p1 &&
-                     test "$(lsblk -dno PARTLABEL /dev/nvme0n1p1)" = EFI &&
-                     test "$(cat /sys/class/block/nvme0n1p1/start)" = 4096 && test "$(cat /sys/class/block/nvme0n1p1/size)" = 614400 &&
-                     test "$(findmnt -no FSTYPE /tmp)" = tmpfs && test -z "$(swapon --show --noheadings)"'
-        check "fstab: the ESP defaults,umask=0077 check 2, / defaults check 1, /tmp tmpfs (NVMe: an SSD)" \
-            on root 'grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
+        # /tmp: the fstab module's tmpfs line only when the root's disk is an
+        # SSD (the rehearsal's NVMe is one); a guest's vda says by its own
+        # rotational flag, and without the line /tmp is whatever systemd
+        # mounts (not checked).
+        tmpl=1
+        if [[ -n $GUEST ]]; then
+            rot=$(on root "cat /sys/block/$TDEV/queue/rotational" || true)
+            [[ $rot == 0 ]] || tmpl=0
+        fi
+        check "the ESP is vfat at /boot/efi (GPT p1 named EFI, 300 MiB at 2 MiB), /tmp a tmpfs$( ((tmpl)) || echo " (not checked: $TDEV rotational ${rot:-?})"), no swap" \
+            on root "e=${PT}1 tmpl=$tmpl; "'test "$(findmnt -no FSTYPE /boot/efi)" = vfat && test "$(findmnt -no SOURCE /boot/efi)" = /dev/$e &&
+                     test "$(lsblk -dno PARTLABEL /dev/$e)" = EFI &&
+                     test "$(cat /sys/class/block/$e/start)" = 4096 && test "$(cat /sys/class/block/$e/size)" = 614400 &&
+                     { test $tmpl = 0 || test "$(findmnt -no FSTYPE /tmp)" = tmpfs; } && test -z "$(swapon --show --noheadings)"'
+        check "fstab: the ESP defaults,umask=0077 check 2, / defaults check 1, $( ((tmpl)) && echo "/tmp tmpfs (an SSD)" || echo "no /tmp line ($TDEV rotational)")" \
+            on root "tmpl=$tmpl; "'grep -qE "^UUID=\S+ +/boot/efi +vfat +defaults,umask=0077 +0 2$" /etc/fstab &&
                      grep -qE "^/dev/mapper/luks-\S+ +/ +ext4 +defaults +0 1$" /etc/fstab &&
-                     grep -qE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab && ! grep -q swap /etc/fstab'
+                     test "$(grep -cE "^tmpfs +/tmp +tmpfs +defaults,noatime,mode=1777 +0 0$" /etc/fstab)" = $tmpl && ! grep -q swap /etc/fstab'
         check "crypttab: luks-<UUID> UUID=<UUID> none luks; /crypto_keyfile.bin 600; mkinitcpio.conf's HOOKS and FILES" \
             on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 1 && grep -v '^#' /etc/crypttab | grep -qE '$(want_crypttab "$uuid")' &&
                      test \"\$(stat -c %a.%s /crypto_keyfile.bin)\" = 600.2048 &&
@@ -428,9 +468,21 @@ if ((${#fails[@]} == 0)); then
                      grep -qx User=default /etc/sddm.conf && grep -qx "default ALL=(ALL) NOPASSWD:ALL" /etc/sudoers'
         check "the passphrase is in no file of /etc, /root or /boot" no_leak /etc /root /boot
         echo "  the journal's lines about the volume (not checked): $(grep -ciE 'passphrase|keyfile' "$W/pearos-facts.txt" || true)"
-        echo "== pearos: BackShot1's bs1-adopt, twice"
-        adopt pearos
-        on root "umount $B" || true
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=1800 on root 'bash -s' <"$PEAROS_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+                check "the passphrase is not in guest-setup.log" sh -c "! grep -qaF -f '$PASS' '$W/guest-setup.log'"
+            fi
+        else
+            echo "== pearos: BackShot1's bs1-adopt, twice"
+            adopt pearos
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         echo "  FAIL  the installed disk never answered on SSH (console-pearos.log, screen-pearos-*.png): did the initramfs ask?"
@@ -438,6 +490,11 @@ if ((${#fails[@]} == 0)); then
     fi
     vm_kill
     unpass
+fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
 fi
 
 if ((${#fails[@]} == 0)); then

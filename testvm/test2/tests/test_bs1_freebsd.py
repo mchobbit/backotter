@@ -235,6 +235,68 @@ esac
         self.assertEqual(log, ["rescue guard", "rescue drive"])
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class RunDir(unittest.TestCase):
+    """bs1-backup --preflight's LUKS2 header directory, by the real bs1-common
+    (and, with OSTYPE freebsd*, bs1-common-freebsd after it) and bs1-backup's
+    own lines: under /var/run on FreeBSD, which has no /run (FreeBSD 15.1,
+    2026-12-12: "mkdtemp failed on /run/bs1-hdr.XXXXXX"); under /run on Linux;
+    in puppy_scratch's RO_MOUNTS on Puppy.  Only mktemp is faked."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-rundir-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.here = self.t / "backshot1"
+        self.here.mkdir()
+        shutil.copy(BS1 / "bs1-common-freebsd", self.here / "bs1-common-freebsd")
+        # As root only: not here (these tests never run as root).
+        common = (BS1 / "bs1-common").read_text()
+        root = '[[ $EUID -eq 0 ]] || { echo "$0: run it as root" >&2; exit 2; }\n'
+        self.assertIn(root, common)
+        (self.here / "bs1-common").write_text(common.replace(root, ""))
+        (self.here / "bs1.conf").write_text("SOURCE_HOST=x\nINTERNAL_SERIAL=X\nBACKUP_LABEL=BS1TEST\n")
+        text = (BS1 / "bs1-backup").read_text()
+        m = re.search(r"(?m)^ *hdr_at=.*\n(?:.*\n)*? *hdr=\$\(mktemp -d [^\n]*\n", text)
+        self.assertIsNotNone(m, "bs1-backup's preflight no longer makes hdr_at's header directory with mktemp -d")
+        self.snippet = m.group(0)
+        self.assertLess(text.index(self.snippet), text.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr")'))
+
+    def run_bs1(self, ostype, script, puppy=False):
+        st = self.t / "PUPSTATE"
+        if puppy:
+            st.write_text("PUPMODE=12\n")
+        # BS1_TOOLS empty and no lane marker: bs1-common-freebsd adds no tool root.
+        pre = (f'OSTYPE={ostype}\n. "{self.here}/bs1-common"\nPUPSTATE="{st}"\n'
+               'mktemp() { echo "mktemp $*" >&2; printf "%s\\n" "${@: -1}"; }\n'
+               'puppy_scratch() { echo "puppy_scratch $1" >&2; }\n')
+        return subprocess.run([BASH, "-c", pre + script], capture_output=True, text=True, timeout=30,
+                              env={"PATH": os.environ["PATH"], "HOME": str(self.t)})
+
+    def test_freebsd_under_var_run(self):
+        r = self.run_bs1("freebsd15.1", self.snippet + 'echo "$hdr"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "/var/run/bs1-hdr.XXXXXX\n", r.stderr)
+        self.assertNotIn("puppy_scratch", r.stderr)
+
+    def test_freebsd_nothing_under_run(self):
+        # Every directory bs1-common's names for a run's own things, as
+        # bs1-common-freebsd leaves them: none under /run.
+        r = self.run_bs1("freebsd15.1", 'printf "%s\\n" "$SYS_RUN" "$TREE" "$RO_MOUNTS" "$UNLOCK_MARK"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.split(), ["/var/run", "/var/run/bs1-src", "/var/run/bs1-ro", "/var/run/backshot1-unlock"])
+
+    def test_linux_under_run(self):
+        r = self.run_bs1("linux-gnu", self.snippet + 'echo "$hdr"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "/run/bs1-hdr.XXXXXX\n", r.stderr)
+
+    def test_puppy_in_its_scratch(self):
+        r = self.run_bs1("linux-gnu", self.snippet + 'echo "$hdr"', puppy=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout, "/run/bs1-ro/bs1-hdr.XXXXXX\n", r.stderr)
+        self.assertIn("puppy_scratch /run/bs1-ro", r.stderr)
+
+
 class Constants(unittest.TestCase):
     def test_fstyp_shows_zfs_and_geli(self):
         for f in ("bs1-common-freebsd", "bs1-restore"):

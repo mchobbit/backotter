@@ -30,6 +30,11 @@ RUNS=$HERE/runs
 # source by its canonical path (docs/design/bazzite.md, B5).
 TREE=/run/bs1-src
 SNAP=/mnt/bs1-src
+# The system's runtime directory, where a step keeps what it makes for
+# itself alone (the preflight's LUKS2 header directory): /run, which isn't
+# sticky as /tmp is.  bs1-common-freebsd's is /var/run, as FreeBSD has no
+# /run (a mkdir of /run would land in the backup).
+SYS_RUN=/run
 LOG=/dev/null STEP=starting
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }
@@ -52,6 +57,40 @@ must() { run "$@" || die "this failed: $*"; }
 # the kernel's host name to /etc/HOSTNAME's, fully qualified
 # (thinkpad.localdomain).
 this_host() { local h; h=$(cat /proc/sys/kernel/hostname); printf '%s\n' "${h%%.*}"; }
+
+# disk_serial DISK: DISK's serial as lsblk's SERIAL gives it (for a USB
+# disk udev's ID_SERIAL_SHORT, which usb_id takes from the USB device's
+# iSerial).  Where lsblk has none, because no udev rule set ID_SERIAL*
+# (EasyOS 7.5.3 on the A100, 2026-12-12: SERIAL empty for both USB disks,
+# and the SCSI device's own serial attribute unreadable, ENXIO), the
+# iSerial read as usb_id reads it: the serial attribute of the USB device
+# DISK hangs from, the nearest ancestor of /sys/block/DISK/device with
+# idVendor and idProduct (a hub above it is never asked).  As usb_id, a
+# serial with a control byte, a byte above 0x7f or a comma counts as none;
+# otherwise outer spaces go, inner runs of spaces become one _, and any
+# byte but [0-9A-Za-z#+.:=@_-] becomes _.  Nothing when there is none, or
+# DISK isn't a USB disk.  DISK_SYS moves for the unit tests.
+DISK_SYS=/sys
+disk_serial() {
+    local s p
+    s=$(lsblk -dno SERIAL "/dev/$1" 2>/dev/null | tr -d ' ')
+    if [[ -z $s ]]; then
+        p=$(readlink -f "$DISK_SYS/block/$1/device" 2>/dev/null) || p=
+        while [[ $p == "$DISK_SYS"/devices/?* ]]; do
+            if [[ -f $p/idVendor && -f $p/idProduct ]]; then
+                s=$(cat "$p/serial" 2>/dev/null) || s=
+                if printf '%s' "$s" | LC_ALL=C grep -q "[^ -~$(printf '\177')]\|,"; then
+                    s=
+                else
+                    s=$(printf '%s\n' "$s" | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */_/g' | LC_ALL=C tr -c '0-9A-Za-z#+.:=@_\n-' '_')
+                fi
+                break
+            fi
+            p=${p%/*}
+        done
+    fi
+    printf '%s\n' "$s"
+}
 
 # The one disk with INTERNAL_SERIAL, by name.
 internal_disk() {
@@ -255,7 +294,173 @@ sysupdate_hold_updates() {
         say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
     fi
 }
-root_mount() { if is_ostree; then echo /sysroot; else echo /; fi; }
+# Puppy Linux (docs/design/puppy.md: TrixiePup64 Wayland, a frugal install
+# in PUPMODE 12), as bko-holt dump finds it live (holt/src/puppy.rs): by the
+# initrd's record of the boot, PUPSTATE, never by os-release (bdrv's
+# ID=debian).  There is no root on a disk: / is an overlay of the sfs files
+# under the save folder's upper, and /etc/fstab is empty.  The tree is the
+# layout's (internal_mounts): the ext4 Puppy has at PUPPY_SAVE_AT (vmlinuz,
+# initrd.gz, the sfs files, SAVESPEC and the save folder, whose upper/ is
+# the overlay's upper) and the ESP at /run/puppy/esp, which nothing
+# mounts: mount_hints mounts it read-only under RO_MOUNTS, as the dump's
+# hint says.  Never the merged /.  So the root-on-disk checks ask for
+# PUPPY_SAVE_AT (root_mount).  Puppy has bdrv's systemctl, but busybox init
+# is PID 1 (system_settled, failed_units, hold_snapshotters).  PUPSTATE
+# moves for the unit tests.
+PUPSTATE=/etc/rc.d/PUPSTATE
+PUPPY_SAVE_AT=/initrd/mnt/dev_save
+# Not on EasyOS, whose easy.sfs carries PUPSTATE too (is_easyos, below).
+is_puppy() { [[ -f $PUPSTATE ]] && ! is_easyos; }
+# puppy_mode: PUPSTATE's PUPMODE, read, not sourced (12: the save folder is
+# the overlay's upper, written as it goes; dump refuses any other).
+puppy_mode() { sed -n "s/^PUPMODE=[\"']\{0,1\}\([0-9]*\).*/\1/p" "$PUPSTATE" 2>/dev/null | tail -n 1; }
+# Puppy's /run is a plain directory in the save layer, not a tmpfs, so
+# whatever BackShot1 made under it would be written into the save folder's
+# upper, which is in the backup (docs/design/puppy.md, item 7).
+# puppy_scratch DIR: a small private tmpfs of BackShot1's own at DIR (TREE,
+# RO_MOUNTS), unless it is there already; the tree's and the mount hints'
+# mount points (initrd/mnt/dev_save, run/puppy/esp, where holt's ESP_AT
+# has the ESP) are made in it, and the preflight's header directory.
+# drop_tree unmounts it and removes DIR: only DIR itself, an empty
+# directory, is in the upper while the run lasts (and so in the backup, and
+# in the baseline's manifest; verify makes it again).  Mode 755: TREE's is
+# the backup's root directory.
+PUPPY_SCRATCH=bs1-scratch
+puppy_scratch() {
+    [[ $(findmnt -rno SOURCE -M "$1" 2>/dev/null) == "$PUPPY_SCRATCH" ]] && return 0
+    mkdir -p "$1" || die "can't make $1"
+    must mount -t tmpfs -o mode=755,size=1m "$PUPPY_SCRATCH" "$1"
+    must mount --make-private "$1"
+}
+# EasyOS (docs/design/easyos.md: 7.5.3, its drive image dd'd whole, the
+# session written straight to the disk: easyos-bootstrap.sh), as bko-holt
+# dump finds it live (holt/src/easyos.rs): by /etc/DISTRO_SPECS's
+# DISTRO_NAME_NORMAL='EasyOS', before is_puppy (easy.sfs carries Puppy's
+# PUPSTATE) and before os-release (easy.sfs's says Devuan 6).  The kernel's
+# wkg_uuid= names the working partition (dump refuses an EasyOS booted
+# without it), which EasyOS's initrd mounts at /mnt/<its kernel name>
+# (easyos_wkg_at).  There is no root on a disk: / is an overlay of easy.sfs
+# under the working directory's .session/session1.  The tree is the
+# layout's (internal_mounts): that ext4 as mounted, and the FAT (Limine) at
+# EASYOS_ESP_AT, which nothing mounts: mount_hints mounts it read-only under
+# RO_MOUNTS.  Never the merged /.  So the root-on-disk checks ask for the
+# working partition (root_mount).  EasyOS's /run is a plain directory of the
+# session, as Puppy's is of its save layer, so TREE and RO_MOUNTS are
+# puppy_scratch's tmpfs here too.  The tree's path for the working partition
+# is the dump's (boot.easyos.wkg_at): a live dump's is the running kernel's
+# name, an offline one's the rescue's (easyos.md, deviation 8), so the
+# scripts read it from the layout (easyos_layout) and never assume
+# nvme0n1p2.  BusyBox init: rc.sysinit, then rc.services (system_settled,
+# failed_units).  The paths move for the unit tests.
+EASYOS_SPECS=/etc/DISTRO_SPECS
+EASYOS_CMDLINE=/proc/cmdline
+# shellcheck disable=SC2034 # bs1-backup says it
+EASYOS_ESP_AT=/run/easyos/esp
+is_easyos() { grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" "$EASYOS_SPECS"; }
+# easyos_state KEY: PUPSTATE's KEY (the initrd's record of this boot:
+# WKG_DEV, WKG_DIR, EOSMODE, EOS_TOP_LEVEL_ZRAM), read, not sourced.
+easyos_state() { sed -n "s/^$1=[\"']\{0,1\}\([^\"'; ]*\).*/\1/p" "$PUPSTATE" 2>/dev/null | tail -n 1; }
+# easyos_arg KEY: the kernel command line's KEY= (wkg_uuid, wkg_dir), its
+# double quotes removed as the kernel removes them; the last one counts.
+easyos_arg() { tr -s '[:space:]' '\n' <"$EASYOS_CMDLINE" 2>/dev/null | tr -d '"' | sed -n "s/^$1=//p" | tail -n 1; }
+# easyos_wkg_at: where this boot has its working partition, /mnt/<kernel
+# name>: the partition whose file system UUID wkg_uuid= names (blkid, a
+# full probe), else PUPSTATE's WKG_DEV.  Nothing, and false, when neither
+# names a kernel name.
+easyos_wkg_at() {
+    local u dev=
+    u=$(easyos_arg wkg_uuid | tr 'A-F' 'a-f')
+    [[ -z $u ]] || dev=$(blkid -c /dev/null -o device -t "UUID=$u" 2>/dev/null | head -n 1)
+    [[ -n $dev ]] || dev=$(easyos_state WKG_DEV)
+    dev=${dev#/dev/}
+    [[ $dev =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    echo "/mnt/$dev"
+}
+# easyos_wkg_dir: the working directory (easyos), without its slashes, as
+# wkg_dir= names it, else PUPSTATE's WKG_DIR.
+easyos_wkg_dir() {
+    local d
+    d=$(easyos_arg wkg_dir)
+    [[ -n $d ]] || d=$(easyos_state WKG_DIR)
+    d=${d#/}; d=${d%/}
+    printf '%s\n' "$d"
+}
+# easyos_session_check: whether this EasyOS writes its session straight to
+# the disk, the one live mode bko-holt dump takes (holt/src/easyos.rs,
+# zram_refusal and the overlay's upper): .zramtl.flg 0, PUPSTATE's
+# EOS_TOP_LEVEL_ZRAM 0 and EOSMODE's bit 1 clear, and /'s overlay upper the
+# working directory's .session/session1.  Else says why, in dump's words,
+# and false.
+easyos_session_check() {
+    local at dir flag top mode upper want
+    at=$(easyos_wkg_at) ||
+        { echo "EasyOS: the kernel's command line has no wkg_uuid= that names a partition here, and PUPSTATE no WKG_DEV: bko-holt reads EasyOS booted from its image's working partition only"; return 1; }
+    dir=$(easyos_wkg_dir)
+    flag=$(tr -d ' \n' <"$at/${dir:+$dir/}.zramtl.flg" 2>/dev/null) || flag=
+    top=$(easyos_state EOS_TOP_LEVEL_ZRAM)
+    mode=$(easyos_state EOSMODE)
+    [[ $mode =~ ^[0-9]+$ ]] || mode=0
+    if [[ $flag != 0 || ( -n $top && $top != 0 ) ]] || (( mode & 2 )); then
+        echo "EasyOS: the session is in zram (${dir:+$dir/}.zramtl.flg says \"$flag\", EOS_TOP_LEVEL_ZRAM=${top:-?}, EOSMODE=$mode): what changed since the last save is in RAM, and EasyOS writes it to .session/session1 only when it saves (at shutdown, when asked), so the disk isn't the running system and no moment of it can be trusted live. Write 0 to ${dir:+$dir/}.zramtl.flg (EasyOS's own ask-save-zram1 choice: the session written straight to the disk) and reboot (bko-holt dump refuses it too)"
+        return 1
+    fi
+    upper=$(findmnt -nro FSTYPE,OPTIONS -M / 2>/dev/null | awk '$1 == "overlay" { u = ""; n = split($2, o, ","); for (i = 1; i <= n; i++) if (o[i] ~ /^upperdir=/) u = substr(o[i], 10) } END { print u }')
+    want=$at/${dir:+$dir/}.session/session1
+    [[ ${upper%/} == "$want" ]] ||
+        { echo "EasyOS: the overlay at / has its upper at ${upper:-nothing}, not $want: the session isn't written straight to the disk (zram mode, or a layout bko-holt doesn't know), so the disk isn't the running system"; return 1; }
+}
+# easyos_layout LAYOUT: boot.easyos's working partition as the dump has it,
+# "WKG_AT<tab>WKG_DIR<tab>LOST_FOUND<tab>FSCKME": its path in the tree
+# (/mnt/NAME), the working directory (easyos; "." for the partition's root:
+# a tab is IFS white space, so an empty field would vanish in read), whether
+# the partition's root had a lost+found, and whether the working directory
+# had .fsckme.flg, rc.sysinit's running flag (each yes, no, or - for a dump
+# that doesn't say).  Nothing for a layout without boot.easyos, or with a
+# path load wouldn't make.
+easyos_layout() {
+    python3 - "$1" <<'PY' 2>/dev/null
+import json, re, sys
+e = (json.load(open(sys.argv[1])).get("boot") or {}).get("easyos")
+if isinstance(e, dict):
+    at, d = e.get("wkg_at"), e.get("wkg_dir")
+    d = d if isinstance(d, str) else ""
+    w = e.get("wkg") if isinstance(e.get("wkg"), dict) else {}
+    yn = lambda v: "-" if not isinstance(v, bool) else "yes" if v else "no"
+    if isinstance(at, str) and re.fullmatch(r"/mnt/[A-Za-z0-9_-]+", at) and all(p not in ("", ".", "..") for p in d.split("/") if d):
+        print(f"{at}\t{d or '.'}\t{yn(w.get('root_lost_found'))}\t{yn(w.get('fsckme_flg'))}")
+PY
+}
+# easyos_fsck_lost_found AT: whether AT/lost+found is what e2fsck's pass 3
+# makes when the root has none: a directory, not a link, empty, mode 0700,
+# 0:0, one block of the file system (mke2fs's is 16 KiB).  easyos_fsck_said
+# AT: what says so, and the file system's last check and mount count.
+easyos_fsck_lost_found() {
+    local lf=$1/lost+found
+    [[ -d $lf && ! -L $lf && -z $(ls -A "$lf") ]] || return 1
+    [[ $(stat -c '%a %u %g %s' "$lf") == "700 0 0 $(stat -f -c %S "$1")" ]]
+}
+# easyos_flag_said AT DIR WHAT: whether load's log on the restored working
+# partition (AT/bko-holt/load.log) says "easyos: running flag DIR/WHAT"
+# (DIR "." for the root): bko-holt's boot stage resets the working
+# directory's running flags for a dump of a running EasyOS (holt's
+# load/easyos.rs flags_cmd; the user's decision, 2026-12-12) and says so:
+# ".fsckme.flg removed", ".XLOADED true written false".  A load by an older
+# bko-holt, or one that kept a flag asking for a check (REQUEST), says
+# nothing of the kind.  easyos_flag_reset AT DIR: whether it removed
+# .fsckme.flg.
+easyos_flag_said() {
+    local d=$2/
+    [[ $2 != . ]] || d=
+    grep -qF "easyos: running flag $d$3" "$1/bko-holt/load.log" 2>/dev/null
+}
+easyos_flag_reset() { easyos_flag_said "$1" "$2" ".fsckme.flg removed"; }
+easyos_fsck_said() {
+    local dev
+    dev=$(findmnt -nro SOURCE -M "$1" 2>/dev/null) || dev=
+    printf 'lost+found %s, block size %s' "$(stat -c '%a %u:%g %s' "$1/lost+found" 2>/dev/null || echo none)" "$(stat -f -c %S "$1" 2>/dev/null || echo ?)"
+    [[ -z $dev ]] || printf '; %s' "$(dumpe2fs -h "$dev" 2>/dev/null | sed -n 's/^\(Last checked\|Mount count\): *\(.*\)/\1 \2/p' | paste -sd ';' -)"
+}
+root_mount() { if is_ostree; then echo /sysroot; elif is_easyos; then easyos_wkg_at; elif is_puppy; then echo "$PUPPY_SAVE_AT"; else echo /; fi; }
 root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # The updaters an ostree system may have: uupd is Bazzite's (ublue's), the
 # others Fedora's own; and an ABRoot one: Vanilla OS's vanilla-updates (vso
@@ -288,7 +493,7 @@ RO_MOUNTS=/run/bs1-ro
 SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-snapshots-manager-scheduler"
 hold_snapshotters() {
     local u
-    command -v systemctl >/dev/null || return 0
+    command -v systemctl >/dev/null && ! is_puppy || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -354,13 +559,17 @@ on_disk() {
 # and /efi, the ESP at /esp and home at /home as mounted, and the other
 # slot's rootfs, var and efi at /var/mnt, /var/mnt/var and /var/mnt/efi from
 # RO_MOUNTS.  A sysupdate system's too (is_sysupdate): GNOME OS's physical
-# root at / and its ESP at /boot, as mounted.  A raw partition's source
+# root at / and its ESP at /boot, as mounted.  Puppy's too (is_puppy): the
+# ext4 at /initrd/mnt/dev_save as mounted, and the ESP at /run/puppy/esp
+# from RO_MOUNTS; no /.  EasyOS's too (is_easyos): the working partition
+# at /mnt/NAME as mounted, the FAT at /run/easyos/esp from RO_MOUNTS; no /.
+# A raw partition's source
 # (fstype raw: GNOME OS's /usr slots, an image at /.bko-holt/rawpart/) is no
 # mount: rawpart_stage stages it, and the tree binds the stage there.
 internal_mounts() {
     local disk=$1 layout=${2:-} target src fs root
-    if is_ostree || is_abroot || is_steamos || is_sysupdate; then
-        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system too), and there is none" >&2; return 1; }
+    if is_ostree || is_abroot || is_steamos || is_sysupdate || is_puppy || is_easyos; then
+        [[ -s $layout ]] || { echo "internal_mounts: on ostree, ABRoot and SteamOS the tree is read from a layout (on a sysupdate system and Puppy too), and there is none" >&2; return 1; }
         python3 - "$layout" "$RO_MOUNTS" <<'PY' | while IFS=$'\t' read -r target root fs src; do
 import json, sys
 for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
@@ -569,20 +778,35 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # other slot's bind at $TREE/var/mnt landed on the live /var/mnt too, over the
 # backup drive (/mnt/bs1-backup is var/mnt/bs1-backup there): the run's
 # scripts and its run dir were gone (S9, 2026-12-09).
+# Puppy's tree has no /: TREE and RO_MOUNTS are puppy_scratch's tmpfs, and
+# each bind's mount point (initrd/mnt/dev_save, run/puppy/esp) is made there.
+# EasyOS's the same way (mnt/NAME, run/easyos/esp), NAME the layout's.
 make_tree() {
     local path from dst list
     findmnt -rn "$TREE" >/dev/null && die "$TREE is already mounted"
-    if is_abroot || is_steamos; then mount_hints "$@"; fi
+    if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; fi
+    if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
     mkdir -p "$TREE"
+    if is_puppy || is_easyos; then puppy_scratch "$TREE"; fi
     while IFS=$'\t' read -r path from _; do
         [[ -n $path ]] || continue
         dst=$TREE${path%/}
+        if is_puppy || is_easyos; then must mkdir -p "$dst"; fi
         must mount --bind "$from" "$dst"
         must mount --make-private "$dst"
         must mount -o remount,bind,ro "$dst"
     done <<<"$list"
-    findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    # Puppy's TREE is a mount of its own (puppy_scratch): the save partition
+    # must be in it.
+    if is_puppy; then findmnt -rn "$TREE$PUPPY_SAVE_AT" >/dev/null || die "$PUPPY_SAVE_AT (on $1) isn't in the tree"
+    elif is_easyos; then
+        # The working partition, at the layout's path for it.
+        path=$(easyos_layout "${2:-}" | cut -f1)
+        [[ -n $path ]] || die "the layout ${2:-} has no boot.easyos working partition"
+        findmnt -rn "$TREE$path" >/dev/null || die "EasyOS's working partition $path (on $1) isn't in the tree"
+    else findmnt -rn "$TREE" >/dev/null || die "nothing on $1 is mounted"
+    fi
 }
 
 drop_tree() {
@@ -590,6 +814,15 @@ drop_tree() {
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
+    # mount points, out of the save layer's /run again (EasyOS: its
+    # session's /run).
+    if [[ $(findmnt -rno SOURCE -M "$RO_MOUNTS" 2>/dev/null) == "$PUPPY_SCRATCH" ]]; then umount "$RO_MOUNTS"; fi
+    if is_puppy || is_easyos; then
+        for m in "$TREE" "$RO_MOUNTS"; do
+            [[ ! -d $m ]] || findmnt -rn "$m" >/dev/null || rmdir "$m" 2>/dev/null || true
+        done
+    fi
     sync
 }
 
@@ -853,8 +1086,23 @@ rawvol_same() {
 }
 
 # This system's name for its backup's folder: ubuntu-26.10, debian-13, arch.
+# Puppy's from DISTRO_SPECS, as bko-holt's os-release for it (puppy-2606),
+# not bdrv's debian-13.
+PUPPY_SPECS=/etc/DISTRO_SPECS
 distro_name() {
     local f name=linux
+    # EasyOS's from DISTRO_SPECS too, as bko-holt's os-release for it
+    # (easyos-7.5.3), not easy.sfs's devuan-6.
+    if is_easyos; then
+        name=easyos-$(sed -n "s/^DISTRO_VERSION=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$EASYOS_SPECS" 2>/dev/null | tail -n 1 || true)
+        printf '%s' "${name%-}" | tr -c 'A-Za-z0-9._-' '_'
+        return
+    fi
+    if is_puppy; then
+        name=puppy-$(sed -n "s/^DISTRO_VERSION=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$PUPPY_SPECS" 2>/dev/null | tail -n 1 || true)
+        printf '%s' "${name%-}" | tr -c 'A-Za-z0-9._-' '_'
+        return
+    fi
     for f in /etc/os-release /usr/lib/os-release; do
         [[ -r $f ]] || continue
         name=$(. "$f"; echo "${ID:-linux}${VERSION_ID:+-$VERSION_ID}")
@@ -884,6 +1132,29 @@ sysupdate_packages() {
     done
 }
 
+# Puppy (docs/design/puppy.md): dpkg's (bdrv's Debian packages and what
+# Puppy's apt installed: puppy-bootstrap.sh's openssh-server, avahi-daemon
+# and fdisk) and PPM's list of the packages woof built into the sfs files.
+PUPPY_PKGS=/var/packages/woof-installed-packages
+# A line that says so for a list that can't be read (bs1-backup runs this
+# under set -e).
+puppy_packages() {
+    dpkg-query -W -f 'dpkg ${Package}\t${Version}\n' || echo "dpkg: dpkg-query listed nothing"
+    if [[ -r $PUPPY_PKGS ]]; then sed 's/^/woof /' "$PUPPY_PKGS"; else echo "woof: no $PUPPY_PKGS"; fi
+}
+
+# EasyOS (docs/design/easyos.md): dpkg's (easy.sfs's Devuan packages) and
+# the package manager's (PKGget) own lists in /root/.packages: the
+# packages woof built into easy.sfs, the devx's, and the person's.
+EASYOS_PKGS=/root/.packages
+easyos_packages() {
+    local f
+    dpkg-query -W -f 'dpkg ${Package}\t${Version}\n' || echo "dpkg: dpkg-query listed nothing"
+    for f in woof-installed-packages devx-only-installed-packages user-installed-packages; do
+        if [[ -r $EASYOS_PKGS/$f ]]; then sed "s/^/${f%%-*} /" "$EASYOS_PKGS/$f"; else echo "${f%%-*}: no $EASYOS_PKGS/$f"; fi
+    done
+}
+
 # MocaccinoOS (docs/design/mocaccino.md; 26.12's ISO): Gentoo-built, with
 # /etc/gentoo-release, but no /var/db/pkg: its packages are luet's (its
 # database /var/luet/db; layers such as layers/system-x, which provide the
@@ -908,6 +1179,9 @@ package_list() {
     # A sysupdate system first, by its own marks (GNOME OS 51 has none of the
     # package managers below; an image could carry one as a tool).
     if is_sysupdate; then sysupdate_packages
+    # EasyOS and Puppy before dpkg, whose list is only part of theirs.
+    elif is_easyos; then easyos_packages
+    elif is_puppy; then puppy_packages
     # MocaccinoOS before Gentoo: it has /etc/gentoo-release too.  A line that
     # says so if luet lists nothing (bs1-backup runs this under set -e).
     elif is_mocaccino; then luet_packages || echo "luet listed no installed packages"
@@ -985,7 +1259,7 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc once it's done; no-systemd at once on any other init.  "unknown" (or the state
+# PCLinuxOS's rc or Puppy's rc.services once it's done; no-systemd at once on any other init.  "unknown" (or the state
 # it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
@@ -1010,8 +1284,34 @@ bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 =
 rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
 RC_D_RC=/etc/rc.d/rc
 PCLINUXOS_RELEASE=/etc/pclinuxos-release
+# Puppy (is_puppy): busybox init runs rc.sysinit, and rc.services starts
+# every executable /etc/init.d/* one at a time (BackShot1's SSH,
+# rc.firewall-backshot1, among the first), so sshd answers before the rest
+# is through.  The boot is finished when no process's argument is either
+# script, matched whole as rc_d_running matches /etc/rc.d/rc.  bdrv's
+# systemctl is there, but systemd isn't PID 1.
+# EasyOS's busybox init the same way (inittab's ::sysinit: rc.sysinit, which
+# starts rc.services in the background).  Its rc.services_ipc helpers, which
+# rc.services starts for PE_SERVICE_MANAGER's services and which wait for
+# events for ever (X's among them), are no part of it: an argument is
+# matched whole, so /etc/rc.d/rc.services_ipc is never rc.services
+# (ht1.sh's EasyOS BOOTSTATE waits the same way).
+PUPPY_RC="/etc/rc.d/rc.sysinit /etc/rc.d/rc.services"
+puppy_rc_running() {
+    local r a=()
+    for r in $PUPPY_RC; do a+=(-e "${r//./\\.}"); done
+    grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
+}
 system_settled() {
     local s=''
+    if is_puppy || is_easyos; then
+        for _ in $(seq 60); do
+            puppy_rc_running || { echo rc.services-finished; return 0; }
+            sleep 5
+        done
+        echo unknown
+        return 1
+    fi
     if [[ $OSTYPE == freebsd* ]]; then
         for _ in $(seq 60); do
             bsd_rc_running || { echo rc-finished; return 0; }
@@ -1047,7 +1347,9 @@ system_settled() {
 }
 
 failed_units() {
-    if command -v systemctl >/dev/null; then
+    # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
+    if is_puppy || is_easyos; then return 0
+    elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one

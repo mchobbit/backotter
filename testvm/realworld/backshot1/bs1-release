@@ -90,7 +90,8 @@ else
         n=${n##*/}
         for t in xfs ext4 f2fs; do [ ! -e "$SYS/fs/$t/$n" ] || return 0; done
         command -v python3 >/dev/null 2>&1 || return 1
-        python3 -c 'import errno, os, sys
+        # -B: no bytecode cached into the system (sh -s, no bs1-common).
+        python3 -B -c 'import errno, os, sys
 try:
     os.close(os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL))
 except OSError as e:

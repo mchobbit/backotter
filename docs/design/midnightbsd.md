@@ -5,11 +5,13 @@ supported OSes, as a fourth member of the FreeBSD family after FreeBSD,
 HardenedBSD and GhostBSD. The conclusion is that support is feasible and
 mostly cheap.
 
-Status 2026-12-13 (og1/20261211, from Bigfoot): the pinned release is 4.1.0
-("Download", below). The ISO is downloaded, verified and staged on
-cinqcent. M1, the one real risk, passes on paper: every libc symbol our
-FreeBSD binaries need is in 4.1's libraries. No guest exists yet, and
-nothing has run on MidnightBSD.
+Status 2026-12-13 (og1/20261211, from Bigfoot): `testvm/make-midnightbsd.sh`
+(a21e1a10, 8a789bc2) builds ufs and zfs guests unattended; both are built on
+cinqcent ("Guests", below). M1 PASSes for real: bko-holt, rustic-bko and
+restic-bko run on both guests. But the ISO downloaded as 4.1.0 is a 4.0.5
+build ("The mirror's 4.1.0 folder", below), so everything here is 4.0.5 so
+far. The real 4.1.0 is only in the 4.7 GB dvd1 ISO; which release to pin is
+open again (D4).
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -45,7 +47,24 @@ its end of life.
   `~/backotter-work/midnightbsd-wt`. Runs there go under `cmp-run.sh
   --reserve` in `/mnt/bko-ram`, with `WEAR_TAG=midnightbsd:…`.
 
-## The ISO (inspected read-only, 2026-12-13)
+## The mirror's 4.1.0 folder (found 2026-12-13)
+
+The disc1 ISO in `4.1.0/` matches the folder's `CHECKSUM.SHA256`, but it is a
+4.0.5 build: volume id `4_0_5__AMD64_CD`, created 2026-05-20;
+`USERLAND_VERSION="4.0.5"` in base.txz's `midnightbsd-version`; and the
+installed guest's `uname` is `4.0.5 stable/4.0-n13794-ebf9c891ff`.
+Checked by reading each image's volume id with a 32-byte range request:
+
+| Image in `4.1.0/` | Volume id |
+|---|---|
+| disc1.iso (1.06 GB) | `4_0_5__AMD64_CD` |
+| bootonly.iso | `4_0_5__AMD64_BO` |
+| dvd1.iso (4710864896 bytes) | `4_1_0__AMD64_DVD` |
+
+`4.0.9/`'s disc1 is `4_0_9__AMD64_CD`, a true 4.0.9. So "The ISO" below
+describes 4.0.5, not 4.1.0, and so does M1's check on paper.
+
+## The ISO (inspected read-only, 2026-12-13; a 4.0.5 build, above)
 
 - **The installer** is bsdinstall, with `auto`, `script`, `scriptedpart`,
   `zfsboot`, `hardening` and the rest under `usr/libexec/bsdinstall/`. The
@@ -61,13 +80,64 @@ its end of life.
 - **prowld** is not in base.txz [*check* whether 4.1 installs it from the
   mports set, and whether it is process 1 by default]. The installed
   `/sbin/init` and `etc/ttys` are the stock ones.
-- **M1 on paper: PASS.** The 4.1 libc defines versions up to `FBSD_1.8`. Every
+- **M1 on paper: PASS** (against 4.0.5's libraries). The libc defines versions up to `FBSD_1.8`. Every
   versioned symbol bko-holt (holt-bin/freebsd, built on freebsd15-builder)
   and rustic-bko (bko-bin/freebsd) import is defined in 4.1's
-  `libc.so.7`, `libthr.so.3`, `libm.so.5` or `libgcc_s.so.1`: 126 and 218
+  `libc.so.7`, `libthr.so.3`, `libm.so.5` or `libgcc_s.so.1` (4.0.5's): 126 and 218
   symbols, `FBSD_1.0` to `FBSD_1.7`, none missing. Checked with
-  `objdump -T`. restic-bko is a static Go binary. Running them on a guest
-  (G3) is still the proof.
+  `objdump -T`. restic-bko is a static Go binary. Confirmed by running
+  them ("Guests", below).
+
+## Guests (2026-12-13, cinqcent)
+
+`testvm/make-midnightbsd.sh VERSION ROOT_FS WORK_DIR` (ufs or zfs, BIOS+GPT;
+`ISO_DIR` takes a staged ISO and its `CHECKSUM.SHA256`). Results as
+make-freebsd.sh's: `midnightbsdN.qcow2` with a `fresh-install` snapshot,
+`root-password`, `id_ed25519`, `install-serial.log`. bsdinstall is FreeBSD
+13's and reads its sets from `/usr/midnightbsd-dist`; the ZFS `umount`
+workaround from the FreeBSD guests was needed here too. Built under
+`cmp-run.sh --reserve 5 6`, `WEAR_TAG=midnightbsd:guest`:
+
+- ufs: `~/backotter-work/midnightbsd-wt/vms/midnightbsd4/` (1.3 GB);
+- zfs: `~/backotter-work/midnightbsd-wt/vms/midnightbsd4-zfs/` (574 MB).
+
+These are temporary: the `*-wt` janitor rule archives them after 21 days, and
+only Chopin publishes guests to the vm-store.
+
+What they show (4.0.5):
+- `uname -s` `MidnightBSD`; os-release `ID=midnightbsd`, `VERSION_ID=4.0.5`.
+  PID 1 is `init` (no prowld in 4.0.5). `kern.disks` `cd0 vtbd0`.
+- **Own GPT partition types**, not FreeBSD's:
+
+  | Type | GUID |
+  |---|---|
+  | mnbsd-boot | `85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7` |
+  | mnbsd-swap | `85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7` |
+  | mnbsd-ufs | `0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7` |
+  | mnbsd-zfs | `85d5e45d-237c-11e1-b4b3-e89a8f7fc3a7` |
+
+  bko-holt's probe and plan must know them, and load must write them back
+  exactly. The FreeBSD 15 rescue image's gpart probably doesn't know these
+  names, so load must use the raw GUIDs [*check*].
+- ufs layout: p1 swap (2 GB), p2 boot (512 KB), p3 UFS (soft updates,
+  journal, TRIM). zfs layout: p1 boot, p2 swap, p3 `zroot` with FreeBSD 13's
+  datasets, `usr/mports` in place of `usr/ports`.
+- ZFS: OpenZFS 2.1.15, `compatibility=off`, the 2.1 feature set (through
+  draid, zstd_compress, device_rebuild). That settles M3 for 4.0.5.
+- `rc.d/firstboot` asks console questions (mirror region, bsdstats,
+  hw-probe, Ravenports, desktop) and waits forever unless `/etc/fbreceipt`
+  exists; the builder creates it. A restore keeps it, but a restore test of
+  a fresh install must expect it.
+- `mport list` is empty (base only). Root's shell is tcsh, so ssh-driven
+  tools must use `sh -c` or `/bin/sh -s`. ipfw is on
+  (`firewall_type=DESKTOP`, ssh allowed).
+- GELI: zfsboot offers it (as FreeBSD 13's); partedit doesn't. The installer
+  uses `dialog`, not `bsddialog`. That settles M6.
+- **M1 at run time: PASS** on both guests. The FreeBSD 14.5-built bko-holt
+  0.2.6, rustic-bko 0.12.0+backotter.8 and restic-bko 0.20.0+backotter.4
+  all start. A restic and a rustic backup of `/etc` work, and rustic reads
+  restic's repository. `bko-holt dump` exits 3 ("supports only …") until
+  the `SUPPORTED` row exists.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 
@@ -193,6 +263,11 @@ G7 is about a day more, following the GhostBSD follow-on in
 freebsd-bs1.md:848.
 
 ## Decisions for the user
+
+- **D4. Which release to pin** (new, 2026-12-13). The user chose 4.1.0, but
+  its disc1 is a 4.0.5 build. Options: the 4.1.0 dvd1 ISO (4.7 GB, a real
+  4.1.0, with prowld to check); 4.0.9's disc1 (a true 4.0.9); or 4.0.5, as
+  already built. The support row is `MidnightBSD 4` either way.
 
 - **D1. If M1 fails:** a FreeBSD 13-compatible build of the three binaries,
   used for MidnightBSD only or for every FreeBSD-family system; or no

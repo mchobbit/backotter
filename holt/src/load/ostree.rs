@@ -151,20 +151,87 @@ fn running_var_in_physical_root(layout: &Layout) -> Option<String> {
 const OPENKYLIN: &str = "openkylin";
 
 /// Whether crypttab's device SPEC names something the restore keeps as it
-/// was: `UUID=` (the LUKS header's, given to luksFormat), `PARTUUID=`
-/// (sfdisk's script keeps it), `LABEL=` (the LUKS2 label), or the same by
-/// their /dev/disk/by-uuid, by-partuuid and by-label links.  Not a kernel
-/// name (`/dev/nvme0n1p3`) nor a link that names hardware
-/// (`/dev/disk/by-id/`, `by-path/`).
-fn crypttab_spec_kept(spec: &str) -> bool {
-    ["UUID=", "PARTUUID=", "LABEL="]
+/// was: `UUID=` (the LUKS header's, given to luksFormat), `PARTUUID=` and
+/// `PARTLABEL=` (sfdisk's script keeps the partition's UUID and name),
+/// `LABEL=` (the LUKS2 label), the same by their /dev/disk/by-uuid,
+/// by-partuuid, by-partlabel and by-label links, or one of LVS (the
+/// layout's logical volumes' paths, `lv_paths`: vgcfgrestore keeps the
+/// VG's and LV's names).  Not a kernel name (`/dev/nvme0n1p3`) nor a link
+/// that names hardware (`/dev/disk/by-id/`, `by-path/`).
+fn crypttab_spec_kept(spec: &str, lvs: &[String]) -> bool {
+    ["UUID=", "PARTUUID=", "PARTLABEL=", "LABEL="]
         .iter()
         .chain(&[
             "/dev/disk/by-uuid/",
             "/dev/disk/by-partuuid/",
+            "/dev/disk/by-partlabel/",
             "/dev/disk/by-label/",
         ])
         .any(|p| spec.strip_prefix(p).is_some_and(|r| !r.is_empty()))
+        || lvs.iter().any(|l| l == spec)
+}
+
+/// The paths of the layout's logical volumes: /dev/VG/LV and
+/// /dev/mapper/VG-LV (each `-` in a name doubled, as device-mapper's).
+fn lv_paths(layout: &Layout) -> Vec<String> {
+    let mut out = Vec::new();
+    for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
+        let Some(v) = vg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        for lv in vg
+            .get("logical_volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(l) = lv.get("name").and_then(Value::as_str).filter(|l| !l.is_empty()) else {
+                continue;
+            };
+            out.push(format!("/dev/{v}/{l}"));
+            out.push(format!(
+                "/dev/mapper/{}-{}",
+                v.replace('-', "--"),
+                l.replace('-', "--")
+            ));
+        }
+    }
+    out
+}
+
+/// openKylin's mount points its physical root lacks
+/// (boot.ostree.mount_points_absent, report.rs `mount_points_absent`:
+/// /data, which kylin-os-installer makes in the deployment only).  The
+/// mount stage makes each (`mkdir -p`) to mount fstab's file system on, so
+/// the archiver fills that file system; the boot stage unmounts it and
+/// removes the directory again (`ostree_absent_unmount_cmds`), so the
+/// restored physical root holds what the source's did.  Deepest first;
+/// only paths that are safe under the target, only on openKylin (the one
+/// system whose dump has the field).
+pub(crate) fn absent_mount_points(layout: &Layout) -> Vec<String> {
+    let Some(o) = of(&layout.v) else {
+        return Vec::new();
+    };
+    if layout.str_at(&["os", "id"]) != Some(OPENKYLIN) {
+        return Vec::new();
+    }
+    let mut v: Vec<String> = o
+        .get("mount_points_absent")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|p| p.starts_with('/') && *p != "/" && super::commands::safe_target_subpath(p))
+        .map(|p| p.trim_end_matches('/').to_string())
+        .collect();
+    v.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then(a.cmp(b))
+    });
+    v.dedup();
+    v
 }
 
 /// Whether any device of the layout holds a `CONTENT_TYPE` signature.
@@ -173,6 +240,79 @@ fn any_content(layout: &Layout, ty: &str) -> bool {
 }
 
 impl Builder<'_> {
+    /// The boot stage's first steps on openKylin (`absent_mount_points`):
+    /// each such mount unmounted, then its directory removed, its parent's
+    /// times put back as the restore set them.  Guarded, so a second run of
+    /// the stage passes them; an rmdir that fails (something was restored
+    /// into the directory itself) fails the stage, with the times put back.
+    pub(crate) fn ostree_absent_unmount_cmds(&self) -> Vec<Cmd> {
+        if self.fam.is_some() {
+            return Vec::new();
+        }
+        let paths = absent_mount_points(self.layout);
+        let t = self.opts.target.trim_end_matches('/').to_string();
+        let mut out = Vec::new();
+        for p in &paths {
+            let d = super::shell_quote(&format!("{t}{p}"));
+            out.push(Cmd::new(&[
+                "sh",
+                "-c",
+                &format!("! mountpoint -q {d} || umount {d}"),
+            ]));
+        }
+        for p in &paths {
+            let d = super::shell_quote(&format!("{t}{p}"));
+            let up = super::shell_quote(&format!(
+                "{t}{}",
+                p.rsplit_once('/').map_or("", |(a, _)| a)
+            ));
+            out.push(Cmd::new(&[
+                "sh",
+                "-c",
+                &format!(
+                    "[ -d {d} ] && [ ! -L {d} ] || exit 0; r=$(mktemp) || exit 1; touch -r {up} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; rmdir {d}; s=$?; touch -c -r \"$r\" {up}; rm -f \"$r\"; exit $s"
+                ),
+            ]));
+        }
+        if let Some(c) = out.first_mut() {
+            c.why = Some(format!(
+                "openKylin: the source's physical root has no {}: unmounted, and the mount points the mount stage made removed, their parent's times kept",
+                paths.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// The restore stage's first steps on openKylin: each of
+    /// `absent_mount_points` must be mounted, since the boot stage takes
+    /// them away and a restore run again after it would put their file
+    /// systems' files into the physical root.
+    pub(crate) fn ostree_absent_guards(&self) -> Vec<Cmd> {
+        if self.fam.is_some() {
+            return Vec::new();
+        }
+        let t = self.opts.target.trim_end_matches('/').to_string();
+        let mut out = Vec::new();
+        for p in absent_mount_points(self.layout) {
+            let dir = format!("{t}{p}");
+            let d = super::shell_quote(&dir);
+            let msg = super::shell_quote(&format!(
+                "{dir} isn't mounted: the boot stage has taken it away (the source's physical root has no {p}); run the mount stage again before the restore"
+            ));
+            out.push(
+                Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!("mountpoint -q {d} || {{ echo {msg} >&2; exit 1; }}"),
+                ])
+                .why(format!(
+                    "openKylin: {p} is mounted, so its files go back on its file system, not into the physical root"
+                )),
+            );
+        }
+        out
+    }
+
     /// What version 1 doesn't restore on ostree (plan problems), and what
     /// it restores untested (notes).
     fn ostree_problems(&mut self, o: &Value) {
@@ -239,6 +379,13 @@ impl Builder<'_> {
                 );
             }
         }
+        let absent = absent_mount_points(self.layout);
+        if !absent.is_empty() {
+            self.notes.push(format!(
+                "openKylin: the source's physical root has no {} (fstab mounts it on the deployment's root): the mount stage makes it to mount on, the boot stage unmounts it and removes it again, its parent's times kept",
+                absent.join(", ")
+            ));
+        }
         let fstab = |f: &str| {
             self.layout
                 .arr(&["storage", "fstab"])
@@ -270,12 +417,14 @@ impl Builder<'_> {
     /// without cryptroot, mkinitcpio's encrypt-hook key file (its temporary
     /// key, `Builder::encrypt_hook_key`, would be the only keyslot nothing
     /// replaces), and a crypttab device that isn't named by `UUID=`,
-    /// `PARTUUID=` or `LABEL=` (`crypttab_spec_kept`): the image's crypttab
+    /// `PARTUUID=`, `PARTLABEL=`, `LABEL=` or a logical volume's path
+    /// (`crypttab_spec_kept`): the image's crypttab
     /// names it as the source's hardware had it.
     fn ostree_luks_problems(&mut self) {
         if let Some((file, ..)) = self.layout.encrypt_hook_key() {
             self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
         }
+        let lvs = lv_paths(self.layout);
         for e in self.layout.arr(&["storage", "crypttab"]).to_vec() {
             let name = e
                 .get("name")
@@ -283,9 +432,9 @@ impl Builder<'_> {
                 .unwrap_or("?")
                 .to_string();
             let spec = e.get("device").and_then(Value::as_str).unwrap_or("");
-            if !crypttab_spec_kept(spec) {
+            if !crypttab_spec_kept(spec, &lvs) {
                 self.problems.push(format!(
-                    "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID= or LABEL=) is restored: a device path names the source's hardware"
+                    "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID=, PARTLABEL=, LABEL= or a logical volume's path) is restored: a device path names the source's hardware"
                 ));
             }
             if let Some(k) = e

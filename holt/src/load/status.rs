@@ -492,12 +492,18 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     // part of the mount stage's row, which would want it run again, and
     // `zfs mount` refuses what's mounted.
     let bes_apart = fam == Some(Family::Illumos);
-    let unmounted = tree_unmounted(
-        &unmounted_all,
-        &opts.target,
-        be_dir,
-        bes_apart || sys.exists(&boot_marker()),
-    );
+    let boot_ran = sys.exists(&boot_marker());
+    let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
+    // openKylin's mount points its physical root lacks (load/ostree.rs
+    // `absent_mount_points`): the boot stage unmounts them too.
+    if boot_ran {
+        let absent = super::ostree::absent_mount_points(layout);
+        let t = opts.target.trim_end_matches('/');
+        unmounted.retain(|p| {
+            !p.strip_prefix(t)
+                .is_some_and(|rel| absent.iter().any(|a| a == rel))
+        });
+    }
     let total = built
         .mount_points
         .iter()

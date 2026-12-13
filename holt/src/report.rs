@@ -1858,6 +1858,52 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
     devs
 }
 
+/// openKylin (docs/design/openkylin.md, "bko-holt support", "Mount points
+/// the physical root lacks"): its fstab is the deployment's, and
+/// kylin-os-installer makes /data's mount point in the deployment only, so
+/// the physical root (PHYS, the root LV at /sysroot), which load mounts
+/// fstab's tree on, has none.  The backup SOURCES' paths whose mount point
+/// is on the physical root (no other source but / holds it) and that PHYS
+/// has no directory at: load makes them to mount on and takes them away
+/// after the restore, so the restored root holds what the source's did; a
+/// backup's tree (`BackShot1`'s make_tree) makes them likewise for its binds.
+fn mount_points_absent(sys: &Sys, phys: &str, sources: &[BackupSource]) -> Vec<String> {
+    let paths: Vec<&str> = sources
+        .iter()
+        .filter(|s| s.fstype != "raw")
+        .map(|s| s.path.trim_end_matches('/'))
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    let base = phys.trim_end_matches('/');
+    let mut out: Vec<String> = paths
+        .iter()
+        .filter(|p| !paths.iter().any(|q| q != *p && p.starts_with(&format!("{q}/"))))
+        .filter(|p| !sys.is_dir(&format!("{base}{p}")))
+        .map(|p| (*p).to_string())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether device NAME sits on ONLY's disks alone (--only-disk's, kernel
+/// names; every device when ONLY is empty): a whole disk among them, a
+/// partition of one, or a stacked device (dm, md) whose slaves all do.  A
+/// slave DEVS doesn't have (a partition of a disk --only-disk left out)
+/// doesn't.
+fn on_kept_disks(devs: &[Dev], name: &str, only: &[String]) -> bool {
+    fn walk(devs: &[Dev], name: &str, only: &[String], depth: usize) -> bool {
+        let Some(d) = devs.iter().find(|d| d.b.name == name) else {
+            return false;
+        };
+        if !d.b.slaves.is_empty() {
+            return depth < 16 && d.b.slaves.iter().all(|s| walk(devs, s, only, depth + 1));
+        }
+        only.contains(d.b.parent.as_ref().unwrap_or(&d.b.name))
+    }
+    only.is_empty() || walk(devs, name, only, 0)
+}
+
 /// storage.swaps: /proc/swaps, with each swap partition's device.
 fn swaps_json(sys: &Sys, ctx: &Ctx<'_>) -> Vec<Value> {
     sys.read("/proc/swaps")
@@ -2505,10 +2551,15 @@ pub fn build_with(
         sources.sort_by(|a, b| a.path.cmp(&b.path));
     }
     // openKylin's noauto /backup (report/sources.rs `kylin_backup`): with
-    // the read-only mount a backup makes for it, as ABRoot's init LV.
+    // the read-only mount a backup makes for it, as ABRoot's init LV.  Under
+    // --only-disk, only a device whose whole disks are all ONLY's
+    // (`on_kept_disks`).
     let unmounted_fs = |kname: &str| {
         let d = devs.iter().find(|d| d.b.name == kname)?;
-        if !ctx.mounts_of(sys, d).is_empty() || d.fs_usage().as_deref() != Some("filesystem") {
+        if !ctx.mounts_of(sys, d).is_empty()
+            || d.fs_usage().as_deref() != Some("filesystem")
+            || !on_kept_disks(&devs, kname, only)
+        {
             return None;
         }
         let ty = d.fs_type().filter(|t| !t.is_empty() && t != "swap")?;
@@ -2871,10 +2922,25 @@ pub fn build_with(
         )
         .set_some("qubes", qubes);
     let ostree_json = ostree.then(|| {
-        crate::ostree::json(
-            sys,
-            physical_root.as_deref().unwrap_or(crate::ostree::SYSROOT),
-        )
+        let phys = physical_root.as_deref().unwrap_or(crate::ostree::SYSROOT);
+        let mut v = crate::ostree::json(sys, phys);
+        // openKylin: the mount points the physical root lacks
+        // (`mount_points_absent`), which load removes again after the
+        // restore.  Only there, so no other dump changes.
+        if os.and_then(|o| o.get("ID")) == Some("openkylin") {
+            if let Value::Obj(o) = &mut v {
+                o.push((
+                    "mount_points_absent".into(),
+                    Value::Arr(
+                        mount_points_absent(sys, phys, &sources)
+                            .into_iter()
+                            .map(Value::from)
+                            .collect(),
+                    ),
+                ));
+            }
+        }
+        v
     });
     let proxmox =
         crate::boot::proxmox_boot_json(sys, &packages, &|spec: &str| ctx.resolve(sys, spec), &esps);

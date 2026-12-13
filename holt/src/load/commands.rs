@@ -1544,66 +1544,123 @@ fn release_cmds(steps: &[super::release::Step]) -> Vec<Cmd> {
     out
 }
 
-/// The LUKS ciphers of LAYOUT's containers that aren't AES, each once:
-/// (LUKS version, cipher, volume key bits).  AES is every rescue kernel's;
-/// another (openKylin's sm4-xts-plain64, serpent, twofish, adiantum) may be
-/// missing from the rescue's kernel or unusable by its cryptsetup.
-pub(crate) fn non_aes_ciphers(layout: &Layout) -> Vec<(String, String, Option<u64>)> {
-    let mut out: Vec<(String, String, Option<u64>)> = Vec::new();
-    for c in super::layout::all_devices(&layout.v)
-        .filter_map(|x| x.get("content"))
-        .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
-    {
-        let version = s(c, "version").unwrap_or("2".into());
-        let (cipher, bits) = if version == "1" {
-            (s(c, "cipher"), num(c, "key_bits"))
+/// A LUKS cipher the partition stage tries before any disk is written
+/// (`cipher_probes`), as the container's luksFormat will use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CipherProbe {
+    /// The LUKS version, 1 or 2.
+    pub version: u8,
+    pub cipher: String,
+    /// The volume key's bits.
+    pub bits: Option<u64>,
+    /// LUKS2's encryption sector size (`--sector-size`).
+    pub sector: Option<u64>,
+}
+
+/// The LUKS ciphers that aren't AES of LAYOUT's containers that RESTORED
+/// says are on disks being restored (by the container's device name), each
+/// once.  AES is every rescue kernel's; another (openKylin's
+/// sm4-xts-plain64, serpent, twofish, adiantum) may be missing from the
+/// rescue's kernel or unusable by its cryptsetup.  The notes: a container
+/// passed over, with why (a LUKS version that isn't 1 or 2; LUKS2 with
+/// authenticated encryption, whose probe would need `--integrity` and a
+/// dm-integrity format of its own).
+pub(crate) fn non_aes_ciphers(
+    layout: &Layout,
+    restored: &dyn Fn(&str) -> bool,
+) -> (Vec<CipherProbe>, Vec<String>) {
+    let mut out: Vec<CipherProbe> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for d in super::layout::all_devices(&layout.v) {
+        let Some(c) = d
+            .get("content")
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+        else {
+            continue;
+        };
+        let name = s(d, "name").unwrap_or_default();
+        if !restored(&name) {
+            continue;
+        }
+        let version = match s(c, "version").as_deref() {
+            Some("1") => 1u8,
+            Some("2") | None => 2,
+            Some(v) => {
+                notes.push(format!(
+                    "LUKS on {name}: version {v:?}, neither 1 nor 2: no cipher probe before the disks are written"
+                ));
+                continue;
+            }
+        };
+        let seg = c.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
+        let (cipher, bits, sector) = if version == 1 {
+            (s(c, "cipher"), num(c, "key_bits"), None)
         } else {
             let ks = luks_passphrase_keyslot(c);
             (
-                c.at(&["segments", "0", "encryption"])
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                s(&seg, "encryption"),
                 num(&ks, "key_bits")
                     .or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits"))),
+                num(&seg, "sector_size"),
             )
         };
         let Some(cipher) = cipher.filter(|x| !x.is_empty() && !x.starts_with("aes-")) else {
             continue;
         };
-        let e = (version, cipher, bits);
+        if let Some(i) = s(&seg, "integrity").filter(|i| !i.is_empty()) {
+            notes.push(format!(
+                "LUKS2 on {name}: {cipher} with integrity {i}: no cipher probe before the disks are written (it would need --integrity and a dm-integrity format of its own)"
+            ));
+            continue;
+        }
+        let e = CipherProbe {
+            version,
+            cipher,
+            bits,
+            sector,
+        };
         if !out.contains(&e) {
             out.push(e);
         }
     }
-    out
+    (out, notes)
 }
 
-/// The partition stage's first steps where the layout has a LUKS cipher
-/// that isn't AES (`non_aes_ciphers`): a throwaway container of that
-/// cipher and key size made in `RUN_DIR`, opened and closed, before
-/// anything is written to a disk, so a rescue whose kernel or cryptsetup
-/// can't use it stops here, not after wipefs.  Not `cryptsetup benchmark`:
-/// it goes through `AF_ALG` only, which kernel 7.3's `af_alg_restrict`
-/// (1 by default) refuses for SM4, where luksFormat and open fall back to
-/// dm-crypt (docs/design/openkylin.md, "SM4 on the `BackOtter` rescue").
-/// Nothing for an AES-only layout.
-pub(crate) fn cipher_probes(layout: &Layout) -> Vec<Cmd> {
-    non_aes_ciphers(layout)
-        .into_iter()
-        .map(|(version, cipher, bits)| {
+/// The partition stage's first steps for PROBES (`non_aes_ciphers`): a
+/// throwaway container of each cipher, key and sector size made in
+/// `RUN_DIR`, opened and closed, before anything is written to a disk, so
+/// a rescue whose kernel or cryptsetup can't use it stops here, not after
+/// wipefs.  Not `cryptsetup benchmark`: it goes through `AF_ALG` only,
+/// which kernel 7.3's `af_alg_restrict` (1 by default) refuses for SM4,
+/// where luksFormat and open fall back to dm-crypt
+/// (docs/design/openkylin.md, "SM4 on the `BackOtter` rescue").  A close
+/// that fails says so, not that the cipher is unusable.  Nothing for an
+/// AES-only layout.
+pub(crate) fn cipher_probes(probes: &[CipherProbe]) -> Vec<Cmd> {
+    probes
+        .iter()
+        .map(|p| {
             let f = format!("{RUN_DIR}/cipher-probe.img");
             let n = "bko-holt-cipher-probe";
-            let ks = bits.map(|b| format!(" --key-size={b}")).unwrap_or_default();
-            let what = match bits {
-                Some(b) => format!("{cipher} ({b}-bit key)"),
-                None => cipher.clone(),
+            let ks = p.bits.map(|b| format!(" --key-size={b}")).unwrap_or_default();
+            let ss = p
+                .sector
+                .map(|b| format!(" --sector-size={b}"))
+                .unwrap_or_default();
+            let what = match p.bits {
+                Some(b) => format!("{} ({b}-bit key)", p.cipher),
+                None => p.cipher.clone(),
             };
-            let q = shell_quote(&cipher);
+            let q = shell_quote(&p.cipher);
+            let ty = shell_quote(&format!("luks{}", p.version));
             let msg = shell_quote(&format!(
                 "the rescue can't use the LUKS cipher {what} the source's container has: its kernel lacks it for dm-crypt, or its cryptsetup can't make a keyslot with it; nothing was written to a disk; restore from a rescue that has it"
             ));
+            let closing = shell_quote(&format!(
+                "the cipher probe's mapping {n} (LUKS cipher {what}, which works here) wouldn't close: close it (cryptsetup close {n}) and run the stage again; nothing was written to a disk"
+            ));
             let script = format!(
-                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && truncate -s 32M $f && printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type=luks{version} --cipher={q}{ks} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n && cryptsetup close $n || {{ echo {msg} >&2; exit 1; }}"
+                "f={f}; n={n}; trap 'cryptsetup close $n 2>/dev/null; rm -f $f' EXIT; cryptsetup close $n 2>/dev/null; mkdir -p -m 700 {RUN_DIR} && rm -f $f && truncate -s 32M $f || exit 1; printf bko-holt-probe | cryptsetup luksFormat --batch-mode --type={ty} --cipher={q}{ks}{ss} --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 --key-file=- $f && printf bko-holt-probe | cryptsetup open --key-file=- $f $n || {{ echo {msg} >&2; exit 1; }}; cryptsetup close $n || {{ echo {closing} >&2; exit 1; }}"
             );
             Cmd::new(&["sh", "-c", &script]).why(format!(
                 "LUKS cipher {what}: the rescue makes, opens and closes a throwaway container with it before any disk is written"
@@ -1614,7 +1671,14 @@ pub(crate) fn cipher_probes(layout: &Layout) -> Vec<Cmd> {
 
 impl Builder<'_> {
     fn partition(&mut self) -> Vec<Cmd> {
-        let mut out = cipher_probes(self.layout);
+        let restored = |n: &str| {
+            self.disks_under(n)
+                .iter()
+                .any(|d| self.names.mapping.target_of(d).is_some())
+        };
+        let (probes, notes) = non_aes_ciphers(self.layout, &restored);
+        self.notes.extend(notes);
+        let mut out = cipher_probes(&probes);
         out.extend(release_cmds(&self.names.mapping.release));
         if let Some(fam) = self.fam {
             out.extend(self.other_partition(fam));
@@ -7255,7 +7319,10 @@ impl Builder<'_> {
             out.extend(self.root_meta_cmds());
             return out;
         }
-        let mut out = pre;
+        // openKylin: the mount points the boot stage takes away, mounted
+        // (load/ostree.rs).
+        let mut out = self.ostree_absent_guards();
+        out.extend(pre);
         out.push(Cmd {
             argv: a,
             why,
@@ -7700,6 +7767,7 @@ impl Builder<'_> {
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
+        first.extend(self.ostree_absent_unmount_cmds());
         out.splice(at..at, first);
         out.extend(self.readonly_sets());
         out

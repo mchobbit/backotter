@@ -445,7 +445,9 @@ hand, then `--only boot`.
   and the deployment each leads to, composefs's and the repository's
   settings, bootupd's state file, whether `update-initramfs` writes under
   /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
-  and bootc's image.
+  and bootc's image; on openKylin, the backup sources' mount points the
+  physical root lacks (`mount_points_absent`: /data, which the installer
+  makes in the deployment only).
 
 ## What load does
 
@@ -487,17 +489,22 @@ are made again with the source's UUIDs, cipher (SM4 too) and key size, and
 the initramfs restored as it was opens them by a passphrase, its crypttab
 and keyscript inside it.  A crypttab key file, a TPM2, FIDO2 or PKCS#11
 token, mkinitcpio's encrypt-hook key file, a crypttab device not named by
-`UUID=`, `PARTUUID=` or `LABEL=`, or no cryptsetup-initramfs is still
-refused there.  With initramfs.conf's `MODULES=dep` (openKylin's), that
+`UUID=`, `PARTUUID=`, `PARTLABEL=`, `LABEL=` or a logical volume's path,
+or no cryptsetup-initramfs is still refused there.  A mount point the
+source's physical root lacked (`mount_points_absent`) is made for the
+restore and removed again by the boot stage.  With `MODULES=dep`
+(openKylin's initramfs.conf; conf.d's files count as mkinitramfs reads
+them), that
 initramfs has the drivers of the source's disk only, so a target on
 another transport (NVMe to virtio-blk, say), or one whose transport can't
 be told, is refused (docs/design/openkylin.md, "bko-holt support").
 
 On any system, a LUKS cipher that isn't AES (SM4, serpent, twofish,
-adiantum) is tried on the rescue first: the partition stage makes, opens
-and closes a throwaway container of that cipher and key size in
-/run/bko-holt before it writes a disk, and stops there if the rescue's
-kernel or cryptsetup can't use it.
+adiantum) on a disk being restored is tried on the rescue first: the
+partition stage makes, opens and closes a throwaway container of that
+cipher, key and sector size in /run/bko-holt before it writes a disk, and
+stops there if the rescue's kernel or cryptsetup can't use it (LUKS2 with
+integrity: a note, no probe).
 
 On illumos, the boot environments that aren't booted come back from their
 backup sources: each mounted at `/var/run/bko-be/NAME` under the target for

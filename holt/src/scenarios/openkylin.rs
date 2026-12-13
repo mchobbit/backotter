@@ -248,6 +248,11 @@ fn openkylin_tree() -> Tree {
         .dir(&sysroot("/ostree/deploy/openkylin/var"))
         .dir(&sysroot("/var/log"))
         .dir(&sysroot("/var/lib"))
+        // /backup's mount point, which 16copy-basic-filesystem makes in
+        // the physical root too (`mkdir $new_root/sysroot/backup`); /data's
+        // it makes in the deployment only.
+        .dir(&sysroot("/backup"))
+        .dir(&sysroot("/boot"))
         .symlink(&sysroot("/ostree/boot.0"), "boot.0.1")
         .symlink(&sysroot(&format!("/ostree/boot.0.1/openkylin/{b}/0")), &format!("../../../deploy/openkylin/deploy/{c}.1"))
         .symlink(&sysroot(&format!("/ostree/boot.0.1/openkylin/{b}/1")), &format!("../../../deploy/openkylin/deploy/{c}.0"))
@@ -355,6 +360,17 @@ fn stage(b: &Built, st: Stage) -> String {
     b.stage(st).iter().map(Cmd::shell).collect()
 }
 
+/// The partition stage's cipher probe script (its `sh -c` text): the first
+/// step that makes `cipher-probe.img`.
+fn probe_script(b: &Built) -> String {
+    b.stage(Stage::Partition)
+        .iter()
+        .filter_map(|c| c.argv.get(2))
+        .find(|a| a.contains("cipher-probe.img"))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// The dump: supported by its ID; kylin's ostree told by /run/ostree-booted,
 /// its physical root the root LV at /sysroot; the backup tree is fstab's
 /// (/, /boot, /boot/efi, /data), `/`, /usr, /var and the binds of /data
@@ -458,6 +474,14 @@ fn openkylin_dump_reads_kylins_ostree() {
     assert_eq!(arr(o, &["entries"]).len(), 2);
     assert_eq!(o.get("bootupd_state"), Some(&Value::Bool(false)));
     assert_eq!(o.get("update_initramfs_ostree"), Some(&Value::Bool(true)));
+    // The physical root has /backup's mount point and not /data's.
+    assert_eq!(
+        arr(o, &["mount_points_absent"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>(),
+        ["/data"]
+    );
     let bo = v.get("boot").unwrap();
     assert_eq!(s(bo, &["initramfs", "generator"]), "prebuilt");
     assert_eq!(s(bo, &["initramfs", "modules"]), "dep");
@@ -522,8 +546,54 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
     // that cipher and key size, made, opened and closed.
     let part = stage(&b, Stage::Partition);
     let probe = part
-        .find("--type=luks2 --cipher=sm4-xts-plain64 --key-size=256 --pbkdf=pbkdf2")
+        .find("--type=luks2 --cipher=sm4-xts-plain64 --key-size=256 --sector-size=512 --pbkdf=pbkdf2")
         .unwrap_or_else(|| panic!("{part}"));
+    // A close that fails says so, apart from the cipher's message.
+    let script = probe_script(&b);
+    assert!(
+        script.contains(" $f $n || { echo 'the rescue can'\\''t use the LUKS cipher sm4-xts-plain64 (256-bit key)")
+            && script.contains("; cryptsetup close $n || { echo 'the cipher probe'\\''s mapping bko-holt-cipher-probe"),
+        "{script}"
+    );
+    // The mount points the physical root lacks: /data made by the mount
+    // stage, unmounted and removed by the boot stage's first steps (the
+    // root's times kept), mounted for certain before the restore.
+    let ms = b.stage(Stage::Mount);
+    let i = ms
+        .iter()
+        .position(|c| c.argv == ["mkdir", "-p", "/mnt/bko-target/data"])
+        .unwrap_or_else(|| panic!("{ms:?}"));
+    assert_eq!(
+        (ms[i + 1].argv[0].as_str(), ms[i + 1].argv.last().map(String::as_str)),
+        ("mount", Some("/mnt/bko-target/data"))
+    );
+    assert!(
+        b.notes.iter().any(|n| n.starts_with("openKylin: the source's physical root has no /data (fstab mounts it on the deployment's root)")),
+        "{:?}",
+        b.notes
+    );
+    let boot = b.stage(Stage::Boot);
+    let argv2 = |c: &Cmd| c.argv.get(2).cloned().unwrap_or_default();
+    let um = boot
+        .iter()
+        .position(|c| argv2(c) == "! mountpoint -q /mnt/bko-target/data || umount /mnt/bko-target/data")
+        .unwrap_or_else(|| panic!("{boot:?}"));
+    assert_eq!(
+        argv2(&boot[um + 1]),
+        "[ -d /mnt/bko-target/data ] && [ ! -L /mnt/bko-target/data ] || exit 0; r=$(mktemp) || exit 1; touch -r /mnt/bko-target \"$r\" || { rm -f \"$r\"; exit 1; }; rmdir /mnt/bko-target/data; s=$?; touch -c -r \"$r\" /mnt/bko-target; rm -f \"$r\"; exit $s"
+    );
+    assert!(
+        boot.iter().take(um).all(|c| !c.argv.iter().any(|a| a.contains("log-copy") || a.contains("efibootmgr"))),
+        "{boot:?}"
+    );
+    assert!(!boot.iter().any(|c| argv2(c).contains("/mnt/bko-target/backup")), "{boot:?}");
+    let b = openkylin_plan(&v, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+    let rs = b.stage(Stage::Restore);
+    assert!(rs.iter().any(|c| c.archiver), "{rs:?}");
+    assert_eq!(
+        argv2(&rs[0]),
+        "mountpoint -q /mnt/bko-target/data || { echo '/mnt/bko-target/data isn'\\''t mounted: the boot stage has taken it away (the source'\\''s physical root has no /data); run the mount stage again before the restore' >&2; exit 1; }"
+    );
     assert!(part.find("wipefs ").is_some_and(|w| probe < w), "{part}");
     assert_eq!(part.matches("cryptsetup luksFormat").count(), 1, "{part}");
     let all = plan_text(&b);
@@ -673,10 +743,15 @@ fn openkylin_refusals() {
     );
     // crypttab's device by a name the restore doesn't keep: the kernel's,
     // or a link that names the hardware.
+    // A device-mapper or VG path that isn't one of the layout's LVs
+    // either.
     for d in [
         "/dev/nvme0n1p3",
         "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_BKOOKYTEST-part3",
         "/dev/disk/by-path/pci-0000:00:04.0-nvme-1-part3",
+        "/dev/mapper/other--vg-data",
+        "/dev/kylin-vg/nothing",
+        "/dev/mapper/kylin-vg-data",
     ] {
         has(
             &with(
@@ -686,10 +761,16 @@ fn openkylin_refusals() {
             &format!("crypttab's nvme0n1p3_crypt names its device as {d:?}"),
         );
     }
+    // Kept: by UUID, by the partition's UUID or name (sfdisk keeps both),
+    // or by a logical volume's path (vgcfgrestore keeps the names).
     for d in [
         format!("UUID={LUKS_UUID}"),
         format!("/dev/disk/by-uuid/{LUKS_UUID}"),
         format!("/dev/disk/by-partuuid/{P3_PART}"),
+        "PARTLABEL=SYSROOT".to_string(),
+        "/dev/disk/by-partlabel/SYSROOT".to_string(),
+        "/dev/mapper/kylin--vg-data".to_string(),
+        "/dev/kylin-vg/data".to_string(),
     ] {
         let p = openkylin_plan(
             &with(
@@ -959,4 +1040,130 @@ fn openkylin_fstab_none_bind_left_alone() {
         "{:?}",
         b.notes
     );
+}
+
+/// The dump of TREE, with --only-disk ONLY (empty: none).
+fn openkylin_dump_of(t: &Tree, only: &[&str]) -> Value {
+    let sys = crate::sys::Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let os = crate::osrel::read(&sys);
+    let only: Vec<String> = only.iter().map(ToString::to_string).collect();
+    crate::report::build_only(&sys, os.as_ref(), "2026-11-04T00:00:00Z", &only)
+}
+
+fn absent(v: &Value) -> Vec<String> {
+    arr(v, &["boot", "ostree", "mount_points_absent"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// boot.ostree.mount_points_absent: the physical root's missing mount
+/// points of the backup sources right on it, by what /sysroot has (/data
+/// alone as the installer leaves it; none once /data is there; /backup too
+/// when its directory is gone; never /boot/efi, which /boot holds).  load
+/// acts on it on openKylin only: another ostree system's dump with the
+/// field (made up) gets no unmount, rmdir or guard.
+#[test]
+fn openkylin_mount_points_absent() {
+    let t = openkylin_tree();
+    assert_eq!(absent(&openkylin_dump_of(&t, &[])), ["/data"]);
+    t.dir("/sysroot/data");
+    assert!(absent(&openkylin_dump_of(&t, &[])).is_empty());
+    std::fs::remove_dir(t.p("/sysroot/data")).unwrap();
+    std::fs::remove_dir(t.p("/sysroot/backup")).unwrap();
+    let v = openkylin_dump_of(&t, &[]);
+    assert_eq!(absent(&v), ["/backup", "/data"]);
+    let l = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    assert_eq!(
+        crate::load::ostree::absent_mount_points(&l),
+        ["/backup", "/data"]
+    );
+    // Deepest first, unsafe paths dropped, the field read on openKylin only.
+    let w = with_at(
+        &v,
+        &["boot", "ostree", "mount_points_absent"],
+        crate::json::parse(r#"["/data", "/a/b", "/", "/x/../y", "rel"]"#).unwrap(),
+    );
+    let l = crate::load::layout::Layout::from_json(w.clone()).unwrap();
+    assert_eq!(crate::load::ostree::absent_mount_points(&l), ["/a/b", "/data"]);
+    let f = with_at(&w, &["os", "id"], Value::Str("fedora".into()));
+    let f = with_at(&f, &["os", "version_id"], Value::Str("44".into()));
+    let l = crate::load::layout::Layout::from_json(f.clone()).unwrap();
+    assert!(crate::load::ostree::absent_mount_points(&l).is_empty());
+    let b = openkylin_plan(&f, &["--repo", "/srv/repo"]);
+    for st in [Stage::Boot, Stage::Restore] {
+        let x = stage(&b, st);
+        assert!(!x.contains("umount /mnt/bko-target/data") && !x.contains("mountpoint -q /mnt/bko-target/data"), "{x}");
+    }
+    // None absent: nothing added.
+    let n = with_at(&v, &["boot", "ostree", "mount_points_absent"], Value::Arr(vec![]));
+    let b = openkylin_plan(&n, &["--repo", "/srv/repo"]);
+    assert!(!stage(&b, Stage::Boot).contains("rmdir"), "{}", stage(&b, Stage::Boot));
+    assert!(!b.notes.iter().any(|x| x.starts_with("openKylin: the source's physical root has no")));
+}
+
+/// openKylin's noauto /backup source with --only-disk: kept when the
+/// backup LV's disk is named, not when another disk is (its PV's
+/// partition is then not in the dump).
+#[test]
+fn openkylin_backup_source_and_only_disk() {
+    let t = openkylin_tree();
+    let has = |v: &Value| {
+        arr(v, &["storage", "backup_sources"])
+            .iter()
+            .any(|x| x.get("path").and_then(Value::as_str) == Some("/backup"))
+    };
+    assert!(has(&openkylin_dump_of(&t, &[])));
+    assert!(has(&openkylin_dump_of(&t, &["nvme0n1"])));
+    t.disk("sda", "8:0", &vec![0u8; 4 * MIB], 512);
+    assert!(!has(&openkylin_dump_of(&t, &["sda"])));
+}
+
+/// The cipher probe: only for containers on disks being restored; the
+/// LUKS2 sector size passed as luksFormat's; LUKS2 with integrity, or a
+/// LUKS version that isn't 1 or 2, gets a note and no probe.
+#[test]
+fn openkylin_cipher_probe_cases() {
+    use crate::load::commands::{cipher_probes, non_aes_ciphers};
+    let v = openkylin_dump();
+    let seg = ["storage", "disks", "0", "partitions", "2", "content", "segments", "0"];
+    let at = |k: &'static str| {
+        let mut p = seg.to_vec();
+        p.push(k);
+        p
+    };
+    let l = |v: &Value| crate::load::layout::Layout::from_json(v.clone()).unwrap();
+    let (p, notes) = non_aes_ciphers(&l(&v), &|_| true);
+    assert_eq!(
+        (p.len(), p[0].version, p[0].cipher.as_str(), p[0].bits, p[0].sector),
+        (1, 2, "sm4-xts-plain64", Some(256), Some(512))
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    let (p, _) = non_aes_ciphers(&l(&v), &|n| n != "nvme0n1p3");
+    assert!(p.is_empty());
+    let w = with_at(&v, &at("sector_size"), Value::from(4096u64));
+    let (p, _) = non_aes_ciphers(&l(&w), &|_| true);
+    let c = cipher_probes(&p);
+    assert!(
+        c[0].argv[2].contains("--type=luks2 --cipher=sm4-xts-plain64 --key-size=256 --sector-size=4096 --pbkdf=pbkdf2"),
+        "{:?}",
+        c[0].argv
+    );
+    let w = with_at(&v, &at("integrity"), Value::Str("hmac(sha256)".into()));
+    let (p, notes) = non_aes_ciphers(&l(&w), &|_| true);
+    assert!(p.is_empty());
+    assert!(notes[0].starts_with("LUKS2 on nvme0n1p3: sm4-xts-plain64 with integrity hmac(sha256): no cipher probe"), "{notes:?}");
+    let w = with_at(
+        &v,
+        &["storage", "disks", "0", "partitions", "2", "content", "version"],
+        Value::Str("2; reboot".into()),
+    );
+    let (p, notes) = non_aes_ciphers(&l(&w), &|_| true);
+    assert!(p.is_empty());
+    assert!(notes[0].contains("version \"2; reboot\", neither 1 nor 2"), "{notes:?}");
+    // In the plan: the note, and no probe.
+    let b = openkylin_plan(&w, &[]);
+    assert!(b.notes.iter().any(|n| n.contains("neither 1 nor 2")), "{:?}", b.notes);
+    assert!(probe_script(&b).is_empty());
 }

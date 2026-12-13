@@ -2165,7 +2165,7 @@ class Scripts(unittest.TestCase):
 
     def test_qemu_staging(self):
         for want in ("backshot1/openkylin", "backshot1/keys", "openkylin-bootstrap.sh $SERIAL", "BKO-OPENKYLIN-INSTALL-OK",
-                     "SERIAL=BKOOKYTEST HOST=okytest", "TDEV=nvme0n1 SIZE=96G", "-m 8192",
+                     "SERIAL=BKOOKYTEST HOST=okytest", "SIZE=96G", "local mem=8192", '-m "$mem"',
                      "nvme,drive=internal,serial=$SERIAL", "OVMF_CODE_4M.secboot.fd"):
             self.assertIn(want, QTEXT)
         self.assertIn("BKO-OPENKYLIN-INSTALL-OK", TEXT)
@@ -2173,6 +2173,161 @@ class Scripts(unittest.TestCase):
     def test_drive_holds_iso_and_squashfs(self):
         gib = int(re.search(r"^BIG_GIB=(\d+) ", QTEXT, re.M).group(1))
         self.assertGreater(gib * 2**30, (int(pinned("ISO_BYTES")) + int(pinned("SQUASH_BYTES"))) * 1.1)
+
+
+class GuestOut(unittest.TestCase):
+    """openkylin-bootstrap-qemu.sh's TARGET_BUS=virtio and GUEST_OUT=DIR
+    (HoltTest1's openkylin guest, docs/design/openkylin.md "HoltTest
+    guest"), with the rehearsal's NVMe path as it was; openkylin-bootstrap.sh
+    on a virtio disk (vda, vda3_crypt, an empty TRAN)."""
+
+    QFUNCS = ("die", "target_dev", "guest_out_ok", "guest_dir")
+
+    def qsh(self, body, env=None):
+        script = ("set -euo pipefail\nGUEST_MEM=8192\n"
+                  + "".join(function(f, QTEXT) for f in self.QFUNCS) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+
+    def tmpdir(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        return Path(d)
+
+    def test_target_dev(self):
+        rc, out, _ = self.qsh("target_dev nvme; target_dev virtio")
+        self.assertEqual((rc, out), (0, "nvme0n1 /dev/nvme0n1p nvme0n1p3_crypt\nvda /dev/vda vda3_crypt\n"))
+        self.assertNotEqual(self.qsh("target_dev sata")[0], 0)
+
+    def test_names_as_the_bootstrap_gives_them(self):
+        """The mapping target_dev gives is 10partition-efi's for that disk
+        (openkylin-bootstrap.sh's map_name), and PP3 its part 3."""
+        r = subprocess.run([BASH, "-c", function("map_name") + function("part")
+                            + "for DISK in /dev/nvme0n1 /dev/vda; do map_name $DISK; part 3; done"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout, "nvme0n1p3_crypt\n/dev/nvme0n1p3\nvda3_crypt\n/dev/vda3\n", r.stderr)
+
+    def test_bootstrap_takes_a_virtio_disk(self):
+        """The bootstrap's USB check: a virtio disk's TRAN is empty, not usb."""
+        line = next(x for x in TEXT.splitlines() if "lsblk -dno TRAN" in x)
+        d = self.tmpdir()
+        (d / "lsblk").write_text("#!/bin/sh\necho \"$LSBLK_TRAN\"\n")
+        (d / "lsblk").chmod(0o755)
+        for tran, rc in (("", 0), ("  ", 0), ("nvme", 0), ("usb", 1)):
+            r = subprocess.run([BASH, "-c", 'die() { echo "$*" >&2; exit 1; }\nDISK=/dev/vda SERIAL=BKOOKYTEST\n' + line],
+                               capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "LSBLK_TRAN": tran})
+            self.assertEqual(r.returncode, rc, (tran, r.stderr))
+        crypt = subprocess.run([BASH, "-c", function("map_name") + function("crypttab_line") + f"crypttab_line /dev/vda {PARTUUID}"],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(crypt.stdout, f"vda3_crypt PARTUUID={PARTUUID} none luks\n")
+
+    def test_guest_out_ok(self):
+        d = self.tmpdir()
+        self.assertEqual(self.qsh(f"guest_out_ok {d}/vms/openkylin")[0], 0)
+        rc, _, err = self.qsh(f"guest_out_ok {d}/vms/Open Kylin")
+        self.assertNotEqual(rc, 0)
+        (d / "vms").mkdir()
+        (d / "vms" / "openkylin.part").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/vms/openkylin")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("left from an earlier run", err)
+        (d / "vms" / "openkylin").symlink_to("nowhere")
+        rc, _, err = self.qsh(f"guest_out_ok {d}/vms/openkylin")
+        self.assertIn("exists already", err)
+
+    def test_guest_dir(self):
+        d = self.tmpdir()
+        stub = d / "bin"
+        stub.mkdir()
+        (stub / "qemu-img").write_text('#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5"\n')
+        (stub / "qemu-img").chmod(0o755)
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA test\n")
+        (keys / "disk-passphrase").write_text("abcdefghijklmnopqrstuvwx")
+        (d / "internal.qcow2").write_text("disk")
+        (d / "vars.fd").write_text("vars")
+        out = d / "vms" / "openkylin"
+        rc, _, err = self.qsh(f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}",
+                              {"PATH": f"{stub}:{os.environ['PATH']}"})
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["id_ed25519", "id_ed25519.pub", "luks-passphrase", "openkylin.qcow2", "uefi-vars.fd", "vm-run-options"])
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot --memory 8192\n")
+        self.assertEqual((out / "luks-passphrase").read_text(), "abcdefghijklmnopqrstuvwx")
+        self.assertEqual((out / "openkylin.qcow2").read_text(), "disk")
+        for f, mode in (("id_ed25519", 0o600), ("luks-passphrase", 0o600), ("uefi-vars.fd", 0o644), ("id_ed25519.pub", 0o644)):
+            self.assertEqual((out / f).stat().st_mode & 0o777, mode, f)
+        self.assertFalse((d / "vms" / "openkylin.part").exists())
+        # A second time: refused, the folder left alone.
+        rc, _, err = self.qsh(f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}",
+                              {"PATH": f"{stub}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertIn("exists already", err)
+        # A failed convert leaves DIR.part, never DIR.
+        (stub / "qemu-img").write_text("#!/bin/sh\nexit 1\n")
+        out2 = d / "vms" / "openkylin2"
+        rc, _, _ = self.qsh(f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out2}",
+                            {"PATH": f"{stub}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(out2.exists())
+        self.assertTrue((d / "vms" / "openkylin2.part").exists())
+
+    def run_qemu(self, env, work):
+        """The script up to its refusals (nothing is made before them)."""
+        img = self.tmp_file()
+        return subprocess.run([BASH, str(QEMU), img, img, str(work)], capture_output=True, text=True, timeout=30,
+                              env={**os.environ, **env})
+
+    def tmp_file(self):
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(b"x")
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_refused_before_anything_is_made(self):
+        d = self.tmpdir()
+        (d / "vms" / "openkylin").mkdir(parents=True)
+        cases = (({"GUEST_OUT": f"{d}/vms/openkylin"}, "exists already"),
+                 ({"GUEST_OUT": f"{d}/vms/new", "TARGET_BUS": "nvme"}, "GUEST_OUT needs TARGET_BUS=virtio"),
+                 ({"TARGET_BUS": "scsi"}, "TARGET_BUS=scsi: nvme or virtio"))
+        for env, want in cases:
+            work = d / "work"
+            r = self.run_qemu(env, work)
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(want, r.stderr, env)
+            self.assertFalse(work.exists(), env)
+            self.assertFalse((d / "vms" / "new").exists())
+
+    def test_the_rehearsal_is_nvme_as_ever(self):
+        """Without GUEST_OUT: TARGET_BUS nvme, the Secure Boot firmware with
+        SMM, 8 GiB, the drive's boots and bs1-adopt."""
+        self.assertIn('TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}', QTEXT)
+        vm = function("vm", QTEXT)
+        self.assertIn('nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;', vm)
+        self.assertIn('virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;', vm)
+        self.assertIn("-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on", vm)
+        self.assertIn('fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")', vm)
+        self.assertIn("[[ ${2:-} == rescue ]] || mem=$GUEST_MEM", vm)
+        self.assertNotIn("${TDEV}p3", QTEXT)
+        self.assertGreaterEqual(QTEXT.count("$LUKSP"), 5)
+        self.assertIn('if [[ -z $GUEST_OUT ]]; then\n            echo "== openkylin: BackShot1\'s bs1-adopt, twice"', QTEXT)
+        self.assertIn('elif ((${#fails[@]} == 0)) && [[ $family == D ]]; then\n    echo "== openkylin-drive', QTEXT)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo "== openkylin-nodrive', QTEXT)
+
+    def test_guest_checks(self):
+        """GUEST_OUT's end: a clean power-off, the store's entry ht1.sh's
+        GV_ENTRY reads, the folder only when every check passed."""
+        self.assertIn("for _ in $(seq 120); do kill -0 \"$qemu_pid\" 2>/dev/null || { off_clean=1; break; }; sleep 1; done",
+                      QTEXT)
+        self.assertIn('check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1', QTEXT)
+        self.assertIn("devpath=Partition(.*EFI.openkylin.grubx64.efi", QTEXT)
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', QTEXT)
+        self.assertIn('echo "== openkylin: the disk alone (HoltTest\'s guest, ${GUEST_MEM} MiB), from NVRAM, the passphrase typed"\n        vm openkylin\n',
+                      QTEXT)
 
 
 class RehearsalBs1(unittest.TestCase):

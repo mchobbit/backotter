@@ -86,6 +86,39 @@
 # refuses ostree with LUKS or LVM (holt/src/load/ostree.rs), both of which
 # this install has.
 #
+# TARGET_BUS=virtio puts the internal disk on virtio-blk instead of NVMe
+# (serial BKOOKYTEST still, on the virtio device; /dev/vda, partitions vda1
+# to vda3, so 10partition-efi's mapping is vda3_crypt and crypttab names
+# it); the install is the same: openkylin-bootstrap.sh finds the disk by its
+# serial, whatever its bus (an empty TRAN is no USB), and names its
+# partitions and mapping as 10partition-efi does.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then; NVMe refused) builds
+# HoltTest1's openkylin guest instead: DIR is ~/backotter-work/vms/openkylin
+# on the one host that keeps it (the user's OS-branch exception, 2026-12-13,
+# as AlmaLinux's: never in the vm-store; docs/design/openkylin.md "HoltTest
+# guest").  On virtio because the installer sets MODULES=dep, so the
+# initramfs has the drivers of the disk the install saw, and ht1.sh boots
+# every guest on virtio.  The firmware is vm-run --uefi --no-secure-boot's
+# (OVMF_CODE_4M.fd on a plain q35, no SMM, OVMF_VARS_4M.fd's store), so
+# grub-install's NVRAM entry is made in the store ht1.sh boots the guest
+# on.  The boots: rescue as above (the stick, the disk, the drive); then
+# openkylin with the disk alone and the guest's memory (GUEST_MEM, its
+# vm-run-options' --memory: argon2id's 1 GiB at the unlock, and UKUI), the
+# passphrase typed, with the rehearsal's checks of the installed system; no
+# bs1-adopt and no drive boots (BackShot1 changes the system, and HoltTest
+# restores the installer's).  Then a clean power-off (systemd's), the
+# store read back (an entry for \EFI\openkylin\grubx64.efi on a partition,
+# ht1.sh's GV_ENTRY, when virt-fw-vars is here), and DIR gets, as ht1.sh
+# reads a guest's folder (DIR's name is the guest's):
+#   NAME.qcow2        the installed disk, after that one boot (qemu-img convert)
+#   uefi-vars.fd      OVMF's variables, with grub-install's entry
+#   vm-run-options    --uefi --no-secure-boot --memory GUEST_MEM
+#   id_ed25519{,.pub} root's login key (KEYS_DIR's authorized_keys)
+#   luks-passphrase   the volume's passphrase, as typed (no final newline)
+# DIR and DIR.part must not exist (checked before anything is made); DIR is
+# made as DIR.part and renamed at the end.
+#
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image in DIR instead: a
 # cool disk, as cmp-run.sh's "!" does, where a small host's RAM disk can't
 # hold the install.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it
@@ -102,8 +135,7 @@ PORT=${4:-3016}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOOKYTEST HOST=okytest
-TDEV=nvme0n1 SIZE=96G           # the target disk
-MAP=${TDEV}p3_crypt             # 10partition-efi's mapping
+SIZE=96G                        # the target disk
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
 BIG_GIB=24                      # its XFS: the ISO and the squashfs's copy
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
@@ -113,6 +145,53 @@ export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "openkylin-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
+GUEST_MEM=8192                  # the guest's memory under vm-run (vm-run-options' --memory), in MiB
+# target_dev BUS: "TDEV PP MAP" for the internal disk on BUS: its name, its
+# partitions' prefix (PP3 the LUKS2 volume) and 10partition-efi's mapping of
+# p3 ("${disk##*/}"3_crypt, the disk with a p after it for an NVMe or a name
+# ending in a digit), as the rescue, the installer and the installed system
+# all name them (the stick and the drive are USB).
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 /dev/nvme0n1p nvme0n1p3_crypt" ;;
+    virtio) echo "vda /dev/vda vda3_crypt" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot --memory $GUEST_MEM" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV PP MAP <<<"$tdev"
+LUKSP=${PP}3                    # the LUKS2 volume, 10partition-efi's third partition
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: MODULES=dep builds the initramfs for the disk the install saw, and ht1.sh boots on virtio"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
@@ -184,13 +263,25 @@ put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(
 
 qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    local mem=8192
     # Secure Boot's firmware with an empty store (off, but supported, as on
     # the Thinkpad).
     # shellcheck disable=SC2054  # QEMU's own commas
     local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
               -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash), and,
+    # but for the rescue's (the install's) boot, the guest's memory.
+    if [[ -n $GUEST_OUT ]]; then
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        [[ ${2:-} == rescue ]] || mem=$GUEST_MEM
+    fi
     case ${2:-} in
     rescue) d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1" "${big[@]}") ;;
     drive) d+=("${big[@]}") ;;
@@ -198,7 +289,7 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     # The monitor, for the keyboard (type-luks-passphrase.py), and QMP, for
     # screendumps.
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
-    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$mem" -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
         "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
@@ -215,9 +306,11 @@ wait_ssh() {     # wait_ssh USER SECONDS
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 # vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
@@ -285,7 +378,7 @@ no_leak() {
 }
 trap 'typer_stop; vm_kill' EXIT
 
-echo "== rescue: the stick, a blank $SERIAL and $BIG"
+echo "== rescue: the stick, a blank $SERIAL ($TARGET_BUS, $TDEV) and $BIG"
 vm rescue rescue
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue stick"
@@ -368,8 +461,8 @@ uuid="" partuuid="" family=""
 # bs1-adopt twice.  Sets uuid and partuuid (p3's), family (the record's).
 adopt() {
     local names=() rc x f0=${#fails[@]} initrd
-    uuid=$(on root "cryptsetup luksUUID /dev/${TDEV}p3" || true)
-    partuuid=$(on root "blkid -o value -s PARTUUID /dev/${TDEV}p3" || true)
+    uuid=$(on root "cryptsetup luksUUID $LUKSP" || true)
+    partuuid=$(on root "blkid -o value -s PARTUUID $LUKSP" || true)
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
@@ -474,8 +567,13 @@ booted() {
 
 if ((${#fails[@]} == 0)); then
     t0=$SECONDS
-    echo "== openkylin: the disk and $BIG, from NVRAM, the passphrase typed"
-    vm openkylin drive
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== openkylin: the disk alone (HoltTest's guest, ${GUEST_MEM} MiB), from NVRAM, the passphrase typed"
+        vm openkylin
+    else
+        echo "== openkylin: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm openkylin drive
+    fi
     typer openkylin 30 45 60 80 100 130 160 200 240
     shots openkylin 20 40 60 90
     if wait_ssh root 500; then
@@ -490,9 +588,9 @@ if ((${#fails[@]} == 0)); then
         check "os-release says openKylin 3.0" sh -c "grep -qx 'ID=openkylin' '$W/openkylin-facts.txt' && grep -qx 'VERSION_ID=\"3.0\"' '$W/openkylin-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "sshd and avahi are enabled" on root 'systemctl is-enabled -q ssh.service && systemctl is-enabled -q avahi-daemon.service'
-        check "$MAP: LUKS2 on ${TDEV}p3 (GPT SYSROOT), sm4-xts-plain64, a 256-bit key" \
+        check "$MAP: LUKS2 on $LUKSP (GPT SYSROOT), sm4-xts-plain64, a 256-bit key" \
             on root "cryptsetup status $MAP | grep -qE '^ +cipher: +sm4-xts-plain64\$' && cryptsetup status $MAP | grep -qE '^ +keysize: +256 (\\[bits\\]|bits)\$' &&
-                     test \"\$(cryptsetup luksDump /dev/${TDEV}p3 | sed -n 's/^Version:\\s*//p')\" = 2 && test \"\$(lsblk -dno PARTLABEL /dev/${TDEV}p3)\" = SYSROOT"
+                     test \"\$(cryptsetup luksDump $LUKSP | sed -n 's/^Version:\\s*//p')\" = 2 && test \"\$(lsblk -dno PARTLABEL $LUKSP)\" = SYSROOT"
         check "kylin-vg's LVs root, data, backup and swap (labels SYSROOT, DATA, KYLIN-BACKUP, SWAP); the swap LV in use" \
             on root 'test "$(lvs --noheadings -o lv_name kylin-vg | tr -d " " | sort | tr "\n" " ")" = "backup data root swap " &&
                      for x in root:SYSROOT data:DATA backup:KYLIN-BACKUP swap:SWAP; do test "$(blkid -o value -s LABEL /dev/mapper/kylin--vg-${x%%:*})" = "${x#*:}" || exit 1; done &&
@@ -503,15 +601,17 @@ if ((${#fails[@]} == 0)); then
                      test "$(findmnt -no SOURCE /data | sed "s/\[.*//")" = /dev/mapper/kylin--vg-data &&
                      findmnt -no SOURCE /home | grep -q "kylin--vg-data\[/home\]" && findmnt -no SOURCE /root | grep -q "kylin--vg-data\[/root\]"'
         check "crypttab: $MAP PARTUUID=<p3> none luks, its only line" \
-            on root "test \"\$(grep -v '^\\s*#' /etc/crypttab | grep -v '^\\s*\$')\" = \"$MAP PARTUUID=\$(blkid -o value -s PARTUUID /dev/${TDEV}p3) none luks\""
+            on root "test \"\$(grep -v '^\\s*#' /etc/crypttab | grep -v '^\\s*\$')\" = \"$MAP PARTUUID=\$(blkid -o value -s PARTUUID $LUKSP) none luks\""
         check "no installer package (kylin-os-installer, casper)" \
             on root '! dpkg-query -W -f "\${db:Status-Status} \${Package}\n" kylin-os-installer casper ukui-installer-wayland 2>/dev/null | grep -q "^installed "'
         check "the user bko (sudo)" on root 'id -nG bko | tr " " "\n" | grep -qx sudo'
         check "the passphrase is in no file of /etc, /root, /var/log, /var/tmp, /data or /boot" no_leak /etc /root /var/log /var/tmp /data /boot
         echo "  /run/ostree-booted: $(on root 'test -e /run/ostree-booted && echo exists || echo absent' || true)"
-        echo "== openkylin: BackShot1's bs1-adopt, twice"
-        adopt
-        on root "umount $B" || true
+        if [[ -z $GUEST_OUT ]]; then
+            echo "== openkylin: BackShot1's bs1-adopt, twice"
+            adopt
+            on root "umount $B" || true
+        fi
         vm_off root 'systemctl poweroff'
     else
         typer_stop
@@ -521,7 +621,21 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)) && [[ $family == D ]]; then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by
+    # systemd), and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has an entry for \\EFI\\openkylin\\grubx64.efi on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} ' | grep -qi 'devpath=Partition(.*EFI.openkylin.grubx64.efi'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+elif ((${#fails[@]} == 0)) && [[ $family == D ]]; then
     echo "== openkylin-drive: the disk and $BIG, nothing typed"
     t0=$SECONDS
     vm openkylin-drive drive
@@ -543,7 +657,7 @@ elif ((${#fails[@]} == 0)); then
     echo "== openkylin-drive: skipped (family ${family:-none}: every boot asks for the passphrase)"
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== openkylin-nodrive: the disk alone, the passphrase typed${family:+ (family $family)}"
     t0=$SECONDS
     vm openkylin-nodrive

@@ -1,0 +1,486 @@
+"""The helper-VM path for a LUKS volume whose cipher the host's kernel lacks
+(docs/design/openkylin.md "HoltTest guest": the openkylin guest's
+sm4-xts-plain64 on the farm's Debian kernels, which have no SM4):
+testvm/vm-luks-vm (needs, with cryptsetup and modprobe stubbed and a /proc/crypto
+of the test's; open's refusals; close of a missing or foreign directory),
+testvm/vm-luks-nbd.py's NBD server (the handshake and the commands, by a client
+here, and by qemu-io where it is installed), vm-mount's and vm-umount's
+blocks for it and for openKylin's tree (kylin_etc_file, run from its text),
+and ht1.sh's: every one a t2-only block that keys no HoltTest cell, and
+openKylin's OSTREE_OTHER run on a grub.cfg shaped as grub-mkconfig's.  No
+root, no VM, no nbd device."""
+
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+TESTVM = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(TESTVM / "test2"))
+from t2lib import keys  # noqa: E402
+
+LUKSVM = TESTVM / "vm-luks-vm"
+NBD = TESTVM / "vm-luks-nbd.py"
+MOUNT = TESTVM / "vm-mount"
+UMOUNT = TESTVM / "vm-umount"
+HT1 = TESTVM / "holttest1d" / "ht1.sh"
+BASH = shutil.which("bash")
+
+# luksDump's output, LUKS2 (openKylin's: an sm4-xts data segment, keyslot
+# cryptsetup made with aes, as on a kernel whose AF_ALG refused sm4) and LUKS1.
+DUMP2 = """LUKS header information
+Version:       	2
+Epoch:         	3
+UUID:          	5b0a6f2e-1111-4c2d-9e3f-0a1b2c3d4e5f
+
+Data segments:
+  0: crypt
+	offset: 16777216 [bytes]
+	length: (whole device)
+	cipher: sm4-xts-plain64
+	sector: 512 [bytes]
+
+Keyslots:
+  0: luks2
+	Key:        256 bits
+	Priority:   normal
+	Cipher:     aes-xts-plain64
+	Cipher key: 256 bits
+	PBKDF:      argon2id
+"""
+DUMP1 = """LUKS header information for /dev/vda3
+
+Version:       	1
+Cipher name:   	aes
+Cipher mode:   	xts-plain64
+Hash spec:     	sha256
+"""
+
+
+def proc_crypto(*names):
+    return "".join(f"name         : {n}\ndriver       : {n}-generic\nmodule       : kernel\n\n" for n in names)
+
+
+class Base(unittest.TestCase):
+    def tmpdir(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        return Path(d)
+
+    def stubs(self, dump, crypto):
+        """A PATH with cryptsetup printing DUMP (exit 1 for None) and a
+        silent modprobe; the /proc/crypto to read."""
+        d = self.tmpdir()
+        b = d / "bin"
+        b.mkdir()
+        if dump is None:
+            (b / "cryptsetup").write_text("#!/bin/sh\necho 'not a LUKS device' >&2; exit 1\n")
+        else:
+            (d / "dump").write_text(dump)
+            (b / "cryptsetup").write_text(f'#!/bin/sh\n[ "$1" = luksDump ] || exit 9\ncat "{d}/dump"\n')
+        (b / "modprobe").write_text("#!/bin/sh\nexit 1\n")
+        for f in ("cryptsetup", "modprobe"):
+            (b / f).chmod(0o755)
+        (d / "crypto").write_text(crypto)
+        return {"PATH": f"{b}:{os.environ['PATH']}", "VM_LUKS_VM_PROC_CRYPTO": str(d / "crypto")}
+
+    def luksvm(self, *args, env=None):
+        return subprocess.run([BASH, str(LUKSVM), *args], capture_output=True, text=True, timeout=30,
+                              env={**os.environ, **(env or {})})
+
+
+class Needs(Base):
+    def test_sm4_missing(self):
+        r = self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP2, proc_crypto("aes", "sha256")))
+        self.assertEqual((r.returncode, r.stdout), (0, "sm4-xts-plain64\n"), r.stderr)
+
+    def test_host_has_every_cipher(self):
+        r = self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP2, proc_crypto("sm4", "aes")))
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+
+    def test_keyslot_cipher_too(self):
+        r = self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP2, proc_crypto("sha256")))
+        self.assertEqual((r.returncode, r.stdout), (0, "aes-xts-plain64 sm4-xts-plain64\n"), r.stderr)
+
+    def test_luks1(self):
+        self.assertEqual(self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP1, proc_crypto("aes"))).returncode, 1)
+        r = self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP1, proc_crypto("sm4")))
+        self.assertEqual((r.returncode, r.stdout), (0, "aes-xts-plain64\n"))
+
+    def test_capi_spec_skipped(self):
+        dump = DUMP2.replace("cipher: sm4-xts-plain64", "cipher: capi:xts(sm4)-plain64")
+        self.assertEqual(self.luksvm("needs", "/dev/vda3", env=self.stubs(dump, proc_crypto("aes"))).returncode, 1)
+
+    def test_name_matched_whole(self):
+        """sm4 is no "sm4-ce" driver's name, and a name, not a driver, counts."""
+        crypto = "name         : sm4-ce\ndriver       : sm4\n\nname         : aes\n\n"
+        self.assertEqual(self.luksvm("needs", "/dev/vda3", env=self.stubs(DUMP2, crypto)).returncode, 0)
+
+    def test_no_header(self):
+        self.assertEqual(self.luksvm("needs", "/dev/vda3", env=self.stubs(None, proc_crypto("aes"))).returncode, 2)
+
+
+class Commands(Base):
+    def test_usage(self):
+        for args in ((), ("needs",), ("open", "/dev/x", "key", "ro"), ("close",), ("frob", "x")):
+            r = self.luksvm(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("usage: vm-luks-vm", r.stderr, args)
+
+    @unittest.skipIf(os.geteuid() == 0, "open's root check")
+    def test_open_needs_root(self):
+        r = self.luksvm("open", "/dev/x", "key", "ro", "/nonexistent/dir")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("must run as root", r.stderr)
+
+    def test_close_missing_is_done(self):
+        d = self.tmpdir()
+        r = self.luksvm("close", str(d / "gone"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_close_refuses_a_foreign_dir(self):
+        d = self.tmpdir()
+        (d / "keep").write_text("x")
+        r = self.luksvm("close", str(d))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isn't a vm-luks-vm directory", r.stderr)
+        self.assertTrue((d / "keep").exists())
+
+    def test_close_of_a_dead_helper(self):
+        """A marked directory whose QEMU, forward and nbd are gone (pids of
+        no such process): removed, nothing signalled."""
+        d = self.tmpdir() / "lk"
+        d.mkdir()
+        (d / ".vm-luks-vm").write_text("")
+        for f in ("qemu.pid", "forward.pid"):
+            (d / f).write_text("999999999\n")
+        r = self.luksvm("close", str(d), env={"VM_LUKS_VM_SOCK_DIR": str(d.parent / "socks")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(d.exists())
+
+    def test_open_boots_a_throwaway_overlay(self):
+        t = LUKSVM.read_text()
+        self.assertIn('qemu-img create -q -f qcow2 -b "$(realpath "$img")" -F "$fmt" "$dir/helper.qcow2"', t)
+        self.assertIn("cache=none,file=$dev$ro", t)
+        self.assertIn("flock", t)
+        self.assertIn("/run/lock/backotter-nbd.lock", t)
+        self.assertIn('qemu-nbd --connect="$nbd" --format=raw', t)
+        self.assertIn("nbd+unix:///?socket=$sock", t)
+
+    def test_socket_path_fits(self):
+        """A unix socket's path holds 107 bytes: the forward's is short
+        whatever DIR is."""
+        r = subprocess.run([BASH, "-c", "SOCK_DIR=/run/vm-luks-vm\n"
+                            + re.search(r"^sock_of\(\) .*$", LUKSVM.read_text(), re.M).group(0)
+                            + "\nsock_of /bkoscratch/holttest1d/" + "x" * 200 + "/luks-vm/vda3-1234"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertRegex(r.stdout, r"^/run/vm-luks-vm/[0-9a-f]{16}\.sock\n$")
+
+    def test_lint(self):
+        for s in (LUKSVM, MOUNT, UMOUNT, HT1):
+            r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
+        sc = shutil.which("shellcheck")
+        if sc:
+            r = subprocess.run([sc, str(LUKSVM)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout)
+        r = subprocess.run([sys.executable, "-m", "py_compile", str(NBD)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class NbdServer(Base):
+    SIZE = 1 << 20
+
+    def serve(self, *flags):
+        d = self.tmpdir()
+        dev = d / "dev"
+        dev.write_bytes(bytes(range(256)) * (self.SIZE // 256))
+        sock = d / "s.sock"
+        p = subprocess.Popen([sys.executable, str(NBD), *flags, str(sock), str(dev)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(sock.exists())
+        self.assertEqual(sock.stat().st_mode & 0o077, 0)   # bound under umask 077
+        return sock, dev
+
+    @staticmethod
+    def recvall(s, n):
+        b = b""
+        while len(b) < n:
+            c = s.recv(n - len(b))
+            if not c:
+                raise EOFError
+            b += c
+        return b
+
+    def connect(self, sock):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(str(sock))
+        self.addCleanup(s.close)
+        magic, opt, hflags = struct.unpack(">QQH", self.recvall(s, 18))
+        self.assertEqual((magic, opt), (0x4E42444D41474943, 0x49484156454F5054))
+        self.assertTrue(hflags & 1)
+        s.sendall(struct.pack(">I", 3))   # FIXED_NEWSTYLE | NO_ZEROES
+        return s
+
+    def opt(self, s, opt, data=b""):
+        s.sendall(struct.pack(">QII", 0x49484156454F5054, opt, len(data)) + data)
+        replies = []
+        while True:
+            magic, o, rtype, ln = struct.unpack(">QIII", self.recvall(s, 20))
+            self.assertEqual((magic, o), (0x3E889045565A9, opt))
+            replies.append((rtype, self.recvall(s, ln)))
+            if rtype == 1 or rtype & 0x80000000:
+                return replies
+
+    def go(self, s):
+        replies = self.opt(s, 7, struct.pack(">I", 0) + struct.pack(">H", 0))
+        self.assertEqual(replies[-1][0], 1)
+        info = [r for t, r in replies if t == 3 and r[:2] == b"\0\0"][0]
+        size, tflags = struct.unpack(">QH", info[2:])
+        return size, tflags
+
+    def cmd(self, s, typ, off, ln, data=b"", handle=7):
+        s.sendall(struct.pack(">IHHQQI", 0x25609513, 0, typ, handle, off, ln) + data)
+        magic, err, h = struct.unpack(">IIQ", self.recvall(s, 16))
+        self.assertEqual((magic, h), (0x67446698, handle))
+        return err, (self.recvall(s, ln) if typ == 0 and not err else b"")
+
+    def test_read_write_flush(self):
+        sock, dev = self.serve()
+        s = self.connect(sock)
+        self.assertEqual(self.opt(s, 99)[-1][0], 0x80000001)   # unknown: ERR_UNSUP
+        self.assertEqual(self.opt(s, 8)[-1][0], 0x80000001)    # STRUCTURED_REPLY: ERR_UNSUP
+        size, tflags = self.go(s)
+        self.assertEqual(size, self.SIZE)
+        self.assertTrue(tflags & 1)
+        self.assertFalse(tflags & 2)
+        err, data = self.cmd(s, 0, 4096, 512)
+        self.assertEqual((err, data), (0, bytes(range(256)) * 2))
+        self.assertEqual(self.cmd(s, 1, 8192, 4, b"BKO!")[0], 0)
+        self.assertEqual(self.cmd(s, 3, 0, 0)[0], 0)
+        self.assertEqual(self.cmd(s, 0, 8192, 4), (0, b"BKO!"))
+        self.assertEqual(self.cmd(s, 4, 0, 4096)[0], 22)   # TRIM: EINVAL
+        s.sendall(struct.pack(">IHHQQI", 0x25609513, 0, 2, 9, 0, 0))   # DISC
+        self.assertEqual(dev.read_bytes()[8192:8196], b"BKO!")
+
+    def test_read_only(self):
+        sock, dev = self.serve("--read-only")
+        s = self.connect(sock)
+        _, tflags = self.go(s)
+        self.assertTrue(tflags & 2)
+        self.assertEqual(self.cmd(s, 1, 0, 4, b"nope")[0], 1)   # EPERM
+        self.assertEqual(self.cmd(s, 0, 0, 4), (0, bytes(range(4))))
+        self.assertEqual(dev.read_bytes()[:4], bytes(range(4)))
+
+    def test_list_and_export_name(self):
+        sock, _ = self.serve()
+        s = self.connect(sock)
+        replies = self.opt(s, 3)
+        self.assertEqual(replies[-1][0], 1)
+        s.sendall(struct.pack(">QII", 0x49484156454F5054, 1, 3) + b"any")
+        size, tflags = struct.unpack(">QH", self.recvall(s, 10))
+        self.assertEqual(size, self.SIZE)
+        self.assertEqual(self.cmd(s, 0, 0, 2), (0, b"\0\1"))
+
+    @unittest.skipUnless(shutil.which("qemu-io"), "no qemu-io")
+    def test_qemu_io(self):
+        sock, dev = self.serve()
+        url = f"nbd+unix:///?socket={sock}"
+        r = subprocess.run(["qemu-io", "-f", "raw", "-c", "write -P 0x5a 65536 4096", "-c", "flush",
+                            "-c", "read -P 0x5a 65536 4096", url], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Pattern verification failed", r.stdout)
+        self.assertEqual(dev.read_bytes()[65536:65536 + 4096], b"\x5a" * 4096)
+        sock2, _ = self.serve("--read-only")
+        r = subprocess.run(["qemu-io", "-r", "-f", "raw", "-c", "read -P 0x00 0 1", f"nbd+unix:///?socket={sock2}"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class Blocks(unittest.TestCase):
+    """The new code in vm-mount, vm-umount and ht1.sh (HoltTest harness
+    files of every Linux cell) sits in t2-only blocks whose globs match no
+    variant, so it keys no cell; and does nothing unless asked."""
+
+    GLOBS = {"luks-vm", "kylin"}
+
+    def blocks(self, text):
+        out, cur = [], None
+        for line in text.splitlines(keepends=True):
+            m = re.match(r"^[ \t]*#[ \t]*t2-only:[ \t]*(\S+)[ \t]*$", line)
+            if m:
+                cur = [m.group(1), ""]
+                continue
+            if re.match(r"^[ \t]*#[ \t]*t2-only-end[ \t]*$", line) and cur:
+                out.append(tuple(cur))
+                cur = None
+                continue
+            if cur:
+                cur[1] += line
+        return out
+
+    def test_keys_no_cell(self):
+        for f, want in ((MOUNT, {"luks-vm", "kylin"}), (UMOUNT, {"luks-vm"}), (HT1, {"luks-vm", "kylin"})):
+            data = f.read_bytes()
+            ours = [(g, b) for g, b in self.blocks(f.read_text()) if g in self.GLOBS]
+            self.assertEqual({g for g, _ in ours}, want, f.name)
+            for v in (None, "bigger", "smaller", "reformat-ext4", "reformat-xfs", "degraded", "img", "bs2", "c", "d"):
+                kept = keys.only_text(data, v)
+                for _, body in ours:
+                    self.assertNotIn(body.encode(), kept, (f.name, v))
+        for g in self.GLOBS:
+            self.assertFalse(set(g) & set("*?[]"), g)
+
+    def test_only_in_blocks(self):
+        for f, words in ((MOUNT, ("vm-luks-vm", "kylin_etc_file", "kmiss", "kspec")),
+                         (UMOUNT, ("vm-luks-vm",)), (HT1, ("VM_LUKS_VM_", "grub-editenv /boot/grub/grubenv"))):
+            kept = keys.only_text(f.read_bytes(), None).decode()
+            for w in words:
+                self.assertNotIn(w, kept, (f.name, w))
+
+    def test_vm_mount_asks_only_when_told(self):
+        body = [b for g, b in self.blocks(MOUNT.read_text()) if g == "luks-vm"][0]
+        self.assertIn('if [[ -n ${VM_LUKS_VM_IMAGE:-} && -z $snapcore ]]; then', body)
+        self.assertIn('if miss=$("$luksvm" needs "$p" 2>/dev/null); then', body)
+        self.assertIn('echo "luksvm $lkdir" >>"$state"', body)
+        self.assertIn('echo "nbd $lknbd" >>"$state"', body)
+        self.assertLess(body.index('"luksvm $lkdir"'), body.index('"nbd $lknbd"'))
+
+    def test_vm_umount_closes(self):
+        body = [b for g, b in self.blocks(UMOUNT.read_text()) if g == "luks-vm"][0]
+        self.assertIn('luksvm) "$(dirname "$(realpath "$0")")/vm-luks-vm" close "$name"', body)
+
+    def test_ht1_sets_it_for_luks_runs_only(self):
+        body = [b for g, b in self.blocks(HT1.read_text()) if g == "luks-vm"][0]
+        self.assertIn("if [[ -n $gpass && $VARIANT != img && $VARIANT != bs2 && $RKERN == 0 ]]; then", body)
+        for v in ("VM_LUKS_VM_IMAGE=$RESCUER_IMG", "VM_LUKS_VM_KEY=$rkey", "VM_LUKS_VM_PORT=$PORT",
+                  "VM_LUKS_VM_DIR=$R/luks-vm", 'VM_LUKS_VM_OPTS="${rfw[*]}"'):
+            self.assertIn(v, body)
+        kylin = [b for g, b in self.blocks(HT1.read_text()) if g == "kylin"][0]
+        self.assertIn("case $G in\nopenkylin*)", kylin)
+
+
+class KylinEtc(unittest.TestCase):
+    def setUp(self):
+        self.mp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.mp)
+        text = MOUNT.read_text()
+        self.fn = re.search(r"^kylin_etc_file\(\) \{\n.*?^\}\n", text, re.M | re.S).group(0)
+        self.dep = "ostree/deploy/openkylin/deploy/ad3f.1"
+        (self.mp / self.dep / "etc").mkdir(parents=True)
+        self.ovl = self.mp / "ostree/pkgs/ovl-ad3f.1/etc-ovl"
+        for l in ("etc-tmpupper", "etc-upper", "etc-lower"):
+            (self.ovl / l).mkdir(parents=True)
+
+    def find(self, f="fstab"):
+        r = subprocess.run([BASH, "-c", f"mp={self.mp}\n{self.fn}kylin_etc_file {self.dep} {f}"],
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout.strip()
+
+    def test_order(self):
+        self.assertEqual(self.find(), (1, ""))
+        (self.mp / self.dep / "etc/fstab").write_text("deploy\n")
+        self.assertEqual(self.find(), (0, f"{self.mp}/{self.dep}/etc/fstab"))
+        for l in ("etc-lower", "etc-upper", "etc-tmpupper"):
+            (self.ovl / l / "fstab").write_text(l)
+            self.assertEqual(self.find(), (0, f"{self.ovl}/{l}/fstab"))
+
+    @unittest.skipUnless(os.geteuid() == 0, "a whiteout is a character device: mknod needs root")
+    def test_whiteout(self):
+        (self.ovl / "etc-lower/fstab").write_text("x")
+        os.mknod(self.ovl / "etc-upper/fstab", 0o600 | 0o020000, os.makedev(0, 0))
+        self.assertEqual(self.find(), (1, ""))
+
+
+class KylinGrubOther(unittest.TestCase):
+    """ht1.sh's OSTREE_OTHER for openKylin, on a grub.cfg as grub-mkconfig
+    writes it with ostree's entries (and on a blscfg one), its paths moved
+    into the test's directory, grub-editenv stubbed."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+        kylin = [b for g, b in Blocks().blocks(HT1.read_text()) if g == "kylin"][0]
+        self.other = re.search(r"^OSTREE_OTHER='(.*?)'\n", kylin, re.M | re.S).group(1)
+        self.unset = re.search(r"^OSTREE_UNSET='(.*?)'\n", kylin, re.M).group(1)
+        for n in (0, 1):
+            (self.d / f"deploy/ad3f.{n}").mkdir(parents=True)
+        (self.d / "boot.0/openkylin/0c11").mkdir(parents=True)
+        (self.d / "boot.0/openkylin/0c11/0").symlink_to(self.d / "deploy/ad3f.1")
+        (self.d / "boot.0/openkylin/0c11/1").symlink_to(self.d / "deploy/ad3f.0")
+        (self.d / "bin").mkdir()
+        (self.d / "bin/grub-editenv").write_text(f'#!/bin/sh\necho "$@" >>"{self.d}/editenv"\n')
+        (self.d / "bin/grub-editenv").chmod(0o755)
+        (self.d / "entries").mkdir()
+
+    def run_other(self, cfg, booted="0"):
+        (self.d / "cmdline").write_text(f"BOOT_IMAGE=/x root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{booted} quiet\n")
+        (self.d / "grub.cfg").write_text(cfg)
+        script = (self.other.replace("/proc/cmdline", str(self.d / "cmdline"))
+                  .replace("/boot/grub/grub.cfg", str(self.d / "grub.cfg"))
+                  .replace("/boot/loader/entries", str(self.d / "entries")))
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{self.d}/bin:{os.environ['PATH']}"})
+        return r.returncode, r.stdout.strip(), r.stderr
+
+    def entry(self, n, title):
+        return (f"menuentry '{title}' --class gnu-linux $menuentry_id_option 'ostree-{n}-5b70' {{\n"
+                f"\tload_video\n\tinsmod ext2\n\tsearch --no-floppy --fs-uuid --set=root 1a2b\n"
+                f"\tlinux /ostree/openkylin-0c11/vmlinuz-7.0.0-4-generic root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{n - 1} quiet splash\n"
+                f"\tinitrd /ostree/openkylin-0c11/initramfs-7.0.0-4-generic.img\n}}\n")
+
+    def cfg(self):
+        return ("### BEGIN /etc/grub.d/00_header ###\nif [ -s $prefix/grubenv ]; then\n  load_env\nfi\n"
+                'if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\n   save_env next_entry\nfi\n'
+                "### BEGIN /etc/grub.d/15_ostree ###\n" + self.entry(1, "openkylin v3.0sp1 (ostree:0)")
+                + self.entry(2, "openkylin v3.0sp1 (ostree:1)")
+                + "submenu 'Advanced options' {\n\tmenuentry 'x' {\n\t\tlinux /v ostree=/elsewhere\n\t}\n}\n"
+                + "menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {\n\tfwsetup\n}\n")
+
+    def test_the_other_deployments_entry_by_place(self):
+        rc, out, err = self.run_other(self.cfg(), "0")
+        self.assertEqual((rc, out), (0, "1"), err)
+        self.assertEqual((self.d / "editenv").read_text(), "/boot/grub/grubenv set next_entry=1\n")
+        rc, out, err = self.run_other(self.cfg(), "1")
+        self.assertEqual((rc, out), (0, "0"), err)
+
+    def test_none_or_two_refused(self):
+        cfg = self.cfg().replace(f"ostree={self.d}/boot.0/openkylin/0c11/1 ", f"ostree={self.d}/boot.0/openkylin/0c11/0 ")
+        rc, _, err = self.run_other(cfg, "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("0 GRUB entries", err)
+        (self.d / "deploy/ad3f.2").mkdir()
+        (self.d / "boot.0/openkylin/0c11/2").symlink_to(self.d / "deploy/ad3f.2")
+        cfg = self.cfg() + self.entry(3, "third")
+        rc, _, err = self.run_other(cfg, "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("2 GRUB entries", err)
+        self.assertFalse((self.d / "editenv").exists())
+
+    def test_blscfg_fallback(self):
+        for n, dep in ((1, 0), (2, 1)):
+            (self.d / f"entries/ostree-{n}.conf").write_text(
+                f"title openkylin\nversion {n}\noptions root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{dep}\n")
+        rc, out, err = self.run_other("insmod blscfg\nblscfg\n", "0")
+        self.assertEqual((rc, out), (0, "ostree-2"), err)
+
+    def test_unset(self):
+        self.assertEqual(self.unset, "grub-editenv /boot/grub/grubenv unset next_entry")
+
+
+if __name__ == "__main__":
+    unittest.main()

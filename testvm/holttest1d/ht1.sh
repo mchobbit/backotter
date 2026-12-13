@@ -581,6 +581,23 @@ HT_BULK+=(rawpart-stage restored-same.tpm restored-same-vars.fd restored-setup-v
 HT_BULK+=('source-zbm-*-vars.fd' 'restored-zbm-*-vars.fd')   # (ZFSBootMenu's menu boots: zbm_menu_boot)
 HT_BULK+=(dst-booted.qcow2)   # (Tiny Hat's restored boots kept on an overlay: tinyhat_verify)
 [[ $VARIANT != bs2 ]] || HT_BULK+=(rescuer-vars.fd)   # (a resumed UEFI rescuer's NVRAM)
+# t2-only: luks-vm
+# A LUKS volume whose cipher this host's kernel lacks (the openkylin guest's
+# sm4-xts-plain64: the farm's Debian kernels have no SM4) is opened by
+# vm-mount in a helper VM, this run's rescuer image booted on an overlay of
+# its own (vm-luks-vm, in R/luks-vm), whose kernel has it, and the opened
+# volume comes back here as an nbd device: the backup's, verify's and the
+# restored journal's mounts then go on here as for any guest
+# (docs/design/openkylin.md "HoltTest guest").  The helper is up only while
+# such a mount is, never with another VM of the run's, so it takes the run's
+# SSH port.  vm-mount asks for it only where a volume's cipher is missing
+# here: every other guest's volumes open on this host as ever.  (A t2-only
+# block, which keys no HoltTest cell.)
+if [[ -n $gpass && $VARIANT != img && $VARIANT != bs2 && $RKERN == 0 ]]; then
+    export VM_LUKS_VM_IMAGE=$RESCUER_IMG VM_LUKS_VM_KEY=$rkey VM_LUKS_VM_PORT=$PORT VM_LUKS_VM_DIR=$R/luks-vm VM_LUKS_VM_OPTS="${rfw[*]}"
+    HT_BULK+=(luks-vm)
+fi
+# t2-only-end
 HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
@@ -2012,6 +2029,43 @@ done
 [ "$n" = 1 ] || { echo "$n BLS entries lead to a deployment other than the booted $b" >&2; exit 1; }
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest") boots Debian's GRUB:
+# grub-editenv and /boot/grub/grubenv, and a grub.cfg (ostree's, in
+# /boot/loader, linked from /boot/grub) made by grub-mkconfig, whose header
+# boots next_entry once and empties it.  OSTREE_OTHER there points next_entry
+# at the one top-level menu entry (by its place: 0 the first) whose linux
+# line's ostree= leads to a deployment other than the booted one; on a
+# grub.cfg with no such entry but blscfg, at the BLS entry (by its ID, as
+# Fedora's).  OSTREE_UNSET takes the emptied next_entry out again.  (A
+# t2-only block, which keys no HoltTest cell.)
+case $G in
+openkylin*)
+OSTREE_OTHER='b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")"); c=/boot/grub/grub.cfg; n=0; id=""; i=-1; in=0
+[ -f "$c" ] || { echo "no $c" >&2; exit 1; }
+while IFS= read -r l; do
+    case $l in
+    "menuentry "*) i=$((i + 1)); in=1; continue ;;
+    "submenu "*) i=$((i + 1)); in=0; continue ;;
+    "}"*) in=0; continue ;;
+    esac
+    [ "$in" = 1 ] || continue
+    o=$(printf "%s\n" "$l" | tr " \t" "\n\n" | sed -n "s/^ostree=//p" | head -n 1)
+    [ -n "$o" ] && [ "$(readlink -f "$o")" != "$b" ] && { id=$i; n=$((n + 1)); }
+done < "$c"
+if [ "$n" = 0 ] && grep -qw blscfg "$c"; then
+    for e in /boot/loader/entries/ostree-*.conf; do
+        [ -f "$e" ] || continue
+        o=$(sed -n "s/^options[ \t]*//p" "$e" | tr " " "\n" | sed -n "s/^ostree=//p")
+        [ -n "$o" ] && [ "$(readlink -f "$o")" != "$b" ] && { id=$(basename "$e" .conf); n=$((n + 1)); }
+    done
+fi
+[ "$n" = 1 ] || { echo "$n GRUB entries of $c lead to a deployment other than the booted $b" >&2; exit 1; }
+grub-editenv /boot/grub/grubenv set next_entry="$id" && echo "$id"'
+OSTREE_UNSET='grub-editenv /boot/grub/grubenv unset next_entry'
+;;
+esac
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,

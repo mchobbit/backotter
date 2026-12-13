@@ -1336,43 +1336,200 @@ alone through the source's NVRAM entry):
   partition stage's SM4 cipher step, which passes on the rescue under
   `af_alg_restrict` 1.
 
-### HoltTest guest (design, not built)
+### HoltTest guest
 
-An OS branch adds no farm guests; as for AlmaLinux ("HoltTest guest" in
-docs/design/alma.md) the user would have to allow one: an `openkylin` guest
-built on one farm host and kept there, never in the vm-store. Not
-implemented here: the bootstrap is NVMe throughout (the qemu script's disk,
-`TDEV=nvme0n1`, the `nvme0n1p3_crypt` name and the checks on it), so it is
-more than a small change.
+**The exception (user, 2026-12-13).** An OS branch adds no farm guests
+(docs/os-branches.md). As for AlmaLinux ("HoltTest guest" in
+docs/design/alma.md), the user allowed one: an `openkylin` guest for
+HoltTest1, built on ONE farm host and kept there, never put in the vm-store
+(no `vm-store publish`, no other host's copy). It is the installer's system
+as `openkylin-bootstrap.sh` leaves it, booted once.
 
-- **How it would be built.** `GUEST_OUT=DIR openkylin-bootstrap-qemu.sh
-  TEST_IMG ISO - WORK_DIR [PORT]`, DIR `~/backotter-work/vms/openkylin` on a
-  big host (TOOLS_DIR unused: `-`). The rehearsal's rescue boot and install,
-  then one `openkylin` boot without the drive, typed, with the layout
-  checks; no bs1-adopt (BackShot1 changes the system; HoltTest restores the
-  installer's). DIR gets the disk, `OVMF_VARS` and `luks-passphrase`, which
-  ht1.sh types (`type-luks-passphrase.py`, as for alma).
-- **The disk would be virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`, so
-  the mapping is `vda3_crypt` and crypttab says so): ht1.sh boots every
-  guest on virtio, and `MODULES=dep` builds the initramfs for the disk the
-  install saw, so an NVMe install has no `virtio_blk`. The serial on the
-  virtio device; the bootstrap's disk check must accept an empty `TRAN`.
-- **The firmware** vm-run's `--uefi --no-secure-boot` store, with
-  grub-install's "openkylin" entry first; 8 GiB of memory for argon2id's
-  1 GiB and the desktop.
-- **Size.** 96 GiB virtual (the root LV floor, above); about 20 GiB written
-  after the install. A `ram-sizes.tsv` row, estimated as alma's from the
-  first run: the SM4 data doesn't compress, so the repository and the
-  restored disk are near the 14-17 GiB of the root LV's files; a big host
-  only.
-- **vm-mount can't open it on the farm hosts as they are.** ht1.sh opens
-  the guest's container on the host (`vm-mount --key`, and the key-file
-  checks' `cryptsetup open --test-passphrase`). Chopin's Debian kernel
-  (7.2.12+deb13-amd64, checked 2026-12-13) has `CONFIG_CRYPTO_SM4_GENERIC`
-  not set and no sm4 module at all, so dm-crypt there can't map
-  `sm4-xts-plain64`. The guest needs either those steps done inside the
-  rescue (whose kernel has `sm4_generic`) or a host kernel with SM4: the
-  user's decision, and the first thing to settle before a HoltTest1 run.
+**How it is built.** `GUEST_OUT=DIR openkylin-bootstrap-qemu.sh TEST_IMG ISO
+WORK_DIR [PORT]`, DIR `~/backotter-work/vms/openkylin` on that host. It is
+the rehearsal's install (the same `openkylin-bootstrap.sh`, z.sh and
+scripts, the same serial checks), with these differences:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, GUEST_OUT's default;
+  NVMe is refused with GUEST_OUT): `/dev/vda`, partitions vda1 to vda3, so
+  10partition-efi's mapping is `vda3_crypt` and crypttab says so; serial
+  `BKOOKYTEST` on the virtio device, still 96 GiB. The installer sets
+  `MODULES=dep`, so an NVMe install's initramfs has no `virtio_blk`, and
+  ht1.sh boots every guest on virtio. `openkylin-bootstrap.sh` needed no
+  change: it finds the disk by its serial whatever its bus (a virtio disk's
+  `TRAN` is empty, not `usb`), and names its partitions and mapping as
+  10partition-efi does (`map_name`, `part`).
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35 (no SMM), with `OVMF_VARS_4M.fd`'s store, for every boot,
+  so grub-install's "openkylin" entry is made in the store ht1.sh boots the
+  guest from.
+- **The boots:** rescue and the install as in the rehearsal (8 GiB, the
+  stick, the disk and the fake mybig512); then `openkylin` with the disk
+  alone and the guest's 8 GiB (vm-run's `--memory 8192`: argon2id's 1 GiB
+  at the unlock, and UKUI), the passphrase typed, with the rehearsal's
+  checks of the installed system (layout, cipher, LVs and labels, mounts,
+  crypttab, no installer package, the user, no leak). No bs1-adopt, no
+  openkylin-drive or openkylin-nodrive boot: BackShot1 changes the system,
+  and HoltTest restores the installer's.
+
+When every check passes and systemd powered the guest off by itself, it
+reads the store back (virt-fw-vars, where installed: an entry for
+`\EFI\openkylin\grubx64.efi` on a partition, which is ht1.sh's
+`GV_ENTRY`). It then makes DIR as `DIR.part` and renames it. It refuses a
+DIR or `DIR.part` that exists, or a `TARGET_BUS` other than virtio, before
+it makes anything. DIR holds what ht1.sh reads of a guest's folder:
+
+| file | what |
+|---|---|
+| `openkylin.qcow2` | the installed disk after the clean power-off (`qemu-img convert`; ~30 GiB: the install's transient squashfs copy stays in the LUKS data) |
+| `uefi-vars.fd` | the store, with grub-install's "openkylin" entry |
+| `vm-run-options` | `--uefi --no-secure-boot --memory 8192` |
+| `id_ed25519`, `.pub` | root's login key (`authorized_keys` on DATA, `/data/root/.ssh`; `PermitRootLogin prohibit-password`) |
+| `luks-passphrase` | the volume's passphrase, as typed (24 lower-case letters and digits, no final newline) |
+
+ht1.sh types `luks-passphrase` on the keyboard through QEMU's monitor until
+SSH answers, and gives it to `vm-mount --key` and to load's `--key-file`.
+The guest keeps the host name `okytest` and the rehearsal's fixed host key.
+
+**SM4 on the farm hosts: a helper VM (user, 2026-12-13).** The farm hosts'
+kernels have no SM4 (Chopin's 7.2.12+deb13: `CONFIG_CRYPTO_SM4_GENERIC`
+not set, no sm4 module), so dm-crypt there can't map `sm4-xts-plain64`, and
+the host kernels stay as they are. ht1.sh's host-side opens of the guest's
+container are all vm-mount's (the backup's, verify's and the restored
+journal's mounts, each `--ro`; the key-file checks run in the guest). For
+those, vm-mount opens a volume whose cipher the host lacks in a helper VM
+whose kernel has it, and everything after the LUKS step (LVM, the mounts,
+the backup, fsmeta) runs on the host as for any guest:
+
+- `testvm/vm-luks-vm needs DEVICE` reads the header (`cryptsetup
+  luksDump`, which needs no cipher) and says which data-segment or keyslot
+  ciphers the host lacks: a base cipher (`sm4` of `sm4-xts-plain64`) in no
+  `name` line of `/proc/crypto` after `modprobe crypto-BASE`.
+- `vm-luks-vm open DEVICE KEYFILE ro|rw DIR` boots the run's rescuer
+  (`RESCUER_IMG`, rescuer-uefi's Ubuntu 26.04, through a qcow2 overlay in
+  DIR, 3 GiB) with DEVICE as a second virtio disk (read-only for ro),
+  opens it there with the passphrase (on ssh's stdin), serves the opened
+  volume with `vm-luks-nbd.py` (a small standard-library NBD server, run in
+  the helper's /run) on a unix socket, forwards that socket to the host
+  (`ssh -L`), and attaches it to a free `/dev/nbdN` with `qemu-nbd` under
+  vm-mount's nbd lock. `vm-luks-vm close DIR` undoes it (vm-umount's
+  `luksvm` state line, after the `nbd` line detached the device).
+- vm-mount asks for it only when `VM_LUKS_VM_IMAGE` is set and `needs`
+  says a cipher is missing; ht1.sh sets `VM_LUKS_VM_*` (the rescuer image,
+  its key, the run's SSH port, `R/luks-vm`) for a run with a LUKS
+  passphrase. Every other guest's volumes still open on the host, as
+  before: their ciphers are the host's. The helper is up only while one of
+  those mounts is, when no other VM of the run's is, so it takes the run's
+  port.
+- The code sits in `# t2-only: luks-vm` (vm-mount, vm-umount, ht1.sh) and
+  `# t2-only: kylin` blocks (below), whose globs match no variant: they
+  key no HoltTest cell. vm-luks-vm and vm-luks-nbd.py are no cell's
+  harness file. Tests: `testvm/test2/tests/test_vm_luks_vm.py`.
+
+**openKylin's tree in vm-mount and its rollback in ht1.sh** (`# t2-only:
+kylin` blocks):
+
+- vm-mount reads the default deployment's fstab through kylin's /etc
+  overlay (`ostree/pkgs/ovl-CSUM.N/etc-ovl`: etc-tmpupper, etc-upper,
+  etc-lower, then the deployment's etc; a whiteout hides the rest:
+  `kylin_etc_file`). The installer's fstab is in etc-lower; that order is
+  an assumption the first backup checks.
+- The physical root lacks fstab's `/data` (and `/backup`) mount points,
+  which load makes on the target; with `--ro` vm-mount makes them in a
+  throwaway dm snapshot of the root LV (its copy-on-write file deleted by
+  vm-umount), the root's own times put back, then mounts the root
+  read-only again.
+- vm-mount mounts fstab's `noauto` `/backup` (the backup LV) too, since
+  bko-holt dump backs it up by its mount hint (the user's decision,
+  "bko-holt support").
+- openKylin boots Debian's GRUB (`grub-editenv`, `/boot/grub/grubenv`, a
+  grub-mkconfig grub.cfg in /boot/loader whose header boots `next_entry`
+  once). ht1.sh's `OSTREE_OTHER` for a guest named `openkylin*` sets
+  `next_entry` to the top-level menu entry (by its place) whose `ostree=`
+  leads to the other deployment (on a `blscfg` grub.cfg with no such
+  entry: the BLS entry's ID), and `OSTREE_UNSET` takes `next_entry` out
+  again. ostree_source's grubenv sha256 lines still read
+  `/boot/grub2/grubenv`, which openKylin hasn't: that check is vacuous
+  there (fsmeta covers `/boot/grub/grubenv`).
+
+**Where.** ram-sizes.tsv's `openkylin` row is an estimate, D 64 M 9: a
+~30 GiB qcow2, a ~9 GiB repository and a ~20 GiB restored disk (SM4 data
+doesn't compress), the boots' overlays: a peak near 58 GiB, over every
+host's RAM-disk ceiling, so the run is a disk-mode one on `/bkoscratch`
+(`HT_RAM=0` under `cmp-run.sh --reserve 0 9`), which only the big hosts do
+(`holt_disk_mode`); MEM for the 8 GiB guest, as gnomeos51's. The guest is
+built where HoltTest1 will run it. The inputs are on Chopin:
+`/bkoscratch/rebuild-inputs/openkylin3sp1/` (the ISO;
+openkylin-bootstrap.sh checks its sha256) and
+`/bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img` (the
+rehearsal's rescue, whose kernel has SM4); on another host copy both to
+the same paths first. From Bigfoot, in this worktree:
+
+```
+H=$(testvm/pick-host --reserve 0 10 --class big --needs rescuer-uefi) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/openkylin-wt/ &&
+  ssh "$H" 'test ! -e ~/backotter-work/vms/openkylin && mkdir -p /bkoscratch/openkylin-wt/guest &&
+    cd ~/backotter-work && WEAR_TAG=openkylin:guest setsid -f ./cmp-run.sh --reserve 0 10 \
+      env GUEST_OUT=/home/m/backotter-work/vms/openkylin DISK_DIR=/bkoscratch/openkylin-wt/guest \
+      /home/m/backotter-work/openkylin-wt/testvm/realworld/openkylin-bootstrap-qemu.sh \
+      /bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img \
+      /bkoscratch/rebuild-inputs/openkylin3sp1/openKylin-Desktop-V3.0-SP1-20261110-x86_64.iso \
+      /bkoscratch/openkylin-wt/guest/w >/bkoscratch/openkylin-wt/guest-build.log 2>&1 </dev/null'
+```
+
+- `--reserve 0 10`: QEMU's 8 GiB in memory; nothing in the RAM disk: the
+  96 GiB disk (~30 GiB written), the 24 GiB fake mybig512 (~15 GiB) and the
+  work dir on `/bkoscratch`. cmp-run.sh runs from `~/backotter-work`, so
+  every path is absolute, and the script's variables go through `env`.
+- It ends with `PASS` (the folder made), or `FAILED:` and the checks. On a
+  PASS remove `/bkoscratch/openkylin-wt/guest`; on a failure move it to
+  `/bkoscratch/openkylin-wt/fail-guest-N`.
+- PORT is the rehearsal's 3016 unless given, so one build or rehearsal per
+  host at a time. The install needs a route to openKylin's archive (the
+  bootstrap's openssh-server).
+
+**bko-holt.** openKylin's support is on this branch only, so the run needs
+this branch's build (`HT_HOLT`):
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/openkylin-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:oky1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/openkylin-holt \
+    HOLT_SRC=/home/m/backotter-work/openkylin-wt/holt HOLT_OUT=/bkoscratch/openkylin-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/openkylin-wt/holt-logs /home/m/backotter-work/openkylin-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/openkylin-holt'
+```
+
+**The run**, all four phases, on the host that has the guest (`HT_PORT` a
+free by-hand port from 2690 to 2699, `oky1` the run's name):
+
+```
+H=$(testvm/pick-host --reserve 0 9 --guest openkylin --class big --needs rescuer-uefi) &&
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:oky1:openkylin HT_PORT=2695 HT_RAM=0 \
+    HT_HOLT=/bkoscratch/openkylin-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 0 9 sudo -E /home/m/backotter-work/openkylin-wt/testvm/holttest1d/ht1.sh openkylin oky1 \
+    >/bkoscratch/openkylin-wt/ht1-oky1.log 2>&1 </dev/null'
+```
+
+The records end up in `/bkoscratch/holttest1d/oky1/openkylin/`
+(`report.txt`, whose last line is `RESULT:`; `logs/fsjudge.txt`;
+`logs/judge.txt`; the helper's `luks-vm/*/serial.log` while it runs). Like
+any by-hand ht1.sh run it writes a HoltTest1 row to that host's Test2
+ledger; no Test2 cell exists for the guest.
+
+**What to watch** (none of it run yet):
+
+- The helper's kernel: rescuer-uefi's Ubuntu 26.04 kernel must have SM4
+  (`crypto-sm4`) and a cryptsetup that opens the keyslot (the stick's 2.8.7
+  falls back to dm-crypt when AF_ALG refuses); bko-holt load's luksFormat
+  runs on the same rescuer. The helper needs python3. Its failure shows
+  as vm-mount's "could not unlock ... in the helper VM", with the
+  helper's console tail.
+- `/run/ostree-booted` on the guest: ht1.sh's ostree baseline (both
+  deployments booted, by `next_entry`) runs only if it exists (the
+  rehearsal prints whether it does); without it the guest is a plain one.
+- kylin's etc overlay order (above), and the `/data` mount point made in
+  the snapshot: the backup's fstab and the fsmeta of `/` show them.
+- The guest's ~30 GiB qcow2 sits in the host's `~/backotter-work/vms`.
 
 ## Rehearsal (QEMU, on a KVM host)
 

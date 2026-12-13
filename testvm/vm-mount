@@ -471,6 +471,30 @@ open_luks() {
         [[ $(blkid -s TYPE -o value "$p" || true) == crypto_LUKS ]] || continue
         [[ -n $key ]] || { echo "vm-mount: $p is LUKS-encrypted; skipped (no --key)" >&2; continue; }
         name=vm-mount-$$-${p##*/}
+# t2-only: luks-vm
+        # A volume whose cipher this host's kernel lacks (the openkylin
+        # guest's sm4-xts-plain64: the farm's Debian kernels have no SM4) is
+        # opened in a helper VM, when the caller names one (VM_LUKS_VM_IMAGE:
+        # ht1.sh's rescuer), and is the helper's export here, on an nbd device
+        # of its own (vm-luks-vm; docs/design/openkylin.md "HoltTest guest").
+        # Every other volume opens here as ever.  (A t2-only block, which
+        # keys no HoltTest cell: it does nothing where the host has the
+        # cipher.)
+        if [[ -n ${VM_LUKS_VM_IMAGE:-} && -z $snapcore ]]; then
+            luksvm=$(dirname "$(realpath "$0")")/vm-luks-vm
+            if miss=$("$luksvm" needs "$p" 2>/dev/null); then
+                lkdir=${VM_LUKS_VM_DIR:-${TMPDIR:-/var/tmp}/vm-luks-vm}/${p##*/}-$$
+                echo "luksvm $lkdir" >>"$state"
+                echo "vm-mount: $p's cipher ($miss) isn't this host kernel's: opened in a helper VM (vm-luks-vm, $lkdir)" >&2
+                lknbd=$("$luksvm" open "$p" "$key" "$([[ $ro == yes ]] && echo ro || echo rw)" "$lkdir") ||
+                    { undo; die "could not unlock $p with $key in the helper VM"; }
+                echo "nbd $lknbd" >>"$state"
+                udevadm settle || true
+                parts+=("$lknbd")
+                continue
+            fi
+        fi
+# t2-only-end
         if [[ -n $snapcore ]]; then
             snapcore_key | cryptsetup open $([[ $ro == yes ]] && echo --readonly) --key-file - "$p" "$name" ||
                 { undo; die "could not unlock $p with the recovery key in $key"; }
@@ -832,12 +856,42 @@ fstab_line() { awk -v t="$2" '!/^[[:space:]]*(#|$)/ && $2 == t { print $1, $3, $
 # Called with PARTITION mounted at MP at its top level; on success sets
 # ostree_dep and fstab_file, and leaves the physical root mounted at MP.
 ostree_dep=""
+# t2-only: kylin
+# kylin_etc_file DEPLOY FILE: openKylin's /etc/FILE for the deployment DEPLOY
+# (a path from MP, ostree/deploy/STATEROOT/deploy/CSUM.N), through kylin's
+# overlay dirs ostree/pkgs/ovl-CSUM.N/etc-ovl, topmost first: etc-tmpupper
+# (the running system's upper), etc-upper, etc-lower (the installer's
+# writes: its fstab), then the deployment's own etc.  A whiteout (a
+# character device) on the way hides the rest.  Prints the file's path;
+# exit 1 if there is none.  (That order is docs/design/openkylin.md's
+# assumption, which HoltTest1's backup of the openkylin guest checks.)
+kylin_etc_file() {
+    local o=$mp/ostree/pkgs/ovl-${1##*/}/etc-ovl l
+    for l in "$o/etc-tmpupper" "$o/etc-upper" "$o/etc-lower" "$mp/$1/etc"; do
+        [[ -c $l/$2 ]] && return 1
+        [[ -f $l/$2 ]] && { echo "$l/$2"; return 0; }
+    done
+    return 1
+}
+# t2-only-end
 mount_ostree() {
     local p=$1 type=$2 cands cand phys="" sub sub2 line spec bdev booted=no
     cands=$(compgen -G "$mp/ostree/deploy/*/deploy/*/etc/fstab" || true)
     if [[ -z $cands && $type == btrfs ]]; then
         cands=$(compgen -G "$mp/*/ostree/deploy/*/deploy/*/etc/fstab" || true)
     fi
+# t2-only: kylin
+    # openKylin (docs/design/openkylin.md "HoltTest guest"): kylin's overlays
+    # over each deployment's /etc (ostree/pkgs/ovl-DEPLOY/etc-ovl) hold the
+    # installer's fstab, not the deployment's etc: the fstab files are the
+    # overlays' (kylin_etc_file).  (A t2-only block, which keys no HoltTest
+    # cell: no other system has ostree/pkgs/ovl-*/etc-ovl.)
+    if compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        cands=$(for d in $(compgen -G "$mp/ostree/deploy/*/deploy/*" || true); do
+                    kylin_etc_file "${d#"$mp"/}" fstab || true
+                done)
+    fi
+# t2-only-end
     [[ -n $cands ]] || return 1
     cand=$(head -n 1 <<<"$cands")
     if [[ $cand != "$mp"/ostree/* ]]; then phys=${cand#"$mp"/}; phys=${phys%%/*}; fi
@@ -860,6 +914,14 @@ mount_ostree() {
     [[ $booted == no ]] || umount "$mp/boot"
     [[ -n $ostree_dep ]] || { undo; die "ostree: no default deployment among the $(wc -l <<<"$cands") on $p"; }
     fstab_file=$mp/$ostree_dep/etc/fstab
+# t2-only: kylin
+    # openKylin: the default deployment's fstab as its overlays show it.
+    if compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+        fstab_file=$(kylin_etc_file "$ostree_dep" fstab) ||
+            { undo; die "ostree: no fstab in kylin's overlays of $ostree_dep, nor in its etc"; }
+        echo "vm-mount: openKylin: the default deployment's fstab is ${fstab_file#"$mp"/}" >&2
+    fi
+# t2-only-end
     [[ -f $fstab_file ]] || { undo; die "ostree: the default deployment $ostree_dep has no etc/fstab"; }
     # The default deployment's / may name another subvolume than the first's.
     sub2=$(fstab_line "$fstab_file" / | awk '{ print $3 }' | subvol_opts)
@@ -1595,6 +1657,35 @@ fi
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
 # config.scm that no crypttab records and open_luks doesn't give: guix15-luks).
 root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_file" 2>/dev/null || true)
+# t2-only: kylin
+# openKylin (docs/design/openkylin.md "HoltTest guest"): its fstab mounts
+# /data (and /backup, below) on the running deployment's root, and the tree
+# here is the physical root's (load's and bko-holt dump's).  A mount point
+# the physical root lacks (one level down: /data, /backup) is made here, as
+# load makes it on the target: with --ro in a throwaway snapshot of the
+# root's device (as a Tiny Hat XFS's log replay), the root's own times put
+# back, then the root mounted read-only again.  (A t2-only block, which keys
+# no HoltTest cell: only an ostree root with kylin's overlay dirs.)
+kylin=""
+if [[ -n $ostree_dep ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
+    kylin=yes
+    kmiss=$(awk '!/^[[:space:]]*(#|$)/ && $2 ~ /^\/[^\/]+$/ && $3 != "swap" && ($1 !~ /^\// || $1 ~ /^\/dev\//) &&
+                 (("," $4 ",") !~ /,noauto,/ || $2 == "/backup") { print $2 }' "$fstab_file" |
+            while read -r t; do [[ -d $mp$t ]] || echo "$t"; done)
+    if [[ -n $kmiss ]]; then
+        echo "vm-mount: openKylin: the physical root has no ${kmiss//$'\n'/ }: made here, as load makes them" >&2
+        if [[ $ro == yes ]]; then
+            umount "$mp"
+            kcow=$(xfs_replay_snapshot "$root") || { undo; die "openKylin: no snapshot of $root to make ${kmiss//$'\n'/ } in"; }
+            mount "$kcow" "$mp" || { undo; die "openKylin: could not mount the snapshot of $root"; }
+        fi
+        read -r ka km < <(stat -c '%X %Y' "$mp")
+        for t in $kmiss; do mkdir -m 755 "$mp$t"; done
+        touch -a -d "@$ka" "$mp"; touch -m -d "@$km" "$mp"
+        [[ $ro == no ]] || mount -o remount,ro "$mp" || { undo; die "openKylin: could not mount the snapshot of $root read-only again"; }
+    fi
+fi
+# t2-only-end
 while read -r spec target type options; do
     [[ $target == / || $type == swap || $target != /* || ,$options, == *,noauto,* ]] && continue
     if [[ -n $legacy_root && $type == zfs ]]; then
@@ -1612,6 +1703,22 @@ while read -r spec target type options; do
     mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")"
 done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file" |
     awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+# t2-only: kylin
+# openKylin's /backup (kylin's backup tool's LV), fstab's noauto: bko-holt
+# dump backs it up at /backup by a mount hint (holt/src/report/sources.rs,
+# kylin_backup; the user's decision, 2026-12-13), and load mounts it for the
+# restore, so it is in the tree here too.
+if [[ -n $kylin ]]; then
+    read -r kspec _ < <(awk '!/^[[:space:]]*(#|$)/ && $2 == "/backup" && ("," $4 ",") ~ /,noauto,/ { print $1, $3; exit }' "$fstab_file") || kspec=""
+    if [[ -n $kspec ]]; then
+        if kdev=$(resolve "$kspec"); then
+            mount_fs "$kdev" "$mp/backup" ""
+        else
+            echo "vm-mount: openKylin: skipping /backup: $kspec is not on this image" >&2
+        fi
+    fi
+fi
+# t2-only-end
 
 # TrueNAS (docs/design/truenas.md): what its middleware and a backup of the
 # running system mount besides fstab's, where bko-holt dump's backup sources

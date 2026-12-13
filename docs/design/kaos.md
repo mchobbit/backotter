@@ -474,6 +474,11 @@ of 762 fields, 10 ignored (usage counters, XFS's allocated-inode count, the
 rebuilt initrd's size, the dumps' times). The user approved this restore
 output on 2026-12-12. Records: cinqcent `/bkoscratch/holttest1d/kaos1`.
 
+kaos1's boot-state check compared nothing ("boot state as the source's ()"):
+dinit's `rcboot.sh` makes `/run/systemd/system`, so ht1.sh's `BOOTSTATE`
+asked a `systemctl` that KaOS doesn't have, on both sides. Fixed 2026-12-13:
+systemd must be PID 1, and KaOS gets the dinit branch. A rerun is pending.
+
 ## Disk and network drivers (2026-12-13)
 
 Found by tracing the x13 run on paper, before it ran. After package_removal

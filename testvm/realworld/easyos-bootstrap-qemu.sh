@@ -92,7 +92,7 @@ TDEV=nvme0n1 SIZE=32G           # the target disk
 WKG_UUID=0be90b8b-f199-4087-a35e-8c30e52b6bf4
 E=/mnt/${TDEV}p2/easyos         # the working folder, as EasyOS has it mounted
 LIMIT=${PROMPT_LIMIT:-240}
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as a100.conf's
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/easyos
 KD=$B/backshot1/keys

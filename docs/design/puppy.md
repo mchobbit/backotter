@@ -195,7 +195,7 @@ to `backshot1/keys/`. Boot the laptop from the rescue stick, with the wired
 network up, then run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/puppy/puppy-bootstrap.sh <NVMe serial> \
     /mnt/bs1-backup/backshot1/puppy/TrixiePup64-Wayland-2606-261203.iso \
     /mnt/bs1-backup/backshot1/keys <host>

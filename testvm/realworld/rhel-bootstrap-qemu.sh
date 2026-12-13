@@ -98,7 +98,7 @@ OVMF=/usr/share/OVMF
 SERIAL=BKORHELTEST HOST=rheltest
 TDEV=nvme0n1 SIZE=128G           # the target disk
 INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-5400}
-BIG=mybig512 BIG_SERIAL=BKOMYBIG512 BIG_GIB=16   # bs1.conf's BACKUP_LABEL, as a100.conf's
+BIG=mybig512 BIG_SERIAL=BKOMYBIG512 BIG_GIB=16   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the rescue has it, as backshot1's $DRIVE
 P=$B/backshot1/rhel
 KD=$B/backshot1/keys

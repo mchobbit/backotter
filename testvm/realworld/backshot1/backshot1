@@ -84,18 +84,24 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
     esac
     if [[ -n $renamed ]]; then
         echo "backshot1: ${conf##*/} is $renamed now (the machine was renamed): using it" >&2
+        [[ $renamed != a100.conf ]] ||
+            echo "backshot1: its drive and repository changed too: the rescue stick's partition bs1-a100 and a network repository, not mybig512 (for mybig512's runs: README.md, \"mybig512's runs\")" >&2
         conf=$here/$renamed
         export BS1_CONF=$conf
     fi
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_REPO TESTBED_READY
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
 [[ ${INTERNAL_SERIAL:-} =~ ^[A-Za-z0-9._+-]+$ ]] || die "$conf's INTERNAL_SERIAL isn't a plain serial number: \"${INTERNAL_SERIAL:-}\""
 : "${BACKUP_LABEL:=}"
+# The Linux lane's drive, by its file system (DRIVE); xfs, mybig512's, for the
+# confs that don't say.
+: "${BACKUP_FSTYPE:=xfs}"
+case $BACKUP_FSTYPE in xfs|ext4) ;; *) die "$conf's BACKUP_FSTYPE is xfs or ext4, not \"$BACKUP_FSTYPE\"" ;; esac
 # The FreeBSD lane: its own drive (UFS, /dev/ufs/BACKUP_LABEL), the FreeBSD
 # stick (mdo for sudo, the marker at /.disk), bash from pkg or the tool root.
 BSD=
@@ -269,11 +275,11 @@ esac
 # (openSUSE Aeon and MicroOS: /mnt is on the read-only root; "mkdir: cannot
 # create directory '/mnt/bs1-backup': Read-only file system", 2026-11-23).
 # No single quote in it: run_on_drive passes it to the stick inside a pair.
-# The Linux lane's drive is XFS, and mounted as XFS by name: BusyBox's
-# mount (EasyOS) guesses a type from the partition's first bytes, and the
-# A100's drive, a hybrid ISO whose fourth partition is mybig512's XFS, came
-# up as iso9660, read-only, with the ISO's files (2026-12-12).
-DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q xfs 2>/dev/null; mount -t xfs LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# Mounted as BACKUP_FSTYPE by name: BusyBox's mount (EasyOS) guesses a type
+# from the partition's first bytes, and the A100's drive, a hybrid ISO whose
+# fourth partition was mybig512's XFS, came up as iso9660, read-only, with the
+# ISO's files (2026-12-12).
+DRIVE="d=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted

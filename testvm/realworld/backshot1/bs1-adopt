@@ -2,7 +2,7 @@
 # BackShot1: make a fresh install on a testbed ready.  Once per install, as
 # root, on the machine, from the backup drive:
 #
-#   sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt
 #
 # Sets the hostname, lets the controller's key log in as root, and installs the
 # fixed host key, so the controller sees one identity on every install and on the
@@ -29,7 +29,7 @@
 # passphrase in keys/disk-passphrase on this drive, falling back to the prompt
 # when the drive isn't there (bs1-luks; TESTBED ONLY).  BS1_LUKS=no skips that;
 #
-#   sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt --luks-off
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --luks-off
 #
 # undoes it, and does nothing else.
 #
@@ -37,7 +37,7 @@
 # sleep.conf drop-in of BackShot1's own (no_sleep, below), under systemd or
 # elogind;
 #
-#   sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt --sleep-on
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --sleep-on
 #
 # removes it, and does nothing else.
 
@@ -895,12 +895,14 @@ install_tools() {
     # findmnt, lsblk or sfdisk.  Alpine's names; Chimera has no BusyBox, and
     # an apk on Gentoo is a tool, not its package manager.
     if [[ $distro != chimera && $distro != gentoo ]] && command -v apk >/dev/null; then apk_add coreutils findmnt lsblk blkid sfdisk mount umount util-linux-misc; fi
-    # Alpine's kernel doesn't load xfs by itself when BusyBox mount asks for
-    # it: the drive's mount (backshot1's DRIVE, bs1-to-stick, the restored
-    # system's verify) needs it loaded, so load it now and at every boot.
+    # Alpine's kernel doesn't load the drive's file system (bs1.conf's
+    # BACKUP_FSTYPE, xfs or ext4) by itself when BusyBox mount asks for it: the
+    # drive's mount (backshot1's DRIVE, bs1-to-stick, the restored system's
+    # verify) needs it loaded, so load it now and at every boot.
     if [[ $distro == alpine ]]; then
-        modprobe xfs
-        grep -qx xfs /etc/modules 2>/dev/null || echo xfs >>/etc/modules
+        local fs=${BACKUP_FSTYPE:-xfs}
+        modprobe "$fs"
+        grep -qx "$fs" /etc/modules 2>/dev/null || echo "$fs" >>/etc/modules
     fi
     # Chimera's python package gives the python3 command; it has no python3 package.
     command -v python3 >/dev/null || pkg_install python3 python3 python3 python python3 python3 python python dev-lang/python python3 python3 python3

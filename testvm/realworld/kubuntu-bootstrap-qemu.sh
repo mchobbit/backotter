@@ -108,7 +108,7 @@ if [[ -n $GUEST ]]; then
         { echo "kubuntu-bootstrap-qemu: KUBUNTU_GUEST needs KUBUNTU_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
     HOST=$GUEST TDEV=vda SIZE=32G
 fi
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as a100.conf's
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/kubuntu
 KD=$B/backshot1/keys

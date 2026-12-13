@@ -260,7 +260,7 @@ beside the existing `keys/` (with `disk-passphrase`). Boot the A100 from the
 rescue system (one BackOtter disk plugged in) and run, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/lubuntu/lubuntu-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/lubuntu/lubuntu-26.04.1-desktop-amd64.iso \
     /mnt/bs1-backup/backshot1/keys a100

@@ -517,7 +517,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "a100.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm nobara drive", "vm nobara-drive drive", "vm nobara-nodrive\n",

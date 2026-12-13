@@ -31,8 +31,9 @@
 # drive).
 #
 # Takes no secrets on its command line or in its environment.  The backup
-# drive is LABEL=mybig512, wherever it is mounted (/mnt/bs1-backup, as
-# backshot1's $DRIVE does, when nothing has it).  Its backshot1/keys/ gives
+# drive is LABEL=mybig512 (an XFS), or BACKUP_LABEL and BACKUP_FSTYPE in the
+# environment, wherever it is mounted (/mnt/bs1-backup, as backshot1's $DRIVE
+# does, when nothing has it).  Its backshot1/keys/ gives
 # the volume's passphrase (disk-passphrase: no final newline, printable
 # ASCII, since it is typed at the first boot), root's authorized_keys and
 # the fixed host key ssh_host_ed25519_key{,.pub}.  The passphrase is read
@@ -105,7 +106,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
 
 USAGE="usage: gentoo-bootstrap.sh [--detach] [--init systemd|openrc] [--layout luks-esp|btrfs] [--inputs DIR] SERIAL [HOSTNAME]"
-BACKUP_LABEL=mybig512
+BACKUP_LABEL=${BACKUP_LABEL:-mybig512} BACKUP_FSTYPE=${BACKUP_FSTYPE:-xfs}
 # make-bootstrap.sh's GENTOO_STAGE3, the systemd one (test2's
 # test_gentoo_bootstrap.py checks that they agree).
 STAGE3=stage3-amd64-systemd-20261108T170107Z.tar.xz
@@ -328,8 +329,8 @@ getent ahosts distfiles.gentoo.org >/dev/null || die "distfiles.gentoo.org doesn
 drive=$({ findmnt -nro TARGET -S "LABEL=$BACKUP_LABEL" || true; } | awk 'NR == 1')
 if [[ -z $drive ]]; then
     mkdir -p /mnt/bs1-backup
-    modprobe -q xfs 2>/dev/null || true
-    mount "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
+    modprobe -q "$BACKUP_FSTYPE" 2>/dev/null || true
+    mount -t "$BACKUP_FSTYPE" "LABEL=$BACKUP_LABEL" /mnt/bs1-backup || die "can't mount LABEL=$BACKUP_LABEL"
     drive=/mnt/bs1-backup
 fi
 KEYS=$drive/backshot1/keys

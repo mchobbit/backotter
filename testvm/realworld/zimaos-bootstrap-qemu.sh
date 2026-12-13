@@ -90,7 +90,7 @@ SYSTEM1=a3ec664e-32ce-4665-95ea-7ae90ce9aa20    # casaos-system1's: the decoy's
 # Where p4, p5 and p6 start, in MiB (1 MiB, then 128M, 24M, 6144M, 24M,
 # 6144M, sgdisk -a 2048): the old disk's stale ext4 goes there.
 STALE_MIB=(6297 6321 12465)
-BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as a100.conf's
+BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/zimaos
 KD=$B/backshot1/keys

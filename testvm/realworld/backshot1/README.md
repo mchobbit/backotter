@@ -4,8 +4,8 @@ A bare-metal backup and restore of a real laptop, driven over SSH by a Claude
 session.  The person's only jobs are booting the rescue stick and clicking Done.
 
 The machine is one of three testbeds, named by a conf ("Testbeds" below): the
-A100 by default, on its one NVMe disk, backing up to a USB drive labelled
-`mybig512`.  Everything acts on the disk with the conf's serial number, never on
+A100 by default, on its one NVMe disk, backing up to a drive named by its label
+(`mybig512`, below, is the one the A100 had until 2026-12-13).  Everything acts on the disk with the conf's serial number, never on
 a `/dev` name.
 
 It handles any Linux `bko-holt` supports, on any stack of partitions, LUKS, LVM,
@@ -28,21 +28,26 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 
 ## Testbeds
 
-| conf | machine | internal disk | onboard MAC | backups | ready |
+| conf | machine | internal disk | onboard MAC | backup drive | cleared for wiping |
 |---|---|---|---|---|---|
-| `a100.conf` (default), `a100-bsd.conf` (FreeBSD lane) | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `mybig512` (the FreeBSD lane: its own drive) | yes |
-| `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` (from our records, not read again) | `84:a9:38:9f:66:52` (the same) | Bigfoot's REST server, the rest on its own rescue stick (`bs1-x13`) | **no** |
-| `choubox.conf` | GMKtec NucBox G3 Pro | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | the same (`bs1-choubox`) | **no** |
+| `a100.conf` (default) | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
+| `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
+| `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
+| `choubox.conf` | GMKtec NucBox G3 Pro | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-choubox` | **no** |
 
 `BS1_CONF=x13 backshot1 ...` names one (or a conf's path).  Two USB Ethernet
 adapters move between them, so the driver looks for those MACs on each.
 
-- **Not ready** is `TESTBED_READY=no`, or an empty `BACKUP_LABEL`: only
-  `find-rescue` and `wait-host` run.  For x13 and choubox the stick's extra
-  partition isn't made yet and the user hasn't cleared the machine for wiping
-  (choubox is still a farm host with the user's data on it).  They also need
-  the scripts for `BACKUP_REPO`: without `bs1-rustic` beside the driver, a
-  conf that sets it is refused.
+- **The drive** is partition 4 (ext4) of the machine's own rescue stick:
+  `keys/`, the conf, the tools and `runs/`, which unlocking LUKS at boot and
+  the restore need locally.  The repositories go to Bigfoot's REST server
+  (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
+  `xfs` (the default), and it is mounted as that by name.
+- **Refused**: a conf with `BACKUP_REPO` while the scripts here have no
+  network repositories (no `bs1-rustic` beside the driver), which is all
+  three Linux confs until then; and one with `TESTBED_READY=no` or an empty
+  `BACKUP_LABEL`: choubox is still a farm host with the user's data on it.
+  `find-rescue` and `wait-host` always run.
 - **Which machine** answers is checked by its internal disk's serial before
   every step that changes it or the drive, or reboots it.  Every testbed and
   stick presents the one host key, still pinned as `bs1-thinkpad` (a new
@@ -66,6 +71,20 @@ back.  So a conf's `FORMER_NAMES` are names it may still have: the driver tries
 phase 1 backs the machine up under either; and `verify` wants the name the
 backup had.  Where both the X13 and the A100 are up as `thinkpad`, avahi calls
 one `thinkpad-2.local`: give its address in `BS1_HOST`.
+
+**mybig512's runs.**  Until 2026-12-13 the A100's drive was `mybig512`, XFS,
+with each run's repository on it, and `a100.conf` (so `thinkpad.conf` too) no
+longer means it.  For those runs (`list`, `verify`, `to-stick`, `phase2`,
+`cycle`), plug it in and name a conf of your own, kept outside the repo:
+
+    cd testvm/realworld/backshot1
+    sed -e 's/^BACKUP_LABEL=.*/BACKUP_LABEL=mybig512/' -e 's/^BACKUP_FSTYPE=.*/BACKUP_FSTYPE=xfs/' \
+        -e '/^BACKUP_REPO=/d' a100.conf >~/backotter-work/a100-mybig512.conf
+    BS1_CONF=~/backotter-work/a100-mybig512.conf ./backshot1 list
+
+`mybig512` is a rescue disk as well, so unplug the A100's own stick
+meanwhile: `to-stick` refuses two.  Install commands in docs/ that read an
+ISO from `/mnt/bs1-backup` need it copied to the new drive first.
 
 ## Before a run
 
@@ -94,7 +113,7 @@ one `thinkpad-2.local`: give its address in `BS1_HOST`.
   `to-stick` checks first (below).
 - After each OS install, once, on the testbed, from the backup drive:
 
-      sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt
+      sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt
 
   (`sh`, because Alpine has no bash until this installs it, and as root without
   the `sudo` on systems that have none.)  It sets the hostname, installs the
@@ -779,9 +798,10 @@ Then `backshot1 to-stick` (it works from Void's live ISO as well: plain
 `reboot`, the live system's efibootmgr), and on the stick, detached, since
 it takes a while (two DKMS builds of zfs, ~1.5 GB of packages):
 
-    sudo bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL a100
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL a100
 
-(or from a copy in the stick's `/tmp`: it finds LABEL=mybig512 and mounts it
+(or from a copy in the stick's `/tmp`: it finds that drive, by default LABEL=mybig512, and mounts it
 at `/mnt/bs1-backup` itself).  It refuses a SERIAL that isn't exactly one
 NVMe disk with a `/dev/disk/by-id/nvme-*_SERIAL` link, or the disk the
 drive is on.  Wait for `/run/bko-void-zbm/exit` (a dropped SSH connection
@@ -865,7 +885,8 @@ wired network: the tree, the binary packages and the few source builds'
 distfiles are Gentoo's live ones, as the guest's are, since the binhost
 follows the live tree):
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 a100
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
 drive's or the stick's disk; a stick booted without UEFI or with Secure
@@ -892,7 +913,7 @@ still leaves the earlier system's entries to the next run to delete.
 in `keys/disk-passphrase`, on the US layout (no keymap is set: on the
 A100's French keyboard, type where the US keys would be).  Then `backshot1
 wait-host`, `adopt` (family S: crypttab's key field the drive's key, a
-dracut drop-in, the initramfs remade), reboot with `mybig512` plugged in
+dracut drop-in, the initramfs remade), reboot with the drive plugged in
 and nothing typed, `unlock` (it must say `drive`), `preflight`, `phase1`
 (it prints `RUN=NAME`) and `cycle NAME 1 --erase-serial S7XMNF0Y787118`.
 Root's password is locked (`*`): the way in is SSH by key.
@@ -968,7 +989,8 @@ Staged as above, from the Mac's checkout:
 
 Then on the stick:
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 a100
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 a100
 
 Wait for `/run/bko-gentoo/exit` as above.  Then reboot (the `gentoo`
 entry is first), `backshot1 wait-host`, `stage`, `adopt`, `preflight`,
@@ -1979,7 +2001,7 @@ remakes the initramfs from them, and the restored system unlocks itself too
 initrd the backed-up ESP has, which already has them; on AerynOS the
 backed-up ESP's boot entries carry family B's command line, and its
 `cmdline.d` file comes back with `/etc` for the next `moss boot sync`).  The drive may be
-ext4 or xfs (the A100's `mybig512` is xfs).
+ext4 or xfs (`mybig512` is xfs; the sticks' partitions are ext4).
 How depends on what opens the volume:
 
 | Family | Who | How |

@@ -471,7 +471,7 @@ Copy these to mybig512's XFS (`LABEL=mybig512`):
 On the rescue system, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/alma/alma-bootstrap.sh S7XMNF0Y787118 \
   /mnt/bs1-backup/backshot1/alma/AlmaLinux-10.3-x86_64-dvd.iso /mnt/bs1-backup/backshot1/keys a100
 ```

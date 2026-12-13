@@ -405,7 +405,7 @@ Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
 keys in `backshot1/keys/`. Boot the rescue stick, then run as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
 bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso \
     /mnt/bs1-backup/backshot1/keys a100

@@ -82,7 +82,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "limine_conf_text", "limine_rd_luks", "limine_conf_py", "userkf5_py", "settings_exec", "yaml_get", "yaml_list",
              "yaml_mentions", "mount_conf_options", "locale_gen_rewrite", "locale_conf_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "hosts_text", "used_gfx_removals", "disk_modules", "image_kernels",
-             "builtin_module", "initramfs_lacks", "dinit_service", "sshd_option", "inside", "stale_entries"]
+             "builtin_module", "has_module", "disk_need", "net_modules", "net_check", "initramfs_lacks", "dinit_service", "sshd_option", "inside", "stale_entries"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -670,6 +670,111 @@ class Hardware(Base):
         self.assertEqual(self.out(f"disk_modules {t}/block/nvme0n1/device").split(), ["nvme"])
 
 
+class Drivers(Base):
+    """The disk's and the network's drivers, by the stick's sysfs, against
+    the installed kernel's modules directory.  The sysfs is x13's (2026-12-13):
+    an NVMe disk behind a PCIe root port, whose driver pcieport is the
+    built-in module pcieportdrv, in no modules.builtin; a USB cdc_ncm NIC."""
+
+    BUILTIN = "kernel/drivers/nvme/host/nvme.ko\nkernel/drivers/nvme/host/nvme-core.ko\n"
+
+    def tmp(self, prefix):
+        t = Path(tempfile.mkdtemp(prefix=prefix))
+        self.addCleanup(shutil.rmtree, t, True)
+        return t
+
+    def bind(self, t, dev, module, bus="pci"):
+        (t / "module" / module).mkdir(parents=True, exist_ok=True)
+        drv = t / "bus" / bus / "drivers" / module
+        if not drv.exists():
+            drv.mkdir(parents=True)
+            os.symlink(t / "module" / module, drv / "module")
+        dev.mkdir(parents=True, exist_ok=True)
+        os.symlink(drv, dev / "driver")
+        os.symlink(t / "bus" / bus, dev / "subsystem")
+
+    def disk(self, controller="nvme", port="pcieportdrv"):
+        t = self.tmp("kaos-sys-")
+        root = t / "devices/pci0000:00/0000:00:1d.4"
+        self.bind(t, root, port)
+        self.bind(t, root / "0000:03:00.0", controller)
+        (root / "0000:03:00.0/nvme/nvme0").mkdir(parents=True)
+        (t / "block/nvme0n1").mkdir(parents=True)
+        os.symlink(root / "0000:03:00.0/nvme/nvme0", t / "block/nvme0n1/device")
+        return f"{t}/block/nvme0n1/device"
+
+    def kernel(self, *kos, builtin=BUILTIN):
+        t = self.tmp("kaos-mod-")
+        (t / "modules.builtin").write_text(builtin)
+        for k in kos:
+            (t / "kernel" / k).parent.mkdir(parents=True, exist_ok=True)
+            (t / "kernel" / k).write_text("")
+        return t
+
+    def test_has_module(self):
+        k = self.kernel("drivers/md/dm-crypt.ko.zst", "fs/xfs/xfs.ko", "net/cdc_ncm.ko.xz")
+        names = "nvme nvme_core dm_crypt dm-crypt xfs cdc-ncm crypt xf pcieportdrv"
+        self.assertEqual(self.out(f"for m in {names}; do if has_module {k} $m; then echo $m; fi; done").split(),
+                         ["nvme", "nvme_core", "dm_crypt", "dm-crypt", "xfs", "cdc-ncm"])
+
+    def test_root_port_dropped(self):
+        d = self.disk()
+        self.assertEqual(self.out(f"disk_modules {d}").split(), ["nvme", "pcieportdrv"])
+        self.assertEqual(self.out(f"disk_modules {d} own").split(), ["nvme"])
+        rc, out, err = self.sh(f"disk_need {d} {self.kernel()}")
+        self.assertEqual((rc, out), (0, "nvme\n"), err)
+        self.assertIn("disk driver pcieportdrv: its kernel has no module of that name", err)
+        self.assertNotIn("disk driver nvme", err)
+
+    def test_ko_missing_from_the_image_still_reported(self):
+        # Above the controller or not, a module the kernel has is kept, and
+        # initramfs_lacks reports it when the image has no such file.
+        k = self.kernel("drivers/pci/controller/vmd.ko.zst", "drivers/ata/ahci.ko.zst")
+        need = self.out(f"disk_need {self.disk('ahci', 'vmd')} {k}").split()
+        self.assertEqual(need, ["ahci", "vmd"])
+        lacks = self.out(f"initramfs_lacks '' '' '' {MAP} {UUID} {k}/modules.builtin {' '.join(need)}").splitlines()
+        self.assertEqual(lacks[-2:], ["ahci.ko", "vmd.ko"])
+
+    def test_controller_without_a_module_stops(self):
+        # Also with another name left (the port's), and with none at all.
+        for k in (self.kernel("drivers/pci/pcieportdrv.ko", builtin=""), self.kernel(builtin="")):
+            rc, out, err = self.sh(f"need=$(disk_need {self.disk()} {k}); echo went on")
+            self.assertEqual((rc, out), (1, ""), err)
+            self.assertIn("has no nvme, the disk's own driver", err)
+        bare = self.tmp("kaos-sys-") / "devices/x"
+        bare.mkdir(parents=True)
+        rc, out, err = self.sh(f"need=$(disk_need {bare} {self.kernel()}); echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("no driver is known for the disk", err)
+
+    def net(self, **ifaces):
+        """SYS_NET with IFACE=(MODULE or None for no device, carrier)."""
+        t = self.tmp("kaos-net-")
+        for n, (module, carrier) in ifaces.items():
+            c = t / "class/net" / n
+            c.mkdir(parents=True)
+            if carrier is not None:
+                (c / "carrier").write_text(f"{carrier}\n")
+            if module:
+                self.bind(t, t / "devices" / n, module, "usb")
+                os.symlink(t / "devices" / n, c / "device")
+        (t / "class/net/bonding_masters").write_text("")
+        return t / "class/net"
+
+    def test_network_drivers(self):
+        # lo and a bridge have no device; a port that is down (its carrier
+        # unreadable, or 0) isn't what the machine is reached through.
+        n = self.net(lo=(None, 1), br0=(None, 1), eth0=("cdc_ncm", 1), eth1=("r8169", 0), wlan0=("iwlwifi", None))
+        self.assertEqual(self.out(f"net_modules {n}"), "eth0 cdc_ncm\n")
+        self.assertIn("eth0's driver cdc_ncm is in", self.out(f"net_check {n} {self.kernel('net/usb/cdc_ncm.ko.zst')}"))
+        rc, out, err = self.sh(f"net_check {n} {self.kernel()}; echo went on")
+        self.assertEqual((rc, out), (1, ""), err)
+        self.assertIn("has no cdc_ncm, the driver of eth0", err)
+        v = self.net(lo=(None, 1), ens3=("virtio_net", 1))
+        self.out(f"net_check {v} {self.kernel(builtin='kernel/drivers/net/virtio_net.ko' + chr(10))}")
+        self.assertIn("no interface has a carrier", self.out(f"net_check {self.net(lo=(None, 1))} {self.kernel()}"))
+
+
 class Image(Base):
     """The target's kernel and dinit services, read from a tree laid out as
     KaOS's packages lay it out (not usr-merged: linux's modules_install puts
@@ -783,6 +888,7 @@ class InitramfsCheck(Base):
                          ["dracut's crypt module", "cryptsetup", "the installer's crypttab entry"])
 
     def test_script_uses_it(self):
+        self.assertIn('need=$(disk_need "/sys/block/${DISK##*/}/device" "$T/$MODDIR/$kver")', TEXT)
         self.assertIn('lacks=$(initramfs_lacks "$list" "$mods" "$itab" "$MAP" "$LUKS_UUID" "$builtin" $need)', TEXT)
         self.assertNotIn("(^|/)usr/s?bin/cryptsetup", TEXT)
 
@@ -893,6 +999,8 @@ class Order(unittest.TestCase):
                      'readlink "$SQ/usr/sbin/init"', 'dinit_service "$SQ" sshd', 'dinit_service "$SQ" avahi-daemon avahi',
                      'dinit_service "$SQ" NetworkManager networkmanager', '[[ -d $SQ/etc/dinit.d/boot.d ]]',
                      'in_sq sh -c "command -v $t"', 'limine_conf 00000000-0000-4000-8000-000000000000 luks-00000000',
+                     'need=$(disk_need "/sys/block/${DISK##*/}/device" "$SQ/$MODDIR/$kver")',
+                     'has_module "$SQ/$MODDIR/$kver" "$m" || die', 'net_check /sys/class/net "$SQ/$MODDIR/$kver"',
                      'old_partuuids=$(lsblk -rno PARTUUID "$DISK"'):
             self.assertLess(TEXT.index(want), erase, want)
         self.assertNotIn("usr/lib/modules/$kver", TEXT)
@@ -1111,7 +1219,11 @@ class GuestOut(unittest.TestCase):
     def test_bus_and_firmware(self):
         self.assertIn('TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}', QTEXT)
         vm = function("vm", QTEXT)
-        self.assertIn('nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;', vm)
+        # The NVMe behind a root port at a fixed slot, as x13's, in every boot.
+        self.assertIn('nvme) d+=(-device "pcie-root-port,id=diskport,bus=pcie.0,addr=0x10,chassis=1,slot=1"\n', vm)
+        self.assertIn('-device "nvme,drive=internal,serial=$SERIAL,bus=diskport,addr=0x0") ;;', vm)
+        self.assertIn("grep -q '^disk driver pcieportdrv: its kernel has no module of that name' \"$W/bootstrap.log\"", QTEXT)
+        self.assertIn("echo \"disk driver $m: its kernel has no module of that name", TEXT)
         self.assertIn('virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;', vm)
         # The guest's firmware is vm-run --uefi --no-secure-boot's, its store
         # the one the rehearsal copies: no SMM, no secure flash.

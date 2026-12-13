@@ -57,6 +57,9 @@
 # DISK_DIR=DIR puts the NVMe disk's image in DIR (a cool disk, as cmp-run.sh's
 # "!" does).  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't
 # ../../stick's.
+# The NVMe disk sits behind a PCIe root port, as in a real machine (x13,
+# 2026-12-13): its driver's module, pcieportdrv, is one KaOS's kernel has
+# under no name, and bootstrap.log must say that it was dropped.
 #
 # TARGET_BUS=virtio puts the internal disk on virtio-blk (serial BKOKAOSTEST
 # still, /dev/vda) instead of NVMe; the install is the same.
@@ -199,7 +202,10 @@ qemu_pid=
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
     case $TARGET_BUS in
-    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    # A fixed slot for the port, so the disk's PCI path (the NVRAM entry's
+    # may name it) is the same in every boot, whatever else is plugged in.
+    nvme) d+=(-device "pcie-root-port,id=diskport,bus=pcie.0,addr=0x10,chassis=1,slot=1"
+              -device "nvme,drive=internal,serial=$SERIAL,bus=diskport,addr=0x0") ;;
     virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
     esac
     local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
@@ -327,6 +333,9 @@ echo "  kaos-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
 grep -E '^(copy took|live layers:|kpmcore|dracut.s hostonly)' "$W/bootstrap.log" || true
 tail -n 3 "$W/bootstrap.log"
 check "kaos-bootstrap.sh ran to the end" grep -qx BKO-KAOS-INSTALL-OK "$W/bootstrap.log"
+[[ $TARGET_BUS != nvme ]] ||
+    check "the root port's pcieportdrv was met, and dropped from the disk's drivers" \
+        grep -q '^disk driver pcieportdrv: its kernel has no module of that name' "$W/bootstrap.log"
 check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/bootstrap.log' '$W/console-rescue.log'"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/luks-'"
 check "no LUKS mapping is left open" on backotter "! ls /dev/mapper | grep -q '^luks-'"

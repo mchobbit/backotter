@@ -474,21 +474,58 @@ of 762 fields, 10 ignored (usage counters, XFS's allocated-inode count, the
 rebuilt initrd's size, the dumps' times). The user approved this restore
 output on 2026-12-12. Records: cinqcent `/bkoscratch/holttest1d/kaos1`.
 
-## Real run (the Thinkpad)
+## Disk and network drivers (2026-12-13)
 
-Put `kaos-bootstrap.sh` and the ISO in `backshot1/kaos/` on mybig512, and the
-keys in `backshot1/keys/`. Boot the rescue stick, then run as root:
+Found by tracing the x13 run on paper, before it ran. After package_removal
+the script looks in both images for the drivers of the disk and of every
+device above it, by the names the stick's sysfs gives. x13's NVMe is behind a
+PCIe root port, whose driver `pcieport` is the module `pcieportdrv`: built in,
+but with no `.ko` and no line in `modules.builtin`. The check would have
+stopped the run with the disk erased and no `limine.conf`, NVRAM entry or
+SSH. The earlier rehearsals had the NVMe directly on the root bus.
+
+- A name for which KaOS's kernel has neither a `.ko` nor a `modules.builtin`
+  line is dropped and printed, as bko-holt's `mkinitrd_rh.rs` does. The disk's
+  own driver and its controller's are never dropped: without them the run
+  stops, as it does when no driver is left. A module that exists but isn't in
+  an image still stops it.
+- The same list is worked out before the erase against `root-image.sqfs`'s
+  kernel (`dm_crypt` and `xfs` too), and so is the driver of every network
+  interface that has a device and a carrier (x13's is `cdc_ncm`, a USB
+  adapter). One that is missing stops the run with the disk untouched.
+- The NVMe rehearsal puts the disk behind a `pcie-root-port`, at the same PCI
+  address in every boot, and checks that `bootstrap.log` says `pcieportdrv`
+  was dropped. Not rehearsed yet with this change.
+
+## Real run (a named testbed: x13)
+
+The testbed is the one the user names; `x13.conf` (on `main`) has its serial
+and drive label. `kaos-bootstrap.sh` and the ISO go in `backshot1/kaos/` and
+the keys in `backshot1/keys/` on `bs1-x13`, partition 4 (ext4) of x13's own
+rescue stick. Boot that stick, then run as root, detached, so that a dropped
+SSH session doesn't stop it:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/kaos/kaos-bootstrap.sh S7XMNF0Y787118 \
-    /mnt/bs1-backup/backshot1/kaos/KaOS-2026.11-x86_64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-x13 /mnt/bs1-backup
+rm -f /run/kaos-bootstrap.log /run/kaos-bootstrap.exit
+setsid -f sh -c 'd=/mnt/bs1-backup/backshot1
+    bash $d/kaos/kaos-bootstrap.sh 214532A60C34 $d/kaos/KaOS-2026.11-x86_64.iso $d/keys x13
+    echo $? >/run/kaos-bootstrap.exit' </dev/null >/run/kaos-bootstrap.log 2>&1
 ```
 
-`S7XMNF0Y787118` is `thinkpad.conf`'s `INTERNAL_SERIAL`. The run ends with
-`BKO-KAOS-INSTALL-OK`. Every boot is attended (below), so this run goes first
-in a series of restore tests.
+It is done when `/run/kaos-bootstrap.exit` exists: it must say 0, and the log
+must have the line `BKO-KAOS-INSTALL-OK`. Then, BootNext to the new entry, so
+that the firmware doesn't start the stick again:
+
+```
+n=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\{0,1\} KaOS with Limine Bootloader.*/\1/p')
+echo "$n"                      # exactly one number
+efibootmgr -n "$n" && umount /mnt/bs1-backup && systemctl reboot
+```
+
+Someone at the machine types the passphrase (`keys/disk-passphrase`'s; it is
+written nowhere else) at dracut's prompt. Every boot is attended (below), so
+this run goes first in a series of restore tests.
 
 ## BackShot1 and bko-holt on KaOS
 

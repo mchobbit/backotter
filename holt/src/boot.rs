@@ -76,7 +76,11 @@ pub(crate) fn shell_words(line: &str) -> Vec<String> {
 /// '\.dpkg-.*$'`, line by line as grep reads it (a name with a newline is
 /// two lines): some line of letters, digits, `\` (a bracket expression's
 /// backslash is itself), `.`, `_` and `-`, a letter or digit first, that
-/// has no `.dpkg-`.  `[[:alnum:]]` as the C locale has it (ASCII).
+/// has no `.dpkg-`.  `[[:alnum:]]` as the C locale has it (ASCII).  That's
+/// an approximation: mkinitramfs's greps run in the system's locale
+/// (zh_CN.UTF-8 on openKylin), where `[[:alnum:]]` also matches non-ASCII
+/// letters, so a conf.d file whose name has them is taken there and not
+/// here.  Irrelevant in practice: no package or admin names one so.
 fn initramfs_conf_name_taken(name: &str) -> bool {
     name.split('\n')
         .filter(|l| {

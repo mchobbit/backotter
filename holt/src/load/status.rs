@@ -495,8 +495,17 @@ pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<
     let boot_ran = sys.exists(&boot_marker());
     let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
     // openKylin's mount points its physical root lacks (load/ostree.rs
-    // `absent_mount_points`): the boot stage unmounts them too.
-    if boot_ran {
+    // `absent_mount_points`): the boot stage unmounts them too.  As the
+    // mount stage's guard: only once a restored tree is there (ostree's
+    // MARKER), so a boot.done left from an earlier load on a new target
+    // doesn't call the mount stage done.
+    if boot_ran
+        && sys.exists(&format!(
+            "{}/{}",
+            opts.target.trim_end_matches('/'),
+            super::ostree::MARKER
+        ))
+    {
         let absent = super::ostree::absent_mount_points(layout);
         let t = opts.target.trim_end_matches('/');
         unmounted.retain(|p| {

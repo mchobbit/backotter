@@ -246,13 +246,21 @@ impl Builder<'_> {
     /// parent's times put back (the restore sets them, but a mount stage
     /// run again after a boot stage that failed past its rmdir has no
     /// restore after it), then C.  Both pass once the boot stage has run
-    /// (`status::boot_marker`): it took the directory away, and a mount
-    /// stage run again then (Go on's open, mount, close) would leave it
-    /// in the restored physical root.  The mount stays `mount`'s words,
-    /// run by `sh -c '...; exec "$@"'` (`Cmd::mount_argv`).
+    /// on the restored tree (`status::boot_marker`, and the target holds
+    /// `MARKER`): it took the directory away, and a mount stage run again
+    /// then (Go on's open, mount, close) would leave it in the restored
+    /// physical root.  A boot.done left from an earlier load in the same
+    /// rescue session, on a target with no restored tree yet (only the
+    /// restore stage removes it), passes nothing.  The mount stays
+    /// `mount`'s words, run by `sh -c '...; exec "$@"'` (`Cmd::mount_argv`).
     pub(crate) fn ostree_absent_mount_cmds(&self, p: &str, dir: &str, c: Cmd) -> Vec<Cmd> {
         let marker = super::status::boot_marker();
-        let pass = format!("[ ! -e {} ] || exit 0", super::shell_quote(&marker));
+        let t = self.opts.target.trim_end_matches('/');
+        let pass = format!(
+            "[ ! -e {} ] || [ ! -e {} ] || exit 0",
+            super::shell_quote(&marker),
+            super::shell_quote(&format!("{t}/{MARKER}"))
+        );
         let d = super::shell_quote(dir);
         let up = super::shell_quote(dir.rsplit_once('/').map_or("/", |(a, _)| a));
         let msg = super::shell_quote(&format!(

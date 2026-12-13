@@ -1334,8 +1334,11 @@ Now:
 - load (openKylin only, `src/load/ostree.rs` `absent_mount_points`): the
   mount stage makes the directory, the parent's (the target root's) atime
   and mtime put back, and mounts as before; both steps pass once the boot
-  stage has run (`boot.done`), so a mount stage run again then (Go on's
-  open, mount, close) leaves no /data behind (`ostree_absent_mount_cmds`;
+  stage has run on the restored tree (`boot.done`, and the target holds
+  `ostree/repo/config`), so a mount stage run again then (Go on's open,
+  mount, close) leaves no /data behind, while a `boot.done` left from an
+  earlier load in the same rescue session (only the restore stage removes
+  it) passes nothing on a new, empty target (`ostree_absent_mount_cmds`;
   the mount stays `mount`'s words, run by `sh -c '...; exec "$@"'`, which
   the kernel's filesystem check, kernelfs.rs, sees through
   `Cmd::mount_argv`); the boot stage's last steps, right after its atimes
@@ -1343,7 +1346,11 @@ Now:
   the restore set them (a failed put-back fails the stage); the restore
   stage first checks each is mounted (a restore run again after the boot
   stage would put /data's files into the root LV); `status` counts them
-  as done once the boot stage ran; a note in the plan says so;
+  as done once the boot stage ran on the restored tree (the same rule);
+  a note in the plan says so. The restored system's `/var/log/bko-holt`
+  doesn't show the unmount and `rmdir`: the log is copied there earlier
+  in the stage (`log_copy`), and those steps are in the rescue's
+  `/run/bko-holt` log only;
 - BackShot1 (`ostree_mount_points` in bs1-common, from `make_tree`):
   each listed path made in the running physical root (/sysroot, mounted
   rw on rehearsal twelve's system; the run stops if it can't) before the
@@ -1351,14 +1358,18 @@ Now:
   taken away again by `drop_tree` (times put back), as `rawpart_stage`'s
   mount points; the backup's tree then has `data/` as /data's root,
   restored onto the data LV's root. Each one made is recorded in the
-  run's `tree-made.tsv` (its path and `stat` `%d:%i:%Z`) before anything
+  run's `tree-made.tsv` (its path, and its inode and birth time,
+  `stat` `%i:%.9W`, which a reboot and a write into it keep) before anything
   is bound on it; `drop_tree` takes its line out once it's gone, and fails
   (said; the run's exit status 1, by the EXIT traps' `drop_tree || exit
   1`) when one stays or its parent's times weren't put back. The next run
   (bs1-backup before its dump, bs1-verify before its own) removes a
   recorded leftover that is still the directory made, empty and not
   mounted on, the parent's times kept, and says so
-  (`tree_made_leftovers`); one not empty stays recorded and said.
+  (`tree_made_leftovers`); one not empty stays recorded and said; one
+  there that isn't the directory made (another inode or birth time, or
+  not a directory) stays recorded, is said, FAILED, and stops the run (a
+  physical root with a stranger in it makes the test meaningless).
   bs1-verify stops (RESULT FAIL) unless the restored system's own dump
   lacks the same mount points as the backup's layout
   (`ostree_absent_same`: a /data load left would show nowhere else), and
@@ -1382,6 +1393,20 @@ compared the restored root's missing mount points with the source's
 tree made was in memory only (`tree-made.tsv`), status's rule had no
 test, and conf-hooks.d and `[ -e ]`'s link-following were missing from
 the MODULES read.
+
+The review of 2a3c44ba/10d2176c found: a `boot.done` left from an earlier
+load in the same rescue session (format never removes it, partition only
+under `--json`) made the mount stage pass /data on a new, empty target,
+the restore's guard then failing with a misleading message, and status
+calling the mount stage done: both now also need the restored tree's
+`ostree/repo/config`. BackShot1's record named a directory by `%d:%i:%Z`,
+which a reboot (the dm minor) or a write into it changes, and a mismatch
+was dropped silently: now inode and birth time, and a mismatch is kept
+and fails. bs1-verify's `--boot` branch counted a `drop_tree` that had no
+tree to take away (removed). `initramfs_conf_name_taken` reads
+`[[:alnum:]]` as the C locale has it; mkinitramfs's greps run in the
+system locale (zh_CN.UTF-8 here), which also takes non-ASCII letters: no
+package names a conf.d file so.
 
 **Restore output for other systems** is unchanged: the new dump field is
 one more key; the /var rule needs /var to be the physical root's alias; the

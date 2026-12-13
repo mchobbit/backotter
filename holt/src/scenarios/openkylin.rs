@@ -562,7 +562,7 @@ fn openkylin_plan_restores_ostree_on_luks_and_lvm() {
     // certain before the restore.
     let ms = b.stage(Stage::Mount);
     let argv2 = |c: &Cmd| c.argv.get(2).cloned().unwrap_or_default();
-    let pass = "[ ! -e /run/bko-holt/boot.done ] || exit 0";
+    let pass = "[ ! -e /run/bko-holt/boot.done ] || [ ! -e /mnt/bko-target/ostree/repo/config ] || exit 0";
     let i = ms
         .iter()
         .position(|c| argv2(c).contains("mkdir /mnt/bko-target/data"))
@@ -1131,8 +1131,10 @@ fn openkylin_mount_points_absent() {
 /// the directory made with the root's times kept (a mount stage run again
 /// after a boot stage that failed past its rmdir, with no restore after
 /// it, leaves the boot stage the restored times to save), and mounted;
-/// once the boot stage has run, neither made nor mounted (Go on's open,
-/// mount, close would leave it in the restored physical root).
+/// once the boot stage has run on the restored tree, neither made nor
+/// mounted (Go on's open, mount, close would leave it in the restored
+/// physical root); a boot.done left from an earlier load, on a target
+/// with no restored tree, made and mounted all the same.
 #[test]
 fn openkylin_absent_mount_point_steps_run() {
     use std::process::Command;
@@ -1186,23 +1188,35 @@ fn openkylin_absent_mount_point_steps_run() {
     // Run again with it there: nothing to do.
     assert_eq!(run(&ms[i]).0, Some(0));
     assert_eq!(times(), "1000000000 1100000000");
-    // The boot stage has run, and took it away: neither made nor mounted.
+    // A boot.done left from an earlier load in the same rescue session
+    // (only the restore stage removes it), on a target with no restored
+    // tree yet: made and mounted all the same.
     std::fs::remove_dir(&data).unwrap();
     t.file("/boot.done", "");
+    assert_eq!(run(&ms[i]).0, Some(0));
+    assert!(data.is_dir());
+    let (code, out, _) = run(&ms[i + 1]);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, format!("-t ext4 -o rw,relatime /dev/mapper/kylin--vg-data {tgt}/data\n"));
+    // The boot stage has run on the restored tree, and took it away:
+    // neither made nor mounted.
+    std::fs::remove_dir(&data).unwrap();
+    t.file("/tgt/ostree/repo/config", "[core]\n");
     assert_eq!(run(&ms[i]), (Some(0), String::new(), String::new()));
     assert!(!data.exists());
     assert_eq!(run(&ms[i + 1]), (Some(0), String::new(), String::new()));
     // No parent to make it in: says so.
     std::fs::remove_file(t.p("/boot.done")).unwrap();
-    std::fs::remove_dir(t.p("/tgt")).unwrap();
+    std::fs::remove_dir_all(t.p("/tgt")).unwrap();
     let (code, _, err) = run(&ms[i]);
     assert_eq!(code, Some(1));
     assert!(err.contains("/tgt/data: its parent isn't there to make it in"), "{err}");
 }
 
 /// status's mount row on openKylin: /data, a mount point the physical root
-/// lacks, not mounted is the tree not up until the boot stage has run
-/// (`status::boot_marker`), and done after it, which took /data away; a
+/// lacks, not mounted is the tree not up until the boot stage has run on
+/// the restored tree (`status::boot_marker`, and ostree's MARKER there),
+/// and done after it, which took /data away; a
 /// mount point the boot stage leaves (/backup) counts either way.
 #[test]
 fn openkylin_status_absent_mount_point_done_after_boot() {
@@ -1246,7 +1260,11 @@ fn openkylin_status_absent_mount_point_done_after_boot() {
     let (st, why) = row();
     assert_eq!(st, State::Partly);
     assert_eq!(why, "not mounted: /mnt/bko-target/data");
+    // A boot.done left from an earlier load, with no restored tree on
+    // the target: /data not mounted is still the tree not up.
     t.file(&boot_marker(), "");
+    assert_eq!(row(), (State::Partly, "not mounted: /mnt/bko-target/data".to_string()));
+    t.file("/mnt/bko-target/ostree/repo/config", "[core]\n");
     assert_eq!(row(), (State::Done, String::new()));
     mounted(&["/data", "/backup"]);
     assert_eq!(row().1, "not mounted: /mnt/bko-target/backup");

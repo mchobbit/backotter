@@ -10,6 +10,7 @@ root, no openKylin: each function runs from the script's own text with
 fakes for the tools it calls (test_bs1_mageia.py's way)."""
 
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -240,7 +241,7 @@ class MountPoints(Base):
                 f'RUNS="{self.t}/runs"\nRUN="{self.t}/runs/this"\nTREE_MADE_FILE=tree-made.tsv\n'
                 'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
                 'findmnt() { [ "$*" = "-rno TARGET" ]; }\nis_puppy() { false; }\nis_easyos() { false; }\nsync() { :; }\n'
-                + "".join(function(COMMON, n) for n in ("ostree_mount_points", "rmdir_times_kept", "tree_made_forget",
+                + "".join(function(COMMON, n) for n in ("tree_made_id", "ostree_mount_points", "rmdir_times_kept", "tree_made_forget",
                                                          "tree_made_leftovers", "drop_tree"))
                 + "TREE_MADE=''\n" + pre)
 
@@ -266,7 +267,9 @@ class MountPoints(Base):
         self.assertEqual(lines[:3], [f"made={root}/data", "there", "1000000000 1100000000"], r.stdout)
         d, ident = lines[3].split("\t")
         self.assertEqual(d, f"{root}/data")
-        self.assertRegex(ident, r"^\d+:\d+:\d+$")
+        # Inode and birth time, no device number (a dm minor changes at
+        # a reboot) and no ctime (any write changes it).
+        self.assertRegex(ident, r"^\d+:\d+\.\d{9}$")
         self.assertEqual(lines[4:], ["made=", "gone", "1000000000 1100000000", "unrecorded"], r.stdout)
         self.assertIn(f"SAY: made {root}/data for the tree", r.stdout)
         self.assertNotIn("FAILED", r.stdout)
@@ -323,42 +326,64 @@ class MountPoints(Base):
         r = self.bash(self.lib() + f"ostree_mount_points {self.layout(['/data'])}\n")
         self.assertIn("is there and isn't a directory", r.stderr)
 
+    def ident(self, p):
+        return subprocess.run(["stat", "-c", "%i:%.9W", str(p)], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
     def test_the_next_run_removes_a_leftover(self):
         # An earlier run's record (runs/old): its empty leftover removed,
         # the root's times kept, the record gone; one not empty stays,
-        # recorded and said; one that isn't the directory made (another
-        # inode: what load left, say) and one gone are only unrecorded.
+        # recorded and said; one gone is only unrecorded.  One there that
+        # isn't the directory made (another inode: what load left, say),
+        # or isn't a directory, is left, stays recorded, and is said,
+        # FAILED: status 1.
         root = self.t / "sysroot"
         root.mkdir()
         old = self.t / "runs" / "old"
         old.mkdir(parents=True)
         made = {}
-        for n in ("data", "full", "other"):
+        for n in ("data", "full", "other", "file"):
             (root / n).mkdir()
-            st = os.stat(root / n)
-            made[n] = f"{st.st_dev}:{st.st_ino}:{int(st.st_ctime)}"
+            made[n] = self.ident(root / n)
+        # Written into after the record: still the directory made.
         (root / "full" / "x").write_text("")
+        (root / "full" / "y").write_text("")
+        (root / "full" / "y").unlink()
         (root / "other").rmdir()
         (root / "other").mkdir()
-        made["other"] = "1:2:3" if made["other"] != "1:2:3" else "1:2:4"
-        rec = "".join(f"{root}/{n}\t{made[n]}\n" for n in ("data", "full", "other")) + f"{root}/gone\t1:1:1\n"
+        made["other"] = "1:2.0" if self.ident(root / "other") != "1:2.0" else "1:3.0"
+        (root / "file").rmdir()
+        (root / "file").write_text("")
+        names = ("data", "full", "other", "file")
+        rec = "".join(f"{root}/{n}\t{made[n]}\n" for n in names) + f"{root}/gone\t1:1.0\n"
         (old / "tree-made.tsv").write_text(rec)
         os.utime(root, (1_000_000_000, 1_100_000_000))
-        r = self.bash(self.lib() + "tree_made_leftovers\n")
+        r = self.bash(self.lib() + 'if tree_made_leftovers; then echo rc=0; else echo "rc=$?"; fi\n')
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith("rc=1\n"), r.stdout)
         self.assertFalse((root / "data").exists())
-        self.assertTrue((root / "full").is_dir() and (root / "other").is_dir())
+        self.assertTrue((root / "full").is_dir() and (root / "other").is_dir() and (root / "file").is_file())
         self.assertEqual(self.times(root), (1_000_000_000, 1_100_000_000))
         self.assertIn(f"SAY: removed {root}/data, left by old's tree (boot.ostree.mount_points_absent), "
                       "its parent's times kept", r.stdout)
         self.assertIn(f"SAY: {root}/full, left by old's tree, isn't empty: left as it is", r.stdout)
-        self.assertNotIn("other", r.stdout)
-        self.assertEqual((old / "tree-made.tsv").read_text(), f"{root}/full\t{made['full']}\n")
-        # Emptied, the next run takes it away and the record with it.
+        self.assertIn(f"SAY: FAILED: {root}/other, which old's tree made (inode:birth {made['other']}), "
+                      f"is another directory now ({self.ident(root / 'other')}): left as it is, still recorded",
+                      r.stdout)
+        self.assertIn(f"SAY: FAILED: {root}/file, which old's tree made, is there but isn't a directory: "
+                      "left as it is, still recorded", r.stdout)
+        self.assertNotIn("gone", r.stdout)
+        self.assertEqual((old / "tree-made.tsv").read_text(),
+                         "".join(f"{root}/{n}\t{made[n]}\n" for n in ("full", "other", "file")))
+        # Emptied, the next run takes it away and the record with it; the
+        # strangers gone, their lines go too, and nothing fails.
         (root / "full" / "x").unlink()
+        (root / "other").rmdir()
+        (root / "file").unlink()
         os.utime(root, (1_000_000_000, 1_100_000_000))
-        r = self.bash(self.lib() + "tree_made_leftovers\n")
+        r = self.bash(self.lib() + 'if tree_made_leftovers; then echo rc=0; else echo "rc=$?"; fi\n')
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith("rc=0\n"), r.stdout)
         self.assertFalse((root / "full").exists())
         self.assertFalse((old / "tree-made.tsv").exists())
         self.assertEqual(self.times(root), (1_000_000_000, 1_100_000_000))
@@ -416,18 +441,31 @@ class CallSites(unittest.TestCase):
         b = BACKUP.read_text()
         self.assertIn("trap 'rawpart_unstage; drop_tree || exit 1' EXIT", b)
         self.assertIn("""trap 'rm -rf "$hdr"; drop_tree || exit 1' EXIT""", b)
-        self.assertLess(b.index("if is_ostree; then tree_made_leftovers; fi"), b.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json"'))
-        self.assertGreater(b.index("if is_ostree; then tree_made_leftovers; fi"), b.index('step "the layout"'))
+        # One recorded that isn't the directory made stops the run.
+        left = "if is_ostree && ! tree_made_leftovers; then\n    die "
+        self.assertLess(b.index(left), b.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json"'))
+        self.assertGreater(b.index(left), b.index('step "the layout"'))
         v = VERIFY.read_text()
         self.assertIn("trap 'drop_tree || exit 1' EXIT", v)
         dump = v.index("""check "bko-holt dump works" sh -c""")
-        self.assertLess(v.index("if is_ostree; then tree_made_leftovers; fi"), dump)
+        left = "if is_ostree && ! tree_made_leftovers; then\n"
+        self.assertLess(v.index(left), dump)
+        stop = v[v.index(left):dump]
+        self.assertLess(stop.index('>"$ATTEMPT/RESULT"'), stop.index("    die "))
         same = v.index('why=$(ostree_absent_same "$RUN/layout.json" "$ATTEMPT/after.json")')
         self.assertLess(dump, same)
         self.assertLess(same, v.index('make_tree "$disk" "$tree_layout"'))
         self.assertIn('die "the restored physical root\'s mount points aren\'t the source\'s: $why"', v)
-        self.assertLess(v.index('check "the tree\'s mount points are gone from the physical root again" drop_tree'),
-                        v.index('if [[ $fails -eq 0 ]]; then r=PASS'))
+        # Counted once, after the tree's checks; not in the --boot branch,
+        # which makes no tree.
+        counted = 'check "the tree\'s mount points are gone from the physical root again" drop_tree'
+        self.assertEqual(v.count(counted), 1)
+        self.assertLess(v.index('make_tree "$disk" "$tree_layout"'), v.index(counted))
+        self.assertLess(v.index(counted), v.rindex('if [[ $fails -eq 0 ]]; then r=PASS'))
+        boot = v[v.index("if [[ $BOOT_CHECK == yes ]]; then\n    step "):]
+        boot = boot[:boot.index("\n    exit\nfi\n")]
+        self.assertNotIn("drop_tree", boot)
+        self.assertIn('\n    rm -f "$LOG.check"\n    if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi\n', boot)
         # Never inside a command substitution: their output would be read
         # as a value, their die end only the subshell.
         for line in t.splitlines() + BACKUP.read_text().splitlines():

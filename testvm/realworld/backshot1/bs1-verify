@@ -382,10 +382,7 @@ if [[ $BOOT_CHECK == yes ]]; then
     [[ $rc -eq 0 ]] || fails=$((fails + 1))
     which=$(sed -n '1s/^booted: the \([a-z]*\) .*/\1/p' "$LOG.check")
     rm -f "$LOG.check"
-    # ostree: the tree's mount points the physical root lacks taken away
-# again (drop_tree; at the exit too, but the result must count it).
-if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
-if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
+    if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
     echo "$(basename "$LOG" .log) ${which:-unknown}: $r" >>"$ATTEMPT/BOOTS"
     printf '\n' | tee -a "$LOG"
     say "BOOT: ${which:-unknown}: $r"
@@ -523,8 +520,14 @@ fi
 
 step "the layout, as the restored system sees it"
 # A mount point an earlier run's tree made in the physical root and left
-# there (ostree_mount_points), gone before the dump looks.
-if is_ostree; then tree_made_leftovers; fi
+# there (ostree_mount_points), gone before the dump looks.  One recorded
+# that is there but isn't the directory made: the physical root isn't as
+# the restore left it, and the comparisons after mean nothing.
+if is_ostree && ! tree_made_leftovers; then
+    fails=$((fails + 1))
+    echo "FAIL: $fails checks (stopped at the tree's recorded mount points)" >"$ATTEMPT/RESULT"
+    die "a mount point an earlier run's tree recorded is there but isn't the directory it made (said above)"
+fi
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
 # ostree (openKylin): the restored physical root lacks the mount points the
 # source's did (boot.ostree.mount_points_absent), no more and no fewer: a

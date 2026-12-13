@@ -816,12 +816,18 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # tree's bind to land on; TREE_MADE names them, and drop_tree takes them
 # away again (times kept), as rawpart_stage's.  Nothing for a layout that
 # lists none, nor where the directory is there already.  Each one made is
-# recorded in $RUN/TREE_MADE_FILE (its path and stat's %d:%i:%Z), before
+# recorded in $RUN/TREE_MADE_FILE (its path and tree_made_id), before
 # anything is bound on it, so that one a run couldn't take away (a die
 # between, a bind left on it) is the next run's to remove
 # (tree_made_leftovers); drop_tree takes its line out when it's gone.
 TREE_MADE=''
 TREE_MADE_FILE=tree-made.tsv
+# tree_made_id DIR: what tells the directory ostree_mount_points made from
+# another at its path: its inode and birth time to the nanosecond (stat's
+# %i:%.9W; the time 0 where the file system keeps none), so an inode used
+# again within the second still tells.  Both stay across a reboot and a
+# write into it; its device number (a dm minor) and ctime don't.
+tree_made_id() { stat -c '%i:%.9W' "$1"; }
 ostree_mount_points() {
     local phys list p d up ref id
     list=$(python3 -c '
@@ -849,7 +855,7 @@ if ps:
         touch -r "$up" "$ref" || { rm -f "$ref"; die "can't read $up's times"; }
         if ! mkdir -m 755 "$d"; then rm -f "$ref"; die "can't make $d, the mount point $p the physical root lacks"; fi
         TREE_MADE="$d${TREE_MADE:+ $TREE_MADE}"
-        if ! id=$(stat -c '%d:%i:%Z' "$d") || ! printf '%s\t%s\n' "$d" "$id" >>"$RUN/$TREE_MADE_FILE"; then
+        if ! id=$(tree_made_id "$d") || ! printf '%s\t%s\n' "$d" "$id" >>"$RUN/$TREE_MADE_FILE"; then
             rm -f "$ref"; die "can't record $d in $RUN/$TREE_MADE_FILE"
         fi
         if ! touch -c -r "$ref" "$up"; then rm -f "$ref"; die "can't put $up's times back after making $d"; fi
@@ -905,24 +911,36 @@ tree_made_forget() {
 
 # tree_made_leftovers: what an earlier run's ostree_mount_points made and
 # its drop_tree couldn't take away ($RUNS/*/TREE_MADE_FILE).  Each that is
-# still the directory made (stat's %d:%i:%Z as recorded), empty and not a
+# still the directory made (tree_made_id as recorded), empty and not a
 # mount point is removed, its parent's times put back, and said; one that
-# isn't empty, or is mounted on, stays recorded and is said; one gone, or
-# not the one made, is only taken off the record.  Before the dump: the
-# dump would list a leftover's path as there (boot.ostree.mount_points_absent).
+# isn't empty, or is mounted on, stays recorded and is said; one gone is
+# only taken off the record.  One there that isn't the directory made
+# (another inode or birth time, or not a directory) is left, stays
+# recorded, and is said, FAILED: status 1, which stops the run (the
+# physical root isn't what the restore, or the source, left).  Before the
+# dump: the dump would list a leftover's path as there
+# (boot.ostree.mount_points_absent).
 tree_made_leftovers() {
-    local f d id keep rc by
+    local f d id now keep rc by bad=0
     for f in "$RUNS"/*/"$TREE_MADE_FILE"; do
         [[ -f $f ]] || continue
         keep='' by=${f%/*}; by=${by##*/}
         while IFS=$'\t' read -r d id; do
             [[ -n $d ]] || continue
-            if [[ ! -d $d || -L $d ]]; then continue; fi
+            [[ -e $d || -L $d ]] || continue
+            if [[ ! -d $d || -L $d ]]; then
+                say "FAILED: $d, which $by's tree made, is there but isn't a directory: left as it is, still recorded"
+                keep+="$d"$'\t'"$id"$'\n'; bad=1; continue
+            fi
             if mountpoint -q "$d"; then
                 say "$d, which $by's tree made, is mounted on: left as it is"
                 keep+="$d"$'\t'"$id"$'\n'; continue
             fi
-            [[ $(stat -c '%d:%i:%Z' "$d" 2>/dev/null) == "$id" ]] || continue
+            now=$(tree_made_id "$d" 2>/dev/null) || now=unknown
+            if [[ $now != "$id" ]]; then
+                say "FAILED: $d, which $by's tree made (inode:birth $id), is another directory now ($now): left as it is, still recorded"
+                keep+="$d"$'\t'"$id"$'\n'; bad=1; continue
+            fi
             rc=0; rmdir_times_kept "$d" || rc=$?
             case $rc in
                 0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept" ;;
@@ -933,6 +951,7 @@ tree_made_leftovers() {
         done <"$f"
         if [[ -n $keep ]]; then printf '%s' "$keep" >"$f"; else rm -f "$f"; fi
     done
+    [[ $bad -eq 0 ]]
 }
 
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so

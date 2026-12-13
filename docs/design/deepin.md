@@ -1,22 +1,25 @@
 # deepin 25.3.0 on the Thinkpad: groundwork for BackShot1
 
-Status, 2026-12-13: groundwork only, **no rehearsal PASS yet**. Written:
-`testvm/realworld/deepin-bootstrap.sh` (the install),
-`testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
-`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Four
-rehearsals ran on 2026-12-13. The first stopped at the check of
-`DI_HOOKS_LIST`, the second at the check that the rescue's swap is gone, both
-before the erase; the third ran the hooks up to
-`before_chroot/13_mount_persistent`, whose `modprobe overlay` found no modules
-for the rescue's kernel. The fourth installed (`BKO-DEEPIN-INSTALL-OK`, hooks
-309 s), booted from NVRAM and answered on SSH 35 s after power-on, unlocked by
-typing. Two checks then failed, both on wrong expectations of the harness
-(`persistent=` and the masked cleanup timer, below), and the untyped boot
-didn't run; the harness is changed, and not run since. Nothing has been
-installed on real hardware. Apart from what is marked as seen in run 4, the
-findings below come from reading the ISO's files
-and deepin-installer's source. bko-holt and BackShot1 are unchanged; the
-last section lists what they lack.
+Status, 2026-12-13: the install-and-boot rehearsal in QEMU **PASSes** (run 5,
+`17677e2e`, on Chopin). Written: `testvm/realworld/deepin-bootstrap.sh` (the
+install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
+`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). bko-holt and
+BackShot1 are unchanged; the last section lists what they lack, so no backup
+or restore of deepin has been tried. Nothing has been installed on real
+hardware. Apart from what is marked as seen in QEMU, the findings below come
+from reading the ISO's files and deepin-installer's source.
+
+The five runs, all on 2026-12-13:
+
+| run | commit | result |
+|---|---|---|
+| 1 | `766308f5`'s scripts | stopped before the erase: `DI_HOOKS_LIST`'s paths hold `//`, which our check didn't take |
+| 2 | `ce6047fe` | stopped before the erase: lsblk still showed the rescue's zram0 as swap (a stale udev entry) |
+| 3 | `19812a70` | stopped in `before_chroot/13_mount_persistent`: `modprobe overlay` found no modules for the rescue's kernel |
+| 4 | `bce6c21c` | installed, booted and unlocked; two checks failed on wrong expectations of the harness |
+| 5 | `17677e2e` | **PASS**: install (hooks 379 s), first boot and settled boot unlocked by typing (SSH at 35 s each), no failed unit on the settled boot, the untyped boot stays locked for 240 s |
+
+Logs: chopin, `/bkoscratch/deepin-rehearse/r1-state` to `r5-state`.
 
 ## The ISO
 
@@ -376,27 +379,45 @@ On the first boot, with no TPM, `--luks`, 80 GiB and 8 GiB of RAM:
 - **The desktop** logs `bko` in by itself, and mounted the USB drive at
   `/media/bko/mybig512`. BackShot1 must expect its drive mounted there.
 
-## Unknowns that need a run
+## Seen in QEMU run 5 (2026-12-13)
 
-The harness now records facts for those marked (F).
+On the second, "settled" boot, after the installer's first boot work:
+
+- **Overlay defaults.** The module's `index`, `metacopy` and `redirect_dir`
+  are all `N`; `redirect_dir=on` comes from the mount options.
+- **grub.cfg** has two entries, the second a "Rollback to ..." to the first
+  deployment, with its kernel and initrd under `/boot/immutable/<ext>.0/`.
+  The default's initrd line is
+  `initrd /boot/initrd.img-6.18.56-amd64-desktop-rolling`.
+- **The initrd** ran `deepin-immutable-mount-root` with Roota's `root=` and
+  `_dde_data`'s `--persistent=`; its `conf/conf.d/persistent_uuid.conf` is
+  in it.
+- **Writable**: `/`, `/etc`, `/opt`, `/var`, `/usr/local` and `/boot`.
+  `/usr` is read-only, so `apt-get.real` alone can't install there. `-s`
+  works.
+- **dpkg's database**: `/var/lib/dpkg` is a link to `/usr/lib/dpkg/var` on
+  the booted system too.
+- **Timers.** `deepin-immutable-cleanup`, `apt-daily`, `apt-daily-upgrade`,
+  `dpkg-db-backup` and `deepin-appstore-checkappupgrade` are enabled, and
+  lastore-daemon starts transient ones (`lastoreAutoCheck`, `AutoClean`,
+  `AutoUpdateToken`, `RetryPostMsg`). `lastore-auto-download` and
+  `lastore-abort-auto-download` are disabled. `deepin-immutable-cleanup`
+  fires about 5 minutes after a boot, so BackShot1 must hold it and lastore
+  during a backup.
+
+## Unknowns that need a run
 
 - Whether the GUI's unattended mode sets keys this script does not, such as
   `DI_COMPONENT_PACKAGES`, `DI_CM_*` or `DI_FULLDISK_MULTIDISK_DEVICE`.
 - Whether the plan's sectors match the GUI's exactly. The rules are taken
   from source, not observed.
 - What the installed system looks like booted:
-  - the overlay module's `index` and `metacopy` defaults (F);
-  - the `initrd` line of grub.cfg, and the UUID the running initrd used for
-    `/persistent` (F);
   - whether a later deploy or update also regenerates the initramfs, and
     whether any of these drops an initramfs-tools hook;
-  - whether an `apt-get install` works on the booted system. (F) has only
-    whether `/usr` can be written and what `apt-get.real -s` says;
-  - churn per boot under `/persistent` (F, as counts of the files written
-    since the boot);
-  - which of lastore's updater units are enabled, and the timers (F). The ISO
-    has lastore-daemon, -smartmirror-daemon, -after-upgrade-check,
-    -auto-download, -abort-auto-download and -build-system-info;
+  - whether an `apt-get install` through deepin's wrapper works on the booted
+    system;
+  - churn per boot under `/persistent` (run 5's `facts-settled.log` has
+    counts of the files written since the boot, not analysed);
   - whether a keyscript other than usec-askpass still boots.
 - What usec-askpass does where there is a TPM. The installer binds nothing to
   it (`DI_IS_AUTO_DECRYPT` is false, so crypttab has no `tpm2-device=`), but

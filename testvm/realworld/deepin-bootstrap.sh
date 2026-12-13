@@ -5,9 +5,9 @@
 # deepin-installer-config, deepin-installer-parted and the installer's hook
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
-# docs/design/deepin.md has the research.  NOT YET REHEARSED to a
-# PASS of deepin-bootstrap-qemu.sh, though its run 4 (2026-12-13) installed
-# and booted, unlocked by typing.  As root, on the rescue:
+# docs/design/deepin.md has the research.  Rehearsed to a PASS by
+# deepin-bootstrap-qemu.sh (run 5, 2026-12-13), never run on real hardware.
+# As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
 #

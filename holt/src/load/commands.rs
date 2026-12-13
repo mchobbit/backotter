@@ -9954,11 +9954,12 @@ impl Builder<'_> {
     /// that booted comes first, then `BootOrder`, then the rest; with none of
     /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
     /// --efi-directory names) first: the directory holding the shim or GRUB
-    /// image; of several, those the fallback loader is a copy of (when it is
-    /// of any), and of them the one the os-release ID names, else the one
-    /// GRUB_DISTRIBUTOR names, else one other than "debian" holding the same
-    /// image as EFI/debian, else the first.  Spelled as the ESP or the entry
-    /// spells it.
+    /// image; of several, the one the os-release ID names, else the one
+    /// GRUB_DISTRIBUTOR names, else, of those the fallback loader is a copy
+    /// of (when it is of any), one other than "debian" holding the same
+    /// image as EFI/debian, else the first: never another system's
+    /// directory when the source's is named (user, 2026-12-13).  Spelled as
+    /// the ESP or the entry spells it.
     fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
@@ -10064,17 +10065,41 @@ impl Builder<'_> {
         // reads EFI/debian/grub.cfg), the dump listing EFI/debian first
         // (Sys::list is case-sensitive); a stale directory beside the live
         // one; or another system's loader on a shared ESP.  Nothing on the
-        // ESP says which is the source's for certain; in this order:
-        //
-        // 1. With no NVRAM entry, the firmware boots the fallback loader
+        // ESP says which is the source's for certain.  The rule (user,
+        // 2026-12-13): never another system's directory, even at the cost
+        // of a stale one of the source's own.  In this order:
+        let named = |among: &[&(String, Vec<&Value>)], name: &str| {
+            among
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(name))
+                .map(|(id, _)| id.clone())
+        };
+        let all: Vec<&(String, Vec<&Value>)> = found.iter().collect();
+        // 1. The one the os-release ID names (sparky, debian, kali, arch,
+        //    endeavouros), matched without case, of all of them: installers
+        //    name the directory after the system, so it is the source's
+        //    own.  A Debian's EFI/debian is never passed over for a
+        //    derivative's beside it holding Debian's signed shim (Kali's),
+        //    whatever the fallback loader is a copy of; nor for
+        //    GRUB_DISTRIBUTOR's, which can be the parent distribution's
+        //    (EndeavourOS's is 'Arch', its directory EFI/endeavouros).
+        //    The cost: Arch installed with --bootloader-id=GRUB and
+        //    --removable beside a leftover EFI/arch gets the stale "arch",
+        //    and its booting fallback, a copy of EFI/GRUB's image, is not
+        //    renewed (fallback_is_grub_copy("arch") is false).
+        if let Some(id) = self
+            .layout
+            .str_at(&["os", "id"])
+            .and_then(|i| named(&all, i))
+        {
+            return id;
+        }
+        // 2. With no NVRAM entry, the firmware boots the fallback loader
         //    (EFI/BOOT/BOOTX64.EFI): when it is a byte copy (esp_inventory's
         //    same_as) of some directories' shim or GRUB, only those are
-        //    considered.  Arch installed with --bootloader-id=GRUB and
-        //    --removable beside a leftover EFI/arch: GRUB, whose image
-        //    fallback_is_grub_copy() then sees, so the fallback is renewed.
-        //    Sparky's fallback is a copy of both directories' GRUB: both stay.
-        //    (So too another system's GRUB on a shared ESP, when the fallback
-        //    is that system's: it is what booted, but it is taken over.)
+        //    considered by steps 4 and 5.  That says what booted, not whose
+        //    it is (on a shared ESP it can be the other system's), so it
+        //    does not hide the directory step 3 names.
         let fallback = on_esp
             .iter()
             .find(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(n.fallback)));
@@ -10083,42 +10108,31 @@ impl Builder<'_> {
             .filter(|(_, fs)| fallback.is_some_and(|fb| fs.iter().any(|f| esp_entries_same(f, fb))))
             .collect();
         if cands.is_empty() {
-            cands = found.iter().collect();
-        }
-        let named = |name: &str| {
-            cands
-                .iter()
-                .find(|(id, _)| id.eq_ignore_ascii_case(name))
-                .map(|(id, _)| id.clone())
-        };
-        // 2. The one the os-release ID names (sparky, debian, kali, arch,
-        //    endeavouros), matched without case.  Installers name the
-        //    directory after the system, and a Debian's EFI/debian is never
-        //    passed over for a derivative's beside it holding Debian's
-        //    signed shim.  Before GRUB_DISTRIBUTOR, which can be the parent
-        //    distribution's (EndeavourOS's is 'Arch', its directory
-        //    EFI/endeavouros).
-        if let Some(id) = self.layout.str_at(&["os", "id"]).and_then(named) {
-            return id;
+            cands = all.clone();
         }
         // 3. The one GRUB_DISTRIBUTOR names, when it is a plain word
         //    (Debian's own is `lsb_release ...`, Kali's and Fedora's run
-        //    the shell: not known without running them): grub-install's
-        //    default bootloader id is its first word, lower-cased, and
-        //    Calamares passes its branding name, which its grubcfg module
-        //    writes as GRUB_DISTRIBUTOR, as --bootloader-id.
+        //    the shell: not known without running them), of all of them:
+        //    grub-install's default bootloader id is its first word,
+        //    lower-cased, and Calamares passes its branding name, which its
+        //    grubcfg module writes as GRUB_DISTRIBUTOR, as --bootloader-id,
+        //    so it is the source's own too.
         let distributor = self
             .layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']))
             .and_then(|d| d.split_whitespace().next());
-        if let Some(id) = distributor.and_then(named) {
+        if let Some(id) = distributor.and_then(|d| named(&all, d)) {
             return id;
         }
+        // Nothing names the source's directory from here on, and steps 4
+        // and 5 are guesses that can be another system's on a shared ESP
+        // (docs/design/sparky.md says which).
+        //
         // 4. Not "debian" when another directory holds the same image as
         //    EFI/debian (a copy of the installer's, as securebootfix's is).
-        //    A source whose ID is "debian" never gets here with EFI/debian a
-        //    candidate: step 2 took it.
+        //    Never reached by a source whose ID is "debian" while there is
+        //    an EFI/debian: step 1 took it.
         if let Some((_, deb)) = cands
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case("debian"))

@@ -889,16 +889,66 @@ layout was covered already):
   - the xfs and swap UUIDs, /home mounted from `luks-<UUID>`;
   - in the boot stage, dracut, then grub2-mkconfig, then efi-dedupe, then
     "CentOS Stream", then setfiles, with no grub2-install.
-- The full suite ran once, with `testvm/holt-warm test linux-og-centos`
-  on cinqcent: 1724 passed, none failed.
+  - `luksFormat`'s every figure pinned: key size, offset, argon2id's
+    memory, parallelism and iterations, hash, metadata and keyslot sizes.
+  - `centos10_backshot1_adopted`: the system after bs1-adopt, which the
+    A100 run backs up. Every crypttab line has the drive's key
+    (`/backshot1/keys/disk-passphrase:LABEL=mybig512`) and
+    `keyfile-timeout=30s`; /home's line is `home`; three `--key-file`s.
+    No problem; /home's volume is made, opened, formatted and mounted as
+    `home`; no keyslot step for the drive's key; nothing in the plan
+    touches 90-backshot1.conf, the 98backshot1-keydev module or
+    /etc/backshot1, which come back as files with the backup; the boot
+    stage is the installer's system's.
+- `refuses_other_systems` checks the refusal message whole, and every
+  SUPPORTED row has its own `assert!(supported(ID, VERSION_ID))` line.
+- Redaction: `release_label` keeps CentOS Stream's DVD label
+  (`CentOS-Stream-10-BaseOS-x86_64`), as it keeps AlmaLinux's.
+- The full suite runs once per change, with `testvm/holt-warm test
+  linux-og-centos`.
 
-**Not changed: a watch item.** In the rescue's chroot no swap is active,
-so host-only dracut may leave the swap's line out of the remade image's
-`etc/crypttab`. The boot opens the swap anyway: the command line has
-`rd.luks.uuid=luks-<the swap's UUID>`, and `resume=` waits for it. The
-HoltTest run will show whether this matters. Changing it (dracut told to
-take the restored crypttab whole) would change restore output for every
-dracut LUKS system, so that is the user's call, with fsmeta and judge.
+**The swap's crypttab line in the remade initramfs (found 2026-12-13; not
+changed: it needs the user).** dracut 107-11.el10, CentOS Stream 10's
+(read from the pinned ISO's RPM):
+
+- Host-only, 90crypt's `module-setup.sh` filters `/etc/crypttab` into the
+  image. A line goes in when its options have `force` or
+  `x-initrd.attach`, or when its device is a crypto_LUKS device in
+  `host_fs_types`. Nothing else, `install_items` aside, puts crypttab in.
+- `host_fs_types` comes from the host devices: the mount points `/`,
+  `/boot`, `/usr` and the like, `--add-device`, fstab's `x-initrd.mount`,
+  and the swaps in `/proc/swaps` that fstab names (`/usr/bin/dracut`,
+  "TODO - with sysroot, /proc/swaps is not relevant").
+- Load's `DRACUT_EACH_KERNEL` runs in the chroot with the rescue's /proc
+  bound in, and the rescue has no swap on. So the remade image keeps the
+  root's line (`x-initrd.attach`) and loses the swap's. The source image
+  had it: it was made on the running system, its swap on.
+- **Anaconda's system** boots the same either way. The command line's
+  `rd.luks.uuid=luks-<the swap's UUID>` makes the swap's unit in the
+  initramfs, and the one typed passphrase is cached for it. Only the
+  image's content differs, which judge's BOOT_STAGE doesn't compare.
+- **The BackShot1-adopted system** (the A100 run's) differs at boot.
+  bs1-adopt's 90-backshot1.conf has no `install_items+=" /etc/crypttab "`:
+  bs1-luks adds that only when the first remake's image lacks a line
+  (`LK_TAB_MISSING`), and rehearsal 5's remake had both lines, so the
+  log has no "isn't host-only" fallback. The swap gets the drive's key
+  only from the image's crypttab. Without that line,
+  `rd.luks.uuid` opens the swap with no key, and nothing typed is cached
+  (the root opened with the drive's key). The restored A100 would wait at
+  a passphrase prompt for the swap.
+- **A fix, for the user to approve:** `DRACUT_EACH_KERNEL` passes
+  `--add-device` for each device the restored image's own `etc/crypttab`
+  names (`lsinitrd -k KVER -f etc/crypttab`, field 2, where it is a block
+  device in the chroot). That is the same rule as its kernel modules and
+  resume: the remade image keeps what the source's had. It changes restore
+  output (the initramfs's crypttab and `etc/cmdline.d/90crypt.conf`) for
+  every dracut system whose image had a crypttab line that the rescue's
+  chroot doesn't make host-only: a LUKS swap of its own (this layout),
+  and any line bs1-adopt or a person forced in. LUKS on / alone, or LVM in
+  LUKS (Rocky, AlmaLinux), already keeps its line and would be unchanged.
+  fsmeta and judge don't see the difference (BOOT_STAGE), so the
+  comparison is `lsinitrd -f etc/crypttab` on the source's and the
+  restored image.
 
 ## HoltTest guest
 
@@ -1080,8 +1130,10 @@ excused for centos):
 - **The NIC name:** the guest's build checks it under its own `-nic`,
   which is vm-run's. A run whose boots don't answer on SSH, while the
   console shows GDM, points here.
-- **The swap's crypttab line** in the remade initramfs (above): swap must
-  be on in the restored boot's health check.
+- **The swap's crypttab line** in the remade initramfs (above): the
+  HoltTest guest is Anaconda's system, so its restored boot opens the swap
+  with the typed passphrase and health shows swap on. The adopted A100
+  restore needs the fix above first.
 - **SELinux:** ht1.sh's SELinux note covers `rocky*` and `fedora*` only,
   so `centos` gets none. The build checks enforcing and no AVC on the
   source.

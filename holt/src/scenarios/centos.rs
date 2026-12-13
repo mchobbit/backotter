@@ -11,7 +11,9 @@
 //! line Anaconda's `x-initrd.attach` and kdump's `link-volume-key`.  Each
 //! LUKS2 header has Anaconda's persistent `allow-discards`.  shim and GRUB in
 //! EFI/centos (and shim as EFI/BOOT/BOOTX64.EFI), grub2-mkconfig with BLS
-//! entries, dracut, SELinux enforcing.
+//! entries, dracut, SELinux enforcing.  Also the same system after
+//! BackShot1's bs1-adopt (the A100 run's source): every crypttab line the
+//! backup drive's key, /home's named `home`.
 
 use super::{arr, efi_load_option, plan_text, put, run, s};
 use crate::json::Value;
@@ -470,14 +472,25 @@ fn centos10_guest() {
                 l.starts_with("cryptsetup luksFormat ") && l.ends_with(&format!(" /dev/vdb{n}"))
             })
             .expect(&asm);
+        // The header's own figures (luks::sample::luks2's): the cipher,
+        // key size and sector size, the data offset, the metadata and
+        // keyslot areas, and the keyslot's argon2id cost.
         for a in [
             "--type=luks2",
             "--cipher=aes-xts-plain64",
+            "--key-size=512",
             "--sector-size=4096",
+            "--offset=32768",
             "--pbkdf=argon2id",
+            "--pbkdf-memory=1048576",
+            "--pbkdf-parallel=4",
+            "--pbkdf-force-iterations=4",
+            "--hash=sha256",
+            "--luks2-metadata-size=16384",
+            "--luks2-keyslots-size=16744448",
             &format!("--uuid={luks}"),
         ] {
-            assert!(f.contains(a), "{a}: {f}");
+            assert!(f.split(' ').any(|w| w == a), "{a}: {f}");
         }
         assert!(
             asm.contains(&format!(
@@ -590,4 +603,170 @@ fn centos10_home_race_plans_the_same() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert_eq!(plan_text(&a), plan_text(&b));
     assert_eq!(a.notes, b.notes);
+}
+
+/// The key BackShot1's bs1-adopt gives every volume (family S, the
+/// backup drive mybig512's key file; docs/design/centos.md "BackShot1's
+/// unlock: family S"), as crypttab's key field.
+const BS1_KEY: &str = "/backshot1/keys/disk-passphrase:LABEL=mybig512";
+
+/// The system as the A100 run backs it up: CentOS Stream 10 after
+/// `bs1-adopt` (rehearsals 4 and 5).  crypttab's three lines have the
+/// drive's key and `keyfile-timeout=30s` after the installer's options,
+/// tab-separated as bs1-luks writes them, and /home's line is named `home`,
+/// gpt-auto's name, so /home is open as `home` at every boot.  Beside it,
+/// bs1-adopt's own files: dracut's 90-backshot1.conf (the drive's drivers
+/// and file system, the keydev module), the 98backshot1-keydev module that
+/// makes /run/systemd/cryptsetup/keydev-home under SELinux, the record and
+/// the sleep drop-in.  The plan is load's with each volume's
+/// `--key-file NAME=FILE`.
+fn centos_adopted_plan() -> (Value, Built) {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let (t, runner) = centos("home");
+    let line = |name: &str, uuid: &str, opts: &str| {
+        format!("{name}\tUUID={uuid}\t{BS1_KEY}\t{opts},keyfile-timeout=30s\n")
+    };
+    let tab = [
+        line(
+            &format!("luks-{ROOT_LUKS}"),
+            ROOT_LUKS,
+            &format!(
+                "discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-{ROOT_LUKS}"
+            ),
+        ),
+        line(&format!("luks-{SWAP_LUKS}"), SWAP_LUKS, "discard"),
+        line("home", HOME_LUKS, "discard"),
+    ]
+    .concat();
+    t.file("/etc/crypttab", tab)
+        .file(
+            "/etc/dracut.conf.d/90-backshot1.conf",
+            "# BackShot1 (bs1-adopt): what reading the LUKS key from the backup drive takes.\n# TESTBED ONLY; bs1-adopt --luks-off removes it.\nadd_drivers+=\" usb_storage uas xhci_pci \"\nfilesystems+=\" xfs \"\nadd_dracutmodules+=\" backshot1-keydev \"\n",
+        )
+        .file(
+            "/usr/lib/dracut/modules.d/98backshot1-keydev/module-setup.sh",
+            "#!/bin/bash\n# BackShot1 (bs1-adopt): /run/systemd/cryptsetup/keydev-home, made by the initramfs.\ncheck() { return 255; }\ninstall() { inst_simple \"$moddir/backshot1-keydev.conf\" /usr/lib/tmpfiles.d/backshot1-keydev.conf; }\n",
+        )
+        .file(
+            "/etc/backshot1/luks-unlock",
+            format!("family=S\ngenerator=dracut\nlabel=mybig512\npath=/backshot1/keys/disk-passphrase\nfstype=xfs\nrenamed=home:{HOME_LUKS}:luks-{HOME_LUKS}\n"),
+        )
+        .file(
+            "/etc/systemd/sleep.conf.d/90-backshot1.conf",
+            "[Sleep]\nAllowHibernation=no\n",
+        );
+    let v = run(&t, true, runner);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let args: Vec<String> = [
+        "l.json".to_string(),
+        "--key-file".into(),
+        format!("luks-{ROOT_LUKS}=/root/disk-passphrase"),
+        "--key-file".into(),
+        format!("luks-{SWAP_LUKS}=/root/disk-passphrase"),
+        "--key-file".into(),
+        "home=/root/disk-passphrase".into(),
+    ]
+    .into();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        },
+    );
+    (v, b)
+}
+
+/// The BackShot1-adopted system the A100 run restores: no problem; each
+/// volume made and opened with its --key-file under crypttab's name, /home's
+/// `home` (crypttab's now, not only gpt-auto's), and formatted and mounted
+/// there; crypttab's drive key (PATH:LABEL=, a key on another device) gets
+/// no keyslot from load and no key-file step; the plan has no word of
+/// bs1-adopt's files (90-backshot1.conf, the 98backshot1-keydev module,
+/// /etc/backshot1, the sleep drop-in): they come back as files with the
+/// rest of the backup, and the boot stage's dracut reads them there.
+#[test]
+fn centos10_backshot1_adopted() {
+    let (v, b) = centos_adopted_plan();
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let tab: Vec<(&str, &str, &str)> = arr(&v, &["storage", "crypttab"])
+        .iter()
+        .map(|e| (s(e, &["name"]), s(e, &["key_file"]), s(e, &["resolves_to"])))
+        .collect();
+    let (r, w) = (format!("luks-{ROOT_LUKS}"), format!("luks-{SWAP_LUKS}"));
+    assert_eq!(
+        tab,
+        [
+            (r.as_str(), BS1_KEY, "vda3"),
+            (w.as_str(), BS1_KEY, "vda4"),
+            ("home", BS1_KEY, "vda5")
+        ]
+    );
+    for i in 0..3 {
+        let o: Vec<&str> = arr(&v, &["storage", "crypttab", &i.to_string(), "options"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(o.last(), Some(&"keyfile-timeout=30s"), "{o:?}");
+        assert_eq!(o.first(), Some(&"discard"), "{o:?}");
+    }
+    let asm = stage(&b, Stage::Assemble);
+    for (n, name) in [(3, r.as_str()), (4, w.as_str()), (5, "home")] {
+        assert!(
+            asm.lines().any(|l| l.starts_with("cryptsetup luksFormat ")
+                && l.ends_with(&format!(" --key-file=/root/disk-passphrase /dev/vdb{n}"))),
+            "vdb{n}: {asm}"
+        );
+        assert!(
+            asm.contains(&format!(
+                "cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/vdb{n} {name}\n"
+            )),
+            "{name}: {asm}"
+        );
+    }
+    assert!(!asm.contains(&format!("luks-{HOME_LUKS}")), "{asm}");
+    let fmt = stage(&b, Stage::Format);
+    assert!(
+        fmt.lines().any(|l| l.starts_with("mkfs.xfs ")
+            && l.contains(&format!("uuid={HOME_XFS},"))
+            && l.ends_with(" /dev/mapper/home")),
+        "{fmt}"
+    );
+    assert!(
+        stage(&b, Stage::Mount)
+            .contains("mount -t xfs -o defaults /dev/mapper/home /mnt/bko-target/home\n"),
+        "{}",
+        stage(&b, Stage::Mount)
+    );
+    let all = plan_text(&b);
+    for no in [
+        "luksAddKey",
+        "--test-passphrase",
+        "luksRemoveKey",
+        "90-backshot1",
+        "backshot1-keydev",
+        "/etc/backshot1",
+        "/backshot1/keys",
+    ] {
+        assert!(!all.contains(no), "{no}: {all}");
+    }
+    // The boot stage is the installer's system's: dracut for each kernel in
+    // the chroot, where the restored dracut.conf.d and modules.d are.
+    let bt = stage(&b, Stage::Boot);
+    assert!(
+        bt.contains(&format!(
+            "chroot /mnt/bko-target sh -c {}\n",
+            shell_quote(crate::load::commands::DRACUT_EACH_KERNEL)
+        )),
+        "{bt}"
+    );
+    assert_eq!(
+        bt,
+        stage(&centos_plan("home").1, Stage::Boot),
+        "the boot stage as the installer's system's"
+    );
 }

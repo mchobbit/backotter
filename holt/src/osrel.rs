@@ -604,10 +604,85 @@ pub(crate) mod tests {
         assert!(check_supported(Some(&parse(neon))).is_ok());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "22.04")))).is_err());
         assert!(check_supported(Some(&parse(&neon.replace("24.04", "26.04")))).is_err());
-        // Every row's name, in the table's order: the message is
-        // supported_names() whole (each OS's own test checks its row).
-        assert!(e.contains(&format!("supports only {} for now", supported_names())), "{e}");
-        assert!(SUPPORTED.iter().all(|r| e.contains(r.2)), "{e}");
+        // The refusal names the whole table, as supported_names() lists it.
+        assert_eq!(
+            e,
+            format!(
+                "this is Debian GNU/Linux 10 (buster) (ID=debian, VERSION_ID=10), and bko-holt dump supports only {} for now",
+                supported_names()
+            )
+        );
+        assert_eq!(supported_names().matches(", ").count() + 2, SUPPORTED.len());
+        // Every SUPPORTED row, one line each, as dump matches it (ID and a
+        // VERSION_ID its major takes): a row lost or mistyped fails here.
+        // Each OS branch adds its own row's line.
+        assert!(supported("debian", "13"));
+        assert!(supported("linuxmint", "22.2"));
+        assert!(supported("ubuntu", "24.04"));
+        assert!(supported("ubuntu", "26.04"));
+        assert!(supported("zorin", "18"));
+        assert!(supported("neon", "24.04"));
+        assert!(supported("elementary", "8.1"));
+        assert!(supported("arch", ""));
+        assert!(supported("fedora", "44"));
+        assert!(supported("fedora", "45"));
+        assert!(supported("ultramarine", "45"));
+        assert!(supported("nobara", "44"));
+        assert!(supported("alpine", "3.24.3"));
+        assert!(supported("artix", "20261102"));
+        assert!(supported("aerynos", "2026.11"));
+        assert!(supported("solus", "4.8"));
+        assert!(supported("debian", "12"));
+        assert!(supported("devuan", "6"));
+        assert!(supported("pop", "24.04"));
+        assert!(supported("vanilla", "3"));
+        assert!(supported("cachyos", ""));
+        assert!(supported("void", ""));
+        assert!(supported("nixos", "26.05"));
+        assert!(supported("guix", ""));
+        assert!(supported("opensuse-tumbleweed", "20261101"));
+        assert!(supported("opensuse-microos", "20261101"));
+        assert!(supported("aeon", "20261101"));
+        assert!(supported("opensuse-leap", "16.0"));
+        assert!(supported("rocky", "10.2"));
+        assert!(supported("almalinux", "10.3"));
+        assert!(supported("centos", "10"));
+        assert!(supported("mageia", "10"));
+        assert!(supported("pclinuxos", "2026"));
+        assert!(supported("qubes", "4.3"));
+        assert!(supported("omarchy", "3.1"));
+        assert!(supported("kaos", "2026.11"));
+        assert!(supported("endeavouros", ""));
+        assert!(supported("manjaro", ""));
+        assert!(supported("biglinux", ""));
+        assert!(supported("garuda", ""));
+        assert!(supported("slackware", "15.0"));
+        assert!(supported("chimera", "20261101"));
+        assert!(supported("gentoo", "2.18"));
+        assert!(supported("bazzite", "44"));
+        assert!(supported("pika", "4"));
+        assert!(supported("anduinos", "2"));
+        assert!(supported("kali", "2026.4"));
+        assert!(supported("kde-linux", "202611"));
+        assert!(supported("steamos", "3.7"));
+        assert!(supported("org.gnome.os", "51"));
+        assert!(supported("freebsd", "14.3"));
+        assert!(supported("freebsd", "15.0"));
+        assert!(supported("hardenedbsd", "15.0"));
+        assert!(supported("ghostbsd", "26.01"));
+        assert!(supported("netbsd", "11.0"));
+        assert!(supported("alpinebsd", "1"));
+        assert!(supported("openbsd", "8.0"));
+        assert!(supported("dragonfly", "6.4"));
+        assert!(supported("haiku", "1"));
+        assert!(supported("omnios", "r151056"));
+        assert!(supported("openindiana", "2026.10"));
+        assert!(supported("redox", ""));
+        assert!(supported("sculpt", ""));
+        assert!(supported("ubuntu-core", "24"));
+        assert!(supported("tinyhat", "1"));
+        assert!(supported("puppy", "2606"));
+        assert!(supported("easyos", "7.5"));
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -1442,8 +1517,18 @@ pub(crate) mod tests {
     fn centos10() {
         let o = parse(CENTOS10);
         assert_eq!(
-            (o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE"), o.get("NAME")),
-            (Some("centos"), Some("10"), Some("rhel fedora"), Some("CentOS Stream"))
+            (
+                o.get("ID"),
+                o.get("VERSION_ID"),
+                o.get("ID_LIKE"),
+                o.get("NAME")
+            ),
+            (
+                Some("centos"),
+                Some("10"),
+                Some("rhel fedora"),
+                Some("CentOS Stream")
+            )
         );
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("centos", "10"));

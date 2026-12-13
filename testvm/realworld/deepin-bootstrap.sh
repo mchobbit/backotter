@@ -6,7 +6,10 @@
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
 # docs/design/deepin.md has the research.  Rehearsed to a PASS by
-# deepin-bootstrap-qemu.sh (run 5, 2026-12-13), never run on real hardware.
+# deepin-bootstrap-qemu.sh (run 5, 2026-12-13).  Run once on real hardware
+# (x13, 2026-12-13), from a caller with umask 077: an unusable system, which is
+# why the caller's umask and environment are no longer used (below).  Not yet
+# run since, in QEMU or on a machine.
 # As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
@@ -113,6 +116,12 @@
 # pick the directory up.  A check after the hooks looks for that kernel's name
 # in the installed system.
 #
+# Nothing of the caller's reaches the installer but the arguments: umask 022
+# (deepin's installer makes the installed system's own directories with mkdir
+# -p), and a fixed environment, stdin and SIGPIPE (the re-exec below).  What is
+# secret is made private where it is written, and the last check looks at the
+# installed system as a user who isn't root.
+#
 # If the hooks fail, the log has where (BKO-ERR lines: each command that
 # failed in a job, as written, its variables not expanded) and, before
 # everything is unmounted, the mounts, the disk and the kernel's last
@@ -127,6 +136,11 @@
 # Prints BKO-DEEPIN-INSTALL-OK.
 
 set -euo pipefail
+# Before anything is made, and for everything this starts.  With the caller's
+# 077 deepin's installer left /usr, /etc, /var and the overlays' upper dirs
+# 0700, and no service of the installed system that isn't root's could start
+# (x13).  Each secret below has a umask 077 of its own.
+umask 022
 ARGS=("$@")
 LUKS=no
 if [[ ${1:-} == --luks ]]; then LUKS=yes; shift; fi
@@ -427,6 +441,33 @@ take_apart() {
     done
 }
 
+# closed_dirs DIR...: those of the directories that a user who isn't root
+# can't list and enter (no r and x for others), as "MODE DIR", and those that
+# aren't there (a pattern that matched nothing).
+closed_dirs() {
+    local d m
+    for d in "$@"; do
+        if [[ ! -d $d ]]; then echo "missing $d"; continue; fi
+        m=$(ls -ld "$d/.")
+        m=${m:0:10}
+        [[ ${m:7:1} == r && ${m:9:1} == [xt] ]] || echo "$m $d"
+    done
+}
+# open_dirs TARGET ROOTA DATA: the directories that have to be open to
+# everyone: in the mounted TARGET, on ROOTA (its own ones, under TARGET's
+# mounts) and on DATA (_dde_data).  All 0755 (/tmp 1777) where umask 022 made
+# them, as far as run 5 shows them.  Left out: /boot and /root (0700 in run 5
+# too), and what run 5 doesn't show and no one enters by its path (the
+# overlays' work dirs, the deployments' own top directories).
+open_dirs() {
+    local t=$1 r=$2 p=$3
+    printf '%s\n' "$t" "$t"/{usr,usr/bin,usr/sbin,usr/lib,usr/lib/systemd,usr/local,etc,opt,var,var/lib,home} \
+        "$r" "$r"/{dev,etc,home,media,mnt,opt,persistent,proc,run,srv,sys,sysroot,tmp,usr,var} \
+        "$r"/ostree{,/deploy,/deploy/deepin,/deploy/deepin/deploy} "$r"/ostree/deploy/deepin/deploy/*/{usr,etc} \
+        "$p" "$p"/{home,var,ostree,ostree/data,overlay,overlay/data} \
+        "$p"/overlay/data/*.[0-9]* "$p"/overlay/data/*.[0-9]*/*-upper "$p"/overlay/data/layer-* "$p"/overlay/data/layer-*/{usr,etc,opt}
+}
+
 # nvram_entry: the number of the first deepin entry that boots shim, from
 # "efibootmgr -v" (stdin).  It reads to the end: leaving at the match would
 # kill efibootmgr by SIGPIPE where the list is long, and pipefail the script.
@@ -442,8 +483,20 @@ nvram_entry() {
 # A mount namespace of its own: the installer mounts and unmounts freely
 # (umount -Rlf /target, binds of /run and /dev), and none of it may reach
 # the rescue's own mounts; whatever is left goes with the namespace.
+# And nothing of the caller's, so that an ssh session, a systemd unit and a
+# console give the same install: the environment is this list (in_r gives the
+# chroot its own; here LC_ALL, LVM's, BASH_ENV or TMPDIR would change what the
+# rescue's tools print and do), stdin is /dev/null (ssh's is a pipe, a unit's
+# /dev/null), and SIGPIPE kills again (systemd starts a unit with it ignored,
+# a shell can't undo that and every child inherits it: python3 does).
 if [[ ${BKO_DEEPIN_NS:-} != 1 ]]; then
-    exec unshare --mount --propagation private env BKO_DEEPIN_NS=1 bash "$0" "${ARGS[@]}"
+    command -v python3 >/dev/null || die "this system has no python3"
+    exec unshare --mount --propagation private \
+        env -i BKO_DEEPIN_NS=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb LANG=C.UTF-8 \
+        python3 -I -c 'import os, signal, sys
+for s in (signal.SIGPIPE, signal.SIGXFSZ):    # python itself ignores both
+    signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "${ARGS[@]}" </dev/null
 fi
 [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI"
 [[ -s $ISO ]] || die "no $ISO"
@@ -485,7 +538,7 @@ sum=$(sha256sum "$ISO" | cut -d' ' -f1)
 
 mkdir -p "$W"
 mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"
-mkdir -p "$W"/{iso,base,extra,upper,work,root,oem}
+mkdir -p "$W"/{iso,base,extra,upper,work,root,oem,roota,data}
 R=$W/root
 VG=
 HOOKS_BEGUN=
@@ -493,6 +546,7 @@ HOST_SWAPS=()
 cleanup() {
     set +e
     rm -f "$R/run/bko-deepin-password"
+    for m in "$W/roota" "$W/data"; do mountpoint -q "$m" && umount "$m"; done
     findmnt -rn "$R/target" >/dev/null && umount -R "$R/target" 2>/dev/null || umount -Rl "$R/target" 2>/dev/null
     for s in $(lsblk -lnpo NAME "$DISK" 2>/dev/null); do swapoff "$s" 2>/dev/null; done
     [[ -z $VG ]] || vgchange -an "$VG" >/dev/null 2>&1
@@ -566,6 +620,7 @@ for k in DI_EFI_SIZE_CONFIG:$EFI_MIB DI_BOOT_SIZE_CONFIG:$BOOT_MIB DI_ROOTA_SIZE
 done
 pwfile=$KEYS/deepin-password
 if [[ ! -s $pwfile ]]; then
+    rm -f "$pwfile"      # an empty one would keep its mode
     (umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=\n' >"$pwfile")
     echo "made $USERNAME's password: $pwfile"
 fi
@@ -786,15 +841,17 @@ rm -f "$T/etc/default/grub.d/99-bko-no-os-prober.cfg"
 ! grep -qw nomodeset "$T/etc/default/grub" || die "the installed /etc/default/grub has nomodeset, from the rescue's command line"
 rh=$(root_home <"$T/etc/fstab")
 install -d -m 700 "$T$rh/.ssh"
-install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
-install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key"
+# umask 077 too: not every install(1) creates the file with -m's mode.
+(umask 077
+ install -m 600 "$KEYS/authorized_keys" "$T$rh/.ssh/authorized_keys"
+ install -m 600 "$KEYS/ssh_host_ed25519_key" "$T/etc/ssh/ssh_host_ed25519_key")
 install -m 644 "$KEYS/ssh_host_ed25519_key.pub" "$T/etc/ssh/ssh_host_ed25519_key.pub"
 [[ -x $T/usr/sbin/sshd ]] || die "openssh-server isn't installed in the target"
 systemctl --root="$T" enable ssh.service
 avahi=$(systemctl --root="$T" is-enabled avahi-daemon.service 2>&1 || true)
 [[ $avahi == enabled ]] || systemctl --root="$T" enable avahi-daemon.service
-mkdir -p "$T/var/log/bko-deepin-install"
-cp "$W/hooks.log" "$T/var/log/bko-deepin-install/"
+install -d -m 700 "$T/var/log/bko-deepin-install"
+(umask 077; install -m 600 "$W/hooks.log" "$T/var/log/bko-deepin-install/hooks.log")
 # The user's password, and with --luks the passphrase (and the base64 the
 # config held), in no file of the installed system's /etc, logs, /boot,
 # root's home, overlay layers or ostree repos (bare repos keep file objects
@@ -836,8 +893,28 @@ entry=$(efibootmgr -v | nvram_entry)
 [[ ${order%%,*} == "$entry" ]] || die "Boot$entry (deepin) isn't first in BootOrder: $order"
 echo "NVRAM: Boot$entry deepin, first in BootOrder"
 
+# The last check.  /target is mounted as the next boot mounts it: delete_boot_1
+# ran deepin-immutable-mount-root, the initramfs's own script, for the
+# deployment that boots (in run 5 the same base, layer and upper dirs as on
+# the booted system).  The directories under its mounts are seen through plain
+# binds of Roota and _dde_data.
+step "the installed system as a user who isn't root sees it"
+mount --bind "$T" "$W/roota"
+mount --bind "$T/persistent" "$W/data"
+mapfile -t dirs < <(open_dirs "$T" "$W/roota" "$W/data")
+closed=$(closed_dirs "${dirs[@]}")
+umount "$W/roota"
+umount "$W/data"
+[[ -z $closed ]] || die "only root can enter these directories of the installed system, or they aren't there:
+$closed"
+# What failed on x13: dbus-daemon, started by a user who isn't root.
+chroot "$T" /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups /bin/sh -ec \
+    '/usr/bin/true; /usr/bin/dbus-daemon --version >/dev/null; test -r /etc/passwd; ls /usr/bin /etc /opt /var/lib >/dev/null' ||
+    die "a user who isn't root (uid 65534) can't run programs in the installed system"
+echo "${#dirs[@]} directories are open to everyone, and uid 65534 runs dbus-daemon --version"
+
 step "taking the chroot away"
-cp "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null || true
+(umask 077; install -m 600 "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null) || true
 cleanup
 trap - EXIT
 [[ ! -e /dev/mapper/$CRYPT_MAP ]] || die "$CRYPT_MAP is still open"

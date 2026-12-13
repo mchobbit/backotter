@@ -4,7 +4,9 @@
 # and its "full disk encryption" (--luks), from the ISO on a fake mybig512;
 # then that disk boots GRUB (shim) by the NVRAM entry the installer made, the
 # passphrase typed blind on the keyboard for usec-askpass's Plymouth prompt.
-# PASSed on 2026-12-13 (docs/design/deepin.md).  On a KVM host, through QEMU's user
+# PASSed on 2026-12-13 (docs/design/deepin.md; before umask 077, the checks of
+# the desktop's services and the script's fixed environment, which haven't run
+# yet).  On a KVM host, through QEMU's user
 # network (the bootstrap downloads openssh-server's debs once, into the
 # drive, beside the ISO):
 #
@@ -26,7 +28,8 @@
 # (the installer sizes swap from it).  Four boots:
 #
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh
-#           --luks; then nothing of the disk or /run/bko-deepin still mounted
+#           --luks, under umask 077 (as x13's caller had, whose install was
+#           unusable); then nothing of the disk or /run/bko-deepin still mounted
 #           in any process's mount namespace, no LUKS mapping or VG left
 #           active, no loop device the stick didn't have before, the
 #           stick's own swap on again, an NVRAM entry for
@@ -39,7 +42,9 @@
 #           answers with the fixed host key.  Then: the installer's first
 #           boot work ended (deepin-installer-extra.service), the boot
 #           finished with no failed unit (but the one deepin's own deploy
-#           leaves, only_deepins_mask below), the firmware booted
+#           leaves, only_deepins_mask below), dbus, NetworkManager, logind and
+#           the display manager (lightdm) active, programs run as uid 65534,
+#           the firmware booted
 #           \EFI\deepin\shimx64.efi,
 #           os-release ID=deepin, the host name, /run/ostree-booted (the
 #           marker bko-holt's ostree::detect reads), the layout (p3 LUKS2
@@ -323,6 +328,8 @@ r ls -la /boot /boot/immutable /boot/usec-crypt /run/ostree-booted /persistent /
 echo "--- grub.cfg"; grep -E "^\s*(menuentry|submenu|linux|initrd)\s" /boot/grub/grub.cfg | cut -c1-400
 r ls /etc/default/grub.d
 for d in / /usr /etc /opt /var /usr/local /boot; do [ -w "$d" ] && echo "--- $d: writable" || echo "--- $d: read-only"; done
+r stat -c "%a %U:%G %n" / /dev /etc /home /mnt /opt /proc /run /srv /sys /sysroot /tmp /usr /usr/bin /usr/local /var /var/lib /ostree /ostree/deploy/deepin/deploy /ostree/deploy/deepin/deploy/* /ostree/deploy/deepin/deploy/*/* /persistent/ostree/data /persistent/ostree/data/* /persistent/overlay/data /persistent/overlay/data/* /persistent/overlay/data/*/*
+r systemctl show -p Id,ActiveState,SubState dbus.service NetworkManager.service systemd-logind.service display-manager.service
 r grep -H . /sys/module/overlay/parameters/index /sys/module/overlay/parameters/metacopy /sys/module/overlay/parameters/redirect_dir
 r ls -ld /var/lib/dpkg /usr/lib/dpkg/var /usr/bin/apt-get /usr/bin/apt-get.real; r readlink -f /var/lib/dpkg/status; r dpkg-query -W openssh-server deepin-immutable-ctl
 echo "--- apt-get.real -s"; apt-get.real -s -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= install --reinstall openssh-server 2>&1 | tail -n 8
@@ -353,6 +360,15 @@ system_checks() {
     else
         check "$n: no unit failed: $(tr '\n' ' ' <"$W/failed-$n.log")" test ! -s "$W/failed-$n.log"
     fi
+    # What umask 077 broke on x13.  display-manager.service is a link to
+    # lightdm.service (the ISO's /etc; ddm is installed too).
+    check "$n: dbus, NetworkManager, logind and the display manager are active" \
+        on root 'r=0; for u in dbus NetworkManager systemd-logind display-manager; do s=$(systemctl is-active $u.service); [ "$s" = active ] || { echo "        $u.service: $s"; r=1; }; done; exit $r'
+    check "$n: the display manager is lightdm" on root 'test "$(systemctl show -p Id --value display-manager.service)" = lightdm.service'
+    check "$n: uid 65534 can run programs" \
+        on root 'setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/dbus-daemon --version >/dev/null'
+    check "$n: the host key, root's authorized_keys and the kept hooks' log are 0600" \
+        on root 'test "$(stat -c %a /etc/ssh/ssh_host_ed25519_key /root/.ssh/authorized_keys /var/log/bko-deepin-install/hooks.log | sort -u)" = 600'
     check "$n: os-release says ID=deepin" grep -qx 'ID=deepin' "$W/facts-$n.log"
     check "$n: hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
     check "$n: /run/ostree-booted is there (what ostree::detect reads)" on root 'test -e /run/ostree-booted'
@@ -424,7 +440,8 @@ on backotter 'cat /proc/swaps' >"$W/swaps-before.txt"
 echo "  staged in $((SECONDS - t0)) s"
 t0=$SECONDS
 set +e
-ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/deepin-bootstrap.sh --luks $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+# umask 077: the caller's must not matter (it did on x13).
+ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh --luks $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  deepin-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -446,7 +463,9 @@ on backotter 'cat /proc/swaps' >"$W/swaps-after.txt" || true
 check "the stick's own swap is on again" test "$(awk '{ print $1, $5 }' "$W/swaps-after.txt")" = "$(awk '{ print $1, $5 }' "$W/swaps-before.txt")"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\deepin\\shimx64.efi" grep -qi 'EFI.deepin.shimx64.efi' "$W/efibootmgr-rescue.txt"
-check "openssh-server's debs were kept beside the ISO" on backotter "test -s $P/$(basename "$ISO" .iso).debs/SHA256SUMS"
+check "openssh-server's debs were kept beside the ISO" on backotter "sudo -n test -s $P/$(basename "$ISO" .iso).debs/SHA256SUMS"
+check "bko's password on $BIG and the hooks' log on the stick are 0600" \
+    on backotter "test \"\$(sudo -n stat -c %a $KD/deepin-password /var/log/bko-deepin-install.log | sort -u)\" = 600"
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
 vm_off backotter 'sudo -n systemctl poweroff'
 

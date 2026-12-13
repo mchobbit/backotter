@@ -5,8 +5,10 @@ Status, 2026-12-13: the install-and-boot rehearsal in QEMU **PASSes** (run 5,
 install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
 `testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). bko-holt and
 BackShot1 are unchanged; the last section lists what they lack, so no backup
-or restore of deepin has been tried. Nothing has been installed on real
-hardware. Apart from what is marked as seen in QEMU, the findings below come
+or restore of deepin has been tried. The one install on real hardware (x13,
+2026-12-13) booted but is unusable, because the script passed its caller's
+umask on to deepin's installer; the fix is in the script and has not been run
+yet, in QEMU or on a machine ("x13, first install" below). Apart from what is marked as seen in QEMU, the findings below come
 from reading the ISO's files and deepin-installer's source.
 
 The five runs, all on 2026-12-13:
@@ -143,10 +145,12 @@ built by `deepin-installer-parted` from the operation list the GUI writes.
 runs as root on the rescue stick. It uses deepin's own installer backend,
 not a hand-made layout, so the install is what deepin's installer produces.
 
-1. Checks the arguments. Then the root check, and a re-exec under
-   `unshare --mount --propagation private`, so none of the installer's
-   mounts (`umount -Rlf /target`, binds of `/run` and `/dev`) reach the
-   rescue's own mounts.
+1. Sets umask 022 and checks the arguments. Then the root check, and a
+   re-exec under `unshare --mount --propagation private`, so none of the
+   installer's mounts (`umount -Rlf /target`, binds of `/run` and `/dev`)
+   reach the rescue's own mounts. The re-exec also drops what is the
+   caller's: a fixed environment, stdin from `/dev/null`, SIGPIPE at its
+   default ("x13, first install" has why).
 2. Chooses the disk by its whole serial only (`lsblk -r`, so a serial with
    blanks never matches one of its words). It refuses USB disks, disks with
    anything mounted, the disk the ISO is on, and any swap on another disk
@@ -265,7 +269,9 @@ not a hand-made layout, so the install is what deepin's installer produces.
       home, the overlay uppers or the ostree repos (`/ostree`,
       `/persistent/ostree`: a bare repo keeps file objects as plain files);
     - prints the facts and checks that the deepin NVRAM entry is first in
-      BootOrder.
+      BootOrder;
+    - checks last that a user who isn't root can enter the installed system's
+      directories and run a program there ("x13, first install").
     It prints `BKO-DEEPIN-INSTALL-OK`.
 
 Departures from the GUI, each made to protect the rescue machine or to keep
@@ -311,14 +317,15 @@ default port 3013):
   `/mnt/bko-ram/deepin-rehearse` (report only: `/mnt/bko-ram` is protected).
 - It uses an 80 GiB NVMe disk with serial `BKODEEPINTEST`, a fake mybig512
   on USB, 8 GiB of RAM, and OVMF's Secure Boot build with an empty store.
-- The rescue boot runs `--luks` and checks that nothing is left mounted or
-  open in any namespace.
+- The rescue boot runs `--luks` under umask 077 and checks that nothing is
+  left mounted or open in any namespace.
 - The deepin boot types the passphrase blind for usec-askpass's Plymouth
   prompt (`omarchy/type-luks-passphrase.py`), waits for root's SSH and the
   installer's first-boot work, and checks the layout (root='s UUID against
   Roota's and `persistent_uuid.conf`'s against `_dde_data`'s, on the VG on
   `luks_crypt0`, and what is mounted at `/` and `/persistent`) and services
-  above. The only failed unit it lets pass is the masked cleanup timer (see
+  above, and that dbus, NetworkManager, systemd-logind and the display
+  manager (lightdm) are active. The only failed unit it lets pass is the masked cleanup timer (see
   "The system"). It records what `bs1-verify --unlock` and the journal's
   lines about usec-askpass say without checking them.
 - The settled boot is a second typed one, with the same checks and no failed
@@ -376,8 +383,14 @@ On the first boot, with no TPM, `--luks`, 80 GiB and 8 GiB of RAM:
 - **Packages.** `apt`, `apt-get`, `dpkg` and `update-initramfs` are diverted
   to `immutable-adapter.sh`, which runs `deepin-immutable-ctl admin exec --
   <command>.real` in immutable mode (read in its files, not seen run).
-- **The desktop** logs `bko` in by itself, and mounted the USB drive at
-  `/media/bko/mybig512`. BackShot1 must expect its drive mounted there.
+- **The desktop** shows a screen that asks for `bko`'s password (run 5's
+  screenshots of both typed boots, 150 s and 90 s after power-on). Behind it a
+  session of `bko`'s is already open: in run 5's journals lightdm opens one
+  through the PAM service `deepin-lightdm-autologin`, `dde-lock` starts
+  seconds later, and udisks mounts the USB drive at `/media/bko/mybig512` "on
+  behalf of uid 1000". That fits the installer's `DI_QUICK_LOGIN = true`
+  (`quicklogin-enabled=true` in lightdm.conf). BackShot1 must expect its
+  drive mounted there, before anyone types that password.
 
 ## Seen in QEMU run 5 (2026-12-13)
 
@@ -404,6 +417,72 @@ On the second, "settled" boot, after the installer's first boot work:
   `lastore-abort-auto-download` are disabled. `deepin-immutable-cleanup`
   fires about 5 minutes after a boot, so BackShot1 must hold it and lastore
   during a backup.
+
+## x13, first install, 2026-12-13
+
+The first install on real hardware (the laptop x13, `--luks`) ended with
+`BKO-DEEPIN-INSTALL-OK`. deepin booted and the typed passphrase unlocked the
+disk, but **the system is unusable and the install has not been redone**:
+dbus, systemd-resolved, systemd-timesyncd and polkit fail with "Failed to
+execute ...: Permission denied", logind and lightdm fail for want of dbus, so
+there is no network and no login screen, and `deepin-installer-extra.service`
+(the first boot work) failed.
+
+**Cause.** The caller ran the script with `umask 077` from a systemd-run unit,
+and the script passed that on. deepin's installer and its
+`deepin-immutable-mount-root` make the installed system's directories with a
+plain `mkdir -p`. On Roota `/usr`, `/etc`, `/opt`, `/var`, `/home`, `/mnt`,
+`/dev`, `/proc`, `/run` and `/sys`, and on `_dde_data` `/ostree/data`,
+`/overlay`, `/overlay/data`, the `*-upper` dirs and
+`layer-<hash>/{usr,etc,opt}` were 0700. An overlay's top directory takes the
+mode of its upper dir, so `/usr` and `/etc` were closed to everyone but root.
+The rehearsal ran with the default umask, where all of these are 0755, and
+nothing in the script or the harness looked at the modes.
+
+**Fix** (unit-tested only):
+
+- The script sets umask 022 before anything else. Each secret it writes (the
+  user's password on the drive and in the chroot's `/run`, the leak check's
+  patterns, the host key) and `authorized_keys` and the hooks' logs are made
+  under a umask 077 of their own. The live root's copy of the installer's
+  config, which holds the passphrase until `deepin-installer-parted` has used
+  it, keeps the installer's mode, behind the run's 0700 tmpfs.
+- Its last check, before `BKO-DEEPIN-INSTALL-OK`, stops with a list if one of
+  those directories isn't readable and enterable by others, through `/target`
+  and, for what lies under its mounts, through plain binds of Roota and
+  `_dde_data`. Run 5's logs show 0755 for `/`, `/persistent`, its `home`,
+  `var`, `ostree` and `overlay`, and for what is directly in `overlay/data`.
+  They don't show the rest: that those are 0755 too rests on the comparison
+  made when x13's disk was looked at, on the ISO's own modes and on the
+  installer's plain `mkdir -p`, so the next rehearsal has to confirm that the
+  check takes a good install. `/boot` and `/root` are 0700 on a good system too and are
+  left out, as are the overlays' work dirs and the deployments' own top
+  directories, whose modes run 5 didn't record (the rehearsal's facts now do).
+- It also runs `dbus-daemon --version` as uid 65534 in `/target`. That is the
+  view the booted system has: the installer's `delete_boot_1` mounts
+  `/target` with `deepin-immutable-mount-root`, the initramfs's own script,
+  and in run 5 base, layer and upper dirs there were those of the booted
+  system.
+- The rehearsal starts the script under umask 077, and checks on both typed
+  boots that dbus, NetworkManager, systemd-logind and lightdm
+  (`display-manager.service` is a link to it) are active.
+
+**The rest of the caller's environment.** The hooks already had a fixed one
+(`env -i` with PATH, HOME, TERM and LANG; the variables the hooks print are
+the same in run 5 and on x13), cwd `/` (chroot's) and stdin `/dev/null`.
+What the script still passed on, or used itself, is now fixed too:
+
+- its own variables on the rescue (`LC_*`, `TMPDIR`, `BASH_ENV`, LVM's),
+  which its lsblk, LVM and efibootmgr calls would see;
+- stdin of the installer calls outside the hooks: ssh's pipe or a unit's
+  `/dev/null`;
+- SIGPIPE, which systemd ignores for a unit, and every child inherits that: a
+  writer whose reader has left then gets an error instead of dying. No effect
+  was seen; it differed between the two callers, so it is set.
+
+Neither has a controlling terminal, and the installer's apt calls that
+install packages set `DEBIAN_FRONTEND=noninteractive`. Resource limits are
+left as the caller has them: nothing in either log points to one.
 
 ## Unknowns that need a run
 

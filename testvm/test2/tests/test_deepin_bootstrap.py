@@ -56,7 +56,8 @@ CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
              "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "zram_forget",
              "host_swaps_off", "other_swaps",
-             "host_swaps_back", "fstab_swaps", "has_step", "kernel_traces", "evidence", "take_apart", "nvram_entry"]
+             "host_swaps_back", "fstab_swaps", "has_step", "kernel_traces", "evidence", "take_apart", "closed_dirs", "open_dirs",
+             "nvram_entry"]
 
 
 class Base(unittest.TestCase):
@@ -690,6 +691,169 @@ class Passphrase(Base):
                 self.assertNotIn(p.decode("latin-1").strip(), out.replace("deepin-bootstrap:", ""))
 
 
+class Caller(unittest.TestCase):
+    """Nothing of the caller's umask, environment, stdin or signals goes on
+    (x13's install, made by a unit under umask 077, couldn't start dbus)."""
+
+    PROBE = """umask
+pwd
+env | sort
+cat; echo "stdin ended"
+bash -c 'kill -PIPE $$; echo survived SIGPIPE' || true
+printf '<%s>\\n' "$@"
+"""
+
+    def reexec(self, umask, env, stdin, ignore):
+        """The script from its umask to its re-exec, then PROBE in place of
+        the rest, with unshare faked: it runs what follows its options."""
+        head = TEXT[TEXT.index("set -euo pipefail\n"):TEXT.index('LUKS=no\n')]
+        block = re.search(r"^if \[\[ \$\{BKO_DEEPIN_NS:-\} != 1 \]\]; then\n.*?^fi\n", TEXT, re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "unshare"
+            fake.write_text('#!/bin/bash\n[[ "$1 $2 $3" == "--mount --propagation private" ]] || exit 9\nshift 3\nexec "$@"\n')
+            fake.chmod(0o755)
+            script = Path(d) / "script.sh"
+            script.write_text(head + block + self.PROBE)
+            prefix = "trap '' PIPE; " if ignore else ""
+            r = subprocess.run([BASH, "-c", f'{prefix}umask {umask}; exec "$0" "$@"', BASH, str(script), "--luks", "a b", "c"],
+                               env={"PATH": f"{d}:{os.environ['PATH']}", **env}, input=stdin, capture_output=True, text=True,
+                               cwd=d, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.replace(os.path.realpath(d), "DIR").replace(d, "DIR")
+
+    def test_two_callers_give_one_environment(self):
+        ssh = self.reexec("022", {"HOME": "/home/x", "LANG": "en_US.UTF-8", "USER": "x", "TERM": "xterm"}, "typed\n", False)
+        unit = self.reexec("077", {"INVOCATION_ID": "1", "LC_ALL": "C", "TMPDIR": "/nonexistent", "XDG_RUNTIME_DIR": "/run/x"}, "", True)
+        self.assertEqual(ssh, unit)
+        lines = unit.splitlines()
+        self.assertEqual(lines[0], "0022")
+        self.assertIn("HOME=/root", lines)
+        self.assertIn("LANG=C.UTF-8", lines)
+        self.assertNotIn("typed", lines)
+        self.assertNotIn("survived SIGPIPE", lines)
+        self.assertEqual(lines[-3:], ["<--luks>", "<a b>", "<c>"])
+
+    def test_the_umask_comes_first(self):
+        code = [l for l in TEXT.splitlines() if l and not l.startswith("#")]
+        self.assertEqual(code[:2], ["set -euo pipefail", "umask 022"])
+        self.assertEqual([l.strip() for l in code if re.search(r"\bumask\b", l) and "(umask 077" not in l], ["umask 022"])
+
+    def test_the_chroot_has_a_fixed_environment(self):
+        self.assertIn('chroot "$R" /usr/bin/env -i PATH=', function("in_r"))
+
+
+class Private(unittest.TestCase):
+    """With umask 022 outside, each secret is made private where it is
+    written."""
+
+    def run_lines(self, pattern, setup=""):
+        """The script's lines that PATTERN matches, run under umask 022 in a
+        directory of their own with an install(1) that, as some do, copies
+        first and sets the mode after; the modes the files were made with."""
+        m = re.search(pattern, TEXT, re.M | re.S)
+        self.assertTrue(m, pattern)
+        with tempfile.TemporaryDirectory() as d:
+            for p in ("keys", "root/run", "w", "t/etc/ssh", "t/persistent/root/.ssh", "t/var/log/bko-deepin-install"):
+                (Path(d) / p).mkdir(parents=True)
+            for n in ("authorized_keys", "ssh_host_ed25519_key", "disk-passphrase"):
+                (Path(d) / "keys" / n).write_text(n)
+                (Path(d) / "keys" / n).chmod(0o644)
+            (Path(d) / "w/hooks.log").write_text("log\n")
+            body = (f"set -euo pipefail\numask 022\nD={d} KEYS={d}/keys R={d}/root W={d}/w T={d}/t rh=/persistent/root LUKS=yes USERNAME=bko\n"
+                    "KEY=$KEYS/disk-passphrase pwfile=$KEYS/deepin-password\n"
+                    'install() { [[ $1 == -m ]]; cat "$3" >"$4"; ls -ld "$4" | cut -c1-10 >>"$D/modes"; chmod "$2" "$4"; }\n'
+                    f"{setup}\n{m.group(0)}\n")
+            r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            made = (Path(d) / "modes").read_text().split() if (Path(d) / "modes").exists() else []
+            modes = {str(f.relative_to(d)): oct(f.stat().st_mode & 0o777) for f in Path(d).rglob("*") if f.is_file()}
+        return made, modes
+
+    def test_the_users_password(self):
+        pattern = r'^if \[\[ ! -s \$pwfile \]\]; then\n.*?^fi\n'
+        for setup in ("", ': >"$pwfile"; chmod 644 "$pwfile"'):
+            self.assertEqual(self.run_lines(pattern, setup)[1]["keys/deepin-password"], "0o600", setup)
+        modes = self.run_lines(r'^\(umask 077; cat "\$pwfile" >[^\n]*\n', "echo x >$pwfile")[1]
+        self.assertEqual(modes["root/run/bko-deepin-password"], "0o600")
+
+    def test_the_leak_checks_patterns(self):
+        modes = self.run_lines(r'^\(umask 077; \{\n.*?>"\$W/leak"\)\n', "echo x >$pwfile")[1]
+        self.assertEqual(modes["w/leak"], "0o600")
+
+    def test_the_host_key_and_the_logs(self):
+        for pattern, files in ((r'^\(umask 077\n install -m 600 "\$KEYS/authorized_keys".*?ssh_host_ed25519_key"\)\n',
+                                ["t/persistent/root/.ssh/authorized_keys", "t/etc/ssh/ssh_host_ed25519_key"]),
+                               (r'^\(umask 077; install -m 600 "\$W/hooks\.log" "\$T[^\n]*\n', ["t/var/log/bko-deepin-install/hooks.log"])):
+            made, modes = self.run_lines(pattern)
+            self.assertEqual(made, ["-rw-------"] * len(files))
+            self.assertEqual([modes[f] for f in files], ["0o600"] * len(files))
+        self.assertIn('(umask 077; install -m 600 "$W/hooks.log" /var/log/bko-deepin-install.log 2>/dev/null) || true', TEXT)
+        self.assertNotRegex(TEXT, r"(?m)^\s*cp [^\n]*hooks\.log")
+
+    def test_the_chroot_is_behind_a_private_mount(self):
+        # The live root's config holds the passphrase until parted has used it.
+        self.assertIn('mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"', TEXT)
+
+
+class OpenDirs(Base):
+    """The last check: what a user who isn't root has to enter."""
+    LAYER, EXT, BASE = "layer-2ec9fffd90885915", "88c5c243.0", "8ce13600.1"
+
+    def tree(self, d, mask):
+        """The installed system's directories as deepin's installer makes them
+        with mkdir -p under MASK; /boot and root's home are 0700 anyway."""
+        overlay, deploy = f"data/overlay/data", f"roota/ostree/deploy/deepin/deploy/{self.BASE}"
+        dirs = [f"t/{x}" for x in ("usr/bin", "usr/sbin", "usr/lib/systemd", "usr/local", "etc", "opt", "var/lib", "home", "boot", "root")]
+        dirs += [f"roota/{x}" for x in ("boot dev etc home media mnt opt persistent proc root run srv sys sysroot tmp usr var").split()]
+        dirs += [f"{deploy}/usr/bin", f"{deploy}/etc", "data/home", "data/var", "data/root", "data/ostree/data/tmp-1"]
+        dirs += [f"{overlay}/{self.EXT}/{x}-{k}" for x in ("usr", "etc", "opt") for k in ("upper", "work")]
+        dirs += [f"{overlay}/{self.LAYER}/{x}" for x in ("usr", "etc", "opt")]
+        r = subprocess.run([BASH, "-c", f'umask {mask}; cd "$0" && mkdir -p "$@" && chmod 700 t/boot t/root roota/boot roota/root data/root '
+                                        f'data/ostree/data/tmp-1 {overlay}/{self.EXT}/usr-work && chmod 1777 roota/tmp', d, *dirs],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def closed(self, d):
+        out = self.out(f'IFS=$\'\\n\'; closed_dirs $(open_dirs "{d}/t" "{d}/roota" "{d}/data")')
+        return [l.replace(f"{d}/", "") for l in out.splitlines()]
+
+    def test_an_install_like_run_5s(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tree(d, "022")
+            self.assertEqual(self.closed(d), [])
+            for p in (f"data/overlay/data/{self.LAYER}/usr", "t/usr/bin", "roota/var"):
+                for mode in (0o700, 0o750, 0o711, 0o754):
+                    (Path(d) / p).chmod(mode)
+                    out = self.closed(d)
+                    self.assertEqual([l.split(" ", 1)[1] for l in out], [p], (p, oct(mode)))
+                (Path(d) / p).chmod(0o755)
+            (Path(d) / "roota/srv").rmdir()
+            self.assertEqual(self.closed(d), ["missing roota/srv"])
+
+    def test_an_install_like_x13s(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tree(d, "077")
+            out = self.closed(d)
+            self.assertFalse([l for l in out if not l.startswith("drwx------ ")], out)
+            closed = {l.split(" ", 1)[1] for l in out}
+            for p in ("t/usr", "t/etc", "roota/usr", "roota/dev", "roota/var", "data/ostree/data", "data/overlay", "data/overlay/data",
+                      f"data/overlay/data/{self.LAYER}/etc", f"data/overlay/data/{self.EXT}/usr-upper",
+                      f"roota/ostree/deploy/deepin/deploy/{self.BASE}/usr"):
+                self.assertIn(p, closed)
+            self.assertFalse([p for p in closed if p.endswith(("-work", "/boot", "/root", "/tmp-1"))], closed)
+
+    def test_the_last_thing_before_the_end(self):
+        c = "\n".join(l for l in TEXT.splitlines() if not l.lstrip().startswith("#"))
+        order = ['install -m 600 "$W/hooks.log" "$T/', 'mount --bind "$T" "$W/roota"\n', 'mount --bind "$T/persistent" "$W/data"\n',
+                 'closed=$(closed_dirs "${dirs[@]}")\n', 'umount "$W/roota"\n', 'umount "$W/data"\n', "[[ -z $closed ]] || die",
+                 'chroot "$T" /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups', "\ncleanup\n", "echo BKO-DEEPIN-INSTALL-OK"]
+        at = [c.index(o) for o in order]
+        self.assertEqual(at, sorted(at))
+        # A failure in between leaves no bind that holds the disk.
+        fn = function("cleanup")
+        self.assertLess(fn.index('"$W/roota" "$W/data"'), fn.index("vgchange -an"))
+
+
 class Guards(unittest.TestCase):
     """The order of the dangerous steps, as text."""
 
@@ -761,7 +925,8 @@ class Scripts(unittest.TestCase):
     def test_rehearsal_status_said(self):
         self.assertNotIn("NOT YET REHEARSED", TEXT)
         self.assertIn("Rehearsed to a PASS", TEXT)
-        self.assertIn("never run on real hardware", TEXT)
+        self.assertIn("Run once on real hardware", TEXT)
+        self.assertIn("Not yet\n# run since", TEXT)
         self.assertIn("PASSed on 2026-12-13", QTEXT)
 
     def test_qemu_usage(self):
@@ -778,6 +943,26 @@ class Scripts(unittest.TestCase):
         self.assertIn("cmp-run.sh --reserve 10 16", QTEXT)
         self.assertIn("WEAR_TAG=deepin:rehearse", QTEXT)
         self.assertIn("pick-host --reserve 10 16", QTEXT)
+
+    def test_rehearsal_under_umask_077(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("sudo -n bash -c 'umask 077 && cd / && bash $P/deepin-bootstrap.sh --luks $SERIAL", code)
+        # The stick's user can't look into what sudo made.
+        self.assertIn('on backotter "sudo -n test -s $P/', code)
+
+    def test_rehearsal_desktop_checks(self):
+        """The is-active loop, as the guest's shell runs it."""
+        checks = function("system_checks", QTEXT)
+        loop = re.search(r"on root '(r=0; for u in [^']*)'", checks).group(1)
+        for dead, rc, said in (("none", 0, ""), ("display-manager.service", 1, "        display-manager.service: failed\n"),
+                               ("NetworkManager.service", 1, "        NetworkManager.service: failed\n"),
+                               ("dbus.service", 1, "        dbus.service: failed\n"),
+                               ("systemd-logind.service", 1, "        systemd-logind.service: failed\n")):
+            stub = f'systemctl() {{ if [ "$2" = {dead} ]; then echo failed; return 3; fi; echo active; }}\n'
+            r = subprocess.run([BASH, "-c", stub + loop], capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout), (rc, said), r.stderr)
+        self.assertIn("= lightdm.service'", checks)
+        self.assertIn("setpriv --reuid=65534 --regid=65534 --clear-groups /usr/bin/dbus-daemon --version", checks)
 
     def test_rehearsal_layout_checks(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))

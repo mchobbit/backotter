@@ -348,7 +348,8 @@ class Blocks(unittest.TestCase):
     def test_only_in_blocks(self):
         for f, words in ((MOUNT, ("vm-luks-vm", "kylin_etc_file", "kmiss", "kspec", "klist", "the physical root lacks")),
                          (UMOUNT, ("vm-luks-vm",)),
-                         (HT1, ("VM_LUKS_VM_", "grub-editenv /boot/grub/grubenv", "kylin_lacks_check", "KYLIN_LACKS"))):
+                         (HT1, ("VM_LUKS_VM_", "grub-editenv", "custom.cfg", "bko-ht1-rollback", "KYLIN_GRUBENV",
+                                "kylin_lacks_check", "KYLIN_LACKS"))):
             kept = keys.only_text(f.read_bytes(), None).decode()
             for w in words:
                 self.assertNotIn(w, kept, (f.name, w))
@@ -483,79 +484,158 @@ class KylinEtc(unittest.TestCase):
 
 
 class KylinGrubOther(unittest.TestCase):
-    """ht1.sh's OSTREE_OTHER for openKylin, on a grub.cfg as grub-mkconfig
-    writes it with ostree's entries (and on a blscfg one), its paths moved
-    into the test's directory, grub-editenv stubbed."""
+    """ht1.sh's OSTREE_OTHER and OSTREE_UNSET for openKylin, on a grub.cfg
+    shaped as the oky1 guest's (kylin's grub2-generate: the default's plain
+    entry, then the submenu "System Restore Mode" whose entries sit at
+    column 0, the other deployment's only one "Factory Restore" with
+    factory-restore), its paths moved into the test's directory,
+    grub-editenv stubbed (its calls logged, "list" the test's grubenv)."""
 
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d)
         kylin = [b for g, b in Blocks().blocks(HT1.read_text()) if g == "kylin"][0]
         self.other = re.search(r"^OSTREE_OTHER='(.*?)'\n", kylin, re.M | re.S).group(1)
-        self.unset = re.search(r"^OSTREE_UNSET='(.*?)'\n", kylin, re.M).group(1)
+        self.unset = re.search(r"^OSTREE_UNSET='(.*?)'\n", kylin, re.M | re.S).group(1)
+        self.state = re.search(r"^KYLIN_GRUBENV='(.*?)'\n", kylin, re.M | re.S).group(1)
         for n in (0, 1):
             (self.d / f"deploy/ad3f.{n}").mkdir(parents=True)
         (self.d / "boot.0/openkylin/0c11").mkdir(parents=True)
         (self.d / "boot.0/openkylin/0c11/0").symlink_to(self.d / "deploy/ad3f.1")
         (self.d / "boot.0/openkylin/0c11/1").symlink_to(self.d / "deploy/ad3f.0")
         (self.d / "bin").mkdir()
-        (self.d / "bin/grub-editenv").write_text(f'#!/bin/sh\necho "$@" >>"{self.d}/editenv"\n')
+        (self.d / "bin/grub-editenv").write_text(
+            f'#!/bin/sh\necho "$@" >>"{self.d}/editenv"\n[ "$2" != list ] || cat "{self.d}/env"\n')
         (self.d / "bin/grub-editenv").chmod(0o755)
-        (self.d / "entries").mkdir()
+        (self.d / "bin/sync").write_text("#!/bin/sh\n")
+        (self.d / "bin/sync").chmod(0o755)
+        (self.d / "grub").mkdir()
+        (self.d / "grub/grubenv").write_text("# GRUB Environment Block\n" + "#" * 999)
+        (self.d / "env").write_text("")
 
-    def run_other(self, cfg, booted="0"):
+    def sh(self, script, booted="0"):
         (self.d / "cmdline").write_text(f"BOOT_IMAGE=/x root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{booted} quiet\n")
-        (self.d / "grub.cfg").write_text(cfg)
-        script = (self.other.replace("/proc/cmdline", str(self.d / "cmdline"))
-                  .replace("/boot/grub/grub.cfg", str(self.d / "grub.cfg"))
-                  .replace("/boot/loader/entries", str(self.d / "entries")))
+        script = (script.replace("/proc/cmdline", str(self.d / "cmdline"))
+                  .replace("g=/boot/grub", f"g={self.d}/grub").replace("/boot/grub/", f"{self.d}/grub/"))
+        self.assertNotIn("/boot/", script)
         r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                            env={**os.environ, "PATH": f"{self.d}/bin:{os.environ['PATH']}"})
         return r.returncode, r.stdout.strip(), r.stderr
 
-    def entry(self, n, title):
-        return (f"menuentry '{title}' --class gnu-linux $menuentry_id_option 'ostree-{n}-5b70' {{\n"
-                f"\tload_video\n\tinsmod ext2\n\tsearch --no-floppy --fs-uuid --set=root 1a2b\n"
-                f"\tlinux /ostree/openkylin-0c11/vmlinuz-7.0.0-4-generic root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{n - 1} quiet splash\n"
-                f"\tinitrd /ostree/openkylin-0c11/initramfs-7.0.0-4-generic.img\n}}\n")
+    def run_other(self, cfg, booted="0"):
+        (self.d / "grub/grub.cfg").write_text(cfg)
+        return self.sh(self.other, booted)
+
+    def entry(self, title, dep, mode="", n=0):
+        args = f"root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{dep} quiet splash resume=UUID=89fc  {mode}".rstrip()
+        return (f"menuentry '{title}' --class gnu-linux --class gnu --class os --unrestricted 'ostree-{n}-a1b9' {{\n"
+                "load_video\nset gfxpayload=keep\ninsmod ext2\nsearch --no-floppy --fs-uuid --set=root a1b9\n"
+                f"linux /ostree/openkylin-0c11/vmlinuz-7.0.0-4-generic {args}\n"
+                "initrd /ostree/openkylin-0c11/initramfs-7.0.0-4-generic.img\n}\n")
 
     def cfg(self):
         return ("### BEGIN /etc/grub.d/00_header ###\nif [ -s $prefix/grubenv ]; then\n  load_env\nfi\n"
-                'if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\n   save_env next_entry\nfi\n'
-                "### BEGIN /etc/grub.d/15_ostree ###\n" + self.entry(1, "openkylin v3.0sp1 (ostree:0)")
-                + self.entry(2, "openkylin v3.0sp1 (ostree:1)")
-                + "submenu 'Advanced options' {\n\tmenuentry 'x' {\n\t\tlinux /v ostree=/elsewhere\n\t}\n}\n"
-                + "menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {\n\tfwsetup\n}\n")
+                'if [ "${next_entry}" ] ; then\n   set default="${next_entry}"\n   set next_entry=\n   save_env next_entry\n'
+                '   set boot_once=true\nelse\n   set default="0"\nfi\n'
+                "### BEGIN /etc/grub.d/15_ostree ###\n" + self.entry("openkylin v3.0 community amd64", 0)
+                + "submenu 'System Restore Mode - openkylin v3.0' --unrestricted 'ostree-0-a1b9' {\n"
+                + self.entry("System Restore - openkylin v3.0", 0, "restore")
+                + self.entry("Factory Restore - openkylin v3.0", 1, "factory-restore", 1) + "}\n"
+                + "### BEGIN /etc/grub.d/41_custom ###\nif [ -f  ${config_directory}/custom.cfg ]; then\n"
+                "  source ${config_directory}/custom.cfg\nfi\n")
 
-    def test_the_other_deployments_entry_by_place(self):
+    def custom(self):
+        return (self.d / "grub/custom.cfg").read_text()
+
+    def test_one_boot_of_the_other_deployment_less_its_restore_mode(self):
         rc, out, err = self.run_other(self.cfg(), "0")
-        self.assertEqual((rc, out), (0, "1"), err)
-        self.assertEqual((self.d / "editenv").read_text(), "/boot/grub/grubenv set next_entry=1\n")
-        rc, out, err = self.run_other(self.cfg(), "1")
-        self.assertEqual((rc, out), (0, "0"), err)
+        self.assertEqual((rc, out), (0, "bko-ht1-rollback"), err)
+        self.assertEqual((self.d / "editenv").read_text().splitlines()[-1],
+                         f"{self.d}/grub/grubenv set next_entry=bko-ht1-rollback")
+        c = self.custom()
+        self.assertTrue(c.startswith(f"# bko-ht1: one boot of {self.d}/deploy/ad3f.0 "), c)
+        self.assertIn('menuentry "bko-ht1: ad3f.0" --id bko-ht1-rollback {\n', c)
+        self.assertIn(f"linux /ostree/openkylin-0c11/vmlinuz-7.0.0-4-generic root=UUID=5b70 rw "
+                      f"ostree={self.d}/boot.0/openkylin/0c11/1 quiet splash resume=UUID=89fc\n", c)
+        self.assertIn("initrd /ostree/openkylin-0c11/initramfs-7.0.0-4-generic.img\n}\n", c)
+        self.assertNotIn("restore", c.split("\n", 1)[1])
+        rc, out, err = self.run_other(self.cfg().replace("/0c11/1 ", "/0c11/X ").replace("/0c11/0 ", "/0c11/1 ")
+                                      .replace("/0c11/X ", "/0c11/0 "), "1")
+        self.assertEqual(rc, 1, "custom.cfg there already")
+        self.assertIn("is there already", err)
+        (self.d / "grub/custom.cfg").unlink()
+        rc, out, err = self.run_other(self.cfg().replace("/0c11/1 ", "/0c11/X ").replace("/0c11/0 ", "/0c11/1 ")
+                                      .replace("/0c11/X ", "/0c11/0 "), "1")
+        self.assertEqual((rc, out), (0, "bko-ht1-rollback"), err)
+        self.assertIn(f"ostree={self.d}/boot.0/openkylin/0c11/0 quiet", self.custom())
+        self.assertIn('menuentry "bko-ht1: ad3f.1"', self.custom())
 
-    def test_none_or_two_refused(self):
-        cfg = self.cfg().replace(f"ostree={self.d}/boot.0/openkylin/0c11/1 ", f"ostree={self.d}/boot.0/openkylin/0c11/0 ")
-        rc, _, err = self.run_other(cfg, "0")
+    def test_a_plain_entry_first(self):
+        cfg = self.cfg() + self.entry("openkylin (rollback)", 1, n=1)
+        rc, out, err = self.run_other(cfg, "0")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("factory", self.custom())
+
+    def test_refused(self):
+        same = self.cfg().replace("/0c11/1 ", "/0c11/0 ")
+        rc, _, err = self.run_other(same, "0")
         self.assertEqual(rc, 1)
         self.assertIn("0 GRUB entries", err)
         (self.d / "deploy/ad3f.2").mkdir()
         (self.d / "boot.0/openkylin/0c11/2").symlink_to(self.d / "deploy/ad3f.2")
-        cfg = self.cfg() + self.entry(3, "third")
-        rc, _, err = self.run_other(cfg, "0")
+        rc, _, err = self.run_other(self.cfg() + self.entry("third", 2), "0")
         self.assertEqual(rc, 1)
-        self.assertIn("2 GRUB entries", err)
-        self.assertFalse((self.d / "editenv").exists())
+        self.assertIn("besides the booted", err)
+        rc, _, err = self.run_other(self.cfg().replace("factory-restore", "kybackup-restore=1"), "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("keeps a restore-mode argument", err)
+        (self.d / "env").write_text("next_entry=\n")
+        rc, _, err = self.run_other(self.cfg(), "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("has a next_entry already", err)
+        (self.d / "env").write_text("")
+        (self.d / "grub/grubenv").write_text("")
+        rc, _, err = self.run_other(self.cfg(), "0")
+        self.assertEqual(rc, 1)
+        self.assertIn("GRUB would load none", err)
+        self.assertFalse((self.d / "grub/custom.cfg").exists())
+        self.assertNotIn(" set ", (self.d / "editenv").read_text())
 
-    def test_blscfg_fallback(self):
-        for n, dep in ((1, 0), (2, 1)):
-            (self.d / f"entries/ostree-{n}.conf").write_text(
-                f"title openkylin\nversion {n}\noptions root=UUID=5b70 rw ostree={self.d}/boot.0/openkylin/0c11/{dep}\n")
-        rc, out, err = self.run_other("insmod blscfg\nblscfg\n", "0")
-        self.assertEqual((rc, out), (0, "ostree-2"), err)
+    def test_editenv_failing_leaves_no_custom_cfg(self):
+        (self.d / "bin/grub-editenv").write_text('#!/bin/sh\n[ "$2" = list ] || exit 1\n')
+        rc, out, _ = self.run_other(self.cfg(), "0")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertFalse((self.d / "grub/custom.cfg").exists())
 
-    def test_unset(self):
-        self.assertEqual(self.unset, "grub-editenv /boot/grub/grubenv unset next_entry")
+    def test_unset_and_the_proof(self):
+        rc, before, err = self.sh(self.state)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(before.endswith("\nno custom.cfg"), before)
+        rc, _, err = self.run_other(self.cfg(), "0")
+        self.assertEqual(rc, 0, err)
+        rc, during, _ = self.sh(self.state)
+        self.assertIn("\ncustom.cfg ", during)
+        rc, _, err = self.sh(self.unset)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((self.d / "grub/custom.cfg").exists())
+        self.assertEqual((self.d / "editenv").read_text().splitlines()[-1], f"{self.d}/grub/grubenv unset next_entry")
+        rc, after, _ = self.sh(self.state)
+        self.assertEqual(after, before)
+        (self.d / "grub/custom.cfg").write_text("menuentry 'mine' {\n}\n")
+        rc, _, err = self.sh(self.unset)
+        self.assertEqual(rc, 1)
+        self.assertIn("not made by ht1.sh", err)
+        self.assertTrue((self.d / "grub/custom.cfg").exists())
+
+    def test_ostree_source_proves_it_for_openkylin(self):
+        text = HT1.read_text()
+        src = text[text.index("ostree_source() {"):text.index("\n}\n", text.index("ostree_source() {"))]
+        blocks = [b for g, b in Blocks().blocks(src) if g == "kylin"]
+        self.assertEqual(len(blocks), 2)
+        for b, f in zip(blocks, ("before", "after")):
+            self.assertEqual(b.strip(), f'[[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-{f}.txt" 2>&1')
+        self.assertLess(src.index("source-grubenv-before.txt\" 2>&1\n# t2-only: kylin"), src.index("$OSTREE_OTHER"))
+        self.assertGreater(src.index("source-grubenv-after.txt\" 2>&1\n# t2-only: kylin"), src.index("$OSTREE_UNSET"))
 
 
 if __name__ == "__main__":

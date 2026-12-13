@@ -1550,15 +1550,107 @@ kylin` blocks):
 - vm-mount mounts fstab's `noauto` `/backup` (the backup LV) too, since
   bko-holt dump backs it up by its mount hint (the user's decision,
   "bko-holt support").
-- openKylin boots Debian's GRUB (`grub-editenv`, `/boot/grub/grubenv`, a
-  grub-mkconfig grub.cfg in /boot/loader whose header boots `next_entry`
-  once). ht1.sh's `OSTREE_OTHER` for a guest named `openkylin*` sets
-  `next_entry` to the top-level menu entry (by its place) whose `ostree=`
-  leads to the other deployment (on a `blscfg` grub.cfg with no such
-  entry: the BLS entry's ID), and `OSTREE_UNSET` takes `next_entry` out
-  again. ostree_source's grubenv sha256 lines still read
-  `/boot/grub2/grubenv`, which openKylin hasn't: that check is vacuous
-  there (fsmeta covers `/boot/grub/grubenv`).
+- The rollback boot (below, "How openKylin's GRUB picks the entry"): ht1.sh's
+  `OSTREE_OTHER` for a guest named `openkylin*` writes a one-entry
+  `/boot/grub/custom.cfg` for the other deployment and sets `next_entry`
+  to its ID; `OSTREE_UNSET` deletes the file and takes `next_entry` out
+  again. ostree_source checks `/boot/grub/grubenv`'s sha256 and that
+  custom.cfg is gone (`KYLIN_GRUBENV`), before and after.
+
+**How openKylin's GRUB picks the entry** (HoltTest1 run oky1, 2026-12-13,
+on Chopin from 10d2176c: "FAIL ostree: the source's rollback boot (3)
+booted ad3fdfa7…5b.1, its default ad3fdfa7…5b.1"). Read from the run's
+source overlay (`src-0.qcow2`, /boot and the ESP mounted read-only over
+`qemu-nbd --read-only` under the nbd lock), the guest's base image and the
+ISO's squashfs:
+
+- `\EFI\openkylin\grubx64.efi` (and the removable `BOOTX64.EFI`, the same
+  file) has no grub.cfg on the ESP; its embedded prefix is `(,gpt2)/grub`,
+  the boot partition's `/grub`. So `$prefix/grubenv` is
+  `/boot/grub/grubenv` (`/boot/grub2` doesn't exist: ht1's old sha256 lines
+  read "No such file" both times and proved nothing), and
+  `${config_directory}` is the same directory.
+- `/boot/grub/grub.cfg` links to `../loader/grub.cfg`, ostree's, made by
+  grub-mkconfig with Debian's templates plus `06_openkylin_theme`,
+  `15_ostree` (`/usr/libexec/libostree/grub2-15_ostree`: `ostree admin
+  instutil grub2-generate`, kylin's libostree) and `41_custom`. No
+  `blscfg` (Debian's GRUB has none; `/boot/grub2/.grub2-blscfg-supported`
+  is absent). `/etc/default/grub` has `GRUB_DEFAULT=0`, `GRUB_TIMEOUT=1`.
+  The header loads grubenv when `[ -s $prefix/grubenv ]`, and boots
+  `next_entry` once (sets `default` to it, empties it with `save_env`),
+  else `default="0"`. The install leaves an empty 1024-byte grubenv
+  (sha256 `f6412285…7430`).
+- kylin's grub2-generate writes, at column 0 (no indent, even inside the
+  submenu): menu entry 0, "openkylin v3.0 community amd64", the default
+  deployment (`ostree=/ostree/boot.0/openkylin/CSUM/0`, the `.1`
+  deployment); then menu item 1, the submenu "System Restore Mode", with
+  "System Restore" (the default deployment plus `restore`) and "Factory
+  Restore" (`ostree=…/1`, the pinned `.0` deployment, plus
+  `factory-restore`). The rollback deployment has no plain entry.
+  Entry IDs are `ostree-N-<boot fs UUID>`: `ostree-0-…` for the default
+  entry, the submenu and System Restore alike, `ostree-1-…` for Factory
+  Restore.
+- `factory-restore` (and `restore`, `backup`, `restore-retain-userdata`,
+  `rollback-backup`) are kybackup's modes: the initramfs's
+  `init-bottom/systemkybackup` (and `kybackup`) asks y/n on Plymouth in a
+  loop and on y restores the system to the factory state, "delete all
+  data"; `init-bottom/system-layer` greps the command line for
+  `backup|restore|…` too. Booting "Factory Restore" unattended would hang
+  at that prompt or, answered, wipe the source.
+- The old `OSTREE_OTHER` counted every `menuentry`/`submenu` line at
+  column 0 as top-level: the submenu's two entries became 2 and 3, and it
+  picked 3, "Factory Restore" (the only entry whose `ostree=` leads to the
+  `.0` deployment). GRUB's top level has only items 0 and 1, so
+  `default=3` named nothing and GRUB booted entry 0, the default: the FAIL.
+  (Luckily: `1>1` would have been the Factory Restore boot.) grubenv after
+  the run is the empty block again; the overlay has no custom.cfg.
+
+So no `next_entry` value alone boots the rollback deployment plainly.
+`41_custom` sources `${config_directory}/custom.cfg` (else
+`$prefix/custom.cfg`) at the end of grub.cfg, and GRUB resolves `default`
+by entry ID when the menu runs, after that. The fix (`# t2-only: kylin`
+blocks of ht1.sh, keying no cell):
+
+- `OSTREE_OTHER` reads grub.cfg's entries at any depth, takes the one
+  whose `ostree=` leads to the deployment other than the booted one (a
+  plain one if there is one, else the restore one: Factory Restore here),
+  drops kybackup's mode words from its `linux` line, refuses if that line
+  still has `backup` or `restore` in it, and writes its body as
+  `/boot/grub/custom.cfg`, first line `# bko-ht1: …`, entry `menuentry
+  "bko-ht1: CHECKSUM.0" --id bko-ht1-rollback`. On oky1's guest that is
+  the default entry's body with `ostree=…/1`: same kernel, initrd and
+  arguments, no `factory-restore`. Then `grub-editenv /boot/grub/grubenv
+  set next_entry=bko-ht1-rollback`. It refuses an existing custom.cfg, an
+  empty or missing grubenv (GRUB wouldn't load it), a grubenv that has a
+  `next_entry` line already, two other deployments, or none; it deletes
+  custom.cfg again if grub-editenv fails.
+- GRUB boots it once and empties `next_entry`; `OSTREE_UNSET` (on the
+  rollback boot) deletes custom.cfg (only one whose first line is ht1's)
+  and `grub-editenv … unset next_entry`, which gives back the install's
+  bytes. `KYLIN_GRUBENV` (grubenv's sha256 and whether custom.cfg is
+  there) runs before `OSTREE_OTHER` and on the default boot after, and
+  ostree_source fails unless the two are the same; its existing check
+  that the rollback boot's deployment differs from the default's proves
+  the one-time boot. The restored disk's rollback (ostree_verify) runs the
+  same `OSTREE_OTHER`, so both sides boot the same entry; its custom.cfg
+  stays on the throwaway restored disk (it changes no default).
+- Not used: `ostree admin rollback` and `ostree admin set-default`
+  (persistent; they rewrite /boot/loader), `grub-reboot` (needs a menu
+  entry, which the rollback hasn't), the old `blscfg` fallback (removed:
+  Debian's GRUB has no `blscfg`).
+- Tests: `KylinGrubOther` in `testvm/test2/tests/test_vm_luks_vm.py`, on a
+  grub.cfg shaped as oky1's.
+
+**Boot state.** The source's rollback boot was `degraded` with
+`dnsmasq.service` (the stock failure, "Rehearsal ten"): its cause
+(systemd-resolved's stub on port 53 before dnsmasq's wildcard bind) is in
+the image and in every boot, so the restored disk's boots show the same
+line. ht1's comparisons need nothing more: the main check
+(`bootstate_same`) and the rollback's and the disk-alone checks want the
+restored first line the source's (the main one also takes `running` for
+`degraded`) and no failed unit the source lacked. Were dnsmasq ever to
+start on a restored rollback boot only, that check (which wants the first
+line equal) would fail; not seen, so no allowance added.
 
 **Where.** ram-sizes.tsv's `openkylin` row is an estimate, D 64 M 9: a
 ~30 GiB qcow2, a ~9 GiB repository and a ~20 GiB restored disk (SM4 data
@@ -1633,7 +1725,7 @@ ledger; no Test2 cell exists for the guest.
   as vm-mount's "could not unlock ... in the helper VM", with the
   helper's console tail.
 - `/run/ostree-booted` on the guest: ht1.sh's ostree baseline (both
-  deployments booted, by `next_entry`) runs only if it exists (the
+  deployments booted, the rollback by custom.cfg and `next_entry`) runs only if it exists (the
   rehearsal prints whether it does); without it the guest is a plain one.
 - kylin's etc overlay order (above), and the `/data` mount point made in
   the snapshot: the backup's fstab and the fsmeta of `/` show them.

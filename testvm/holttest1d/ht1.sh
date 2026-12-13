@@ -2030,39 +2030,81 @@ done
 grub2-editenv /boot/grub2/grubenv set default="$id" && echo "$id"'
 OSTREE_UNSET='grub2-editenv /boot/grub2/grubenv unset default'
 # t2-only: kylin
-# openKylin (docs/design/openkylin.md "HoltTest guest") boots Debian's GRUB:
-# grub-editenv and /boot/grub/grubenv, and a grub.cfg (ostree's, in
-# /boot/loader, linked from /boot/grub) made by grub-mkconfig, whose header
-# boots next_entry once and empties it.  OSTREE_OTHER there points next_entry
-# at the one top-level menu entry (by its place: 0 the first) whose linux
-# line's ostree= leads to a deployment other than the booted one; on a
-# grub.cfg with no such entry but blscfg, at the BLS entry (by its ID, as
-# Fedora's).  OSTREE_UNSET takes the emptied next_entry out again.  (A
-# t2-only block, which keys no HoltTest cell.)
+# openKylin (docs/design/openkylin.md "HoltTest guest") boots Debian's GRUB
+# from (,gpt2)/grub: grub-editenv, /boot/grub/grubenv (there, empty, from
+# the install), and a grub.cfg (ostree's, in /boot/loader, linked from
+# /boot/grub) made by grub-mkconfig, whose header boots next_entry once and
+# empties it, and whose 41_custom sources /boot/grub/custom.cfg last.  Its
+# 15_ostree (kylin's grub2-generate) writes one plain entry, the default
+# deployment's; the other deployment has only "Factory Restore", in the
+# submenu "System Restore Mode", whose factory-restore argument has kylin's
+# initramfs (systemkybackup) ask y/n on Plymouth and then wipe the system
+# back to the factory deployment.  So no grub.cfg entry boots it plainly
+# (oky1: next_entry 3, the Factory Restore entry counted as top-level, was
+# no top-level entry, and GRUB booted the default).  OSTREE_OTHER there
+# writes custom.cfg with one entry, --id bko-ht1-rollback: the body of the
+# grub.cfg entry whose ostree= leads to the deployment other than the
+# booted one (a plain one if there is, else the restore one), less
+# kybackup's mode arguments (backup, restore, restore-retain-userdata,
+# rollback-backup, factory-restore, ostree-factory-restore), refused if its
+# linux line still has "backup" or "restore" in it (system-layer's test);
+# then sets next_entry to that ID.  It refuses an existing custom.cfg, no
+# grubenv, or one with a next_entry.  OSTREE_UNSET deletes custom.cfg (only
+# ht1.sh's) and takes the emptied next_entry out again, which leaves
+# grubenv byte for byte as it was; KYLIN_GRUBENV (grubenv's sha256 and
+# custom.cfg's absence) is ostree_source's proof.  (A t2-only block, which
+# keys no HoltTest cell.)
 case $G in
 openkylin*)
-OSTREE_OTHER='b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")"); c=/boot/grub/grub.cfg; n=0; id=""; i=-1; in=0
-[ -f "$c" ] || { echo "no $c" >&2; exit 1; }
+OSTREE_OTHER='g=/boot/grub; u=$g/custom.cfg; id=bko-ht1-rollback; set -f
+b=$(readlink -f "$(tr " " "\n" </proc/cmdline | sed -n "s/^ostree=//p")")
+[ -f "$g/grub.cfg" ] || { echo "no $g/grub.cfg" >&2; exit 1; }
+[ -s "$g/grubenv" ] || { echo "no $g/grubenv: GRUB would load none" >&2; exit 1; }
+[ ! -e "$u" ] || { echo "$u is there already" >&2; exit 1; }
+! grub-editenv "$g/grubenv" list | grep -q "^next_entry=" || { echo "$g/grubenv has a next_entry already" >&2; exit 1; }
+in=0; d=""; plain=""; kept=""
 while IFS= read -r l; do
-    case $l in
-    "menuentry "*) i=$((i + 1)); in=1; continue ;;
-    "submenu "*) i=$((i + 1)); in=0; continue ;;
-    "}"*) in=0; continue ;;
+    t=${l#"${l%%[![:space:]]*}"}
+    case $t in
+    "menuentry "*) in=1; body=""; o=""; mode=""; continue ;;
+    "}"*) [ "$in" = 1 ] || continue; in=0 ;;
+    *)  [ "$in" = 1 ] || continue
+        case $t in
+        linux[[:space:]]*)
+            s=""
+            for w in $t; do
+                case $w in
+                ostree=*) o=${w#ostree=} ;;
+                backup|restore|restore-retain-userdata|rollback-backup|factory-restore|ostree-factory-restore) mode="$mode $w"; continue ;;
+                esac
+                s="${s:+$s }$w"
+            done
+            t=$s ;;
+        esac
+        body="$body$t
+"
+        continue ;;
     esac
-    [ "$in" = 1 ] || continue
-    o=$(printf "%s\n" "$l" | tr " \t" "\n\n" | sed -n "s/^ostree=//p" | head -n 1)
-    [ -n "$o" ] && [ "$(readlink -f "$o")" != "$b" ] && { id=$i; n=$((n + 1)); }
-done < "$c"
-if [ "$n" = 0 ] && grep -qw blscfg "$c"; then
-    for e in /boot/loader/entries/ostree-*.conf; do
-        [ -f "$e" ] || continue
-        o=$(sed -n "s/^options[ \t]*//p" "$e" | tr " " "\n" | sed -n "s/^ostree=//p")
-        [ -n "$o" ] && [ "$(readlink -f "$o")" != "$b" ] && { id=$(basename "$e" .conf); n=$((n + 1)); }
-    done
+    [ -n "$o" ] || continue
+    r=$(readlink -f "$o"); [ "$r" != "$b" ] || continue
+    [ -z "$d" ] || [ "$d" = "$r" ] || { echo "GRUB entries of $g/grub.cfg lead to $d and $r, besides the booted $b" >&2; exit 1; }
+    d=$r
+    if [ -z "$mode" ]; then [ -n "$plain" ] || plain=$body; else [ -n "$kept" ] || kept=$body; fi
+done < "$g/grub.cfg"
+[ -n "$d" ] || { echo "0 GRUB entries of $g/grub.cfg lead to a deployment other than the booted $b" >&2; exit 1; }
+body=${plain:-$kept}
+! printf "%s" "$body" | grep -E "^linux[[:space:]]" | grep -qE "backup|restore" || { echo "the entry for $d keeps a restore-mode argument" >&2; exit 1; }
+if ! { echo "# bko-ht1: one boot of $d (ht1.sh OSTREE_OTHER); OSTREE_UNSET deletes this file"
+        echo "menuentry \"bko-ht1: $(basename "$d")\" --id $id {"
+        printf "%s" "$body"
+        echo "}"; } > "$u" || ! sync || ! grub-editenv "$g/grubenv" set next_entry=$id; then
+    rm -f "$u"; exit 1
 fi
-[ "$n" = 1 ] || { echo "$n GRUB entries of $c lead to a deployment other than the booted $b" >&2; exit 1; }
-grub-editenv /boot/grub/grubenv set next_entry="$id" && echo "$id"'
-OSTREE_UNSET='grub-editenv /boot/grub/grubenv unset next_entry'
+echo "$id"'
+OSTREE_UNSET='g=/boot/grub; u=$g/custom.cfg
+if [ -e "$u" ]; then head -n 1 "$u" | grep -q "^# bko-ht1: " || { echo "$u is not made by ht1.sh" >&2; exit 1; }; rm -f "$u"; fi
+grub-editenv "$g/grubenv" unset next_entry && sync'
+KYLIN_GRUBENV='sha256sum </boot/grub/grubenv; if [ -e /boot/grub/custom.cfg ]; then echo "custom.cfg $(sha256sum </boot/grub/custom.cfg)"; else echo "no custom.cfg"; fi'
 ;;
 esac
 # kylin_lacks_check: the restored physical root lacks the mount points the
@@ -2106,6 +2148,9 @@ ostree_source() {
     [[ $ne == 2 ]] || { bad "ostree: the source has ${ne:-no} BLS entries, not the default's and the rollback's"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-first.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-before.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-before.txt" 2>&1
+# t2-only-end
     id=$(sshk "$gkey" "$OSTREE_OTHER" 2>"$L/source-ostree-other.err") ||
         { bad "ostree: no rollback entry on the source: $(tail -1 "$L/source-ostree-other.err")"; return 1; }
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
@@ -2118,6 +2163,9 @@ ostree_source() {
     vm_wait "$gkey" || { bad "ostree: the source boots its default entry again (no SSH; logs/source-serial-3.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree.txt" 2>&1
     sshk "$gkey" 'sha256sum </boot/grub2/grubenv' > "$L/source-grubenv-after.txt" 2>&1
+# t2-only: kylin
+    [[ $G != openkylin* ]] || sshk "$gkey" "$KYLIN_GRUBENV" > "$L/source-grubenv-after.txt" 2>&1
+# t2-only-end
     a=$(sed -n 's/^deployment //p' "$L/source-ostree.txt") r=$(sed -n 's/^deployment //p' "$L/source-ostree-rollback.txt")
     if [[ -z $a || -z $r || $a == "$r" ]]; then
         bad "ostree: the source's rollback boot ($id) booted ${r:-nothing}, its default ${a:-nothing}"; return 1

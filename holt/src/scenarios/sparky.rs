@@ -475,11 +475,15 @@ fn sparky_no_nvram() {
     );
 }
 
-/// The same with GRUB_DISTRIBUTOR as Sparky's image had it before
-/// Calamares's grubcfg (`lsb_release`, not known without running it): the
-/// same, the os-release ID deciding before GRUB_DISTRIBUTOR does.
+/// Neither the os-release ID nor GRUB_DISTRIBUTOR naming a directory:
+/// GRUB_DISTRIBUTOR as Sparky's image had it before Calamares's grubcfg
+/// (`lsb_release`, not known without running it), and the installer's
+/// directory EFI/sparkylinux (a branding other than the ID).  The
+/// fallback is a copy of both directories' GRUB, so both stay candidates,
+/// and of those the one other than "debian" holding EFI/debian's image is
+/// taken, by the dump's own same_as: securebootfix's copy is passed over.
 #[test]
-fn sparky_no_nvram_no_distributor() {
+fn sparky_no_nvram_unnamed_dir() {
     let bt = no_nvram_boot(|t| {
         let g = std::fs::read_to_string(t.p("/etc/default/grub")).unwrap();
         let g = g.replace(
@@ -487,9 +491,15 @@ fn sparky_no_nvram_no_distributor() {
             "GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`",
         );
         std::fs::write(t.p("/etc/default/grub"), g).unwrap();
+        std::fs::rename(
+            t.p("/boot/efi/EFI/sparky"),
+            t.p("/boot/efi/EFI/sparkylinux"),
+        )
+        .unwrap();
     });
     assert!(
-        bt.contains(&INSTALL.replace("=Sparky", "=sparky"))
+        bt.contains(&INSTALL.replace("=Sparky", "=sparkylinux"))
+            && bt.contains("cp /mnt/bko-target/boot/efi/EFI/sparkylinux/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n")
             && !bt.contains("--bootloader-id=debian"),
         "{bt}"
     );
@@ -497,7 +507,8 @@ fn sparky_no_nvram_no_distributor() {
 
 /// With EFI/debian the only directory holding GRUB (EFI/sparky gone; the
 /// fallback beside it), the scan takes it, whatever GRUB_DISTRIBUTOR says:
-/// one candidate is not a choice.
+/// one candidate is not a choice.  The fallback, a copy of its GRUB, is
+/// renewed from it.
 #[test]
 fn sparky_no_nvram_debian_only() {
     let bt = no_nvram_boot(|t| {
@@ -505,8 +516,7 @@ fn sparky_no_nvram_debian_only() {
     });
     assert!(
         bt.contains(&INSTALL.replace("=Sparky", "=debian"))
-            && !bt.contains("EFI/Sparky")
-            && !bt.contains("EFI/sparky"),
+            && bt.contains("cp /mnt/bko-target/boot/efi/EFI/debian/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n"),
         "{bt}"
     );
 }

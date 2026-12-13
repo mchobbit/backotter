@@ -1586,17 +1586,23 @@ fn bootloader_id_comes_from_the_layouts_own_disks() {
 }
 
 /// No NVRAM entry on the layout's disks and several ESP directories
-/// holding the loader (docs/design/sparky.md): the one the os-release ID
-/// names, else the one GRUB_DISTRIBUTOR names when it is a plain word, else,
-/// of those the fallback loader is a copy of (when it is of any), one other
-/// than "debian" that holds the same image (esp_inventory's same_as), else
-/// the first; spelled as the ESP spells it.  Never another system's
-/// directory when the source's is named, even a stale one of its own
-/// winning (user, 2026-12-13).  One directory is taken whatever the rest
-/// says.
+/// holding the loader (docs/design/sparky.md): the one Calamares's
+/// GRUB_DISTRIBUTOR (with whitespace, each run made "_") names, else the
+/// one the os-release ID names, else the one GRUB_DISTRIBUTOR's first word
+/// names (a value without $ or backtick), else, of those the fallback
+/// loader is a copy of (when it is of any), one other than "debian" that
+/// holds the same image (esp_inventory's same_as), else the first; spelled
+/// as the ESP spells it.  Never another system's directory when the
+/// source's is named, even a stale one of its own winning (user,
+/// 2026-12-13).  One directory is taken whatever the rest says.
 #[test]
 fn bootloader_id_of_several_esp_dirs() {
-    let boot_of = |os: &str, distributor: Option<&str>, files: &str| {
+    // BOOT_ON_ROOT: the sample's /boot a /srv, so GRUB reads /boot from /.
+    let built_of = |os: &str,
+                    distributor: Option<&str>,
+                    files: &str,
+                    extra: &[&str],
+                    boot_on_root: bool| {
         let dg = distributor
             .map(|d| format!(r#", "default_grub": {{"GRUB_DISTRIBUTOR": "{d}"}}"#))
             .unwrap_or_default();
@@ -1628,12 +1634,31 @@ fn bootloader_id_of_several_esp_dirs() {
                 r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#,
                 &format!(r#""grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}{dg}}}"#),
             );
-        text(built_from(&j, &[]).stage(Stage::Boot))
+        let j = if boot_on_root {
+            j.replace(r#""file": "/boot""#, r#""file": "/srv""#)
+        } else {
+            j
+        };
+        built_from(&j, extra)
+    };
+    let boot_of = |os: &str, distributor: Option<&str>, files: &str| {
+        text(built_of(os, distributor, files, &[], false).stage(Stage::Boot))
     };
     let id_of = |os: &str, distributor: Option<&str>, files: &str| {
         let t = boot_of(os, distributor, files);
         let at = t.find("--bootloader-id=").expect(&t) + "--bootloader-id=".len();
         t[at..].split_whitespace().next().unwrap().to_string()
+    };
+    // The plan's notes, with no --reformat.
+    let notes_of = |os: &str, distributor: Option<&str>, files: &str| {
+        built_of(os, distributor, files, &[], false)
+            .notes
+            .join("\n")
+    };
+    let unrenewed = |other: &str| {
+        format!(
+            "the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/{other}'s loader, not renewed"
+        )
     };
     let lsb = Some("`lsb_release -i -s 2> /dev/null || echo Debian`");
     // SparkyLinux: securebootfix's EFI/debian a copy of EFI/sparky, listed
@@ -1650,15 +1675,28 @@ fn bootloader_id_of_several_esp_dirs() {
     assert_eq!(id_of("sparky", Some("sparky linux"), sparky), "sparky");
     assert_eq!(id_of("sparky", lsb, sparky), "sparky");
     assert_eq!(id_of("sparky", None, sparky), "sparky");
+    // The fallback a copy of GRUB in EFI/sparky too: nothing said.
+    assert!(!notes_of("sparky", lsb, sparky).contains("booting fallback"));
     let sparky_deb_fb = sparky.replace(
         r#"{"path": "EFI/sparky/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"}"#,
         r#"{"path": "EFI/sparky/grubx64.efi"}"#,
     );
     assert_eq!(id_of("sparky", lsb, &sparky_deb_fb), "sparky");
+    // The fallback a copy of EFI/debian's GRUB alone: said, not renewed.
+    let n = notes_of("sparky", lsb, &sparky_deb_fb);
+    assert!(n.contains(&unrenewed("debian")), "{n}");
     // An ID naming neither: GRUB_DISTRIBUTOR's, else not "debian" (the
     // same image), as the ESP spells them.
     assert_eq!(id_of("linuxmint", Some("Sparky"), sparky), "sparky");
     assert_eq!(id_of("linuxmint", lsb, sparky), "sparky");
+    // The same layout with the fallback a copy of EFI/debian's GRUB alone:
+    // the fallback's directory (step 3), not the one holding EFI/debian's
+    // image (step 5, which would say "sparky").
+    assert_eq!(id_of("linuxmint", lsb, &sparky_deb_fb), "debian");
+    // The os-release ID matched without case, whatever the dump's order:
+    // EFI/Sparky (another image) over EFI/debian listed first.
+    let sparky_upper = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/Sparky/grubx64.efi"}"#;
+    assert_eq!(id_of("sparky", lsb, sparky_upper), "Sparky");
     // A Debian install: EFI/debian alone, or with the fallback copy.
     let debian = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/shimx64.efi"}"#;
     assert_eq!(id_of("debian", lsb, debian), "debian");
@@ -1695,10 +1733,10 @@ fn bootloader_id_of_several_esp_dirs() {
     // Arch installed with --bootloader-id=GRUB and --removable beside a
     // leftover EFI/arch, GRUB_DISTRIBUTOR="Arch", the fallback a copy of
     // EFI/GRUB's image: the ID's, the stale "arch", and the booting
-    // fallback is not renewed.  The price of the user's rule (2026-12-13):
-    // never another system's directory, so a directory the ID names is
-    // taken over the one the fallback copies, which can be another
-    // system's on a shared ESP (below).
+    // fallback is not renewed, which the plan says.  The price of the
+    // user's rule (2026-12-13): never another system's directory, so a
+    // directory the ID names is taken over the one the fallback copies,
+    // which can be another system's on a shared ESP (below).
     let arch = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/GRUB/grubx64.efi"},
         {"path": "EFI/GRUB/grubx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
         {"path": "EFI/arch/grubx64.efi"}"#;
@@ -1706,13 +1744,62 @@ fn bootloader_id_of_several_esp_dirs() {
     let t = boot_of("arch", Some("Arch"), arch);
     assert!(!t.contains("EFI/BOOT/BOOTX64.EFI"), "{t}");
     assert!(!t.contains("EFI/GRUB"), "{t}");
-    // Without that fallback, the same.
+    let n = notes_of("arch", Some("Arch"), arch);
+    assert!(n.contains(&unrenewed("GRUB")), "{n}");
+    // With --reformat of the filesystem GRUB reads /boot from (the
+    // sample's /boot made a /srv, so /), also a problem; of another (that
+    // /srv), the note alone; with --removable, neither (the source's GRUB
+    // is written to the fallback path).
+    let reformat_problem = "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's loader, not renewed";
+    let said = |extra: &[&str]| {
+        let b = built_of("arch", Some("Arch"), arch, extra, true);
+        (b.problems.join("\n"), b.notes.join("\n"))
+    };
+    let (p, n) = said(&["--reformat", "/=ext4"]);
+    assert!(
+        p.contains(reformat_problem) && n.contains(&unrenewed("GRUB")),
+        "{p}\n{n}"
+    );
+    let (p, n) = said(&["--reformat", "/srv=xfs"]);
+    assert!(
+        !p.contains("booting fallback") && n.contains(&unrenewed("GRUB")),
+        "{p}\n{n}"
+    );
+    let (p, n) = said(&["--reformat", "/=ext4", "--removable"]);
+    assert!(
+        !p.contains("booting fallback") && !n.contains("booting fallback"),
+        "{p}\n{n}"
+    );
+    assert!(!said(&[]).0.contains("booting fallback"));
+    // Without that fallback, the same, and nothing said.
     let arch_no_fb = r#"{"path": "EFI/GRUB/grubx64.efi"}, {"path": "EFI/arch/grubx64.efi"}"#;
     assert_eq!(id_of("arch", Some("Arch"), arch_no_fb), "arch");
+    assert!(!notes_of("arch", Some("Arch"), arch_no_fb).contains("booting fallback"));
+    // pearOS NiceC0re (ID arch; Calamares's GRUB_DISTRIBUTOR 'pearOS
+    // NiceC0re' and --bootloader-id=pearOS_NiceC0re) beside a real Arch's
+    // EFI/arch: its own directory, as the ESP spells it, though the ID
+    // names Arch's.  Arch's own GRUB_DISTRIBUTOR (one word) beside
+    // pearOS's: Arch's.
+    let pear = r#"{"path": "EFI/arch/grubx64.efi"}, {"path": "EFI/pearOS_NiceC0re/grubx64.efi"}"#;
+    assert_eq!(
+        id_of("arch", Some("pearOS NiceC0re"), pear),
+        "pearOS_NiceC0re"
+    );
+    // Matched without case, a run of whitespace one "_", spelled as the
+    // ESP spells it.
+    let pear_low = pear.replace("pearOS_NiceC0re", "pearos_nicec0re");
+    assert_eq!(
+        id_of("arch", Some("pearOS  NiceC0re "), &pear_low),
+        "pearos_nicec0re"
+    );
+    assert_eq!(id_of("arch", Some("Arch"), pear), "arch");
+    // Only a literal value: one the shell computes is not guessed at.
+    assert_eq!(id_of("arch", Some("pearOS $(echo NiceC0re)"), pear), "arch");
     // Debian beside another system's different GRUB or shim, whether that
     // sorts first or not and whether the fallback is a copy of Debian's
     // loader, of the other's, or of neither: always Debian's.  Debian's
-    // GRUB is never written into the other system's directory.
+    // GRUB is never written into the other system's directory; a fallback
+    // that is the other's is left, and said.
     for other in ["arch", "zorin"] {
         let shared = format!(
             r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"}},
@@ -1721,6 +1808,7 @@ fn bootloader_id_of_several_esp_dirs() {
             {{"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
         );
         assert_eq!(id_of("debian", lsb, &shared), "debian");
+        assert!(!notes_of("debian", lsb, &shared).contains("booting fallback"));
         let theirs = format!(
             r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{other}/shimx64.efi"}},
             {{"path": "EFI/debian/grubx64.efi"}},
@@ -1729,8 +1817,8 @@ fn bootloader_id_of_several_esp_dirs() {
             {{"path": "EFI/{other}/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
         );
         assert_eq!(id_of("debian", lsb, &theirs), "debian");
-        let t = boot_of("debian", lsb, &theirs);
-        assert!(!t.contains(&format!("EFI/{other}")), "{t}");
+        let n = notes_of("debian", lsb, &theirs);
+        assert!(n.contains(&unrenewed(other)), "{n}");
         let no_fb = format!(
             r#"{{"path": "EFI/{other}/grubx64.efi"}}, {{"path": "EFI/debian/grubx64.efi"}}"#
         );
@@ -1739,6 +1827,22 @@ fn bootloader_id_of_several_esp_dirs() {
     // Ubuntu beside Fedora: the ID's, though EFI/fedora comes first.
     let ubuntu = r#"{"path": "EFI/fedora/shimx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
     assert_eq!(id_of("ubuntu", lsb, ubuntu), "ubuntu");
+    // Linux Mint (ID linuxmint, GRUB_DISTRIBUTOR by lsb_release) in
+    // EFI/ubuntu beside Debian's EFI/debian, different images: the
+    // directory the booting fallback is a copy of (step 3); with no
+    // fallback copy, the first, "debian" (the open item in
+    // docs/design/sparky.md).
+    let mint = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/ubuntu/shimx64.efi"},
+        {"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/ubuntu/grubx64.efi"},
+        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}"#;
+    assert_eq!(id_of("linuxmint", lsb, mint), "ubuntu");
+    let mint_no_fb = r#"{"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/ubuntu/grubx64.efi"},
+        {"path": "EFI/ubuntu/shimx64.efi"}"#;
+    assert_eq!(id_of("linuxmint", lsb, mint_no_fb), "debian");
     // EndeavourOS: its ID over GRUB_DISTRIBUTOR's 'Arch' (a leftover
     // EFI/arch beside it).
     let endeavour = r#"{"path": "EFI/arch/grubx64.efi"}, {"path": "EFI/endeavouros/grubx64.efi"}"#;
@@ -1752,9 +1856,10 @@ fn bootloader_id_of_several_esp_dirs() {
         "endeavouros"
     );
     // Beside another system's different GRUB, with no ID naming either,
-    // GRUB_DISTRIBUTOR's (the ESP's spelling), else the first.
+    // GRUB_DISTRIBUTOR's first word (the ESP's spelling), else the first.
     let two = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/other/grubx64.efi"}"#;
     assert_eq!(id_of("linuxmint", Some("Other"), two), "other");
+    assert_eq!(id_of("linuxmint", Some("Other Linux"), two), "other");
     assert_eq!(id_of("linuxmint", None, two), "debian");
     // GRUB_DISTRIBUTOR's directory is not hidden by a fallback that is a
     // copy of another system's loader.
@@ -1762,20 +1867,22 @@ fn bootloader_id_of_several_esp_dirs() {
         {"path": "EFI/debian/grubx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
         {"path": "EFI/other/grubx64.efi"}"#;
     assert_eq!(id_of("linuxmint", Some("Other"), two_fb), "other");
-    // A Debian ID ranks above GRUB_DISTRIBUTOR (the previous rule gave
-    // "Other" here; EndeavourOS's 'Arch' shows GRUB_DISTRIBUTOR can be a
-    // parent's).
+    // A Debian ID ranks above GRUB_DISTRIBUTOR's first word (the previous
+    // rule gave "Other" here; EndeavourOS's 'Arch' shows GRUB_DISTRIBUTOR
+    // can be a parent's).
     assert_eq!(id_of("debian", Some("Other"), two), "debian");
     // Two non-Debian directories, nothing to choose by: the first.
     let neither = r#"{"path": "EFI/one/grubx64.efi"}, {"path": "EFI/two/grubx64.efi", "same_as": "EFI/one/grubx64.efi"}"#;
     assert_eq!(id_of("debian", Some("Debian"), neither), "one");
-    // A distributor computed by the shell is not guessed at.
+    // A distributor computed by the shell is not guessed at, even where
+    // its first word is literal.
+    assert_eq!(id_of("fedora", Some("Two"), neither), "two");
     assert_eq!(
-        id_of(
-            "fedora",
-            Some("$(sed 's, release .*$,,g' /etc/system-release)"),
-            neither
-        ),
+        id_of("fedora", Some("Two $(cat /etc/edition)"), neither),
+        "one"
+    );
+    assert_eq!(
+        id_of("fedora", Some("Two `cat /etc/edition`"), neither),
         "one"
     );
 }

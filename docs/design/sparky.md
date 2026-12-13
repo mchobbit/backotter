@@ -452,66 +452,118 @@ fsmeta/judge comparison.
   - **No NVRAM entry on the layout's disks: GRUB's directory is the
     installer's, not securebootfix's `EFI/debian`** (done; approved by the
     user 2026-12-13). With no entry naming a disk being restored,
-    `bootloader_id()` (`holt/src/load/commands.rs`) scans the ESP's file
-    list, which is in `Sys::list`'s case-sensitive order (`EFI/boot`,
-    `EFI/debian`, `EFI/sparky`). It used to take the first directory
-    holding the GRUB or shim image, securebootfix's `EFI/debian`, so the
-    plan was `grub-install --bootloader-id=debian --no-nvram` and the
-    fallback copied from `EFI/debian/grubx64.efi`: `EFI/debian` rewritten,
+    `bootloader_id()` (`holt/src/load/commands.rs`; the scan is
+    `esp_bootloader_id()`) scans the ESP's file list, which is in
+    `Sys::list`'s case-sensitive order (`EFI/boot`, `EFI/debian`,
+    `EFI/sparky`). It used to take the first directory holding the GRUB
+    or shim image, securebootfix's `EFI/debian`, so the plan was
+    `grub-install --bootloader-id=debian --no-nvram` and the fallback
+    copied from `EFI/debian/grubx64.efi`: `EFI/debian` rewritten,
     `EFI/sparky` left as restored. Now, when the scan finds several such
-    directories (on the first ESP that has any), the rule is the user's
-    (2026-12-13): never another system's directory, even at the cost of
-    a stale one of the source's own. In this order: (1) the one the
-    os-release ID names, matched without case, of all of them (`sparky`;
-    a Debian's `EFI/debian` is so never passed over for a derivative's,
-    such as Kali's, using Debian's signed shim, nor for another system's
-    whose loader the fallback is a copy of); else (2), for steps 4 and
-    5 only, if the fallback `EFI/BOOT/BOOTX64.EFI` is a byte copy
-    (esp_inventory's `same_as`) of the shim or GRUB in some of them, only
-    those (with no NVRAM entry the fallback is what boots, but on a
-    shared ESP it can be the other system's, so it says nothing about
-    whose a directory is); (3) the one `GRUB_DISTRIBUTOR`'s first word
-    names, of all of them, when it is a plain word and not `lsb_release`
-    or `$(...)` (grub-install's default id, and Calamares's
-    `--bootloader-id`: the source's own, so the fallback does not hide
-    it); else (4) a directory other than `debian` that holds the same
-    image as `EFI/debian` (never reached by a source whose ID is
-    `debian` while there is an `EFI/debian`: step 1 took it); else (5)
-    the first, in the scan's case-sensitive order. The name is spelled
-    as the ESP spells it (`sparky`, where Calamares passed
-    `--bootloader-id=Sparky` and the NVRAM-entry path gives `Sparky`: on
-    FAT the same directory). One directory, or an NVRAM entry, is
-    unchanged. What it costs and what it can still get wrong:
+    directories (on the first ESP that has any; directories matched
+    without case, as FAT does), the rule is the user's (2026-12-13):
+    never another system's directory when the source's own is
+    identifiable, even at the cost of a stale one of the source's own.
+    In this order:
+    1. Calamares's: the directory equal, without case, to the whole
+       `GRUB_DISTRIBUTOR` with each run of whitespace made `_`, when the
+       value has no `$` or backtick and has whitespace in it. Calamares's
+       grubcfg writes its branding name as `GRUB_DISTRIBUTOR` and its
+       bootloader module passes the same name, spaces made `_`, as
+       `--bootloader-id`: pearOS NiceC0re's `'pearOS NiceC0re'` and
+       `EFI/pearOS_NiceC0re` (docs/design/pearos.md). pearOS's
+       os-release ID is `arch`, so beside a real Arch's `EFI/arch` step
+       2 would write pearOS's GRUB into Arch's directory. A one-word
+       value is left to step 4 (EndeavourOS's `'Arch'` names its parent,
+       not its `EFI/endeavouros`). The os-release `PRETTY_NAME` is not
+       matched: in the corpus, where it names a directory (pearOS's
+       `pearOS NiceC0re`, EndeavourOS's `EndeavourOS`), so does
+       `GRUB_DISTRIBUTOR` or the ID.
+    2. The one the os-release ID names, matched without case, of all of
+       them (`sparky`; a Debian's `EFI/debian` is so never passed over
+       for a derivative's, such as Kali's, using Debian's signed shim,
+       nor for another system's whose loader the fallback is a copy of).
+    3. For steps 5 and 6 only: if the fallback `EFI/BOOT/BOOTX64.EFI` is
+       a byte copy (esp_inventory's `same_as`) of the shim or GRUB in
+       some of them, only those (with no NVRAM entry the fallback is
+       what boots, but on a shared ESP it can be the other system's, so
+       it says nothing about whose a directory is).
+    4. The one `GRUB_DISTRIBUTOR`'s first word names, of all of them,
+       when the value has no `$` or backtick (not `lsb_release` or
+       `$(...)`): grub-install's default id, so the source's own, and
+       the fallback does not hide it.
+    5. A directory other than `debian` that holds the same image as
+       `EFI/debian` (never reached by a source whose ID is `debian`
+       while there is an `EFI/debian`: step 2 took it).
+    6. The first, in the scan's case-sensitive order.
+    The name is spelled as the ESP spells it (`sparky`, where Calamares
+    passed `--bootloader-id=Sparky` and the NVRAM-entry path gives
+    `Sparky`: on FAT the same directory). One directory, or an NVRAM
+    entry, is unchanged. What it costs and what it can still get wrong:
     - A stale directory the os-release ID names beside the live one is
-      taken (step 1): Arch installed with `--bootloader-id=GRUB` and
+      taken (step 2): Arch installed with `--bootloader-id=GRUB` and
       `--removable` beside a leftover `EFI/arch`, no NVRAM entry, the
       fallback a copy of `EFI/GRUB`'s image, gets `arch`; GRUB is
       written into `EFI/arch` and the booting fallback is not renewed
-      (`fallback_is_grub_copy("arch")` is false), so the restored
-      machine boots the fallback as restored, the source's GRUB image as
-      it was, not the one just installed. Accepted by the user's rule:
-      `EFI/GRUB` beside `EFI/arch` could as well be another system's.
-    - A source whose directory neither its ID nor a literal
-      `GRUB_DISTRIBUTOR` names, on an ESP shared with another system
-      that has a shim or GRUB: steps 4 and 5 guess, and can take the
-      other's directory. Linux Mint's `EFI/ubuntu` (ID `linuxmint`,
-      `GRUB_DISTRIBUTOR` by `lsb_release`) beside Debian's `EFI/debian`
-      gets `debian` unless the fallback is a copy of Mint's shim; RHEL's
-      `EFI/redhat` beside Fedora's `EFI/fedora` likewise. Step 4 can
-      take Kali's `EFI/kali` (Debian's signed shim) for a Debian
-      derivative whose ID is not `debian` but whose directory is
-      `EFI/debian`. Nothing on the ESP's file list says whose those
-      directories are (only `EFI/debian/grub.cfg` is read, and it is not
-      consulted here); the os-release `ID_LIKE` would name Mint's and
-      Nobara's but RHEL's wrongly (`fedora`), so it is not used.
+      (`fallback_is_grub_copy("arch")` is false, and it is not renewed
+      from another directory's loader either: on a shared ESP it can be
+      the other system's). The restored machine boots the fallback as
+      restored, the source's GRUB image as it was, not the one just
+      installed. Accepted by the user's rule: `EFI/GRUB` beside
+      `EFI/arch` could as well be another system's. The plan says so:
+      whenever, with no boot entry and without `--removable`, the
+      fallback is a copy of another found directory's shim or GRUB than
+      the one picked (`unrenewed_fallback()`), a note: "the booting
+      fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's loader, not
+      renewed: GRUB is written to EFI/arch, and with no boot entry the
+      firmware boots the fallback as restored (on a shared ESP it can be
+      another system's)". With `--reformat` of the filesystem GRUB reads
+      `/boot` from (fstab's `/boot`, else `/`; `reformat_reaches_grub()`)
+      that old image, if it is the source's GRUB, reads only the old
+      filesystem type, so the firmware would stop at `grub rescue`
+      (`--reformat`'s own fallback check, `renew`, compares the fallback
+      with `EFI/arch/grubx64.efi`, finds them different and copies
+      nothing). That is a plan problem: "--reformat: the booting fallback
+      EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's loader, not renewed;
+      if it is this system's GRUB as it was, it reads /boot only as the
+      old filesystem type and the firmware stops in grub rescue: give
+      --removable (this system's GRUB at the fallback path, over
+      EFI/GRUB's copy) or leave out --reformat". Both are uncoded (code
+      `other` in `--json`), as the boot stage's other notes and problems.
+    - A source whose directory neither Calamares's `GRUB_DISTRIBUTOR`,
+      its ID nor `GRUB_DISTRIBUTOR`'s first word names, on an ESP shared
+      with another system that has a shim or GRUB: steps 5 and 6 guess,
+      and can take the other's directory. Step 5 can take Kali's
+      `EFI/kali` (Debian's signed shim) for a Debian derivative whose ID
+      is not `debian` but whose directory is `EFI/debian`. Nothing on
+      the ESP's file list says whose those directories are (only
+      `EFI/debian/grub.cfg` is read, and it is not consulted here). (RHEL,
+      Fedora and openSUSE never get here: their `/boot/grub2` arm only
+      remakes grub.cfg.)
+    - **Open, for the user (S4, not done):** an Ubuntu derivative in
+      `EFI/ubuntu` (Linux Mint: ID `linuxmint`, `GRUB_DISTRIBUTOR` by
+      `lsb_release`; elementary OS: ID `elementary`, `lsb_release -d`)
+      beside Debian's `EFI/debian`, different images, the fallback a
+      copy of neither, gets `debian` (step 6, the first): Mint's GRUB
+      written into Debian's directory. With the fallback a copy of
+      Mint's shim, step 3 gives `ubuntu`. Two candidate signals: (a)
+      record the os-release `ID_LIKE` in the dump (`ubuntu debian` for
+      Mint; the dump does not record it today, so it would need a dump
+      change) and match it, the first word first, as the ID is; or (b)
+      prefer `EFI/ubuntu` when the source's GRUB package version
+      contains `ubuntu` (Ubuntu's builds carry it, Debian's do not).
     Tests: the scenarios `sparky_no_nvram` (no longer ignored),
-    `sparky_no_nvram_no_distributor` and `sparky_no_nvram_debian_only`
+    `sparky_no_nvram_unnamed_dir` (step 5 on the dump's own `same_as`:
+    `GRUB_DISTRIBUTOR` by `lsb_release`, the installer's directory
+    `EFI/sparkylinux`) and `sparky_no_nvram_debian_only`
     (`holt/src/scenarios/sparky.rs`), and the unit test
     `bootloader_id_of_several_esp_dirs`
-    (`holt/src/load/commands/tests.rs`). It changes restore output for a
-    source with no NVRAM entry and several ESP directories holding its
-    loader, so it still wants an fsmeta/judge comparison with the rest of
-    this branch.
+    (`holt/src/load/commands/tests.rs`: each step pinned, pearOS beside
+    `EFI/arch`, Mint's `EFI/ubuntu` with and without the fallback copy,
+    the note, and the `--reformat` problem). It changes restore output
+    for a source with no NVRAM entry and several ESP directories holding
+    its loader, so it still wants an fsmeta/judge comparison with the
+    rest of this branch.
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
   under DISK_DIR.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

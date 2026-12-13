@@ -17,6 +17,8 @@ until 2026-12-07; K11 waits for the user.
 Status 2026-12-12: K7 run and passing, both guests on two hosts, and
 restic-bko's compare on `kdelinux-luks` run ("What K7 found"); K8 done the same
 day ("What K8 did"): `kdelinux` is a HoltTest2 source and a GuestTest2 guest.
+Status 2026-12-13: K10 built, and its QEMU rehearsal with `--luks` passes
+("What K10 found"). K11, the A100, waits for the user.
 
 **Conventions.** est. marks an estimate. Every KDE Linux fact carries where
 it comes from:
@@ -1283,3 +1285,31 @@ Run 2026-12-12 by the linux-og controller: HoltTest1 (1Obscure), bko-holt
 - **Not registered:** `kdelinux-luks` (the spec's Test2 lines name `kdelinux`
   only; its cell would need `console-boot.py` for the typed passphrase). No
   HoltTest2 or GuestTest2 run yet.
+
+## What K10 found
+
+2026-12-13, os/kde. `kdelinux-bootstrap-qemu.sh --luks` passes on Chopin
+(from a `~/backotter-work/kde-wt` copy of 795b75bc; the fourth run): install
+of 202611240254 from the rescue stick, 202611270255 by systemd-sysupdate,
+each version booted (the older by `bootctl set-oneshot`), then bs1-qemu.py:
+adopt (family U), the boot unlocked by the drive with nothing typed, the typed
+boot without the drive, backup, restore, `bs1-verify`, and the restored older
+and default versions.  Unit tests alone had passed with each of these:
+
+- **The bootstrap's in-use check did nothing** (a66ed99d): `lsblk -lnpro` is
+  refused by util-linux, and the failure was swallowed, so a disk with a
+  mounted partition reached the wipe (only the busy device stopped it).  The
+  disk checks now fail closed, `install.sh`'s too (`mountpoint -q` on a device
+  node never fired).
+- **Family U takes the name form** (db011a3e; `root=/dev/mapper/root` with
+  `rd.luks.name=UUID=root`): only a mapping named `root` gets
+  `/dev/gpt-auto-root`, which `kde-linux-mount-generator` mounts the top level
+  from, so the uuid form above would not boot.
+- `findmnt` needs `-v` for `/usr` (the source carries `[/usr]`).
+- `/var/tmp` is a subvolume in `@system`, so in the backup (the btrfs top
+  level) it is at `/@system/var/tmp` (795b75bc).
+
+Not covered by the rehearsal: a real drive and firmware (the A100), the
+testbed driver's network backup store (os/kde is not yet merged with it), and
+a system with more or fewer than two versions (bs1-qemu.py expects exactly one
+other UKI).

@@ -333,6 +333,81 @@ fn dracut_one_image_keeps_modules_and_resume() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here
+/// one that writes the image under its umask 077) leaves IMAGE 0600, and
+/// the image gets back the mode and owner it had (0644 and this user's);
+/// with no image before, dracut's mode stays; dracut's failure is the
+/// script's, and then nothing is put back.  Everything else is
+/// `DRACUT_ONE_IMAGE`'s, which this script holds whole.
+#[test]
+fn dracut_one_image_keeps_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let inner = DRACUT_ONE_IMAGE
+        .strip_prefix("k=$1; i=$2; ")
+        .and_then(|r| r.strip_suffix("exit \"$s\""))
+        .unwrap();
+    assert!(DRACUT_ONE_IMAGE_KEEP_MODE.contains(inner));
+    let t = crate::testutil::TempDir::new("dracut-one-mode");
+    let (r, k) = (t.path().join("root"), "6.18.63-gentoo-dist-bin");
+    std::fs::create_dir_all(&r).unwrap();
+    let boot = t.path().join("boot");
+    std::fs::create_dir_all(&boot).unwrap();
+    let img = boot.join(format!("initramfs-{k}.img"));
+    std::fs::write(&img, "old").unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dracut = "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo new > \"$i\"\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", dracut.to_string()),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    let with =
+        |i: &std::path::Path| format!("set -- {k} {}; {DRACUT_ONE_IMAGE_KEEP_MODE}", i.display());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n");
+    assert_eq!(mode(&img), 0o644);
+    let (me, was) = (
+        std::fs::metadata(&boot).unwrap(),
+        std::fs::metadata(&img).unwrap(),
+    );
+    assert_eq!((was.uid(), was.gid()), (me.uid(), me.gid()));
+    // A 0640 image stays 0640.
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        run_script(&with(&img), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&img), 0o640);
+    // No image before: dracut's 0600.
+    let new = boot.join("initramfs-new.img");
+    assert!(
+        run_script(&with(&new), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&new), 0o600);
+    // dracut fails: its status, and the image (its own now) as it left it.
+    let failing =
+        "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo half > \"$i\"; exit 3\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", failing.to_string()),
+        ],
+    );
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
 /// `DRACUT_REBUILD_RESUME`: a drop-in adds the resume module while
 /// dracut-rebuild runs when a host-only image had it (a fallback's
 /// doesn't count), and is removed after; one already there stays.
@@ -2694,6 +2769,51 @@ fn plain_dm_crypt_swap_with_a_random_key_is_left_to_crypttab() {
         "{:?}",
         b.problems
     );
+}
+
+/// OpenRC's dmcrypt (Gentoo, Alpine) `swap=crypt-swap` with no `key=`, as
+/// the stock /etc/conf.d/dmcrypt's swap example has it: dmcrypt opens it
+/// with its default options `-c aes -h sha1 -d /dev/urandom`, so it is
+/// the random-key plain swap above, made at every boot by the restored
+/// dmcrypt.  Options of its own naming a random key file are too; ones
+/// naming none (a passphrase at every boot) stay a Problem.
+#[test]
+fn dmcrypt_keyless_swap_is_a_random_key_plain_swap() {
+    let layout = |opts: &str| {
+        sample::bios_mbr()
+            .replace(
+                r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                r#""content": null"#,
+            )
+            .replace(
+                r#""dm_devices": []"#,
+                r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1999634432, "slaves": ["vda2"], "holders": [],
+                        "content": {"type": "swap", "usage": "other", "uuid": "de0ff632-a412-4f03-bc76-41b6f2566ced", "label": null, "version": "1"},
+                        "dm": {"dm_name": "crypt-swap", "dm_uuid": "CRYPT-PLAIN-crypt-swap", "mapper_path": "/dev/mapper/crypt-swap", "target": "crypt", "crypt_type": "PLAIN"}}]"#,
+            )
+            .replace(
+                r#"{"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                r#"{"spec": "/dev/mapper/crypt-swap", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "dm-0"}"#,
+            )
+            .replace(
+                r#""crypttab": null"#,
+                &format!(r#""crypttab": null, "dmcrypt": {{"entries": [{{"name": "crypt-swap", "type": "swap", "device": "/dev/vda2", "key_file": null, "key_path": null, "key_mode": null, "key_present": null, "header": null, "loop_file": null, "remdev": null, "cryptsetup_options": {opts}, "options": ["swap"], "resolves_to": "vda2"}}], "other_lines": []}}"#),
+            )
+    };
+    let j = layout("null");
+    assert!(j.contains("\"dmcrypt\": {") && j.contains("CRYPT-PLAIN-crypt-swap"));
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let all: String = b.stages.iter().map(|(_, c)| text(c)).collect();
+    assert!(!all.contains("cryptsetup") && !all.contains("mkswap"), "{all}");
+    assert!(b.notes.iter().any(|n| n
+        == "dm-0 (crypt-swap): plain dm-crypt that /etc/conf.d/dmcrypt makes at every boot with a random key from /dev/urandom (swap): nothing is made on vda2 but the partition (its ends zeroed, as every new partition's); the restored system's /etc/conf.d/dmcrypt makes it at its first boot"), "{:?}", b.notes);
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512 --key-file=/dev/random""#), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("random key from /dev/random (swap)")), "{:?}", b.notes);
+    // Options of its own with no key file: a passphrase, not a random key.
+    let b = built_from(&layout(r#""-c aes-xts-plain64 -s 512""#), &[]);
+    assert!(b.problems.iter().any(|p| p == "dm-0: vda2 doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"), "{:?}", b.problems);
 }
 
 /// LUKS1, as Guix's installer makes it (Guix's cryptsetup is built

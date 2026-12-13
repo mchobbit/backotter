@@ -280,7 +280,7 @@ pub(crate) fn safe_target_subpath(p: &str) -> bool {
 /// Whether crypttab's key field names a file the restore brings back: an
 /// absolute path in the restored tree, not systemd's path:device form, a
 /// raw key device or a USB stick under /dev, or /proc, /sys or /run.
-fn restorable_key_file(k: &str) -> bool {
+pub(crate) fn restorable_key_file(k: &str) -> bool {
     !k.contains(':')
         && safe_target_subpath(k)
         && !["/dev/", "/proc/", "/sys/", "/run/"]
@@ -692,6 +692,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.unread_problems();
     b.thin_problems();
     b.rawpart_problems();
+    b.dmcrypt_problems();
     // --reformat's findings (reformat.rs), carried in the edited layout
     // with their codes.
     for p in layout
@@ -1230,6 +1231,24 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
+/// after dracut (`s` its status), before its exit.
+macro_rules! dracut_one_image {
+    ($pre:literal, $post:literal) => {
+        concat!(
+            "k=$1; i=$2; ",
+            $pre,
+            dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+            "dracut --force ",
+            dracut_keep_args!(),
+            " \"$i\" \"$k\"; ",
+            dracut_keep_done!(),
+            $post,
+            "exit \"$s\""
+        )
+    };
+}
+
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
 /// its 01-gentoo.conf is host-only too, so the image IMAGE was (read by
@@ -1237,14 +1256,18 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
 /// modules still in the tree, its resume module and its 95resume.conf, as
 /// `DRACUT_EACH_KERNEL`'s restored images do.  With no image lsinitrd can
 /// read, it is plain `dracut --force IMAGE KVER`.
-pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
-    "k=$1; i=$2; ",
-    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
-    "dracut --force ",
-    dracut_keep_args!(),
-    " \"$i\" \"$k\"; ",
-    dracut_keep_done!(),
-    "exit \"$s\""
+pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
+
+/// `DRACUT_ONE_IMAGE`, with IMAGE's mode and owner as they were before
+/// dracut put back after it (docs/design/gentoo-finish.md, GF1 and D2):
+/// dracut writes its image under its umask 077, so it comes out 0600 where
+/// the restored one (installkernel's) was 0644.  Only a regular file IMAGE
+/// (not a link) is read; with none, dracut's mode stays.  A failed chown or
+/// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
+/// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
+    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
+    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
 );
 
 /// `EndeavourOS`'s and Garuda's dracut-rebuild (host-only images, then
@@ -2661,10 +2684,10 @@ impl Builder<'_> {
             let name = s(dm, "name").unwrap_or_default();
             // Made at every boot by crypttab with a random key: nothing to
             // make here (format passes over what's on it).
-            if let Some((open_as, key, opt)) = self.layout.random_key_crypt(&name) {
+            if let Some((open_as, key, opt, by)) = self.layout.random_key_crypt(&name) {
                 let under = self.layout.slaves(&name).join(", ");
                 self.notes.push(format!(
-                    "{name} ({open_as}): plain dm-crypt that crypttab makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's crypttab makes it at its first boot"
+                    "{name} ({open_as}): plain dm-crypt that {by} makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's {by} makes it at its first boot"
                 ));
                 continue;
             }
@@ -7750,6 +7773,7 @@ impl Builder<'_> {
             // Each boot environment's initrd came back with it (the truenas
             // arm's note says so).
         } else if gentoo {
+            self.gentoo_out_of_scope();
             let cmds = self.gentoo_initramfs(&t);
             out.extend(cmds);
         } else if solus {
@@ -7787,6 +7811,12 @@ impl Builder<'_> {
             .layout
             .v
             .at(&["boot", "loader", "via_shim"])
+            .and_then(Value::as_bool)
+            == Some(true);
+        let secure_boot = self
+            .layout
+            .v
+            .at(&["firmware", "secure_boot"])
             .and_then(Value::as_bool)
             == Some(true);
         match (loader.as_str(), uefi) {
@@ -7834,6 +7864,13 @@ impl Builder<'_> {
             }
             (_, true) if gentoo && via_shim => {
                 self.problems.push(format!("Gentoo through shim (Secure Boot, {loader}): bko-holt load would write an unsigned boot loader over the signed one, and doesn't support it"));
+            }
+            // Gentoo with Secure Boot on and no shim: the owner's own keys
+            // (sbctl, installkernel's SECUREBOOT_SIGN_KEY) signed its
+            // loader, and grub-install would put an unsigned one in its
+            // place that the firmware won't start (GF1, D3).
+            (_, true) if gentoo && secure_boot => {
+                self.problems.push(format!("Gentoo with Secure Boot on and no shim ({loader} signed with the owner's own keys, as sbctl or SECUREBOOT_SIGN_KEY do): bko-holt load would write an unsigned boot loader that the firmware won't start under Secure Boot, and doesn't support it"));
             }
             // NixOS and Guix System: grub.cfg is written by
             // switch-to-configuration (guix system reconfigure), which would
@@ -8010,6 +8047,18 @@ impl Builder<'_> {
                 }
             }
             ("grub", true) => {
+                // Gentoo with no ESP in the dump but one in fstab (/efi,
+                // say, which the boot that dumped didn't mount): /boot/efi
+                // would be the wrong place, and the backup has none of the
+                // ESP's files (GF1).
+                if gentoo && self.layout.str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"]).is_none() {
+                    if let Some(e) = self.layout.arr(&["storage", "fstab"]).iter().find(|e| {
+                        s(e, "type").as_deref() == Some("vfat") && matches!(s(e, "file").as_deref(), Some("/efi" | "/boot/efi" | "/boot"))
+                    }) {
+                        let (file, spec) = (s(e, "file").unwrap_or_default(), s(e, "spec").unwrap_or_default());
+                        self.problems.push(format!("Gentoo: fstab mounts a vfat {file} ({spec}), but the dump has no ESP (nothing was mounted there): the backup has none of its files, and grub-install would go to the wrong place; mount {file}, dump and back up again"));
+                    }
+                }
                 let esp = self
                     .layout
                     .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])
@@ -8128,13 +8177,12 @@ impl Builder<'_> {
                 out.extend(self.store_removable(&img));
             }
             ("systemd-boot", true) => {
-                out.push(Cmd::new(&[
-                    "chroot",
-                    &t,
-                    "bootctl",
-                    "install",
-                    "--no-variables",
-                ]));
+                // Gentoo's bls and uki layouts keep /etc/kernel/entry-token
+                // as the source had it (load/gentoo_bls.rs).
+                let c = self.gentoo_bootctl(&t).unwrap_or_else(|| {
+                    Cmd::new(&["chroot", &t, "bootctl", "install", "--no-variables"])
+                });
+                out.push(c);
                 if let Some(c) = self.gen_systemd_boot(&t) {
                     out.push(c);
                 }
@@ -9257,6 +9305,28 @@ impl Builder<'_> {
         })
     }
 
+    /// What Gentoo's support leaves out, said at plan time rather than at
+    /// run time or not at all (docs/design/gentoo-finish.md, GF1 and D4): a
+    /// ZFS root (dracut and the generic ZFS path, untested) and split-usr
+    /// (`boot.gentoo.split_usr`; the boot stage's os-prober bind fails on
+    /// it) are refused; a musl CHOST is noted as untested.
+    fn gentoo_out_of_scope(&mut self) {
+        if self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .any(|m| s(m, "target").as_deref() == Some("/") && s(m, "fstype").as_deref() == Some("zfs"))
+        {
+            self.problems.push("Gentoo on a ZFS root isn't supported by bko-holt load (its plan would be dracut and the generic ZFS path, which no Gentoo has been tested on)".into());
+        }
+        if self.layout.v.at(&["boot", "gentoo", "split_usr"]).and_then(Value::as_bool) == Some(true) {
+            self.problems.push("Gentoo with split /usr (/bin isn't a link into /usr) isn't supported by bko-holt load: only merged-usr, the 23.0 profiles' layout".into());
+        }
+        if let Some(c) = self.layout.str_at(&["boot", "gentoo", "chost"]).filter(|c| c.contains("-linux-musl")) {
+            self.notes.push(format!("Gentoo on musl (CHOST {c}): untested; bko-holt load plans it as it plans a glibc Gentoo"));
+        }
+    }
+
     /// Gentoo's initramfs step (docs/design/gentoo.md, decisions 2, 3 and
     /// 6): installkernel's generator as the dump read it, with bko-holt's
     /// own commands and no Portage or Python in the chroot.  dracut makes
@@ -9265,8 +9335,10 @@ impl Builder<'_> {
     /// dracut 112 could pick /efi/MACHINE-ID/K/initrd or
     /// /lib/modules/K/initrd.  Its host-only image keeps what the restored
     /// one had and the rescue system's chroot can't show it (the modules,
-    /// the resume module and resume=: `DRACUT_ONE_IMAGE`).  `none` makes nothing.  Everything else is
-    /// refused by name: genkernel, ugrd, a unified kernel image, an
+    /// the resume module and resume=; and its mode and owner, which dracut's
+    /// umask would make 0600: `DRACUT_ONE_IMAGE_KEEP_MODE`).  `none` makes nothing.  ugrd
+    /// remakes its own (load/ugrd.rs, GF7).  Everything else is
+    /// refused by name: genkernel, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
     /// /lib/modules/K/initrd.  installkernel's .old copies come back with
     /// /boot as they were.
@@ -9285,9 +9357,10 @@ impl Builder<'_> {
                 Some(u) => self.problems.push(format!("Gentoo: {conf} says uki_generator={u}; bko-holt load doesn't make unified kernel images")),
             }
             match s(ik, "layout").as_deref() {
-                Some("grub" | "compat") => {}
-                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
-                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot)")),
+                // bls and uki: systemd-boot's (load/gentoo_bls.rs, GF5, GF8).
+                Some("grub" | "compat" | "bls" | "uki") => {}
+                Some(l) => self.problems.push(format!("Gentoo: {conf} says layout={l}; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls and uki layouts with systemd-boot")),
+                None => self.problems.push(format!("Gentoo: {conf} names no layout; bko-holt load supports only installkernel's grub and compat layouts (the kernels and their images in /boot), and its bls and uki layouts with systemd-boot")),
             }
         }
         for k in self
@@ -9298,13 +9371,22 @@ impl Builder<'_> {
             let k = k.as_str().unwrap_or_default();
             self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
         }
+        // systemd-boot's layouts, bls and uki: the kernels on the ESP, not
+        // in /boot (load/gentoo_bls.rs; the prebuilt generic-uki is the
+        // one unified kernel image kept, GF8).
+        if let Some(l @ ("bls" | "uki")) = ik.as_ref().and_then(|ik| s(ik, "layout")).as_deref() {
+            out.extend(self.gentoo_sd_layouts(t, l));
+            return out;
+        }
+        // A dump without the field (no boot.initramfs.generator) recorded
+        // nothing about /boot or dracut: said as that, not as "unknown".
         let generator = self
             .layout
             .str_at(&["boot", "initramfs", "generator"])
-            .unwrap_or("unknown")
-            .to_string();
-        match generator.as_str() {
-            "dracut" => {
+            .map(str::to_string);
+        match generator.as_deref() {
+            None => self.problems.push("Gentoo: the dump records no initramfs generator (no boot.initramfs.generator): bko-holt load can't tell whether the kernels have an initramfs or what made it, and remakes only dracut's (or none); dump the source again with this bko-holt".into()),
+            Some("dracut") => {
                 // Kernels with an initramfs in /boot, remade or not: one whose
                 // modules are missing keeps its restored image, with a note.
                 let mut with_image = 0;
@@ -9318,16 +9400,38 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
-                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules and resume")));
+                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE_KEEP_MODE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
+                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules, resume, mode and owner")));
                 }
                 if with_image == 0 {
                     self.problems.push("Gentoo: the initramfs generator is dracut, but no kernel in /boot has an initramfs to remake".into());
                 }
             }
-            "none" => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into()),
-            "genkernel" | "ugrd" => self.problems.push(format!("Gentoo: the initramfs is {generator}'s; bko-holt load remakes only dracut's (or none)")),
-            other => self.problems.push(format!("Gentoo: initramfs generator {other} isn't one bko-holt load can run (only dracut, or none)")),
+            Some("none") => {
+                // Kernels with an image in /boot anyway (installkernel's
+                // initrd_generator=none, the images another tool's): said
+                // as seen, not "they boot without one" (GF1).
+                let with_image: Vec<String> = self
+                    .layout
+                    .arr(&["boot", "kernels", "installed"])
+                    .iter()
+                    .filter(|k| k.get("dir").is_none_or(Value::is_null) && k.get("initrd_bytes").is_some_and(|b| !b.is_null()))
+                    .filter_map(|k| s(k, "version"))
+                    .collect();
+                if with_image.is_empty() {
+                    self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into());
+                } else {
+                    self.notes.push(format!("Gentoo: installkernel's initrd_generator=none, but /boot still has an initramfs for {}: nothing is made, and the restored images stay as they were (grub-mkconfig still lists them)", with_image.join(", ")));
+                }
+            }
+            Some("ugrd") => out.extend(self.gentoo_ugrd(t)),
+            Some("genkernel") => self.problems.push("Gentoo: the initramfs is genkernel's; bko-holt load remakes only dracut's (or none)".into()),
+            // The dump's fallback when /boot has images, no install.conf
+            // names their generator, and neither genkernel nor dracut is
+            // installed (GF1): a dracut image in their place would be
+            // another thing, and there is no dracut to make it.
+            Some("unknown") => self.problems.push("Gentoo: /boot has initramfs images, but no installkernel install.conf names their generator and neither dracut nor genkernel is installed: bko-holt load can't tell what made them (a hand-made cpio, better-initramfs, ugrd without installkernel?) and remakes only dracut's (or none)".into()),
+            Some(other) => self.problems.push(format!("Gentoo: initramfs generator {other} isn't one bko-holt load can run (only dracut, or none)")),
         }
         let old: Vec<String> = self
             .layout

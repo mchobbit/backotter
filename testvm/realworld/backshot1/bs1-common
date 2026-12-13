@@ -547,6 +547,47 @@ on_disk() {
     return 1
 }
 
+# btrfs_subvols DISK: each btrfs filesystem mounted from DISK, its mounts and
+# its subvolumes (btrfs subvolume list -a: nested ones and those nothing
+# mounts too), for bs1-verify's btrfs_subvols_compare (GF3,
+# docs/design/gentoo-finish.md: a nested /srv subvolume nothing checked).
+# Tab-separated lines; KEY names the filesystem by its first mount point in
+# C order, as the restored system mounts it again (not by device, which may
+# change, nor by subvolume ID):
+#   fs KEY DEVICE
+#   mount KEY TARGET FSROOT        (each mount: what the backup reached)
+#   subvol KEY ro|rw PATH          (PATH from the top level, no <FS_TREE>/)
+# Mounts of BackShot1's own (the tree at /run/bs1-src, RO_MOUNTS, the
+# snapshot's /mnt/bs1-src) aren't the system's, and are left out.  Nothing
+# on a system without btrfs; says why on stderr and false if a btrfs is
+# mounted and its subvolumes can't be listed.
+btrfs_subvols() {
+    local disk=$1 mounts dev key out ro
+    mounts=$({ findmnt -rno SOURCE,TARGET,FSROOT -t btrfs || true; } | while read -r src target root; do
+        target=$(printf '%b' "$target")
+        case $target in /run/bs1-*|/mnt/bs1-*) continue ;; esac
+        on_disk "$src" "$disk" || continue
+        printf '%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")"
+    done | LC_ALL=C sort)
+    [[ -n $mounts ]] || return 0
+    command -v btrfs >/dev/null || { echo "btrfs isn't installed, and $(cut -f2 <<<"$mounts" | paste -sd ' ' -) are btrfs" >&2; return 1; }
+    while read -r dev; do
+        key=$(awk -F'\t' -v d="$dev" '$1 == d { print $2; exit }' <<<"$mounts")
+        printf 'fs\t%s\t%s\n' "$key" "$dev"
+        awk -F'\t' -v d="$dev" -v k="$key" '$1 == d { print "mount\t" k "\t" $2 "\t" $3 }' <<<"$mounts"
+        out=$(btrfs subvolume list -a "$key") || { echo "btrfs subvolume list -a $key failed" >&2; return 1; }
+        ro=$(btrfs subvolume list -a -r "$key") || { echo "btrfs subvolume list -a -r $key failed" >&2; return 1; }
+        ro=$(awk '$1 == "ID" { printf "%s ", $2 }' <<<"$ro")
+        awk -v k="$key" -v ro="$ro" '
+            BEGIN { n = split(ro, a, " "); for (i = 1; i <= n; i++) r[a[i]] = 1 }
+            $1 == "ID" && (i = index($0, " path ")) {
+                p = substr($0, i + 6)
+                sub(/^<FS_TREE>\//, "", p)
+                print "subvol\t" k "\t" (($2 in r) ? "ro" : "rw") "\t" p
+            }' <<<"$out" | LC_ALL=C sort
+    done < <(cut -f1 <<<"$mounts" | LC_ALL=C sort -u)
+}
+
 # The real filesystems mounted from DISK, parents first: PATH<tab>FROM<tab>FSTYPE,
 # PATH where the tree has it, FROM where the running system mounts it.  They
 # are one path but on ostree, where LAYOUT (bko-holt dump's) is read: its
@@ -1790,7 +1831,7 @@ unlock_klog() {
 }
 
 # unlock_how NAME HOW: how this boot opened the volume the record names, HOW
-# being the record's S, D, E, N, B, Z, G, P or K (family S's Ubuntu ZFS keystore):
+# being the record's S, D, E, N, B, Z, G, P, R or K (family S's Ubuntu ZFS keystore):
 # drive (the backup drive's key), typed, or fetched (E, K: the key was
 # copied, but couldn't be tested); or T, an own volume by its TPM2 token
 # (the record's own NAME:UUID:tpm2): own (the token opened it) or typed.
@@ -1809,8 +1850,10 @@ unlock_how() {
         fi
         ;;
     # K: BackShot1's dracut hooks around the zfs module's (bs1-luks,
-    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do.
-    D | E | K)
+    # "Ubuntu's ZFS keystore") mark it, as D's keyscript and E's hook do;
+    # R: BackShot1's pre-mount hook after dracut's crypt module (bs1-luks,
+    # "Family R").
+    D | E | K | R)
         if [[ -r $UNLOCK_MARK ]]; then
             awk -v n="$name" '$1 == n { h = $2 } END { print (h == "" ? "typed" : h) }' "$UNLOCK_MARK"
         else

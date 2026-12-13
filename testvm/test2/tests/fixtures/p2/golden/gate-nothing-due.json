@@ -550,15 +550,15 @@
     "wall_s": 100
    },
    "host": "mac",
-   "key": "aa71f0ab6654bf971a951125e88d2ee1858b62029c69550271cd1c9bb1796a5a",
+   "key": "69b6d0b19a3451e7b47dfe406ae55fa23eed3cf6ecdc422b47172640a7582517",
    "keys": {
-    "mac": "aa71f0ab6654bf971a951125e88d2ee1858b62029c69550271cd1c9bb1796a5a"
+    "mac": "69b6d0b19a3451e7b47dfe406ae55fa23eed3cf6ecdc422b47172640a7582517"
    },
    "klass": null,
    "last_pass": {
     "host": "mac",
     "id": "mac-20261107T000013Z-0000000d",
-    "key": "aa71f0ab6654bf971a951125e88d2ee1858b62029c69550271cd1c9bb1796a5a",
+    "key": "69b6d0b19a3451e7b47dfe406ae55fa23eed3cf6ecdc422b47172640a7582517",
     "t": "2026-11-07T00:00:13Z"
    },
    "part": "fast",

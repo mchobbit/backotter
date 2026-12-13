@@ -14,7 +14,8 @@
 #              the A100's Samsung PM9C1a: S7XMNF0Y787118).  Refused: no disk
 #              or more than one with it, a USB disk, a disk anything of which
 #              (a partition, a LUKS or LVM volume on it) is mounted or used
-#              as swap, a disk without 512-byte sectors or under 40 GiB.
+#              as swap, a disk without 512-byte sectors or under 40 GiB;
+#              and any of that it can't tell (lsblk or /proc failing).
 #              Nothing is written before those checks pass; then only that
 #              disk (its open LUKS mappings closed, its LVM groups
 #              deactivated, its signatures wiped, install.sh's partitions).
@@ -103,59 +104,94 @@ lib() {
     die "no $1 beside $0 or in ../kdelinux"
 }
 
+# The disk checks below fail closed: a command they rely on that fails, or
+# answers nothing for a disk that is there, stops the script before anything
+# is erased.  They run in command substitutions, where bash clears errexit
+# and a die ends only that subshell, so every caller tests their status
+# ("|| exit 1"), and none reads them through a process substitution (whose
+# status is lost).  lsblk's options: -r (raw) never with -l, -P, -J or -T
+# (util-linux refuses the pair; test_kdelinux_bootstrap checks each string).
+
 # disks_with SERIAL: every whole disk whose serial is SERIAL, a line each.
+# Dies if lsblk can't list the disks or tell one's serial (that one could be
+# a second disk with SERIAL).
 disks_with() {
-    local d s
+    local all d s
+    all=$(lsblk -dnpo NAME,TYPE) || die "lsblk can't list the disks (lsblk -dnpo NAME,TYPE failed)"
     while read -r d; do
-        s=$(lsblk -dno SERIAL "$d" 2>/dev/null | sed 's/[[:space:]]*$//')
+        [[ -n $d ]] || continue
+        s=$(lsblk -dno SERIAL "$d") || die "lsblk can't tell $d's serial (lsblk -dno SERIAL $d failed)"
+        s=${s%"${s##*[![:space:]]}"}    # (trailing blanks: lsblk pads)
         [[ $s != "$1" ]] || echo "$d"
-    done < <(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" { print $1 }')
+    done < <(awk '$2 == "disk" { print $1 }' <<<"$all")
 }
 
 # in_use DISK: what of DISK's tree (its partitions and what is stacked on
 # them: LUKS, LVM) is mounted, in this or any process's mount namespace, or
 # is swap, a line each; nothing if none.  By device number and by name (a
-# btrfs mount's st_dev is no block device's).
+# btrfs mount's st_dev is no block device's), and as lsblk sees it.  Dies
+# (exit 1, its caller must check) if lsblk can't list DISK's tree, lists
+# no DISK first or a device without its number, or if this process's
+# mountinfo or the swaps can't be read.
 in_use() {
-    local dev mm names=() mms=() p ns seen=" "
-    while read -r dev mm; do
+    local tree dev mm mp names=() mms=() hits=() p ns seen=" " mounts swaps
+    tree=$(lsblk -rnpo NAME,MAJ:MIN,MOUNTPOINT "$1") || die "lsblk can't list $1's tree (lsblk -rnpo NAME,MAJ:MIN,MOUNTPOINT $1 failed)"
+    while read -r dev mm mp; do
         [[ -n $dev ]] || continue
+        [[ $mm =~ ^[0-9]+:[0-9]+$ ]] || die "lsblk gives $dev no device number (\"$mm\"): what of $1 is in use can't be told"
         names+=("$dev" "$(readlink -f "$dev")")
         mms+=("$mm")
-    done < <(lsblk -lnpro NAME,MAJ:MIN "$1")
-    # One process's mountinfo per mount namespace (this one's first).
-    for p in "$PROC/self" "$PROC"/[0-9]*; do
-        ns=$(readlink "$p/ns/mnt" 2>/dev/null) || continue
+        case $mp in
+            "") ;;
+            "[SWAP]") hits+=("$dev is swap") ;;
+            *) hits+=("$dev mounted at $mp") ;;
+        esac
+    done <<<"$tree"
+    [[ ${names[0]:-} == "$1" ]] || die "lsblk lists ${names[0]:-nothing} first, not $1: what of $1 is in use can't be told"
+    [[ -r $PROC/self/mountinfo && -r $PROC/swaps ]] || die "no $PROC/self/mountinfo or $PROC/swaps: what of $1 is in use can't be told"
+    # One process's mountinfo per mount namespace (this one's first, which
+    # must be read; another process may be gone or not ours to read).
+    mounts=$(for p in "$PROC/self" "$PROC"/[0-9]*; do
+        ns=$(readlink "$p/ns/mnt" 2>/dev/null) || { [[ $p != "$PROC/self" ]] || exit 1; continue; }
         [[ $seen != *" $ns "* ]] || continue
         seen+="$ns "
         awk -v names="${names[*]}" -v mms="${mms[*]}" '
             BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) N[a[i]] = 1
                     n = split(mms, b, " "); for (i = 1; i <= n; i++) M[b[i]] = 1 }
             { for (i = 7; i <= NF; i++) if ($i == "-") break
-              if (($3 in M) || ($(i + 2) in N)) print $(i + 2) " mounted at " $5 }' "$p/mountinfo" 2>/dev/null || true
-    done | sort -u
-    awk 'NR > 1 { print $1 }' "$PROC/swaps" 2>/dev/null | while read -r p; do
+              if (($3 in M) || ($(i + 2) in N)) print $(i + 2) " mounted at " $5 }' "$p/mountinfo" 2>/dev/null ||
+            [[ $p != "$PROC/self" ]] || exit 1
+    done) || die "can't read $PROC/self's mount namespace or mountinfo: what of $1 is mounted can't be told"
+    swaps=$(awk 'NR > 1 { print $1 }' "$PROC/swaps") || die "can't read $PROC/swaps"
+    while read -r p; do
+        [[ -n $p ]] || continue
         for dev in "${names[@]}"; do
-            [[ $(readlink -f "$p") != "$dev" ]] || { echo "$p is swap"; break; }
+            [[ $(readlink -f "$p") != "$dev" ]] || { hits+=("$p is swap"); break; }
         done
-    done
+    done <<<"$swaps"
+    { [[ -z $mounts ]] || echo "$mounts"; [[ ${#hits[@]} -eq 0 ]] || printf '%s\n' "${hits[@]}"; } | sort -u
 }
 
 # pick_disk SERIAL: the one disk to erase, printed; dies naming why not.
 pick_disk() {
-    local serial=$1 disks d busy
+    local serial=$1 disks=() out d tran busy ss size
     [[ $serial =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "SERIAL \"$serial\" isn't a plain serial number"
-    mapfile -t disks < <(disks_with "$serial")
+    out=$(disks_with "$serial") || exit 1
+    [[ -z $out ]] || mapfile -t disks <<<"$out"
     case ${#disks[@]} in
         1) d=${disks[0]} ;;
         0) die "no disk has serial $serial (lsblk -dno NAME,SERIAL: $(lsblk -dno NAME,SERIAL | paste -sd ' ' -))" ;;
         *) die "${#disks[@]} disks have serial $serial (${disks[*]}): which one is meant is ambiguous" ;;
     esac
-    [[ $(lsblk -dno TRAN "$d" | tr -d '[:space:]') != usb ]] || die "$d ($serial) is a USB disk: the internal disk never is"
-    busy=$(in_use "$d")
+    tran=$(lsblk -dno TRAN "$d") || die "lsblk can't tell $d's transport (lsblk -dno TRAN $d failed)"
+    [[ $(tr -d '[:space:]' <<<"$tran") != usb ]] || die "$d ($serial) is a USB disk: the internal disk never is"
+    busy=$(in_use "$d") || exit 1
     [[ -z $busy ]] || die "$d ($serial) is in use: $(paste -sd ';' - <<<"$busy")"
-    [[ $(blockdev --getss "$d") == 512 ]] || die "$d hasn't 512-byte logical sectors (install.sh's layout assumes them)"
-    (( $(blockdev --getsize64 "$d") >= MIN_GIB << 30 )) || die "$d is under $MIN_GIB GiB: two KDE Linux versions need more"
+    ss=$(blockdev --getss "$d") || die "blockdev can't read $d's sector size"
+    [[ $ss == 512 ]] || die "$d hasn't 512-byte logical sectors (install.sh's layout assumes them)"
+    size=$(blockdev --getsize64 "$d") || die "blockdev can't read $d's size"
+    [[ $size =~ ^[0-9]+$ ]] || die "blockdev gives $d no size (\"$size\")"
+    (( size >= MIN_GIB << 30 )) || die "$d is under $MIN_GIB GiB: two KDE Linux versions need more"
     echo "$d"
 }
 
@@ -188,20 +224,33 @@ part() { case $1 in *[0-9]) echo "${1}p$2" ;; *) echo "$1$2" ;; esac; }
 
 # release DISK: what is open on DISK (but not mounted: pick_disk refused
 # that) let go: LUKS mappings closed, LVM groups deactivated; then its
-# partitions' signatures wiped (install.sh wipes the disk's own).
+# partitions' signatures wiped (install.sh wipes the disk's own).  Dies,
+# before wiping, if lsblk can't list DISK's tree (it would look empty).
 release() {
-    local m vg left
+    local m vg tree left
+    tree=$(disk_tree "$1") || exit 1
     # Deepest first: lsblk lists a device before what is stacked on it.
-    for m in $(lsblk -lnpo NAME,TYPE "$1" | tac | awk '$2 == "crypt" { print $1 }'); do
+    for m in $(tac <<<"$tree" | awk '$2 == "crypt" { print $1 }'); do
         cryptsetup close "$m"
     done
-    for vg in $(lsblk -lnpo NAME,TYPE "$1" | awk '$2 == "part" { print $1 }' | { xargs -r pvs --noheadings -o vg_name 2>/dev/null || true; } | sort -u); do
+    for vg in $(awk '$2 == "part" { print $1 }' <<<"$tree" | { xargs -r pvs --noheadings -o vg_name 2>/dev/null || true; } | sort -u); do
         vgchange -an "$vg"
     done
-    left=$(lsblk -lnpo NAME,TYPE "$1" | awk '$2 != "disk" && $2 != "part" { print $1 " (" $2 ")" }')
+    tree=$(disk_tree "$1") || exit 1
+    left=$(awk '$2 != "disk" && $2 != "part" { print $1 " (" $2 ")" }' <<<"$tree")
     [[ -z $left ]] || die "still stacked on $1, not touched: $(paste -sd ' ' - <<<"$left")"
-    lsblk -lnpo NAME,TYPE "$1" | awk '$2 == "part" { print $1 }' | xargs -r wipefs -a -q
+    awk '$2 == "part" { print $1 }' <<<"$tree" | xargs -r wipefs -a -q
     udevadm settle
+}
+
+# disk_tree DISK: lsblk's NAME TYPE lines for DISK and what is on it, DISK
+# first; dies (its caller must check: errexit, or "|| exit 1") if lsblk
+# fails or doesn't list DISK as a disk first.
+disk_tree() {
+    local tree
+    tree=$(lsblk -rnpo NAME,TYPE "$1") || die "lsblk can't list $1's tree (lsblk -rnpo NAME,TYPE $1 failed)"
+    [[ ${tree%%$'\n'*} == "$1 disk" ]] || die "lsblk lists \"${tree%%$'\n'*}\" first, not the disk $1: its tree can't be told"
+    echo "$tree"
 }
 
 chk_dir=""
@@ -323,7 +372,7 @@ main() {
     [[ -f $img || -b $img ]] || die "no $img"
     v=$(image_version "$img")
     [[ $v == "$V1" ]] || die "$img holds ${v:-no KDE Linux erofs}, not $V1"
-    DISK=$(pick_disk "$SERIAL")
+    DISK=$(pick_disk "$SERIAL") || exit 1
     exec > >(tee -a "$LOG") 2>&1
     step "kdelinux-bootstrap.sh: KDE Linux $V1$([[ $LUKS == no ]] || echo ' on LUKS2') onto $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
     lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL "$DISK"

@@ -188,9 +188,19 @@ umount "$src"
 
 # --- partition (Calamares' "Erase disk", partition.conf) --------------------------
 say "partitioning $disk"
-for p in $(lsblk -lnpo NAME "$disk" | tail -n +2); do
-    mountpoint -q "$p" 2>/dev/null && die "$p is mounted"
-done
+# refuse_in_use DISK: dies if anything of DISK's tree (the disk, its
+# partitions, what is stacked on them) is mounted here or is swap, as lsblk
+# sees it, or if lsblk can't list the tree (fails closed).  (mountpoint -q
+# on a device node asks whether that path is a mount point: never.)
+# kdelinux-bootstrap.sh's own check also looks in every mount namespace.
+refuse_in_use() {
+    local tree busy
+    tree=$(lsblk -rnpo NAME,MOUNTPOINT "$1") || die "lsblk can't list $1's tree: what is mounted can't be told"
+    [[ -n $tree ]] || die "lsblk lists nothing of $1: what is mounted can't be told"
+    busy=$(awk 'NF > 1 { print $1 " at " $2 }' <<<"$tree")
+    [[ -z $busy ]] || die "$1 is in use (mounted, or [SWAP]): $(paste -sd ';' - <<<"$busy")"
+}
+refuse_in_use "$disk"
 wipefs -a -q "$disk"
 sgdisk --zap-all "$disk" >/dev/null
 # The layout Calamares' "Erase disk" made on a 64 GiB disk (the K1 diff,
@@ -213,6 +223,14 @@ partprobe "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
 udevadm settle
 esp=$(lsblk -lnpo NAME "$disk" | sed -n 2p) rootpart=$(lsblk -lnpo NAME "$disk" | sed -n 3p)
 [[ -b $esp && -b $rootpart ]] || die "no partitions on $disk"
+# The kernel's partitions are the new table's (partprobe and --rereadpt may
+# both have failed, silently, leaving the old ones): start and size, in
+# 512-byte sectors, from sysfs.
+for p in "$esp:$esp_start:$esp_size" "$rootpart:$root_start:$((root_end - root_start + 1))"; do
+    IFS=: read -r n s z <<<"$p"
+    [[ $(cat "/sys/class/block/${n##*/}/start" 2>/dev/null) == "$s" && $(cat "/sys/class/block/${n##*/}/size" 2>/dev/null) == "$z" ]] ||
+        die "the kernel's $n isn't the new table's (start $s, $z sectors): the partition table wasn't re-read"
+done
 mkfs.vfat -F 32 "$esp" >/dev/null     # no label, as Calamares
 dev=$rootpart
 if [[ -n $keyfile ]]; then

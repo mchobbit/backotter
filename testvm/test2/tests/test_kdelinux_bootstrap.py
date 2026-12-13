@@ -45,6 +45,65 @@ def sh(script, *args, env=None, cwd=None):
                           env={**os.environ, **(env or {})}, cwd=cwd)
 
 
+# What util-linux's lsblk refuses (its excl table; "mutually exclusive
+# arguments"): two of --json --pairs --raw, two of --pairs --tree --list
+# --raw.  The fakes refuse the same (FAKE_GUARD), so a fake can't pass an
+# option string the real lsblk rejects (in_use's "-lnpro" was one).
+LSBLK_EXCL = ("JPr", "PTlr")
+FAKE_GUARD = r'''
+lsblk_refuses() {
+    local f="" a g n i
+    for a; do [[ $a != -[!-]* ]] || f+=${a#-}; done
+    for g in JPr PTlr; do
+        n=0
+        for ((i = 0; i < ${#g}; i++)); do [[ $f != *"${g:i:1}"* ]] || n=$((n + 1)); done
+        (( n < 2 )) || return 0
+    done
+    return 1
+}
+'''
+LSBLK = shutil.which("lsblk")
+
+
+def lsblk_refuses(opts):
+    flags = "".join(t[1:] for t in opts.split() if t.startswith("-") and not t.startswith("--"))
+    return any(sum(c in flags for c in g) > 1 for g in LSBLK_EXCL)
+
+
+def lsblk_option_strings(*paths):
+    """Every lsblk option string (flags and an -o column list) in PATHS'
+    code lines, comments left out."""
+    out = set()
+    for p in paths:
+        for line in Path(p).read_text().splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for m in re.finditer(r"\blsblk((?:\s+-[A-Za-z]+(?:\s+[A-Z][A-Z0-9:,_-]*)?)+)", line):
+                out.add(" ".join(t.rstrip(":,") for t in m.group(1).split()))
+    return out
+
+
+def real_disk():
+    """A whole disk of this machine, for read-only lsblk runs, or None."""
+    if not LSBLK:
+        return None
+    r = subprocess.run([LSBLK, "-dnpo", "NAME,TYPE"], capture_output=True, text=True)
+    disks = [ln.split()[0] for ln in r.stdout.splitlines() if ln.split()[1:] == ["disk"]]
+    return disks[0] if r.returncode == 0 and disks else None
+
+
+def root_disk():
+    """The whole disk / is on (mounted, so in use), or None."""
+    if not LSBLK or not shutil.which("findmnt"):
+        return None
+    src = subprocess.run(["findmnt", "-no", "SOURCE", "/"], capture_output=True, text=True).stdout.strip()
+    if not src.startswith("/dev/"):
+        return None
+    r = subprocess.run([LSBLK, "-spnro", "NAME,TYPE", src], capture_output=True, text=True)
+    disks = [ln.split()[0] for ln in r.stdout.splitlines() if ln.split()[1:] == ["disk"]]
+    return disks[0] if r.returncode == 0 and len(disks) == 1 else None
+
+
 def pins():
     r = sh(f'. "{PINS}"; echo "$V1 $V2"; for k in "${{!PIN[@]}}"; do echo "$k ${{PIN[$k]}}"; done')
     assert r.returncode == 0, r.stderr
@@ -136,17 +195,24 @@ declare -A TRAN=([/dev/nvme0n1]=nvme [/dev/nvme1n1]=nvme [/dev/vda]="" [/dev/sda
 declare -A SS=([/dev/nvme0n1]=512 [/dev/nvme1n1]=4096 [/dev/vda]=512 [/dev/sda]=512)
 declare -A SIZE=([/dev/nvme0n1]=$((512 << 30)) [/dev/nvme1n1]=$((512 << 30)) [/dev/vda]=$((8 << 30)) [/dev/sda]=$((64 << 30)))
 lsblk() {
+    ! lsblk_refuses "$@" || { echo "lsblk: mutually exclusive arguments" >&2; return 1; }
     case "$*" in
-        "-dnpo NAME,TYPE") printf '%s disk\n' /dev/nvme0n1 /dev/nvme1n1 /dev/vda /dev/sda; echo "/dev/loop0 loop" ;;
-        "-dno SERIAL "*) echo "${SER[${@: -1}]}  " ;;
-        "-dno TRAN "*) echo "${TRAN[${@: -1}]}" ;;
+        "-dnpo NAME,TYPE") [[ -z ${LIST_RC:-} ]] || return "$LIST_RC"
+            printf '%s disk\n' /dev/nvme0n1 /dev/nvme1n1 /dev/vda /dev/sda; echo "/dev/loop0 loop" ;;
+        "-dno SERIAL "*) [[ ${@: -1} != "${SER_FAIL:-}" ]] || return 32; echo "${SER[${@: -1}]}  " ;;
+        "-dno TRAN "*) [[ -z ${TRAN_RC:-} ]] || return "$TRAN_RC"; echo "${TRAN[${@: -1}]}" ;;
         "-dno NAME,SERIAL") echo "(list)" ;;
+        # /dev/nvme0n1's tree (TREE_OUT, printf %b; TREE_RC: lsblk fails).
+        "-rnpo NAME,MAJ:MIN,MOUNTPOINT /dev/nvme0n1") [[ -z ${TREE_RC:-} ]] || return "$TREE_RC"
+            printf '%b' "${TREE_OUT-/dev/nvme0n1 259:0 \n/dev/nvme0n1p1 259:1 \n/dev/nvme0n1p2 259:2 \n}" ;;
+        "-rnpo NAME,TYPE /dev/nvme0n1") [[ -z ${RT_RC:-} ]] || return "$RT_RC"
+            printf '%b' "${RT_OUT-/dev/nvme0n1 disk\n/dev/nvme0n1p1 part\n/dev/nvme0n1p2 part\n}" ;;
         *) echo "lsblk $*?" >&2; return 1 ;;
     esac
 }
 blockdev() { case $1 in --getss) echo "${SS[$2]}" ;; --getsize64) echo "${SIZE[$2]}" ;; esac; }
 in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x"; }
-'''
+''' + FAKE_GUARD
 
     def run_fn(self, body, env=None):
         return sh(f'. "{BOOT}"\n{self.FAKE}\n{body}', env=env)
@@ -189,8 +255,8 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
         (p / "swaps").write_text("Filename Type Size Used Priority\n" + swaps)
         return str(p)
 
-    TREE = r'''lsblk() { [[ "$*" == "-lnpro NAME,MAJ:MIN /dev/nvme9n1" ]] || return 1
-    printf '%s\n' "/dev/nvme9n1 259:0" "/dev/nvme9n1p1 259:1" "/dev/nvme9n1p2 259:2" "/dev/mapper/kdlroot 253:0"; }'''
+    TREE = FAKE_GUARD + r'''lsblk() { ! lsblk_refuses "$@" || return 1; [[ "$*" == "-rnpo NAME,MAJ:MIN,MOUNTPOINT /dev/nvme9n1" ]] || return 1
+    printf '%s\n' "/dev/nvme9n1 259:0 " "/dev/nvme9n1p1 259:1 " "/dev/nvme9n1p2 259:2 " "/dev/mapper/kdlroot 253:0 "; }'''
 
     def test_in_use_in_any_namespace(self):
         with tempfile.TemporaryDirectory() as d:
@@ -208,6 +274,143 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
                 proc = self.fake_proc(d, mounts, swaps)
                 r = sh(f'. "{BOOT}"\n{self.TREE}\nPROC={proc}; in_use /dev/nvme9n1')
                 self.assertEqual((r.returncode, r.stdout), (0, want), (mounts, swaps, r.stderr))
+
+    def test_in_use_sees_lsblks_mounts(self):
+        tree = FAKE_GUARD + r'''lsblk() { ! lsblk_refuses "$@" || return 1
+    printf '%s\n' "/dev/nvme9n1 259:0 " "/dev/nvme9n1p1 259:1 /boot/efi" "/dev/nvme9n1p2 259:2 [SWAP]"; }'''
+        with tempfile.TemporaryDirectory() as d:
+            proc = self.fake_proc(d, "")
+            r = sh(f'. "{BOOT}"\n{tree}\nPROC={proc}; in_use /dev/nvme9n1')
+            self.assertEqual((r.returncode, r.stdout), (0, "/dev/nvme9n1p1 mounted at /boot/efi\n/dev/nvme9n1p2 is swap\n"), r.stderr)
+
+    def pick_in_subst(self, proc, env=None, pre=""):
+        """pick_disk S1 with the real in_use, as main runs it: in a command
+        substitution, where bash clears errexit.  Returns (rc, disk, stderr)."""
+        r = sh(f'. "{BOOT}"\n{self.FAKE}\n. "{BOOT}"\nPROC={proc}\n{pre}\nset +e; d=$(pick_disk S1); echo "rc=$? d=$d"', env=env)
+        m = re.fullmatch(r"rc=(\d+) d=(.*)\n", r.stdout)
+        self.assertIsNotNone(m, (r.stdout, r.stderr))
+        return int(m.group(1)), m.group(2), r.stderr
+
+    def test_pick_disk_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc = self.fake_proc(d, "")
+            # Nothing mounted, every answer there: the disk.
+            self.assertEqual(self.pick_in_subst(proc)[:2], (0, "/dev/nvme0n1"))
+            for env, want in (
+                    ({"TREE_RC": "32"}, "lsblk can't list /dev/nvme0n1's tree"),
+                    ({"TREE_OUT": ""}, "lsblk lists nothing first, not /dev/nvme0n1"),
+                    ({"TREE_OUT": "/dev/nvme0n1p1 259:1 \\n"}, "lsblk lists /dev/nvme0n1p1 first, not /dev/nvme0n1"),
+                    ({"TREE_OUT": "/dev/nvme0n1 \\n"}, "lsblk gives /dev/nvme0n1 no device number"),
+                    ({"TREE_OUT": "/dev/nvme0n1 259:0 \\n/dev/nvme0n1p1 259:1 /mnt/x\\n"}, "in use: /dev/nvme0n1p1 mounted at /mnt/x"),
+                    ({"TRAN_RC": "1"}, "lsblk can't tell /dev/nvme0n1's transport"),
+                    ({"SER_FAIL": "/dev/vda"}, "lsblk can't tell /dev/vda's serial"),
+                    ({"LIST_RC": "1"}, "lsblk can't list the disks")):
+                with self.subTest(env=env):
+                    rc, disk, err = self.pick_in_subst(proc, env)
+                    self.assertEqual((rc, disk), (1, ""), err)
+                    self.assertIn(want, err)
+            # Mounted in another namespace only, by device number.
+            shutil.rmtree(d)
+            os.mkdir(d)
+            proc = self.fake_proc(d, "40 22 259:2 / /run/x rw - vfat /dev/sdq rw\n")
+            rc, disk, err = self.pick_in_subst(proc)
+            self.assertEqual((rc, disk), (1, ""), err)
+            self.assertIn("/dev/nvme0n1 (S1) is in use: /dev/sdq mounted at /run/x", err)
+            # /proc unreadable: this process's mountinfo, the swaps.
+            for gone in ("self/mountinfo", "swaps"):
+                with self.subTest(gone=gone):
+                    shutil.rmtree(d)
+                    os.mkdir(d)
+                    proc = self.fake_proc(d, "")
+                    os.unlink(Path(proc, gone))
+                    rc, disk, err = self.pick_in_subst(proc)
+                    self.assertEqual((rc, disk), (1, ""), err)
+                    self.assertIn("what of /dev/nvme0n1 is in use can't be told", err)
+            # This namespace's mountinfo there but unreadable as such (its ns link gone).
+            shutil.rmtree(d)
+            os.mkdir(d)
+            proc = self.fake_proc(d, "")
+            os.unlink(Path(proc, "self", "ns", "mnt"))
+            rc, disk, err = self.pick_in_subst(proc)
+            self.assertEqual((rc, disk), (1, ""), err)
+            self.assertIn("can't read", err)
+
+    def test_the_fakes_refuse_what_lsblk_refuses(self):
+        for opts, refused in (("-lnpro NAME,MAJ:MIN", True), ("-rnpo NAME,MAJ:MIN", False), ("-lnpo NAME", False),
+                              ("-J -r", True), ("-P -l", True), ("-T -l", True), ("-dnpo NAME,TYPE", False), ("-J -l", False)):
+            self.assertEqual(lsblk_refuses(opts), refused, opts)
+            r = sh(f'{FAKE_GUARD}\nlsblk_refuses {opts} && echo refused || echo fine')
+            self.assertEqual(r.stdout.strip(), "refused" if refused else "fine", (opts, r.stderr))
+        # The old in_use string, through the fakes: refused, as the real lsblk does.
+        r = self.run_fn("lsblk -lnpro NAME,MAJ:MIN /dev/nvme0n1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("mutually exclusive", r.stderr)
+
+    # release runs wipefs and pvs through xargs, which sees no shell
+    # function: they are executables in BIN, first in PATH (never the real
+    # wipefs on this machine's disks).
+    RELEASE = r'''
+cryptsetup() { echo "cryptsetup $*" >>"$CALLS"; }
+vgchange() { echo "vgchange $*" >>"$CALLS"; }
+udevadm() { :; }
+export CALLS PATH=$BIN:$PATH
+[[ $(type -P wipefs) == "$BIN/wipefs" && $(type -P pvs) == "$BIN/pvs" ]] || { echo "the fake wipefs isn't first in PATH" >&2; exit 99; }'''
+
+    def fake_bin(self, d):
+        b = Path(d, "bin")
+        b.mkdir()
+        for name, body in (("wipefs", 'echo "wipefs $*" >>"$CALLS"'), ("pvs", ":")):
+            f = b / name
+            f.write_text(f"#!/bin/sh\n{body}\n")
+            f.chmod(0o755)
+        return str(b)
+
+    def test_release_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = Path(d, "calls")
+            bin_ = self.fake_bin(d)
+            for env, want_err, want_calls in (
+                    ({}, None, "wipefs -a -q /dev/nvme0n1p1 /dev/nvme0n1p2\n"),
+                    ({"RT_RC": "32"}, "lsblk can't list /dev/nvme0n1's tree", ""),
+                    ({"RT_OUT": ""}, "lsblk lists \"\" first, not the disk /dev/nvme0n1", ""),
+                    ({"RT_OUT": "/dev/nvme0n1p1 part\\n"}, "first, not the disk /dev/nvme0n1", ""),
+                    # A mapping that stays (the fake close does nothing): no wipe.
+                    ({"RT_OUT": "/dev/nvme0n1 disk\\n/dev/nvme0n1p2 part\\n/dev/mapper/x crypt\\n"},
+                     "still stacked on /dev/nvme0n1, not touched: /dev/mapper/x (crypt)", "cryptsetup close /dev/mapper/x\n")):
+                with self.subTest(env=env):
+                    calls.write_text("")
+                    r = self.run_fn(f"BIN={bin_} CALLS={calls}\n{self.RELEASE}\nrelease /dev/nvme0n1 && echo released", env)
+                    if want_err:
+                        self.assertEqual(r.returncode, 1, r.stdout)
+                        self.assertIn(want_err, r.stderr)
+                    else:
+                        self.assertEqual((r.returncode, r.stdout), (0, "released\n"), r.stderr)
+                    self.assertEqual(calls.read_text(), want_calls)
+            # Without errexit (as in a substitution) too.
+            calls.write_text("")
+            r = self.run_fn(f"BIN={bin_} CALLS={calls}\n{self.RELEASE}\nset +e; release /dev/nvme0n1; echo rc=$?", {"RT_RC": "32"})
+            self.assertEqual((r.stdout, calls.read_text()), ("", ""), r.stderr)
+
+    def test_no_check_is_read_through_a_process_substitution(self):
+        # A process substitution's status is lost: none of the checks' commands
+        # may feed a loop that way, and every substitution of one is tested.
+        t = BOOT.read_text()
+        self.assertNotRegex(t, r"<\s*<\(\s*(lsblk|in_use|disks_with|disk_tree|blockdev)\b")
+        for call in ('out=$(disks_with "$serial") || exit 1', 'busy=$(in_use "$d") || exit 1',
+                     'tree=$(disk_tree "$1") || exit 1', 'DISK=$(pick_disk "$SERIAL") || exit 1'):
+            self.assertIn(call, t)
+        self.assertEqual(len(re.findall(r"\$\((in_use|pick_disk|disks_with|disk_tree) ", t)),
+                         len(re.findall(r"\$\((in_use|pick_disk|disks_with|disk_tree) [^)]*\) \|\| exit 1", t)))
+
+    @unittest.skipUnless(root_disk(), "no lsblk, or / on no single whole disk here")
+    def test_in_use_on_this_machines_root_disk(self):
+        # Read-only: the real lsblk and /proc.  / is mounted, so its disk is
+        # in use, and pick_disk's check says so.
+        disk = root_disk()
+        r = sh(f'. "{BOOT}"; set +e; b=$(in_use {disk}); echo "rc=$?"; echo "$b"')
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "rc=0", r.stderr)
+        self.assertTrue(any(ln.endswith(" mounted at /") for ln in lines[1:]), r.stdout)
 
     def sums(self, d, pin, **change):
         lines = []
@@ -321,6 +524,71 @@ blkid() { [[ "$*" == "-p -o value -s PART_ENTRY_UUID /dev/nvme0n1p1" ]] && echo 
         for needle in ("S7XMNF0Y787118", "first-boot --keep-target", "STEPS update SOURCE", "STEPS oneshot V1", "family U",
                        "Secure Boot", "never printed"):
             self.assertIn(needle, head)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class LsblkOptions(unittest.TestCase):
+    """Every lsblk option string the scripts use is one lsblk takes: by its
+    excl table here, and, where there is an lsblk, by the real one."""
+    SCRIPTS = (BOOT, INSTALL, QEMU, STEPS)
+    STRINGS = lsblk_option_strings(*SCRIPTS)
+
+    def test_the_scripts_strings_are_found(self):
+        for s in ("-rnpo NAME,MAJ:MIN,MOUNTPOINT", "-rnpo NAME,TYPE", "-dnpo NAME,TYPE", "-dno SERIAL", "-dno TRAN",
+                  "-rnpo NAME,MOUNTPOINT", "-lnpo NAME"):
+            self.assertIn(s, self.STRINGS)
+
+    def test_none_is_refused_by_the_excl_table(self):
+        self.assertEqual([s for s in self.STRINGS if lsblk_refuses(s)], [])
+
+    @unittest.skipUnless(real_disk(), "no lsblk or no disk here")
+    def test_the_real_lsblk_takes_each(self):
+        disk = real_disk()
+        for s in sorted(self.STRINGS):
+            with self.subTest(opts=s):
+                r = subprocess.run([LSBLK, *s.split(), disk], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"lsblk {s} {disk}: {r.stderr}")
+                self.assertTrue(r.stdout.strip(), s)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class InstallInUse(unittest.TestCase):
+    """install.sh's refuse_in_use, run from its text (install.sh itself
+    runs only as root)."""
+    T = INSTALL.read_text()
+    FN = re.search(r"(?ms)^refuse_in_use\(\) \{.*?^\}\n", T).group(0)
+
+    def run_fn(self, body, env=None):
+        return sh(f'set -euo pipefail\ndie() {{ echo "install.sh: $*" >&2; exit 1; }}\n{self.FN}\n{body}', env=env)
+
+    def test_it_runs_before_the_wipe(self):
+        self.assertLess(self.T.index('refuse_in_use "$disk"\nwipefs -a -q "$disk"'), self.T.index('sgdisk --zap-all'))
+        self.assertNotIn('mountpoint -q "$p"', self.T)
+
+    def test_fakes(self):
+        fake = FAKE_GUARD + r'''lsblk() { ! lsblk_refuses "$@" || return 1
+    [[ "$*" == "-rnpo NAME,MOUNTPOINT /dev/vdb" ]] || return 1; [[ -z ${RC:-} ]] || return "$RC"; printf '%b' "$OUT"; }'''
+        for env, want in (({"OUT": "/dev/vdb \\n/dev/vdb1 \\n"}, None),
+                          # lsblk -r writes a blank as the text \x20 (doubled for printf %b).
+                          ({"OUT": "/dev/vdb \\n/dev/vdb1 /mnt/a\\\\x20b\\n/dev/vdb2 [SWAP]\\n"},
+                           "/dev/vdb is in use (mounted, or [SWAP]): /dev/vdb1 at /mnt/a\\x20b;/dev/vdb2 at [SWAP]"),
+                          ({"OUT": "/dev/vdb /mnt\\n"}, "/dev/vdb at /mnt"),
+                          ({"OUT": ""}, "lsblk lists nothing of /dev/vdb"),
+                          ({"RC": "32", "OUT": ""}, "lsblk can't list /dev/vdb's tree")):
+            with self.subTest(env=env):
+                r = self.run_fn(f"{fake}\nrefuse_in_use /dev/vdb && echo fine", env)
+                if want is None:
+                    self.assertEqual(r.stdout, "fine\n", r.stderr)
+                else:
+                    self.assertEqual((r.returncode, r.stdout), (1, ""))
+                    self.assertIn(want, r.stderr)
+
+    @unittest.skipUnless(root_disk(), "no lsblk, or / on no single whole disk here")
+    def test_this_machines_root_disk(self):
+        # Read-only: the real lsblk.  / is mounted there.
+        r = self.run_fn(f"refuse_in_use {root_disk()} && echo fine")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stderr, r" at /(;|$)")
 
 
 @unittest.skipUnless(BASH42, "no bash 4.2")

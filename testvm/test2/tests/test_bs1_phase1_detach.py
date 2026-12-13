@@ -201,7 +201,7 @@ class Controller(unittest.TestCase):
         exe(self.t / "bin/ssh", SSH)
         exe(self.t / "bin/sleep", "#!/bin/sh\nexit 0\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S7XMNF0Y787118\nBACKUP_LABEL=bs1test\n")
+        self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S7XMNF0Y787118\nBACKUP_LABEL=bs1test\n")
         (self.t / "exit").write_text("0\n")
         (self.t / "tail").write_text("12:00:00 PHASE 1 OK: /mnt/bs1-backup/backshot1/runs/gentoo-2.18-20261213-101010\n"
                                      "UNLOCK=none\nRUN=gentoo-2.18-20261213-101010\n")
@@ -225,7 +225,7 @@ class Controller(unittest.TestCase):
 
     def test_detach_passes_on_the_exit_status(self):
         (self.t / "exit").write_text("1\n")
-        (self.t / "tail").write_text("12:00:00 STOPPED during \"preflight\": this is x, not thinkpad\n")
+        (self.t / "tail").write_text("12:00:00 STOPPED during \"preflight\": this is x, not a100\n")
         r, _ = self.backshot1("phase1", "--detach")
         self.assertEqual(r.returncode, 1)
         self.assertIn("STOPPED during", r.stdout)
@@ -252,8 +252,10 @@ class Controller(unittest.TestCase):
     def test_foreground_unchanged(self):
         r, log = self.backshot1("phase1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(log), 1)
-        self.assertTrue(log[0].endswith('exec bash "$d/backshot1/bs1-backup"'), log[0])
+        # machine_check, then phase 1.
+        self.assertEqual(len(log), 2)
+        self.assertTrue(log[0].endswith("|| exit 96"), log[0])
+        self.assertTrue(log[1].endswith('exec bash "$d/backshot1/bs1-backup"'), log[1])
 
     def test_cycle_phase1_backs_up_then_reads_that_run(self):
         """cycle --phase1: phase1 --detach first, and the new run is the one

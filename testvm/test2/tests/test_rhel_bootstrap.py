@@ -597,7 +597,7 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn('serial=$BIG_SERIAL,bootindex=1"', QTEXT)
         self.assertIn('a udev rule for serial $BIG_SERIAL', QTEXT)
         self.assertIn("org.fedoraproject.anaconda.log.0", QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "a100.conf").read_text())
 
     def test_five_boots(self):
         order = ["vm rescue rescue", "vm anaconda anaconda", "vm rhel drive", "adopt rhel\n", "vm rhel-drive drive",

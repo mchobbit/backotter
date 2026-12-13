@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BackShot1: a bare-metal backup and restore of the Thinkpad, driven over SSH.
+# BackShot1: a bare-metal backup and restore of a testbed, driven over SSH.
 # Run from the controlling machine; README.md has the whole procedure.
 #
 #   backshot1 stage TOOLS_DIR     put the scripts, tools and keys on the backup drive
@@ -58,36 +58,80 @@
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
-# BS1_CONF names the machine's conf (default thinkpad.conf, beside this);
-# BS1_CONF=thinkpad-bsd.conf is the FreeBSD lane (docs/design/freebsd-bs1.md).
+# BS1_CONF names the testbed: a100 (the default), x13 or choubox, for
+# a100.conf and so on beside this, or a conf's path.  A testbed that isn't
+# ready refuses every step that writes (README.md, "Testbeds").
+# BS1_CONF=a100-bsd.conf is the FreeBSD lane (docs/design/freebsd-bs1.md).
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-conf=${BS1_CONF:-$here/thinkpad.conf}
-[[ $conf == */* ]] || conf=$here/$conf
+die() { echo "backshot1: $*" >&2; exit 1; }
+
+# The testbed's conf: a name beside this, with or without .conf, or a path.
+conf=${BS1_CONF:-a100.conf}
+if [[ $conf != */* ]]; then
+    if [[ ! -e $here/$conf && -e $here/$conf.conf ]]; then conf=$conf.conf; fi
+    conf=$here/$conf
+fi
+# The A100 was "thinkpad" until 2026-12-13, and other branches' sessions still
+# name its confs so.  Exported, so this script's calls of itself don't repeat
+# the notice.
+if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
+    case ${conf##*/} in
+    thinkpad|thinkpad.conf) renamed=a100.conf ;;
+    thinkpad-bsd|thinkpad-bsd.conf) renamed=a100-bsd.conf ;;
+    *) renamed= ;;
+    esac
+    if [[ -n $renamed ]]; then
+        echo "backshot1: ${conf##*/} is $renamed now (the machine was renamed): using it" >&2
+        conf=$here/$renamed
+        export BS1_CONF=$conf
+    fi
+fi
+[[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
+# The conf's alone, never the environment's.
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_REPO TESTBED_READY
 # shellcheck disable=SC1090
 . "$conf"
+[[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
+[[ ${INTERNAL_SERIAL:-} =~ ^[A-Za-z0-9._+-]+$ ]] || die "$conf's INTERNAL_SERIAL isn't a plain serial number: \"${INTERNAL_SERIAL:-}\""
+: "${BACKUP_LABEL:=}"
 # The FreeBSD lane: its own drive (UFS, /dev/ufs/BACKUP_LABEL), the FreeBSD
 # stick (mdo for sudo, the marker at /.disk), bash from pkg or the tool root.
 BSD=
 [[ ${LANE_OS:-} != freebsd ]] || BSD=1
 
-HOST=${BS1_HOST:-thinkpad.local}
-MACS=(00:e0:4c:68:23:c3 c8:a3:62:50:99:10 84:a9:38:9f:66:52 1c:83:41:e8:f7:38)    # two USB Ethernet adapters, the X13's onboard port, the Lenovo A100's onboard port
-STATE=${BS1_STATE:-${TMPDIR:-/tmp}/backshot1-state}
+# HOSTS: the names the installed system may answer to, its own first, then
+# FORMER_NAMES' (the machine not adopted since it was renamed, or a backup
+# from before that restored).  find_host picks one.
+HOSTS=("$SOURCE_HOST.local")
+for h in ${FORMER_NAMES:-}; do HOSTS+=("$h.local"); done
+[[ -z ${BS1_HOST:-} ]] || HOSTS=("$BS1_HOST")
+HOST=${HOSTS[0]}
+# The two USB Ethernet adapters move between the testbeds; the onboard ports
+# are each conf's ONBOARD_MACS.  A conf without it (older ones, outside the
+# repo) gets every port this list had before: the X13's and the A100's.
+USB_MACS="00:e0:4c:68:23:c3 c8:a3:62:50:99:10"
+read -r -a MACS <<<"$USB_MACS ${ONBOARD_MACS:-84:a9:38:9f:66:52 1c:83:41:e8:f7:38}"
+# By the disk's serial, as two confs may name one machine (a100-bsd.conf).
+STATE=${BS1_STATE:-${TMPDIR:-/tmp}/backshot1-state-$INTERNAL_SERIAL}
 mkdir -p "$STATE"
 KEYS=${BS1_KEYS:-$HOME/.ssh/backshot1}
 [[ -s $KEYS/id_ed25519 && -s $KEYS/known_hosts ]] || die_nokeys=1
-# Every install and the stick present one pinned host key (make-keys, bs1-adopt).
+# Every install and the stick present one pinned host key (make-keys, bs1-adopt),
+# on every testbed: the key says "one of ours", never which (machine_check
+# does).  The alias keeps the name bs1-thinkpad: another would break the
+# known_hosts every controller and session has.
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
       -i "$KEYS/id_ed25519" -o IdentitiesOnly=yes
       -o HostKeyAlias=bs1-thinkpad -o UserKnownHostsFile="$KEYS/known_hosts" -o StrictHostKeyChecking=yes)
 
-die() { echo "backshot1: $*" >&2; exit 1; }
 [[ -z ${die_nokeys:-} ]] || die "no keys in $KEYS: run make-keys"
 # Before bs1-adopt the machine knows only the old login.
 old_login_if_new() {
-    ssh "${OPTS[@]}" "root@$HOST" true 2>/dev/null || OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
+    ssh "${OPTS[@]}" "root@$HOST" true 2>/dev/null && return
+    OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30)
+    find_host
 }
 on_host() { ssh "${OPTS[@]}" "root@$HOST" "$@"; }
 on_rescue() {
@@ -115,6 +159,110 @@ if [[ -n $BSD ]]; then
         return $rc
     }
 fi
+
+# has_disk WHERE: whether the installed system (host) or the stick (rescue)
+# has the disk INTERNAL_SERIAL: 96 when it answers and hasn't.  By lsblk, and
+# sysfs where lsblk has no serials (no udev: Alpine), as bs1-common's
+# internal_disk; on FreeBSD by diskinfo, as find-rescue.
+has_disk() {
+    local cmd su=
+    if [[ -n $BSD ]]; then
+        [[ $1 == host ]] || su="mdo "
+        cmd="for x in \$(sysctl -n kern.disks); do ${su}diskinfo -v \$x; done 2>/dev/null | grep -q '^[[:space:]]*${INTERNAL_SERIAL}[[:space:]]*# Disk ident\.' || exit 96"
+    else
+        cmd="{ lsblk -dno SERIAL; for f in /sys/block/*/serial /sys/block/*/device/serial; do cat \$f; echo; done; } 2>/dev/null | tr -d ' ' | grep -qxF '$INTERNAL_SERIAL' || exit 96"
+    fi
+    if [[ $1 == host ]]; then on_host "$cmd" </dev/null; else on_rescue "$cmd" </dev/null; fi
+}
+# find_host: HOST, the first of HOSTS that has this testbed's disk; else the
+# first that answers, for machine_check to refuse; else the first.
+find_host() {
+    local h rc up=
+    [[ ${#HOSTS[@]} -gt 1 ]] || return 0
+    for h in "${HOSTS[@]}"; do
+        HOST=$h rc=0
+        has_disk host 2>/dev/null || rc=$?
+        [[ $rc -ne 0 ]] || return 0
+        [[ $rc -eq 255 ]] || up=${up:-$h}
+    done
+    HOST=${up:-${HOSTS[0]}}
+}
+# machine_check WHERE: stop unless the machine reached is this testbed, by its
+# internal disk: no name, address (a stale rescue-ip) or host key tells two
+# testbeds apart.  Before every step that changes the installed system or the
+# drive, or reboots.  WHERE up: the installed system if it answers, else the
+# stick, as run_on_drive.
+machine_check() {
+    local where=$1 rc=0 who
+    if [[ $where == up ]]; then
+        where=rescue
+        if on_host true 2>/dev/null </dev/null; then where=host; fi
+    fi
+    has_disk "$where" || rc=$?
+    [[ $rc -ne 0 ]] || return 0
+    if [[ $where == host ]]; then who=root@$HOST; else who=backotter@$(cat "$STATE/rescue-ip"); fi
+    [[ $rc -ne 96 ]] || die "$who has no disk $INTERNAL_SERIAL, so it isn't $SOURCE_HOST (${conf##*/}): nothing done"
+    die "can't check that $who is $SOURCE_HOST, the machine with disk $INTERNAL_SERIAL (exit $rc): nothing done"
+}
+
+# ready_check: the testbed is ready, or nothing happens.
+ready_check() {
+    local why=
+    # Set but empty isn't yes.
+    [[ ${TESTBED_READY-yes} == yes ]] || why="TESTBED_READY=$TESTBED_READY"
+    [[ -n $BACKUP_LABEL ]] || why="${why:+$why, }no BACKUP_LABEL"
+    [[ -z $why ]] || die "testbed $SOURCE_HOST isn't ready ($why; the reason is in $conf): nothing done"
+    # Scripts that don't know BACKUP_REPO would put the repository on the
+    # drive without a word.  Those that do have bs1-rustic, its archiver.
+    [[ -z ${BACKUP_REPO:-} || -e $here/bs1-rustic ]] ||
+        die "$conf sets BACKUP_REPO, and the scripts here have no network repositories (no $here/bs1-rustic): nothing done"
+}
+
+# take_lock WORDS...: one driver at a time for a testbed on this controller
+# (another controller's is not seen: README.md, "Testbeds").  flock on fd 9,
+# by Python, as macOS has no flock(1): the kernel lets go when the last process
+# holding fd 9 ends, however it ends, and this script's calls of itself
+# inherit it.  Not under BS1_STATE or TMPDIR, which sessions set apart.
+# lock9 FILE: 1: another has it; 2: fd 9 isn't FILE.
+lock9() {
+    python3 -B -c 'import errno, fcntl, os, sys
+try:
+    if not os.path.samestat(os.fstat(9), os.stat(sys.argv[1])):
+        sys.exit(2)
+except OSError:
+    sys.exit(2)
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as e:
+    sys.exit(1 if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES) else 3)' "$1"
+}
+take_lock() {
+    local dir=${BS1_LOCK_DIR:-$HOME/backotter-work/backshot1-locks} f rc=0
+    mkdir -p "$dir" || die "can't make $dir for the testbed's lock"
+    f=$dir/$INTERNAL_SERIAL.lock
+    : >>"$f" || die "can't write $f, the testbed's lock"
+    lock9 "$f" || rc=$?
+    [[ $rc -ne 0 ]] || return 0    # inherited: the driver that called this one has it
+    exec 9>>"$f"
+    rc=0
+    lock9 "$f" || rc=$?
+    [[ $rc -ne 1 ]] || die "another backshot1 on this controller is driving $SOURCE_HOST: $(cat "$f"): nothing done (the lock, $f, goes when that process ends)"
+    [[ $rc -eq 0 ]] || die "can't lock $f (python3's flock, exit $rc): nothing done"
+    : >"$f"
+    echo "pid $$, \"backshot1 $*\" with ${conf##*/}, since $(date '+%Y-%m-%d %H:%M:%S'), from $PWD" >&9
+}
+# A sleep that outlives a killed driver must not keep the lock.
+sleep() { command sleep "$@" 9>&-; }
+
+# What each step needs first.  find-rescue and wait-host only look, so a
+# testbed that isn't ready has them; list, plan, preflight and unlock mount
+# the drive, but change nothing a second driver would mind.
+case ${1:-} in
+stage|adopt|tools|format-lane|phase1|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
+    ready_check; take_lock "$@"; find_host ;;
+list|plan|preflight|unlock) ready_check; find_host ;;
+find-rescue) find_host ;;
+esac
 
 # Sets d to the drive's mount point on the machine, mounting it if nothing
 # has: at /mnt/bs1-backup, or at /run/bs1-backup where that can't be made
@@ -147,9 +295,11 @@ fi
 # stage, which makes it.  The same rule on quotes.
 STAGED="[ -d \"\$d/backshot1\" ] || { echo \"backshot1: LABEL=$BACKUP_LABEL is mounted at \$d, but holds no backshot1/: the wrong file system (\$(findmnt -nro FSTYPE -M \"\$d\" 2>/dev/null || echo ?)), or nothing staged yet (backshot1 stage)\" >&2; exit 1; }"
 
-# lane_guard WHERE: FreeBSD: D3's guard, by the controller's own conf, before
-# DRIVE's fsck and mount touch the disk that has the lane drive's label.
+# lane_guard WHERE: machine_check; then, FreeBSD: D3's guard, by the
+# controller's own conf, before DRIVE's fsck and mount touch the disk that has
+# the lane drive's label.
 lane_guard() {
+    machine_check "$1"
     [[ -n $BSD ]] || return 0
     lane "$1" guard --lane </dev/null >&2 || die "the guard refused: nothing done"
 }
@@ -245,8 +395,8 @@ wait_for() {
     done
 }
 # The installed system, not the stick: both present the same host key.
-host_up() { on_host 'test ! -e /cdrom/.disk/backotter.json' </dev/null; }
-[[ -z $BSD ]] || host_up() { on_host 'test ! -e /.disk/backotter.json' </dev/null; }
+host_up() { find_host; on_host 'test ! -e /cdrom/.disk/backotter.json' </dev/null; }
+[[ -z $BSD ]] || host_up() { find_host; on_host 'test ! -e /.disk/backotter.json' </dev/null; }
 
 # lane WHERE ARGS...: bs1-lane ARGS (its guard, D3, or format) as root on the
 # installed system (WHERE host) or the stick (rescue).  The conf goes ahead
@@ -322,9 +472,10 @@ stage)
     if [[ ${2:-} == --rescue ]]; then
         # FreeBSD: no installed system yet, so through the stick, as root by
         # mdo, behind the guard (D3).
-        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
+        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
         tools=${3:?usage: backshot1 stage --rescue TOOLS_DIR}
         for b in bko-holt rustic-bko; do [[ -x $tools/$b ]] || die "no $tools/$b"; done
+        machine_check rescue
         lane rescue guard --lane </dev/null || die "the guard refused: nothing staged"
         t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-stage.XXXXXX")
         trap 'rm -rf "$t"' EXIT
@@ -336,6 +487,7 @@ stage)
     tools=${2:?usage: backshot1 stage TOOLS_DIR}
     for b in bko-holt rustic-bko; do [[ -x $tools/$b ]] || die "no $tools/$b"; done
     old_login_if_new
+    machine_check host
     if [[ -n $BSD ]]; then
         # FreeBSD's installed system: the guard, then one tar stream.
         lane host guard --lane </dev/null || die "the guard refused: nothing staged"
@@ -375,7 +527,7 @@ adopt)
     on_host "$DRIVE; $STAGED; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 tools)
-    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
+    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
     case ${2:-} in
     '') how=ensure ;;
     --rebuild) how="ensure --rebuild" ;;
@@ -396,9 +548,10 @@ tools)
     if [[ -n ${from:-} ]]; then tar_tree "$from" | on_host "$cmd"; else on_host "$cmd" </dev/null; fi
     ;;
 format-lane)
-    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
+    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
     serial=${2:?usage: backshot1 format-lane SERIAL [--yes]}
     [[ -z ${3:-} || $3 == --yes ]] || die "usage: backshot1 format-lane SERIAL [--yes]"
+    machine_check rescue
     lane rescue format "$serial" ${3:+"$3"} </dev/null
     ;;
 unlock)
@@ -459,6 +612,7 @@ to-stick)
         # the drive.
         [[ -z $BSD ]] || die "to-stick --no-drive is the Linux lane's: the FreeBSD lane's guard (bs1-lane) needs the drive"
         for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
+        machine_check host
         net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
         lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX")
         trap 'rm -rf "$lt"' EXIT
@@ -500,8 +654,10 @@ release-drive)
     wait=${BS1_RELEASE_WAIT:-60}
     [[ $wait =~ ^[0-9]+$ ]] || die "BS1_RELEASE_WAIT is seconds, not \"$wait\""
     if on_host true 2>/dev/null </dev/null; then
+        machine_check host
         on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release"
     elif [[ -s $STATE/rescue-ip ]] && on_rescue true 2>/dev/null </dev/null; then
+        machine_check rescue
         if [[ -n $BSD ]]; then root=mdo; else root="sudo -n"; fi
         on_rescue "$root sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release"
     else
@@ -571,7 +727,9 @@ plan)
     run_on_drive bs1-restore --erase-serial "$INTERNAL_SERIAL" --plan-only "${@:3}" "$run"
     ;;
 phase2)
-    run=$(resolve_run "${2:?usage: backshot1 phase2 NAME}")
+    : "${2:?usage: backshot1 phase2 NAME}"
+    machine_check up
+    run=$(resolve_run "$2")
     echo "backup: $run"
     # Detached: a dropped connection must not stop a restore halfway.
     run_on_drive bs1-restore --erase-serial "$INTERNAL_SERIAL" --detach "${@:3}" "$run"
@@ -595,6 +753,7 @@ phase2)
     exit "$status"
     ;;
 reboot)
+    machine_check rescue
     if [[ -n $BSD ]]; then on_rescue 'mdo shutdown -r now' || true; else on_rescue 'sudo -n systemctl reboot' || true; fi
     ;;
 wait-host)
@@ -623,6 +782,7 @@ cycle)
     [[ $erase == "$INTERNAL_SERIAL" ]] || die "cycle wipes the internal disk each round: name it, --erase-serial $INTERNAL_SERIAL"
     [[ $count =~ ^[1-9][0-9]*$ ]] || die "COUNT must be a positive integer, not \"$count\""
     host_up || die "the installed system ($HOST) doesn't answer: the cycle starts from it"
+    machine_check host
     if [[ $name == --phase1 ]]; then
         # A new backup first, detached (phase1 --detach), and the rounds
         # restore that run.  The refusals below then read its baseline.
@@ -665,6 +825,7 @@ EOF
             "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"
+        find_host    # the system restored may have another of HOSTS' names
         # The restore's boot stage deletes an entry for the same partition and
         # loader before it makes the source's again, so the count should hold
         # steady; this is a safety net, should copies pile up anyway, to stop
@@ -709,6 +870,7 @@ reboot-other)
     # shellcheck disable=SC2016  # expanded on the host
     on_host 'grep -qx "ID=steamos" /etc/os-release && { command -v holo-reboot || command -v steamos-reboot; } >/dev/null' </dev/null ||
         die "$HOST isn't SteamOS, or has neither holo-reboot nor steamos-reboot"
+    machine_check host
     # shellcheck disable=SC2016  # expanded on the host
     on_host 'r=$(command -v holo-reboot || command -v steamos-reboot)
              d=$(findmnt -nro TARGET -S LABEL='"$BACKUP_LABEL"' | head -n 1); [ -z "$d" ] || umount "$d"
@@ -716,7 +878,7 @@ reboot-other)
     "$0" wait-host
     ;;
 *)
-    sed -n '2,62p' "$0"
+    sed -n '2,64p' "$0"
     exit 2
     ;;
 esac

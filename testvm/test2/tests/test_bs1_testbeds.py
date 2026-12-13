@@ -1,0 +1,525 @@
+"""BackShot1's testbeds (README.md, "Testbeds"): a100 (the machine called
+thinkpad until 2026-12-13), x13 and choubox, each a conf beside the driver.
+Which conf BS1_CONF means, the names the machine may answer to, state and lock
+by machine, the refusals (another machine's disk, a testbed that isn't ready,
+BACKUP_REPO without the scripts for it), and a backup from before the rename.
+
+No network, no machine: ssh is a fake whose machines are directories, T/m/NAME
+holding the disk serials of the machine that answers as NAME.  It runs
+machine_check's command for real, against a fake lsblk (or diskinfo)."""
+
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("BackShot1's tests don't run as root")
+
+TESTS = Path(__file__).resolve().parent
+BS1 = TESTS.parent.parent / "realworld" / "backshot1"
+BASH = shutil.which("bash")
+A100, X13, CHOUBOX = "S7XMNF0Y787118", "214532A60C34", "TTSMA259LX00914"
+RUN = "debian-13-20261201-101010"
+
+# Every step that changes the installed system or the drive, reboots, or lasts.
+WRITES = (["stage", "TOOLS"], ["adopt"], ["phase1"], ["phase1", "--detach"], ["to-stick"], ["to-stick", "--no-drive"],
+          ["release-drive"], ["phase2", RUN], ["reboot"], ["verify", RUN], ["check-boot", RUN], ["reboot-other"])
+
+SSH = r"""#!/bin/bash
+exec 9>&-    # as ssh itself does with every descriptor but 0-2
+for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
+M=$T/m/${who#*@}
+[ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }
+case $l in
+*'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
+true) exit 0 ;;
+esac
+printf '%s\n' "$who $l" >>"$T/log"
+case $l in
+*"bs1-list\" --resolve"*) echo "$RUN" ;;
+*guard*|*'sh -s -- '*) cat >/dev/null ;;
+*' -s') cat >/dev/null; printf 'unlock none\nfirmware uefi\n' ;;
+*'bs1-backup"') if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
+*bs1-to-stick*) mv "$M" "$T/m/192.0.2.54" ;;
+*restore.exit*) echo 0 ;;
+*'systemctl reboot'*) mv "$M" "$T/m/$(cat "$T/restored-as")" ;;
+*'ls $v'*) echo 7 ;;
+esac
+exit 0
+"""
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+
+def conf_text(**kv):
+    return "".join(f'{k}="{v}"\n' for k, v in kv.items())
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bs1-tb-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        for d in ("bin", "keys", "m", "tmp", "TOOLS"):
+            (self.t / d).mkdir()
+        for f in ("id_ed25519", "known_hosts", "id_ed25519.pub", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"):
+            (self.t / "keys" / f).write_text("x\n")
+        for b in ("bko-holt", "rustic-bko"):
+            exe(self.t / "TOOLS" / b, "#!/bin/sh\n")
+        exe(self.t / "bin/ssh", SSH)
+        exe(self.t / "bin/scp", '#!/bin/sh\necho "scp" >>"$T/log"\n')
+        exe(self.t / "bin/sleep", "#!/bin/sh\nexit 0\n")
+        exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
+        exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null\n')
+        exe(self.t / "bin/lsblk", '#!/bin/sh\n[ "$*" = "-dno SERIAL" ] || exit 2\ncat "$SERIALS"\n')
+        # FreeBSD's, and the stick's mdo.
+        exe(self.t / "bin/sysctl", "#!/bin/sh\necho da0 nda0\n")
+        exe(self.t / "bin/diskinfo", '#!/bin/sh\nprintf "/dev/$2\\n\\t512\\t# sectorsize\\n"\n'
+                                     '[ "$2" != nda0 ] || printf "\\t%s\\t# Disk ident.\\n" "$(cat "$SERIALS")"\n')
+        exe(self.t / "bin/mdo", '#!/bin/sh\nexec "$@"\n')
+        self.locks = self.t / "backotter-work/backshot1-locks"
+
+    def machine(self, name, *serials):
+        (self.t / "m" / name).mkdir()
+        (self.t / "m" / name / "serials").write_text("".join(f"{s}\n" for s in serials))
+
+    def conf(self, name="c.conf", **kv):
+        kv = {"SOURCE_HOST": "a100", "INTERNAL_SERIAL": A100, "BACKUP_LABEL": "mybig512", **kv}
+        (self.t / name).write_text(conf_text(**kv))
+        return str(self.t / name)
+
+    def env(self, conf=None, **env):
+        e = {"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "HOME": str(self.t), "RUN": RUN,
+             "SLEEP": shutil.which("sleep"),
+             "BS1_KEYS": str(self.t / "keys"), "TMPDIR": str(self.t / "tmp"), "BS1_PREFIX": "192.0.2", **env}
+        if conf:
+            e["BS1_CONF"] = conf
+        return e
+
+    def go(self, *args, conf=None, driver=BS1 / "backshot1", **env):
+        (self.t / "log").unlink(missing_ok=True)
+        r = subprocess.run([BASH, str(driver), *[str(self.t / a) if a == "TOOLS" else a for a in args]],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=self.env(conf, **env))
+        log = self.t / "log"
+        return r, log.read_text().splitlines() if log.exists() else []
+
+    def state(self, serial):
+        d = self.t / f"tmp/backshot1-state-{serial}"
+        d.mkdir(exist_ok=True)
+        return d
+
+
+class Confs(unittest.TestCase):
+    def read(self, name):
+        """The conf as plain sh reads it."""
+        keys = ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS", "BACKUP_LABEL", "BACKUP_REPO", "TESTBED_READY", "LANE_OS")
+        r = subprocess.run(["sh", "-euc", f'. "{BS1 / name}"\n' + "".join(f'echo "{k}=${{{k}:-}}"\n' for k in keys)],
+                           capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return dict(ln.split("=", 1) for ln in r.stdout.splitlines())
+
+    def test_the_three(self):
+        a, x, c = (self.read(f"{n}.conf") for n in ("a100", "x13", "choubox"))
+        self.assertEqual((a["SOURCE_HOST"], a["INTERNAL_SERIAL"], a["BACKUP_LABEL"], a["ONBOARD_MACS"]),
+                         ("a100", A100, "mybig512", "1c:83:41:e8:f7:38"))
+        self.assertEqual((x["SOURCE_HOST"], x["INTERNAL_SERIAL"], x["BACKUP_LABEL"], x["ONBOARD_MACS"]),
+                         ("x13", X13, "bs1-x13", "84:a9:38:9f:66:52"))
+        self.assertEqual((c["SOURCE_HOST"], c["INTERNAL_SERIAL"], c["BACKUP_LABEL"], c["ONBOARD_MACS"]),
+                         ("choubox", CHOUBOX, "bs1-choubox", "e0:51:d8:20:b1:d5"))
+        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "no", "no"])
+        for k in (x, c):
+            self.assertEqual(k["BACKUP_REPO"], "rest:http://bs1@192.168.68.197:8432/bs1")
+        self.assertEqual(a["BACKUP_REPO"], "")
+        for k in (a, x, c):
+            self.assertLessEqual(len(k["BACKUP_LABEL"]), 12)     # XFS's limit
+
+    def test_the_freebsd_lane_is_the_a100(self):
+        a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
+        self.assertEqual(b["LANE_OS"], "freebsd")
+        for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
+            self.assertEqual(a[k], b[k], k)
+
+
+class Selection(Case):
+    def test_default_is_the_a100(self):
+        self.machine("a100.local", A100)
+        r, log = self.go("release-drive")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertTrue(log[-1].startswith("root@a100.local sh -s -- 'mybig512'"), log)
+
+    def test_a_testbeds_name_is_enough(self):
+        self.machine("a100.local", A100)
+        for c in ("a100", "a100.conf", str(BS1 / "a100.conf")):
+            with self.subTest(conf=c):
+                self.assertEqual(self.go("release-drive", conf=c)[0].returncode, 0)
+        for c in ("x13", "x13.conf", "choubox"):
+            with self.subTest(conf=c):
+                r, _ = self.go("release-drive", conf=c)
+                self.assertIn(f"testbed {c.split('.')[0]} isn't ready", r.stderr)
+
+    def test_thinkpad_conf_still_works_and_says_so_once(self):
+        self.machine("thinkpad.local", A100)     # as the machine answers today
+        for c in ("thinkpad.conf", "thinkpad", str(BS1 / "thinkpad.conf")):
+            with self.subTest(conf=c):
+                r, log = self.go("release-drive", conf=c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.splitlines()), 1)
+                self.assertIn("is a100.conf now", r.stderr)
+                self.assertTrue(log[-1].startswith("root@thinkpad.local sh -s"), log)
+
+    def test_thinkpad_bsd_conf(self):
+        self.machine("thinkpad.local", A100)
+        r, log = self.go("to-stick", "--no-drive", conf="thinkpad-bsd.conf")
+        self.assertIn("is a100-bsd.conf now", r.stderr)
+        self.assertIn("is the Linux lane's", r.stderr)
+
+    def test_a_thinkpad_conf_elsewhere_is_its_own(self):
+        self.machine("thinkpad.local", A100)
+        r, log = self.go("release-drive", conf=self.conf("thinkpad.conf", SOURCE_HOST="thinkpad", BACKUP_LABEL="other"))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("'other'", log[-1])
+
+    def test_no_such_conf(self):
+        for c in ("nonesuch", str(self.t / "thinkpad.conf")):
+            r, log = self.go("phase1", conf=c)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no conf ", r.stderr)
+            self.assertEqual(log, [])
+
+    def test_a_conf_without_its_names(self):
+        for kv, why in (({"SOURCE_HOST": ""}, "has no SOURCE_HOST"), ({"INTERNAL_SERIAL": ""}, "isn't a plain serial number"),
+                        ({"INTERNAL_SERIAL": "x'y"}, "isn't a plain serial number")):
+            r, log = self.go("phase1", conf=self.conf(**kv))
+            self.assertEqual((r.returncode, log), (1, []))
+            self.assertIn(why, r.stderr)
+
+    def test_readiness_is_the_confs_not_the_environments(self):
+        r, log = self.go("phase1", conf="x13", TESTBED_READY="yes", BACKUP_LABEL="mybig512")
+        self.assertEqual((r.returncode, log), (1, []))
+
+
+class Names(Case):
+    def test_host_is_source_host(self):
+        self.machine("box.local", "S1")
+        r, log = self.go("phase1", conf=self.conf(SOURCE_HOST="box", INTERNAL_SERIAL="S1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual({ln.split()[0] for ln in log}, {"root@box.local"})
+
+    def test_bs1_host_overrides(self):
+        self.machine("a100.local", A100)
+        self.machine("192.0.2.7", A100)
+        _, log = self.go("phase1", BS1_HOST="192.0.2.7")
+        self.assertEqual({ln.split()[0] for ln in log}, {"root@192.0.2.7"})
+
+    def test_a_former_name_that_is_another_testbed(self):
+        """The X13 was the Thinkpad too: a name is tried, the disk decides."""
+        self.machine("thinkpad.local", X13)
+        r, log = self.go("phase1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"root@thinkpad.local has no disk {A100}, so it isn't a100", r.stderr)
+        self.assertEqual([ln for ln in log if not ln.endswith("check")], [])
+
+    def test_wait_host_after_a_backup_from_before_the_rename(self):
+        self.machine("thinkpad.local", A100)
+        r, log = self.go("wait-host")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(log[-1].startswith("root@thinkpad.local cat /proc/sys/kernel/hostname"), log)
+
+
+class State(Case):
+    ARP = ("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n"
+           "? (192.0.2.60) at 84:a9:38:9f:66:52 [ether] on eth0\n"
+           "? (192.0.2.70) at 00:e0:4c:68:23:c3 [ether] on eth0\n"
+           "? (192.0.2.80) at e0:51:d8:20:b1:d5 [ether] on eth0\n")
+
+    def test_two_testbeds_stay_apart(self):
+        (self.t / "arp").write_text(self.ARP)
+        self.machine("192.0.2.54", A100)
+        self.machine("192.0.2.60", "S2")
+        other = self.conf("other.conf", SOURCE_HOST="other", INTERNAL_SERIAL="S2", BACKUP_LABEL="b", ONBOARD_MACS="84:a9:38:9f:66:52")
+        for c, ip in ((None, "192.0.2.54"), (other, "192.0.2.60")):
+            r, _ = self.go("find-rescue", conf=c)
+            self.assertIn(f"RESCUE={ip}", r.stdout, r.stderr)
+        self.assertEqual((self.state(A100) / "rescue-ip").read_text(), "192.0.2.54\n")
+        self.assertEqual((self.state("S2") / "rescue-ip").read_text(), "192.0.2.60\n")
+        (self.t / "restored-as").write_text("gone")
+        for c, ip in ((None, "192.0.2.54"), (other, "192.0.2.60")):
+            _, log = self.go("reboot", conf=c)
+            self.assertEqual({ln.split()[0] for ln in log}, {f"backotter@{ip}"})
+            shutil.rmtree(self.t / "m/gone")
+
+    def test_bs1_state_exactly(self):
+        (self.t / "arp").write_text(self.ARP)
+        self.machine("192.0.2.54", A100)
+        self.go("find-rescue", BS1_STATE=str(self.t / "mine"))
+        self.assertEqual((self.t / "mine/rescue-ip").read_text(), "192.0.2.54\n")
+        self.assertEqual(list((self.t / "tmp").iterdir()), [])
+
+    def test_macs(self):
+        """The shared USB adapters and the testbed's own port; a conf from
+        before ONBOARD_MACS has the ports of both machines there were."""
+        (self.t / "arp").write_text(self.ARP)
+        usb = "192.0.2.70"
+        for c, own in ((None, ["192.0.2.54"]), ("x13", ["192.0.2.60"]), ("choubox", ["192.0.2.80"]),
+                       (self.conf(SOURCE_HOST="thinkpad"), ["192.0.2.60", "192.0.2.54"])):
+            with self.subTest(conf=c):
+                r, _ = self.go("find-rescue", conf=c)
+                tried = re.findall(r"(\S+) \(not an unlocked", r.stderr.replace(":", " "))
+                self.assertEqual(tried, [usb, *own], r.stderr)
+
+
+class WrongMachine(Case):
+    """Two testbeds, one host key: the disk's serial alone tells them apart."""
+
+    def refused(self, args, conf, serial, **env):
+        r, log = self.go(*args, conf=conf, **env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"has no disk {serial}", r.stderr)
+        self.assertIn("nothing done", r.stderr)
+        return log
+
+    def test_nothing_before_the_refusal(self):
+        self.machine("a100.local", X13, "USBSTICK")
+        self.machine("192.0.2.9", X13)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for args in (*WRITES, ["cycle", RUN, "1", "--erase-serial", A100]):
+            with self.subTest(args=args):
+                log = self.refused(args, None, A100)
+                if args[0] in ("verify", "check-boot", "cycle", "reboot-other"):
+                    # These look first (which run, whether it is SteamOS).
+                    log = [ln for ln in log if "bs1-list" not in ln and "test ! -e" not in ln and "ID=steamos" not in ln]
+                self.assertEqual([ln for ln in log if not ln.endswith(" check")], [])
+
+    def test_a_stale_rescue_ip(self):
+        """Another testbed's stick now has the address find-rescue saved."""
+        self.machine("192.0.2.9", X13)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for args in (["phase2", RUN], ["reboot"], ["release-drive"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.refused(args, None, A100), ["backotter@192.0.2.9 check"])
+
+    def test_a_serial_that_only_contains_it(self):
+        self.machine("a100.local", A100 + "X")
+        self.refused(["phase1"], None, A100)
+
+    def test_serials_padded(self):
+        self.machine("a100.local", A100 + "   ")
+        self.assertEqual(self.go("phase1")[0].returncode, 0)
+
+    def test_no_answer_is_no_yes(self):
+        r, log = self.go("phase1")
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("can't check that root@a100.local is a100", r.stderr)
+
+    def test_the_freebsd_lane(self):
+        lane = self.conf(LANE_OS="freebsd", LANE_SERIAL="L", STICK_SERIAL="T")
+        self.machine("a100.local", X13)
+        self.machine("192.0.2.9", X13)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for args in (["phase1"], ["to-stick"], ["tools"], ["stage", "--rescue", "TOOLS"], ["format-lane", "L", "--yes"], ["reboot"]):
+            with self.subTest(args=args):
+                log = self.refused(args, lane, A100)
+                self.assertTrue(all(ln.endswith(" check") for ln in log), log)
+        (self.t / "m/a100.local/serials").write_text(A100 + "\n")
+        r, log = self.go("phase1", conf=lane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('bs1-backup"', log[-1])
+
+
+class NotReady(Case):
+    def refused(self, why, conf):
+        for args in (*WRITES, ["cycle", RUN, "1", "--erase-serial", A100], ["list"], ["plan", RUN], ["preflight"], ["unlock"]):
+            with self.subTest(conf=conf, args=args):
+                r, log = self.go(*args, conf=conf)
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn(why, r.stderr)
+                self.assertIn("nothing done", r.stderr)
+                self.assertFalse(self.locks.exists())
+
+    def test_the_two_new_ones(self):
+        for n, s in (("x13", X13), ("choubox", CHOUBOX)):
+            self.machine(f"{n}.local", s)
+            self.refused(f"testbed {n} isn't ready (TESTBED_READY=no;", n)
+
+    def test_no_label(self):
+        self.machine("a100.local", A100)
+        self.refused("isn't ready (no BACKUP_LABEL;", self.conf(BACKUP_LABEL=""))
+
+    def test_ready_is_yes_or_unsaid(self):
+        self.machine("a100.local", A100)
+        for v in ("", "maybe", "NO"):
+            self.assertEqual(self.go("phase1", conf=self.conf(TESTBED_READY=v))[0].returncode, 1, v)
+        self.assertEqual(self.go("phase1", conf=self.conf(TESTBED_READY="yes"))[0].returncode, 0)
+        self.assertEqual(self.go("phase1", conf=self.conf())[0].returncode, 0)
+
+    def test_looking_is_allowed(self):
+        (self.t / "arp").write_text("? (192.0.2.80) at e0:51:d8:20:b1:d5 [ether] on eth0\n")
+        self.machine("192.0.2.80", CHOUBOX)
+        r, _ = self.go("find-rescue", conf="choubox")
+        self.assertIn("RESCUE=192.0.2.80", r.stdout, r.stderr)
+
+
+class Repo(Case):
+    """BACKUP_REPO: refused until the scripts beside the driver have
+    bs1-rustic (os/nobara's network repositories)."""
+
+    def setUp(self):
+        super().setUp()
+        self.machine("a100.local", A100)
+        self.c = self.conf(BACKUP_REPO="rest:http://bs1@192.0.2.1:8432/bs1")
+        (self.t / "here").mkdir()
+        shutil.copy(BS1 / "backshot1", self.t / "here/backshot1")
+
+    def test_without_it(self):
+        r, log = self.go("phase1", conf=self.c, driver=self.t / "here/backshot1")
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("sets BACKUP_REPO, and the scripts here have no network repositories", r.stderr)
+
+    def test_with_it(self):
+        exe(self.t / "here/bs1-rustic", "#!/bin/sh\n")
+        r, log = self.go("phase1", conf=self.c, driver=self.t / "here/backshot1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('bs1-backup"', log[-1])
+
+
+class Lock(Case):
+    def setUp(self):
+        super().setUp()
+        self.machine("a100.local", A100)
+
+    def hold(self):
+        """A driver in the middle of phase1."""
+        (self.t / "hang").touch()
+        p = subprocess.Popen([BASH, str(BS1 / "backshot1"), "phase1"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=self.env(), start_new_session=True)
+        self.addCleanup(self.end, p)
+        for _ in range(200):
+            if (self.t / "hanging").exists():
+                (self.t / "hang").unlink()
+                self.assertIsNone(p.poll())
+                return p
+            time.sleep(0.05)
+        self.fail("the holder never got to phase 1")
+
+    def end(self, p):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+    def test_held_says_who(self):
+        p = self.hold()
+        # Another state directory and TMPDIR, or another conf, are no way round.
+        for kv in ({}, {"BS1_STATE": str(self.t / "s2"), "TMPDIR": str(self.t)}, {"conf": self.conf("mine.conf")}):
+            r, log = self.go("to-stick", **kv)
+            self.assertEqual((r.returncode, log), (1, []))
+            self.assertIn(f'is driving a100: pid {p.pid}, "backshot1 phase1" with a100.conf, since 20', r.stderr)
+
+    def test_looking_isnt_blocked(self):
+        self.hold()
+        for args in (["list"], ["preflight"], ["unlock"], ["plan", RUN], ["wait-host"]):
+            with self.subTest(args=args):
+                r, _ = self.go(*args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_another_testbed_isnt_blocked(self):
+        self.hold()
+        self.machine("other.local", "S2")
+        r, _ = self.go("phase1", conf=self.conf(SOURCE_HOST="other", INTERNAL_SERIAL="S2"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_released_when_the_holder_is_killed(self):
+        p = self.hold()
+        self.assertEqual(self.go("phase1")[0].returncode, 1)
+        os.kill(p.pid, signal.SIGKILL)     # the driver alone: no trap runs
+        p.wait()
+        r, _ = self.go("phase1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_released_at_its_end(self):
+        for _ in range(2):
+            r, _ = self.go("phase1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_no_lock_no_drive(self):
+        """python3 missing or broken stops it: never unlocked by accident."""
+        exe(self.t / "bin/python3", "#!/bin/sh\nexit 127\n")
+        r, log = self.go("phase1")
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("can't lock", r.stderr)
+
+    def test_a_whole_cycle_of_a_backup_from_before_the_rename(self):
+        """Nested: every round's steps are the driver's own calls of itself.
+        And the machine starts as a100 and comes back, twice, as thinkpad."""
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        (self.t / "restored-as").write_text("thinkpad.local")
+        r, log = self.go("cycle", RUN, "2", "--erase-serial", A100, conf="thinkpad.conf")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"=== 2 of 2 rounds passed: {RUN}", r.stdout)
+        self.assertEqual(r.stderr.count("is a100.conf now"), 1)
+        self.assertEqual(len([ln for ln in log if "--detach" in ln and "bs1-restore" in ln]), 2)
+        self.assertTrue(any(ln.startswith("root@thinkpad.local") and "bs1-verify" in ln for ln in log))
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class OnTheMachine(unittest.TestCase):
+    """The scripts on the drive, with SOURCE_HOST=a100 and the machine, or the
+    backup, still called thinkpad."""
+
+    def sh(self, script, host, former="thinkpad"):
+        fn = re.search(r"^our_name\(\) .*$", (BS1 / "bs1-common").read_text(), re.M).group(0)
+        pre = (f'set -uo pipefail\nSOURCE_HOST=a100\n' + (f'FORMER_NAMES={former}\n' if former else "") + f'{fn}\n'
+               f'this_host() {{ echo "{host}"; }}\ndie() {{ echo "die: $*"; exit 1; }}\n'
+               'check() { local w=$1; shift; if "$@"; then echo "ok: $w"; else echo "FAIL: $w"; fi; }\n')
+        return subprocess.run([BASH, "-c", pre + script], capture_output=True, text=True, timeout=10).stdout
+
+    def backup(self, host, **kw):
+        text = (BS1 / "bs1-backup").read_text()
+        m = re.search(r"^our_host=\$\(this_host\)\nour_name .*\n", text, re.M)
+        return self.sh(m.group(0) + 'echo "backs up $our_host"', host, **kw)
+
+    def test_backup(self):
+        self.assertEqual(self.backup("a100"), "backs up a100\n")
+        self.assertEqual(self.backup("thinkpad"), "backs up thinkpad\n")
+        for h in ("x13", "", "pad", "a100 thinkpad x"):
+            self.assertIn("die: this is", self.backup(h))
+        self.assertIn("die: this is thinkpad, not a100", self.backup("thinkpad", former=""))
+
+    def verify(self, host, recorded=None):
+        text = (BS1 / "bs1-verify").read_text()
+        m = re.search(r"^want_host=.*?^fi\n", text, re.M | re.S)
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "baseline").mkdir()
+            if recorded:
+                (Path(t) / "baseline/hostname.txt").write_text(recorded + "\n")
+            return self.sh(f"RUN={t}\n{m.group(0)}", host)
+
+    def test_verify_wants_the_backups_name(self):
+        self.assertIn("ok:", self.verify("thinkpad", "thinkpad"))
+        self.assertIn("ok:", self.verify("a100", "a100"))
+        self.assertIn("FAIL:", self.verify("a100", "thinkpad"))
+        self.assertIn("FAIL:", self.verify("thinkpad", "a100"))
+
+    def test_verify_a_run_without_the_record(self):
+        self.assertIn("ok:", self.verify("thinkpad"))
+        self.assertIn("ok:", self.verify("a100"))
+        self.assertIn("FAIL:", self.verify("localhost"))
+
+    def test_phase1_records_it(self):
+        text = (BS1 / "bs1-backup").read_text()
+        self.assertLess(text.index('mkdir -p "$RUN/baseline"'), text.index('echo "$our_host" >"$RUN/baseline/hostname.txt"'))
+
+
+if __name__ == "__main__":
+    unittest.main()

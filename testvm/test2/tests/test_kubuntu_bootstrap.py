@@ -434,8 +434,8 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
         self.assertNotIn("mkfs.ext4", QTEXT)
-        # thinkpad.conf's label, which bs1-luks puts in crypttab's key spec.
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+        # a100.conf's label, which bs1-luks puts in crypttab's key spec.
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "a100.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm kubuntu drive", "vm kubuntu-drive drive", "vm kubuntu-nodrive\n",

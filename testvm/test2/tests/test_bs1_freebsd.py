@@ -193,11 +193,12 @@ class DriverGuard(unittest.TestCase):
         (self.t / "state").mkdir()
         (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         exe(self.t / "bin/ssh", """#!/bin/sh
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
+*'|| exit 96') [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # machine_check
 true) [ ! -e "$T/host-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w guard" >>"$T/log"; [ ! -e "$T/refuse" ] ;;
 *fsck*) echo "$w drive" >>"$T/log" ;;

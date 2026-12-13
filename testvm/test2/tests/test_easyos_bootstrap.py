@@ -598,7 +598,7 @@ class Rehearsal(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
+        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "a100.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm easyos\n", "vm easyos-drive drive", 'vm easyos-fallback "" "$W/vars-fallback.fd"',

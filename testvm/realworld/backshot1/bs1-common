@@ -1,7 +1,8 @@
 # BackShot1: what bs1-backup, bs1-restore and bs1-verify share.  Sourced.
 #
 # bs1.conf, beside this file, names the machine: SOURCE_HOST, INTERNAL_SERIAL,
-# BACKUP_LABEL.  Everything acts on the disk with that serial, never a /dev name.
+# BACKUP_LABEL, and the names it had before, FORMER_NAMES.  Everything acts
+# on the disk with that serial, never a /dev name.
 
 set -uo pipefail
 # Then NixOS's two, and Guix System's three: neither has any of the others.
@@ -52,6 +53,10 @@ run() {
 must() { run "$@" || die "this failed: $*"; }
 
 [[ $EUID -eq 0 ]] || { echo "$0: run it as root" >&2; exit 2; }
+
+# our_name NAME: NAME is this testbed's, now (SOURCE_HOST) or before it was
+# renamed (FORMER_NAMES: until its next bs1-adopt, or in a backup from then).
+our_name() { [[ -n $1 && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" $1 "* ]]; }
 
 # Artix has no hostname command.  Up to the first dot: Slackware's rc.M sets
 # the kernel's host name to /etc/HOSTNAME's, fully qualified

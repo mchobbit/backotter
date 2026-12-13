@@ -418,12 +418,13 @@ class Driver(unittest.TestCase):
             (self.t / "keys" / f).write_text("x\n")
         (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         # ssh: the last word is the command; each logged as "WHERE: COMMAND".
         put(self.t, "bin/ssh", """#!/bin/sh
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
+*'|| exit 96') [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # machine_check
 true) [ ! -e "$T/host-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w: guard" >>"$T/log" ;;
 *bs1-tools-check*bs1-to-stick*|*bs1-tools-check*bin/bash*) echo "$w: $l" >>"$T/log" ;;
@@ -444,7 +445,7 @@ esac
 
     def test_tools_is_the_freebsd_lanes(self):
         c = self.t / "linux.conf"
-        c.write_text("INTERNAL_SERIAL=S\nBACKUP_LABEL=B\n")
+        c.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=B\n")
         r, log = self.run_it("tools", conf=c)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("FreeBSD lane's", r.stderr)

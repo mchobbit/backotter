@@ -238,13 +238,14 @@ class Driver(unittest.TestCase):
             (self.t / "keys" / f).write_text(f + "\n")
         (self.t / "state").mkdir()
         self.conf = self.t / "c.conf"
-        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
+        self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\n")
         # ssh: logs "WHO COMMAND" (and stdin's first line, for sh -s); answers
         # mktemp with a directory and `true` unless WHO is down.
         exe(self.t / "bin/ssh", r"""#!/bin/sh
 for a; do l=$a; done
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
+*'|| exit 96') [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # machine_check
 true) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
 *"sh -s"*) echo "$w $l | $(head -n 1)" >>"$T/log"; cat >/dev/null; exit "${FAKE_RC:-0}" ;;
@@ -305,7 +306,7 @@ echo "scp$o" >>"$T/log"
         self.assertNotEqual(r.returncode, 0)
         steps = [x for x in log if x != "host other"]     # net_cidr's probe
         self.assertEqual(steps[0], "host mktemp")
-        self.assertEqual(steps[1], "scp bs1-common bs1-efi bs1-to-stick bs1.conf keys root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/")
+        self.assertEqual(steps[1], "scp bs1-common bs1-efi bs1-to-stick bs1.conf keys root@a100.local:/run/bs1-nodrive.Ab12Cd/")
         self.assertEqual(steps[2], "host chmod 700 '/run/bs1-nodrive.Ab12Cd'; bash '/run/bs1-nodrive.Ab12Cd/bs1-to-stick'; "
                                    "rc=$?; rm -rf '/run/bs1-nodrive.Ab12Cd'; exit $rc")
         self.assertEqual(steps[3], "sleep 30")
@@ -325,7 +326,7 @@ echo "scp$o" >>"$T/log"
         self.assertEqual(log, [])
 
     def test_no_drive_is_linux_only(self):
-        self.conf.write_text("LANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
+        self.conf.write_text("SOURCE_HOST=a100\nLANE_OS=freebsd\nINTERNAL_SERIAL=S\nBACKUP_LABEL=BS1BSD\nLANE_SERIAL=L\nSTICK_SERIAL=T\n")
         r, log = self.run_it("to-stick", "--no-drive")
         self.assertEqual(r.returncode, 1)
         self.assertIn("Linux lane's", r.stderr)
@@ -342,7 +343,7 @@ echo "scp$o" >>"$T/log"
         self.assertEqual(r.returncode, 2)
         self.assertIn("backshot1 release-drive", r.stdout)
         self.assertIn("to-stick [--no-drive]", r.stdout)
-        self.assertIn("BS1_CONF=thinkpad-bsd.conf is the FreeBSD lane", r.stdout)
+        self.assertIn("BS1_CONF=a100-bsd.conf is the FreeBSD lane", r.stdout)
 
     def test_the_scripts_it_sends_are_here(self):
         for f in ("bs1-common", "bs1-to-stick", "bs1-efi", "bs1-release"):

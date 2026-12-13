@@ -425,7 +425,12 @@ elif is_sysupdate; then
     check "no updater ran since this boot (systemd-sysupdate's update and reboot units)" updaters_quiet
     check "no update or firmware flash is at work (bs1-sysupdate busy)" python3 "$SYSUPDATE_TOOL" busy
 fi
-check "hostname is $SOURCE_HOST" test "$(this_host)" == "$SOURCE_HOST"
+# The backup's own name, even where the testbed has been renamed since; a run
+# from before phase 1 recorded it: any name the testbed has had.
+want_host=$(head -n 1 "$RUN/baseline/hostname.txt" 2>/dev/null)
+if [[ -n $want_host ]]; then check "hostname is the backup's, $want_host" test "$(this_host)" == "$want_host"
+else check "hostname is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES}" our_name "$(this_host)"
+fi
 check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
 check "this isn't the rescue stick" test ! -f "$MARKER"
 check "the boot finished (system state: $state)" boot_finished "$state" "$settled"

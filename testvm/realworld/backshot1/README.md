@@ -3,13 +3,10 @@
 A bare-metal backup and restore of a real laptop, driven over SSH by a Claude
 session.  The person's only jobs are booting the rescue stick and clicking Done.
 
-The machine is named in `thinkpad.conf`: "the Thinkpad", on its one NVMe disk,
-backing up to a USB drive labelled `mybig512`.  Everything acts on the disk with
-that serial number, never on a `/dev` name.  Since 2026-11-17 "the Thinkpad"
-is a Lenovo A100 (F0J6006UFR) with a Samsung PM9C1a 512 GB (serial
-`S7XMNF0Y787118`), still named `thinkpad`, on its onboard Ethernet
-(`1c:83:41:e8:f7:38`); the runs before that were on a ThinkPad X13 with a
-Micron 256 GB (`214532A60C34`).
+The machine is one of three testbeds, named by a conf ("Testbeds" below): the
+A100 by default, on its one NVMe disk, backing up to a USB drive labelled
+`mybig512`.  Everything acts on the disk with the conf's serial number, never on
+a `/dev` name.
 
 It handles any Linux `bko-holt` supports, on any stack of partitions, LUKS, LVM,
 md, btrfs and ZFS on that disk, booted by UEFI or BIOS (an ostree system such as
@@ -29,6 +26,47 @@ Unlike `bko-realworld-1a`, which does everything from the stick, the backup is
 of the running system.  ext4 has no snapshots, so files that change meanwhile are
 caught at different moments; `bs1-manifest` tells those from real differences.
 
+## Testbeds
+
+| conf | machine | internal disk | onboard MAC | backups | ready |
+|---|---|---|---|---|---|
+| `a100.conf` (default), `a100-bsd.conf` (FreeBSD lane) | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `mybig512` (the FreeBSD lane: its own drive) | yes |
+| `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` (from our records, not read again) | `84:a9:38:9f:66:52` (the same) | Bigfoot's REST server, the rest on its own rescue stick (`bs1-x13`) | **no** |
+| `choubox.conf` | GMKtec NucBox G3 Pro | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | the same (`bs1-choubox`) | **no** |
+
+`BS1_CONF=x13 backshot1 ...` names one (or a conf's path).  Two USB Ethernet
+adapters move between them, so the driver looks for those MACs on each.
+
+- **Not ready** is `TESTBED_READY=no`, or an empty `BACKUP_LABEL`: only
+  `find-rescue` and `wait-host` run.  For x13 and choubox the stick's extra
+  partition isn't made yet and the user hasn't cleared the machine for wiping
+  (choubox is still a farm host with the user's data on it).  They also need
+  the scripts for `BACKUP_REPO`: without `bs1-rustic` beside the driver, a
+  conf that sets it is refused.
+- **Which machine** answers is checked by its internal disk's serial before
+  every step that changes it or the drive, or reboots it.  Every testbed and
+  stick presents the one host key, still pinned as `bs1-thinkpad` (a new
+  alias would break every controller's `known_hosts`), so the key can't tell.
+- **State** (`rescue-ip`, `net`) is in `$TMPDIR/backshot1-state-SERIAL`, so
+  two testbeds' never mix; `BS1_STATE` is used as given.
+- **One driver at a time per testbed**: the steps that change something, and
+  `verify` and `check-boot`, take a lock in
+  `~/backotter-work/backshot1-locks/` (`BS1_LOCK_DIR`), which says who has it
+  and goes when that process ends.  It is this controller's alone: the Mac and
+  Bigfoot don't see each other's, so agree on who uses a machine.  A detached
+  `phase1` or restore goes on when its driver dies, without the lock.
+
+**a100 was `thinkpad`** until 2026-12-13 (and until 2026-11-17 "the Thinkpad"
+was the X13; dated records here and in docs/ keep the old name).
+`BS1_CONF=thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
+machine itself is renamed by its next install or `bs1-adopt`; its backups from
+before that carry the host name `thinkpad`, and restoring one brings the name
+back.  So a conf's `FORMER_NAMES` are names it may still have: the driver tries
+`a100.local`, then `thinkpad.local`, and takes the one with the right disk;
+phase 1 backs the machine up under either; and `verify` wants the name the
+backup had.  Where both the X13 and the A100 are up as `thinkpad`, avahi calls
+one `thinkpad-2.local`: give its address in `BS1_HOST`.
+
 ## Before a run
 
 - `bko-holt` must have `dump --only-disk`.
@@ -36,7 +74,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
   needs libarchive's tar (`bsdtar`, Debian's `libarchive-tools`: `stage`'s
   stream; GNU tar lacks its options), `ping` (`iputils-ping`), and `arp`
   (`net-tools`; `find-rescue` adds `/usr/sbin` to PATH for it) or, without it,
-  `ip neigh` (`iproute2`), and mDNS for `thinkpad.local` (avahi, nss-mdns).
+  `ip neigh` (`iproute2`), and mDNS for `a100.local` (avahi, nss-mdns).
 - `make-keys`, once, on the controller, makes BackShot1's own keys in
   `~/.ssh/backshot1`: a login key, and one fixed host key that every install and
   the stick present, pinned under the name `bs1-thinkpad`.  So a reinstall never
@@ -54,7 +92,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
   `add-ssh-key.sh` on it again (IMG is then the stick's `/dev` name on the
   Mac, unmounted).  Without them the stick boots to its menu with SSH off;
   `to-stick` checks first (below).
-- After each OS install, once, on the Thinkpad, from the backup drive:
+- After each OS install, once, on the testbed, from the backup drive:
 
       sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt
 
@@ -207,10 +245,10 @@ This is what was done by hand on 2026-12-07.
     backshot1 plan NAME           reads the whole backup, plans; erases nothing
     backshot1 phase2 NAME         wipes, restores, compares, redoes the boot loader
     backshot1 reboot              BootNext is the restored system
-    backshot1 wait-host           until `thinkpad.local` answers (10 min); its
+    backshot1 wait-host           until `a100.local` answers (10 min); its
                                   hostname and PRETTY_NAME
 
-Once `thinkpad.local` answers again:
+Once `a100.local` answers again:
 
     backshot1 verify NAME         the checks; exit 0 and RESULT say PASS
 
@@ -222,7 +260,7 @@ The tree is mounted at `/run/bs1-src` and backed up as `/mnt/bs1-src`
 (`--as-path`), so every snapshot is `latest:/mnt/bs1-src`, older backups' too.
 
 `find-rescue` tries every address the controller's ARP cache has for each of
-the laptop's MACs (two USB Ethernet adapters and the onboard port), since
+the laptop's MACs (the two USB Ethernet adapters and the testbed's onboard port), since
 stale entries for the same MAC stay there, and macOS's `arp` writes
 `00:e0:...` as `0:e0:...` (on Linux, net-tools' `arp -an`, else `ip neigh`).
 Its ping waits 700 ms an address on macOS (`-W 700 -t 1`) and a second on
@@ -262,7 +300,7 @@ does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
 `verify`, and stops at the first failure.  `--phase1` in place of NAME takes
 a new backup first, with `phase1 --detach`, and the rounds restore that run
 (the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from `thinkpad.conf`, is the authorization that
+disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 the last one), and the restore leaves BootNext on the restored system.  But
@@ -381,7 +419,7 @@ are left out: their files are in the physical root already.
 
 PikaOS 4 boots by rEFInd (files on the ESP, its options in
 `/boot/refind_linux.conf`) with a booster initramfs (docs/design/pikaos.md).
-It goes onto the Thinkpad from the stick, without the GUI:
+It goes onto the A100 from the stick, without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/pika/pika-bootstrap.sh SERIAL \
         /mnt/bs1-backup/iso/pikaos4/PikaOS-Nest-GNOME-4.0-amd64-v3-26.08.20-4.iso \
@@ -443,7 +481,7 @@ mybig512" and "no backup drive mybig512; asking instead".
 
 AnduinOS 2 signs its own GRUB with a MOK made on the machine, behind
 Ubuntu's shim, and keeps Btrfs snapshots with its Disk Snapshots Manager
-(docs/design/anduinos.md).  It goes onto the Thinkpad from the stick,
+(docs/design/anduinos.md).  It goes onto the A100 from the stick,
 without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/anduinos/anduinos-bootstrap.sh SERIAL \
@@ -649,7 +687,7 @@ same day, about 11 minutes: it booted kernel 7.3.5 by the NVRAM entry, and
 
 ## Guix System from the stick, plain or on LUKS (family G)
 
-Guix System 1.5.0 goes onto the Thinkpad from the stick the way Guix's
+Guix System 1.5.0 goes onto the A100 from the stick the way Guix's
 manual installs from another distro (docs/design/guix.md, "What GX8 found"):
 `testvm/realworld/guix-bootstrap.sh`, which reads Guix's binary tarball and
 the drive's `keys/`.  The drive's `backshot1/guix/` holds the script,
@@ -763,7 +801,7 @@ environment's initramfs opens the pool with `/etc/zfs/zroot.key`.  Start
 `backshot1 wait-host` once the passphrase is typed (it gives up after
 10 min, and ZFSBootMenu waits for as long as nobody types).  Unplug a Void
 live stick while there: preflight refuses extra USB disks.  Root and `m`
-have no password (`*`): the way in is SSH, and `ssh -t ... root@thinkpad.local
+have no password (`*`): the way in is SSH, and `ssh -t ... root@a100.local
 passwd m` lets LightDM log `m` in.  `hostid` prints `00000000` on musl;
 `/etc/hostid` (` 0c b1 ba 00`) and `spl_hostid` are what ZFS reads.  The
 other boot environment boots from ZFSBootMenu's menu (`/etc/bko-be` names
@@ -1231,7 +1269,7 @@ initramfs.  So `verify` holds the whole ESP to the baseline's bytes
 to be there, a regular file (`SOLUS_PRESENT`).  It fails if
 the baseline lacks the ESP's loaders, a kernel, an initrd or an entry.  The
 package list is eopkg's database, `/var/lib/eopkg/package/NAME-VER-REL`.
-It goes on the Thinkpad from Solus's own GUI installer (ext4 or F2FS, no LUKS:
+It goes on the A100 from Solus's own GUI installer (ext4 or F2FS, no LUKS:
 `bs1-luks` has no arm for Solus's prebuilt initrd, which nothing on the
 machine rebuilds).
 `bs1-adopt` installs `openssh-server` and `avahi` with `eopkg it` (after
@@ -1328,14 +1366,14 @@ package lists.  No `bs1-qemu.py` rehearsal on `vanilla3` yet.
   root to boot (`bs1-qemu.py` skips it).  `backshot1 cycle` refuses an
   ABRoot run, as an ostree one: that visit needs the console.
 
-What a Thinkpad run still lacks (not built):
+What an A100 run still lacks (not built):
 
 - **An unattended install.**  Vanilla OS installs from its live ISO's GUI
   (vanilla-installer handing a recipe to Albius); there's no
   `vanilla-bootstrap.sh` like PikaOS's or neon's.  `testvm/make-vanilla.sh`
   and `testvm/vanilla/install.sh` run Albius unattended in QEMU only (a
   systemd unit given to the live system as an SMBIOS credential, the
-  installer's own recipe for `/dev/vda`); a Thinkpad version would run
+  installer's own recipe for `/dev/vda`); an A100 version would run
   Albius against the disk with the serial (`/dev/nvme0n1` in the recipe),
   add the controller's key and the fixed host key, enable `ssh.service`, and
   then run `abroot upgrade --force` and reboot once, so both roots are filled
@@ -1941,7 +1979,7 @@ remakes the initramfs from them, and the restored system unlocks itself too
 initrd the backed-up ESP has, which already has them; on AerynOS the
 backed-up ESP's boot entries carry family B's command line, and its
 `cmdline.d` file comes back with `/etc` for the next `moss boot sync`).  The drive may be
-ext4 or xfs (the Thinkpad's `mybig512` is xfs).
+ext4 or xfs (the A100's `mybig512` is xfs).
 How depends on what opens the volume:
 
 | Family | Who | How |
@@ -2275,7 +2313,7 @@ to do:
   order: restore it (typed, once more), `backshot1 adopt`, reboot, and take a
   new backup.
 
-The same order holds for BackShot2's runs on the Thinkpad (its tier 3).
+The same order holds for BackShot2's runs on the A100 (its tier 3).
 
 ## What guards the wipe
 
@@ -2350,7 +2388,7 @@ were.  A file that gained the property without having had the flag is not,
 nor is any against a baseline from before the flags were recorded.
 
 Where GRUB's core image names /boot/grub's LV by UUID,
-`(lvmid/VG-UUID/LV-UUID)` (Gentoo with / on LVM, as on the Thinkpad),
+`(lvmid/VG-UUID/LV-UUID)` (Gentoo with / on LVM, as on the A100),
 phase 1 records each EFI binary's embedded ids in the baseline's
 `lvmid.txt`, and `verify` checks that every one is now the restored LV's
 `lvs -o vg_uuid,lv_uuid` (the restore's `lvmid-after.txt`), as HoltTest1's

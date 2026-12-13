@@ -1,5 +1,5 @@
 #!/bin/sh
-# BackShot1: make a fresh install on the Thinkpad ready.  Once per install, as
+# BackShot1: make a fresh install on a testbed ready.  Once per install, as
 # root, on the machine, from the backup drive:
 #
 #   sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt
@@ -1377,7 +1377,8 @@ puppy_check() {
         t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
         grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
     }
-    pc_host() { [[ $(cat /etc/hostname 2>/dev/null) == "$SOURCE_HOST" && ${h%%.*} == "$SOURCE_HOST" ]]; }
+    # Nothing is changed here, so a former name is as good (a restored backup).
+    pc_host() { [[ -n $h && $(cat /etc/hostname 2>/dev/null) == "${h%%.*}" && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" ${h%%.*} "* ]]; }
     pc_debian_off() { [[ ! -x /etc/init.d/ssh && ! -x /etc/init.d/avahi-daemon ]]; }
     pc_rules() {
         command -v iptables >/dev/null || return 1

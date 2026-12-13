@@ -220,7 +220,8 @@ step "preflight"
 if [[ $OSTYPE == freebsd* ]]; then
     sh "$HERE/bs1-lane" guard --lane || die "the lane's disk guard (bs1-lane, D3) stopped it"
 fi
-[[ $(this_host) == "$SOURCE_HOST" ]] || die "this is $(this_host), not $SOURCE_HOST"
+our_host=$(this_host)
+our_name "$our_host" || die "this is $our_host, not $SOURCE_HOST"
 disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
 # EasyOS: only a session written straight to the disk is backed up live.
 if is_easyos; then why=$(easyos_session_check) || die "$why"; fi
@@ -455,7 +456,7 @@ truenas_adopted() {
         echo "midclt couldn't read the middleware's configuration"
         return 1
     fi
-    python3 - "$t" "$SOURCE_HOST" "$HERE/keys/ssh_host_ed25519_key.pub" <<'PY'
+    python3 - "$t" "${our_host:-$SOURCE_HOST}" "$HERE/keys/ssh_host_ed25519_key.pub" <<'PY'
 import base64, binascii, json, sys
 t, host, pub = sys.argv[1:]
 net, ssh, svc = (json.load(open(f"{t}/{x}")) for x in ("net", "ssh", "svc"))
@@ -615,6 +616,8 @@ fi
 RUN=$RUNS/$(distro_name)-$(date -u +%Y%m%d-%H%M%S)
 mkdir -p "$RUN/baseline" || die "can't make $RUN"
 LOG=$RUN/run.log
+# What bs1-verify wants back, whatever the testbed is called by then.
+echo "$our_host" >"$RUN/baseline/hostname.txt"
 : >"$LOG"
 say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive, run: $RUN"
 . /etc/os-release 2>/dev/null && say "system: ${PRETTY_NAME:-unknown}, kernel $(uname -r)"

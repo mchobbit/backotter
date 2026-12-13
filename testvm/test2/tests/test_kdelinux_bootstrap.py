@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -648,7 +649,7 @@ class Rehearsal(unittest.TestCase):
         head = self.T[:self.T.index("set -euo pipefail")]
         cmd = re.search(r"^#   cd /mnt/bko-ram && (.*?)\n#\s*\(TOOLS_DIR", head, re.M | re.S).group(1)
         cmd = re.sub(r"\s*\\\n#\s*", " ", cmd)
-        self.assertRegex(cmd, r"^WEAR_TAG=kdelinux:rehearse DISK_DIR=/bkoscratch/kde-wt ~/backotter-work/cmp-run.sh --reserve 8 10 ")
+        self.assertRegex(cmd, r"^WEAR_TAG=kdelinux:rehearse DISK_DIR=/bkoscratch/kde-wt REST_SERVER=\S+ ~/backotter-work/cmp-run.sh --reserve 8 10 ")
         self.assertIn("$HOME/backotter-work/kde-wt/testvm/realworld/kdelinux-bootstrap-qemu.sh --luks ", cmd)
         self.assertIn("/bkoscratch/rebuild-inputs/kdelinux/sysupdate", cmd)
         self.assertTrue(cmd.rstrip().endswith("/mnt/bko-ram/kde-wt"))
@@ -664,8 +665,9 @@ class Rehearsal(unittest.TestCase):
         self.assertIn('steps first-boot --keep-target', t)
         self.assertIn('steps update "http://10.0.2.2:$hport/"', t)
         self.assertIn('steps oneshot "$V1"', t)
-        order = [t.index(x) for x in ("disk_boot first", "disk_boot update", "disk_boot v2", "disk_boot v1", "disk_boot v2again",
-                                      'backshot1/bs1-qemu.py')]
+        order = [t.index(x) for x in ("disk_boot first", "stage_adopt || true", "((${#fails[@]})) || ADOPTED=yes", "disk_boot update", "adopted update",
+                                      "disk_boot v2", "adopted v2 ", "disk_boot v1", "adopted v1 ", "disk_boot v2again",
+                                      "adopted v2again", 'backshot1/bs1-qemu.py')]
         self.assertEqual(order, sorted(order))
         # bs1-qemu.py types at the rehearsal's own seconds: none during
         # systemd-boot's menu, whose keys are hot keys.
@@ -685,6 +687,83 @@ class Rehearsal(unittest.TestCase):
         # The refusals, before the install.
         for x in ('refused "no disk has"', 'refused "two disks share"', 'refused "of a USB disk', 'refused "of a disk with something mounted'):
             self.assertIn(x, t)
+
+    def test_typed_only_until_adopt(self):
+        # The A100's person types once, at V1's first boot: a boot after
+        # adopt starts no typer, and must say UNLOCK=drive.
+        t = self.T
+        body = t[t.index("disk_boot() {"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn('if [[ $LUKS == yes && $ADOPTED == no ]]; then', body)
+        self.assertEqual(body.count("type-luks-passphrase.py"), 1)
+        self.assertRegex(t, r"(?m)^ADOPTED=no$")
+        adopted = t[t.index("adopted() {"):]
+        adopted = adopted[:adopted.index("\n}\n")]
+        self.assertIn("bs1-verify --unlock", adopted)
+        self.assertIn('grep -qx UNLOCK=drive "$W/$n-unlock.txt"', adopted)
+        self.assertIn('cmp -s "$W/adopt-files.txt" "$W/$n-adopt-files.txt"', adopted)
+        # adopt's own files, not the image's /etc.
+        files = re.search(r"(?m)^ADOPT_FILES='(.*)'$", t).group(1)
+        for f in ("/etc/backshot1 ", "/etc/systemd/sleep.conf.d/90-backshot1.conf ", "/etc/ssh/sshd_config.d/00-backshot1.conf ",
+                  "/boot/loader/addons "):
+            self.assertIn(f, files)
+
+    def test_stage_as_the_driver_does(self):
+        # The files "backshot1 stage" sends, and "backshot1 adopt"'s command.
+        t = self.T
+        st = t[t.index("stage_adopt() {"):]
+        st = st[:st.index("\n}\n")]
+        drv = (BS1 / "backshot1").read_text()
+        scripts = re.search(r'scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([a-z,-]+)\} "root@\$HOST', drv).group(1)
+        self.assertIn('"$BS"/bs1-{' + scripts + '}', st)
+        for x in ('"$BS/bs1-rustic"', '"$HERE/../ostree_paths.py"', '"$HERE/../holttest1d/judge.py"', '"$TOOLS/bko-holt" "$TOOLS/rustic-bko"',
+                  "$bs/bs1.conf", '"sh $bs/bs1-adopt"', "BACKUP_FSTYPE=ext4", "BACKUP_REPO=$REST_URL", "keys/rest-password"):
+            self.assertIn(x, st)
+        self.assertIn('exec sh \\"\\$d/backshot1/bs1-adopt\\"', drv)
+
+    def test_the_drive_is_bs1_qemus_label(self):
+        # Family U's addon names the drive by its label: bs1-qemu.py's drive
+        # must open the root the adopt here set up.
+        q = load("bs1_qemu_label_under_test", BS1 / "bs1-qemu.py")
+        self.assertRegex(self.T, rf"(?m)^SERIAL=S7XMNF0Y787118 LABEL={q.LABEL} ")
+
+    def test_rest_server(self):
+        t = self.T
+        self.assertIn("'') die \"REST_SERVER=FILE", t)
+        self.assertIn("REST_URL=rest:http://bs1@10.0.2.2:$rport/bs1", t)
+        self.assertIn('--private-repos --htpasswd-file "$K/rest.htpasswd"', t)
+        # Its own login, never the controller's real one.
+        self.assertIn('bs1_opts+=(--rest-repo "$REST_URL" --rest-password "$K/rest-password")', t)
+        self.assertNotIn(".ssh/backshot1", t[t.index("set -euo pipefail"):])
+        self.assertIn('[[ -z $REST_URL ]] || rm -rf "$D/rest"', t)
+        self.assertIn('--discard-on-pass --adopted)', t)
+
+    @unittest.skipUnless(shutil.which("restic-rest-server") or shutil.which("rest-server"), "no rest-server here")
+    def test_rest_block_runs(self):
+        # The script's own REST block, with this machine's rest-server: the
+        # login it makes is taken (404), none is refused (401).
+        try:
+            import bcrypt  # noqa: F401
+        except ImportError:
+            self.skipTest("no python3 bcrypt")
+        t = self.T
+        block = t[t.index("# rest_code URL"):t.index("# disk_boot NAME")]
+        server = shutil.which("restic-rest-server") or shutil.which("rest-server")
+        with tempfile.TemporaryDirectory() as d:
+            for x in ("k", "w", "disk"):
+                os.mkdir(os.path.join(d, x))
+            script = ('set -euo pipefail\nfails=()\ndie() { echo "DIE $*"; exit 1; }\n'
+                      'check() { if "${@:2}"; then echo "ok $1"; else echo "FAIL $1"; fails+=("$1"); fi; }\n'
+                      f'K={d}/k W={d}/w D={d}/disk REST_SERVER={server} rest_pid=""\n'
+                      'trap \'[[ -z $rest_pid ]] || kill "$rest_pid"\' EXIT\n'
+                      f'{block}\necho "URL=$REST_URL"\n')
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("ok the throwaway REST server", r.stdout)
+            self.assertRegex(r.stdout, r"(?m)^URL=rest:http://bs1@10\.0\.2\.2:[0-9]+/bs1$")
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(d, "k", "rest-password")).st_mode), 0o600)
+            with open(os.path.join(d, "k", "rest.htpasswd")) as f:
+                self.assertRegex(f.read(), r"^bs1:\$2[aby]\$")
 
 
 def load(name, path):
@@ -729,6 +808,21 @@ class Bs1QemuFamilyU(unittest.TestCase):
     class Vm:
         def __init__(self, n):
             self.proc, self.n = None, n
+
+    def test_adopted(self):
+        # --adopted (kdelinux-bootstrap-qemu.sh adopts on V1 first): the
+        # drive starts with the passphrase, the source boot types nothing,
+        # and the first adopt must change no LUKS file.
+        t = (BS1 / "bs1-qemu.py").read_text()
+        self.assertIn('vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed and not a.adopted)', t)
+        self.assertIn('populate = ["-d", tree]', t)
+        self.assertIn('f"{tree}/backshot1/keys/disk-passphrase"', t)
+        self.assertIn("luks_after_first == luks_before", t)
+        self.assertIn('"the source\'s boot, nothing typed: bs1-verify --unlock says UNLOCK=drive"', t)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(self.Q.guest_passphrase(d))
+            Path(d, "luks-passphrase").write_bytes(b"abc123\n")
+            self.assertEqual(self.Q.guest_passphrase(d), b"abc123")
 
     def test_sysupdate_boots_by_reboot(self):
         Q = self.Q

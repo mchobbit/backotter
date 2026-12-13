@@ -731,6 +731,19 @@ class TestLuks(Tmp):
         self.assertFalse((self.t / "luks").exists(), r.stdout)
 
     @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_luks_off_no_record_remakes_nothing(self):
+        # An adopt cut short after the addon, before the record: the
+        # made-list names the addon, and --luks-off removes it as family U's,
+        # with no initramfs to remake (KDE Linux's is in the UKI) and nothing
+        # left pending.
+        r, rec, addon = self.run_u(form="name", then="echo OFF; rm -f $LUKS_REC; luks_off; echo rc=$?\n")
+        self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("REMADE", r.stdout)
+        self.assertFalse(addon.exists())
+        self.assertIn(f"removed {addon}", r.stdout)
+        self.assertFalse((self.t / "luks").exists(), r.stdout)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
     def test_luks_off_esp_not_mounted(self):
         # The ESP not mounted at LK_U_ESP (gpt-auto's automount didn't come
         # up): the addon can't be seen, so --luks-off changes nothing and

@@ -3806,10 +3806,12 @@ luks_off() {
     # remake (it is in the UKI).  Only on the ESP, mounted at LK_U_ESP: an
     # unmounted one hides the addon, which would then stay there (still
     # unlocking) with no record or made-list left to say so.  Also with no
-    # record, if LUKS_MADE or LUKS_ORIG names the addon.
+    # record, if LUKS_MADE or LUKS_ORIG names the addon (an adopt cut short
+    # before its record): family U's still, so no initramfs to remake.
     if [[ $(lk_rec_field family) == U ]]; then gen=addon; fi
     uaddon=$LK_U_ESP/$LK_U_ADDON_REL
     if [[ $gen == addon ]] || grep -qxF "$uaddon" "$LUKS_MADE" 2>/dev/null || [[ -e $(lk_orig_name "$uaddon") ]]; then
+        gen=addon
         ls "$LK_U_ESP/loader" >/dev/null 2>&1    # gpt-auto's automount
         if [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) != vfat ]]; then
             lk_err "the ESP isn't mounted at $LK_U_ESP, so its addon $uaddon can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"

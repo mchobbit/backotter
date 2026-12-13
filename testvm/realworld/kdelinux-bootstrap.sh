@@ -65,23 +65,29 @@
 # Secure Boot must be off (family U's addon is unsigned): checked from the
 # SecureBoot EFI variable, refused if on.  The stick boots either way.
 #
-# After it, on the A100 (K11; every boot until bs1-adopt asks the passphrase
-# at Plymouth: typed on the A100's keyboard, issue #303).  STEPS is
-# steps.sh (beside this script on the drive, or testvm/kdelinux/steps.sh),
-# run over SSH as root with the BackShot1 key (ssh root@a100 bash -s
-# -- STEP ARGS <STEPS), or from the drive mounted on the installed system:
-#   1. reboot into the disk (its NVRAM entry): V1's first boot, counted;
-#      it blesses itself once the display manager is up (~10 s)
+# After it, on the A100 (K11; docs/design/kde-linux.md, "The A100
+# runbook", has the commands).  The passphrase is typed once, at V1's first
+# boot (Plymouth, on the A100's keyboard, issue #303): BackShot1's adopt
+# comes right after it, and every later boot opens from the drive (family
+# U).  STEPS is steps.sh (beside this script on the drive, or
+# testvm/kdelinux/steps.sh), run over SSH as root with the BackShot1 key
+# (ssh root@a100 bash -s -- STEP ARGS <STEPS), or from the drive mounted on
+# the installed system:
+#   1. reboot into the disk (its NVRAM entry): V1's first boot, counted,
+#      the passphrase typed; it blesses itself once the display manager is
+#      up (~10 s)
 #   2. STEPS first-boot --keep-target --by kdelinux-bootstrap V1 (the
 #      graphical target stays the default; with --password-hash HASH,
 #      tester's password), STEPS user-files V1, STEPS transfers
-#   3. reboot (V1 again, blessed), STEPS update SOURCE: V2 from SET_DIR
-#      (the drive mounted: a directory) or an http(s) URL serving it
-#   4. reboot: V2, the default: STEPS version V2, STEPS user-files V2,
+#   3. BackShot1's stage and adopt (bs1-adopt: family U, the global addon;
+#      its /etc changes in V1's layer, which the update copies into V2's)
+#   4. reboot (V1 again, blessed; nothing typed from here on: UNLOCK=drive),
+#      STEPS update SOURCE: V2 from SET_DIR (the drive mounted: a
+#      directory) or an http(s) URL serving it
+#   5. reboot: V2, the default: STEPS version V2, STEPS user-files V2,
 #      STEPS oneshot V1
-#   5. reboot: V1, once: STEPS user-files V1 (V1's /etc layer again)
-#   6. reboot: V2 again, the default; then BackShot1 (bs1-adopt: family U,
-#      then a boot with the drive and nothing typed)
+#   6. reboot: V1, once: STEPS user-files V1 (V1's /etc layer again)
+#   7. reboot: V2 again, the default; then BackShot1's backup and restore
 # kdelinux-bootstrap-qemu.sh rehearses all of it, and BackShot1 after.
 
 set -euo pipefail

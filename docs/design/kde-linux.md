@@ -615,24 +615,39 @@ Then all over SSH:
    ESP's partition GUID and `\EFI\systemd\systemd-bootx64.efi`, not an
    earlier OS's entry of the same label (bootctl keeps those); it dies if
    there is none.
-3. The disk boots by its NVRAM entry; each boot asks the passphrase at
-   Plymouth (attended, typed where the US keys would be, issue #303),
-   until family U is set up by bs1-adopt (below).
-4. `testvm/kdelinux/steps.sh` over SSH, as root (`ssh root@a100 bash -s
-   -- STEP ARGS <steps.sh`): `first-boot --keep-target V1`, `user-files
-   V1`, `transfers`, `update SET_DIR-or-URL` (V2 by systemd-sysupdate,
-   with the delta proxy held), then on V2 `version V2`, `user-files V2`,
-   `oneshot V1`, a boot of V1 and one of V2 again. The header of
-   kdelinux-bootstrap.sh has the steps in full. make-kdelinux.sh runs the
-   same steps.sh and pins.sh for the guest.
+3. The disk boots by its NVRAM entry. Its first boot (V1) asks the
+   passphrase at Plymouth (typed where the US keys would be, issue #303):
+   the **only** typed boot (user, 2026-12-13). Right after it,
+   `testvm/kdelinux/steps.sh`'s `first-boot --keep-target V1`, `user-files
+   V1` and `transfers` over SSH as root (`ssh root@a100 bash -s -- STEP
+   ARGS <steps.sh`), then BackShot1's `stage` and `adopt` (family U,
+   below): every later boot opens from the drive, nothing typed.
+4. Then, nothing typed: `update SET_DIR-or-URL` (V2 by
+   systemd-sysupdate, with the delta proxy held), then on V2 `version V2`,
+   `user-files V2`, `oneshot V1`, a boot of V1 and one of V2 again. V2's
+   `/etc` layer is started from V1's by the update, so adopt's host key,
+   drop-ins and LUKS record are in it without a second adopt (the
+   rehearsal checks each boot's copy against adopt's); the addon is on the
+   ESP, which every version shares. The header of kdelinux-bootstrap.sh
+   has the steps in full; "The A100 runbook" below the commands.
+   make-kdelinux.sh runs the same steps.sh and pins.sh for the guest.
 
-`kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR
-[PORT]` is its rehearsal, as `pika-bootstrap-qemu.sh`: a blank NVMe with
-the A100's serial, a USB drive laid out like mybig512, V1's erofs as a
-read-only disk (`--image`), the refusals, the install, then the disk alone
-through steps 3-4 (the passphrase typed through QEMU's monitor, V2 served
-from the host), then bs1-qemu.py on it (family U, the restored other
-version by `bootctl set-oneshot`). Its header has the cmp-run command.
+`REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG
+SET_DIR TOOLS_DIR WORK_DIR [PORT]` is its rehearsal, as
+`pika-bootstrap-qemu.sh`: a blank NVMe with the A100's serial, a USB drive
+(ext4, labelled as bs1-qemu.py's drive) laid out like the A100's
+`bs1-a100` and attached at every boot, V1's erofs as a read-only disk
+(`--image`), the refusals, the install, then the disk through steps 3-4 in
+that order: the passphrase typed through QEMU's monitor at V1's first
+boot alone, `stage`'s files put on the drive and bs1-adopt run from it,
+then every boot with no typer, each checked to say `UNLOCK=drive` and to
+have adopt's files as adopt left them (V2 served from the host); then
+bs1-qemu.py `--adopted` on it (its own first adopt must change no LUKS
+file, its source boot types nothing; the boot without the drive, the
+restored other version by `bootctl set-oneshot`), backing up to a
+throwaway REST server (restic's `rest-server`, `REST_SERVER`, on the
+rehearsal host with a fresh login: never Bigfoot's). Its header has the
+cmp-run command.
 
 The alternative is the user installing by hand from the live ISO with
 Calamares and enabling sshd at the console (`run0 systemctl enable --now
@@ -726,6 +741,106 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
 
 `bs1-qemu.py` gets the A/B arm (the oneshot boot) and runs on
 `kdelinux-luks` with `--luks-typed` and family U before the A100.
+
+### The A100 runbook
+
+Checked against `backshot1/backshot1`, `kdelinux-bootstrap.sh`, `steps.sh`
+and README.md ("Putting a bootstrap on the drive", "Network repository")
+on 2026-12-13; **not yet run**. The A100 replaces whatever it runs: the
+bootstrap ERASES `S7XMNF0Y787118`. Ask the user first. From the
+controller, in `testvm/realworld` of the branch's checkout:
+
+**0. Before.** The controller has `~/.ssh/backshot1` (`id_ed25519`,
+`known_hosts`, the fixed host key) and `rest-password` (a100.conf's
+`BACKUP_REPO` is Bigfoot's REST server: `stage` stops without it);
+TOOLS_DIR's `bko-holt` and `rustic-bko` are x86-64. Secure Boot is off on
+the A100 (the bootstrap refuses it on; family U's addon is unsigned). The
+pinned set on the controller, from Chopin (6 files, 15,354 MiB):
+
+    SET=~/backotter-work/kdelinux-set; mkdir -p $SET
+    for f in SHA256SUMS SHA256SUMS.gpg kde-linux_202611240254_root-x86-64.erofs kde-linux_202611270255.efi \
+             kde-linux_202611270255_root-x86-64.erofs kde-linux_202611270255_root-x86-64.caibx; do
+        scp m@chopin.local:/bkoscratch/rebuild-inputs/kdelinux/sysupdate/$f $SET/; done
+
+**1. The stick, and the drive by hand.** Boot the A100's own rescue stick
+(`backshot1/backshot1 --on a100 to-stick` from a system adopted on
+`bs1-a100`, else F12 at the A100), then:
+
+    backshot1/backshot1 --on a100 find-rescue        # RESCUE=ADDRESS
+    K=~/.ssh/backshot1 M=/mnt/bs1-backup B=/mnt/bs1-backup/backshot1 S=/mnt/bs1-backup/iso/kdelinux/sysupdate
+    rescue() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts backotter@ADDRESS "$@"; }
+    put() { rescue "sudo sh -c 'umask 077; cat >$2'" <"$1"; }
+    rescue "lsblk -dno NAME,SERIAL"                 # S7XMNF0Y787118 is there
+    rescue "findmnt -S LABEL=bs1-a100"              # mounted elsewhere already? then M is there
+    rescue "sudo sh -c 'mkdir -p $M; mount -t ext4 LABEL=bs1-a100 $M && mkdir -p $B/kdelinux $S && mkdir -p -m 700 $B/keys'"
+    rescue "df -BM --output=avail $M"               # room: at least 15,400M for the set, more for the runs' records
+    put kdelinux-bootstrap.sh $B/kdelinux/kdelinux-bootstrap.sh
+    for f in install.sh pins.sh steps.sh; do put ../kdelinux/$f $B/kdelinux/$f; done
+    for f in $SET/*; do put $f $S/${f##*/}; done
+    put $K/id_ed25519.pub $B/keys/authorized_keys
+    put $K/ssh_host_ed25519_key $B/keys/ssh_host_ed25519_key
+    put $K/ssh_host_ed25519_key.pub $B/keys/ssh_host_ed25519_key.pub
+    rescue "sudo test -s $B/keys/disk-passphrase && echo there"
+
+`keys/disk-passphrase` is the A100's (printable ASCII, no final newline;
+the person types it once, below); if it isn't there, `put` it from a file,
+never an argument. Short of room: the drive needs V1's erofs and the sums
+alone (7,558 MiB), and V2 comes from a URL in step 4 instead (served from
+the controller: `python3 -m http.server --directory $SET PORT`).
+
+**2. The install, on the stick** (ERASES the disk; ends
+`BKO-KDELINUX-INSTALL-OK`; its log `/var/log/bko-kdelinux-bootstrap.log`
+on the stick):
+
+    rescue "sudo -n bash -c 'cd / && bash $B/kdelinux/kdelinux-bootstrap.sh --luks S7XMNF0Y787118 $S $B/keys a100'"
+    backshot1/backshot1 --on a100 reboot             # the stick stays in: its partition 4 is the drive
+
+**3. V1's first boot: the one typed.** At the A100, the passphrase at
+Plymouth. Then:
+
+    backshot1/backshot1 --on a100 wait-host          # a100, KDE Linux, BootCurrent
+    host() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts root@a100.local "$@"; }
+    st() { host bash -s -- "$@" <../kdelinux/steps.sh; }
+    st first-boot --keep-target --by kdelinux-bootstrap 202611240254
+    st user-files 202611240254
+    st transfers
+    backshot1/backshot1 --on a100 stage TOOLS_DIR
+    backshot1/backshot1 --on a100 adopt              # "U: the addon's command line: ...", then "done"
+
+**4. Nothing typed from here on.** Each reboot below: nobody at the
+keyboard; `wait-host` must come back (else it is at Plymouth's prompt:
+the drive didn't open it; stop and look), and `unlock` must say
+`UNLOCK=drive` (this
+boot's journal: the drive's key opened the root; on V2 it also shows the
+record reached V2's `/etc`).
+
+    hreboot() { host 'umount /mnt/bs1-backup 2>/dev/null; systemctl reboot'; }
+    hreboot; backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 unlock
+    st update /mnt/bs1-backup/iso/kdelinux/sysupdate # V2 (unlock left the drive mounted)
+    hreboot; backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 unlock    # V2
+    st version 202611270255; st user-files 202611270255
+    host ls /boot/EFI/Linux                         # V2's UKI with no +N: blessed (~30 s after login)
+    st oneshot 202611240254
+    hreboot; backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 unlock    # V1, once
+    st user-files 202611240254
+    hreboot; backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 unlock    # V2 again
+
+**5. BackShot1** (README.md's run; the repository on Bigfoot's REST
+server):
+
+    backshot1/backshot1 --on a100 preflight          # UNLOCK=drive
+    backshot1/backshot1 --on a100 phase1 --detach    # RUN=...; saves the run's record on the controller
+    backshot1/backshot1 --on a100 to-stick
+    backshot1/backshot1 --on a100 plan RUN
+    backshot1/backshot1 --on a100 phase2 RUN         # WIPES S7XMNF0Y787118, restores
+    backshot1/backshot1 --on a100 reboot
+    backshot1/backshot1 --on a100 wait-host          # nothing typed: the ESP came back with the addon
+    backshot1/backshot1 --on a100 verify RUN         # RESULT PASS
+    host 'umount /mnt/bs1-backup 2>/dev/null; bootctl set-oneshot kde-linux_202611240254.efi && systemctl reboot'
+    backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 check-boot RUN    # BOOT: other: PASS
+    hreboot; backshot1/backshot1 --on a100 wait-host; backshot1/backshot1 --on a100 check-boot RUN    # BOOT: default: PASS
 
 ## Shared lines (with the other new-distro sessions)
 
@@ -1312,8 +1427,26 @@ and default versions.  Unit tests alone had passed with each of these:
 - `/var/tmp` is a subvolume in `@system`, so in the backup (the btrfs top
   level) it is at `/@system/var/tmp` (795b75bc).
 
-Not covered by the rehearsal: a real drive and firmware (the A100), the
-testbed driver's network backup store (merged into os/kde 2026-12-13 with
-origin/main, not yet rehearsed: `bs1-qemu.py --rest-repo`), and
+Not covered by the rehearsal: a real drive and firmware (the A100), and
 a system with more or fewer than two versions (bs1-qemu.py expects exactly one
 other UKI).
+
+**Later on 2026-12-13 (user): adopt right after the first boot, and a
+network repository.**  The rehearsal now runs the A100's new order: V1's
+first boot is the only typed one; `stage`'s files and bs1-adopt follow it
+on V1; the update and every boot after start no typer and must say
+`UNLOCK=drive`, each with adopt's files (record, drop-ins, host key, the
+ESP's addons) as adopt left them, V2's from the `/etc` layer the update
+copied (checked, not assumed); bs1-qemu.py runs with `--adopted` (its
+drive starts with the passphrase, its first adopt must change no LUKS
+file).  Its drive's label is bs1-qemu.py's (`BKOBACKUPA`), which the addon
+names.  And it backs up to a throwaway REST server on the rehearsal host
+(`REST_SERVER`: restic's `rest-server` with `--private-repos` and a fresh
+bcrypt login, reached as `10.0.2.2`).  No farm host has a rest-server
+binary yet (checked read-only, 2026-12-13: Chopin, Cinqcent, Copland,
+Cage, Czerny, Clementi; Bigfoot's Debian package is arm64): one amd64
+binary goes into `kde-wt/tools` first, or `REST_SERVER=none` keeps the
+drive repository.  Unit-tested only; **not yet rehearsed** in this order.
+`bs1-luks --luks-off` also takes an addon named by the made-list with no
+record (an adopt cut short) as family U's: it no longer tries to remake
+an initramfs there.

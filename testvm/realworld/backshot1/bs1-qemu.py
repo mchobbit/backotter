@@ -2,7 +2,7 @@
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
 Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander] [--rolog DIR]
-                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]]
+                   [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]] [--adopted]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -100,6 +100,15 @@ Family U (KDE Linux's global addon: kdelinux-bootstrap-qemu.sh, with
 bs1-adopt finds the addon with its command line already.  An attended
 run's restored sysupdate boots (the other version by set-oneshot, then the
 default) are each a new QEMU that types the passphrase.
+--adopted: GUEST_DIR's system was adopted already, from a drive labelled
+as this run's (BKOBACKUPA) with the same keys/disk-passphrase, as the
+A100's KDE Linux run adopts right after V1's first boot
+(kdelinux-bootstrap-qemu.sh).  The drive is made with
+backshot1/keys/disk-passphrase on it, so the source's first boot opens
+from it with nothing typed (--luks-typed then answers only (c) and an
+attended run's restored boots); this run's first bs1-adopt is a second
+one, which must change none of the LUKS files, and the source's boot must
+say UNLOCK=drive.
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -839,6 +848,18 @@ def secure_boot(guest_dir):
     return "--uefi" in opts and "--no-secure-boot" not in opts and option(opts, "--guest-vars") is not None
 
 
+def guest_passphrase(guest_dir):
+    """A LUKS guest's passphrase, as the person writes theirs (no final
+    newline): the first of GUEST_DIR's luks-keyfile, console-passphrase,
+    luks-passphrase, zfs-passphrase and recovery-key; None without one."""
+    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase", "recovery-key"):
+        src = os.path.join(guest_dir, n)
+        if os.path.isfile(src):
+            with open(src, "rb") as f:
+                return f.read().rstrip(b"\n")
+    return None
+
+
 def own_nvram(guest_dir):
     """The store the source starts on: the guest's own (uefi-vars.fd, or
     --guest-vars' FILE) when it has one and boots with Secure Boot off
@@ -879,7 +900,13 @@ def main():
     ap.add_argument("--rest-repo", metavar="URL", help="the repository on a REST server: bs1.conf's BACKUP_REPO (rest:http(s)://USER@HOST:PORT/PATH)")
     ap.add_argument("--rest-password", metavar="FILE", default=os.path.expanduser("~/.ssh/backshot1/rest-password"),
                     help="with --rest-repo: the REST login's password, staged as keys/rest-password")
+    ap.add_argument("--adopted", action="store_true",
+                    help="the guest was adopted already from a drive like this run's (kdelinux-bootstrap-qemu.sh): "
+                         "the drive starts with its keys/disk-passphrase, the source boots with nothing typed, "
+                         "and this run's first bs1-adopt must change no LUKS file")
     a = ap.parse_args()
+    if a.adopted and a.strip_embedded_key:
+        ap.error("--adopted and --strip-embedded-key: an adopted guest has had its key file taken out already")
     if a.rest_repo and not (re.match(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$", a.rest_repo) and os.path.isfile(a.rest_password) and os.path.getsize(a.rest_password) > 0):
         sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
     if a.ssh_drop and not a.detach:
@@ -993,7 +1020,26 @@ def main():
     env = {**os.environ, "PATH": os.environ["PATH"] + ":/usr/sbin:/sbin"}
     subprocess.run(["truncate", "-s", "40G", drive_raw], check=True)
     subprocess.run(["sfdisk", "-q", "--label", "gpt", drive_raw], input=",,L\n", text=True, check=True, env=env)
-    subprocess.run(["mkfs.ext4", "-q", "-F", "-L", LABEL, "-E", "offset=1048576", drive_raw, "39G"], check=True, env=env)
+    # --adopted: the drive the guest was adopted from had its passphrase at
+    # backshot1/keys/disk-passphrase (family U's addon names that path and
+    # LABEL): this one has it too from the start, as the A100's drive keeps it.
+    populate = []
+    if a.adopted:
+        pw = guest_passphrase(a.guest_dir)
+        if pw is not None:
+            tree = f"{w}/drive.d"
+            shutil.rmtree(tree, ignore_errors=True)
+            os.makedirs(f"{tree}/backshot1/keys")
+            os.chmod(tree, 0o755)
+            os.chmod(f"{tree}/backshot1", 0o755)
+            os.chmod(f"{tree}/backshot1/keys", 0o700)
+            fd = os.open(f"{tree}/backshot1/keys/disk-passphrase", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(pw)
+            populate = ["-d", tree]
+    subprocess.run(["mkfs.ext4", "-q", "-F", "-L", LABEL, "-E", "offset=1048576", *populate, drive_raw, "39G"], check=True, env=env)
+    if populate:
+        shutil.rmtree(populate[1])
     rw1a.overlay(drive, drive_raw, "40G", "raw")
     # Raw and attached as it is, no overlay: any write the rescue makes to it
     # changes the file.  Made first, so a host without mkfs.btrfs fails now.
@@ -1019,14 +1065,12 @@ def main():
 
     # The guest's LUKS passphrase, as the person writes theirs: no final newline.
     passfile = None
-    for n in ("luks-keyfile", "console-passphrase", "luks-passphrase", "zfs-passphrase", "recovery-key"):
-        src = os.path.join(a.guest_dir, n)
-        if os.path.isfile(src):
-            passfile = f"{w}/disk-passphrase"
-            with open(src, "rb") as f, open(passfile, "wb") as out:
-                out.write(f.read().rstrip(b"\n"))
-            os.chmod(passfile, 0o600)
-            break
+    pw = guest_passphrase(a.guest_dir)
+    if pw is not None:
+        passfile = f"{w}/disk-passphrase"
+        with open(passfile, "wb") as out:
+            out.write(pw)
+        os.chmod(passfile, 0o600)
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
     mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
@@ -1126,7 +1170,8 @@ def main():
         return vm, True
 
     print("== source: the running guest", flush=True)
-    vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed)
+    # --adopted: the drive opens it, nothing typed (checked below: UNLOCK=drive).
+    vm = boot("source", [internal_disk(internal, True), usb_drive], a.luks_typed and not a.adopted)
     root = Ssh(key, a.port, "root")
     if not root.up(vm.proc):
         vm.stop()
@@ -1177,8 +1222,9 @@ def main():
                                 stdin=pw)
         check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
     _, luks_before = root.run(LUKS_FILES, 60)
-    rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
+    rc, adopt_out = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
     check(rc == 0, "bs1-adopt passes")
+    _, luks_after_first = root.run(LUKS_FILES, 60)
     check(host_key_is_pinned(), "the installed system presents the fixed host key")
     root = Ssh(client, a.port, "root")
     check(root.run("true", 30)[0] == 0, "the BackShot1 key logs in as root")
@@ -1200,6 +1246,22 @@ def main():
                             conf, "root@127.0.0.1:/run/bs1-check/"], check=True)
             return sh.show("bash /run/bs1-check/bs1-verify --unlock", 120)
         return sh.show(f"{mount_drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --unlock", 120)
+
+    if a.adopted and passfile:
+        # Adopted before this run (kdelinux-bootstrap-qemu.sh, on V1, before
+        # the update): this boot's /etc (V2's layer, there by the update)
+        # has the record, the ESP the addon, so the bs1-adopt above was a
+        # second one, and the drive opened this boot.
+        print("== adopted before: this run's bs1-adopt was a second one", flush=True)
+        unchanged = "unchanged; the initramfs isn't remade" in adopt_out or (family == "U" and U_UNCHANGED in adopt_out)
+        check(family in DRIVE_FAMILIES and unchanged and luks_after_first == luks_before,
+              f"bs1-adopt found the guest adopted (family {family or 'none'}) and changed no LUKS file")
+        if luks_after_first != luks_before:
+            print(f"  before:\n{luks_before}\n  after:\n{luks_after_first}", flush=True)
+        rc, out = unlock(root)
+        check(rc == 0 and "UNLOCK=drive" in out, "the source's boot, nothing typed: bs1-verify --unlock says UNLOCK=drive")
+        if fails:
+            return failed(vm)
 
     if family in DRIVE_FAMILIES:
         print("== LUKS (a): bs1-adopt again changes nothing", flush=True)

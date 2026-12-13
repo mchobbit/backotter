@@ -1,16 +1,29 @@
 #!/usr/bin/env bash
 # Rehearse kdelinux-bootstrap.sh, and BackShot1 on what it makes, end to end
 # in QEMU, as the A100 will run them (docs/design/kde-linux.md, "BackShot1",
-# K10): the rescue stick installs KDE Linux V1 onto a blank NVMe disk with
-# the A100's serial, the disk alone boots and is brought to two versions by
-# testvm/kdelinux/steps.sh (V2 by systemd-sysupdate from the pinned set),
-# each version boots, and then bs1-qemu.py runs BackShot1 on that disk:
-# adopt (family U: the drive's key by the global addon), the boots with and
-# without the drive, the backup, the restore, bs1-verify, and the restored
-# older version by bootctl set-oneshot, then the default again.  On a KVM
-# host with OVMF:
+# K10, and its A100 runbook): the rescue stick installs KDE Linux V1 onto a
+# blank NVMe disk with the A100's serial; V1's first boot (the passphrase
+# typed: the only typed boot), testvm/kdelinux/steps.sh, then BackShot1's
+# stage and bs1-adopt (family U: the drive's key by the global addon); then,
+# nothing typed, V2 by systemd-sysupdate from the pinned set, each version
+# booted; then bs1-qemu.py runs BackShot1 on that disk: a second adopt that
+# changes nothing, the boots with and without the drive, the backup (to a
+# throwaway REST server here, as the A100's goes to Bigfoot's), the restore,
+# bs1-verify, and the restored older version by bootctl set-oneshot, then the
+# default again.  On a KVM host with OVMF:
 #
-#   kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]
+#   REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]
+#
+# REST_SERVER (required, so that leaving it out is never a silent drive
+# repository): restic's rest-server binary (Bigfoot runs Debian's
+# restic-rest-server 0.13.0; upstream calls it rest-server), started here on
+# 127.0.0.1 at a free port with --private-repos, its data in DISK_DIR's
+# rest/, a fresh bcrypt login for user bs1 (WORK_DIR/keys/rest-password,
+# rest.htpasswd: python3's bcrypt), and stopped by its PID; the guests reach
+# it through slirp as rest:http://bs1@10.0.2.2:PORT/bs1, bs1-qemu.py's
+# --rest-repo, with --rest-password the fresh one (never Bigfoot's store,
+# never ~/.ssh/backshot1/rest-password).  none: the repository on
+# bs1-qemu.py's drive, as before 2026-12-13.
 #
 # TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
 # written); SET_DIR the mirror of the two pinned builds' sysupdate sets
@@ -23,14 +36,20 @@
 # sendkey types as themselves; no final newline, as BackShot1 keeps it),
 # typed on the keyboard through QEMU's monitor at Plymouth's prompt
 # (omarchy/type-luks-passphrase.py, blind, more than once: K5 found the
-# prompt on the screen only), as a person types it on the A100.
+# prompt on the screen only), as a person types it on the A100, at V1's
+# first boot alone: every later boot starts no typer, so one that asked
+# would never answer SSH, and each must say UNLOCK=drive (bs1-verify
+# --unlock: its journal shows the drive's key opened the root).
 #
 # Everything is written in WORK_DIR: the stick's copy (stick/add-ssh-key.sh
 # adds a fresh key and the fixed host key), a 64 GiB NVMe disk with the
-# A100's serial S7XMNF0Y787118, a USB drive (ext4, label BKOKDLDRIVE) laid
-# out as mybig512 (backshot1/kdelinux/: the bootstrap, install.sh, pins.sh,
-# steps.sh; backshot1/keys/; iso/kdelinux/sysupdate/: SHA256SUMS and its
-# .gpg), V1's erofs as a read-only virtio disk (serial BKOKDLV1: the drive
+# A100's serial S7XMNF0Y787118, a USB drive (ext4, label BKOBACKUPA: the
+# label of bs1-qemu.py's drive, which family U's addon names, so that
+# drive opens the root later as this one does) laid out as the A100's
+# partition 4 bs1-a100 (backshot1/kdelinux/: the bootstrap, install.sh,
+# pins.sh, steps.sh; backshot1/keys/; iso/kdelinux/sysupdate/: SHA256SUMS
+# and its .gpg) and attached at every boot, as the A100's stick stays in;
+# V1's erofs as a read-only virtio disk (serial BKOKDLV1: the drive
 # needn't hold 8 GB; the bootstrap's --image), two 64 MiB scratch disks
 # sharing the serial BKODUPSERIAL, OVMF's variables, keys, console logs
 # (the installed system gets a console=ttyS0 addon: --serial-console; the
@@ -51,29 +70,45 @@
 #            host key, the boot up (running or degraded), IMAGE_VERSION V1,
 #            /usr V1's image file, root on LUKS2 opened as root (--luks);
 #            steps.sh first-boot --keep-target (graphical stays), user-files,
-#            transfers; 30 s on, V1's UKI blessed (no counter)
-#   update   V1 again: steps.sh update from SET_DIR's V2 files, served on the
-#            host (10.0.2.2) as make-kdelinux.sh does: V2's UKI and image
-#            file there
-#   v2       the default: V2, its first boot; steps.sh version, user-files,
+#            transfers; 30 s on, V1's UKI blessed (no counter); then
+#            "backshot1 stage"'s files put on the drive mounted on V1 (its
+#            scripts, bs1.conf, TOOLS_DIR's two, keys/, and with a REST
+#            server BACKUP_REPO and keys/rest-password; the tools run) and
+#            "backshot1 adopt"'s bs1-adopt from it: it passes, --luks: family
+#            U recorded and the addon on the ESP; adopt's files (/etc/
+#            backshot1, the sleep and sshd drop-ins, the host key, the host
+#            name, the ESP's addons) by SHA-256 in adopt-files.txt
+#   update   V1 again, nothing typed (so every boot after): UNLOCK=drive
+#            (--luks), adopt's files as adopt left them; steps.sh update
+#            from SET_DIR's V2 files, served on the host (10.0.2.2) as
+#            make-kdelinux.sh does: V2's UKI and image file there
+#   v2       the default: V2, its first boot; UNLOCK=drive, and adopt's files
+#            the same in V2's own /etc layer, carried from V1's by the
+#            update, with no second adopt; steps.sh version, user-files,
 #            then oneshot V1; V2 blessed 30 s on
-#   v1       V1, by the one-shot: its own /etc (bko-version V1); user-files
-#   v2again  V2, the default again: bko-version V2; the layout (two image
-#            files and UKIs, uncounted; etc_V1 and etc_V2 mstacks; tester's
-#            home a subvolume with snapper's snapshot 1; simple quotas; no
-#            one-shot left); --luks: the passphrase in no file of /etc, /root,
-#            /var/log or /boot
+#   v1       V1, by the one-shot: UNLOCK=drive, adopt's files; its own /etc
+#            (bko-version V1); user-files
+#   v2again  V2, the default again: UNLOCK=drive, adopt's files; bko-version
+#            V2; the layout (two image files and UKIs, uncounted; etc_V1 and
+#            etc_V2 mstacks; tester's home a subvolume with snapper's
+#            snapshot 1; simple quotas; no one-shot left); --luks: the
+#            passphrase in no file of /etc, /root, /var/log or /boot
 #   bs1      the disk as a guest dir (WORK_DIR/guest: the disk, root's key,
 #            the NVRAM with bootctl's entry, --uefi --no-secure-boot, the
-#            passphrase as luks-passphrase) for bs1-qemu.py (--luks:
-#            --luks-typed --luks-monitor, typed at TYPE_AT's seconds),
-#            whose own checks must PASS
+#            passphrase as luks-passphrase) for bs1-qemu.py --adopted (its
+#            drive starts with keys/disk-passphrase, its source boots with
+#            nothing typed and says UNLOCK=drive, its first bs1-adopt must
+#            change no LUKS file; --luks: --luks-typed --luks-monitor, typed
+#            at TYPE_AT's seconds, for the boot without the drive), with
+#            --rest-repo and --rest-password (REST_SERVER), whose own checks
+#            must PASS
 #
-# DISK_DIR=DIR (the run's own) puts the NVMe disk's image and bs1-qemu.py's
-# work (its overlay of the disk, which the restore fills, and its drive with
-# the repository) in DIR instead: a cool disk.  PORT (default 3031; bs1-qemu.py
-# takes PORT+1; no other rehearsal takes either) must be free on 127.0.0.1.
-# ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't ../../stick's.
+# DISK_DIR=DIR (the run's own) puts the NVMe disk's image, the REST server's
+# data and bs1-qemu.py's work (its overlay of the disk, which the restore
+# fills, and its drive) in DIR instead: a cool disk.  PORT (default 3031;
+# bs1-qemu.py takes PORT+1; no other rehearsal takes either) must be free on
+# 127.0.0.1.  ADD_SSH_KEY=FILE is stick/add-ssh-key.sh, where it isn't
+# ../../stick's.
 #
 # Run it under `cmp-run.sh --reserve 8 10` with WEAR_TAG=kdelinux:rehearse,
 # WORK_DIR /mnt/bko-ram/kde-wt and DISK_DIR=/bkoscratch/kde-wt (never
@@ -81,22 +116,25 @@
 # (rsync'd there: never sync-hosts), on a host that has SET_DIR (Chopin) and
 # that `testvm/pick-host --reserve 8 10` gives, e.g.:
 #   cd /mnt/bko-ram && WEAR_TAG=kdelinux:rehearse DISK_DIR=/bkoscratch/kde-wt \
+#     REST_SERVER=$HOME/backotter-work/kde-wt/tools/rest-server \
 #     ~/backotter-work/cmp-run.sh --reserve 8 10 \
 #     $HOME/backotter-work/kde-wt/testvm/realworld/kdelinux-bootstrap-qemu.sh --luks \
 #     "$(ls -t $HOME/backotter-work/images/linux/test/*.img | head -n 1)" \
 #     /bkoscratch/rebuild-inputs/kdelinux/sysupdate $HOME/backotter-work/kde-wt/tools \
 #     /mnt/bko-ram/kde-wt
-# (TOOLS_DIR: bko-holt and rustic-bko, copied there by hand.)  Estimates:
-# memory, QEMU's 6 GiB and its overhead; in WORK_DIR the stick's copy and
-# overlay (a few GiB), the logs; in DISK_DIR ~20 GB of disk (two versions,
-# encrypted: no sparse blocks), and bs1/'s ~20 GB overlay, ~10 GB drive and
-# the stick's copy.  This script can't tell whether it runs under a
-# reservation.  The update reads ~8 GB from SET_DIR.
+# (TOOLS_DIR: bko-holt and rustic-bko, and rest-server (amd64), copied there
+# by hand.)  Estimates: memory, QEMU's 6 GiB and its overhead; in WORK_DIR
+# the stick's copy and overlay (a few GiB), the logs; in DISK_DIR ~20 GB of
+# disk (two versions, encrypted: no sparse blocks), the REST server's
+# repository (~10 GB: what the drive held before) and bs1/'s ~20 GB overlay,
+# its drive and the stick's copy.  This script can't tell whether it runs
+# under a reservation.  The update reads ~8 GB from SET_DIR.
 #
 # Prints PASS and exits 0 if all of that held, after deleting the bulk (the
-# stick's copies, the drives, the NVMe disk; bs1-qemu.py --discard-on-pass
-# its own); logs and keys stay.  On a failure all of it stays: move
-# WORK_DIR to /bkoscratch/kde-wt (DISK_DIR is there already).
+# stick's copies, the drives, the NVMe disk, the REST server's data;
+# bs1-qemu.py --discard-on-pass its own); logs and keys stay.  On a failure
+# all of it stays: move WORK_DIR to /bkoscratch/kde-wt (DISK_DIR is there
+# already).
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
@@ -110,11 +148,21 @@ PORT=${5:-3031}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KDL=$HERE/../kdelinux
 OVMF=/usr/share/OVMF
-SERIAL=S7XMNF0Y787118 LABEL=BKOKDLDRIVE HOST=kdltest DUP=BKODUPSERIAL
+# LABEL: bs1-qemu.py's drive's (its LABEL), which the addon adopt writes
+# here names: that drive must open the root as this one does.
+SERIAL=S7XMNF0Y787118 LABEL=BKOBACKUPA HOST=kdltest DUP=BKODUPSERIAL
 MEMORY=6144
 # Typed at Plymouth's prompt, blind: after systemd-boot's menu (its keys are
 # hot keys there), then again for a slow boot (seconds after power-on).
+# Only until adopt: ADOPTED=yes boots start no typer.
 TYPE_AT=(30 50 75 105 140 180 230)
+ADOPTED=no
+# The files bs1-adopt writes, which a later boot must have as it left them
+# (V2's /etc layer is started from V1's by the update): a line each, by
+# SHA-256.  Its own files alone, not the image's (V2's may differ from V1's
+# in /etc's lower layer).  ls first: the ESP is gpt-auto's automount at /boot.
+ADOPT_FILES='ls /boot/loader >/dev/null 2>&1; find /etc/backshot1 /etc/systemd/sleep.conf.d/90-backshot1.conf /etc/ssh/sshd_config.d/00-backshot1.conf /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub /etc/hostname /boot/loader/addons -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do echo "$f $(sha256sum <"$f" | cut -c1-16)"; done'
+BS=$HERE/backshot1
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "kdelinux-bootstrap-qemu: $*" >&2; exit 1; }
@@ -134,6 +182,15 @@ done
 [[ $(sha256sum <"$SET/kde-linux_${V2}_root-x86-64.caibx" | cut -d' ' -f1) == "${PIN[kde-linux_${V2}_root-x86-64.caibx]}" ]] ||
     die "kde-linux_${V2}_root-x86-64.caibx's SHA-256 isn't the pinned one"
 for c in qemu-system-x86_64 qemu-img ssh-keygen openssl sfdisk mkfs.ext4 python3; do command -v $c >/dev/null || die "no $c"; done
+REST_SERVER=${REST_SERVER:-}
+case $REST_SERVER in
+'') die "REST_SERVER=FILE (restic's rest-server, for a throwaway network repository as the A100's) or REST_SERVER=none (the repository on bs1-qemu.py's drive)" ;;
+none) REST_SERVER= ;;
+*) if [[ ! -x $REST_SERVER ]] || ! "$REST_SERVER" --version >/dev/null 2>&1; then
+       die "REST_SERVER $REST_SERVER doesn't run here (restic's rest-server, built for this host)"
+   fi
+   python3 -c 'import bcrypt' 2>/dev/null || die "no python3 bcrypt module, for the REST server's htpasswd" ;;
+esac
 
 K=$W/keys
 rm -rf "$K"; mkdir -m 700 "$K"
@@ -163,7 +220,8 @@ cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
 for n in 1 2; do rm -f "$W/dup$n.raw"; truncate -s 64M "$W/dup$n.raw"; done
 dup_sums() { sha256sum "$W/dup1.raw" "$W/dup2.raw" | cut -d' ' -f1 | paste -sd ' ' -; }
 dups_before=$(dup_sums)
-# The drive: one ext4 partition laid out as mybig512.
+# The drive: one ext4 partition laid out as the A100's bs1-a100 is by hand
+# before its bootstrap (docs/design/kde-linux.md, "The A100 runbook").
 rm -rf "$W/drive.d" "$W/drive.raw"
 mkdir -p "$W/drive.d/backshot1/kdelinux" "$W/drive.d/backshot1/keys" "$W/drive.d/iso/kdelinux/sysupdate"
 cp "$HERE/kdelinux-bootstrap.sh" "$KDL/install.sh" "$KDL/pins.sh" "$KDL/steps.sh" "$W/drive.d/backshot1/kdelinux/"
@@ -201,7 +259,7 @@ port_free() {
 }
 port_free "$((PORT + 1))" || die "127.0.0.1:$((PORT + 1)) (bs1-qemu.py's) is taken: give another PORT"
 
-qemu_pid="" typer_pid="" http_pid=""
+qemu_pid="" typer_pid="" http_pid="" rest_pid=""
 vm() {      # vm NAME [rescue]: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
     if [[ ${2:-} == rescue ]]; then
@@ -210,6 +268,10 @@ vm() {      # vm NAME [rescue]: starts QEMU in the background
             -drive "if=none,id=v1,format=raw,readonly=on,file=$SET/kde-linux_${V1}_root-x86-64.erofs" -device "virtio-blk-pci,drive=v1,serial=BKOKDLV1"
             -drive "if=none,id=dup1,format=raw,file=$W/dup1.raw" -device "virtio-blk-pci,drive=dup1,serial=$DUP"
             -drive "if=none,id=dup2,format=raw,file=$W/dup2.raw" -device "virtio-blk-pci,drive=dup2,serial=$DUP")
+    else
+        # The installed disk's boots: the drive too, as the A100's stick
+        # (its partition 4) stays in; boot order by NVRAM alone.
+        d+=(-drive "if=none,id=drive,format=raw,file=$W/drive.raw" -device "usb-storage,bus=usb.0,drive=drive,serial=$LABEL")
     fi
     # SO_REUSEADDR: the last boot's TIME_WAIT sockets on the port (its ssh
     # sessions through the forward) are no conflict; a listener (another
@@ -251,20 +313,63 @@ vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only
     echo "  (QEMU didn't power off in 180 s: killed)"
     vm_kill
 }
-trap 'typer_stop; [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true; [[ -z $http_pid ]] || kill "$http_pid" 2>/dev/null || true' EXIT
+trap 'typer_stop; [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || true; [[ -z $http_pid ]] || kill "$http_pid" 2>/dev/null || true; [[ -z $rest_pid ]] || kill "$rest_pid" 2>/dev/null || true' EXIT
 
-# disk_boot NAME: the installed disk alone from NVRAM, the passphrase typed
-# (--luks); false if root's SSH never answers (its QEMU killed).
+# rest_code URL [PASSWORD_FILE]: the HTTP status of a HEAD of URL, with user
+# bs1's login from the file (read inside Python, never an argument); 0 if
+# nothing answers.
+rest_code() {
+    python3 - "$@" <<'PY'
+import base64, sys, urllib.error, urllib.request
+req = urllib.request.Request(sys.argv[1], method="HEAD")
+if len(sys.argv) > 2:
+    with open(sys.argv[2], "rb") as f:
+        req.add_header("Authorization", "Basic " + base64.b64encode(b"bs1:" + f.read()).decode())
+try:
+    urllib.request.urlopen(req, timeout=5)
+    print(200)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print(0)
+PY
+}
+
+# The throwaway REST server (REST_SERVER): a fresh login, its data in
+# DISK_DIR's rest/, on 127.0.0.1 (the guests' 10.0.2.2).
+REST_URL=""
+if [[ -n $REST_SERVER ]]; then
+    (umask 077; openssl rand -hex 24 | tr -d '\n' >"$K/rest-password")
+    (umask 077; python3 -c 'import bcrypt, sys; print("bs1:" + bcrypt.hashpw(open(sys.argv[1], "rb").read(), bcrypt.gensalt()).decode())' \
+        "$K/rest-password" >"$K/rest.htpasswd")
+    rport=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    rm -rf "$D/rest"; mkdir -p "$D/rest"
+    "$REST_SERVER" --listen "127.0.0.1:$rport" --path "$D/rest" --private-repos --htpasswd-file "$K/rest.htpasswd" \
+        --log "$W/rest-access.log" >"$W/rest-server.log" 2>&1 &
+    rest_pid=$!
+    for _ in $(seq 30); do [[ $(rest_code "http://127.0.0.1:$rport/") == 0 ]] || break; sleep 1; done
+    # 404: the login is taken and there is no repository yet; 401 without it.
+    check "the throwaway REST server ($REST_SERVER, 127.0.0.1:$rport) takes bs1's login and refuses none" \
+        test "$(rest_code "http://127.0.0.1:$rport/bs1/probe/config" "$K/rest-password") $(rest_code "http://127.0.0.1:$rport/bs1/probe/config")" = "404 401"
+    ((${#fails[@]} == 0)) || die "the REST server isn't right (rest-server.log)"
+    REST_URL=rest:http://bs1@10.0.2.2:$rport/bs1
+fi
+
+# disk_boot NAME: the installed disk from NVRAM, with the drive; the
+# passphrase typed (--luks) until adopt, never after (ADOPTED=yes: then a
+# boot that asked would never answer); false if root's SSH never answers
+# (its QEMU killed).
 disk_boot() {
-    local t0=$SECONDS
+    local t0=$SECONDS how="nothing typed"
     vm "$1"
-    if [[ $LUKS == yes ]]; then
+    if [[ $LUKS == yes && $ADOPTED == no ]]; then
         python3 "$HERE/../omarchy/type-luks-passphrase.py" "$W/monitor-$1.sock" "$PASS" "${TYPE_AT[@]}" >"$W/typer-$1.log" 2>&1 &
         typer_pid=$!
+        how="the passphrase typed"
     fi
     if wait_ssh root 600; then
         typer_stop
-        echo "  ok    $1: root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
+        echo "  ok    $1: root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on ($how)"
         return 0
     fi
     echo "  FAIL  $1: the installed disk never answered on SSH (console-$1.log)"
@@ -291,6 +396,56 @@ booted() {
         check "$n: / is on LUKS2 opened as root, on nvme0n1p2" on root 'cryptsetup status root | grep -qE "^ *type: +LUKS2$" &&
             cryptsetup status root | grep -qE "^ *device: +/dev/nvme0n1p2$"'
     fi
+}
+
+# stage_adopt: right after V1's first boot, what the A100's run does then
+# (docs/design/kde-linux.md, "The A100 runbook"): "backshot1 stage TOOLS_DIR"
+# (the same files, by scp, onto the drive mounted on the installed system),
+# then "backshot1 adopt" (sh bs1-adopt from the drive).  adopt.log; the
+# drive unmounted after.
+stage_adopt() {
+    local bs=$B/backshot1 conf=$W/bs1.conf rc=0
+    { echo "SOURCE_HOST=$HOST"; echo "INTERNAL_SERIAL=$SERIAL"; echo "BACKUP_LABEL=$LABEL"; echo "BACKUP_FSTYPE=ext4"
+      [[ -z $REST_URL ]] || echo "BACKUP_REPO=$REST_URL"; } >"$conf"
+    on root "mkdir -p $B && mount -t ext4 LABEL=$LABEL $B && mkdir -p $bs/bin $bs/runs $bs/keys && chmod 700 $bs/keys" &&
+        scp "${SCP_OPTS[@]}" "$BS"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} \
+            "$BS/bs1-rustic" "$HERE/../ostree_paths.py" "$HERE/../holttest1d/judge.py" root@127.0.0.1:$bs/ &&
+        scp "${SCP_OPTS[@]}" "$conf" root@127.0.0.1:$bs/bs1.conf &&
+        scp "${SCP_OPTS[@]}" "$TOOLS/bko-holt" "$TOOLS/rustic-bko" root@127.0.0.1:$bs/bin/ &&
+        scp "${SCP_OPTS[@]}" "$K/authorized_keys" "$K/ssh_host_ed25519_key" "$K/ssh_host_ed25519_key.pub" root@127.0.0.1:$bs/keys/ &&
+        { [[ -z $REST_URL ]] || on_t 60 root "umask 077 && cat >$bs/keys/rest-password && chmod 600 $bs/keys/rest-password" <"$K/rest-password"; } &&
+        on root "chmod 755 $bs/bs1-* $bs/bin/* && chmod 600 $bs/keys/ssh_host_ed25519_key && { [ ! -e $bs/keys/disk-passphrase ] || chmod 600 $bs/keys/disk-passphrase; } &&
+                 $bs/bin/bko-holt --version && $bs/bin/rustic-bko --version" >"$W/stage.log" 2>&1 || rc=$?
+    check "staged on the drive as backshot1 stage does, and the tools run on V1 (stage.log)" test "$rc" = 0
+    ((rc == 0)) || return 1
+    on_t 1800 root "sh $bs/bs1-adopt" </dev/null >"$W/adopt.log" 2>&1 && rc=0 || rc=$?
+    check "bs1-adopt passes on V1 (adopt.log)" test "$rc" = 0
+    if [[ $LUKS == yes ]]; then
+        check "family U is recorded, and the addon is on the ESP" on root '. /etc/backshot1/luks-unlock && test "$family" = U &&
+            { ls /boot/loader >/dev/null 2>&1; test -s /boot/loader/addons/bs1-luks.addon.efi; }'
+    fi
+    on root "$ADOPT_FILES" >"$W/adopt-files.txt" 2>&1 || true
+    check "adopt's files are listed (adopt-files.txt), its sleep drop-in among them" \
+        grep -q "^/etc/systemd/sleep.conf.d/90-backshot1.conf " "$W/adopt-files.txt"
+    [[ $LUKS == no ]] || check "adopt's files have its LUKS record and the addon" \
+        sh -c 'grep -q "^/etc/backshot1/luks-unlock " "$1" && grep -q "^/boot/loader/addons/bs1-luks.addon.efi " "$1"' _ "$W/adopt-files.txt"
+    on root "umount $B" || true
+}
+
+# adopted NAME V: a boot after adopt, nothing typed (disk_boot started no
+# typer): --luks, bs1-verify --unlock from the drive says UNLOCK=drive (this
+# boot's journal: the drive's key opened the root, one cryptsetup unit);
+# and adopt's files are as adopt left them on V1, in V's own /etc layer.
+adopted() {
+    local n=$1 v=$2
+    if [[ $LUKS == yes ]]; then
+        on_t 300 root "mkdir -p $B && mount -t ext4 LABEL=$LABEL $B && bash $B/backshot1/bs1-verify --unlock; rc=\$?; umount $B; exit \$rc" \
+            </dev/null >"$W/$n-unlock.txt" 2>&1 || true
+        check "$n: nothing typed, and the drive's key opened the root: $(grep -m1 '^UNLOCK=' "$W/$n-unlock.txt" || echo "no UNLOCK= ($n-unlock.txt)")" \
+            grep -qx UNLOCK=drive "$W/$n-unlock.txt"
+    fi
+    on root "$ADOPT_FILES" >"$W/$n-adopt-files.txt" 2>&1 || true
+    check "$n: adopt's files in $v's /etc and the ESP are as adopt left them on V1 (no second adopt)" cmp -s "$W/adopt-files.txt" "$W/$n-adopt-files.txt"
 }
 
 echo "== rescue: the stick, a blank $SERIAL, the drive, V1's erofs, two disks sharing $DUP"
@@ -368,7 +523,14 @@ if ((${#fails[@]} == 0)) && disk_boot first; then
     check "tester's home is a subvolume with snapper's snapshot 1" on root 'btrfs subvolume show /home/tester >/dev/null && test -d /home/tester/.snapshots/1/snapshot'
     sleep 30
     check "V1's UKI is blessed (no counter left)" on root "ls /boot/EFI/Linux/kde-linux_$V1.efi"
+    # The A100's order: BackShot1's stage and adopt now, so the first boot
+    # is the only one anyone types at.
+    if ((${#fails[@]} == 0)); then
+        echo "== adopt: backshot1 stage and adopt on V1, after its first boot"
+        stage_adopt || true
+    fi
     vm_off root 'systemctl poweroff'
+    ((${#fails[@]})) || ADOPTED=yes
 fi
 
 if ((${#fails[@]} == 0)); then
@@ -382,6 +544,7 @@ if ((${#fails[@]} == 0)); then
     http_pid=$!
     echo "== update: V2 ($V2) by systemd-sysupdate from the mirror at 10.0.2.2:$hport (update.log)"
     if disk_boot update; then
+        adopted update "$V1"
         t1=$SECONDS
         STEPS_TIMEOUT=3600 steps update "http://10.0.2.2:$hport/" >"$W/update.log" 2>&1 && rc=0 || rc=$?
         echo "  steps.sh update: exit $rc after $((SECONDS - t1)) s"
@@ -394,6 +557,7 @@ fi
 
 if ((${#fails[@]} == 0)) && disk_boot v2; then
     booted v2 "$V2"
+    adopted v2 "$V2"
     { steps version "$V2" && steps user-files "$V2"; } >"$W/steps-v2.log" 2>&1 && rc=0 || rc=$?
     check "steps.sh version and user-files on V2" test "$rc" = 0
     sleep 30
@@ -405,6 +569,7 @@ fi
 
 if ((${#fails[@]} == 0)) && disk_boot v1; then
     booted v1 "$V1"
+    adopted v1 "$V1"
     check "V1's own /etc: bko-version $V1" test "$(on root cat /etc/bko-version)" = "$V1"
     steps user-files "$V1" >"$W/steps-v1.log" 2>&1 && rc=0 || rc=$?
     check "steps.sh user-files on V1" test "$rc" = 0
@@ -413,6 +578,7 @@ fi
 
 if ((${#fails[@]} == 0)) && disk_boot v2again; then
     booted v2again "$V2"
+    adopted v2again "$V2"
     check "V2's own /etc: bko-version $V2" test "$(on root cat /etc/bko-version)" = "$V2"
     on root "set -x; ls -la /system /system/etc.mstack.v /boot/EFI/Linux; btrfs subvolume list -p /system; cat /sys/fs/btrfs/\$(findmnt -no UUID /system)/qgroups/mode
              bootctl status 2>/dev/null | grep -iE 'one.?shot|Default Entry'; ls -la /home/tester/bko-files; cat /etc/bko-changes" >"$W/layout.txt" 2>&1 || true
@@ -441,11 +607,14 @@ if ((${#fails[@]} == 0)); then
     cp "$K/id_ed25519" "$G/id_ed25519"
     cp "$W/vars.fd" "$G/uefi-vars.fd"
     echo "--uefi --no-secure-boot --memory $MEMORY" >"$G/vm-run-options"
-    bs1_opts=(--port "$((PORT + 1))" --discard-on-pass)
+    # --adopted: adopted on V1 above; its first adopt is a second one.
+    bs1_opts=(--port "$((PORT + 1))" --discard-on-pass --adopted)
     if [[ $LUKS == yes ]]; then
         (umask 077; cp "$PASS" "$G/luks-passphrase")
+        # Typed only at the boot without the drive, (c).
         bs1_opts+=(--luks-typed --luks-monitor --luks-type-at "${TYPE_AT[*]}")
     fi
+    [[ -z $REST_URL ]] || bs1_opts+=(--rest-repo "$REST_URL" --rest-password "$K/rest-password")
     BS1_W=${DISK_DIR:+$D/bs1}
     BS1_W=${BS1_W:-$W/bs1}
     set +e
@@ -457,6 +626,8 @@ if ((${#fails[@]} == 0)); then
     rm -f "$G/luks-passphrase"
 fi
 
+if [[ -n $rest_pid ]]; then kill "$rest_pid" 2>/dev/null || true; wait "$rest_pid" 2>/dev/null || true; rest_pid=; fi
 if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
 rm -f "$W/stick.img" "$W/stick.qcow2" "$W/drive.raw" "$W/dup1.raw" "$W/dup2.raw" "$INTERNAL"
+[[ -z $REST_URL ]] || rm -rf "$D/rest"
 echo PASS

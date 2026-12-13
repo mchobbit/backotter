@@ -1,7 +1,7 @@
 # TUXEDO OS on the Thinkpad (A100): bootstrap, then BackShot1
 
 Status 2026-12-12: QEMU rehearsal PASS; bko-holt support written and reviewed;
-HoltTest1 tux1 PASS on Cinqcent (fsmeta/judge awaiting the user's approval);
+HoltTest1 tux1 PASS on Cinqcent, restore output approved by the user (2026-12-13);
 the A100 not touched.
 The installer's layout was read from the ISO (section "Layout");
 `testvm/realworld/tuxedo-bootstrap.sh`, `tuxedo-bootstrap-qemu.sh` and
@@ -682,8 +682,8 @@ order:
      the initrd rebuilt, var/log/bko-holt, var/tmp);
    - judge (dumps): 0 differences, 12 ignored of 782 fields (initrd size,
      mkfs/VG creation times, usage, the VG's seqno and host, dump time).
-   Waiting for the user's approval of `report.txt`, `logs/fsjudge.txt` and
-   `logs/judge.txt`.
+   Approved by the user 2026-12-13 (`report.txt`, `logs/fsjudge.txt`,
+   `logs/judge.txt`). Done.
 6. The A100 run (BackShot1), only after the user says so, on the disk
    serial the user confirms.
 7. The row in `docs/design/bs1-all.md`, a memory note, "ready to merge".

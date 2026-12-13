@@ -155,6 +155,13 @@ UEFI.add("kdelinux")
 NEW_GUESTS.add("kdelinux")
 PM["sysupdate"] = "kdelinux"
 PM_OF["kdelinux"] = "sysupdate"
+# gentoo-btrfs (2026-12-13, docs/design/gentoo-finish.md GF4): GuestTest2's and a HoltTest2 source
+# (family G), UEFI, held until built; SticTest2's check comes with its stictest1 directory.
+GUESTS.append("gentoo-btrfs")
+UEFI.add("gentoo-btrfs")
+NEW_GUESTS.add("gentoo-btrfs")
+PM["portage"] += " gentoo-btrfs"
+PM_OF["gentoo-btrfs"] = "portage"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

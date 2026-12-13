@@ -277,7 +277,7 @@ step() {   # STEP HOURS
 
 if ! done_ built; then
     boot build --cpus "$BUILD_CPUS" --memory "$BUILD_MEMORY" --disk "$SCRATCH"
-    gsh 'uname -a; midnightbsd-version -kru; df -h /' | tee -a logs/before.txt || true
+    gsh 'uname -a; midnightbsd-version -ku; df -h /' | tee -a logs/before.txt || true
     if ! done_ prep; then
         begin prep
         # The second disk must be the empty build disk, or one this script
@@ -321,7 +321,7 @@ mkdir /usr/obj/bko'
         reboot_guest; mount_build_disk
     fi
     if ! done_ finish; then step finish 2; mark finish; fi
-    gsh 'uname -a; midnightbsd-version -kru' | tee -a logs/after-build.txt || true
+    gsh 'uname -a; midnightbsd-version -ku' | tee -a logs/after-build.txt || true
     collect_logs
     gsh 'umount /usr/obj && umount /usr/src'
     poweroff_guest
@@ -332,12 +332,13 @@ fi
 if ! done_ checked; then
     begin check
     boot check
-    out=$(gsh 'uname -r; midnightbsd-version -k; midnightbsd-version -r; midnightbsd-version -u; uname -v')
+    # (midnightbsd-version has -k and -u, no -r.)
+    out=$(gsh 'uname -r; midnightbsd-version -k; midnightbsd-version -u; uname -v')
     printf '%s\n' "$out" | tee logs/check.txt
     mapfile -t v <<<"$out"
-    [[ ${v[0]} == "$SRC_VERSION" && ${v[1]} == "$SRC_VERSION" && ${v[2]} == "$SRC_VERSION" && ${v[3]} == "$SRC_VERSION" ]] ||
+    [[ ${v[0]} == "$SRC_VERSION" && ${v[1]} == "$SRC_VERSION" && ${v[2]} == "$SRC_VERSION" ]] ||
         die "the upgraded guest doesn't say $SRC_VERSION everywhere (logs/check.txt)"
-    [[ ${v[4]} == *" $vcs "* ]] || echo "src-upgrade: warning: uname -v doesn't name $vcs" >&2
+    [[ ${v[3]} == *" $vcs "* ]] || echo "src-upgrade: warning: uname -v doesn't name $vcs" >&2
     gsh "set -e
 sysrc hostname=$guest_name
 if [ \"\$(df -T / | awk 'NR == 2 { print \$2 }')\" = zfs ]; then zpool trim -w zroot; fi"

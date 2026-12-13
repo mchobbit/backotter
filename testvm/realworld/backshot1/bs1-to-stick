@@ -346,11 +346,20 @@ esp=$(lsblk -lnpo NAME,FSTYPE,LABEL "/dev/$disk" | awk '$2 == "vfat" && $3 == "E
 [[ -n $esp ]] || die "/dev/$disk has no vfat partition labelled ESP"
 part=$(cat "/sys/class/block/${esp##*/}/partition")
 
-tmp=$(mktemp -d)
-mount -o ro "$esp" "$tmp" || die "can't mount $esp"
-found=$(find "$tmp" -maxdepth 3 -iname bootx64.efi | head -n 1)
-umount "$tmp"
-rmdir "$tmp"
+# ZimaOS mounts every USB FAT partition read-write (/media/ESP), and Linux
+# won't mount it read-only beside that: read it there, never unmounted.
+m=$(findmnt -rno TARGET -S "$esp" 2>/dev/null | head -n 1)
+if [[ -n $m ]]; then
+    tmp=$(printf '%b' "$m")
+    say "the stick's ESP ($esp) is mounted at $tmp already: reading it there"
+    found=$(find "$tmp" -maxdepth 3 -iname bootx64.efi | head -n 1)
+else
+    tmp=$(mktemp -d)
+    mount -o ro "$esp" "$tmp" || die "can't mount $esp"
+    found=$(find "$tmp" -maxdepth 3 -iname bootx64.efi | head -n 1)
+    umount "$tmp"
+    rmdir "$tmp"
+fi
 [[ -n $found ]] || die "$esp has no BOOTX64.EFI"
 loader=${found#"$tmp"}
 loader=${loader//\//\\}

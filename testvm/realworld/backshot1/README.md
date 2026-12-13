@@ -1768,7 +1768,8 @@ only sets BootNext, stays unbounded.
    instead. Its record (the `LIVE` lines: the command line, grubenv's keys,
    BootCurrent, sshd, the failed units, `rauc status`) is kept in
    `$STATE/zimaos/live.txt`.
-2. `to-stick --no-drive`.
+2. `to-stick --no-drive`. ZimaOS mounts the stick's FAT partitions
+   read-write (`/media/ESP`, `/media/BACKOTTER`); `bs1-to-stick` reads them there.
 3. `bs1-zimaos backup` on the stick, from the drive, the record on stdin.
    It refuses a record older than 2 h (`BS1_ZIMAOS_LIVE_AGE`). Then it
    refuses any refusal of `dump --disk`, a dump that names the drive,

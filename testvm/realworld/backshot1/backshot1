@@ -2,6 +2,9 @@
 # BackShot1: a bare-metal backup and restore of a testbed, driven over SSH.
 # Run from the controlling machine; README.md has the whole procedure.
 #
+# Usage: backshot1 --on a100|x13|choubox STEP ..., with STEP one of those below.
+# There is no default testbed ("BS1_CONF", below).
+#
 #   backshot1 stage TOOLS_DIR     put the scripts, tools and keys on the backup drive
 #   backshot1 stage --rescue TOOLS_DIR
 #                                 FreeBSD lane: the same, through the stick, before
@@ -21,7 +24,13 @@
 #   backshot1 preflight           check everything phase1 needs; changes nothing
 #   backshot1 phase1 [--detach]   back up the running system; prints RUN=...
 #                                 --detach: apart from the SSH session, polled,
-#                                 past a dropped connection
+#                                 past a dropped connection.  A run whose
+#                                 repository is on the network: then save-run
+#   backshot1 save-run NAME       copy a run's record (its repository's password,
+#                                 layout, baseline, log) to this controller, as
+#                                 phase1 does by itself
+#   backshot1 put-run NAME        put a saved run back on a drive that lacks it
+#                                 (a stick written anew), so it can be restored
 #   backshot1 list                the backups on the drive, and how each last restored
 #   backshot1 to-stick [--no-drive]
 #                                 reboot the machine into the rescue stick, once,
@@ -58,17 +67,27 @@
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
-# BS1_CONF names the testbed: a100 (the default), x13 or choubox, for
-# a100.conf and so on beside this, or a conf's path.  A testbed that isn't
-# ready refuses every step that writes (README.md, "Testbeds").
-# BS1_CONF=a100-bsd.conf is the FreeBSD lane (docs/design/freebsd-bs1.md).
+# --on names the testbed: a100, x13 or choubox, for a100.conf and so on beside
+# this, or a conf's path; BS1_CONF in the environment is the same.  With
+# neither, nothing runs.  A testbed that isn't ready refuses every step that
+# writes (README.md, "Testbeds").
+# --on a100-bsd is the FreeBSD lane (docs/design/freebsd-bs1.md).
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
+usage() { sed -n '3,74p' "$0"; exit 2; }
+if [[ ${1:-} == --on ]]; then
+    [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or choubox"
+    export BS1_CONF=$2    # exported: this script's calls of itself need it
+    shift 2
+fi
+case ${1:-} in ''|-h|--help|help) usage ;; esac
 # The testbed's conf: a name beside this, with or without .conf, or a path.
-conf=${BS1_CONF:-a100.conf}
+# Never a default: a forgotten one would wipe a machine nobody named.
+conf=${BS1_CONF:-}
+[[ -n $conf ]] || die "which testbed? There is no default: --on a100, --on x13 or --on choubox, before the step (or BS1_CONF): nothing done"
 if [[ $conf != */* ]]; then
     if [[ ! -e $here/$conf && -e $here/$conf.conf ]]; then conf=$conf.conf; fi
     conf=$here/$conf
@@ -264,8 +283,10 @@ sleep() { command sleep "$@" 9>&-; }
 # testbed that isn't ready has them; list, plan, preflight and unlock mount
 # the drive, but change nothing a second driver would mind.
 case ${1:-} in
-stage|adopt|tools|format-lane|phase1|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
-    ready_check; take_lock "$@"; find_host ;;
+stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
+    ready_check
+    echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
+    take_lock "$@"; find_host ;;
 list|plan|preflight|unlock) ready_check; find_host ;;
 find-rescue) find_host ;;
 esac
@@ -323,9 +344,118 @@ run_on_drive() {
         on_rescue "mdo sh -c '$cmd'"
         return
     fi
-    if on_host true 2>/dev/null; then on_host "$cmd"; else on_rescue "sudo -n bash -c '$cmd'"; fi
+    if on_host true 2>/dev/null </dev/null; then
+        lane_guard host
+        on_host "$cmd"
+    else
+        lane_guard rescue
+        on_rescue "sudo -n bash -c '$cmd'"
+    fi
+}
+# on_drive CMD: CMD (POSIX sh, no single quote in it) as root where the drive
+# is, the installed system or the stick, $d its mount point.  Standard input is
+# CMD's.
+on_drive() {
+    local cmd="$DRIVE; $STAGED; $1"
+    if on_host true 2>/dev/null </dev/null; then lane_guard host; on_host "$cmd"; return; fi
+    lane_guard rescue
+    if [[ -n $BSD ]]; then on_rescue "mdo sh -c '$cmd'"; else on_rescue "sudo -n bash -c '$cmd'"; fi
 }
 resolve_run() { run_on_drive bs1-list --resolve "$1" || die "can't choose a backup for \"$1\""; }
+
+# The controller's copies of runs/RUN (README.md, "A run's copy on the
+# controller"): a run with a network repository can't be restored without its
+# repo-password, which is otherwise on the stick alone, and a stick written
+# anew has none.  By the machine's serial; 0700, the files 0600.
+SAVED=${BS1_RUNS_DIR:-$HOME/backotter-work/backshot1-runs}/$INTERNAL_SERIAL
+run_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "\"$1\" isn't a run's name"; }
+# saved_check DIR: why DIR's copy wouldn't do for a restore, and false.
+saved_check() {
+    python3 -B -c 'import hashlib, os, sys
+def read(f):
+    try:
+        with open(os.path.join(sys.argv[1], f), "rb") as h:
+            b = h.read()
+    except OSError:
+        b = b""
+    return b or sys.exit("it has no " + f)
+for f in ("repo-password", "repo-url"):
+    read(f)
+if hashlib.sha256(read("layout.json")).hexdigest() != read("PHASE1_OK").decode("ascii", "replace").strip():
+    sys.exit("its layout.json is not the one PHASE1_OK names")' "$1" 2>&1
+}
+# save_run RUN: copy runs/RUN, but its restores and any repository, to
+# SAVED/RUN.  In a subshell: it sets the umask and a trap, and dies.  Over
+# BS1_SAVE_LIMIT MiB (512; the largest by 2026-12-13, Bazzite's, is 328, nearly
+# all manifest.tsv, which verify needs and a restore doesn't), without
+# baseline's files of 1 MiB or more.  No single quote in what goes to on_drive.
+save_run() {
+    local run=$1 limit=${BS1_SAVE_LIMIT:-512} cmd why other st=(0 0)
+    run_name "$run"
+    [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_SAVE_LIMIT is MiB, not \"$limit\""
+    umask 077
+    { mkdir -p "$SAVED" && chmod 700 "$SAVED"; } || die "can't make $SAVED"
+    part=$(mktemp -d "$SAVED/.partial.XXXXXX") || die "can't make a directory in $SAVED"
+    trap '[[ -z $part ]] || rm -rf "$part"' EXIT
+    cmd="cd \"\$d/backshot1/runs/$run\" || exit 1
+        [ -s repo-url ] || exit 95
+        rec() { find . \\( -path ./repo -o -path ./restores -o -path ./rawpart-stage -o -path ./rawvol-stage \\) -prune -o -type f \"\$@\"; }
+        k=\$(rec -exec du -k {} + | { s=0; while read -r n _; do s=\$((s + n)); done; echo \$s; })
+        if [ \"\$k\" -le $((limit * 1024)) ]; then
+            rec -print
+        else
+            echo \"backshot1: the record of $run is \$((k / 1024)) MiB, over BS1_SAVE_LIMIT ($limit): saving it without baseline files of 1 MiB or more\" >&2
+            rec \\( ! -path \"./baseline/*\" -o -size -2048 \\) -print
+        fi | tar -cf - -T -"
+    on_drive "$cmd" </dev/null | tar -xf - -C "$part" || st=("${PIPESTATUS[@]}")
+    if [[ ${st[0]} -eq 95 ]]; then
+        echo "backshot1: $run's repository is on the drive beside its record: no copy made here" >&2
+        return 0
+    fi
+    [[ ${st[0]} -eq 0 && ${st[1]} -eq 0 ]] || die "can't copy $run's record from the drive (exit ${st[0]}, tar here ${st[1]})"
+    why=$(saved_check "$part") || die "the copy of $run's record won't do: $why"
+    { find "$part" -type d -exec chmod 700 {} + && find "$part" -type f -exec chmod 600 {} +; } || die "can't set the modes in $part"
+    if [[ -e $SAVED/$run ]]; then
+        if diff -r "$part" "$SAVED/$run" >/dev/null 2>&1; then
+            echo "backshot1: $run's record is saved already, the same: $SAVED/$run" >&2
+            return 0
+        fi
+        other=$SAVED/$run.differs-$(date -u +%Y%m%d-%H%M%S)
+        mv "$part" "$other" || die "can't name $other"
+        part=
+        die "$SAVED/$run is there already and differs: left as it is, and this copy put in $other"
+    fi
+    mv "$part" "$SAVED/$run" || die "can't name $SAVED/$run"
+    part=
+    echo "backshot1: $run's record (its repository's password, layout, baseline, log) saved in $SAVED/$run" >&2
+}
+# keep_run RUN: save_run after a phase 1 that passed: the backup stands
+# whatever comes of the copy.
+keep_run() {
+    ! ( save_run "$1" ) || return 0
+    cat >&2 <<EOF
+backshot1: ********************************************************************
+backshot1: WARNING: the backup is good, but its record isn't saved here (above).
+backshot1: If its repository is on the network, the password is on the stick
+backshot1: ALONE, and the backup is lost with it.  Do: backshot1 save-run ${1:-RUN}
+backshot1: ********************************************************************
+EOF
+}
+# put_run RUN: SAVED/RUN back on the drive, whole or not at all.
+put_run() {
+    local run=$1 why cmd st=(0 0)
+    run_name "$run"
+    [[ -d $SAVED/$run ]] || die "no $SAVED/$run; saved: $(ls "$SAVED" 2>/dev/null | paste -sd ' ' -)"
+    why=$(saved_check "$SAVED/$run") || die "the copy in $SAVED/$run won't do: $why"
+    cmd="r=\"\$d/backshot1/runs/$run\" t=\"\$d/backshot1/runs/.put.$run\"
+        [ ! -e \"\$r\" ] || exit 98
+        umask 077; rm -rf \"\$t\"
+        mkdir -p \"\$t\" && tar -xof - -C \"\$t\" && [ -s \"\$t/repo-password\" ] && sync && mv \"\$t\" \"\$r\" && sync || { rm -rf \"\$t\"; exit 1; }"
+    COPYFILE_DISABLE=1 tar -cf - -C "$SAVED/$run" . | on_drive "$cmd" || st=("${PIPESTATUS[@]}")
+    [[ ${st[1]} -ne 98 ]] || die "the drive has runs/$run already: nothing done"
+    [[ ${st[0]} -eq 0 && ${st[1]} -eq 0 ]] || die "$run isn't put on the drive (tar here ${st[0]}, the drive's side ${st[1]})"
+    echo "backshot1: $run is on the drive again, from $SAVED/$run" >&2
+}
 
 # The laptop's wired network as ADDRESS/LENGTH: from the installed system while
 # it is up, on the interface with one of MACS (not docker0, Wi-Fi or a VPN), else
@@ -478,7 +608,7 @@ stage)
     if [[ ${2:-} == --rescue ]]; then
         # FreeBSD: no installed system yet, so through the stick, as root by
         # mdo, behind the guard (D3).
-        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
+        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (--on a100-bsd)"
         tools=${3:?usage: backshot1 stage --rescue TOOLS_DIR}
         for b in bko-holt rustic-bko; do [[ -x $tools/$b ]] || die "no $tools/$b"; done
         machine_check rescue
@@ -533,7 +663,7 @@ adopt)
     on_host "$DRIVE; $STAGED; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 tools)
-    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
+    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (--on a100-bsd)"
     case ${2:-} in
     '') how=ensure ;;
     --rebuild) how="ensure --rebuild" ;;
@@ -554,7 +684,7 @@ tools)
     if [[ -n ${from:-} ]]; then tar_tree "$from" | on_host "$cmd"; else on_host "$cmd" </dev/null; fi
     ;;
 format-lane)
-    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (BS1_CONF=a100-bsd.conf)"
+    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (--on a100-bsd)"
     serial=${2:?usage: backshot1 format-lane SERIAL [--yes]}
     [[ -z ${3:-} || $3 == --yes ]] || die "usage: backshot1 format-lane SERIAL [--yes]"
     machine_check rescue
@@ -568,7 +698,13 @@ phase1)
     case ${2:-} in
     '')
         lane_guard host
-        on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\""
+        # Without the lock's fd 9, by exec, as bash keeps a copy of one closed
+        # for a group: the pipe's shell would hold the lock for as long as ssh
+        # runs, should this script be killed.
+        rc=0
+        ( exec 9>&-; on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-backup\"" ) | tee "$STATE/phase1.out" 9>&- || rc=${PIPESTATUS[0]}
+        [[ $rc -eq 0 ]] || exit "$rc"
+        keep_run "$(sed -n 's/^RUN=//p' "$STATE/phase1.out" | tail -n 1)"
         exit
         ;;
     --detach) [[ $# -eq 2 ]] || die "usage: backshot1 phase1 [--detach]" ;;
@@ -600,7 +736,17 @@ phase1)
     tail=$(on_host "tail -n 30 $RUNDIR/phase1.out" </dev/null) || die "can't read $RUNDIR/phase1.out on $HOST (phase 1 exited $status)"
     printf '%s\n' "$tail"
     [[ $status -ne 0 ]] || grep -q '^RUN=' <<<"$tail" || die "phase 1 passed, but the end of $RUNDIR/phase1.out has no RUN= line"
+    [[ $status -ne 0 ]] || keep_run "$(sed -n 's/^RUN=//p' <<<"$tail" | tail -n 1)"
     exit "$status"
+    ;;
+save-run)
+    [[ $# -eq 2 ]] || die "usage: backshot1 save-run NAME"
+    run=$(resolve_run "$2")
+    ( save_run "$run" )
+    ;;
+put-run)
+    [[ $# -eq 2 ]] || die "usage: backshot1 put-run RUN"
+    put_run "$2"
     ;;
 preflight)
     lane_guard host
@@ -857,15 +1003,17 @@ EOF
     echo "=== $count of $count rounds passed: $run"
     ;;
 verify)
-    run=$(resolve_run "${2:?usage: backshot1 verify NAME}")
-    echo "backup: $run"
+    : "${2:?usage: backshot1 verify NAME}"
     lane_guard host
+    run=$(resolve_run "$2")
+    echo "backup: $run"
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" '$run'"
     ;;
 check-boot)
-    run=$(resolve_run "${2:?usage: backshot1 check-boot NAME}")
-    echo "backup: $run"
+    : "${2:?usage: backshot1 check-boot NAME}"
     lane_guard host
+    run=$(resolve_run "$2")
+    echo "backup: $run"
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-verify\" --boot '$run'"
     ;;
 reboot-other)
@@ -884,7 +1032,6 @@ reboot-other)
     "$0" wait-host
     ;;
 *)
-    sed -n '2,64p' "$0"
-    exit 2
+    usage
     ;;
 esac

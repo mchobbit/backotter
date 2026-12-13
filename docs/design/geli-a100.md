@@ -62,7 +62,7 @@ drive. Boot the stick by F12. At the end swap back and F12 the Linux stick.
   `stage --rescue TOOLS_DIR`, a multi-GB write and read-back by SHA-256.
 - `TOOLS_DIR` (FreeBSD bash and python3, pkgbase media, bko-holt,
   rustic-bko) has to be prepared; no saved copy was found.
-- All commands run with `BS1_CONF=a100-bsd.conf`.
+- All commands run with `--on a100-bsd` (`BS1_CONF=a100-bsd.conf`).
 
 ## F10: goal 1
 

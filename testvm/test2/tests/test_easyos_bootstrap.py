@@ -619,7 +619,7 @@ class DriveTyped(unittest.TestCase):
 
     def test_the_drive_line_the_rehearsal_runs(self):
         q = QEMU.read_text()
-        m = re.search(r"^ *(drive_line=\$\(BACKUP_LABEL=\$BIG; .*)$", q, re.M)
+        m = re.search(r"^ *(drive_line=\$\(BACKUP_LABEL=\$BIG BACKUP_FSTYPE=xfs; .*)$", q, re.M)
         self.assertTrue(m, "no drive_line in the rehearsal")
         out = subprocess.run([BASH, "-c", f'BIG=mybig512; HERE={QEMU.parent}\n{m.group(1)}\nprintf %s "$drive_line"'],
                              capture_output=True, text=True, timeout=10)

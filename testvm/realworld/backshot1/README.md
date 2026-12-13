@@ -3,8 +3,8 @@
 A bare-metal backup and restore of a real laptop, driven over SSH by a Claude
 session.  The person's only jobs are booting the rescue stick and clicking Done.
 
-The machine is one of three testbeds, named by a conf ("Testbeds" below): the
-A100 by default, on its one NVMe disk, backing up to a drive named by its label
+The machine is one of three testbeds, named in each command ("Testbeds"
+below), on its one internal disk, backing up to a drive named by its label
 (`mybig512`, below, is the one the A100 had until 2026-12-13).  Everything acts on the disk with the conf's serial number, never on
 a `/dev` name.
 
@@ -30,24 +30,53 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 
 | conf | machine | internal disk | onboard MAC | backup drive | cleared for wiping |
 |---|---|---|---|---|---|
-| `a100.conf` (default) | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
+| `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
 | `choubox.conf` | GMKtec NucBox G3 Pro | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-choubox` | **no** |
 
-`BS1_CONF=x13 backshot1 ...` names one (or a conf's path).  Two USB Ethernet
-adapters move between them, so the driver looks for those MACs on each.
+`backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
+environment is the same.  **There is no default**: with neither, every step
+refuses, so a forgotten name can't wipe the wrong machine.  Each step that
+changes something, or takes the lock, first prints the testbed's name and its
+disk's serial.  Two USB Ethernet adapters move between the machines, so the
+driver looks for those MACs on each.
+
+### Asking for a run
+
+"Run BackShot1 on x13" (or a100, or choubox) is `--on x13` (user, 2026-12-13).
+A request that names no testbed is answered by asking which one, never by a
+default.
+
+It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
+and XFS root".  The session checks holt/README.md's list of supported systems,
+then takes the first of:
+
+1. an existing backup with that layout (docs/design/bs1-all.md's table),
+   restored onto the testbed, the run starting from there.  **Untested** for
+   mybig512's old runs over the network: their repositories are being copied
+   to Bigfoot's share, for now outside the REST server's tree;
+2. a `testvm/realworld/*-bootstrap.sh` that installs that layout;
+3. the user's own install: they install it, boot it, run `bs1-adopt` from the
+   stick's partition 4 and say so (an encrypted one with the testbed's
+   `keys/disk-passphrase`).
+
+Before anything is erased it says in one line what it resolved: testbed,
+system, layout, source.  A clear match goes ahead; a layout that differs from
+the request is asked about; an unsupported system is refused, with a pointer
+to docs/os-branches.md.  No OS named: the system already installed.
+
+### How the driver keeps them apart
 
 - **The drive** is partition 4 (ext4) of the machine's own rescue stick:
   `keys/`, the conf, the tools and `runs/`, which unlocking LUKS at boot and
   the restore need locally.  The repositories go to Bigfoot's REST server
   (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
   `xfs` (the default), and it is mounted as that by name.
-- **Refused**: a conf with `BACKUP_REPO` while the scripts here have no
-  network repositories (no `bs1-rustic` beside the driver), which is all
-  three Linux confs until then; and one with `TESTBED_READY=no` or an empty
-  `BACKUP_LABEL`: choubox is still a farm host with the user's data on it.
-  `find-rescue` and `wait-host` always run.
+- **Refused**: a conf with `TESTBED_READY=no` or an empty `BACKUP_LABEL`
+  (choubox is still a farm host with the user's data on it), and one with
+  `BACKUP_REPO` beside scripts too old for it (no `bs1-rustic`).
+  `find-rescue` and `wait-host` run all the same.
 - **Which machine** answers is checked by its internal disk's serial before
   every step that changes it or the drive, or reboots it.  Every testbed and
   stick presents the one host key, still pinned as `bs1-thinkpad` (a new
@@ -63,7 +92,7 @@ adapters move between them, so the driver looks for those MACs on each.
 
 **a100 was `thinkpad`** until 2026-12-13 (and until 2026-11-17 "the Thinkpad"
 was the X13; dated records here and in docs/ keep the old name).
-`BS1_CONF=thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
+`--on thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
 machine itself was renamed that day too; its backups from before carry the
 host name `thinkpad`, and restoring one brings the name back, until the next
 `bs1-adopt`.  So a conf's `FORMER_NAMES` are names it may have: the driver tries
@@ -80,7 +109,7 @@ longer means it.  For those runs (`list`, `verify`, `to-stick`, `phase2`,
     cd testvm/realworld/backshot1
     sed -e 's/^BACKUP_LABEL=.*/BACKUP_LABEL=mybig512/' -e 's/^BACKUP_FSTYPE=.*/BACKUP_FSTYPE=xfs/' \
         -e '/^BACKUP_REPO=/d' a100.conf >~/backotter-work/a100-mybig512.conf
-    BS1_CONF=~/backotter-work/a100-mybig512.conf ./backshot1 list
+    ./backshot1 --on ~/backotter-work/a100-mybig512.conf list
 
 `mybig512` is a rescue disk as well, so unplug the A100's own stick
 meanwhile: `to-stick` refuses two.  Install commands in docs/ that read an
@@ -152,13 +181,16 @@ ISO from `/mnt/bs1-backup` need it copied to the new drive first.
 
 ## The run
 
-    backshot1 stage TOOLS_DIR     scripts and tools onto the backup drive
-    backshot1 phase1              back up; check --read-data; prints RUN=...
+`x13` below stands for the testbed asked for; the text after the examples
+leaves `--on` out of a step's name.
+
+    backshot1 --on x13 stage TOOLS_DIR       scripts and tools onto the backup drive
+    backshot1 --on x13 phase1                back up; check --read-data; prints RUN=...
 
 or, where the SSH connection may drop during phase 1 (a long backup, Wi-Fi,
 a controller that sleeps):
 
-    backshot1 phase1 --detach     the same, apart from the SSH session, polled
+    backshot1 --on x13 phase1 --detach       the same, apart from the SSH session, polled
 
 `phase1 --detach` (GF3, docs/design/gentoo-finish.md) is phase 2's pattern
 on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
@@ -182,8 +214,8 @@ rehearsals (`--detach --ssh-drop`, gentoo-finish.md GF3) haven't run yet.
 The person clicks Done, which authorizes erasing the internal disk.  The stick and
 the backup drive stay plugged in.
 
-    backshot1 to-stick            reboots into the stick, once, by BootNext,
-                                  waits for it (7 min) and runs find-rescue
+    backshot1 --on x13 to-stick              reboots into the stick, once, by BootNext,
+                                             waits for it (7 min) and runs find-rescue
 
 Before it changes any boot variable, `bs1-to-stick` mounts the stick's
 BACKOTTER partition read-only and stops, naming the `add-ssh-key.sh` line
@@ -225,8 +257,8 @@ takes that way where `efibootmgr` is there too.
 
 Before any step that says to unplug the backup drive, run
 
-    backshot1 release-drive       unmounts every mount of the drive on the
-                                  machine, and says SAFE TO PULL, or why not
+    backshot1 --on x13 release-drive         unmounts every mount of the drive on the
+                                             machine, and says SAFE TO PULL, or why not
 
 and pull it only once it says `SAFE TO PULL`.  On 2026-12-07 the drive was
 pulled while phase 1's mount at `/mnt/bs1-backup` was still there, and XFS
@@ -247,8 +279,8 @@ is a rescue disk too, and a stick booted from it (not from RAM) has
 With the drive unplugged (a run from RAM, say), the drive's `bs1-to-stick`
 can't run, so:
 
-    backshot1 to-stick --no-drive reboots into the stick, once, by BootNext,
-                                  as to-stick does, the drive not needed
+    backshot1 --on x13 to-stick --no-drive   reboots into the stick, once, by BootNext,
+                                             as to-stick does, the drive not needed
 
 It copies this checkout's `bs1-to-stick`, `bs1-common`, `bs1-efi`, the conf
 and the controller's two public keys (what `stage` puts in
@@ -260,20 +292,20 @@ of BootOrder, and BootNext.  Then it waits for the stick and runs `find-rescue`,
 `to-stick` does.  Linux only (the FreeBSD lane's guard needs the drive).
 This is what was done by hand on 2026-12-07.
 
-    backshot1 find-rescue         by the laptop's MAC addresses; hostname is backotter
-    backshot1 plan NAME           reads the whole backup, plans; erases nothing
-    backshot1 phase2 NAME         wipes, restores, compares, redoes the boot loader
-    backshot1 reboot              BootNext is the restored system
-    backshot1 wait-host           until `a100.local` answers (10 min); its
-                                  hostname and PRETTY_NAME
+    backshot1 --on x13 find-rescue           by the testbed's MAC addresses; hostname is backotter
+    backshot1 --on x13 plan NAME             reads the whole backup, plans; erases nothing
+    backshot1 --on x13 phase2 NAME           wipes, restores, compares, redoes the boot loader
+    backshot1 --on x13 reboot                BootNext is the restored system
+    backshot1 --on x13 wait-host             until `x13.local` answers (10 min); its
+                                             hostname and PRETTY_NAME
 
-Once `a100.local` answers again:
+Once `x13.local` answers again:
 
-    backshot1 verify NAME         the checks; exit 0 and RESULT say PASS
+    backshot1 --on x13 verify NAME           the checks; exit 0 and RESULT say PASS
 
 On an ostree system, then the rollback, as below:
 
-    backshot1 check-boot NAME     the deployment this boot started, against the baseline
+    backshot1 --on x13 check-boot NAME       the deployment this boot started, against the baseline
 
 The tree is mounted at `/run/bs1-src` and backed up as `/mnt/bs1-src`
 (`--as-path`), so every snapshot is `latest:/mnt/bs1-src`, older backups' too.
@@ -313,7 +345,7 @@ is set up:
 
 Then:
 
-    backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
+    backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
 `verify`, and stops at the first failure.  `--phase1` in place of NAME takes
@@ -1702,15 +1734,14 @@ volumes, and nothing changes for them.
 
 ## Network repository
 
-When the drive is too small for a run's repository (mybig512 is 461 GB;
-a Nobara's 100 GiB `nobara_reserve` of old ciphertext won't compress), or
-the installed system can't write the drive's XFS (ZimaOS, FreeBSD), the
-repository can live on a REST server
-instead: Bigfoot runs restic's `rest-server` at
+A testbed's drive is a partition of its rescue stick, too small for the
+repositories (and even mybig512's 461 GB were tight for a Nobara's 100 GiB
+`nobara_reserve` of old ciphertext, which won't compress), so they live on a
+REST server instead: Bigfoot runs restic's `rest-server` at
 `http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
 under `/bs1/` alone), its data on ZFS at
 `/media/DantePool/backotter-backshots/rest`.  It must not run with
-`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (thinkpad.conf,
+`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (a100.conf and the other testbeds',
 the drive's bs1.conf):
 
     BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
@@ -1743,7 +1774,7 @@ is `runs/RUN/repo`).  Unset, everything is as before.
   any other byte.  The preflight's check reads the password inside Python
   and sends it in a header.
 - **The repository's own password** is `runs/RUN/repo-password` on the
-  drive, as before.
+  drive, as before, with a copy on the controller (below).
 - **The drive keeps** everything else: `keys/` (family S, D and Z still
   read the LUKS key from it at boot), the conf, the tools, and
   `runs/RUN/` with the layout, the baseline, the logs and the records.
@@ -1763,6 +1794,36 @@ is `runs/RUN/repo`).  Unset, everything is as before.
 - **bs1-restore**, on the rescue stick (which has the network), checks
   the server has the run's repository before it reads it all again, and
   gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
+
+### A run's copy on the controller
+
+`runs/RUN` is on the stick alone, and writing the stick's image anew destroys
+it: the repository on Bigfoot then can't be opened by anyone.  So once
+`phase1` passes (with `--detach` and in `cycle --phase1` too), the driver
+copies `runs/RUN` without its restores to
+`~/backotter-work/backshot1-runs/SERIAL/RUN` (`BS1_RUNS_DIR` in place of
+`backshot1-runs`'s path), directories 0700, files 0600, and checks
+`layout.json` against `PHASE1_OK`.  It holds the repository's password, so
+keep it as you keep a key.  The record is 35 MiB as a rule (77 runs on
+mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
+`baseline/manifest.tsv`, which `verify` needs and a restore doesn't; the rest
+is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
+more are left out, and it says so.  A copy already there that differs is
+never written over: the new one goes beside it.  A run whose repository is on
+the drive isn't copied.
+
+If the copy fails, phase 1 has still passed: it warns, and
+
+    backshot1 --on x13 save-run NAME
+
+does it later, as it does for a run from before this.  To restore after the
+stick was written anew, with partition 4 made and `stage` done again:
+
+    backshot1 --on x13 put-run NAME
+
+puts the saved run back on the drive, and refuses if the drive has it.  An
+encrypted system's `keys/disk-passphrase` is no part of a run: put it back by
+hand.
 
 ### The server on Bigfoot
 

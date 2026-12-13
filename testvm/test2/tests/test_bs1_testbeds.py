@@ -8,6 +8,7 @@ No network, no machine: ssh is a fake whose machines are directories, T/m/NAME
 holding the disk serials of the machine that answers as NAME.  It runs
 machine_check's command for real, against a fake lsblk (or diskinfo)."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -27,10 +28,11 @@ BS1 = TESTS.parent.parent / "realworld" / "backshot1"
 BASH = shutil.which("bash")
 A100, X13, CHOUBOX = "S7XMNF0Y787118", "214532A60C34", "TTSMA259LX00914"
 RUN = "debian-13-20261201-101010"
+NONE = object()     # go(conf=NONE): no BS1_CONF at all
 
 # Every step that changes the installed system or the drive, reboots, or lasts.
 WRITES = (["stage", "TOOLS"], ["adopt"], ["phase1"], ["phase1", "--detach"], ["to-stick"], ["to-stick", "--no-drive"],
-          ["release-drive"], ["phase2", RUN], ["reboot"], ["verify", RUN], ["check-boot", RUN], ["reboot-other"])
+          ["save-run", RUN], ["put-run", RUN], ["release-drive"], ["phase2", RUN], ["reboot"], ["verify", RUN], ["check-boot", RUN], ["reboot-other"])
 
 SSH = r"""#!/bin/bash
 exec 9>&-    # as ssh itself does with every descriptor but 0-2
@@ -41,12 +43,20 @@ case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 true) exit 0 ;;
 esac
+case $l in
+# save_run's and put_run's, for real, the drive at $T/drive (the fake findmnt).
+*'runs/.put.'*) echo "$who put" >>"$T/log"; [ ! -e "$T/broken" ] || exit 5; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
+*'-T -'*) echo "$who save" >>"$T/log"; [ ! -e "$T/broken" ] || exit 5; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
+esac
 printf '%s\n' "$who $l" >>"$T/log"
 case $l in
 *"bs1-list\" --resolve"*) echo "$RUN" ;;
 *guard*|*'sh -s -- '*) cat >/dev/null ;;
 *' -s') cat >/dev/null; printf 'unlock none\nfirmware uefi\n' ;;
-*'bs1-backup"') if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
+*'phase1.exit 2>'*) echo 0 ;;
+*'tail -n 30'*phase1.out) echo "RUN=$RUN" ;;
+*'bs1-backup"') [ ! -e "$T/backup-fails" ] || { echo "STOPPED"; exit 3; }
+    echo "RUN=$RUN"; if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
 *bs1-to-stick*) mv "$M" "$T/m/192.0.2.54" ;;
 *restore.exit*) echo 0 ;;
 *'systemctl reboot'*) mv "$M" "$T/m/$(cat "$T/restored-as")" ;;
@@ -74,7 +84,7 @@ class Case(unittest.TestCase):
             (self.t / d).mkdir()
         for f in ("id_ed25519", "known_hosts", "id_ed25519.pub", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub",
                   "rest-password"):
-            (self.t / "keys" / f).write_text("x\n")
+            (self.t / "keys" / f).write_text("x")
         for b in ("bko-holt", "rustic-bko"):
             exe(self.t / "TOOLS" / b, "#!/bin/sh\n")
         exe(self.t / "bin/ssh", SSH)
@@ -88,6 +98,9 @@ class Case(unittest.TestCase):
         exe(self.t / "bin/diskinfo", '#!/bin/sh\nprintf "/dev/$2\\n\\t512\\t# sectorsize\\n"\n'
                                      '[ "$2" != nda0 ] || printf "\\t%s\\t# Disk ident.\\n" "$(cat "$SERIALS")"\n')
         exe(self.t / "bin/mdo", '#!/bin/sh\nexec "$@"\n')
+        (self.t / "drivebin").mkdir()
+        exe(self.t / "drivebin/findmnt", '#!/bin/sh\necho "$T/drive"\n')
+        exe(self.t / "drivebin/sudo", '#!/bin/sh\nshift\nexec "$@"\n')
         self.locks = self.t / "backotter-work/backshot1-locks"
         # The driver among its scripts with bs1-rustic there, which the Linux
         # testbeds' BACKUP_REPO needs (Repo has the driver without it).
@@ -112,8 +125,8 @@ class Case(unittest.TestCase):
         e = {"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "HOME": str(self.t), "RUN": RUN,
              "SLEEP": shutil.which("sleep"),
              "BS1_KEYS": str(self.t / "keys"), "TMPDIR": str(self.t / "tmp"), "BS1_PREFIX": "192.0.2", **env}
-        if conf:
-            e["BS1_CONF"] = conf
+        if conf is not NONE:
+            e["BS1_CONF"] = conf or "a100"
         return e
 
     def go(self, *args, conf=None, driver=None, **env):
@@ -122,6 +135,17 @@ class Case(unittest.TestCase):
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=self.env(conf, **env))
         log = self.t / "log"
         return r, log.read_text().splitlines() if log.exists() else []
+
+    def backup(self, log):
+        """The one line of log that starts phase 1."""
+        line, = [ln for ln in log if ln.endswith('bs1-backup"')]
+        return line
+
+    def saved_copy(self):
+        d = self.t / f"backotter-work/backshot1-runs/{A100}/{RUN}"
+        d.mkdir(parents=True)
+        for f, t in (("layout.json", "{}"), ("PHASE1_OK", hashlib.sha256(b"{}").hexdigest()), ("repo-password", "x"), ("repo-url", "x")):
+            (d / f).write_text(t)
 
     def state(self, serial):
         d = self.t / f"tmp/backshot1-state-{serial}"
@@ -159,11 +183,48 @@ class Confs(unittest.TestCase):
 
 
 class Selection(Case):
-    def test_default_is_the_a100(self):
+    def test_no_default(self):
+        """Named nowhere, nothing runs: not a write, not a look."""
         self.machine("a100.local", A100)
-        r, log = self.go("release-drive")
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertTrue(log[-1].startswith("root@a100.local sh -s -- 'bs1-a100'"), log)
+        for args in (*WRITES, ["cycle", RUN, "1", "--erase-serial", A100], ["list"], ["plan", RUN], ["preflight"], ["unlock"],
+                     ["find-rescue"], ["wait-host"]):
+            for env in ({}, {"BS1_CONF": ""}):
+                with self.subTest(args=args, env=env):
+                    r, log = self.go(*args, conf=NONE, **env)
+                    self.assertEqual((r.returncode, r.stdout, log), (1, "", []))
+                    for n in ("a100", "x13", "choubox", "nothing done"):
+                        self.assertIn(n, r.stderr)
+                    self.assertFalse(self.locks.exists())
+
+    def test_usage_needs_no_testbed(self):
+        for args in ([], ["--help"]):
+            r, _ = self.go(*args, conf=NONE)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("backshot1 --on a100|x13|choubox STEP", r.stdout)
+            self.assertIn("--on a100-bsd is the FreeBSD lane", r.stdout)
+            self.assertNotIn("set -euo", r.stdout)
+
+    def test_on(self):
+        """--on NAME is BS1_CONF=NAME, and goes before it."""
+        self.machine("a100.local", A100)
+        self.machine("x13.local", X13)
+        for conf in (NONE, "a100"):
+            r, log = self.go("--on", "x13", "release-drive", conf=conf)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(log[-1].startswith("root@x13.local sh -s -- 'bs1-x13'"), log)
+        r, log = self.go("--on", conf="a100")
+        self.assertEqual((r.returncode, log), (1, []))
+        self.assertIn("--on wants a testbed", r.stderr)
+
+    def test_the_testbed_is_said_first(self):
+        """Before anything else, here the refusal of another machine."""
+        self.machine("a100.local", X13)
+        self.machine("192.0.2.9", X13)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for args in WRITES:
+            with self.subTest(args=args):
+                r, _ = self.go(*args)
+                self.assertEqual(r.stderr.splitlines()[0], f"backshot1: testbed a100, internal disk {A100} (a100.conf): {args[0]}")
 
     def test_a_testbeds_name_is_enough(self):
         self.machine("a100.local", A100)
@@ -184,7 +245,7 @@ class Selection(Case):
             with self.subTest(conf=c):
                 r, log = self.go("release-drive", conf=c)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(len(r.stderr.splitlines()), 2)
+                self.assertEqual(len(r.stderr.splitlines()), 3)
                 self.assertIn("is a100.conf now", r.stderr)
                 self.assertIn("its drive and repository changed too", r.stderr)
                 self.assertTrue(log[-1].startswith("root@thinkpad.local sh -s"), log)
@@ -199,7 +260,7 @@ class Selection(Case):
     def test_a_thinkpad_conf_elsewhere_is_its_own(self):
         self.machine("thinkpad.local", A100)
         r, log = self.go("release-drive", conf=self.conf("thinkpad.conf", SOURCE_HOST="thinkpad", BACKUP_LABEL="other"))
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((r.returncode, r.stderr), (0, f"backshot1: testbed thinkpad, internal disk {A100} (thinkpad.conf): release-drive\n"))
         self.assertIn("'other'", log[-1])
 
     def test_no_such_conf(self):
@@ -305,13 +366,43 @@ class WrongMachine(Case):
         self.machine("a100.local", X13, "USBSTICK")
         self.machine("192.0.2.9", X13)
         (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        self.saved_copy()
         for args in (*WRITES, ["cycle", RUN, "1", "--erase-serial", A100]):
             with self.subTest(args=args):
                 log = self.refused(args, None, A100)
-                if args[0] in ("verify", "check-boot", "cycle", "reboot-other"):
-                    # These look first (which run, whether it is SteamOS).
-                    log = [ln for ln in log if "bs1-list" not in ln and "test ! -e" not in ln and "ID=steamos" not in ln]
+                if args[0] in ("cycle", "reboot-other"):
+                    # These look first (does it answer, is it SteamOS).
+                    log = [ln for ln in log if "test ! -e" not in ln and "ID=steamos" not in ln]
                 self.assertEqual([ln for ln in log if not ln.endswith(" check")], [])
+
+    def test_the_drives_readers_too(self):
+        """list, plan, preflight and unlock mount the drive: not on another
+        machine, the installed system or the stick."""
+        self.machine("a100.local", X13)
+        for args in (["list"], ["plan", RUN], ["preflight"], ["unlock"]):
+            with self.subTest(args=args):
+                self.assertEqual(set(self.refused(args, None, A100)), {"root@a100.local check"})
+        shutil.rmtree(self.t / "m/a100.local")
+        self.machine("192.0.2.9", X13)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for args in (["list"], ["plan", RUN]):
+            with self.subTest(args=args, where="stick"):
+                self.assertEqual(set(self.refused(args, None, A100)), {"backotter@192.0.2.9 check"})
+
+    def test_checked_before_the_first_change(self):
+        """On the right machine: the check, then the step's first command."""
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        self.machine("a100.local", A100)
+        for args in (["adopt"], ["phase1"], ["phase1", "--detach"], ["verify", RUN], ["check-boot", RUN], ["to-stick", "--no-drive"],
+                     ["to-stick"], ["save-run", RUN]):
+            with self.subTest(args=args):
+                _, log = self.go(*args)
+                (self.t / "m/a100.local").exists() or (self.t / "m/192.0.2.54").rename(self.t / "m/a100.local")
+                # find_host's first, machine_check's second, at least.
+                first = [ln.endswith(" check") for ln in log].index(False)
+                self.assertGreaterEqual(first, 2, log)
+                if args[0] in ("verify", "check-boot"):
+                    self.assertIn("bs1-list", log[first])
 
     def test_a_stale_rescue_ip(self):
         """Another testbed's stick now has the address find-rescue saved."""
@@ -346,7 +437,7 @@ class WrongMachine(Case):
         (self.t / "m/a100.local/serials").write_text(A100 + "\n")
         r, log = self.go("phase1", conf=lane)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('bs1-backup"', log[-1])
+        self.assertTrue(self.backup(log))
 
 
 class NotReady(Case):
@@ -400,7 +491,7 @@ class Repo(Case):
         self.machine("a100.local", A100)
         r, log = self.go("phase1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('bs1-backup"', log[-1])
+        self.assertTrue(self.backup(log))
 
 
 class Drive(Case):
@@ -409,7 +500,7 @@ class Drive(Case):
     def mounted(self, conf):
         r, log = self.go("phase1", conf=conf)
         self.assertEqual(r.returncode, 0, r.stderr)
-        return re.search(r"modprobe -q (\S+) .*mount -t (\S+) LABEL=(\S+)", log[-1]).groups()
+        return re.search(r"modprobe -q (\S+) .*mount -t (\S+) LABEL=(\S+)", self.backup(log)).groups()
 
     def test_the_confs(self):
         self.machine("a100.local", A100)
@@ -423,7 +514,7 @@ class Drive(Case):
             self.assertEqual(self.mounted(self.conf(**kv)), ("xfs", "xfs", "mybig512"))
         # The conf's, not the environment's.
         _, log = self.go("phase1", conf=self.conf(), BACKUP_FSTYPE="ext4")
-        self.assertIn("mount -t xfs ", log[-1])
+        self.assertIn("mount -t xfs ", self.backup(log))
 
     def test_nothing_else(self):
         self.machine("a100.local", A100)
@@ -453,6 +544,173 @@ class Drive(Case):
             fn = "f() {\n" + m.group(0).replace("/etc/modules", str(mods)) + "\n}\n"
             subprocess.run([BASH, "-euc", f"distro=alpine\n{line}\n{fn}f; f"], check=True, timeout=10, env=self.env())
             self.assertEqual((mods.read_text(), (self.t / "mods").read_text()), (f"af_packet\n{want}\n", f"{want}\n{want}\n"))
+
+
+class Saved(Case):
+    """runs/RUN copied to the controller once phase 1 passed (save_run), and
+    back onto a drive (put_run).  The drive is a directory; the commands sent
+    to it run for real, with this machine's find, du and tar."""
+
+    PW = "s3cret-Pw"
+
+    def setUp(self):
+        super().setUp()
+        self.machine("a100.local", A100)
+        self.saved = self.t / f"backotter-work/backshot1-runs/{A100}"
+        self.copy = self.saved / RUN
+        self.run_ = self.t / "drive/backshot1/runs" / RUN
+        for d in ("baseline/sub", "restores/1", "rawpart-stage", "repo"):
+            (self.run_ / d).mkdir(parents=True)
+        files = {"layout.json": '{"a": 1}\n', "PHASE1_OK": hashlib.sha256(b'{"a": 1}\n').hexdigest() + "\n",
+                 "repo-password": self.PW, "repo-url": f"rest:http://bs1@192.0.2.1:8432/bs1/{RUN}\n", "run.log": "log\n",
+                 "hdr 1.img": "h" * 2**21, "baseline/manifest.tsv": "m" * 2**20, "baseline/hostname.txt": "a100\n",
+                 "baseline/sub/x": "x\n"}
+        for f, t in files.items():
+            (self.run_ / f).write_text(t)
+        self.want = files
+        for f in ("restores/1/log", "rawpart-stage/sda1.img", "repo/config"):
+            (self.run_ / f).write_text("not this\n")
+
+    def files(self, d):
+        return {str(p.relative_to(d)): p.read_text() for p in d.rglob("*") if p.is_file()}
+
+    def private(self, d):
+        for p in (d, *d.rglob("*")):
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o700 if p.is_dir() else 0o600, p)
+
+    def phase1(self, *args, rc=0, **env):
+        r, _ = self.go("phase1", *args, **env)
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertNotIn(self.PW, r.stdout + r.stderr)
+        self.assertFalse(self.saved.exists() and list(self.saved.glob(".partial*")))
+        return r
+
+    def test_after_phase1(self):
+        for args in ([], ["--detach"]):
+            with self.subTest(args=args):
+                r = self.phase1(*args)
+                self.assertEqual(r.stdout.splitlines(), [f"RUN={RUN}"])
+                self.assertIn(f"saved in {self.copy}", r.stderr)
+                self.assertNotIn("WARNING", r.stderr)
+                self.assertEqual(self.files(self.copy), self.want)
+                self.private(self.saved)
+                shutil.rmtree(self.saved)
+
+    def test_inside_cycle(self):
+        """The whole of it, the driver's calls of itself knowing --on."""
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        (self.t / "restored-as").write_text("a100.local")
+        r, _ = self.go("--on", "a100", "cycle", "--phase1", "1", "--erase-serial", A100, conf=NONE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"=== 1 of 1 rounds passed: {RUN}", r.stdout)
+        self.assertEqual(self.files(self.copy), self.want)
+
+    def test_elsewhere(self):
+        self.phase1(BS1_RUNS_DIR=str(self.t / "mine"))
+        self.assertEqual(self.files(self.t / "mine" / A100 / RUN), self.want)
+        self.assertFalse(self.saved.exists())
+
+    def test_a_failed_phase1_saves_nothing(self):
+        (self.t / "backup-fails").touch()
+        r = self.phase1(rc=3)
+        self.assertEqual(r.stdout, "STOPPED\n")
+        self.assertFalse(self.saved.exists())
+
+    def test_a_failed_copy_only_warns(self):
+        def broken():
+            (self.t / "broken").touch()
+
+        def no_password():
+            (self.t / "broken").unlink()
+            (self.run_ / "repo-password").write_text("")
+
+        def wrong_layout():
+            (self.run_ / "repo-password").write_text(self.PW)
+            (self.run_ / "layout.json").write_text("{}\n")
+
+        for how, why in ((broken, "can't copy"), (no_password, "it has no repo-password"), (wrong_layout, "not the one PHASE1_OK names")):
+            with self.subTest(why=why):
+                how()
+                r = self.phase1()
+                self.assertIn(f"RUN={RUN}", r.stdout)
+                self.assertIn(why, r.stderr)
+                self.assertIn("WARNING", r.stderr)
+                self.assertIn(f"backshot1 save-run {RUN}", r.stderr)
+                self.assertFalse(self.copy.exists())
+
+    def test_a_repository_on_the_drive(self):
+        (self.run_ / "repo-url").unlink()
+        r = self.phase1()
+        self.assertIn("no copy made", r.stderr)
+        self.assertNotIn("WARNING", r.stderr)
+        self.assertFalse(self.copy.exists())
+
+    def test_over_the_limit(self):
+        """Without baseline's big files; a header beside the layout stays."""
+        r = self.phase1(BS1_SAVE_LIMIT="1")
+        self.assertIn("over BS1_SAVE_LIMIT (1)", r.stderr)
+        self.assertEqual(self.files(self.copy), {k: v for k, v in self.want.items() if k != "baseline/manifest.tsv"})
+
+    def test_never_over_another(self):
+        self.phase1()
+        r = self.phase1()
+        self.assertIn("saved already, the same", r.stderr)
+        (self.copy / "repo-password").write_text("another")
+        r = self.phase1()
+        self.assertIn("WARNING", r.stderr)
+        self.assertEqual((self.copy / "repo-password").read_text(), "another")
+        new, = self.saved.glob(f"{RUN}.differs-*")
+        self.assertEqual(self.files(new), self.want)
+        self.private(self.saved)
+
+    def test_save_run(self):
+        r, log = self.go("save-run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.files(self.copy), self.want)
+        (self.copy / "run.log").write_text("changed")
+        self.assertEqual(self.go("save-run", RUN)[0].returncode, 1)
+
+    def test_put_run(self):
+        self.phase1()
+        r, _ = self.go("put-run", RUN)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"has runs/{RUN} already: nothing done", r.stderr)
+        # The stick written anew and staged again: from the system, or the stick.
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
+        for at in ("a100.local", "192.0.2.9"):
+            with self.subTest(at=at):
+                shutil.rmtree(self.t / "drive")
+                (self.t / "drive/backshot1").mkdir(parents=True)
+                r, log = self.go("put-run", RUN)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn(self.PW, r.stdout + r.stderr)
+                self.assertEqual(self.files(self.run_), self.want)
+                self.private(self.run_)
+                self.assertEqual([p.name for p in self.run_.parent.iterdir()], [RUN])
+                self.assertIn(f"{at} put", log[-1])
+            if at == "a100.local":
+                (self.t / "m/a100.local").rename(self.t / "m/192.0.2.9")
+
+    def test_put_run_needs_a_whole_copy(self):
+        self.phase1()
+        shutil.rmtree(self.run_)
+        for name, why in (("other-1", "saved: " + RUN), ("../x", "isn't a run's name"), (".partial.x", "isn't a run's name")):
+            r, log = self.go("put-run", name)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(why, r.stderr)
+        (self.copy / "repo-password").unlink()
+        r, log = self.go("put-run", RUN)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("it has no repo-password", r.stderr)
+        self.assertEqual([ln for ln in log if not ln.endswith(" check")], [])
+        self.assertFalse(self.run_.exists())
+
+    def test_put_run_on_an_unstaged_drive(self):
+        self.phase1()
+        shutil.rmtree(self.t / "drive/backshot1")
+        r, _ = self.go("put-run", RUN)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing staged yet", r.stderr)
 
 
 class Lock(Case):

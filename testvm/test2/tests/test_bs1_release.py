@@ -343,7 +343,7 @@ echo "scp$o" >>"$T/log"
         self.assertEqual(r.returncode, 2)
         self.assertIn("backshot1 release-drive", r.stdout)
         self.assertIn("to-stick [--no-drive]", r.stdout)
-        self.assertIn("BS1_CONF=a100-bsd.conf is the FreeBSD lane", r.stdout)
+        self.assertIn("--on a100-bsd is the FreeBSD lane", r.stdout)
 
     def test_the_scripts_it_sends_are_here(self):
         for f in ("bs1-common", "bs1-to-stick", "bs1-efi", "bs1-release"):

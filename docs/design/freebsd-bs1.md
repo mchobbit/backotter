@@ -555,8 +555,9 @@ things differ from the table:
   files as own, and family F as drive only with `kenv bs1.unlock=drive*`
   and `/etc/backshot1/geli-unlock` present (F11 finishes it).
 
-The driver takes `BS1_CONF` (a name beside it or a path), and
-`a100-bsd.conf` (until 2026-12-13 `thinkpad-bsd.conf`) sets `LANE_OS=freebsd`. With the default conf every
+The driver takes `--on` or `BS1_CONF` (a name beside it or a path; since
+2026-12-13 it has no default), and
+`a100-bsd.conf` (until 2026-12-13 `thinkpad-bsd.conf`) sets `LANE_OS=freebsd`. With the Linux conf every
 command string the driver sends is unchanged (checked with ssh faked:
 identical). On FreeBSD:
 

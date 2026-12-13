@@ -416,7 +416,7 @@ if ((${#fails[@]} == 0)); then
         on root "umount $B" || true
         # The driver's DRIVE line, as `backshot1` builds it for this label.
         # shellcheck disable=SC2034 # the DRIVE line eval reads it
-        drive_line=$(BACKUP_LABEL=$BIG; eval "$(grep -m 1 '^DRIVE=' "$HERE/backshot1/backshot1")"; echo "$DRIVE")
+        drive_line=$(BACKUP_LABEL=$BIG BACKUP_FSTYPE=xfs; eval "$(grep -m 1 '^DRIVE=' "$HERE/backshot1/backshot1")"; echo "$DRIVE")
         check "the backshot1 driver's DRIVE line mounts the drive (modprobe -q xfs, BusyBox's mount -t xfs LABEL=)" \
             on root "$drive_line; mountpoint -q \$d && test -s \$d/backshot1/bs1-common && umount \$d && rmdir \$d"
         vm_off root 'poweroff'

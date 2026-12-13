@@ -2,8 +2,8 @@
 offline only"): bs1-zimaos's checks, run from the script's own text with
 fakes (the live gate's sshd_config and key reads, grubenv's keys, the live
 record, the dump's layout, the exact manifest comparison, the NVRAM entry,
-the guard that ZimaOS hasn't the drive mounted, the network repository),
-zimaos-bootstrap.sh's local-storage.conf seed, has_disk's SATA fallback, and the driver's ZimaOS words against a fake ssh and scp (push_run,
+the guard that the drive is hidden from ZimaOS, the network repository),
+zimaos-bootstrap.sh's seed that hides it, has_disk's SATA fallback, and the driver's ZimaOS words against a fake ssh and scp (push_run,
 phase1-offline, verify-disk, boot-check and its pending logs,
 cycle-offline's refusals, stage --rescue on the Linux stick).  No root, no
 ZimaOS, no stick."""
@@ -348,90 +348,328 @@ class Entry(M.Base):
         self.assertIn("rc=1", out)
 
 
-SAMPLE = """[common]
-RuntimePath=/var/run/casaos
-
-[app]
-LogPath=/var/log/casaos
-LogSaveName=local-storage
-LogFileExt=log
-DBPath=/var/lib/casaos/db
-ShellPath=/usr/share/casaos/shell
-
-[server]
-USBAutoMount=
-SataStartNumber=-1
-DiskSleepWaitTime=0
-NVME=
-; RAID sync speed limits in KiB/s. Both must be positive, with min <= max.
-RaidSpeedLimitMin=500000
-RaidSpeedLimitMax=2000000
-"""
 BOOTSTRAP = BS1.parent / "zimaos-bootstrap.sh"
+USB = "devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block"
+ATA = "devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block"
+SBIN = os.pathsep + "/usr/sbin" + os.pathsep + "/sbin"
+
+
+def sbin(tool):
+    return shutil.which(tool, path=os.environ["PATH"] + SBIN)
+
+
+def bootstrap_text(call):
+    """What CALL, one of zimaos-bootstrap.sh's functions, prints."""
+    name = call.split()[0]
+    r = subprocess.run([BASH, "-c", BOOTSTRAP_FUNCS[name] + call], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
+def bootstrap_function(name):
+    # M.function ends at the first "}" line, which the helper's text has too.
+    text = BOOTSTRAP.read_text()
+    at = text.index(f"\n{name}() {{\n") + 1
+    end = text.index("\nEOF\n", at) + 5 if name in ("hide_drive_rule", "hide_drive_dropin", "hide_drive_helper") else at
+    return text[at:text.index("\n}\n", end - 1) + 3]
+
+
+BOOTSTRAP_FUNCS = {n: bootstrap_function(n) for n in ("hide_drive_rule", "hide_drive_dropin", "hide_drive_helper", "hide_drive_lacks")} if BASH else {}
+
+
+def sys_tree(root, disks):
+    """/sys in ROOT: DISKS, {"sdb": (USB, [1, 2, 4])}, as sysfs has them."""
+    (root / "class/block").mkdir(parents=True, exist_ok=True)
+    (root / "block").mkdir(exist_ok=True)
+    for disk, (where, parts) in disks.items():
+        d = root / where / disk
+        d.mkdir(parents=True)
+        (root / "block" / disk).symlink_to(d)
+        (root / "class/block" / disk).symlink_to(d)
+        for n in parts:
+            add_part(root, where, disk, n)
+
+
+def add_part(root, where, disk, n):
+    e = root / where / disk / f"{disk}{n}"
+    e.mkdir()
+    (e / "partition").write_text(f"{n}\n")
+    (e / "start").write_text(f"{n * 1000}\n")
+    (root / "class/block" / f"{disk}{n}").symlink_to(e)
 
 
 @unittest.skipUnless(BASH, "needs bash")
-class StorageSeed(M.Base):
-    """zimaos-bootstrap.sh's casaos/local-storage.conf: 1.8.1's sample with
-    the USB automounter off."""
+class HideDrive(M.Base):
+    """zimaos-bootstrap.sh's seed that hides the drive: the udev rule, the
+    drop-ins and the helper both run."""
 
-    def seed(self, text):
-        f = self.t / "sample"
-        f.write_text(text)
-        r = self.bash(zfuncs("local_storage_seed", path=BOOTSTRAP) + f"local_storage_seed {f} && echo rc=0 >&2 || echo rc=$? >&2")
-        return r.stdout, r.stderr
+    def helper(self, *args, labels=None, busy=0, uptime="100.25 1.0", add_after=None, settle=0):
+        """The helper's text over a fake /sys.  LABELS: node: its blkid
+        answer (a label, or (exit, text)); BUSY: partx fails that often."""
+        t = self.t
+        if not (t / "sys").exists():
+            sys_tree(t / "sys", {"sda": (ATA, [1, 8]), "sdb": (USB, [1, 2, 3, 4])})
+        text = bootstrap_text("hide_drive_helper")
+        for a, b in (("PATH=/usr/sbin:/usr/bin\n", f"PATH={self.bin}:{os.environ['PATH']}\n"), ("SYS=/sys ", f"SYS={t}/sys "),
+                     ("UPTIME=/proc/uptime\n", f"UPTIME={t}/uptime\n"), ("SEEN=/run/bs1-drive-hidden ", f"SEEN={t}/hidden ")):
+            self.assertEqual(text.count(a), 1, a)
+            text = text.replace(a, b)
+        (t / "uptime").write_text(uptime + "\n")
+        (t / "busy").write_text(str(busy))
+        labels = {"sda8": "casaos-data", "sdb4": "bs1-g3", **(labels or {})}
+        cases = "".join(f"/dev/{n}) " + (f"echo '{v[1]}' >&2; exit {v[0]}" if isinstance(v, tuple) else f"echo '{v}'") + " ;;\n"
+                        for n, v in labels.items())
+        # blkid -p as the real one: exit 2 and no word where it finds neither type.
+        M.exe(self.bin / "blkid", f"""#!/bin/sh
+echo "blkid $*" >>{t}/log
+[ "$1 $2 $3 $4 $5 $6 $7" = "-p -n ext4,xfs -o value -s LABEL" ] || exit 4
+case $8 in
+{cases}*) exit 2 ;;
+esac
+""")
+        M.exe(self.bin / "partx", f"""#!/bin/sh
+echo "partx $*" >>{t}/log
+[ "$1 $2" = "-d --nr" ] || exit 64
+b=$(cat {t}/busy)
+if [ "$b" -gt 0 ]; then echo $((b - 1)) >{t}/busy; echo "partx: $4: error deleting partition $3" >&2; exit 1; fi
+d=${{4#/dev/}}
+rm -rf "$(readlink -f {t}/sys/class/block/$d$3)" {t}/sys/class/block/$d$3
+""")
+        M.exe(self.bin / "udevadm", f'#!/bin/sh\necho "udevadm $*" >>{t}/log\nexit {settle}\n')
+        M.exe(self.bin / "logger", f'#!/bin/sh\necho "logger $*" >>{t}/log\n')
+        late = ""
+        if add_after:
+            e = t / "sys" / USB / "sdb/sdb4"
+            late = (f'[ "$(grep -c "^sleep 1$" {t}/log)" != {add_after} ] || {{ mkdir {e}; echo 4 >{e}/partition; ln -s {e} {t}/sys/class/block/sdb4; }}\n')
+        M.exe(self.bin / "sleep", f"""#!/bin/sh
+echo "sleep $*" >>{t}/log
+read -r u _ <{t}/uptime
+echo "$((${{u%%.*}} + ${{1%%.*}})).5 1.0" >{t}/uptime
+{late}""")
+        (t / "log").write_text("")
+        (t / "helper").write_text(text)
+        return subprocess.run([BASH, str(t / "helper"), *args], capture_output=True, text=True, timeout=60)
 
-    def test_one_line_changed(self):
-        out, err = self.seed(SAMPLE)
-        self.assertEqual(err, "rc=0\n")
-        self.assertEqual(out, SAMPLE.replace("USBAutoMount=\n", "USBAutoMount=False\n"))
+    def did(self, word=""):
+        return [l for l in (self.t / "log").read_text().splitlines() if l.startswith(word)]
 
-    def test_refused(self):
-        for text in (SAMPLE.replace("USBAutoMount=\n", ""), SAMPLE + "USBAutoMount=\n",
-                     SAMPLE.replace("USBAutoMount=\n", "USBAutoMount=True\n"), SAMPLE.replace("[server]", "[other]")):
-            out, err = self.seed(text)
-            self.assertIn("rc=3", err, text)
-            self.assertIn("local-storage.conf.sample has", err)
+    def there(self):
+        return sorted(p.name for p in (self.t / "sys/class/block").iterdir())
+
+    def test_event(self):
+        r = self.helper("event", "sdb4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.did("partx"), ["partx -d --nr 4 /dev/sdb"])
+        self.assertEqual(self.there(), ["sda", "sda1", "sda8", "sdb", "sdb1", "sdb2", "sdb3"])
+        self.assertEqual((self.t / "hidden").read_text(), "sdb4 partition 4 of sdb\n")
+        self.assertIn("the kernel has forgotten sdb4", self.did("logger -t bs1-hide-drive")[0])
+        # Gone already (the other way was first): nothing to do.
+        r = self.helper("event", "sdb4")
+        self.assertEqual((r.returncode, self.did("partx")), (0, []))
+        self.assertEqual((self.t / "hidden").read_text().count("\n"), 1)
+
+    def test_event_busy(self):
+        # Open for a moment: tried again.
+        r = self.helper("event", "sdb4", busy=3)
+        self.assertEqual((r.returncode, len(self.did("partx")), self.did("sleep")), (0, 4, ["sleep 0.2"] * 3))
+        add_part(self.t / "sys", USB, "sdb", 4)
+        # Mounted: it gives up, says so, and leaves no mark of a removal.
+        (self.t / "hidden").unlink()
+        r = self.helper("event", "sdb4", busy=99)
+        self.assertEqual((r.returncode, len(self.did("partx"))), (1, 25))
+        self.assertIn("can't take sdb4, the backup drive, out of the kernel: it is open or mounted (partx: /dev/sdb: error deleting partition 4)", r.stdout)
+        self.assertFalse((self.t / "hidden").exists())
+        self.assertIn("sdb4", self.there())
+
+    def test_start(self):
+        r = self.helper("start")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.did()[0], "udevadm settle --timeout=20")
+        self.assertEqual(self.did("partx"), ["partx -d --nr 4 /dev/sdb"])
+        # The internal disk isn't even read; no wait, the drive being seen to.
+        self.assertFalse([l for l in self.did("blkid") if "/dev/sda" in l])
+        self.assertEqual(self.did("sleep"), [])
+        # The rule had done it, and settle timed out: a pass even so.
+        r = self.helper("start", uptime="9.0 1.0", settle=1)
+        self.assertEqual((r.returncode, self.did("partx"), self.did("sleep")), (0, [], []))
+        self.assertIn("settle timed out", r.stdout)
+
+    def test_start_fails_closed(self):
+        r = self.helper("start", busy=99)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("zimaos-local-storage doesn't start", r.stdout)
+        # A USB partition that can't be read might be the drive.  blkid's
+        # exit for a read error is "nothing found"'s, 2, but it says why.
+        for bad in ((2, "blkid: error: /dev/sdb4: Input/output error"), (8, ""), (4, "usage")):
+            r = self.helper("start", labels={"sdb4": bad})
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("can't read sdb4", r.stdout)
+
+    def test_start_waits_for_a_late_stick(self):
+        sys_tree(self.t / "sys", {"sda": (ATA, [1, 8]), "sdb": (USB, [1, 2, 3])})
+        r = self.helper("start", uptime="8.0 1.0", add_after=3)
+        self.assertEqual((r.returncode, self.did("partx"), self.did("sleep")), (0, ["partx -d --nr 4 /dev/sdb"], ["sleep 1"] * 3), r.stdout)
+        # None at all: it goes on once the machine is up 30 s, at once later.
+        (self.t / "hidden").unlink()
+        r = self.helper("start", uptime="8.0 1.0")
+        self.assertEqual((r.returncode, len(self.did("sleep"))), (0, 22))
+        r = self.helper("start")
+        self.assertEqual((r.returncode, self.did("sleep"), self.did("partx")), (0, [], []))
+
+    def test_only_the_drive(self):
+        # The stick's others, another label, and the label off USB stay.
+        r = self.helper("start", labels={"sdb4": "mydata", "sdb3": "xbs1-g3", "sda8": "bs1-g3"})
+        self.assertEqual((r.returncode, self.did("partx")), (0, []))
+
+    def test_usage(self):
+        for args in ((), ("stop",)):
+            self.assertEqual(self.helper(*args).returncode, 2)
+
+    def test_rule(self):
+        text = bootstrap_text("hide_drive_rule")
+        rules = [l for l in text.splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(rules), 1)
+        for want in ('ACTION!="remove"', 'SUBSYSTEM=="block"', 'ENV{DEVTYPE}=="partition"', 'SUBSYSTEMS=="usb"', 'ENV{ID_FS_LABEL}=="bs1-*"',
+                     'OPTIONS+="nowatch"', 'ENV{UDISKS_IGNORE}="1"', 'ENV{SYSTEMD_READY}="0"', 'RUN+="/etc/backshot1/zimaos-hide-drive event %k"'):
+            self.assertIn(want, rules[0].split(", "))
+        # After the rule file that reads the label, before udisks's and systemd's.
+        self.assertTrue("60-persistent-storage.rules" < "61-bs1-hide-drive.rules" < "80-udisks2.rules" < "99-systemd.rules")
+        # Every testbed's drive that is the stick's own has such a label.
+        for c in sorted(BS1.glob("*.conf")):
+            conf = dict(l.split("=", 1) for l in c.read_text().splitlines() if l[:1].isupper() and "=" in l)
+            if conf.get("BACKUP_FSTYPE") == "ext4":
+                self.assertTrue(conf["BACKUP_LABEL"].startswith("bs1-"), c.name)
+        udevadm = sbin("udevadm")
+        if udevadm and "verify" in subprocess.run([udevadm, "--help"], capture_output=True, text=True).stdout:
+            f = self.t / "61-bs1-hide-drive.rules"
+            f.write_text(text)
+            r = subprocess.run([udevadm, "verify", str(f)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_dropins(self):
+        main = bootstrap_text("hide_drive_dropin zimaos-local-storage.service")
+        first = bootstrap_text("hide_drive_dropin zimaos-local-storage-first.service")
+        self.assertEqual(main, first + "TimeoutStartSec=120\n")
+        self.assertTrue(first.endswith("[Service]\nExecStartPre=/etc/backshot1/zimaos-hide-drive start\n"))   # no "-": a failure counts
+
+    def image(self):
+        """An image with what the seed needs."""
+        r = self.t / "lower"
+        for f in ("usr/bin/bash", "usr/bin/cat", "usr/bin/readlink", "usr/bin/sleep", "usr/bin/logger", "usr/bin/udevadm", "usr/sbin/partx", "usr/sbin/blkid"):
+            (r / f).parent.mkdir(parents=True, exist_ok=True)
+            M.exe(r / f, "#!/bin/sh\n")
+        for d in ("etc/udev/rules.d", "usr/lib/udev/rules.d", "etc/systemd/system", "usr/lib/systemd/system"):
+            (r / d).mkdir(parents=True)
+        (r / "usr/lib/udev/rules.d/60-persistent-storage.rules").write_text('KERNEL!="sr*", IMPORT{builtin}="blkid"\n')
+        for u, a in (("", "-c /etc/casaos/local-storage.conf"), ("-first", "-init")):
+            (r / f"usr/lib/systemd/system/zimaos-local-storage{u}.service").write_text(f"[Service]\nExecStart=/usr/bin/zimaos-local-storage {a}\n")
+        return r
+
+    def test_refused_images(self):
+        def lacks(r):
+            p = self.bash("set -euo pipefail\n" + BOOTSTRAP_FUNCS["hide_drive_lacks"] + f"x=$(hide_drive_lacks {r}); printf %s \"$x\"")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+        r = self.image()
+        self.assertEqual(lacks(r), "")
+        unit = "usr/lib/systemd/system/zimaos-local-storage.service"
+        for change, why in ((lambda: (r / "usr/sbin/partx").unlink(), "no /usr/sbin/partx"),
+                            (lambda: (r / "usr/sbin/blkid").chmod(0o644), "no /usr/sbin/blkid"),
+                            (lambda: (r / "usr/lib/udev/rules.d/60-persistent-storage.rules").write_text("#\n"), "no 60-persistent-storage.rules that runs blkid"),
+                            (lambda: (r / "etc/udev/rules.d/61-bs1-hide-drive.rules").write_text("#\n"), "a /etc/udev/rules.d/61-bs1-hide-drive.rules of its own"),
+                            (lambda: (r / unit).write_text("[Service]\nExecStart=/usr/bin/other\n"), "another zimaos-local-storage.service than 1.8.1's"),
+                            (lambda: (r / "usr/lib/systemd/system/zimaos-local-storage-first.service").unlink(), "another zimaos-local-storage-first.service"),
+                            (lambda: (r / "etc/systemd/system/zimaos-local-storage.service.d").mkdir(), "a drop-in of its own for zimaos-local-storage.service"),
+                            (lambda: (r / "etc/systemd/system/zimaos-local-storage.service").symlink_to("/bin/bash"), "a zimaos-local-storage.service in /etc")):
+            shutil.rmtree(r)
+            self.image()
+            change()
+            out = lacks(r)
+            self.assertIn(why, out)
+            self.assertEqual(out.count("\n"), 0, out)
 
     def test_in_the_bootstrap(self):
         text = BOOTSTRAP.read_text()
-        # From the installed squashfs's sample, in its mode and its directory's.
-        self.assertIn('local_storage_seed "$L/casaos/local-storage.conf.sample" >"$W/local-storage.conf" || die', text)
-        self.assertIn('install -d -m "$(mode "$L/casaos")" -o 0 -g 0 "$U/casaos"\n'
-                      'install -m "$(mode "$L/casaos/local-storage.conf.sample")" -o 0 -g 0 "$W/local-storage.conf" '
-                      '"$U/casaos/local-storage.conf"\n', text)
-        # Read back before p7 is unmounted.
-        at = text.index("isn't the sample with USBAutoMount=False")
-        self.assertLess(text.index('"$U/casaos/local-storage.conf"\n'), at)
-        self.assertLess(at, text.index('umount "$W/overlay"'))
-        block = text[text.index("# Read back: the sample's lines"):].split("\nbad=", 1)[0]
-        for seeded, ok in ((SAMPLE.replace("USBAutoMount=", "USBAutoMount=False"), True), (SAMPLE, False),
-                           (SAMPLE.replace("USBAutoMount=", "USBAutoMount=False").replace("NVME=", "NVME=1"), False)):
-            for d, v in (("L", SAMPLE), ("U", seeded)):
-                (self.t / d / "casaos").mkdir(parents=True, exist_ok=True)
-                (self.t / d / "casaos" / ("local-storage.conf.sample" if d == "L" else "local-storage.conf")).write_text(v)
-            r = self.bash(f'die() {{ echo "DIE $*"; exit 1; }}\nset -euo pipefail\nL={self.t}/L U={self.t}/U\n' + block + "\necho ok")
-            self.assertEqual(r.stdout == "ok\n", ok, r.stdout + r.stderr)
+        self.assertIn('lacks=$(hide_drive_lacks "$W/lower")\n[[ -z $lacks ]] || die ', text)
+        # The seeding itself, run: the four files, their modes, nothing empty.
+        block = text[text.index('hide_drive_helper >"$W/hide-drive"'):text.index("bad=$(find ")]
+        t = self.t
+        for d in ("W", "U/backshot1", "U/systemd/system", "L/udev/rules.d"):
+            (t / d).mkdir(parents=True)
+        r = self.bash(f"set -euo pipefail\numask 022\nW={t}/W U={t}/U L={t}/L HOST=g3\ninstall() {{ local a=(); while (($#)); do case $1 in -o|-g) shift 2 ;; *) a+=(\"$1\"); shift ;; esac; done; command install \"${{a[@]}}\"; }}\n"
+                      "mode() { echo 755; }\nhostname_dropin() { echo x; }\n" + "".join(BOOTSTRAP_FUNCS.values()) + block)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = {str(f.relative_to(t / "U")): (stat.S_IMODE(f.stat().st_mode), f.read_text()) for f in (t / "U").rglob("*") if f.is_file()}
+        d = "systemd/system/zimaos-local-storage"
+        for f, mode, fn in (("backshot1/zimaos-hide-drive", 0o755, "hide_drive_helper"), ("udev/rules.d/61-bs1-hide-drive.rules", 0o644, "hide_drive_rule"),
+                            (f"{d}.service.d/50-bs1-hide-drive.conf", 0o644, "hide_drive_dropin zimaos-local-storage.service"),
+                            (f"{d}-first.service.d/50-bs1-hide-drive.conf", 0o644, "hide_drive_dropin zimaos-local-storage-first.service")):
+            self.assertEqual(got[f], (mode, bootstrap_text(fn)), f)
+        # The setting that did nothing is gone.
+        self.assertNotIn("local_storage_seed", text)
+        self.assertNotIn('"$U/casaos', text)
+        # What the runbook counts in the install's log.
+        self.assertIn("grep -c hide-drive /run/bko-zimaos-run/install.log\"   # 5:", (BS1.parents[2] / "docs/design/zimaos.md").read_text())
 
 
 @unittest.skipUnless(BASH, "needs bash")
 class Guard(M.Base):
-    """drive_guard: the drive isn't mounted on ZimaOS, once its automounter
-    has had its time.  T/mounts: findmnt's lines; T/age: the service's
-    age, a line for each poll.  klog, dmesg: the kernel's log by each."""
+    """drive_guard: the drive is hidden from ZimaOS and not mounted, once its
+    automounter has had its time.  T/mounts: findmnt's lines; T/age: the
+    service's age, a line for each poll.  klog, dmesg: the kernel's log by
+    each.  DEVS: the nodes the kernel has for the drive's label.  The stick is
+    sdb, its own table's partition 4 the drive."""
 
+    UUID = "275ad422-e7df-4e8c-a8f7-54ebd4523eae"
     OWN = "EXT4-fs (nvme0n1p8): mounted filesystem 1f r/w with ordered data mode. Quota mode: none."
-    WAS = OWN + "\nEXT4-fs (sda4): mounted filesystem 2e r/w with ordered data mode. Quota mode: none.\nEXT4-fs (sda4): unmounting filesystem 2e."
+    WAS = OWN + f"\nEXT4-fs (sdb4): mounted filesystem {UUID} r/w with ordered data mode. Quota mode: none.\nEXT4-fs (sdb4): unmounting filesystem {UUID}."
+    HIDDEN = "the drive bs1-g3 is hidden: /dev/sdb4 is on the stick, not in the kernel; nothing has it mounted"
+    TABLE = """label: gpt
+label-id: 110E2F09-BA70-4CD8-820F-2573DB7327E0
+device: /dev/sdb
+unit: sectors
+first-lba: 64
+last-lba: 83886016
+table-length: 248
+sector-size: 512
 
-    def guard(self, mounts="", ages="90", busy="", devs="/dev/sda4", live=False, wait=300, conf=SAMPLE.replace("AutoMount=", "AutoMount=False"),
-              appear="", klog=OWN, dmesg="", switch="yes"):
+/dev/sdb1 : start=          64, size=     1964056, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="ISO9660", attrs="RequiredPartition GUID:60"
+/dev/sdb2 : start=     1964120, size=       10296, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="Appended2"
+/dev/sdb3 : start=     1974416, size=      524288, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="Appended3"
+/dev/sdb4 : start=     2500608, size=    81383424, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="bs1"
+"""
+
+    def guard(self, mounts="", ages="90", busy="", devs="", live=False, wait=300, appear="", klog=OWN, dmesg="", switch="yes", stick="sdb",
+              table=TABLE, label="bs1-g3", parts=(1, 2, 3), start4=None, mountinfo="22 1 8:3 / / ro - squashfs /dev/sda3 ro\n", devs_after=None):
         t = self.t
         (t / "mounts").write_text(mounts)
         (t / "ages").write_text(ages)
-        (t / "conf").write_text(conf)
         (t / "uptime").write_text("1000.25 1.0\n")
-        (t / "sys/fs/ext4/sda4").mkdir(parents=True) if live else None
-        M.exe(self.bin / "blkid", f"#!/bin/sh\n[ \"$*\" = '-c /dev/null -o device -t LABEL=bs1-g3' ] || exit 9\nprintf '{devs}\\n'\n")
+        (t / "devs").write_text(devs + "\n" if devs else "")
+        shutil.rmtree(t / "sys", ignore_errors=True)
+        shutil.rmtree(t / "proc", ignore_errors=True)
+        sys_tree(t / "sys", {"sdb": (USB, parts)})
+        if start4:
+            (t / "sys/block/sdb/sdb3/start").write_text(f"{start4}\n")
+        if live:
+            (t / "sys/fs/ext4" / Path(devs).name).mkdir(parents=True)
+        for pid in ("1", "77"):
+            (t / "proc" / pid).mkdir(parents=True)
+            if mountinfo is not None:
+                (t / "proc" / pid / "mountinfo").write_text(mountinfo)
+        (t / "table").write_text(table)
+        M.exe(self.bin / "sfdisk", f'#!/bin/sh\n[ "$*" = "--dump /dev/sdb" ] && [ -s {t}/table ] || exit 1\ncat {t}/table\n')
+        # As the real one: the label at the drive's place on the disk, and
+        # exit 2 elsewhere; LABEL= by what the kernel has.
+        M.exe(self.bin / "blkid", f"""#!/bin/sh
+case "$*" in
+'-c /dev/null -o device -t LABEL=bs1-g3') cat {t}/devs ;;
+"-p -n ext4,xfs -O $((2500608 * 512)) -S $((81383424 * 512)) -o export /dev/sdb")
+    printf 'DEVNAME=/dev/sdb\\nLABEL={label}\\nUUID={self.UUID}\\nTYPE=ext4\\n' ;;
+'-p -n ext4,xfs -O '*' -o export /dev/sdb') exit 2 ;;
+*) exit 9 ;;
+esac
+""")
         M.exe(self.bin / "findmnt", f"#!/bin/sh\nfor a; do d=$a; done\ngrep \"^$d[ []\" {t}/mounts\n")
         M.exe(self.bin / "umount", f"""#!/bin/sh
 echo "umount $*" >>{t}/umounts
@@ -450,32 +688,74 @@ esac
         for tool, text in (("journalctl", klog), ("dmesg", dmesg)):
             (t / tool).write_text(text + "\n" if text else "")
             M.exe(self.bin / tool, f"#!/bin/sh\ncat {t}/{tool}\n")
-        # Each wait: the next age, and perhaps a mount.
+        # Each wait: the next age, and perhaps a mount, or the nodes gone.
         M.exe(self.bin / "sleep", f"""#!/bin/sh
 echo "sleep $*" >>{t}/sleeps
 [ "$(wc -l <{t}/ages)" -lt 1 ] || sed -i.b 1d {t}/ages
-[ -z "{appear}" ] || printf '%s\\n' "{appear}" >>{t}/mounts
+[ -z "{appear}" ] || {{ printf '%s\\n' "{appear}" >>{t}/mounts; echo "{appear.split(' ')[0]}" >{t}/devs; }}
+[ "{devs_after}" != "$(wc -l <{t}/sleeps)" ] || : >{t}/devs
 """)
-        r = self.bash(f"set +e  # as bs1-common\nLOG=/dev/null BACKUP_LABEL=bs1-g3 DISK_SYS={t}/sys ZIMAOS_UPTIME={t}/uptime "
-                      f"ZIMAOS_STORAGE=zimaos-local-storage.service ZIMAOS_STORAGE_CONF={t}/conf GUARD_AGE=60 GUARD_WAIT={wait} GUARD_SEEN={t}/seen STICK_SWITCH={switch}\n"
-                      "say() { echo \"$*\"; }\n"
-                      + zfuncs("usb_automount", "drive_devs", "drive_mounts", "drive_live", "drive_was_mounted", "storage_age", "drive_guard")
-                      + "drive_guard; echo rc=$?")
+        find = (f"disk={stick}" if stick else 'die "no stick here: nothing is labelled BACKOTTER"')
+        r = self.bash(f"set +e  # as bs1-common\nLOG=/dev/null STEP='the drive, on ZimaOS' BACKUP_LABEL=bs1-g3 DISK_SYS={t}/sys ZIMAOS_UPTIME={t}/uptime ZIMAOS_PROC={t}/proc "
+                      f"ZIMAOS_STORAGE=zimaos-local-storage.service GUARD_AGE=60 GUARD_WAIT={wait} GUARD_SEEN={t}/seen STICK_SWITCH={switch}\n"
+                      "say() { echo \"$*\"; }\ndie() { say \"01:02:03 STOPPED during \\\"$STEP\\\": $*\"; exit 1; }\n"
+                      f"find_stick() {{ config=/dev/sdb3; {find}; }}\n"
+                      + zfuncs("drive_devs", "drive_mounts", "drive_live", "drive_on_disk", "drive_hidden", "drive_was_mounted", "storage_age", "drive_guard")
+                      + "drive_guard; echo \"rc=$? state=$GUARD_STATE\"")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
         return r.stdout
 
     def lines(self, name):
         f = self.t / name
         return f.read_text().splitlines() if f.exists() else []
 
-    def test_not_mounted(self):
+    def test_hidden(self):
         out = self.guard()
-        self.assertIn("USBAutoMount: False", out)
-        self.assertIn("nothing has the drive (/dev/sda4) mounted, zimaos-local-storage.service active for 90 s", out)
-        self.assertIn("rc=0", out)
+        self.assertIn(self.HIDDEN + " (2 mounts read), and this boot's log has no mount of it; zimaos-local-storage.service active for 90 s", out)
+        self.assertIn("rc=0 state=hidden", out)
         self.assertEqual(self.lines("sleeps") + self.lines("umounts"), [])
-        # Another partition's mount isn't the drive's.
-        self.assertIn("rc=0", self.guard(mounts="/dev/sda2 /media/ESP rw\n/dev/sda40 /media/x rw\n"))
+        # Another partition's mount isn't the drive's, nor one named alike.
+        self.assertIn("rc=0", self.guard(mountinfo="22 1 8:18 / /media/ESP rw - vfat /dev/sdb2 rw\n23 1 8:50 / /media/bs1-g30 rw - ext4 /dev/sdb40 rw\n"))
+        # A testbed without the switch says the same.
+        self.assertIn("rc=0 state=hidden", self.guard(switch=""))
+
+    def test_not_shown_to_be_hidden(self):
+        # Each piece of the evidence missing is a failure on g3 (and not the
+        # kernel's word alone, which it has in all of these).
+        for kw, why in ((dict(stick=""), "the stick: no stick here: nothing is labelled BACKOTTER"),
+                        (dict(table=""), "can't read the partition table of the stick (/dev/sdb)"),
+                        (dict(label="other"), "has no partition labelled bs1-g3 in its own table"),
+                        (dict(table=self.TABLE.replace("/dev/sdb4 :", "#")), "has no partition labelled bs1-g3 in its own table"),
+                        (dict(parts=(1, 2, 3, 4)), "the kernel has it, as /dev/sdb4"),
+                        (dict(start4=2500608), "the kernel has it, as /dev/sdb3"),
+                        (dict(mountinfo=None), "no process's mounts could be read"),
+                        (dict(mountinfo=""), "no process's mounts could be read"),
+                        (dict(mountinfo="30 1 8:20 / /DATA/.media/bs1-g3 rw - ext4 /dev/x rw\n"), "a mount of it is left: 30 1 8:20"),
+                        (dict(mountinfo="30 1 8:20 / /mnt/a rw shared:1 - ext4 /dev/sdb4 rw\n"), "a mount of it is left: 30 1 8:20")):
+            out = self.guard(wait=-60, **kw)
+            self.assertIn("isn't shown to be hidden: ", out, kw)
+            self.assertIn(why, out, kw)
+            self.assertIn("rc=1 state=\n", out)
+            self.assertNotIn("is hidden", out)
+
+    def test_a_table_of_4k_sectors(self):
+        table = self.TABLE.replace("sector-size: 512", "sector-size: 4096").replace("start=     2500608, size=    81383424", "start=      312576, size=    10172928")
+        self.assertIn("rc=0 state=hidden", self.guard(table=table))
+
+    def test_in_the_kernel(self):
+        # g3: a failure, mounted or not, once the rule had its time.
+        out = self.guard(devs="/dev/sdb4", parts=(1, 2, 3, 4))
+        self.assertIn("isn't mounted, but ZimaOS's kernel has it (/dev/sdb4) and could mount it", out)
+        self.assertIn("rc=1", out)
+        self.assertEqual(len(self.lines("sleeps")), 3)
+        # Not yet away when looked at, then hidden.
+        (self.t / "sleeps").unlink()
+        self.assertIn("rc=0 state=hidden", self.guard(devs="/dev/sdb4", devs_after=2))
+        # Elsewhere (a separate drive, as mybig512 was) not mounted is enough.
+        out = self.guard(devs="/dev/sdc1", switch="")
+        self.assertIn("nothing has the drive (/dev/sdc1) mounted, zimaos-local-storage.service active for 90 s", out)
+        self.assertIn("rc=0 state=visible", out)
 
     def test_the_automounter_gets_its_time(self):
         out = self.guard(ages="-\n-\n5\n59\n60\n")
@@ -483,59 +763,67 @@ echo "sleep $*" >>{t}/sleeps
         self.assertEqual(len(self.lines("sleeps")), 4)
 
     def test_a_late_mount(self):
-        out = self.guard(ages="5\n7\n9\n", appear="/dev/sda4 /media/bs1-g3 rw,relatime")
+        out = self.guard(ages="5\n7\n9\n", appear="/dev/sdb4 /media/bs1-g3 rw,relatime")
         self.assertIn("ZimaOS HAS THE DRIVE bs1-g3 MOUNTED", out)
         self.assertIn("rc=1", out)
 
     def test_mounted_is_a_failure_once_unmounted_too(self):
-        out = self.guard(mounts="/dev/sda4 /DATA/.media/bs1-g3 rw\n/dev/sda4 /media/bs1-g3 rw\n"
-                                "/dev/sda4[/backshot1] /media/a\\x20b rw\n", conf=SAMPLE)
-        self.assertIn("USBAutoMount: unset", out)
-        for want in ("!!!!   /dev/sda4 /media/bs1-g3 rw", "!!!!   /dev/sda4 /DATA/.media/bs1-g3 rw", "!!!! unmounted /media/bs1-g3",
-                     "!!!! unmounted /DATA/.media/bs1-g3", "!!!! unmounted /media/a b", "it is unmounted now", "rc=1"):
-            self.assertIn(want, out)
-        self.assertEqual(self.lines("mounts"), [])
+        for switch in ("yes", ""):
+            (self.t / "seen").unlink(missing_ok=True)
+            out = self.guard(devs="/dev/sdb4", switch=switch, mounts="/dev/sdb4 /DATA/.media/bs1-g3 rw\n/dev/sdb4 /media/bs1-g3 rw\n"
+                                                                     "/dev/sdb4[/backshot1] /media/a\\x20b rw\n")
+            for want in ("!!!!   /dev/sdb4 /media/bs1-g3 rw", "!!!!   /dev/sdb4 /DATA/.media/bs1-g3 rw", "!!!! unmounted /media/bs1-g3",
+                         "!!!! unmounted /DATA/.media/bs1-g3", "!!!! unmounted /media/a b", "it is unmounted now", "rc=1"):
+                self.assertIn(want, out)
+            self.assertEqual(self.lines("mounts"), [])
 
     def test_still_mounted(self):
-        out = self.guard(mounts="/dev/sda4 /media/bs1-g3 rw\n", busy="/media/bs1-g3")
-        self.assertIn("IT IS STILL MOUNTED, unmounting failed: /dev/sda4 /media/bs1-g3 rw", out)
+        out = self.guard(devs="/dev/sdb4", mounts="/dev/sdb4 /media/bs1-g3 rw\n", busy="/media/bs1-g3")
+        self.assertIn("IT IS STILL MOUNTED, unmounting failed: /dev/sdb4 /media/bs1-g3 rw", out)
         self.assertIn("rc=1", out)
         # Plain umount alone: a lazy one would only hide it.
         self.assertEqual(set(self.lines("umounts")), {"umount /media/bs1-g3"})
 
     def test_mounted_in_another_namespace(self):
-        out = self.guard(live=True)
+        out = self.guard(devs="/dev/sdb4", live=True)
         self.assertIn("in a mount namespace of its own", out)
         self.assertIn("rc=1", out)
 
     def test_no_automounter_is_no_answer(self):
         out = self.guard(ages="-", wait=-60)
         self.assertIn("whether ZimaOS mounts the drive isn't known", out)
+        self.assertIn("journalctl -t bs1-hide-drive", out)
         self.assertIn("rc=1", out)
 
     def test_no_drive_here(self):
-        out = self.guard(devs="", switch="")
-        self.assertIn("nothing here is labelled bs1-g3", out)
-        self.assertIn("rc=0", out)
-        # The stick's own partition is always there: not found, not known.
-        out = self.guard(devs="", wait=-60)
-        self.assertIn("nothing here is labelled bs1-g3, and the drive is the stick's own", out)
+        out = self.guard(switch="", stick="")
+        self.assertIn("nothing here is labelled bs1-g3: the drive isn't plugged in, or can't be read (the stick: no stick here", out)
+        self.assertIn("rc=0 state=absent", out)
+        # But not once it was mounted in this boot.
+        (self.t / "seen").write_text("")
+        out = self.guard(switch="", stick="")
+        self.assertIn("ZimaOS had it mounted in this boot", out)
         self.assertIn("rc=1", out)
 
     def test_the_boot_stays_failed(self):
-        self.assertIn("rc=1", self.guard(mounts="/dev/sda4 /media/bs1-g3 rw\n"))
+        self.assertIn("rc=1", self.guard(devs="/dev/sdb4", mounts="/dev/sdb4 /media/bs1-g3 rw\n"))
         self.assertEqual(self.lines("mounts"), [])
-        out = self.guard()
-        self.assertIn("isn't mounted now, but: this boot has failed the guard already", out)
-        self.assertIn("rc=1", out)
+        # Still in the kernel, or hidden since.
+        for devs in ("/dev/sdb4", ""):
+            out = self.guard(devs=devs)
+            self.assertIn("isn't mounted now, but: this boot has failed the guard already", out)
+            self.assertIn("rc=1", out)
 
     def test_a_mount_gone_before_the_first_look(self):
         for kw in (dict(klog=self.WAS), dict(dmesg="\n".join("[   12.3] " + l for l in self.WAS.splitlines())), dict(klog="", dmesg=self.WAS)):
-            out = self.guard(**kw)
-            self.assertIn("this boot's kernel had it mounted: ", out, kw)
-            self.assertIn("rc=1", out)
+            for devs in ("", "/dev/sdb4"):
+                out = self.guard(devs=devs, **kw)
+                self.assertIn("this boot's kernel had it mounted: ", out, kw)
+                self.assertIn("rc=1", out)
+        # Under another name (the stick was sdc then): by its UUID.
+        self.assertIn("this boot's kernel had it mounted: EXT4-fs (sdc4)", self.guard(klog=self.WAS.replace("sdb4", "sdc4")))
         # Another partition's is none of it.
-        self.assertIn("rc=0", self.guard(klog=self.WAS.replace("sda4", "sda40")))
+        self.assertIn("rc=0", self.guard(klog=self.WAS.replace("sdb4", "sdb40").replace(self.UUID, "2e")))
 
     def test_no_kernel_log_is_no_answer(self):
         for klog in ("", "Linux version 6.12"):
@@ -548,10 +836,36 @@ echo "sleep $*" >>{t}/sleeps
         live = text.split("\nword_live() {", 1)[1].split("\n}\n", 1)[0]
         # Before the long wait, and again just before the record is whole.
         self.assertLess(live.index("drive_guard || die"), live.index("mark_good_wait"))
-        self.assertLess(live.index('echo "LIVE usbautomount'), live.rindex("drive_guard || die"))
+        self.assertLess(live.index('echo "LIVE drive $GUARD_STATE"'), live.rindex("drive_guard || die"))
         self.assertLess(live.rindex("drive_guard || die"), live.index('echo "LIVE result OK"'))
         boot = text.split("\nword_boot_check() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("mounted\" drive_guard\n", boot)
+        self.assertNotIn("USBAutoMount", text)
+
+    @unittest.skipUnless(sbin("sfdisk") and sbin("blkid") and sbin("mkfs.ext4"), "no sfdisk, blkid or mkfs.ext4")
+    def test_on_disk_by_the_real_tools(self):
+        # A disk image, its partition 4 the drive, by the real sfdisk and
+        # blkid: only the disk's name is changed on the way.
+        img = self.t / "d.raw"
+        for label, good in (("bs1-g3", True), ("bs1-g3x", False)):
+            img.unlink(missing_ok=True)
+            with open(img, "wb") as f:
+                f.truncate(64 << 20)
+            subprocess.run([sbin("sfdisk"), "-q", str(img)], input="label: gpt\nsize=8M\nsize=8M\nsize=8M\nname=bs1\n", text=True, check=True, timeout=60)
+            subprocess.run([sbin("mkfs.ext4"), "-q", "-F", "-L", label, "-U", self.UUID, "-E", f"offset={25 << 20}", str(img), "30M"], check=True, timeout=60,
+                           capture_output=True)
+            before = hashlib.sha256(img.read_bytes()).hexdigest()
+            M.exe(self.bin / "sfdisk", f"""#!/bin/sh
+[ "$*" = "--dump /dev/sdb" ] || exit 9
+{sbin('sfdisk')} --dump {img} | sed 's|^{img}|/dev/sdb|'
+""")
+            M.exe(self.bin / "blkid", f"""#!{BASH}
+[ "${{@: -1}}" = /dev/sdb ] || exit 9
+exec {sbin('blkid')} "${{@:1:$#-1}}" {img}
+""")
+            r = self.bash("set +e\nBACKUP_LABEL=bs1-g3\n" + zfuncs("drive_on_disk") + "drive_on_disk sdb; echo rc=$?")
+            self.assertEqual(r.stdout, (f"4 {(25 << 20) // 512} {self.UUID}\n" if good else "") + "rc=0\n", r.stderr)
+            self.assertEqual(hashlib.sha256(img.read_bytes()).hexdigest(), before)
 
 
 @unittest.skipUnless(BASH, "needs bash")

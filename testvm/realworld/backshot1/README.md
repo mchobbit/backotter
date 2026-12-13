@@ -2215,27 +2215,56 @@ words, and the driver has words of its own for them. `cycle`, `phase1` and
 so it could read a testbed's drive (partition 4 of the stick), and its USB
 automounter (`zimaos-local-storage`) mounts every USB partition it can,
 read-write. Its services run as root, and the drive holds `keys/` and the
-runs' passwords. So `zimaos-bootstrap.sh`'s seed turns the automounter off by
-the vendor's own setting: `USBAutoMount=False` in
-`/etc/casaos/local-storage.conf`. That the service honours it is for the
-rehearsal to prove. ZimaOS's web page may be able to turn it on again: leave it
-alone during a run.
+runs' passwords. Its setting for this, `USBAutoMount=False`, has no effect
+(rehearsed 2026-12-13). So `zimaos-bootstrap.sh`'s seed hides the partition:
+
+- A udev rule (`/etc/udev/rules.d/61-bs1-hide-drive.rules`) has the kernel
+  forget any partition of a USB disk whose file system is labelled `bs1-*`, as
+  soon as it appears (`partx -d`). Then there is no `/dev/sdb4` to mount. The
+  stick's own partition table isn't written, and the rescue system sees
+  partition 4 as before.
+- The automounter's two units do the same before they start
+  (`/etc/backshot1/zimaos-hide-drive start`). They don't start at all if the
+  partition can't be taken away. ZimaOS then has no storage service, and slot
+  A may not be marked good.
+- The stick's other partitions stay, and ZimaOS mounts them, read-write.
+  `bs1-to-stick` needs the ESP and `BACKOTTER`.
+
+The helper logs to the journal (`journalctl -t bs1-hide-drive`) and counts in
+`/run/bs1-drive-hidden`. This keeps the automounter from the drive, not a
+service that reads the whole disk by itself (`/dev/sdb`). Leave ZimaOS's web
+page alone during a run, and don't re-read the stick's table there (`partprobe`,
+pulling the stick and plugging it in): the rule hides the partition again, but
+the automounter sees it at the same moment.
 
     backshot1 drive-guard
 
-checks it, on ZimaOS: nothing may have `BACKUP_LABEL` mounted once the
-automounter's service has been active for 60 s (in all five recorded boots
-of the rehearsal, with the automounter on, its mounts were there by the end
-of startup, about 15 s after the kernel's start). It waits up to 6 minutes
-for that. A mount is a failure, not a warning: it names each one, unmounts
-what a plain `umount` will, and stops either way. After such a stop the keys on
-the drive count as read, and it fails for the rest of that boot: it keeps a
-mark (`/run/bs1-drive-seen`), and it reads the kernel's log of the boot, where a
-mount that came and went before it looked shows too (a log without
-even ZimaOS's own ext4 mounts is a failure). Where the drive is on the stick
-(`STICK_SWITCH=yes`), not finding it is one as well. `live` and `boot-check`
-check the same, and `phase1-offline` and `cycle-offline` run `drive-guard`
-after their `wait-host`. Run it yourself after any other `wait-host`.
+checks it, on ZimaOS, once the automounter's service has been active for 60 s
+(in all five recorded boots of a rehearsal with nothing hidden, its mounts
+were there by the end of startup, about 15 s after the kernel's start). It
+waits up to 6 minutes for that. Where the drive is always plugged in
+(`STICK_SWITCH=yes`, g3) it passes only when all of this is so:
+
+- the stick is there, and its own table, read from the disk, has the partition
+  labelled `BACKUP_LABEL`;
+- the kernel has no such partition;
+- no process's mount namespace has it mounted;
+- the kernel's log of this boot has no mount of it, by name or by the file
+  system's UUID (a log without even ZimaOS's own ext4 mounts is a failure).
+
+It then says "the drive bs1-g3 is hidden". A partition that the kernel has is a
+failure there even if nothing has it mounted, and so is one that isn't found. On
+the other testbeds, where the stick or a separate USB drive may be unplugged,
+it also passes when the drive is there and not mounted ("nothing has the drive
+... mounted": the rule hides only partitions labelled `bs1-*`, not a whole
+disk or another label), and when it isn't there at all.
+
+A mount is always a failure, not a warning: it names each one, unmounts what a
+plain `umount` will, and stops either way. After such a stop the keys on the
+drive count as read, and it fails for the rest of that boot: it keeps a mark
+(`/run/bs1-drive-seen`). `live` and `boot-check` check the same, and
+`phase1-offline` and `cycle-offline` run `drive-guard` after their `wait-host`.
+Run it yourself after any other `wait-host`.
 
 While ZimaOS is up, use only its own words, `to-stick --no-drive`, `reboot` and
 `wait-host`. `stage` without `--rescue`, `list`, `plan`,
@@ -2292,12 +2321,13 @@ only sets BootNext, stays unbounded.
 
    Nothing is masked or stopped: a busy or pending updater is refused
    instead. Its record (the `LIVE` lines: the command line, grubenv's keys,
-   BootCurrent, sshd, the failed units, `rauc status`) is kept in
+   BootCurrent, sshd, whether the drive is hidden, the failed units, `rauc
+   status`) is kept in
    `$STATE/zimaos/live.txt`.
-2. `to-stick --no-drive`. With the automounter off, `bs1-to-stick` and
-   `bs1-stick-switch` mount the stick's FAT partitions themselves, as on any
-   OS. Where ZimaOS has them mounted (`/media/ESP`, `/media/BACKOTTER`), they
-   use them there.
+2. `to-stick --no-drive`. ZimaOS has the stick's FAT partitions mounted
+   (`/media/ESP`, `/media/BACKOTTER`): `bs1-to-stick` and `bs1-stick-switch`
+   use them there, and mount them themselves where it hasn't. Neither needs
+   the hidden partition.
 3. `bs1-zimaos backup` on the stick, from the drive, the record on stdin.
    It refuses a record older than 2 h (`BS1_ZIMAOS_LIVE_AGE`). Then it
    refuses any refusal of `dump --disk`, a dump that names the drive,
@@ -2363,7 +2393,7 @@ pushes `bs1-zimaos boot-check` with those files. It checks:
 - slot A marked good within 10 min, `B_OK`, and BootCurrent the entry;
 - `.etc-state`'s generations unchanged (no `/etc` rebuild), no new failed
   unit, and `rauc status` as in the record;
-- nothing has the drive mounted (as `drive-guard`).
+- the drive is hidden, and nothing has had it mounted (as `drive-guard`).
 
 It prints `BOOT: PASS` or `BOOT: FAIL`. ZimaOS mustn't write the drive, so
 its log and `RESULT` wait in `$STATE/zimaos/pending/RUN/ATTEMPT/`. They go

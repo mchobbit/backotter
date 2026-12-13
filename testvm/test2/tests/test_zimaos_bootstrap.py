@@ -348,9 +348,10 @@ class RunState(unittest.TestCase):
 
     def test_settle_not_fatal(self):
         # Every udevadm settle goes through settle(), whose timeout isn't fatal.
+        # But for the seed's helper: a program of its own, on ZimaOS.
         code = [l for l in TEXT.splitlines() if not l.lstrip().startswith("#")]
         bare = [l for l in code if "udevadm settle" in l and not l.startswith("settle() {")]
-        self.assertEqual(bare, [])
+        self.assertEqual(bare, ['    udevadm settle --timeout=20 || say "udevadm settle timed out; going on"'])
         self.assertIn('settle() { udevadm settle || echo', TEXT)
 
 
@@ -869,6 +870,13 @@ class G3(unittest.TestCase):
                 change()
                 self.assertNotEqual(record(), before)
 
+    UUID = "275ad422-e7df-4e8c-a8f7-54ebd4523eae"
+
+    def verdict(self, f):
+        v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
+        self.assertEqual(v.returncode, 0, v.stderr)
+        return [l for l in v.stdout.splitlines() if l.startswith("FAIL")], v.stdout
+
     def test_mounts_seen(self):
         # G3_MOUNTS against this machine's own mount table: / as if it were the stick's.
         dev = next((l.split()[2] for l in open("/proc/self/mountinfo") if l.split()[4] == "/"), None)
@@ -880,40 +888,81 @@ class G3(unittest.TestCase):
 case $1 in -*l*r*|-*r*l*) echo "lsblk: mutually exclusive arguments" >&2; exit 1 ;; esac
 case "$*" in
 *NAME,SERIAL*) printf 'sda BKOZIMATEST\\nsdb BKOSTICK\\n' ;;
-*NAME,LABEL*) printf 'sdb \\nsdb2 ESP\\nsdb4 bs1-g3test\\n' ;;
-*MAJ:MIN,NAME*) printf '250:1 sdb\\n%s sdb4\\n' "${{DEV4:-250:5}}" ;;
+"-lno NAME /dev/sdb") printf 'sdb\\nsdb1\\nsdb2\\nsdb3\\n'; [ -z "${{DEV4:-}}" ] || echo sdb4 ;;
+*MAJ:MIN,NAME*) printf '250:1 sdb\\n%s sdb2\\n' "${{DEV2:-250:3}}"; [ -z "${{DEV4:-}}" ] || echo "$DEV4 sdb4" ;;
 esac
 """)
-            log = "[ -n \"${NOLOG:-}\" ] || echo '%sEXT4-fs (sda7): mounted filesystem x'\n[ \"${WAS:-}\" != %s ] || echo '%sEXT4-fs (sdb4): mounted filesystem y r/w'\n"
+            Path(d, "sfdisk").write_text("""#!/bin/sh
+[ "$*" = "--dump /dev/sdb" ] || exit 1
+printf 'label: gpt\\nsector-size: 512\\n\\n/dev/sdb1 : start=          64, size=     1964056, type=E, attrs="GUID:60"\\n'
+printf '/dev/sdb4 : start=     2500608, size=    81383424, type=0, name="bs1"\\n'
+""")
+            Path(d, "blkid").write_text(f"""#!/bin/sh
+[ "$*" = "-p -n ext4 -O $((2500608 * 512)) -S $((81383424 * 512)) -o export /dev/sdb" ] || exit 2
+printf 'DEVNAME=/dev/sdb\\nLABEL=%s\\nUUID={self.UUID}\\nTYPE=ext4\\n' "${{LABEL4:-bs1-g3test}}"
+""")
+            log = "[ -n \"${NOLOG:-}\" ] || echo '%sEXT4-fs (sda7): mounted filesystem x'\n[ \"${WAS:-}\" != %s ] || echo \"%sEXT4-fs (${AS:-sdb4}): mounted filesystem " + self.UUID + " r/w\"\n"
             Path(d, "journalctl").write_text("#!/bin/sh\n" + log % ("", "journal", ""))
             Path(d, "dmesg").write_text("#!/bin/sh\n" + log % ("[    1.5] ", "dmesg", "[   12.25] "))
-            for n in ("lsblk", "journalctl", "dmesg"):
+            for n in ("lsblk", "sfdisk", "blkid", "journalctl", "dmesg"):
                 Path(d, n).chmod(0o755)
             f = Path(d, "m.txt")
-            for env, serial, bad in (({}, "BKOSTICK", []), ({"DEV4": dev}, "BKOSTICK", ["the drive with the keys", "no partition of the stick"]),
-                                     ({"WAS": "journal"}, "BKOSTICK", ["the drive with the keys"]), ({"WAS": "dmesg"}, "BKOSTICK", ["the drive with the keys"]),
-                                     # No kernel log, or no look: nothing is known.
-                                     ({"NOLOG": "1"}, "BKOSTICK", ["the drive with the keys"]),
-                                     ({}, "OTHER", ["ZimaOS sees the stick", "the drive with the keys", "no partition of the stick"])):
+            sees, kernel, never = "ZimaOS sees the stick", "isn't in ZimaOS's kernel", "nothing on ZimaOS has it mounted"
+            for env, serial, bad in (({}, "BKOSTICK", []),
+                                     # Another partition of the stick mounted: only listed.
+                                     ({"DEV2": dev}, "BKOSTICK", []),
+                                     ({"DEV4": "250:5"}, "BKOSTICK", [kernel]), ({"DEV4": dev}, "BKOSTICK", [kernel, never]),
+                                     ({"WAS": "journal"}, "BKOSTICK", [never]), ({"WAS": "dmesg"}, "BKOSTICK", [never]),
+                                     # Under another name: by its UUID.
+                                     ({"WAS": "dmesg", "AS": "sdc4"}, "BKOSTICK", [never]),
+                                     # Not on the stick, no kernel log, or no look: nothing is known.
+                                     ({"LABEL4": "other"}, "BKOSTICK", [sees, never]),
+                                     ({"NOLOG": "1"}, "BKOSTICK", [never]), ({}, "OTHER", [sees, kernel, never])):
                 e = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], **env)
                 r = subprocess.run(["sh", "-s", "--", serial, "bs1-g3test"], input=heredoc("G3_MOUNTS"), capture_output=True, text=True, timeout=60, env=e)
                 f.write_text(r.stdout + r.stdout)      # two looks
                 self.assertNotIn("sda7", r.stdout)
-                v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
-                self.assertEqual(v.returncode, 0, v.stderr)
-                fails = [l for l in v.stdout.splitlines() if l.startswith("FAIL")]
-                self.assertEqual(len(fails), len(bad), (env, r.stdout, v.stdout))
+                fails, out = self.verdict(f)
+                self.assertEqual(len(fails), len(bad), (env, r.stdout, out))
                 for want, got in zip(bad, fails):
                     self.assertIn(want, got)
+                if env.get("DEV2"):
+                    self.assertRegex(out, r"(?m)^    sdb2 / ")
             # Nothing read (no SSH): no pass.
             f.write_text("")
-            v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
-            self.assertEqual(len(re.findall("(?m)^FAIL ", v.stdout)), 3, v.stdout)
-            # No mountinfo read, or none of the stick's devices looked for.
-            for scanned in ("SCANNED 0 5", "SCANNED 900 0", ""):
-                f.write_text(f"UPTIME 130\nSTICK sdb\nDRIVE sdb4\n{scanned}\nKLOG 2\n")
-                v = self.sh(CHECK + "STICK_SERIAL=BKOSTICK BIG=bs1-g3test\n" + qfn("g3_verdict") + '\ng3_verdict boot "$1"', str(f))
-                self.assertEqual(re.findall("(?m)^FAIL (.{30})", v.stdout), ["boot: ZimaOS has no partition of"[:30]], v.stdout)
+            self.assertEqual(len(self.verdict(f)[0]), 3)
+            good = f"UPTIME 130\nSTICK sdb\nPARTS sdb1 sdb2 sdb3\nONDISK 4 {self.UUID}\nSCANNED 900 4\nKLOG 2\n"
+            f.write_text(good)
+            self.assertEqual(self.verdict(f)[0], [])
+            # Any look of several counts, not the last alone.
+            for a, b, bad in (("SCANNED 900 4", "SCANNED 0 4", [never]), ("SCANNED 900 4", "SCANNED 900 0", [never]), ("SCANNED 900 4\n", "", [never]),
+                              ("PARTS sdb1 sdb2 sdb3\n", "", [sees, kernel]), ("sdb2 sdb3\n", "sdb2 sdb3 sdb4\n", [kernel]),
+                              ("SCANNED", "MOUNTED loop0 /DATA/.media/bs1-g3test ext4 rw\nSCANNED", [never]),
+                              ("SCANNED", "MOUNTED /dev/sdb4 /mnt/a ext4 rw\nSCANNED", [never])):
+                self.assertIn(a, good)
+                # A look that failed shows only as the last one where it is a number.
+                f.write_text(good.replace(a, b) + (good if a == "SCANNED" or "sdb4" in b else ""))
+                fails, out = self.verdict(f)
+                self.assertEqual(len(fails), len(bad), (a, b, out))
+                for want, got in zip(bad, fails):
+                    self.assertIn(want, got)
+
+    def test_seed_seen(self):
+        fn = (CHECK + 'on() { cat "$D/said"; }\n' + qfn("g3_seed") + '\ng3_seed boot "$D/g3-hide-boot.txt"')
+        unit = "UNIT zimaos-local-storage{} {} /etc/systemd/system/zimaos-local-storage{}.service.d/50-bs1-hide-drive.conf\n"
+        good = "## /run/bs1-drive-hidden\nsdb4 partition 4 of sdb\n## journal\n" + unit.format("-first", "active", "-first") + unit.format("", "active", "")
+        for text, n in ((good, 0), (good.replace("sdb4 partition 4 of sdb\n", "cat: no such file\n"), 1), (good.replace("first active", "first failed"), 1),
+                        (good.replace("/etc/systemd/system/zimaos-local-storage.service.d/50-bs1-hide-drive.conf", ""), 1), ("", 2)):
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, "said").write_text(text)
+                r = self.sh(fn, env=dict(D=d))
+                self.assertEqual((r.returncode, r.stdout.count("FAIL")), (0, n), (text, r.stdout, r.stderr))
+        # The words are the helper's, the paths the seed's.
+        boot = (QEMU.parent / "zimaos-bootstrap.sh").read_text()
+        self.assertIn('echo "$1 partition $n of $disk" >>"$SEEN"', boot)
+        for want in ("SEEN=/run/bs1-drive-hidden ", "logger -t bs1-hide-drive ", '/50-bs1-hide-drive.conf"'):
+            self.assertIn(want, boot)
+        self.assertIn('g3_seed "$1" "$W/g3-hide-$1.txt"', qfn("g3_zimaos"))
 
     def test_lsblk_options(self):
         # util-linux's lsblk refuses -l with -r; so does the real one here.

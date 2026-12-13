@@ -70,8 +70,9 @@
 #
 # ZimaOS, offline only (README.md, "ZimaOS"; bs1-zimaos):
 #
-#   backshot1 drive-guard         nothing on ZimaOS has the drive mounted (what has
-#                                 is unmounted, and this fails); after wait-host
+#   backshot1 drive-guard         ZimaOS's kernel hasn't the drive's partition, and
+#                                 nothing has or had it mounted (what has is
+#                                 unmounted, and this fails); after wait-host
 #   backshot1 phase1-offline      ZimaOS's live gate, to-stick --no-drive, the
 #                                 backup on the stick, then ZimaOS again; RUN=...
 #   backshot1 verify-disk NAME    on the stick, after phase2: the restored disk
@@ -95,7 +96,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,92p' "$0"; exit 2; }
+usage() { sed -n '3,93p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -1373,15 +1374,16 @@ reboot-other)
     "$0" wait-host
     ;;
 drive-guard)
-    # On ZimaOS: nothing has the drive mounted, or the protection of its keys
-    # (zimaos-bootstrap.sh's seed) failed, and so does this.
+    # On ZimaOS: the drive is hidden and nothing has it mounted, or the
+    # protection of its keys (zimaos-bootstrap.sh's seed) failed, and so does
+    # this.
     [[ $# -le 1 ]] || die "usage: backshot1 drive-guard"
     zimaos_lane drive-guard
     zimaos_up "drive-guard looks at it"
     machine_check host
     rc=0
     ( exec 9>&-; push_run "$ZIMAOS_GUARD_TIMEOUT" bs1-zimaos drive-guard ) || rc=$?
-    [[ $rc -eq 0 ]] || die "ZimaOS had the drive mounted, or that isn't known (above; exit $rc): its services may have read the drive's keys. Stop here"
+    [[ $rc -eq 0 ]] || die "ZimaOS had the drive mounted, could have, or that isn't known (above; exit $rc): its services may have read the drive's keys. Stop here"
     ;;
 phase1-offline)
     # ZimaOS (docs/design/zimaos.md, "BackShot1, offline only"): it mustn't

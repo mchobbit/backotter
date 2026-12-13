@@ -119,11 +119,13 @@
 #              ZimaOS's among them, from BootOrder (QemuBootOrderLib.c).  The
 #              stick's switch is at "internal", by bs1-stick-switch itself.
 #   ZimaOS     at both boots, SETTLE s after startup: the stick's GRUB started
-#              first and left (the serial console), the seed's
-#              /etc/casaos/local-storage.conf says USBAutoMount=False, ZimaOS
-#              sees the stick and its partition 4, has none of the stick
-#              mounted, in any process's mount namespace, and its kernel never
-#              mounted partition 4 since it started (g3-mounts-NAME.txt).
+#              first and left (the serial console), ZimaOS sees the stick,
+#              partition 4 is in the stick's own table and not in the kernel,
+#              nothing has it mounted, in any process's mount namespace, and
+#              the kernel never mounted it since it started (g3-mounts-
+#              NAME.txt); the seed's helper took it away, and the automounter
+#              runs (g3-hide-NAME.txt).  Partitions 1-3, which ZimaOS mounts,
+#              are only listed.
 # The same space: the image and the logs go into stick.qcow2, not mybig512.raw.
 #
 # Prints PASS and exits 0 if all of that held.
@@ -389,43 +391,76 @@ find . -printf '%P %y %m %U:%G %s %T@ %C@ %n %l\n' | LC_ALL=C sort
 find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2
 EOS
 )
-# G3_MOUNTS: sh for ZimaOS, as root: the disk with serial $1 (STICK) and its
-# partition labelled $2 (DRIVE), by kernel name; each mount of any of it in
-# any process's mount namespace, by device number (MOUNTED NAME TARGET FSTYPE
-# OPTIONS); what this boot's kernel said of its file systems (KERNEL ...: an
-# ext4 mount that is gone again still shows there).  And that it looked at
-# all: SCANNED, the mountinfo lines read and the stick's devices looked for;
-# KLOG, the kernel log's ext4 mounts, ZimaOS's own p7 and p8 among them.
+# G3_MOUNTS: sh for ZimaOS, as root: the disk with serial $1 (STICK); the
+# partitions of it the kernel has (PARTS); the one of its own table, on disk,
+# whose ext4 is labelled $2, the drive (ONDISK NUMBER UUID); each mount of any
+# of it in any process's mount namespace, by device number, or at any .../$2
+# (MOUNTED NAME TARGET FSTYPE OPTIONS); what this boot's kernel said of its
+# file systems, by name or the drive's UUID (KERNEL ...: an ext4 mount that is
+# gone again still shows there).  And that it looked at all: SCANNED, the
+# mountinfo lines read and the stick's devices looked for; KLOG, the kernel
+# log's ext4 mounts, ZimaOS's own p7 and p8 among them.
 G3_MOUNTS=$(cat <<'EOS'
+PATH=$PATH:/usr/sbin:/sbin
 d=$(lsblk -dnro NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2 == s { print $1 }')
-p=
-[ -z "$d" ] || p=$(lsblk -lno NAME,LABEL "/dev/$d" 2>/dev/null | awk -v l="$2" '$2 == l { print $1 }')
 echo "UPTIME $(cut -d. -f1 /proc/uptime)"
 echo "STICK ${d:-none}"
-echo "DRIVE ${p:-none}"
 [ -n "$d" ] || exit 0
+echo "PARTS" $(lsblk -lno NAME "/dev/$d" | grep -vxF "$d")
+u=$(sfdisk --dump "/dev/$d" 2>/dev/null | sed -n 's|^/dev/[a-z]*\([0-9]*\) : start= *\([0-9]*\), size= *\([0-9]*\),.*|\1 \2 \3|p' |
+    while read -r n s z; do
+        o=$(blkid -p -n ext4 -O $((s * 512)) -S $((z * 512)) -o export "/dev/$d" 2>/dev/null)
+        [ "$(printf '%s\n' "$o" | sed -n 's/^LABEL=//p')" != "$2" ] || echo "$n $(printf '%s\n' "$o" | sed -n 's/^UUID=//p')"
+    done)
+echo "ONDISK ${u:-none}"
+u=${u#* }
 devs=$(lsblk -lno MAJ:MIN,NAME "/dev/$d" | tr '\n' ' ')
-cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" '
+cat /proc/[0-9]*/mountinfo 2>/dev/null | awk -v devs="$devs" -v label="$2" '
     BEGIN { n = split(devs, w, " "); for (i = 1; i < n; i += 2) dev[w[i]] = w[i + 1] }
-    $3 in dev { for (i = 7; i <= NF; i++) if ($i == "-") break; print "MOUNTED " dev[$3] " " $5 " " $(i + 1) " " $6 }
+    $3 in dev || $5 ~ ("/" label "$") {
+        for (i = 7; i <= NF; i++) if ($i == "-") break
+        print "MOUNTED " ($3 in dev ? dev[$3] : $(i + 2)) " " $5 " " $(i + 1) " " $6
+    }
     END { print "SCANNED " NR " " int(n / 2) }' | sort -u
 k=$({ journalctl -k -b --no-pager -o cat; dmesg; } 2>/dev/null | sed 's/^\[[^]]*\] *//')
 echo "KLOG $(printf '%s\n' "$k" | grep -c 'EXT4-fs ([^)]*): mounted')"
-printf '%s\n' "$k" | grep -E "fs \($d[0-9]*\)" | sort -u | sed 's/^/KERNEL /'
+printf '%s\n' "$k" | grep -E "fs \($d[0-9]*\)|${u:-fs \($d\)}" | sort -u | sed 's/^/KERNEL /'
 EOS
 )
 # g3_verdict NAME FILE: FILE (G3_MOUNTS's output, once or more) held to what
-# g3 needs: a drive with keys that ZimaOS can read is a FAIL, and so is a
-# look that read no kernel log or no mounts.
+# g3 needs: the drive with the keys is on the stick, ZimaOS's kernel hasn't
+# it, and nothing has or had it mounted.  A look that read no kernel log or no
+# mounts is a FAIL.  The stick's other partitions, which ZimaOS mounts and
+# bs1-to-stick needs, are only listed.
 g3_verdict() {
-    local n=$1 f=$2 p k s
-    p=$(sed -n 's/^DRIVE //p' "$f" | tail -n 1)
+    local n=$1 f=$2 d p k s u
+    d=$(sed -n 's/^STICK //p' "$f" | tail -n 1)
+    p=$(sed -n 's/^PARTS //p' "$f" | tail -n 1)
+    read -r _ _ u < <(grep '^ONDISK ' "$f" | tail -n 1) || true
     k=$(sed -n 's/^KLOG //p' "$f" | tail -n 1)
     s=$(sed -n 's/^SCANNED //p' "$f" | tail -n 1)
-    check "$n: ZimaOS sees the stick ($STICK_SERIAL) and its partition $BIG (${p:-unread})" bash -c '[[ $1 =~ ^sd[a-z]+4$ ]] && ! grep -qE "^(STICK|DRIVE) none" "$2"' bash "$p" "$f"
-    check "$n: $BIG, the drive with the keys, isn't mounted on ZimaOS, and this boot's kernel never mounted it (${k:-0} ext4 mounts in its log)" bash -c '[[ $3 -gt 0 ]] && ! grep -qE "^MOUNTED $1 |^KERNEL EXT4-fs \($1\): .*mounted" "$2"' bash "${p:-none}" "$f" "${k:-0}"
-    check "$n: ZimaOS has no partition of the stick mounted (mounts read, the stick's devices: ${s:-none})" bash -c '[[ $2 =~ ^[1-9][0-9]*\ ([2-9]|[1-9][0-9]+)$ ]] && ! grep -q "^MOUNTED " "$1"' bash "$f" "$s"
-    grep '^MOUNTED ' "$f" | sort -u | sed 's/^/    /' || true
+    check "$n: ZimaOS sees the stick ($STICK_SERIAL: ${p:-unread}), and $BIG is partition 4 of its own table" \
+        bash -c '[[ $1 =~ ^sd[a-z]+$ && " $2 " == *" ${1}2 ${1}3 "* && $3 =~ ^[0-9a-f-]{36}$ ]] && grep -qx "ONDISK 4 $3" "$4" && ! grep -qE "^(STICK|ONDISK) none" "$4"' bash "$d" "$p" "$u" "$f"
+    check "$n: $BIG, the drive with the keys, isn't in ZimaOS's kernel, at any look" \
+        bash -c 'grep -q "^PARTS ." "$2" && ! grep -qE "^PARTS (.* )?${1}4( |$)" "$2"' bash "${d:-none}" "$f"
+    check "$n: nothing on ZimaOS has it mounted, and this boot's kernel never mounted it (${k:-0} ext4 mounts in its log; mounts read, the stick's devices: ${s:-none})" \
+        bash -c '[[ $4 -gt 0 && $5 =~ ^[1-9][0-9]*\ ([2-9]|[1-9][0-9]+)$ && -n $3 ]] &&
+            ! grep -qE "^MOUNTED (/dev/)?${2}4 |^MOUNTED [^ ]+ [^ ]*/$6 |^KERNEL (EXT4|XFS)[^(]*\(${2}4\)|^KERNEL .*$3" "$1"' bash "$f" "${d:-none}" "$u" "${k:-0}" "$s" "$BIG"
+    echo "    mounted of the stick's other partitions (recorded only):"
+    grep '^MOUNTED ' "$f" | cut -d' ' -f2-4 | sort -u | sed 's/^/    /' || true
+}
+# g3_seed NAME FILE: what the seed did in this ZimaOS boot, into FILE: its
+# helper took partition 4 out of the kernel, and both units of the automounter
+# started with its drop-in.
+g3_seed() {
+    on root 'echo "## /run/bs1-drive-hidden"; cat /run/bs1-drive-hidden
+             echo "## journal"; journalctl -b -t bs1-hide-drive -o short-monotonic --no-pager
+             for u in zimaos-local-storage-first zimaos-local-storage; do
+                 echo "UNIT $u $(systemctl is-active $u.service) $(systemctl show -p DropInPaths --value $u.service)"
+             done' >"$2" 2>&1 || true
+    check "$1: the seed's helper took partition 4 out of the kernel (${2##*/})" grep -qE '^sd[a-z]+4 partition 4 of sd[a-z]+$' "$2"
+    check "$1: both units of zimaos-local-storage started, with the seed's drop-in" \
+        bash -c '[[ $(grep -cE "^UNIT [a-z-]+ active .*/50-bs1-hide-drive\.conf" "$1") == 2 ]]' bash "$2"
 }
 # g3_left CONSOLE: how many times the stick's GRUB said there that it leaves
 # for the internal disk (bs1-stick-switch's words; OVMF's console is the
@@ -516,7 +551,7 @@ g3_zimaos() {
     on root "sh -s -- $STICK_SERIAL $BIG" <<<"$G3_MOUNTS" >"$W/g3-mounts-$1.txt" 2>&1 || true
     g3_verdict "$1" "$W/g3-mounts-$1.txt"
     check "$1: the stick's GRUB started first and left for the internal disk (console-$1.log)" test "$(g3_left "$W/console-$1.log")" -ge 1
-    check "$1: /etc/casaos/local-storage.conf says USBAutoMount=False" on root "grep -qixE 'USBAutoMount[[:space:]]*=[[:space:]]*false[[:space:]]*' /etc/casaos/local-storage.conf"
+    g3_seed "$1" "$W/g3-hide-$1.txt"
 }
 
 echo "== rescue: the stick, $SERIAL (made old here), $BIG and the decoy"

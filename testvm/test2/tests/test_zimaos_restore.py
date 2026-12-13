@@ -1082,6 +1082,11 @@ def g3_section():
     return QTEXT[QTEXT.index("# --- g3 "):QTEXT.index("# --- bs1 ")]
 
 
+def heredoc_of(name):
+    """The text NAME=$(cat <<'EOS' ... EOS) holds."""
+    return re.search(rf"(?ms)^{name}=\$\(cat <<'EOS'\n(.*?\n)EOS\n\)", QTEXT).group(1)
+
+
 def early_defs():
     """The script's own variables, from OVMF= to fails=(), with its G3 ones."""
     return QTEXT[QTEXT.index("OVMF=/usr/share/OVMF"):QTEXT.index("\nfails=()\n")]
@@ -1172,11 +1177,11 @@ class G3(unittest.TestCase):
     def test_steps(self):
         run = qfn("g3_run")
         steps = re.findall(r"(?m)^\s*(?:if )?(bs1_step|bs1_wait_host|drv) (g\d\d)-([a-z0-9-]+)(?: ([a-z0-9-]+))?", run)
-        self.assertEqual([s for _, s, _, _ in steps], [f"g{n:02}" for n in range(1, 24)])
+        self.assertEqual([s for _, s, _, _ in steps], [f"g{n:02}" for n in range(1, 25)])
         self.assertEqual([w or n for _, _, n, w in steps], [
             "drive-guard", "to-stick", "stage", "reboot", "wait-host", "drive-guard", "phase1-offline",
             "stage", "reboot", "wait-host", "phase1-offline",
-            "to-stick", "plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check", "cycle-offline", "to-stick", "reboot", "wait-host"])
+            "to-stick", "plan", "phase2", "verify-disk", "reboot", "wait-host", "drive-guard", "boot-check", "cycle-offline", "to-stick", "reboot", "wait-host", "drive-guard"])
         drv = DRIVER.read_text()
         for _, _, n, w in steps:
             self.assertRegex(drv, rf"(?m)^{re.escape(w or n)}\)$")
@@ -1191,8 +1196,10 @@ class G3(unittest.TestCase):
         # last watched boot's verdict (it mounts partition 4).
         self.assertEqual(re.findall(r"(?m)^    g3_guarded (\d) (\S+)\.log", run),
                          [("1", "g01-drive-guard"), ("1", "g06-drive-guard"), ("3", "g11-phase1-offline"), ("1", "g18-drive-guard"),
-                          ("1", "g19-boot-check"), ("2", "g20-cycle-offline")])
-        self.assertTrue(run.rstrip("}\n").endswith("g3_boot g3-guard\n    g3_guard_mounted"), run[-200:])
+                          ("1", "g19-boot-check"), ("2", "g20-cycle-offline"), ("1", "g24-drive-guard")])
+        self.assertTrue(run.rstrip("}\n").endswith("g3_boot g3-guard\n    g3_readd\n    bs1_step g24-drive-guard drive-guard || return 0\n"
+                                                   "    g3_guarded 1 g24-drive-guard.log\n    g3_guard_mounted"), run[-200:])
+        self.assertIn('g3_seed "$n" "$BS1/g3-hide-$n.txt"', qfn("g3_boot"))
         self.assertLess(run.index("g3_sentinel end"), run.index('g3_drive_secrets "$run"'))
         # The wrong password first, then the right one; the sentinel twice.
         at = [run.index(x) for x in ("g3_password wrong-password", "g07-phase1-wrong", "g3_password password", "g11-phase1-offline phase1-offline",
@@ -1202,30 +1209,82 @@ class G3(unittest.TestCase):
         self.assertIn("refused the login of %s for %s (HTTP %d)", (QEMU.parent / "backshot1" / "bs1-common").read_text())
 
     def test_guarded(self):
-        ok = "01:02:03 nothing has the drive (/dev/sdb4) mounted, zimaos-local-storage.service active for 61 s\n"
-        none = "01:02:03 nothing here is labelled bs1-g3test: the drive isn't plugged in, or can't be read\n01:02:03 DRIVE GUARD OK\n"
-        self.assertIn('say "nothing has the drive ($devs) mounted, ', (QEMU.parent / "backshot1" / "bs1-zimaos").read_text())
+        z = (QEMU.parent / "backshot1" / "bs1-zimaos").read_text()
+        said = re.search(r'say "(the drive \$BACKUP_LABEL is hidden: .*)"\n', z).group(1)
+        ok = "01:02:03 " + self.sh('BACKUP_LABEL=bs1-g3test HIDDEN_PART=sdb4 HIDDEN_SCAN=900 ZIMAOS_STORAGE=x.service age=61\necho "' + said + '"').stdout
+        self.assertIn("/dev/sdb4 is on the stick", ok)
+        none = "01:02:03 nothing has the drive (/dev/sdb4) mounted, x.service active for 61 s\n01:02:03 DRIVE GUARD OK\n"
         with tempfile.TemporaryDirectory() as d:
             for text, n, good in ((ok, 1, True), (none, 1, False), (ok + ok, 2, True), (ok, 2, False), ("", 1, False)):
                 Path(d, "x.log").write_text(text)
                 r = self.sh(CHECK + qfn("g3_guarded") + f"\ng3_guarded {n} x.log", env=dict(BS1=d, BIG="bs1-g3test"))
                 self.assertEqual(r.stdout.startswith("ok "), good, (text, n, r.stdout, r.stderr))
 
+    def fake_zimaos(self, d, rule=True, comes_back=True):
+        """ZimaOS's tools over D/sdb4 (the partition, in the kernel) and
+        D/hidden (the helper's marks): the rule takes it away as it comes."""
+        (Path(d) / "bin").mkdir()
+        took = f"rm {d}/sdb4; echo 'sdb4 partition 4 of sdb' >>{d}/hidden" if rule else ":"
+        for n, body in (("lsblk", "echo 'sda BKOZIMATEST'; echo 'sdb BKOSTICK'"),
+                        ("partx", f'[ "$*" = "-a --nr 4 /dev/sdb" ] || exit 64; {f"touch {d}/sdb4" if comes_back else "exit 1"}'),
+                        ("partprobe", '[ "$*" = /dev/sdb ] || exit 64'),
+                        ("udevadm", f'echo "udevadm $*" >>{d}/did; case "$*" in settle*) [ ! -e {d}/sdb4 ] || {{ {took}; }} ;; esac'),
+                        ("mount", f'echo "mount $*" >>{d}/did; [ -e {d}/sdb4 ]'), ("sleep", ":")):
+            Path(d, "bin", n).write_text(f"#!/bin/sh\n{body}\n")
+            Path(d, "bin", n).chmod(0o755)
+        Path(d, "hidden").write_text("sdb4 partition 4 of sdb\n")
+
+        def run(name, *args):
+            text = heredoc_of(name).replace("/run/bs1-drive-hidden", f"{d}/hidden").replace("/sys/class/block/${d}4", f"{d}/${{d}}4")
+            return subprocess.run(["sh", "-s", "--", *args], input=text, capture_output=True, text=True, timeout=60,
+                                  env=dict(os.environ, PATH=f"{d}/bin" + os.pathsep + os.environ["PATH"]))
+        return run
+
+    def test_readd(self):
+        fn = (CHECK + 'on() { case $(cat) in *partprobe*) cat "$D/said" ;; *) echo look ;; esac; }\nsleep() { :; }\n'
+              'g3_verdict() { echo "verdict $1 $(grep -c look "$2")"; }\nG3_READD="partprobe" G3_MOUNTS=x\n' + qfn("g3_readd") + "\ng3_readd")
+        for kw, how, want, n in ((dict(), "partx", ["EXIT 0", "GONE", "HIDDEN 1 2"], 0), (dict(), "partprobe", ["EXIT 0", "GONE", "HIDDEN 1 1"], 1),
+                                 (dict(rule=False), "partx", ["EXIT 0", "THERE", "HIDDEN 1 1"], 2), (dict(comes_back=False), "partx", ["EXIT 1", "GONE", "HIDDEN 1 1"], 1)):
+            with tempfile.TemporaryDirectory() as d:
+                r = self.fake_zimaos(d, **kw)("G3_READD", "BKOSTICK", how)
+                self.assertEqual(r.stdout.splitlines(), want, (kw, r.stderr))
+                Path(d, "said").write_text(r.stdout)
+                r = self.sh(fn, env=dict(D=d, BS1=d, STICK_SERIAL="BKOSTICK", BIG="bs1-g3test"))
+                # The same words for both ways: partx must have brought it back.
+                self.assertEqual((r.returncode, r.stdout.count("FAIL")), (0, n), (kw, r.stdout, r.stderr))
+                self.assertIn("verdict g3: after partx 6\n", r.stdout)
+                self.assertIn("verdict g3: after partprobe 6\n", r.stdout)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.fake_zimaos(d)("G3_READD", "OTHER", "partx").stdout, "no stick\n")
+
+    def test_mount_by_hand(self):
+        with tempfile.TemporaryDirectory() as d:
+            at = d + "/at"
+            r = self.fake_zimaos(d)("G3_MOUNT_DRIVE", "BKOSTICK", at)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # udev's queue is stopped meanwhile, and started again whatever happens.
+            self.assertEqual(Path(d, "did").read_text().splitlines(),
+                             ["udevadm control --stop-exec-queue", f"mount -t ext4 -o ro,noload /dev/sdb4 {at}", "udevadm control --start-exec-queue"])
+        with tempfile.TemporaryDirectory() as d:
+            r = self.fake_zimaos(d, comes_back=False)("G3_MOUNT_DRIVE", "BKOSTICK", d + "/at")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(Path(d, "did").read_text().splitlines(), ["udevadm control --stop-exec-queue", "udevadm control --start-exec-queue"])
+
     def test_guard_mounted(self):
         seen = ("!!!! ZimaOS HAS THE DRIVE bs1-g3test MOUNTED: its services can read ...\n"
                 "!!!!   /dev/sdb4 /run/bko-g3-mounted ro,noload\n!!!! unmounted /run/bko-g3-mounted\n")
         again = "!!!! the drive bs1-g3test isn't mounted now, but: this boot has failed the guard already\n"
-        fn = (CHECK + 'on() { echo "$2" >>"$D/on"; case $2 in mkdir*) [[ $MOUNT == ok ]] ;; *) [[ $GONE == yes ]] ;; esac; }\n'
-              'drv() { if [[ $1 == g24* ]]; then printf %s "$SEEN" >"$BS1/$1.log"; return $RC1; else printf %s "$AGAIN" >"$BS1/$1.log"; return $RC2; fi; }\n'
+        fn = (CHECK + 'G3_MOUNT_DRIVE=x\non() { echo "$2" >>"$D/on"; case $2 in "sh -s"*) [[ $MOUNT == ok ]] ;; *) [[ $GONE == yes ]] ;; esac; }\n'
+              'drv() { if [[ $1 == g25* ]]; then printf %s "$SEEN" >"$BS1/$1.log"; return $RC1; else printf %s "$AGAIN" >"$BS1/$1.log"; return $RC2; fi; }\n'
               + qfn("g3_guard_mounted") + '\ng3_guard_mounted; echo "fails=${#fails[@]}"')
         good = dict(MOUNT="ok", GONE="yes", SEEN=seen, AGAIN=again, RC1="1", RC2="1")
         for change, n in (({}, 0), (dict(MOUNT="no"), 1), (dict(RC1="0"), 1), (dict(RC2="0"), 1), (dict(GONE="no"), 1),
                           (dict(SEEN="ssh: timed out\n"), 1), (dict(AGAIN=""), 1)):
             with tempfile.TemporaryDirectory() as d:
-                r = self.sh(fn, env={**good, "D": d, "BS1": d, "BIG": "bs1-g3test", **change})
+                r = self.sh(fn, env={**good, "D": d, "BS1": d, "BIG": "bs1-g3test", "STICK_SERIAL": "BKOSTICK", **change})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.count("FAIL"), n, (change, r.stdout))
-                self.assertIn("mount -t ext4 -o ro,noload LABEL=bs1-g3test /run/bko-g3-mounted", Path(d, "on").read_text())
+                self.assertIn("sh -s -- BKOSTICK /run/bko-g3-mounted\n", Path(d, "on").read_text())
 
     def setup(self, d):
         """bs1_setup and g3_setup in D, over a fake ssh; returns BS1."""

@@ -197,18 +197,10 @@ never `work_etc` or `.etc-state`. It contains:
 - `ssh/ssh_host_ed25519_key{,.pub}`: the fixed host key. zimaos-etc-overlay's
   identity paths carry `ssh_host_*` across generations.
 - `hostname`.
-- `casaos/local-storage.conf`: the image's own `local-storage.conf.sample`
-  with `USBAutoMount=False` in place of its empty `USBAutoMount=`, made from
-  the sample on the disk and read back (only that line may differ). 1.8.1
-  ships the sample but no `local-storage.conf`, and
-  `zimaos-local-storage.service` runs `zimaos-local-storage -c
-  /etc/casaos/local-storage.conf` (`Restart=always`). That service mounts
-  every USB partition it can read. A testbed's drive is ext4 on the stick and
-  holds keys, so it must not. The script refuses an image whose service,
-  sample or missing conf is otherwise. **That the service honours the
-  setting isn't proven**: its binary has the name and parses booleans, and
-  the g3 rehearsal is to show the effect. `bs1-zimaos`'s guard checks it at
-  each boot.
+- The hidden drive ("Hiding the drive", below):
+  `udev/rules.d/61-bs1-hide-drive.rules`, `backshot1/zimaos-hide-drive`, and
+  `50-bs1-hide-drive.conf` in `systemd/system/zimaos-local-storage.service.d/`
+  and `systemd/system/zimaos-local-storage-first.service.d/`.
 - `backshot1/zimaos-first-boot-hostname` and
   `systemd/system/casaos-first-boot.service.d/50-bko-hostname.conf` (see
   "Host name").
@@ -217,6 +209,58 @@ never `work_etc` or `.etc-state`. It contains:
 600. p8's root stays 755 root, so sshd's StrictModes accepts it.
 
 The image's own `/root` is in the read-only squashfs and is not used.
+
+### Hiding the drive
+
+`zimaos-local-storage` mounts every USB partition it can read, read-write. A
+testbed's drive is partition 4 of its stick (ext4, labelled `bs1-NAME`) and
+holds keys and passwords, so ZimaOS must not have it.
+
+**Tried, no effect: `USBAutoMount=False`** in `/etc/casaos/local-storage.conf`
+(the vendor's own setting; 1.8.1 ships only a sample, with it empty). In the
+first `G3=1` rehearsal (2026-12-13, cinqcent's
+`/bkoscratch/zimaos-g3reh1-records`) 1.8.1 mounted every partition of the stick
+all the same, at both boots, each at `/media/LABEL`, `/DATA/.media/LABEL` and
+`/var/lib/casaos_data/.media/LABEL`, partition 4 among them. The seed no longer
+has it.
+
+**What the seed does instead: the kernel forgets the partition** (`partx -d`,
+the BLKPG ioctl). The stick's table on disk is never written.
+
+- `61-bs1-hide-drive.rules` matches a partition of a USB disk whose
+  `ID_FS_LABEL` is `bs1-*`, at any event but `remove`. It sorts after
+  `60-persistent-storage.rules`, whose blkid reads the label, and before
+  udisks's and systemd's rules, which it tells to leave the partition alone.
+  Its `RUN` program runs after udev has closed the partition. udev's sandbox
+  allows the ioctl but no mount or umount, so the helper only removes.
+- `zimaos-hide-drive event NAME` removes the partition. While something has it
+  open the kernel says EBUSY: it tries for 5 s, as udev's or a service's look is
+  short, then logs that it can't (it is mounted).
+- `zimaos-hide-drive start` is the `ExecStartPre` of
+  `zimaos-local-storage-first.service` (the `-init` oneshot) and
+  `zimaos-local-storage.service`. It settles udev, probes each USB partition
+  itself (`blkid -p`) and removes a `bs1-*` one. If none has been hidden yet, it
+  looks again until the machine has been up 30 s: a stick the kernel finds only
+  after the service has started would be a race. If it can't remove or read a
+  partition it exits 1, and the unit doesn't start. `zimaos-local-storage`
+  gets `TimeoutStartSec=120` for this (the image's default is 60 s).
+
+A partition that comes back (a re-read of the table, the stick pulled and
+plugged in) gets the same event and goes again. **There the rule races the
+service**, which listens to the kernel's events itself. The rehearsal
+tries it (`partx -a`, `partprobe`); if the service wins, the helper can't
+remove a mounted partition, and the guard fails the boot.
+
+A whole disk with a file system and no partition can't be hidden so. A service
+that reads `/dev/sdb` itself could still read the drive.
+
+The script refuses an image without what this needs: `partx`, `blkid`,
+`udevadm`, bash, `cat`, `readlink`, `sleep` and `logger` at the paths used, the
+blkid rule, the two units with 1.8.1's `ExecStart`, and no drop-in or rule of
+the same name. All are in 1.8.1's squashfs (util-linux 2.41.3, systemd 258.7).
+
+These files are in p7, so they are in the backup (p7 goes raw) and come back
+with a restore: the restored ZimaOS hides the drive too.
 
 ### Host name
 
@@ -808,11 +852,13 @@ The decisions above were for mybig512, an XFS drive of its own. A testbed's
 drive is an ext4 partition of the stick, its repositories are on Bigfoot's
 REST server, and its stick starts first. What that changed:
 
-- **ZimaOS is told not to mount USB disks** (the seed's
-  `local-storage.conf`, above), and `drive-guard` checks it: a word of
-  `bs1-zimaos` and the driver, also part of `live` and `boot-check`. Nothing
-  may have `BACKUP_LABEL` mounted once `zimaos-local-storage` has been active
-  for 60 s. Rehearsal 5's records have the automounter's mounts in all five
+- **The drive's partition is hidden from ZimaOS's kernel** ("Hiding the
+  drive", above), and `drive-guard` checks it: a word of `bs1-zimaos` and the
+  driver, also part of `live` and `boot-check`. Once `zimaos-local-storage` has
+  been active for 60 s the partition must be in the stick's own table, not in
+  the kernel, mounted nowhere, and never mounted by this boot's kernel. Without
+  `STICK_SWITCH` a drive that is there and not mounted, or not there, passes
+  too (README.md, "The drive and ZimaOS"). Rehearsal 5's records have the automounter's mounts in all five
   boots by the end of startup, about 15 s after the kernel's start. If
   something has it, the guard names the mounts, unmounts them and stops all
   the same: a service of ZimaOS's could have read the keys. It also counts a
@@ -864,7 +910,9 @@ old bytes. Nor, since this PASS: the driver as merged with main (2026-12-13:
 before a real machine; its conf has no `STICK_SWITCH`, so g3's switch stays
 uncovered. Next: the rehearsal's g3 mode (`G3=1`: a SATA disk, an ext4 drive on
 the stick, the switch, a throwaway REST server on the KVM host), which must
-also prove that `USBAutoMount=False` works. Then g3 ("Real run").
+also prove that the drive stays hidden. Its first run (2026-12-13) showed that
+`USBAutoMount=False` does nothing, and failed; the hiding came after it and has
+not run on ZimaOS yet. Then g3 ("Real run").
 
 ## Real run: g3, not yet run
 
@@ -873,8 +921,8 @@ one install, one backup and one restore. A `cycle-offline` round more needs the
 user's word. The install ERASES g3's internal disk: TUXEDO's install goes, its
 backup and the controller's copy of it stay.
 
-**Not before the g3 rehearsal (`G3=1`) has passed**, with
-`USBAutoMount=False` shown to work there.
+**Not before the g3 rehearsal (`G3=1`) has passed**, with partition 4 hidden at
+every ZimaOS boot there.
 
 | `--on` | SERIAL (`INTERNAL_SERIAL`) | drive (`BACKUP_LABEL`, ext4, on the stick) | HOSTNAME (`SOURCE_HOST`) |
 |---|---|---|---|
@@ -919,7 +967,7 @@ rescue "sudo -n sha256sum $B/zimaos/$IMG"                     # cac2fe96...
 ```
 rescue "sudo -n bash $B/zimaos/zimaos-bootstrap.sh --detach $SER $B/zimaos/$IMG $B/keys g3"
 rescue "sudo -n sh -c 'cat /run/bko-zimaos-run/exit; tail -n 3 /run/bko-zimaos-run/install.log'"   # repeat until: 0, BKO-ZIMAOS-INSTALL-OK
-rescue "sudo -n grep USBAutoMount /run/bko-zimaos-run/install.log"    # local-storage.conf: USBAutoMount=False
+rescue "sudo -n grep -c hide-drive /run/bko-zimaos-run/install.log"   # 5: the seed's four files, and the rule
 rescue "sudo -n efibootmgr"                                   # ZimaOS first
 ```
 
@@ -931,8 +979,10 @@ $D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
 ```
 
 If `g3.local` doesn't answer, try `BS1_HOST=192.168.68.185`. If that works,
-keep it for the run. If `drive-guard` fails, stop: the keys on the stick count
-as read. It fails for the rest of that boot.
+keep it for the run. `drive-guard` must say "the drive bs1-g3 is hidden:
+/dev/sdX4 is on the stick, not in the kernel". If it fails, stop: the keys on
+the stick count as read. After a mount it fails for the rest of that boot. Don't
+pull the stick or re-read its table while ZimaOS is up.
 
 **Step 4. Backup.** Here the switch is first written from ZimaOS, which has not
 been tried on g3.
@@ -971,8 +1021,11 @@ $D --on g3 reboot && $D --on g3 wait-host && $D --on g3 drive-guard
 ```
 
 **Stop and ask if:**
-- `drive-guard` fails, at any boot: the setting didn't hold, and the drive's
-  keys and passwords count as read;
+- `drive-guard` fails, at any boot. If it names a mount, the hiding didn't
+  hold, and the drive's keys and passwords count as read. If it says the
+  kernel has the partition, or the stick isn't found, or the storage service
+  isn't active, look at `journalctl -b -t bs1-hide-drive` on ZimaOS, and change
+  nothing;
 - the controller has no whole copy of the run, and `save-run` on the stick
   fails too;
 - the disk isn't `sda` with that serial, or the image's hash differs;

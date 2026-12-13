@@ -63,14 +63,15 @@
 # boot entry variable moved while it ran.
 #
 # Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
-# rawvol_stage) are LVs the dump lists as their bytes (fstype raw, from null,
+# rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
 # at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
 # root before the baseline's manifest (the restore brings that directory
-# back); after it, copies each LV sparse onto the drive at its dump's size,
-# read to one SHA-256 from the LV and from the copy (baseline/rawvol.txt,
-# which bs1-restore holds the restored LV to), refusing an LV the drive
-# hasn't room for at its full size; binds the stage read-only there in the
-# tree; and takes it all away after the backup, or on any exit.
+# back); after it, streams each LV straight into the repository, a snapshot
+# of its own at that path, read once to its SHA-256 (baseline/rawvol.txt,
+# which bs1-restore holds the restored LV to; LV.img.sha256, staged on the
+# drive and bound read-only there in the tree); after the tree's backup,
+# merges the snapshots into one (rawvol_merge), and checks that it holds
+# each image as load will look for it.  The stage goes on any exit.
 #
 # On Puppy Linux (docs/design/puppy.md: a frugal install in PUPMODE 12;
 # bs1-common's is_puppy) the tree is the layout's: the ext4 Puppy has at
@@ -416,7 +417,7 @@ PY
 # A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
 # /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
 # So does a raw volume's (fstype raw: Nobara's nobara_reserve, an image at
-# /.bko-holt/raw/VG/LV.img): rawvol_stage puts it in the tree.
+# /.bko-holt/raw/VG/LV.img): rawvol_stream puts it in the repository.
 unhinted_check() {
     if is_abroot || is_steamos || is_puppy || is_easyos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
     python3 - "$1" <<'PY'
@@ -516,6 +517,11 @@ if [[ ${1:-} == --preflight ]]; then
     [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
     why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
     [[ -z $why ]] || say "$why"
+    room=$(room_need "$disk" "$tmp") || { rm -f "$tmp"; die "$room"; }
+    free=$(df -Pk "$HERE" | awk 'NR == 2 { print $4 }')
+    free=$((${free:-0} * 1024))
+    say "room on the drive: phase 1 needs at least $((${room%% *} / 1048576)) MiB (${room#* }); free: $((free / 1048576)) MiB"
+    [[ $free -gt ${room%% *} ]] || { rm -f "$tmp"; die "the backup drive hasn't enough room: $((${room%% *} / 1048576)) MiB needed, $((free / 1048576)) MiB free"; }
     say "would back up (path in the backup, from):"
     internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
     unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
@@ -641,19 +647,17 @@ if is_easyos; then
     check_coverage "$disk"
 fi
 
-need=$(space_in_use "$disk" "$RUN/layout.json")
-repo=$need
-# Raw partitions: staged on the drive, then backed up from there.
+# Raw partitions: staged on the drive, then backed up from there (twice
+# with the repository on the drive).  Raw volumes: streamed into the
+# repository at their full size, nothing staged (room_need).
 raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
-need=$((need + 2 * raw))
-# Raw volumes: staged on the drive, room for each at its full size; the
-# backup's room for them is checked again once staged, by what the stage holds.
-need=$((need + rv))
+room=$(room_need "$disk" "$RUN/layout.json") || die "$room"
+need=${room%% *}
 # df -Pk, not GNU's -B1 --output, which FreeBSD's df (Chimera's) lacks.
 free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
 free=$((${free:-0} * 1024))
-say "in use: $((need / 1048576)) MiB; free on the drive: $((free / 1048576)) MiB"
-[[ $free -gt $need ]] || die "the backup drive hasn't enough room"
+say "needed on the drive: $((need / 1048576)) MiB (${room#* }); free on the drive: $((free / 1048576)) MiB"
+[[ $free -gt $need ]] || die "the backup drive hasn't enough room: $((need / 1048576)) MiB needed, $((free / 1048576)) MiB free"
 
 step "the tree to back up"
 make_tree "$disk" "$RUN/layout.json"
@@ -737,24 +741,23 @@ if [[ $raw -gt 0 ]]; then
     why=$(rawpart_stage "$RUN/layout.json" "$RUN/rawpart-stage") || die "$why"
     say "$why"
 fi
-# Raw volumes, after the manifest (which has their mount point, empty), into
-# the tree; then the room the backup needs for them, by what the stage holds.
-if [[ $rv -gt 0 ]]; then
-    step "the raw volumes, staged on the drive"
-    rawvol_stage "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt" || die "$RAWVOL_SAY"
-    say "$RAWVOL_SAY"
-    held=$(du -sk "$RUN/rawvol-stage" | cut -f1)
-    free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
-    free=$((${free:-0} * 1024)) held=$((${held:-0} * 1024))
-    say "the stage holds $((held / 1048576)) MiB on the drive; free now: $((free / 1048576)) MiB"
-    [[ $free -gt $((repo + raw + held)) ]] || die "the backup drive hasn't room for the backup with the staged raw volumes"
-fi
 
-step "backing up"
+# The repository, before the raw volumes stream into it.
+step "the repository"
 pw=$RUN/repo-password
 (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$pw") || die "can't write the password"
 rustic_in "$RUN"
 must "${RUSTIC[@]}" init
+# Raw volumes, after the manifest (which has their mount point, empty):
+# each LV streamed into the repository, a snapshot of its own; its
+# checksum staged and bound in the tree for the tree's backup.
+if [[ $rv -gt 0 ]]; then
+    step "the raw volumes, streamed into the repository"
+    rawvol_stream "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+fi
+
+step "backing up"
 [[ -f $PVE_DB ]] && pve_db_moved >"$RUN/baseline/pve-db-before.txt" 2>&1
 is_truenas && [[ -f $TRUENAS_DB ]] && truenas_db_moved >"$RUN/baseline/truenas-db-before.txt" 2>&1
 # Its rows, for bs1-verify's truenas_db_same: what the backup holds, if the
@@ -771,7 +774,11 @@ if [[ $raw -gt 0 ]]; then
 fi
 if [[ $rv -gt 0 ]]; then
     rawvol_unstage
-    say "the staged raw volumes are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
+    say "the raw volumes' checksums are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
+    step "the raw volumes' snapshots, merged with the tree's"
+    rawvol_merge "$RUN/layout.json" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+    must "${RUSTIC[@]}" snapshots
 fi
 if [[ -f $PVE_DB ]]; then
     pve_db_moved >"$RUN/baseline/pve-db-after.txt" 2>&1

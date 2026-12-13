@@ -306,12 +306,22 @@ review. ultramarine.md and zimaos.md record the same gap.
   ht1.sh now stages raw volumes too (`rawvol_source`, `rawvol_stage`).
   BackShot1 does as well (bs1-common's `rawvol_*`, README "Raw volumes").
   `unhinted_check` lets the source through. Phase 1 makes `/.bko-holt/raw`
-  before the manifest and stages the LV on mybig512 after it: sparse, its
-  dump's size, one SHA-256 read from the LV and from the copy, and refused
-  when the drive lacks room for its full size. It binds the stage
-  read-only in the tree for the backup and unstages it on every exit.
-  bs1-restore holds each restored LV to that SHA-256 before it excuses the
-  diff's removals under `.bko-holt/raw`. Not yet run on the A100.
+  before the manifest. After it, phase 1 streams the LV straight into the
+  repository, a snapshot of its own at `/mnt/bs1-src/.bko-holt/raw/VG/LV.img`.
+  The LV is read once, to one SHA-256, and the stream must be the dump's
+  size. The tree's backup carries the `.sha256` files, and the snapshots
+  are then merged into one, which load restores from. bs1-restore holds
+  each restored LV to that SHA-256 before it excuses the diff's removals
+  under `.bko-holt/raw`.
+- **G7, the A100 run of 2026-12-13:** phase 1 then still staged a sparse
+  copy of the LV on mybig512 and backed the copy up. The reserve holds old
+  LUKS ciphertext, which neither the sparse copy nor the repository can
+  shrink, so the run needed about 101 GiB for the stage plus 101 GiB in the
+  repository. It stopped with "the backup drive hasn't room for the backup
+  with the staged raw volumes", although the preflight had passed: only the
+  stage had been counted. So the LV now streams into the repository with
+  nothing staged, and the preflight and phase 1 count it once at its full
+  size.
 - **G8:** bs1-adopt falls through to `dnf install -y` for `ID=nobara`, and
   its dracut remake is per kernel. Nothing to change.
 - **First boot NVRAM (A100):** the installer's efibootmgr call most likely

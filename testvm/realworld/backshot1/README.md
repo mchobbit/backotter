@@ -1551,34 +1551,55 @@ Linux later).  Built 2026-12-09 (GN10):
 Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file
 system (docs/design/nobara.md, G7).  `bko-holt dump` takes such an LV as a
 raw volume, its bytes rather than its files: a backup source of fstype
-`raw`, from null, at `/.bko-holt/raw/VG/LV.img`, which load looks for
-before it erases anything and writes back to the LV.  Nothing mounts it,
-so BackShot1 stages it (bs1-common's `rawvol_*`, after ht1.sh's):
+`raw`, from null, at `/.bko-holt/raw/VG/LV.img`, which load looks for in
+the snapshot it restores (its plan lists `/.bko-holt` there, sizes too)
+before it erases anything, and writes back to the LV (`bko-holt
+raw-write`, from the archiver's `dump`, checked against `LV.img.sha256`
+beside it).  Nothing mounts it, so BackShot1 streams it into the
+repository (bs1-common's `rawvol_*`):
 
 - **The preflight** lets these sources through `unhinted_check` and says
-  what phase 1 will stage; it stops on an active LV whose size isn't the
+  what phase 1 will stream; it stops on an active LV whose size isn't the
   dump's, and says which LVs aren't active (phase 1 activates them with
-  `lvchange -ay -K` for the copy and deactivates them after).
-- **Phase 1** counts each LV at its full size in the drive's room check.
-  Before the baseline's manifest it makes `/.bko-holt/raw` in the running
-  root (mode 700, unless it is there already).  The restore brings that
-  directory back without what is under it, so the manifest records it and
-  needs no rule of its own.  After the manifest it copies each LV sparse
-  into `RUN/rawvol-stage/VG/LV.img`: the copy must be the dump's size, the
-  LV and the copy must read to the same SHA-256 (`LV.img.sha256` beside it,
-  and `baseline/rawvol.txt`), and an LV the drive hasn't room for at its
-  full size is refused.  The stage gets the mount point's owner, mode,
-  xattrs and times and is bound read-only at `.bko-holt/raw` in the tree.
-  Once staged, the room for the backup is checked again by what the stage
-  holds.  After the backup the stage, any LV it activated and the mount
-  point it made go away; the `EXIT` trap does the same on every failure.
+  `lvchange -ay -K` for the stream and deactivates them after).
+- **Room.**  Nothing of an LV goes on the drive.  With the repository on
+  the drive, the preflight's and phase 1's room check counts each LV once
+  at its full size, as if none of it compressed (the A100's reserve holds
+  old LUKS ciphertext), for the repository's growth; phase 1 checks again
+  before each LV streams.
+- **Phase 1**, before the baseline's manifest, makes `/.bko-holt/raw` in
+  the running root (mode 700, unless it is there already).  The restore
+  brings that directory back without what is under it, so the manifest
+  records it and needs no rule of its own.  After the manifest and the
+  repository's `init`, it streams each LV straight into the repository,
+  read once: `RAWVOL_TEE_PY` reads the LV, hashes and counts what it
+  passes on to `rustic-bko backup - --stdin-filename
+  /mnt/bs1-src/.bko-holt/raw/VG/LV.img`, a snapshot of its own.  The
+  stream must be the dump's size; its SHA-256 goes to
+  `baseline/rawvol.txt` and to `RUN/rawvol-stage/VG/LV.img.sha256`, a
+  stage on the drive that holds those checksums alone, gets the mount
+  point's owner, mode, xattrs and times and is bound read-only at
+  `.bko-holt/raw` in the tree.  After the tree's backup it merges the
+  tree's snapshot and the LVs' into one (`rustic-bko merge --delete`, as
+  `bko-stick-backup` merges its ESP copies': a directory both have keeps
+  the tree's node), and checks with `ls --json --long --recursive
+  latest:/mnt/bs1-src/.bko-holt`, as load's plan does, that the one
+  snapshot holds each image at its LV's size with its `.sha256`.  So load
+  and bs1-restore find everything where they did when the images were
+  staged copies (until 2026-12-13); bko-holt is unchanged.  The merged
+  snapshot's paths are `/mnt/bs1-src` and each image's.  The stage, any
+  LV it activated and the mount point it made go away after the backup;
+  the `EXIT` trap does the same on every failure.
 - **bs1-restore** reads each restored LV (in the rescue system, after
   load's restore stage) and holds its size and SHA-256 to
   `baseline/rawvol.txt` (`restores/STAMP/rawvol.txt`); one that differs
   stops it.  Only then are the diff's removals under `.bko-holt/raw` (each
   group's directory, image and `.sha256`) not counted as differences.
 
-Other systems have no raw volumes, and nothing changes for them.
+Raw partitions (GNOME OS's /usr slots, "GNOME OS" above) are small and
+still staged on the drive, then backed up: they count twice in the room
+check with the repository on the drive.  Other systems have no raw
+volumes, and nothing changes for them.
 
 ## Proxmox VE: proxmox-boot-tool's ESPs
 

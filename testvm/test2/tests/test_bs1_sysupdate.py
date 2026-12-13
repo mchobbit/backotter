@@ -526,7 +526,9 @@ class TestWiring(unittest.TestCase):
         self.assertLess(t.index('rawpart_stage "$RUN/layout.json"'), t.index('backup --set-atime yes'))
         self.assertLess(t.index('backup --set-atime yes'), t.index("    rawpart_unstage\n"))
         self.assertIn("rawpart_unstage; drop_tree' EXIT", t)
-        self.assertIn("need=$((need + 2 * raw))", t)
+        # Twice in the room check: staged, then in the repository on the drive (room_need).
+        self.assertIn('room=$(room_need "$disk" "$RUN/layout.json")', t)
+        self.assertIn("echo \"$((used + 2 * raw + rv)) ", (BS1 / "bs1-common").read_text())
         self.assertIn('startswith("/.bko-holt/rawpart/")', t)
 
     def test_unhinted_check(self):

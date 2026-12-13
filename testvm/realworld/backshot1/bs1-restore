@@ -465,8 +465,8 @@ if grep -qE '^-    "\.bko-holt[/"]' "$ATTEMPT/diff.txt"; then
         say "$raw_gone of the diff's removals are the raw partitions' images and /.bko-holt/rawpart, which load wrote back to their partitions, not files"
     fi
 fi
-# Raw volumes (Nobara's nobara_reserve: bs1-backup's rawvol_stage put each
-# LV's bytes in the tree at /.bko-holt/raw/VG/LV.img, with LV.img.sha256
+# Raw volumes (Nobara's nobara_reserve: bs1-backup's rawvol_stream put each
+# LV's bytes in the snapshot at /.bko-holt/raw/VG/LV.img, with LV.img.sha256
 # beside it): load writes each back to its LV and restores /.bko-holt/raw
 # without what is under it, so the diff lists each group's directory, image
 # and .sha256 as removed.  Those are no difference once each restored LV

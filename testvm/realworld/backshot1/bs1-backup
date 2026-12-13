@@ -73,6 +73,12 @@
 # merges the snapshots into one (rawvol_merge), and checks that it holds
 # each image as load will look for it.  The stage goes on any exit.
 #
+# The repository is runs/RUN/repo on the drive, or with BACKUP_REPO in
+# bs1.conf (README.md, "Network repository") BACKUP_REPO/RUN on a REST
+# server, named in runs/RUN/repo-url; the preflight checks the server
+# answers and takes the login (keys/rest-password), and the drive then
+# needs room for what still goes on it alone (room_need in bs1-common).
+#
 # On Puppy Linux (docs/design/puppy.md: a frugal install in PUPMODE 12;
 # bs1-common's is_puppy) the tree is the layout's: the ext4 Puppy has at
 # /initrd/mnt/dev_save (the sfs files, the kernel, the initrd, SAVESPEC and
@@ -517,6 +523,11 @@ if [[ ${1:-} == --preflight ]]; then
     [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
     why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
     [[ -z $why ]] || say "$why"
+    if [[ -n $BACKUP_REPO ]]; then
+        why=$(backup_repo_check "$BACKUP_REPO") || { rm -f "$tmp"; die "$why"; }
+        why=$(rest_check "${BACKUP_REPO%/}/bs1-preflight-probe") || { rm -f "$tmp"; die "$why"; }
+        say "the network repository: the REST server answers and takes the login (keys/rest-password); phase 1's repository goes to ${BACKUP_REPO%/}/RUN"
+    fi
     room=$(room_need "$disk" "$tmp") || { rm -f "$tmp"; die "$room"; }
     free=$(df -Pk "$HERE" | awk 'NR == 2 { print $4 }')
     free=$((${free:-0} * 1024))
@@ -742,10 +753,19 @@ if [[ $raw -gt 0 ]]; then
     say "$why"
 fi
 
-# The repository, before the raw volumes stream into it.
+# The repository: on the drive, or BACKUP_REPO/RUN on the REST server (its
+# URL in RUN/repo-url, which every later step opens it by).
 step "the repository"
 pw=$RUN/repo-password
 (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$pw") || die "can't write the password"
+if [[ -n $BACKUP_REPO ]]; then
+    url=$(repo_new "$RUN")
+    why=$(backup_repo_check "$url") || die "$why"
+    why=$(rest_check "$url") || die "$why"
+    [[ $why == absent ]] || die "the REST server has a repository at $url already"
+    printf '%s\n' "$url" >"$RUN/repo-url" || die "can't write $RUN/repo-url"
+    say "the repository: $url (the REST login's password from keys/rest-password, by bs1-rustic)"
+fi
 rustic_in "$RUN"
 must "${RUSTIC[@]}" init
 # Raw volumes, after the manifest (which has their mount point, empty):

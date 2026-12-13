@@ -1566,7 +1566,8 @@ repository (bs1-common's `rawvol_*`):
   the drive, the preflight's and phase 1's room check counts each LV once
   at its full size, as if none of it compressed (the A100's reserve holds
   old LUKS ciphertext), for the repository's growth; phase 1 checks again
-  before each LV streams.
+  before each LV streams.  With a network repository it counts nothing
+  for them ("Network repository", below).
 - **Phase 1**, before the baseline's manifest, makes `/.bko-holt/raw` in
   the running root (mode 700, unless it is there already).  The restore
   brings that directory back without what is under it, so the manifest
@@ -1600,6 +1601,66 @@ Raw partitions (GNOME OS's /usr slots, "GNOME OS" above) are small and
 still staged on the drive, then backed up: they count twice in the room
 check with the repository on the drive.  Other systems have no raw
 volumes, and nothing changes for them.
+
+## Network repository
+
+When the drive is too small for a run's repository (mybig512 is 461 GB;
+a Nobara's 100 GiB `nobara_reserve` of old ciphertext won't compress), or
+the installed system can't write the drive's XFS (ZimaOS, FreeBSD), the
+repository can live on a REST server
+instead: Bigfoot runs restic's `rest-server` at
+`http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
+under `/bs1/` alone), its data on ZFS at
+`/media/DantePool/backotter-backshots/rest`.  In the conf (thinkpad.conf,
+the drive's bs1.conf):
+
+    BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
+
+the base, with the REST login's user and no password; each run's
+repository is `BACKUP_REPO/RUN` (`RUN` the run's name, as on the drive it
+is `runs/RUN/repo`).  Unset, everything is as before.
+
+- **The password.**  The REST login's password is the controller's
+  `~/.ssh/backshot1/rest-password` (no newline).  `backshot1 stage` puts
+  it on the drive as `keys/rest-password`, mode 600 before a byte is in
+  it, through SSH's stdin (or the FreeBSD lane's tar tree), whenever the
+  controller has it, so a run backed up to the server restores whatever
+  the conf says later; with `BACKUP_REPO` set and no such file it stops
+  before it copies anything.  It goes into no argument and no log:
+  every rustic-bko run against a network repository, BackShot1's own and
+  `bko-holt load`'s (its `--archiver`), goes through `bs1-rustic`, which
+  takes the `-r`/`--repository rest:http://bs1@...` argument out and gives
+  rustic-bko the URL with the password, percent-encoded, in
+  `RUSTIC_REPOSITORY`.  rustic-bko prints the URL as `bs1:***@`; load's
+  `--repo` and the logs have the URL with the user alone.  The
+  preflight's check reads the password inside Python and sends it in a
+  header.
+- **The repository's own password** is `runs/RUN/repo-password` on the
+  drive, as before.
+- **The drive keeps** everything else: `keys/` (family S, D and Z still
+  read the LUKS key from it at boot), the conf, the tools, and
+  `runs/RUN/` with the layout, the baseline, the logs and the records.
+  Phase 1 writes the run's repository URL in `runs/RUN/repo-url`; every
+  later step opens the repository by it (`repo_of` in bs1-common), not
+  by the conf.  `backshot1 list` shows its size as `network`.
+- **The preflight** checks `BACKUP_REPO` (a `rest:http(s)://USER@HOST/PATH`
+  URL, no password, `keys/rest-password` there) and that the server
+  answers and takes the login (a `HEAD` of a probe repository's
+  `config`: 404 is the login taken, 401 refused), and that the drive has
+  room for what still goes on it: the run's records and the raw
+  partitions' stage.  The server's own free space isn't checked.
+- **Phase 1** checks the login again and that nothing is at
+  `BACKUP_REPO/RUN` yet, writes `repo-url`, and inits there.  A phase 1
+  that stops leaves its repository on the server, as it leaves its run on
+  the drive; nothing deletes either.
+- **bs1-restore**, on the rescue stick (which has the network), checks
+  the server has the run's repository before it reads it all again, and
+  gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
+
+Measured from the A100 with rustic-bko 0.12.0+backotter.8: backups at
+65 MB/s, restores at 110 MB/s.  `bs1-qemu.py --rest-repo URL
+[--rest-password FILE]` rehearses with it (farm hosts' slirp guests reach
+192.168.68.197).
 
 ## Proxmox VE: proxmox-boot-tool's ESPs
 

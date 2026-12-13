@@ -321,7 +321,9 @@ review. ultramarine.md and zimaos.md record the same gap.
   with the staged raw volumes", although the preflight had passed: only the
   stage had been counted. So the LV now streams into the repository with
   nothing staged, and the preflight and phase 1 count it once at its full
-  size.
+  size. For a drive too small even for that, the repository can live on
+  Bigfoot's rest-server instead (README "Network repository": `BACKUP_REPO`
+  in bs1.conf, the login's password in the drive's `keys/rest-password`).
 - **G8:** bs1-adopt falls through to `dnf install -y` for `ID=nobara`, and
   its dracut remake is per kernel. Nothing to change.
 - **First boot NVRAM (A100):** the installer's efibootmgr call most likely

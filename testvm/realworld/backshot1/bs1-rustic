@@ -1,0 +1,67 @@
+#!/bin/bash
+# BackShot1: rustic-bko for a network repository (README.md, "Network
+# repository").  Every rustic-bko run against a run's repository on the REST
+# server goes through this, BackShot1's own and bko-holt load's (its
+# --archiver): its arguments name the repository with the REST login's user
+# and no password (-r rest:http://bs1@HOST:PORT/bs1/RUN, as bko-holt load
+# gets it in --repo too), and this takes that argument out and hands
+# rustic-bko the URL with the drive's keys/rest-password in it in
+# RUSTIC_REPOSITORY instead.  So the password is in no process's arguments
+# (ps, /proc/PID/cmdline) and in no log: rustic-bko prints the URL's
+# password as ***, and every log line that names the repository has the
+# argument's URL.  Anything else (a repository on the drive, a URL with no
+# user or with a password of its own, --version) goes to rustic-bko as it
+# is.
+#
+# Not run from bs1-common: bko-holt runs it too.  Bash alone, so on the
+# FreeBSD stick the tool root's bash runs it.  BS1_RUSTIC_EXE and
+# BS1_REST_PASSWORD move rustic-bko and the password file for the unit tests.
+
+set -u
+export LC_ALL=C
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exe=${BS1_RUSTIC_EXE:-$here/bin/rustic-bko}
+pwf=${BS1_REST_PASSWORD:-$here/keys/rest-password}
+
+# urlenc TEXT: TEXT percent-encoded for a URL's userinfo: all but RFC 3986's
+# unreserved characters, byte by byte.
+urlenc() {
+    local s=$1 o='' c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case $c in
+            [A-Za-z0-9._~-]) o+=$c ;;
+            *) printf -v c '%%%02X' "'$c"; o+=$c ;;
+        esac
+    done
+    printf '%s' "$o"
+}
+
+# The repository argument: -r, --repo or --repository, its value apart or
+# after an =, when the value is a rest: URL.  Each other argument is kept
+# in its place.  (An option of a subcommand's that took a rest: URL as its
+# value would be taken too: rustic-bko has none.)
+orig=("$@") args=() url=''
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -r | --repo | --repository)
+            if [[ $# -ge 2 && $2 == rest:* && -z $url ]]; then url=$2; shift 2; continue; fi ;;
+        --repo=rest:* | --repository=rest:*)
+            if [[ -z $url ]]; then url=${1#*=}; shift; continue; fi ;;
+    esac
+    args+=("$1")
+    shift
+done
+
+# rest:SCHEME://USER@REST, USER without a password: the one case this is for.
+if [[ $url =~ ^rest:(https?)://([^/@:]+)@(.+)$ ]]; then
+    [[ -r $pwf && -s $pwf ]] || { echo "bs1-rustic: the repository $url needs the REST login's password, and $pwf is missing or empty (backshot1 stage puts it there)" >&2; exit 1; }
+    pw=$(<"$pwf")
+    [[ -n $pw ]] || { echo "bs1-rustic: $pwf holds no password" >&2; exit 1; }
+    RUSTIC_REPOSITORY="rest:${BASH_REMATCH[1]}://${BASH_REMATCH[2]}:$(urlenc "$pw")@${BASH_REMATCH[3]}"
+    unset pw
+    export RUSTIC_REPOSITORY
+    exec "$exe" ${args[@]+"${args[@]}"}
+fi
+# Not one: every argument as it came.
+exec "$exe" ${orig[@]+"${orig[@]}"}

@@ -2,6 +2,7 @@
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
 Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander] [--rolog DIR]
+                   [--rest-repo URL [--rest-password FILE]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
 (vms/ubuntu26-uefi), attached as NVMe with its writes in WORK_DIR.  TOOLS_DIR has
@@ -24,6 +25,13 @@ restored boot is given the disk first as the source's was (bootindex): it
 then goes through the ESP's removable-media loader, which load renews.
 Without that, OVMF's shell, ahead of the disk's entry it makes anew at
 that boot, would take the boot.
+
+With --rest-repo URL (rest:http://bs1@192.168.68.197:8432/bs1, Bigfoot's
+rest-server: README.md, "Network repository") the run's repository goes to
+the REST server, not the drive: the conf gets BACKUP_REPO=URL, the drive
+keys/rest-password (--rest-password FILE, ~/.ssh/backshot1/rest-password
+by default), and the guests reach it through slirp.  Each run makes a
+repository there (URL/RUN) that nothing deletes.
 
 The internal disk is the guest's own size.  The backup is checked to be named
 /mnt/bs1-src (the tree is mounted elsewhere: --as-path) and to keep a file's
@@ -718,7 +726,12 @@ def main():
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
     ap.add_argument("--bystander", action="store_true", help="at each rescue boot, one more USB disk that bs1-restore must leave byte for byte as it was")
     ap.add_argument("--rolog", metavar="DIR", help="testvm/rolog/make-dirty's records of GUEST_DIR's overlay: also check its dirty ABRoot filesystems (rolog.md R4)")
+    ap.add_argument("--rest-repo", metavar="URL", help="the repository on a REST server: bs1.conf's BACKUP_REPO (rest:http(s)://USER@HOST:PORT/PATH)")
+    ap.add_argument("--rest-password", metavar="FILE", default=os.path.expanduser("~/.ssh/backshot1/rest-password"),
+                    help="with --rest-repo: the REST login's password, staged as keys/rest-password")
     a = ap.parse_args()
+    if a.rest_repo and not (re.match(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$", a.rest_repo) and os.path.isfile(a.rest_password) and os.path.getsize(a.rest_password) > 0):
+        sys.exit("--rest-repo: rest:http(s)://USER@HOST[:PORT]/PATH, no password and no / at its end, with the password in --rest-password FILE")
     os.makedirs(a.work, exist_ok=True)
     dirty = rolog_targets(os.path.join(a.rolog, "targets.tsv")) if a.rolog else []
     if a.rolog and sorted(t["target"] for t in dirty) != sorted(ROLOG_AT):
@@ -977,8 +990,10 @@ def main():
     conf = f"{w}/bs1.conf"
     with open(conf, "w") as f:
         f.write(f"SOURCE_HOST={host}\nINTERNAL_SERIAL={SERIAL}\nBACKUP_LABEL={LABEL}\n")
+        if a.rest_repo:
+            f.write(f"BACKUP_REPO={a.rest_repo}\n")
     scp = ["scp", "-q", *SSH, "-i", key, "-P", str(a.port)]
-    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi")]
+    names = [os.path.join(HERE, f"bs1-{n}") for n in ("common", "backup", "restore", "verify", "manifest", "ostree", "abroot", "steamos", "sysupdate", "adopt", "luks", "unlock-key", "list", "efi", "rustic")]
     names.append(os.path.join(HERE, "..", "..", "ostree_paths.py"))      # bs1-manifest's and bs1-ostree's
     subprocess.run([*scp, *names, conf, f"root@127.0.0.1:/mnt/bs1-backup/backshot1/"], check=True)
     subprocess.run([*scp, f"{a.tools}/bko-holt", f"{a.tools}/rustic-bko", "root@127.0.0.1:/mnt/bs1-backup/backshot1/bin/"], check=True)
@@ -989,6 +1004,14 @@ def main():
     # restored system unlocks with from the drive.
     if passfile:
         subprocess.run([*scp, passfile, "root@127.0.0.1:/mnt/bs1-backup/backshot1/keys/disk-passphrase"], check=True)
+    # A network repository: the REST login's password, 600 before a byte
+    # is in it, over SSH's stdin.
+    if a.rest_repo:
+        with open(a.rest_password, "rb") as pw:
+            r_ = subprocess.run(["ssh", *SSH, "-i", key, "-p", str(a.port), "root@127.0.0.1",
+                                 "umask 077 && cat >/mnt/bs1-backup/backshot1/keys/rest-password && chmod 600 /mnt/bs1-backup/backshot1/keys/rest-password"],
+                                stdin=pw)
+        check(r_.returncode == 0, "the REST login's password is on the drive (keys/rest-password)")
     _, luks_before = root.run(LUKS_FILES, 60)
     rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
     check(rc == 0, "bs1-adopt passes")
@@ -1142,7 +1165,10 @@ def main():
     check(run is not None, "bs1-backup names its run")
     if run:
         r = f"/mnt/bs1-backup/backshot1/runs/{run}"
-        rustic = f"/mnt/bs1-backup/backshot1/bin/rustic-bko -r {r}/repo --password-file {r}/repo-password --no-progress --no-cache"
+        # The run's repository, on the drive or the REST server (repo-url),
+        # by bs1-rustic, which adds the REST login's password.
+        rustic = (f"/mnt/bs1-backup/backshot1/bs1-rustic -r \"$(head -n 1 {r}/repo-url 2>/dev/null || echo {r}/repo)\""
+                  f" --password-file {r}/repo-password --no-progress --no-cache")
         rc, out = root.run(f"{rustic} snapshots --json 2>/dev/null", 300)
         try:
             # Grouped ({"group_key", "snapshots"}) unless nothing groups them.
@@ -1150,7 +1176,9 @@ def main():
             paths = [p for g in items for sn in (g["snapshots"] if "snapshots" in g else [g]) for p in sn.get("paths", [])]
         except (ValueError, TypeError, AttributeError, IndexError, KeyError):
             paths = out.strip().splitlines()[-3:]
-        check(paths == ["/mnt/bs1-src"], f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
+        # Raw volumes' images (rawvol_merge) add their own paths to it.
+        check(paths[:1] == ["/mnt/bs1-src"] and all(p.startswith("/mnt/bs1-src/.bko-holt/raw/") for p in paths[1:]),
+              f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
             where = ""
             for d in [probe_dir] + ([probe_alt] if probe_alt and probe_alt != probe_dir else []):

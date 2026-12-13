@@ -267,6 +267,16 @@ else
 run lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINT,MODEL,SERIAL
 fi
 
+# A network repository (README.md, "Network repository"): the run's own
+# URL, RUN/repo-url, whatever bs1.conf says now; the server must answer,
+# take the login (keys/rest-password) and have it.
+REPO=$(repo_of "$RUN")
+if [[ $REPO == rest:* ]]; then
+    why=$(backup_repo_check "$REPO") || die "$why"
+    why=$(rest_check "$REPO") || die "$why"
+    [[ $why == present ]] || die "the REST server has no repository at $REPO"
+    say "the repository is on the network: $REPO (the REST login's password from keys/rest-password, by bs1-rustic)"
+fi
 rustic_in "$RUN"
 step "reading the whole backup again, from the rescue system"
 must "${RUSTIC[@]}" snapshots
@@ -279,9 +289,11 @@ elif [[ -d /sys/firmware/efi ]]; then efi=yes; else efi=no; fi
 if layout_is_uefi "$RUN/layout.json" && [[ $efi == no ]]; then
     die "the system is UEFI but the stick booted BIOS, so it can't write boot entries; boot the stick in UEFI mode"
 fi
+# A network repository's archiver is bs1-rustic: load names the URL with
+# the user alone, in --repo, and bs1-rustic gives rustic-bko the password.
 LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$disk=/dev/$disk" --erase "/dev/$disk"
-      --repo "$RUN/repo" --password-file "$RUN/repo-password"
-      --snapshot "latest:$SNAP" --archiver "$BIN/rustic-bko")
+      --repo "$REPO" --password-file "$RUN/repo-password"
+      --snapshot "latest:$SNAP" --archiver "$(archiver_for "$REPO")")
 # Linux: load may use and write the internal disk alone; every other disk
 # here (the drive, the stick, any bystander) is one of its bystanders.
 [[ $ONLY_DISK == no ]] || LOAD+=(--only-disk "$disk")

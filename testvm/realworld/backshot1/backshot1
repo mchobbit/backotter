@@ -261,12 +261,14 @@ stage_tree() {
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
     cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
+    cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
     cp "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "$t/keys/"
     chmod 755 "$t"/bs1-* "$t"/bin/*
     chmod 600 "$t/keys/ssh_host_ed25519_key"
+    if [[ -s $KEYS/rest-password ]]; then (umask 077; cat "$KEYS/rest-password" >"$t/keys/rest-password"); fi
     if [[ -d $tools/freebsd ]]; then
         mkdir -p "$t/freebsd"
         for x in "$tools"/freebsd/*; do
@@ -296,9 +298,19 @@ tar_tree() {
     COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
 rescue_up() { "$0" find-rescue </dev/null; }
+# The REST login's password for a network repository (README.md, "Network
+# repository"): KEYS/rest-password, staged as the drive's keys/rest-password
+# (mode 600) whenever the controller has it, so a run backed up to the
+# network restores whatever the conf says later.  The conf's BACKUP_REPO
+# needs it.
+rest_password_check() {
+    [[ -z ${BACKUP_REPO:-} || -s $KEYS/rest-password ]] ||
+        die "$conf sets BACKUP_REPO=$BACKUP_REPO, and the REST login's password isn't in $KEYS/rest-password"
+}
 
 case ${1:-} in
 stage)
+    rest_password_check
     if [[ ${2:-} == --rescue ]]; then
         # FreeBSD: no installed system yet, so through the stick, as root by
         # mdo, behind the guard (D3).
@@ -333,11 +345,18 @@ stage)
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
     scp -q "${OPTS[@]}" "$KEYS/id_ed25519.pub" "root@$HOST:$d/backshot1/keys/authorized_keys"
     scp -q "${OPTS[@]}" "$KEYS/ssh_host_ed25519_key" "$KEYS/ssh_host_ed25519_key.pub" "root@$HOST:$d/backshot1/keys/"
+    # The REST login's password, made 600 before a byte is in it; over
+    # SSH's stdin, never an argument.
+    if [[ -s $KEYS/rest-password ]]; then
+        on_host "umask 077 && cat >'$d/backshot1/keys/rest-password' && chmod 600 '$d/backshot1/keys/rest-password'" <"$KEYS/rest-password" ||
+            die "can't stage the REST login's password"
+    fi
     # The LUKS key too, where it's there already: systemd-cryptsetup warns of
     # one anyone can read.
     on_host "chmod 755 '$d'/backshot1/bs1-* '$d'/backshot1/bin/*; chmod 600 '$d'/backshot1/keys/ssh_host_ed25519_key; [ ! -e '$d/backshot1/keys/disk-passphrase' ] || chmod 600 '$d/backshot1/keys/disk-passphrase'; '$d/backshot1/bin/bko-holt' --version; '$d/backshot1/bin/rustic-bko' --version; ls -la '$d/backshot1'"

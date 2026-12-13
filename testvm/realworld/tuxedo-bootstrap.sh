@@ -58,10 +58,11 @@
 # tuxedo-webfai-grub then adds EFI/BOOT/iPXE.efi and its NVRAM entry.
 #
 # A stock installer-made system: unlocked at boot by the typed passphrase
-# (cryptroot asks on the console; the image has no Plymouth), no key file,
-# no BackShot1 hook (bs1-adopt's family D adds its keyscript afterwards,
-# testvm/realworld/backshot1/bs1-luks).  What a person picks, besides the
-# installer's defaults: the live system booted with "lang=en-us
+# (cryptroot asks through the image's Plymouth, a graphical box "Please
+# unlock disk crypt_dev_<p3>", US layout; typing it blind works too), no key
+# file, no BackShot1 hook (bs1-adopt's family D adds its keyscript
+# afterwards, testvm/realworld/backshot1/bs1-luks).  What a person picks,
+# besides the installer's defaults: the live system booted with "lang=en-us
 # tz=Europe/Paris" added to the ISO's GRUB line (its menu has no language
 # entry; without them the live system is German, Europe/Berlin, de
 # keyboard), so en_US.utf8, the US keyboard and Europe/Paris, as the other

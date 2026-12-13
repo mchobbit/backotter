@@ -5,10 +5,11 @@
 # encrypted), p2 EFI vfat /boot/efi, p3 CRYPT LUKS2 holding the LVM VG
 # "system" with one LV "root", ext4 /; fllclean's fstab and crypttab
 # ("crypt_dev_<p3> UUID=U none luks,discard"), initramfs-tools' cryptroot
-# asking for the passphrase on the console (no Plymouth, no key file), shim
-# and GRUB in EFI/tuxedo with grub-install's NVRAM entry "TUXEDO OS", shim
-# also at the fallback EFI/BOOT/BOOTX64.EFI (with fbx64.efi and mmx64.efi),
-# and tuxedo-webfai-grub's EFI/BOOT/iPXE.efi with its NVRAM entry "iPXE
+# asking for the passphrase (no key file; on the serial console, as this
+# guest's command line turns the image's Plymouth off, below), shim and GRUB
+# in EFI/tuxedo with grub-install's NVRAM entry "TUXEDO OS", shim also at
+# the fallback EFI/BOOT/BOOTX64.EFI (with fbx64.efi and mmx64.efi), and
+# tuxedo-webfai-grub's EFI/BOOT/iPXE.efi with its NVRAM entry "iPXE
 # WebFAI (wired LAN required)" (docs/design/tuxedo.md).  It is installed as
 # BackShot1 installs TUXEDO OS on the Thinkpad, by
 # realworld/tuxedo-bootstrap.sh on the rescue stick, in QEMU, through
@@ -38,11 +39,11 @@
 # Plasma stay installed), and the kernel's console on the serial port too:
 # GRUB_CMDLINE_LINUX_DEFAULT keeps the installer's words ("quiet splash")
 # and gets "console=tty0 console=ttyS0,115200n8 plymouth.enable=0" after
-# them (the last console= is where cryptroot asks; plymouth.enable=0 keeps
-# a Plymouth an update might bring off it), so that console-boot.py types
-# console-passphrase at "Please unlock disk crypt_dev_vda3:" on every later
-# boot (vm_boot, compare.py, vm-update, HoltTest).  Nothing else changes:
-# crypttab, fstab, the initramfs, the ESP and the NVRAM entries stay the
+# them (the last console= is where cryptroot asks; plymouth.enable=0 turns
+# off the image's Plymouth, so that it asks there), so that console-boot.py
+# types console-passphrase at "Please unlock disk crypt_dev_vda3:" on every
+# later boot (vm_boot, compare.py, vm-update, HoltTest).  Nothing else
+# changes: crypttab, fstab, initramfs, ESP and NVRAM entries stay the
 # installer's.  root's SSH key is the rehearsal's id_ed25519 (key only, as
 # the bootstrap sets sshd); the host key the rehearsal's fresh one.  The
 # check boot boots it alone, as vm-run-options says, with --snapshot, and

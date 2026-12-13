@@ -1,8 +1,9 @@
-# TUXEDO OS on the Thinkpad (A100): bootstrap, then BackShot1
+# TUXEDO OS: bootstrap, then BackShot1 (run on g3)
 
-Status 2026-12-12: QEMU rehearsal PASS; bko-holt support written and reviewed;
-HoltTest1 tux1 PASS on Cinqcent, restore output approved by the user (2026-12-13);
-the A100 not touched.
+Status 2026-12-13: BackShot1 PASS on the testbed g3 (section "Real run"; the
+user chose g3 instead of the A100, which wasn't touched). Before it: QEMU
+rehearsal PASS; bko-holt support written and reviewed; HoltTest1 tux1 PASS on
+Cinqcent, restore output approved by the user (2026-12-13).
 The installer's layout was read from the ISO (section "Layout");
 `testvm/realworld/tuxedo-bootstrap.sh`, `tuxedo-bootstrap-qemu.sh` and
 `testvm/test2/tests/test_tuxedo_bootstrap.py` (32 tests, green on Bigfoot;
@@ -197,7 +198,9 @@ parted 3.6, e2fsprogs 1.47.0, rsync 3.2.7, grub-efi-amd64-signed
   (wired LAN required)" (`\EFI\BOOT\iPXE.efi`) last.
   - fllclean's `sed` on `grub.d/tuxedo.cfg` runs only for removable disks,
     and that file doesn't exist anyway.
-- **Unlocking** is typed on the console; the image has no Plymouth.
+- **Unlocking** is typed, in Plymouth's graphical box "Please unlock disk
+  crypt_dev_<part>", on the US layout (tuxedo-plymouth is in the image and
+  in the initrd).
 - **BackShot1**: bs1-luks reads this line as key `none` with options
   `luks,discard`. Family D appends its keyscript:
   `crypt_dev_nvme0n1p3<TAB>UUID=<LUKS><TAB>none<TAB>luks,discard,keyscript=/usr/local/lib/backshot1/unlock-key`.
@@ -262,19 +265,51 @@ The rehearsal works like Kubuntu's (docs/design/kubuntu.md):
 
 ### Real run
 
-- Stage `tuxedo-bootstrap.sh` and the ISO in `backshot1/tuxedo/` on
-  mybig512, next to `keys/`.
-- Boot the rescue stick, mount mybig512 at `/mnt/bs1-backup`, then run
-  `bash /mnt/bs1-backup/backshot1/tuxedo/tuxedo-bootstrap.sh
-  S7XMNF0Y787118 /mnt/bs1-backup/backshot1/tuxedo/TUXEDO-OS-202610191505.iso
-  /mnt/bs1-backup/backshot1/keys thinkpad`. It ends with
-  `BKO-TUXEDO-INSTALL-OK`.
-- Then follow the same BackShot1 steps as for Kubuntu.
+On g3 (the user, 2026-12-13: "Use g3"), internal disk SATA
+`TTSMA259LX00914`, driven from Bigfoot (`linux-og`), backup on Bigfoot's
+REST server, keys on the rescue stick's own partition (label `bs1-g3`).
+Secure Boot off.
+
+| | |
+|---|---|
+| Install | 11 min, `BKO-TUXEDO-INSTALL-OK`; / 9.9 GiB used |
+| First boot | passphrase typed once; `TUXEDO OS` entry; no failed unit |
+| Adopt | family D, the second run a no-op; one reboot, nothing typed: `UNLOCK=drive`, the first time from a rescue stick's partition |
+| Backup | `tuxedo-24.04-20261213-191827`: 265,580 files, 9.4 GiB, 4.2 GiB added; check with all data read: no error |
+| Restore | 7 min (20:26 to 20:33 local), `RESULT: PASS`; the plan writes to sda alone; rustic's diff against the target: 0 differences |
+| Verify | `RESULT: PASS`: 285,628 files compared, 0 unexpected (18 missing, 25 added, 325 changed, 1 xattr, all expected); the firmware booted the restored ESP's entry; LUKS opened by the drive's key; package list unchanged |
+
+Binaries: bko-holt 0.2.6 built from 24882bdd (sha256 3427f42e...), rustic-bko
+0.12.0+backotter.8 (7098bc27...). Records on Bigfoot:
+`~/backotter-work/backshot1-runs/TTSMA259LX00914/tuxedo-24.04-20261213-191827`
+(phase 1), `~/backotter-work/tuxedo-g3/` (bootstrap, plan, restore and verify
+logs).
+
+The steps that were particular to this run:
+
+- **Start the bootstrap apart from the ssh session** (`setsid`, output to
+  `/run/tuxedo-bootstrap.log`, exit status to `/run/tuxedo-bootstrap.exit`):
+  about 8 of its 11 minutes are a quiet apt step, and a dropped link would
+  otherwise stop it after the disk is wiped. Accept it only on exit 0 and
+  the last line `BKO-TUXEDO-INSTALL-OK`; copy the log off `/run` before the
+  reboot.
+  `tuxedo-bootstrap.sh SERIAL .../tuxedo/TUXEDO-OS-202610191505.iso
+  .../keys HOSTNAME`, with the ISO and the script in `backshot1/tuxedo/`.
+- **The first boot needs a person** at a screen and keyboard.
+- **Run TUXEDO's updater once before adopt** (`systemctl start
+  tuxedo-tomte.service`). Its timer fires 5 to 10 min after boot and writes
+  `__pycache__` files under /usr, which would otherwise land between the
+  baseline and verify. Stop `tuxedo-tomte.timer` before phase 1. On g3 it
+  found no package to install, and tuxedo-drivers stayed at 4.25.0.
+- Don't stop `tccd` or reboot the restored system before verify: tccd
+  rewrites `/etc/tcc/settings` when it stops (read from its code, not seen).
+- Before a second bootstrap on the same machine, delete the old "iPXE
+  WebFAI" NVRAM entry: tuxedo-webfai-grub makes none while one is listed.
 
 ## bko-holt
 
-Written 2026-12-12 on `os/tuxedo`; awaiting adversarial review, HoltTest
-and the fsmeta/judge comparison (gate items 4 and 5).
+Written 2026-12-12 on `os/tuxedo`; reviewed, HoltTest and the fsmeta/judge
+comparison passed and approved (gate items 4 and 5).
 
 ### Before
 
@@ -629,7 +664,8 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
   two NVRAM entries (TUXEDO OS first in BootOrder, iPXE WebFAI) that load
   makes on a real machine are not made here. The restored boot uses the
   source's store. The entries' order is the scenario's test
-  (`scenarios/tuxedo.rs`) until the A100 run.
+  (`scenarios/tuxedo.rs`). The g3 run made them for real: TUXEDO OS
+  first, then iPXE WebFAI.
 
 **What only the main machine can do** (an OS branch publishes and
 registers nothing):
@@ -684,6 +720,10 @@ order:
      mkfs/VG creation times, usage, the VG's seqno and host, dump time).
    Approved by the user 2026-12-13 (`report.txt`, `logs/fsjudge.txt`,
    `logs/judge.txt`). Done.
-6. The A100 run (BackShot1), only after the user says so, on the disk
-   serial the user confirms.
-7. The row in `docs/design/bs1-all.md`, a memory note, "ready to merge".
+6. The real-hardware run (BackShot1). Done on g3, not the A100, as the user
+   chose: PASS 2026-12-13 (section "Real run"). Whether it counts as the
+   gate's A100 run is the user's to say (they said so for KaOS on x13).
+7. The row in `docs/design/bs1-all.md` (53) and a memory note: done.
+   "Ready to merge" waits for item 6's answer and for `origin/main`, whose
+   merge conflicts in `holt/src/load/commands.rs`, `holt/src/osrel.rs` and
+   `testvm/realworld/tuxedo-bootstrap-qemu.sh` (2026-12-13).

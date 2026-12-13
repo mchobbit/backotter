@@ -36,10 +36,11 @@
 #            says), and the drive unmounts
 #   tuxedo   the disk and the drive, from NVRAM, the passphrase typed blind
 #            (omarchy/type-luks-passphrase.py: initramfs-tools' cryptroot
-#            asks on the console; the image has no Plymouth) until root's
-#            SSH answers with the fixed host key; then the boot finished
-#            with no failed unit, the firmware booted \EFI\<id>\shimx64.efi,
-#            and the installer's layout: / ext4 on /dev/mapper/system-root,
+#            asks through the image's Plymouth, a graphical box "Please
+#            unlock disk crypt_dev_nvme0n1p3") until root's SSH answers with
+#            the fixed host key; then the boot finished with no failed unit,
+#            the firmware booted \EFI\<id>\shimx64.efi, and the
+#            installer's layout: / ext4 on /dev/mapper/system-root,
 #            the LV root of the VG system, whose one PV is
 #            crypt_dev_nvme0n1p3 (LUKS2, GPT name CRYPT); /boot ext3 BOOT
 #            (label and GPT name), /boot/efi vfat EFI; fstab's three lines

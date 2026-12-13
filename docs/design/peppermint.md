@@ -7,8 +7,8 @@ PASSED on Clementi (the fifth, from 5178ed2d), with bs1-adopt's Debian runit
 fix (aa1ef4d8). The A100 untouched. bko-holt's support is written on
 `os/peppermint` (2026-12-12, adversarial review: nothing blocking). The guest
 was built on Clementi (make-peppermint.sh) and HoltTest1 PASSED on two hosts:
-`pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The fsmeta/judge result waits for the
-user's approval; the A100 run waits for the user.
+`pep1` on Cinqcent and `pep2` on Chopin (2026-12-12, see "HoltTest"). The user approved the fsmeta/judge result
+on 2026-12-13; the A100 run waits for the user.
 
 ## Decisions (user, 2026-12-11)
 
@@ -696,7 +696,8 @@ the new name.
    files, as the generic Debian step does for `EFI/ID`. So the judge must
    allow `EFI/BOOT`'s content and mtimes to change, not expect identity.
    `/boot/grub`, the initrd and `var/log/bko-holt` as for others. The user
-   approves the result.
+   approves the result. **Approved by the user on 2026-12-13** (pep1 and
+   pep2).
 4. The A100 (BackShot1), only when the user says so.
 
 **Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a

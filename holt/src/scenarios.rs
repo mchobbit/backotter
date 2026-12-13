@@ -4445,6 +4445,32 @@ fn gentoo_generator_without_installkernel() {
     assert_eq!(ev[0], "/etc/kernel/install.conf says initrd_generator=ugrd");
 }
 
+/// GF1 (c), D3: a Gentoo whose firmware has Secure Boot on and that boots
+/// without shim (the owner's own keys) is refused, as through shim is;
+/// with Secure Boot off it plans.
+#[test]
+fn gentoo_secure_boot_own_keys_refused() {
+    use crate::efi::GLOBAL;
+    let sb = format!("/sys/firmware/efi/efivars/SecureBoot-{GLOBAL}");
+    let (v, b) = gentoo_plan(|t| {
+        t.file(&sb, [6u8, 0, 0, 0, 1]);
+    });
+    assert_eq!(v.at(&["firmware", "secure_boot"]), Some(&Value::Bool(true)));
+    assert_eq!(
+        v.at(&["boot", "loader", "via_shim"]),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo with Secure Boot on and no shim (grub signed with the owner's own keys, as sbctl or SECUREBOOT_SIGN_KEY do): bko-holt load would write an unsigned boot loader that the firmware won't start under Secure Boot, and doesn't support it"
+        ]
+    );
+    let (v, b) = gentoo_plan(|_| {});
+    assert_eq!(v.at(&["firmware", "secure_boot"]), Some(&Value::Bool(false)));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
 /// GF1 (b): with no install.conf, initramfs images in /boot and no
 /// genkernel, the generator is dracut only when dracut is installed;
 /// without it, unknown, which load refuses by name instead of putting a

@@ -7780,6 +7780,12 @@ impl Builder<'_> {
             .at(&["boot", "loader", "via_shim"])
             .and_then(Value::as_bool)
             == Some(true);
+        let secure_boot = self
+            .layout
+            .v
+            .at(&["firmware", "secure_boot"])
+            .and_then(Value::as_bool)
+            == Some(true);
         match (loader.as_str(), uefi) {
             // Proxmox VE on ZFS root: proxmox-boot-tool owns the ESPs, which
             // nothing mounts and the archive doesn't hold; it rebuilds them
@@ -7825,6 +7831,13 @@ impl Builder<'_> {
             }
             (_, true) if gentoo && via_shim => {
                 self.problems.push(format!("Gentoo through shim (Secure Boot, {loader}): bko-holt load would write an unsigned boot loader over the signed one, and doesn't support it"));
+            }
+            // Gentoo with Secure Boot on and no shim: the owner's own keys
+            // (sbctl, installkernel's SECUREBOOT_SIGN_KEY) signed its
+            // loader, and grub-install would put an unsigned one in its
+            // place that the firmware won't start (GF1, D3).
+            (_, true) if gentoo && secure_boot => {
+                self.problems.push(format!("Gentoo with Secure Boot on and no shim ({loader} signed with the owner's own keys, as sbctl or SECUREBOOT_SIGN_KEY do): bko-holt load would write an unsigned boot loader that the firmware won't start under Secure Boot, and doesn't support it"));
             }
             // NixOS and Guix System: grub.cfg is written by
             // switch-to-configuration (guix system reconfigure), which would

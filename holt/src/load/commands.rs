@@ -8007,6 +8007,18 @@ impl Builder<'_> {
                 }
             }
             ("grub", true) => {
+                // Gentoo with no ESP in the dump but one in fstab (/efi,
+                // say, which the boot that dumped didn't mount): /boot/efi
+                // would be the wrong place, and the backup has none of the
+                // ESP's files (GF1).
+                if gentoo && self.layout.str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"]).is_none() {
+                    if let Some(e) = self.layout.arr(&["storage", "fstab"]).iter().find(|e| {
+                        s(e, "type").as_deref() == Some("vfat") && matches!(s(e, "file").as_deref(), Some("/efi" | "/boot/efi" | "/boot"))
+                    }) {
+                        let (file, spec) = (s(e, "file").unwrap_or_default(), s(e, "spec").unwrap_or_default());
+                        self.problems.push(format!("Gentoo: fstab mounts a vfat {file} ({spec}), but the dump has no ESP (nothing was mounted there): the backup has none of its files, and grub-install would go to the wrong place; mount {file}, dump and back up again"));
+                    }
+                }
                 let esp = self
                     .layout
                     .str_at(&["boot", "esps", &self.grub_esp(), "mounted_at"])

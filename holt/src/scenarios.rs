@@ -4874,8 +4874,55 @@ fn unmounted_esp_warns() {
             .unwrap()
             .starts_with("fstab mounts a vfat /boot/efi (UUID=1234-ABCD)")
     );
+    // A vfat /boot (gentoo-systemd's ESP) too (GF1).
+    std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /boot ")).unwrap();
+    let v = run(&t, true, FakeRunner::default());
+    assert!(
+        arr(&v, &["warnings"])[0]
+            .as_str()
+            .unwrap()
+            .starts_with("fstab mounts a vfat /boot (UUID=1234-ABCD), but nothing is mounted there")
+    );
     std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", " /mnt/stick ")).unwrap();
     assert!(arr(&run(&t, true, FakeRunner::default()), &["warnings"]).is_empty());
+}
+
+/// GF1 (d): a Gentoo whose fstab names an ESP (/efi, /boot/efi or a vfat
+/// /boot) that the dump doesn't have is refused, not planned with
+/// grub-install's --efi-directory=/boot/efi; with no ESP in fstab either,
+/// the fallback stays.
+#[test]
+fn gentoo_missing_esp_refused() {
+    let unmount = |t: &Tree, fstab_at: &str| {
+        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        std::fs::write(
+            t.p("/proc/self/mountinfo"),
+            mi.lines()
+                .filter(|l| !l.contains(" /efi "))
+                .map(|l| format!("{l}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+        std::fs::write(t.p("/etc/fstab"), fstab.replace(" /efi ", &format!(" {fstab_at} "))).unwrap();
+    };
+    for at in ["/efi", "/boot/efi", "/boot"] {
+        let (v, b) = gentoo_plan(|t| unmount(t, at));
+        assert!(arr(&v, &["boot", "esps"]).is_empty());
+        assert_eq!(
+            b.problems,
+            vec![format!(
+                "Gentoo: fstab mounts a vfat {at} (UUID=1234-ABCD), but the dump has no ESP (nothing was mounted there): the backup has none of its files, and grub-install would go to the wrong place; mount {at}, dump and back up again"
+            )]
+        );
+    }
+    // No ESP in fstab either: the plan falls back to /boot/efi, as before.
+    let (_, b) = gentoo_plan(|t| unmount(t, "/mnt/stick"));
+    assert!(
+        !b.problems.iter().any(|p| p.contains("but the dump has no ESP")),
+        "{:?}",
+        b.problems
+    );
 }
 
 const BIGLINUX_ESP: &str = "b16b16b1-0000-4000-8000-000000000001";

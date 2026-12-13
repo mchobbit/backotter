@@ -2446,11 +2446,12 @@ pub fn build_with(
         None => Value::Null,
     };
     // An ESP that fstab mounts but that isn't mounted (Gentoo's /efi, after
-    // a boot that didn't mount it): the dump would have no ESP, a backup
-    // none of its files, and load nowhere to put the loader.  Said now.
+    // a boot that didn't mount it, or a vfat /boot, gentoo-systemd's): the
+    // dump would have no ESP, a backup none of its files, and load nowhere
+    // to put the loader.  Said now.
     for e in fstab_entries.iter().flatten() {
         if e.vfstype == "vfat"
-            && matches!(e.file.as_str(), "/efi" | "/boot/efi")
+            && matches!(e.file.as_str(), "/efi" | "/boot/efi" | "/boot")
             && !mountinfo.iter().any(|m| m.target == e.file)
         {
             sys.warn(format!(

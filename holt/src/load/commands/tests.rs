@@ -1586,17 +1586,33 @@ fn bootloader_id_comes_from_the_layouts_own_disks() {
 }
 
 /// No NVRAM entry on the layout's disks and several ESP directories
-/// holding the loader (docs/design/sparky.md): the one GRUB_DISTRIBUTOR
-/// names when it is a plain word, spelled as it says; else one other than
-/// "debian" that holds the same image (esp_inventory's same_as); else the
-/// first, as before.  One directory is taken whatever GRUB_DISTRIBUTOR says.
+/// holding the loader (docs/design/sparky.md): of those the fallback loader
+/// is a copy of (when it is of any), the one the os-release ID names, else
+/// the one GRUB_DISTRIBUTOR names when it is a plain word, else one other
+/// than "debian" that holds the same image (esp_inventory's same_as), else
+/// the first; spelled as the ESP spells it.  One directory is taken
+/// whatever the rest says.
 #[test]
 fn bootloader_id_of_several_esp_dirs() {
-    let id_of = |distributor: Option<&str>, files: &str| {
+    let boot_of = |os: &str, distributor: Option<&str>, files: &str| {
         let dg = distributor
             .map(|d| format!(r#", "default_grub": {{"GRUB_DISTRIBUTOR": "{d}"}}"#))
             .unwrap_or_default();
+        // A VERSION_ID the load supports for each.
+        let ver = match os {
+            "debian" => "13",
+            "sparky" => "8",
+            "linuxmint" => "22",
+            "ubuntu" => "24.04",
+            "fedora" => "44",
+            "kali" => "2026.1",
+            _ => "",
+        };
         let j = sample::bios_mbr()
+            .replace(
+                r#""os": {"id": "debian", "version_id": "13"}"#,
+                &format!(r#""os": {{"id": "{os}", "version_id": "{ver}"}}"#),
+            )
             .replace(
                 r#""firmware": {"mode": "bios"}"#,
                 r#""firmware": {"mode": "uefi"}"#,
@@ -1610,42 +1626,106 @@ fn bootloader_id_of_several_esp_dirs() {
                 r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#,
                 &format!(r#""grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}{dg}}}"#),
             );
-        let t = text(built_from(&j, &[]).stage(Stage::Boot));
+        text(built_from(&j, &[]).stage(Stage::Boot))
+    };
+    let id_of = |os: &str, distributor: Option<&str>, files: &str| {
+        let t = boot_of(os, distributor, files);
         let at = t.find("--bootloader-id=").expect(&t) + "--bootloader-id=".len();
         t[at..].split_whitespace().next().unwrap().to_string()
     };
     let lsb = Some("`lsb_release -i -s 2> /dev/null || echo Debian`");
     // SparkyLinux: securebootfix's EFI/debian a copy of EFI/sparky, listed
-    // first (Sys::list is case-sensitive), the fallback a copy of GRUB.
+    // first (Sys::list is case-sensitive), the fallback a copy of GRUB, so
+    // both directories stay candidates.  Its ID names EFI/sparky, spelled
+    // as the ESP spells it (Calamares passed --bootloader-id=Sparky: the
+    // same directory on FAT).
     let sparky = r#"{"path": "EFI/boot/bootx64.efi", "same_as": "EFI/debian/grubx64.efi"},
         {"path": "EFI/debian/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"},
         {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/sparky/shimx64.efi"},
         {"path": "EFI/sparky/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"},
         {"path": "EFI/sparky/shimx64.efi", "same_as": "EFI/debian/shimx64.efi"}"#;
-    assert_eq!(id_of(Some("Sparky"), sparky), "Sparky");
-    assert_eq!(id_of(Some("sparky linux"), sparky), "sparky");
-    assert_eq!(id_of(lsb, sparky), "sparky");
-    assert_eq!(id_of(None, sparky), "sparky");
+    assert_eq!(id_of("sparky", Some("Sparky"), sparky), "sparky");
+    assert_eq!(id_of("sparky", Some("sparky linux"), sparky), "sparky");
+    assert_eq!(id_of("sparky", lsb, sparky), "sparky");
+    assert_eq!(id_of("sparky", None, sparky), "sparky");
+    // An ID naming neither: GRUB_DISTRIBUTOR's, else not "debian" (the
+    // same image), as the ESP spells them.
+    assert_eq!(id_of("linuxmint", Some("Sparky"), sparky), "sparky");
+    assert_eq!(id_of("linuxmint", lsb, sparky), "sparky");
     // A Debian install: EFI/debian alone, or with the fallback copy.
     let debian = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/shimx64.efi"}"#;
-    assert_eq!(id_of(lsb, debian), "debian");
-    assert_eq!(id_of(Some("Sparky"), debian), "debian");
+    assert_eq!(id_of("debian", lsb, debian), "debian");
+    assert_eq!(id_of("debian", Some("Sparky"), debian), "debian");
     let debian_boot = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
         {"path": "EFI/debian/grubx64.efi"},
         {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}"#;
-    assert_eq!(id_of(lsb, debian_boot), "debian");
-    // Beside another system's different GRUB, EFI/debian stays the pick
-    // (it comes first), unless GRUB_DISTRIBUTOR names the other.
+    assert_eq!(id_of("debian", lsb, debian_boot), "debian");
+    // Debian beside a derivative using Debian's signed shim (Kali's
+    // EFI/kali, the shims byte copies, its own GRUB; GRUB_DISTRIBUTOR as
+    // Kali's runs the shell): each its own, the fallback a copy of the
+    // shim or not.  Debian's GRUB is never written into EFI/kali.
+    let kali = r#"{"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/kali/shimx64.efi"},
+        {"path": "EFI/kali/grubx64.efi"},
+        {"path": "EFI/kali/shimx64.efi", "same_as": "EFI/debian/shimx64.efi"}"#;
+    let kali_boot = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/kali/grubx64.efi"},
+        {"path": "EFI/kali/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}"#;
+    let filtered = Some("( . /etc/os-release && echo ${NAME} )");
+    for files in [kali, kali_boot] {
+        assert_eq!(id_of("debian", filtered, files), "debian");
+        assert_eq!(id_of("debian", lsb, files), "debian");
+        assert_eq!(id_of("kali", filtered, files), "kali");
+    }
+    // Arch installed with --bootloader-id=GRUB and --removable beside a
+    // leftover EFI/arch, GRUB_DISTRIBUTOR="Arch": the fallback is a copy
+    // of EFI/GRUB's image, so GRUB, and the fallback is renewed from it.
+    let arch = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/GRUB/grubx64.efi"},
+        {"path": "EFI/GRUB/grubx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/arch/grubx64.efi"}"#;
+    assert_eq!(id_of("arch", Some("Arch"), arch), "GRUB");
+    let t = boot_of("arch", Some("Arch"), arch);
+    assert!(
+        t.contains("cp /mnt/bko-target/boot/efi/EFI/GRUB/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n"),
+        "{t}"
+    );
+    // Without that fallback nothing tells them apart: the ID's.
+    let arch_no_fb = r#"{"path": "EFI/GRUB/grubx64.efi"}, {"path": "EFI/arch/grubx64.efi"}"#;
+    assert_eq!(id_of("arch", Some("Arch"), arch_no_fb), "arch");
+    // Debian beside another system's different GRUB that sorts first
+    // (EFI/arch): Debian's, by the fallback copying its shim or by its ID.
+    let shared = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/arch/grubx64.efi"},
+        {"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}"#;
+    assert_eq!(id_of("debian", lsb, shared), "debian");
+    let shared_no_fb = r#"{"path": "EFI/arch/grubx64.efi"}, {"path": "EFI/debian/grubx64.efi"}"#;
+    assert_eq!(id_of("debian", lsb, shared_no_fb), "debian");
+    // Ubuntu beside Fedora: the ID's, though EFI/fedora comes first.
+    let ubuntu = r#"{"path": "EFI/fedora/shimx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
+    assert_eq!(id_of("ubuntu", lsb, ubuntu), "ubuntu");
+    // EndeavourOS: its ID over GRUB_DISTRIBUTOR's 'Arch' (a leftover
+    // EFI/arch beside it).
+    let endeavour = r#"{"path": "EFI/arch/grubx64.efi"}, {"path": "EFI/endeavouros/grubx64.efi"}"#;
+    assert_eq!(id_of("endeavouros", Some("Arch"), endeavour), "endeavouros");
+    // Beside another system's different GRUB, with no ID naming either,
+    // GRUB_DISTRIBUTOR's (the ESP's spelling), else the first.
     let two = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/other/grubx64.efi"}"#;
-    assert_eq!(id_of(lsb, two), "debian");
-    assert_eq!(id_of(None, two), "debian");
-    assert_eq!(id_of(Some("Other"), two), "Other");
+    assert_eq!(id_of("linuxmint", Some("Other"), two), "other");
+    assert_eq!(id_of("linuxmint", None, two), "debian");
+    // A Debian ID ranks above GRUB_DISTRIBUTOR (the previous rule gave
+    // "Other" here; EndeavourOS's 'Arch' shows GRUB_DISTRIBUTOR can be a
+    // parent's).
+    assert_eq!(id_of("debian", Some("Other"), two), "debian");
     // Two non-Debian directories, nothing to choose by: the first.
     let neither = r#"{"path": "EFI/one/grubx64.efi"}, {"path": "EFI/two/grubx64.efi", "same_as": "EFI/one/grubx64.efi"}"#;
-    assert_eq!(id_of(Some("Debian"), neither), "one");
+    assert_eq!(id_of("debian", Some("Debian"), neither), "one");
     // A distributor computed by the shell is not guessed at.
     assert_eq!(
         id_of(
+            "fedora",
             Some("$(sed 's, release .*$,,g' /etc/system-release)"),
             neither
         ),

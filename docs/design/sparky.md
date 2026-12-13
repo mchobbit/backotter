@@ -447,7 +447,8 @@ fsmeta/judge comparison.
       os-prober off, and the NVRAM entry made again for
       `\EFI\Sparky\shimx64.efi` (or `grubx64.efi`). `EFI/debian` is not
       rewritten (not needed, since the UUIDs are kept). Without an NVRAM
-      entry for the disk the same holds (next item).
+      entry for the disk the same holds, with
+      `--bootloader-id=sparky` (next item).
   - **No NVRAM entry on the layout's disks: GRUB's directory is the
     installer's, not securebootfix's `EFI/debian`** (done; approved by the
     user 2026-12-13). With no entry naming a disk being restored,
@@ -458,17 +459,27 @@ fsmeta/judge comparison.
     plan was `grub-install --bootloader-id=debian --no-nvram` and the
     fallback copied from `EFI/debian/grubx64.efi`: `EFI/debian` rewritten,
     `EFI/sparky` left as restored. Now, when the scan finds several such
-    directories (on the first ESP that has any), it takes the one
-    `GRUB_DISTRIBUTOR` names (its first word, matched without case, when
-    it is a plain word and not `lsb_release` or `$(...)`), spelled as
-    `GRUB_DISTRIBUTOR` spells it: `Sparky`, which is what Calamares passed
-    to grub-install and what the NVRAM-entry path gives; on FAT it is the
-    restored `EFI/sparky`. Failing that, a directory other than `debian`
-    that holds the same image (esp_inventory's `same_as`), as the ESP
-    spells it. Otherwise the first, as before. One directory, or an NVRAM
-    entry, is unchanged. A Debian install (`EFI/debian` alone, or with
-    `EFI/BOOT`, or beside another system's different GRUB) still gets
-    `debian`. Tests: the scenarios `sparky_no_nvram` (no longer ignored),
+    directories (on the first ESP that has any): (1) if the fallback
+    `EFI/BOOT/BOOTX64.EFI` is a byte copy (esp_inventory's `same_as`) of
+    the shim or GRUB in some of them, only those are considered (with no NVRAM
+    entry the fallback is what boots; Sparky's is a copy of both
+    directories' GRUB); of them, (2) the one the os-release ID names,
+    matched without case (`sparky`; a Debian's `EFI/debian` is so never
+    passed over for a derivative's, such as Kali's, using Debian's signed
+    shim); else (3) the one `GRUB_DISTRIBUTOR`'s first word names, when
+    it is a plain word and not `lsb_release` or `$(...)`; else (4) a
+    directory other than `debian` that holds the same image as
+    `EFI/debian`; else (5) the first, in the scan's case-sensitive order.
+    The name is spelled as the ESP spells it (`sparky`, where Calamares
+    passed `--bootloader-id=Sparky` and the NVRAM-entry path gives
+    `Sparky`: on FAT the same directory). One directory, or an NVRAM
+    entry, is unchanged. A Debian source gets `debian` whenever
+    `EFI/debian` is a candidate after (1). Cases it can still get wrong: a source
+    whose fallback is another system's loader on a shared ESP (step 1
+    takes that system's directory), and, with no fallback copy, a stale
+    directory the os-release ID names beside the live one (Arch's leftover
+    `EFI/arch` beside `--bootloader-id=GRUB`): nothing on the ESP tells
+    them apart. Tests: the scenarios `sparky_no_nvram` (no longer ignored),
     `sparky_no_nvram_no_distributor` and `sparky_no_nvram_debian_only`
     (`holt/src/scenarios/sparky.rs`), and the unit test
     `bootloader_id_of_several_esp_dirs`

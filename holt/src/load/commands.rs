@@ -520,6 +520,23 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
+/// Whether two entries of a dump's ESP file list (`esp_inventory`) are byte
+/// copies of each other, as its `same_as` says (the first copy found):
+/// either names the other, or both name a third; paths matched without
+/// case, as FAT does.
+fn esp_entries_same(a: &Value, b: &Value) -> bool {
+    let names = |x: &Value, y: &Value| {
+        s(x, "same_as")
+            .zip(s(y, "path"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+    };
+    names(a, b)
+        || names(b, a)
+        || s(a, "same_as")
+            .zip(s(b, "same_as"))
+            .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+}
+
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
 /// (a number, decimal text as LUKS2 keeps its offsets and sizes, or "0x"
 /// and hex digits; `RustAudit1` H7-09).
@@ -9573,16 +9590,7 @@ impl Builder<'_> {
         let (Some(fa), Some(fb)) = (find(a), find(b)) else {
             return false;
         };
-        let names = |x: &Value, y: &Value| {
-            s(x, "same_as")
-                .zip(s(y, "path"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
-        };
-        names(fa, fb)
-            || names(fb, fa)
-            || s(fa, "same_as")
-                .zip(s(fb, "same_as"))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(&y))
+        esp_entries_same(fa, fb)
     }
 
     /// --removable for upstream GRUB, whose grub-install has no
@@ -9946,8 +9954,11 @@ impl Builder<'_> {
     /// that booted comes first, then `BootOrder`, then the rest; with none of
     /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
     /// --efi-directory names) first: the directory holding the shim or GRUB
-    /// image; of several, the one GRUB_DISTRIBUTOR names, else one other
-    /// than "debian" holding the same image, else the first.
+    /// image; of several, those the fallback loader is a copy of (when it is
+    /// of any), and of them the one the os-release ID names, else the one
+    /// GRUB_DISTRIBUTOR names, else one other than "debian" holding the same
+    /// image as EFI/debian, else the first.  Spelled as the ESP or the entry
+    /// spells it.
     fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
@@ -10012,15 +10023,18 @@ impl Builder<'_> {
                 .map(|(_, e)| e),
         );
         // The directories holding the shim or GRUB image, in the dump's
-        // order, each with those files: on the first ESP that has any.
+        // order, each with those files: on the first ESP that has any, whose
+        // file list is kept for the fallback loader below.
         let mut found: Vec<(String, Vec<&Value>)> = Vec::new();
+        let mut on_esp: Vec<&Value> = Vec::new();
         for esp in ordered {
-            let files = esp
+            on_esp = esp
                 .at(&["contents", "files"])
                 .and_then(Value::as_array)
                 .into_iter()
-                .flatten();
-            for f in files {
+                .flatten()
+                .collect();
+            for &f in &on_esp {
                 let Some(path) = f.get("path").and_then(Value::as_str) else {
                     continue;
                 };
@@ -10039,71 +10053,93 @@ impl Builder<'_> {
                 break;
             }
         }
-        let Some((only, _)) = found.first() else {
+        let Some((first_found, _)) = found.first() else {
             return "debian".into();
         };
         if found.len() == 1 {
-            return only.clone();
+            return first_found.clone();
         }
-        // Several (SparkyLinux: Calamares's EFI/sparky, and securebootfix's
-        // copy of it in EFI/debian, because Debian's signed GRUB reads
-        // EFI/debian/grub.cfg; the dump lists EFI/debian first, Sys::list
-        // being case-sensitive).  The one GRUB_DISTRIBUTOR names, when it is
-        // a plain word (Debian's own is `lsb_release ...`, Fedora's and
-        // Qubes's "$(sed ...)": not known without running them):
-        // grub-install's default bootloader id is its first word,
-        // lower-cased, and Calamares passes its branding name, which its
-        // grubcfg module also writes as GRUB_DISTRIBUTOR, as
-        // --bootloader-id.  Spelled as GRUB_DISTRIBUTOR spells it, not as
-        // the directory: Sparky's EFI/sparky was made by grubefiinstall's
-        // mkdir before grub-install --bootloader-id=Sparky reused it (FAT
-        // ignores case), its NVRAM entry says \EFI\Sparky\ and the entry
-        // path above returns "Sparky"; on the ESP both spellings are the
-        // same directory.
+        // Several: SparkyLinux's Calamares-made EFI/sparky and
+        // securebootfix's copy of it in EFI/debian (Debian's signed GRUB
+        // reads EFI/debian/grub.cfg), the dump listing EFI/debian first
+        // (Sys::list is case-sensitive); a stale directory beside the live
+        // one; or another system's loader on a shared ESP.  Nothing on the
+        // ESP says which is the source's for certain; in this order:
+        //
+        // 1. With no NVRAM entry, the firmware boots the fallback loader
+        //    (EFI/BOOT/BOOTX64.EFI): when it is a byte copy (esp_inventory's
+        //    same_as) of some directories' shim or GRUB, only those are
+        //    considered.  Arch installed with --bootloader-id=GRUB and
+        //    --removable beside a leftover EFI/arch: GRUB, whose image
+        //    fallback_is_grub_copy() then sees, so the fallback is renewed.
+        //    Sparky's fallback is a copy of both directories' GRUB: both stay.
+        //    (So too another system's GRUB on a shared ESP, when the fallback
+        //    is that system's: it is what booted, but it is taken over.)
+        let fallback = on_esp
+            .iter()
+            .find(|f| s(f, "path").is_some_and(|p| p.eq_ignore_ascii_case(n.fallback)));
+        let mut cands: Vec<&(String, Vec<&Value>)> = found
+            .iter()
+            .filter(|(_, fs)| fallback.is_some_and(|fb| fs.iter().any(|f| esp_entries_same(f, fb))))
+            .collect();
+        if cands.is_empty() {
+            cands = found.iter().collect();
+        }
+        let named = |name: &str| {
+            cands
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(name))
+                .map(|(id, _)| id.clone())
+        };
+        // 2. The one the os-release ID names (sparky, debian, kali, arch,
+        //    endeavouros), matched without case.  Installers name the
+        //    directory after the system, and a Debian's EFI/debian is never
+        //    passed over for a derivative's beside it holding Debian's
+        //    signed shim.  Before GRUB_DISTRIBUTOR, which can be the parent
+        //    distribution's (EndeavourOS's is 'Arch', its directory
+        //    EFI/endeavouros).
+        if let Some(id) = self.layout.str_at(&["os", "id"]).and_then(named) {
+            return id;
+        }
+        // 3. The one GRUB_DISTRIBUTOR names, when it is a plain word
+        //    (Debian's own is `lsb_release ...`, Kali's and Fedora's run
+        //    the shell: not known without running them): grub-install's
+        //    default bootloader id is its first word, lower-cased, and
+        //    Calamares passes its branding name, which its grubcfg module
+        //    writes as GRUB_DISTRIBUTOR, as --bootloader-id.
         let distributor = self
             .layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']))
-            .and_then(|d| d.split_whitespace().next())
-            .map(str::to_string);
-        if let Some(d) = distributor {
-            if found.iter().any(|(id, _)| id.eq_ignore_ascii_case(&d)) {
-                return d;
-            }
+            .and_then(|d| d.split_whitespace().next());
+        if let Some(id) = distributor.and_then(named) {
+            return id;
         }
-        // Else not "debian" when another directory holds the same image
-        // (a copy of the installer's, as securebootfix's is): a Debian
-        // install's EFI/debian, alone or beside another system's
-        // different GRUB, stays the pick.  Same: one names the other
-        // (esp_inventory's same_as), or both name the same third file.
-        let base = |f: &Value| {
-            s(f, "path").map(|p| {
-                p.rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-            })
-        };
-        let same = |a: &Value, b: &Value| {
-            let (pa, pb) = (s(a, "path"), s(b, "path"));
-            let (sa, sb) = (s(a, "same_as"), s(b, "same_as"));
-            base(a) == base(b)
-                && pa.is_some()
-                && pb.is_some()
-                && (sa == pb || sb == pa || (sa.is_some() && sa == sb))
-        };
-        if let Some((_, deb)) = found
+        // 4. Not "debian" when another directory holds the same image as
+        //    EFI/debian (a copy of the installer's, as securebootfix's is).
+        //    A source whose ID is "debian" never gets here with EFI/debian a
+        //    candidate: step 2 took it.
+        if let Some((_, deb)) = cands
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case("debian"))
         {
-            if let Some((id, _)) = found.iter().find(|(id, fs)| {
+            if let Some((id, _)) = cands.iter().find(|(id, fs)| {
                 !id.eq_ignore_ascii_case("debian")
-                    && fs.iter().any(|f| deb.iter().any(|g| same(f, g)))
+                    && fs
+                        .iter()
+                        .any(|f| deb.iter().any(|g| esp_entries_same(f, g)))
             }) {
                 return id.clone();
             }
         }
-        only.clone()
+        // 5. The first, in the dump's (case-sensitive) order.
+        //
+        // Spelled, as with one directory, as the ESP spells it, not as
+        // GRUB_DISTRIBUTOR or the os-release ID does: it is the name
+        // already on the disk.  FAT ignores case, so grub-install
+        // --bootloader-id and the fallback copy reach the same directory
+        // either way (Sparky's \EFI\Sparky\ entry and its EFI/sparky).
+        cands[0].0.clone()
     }
 
     /// The source's boot entries on the restored disks, created in reverse

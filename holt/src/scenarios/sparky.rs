@@ -454,19 +454,20 @@ fn no_nvram_boot(edit: impl FnOnce(&Tree)) -> String {
 
 /// No NVRAM entry: bootloader_id() has only its ESP scan to go by, which
 /// finds EFI/debian (securebootfix's copy, listed first: Sys::list is
-/// case-sensitive) and EFI/sparky holding the same shim and GRUB.  It
-/// takes the one GRUB_DISTRIBUTOR ('Sparky') names, spelled as that says,
-/// as the NVRAM entry's path would (the fix approved by the user
-/// 2026-12-13, docs/design/sparky.md): grub-install --bootloader-id=Sparky
-/// and the fallback from EFI/Sparky (the restored EFI/sparky, FAT ignoring
-/// case); securebootfix's EFI/debian is left as restored.  No entry is
-/// made: the source had none.
+/// case-sensitive) and EFI/sparky holding the same shim and GRUB, the
+/// fallback a copy of both directories' GRUB.  It takes the one the
+/// os-release ID (sparky) names, spelled as the ESP spells it (the fix
+/// approved by the user 2026-12-13, docs/design/sparky.md):
+/// grub-install --bootloader-id=sparky, the directory Calamares's
+/// --bootloader-id=Sparky wrote (FAT ignores case), and the fallback from
+/// EFI/sparky; securebootfix's EFI/debian is left as restored.  No entry
+/// is made: the source had none.
 #[test]
 fn sparky_no_nvram() {
     let bt = no_nvram_boot(|_| {});
     assert!(
-        bt.contains(INSTALL)
-            && bt.contains("cp /mnt/bko-target/boot/efi/EFI/Sparky/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n")
+        bt.contains(&INSTALL.replace("=Sparky", "=sparky"))
+            && bt.contains("cp /mnt/bko-target/boot/efi/EFI/sparky/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n")
             && !bt.contains("--bootloader-id=debian")
             && !bt.contains("EFI/debian")
             && !bt.contains("efibootmgr --quiet --create"),
@@ -476,8 +477,7 @@ fn sparky_no_nvram() {
 
 /// The same with GRUB_DISTRIBUTOR as Sparky's image had it before
 /// Calamares's grubcfg (`lsb_release`, not known without running it): the
-/// directory other than EFI/debian that holds the same GRUB, as the ESP
-/// spells it.
+/// same, the os-release ID deciding before GRUB_DISTRIBUTOR does.
 #[test]
 fn sparky_no_nvram_no_distributor() {
     let bt = no_nvram_boot(|t| {

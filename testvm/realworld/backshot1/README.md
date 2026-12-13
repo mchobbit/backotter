@@ -49,6 +49,14 @@ restore `reboot` would end there, not in the restored system.  The internal
 disk has to come before USB in its BIOS setup; then test that BootNext still
 reaches the stick.  The X13 takes BootNext (its stick, the same day).
 
+**The X13's stick goes in one of its own USB ports, not a hub**: on a hub it
+dropped off the bus for 10 s (2026-12-13) and took the live system's root with
+it.  Its Ethernet is always a USB adapter: it has no usable socket, so its
+onboard MAC never answers.
+
+The first whole run on these confs, and through the REST server, passed on the
+X13 on 2026-12-13: KaOS, attended, `kaos-20261213-162117` (docs/design/kaos.md).
+
 ### Asking for a run
 
 "Run BackShot1 on x13" (or a100, or g3) is `--on x13` (user, 2026-12-13).

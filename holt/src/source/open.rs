@@ -2250,6 +2250,26 @@ impl<'a> Opener<'a> {
             r.abroot = Some(present);
             return Ok(r);
         }
+        // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
+        // overlay on p7; no installed root to open, read offline instead.
+        // Its fixed PARTUUIDs are conclusive, so it is told before EasyOS's
+        // working dir and Puppy's frugal install (an easyos/ dir on p7 or p8
+        // doesn't make it EasyOS); those two have no such GUIDs.
+        let zima: Vec<&str> = self
+            .devs
+            .iter()
+            .filter(|d| crate::zimaos::GUIDS.contains(&d.partuuid.to_ascii_lowercase().as_str()))
+            .map(|d| d.name.as_str())
+            .collect();
+        if cands.is_empty() && !zima.is_empty() {
+            return refuse(
+                "zimaos",
+                format!(
+                    "ZimaOS ({}), not an installed root: its / is a read-only squashfs slot and its /etc an overlay, so there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (p1-p7 raw, casaos-data's files)",
+                    zima.join(", ")
+                ),
+            );
+        }
         // EasyOS's working partition (crate::easyos): likewise files on a
         // partition, no installed root.
         if cands.is_empty() && !easyos.is_empty() {
@@ -2269,23 +2289,6 @@ impl<'a> Opener<'a> {
                 format!(
                     "a Puppy Linux frugal install ({}), not an installed root: there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (the frugal install's ext4 and the ESP, each mounted read-only as its backup source says), and the backup is of those two partitions",
                     frugal.join(", ")
-                ),
-            );
-        }
-        // ZimaOS (crate::zimaos): its `/` is a squashfs slot, its /etc an
-        // overlay on p7; no installed root to open, read offline instead.
-        let zima: Vec<&str> = self
-            .devs
-            .iter()
-            .filter(|d| crate::zimaos::GUIDS.contains(&d.partuuid.to_ascii_lowercase().as_str()))
-            .map(|d| d.name.as_str())
-            .collect();
-        if cands.is_empty() && !zima.is_empty() {
-            return refuse(
-                "zimaos",
-                format!(
-                    "ZimaOS ({}), not an installed root: its / is a read-only squashfs slot and its /etc an overlay, so there is no / to open or to run the dump in; `bko-holt dump --disk DISK` reads it offline (p1-p7 raw, casaos-data's files)",
-                    zima.join(", ")
                 ),
             );
         }

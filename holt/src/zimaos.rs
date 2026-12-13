@@ -153,6 +153,8 @@ pub mod code {
     pub const LAYOUT: &str = "layout";
     /// The fixed PARTUUIDs on more than one disk.
     pub const DUPLICATE: &str = "duplicate";
+    /// Offline: dump --disk was given another disk beside `ZimaOS`'s.
+    pub const OTHER_DISK: &str = "other_disk";
     /// p1 mounted read-write.
     pub const BOOT_RW: &str = "boot_rw";
     /// p2-p6 mounted read-write (offline: any of the eight).
@@ -1874,6 +1876,16 @@ pub fn offline_with(sys: &Sys, disks: &mut [Value], (host, unread): &HostDisks) 
     let Some(f) = find(disks, &mut said) else {
         return Some(refused(false, &said));
     };
+    // Another disk given beside ZimaOS's: the backup reads ZimaOS's one
+    // disk, so that one would be left out without a word.
+    let others: Vec<String> = disks
+        .iter()
+        .map(node)
+        .filter(|d| *d != node(&f.disk))
+        .collect();
+    if !others.is_empty() {
+        said.refuse(code::OTHER_DISK, format!("ZimaOS: dump --disk was given {} besides ZimaOS's disk {}: a ZimaOS backup is of its one disk, and the other would be left out of it; dump the ZimaOS disk alone (bko-holt dump --disk {})", others.join(", "), node(&f.disk), node(&f.disk)));
+    }
     check_use(&f, &mounts, false, &mut said);
     // The fixed PARTUUIDs on a disk of this machine not given to dump
     // --disk: udev's by-partuuid, and the restored system's init, may take

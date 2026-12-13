@@ -3107,6 +3107,30 @@ fn a_puppy_frugal_install_is_refused_with_the_way_to_read_it() {
 /// (`dump --disk`), and closes everything.
 #[test]
 fn zimaos_is_refused_with_the_way_to_read_it() {
+    zimaos_refused_with(&[(".log/x", "")]);
+}
+
+/// `ZimaOS`'s fixed PARTUUIDs are conclusive: an `EasyOS` working dir or a
+/// Puppy frugal install on its casaos-data doesn't make it either.
+#[test]
+fn zimaos_is_told_before_an_easyos_dir_or_a_puppy_frugal_install_on_it() {
+    zimaos_refused_with(&[
+        (".log/x", ""),
+        ("easyos/vmlinuz", ""),
+        ("easyos/initrd", ""),
+        (
+            "easyos/sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs",
+            "",
+        ),
+        ("easyos/releases/easy-7.5.3/vmlinuz", ""),
+        ("pup/vmlinuz", ""),
+        ("pup/initrd.gz", ""),
+        ("pup/puppy_dpupt64w_2606.sfs", ""),
+    ]);
+}
+
+/// A `ZimaOS` disk whose casaos-data (p8) holds P8 is refused as zimaos.
+fn zimaos_refused_with(p8: &[(&str, &str)]) {
     use crate::zimaos::{GUIDS, NAMES};
     let p = |k: usize, fs: &str| {
         n(&format!("/dev/vda{}", k + 1), "part", fs)
@@ -3128,7 +3152,7 @@ fn zimaos_is_refused_with_the_way_to_read_it() {
         .exact(&lsblk_key(&[]), Out::text(&tree(&all)))
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
         .content("/dev/vda7", &[("upper_etc/hostname", "zima\n")])
-        .content("/dev/vda8", &[(".log/x", "")]);
+        .content("/dev/vda8", p8);
     for d in ["/dev/vda1", "/dev/vda3", "/dev/vda7", "/dev/vda8"] {
         let (argv, out) = lsblk_s(d, "/dev/vda");
         let a: Vec<&str> = argv.iter().map(String::as_str).collect();

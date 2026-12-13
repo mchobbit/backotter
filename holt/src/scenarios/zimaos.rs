@@ -913,6 +913,55 @@ fn zimaos_offline_refusals() {
     assert!(crate::zimaos::offline(&sys, &mut disks).is_none());
 }
 
+/// `dump --disk OTHER ZIMAOS`: `ZimaOS`'s backup is of its one disk, so
+/// another given beside it is refused (named, and the way out said), never
+/// left out without a word; `ZimaOS`'s disk alone still reads.
+#[test]
+fn zimaos_offline_refuses_another_given_disk() {
+    let t = offline_tree(&good_env());
+    let mut other = vec![0u8; 4096 * 512];
+    write_gpt(
+        &mut other,
+        512,
+        &GptSpec {
+            disk_guid: "11111111-0000-4000-8000-000000000000",
+            parts: vec![(
+                LINUX,
+                "11111111-0000-4000-8000-000000000001",
+                2048,
+                4000,
+                0,
+                "data",
+            )],
+        },
+    );
+    t.file("/dev/vdc", &other);
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let mut disks = offline_disks(&sys, "/dev/vdc");
+    disks.extend(offline_disks(&sys, "/dev/vdb"));
+    let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
+    let codes: Vec<&str> = arr(&z.json, &["refusal_codes"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(codes, [code::OTHER_DISK], "{:?}", z.refusals);
+    let said = z.refusals.join("; ");
+    assert!(
+        said.contains("given /dev/vdc besides ZimaOS's disk /dev/vdb")
+            && said.contains("dump the ZimaOS disk alone (bko-holt dump --disk /dev/vdb)"),
+        "{said}"
+    );
+    // The whole dump refuses too, whichever order the disks are given in.
+    for devs in [["/dev/vdc", "/dev/vdb"], ["/dev/vdb", "/dev/vdc"]] {
+        let devs: Vec<String> = devs.iter().map(|d| (*d).to_string()).collect();
+        let err = crate::other::offline::report(&sys, &devs, "2026-12-13T00:00:00Z").unwrap_err();
+        assert!(err.contains("given /dev/vdc besides"), "{err}");
+    }
+    let alone =
+        crate::other::offline::report(&sys, &["/dev/vdb".to_string()], "2026-12-13T00:00:00Z");
+    assert!(alone.is_ok(), "{alone:?}");
+}
+
 /// The rescue system's other disks (review item 2): only those the kernel
 /// partitioned count (a device-mapper device or a loop device without
 /// partition scanning gets no PARTUUIDs; a partition-scanned loop does); a

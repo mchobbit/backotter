@@ -661,7 +661,14 @@ second unit (`systemd-cryptsetup@luks-UUID.service`) for the same device;
 generators skip or refuse a duplicate unit file (bs1-luks:644-649 relies
 on "the generator opens only volumes named", the opposite of gpt-auto).
 Family U uses **one form, `rd.luks.uuid=` with `rd.luks.key=UUID=` and
-`rd.luks.options=UUID=`**, as family B. The first *check* in K10's
+`rd.luks.options=UUID=`**, as family B. (*Superseded, 2026-12-13, read in
+V1's image:* `kde-linux-mount-generator` mounts the top level
+(`sysroot-system.mount`) from `/dev/gpt-auto-root`, and
+`90-image-dissect.rules` links that to an unlocked crypt mapping only when
+its `DM_NAME` is `root`; the uuid form's mapping is `luks-UUID`, so the top
+level would never mount. bs1-luks's default is now the fallback below,
+`root=/dev/mapper/root rd.luks.name=UUID=root`; `BS1_LUKS_U_FORM=uuid` is
+kept for the unit tests.) The first *check* in K10's
 rehearsal, on the guest before the A100: exactly one cryptsetup unit runs
 for the root, and the journal shows it took the drive key. If gpt-auto's
 unit wins and ignores the key, the fallback is `root=/dev/mapper/root`

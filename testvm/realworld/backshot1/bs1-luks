@@ -92,17 +92,21 @@
 #      writes no record, as before: attended.
 #   U  KDE Linux (docs/design/kde-linux.md, "Unlocking from the drive"):
 #      its initrd is inside the UKI, with no crypttab, and gpt-auto opens
-#      the root.  Family B's arguments, rd.luks.uuid=UUID, rd.luks.key=
-#      UUID=PATH:LABEL=LABEL and rd.luks.options=UUID=keyfile-timeout=WAITs,
-#      go in a global command-line addon, LK_U_ADDON on the ESP
-#      (ukify build with systemd's addon stub), which every UKI's
-#      systemd-stub loads (Secure Boot off: unsigned) and the restore
-#      brings back with the ESP.  BS1_LUKS_U_FORM=name is the spec's
-#      fallback, root=/dev/mapper/root rd.luks.name=UUID=root with the
-#      same key and options (gpt-auto then leaves the root alone).  The
-#      risk is two cryptsetup units for one root (gpt-auto's
-#      systemd-cryptsetup@root beside the addon's @luks-UUID): unlock_how
-#      U fails a boot that ran two (below, "Family U").
+#      the root.  root=/dev/mapper/root rd.luks.name=UUID=root,
+#      rd.luks.key=UUID=PATH:LABEL=LABEL and
+#      rd.luks.options=UUID=keyfile-timeout=WAITs go in a global
+#      command-line addon, LK_U_ADDON on the ESP (ukify build with
+#      systemd's addon stub), which every UKI's systemd-stub loads (Secure
+#      Boot off: unsigned) and the restore brings back with the ESP.  The
+#      root= keeps gpt-auto off the root (no systemd-cryptsetup@root of
+#      its own), and the mapping must be named root: KDE Linux's
+#      kde-linux-mount-generator mounts the top level from
+#      /dev/gpt-auto-root, which udev links (90-image-dissect.rules) only
+#      to a crypt mapping whose DM_NAME is root.  So family B's own form,
+#      BS1_LUKS_U_FORM=uuid (rd.luks.uuid=UUID, the mapping luks-UUID),
+#      leaves the top level unmounted, and two units for one root besides
+#      (read in the image, 202611240254); it is kept for a test only.
+#      unlock_how U fails a boot that ran two (below, "Family U").
 #   A  attended: anything else (non-systemd dracut, mkinitfs, ostree), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
@@ -201,12 +205,13 @@ LK_DRACUT_MAIN=/etc/dracut.conf
 LK_GB=no
 LK_GB_UUIDS=
 # Family U (KDE Linux): the ESP (gpt-auto's automount), the global addon
-# on it, systemd's addon stub, the Secure Boot variable, and the form.
+# on it, systemd's addon stub, the Secure Boot variable, and the form
+# (name: the mapping root, as gpt-auto names it; above).
 LK_U_ESP=/boot
 LK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi
 LK_U_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
 LK_SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
-LK_U_FORM=${BS1_LUKS_U_FORM:-uuid}
+LK_U_FORM=${BS1_LUKS_U_FORM:-name}
 
 lk_say() { echo "luks: $*"; }
 lk_err() { echo "bs1-adopt: $*" >&2; }

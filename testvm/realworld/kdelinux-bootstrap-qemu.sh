@@ -66,7 +66,8 @@
 #   bs1      the disk as a guest dir (WORK_DIR/guest: the disk, root's key,
 #            the NVRAM with bootctl's entry, --uefi --no-secure-boot, the
 #            passphrase as luks-passphrase) for bs1-qemu.py (--luks:
-#            --luks-typed --luks-monitor), whose own checks must PASS
+#            --luks-typed --luks-monitor, typed at TYPE_AT's seconds),
+#            whose own checks must PASS
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image and bs1-qemu.py's
 # work (its overlay of the disk, which the restore fills, and its drive with
@@ -276,13 +277,15 @@ disk_boot() {
 booted() {
     local n=$1 v=$2
     on_t 300 root 'systemctl is-system-running --wait' </dev/null >"$W/$n-state.txt" 2>&1 || true
-    on root '. /usr/lib/os-release; echo "IMAGE_VERSION=$IMAGE_VERSION"; cat /etc/bko-version 2>/dev/null; hostname; cat /proc/cmdline
-             findmnt -no SOURCE,FSTYPE /usr; findmnt -no SOURCE,FSTYPE,OPTIONS /; findmnt -no SOURCE,FSTYPE /system
+    # KDE Linux has no hostname command.  findmnt -v: /usr's source is the
+    # image file, mounted with X-mount.subdir=usr (without -v FILE[/usr]).
+    on root '. /usr/lib/os-release; echo "IMAGE_VERSION=$IMAGE_VERSION"; cat /etc/bko-version 2>/dev/null; cat /proc/sys/kernel/hostname; cat /proc/cmdline
+             findmnt -vno SOURCE,FSTYPE /usr; findmnt -no SOURCE,FSTYPE,OPTIONS /; findmnt -no SOURCE,FSTYPE /system
              cryptsetup status root 2>&1; lsblk -o NAME,TYPE,FSTYPE,PARTLABEL,MOUNTPOINTS; ls /boot >/dev/null; ls -la /boot/EFI/Linux /boot/loader/addons
              bootctl status 2>/dev/null | grep -E "Current Entry|Default Entry|Boot counting"; efibootmgr; systemctl --failed --no-legend --plain' >"$W/$n-facts.txt" 2>&1 || true
     check "$n: the boot is up: $(tr '\n' ' ' <"$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
     check "$n: IMAGE_VERSION is $v" grep -qx "IMAGE_VERSION=$v" "$W/$n-facts.txt"
-    check "$n: /usr is kde-linux_$v.erofs" grep -qE "kde-linux_$v\.erofs +erofs$" "$W/$n-facts.txt"
+    check "$n: /usr is kde-linux_$v.erofs" grep -qxE "(/sysroot)?/system/kde-linux_$v\.erofs +erofs" "$W/$n-facts.txt"
     check "$n: the host name is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
     if [[ $LUKS == yes ]]; then
         check "$n: / is on LUKS2 opened as root, on nvme0n1p2" on root 'cryptsetup status root | grep -qE "^ *type: +LUKS2$" &&
@@ -441,7 +444,7 @@ if ((${#fails[@]} == 0)); then
     bs1_opts=(--port "$((PORT + 1))" --discard-on-pass)
     if [[ $LUKS == yes ]]; then
         (umask 077; cp "$PASS" "$G/luks-passphrase")
-        bs1_opts+=(--luks-typed --luks-monitor)
+        bs1_opts+=(--luks-typed --luks-monitor --luks-type-at "${TYPE_AT[*]}")
     fi
     BS1_W=${DISK_DIR:+$D/bs1}
     BS1_W=${BS1_W:-$W/bs1}

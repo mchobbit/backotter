@@ -76,7 +76,9 @@ checks the unlock too; after the last restore it boots once without the
 drive, which must again reach the prompt.  --luks-typed answers the source's
 own first boot (and an attended run's restored boots) on the serial console
 (console-boot.py), or with --luks-monitor through QEMU's monitor
-(omarchy/type-luks-passphrase.py: Plymouth asks on the screen).
+(omarchy/type-luks-passphrase.py: Plymouth asks on the screen), at 25, 50
+and 80 s or --luks-type-at's seconds (KDE Linux's rehearsal: none during
+systemd-boot's menu, whose keys are hot keys).
 --strip-embedded-key first takes a guest's own key file out of crypttab and
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the Thinkpad.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
@@ -738,6 +740,9 @@ def main():
     ap.add_argument("--earlier-restore", action="store_true", help="back up a system that shows it was restored once before (its /var/log/bko-holt)")
     ap.add_argument("--luks-typed", action="store_true", help="the guest asks for its LUKS passphrase at boot: answer its first boot")
     ap.add_argument("--luks-monitor", action="store_true", help="with --luks-typed: type it on the keyboard through QEMU's monitor (Plymouth: omarchy)")
+    ap.add_argument("--luks-type-at", type=lambda s: tuple(float(x) for x in s.replace(",", " ").split()), metavar="'S S ...'",
+                    help="with --luks-monitor: the seconds after power-on to type it at, for a boot that asks at the first prompt "
+                         "(default 25 50 80): KDE Linux's, after systemd-boot's menu, whose keys are hot keys")
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
@@ -891,9 +896,10 @@ def main():
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
     mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
-    def boot(name, disks, typed=False, delays=(25, 50, 80), pick=None):
+    def boot(name, disks, typed=False, delays=None, pick=None):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
-        serial console or (--luks-monitor) on the keyboard after DELAYS s.
+        serial console or (--luks-monitor) on the keyboard after DELAYS s
+        (--luks-type-at's, else 25, 50 and 80).
         pick: (PATTERN, KEYS), typed on the serial console when PATTERN shows
         (console-keys.py: an ABRoot guest's other GRUB entry)."""
         cmd, log = machine(name, disks), f"{w}/console-{name}.log"
@@ -904,6 +910,7 @@ def main():
             return Vm(cmd, log)
         print(f"  ({name}: the passphrase is typed when asked)", flush=True)
         if a.luks_monitor:
+            delays = delays or a.luks_type_at or (25, 50, 80)
             sock = f"{w}/monitor-{name}.sock"
             i = cmd.index("-monitor")
             cmd[i + 1] = f"unix:{sock},server,nowait"
@@ -1110,8 +1117,9 @@ def main():
 
     _, easyos = root.run(EASYOS_PROBE, 30)
     easyos = "easyos-system" in easyos
-    # A sysupdate image with no avahi-daemon (bs1-adopt: "mDNS skipped"; KDE
-    # Linux's is unchecked): reached by its address, as EasyOS.
+    # A sysupdate image with no avahi-daemon (bs1-adopt: "mDNS skipped"):
+    # reached by its address, as EasyOS.  KDE Linux's image has avahi-daemon,
+    # enabled by its preset (00-kde-linux.preset): it is checked as elsewhere.
     _, no_avahi = root.run(NO_AVAHI_PROBE, 30)
     no_avahi = "no-avahi" in no_avahi
     if easyos:

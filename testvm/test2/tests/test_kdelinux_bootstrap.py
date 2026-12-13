@@ -667,8 +667,21 @@ class Rehearsal(unittest.TestCase):
         order = [t.index(x) for x in ("disk_boot first", "disk_boot update", "disk_boot v2", "disk_boot v1", "disk_boot v2again",
                                       'backshot1/bs1-qemu.py')]
         self.assertEqual(order, sorted(order))
-        self.assertIn("bs1_opts+=(--luks-typed --luks-monitor)", t)
+        # bs1-qemu.py types at the rehearsal's own seconds: none during
+        # systemd-boot's menu, whose keys are hot keys.
+        self.assertIn('bs1_opts+=(--luks-typed --luks-monitor --luks-type-at "${TYPE_AT[*]}")', t)
+        self.assertGreaterEqual(min(float(x) for x in re.search(r"(?m)^TYPE_AT=\(([^)]*)\)", t).group(1).split()), 30)
         self.assertIn('cp "$PASS" "$G/luks-passphrase"', t)
+        # /usr's source is the image file mounted with X-mount.subdir=usr:
+        # without -v findmnt prints FILE[/usr] (the real first boot, 2026-12-13);
+        # and KDE Linux has no hostname command.
+        self.assertIn("findmnt -vno SOURCE,FSTYPE /usr", t)
+        self.assertNotRegex(t, r"(?m)^[^#]*[;'] *hostname;")
+        facts = "/sysroot/system/kde-linux_202611240254.erofs erofs\n"
+        pat = re.search(r'grep -qxE "([^"]*kde-linux_)\$v([^"]*)" "\$W/\$n-facts.txt"', t)
+        self.assertIsNotNone(pat)
+        self.assertRegex(facts, "(?m)^" + pat.group(1) + "202611240254" + pat.group(2) + "$")
+        self.assertNotRegex("/sysroot/system/kde-linux_202611240254.erofs[/usr] erofs\n", "(?m)^" + pat.group(1) + "202611240254" + pat.group(2) + "$")
         # The refusals, before the install.
         for x in ('refused "no disk has"', 'refused "two disks share"', 'refused "of a USB disk', 'refused "of a disk with something mounted'):
             self.assertIn(x, t)

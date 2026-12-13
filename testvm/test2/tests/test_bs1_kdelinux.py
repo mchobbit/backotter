@@ -680,6 +680,10 @@ class TestLuks(Tmp):
             f"rd.luks.options={UUID}=keyfile-timeout=30s"))
         self.assertIn(f"volumes='root:{UUID}:U'", rec)
         self.assertIn("form='name'", rec)
+        # The default: the uuid form's mapping, luks-UUID, gets no
+        # /dev/gpt-auto-root (udev links a crypt mapping named root only),
+        # from which kde-linux-mount-generator mounts the top level.
+        self.assertIn("LK_U_FORM=${BS1_LUKS_U_FORM:-name}", (BS1 / "bs1-luks").read_text())
 
     @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
     def test_attended_and_own(self):

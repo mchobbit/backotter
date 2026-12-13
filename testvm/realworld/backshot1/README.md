@@ -1583,14 +1583,17 @@ the raw partitions, and:
   `bootctl set-oneshot kde-linux_V.efi`, as GNOME OS's other slot.
 - **Unlocking from the drive (family U):** bs1-luks writes the global addon
   `/boot/loader/addons/bs1-luks.addon.efi` (`ukify build` with the addon
-  stub; Secure Boot off) with `rd.luks.uuid=UUID rd.luks.key=UUID=PATH:LABEL=LABEL
-  rd.luks.options=UUID=keyfile-timeout=30s`; `BS1_LUKS_U_FORM=name` writes
-  the fallback, `root=/dev/mapper/root rd.luks.name=UUID=root` with the same
-  key and options.  Unproven: gpt-auto opens the root by
-  `systemd-cryptsetup@root` itself, and the uuid form may start a second
-  unit; `unlock_how U` fails a boot whose journal names two
-  (`two-units`), and wants the drive's key device as family S.  The
-  rehearsal decides the form; else the run is attended.
+  stub; Secure Boot off) with `root=/dev/mapper/root rd.luks.name=UUID=root
+  rd.luks.key=UUID=PATH:LABEL=LABEL rd.luks.options=UUID=keyfile-timeout=30s`
+  (the name form).  The mapping has to be `root`: kde-linux-mount-generator
+  mounts the top level from `/dev/gpt-auto-root`, and the image's udev
+  rules (90-image-dissect.rules) link that only to a crypt mapping named
+  `root`; `root=` keeps gpt-auto from opening the root by a unit of its
+  own.  `BS1_LUKS_U_FORM=uuid` (family B's `rd.luks.uuid=UUID`, the
+  mapping `luks-UUID`) would leave the top level unmounted, and is kept for
+  the unit tests only.  `unlock_how U` fails a boot whose journal names
+  two cryptsetup units (`two-units`), and wants the drive's key device as
+  family S.  The rehearsal checks it; else the run is attended.
   `bs1-adopt --luks-off` removes the addon.
 
 ## Proxmox VE: proxmox-boot-tool's ESPs

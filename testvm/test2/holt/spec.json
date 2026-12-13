@@ -47,6 +47,7 @@
         "testvm/vanilla/console-keys.py": "guests whose restored disk boots a second GRUB entry or ZFSBootMenu boot environment, picked on the serial menu (vm_up's GRUB_PICK: vanilla3's other root, void-zbm's and void-zbm-enc's other BE, typing the passphrase first on the enc guest, guix15's and guix15-bios's previous generation)",
         "testvm/holttest1d/prep/microos-tu.sh": "ht1.sh's default HT_SOURCE_PREP for microos* and aeon* (a transactional-update source's slots, rollbacks and pending update)",
         "testvm/holttest1d/prep/tumbleweed-snapper.sh": "ht1.sh's default HT_SOURCE_PREP for leap16* (snapper's chain, the old root and a rolled-back default: docs/design/leap16.md L5)",
+        "testvm/holttest1d/prep/easyos-overlay.sh": "ht1.sh's default HT_SOURCE_PREP for easyos* (a whiteout and an opaque directory in EasyOS's session; the guest is in Czerny's cache alone, not in Test2: testvm/holttest1d/README.md)",
         "testvm/holttest1d/grub-menu.py": "guests whose older slots ht1-tu.sh boots through GRUB's serial snapshot submenu (vm_up's GRUB_MENU: microos)",
         "testvm/holttest1d/nvboot-efivars.sh": "the UEFI guests (firmware uefi, classes.json holt.uefi): ht1.sh inlines it in NVBOOT, which runs only with a GVARS store (ht1.sh: uefi and --no-secure-boot) and reads the booted entry from efivarfs where efibootmgr is missing (Guix System)"
       }
@@ -136,6 +137,8 @@
     "endeavouros": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "endeavouros-grub": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "manjaro": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
+    "pearos2611": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh", "testvm/console-boot.py"],
+                   "notes": "pearOS NiceC0re 2026.11 (os-release ID=arch) as its Calamares lays out Erase disk + Encrypt system (make-pearos.sh, realworld/pearos-bootstrap.sh): ESP at /boot/efi, LUKS1 luks-<UUID> holding ext4 / with /boot inside; GRUB (cryptodisk) asks on OVMF's console, which console-boot.py types vms/pearos2611/console-passphrase at, and mkinitcpio's encrypt hook opens the volume with /crypto_keyfile.bin (FILES=, its second key slot: a restore that loses the slot stops at a prompt on the screen, not the serial port; bko-holt 8da7317e) (docs/design/pearos.md)"},
     "garuda": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "biglinux": {"kind": "linux", "firmware": "uefi", "harness": ["testvm/holttest1d/nvboot-efivars.sh"]},
     "artix-dinit": {"kind": "linux"},

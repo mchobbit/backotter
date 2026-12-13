@@ -473,11 +473,14 @@ adopt() {
     echo "  bs1-adopt: exit $rc (adopt.log)"
     grep -E 'family|dracut|shorewall|urpmi' "$W/adopt.log" | tail -n 8 || true
     check "bs1-adopt passes" test "$rc" = 0
-    on root 'cat /etc/shorewall/rules.backshot1; grep -n "^INCLUDE" /etc/shorewall/rules; head -n 3 /etc/ssh/sshd_config; sshd -T | grep -i "^permitrootlogin"' >"$W/$n-adopted.txt" 2>&1 || true
+    on root 'cat /etc/shorewall/rules.backshot1; grep -n "^INCLUDE" /etc/shorewall/rules; head -n 3 /etc/ssh/sshd_config' >"$W/$n-adopted.txt" 2>&1 || true
+    # sshd -T apart from sshd_config's lines, so the case-blind match (a newer
+    # OpenSSH prints "PermitRootLogin") can't take sshd_config's own line.
+    on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true
     check "shorewall: rules.backshot1 has 22/tcp and 5353/udp from net, and rules INCLUDEs it" \
         sh -c "grep -qx 'ACCEPT net fw tcp 22' '$W/$n-adopted.txt' && grep -qx 'ACCEPT net fw udp 5353' '$W/$n-adopted.txt' && grep -qE '^[0-9]+:INCLUDE rules\\.backshot1$' '$W/$n-adopted.txt'"
     check "sshd -T: permitrootlogin without-password, sshd_config's first lines adopt's" \
-        sh -c "grep -qx 'permitrootlogin without-password' '$W/$n-adopted.txt' && test \$(grep -c '^# BackShot1$' '$W/$n-adopted.txt') = 1"
+        sh -c "grep -qix 'permitrootlogin without-password' '$W/$n-sshd.txt' && test \$(grep -c '^# BackShot1$' '$W/$n-adopted.txt') = 1"
     check "shorewall is still running" on root 'systemctl is-active -q shorewall.service'
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e

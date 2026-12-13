@@ -49,19 +49,27 @@ Those checks passed on the fetched vendor files (they were run on a copy of
 them, 2026-12-11).
 
 **Unverified until rehearsal.** These facts only the ISO itself can confirm.
-Where the script depends on one, it checks it and fails loudly:
+Where the script depends on one, it checks it and fails loudly. Those marked
+**verified** were confirmed on 2026-12-12 from the ISO's own files (its
+listing and `rootfs.squashfs`), not yet by a rehearsal:
 
-1. The ISO layout: `/rootfs.squashfs` at its root, which unpackfs.conf names
-   as `/tmp/mnt/device/rootfs.squashfs`.
-2. `/etc/os-release` says `ID=mocaccinoos`.
-3. The module path `/usr/lib64/calamares/modules/mocaccino/main.py`, where
-   the vendor package's build.yaml puts it. The script looks only there.
-4. The kernel's name, `/boot/kernel-vanilla-x86_64-6.18.67-mocaccino`, and
-   its modules in `/usr/lib/modules/6.18.67-mocaccino`.
-5. Plymouth and dracut being installed, which decide `splash` and the
-   `rd.luks.uuid=` form of GRUB's command line.
-6. The Plasma session file the displaymanager module looks for, and the
-   absence of `/etc/sddm.conf`.
+1. **Verified.** The ISO layout: `/rootfs.squashfs` at its root, which
+   unpackfs.conf names as `/tmp/mnt/device/rootfs.squashfs`.
+2. **Verified.** `/etc/os-release` says `NAME="MocaccinoOS"`,
+   `ID=mocaccinoos` (no `ID_LIKE` line seen).
+3. **Verified.** The module path
+   `/usr/lib64/calamares/modules/mocaccino/main.py`, where the vendor
+   package's build.yaml puts it. The script looks only there.
+4. **Verified, 6.18.65.** The kernel's name,
+   `/boot/kernel-vanilla-x86_64-6.18.65-mocaccino`, its modules in
+   `/usr/lib/modules/6.18.65-mocaccino`, and its initramfs
+   `/boot/initramfs-vanilla-x86_64-6.18.65-mocaccino` (`uname -r` is
+   `6.18.65-mocaccino`).
+5. **Verified.** Plymouth and dracut being installed, which decide `splash`
+   and the `rd.luks.uuid=` form of GRUB's command line.
+6. **Verified.** The Plasma session file the displaymanager module looks for
+   (`plasma.desktop` in `wayland-sessions`), and the absence of
+   `/etc/sddm.conf`. `/etc/sddm.conf.d/01gentoo.conf` exists.
 7. `chpasswd -c YESCRYPT`, which stands in for the users module's
    `crypt_gensalt` (the script checks both hashes start with `$y$`).
 8. `luet uninstall` working offline in the chroot.
@@ -78,12 +86,17 @@ Where the script depends on one, it checks it and fails loudly:
     `/boot/kernel-*`.
 13. The NVRAM entry `\EFI\Mocaccino_Linux\grubx64.efi`.
 14. sshd_config carrying the `Include /etc/ssh/sshd_config.d/*.conf` line.
-    The unit names `sshd.service` and `avahi-daemon.service`.
+    **Verified:** the unit names `sshd.service` and `avahi-daemon.service`
+    (both in `/usr/lib/systemd/system`). The Include line is not yet
+    checked.
 15. The fstab line order the fstab module writes.
 16. GRUB's passphrase prompt appearing on OVMF's serial console.
-17. bs1-adopt's behaviour on MocaccinoOS. bs1-adopt has no luet branch in
-    `pkg_install`, and `/var/db/pkg` (which bs1-common reads when
-    `/etc/gentoo-release` exists) may be missing.
+17. bs1-adopt's behaviour on MocaccinoOS. The ISO has `/etc/gentoo-release`
+    ("Gentoo Base System release 2.18") but no `/var/db/pkg`; its package
+    manager is luet (`/usr/bin/luet`, database `/var/luet/db/luet.db` and
+    `/var/luet/db/packages/`). bs1-adopt and bs1-common now have luet
+    branches (see "Other repo changes"); how they behave on the installed
+    system is for the rehearsal.
 
 ## How the script replays the installer
 
@@ -208,20 +221,22 @@ systemd-initrd -o systemd-networkd -o dracut-systemd`, on its command line
 only. But bs1-luks's dracut branch does not see that:
 
 - `lk_dracut_systemd` first asks `lk_current_image` for the running
-  kernel's image. That function only knows `/boot/initramfs-K.img`,
+  kernel's image. That function used to know only `/boot/initramfs-K.img`,
   `initrd.img-K`, `initrd-K`, `initrd-K.img` and the BLS paths.
   MocaccinoOS's image is `/boot/initramfs-vanilla-x86_64-K` (K is
-  `6.18.67-mocaccino`), so it finds nothing.
+  `6.18.65-mocaccino`), so it found nothing.
 - The fallback then needs systemd as init (true: systemd 261) and no
   `omit_dracutmodules` line naming systemd in the dracut confs. MocaccinoOS's
   `/etc/dracut.conf.d/99-mocaccino.conf` omits only `fcoe`. So
-  `lk_dracut_systemd` is true, and the dracut branch picks family S.
+  `lk_dracut_systemd` was true, and the dracut branch picked family S.
 
-Without GRUB in the way, bs1-luks would wrongly treat this initramfs as
-family S. Once `lk_current_image` knows MocaccinoOS's image name (listed
-under "Other repo changes"), `lk_dracut_systemd` would be false, and the
-dracut branch would add its own family-A reason: "dracut without its systemd
-module (rd.luks.key needs the command line)".
+Without GRUB in the way, bs1-luks would have treated this initramfs as
+family S. `lk_current_image` now also knows mocaccino-dracut's name,
+`/boot/initramfs-*-$(uname -m)-$(uname -r)`, after its fixed candidates.
+`lk_dracut_systemd` then reads that image's dracut modules (`lsinitrd -m`),
+finds no `systemd`, and is false. So the dracut branch adds its own family-A
+reason after GRUB's: "dracut without its systemd module (rd.luks.key needs
+the command line)". The record stays family A, GRUB's reason first.
 
 backshot1's cycle refuses an attended record ("restore it by hand").
 
@@ -247,7 +262,27 @@ slot as they are. It is listed under "Other repo changes" and is not built.
 
 ## Rehearsal
 
-**Not run. It waits for the user's permission.**
+**PASS, 2026-12-12, on Chopin** (the fourth run; ISO sha256 checked, rescue
+image `backotter-live-linux-dev.20261209.f5c0310`, `cmp-run.sh --reserve 8 12`,
+logs in `chopin:/bkoscratch/mocaccino-wt/run{1..4}`). All three boots passed:
+the install took 390 s; GRUB asked on the serial console and the volume opened
+(slot 0); the layout, fstab, crypttab, key file, dracut conf, GRUB settings,
+ESP files, initramfs (`initramfs-vanilla-x86_64-6.18.65-mocaccino`, with the
+crypt module and crypttab), user and services matched; no unit failed;
+bs1-adopt recorded family A (GRUB's reason first, then dracut's) and a second
+run changed nothing; `bs1-verify --unlock` said `UNLOCK=attended`; the
+passphrase leaked nowhere. Whether the initramfs asks a second time is still
+unknown: the journal has no passphrase line and the typer types blind.
+
+What the earlier runs found, each fixed and committed:
+
+- Run 1: the squashfs has no `/sys`, so the live root's bind mount failed
+  (481855c1, which also accepts sshd_config's quoted `Include`, and checks
+  the initramfs was really remade).
+- Run 2: this OpenSSH's `sshd -T` prints `PermitRootLogin`, mixed case; the
+  rehearsals' check matched lower case only (32282433, all rehearsals).
+- Run 3: the free-port probe failed on the last boot's TIME_WAIT sockets
+  (8876102f, all rehearsals).
 
 ```
 mocaccino-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
@@ -320,19 +355,36 @@ Then the Thinkpad boots it, with the passphrase typed at GRUB and possibly
 at the initramfs. bs1-adopt is run, and the backup and restore are done by
 hand (attended), as with Manjaro.
 
-## Other repo changes MocaccinoOS support needs (not made)
+## Other repo changes MocaccinoOS support needs
 
-- **bs1-adopt:**
-  - `pkg_install` and its distro detection need a luet branch for
-    `ID=mocaccinoos`.
-  - bs1-common's package list reads `/var/db/pkg` when
-    `/etc/gentoo-release` exists. MocaccinoOS may have that file without
-    `/var/db/pkg`, so the list needs a `luet search --installed` branch.
-- **bs1-luks `lk_current_image`:** it should know MocaccinoOS's initramfs
-  name, `/boot/initramfs-vanilla-x86_64-$(uname -r)` (more generally
-  mocaccino-dracut's `initramfs-<type>-<arch>-K`). Without that,
-  `lk_dracut_systemd` is true for this systemd-less initramfs, and the
-  dracut branch would pick family S if GRUB weren't in the way.
+Done (2026-12-12; unit tests in `testvm/test2/tests/test_bs1_mocaccino.py`):
+
+- **bs1-adopt:** `pkg_install` has a luet branch for `ID=mocaccinoos`
+  (os-release's ID, checked before Gentoo's). It runs `luet install -y`
+  with the GENTOO column's names. MocaccinoOS's desktop repository is
+  mostly layers (`layers/system-x`, `apps/grub`) whose `provides` list the
+  Gentoo packages built into them (`net-misc/openssh`, `sys-apps/dbus`,
+  `sys-apps/util-linux`, `dev-lang/python`, `sys-boot/efibootmgr`), and
+  luet's solver takes a provided name for its provider. If luet fails,
+  adopt stops and says to install the package by hand. The 26.12 KDE
+  install already has openssh, python3, util-linux and avahi, and every
+  call site asks only for what is missing. efibootmgr, if missing, comes
+  the same way (`apps/grub` provides it).
+- **bs1-common's package list:** `is_mocaccino` (`ID=mocaccinoos`, or a
+  Gentoo release file with luet and no `/var/db/pkg`) comes before the
+  Gentoo branch. It lists `luet search --installed --quiet .`, which reads
+  only luet's system database, offline, as `CATEGORY/NAME-VERSION` lines.
+  Gentoo's branch no longer fails without `/var/db/pkg`; it prints a line
+  that says so.
+- **bs1-luks `lk_current_image`:** knows mocaccino-dracut's
+  `/boot/initramfs-<type>-<arch>-K`, so `lk_dracut_systemd` is false for
+  this systemd-less initramfs (see "Hands-free BackShot1").
+- **testvm/janitor-rules.tsv:** `/mnt/bko-ram/mocaccino-wt`, listed only.
+  A failure's state and DISK_DIR's NVMe image go to
+  `/bkoscratch/mocaccino-wt`, which `/bkoscratch/*-wt` covers.
+
+Not made:
+
 - **bs1-luks and bs1-common:** a new family for GRUB cryptodisk plus dracut
   without systemd, as described under "Hands-free BackShot1". Only if the
   user wants MocaccinoOS hands-free.
@@ -344,8 +396,10 @@ hand (attended), as with Manjaro.
     the slot the installer made. That is a fidelity gap.
   - The initramfs remake. holt's dracut path names its output by dracut's
     default. MocaccinoOS's is `/boot/initramfs-vanilla-x86_64-<V>-mocaccino`,
-    made by `mocaccino-dracut`, with no installkernel. If
-    `/etc/gentoo-release` is present, `gentoo_initramfs` would remake
+    made by `mocaccino-dracut` (dracut with `-o systemd -o systemd-initrd
+    -o systemd-networkd -o dracut-systemd`), with no installkernel.
+    `/etc/gentoo-release` is present (the ISO has it), so
+    `gentoo_initramfs` would remake
     `/boot/initramfs-<V>.img`, a name GRUB's `10_linux` would not pick.
     This needs a MocaccinoOS arm that runs `mocaccino-dracut --rebuild-all
     --force`, or remakes the image under its own name.
@@ -353,8 +407,6 @@ hand (attended), as with Manjaro.
   - GRUB's `GRUB_ENABLE_CRYPTODISK` and the embedded prefix: grub-install
     must be rerun after a restore onto a new LUKS UUID. Check that holt's
     GRUB path does so for this layout.
-- **testvm/janitor-rules.tsv:** the rehearsal's work dirs
-  (`mocaccino-bootstrap-qemu` WORK_DIRs and the NVMe image under DISK_DIR).
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md:** a row for
   MocaccinoOS (attended, family A) once the real run is done.
 - **Optional:** a Test2 guest (`mocaccino2612`) and its spec.json entries,

@@ -13,8 +13,8 @@ bs1-adopt adds family S's unlock afterwards. `xubuntu-bootstrap-qemu.sh`
 rehearses the install and BackShot1's adopt and unlock boots in QEMU. Unit
 tests are in `testvm/test2/tests/test_xubuntu_bootstrap.py`.
 
-**Status: nothing has been rehearsed or run yet: no QEMU rehearsal, no run
-on the A100.** Only the unit tests (51, green on the Mac and on Cinqcent,
+**Status: the QEMU rehearsal passed first time (2026-12-12, Chopin); no run
+on the A100 yet.** Only the unit tests (51, green on the Mac and on Cinqcent,
 where bash 5 and PyYAML run the bs1-luks and cloud-init cases), `bash -n`,
 shellcheck 0.10.0 (clean) and a read-only reading of the ISO have been
 done. The first rehearsal needs the user's go-ahead.
@@ -253,7 +253,7 @@ GRUB's command line (`root=/dev/mapper/ubuntu--vg-ubuntu--lv ro quiet
 splash`) has none of the `rd.luks.*` options that would override crypttab.
 No change to bs1-luks or other existing code was needed.
 
-## Rehearsal (QEMU, on a KVM host): not run yet
+## Rehearsal (QEMU, on a KVM host): PASS
 
 ```
 xubuntu-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]     # PORT 2979 by default
@@ -286,6 +286,28 @@ Secure Boot build with an empty store, 8 GiB of RAM, QEMU's user network
 
 No farm guest builder exists for Xubuntu (none was asked for).
 
+### Rehearsal results (2026-12-12)
+
+- Host Chopin (m@chopin.local), work dir /mnt/bko-ram/xubuntu-wt, disk in
+  /bkoscratch/xubuntu-wt, test image backotter-live-linux-dev.20261209.f5c0310,
+  scheduled run (user approved 2026-12-11), exit 0, final line PASS. About
+  32 min in all: the rescue boot (install plus teardown) about 28 min, the
+  three later boots about 4 min together.
+- rescue: BKO-XUBUNTU-INSTALL-OK, then the teardown checks (nothing mounted,
+  no dm_crypt-0 left, NVRAM entry for shimx64.efi, drive unmounts).
+- xubuntu: booted from NVRAM, passphrase typed, all layout/fstab/crypttab/
+  initrd/user/service checks ok; bs1-adopt run twice, ok. The passphrase is in
+  no file of /etc, /root, /var/log, /boot.
+- xubuntu-drive: nothing typed, UNLOCK=drive.
+- xubuntu-nodrive: passphrase typed after keyfile-timeout's 30 s,
+  UNLOCK=attended.
+- Fixes needed: none (no code changed).
+- UNVERIFIED points settled: none. The rehearsal checks the script against
+  itself and the ISO, not against subiquity's output, so the mirror, LV
+  sizing, recovery key, cryptsetup defaults, netplan, bootloader id and
+  /cdrom items stay open until an attended install's /var/log/installer is
+  seen.
+
 ## Real run (the A100): not run yet
 
 Put `xubuntu-bootstrap.sh` and the ISO in `backshot1/xubuntu/` on mybig512,
@@ -311,4 +333,4 @@ S), one reboot with the drive plugged in and nothing typed, and the cycle
   cryptsetup's defaults, the mirror, netplan's file, the bootloader id and
   BOOTX64, /cdrom. One attended install's
   `/var/log/installer` (curtin's configs and log) would settle most of them.
-- The first QEMU rehearsal, then the real run, each after the user says so.
+- The QEMU rehearsal is done; the real run on the A100 waits for the user's say-so. Also open: the OEM check (ubuntu-drivers list-oem logic against the A100's DMI) and the LV sizing question (whole VG vs capped at 100 GiB).

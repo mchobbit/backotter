@@ -171,10 +171,14 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   and later, x86_64, and the 32-bit i686 image offline only, restored from
   the 64-bit rescue image: a written image whose backup is its three partitions,
   TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump
-  --disk` from the rescue system, docs/design/tinyhat.md) and Puppy Linux
+  --disk` from the rescue system, docs/design/tinyhat.md), Puppy Linux
   TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
   backup is its ESP and the ext4 holding the sfs files and the save folder,
-  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md);
+  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md)
+  and EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
+  session on the drive, not in zram: its backup is the image's FAT and the
+  ext4 holding the working directory, `src/easyos.rs`; live, or offline by
+  `dump --disk`, docs/design/easyos.md);
 - ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
   desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
   by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses

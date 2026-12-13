@@ -325,7 +325,7 @@ fn tuxedo_plan() {
     let lvm = |rest: &str| format!("--devicesfile '' --devices /dev/mapper/{CRYPT} {rest}\n");
     let order = [
         format!(" --uuid={LUKS_UUID} /dev/nvme1n1p3\n"),
-        format!("cryptsetup open /dev/nvme1n1p3 {CRYPT}\n"),
+        format!("cryptsetup open --persistent --allow-discards /dev/nvme1n1p3 {CRYPT}\n"),
         format!("pvcreate {}", lvm(&format!("--uuid Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff --restorefile {}/lvm/system.vg /dev/mapper/{CRYPT}", crate::load::RUN_DIR))),
         format!("vgcfgrestore {}", lvm(&format!("--file {}/lvm/system.vg system", crate::load::RUN_DIR))),
         format!("vgchange {}", lvm("--activate y system")),
@@ -387,7 +387,7 @@ fn tuxedo_backshot1_keyscript() {
     let asm = text(&b, Stage::Assemble);
     assert!(
         asm.contains(" --key-file=/root/disk-passphrase /dev/nvme1n1p3\n")
-            && asm.contains(&format!("cryptsetup open --key-file=/root/disk-passphrase /dev/nvme1n1p3 {CRYPT}\n")),
+            && asm.contains(&format!("cryptsetup open --key-file=/root/disk-passphrase --persistent --allow-discards /dev/nvme1n1p3 {CRYPT}\n")),
         "{asm}"
     );
     let bt = text(&b, Stage::Boot);

@@ -4,7 +4,7 @@
 # and its "full disk encryption" (--luks), from the ISO on a fake mybig512;
 # then that disk boots GRUB (shim) by the NVRAM entry the installer made, the
 # passphrase typed blind on the keyboard for usec-askpass's Plymouth prompt.
-# NOT YET RUN (docs/design/deepin.md).  On a KVM host, through QEMU's user
+# NOT YET RUN to the end (docs/design/deepin.md).  On a KVM host, through QEMU's user
 # network (the bootstrap downloads openssh-server's debs once, into the
 # drive, beside the ISO):
 #
@@ -28,13 +28,15 @@
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh
 #           --luks; then nothing of the disk or /run/bko-deepin still mounted
 #           in any process's mount namespace, no LUKS mapping or VG left
-#           active, no loop device left on the ISO, an NVRAM entry for
+#           active, no loop device the stick didn't have before, the
+#           stick's own swap on again, an NVRAM entry for
 #           \EFI\deepin\shimx64.efi, the passphrase in neither log, and the
 #           drive unmounts
 #   deepin  the disk and the drive, from NVRAM, the passphrase typed on the
 #           keyboard (omarchy/type-luks-passphrase.py) until root's SSH
-#           answers with the fixed host key.  Then: the boot finished with no
-#           failed unit, the firmware booted \EFI\deepin\shimx64.efi,
+#           answers with the fixed host key.  Then: the installer's first
+#           boot work ended (deepin-installer-extra.service), the boot
+#           finished with no failed unit, the firmware booted \EFI\deepin\shimx64.efi,
 #           os-release ID=deepin, the host name, /run/ostree-booted (the
 #           marker bko-holt's ostree::detect reads), the layout (p3 LUKS2
 #           labelled System with the usec-full-crypt token, luks_crypt0, one
@@ -101,6 +103,43 @@ check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("
 # want_crypttab: the line generate_cryttab writes (deepin-bootstrap.sh's
 # crypttab_ok has the same pattern).
 want_crypttab() { echo '^luks_crypt0 UUID=[0-9a-f-]{36} +none +luks,initramfs,keyscript=/lib/usec-crypt-kit/usec-askpass$'; }
+
+# new_loops BEFORE: the loop devices (stdin: losetup --raw -nO NAME,BACK-FILE)
+# that aren't in the list BEFORE.  By comparison, not by name: the stick's
+# root is itself squashfs files on loop devices, and a loop left on a layer
+# whose mount is gone shows only the path inside the ISO.
+new_loops() { grep -vxF -f "$1" || true; }
+# no_new_loops BEFORE: none of them within 20 s (a loop device goes a moment
+# after its umount, when udev lets go of it); prints those left.
+no_new_loops() {
+    local now left=
+    for _ in $(seq 10); do
+        now=$(on backotter 'sudo -n losetup --raw -nO NAME,BACK-FILE') || return 1
+        left=$(new_loops "$1" <<<"$now")
+        [[ -n $left ]] || return 0
+        sleep 2
+    done
+    echo "        left: $left"
+    return 1
+}
+# first_boot_done: waits (30 minutes at most) for the end of the installer's
+# deepin-installer-extra.service on the installed system (Type=simple, so no
+# boot waits for it): it writes the initrds again, purges deepin-installer
+# and deploys a first backup, and a poweroff in the middle could break the
+# boot entry that the locked boot tests.
+first_boot_done() {
+    local s=
+    for _ in $(seq 180); do
+        s=$(ON_TIMEOUT=30 on root 'systemctl is-active deepin-installer-extra.service' 2>/dev/null || true)
+        case $s in
+        inactive) return 0 ;;
+        failed) break ;;
+        esac
+        sleep 10
+    done
+    echo "        it is \"$s\""
+    return 1
+}
 
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
@@ -258,6 +297,8 @@ put "$HERE/deepin-bootstrap.sh" "$P/deepin-bootstrap.sh" 755
 put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
+on backotter 'sudo -n losetup --raw -nO NAME,BACK-FILE' >"$W/loops-before.txt" || die "no losetup on the stick"
+on backotter 'cat /proc/swaps' >"$W/swaps-before.txt"
 echo "  staged in $((SECONDS - t0)) s"
 t0=$SECONDS
 set +e
@@ -273,7 +314,9 @@ check "the passphrase is in neither log" sh -c "! grep -qaF -f '$PASS' '$W/boots
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -qE '$TDEV|/dev/mapper/(luks_crypt|vg)'"
 check "no LUKS mapping or LV is left open" on backotter "! ls /dev/mapper | grep -qE '^(luks_crypt|vg[0-9])'"
 check "no process's mount namespace holds /run/bko-deepin" on backotter "sudo -n sh -c '! grep -qs /run/bko-deepin /proc/[0-9]*/mountinfo'"
-check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-deepin|squashfs\")\"'"
+check "no loop device is left on the ISO or its squashfs" no_new_loops "$W/loops-before.txt"
+on backotter 'cat /proc/swaps' >"$W/swaps-after.txt" || true
+check "the stick's own swap is on again" test "$(awk '{ print $1, $5 }' "$W/swaps-after.txt")" = "$(awk '{ print $1, $5 }' "$W/swaps-before.txt")"
 on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
 check "grub-install made an NVRAM entry for \\EFI\\deepin\\shimx64.efi" grep -qi 'EFI.deepin.shimx64.efi' "$W/efibootmgr-rescue.txt"
 check "openssh-server's debs were kept beside the ISO" on backotter "test -s $P/$(basename "$ISO" .iso).debs/SHA256SUMS"
@@ -290,6 +333,9 @@ if ((${#fails[@]} == 0)); then
         typer_stop
         boot_s=$((SECONDS - t0))
         echo "  ok    root's SSH, with the fixed host key, $boot_s s after power-on"
+        t1=$SECONDS
+        check "the installer's first boot work ended (deepin-installer-extra.service)" first_boot_done
+        echo "  it took $((SECONDS - t1)) s"
         ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
         on root 'systemctl --failed --no-legend --plain' >"$W/failed.txt" 2>&1 || true
         on root 'cat /usr/lib/os-release /proc/cmdline /etc/fstab /etc/crypttab; hostname; efibootmgr -v | grep -Ev "^ +(dp|data):";

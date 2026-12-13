@@ -3,9 +3,9 @@
 Status, 2026-12-11: groundwork only, **not yet rehearsed**. Written:
 `testvm/realworld/deepin-bootstrap.sh` (the install),
 `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
-`testvm/test2/tests/test_deepin_bootstrap.py` (41 unit tests, pass on
-bash 3.2). Nothing has booted or installed. The user paused this work
-before the rehearsal. The findings below come from reading the ISO's files
+`testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Nothing has
+booted or installed: the first rehearsal (2026-12-13) stopped at the check of
+`DI_HOOKS_LIST`, before the erase. The findings below come from reading the ISO's files
 and deepin-installer's source. bko-holt and BackShot1 are unchanged; the
 last section lists what they lack.
 
@@ -124,10 +124,11 @@ not a hand-made layout, so the install is what deepin's installer produces.
    rescue's own mounts.
 2. Chooses the disk by its whole serial only (`lsblk -r`, so a serial with
    blanks never matches one of its words). It refuses USB disks, disks with
-   anything mounted, the disk the ISO is on, and any swap partition on
-   another disk (the installer's `setup_swap`, after its `swapoff -a`,
-   turns on every swap partition lsblk shows and genfstab writes each into
-   the installed fstab). It checks the ISO's SHA-256 against the pin. The
+   anything mounted, the disk the ISO is on, and any swap on another disk
+   (the installer's `setup_swap`, after its `swapoff -a`, turns on every
+   swap partition lsblk shows and genfstab writes each into the installed
+   fstab; with none on, as with `--luks`, `generate_fstab` writes the first
+   swap lsblk shows, whatever device it is). It checks the ISO's SHA-256 against the pin. The
    erase comes later (step 8).
 3. Stacks the chroot: `filesystem-extra` over `filesystem` in an overlay,
    the ISO bound read-only at `/usr/lib/live/mount/medium`
@@ -144,7 +145,7 @@ not a hand-made layout, so the install is what deepin's installer produces.
    `KEYS_DIR/deepin-password`) is not set here: it goes into a file in the
    chroot's RAM `/run`. Then it runs `init_workspace` and `init_hookslist`,
    and checks the hook list has the before_chroot, ostree and user_config
-   steps.
+   steps (its paths hold a double slash, `tools/hooks//before_chroot`).
 5. Patches the copied oem hook `in_chroot/04_set_kernel.job`, replacing
    `kernel=\`uname -r\`` with the 6.18 version. In a chroot, `uname -r` is
    the rescue's kernel, so unpatched the hook does nothing and both kernels
@@ -180,8 +181,11 @@ not a hand-made layout, so the install is what deepin's installer produces.
    them there. The debs go into `oem/deb`, which the installer's own hook
    `in_chroot/08_setup_system_package` installs (`install_oem_deb_package`).
 8. Only now, after every check of the ISO, its installer and the merged
-   config, it erases the disk: closes its LUKS mappings and VGs, refuses an
-   md, bcache or other stacked device still on it (wipefs would write
+   config, it turns the rescue's own swap off (zram0, through its systemd
+   unit, until the end; lsblk lists it before an NVMe disk, so
+   `generate_fstab` could pick it) and erases the disk: deactivates its VGs
+   and closes its LUKS mappings (twice, as either can hold the other), refuses
+   an md, bcache or other stacked device still on it (wipefs would write
    through it to its other members), and wipes the disk and its partitions.
 9. Runs every job in `DI_HOOKS_LIST` order (before_chroot; in_chroot;
    after_chroot; ostree; user_config; cleanup), through `hook_manager.sh`,
@@ -189,7 +193,7 @@ not a hand-made layout, so the install is what deepin's installer produces.
    QDir's order: by name with case ignored, which Qt does by lower-casing,
    so `_` sorts before letters (`04_set_kernel` before
    `04_setup_bootloader`; `sort -f` would fold to upper case and swap
-   them).
+   them). Each job's stdin is `/dev/null`.
 10. With the target still mounted as the installer leaves it, it:
     - checks `user_config/01_bko_password` took the password file;
     - checks the passphrase opens p3 and that crypttab is the one line above;
@@ -231,9 +235,6 @@ install alongside other systems would):
 
 Side effects the installer has on the rescue, which the script cannot avoid:
 
-- `swapoff -a`, which also stops the rescue's own swap. (Its `setup_swap`
-  would then turn on other disks' swap partitions; the script refuses to
-  run while there are any.)
 - `rm -vfr /sys/firmware/efi/efivars/dump-*` before grub-install.
 - The LUKS passphrase is on a `bash -c` command line while
   `deepin-installer-parted` formats and opens the volume. For the same

@@ -54,7 +54,8 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA_MIB", "SWAP_MAX_MIB", "CRYPT_MAP"))
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
-             "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "fstab_swaps"]
+             "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "host_swaps_off",
+             "host_swaps_back", "fstab_swaps", "has_step", "take_apart", "nvram_entry"]
 
 
 class Base(unittest.TestCase):
@@ -257,10 +258,61 @@ class Settings(Base):
         self.assertEqual(self.qt_order(names), sorted(names, key=str.lower))
         self.assertEqual(self.qt_order(["04_setup_bootloader.job", "04_set_kernel.job"]),
                          ["04_set_kernel.job", "04_setup_bootloader.job"])
-        self.assertIn('bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job"', TEXT)
+        # A job that reads its stdin must not swallow the names of the rest.
+        self.assertIn('bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" </dev/null ||', TEXT)
         self.assertIn("IFS=';' read -ra steps <<<\"$(installer_get DI_HOOKS_LIST)\"", TEXT)
         self.assertLess(TEXT.index("deepin_sh 'init_workspace; init_hookslist'"), TEXT.index("set_kernel_rewrite \"$KVER\""))
         self.assertLess(TEXT.index("set_kernel_rewrite \"$KVER\""), TEXT.index("in_r bash /run/bko-run-hooks.sh"))
+
+    # init_hookslist's value on the first rehearsal.
+    HOOKS = ";".join("/usr/share/deepin-installer/tools/hooks//" + d
+                     for d in ("before_chroot", "in_chroot", "after_chroot", "ostree", "user_config", "cleanup"))
+
+    def test_has_step(self):
+        for hooks in (self.HOOKS, self.HOOKS.replace("//", "/")):
+            for step in ("before_chroot", "in_chroot", "ostree", "user_config", "cleanup"):
+                self.assertEqual(self.sh(f"has_step '{hooks}' {step}")[0], 0, (hooks, step))
+            for step in ("chroot", "ghost", "user", "hooks"):
+                self.assertNotEqual(self.sh(f"has_step '{hooks}' {step}")[0], 0, (hooks, step))
+        self.assertNotEqual(self.sh("has_step '' ostree")[0], 0)
+        self.assertIn('for s in before_chroot ostree user_config; do\n    has_step "$hooks" "$s" || die', TEXT)
+
+    def run_hooks(self, jobs):
+        """The script's own bko-run-hooks.sh, with /usr/share/deepin-installer
+        in a directory of the test's, over JOBS ({step/name: text})."""
+        with tempfile.TemporaryDirectory() as d:
+            tools = Path(d) / "tools"
+            (tools / "scripts").mkdir(parents=True)
+            steps = []
+            for path, text in jobs.items():
+                f = tools / "hooks" / path
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(text)
+                if f"{tools}/hooks//{f.parent.name}" not in steps:
+                    steps.append(f"{tools}/hooks//{f.parent.name}")
+            (tools / "scripts" / "init_environment.sh").write_text(f"export DI_INSTALL_TOOLS_DIR_ENV={tools}\n")
+            (tools / "scripts" / "function_include.sh").write_text(f"installer_get() {{ echo '{';'.join(steps)}'; }}\n")
+            (tools / "scripts" / "hook_manager.sh").write_text('set -e\n. "$1"\n')
+            body = re.search(r"bko-run-hooks\.sh\" <<'EOF'\n(.*?)^EOF$", TEXT, re.M | re.S).group(1)
+            self.assertIn("mkdir -p /var/log/deepin-installer\n", body)
+            body = (body.replace("/usr/share/deepin-installer/tools", str(tools))
+                    .replace("/var/log/deepin-installer", f"{d}/log"))
+            r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+            return r.returncode, r.stdout.splitlines()
+
+    def test_a_job_that_reads_stdin_skips_none(self):
+        rc, out = self.run_hooks({"before_chroot/01_a.job": "cat >/dev/null\necho ran a\n", "before_chroot/02_b.job": "echo ran b\n",
+                                  "ostree/01_c.job": "read -r x || true\necho \"ran c$x\"\n", "ostree/02_d.job": "echo ran d\n"})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([l for l in out if l.startswith("ran ")], ["ran a", "ran b", "ran c", "ran d"])
+        self.assertEqual(out[-1], "BKO-HOOKS-OK")
+
+    def test_a_failed_job_stops_the_hooks(self):
+        rc, out = self.run_hooks({"before_chroot/01_a.job": "false\n", "before_chroot/02_b.job": "echo ran b\n"})
+        self.assertEqual(rc, 1)
+        self.assertNotIn("ran b", out)
+        self.assertNotIn("BKO-HOOKS-OK", out)
+        self.assertTrue(out[-1].startswith("BKO-HOOK-FAILED "), out)
 
     def test_bko_jobs_fall_where_meant(self):
         # The ISO's installer's job names (x/usr/share/deepin-installer/tools/hooks).
@@ -333,13 +385,92 @@ class Disks(Base):
         lsblk = ("/dev/nvme0n1  disk\n/dev/nvme0n1p1 vfat part\n/dev/nvme0n1p3 swap part\n/dev/sda  disk\n"
                  "/dev/sda1 ext4 part\n/dev/sda2 swap part\n/dev/sda3  part\n/dev/zram0 swap disk\n/dev/dm-0 swap lvm\n")
         self.assertEqual(self.out('swaps_outside "$(printf "/dev/nvme0n1\\n/dev/nvme0n1p1\\n/dev/nvme0n1p3")"', lsblk),
-                         "/dev/sda2\n")
-        self.assertEqual(self.out('swaps_outside "$(printf "/dev/sda\\n/dev/sda2")"', lsblk), "/dev/nvme0n1p3\n")
+                         "/dev/sda2\n/dev/zram0\n/dev/dm-0\n")
+        self.assertEqual(self.out('swaps_outside "$(printf "/dev/sda\\n/dev/sda2\\n/dev/dm-0")"', lsblk),
+                         "/dev/nvme0n1p3\n/dev/zram0\n")
+
+    def test_zram_is_refused_only_if_it_stays(self):
+        """The first guard leaves the rescue's zram out; host_swaps_off turns
+        it off, and the look right before the erase leaves nothing out."""
+        guards = re.findall(r"^ *foreign=\$\((.*)\)$", TEXT, re.M)
+        self.assertEqual(len(guards), 2)
+        lsblk = "/dev/nvme0n1  disk\n/dev/zram0 swap disk\n"
+        stub = "DISK=/dev/nvme0n1; lsblk() { if [[ $1 == -lnpo ]]; then echo /dev/nvme0n1; else printf '%s' \"$LS\"; fi; }\n"
+        for guard, want in zip(guards, ("", "/dev/zram0\n")):
+            self.assertEqual(self.out(f"LS='{lsblk}'\n{stub}{guard}"), want, guard)
+        self.assertEqual(self.out(f"LS='{lsblk}/dev/mapper/vg-swap swap lvm\n'\n{stub}{guards[0]}"), "/dev/mapper/vg-swap\n")
+        off, erase = TEXT.index("\nhost_swaps_off /proc/swaps\n"), TEXT.index("\nwipefs -a")
+        self.assertLess(TEXT.index("\ntrap cleanup EXIT\n"), off)
+        self.assertLess(off, TEXT.index("lsblk still shows swap off $DISK"))
+        self.assertLess(TEXT.index("lsblk still shows swap off $DISK"), erase)
+
+    def test_host_swaps_go_off_and_come_back(self):
+        stubs = ("HOST_SWAPS=()\nsystemd-escape() { [[ $3 == /dev/zram0 ]] && echo dev-zram0.swap || echo dev-sdz9.swap; }\n"
+                 "systemctl() { if [[ $1 == show ]]; then [[ $4 == dev-zram0.swap ]] && echo active || echo inactive; "
+                 "else echo \"systemctl $*\"; fi; }\n"
+                 "swapoff() { echo \"swapoff $*\"; }\nswapon() { echo \"swapon $*\"; }\n")
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("Filename Type Size Used Priority\n/dev/zram0 partition 4022268 0 100\n/dev/sdz9 partition 1000 0 -2\n")
+            f.flush()
+            out = self.out(f"{stubs}host_swaps_off {f.name}\nhost_swaps_back\nhost_swaps_back\n")
+        self.assertEqual([l for l in out.splitlines() if not l.startswith("the rescue's")],
+                         ["systemctl stop dev-zram0.swap", "swapoff /dev/sdz9", "systemctl start dev-zram0.swap", "swapon /dev/sdz9"])
+        self.assertIn("host_swaps_back", function("cleanup"))
 
     def test_fstab_swaps(self):
         fstab = ("UUID=1 / ext4 rw 0 1\n# UUID=9 none swap sw 0 0\nUUID=2 none swap defaults,pri=-1 0 0\n"
                  "/dev/mapper/vg1-SWAP none swap sw 0 0\n/persistent/home /home none defaults,bind 0 0\n")
         self.assertEqual(self.out("fstab_swaps", fstab), "UUID=2\n/dev/mapper/vg1-SWAP\n")
+
+
+class TakeApart(Base):
+    """take_apart with lsblk, pvs, vgchange and cryptsetup over a fake stack:
+    a device closes only while nothing lies on it."""
+
+    def run_stack(self, crypt_on_lvm):
+        # NODES: each open device below the partition, lowest first.
+        nodes = "lv crypt" if crypt_on_lvm else "crypt lv"
+        return self.out(f"""
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+echo "{nodes}" >"$d/nodes"
+lsblk() {{
+    local n
+    if [[ $2 == NAME,TYPE ]]; then echo "/dev/x disk"; echo "/dev/x3 part"; else echo /dev/x; echo /dev/x3; fi
+    for n in $(cat "$d/nodes"); do if [[ $2 == NAME,TYPE ]]; then echo "/dev/mapper/$n ${{n/lv/lvm}}"; else echo "/dev/mapper/$n"; fi; done
+}}
+pvs() {{ echo "  vg1"; return 5; }}
+swapoff() {{ return 1; }}
+drop() {{ if [[ $(awk '{{ print $NF }}' "$d/nodes") == "$1" ]]; then sed -i.bak "s/ *$1\\$//" "$d/nodes"; echo "$1 gone"; else echo "$1 busy"; return 5; fi; }}
+vgchange() {{ grep -q lv "$d/nodes" || return 0; drop lv; }}
+cryptsetup() {{ drop crypt; }}
+take_apart /dev/x
+echo "left:$(cat "$d/nodes")"
+""")
+
+    def test_lvm_on_luks(self):
+        self.assertEqual(self.run_stack(False), "lv gone\ncrypt gone\nleft:\n")
+
+    def test_luks_on_lvm(self):
+        self.assertEqual(self.run_stack(True), "lv busy\ncrypt gone\nlv gone\nleft:\n")
+
+
+class Nvram(Base):
+    LIST = ("BootCurrent: 0003\nBootOrder: 0001,0003\nBoot0000* Windows Boot Manager\tHD(1)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi\n"
+            "Boot0001* deepin\tHD(1,GPT)/\\EFI\\deepin\\shimx64.efi\nBoot0002* deepin\tHD(2,GPT)/\\EFI\\deepin\\shimx64.efi\n")
+
+    def test_first_deepin_entry(self):
+        self.assertEqual(self.out("nvram_entry", self.LIST), "0001\n")
+        self.assertEqual(self.out("nvram_entry", "BootCurrent: 0003\nBoot0003* ubuntu\t\\EFI\\ubuntu\\shimx64.efi\n"), "")
+
+    def test_a_long_list_kills_no_pipe(self):
+        # More than a pipe holds, after the match, under pipefail.
+        more = "".join(f"Boot{i:04X}* other {'x' * 80}\n" for i in range(0x1000, 0x2000))
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write(self.LIST + more)
+            f.flush()
+            out = self.out(f"entry=$(cat {f.name} | nvram_entry); echo \"$entry\"")
+        self.assertEqual(out, "0001\n")
+        self.assertIn("entry=$(efibootmgr -v | nvram_entry)", TEXT)
 
 
 class Passphrase(Base):
@@ -384,10 +515,10 @@ class Guards(unittest.TestCase):
         c = self.code()
         erase = c.index("wipefs -a")
         for guard in ("disks have serial $SERIAL", "is a USB disk", "something on $DISK is mounted",
-                      "the disk to erase", "SHA-256 is $sum", "swap partitions on other disks",
+                      "the disk to erase", "SHA-256 is $sum", "swap on other disks", "lsblk still shows swap off",
                       "isn't filesystem.squashfs then filesystem-extra.squashfs", "live root isn't deepin",
                       "has no deepin-installer", "has no time zone", "kernel in /usr/lib/modules and /boot",
-                      "not the ISO this was written for", "copied no oem hook", "has no before_chroot, ostree or user_config",
+                      "not the ISO this was written for", "copied no oem hook", "the jobs below need before_chroot, ostree and user_config",
                       "DI_PARTITION_CONFIG is", "DI_APT_SOURCE_DEB is", 'cp "$DEBS"/*.deb', "stacked device"):
             self.assertLess(c.index(guard), erase, guard)
         self.assertLess(erase, c.index("in_r bash /run/bko-run-hooks.sh"))
@@ -395,7 +526,7 @@ class Guards(unittest.TestCase):
     def test_only_the_disk_and_its_partitions_are_wiped(self):
         c = self.code()
         self.assertIn("""awk '$2 != "disk" && $2 != "part" { print $1 }'""", c)
-        self.assertLess(c.index("vgchange -an \"$vg\""), c.index("stacked device"))
+        self.assertLess(c.index('\ntake_apart "$DISK"\n'), c.index("stacked device"))
 
     def test_installed_swaps_are_the_disks(self):
         c = self.code()
@@ -459,6 +590,29 @@ class Scripts(unittest.TestCase):
         self.assertIn('test "$(findmnt -no UUID /persistent)" = "$p"', code)
         self.assertIn("pvs --noheadings -o vg_name /dev/mapper/luks_crypt0", code)
         self.assertNotRegex(code, r"_dde_data;\n")
+
+    def test_rehearsal_loops_are_compared_with_those_before(self):
+        """The stick's own root is squashfs files on loop devices."""
+        before = "/dev/loop0 /cdrom/casper/ubuntu-server-minimal.squashfs\n/dev/loop1 /cdrom/casper/ubuntu-server-minimal.backotter.squashfs\n"
+        for first in (before, ""):
+            with tempfile.NamedTemporaryFile("w") as f:
+                f.write(first)
+                f.flush()
+                for left in ("", "/dev/loop3 /live/filesystem.squashfs\n", "/dev/loop2 /mnt/bs1-backup/backshot1/deepin/x.iso\n"):
+                    r = subprocess.run([BASH, "-c", f"set -euo pipefail\n{function('new_loops', QTEXT)}new_loops {f.name}"],
+                                       input=first + left, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((r.returncode, r.stdout), (0, left), r.stderr)
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertLess(code.index('>"$W/loops-before.txt"'), code.index("deepin-bootstrap.sh --luks $SERIAL"))
+        self.assertLess(code.index("deepin-bootstrap.sh --luks $SERIAL"), code.index('no_new_loops "$W/loops-before.txt"'))
+
+    def test_rehearsal_waits_for_the_first_boot_work(self):
+        code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))
+        self.assertLess(code.index("(deepin-installer-extra.service)\" first_boot_done"), code.index("vm_off root 'systemctl poweroff'"))
+        for said, rc in (("inactive", 0), ("failed", 1)):
+            body = f"on() {{ echo {said}; return 3; }}\nsleep() {{ :; }}\n{function('first_boot_done', QTEXT)}first_boot_done"
+            r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + body], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, rc, said)
 
     def test_rehearsal_locked_control_and_cleanup(self):
         code = "\n".join(l for l in QTEXT.splitlines() if not l.lstrip().startswith("#"))

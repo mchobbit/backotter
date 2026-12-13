@@ -6,8 +6,8 @@
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
 # docs/design/deepin.md has the research.  NOT YET REHEARSED:
-# nothing here has run (deepin-bootstrap-qemu.sh is the rehearsal).  As root,
-# on the rescue:
+# the one run so far (deepin-bootstrap-qemu.sh is the rehearsal) stopped
+# before the erase.  As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
 #
@@ -86,15 +86,18 @@
 # checked for nomodeset.
 #
 # The installer's own side effects on the machine that runs it, which this
-# can't avoid (they are in its hook functions): swapoff -a (the rescue's own
-# swap too), deleting the NVRAM's dump-* variables before grub-install, and
+# can't avoid (they are in its hook functions): deleting the NVRAM's dump-* variables before grub-install, and
 # the LUKS passphrase on a "bash -c" command line while
 # deepin-installer-parted formats and opens the volume (echo '...' |
-# cryptsetup).  One it would have, which this refuses: setup_swap (after
-# that swapoff -a) turns on every swap partition of every disk and genfstab
-# writes them into the installed fstab, so a swap partition on any disk but
-# SERIAL's stops this before the erase.  Everything this mounts is in a
-# mount namespace of its own, so nothing of the chroot outlives the run.
+# cryptsetup).  Two it would have, which this prevents: setup_swap (after a
+# swapoff -a) turns on every swap partition of every disk, and genfstab
+# writes them into the installed fstab; and where no swap is on (--luks:
+# setup_swap leaves LVs alone), generate_fstab writes the first swap lsblk
+# shows, of any kind.  So a swap on any disk but SERIAL's stops this before
+# the erase, and the rescue's own (zram0, which lsblk lists before an NVMe
+# disk) is off from just before the erase to the end.  Everything this mounts
+# is in a mount namespace of its own, so nothing of the chroot outlives the
+# run.
 #
 # openssh-server's debs: from ISO's name with .debs for .iso beside it, if
 # its SHA256SUMS checks; otherwise downloaded once (this needs the network)
@@ -273,19 +276,90 @@ serial_disks() {
     awk -v s="$1" 'NF == 2 && $2 == s { print $1 }'
 }
 
-# swaps_outside NODES: the swap partitions (stdin: lsblk -rnpo
-# NAME,FSTYPE,TYPE) that aren't among NODES (one per line: the disk to
+# swaps_outside NODES: the swaps of any type, zram too (stdin: lsblk -rnpo
+# NAME,FSTYPE,TYPE), that aren't among NODES (one per line: the disk to
 # erase and everything on it).  The installer's setup_swap turns on every
 # swap partition lsblk shows and genfstab writes each into the installed
-# fstab.
+# fstab; with none on, generate_fstab writes the first swap lsblk shows,
+# whatever device it is.
 swaps_outside() {
     BKO_NODES=$1 awk 'BEGIN { n = split(ENVIRON["BKO_NODES"], a, "\n"); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
-        $2 == "swap" && $3 == "part" && !($1 in skip) { print $1 }'
+        $2 == "swap" && !($1 in skip) { print $1 }'
+}
+
+# swap_unit DEV: the active systemd swap unit that has DEV on (the rescue's
+# zram0 is systemd-zram-generator's dev-zram0.swap), or nothing.
+swap_unit() {
+    local u
+    u=$(systemd-escape -p --suffix=swap "$1" 2>/dev/null) || return 1
+    [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
+    printf '%s\n' "$u"
+}
+# host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
+# each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none).  A
+# unit's goes off through systemctl: after a bare swapoff (the installer's
+# swapoff -a) systemd resets zram0 only some time later, as
+# systemd-zram-setup@zram0.service is BindsTo= dev-zram0.swap, and until then
+# lsblk may still show it as a swap.
+host_swaps_off() {
+    local s prio u
+    while read -r s _ _ _ prio; do
+        [[ $s == /* ]] || continue
+        if u=$(swap_unit "$s"); then
+            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+        else
+            u=-
+            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
+        fi
+        HOST_SWAPS+=("$s $prio $u")
+        echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
+    done < <(tail -n +2 "$1")
+}
+# host_swaps_back: those swaps on again.  Only warns.
+host_swaps_back() {
+    local r s prio u
+    for r in ${HOST_SWAPS[@]+"${HOST_SWAPS[@]}"}; do
+        read -r s prio u <<<"$r"
+        if [[ $u != - ]]; then systemctl start "$u" || echo "couldn't start $u ($s) again" >&2
+        elif (( prio >= 0 )); then swapon -p "$prio" "$s" || echo "couldn't turn $s on again" >&2
+        else swapon "$s" || echo "couldn't turn $s on again" >&2
+        fi
+    done
+    HOST_SWAPS=()
 }
 
 # fstab_swaps: the source of each swap line of an fstab (stdin).
 fstab_swaps() {
     awk '$1 !~ /^#/ && $3 == "swap" { print $1 }'
+}
+
+# has_step LIST STEP: DI_HOOKS_LIST (LIST, ;-separated directories) has the
+# step STEP.  init_hookslist joins its paths with a double slash
+# (.../tools/hooks//before_chroot), so each run of slashes counts as one.
+has_step() {
+    [[ ";$(tr -s / <<<"$1");" == *"/hooks/$2;"* ]]
+}
+
+# take_apart DISK: the swaps on DISK off, its VGs deactivated and its LUKS
+# mappings closed.  Twice, as each can hold the other open (LVM on LUKS,
+# deepin's own layout, needs the VG down first; LUKS on an LV the mapping
+# closed first).  Failures are left to the caller's look at what still is on
+# DISK.
+take_apart() {
+    local n vg
+    for n in $(lsblk -lnpo NAME "$1"); do swapoff "$n" 2>/dev/null || true; done
+    for _ in 1 2; do
+        # shellcheck disable=SC2046
+        for vg in $(pvs --noheadings -o vg_name $(lsblk -lnpo NAME "$1") 2>/dev/null | sort -u); do vgchange -an "$vg" || true; done
+        for n in $(lsblk -lnpo NAME,TYPE "$1" | awk '$2 == "crypt" { print $1 }' | sort -u); do cryptsetup close "$n" || true; done
+    done
+}
+
+# nvram_entry: the number of the first deepin entry that boots shim, from
+# "efibootmgr -v" (stdin).  It reads to the end: leaving at the match would
+# kill efibootmgr by SIGPIPE where the list is long, and pipefail the script.
+nvram_entry() {
+    awk '!found && tolower($0) ~ /deepin/ && tolower($0) ~ /shimx64.efi/ { sub(/^Boot/, "", $1); sub(/\*.*/, "", $1); print $1; found = 1 }'
 }
 
 [[ $HOST =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "HOSTNAME \"$HOST\" isn't a plain host name"
@@ -306,7 +380,8 @@ DEBS=${ISO%.iso}.debs
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do [[ -s $KEYS/$f ]] || die "no $KEYS/$f"; done
 KEY=$KEYS/disk-passphrase
 [[ $LUKS == no ]] || check_passphrase "$KEY"
-for t in sha256sum wipefs blockdev chroot lsblk findmnt efibootmgr systemctl python3 awk cryptsetup vgchange base64 unshare; do
+for t in sha256sum wipefs blockdev chroot lsblk findmnt mountpoint efibootmgr systemctl systemd-escape udevadm python3 awk \
+         cryptsetup vgchange pvs lvs blkid sfdisk dd swapon swapoff base64 unshare; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw overlay /proc/filesystems || modprobe overlay || die "no overlayfs"
@@ -324,11 +399,11 @@ iso_src=$(findmnt -nvo SOURCE -T "$ISO")
 iso_disk=$(lsblk -no PKNAME "$iso_src" 2>/dev/null | head -n 1)
 [[ /dev/$iso_disk != "$DISK" ]] || die "$ISO is on $DISK, the disk to erase"
 part() { case $DISK in *[0-9]) echo "${DISK}p$1" ;; *) echo "$DISK$1" ;; esac; }
-# No swap partition on any other disk: before_chroot/02_parted_manager's
-# setup_swap would turn it on and genfstab would write it into the installed
-# fstab (swaps_outside).
-foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")")
-[[ -z $foreign ]] || die "swap partitions on other disks: $(echo $foreign); the installer would turn them on and write them into the installed fstab"
+# No swap on any other disk: the installer would write it into the installed
+# fstab (swaps_outside).  The rescue's own zram is turned off before the
+# erase.
+foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")" | sed '\|^/dev/zram|d')
+[[ -z $foreign ]] || die "swap on other disks: $(echo $foreign); the installer would write it into the installed fstab"
 
 step "the ISO's SHA-256"
 sum=$(sha256sum "$ISO" | cut -d' ' -f1)
@@ -339,6 +414,7 @@ mount -t tmpfs -o size=3G,mode=0700 bko-deepin "$W"
 mkdir -p "$W"/{iso,base,extra,upper,work,root,oem}
 R=$W/root
 VG=
+HOST_SWAPS=()
 cleanup() {
     set +e
     rm -f "$R/run/bko-deepin-password"
@@ -350,6 +426,7 @@ cleanup() {
     for m in "$W/extra" "$W/base" "$W/iso"; do mountpoint -q "$m" && umount "$m"; done
     mountpoint -q "$W" && umount "$W"
     rmdir "$W" 2>/dev/null
+    host_swaps_back
     return 0
 }
 trap cleanup EXIT
@@ -423,8 +500,9 @@ job=$R$TOOLS/hooks/in_chroot/04_set_kernel.job
 set_kernel_rewrite "$KVER" <"$job" >"$job.bko" && mv "$job.bko" "$job"
 hooks=$(deepin_sh 'installer_get DI_HOOKS_LIST')
 echo "hooks: $hooks"
-[[ ";$hooks;" == *"/hooks/before_chroot;"* && ";$hooks;" == *"/hooks/ostree;"* && ";$hooks;" == *"/hooks/user_config;"* ]] ||
-    die "DI_HOOKS_LIST has no before_chroot, ostree or user_config step: the jobs below need them"
+for s in before_chroot ostree user_config; do
+    has_step "$hooks" "$s" || die "DI_HOOKS_LIST has no $s step: the jobs below need before_chroot, ostree and user_config"
+done
 # This run's three jobs (the header says why), in the places the hooks'
 # order (by name, case ignored) gives them: after 02_parted_manager, after
 # 14_mount_bind_device, before 02_setup_user_info.
@@ -498,18 +576,29 @@ fi
 cp "$DEBS"/*.deb "$W/oem/deb/"
 sed 's/^/  /' "$DEBS/SHA256SUMS"
 
+# The rescue's own swap off, and out of lsblk's sight (zram0's reset follows
+# its swap unit's stop), or generate_fstab could write it into the installed
+# fstab.
+step "the rescue's own swap off"
+host_swaps_off /proc/swaps
+for _ in $(seq 20); do
+    foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")")
+    [[ -n $foreign ]] || break
+    sleep 0.5
+done
+[[ -z $foreign ]] || die "lsblk still shows swap off $DISK: $(echo $foreign); the installer would write it into the installed fstab"
+
 # The erase comes only now, after every check of the ISO, its installer and
 # the merged config, and after the debs.
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK"))"
 lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
-for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do cryptsetup close "$m"; done
-for vg in $(lsblk -lnpo NAME "$DISK" | xargs -r pvs --noheadings -o vg_name 2>/dev/null | sort -u); do vgchange -an "$vg"; done
-for s in $(lsblk -lnpo NAME "$DISK"); do swapoff "$s" 2>/dev/null || true; done
+take_apart "$DISK"
 # Only the disk and its partitions are left to wipe: an md, bcache or other
-# device stacked on it (and perhaps on another disk) is the person's to take
-# apart, not wipefs's (which would write through it to its other members).
+# device stacked on it (and perhaps on another disk), or a mapping that
+# didn't close, is the person's to take apart, not wipefs's (which would
+# write through it to its other members).
 stacked=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 != "disk" && $2 != "part" { print $1 }')
-[[ -z $stacked ]] || die "$DISK still has $(echo $stacked) on it (md, bcache or another stacked device): take it apart first"
+[[ -z $stacked ]] || die "$DISK still has $(echo $stacked) on it (md, bcache, a mapping in use or another stacked device): take it apart first"
 wipefs -a $(lsblk -lnpo NAME "$DISK" | sort -r) >/dev/null
 sectors512=$(blockdev --getsz "$DISK")
 dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
@@ -531,7 +620,8 @@ for d in "${steps[@]}"; do
     # hidden files.
     while IFS= read -r job; do
         echo "BKO-HOOK ${job#$DI_INSTALL_TOOLS_DIR_ENV/}"
-        bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" || { echo "BKO-HOOK-FAILED $job"; exit 1; }
+        # Its stdin is /dev/null, not the rest of this loop's list.
+        bash "$DI_INSTALL_TOOLS_DIR_ENV/scripts/hook_manager.sh" "$job" </dev/null || { echo "BKO-HOOK-FAILED $job"; exit 1; }
     done < <(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' | awk '{ print tolower($0) "\t" $0 }' | LC_ALL=C sort | cut -f2-)
 done
 echo BKO-HOOKS-OK
@@ -617,7 +707,7 @@ for u in ssh.service avahi-daemon.service deepin-installer.service deepin-instal
 done
 efibootmgr -v | grep -Ev '^ +(dp|data):' | grep -iE '^Boot(Current|Next|Order)|deepin'
 order=$(efibootmgr | sed -n 's/^BootOrder: //p')
-entry=$(efibootmgr -v | awk 'tolower($0) ~ /deepin/ && tolower($0) ~ /shimx64.efi/ { sub(/^Boot/, "", $1); sub(/\*.*/, "", $1); print $1; exit }')
+entry=$(efibootmgr -v | nvram_entry)
 [[ -n $entry ]] || die "grub-install made no NVRAM entry for \\EFI\\deepin\\shimx64.efi"
 [[ ${order%%,*} == "$entry" ]] || die "Boot$entry (deepin) isn't first in BootOrder: $order"
 echo "NVRAM: Boot$entry deepin, first in BootOrder"

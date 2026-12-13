@@ -1672,6 +1672,38 @@ is `runs/RUN/repo`).  Unset, everything is as before.
   the server has the run's repository before it reads it all again, and
   gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
 
+### The server on Bigfoot
+
+Set up 2026-12-13 (Debian's `restic-rest-server` 0.13.0):
+
+- **Dataset:** `zfs create -o compression=zstd -o atime=off -o recordsize=1M
+  DantePool/backotter-backshots`; in it `rest/`, owner `restic-rest-server`,
+  group `m`, mode 2750.  No quota.
+- **`/etc/default/restic-rest-server`:** `BACKUP_DIR` (that `rest/`),
+  `LISTEN=192.168.68.197:8432` and `ARGS="--private-repos --htpasswd-file
+  /etc/restic-rest-server/htpasswd"` (a bcrypt line for `bs1`; root's,
+  group `restic-rest-server`, mode 640).
+- **`/etc/systemd/system/restic-rest-server.socket`:** systemd holds the
+  port (`ListenStream=192.168.68.197:8432`) and hands it to the server.
+  `FreeBind=yes` binds it before DHCP has given Bigfoot the address.
+  Without it the service failed and restarted every 5 s through the LAN
+  outage of 2026-12-13.
+- **`restic-rest-server.service.d/backshot1.conf`:** needs the socket;
+  starts after `zfs-mount.service` and only with the dataset mounted
+  (`AssertPathIsMountPoint`), so it can't write under the mount point; at
+  most 5 starts in 10 minutes, 30 s apart.
+- **If Bigfoot's address changes,** change it in the socket unit,
+  `/etc/default/restic-rest-server` and every conf's `BACKUP_REPO`, then
+  `systemctl daemon-reload` and restart the socket.
+- **The login goes over plain HTTP:** for the LAN only.  The repositories
+  themselves are encrypted by rustic.
+- **To delete a run's repository,** on Bigfoot as root:
+  `rm -rf /media/DantePool/backotter-backshots/rest/bs1/RUN`.  Nothing
+  deletes one by itself.
+- **To check it:** `curl -s -o /dev/null -w '%{http_code}\n'
+  http://192.168.68.197:8432/bs1/x/config` says 401; its log is
+  `journalctl -u restic-rest-server`.
+
 Measured from the A100 with rustic-bko 0.12.0+backotter.8: backups at
 65 MB/s, restores at 110 MB/s.  `bs1-qemu.py --rest-repo URL
 [--rest-password FILE]` rehearses with it (farm hosts' slirp guests reach

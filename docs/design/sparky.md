@@ -243,7 +243,29 @@ while the initramfs keeps using `/crypto_keyfile.bin`. It is not built.
 
 ## Rehearsal
 
-**NOT DONE. It waits for the user's permission.**
+**PASS on 2026-12-13** (user's go-ahead), on Cinqcent (`pick-host --reserve
+8 12`), under `cmp-run.sh --reserve 8 12` with `WEAR_TAG=sparky:rehearse`,
+WORK_DIR `/mnt/bko-ram/sparky-wt`, `DISK_DIR=/bkoscratch/sparky-wt`, from an
+rsync copy of os/sparky at 3847525d, with the rescue test image
+`backotter-live-linux-dev.20261212.cf9c247-amd64.img`. 45 checks ok, none
+failed. The bootstrap took 324 s (the squashfs copy 228 s, 5.7G in /). The
+logs are kept in `/bkoscratch/sparky-wt/pass1/` on Cinqcent; the bulk was
+deleted.
+
+- The first run (on 93e1053c) stopped in the bootstrap: `check_writes`
+  refused the image's `/etc/localtime`, an absolute link to
+  `/usr/share/zoneinfo/Etc/UTC`, followed on the stick's root. 3847525d
+  checks only the parent directory of files that are replaced rather than
+  written through (PLACE_FILES), and replaces `/etc/localtime` in the
+  chroot as Calamares 3.3.14's SetTimezoneJob does (`rm -f`, `ln -s`). It
+  also set the executable bit both scripts lacked.
+- Settled by the run: GRUB is shim plus Debian's signed GRUB
+  (shim-signed 1.51~1+deb13u1, grub-efi-amd64-signed 2.12+9+deb13u2), the
+  one NVRAM entry `Sparky` to `\EFI\Sparky\shimx64.efi` (shim's postinst
+  added none), `cryptomount -u` in `EFI/Sparky/grub.cfg`; EFI/debian holds
+  the securebootfix copy, and the fallback EFI/boot holds GRUB. GRUB's
+  passphrase prompt works on QEMU's serial. The greeter is
+  `lightdm-greeter`.
 
 ```
 sparky-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]
@@ -327,7 +349,7 @@ run, and (once bko-holt supports SparkyLinux) the backup and restore are
 done by hand (attended), with the
 passphrase typed at GRUB, as with Manjaro.
 
-## Open doubts (unverified until the rehearsal)
+## Open doubts (those the rehearsal didn't settle; see "Rehearsal" for the settled ones)
 
 - **mkfs.fat's flags.** kpmcore's FAT32 create is taken as `mkfs.fat -F32
   -I -v`; whether 24.12.3 passes `-v` (or a sector or cluster size) was not
@@ -619,8 +641,8 @@ fsmeta/judge comparison.
     for a source with no NVRAM entry and several ESP directories holding
     its loader, so it still wants an fsmeta/judge comparison with the
     rest of this branch.
-- **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
-  under DISK_DIR.
+- **testvm/janitor-rules.tsv**: done: `/mnt/bko-ram/sparky-wt` (listed only);
+  DISK_DIR's NVMe image is under `/bkoscratch/*-wt`.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row
   for SparkyLinux (attended, family A) once the real run is done.
 - **Optional**: a Test2 guest (`sparky84`) if the user wants it in the farm.

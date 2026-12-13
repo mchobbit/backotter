@@ -460,10 +460,11 @@ the user's decision, not a fallback.
 The A100's Samsung PM9C1a 512 GB (serial S7XMNF0Y787118) is taken as
 512,110,190,592 bytes (1,000,215,216 sectors; not recorded in our docs, the
 figure the other bootstrap tests use): `fdisk -s` / 1024 = 488,386 MiB.
-MemTotal for 8 GiB of RAM is taken as 7,950,000 kB. The rescue kernel's
-MemTotal is what counts, and the swap moves by 1.2 MiB per MiB of it.
-steamos.md says the A100 has 16 GB: if so, the swap is about 18.7 GiB and
-data that much smaller.
+The A100 has 16 GB of RAM (steamos.md:435); its MemTotal under the rescue
+kernel isn't recorded, so it is taken here as 15,900,000 kB. The rescue
+kernel's MemTotal is what counts, and the swap moves by 1.2 MiB per MiB of
+it (data moves the other way); the script and its checks read the real
+figure at install time, so only this table is an estimate.
 
 | | MiB | What |
 |---|---|---|
@@ -471,9 +472,11 @@ data that much smaller.
 | p2 `boot` | 2048 (513-2561) | ext4 `SYSBOOT`, /boot |
 | p3 `SYSROOT` | 485,825 (to sector 1,000,214,527) | LUKS2 sm4-xts-plain64, `nvme0n1p3_crypt`, PV of `kylin-vg` |
 | LV root | 102,400 | ext4 `SYSROOT`: ostree sysroot, kylin's overlays, /var |
-| LV data | 319,848 (asked 319,845) | ext4 `DATA`: /data, /home, /root |
+| LV data | 310,532 (asked 310,529) | ext4 `DATA`: /data, /home, /root |
 | LV backup | 54,268 (asked 54,265) | ext4 `KYLIN-BACKUP`: /backup, noauto |
-| LV swap | 9,292 (100%free; asked 9,316) | swap `SWAP` |
+| LV swap | 18,608 (100%free; asked 18,632) | swap `SWAP` |
+
+(An earlier draft took the A100 as 8 GiB: data 319,848 and swap 9,292.)
 
 p3's end is parted's `100%` (parted 3.6, the live root's libparted
 2.0.5): the last sector before a MiB boundary (its 1 MiB optimal alignment)
@@ -1128,6 +1131,29 @@ The risk stays: an OS image upgrade (a new commit, kylin's updater) builds
 the new deployment's initrd in a chroot of its checkout, without
 bs1-adopt's changes (see "Risks on openKylin itself" above); run
 `bs1-adopt --luks-off` before such an upgrade, or bs1-adopt again after.
+
+### Rehearsal twelve (2026-12-13): PASS
+
+Chopin, `/bkoscratch/openkylin-wt/reh12`, commit af8b550b. Every check
+passed (53 ok, no FAIL): BKO-OPENKYLIN-INSTALL-OK; the first boot from NVRAM
+(Boot0002, `\EFI\openkylin\`) with the passphrase typed, `/sysroot` on
+kylin-vg's root LV in `nvme0n1p3_crypt`; bs1-adopt twice, recording
+`family=D generator=initramfs-tools volumes=nvme0n1p3_crypt:<uuid>:D
+label=mybig512 path=/backshot1/keys/disk-passphrase fstype=xfs`, with the
+booted entry's initramfs under `/boot/ostree/openkylin-*/` holding the
+keyscript, the record and xfs; the openkylin-drive boot with nothing typed
+(`UNLOCK=drive`); the openkylin-nodrive boot typed after the wait
+(`UNLOCK=attended`); the passphrase in no file. The only failed unit at each
+boot was the stock dnsmasq.service, for its known cause. So kylin's
+`ostree admin csum` does name the booted bootcsum dir, and cryptroot's hook
+does copy the keyscript through kylin's overlay. (Rehearsal eleven never
+ran: it waited for room on Chopin's /bkoscratch, which earlier rehearsals'
+disks had filled, and was stopped.)
+
+Still open before BackShot1 can pass: bko-holt refuses an ostree system on
+LUKS (`holt/src/load/ostree.rs:143`) and on LVM (`:152`), so backup and
+restore need holt support first. The A100 run is not done; it needs the
+user's go-ahead.
 
 ## Rehearsal (QEMU, on a KVM host)
 

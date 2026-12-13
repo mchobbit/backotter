@@ -81,6 +81,13 @@
 # session is in zram (bs1-common's easyos_session_check, bko-holt dump's
 # reason).  The root-on-disk check is of the working partition.
 #
+# On openKylin (docs/design/openkylin.md, "bko-holt support": ostree on
+# LVM) fstab's noauto /backup (the backup LV) is mounted by nothing: once
+# the layout is there, phase 1 mounts it read-only under RO_MOUNTS by the
+# dump's mount hint, then the coverage check.  The physical root has no
+# /data mount point: the tree makes it there for its bind and takes it away
+# again (boot.ostree.mount_points_absent, bs1-common ostree_mount_points).
+#
 # On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
 # /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
 # the coverage check names them, and the dump's boot.proxmox_boot must list
@@ -573,6 +580,17 @@ if [[ ${unlock%%:*} == attended ]]; then
 fi
 if is_ostree; then
     why=$(ostree_preflight "$RUN/layout.json") || die "$why"
+fi
+if is_ostree && kylin_backup_dev >/dev/null; then
+    # openKylin's noauto /backup (bs1-common kylin_backup_hinted),
+    # read-only by the layout's mount hint, for the room count and the
+    # tree; then nothing on the disk may be left unmounted.  Here, at the
+    # top level: what mount_hints and must print would end up in
+    # space_in_use's number, and a die in its $(...) would stop nothing.
+    step "openKylin's /backup, read-only"
+    kylin_backup_hinted "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG" || true
+    check_coverage "$disk"
 fi
 if is_abroot; then
     why=$(abroot_preflight "$RUN/layout.json") || die "$why"

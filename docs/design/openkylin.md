@@ -1202,10 +1202,13 @@ update-initramfs like kylin's is untested, so refused as before):
   overlay layers, not at its path in the restored tree; so is mkinitcpio's
   encrypt-hook key file (FILES=), whose keyslot would be load's temporary
   key, which nothing replaces;
-- a crypttab device that isn't named by `UUID=`, `PARTUUID=` or `LABEL=`
-  (or their /dev/disk/by-uuid, by-partuuid, by-label links): the
-  initramfs's crypttab comes back as it was, and `/dev/nvme0n1p3` or a
-  `/dev/disk/by-id/` link names the source's hardware;
+- a crypttab device that isn't named by `UUID=`, `PARTUUID=`,
+  `PARTLABEL=` or `LABEL=` (or their /dev/disk/by-uuid, by-partuuid,
+  by-partlabel, by-label links), nor by a logical volume's path of the
+  layout (`/dev/VG/LV`, `/dev/mapper/VG-LV`; vgcfgrestore keeps the names,
+  sfdisk the partition's UUID and name): the initramfs's crypttab comes
+  back as it was, and `/dev/nvme0n1p3` or a `/dev/disk/by-id/` link names
+  the source's hardware;
 - `tpm2-device=`, `fido2-device=`, `pkcs11-uri=` in crypttab, and any LUKS2
   token on a container: a token's unlocking on ostree is untested;
 - no `cryptsetup-initramfs` among the packages: no cryptroot to open the
@@ -1217,7 +1220,13 @@ update-initramfs like kylin's is untested, so refused as before):
   fs-verity, no separate /boot, no `/` in fstab.
 
 **MODULES=dep and the target's transport.** kylin's initramfs.conf says
-`MODULES=dep`: the image has the storage drivers of the disk it was made on
+`MODULES=dep` (the dump's `boot.initramfs.modules` is MODULES as
+mkinitramfs has it: initramfs.conf, then /usr/share/initramfs-tools/conf.d
+less the names /etc's has, then /etc/initramfs-tools/conf.d, each in name
+order, the last assignment winning; on ostree read through the running
+/etc, the deployment's with kylin's overlay; COMPRESS the same way; no
+corpus system sets either in conf.d, and golden plans come from the stored
+dumps): the image has the storage drivers of the disk it was made on
 (`nvme` on the A100), and on ostree nothing remakes it. Wherever
 `update_initramfs_ostree` is true and the dump's `boot.initramfs.modules`
 is `dep`, each target's transport (`Mapping::transports`, from the target's
@@ -1232,13 +1241,16 @@ again. SATA, SCSI, USB and MMC name a bus, not the controller's driver
 record: same to same passes with a note.
 
 **The cipher, tried before the disk is written** (any system, not ostree
-only). For every LUKS container whose cipher isn't AES, the partition stage
-first makes a throwaway container of that cipher and key size in
-`/run/bko-holt/cipher-probe.img` (`luksFormat` with PBKDF2 at 1000
-iterations, `open`, `close`), before any wipefs or sfdisk, and stops with
-"the rescue can't use the LUKS cipher ..." if the rescue's kernel or
-cryptsetup can't. Not `cryptsetup benchmark`: that goes through AF_ALG
-only, which `af_alg_restrict` 1 refuses for SM4 on the rescue's 7.3 kernel,
+only). For every LUKS container on a disk being restored whose cipher isn't
+AES, the partition stage first makes a throwaway container of that cipher,
+key size and (LUKS2) sector size in `/run/bko-holt/cipher-probe.img`
+(`luksFormat` with PBKDF2 at 1000 iterations, `open`, `close`), before any
+wipefs or sfdisk, and stops with "the rescue can't use the LUKS cipher ..."
+if the rescue's kernel or cryptsetup can't; a `close` that fails says so
+instead. LUKS2 with integrity (authenticated encryption) gets a note and no
+probe (it would need `--integrity` and a dm-integrity format of its own),
+as does a LUKS version other than 1 or 2, which never reaches the shell.
+Not `cryptsetup benchmark`: that goes through AF_ALG only, which `af_alg_restrict` 1 refuses for SM4 on the rescue's 7.3 kernel,
 where luksFormat and open fall back to dm-crypt ("SM4 on the BackOtter
 rescue" above). AES layouts get no such step: every golden plan is
 unchanged.
@@ -1270,21 +1282,73 @@ mounts /backup `noauto`, its device resolved, nothing mounts the file
 system and no source has /backup already, dump adds a backup source at
 `/backup` with no `from` and the read-only mount a backup makes there
 (`src/report/sources.rs` `kylin_backup`: `bko-holt ro-mount
-/dev/mapper/kylin--vg-backup /backup`, as ABRoot's init LV has). load
+/dev/mapper/kylin--vg-backup /backup`, as ABRoot's init LV has); under
+`--only-disk`, only when the backup LV's disks are all named. load
 mounts it from fstab for the restore (`noauto` isn't a mount option), so
 its files come back on the backup LV. BackShot1: bs1-common's
 `check_coverage`, which ran before the dump and stopped on it ("isn't
 mounted, so it wouldn't be backed up"), takes openKylin's noauto /backup
-when it has no layout yet; `kylin_backup_hinted` (on ostree, from
-`make_tree` and `space_in_use`) mounts it under `RO_MOUNTS` as the
-layout's hint says, and stops the run when the layout has none.
+when it has no layout yet; once the layout is there, bs1-backup's
+openKylin step (at the top level, before `space_in_use`, as ABRoot's and
+SteamOS's) runs `kylin_backup_hinted`, which mounts it under `RO_MOUNTS`
+as the layout's hint says and stops the run when the layout has none,
+then `check_coverage`; `make_tree` calls it again (nothing to do then).
+The review of 8bae30be/578e65dc found that the first version called it
+inside `space_in_use`, whose `$(...)` took mount_hints' and must's output
+for the number, so phase 1 always stopped there (fixed; test_bs1_openkylin.py
+runs the room count with hints that print, check_coverage's openKylin arm
+and the step).
+
+**Mount points the physical root lacks** (answered 2026-12-13 from the
+installer's scripts, kylin-os-installer in the ISO's squashfs,
+chopin:/bkoscratch/rebuild-inputs/openkylin3sp1/x/). The physical root
+(the root LV, `storage.physical_root` /sysroot, on which load mounts
+fstab's tree and BackShot1's tree binds it) is the squashfs's `sysroot/`
+rsynced to /target (16copy-basic-filesystem:316): `boot dev etc home
+ostree proc root run sys tmp`, no `data`, no `backup`. Then
+16copy-basic-filesystem makes `/target/var` (:442), makes `data` in the
+deployment only (`[ -d $new_root/data ] || mkdir $new_root/data`, :410,
+`$new_root` the rbound deployment), and, when the installer made the
+backup LV (`part-backup`), `backup` in both the deployment and the
+physical root (`mkdir $new_root/sysroot/backup`, :479, with the root LV
+mounted at `$new_root/sysroot`, :458), binding the backup LV there for
+`set_backup` and genfstab (whose /backup line comes from that bind).
+13mount-target's own `mkdir -p /target/data` and `/target/backup` are
+commented out. So the physical root has `backup` and not `data`:
+fstab's /data is the deployment's. Without a fix BackShot1's `make_tree`
+died at `mount --bind /data $TREE/data` (no mount point in the read-only
+bind of /sysroot), and load's `mkdir -p /mnt/bko-target/data` left a
+`data` directory in the restored physical root that the source hadn't.
+Now:
+
+- dump (openKylin only): `boot.ostree.mount_points_absent`, the backup
+  sources' paths right on the physical root (no other source but `/`
+  holds them) that /sysroot has no directory at: `["/data"]` on an
+  installed system (`/backup` too if its directory were gone);
+- load (openKylin only, `src/load/ostree.rs` `absent_mount_points`): the
+  mount stage makes the directory and mounts as before; the boot stage's
+  first steps unmount it and `rmdir` it, the parent's (the target root's)
+  times put back as the restore set them; the restore stage first checks
+  each is mounted (a restore run again after the boot stage would put
+  /data's files into the root LV); `status` counts them as done once the
+  boot stage ran; a note in the plan says so;
+- BackShot1 (`ostree_mount_points` in bs1-common, from `make_tree`):
+  each listed path made in the running physical root (/sysroot, mounted
+  rw on rehearsal twelve's system; the run stops if it can't) before the
+  binds, the root's atime and mtime put back, and
+  taken away again by `drop_tree` (times put back), as `rawpart_stage`'s
+  mount points; the backup's tree then has `data/` as /data's root,
+  restored onto the data LV's root.
+- HoltTest's vm-mount makes the same missing mount points in a throwaway
+  snapshot of the root on both sides (source and restored), so its
+  fsmeta of `/` compares like with like.
 
 **Restore output for other systems** is unchanged: the new dump field is
 one more key; the /var rule needs /var to be the physical root's alias; the
 `none` rule touches only lines that could never mount before; the
 transport rule needs `update_initramfs_ostree` and `MODULES=dep`; the
-cipher step only a cipher that isn't AES; the /backup source only
-openKylin; the golden plans pass unchanged.
+cipher step only a cipher that isn't AES; the /backup source and
+`mount_points_absent` only openKylin; the golden plans pass unchanged.
 
 **Open** (not changed here):
 
@@ -1579,9 +1643,12 @@ no leak).
   ostree with LUKS and with LVM. Lifted on openKylin, which makes its own
   initramfs under /boot/ostree ("bko-holt support" above); HoltTest1 has
   yet to run it. /backup is `noauto`: bs1-common's check takes it before
-  the dump, and the tree mounts it read-only by the dump's mount hint
-  (`kylin_backup_hinted`, "bko-holt support"; the user's decision,
-  2026-12-13). testvm/realworld/backshot1/README.md's "without LUKS or
+  the dump, and bs1-backup's openKylin step mounts it read-only by the
+  dump's mount hint before the room count (`kylin_backup_hinted`,
+  "bko-holt support"; the user's decision, 2026-12-13). The physical root
+  has no /data mount point: the tree makes it for its bind and takes it
+  away after (`ostree_mount_points`, "Mount points the physical root
+  lacks"). testvm/realworld/backshot1/README.md's "without LUKS or
   LVM" for ostree still holds for Bazzite and Fedora's.
 
 ## Open assumptions

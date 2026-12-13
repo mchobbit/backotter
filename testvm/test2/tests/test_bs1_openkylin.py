@@ -9,6 +9,7 @@ check_coverage before the dump (no layout) takes it as the hint's.  No
 root, no openKylin: each function runs from the script's own text with
 fakes for the tools it calls (test_bs1_mageia.py's way)."""
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -88,8 +89,198 @@ class KylinBackup(Base):
             self.assertFalse(any(ln.startswith("mount_hints") for ln in self.logged()), kw)
 
 
+BACKUP = M.BS1 / "bs1-backup"
+
+
+def backup_block():
+    """bs1-backup's openKylin step, from its `if` to its `fi`."""
+    text = BACKUP.read_text()
+    i = text.index("if is_ostree && kylin_backup_dev >/dev/null; then\n")
+    j = text.index("\nfi\n", i) + 4
+    return text[i:j]
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class RoomCount(Base):
+    """space_in_use's output is the number alone: mount_hints, must and say
+    print to stdout, and bs1-backup reads it with need=$(space_in_use ...)
+    and adds to it (the review of 578e65dc: BackShot1's phase 1 always
+    stopped on openKylin)."""
+
+    def test_number_alone_whatever_the_hints_print(self):
+        (self.t / "m").mkdir()
+        exe(self.bin / "df", '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/dm-1 100 7 93 7%% %s\\n" "$2"\n')
+        script = ('is_ostree() { true; }\n'
+                  'mount_hints() { echo "+ mount -o ro /dev/mapper/kylin--vg-backup /run/bs1-ro/backup"; }\n'
+                  'kylin_backup_hinted() { mount_hints "$@"; echo "SAY: hinted"; }\n'
+                  f'internal_mounts() {{ printf "/\\t{self.t}/m\\text4\\n"; }}\n'
+                  + function(COMMON, "space_in_use")
+                  + 'need=$(space_in_use nvme0n1 layout.json); echo "need=$need"; echo $((need + 2 * 3))\n')
+        r = self.bash(script)
+        self.assertEqual((r.returncode, r.stdout), (0, "need=7168\n7174\n"), r.stderr)
+        self.assertNotIn("kylin_backup_hinted", function(COMMON, "space_in_use"))
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Coverage(Base):
+    """check_coverage run, its openKylin arm included: before the dump (no
+    layout) the noauto /backup's device, unmounted, is said and passed
+    over; with a layout, or another unmounted device, it stops."""
+
+    def setup(self, os_release=OPENKYLIN):
+        (self.t / "os-release").write_text(os_release)
+        for n in ("dm-1", "dm-2", "dm-3"):
+            (self.t / n).write_text("")
+        root, data, kb = (str(self.t / n) for n in ("dm-1", "dm-2", "dm-3"))
+        exe(self.bin / "findmnt", f"""#!/bin/sh
+case "$*" in
+"-rno SOURCE") printf '%s\\n' {root} {data} ;;
+"-rno MAJ:MIN") printf '253:1\\n253:2\\n' ;;
+"-rno TARGET,SOURCE") printf '/ %s\\n/data %s\\n' {root} {data} ;;
+"-s -rno OPTIONS /backup") echo noauto ;;
+"-s -e -rno SOURCE /backup") echo {kb} ;;
+*) exit 1 ;;
+esac
+""")
+        self.lsblk = self.bin / "lsblk"
+        self.devices([(root, "253:1", "ext4"), (data, "253:2", "ext4"), (kb, "253:3", "ext4")])
+        (self.t / "layout.json").write_text('{"storage": {"backup_sources": []}}')
+        return kb
+
+    def devices(self, rows):
+        lines = "".join(f"{n} {n} {d} {f}\\n" for n, d, f in rows)
+        exe(self.lsblk, f'#!/bin/sh\nprintf "{lines}"\n')
+
+    def run_cov(self, *args):
+        lib = (f'RO_MOUNTS="{self.t}/ro"\nREAL_FS=ext4\nPROXMOX_ESPS="{self.t}/none"\nTRUENAS_VERSION="{self.t}/none"\n'
+               'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
+               + function(COMMON, "is_truenas") + function(COMMON, "truenas_esp")
+               + function(COMMON, "kylin_backup_dev", [("/etc/os-release", str(self.t / "os-release"))])
+               + function(COMMON, "check_coverage"))
+        return self.bash(lib + "check_coverage " + " ".join(args) + "; echo passed\n")
+
+    def test_no_layout_passes_over_kylins_backup(self):
+        kb = self.setup()
+        r = self.run_cov("nvme0n1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"SAY: {kb} (ext4) isn't mounted: it is openKylin's noauto /backup", r.stdout)
+        self.assertTrue(r.stdout.endswith("passed\n"), r.stdout)
+
+    def test_with_a_layout_it_stops(self):
+        kb = self.setup()
+        r = self.run_cov("nvme0n1", str(self.t / "layout.json"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"DIE: {kb} (ext4) isn't mounted, so it wouldn't be backed up", r.stderr)
+
+    def test_elsewhere_or_another_device_it_stops(self):
+        kb = self.setup(os_release="ID=debian\n")
+        r = self.run_cov("nvme0n1")
+        self.assertIn(f"DIE: {kb} (ext4) isn't mounted", r.stderr)
+        kb = self.setup()
+        other = str(self.t / "dm-4")
+        Path(other).write_text("")
+        self.devices([(kb, "253:3", "ext4"), (other, "253:4", "ext4")])
+        r = self.run_cov("nvme0n1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("SAY: ", r.stdout)
+        self.assertIn(f"DIE: {other} (ext4) isn't mounted", r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class BackupStep(Base):
+    """bs1-backup's openKylin step, run: the hint mounted (its output
+    printed, not counted), the mounts under RO_MOUNTS listed, then
+    check_coverage on the disk; nothing on another system."""
+
+    def run_step(self, kylin=True):
+        script = (f'RUN="{self.t}"\nLOG="{self.t}/run.log"\ndisk=nvme0n1\nRO_MOUNTS=/run/bs1-ro\n'
+                  'is_ostree() { true; }\n'
+                  + ('kylin_backup_dev() { echo /dev/dm-3; }\n' if kylin else 'kylin_backup_dev() { false; }\n')
+                  + 'step() { echo "== $*"; }\n'
+                  f'kylin_backup_hinted() {{ echo "hinted $*" >>{self.log}; echo "+ bko-holt ro-mount"; }}\n'
+                  f'check_coverage() {{ echo "coverage $*" >>{self.log}; }}\n'
+                  + backup_block() + "echo end\n")
+        exe(self.bin / "findmnt", '#!/bin/sh\necho "/run/bs1-ro/backup /dev/mapper/kylin--vg-backup ext4 ro"\n')
+        return self.bash(script)
+
+    def test_hint_then_coverage(self):
+        r = self.run_step()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.logged(), [f"hinted nvme0n1 {self.t}/layout.json", "coverage nvme0n1"])
+        self.assertIn("== openKylin's /backup, read-only\n+ bko-holt ro-mount\n/run/bs1-ro/backup", r.stdout)
+
+    def test_nothing_elsewhere(self):
+        r = self.run_step(kylin=False)
+        self.assertEqual((r.returncode, r.stdout), (0, "end\n"), r.stderr)
+        self.assertEqual(self.logged(), [])
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class MountPoints(Base):
+    """ostree_mount_points: each boot.ostree.mount_points_absent path made in
+    the physical root (its parent's times put back), named in TREE_MADE;
+    drop_tree takes them away, times put back again.  Nothing where the
+    directory is there, nor for a layout without the list."""
+
+    def layout(self, absent, phys=None):
+        import json
+        p = self.t / "layout.json"
+        p.write_text(json.dumps({"storage": {"physical_root": phys or str(self.t / "sysroot")},
+                                 "boot": {"ostree": {"mount_points_absent": absent}}}))
+        return p
+
+    def lib(self):
+        # drop_tree with nothing mounted at TREE or under RO_MOUNTS, no
+        # Puppy or EasyOS.
+        return (f'TREE="{self.t}/tree"\nRO_MOUNTS="{self.t}/ro"\nPUPPY_SCRATCH=x\n'
+                'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
+                'findmnt() { [ "$*" = "-rno TARGET" ]; }\nis_puppy() { false; }\nis_easyos() { false; }\nsync() { :; }\n'
+                + function(COMMON, "ostree_mount_points") + function(COMMON, "drop_tree") + "TREE_MADE=''\n")
+
+    def test_made_then_dropped_times_kept(self):
+        root = self.t / "sysroot"
+        (root / "backup").mkdir(parents=True)
+        os.utime(root, (1_000_000_000, 1_100_000_000))
+        lay = self.layout(["/backup", "/data"])
+        r = self.bash(self.lib() + f'ostree_mount_points {lay}\necho "made=$TREE_MADE"\n'
+                      f'[ -d {root}/data ] && echo there\nstat -c "%X %Y" {root}\n'
+                      f'drop_tree\necho "made=$TREE_MADE"\n[ -e {root}/data ] || echo gone\nstat -c "%X %Y" {root}\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[1:], [f"made={root}/data", "there", "1000000000 1100000000",
+                                                     "made=", "gone", "1000000000 1100000000"], r.stdout)
+        self.assertIn(f"SAY: made {root}/data for the tree", r.stdout)
+        self.assertTrue((root / "backup").is_dir())
+
+    def test_one_that_wont_go_stays_named(self):
+        root = self.t / "sysroot"
+        root.mkdir()
+        r = self.bash(self.lib() + f'ostree_mount_points {self.layout(["/data"])}\ntouch {root}/data/x\n'
+                      'drop_tree 2>/dev/null\necho "made=$TREE_MADE"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith(f"made={root}/data\n"), r.stdout)
+
+    def test_nothing_without_the_list(self):
+        (self.t / "sysroot").mkdir()
+        for lay in (self.layout([]), self.t / "plain.json"):
+            if lay.name == "plain.json":
+                lay.write_text('{"storage": {}, "boot": {}}')
+            r = self.bash(self.lib() + f'ostree_mount_points {lay}\necho "made=$TREE_MADE"\n')
+            self.assertEqual((r.returncode, r.stdout), (0, "made=\n"), r.stderr)
+        self.assertEqual(sorted(x.name for x in (self.t / "sysroot").iterdir()), [])
+
+    def test_refused_paths_and_a_file_in_the_way(self):
+        root = self.t / "sysroot"
+        root.mkdir()
+        for bad in (["/"], ["data"], ["/a/../b"], ["/a b"]):
+            r = self.bash(self.lib() + f"ostree_mount_points {self.layout(bad)}\n")
+            self.assertIn("DIE: can't read boot.ostree.mount_points_absent", r.stderr, bad)
+        (root / "data").write_text("")
+        r = self.bash(self.lib() + f"ostree_mount_points {self.layout(['/data'])}\n")
+        self.assertIn("is there and isn't a directory", r.stderr)
+
+
 class CallSites(unittest.TestCase):
-    """Where bs1-common calls them, as written."""
+    """Where bs1-common and bs1-backup call them, as written."""
 
     def test_call_sites(self):
         t = COMMON.read_text()
@@ -97,11 +288,22 @@ class CallSites(unittest.TestCase):
         hinted = 'if is_ostree; then kylin_backup_hinted "$@"; fi\n'
         self.assertLess(tree.index('then mount_hints "$@"; fi'), tree.index(hinted))
         self.assertLess(tree.index(hinted), tree.index('list=$(internal_mounts "$@")'))
-        room = function(COMMON, "space_in_use")
-        self.assertLess(room.index(hinted), room.index("internal_mounts"))
+        made = 'if is_ostree; then ostree_mount_points "$2"; fi\n'
+        self.assertLess(tree.index('list=$(internal_mounts "$@")'), tree.index(made))
+        self.assertLess(tree.index(made), tree.index('must mount --bind "$from" "$dst"'))
+        drop = function(COMMON, "drop_tree")
+        self.assertLess(drop.index('umount --recursive "$TREE"'), drop.index("for m in ${TREE_MADE:-}; do"))
+        # Never inside a command substitution: their output would be read
+        # as a value, their die end only the subshell.
+        for line in t.splitlines() + BACKUP.read_text().splitlines():
+            if "kylin_backup_hinted " in line and not line.lstrip().startswith("#"):
+                self.assertNotIn("$(", line.split("kylin_backup_hinted")[0], line)
+        self.assertNotIn("kylin_backup_hinted", function(COMMON, "space_in_use"))
+        b = BACKUP.read_text()
+        self.assertLess(b.index('why=$(ostree_preflight "$RUN/layout.json")'), b.index(backup_block()))
+        self.assertLess(b.index(backup_block()), b.index('need=$(space_in_use "$disk" "$RUN/layout.json")'))
+        self.assertLess(b.index('need=$(space_in_use'), b.index('make_tree "$disk" "$RUN/layout.json"'))
         cov = function(COMMON, "check_coverage")
-        skip = cov.index('if [[ -z ${2:-} ]] && kb=$(kylin_backup_dev)')
-        self.assertLess(skip, cov.index("die \"$name ($fs) isn't mounted, so it wouldn't be backed up\""))
         self.assertIn("local mounted devnos name kname devno fs uuid target src kb\n", cov)
         self.assertIn("kylin_backup_dev() {", t)
 

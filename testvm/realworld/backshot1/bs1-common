@@ -613,7 +613,6 @@ PY
 # --output, which FreeBSD's df (Chimera's) lacks: POSIX's columns, in KiB.
 space_in_use() {
     local from fs kib
-    if is_ostree; then kylin_backup_hinted "$@"; fi
     kib=$(internal_mounts "$@" | while IFS=$'\t' read -r _ from fs; do
         df -Pk "$from" | awk 'NR == 2 { print $1, $3 }'
     done | awk '{ sub(/\[.*/, "", $1) } !seen[$1]++ { n += $2 } END { print n + 0 }') || return
@@ -756,7 +755,9 @@ kylin_backup_dev() {
 # (mount_hints), for the room count and the tree; a layout without the hint
 # (a bko-holt from before it) stops the run.  Nothing elsewhere, nor when
 # /backup is mounted (it is backed up as it is then).  Called on ostree
-# only (openKylin's is).
+# only (openKylin's is), at the top level: bs1-backup's openKylin step,
+# before space_in_use, and make_tree (mount_hints and must print, and a die
+# in a $(...) would end only the substitution).
 kylin_backup_hinted() {
     local kb
     kb=$(kylin_backup_dev) || return 0
@@ -803,6 +804,51 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
     done <<<"$list"
 }
 
+# openKylin's physical root (docs/design/openkylin.md, "bko-holt support",
+# "Mount points the physical root lacks"): fstab mounts /data on the
+# deployment's root, and the physical root (the root LV, the tree's /) has
+# no data directory (kylin-os-installer makes it in the deployment only;
+# /backup's it makes in both).  bko-holt dump lists such paths in
+# boot.ostree.mount_points_absent; load mounts there for the restore and
+# removes the directory after, so the restored root is the source's.
+# ostree_mount_points LAYOUT: each one made in the running physical root
+# (storage.physical_root, /sysroot), its parent's times put back, for the
+# tree's bind to land on; TREE_MADE names them, and drop_tree takes them
+# away again (times kept), as rawpart_stage's.  Nothing for a layout that
+# lists none, nor where the directory is there already.
+TREE_MADE=''
+ostree_mount_points() {
+    local phys list p d up ref
+    list=$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+o = (d.get("boot") or {}).get("ostree") or {}
+ps = [p for p in o.get("mount_points_absent") or [] if isinstance(p, str)]
+if ps:
+    phys = (d.get("storage") or {}).get("physical_root")
+    if not isinstance(phys, str) or not phys.startswith("/"):
+        sys.exit("boot.ostree.mount_points_absent, and no storage.physical_root")
+    for p in ps:
+        if not p.startswith("/") or p == "/" or any(c.isspace() for c in p + phys) or ".." in p.split("/"):
+            sys.exit("boot.ostree.mount_points_absent: %r" % p)
+        print(phys.rstrip("/") + "\t" + p)' "$1") || die "can't read boot.ostree.mount_points_absent in $1"
+    while IFS=$'\t' read -r phys p; do
+        [[ -n $p ]] || continue
+        d=$phys$p
+        [[ -d $d ]] && continue
+        [[ ! -e $d && ! -L $d ]] || die "$d is there and isn't a directory"
+        up=${d%/*}
+        [[ -d $up ]] || die "$up isn't there to make $d in"
+        ref=$(mktemp) || die "no temporary file"
+        touch -r "$up" "$ref" || { rm -f "$ref"; die "can't read $up's times"; }
+        if ! mkdir -m 755 "$d"; then rm -f "$ref"; die "can't make $d, the mount point $p the physical root lacks"; fi
+        touch -c -r "$ref" "$up"
+        rm -f "$ref"
+        TREE_MADE="$d${TREE_MADE:+ $TREE_MADE}"
+        say "made $d for the tree: the physical root has no $p (boot.ostree.mount_points_absent); taken away again after"
+    done <<<"$list"
+}
+
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
 # /proc, /sys, /run and the backup drive aren't in it.  LAYOUT: internal_mounts';
 # on ABRoot and SteamOS, its mount hints are mounted first (mount_hints).
@@ -822,6 +868,7 @@ make_tree() {
     if is_abroot || is_steamos || is_puppy || is_easyos; then mount_hints "$@"; fi
     if is_ostree; then kylin_backup_hinted "$@"; fi
     list=$(internal_mounts "$@") || die "can't tell which filesystems to back up"
+    if is_ostree; then ostree_mount_points "$2"; fi
     mkdir -p "$TREE"
     if is_puppy || is_easyos; then puppy_scratch "$TREE"; fi
     while IFS=$'\t' read -r path from _; do
@@ -845,10 +892,21 @@ make_tree() {
 }
 
 drop_tree() {
-    local m
+    local m up ref left
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    # ostree_mount_points' directories, once nothing is bound on them,
+    # deepest (last made) first, each parent's times put back; one that
+    # won't go (a bind left on it) stays named for the next call.
+    left=''
+    for m in ${TREE_MADE:-}; do
+        up=${m%/*}
+        ref=$(mktemp) || { left="${left:+$left }$m"; continue; }
+        if touch -r "$up" "$ref" && rmdir "$m"; then touch -c -r "$ref" "$up"; else left="${left:+$left }$m"; fi
+        rm -f "$ref"
+    done
+    TREE_MADE=$left
     # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
     # mount points, out of the save layer's /run again (EasyOS: its
     # session's /run).

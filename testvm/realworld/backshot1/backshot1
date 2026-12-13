@@ -310,56 +310,84 @@ tar_tree() {
 }
 rescue_up() { "$0" find-rescue </dev/null; }
 
-# push_run SCRIPT ARGS...: for a machine whose drive can't be mounted (ZimaOS:
-# no XFS) or isn't plugged in.  This checkout's SCRIPT, with bs1-common, each
-# of PUSH_ALSO (scripts of this directory), the conf as bs1.conf, the
-# controller's public keys (as stage puts them in backshot1/keys/) and each
-# file of PUSH_IN (in in/), goes over SSH into a directory of its own under
-# /run (else /tmp) on $HOST; SCRIPT runs there as root, by bash, with ARGS
-# (plain words) and no stdin, and the directory is removed.  Returns
-# SCRIPT's exit status; dies if the copy can't be made.  Linux only.
-PUSH_ALSO=() PUSH_IN=() PUSH_LT=''
-push_run() {
-    local script=$1 k t a='' rc=0
-    shift
+# push_run SECONDS SCRIPT ARGS...: for a machine whose drive can't be mounted
+# (ZimaOS: no XFS) or isn't plugged in.  This checkout's SCRIPT (bs1-NAME, a
+# file beside this), with bs1-common, each of PUSH_ALSO (bs1-NAME scripts of
+# this directory), the conf as bs1.conf, the controller's public keys (as
+# stage puts them in backshot1/keys/) and each file of PUSH_IN (in in/),
+# goes over SSH into a directory of its own under /run (else /tmp) on
+# $HOST; SCRIPT runs there as root, by bash, with ARGS (plain words) and no
+# stdin, for at most SECONDS (timeout(1) there, else a sleep and kill;
+# "none": unbounded, to-stick's, which only sets BootNext), and the
+# directory is removed.  Returns SCRIPT's exit status, says so when it
+# ran out of time; a copy that can't be made returns 1 (said why).  In a
+# subshell: the caller's EXIT trap stays.  Linux only.
+PUSH_ALSO=() PUSH_IN=()
+push_run() (
+    secs=$1 script=$2 a='' rc=0 t0=$SECONDS
+    shift 2
     [[ -z $BSD ]] || die "push_run is the Linux lane's"
+    [[ $secs == none || $secs =~ ^[1-9][0-9]*$ ]] || die "push_run: the timeout \"$secs\" isn't a number of seconds (or none)"
+    for k in "$script" ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do
+        [[ $k =~ ^bs1-[a-z0-9-]+$ && -f $here/$k ]] || die "push_run: \"$k\" isn't a bs1- script of $here"
+    done
     for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
     for k in "$@"; do
         [[ $k =~ ^[A-Za-z0-9._/=:-]+$ ]] || die "push_run: \"$k\" isn't a plain word"
         a+=" $k"
     done
-    PUSH_LT=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX")
-    trap 'rm -rf "$PUSH_LT"' EXIT
-    mkdir "$PUSH_LT/keys"
-    cp "$here/bs1-common" "$here/$script" "$PUSH_LT/"
-    for k in ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do cp "$here/$k" "$PUSH_LT/"; done
-    cp "$conf" "$PUSH_LT/bs1.conf"
-    cp "$KEYS/id_ed25519.pub" "$PUSH_LT/keys/authorized_keys"
-    cp "$KEYS/ssh_host_ed25519_key.pub" "$PUSH_LT/keys/"
-    if [[ ${#PUSH_IN[@]} -gt 0 ]]; then mkdir "$PUSH_LT/in"; cp "${PUSH_IN[@]}" "$PUSH_LT/in/"; fi
+    lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX") || die "push_run: can't make a local directory"
+    trap 'rm -rf "$lt"' EXIT
+    mkdir "$lt/keys"
+    cp "$here/bs1-common" "$here/$script" "$lt/"
+    for k in ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do cp "$here/$k" "$lt/"; done
+    cp "$conf" "$lt/bs1.conf"
+    cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys"
+    cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/"
+    if [[ ${#PUSH_IN[@]} -gt 0 ]]; then mkdir "$lt/in"; cp "${PUSH_IN[@]}" "$lt/in/"; fi
+    src=("$lt"/bs1-* "$lt/bs1.conf" "$lt/keys")
+    [[ ! -d $lt/in ]] || src+=("$lt/in")
     # shellcheck disable=SC2016  # expanded on the machine
     t=$(on_host 'mktemp -d /run/bs1-nodrive.XXXXXX 2>/dev/null || mktemp -d /tmp/bs1-nodrive.XXXXXX' </dev/null) ||
         die "can't make a directory on $HOST for the scripts"
     [[ $t =~ ^/(run|tmp)/bs1-nodrive\.[A-Za-z0-9]+$ ]] || die "mktemp on $HOST said \"$t\""
-    # shellcheck disable=SC2046  # in/ only when there is one
-    scp -qr "${OPTS[@]}" "$PUSH_LT"/bs1-* "$PUSH_LT/bs1.conf" "$PUSH_LT/keys" $([[ ! -d $PUSH_LT/in ]] || echo "$PUSH_LT/in") "root@$HOST:$t/" || {
+    scp -qr "${OPTS[@]}" "${src[@]}" "root@$HOST:$t/" || {
         on_host "rm -rf '$t'" </dev/null || true
         die "can't copy the scripts to $HOST:$t"
     }
-    on_host "chmod 700 '$t'; bash '$t/$script'$a; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null || rc=$?
-    rm -rf "$PUSH_LT"
-    return "$rc"
-}
+    if [[ $secs == none ]]; then
+        on_host "chmod 700 '$t'; bash '$t/$script'$a; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null || rc=$?
+    else
+        on_host "chmod 700 '$t'; if command -v timeout >/dev/null 2>&1; then timeout $secs bash '$t/$script'$a; rc=\$?; else bash '$t/$script'$a & p=\$!; (sleep $secs; kill \$p) >/dev/null 2>&1 & w=\$!; wait \$p; rc=\$?; kill \$w 2>/dev/null; fi; rm -rf '$t'; exit \$rc" </dev/null || rc=$?
+    fi
+    if [[ $rc -ne 0 && $secs != none ]] && ((SECONDS - t0 >= secs)); then
+        echo "backshot1: $script on $HOST timed out after $secs s (exit $rc)" >&2
+    fi
+    exit "$rc"
+)
 # The ZimaOS words (bs1-zimaos): the Linux lane's.
 zimaos_lane() { [[ -z $BSD ]] || die "$1 is the Linux lane's (ZimaOS), not the FreeBSD lane's"; }
-# on_stick_drive SCRIPT ARGS...: the drive's SCRIPT, as root on the stick,
+# on_stick_drive SECONDS SCRIPT ARGS...: the drive's SCRIPT, as root on the
+# stick, for at most SECONDS (timeout(1): TERM, then KILL a minute later),
 # stdin passed on (run_on_drive asks the installed system first, which
-# would read it).
+# would read it).  Says so when it ran out of time.
 on_stick_drive() {
-    local script=$1
-    shift
-    on_rescue "sudo -n bash -c '$DRIVE; $STAGED; exec bash \"\$d/backshot1/$script\" $*'"
+    local secs=$1 script=$2 rc=0 t0=$SECONDS
+    shift 2
+    [[ $secs =~ ^[1-9][0-9]*$ ]] || die "on_stick_drive: the timeout \"$secs\" isn't a number of seconds"
+    on_rescue "sudo -n timeout -k 60 $secs bash -c '$DRIVE; $STAGED; exec bash \"\$d/backshot1/$script\" $*'" || rc=$?
+    if [[ $rc -ne 0 ]] && ((SECONDS - t0 >= secs)); then
+        echo "backshot1: $script on the stick timed out after $secs s (exit $rc)" >&2
+    fi
+    return "$rc"
 }
+# Each remote step's bound, in seconds: live waits up to 600 s for
+# mark-good and 300 s for the boot to settle; boot-check the same and more;
+# backup and verify-disk read the whole disk and the repository.
+ZIMAOS_LIVE_TIMEOUT=${BS1_ZIMAOS_LIVE_TIMEOUT:-1200}
+ZIMAOS_BOOT_TIMEOUT=${BS1_ZIMAOS_BOOT_TIMEOUT:-1800}
+ZIMAOS_BACKUP_TIMEOUT=${BS1_ZIMAOS_BACKUP_TIMEOUT:-14400}
+ZIMAOS_VERIFY_TIMEOUT=${BS1_ZIMAOS_VERIFY_TIMEOUT:-7200}
 # $STATE/zimaos: live.txt (phase1-offline's live record); runs/RUN/
 # (zimaos.txt and live.txt, the run's baseline, and entry and attempt, as
 # verify-disk saw them: boot-check's input); pending/RUN/ATTEMPT/ (a boot
@@ -518,7 +546,7 @@ to-stick)
         for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
         net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
         PUSH_ALSO=(bs1-efi)
-        push_run bs1-to-stick || die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
+        push_run none bs1-to-stick || die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
         sleep 30
         wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
         exit 0
@@ -759,7 +787,7 @@ phase1-offline)
     mkdir -p "$ZSTATE"
     echo "--- the live gate: bs1-zimaos live, on $HOST"
     rc=0
-    push_run bs1-zimaos live | tee "$ZSTATE/live.new" || rc=$?
+    push_run "$ZIMAOS_LIVE_TIMEOUT" bs1-zimaos live | tee "$ZSTATE/live.new" || rc=$?
     [[ $rc -eq 0 ]] || die "bs1-zimaos live stopped (above): nothing changed"
     mv "$ZSTATE/live.new" "$ZSTATE/live.txt"
     echo "--- to the stick"
@@ -767,7 +795,7 @@ phase1-offline)
     zimaos_flush
     echo "--- the backup: bs1-zimaos backup, on the stick"
     rc=0
-    on_stick_drive bs1-zimaos backup <"$ZSTATE/live.txt" | tee "$ZSTATE/backup.out" || rc=$?
+    on_stick_drive "$ZIMAOS_BACKUP_TIMEOUT" bs1-zimaos backup <"$ZSTATE/live.txt" | tee "$ZSTATE/backup.out" || rc=$?
     [[ $rc -eq 0 ]] || die "bs1-zimaos backup stopped (above); the stick is still up"
     run=$(sed -n 's/^RUN=//p' "$ZSTATE/backup.out" | tail -n 1)
     [[ -n $run ]] || die "bs1-zimaos backup printed no RUN="
@@ -787,7 +815,7 @@ verify-disk)
     mkdir -p "$z"
     rm -f "$z/entry" "$z/attempt"
     rc=0
-    on_stick_drive bs1-zimaos verify-disk "$run" </dev/null | tee "$z/verify-disk.out" || rc=$?
+    on_stick_drive "$ZIMAOS_VERIFY_TIMEOUT" bs1-zimaos verify-disk "$run" </dev/null | tee "$z/verify-disk.out" || rc=$?
     [[ $rc -eq 0 ]] || die "verify-disk: the restored disk isn't the backup's (above)"
     entry=$(sed -n 's/^ENTRY=//p' "$z/verify-disk.out" | tail -n 1)
     attempt=$(sed -n 's/^ATTEMPT=//p' "$z/verify-disk.out" | tail -n 1)
@@ -820,7 +848,7 @@ boot-check)
     log=$p/boot-check-$(date -u +%Y%m%d-%H%M%S).log
     PUSH_IN=("$z/zimaos.txt" "$z/live.txt" "$z/entry")
     rc=0
-    push_run bs1-zimaos boot-check | tee "$log" || rc=$?
+    push_run "$ZIMAOS_BOOT_TIMEOUT" bs1-zimaos boot-check | tee "$log" || rc=$?
     if [[ $rc -eq 0 ]]; then
         echo PASS >"$p/RESULT"
     else

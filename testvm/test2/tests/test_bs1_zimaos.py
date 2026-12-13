@@ -95,12 +95,34 @@ slot_a_booted || echo c""")
         self.assertIn("slot A isn't marked good after 0 s", r.stdout)
         self.assertIn("rc=1", r.stdout)
 
-    def seed(self, text):
+    def seed(self, text, sshd="/nonexistent/sshd"):
         f = self.t / "sshd_config"
         f.write_text(text)
-        r = self.bash(zfuncs("seed_missing") + f"seed_missing {f}")
+        r = self.bash(f"ZIMAOS_SSHD={sshd}\n" + zfuncs("seed_missing") + f"seed_missing {f}")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.splitlines()
+
+    def test_seed_effective(self):
+        """sshd -T's values win over the file; the file only where sshd -T
+        fails or says nothing."""
+        sshd = self.bin / "sshd"
+        good = "port 22\npermitrootlogin without-password\npersourcemaxstartups none\npersourcepenalties no\n"
+        bad_file = "PermitRootLogin yes\n"
+        M.exe(sshd, f"#!/bin/sh\n[ \"$1\" = -T ] || exit 9\ncat <<'EOF'\n{good}EOF\n")
+        self.assertEqual(self.seed(bad_file, sshd), [])
+        # An sshd without PerSourcePenalties has none.
+        M.exe(sshd, "#!/bin/sh\nprintf 'PermitRootLogin prohibit-password\\nPerSourceMaxStartups none\\n'\n")
+        self.assertEqual(self.seed(bad_file, sshd), [])
+        # The effective values a file's first lines would hide: a Match-less
+        # Include, a later default.
+        M.exe(sshd, "#!/bin/sh\nprintf 'permitrootlogin yes\\npersourcemaxstartups 10:30\\npersourcepenalties crash:90s authfail:5s\\n'\n")
+        ok = "PermitRootLogin prohibit-password\nPerSourceMaxStartups none\nPerSourcePenalties no\n"
+        self.assertEqual(self.seed(ok, sshd),
+                         ["PermitRootLogin prohibit-password", "PerSourceMaxStartups none", "PerSourcePenalties no"])
+        # sshd -T fails (a bad config, no host keys): the file.
+        M.exe(sshd, "#!/bin/sh\necho 'sshd: no hostkeys available' >&2\nexit 1\n")
+        self.assertEqual(self.seed(ok, sshd), [])
+        self.assertEqual(self.seed(bad_file + ok, sshd), ["PermitRootLogin prohibit-password"])
 
     def test_seed(self):
         ok = "# seed\nPermitRootLogin prohibit-password\nPerSourceMaxStartups none\nPerSourcePenalties no\n"
@@ -111,8 +133,13 @@ slot_a_booted || echo c""")
         # After a Match block it is no global value.
         self.assertEqual(self.seed("PermitRootLogin prohibit-password\nMatch User x\nPerSourceMaxStartups none\nPerSourcePenalties no\n"),
                          ["PerSourceMaxStartups none", "PerSourcePenalties no"])
-        r = self.bash(zfuncs("seed_missing") + f"seed_missing {self.t}/none")
+        r = self.bash("ZIMAOS_SSHD=/nonexistent/sshd\n" + zfuncs("seed_missing") + f"seed_missing {self.t}/none")
         self.assertEqual(len(r.stdout.splitlines()), 3)
+
+    def test_rauc_status_stderr_dropped(self):
+        text = Z.read_text()
+        self.assertNotIn("rauc status 2>&1", text)
+        self.assertEqual(text.count("rauc status 2>/dev/null"), 2)
 
     def test_root_key(self):
         want, have = self.t / "want", self.t / "have"
@@ -302,19 +329,261 @@ class Entry(M.Base):
         self.assertIn("no boot entry names /dev/nvme0n1p1", self.entry("BootOrder: 0001\n"))
 
 
+GPT_FIELDS = ("Partition GUID code", "Partition unique GUID", "First sector", "Last sector", "Partition name")
+DISK_GUID = "8D0C1E2F-0000-4000-8000-00000000AB12"
+
+
+def whole_facts(**drop):
+    """A whole zimaos.txt's disk lines (as disk_facts and raw_sums write
+    them); each KEY=PREFIX of DROP drops the lines starting with PREFIX,
+    KEY=(PREFIX, LINE) puts LINE in their place."""
+    lines = ["format 1", "disk nvme0n1"]
+    for i in range(1, 9):
+        lines += [f"gpt p{i} Partition GUID code: 0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+                  f"gpt p{i} Partition unique GUID: {i:08X}-0000-4000-8000-000000000000",
+                  f"gpt p{i} First sector: {i * 2048}", f"gpt p{i} Last sector: {i * 2048 + 2047}",
+                  f"gpt p{i} Partition name: 'casaos-{i}'"]
+    lines += [f"diskguid {DISK_GUID}", "fat uuid 5A49-4D41", "fat label casaos-boot",
+              "fs p7 UUID=7777", "fs p7 TYPE=ext4", "fs p8 UUID=8888", "fs p8 LABEL=casaos-data", "fs p8 TYPE=ext4",
+              "ext4 p8 features dir_index extent has_journal",
+              "grubenv ORDER=A B", "grubenv A_OK=1", "grubenv A_TRY=0", "grubenv B_OK=0", "grubenv B_TRY=0",
+              "grubenv MACHINE_ID=abc"]
+    lines += [f"raw p{n} {n * 1024} {n:064x}" for n in range(1, 8)]
+    for v in drop.values():
+        pre, new = (v, None) if isinstance(v, str) else v
+        at = [i for i, l in enumerate(lines) if l.startswith(pre)]
+        assert at, pre
+        lines = [l for l in lines if not l.startswith(pre)]
+        if new is not None:
+            lines.insert(at[0], new)
+    return "\n".join(lines) + "\n"
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Facts(M.Base):
+    """disk_facts' lines, and zimaos_facts_missing: the vacuous compares
+    (an unread grubenv, empty FAT values) now fail."""
+
+    PRE = "ZIMAOS_KEYS='ORDER A_OK A_TRY B_OK B_TRY MACHINE_ID'\nZIMAOS_GPT_FIELDS=('Partition GUID code' 'Partition unique GUID' 'First sector' 'Last sector' 'Partition name')\n"
+
+    def missing(self, text):
+        f = self.t / "zimaos.txt"
+        f.write_text(text)
+        r = self.bash(self.PRE + zfuncs("zimaos_facts_missing") + f"zimaos_facts_missing {f}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()
+
+    def same(self, prefix, a, b):
+        fa, fb = self.t / "a.txt", self.t / "b.txt"
+        fa.write_text(a)
+        fb.write_text(b)
+        r = self.bash(f"LOG={self.t}/log\n" + zfuncs("same_lines") + f"same_lines {prefix} {fa} {fb} && echo same || echo differ")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.splitlines()[-1]
+
+    def test_whole(self):
+        self.assertEqual(self.missing(whole_facts()), [])
+
+    def test_missing_each(self):
+        for drop, want in ((dict(a="gpt p8 Partition name"), "39 gpt lines, not 40"),
+                           (dict(a="gpt p3 First sector"), 'no gpt p3 "First sector"'),
+                           (dict(a="diskguid"), "no GPT disk GUID"),
+                           (dict(a=("diskguid", "diskguid ")), "no GPT disk GUID"),
+                           (dict(a="grubenv B_TRY"), "grubenv has no B_TRY"),
+                           (dict(a=("grubenv MACHINE_ID", "grubenv MACHINE_ID=")), "grubenv's MACHINE_ID is empty"),
+                           (dict(a="fs p7 UUID"), "no UUID of p7"),
+                           (dict(a="fs p8 TYPE"), "no TYPE of p8"),
+                           (dict(a=("ext4 p8", "ext4 p8 features ")), "no ext4 features of p8"),
+                           (dict(a="raw p7"), "no raw p7 with a size and a SHA-256"),
+                           (dict(a=("raw p2", "raw p2 2048 -")), "no raw p2 with a size and a SHA-256"),
+                           (dict(a=("raw p2", "raw p2 None " + "0" * 64)), "no raw p2 with a size and a SHA-256")):
+            out = self.missing(whole_facts(**drop))
+            self.assertTrue(any(want in l for l in out), (drop, out))
+
+    def test_vacuous_grubenv_now_fails(self):
+        # Both sides unread: the compare had passed on "grubenv unread".
+        unread = whole_facts(a=("grubenv ORDER", "nogrubenv: p1 didn't mount"), b="grubenv A_OK", c="grubenv A_TRY",
+                             d="grubenv B_OK", e="grubenv B_TRY", f="grubenv MACHINE_ID")
+        self.assertEqual(self.same("grubenv", unread, unread), "differ")
+        out = self.missing(unread)
+        self.assertIn("grubenv unread: p1 didn't mount", out)
+        self.assertIn("grubenv has no MACHINE_ID", out)
+        # One side unread.
+        self.assertEqual(self.same("grubenv", whole_facts(), unread), "differ")
+        self.assertEqual(self.same("grubenv", whole_facts(), whole_facts()), "same")
+
+    def test_vacuous_fat_now_fails(self):
+        empty = whole_facts(a=("fat uuid", "fat uuid "), b=("fat label", "fat label "))
+        out = self.missing(empty)
+        self.assertIn("p1's FAT uuid is empty", out)
+        self.assertIn("p1's FAT label is empty", out)
+
+    def test_identity_compares(self):
+        other = whole_facts(a=("fs p8 UUID", "fs p8 UUID=9999"))
+        self.assertEqual(self.same("fs", whole_facts(), other), "differ")
+        self.assertEqual(self.same("diskguid", whole_facts(), whole_facts(a=("diskguid", "diskguid " + DISK_GUID.replace("AB12", "AB13")))), "differ")
+        self.assertEqual(self.same("ext4", whole_facts(), whole_facts(a=("ext4 p8", "ext4 p8 features dir_index extent")), ), "differ")
+        self.assertEqual(self.same("gpt", whole_facts(), whole_facts()), "same")
+
+    def disk_facts(self, mount_ok=True):
+        M.exe(self.bin / "sgdisk", r"""#!/bin/sh
+case $1 in
+-p) echo "Disk /dev/nvme0n1: 1000 sectors"; echo "Disk identifier (GUID): 8D0C1E2F-0000-4000-8000-00000000AB12" ;;
+-i) n=$2
+cat <<EOF
+Partition GUID code: 0FC63DAF-8483-4772-8E79-3D69D8477DE4 (Linux filesystem)
+Partition unique GUID: 0000000$n-0000-4000-8000-000000000000
+First sector: $((n * 2048)) (at 1.0 MiB)
+Last sector: $((n * 2048 + 2047)) (at 2.0 MiB)
+Partition size: 2048 sectors (1.0 MiB)
+Attribute flags: 0000000000000000
+Partition name: 'casaos-$n'
+EOF
+;;
+esac
+""")
+        M.exe(self.bin / "blkid", r"""#!/bin/sh
+for a; do d=$a; done
+case "$*" in
+*"-s UUID"*) echo 5A49-4D41 ;;
+*"-s LABEL"*) echo casaos-boot ;;
+*export*) printf 'DEVNAME=%s\nUUID=%s-uuid\nBLOCK_SIZE=4096\nTYPE=ext4\nPART_ENTRY_NAME=x\n' "$d" "${d##*p}"; [ "${d##*p}" != 8 ] || echo LABEL=casaos-data ;;
+esac
+""")
+        M.exe(self.bin / "dumpe2fs", "#!/bin/sh\necho 'dumpe2fs 1.47'\necho 'Filesystem features:      has_journal ext_attr needs_recovery extent orphan_present dir_index'\n")
+        M.exe(self.bin / "mount", "#!/bin/sh\n" + ("for a; do d=$a; done\nmkdir -p \"$d/EFI/BOOT\"\nprintf 'MACHINE_ID=abc\\nORDER=A B\\nA_OK=1\\nA_TRY=0\\nB_OK=0\\nB_TRY=0\\n' >\"$d/EFI/BOOT/grubenv\"\n" if mount_ok else "exit 32\n"))
+        M.exe(self.bin / "umount", "#!/bin/sh\nfor a; do d=$a; done\nrm -rf \"$d/EFI\"\n")
+        out = self.t / "facts.txt"
+        r = self.bash(f"SYS_RUN={self.t}\n" + self.PRE + zfuncs("part", "grubenv_keys", "disk_facts") + f"disk_facts nvme0n1 {out}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return out.read_text()
+
+    def test_disk_facts(self):
+        text = self.disk_facts()
+        lines = text.splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith("gpt ")]), 40)
+        self.assertIn("gpt p3 First sector: 6144", lines)
+        self.assertIn("gpt p8 Partition name: 'casaos-8'", lines)
+        self.assertIn(f"diskguid {DISK_GUID}", lines)
+        self.assertIn("fat uuid 5A49-4D41", lines)
+        self.assertIn("fat label casaos-boot", lines)
+        self.assertEqual([l for l in lines if l.startswith("fs ")],
+                         ["fs p7 UUID=7-uuid", "fs p7 TYPE=ext4", "fs p8 UUID=8-uuid", "fs p8 TYPE=ext4", "fs p8 LABEL=casaos-data"])
+        self.assertIn("ext4 p8 features dir_index ext_attr extent has_journal", lines)
+        self.assertIn("grubenv MACHINE_ID=abc", lines)
+        # With raw_sums' lines it is whole.
+        self.assertEqual(self.missing(text + "".join(f"raw p{n} {n} {n:064x}\n" for n in range(1, 8))), [])
+
+    def test_disk_facts_p1_unmountable(self):
+        text = self.disk_facts(mount_ok=False)
+        self.assertIn("nogrubenv: p1 didn't mount", text.splitlines())
+        self.assertNotIn("grubenv ", text)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Stops(M.Base):
+    """backup's half-made repo, verify-disk's RESULT on a stop."""
+
+    def backup_exit(self, run, phase1=False, link=False):
+        runs = self.t / "runs"
+        (runs / RUN).mkdir(parents=True, exist_ok=True)
+        d = Path(run)
+        if link:
+            (self.t / "elsewhere").mkdir()
+            (d / "repo").symlink_to(self.t / "elsewhere")
+        else:
+            (d / "repo" / "data").mkdir(parents=True)
+        if phase1:
+            (d / "PHASE1_OK").write_text("x\n")
+        r = self.bash(f"RUNS={runs} BK_RUN={run}\nrawpart_unstage() {{ echo unstage; }}\ndrop_tree() {{ echo drop; }}\nsay() {{ echo \"say $*\"; }}\n"
+                      + zfuncs("backup_exit") + "backup_exit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_repo_removed_before_phase1_ok(self):
+        run = self.t / "runs" / RUN
+        out = self.backup_exit(str(run))
+        self.assertIn("removed", out)
+        self.assertFalse((run / "repo").exists())
+        self.assertTrue(run.is_dir())
+
+    def test_repo_kept(self):
+        run = self.t / "runs" / RUN
+        self.backup_exit(str(run), phase1=True)
+        self.assertTrue((run / "repo" / "data").is_dir())
+        # Not under RUNS, or not a zimaos run: never removed.
+        other = self.t / "other" / RUN
+        other.mkdir(parents=True)
+        self.backup_exit(str(other))
+        self.assertTrue((other / "repo").is_dir())
+        deb = self.t / "runs" / "debian-13-20261213-010203"
+        deb.mkdir(parents=True)
+        self.backup_exit(str(deb))
+        self.assertTrue((deb / "repo").is_dir())
+
+    def test_repo_symlink_kept(self):
+        run = self.t / "runs" / RUN
+        run.mkdir(parents=True)
+        self.backup_exit(str(run), link=True)
+        self.assertTrue((run / "repo").is_symlink())
+
+    def test_no_run_yet(self):
+        r = self.bash("RUNS=/nonexistent BK_RUN=\nrawpart_unstage() { :; }\ndrop_tree() { :; }\n" + zfuncs("backup_exit") + "backup_exit && echo ok")
+        self.assertEqual(r.stdout, "ok\n", r.stderr)
+
+    def stop(self, body):
+        att = self.t / "attempt"
+        att.mkdir()
+        r = subprocess.run([BASH, "-c", f"STEP=starting LOG=/dev/null VD_ATTEMPT='' VD_DONE='' DIE_WHY=''\nsay() {{ echo \"$*\"; }}\ndrop_tree() {{ :; }}\n"
+                            + zfuncs("die", "verify_disk_exit") + f"VD_ATTEMPT={att}\ntrap 'verify_disk_exit $?' EXIT\n" + body],
+                           capture_output=True, text=True, timeout=30)
+        res = att / "RESULT"
+        return r, (res.read_text() if res.exists() else None)
+
+    def test_die_writes_result(self):
+        r, res = self.stop('STEP="p8\'s files against the baseline\'s manifest"\ndie "this failed: bs1-manifest"\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(res, "FAIL: verify-disk stopped during \"p8's files against the baseline's manifest\": this failed: bs1-manifest\n")
+
+    def test_other_exit_writes_result(self):
+        _, res = self.stop("STEP=x\nexit 3\n")
+        self.assertEqual(res, 'FAIL: verify-disk stopped during "x": exit 3\n')
+
+    def test_verdict_keeps_result(self):
+        _, res = self.stop("VD_DONE=1\nexit 0\n")
+        self.assertIsNone(res)
+
+    def test_order_in_the_words(self):
+        text = Z.read_text()
+        backup = text.split("\nword_backup() {", 1)[1].split("\n}\n", 1)[0]
+        after_pre = backup.split("PREFLIGHT OK", 1)[1]
+        # The dump is checked before the run dir is made.
+        self.assertLess(after_pre.index("layout_check"), after_pre.index('mkdir "$RUN"'))
+        # zimaos.txt whole before anything is staged; BK_RUN before init.
+        self.assertLess(after_pre.index('zimaos_facts_missing "$B/zimaos.txt"'), after_pre.index("rawpart_stage"))
+        self.assertLess(after_pre.index("BK_RUN=$RUN"), after_pre.index("init"))
+        vd = text.split("\nword_verify_disk() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(vd.index("VD_ATTEMPT=$ATTEMPT"), vd.index("disk=$(internal_disk)"))
+        for want in ('zimaos_facts_missing "$F"', "same_lines diskguid", "same_lines fs", "same_lines ext4", "same_lines fat",
+                     "same_lines grubenv", "same_lines gpt", "same_lines raw"):
+            self.assertIn(want, vd)
+        self.assertLess(vd.index("VD_DONE=1"), vd.index('echo "FAIL: verify-disk, $fails checks"'))
+
+
 # The fake ssh: logs "WHO COMMAND" (short forms for the long ones) and plays
 # ZimaOS (host) and the stick (rescue).
 SSH = r"""#!/bin/sh
 for a; do l=$a; done
+printf '%s\n' "$l" >>"$T/cmds"
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
 true|*"test ! -e"*) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
 *"bs1-zimaos' live"*) echo "$w live" >>"$T/log"; cat "$T/live-out" 2>/dev/null; exit "${FAKE_LIVE_RC:-0}" ;;
-*"bs1-zimaos' boot-check"*) echo "$w $l" >>"$T/log"; echo "BOOT: ${FAKE_BOOT:-PASS}"; [ "${FAKE_BOOT:-PASS}" = PASS ] ;;
+*"bs1-zimaos' boot-check"*) echo "$w $l" >>"$T/log"; [ -z "$FAKE_SLOW" ] || { /bin/sleep "$FAKE_SLOW"; exit 124; }; echo "BOOT: ${FAKE_BOOT:-PASS}"; [ "${FAKE_BOOT:-PASS}" = PASS ] ;;
 *bs1-to-stick*) echo "$w to-stick" >>"$T/log"; exit "${FAKE_RC:-0}" ;;
 *bs1-list*) echo "$w bs1-list" >>"$T/log"; echo zimaos-1.8.1-20261213-010203 ;;
-*"bs1-zimaos\" verify-disk"*) echo "$w verify-disk" >>"$T/log"; echo "ATTEMPT=20261213-020000"; echo "ENTRY=0003"; exit "${FAKE_VD_RC:-0}" ;;
+*"bs1-zimaos\" verify-disk"*) echo "$w verify-disk" >>"$T/log"; [ -z "$FAKE_SLOW" ] || /bin/sleep "$FAKE_SLOW"; echo "ATTEMPT=20261213-020000"; echo "ENTRY=0003"; exit "${FAKE_VD_RC:-0}" ;;
 *"bs1-zimaos\" backup"*) echo "$w backup | $(head -n 1)" >>"$T/log"; echo "RUN=zimaos-1.8.1-20261213-010203" ;;
 *baseline/zimaos.txt*) echo "$w cat zimaos.txt" >>"$T/log"; echo "format 1" ;;
 *baseline/live.txt*) echo "$w cat live.txt" >>"$T/log"; echo "LIVE format 1" ;;
@@ -383,9 +652,12 @@ class Driver(unittest.TestCase):
         self.kept()
         r, log = self.run_it("boot-check", "zimaos-1.8.1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(log, ["host mktemp", "scp bs1-common bs1-zimaos bs1.conf keys in root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/",
-                               "host chmod 700 '/run/bs1-nodrive.Ab12Cd'; bash '/run/bs1-nodrive.Ab12Cd/bs1-zimaos' boot-check; "
-                               "rc=$?; rm -rf '/run/bs1-nodrive.Ab12Cd'; exit $rc"])
+        d = "/run/bs1-nodrive.Ab12Cd"
+        self.assertEqual(log, ["host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys in root@thinkpad.local:{d}/",
+                               f"host chmod 700 '{d}'; if command -v timeout >/dev/null 2>&1; then "
+                               f"timeout 1800 bash '{d}/bs1-zimaos' boot-check; rc=$?; "
+                               f"else bash '{d}/bs1-zimaos' boot-check & p=$!; (sleep 1800; kill $p) >/dev/null 2>&1 & w=$!; "
+                               f"wait $p; rc=$?; kill $w 2>/dev/null; fi; rm -rf '{d}'; exit $rc"])
         self.assertEqual(sorted(p.name for p in (self.t / "pushed-in").iterdir()), ["entry", "live.txt", "zimaos.txt"])
         self.assertEqual(sorted(p.name for p in (self.t / "pushed-keys").iterdir()), ["authorized_keys", "ssh_host_ed25519_key.pub"])
         p = self.z / "pending" / RUN / "20261213-020000"
@@ -489,6 +761,96 @@ class Driver(unittest.TestCase):
             names = {m.name.lstrip("./") for m in tf.getmembers()}
         for n in ("bs1-zimaos", "bs1-common", "bin/bko-holt", "bin/rustic-bko"):
             self.assertIn(n, names)
+
+    def test_push_run_timeouts(self):
+        self.kept()
+        (self.t / "host-down").touch()
+        (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
+        self.run_it("verify-disk", RUN)
+        cmds = (self.t / "cmds").read_text()
+        self.assertIn("sudo -n timeout -k 60 7200 bash -c", cmds)
+        (self.t / "host-down").unlink()
+        self.run_it("boot-check", RUN, BS1_ZIMAOS_BOOT_TIMEOUT="99")
+        line = [l for l in (self.t / "cmds").read_text().splitlines() if "boot-check" in l][-1]
+        self.assertIn("timeout 99 bash '/run/bs1-nodrive.Ab12Cd/bs1-zimaos' boot-check;", line)
+        self.assertIn("(sleep 99; kill $p)", line)
+
+    def test_push_run_timed_out(self):
+        self.kept()
+        r, _ = self.run_it("boot-check", RUN, BS1_ZIMAOS_BOOT_TIMEOUT="1", FAKE_SLOW="2")
+        self.assertEqual(r.returncode, 124)
+        self.assertIn("bs1-zimaos on thinkpad.local timed out after 1 s (exit 124)", r.stderr)
+        self.assertIn("FAIL: boot-check stopped (exit 124)", (self.z / "pending" / RUN / "20261213-020000" / "RESULT").read_text())
+
+    def test_on_stick_drive_timed_out(self):
+        (self.t / "host-down").touch()
+        (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
+        r, _ = self.run_it("verify-disk", RUN, BS1_ZIMAOS_VERIFY_TIMEOUT="1", FAKE_SLOW="2", FAKE_VD_RC="124")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bs1-zimaos on the stick timed out after 1 s (exit 124)", r.stderr)
+
+    def push_fn(self, body):
+        """push_run alone, in a bash with the driver's globals faked, after
+        BODY's setup."""
+        text = DRIVER.read_text()
+        fn = "push_run() (" + text.split("\npush_run() (", 1)[1].split("\n)\n", 1)[0] + "\n)\n"
+        here = self.t / "here"
+        here.mkdir(exist_ok=True)
+        for f in ("bs1-common", "bs1-zimaos", "bs1-efi"):
+            (here / f).write_text("#\n")
+        pre = (f"set -euo pipefail\nBSD='' here={here} conf={self.conf} KEYS={self.t}/keys HOST=thinkpad.local OPTS=()\n"
+               "PUSH_ALSO=() PUSH_IN=()\n"
+               'die() { echo "backshot1: $*" >&2; exit 1; }\non_host() { ssh "${OPTS[@]}" "root@$HOST" "$@"; }\n')
+        return subprocess.run([BASH, "-c", pre + fn + body], capture_output=True, text=True, timeout=30,
+                              env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "TMPDIR": str(self.t)})
+
+    def test_push_run_refuses_names(self):
+        for args, want in (("bs1-zimaos/../x live", "isn't a bs1- script"), ("../bs1-zimaos live", "isn't a bs1- script"),
+                           ("bs1-nothere live", "isn't a bs1- script"), ("BS1-ZIMAOS live", "isn't a bs1- script"),
+                           ("bs1-zimaos 'a b'", "isn't a plain word"), ("bs1-zimaos 'x;y'", "isn't a plain word")):
+            r = self.push_fn(f"push_run 60 {args} || echo rc=$?")
+            self.assertIn("rc=1", r.stdout, args)
+            self.assertIn(want, r.stderr, args)
+        r = self.push_fn("PUSH_ALSO=(../bs1-efi)\npush_run 60 bs1-zimaos live || echo rc=$?")
+        self.assertIn("isn't a bs1- script", r.stderr)
+        r = self.push_fn("push_run 0 bs1-zimaos live || echo rc=$?")
+        self.assertIn("isn't a number of seconds", r.stderr)
+        r = self.push_fn("push_run 1x bs1-zimaos live || echo rc=$?")
+        self.assertIn("isn't a number of seconds", r.stderr)
+        self.assertFalse((self.t / "log").exists(), "nothing reached ssh or scp")
+
+    def test_push_run_keeps_the_callers_trap(self):
+        r = self.push_fn("trap 'echo caller-trap' EXIT\nPUSH_ALSO=(bs1-efi)\nPUSH_IN=(" + str(self.conf) + ")\n"
+                         "push_run 60 bs1-zimaos live; echo rc=$?\n")
+        self.assertEqual(r.stdout.splitlines()[-2:], ["rc=0", "caller-trap"], r.stderr)
+        self.assertFalse(list(self.t.glob("bs1-nodrive.*")), "push_run's local copy is gone")
+        self.assertIn("scp bs1-common bs1-efi bs1-zimaos bs1.conf keys in root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/",
+                      (self.t / "log").read_text())
+
+    def test_push_run_unbounded(self):
+        r = self.push_fn("push_run none bs1-zimaos live; echo rc=$?\n")
+        self.assertIn("rc=0", r.stdout, r.stderr)
+        line = [l for l in (self.t / "cmds").read_text().splitlines() if "live" in l][-1]
+        self.assertEqual(line, "chmod 700 '/run/bs1-nodrive.Ab12Cd'; bash '/run/bs1-nodrive.Ab12Cd/bs1-zimaos' live; rc=$?; "
+                               "rm -rf '/run/bs1-nodrive.Ab12Cd'; exit $rc")
+
+    def test_push_run_spaced_tmpdir(self):
+        d = self.t / "a dir"
+        d.mkdir()
+        text = DRIVER.read_text()
+        fn = "push_run() (" + text.split("\npush_run() (", 1)[1].split("\n)\n", 1)[0] + "\n)\n"
+        here = self.t / "here"
+        here.mkdir()
+        for f in ("bs1-common", "bs1-zimaos"):
+            (here / f).write_text("#\n")
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nBSD='' here={here} conf={self.conf} KEYS={self.t}/keys HOST=thinkpad.local OPTS=()\n"
+                            "PUSH_ALSO=() PUSH_IN=(" + str(self.conf) + ")\n"
+                            'die() { echo "backshot1: $*" >&2; exit 1; }\non_host() { ssh "${OPTS[@]}" "root@$HOST" "$@"; }\n'
+                            + fn + "push_run 60 bs1-zimaos live; echo rc=$?"],
+                           capture_output=True, text=True, timeout=30,
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "TMPDIR": str(d)})
+        self.assertIn("rc=0", r.stdout, r.stderr)
+        self.assertIn("keys in root@", (self.t / "log").read_text())
 
 
 if __name__ == "__main__":

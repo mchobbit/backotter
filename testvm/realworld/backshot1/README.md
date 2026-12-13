@@ -1733,7 +1733,23 @@ words, and the driver has words of its own for them. `cycle`, `phase1` and
 
 **Staging.** ZimaOS can't stage the drive either. `backshot1 stage
 --rescue TOOLS_DIR` stages it through the stick (`sudo -n`), as the FreeBSD
-lane does.
+lane does. Stage again after any change to `bs1-zimaos` (or `bs1-common`):
+`live` and `boot-check` run the controller's copy (pushed), but `backup`
+and `verify-disk` run the drive's, so an unstaged change splits the two.
+
+**State.** The live record, the runs verify-disk keeps for boot-check and
+the boot checks waiting for the drive are in `$STATE/zimaos/`. `$STATE`
+defaults to `$TMPDIR/backshot1-state`, which a reboot or a temp cleaner of
+the controller may empty: set `BS1_STATE` to a lasting directory (for
+example `~/backotter-work/backshot1-state`) for ZimaOS runs.
+
+**Time limits.** Each remote step is bounded, and a step that runs out
+stops with "timed out after N s": `live` 1200 s
+(`BS1_ZIMAOS_LIVE_TIMEOUT`; it waits up to 600 s for mark-good),
+`boot-check` 1800 s (`BS1_ZIMAOS_BOOT_TIMEOUT`), `backup` 4 h
+(`BS1_ZIMAOS_BACKUP_TIMEOUT`, 14400) and `verify-disk` 2 h
+(`BS1_ZIMAOS_VERIFY_TIMEOUT`, 7200). `to-stick --no-drive`'s push, which
+only sets BootNext, stays unbounded.
 
 **Phase 1.** `backshot1 phase1-offline`, from ZimaOS:
 
@@ -1743,8 +1759,10 @@ lane does.
      `A_TRY=0`; it waits up to 10 min, `BS1_ZIMAOS_WAIT`);
    - rauc is idle, no other slot is pending (grubenv's `ORDER` starts with
      A), and `/DATA/.ota/offline` is empty;
-   - the controller's key is in `/DATA/.ssh/authorized_keys`, and the
-     seed's three `sshd_config` lines are each keyword's first.
+   - the controller's key is in `/DATA/.ssh/authorized_keys`, and sshd's
+     effective settings (`sshd -T`) are the seed's: root by key only,
+     `PerSourceMaxStartups none`, no `PerSourcePenalties`. Only where
+     `sshd -T` fails, each keyword's first line in `sshd_config`.
 
    Nothing is masked or stopped: a busy or pending updater is refused
    instead. Its record (the `LIVE` lines: the command line, grubenv's keys,
@@ -1756,18 +1774,30 @@ lane does.
    refuses any refusal of `dump --disk`, a dump that names the drive,
    grubenv keys other than the record's (`A_TRY` not 0: ZimaOS booted
    since), a fallback or rescue next boot, and any layout but p1-p7 raw and
-   p8 at `/var/lib/casaos_data`. The run is `zimaos-1.8.1-STAMP`.
+   p8 at `/var/lib/casaos_data`, before it makes the run dir. The run is
+   `zimaos-1.8.1-STAMP`.
    - The tree is a private tmpfs with p8 read-only (`bko-holt ro-mount`).
      p7 is mounted aside for the record only.
    - The baseline: `live.txt`, `manifest.tsv` (of the tree), `zimaos.txt`,
      `efibootmgr.txt`, `lsblk.txt`, `sfdisk.txt`, `packages.txt`
      (os-release and `rauc status`) and `unlock.txt` (`none`).
-     `zimaos.txt` has the GPT's eight entries, p1's FAT serial and label,
-     grubenv's keys, p1-p7's SHA-256s from the dump, `.etc-state`'s
-     generations, upper_etc's host name and the hostname helper's runs.
+     `zimaos.txt` has the GPT's eight entries (`gpt pN`, five fields
+     each) and its disk GUID (`diskguid`), p1's FAT serial and label
+     (`fat`), p7's and p8's UUID, LABEL and TYPE (`fs pN`, blkid -p), p8's
+     ext4 features (`ext4 p8 features`, dumpe2fs -h, without the transient
+     needs_recovery and orphan_present), grubenv's keys (`grubenv`; a p1
+     that won't mount gives `nogrubenv`), p1-p7's SHA-256s from the dump
+     (`raw`), `.etc-state`'s generations, upper_etc's host name and the
+     hostname helper's runs.
+   - Nothing is staged unless `zimaos.txt` is whole: all 40 `gpt` lines,
+     the disk GUID, a FAT serial and label, the six grubenv keys with a
+     MACHINE_ID, p7's and p8's UUID and TYPE, p8's features and seven `raw`
+     lines with SHA-256s. An empty value on both sides would compare equal.
    - p1-p7 are staged on the drive (`rawpart_stage`, each against its
      dump's SHA-256) and backed up with the tree; `check --read-data`
-     passes, and `PHASE1_OK` is written.
+     passes, and `PHASE1_OK` is written. A stop after the repository's
+     init and before `PHASE1_OK` removes the run's half-made `repo/`; its
+     `run.log` and baseline stay.
    - BootNext is then ZimaOS's own entry. Nothing on the internal disk is
      written. `bs1-zimaos backup --preflight` stops after the dump's checks.
 4. `reboot` and `wait-host`: back in ZimaOS. It prints `RUN=`.
@@ -1780,13 +1810,16 @@ entry, which BootNext names. Then, before the restored disk's first boot:
     backshot1 verify-disk NAME
 
 holds the disk to the baseline exactly:
-- p1-p7 byte for byte (SHA-256), the GPT's entries, p1's FAT serial and
-  label, and grubenv's keys;
+- its own record whole (as backup's), then p1-p7 byte for byte
+  (SHA-256), the GPT's entries and disk GUID, p1's FAT serial and label,
+  p7's and p8's file system identity, p8's ext4 features, and grubenv's
+  keys;
 - p8 read-only, its manifest the baseline's row for row (only
   `.bko-holt/`, load's log, may be added);
 - BootNext, ZimaOS's entry for p1.
 
-Its log is the attempt's `verify-disk.log`. It keeps the run's
+Its log is the attempt's `verify-disk.log`; a FAIL, or a stop once it
+has chosen the attempt, writes the attempt's `RESULT`. It keeps the run's
 `zimaos.txt` and `live.txt`, the entry and the attempt in
 `$STATE/zimaos/runs/RUN/`. Then `reboot` and `wait-host`, and on the
 restored ZimaOS:

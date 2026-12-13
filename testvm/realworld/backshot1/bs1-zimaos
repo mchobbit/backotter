@@ -24,8 +24,9 @@
 # to BS1_ZIMAOS_WAIT seconds, 600), rauc is idle (its D-Bus Operation), no
 # other slot is pending (grubenv's ORDER starts with A), /DATA/.ota/offline
 # is empty, the controller's key is in root's /DATA/.ssh/authorized_keys,
-# and sshd_config's first active PermitRootLogin, PerSourceMaxStartups and
-# PerSourcePenalties are the seed's (zimaos-bootstrap.sh's).  It changes
+# and sshd's effective PermitRootLogin, PerSourceMaxStartups and
+# PerSourcePenalties (sshd -T's; sshd_config's first active lines only where
+# sshd -T fails) are the seed's (zimaos-bootstrap.sh's).  It changes
 # nothing (efivarfs is mounted to read BootCurrent).  The record: the time,
 # host, os, slot, command line, grubenv's keys, BootCurrent, sshd's state,
 # the failed units and `rauc status`.
@@ -48,15 +49,21 @@
 # against its dump's SHA-256), rustic-bko backup and check --read-data, and
 # PHASE1_OK.  Then BootNext is ZimaOS's own entry (the one naming p1, its
 # label ZimaOS), so the next reboot is ZimaOS's.  Nothing on the internal
-# disk is written.  --preflight stops after the dump's checks.
+# disk is written.  --preflight stops after the dump's checks.  The dump is
+# checked before the run dir is made, and zimaos.txt must be whole
+# (zimaos_facts_missing) before anything is staged; a stop after rustic's
+# init and before PHASE1_OK removes the run's half-made repo (the run dir
+# this backup made, nothing else) and keeps its log.
 #
 # verify-disk holds the restored disk to the baseline before its first
 # boot: p1-p7 byte for byte (SHA-256 of each, the dump's sizes); the GPT's
-# eight entries, p1's FAT serial and label and grubenv's keys the
-# baseline's; p8 ro-mounted and its manifest the baseline's, exactly
-# (manifest_exact: only .bko-holt/, load's log, may be added or change);
-# BootNext ZimaOS's entry for p1.  It logs to the newest attempt's
-# verify-disk.log; a FAIL also writes its RESULT.
+# eight entries and its disk GUID, p1's FAT serial and label, p7's and p8's
+# file system identity (blkid's UUID, LABEL, TYPE), p8's ext4 features and
+# grubenv's keys the baseline's, and none of them missing or empty; p8
+# ro-mounted and its manifest the baseline's, exactly (manifest_exact: only
+# .bko-holt/, load's log, may be added or change); BootNext ZimaOS's entry
+# for p1.  It logs to the newest attempt's verify-disk.log; a FAIL, or a
+# stop once the attempt is chosen, also writes its RESULT.
 #
 # boot-check, on the restored ZimaOS: slot A; no first boot (no
 # systemd.condition-first-boot, casaos-first-boot.service's condition false,
@@ -72,6 +79,10 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
+# bs1-common's die, its reason kept (DIE_WHY) for verify-disk's RESULT.
+DIE_WHY=''
+die() { DIE_WHY=$*; say "STOPPED during \"$STEP\": $*"; exit 1; }
+
 ZIMAOS_KEYS="ORDER A_OK A_TRY B_OK B_TRY MACHINE_ID"
 # casaos-system0's fixed partition GUID (slot A's squashfs).
 ZIMAOS_SYSTEM0=8d3d53e3-6d49-4c38-8349-aff6859e82fd
@@ -83,6 +94,7 @@ ZIMAOS_CMDLINE=/proc/cmdline
 ZIMAOS_OTA=/DATA/.ota/offline
 ZIMAOS_ROOT_KEYS=/DATA/.ssh/authorized_keys
 ZIMAOS_SSHD_CONFIG=/etc/ssh/sshd_config
+ZIMAOS_SSHD=sshd
 ZIMAOS_GENERATIONS=/mnt/overlay/.etc-state/generations
 ZIMAOS_HELPER_LOG=/var/log/icewhale/first-boot-hostname.log
 ZIMAOS_HELPER_LINE='BackShot1: hostname set'
@@ -154,10 +166,28 @@ root_has_key() {
     have=$(key_pairs "$ZIMAOS_ROOT_KEYS")
     ! grep -qvxF -f <(printf '%s\n' "${have:-////}") <<<"$want"
 }
-# seed_missing FILE: each of the seed's three sshd_config lines that isn't
-# its keyword's first active value before any Match block (sshd keeps the
-# first), as the seed has it; nothing when all three are.
+# seed_missing FILE: each of the seed's three sshd settings that sshd
+# hasn't, as the seed has it; nothing when it has all three.  sshd -T's
+# effective values, as zimaos-bootstrap-qemu.sh checks them: PermitRootLogin
+# prohibit-password (sshd -T says without-password), PerSourceMaxStartups
+# none, and no PerSourcePenalties with a "kind:duration" (an sshd without the
+# keyword has none).  Only where sshd -T fails (or says nothing): FILE's
+# first active line of each keyword before any Match block (sshd keeps the
+# first).
 seed_missing() {
+    local t
+    if t=$("$ZIMAOS_SSHD" -T 2>/dev/null) && [[ -n $t ]]; then
+        tr '[:upper:]' '[:lower:]' <<<"$t" | awk '
+            $1 == "permitrootlogin" { prl = $2 }
+            $1 == "persourcemaxstartups" { pms = $2 }
+            $1 == "persourcepenalties" && /:/ { pp = 1 }
+            END {
+                if (prl != "prohibit-password" && prl != "without-password") print "PermitRootLogin prohibit-password"
+                if (pms != "none") print "PerSourceMaxStartups none"
+                if (pp) print "PerSourcePenalties no"
+            }'
+        return 0
+    fi
     [[ -r $1 ]] || { printf '%s\n' "PermitRootLogin prohibit-password" "PerSourceMaxStartups none" "PerSourcePenalties no"; return 0; }
     awk '
         /^[[:space:]]*(#|$)/ { next }
@@ -201,7 +231,7 @@ word_live() {
     ! ota_pending || why+=("an offline update waits in $ZIMAOS_OTA: install or remove it first")
     root_has_key "$HERE/keys/authorized_keys" || why+=("the controller's key (keys/authorized_keys) isn't in root's $ZIMAOS_ROOT_KEYS")
     m=$(seed_missing "$ZIMAOS_SSHD_CONFIG")
-    [[ -z $m ]] || why+=("$ZIMAOS_SSHD_CONFIG hasn't the seed's $(paste -sd ',' - <<<"$m" | sed 's/,/, /g') as each keyword's first active line (zimaos-bootstrap.sh's)")
+    [[ -z $m ]] || why+=("sshd's effective settings (sshd -T; else $ZIMAOS_SSHD_CONFIG's first active lines) haven't the seed's $(paste -sd ',' - <<<"$m" | sed 's/,/, /g') (zimaos-bootstrap.sh's)")
     if [[ ${#why[@]} -gt 0 ]]; then
         for w in "${why[@]}"; do say "refused: $w"; done
         die "ZimaOS isn't ready for an offline backup (above): nothing changed"
@@ -219,7 +249,7 @@ word_live() {
     echo "LIVE bootcurrent $(boot_current)"
     echo "LIVE sshd $(systemctl is-active sshd 2>/dev/null) $(systemctl is-enabled sshd 2>/dev/null)"
     failed_units | sed 's/^/LIVE failed /'
-    rauc status 2>&1 | sed 's/^/LIVE rauc /'
+    rauc status 2>/dev/null | sed 's/^/LIVE rauc /'
     echo "LIVE result OK"
     say "LIVE OK: ZimaOS $ver, slot A marked good, nothing pending"
 }
@@ -334,9 +364,15 @@ for n, size, sha in sorted(rows):
 PY
 }
 # disk_facts DISK OUT: into OUT, the GPT's eight entries (sgdisk -i: type,
-# PARTUUID, first and last sector, name: "gpt pN ..."), p1's FAT serial and
-# label (blkid -p: "fat uuid ...", "fat label ...") and grubenv's keys (p1
-# mounted read-only: "grubenv KEY=VALUE").  Writes nothing on DISK.
+# PARTUUID, first and last sector, name: "gpt pN ...") and its disk GUID
+# (sgdisk -p: "diskguid ..."), p1's FAT serial and label (blkid -p: "fat
+# uuid ...", "fat label ..."), p7's and p8's UUID, LABEL and TYPE (blkid -p:
+# "fs pN KEY=VALUE", the ones it has), p8's ext4 features (dumpe2fs -h,
+# sorted, the transient needs_recovery and orphan_present left out: "ext4
+# p8 features ...") and grubenv's keys (p1 mounted read-only: "grubenv
+# KEY=VALUE"; "nogrubenv ..." where p1 won't mount, which no grubenv line
+# matches).  Writes nothing on DISK.  zimaos_facts_missing says what of it
+# is missing or empty.
 disk_facts() {
     local i p1 m
     for i in 1 2 3 4 5 6 7 8; do
@@ -344,17 +380,56 @@ disk_facts() {
             grep -E '^(Partition GUID code|Partition unique GUID|First sector|Last sector|Partition name):' |
             sed -e 's/ (.*//' -e "s/^/gpt p$i /"
     done >>"$2"
+    echo "diskguid $(sgdisk -p "/dev/$1" 2>/dev/null | sed -n 's/^Disk identifier (GUID): *//p' | head -n 1)" >>"$2"
     p1=$(part "$1" 1)
     echo "fat uuid $(blkid -p -o value -s UUID "$p1" 2>/dev/null)" >>"$2"
     echo "fat label $(blkid -p -o value -s LABEL "$p1" 2>/dev/null)" >>"$2"
+    for i in 7 8; do
+        { blkid -p -o export "$(part "$1" "$i")" 2>/dev/null || true; } | grep -E '^(UUID|LABEL|TYPE)=' | sed "s/^/fs p$i /" >>"$2"
+    done
+    echo "ext4 p8 features $({ dumpe2fs -h "$(part "$1" 8)" 2>/dev/null || true; } | sed -n 's/^Filesystem features: *//p' | head -n 1 |
+        tr -s ' ' '\n' | awk 'NF && $0 != "needs_recovery" && $0 != "orphan_present"' | LC_ALL=C sort | paste -sd ' ' -)" >>"$2"
     m=$(mktemp -d "$SYS_RUN/bs1-zimaos-p1.XXXXXX") || return 1
     if mount -t vfat -o ro,nodev,nosuid,noexec "$p1" "$m" 2>/dev/null; then
         grubenv_keys "$m/EFI/BOOT/grubenv" | sed 's/^/grubenv /' >>"$2"
         umount "$m"
     else
-        echo "grubenv unread" >>"$2"
+        echo "nogrubenv: p1 didn't mount" >>"$2"
     fi
     rmdir "$m"
+}
+# zimaos_facts_missing FILE: what FILE (backup's zimaos.txt, verify-disk's
+# zimaos-disk.txt) lacks, one a line; nothing when it is whole: the eight
+# GPT entries' five fields (40 gpt lines), the disk GUID, p1's FAT serial
+# and label (neither empty), grubenv read and its six keys (MACHINE_ID not
+# empty), p7's and p8's UUID and TYPE, p8's ext4 features, and p1-p7's raw
+# lines (7, each a size and a 64-hex SHA-256).  A compare of two empty
+# values would pass; this is what makes them fail.
+ZIMAOS_GPT_FIELDS=('Partition GUID code' 'Partition unique GUID' 'First sector' 'Last sector' 'Partition name')
+zimaos_facts_missing() {
+    local f=$1 i k n
+    n=$(grep -c '^gpt ' "$f" || true)
+    [[ $n == 40 ]] || echo "$n gpt lines, not 40 (sgdisk -i's five fields of each of the eight partitions)"
+    for i in 1 2 3 4 5 6 7 8; do
+        for k in "${ZIMAOS_GPT_FIELDS[@]}"; do
+            grep -q "^gpt p$i $k: [^ ]" "$f" || echo "no gpt p$i \"$k\""
+        done
+    done
+    grep -qiE '^diskguid [0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' "$f" || echo "no GPT disk GUID (sgdisk -p)"
+    for k in uuid label; do grep -q "^fat $k [^ ]" "$f" || echo "p1's FAT $k is empty"; done
+    ! grep -q '^nogrubenv' "$f" || echo "grubenv unread: p1 didn't mount"
+    for k in $ZIMAOS_KEYS; do grep -q "^grubenv $k=" "$f" || echo "grubenv has no $k"; done
+    grep -q '^grubenv MACHINE_ID=[^ ]' "$f" || echo "grubenv's MACHINE_ID is empty"
+    for i in 7 8; do
+        for k in UUID TYPE; do grep -q "^fs p$i $k=[^ ]" "$f" || echo "no $k of p$i (blkid -p)"; done
+    done
+    grep -q '^ext4 p8 features [^ ]' "$f" || echo "no ext4 features of p8 (dumpe2fs -h)"
+    for i in 1 2 3 4 5 6 7; do
+        grep -qE "^raw p$i [0-9]+ [0-9a-f]{64}\$" "$f" || echo "no raw p$i with a size and a SHA-256"
+    done
+    n=$(grep -c '^raw ' "$f" || true)
+    [[ $n == 7 ]] || echo "$n raw lines, not 7"
+    return 0
 }
 # same_lines PREFIX BASELINE NOW: NOW's PREFIX lines are BASELINE's, which
 # has some; the differences go to the log.
@@ -413,8 +488,21 @@ zimaos_entry() {
     echo "$entry"
 }
 
+# backup_exit: backup's EXIT trap: the stage and the tree away, and, where
+# backup stopped after rustic's init (BK_RUN set) and before PHASE1_OK, the
+# half-made repo of the run dir it made (RUNS/zimaos-..., checked: never
+# another path); the run's log and baseline stay.
+BK_RUN=''
+backup_exit() {
+    rawpart_unstage
+    drop_tree
+    [[ -n $BK_RUN && ! -e $BK_RUN/PHASE1_OK ]] || return 0
+    [[ $BK_RUN == "$RUNS"/* && ${BK_RUN#"$RUNS"/} =~ ^zimaos-[A-Za-z0-9._-]+$ && -d $BK_RUN/repo && ! -L $BK_RUN/repo ]] || return 0
+    rm -rf -- "$BK_RUN/repo" && say "removed $BK_RUN/repo: the backup stopped before PHASE1_OK (the log and baseline stay)"
+}
+
 word_backup() {
-    local pre=${1:-} disk drive why name rc need free raw entry B b
+    local pre=${1:-} disk drive why name rc need free raw entry B b missing
     [[ -z $pre || $pre == --preflight ]] || { echo "usage: bs1-zimaos backup [--preflight]" >&2; exit 2; }
     trap 'rawpart_unstage; drop_tree' EXIT
     step "preflight"
@@ -442,16 +530,20 @@ word_backup() {
         say "PREFLIGHT OK: nothing was changed"
         exit 0
     fi
-    # The dump first, into a directory of the stick's: the run is named
-    # from its os.
+    # The dump first, into a directory of the stick's, and checked there:
+    # a dump that won't do makes no run dir.  The run is named from its os.
     ZOUT=$(mktemp -d "$SYS_RUN/bs1-zimaos.XXXXXX") || die "can't make a directory in $SYS_RUN"
-    trap 'rm -rf "$ZOUT"; rawpart_unstage; drop_tree' EXIT
+    trap 'rm -rf "$ZOUT"; backup_exit' EXIT
     rc=0
     "$BIN/bko-holt" dump --disk "/dev/$disk" >"$ZOUT/layout.json" 2>"$ZOUT/dump.err" || rc=$?
     [[ $rc -eq 0 ]] || die "bko-holt dump --disk /dev/$disk: exit $rc: $(tail -n 3 "$ZOUT/dump.err" | tr '\n' ' ')"
+    why=$(layout_check "$ZOUT/layout.json" "$disk" "$drive" A ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}) || { printf '%s\n' "$why"; die "the dump won't do (above): no run made"; }
     name=$(layout_name "$ZOUT/layout.json") || die "can't read the layout's os"
+    [[ $name =~ ^zimaos-[A-Za-z0-9._-]+$ ]] || die "the layout's os makes the run name \"$name\", not zimaos-VERSION"
     RUN=$RUNS/$name-$(date -u +%Y%m%d-%H%M%S)
-    mkdir -p "$RUN/baseline" || die "can't make $RUN"
+    # mkdir, not -p: the run dir is this backup's own (backup_exit may
+    # remove its repo).
+    if ! { mkdir -p "$RUNS" && mkdir "$RUN" && mkdir "$RUN/baseline"; }; then die "can't make $RUN (or it is there already)"; fi
     mv "$ZOUT/layout.json" "$ZOUT/dump.err" "$RUN/" || die "can't move the layout into $RUN"
     LOG=$RUN/run.log
     : >"$LOG"
@@ -466,7 +558,7 @@ word_backup() {
     step "the layout"
     say "layout.json: $(wc -c <"$RUN/layout.json") bytes (bko-holt dump --disk /dev/$disk)"
     cat "$RUN/dump.err" >>"$LOG"
-    why=$(layout_check "$RUN/layout.json" "$disk" "$drive" A ${ENV_ARGS[@]+"${ENV_ARGS[@]}"}) || { printf '%s\n' "$why" | tee -a "$LOG"; die "the dump won't do (above)"; }
+    say "layout_check: no problem (checked before $RUN was made)"
     [[ -z $why ]] || printf '%s\n' "$why" | tee -a "$LOG"
 
     step "the tree to back up"
@@ -484,6 +576,13 @@ word_backup() {
     must python3 "$HERE/bs1-manifest" "$TREE" "$B/manifest.tsv"
     zimaos_baseline "$disk" "$RUN/layout.json" "$B/zimaos.txt" || die "can't record the disk (baseline/zimaos.txt)"
     say "zimaos.txt: $(grep -c '^gpt ' "$B/zimaos.txt") GPT lines, $(grep -c '^raw ' "$B/zimaos.txt") raw partitions, $(grep -c '^generation ' "$B/zimaos.txt") /etc generations, host name $(sed -n 's/^hostname //p' "$B/zimaos.txt"), MACHINE_ID $(sed -n 's/^grubenv MACHINE_ID=//p' "$B/zimaos.txt")"
+    # verify-disk compares the restored disk with these lines: an empty or
+    # missing one would compare equal to the same nothing there.
+    missing=$(zimaos_facts_missing "$B/zimaos.txt")
+    if [[ -n $missing ]]; then
+        printf '%s\n' "$missing" | sed 's/^/  zimaos.txt: /' | tee -a "$LOG"
+        die "baseline/zimaos.txt isn't whole (above): verify-disk couldn't hold the restore to it; nothing staged"
+    fi
     efibootmgr -v >"$B/efibootmgr.txt" 2>&1
     lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,MODEL,SERIAL >"$B/lsblk.txt" 2>&1
     sfdisk -d "/dev/$disk" >"$B/sfdisk.txt" 2>&1
@@ -502,6 +601,7 @@ word_backup() {
     step "backing up"
     (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$RUN/repo-password") || die "can't write the password"
     rustic_in "$RUN"
+    BK_RUN=$RUN
     must "${RUSTIC[@]}" init
     must "${RUSTIC[@]}" backup --set-atime yes --as-path "$SNAP" "$TREE"
     must "${RUSTIC[@]}" snapshots
@@ -583,8 +683,19 @@ same() { [[ -n $1 && $1 == "$2" ]]; }
 host_is() { [[ $(this_host) == "$SOURCE_HOST" && ${1%%.*} == "$SOURCE_HOST" ]]; }
 no_first_boot_arg() { ! grep -q 'systemd.condition-first-boot' "$ZIMAOS_CMDLINE"; }
 
+# verify_disk_exit RC: verify-disk's EXIT trap: the tree away, and where it
+# stopped (a die, a signal) after choosing the attempt and before its
+# verdict, that attempt's RESULT: FAIL with the reason.  Globals: bash 3
+# has dropped the function's locals by the time the trap runs.
+VD_ATTEMPT='' VD_DONE=''
+verify_disk_exit() {
+    drop_tree
+    [[ -n $VD_ATTEMPT && -z $VD_DONE ]] || return 0
+    echo "FAIL: verify-disk stopped during \"$STEP\": ${DIE_WHY:-exit $1}" >"$VD_ATTEMPT/RESULT"
+}
+
 word_verify_disk() {
-    local name=${1:-} B ATTEMPT disk F n size sha got entry next r
+    local name=${1:-} B ATTEMPT disk F n size sha got entry next r missing
     [[ -n $name && $name != */* && $name != .* ]] || { echo "usage: bs1-zimaos verify-disk RUN" >&2; exit 2; }
     RUN=$RUNS/$name B=$RUNS/$name/baseline
     [[ -f $STICK_MARKER ]] || die "this isn't the BackOtter rescue stick (no $STICK_MARKER): verify-disk runs there, before the restored ZimaOS boots"
@@ -594,7 +705,8 @@ word_verify_disk() {
     [[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
     LOG=$ATTEMPT/verify-disk.log
     : >"$LOG"
-    trap 'drop_tree' EXIT
+    VD_ATTEMPT=$ATTEMPT
+    trap 'verify_disk_exit $?' EXIT
     say "checking restore $(basename "$ATTEMPT") of $name, before its first boot"
     disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
     ! lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q . || die "something on $disk is mounted"
@@ -609,9 +721,15 @@ word_verify_disk() {
         echo "raw $n $size $got" >>"$F"
         [[ $got == "$sha" ]] || say "  $n: SHA-256 $got, the baseline's $sha"
     done < <(grep '^raw ' "$B/zimaos.txt")
+    missing=$(zimaos_facts_missing "$F")
+    [[ -z $missing ]] || printf '%s\n' "$missing" | sed 's/^/  zimaos-disk.txt: /' | tee -a "$LOG"
+    check "the disk's record is whole: no fact missing or empty (zimaos-disk.txt)" test -z "$missing"
     check "p1-p7 byte for byte: each one's SHA-256 over the dump's size is the baseline's (zimaos-disk.txt)" same_lines raw "$B/zimaos.txt" "$F"
     check "the GPT's eight entries (type, PARTUUID, first and last sector, name) are the baseline's" same_lines gpt "$B/zimaos.txt" "$F"
+    check "the GPT's disk GUID is the baseline's" same_lines diskguid "$B/zimaos.txt" "$F"
     check "p1's FAT serial and label are the baseline's" same_lines fat "$B/zimaos.txt" "$F"
+    check "p7's and p8's file systems (blkid's UUID, LABEL, TYPE) are the baseline's" same_lines fs "$B/zimaos.txt" "$F"
+    check "p8's ext4 features are the baseline's" same_lines ext4 "$B/zimaos.txt" "$F"
     check "grubenv's keys (ORDER, A/B_OK, A/B_TRY, MACHINE_ID) are the baseline's" same_lines grubenv "$B/zimaos.txt" "$F"
 
     step "p8's files against the baseline's manifest"
@@ -632,6 +750,7 @@ word_verify_disk() {
 
     printf '\n' | tee -a "$LOG"
     echo "ATTEMPT=$(basename "$ATTEMPT")"
+    VD_DONE=1
     if [[ $fails -eq 0 ]]; then
         echo "ENTRY=$entry"
         say "VERIFY-DISK: PASS"
@@ -677,7 +796,7 @@ word_boot_check() {
     check "no /etc rebuild: .etc-state's generations are the baseline's ($(grep -c . <<<"$want"))" test "$gens" = "$want"
     w=$(comm -13 <(sed -n 's/^LIVE failed //p' <<<"$LIVE" | LC_ALL=C sort) <(failed_units | LC_ALL=C sort))
     check "no failed unit the live record hadn't${w:+ (now failed: $(paste -sd ' ' - <<<"$w"))}" test -z "$w"
-    w=$(diff <(sed -n 's/^LIVE rauc //p' <<<"$LIVE") <(rauc status 2>&1) | grep '^[<>]' | head -n 10)
+    w=$(diff <(sed -n 's/^LIVE rauc //p' <<<"$LIVE") <(rauc status 2>/dev/null) | grep '^[<>]' | head -n 10)
     [[ -z $w ]] || printf '%s\n' "$w" | sed 's/^/  /' | tee -a "$LOG"
     check "rauc's slots are as in the live record (rauc status)" test -z "$w"
     printf '\n' | tee -a "$LOG"

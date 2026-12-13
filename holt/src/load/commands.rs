@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 9] = [
+const DEBIAN_GRUB_IDS: [&str; 10] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -26,6 +26,8 @@ const DEBIAN_GRUB_IDS: [&str; 9] = [
     "anduinos",
     "kali",
     "peppermint",
+    // TUXEDO OS 24.04 (docs/design/tuxedo.md): Ubuntu 24.04's GRUB 2.12.
+    "tuxedo",
 ];
 
 /// A closer for a device just let go of (an LV, a LUKS mapping, an md

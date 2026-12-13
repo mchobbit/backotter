@@ -721,9 +721,8 @@ order:
    Approved by the user 2026-12-13 (`report.txt`, `logs/fsjudge.txt`,
    `logs/judge.txt`). Done.
 6. The real-hardware run (BackShot1). Done on g3, not the A100, as the user
-   chose: PASS 2026-12-13 (section "Real run"). Whether it counts as the
-   gate's A100 run is the user's to say (they said so for KaOS on x13).
+   chose: PASS 2026-12-13 (section "Real run"). The user, 2026-12-13: it
+   counts as the gate's A100 run.
 7. The row in `docs/design/bs1-all.md` (53) and a memory note: done.
-   "Ready to merge" waits for item 6's answer and for `origin/main`, whose
-   merge conflicts in `holt/src/load/commands.rs`, `holt/src/osrel.rs` and
-   `testvm/realworld/tuxedo-bootstrap-qemu.sh` (2026-12-13).
+   "Ready to merge" waits only for `origin/main`, whose merge into this
+   branch conflicts (2026-12-13).

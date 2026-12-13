@@ -42,12 +42,57 @@ changes something, or takes the lock, first prints the testbed's name and its
 disk's serial.  Two USB Ethernet adapters move between the machines, so the
 driver looks for those MACs on each.
 
-**g3 can't finish a run yet** (tested 2026-12-13): with its stick plugged in,
-its firmware ignores BootNext and puts the USB entries back in front of a
-`BootOrder` written from Linux.  So it always starts the stick, and after a
-restore `reboot` would end there, not in the restored system.  The internal
-disk has to come before USB in its BIOS setup; then test that BootNext still
-reaches the stick.  The X13 takes BootNext (its stick, the same day).
+### g3's switch
+
+Measured on g3 on 2026-12-13 (firmware "G3 Pro" 1.01), with its rescue stick
+plugged in:
+
+- the firmware starts the stick whatever BootNext and `BootOrder` say, also
+  with the BIOS setup's boot list at hard disk first and USB last.  BootNext
+  isn't used up then: it stays pending;
+- once the stick's GRUB leaves with `exit 1`, the firmware goes on, and then
+  does follow BootNext, else `BootOrder`, to the internal disk;
+- starting Debian's shim or GRUB from the stick's GRUB didn't work.
+
+So the stick decides.  Its ESP's `boot/grub/grub.cfg` begins with a few lines
+that look for `boot/grub/bs1-internal.cfg`: with that file there the stick
+says "leaving the stick for the internal disk", waits 5 s and leaves; renamed
+to `bs1-internal.off`, the stick starts its rescue system.  Tested there the
+same day, four times each way: `bs1-to-stick` (run on g3 through sudo, as its
+Debian isn't adopted, so not by the driver's own `to-stick`), `find-rescue` and
+`reboot`.  **A full BackShot1 run on g3 has not been done yet.**
+
+`STICK_SWITCH=yes` in `g3.conf` turns it on; the X13 and the A100 follow
+BootNext and have none.  `bs1-stick-switch` sets it:
+
+- `to-stick` (with `--no-drive` too) sets it to "stick" once the stick's keys
+  and `boot.env` are right.  If that or a later step fails there is no reboot,
+  and the switch goes back to "internal"; also should the installed system
+  still be up after the 7 min.  A stick written anew gets the lines by itself
+  there;
+- `reboot` sets it to "internal", over SSH, so it doesn't matter whether the
+  drive is mounted, and restarts only if that worked.  It also deletes
+  `to-stick`'s "BKO rescue" entry, with BootNext if it still names that, as
+  the firmware would follow it back to the stick.  The restore's BootNext
+  stays.
+
+It rests at "internal", so a system under test that restarts itself comes
+back to itself.  Three things follow:
+
+- leave the stick by `backshot1 --on g3 reboot`, also after an install from
+  it: restarted any other way after a `to-stick`, it starts again;
+- to reach the rescue system by hand, press Esc while the stick says it is
+  leaving;
+- a stick written anew starts its rescue system until its first `to-stick`
+  and `reboot`, or until, as root, with its drive mounted, `bash
+  .../backshot1/bs1-stick-switch internal`.
+
+The switch is written only to the stick whose serial is `g3.conf`'s
+`STICK_SERIAL`: another stick for g3 needs its own there.  A second BackOtter
+stick plugged in is refused, at `to-stick` and at `reboot`: the firmware could
+start that one, which has no switch.  After a change of the conf or the
+scripts, `stage` again; `to-stick` stops if the drive's are from before the
+switch.
 
 **The X13's stick goes in one of its own USB ports, not a hub**: on a hub it
 dropped off the bus for 10 s (2026-12-13) and took the live system's root with
@@ -325,7 +370,7 @@ reflashed stick without its keys cost two 7-min waits before this
 (2026-11-21).  Before that, it stops if more than one disk has a BACKOTTER
 partition (two BackOtter sticks plugged in: BootNext could name the wrong
 one), naming each by /dev name, model and serial; `STICK_SERIAL` in bs1.conf,
-where set, picks the stick by its serial instead.
+where set, picks the stick by its serial instead (not on g3: "g3's switch").
 
 The rescue image's boot menu (docs/design/boot-menu.md, since 2026-12-11)
 waits for a key; before, it booted "BackOtter rescue" after 10 s, and the
@@ -345,8 +390,8 @@ booted stick, removes it.  The FreeBSD stick has its own loader: nothing is
 written there.
 
 If that doesn't work, the laptop comes back up as it was, and the person boots the
-stick by hand, then runs `find-rescue`.  It needs a UEFI system.  Where
-there's no `efibootmgr` (AerynOS packages none), `bs1-efi` writes the same
+stick by hand (on g3 with Esc: "g3's switch"), then runs `find-rescue`.  It
+needs a UEFI system.  Where there's no `efibootmgr` (AerynOS packages none), `bs1-efi` writes the same
 entry, byte for byte, and BootNext through efivarfs; `BS1_EFI=efivarfs`
 takes that way where `efibootmgr` is there too.
 
@@ -379,7 +424,8 @@ can't run, so:
     backshot1 --on x13 to-stick --no-drive   reboots into the stick, once, by BootNext,
                                              as to-stick does, the drive not needed
 
-It copies this checkout's `bs1-to-stick`, `bs1-common`, `bs1-efi`, the conf
+It copies this checkout's `bs1-to-stick`, `bs1-common`, `bs1-efi` (for g3
+`bs1-stick-switch` too), the conf
 and the controller's two public keys (what `stage` puts in
 `backshot1/keys/`) into a new directory under `/run` on the installed
 system, runs it as root and removes it.  So the same checks hold: one
@@ -392,7 +438,8 @@ This is what was done by hand on 2026-12-07.
     backshot1 --on x13 find-rescue           by the testbed's MAC addresses; hostname is backotter
     backshot1 --on x13 plan NAME             reads the whole backup, plans; erases nothing
     backshot1 --on x13 phase2 NAME           wipes, restores, compares, redoes the boot loader
-    backshot1 --on x13 reboot                BootNext is the restored system
+    backshot1 --on x13 reboot                BootNext is the restored system (g3: the
+                                             stick's switch first)
     backshot1 --on x13 wait-host             until `x13.local` answers (10 min); its
                                              hostname and PRETTY_NAME
 
@@ -423,6 +470,13 @@ only that one is saved for `plan` and `phase2`.  It pings the network of the ins
 (the one with one of those MACs), as `to-stick` saw it: the whole subnet down
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
+
+The stick's sshd takes `backotter` alone, and after a few tries as root (the
+driver looking for the installed system under its names) it drops every
+connection from the controller for up to 20 s: "Connection reset by peer", ssh
+exit 255 (g3, 2026-12-13).  So `find-rescue` and `reboot` don't try root once
+the network is known, and a step that finds the stick silent asks it again
+every 20 s, three times, before it stops.
 
 ## The hands-free cycle
 
@@ -485,7 +539,8 @@ Still needs a person:
 
 - a restored system that doesn't come up: `wait-host` gives up after 10 min,
   and the cycle with it.  The next boot goes to the internal disk again, so
-  getting back to the stick takes F12, and a hang takes the power button (a
+  getting back to the stick takes F12 (on g3 Esc, "g3's
+  switch"), and a hang takes the power button (a
   battery defeats a smart plug);
 - a reboot into the stick that falls through to the installed system
   (`to-stick` gives up after 7 min, and says why the last `find-rescue`

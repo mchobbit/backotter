@@ -312,6 +312,28 @@ echo "scp$o" >>"$T/log"
         self.assertEqual(steps[3], "sleep 30")
         self.assertFalse([x for x in log if "findmnt" in x or "bs1-backup" in x], log)
 
+    def test_no_drive_sends_the_sticks_switch(self):
+        """With STICK_SWITCH=yes (g3), what bs1-to-stick runs for it too."""
+        self.conf.write_text(self.conf.read_text() + "STICK_SWITCH=yes\n")
+        _, log = self.run_it("to-stick", "--no-drive")
+        scp, = [x for x in log if x.startswith("scp")]
+        self.assertEqual(scp, "scp bs1-common bs1-efi bs1-stick-switch bs1-to-stick bs1.conf keys root@a100.local:/run/bs1-nodrive.Ab12Cd/")
+
+    def test_stage_sends_the_sticks_switch(self):
+        tools = self.t / "tools"
+        tools.mkdir()
+        for b in ("bko-holt", "rustic-bko"):
+            exe(tools / b, "#!/bin/sh\n")
+        (self.t / "keys/ssh_host_ed25519_key").write_text("x\n")
+        for text, n in (("", 0), ("STICK_SWITCH=yes\n", 1)):
+            with self.subTest(conf=text):
+                (self.t / "log").unlink(missing_ok=True)
+                self.conf.write_text(self.conf.read_text() + text)
+                r, log = self.run_it("stage", str(tools))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len([x for x in log if x.startswith("scp ") and "bs1-stick-switch" in x]), n, log)
+                self.assertTrue([x for x in log if x.startswith("scp ") and "bs1-to-stick" in x], log)
+
     def test_no_drive_stops_when_the_machine_refuses(self):
         r, log = self.run_it("to-stick", "--no-drive", FAKE_RC="1")
         self.assertEqual(r.returncode, 1)
@@ -346,9 +368,10 @@ echo "scp$o" >>"$T/log"
         self.assertIn("--on a100-bsd is the FreeBSD lane", r.stdout)
 
     def test_the_scripts_it_sends_are_here(self):
-        for f in ("bs1-common", "bs1-to-stick", "bs1-efi", "bs1-release"):
+        for f in ("bs1-common", "bs1-to-stick", "bs1-efi", "bs1-stick-switch", "bs1-release"):
             self.assertTrue((BS1 / f).exists(), f)
         self.assertIn('. "$(dirname "$(readlink -f "$0")")/bs1-common"', (BS1 / "bs1-to-stick").read_text())
+        self.assertIn('. "$(dirname "$(readlink -f "$0")")/bs1-common"', (BS1 / "bs1-stick-switch").read_text())
 
 
 if __name__ == "__main__":

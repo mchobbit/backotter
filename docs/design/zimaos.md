@@ -672,7 +672,11 @@ testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
   exfat, ntfs3, nfs, smb, udf, hfs/hfsplus, fuse; ext4, btrfs and vfat are
   built in), so the running ZimaOS can't mount mybig512. This holds on the
   A100 too: a live BackShot1 phase 1 can't write to mybig512 from ZimaOS.
-  How to handle it is the user's decision (see below).
+  **Decided 2026-12-13 (user): BackShot1 backs ZimaOS up offline only**,
+  from the rescue stick (`dump --disk`, which mounts mybig512 itself), the
+  path this rehearsal passed. holt's live dump stays as built, but
+  BackShot1 doesn't use it on ZimaOS, and the rehearsal's live phase is
+  left out by default.
 
 ## Real run (the A100), not yet run
 

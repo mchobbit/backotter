@@ -1,10 +1,13 @@
-//! Gentoo's systemd-boot layout in the dump (docs/design/gentoo-finish.md
-//! GF5): installkernel's `bls` layout, where kernel-install puts each
-//! kernel and its initramfs on the ESP as ENTRY-TOKEN/KVER/linux and initrd
-//! and a loader entry naming them, so /boot has none of them and
-//! boot.kernels doesn't list them.  Only on Gentoo, and only where there is
+//! Gentoo's systemd-boot layouts in the dump (docs/design/gentoo-finish.md
+//! GF5 and GF8): installkernel's `bls` layout, where kernel-install puts
+//! each kernel and its initramfs on the ESP as ENTRY-TOKEN/KVER/linux and
+//! initrd and a loader entry naming them, so /boot has none of them and
+//! boot.kernels doesn't list them; and the dist-kernel's prebuilt generic
+//! UKI (`generic-uki`), which installkernel's `uki` layout copies to the
+//! ESP's EFI/Linux as it is.  Only on Gentoo, and only where there is
 //! something to say, so no other dump changes.
 
+use super::split_pf;
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 
@@ -89,4 +92,17 @@ pub(crate) fn bls_json(sys: &Sys, mount: &str, sd: &Value) -> Option<Value> {
             .set("kernels", kernels)
             .build(),
     )
+}
+
+/// Whether an installed distribution kernel (gentoo-kernel-bin or
+/// gentoo-kernel) is built with USE=generic-uki: its prebuilt generic UKI
+/// is what installkernel's uki layout installs, with nothing made on the
+/// machine.
+pub(crate) fn generic_uki(sys: &Sys) -> bool {
+    sys.list("/var/db/pkg/sys-kernel").iter().any(|pf| {
+        split_pf(pf).is_some_and(|(n, _)| matches!(n, "gentoo-kernel-bin" | "gentoo-kernel"))
+            && sys
+                .read(&format!("/var/db/pkg/sys-kernel/{pf}/USE"))
+                .is_some_and(|u| u.split_whitespace().any(|w| w == "generic-uki"))
+    })
 }

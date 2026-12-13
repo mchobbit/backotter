@@ -1,5 +1,5 @@
-//! Gentoo's systemd-boot layout in load's initramfs step
-//! (docs/design/gentoo-finish.md GF5; the dump's side is
+//! Gentoo's systemd-boot layouts in load's initramfs step
+//! (docs/design/gentoo-finish.md GF5 and GF8; the dump's side is
 //! boot/gentoo_bls.rs).
 //!
 //! installkernel's `bls` layout: each kernel's dracut image is remade where
@@ -9,6 +9,12 @@
 //! must be what kernel-install names the directory by on the restored
 //! system (/etc/kernel/entry-token, else /etc/machine-id): a source whose
 //! two differ (a reinstalled ESP) is refused, not given a new directory.
+//!
+//! installkernel's `uki` layout, only with the dist-kernel's prebuilt
+//! `generic-uki` and nothing made on the machine (D7): the restored
+//! ESP/EFI/Linux/*.efi are kept as they were, checked for their sizes (a
+//! missing or short one fails the step: it is what boots), and systemd-boot
+//! finds them there.  UKIs dracut or ukify make stay refused.
 //!
 //! The boot stage's generic systemd-boot arm (`bootctl install
 //! --no-variables`) and the NVRAM entry follow, as for any systemd-boot.
@@ -27,9 +33,17 @@ fn plain(p: &str) -> bool {
         .is_some_and(|r| r.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
 }
 
+/// The restored UKIs' check: each `PATH SIZE` pair's file there with that
+/// many bytes (ls, so no image is read).  Run outside the chroot, on the
+/// target's paths; a mismatch fails it, after naming every one.
+pub(crate) const UKI_SIZES: &str = "r=0; while [ $# -ge 2 ]; do \
+n=$(set -- $(ls -ln \"$1\" 2>/dev/null); echo \"${5:-}\"); \
+[ \"$n\" = \"$2\" ] || { echo \"gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes\" >&2; r=1; }; \
+shift 2; done; exit \"$r\"";
+
 impl Builder<'_> {
-    /// installkernel's `bls` layout (`layout`), with the dump's generator
-    /// (boot.initramfs.generator).
+    /// installkernel's `bls` or `uki` layout (`layout`), with the dump's
+    /// generator (boot.initramfs.generator).
     pub(super) fn gentoo_sd_layouts(&mut self, t: &str, layout: &str) -> Vec<Cmd> {
         let loader = self
             .layout
@@ -40,7 +54,11 @@ impl Builder<'_> {
             self.problems.push(format!("Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load supports that layout only with systemd-boot on UEFI"));
             return Vec::new();
         }
-        self.gentoo_bls(t)
+        if layout == "uki" {
+            self.gentoo_generic_uki(t)
+        } else {
+            self.gentoo_bls(t)
+        }
     }
 
     /// `layout=bls`: boot.gentoo.bls's kernels.
@@ -124,5 +142,44 @@ impl Builder<'_> {
             self.notes.push(format!("Gentoo: installkernel's bls layout: the kernels and their entries on the ESP ({esp}/{want}/) came back as they were; dracut remakes each initramfs there"));
         }
         out
+    }
+
+    /// `layout=uki` with the prebuilt `generic-uki` (D7).
+    fn gentoo_generic_uki(&mut self, t: &str) -> Vec<Cmd> {
+        let generator = self.layout.str_at(&["boot", "initramfs", "generator"]).unwrap_or("");
+        if generator != "none" {
+            self.problems.push(format!("Gentoo: installkernel's uki layout with initrd_generator={generator}: a UKI made on the machine is host-only, and bko-holt load keeps only the dist-kernel's prebuilt generic-uki"));
+            return Vec::new();
+        }
+        if self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) != Some(true) {
+            self.problems.push("Gentoo: installkernel's uki layout, but no distribution kernel is built with USE=generic-uki: bko-holt load keeps only the prebuilt generic UKI".into());
+            return Vec::new();
+        }
+        let mut args: Vec<String> = Vec::new();
+        let mut names = Vec::new();
+        for e in self.layout.arr(&["boot", "esps"]).to_vec() {
+            let Some(m) = s(&e, "mounted_at") else { continue };
+            let m = m.trim_end_matches('/').to_string();
+            for f in e.at(&["contents", "files"]).and_then(Value::as_array).cloned().unwrap_or_default() {
+                let Some(p) = s(&f, "path") else { continue };
+                let l = p.to_ascii_lowercase();
+                let Some(name) = l.strip_prefix("efi/linux/") else { continue };
+                if name.contains('/') || !name.ends_with(".efi") || !plain(&format!("/{p}")) {
+                    continue;
+                }
+                let Some(size) = f.get("size").and_then(Value::as_u64) else { continue };
+                names.push(format!("{m}/{p}"));
+                args.push(format!("{t}{m}/{p}"));
+                args.push(size.to_string());
+            }
+        }
+        if names.is_empty() {
+            self.problems.push("Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's EFI/Linux".into());
+            return Vec::new();
+        }
+        self.notes.push(format!("Gentoo: the prebuilt generic UKIs ({}) came back with the ESP as they were; nothing is remade, and systemd-boot finds them in EFI/Linux", names.join(", ")));
+        let mut argv: Vec<&str> = vec!["sh", "-c", UKI_SIZES, "sh"];
+        argv.extend(args.iter().map(String::as_str));
+        vec![Cmd::new(&argv).why("the restored generic UKIs, each with the dump's size")]
     }
 }

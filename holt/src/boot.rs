@@ -1834,7 +1834,8 @@ pub(crate) fn boot_json(
     }
     let is_ostree = ostree.is_some();
     // Gentoo's: on Gentoo only, so no other system's dump changes; its
-    // bls (boot/gentoo_bls.rs, GF5) only where there is one.
+    // bls and generic_uki (boot/gentoo_bls.rs, GF5 and GF8) only where
+    // there is one.
     let gentoo = (is_gentoo(sys) && !is_ostree).then(|| {
         let mut g = gentoo_json(sys, packages);
         if let Value::Obj(go) = &mut g {
@@ -1844,6 +1845,9 @@ pub(crate) fn boot_json(
                 .and_then(|(at, sd)| gentoo_bls::bls_json(sys, at, sd))
             {
                 go.push(("bls".into(), b));
+            }
+            if gentoo_bls::generic_uki(sys) {
+                go.push(("generic_uki".into(), Value::from(true)));
             }
         }
         g

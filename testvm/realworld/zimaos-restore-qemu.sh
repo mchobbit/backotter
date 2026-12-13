@@ -4,8 +4,11 @@
 # zimaos-bootstrap-qemu.sh and booted twice is backed up and restored onto a
 # second blank NVMe disk twice, once offline (dump --disk from the rescue
 # stick: p1-p7 raw) and once live (dump on the running ZimaOS: p1-p6 raw, p7
-# and p8 as files); each restored disk then boots alone from NVRAM.  NOT YET
-# RUN.  On a KVM host, through QEMU's user network, as an ordinary user:
+# and p8 as files); each restored disk then boots alone from NVRAM.  First
+# run 2026-12-12 (chopin): bootstrap and offline PASS; live stopped, as
+# ZimaOS's kernel has no XFS (docs/design/zimaos.md, "Restore rehearsal"),
+# so BackShot1 backs ZimaOS up offline only and live runs only when named.
+# On a KVM host, through QEMU's user network, as an ordinary user:
 #
 #   zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]
 #
@@ -65,7 +68,8 @@
 # DISK_DIR's) has less free than its phases' share; the files a phase
 # replaces count as free.
 #
-# The phases (PHASES, default "bootstrap offline live"; a later phase reads
+# The phases (PHASES, default "bootstrap offline"; live only when named:
+# PHASES="bootstrap offline live", or "live" alone; a later phase reads
 # the earlier ones' records and disks in WORK_DIR, so a run can go on from
 # where one stopped):
 #
@@ -159,7 +163,7 @@ IMAGE=${2:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 HOLT=${3:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 W=${4:?usage: zimaos-restore-qemu.sh TEST_IMG IMAGE HOLT WORK_DIR [PORT]}
 PORT=${5:-2973}
-PHASES=${PHASES:-bootstrap offline live}
+PHASES=${PHASES:-bootstrap offline}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TESTVM=$(dirname "$HERE")
 FSMETA=$TESTVM/compare/fsmeta.py

@@ -5,7 +5,8 @@
 #   backshot1 stage TOOLS_DIR     put the scripts, tools and keys on the backup drive
 #   backshot1 stage --rescue TOOLS_DIR
 #                                 FreeBSD lane: the same, through the stick, before
-#                                 any install exists
+#                                 any install exists; Linux: through the stick too
+#                                 (ZimaOS, which can't mount the drive)
 #   backshot1 tools [--rebuild | --from DIR]
 #                                 FreeBSD lane, on the installed system: build the
 #                                 stick's tool root (bash, python3) on the drive
@@ -51,6 +52,18 @@
 #                                 COUNT rounds of to-stick, plan, phase2, reboot,
 #                                 wait-host, verify: WIPES the internal disk each
 #                                 round; stops at the first failure
+#
+# ZimaOS, offline only (README.md, "ZimaOS"; bs1-zimaos):
+#
+#   backshot1 phase1-offline      ZimaOS's live gate, to-stick --no-drive, the
+#                                 backup on the stick, then ZimaOS again; RUN=...
+#   backshot1 verify-disk NAME    on the stick, after phase2: the restored disk
+#   backshot1 boot-check NAME     on the restored ZimaOS: its boot (the run from
+#                                 $STATE, as verify-disk kept it)
+#   backshot1 cycle-offline NAME COUNT --erase-serial SERIAL
+#                                 COUNT rounds of to-stick --no-drive, plan,
+#                                 phase2, verify-disk, reboot, wait-host,
+#                                 boot-check: WIPES the internal disk each round
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
@@ -260,7 +273,7 @@ stage_tree() {
     local tools=$1 t=$2
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
-    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
+    cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,zimaos,tools,tools-check} "$here/../../ostree_paths.py" "$t/"
     cp "$conf" "$t/bs1.conf"
     cp "$tools/bko-holt" "$tools/rustic-bko" "$t/bin/"
     cp "$KEYS/id_ed25519.pub" "$t/keys/authorized_keys"
@@ -297,19 +310,124 @@ tar_tree() {
 }
 rescue_up() { "$0" find-rescue </dev/null; }
 
+# push_run SCRIPT ARGS...: for a machine whose drive can't be mounted (ZimaOS:
+# no XFS) or isn't plugged in.  This checkout's SCRIPT, with bs1-common, each
+# of PUSH_ALSO (scripts of this directory), the conf as bs1.conf, the
+# controller's public keys (as stage puts them in backshot1/keys/) and each
+# file of PUSH_IN (in in/), goes over SSH into a directory of its own under
+# /run (else /tmp) on $HOST; SCRIPT runs there as root, by bash, with ARGS
+# (plain words) and no stdin, and the directory is removed.  Returns
+# SCRIPT's exit status; dies if the copy can't be made.  Linux only.
+PUSH_ALSO=() PUSH_IN=() PUSH_LT=''
+push_run() {
+    local script=$1 k t a='' rc=0
+    shift
+    [[ -z $BSD ]] || die "push_run is the Linux lane's"
+    for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
+    for k in "$@"; do
+        [[ $k =~ ^[A-Za-z0-9._/=:-]+$ ]] || die "push_run: \"$k\" isn't a plain word"
+        a+=" $k"
+    done
+    PUSH_LT=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX")
+    trap 'rm -rf "$PUSH_LT"' EXIT
+    mkdir "$PUSH_LT/keys"
+    cp "$here/bs1-common" "$here/$script" "$PUSH_LT/"
+    for k in ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do cp "$here/$k" "$PUSH_LT/"; done
+    cp "$conf" "$PUSH_LT/bs1.conf"
+    cp "$KEYS/id_ed25519.pub" "$PUSH_LT/keys/authorized_keys"
+    cp "$KEYS/ssh_host_ed25519_key.pub" "$PUSH_LT/keys/"
+    if [[ ${#PUSH_IN[@]} -gt 0 ]]; then mkdir "$PUSH_LT/in"; cp "${PUSH_IN[@]}" "$PUSH_LT/in/"; fi
+    # shellcheck disable=SC2016  # expanded on the machine
+    t=$(on_host 'mktemp -d /run/bs1-nodrive.XXXXXX 2>/dev/null || mktemp -d /tmp/bs1-nodrive.XXXXXX' </dev/null) ||
+        die "can't make a directory on $HOST for the scripts"
+    [[ $t =~ ^/(run|tmp)/bs1-nodrive\.[A-Za-z0-9]+$ ]] || die "mktemp on $HOST said \"$t\""
+    # shellcheck disable=SC2046  # in/ only when there is one
+    scp -qr "${OPTS[@]}" "$PUSH_LT"/bs1-* "$PUSH_LT/bs1.conf" "$PUSH_LT/keys" $([[ ! -d $PUSH_LT/in ]] || echo "$PUSH_LT/in") "root@$HOST:$t/" || {
+        on_host "rm -rf '$t'" </dev/null || true
+        die "can't copy the scripts to $HOST:$t"
+    }
+    on_host "chmod 700 '$t'; bash '$t/$script'$a; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null || rc=$?
+    rm -rf "$PUSH_LT"
+    return "$rc"
+}
+# The ZimaOS words (bs1-zimaos): the Linux lane's.
+zimaos_lane() { [[ -z $BSD ]] || die "$1 is the Linux lane's (ZimaOS), not the FreeBSD lane's"; }
+# on_stick_drive SCRIPT ARGS...: the drive's SCRIPT, as root on the stick,
+# stdin passed on (run_on_drive asks the installed system first, which
+# would read it).
+on_stick_drive() {
+    local script=$1
+    shift
+    on_rescue "sudo -n bash -c '$DRIVE; $STAGED; exec bash \"\$d/backshot1/$script\" $*'"
+}
+# $STATE/zimaos: live.txt (phase1-offline's live record); runs/RUN/
+# (zimaos.txt and live.txt, the run's baseline, and entry and attempt, as
+# verify-disk saw them: boot-check's input); pending/RUN/ATTEMPT/ (a boot
+# check's log and RESULT, for the drive's attempt dir at the next stick step).
+ZSTATE=$STATE/zimaos
+# zimaos_state_run NAME: the run NAME means among those verify-disk kept in
+# ZSTATE (a whole run's name, or its distro's newest), or an error.
+zimaos_state_run() {
+    local r last=''
+    [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || { echo "backshot1: \"$1\" isn't a run's name" >&2; return 1; }
+    if [[ -d $ZSTATE/runs/$1 ]]; then echo "$1"; return 0; fi
+    for r in "$ZSTATE"/runs/*/; do
+        r=${r%/}
+        r=${r##*/}
+        [[ ${r%-????????-??????} == "$1" || ${r%-????????-??????} == "$1"-* ]] && last=$r
+    done
+    [[ -n $last ]] || { echo "backshot1: no run matching \"$1\" in $ZSTATE/runs: verify-disk keeps one there, on the stick" >&2; return 1; }
+    echo "$last"
+}
+# zimaos_flush: each boot check waiting in ZSTATE/pending onto the drive,
+# into its run's attempt dir, on the stick; one whose dir isn't there stays.
+zimaos_flush() {
+    local p run att f ok
+    for p in "$ZSTATE"/pending/*/*/; do
+        [[ -d $p ]] || continue
+        p=${p%/}
+        att=${p##*/}
+        run=${p%/*}
+        run=${run##*/}
+        ok=1
+        for f in "$p"/*; do
+            [[ -f $f ]] || continue
+            on_rescue "sudo -n sh -c '$DRIVE; a=\"\$d/backshot1/runs/$run/restores/$att\"; [ -d \"\$a\" ] || { echo \"backshot1: no \$a on the drive\" >&2; exit 3; }; cat >\"\$a/${f##*/}\"'" <"$f" || { ok=; break; }
+        done
+        if [[ -n $ok ]]; then
+            echo "backshot1: the boot check of $run's restore $att is on the drive now"
+            rm -rf "$p"
+            rmdir "${p%/*}" 2>/dev/null || true
+        else
+            echo "backshot1: the boot check of $run's restore $att stays in $p (not copied to the drive)" >&2
+        fi
+    done
+}
+# efi_entry_count: the firmware's Boot#### entries, counted in efivarfs on
+# the installed system (cycle's way).
+efi_entry_count() {
+    # shellcheck disable=SC2016  # expanded on the machine
+    on_host 'v=/sys/firmware/efi/efivars; findmnt -rn $v >/dev/null || mount -t efivarfs efivarfs $v || exit 1
+        l=$(ls $v) || exit 1; echo "$l" | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c" || true' </dev/null
+}
+
 case ${1:-} in
 stage)
     if [[ ${2:-} == --rescue ]]; then
         # FreeBSD: no installed system yet, so through the stick, as root by
-        # mdo, behind the guard (D3).
-        [[ -n $BSD ]] || die "stage --rescue is the FreeBSD lane's (BS1_CONF=thinkpad-bsd.conf)"
+        # mdo, behind the guard (D3).  Linux: ZimaOS can't mount the drive
+        # (no XFS), so through the stick too, as root by sudo -n.
         tools=${3:?usage: backshot1 stage --rescue TOOLS_DIR}
         for b in bko-holt rustic-bko; do [[ -x $tools/$b ]] || die "no $tools/$b"; done
-        lane rescue guard --lane </dev/null || die "the guard refused: nothing staged"
+        root="sudo -n"
+        if [[ -n $BSD ]]; then
+            lane rescue guard --lane </dev/null || die "the guard refused: nothing staged"
+            root=mdo
+        fi
         t=$(mktemp -d "${TMPDIR:-/tmp}/bs1-stage.XXXXXX")
         trap 'rm -rf "$t"' EXIT
         stage_tree "$tools" "$t"
-        tar_tree "$t" | on_rescue "mdo sh -c '$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la'" ||
+        tar_tree "$t" | on_rescue "$root sh -c '$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la'" ||
             die "staging through the stick failed"
         exit 0
     fi
@@ -332,7 +450,7 @@ stage)
     fi
     d=$(on_host "$DRIVE; echo \"\$d\"")
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
-    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
+    scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,zimaos} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
@@ -399,23 +517,8 @@ to-stick)
         [[ -z $BSD ]] || die "to-stick --no-drive is the Linux lane's: the FreeBSD lane's guard (bs1-lane) needs the drive"
         for k in id_ed25519.pub ssh_host_ed25519_key.pub; do [[ -s $KEYS/$k ]] || die "no $KEYS/$k: run make-keys"; done
         net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
-        lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX")
-        trap 'rm -rf "$lt"' EXIT
-        mkdir "$lt/keys"
-        cp "$here/bs1-common" "$here/bs1-to-stick" "$here/bs1-efi" "$lt/"
-        cp "$conf" "$lt/bs1.conf"
-        cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys"
-        cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/"
-        # shellcheck disable=SC2016  # expanded on the machine
-        t=$(on_host 'mktemp -d /run/bs1-nodrive.XXXXXX 2>/dev/null || mktemp -d /tmp/bs1-nodrive.XXXXXX' </dev/null) ||
-            die "can't make a directory on $HOST for the scripts"
-        [[ $t =~ ^/(run|tmp)/bs1-nodrive\.[A-Za-z0-9]+$ ]] || die "mktemp on $HOST said \"$t\""
-        scp -qr "${OPTS[@]}" "$lt"/bs1-* "$lt/bs1.conf" "$lt/keys" "root@$HOST:$t/" || {
-            on_host "rm -rf '$t'" </dev/null || true
-            die "can't copy the scripts to $HOST:$t"
-        }
-        on_host "chmod 700 '$t'; bash '$t/bs1-to-stick'; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null ||
-            die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
+        PUSH_ALSO=(bs1-efi)
+        push_run bs1-to-stick || die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
         sleep 30
         wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
         exit 0
@@ -645,8 +748,146 @@ reboot-other)
              sync; "$r" --reboot-other' </dev/null || true
     "$0" wait-host
     ;;
+phase1-offline)
+    # ZimaOS (docs/design/zimaos.md, "BackShot1, offline only"): it can't
+    # mount the drive, so its gate runs pushed (bs1-zimaos live), and the
+    # backup on the stick, from the drive (bs1-zimaos backup, the record on
+    # stdin), which leaves BootNext on ZimaOS's own entry.
+    [[ $# -le 1 ]] || die "usage: backshot1 phase1-offline"
+    zimaos_lane phase1-offline
+    host_up || die "ZimaOS ($HOST) doesn't answer: phase1-offline starts from it"
+    mkdir -p "$ZSTATE"
+    echo "--- the live gate: bs1-zimaos live, on $HOST"
+    rc=0
+    push_run bs1-zimaos live | tee "$ZSTATE/live.new" || rc=$?
+    [[ $rc -eq 0 ]] || die "bs1-zimaos live stopped (above): nothing changed"
+    mv "$ZSTATE/live.new" "$ZSTATE/live.txt"
+    echo "--- to the stick"
+    "$0" to-stick --no-drive </dev/null || die "to-stick --no-drive failed (above)"
+    zimaos_flush
+    echo "--- the backup: bs1-zimaos backup, on the stick"
+    rc=0
+    on_stick_drive bs1-zimaos backup <"$ZSTATE/live.txt" | tee "$ZSTATE/backup.out" || rc=$?
+    [[ $rc -eq 0 ]] || die "bs1-zimaos backup stopped (above); the stick is still up"
+    run=$(sed -n 's/^RUN=//p' "$ZSTATE/backup.out" | tail -n 1)
+    [[ -n $run ]] || die "bs1-zimaos backup printed no RUN="
+    echo "--- back to ZimaOS (BootNext)"
+    "$0" reboot </dev/null
+    "$0" wait-host </dev/null || die "the backup $run passed, but ZimaOS didn't come back (above)"
+    echo "RUN=$run"
+    ;;
+verify-disk)
+    # On the stick, after phase2, before the restored ZimaOS's first boot.
+    zimaos_lane verify-disk
+    run=$(resolve_run "${2:?usage: backshot1 verify-disk NAME}")
+    [[ $run =~ ^[A-Za-z0-9._-]+$ ]] || die "bs1-list said \"$run\""
+    echo "backup: $run"
+    zimaos_flush
+    z=$ZSTATE/runs/$run
+    mkdir -p "$z"
+    rm -f "$z/entry" "$z/attempt"
+    rc=0
+    on_stick_drive bs1-zimaos verify-disk "$run" </dev/null | tee "$z/verify-disk.out" || rc=$?
+    [[ $rc -eq 0 ]] || die "verify-disk: the restored disk isn't the backup's (above)"
+    entry=$(sed -n 's/^ENTRY=//p' "$z/verify-disk.out" | tail -n 1)
+    attempt=$(sed -n 's/^ATTEMPT=//p' "$z/verify-disk.out" | tail -n 1)
+    [[ $entry =~ ^[0-9A-Fa-f]{4}$ && $attempt =~ ^[A-Za-z0-9._-]+$ ]] || die "bs1-zimaos verify-disk printed no ENTRY= and ATTEMPT="
+    # The run's baseline, for boot-check on ZimaOS, which can't read the drive.
+    for f in zimaos.txt live.txt; do
+        if ! on_rescue "sudo -n sh -c '$DRIVE; cat \"\$d/backshot1/runs/$run/baseline/$f\"'" </dev/null >"$z/$f.new" || [[ ! -s $z/$f.new ]]; then
+            die "can't read $run's baseline/$f from the drive"
+        fi
+        mv "$z/$f.new" "$z/$f"
+    done
+    echo "$entry" >"$z/entry"
+    echo "$attempt" >"$z/attempt"
+    echo "kept for boot-check: $z"
+    ;;
+boot-check)
+    # On the restored ZimaOS: the run from $STATE, as verify-disk kept it;
+    # the log and RESULT wait in $STATE for the next stick step (zimaos_flush).
+    zimaos_lane boot-check
+    run=$(zimaos_state_run "${2:?usage: backshot1 boot-check NAME}") || exit 1
+    z=$ZSTATE/runs/$run
+    for f in zimaos.txt live.txt entry attempt; do
+        [[ -s $z/$f ]] || die "no $z/$f: run verify-disk $run on the stick first"
+    done
+    attempt=$(cat "$z/attempt")
+    echo "backup: $run, restore $attempt"
+    host_up || die "the restored ZimaOS ($HOST) doesn't answer"
+    p=$ZSTATE/pending/$run/$attempt
+    mkdir -p "$p"
+    log=$p/boot-check-$(date -u +%Y%m%d-%H%M%S).log
+    PUSH_IN=("$z/zimaos.txt" "$z/live.txt" "$z/entry")
+    rc=0
+    push_run bs1-zimaos boot-check | tee "$log" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo PASS >"$p/RESULT"
+    else
+        r=$(sed -n 's/^.*BOOT: FAIL: //p' "$log" | tail -n 1)
+        echo "FAIL: ${r:-boot-check stopped (exit $rc)}" >"$p/RESULT"
+    fi
+    echo "the boot check's log and RESULT wait in $p, for the drive at the next stick step"
+    exit "$rc"
+    ;;
+cycle-offline)
+    usage="usage: backshot1 cycle-offline NAME COUNT --erase-serial SERIAL"
+    zimaos_lane cycle-offline
+    name=${2:?$usage}
+    count=${3:?$usage}
+    shift 3
+    erase=''
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --erase-serial) erase=${2:-}; shift 2 || die "$usage" ;;
+            *) die "$usage" ;;
+        esac
+    done
+    [[ $erase == "$INTERNAL_SERIAL" ]] || die "cycle-offline wipes the internal disk each round: name it, --erase-serial $INTERNAL_SERIAL"
+    [[ $count =~ ^[1-9][0-9]*$ ]] || die "COUNT must be a positive integer, not \"$count\""
+    host_up || die "ZimaOS ($HOST) doesn't answer: the cycle starts from it"
+    run='' first=''
+    for ((i = 1; i <= count; i++)); do
+        echo "=== round $i of $count: ${run:-$name}"
+        start=$(date +%s)
+        echo "--- round $i: to-stick --no-drive"
+        "$0" to-stick --no-drive </dev/null || die "round $i of $count failed at to-stick"
+        if [[ -z $run ]]; then
+            # The drive is readable only now, from the stick.
+            run=$(resolve_run "$name")
+            info=$(on_rescue "sudo -n bash -s" <<EOF
+$DRIVE
+r="\$d/backshot1/runs/$run"
+if [ -s "\$r/baseline/zimaos.txt" ]; then echo "zimaos yes"; fi
+python3 -B -c 'import json, sys; d = json.load(open(sys.argv[1])); print("offline", ((d.get("boot") or {}).get("zimaos") or {}).get("live") is False); print("firmware", (d.get("firmware") or {}).get("mode"))' "\$r/layout.json"
+EOF
+            ) || die "can't read $run's baseline and layout"
+            if ! grep -q '^zimaos yes' <<<"$info" || ! grep -q '^offline True' <<<"$info"; then
+                die "$run isn't an offline ZimaOS backup (bs1-zimaos backup's): cycle-offline restores only those"
+            fi
+            [[ $(awk '$1 == "firmware" { print $2 }' <<<"$info") == uefi ]] || die "$run is of a system not booted by UEFI"
+        fi
+        for step in plan phase2 verify-disk reboot wait-host boot-check; do
+            case $step in
+                plan|phase2|verify-disk|boot-check) args=("$run") ;;
+                *) args=() ;;
+            esac
+            echo "--- round $i: $step"
+            "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
+        done
+        echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"
+        # As cycle's: the restore's boot stage deletes the old ZimaOS entries
+        # before it makes one, so the count should hold steady.
+        n=$(efi_entry_count) || die "can't count the firmware's boot entries after round $i"
+        first=${first:-$n}
+        echo "=== round $i of $count: $n firmware boot entries (round 1: $first)"
+        (( n - first <= ${BS1_ENTRY_GROWTH:-8} )) ||
+            die "the firmware has $(( n - first )) more boot entries than after round 1 (BS1_ENTRY_GROWTH ${BS1_ENTRY_GROWTH:-8}): delete the copies (efibootmgr -b XXXX -B) and carry on with a new cycle"
+    done
+    echo "=== $count of $count rounds passed: $run (the last boot check reaches the drive at the next stick step)"
+    ;;
 *)
-    sed -n '2,58p' "$0"
+    sed -n '2,71p' "$0"
     exit 2
     ;;
 esac

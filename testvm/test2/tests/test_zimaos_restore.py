@@ -113,12 +113,15 @@ class Script(unittest.TestCase):
         self.assertIn("--reserve 8 10", BOOTSTRAP.read_text().split("\nset -euo pipefail\n", 1)[0])
         self.assertIn("WEAR_TAG=zimaos:", head)
         self.assertIn("PORT defaults to 2973", head)
-        self.assertIn("NOT YET\n# RUN.", head)
+        self.assertNotIn("NOT YET", head)
+        self.assertIn("First\n# run 2026-12-12 (chopin)", head)
 
     def test_constants(self):
         self.assertIn("PORT=${5:-2973}", QTEXT)
         self.assertIn("SERIAL=BKOZIMATEST TSERIAL=BKOZIMARESTORE SIZE=32G", QTEXT)
-        self.assertIn("PHASES=${PHASES:-bootstrap offline live}", QTEXT)
+        # live only when named (ZimaOS's kernel has no XFS: BackShot1 is offline only).
+        self.assertIn("PHASES=${PHASES:-bootstrap offline}", QTEXT)
+        self.assertIn('PHASES, default "bootstrap offline"; live only when named', QTEXT)
         # The bootstrap's own serial and host key alias: one machine.
         b = BOOTSTRAP.read_text()
         self.assertIn("SERIAL=BKOZIMATEST", b)

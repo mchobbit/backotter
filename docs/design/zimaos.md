@@ -376,9 +376,11 @@ fsmeta/judge comparison):
    `.etc-state` exist. Refused: a layout other than the installer's eight;
    p1 mounted read-write; p2-p6 mounted read-write (a read-only mount is
    fine: `/` is the booted slot's squashfs, and zimaos-etc-overlay mounts
-   the other slot's read-only). A disk is ZimaOS's by the fixed PARTUUIDs
-   only; a casaos-* GPT name with PARTUUIDs of its own is just another
-   disk. The osrel row
+   the other slot's read-only); offline, a `dump --disk` given another
+   disk beside ZimaOS's (`other_disk`: it would be left out of the backup
+   without a word; dump the ZimaOS disk alone). A disk is ZimaOS's by the
+   fixed PARTUUIDs only; a casaos-* GPT name with PARTUUIDs of its own is
+   just another disk. The osrel row
    `("zimaos", "1", "ZimaOS 1.8")`, with a `check_supported` clause for
    1.8.x only.
 2. p1-p6 raw, by name and fixed GUID, through `rawpart::mark_with` and a

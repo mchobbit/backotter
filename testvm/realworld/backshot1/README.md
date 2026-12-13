@@ -1718,6 +1718,105 @@ only Puppy's own churn:
   its removals out of the diff's count too);
 - load's log at `/initrd/mnt/dev_save/bko-holt`.
 
+## ZimaOS: offline only, from the stick
+
+ZimaOS 1.8 (docs/design/zimaos.md; `zimaos-bootstrap.sh` installs it) is an
+A/B system. GRUB and grubenv are on p1, slot A's kernel and squashfs on p2
+and p3, and slot B on p4 and p5. The `/etc` overlay's upper is on p7 and
+the data on p8 (`/DATA`). Its kernel has no XFS, so it can't mount the
+drive. So the backup is taken offline, from the stick (`bko-holt dump
+--disk`: p1-p7 raw, p8 as files), and nothing runs from the drive on
+ZimaOS. What runs there is pushed into `/run` over SSH and removed after
+(`push_run`, as `to-stick --no-drive` does). `bs1-zimaos` has the four
+words, and the driver has words of its own for them. `cycle`, `phase1` and
+`verify` aren't for ZimaOS.
+
+**Staging.** ZimaOS can't stage the drive either. `backshot1 stage
+--rescue TOOLS_DIR` stages it through the stick (`sudo -n`), as the FreeBSD
+lane does.
+
+**Phase 1.** `backshot1 phase1-offline`, from ZimaOS:
+
+1. `bs1-zimaos live`, pushed: the gate. It stops unless all of these hold:
+   - os-release says zimaos 1.8.x, and the host name is `SOURCE_HOST`;
+   - slot A booted, and this boot's mark-good is done (`A_OK=1`,
+     `A_TRY=0`; it waits up to 10 min, `BS1_ZIMAOS_WAIT`);
+   - rauc is idle, no other slot is pending (grubenv's `ORDER` starts with
+     A), and `/DATA/.ota/offline` is empty;
+   - the controller's key is in `/DATA/.ssh/authorized_keys`, and the
+     seed's three `sshd_config` lines are each keyword's first.
+
+   Nothing is masked or stopped: a busy or pending updater is refused
+   instead. Its record (the `LIVE` lines: the command line, grubenv's keys,
+   BootCurrent, sshd, the failed units, `rauc status`) is kept in
+   `$STATE/zimaos/live.txt`.
+2. `to-stick --no-drive`.
+3. `bs1-zimaos backup` on the stick, from the drive, the record on stdin.
+   It refuses a record older than 2 h (`BS1_ZIMAOS_LIVE_AGE`). Then it
+   refuses any refusal of `dump --disk`, a dump that names the drive,
+   grubenv keys other than the record's (`A_TRY` not 0: ZimaOS booted
+   since), a fallback or rescue next boot, and any layout but p1-p7 raw and
+   p8 at `/var/lib/casaos_data`. The run is `zimaos-1.8.1-STAMP`.
+   - The tree is a private tmpfs with p8 read-only (`bko-holt ro-mount`).
+     p7 is mounted aside for the record only.
+   - The baseline: `live.txt`, `manifest.tsv` (of the tree), `zimaos.txt`,
+     `efibootmgr.txt`, `lsblk.txt`, `sfdisk.txt`, `packages.txt`
+     (os-release and `rauc status`) and `unlock.txt` (`none`).
+     `zimaos.txt` has the GPT's eight entries, p1's FAT serial and label,
+     grubenv's keys, p1-p7's SHA-256s from the dump, `.etc-state`'s
+     generations, upper_etc's host name and the hostname helper's runs.
+   - p1-p7 are staged on the drive (`rawpart_stage`, each against its
+     dump's SHA-256) and backed up with the tree; `check --read-data`
+     passes, and `PHASE1_OK` is written.
+   - BootNext is then ZimaOS's own entry. Nothing on the internal disk is
+     written. `bs1-zimaos backup --preflight` stops after the dump's checks.
+4. `reboot` and `wait-host`: back in ZimaOS. It prints `RUN=`.
+
+**The restore and its checks.** From the stick, `plan NAME` and `phase2
+NAME`, as for any run. bs1-restore is unchanged: load writes p1-p7 back
+byte for byte, makes p8 and restores its files, and makes the ZimaOS
+entry, which BootNext names. Then, before the restored disk's first boot:
+
+    backshot1 verify-disk NAME
+
+holds the disk to the baseline exactly:
+- p1-p7 byte for byte (SHA-256), the GPT's entries, p1's FAT serial and
+  label, and grubenv's keys;
+- p8 read-only, its manifest the baseline's row for row (only
+  `.bko-holt/`, load's log, may be added);
+- BootNext, ZimaOS's entry for p1.
+
+Its log is the attempt's `verify-disk.log`. It keeps the run's
+`zimaos.txt` and `live.txt`, the entry and the attempt in
+`$STATE/zimaos/runs/RUN/`. Then `reboot` and `wait-host`, and on the
+restored ZimaOS:
+
+    backshot1 boot-check NAME
+
+pushes `bs1-zimaos boot-check` with those files. It checks:
+- slot A, and no first boot (no `systemd.condition-first-boot`,
+  casaos-first-boot's condition false, the hostname helper not run again);
+- the host name, sshd enabled and active, and MACHINE_ID;
+- slot A marked good within 10 min, `B_OK`, and BootCurrent the entry;
+- `.etc-state`'s generations unchanged (no `/etc` rebuild), no new failed
+  unit, and `rauc status` as in the record.
+
+It prints `BOOT: PASS` or `BOOT: FAIL`. ZimaOS can't write the drive, so
+its log and `RESULT` wait in `$STATE/zimaos/pending/RUN/ATTEMPT/`. They go
+into the drive's attempt dir at the next stick step (`phase1-offline`,
+`verify-disk`).
+
+**Hands-free.** With the stick and the drive plugged in and ZimaOS up:
+
+    backshot1 cycle-offline NAME COUNT --erase-serial SERIAL
+
+does COUNT rounds of `to-stick --no-drive`, `plan`, `phase2`,
+`verify-disk`, `reboot`, `wait-host` and `boot-check`. Each round restores
+the same run, normally the one `phase1-offline` just took. It counts the
+firmware's entries after each round, as `cycle` does. It reads the drive
+only from the stick, so it checks the run (an offline ZimaOS backup, UEFI)
+after the first `to-stick`. The reboots are BootNext's.
+
 ## Keeping a library of backups
 
 Each backup is a run of its own, named after the distro and the time:

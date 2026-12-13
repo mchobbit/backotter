@@ -81,6 +81,11 @@ own first boot (and an attended run's restored boots) on the serial console
 the initramfs (gentoo-systemd, chimera-uefi), so it asks like the Thinkpad.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
+Family U (KDE Linux's global addon: kdelinux-bootstrap-qemu.sh, with
+--luks-typed --luks-monitor) goes through (a)-(d) as the others; a second
+bs1-adopt finds the addon with its command line already.  An attended
+run's restored sysupdate boots (the other version by set-oneshot, then the
+default) are each a new QEMU that types the passphrase.
 
 --nic-slot2 puts the network card in PCI slot 2, ahead of the USB controller,
 where vm-run puts it (enp0s2, not enp0s4), for a guest whose firewall names
@@ -173,6 +178,10 @@ PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE -
 EASYOS_PROBE = r"""grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS && echo easyos-system"""
 EASYOS_ROOT = (r"""if grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS; then """
                r"""r=/mnt/$(sed -n "s/^WKG_DEV=[\"']\{0,1\}\([^\"'; ]*\).*/\1/p" /etc/rc.d/PUPSTATE | tail -n 1); fi; """)
+# A systemd-sysupdate image (GNOME OS, KDE Linux) with no avahi-daemon,
+# which bs1-adopt can't install there: prints no-avahi.
+NO_AVAHI_PROBE = ("ls /usr/lib/sysupdate.d/*.transfer >/dev/null 2>&1 && ! command -v avahi-daemon >/dev/null && "
+                  "! test -x /usr/sbin/avahi-daemon && echo no-avahi")
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).
@@ -258,6 +267,14 @@ DRIVE_FAMILIES = ("S", "D", "E", "B", "Z", "G", "P")
 # tree has each of its ABRoot targets.
 MAKE_DIRTY = os.path.join(HERE, "..", "..", "rolog", "make-dirty")
 ROLOG_AT = {"future": "part-future", "init": "boot/init"}
+# Family U (KDE Linux: kdelinux-bootstrap-qemu.sh) unlocks from the drive
+# too, by bs1-luks's global addon on the ESP, which is what a second
+# bs1-adopt must leave as it is; with no initramfs to remake, it says so
+# with U_UNCHANGED.
+DRIVE_FAMILIES += ("U",)
+U_ADDON = "/boot/loader/addons/bs1-luks.addon.efi"
+LUKS_FILES = LUKS_FILES.replace(" -type f ", f" {U_ADDON} -type f ", 1)
+U_UNCHANGED = "has the command line already"
 # In the running guest, a line per filesystem UUID: "STATE UUID DEVICE
 # MOUNTED-AT LOG SHA256", the sha256 over the whole device, as make-dirty's.
 ROLOG_STATE = r'''for u in %s; do
@@ -638,30 +655,38 @@ def steamos_boots(root, vm, run, restores):
     return True
 
 
-def sysupdate_boots(root, vm, run, restores):
+def sysupdate_boots(root, vm, run, restores, fresh=None):
     """The restored sysupdate image's other /usr slot booted once, by
     `bootctl set-oneshot` of its UKI (the baseline's other uki line), then
     its default again by a plain reboot (the one-shot is spent), each
     checked by bs1-verify --boot against the baseline's sysupdate.txt.
-    False if the guest stopped answering."""
+    FRESH(vm, command, name) -> (vm, up), for a restored system whose
+    passphrase is typed (an attended run: KDE Linux's when family U can't
+    be had): COMMAND, its reboot a power-off, and a new QEMU NAME that
+    types it, since nobody types at a reboot inside the same QEMU (the
+    one-shot is an EFI variable: the NVRAM file keeps it).  (vm, False if
+    the guest stopped answering)."""
     drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     rec = f"/mnt/bs1-backup/backshot1/runs/{run}/baseline/sysupdate.txt"
     _, out = root.run(f"awk '$1 == \"uki\" && / selected=no/ {{ for (i = 3; i <= NF; i++) if ($i ~ /^base=/) print substr($i, 6) }}' {rec}", 60)
     other = [x for x in out.split() if x.endswith(".efi")]
     check(len(other) == 1, f"the baseline names one other slot's UKI: {other}")
     if len(other) != 1:
-        return True
+        return vm, True
     for which, said, cmd in (("other", f"the restored other slot ({other[0]}, by bootctl set-oneshot)", f"bootctl set-oneshot {other[0]} && {REBOOT}"),
                              ("default", "then the restored default slot", REBOOT)):
         root.run("umount /mnt/bs1-backup", 60)
-        up = root.reboot(vm.proc, command=cmd)
+        if fresh:
+            vm, up = fresh(vm, cmd.replace(REBOOT, POWEROFF), f"restored-{which}")
+        else:
+            up = root.reboot(vm.proc, command=cmd)
         check(up, f"{said} boots and answers")
         if not up:
-            return False
+            return vm, False
         rc, out = root.show(f"{drive} && bash /mnt/bs1-backup/backshot1/bs1-verify --boot {run}"
                             + (f"; cat $(ls -d {restores}/*[0-9] | tail -n 1)/BOOTS" if which == "default" else ""))
         check(rc == 0 and f"BOOT: {which}: PASS" in out, f"bs1-verify --boot: {said} is the source's")
-    return True
+    return vm, True
 
 
 def vm_run_options(guest_dir):
@@ -905,6 +930,15 @@ def main():
             return False
         return re.search(r"Please enter (recovery key|passphrase) for disk", t) is not None
 
+    def typed_boot(vm, command, name):
+        """COMMAND (which powers the restored system off), then NAME booted
+        anew from the disk and the drive, its passphrase typed: (vm, up)
+        (sysupdate_boots' FRESH)."""
+        root.run(command, 60)
+        vm.wait_off()
+        vm = boot(name, [internal_disk(internal, a.bios or by_firmware), usb_drive], True)
+        return vm, root.up(vm.proc)
+
     def abroot_boots(vm, disks, run, restores, typed):
         """The restored ABRoot system's other root, its master grub.cfg
         entry picked on GRUB's serial menu, then its default again, each
@@ -1020,7 +1054,8 @@ def main():
         _, sums = root.run(LUKS_FILES, 60)
         rc, out = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt", 3600)
         _, sums2 = root.run(LUKS_FILES, 60)
-        check(rc == 0 and "unchanged; the initramfs isn't remade" in out and sums == sums2, "a second bs1-adopt changes nothing and remakes nothing")
+        unchanged = "unchanged; the initramfs isn't remade" in out or (family == "U" and U_UNCHANGED in out)
+        check(rc == 0 and unchanged and sums == sums2, "a second bs1-adopt changes nothing and remakes nothing")
         if a.luks_off:
             rc, _ = root.show("sh /mnt/bs1-backup/backshot1/bs1-adopt --luks-off", 3600)
             _, now = root.run(LUKS_FILES, 60)
@@ -1075,8 +1110,14 @@ def main():
 
     _, easyos = root.run(EASYOS_PROBE, 30)
     easyos = "easyos-system" in easyos
+    # A sysupdate image with no avahi-daemon (bs1-adopt: "mDNS skipped"; KDE
+    # Linux's is unchecked): reached by its address, as EasyOS.
+    _, no_avahi = root.run(NO_AVAHI_PROBE, 30)
+    no_avahi = "no-avahi" in no_avahi
     if easyos:
         print("  (no mDNS: EasyOS has no avahi-daemon; BackShot1 reaches it by its address, BS1_HOST, as this run does by 127.0.0.1)", flush=True)
+    elif no_avahi:
+        print("  (no mDNS: this sysupdate image has no avahi-daemon; BackShot1 reaches it by its address, as this run does by 127.0.0.1)", flush=True)
     else:
         check(mdns_up(), "avahi-daemon is running")
     if fails:
@@ -1280,8 +1321,8 @@ def main():
         if up:
             check(host_key_is_pinned(), "the restored system presents the fixed host key")
             # Started by its boot this time, so it's enabled, not just running.
-            if easyos:
-                print("  (no mDNS on EasyOS: reached by its address, as the source was)", flush=True)
+            if easyos or no_avahi:
+                print("  (no mDNS here: reached by its address, as the source was)", flush=True)
             else:
                 check(mdns_up(), "avahi-daemon comes up at boot")
             rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
@@ -1307,7 +1348,7 @@ def main():
             if rc == 0 and steamos and attempt == a.restores:
                 up = steamos_boots(root, vm, run, restores)
             if rc == 0 and sysupdate and attempt == a.restores:
-                up = sysupdate_boots(root, vm, run, restores)
+                vm, up = sysupdate_boots(root, vm, run, restores, typed_boot if typed_restore else None)
             if up and attempt == a.restores:
                 _, out = root.run(f"ls -d {restores}/*[0-9] | wc -l; cat {restores}/*[0-9]/RESULT | grep -c PASS")
                 check(out.split() == [str(a.restores), str(a.restores)], f"each of the {a.restores} restores kept its own PASS")

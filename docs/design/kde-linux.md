@@ -595,23 +595,37 @@ The user's only console jobs: Secure Boot off in the firmware if it is on
 EFI variable; the stick itself boots either way), and booting the stick.
 Then all over SSH:
 
-1. The ISO, its `SHA256SUMS` and `.gpg` copied to
-   `/mnt/bs1-backup/iso/kdelinux/` on mybig512 (8.2 GB; *check* room).
+1. The pinned sysupdate set (`testvm/kdelinux/pins.sh`: V1's `.erofs` and
+   `.efi`, V2's three files, `SHA256SUMS` and `.gpg`) in
+   `/mnt/bs1-backup/iso/kdelinux/sysupdate/` on mybig512, or anywhere the
+   stick reads (*check* room: ~16 GB).
 2. `sudo bash /mnt/bs1-backup/backshot1/kdelinux/kdelinux-bootstrap.sh
-   --luks S7XMNF0Y787118 ISO KEYS_DIR thinkpad`: erases the disk with that
-   serial and runs `install.sh --luks` with BackShot1's
-   `keys/disk-passphrase` as the key file (no final newline, never
-   printed), then installs the fixed host key and `authorized_keys`,
-   enables sshd, sets the host name, and makes the NVRAM entry.
-3. The disk boots by its NVRAM entry; the first boot asks the passphrase
-   at Plymouth (attended once, typed where the US keys would be,
-   issue #303), unless family U is set up in step 2 (below).
+   --luks S7XMNF0Y787118 SET_DIR KEYS_DIR thinkpad`: refuses a serial no
+   disk or several disks have, a USB disk, a disk with anything mounted or
+   open, and a set whose pinned sums don't match, before erasing anything;
+   then erases the disk with that serial and runs `install.sh --guest
+   KEYS_DIR --console none --luks` with BackShot1's `keys/disk-passphrase`
+   as the key file (no final newline, never printed), V1 from the set;
+   checks the result read-only and puts "Linux Boot Manager" first in
+   BootOrder.
+3. The disk boots by its NVRAM entry; each boot asks the passphrase at
+   Plymouth (attended, typed where the US keys would be, issue #303),
+   until family U is set up by bs1-adopt (below).
+4. `testvm/kdelinux/steps.sh` over SSH, as root (`ssh root@thinkpad bash -s
+   -- STEP ARGS <steps.sh`): `first-boot --keep-target V1`, `user-files
+   V1`, `transfers`, `update SET_DIR-or-URL` (V2 by systemd-sysupdate,
+   with the delta proxy held), then on V2 `version V2`, `user-files V2`,
+   `oneshot V1`, a boot of V1 and one of V2 again. The header of
+   kdelinux-bootstrap.sh has the steps in full. make-kdelinux.sh runs the
+   same steps.sh and pins.sh for the guest.
 
-`kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG ISO WORK_DIR [PORT]` is its
-rehearsal, as `pika-bootstrap-qemu.sh`: a blank NVMe with the A100's
-serial, the ISO on a USB drive laid out like mybig512, then the disk alone.
-Since the guest build already runs install.sh from the stick image, this is
-mostly the same script with BackShot1's keys.
+`kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR
+[PORT]` is its rehearsal, as `pika-bootstrap-qemu.sh`: a blank NVMe with
+the A100's serial, a USB drive laid out like mybig512, V1's erofs as a
+read-only disk (`--image`), the refusals, the install, then the disk alone
+through steps 3-4 (the passphrase typed through QEMU's monitor, V2 served
+from the host), then bs1-qemu.py on it (family U, the restored other
+version by `bootctl set-oneshot`). Its header has the cmp-run command.
 
 The alternative is the user installing by hand from the live ISO with
 Calamares and enabling sshd at the console (`run0 systemctl enable --now

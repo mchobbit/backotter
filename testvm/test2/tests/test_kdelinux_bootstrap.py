@@ -1,0 +1,467 @@
+"""KDE Linux K10: kdelinux-bootstrap.sh (testvm/realworld: KDE Linux on the
+A100 from the rescue stick, by testvm/kdelinux/install.sh), its QEMU
+rehearsal kdelinux-bootstrap-qemu.sh, testvm/kdelinux/steps.sh and pins.sh
+(shared with make-kdelinux.sh), install.sh's --console, and bs1-qemu.py's
+family U and typed sysupdate boots.  The bootstrap's own functions run
+from its text, sourced, with fakes for lsblk, blockdev, efibootmgr and
+/proc: which disk it erases and which it refuses, the pinned sums, the
+passphrase file, Secure Boot, the NVRAM entry.  No root, no disk, no VM."""
+
+import contextlib
+import importlib.machinery
+import io
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    # A run past the root check erases a disk.
+    raise unittest.SkipTest("kdelinux-bootstrap.sh's tests don't run as root")
+
+TESTVM = Path(__file__).resolve().parents[2]
+REAL = TESTVM / "realworld"
+KDL = TESTVM / "kdelinux"
+BOOT = REAL / "kdelinux-bootstrap.sh"
+QEMU = REAL / "kdelinux-bootstrap-qemu.sh"
+STEPS = KDL / "steps.sh"
+PINS = KDL / "pins.sh"
+INSTALL = KDL / "install.sh"
+MAKE = TESTVM / "make-kdelinux.sh"
+BS1 = REAL / "backshot1"
+BASH = shutil.which("bash")
+BASH42 = BASH is not None and subprocess.run(
+    [BASH, "-c", "(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 402 ))"]).returncode == 0
+V1, V2 = "202611240254", "202611270255"
+
+
+def sh(script, *args, env=None, cwd=None):
+    return subprocess.run([BASH, "-c", script, "bash", *args], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})}, cwd=cwd)
+
+
+def pins():
+    r = sh(f'. "{PINS}"; echo "$V1 $V2"; for k in "${{!PIN[@]}}"; do echo "$k ${{PIN[$k]}}"; done')
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.splitlines()
+    return lines[0].split(), dict(ln.split() for ln in lines[1:])
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class Files(unittest.TestCase):
+    def test_syntax_and_modes(self):
+        for f in (BOOT, QEMU, STEPS, PINS, INSTALL, MAKE):
+            r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{f}: {r.stderr}")
+        for f in (BOOT, QEMU, STEPS, MAKE):
+            self.assertTrue(os.access(f, os.X_OK), f)
+
+    def test_pins_are_shared(self):
+        (v1, v2), pin = pins()
+        self.assertEqual((v1, v2), (V1, V2))
+        self.assertEqual(sorted(pin), sorted(f"kde-linux_{v}{s}" for v in (V1, V2)
+                                             for s in (".efi", "_root-x86-64.erofs", "_root-x86-64.caibx")))
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", h) for h in pin.values()))
+        # Sourced from a function, as the bootstrap's main does: still global.
+        r = sh(f'f() {{ . "{PINS}"; }}; f; echo "${{#PIN[@]}} $V1"')
+        self.assertEqual(r.stdout.split(), ["6", V1])
+        # One copy of the hashes: make-kdelinux.sh sources it.
+        m = MAKE.read_text()
+        self.assertIn('. "$here/kdelinux/pins.sh"', m)
+        for h in pin.values():
+            self.assertNotIn(h, m)
+            self.assertNotIn(h, BOOT.read_text())
+            self.assertNotIn(h, QEMU.read_text())
+        self.assertIn('. "$(lib pins.sh)"', BOOT.read_text())
+        self.assertIn('. "$KDL/pins.sh"', QEMU.read_text())
+
+    def test_make_kdelinux_reads_its_steps_from_steps_sh(self):
+        m = MAKE.read_text()
+        self.assertIn("STEPS=$here/kdelinux/steps.sh", m)
+        self.assertIn('bash -s -- first-boot --by make-kdelinux --password-hash', m)
+        self.assertIn('on root "bash -s -- transfers" <"$STEPS"', m)
+        self.assertIn('on root "bash -s -- update http://10.0.2.2:$hport/" <"$STEPS" >update.log', m)
+        # Its former inline copies are gone.
+        self.assertNotIn("useradd -m -G wheel", m)
+        self.assertNotIn("90-bko-mirror.conf", m)
+        s = STEPS.read_text()
+        for needle in ("useradd -m -G wheel -s /bin/zsh tester", 'snapper -c "home_$uid" create -d "$by: first boot"',
+                       "systemctl set-default multi-user.target", "90-bko-mirror.conf",
+                       "systemctl stop kde-linux-sysupdated.socket kde-linux-sysupdated.service",
+                       "time updatectl update </dev/null", 's/^InstancesMax=.*/InstancesMax=2/'):
+            self.assertIn(needle, s)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class InstallConsole(unittest.TestCase):
+    def run_install(self, *args):
+        return subprocess.run([BASH, str(INSTALL), *args], capture_output=True, text=True)
+
+    def test_console_needs_guest_and_a_mode(self):
+        r = self.run_install("--console", "bogus", "/dev/null", "/nonexistent", "h")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--console is serial or none, not 'bogus'", r.stderr)
+        r = self.run_install("--console", "serial", "/dev/null", "/nonexistent", "h")
+        self.assertIn("--console goes with --guest", r.stderr)
+        # Past the arguments: the root check, before anything is touched.
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "authorized_keys").write_text("ssh-ed25519 AAAA k\n")
+            r = self.run_install("--guest", d, "--console", "none", "/dev/null", d, "h")
+            self.assertIn("run as root", r.stderr)
+
+    def test_the_addon_by_mode(self):
+        t = INSTALL.read_text()
+        block = t[t.index('    if [[ $console != none ]]; then'):t.index('echo BACKOTTER-INSTALL-OK')]
+        self.assertIn('[[ $console == serial ]] || cmdline+=${keyfile:+ plymouth.enable=0}', block)
+        for console, keyfile, want in (("", "k", "console=ttyS0,115200n8 plymouth.enable=0"), ("", "", "console=ttyS0,115200n8"),
+                                       ("serial", "k", "console=ttyS0,115200n8")):
+            r = sh(f'console={console!r} keyfile={keyfile!r}; cmdline=console=ttyS0,115200n8\n'
+                   '[[ $console == serial ]] || cmdline+=${keyfile:+ plymouth.enable=0}; echo "$cmdline"')
+            self.assertEqual(r.stdout.strip(), want)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class Bootstrap(unittest.TestCase):
+    """The script sourced (its main doesn't run), fakes as functions."""
+
+    # Two NVMe disks, a USB one; S1 unique, DUP on two.
+    FAKE = r'''
+declare -A SER=([/dev/nvme0n1]=S1 [/dev/nvme1n1]=DUP [/dev/vda]=DUP [/dev/sda]=USB1 [/dev/loop0]="")
+declare -A TRAN=([/dev/nvme0n1]=nvme [/dev/nvme1n1]=nvme [/dev/vda]="" [/dev/sda]=usb)
+declare -A SS=([/dev/nvme0n1]=512 [/dev/nvme1n1]=4096 [/dev/vda]=512 [/dev/sda]=512)
+declare -A SIZE=([/dev/nvme0n1]=$((512 << 30)) [/dev/nvme1n1]=$((512 << 30)) [/dev/vda]=$((8 << 30)) [/dev/sda]=$((64 << 30)))
+lsblk() {
+    case "$*" in
+        "-dnpo NAME,TYPE") printf '%s disk\n' /dev/nvme0n1 /dev/nvme1n1 /dev/vda /dev/sda; echo "/dev/loop0 loop" ;;
+        "-dno SERIAL "*) echo "${SER[${@: -1}]}  " ;;
+        "-dno TRAN "*) echo "${TRAN[${@: -1}]}" ;;
+        "-dno NAME,SERIAL") echo "(list)" ;;
+        *) echo "lsblk $*?" >&2; return 1 ;;
+    esac
+}
+blockdev() { case $1 in --getss) echo "${SS[$2]}" ;; --getsize64) echo "${SIZE[$2]}" ;; esac; }
+in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x"; }
+'''
+
+    def run_fn(self, body, env=None):
+        return sh(f'. "{BOOT}"\n{self.FAKE}\n{body}', env=env)
+
+    def test_sourced_it_defines_only(self):
+        r = sh(f'. "{BOOT}"; declare -F main pick_disk in_use check_sums boot_entry >/dev/null && echo defined')
+        self.assertEqual((r.returncode, r.stdout), (0, "defined\n"), r.stderr)
+
+    def test_the_one_disk(self):
+        r = self.run_fn("pick_disk S1")
+        self.assertEqual((r.returncode, r.stdout), (0, "/dev/nvme0n1\n"), r.stderr)
+
+    def test_refusals(self):
+        for serial, env, want in (
+                ("NOPE", None, "no disk has serial NOPE"),
+                ("DUP", None, "2 disks have serial DUP (/dev/nvme1n1 /dev/vda): which one is meant is ambiguous"),
+                ("USB1", None, "/dev/sda (USB1) is a USB disk"),
+                ("S1", {"BUSY": "/dev/nvme0n1"}, "/dev/nvme0n1 (S1) is in use: /dev/nvme0n1p1 mounted at /mnt/x"),
+                ("bad serial", None, "isn't a plain serial number"),
+                ("", None, "isn't a plain serial number")):
+            r = self.run_fn(f"pick_disk {serial!r}", env)
+            self.assertEqual(r.returncode, 1, (serial, r.stdout))
+            self.assertIn(want, r.stderr, serial)
+            self.assertEqual(r.stdout, "", serial)
+
+    def test_sectors_and_size(self):
+        r = self.run_fn("SER[/dev/vda]=V; pick_disk V")
+        self.assertIn("under 40 GiB", r.stderr)
+        r = self.run_fn("SER[/dev/vda]=V; SER[/dev/nvme1n1]=W; pick_disk W")
+        self.assertIn("hasn't 512-byte logical sectors", r.stderr)
+
+    def fake_proc(self, d, mounts, swaps=""):
+        """PROC: self and two more processes, 2 in self's mount namespace,
+        3 in another one with MOUNTS (mountinfo lines); /proc/swaps."""
+        p = Path(d)
+        for pid, ns, lines in (("self", "mnt:[1]", ""), ("2", "mnt:[1]", ""), ("3", "mnt:[2]", mounts)):
+            (p / pid / "ns").mkdir(parents=True)
+            os.symlink(ns, p / pid / "ns" / "mnt")
+            (p / pid / "mountinfo").write_text("22 1 0:21 / / rw - ext4 /dev/sdz1 rw\n" + lines)
+        (p / "swaps").write_text("Filename Type Size Used Priority\n" + swaps)
+        return str(p)
+
+    TREE = r'''lsblk() { [[ "$*" == "-lnpro NAME,MAJ:MIN /dev/nvme9n1" ]] || return 1
+    printf '%s\n' "/dev/nvme9n1 259:0" "/dev/nvme9n1p1 259:1" "/dev/nvme9n1p2 259:2" "/dev/mapper/kdlroot 253:0"; }'''
+
+    def test_in_use_in_any_namespace(self):
+        with tempfile.TemporaryDirectory() as d:
+            for mounts, swaps, want in (
+                    ("", "", ""),
+                    # By device number, in another process's namespace (a stray mount).
+                    ("40 22 259:1 / /run/esp rw - vfat /dev/nvme9n1p1 rw\n", "", "/dev/nvme9n1p1 mounted at /run/esp\n"),
+                    # btrfs: an anonymous device number, so by its source.
+                    ("41 22 0:55 /@ /run/top rw shared:1 - btrfs /dev/mapper/kdlroot rw\n", "", "/dev/mapper/kdlroot mounted at /run/top\n"),
+                    ("", "/dev/nvme9n1p2 partition 8G 0 -2\n", "/dev/nvme9n1p2 is swap\n"),
+                    # Another disk's mount is none of its business.
+                    ("42 22 259:9 / /mnt rw - ext4 /dev/nvme8n1p1 rw\n", "", "")):
+                shutil.rmtree(d)
+                os.mkdir(d)
+                proc = self.fake_proc(d, mounts, swaps)
+                r = sh(f'. "{BOOT}"\n{self.TREE}\nPROC={proc}; in_use /dev/nvme9n1')
+                self.assertEqual((r.returncode, r.stdout), (0, want), (mounts, swaps, r.stderr))
+
+    def sums(self, d, pin, **change):
+        lines = []
+        for k, h in pin.items():
+            h = change.get(k, h)
+            if h is not None:
+                lines.append(f"{h}  {k}")
+        lines.append("0" * 64 + "  kde-linux_202612010254.efi")
+        p = Path(d, "SHA256SUMS")
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    def test_check_sums(self):
+        _, pin = pins()
+        erofs, caibx = f"kde-linux_{V1}_root-x86-64.erofs", f"kde-linux_{V2}_root-x86-64.caibx"
+        with tempfile.TemporaryDirectory() as d:
+            for change, want in (({}, None), ({caibx: None}, None),
+                                 ({caibx: "1" * 64}, f"says {'1' * 64} for {caibx}"),
+                                 ({erofs: "2" * 64}, f"for {erofs}, not the pinned"),
+                                 ({erofs: None}, f"says nothing for {erofs}")):
+                p = self.sums(d, pin, **change)
+                r = sh(f'. "{BOOT}"; . "{PINS}"; check_sums "{p}" && echo fine')
+                if want is None:
+                    self.assertEqual(r.stdout, "fine\n", (change, r.stderr))
+                else:
+                    self.assertEqual(r.returncode, 1, change)
+                    self.assertIn(want, r.stderr)
+
+    def test_check_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            k = Path(d, "disk-passphrase")
+            for data, want in ((b"abc 123-~", None), (b"abc\n", "ends with a newline"),
+                               (b"ab\xc3\xa9", "isn't printable ASCII"), (b"a\tb", "isn't printable ASCII"), (b"", "needs the passphrase")):
+                k.write_bytes(data)
+                r = sh(f'. "{BOOT}"; check_key "{k}" && echo fine')
+                if want is None:
+                    self.assertEqual(r.stdout, "fine\n", r.stderr)
+                else:
+                    self.assertIn(want, r.stderr, data)
+
+    def test_secure_boot(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = Path(d, "SecureBoot")
+            for data, on in ((b"\x06\x00\x00\x00\x01", True), (b"\x06\x00\x00\x00\x00", False)):
+                v.write_bytes(data)
+                r = sh(f'. "{BOOT}"; SECUREBOOT="{v}"; secure_boot && echo on || echo off')
+                self.assertEqual(r.stdout.strip(), "on" if on else "off")
+            r = sh(f'. "{BOOT}"; SECUREBOOT="{d}/none"; secure_boot && echo on || echo off')
+            self.assertEqual(r.stdout.strip(), "off")
+
+    EFI = r'''efibootmgr() {
+    if [[ ${1:-} == -q ]]; then echo "$*" >>"$CALLS"; return 0; fi
+    printf '%s\n' "BootCurrent: 0001" "BootOrder: $ORDER" "Boot0001* UEFI Misc Device" "Boot0003* UEFI Shell"
+    [[ -z $LBM ]] || echo "Boot$LBM* Linux Boot Manager	HD(1,GPT,...)/File(\EFI\systemd\systemd-bootx64.efi)"
+}'''
+
+    def test_boot_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            calls = Path(d, "calls")
+            for order, lbm, want_call, want_err in (("0004,0001,0003", "0004", None, None),
+                                                    ("0001,0004,0003", "0004", "-q -o 0004,0001,0003", None),
+                                                    ("0001,0003", "0004", "-q -o 0004,0001,0003", None),
+                                                    ("0001,0003", "", None, "made no NVRAM entry")):
+                calls.write_text("")
+                r = sh(f'. "{BOOT}"\n{self.EFI}\nORDER={order} LBM={lbm} CALLS={calls}; boot_entry',)
+                if want_err:
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn(want_err, r.stderr)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(calls.read_text().strip(), want_call or "", order)
+
+    def test_main_checks_first(self):
+        r = subprocess.run([BASH, str(BOOT), "S1", "/nonexistent", "/nonexistent", "h"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("run it as root", r.stderr)
+        r = subprocess.run([BASH, str(BOOT), "--luks", "S1"], capture_output=True, text=True)
+        self.assertIn("usage: kdelinux-bootstrap.sh [--luks] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME", r.stderr)
+        t = BOOT.read_text()
+        main = t[t.index("\nmain() {"):]
+        # Nothing is erased before every check: the disk last, then the log,
+        # then release (which closes and wipes).
+        order = [main.index(x) for x in ('check_key "$KEY"', 'check_sums "$SET/SHA256SUMS"', 'v=$(image_version "$img")',
+                                          'DISK=$(pick_disk "$SERIAL")', 'release "$DISK"', 'bash "$INSTALL"', 'check_installed "$DISK"', "boot_entry")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('args+=(--console none)', main)
+        self.assertIn('args+=(--version "$V1")', main)
+
+    def test_the_header_tells_the_a100_run(self):
+        t = BOOT.read_text()
+        head = t[:t.index("set -euo pipefail")]
+        for needle in ("S7XMNF0Y787118", "first-boot --keep-target", "STEPS update SOURCE", "STEPS oneshot V1", "family U",
+                       "Secure Boot", "never printed"):
+            self.assertIn(needle, head)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class Steps(unittest.TestCase):
+    def test_bash_s_runs_main_and_sourcing_does_not(self):
+        # Read over SSH as on the A100: main runs (and, not root, refuses).
+        with open(STEPS) as f:
+            r = subprocess.run([BASH, "-s", "--", "version", V1], stdin=f, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("steps.sh: run as root", r.stderr)
+        r = sh(f'. "{STEPS}"; echo sourced')
+        self.assertEqual(r.stdout, "sourced\n", r.stderr)
+
+    BOOTCTL = r'''bootctl() {
+    case $1 in
+        list) echo "$LIST" ;;
+        set-oneshot) echo "set-oneshot $2" >>"$CALLS" ;;
+    esac
+}'''
+
+    def test_oneshot(self):
+        entries = [{"id": f"kde-linux_{V2}.efi"}, {"id": f"kde-linux_{V1}.efi"}, {"id": "auto-reboot-to-firmware-setup"}]
+        with tempfile.TemporaryDirectory() as d:
+            calls = Path(d, "calls")
+            calls.write_text("")
+            r = sh(f'. "{STEPS}"\n{self.BOOTCTL}\nLIST={json.dumps(json.dumps(entries))} CALLS={calls}; step_oneshot {V1}')
+            self.assertEqual((r.returncode, r.stdout), (0, f"kde-linux_{V1}.efi\n"), r.stderr)
+            self.assertEqual(calls.read_text(), f"set-oneshot kde-linux_{V1}.efi\n")
+            two = entries + [{"id": f"kde-linux_{V1}+2-1.efi"}]
+            r = sh(f'. "{STEPS}"\n{self.BOOTCTL}\nLIST={json.dumps(json.dumps(two))} CALLS={calls}; step_oneshot {V1}')
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"no single entry for {V1}", r.stderr)
+            r = sh(f'. "{STEPS}"; step_oneshot 2026')
+            self.assertIn("isn't a KDE Linux version", r.stderr)
+
+    def test_update_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = sh(f'. "{STEPS}"; step_update ftp://x/')
+            self.assertIn("SOURCE is an http(s) URL or a directory", r.stderr)
+            r = sh(f'. "{STEPS}"; step_update "{d}"')
+            self.assertIn("has no SHA256SUMS(.gpg)", r.stderr)
+
+    def test_first_boot_usage(self):
+        r = sh(f'. "{STEPS}"; step_first_boot --keep-target')
+        self.assertIn("usage: first-boot", r.stderr)
+        r = sh(f'. "{STEPS}"; step_first_boot --nope {V1}')
+        self.assertIn("unknown option --nope", r.stderr)
+        t = STEPS.read_text()
+        self.assertIn('[[ $keep == yes ]] || systemctl set-default multi-user.target', t)
+        self.assertIn('[[ -z $hash ]] || usermod -p "$hash" tester', t)
+
+
+class Rehearsal(unittest.TestCase):
+    T = QEMU.read_text()
+
+    def test_header_says_how_to_start_it(self):
+        head = self.T[:self.T.index("set -euo pipefail")]
+        cmd = re.search(r"^#   cd /mnt/bko-ram && (.*?)\n#\s*\(TOOLS_DIR", head, re.M | re.S).group(1)
+        cmd = re.sub(r"\s*\\\n#\s*", " ", cmd)
+        self.assertRegex(cmd, r"^WEAR_TAG=kdelinux:rehearse DISK_DIR=/bkoscratch/kde-wt ~/backotter-work/cmp-run.sh --reserve 8 10 ")
+        self.assertIn("$HOME/backotter-work/kde-wt/testvm/realworld/kdelinux-bootstrap-qemu.sh --luks ", cmd)
+        self.assertIn("/bkoscratch/rebuild-inputs/kdelinux/sysupdate", cmd)
+        self.assertTrue(cmd.rstrip().endswith("/mnt/bko-ram/kde-wt"))
+        self.assertIn("pick-host --reserve 8 10", head)
+        # The janitor covers its WORK_DIR (DISK_DIR: /bkoscratch/*-wt).
+        rules = (TESTVM / "janitor-rules.tsv").read_text()
+        self.assertRegex(rules, r"(?m)^/mnt/bko-ram/kde-wt\trecord\t")
+
+    def test_it_runs_the_a100s_steps_then_bs1_qemu(self):
+        t = self.T
+        self.assertIn("SERIAL=S7XMNF0Y787118", t)
+        self.assertIn('"$HERE/kdelinux-bootstrap.sh" "$KDL/install.sh" "$KDL/pins.sh" "$KDL/steps.sh"', t)
+        self.assertIn('steps first-boot --keep-target', t)
+        self.assertIn('steps update "http://10.0.2.2:$hport/"', t)
+        self.assertIn('steps oneshot "$V1"', t)
+        order = [t.index(x) for x in ("disk_boot first", "disk_boot update", "disk_boot v2", "disk_boot v1", "disk_boot v2again",
+                                      'backshot1/bs1-qemu.py')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("bs1_opts+=(--luks-typed --luks-monitor)", t)
+        self.assertIn('cp "$PASS" "$G/luks-passphrase"', t)
+        # The refusals, before the install.
+        for x in ('refused "no disk has"', 'refused "two disks share"', 'refused "of a USB disk', 'refused "of a disk with something mounted'):
+            self.assertIn(x, t)
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+class Bs1QemuFamilyU(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.Q = load("bs1_qemu_kdelinux_bootstrap_under_test", BS1 / "bs1-qemu.py")
+
+    def test_family_u_is_a_drive_family(self):
+        Q = self.Q
+        self.assertIn("U", Q.DRIVE_FAMILIES)
+        self.assertIn(" /boot/loader/addons/bs1-luks.addon.efi -type f ", Q.LUKS_FILES)
+        # What lk_u_addon says when the addon has its command line already.
+        self.assertIn(f'lk_say "$f {Q.U_UNCHANGED}"', (BS1 / "bs1-luks").read_text())
+
+    class Root:
+        def __init__(self, base):
+            self.calls, self.base = [], base
+
+        def run(self, cmd, timeout=0):
+            self.calls.append(("run", cmd))
+            if cmd.startswith("awk"):
+                return 0, f"{self.base}\n"
+            return 0, ""
+
+        def show(self, cmd, timeout=0):
+            self.calls.append(("show", cmd))
+            which = "default" if "BOOTS" in cmd else "other"
+            return 0, f"BOOT: {which}: PASS\n"
+
+        def reboot(self, proc, command):
+            self.calls.append(("reboot", command))
+            return True
+
+    class Vm:
+        def __init__(self, n):
+            self.proc, self.n = None, n
+
+    def test_sysupdate_boots_by_reboot(self):
+        Q = self.Q
+        root = self.Root(f"kde-linux_{V1}.efi")
+        Q.fails.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            vm, up = Q.sysupdate_boots(root, self.Vm(0), "run1", "/r")
+        self.assertEqual((vm.n, up, Q.fails), (0, True, []))
+        self.assertEqual([c for k, c in root.calls if k == "reboot"], [f"bootctl set-oneshot kde-linux_{V1}.efi && {Q.REBOOT}", Q.REBOOT])
+
+    def test_sysupdate_boots_typed_are_new_qemus(self):
+        Q = self.Q
+        root = self.Root(f"kde-linux_{V1}.efi")
+        made = []
+
+        def fresh(vm, command, name):
+            made.append((vm.n, command, name))
+            return self.Vm(vm.n + 1), True
+
+        Q.fails.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            vm, up = Q.sysupdate_boots(root, self.Vm(0), "run1", "/r", fresh)
+        self.assertEqual((vm.n, up, Q.fails), (2, True, []))
+        self.assertEqual(made, [(0, f"bootctl set-oneshot kde-linux_{V1}.efi && {Q.POWEROFF}", "restored-other"),
+                                (1, Q.POWEROFF, "restored-default")])
+        self.assertFalse([c for k, c in root.calls if k == "reboot"])
+        # A boot that never answers stops there, with the QEMU it made.
+        Q.fails.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            vm, up = Q.sysupdate_boots(root, self.Vm(0), "run1", "/r", lambda vm, c, n: (self.Vm(7), False))
+        self.assertEqual((vm.n, up), (7, False))
+        Q.fails.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

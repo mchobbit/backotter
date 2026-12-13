@@ -10,7 +10,7 @@
 # the first boot by plasma-setup.
 #
 # Usage, as root:
-#   install.sh [--luks KEYFILE] [--version V | --image FILE] [--guest KEYS_DIR] DISK IMAGE_DIR HOSTNAME
+#   install.sh [--luks KEYFILE] [--version V | --image FILE] [--guest KEYS_DIR [--console MODE]] DISK IMAGE_DIR HOSTNAME
 #
 # DISK is erased.  IMAGE_DIR holds either a sysupdate set (kde-linux_V.efi,
 # kde-linux_V_root-x86-64.erofs, SHA256SUMS and SHA256SUMS.gpg, as
@@ -50,6 +50,11 @@
 # systemd asks on the console, ttyS0.  Without --guest the disk is as
 # the installer leaves it (plasma-setup makes the user at the first boot).
 #
+# --console MODE (with --guest) changes that addon: serial, console=ttyS0
+# only, even with --luks (Plymouth still asks on the screen: the rehearsal
+# of a real machine, realworld/kdelinux-bootstrap-qemu.sh); none, no addon
+# (a real machine: realworld/kdelinux-bootstrap.sh).
+#
 # HOSTNAME goes to /etc/hostname (the installer writes none: its image's
 # DEFAULT_HOSTNAME is used).  Only with --guest.
 #
@@ -66,18 +71,24 @@ MOUNT_OPTS=compress=zstd:-4 # mount.conf's btrfs options (with defaults)
 die() { echo "install.sh: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 
-keyfile="" version="" guest="" image=""
+keyfile="" version="" guest="" image="" console=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --luks) keyfile=$(realpath "$2"); shift 2 ;;
         --version) version=$2; shift 2 ;;
         --guest) guest=$(realpath "$2"); shift 2 ;;
         --image) image=$(realpath "$2"); shift 2 ;;
+        --console) console=$2; shift 2 ;;
         -*) die "unknown option $1" ;;
         *) break ;;
     esac
 done
-[[ $# -eq 3 ]] || die "usage: install.sh [--luks KEYFILE] [--version V | --image FILE] [--guest KEYS_DIR] DISK IMAGE_DIR HOSTNAME"
+[[ $# -eq 3 ]] || die "usage: install.sh [--luks KEYFILE] [--version V | --image FILE] [--guest KEYS_DIR [--console MODE]] DISK IMAGE_DIR HOSTNAME"
+case $console in
+    "") ;;
+    serial | none) [[ -n $guest ]] || die "--console goes with --guest" ;;
+    *) die "--console is serial or none, not '$console'" ;;
+esac
 disk=$1 dir=$(realpath "$2") hostname=$3
 [[ $(id -u) == 0 ]] || die "run as root"
 [[ -b $disk ]] || die "$disk is not a block device"
@@ -329,10 +340,14 @@ if [[ -n $guest ]]; then
     install -d -m 0755 "$root/etc/systemd/system/multi-user.target.d"
     printf '[Unit]\nWants=sshd.service\n' >"$root/etc/systemd/system/multi-user.target.d/bko-sshd.conf"
     touch "$root/etc/plasma-setup-done"
-    install -d -m 0755 "$root/boot/loader/addons"
-    in_root ukify build --stub /usr/lib/systemd/boot/efi/addonx64.efi.stub \
-        --cmdline "console=ttyS0,115200n8${keyfile:+ plymouth.enable=0}" --output /boot/loader/addons/bko-console.addon.efi 2>&1 | sed 's/^/  ukify: /'
-    [[ -s $root/boot/loader/addons/bko-console.addon.efi ]] || die "ukify made no addon"
+    if [[ $console != none ]]; then
+        cmdline=console=ttyS0,115200n8
+        [[ $console == serial ]] || cmdline+=${keyfile:+ plymouth.enable=0}
+        install -d -m 0755 "$root/boot/loader/addons"
+        in_root ukify build --stub /usr/lib/systemd/boot/efi/addonx64.efi.stub \
+            --cmdline "$cmdline" --output /boot/loader/addons/bko-console.addon.efi 2>&1 | sed 's/^/  ukify: /'
+        [[ -s $root/boot/loader/addons/bko-console.addon.efi ]] || die "ukify made no addon"
+    fi
 fi
 
 # What the installer's tools would have said, run here only to see that the

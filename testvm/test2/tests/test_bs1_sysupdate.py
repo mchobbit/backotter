@@ -576,7 +576,7 @@ class TestWiring(unittest.TestCase):
         self.assertEqual(len(re.findall(r"bs1-\{[^}]*\bsteamos,sysupdate\b", t)), 2)
         q = (BS1 / "bs1-qemu.py").read_text()
         self.assertIn('"steamos", "sysupdate", "adopt"', q)
-        self.assertIn("up = sysupdate_boots(root, vm, run, restores)", q)
+        self.assertIn("vm, up = sysupdate_boots(root, vm, run, restores, typed_boot if typed_restore else None)", q)
         self.assertIn('"recovery-key")', q)
         Q = load("bs1_qemu_sysupdate_under_test", BS1 / "bs1-qemu.py")
         with tempfile.TemporaryDirectory() as d:

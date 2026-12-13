@@ -70,8 +70,13 @@
 # of its own at that path, read once to its SHA-256 (baseline/rawvol.txt,
 # which bs1-restore holds the restored LV to; LV.img.sha256, staged on the
 # drive and bound read-only there in the tree); after the tree's backup,
-# merges the snapshots into one (rawvol_merge), and checks that it holds
-# each image as load will look for it.  The stage goes on any exit.
+# merges the snapshots into one (rawvol_merge: none of them may be of an
+# incomplete backup, an error_count or items_incomplete in its summary, as
+# the merged one's summary is new; they're kept as they were in
+# baseline/snapshots-premerge.json), and checks that it holds each image as
+# load will look for it.  An LV that's open or has a holder (mounted, a
+# VM's disk, a dm-crypt on it) isn't streamed: phase 1 stops.  The stage
+# goes on any exit.
 #
 # The repository is runs/RUN/repo on the drive, or with BACKUP_REPO in
 # bs1.conf (README.md, "Network repository") BACKUP_REPO/RUN on a REST
@@ -796,7 +801,7 @@ if [[ $rv -gt 0 ]]; then
     rawvol_unstage
     say "the raw volumes' checksums are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
     step "the raw volumes' snapshots, merged with the tree's"
-    rawvol_merge "$RUN/layout.json" || die "$RAWVOL_SAY"
+    rawvol_merge "$RUN/layout.json" "$B/snapshots-premerge.json" || die "$RAWVOL_SAY"
     say "$RAWVOL_SAY"
     must "${RUSTIC[@]}" snapshots
 fi

@@ -309,8 +309,13 @@ review. ultramarine.md and zimaos.md record the same gap.
   before the manifest. After it, phase 1 streams the LV straight into the
   repository, a snapshot of its own at `/mnt/bs1-src/.bko-holt/raw/VG/LV.img`.
   The LV is read once, to one SHA-256, and the stream must be the dump's
-  size. The tree's backup carries the `.sha256` files, and the snapshots
-  are then merged into one, which load restores from. bs1-restore holds
+  size; an LV that is open or has a holder (mounted, a VM's disk, a
+  dm-crypt on it) isn't streamed. The tree's backup carries the `.sha256`
+  files, and the snapshots are then merged into one, which load restores
+  from, unless one of them records an incomplete backup (`error_count` or
+  `items_incomplete` in its summary, which the merged snapshot's new
+  summary would lose; they're kept in `baseline/snapshots-premerge.json`).
+  bs1-restore holds
   each restored LV to that SHA-256 before it excuses the diff's removals
   under `.bko-holt/raw`.
 - **G7, the A100 run of 2026-12-13:** phase 1 then still staged a sparse

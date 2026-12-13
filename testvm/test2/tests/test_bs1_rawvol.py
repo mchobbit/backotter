@@ -8,6 +8,7 @@ a Nobara's preflight at /.bko-holt/raw/VG/nobara_reserve.img, a source nothing m
 2026-12-13 phase 1 staged a copy of each LV on the drive before it backed it up, which the A100's
 100 GiB nobara_reserve didn't have room for.  No root, no VM, no host."""
 
+import ast
 import contextlib
 import hashlib
 import importlib.machinery
@@ -19,7 +20,9 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
+import tokenize
 import unittest
 from pathlib import Path
 
@@ -72,8 +75,8 @@ def content(size=SIZE):
     return head + b"\0" * (size - len(head) - len(tail)) + tail
 
 
-FUNCS = ("rawvol_list", "rawvol_bytes", "rawvol_size", "rawvol_preflight", "rawvol_mountpoint",
-         "rawvol_stream", "rawvol_merge", "rawvol_unstage", "rawvol_same")
+FUNCS = ("py_out", "rawvol_list", "rawvol_bytes", "rawvol_size", "rawvol_busy", "rawvol_preflight",
+         "rawvol_mountpoint", "rawvol_stream", "rawvol_merge", "rawvol_unstage", "rawvol_same")
 VARS = ("RAWVOLS_PY", "RAWVOL_META_PY", "RAWVOL_TEE_PY", "RAWVOL_SNAPS_PY", "RAWVOL_LS_PY")
 SNAP = "/mnt/bs1-src"
 
@@ -81,7 +84,8 @@ SNAP = "/mnt/bs1-src"
 # init; backup - --stdin-filename PATH (stdin's bytes kept under data/); backup --as-path P DIR (each
 # file's size); snapshots --json, grouped by paths; merge --delete IDS; ls --json --long --recursive
 # latest:DIR; dump latest:PATH.  Each call's words in FAKE_RUSTIC_LOG.  FAKE_RUSTIC_FAIL=backup-stdin
-# fails a backup from stdin at once, reading nothing.
+# fails a backup from stdin at once, reading nothing; =snapshots-garbage prints no JSON.  Each backup's snapshot has a summary, with
+# FAKE_RUSTIC_SUMMARY's JSON (error_count, items_incomplete) in it; a merge's has a new one.
 FAKE_RUSTIC = r"""#!/usr/bin/env python3
 import hashlib, json, os, sys
 args = sys.argv[1:]
@@ -121,7 +125,8 @@ if cmd == "backup" and words[1] == "-":
     data = sys.stdin.buffer.read()
     h = hashlib.sha256(data).hexdigest()
     open(os.path.join(repo, "data", h), "wb").write(data)
-    s["snaps"].append({"id": new_id(s), "paths": [path], "files": {path: [len(data), h]}})
+    s["snaps"].append({"id": new_id(s), "paths": [path], "files": {path: [len(data), h]},
+                       "summary": {"files_new": 1, **json.loads(os.environ.get("FAKE_RUSTIC_SUMMARY") or "{}")}})
 elif cmd == "backup":
     at, src = words[words.index("--as-path") + 1], words[-1]
     files = {}
@@ -129,11 +134,14 @@ elif cmd == "backup":
         for n in fs:
             p = os.path.join(d, n)
             files[at + p[len(src):]] = [os.path.getsize(p), None]
-    s["snaps"].append({"id": new_id(s), "paths": [at], "files": files})
+    s["snaps"].append({"id": new_id(s), "paths": [at], "files": files,
+                       "summary": {"files_new": len(files), **json.loads(os.environ.get("FAKE_RUSTIC_SUMMARY") or "{}")}})
+elif cmd == "snapshots" and os.environ.get("FAKE_RUSTIC_FAIL") == "snapshots-garbage":
+    print("not json")
 elif cmd == "snapshots":
     groups = {}
     for sn in s["snaps"]:
-        groups.setdefault(tuple(sn["paths"]), []).append({"id": sn["id"], "paths": sn["paths"]})
+        groups.setdefault(tuple(sn["paths"]), []).append({"id": sn["id"], "paths": sn["paths"], "summary": sn.get("summary")})
     print(json.dumps([{"group_key": {"paths": list(k)}, "snapshots": v} for k, v in groups.items()]))
 elif cmd == "merge":
     ids = [w for w in words[1:] if not w.startswith("--")]
@@ -144,7 +152,7 @@ elif cmd == "merge":
     for sn in sel:
         files.update(sn["files"])
         paths.update(sn["paths"])
-    s["snaps"] = [sn for sn in s["snaps"] if sn["id"] not in ids] + [{"id": new_id(s), "paths": sorted(paths), "files": files}]
+    s["snaps"] = [sn for sn in s["snaps"] if sn["id"] not in ids] + [{"id": new_id(s), "paths": sorted(paths), "files": files, "summary": {}}]
 elif cmd == "ls":
     d = words[-1].split(":", 1)[1].rstrip("/") + "/"
     sn = s["snaps"][-1]
@@ -156,6 +164,29 @@ else:
     sys.exit(f"fake rustic: {cmd}?")
 save(s)
 """
+
+
+def old_fstrings(src):
+    """The lines a Python before 3.12 (PEP 701) wouldn't take: a string inside an f-string's braces
+    in a quote of an f-string around it."""
+    if sys.version_info < (3, 12):
+        try:
+            compile(src, "embedded", "exec")
+        except SyntaxError as e:
+            return [str(e)]
+        return []
+    bad, stack = [], []
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.FSTRING_START:
+            q = tok.string.lstrip("rRfFbBuU")
+            if any(q[0] == s[0] for s in stack):
+                bad.append(tok.line)
+            stack.append(q)
+        elif tok.type == tokenize.FSTRING_END:
+            stack.pop()
+        elif tok.type == tokenize.STRING and stack and any(tok.string.lstrip("rRbBuU")[0] == s[0] for s in stack):
+            bad.append(tok.line)
+    return bad
 
 
 class Base(unittest.TestCase):
@@ -170,8 +201,20 @@ class Base(unittest.TestCase):
         self.root.mkdir()
         self.devdir = self.t / "dev"
         (self.devdir / VG).mkdir(parents=True)
+        # /dev/VG/LV, a link to its device-mapper node, as udev makes it; sysfs's dm-0, its name and
+        # holders; dmsetup's open count from DMSETUP_OPEN (a file: "fail" fails it).
+        self.dm = self.devdir / "dm-0"
+        self.dm.write_bytes(content())
         self.dev = self.devdir / VG / LV
-        self.dev.write_bytes(content())
+        self.dev.symlink_to(self.dm)
+        self.sysblock = self.t / "sys-block"
+        (self.sysblock / "dm-0" / "dm").mkdir(parents=True)
+        (self.sysblock / "dm-0" / "holders").mkdir()
+        (self.sysblock / "dm-0" / "dm" / "name").write_text(f"{VG}-{LV}\n")
+        self.dmopen = self.t / "dmsetup-open"
+        self.dmopen.write_text("0")
+        exe(self.bin / "dmsetup", f'#!/bin/sh\necho "dmsetup $*" >>"{self.t}/dmsetup.log"\n'
+                                  f'v=$(cat "{self.dmopen}")\n[ "$v" = fail ] && exit 1\necho "    $v"\n')
         self.layout = self.t / "layout.json"
         self.layout.write_text(json.dumps(dump()))
         self.run_dir = self.t / "run"
@@ -191,7 +234,7 @@ class Base(unittest.TestCase):
     def sh(self, body):
         pre = (f"set -uo pipefail\nTREE={self.root}\nLOG=/dev/null\nsay() {{ echo \"SAY: $*\"; }}\n"
                + "".join(var(COMMON, n) for n in VARS)
-               + f"RAWVOL=.bko-holt/raw\nRAWVOL_ROOT={self.root} RAWVOL_DEVDIR={self.devdir} SNAP={SNAP}\n"
+               + f"RAWVOL=.bko-holt/raw\nRAWVOL_ROOT={self.root} RAWVOL_DEVDIR={self.devdir} RAWVOL_SYSBLOCK={self.sysblock} SNAP={SNAP}\n"
                "RAWVOL_STAGE='' RAWVOL_MADE='' RAWVOL_ACTIVATED='' RAWVOL_SAY=''\n"
                f"RUSTIC=(rustic-bko -r {self.repo_arg} --password-file {self.run_dir}/repo-password --no-progress --no-cache)\n")
         script = pre + bash_functions(BS1 / "bs1-common", *FUNCS) + "\n" + body + "\n"
@@ -304,11 +347,9 @@ class Common(Base):
         self.assertFalse((self.run_dir / "rawvol-stage").exists())
 
     def test_inactive_lv_is_activated_and_deactivated(self):
-        src = self.t / "lv-bytes"
-        src.write_bytes(content())
         self.dev.unlink()
         exe(self.bin / "lvchange", f'#!/bin/sh\necho "lvchange $*" >>"{self.log}"\n'
-                                   f'[ "$1" = -ay ] && cp "{src}" "{self.dev}"\nexit 0\n')
+                                   f'[ "$1" = -ay ] && ln -s "{self.dm}" "{self.dev}"\nexit 0\n')
         r = self.sh(self.stage_body() + "rawvol_unstage")
         self.assertIn("OK:", r.stdout, r.stdout + r.stderr)
         self.assertIn(f"ACT= {VG}/{LV}", r.stdout)
@@ -372,8 +413,12 @@ class Common(Base):
         return (f"rm -rf {tree}; mkdir -p {tree}/etc && echo nobara >{tree}/etc/hostname\n" + cp +
                 f'"${{RUSTIC[@]}}" backup --set-atime yes --as-path {SNAP} {tree} || echo TREE-FAILED\n')
 
+    def merge_body(self, keep=""):
+        return f'rawvol_unstage\nif rawvol_merge {self.layout} {keep}; then echo "MERGED: $RAWVOL_SAY"; else echo "NO MERGE: $RAWVOL_SAY"; fi\n'
+
     def test_merge(self):
-        body = self.stage_body() + self.tree_backup() + 'rawvol_unstage\nif rawvol_merge ' + str(self.layout) + '; then echo "MERGED: $RAWVOL_SAY"; else echo "NO MERGE: $RAWVOL_SAY"; fi\n'
+        keep = self.run_dir / "baseline/snapshots-premerge.json"
+        body = self.stage_body() + self.tree_backup() + self.merge_body(keep)
         r = self.sh(body)
         self.assertIn("MERGED: the tree's snapshot and the raw volumes' 1 merged into one", r.stdout, r.stdout + r.stderr)
         snaps = self.snaps()
@@ -389,6 +434,72 @@ class Common(Base):
         self.assertIn("merge --delete ", merge[0])
         self.assertEqual(len(merge[0].split("--delete ")[1].split()), 2)
         self.assertTrue(any(c.endswith(f"ls --json --long --recursive latest:{SNAP}/.bko-holt") for c in calls))
+        # The snapshots as they were before the merge, summaries and all.
+        kept = [s for g in json.loads(keep.read_text()) for s in g["snapshots"]]
+        self.assertEqual(sorted(s["paths"][0] for s in kept), sorted([SNAP, SNAP + IMAGE]))
+        self.assertTrue(all(s["summary"]["files_new"] for s in kept))
+
+    def test_merge_refuses_an_incomplete_backup(self):
+        # The tree's backup (or a stream's) left something out: its summary says so, and the
+        # merged snapshot's new summary wouldn't.  No merge, and the snapshots kept as they were.
+        for k in ("error_count", "items_incomplete"):
+            with self.subTest(k=k):
+                shutil.rmtree(self.repo, ignore_errors=True)
+                self.rlog.write_text("")
+                keep = self.run_dir / "baseline/snapshots-premerge.json"
+                env = self.env
+                self.env = {**env, "FAKE_RUSTIC_SUMMARY": json.dumps({k: 2})}
+                r = self.sh(self.stage_body() + self.tree_backup() + self.merge_body(keep))
+                self.env = env
+                self.assertIn(f"NO MERGE: a snapshot to merge is of an incomplete backup (in its summary: {k} of ", r.stdout, r.stdout + r.stderr)
+                self.assertIn(f"{k} of {SNAP} 2", r.stdout)
+                self.assertNotIn(" merge ", self.rlog.read_text())
+                self.assertEqual(len(self.snaps()), 2)
+                kept = [s for g in json.loads(keep.read_text()) for s in g["snapshots"]]
+                self.assertEqual({s["summary"][k] for s in kept}, {2})
+
+    def test_python_failures_say_why(self):
+        # Whatever an embedded Python fails on, the reason isn't empty: its last word, or its
+        # standard error's (a traceback's exception).
+        r = self.sh("py_out 'print(\"one\")'; echo \"rc $?\"\n"
+                    "py_out 'import sys; print(\"why\"); sys.exit(1)'; echo \"rc $?\"\n"
+                    "py_out 'raise ValueError(\"boom\")'; echo \"rc $?\"\n"
+                    "py_out 'import sys; sys.exit(3)'; echo \"rc $?\"\n"
+                    "py_out 'import sys; print(sys.stdin.read().upper())' <<<abc; echo \"rc $?\"\n")
+        self.assertEqual(r.stdout.splitlines(), ["one", "rc 0", "why", "rc 1", "ValueError: boom", "rc 1",
+                                                 "python3 exited 3 and said nothing", "rc 1", "ABC", "rc 0"])
+        # rustic-bko's snapshots aren't JSON: the merge says what Python said.
+        r = self.sh(self.stage_body() + self.tree_backup() + "rawvol_unstage\n")
+        self.assertIn("OK:", r.stdout, r.stdout + r.stderr)
+        self.env = {**self.env, "FAKE_RUSTIC_FAIL": "snapshots-garbage"}
+        r = self.sh(self.merge_body())
+        self.assertRegex(r.stdout, r"NO MERGE: .*JSONDecodeError: Expecting value")
+        # The LV can't be read: the stream's reason is the reader's error, not a blank.
+        shutil.rmtree(self.repo)
+        self.env.pop("FAKE_RUSTIC_FAIL")
+        os.chmod(self.dm, 0)
+        try:
+            r = self.sh(self.stage_body() + "rawvol_unstage")
+        finally:
+            os.chmod(self.dm, 0o644)
+        self.assertRegex(r.stdout, rf"NO: {VG}/{LV}: reading {re.escape(str(self.dev))} failed \(exit 1: PermissionError: ")
+        self.assert_left_nothing()
+        self.assertFalse((self.run_dir / "rawvol-stage.err").exists())
+
+    def test_python_36(self):
+        # The stick's python3 may be older than 3.12 (PEP 701): no quote of an f-string's own inside
+        # its braces, and nothing newer than 3.7's grammar, in any of bs1-common's embedded scripts.
+        names = re.findall(r"^([A-Z0-9_]+_PY)='", COMMON, re.M)
+        self.assertGreaterEqual(len(names), 7)
+        self.assertIn("REST_CHECK_PY", names)
+        for n in names:
+            with self.subTest(n=n):
+                src = var(COMMON, n)[len(n) + 2:-2]
+                # A ' of the script's own would end bash's quoting early.
+                self.assertNotIn("'", src.replace("'\\''", ""))
+                src = src.replace("'\\''", "'")
+                ast.parse(src, feature_version=(3, 7))
+                self.assertEqual(old_fstrings(src), [])
 
     def test_merge_refusals(self):
         # Without the checksum in the tree's snapshot: load would find the image unchecked.
@@ -406,6 +517,39 @@ class Common(Base):
         shutil.rmtree(self.repo)
         r = self.sh(self.stage_body() + 'rawvol_unstage\nrawvol_merge ' + str(self.layout) + ' || echo "NO MERGE: $RAWVOL_SAY"\n')
         self.assertIn(f"0 snapshots of {SNAP}", r.stdout)
+
+    def test_busy_lv_isnt_streamed(self):
+        # Open (mounted, a VM's disk) or held (a dm-crypt on it): its bytes may change while they're
+        # read.  Checked before the stream opens it; nothing streamed, nothing left.
+        def refused(want):
+            r = self.sh(self.stage_body() + "rawvol_unstage")
+            self.assertIn(f"NO: {VG}/{LV}: not streamed: {want}", r.stdout, r.stdout + r.stderr)
+            self.assertNotIn("backup -", self.rlog.read_text())
+            self.assert_left_nothing()
+            shutil.rmtree(self.repo, ignore_errors=True)
+            r = self.sh(f'rawvol_preflight {self.layout}; echo "rc $?"')
+            self.assertIn(f"the raw volume {VG}/{LV} can't be streamed: {want}", r.stdout)
+            self.assertIn("rc 1", r.stdout)
+        self.dmopen.write_text("1")
+        refused(f"{self.dev} (dm-0, {VG}-{LV}) is open (1): mounted, or a program or a VM has it")
+        self.assertIn(f"dmsetup info -c --noheadings -o open -- {VG}-{LV}", (self.t / "dmsetup.log").read_text())
+        self.dmopen.write_text("fail")
+        refused(f"dmsetup info can't tell whether {self.dev} (dm-0, {VG}-{LV}) is open")
+        self.dmopen.write_text("0")
+        (self.sysblock / "dm-0/holders/dm-1").symlink_to("../../dm-1")
+        (self.sysblock / "dm-1/dm").mkdir(parents=True)
+        (self.sysblock / "dm-1/dm/name").write_text("luks-x\n")
+        refused(f"{self.dev} (dm-0, {VG}-{LV}) is held by dm-1 (luks-x)")
+        (self.sysblock / "dm-0/holders/dm-1").unlink()
+        # Not a device-mapper node: whether it's in use can't be told.
+        self.dev.unlink()
+        self.dev.write_bytes(content())
+        refused(f"{self.dev} isn't a device-mapper device")
+        # Neither: streamed.
+        self.dev.unlink()
+        self.dev.symlink_to(self.dm)
+        r = self.sh(self.stage_body() + "rawvol_unstage")
+        self.assertIn("OK: 1 raw volumes streamed", r.stdout, r.stdout + r.stderr)
 
     def test_no_raw_volumes_no_change(self):
         self.layout.write_text(json.dumps(dump(raw=False)))
@@ -499,7 +643,7 @@ class Backup(unittest.TestCase):
         st = t.index('rawvol_stream "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt"')
         tree = t.index('must "${RUSTIC[@]}" backup --set-atime yes --as-path "$SNAP" "$TREE"')
         un = t.index("    rawvol_unstage\n")
-        merge = t.index('    rawvol_merge "$RUN/layout.json" || die "$RAWVOL_SAY"')
+        merge = t.index('    rawvol_merge "$RUN/layout.json" "$B/snapshots-premerge.json" || die "$RAWVOL_SAY"')
         check = t.index('must "${RUSTIC[@]}" check --read-data')
         self.assertLess(man, init)
         self.assertLess(init, st)

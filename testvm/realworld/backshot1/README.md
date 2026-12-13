@@ -1573,7 +1573,10 @@ repository (bs1-common's `rawvol_*`):
   brings that directory back without what is under it, so the manifest
   records it and needs no rule of its own.  After the manifest and the
   repository's `init`, it streams each LV straight into the repository,
-  read once: `RAWVOL_TEE_PY` reads the LV, hashes and counts what it
+  read once, unless the LV is open or held (`dmsetup info`'s open count,
+  a holder in `/sys/block/dm-N/holders`: mounted, a VM's disk, a dm-crypt
+  on it), which stops it with why, its bytes being liable to change under
+  the read: `RAWVOL_TEE_PY` reads the LV, hashes and counts what it
   passes on to `rustic-bko backup - --stdin-filename
   /mnt/bs1-src/.bko-holt/raw/VG/LV.img`, a snapshot of its own.  The
   stream must be the dump's size; its SHA-256 goes to
@@ -1583,7 +1586,10 @@ repository (bs1-common's `rawvol_*`):
   `.bko-holt/raw` in the tree.  After the tree's backup it merges the
   tree's snapshot and the LVs' into one (`rustic-bko merge --delete`, as
   `bko-stick-backup` merges its ESP copies': a directory both have keeps
-  the tree's node), and checks with `ls --json --long --recursive
+  the tree's node).  It merges only if no snapshot's summary has an
+  `error_count` or `items_incomplete` that isn't 0 (the merged snapshot's
+  summary is new, and would hide them), and keeps them all as they were in
+  `baseline/snapshots-premerge.json`.  Then it checks with `ls --json --long --recursive
   latest:/mnt/bs1-src/.bko-holt`, as load's plan does, that the one
   snapshot holds each image at its LV's size with its `.sha256`.  So load
   and bs1-restore find everything where they did when the images were
@@ -1611,7 +1617,8 @@ repository can live on a REST server
 instead: Bigfoot runs restic's `rest-server` at
 `http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
 under `/bs1/` alone), its data on ZFS at
-`/media/DantePool/backotter-backshots/rest`.  In the conf (thinkpad.conf,
+`/media/DantePool/backotter-backshots/rest`.  It must not run with
+`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (thinkpad.conf,
 the drive's bs1.conf):
 
     BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
@@ -1632,9 +1639,17 @@ is `runs/RUN/repo`).  Unset, everything is as before.
   takes the `-r`/`--repository rest:http://bs1@...` argument out and gives
   rustic-bko the URL with the password, percent-encoded, in
   `RUSTIC_REPOSITORY`.  rustic-bko prints the URL as `bs1:***@`; load's
-  `--repo` and the logs have the URL with the user alone.  The
-  preflight's check reads the password inside Python and sends it in a
-  header.
+  `--repo` and the logs have the URL with the user alone.  Some of
+  rustic-bko's errors still name the repository as it got it (a backend
+  that won't load, a URL that won't parse), so `bs1-rustic` passes its
+  standard error through a filter that writes the password, raw or
+  percent-encoded, as `***` (its standard output, dump's bytes and ls's
+  JSON, untouched; rustic-bko exec'd, so its exit status and load's stop
+  SIGINT are its own).  A redaction in rustic-bko itself is still wanted:
+  a fork commit, the main machine's.  The password must be printable
+  ASCII (no newline, no NUL): the preflight and `backshot1 stage` refuse
+  any other byte.  The preflight's check reads the password inside Python
+  and sends it in a header.
 - **The repository's own password** is `runs/RUN/repo-password` on the
   drive, as before.
 - **The drive keeps** everything else: `keys/` (family S, D and Z still

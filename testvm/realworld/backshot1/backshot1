@@ -306,6 +306,10 @@ rescue_up() { "$0" find-rescue </dev/null; }
 rest_password_check() {
     [[ -z ${BACKUP_REPO:-} || -s $KEYS/rest-password ]] ||
         die "$conf sets BACKUP_REPO=$BACKUP_REPO, and the REST login's password isn't in $KEYS/rest-password"
+    # Printable ASCII alone (tr on the raw bytes, as d028b7e2's passphrase
+    # check: grep would split a line at a NUL), as the login takes it.
+    [[ ! -s $KEYS/rest-password || $(LC_ALL=C tr -d ' -~' <"$KEYS/rest-password" | wc -c | tr -d ' ') == 0 ]] ||
+        die "$KEYS/rest-password has a byte that isn't printable ASCII (a newline, a NUL, a control or non-ASCII character): it must be printf '%s' PASSWORD, printable ASCII"
 }
 
 case ${1:-} in

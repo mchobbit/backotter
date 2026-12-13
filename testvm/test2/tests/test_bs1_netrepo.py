@@ -14,8 +14,10 @@ import socket
 import stat
 import subprocess
 import tempfile
+import shutil
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 if os.geteuid() == 0:
@@ -61,14 +63,21 @@ class Wrapper(unittest.TestCase):
         self.out = self.t / "out.json"
         self.fake = self.t / "rustic-bko"
         exe(self.fake, "#!/usr/bin/env python3\nimport json, os, sys\n"
-                       f"json.dump({{'argv': sys.argv[1:], 'env': os.environ.get('RUSTIC_REPOSITORY')}}, open({str(self.out)!r}, 'w'))\n")
+                       f"json.dump({{'argv': sys.argv[1:], 'env': os.environ.get('RUSTIC_REPOSITORY'), 'pid': os.getpid(),"
+                       f" 'pw_env': [k for k in os.environ if k.startswith('BS1_PW')]}}, open({str(self.out)!r}, 'w'))\n"
+                       "sys.stdout.buffer.write(os.environ.get('FAKE_OUT', '').encode())\n"
+                       "sys.stderr.write(os.environ.get('FAKE_ERR', ''))\n"
+                       "sys.exit(int(os.environ.get('FAKE_EXIT', '0')))\n")
         self.pwf = self.t / "rest-password"
         self.pwf.write_text(PW)       # no newline, as on the controller
-        self.env = {**os.environ, "BS1_RUSTIC_EXE": str(self.fake), "BS1_REST_PASSWORD": str(self.pwf)}
+        self.tmp = self.t / "tmp"
+        self.tmp.mkdir()
+        self.env = {**os.environ, "BS1_RUSTIC_EXE": str(self.fake), "BS1_REST_PASSWORD": str(self.pwf),
+                    "TMPDIR": str(self.tmp)}
         self.env.pop("RUSTIC_REPOSITORY", None)
 
-    def run_it(self, *args):
-        r = subprocess.run([str(WRAPPER), *args], capture_output=True, text=True, env=self.env)
+    def run_it(self, *args, shell=None):
+        r = subprocess.run([*([shell] if shell else []), str(WRAPPER), *args], capture_output=True, text=True, env=self.env)
         got = json.loads(self.out.read_text()) if self.out.exists() else None
         if self.out.exists():
             self.out.unlink()
@@ -83,6 +92,7 @@ class Wrapper(unittest.TestCase):
             with self.subTest(args=args):
                 r, got = self.run_it(*args)
                 self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(list(self.tmp.iterdir()), [])     # the FIFO's directory gone
                 want = [a for a in args if a != url and not a.endswith("=" + url)]
                 want = [a for i, a in enumerate(want) if not (a in ("-r", "--repo", "--repository") and
                                                                args[args.index(a) + 1] == url)]
@@ -105,7 +115,59 @@ class Wrapper(unittest.TestCase):
             with self.subTest(args=args):
                 r, got = self.run_it(*args)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(got, {"argv": args, "env": None})
+                self.assertEqual((got["argv"], got["env"]), (args, None))
+
+    def test_posix_sh(self):
+        # FreeBSD has no /bin/bash: the stick's /bin/sh runs it.  dash, bash --posix and the #!.
+        self.assertEqual(WRAPPER.read_text().splitlines()[0], "#!/bin/sh")
+        for sh in ("sh", "dash", "bash"):
+            if not shutil.which(sh):
+                continue
+            with self.subTest(sh=sh):
+                self.assertEqual(subprocess.run([sh, "-n", str(WRAPPER)]).returncode, 0)
+                shell = [sh, "--posix"] if sh == "bash" else [sh]
+                r = subprocess.run([*shell, str(WRAPPER), "-r", f"{BASE}/run1", "snapshots"],
+                                   capture_output=True, text=True, env=self.env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                got = json.loads(self.out.read_text())
+                self.assertEqual(got["argv"], ["snapshots"])
+                self.assertEqual(got["env"], f"rest:http://bs1:{PW_URL}@192.0.2.7:8432/bs1/run1")
+                # Every printable ASCII byte percent-encoded as Python's quote does it.
+                every = "".join(chr(c) for c in range(32, 127))
+                self.pwf.write_text(every)
+                r = subprocess.run([*shell, str(WRAPPER), "-r", f"{BASE}/run1", "snapshots"],
+                                   capture_output=True, text=True, env=self.env)
+                self.assertEqual(json.loads(self.out.read_text())["env"],
+                                 f"rest:http://bs1:{urllib.parse.quote(every, safe='')}@192.0.2.7:8432/bs1/run1")
+                self.pwf.write_text(PW)
+
+    def test_stderr_redacted_stdout_and_status_kept(self):
+        # rustic-bko's errors may name the repository as it got it (choose.rs's "Could not load
+        # the backend", rest.rs's URL that won't parse): the password goes out as ***, raw or
+        # percent-encoded.  Its standard output (dump's bytes, ls's JSON) is untouched, its exit
+        # status is the wrapper's, and it is the wrapper's process (exec'd: load's stop SIGINT to
+        # the archiver's pid reaches it).
+        err = (f"error: Could not load the backend `rest` at `http://bs1:{PW_URL}@192.0.2.7:8432/bs1/run1`\n"
+               f"raw {PW} and again {PW}\nnothing to hide\n")
+        out = f"stdout keeps {PW} and {PW_URL} as they are"
+        self.env.update(FAKE_ERR=err, FAKE_OUT=out, FAKE_EXIT="7")
+        p = subprocess.Popen([str(WRAPPER), "-r", f"{BASE}/run1", "snapshots"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env)
+        o, e = p.communicate()
+        self.assertEqual(p.returncode, 7)
+        self.assertEqual(o, out)
+        self.assertNotIn(PW, e)
+        self.assertNotIn(PW_URL, e)
+        self.assertEqual(e, "error: Could not load the backend `rest` at `http://bs1:***@192.0.2.7:8432/bs1/run1`\n"
+                            "raw *** and again ***\nnothing to hide\n")
+        got = json.loads(self.out.read_text())
+        self.assertEqual(got["pid"], p.pid)
+        self.assertEqual(got["pw_env"], [])        # the filter's environment, not rustic-bko's
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        # Not the case it's for: nothing filtered, as it came.
+        self.env["FAKE_ERR"] = f"local {PW}\n"
+        r, _ = self.run_it("-r", "/mnt/x/repo", "snapshots")
+        self.assertEqual((r.returncode, r.stderr), (7, f"local {PW}\n"))
 
     def test_no_password_file(self):
         self.pwf.unlink()
@@ -148,8 +210,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Common(unittest.TestCase):
-    FUNCS = ("repo_of", "repo_new", "archiver_for", "backup_repo_check", "rest_check", "rustic_in", "room_need",
-             "rawpart_bytes", "rawvol_list", "rawvol_bytes")
+    FUNCS = ("py_out", "repo_of", "repo_new", "archiver_for", "backup_repo_check", "rest_check", "rustic_in",
+             "room_need", "rawpart_bytes", "rawvol_list", "rawvol_bytes")
 
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -165,7 +227,7 @@ class Common(unittest.TestCase):
         pre = (f"set -uo pipefail\nHERE={self.here}\nBIN=$HERE/bin\nBACKUP_REPO={repo}\n"
                "REST_PASSWORD=$HERE/keys/rest-password\n"
                + var(COMMON, "REST_CHECK_PY") + var(COMMON, "RAWPARTS_PY") + var(COMMON, "RAWVOLS_PY")
-               + "RAWVOL=.bko-holt/raw\nspace_in_use() { echo 1000000000; }\n")
+               + "RAWVOL=.bko-holt/raw RO_MOUNTS=/run/bs1-ro\nspace_in_use() { echo \"1000000000 ${SKIPPED:-0}\"; }\n")
         script = pre + bash_functions(COMMON, *self.FUNCS) + "\n" + body + "\n"
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -207,6 +269,16 @@ class Common(unittest.TestCase):
         r = self.sh(f'backup_repo_check "{BASE}"; echo "rc $?"')
         self.assertIn("needs its password in", r.stdout)
         self.assertIn("rc 1", r.stdout)
+        # Printable ASCII alone: the login takes nothing else (a NUL, a newline, a tab, UTF-8).
+        for bad in (b"pass\0word", PW.encode() + b"\n", b"a\nb", b"tab\there", "pässword".encode(), b"\x7f"):
+            with self.subTest(bad=bad):
+                self.pwf.write_bytes(bad)
+                r = self.sh(f'backup_repo_check "{BASE}"; echo "rc $?"')
+                self.assertIn("has a byte that isn't printable ASCII", r.stdout)
+                self.assertIn("rc 1", r.stdout)
+        self.pwf.write_text(PW + "~ `!")
+        r = self.sh(f'backup_repo_check "{BASE}"; echo "rc $?"')
+        self.assertEqual(r.stdout, "rc 0\n")
 
     def test_rest_check(self):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -234,9 +306,15 @@ class Common(unittest.TestCase):
         r = self.sh(f'rest_check rest:http://bs1@127.0.0.1:{free}/bs1/x; echo "rc $?"')
         self.assertIn(f"the REST server at http://127.0.0.1:{free} does not answer", r.stdout)
         self.assertIn("rc 1", r.stdout)
+        # A URL with no host, or a password file that can't be read: still a reason, not a blank.
+        r = self.sh('rest_check rest:http:///bs1/x; echo "rc $?"')
+        self.assertEqual(r.stdout, "rest:http:///bs1/x is no rest:http(s)://USER@HOST[:PORT]/PATH URL\nrc 1\n")
+        self.pwf.unlink()
+        r = self.sh(f'rest_check {u}/have; echo "rc $?"')
+        self.assertRegex(r.stdout, r"^FileNotFoundError: .*rest-password'\nrc 1\n$")
         # The password goes in a header, read inside Python: never an argument.
         self.assertNotIn("$(cat", var(COMMON, "REST_CHECK_PY"))
-        self.assertIn('python3 -c "$REST_CHECK_PY" "$1" "$REST_PASSWORD"', COMMON)
+        self.assertIn('py_out "$REST_CHECK_PY" "$1" "$REST_PASSWORD"', COMMON)
 
     def layout(self, rawvol=0, rawpart=0):
         st = {"lvm": {"volume_groups": [{"name": "vg", "logical_volumes": [{"name": "res", "size_bytes": rawvol}]}]},
@@ -264,6 +342,28 @@ class Common(unittest.TestCase):
         self.assertIn("the repository is on the network", r.stdout)
         r = self.sh(f"room_need nvme0n1 {self.layout(rawvol=101 * gib)}", repo=BASE)
         self.assertEqual(int(r.stdout.split()[0]), 0)
+        # Sources under RO_MOUNTS the preflight hasn't mounted yet: not counted, and said so.
+        r = self.sh(f"SKIPPED=2 room_need nvme0n1 {self.layout()}")
+        self.assertEqual(r.stdout, "1000000000 in use at least 953 MiB (2 sources under /run/bs1-ro not counted: "
+                                   "phase 1 mounts them), raw partitions 0 MiB twice (staged, then in the repository), "
+                                   "raw volumes 0 MiB (in the repository at their full size, streamed, not staged)\n")
+
+    def test_space_in_use(self):
+        # ABRoot, SteamOS, Puppy, EasyOS: in the preflight the other root's sources under RO_MOUNTS
+        # aren't mounted yet.  Skipped, quietly (no df error), and counted as skipped.
+        b = self.t / "bin"
+        b.mkdir()
+        exe(b / "findmnt", f'#!/bin/sh\n[ "$3" = {self.t}/ro/mounted ]\n')
+        exe(b / "df", '#!/bin/sh\ncase $2 in */ro/*) [ -d "$2" ] || { echo "df: $2: No such file" >&2; exit 1; } ;; esac\n'
+                      'echo "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/x$(echo "$2" | tr / _) 10 4 6 40% $2"\n')
+        (self.t / "ro/mounted").mkdir(parents=True)
+        fn = bash_functions(COMMON, "space_in_use")
+        lines = "".join(f"printf '%s\\t%s\\tbtrfs\\n' {p} {f}\n" for p, f in (
+            ("/", "/"), ("/home", "/home"), ("/b", f"{self.t}/ro/mounted"), ("/c", f"{self.t}/ro/notyet"),
+            ("/d", f"{self.t}/ro/notyet2")))
+        r = subprocess.run(["bash", "-c", f"RO_MOUNTS={self.t}/ro\ninternal_mounts() {{\n{lines}}}\n{fn}\nspace_in_use disk layout"],
+                           capture_output=True, text=True, env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+        self.assertEqual((r.stdout, r.stderr), (f"{3 * 4 * 1024} 2\n", ""))
 
 
 class Wiring(unittest.TestCase):
@@ -315,12 +415,15 @@ class Wiring(unittest.TestCase):
         self.assertIn('(umask 077; cat "$KEYS/rest-password" >"$t/keys/rest-password")', t)
         fn = bash_functions(t, "rest_password_check")
         with tempfile.TemporaryDirectory() as d:
-            for repo, have, rc in (("", False, 0), (BASE, False, 1), (BASE, True, 0)):
+            for repo, have, rc in (("", False, 0), (BASE, False, 1), (BASE, True, 0), ("", b"a\0b", 1),
+                                   (BASE, PW.encode() + b"\n", 1), (BASE, "pässword".encode(), 1)):
                 if have:
-                    Path(d, "rest-password").write_text(PW)
+                    Path(d, "rest-password").write_bytes(PW.encode() if have is True else have)
                 r = subprocess.run(["bash", "-c", f'die() {{ echo "DIE $*"; exit 1; }}\nKEYS={d} conf=c BACKUP_REPO={repo}\n{fn}\nrest_password_check'],
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, rc, r.stdout)
+                if isinstance(have, bytes):
+                    self.assertIn("has a byte that isn't printable ASCII", r.stdout)
 
     def test_qemu(self):
         t = (BS1 / "bs1-qemu.py").read_text()

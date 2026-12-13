@@ -11,6 +11,14 @@
 # are needed.  There's no filesystem snapshot: files that change while this
 # runs are caught at different moments, as they are for anyone backing up a live
 # system.  btrfs subvolumes and ZFS datasets that aren't mounted aren't backed up.
+# The baseline records each btrfs filesystem's subvolumes, nested ones too
+# (btrfs-subvolumes.txt, btrfs_subvols in bs1-common), for bs1-verify.
+#
+# --detach runs phase 1 apart from this session, so a dropped connection
+# can't stop it halfway (phase1_detach, below): output in
+# /run/backotter/phase1.out, its exit status in /run/backotter/phase1.exit
+# once it ends (FreeBSD: /var/run/backotter).  backshot1 phase1 --detach
+# starts it and polls.
 #
 # On ostree (docs/design/bazzite.md) the tree is fstab's, from the layout's
 # storage.backup_sources: the physical root (/sysroot) at /, /var/home at /home.
@@ -114,6 +122,56 @@
 
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+# phase1_detach DIR SELF: --detach (GF3, docs/design/gentoo-finish.md), on
+# bs1-restore's pattern: SELF (this script), with no option, apart from this
+# session, so that a dropped SSH connection can't stop phase 1 halfway.  Its
+# output goes to DIR/phase1.out, its pid to DIR/phase1.pid, and its exit
+# status to DIR/phase1.exit once it ends; backshot1 phase1 --detach polls
+# that.  setsid -f, and on systemd inside a scope of its own (systemd-run
+# --scope), out of the SSH session's, which logind kills at the session's
+# end where KillUserProcesses is set; FreeBSD's daemon(8), which -o appends
+# the output with.  One at a time: refused while the pid in phase1.pid lives
+# with no phase1.exit.  Not on Puppy, whose /run is in the save layer, which
+# phase 1 backs up (README, Gentoo: a log of the backup's own in the tree
+# failed a verify).  The A100's phase 1s were started so by hand
+# (systemd-run, setsid nohup: the controller ran them in the foreground).
+# SYSTEMD_RUN_DIR moves for the unit tests.
+SYSTEMD_RUN_DIR=/run/systemd/system
+phase1_detach() {
+    local dir=$1 self=$2 pid scope=() body
+    if is_puppy; then
+        echo "bs1-backup --detach: Puppy's /run is in the save layer, which phase 1 backs up: run it in the foreground" >&2
+        return 2
+    fi
+    # shellcheck disable=SC2174  # its parent is the system's /run
+    mkdir -p -m 700 "$dir" || { echo "can't make $dir" >&2; return 2; }
+    pid=$(cat "$dir/phase1.pid" 2>/dev/null)
+    if [[ $pid =~ ^[0-9]+$ && ! -e $dir/phase1.exit ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "a detached phase 1 is running already (pid $pid): its output is in $dir/phase1.out" >&2
+        return 2
+    fi
+    rm -f "$dir/phase1.exit" "$dir/phase1.pid"
+    : >"$dir/phase1.out"
+    # shellcheck disable=SC2016  # expanded by the detached bash
+    body='echo $$ >"$0/phase1.pid"; "$1" "$2"; echo $? >"$0/phase1.exit"'
+    if [[ $OSTYPE == freebsd* ]]; then
+        daemon -o "$dir/phase1.out" "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >/dev/null 2>&1 ||
+            { echo "daemon couldn't start phase 1" >&2; return 2; }
+    else
+        if [[ -d $SYSTEMD_RUN_DIR ]] && command -v systemd-run >/dev/null; then
+            scope=(systemd-run --scope --quiet --unit="bs1-phase1-$(date -u +%Y%m%d%H%M%S)" --description="BackShot1 phase 1 (bs1-backup --detach)")
+        fi
+        ${scope[@]+"${scope[@]}"} setsid -f "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >>"$dir/phase1.out" 2>&1 ||
+            { echo "couldn't start phase 1${scope[*]:+ (in a scope of its own, by systemd-run)}" >&2; return 2; }
+    fi
+    echo "started: output in $dir/phase1.out, exit status in $dir/phase1.exit"
+}
+if [[ ${1:-} == --detach ]]; then
+    [[ $# -eq 1 ]] || { echo "usage: bs1-backup --detach (phase 1, no other option)" >&2; exit 2; }
+    phase1_detach "$SYS_RUN/backotter" "$(readlink -f "$0")"
+    exit
+fi
 
 trap 'rawpart_unstage; drop_tree' EXIT
 trap 'die "interrupted"' INT TERM HUP
@@ -642,6 +700,18 @@ cp /etc/fstab "$B/fstab" 2>/dev/null
 swap_names >"$B/swap-names.txt"
 lvmid_record >"$B/lvmid.txt" 2>&1
 grep -q '^EMBED ' "$B/lvmid.txt" && say "GRUB embeds an lvmid: $(awk '$1 == "EMBED" { print $2 " " $3 }' "$B/lvmid.txt" | tr '\n' ' ')"
+# The btrfs filesystems' subvolumes, nested ones too, for bs1-verify (GF3):
+# an empty record on a system without btrfs.  Not fatal: without it verify
+# compares no subvolumes, as for a backup from before this.
+if [[ $OSTYPE != freebsd* ]]; then
+    if why=$(btrfs_subvols "$disk" 2>&1 >"$B/btrfs-subvolumes.txt"); then
+        n=$(grep -c '^fs' "$B/btrfs-subvolumes.txt")
+        [[ $n -eq 0 ]] || say "btrfs: $(grep -c '^subvol' "$B/btrfs-subvolumes.txt") subvolumes on $n filesystems, for verify (baseline/btrfs-subvolumes.txt)"
+    else
+        rm -f "$B/btrfs-subvolumes.txt"
+        say "WARNING: the btrfs subvolumes aren't recorded (${why:-no reason given}): verify won't compare them"
+    fi
+fi
 failed_units >"$B/failed-units.txt"
 # SteamOS: with the dump's layout, which says which copied-up /etc upper
 # entries load will rewrite (bs1-manifest's OVL_UNPAIRED).

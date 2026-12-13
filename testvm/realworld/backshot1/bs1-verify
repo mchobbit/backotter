@@ -79,6 +79,11 @@
 # (truenas_db_same): the manifest leaves its bytes, which a boot writes
 # again, to that.
 #
+# On every Linux system with btrfs it compares the subvolumes, nested ones
+# too, by path and read-only flag, with those phase 1 recorded
+# (btrfs_subvols_check); a baseline from before that has no record, and is
+# said to be skipped.
+#
 # The check and --boot hold a sleep, idle and lid-switch inhibitor while
 # they run (hold_awake in bs1-common).
 #
@@ -473,6 +478,111 @@ lvmid_record >"$ATTEMPT/lvmid-after.txt" 2>&1
 if grep -qs '^EMBED ' "$ATTEMPT/lvmid-after.txt" "$RUN/baseline/lvmid.txt"; then
     check "GRUB's embedded lvmid is /boot/grub's restored LV, $(awk '$1 == "GRUBLV" { print $3 " " $2 }' "$ATTEMPT/lvmid-after.txt"), in $(grep -c '^EMBED ' "$ATTEMPT/lvmid-after.txt") EFI binaries" lvmid_ok "$ATTEMPT/lvmid-after.txt"
 fi
+
+# btrfs_subvols_compare BEFORE AFTER [REFORMAT]: btrfs_subvols' records (bs1-common)
+# of the baseline and of this boot, compared by path and read-only flag,
+# never by ID; each filesystem by where it is mounted (its KEY).  Only what
+# the backup reached is compared: a subvolume under one of the baseline's
+# mounts of it, as the tree binds them (Timeshift's, at the top level
+# outside every mount, are left out of the backup, README BigLinux), and
+# never one a snapshotter owns: what is under a .snapshots directory
+# (snapper's, @/.snapshots/N/snapshot), under timeshift-btrfs/, or under
+# whatever is mounted at /.snapshots (AnduinOS's @snapshots), which may
+# come and go between phase 1 and this (gentoo-finish.md's Risks).  A
+# filesystem mounted at a REFORMAT file's MOUNT (bs1-restore --reformat) is
+# not compared.  Prints a line a filesystem and each difference under it;
+# exit 1 if any.
+btrfs_subvols_compare() {
+    python3 - "$@" <<'PY'
+import os, sys
+
+def load(path):
+    fs, mounts, subs = {}, {}, {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            x = line.rstrip("\n").split("\t")
+            if x[0] == "fs" and len(x) >= 3:
+                fs[x[1]] = x[2]
+            elif x[0] == "mount" and len(x) >= 4:
+                mounts.setdefault(x[1], []).append((x[2], x[3]))
+            elif x[0] == "subvol" and len(x) >= 4:
+                subs.setdefault(x[1], {})[x[3]] = x[2]
+    return fs, mounts, subs
+
+bfs, bmounts, bsubs = load(sys.argv[1])
+afs, amounts, asubs = load(sys.argv[2])
+reformat = set()
+if len(sys.argv) > 3 and os.path.isfile(sys.argv[3]):
+    with open(sys.argv[3]) as f:
+        reformat = {ln.split("=", 1)[0] for ln in f if "=" in ln}
+# The restored system's filesystems, by each place one is mounted.
+after_at = {t: key for key, ms in amounts.items() for t, _ in ms}
+snapdirs = {r.strip("/") for ms in bmounts.values() for t, r in ms if t == "/.snapshots" and r.strip("/")}
+
+def owned(p):
+    parts = p.split("/")
+    return ".snapshots" in parts[:-1] or parts[0] == "timeshift-btrfs" or any(p.startswith(d + "/") for d in snapdirs)
+
+bad = 0
+for key in sorted(bfs):
+    ms = bmounts.get(key, [])
+    if any(t in reformat for t, _ in ms):
+        print(f"btrfs at {key}: reformatted by the restore (--reformat), not compared")
+        continue
+    roots = [r.strip("/") for _, r in ms]
+
+    def kept(p):
+        return not owned(p) and any(r == "" or p == r or p.startswith(r + "/") for r in roots)
+
+    want = {p: ro for p, ro in bsubs.get(key, {}).items() if kept(p)}
+    left = len(bsubs.get(key, {})) - len(want)
+    note = f" ({left} left out: outside the backup's mounts, or a snapshotter's)" if left else ""
+    akey = after_at.get(key)
+    if akey is None:
+        print(f"btrfs at {key}: nothing is mounted there now, and the baseline has {len(want)} subvolumes there{note}")
+        bad = 1
+        continue
+    have = {p: ro for p, ro in asubs.get(akey, {}).items() if kept(p)}
+    missing = sorted(set(want) - set(have))
+    new = sorted(set(have) - set(want))
+    flipped = sorted(p for p in want if p in have and want[p] != have[p])
+    if not (missing or new or flipped):
+        print(f"btrfs at {key}: the baseline's {len(want)} subvolumes, the same{note}")
+        continue
+    bad = 1
+    print(f"btrfs at {key}: {len(want)} subvolumes before, {len(have)} now{note}")
+    for p in missing:
+        print(f"  missing: {p} ({want[p]})")
+    for p in new:
+        print(f"  new: {p} ({have[p]})")
+    for p in flipped:
+        print(f"  {p}: {want[p]} before, {have[p]} now")
+sys.exit(bad)
+PY
+}
+# btrfs_subvols_same: this boot's record (beside the restore's logs), against
+# the baseline's; its words in btrfs-subvolumes-compare.txt.
+btrfs_subvols_same() {
+    btrfs_subvols "$disk" >"$ATTEMPT/btrfs-subvolumes-after.txt" 2>"$ATTEMPT/btrfs-subvolumes-compare.txt" || return 1
+    btrfs_subvols_compare "$RUN/baseline/btrfs-subvolumes.txt" "$ATTEMPT/btrfs-subvolumes-after.txt" "$ATTEMPT/reformat" >"$ATTEMPT/btrfs-subvolumes-compare.txt"
+}
+# btrfs_subvols_check (GF3, docs/design/gentoo-finish.md): on every system,
+# ostree's included, the btrfs subvolumes are the baseline's.  A baseline
+# without the record (a phase 1 from before it: every backup on mybig512
+# until GF3) is skipped, and said; one with no btrfs in it has nothing to
+# compare.  Not on FreeBSD.
+btrfs_subvols_check() {
+    local base=$RUN/baseline/btrfs-subvolumes.txt
+    [[ -z $FREEBSD ]] || return 0
+    if [[ ! -e $base ]]; then
+        say "  skip  the btrfs subvolumes: the baseline has no btrfs-subvolumes.txt (a phase 1 from before they were recorded)"
+        return 0
+    fi
+    grep -q '^fs' "$base" || return 0
+    check "the btrfs subvolumes are the baseline's, by path and read-only flag (btrfs-subvolumes-compare.txt)" btrfs_subvols_same
+    [[ ! -s $ATTEMPT/btrfs-subvolumes-compare.txt ]] || head -n 20 "$ATTEMPT/btrfs-subvolumes-compare.txt" | sed 's/^/        /' | tee -a "$LOG"
+}
+btrfs_subvols_check
 
 step "the layout, as the restored system sees it"
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"

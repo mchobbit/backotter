@@ -98,6 +98,27 @@ caught at different moments; `bs1-manifest` tells those from real differences.
     backshot1 stage TOOLS_DIR     scripts and tools onto the backup drive
     backshot1 phase1              back up; check --read-data; prints RUN=...
 
+or, where the SSH connection may drop during phase 1 (a long backup, Wi-Fi,
+a controller that sleeps):
+
+    backshot1 phase1 --detach     the same, apart from the SSH session, polled
+
+`phase1 --detach` (GF3, docs/design/gentoo-finish.md) is phase 2's pattern
+on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
+-f` (FreeBSD: `daemon`), on systemd inside a scope of its own (`systemd-run
+--scope`, out of the SSH session's, which logind kills at its end where
+`KillUserProcesses` is set), and returns; its output goes to
+`/run/backotter/phase1.out` (FreeBSD: `/var/run/backotter`), its exit status
+to `phase1.exit` once it ends.  The controller polls that every 20 s, as
+`phase2` polls `restore.exit`, through dropped connections (it gives up once
+the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
+300; phase 1 then goes on there), then prints the output's last 30 lines,
+`UNLOCK=` and `RUN=` among them, and exits with phase 1's status.  A second
+`--detach` is refused while the first one's pid lives.  It replaces the
+A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
+failed on its own log written into `/` (Gentoo, below): the output stays in
+`/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up.
+
 The person clicks Done, which authorizes erasing the internal disk.  The stick and
 the backup drive stay plugged in.
 
@@ -235,7 +256,9 @@ Then:
     backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--erase-serial`, the internal
+`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
+a new backup first, with `phase1 --detach`, and the rounds restore that run
+(the refusals below then read its baseline).  `--erase-serial`, the internal
 disk's serial number from `thinkpad.conf`, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
@@ -2159,6 +2182,24 @@ phase 1 records each EFI binary's embedded ids in the baseline's
 `lvmid.txt`, and `verify` checks that every one is now the restored LV's
 `lvs -o vg_uuid,lv_uuid` (the restore's `lvmid-after.txt`), as HoltTest1's
 ht1.sh does.
+
+The btrfs subvolumes (GF3, docs/design/gentoo-finish.md; the A100's OpenRC
+run had a nested `/srv` subvolume nothing checked): phase 1 records each
+btrfs filesystem on the internal disk, its mounts and `btrfs subvolume list
+-a` (nested ones and those nothing mounts too, each read-only or not) in the
+baseline's `btrfs-subvolumes.txt`, and `verify`, on every system, ostree's
+too, records them again (`btrfs-subvolumes-after.txt`) and compares the set
+by path and read-only flag, never by ID (`btrfs-subvolumes-compare.txt`).
+Each filesystem is found by where it is mounted.  Only what the backup
+reached counts: a subvolume under one of the baseline's mounts of it
+(Timeshift's, at the top level outside every mount, are not), and never one
+a snapshotter owns, under a `.snapshots` directory, under
+`timeshift-btrfs/`, or under whatever is mounted at `/.snapshots`
+(AnduinOS's `@snapshots`), which may come and go between phase 1 and
+`verify`.  A subvolume missing, new or with its read-only flag changed
+fails `verify`; a filesystem `--reformat` remade isn't compared.  A
+baseline from before this (every backup on mybig512 until GF3) has no
+record: `verify` says it skips the check, and passes or fails on the rest.
 That's a check on the whole trip, `bko-holt`'s boot stage and the live backup
 included; SticTest1 is what tests `rustic-bko` itself, inode flags too.  A
 baseline taken before this has no attributes, and only the rest is compared.
@@ -2174,7 +2215,11 @@ more USB disk at the rescue boots, 2 GiB, raw (a btrfs labelled
 `BKOBACKUP`, an ext4, and an LVM PV of the group `bkobystander` with an
 ext4 LV): `bs1-restore` must log it as a bystander, never make it a target,
 leave its LV as active as it was, and leave the file's sha256 as it was.
-Add 2 to D for it.
+Add 2 to D for it.  `--detach` runs phase 1 as `phase1 --detach` does
+(`bs1-backup --detach`, its exit file polled, `RUN=` from the output's
+end); `--ssh-drop` with it starts phase 1 through a connection that stays
+open and, once phase 1 is backing up, kills that connection's sshd on the
+guest (SIGKILL, as a dropped link leaves it): phase 1 must still pass.
 
 **Where to run one.**  On any amd64 farm host that caches the guest, not
 just Chopin and Cinqcent, where the rehearsals below ran by habit.  Place it

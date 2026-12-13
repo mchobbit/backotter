@@ -15,7 +15,7 @@ unlock in QEMU. Unit tests are in
 **Status: the QEMU rehearsal passed on 2026-12-11 (all four boots, below).
 The farm guest lubuntu2604 was built on 2026-12-13 (`testvm/make-lubuntu.sh`,
 below), and HoltTest1 lub1 passed on Chopin, with fsmeta differences from
-the boot stage only; that result awaits the user's approval. No real run on
+the boot stage only; the user approved that result on 2026-12-13. No real run on
 the A100 has happened yet.**
 
 The script follows `kubuntu-bootstrap.sh` (docs/design/kubuntu.md) and keeps
@@ -427,7 +427,7 @@ What to watch in the first run: the initrd dracut remakes (mode, and
 boot asking on ttyS0 again, `EFI/ubuntu` and `EFI/BOOT` with the same file
 names as the source's, and the `boot stage` lines of `logs/fsjudge.txt`.
 
-### Result, 2026-12-13: HoltTest1 lub1 PASS (awaiting the user's approval)
+### Result, 2026-12-13: HoltTest1 lub1 PASS (approved by the user, 2026-12-13)
 
 The guest was built on Czerny (make-lubuntu.sh at 980cedbd, the test image
 `dev.20261212.cf9c247`). The install took 402 s, and the check boot saw

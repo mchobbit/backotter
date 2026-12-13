@@ -1251,6 +1251,18 @@ EOF
 # BackShot1 reaches EasyOS by its address, BS1_HOST) and no firewall step
 # (the image starts none).  No LUKS step: EasyOS's image is a FAT and a
 # plain ext4, and bko-holt refuses an fscrypt policy.
+
+# host_name_ours: /etc/hostname and the kernel's name agree, on SOURCE_HOST or
+# one of FORMER_NAMES.  For the checks below of systems whose host name adopt
+# doesn't set (EasyOS, Puppy): a backup from before the testbed was renamed
+# brings the former name back, and nothing here would ever change it.
+host_name_ours() {
+    local k
+    k=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    k=${k%%.*}
+    [[ -n $k && $(cat /etc/hostname 2>/dev/null) == "$k" && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" $k "* ]]
+}
+
 EASYOS_START=sshd-backshot1
 EASYOS_IMAGE_SSHD=/etc/init.d/sshd
 EASYOS_HOSTS_ALLOW=/etc/hosts.allow
@@ -1303,14 +1315,13 @@ easyos_check() {
         t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
         grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
     }
-    pc_host() { local k; k=$(cat /proc/sys/kernel/hostname 2>/dev/null); [[ $(cat /etc/hostname 2>/dev/null) == "$SOURCE_HOST" && ${k%%.*} == "$SOURCE_HOST" ]]; }
     # shellcheck disable=SC1091
     at=$( (. "$here/bs1-common" && easyos_wkg_at) ) || at=
     why=$(pc_session 2>&1) && why= || why=": ${why:0:300}"
     pc "the session is written straight to the disk (.zramtl.flg 0, / an overlay whose upper is .session/session1)$why" pc_session
     pc "the working partition is mounted at ${at:-/mnt/? (wkg_uuid= names none)}" findmnt -rn "${at:-/nonexistent}"
     h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
-    pc "the host name is $SOURCE_HOST (/etc/hostname, and the kernel's: ${h:-none})" pc_host
+    pc "the host name is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES} (/etc/hostname, and the kernel's: ${h:-none})" host_name_ours
     pc "root's authorized_keys has the drive's keys" pc_keys
     pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
     pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
@@ -1379,8 +1390,6 @@ puppy_check() {
         t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
         grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
     }
-    # Nothing is changed here, so a former name is as good (a restored backup).
-    pc_host() { [[ -n $h && $(cat /etc/hostname 2>/dev/null) == "${h%%.*}" && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" ${h%%.*} "* ]]; }
     pc_debian_off() { [[ ! -x /etc/init.d/ssh && ! -x /etc/init.d/avahi-daemon ]]; }
     pc_rules() {
         command -v iptables >/dev/null || return 1
@@ -1391,7 +1400,7 @@ puppy_check() {
     pc "PUPMODE is 12 (PUPSTATE says ${mode:-none}): the save folder is the overlay's upper, written as it goes" test "$mode" = 12
     pc "the frugal install's partition is mounted at /initrd/mnt/dev_save" findmnt -rn /initrd/mnt/dev_save
     h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
-    pc "the host name is $SOURCE_HOST (/etc/hostname, and the kernel's: ${h:-none})" pc_host
+    pc "the host name is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES} (/etc/hostname, and the kernel's: ${h:-none})" host_name_ours
     pc "root's authorized_keys has the drive's keys" pc_keys
     pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
     pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub

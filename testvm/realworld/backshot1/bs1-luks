@@ -1022,7 +1022,7 @@ lk_uki_map() {
         luks.key=*)
             rest=${t#*luks.key=} k=$rest
             if [[ $rest =~ ^($LK_UUID_RE)=(.*)$ ]]; then u=${BASH_REMATCH[1]} k=${BASH_REMATCH[2]}; vkey[$u]=$k; fi
-            [[ $k == "$LK_KEYSPEC" ]] || echo "bad $t: a key of its own"
+            lk_key_ours "$k" || echo "bad $t: a key of its own"
             ;;
         *) echo "bad $t: only rd.luks.name, rd.luks.uuid and rd.luks.options are moved into crypttab" ;;
         esac
@@ -1300,6 +1300,22 @@ lk_drive() {
     LK_KEYSPEC=$LK_PATH:LABEL=$BACKUP_LABEL
 }
 
+# lk_key_ours KEY: KEY is BackShot1's entry, for this drive or for one it was
+# adopted from before under another label (mybig512, until the testbeds got
+# drives of their own; a backup from then brings it back): its own path on the
+# drive with any label, or what the last record says.  Such an entry is
+# written anew for this drive; any other key file is the user's, and stays.
+lk_key_ours() {
+    local p l
+    [[ $1 != "$LK_KEYSPEC" ]] || return 0
+    if [[ $1 == "$LK_PATH:LABEL="* ]]; then
+        l=${1#"$LK_PATH:LABEL="}
+        [[ ! $l =~ ^[A-Za-z0-9._-]+$ ]] || return 0
+    fi
+    p=$(lk_rec_field path) && l=$(lk_rec_field label) || return 1
+    [[ -n $p && -n $l && $1 == "$p:LABEL=$l" ]]
+}
+
 # Ubuntu's ZFS keystore (26.10's "ZFS + encryption", the Thinkpad
 # 2026-11-19): the pool POOL is natively encrypted, keylocation=
 # file:///run/keystore/POOL/system.key, and that file is on ext4 in LUKS2 on
@@ -1468,8 +1484,9 @@ lk_r_own_key() {
     local w
     for w in $(cat "$LK_CMDLINE") $(lk_r_base | grep -v '^[[:space:]]*#' | tr -s '"'"'"'"' ' '); do
         case $w in
-        rd.luks.key=$LK_KEYSPEC | rd.luks.key.tout=*) ;;
-        rd.luks.key=* | GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
+        rd.luks.key.tout=*) ;;
+        rd.luks.key=*) lk_key_ours "${w#rd.luks.key=}" || { echo "$w"; return 0; } ;;
+        GRUB_CMDLINE_LINUX*=rd.luks.key=*) echo "$w"; return 0 ;;
         esac
     done
     return 1
@@ -2097,7 +2114,7 @@ luks_adopt() {
         [[ $family == D && -n $(lk_keyscript "$o") ]] && lk_ks_ours "$o" && kf=no
         # Own: a key file in crypttab (not ours), a token, or (busybox
         # encrypt, Alpine's mkinitfs) a key file built into the initramfs.
-        if [[ -n $line && $kf == yes && $k != none && $k != - && $k != "$LK_KEYSPEC" ]] ||
+        if { [[ -n $line && $kf == yes && $k != none && $k != - ]] && ! lk_key_ours "$k"; } ||
            [[ -n $line && ($o == *tpm2-device=* || $o == *fido2-device=* || $o == *pkcs11-uri=*) ]] ||
            { [[ $early == yes ]] && { [[ $cmdline =~ $re_cryptkey ]] || [[ " $files " == *" /crypto_keyfile.bin "* ]]; }; } ||
            { [[ $family:$early == R:no ]] && lk_dmcrypt_own "$name"; }; then
@@ -2719,7 +2736,7 @@ lk_nixos() {
         if [[ -z $found ]]; then unhandled+=("$name isn't in boot.initrd.luks.devices (stage 1 doesn't open it)"); continue; fi
         if [[ $found != "$name" ]]; then unhandled+=("$name is $found in boot.initrd.luks.devices"); continue; fi
         # Own: a key file not ours, or a token.
-        if [[ $hw == hw || ($k != - && $k != "$LK_KEYSPEC" && $k != "$LK_NIX_COPY") ]]; then
+        if [[ $hw == hw ]] || { [[ $k != - && $k != "$LK_NIX_COPY" ]] && ! lk_key_ours "$k"; }; then
             own_list+=("$name:$uuid")
             continue
         fi

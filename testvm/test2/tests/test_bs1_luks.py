@@ -68,6 +68,15 @@ class Tmp(unittest.TestCase):
         self.bin = self.t / "bin"
         self.bin.mkdir()
 
+    # The drive bs1-adopt runs from, where a class's adopt() takes it.
+    label = "mybig512"
+
+    def other_drive(self, label="bs1-a100"):
+        """bs1-adopt from another drive from now on; its key spec."""
+        self.label = label
+        exe(self.bin / "blkid", f"#!/bin/sh\necho {label}\n")
+        return KEYSPEC.replace("mybig512", label)
+
     def env(self, **kw):
         return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", **kw}
 
@@ -894,7 +903,7 @@ class AdoptR(Tmp):
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
             LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{self.mods}" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
             LK_GRUB_DEFAULT="{self.grub}" LK_GRUB_CFGS="{t}/boot/grub/grub.cfg {t}/boot/grub2/grub.cfg" LK_DMCRYPT="{self.dmcrypt}"
-            here="{self.here}" init={self.init} BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            here="{self.here}" init={self.init} BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
             internal_disk() {{ echo vda; }}
             is_abroot() {{ false; }}
             lk_generator() {{ echo dracut; }}
@@ -961,6 +970,22 @@ class AdoptR(Tmp):
         self.assertFalse((t / "usr/local/lib/backshot1/unlock-key").exists())
         self.assertFalse((t / "etc/backshot1").exists())
         self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (2, 2))
+
+    def test_again_from_another_drive(self):
+        # The key on this boot's command line is the former drive's, and
+        # BackShot1's all the same: not "a key of its own" (family A).
+        self.adopt()
+        new = self.other_drive()
+        (self.t / "proc-cmdline").write_text(f"BOOT_IMAGE=/vmlinuz root=UUID=r ro rd.luks.uuid={UUID} rd.luks.key={KEYSPEC} rd.luks.key.tout=30\n")
+        out = self.adopt()
+        self.assertIn(f"family R (initramfs: dracut): cryptroot:{UUID}:R; own: cryptdata:{OTHER}", out)
+        self.assertIn("label=bs1-a100\n", self.rec())
+        for f in (self.grub, self.cfg):
+            self.assertIn(f"rd.luks.key={new} ", f.read_text())
+            self.assertNotIn("mybig512", f.read_text())
+        self.assertEqual((self.count("remakes"), self.count("mkconfigs")), (2, 2))
+        self.adopt("luks_off")
+        self.assertEqual(self.grub.read_text(), GENTOO_GRUB)
 
     def test_a_menu_that_lost_the_key_is_written_again(self):
         self.adopt()
@@ -1521,7 +1546,7 @@ class AdoptUki(Tmp):
             LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/etc/crypttab" LK_CRYPTTAB_INI="{self.ini}" LK_MKI_CONF_D="{t}/etc/mkinitcpio.conf.d"
             LK_IMG_DIRS="{t}/efi" LK_UKI_PRESETS="{t}/etc/mkinitcpio.d" LK_UKI_FILES="{self.cmdline} {t}/usr/lib/kernel/cmdline"
             LK_UKI_DROPIN="{t}/etc/cmdline.d" LK_STUB_INFO="{self.stub}"
-            here="{self.drive}/backshot1" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            here="{self.drive}/backshot1" init=systemd BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
             is_abroot() {{ false; }}
             lk_generator() {{ echo mkinitcpio; }}
@@ -1579,6 +1604,18 @@ class AdoptUki(Tmp):
         self.assertFalse((self.t / "etc/backshot1").exists())
         self.assertEqual(self.remakes(), 2)
         self.assertEqual(self.uki(), self.LINE.strip())
+
+    def test_again_from_another_drive(self):
+        self.adopt()
+        self.boot()
+        new = self.other_drive()
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: mkinitcpio): root:{UUID}:S", out)
+        self.assertEqual(self.ini.read_text(), f"root\tUUID={UUID}\t{new}\tdiscard,keyfile-timeout=30s\n")
+        self.assertEqual(self.remakes(), 2)
+        self.adopt("luks_off")
+        self.assertFalse(self.ini.exists())
+        self.assertEqual(self.cmdline.read_text(), self.LINE)
 
     def test_an_existing_crypttab_initramfs_line(self):
         # The command line's options were in force, not the line's; its
@@ -3191,7 +3228,7 @@ class GrubBlsFakes(Tmp):
             LK_DRACUT_CONF="{self.conf}" LK_DRACUT_MODS="{t}/usr/lib/dracut/modules.d" LK_DRACUT_MAIN="{t}/etc/dracut.conf"
             LK_GRUB_DEFAULT="{self.grub}" LK_GB_ENTRIES="{t}/boot/loader/entries" LK_GB_KCMDLINE="{self.kcmd}" LK_GRUBENV="{self.grubenv}"
             UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
-            here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            here="{self.here}" init=systemd BACKUP_LABEL={self.label} INTERNAL_SERIAL=S1
             internal_disk() {{ echo nvme0n1; }}
             is_abroot() {{ false; }}
             lk_generator() {{ echo {self.gen}; }}
@@ -3247,6 +3284,49 @@ def gb_grubenv(kernelopts):
 
 
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptNix(Tmp):
+    """lk_nixos's choice between its own key and the user's, with the
+    configuration nix would evaluate given."""
+
+    def nixos(self, key, label="bs1-a100", rec=""):
+        t = self.t
+        (t / "importer.nix").write_text("./backshot1-luks.nix\n")
+        (t / "rec").write_text(rec)
+        script = textwrap.dedent(f"""\
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/rec"
+            LK_NIX_IMPORTER="{t}/importer.nix" LK_NIX_MODULE="{t}/backshot1-luks.nix"
+            LK_PATH=/backshot1/keys/disk-passphrase BACKUP_LABEL={label}
+            LK_KEYSPEC=$LK_PATH:LABEL=$BACKUP_LABEL
+            lk_nix_devices() {{ echo "systemd yes"; echo "dev root /dev/disk/by-uuid/{UUID} {key} -"; }}
+            lk_nix_eval() {{ echo '"/nix/store/new-initrd"'; }}
+            lk_grub_luks() {{ :; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; }}
+            lk_nix_check() {{ true; }}
+            lk_nixos "/dev/vda2 {UUID} root" ext4
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def test_the_former_drives_key_is_ours(self):
+        out = self.nixos(KEYSPEC)
+        self.assertIn(f"family N (NixOS, systemd stage 1): root:{UUID}:N", out)
+        self.assertIn("/backshot1/keys/disk-passphrase:LABEL=bs1-a100", (self.t / "backshot1-luks.nix").read_text())
+        self.assertTrue((self.t / "remakes").exists())
+
+    def test_a_path_the_last_record_names(self):
+        # Scripts staged in another directory of the former drive.
+        old = "/old/backshot1/keys/disk-passphrase:LABEL=mybig512"
+        self.assertIn("family N", self.nixos(old, rec="label=mybig512\npath=/old/backshot1/keys/disk-passphrase\n"))
+
+    def test_the_users_key_stays(self):
+        out = self.nixos("/keys/root.key:LABEL=mybig512", rec="label=mybig512\npath=/backshot1/keys/disk-passphrase\n")
+        self.assertIn("own: every LUKS volume unlocks with no one typing", out)
+        self.assertFalse((self.t / "backshot1-luks.nix").exists())
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
 class AdoptGrubBls(GrubBlsFakes):
     """luks_adopt and luks_off on dracut with GRUB's BLS entries (Nobara 44:
     rd.luks.options=UUID=... on every entry, /etc/kernel/cmdline, GRUB's
@@ -3267,6 +3347,50 @@ class AdoptGrubBls(GrubBlsFakes):
     @staticmethod
     def stripped(s):
         return s.replace(f" {GB_OPT}", "").replace(f"rd.luks.options={UUID}=discard ", "")
+
+    def test_again_from_another_drive(self):
+        # The live A100 (Nobara on LUKS, adopted from mybig512) and the stick
+        # bs1-a100: the former drive's key entry is BackShot1's, so it is
+        # moved to the new drive, not recorded as the system's own key file.
+        before = self.files()
+        self.adopt()
+        self.boot()
+        new = self.other_drive()
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): luks-{UUID}:{UUID}:S", out)
+        self.assertIn("family=S\ngenerator=dracut\nlabel=bs1-a100\n", self.rec())
+        self.assertEqual(self.tab.read_text(), f"# /etc/crypttab\nluks-{UUID}\tUUID={UUID}\t{new}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n")
+        self.assertIn(f"luks-{UUID}\tUUID={UUID}\t{new}\t", self.image()["etc/crypttab"])
+        self.assertEqual(len(self.dracut_calls()), 2)
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.adopt("luks_off")
+        self.assertEqual(self.files(), before, "--luks-off still puts back what was there before the first adopt")
+
+    def test_a_system_taken_for_its_own_is_put_right(self):
+        # What the fault left: the record says own, and the new label, over a
+        # crypttab with the former drive's entry.
+        self.adopt()
+        self.boot()
+        new = self.other_drive("bs1-x13")
+        rec = self.t / "etc/backshot1/luks-unlock"
+        rec.write_text(f"family=own\ngenerator=dracut\nlabel=bs1-x13\npath=/backshot1/keys/disk-passphrase\nvolumes=''\nown='luks-{UUID}:{UUID}'\n")
+        out = self.adopt()
+        self.assertIn("family S", out)
+        self.assertIn(f"\t{new}\t", self.tab.read_text())
+
+    def test_a_key_file_of_the_users_stays(self):
+        # On a drive of the user's own, and one named as the former drive at
+        # another path.
+        for key in ("/etc/cryptsetup-keys.d/root.key", "/keys/root.key:LABEL=mybig512", "/backshot1/keys/other:LABEL=mybig512",
+                    "/backshot1/keys/disk-passphrase:UUID=1234-5678", "/mnt/backshot1/keys/disk-passphrase:LABEL=mybig512"):
+            with self.subTest(key=key):
+                tab = f"luks-{UUID} UUID={UUID} {key} luks,discard,x-initrd.attach\n"
+                self.tab.write_text(tab)
+                self.other_drive()
+                out = self.adopt()
+                self.assertIn("own: every LUKS volume unlocks with no one typing", out)
+                self.assertEqual(self.tab.read_text(), tab)
 
     def test_adopt_rerun_reboot_and_off(self):
         before = self.files()

@@ -477,7 +477,10 @@ output on 2026-12-12. Records: cinqcent `/bkoscratch/holttest1d/kaos1`.
 kaos1's boot-state check compared nothing ("boot state as the source's ()"):
 dinit's `rcboot.sh` makes `/run/systemd/system`, so ht1.sh's `BOOTSTATE`
 asked a `systemctl` that KaOS doesn't have, on both sides. Fixed 2026-12-13:
-systemd must be PID 1, and KaOS gets the dinit branch. A rerun is pending.
+systemd must be PID 1, and KaOS gets the dinit branch (8d34ec22). The rerun
+`kaos2` (cinqcent, 2026-12-13, the same holt-bin) gave `RESULT: PASS`, with
+the same fsmeta and judge figures, and its check lists `down hwclock` (QEMU's
+HPET, "Rehearsal 6") on the source and the restored system alike.
 
 ## Disk and network drivers (2026-12-13)
 
@@ -531,6 +534,30 @@ efibootmgr -n "$n" && umount /mnt/bs1-backup && systemctl reboot
 Someone at the machine types the passphrase (`keys/disk-passphrase`'s; it is
 written nowhere else) at dracut's prompt. Every boot is attended (below), so
 this run goes first in a series of restore tests.
+
+### Result: x13, 2026-12-13, PASS
+
+Run `kaos-20261213-162117` (attended; the user typed the passphrase at three
+boots). The bootstrap was 79377dde, the driver og1's 17ddf4b1 (its bs1-*
+staged again from 9ef16a87 for `verify`), bko-holt 0b642f729731,
+rustic-bko 0.12.0+backotter.8.
+
+- Install: about 5.5 min from the stick. `pcieportdrv` was met and dropped,
+  as foreseen; the host-only image and cdc_ncm (a USB adapter) worked.
+- Phase 1: 295868 files, 9.6 GiB, 3.5 GiB in the repository on Bigfoot's
+  REST server; `check --read-data` passed. The first run of a network
+  repository through phase 1, plan, phase 2 and verify.
+- Phase 2: `bko-holt load` wiped and rebuilt the disk (the restore stage 88 s),
+  `rustic-bko diff` 0 differences, RESULT: PASS.
+- verify on the first boot: RESULT: PASS. 312157 files compared, 0 missing,
+  2 added and 19 changed, none unexpected; booted from the restored ESP's
+  entry; the package list is the same. One check was n/a (failed services:
+  the baseline was taken by a driver that didn't ask dinit); by hand,
+  `dinitctl list` was the same before and after, all 41 services up.
+- The stick must be in a laptop port: on a USB hub it dropped off the bus for
+  10 s before the install, and the live system lost its root.
+- Records: Bigfoot `~/backotter-work/backshot1-runs/214532A60C34/`, the
+  restore's in `~/backotter-work/kaos-tools/x13-restore`.
 
 ## BackShot1 and bko-holt on KaOS
 
@@ -630,14 +657,19 @@ system):
   XFS on the drive, but took KaOS's PID 1 (`init`, a link to dinit) for
   sysvinit until rehearsal 6 (above).
 
+Settled on the installed x13 system (2026-12-13):
+
+- os-release: `VERSION="2026"`, `PRETTY_NAME="KaOS (2026)"`, `BUILD_ID=rolling`,
+  no `VERSION_ID` (the scenario's copy differs in the fields bko-holt
+  doesn't match on).
+- The hook script is as described above: `dracut -f --no-hostonly-cmdline
+  --omit "systemd ..."` for the main image, `--no-hostonly` added for the
+  fallback, for the one `KERNEL_VERSION` written in it.
+- The dump names dracut as the generator and limine as the loader.
+
 Still open:
 
-- Rehearsal 7 PASSed (copland, 2026-12-12); HoltTest1 `kaos1` PASSed and
-  its restore output is approved ("HoltTest guest", above). Next: the real
-  run on the Thinkpad, only when the user says so.
-- The guest's own os-release (the unit test's copy is the filesystem
-  package's, not read from an installed system) and the installed hook
-  script's text. Both are checked when the rehearsal first runs.
-- Whether the dump names dracut or mkinitcpio as the generator. Both lead
-  to the same remake.
-- **docs/design/bs1-all.md:** KaOS would be a new row after 40 (EasyOS).
+- **Unattended unlock.** bs1-luks's family R (dracut without systemd) writes
+  `rd.luks.key=` through GRUB only, so KaOS is family A. A Limine path would
+  make it unattended; the user decides.
+- A dump with no BootCurrent doesn't identify Limine, and load refuses it.

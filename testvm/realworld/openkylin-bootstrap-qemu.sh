@@ -61,20 +61,23 @@
 #              ESP, /data DATA, /home and /root bound from it, crypttab's
 #              "nvme0n1p3_crypt PARTUUID=<p3> none luks"; no installer
 #              package; the user bko; sshd and avahi enabled; whether
-#              /run/ostree-booted exists (bs1-luks's family A test).  Then
-#              BackShot1's scripts staged on the drive as `backshot1 stage`
-#              does (bs1.conf: okytest, BKOOKYTEST, mybig512); bs1-adopt
-#              (sshd -T lets root in by key; the record; with family D,
-#              crypttab's line the installer's with BackShot1's keyscript
-#              after luks, the keyscript and the initramfs-tools hook, and
-#              the initramfs GRUB boots (the BLS entry of the running
-#              deployment, under /boot/ostree) has the keyscript and the
-#              record; with family A, crypttab untouched); bs1-adopt again
-#              (nothing changed or remade); the passphrase in neither log
-#   openkylin-drive    family D only: the disk and the drive, nothing typed:
-#                      it answers, and bs1-verify --unlock says UNLOCK=drive
+#              /run/ostree-booted exists.  Then BackShot1's scripts staged
+#              on the drive as `backshot1 stage` does (bs1.conf: okytest,
+#              BKOOKYTEST, mybig512); bs1-adopt (sshd -T lets root in by
+#              key; family D, which bs1-luks gives openKylin's ostree for
+#              its initramfs-tools (docs/design/openkylin.md, "Rehearsal
+#              ten"), in the record; crypttab's line the installer's with
+#              BackShot1's keyscript after luks, the keyscript and the
+#              initramfs-tools hook, and the initramfs GRUB boots (the BLS
+#              entry of the running deployment, under
+#              /boot/ostree/openkylin-<bootcsum>/) has the keyscript, the
+#              record and xfs); bs1-adopt again (nothing changed or
+#              remade); the passphrase in neither log
+#   openkylin-drive    the disk and the drive, nothing typed (family D's
+#                      keyscript reads the key from the drive): it answers,
+#                      and bs1-verify --unlock says UNLOCK=drive
 #   openkylin-nodrive  the disk alone: the passphrase typed (after the
-#                      keyscript's 30 s wait with family D), bs1-verify
+#                      keyscript's 30 s wait for the drive), bs1-verify
 #                      --unlock (from a copy in /run) says it was typed; the
 #                      passphrase in no file of /etc, /root, /var/log,
 #                      /var/tmp, /data or /boot
@@ -115,24 +118,21 @@ check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
 # The record's fields as the rehearsal prints them (REC_FIELDS, run on the
 # guest after sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must
-# have written for UUID with FAMILY (want_record), the key on the drive's
-# XFS either way.  volumes= lists only the volumes BackShot1 unlocks from
-# the drive, as NAME:UUID:HOW (bs1-unlock-key and bs1-common's unlock_mode
-# read it so): family D, the installer's volume by D's keyscript.  Family A
-# unlocks nothing, so bs1-luks writes no volume for any OS (lk_record's
-# VOLUMES ""; unlock_mode says every open volume was typed), and its
-# generator is lk_generator's: "prebuilt" wherever /run/ostree-booted
-# exists, as on openKylin (rehearsal ten), whatever made the initramfs.
-# A's reason is checked apart (OSTREE_REASON).
+# have written for the volume UUID (want_record): family D, the generator
+# initramfs-tools (bs1-luks's lk_generator on an ostree system whose
+# ostree-aware update-initramfs writes the image the booted entry loads;
+# rehearsal ten, before that, had family A, the generator prebuilt and no
+# volume), the key on the drive's XFS.  volumes= lists the volumes
+# BackShot1 unlocks from the drive, as NAME:UUID:HOW (bs1-unlock-key and
+# bs1-common's unlock_mode read it so): the installer's volume by D's
+# keyscript.
 REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
 want_record() {
-    case $2 in
-    D) echo "family=D generator=initramfs-tools volumes=$MAP:$1:D label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs" ;;
-    *) echo "family=$2 generator=prebuilt volumes= label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs" ;;
-    esac
+    echo "family=D generator=initramfs-tools volumes=$MAP:$1:D label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"
 }
-# bs1-luks's reason for family A on an ostree-booted system.
-OSTREE_REASON='ostree (bko-holt load refuses LUKS there)'
+# The initramfs the booted BLS entry loads, as kylin's update-initramfs
+# writes it (a glob, BOOTED_INITRD's output).
+OSTREE_INITRD='/boot/ostree/openkylin-*/initramfs-*.img'
 # want_crypttab PARTUUID: crypttab's line after bs1-adopt with family D: the
 # installer's "nvme0n1p3_crypt PARTUUID=<p3> none luks" with BackShot1's
 # keyscript after luks, tab-separated as bs1-luks's lk_tab_edit writes it.
@@ -389,9 +389,8 @@ adopt() {
     on root ". /etc/backshot1/luks-unlock && $REC_FIELDS" >"$W/luks-record.txt" 2>&1 || true
     cat "$W/luks-record.txt"
     family=$(sed -n 's/^family=\([A-Z]\) .*/\1/p' "$W/luks-record.txt")
-    echo "  bs1-luks's family: ${family:-none} (the design notes guessed D; A if /run/ostree-booted exists)"
-    check "the record: $(want_record "$uuid" "${family:-?}")" grep -qxF "$(want_record "$uuid" "${family:-?}")" "$W/luks-record.txt"
-    [[ $family != A ]] || check "the record's reason: $OSTREE_REASON" on root ". /etc/backshot1/luks-unlock && test \"\$reason\" = '$OSTREE_REASON'"
+    echo "  bs1-luks's family: ${family:-none} (D expected: openKylin's initramfs-tools on ostree)"
+    check "the record: $(want_record "$uuid")" grep -qxF "$(want_record "$uuid")" "$W/luks-record.txt"
     on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
     if [[ $family == D ]]; then
         check "crypttab: $MAP's line, its only one, the installer's with BackShot1's keyscript after luks" \
@@ -402,6 +401,7 @@ adopt() {
                      grep -qw xfs /etc/initramfs-tools/hooks/backshot1"
         initrd=$(on root "$BOOTED_INITRD" || true)
         echo "  the initramfs GRUB boots: $initrd"
+        check "it is kylin's, in the bootcsum dir ($OSTREE_INITRD)" sh -c 'case $1 in $2) exit 0 ;; esac; exit 1' sh "$initrd" "$OSTREE_INITRD"
         on root "lsinitramfs '$initrd' | sed 's|^\./||'" >"$W/initrd-list.txt" 2>&1 || true
         check "that initramfs has the keyscript, the record and xfs" \
             sh -c "grep -qx usr/local/lib/backshot1/unlock-key '$W/initrd-list.txt' && grep -qx etc/backshot1/luks-unlock '$W/initrd-list.txt' &&
@@ -411,7 +411,7 @@ adopt() {
         check "its cryptroot/crypttab gives $MAP BackShot1's keyscript" \
             grep -qE "^${MAP}[[:space:]].*keyscript=/usr/local/lib/backshot1/unlock-key" "$W/initrd-crypttab.txt"
     else
-        check "crypttab as the installer left it (family ${family:-none}: nothing to unlock from the drive)" cmp -s "$W/crypttab.installed" "$W/crypttab.adopted"
+        check "crypttab as the installer left it (family ${family:-none})" cmp -s "$W/crypttab.installed" "$W/crypttab.adopted"
     fi
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e

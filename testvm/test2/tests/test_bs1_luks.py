@@ -2510,6 +2510,279 @@ class AdoptD(Tmp):
         self.assertIn(f"luks-{MX_HOME}\tUUID={MX_HOME}\t{KEYSPEC}\tluks,discard,keyfile-timeout=30s\n", (self.t / "crypttab").read_text())
 
 
+OKY_UUID = "b2550f1e-7d3c-4a8e-9c61-0e5f2a7b4c93"
+OKY_PART = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+OKY_KV = "7.0.0-4-generic"
+OKY_CSUM = "0c11a7e3b5d94f2c8e6a1b0d7f3c5e9a2b4d6f8e0a1c3e5b7d9f1a3c5e7b9d0f"
+OKY_OSTREE = f"/ostree/boot.1/openkylin/{OKY_CSUM}/0"
+OKY_RELEASE = ("[info]\nversion=openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n"
+               "[metadata]\nversion=3227.0001\nupdate-type=kylin-update-desktop-system\n")
+# openKylin's /usr/sbin/update-initramfs, the lines that make it ostree-aware.
+OKY_UPDATE_INITRAMFS = """#!/bin/sh
+# kylin's update-initramfs (excerpt)
+if [ -f "/etc/ostree-release" ] && [ -d "/boot/ostree" ]; then
+\tBOOTDIR="/boot/ostree/$OSTREE_NAME-$BOOTCSUM"
+fi
+"""
+# Debian's: /boot/initrd.img-KVER, which no ostree entry loads.
+DEBIAN_UPDATE_INITRAMFS = "#!/bin/sh\nBOOTDIR=/boot\ninitramfs=\"${BOOTDIR}/initrd.img-${version}\"\n"
+
+
+class OstreeFakes(Tmp):
+    """A fake openKylin 3.0 SP1 as rehearsal ten booted it (docs/design/
+    openkylin.md): /run/ostree-booted, kylin's ostree-release, two ostree BLS
+    entries on the separate /boot (the booted one's ostree= on the command
+    line), both loading /ostree/openkylin-BOOTCSUM/initramfs-KVER.img, and
+    kylin's ostree-aware update-initramfs."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.csumdir = t / f"boot/ostree/openkylin-{OKY_CSUM}"
+        self.csumdir.mkdir(parents=True)
+        (t / "boot/loader/entries").mkdir(parents=True)
+        (t / "run").mkdir()
+        (t / "etc").mkdir()
+        (t / "run/ostree-booted").write_text("")
+        (t / "etc/ostree-release").write_text(OKY_RELEASE)
+        self.image = self.csumdir / f"initramfs-{OKY_KV}.img"
+        self.image.write_text("installer's")
+        (t / f"boot/initrd.img-{OKY_KV}").write_text(".kylin-post-actions'")
+        for n, serial in ((1, 1), (2, 0)):
+            (t / f"boot/loader/entries/ostree-{n}.conf").write_text(
+                f"title openKylin 3.0 (ostree:{n - 1})\nversion {n}\n"
+                f"linux /ostree/openkylin-{OKY_CSUM}/vmlinuz-{OKY_KV}\n"
+                f"initrd /ostree/openkylin-{OKY_CSUM}/initramfs-{OKY_KV}.img\n"
+                f"options root=/dev/mapper/kylin--vg-root quiet splash ostree=/ostree/boot.1/openkylin/{OKY_CSUM}/{serial}\n")
+        (t / "proc-cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/ostree/openkylin-{OKY_CSUM}/vmlinuz-{OKY_KV} "
+                                        f"root=/dev/mapper/kylin--vg-root quiet splash ostree={OKY_OSTREE}\n")
+        exe(self.bin / "update-initramfs", OKY_UPDATE_INITRAMFS)
+
+    def vars(self):
+        t = self.t
+        return (f'LK_OSTREE_BOOTED="{t}/run/ostree-booted" LK_OSTREE_RELEASE="{t}/etc/ostree-release" '
+                f'LK_CMDLINE="{t}/proc-cmdline" LK_GB_ENTRIES="{t}/boot/loader/entries" LK_BOOT="{t}/boot"')
+
+    def call(self, expr):
+        script = f'. "{BS1}/bs1-luks"; {self.vars()}\n{expr}'
+        # The system's own update-initramfs or dracut (in /usr/sbin) stays out.
+        return subprocess.run([BASH, "-c", script], capture_output=True, text=True,
+                              env=self.env(PATH=f"{self.bin}:/usr/bin:/bin"))
+
+    def gen(self):
+        r = self.call("lk_generator")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class OstreeGenerator(OstreeFakes):
+    """lk_generator on ostree: initramfs-tools only where update-initramfs is
+    ostree-aware and the booted entry loads an image it writes (openKylin);
+    prebuilt, as before, everywhere else (Bazzite, Fedora's atomic desktops,
+    an ostree Debian with stock initramfs-tools)."""
+
+    def test_openkylin_is_initramfs_tools(self):
+        self.assertEqual(self.gen(), "initramfs-tools")
+        r = self.call("lk_ostree_initrd")
+        self.assertEqual(r.stdout, f"{self.image}\n")
+
+    def test_entry_paths_from_root(self):
+        # /boot on the root file system: the entries say /boot/ostree/...
+        for e in (self.t / "boot/loader/entries").glob("*.conf"):
+            e.write_text(e.read_text().replace("initrd /ostree/", "initrd /boot/ostree/"))
+        self.assertEqual(self.call("lk_ostree_initrd").stdout, f"{self.image}\n")
+
+    def test_the_booted_entry_is_the_one_read(self):
+        # The booted entry (serial 0, ostree-2.conf) loads an image elsewhere.
+        e = self.t / "boot/loader/entries/ostree-2.conf"
+        e.write_text(e.read_text().replace(f"initrd /ostree/openkylin-{OKY_CSUM}/initramfs-", "initrd /initrd.img-").replace(".img\n", "\n", 1))
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_bazzite_dracut_is_prebuilt(self):
+        (self.bin / "update-initramfs").unlink()
+        exe(self.bin / "dracut", "#!/bin/sh\n")
+        (self.t / "etc/ostree-release").unlink()
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_stock_update_initramfs_is_prebuilt(self):
+        exe(self.bin / "update-initramfs", DEBIAN_UPDATE_INITRAMFS)
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_no_update_initramfs_is_prebuilt(self):
+        (self.bin / "update-initramfs").unlink()
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_no_ostree_release_is_prebuilt(self):
+        (self.t / "etc/ostree-release").unlink()
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_another_os_name_is_prebuilt(self):
+        (self.t / "etc/ostree-release").write_text(OKY_RELEASE.replace("version=openkylin:", "version=fedora:", 1))
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_entry_image_missing_is_prebuilt(self):
+        self.image.unlink()
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_no_matching_entry_is_prebuilt(self):
+        (self.t / "proc-cmdline").write_text(f"root=/dev/mapper/kylin--vg-root ostree=/ostree/boot.0/openkylin/{OKY_CSUM}/7\n")
+        self.assertEqual(self.gen(), "prebuilt")
+        (self.t / "proc-cmdline").write_text("root=/dev/mapper/kylin--vg-root quiet\n")
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_image_outside_the_os_dir_is_prebuilt(self):
+        for e in (self.t / "boot/loader/entries").glob("*.conf"):
+            e.write_text(e.read_text().replace(f"initrd /ostree/openkylin-{OKY_CSUM}/", f"initrd /ostree/openkylin-{OKY_CSUM}/x/../"))
+        self.assertEqual(self.gen(), "prebuilt")
+
+    def test_lk_early_takes_sysroot_on_ostree(self):
+        # / and /usr overlays (no device), no swap: /sysroot's LV is in the volume.
+        exe(self.bin / "findmnt", '#!/bin/sh\nfor a; do last=$a; done\ncase $last in /sysroot) echo /dev/mapper/kylin--vg-root ;; *) echo overlay ;; esac\n')
+        exe(self.bin / "swapon", "#!/bin/sh\n")
+        exe(self.bin / "lsblk", '#!/bin/sh\n[ "$3" = /dev/mapper/kylin--vg-root ] && printf "kylin--vg-root\\nnvme0n1p3_crypt\\nnvme0n1p3\\nnvme0n1\\n"\n')
+        self.assertEqual(self.call("lk_early nvme0n1p3_crypt").returncode, 0)
+        (self.t / "run/ostree-booted").unlink()
+        self.assertEqual(self.call("lk_early nvme0n1p3_crypt").returncode, 1)
+
+
+@unittest.skipUnless(BASH, "needs bash 4 or newer")
+class AdoptOstreeD(OstreeFakes):
+    """luks_adopt and luks_off on the fake openKylin, lk_generator its own:
+    family D (the installer's "nvme0n1p3_crypt PARTUUID=<p3> none luks" with
+    BackShot1's keyscript), update-initramfs remaking the booted entry's
+    image, which must carry the keyscript and the record; an update-initramfs
+    that doesn't write that image puts everything back.  Without kylin's
+    update-initramfs (Bazzite's dracut), family A as before."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cret")
+        (t / "etc/initramfs-tools/hooks").mkdir(parents=True)
+        self.tab = f"nvme0n1p3_crypt PARTUUID={OKY_PART} none luks\n"
+        (t / "crypttab").write_text(self.tab)
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$3" = -T ]; then echo /; exit 0; fi
+            case "$2" in TARGET) echo "{t}/drive" ;; SOURCE) echo /dev/sdb1 ;; FSTYPE) echo xfs ;; esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho mybig512\n")
+        exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 1\n")
+        exe(self.bin / "sleep", "#!/bin/sh\nexit 0\n")
+        # The remade image has the keyscript and the record when crypttab
+        # names the keyscript (cryptroot's hook copies it, BackShot1's the record).
+        rel = str(t).lstrip("/")
+        exe(self.bin / "lsinitramfs", textwrap.dedent(f"""\
+            #!/bin/sh
+            echo usr/lib/modules/{OKY_KV}/kernel/drivers/usb/storage/usb-storage.ko.zst
+            if grep -q "keyscript={t}/usr/local/lib/backshot1/unlock-key" "{t}/crypttab"; then
+                echo "{rel}/usr/local/lib/backshot1/unlock-key"
+                echo "{rel}/etc/backshot1/luks-unlock"
+            fi
+            """))
+        # Where update-initramfs writes: kylin's bootcsum dir, or (a stock
+        # one) /boot/initrd.img-KVER.
+        self.writes = self.image
+
+    def adopt(self, what="luks_adopt", rc=0):
+        t = self.t
+        script = textwrap.dedent(f"""\
+            set -uo pipefail
+            . "{BS1}/bs1-luks"
+            {self.vars()}
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_ITH_HOOK="{t}/etc/initramfs-tools/hooks/backshot1" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            here="{self.here}" init=systemd BACKUP_LABEL=mybig512 INTERNAL_SERIAL=S1
+            internal_disk() {{ echo nvme0n1; }}
+            is_abroot() {{ false; }}
+            lk_luks_volumes() {{ echo "/dev/nvme0n1p3 {OKY_UUID} nvme0n1p3_crypt"; }}
+            lk_early() {{ [[ $1 == nvme0n1p3_crypt ]]; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; date >"{self.writes}"; }}
+            {what}
+            """)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env(PATH=f"{self.bin}:/usr/bin:/bin"))
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertNotIn("command not found", r.stderr)
+        return r.stdout + r.stderr
+
+    def rec(self):
+        return (self.t / "etc/backshot1/luks-unlock").read_text()
+
+    def remakes(self):
+        p = self.t / "remakes"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_openkylin_is_family_d(self):
+        t = self.t
+        out = self.adopt()
+        self.assertIn(f"family D (initramfs: initramfs-tools): nvme0n1p3_crypt:{OKY_UUID}:D", out)
+        self.assertIn(f"{self.image}: ok", out)
+        ks = f"{t}/usr/local/lib/backshot1/unlock-key"
+        self.assertEqual((t / "crypttab").read_text(), f"nvme0n1p3_crypt\tPARTUUID={OKY_PART}\tnone\tluks,keyscript={ks}\n")
+        self.assertIn("family=D\ngenerator=initramfs-tools\n", self.rec())
+        self.assertIn(f"volumes='nvme0n1p3_crypt:{OKY_UUID}:D'\n", self.rec())
+        self.assertIn("reason=''\n", self.rec())
+        self.assertEqual(Path(ks).read_text(), (BS1 / "bs1-unlock-key").read_text())
+        self.assertIn("manual_add_modules", (t / "etc/initramfs-tools/hooks/backshot1").read_text())
+        self.assertEqual(self.remakes(), ["initramfs-tools"])
+
+        out = self.adopt()
+        self.assertIn("unchanged; the initramfs isn't remade", out)
+        self.assertEqual(len(self.remakes()), 1)
+
+        self.adopt("luks_off")
+        self.assertEqual((t / "crypttab").read_text(), self.tab)
+        self.assertFalse(Path(ks).exists())
+        self.assertFalse((t / "etc/initramfs-tools/hooks/backshot1").exists())
+        self.assertFalse((t / "etc/backshot1").exists())
+        self.assertEqual(self.remakes(), ["initramfs-tools", "initramfs-tools"], "--luks-off remakes by update-initramfs too")
+
+    def test_booted_image_not_remade_puts_everything_back(self):
+        # An update-initramfs that writes /boot/initrd.img-KVER (no ostree
+        # entry loads it), though it looked ostree-aware.
+        t = self.t
+        self.writes = t / f"boot/initrd.img-{OKY_KV}"
+        out = self.adopt(rc=1)
+        self.assertIn(f"update-initramfs didn't remake {self.image}, the initramfs the booted ostree entry loads", out)
+        self.assertIn("putting everything back", out)
+        self.assertEqual((t / "crypttab").read_text(), self.tab)
+        self.assertFalse((t / "usr/local/lib/backshot1/unlock-key").exists())
+        self.assertFalse((t / "etc/backshot1").exists())
+
+    def test_image_without_the_keyscript_puts_everything_back(self):
+        exe(self.bin / "lsinitramfs", f"#!/bin/sh\necho usr/lib/modules/{OKY_KV}/kernel/drivers/usb/storage/usb-storage.ko.zst\n")
+        out = self.adopt(rc=1)
+        self.assertIn(f"{self.image} has no {str(self.t).lstrip('/')}/usr/local/lib/backshot1/unlock-key", out)
+        self.assertEqual((self.t / "crypttab").read_text(), self.tab)
+
+    def test_dracut_ostree_stays_family_a(self):
+        # Bazzite or a Fedora atomic desktop with LUKS: no update-initramfs,
+        # no ostree-release; prebuilt and A, crypttab untouched.
+        (self.bin / "update-initramfs").unlink()
+        (self.t / "etc/ostree-release").unlink()
+        exe(self.bin / "dracut", "#!/bin/sh\n")
+        out = self.adopt()
+        self.assertIn("luks: A: ostree (bko-holt load refuses LUKS there); nothing else changes", out)
+        self.assertIn("family=A\ngenerator=prebuilt\n", self.rec())
+        self.assertIn("volumes=''\n", self.rec())
+        self.assertEqual((self.t / "crypttab").read_text(), self.tab)
+        self.assertFalse((self.t / "usr/local/lib/backshot1/unlock-key").exists())
+        self.assertEqual(self.remakes(), [])
+
+    def test_stock_initramfs_tools_on_ostree_stays_family_a(self):
+        exe(self.bin / "update-initramfs", DEBIAN_UPDATE_INITRAMFS)
+        out = self.adopt()
+        self.assertIn("luks: A: ostree (bko-holt load refuses LUKS there)", out)
+        self.assertIn("family=A\ngenerator=prebuilt\n", self.rec())
+        self.assertEqual((self.t / "crypttab").read_text(), self.tab)
+
+
 @unittest.skipUnless(BASH, "needs bash 4 or newer")
 class KeyscriptOurs(Tmp):
     """lk_ks_ours: no keyscript, BackShot1's or Debian's decrypt_keyctl may

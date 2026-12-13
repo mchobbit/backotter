@@ -2188,26 +2188,47 @@ class RehearsalBs1(unittest.TestCase):
         return r.stdout
 
     def test_record_fields(self):
-        self.assertEqual(self.bash("want_record 0f1e D"),
+        # Family D (the user's approval of "Rehearsal ten"'s proposal,
+        # 2026-12-13): no longer rehearsal ten's family A record.
+        self.assertEqual(self.bash("want_record 0f1e"),
                          "family=D generator=initramfs-tools volumes=nvme0n1p3_crypt:0f1e:D label=mybig512 "
                          "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
+        self.assertNotIn("OSTREE_REASON", QTEXT)
+        self.assertNotIn("generator=prebuilt", QTEXT)
 
-    def test_record_fields_family_a(self):
-        # Rehearsal ten's record, which bs1-luks rightly wrote: family A
-        # unlocks nothing from the drive, so no volume; lk_generator says
-        # prebuilt on any ostree-booted system.
-        self.assertEqual(self.bash("want_record b255 A"),
-                         "family=A generator=prebuilt volumes= label=mybig512 "
-                         "path=/backshot1/keys/disk-passphrase fstype=xfs\n")
-
-    def test_family_a_records_no_volume_in_bs1_luks(self):
-        # What want_record's family A rests on: bs1-luks writes A's record
-        # with an empty volume list, and the ostree reason the rehearsal checks.
-        luks = (BS1 / "bs1-luks").read_text()
-        self.assertIn('lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$gen" "$fstype" "" "${own_list[*]}" "$reason")"', luks)
-        reason = re.search(r"^OSTREE_REASON='([^']*)'$", QTEXT, re.M).group(1)
-        self.assertIn(f'then family=A reason="{reason}"', luks)
-        self.assertRegex(luks, r"if \[\[ -e /run/ostree-booted \]\] \|\| [^\n]*then echo prebuilt")
+    def test_bs1_luks_gives_openkylins_ostree_initramfs_tools(self):
+        # What want_record's generator and OSTREE_INITRD rest on: bs1-luks's
+        # own lk_generator and lk_ostree_initrd on a fake of rehearsal ten's
+        # boot (ostree-booted, kylin's ostree-release and ostree-aware
+        # update-initramfs, the booted BLS entry's initramfs in the bootcsum
+        # dir of the separate /boot).
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        csum = "0c11" + "a" * 60
+        kv = "7.0.0-4-generic"
+        (d / "bin").mkdir()
+        (d / f"boot/ostree/openkylin-{csum}").mkdir(parents=True)
+        (d / f"boot/ostree/openkylin-{csum}/initramfs-{kv}.img").write_text("x")
+        (d / "boot/loader/entries").mkdir(parents=True)
+        (d / "boot/loader/entries/ostree-1.conf").write_text(
+            f"title openKylin\nlinux /ostree/openkylin-{csum}/vmlinuz-{kv}\ninitrd /ostree/openkylin-{csum}/initramfs-{kv}.img\n"
+            f"options root=/dev/mapper/kylin--vg-root quiet splash ostree=/ostree/boot.1/openkylin/{csum}/0\n")
+        (d / "cmdline").write_text(f"BOOT_IMAGE=/ostree/openkylin-{csum}/vmlinuz-{kv} quiet ostree=/ostree/boot.1/openkylin/{csum}/0\n")
+        (d / "ostree-booted").write_text("")
+        (d / "ostree-release").write_text("[info]\nversion=openkylin:openkylin/desktop/v3.0sp1/community/general/all/release/amd64\n")
+        u = d / "bin/update-initramfs"
+        u.write_text('#!/bin/sh\nBOOTDIR="/boot/ostree/$OSTREE_NAME-$BOOTCSUM"\n')
+        u.chmod(0o755)
+        script = (f'. "{BS1}/bs1-luks"; LK_OSTREE_BOOTED={d}/ostree-booted LK_OSTREE_RELEASE={d}/ostree-release '
+                  f'LK_CMDLINE={d}/cmdline LK_GB_ENTRIES={d}/boot/loader/entries LK_BOOT={d}/boot\n'
+                  f'lk_generator; i=$(lk_ostree_initrd) && echo "/boot${{i#{d}/boot}}"')
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{d}/bin:/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gen, initrd = r.stdout.split()
+        self.assertIn(f"generator={gen} ", self.bash("want_record u"))
+        glob = re.search(r"^OSTREE_INITRD='([^']*)'$", QTEXT, re.M).group(1)
+        self.assertTrue(Path(initrd).match(glob), (initrd, glob))
 
     def known(self, failed, units):
         """unknown_failed's output for FAILED (systemctl --failed's text) and
@@ -2258,10 +2279,14 @@ class RehearsalBs1(unittest.TestCase):
                         + function("lk_tab_edit", luks) + f"lk_tab_edit {f.name} 'nvme0n1p3_crypt|D|u|0|0'\n")
         self.assertEqual(got, self.bash(f"want_crypttab {PARTUUID}"))
 
-    def test_ostree_is_family_a_in_bs1_luks(self):
-        # Why the rehearsal reads the family from the record: bs1-luks gives
-        # an ostree-booted system family A (bko-holt load refuses LUKS there).
-        self.assertRegex((BS1 / "bs1-luks").read_text(), r"-e /run/ostree-booted \]\]; then family=A")
+    def test_ostree_is_family_a_but_initramfs_tools_in_bs1_luks(self):
+        # bs1-luks gives an ostree-booted system family A (bko-holt load
+        # refuses LUKS there) unless lk_generator said initramfs-tools
+        # (openKylin's), which falls to family D; the rehearsal reads the
+        # family from the record, and boots with the drive only on D.
+        luks = (BS1 / "bs1-luks").read_text()
+        self.assertIn('if lk_ostree && [[ $gen != initramfs-tools ]]; then family=A reason="ostree (bko-holt load refuses LUKS there)"', luks)
+        self.assertIn("initramfs-tools) family=D ;;", luks)
         self.assertIn('[[ $family == D ]]', QTEXT)
 
 

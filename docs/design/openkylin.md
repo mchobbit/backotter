@@ -1,8 +1,10 @@
 # openKylin: bootstrap install on the A100, then BackShot1
 
-Status (2026-12-12): rehearsal ten (QEMU) installs, boots typed and runs
+Status (2026-12-13): rehearsal ten (QEMU) installs, boots typed and runs
 bs1-adopt (family A); its two failed checks are settled in "Rehearsal ten".
-The A100 is untouched.
+The user approved its family D proposal (2026-12-13), now in bs1-luks and
+the rehearsal's expectation ("Family D on openKylin's ostree"); not yet
+rehearsed. The A100 is untouched.
 
 ## Goal
 
@@ -967,12 +969,15 @@ family-A record has ever held:
   what the current bs1-luks rightly says; whether it should say
   initramfs-tools on openKylin is the proposal below.
 
-The rehearsal now expects, for family A, `family=A generator=prebuilt
-volumes= label=mybig512 path=/backshot1/keys/disk-passphrase fstype=xfs`
-and the reason `ostree (bko-holt load refuses LUKS there)`; family D's
-expectation is unchanged.
+After rehearsal ten the rehearsal expected, for family A, `family=A
+generator=prebuilt volumes= label=mybig512 path=/backshot1/keys/disk-passphrase
+fstype=xfs` and the reason `ostree (bko-holt load refuses LUKS there)`.
+Since the family D change below it expects family D only.
 
-#### Proposal: family D on openKylin's ostree (not done)
+#### Family D on openKylin's ostree (approved by the user 2026-12-13, done)
+
+The proposal as written after rehearsal ten follows; "What was
+implemented" after it says what bs1-luks does now.
 
 What openKylin does (from the squashfs): its initramfs is made on the
 installed system, by initramfs-tools, and that is how kernel updates work.
@@ -1060,6 +1065,70 @@ blocker (bko-holt load still refuses ostree with LUKS and LVM, below);
 boot stage remakes nothing on ostree, so a restored system would unlock
 the same way once load takes it.
 
+**What was implemented** (2026-12-13, the user's approval of the above).
+The rule is the capability, never `ID=openkylin`:
+
+- `lk_ostree_ith` (new) is true when `update-initramfs` is on PATH and its
+  text has `/boot/ostree` (kylin's ostree-aware one), and
+  `lk_ostree_initrd` (new) finds the booted entry's image: the
+  `/boot/loader/entries/*.conf` whose `options` carry `/proc/cmdline`'s
+  `ostree=` word exactly, its `initrd` (relative to /boot, `/boot/`
+  prefix or not) `/ostree/OSNAME-*/initramfs-*.img` with no deeper
+  directory and no `..`, OSNAME taken as kylin's update-initramfs takes it
+  (`/etc/ostree-release`'s first `version=`, up to its colon), and the
+  file there. With no ostree-release, no matching entry, an image
+  elsewhere or missing, it's false.
+- `lk_generator`: on an ostree-booted system, `initramfs-tools` when
+  `lk_ostree_ith`; `prebuilt` otherwise, as before. luks_off and
+  lk_sysupdate read the same generator, so `--luks-off` remakes by
+  update-initramfs too.
+- `luks_adopt`: the ostree line is `lk_ostree && gen != initramfs-tools`
+  (family A, the same reason, for every other ostree system), so openKylin
+  falls to `initramfs-tools) family=D`.
+- `lk_check`, family D on ostree: besides the images written since the
+  stamp each having the keyscript and the record (the early volume's
+  check, as on Debian), the booted entry's image must be one of them;
+  if update-initramfs wrote anywhere else (a bootcsum dir other than the
+  one the entry names), adopt fails and puts everything back (luks_off).
+- `lk_early` also reads `/sysroot`'s source on ostree, so the volume
+  counts as the initramfs's even if `/` and `/usr` are kylin's overlays
+  and no swap is on (rehearsal ten had the swap LV on, which was enough).
+- `/run/ostree-booted` and `/etc/ostree-release` are `LK_OSTREE_BOOTED`
+  and `LK_OSTREE_RELEASE`, for the tests (as `LK_CMDLINE` is);
+  `lk_ostree` tests the first.
+
+Tests: test_bs1_luks.py `OstreeGenerator` (openKylin gives
+initramfs-tools; `/boot/ostree/...` entry paths; Bazzite's dracut, Debian's
+update-initramfs, no update-initramfs, no ostree-release, another OS name,
+the booted entry's image elsewhere or missing, no matching `ostree=`, a
+`..` path all give prebuilt; `lk_early` and `/sysroot`) and `AdoptOstreeD`
+(family D's crypttab line, record, keyscript and hook; a second run
+changes nothing; `--luks-off` puts it all back and remakes; an
+update-initramfs that doesn't rewrite the booted image, or an image
+without the keyscript, puts everything back; dracut's ostree and stock
+initramfs-tools on ostree stay family A with `generator=prebuilt`, crypttab
+untouched). test_openkylin_bootstrap.py checks the rehearsal's record and
+`OSTREE_INITRD` against bs1-luks's own functions on a fake of rehearsal
+ten's boot.
+
+The rehearsal (openkylin-bootstrap-qemu.sh) now expects `family=D
+generator=initramfs-tools volumes=nvme0n1p3_crypt:<uuid>:D
+label=mybig512 path=/backshot1/keys/disk-passphrase fstype=xfs`, the booted
+entry's initramfs under `/boot/ostree/openkylin-*/` with the keyscript, the
+record and xfs, its `cryptroot/crypttab` naming the keyscript; then, as
+before for D, the openkylin-drive boot (nothing typed, `UNLOCK=drive`) and
+the openkylin-nodrive boot (typed after the keyscript's wait,
+`UNLOCK=attended`). Not yet rehearsed: whether kylin's `ostree admin csum`
+names the bootcsum dir the booted entry loads (else adopt puts everything
+back, by the check above), that cryptroot's hook copies the keyscript from
+`/usr/local` through kylin's overlay, and the keyless and fallback boots
+themselves.
+
+The risk stays: an OS image upgrade (a new commit, kylin's updater) builds
+the new deployment's initrd in a chroot of its checkout, without
+bs1-adopt's changes (see "Risks on openKylin itself" above); run
+`bs1-adopt --luks-off` before such an upgrade, or bs1-adopt again after.
+
 ## Rehearsal (QEMU, on a KVM host)
 
 ```
@@ -1090,13 +1159,13 @@ no leak).
 - bs1-luks: the installer's crypttab line (with the `luks` option) under
   family D becomes `nvme0n1p3_crypt PARTUUID=<p3> none
   luks,keyscript=/usr/local/lib/backshot1/unlock-key` (lk_tab_edit; the
-  test runs it). But bs1-luks gives any system with `/run/ostree-booted`
-  family A (bs1-luks:1818, "bko-holt load refuses LUKS there"), and the
-  marker exists on the booted system (rehearsal ten): family A,
-  `generator=prebuilt`, no volume in the record, crypttab untouched, every
-  boot typed. The rehearsal branches on the record's family. Family D
-  would need bs1-luks to see kylin's initramfs-tools on ostree: "Proposal:
-  family D on openKylin's ostree" (Rehearsal ten).
+  test runs it). bs1-luks gave any system with `/run/ostree-booted`
+  family A ("bko-holt load refuses LUKS there"), and the marker exists on
+  the booted system, so rehearsal ten got family A, `generator=prebuilt`,
+  no volume in the record, crypttab untouched, every boot typed. Since
+  2026-12-13 bs1-luks sees kylin's ostree-aware initramfs-tools and gives
+  family D ("Family D on openKylin's ostree", in "Rehearsal ten"); other
+  ostree systems stay A.
 - With family D, bs1-luks's `update-initramfs -u -k all` goes through the
   commit's ostree-aware update-initramfs, which writes under
   `/boot/ostree/openkylin-<bootcsum>/`. bs1-luks's check reads the images

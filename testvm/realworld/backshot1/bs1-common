@@ -565,7 +565,7 @@ btrfs_subvols() {
     local disk=$1 mounts dev key out ro
     mounts=$({ findmnt -rno SOURCE,TARGET,FSROOT -t btrfs || true; } | while read -r src target root; do
         target=$(printf '%b' "$target")
-        case $target in /run/bs1-*|/mnt/bs1-*) continue ;; esac
+        case $target in (/run/bs1-*|/mnt/bs1-*) continue ;; esac
         on_disk "$src" "$disk" || continue
         printf '%s\t%s\t%s\n' "${src%%\[*}" "$target" "$(printf '%b' "$root")"
     done | LC_ALL=C sort)

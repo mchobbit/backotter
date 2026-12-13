@@ -27,7 +27,9 @@ that boot, would take the boot.
 
 The internal disk is the guest's own size.  The backup is checked to be named
 /mnt/bs1-src (the tree is mounted elsewhere: --as-path) and to keep a file's
-real access time.  An ostree guest (kinoite44: docs/design/bazzite.md) then
+real access time (a probe in /var/tmp, looked for where the preflight's
+"would back up" lines put it in the tree: KDE Linux's /var/tmp is
+/@system/var/tmp there).  An ostree guest (kinoite44: docs/design/bazzite.md) then
 boots its restored rollback and its default again, each checked by
 "bs1-verify --boot": GRUB is pointed at the rollback by a `default` in
 grubenv, since bootupd's grub.cfg never reads next_entry (grub2-reboot), and
@@ -172,6 +174,48 @@ PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE -
              '[ -n "$m" ] || { o=$(findmnt -rno FSTYPE,OPTIONS --target "$d" | awk \'$1 == "overlay" { n = split($2, a, ","); '
              'for (i = 1; i <= n; i++) if (a[i] ~ /^upperdir=/) print substr(a[i], 10) }\'); '
              '[ -z "$o" ] || echo "PROBE_ALT=${o%/}${d#"${t%/}"}"; }; true; }')
+# bs1-backup --preflight's "would back up (path in the backup, from):" lines
+# (internal_mounts): "  TREE  <-  FROM (FSTYPE)".  The tree isn't always the
+# running system's paths: KDE Linux's / is its btrfs top level, mounted at
+# /system (docs/design/kde-linux.md, "One tree convention"), so its
+# /var/tmp, a subvolume in @system, is /@system/var/tmp in the backup, and
+# PROBE_ALT finds it at /system/@system/var/tmp.
+TREE_LINE = re.compile(r"^  (/.*?)  <-  (/.*) \([^()]*\)$")
+
+
+def tree_map(preflight):
+    """[(path in the backup, where the running system has it)] from bs1-backup
+    --preflight's output."""
+    return [m.groups() for m in map(TREE_LINE.match, preflight.splitlines()) if m]
+
+
+def tree_path(d, pairs):
+    """D, a directory on the running system (no leading slash), as a path in
+    the backup's tree (no leading slash), by the longest FROM in PAIRS that
+    holds it; None if none does."""
+    best = None
+    for to, frm in pairs:
+        f = frm.rstrip("/")
+        if f"/{d}/".startswith(f + "/"):
+            if best is None or len(f) > len(best[1]):
+                best = (to.rstrip("/"), f)
+    if best is None:
+        return None
+    rest = ("/" + d)[len(best[1]):]
+    return (best[0] + rest).strip("/")
+
+
+def probe_places(dirs, pairs):
+    """Where in the snapshot to look for the probe, in order: each of DIRS
+    (the probe's directory, then PROBE_ALT's) as the tree has it
+    (tree_path), then as it is (the tree's paths are the running system's
+    but on KDE Linux and ostree)."""
+    out = []
+    for d in dirs:
+        for c in (tree_path(d, pairs), d):
+            if c is not None and c not in out:
+                out.append(c)
+    return out
 # EasyOS (docs/design/easyos.md; bs1-common's is_easyos): prints
 # easyos-system.  Its image has no avahi-daemon (BackShot1 reaches it by its
 # address, BS1_HOST), and its / is an overlay (easy.sfs under the session),
@@ -1173,6 +1217,7 @@ def main():
         rolog_state(root, dirty, "after the preflight")
         rolog_left(root, loops)
     mode = next((ln[7:].strip() for ln in out.splitlines() if ln.startswith("UNLOCK=")), None)
+    tree = tree_map(out)
     if family in DRIVE_FAMILIES:
         check(mode == "drive", f"the preflight says UNLOCK=drive: {mode}")
     elif family == "own":
@@ -1202,17 +1247,19 @@ def main():
             paths = out.strip().splitlines()[-3:]
         check(paths == ["/mnt/bs1-src"], f"the snapshot is named /mnt/bs1-src, not where the tree is mounted: {paths}")
         if probe:
-            where = ""
-            for d in [probe_dir] + ([probe_alt] if probe_alt and probe_alt != probe_dir else []):
+            where, missed = "", []
+            places = probe_places([probe_dir] + ([probe_alt] if probe_alt else []), tree)
+            for d in places:
                 rc, out = root.run(f"{rustic} cat tree latest:/mnt/bs1-src/{d} 2>/dev/null", 300)
                 try:
                     node = next(n for n in json.loads(out)["nodes"] if n["name"] == os.path.basename(PROBE))
                     atime = node.get("atime") or ""
                     if d != probe_dir:
-                        where = f" (at /{d}: /{probe_dir} is bound from there)"
+                        where = f" (at /{d} in the backup: /{probe_dir} here)"
                     break
                 except (ValueError, StopIteration, KeyError, TypeError):
-                    atime = f"(no node at /{d}: {out.strip()[-200:]})"
+                    missed.append(f"/{d}: {out.strip()[-120:] or 'nothing'}")
+                    atime = f"(no node at {'; '.join(missed)})"
             want = datetime.datetime.fromisoformat(PROBE_ATIME).replace(tzinfo=datetime.timezone.utc)
             try:
                 # Whole seconds: the fraction may have more digits than Python reads.

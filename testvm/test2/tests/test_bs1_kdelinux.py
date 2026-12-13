@@ -767,5 +767,68 @@ class TestWiring(unittest.TestCase):
         self.assertLessEqual(mods, {"copy", "hashlib", "json", "re", "sys"})
 
 
+class TestAtimeProbe(unittest.TestCase):
+    """bs1-qemu.py's access-time probe, looked for where the backup's tree
+    has it: KDE Linux's tree is its btrfs top level (/system), so its
+    /var/tmp, a subvolume in @system, is /@system/var/tmp in the snapshot
+    (the K10 rehearsal of 2026-12-13 looked at /var/tmp and
+    /system/@system/var/tmp, and found nothing)."""
+
+    # bs1-backup --preflight on the rehearsal's KDE Linux (bs1-qemu.log).
+    KDE_PREFLIGHT = ("17:27:44 would back up (path in the backup, from):\n"
+                     "  /  <-  /system (btrfs)\n"
+                     "  /@system/boot  <-  /boot (vfat)\n"
+                     "17:27:49 unlocking at boot: drive: the backup drive's key opened every typed volume at this boot (family U)\n"
+                     "  root drive\nUNLOCK=drive\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.Q = load("bs1_qemu_atime_under_test", BS1 / "bs1-qemu.py")
+
+    def test_tree_map(self):
+        self.assertEqual(self.Q.tree_map(self.KDE_PREFLIGHT), [("/", "/system"), ("/@system/boot", "/boot")])
+
+    def test_kdelinux(self):
+        pairs = self.Q.tree_map(self.KDE_PREFLIGHT)
+        self.assertIsNone(self.Q.tree_path("var/tmp", pairs))
+        self.assertEqual(self.Q.tree_path("system/@system/var/tmp", pairs), "@system/var/tmp")
+        self.assertEqual(self.Q.tree_path("boot/EFI", pairs), "@system/boot/EFI")
+        self.assertEqual(self.Q.tree_path("system", pairs), "")
+        # Not /systemd: a FROM holds only its own subdirectories.
+        self.assertIsNone(self.Q.tree_path("systemd/x", pairs))
+        self.assertEqual(self.Q.probe_places(["var/tmp", "system/@system/var/tmp"], pairs),
+                         ["var/tmp", "@system/var/tmp", "system/@system/var/tmp"])
+
+    def test_kdelinux_probe_alt(self):
+        # PROBE_ALT on KDE Linux's mounts: / is @system, the top level is at /system.
+        import test_bs1_steamos
+        mounts = [("/", "/dev/mapper/root", "/@system"), ("/system", "/dev/mapper/root", "/"), ("/boot", "/dev/nvme0n1p1", "/")]
+        self.assertEqual(test_bs1_steamos.TestWiring("test_probe_alt").probe_alt(mounts, "/var/tmp"), "PROBE_ALT=/system/@system/var/tmp")
+
+    def test_others_unchanged(self):
+        # A plain system: the tree is the running system's paths.
+        plain = self.Q.tree_map("  /  <-  / (ext4)\n  /boot/efi  <-  /boot/efi (vfat)\n  /home  <-  /home (btrfs)\n")
+        self.assertEqual(self.Q.probe_places(["var/tmp"], plain), ["var/tmp"])
+        # SteamOS: the plain path, then home's offload, both as they are.
+        steamos = self.Q.tree_map("  /  <-  / (btrfs)\n  /home  <-  /home (ext4)\n  /var  <-  /var (ext4)\n")
+        self.assertEqual(self.Q.probe_places(["var/tmp", "home/.steamos/offload/var/tmp"], steamos),
+                         ["var/tmp", "home/.steamos/offload/var/tmp"])
+        # ostree (/ from /sysroot): /var/tmp is in no FROM, so as it is, as before.
+        ostree = self.Q.tree_map("  /  <-  /sysroot (btrfs)\n  /home  <-  /var/home (btrfs)\n")
+        self.assertEqual(self.Q.probe_places(["var/tmp"], ostree), ["var/tmp"])
+        self.assertEqual(self.Q.tree_path("var/home/x", ostree), "home/x")
+        # No preflight lines: as they are.
+        self.assertEqual(self.Q.probe_places(["var/tmp"], []), ["var/tmp"])
+
+    def test_wired(self):
+        q = (BS1 / "bs1-qemu.py").read_text()
+        self.assertIn("tree = tree_map(out)", q)
+        self.assertIn("places = probe_places([probe_dir] + ([probe_alt] if probe_alt else []), tree)", q)
+        # Taken from the preflight's output, before anything else reuses `out`.
+        i = q.index('rc, out = root.show("bash /mnt/bs1-backup/backshot1/bs1-backup --preflight")')
+        self.assertLess(i, q.index("tree = tree_map(out)"))
+        self.assertNotIn("rc, out =", q[i + 10:q.index("tree = tree_map(out)")])
+
+
 if __name__ == "__main__":
     unittest.main()

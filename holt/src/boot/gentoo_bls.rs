@@ -11,9 +11,10 @@ use super::split_pf;
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 
-/// Where kernel-install reads the entry token it names the ESP's kernel
-/// directories by, when there is one (else the machine ID).
-pub(crate) const ENTRY_TOKEN: &str = "/etc/kernel/entry-token";
+/// Where kernel-install and bootctl read the entry token they name the
+/// ESP's kernel directories by, the first non-empty one (else the machine
+/// ID): systemd's boot-entry.c reads /etc/kernel, then /usr/lib/kernel.
+pub(crate) const ENTRY_TOKEN: [&str; 2] = ["/etc/kernel/entry-token", "/usr/lib/kernel/entry-token"];
 
 /// boot.gentoo.bls: the kernels installkernel's bls layout put on the ESP
 /// mounted at `mount`, as `sd` (boot.systemd_boot's value for it) has their
@@ -24,7 +25,8 @@ pub(crate) const ENTRY_TOKEN: &str = "/etc/kernel/entry-token";
 /// dracut made, not a microcode image before it; null with none), the
 /// initrd's size and whether /lib/modules/KVER is there; then `esp`
 /// (`mount`), `machine_id` (/etc/machine-id) and `entry_token`
-/// (/etc/kernel/entry-token, null without one).  None when no entry is
+/// (/etc/kernel/entry-token, else /usr/lib/kernel/entry-token; null
+/// without one).  None when no entry is
 /// such a kernel's.  Paths are as the entries have them, from the ESP's
 /// root; one with an empty, `.` or `..` component is skipped.
 pub(crate) fn bls_json(sys: &Sys, mount: &str, sd: &Value) -> Option<Value> {
@@ -88,7 +90,10 @@ pub(crate) fn bls_json(sys: &Sys, mount: &str, sd: &Value) -> Option<Value> {
         Obj::new()
             .set("esp", mount)
             .set("machine_id", sys.read_trim("/etc/machine-id"))
-            .set("entry_token", sys.read_trim(ENTRY_TOKEN))
+            .set(
+                "entry_token",
+                ENTRY_TOKEN.iter().find_map(|p| sys.read_trim(p)),
+            )
             .set("kernels", kernels)
             .build(),
     )

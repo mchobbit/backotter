@@ -9,6 +9,7 @@
 use super::{ESP, LINUX, MIB, arr, efi_load_option, ext4_with, fat, gentoo_packages, put, run, s};
 use crate::json::Value;
 use crate::load::commands::{self, Built, Cmd, DRACUT_ONE_IMAGE};
+use crate::load::gentoo_bls::BOOTCTL_KEEP_ETC;
 use crate::load::{Parsed, Stage, layout::Layout, target::Mapping};
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::sys::FakeRunner;
@@ -151,6 +152,12 @@ fn boot_stage(b: &Built) -> String {
     b.stage(Stage::Boot).iter().map(Cmd::shell).collect()
 }
 
+/// The boot stage's bootctl install as Gentoo's bls and uki layouts plan
+/// it: in `BOOTCTL_KEEP_ETC`, on the target.
+fn keep_etc_bootctl() -> String {
+    format!("sh -c {} sh /mnt/bko-target\n", crate::load::shell_quote(BOOTCTL_KEEP_ETC))
+}
+
 /// GF5: gentoo-sdboot read back and planned.  The dump's boot.gentoo.bls
 /// lists both kernels from their entries (ESP /efi, the machine ID as the
 /// token, each initrd and its size); the plan remakes each initramfs with
@@ -190,9 +197,8 @@ fn gentoo_sdboot_bls() {
     let d_old = bt
         .find(&format!("chroot /mnt/bko-target sh -c {q} sh {KV_OLD} /efi/{MID}/{KV_OLD}/initrd\n"))
         .expect(&bt);
-    let bootctl = bt
-        .find("chroot /mnt/bko-target bootctl install --no-variables\n")
-        .expect(&bt);
+    let bootctl = bt.find(&keep_etc_bootctl()).expect(&bt);
+    assert!(!bt.contains("chroot /mnt/bko-target bootctl install"), "{bt}");
     let nvram = bt
         .find("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label 'Linux Boot Manager' --loader '\\EFI\\systemd\\systemd-bootx64.efi'\n")
         .expect(&bt);
@@ -216,14 +222,15 @@ fn gentoo_sdboot_refusals() {
     let (_, b) = plan(&gentoo_sdboot(false), |v| {
         v.at_mut(&["boot", "gentoo", "bls"]).unwrap().put("machine_id", other);
     });
-    assert_eq!(b.problems.len(), 2, "{:?}", b.problems);
+    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
     assert!(
-        b.problems.iter().all(|p| p.contains(&format!("under /efi/{MID}/, but the source's /etc/machine-id is {other}"))
+        b.problems.iter().all(|p| p.contains(&format!("no systemd-boot entry keeps a kernel under /efi/{other}/, the directory the source's /etc/machine-id ({other}) names; the entries' kernels are under /efi/{MID}/:"))
             && p.contains("refuses an ESP whose kernel directory isn't the machine's")),
         "{:?}",
         b.problems
     );
-    assert!(!boot_stage(&b).contains(DRACUT_ONE_IMAGE), "no dracut when refused");
+    // As planned (shell-quoted); gentoo_sdboot_bls finds it there twice.
+    assert!(!boot_stage(&b).contains(&crate::load::shell_quote(DRACUT_ONE_IMAGE)), "no dracut when refused");
     // An entry token wins over the machine ID: the same directory is fine
     // when the token names it, refused when it names another.
     let (_, b) = plan(&gentoo_sdboot(false), |v| {
@@ -235,7 +242,7 @@ fn gentoo_sdboot_refusals() {
     let (_, b) = plan(&gentoo_sdboot(false), |v| {
         v.at_mut(&["boot", "gentoo", "bls"]).unwrap().put("entry_token", "gentoo");
     });
-    assert!(b.problems.iter().any(|p| p.contains("the source's /etc/kernel/entry-token is gentoo")), "{:?}", b.problems);
+    assert!(b.problems.iter().any(|p| p.contains("the directory the source's entry token (gentoo) names")), "{:?}", b.problems);
     let (_, b) = plan(&gentoo_sdboot(false), |v| {
         v.at_mut(&["boot", "gentoo", "bls"]).unwrap().put("machine_id", Value::Null);
     });
@@ -278,6 +285,129 @@ fn gentoo_sdboot_refusals() {
         v.at_mut(&["boot", "initramfs"]).unwrap().put("generator", "ugrd");
     });
     assert!(b.problems.iter().any(|p| p.contains("remakes only dracut's initramfs (or none), not ugrd's")), "{:?}", b.problems);
+}
+
+/// GF5 on a shared ESP: another system's kernel-install entry (Arch's,
+/// /OTHER-MID/KVER/linux) and a hand-written one (/EFI/gentoo/vmlinuz) are
+/// in the dump but not this machine's: they come back with the ESP as they
+/// were (a note each), and only the two Gentoo kernels' images are remade.
+/// The entry token is read from /usr/lib/kernel too, as systemd does.
+#[test]
+fn gentoo_sdboot_shared_esp() {
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+    const ARCH_KV: &str = "6.17.9-arch1-1";
+    let t = gentoo_sdboot(false);
+    t.file(&format!("/efi/{OTHER}/{ARCH_KV}/linux"), "k")
+        .file(&format!("/efi/{OTHER}/{ARCH_KV}/initrd"), vec![5u8; 1024])
+        .file(
+            &format!("/efi/loader/entries/{OTHER}-{ARCH_KV}.conf"),
+            format!("title Arch Linux\nversion {ARCH_KV}\nmachine-id {OTHER}\nlinux /{OTHER}/{ARCH_KV}/linux\ninitrd /{OTHER}/{ARCH_KV}/initrd\n"),
+        )
+        .file("/efi/EFI/gentoo/vmlinuz", "k")
+        .file("/efi/EFI/gentoo/initramfs.img", vec![5u8; 512])
+        .file(
+            "/efi/loader/entries/gentoo-manual.conf",
+            "title Gentoo (by hand)\nlinux /EFI/gentoo/vmlinuz\ninitrd /EFI/gentoo/initramfs.img\n",
+        );
+    let (v, b) = plan(&t, |_| {});
+    assert_eq!(arr(&v, &["boot", "gentoo", "bls", "kernels"]).len(), 4, "{:?}", v.at(&["boot", "gentoo", "bls"]));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = boot_stage(&b);
+    assert_eq!(bt.matches(&crate::load::shell_quote(DRACUT_ONE_IMAGE)).count(), 2, "{bt}");
+    assert!(!bt.contains(OTHER) && !bt.contains("EFI/gentoo"), "{bt}");
+    for e in [format!("{OTHER}-{ARCH_KV}.conf (linux /{OTHER}/{ARCH_KV}/linux)"), "gentoo-manual.conf (linux /EFI/gentoo/vmlinuz)".into()] {
+        assert!(
+            b.notes.iter().any(|n| n.contains(&format!("entry {e} isn't under this machine's /efi/{MID}/"))),
+            "{e}: {:?}",
+            b.notes
+        );
+    }
+    // Only the other system's and the hand-written entry: a reinstalled ESP.
+    let t = gentoo_sdboot(false);
+    for k in [KV, KV_OLD] {
+        std::fs::remove_file(t.root().join(format!("efi/loader/entries/{MID}-{k}.conf"))).unwrap();
+    }
+    t.file(
+        "/efi/loader/entries/gentoo-manual.conf",
+        "title Gentoo (by hand)\nlinux /EFI/gentoo/vmlinuz\ninitrd /EFI/gentoo/initramfs.img\n",
+    );
+    let (_, b) = plan(&t, |_| {});
+    assert!(
+        b.problems.iter().any(|p| p.contains(&format!("no systemd-boot entry keeps a kernel under /efi/{MID}/")) && p.contains("/efi/EFI/")),
+        "{:?}",
+        b.problems
+    );
+    // /usr/lib/kernel/entry-token names the directory when /etc/kernel has none.
+    let t = gentoo_sdboot(false);
+    t.file("/etc/machine-id", format!("{OTHER}\n")).file("/usr/lib/kernel/entry-token", format!("{MID}\n"));
+    let (v, b) = plan(&t, |_| {});
+    assert_eq!(s(&v, &["boot", "gentoo", "bls", "entry_token"]), MID);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// `BOOTCTL_KEEP_ETC` run against a target with a stub `chroot` that does
+/// what bootctl install does to /etc/kernel (bootctl-install.c's
+/// install_entry_token: an atomic write of the token): a source without
+/// /etc/kernel/entry-token has none after, with /etc/kernel's mtime; one
+/// with it keeps its own inode and contents; one without /etc/kernel gets
+/// none; bootctl's failure is the step's.
+#[test]
+fn bootctl_keep_etc_undoes_entry_token() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    let base = std::env::temp_dir().join(format!("bko-keep-etc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("chroot");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nt=$1; mkdir -p \"$t/etc/kernel\" && printf 'tok\\n' >\"$t/etc/kernel/.tmp\" && mv -f \"$t/etc/kernel/.tmp\" \"$t/etc/kernel/entry-token\"; exit ${BKO_STUB_RC:-0}\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let go = |t: &std::path::Path, rc: &str| {
+        Command::new("sh")
+            .args(["-c", BOOTCTL_KEEP_ETC, "sh"])
+            .arg(t)
+            .env("PATH", &path)
+            .env("BKO_STUB_RC", rc)
+            .status()
+            .unwrap()
+            .code()
+    };
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_mtime = |p: &std::path::Path| {
+        std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    };
+    // No entry-token on the source.
+    let t = base.join("a");
+    std::fs::create_dir_all(t.join("etc/kernel")).unwrap();
+    std::fs::write(t.join("etc/kernel/cmdline"), "x\n").unwrap();
+    set_mtime(&t.join("etc/kernel"));
+    assert_eq!(go(&t, "0"), Some(0));
+    assert!(std::fs::symlink_metadata(t.join("etc/kernel/entry-token")).is_err());
+    assert_eq!(std::fs::read_dir(t.join("etc/kernel")).unwrap().count(), 1);
+    assert_eq!(std::fs::metadata(t.join("etc/kernel")).unwrap().modified().unwrap(), old);
+    // The source's own: its inode and contents stay.
+    let t = base.join("b");
+    std::fs::create_dir_all(t.join("etc/kernel")).unwrap();
+    std::fs::write(t.join("etc/kernel/entry-token"), "mine\n").unwrap();
+    let ino = std::fs::metadata(t.join("etc/kernel/entry-token")).unwrap().ino();
+    assert_eq!(go(&t, "0"), Some(0));
+    let m = std::fs::metadata(t.join("etc/kernel/entry-token")).unwrap();
+    assert_eq!((m.ino(), m.nlink()), (ino, 1));
+    assert_eq!(std::fs::read_to_string(t.join("etc/kernel/entry-token")).unwrap(), "mine\n");
+    assert_eq!(std::fs::read_dir(t.join("etc/kernel")).unwrap().count(), 1);
+    // No /etc/kernel at all, and bootctl failing.
+    let t = base.join("c");
+    std::fs::create_dir_all(t.join("etc")).unwrap();
+    set_mtime(&t.join("etc"));
+    assert_eq!(go(&t, "3"), Some(3));
+    assert!(!t.join("etc/kernel").exists());
+    assert_eq!(std::fs::metadata(t.join("etc")).unwrap().modified().unwrap(), old);
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 /// Only Gentoo's dump grows boot.gentoo.bls: the same ESP on another
@@ -324,11 +454,11 @@ fn gentoo_uki_kept() {
     );
     let bootctl_at = cmds
         .iter()
-        .position(|c| c.argv.iter().any(|a| a == "bootctl"))
+        .position(|c| c.argv.iter().any(|a| a == BOOTCTL_KEEP_ETC))
         .expect("bootctl");
     assert!(check < bootctl_at);
     let bt = boot_stage(&b);
-    assert!(bt.contains("chroot /mnt/bko-target bootctl install --no-variables\n"), "{bt}");
+    assert!(bt.contains(&keep_etc_bootctl()), "{bt}");
     assert!(!bt.contains("dracut -") && !bt.contains("DRACUT") && !bt.contains("ukify") && !bt.contains("grub"), "{bt}");
     assert!(
         b.notes.iter().any(|n| n.contains(&format!("generic UKIs (/efi/EFI/Linux/{MID}-{KV}.efi) came back with the ESP"))),

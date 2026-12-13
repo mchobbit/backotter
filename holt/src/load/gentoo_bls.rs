@@ -5,10 +5,12 @@
 //! installkernel's `bls` layout: each kernel's dracut image is remade where
 //! the systemd-boot entry names it, ESP/TOKEN/KVER/initrd, by the same
 //! `DRACUT_ONE_IMAGE` as the compat layout's (not its `_KEEP_MODE`: the
-//! ESP is vfat, whose files have the mount's mode and owner).  The token
-//! must be what kernel-install names the directory by on the restored
-//! system (/etc/kernel/entry-token, else /etc/machine-id): a source whose
-//! two differ (a reinstalled ESP) is refused, not given a new directory.
+//! ESP is vfat, whose files have the mount's mode and owner).  Only the
+//! entries under the token kernel-install names the directory by on the
+//! restored system (its entry token, else /etc/machine-id) are remade;
+//! another system's or a hand-written entry is kept as it was.  A source
+//! with none under it but others there (a reinstalled ESP) is refused, not
+//! given a new directory.
 //!
 //! installkernel's `uki` layout, only with the dist-kernel's prebuilt
 //! `generic-uki` and nothing made on the machine (D7): the restored
@@ -16,8 +18,10 @@
 //! missing or short one fails the step: it is what boots), and systemd-boot
 //! finds them there.  UKIs dracut or ukify make stay refused.
 //!
-//! The boot stage's generic systemd-boot arm (`bootctl install
-//! --no-variables`) and the NVRAM entry follow, as for any systemd-boot.
+//! The boot stage's systemd-boot arm and the NVRAM entry follow, as for any
+//! systemd-boot, except that for these two layouts bootctl install runs in
+//! `BOOTCTL_KEEP_ETC`, which keeps /etc/kernel/entry-token as the source
+//! had it.
 
 use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE};
 use crate::json::Value;
@@ -41,7 +45,46 @@ n=$(set -- $(ls -ln \"$1\" 2>/dev/null); echo \"${5:-}\"); \
 [ \"$n\" = \"$2\" ] || { echo \"gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes\" >&2; r=1; }; \
 shift 2; done; exit \"$r\"";
 
+/// `bootctl install --no-variables` in the target (`sh -c BOOTCTL_KEEP_ETC
+/// sh TARGET`), with /etc/kernel/entry-token as the source had it.
+/// bootctl (systemd's bootctl-install.c, install_entry_token) writes the
+/// entry token there whenever it isn't the machine ID or the entry
+/// directory is made: with installkernel's bls layout (BLS type #1) the
+/// automatic --make-entry-directory is on whenever /etc/machine-id isn't on
+/// a tmpfs, so a source without the file would gain one; and a token read
+/// from the file (or /usr/lib/kernel's) is written again, atomically, as a
+/// new inode.  So: the source's file is kept by a hard link and renamed
+/// back (its inode, mode, owner, times and xattrs), one the source lacked
+/// is removed, /etc/kernel made by bootctl removed, and the mtime of the
+/// directory touched (/etc/kernel, else /etc) put back.  bootctl's status
+/// is the step's.
+pub(crate) const BOOTCTL_KEEP_ETC: &str = "t=$1; d=$t/etc/kernel; f=$d/entry-token; k=$d/.bko-entry-token; \
+p=$d; [ -d \"$d\" ] || p=$t/etc; ref=$(mktemp) || exit 1; touch -r \"$p\" \"$ref\" || { rm -f \"$ref\"; exit 1; }; \
+had=0; if [ -e \"$f\" ] || [ -L \"$f\" ]; then had=1; rm -f \"$k\"; ln \"$f\" \"$k\" || { rm -f \"$ref\"; exit 1; }; fi; \
+chroot \"$t\" bootctl install --no-variables; r=$?; \
+if [ \"$had\" = 1 ]; then if [ \"$f\" -ef \"$k\" ]; then rm -f \"$k\"; else mv -f \"$k\" \"$f\" || r=1; fi; \
+else rm -f \"$f\"; [ \"$p\" = \"$d\" ] || rmdir \"$d\" 2>/dev/null; fi; \
+touch -r \"$ref\" \"$p\"; rm -f \"$ref\"; exit \"$r\"";
+
 impl Builder<'_> {
+    /// The boot stage's systemd-boot install for Gentoo's bls and uki
+    /// layouts (`BOOTCTL_KEEP_ETC`): None for any other system, whose
+    /// plain `bootctl install --no-variables` stays as it is.
+    pub(super) fn gentoo_bootctl(&self, t: &str) -> Option<Cmd> {
+        if self.layout.str_at(&["os", "id"]) != Some("gentoo")
+            || !matches!(
+                self.layout.str_at(&["boot", "initramfs", "installkernel", "layout"]),
+                Some("bls" | "uki")
+            )
+        {
+            return None;
+        }
+        Some(
+            Cmd::new(&["sh", "-c", BOOTCTL_KEEP_ETC, "sh", t])
+                .why("bootctl install, with /etc/kernel/entry-token as the source had it (bootctl writes the entry token there)"),
+        )
+    }
+
     /// installkernel's `bls` or `uki` layout (`layout`), with the dump's
     /// generator (boot.initramfs.generator).
     pub(super) fn gentoo_sd_layouts(&mut self, t: &str, layout: &str) -> Vec<Cmd> {
@@ -83,10 +126,10 @@ impl Builder<'_> {
         // What kernel-install names the directory by on the restored
         // system: its entry token, else its machine ID.
         let (want, by) = match (s(&bls, "entry_token"), s(&bls, "machine_id")) {
-            (Some(e), _) if !e.is_empty() => (e, "/etc/kernel/entry-token"),
+            (Some(e), _) if !e.is_empty() => (e, "entry token"),
             (_, Some(m)) if !m.is_empty() => (m, "/etc/machine-id"),
             _ => {
-                self.problems.push("Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor /etc/kernel/entry-token): kernel-install on the restored system couldn't name the ESP's kernel directories; bko-holt load refuses it".into());
+                self.problems.push("Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the restored system couldn't name the ESP's kernel directories; bko-holt load refuses it".into());
                 return out;
             }
         };
@@ -94,17 +137,34 @@ impl Builder<'_> {
             .layout
             .str_at(&["boot", "initramfs", "generator"])
             .map(str::to_string);
+        // Only the entries under this machine's own directory are its
+        // kernels: another system's on a shared ESP (its kernel-install's
+        // /OTHER-TOKEN/KVER/linux) or a hand-written one (/EFI/gentoo/
+        // vmlinuz) come back with the ESP as they were.  None under it
+        // while others are there is a reinstalled ESP (or machine ID): refused.
+        let all = bls.get("kernels").and_then(Value::as_array).cloned().unwrap_or_default();
+        let (own, other): (Vec<Value>, Vec<Value>) =
+            all.into_iter().partition(|k| s(k, "token").as_deref() == Some(want.as_str()));
+        if own.is_empty() {
+            let mut dirs: Vec<String> = other
+                .iter()
+                .map(|k| format!("{esp}/{}/", s(k, "token").unwrap_or_default()))
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            self.problems.push(format!("Gentoo: no systemd-boot entry keeps a kernel under {esp}/{want}/, the directory the source's {by} ({want}) names; the entries' kernels are under {}: kernel-install would put the next kernel in another directory (a reinstalled ESP?); bko-holt load refuses an ESP whose kernel directory isn't the machine's", dirs.join(", ")));
+            return out;
+        }
+        for k in &other {
+            let entry = s(k, "entry").unwrap_or_else(|| "?".into());
+            let linux = s(k, "linux").unwrap_or_default();
+            self.notes.push(format!("Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's {esp}/{want}/ (another system's, or hand-written): it comes back with the ESP as it was, and nothing of it is remade"));
+        }
         let mut with_image = 0;
         let mut refused = false;
-        for k in bls.get("kernels").and_then(Value::as_array).cloned().unwrap_or_default() {
+        for k in own {
             let v = s(&k, "version").unwrap_or_default();
-            let token = s(&k, "token").unwrap_or_default();
             let entry = s(&k, "entry").unwrap_or_else(|| "?".into());
-            if token != want {
-                self.problems.push(format!("Gentoo: systemd-boot's entry {entry} keeps kernel {v} under {esp}/{token}/, but the source's {by} is {want}: kernel-install would put the next kernel in another directory (a reinstalled ESP?); bko-holt load refuses an ESP whose kernel directory isn't the machine's"));
-                refused = true;
-                continue;
-            }
             let Some(initrd) = s(&k, "initrd") else {
                 continue;
             };
@@ -160,6 +220,10 @@ impl Builder<'_> {
         for e in self.layout.arr(&["boot", "esps"]).to_vec() {
             let Some(m) = s(&e, "mounted_at") else { continue };
             let m = m.trim_end_matches('/').to_string();
+            if !m.is_empty() && !plain(&m) {
+                self.problems.push(format!("Gentoo: the dump's ESP mount point {m:?} isn't a plain path"));
+                return Vec::new();
+            }
             for f in e.at(&["contents", "files"]).and_then(Value::as_array).cloned().unwrap_or_default() {
                 let Some(p) = s(&f, "path") else { continue };
                 let l = p.to_ascii_lowercase();

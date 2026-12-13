@@ -8139,13 +8139,12 @@ impl Builder<'_> {
                 out.extend(self.store_removable(&img));
             }
             ("systemd-boot", true) => {
-                out.push(Cmd::new(&[
-                    "chroot",
-                    &t,
-                    "bootctl",
-                    "install",
-                    "--no-variables",
-                ]));
+                // Gentoo's bls and uki layouts keep /etc/kernel/entry-token
+                // as the source had it (load/gentoo_bls.rs).
+                let c = self.gentoo_bootctl(&t).unwrap_or_else(|| {
+                    Cmd::new(&["chroot", &t, "bootctl", "install", "--no-variables"])
+                });
+                out.push(c);
                 if let Some(c) = self.gen_systemd_boot(&t) {
                     out.push(c);
                 }

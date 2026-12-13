@@ -9,7 +9,7 @@ _dde_data), the swap size, the settings the GUI's pages set, the oem hook
 04_set_kernel's rewrite, root's home from the installed fstab, crypttab's
 one line, the passphrase file's shape.  The rehearsal: its arguments, its
 port, its drive, its checks.  No root, no disk: the script stops at its root
-check.  Runs on bash 3.2.  Not yet rehearsed (docs/design/deepin.md)."""
+check.  Runs on bash 3.2.  Rehearsed in QEMU (docs/design/deepin.md)."""
 
 import json
 import math
@@ -758,9 +758,11 @@ class Scripts(unittest.TestCase):
             r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
 
-    def test_not_yet_rehearsed_said(self):
-        self.assertIn("NOT YET REHEARSED", TEXT)
-        self.assertIn("NOT YET RUN", QTEXT)
+    def test_rehearsal_status_said(self):
+        self.assertNotIn("NOT YET REHEARSED", TEXT)
+        self.assertIn("Rehearsed to a PASS", TEXT)
+        self.assertIn("never run on real hardware", TEXT)
+        self.assertIn("PASSed on 2026-12-13", QTEXT)
 
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)

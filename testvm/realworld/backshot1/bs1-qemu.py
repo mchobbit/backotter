@@ -17,7 +17,7 @@ bko-holt and rustic-bko.  Three boots, all over SSH with the guest's key:
 The three share one NVRAM, as a laptop's: WORK_DIR/vars.fd, a fresh store, or a
 copy of GUEST_DIR/uefi-vars.fd when the guest has one and boots with Secure Boot
 off (its install's: cachyos-zfs's has Limine's entry).  The source then boots
-through its boot loader's own entry, as the Thinkpad does, and bs1-restore's
+through its boot loader's own entry, as the A100 does, and bs1-restore's
 load recreates that entry for the restored boot.  A source that booted
 through the firmware's own entry for the disk instead (a fresh store, and
 no entry of its own on a partition: manjaro) has none to recreate, so its
@@ -88,7 +88,7 @@ own first boot (and an attended run's restored boots) on the serial console
 (console-boot.py), or with --luks-monitor through QEMU's monitor
 (omarchy/type-luks-passphrase.py: Plymouth asks on the screen).
 --strip-embedded-key first takes a guest's own key file out of crypttab and
-the initramfs (gentoo-systemd, chimera-uefi), so it asks like the Thinkpad.
+the initramfs (gentoo-systemd, chimera-uefi), so it asks like the A100.
 --luks-off runs "bs1-adopt --luks-off" once after (a): the files must be as
 before bs1-adopt, then it adopts again.
 
@@ -1047,7 +1047,7 @@ def main():
         vm.stop()
         sys.exit("the source guest never answered")
     if a.strip_embedded_key:
-        print("== the guest's own LUKS key file out, so it asks as the Thinkpad does", flush=True)
+        print("== the guest's own LUKS key file out, so it asks as the A100 does", flush=True)
         rc, _ = root.show(STRIP_KEY, 1800)
         check(rc == 0, "the guest's key file is out of crypttab and the initramfs")
         if fails:

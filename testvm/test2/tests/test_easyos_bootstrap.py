@@ -88,23 +88,23 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         img = "/mnt/bs1-backup/backshot1/easyos/easy-7.5.3-amd64.img"
-        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", img, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOEASYTEST", img, "/mnt/bs1-backup/backshot1/keys", "easytest")
 
     def test_bad_command_lines(self):
         img, keys = "/x/e.img", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", img, keys)
-        self.refused("usage:", "S7XMNF0Y787118", img, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", img, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", img, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", img, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", img, keys, "think.pad")
         # rc.sysinit swaps EASYPC (any case on the command line) for a random name.
         self.refused("random name", "S7XMNF0Y787118", img, keys, "easypc")
-        self.refused("absolute paths", "S7XMNF0Y787118", "e.img", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "e.img", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", img, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -598,7 +598,6 @@ class Rehearsal(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_four_boots(self):
         for want in ("vm rescue rescue", "vm easyos\n", "vm easyos-drive drive", 'vm easyos-fallback "" "$W/vars-fallback.fd"',
@@ -620,7 +619,7 @@ class DriveTyped(unittest.TestCase):
 
     def test_the_drive_line_the_rehearsal_runs(self):
         q = QEMU.read_text()
-        m = re.search(r"^ *(drive_line=\$\(BACKUP_LABEL=\$BIG; .*)$", q, re.M)
+        m = re.search(r"^ *(drive_line=\$\(BACKUP_LABEL=\$BIG BACKUP_FSTYPE=xfs; .*)$", q, re.M)
         self.assertTrue(m, "no drive_line in the rehearsal")
         out = subprocess.run([BASH, "-c", f'BIG=mybig512; HERE={QEMU.parent}\n{m.group(1)}\nprintf %s "$drive_line"'],
                              capture_output=True, text=True, timeout=10)

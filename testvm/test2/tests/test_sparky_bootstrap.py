@@ -1,5 +1,5 @@
 """sparky-bootstrap.sh (testvm/realworld: SparkyLinux 8.4 Xfce on the
-Thinkpad, the Lenovo A100, from the rescue stick, laid out as Sparky's
+A100, from the rescue stick, laid out as Sparky's
 Calamares 3.3.14 does "Erase disk" with "Encrypt system") and its QEMU
 rehearsal: the arguments, the pins, and the installer's rules as the
 script's own functions run them from its text: the partition table
@@ -143,21 +143,21 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         iso = "/mnt/bs1-backup/backshot1/sparky/sparkylinux-8.4-x86_64-xfce.iso"
-        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "thinkpad")
+        self.accepted("S7XMNF0Y787118", iso, "/mnt/bs1-backup/backshot1/keys", "a100")
         self.accepted("BKOSPKTEST", iso, "/mnt/bs1-backup/backshot1/keys", "spktest")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/s.iso", "/x/keys"
         self.refused("usage:")
         self.refused("usage:", "S7XMNF0Y787118", iso, keys)
-        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "thinkpad", "extra")
-        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "thinkpad")
-        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "Thinkpad")
-        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-thinkpad")
+        self.refused("usage:", "S7XMNF0Y787118", iso, keys, "a100", "extra")
+        self.refused("isn't a plain serial number", "S7X MNF", iso, keys, "a100")
+        self.refused("isn't a plain serial number", "S7X;rm", iso, keys, "a100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "A100")
+        self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "-a100")
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
-        self.refused("absolute paths", "S7XMNF0Y787118", "s.iso", keys, "thinkpad")
-        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "thinkpad")
+        self.refused("absolute paths", "S7XMNF0Y787118", "s.iso", keys, "a100")
+        self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
 
 
 class Pins(unittest.TestCase):
@@ -488,9 +488,9 @@ class Locale(Base):
                          "EndSection\n")
 
     def test_hosts(self):
-        self.assertEqual(self.out("hosts_text thinkpad"),
+        self.assertEqual(self.out("hosts_text a100"),
                          "# Standard host addresses\n127.0.0.1  localhost\n::1        localhost ip6-localhost ip6-loopback\n"
-                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  thinkpad\n")
+                         "ff02::1    ip6-allnodes\nff02::2    ip6-allrouters\n# This host address\n127.0.1.1  a100\n")
 
 
 # lightdm's /etc/lightdm/lightdm.conf, shortened, as the module's two seds
@@ -734,7 +734,6 @@ class RehearsalBs1(unittest.TestCase):
     def test_the_drive_is_a_fake_mybig512(self):
         self.assertIn("BIG=mybig512", QTEXT)
         self.assertIn('mkfs.xfs -q -L "$BIG"', QTEXT)
-        self.assertIn("BACKUP_LABEL=mybig512", (BS1 / "thinkpad.conf").read_text())
 
     def test_three_boots(self):
         for want in ("vm rescue rescue", "vm sparky drive typed", "vm sparky-nodrive - typed",

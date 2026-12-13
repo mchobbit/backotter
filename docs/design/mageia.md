@@ -1698,8 +1698,8 @@ goldens are touched by other sessions: re-read main before each hunk.
 
 ## BackShot1 on the A100
 
-The A100 is BackShot1's `thinkpad` (testvm/realworld/backshot1/thinkpad.conf:2-4;
-`HOST=thinkpad.local`, backshot1:40, so avahi must publish). **Secure Boot
+The A100 is BackShot1's testbed `a100` (testvm/realworld/backshot1/a100.conf;
+reached as `a100.local`, so avahi must publish). **Secure Boot
 must be off in its firmware** for Mageia. That is the person's step; it is
 put back afterwards for the other BackShot1All rows that need it.
 

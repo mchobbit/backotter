@@ -14,12 +14,12 @@
 # is checked by kaos-bootstrap.sh).  Everything is written in WORK_DIR: the
 # stick's copy (with a fresh key added by stick/add-ssh-key.sh), a 40 GiB
 # NVMe disk (serial BKOKAOSTEST), a fake mybig512 (USB, GPT, one 12 GiB XFS
-# partition labelled mybig512, as the Thinkpad's), OVMF's variables, keys,
+# partition labelled mybig512, as the A100's), OVMF's variables, keys,
 # console logs.  The drive is staged over SSH as mybig512 is: the ISO and the
 # script in backshot1/kaos/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits; no final newline).
 # OVMF's Secure Boot build with an empty store: Secure Boot off but
-# supported, as on the Thinkpad.  8 GiB of RAM.  The boots:
+# supported, as on the A100.  8 GiB of RAM.  The boots:
 #
 #   rescue   the stick, the blank disk and the drive: kaos-bootstrap.sh;
 #            then the teardown: nothing of the disk or /run/bko-kaos still
@@ -72,7 +72,7 @@ SERIAL=BKOKAOSTEST HOST=kaostest
 TDEV=nvme0n1 SIZE=40G
 ROOTP=/dev/${TDEV}p2
 LOADER='limine.BOOTX64.EFI'     # \limine\BOOTX64.EFI, as efibootmgr -v prints it (grep -i)
-BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG=mybig512                    # bs1.conf's BACKUP_LABEL, as the A100's was
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/kaos
 KD=$B/backshot1/keys

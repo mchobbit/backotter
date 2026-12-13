@@ -16,13 +16,13 @@
 # stick's copy (with a fresh key added by stick/add-ssh-key.sh), an 80 GiB
 # NVMe disk (serial BKODEEPINTEST; deepin's installer wants 64 GiB), a fake
 # mybig512 (USB, GPT, one 16 GiB XFS partition labelled mybig512, as the
-# Thinkpad's), OVMF's variables, keys, console logs, screendumps.  The drive
+# A100's), OVMF's variables, keys, console logs, screendumps.  The drive
 # is staged over SSH as mybig512 is: the ISO and the script in
 # backshot1/deepin/, the keys in backshot1/keys/ with a fresh
 # disk-passphrase (24 lower-case letters and digits, which QEMU's sendkey
 # names as themselves; no final newline, as BackShot1 keeps it).  The
 # firmware is OVMF's Secure Boot build with an empty store, so Secure Boot is
-# off but supported, as on the Thinkpad.  8 GiB of RAM, as the Thinkpad has
+# off but supported, as on the A100.  8 GiB of RAM, as the A100 has
 # (the installer sizes swap from it).  Three boots:
 #
 #   rescue  the stick, the blank disk and the drive: deepin-bootstrap.sh

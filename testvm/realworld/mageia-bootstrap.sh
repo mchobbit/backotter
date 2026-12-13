@@ -20,7 +20,7 @@
 #   KEYS_DIR    BackShot1's keys/ on the backup drive: authorized_keys (root's
 #               login), ssh_host_ed25519_key{,.pub} (the fixed host key) and,
 #               with --luks, disk-passphrase (an absolute path)
-#   HOSTNAME    the installed system's host name (BackShot1's: thinkpad)
+#   HOSTNAME    the installed system's host name (BackShot1's: a100)
 #   --luks      / on LUKS2 behind a plain ext4 /boot (below)
 #   --detach    in the background, past a dropped SSH connection: the log,
 #               pid and exit status in /run/bko-mageia/ (install.log, pid,

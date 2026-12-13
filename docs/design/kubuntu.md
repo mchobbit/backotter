@@ -237,10 +237,10 @@ First put the files on mybig512 (the backup drive):
 Boot the A100 from the rescue stick. Then run, as root:
 
 ```
-mkdir -p /mnt/bs1-backup && mount LABEL=mybig512 /mnt/bs1-backup   # thinkpad.conf's BACKUP_LABEL
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup   # a100.conf's BACKUP_LABEL
 bash /mnt/bs1-backup/backshot1/kubuntu/kubuntu-bootstrap.sh S7XMNF0Y787118 \
     /mnt/bs1-backup/backshot1/kubuntu/kubuntu-26.04.1-desktop-amd64.iso \
-    /mnt/bs1-backup/backshot1/keys thinkpad
+    /mnt/bs1-backup/backshot1/keys a100
 ```
 
 It ends with `BKO-KUBUNTU-INSTALL-OK`. The first boot asks for the passphrase

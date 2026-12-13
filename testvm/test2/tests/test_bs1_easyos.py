@@ -448,12 +448,33 @@ class Adopt(Base):
             body = body.replace(old, new)
         return body
 
+    def named(self, etc, kernel, **conf):
+        """easyos_check with those two names, and the conf's: what failed."""
+        (self.t / "etc/hostname").write_text(etc)
+        (self.t / "proc/hostname").write_text(kernel + "\n")
+        sets = "".join(f"{k}='{v}'\n" for k, v in conf.items())
+        r = self.bash(self.script(sets + "easyos_check"))
+        return r.returncode, re.findall(r"(?m)^bs1-adopt: FAIL  (.*)$", r.stderr)
+
+    def test_a_former_name(self):
+        # A backup from before the testbed was renamed: easyos_adopt never
+        # sets the name, so refusing it would be for good.
+        conf = {"SOURCE_HOST": "a100", "FORMER_NAMES": "thinkpad old"}
+        for name in ("a100", "thinkpad", "old"):
+            self.assertEqual(self.named(name, name, **conf), (0, []), name)
+        self.assertEqual(self.named("thinkpad\n", "thinkpad.local", **conf), (0, []))
+        for etc, kernel in (("x13", "x13"), ("a100", "thinkpad"), ("", "")):
+            rc, fails = self.named(etc, kernel, **conf)
+            self.assertEqual((rc, len(fails)), (1, 1), (etc, kernel, fails))
+            self.assertIn("the host name is a100, or the former thinkpad old", fails[0])
+        self.assertEqual(self.named("thinkpad", "thinkpad", SOURCE_HOST="a100", FORMER_NAMES="")[0], 1)
+
     def script(self, call, running="sshd"):
         t = self.t
         start = function(ADOPT, "start_service").replace("/etc/init.d/", f"{t}/etc/init.d/")
         return (f'here="{self.here}"\nkeys="{self.here}/keys"\nSOURCE_HOST=easy\ninit=rc.services\n'
                 f'EASYOS_START=sshd-backshot1\nEASYOS_IMAGE_SSHD="{t}/etc/init.d/sshd"\nEASYOS_HOSTS_ALLOW="{t}/etc/hosts.allow"\n'
-                f'running() {{ [[ " {running} " == *" $1 "* ]]; }}\n{start}{self.lib("easyos_adopt")}{self.lib("easyos_check")}\n{call}')
+                f'running() {{ [[ " {running} " == *" $1 "* ]]; }}\n{start}{self.lib("host_name_ours")}{self.lib("easyos_adopt")}{self.lib("easyos_check")}\n{call}')
 
     def test_init_system(self):
         body = function(ADOPT, "init_system")

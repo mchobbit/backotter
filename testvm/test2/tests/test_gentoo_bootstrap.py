@@ -437,7 +437,7 @@ sleep() { :; }
 kill() { log kill "$@"; }
 stage3() {
     local r=$ROOT_MNT
-    mkdir -p "$r/etc/portage" "$r/etc/conf.d" "$r/etc/init.d" "$r/usr/bin" "$r/sbin" "$r/usr/lib/systemd"
+    mkdir -p "$r/etc/portage" "$r/etc/conf.d" "$r/etc/init.d" "$r/usr/bin" "$r/sbin" "$r/usr/lib/systemd" "$r/boot"
     echo "ID='gentoo'" >"$r/etc/os-release"
     echo 'COMMON_FLAGS="-O2 -pipe"' >"$r/etc/portage/make.conf"
     echo 'hostname="localhost"' >"$r/etc/conf.d/hostname"
@@ -449,25 +449,64 @@ curl() { log curl "$@"; }
 bsdtar() { log bsdtar "$@"; stage3; }
 tar() { log tar "$@"; stage3; }
 KV=6.18.65-gentoo-dist
-kernel() {
-    local r=$ROOT_MNT image=vmlinuz prefix=/boot cmd
-    [[ ! -e $r/etc/kernel/install.conf ]] || image=kernel
-    cmd=$(sed -n 's/^GRUB_CMDLINE_LINUX="\(.*\)"$/\1/p' "$r/etc/default/grub" | tail -n 1)
+# grub_line PREFIX IMAGE KV CMD: grub.cfg's menuentry for one kernel, as
+# grub-mkconfig writes it (an initrd line only from grub_mkconfig).
+grub_line() { printf 'menuentry gentoo {\n\tlinux\t%s/%s-%s root=UUID=uuid-root ro %s\n%s}\n' "$1" "$2" "$3" "$4" "${5:+$5$'\n'}"; }
+# grub_args: PREFIX and CMD, from fstab and /etc/default/grub.
+grub_args() {
+    local r=$ROOT_MNT
+    prefix=/boot cmd=$(sed -n 's/^GRUB_CMDLINE_LINUX="\(.*\)"$/\1/p' "$r/etc/default/grub" | tail -n 1)
     if grep -q 'subvol=@[[:space:]]' "$r/etc/fstab"; then
         prefix=/@/boot
         [[ -n ${STUB_NO_ROOTFLAGS:-} ]] || cmd="rootflags=subvol=@ $cmd"
     elif grep -Eq '[[:space:]]/boot[[:space:]]+vfat' "$r/etc/fstab"; then prefix=""
     fi
-    mkdir -p "$r/lib/modules/$KV" "$r/boot/grub"
-    echo k >"$r/boot/$image-$KV"
-    echo i >"$r/boot/initramfs-$KV.img"
-    printf 'menuentry gentoo {\n\tlinux\t%s/%s-%s root=UUID=uuid-root ro %s\n}\n' "$prefix" "$image" "$KV" "$cmd" >"$r/boot/grub/grub.cfg"
+}
+# kernel [VERSION]: what installkernel makes of gentoo-kernel-bin-VERSION,
+# by its USE (package.use): grub writes grub.cfg, compat leaves it to
+# grub-mkconfig, systemd-boot's bls puts the kernel and initrd on the ESP
+# with a loader entry, uki the generic UKI alone.
+kernel() {
+    local r=$ROOT_MNT image=vmlinuz k=${1:-${KV%-gentoo-dist}}-gentoo-dist use mid
+    use=$(sed -n 's|^sys-kernel/installkernel ||p' "$r/etc/portage/package.use/gentoo-guest")
+    mkdir -p "$r/lib/modules/$k"
+    mid=$(cat "$r/etc/machine-id" 2>/dev/null || true)
+    case " $use " in
+    *" uki "*) mkdir -p "$r/efi/EFI/Linux"; echo u >"$r/efi/EFI/Linux/$mid-$k.efi"; return ;;
+    *" systemd-boot "*)
+        mkdir -p "$r/efi/$mid/$k" "$r/efi/loader/entries"
+        echo k >"$r/efi/$mid/$k/linux"; echo i >"$r/efi/$mid/$k/initrd"
+        printf 'title Gentoo Linux\nversion %s\nmachine-id %s\noptions %s\nlinux /%s/%s/linux\ninitrd /%s/%s/initrd\n' \
+            "$k" "$mid" "$(cat "$r/etc/kernel/cmdline")" "$mid" "$k" "$mid" "$k" >"$r/efi/loader/entries/$mid-$k.conf"
+        return ;;
+    esac
+    [[ ! -e $r/etc/kernel/install.conf ]] || image=kernel
+    mkdir -p "$r/boot/grub"
+    echo k >"$r/boot/$image-$k"
+    echo i >"$r/boot/initramfs-$k.img"
+    if [[ " $use " == *" grub "* ]]; then
+        grub_args
+        grub_line "$prefix" "$image" "$k" "$cmd" >"$r/boot/grub/grub.cfg"
+    fi
+}
+# grub-mkconfig: every kernel in /boot (not the .old copies), the
+# microcode image first on each initrd line.
+grub_mkconfig() {
+    local r=$ROOT_MNT f k uc
+    grub_args
+    : >"$r/boot/grub/grub.cfg"
+    for f in "$r"/boot/vmlinuz-*; do
+        k=${f##*/vmlinuz-}; [[ $k != *.old ]] || continue
+        uc=""; [[ ! -e $r/boot/intel-uc.img ]] || uc="$prefix/intel-uc.img "
+        grub_line "$prefix" vmlinuz "$k" "$cmd" "$(printf '\tinitrd\t%s%s/initramfs-%s.img\n' "$uc" "$prefix" "$k")" >>"$r/boot/grub/grub.cfg"
+    done
 }
 chroot() {
     local r=$1 a
     shift 3          # ROOT /usr/bin/env -i
     while [[ $1 == [A-Z]*=* ]]; do shift; done
     log in_gentoo "$@"
+    if [[ $1 == env ]]; then shift; while [[ $1 == [A-Z]*=* ]]; do shift; done; fi
     case $1 in
     emerge-webrsync) mkdir -p "$r/var/db/repos/gentoo/metadata"; echo "Tue, 01 Dec 2026 00:45:00 +0000" >"$r/var/db/repos/gentoo/metadata/timestamp.chk" ;;
     emerge)
@@ -475,13 +514,30 @@ chroot() {
         if [[ $1 == -p ]]; then
             for a in "$@"; do [[ $a == -* ]] || echo "[binary   N    ] $a-1.0::gentoo"; done
         else
+            if [[ $1 == --config ]]; then
+                # installkernel again: the newest's files kept as .old.
+                a=${2#=sys-kernel/gentoo-kernel-bin-}-gentoo-dist
+                for f in vmlinuz-$a initramfs-$a.img; do cat "$r/boot/$f" >"$r/boot/$f.old"; done
+                return
+            fi
             for a in "$@"; do
                 [[ $a != -* ]] || continue
                 mkdir -p "$r/var/db/pkg/$a-1.0"; : >"$r/var/db/pkg/$a-1.0/BINPKGMD5"
                 [[ $a != sys-boot/grub ]] || { mkdir -p "$r/etc/default"; echo 'GRUB_DISTRIBUTOR="Gentoo"' >"$r/etc/default/grub"; }
                 [[ $a != sys-kernel/gentoo-kernel-bin ]] || kernel
+                [[ $a != =sys-kernel/gentoo-kernel-bin-* ]] || kernel "${a#=sys-kernel/gentoo-kernel-bin-}"
+                [[ $a != sys-firmware/intel-microcode ]] || { mkdir -p "$r/boot"; echo u >"$r/boot/intel-uc.img"; }
             done
         fi ;;
+    portageq)
+        case $5 in
+        "<"*) [[ -n ${STUB_ONE_SLOT:-} ]] || echo "sys-kernel/gentoo-kernel-bin-6.12.60" ;;
+        *) echo "sys-kernel/gentoo-kernel-bin-6.18.65" ;;
+        esac ;;
+    grub-mkconfig) grub_mkconfig ;;
+    bootctl)
+        mkdir -p "$r/efi/EFI/systemd" "$r/efi/EFI/BOOT" "$r/efi/loader/entries"
+        echo s >"$r/efi/EFI/systemd/systemd-bootx64.efi"; echo s >"$r/efi/EFI/BOOT/BOOTX64.EFI" ;;
     lsinitrd)
         if [[ $2 == -m ]]; then
             if [[ -n ${STUB_MODULES:-} ]]; then printf '%s\n' $STUB_MODULES
@@ -489,6 +545,7 @@ chroot() {
                 echo base
                 if grep -q 'btrfs' "$r/etc/fstab"; then echo btrfs; else echo lvm; fi
                 [[ ! -e $r/etc/crypttab ]] || printf 'crypt\nsystemd\n'
+                [[ $STUB_INIT != systemd ]] || echo systemd
             fi
         elif [[ $2 == -f ]]; then cat "$r/etc/crypttab"
         else
@@ -510,10 +567,12 @@ chroot() {
 def run_gentoo_sh(text, mode, **stub):
     """gentoo.sh's TEXT (@GENTOO_INIT@ unfilled) run by bash under HARNESS's
     stand-ins, as MODE sets it up (guest-openrc, guest-systemd: what
-    make-bootstrap.sh's common.sh gives it; metal-systemd, metal-openrc:
+    make-bootstrap.sh's common.sh gives it, as it does to gentoo-finish.md's
+    GF4, GF5 and GF8 guests, guest-btrfs, guest-sdboot and guest-uki;
+    metal-systemd, metal-openrc:
     what gentoo-bootstrap.sh does).  Returns (exit status, the stand-ins'
     log, {path: text} of every file and link under ROOT_MNT, the output)."""
-    init = "openrc" if mode.endswith("openrc") else "systemd"
+    init = "openrc" if mode.endswith(("openrc", "btrfs")) else "systemd"
     settings = {
         "guest-openrc": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-lvm LUKS_KEY='' GUEST_NAME=gentoo "
                         "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vg0/root HOME_PART=/dev/vg0/home LUKS_PART='' BOOT_PART=''",
@@ -523,6 +582,12 @@ def run_gentoo_sh(text, mode, **stub):
                          "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART='' LUKS_PART=/dev/nvme0n1p2 BOOT_PART=''",
         "metal-openrc": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=thinkpad GENTOO_METAL=yes "
                         "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/nvme0n1p2 ROOT_PART=/dev/nvme0n1p3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
+        "guest-btrfs": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=gentoo-btrfs "
+                       "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
+        "guest-sdboot": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-root LUKS_KEY='' GUEST_NAME=gentoo-sdboot "
+                        "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
+        "guest-uki": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=efi-uki LUKS_KEY='' GUEST_NAME=gentoo-uki "
+                     "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
     }[mode]
     if mode.startswith("guest"):
         settings += " SERVER=http://10.0.2.2:1 SERIAL_CMDLINE='console=tty0 console=ttyS0,115200n8' ROOT_PASSWORD_HASH=h"
@@ -564,7 +629,7 @@ class GentooShRun(unittest.TestCase):
         return log, files, out
 
     def test_every_mode_reaches_finish(self):
-        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc"):
+        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki"):
             with self.subTest(mode=mode):
                 self.ok(mode)
 
@@ -651,6 +716,124 @@ class GentooShRun(unittest.TestCase):
         self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
         self.assertNotIn("btrfs", log)
+
+    def test_btrfs_guest(self):
+        """gentoo-btrfs (GF4, D5): the A100's btrfs install as a guest, with
+        installkernel[dracut] alone (compat), two kernel slots, the newest's
+        .old copies, intel-microcode's image first on grub-mkconfig's initrd
+        lines, a serial getty and still no lvm service."""
+        log, files, out = self.ok("guest-btrfs")
+        self.assertIn("mount -t btrfs -o noatime,subvol=@ /dev/vda3 @T/root\n", log)
+        use = files["etc/portage/package.use/gentoo-guest"]
+        self.assertEqual(use.splitlines()[0], "sys-kernel/installkernel dracut")
+        self.assertIn("sys-firmware/intel-microcode initramfs\n", use)
+        self.assertIn("in_gentoo emerge --noreplace sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr "
+                      "net-misc/dhcpcd sys-kernel/installkernel net-dns/avahi sys-firmware/intel-microcode\n", log)
+        self.assertNotIn("linux-firmware", log)
+        lines = log.splitlines()
+        order = ["in_gentoo emerge -p --noreplace sys-fs/btrfs-progs sys-fs/dosfstools sys-boot/grub sys-boot/efibootmgr "
+                 "net-misc/dhcpcd sys-kernel/installkernel net-dns/avahi sys-firmware/intel-microcode sys-kernel/gentoo-kernel-bin "
+                 "=sys-kernel/gentoo-kernel-bin-6.12.60",
+                 "in_gentoo grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram",
+                 "in_gentoo emerge --noreplace sys-kernel/gentoo-kernel-bin",
+                 "in_gentoo emerge --oneshot --noreplace =sys-kernel/gentoo-kernel-bin-6.12.60",
+                 "in_gentoo emerge --config =sys-kernel/gentoo-kernel-bin-6.18.65",
+                 "in_gentoo grub-mkconfig -o /boot/grub/grub.cfg"]
+        at = [lines.index(x) for x in order]
+        self.assertEqual(at, sorted(at), log)
+        self.assertIn("BACKOTTER-GENTOO-KERNELS: sys-kernel/gentoo-kernel-bin-6.18.65 sys-kernel/gentoo-kernel-bin-6.12.60", out)
+        cfg = files["boot/grub/grub.cfg"]
+        for k in ("6.18.65-gentoo-dist", "6.12.60-gentoo-dist"):
+            self.assertIn(f"boot/vmlinuz-{k}", files)
+            self.assertIn(f"\tlinux\t/@/boot/vmlinuz-{k} root=UUID=uuid-root ro rootflags=subvol=@ ", cfg)
+            self.assertIn(f"\tinitrd\t/@/boot/intel-uc.img /@/boot/initramfs-{k}.img\n", cfg)
+            self.assertIn(f"in_gentoo lsinitrd -m /boot/initramfs-{k}.img", log)
+        for f in ("vmlinuz-6.18.65-gentoo-dist.old", "initramfs-6.18.65-gentoo-dist.img.old", "intel-uc.img"):
+            self.assertIn(f"boot/{f}", files)
+        self.assertNotIn("etc/kernel/install.conf", files)
+        self.assertEqual(files["etc/init.d/agetty.ttyS0"], "-> agetty")
+        self.assertIn("in_gentoo rc-update add agetty.ttyS0 default", log)
+        self.assertNotIn("rc-update add lvm", log)
+        self.assertIn("# BackShot1 Thinkpad: binary packages first, UEFI.", files["etc/portage/make.conf"])
+        self.assertIn('MAKEOPTS="-j4 -l4"', files["etc/portage/make.conf"])
+
+    def test_btrfs_guest_needs_two_slots(self):
+        rc, log, _, out = self.run_mode("guest-btrfs", STUB_ONE_SLOT=1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("older than series 6.18: one slot only", out)
+        self.assertNotIn("emerge --noreplace sys-fs", log)
+
+    def test_btrfs_guest_microcode_on_grubs_lines(self):
+        """No microcode image: the build stops."""
+        text = GENTOO_SH.read_text().replace('sys-firmware/intel-microcode"; BOOT=compat', 'sys-firmware/intel-microcod"; BOOT=compat')
+        self.assertNotEqual(text, GENTOO_SH.read_text())
+        rc, _, _, out = run_gentoo_sh(text, "guest-btrfs")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no /boot/intel-uc.img", out)
+
+    def test_sdboot_guest(self):
+        """gentoo-sdboot (GF5): systemd-boot by bootctl install, no GRUB,
+        installkernel's bls layout putting the kernel and dracut's initrd
+        on the ESP under the machine ID, the entry's options from
+        /etc/kernel/cmdline."""
+        log, files, _ = self.ok("guest-sdboot")
+        mid = "0123456789abcdef0123456789abcdef"
+        k = "6.18.65-gentoo-dist"
+        use = files["etc/portage/package.use/gentoo-guest"]
+        self.assertEqual(use.splitlines()[0], "sys-kernel/installkernel dracut systemd systemd-boot")
+        self.assertIn("sys-apps/systemd boot\n", use)
+        self.assertNotIn("cryptsetup", use)
+        self.assertNotIn("grub", log)
+        self.assertNotIn("etc/default/grub", files)
+        self.assertIn("in_gentoo env SYSTEMD_RELAX_ESP_CHECKS=1 bootctl install --no-variables --esp-path=/efi\n"
+                      "in_gentoo env SYSTEMD_RELAX_ESP_CHECKS=1 emerge --noreplace sys-kernel/gentoo-kernel-bin\n", log)
+        self.assertEqual(files["etc/kernel/cmdline"], "root=UUID=uuid-vda3 ro console=tty0 console=ttyS0,115200n8\n")
+        self.assertIn("options root=UUID=uuid-vda3 ro console=tty0", files[f"efi/loader/entries/{mid}-{k}.conf"])
+        for f in ("linux", "initrd"):
+            self.assertIn(f"efi/{mid}/{k}/{f}", files)
+        self.assertIn(f"in_gentoo lsinitrd -m /efi/{mid}/{k}/initrd", log)
+        self.assertNotIn("etc/kernel/install.conf", files)
+        self.assertNotIn("etc/crypttab", files)
+        self.assertIn("UUID=uuid-vda3  /      ext4  defaults,noatime    0 1\n", files["etc/fstab"])
+        self.assertIn("UUID=uuid-vda1  /efi   vfat  umask=0077          0 2\n", files["etc/fstab"])
+
+    def test_uki_guest(self):
+        """gentoo-uki (GF8): gentoo-sdboot's install with the prebuilt
+        generic UKI: no initramfs made, no dracut."""
+        log, files, _ = self.ok("guest-uki")
+        mid = "0123456789abcdef0123456789abcdef"
+        use = files["etc/portage/package.use/gentoo-guest"]
+        self.assertEqual(use.splitlines()[0], "sys-kernel/installkernel systemd systemd-boot uki")
+        self.assertIn("sys-kernel/gentoo-kernel-bin generic-uki -initramfs\n", use)
+        self.assertIn(f"efi/EFI/Linux/{mid}-6.18.65-gentoo-dist.efi", files)
+        self.assertNotIn("lsinitrd", log)
+        self.assertNotIn("dracut", log)
+        self.assertNotIn("etc/kernel/cmdline", files)
+        self.assertNotIn("grub", log)
+
+    def test_new_layouts_in_common_sh(self):
+        """common.sh partitions efi-btrfs, efi-root and efi-uki (the last two
+        with the x86-64 root type) and mounts their ESP at /efi."""
+        c = COMMON_SH.read_text()
+        self.assertIn("efi-btrfs|efi-root|efi-uki)\n", c)
+        self.assertIn("[[ $LAYOUT == efi-btrfs ]] || root_type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709", c)
+        self.assertIn('elif [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-root || $LAYOUT == efi-uki ]]; then\n'
+                      '        mkfs.fat -F 32 -n EFI "$ESP_PART" >/dev/null\n'
+                      '        mount -t vfat --mkdir "$ESP_PART" /mnt/efi\n', c)
+
+    def test_make_bootstrap_and_rebuild_cases(self):
+        """make-bootstrap.sh's cases for the three guests; rebuild-one.sh's,
+        each taking the stage3 of the rebuild-inputs folder it shares."""
+        mb = (TESTVM / "make-bootstrap.sh").read_text()
+        for g, layout, stage3 in (("gentoo-btrfs", "efi-btrfs", "openrc"), ("gentoo-sdboot", "efi-root", "systemd"),
+                                  ("gentoo-uki", "efi-uki", "systemd")):
+            fs = "btrfs" if g == "gentoo-btrfs" else "ext4"
+            self.assertIn(f"    {g}) name={g} root_fs={fs} script=gentoo firmware=uefi layout={layout} DISK_SIZE=20G stage3={stage3}\n", mb)
+        ro = (TESTVM / "rebuild-one.sh").read_text()
+        for g, src in (("gentoo-btrfs", "gentoo"), ("gentoo-sdboot", "gentoo-systemd"), ("gentoo-uki", "gentoo-systemd")):
+            self.assertIn(f'{g}) cmd=(asm $T/make-bootstrap.sh {g} "$W") ;;', ro)
+            r = subprocess.run([BASH, str(TESTVM / "rebuild-one.sh"), "--inputs", g], capture_output=True, text=True)
+            self.assertEqual(r.stdout.split("\n")[:2], [f"own {g}", f"own {src}"], r.stdout + r.stderr)
 
 
 class Lifecycle(unittest.TestCase):

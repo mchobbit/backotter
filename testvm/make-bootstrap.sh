@@ -21,6 +21,9 @@
 #   chimera-uefi  chimera-uefi    ext4       the same, for UEFI, / on LVM on LUKS2 (below)
 #   gentoo        gentoo          ext4       Gentoo's OpenRC stage3 (glibc), for UEFI, / on LVM (below)
 #   gentoo-systemd gentoo-systemd ext4       Gentoo's systemd stage3, for UEFI, / on LVM on LUKS2 (below)
+#   gentoo-btrfs  gentoo-btrfs    btrfs      gentoo's, / and /home btrfs subvolumes, two kernels (below)
+#   gentoo-sdboot gentoo-sdboot   ext4       gentoo-systemd's stage3, systemd-boot, the bls layout (below)
+#   gentoo-uki    gentoo-uki      ext4       gentoo-sdboot's install, the prebuilt generic UKI (below)
 #   artix-dinit   artix-dinit     JFS        Artix's repositories (dinit)
 #   artix-s6      artix-s6        ext4       Artix's repositories (s6)
 #   nixos         nixos2605       bcachefs   NixOS 26.05's nixpkgs
@@ -62,14 +65,14 @@
 # install uses an older one.
 #
 # Results, in WORK_DIR:
-#   NAME.qcow2            the guest's 16 GiB disk (sparse; gentoo's 20 GiB),
+#   NAME.qcow2            the guest's 16 GiB disk (sparse; the gentoo* guests' 20 GiB),
 #                         with a qcow2 snapshot "fresh-install" of the
 #                         finished install
 #   root-password         root's password (mode 600)
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install-serial.log    the live system's serial console during the install
 #   vm-run-options        (UEFI guests) --uefi --no-secure-boot, for vm-run
-#   portage-tree.json     (gentoo, gentoo-systemd) the stage3's date and the tree's
+#   portage-tree.json     (the gentoo* guests) the stage3's date and the tree's
 #                         metadata/timestamp.chk
 #   luks-keyfile          (alpine-luks, chimera-uefi, gentoo-systemd) the
 #                         key that unlocks / (mode 600, no newline), as the
@@ -105,7 +108,16 @@
 # (3 GiB XFS), ~4 GiB free; GRUB under the id gentoo.  gentoo-systemd:
 # chimera-uefi's disk (LAYOUT luks-esp), with GRUB in the ESP that is
 # /boot, and systemd's dracut opening the LUKS2 with the key file in its
-# initramfs.
+# initramfs.  The other Gentoo guests (docs/design/gentoo-finish.md, GF4,
+# GF5, GF8), 20 GiB, each a 1 GiB ESP at /efi, 2 GiB swap and the rest one
+# partition: gentoo-btrfs (LAYOUT efi-btrfs) the A100's OpenRC install on
+# btrfs (@ and @home) with two kernel slots, the .old copies and
+# intel-microcode, installkernel's compat layout; gentoo-sdboot (efi-root)
+# systemd with / ext4, systemd-boot and installkernel's bls layout (the
+# kernels and dracut's initrds on the ESP under the machine ID);
+# gentoo-uki (efi-uki) the same with the prebuilt generic UKI in the ESP's
+# EFI/Linux.  gentoo-btrfs takes gentoo's stage3, the others
+# gentoo-systemd's (rebuild-one.sh: their rebuild-inputs folders).
 # bootstrap/common.sh partitions the disk; bootstrap/DISTRO.sh installs.
 # Run it with vm-run, and look inside it while it's off with vm-mount.
 #
@@ -190,7 +202,7 @@ die() { echo "make-bootstrap: $*" >&2; exit 1; }
 
 arch=amd64
 if [[ ${1:-} == --arch ]]; then arch=${2:-}; shift 2 || die "--arch takes amd64 or arm64"; fi
-[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|alpine325|void|chimera|chimera-uefi|gentoo|gentoo-systemd|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
+[[ $# -eq 2 ]] || die "usage: $0 [--arch amd64|arm64] alpine|alpine-uefi|alpine-lvm|alpine-luks|alpine325|void|chimera|chimera-uefi|gentoo|gentoo-systemd|gentoo-btrfs|gentoo-sdboot|gentoo-uki|artix-dinit|artix-s6|nixos|slackware|slackware-uefi|pclinuxos|pclinuxos-bios WORK_DIR"
 distro=$1
 case $arch in
     amd64) ;;
@@ -221,6 +233,13 @@ case $distro in
     gentoo) name=gentoo root_fs=ext4 firmware=uefi layout=efi-lvm DISK_SIZE=20G stage3=openrc
         extra=(GENTOO_INIT=openrc) ;;
     gentoo-systemd) name=gentoo-systemd root_fs=ext4 script=gentoo firmware=uefi layout=luks-esp stage3=systemd
+        extra=(GENTOO_INIT=systemd) ;;
+    # 20G: two kernels (gentoo-btrfs), and room for the binary packages.
+    gentoo-btrfs) name=gentoo-btrfs root_fs=btrfs script=gentoo firmware=uefi layout=efi-btrfs DISK_SIZE=20G stage3=openrc
+        extra=(GENTOO_INIT=openrc) ;;
+    gentoo-sdboot) name=gentoo-sdboot root_fs=ext4 script=gentoo firmware=uefi layout=efi-root DISK_SIZE=20G stage3=systemd
+        extra=(GENTOO_INIT=systemd) ;;
+    gentoo-uki) name=gentoo-uki root_fs=ext4 script=gentoo firmware=uefi layout=efi-uki DISK_SIZE=20G stage3=systemd
         extra=(GENTOO_INIT=systemd) ;;
     artix-dinit) name=artix-dinit root_fs=jfs script=artix extra=(INIT=dinit) ;;
     artix-s6) name=artix-s6 root_fs=ext4 script=artix extra=(INIT=s6) ;;

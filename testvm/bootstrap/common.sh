@@ -20,7 +20,7 @@ ARCH='@ARCH@'                          # amd64 (the live system Arch's), or arm6
 SERIAL_TTY='@SERIAL_TTY@'              # ttyS0, or virt's PL011 ttyAMA0
 ROOT_FS='@ROOT_FS@'                    # what make-bootstrap.sh chose for /
 FIRMWARE='@FIRMWARE@'                  # bios (MBR) or uefi (GPT, ESP as /boot)
-LAYOUT='@LAYOUT@'                      # classic, or uefi, lvm, luks (UEFI, ESP at /boot/efi), luks-esp, efi-lvm, swap-root: below
+LAYOUT='@LAYOUT@'                      # classic, or uefi, lvm, luks (UEFI, ESP at /boot/efi), luks-esp, efi-lvm, efi-btrfs, efi-root, efi-uki, swap-root: below
 LUKS_KEY='@LUKS_KEY@'                  # luks, luks-esp: the key file's contents (no newline)
 GUEST_NAME='@HOSTNAME@'
 ROOT_PASSWORD='@ROOT_PASSWORD@'
@@ -57,6 +57,18 @@ fi
 #         (2 GiB), then an LVM PV for the rest: VG vg0 with LVs root
 #         (10 GiB, ROOT_FS) and home (3 GiB, XFS at /home: HOME_PART), the
 #         other extents (~4 GiB) free
+# and the other Gentoo guests' (docs/design/gentoo-finish.md), the ESP at
+# /efi too, no LVM:
+#   efi-btrfs  (gentoo-btrfs, the A100's OpenRC Gentoo in small) an ESP of
+#         1 GiB (ESP_PART) mounted at /efi, a swap partition (2 GiB), then
+#         one partition for the rest (ROOT_PART, ROOT_FS btrfs), whose
+#         subvolumes @ (/) and @home bootstrap/gentoo.sh makes and mounts
+#   efi-root, efi-uki  (gentoo-sdboot, gentoo-uki) the same disk with / on
+#         ROOT_PART itself, its GPT type the Discoverable Partitions
+#         Specification's x86-64 root (systemd's gpt-auto generator finds
+#         it, as gentoo-uki's generic UKI, with no root= of its own, needs);
+#         two names for one disk, by which bootstrap/gentoo.sh tells the
+#         two guests apart
 # and Slackware's setup's plainest BIOS disk, no /boot partition:
 #   swap-root  MBR, swap (2 GiB), then / (bootable) for the rest
 BOOT_PART="" ESP_PART="" LUKS_PART="" VG="" HOME_PART=""
@@ -115,6 +127,18 @@ EOF
     lvcreate -q -y -L 3G -n home "$VG"
     udevadm settle
     ROOT_PART=/dev/$VG/root HOME_PART=/dev/$VG/home
+    ;;
+efi-btrfs|efi-root|efi-uki)
+    root_type=linux
+    [[ $LAYOUT == efi-btrfs ]] || root_type=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
+    sfdisk -q "$DISK" <<EOF
+label: gpt
+size=1GiB, type=uefi
+size=2GiB, type=swap
+type=$root_type
+EOF
+    udevadm settle
+    ESP_PART=${DISK}1 SWAP_PART=${DISK}2 ROOT_PART=${DISK}3
     ;;
 lvm|luks|luks-esp)
     if [[ $LAYOUT == lvm ]]; then
@@ -177,7 +201,8 @@ mkfs_root() {
     esac
 }
 # mount_boot: /boot (and the ESP at /boot/efi), once / is mounted at /mnt.
-# efi-lvm: the ESP at /efi, and /home (XFS) too.
+# efi-lvm: the ESP at /efi, and /home (XFS) too.  efi-btrfs, efi-root,
+# efi-uki: the ESP at /efi (efi-btrfs's /home is a subvolume, mounted with @).
 mount_boot() {
     if [[ $LAYOUT == swap-root ]]; then
         :
@@ -186,6 +211,9 @@ mount_boot() {
         mount -t vfat --mkdir "$ESP_PART" /mnt/efi
         mkfs.xfs -q -f "$HOME_PART"
         mount -t xfs --mkdir "$HOME_PART" /mnt/home
+    elif [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-root || $LAYOUT == efi-uki ]]; then
+        mkfs.fat -F 32 -n EFI "$ESP_PART" >/dev/null
+        mount -t vfat --mkdir "$ESP_PART" /mnt/efi
     elif [[ $LAYOUT == luks-esp ]]; then
         mkfs.fat -F 32 -n EFI "$ESP_PART" >/dev/null
         mount -t vfat --mkdir "$ESP_PART" /mnt/boot

@@ -1221,12 +1221,18 @@ update-initramfs like kylin's is untested, so refused as before):
 
 **MODULES=dep and the target's transport.** kylin's initramfs.conf says
 `MODULES=dep` (the dump's `boot.initramfs.modules` is MODULES as
-mkinitramfs has it: initramfs.conf, then /usr/share/initramfs-tools/conf.d
-less the names /etc's has, then /etc/initramfs-tools/conf.d, each in name
-order, the last assignment winning; on ostree read through the running
-/etc, the deployment's with kylin's overlay; COMPRESS the same way; no
-corpus system sets either in conf.d, and golden plans come from the stored
-dumps): the image has the storage drivers of the disk it was made on
+mkinitramfs has it, by openKylin 3.0 SP1's /usr/sbin/mkinitramfs:
+initramfs.conf, then /usr/share/initramfs-tools/conf.d less the names
+/etc's has (`[ -e ]`, which follows links: a dangling one masks nothing),
+then /etc/initramfs-tools/conf.d, of both the files `maybe_add_conf`
+takes (its two greps' name filter, line by line, `[[:alnum:]]` as the C
+locale's; there by `[ -e ]`; not a directory), then
+/usr/share/initramfs-tools/conf-hooks.d (any name, there, not a
+directory), each in name order (bytes), the last assignment winning, an
+expansion or command substitution kept as written, not run; on ostree
+read through the running /etc, the deployment's with kylin's overlay;
+COMPRESS the same way; no corpus system sets either in conf.d, and golden
+plans come from the stored dumps): the image has the storage drivers of the disk it was made on
 (`nvme` on the A100), and on ostree nothing remakes it. Wherever
 `update_initramfs_ostree` is true and the dump's `boot.initramfs.modules`
 is `dep`, each target's transport (`Mapping::transports`, from the target's
@@ -1326,22 +1332,56 @@ Now:
   holds them) that /sysroot has no directory at: `["/data"]` on an
   installed system (`/backup` too if its directory were gone);
 - load (openKylin only, `src/load/ostree.rs` `absent_mount_points`): the
-  mount stage makes the directory and mounts as before; the boot stage's
-  first steps unmount it and `rmdir` it, the parent's (the target root's)
-  times put back as the restore set them; the restore stage first checks
-  each is mounted (a restore run again after the boot stage would put
-  /data's files into the root LV); `status` counts them as done once the
-  boot stage ran; a note in the plan says so;
+  mount stage makes the directory, the parent's (the target root's) atime
+  and mtime put back, and mounts as before; both steps pass once the boot
+  stage has run (`boot.done`), so a mount stage run again then (Go on's
+  open, mount, close) leaves no /data behind (`ostree_absent_mount_cmds`;
+  the mount stays `mount`'s words, run by `sh -c '...; exec "$@"'`, which
+  the kernel's filesystem check, kernelfs.rs, sees through
+  `Cmd::mount_argv`); the boot stage's last steps, right after its atimes
+  are put back, unmount it and `rmdir` it, the parent's times put back as
+  the restore set them (a failed put-back fails the stage); the restore
+  stage first checks each is mounted (a restore run again after the boot
+  stage would put /data's files into the root LV); `status` counts them
+  as done once the boot stage ran; a note in the plan says so;
 - BackShot1 (`ostree_mount_points` in bs1-common, from `make_tree`):
   each listed path made in the running physical root (/sysroot, mounted
   rw on rehearsal twelve's system; the run stops if it can't) before the
   binds, the root's atime and mtime put back, and
   taken away again by `drop_tree` (times put back), as `rawpart_stage`'s
   mount points; the backup's tree then has `data/` as /data's root,
-  restored onto the data LV's root.
+  restored onto the data LV's root. Each one made is recorded in the
+  run's `tree-made.tsv` (its path and `stat` `%d:%i:%Z`) before anything
+  is bound on it; `drop_tree` takes its line out once it's gone, and fails
+  (said; the run's exit status 1, by the EXIT traps' `drop_tree || exit
+  1`) when one stays or its parent's times weren't put back. The next run
+  (bs1-backup before its dump, bs1-verify before its own) removes a
+  recorded leftover that is still the directory made, empty and not
+  mounted on, the parent's times kept, and says so
+  (`tree_made_leftovers`); one not empty stays recorded and said.
+  bs1-verify stops (RESULT FAIL) unless the restored system's own dump
+  lacks the same mount points as the backup's layout
+  (`ostree_absent_same`: a /data load left would show nowhere else), and
+  counts `drop_tree` as a check before its RESULT.
 - HoltTest's vm-mount makes the same missing mount points in a throwaway
   snapshot of the root on both sides (source and restored), so its
-  fsmeta of `/` compares like with like.
+  fsmeta of `/` compares like with like, and says which it lacks on a line
+  of its own; ht1.sh's verify fails unless the restored side's line is the
+  source's (`kylin_lacks_check`; both in `# t2-only: kylin` blocks).
+
+The review of b65a43bc/dc643a2d found: the boot stage unmounted /data
+first, before the restore stage's atimes listing was compared, so every
+directory on the data LV kept the atime that listing gave it (fsmeta
+"atime (dirs)"): the unmount and `rmdir` are now the stage's last steps,
+after the atimes are put back. A mount stage run after the boot stage
+(Go on after a close, or after a boot stage that failed past its rmdir)
+made /data again with the root's mtime bumped: it now passes /data once
+the boot stage ran, and keeps the root's times when it makes it. Nothing
+compared the restored root's missing mount points with the source's
+(bs1-verify's and ht1.sh's checks above), BackShot1's record of what its
+tree made was in memory only (`tree-made.tsv`), status's rule had no
+test, and conf-hooks.d and `[ -e ]`'s link-following were missing from
+the MODULES read.
 
 **Restore output for other systems** is unchanged: the new dump field is
 one more key; the /var rule needs /var to be the physical root's alias; the
@@ -1498,11 +1538,15 @@ kylin` blocks):
   etc-lower, then the deployment's etc; a whiteout hides the rest:
   `kylin_etc_file`). The installer's fstab is in etc-lower; that order is
   an assumption the first backup checks.
-- The physical root lacks fstab's `/data` (and `/backup`) mount points,
-  which load makes on the target; with `--ro` vm-mount makes them in a
-  throwaway dm snapshot of the root LV (its copy-on-write file deleted by
-  vm-umount), the root's own times put back, then mounts the root
-  read-only again.
+- The physical root lacks fstab's `/data` mount point (the installer
+  makes `backup/` in it, not `data/`: "Mount points the physical root
+  lacks"), which load makes on the target; with `--ro` vm-mount makes it
+  (and `/backup`, were it ever missing) in a throwaway dm snapshot of the
+  root LV (its copy-on-write file deleted by vm-umount), the root's own
+  times put back, then mounts the root read-only again. It says which it
+  lacks ("vm-mount: openKylin: the physical root lacks: /data", `-` for
+  none), and ht1.sh's verify holds the restored disk's line to the
+  source's (`kylin_lacks_check`).
 - vm-mount mounts fstab's `noauto` `/backup` (the backup LV) too, since
   bko-holt dump backs it up by its mount hint (the user's decision,
   "bko-holt support").

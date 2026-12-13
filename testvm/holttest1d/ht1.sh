@@ -2065,6 +2065,28 @@ grub-editenv /boot/grub/grubenv set next_entry="$id" && echo "$id"'
 OSTREE_UNSET='grub-editenv /boot/grub/grubenv unset next_entry'
 ;;
 esac
+# kylin_lacks_check: the restored physical root lacks the mount points the
+# source's did, no more and no fewer, as vm-mount says of each ("vm-mount:
+# openKylin: the physical root lacks: LIST", in the backup's and verify's
+# mount logs): a directory load left in it (/data) shows nowhere else, as
+# vm-mount's tree has the mount on it.  An openkylin guest whose backup
+# log has no such line fails; any other guest has none.
+KYLIN_LACKS='vm-mount: openKylin: the physical root lacks: '
+kylin_lacks_check() {
+    local src dst
+    src=$(grep -h "^$KYLIN_LACKS" "$R/logs/backup-mount.log" 2>/dev/null | tail -n 1)
+    dst=$(grep -h "^$KYLIN_LACKS" "$R/logs/verify-mount.log" 2>/dev/null | tail -n 1)
+    if [[ -z $src ]]; then
+        [[ $G != openkylin* ]] || bad "openKylin: the source's mount said nothing of the mount points its physical root lacks (logs/backup-mount.log)"
+        return 0
+    fi
+    src=${src#"$KYLIN_LACKS"} dst=${dst#"$KYLIN_LACKS"}
+    if [[ $dst == "$src" ]]; then
+        ok "openKylin: the restored physical root lacks the source's mount points, no more and no fewer: $src"
+    else
+        bad "openKylin: the restored physical root lacks ${dst:-(vm-mount said nothing of it)}, the source's $src (logs/backup-mount.log, logs/verify-mount.log)"
+    fi
+}
 # t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
@@ -4112,6 +4134,9 @@ phase_verify() {
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
         truenas_record "$DST_MP" dst
         mok_check "$DST_MP"
+# t2-only: kylin
+        kylin_lacks_check
+# t2-only-end
 # t2-only: rolog
         [[ -z $ROLOG ]] || rolog_restored_tree
 # t2-only-end

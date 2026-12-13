@@ -133,7 +133,9 @@
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
-trap 'rawpart_unstage; drop_tree' EXIT
+# drop_tree fails when a mount point the tree made stays (bs1-common): so
+# does the run then.
+trap 'rawpart_unstage; drop_tree || exit 1' EXIT
 trap 'die "interrupted"' INT TERM HUP
 hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
 
@@ -451,7 +453,7 @@ if [[ ${1:-} == --preflight ]]; then
     hdr_at=$SYS_RUN
     if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
     hdr=$(mktemp -d "$hdr_at/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
-    trap 'rm -rf "$hdr"; drop_tree' EXIT
+    trap 'rm -rf "$hdr"; drop_tree || exit 1' EXIT
     # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
     # shellcheck disable=SC2046
     "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$tmp" || { rm -f "$tmp"; die "bko-holt dump failed"; }
@@ -555,6 +557,10 @@ hold_snapshotters
 
 # Before the tree is mounted, so the layout doesn't list its binds.
 step "the layout"
+# A mount point an earlier run's tree made in the physical root and left
+# there (ostree_mount_points), gone before the dump looks: it would list
+# the path as there (boot.ostree.mount_points_absent).
+if is_ostree; then tree_made_leftovers; fi
 # shellcheck disable=SC2046
 "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json" 2>>"$LOG" || die "bko-holt dump failed"
 say "layout.json: $(wc -c <"$RUN/layout.json") bytes"

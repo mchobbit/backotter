@@ -90,6 +90,7 @@ class KylinBackup(Base):
 
 
 BACKUP = M.BS1 / "bs1-backup"
+VERIFY = M.BS1 / "bs1-verify"
 
 
 def backup_block():
@@ -218,9 +219,11 @@ class BackupStep(Base):
 @unittest.skipUnless(BASH, "needs bash")
 class MountPoints(Base):
     """ostree_mount_points: each boot.ostree.mount_points_absent path made in
-    the physical root (its parent's times put back), named in TREE_MADE;
-    drop_tree takes them away, times put back again.  Nothing where the
-    directory is there, nor for a layout without the list."""
+    the physical root (its parent's times put back), named in TREE_MADE and
+    recorded in $RUN/tree-made.tsv; drop_tree takes them away, times put
+    back again, and their record lines out; one that stays fails drop_tree
+    and stays recorded, for the next run's tree_made_leftovers.  Nothing
+    where the directory is there, nor for a layout without the list."""
 
     def layout(self, absent, phys=None):
         import json
@@ -229,13 +232,25 @@ class MountPoints(Base):
                                  "boot": {"ostree": {"mount_points_absent": absent}}}))
         return p
 
-    def lib(self):
+    def lib(self, pre=""):
         # drop_tree with nothing mounted at TREE or under RO_MOUNTS, no
-        # Puppy or EasyOS.
+        # Puppy or EasyOS.  RUN this run's directory under RUNS.
+        (self.t / "runs" / "this").mkdir(parents=True, exist_ok=True)
         return (f'TREE="{self.t}/tree"\nRO_MOUNTS="{self.t}/ro"\nPUPPY_SCRATCH=x\n'
+                f'RUNS="{self.t}/runs"\nRUN="{self.t}/runs/this"\nTREE_MADE_FILE=tree-made.tsv\n'
                 'die() { echo "DIE: $*" >&2; exit 1; }\nsay() { echo "SAY: $*"; }\n'
                 'findmnt() { [ "$*" = "-rno TARGET" ]; }\nis_puppy() { false; }\nis_easyos() { false; }\nsync() { :; }\n'
-                + function(COMMON, "ostree_mount_points") + function(COMMON, "drop_tree") + "TREE_MADE=''\n")
+                + "".join(function(COMMON, n) for n in ("ostree_mount_points", "rmdir_times_kept", "tree_made_forget",
+                                                         "tree_made_leftovers", "drop_tree"))
+                + "TREE_MADE=''\n" + pre)
+
+    def record(self):
+        f = self.t / "runs" / "this" / "tree-made.tsv"
+        return f.read_text().splitlines() if f.exists() else None
+
+    def times(self, root):
+        st = os.stat(root)
+        return (int(st.st_atime), int(st.st_mtime))
 
     def test_made_then_dropped_times_kept(self):
         root = self.t / "sysroot"
@@ -243,21 +258,50 @@ class MountPoints(Base):
         os.utime(root, (1_000_000_000, 1_100_000_000))
         lay = self.layout(["/backup", "/data"])
         r = self.bash(self.lib() + f'ostree_mount_points {lay}\necho "made=$TREE_MADE"\n'
-                      f'[ -d {root}/data ] && echo there\nstat -c "%X %Y" {root}\n'
-                      f'drop_tree\necho "made=$TREE_MADE"\n[ -e {root}/data ] || echo gone\nstat -c "%X %Y" {root}\n')
+                      f'[ -d {root}/data ] && echo there\nstat -c "%X %Y" {root}\ncat {self.t}/runs/this/tree-made.tsv\n'
+                      f'drop_tree\necho "made=$TREE_MADE"\n[ -e {root}/data ] || echo gone\nstat -c "%X %Y" {root}\n'
+                      f'[ -e {self.t}/runs/this/tree-made.tsv ] || echo unrecorded\n')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.splitlines()[1:], [f"made={root}/data", "there", "1000000000 1100000000",
-                                                     "made=", "gone", "1000000000 1100000000"], r.stdout)
+        lines = [x for x in r.stdout.splitlines() if not x.startswith("SAY: ")]
+        self.assertEqual(lines[:3], [f"made={root}/data", "there", "1000000000 1100000000"], r.stdout)
+        d, ident = lines[3].split("\t")
+        self.assertEqual(d, f"{root}/data")
+        self.assertRegex(ident, r"^\d+:\d+:\d+$")
+        self.assertEqual(lines[4:], ["made=", "gone", "1000000000 1100000000", "unrecorded"], r.stdout)
         self.assertIn(f"SAY: made {root}/data for the tree", r.stdout)
+        self.assertNotIn("FAILED", r.stdout)
         self.assertTrue((root / "backup").is_dir())
 
-    def test_one_that_wont_go_stays_named(self):
+    def test_one_that_wont_go_stays_named_and_recorded(self):
         root = self.t / "sysroot"
         root.mkdir()
         r = self.bash(self.lib() + f'ostree_mount_points {self.layout(["/data"])}\ntouch {root}/data/x\n'
-                      'drop_tree 2>/dev/null\necho "made=$TREE_MADE"\n')
+                      'drop_tree 2>/dev/null && echo dropped || echo "drop_tree: $?"\necho "made=$TREE_MADE"\n')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(r.stdout.endswith(f"made={root}/data\n"), r.stdout)
+        self.assertTrue(r.stdout.endswith(f"drop_tree: 1\nmade={root}/data\n"), r.stdout)
+        self.assertIn(f"SAY: FAILED: the tree's mount points {root}/data are left in the physical root "
+                      f"(recorded in {self.t}/runs/this/tree-made.tsv", r.stdout)
+        self.assertEqual([x.split("\t")[0] for x in self.record()], [f"{root}/data"])
+
+    def test_times_not_put_back_fail(self):
+        # touch -c -r (putting the parent's times back) failing: making
+        # stops (the directory named, so the exit's drop_tree takes it
+        # away); taking away fails drop_tree, the directory gone.
+        root = self.t / "sysroot"
+        root.mkdir()
+        lay = self.layout(["/data"])
+        bad = 'touch() { if [ "$1" = -c ]; then return 1; fi; command touch "$@"; }\n'
+        r = self.bash(self.lib(bad) + f"ostree_mount_points {lay}\n")
+        self.assertIn(f"DIE: can't put {root}'s times back after making {root}/data", r.stderr)
+        self.assertEqual([x.split("\t")[0] for x in self.record()], [f"{root}/data"])
+        (root / "data").rmdir()
+        (self.t / "runs" / "this" / "tree-made.tsv").unlink()
+        r = self.bash(self.lib() + f'ostree_mount_points {lay}\n{bad}'
+                      'drop_tree && echo dropped || echo "drop_tree: $?"\necho "made=$TREE_MADE"\n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.endswith("drop_tree: 1\nmade=\n"), r.stdout)
+        self.assertIn(f"SAY: FAILED: times not put back or not recorded: {root} (after removing {root}/data)", r.stdout)
+        self.assertFalse((root / "data").exists())
 
     def test_nothing_without_the_list(self):
         (self.t / "sysroot").mkdir()
@@ -267,6 +311,7 @@ class MountPoints(Base):
             r = self.bash(self.lib() + f'ostree_mount_points {lay}\necho "made=$TREE_MADE"\n')
             self.assertEqual((r.returncode, r.stdout), (0, "made=\n"), r.stderr)
         self.assertEqual(sorted(x.name for x in (self.t / "sysroot").iterdir()), [])
+        self.assertIsNone(self.record())
 
     def test_refused_paths_and_a_file_in_the_way(self):
         root = self.t / "sysroot"
@@ -277,6 +322,78 @@ class MountPoints(Base):
         (root / "data").write_text("")
         r = self.bash(self.lib() + f"ostree_mount_points {self.layout(['/data'])}\n")
         self.assertIn("is there and isn't a directory", r.stderr)
+
+    def test_the_next_run_removes_a_leftover(self):
+        # An earlier run's record (runs/old): its empty leftover removed,
+        # the root's times kept, the record gone; one not empty stays,
+        # recorded and said; one that isn't the directory made (another
+        # inode: what load left, say) and one gone are only unrecorded.
+        root = self.t / "sysroot"
+        root.mkdir()
+        old = self.t / "runs" / "old"
+        old.mkdir(parents=True)
+        made = {}
+        for n in ("data", "full", "other"):
+            (root / n).mkdir()
+            st = os.stat(root / n)
+            made[n] = f"{st.st_dev}:{st.st_ino}:{int(st.st_ctime)}"
+        (root / "full" / "x").write_text("")
+        (root / "other").rmdir()
+        (root / "other").mkdir()
+        made["other"] = "1:2:3" if made["other"] != "1:2:3" else "1:2:4"
+        rec = "".join(f"{root}/{n}\t{made[n]}\n" for n in ("data", "full", "other")) + f"{root}/gone\t1:1:1\n"
+        (old / "tree-made.tsv").write_text(rec)
+        os.utime(root, (1_000_000_000, 1_100_000_000))
+        r = self.bash(self.lib() + "tree_made_leftovers\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((root / "data").exists())
+        self.assertTrue((root / "full").is_dir() and (root / "other").is_dir())
+        self.assertEqual(self.times(root), (1_000_000_000, 1_100_000_000))
+        self.assertIn(f"SAY: removed {root}/data, left by old's tree (boot.ostree.mount_points_absent), "
+                      "its parent's times kept", r.stdout)
+        self.assertIn(f"SAY: {root}/full, left by old's tree, isn't empty: left as it is", r.stdout)
+        self.assertNotIn("other", r.stdout)
+        self.assertEqual((old / "tree-made.tsv").read_text(), f"{root}/full\t{made['full']}\n")
+        # Emptied, the next run takes it away and the record with it.
+        (root / "full" / "x").unlink()
+        os.utime(root, (1_000_000_000, 1_100_000_000))
+        r = self.bash(self.lib() + "tree_made_leftovers\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((root / "full").exists())
+        self.assertFalse((old / "tree-made.tsv").exists())
+        self.assertEqual(self.times(root), (1_000_000_000, 1_100_000_000))
+        # Nothing recorded anywhere: nothing said.
+        r = self.bash(self.lib() + "tree_made_leftovers\n")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class AbsentSame(Base):
+    """ostree_absent_same: the backup's layout and the restored system's
+    own dump lack the same mount points (bs1-verify stops if not)."""
+
+    def run_same(self, before, after):
+        import json
+        files = []
+        for n, v in (("b.json", before), ("a.json", after)):
+            p = self.t / n
+            o = {} if v is None else {"mount_points_absent": v}
+            p.write_text(json.dumps({"boot": {"ostree": o}}))
+            files.append(p)
+        return self.bash(function(COMMON, "ostree_absent_same") + f"ostree_absent_same {files[0]} {files[1]}\n")
+
+    def test_same_and_not(self):
+        r = self.run_same(["/data"], ["/data"])
+        self.assertEqual((r.returncode, r.stdout), (0, "/data\n"), r.stderr)
+        r = self.run_same(None, [])
+        self.assertEqual((r.returncode, r.stdout), (0, "none\n"), r.stderr)
+        r = self.run_same(["/data"], [])
+        self.assertEqual((r.returncode, r.stdout), (1, "the source's lacks /data, the restored one none\n"))
+        r = self.run_same(["/backup", "/data"], ["/data"])
+        self.assertEqual(r.returncode, 1)
+        r = self.run_same(["/data"], "x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't a list of paths", r.stdout)
 
 
 class CallSites(unittest.TestCase):
@@ -293,6 +410,24 @@ class CallSites(unittest.TestCase):
         self.assertLess(tree.index(made), tree.index('must mount --bind "$from" "$dst"'))
         drop = function(COMMON, "drop_tree")
         self.assertLess(drop.index('umount --recursive "$TREE"'), drop.index("for m in ${TREE_MADE:-}; do"))
+        # A mount point left fails the run at its exit; the next run's
+        # leftovers go before its dump; bs1-verify compares the physical
+        # roots' lists after its dump and counts drop_tree before RESULT.
+        b = BACKUP.read_text()
+        self.assertIn("trap 'rawpart_unstage; drop_tree || exit 1' EXIT", b)
+        self.assertIn("""trap 'rm -rf "$hdr"; drop_tree || exit 1' EXIT""", b)
+        self.assertLess(b.index("if is_ostree; then tree_made_leftovers; fi"), b.index('"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$RUN") >"$RUN/layout.json"'))
+        self.assertGreater(b.index("if is_ostree; then tree_made_leftovers; fi"), b.index('step "the layout"'))
+        v = VERIFY.read_text()
+        self.assertIn("trap 'drop_tree || exit 1' EXIT", v)
+        dump = v.index("""check "bko-holt dump works" sh -c""")
+        self.assertLess(v.index("if is_ostree; then tree_made_leftovers; fi"), dump)
+        same = v.index('why=$(ostree_absent_same "$RUN/layout.json" "$ATTEMPT/after.json")')
+        self.assertLess(dump, same)
+        self.assertLess(same, v.index('make_tree "$disk" "$tree_layout"'))
+        self.assertIn('die "the restored physical root\'s mount points aren\'t the source\'s: $why"', v)
+        self.assertLess(v.index('check "the tree\'s mount points are gone from the physical root again" drop_tree'),
+                        v.index('if [[ $fails -eq 0 ]]; then r=PASS'))
         # Never inside a command substitution: their output would be read
         # as a value, their die end only the subshell.
         for line in t.splitlines() + BACKUP.read_text().splitlines():

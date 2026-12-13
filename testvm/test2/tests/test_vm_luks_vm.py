@@ -346,8 +346,9 @@ class Blocks(unittest.TestCase):
             self.assertFalse(set(g) & set("*?[]"), g)
 
     def test_only_in_blocks(self):
-        for f, words in ((MOUNT, ("vm-luks-vm", "kylin_etc_file", "kmiss", "kspec")),
-                         (UMOUNT, ("vm-luks-vm",)), (HT1, ("VM_LUKS_VM_", "grub-editenv /boot/grub/grubenv"))):
+        for f, words in ((MOUNT, ("vm-luks-vm", "kylin_etc_file", "kmiss", "kspec", "klist", "the physical root lacks")),
+                         (UMOUNT, ("vm-luks-vm",)),
+                         (HT1, ("VM_LUKS_VM_", "grub-editenv /boot/grub/grubenv", "kylin_lacks_check", "KYLIN_LACKS"))):
             kept = keys.only_text(f.read_bytes(), None).decode()
             for w in words:
                 self.assertNotIn(w, kept, (f.name, w))
@@ -372,6 +373,81 @@ class Blocks(unittest.TestCase):
             self.assertIn(v, body)
         kylin = [b for g, b in self.blocks(HT1.read_text()) if g == "kylin"][0]
         self.assertIn("case $G in\nopenkylin*)", kylin)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class KylinLacks(unittest.TestCase):
+    """vm-mount says which of fstab's mount points openKylin's physical root
+    lacks, on a line of its own ("-" for none), and ht1.sh's verify holds
+    the restored side's line to the source's (kylin_lacks_check): a /data
+    load left in the restored root fails it.  Both run from their text."""
+
+    LINE = "vm-mount: openKylin: the physical root lacks: "
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def lacks(self, fstab, there=()):
+        body = [b for g, b in Blocks().blocks(MOUNT.read_text()) if g == "kylin" and "kmiss=" in b][0]
+        snip = body[body.index("    kmiss=$(awk"):]
+        snip = snip[:snip.index("\n", snip.index("the physical root lacks: ")) + 1]
+        mp = self.d / "mp"
+        shutil.rmtree(mp, ignore_errors=True)
+        for t in there:
+            (mp / t).mkdir(parents=True)
+        mp.mkdir(exist_ok=True)
+        (self.d / "fstab").write_text(fstab)
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nmp={mp}\nfstab_file={self.d}/fstab\n{snip}"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stderr
+
+    FSTAB = ("UUID=5b70 / ext4 rw,relatime 0 1\nUUID=1a2b /boot ext4 rw,relatime 0 0\n"
+             "UUID=C5CD /boot/efi vfat rw 0 0\nUUID=f911 /backup ext4 noauto 0 0\nUUID=aa /swap swap defaults 0 0\n"
+             "UUID=0b11 /data none rw,relatime 0 0\n/data/home /home none defaults,bind 0 0\n")
+
+    def test_vm_mount_says_what_it_lacks(self):
+        self.assertEqual(self.lacks(self.FSTAB, ("boot", "backup")), self.LINE + "/data\n")
+        self.assertEqual(self.lacks(self.FSTAB, ("boot",)), self.LINE + "/backup /data\n")
+        self.assertEqual(self.lacks(self.FSTAB, ("boot", "backup", "data")), self.LINE + "-\n")
+
+    def check(self, src, dst, guest="openkylin3sp1"):
+        kylin = [b for g, b in Blocks().blocks(HT1.read_text()) if g == "kylin"][0]
+        fn = kylin[kylin.index("KYLIN_LACKS="):]
+        logs = self.d / "logs"
+        logs.mkdir(exist_ok=True)
+        for n, line in (("backup-mount.log", src), ("verify-mount.log", dst)):
+            (logs / n).write_text("vm-mount: something else\n" + ("" if line is None else self.LINE + line + "\n"))
+        r = subprocess.run([BASH, "-c", f'set -uo pipefail\nR={self.d}\nG={guest}\nfails=0\n'
+                            'ok() { echo "PASS $*"; }\nbad() { echo "FAIL $*"; fails=$((fails + 1)); }\n'
+                            f'{fn}kylin_lacks_check\necho "fails=$fails"\n'],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_ht1_holds_the_restored_side_to_the_source(self):
+        out = self.check("/data", "/data")
+        self.assertIn("PASS openKylin: the restored physical root lacks the source's mount points, no more and no fewer: /data", out)
+        self.assertTrue(out.endswith("fails=0\n"), out)
+        out = self.check("/data", "-")
+        self.assertIn("FAIL openKylin: the restored physical root lacks -, the source's /data", out)
+        self.assertTrue(out.endswith("fails=1\n"), out)
+        out = self.check("/data", None)
+        self.assertIn("FAIL openKylin: the restored physical root lacks (vm-mount said nothing of it), the source's /data", out)
+        out = self.check(None, None)
+        self.assertIn("FAIL openKylin: the source's mount said nothing", out)
+        self.assertEqual(self.check(None, None, guest="alma10"), "fails=0\n")
+
+    def test_ht1_checks_it_in_verify(self):
+        text = HT1.read_text()
+        verify = text[text.index("phase_verify() {"):]
+        verify = verify[:verify.index("\n}\n")]
+        call = "# t2-only: kylin\n        kylin_lacks_check\n# t2-only-end\n"
+        self.assertIn(call, verify)
+        self.assertLess(verify.index('"$R/logs/verify-mount.log"'), verify.index(call))
+        self.assertLess(verify.index(call), verify.index('exec "$T/vm-umount" "$DST_MP"'))
+        self.assertIn('> "$R/logs/backup-mount.log"', text)
 
 
 class KylinEtc(unittest.TestCase):

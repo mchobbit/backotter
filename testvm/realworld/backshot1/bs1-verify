@@ -148,7 +148,9 @@ check() {       # check WHAT COMMAND...
     local what=$1; shift
     if "$@" >>"$LOG" 2>&1; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi
 }
-trap drop_tree EXIT
+# drop_tree fails when a mount point the tree made stays (bs1-common): so
+# does the run then.
+trap 'drop_tree || exit 1' EXIT
 
 # The updaters stopped for this boot (SteamOS's also masked, in /run), then:
 # did one run since it started?
@@ -380,7 +382,10 @@ if [[ $BOOT_CHECK == yes ]]; then
     [[ $rc -eq 0 ]] || fails=$((fails + 1))
     which=$(sed -n '1s/^booted: the \([a-z]*\) .*/\1/p' "$LOG.check")
     rm -f "$LOG.check"
-    if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
+    # ostree: the tree's mount points the physical root lacks taken away
+# again (drop_tree; at the exit too, but the result must count it).
+if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
+if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
     echo "$(basename "$LOG" .log) ${which:-unknown}: $r" >>"$ATTEMPT/BOOTS"
     printf '\n' | tee -a "$LOG"
     say "BOOT: ${which:-unknown}: $r"
@@ -517,7 +522,24 @@ if grep -qs '^EMBED ' "$ATTEMPT/lvmid-after.txt" "$RUN/baseline/lvmid.txt"; then
 fi
 
 step "the layout, as the restored system sees it"
+# A mount point an earlier run's tree made in the physical root and left
+# there (ostree_mount_points), gone before the dump looks.
+if is_ostree; then tree_made_leftovers; fi
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# ostree (openKylin): the restored physical root lacks the mount points the
+# source's did (boot.ostree.mount_points_absent), no more and no fewer: a
+# directory load left in it (/data) would be in no other check, and the
+# tree here is laid out by it.  It stops here if not.
+if is_ostree && python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$ATTEMPT/after.json" 2>/dev/null; then
+    if why=$(ostree_absent_same "$RUN/layout.json" "$ATTEMPT/after.json"); then
+        say "  ok    the restored physical root lacks the mount points the source's did: $why"
+    else
+        say "  FAIL  the restored physical root's mount points aren't the source's: $why"
+        fails=$((fails + 1))
+        echo "FAIL: $fails checks (stopped at the physical root's mount points)" >"$ATTEMPT/RESULT"
+        die "the restored physical root's mount points aren't the source's: $why"
+    fi
+fi
 
 step "the files, against the manifest from before the backup"
 # On ostree the tree is laid out from a dump: the restored system's own, else
@@ -655,6 +677,9 @@ if is_sysupdate; then
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^booted //p' "$B/sysupdate.txt" 2>/dev/null)"
 fi
 
+# ostree: the tree's mount points the physical root lacks taken away
+# again (drop_tree; at the exit too, but the result must count it).
+if is_ostree; then check "the tree's mount points are gone from the physical root again" drop_tree; fi
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
 echo "$r" >"$ATTEMPT/RESULT"
 printf '\n' | tee -a "$LOG"

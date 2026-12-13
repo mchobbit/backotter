@@ -1664,14 +1664,20 @@ root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_
 # the physical root lacks (one level down: /data, /backup) is made here, as
 # load makes it on the target: with --ro in a throwaway snapshot of the
 # root's device (as a Tiny Hat XFS's log replay), the root's own times put
-# back, then the root mounted read-only again.  (A t2-only block, which keys
+# back, then the root mounted read-only again.  Either way it says which
+# it lacks, on a line of its own ("vm-mount: openKylin: the physical root
+# lacks: LIST", "-" for none), which ht1.sh's verify holds the restored
+# side's to the source's (kylin_lacks_check): a mount point load left in
+# the restored root would show nowhere else.  (A t2-only block, which keys
 # no HoltTest cell: only an ostree root with kylin's overlay dirs.)
 kylin=""
 if [[ -n $ostree_dep ]] && compgen -G "$mp/ostree/pkgs/ovl-*/etc-ovl" >/dev/null; then
     kylin=yes
     kmiss=$(awk '!/^[[:space:]]*(#|$)/ && $2 ~ /^\/[^\/]+$/ && $3 != "swap" && ($1 !~ /^\// || $1 ~ /^\/dev\//) &&
                  (("," $4 ",") !~ /,noauto,/ || $2 == "/backup") { print $2 }' "$fstab_file" |
-            while read -r t; do [[ -d $mp$t ]] || echo "$t"; done)
+            while read -r t; do [[ -d $mp$t ]] || echo "$t"; done | LC_ALL=C sort -u)
+    klist=${kmiss//$'\n'/ }
+    echo "vm-mount: openKylin: the physical root lacks: ${klist:--}" >&2
     if [[ -n $kmiss ]]; then
         echo "vm-mount: openKylin: the physical root has no ${kmiss//$'\n'/ }: made here, as load makes them" >&2
         if [[ $ro == yes ]]; then

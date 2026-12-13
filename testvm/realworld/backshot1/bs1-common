@@ -815,10 +815,15 @@ for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []:
 # (storage.physical_root, /sysroot), its parent's times put back, for the
 # tree's bind to land on; TREE_MADE names them, and drop_tree takes them
 # away again (times kept), as rawpart_stage's.  Nothing for a layout that
-# lists none, nor where the directory is there already.
+# lists none, nor where the directory is there already.  Each one made is
+# recorded in $RUN/TREE_MADE_FILE (its path and stat's %d:%i:%Z), before
+# anything is bound on it, so that one a run couldn't take away (a die
+# between, a bind left on it) is the next run's to remove
+# (tree_made_leftovers); drop_tree takes its line out when it's gone.
 TREE_MADE=''
+TREE_MADE_FILE=tree-made.tsv
 ostree_mount_points() {
-    local phys list p d up ref
+    local phys list p d up ref id
     list=$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -837,16 +842,97 @@ if ps:
         d=$phys$p
         [[ -d $d ]] && continue
         [[ ! -e $d && ! -L $d ]] || die "$d is there and isn't a directory"
+        [[ -n ${RUN:-} && -d ${RUN:-} ]] || die "no run directory to record $d in"
         up=${d%/*}
         [[ -d $up ]] || die "$up isn't there to make $d in"
         ref=$(mktemp) || die "no temporary file"
         touch -r "$up" "$ref" || { rm -f "$ref"; die "can't read $up's times"; }
         if ! mkdir -m 755 "$d"; then rm -f "$ref"; die "can't make $d, the mount point $p the physical root lacks"; fi
-        touch -c -r "$ref" "$up"
-        rm -f "$ref"
         TREE_MADE="$d${TREE_MADE:+ $TREE_MADE}"
+        if ! id=$(stat -c '%d:%i:%Z' "$d") || ! printf '%s\t%s\n' "$d" "$id" >>"$RUN/$TREE_MADE_FILE"; then
+            rm -f "$ref"; die "can't record $d in $RUN/$TREE_MADE_FILE"
+        fi
+        if ! touch -c -r "$ref" "$up"; then rm -f "$ref"; die "can't put $up's times back after making $d"; fi
+        rm -f "$ref"
         say "made $d for the tree: the physical root has no $p (boot.ostree.mount_points_absent); taken away again after"
     done <<<"$list"
+}
+
+# ostree_absent_same BEFORE AFTER: whether two layouts' physical roots lack
+# the same mount points (boot.ostree.mount_points_absent, none when it
+# isn't there): the backup's and the restored system's own (bs1-verify).
+# Prints them (both, when they differ); status 1 when they differ or one
+# can't be read.
+ostree_absent_same() {
+    python3 -c '
+import json, sys
+def absent(f):
+    o = (json.load(open(f)).get("boot") or {}).get("ostree") or {}
+    v = o.get("mount_points_absent") or []
+    if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
+        sys.exit("%s: boot.ostree.mount_points_absent isn'"'"'t a list of paths" % f)
+    return sorted(set(v))
+b, a = absent(sys.argv[1]), absent(sys.argv[2])
+say = lambda v: ", ".join(v) or "none"
+if a == b:
+    print(say(a))
+else:
+    print("the source'"'"'s lacks %s, the restored one %s" % (say(b), say(a)))
+    sys.exit(1)' "$1" "$2" 2>&1
+}
+
+# rmdir_times_kept DIR: DIR removed (rmdir: only an empty directory), its
+# parent's atime and mtime put back.  Status 1 if it stays, 2 if it went but
+# the parent's times couldn't be put back.
+rmdir_times_kept() {
+    local up=${1%/*} ref rc=0
+    ref=$(mktemp) || return 1
+    if ! touch -r "$up" "$ref"; then rm -f "$ref"; return 1; fi
+    if ! rmdir "$1"; then rm -f "$ref"; return 1; fi
+    touch -c -r "$ref" "$up" || rc=2
+    rm -f "$ref"
+    return "$rc"
+}
+
+# tree_made_forget DIR: DIR's line out of $RUN/TREE_MADE_FILE (the file
+# gone with its last line).
+tree_made_forget() {
+    local f=${RUN:-}/$TREE_MADE_FILE rest
+    [[ -n ${RUN:-} && -f $f ]] || return 0
+    rest=$(awk -F'\t' -v d="$1" '$1 != d' "$f") || return 1
+    if [[ -n $rest ]]; then printf '%s\n' "$rest" >"$f"; else rm -f "$f"; fi
+}
+
+# tree_made_leftovers: what an earlier run's ostree_mount_points made and
+# its drop_tree couldn't take away ($RUNS/*/TREE_MADE_FILE).  Each that is
+# still the directory made (stat's %d:%i:%Z as recorded), empty and not a
+# mount point is removed, its parent's times put back, and said; one that
+# isn't empty, or is mounted on, stays recorded and is said; one gone, or
+# not the one made, is only taken off the record.  Before the dump: the
+# dump would list a leftover's path as there (boot.ostree.mount_points_absent).
+tree_made_leftovers() {
+    local f d id keep rc by
+    for f in "$RUNS"/*/"$TREE_MADE_FILE"; do
+        [[ -f $f ]] || continue
+        keep='' by=${f%/*}; by=${by##*/}
+        while IFS=$'\t' read -r d id; do
+            [[ -n $d ]] || continue
+            if [[ ! -d $d || -L $d ]]; then continue; fi
+            if mountpoint -q "$d"; then
+                say "$d, which $by's tree made, is mounted on: left as it is"
+                keep+="$d"$'\t'"$id"$'\n'; continue
+            fi
+            [[ $(stat -c '%d:%i:%Z' "$d" 2>/dev/null) == "$id" ]] || continue
+            rc=0; rmdir_times_kept "$d" || rc=$?
+            case $rc in
+                0) say "removed $d, left by $by's tree (boot.ostree.mount_points_absent), its parent's times kept" ;;
+                2) say "removed $d, left by $by's tree, but its parent's times couldn't be put back" ;;
+                *) say "$d, left by $by's tree, isn't empty: left as it is"
+                   keep+="$d"$'\t'"$id"$'\n' ;;
+            esac
+        done <"$f"
+        if [[ -n $keep ]]; then printf '%s' "$keep" >"$f"; else rm -f "$f"; fi
+    done
 }
 
 # The read-only tree of DISK's filesystems at $TREE.  Binds of each one alone, so
@@ -892,19 +978,20 @@ make_tree() {
 }
 
 drop_tree() {
-    local m up ref left
+    local m left bad rc
     if findmnt -rn "$TREE" >/dev/null; then umount --recursive "$TREE"; fi
     # mount_hints' read-only mounts, deepest first.
     findmnt -rno TARGET | awk -v r="$RO_MOUNTS/" 'index($0, r) == 1' | LC_ALL=C sort -r | while read -r m; do umount "$m"; done
     # ostree_mount_points' directories, once nothing is bound on them,
     # deepest (last made) first, each parent's times put back; one that
-    # won't go (a bind left on it) stays named for the next call.
-    left=''
+    # won't go (a bind left on it) stays named for the next call, and
+    # recorded for the next run (tree_made_leftovers).
+    left='' bad=''
     for m in ${TREE_MADE:-}; do
-        up=${m%/*}
-        ref=$(mktemp) || { left="${left:+$left }$m"; continue; }
-        if touch -r "$up" "$ref" && rmdir "$m"; then touch -c -r "$ref" "$up"; else left="${left:+$left }$m"; fi
-        rm -f "$ref"
+        rc=0; rmdir_times_kept "$m" || rc=$?
+        if [[ $rc -eq 1 ]]; then left="${left:+$left }$m"; continue; fi
+        [[ $rc -eq 0 ]] || bad="${bad:+$bad, }${m%/*} (after removing $m)"
+        tree_made_forget "$m" || bad="${bad:+$bad, }$m's record line"
     done
     TREE_MADE=$left
     # Puppy: puppy_scratch's tmpfs at RO_MOUNTS, emptied above, and the two
@@ -917,6 +1004,12 @@ drop_tree() {
         done
     fi
     sync
+    # Status 1, said, if one of ostree_mount_points' is left (the next run
+    # removes it, if empty: tree_made_leftovers) or its parent's times
+    # weren't put back.
+    [[ -z $TREE_MADE ]] || say "FAILED: the tree's mount points $TREE_MADE are left in the physical root (recorded in ${RUN:-?}/$TREE_MADE_FILE: the next run removes them if empty)"
+    [[ -z $bad ]] || say "FAILED: times not put back or not recorded: $bad"
+    [[ -z $TREE_MADE && -z $bad ]]
 }
 
 # Raw partitions (docs/design/gnome-os.md, "Raw GPT partitions in load": a

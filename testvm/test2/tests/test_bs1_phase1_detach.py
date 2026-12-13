@@ -85,6 +85,7 @@ class Phase1Detach(unittest.TestCase):
     def detach(self, ostype="linux-gnu", systemd=True, **env):
         script = "\n".join([
             'is_puppy() { [[ -n ${FAKE_PUPPY:-} ]]; }',
+            'is_easyos() { [[ -n ${FAKE_EASYOS:-} ]]; }',
             f'SYSTEMD_RUN_DIR="{self.t / ("systemd" if systemd else "nosystemd")}"',
             functions(BS1 / "bs1-backup", "phase1_detach"),
             f'OSTYPE={ostype}',
@@ -150,6 +151,14 @@ class Phase1Detach(unittest.TestCase):
         r = self.detach(FAKE_PUPPY="1")
         self.assertEqual(r.returncode, 2)
         self.assertIn("save layer", r.stderr)
+        self.assertFalse(self.dir.exists())
+
+    def test_not_on_easyos(self):
+        # is_puppy is false on EasyOS (bs1-common), whose /run is in its
+        # session, on the working partition phase 1 backs up.
+        r = self.detach(FAKE_EASYOS="1")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("EasyOS", r.stderr)
         self.assertFalse(self.dir.exists())
 
     def test_backup_parses_detach_first(self):

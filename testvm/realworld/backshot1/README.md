@@ -117,7 +117,8 @@ the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
 `--detach` is refused while the first one's pid lives.  It replaces the
 A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
 failed on its own log written into `/` (Gentoo, below): the output stays in
-`/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up.
+`/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up,
+nor on EasyOS, whose `/run` is in its session on the working partition.
 So far tested by `test_bs1_phase1_detach.py` only: its `bs1-qemu.py`
 rehearsals (`--detach --ssh-drop`, gentoo-finish.md GF3) haven't run yet.
 

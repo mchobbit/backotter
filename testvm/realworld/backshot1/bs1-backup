@@ -167,7 +167,8 @@
 # the output with.  One at a time: refused while the pid in phase1.pid lives
 # with no phase1.exit.  Not on Puppy, whose /run is in the save layer, which
 # phase 1 backs up (README, Gentoo: a log of the backup's own in the tree
-# failed a verify).  The A100's phase 1s were started so by hand
+# failed a verify), nor on EasyOS, whose /run is in its session, on the
+# working partition phase 1 backs up (is_puppy leaves EasyOS out).  The A100's phase 1s were started so by hand
 # (systemd-run, setsid nohup: the controller ran them in the foreground).
 # SYSTEMD_RUN_DIR moves for the unit tests.
 SYSTEMD_RUN_DIR=/run/systemd/system
@@ -175,6 +176,10 @@ phase1_detach() {
     local dir=$1 self=$2 pid scope=() body
     if is_puppy; then
         echo "bs1-backup --detach: Puppy's /run is in the save layer, which phase 1 backs up: run it in the foreground" >&2
+        return 2
+    fi
+    if is_easyos; then
+        echo "bs1-backup --detach: EasyOS's /run is in its session, on the working partition phase 1 backs up: run it in the foreground" >&2
         return 2
     fi
     # shellcheck disable=SC2174  # its parent is the system's /run

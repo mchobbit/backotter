@@ -136,6 +136,8 @@ holt	holt:gentoo	4.00	240	0.00	-	gentoo.md G2b: chimera-uefi's chim4 (3.82 gm, U
 holt	holt:cachyos-zfs	3.50	210	0.00	-	as holt:chimera-zfs (cinqcent chim3: UEFI, root on ZFS), until cachyos-zfs's first run (est.)
 holt	holt:gentoo-btrfs	5.00	300	0.00	-	gentoo-finish.md GF4: as holt:gentoo (est.) plus a second kernel's dracut, until its first run (est.)
 holt	holt:gentoo-sdboot	4.50	270	0.00	-	gentoo-finish.md GF5: as holt:gentoo-systemd, two kernels' dracut on the ESP, until its first run (est.)
+holt	holt:gentoo-luks	4.50	270	0.00	-	gentoo-finish.md GF6a: as holt:gentoo-systemd (LUKS, LVM) plus a second LUKS volume's re-key, until its first run (est.)
+holt	holt:gentoo-ugrd	5.00	300	0.00	-	gentoo-finish.md GF7: as holt:gentoo-btrfs (est.), ugrd in place of dracut, until its first run (est.)
 holt	holt:gentoo-uki	4.00	240	0.00	-	gentoo-finish.md GF8: as holt:gentoo-sdboot less its dracut runs (the UKI is kept), until its first run (est.)
 holt	holt:gentoo-systemd	4.00	240	0.00	-	gentoo.md G3: as holt:gentoo (chimera-uefi's chim4, UEFI, LVM on LUKS, rounded up), until G5's first run (est.)
 holt	holt:guix15	5.08	305	0.00	6.20	chopin gx6-14 PASS 2026-11-14, phases 305 s (source 64, backup 36, rebuild 129, verify 76, the previous generation booted too), ht1.sh in RAM, RAM-disk peak 5.8 GiB (guix.md GX6)
@@ -211,6 +213,8 @@ guest	guest:chimera-zfs	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smo
 guest	guest:gentoo	6.50	390	0.00	-	gentoo.md G2b: G1's vm-update --try, 283 s with two source builds, + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:gentoo-btrfs	6.50	390	0.00	-	gentoo-finish.md GF4: as guest:gentoo (G1's --try with source builds) (est.)
 guest	guest:gentoo-sdboot	6.50	390	0.00	-	gentoo-finish.md GF5: as guest:gentoo-btrfs (est.)
+guest	guest:gentoo-luks	6.50	390	0.00	-	gentoo-finish.md GF6a: as guest:gentoo-btrfs (est.)
+guest	guest:gentoo-ugrd	6.50	390	0.00	-	gentoo-finish.md GF7: as guest:gentoo-btrfs (est.)
 guest	guest:gentoo-uki	6.50	390	0.00	-	gentoo-finish.md GF8: as guest:gentoo-btrfs (est.)
 guest	guest:gentoo-systemd	6.50	390	0.00	-	gentoo.md G3: as guest:gentoo (G1's --try with source builds; gentoo-systemd's has systemd's too) (est.)
 guest	guest:debian12	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks

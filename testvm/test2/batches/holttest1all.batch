@@ -19,7 +19,7 @@ ht1 h1a arch alpine324 alpine325 aerynos artix-dinit artix-s6
 ht1 h1all endeavouros endeavouros-grub manjaro garuda biglinux
 ht1 h1i omnios60 omnios60-mirror oi2610 oi2610-bios
 ht1 h1c cachyos mx25 cachyos-zfs
-ht1 h1g gentoo gentoo-systemd gentoo-btrfs gentoo-sdboot gentoo-uki
+ht1 h1g gentoo gentoo-systemd gentoo-btrfs gentoo-sdboot gentoo-uki gentoo-luks gentoo-ugrd
 ht1 h1m mint22
 ht1 h1z zorin18
 ht1 h1v void-musl void-zbm void-zbm-enc

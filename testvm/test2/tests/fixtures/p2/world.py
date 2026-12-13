@@ -176,6 +176,15 @@ UEFI.add("gentoo-uki")
 NEW_GUESTS.add("gentoo-uki")
 PM["portage"] += " gentoo-uki"
 PM_OF["gentoo-uki"] = "portage"
+# gentoo-luks and gentoo-ugrd (2026-12-13, docs/design/gentoo-finish.md GF6a, GF7): GuestTest2's and
+# HoltTest2 sources (family G), UEFI, held until built; no SticTest2 check (gentoo's file systems,
+# and gentoo-btrfs's @ and @home).
+for _g in ("gentoo-luks", "gentoo-ugrd"):
+    GUESTS.append(_g)
+    UEFI.add(_g)
+    NEW_GUESTS.add(_g)
+    PM["portage"] += " " + _g
+    PM_OF[_g] = "portage"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

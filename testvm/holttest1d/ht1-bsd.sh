@@ -1303,6 +1303,40 @@ awk 'NR == FNR { gsub(/,/, ""); b[$1] = $0; next } { gsub(/,/, ""); split(b[$1],
 echo "== zpool status -v"; zpool status -v 2>&1
 EOF
 }
+# HT1-RESCUERFMA: the illumos rescuer's fault manager at the end of the
+# rebuild, in logs/rebuild-fma.txt, and a note when its console showed a ZFS
+# fault.  t2h-20261212T1054-747b's holt:oi2610 (cinqcent): 49 s into load's
+# restore stage the rescuer's zfs-diagnosis logged ZFS-8000-FD twice ("I/O
+# errors ... exceeded acceptable levels") and zfs-retire degraded the new
+# pool's vdev; the state is kept in its label (aux_state err_exceeded), so the
+# restored system's first zpool status -x said DEGRADED (a health FAIL, and
+# judge's 2 fields) while every file agreed.  The host logged nothing (no
+# I/O error, no OOM; a full RAM disk pauses QEMU, werror=enospc, it doesn't
+# fail the I/O), and the same single FD fault was in 6 of 45 oi2610 rebuilds
+# on 5 hosts (9.4-9.6 GiB restores), in none of 39 omnios60 ones (2.7-4.1
+# GiB): the errors arise in the rescuer.  Which vdev, which errno (zio_err)
+# and the driver's counters weren't kept, as the rescuer's overlay goes when
+# it stops: this keeps them, in every illumos rebuild (a pass's baseline).
+rescuer_fma_sh() {
+    cat <<'EOF'
+echo "== fmdump -e"; fmdump -e 2>&1 | tail -n 80
+echo "== fmdump -eV, ZFS's (the first 300 lines)"; fmdump -eV -c 'ereport.fs.zfs.*' 2>&1 | head -n 300
+echo "== fmadm faulty"; fmadm faulty 2>&1 | head -n 100
+echo "== kstat -c device_error"; kstat -p -c device_error 2>&1 | grep -v -E ':(crtime|snaptime)	' | head -n 100
+echo "== kstat -m vioblk"; kstat -p -m vioblk 2>&1 | grep -v -E ':(crtime|snaptime)	' | head -n 100
+echo "== ::memstat"; echo ::memstat | mdb -k 2>&1 | head -n 30
+echo "== /var/adm/messages"; tail -n 60 /var/adm/messages 2>&1
+echo "== zpool status -v"; zpool status -v 2>&1 | head -n 60
+EOF
+}
+rescuer_fma() { # KEY
+    [[ $PLAT == illumos ]] || return 0
+    TMO=120 sshk "$1" "$(rescuer_fma_sh)" > "$R/logs/rebuild-fma.txt" 2>&1
+    local ids
+    ids=$(grep -a -o 'SUNW-MSG-ID: ZFS-8000-[0-9A-Z]*' "$R/logs/rescuer-serial.log" 2>/dev/null | sed 's/^SUNW-MSG-ID: //' | sort | uniq -c | awk '{ printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1 }')
+    [[ -z $ids ]] ||
+        say "note: the rescuer's fault manager diagnosed a ZFS fault during the rebuild ($ids): a vdev of the new pool it retired comes back DEGRADED (HT1-RESCUERFMA; logs/rescuer-serial.log, logs/rebuild-fma.txt)"
+}
 
 phase_source() {
     say "== source: $G"
@@ -1738,6 +1772,7 @@ phase_rebuild() {
         fi
     fi
     sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log"
+    rescuer_fma "$rkey"
     # A rebuild that failed keeps the rescuer's sshd log: the overlay it
     # wrote goes below, and an ssh 255 (ht_load_try) is told by it --
     # "closed preauth" (no answer in time) or a session cut off.

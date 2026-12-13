@@ -149,7 +149,13 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (clean) and pushed first, so the images name a commit that is on origin;
   sync-hosts from that head while holding the claim. The ledger rows
   img-round and img-publish read (C4) are Bigfoot's; Mac rows move only with
-  `merge-controller-state` and the user's OK.
+  `merge-controller-state` and the user's OK. Every t2 run of a round
+  (HoltTest2, SticTest2, ImgTest2All and their prerequisites) runs from the
+  clean worktree `~/backotter-work/loop-wt`, checked out (detached) at the
+  branch head, never from the shared checkout: a PASS from a copy with
+  another session's uncommitted files doesn't count for ImgTest2 or C4
+  (the committed rule). Copy the bin round to every host t2 will use
+  (`build-round.sh --dist-only`, e.g. Choubox) before SticTest2.
 - Procedure: docs/ottergrind1.md. Setup of a new controller:
   docs/ottergrind1-setup.md.
 

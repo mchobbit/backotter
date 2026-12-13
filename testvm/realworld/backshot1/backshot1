@@ -36,7 +36,8 @@
 #                                 reboot the machine into the rescue stick, once,
 #                                 then wait for it and find-rescue; --no-drive:
 #                                 the drive is unplugged, so the scripts go over
-#                                 SSH (Linux, UEFI)
+#                                 SSH (Linux, UEFI).  g3: the stick's switch too
+#                                 (README.md, "g3's switch")
 #   backshot1 release-drive       unmount every mount of the drive on the machine
 #                                 (installed system or stick) and say when it is
 #                                 safe to pull; before any "unplug the drive"
@@ -46,7 +47,8 @@
 #   backshot1 phase2 NAME [--reformat MOUNT=TYPE]...
 #                                 on the stick: WIPE the internal disk, restore
 #                                 (--reformat: that filesystem comes back as TYPE)
-#   backshot1 reboot              on the stick: boot the restored system
+#   backshot1 reboot              on the stick: boot the restored system (g3: the
+#                                 stick's switch first, or no reboot)
 #   backshot1 wait-host           wait for the restored system to answer SSH
 #   backshot1 verify NAME         on the restored system: check it
 #   backshot1 check-boot NAME     ostree: check the deployment this boot started;
@@ -77,7 +79,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "backshot1: $*" >&2; exit 1; }
 
-usage() { sed -n '3,74p' "$0"; exit 2; }
+usage() { sed -n '3,76p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
     [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
@@ -112,7 +114,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -126,6 +128,13 @@ case $BACKUP_FSTYPE in xfs|ext4) ;; *) die "$conf's BACKUP_FSTYPE is xfs or ext4
 # stick (mdo for sudo, the marker at /.disk), bash from pkg or the tool root.
 BSD=
 [[ ${LANE_OS:-} != freebsd ]] || BSD=1
+# STICK_SWITCH=yes (g3): bs1-stick-switch, at to-stick and reboot.
+: "${STICK_SWITCH:=}"
+case $STICK_SWITCH in
+'') ;;
+yes) [[ -z $BSD ]] || die "$conf sets STICK_SWITCH, which is the Linux lane's" ;;
+*) die "$conf's STICK_SWITCH is yes or unset, not \"$STICK_SWITCH\"" ;;
+esac
 
 # HOSTS: the names the installed system may answer to, its own first, then
 # FORMER_NAMES' (a machine not adopted since it was renamed, or a backup
@@ -250,13 +259,24 @@ wrong_machine() {
 # testbeds apart.  Before every step that changes the installed system or the
 # drive, or reboots.  WHERE up: the installed system if it is up (at_host),
 # else the stick, as run_on_drive.
+# The stick's sshd takes backotter alone, and after a few tries as root
+# (find_host's, at_host's: it has the laptop's address, and may have its name)
+# it drops the controller's every connection for up to 20 s (OpenSSH's
+# PerSourcePenalties; g3, 2026-12-13).  So ssh's 255 from the stick is asked
+# again, for a minute; any answer, 96 too, counts at once.
 machine_check() {
-    local where=$1 rc=0
+    local where=$1 rc=0 tries=0
     if [[ $where == up ]]; then
         where=rescue
         if at_host; then where=host; fi
     fi
     has_disk "$where" || rc=$?
+    while [[ $where == rescue && $rc -eq 255 ]] && (( ++tries <= 3 )); do
+        echo "backshot1: the stick doesn't answer, or refuses this controller for a while: again in 20 s ($tries of 3)" >&2
+        sleep 20
+        rc=0
+        has_disk rescue || rc=$?
+    done
     [[ $rc -eq 0 ]] || wrong_machine "$where" $rc
 }
 
@@ -311,14 +331,17 @@ sleep() { command sleep "$@" 9>&-; }
 
 # What each step needs first.  find-rescue and wait-host only look, so a
 # testbed that isn't ready has them; list, plan, preflight and unlock mount
-# the drive, but change nothing a second driver would mind.
+# the drive, but change nothing a second driver would mind.  reboot is the
+# stick's alone, and find-rescue wants the installed system only for a network
+# nobody saved: no tries as root there (machine_check says why).
 case ${1:-} in
 stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
     ready_check
     echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
-    take_lock "$@"; find_host ;;
+    take_lock "$@"
+    [[ $1 == reboot ]] || find_host ;;
 list|plan|preflight|unlock) ready_check; find_host ;;
-find-rescue) find_host ;;
+find-rescue) [[ -s $STATE/net ]] || find_host ;;
 esac
 
 # Sets d to the drive's mount point on the machine, mounting it if nothing
@@ -532,10 +555,11 @@ put_run() {
 # The laptop's wired network as ADDRESS/LENGTH: from the installed system while
 # it is up (never another testbed that answers to a former name), on the interface with one of MACS (not docker0, Wi-Fi or a VPN), else
 # BS1_PREFIX (three octets, a /24), else as it was when the installed system last
-# answered.
+# answered.  net_cidr saved (find-rescue): once that is known, the installed
+# system isn't asked: to-stick has just done so, and the stick may be up.
 net_cidr() {
     local c
-    c=$(has_disk host 2>/dev/null && on_host "for m in ${MACS[*]}; do
+    c=$([[ ${1:-} != saved || ! -s $STATE/net ]] && has_disk host 2>/dev/null && on_host "for m in ${MACS[*]}; do
             dev=\$(ip -o link | awk -v m=\"\$m\" 'index(tolower(\$0), m) { sub(/:\$/, \"\", \$2); sub(/@.*/, \"\", \$2); print \$2; exit }')
             [ -n \"\$dev\" ] || continue
             a=\$(ip -4 -o addr show dev \"\$dev\" scope global | awk '{ print \$4; exit }')
@@ -673,6 +697,35 @@ tar_tree() {
     COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
 rescue_up() { "$0" find-rescue </dev/null; }
+# stick_switch WHERE: the stick's switch to "internal" (STICK_SWITCH), by
+# bs1-stick-switch as root on the installed system (WHERE host) or the stick
+# (rescue).  This checkout's, over SSH's stdin into a directory of its own:
+# the drive may not be mounted, and may hold an older stage.
+stick_switch() (
+    lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-switch.XXXXXX") || exit 1
+    trap 'rm -rf "${lt:?}"' EXIT
+    cp "$here"/bs1-{common,efi,stick-switch} "$lt/" || exit 1
+    cp "$conf" "$lt/bs1.conf" || exit 1
+    # shellcheck disable=SC2016  # expanded on the machine
+    cmd='t=$(mktemp -d) || exit 1; tar -C "$t" -xf - && bash "$t/bs1-stick-switch" internal; rc=$?; rm -rf "${t:?}"; exit $rc'
+    COPYFILE_DISABLE=1 tar -C "$lt" -cf - . |
+        if [[ $1 == host ]]; then on_host "$cmd"; else on_rescue "sudo -n bash -c '$cmd'"; fi
+)
+# wait_stick: to-stick's end: wait for the stick.  With STICK_SWITCH, should
+# the installed system be up instead, its switch goes back to "internal", or
+# its next restart would end on the stick.
+wait_stick() {
+    sleep 30
+    if [[ -z $STICK_SWITCH ]]; then
+        wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+        return
+    fi
+    if ( wait_for "the stick" 420 "" rescue_up ); then return 0; fi
+    has_disk host 2>/dev/null ||
+        die "$HOST doesn't answer either. The stick's switch is at \"stick\", so a restart by hand starts the stick; then find-rescue"
+    stick_switch host || die "$HOST is up, and the stick's switch may still be at \"stick\" (above): its next restart may end on the stick"
+    die "$HOST is up, and the stick's switch is back at \"internal\". By hand: restart it, press Esc at \"leaving the stick\", then find-rescue"
+}
 # The REST login's password for a network repository (README.md, "Network
 # repository"): KEYS/rest-password, staged as the drive's keys/rest-password
 # (mode 600) whenever the controller has it, so a run backed up to the
@@ -727,6 +780,7 @@ stage)
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
+    [[ -z $STICK_SWITCH ]] || scp -q "${OPTS[@]}" "$here/bs1-stick-switch" "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
@@ -867,6 +921,7 @@ to-stick)
         trap 'rm -rf "$lt"' EXIT
         mkdir "$lt/keys"
         cp "$here/bs1-common" "$here/bs1-to-stick" "$here/bs1-efi" "$lt/"
+        [[ -z $STICK_SWITCH ]] || cp "$here/bs1-stick-switch" "$lt/"
         cp "$conf" "$lt/bs1.conf"
         cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys"
         cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/"
@@ -880,8 +935,7 @@ to-stick)
         }
         on_host "chmod 700 '$t'; bash '$t/bs1-to-stick'; rc=\$?; rm -rf '$t'; exit \$rc" </dev/null ||
             die "bs1-to-stick on $HOST stopped (above): BootNext is left as it was"
-        sleep 30
-        wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+        wait_stick
         exit 0
         ;;
     *) die "usage: backshot1 to-stick [--no-drive]" ;;
@@ -891,10 +945,13 @@ to-stick)
     # before the stick boots.
     [[ -z $BSD ]] || on_host "$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\"" </dev/null ||
         die "not booting the stick: its tool root isn't ready (above): backshot1 tools"
+    # An older stage on the drive would restart without the stick's switch.
+    [[ -z $STICK_SWITCH ]] ||
+        on_host "$DRIVE; $STAGED; [ -e \"\$d/backshot1/bs1-stick-switch\" ] && grep -qx STICK_SWITCH=yes \"\$d/backshot1/bs1.conf\"" </dev/null ||
+        die "the drive's scripts or bs1.conf are from before the stick's switch (STICK_SWITCH): backshot1 stage, then this again: nothing done"
     net_cidr >/dev/null    # remembered for find-rescue, which runs once this is down
     on_host "$DRIVE; $STAGED; exec $HBASH \"\$d/backshot1/bs1-to-stick\""
-    sleep 30
-    wait_for "the stick" 420 "if the laptop came back up as it was, boot the stick by hand (F12), then find-rescue" rescue_up
+    wait_stick
     ;;
 release-drive)
     [[ $# -le 1 ]] || die "usage: backshot1 release-drive"
@@ -920,7 +977,7 @@ find-rescue)
     # Only an address that passes the checks below is ever written to
     # rescue-ip, in one step.  Until then the last one stays: another driver
     # may be in phase2 with it, and no step trusts it without has_disk.
-    net=$(net_cidr)
+    net=$(net_cidr saved)
     while read -r prefix; do
         for i in $(seq 1 254); do "${PING[@]}" "$prefix.$i" >/dev/null 2>&1 & done
         wait
@@ -1017,6 +1074,8 @@ phase2)
     ;;
 reboot)
     machine_check rescue
+    [[ -z $STICK_SWITCH ]] || stick_switch rescue ||
+        die "the stick's switch isn't set to \"internal\" (above), so $SOURCE_HOST would start the stick again: not restarted"
     if [[ -n $BSD ]]; then on_rescue 'mdo shutdown -r now' || true; else on_rescue 'sudo -n systemctl reboot' || true; fi
     ;;
 wait-host)

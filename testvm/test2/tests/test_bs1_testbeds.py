@@ -42,6 +42,10 @@ exec 9>&-    # as ssh itself does with every descriptor but 0-2
 for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
 [ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }
+# sshd's penalty: so many connections dropped (M/drops).
+n=$(cat "$M/drops" 2>/dev/null || echo 0)
+[ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/drops"; echo "$who dropped" >>"$T/log"
+    echo "kex_exchange_identification: read: Connection reset by peer" >&2; exit 255; }
 # A machine not adopted yet has the old login (M/old-login), the others the
 # pinned key, whose options name IdentitiesOnly.
 login=pinned takes=pinned
@@ -57,6 +61,8 @@ true) exit 0 ;;
 *--version*) [ ! -e "$T/stage-for-real" ] || { printf '%s\n' "$who stage" >>"$T/log"; sh -c "$l"; exit; } ;;
 esac
 case $l in
+# stick_switch's, for real, up to the bs1-stick-switch here (Switch's fake).
+*'bs1-stick-switch" internal'*) echo "$who switch" >>"$T/log"; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
 # save_run's and put_run's, for real, the drive at $T/drive (the fake findmnt).
 *'runs/.put.'*) echo "$who put" >>"$T/log"; [ ! -e "$T/broken" ] || exit 5
     # The connection lost after so many bytes: the machine sees the end.
@@ -75,7 +81,8 @@ case $l in
 *'tail -n 30'*phase1.out) [ ! -s "$T/tails-fail" ] || { sed -i.b 1d "$T/tails-fail"; exit 255; }; echo "RUN=$RUN" ;;
 *'bs1-backup"') [ ! -e "$T/backup-cut" ] || exit 255; [ ! -e "$T/backup-fails" ] || { echo "STOPPED"; exit 3; }
     echo "RUN=$RUN"; if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
-*bs1-to-stick*) mv "$M" "$T/m/192.0.2.54" ;;
+*'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
+*bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
 *restore.exit*) echo 0 ;;
 *'systemctl reboot'*) mv "$M" "$T/m/$(cat "$T/restored-as")" ;;
 *'ls $v'*) echo 7 ;;
@@ -177,7 +184,7 @@ class Confs(unittest.TestCase):
     def read(self, name):
         """The conf as plain sh reads it."""
         keys = ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS", "BACKUP_LABEL", "BACKUP_FSTYPE", "BACKUP_REPO", "TESTBED_READY",
-                "LANE_OS")
+                "LANE_OS", "STICK_SWITCH", "STICK_SERIAL")
         r = subprocess.run(["sh", "-euc", f'. "{BS1 / name}"\n' + "".join(f'echo "{k}=${{{k}:-}}"\n' for k in keys)],
                            capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
         self.assertEqual((r.returncode, r.stderr), (0, ""))
@@ -195,6 +202,11 @@ class Confs(unittest.TestCase):
         self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "", "yes"])
         for k in (a, x, c):
             self.assertEqual((k["BACKUP_FSTYPE"], k["BACKUP_REPO"]), ("ext4", "rest:http://bs1@192.168.68.197:8432/bs1"))
+
+    def test_the_switch_is_g3s(self):
+        """Its stick's serial with it, as the switch writes to that stick."""
+        self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
+                         {"a100": ("", ""), "a100-bsd": ("", ""), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
@@ -382,7 +394,8 @@ class AnotherUp(Case):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertIn("backotter@192.0.2.54 ", log[-1])
                     self.assertIn(last, log[-1])
-                    self.assertEqual({ln for ln in log if "thinkpad" in ln}, {"root@thinkpad.local check"})
+                    self.assertEqual({ln for ln in log if "thinkpad" in ln},
+                                     set() if args[0] == "reboot" else {"root@thinkpad.local check"})
 
     def test_a_whole_cycle(self):
         for conf, serial, other, mac in self.PAIRS:
@@ -492,6 +505,89 @@ class AnotherUp(Case):
         self.machine("x13.local", X13)
         _, log = self.go("find-rescue", conf="x13")
         self.assertTrue(any(ln.startswith("root@x13.local for m in") for ln in log), log)
+
+
+class Penalty(Case):
+    """The stick's sshd refuses root, and then for a while everybody: it is
+    asked again, and root is left out where the step is the stick's alone."""
+
+    STICK = "192.0.2.54"
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "restored-as").write_text("gone")
+        (self.t / "arp").write_text(f"? ({self.STICK}) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        exe(self.t / "on-sleep", '#!/bin/sh\necho x >>"$T/sleeps"\n')
+
+    def stick(self, drops, serial=A100):
+        shutil.rmtree(self.t / "m")
+        (self.t / "m").mkdir()
+        (self.t / "sleeps").write_text("")
+        self.machine(self.STICK, serial)
+        (self.t / "m" / self.STICK / "drops").write_text(str(drops))
+        (self.state(A100) / "rescue-ip").write_text(self.STICK + "\n")
+
+    def sleeps(self):
+        return len((self.t / "sleeps").read_text().splitlines())
+
+    def test_waited_out(self):
+        self.saved_copy()
+        for args, last in ((["reboot"], "systemctl reboot"), (["plan", RUN], "--plan-only"), (["list"], "bs1-list")):
+            for drops in (1, 3):
+                with self.subTest(args=args, drops=drops):
+                    self.stick(drops)
+                    r, log = self.go(*args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(last, log[-1])
+                    self.assertEqual(log[:drops + 1], [f"backotter@{self.STICK} dropped"] * drops + [f"backotter@{self.STICK} check"])
+                    self.assertEqual(self.sleeps(), drops)
+                    self.assertIn("refuses this controller for a while: again in 20 s (1 of 3)", r.stderr)
+        self.stick(2)
+        self.assertEqual(self.go("phase2", RUN)[0].returncode, 0)
+
+    def test_not_for_ever(self):
+        for args in (["reboot"], ["phase2", RUN]):
+            with self.subTest(args=args):
+                self.stick(99)
+                r, log = self.go(*args)
+                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * 4))
+                self.assertEqual(self.sleeps(), 3)
+                self.assertIn(f"can't check that backotter@{self.STICK} is a100, the machine with disk {A100} (exit 255): nothing done", r.stderr)
+
+    def test_another_machine_is_refused_at_once(self):
+        for drops in (0, 1):
+            with self.subTest(drops=drops):
+                self.stick(drops, X13)
+                r, log = self.go("reboot")
+                self.assertEqual((r.returncode, log[drops:]), (1, [f"backotter@{self.STICK} check"]))
+                self.assertEqual(self.sleeps(), drops)
+                self.assertIn(f"backotter@{self.STICK} has no disk {A100}, so it isn't a100", r.stderr)
+
+    def test_the_installed_system_is_asked_once(self):
+        """No answer from it is an answer: nothing there."""
+        self.stick(0)
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/drops").write_text("99")
+        self.assertEqual(self.go("list")[0].returncode, 0)
+        self.assertEqual(self.go("phase1")[0].returncode, 1)
+        self.assertEqual(self.sleeps(), 0)
+
+    def test_no_root_at_the_stick(self):
+        """Which has the names too: find-rescue once the network is saved, and
+        reboot."""
+        self.stick(0)
+        for name in ("a100.local", "thinkpad.local"):
+            self.machine(name)
+            (self.t / "m" / name / "no-login").touch()
+            (self.t / "m" / name / "drops").write_text("99")
+        _, log = self.go("find-rescue")
+        self.assertIn("root@a100.local dropped", log)
+        (self.state(A100) / "net").write_text("192.0.2.7/24\n")
+        for args in (["find-rescue"], ["reboot"]):
+            with self.subTest(args=args):
+                r, log = self.go(*args, BS1_PREFIX="")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([ln for ln in log if "root@" in ln], [])
 
 
 class State(Case):
@@ -667,6 +763,115 @@ class Stage(Case):
                     self.assertIn("staging failed", r.stderr)
                 else:
                     self.assertIn("bko-holt 1.0\nrustic-bko 1.0\n", r.stdout)
+
+
+class Switch(Case):
+    """g3's firmware starts its stick whatever BootNext says: the stick's own
+    switch (bs1-stick-switch) goes to "internal" before `reboot`, or nothing
+    restarts; a100 and x13 never hear of it."""
+
+    def setUp(self):
+        super().setUp()
+        (self.here / "bs1-stick-switch").unlink()
+        exe(self.here / "bs1-stick-switch", """#!/bin/bash
+d=$(dirname "$0")
+echo "switched $* with $(cd "$d" && echo *) $(grep -c '^STICK_SWITCH=yes' "$d/bs1.conf")" >>"$T/log"
+[ ! -e "$T/switch-fails" ] || { echo "STOPPED: no stick here"; exit 1; }
+""")
+        (self.t / "restored-as").write_text("g3.local")
+        (self.t / "arp").write_text("? (192.0.2.54) at e0:51:d8:20:b1:d5 [ether] on eth0\n")
+
+    SWITCHED = "switched internal with bs1-common bs1-efi bs1-stick-switch bs1.conf 1"
+
+    def on_stick(self, serial=G3):
+        self.machine("192.0.2.54", serial)
+        (self.state(serial) / "rescue-ip").write_text("192.0.2.54\n")
+
+    def test_reboot(self):
+        self.on_stick()
+        r, log = self.go("reboot", conf="g3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log[-3:], ["backotter@192.0.2.54 switch", self.SWITCHED, "backotter@192.0.2.54 sudo -n systemctl reboot"])
+        self.assertEqual(list((self.t / "tmp").glob("bs1-switch.*")), [])
+
+    def test_reboot_not_when_the_switch_fails(self):
+        self.on_stick()
+        (self.t / "switch-fails").touch()
+        r, log = self.go("reboot", conf="g3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("so g3 would start the stick again: not restarted", r.stderr)
+        self.assertEqual(log[-1], self.SWITCHED)
+        self.assertTrue((self.t / "m/192.0.2.54").exists())
+
+    def test_the_others(self):
+        """No switch in any step, whatever the environment says."""
+        for conf, serial, mac in (("a100", A100, "1c:83:41:e8:f7:38"), ("x13", X13, "84:a9:38:9f:66:52")):
+            with self.subTest(conf=conf):
+                (self.t / "arp").write_text(f"? (192.0.2.54) at {mac} [ether] on eth0\n")
+                (self.t / "restored-as").write_text(f"{conf}.local")
+                self.machine(f"{conf}.local", serial)
+                seen = []
+                for args in (["stage", "TOOLS"], ["to-stick"], ["reboot"]):
+                    r, log = self.go(*args, conf=conf, STICK_SWITCH="yes")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    seen += log
+                self.assertFalse([ln for ln in seen if "switch" in ln.lower()], seen)
+                shutil.rmtree(self.t / "m" / f"{conf}.local")
+
+    def test_a_whole_cycle(self):
+        """Through the same steps: the switch once a round, after the restore."""
+        self.saved_copy(G3)
+        self.machine("g3.local", G3)
+        r, log = self.go("cycle", RUN, "2", "--erase-serial", G3, conf="g3")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        what = [w for ln in log for w in ("bs1-to-stick", "restore.out", "switched internal", "systemctl reboot") if w in ln]
+        self.assertEqual(what, ["bs1-to-stick", "restore.out", "switched internal", "systemctl reboot"] * 2)
+
+    def timed_out(self):
+        exe(self.t / "bin/date", '#!/bin/sh\necho x >>"$T/looks"; echo $(($(wc -l <"$T/looks") * 60))\n')
+        (self.t / "arp").unlink()
+
+    def test_to_stick_times_out_with_the_system_up(self):
+        """The switch goes back, or the system's next restart is the stick."""
+        self.timed_out()
+        self.machine("g3.local", G3)
+        (self.t / "stays").touch()
+        r, log = self.go("to-stick", conf="g3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the stick didn't answer within 420 seconds", r.stderr)
+        self.assertIn('the stick\'s switch is back at "internal"', r.stderr)
+        self.assertEqual(log[-2:], ["root@g3.local switch", self.SWITCHED])
+        (self.t / "switch-fails").touch()
+        r, log = self.go("to-stick", conf="g3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('may still be at "stick"', r.stderr)
+
+    def test_to_stick_times_out_with_nobody_up(self):
+        self.timed_out()
+        self.machine("g3.local", G3)
+        r, log = self.go("to-stick", conf="g3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('The stick\'s switch is at "stick"', r.stderr)
+        self.assertFalse([ln for ln in log if "switched" in ln], log)
+
+    def test_an_older_stage(self):
+        """The drive's bs1-to-stick would restart without the switch."""
+        self.machine("g3.local", G3)
+        (self.t / "old-stage").touch()
+        r, log = self.go("to-stick", conf="g3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("backshot1 stage, then this again: nothing done", r.stderr)
+        self.assertFalse([ln for ln in log if "bs1-to-stick" in ln], log)
+
+    def test_the_conf(self):
+        self.machine("a100.local", A100)
+        for kv, why in (({"STICK_SWITCH": "no"}, 'STICK_SWITCH is yes or unset, not "no"'),
+                        ({"STICK_SWITCH": "yes", "LANE_OS": "freebsd"}, "which is the Linux lane's")):
+            with self.subTest(**kv):
+                r, log = self.go("reboot", conf=self.conf(**kv))
+                self.assertEqual((r.returncode, log), (1, []))
+                self.assertIn(why, r.stderr)
+        self.assertEqual(self.go("release-drive", conf=self.conf(STICK_SWITCH=""))[0].returncode, 0)
 
 
 class NotReady(Case):

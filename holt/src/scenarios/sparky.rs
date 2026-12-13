@@ -433,8 +433,8 @@ fn sparky_unsigned_grub() {
 
 /// SPARKY's tree with no NVRAM entry on the layout's disks (the source
 /// booted through the fallback EFI/boot/bootx64.efi, or its NVRAM was
-/// cleared), dumped and planned: the boot stage's text.  EDIT changes the
-/// tree first.
+/// cleared), dumped and planned: the boot stage's text, with no note on
+/// the booting fallback.  EDIT changes the tree first.
 fn no_nvram_boot(edit: impl FnOnce(&Tree)) -> String {
     let t = tree(true);
     for n in ["Boot0001", "BootOrder", "BootCurrent"] {
@@ -449,6 +449,13 @@ fn no_nvram_boot(edit: impl FnOnce(&Tree)) -> String {
     assert_eq!(s(&v, &["os", "id"]), "sparky");
     let b = plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // The booting fallback is a copy of the picked directory's GRUB, so
+    // nothing is said of it (`unrenewed_fallback`).
+    assert!(
+        !b.notes.iter().any(|n| n.contains("booting fallback")),
+        "{:?}",
+        b.notes
+    );
     plan_text_of(b.stage(Stage::Boot))
 }
 

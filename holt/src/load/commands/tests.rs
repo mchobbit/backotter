@@ -1587,7 +1587,8 @@ fn bootloader_id_comes_from_the_layouts_own_disks() {
 
 /// No NVRAM entry on the layout's disks and several ESP directories
 /// holding the loader (docs/design/sparky.md): the one Calamares's
-/// GRUB_DISTRIBUTOR (with whitespace, each run made "_") names, else the
+/// GRUB_DISTRIBUTOR (with a space, '/', '(' or ')', mapped as its
+/// efi_label does) names, else the
 /// one the os-release ID names, else the one GRUB_DISTRIBUTOR's first word
 /// names (a value without $ or backtick), else, of those the fallback
 /// loader is a copy of (when it is of any), one other than "debian" that
@@ -1598,11 +1599,7 @@ fn bootloader_id_comes_from_the_layouts_own_disks() {
 #[test]
 fn bootloader_id_of_several_esp_dirs() {
     // BOOT_ON_ROOT: the sample's /boot a /srv, so GRUB reads /boot from /.
-    let built_of = |os: &str,
-                    distributor: Option<&str>,
-                    files: &str,
-                    extra: &[&str],
-                    boot_on_root: bool| {
+    let json_of = |os: &str, distributor: Option<&str>, files: &str, boot_on_root: bool| {
         let dg = distributor
             .map(|d| format!(r#", "default_grub": {{"GRUB_DISTRIBUTOR": "{d}"}}"#))
             .unwrap_or_default();
@@ -1634,13 +1631,16 @@ fn bootloader_id_of_several_esp_dirs() {
                 r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#,
                 &format!(r#""grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}{dg}}}"#),
             );
-        let j = if boot_on_root {
+        if boot_on_root {
             j.replace(r#""file": "/boot""#, r#""file": "/srv""#)
         } else {
             j
-        };
-        built_from(&j, extra)
+        }
     };
+    let built_of =
+        |os: &str, distributor: Option<&str>, files: &str, extra: &[&str], boot_on_root: bool| {
+            built_from(&json_of(os, distributor, files, boot_on_root), extra)
+        };
     let boot_of = |os: &str, distributor: Option<&str>, files: &str| {
         text(built_of(os, distributor, files, &[], false).stage(Stage::Boot))
     };
@@ -1730,9 +1730,9 @@ fn bootloader_id_of_several_esp_dirs() {
         assert_eq!(id_of("debian", lsb, files), "debian");
         assert_eq!(id_of("kali", filtered, files), "kali");
     }
-    // Arch installed with --bootloader-id=GRUB and --removable beside a
-    // leftover EFI/arch, GRUB_DISTRIBUTOR="Arch", the fallback a copy of
-    // EFI/GRUB's image: the ID's, the stale "arch", and the booting
+    // Arch installed with --bootloader-id=GRUB, its GRUB also copied to
+    // EFI/BOOT, beside a leftover EFI/arch, GRUB_DISTRIBUTOR="Arch", the
+    // fallback a copy of EFI/GRUB's image: the ID's, the stale "arch", and the booting
     // fallback is not renewed, which the plan says.  The price of the
     // user's rule (2026-12-13): never another system's directory, so a
     // directory the ID names is taken over the one the fallback copies,
@@ -1750,7 +1750,7 @@ fn bootloader_id_of_several_esp_dirs() {
     // sample's /boot made a /srv, so /), also a problem; of another (that
     // /srv), the note alone; with --removable, neither (the source's GRUB
     // is written to the fallback path).
-    let reformat_problem = "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's loader, not renewed";
+    let reformat_problem = "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's GRUB, not renewed";
     let said = |extra: &[&str]| {
         let b = built_of("arch", Some("Arch"), arch, extra, true);
         (b.problems.join("\n"), b.notes.join("\n"))
@@ -1771,10 +1771,91 @@ fn bootloader_id_of_several_esp_dirs() {
         "{p}\n{n}"
     );
     assert!(!said(&[]).0.contains("booting fallback"));
+    // The layout not saying which device / is on (no resolves_to, as a
+    // gpt-auto root's): any --reformat is taken to reach it.
+    let unresolved = json_of("arch", Some("Arch"), arch, true).replacen(
+        r#""file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3""#,
+        r#""file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0"#,
+        1,
+    );
+    assert!(!unresolved.contains(r#""resolves_to": "vda3""#));
+    let p = built_from(&unresolved, &["--reformat", "/srv=xfs"])
+        .problems
+        .join("\n");
+    assert!(p.contains(reformat_problem), "{p}");
+    // A boot entry on the layout's disks names GRUB's directory: the
+    // fallback, whatever it copies, is nobody's question here (no note,
+    // no problem, even under --reformat).
+    let entry = r#""efi": {"entries": [{"number": "0001", "description": "Arch", "file": "\\EFI\\arch\\grubx64.efi", "partition": {"device": "vda1"}}], "boot_order": ["0001"]}"#;
+    let with_entry =
+        json_of("arch", Some("Arch"), arch, true).replacen(r#""efi": {"entries": []}"#, entry, 1);
+    assert!(with_entry.contains(entry));
+    let b = built_from(&with_entry, &["--reformat", "/=ext4"]);
+    let (p, n) = (b.problems.join("\n"), b.notes.join("\n"));
+    assert!(
+        !p.contains("booting fallback") && !n.contains("booting fallback"),
+        "{p}\n{n}"
+    );
+    assert!(text(b.stage(Stage::Boot)).contains("--bootloader-id=arch"));
     // Without that fallback, the same, and nothing said.
     let arch_no_fb = r#"{"path": "EFI/GRUB/grubx64.efi"}, {"path": "EFI/arch/grubx64.efi"}"#;
     assert_eq!(id_of("arch", Some("Arch"), arch_no_fb), "arch");
     assert!(!notes_of("arch", Some("Arch"), arch_no_fb).contains("booting fallback"));
+    // Arch installed with grub-install --removable alone: its GRUB only at
+    // EFI/BOOT/BOOTX64.EFI, a stale EFI/arch the single candidate.  The
+    // fallback, a copy of no found directory's loader, is left as restored
+    // (`renew`'s compare finds it unlike EFI/arch's GRUB): under a
+    // --reformat reaching GRUB's filesystem, said, never a problem; nothing
+    // without --reformat or with --removable.
+    let removable_only = r#"{"path": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/arch/grubx64.efi"}"#;
+    let left = "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is no copy of EFI/arch's loader and is left as restored; if it is this system's GRUB it reads /boot only as the old filesystem type: give --removable to put this system's GRUB there";
+    let said_of = |files: &str, extra: &[&str]| {
+        let b = built_of("arch", Some("Arch"), files, extra, true);
+        (b.problems.join("\n"), b.notes.join("\n"))
+    };
+    let (p, n) = said_of(removable_only, &["--reformat", "/=ext4"]);
+    assert!(
+        n.contains(left) && !p.contains("booting fallback"),
+        "{p}\n{n}"
+    );
+    assert_eq!(id_of("arch", Some("Arch"), removable_only), "arch");
+    let (p, n) = said_of(removable_only, &[]);
+    assert!(
+        !p.contains("booting fallback") && !n.contains("booting fallback"),
+        "{p}\n{n}"
+    );
+    let (p, n) = said_of(removable_only, &["--reformat", "/srv=xfs"]);
+    assert!(!n.contains("is no copy of"), "{p}\n{n}");
+    let (p, n) = said_of(removable_only, &["--reformat", "/=ext4", "--removable"]);
+    assert!(
+        !p.contains("booting fallback") && !n.contains("booting fallback"),
+        "{p}\n{n}"
+    );
+    // No directory found at all: GRUB goes to EFI/debian, the same said.
+    let (_, n) = said_of(
+        r#"{"path": "EFI/BOOT/BOOTX64.EFI"}"#,
+        &["--reformat", "/=ext4"],
+    );
+    assert!(
+        n.contains(&left.replace("EFI/arch's", "EFI/debian's")),
+        "{n}"
+    );
+    // Windows's fallback (a copy of bootmgfw.efi, either way round): its
+    // own, nothing said.
+    for win in [
+        r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/Microsoft/Boot/bootmgfw.efi"},
+        {"path": "EFI/Microsoft/Boot/bootmgfw.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/arch/grubx64.efi"}"#,
+        r#"{"path": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/Microsoft/Boot/bootmgfw.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/arch/grubx64.efi"}"#,
+    ] {
+        let (p, n) = said_of(win, &["--reformat", "/=ext4"]);
+        assert!(
+            !p.contains("booting fallback") && !n.contains("booting fallback"),
+            "{p}\n{n}"
+        );
+    }
     // pearOS NiceC0re (ID arch; Calamares's GRUB_DISTRIBUTOR 'pearOS
     // NiceC0re' and --bootloader-id=pearOS_NiceC0re) beside a real Arch's
     // EFI/arch: its own directory, as the ESP spells it, though the ID
@@ -1785,13 +1866,19 @@ fn bootloader_id_of_several_esp_dirs() {
         id_of("arch", Some("pearOS NiceC0re"), pear),
         "pearOS_NiceC0re"
     );
-    // Matched without case, a run of whitespace one "_", spelled as the
-    // ESP spells it.
+    // Matched without case, spelled as the ESP spells it.
     let pear_low = pear.replace("pearOS_NiceC0re", "pearos_nicec0re");
     assert_eq!(
-        id_of("arch", Some("pearOS  NiceC0re "), &pear_low),
+        id_of("arch", Some("pearOS NiceC0re"), &pear_low),
         "pearos_nicec0re"
     );
+    // Calamares's efi_label maps char by char: two spaces and a trailing
+    // one would have made EFI/pearOS__NiceC0re_, so the EFI/pearOS_NiceC0re
+    // beside it is not that name, and the ID's step decides ("arch").
+    assert_eq!(id_of("arch", Some("pearOS  NiceC0re "), pear), "arch");
+    // '/', '(' and ')' made '-', '_' and '_', as efi_label does.
+    let parens = r#"{"path": "EFI/arch/grubx64.efi"}, {"path": "EFI/Foo_Lx__x-y_/grubx64.efi"}"#;
+    assert_eq!(id_of("arch", Some("Foo Lx (x/y)"), parens), "Foo_Lx__x-y_");
     assert_eq!(id_of("arch", Some("Arch"), pear), "arch");
     // Only a literal value: one the shell computes is not guessed at.
     assert_eq!(id_of("arch", Some("pearOS $(echo NiceC0re)"), pear), "arch");
@@ -1799,8 +1886,9 @@ fn bootloader_id_of_several_esp_dirs() {
     // sorts first or not and whether the fallback is a copy of Debian's
     // loader, of the other's, or of neither: always Debian's.  Debian's
     // GRUB is never written into the other system's directory; a fallback
-    // that is the other's is left, and said.
-    for other in ["arch", "zorin"] {
+    // that is the other's is left, and said.  Arch's fallback is a copy
+    // of its GRUB (Arch ships no shim), Zorin's of its shim.
+    for (other, their_loader) in [("arch", "grubx64.efi"), ("zorin", "shimx64.efi")] {
         let shared = format!(
             r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"}},
             {{"path": "EFI/{other}/grubx64.efi"}},
@@ -1809,16 +1897,42 @@ fn bootloader_id_of_several_esp_dirs() {
         );
         assert_eq!(id_of("debian", lsb, &shared), "debian");
         assert!(!notes_of("debian", lsb, &shared).contains("booting fallback"));
-        let theirs = format!(
-            r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{other}/shimx64.efi"}},
-            {{"path": "EFI/debian/grubx64.efi"}},
-            {{"path": "EFI/debian/shimx64.efi"}},
-            {{"path": "EFI/{other}/grubx64.efi"}},
-            {{"path": "EFI/{other}/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
-        );
+        let theirs = if their_loader == "shimx64.efi" {
+            format!(
+                r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{other}/shimx64.efi"}},
+                {{"path": "EFI/debian/grubx64.efi"}},
+                {{"path": "EFI/debian/shimx64.efi"}},
+                {{"path": "EFI/{other}/grubx64.efi"}},
+                {{"path": "EFI/{other}/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
+            )
+        } else {
+            format!(
+                r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{other}/grubx64.efi"}},
+                {{"path": "EFI/debian/grubx64.efi"}},
+                {{"path": "EFI/debian/shimx64.efi"}},
+                {{"path": "EFI/{other}/grubx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
+            )
+        };
         assert_eq!(id_of("debian", lsb, &theirs), "debian");
         let n = notes_of("debian", lsb, &theirs);
         assert!(n.contains(&unrenewed(other)), "{n}");
+        // With --reformat of the filesystem GRUB reads /boot from: a
+        // fallback that is the other's shim is said only (no problem, whose
+        // only escape, --removable, would overwrite it); one that is the
+        // other's GRUB is a problem too, since it may as well be this
+        // system's own (Arch's is the false positive of the open item in
+        // docs/design/sparky.md).
+        let b = built_of("debian", lsb, &theirs, &["--reformat", "/=btrfs"], true);
+        let (p, n) = (b.problems.join("\n"), b.notes.join("\n"));
+        assert!(n.contains(&unrenewed(other)), "{n}");
+        assert_eq!(
+            p.contains(&format!(
+                "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/{other}'s GRUB, not renewed"
+            )),
+            their_loader == "grubx64.efi",
+            "{p}"
+        );
+        assert!(!n.contains("is no copy of"), "{n}");
         let no_fb = format!(
             r#"{{"path": "EFI/{other}/grubx64.efi"}}, {{"path": "EFI/debian/grubx64.efi"}}"#
         );

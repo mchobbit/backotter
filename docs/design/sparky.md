@@ -466,14 +466,21 @@ fsmeta/judge comparison.
     identifiable, even at the cost of a stale one of the source's own.
     In this order:
     1. Calamares's: the directory equal, without case, to the whole
-       `GRUB_DISTRIBUTOR` with each run of whitespace made `_`, when the
-       value has no `$` or backtick and has whitespace in it. Calamares's
-       grubcfg writes its branding name as `GRUB_DISTRIBUTOR` and its
-       bootloader module passes the same name, spaces made `_`, as
+       `GRUB_DISTRIBUTOR` mapped as Calamares's `efi_label` maps a name
+       (space, `/`, `(` and `)` made `_`, `-`, `_` and `_`, char by char,
+       docs/design/openmandriva.md; `calamares_efi_label()`), when the
+       value has no `$` or backtick and has one of those characters in
+       it. Calamares's grubcfg writes its branding name
+       (`bootloaderEntryName`) as `GRUB_DISTRIBUTOR` and its bootloader
+       module passes the same name through `efi_label` as
        `--bootloader-id`: pearOS NiceC0re's `'pearOS NiceC0re'` and
        `EFI/pearOS_NiceC0re` (docs/design/pearos.md). pearOS's
        os-release ID is `arch`, so beside a real Arch's `EFI/arch` step
-       2 would write pearOS's GRUB into Arch's directory. A one-word
+       2 would write pearOS's GRUB into Arch's directory. The match is
+       only as good as that: bootloader.conf's `efiBootloaderId`
+       overrides the branding name when set (KDE neon's `neon`,
+       docs/design/kde-neon.md; OpenMandriva's `OpenMandriva Lx [GRUB]`),
+       and then this step misses and the next steps decide. A one-word
        value is left to step 4 (EndeavourOS's `'Arch'` names its parent,
        not its `EFI/endeavouros`). The os-release `PRETTY_NAME` is not
        matched: in the corpus, where it names a directory (pearOS's
@@ -501,9 +508,11 @@ fsmeta/judge comparison.
     `Sparky`: on FAT the same directory). One directory, or an NVRAM
     entry, is unchanged. What it costs and what it can still get wrong:
     - A stale directory the os-release ID names beside the live one is
-      taken (step 2): Arch installed with `--bootloader-id=GRUB` and
-      `--removable` beside a leftover `EFI/arch`, no NVRAM entry, the
-      fallback a copy of `EFI/GRUB`'s image, gets `arch`; GRUB is
+      taken (step 2): Arch installed with `--bootloader-id=GRUB`, its
+      GRUB also copied to `EFI/BOOT` (two installs, or a copy by hand:
+      upstream `--removable` writes only `EFI/BOOT`), beside a leftover
+      `EFI/arch`, no NVRAM entry, the fallback a copy of `EFI/GRUB`'s
+      image, gets `arch`; GRUB is
       written into `EFI/arch` and the booting fallback is not renewed
       (`fallback_is_grub_copy("arch")` is false, and it is not renewed
       from another directory's loader either: on a shared ESP it can be
@@ -524,12 +533,43 @@ fsmeta/judge comparison.
       (`--reformat`'s own fallback check, `renew`, compares the fallback
       with `EFI/arch/grubx64.efi`, finds them different and copies
       nothing). That is a plan problem: "--reformat: the booting fallback
-      EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's loader, not renewed;
+      EFI/BOOT/BOOTX64.EFI is a copy of EFI/GRUB's GRUB, not renewed;
       if it is this system's GRUB as it was, it reads /boot only as the
       old filesystem type and the firmware stops in grub rescue: give
       --removable (this system's GRUB at the fallback path, over
-      EFI/GRUB's copy) or leave out --reformat". Both are uncoded (code
-      `other` in `--json`), as the boot stage's other notes and problems.
+      EFI/GRUB's copy) or leave out --reformat". The problem only when
+      the file the fallback copies there is that directory's GRUB image
+      (`grubx64.efi`); a copy of its shim alone (Debian beside Zorin,
+      the fallback Zorin's `shimx64.efi`) is another system's, which
+      `--reformat` of this one does not break, and `--removable` would
+      overwrite it: the note only. Both are uncoded (code `other` in
+      `--json`), as the boot stage's other notes and problems.
+    - A pure-removable source: its GRUB only at the fallback path
+      (`grub-install --removable`), no copy in any `EFI/<id>`, beside a
+      stale directory (a leftover `EFI/arch`, the single candidate) or
+      none (GRUB then goes to `EFI/debian`). `fallback_is_grub_copy()`
+      is false and `renew`'s compare finds the fallback unlike the GRUB
+      just written, so it is left as restored, and with `--reformat` of
+      GRUB's filesystem it would stop at `grub rescue`. Not a problem
+      (nothing says the fallback is this system's), but with no boot
+      entry, no `--removable` and such a `--reformat`, when the fallback
+      is a copy of no found directory's loader (`fallback_left_alone()`)
+      and of nothing under `EFI/Microsoft` (Windows's `bootmgfw.efi`), a
+      note: "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is no
+      copy of EFI/arch's loader and is left as restored; if it is this
+      system's GRUB it reads /boot only as the old filesystem type: give
+      --removable to put this system's GRUB there".
+    - Several ESPs: the candidates and the fallback come from the first
+      ESP that has a directory holding the shim or GRUB image, `grub_esp`
+      first; if `grub_esp` has none, another ESP's directories and
+      fallback are read, while GRUB and `fallback_is_grub_copy()` work on
+      `grub_esp`. Not seen in the corpus.
+    - `reformat_reaches_grub()` reads only fstab (`/boot`, else `/`, and
+      each `--reformat` mount point, by `resolves_to`). Where fstab does
+      not list or resolve one of them (a systemd-gpt-auto root, no
+      `resolves_to`), any `--reformat` is taken to reach GRUB's
+      filesystem, so there the problem fires on every `--reformat` when
+      the note applies.
     - A source whose directory neither Calamares's `GRUB_DISTRIBUTOR`,
       its ID nor `GRUB_DISTRIBUTOR`'s first word names, on an ESP shared
       with another system that has a shim or GRUB: steps 5 and 6 guess,
@@ -540,6 +580,17 @@ fsmeta/judge comparison.
       `EFI/debian/grub.cfg` is read, and it is not consulted here). (RHEL,
       Fedora and openSUSE never get here: their `/boot/grub2` arm only
       remakes grub.cfg.)
+    - **Open, for the user (the `--reformat` problem's false
+      positive):** even a fallback that is a copy of another directory's
+      GRUB can be another system's: pearOS (its own `EFI/pearOS_NiceC0re`,
+      no NVRAM entry) beside a real Arch whose `--removable`-style GRUB
+      copy is the fallback (`EFI/BOOT/BOOTX64.EFI` same as
+      `EFI/arch/grubx64.efi`). Then `--reformat` of pearOS's root is
+      refused although the fallback is Arch's and pearOS's reformat does
+      not touch it; the only ways on are `--removable` (which overwrites
+      Arch's fallback with pearOS's GRUB) or leaving out `--reformat`.
+      A flag to override the problem (say, "the fallback is not mine")
+      is the user's call; not done.
     - **Open, for the user (S4, not done):** an Ubuntu derivative in
       `EFI/ubuntu` (Linux Mint: ID `linuxmint`, `GRUB_DISTRIBUTOR` by
       `lsb_release`; elementary OS: ID `elementary`, `lsb_release -d`)
@@ -559,8 +610,12 @@ fsmeta/judge comparison.
     (`holt/src/scenarios/sparky.rs`), and the unit test
     `bootloader_id_of_several_esp_dirs`
     (`holt/src/load/commands/tests.rs`: each step pinned, pearOS beside
-    `EFI/arch`, Mint's `EFI/ubuntu` with and without the fallback copy,
-    the note, and the `--reformat` problem). It changes restore output
+    `EFI/arch`, `efi_label`'s char-by-char mapping, Mint's `EFI/ubuntu`
+    with and without the fallback copy, the note, the `--reformat`
+    problem for a GRUB copy and not for a shim copy, a boot entry
+    silencing both, an unresolved root, and the pure-removable note,
+    silent for Windows's fallback; the scenarios assert no fallback
+    note on the real dumps). It changes restore output
     for a source with no NVRAM entry and several ESP directories holding
     its loader, so it still wants an fsmeta/judge comparison with the
     rest of this branch.

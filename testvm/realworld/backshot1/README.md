@@ -470,6 +470,13 @@ only that one is saved for `plan` and `phase2`.  It pings the network of the ins
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
 
+The stick's sshd takes `backotter` alone, and after a few tries as root (the
+driver looking for the installed system under its names) it drops every
+connection from the controller for up to 20 s: "Connection reset by peer", ssh
+exit 255 (g3, 2026-12-13).  So `find-rescue` and `reboot` don't try root once
+the network is known, and a step that finds the stick silent asks it again
+every 20 s, three times, before it stops.
+
 ## The hands-free cycle
 
 Repeated restores of one backup need nobody at the laptop, once the firmware

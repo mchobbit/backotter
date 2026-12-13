@@ -42,6 +42,10 @@ exec 9>&-    # as ssh itself does with every descriptor but 0-2
 for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
 [ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }
+# sshd's penalty: so many connections dropped (M/drops).
+n=$(cat "$M/drops" 2>/dev/null || echo 0)
+[ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/drops"; echo "$who dropped" >>"$T/log"
+    echo "kex_exchange_identification: read: Connection reset by peer" >&2; exit 255; }
 # A machine not adopted yet has the old login (M/old-login), the others the
 # pinned key, whose options name IdentitiesOnly.
 login=pinned takes=pinned
@@ -390,7 +394,8 @@ class AnotherUp(Case):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertIn("backotter@192.0.2.54 ", log[-1])
                     self.assertIn(last, log[-1])
-                    self.assertEqual({ln for ln in log if "thinkpad" in ln}, {"root@thinkpad.local check"})
+                    self.assertEqual({ln for ln in log if "thinkpad" in ln},
+                                     set() if args[0] == "reboot" else {"root@thinkpad.local check"})
 
     def test_a_whole_cycle(self):
         for conf, serial, other, mac in self.PAIRS:
@@ -500,6 +505,89 @@ class AnotherUp(Case):
         self.machine("x13.local", X13)
         _, log = self.go("find-rescue", conf="x13")
         self.assertTrue(any(ln.startswith("root@x13.local for m in") for ln in log), log)
+
+
+class Penalty(Case):
+    """The stick's sshd refuses root, and then for a while everybody: it is
+    asked again, and root is left out where the step is the stick's alone."""
+
+    STICK = "192.0.2.54"
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "restored-as").write_text("gone")
+        (self.t / "arp").write_text(f"? ({self.STICK}) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        exe(self.t / "on-sleep", '#!/bin/sh\necho x >>"$T/sleeps"\n')
+
+    def stick(self, drops, serial=A100):
+        shutil.rmtree(self.t / "m")
+        (self.t / "m").mkdir()
+        (self.t / "sleeps").write_text("")
+        self.machine(self.STICK, serial)
+        (self.t / "m" / self.STICK / "drops").write_text(str(drops))
+        (self.state(A100) / "rescue-ip").write_text(self.STICK + "\n")
+
+    def sleeps(self):
+        return len((self.t / "sleeps").read_text().splitlines())
+
+    def test_waited_out(self):
+        self.saved_copy()
+        for args, last in ((["reboot"], "systemctl reboot"), (["plan", RUN], "--plan-only"), (["list"], "bs1-list")):
+            for drops in (1, 3):
+                with self.subTest(args=args, drops=drops):
+                    self.stick(drops)
+                    r, log = self.go(*args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(last, log[-1])
+                    self.assertEqual(log[:drops + 1], [f"backotter@{self.STICK} dropped"] * drops + [f"backotter@{self.STICK} check"])
+                    self.assertEqual(self.sleeps(), drops)
+                    self.assertIn("refuses this controller for a while: again in 20 s (1 of 3)", r.stderr)
+        self.stick(2)
+        self.assertEqual(self.go("phase2", RUN)[0].returncode, 0)
+
+    def test_not_for_ever(self):
+        for args in (["reboot"], ["phase2", RUN]):
+            with self.subTest(args=args):
+                self.stick(99)
+                r, log = self.go(*args)
+                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * 4))
+                self.assertEqual(self.sleeps(), 3)
+                self.assertIn(f"can't check that backotter@{self.STICK} is a100, the machine with disk {A100} (exit 255): nothing done", r.stderr)
+
+    def test_another_machine_is_refused_at_once(self):
+        for drops in (0, 1):
+            with self.subTest(drops=drops):
+                self.stick(drops, X13)
+                r, log = self.go("reboot")
+                self.assertEqual((r.returncode, log[drops:]), (1, [f"backotter@{self.STICK} check"]))
+                self.assertEqual(self.sleeps(), drops)
+                self.assertIn(f"backotter@{self.STICK} has no disk {A100}, so it isn't a100", r.stderr)
+
+    def test_the_installed_system_is_asked_once(self):
+        """No answer from it is an answer: nothing there."""
+        self.stick(0)
+        self.machine("a100.local", A100)
+        (self.t / "m/a100.local/drops").write_text("99")
+        self.assertEqual(self.go("list")[0].returncode, 0)
+        self.assertEqual(self.go("phase1")[0].returncode, 1)
+        self.assertEqual(self.sleeps(), 0)
+
+    def test_no_root_at_the_stick(self):
+        """Which has the names too: find-rescue once the network is saved, and
+        reboot."""
+        self.stick(0)
+        for name in ("a100.local", "thinkpad.local"):
+            self.machine(name)
+            (self.t / "m" / name / "no-login").touch()
+            (self.t / "m" / name / "drops").write_text("99")
+        _, log = self.go("find-rescue")
+        self.assertIn("root@a100.local dropped", log)
+        (self.state(A100) / "net").write_text("192.0.2.7/24\n")
+        for args in (["find-rescue"], ["reboot"]):
+            with self.subTest(args=args):
+                r, log = self.go(*args, BS1_PREFIX="")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual([ln for ln in log if "root@" in ln], [])
 
 
 class State(Case):

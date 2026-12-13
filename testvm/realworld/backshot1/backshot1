@@ -259,13 +259,24 @@ wrong_machine() {
 # testbeds apart.  Before every step that changes the installed system or the
 # drive, or reboots.  WHERE up: the installed system if it is up (at_host),
 # else the stick, as run_on_drive.
+# The stick's sshd takes backotter alone, and after a few tries as root
+# (find_host's, at_host's: it has the laptop's address, and may have its name)
+# it drops the controller's every connection for up to 20 s (OpenSSH's
+# PerSourcePenalties; g3, 2026-12-13).  So ssh's 255 from the stick is asked
+# again, for a minute; any answer, 96 too, counts at once.
 machine_check() {
-    local where=$1 rc=0
+    local where=$1 rc=0 tries=0
     if [[ $where == up ]]; then
         where=rescue
         if at_host; then where=host; fi
     fi
     has_disk "$where" || rc=$?
+    while [[ $where == rescue && $rc -eq 255 ]] && (( ++tries <= 3 )); do
+        echo "backshot1: the stick doesn't answer, or refuses this controller for a while: again in 20 s ($tries of 3)" >&2
+        sleep 20
+        rc=0
+        has_disk rescue || rc=$?
+    done
     [[ $rc -eq 0 ]] || wrong_machine "$where" $rc
 }
 
@@ -320,14 +331,17 @@ sleep() { command sleep "$@" 9>&-; }
 
 # What each step needs first.  find-rescue and wait-host only look, so a
 # testbed that isn't ready has them; list, plan, preflight and unlock mount
-# the drive, but change nothing a second driver would mind.
+# the drive, but change nothing a second driver would mind.  reboot is the
+# stick's alone, and find-rescue wants the installed system only for a network
+# nobody saved: no tries as root there (machine_check says why).
 case ${1:-} in
 stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other)
     ready_check
     echo "backshot1: testbed $SOURCE_HOST, internal disk $INTERNAL_SERIAL (${conf##*/}): $1" >&2
-    take_lock "$@"; find_host ;;
+    take_lock "$@"
+    [[ $1 == reboot ]] || find_host ;;
 list|plan|preflight|unlock) ready_check; find_host ;;
-find-rescue) find_host ;;
+find-rescue) [[ -s $STATE/net ]] || find_host ;;
 esac
 
 # Sets d to the drive's mount point on the machine, mounting it if nothing
@@ -541,10 +555,11 @@ put_run() {
 # The laptop's wired network as ADDRESS/LENGTH: from the installed system while
 # it is up (never another testbed that answers to a former name), on the interface with one of MACS (not docker0, Wi-Fi or a VPN), else
 # BS1_PREFIX (three octets, a /24), else as it was when the installed system last
-# answered.
+# answered.  net_cidr saved (find-rescue): once that is known, the installed
+# system isn't asked: to-stick has just done so, and the stick may be up.
 net_cidr() {
     local c
-    c=$(has_disk host 2>/dev/null && on_host "for m in ${MACS[*]}; do
+    c=$([[ ${1:-} != saved || ! -s $STATE/net ]] && has_disk host 2>/dev/null && on_host "for m in ${MACS[*]}; do
             dev=\$(ip -o link | awk -v m=\"\$m\" 'index(tolower(\$0), m) { sub(/:\$/, \"\", \$2); sub(/@.*/, \"\", \$2); print \$2; exit }')
             [ -n \"\$dev\" ] || continue
             a=\$(ip -4 -o addr show dev \"\$dev\" scope global | awk '{ print \$4; exit }')
@@ -962,7 +977,7 @@ find-rescue)
     # Only an address that passes the checks below is ever written to
     # rescue-ip, in one step.  Until then the last one stays: another driver
     # may be in phase2 with it, and no step trusts it without has_disk.
-    net=$(net_cidr)
+    net=$(net_cidr saved)
     while read -r prefix; do
         for i in $(seq 1 254); do "${PING[@]}" "$prefix.$i" >/dev/null 2>&1 & done
         wait

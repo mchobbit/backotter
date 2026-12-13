@@ -3794,7 +3794,7 @@ hooks=$(lk_q "$hdir")" || return 1
 # luks_off: everything luks_adopt wrote, put back, and the initramfs remade:
 # also when an earlier run put it back and got no further.
 luks_off() {
-    local o f gen changed=0 zhooks='' zesp failed=0 fam
+    local o f gen changed=0 zhooks='' zesp failed=0 fam uaddon
     gen=$(lk_generator)
     fam=$(lk_rec_field family) || fam=
     if lk_pending; then changed=1 fam=$(cat "$LUKS_DIR/remake-pending"); fi
@@ -3803,8 +3803,19 @@ luks_off() {
     # mounted where adopt found it: else nothing changes.
     if [[ $(lk_rec_field generator) == zfsbootmenu ]]; then gen=zfsbootmenu zhooks=$(lk_rec_field hooks); fi
     # Family U (KDE Linux): the addon goes with LUKS_MADE; no initramfs to
-    # remake (it is in the UKI).
-    if [[ $(lk_rec_field family) == U ]]; then gen=addon; ls "$LK_U_ESP/loader" >/dev/null 2>&1; fi
+    # remake (it is in the UKI).  Only on the ESP, mounted at LK_U_ESP: an
+    # unmounted one hides the addon, which would then stay there (still
+    # unlocking) with no record or made-list left to say so.  Also with no
+    # record, if LUKS_MADE or LUKS_ORIG names the addon.
+    if [[ $(lk_rec_field family) == U ]]; then gen=addon; fi
+    uaddon=$LK_U_ESP/$LK_U_ADDON_REL
+    if [[ $gen == addon ]] || grep -qxF "$uaddon" "$LUKS_MADE" 2>/dev/null || [[ -e $(lk_orig_name "$uaddon") ]]; then
+        ls "$LK_U_ESP/loader" >/dev/null 2>&1    # gpt-auto's automount
+        if [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) != vfat ]]; then
+            lk_err "the ESP isn't mounted at $LK_U_ESP, so its addon $uaddon can't be seen: mount it there and run bs1-adopt --luks-off again; nothing changed"
+            return 1
+        fi
+    fi
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then

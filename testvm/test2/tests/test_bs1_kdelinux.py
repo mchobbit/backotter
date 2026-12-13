@@ -612,7 +612,7 @@ class TestLuks(Tmp):
         src = Path(__file__).read_text()
         (self.bin / "ukify.pe").write_text(src[src.index("def pe(cmdline):"):src.index("UKIFY = ")])
         text = (BS1 / "bs1-luks").read_text()
-        lib = "\n".join(re.findall(r"(?m)^lk_(?:u32|u16|pending|remade)\(\) \{.*\}$", text)) + "\n" + bash_functions(
+        lib = "\n".join(re.findall(r"(?m)^lk_(?:u32|u16|pending|remade|orig_name)\(\) \{.*\}$", text)) + "\n" + bash_functions(
             BS1 / "bs1-luks", "lk_save", "lk_mark_pending", "lk_put", "lk_record",
             "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_is_root_dev",
             "lk_kdelinux", "lk_rec_field", "luks_off")
@@ -728,6 +728,32 @@ class TestLuks(Tmp):
         self.assertNotIn("REMADE", r.stdout)
         self.assertFalse(addon.exists())
         self.assertIn(f"removed {addon}", r.stdout)
+        self.assertFalse((self.t / "luks").exists(), r.stdout)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_luks_off_esp_not_mounted(self):
+        # The ESP not mounted at LK_U_ESP (gpt-auto's automount didn't come
+        # up): the addon can't be seen, so --luks-off changes nothing and
+        # keeps the record and made-list, rather than dropping them with the
+        # addon still on the ESP.
+        unmounted = 'findmnt() { echo autofs; }\n'
+        r, rec, addon = self.run_u(form="name", then="echo OFF; " + unmounted + "luks_off; echo rc=$?\n")
+        self.assertIn("rc=1", r.stdout)
+        self.assertIn("the ESP isn't mounted at", r.stdout)
+        self.assertTrue(addon.exists())
+        self.assertIn("family=U", rec)
+        self.assertIn(str(addon), (self.t / "luks/made").read_text())
+        self.assertNotIn("removed", r.stdout)
+        # No record left (an earlier run cut short), but the made-list names
+        # the addon: still refused while the ESP can't be seen.
+        (self.t / "luks/luks-unlock").unlink()
+        r, rec, addon = self.run_u(form="name", then="rm -f $LUKS_REC; " + unmounted + "luks_off; echo rc=$?\n")
+        self.assertIn("rc=1", r.stdout)
+        self.assertTrue(addon.exists())
+        # Mounted again: it goes, with the record.
+        r, rec, addon = self.run_u(form="name", then="luks_off; echo rc=$?\n")
+        self.assertIn("rc=0", r.stdout)
+        self.assertFalse(addon.exists())
         self.assertFalse((self.t / "luks").exists(), r.stdout)
 
     def test_dispatch_and_off(self):

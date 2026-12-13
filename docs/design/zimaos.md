@@ -764,11 +764,11 @@ invalid user", and the next login was dropped.
 The fix is in the harness only. The ssh shim makes no root login while the
 stick answers at the port: a backotter login that finds
 `/cdrom/.disk/backotter.json` answers for it, with ssh's 255. `bs1_off`
-asks backotter first. The A100 doesn't hit this, because there
-`root@a100.local` never reaches the stick. The stick is named
-`backotter` and runs no mDNS, and ZimaOS's avahi withdraws the name when it
-stops in a clean reboot. Two things would expose it: a `BS1_HOST` given as an address that the
-stick takes over by DHCP (same MAC), or a stale mDNS cache.
+asks backotter first. A real testbed can hit it too: on g3, 2026-12-13, the
+driver's tries as root did reach the stick, which then dropped the controller
+for up to 20 s (README.md, "The stick's sshd takes `backotter` alone"). The
+driver waits that out: `machine_check rescue` asks a silent stick again every
+20 s, three times, and comes before the ZimaOS words' work on the stick.
 
 Size: about 1,100 lines (bs1-zimaos ~450, driver ~120, tests ~200,
 rehearsal ~250); 2 High build agents and 1 High review; 1-2 QEMU runs of
@@ -818,23 +818,50 @@ Records: cinqcent's `/bkoscratch/zimaos-restore5` (zr5.log: 50 ok, 0 FAIL).
 
 Not covered by QEMU: Lenovo's firmware (BootNext, its own entries), mDNS
 names on the LAN, the real disk serial and a used NVMe whose slot B may hold
-old bytes. Next: the A100, only when the user says so.
+old bytes. Nor, since this PASS: the driver as merged with main (2026-12-13:
+`machine_check`, the stick's switch), which has only the fake-ssh tests
+(`test_bs1_zimaos.py`, `Restarts`). Rerun PHASES="bootstrap offline bs1" on it
+before a real machine; its conf has no `STICK_SWITCH`, so g3's switch stays
+uncovered. Next: that, then a testbed, only when the user says so.
 
-## Real run (the A100), not yet run
+## Real run, not yet run
 
-Put `zimaos-bootstrap.sh` and the image in `backshot1/zimaos/` on
-mybig512, beside `backshot1/keys/`. Turn Secure Boot off (it is off on the
-A100 since 2026-12-01). Boot the rescue stick, then, as root:
+On any testbed, only when the user asks for it by name (README.md, "Asking
+for a run"): the bootstrap ERASES the internal disk.
+
+**Not before the network repository is done.** `a100.conf`, `x13.conf` and
+`g3.conf` all set `BACKUP_REPO`, and `bs1-zimaos` has no network
+repositories yet, so `phase1-offline` refuses each of them ("nothing done").
+The bootstrap doesn't look at the conf: a ZimaOS installed now could not be
+backed up.
+
+| `--on` | SERIAL (`INTERNAL_SERIAL`) | drive (`BACKUP_LABEL`, ext4, on the stick) | HOSTNAME (`SOURCE_HOST`) |
+|---|---|---|---|
+| `a100` | `S7XMNF0Y787118` | `bs1-a100` | `a100` |
+| `x13` | `214532A60C34` | `bs1-x13` | `x13` |
+| `g3` | `TTSMA259LX00914` | `bs1-g3` | `g3` |
+
+The confs decide, should they differ from this table. Secure Boot must be
+off (the A100's is since 2026-12-01); the bootstrap stops if it is on.
+
+Boot the rescue stick and put `zimaos-bootstrap.sh` and the image in the
+drive's `backshot1/zimaos/`, beside `backshot1/keys/` (README.md, "Putting a
+bootstrap on the drive"). Then, as root on the stick, for g3:
 
 ```
-mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
-bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach S7XMNF0Y787118 \
+mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-g3 /mnt/bs1-backup
+bash /mnt/bs1-backup/backshot1/zimaos/zimaos-bootstrap.sh --detach TTSMA259LX00914 \
     /mnt/bs1-backup/backshot1/zimaos/zimaos-x86_64-1.8.1_installer.img \
-    /mnt/bs1-backup/backshot1/keys a100
+    /mnt/bs1-backup/backshot1/keys g3
 tail -f /run/bko-zimaos-run/install.log      # until /run/bko-zimaos-run/exit appears
 ```
 
 The log ends with `BKO-ZIMAOS-INSTALL-OK` and the exit file holds 0. The
 log is also copied to `backshot1/zimaos/install-DATE-exit0.log` on the
-drive. Do not run BackShot1 against it
-until lacks 1-12 above are settled. Most of them need the user's approval.
+drive.
+
+Then, on the controller, `stage --rescue TOOLS_DIR`, `reboot` (on g3 never
+another way: it sets the stick's switch, README.md, "g3's switch") and
+`wait-host`. On g3, next try `to-stick --no-drive`, `reboot` and `wait-host`
+once, before any `phase2`: the switch, written from ZimaOS, has not been
+tried. After that README.md, "ZimaOS: offline only, from the stick".

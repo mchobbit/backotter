@@ -132,11 +132,13 @@ to docs/os-branches.md.  No OS named: the system already installed.
 
 ### Putting a bootstrap on the drive
 
-`stage` goes through the installed system, and `stage --rescue` is the
-FreeBSD lane's alone.  So on a Linux testbed with no system to keep, the
-bootstrap, its inputs and the keys go onto the drive by hand, from the booted
-stick, and `stage` waits for the installed system's first boot.  For `x13` and
-KaOS, say, on the controller:
+`stage` goes through the installed system; `stage --rescue` goes through the
+booted stick, the FreeBSD lane's or (for ZimaOS, so far only in QEMU) the
+Linux one.  Neither sends a bootstrap.  So on a Linux testbed with no system
+to keep, the bootstrap, its inputs and the keys go onto the drive by hand,
+from the booted stick, and `stage` waits for the installed system's first
+boot (ZimaOS: `stage --rescue`, from the stick).  For `x13` and KaOS, say, on
+the controller:
 
     cd testvm/realworld
     backshot1/backshot1 --on x13 find-rescue        # prints RESCUE=ADDRESS

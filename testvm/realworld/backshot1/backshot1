@@ -784,13 +784,18 @@ push_run() (
     done
     lt=$(mktemp -d "${TMPDIR:-/tmp}/bs1-nodrive.XXXXXX") || die "push_run: can't make a local directory"
     trap 'rm -rf "$lt"' EXIT
-    mkdir "$lt/keys"
-    cp "$here/bs1-common" "$here/$script" "$lt/"
-    for k in ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do cp "$here/$k" "$lt/"; done
-    cp "$conf" "$lt/bs1.conf"
-    cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys"
-    cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/"
-    if [[ ${#PUSH_IN[@]} -gt 0 ]]; then mkdir "$lt/in"; cp "${PUSH_IN[@]}" "$lt/in/"; fi
+    # Each with its own die: after a caller's `||` set -e is off in here, and
+    # a set short of a file must not be sent.
+    mkdir "$lt/keys" || die "push_run: can't make $lt/keys"
+    for k in bs1-common "$script" ${PUSH_ALSO[@]+"${PUSH_ALSO[@]}"}; do
+        cp "$here/$k" "$lt/" || die "push_run: can't copy $here/$k"
+    done
+    cp "$conf" "$lt/bs1.conf" || die "push_run: can't copy $conf"
+    cp "$KEYS/id_ed25519.pub" "$lt/keys/authorized_keys" || die "push_run: can't copy $KEYS/id_ed25519.pub"
+    cp "$KEYS/ssh_host_ed25519_key.pub" "$lt/keys/" || die "push_run: can't copy $KEYS/ssh_host_ed25519_key.pub"
+    if [[ ${#PUSH_IN[@]} -gt 0 ]]; then
+        { mkdir "$lt/in" && cp "${PUSH_IN[@]}" "$lt/in/"; } || die "push_run: can't copy ${PUSH_IN[*]}"
+    fi
     src=("$lt"/bs1-* "$lt/bs1.conf" "$lt/keys")
     [[ ! -d $lt/in ]] || src+=("$lt/in")
     # shellcheck disable=SC2016  # expanded on the machine

@@ -572,11 +572,31 @@ class Stops(M.Base):
 
 
 # The fake ssh: logs "WHO COMMAND" (short forms for the long ones) and plays
-# ZimaOS (host) and the stick (rescue).
+# ZimaOS (host) and the stick (rescue).  With T/restarts (Restarts below) each
+# restart takes one side down and brings the other up.
 SSH = r"""#!/bin/sh
 for a; do l=$a; done
 printf '%s\n' "$l" >>"$T/cmds"
 w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
+if [ -e "$T/restarts" ]; then
+    [ ! -e "$T/$w-down" ] || exit 255
+    # The stick's sshd dropping this controller for a while.
+    if [ "$w" = rescue ] && [ -s "$T/drops" ]; then sed -i.b 1d "$T/drops"; echo "rescue dropped" >>"$T/log"; exit 255; fi
+    case $l in
+    *'bs1-zimaos" '*|*"bs1-zimaos' "*) ! (: >&9) 2>/dev/null || echo "$w has the lock's fd 9" >>"$T/log" ;;
+    esac
+    case $l in
+    *'lsblk -dno SERIAL | grep -qx'*) [ ! -e "$T/penalty" ] || mv "$T/penalty" "$T/drops" ;;
+    *bs1-to-stick*) touch "$T/host-down"; rm -f "$T/rescue-down" ;;
+    *'bs1-stick-switch" internal'*) cat >/dev/null; echo "$w switch internal" >>"$T/log"; exit "${FAKE_SWITCH_RC:-0}" ;;
+    *'bash -s') cat >/dev/null; echo "$w info" >>"$T/log"; printf 'zimaos yes\noffline True\nfirmware uefi\n'; exit 0 ;;
+    *bs1-restore*--plan-only*) echo "$w plan" >>"$T/log"; exit 0 ;;
+    *bs1-restore*--detach*) echo "$w phase2" >>"$T/log"; exit 0 ;;
+    *restore.exit*) echo 0; exit 0 ;;
+    *'systemctl reboot'*) touch "$T/rescue-down"; rm -f "$T/host-down" ;;
+    *'ls $v'*) echo 7; exit 0 ;;
+    esac
+fi
 case $l in
 # has_disk's: whose disk WHO has (T/WHO-disk: another machine's).
 *'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-disk" ] || exit 96; exit 0 ;;
@@ -613,7 +633,7 @@ echo "scp$o" >>"$T/log"
 
 
 @unittest.skipUnless(BASH, "needs bash")
-class Driver(unittest.TestCase):
+class Faked(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="bs1-zim-"))
         self.addCleanup(shutil.rmtree, self.t, True)
@@ -637,6 +657,8 @@ class Driver(unittest.TestCase):
         log = self.t / "log"
         return r, [x for x in (log.read_text().splitlines() if log.exists() else []) if x != "host other"]
 
+
+class Driver(Faked):
     def kept(self):
         k = self.z / "runs" / RUN
         k.mkdir(parents=True)
@@ -927,6 +949,110 @@ class Driver(unittest.TestCase):
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "TMPDIR": str(d)})
         self.assertIn("rc=0", r.stdout, r.stderr)
         self.assertIn("keys in root@", (self.t / "log").read_text())
+
+    def test_push_run_sends_nothing_short_of_a_file(self):
+        """Its callers have it before `||`, where set -e is off."""
+        cp = shutil.which("cp")
+        M.exe(self.t / "bin/cp", f"""#!/bin/sh
+for a; do case "$a" in */"$CP_FAILS") echo "cp: $a: no" >&2; exit 1 ;; esac; done
+exec {cp} "$@"
+""")
+        for f in ("bs1-common", "bs1-zimaos", "bs1-efi", "c.conf", "id_ed25519.pub", "ssh_host_ed25519_key.pub", "live.txt"):
+            with self.subTest(f=f):
+                (self.t / "live.txt").write_text("x\n")
+                r = self.push_fn(f"export CP_FAILS={f}\nPUSH_ALSO=(bs1-efi)\nPUSH_IN=({self.t}/live.txt)\n"
+                                 "push_run 60 bs1-zimaos live || echo rc=$?\n")
+                self.assertEqual(r.stdout, "rc=1\n", r.stderr)
+                self.assertRegex(r.stderr, f"push_run: can't copy .*/{f}\n")
+                self.assertFalse((self.t / "log").exists(), "nothing reached ssh or scp")
+                self.assertFalse(list(self.t.glob("bs1-nodrive.*")), "push_run's local copy is gone")
+
+
+class Restarts(Faked):
+    """phase1-offline and cycle-offline to their ends: the fake machine goes
+    from ZimaOS to the stick and back, with g3's switch and without."""
+
+    def setUp(self):
+        super().setUp()
+        for f in ("restarts", "rescue-down"):
+            (self.t / f).touch()
+        M.exe(self.t / "bin/sleep", '#!/bin/sh\necho "sleep $*" >>"$T/log"\n')
+        M.exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
+        M.exe(self.t / "bin/arp", '#!/bin/sh\necho "? (192.0.2.9) at 84:a9:38:9f:66:52 [ether] on eth0"\n')
+        (self.t / "live-out").write_text("LIVE format 1\nLIVE result OK\n")
+        # Saved already: phase2 copies no record from the drive.
+        (self.t / "backotter-work/backshot1-runs/S" / RUN).mkdir(parents=True)
+
+    def switch(self, value):
+        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S\nBACKUP_LABEL=mybig512\nBACKUP_FSTYPE=ext4\n"
+                             f"STICK_SWITCH={value}\n")
+        (self.t / "log").unlink(missing_ok=True)
+
+    D = "root@thinkpad.local:/run/bs1-nodrive.Ab12Cd/"
+
+    def to_stick(self, switch):
+        return ["host mktemp", f"scp bs1-common bs1-efi {'bs1-stick-switch ' if switch else ''}bs1-to-stick bs1.conf keys {self.D}",
+                "host to-stick", "sleep 30"]
+
+    @staticmethod
+    def steps(log):
+        return [x for x in log if x not in ("rescue other", "sleep 20")]
+
+    def test_phase1_offline_whole(self):
+        for switch in ("", "yes"):
+            with self.subTest(STICK_SWITCH=switch):
+                self.switch(switch)
+                p = self.z / "pending" / RUN / "20261212-230000"
+                p.mkdir(parents=True)
+                (p / "RESULT").write_text("PASS\n")
+                r, log = self.run_it("phase1-offline")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.steps(log),
+                                 ["host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys {self.D}", "host live", *self.to_stick(switch),
+                                  "rescue flush RESULT", "rescue backup | LIVE format 1",
+                                  *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30"])
+                self.assertEqual(r.stdout.splitlines()[-1], f"RUN={RUN}")
+                self.assertFalse(p.exists())
+
+    def test_phase1_offline_while_the_stick_refuses(self):
+        """sshd's penalty right after find-rescue: waited out before the flush
+        and the backup, neither lost (machine_check rescue)."""
+        self.switch("yes")
+        (self.t / "penalty").write_text("x\nx\n")
+        p = self.z / "pending" / RUN / "20261212-230000"
+        p.mkdir(parents=True)
+        (p / "RESULT").write_text("PASS\n")
+        r, log = self.run_it("phase1-offline")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x for x in log if x != "rescue other"][7:13],
+                         ["rescue dropped", "sleep 20", "rescue dropped", "sleep 20", "rescue flush RESULT", "rescue backup | LIVE format 1"])
+        self.assertFalse(p.exists())
+
+    def test_phase1_offline_not_restarted_without_the_switch(self):
+        self.switch("yes")
+        r, log = self.run_it("phase1-offline", FAKE_SWITCH_RC="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"the backup {RUN} passed, but the stick wasn't restarted", r.stderr)
+        self.assertEqual(log[-1], "rescue switch internal")
+
+    def test_cycle_offline_rounds(self):
+        for switch in ("", "yes"):
+            with self.subTest(STICK_SWITCH=switch):
+                self.switch(switch)
+                r, log = self.run_it("cycle-offline", "zimaos-1.8.1", "2", "--erase-serial", "S")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"=== 2 of 2 rounds passed: {RUN}", r.stdout)
+                # boot-check's command in full is test_boot_check_pass's; the
+                # flush is its log and RESULT, in the locale's order.
+                got = ["host boot-check" if x.startswith("host chmod") else "rescue flush" if "flush" in x else x for x in self.steps(log)]
+                want = []
+                for first, flush in ((["rescue bs1-list", "rescue info"], []), ([], ["rescue flush"] * 2)):
+                    want += [*self.to_stick(switch), *first, "rescue bs1-list", "rescue plan", "rescue bs1-list", "rescue phase2",
+                             "rescue bs1-list", *flush, "rescue verify-disk", "rescue cat zimaos.txt", "rescue cat live.txt",
+                             *(["rescue switch internal"] if switch else []), "rescue reboot", "sleep 30",
+                             "host mktemp", f"scp bs1-common bs1-zimaos bs1.conf keys in {self.D}", "host boot-check"]
+                self.assertEqual(got, want)
+                shutil.rmtree(self.z)
 
 
 if __name__ == "__main__":

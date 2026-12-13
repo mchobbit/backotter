@@ -962,7 +962,8 @@ pub(crate) const INSTALL_CONF: &[&str] =
 /// distribution's (docs/design/gentoo.md): installkernel's install.conf
 /// names it (`initrd_generator`: dracut, ugrd or none; `uki_generator`; layout,
 /// where the images go).  Without one: none if /boot has no initramfs-*,
-/// genkernel if it's installed, else dracut.  The generator, then the
+/// genkernel if it's installed, else dracut if that is, else unknown
+/// (which load refuses).  The generator, then the
 /// boot.initramfs fields only Gentoo's dumps have: installkernel (the file
 /// and its three keys, or null), evidence, and `lib_modules_initrd` (the
 /// kernels with an image at /lib/modules/K/initrd, which load refuses).
@@ -1015,9 +1016,17 @@ fn gentoo_initramfs(
             } else if has("genkernel") {
                 why.push("genkernel is installed".into());
                 "genkernel".into()
-            } else {
+            } else if has("dracut") {
                 why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut is installed".into());
                 "dracut".into()
+            } else {
+                // Not dracut's, as far as this can tell (a hand-made cpio,
+                // better-initramfs, ugrd without installkernel): load
+                // refuses it by name (GF1).
+                why.push("/boot has initramfs-* and genkernel isn't installed".into());
+                why.push("dracut isn't installed either".into());
+                "unknown".into()
             }
         }
     };

@@ -4445,6 +4445,49 @@ fn gentoo_generator_without_installkernel() {
     assert_eq!(ev[0], "/etc/kernel/install.conf says initrd_generator=ugrd");
 }
 
+/// GF1 (b): with no install.conf, initramfs images in /boot and no
+/// genkernel, the generator is dracut only when dracut is installed;
+/// without it, unknown, which load refuses by name instead of putting a
+/// dracut image (or a failing dracut) in the place of another's.
+#[test]
+fn gentoo_generator_unknown_without_dracut() {
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
+    let ev = arr(&v, &["boot", "initramfs", "evidence"]);
+    assert_eq!(ev[2].as_str(), Some("dracut is installed"));
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (v, b) = gentoo_plan(|t| {
+        std::fs::remove_file(t.p("/usr/lib/kernel/install.conf")).unwrap();
+        std::fs::remove_dir_all(t.p("/var/db/pkg/sys-kernel/dracut-112")).unwrap();
+    });
+    assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "unknown");
+    let ev: Vec<&str> = arr(&v, &["boot", "initramfs", "evidence"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        ev[1..3],
+        [
+            "/boot has initramfs-* and genkernel isn't installed",
+            "dracut isn't installed either"
+        ]
+    );
+    assert_eq!(
+        b.problems,
+        vec![
+            "Gentoo: /boot has initramfs images, but no installkernel install.conf names their generator and neither dracut nor genkernel is installed: bko-holt load can't tell what made them (a hand-made cpio, better-initramfs, ugrd without installkernel?) and remakes only dracut's (or none)"
+        ]
+    );
+    let bt: String = b
+        .stage(crate::load::Stage::Boot)
+        .iter()
+        .map(crate::load::commands::Cmd::shell)
+        .collect();
+    assert!(!bt.contains("dracut --force"), "{bt}");
+}
+
 const PIKA_KV: &str = "7.3.3-pikaos";
 const PIKA_ESP: &str = "5a6b7c8d-1111-4222-8333-944455556666";
 /// The root's XFS (`xfs::sample::image`'s UUID).

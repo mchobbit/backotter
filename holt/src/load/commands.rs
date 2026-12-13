@@ -9312,6 +9312,11 @@ impl Builder<'_> {
             }
             "none" => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none, or no initramfs in /boot): nothing is made, and the kernels boot without one, as on the source".into()),
             "genkernel" | "ugrd" => self.problems.push(format!("Gentoo: the initramfs is {generator}'s; bko-holt load remakes only dracut's (or none)")),
+            // The dump's fallback when /boot has images, no install.conf
+            // names their generator, and neither genkernel nor dracut is
+            // installed (GF1): a dracut image in their place would be
+            // another thing, and there is no dracut to make it.
+            "unknown" => self.problems.push("Gentoo: /boot has initramfs images, but no installkernel install.conf names their generator and neither dracut nor genkernel is installed: bko-holt load can't tell what made them (a hand-made cpio, better-initramfs, ugrd without installkernel?) and remakes only dracut's (or none)".into()),
             other => self.problems.push(format!("Gentoo: initramfs generator {other} isn't one bko-holt load can run (only dracut, or none)")),
         }
         let old: Vec<String> = self

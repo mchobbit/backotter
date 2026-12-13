@@ -325,7 +325,7 @@ booted() {
                  test \"\$(findmnt -no SOURCE,FSTYPE /boot/EFI | tr -s ' ')\" = '/dev/${TDEV}p1 vfat' && grep -q ^/dev/${TDEV}p2 /proc/swaps &&
                  test \"\$(lsblk -no PARTTYPE /dev/${TDEV}p1)\" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
     check "root by key only: sshd -T, and no password in shadow" \
-        on root 'sshd -T 2>/dev/null | grep -qE "^permitrootlogin (without-password|prohibit-password)$" && grep -q "^root:[*]:" /etc/shadow'
+        on root 'sshd -T 2>/dev/null | grep -qiE "^permitrootlogin (without-password|prohibit-password)$" && grep -q "^root:[*]:" /etc/shadow'
     check "no SSH host key is the image's (all made for this install)" on root 'test -z "$(find /etc/ssh -name "ssh_host_*" ! -newermt 2026-06-01)"'
     check "the user tester, its password in /root/tester-password (600)" on root 'id tester >/dev/null && test "$(stat -c "%a %s" /root/tester-password)" = "600 21"'
     check "grub.cfg boots a kernel and lists no other disk's system" \

@@ -1719,6 +1719,38 @@
     "kernels_max": 3
    }
   },
+  "pearos2611": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-pearos.sh",
+    "testvm/realworld/pearos-bootstrap.sh",
+    "testvm/realworld/pearos-bootstrap-qemu.sh",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "pearOS NiceC0re 2026.11 (Arch, os-release ID=arch; CachyOS's linux-cachyos-lts) as its Calamares 3.4.2 lays out Erase disk + Encrypt system (make-pearos.sh around realworld/pearos-bootstrap.sh, BackShot1's installer replay): ESP at /boot/efi, LUKS1 luks-<UUID> holding ext4 / with /boot inside, no swap; GRUB (EFI/pearOS_NiceC0re, cryptodisk) asks for the passphrase on OVMF's console, typed from console-passphrase, and mkinitcpio's encrypt hook opens the volume with /crypto_keyfile.bin (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096); multi-user.target, the rest stock (the user default, the live session's units: reflector rewrites the mirrorlist at boot); established false until its first GuestTest2 run"
+  },
   "microos": {
    "kind": "ssh",
    "plat": "linux",

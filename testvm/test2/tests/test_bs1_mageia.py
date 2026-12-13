@@ -415,6 +415,16 @@ class Bootstrap(Base):
         self.assertIn('bash $G/mageia-bootstrap.sh $lflag --detach $SERIAL $G $KD $HOST', text)
         self.assertIn("SERIAL=BKOMGATEST", text)
 
+    def test_rehearsal_sshd_T_apart_and_case_blind(self):
+        # sshd -T's line in a file of its own, matched in any case: in the
+        # file with sshd_config's first lines, a case-blind match could take
+        # adopt's own "PermitRootLogin without-password" line.
+        text = REHEARSAL.read_text()
+        self.assertIn("""on root 'sshd -T | grep -i "^permitrootlogin"' >"$W/$n-sshd.txt" 2>&1 || true""", text)
+        self.assertIn("""grep -qix 'permitrootlogin without-password' '$W/$n-sshd.txt'""", text)
+        cap = next(x for x in text.splitlines() if '>"$W/$n-adopted.txt"' in x)
+        self.assertNotIn("sshd -T", cap)
+
     def test_rehearsal_stops_a_run_first(self):
         text = REHEARSAL.read_text()
         self.assertLess(text.index("couldn't seed the oldos"), text.index('kill "\\$(cat /run/bko-mageia/pid)"'))

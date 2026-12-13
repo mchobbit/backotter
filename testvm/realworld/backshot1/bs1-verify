@@ -58,6 +58,28 @@
 # blessing, no one-shot entry left, the command line).  --boot checks a
 # boot of the other slot (bootctl set-oneshot), or of the default again.
 #
+# On Puppy Linux (docs/design/puppy.md) the files' tree is the layout's,
+# the frugal install's partition and the ESP, mounted read-only under
+# RO_MOUNTS as before the backup (bs1-manifest's Puppy rules: the save
+# folder's upper matched as /, its boot's churn); the root-on-disk check is
+# of /initrd/mnt/dev_save, the boot is over when rc.services is (bs1-common's
+# system_settled), and the restore's log is beside the install's directory,
+# /initrd/mnt/dev_save/bko-holt (load writes nothing into the save folder).
+#
+# On EasyOS (docs/design/easyos.md) the same way: the tree is the layout's
+# (the restored system's own dump's, whose path for the working partition,
+# /mnt/NAME, is this boot's), the working partition and the FAT, the FAT
+# read-only under RO_MOUNTS (bs1-manifest's EasyOS rules: the session's
+# upper matched as /, its boot's churn); the root-on-disk check is of the
+# working partition, the boot is over when rc.services is, the restore's
+# log is beside the working directory (/mnt/NAME/bko-holt), and where the
+# source's working partition had no lost+found at its root (the backup's
+# boot.easyos.wkg.root_lost_found) the restored one has none either: load
+# removed the live snapshot's running flag .fsckme.flg (its log says so), so
+# the restored first boot ran no e2fsck.  Only a restore whose log doesn't
+# say so (an older bko-holt; a flag asking for a check, REQUEST) may have
+# e2fsck's lost+found from that boot.
+#
 # When the baseline's unlock.txt says drive, each LUKS volume it lists as
 # opened by the backup drive's key must have been opened that way at this
 # boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
@@ -311,14 +333,15 @@ fstype_at() {
 # boot_finished STATE RC: whether system_settled (bs1-common), which said
 # STATE and returned RC, saw the boot finish: systemd running or degraded
 # (degraded's failed units are judged by "no unit fails that didn't before
-# the backup"), FreeBSD's rc, Slackware's rc.M or PCLinuxOS's rc done, or
+# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc or Puppy's
+# rc.services done, or
 # no-systemd, an init it can't judge.  Not a boot still "starting" or "initializing" after its
 # 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
 # only "unknown" failed, and those passed.
 boot_finished() {
     if [[ $2 -eq 0 ]]; then
         case $1 in
-            running|degraded|rc-finished|rc.M-finished|rc.d-finished|no-systemd) return 0 ;;
+            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|no-systemd) return 0 ;;
         esac
     fi
     if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
@@ -409,7 +432,39 @@ new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-af
 [[ -z $new_failed ]] || say "failed since the backup: $new_failed"
 check "no unit fails that didn't before the backup" test -z "$new_failed"
 check "the same swap is in use" swap_same
-check "the restore's log is on the restored system" test -d /var/log/bko-holt
+if is_easyos; then
+    eo_at=$(root_mount)
+    check "the restore's log is on the restored working partition ($eo_at/bko-holt)" test -d "$eo_at/bko-holt"
+    IFS=$'\t' read -r _ eo_dir eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json") || true
+    if [[ ${eo_lf:-} == no ]]; then
+        if [[ ${eo_fsck:-} == yes ]] && easyos_flag_reset "$eo_at" "${eo_dir:-.}"; then
+            # Load removed the snapshot's running flag (bko-holt's boot
+            # stage, for a dump of a running EasyOS; the user's decision,
+            # 2026-12-12), so the restored first boot was no boot after an
+            # improper shutdown and ran no e2fsck: no lost+found, as the
+            # source's.
+            check "the working partition's root has no lost+found, as the source's had none (load removed mke2fs's, and the snapshot's running flag .fsckme.flg, its log says, so the restored first boot ran no e2fsck)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        elif [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found && ! -L $eo_at/lost+found ]]; then
+            # A restore whose log doesn't say load removed the flag (a
+            # bko-holt before 2026-12-12's reset; a flag asking for a check,
+            # REQUEST, which load keeps): the snapshot held rc.sysinit's
+            # running flag, so EasyOS's initrd took the restored disk's
+            # first boot for one after an improper shutdown (init:
+            # .fsckme.flg -> /sbin/fscheck, e2fsck -p -f), and e2fsck's
+            # pass 3 made /lost+found ("not found.  CREATED."), as the
+            # source's own boot after a power cut would.  That one is
+            # e2fsck's: empty, 0700, root's, one block (mke2fs's has 16
+            # KiB, and load removed it).
+            check "the working partition's lost+found is e2fsck's, made at the restored first boot (the snapshot carried EasyOS's running flag .fsckme.flg, so its initrd ran e2fsck -p -f): $(easyos_fsck_said "$eo_at")" easyos_fsck_lost_found "$eo_at"
+        else
+            check "the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        fi
+    fi
+elif is_puppy; then
+    check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"
+else
+    check "the restore's log is on the restored system" test -d /var/log/bko-holt
+fi
 if efi_booted && [[ -n $FREEBSD ]]; then
     check "firmware booted the restored ESP's entry" bsd_booted_the_restored_esp
 elif efi_booted; then

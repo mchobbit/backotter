@@ -394,28 +394,6 @@ for every LUKS cryptodisk restore that adds a key file (Manjaro's and
 Parrot's as well as Sparky's). It needs the user's approval and an
 fsmeta/judge comparison.
 
-### Open items
-
-- **No NVRAM entry on the layout's disks: load takes `debian` as GRUB's
-  bootloader id.** This was confirmed by the ignored scenario test
-  `scenarios::sparky::sparky_no_nvram`, which is the signed install with
-  Boot0001, BootOrder and BootCurrent removed. When no entry names a disk
-  being restored, `bootloader_id()` (`holt/src/load/commands.rs`) scans the
-  ESP's file list. That list is in `Sys::list`'s case-sensitive order
-  (`EFI/boot`, `EFI/debian`, `EFI/sparky`). The scan takes the first
-  directory holding the GRUB or shim image, which is securebootfix's
-  `EFI/debian`. The plan is then
-  `chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --no-nvram`,
-  and the fallback is copied from `EFI/debian/grubx64.efi`. As a result,
-  securebootfix's `EFI/debian` is rewritten and `EFI/sparky` is left as
-  restored. No NVRAM entry is made, because the source had none. The test
-  asserts what is wanted (`--bootloader-id=Sparky`) and stays `#[ignore]`d
-  until a fix is approved. Proposed fix: when several ESP directories hold
-  the same GRUB, the scan prefers a directory other than `debian`, or the
-  one matching `GRUB_DISTRIBUTOR` (case-insensitively, as FAT does). It
-  changes load logic and so restore output, so it needs the user's
-  approval.
-
 ## Other repo changes Sparky support needs
 
 - **bs1-adopt**: its package install goes by `apt-get`, which Sparky has; no
@@ -468,8 +446,36 @@ fsmeta/judge comparison.
       `EFI/debian/grubx64.efi`) renewed from it, `update-grub` with
       os-prober off, and the NVRAM entry made again for
       `\EFI\Sparky\shimx64.efi` (or `grubx64.efi`). `EFI/debian` is not
-      rewritten (not needed, since the UUIDs are kept), as long as the
-      source had an NVRAM entry for the disk (see "Open items" above).
+      rewritten (not needed, since the UUIDs are kept). Without an NVRAM
+      entry for the disk the same holds (next item).
+  - **No NVRAM entry on the layout's disks: GRUB's directory is the
+    installer's, not securebootfix's `EFI/debian`** (done; approved by the
+    user 2026-12-13). With no entry naming a disk being restored,
+    `bootloader_id()` (`holt/src/load/commands.rs`) scans the ESP's file
+    list, which is in `Sys::list`'s case-sensitive order (`EFI/boot`,
+    `EFI/debian`, `EFI/sparky`). It used to take the first directory
+    holding the GRUB or shim image, securebootfix's `EFI/debian`, so the
+    plan was `grub-install --bootloader-id=debian --no-nvram` and the
+    fallback copied from `EFI/debian/grubx64.efi`: `EFI/debian` rewritten,
+    `EFI/sparky` left as restored. Now, when the scan finds several such
+    directories (on the first ESP that has any), it takes the one
+    `GRUB_DISTRIBUTOR` names (its first word, matched without case, when
+    it is a plain word and not `lsb_release` or `$(...)`), spelled as
+    `GRUB_DISTRIBUTOR` spells it: `Sparky`, which is what Calamares passed
+    to grub-install and what the NVRAM-entry path gives; on FAT it is the
+    restored `EFI/sparky`. Failing that, a directory other than `debian`
+    that holds the same image (esp_inventory's `same_as`), as the ESP
+    spells it. Otherwise the first, as before. One directory, or an NVRAM
+    entry, is unchanged. A Debian install (`EFI/debian` alone, or with
+    `EFI/BOOT`, or beside another system's different GRUB) still gets
+    `debian`. Tests: the scenarios `sparky_no_nvram` (no longer ignored),
+    `sparky_no_nvram_no_distributor` and `sparky_no_nvram_debian_only`
+    (`holt/src/scenarios/sparky.rs`), and the unit test
+    `bootloader_id_of_several_esp_dirs`
+    (`holt/src/load/commands/tests.rs`). It changes restore output for a
+    source with no NVRAM entry and several ESP directories holding its
+    loader, so it still wants an fsmeta/judge comparison with the rest of
+    this branch.
 - **testvm/janitor-rules.tsv**: the rehearsal's WORK_DIRs and the NVMe image
   under DISK_DIR.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

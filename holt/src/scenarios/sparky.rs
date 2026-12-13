@@ -431,22 +431,11 @@ fn sparky_unsigned_grub() {
     boot_steps(&plan_text_of(b.stage(Stage::Boot)), "grubx64.efi");
 }
 
-/// No NVRAM entry on the layout's disks (the source booted through the
-/// fallback EFI/boot/bootx64.efi, or its NVRAM was cleared): bootloader_id()
-/// has only its ESP scan to go by.  KNOWN GAP, not fixed
-/// (docs/design/sparky.md, "Awaiting the user", "Open items"): the dump
-/// lists the ESP's files in Sys::list's case-sensitive order (EFI/boot,
-/// EFI/debian, EFI/sparky), the scan takes the first dir holding the GRUB
-/// or shim image, EFI/debian (securebootfix's copy), and load plans
-/// `grub-install
-/// --bootloader-id=debian --no-nvram` and the fallback's copy from
-/// EFI/debian/grubx64.efi: securebootfix's EFI/debian rewritten, EFI/sparky
-/// left as restored (no NVRAM entry is made: the source had none).  This
-/// test asserts what is wanted (Sparky, as GRUB_DISTRIBUTOR says); it is
-/// ignored until the user approves a fix.
-#[test]
-#[ignore = "known gap awaiting the user's approval: with no NVRAM entry, load plans grub-install --bootloader-id=debian (docs/design/sparky.md, open items)"]
-fn sparky_no_nvram() {
+/// SPARKY's tree with no NVRAM entry on the layout's disks (the source
+/// booted through the fallback EFI/boot/bootx64.efi, or its NVRAM was
+/// cleared), dumped and planned: the boot stage's text.  EDIT changes the
+/// tree first.
+fn no_nvram_boot(edit: impl FnOnce(&Tree)) -> String {
     let t = tree(true);
     for n in ["Boot0001", "BootOrder", "BootCurrent"] {
         std::fs::remove_file(t.p(&format!(
@@ -455,13 +444,69 @@ fn sparky_no_nvram() {
         )))
         .unwrap();
     }
+    edit(&t);
     let v = run(&t, true, FakeRunner::default());
     assert_eq!(s(&v, &["os", "id"]), "sparky");
     let b = plan(&v, &[]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = plan_text_of(b.stage(Stage::Boot));
+    plan_text_of(b.stage(Stage::Boot))
+}
+
+/// No NVRAM entry: bootloader_id() has only its ESP scan to go by, which
+/// finds EFI/debian (securebootfix's copy, listed first: Sys::list is
+/// case-sensitive) and EFI/sparky holding the same shim and GRUB.  It
+/// takes the one GRUB_DISTRIBUTOR ('Sparky') names, spelled as that says,
+/// as the NVRAM entry's path would (the fix approved by the user
+/// 2026-12-13, docs/design/sparky.md): grub-install --bootloader-id=Sparky
+/// and the fallback from EFI/Sparky (the restored EFI/sparky, FAT ignoring
+/// case); securebootfix's EFI/debian is left as restored.  No entry is
+/// made: the source had none.
+#[test]
+fn sparky_no_nvram() {
+    let bt = no_nvram_boot(|_| {});
     assert!(
-        bt.contains(INSTALL) && !bt.contains("--bootloader-id=debian"),
+        bt.contains(INSTALL)
+            && bt.contains("cp /mnt/bko-target/boot/efi/EFI/Sparky/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n")
+            && !bt.contains("--bootloader-id=debian")
+            && !bt.contains("EFI/debian")
+            && !bt.contains("efibootmgr --quiet --create"),
+        "{bt}"
+    );
+}
+
+/// The same with GRUB_DISTRIBUTOR as Sparky's image had it before
+/// Calamares's grubcfg (`lsb_release`, not known without running it): the
+/// directory other than EFI/debian that holds the same GRUB, as the ESP
+/// spells it.
+#[test]
+fn sparky_no_nvram_no_distributor() {
+    let bt = no_nvram_boot(|t| {
+        let g = std::fs::read_to_string(t.p("/etc/default/grub")).unwrap();
+        let g = g.replace(
+            "GRUB_DISTRIBUTOR='Sparky'",
+            "GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`",
+        );
+        std::fs::write(t.p("/etc/default/grub"), g).unwrap();
+    });
+    assert!(
+        bt.contains(&INSTALL.replace("=Sparky", "=sparky"))
+            && !bt.contains("--bootloader-id=debian"),
+        "{bt}"
+    );
+}
+
+/// With EFI/debian the only directory holding GRUB (EFI/sparky gone; the
+/// fallback beside it), the scan takes it, whatever GRUB_DISTRIBUTOR says:
+/// one candidate is not a choice.
+#[test]
+fn sparky_no_nvram_debian_only() {
+    let bt = no_nvram_boot(|t| {
+        std::fs::remove_dir_all(t.p("/boot/efi/EFI/sparky")).unwrap();
+    });
+    assert!(
+        bt.contains(&INSTALL.replace("=Sparky", "=debian"))
+            && !bt.contains("EFI/Sparky")
+            && !bt.contains("EFI/sparky"),
         "{bt}"
     );
 }

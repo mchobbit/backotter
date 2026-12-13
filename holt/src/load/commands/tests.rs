@@ -1585,6 +1585,74 @@ fn bootloader_id_comes_from_the_layouts_own_disks() {
     );
 }
 
+/// No NVRAM entry on the layout's disks and several ESP directories
+/// holding the loader (docs/design/sparky.md): the one GRUB_DISTRIBUTOR
+/// names when it is a plain word, spelled as it says; else one other than
+/// "debian" that holds the same image (esp_inventory's same_as); else the
+/// first, as before.  One directory is taken whatever GRUB_DISTRIBUTOR says.
+#[test]
+fn bootloader_id_of_several_esp_dirs() {
+    let id_of = |distributor: Option<&str>, files: &str| {
+        let dg = distributor
+            .map(|d| format!(r#", "default_grub": {{"GRUB_DISTRIBUTOR": "{d}"}}"#))
+            .unwrap_or_default();
+        let j = sample::bios_mbr()
+            .replace(
+                r#""firmware": {"mode": "bios"}"#,
+                r#""firmware": {"mode": "uefi"}"#,
+            )
+            .replace(r#""firmware": "bios""#, r#""firmware": "uefi""#)
+            .replace(
+                r#""efi": null,"#,
+                &format!(r#""efi": {{"entries": []}}, "esps": [{{"contents": {{"files": [{files}]}}}}],"#),
+            )
+            .replace(
+                r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#,
+                &format!(r#""grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}{dg}}}"#),
+            );
+        let t = text(built_from(&j, &[]).stage(Stage::Boot));
+        let at = t.find("--bootloader-id=").expect(&t) + "--bootloader-id=".len();
+        t[at..].split_whitespace().next().unwrap().to_string()
+    };
+    let lsb = Some("`lsb_release -i -s 2> /dev/null || echo Debian`");
+    // SparkyLinux: securebootfix's EFI/debian a copy of EFI/sparky, listed
+    // first (Sys::list is case-sensitive), the fallback a copy of GRUB.
+    let sparky = r#"{"path": "EFI/boot/bootx64.efi", "same_as": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/sparky/shimx64.efi"},
+        {"path": "EFI/sparky/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"},
+        {"path": "EFI/sparky/shimx64.efi", "same_as": "EFI/debian/shimx64.efi"}"#;
+    assert_eq!(id_of(Some("Sparky"), sparky), "Sparky");
+    assert_eq!(id_of(Some("sparky linux"), sparky), "sparky");
+    assert_eq!(id_of(lsb, sparky), "sparky");
+    assert_eq!(id_of(None, sparky), "sparky");
+    // A Debian install: EFI/debian alone, or with the fallback copy.
+    let debian = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/shimx64.efi"}"#;
+    assert_eq!(id_of(lsb, debian), "debian");
+    assert_eq!(id_of(Some("Sparky"), debian), "debian");
+    let debian_boot = r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/debian/grubx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}"#;
+    assert_eq!(id_of(lsb, debian_boot), "debian");
+    // Beside another system's different GRUB, EFI/debian stays the pick
+    // (it comes first), unless GRUB_DISTRIBUTOR names the other.
+    let two = r#"{"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/other/grubx64.efi"}"#;
+    assert_eq!(id_of(lsb, two), "debian");
+    assert_eq!(id_of(None, two), "debian");
+    assert_eq!(id_of(Some("Other"), two), "Other");
+    // Two non-Debian directories, nothing to choose by: the first.
+    let neither = r#"{"path": "EFI/one/grubx64.efi"}, {"path": "EFI/two/grubx64.efi", "same_as": "EFI/one/grubx64.efi"}"#;
+    assert_eq!(id_of(Some("Debian"), neither), "one");
+    // A distributor computed by the shell is not guessed at.
+    assert_eq!(
+        id_of(
+            Some("$(sed 's, release .*$,,g' /etc/system-release)"),
+            neither
+        ),
+        "one"
+    );
+}
+
 #[test]
 fn systemd_boot_through_shim_keeps_the_esp() {
     let boot = |via_shim: bool| {

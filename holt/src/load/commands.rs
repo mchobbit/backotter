@@ -9945,7 +9945,9 @@ impl Builder<'_> {
     /// and can list other disks' loaders and long-gone systems'.  The entry
     /// that booted comes first, then `BootOrder`, then the rest; with none of
     /// those, what's on the ESPs, GRUB's own (`grub_esp`, the one
-    /// --efi-directory names) first.
+    /// --efi-directory names) first: the directory holding the shim or GRUB
+    /// image; of several, the one GRUB_DISTRIBUTOR names, else one other
+    /// than "debian" holding the same image, else the first.
     fn bootloader_id(&self) -> String {
         let dir_of = |f: &str| {
             let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
@@ -10009,22 +10011,99 @@ impl Builder<'_> {
                 .filter(|&(i, _)| i != first)
                 .map(|(_, e)| e),
         );
+        // The directories holding the shim or GRUB image, in the dump's
+        // order, each with those files: on the first ESP that has any.
+        let mut found: Vec<(String, Vec<&Value>)> = Vec::new();
         for esp in ordered {
             let files = esp
                 .at(&["contents", "files"])
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten();
-            for path in files.filter_map(|f| f.get("path").and_then(Value::as_str)) {
+            for f in files {
+                let Some(path) = f.get("path").and_then(Value::as_str) else {
+                    continue;
+                };
                 let low = path.to_ascii_lowercase();
-                if low.ends_with(&shim) || low.ends_with(&grub) {
-                    if let Some(id) = dir_of(path) {
-                        return id;
+                if !(low.ends_with(&shim) || low.ends_with(&grub)) {
+                    continue;
+                }
+                if let Some(id) = dir_of(path) {
+                    match found.iter_mut().find(|(d, _)| *d == id) {
+                        Some((_, fs)) => fs.push(f),
+                        None => found.push((id, vec![f])),
                     }
                 }
             }
+            if !found.is_empty() {
+                break;
+            }
         }
-        "debian".into()
+        let Some((only, _)) = found.first() else {
+            return "debian".into();
+        };
+        if found.len() == 1 {
+            return only.clone();
+        }
+        // Several (SparkyLinux: Calamares's EFI/sparky, and securebootfix's
+        // copy of it in EFI/debian, because Debian's signed GRUB reads
+        // EFI/debian/grub.cfg; the dump lists EFI/debian first, Sys::list
+        // being case-sensitive).  The one GRUB_DISTRIBUTOR names, when it is
+        // a plain word (Debian's own is `lsb_release ...`, Fedora's and
+        // Qubes's "$(sed ...)": not known without running them):
+        // grub-install's default bootloader id is its first word,
+        // lower-cased, and Calamares passes its branding name, which its
+        // grubcfg module also writes as GRUB_DISTRIBUTOR, as
+        // --bootloader-id.  Spelled as GRUB_DISTRIBUTOR spells it, not as
+        // the directory: Sparky's EFI/sparky was made by grubefiinstall's
+        // mkdir before grub-install --bootloader-id=Sparky reused it (FAT
+        // ignores case), its NVRAM entry says \EFI\Sparky\ and the entry
+        // path above returns "Sparky"; on the ESP both spellings are the
+        // same directory.
+        let distributor = self
+            .layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .filter(|d| !d.contains(['$', '`']))
+            .and_then(|d| d.split_whitespace().next())
+            .map(str::to_string);
+        if let Some(d) = distributor {
+            if found.iter().any(|(id, _)| id.eq_ignore_ascii_case(&d)) {
+                return d;
+            }
+        }
+        // Else not "debian" when another directory holds the same image
+        // (a copy of the installer's, as securebootfix's is): a Debian
+        // install's EFI/debian, alone or beside another system's
+        // different GRUB, stays the pick.  Same: one names the other
+        // (esp_inventory's same_as), or both name the same third file.
+        let base = |f: &Value| {
+            s(f, "path").map(|p| {
+                p.rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            })
+        };
+        let same = |a: &Value, b: &Value| {
+            let (pa, pb) = (s(a, "path"), s(b, "path"));
+            let (sa, sb) = (s(a, "same_as"), s(b, "same_as"));
+            base(a) == base(b)
+                && pa.is_some()
+                && pb.is_some()
+                && (sa == pb || sb == pa || (sa.is_some() && sa == sb))
+        };
+        if let Some((_, deb)) = found
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case("debian"))
+        {
+            if let Some((id, _)) = found.iter().find(|(id, fs)| {
+                !id.eq_ignore_ascii_case("debian")
+                    && fs.iter().any(|f| deb.iter().any(|g| same(f, g)))
+            }) {
+                return id.clone();
+            }
+        }
+        only.clone()
     }
 
     /// The source's boot entries on the restored disks, created in reverse

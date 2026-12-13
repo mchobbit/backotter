@@ -4471,6 +4471,31 @@ fn gentoo_generator_without_installkernel() {
     assert_eq!(ev[0], "/etc/kernel/install.conf says initrd_generator=ugrd");
 }
 
+/// GF1 (g): genkernel 3's leftovers in /boot (kernel-genkernel-ARCH-K,
+/// initramfs-genkernel-ARCH-K, System.map-genkernel-ARCH-K) aren't a
+/// kernel named genkernel-ARCH-K: the kernels and the plan are as without
+/// them.
+#[test]
+fn gentoo_genkernel_leftovers_are_no_kernel() {
+    let k = GENTOO_KV;
+    let (v, b) = gentoo_plan(|t| {
+        for f in ["kernel", "initramfs", "System.map"] {
+            t.file(&format!("/boot/{f}-genkernel-x86_64-6.6.13-gentoo"), "g");
+        }
+    });
+    let kernels: Vec<&str> = arr(&v, &["boot", "kernels", "installed"])
+        .iter()
+        .map(|x| s(x, &["version"]))
+        .collect();
+    assert_eq!(kernels, vec![k]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("genkernel")),
+        "{:?}",
+        b.notes
+    );
+}
+
 /// GF1 (f), D4: what Gentoo's support leaves out is said at plan time.
 /// The dump's boot.gentoo has the packages' CHOST and whether /usr is
 /// split; load refuses split-usr and a ZFS root, and notes a musl CHOST as

@@ -774,6 +774,11 @@ pub(crate) fn kernels_json(sys: &Sys, running: Option<&str>) -> Value {
     // replaced as initrd-V.img.old.
     let mut old_copies: Vec<&str> = Vec::new();
     for f in &files {
+        // Gentoo genkernel 3's leftovers (kernel-genkernel-ARCH-K, its
+        // initramfs and System.map): not a kernel named genkernel-ARCH-K.
+        if f.split_once('-').is_some_and(|(_, v)| v.starts_with("genkernel-")) {
+            continue;
+        }
         if (f.ends_with(".old")
             && [
                 "vmlinuz-",

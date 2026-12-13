@@ -839,7 +839,8 @@ class GentooShRun(unittest.TestCase):
         self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptdata.key"], "r4nd0m")
-        self.assertIn("cryptsetup -q luksFormat --type luks2 --key-file @T/root/etc/cryptsetup-keys.d/cryptdata.key /dev/vda3\n"
+        self.assertIn("cryptsetup -q luksFormat --type luks2 --key-file - /dev/vda3\n"
+                      "cryptsetup luksAddKey --key-file - /dev/vda3 @T/root/etc/cryptsetup-keys.d/cryptdata.key\n"
                       "cryptsetup open --key-file @T/root/etc/cryptsetup-keys.d/cryptdata.key /dev/vda3 cryptdata\n"
                       "mkfs.ext4 -q -F /dev/mapper/cryptdata\n"
                       "mount -t ext4 --mkdir /dev/mapper/cryptdata @T/root/srv/data\n", log)

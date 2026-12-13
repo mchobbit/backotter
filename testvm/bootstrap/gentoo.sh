@@ -68,7 +68,8 @@
 # on GRUB's command line; the lvm service in boot.  And a second LUKS2
 # (common.sh's DATA_PART), ext4 at /srv/data, that OpenRC's dmcrypt
 # service (in boot) opens as cryptdata from /etc/conf.d/dmcrypt with a
-# key file on / (/etc/cryptsetup-keys.d/cryptdata.key, 64 random bytes).
+# key file on / (/etc/cryptsetup-keys.d/cryptdata.key, 64 random bytes;
+# LUKS_KEY opens it too, as a passphrase would).
 # LAYOUT efi-luks-btrfs (gentoo-ugrd, GF7 and D6): OpenRC, LUKS2 holding
 # btrfs @ (/) and @home (/home), /boot ext4 and the ESP at /efi as
 # gentoo-luks's, a swap partition; installkernel[ugrd,grub], so ugrd, not
@@ -202,12 +203,15 @@ systemd) [[ -x $ROOT_MNT/usr/lib/systemd/systemd ]] || { echo "the stage3 has no
 *) echo "GENTOO_INIT=$GENTOO_INIT: openrc or systemd"; false ;;
 esac
 cp -L /etc/resolv.conf "$ROOT_MNT/etc/resolv.conf"
-# gentoo-luks's second LUKS2: its key file on / (root's only, as
-# cryptroot's), then ext4 in it at /srv/data.  common.sh's finish closes it.
+# gentoo-luks's second LUKS2: LUKS_KEY (the passphrase a person would
+# type, and BackShot1's drive key) in one slot, a key file of its own on /
+# (64 random bytes, root's only, as cryptroot's) in another, which dmcrypt
+# opens it with; then ext4 in it at /srv/data.  common.sh's finish closes it.
 if [[ -n ${DATA_PART:-} ]]; then
     install -d -m 700 "$ROOT_MNT/etc/cryptsetup-keys.d"
     (umask 0377; head -c 64 /dev/urandom >"$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key")
-    cryptsetup -q luksFormat --type luks2 --key-file "$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key" "$DATA_PART"
+    printf '%s' "$LUKS_KEY" | cryptsetup -q luksFormat --type luks2 --key-file - "$DATA_PART"
+    printf '%s' "$LUKS_KEY" | cryptsetup luksAddKey --key-file - "$DATA_PART" "$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key"
     cryptsetup open --key-file "$ROOT_MNT/etc/cryptsetup-keys.d/cryptdata.key" "$DATA_PART" cryptdata
     mkfs.ext4 -q -F /dev/mapper/cryptdata
     mount -t ext4 --mkdir /dev/mapper/cryptdata "$ROOT_MNT/srv/data"

@@ -18,8 +18,9 @@
 # zimaos-bootstrap.sh).  Everything is written in WORK_DIR: the stick
 # (stick-key.qcow2 over TEST_IMG, holding only stick/add-ssh-key.sh's fresh
 # key, and stick.qcow2 over that for the boot's writes), a 32 GiB NVMe disk
-# (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 12 GiB XFS partition
-# labelled mybig512, as the Thinkpad's), OVMF's variables, keys, screendumps.
+# (serial BKOZIMATEST), a fake mybig512 (USB, GPT, one 40 GiB XFS partition
+# labelled mybig512, as the Thinkpad's, in a sparse file), OVMF's variables,
+# keys, screendumps.
 # Every qcow2 and the fake mybig512 are attached with discard=unmap and
 # detect-zeroes=unmap: zeroes written (the zeroing of p4-p6, mkfs's and
 # ext4's inode tables, the installer's images) allocate nothing and read
@@ -113,6 +114,7 @@ SYSTEM1=a3ec664e-32ce-4665-95ea-7ae90ce9aa20    # casaos-system1's: the decoy's
 # 6144M, sgdisk -a 2048): the old disk's stale ext4 goes there.
 STALE_MIB=(6297 6321 12465)
 BIG=mybig512                   # bs1.conf's BACKUP_LABEL, as the Thinkpad's (thinkpad.conf)
+BIG_GIB=40                     # its XFS partition's size (below; zimaos-restore-qemu.sh's too)
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/zimaos
 KD=$B/backshot1/keys
@@ -187,13 +189,19 @@ INTERNAL=$D/internal.qcow2
 rm -f "$INTERNAL"
 qemu-img create -q -f qcow2 "$INTERNAL" "$SIZE"
 cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"
-# The fake mybig512: GPT, one 12 GiB XFS partition labelled mybig512 at 1
-# MiB, empty until staged over SSH (the rescue boot, below).
+# The fake mybig512: GPT, one BIG_GIB XFS partition labelled mybig512 at 1
+# MiB, empty until staged over SSH (the rescue boot, below).  Sparse: mkfs
+# writes 64 MiB of it (its log; the same at 12 GiB), and the file holds only
+# what the guests write.  40 GiB, as the bs1 phase of zimaos-restore-qemu.sh
+# needs: bs1-zimaos backup asks for p1-p7 at their full size twice (2 x
+# 12568 MiB: p3 and p5 are 6 GiB slots, p5 all zeros here) and p8's in use
+# (~2.9 GiB), ~28 GiB free, which a 12 GiB drive hadn't (rehearsal 3,
+# 2026-12-13), though what lands is ~4 GiB (holes, zero chunks deduplicated).
 rm -f "$W/$BIG.raw" "$W/$BIG.part"
-truncate -s 12G "$W/$BIG.part"
+truncate -s "${BIG_GIB}G" "$W/$BIG.part"
 mkfs.xfs -q -L "$BIG" "$W/$BIG.part"
-truncate -s 12290M "$W/$BIG.raw"
-sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=25165824,type=L"
+truncate -s "$((BIG_GIB * 1024 + 2))M" "$W/$BIG.raw"
+sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=$((BIG_GIB * 2097152)),type=L"
 dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
 rm -f "$W/$BIG.part"
 # The decoy: one partition with casaos-system1's fixed GUID, so the

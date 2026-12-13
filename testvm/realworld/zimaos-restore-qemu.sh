@@ -80,6 +80,22 @@
 # (--reserve 24 10 then).  Before anything is written the run stops (exit
 # 2) when WORK_DIR's filesystem (and DISK_DIR's) has less free than its
 # phases' share; the files a phase replaces count as free.
+# The drive is the bootstrap's sparse 40 GiB (BIG_GIB): bs1-zimaos backup
+# asks for p1-p7 at their full size twice (staged, then in the repository:
+# 2 x 12568 MiB, as p5 could hold anything on a real disk) and p8's in use
+# (~2.9 GiB): ~28 GiB free, which the A100's 512 GB mybig512 has and a 12
+# GiB one hadn't (rehearsal 3).  What lands is what isn't zero: the stage
+# sparse (4 KiB holes; p5 is all zeros here, p3 6 GiB around its squashfs),
+# the repository deduplicated (rehearsal 3, the offline phase: the stage 2.2G
+# by du, the repository 1.8G), so the drive's file grows by ~4 GiB a backup,
+# never toward its 40.  With bs1 in PHASES, a smaller drive (an earlier
+# bootstrap's: run that phase again) stops the run (exit 2) before the
+# phases after the bootstrap boot anything.  Measured there (cinqcent), after
+# bootstrap and offline: internal.qcow2 2.0 GiB, the drive 5.4, target.qcow2
+# ~2.1 (deleted by bs1); so bs1's peak, its stage and repository counted
+# whole (XFS reusing none of offline's freed blocks), the overlay at its
+# 3072: 2.0 + 5.4 + 4.0 + 3.0 + the stick's and the records ~0.9, ~15.3
+# GiB, within --reserve 20 (the estimate above, 18.9, over it).
 #
 # The phases (PHASES, default "bootstrap offline bs1"; live only when named:
 # PHASES="bootstrap offline live bs1", or "live" alone; they run in that
@@ -216,7 +232,7 @@ ZJUDGE=$HERE/zimaos-judge.py      # this rehearsal's judges (not judge.py: a Hol
 OVMF=/usr/share/OVMF
 SERIAL=BKOZIMATEST TSERIAL=BKOZIMARESTORE SIZE=32G
 SYSTEM0=8d3d53e3-6d49-4c38-8349-aff6859e82fd    # casaos-system0's fixed partition GUID
-BIG=mybig512
+BIG=mybig512 BIG_GIB=40            # the bootstrap's fake mybig512: its XFS partition's size (GiB)
 B=/mnt/bs1-backup                 # where the stick has the drive, as the bootstrap's
 ZD=/run/bko-zr/drive              # where ZimaOS has it (its / is a read-only squashfs)
 SUB=backshot1/zimaos-restore      # this rehearsal's directory on the drive
@@ -305,6 +321,10 @@ for f in "$INTERNAL" "$W/vars.fd" "$W/stick-key.qcow2" "$W/$BIG.raw" "$K/id_ed25
 done
 if has bs1; then
     for f in "$K/id_ed25519.pub" "$K/ssh_host_ed25519_key"; do [[ -s $f ]] || die "no $f: run the bootstrap phase first (PHASES)"; done
+    # The header's drive: bs1-zimaos backup asks for ~28 GiB free on it.
+    big=$(stat -c %s "$W/$BIG.raw")
+    ((big >= BIG_GIB << 30)) ||
+        die "the fake $BIG is $((big >> 20)) MiB, and bs1-zimaos backup asks for ~28 GiB free on it (p1-p7 twice at their full size, and p8's in use): run the bootstrap phase again (PHASES), which makes it $BIG_GIB GiB, sparse"
 fi
 # The bootstrap's stick (its key, over TEST_IMG), under an overlay of this run's own.
 [[ $(qemu-img info -U --output=json "$W/stick-key.qcow2" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("full-backing-filename", ""))') == "$IMG" ]] ||

@@ -914,6 +914,76 @@ class Bs1(unittest.TestCase):
         self.assertIn("about 18.9\n# GiB for the default", QTEXT)
         self.assertIn("--reserve 24 10 then", QTEXT)
 
+    def test_drive_holds_what_bs1_zimaos_asks(self):
+        # The bootstrap's fake mybig512: one BIG_GIB XFS partition at 1 MiB in
+        # a sparse file, its GPT's backup header after it; the restore's
+        # BIG_GIB the same.
+        b = BOOTSTRAP.read_text()
+        self.assertIn("BIG_GIB=40 ", b)
+        self.assertIn("BIG=mybig512 BIG_GIB=40 ", QTEXT)
+        self.assertIn('truncate -s "${BIG_GIB}G" "$W/$BIG.part"', b)
+        self.assertIn('truncate -s "$((BIG_GIB * 1024 + 2))M" "$W/$BIG.raw"', b)
+        self.assertIn('<<<"start=2048,size=$((BIG_GIB * 2097152)),type=L"', b)
+        self.assertIn("conv=notrunc,sparse", b)
+        self.assertNotRegex(b, r"truncate -s 12G|12290M|size=25165824")
+        gib = 40
+        part = gib * 2097152
+        self.assertEqual(part * 512, gib << 30)
+        self.assertGreaterEqual((gib * 1024 + 2) * 2048 - (2048 + part), 33)   # the backup GPT
+        # bs1-zimaos backup's ask in rehearsal 3 (cinqcent, 2026-12-13):
+        # p1-p7 twice at their full size, p8's in use; the drive's XFS then
+        # had 12 GiB less 8328 MiB free in use (the seed, offline's
+        # repository, bs1's tools; the log's 64 MiB within it).
+        raw = (128 + 24 + 6144 + 24 + 6144 + 8 + 96)
+        ask = 28045
+        self.assertEqual(ask - 2 * raw, 2909)
+        in_use = 12 * 1024 - 8328
+        self.assertGreater(gib * 1024 - in_use, ask + 4096)        # room to spare, the live phase's too
+        self.assertIn("p1-p7 twice: staged, then in the repository", BS1_ZIMAOS.read_text())
+        # What lands, not the ask, is what the RAM disk holds: bs1's peak
+        # in the header, within --reserve 20.
+        head = QTEXT.split("\nset -euo pipefail\n", 1)[0]
+        self.assertIn("2.0 + 5.4 + 4.0 + 3.0 + the stick's and the records ~0.9, ~15.3\n# GiB, within --reserve 20", head)
+        self.assertLess(2.0 + 5.4 + 4.0 + 3.0 + 0.9, 20)
+
+    def drive_run(self, d, big_bytes):
+        img, holt = Path(d, "test.img"), Path(d, "bko-holt")
+        img.write_text("x")
+        holt.write_text("#!/bin/sh\n")
+        holt.chmod(0o755)
+        w = Path(d, "w")
+        (w / "keys").mkdir(parents=True)
+        for f in ("internal.qcow2", "vars.fd", "stick-key.qcow2", "keys/id_ed25519", "keys/id_ed25519.pub",
+                  "keys/known_hosts", "keys/ssh_host_ed25519_key", "keys/ssh_host_ed25519_key.pub"):
+            (w / f).write_text("x")
+        with open(w / "mybig512.raw", "wb") as f:
+            f.truncate(big_bytes)
+        path = fake_df(d)
+        Path(d, "fakebin", "bsdtar").write_text("#!/bin/sh\n")
+        Path(d, "fakebin", "bsdtar").chmod(0o755)
+        e = {k: v for k, v in os.environ.items() if k not in ("PHASES", "KEEP_DISKS", "DISK_DIR")}
+        e.update(PATH=path, FREE_KIB=str(64 << 20), PHASES="bs1")
+        return subprocess.run([BASH, str(QEMU), str(img), "-", str(holt), str(w)], capture_output=True, text=True, timeout=30, env=e)
+
+    def test_a_small_drive_stops_bs1(self):
+        # An earlier bootstrap's 12 GiB drive: a harness stop before any boot
+        # (the stick's overlay not made yet).
+        with tempfile.TemporaryDirectory() as d:
+            r = self.drive_run(d, 12290 << 20)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("HARNESS: the fake mybig512 is 12290 MiB, and bs1-zimaos backup asks for ~28 GiB free on it", r.stderr)
+            self.assertIn("run the bootstrap phase again (PHASES), which makes it 40 GiB, sparse", r.stderr)
+            self.assertFalse(Path(d, "w", "stick-restore.qcow2").exists())
+        # The bootstrap's 40 GiB (sparse here too): past it, to the stick's check.
+        with tempfile.TemporaryDirectory() as d:
+            r = self.drive_run(d, (40 * 1024 + 2) << 20)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertNotIn("the fake mybig512 is", r.stderr)
+            self.assertIn("isn't over", r.stderr)
+        # Only with bs1 in PHASES.
+        guard = QTEXT[QTEXT.index('if has bs1; then\n    for f in "$K/id_ed25519.pub"'):QTEXT.index('rm -f "$STICK"\n')]
+        self.assertIn("((big >= BIG_GIB << 30))", guard)
+
     def test_target_and_disks(self):
         sec = bs1_section()
         self.assertIn('if [[ ${KEEP_DISKS:-} != 1 && ${#fails[@]} == 0 ]]; then\n            rm -f "$TARGET"', sec)

@@ -450,7 +450,7 @@ The A100 is a Lenovo IdeaCentre A100 all-in-one (F0J6006UFR): Intel N100 (Alder 
 
 A new `testvm/realworld/steamos-bootstrap.sh`, after the committed bootstrap scripts' pattern (`neon-bootstrap.sh`, `pika-bootstrap.sh`, `guix-bootstrap.sh`, `void-zbm-bootstrap.sh`; `testvm/realworld/backshot1/README.md:311, 396, 607`), with its rehearsal `steamos-bootstrap-qemu.sh` as theirs. The drive's `backshot1/steamos/` holds the script and Valve's system image `steamdeck-oobe-system-image-20260707.10-3.8.14.img.zst`, copied from Chopin's `/bkoscratch/rebuild-inputs/steamos3/` with its pinned SHA-256. Nothing outside `backshot1/` on mybig512 is touched. Run on the stick, detached:
 
-    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It runs only our own code and the stick's tools. No SteamOS program runs on the stick.
 

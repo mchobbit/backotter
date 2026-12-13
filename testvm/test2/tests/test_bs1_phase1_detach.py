@@ -80,13 +80,18 @@ class Phase1Detach(unittest.TestCase):
         # The detached phase 1: says its run, exits SELF_RC.
         exe(self.t / "self", '#!/bin/bash\necho "args: $#"\necho "UNLOCK=none"\necho "RUN=gentoo-2.18-20261213-101010"\nexit "${SELF_RC:-0}"\n')
         self.dir = self.t / "run/backotter"
-        (self.t / "systemd").mkdir()
 
-    def detach(self, ostype="linux-gnu", systemd=True, **env):
+    def detach(self, ostype="linux-gnu", systemd=True, exe1=None, **env):
+        p1 = self.t / "proc1"
+        p1.mkdir(exist_ok=True)
+        (p1 / "comm").write_text("init\n" if exe1 or not systemd else "systemd\n")
+        (p1 / "exe").unlink(missing_ok=True)
+        (p1 / "exe").symlink_to(exe1 or "/usr/sbin/init")
         script = "\n".join([
             'is_puppy() { [[ -n ${FAKE_PUPPY:-} ]]; }',
             'is_easyos() { [[ -n ${FAKE_EASYOS:-} ]]; }',
-            f'SYSTEMD_RUN_DIR="{self.t / ("systemd" if systemd else "nosystemd")}"',
+            f'PID1="{self.t}/proc1"',
+            functions(BS1 / "bs1-common", "pid1_name"),
             functions(BS1 / "bs1-backup", "phase1_detach"),
             f'OSTYPE={ostype}',
             f'phase1_detach "{self.dir}" "{self.t / "self"}"',
@@ -112,6 +117,21 @@ class Phase1Detach(unittest.TestCase):
         words = (self.t / "systemd-run.log").read_text()
         self.assertRegex(words, r"^--scope --quiet --unit=bs1-phase1-\d{14} ")
         self.assertIn(" setsid -f ", f" {words}")
+
+    def test_pid_1_by_its_executable(self):
+        """KaOS: PID 1 is init, a link to dinit, whose rcboot.sh makes
+        /run/systemd/system, with systemd-run there."""
+        for exe1, scope in (("/usr/bin/dinit", False), ("/usr/bin/dinit (deleted)", False), ("/usr/lib/systemd/systemd", True)):
+            with self.subTest(exe1=exe1):
+                (self.t / "systemd-run.log").unlink(missing_ok=True)
+                r = self.detach(exe1=exe1)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(wait_for(self.dir / "phase1.exit"), "0")
+                self.assertEqual((self.t / "systemd-run.log").exists(), scope)
+        # The directory says nothing: nothing in BackShot1 asks for it.
+        for f in sorted(BS1.glob("bs1-*")):
+            code = [ln for ln in f.read_text().splitlines() if not ln.lstrip().startswith("#")]
+            self.assertFalse([ln for ln in code if "/run/systemd/system" in ln], f.name)
 
     def test_without_systemd_setsid_alone(self):
         r = self.detach(systemd=False)
@@ -201,7 +221,7 @@ class Controller(unittest.TestCase):
         exe(self.t / "bin/ssh", SSH)
         exe(self.t / "bin/sleep", "#!/bin/sh\nexit 0\n")
         self.conf = self.t / "c.conf"
-        self.conf.write_text("SOURCE_HOST=thinkpad\nINTERNAL_SERIAL=S7XMNF0Y787118\nBACKUP_LABEL=bs1test\n")
+        self.conf.write_text("SOURCE_HOST=a100\nINTERNAL_SERIAL=S7XMNF0Y787118\nBACKUP_LABEL=bs1test\n")
         (self.t / "exit").write_text("0\n")
         (self.t / "tail").write_text("12:00:00 PHASE 1 OK: /mnt/bs1-backup/backshot1/runs/gentoo-2.18-20261213-101010\n"
                                      "UNLOCK=none\nRUN=gentoo-2.18-20261213-101010\n")
@@ -225,7 +245,7 @@ class Controller(unittest.TestCase):
 
     def test_detach_passes_on_the_exit_status(self):
         (self.t / "exit").write_text("1\n")
-        (self.t / "tail").write_text("12:00:00 STOPPED during \"preflight\": this is x, not thinkpad\n")
+        (self.t / "tail").write_text("12:00:00 STOPPED during \"preflight\": this is x, not a100\n")
         r, _ = self.backshot1("phase1", "--detach")
         self.assertEqual(r.returncode, 1)
         self.assertIn("STOPPED during", r.stdout)
@@ -252,8 +272,10 @@ class Controller(unittest.TestCase):
     def test_foreground_unchanged(self):
         r, log = self.backshot1("phase1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(log), 1)
-        self.assertTrue(log[0].endswith('exec bash "$d/backshot1/bs1-backup"'), log[0])
+        # machine_check, then phase 1.
+        self.assertEqual(len(log), 2)
+        self.assertTrue(log[0].endswith("|| exit 96"), log[0])
+        self.assertTrue(log[1].endswith('exec bash "$d/backshot1/bs1-backup"'), log[1])
 
     def test_cycle_phase1_backs_up_then_reads_that_run(self):
         """cycle --phase1: phase1 --detach first, and the new run is the one

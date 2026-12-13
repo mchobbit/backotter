@@ -55,14 +55,14 @@ drive. Boot the stick by F12. At the end swap back and F12 the Linux stick.
 - **User:** a drive of 128 GB or more (Q1, and its label). After seeing its
   serial, size and model, say yes to formatting that serial.
 - **Claude:** fill `LANE_SERIAL`, `STICK_SERIAL` and `NEVER_PARTUUIDS` in
-  `testvm/realworld/backshot1/thinkpad-bsd.conf` (all empty today; take
+  `testvm/realworld/backshot1/a100-bsd.conf` (all empty today; take
   mybig512's GUIDs from its current rescue-disk layout, and note FreeBSD's
   ident for it may differ from the Linux serial). Then
   `format-lane SERIAL` (shows only), `format-lane SERIAL --yes`,
   `stage --rescue TOOLS_DIR`, a multi-GB write and read-back by SHA-256.
 - `TOOLS_DIR` (FreeBSD bash and python3, pkgbase media, bko-holt,
   rustic-bko) has to be prepared; no saved copy was found.
-- All commands run with `BS1_CONF=thinkpad-bsd.conf`.
+- All commands run with `--on a100-bsd` (`BS1_CONF=a100-bsd.conf`).
 
 ## F10: goal 1
 

@@ -79,7 +79,7 @@ Allowed without asking:
 
 Only when the user says so: `git push` of main or the forks, promoting
 holt-bin or bko-bin, rebuilding rescue images, `vm-store push` to Bigfoot,
-any BackShot1/BackShot2/bs2/bs2all run, anything on the Thinkpad or other
+any BackShot1/BackShot2/bs2/bs2all run, anything on the A100 or other
 physical testbeds.
 
 ## Never

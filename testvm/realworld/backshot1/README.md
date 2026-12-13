@@ -3,13 +3,10 @@
 A bare-metal backup and restore of a real laptop, driven over SSH by a Claude
 session.  The person's only jobs are booting the rescue stick and clicking Done.
 
-The machine is named in `thinkpad.conf`: "the Thinkpad", on its one NVMe disk,
-backing up to a USB drive labelled `mybig512`.  Everything acts on the disk with
-that serial number, never on a `/dev` name.  Since 2026-11-17 "the Thinkpad"
-is a Lenovo A100 (F0J6006UFR) with a Samsung PM9C1a 512 GB (serial
-`S7XMNF0Y787118`), still named `thinkpad`, on its onboard Ethernet
-(`1c:83:41:e8:f7:38`); the runs before that were on a ThinkPad X13 with a
-Micron 256 GB (`214532A60C34`).
+The machine is one of three testbeds, named in each command ("Testbeds"
+below), on its one internal disk, backing up to a drive named by its label
+(`mybig512`, below, is the one the A100 had until 2026-12-13).  Everything acts on the disk with the conf's serial number, never on
+a `/dev` name.
 
 It handles any Linux `bko-holt` supports, on any stack of partitions, LUKS, LVM,
 md, btrfs and ZFS on that disk, booted by UEFI or BIOS (an ostree system such as
@@ -29,6 +26,189 @@ Unlike `bko-realworld-1a`, which does everything from the stick, the backup is
 of the running system.  ext4 has no snapshots, so files that change meanwhile are
 caught at different moments; `bs1-manifest` tells those from real differences.
 
+## Testbeds
+
+| conf | machine | internal disk | onboard MAC | backup drive | cleared for wiping |
+|---|---|---|---|---|---|
+| `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
+| `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
+| `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
+| `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
+
+`backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
+environment is the same.  **There is no default**: with neither, every step
+refuses, so a forgotten name can't wipe the wrong machine.  Each step that
+changes something, or takes the lock, first prints the testbed's name and its
+disk's serial.  Two USB Ethernet adapters move between the machines, so the
+driver looks for those MACs on each.
+
+**g3 can't finish a run yet** (tested 2026-12-13): with its stick plugged in,
+its firmware ignores BootNext and puts the USB entries back in front of a
+`BootOrder` written from Linux.  So it always starts the stick, and after a
+restore `reboot` would end there, not in the restored system.  The internal
+disk has to come before USB in its BIOS setup; then test that BootNext still
+reaches the stick.  The X13 takes BootNext (its stick, the same day).
+
+**The X13's stick goes in one of its own USB ports, not a hub**: on a hub it
+dropped off the bus for 10 s (2026-12-13) and took the live system's root with
+it.  Its Ethernet is always a USB adapter: it has no usable socket, so its
+onboard MAC never answers.
+
+The first whole run on these confs, and through the REST server, passed on the
+X13 on 2026-12-13: KaOS, attended, `kaos-20261213-162117` (docs/design/kaos.md).
+
+### Asking for a run
+
+"Run BackShot1 on x13" (or a100, or g3) is `--on x13` (user, 2026-12-13).
+A request that names no testbed is answered by asking which one, never by a
+default.  g3 is the former farm host choubox, out of the farm since
+2026-12-13, its data saved on Bigfoot.  "Cleared for wiping" isn't a request:
+no testbed is run on until the user asks for a run there.
+
+It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
+and XFS root".  The session checks holt/README.md's list of supported systems,
+then takes the first of:
+
+1. an existing backup with that layout (docs/design/bs1-all.md's table),
+   restored onto the testbed, the run starting from there.  **Untested** for
+   mybig512's old runs over the network: their repositories are being copied
+   to Bigfoot's share, for now outside the REST server's tree.  A backup
+   taken on another testbed: "A backup from another testbed", below;
+2. a `testvm/realworld/*-bootstrap.sh` that installs that layout ("Putting a
+   bootstrap on the drive", below);
+3. the user's own install: they install it, boot it, run `bs1-adopt` from the
+   stick's partition 4 and say so (an encrypted one with the testbed's
+   `keys/disk-passphrase`).
+
+Before anything is erased it says in one line what it resolved: testbed,
+system, layout, source.  A clear match goes ahead; a layout that differs from
+the request is asked about; an unsupported system is refused, with a pointer
+to docs/os-branches.md.  No OS named: the system already installed.
+
+### Putting a bootstrap on the drive
+
+`stage` goes through the installed system, and `stage --rescue` is the
+FreeBSD lane's alone.  So on a Linux testbed with no system to keep, the
+bootstrap, its inputs and the keys go onto the drive by hand, from the booted
+stick, and `stage` waits for the installed system's first boot.  For `x13` and
+KaOS, say, on the controller:
+
+    cd testvm/realworld
+    backshot1/backshot1 --on x13 find-rescue        # prints RESCUE=ADDRESS
+    K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1
+    rescue() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts backotter@ADDRESS "$@"; }
+    put() { rescue "sudo sh -c 'umask 077; cat >$B/$2'" <"$1"; }
+    rescue "lsblk -dno NAME,SERIAL"                 # x13.conf's INTERNAL_SERIAL is there
+    rescue "sudo sh -c 'mkdir -p /mnt/bs1-backup; mount -t ext4 LABEL=bs1-x13 /mnt/bs1-backup && mkdir -p $B/kaos && mkdir -p -m 700 $B/keys'"
+    put kaos-bootstrap.sh kaos/kaos-bootstrap.sh
+    put KaOS-2026.11-x86_64.iso kaos/KaOS-2026.11-x86_64.iso
+    put $K/id_ed25519.pub keys/authorized_keys
+    put $K/ssh_host_ed25519_key keys/ssh_host_ed25519_key
+    put $K/ssh_host_ed25519_key.pub keys/ssh_host_ed25519_key.pub
+
+An encrypted layout needs `keys/disk-passphrase` there too, with no final
+newline: `put` it from a file, never in an argument.  If the drive is mounted
+elsewhere already (`findmnt -S LABEL=bs1-x13`), that is `B`'s start.  Then the
+bootstrap runs as root on the stick, as its own header says (it ERASES the
+disk), and after the installed system's first boot: `wait-host`,
+`stage TOOLS_DIR`, `adopt`.  TOOLS_DIR's `bko-holt` and `rustic-bko` are the
+testbed's kind, x86-64, whatever the controller is (Bigfoot is arm64); `stage`
+stops if one doesn't run there.  **Untested** as written.
+
+### A backup from another testbed
+
+It comes up under the name that testbed had.  `thinkpad` (a backup from
+before 2026-12-13) is in both `a100.conf` and `x13.conf`, so the driver finds
+it; `a100`, restored on the X13, it doesn't look for.  Its record is saved
+under the other machine's serial, too.  So, for a run `RUN` of the A100's on
+the X13, step by step and not by `cycle`:
+
+1. copy the record, keeping its modes (it holds the repository's password):
+
+       cd ~/backotter-work/backshot1-runs
+       mkdir -m 700 -p 214532A60C34 && cp -Rp S7XMNF0Y787118/RUN 214532A60C34/
+
+2. `put-run RUN`, `to-stick`, `plan RUN`, `phase2 RUN`, `reboot`, all with
+   `--on x13`;
+3. find the restored system's address (the router's list, or `find-rescue`'s:
+   the MAC is the same), and
+
+       BS1_HOST=ADDRESS backshot1 --on x13 wait-host
+       BS1_HOST=ADDRESS backshot1 --on x13 verify RUN
+
+   The address, not `a100.local`, which is the A100's own if it is up.  The
+   disk's serial is checked there as everywhere, and `verify` wants the name
+   the backup had, so it goes before step 4.  Of an encrypted run it calls the
+   checks that the drive's key opened each volume `n/a`, and says in its
+   RESULT how many: they can't pass here (below);
+4. `BS1_HOST=ADDRESS backshot1 --on x13 adopt` makes it `x13`.  EasyOS and
+   Puppy first need that by hand, as adopt sets no name there and refuses one
+   that isn't the testbed's, as phase 1 does.  On the machine, as root:
+
+       echo x13 >/etc/hostname; echo x13 >/proc/sys/kernel/hostname
+
+`cycle` does only where the one `BS1_HOST` address holds for the system before
+the restore and after it.  An encrypted system looks for the drive it was
+adopted from (`LABEL=bs1-a100`, or `mybig512`), so someone types its
+passphrase until step 4 has moved it to this testbed's.  The same goes for a
+testbed's own runs from `mybig512`, restored with only the new stick there:
+restore such a run by hand, not by `cycle`, which can't see it (a run's record
+says that the drive opened the volumes, not which label it had) and would stop
+at `wait-host`.  **Untested** on the machines.
+
+### How the driver keeps them apart
+
+- **The drive** is partition 4 (ext4) of the machine's own rescue stick:
+  `keys/`, the conf, the tools and `runs/`, which unlocking LUKS at boot and
+  the restore need locally.  The repositories go to Bigfoot's REST server
+  (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
+  `xfs` (the default), and it is mounted as that by name.
+- **Refused**: a conf with `TESTBED_READY=no` or an empty `BACKUP_LABEL`
+  (a machine the user hasn't cleared for wiping; none now), and one with
+  `BACKUP_REPO` beside scripts too old for it (no `bs1-rustic`).
+  `find-rescue` and `wait-host` run all the same.
+- **Which machine** answers is checked by its internal disk's serial before
+  every step that changes it or the drive, or reboots it.  Every testbed and
+  stick presents the one host key, still pinned as `bs1-thinkpad` (a new
+  alias would break every controller's `known_hosts`), so the key can't tell.
+  Another testbed up as `thinkpad` meanwhile is passed over: while this one is
+  on its stick the steps go there, and `wait-host` waits for this one's disk.
+- **State** (`rescue-ip`, `net`) is in `$TMPDIR/backshot1-state-SERIAL`, so
+  two testbeds' never mix; `BS1_STATE` is used as given.
+- **One driver at a time per testbed**: the steps that change something, and
+  `verify` and `check-boot`, take a lock in
+  `~/backotter-work/backshot1-locks/` (`BS1_LOCK_DIR`), which says who has it
+  and goes when that process ends.  It is this controller's alone: the Mac and
+  Bigfoot don't see each other's, so agree on who uses a machine.  A detached
+  `phase1` or restore goes on when its driver dies, without the lock.
+
+**a100 was `thinkpad`** until 2026-12-13 (and until 2026-11-17 "the Thinkpad"
+was the X13; dated records here and in docs/ keep the old name).
+`--on thinkpad.conf` and `thinkpad-bsd.conf` still work, and say so.  The
+machine itself was renamed that day too; its backups from before carry the
+host name `thinkpad`, and restoring one brings the name back, until the next
+`bs1-adopt` (on EasyOS and Puppy adopt sets no name, and takes the old one).
+So a conf's `FORMER_NAMES` are names it may have: the driver tries
+`a100.local`, then `thinkpad.local`, and takes the one with the right disk;
+phase 1 backs the machine up under either; and `verify` wants the name the
+backup had.  Where both the X13 and the A100 are up as `thinkpad`, avahi calls
+one `thinkpad-2.local`: give its address in `BS1_HOST`.
+
+**mybig512's runs.**  Until 2026-12-13 the A100's drive was `mybig512`, XFS,
+with each run's repository on it, and `a100.conf` (so `thinkpad.conf` too) no
+longer means it.  For those runs (`list`, `verify`, `to-stick`, `phase2`,
+`cycle`), plug it in and name a conf of your own, kept outside the repo:
+
+    cd testvm/realworld/backshot1
+    sed -e 's/^BACKUP_LABEL=.*/BACKUP_LABEL=mybig512/' -e 's/^BACKUP_FSTYPE=.*/BACKUP_FSTYPE=xfs/' \
+        -e '/^BACKUP_REPO=/d' a100.conf >~/backotter-work/a100-mybig512.conf
+    ./backshot1 --on ~/backotter-work/a100-mybig512.conf list
+
+`mybig512` is a rescue disk as well, so unplug the A100's own stick
+meanwhile: `to-stick` refuses two.  Install commands in docs/ that read an
+ISO from `/mnt/bs1-backup` need it copied to the new drive first.
+
 ## Before a run
 
 - `bko-holt` must have `dump --only-disk`.
@@ -36,7 +216,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
   needs libarchive's tar (`bsdtar`, Debian's `libarchive-tools`: `stage`'s
   stream; GNU tar lacks its options), `ping` (`iputils-ping`), and `arp`
   (`net-tools`; `find-rescue` adds `/usr/sbin` to PATH for it) or, without it,
-  `ip neigh` (`iproute2`), and mDNS for `thinkpad.local` (avahi, nss-mdns).
+  `ip neigh` (`iproute2`), and mDNS for `a100.local` (avahi, nss-mdns).
 - `make-keys`, once, on the controller, makes BackShot1's own keys in
   `~/.ssh/backshot1`: a login key, and one fixed host key that every install and
   the stick present, pinned under the name `bs1-thinkpad`.  So a reinstall never
@@ -54,9 +234,9 @@ caught at different moments; `bs1-manifest` tells those from real differences.
   `add-ssh-key.sh` on it again (IMG is then the stick's `/dev` name on the
   Mac, unmounted).  Without them the stick boots to its menu with SSH off;
   `to-stick` checks first (below).
-- After each OS install, once, on the Thinkpad, from the backup drive:
+- After each OS install, once, on the testbed, from the backup drive:
 
-      sudo sh /PATH/TO/mybig512/backshot1/bs1-adopt
+      sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt
 
   (`sh`, because Alpine has no bash until this installs it, and as root without
   the `sudo` on systems that have none.)  It sets the hostname, installs the
@@ -95,13 +275,16 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 
 ## The run
 
-    backshot1 stage TOOLS_DIR     scripts and tools onto the backup drive
-    backshot1 phase1              back up; check --read-data; prints RUN=...
+`x13` below stands for the testbed asked for; the text after the examples
+leaves `--on` out of a step's name.
+
+    backshot1 --on x13 stage TOOLS_DIR       scripts and tools onto the backup drive
+    backshot1 --on x13 phase1                back up; check --read-data; prints RUN=...
 
 or, where the SSH connection may drop during phase 1 (a long backup, Wi-Fi,
 a controller that sleeps):
 
-    backshot1 phase1 --detach     the same, apart from the SSH session, polled
+    backshot1 --on x13 phase1 --detach       the same, apart from the SSH session, polled
 
 `phase1 --detach` (GF3, docs/design/gentoo-finish.md) is phase 2's pattern
 on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
@@ -112,9 +295,12 @@ on the installed system: `bs1-backup --detach` starts phase 1 with `setsid
 to `phase1.exit` once it ends.  The controller polls that every 20 s, as
 `phase2` polls `restore.exit`, through dropped connections (it gives up once
 the machine hasn't answered for 10 min, or after `BS1_PHASE1_LIMIT` minutes,
-300; phase 1 then goes on there), then prints the output's last 30 lines,
+300; phase 1 then goes on there, and nobody saves its record here: once it
+has passed, `save-run NAME`, below), then prints the output's last 30 lines,
 `UNLOCK=` and `RUN=` among them, and exits with phase 1's status.  A second
-`--detach` is refused while the first one's pid lives.  It replaces the
+`--detach` is refused while the first one's pid lives.  If the connection
+drops while it is being started, the driver stops and says that it may be
+running, its record unsaved.  Detaching replaces the
 A100's hand-started phase 1s (`systemd-run`, `setsid nohup`), one of which
 failed on its own log written into `/` (Gentoo, below): the output stays in
 `/run`.  Not on Puppy, whose `/run` is in the save layer phase 1 backs up,
@@ -125,8 +311,8 @@ rehearsals (`--detach --ssh-drop`, gentoo-finish.md GF3) haven't run yet.
 The person clicks Done, which authorizes erasing the internal disk.  The stick and
 the backup drive stay plugged in.
 
-    backshot1 to-stick            reboots into the stick, once, by BootNext,
-                                  waits for it (7 min) and runs find-rescue
+    backshot1 --on x13 to-stick              reboots into the stick, once, by BootNext,
+                                             waits for it (7 min) and runs find-rescue
 
 Before it changes any boot variable, `bs1-to-stick` mounts the stick's
 BACKOTTER partition read-only and stops, naming the `add-ssh-key.sh` line
@@ -168,8 +354,8 @@ takes that way where `efibootmgr` is there too.
 
 Before any step that says to unplug the backup drive, run
 
-    backshot1 release-drive       unmounts every mount of the drive on the
-                                  machine, and says SAFE TO PULL, or why not
+    backshot1 --on x13 release-drive         unmounts every mount of the drive on the
+                                             machine, and says SAFE TO PULL, or why not
 
 and pull it only once it says `SAFE TO PULL`.  On 2026-12-07 the drive was
 pulled while phase 1's mount at `/mnt/bs1-backup` was still there, and XFS
@@ -190,8 +376,8 @@ is a rescue disk too, and a stick booted from it (not from RAM) has
 With the drive unplugged (a run from RAM, say), the drive's `bs1-to-stick`
 can't run, so:
 
-    backshot1 to-stick --no-drive reboots into the stick, once, by BootNext,
-                                  as to-stick does, the drive not needed
+    backshot1 --on x13 to-stick --no-drive   reboots into the stick, once, by BootNext,
+                                             as to-stick does, the drive not needed
 
 It copies this checkout's `bs1-to-stick`, `bs1-common`, `bs1-efi`, the conf
 and the controller's two public keys (what `stage` puts in
@@ -203,26 +389,31 @@ of BootOrder, and BootNext.  Then it waits for the stick and runs `find-rescue`,
 `to-stick` does.  Linux only (the FreeBSD lane's guard needs the drive).
 This is what was done by hand on 2026-12-07.
 
-    backshot1 find-rescue         by the laptop's MAC addresses; hostname is backotter
-    backshot1 plan NAME           reads the whole backup, plans; erases nothing
-    backshot1 phase2 NAME         wipes, restores, compares, redoes the boot loader
-    backshot1 reboot              BootNext is the restored system
-    backshot1 wait-host           until `thinkpad.local` answers (10 min); its
-                                  hostname and PRETTY_NAME
+    backshot1 --on x13 find-rescue           by the testbed's MAC addresses; hostname is backotter
+    backshot1 --on x13 plan NAME             reads the whole backup, plans; erases nothing
+    backshot1 --on x13 phase2 NAME           wipes, restores, compares, redoes the boot loader
+    backshot1 --on x13 reboot                BootNext is the restored system
+    backshot1 --on x13 wait-host             until `x13.local` answers (10 min); its
+                                             hostname and PRETTY_NAME
 
-Once `thinkpad.local` answers again:
+Once `x13.local` answers again:
 
-    backshot1 verify NAME         the checks; exit 0 and RESULT say PASS
+    backshot1 --on x13 verify NAME           the checks; exit 0 and RESULT say PASS
+
+A check that can't look is `n/a`, counted in RESULT and not as passed.  So are
+"the boot finished" and "no unit fails" under OpenRC, runit, s6 and sysvinit;
+Slackware, PCLinuxOS, Puppy and EasyOS have the first alone, Shepherd the
+second alone, systemd, dinit and FreeBSD both.
 
 On an ostree system, then the rollback, as below:
 
-    backshot1 check-boot NAME     the deployment this boot started, against the baseline
+    backshot1 --on x13 check-boot NAME       the deployment this boot started, against the baseline
 
 The tree is mounted at `/run/bs1-src` and backed up as `/mnt/bs1-src`
 (`--as-path`), so every snapshot is `latest:/mnt/bs1-src`, older backups' too.
 
 `find-rescue` tries every address the controller's ARP cache has for each of
-the laptop's MACs (two USB Ethernet adapters and the onboard port), since
+the laptop's MACs (the two USB Ethernet adapters and the testbed's onboard port), since
 stale entries for the same MAC stay there, and macOS's `arp` writes
 `00:e0:...` as `0:e0:...` (on Linux, net-tools' `arp -an`, else `ip neigh`).
 Its ping waits 700 ms an address on macOS (`-W 700 -t 1`) and a second on
@@ -256,13 +447,13 @@ is set up:
 
 Then:
 
-    backshot1 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
+    backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
 `verify`, and stops at the first failure.  `--phase1` in place of NAME takes
 a new backup first, with `phase1 --detach`, and the rounds restore that run
 (the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from `thinkpad.conf`, is the authorization that
+disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 the last one), and the restore leaves BootNext on the restored system.  But
@@ -381,11 +572,11 @@ are left out: their files are in the physical root already.
 
 PikaOS 4 boots by rEFInd (files on the ESP, its options in
 `/boot/refind_linux.conf`) with a booster initramfs (docs/design/pikaos.md).
-It goes onto the Thinkpad from the stick, without the GUI:
+It goes onto the A100 from the stick, without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/pika/pika-bootstrap.sh SERIAL \
         /mnt/bs1-backup/iso/pikaos4/PikaOS-Nest-GNOME-4.0-amd64-v3-26.08.20-4.iso \
-        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/pika-bootstrap.sh` and `testvm/pika/install.sh`, copied
 to the drive's `backshot1/pika/`).  It erases the disk with that serial
@@ -410,7 +601,7 @@ command with `--luks` first:
 
     sudo bash /mnt/bs1-backup/backshot1/pika/pika-bootstrap.sh --luks SERIAL \
         /mnt/bs1-backup/iso/pikaos4/PikaOS-Nest-GNOME-4.0-amd64-v3-26.08.20-4.iso \
-        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/pika/install.sh /mnt/bs1-backup/backshot1/keys a100
 
 It is the GTK installer's "Automatic" Btrfs layout with encryption on
 (install.sh's `btrfs-luks`, the `pikaos4-luks` guest's, but with rEFInd's
@@ -443,11 +634,11 @@ mybig512" and "no backup drive mybig512; asking instead".
 
 AnduinOS 2 signs its own GRUB with a MOK made on the machine, behind
 Ubuntu's shim, and keeps Btrfs snapshots with its Disk Snapshots Manager
-(docs/design/anduinos.md).  It goes onto the Thinkpad from the stick,
+(docs/design/anduinos.md).  It goes onto the A100 from the stick,
 without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/anduinos/anduinos-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/iso/anduinos2/AnduinOS-2.0.5-amd64.iso /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/iso/anduinos2/AnduinOS-2.0.5-amd64.iso /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/anduinos-bootstrap.sh` and `testvm/anduinos/plan.py`,
 copied to the drive's `backshot1/anduinos/`).  It erases the disk with that
@@ -469,7 +660,7 @@ Calamares, a GUI.  `neon-bootstrap.sh` does what neon's Calamares does,
 from the stick and without the GUI:
 
     sudo bash /mnt/bs1-backup/backshot1/neon/neon-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/neon/neon-user-desk-20261025-1825.iso /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/neon/neon-user-desk-20261025-1825.iso /mnt/bs1-backup/backshot1/keys a100
 
 (`testvm/realworld/neon-bootstrap.sh`, copied to the drive's
 `backshot1/neon/` beside the ISO, whose sha256 the script pins).  It erases the
@@ -499,7 +690,7 @@ Slackware's setup is a dialog-driven ramdisk with no answer file.
 slackware64-current since 2026-11-22, from one pinned tree:
 
     sudo bash /mnt/bs1-backup/backshot1/slackware/slackware-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/keys thinkpad /mnt/bs1-backup/slackware-cache current-20261121
+        /mnt/bs1-backup/backshot1/keys a100 /mnt/bs1-backup/slackware-cache current-20261121
 
 Leave out the last argument (RELEASE) for 15.0.
 (`testvm/realworld/slackware-bootstrap.sh`; the copy on the backup drive
@@ -649,7 +840,7 @@ same day, about 11 minutes: it booted kernel 7.3.5 by the NVRAM entry, and
 
 ## Guix System from the stick, plain or on LUKS (family G)
 
-Guix System 1.5.0 goes onto the Thinkpad from the stick the way Guix's
+Guix System 1.5.0 goes onto the A100 from the stick the way Guix's
 manual installs from another distro (docs/design/guix.md, "What GX8 found"):
 `testvm/realworld/guix-bootstrap.sh`, which reads Guix's binary tarball and
 the drive's `keys/`.  The drive's `backshot1/guix/` holds the script,
@@ -665,7 +856,7 @@ the address `find-rescue` saved, with the drive mounted at `/mnt/bs1-backup`).
 Without encryption (the layout in the script's header):
 
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh SERIAL \
-        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys a100
 
 With the root on LUKS1 (`--luks`: `guix15-luks`'s layout, the ESP and swap
 plain), in three steps.  The passphrase is typed by the person, never read
@@ -674,7 +865,7 @@ from a file, so the middle step is theirs:
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh --luks prepare SERIAL
     sudo cryptsetup luksFormat --type luks1 ... /dev/nvme0n1p3 && sudo cryptsetup open /dev/nvme0n1p3 cryptroot
     sudo bash /mnt/bs1-backup/backshot1/guix/guix-bootstrap.sh --luks install SERIAL \
-        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/guix/guix-binary-1.5.0.x86_64-linux.tar.xz /mnt/bs1-backup/backshot1/keys a100
 
 `prepare` wipes and partitions the disk and prints the exact `cryptsetup`
 line.  Type the passphrase in `keys/disk-passphrase`, or adopt's LUKS step
@@ -741,9 +932,10 @@ Then `backshot1 to-stick` (it works from Void's live ISO as well: plain
 `reboot`, the live system's efibootmgr), and on the stick, detached, since
 it takes a while (two DKMS builds of zfs, ~1.5 GB of packages):
 
-    sudo bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL thinkpad
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL a100
 
-(or from a copy in the stick's `/tmp`: it finds LABEL=mybig512 and mounts it
+(or from a copy in the stick's `/tmp`: it finds that drive, by default LABEL=mybig512, and mounts it
 at `/mnt/bs1-backup` itself).  It refuses a SERIAL that isn't exactly one
 NVMe disk with a `/dev/disk/by-id/nvme-*_SERIAL` link, or the disk the
 drive is on.  Wait for `/run/bko-void-zbm/exit` (a dropped SSH connection
@@ -763,7 +955,7 @@ environment's initramfs opens the pool with `/etc/zfs/zroot.key`.  Start
 `backshot1 wait-host` once the passphrase is typed (it gives up after
 10 min, and ZFSBootMenu waits for as long as nobody types).  Unplug a Void
 live stick while there: preflight refuses extra USB disks.  Root and `m`
-have no password (`*`): the way in is SSH, and `ssh -t ... root@thinkpad.local
+have no password (`*`): the way in is SSH, and `ssh -t ... root@a100.local
 passwd m` lets LightDM log `m` in.  `hostid` prints `00000000` on musl;
 `/etc/hostid` (` 0c b1 ba 00`) and `spl_hostid` are what ZFS reads.  The
 other boot environment boots from ZFSBootMenu's menu (`/etc/bko-be` names
@@ -827,7 +1019,8 @@ wired network: the tree, the binary packages and the few source builds'
 distfiles are Gentoo's live ones, as the guest's are, since the binhost
 follows the live tree):
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
 drive's or the stick's disk; a stick booted without UEFI or with Secure
@@ -854,7 +1047,7 @@ still leaves the earlier system's entries to the next run to delete.
 in `keys/disk-passphrase`, on the US layout (no keymap is set: on the
 A100's French keyboard, type where the US keys would be).  Then `backshot1
 wait-host`, `adopt` (family S: crypttab's key field the drive's key, a
-dracut drop-in, the initramfs remade), reboot with `mybig512` plugged in
+dracut drop-in, the initramfs remade), reboot with the drive plugged in
 and nothing typed, `unlock` (it must say `drive`), `preflight`, `phase1`
 (it prints `RUN=NAME`) and `cycle NAME 1 --erase-serial S7XMNF0Y787118`.
 Root's password is locked (`*`): the way in is SSH by key.
@@ -930,7 +1123,8 @@ Staged as above, from the Mac's checkout:
 
 Then on the stick:
 
-    sudo bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 thinkpad
+    sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
+        bash /mnt/bs1-backup/backshot1/gentoo/gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 a100
 
 Wait for `/run/bko-gentoo/exit` as above.  Then reboot (the `gentoo`
 entry is first), `backshot1 wait-host`, `stage`, `adopt`, `preflight`,
@@ -1034,7 +1228,7 @@ address `find-rescue` saved), from the Mac's checkout:
 Then on the stick, detached:
 
     sudo bash /mnt/bs1-backup/backshot1/mageia/mageia-bootstrap.sh --luks --detach SERIAL \
-      /mnt/bs1-backup/backshot1/mageia /mnt/bs1-backup/backshot1/keys thinkpad
+      /mnt/bs1-backup/backshot1/mageia /mnt/bs1-backup/backshot1/keys a100
 
 It refuses a SERIAL that isn't exactly one whole disk, a USB disk, the
 stick's or the one INPUTS_DIR or KEYS_DIR is on; a stick booted without
@@ -1115,7 +1309,7 @@ stick, by the same `testvm/pclinuxos/install.sh` as the test guests:
 
     sudo bash /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos-bootstrap.sh --detach SERIAL \
         /mnt/bs1-backup/backshot1/pclinuxos/pclinuxos64-kde-2026.11.iso \
-        /mnt/bs1-backup/backshot1/keys thinkpad
+        /mnt/bs1-backup/backshot1/keys a100
 
 It fetches nothing.  The drive needs, in `backshot1/pclinuxos/`, the script,
 `install.sh`, the ISO (4.0 GiB) and `rpms/` with the pinned openssh-server
@@ -1231,7 +1425,7 @@ initramfs.  So `verify` holds the whole ESP to the baseline's bytes
 to be there, a regular file (`SOLUS_PRESENT`).  It fails if
 the baseline lacks the ESP's loaders, a kernel, an initrd or an entry.  The
 package list is eopkg's database, `/var/lib/eopkg/package/NAME-VER-REL`.
-It goes on the Thinkpad from Solus's own GUI installer (ext4 or F2FS, no LUKS:
+It goes on the A100 from Solus's own GUI installer (ext4 or F2FS, no LUKS:
 `bs1-luks` has no arm for Solus's prebuilt initrd, which nothing on the
 machine rebuilds).
 `bs1-adopt` installs `openssh-server` and `avahi` with `eopkg it` (after
@@ -1328,14 +1522,14 @@ package lists.  No `bs1-qemu.py` rehearsal on `vanilla3` yet.
   root to boot (`bs1-qemu.py` skips it).  `backshot1 cycle` refuses an
   ABRoot run, as an ostree one: that visit needs the console.
 
-What a Thinkpad run still lacks (not built):
+What an A100 run still lacks (not built):
 
 - **An unattended install.**  Vanilla OS installs from its live ISO's GUI
   (vanilla-installer handing a recipe to Albius); there's no
   `vanilla-bootstrap.sh` like PikaOS's or neon's.  `testvm/make-vanilla.sh`
   and `testvm/vanilla/install.sh` run Albius unattended in QEMU only (a
   systemd unit given to the live system as an SMBIOS credential, the
-  installer's own recipe for `/dev/vda`); a Thinkpad version would run
+  installer's own recipe for `/dev/vda`); an A100 version would run
   Albius against the disk with the serial (`/dev/nvme0n1` in the recipe),
   add the controller's key and the fixed host key, enable `ssh.service`, and
   then run `abroot upgrade --force` and reboot once, so both roots are filled
@@ -1377,7 +1571,7 @@ yet, and `steamos-bootstrap-qemu.sh` not yet run.
 `/bkoscratch/rebuild-inputs/steamos3/` (the script pins its SHA-256).  On the
 stick, with Secure Boot off in the firmware (steamcl isn't signed):
 
-    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 thinkpad
+    sudo bash /mnt/bs1-backup/backshot1/steamos/steamos-bootstrap.sh --detach S7XMNF0Y787118 a100
 
 It refuses a serial that isn't exactly one internal disk (or is the drive's
 or the stick's), a stick not booted by UEFI or with Secure Boot on, and an
@@ -1642,15 +1836,14 @@ volumes, and nothing changes for them.
 
 ## Network repository
 
-When the drive is too small for a run's repository (mybig512 is 461 GB;
-a Nobara's 100 GiB `nobara_reserve` of old ciphertext won't compress), or
-the installed system can't write the drive's XFS (ZimaOS, FreeBSD), the
-repository can live on a REST server
-instead: Bigfoot runs restic's `rest-server` at
+A testbed's drive is a partition of its rescue stick, too small for the
+repositories (and even mybig512's 461 GB were tight for a Nobara's 100 GiB
+`nobara_reserve` of old ciphertext, which won't compress), so they live on a
+REST server instead: Bigfoot runs restic's `rest-server` at
 `http://192.168.68.197:8432/` with `--private-repos`, user `bs1` (paths
 under `/bs1/` alone), its data on ZFS at
 `/media/DantePool/backotter-backshots/rest`.  It must not run with
-`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (thinkpad.conf,
+`--append-only`: phase 1's `merge --delete` deletes the snapshots it merges.  In the conf (a100.conf and the other testbeds',
 the drive's bs1.conf):
 
     BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1
@@ -1683,7 +1876,7 @@ is `runs/RUN/repo`).  Unset, everything is as before.
   any other byte.  The preflight's check reads the password inside Python
   and sends it in a header.
 - **The repository's own password** is `runs/RUN/repo-password` on the
-  drive, as before.
+  drive, as before, with a copy on the controller (below).
 - **The drive keeps** everything else: `keys/` (family S, D and Z still
   read the LUKS key from it at boot), the conf, the tools, and
   `runs/RUN/` with the layout, the baseline, the logs and the records.
@@ -1703,6 +1896,41 @@ is `runs/RUN/repo`).  Unset, everything is as before.
 - **bs1-restore**, on the rescue stick (which has the network), checks
   the server has the run's repository before it reads it all again, and
   gives `bko-holt load` `--repo BACKUP_REPO/RUN --archiver bs1-rustic`.
+
+### A run's copy on the controller
+
+`runs/RUN` is on the stick alone, and writing the stick's image anew destroys
+it: the repository on Bigfoot then can't be opened by anyone.  So once
+`phase1` passes (with `--detach` and in `cycle --phase1` too), the driver
+copies `runs/RUN` without its restores to
+`~/backotter-work/backshot1-runs/SERIAL/RUN` (`BS1_RUNS_DIR` in place of
+`backshot1-runs`'s path), directories 0700, files 0600, and checks
+`layout.json` against `PHASE1_OK`, the LUKS headers the layout names, and
+that the baseline's manifest is there.  It holds the repository's password, so
+keep it as you keep a key.  The record is 35 MiB as a rule (77 runs on
+mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
+`baseline/manifest.tsv`, which `verify` needs and a restore doesn't; the rest
+is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
+more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
+never written over: the new one goes beside it.  A run whose repository is on
+the drive isn't copied.
+
+If the copy fails, phase 1 has still passed: it warns, and
+
+    backshot1 --on x13 save-run NAME
+
+does it later, as it does for a run from before this.  `phase2`, and `cycle
+NAME` before its first round, do it for a run that has no copy (phase 1 may
+have ended after its driver), with the same warning, and `list` names the
+network runs with no copy on this controller.  To restore after the
+stick was written anew, with partition 4 made and `stage` done again:
+
+    backshot1 --on x13 put-run NAME
+
+puts the saved run back on the drive, whole or not at all, and refuses if the
+drive has it.  An
+encrypted system's `keys/disk-passphrase` is no part of a run: put it back by
+hand.
 
 ### The server on Bigfoot
 
@@ -1941,7 +2169,12 @@ remakes the initramfs from them, and the restored system unlocks itself too
 initrd the backed-up ESP has, which already has them; on AerynOS the
 backed-up ESP's boot entries carry family B's command line, and its
 `cmdline.d` file comes back with `/etc` for the next `moss boot sync`).  The drive may be
-ext4 or xfs (the Thinkpad's `mybig512` is xfs).
+ext4 or xfs (`mybig512` is xfs; the sticks' partitions are ext4).  Run again
+from a drive with another label, `bs1-adopt` moves the system to that one: its
+own key entry (`/backshot1/keys/disk-passphrase:LABEL=...`) is told by its
+path, whatever the label, and any other key file is the system's own.  An adopt
+(families S, D, E, B, P and R) or a `--luks-off` cut off before the initramfs
+was remade leaves `/etc/backshot1/remake-pending`, and the next one remakes it.
 How depends on what opens the volume:
 
 | Family | Who | How |
@@ -2275,7 +2508,7 @@ to do:
   order: restore it (typed, once more), `backshot1 adopt`, reboot, and take a
   new backup.
 
-The same order holds for BackShot2's runs on the Thinkpad (its tier 3).
+The same order holds for BackShot2's runs on the A100 (its tier 3).
 
 ## What guards the wipe
 
@@ -2350,7 +2583,7 @@ were.  A file that gained the property without having had the flag is not,
 nor is any against a baseline from before the flags were recorded.
 
 Where GRUB's core image names /boot/grub's LV by UUID,
-`(lvmid/VG-UUID/LV-UUID)` (Gentoo with / on LVM, as on the Thinkpad),
+`(lvmid/VG-UUID/LV-UUID)` (Gentoo with / on LVM, as on the A100),
 phase 1 records each EFI binary's embedded ids in the baseline's
 `lvmid.txt`, and `verify` checks that every one is now the restored LV's
 `lvs -o vg_uuid,lv_uuid` (the restore's `lvmid-after.txt`), as HoltTest1's

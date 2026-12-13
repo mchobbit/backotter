@@ -1,5 +1,5 @@
-"""gentoo-bootstrap.sh (testvm/realworld: Gentoo on LUKS on the Thinkpad, the
-Lenovo A100, from the rescue stick) and the GENTOO_METAL path it takes
+"""gentoo-bootstrap.sh (testvm/realworld: Gentoo on LUKS on the
+A100, from the rescue stick) and the GENTOO_METAL path it takes
 through bootstrap/gentoo.sh: its arguments, the disk it takes by serial and
 the others it refuses, the passphrase file's shape, its pins against
 make-bootstrap.sh's and backshot1/README.md's, the guest's build unchanged
@@ -73,13 +73,13 @@ class Arguments(unittest.TestCase):
 
     def test_good_command_lines(self):
         self.accepted("S7XMNF0Y787118")
-        self.accepted("S7XMNF0Y787118", "thinkpad")
-        self.accepted("--detach", "S7XMNF0Y787118", "thinkpad")
+        self.accepted("S7XMNF0Y787118", "a100")
+        self.accepted("--detach", "S7XMNF0Y787118", "a100")
         self.accepted("--inputs", "/mnt/bs1-backup/backshot1/gentoo", "BKOGENTOOTEST", "gentootest")
         self.accepted("BKOGENTOOTEST", "gentootest", env={"BKO_GENTOO_CMDLINE": "console=ttyS0,115200n8 console=tty0"})
         # OpenRC on btrfs (--layout btrfs is --init openrc's own, and its default).
-        self.accepted("--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "thinkpad")
-        self.accepted("--detach", "--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "thinkpad")
+        self.accepted("--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "a100")
+        self.accepted("--detach", "--init", "openrc", "--layout", "btrfs", "S7XMNF0Y787118", "a100")
         self.accepted("--init", "openrc", "S7XMNF0Y787118")
         self.accepted("--init", "systemd", "--layout", "luks-esp", "S7XMNF0Y787118")
         self.accepted("--layout", "luks-esp", "S7XMNF0Y787118")
@@ -110,7 +110,7 @@ class Arguments(unittest.TestCase):
                 self.refused("isn't a plain serial number", s)
 
     def test_hostname_is_plain(self):
-        for h in ("Thinkpad", "think_pad", "a-", "a.b", "x" * 64, "a b"):
+        for h in ("A100", "think_pad", "a-", "a.b", "x" * 64, "a b"):
             with self.subTest(hostname=h):
                 self.refused("isn't a plain host name", "S1", h)
         self.accepted("S1", "a" * 63)
@@ -182,7 +182,7 @@ class Fakes(unittest.TestCase):
                            env={"PATH": str(self.bin), "LC_ALL": "C"}, timeout=30)
         return r.returncode, r.stdout, r.stderr
 
-    def thinkpad(self, disks=None):
+    def a100(self, disks=None):
         """The A100 on the stick: its NVMe, the stick and mybig512 on USB."""
         self.write("disks", disks if disks is not None else textwrap.dedent("""\
             /dev/sda disk 4C530001230817116033
@@ -199,13 +199,13 @@ class Fakes(unittest.TestCase):
         self.write("cdrom-source", "/dev/sda1\n")
         self.holders("/dev/sda1", "/dev/sda1 part\n/dev/sda disk\n")
 
-    def test_the_thinkpads_disk(self):
-        self.thinkpad()
+    def test_the_a100s_disk(self):
+        self.a100()
         rc, out, err = self.call('find_disk S7XMNF0Y787118 /mnt/bs1-backup\n')
         self.assertEqual((rc, out), (0, "/dev/nvme0n1\n"), err)
 
     def test_no_such_serial(self):
-        self.thinkpad()
+        self.a100()
         for s in ("S7XMNF0Y78711", "S7XMNF0Y7871180", "s7xmnf0y787118", "nvme0n1", "disk"):
             with self.subTest(serial=s):
                 rc, out, err = self.call(f'find_disk {s} /mnt/bs1-backup\n')
@@ -214,20 +214,20 @@ class Fakes(unittest.TestCase):
                 self.assertIn("not exactly one disk has serial", err)
 
     def test_two_disks_with_the_serial(self):
-        self.thinkpad("/dev/nvme0n1 disk S7XMNF0Y787118\n/dev/nvme1n1 disk S7XMNF0Y787118\n")
+        self.a100("/dev/nvme0n1 disk S7XMNF0Y787118\n/dev/nvme1n1 disk S7XMNF0Y787118\n")
         rc, out, err = self.call('find_disk S7XMNF0Y787118 /mnt/bs1-backup\n')
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("found: /dev/nvme0n1 /dev/nvme1n1", err)
 
     def test_a_disk_with_no_serial_isnt_matched(self):
-        self.thinkpad("/dev/vda disk\n/dev/nvme0n1 disk S7XMNF0Y787118\n")
+        self.a100("/dev/vda disk\n/dev/nvme0n1 disk S7XMNF0Y787118\n")
         rc, out, err = self.call('find_disk S7XMNF0Y787118 /mnt/bs1-backup\n')
         self.assertEqual((rc, out), (0, "/dev/nvme0n1\n"), err)
         rc, out, err = self.call('find_disk disk /mnt/bs1-backup\n')
         self.assertEqual(rc, 1)
 
     def test_refuses_usb_the_drive_and_the_stick(self):
-        self.thinkpad()
+        self.a100()
         rc, out, err = self.call('find_disk 20240528004A /mnt/bs1-backup\n')
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("is a USB disk", err)
@@ -248,7 +248,7 @@ class Fakes(unittest.TestCase):
         self.assertIn("the backup drive is on /dev/nvme0n1", err)
 
     def test_no_cdrom_is_fine(self):
-        self.thinkpad()
+        self.a100()
         (self.t / "cdrom-source").unlink()
         rc, out, err = self.call('find_disk S7XMNF0Y787118 /mnt/bs1-backup\n')
         self.assertEqual((rc, out), (0, "/dev/nvme0n1\n"), err)
@@ -304,8 +304,8 @@ class Pins(unittest.TestCase):
                           (pinned("RELEASE_KEY"), pinned("RELEASE_KEY_SHA256"))):
             with self.subTest(name=name):
                 self.assertRegex(sec, rf"{re.escape(sha)}\s+{re.escape(name)}")
-        self.assertIn("gentoo-bootstrap.sh --detach S7XMNF0Y787118 thinkpad", sec)
-        self.assertIn("gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 thinkpad", sec)
+        self.assertIn("gentoo-bootstrap.sh --detach S7XMNF0Y787118 a100", sec)
+        self.assertIn("gentoo-bootstrap.sh --detach --init openrc --layout btrfs S7XMNF0Y787118 a100", sec)
         self.assertIn("/bkoscratch/rebuild-inputs/gentoo ", sec)
 
     def test_rehearsal_stages_what_readme_says(self):
@@ -590,9 +590,9 @@ def run_gentoo_sh(text, mode, **stub):
                         "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vg0/root HOME_PART=/dev/vg0/home LUKS_PART='' BOOT_PART=''",
         "guest-systemd": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp LUKS_KEY=k3y GUEST_NAME=gentoo-systemd "
                          "ESP_PART=/dev/vda1 SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART='' LUKS_PART=/dev/vda2 BOOT_PART=''",
-        "metal-systemd": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp LUKS_KEY='' GUEST_NAME=thinkpad GENTOO_METAL=yes "
+        "metal-systemd": "ROOT_FS=ext4 FIRMWARE=uefi LAYOUT=luks-esp LUKS_KEY='' GUEST_NAME=a100 GENTOO_METAL=yes "
                          "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/vg0/swap ROOT_PART=/dev/vg0/root HOME_PART='' LUKS_PART=/dev/nvme0n1p2 BOOT_PART=''",
-        "metal-openrc": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=thinkpad GENTOO_METAL=yes "
+        "metal-openrc": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=a100 GENTOO_METAL=yes "
                         "ESP_PART=/dev/nvme0n1p1 SWAP_PART=/dev/nvme0n1p2 ROOT_PART=/dev/nvme0n1p3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
         "guest-btrfs": "ROOT_FS=btrfs FIRMWARE=uefi LAYOUT=efi-btrfs LUKS_KEY='' GUEST_NAME=gentoo-btrfs "
                        "ESP_PART=/dev/vda1 SWAP_PART=/dev/vda2 ROOT_PART=/dev/vda3 HOME_PART='' LUKS_PART='' BOOT_PART=''",
@@ -687,7 +687,7 @@ class GentooShRun(unittest.TestCase):
         self.assertEqual(rc, [f"in_gentoo rc-update add {s} default" for s in ("sshd", "dhcpcd", "dbus", "avahi-daemon")] +
                          ["in_gentoo rc-update show"])
         self.assertNotIn("etc/init.d/agetty.ttyS0", files)
-        self.assertIn('hostname="thinkpad"', files["etc/conf.d/hostname"])
+        self.assertIn('hostname="a100"', files["etc/conf.d/hostname"])
         self.assertIn("in_gentoo grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram", log)
         self.assertIn("# BackOtter's gentoo-bootstrap.sh (testvm/realworld), as its gentoo\n# test guest on btrfs:", files["etc/portage/make.conf"])
         self.assertIn('MAKEOPTS="-j7 -l7"', files["etc/portage/make.conf"])

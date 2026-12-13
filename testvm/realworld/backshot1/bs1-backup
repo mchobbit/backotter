@@ -170,8 +170,8 @@
 # failed a verify), nor on EasyOS, whose /run is in its session, on the
 # working partition phase 1 backs up (is_puppy leaves EasyOS out).  The A100's phase 1s were started so by hand
 # (systemd-run, setsid nohup: the controller ran them in the foreground).
-# SYSTEMD_RUN_DIR moves for the unit tests.
-SYSTEMD_RUN_DIR=/run/systemd/system
+# Systemd is PID 1's name, not /run/systemd/system: KaOS's dinit makes that
+# directory (its rcboot.sh) and keeps systemd-run, which can't work there.
 phase1_detach() {
     local dir=$1 self=$2 pid scope=() body
     if is_puppy; then
@@ -197,7 +197,7 @@ phase1_detach() {
         daemon -o "$dir/phase1.out" "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >/dev/null 2>&1 ||
             { echo "daemon couldn't start phase 1" >&2; return 2; }
     else
-        if [[ -d $SYSTEMD_RUN_DIR ]] && command -v systemd-run >/dev/null; then
+        if [[ $(pid1_name) == systemd ]] && command -v systemd-run >/dev/null; then
             scope=(systemd-run --scope --quiet --unit="bs1-phase1-$(date -u +%Y%m%d%H%M%S)" --description="BackShot1 phase 1 (bs1-backup --detach)")
         fi
         ${scope[@]+"${scope[@]}"} setsid -f "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >>"$dir/phase1.out" 2>&1 ||
@@ -801,6 +801,7 @@ if [[ $OSTYPE != freebsd* ]]; then
     fi
 fi
 failed_units >"$B/failed-units.txt"
+failed_units_by >"$B/failed-units-by.txt" || say "nothing here tells which services failed: verify won't compare them"
 # SteamOS: with the dump's layout, which says which copied-up /etc upper
 # entries load will rewrite (bs1-manifest's OVL_UNPAIRED).
 manifest_opts=()

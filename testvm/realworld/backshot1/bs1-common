@@ -1504,8 +1504,10 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done; no-systemd at once on any other init.  "unknown" (or the state
-# it was still in) and false if the boot didn't finish by then.  bs1-backup
+# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit once no service
+# is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
+# Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
+# the state it was still in) and false if the boot didn't finish by then.  bs1-backup
 # waits for it before its baseline, bs1-verify before its checks, so both
 # boots' failed units and churn are counted at the same point: a baseline
 # taken while the source was still "starting" missed a unit that failed a
@@ -1547,8 +1549,42 @@ puppy_rc_running() {
     for r in $PUPPY_RC; do a+=(-e "${r//./\\.}"); done
     grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
 }
+# pid1_name: PID 1's program: its name, or, when the kernel started it as
+# /sbin/init and that is a link to another init (KaOS's, to /usr/bin/dinit),
+# its executable's, as bs1-adopt's init_system reads it.
+PID1=/proc/1
+pid1_name() {
+    local n
+    n=$(cat "$PID1/comm" 2>/dev/null)
+    if [[ $n == init ]]; then n=$(readlink "$PID1/exe" 2>/dev/null) || n=init; n=${n##*/}; n=${n% (deleted)}; fi
+    echo "$n"
+}
+is_dinit() { command -v dinitctl >/dev/null && [[ $(pid1_name) == dinit ]]; }
+# dinit_services changing|failed: the services in that state, from dinitctl
+# list (dinitctl(8)): "[{+}     ] sshd (pid: 314)", a box ten characters
+# wide, with << or >> for a change under way and X for a service that failed
+# to start or whose process ended badly ("[     {X}]", "[[ ]<<   ]").  False
+# when it lists nothing.
+dinit_services() {
+    dinitctl list 2>/dev/null | awk -v want="$1" '
+        { box = substr($0, 1, 10); name = substr($0, 12); sub(/ .*$/, "", name) }
+        want == "changing" && box ~ /<<|>>/ { print name }
+        want == "failed" && box ~ /X/ { print name }
+        END { exit !NR }'
+}
 system_settled() {
     local s=''
+    if is_dinit; then
+        for _ in $(seq 60); do
+            if ! s=$(dinit_services changing); then s=unknown
+            elif [[ -z $s ]]; then echo dinit-finished; return 0
+            else s="dinit: ${s//$'\n'/ } changing"
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
     if is_puppy || is_easyos; then
         for _ in $(seq 60); do
             puppy_rc_running || { echo rc.services-finished; return 0; }
@@ -1594,12 +1630,24 @@ system_settled() {
 failed_units() {
     # Puppy's and EasyOS's busybox init keeps no failed services: nothing.
     if is_puppy || is_easyos; then return 0
+    elif is_dinit; then dinit_services failed | LC_ALL=C sort
     elif command -v systemctl >/dev/null; then
         systemctl --failed --no-legend --no-pager --plain 2>/dev/null | awk '{ print $1 }' | LC_ALL=C sort
     elif command -v herd >/dev/null; then
         # Shepherd (Guix System): herd status lists them under Failed:, one
         # " X NAME" a line, as HoltTest1's ht1.sh reads it.
         herd status 2>/dev/null | awk '/^[A-Z][^:]*:$/ { sec = $0; next } sec == "Failed:" { print $2 }' | LC_ALL=C sort
+    fi
+}
+# failed_units_by: what failed_units asks here, or false where it has nothing
+# to ask, and an empty list says nothing.
+failed_units_by() {
+    if is_puppy || is_easyos; then return 1
+    elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
+    elif is_dinit; then echo dinit
+    elif command -v systemctl >/dev/null; then echo systemd
+    elif command -v herd >/dev/null; then echo shepherd
+    else return 1
     fi
 }
 

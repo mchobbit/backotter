@@ -80,13 +80,18 @@ class Phase1Detach(unittest.TestCase):
         # The detached phase 1: says its run, exits SELF_RC.
         exe(self.t / "self", '#!/bin/bash\necho "args: $#"\necho "UNLOCK=none"\necho "RUN=gentoo-2.18-20261213-101010"\nexit "${SELF_RC:-0}"\n')
         self.dir = self.t / "run/backotter"
-        (self.t / "systemd").mkdir()
 
-    def detach(self, ostype="linux-gnu", systemd=True, **env):
+    def detach(self, ostype="linux-gnu", systemd=True, exe1=None, **env):
+        p1 = self.t / "proc1"
+        p1.mkdir(exist_ok=True)
+        (p1 / "comm").write_text("init\n" if exe1 or not systemd else "systemd\n")
+        (p1 / "exe").unlink(missing_ok=True)
+        (p1 / "exe").symlink_to(exe1 or "/usr/sbin/init")
         script = "\n".join([
             'is_puppy() { [[ -n ${FAKE_PUPPY:-} ]]; }',
             'is_easyos() { [[ -n ${FAKE_EASYOS:-} ]]; }',
-            f'SYSTEMD_RUN_DIR="{self.t / ("systemd" if systemd else "nosystemd")}"',
+            f'PID1="{self.t}/proc1"',
+            functions(BS1 / "bs1-common", "pid1_name"),
             functions(BS1 / "bs1-backup", "phase1_detach"),
             f'OSTYPE={ostype}',
             f'phase1_detach "{self.dir}" "{self.t / "self"}"',
@@ -112,6 +117,21 @@ class Phase1Detach(unittest.TestCase):
         words = (self.t / "systemd-run.log").read_text()
         self.assertRegex(words, r"^--scope --quiet --unit=bs1-phase1-\d{14} ")
         self.assertIn(" setsid -f ", f" {words}")
+
+    def test_pid_1_by_its_executable(self):
+        """KaOS: PID 1 is init, a link to dinit, whose rcboot.sh makes
+        /run/systemd/system, with systemd-run there."""
+        for exe1, scope in (("/usr/bin/dinit", False), ("/usr/bin/dinit (deleted)", False), ("/usr/lib/systemd/systemd", True)):
+            with self.subTest(exe1=exe1):
+                (self.t / "systemd-run.log").unlink(missing_ok=True)
+                r = self.detach(exe1=exe1)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(wait_for(self.dir / "phase1.exit"), "0")
+                self.assertEqual((self.t / "systemd-run.log").exists(), scope)
+        # The directory says nothing: nothing in BackShot1 asks for it.
+        for f in sorted(BS1.glob("bs1-*")):
+            code = [ln for ln in f.read_text().splitlines() if not ln.lstrip().startswith("#")]
+            self.assertFalse([ln for ln in code if "/run/systemd/system" in ln], f.name)
 
     def test_without_systemd_setsid_alone(self):
         r = self.detach(systemd=False)

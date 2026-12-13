@@ -86,7 +86,7 @@ testvm/HOSTS.md has every host and what stays on the big ones):
   `~/backotter-work/round22/bin/linux` (or freebsd, netbsd, openbsd, omnios,
   dragonfly, haiku).
 - `PORT` is a free SSH port in your own range: Chopin 2700-2799, Copland
-  2800-2899, Cinqcent 2900-2999, Cage 3000-3099, Czerny 3100-3199 and Choubox 3300-3399 (the
+  2800-2899, Cinqcent 2900-2999, Cage 3000-3099, Czerny 3100-3199 and Clementi 3400-3499 (the
   host's `slot_range` in testvm/hosts.json, guest-slot.sh's `slot_range_here`).
 - `PREFIX` names your scratch: `/mnt/bko-ram/PREFIX`. Make it a plain name:
   letters, digits, `.`, `_` and `-`, starting with a letter or digit.
@@ -115,9 +115,8 @@ What the script does:
   and the size used in st1/info) went to `10.5 5` and nixos2605 (upeak 11.7-12.0, rdpeak 7.9-8.2) to
   `9.5 5`, each D about 1.1 x rdpeak and D + M over 1.1 x upeak, with no
   memory.high event in their proving runs; pikaos4's `3 6` covers its upeak
-  (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over Czerny's and
-  Choubox's RAM-disk ceilings (9.0 and 3.0), so they run on Chopin, Cinqcent
-  and Cage only.
+  (4.2 GiB; its 13.6 GiB peaks were page cache).  Their D is over the small
+  hosts' RAM-disk ceiling (9.0), so they run on Chopin and Cinqcent only.
 - It boots a throwaway `vm-run --snapshot` overlay, so it never writes the
   guest's own disk image.
 - It prints one line per checklist item: `PASS need: detail`, `FAIL need: detail`,
@@ -169,12 +168,12 @@ copies.
 `drive.py` (here, run on the Mac) runs every guest's check.sh as one round,
 from one queue for the round's hosts (`--hosts`, of testvm/hosts.json's enabled
 hosts; default its default hosts, every amd64 one: Copland and Cage joined
-2026-11-14, Choubox 2026-11-17, Czerny 2026-11-19): longest guest first, each
+2026-11-14, Czerny 2026-11-19, Clementi 2026-12-13): longest guest first, each
 started the moment a host has a place, a guest slot, the guest's --reserve room after
 cmp-run.sh's waiting line, our free ports (each host's `stic_ports`: Chopin 2780-2799,
-Cinqcent 2980-2999, Copland 2880-2899, Cage 3080-3099, Czerny 3180-3199, Choubox 3380-3399) and Tctl at
+Cinqcent 2980-2999, Copland 2880-2899, Cage 3080-3099, Czerny 3180-3199, Clementi 3480-3499) and Tctl at
 most 90 C. A guest whose --reserve is over a host's ceiling (cmp-run.sh's
-`ceiling()`: 9.0 10.1 on Copland, Cage and Czerny, 3.0 6.0 on Choubox) never starts
+`ceiling()`: 9.0 10.1 to 9.0 13.1 on the small hosts) never starts
 there; one over every host's ceiling is named TOO BIG and never starts, and
 the round ends without it.  A guest never starts on a host without its image
 (`vms/GUEST/*.qcow2`, a cache host's link included: the small hosts' caches hold
@@ -187,7 +186,7 @@ watched through their exit files every 15 s; the results land in
 --help`.
 
     stick/build-round.sh ROUND                          # roundROUND/bin on Chopin and Cinqcent
-    stick/build-round.sh --dist-only --dist-hosts copland,cage,choubox ROUND   # and on the small hosts
+    stick/build-round.sh --dist-only --dist-hosts copland,cage,czerny,clementi ROUND   # and on the small hosts
     testvm/stictest1/drive.py --dry-run --exclude haiku6 ROUND
     testvm/stictest1/drive.py --private-copy --exclude haiku6 ROUND
     testvm/stictest1/drive.py --logs-mark st1-ROUNDb --first GUEST ROUND GUEST ...   # a recheck

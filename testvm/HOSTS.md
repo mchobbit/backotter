@@ -1,29 +1,41 @@
 # The KVM test hosts
 
 The test scripts run guests on six amd64 KVM hosts. Two are big, Chopin and
-Cinqcent, three are small, Copland, Cage and Czerny (the M900s), and the sixth
-is Choubox, smaller still. Czerny (a MoreFine M900 like Cage: Ryzen 7 H 255,
+Cinqcent, and four are small, Copland, Cage, Czerny and Clementi (the M900s);
+all six are default hosts. Choubox, smaller still, was one of them from
+2026-11-17 to 2026-12-13 (below). Czerny (a MoreFine M900 like Cage: Ryzen 7 H 255,
 16 threads, 27 GiB, a 10G RAM disk, XFS root, Debian 13 on trixie-backports
 with ZFS and bcachefs) was enabled on 2026-11-19 with Cage's roles and its own
 range 3100-3199, and joined the defaults the same day by the user's choice
 (step 10 below). It has the small class's limits, as Cage and Copland do.
-Choubox (the user's GMKtec NucBox G3 Pro: i3-10110U, 4 threads, 15.5 GiB, one
+Clementi (an M900 too, its own range 3400-3499) was enabled on 2026-12-04 with
+the same roles and limits and joined the defaults on 2026-12-13, by the user's
+choice: by then its HostTest2 loop cells and HoltTest2, SticTest2, GuestTest2
+and ImgTest2 cells had passed there, in OtterGrind1 runs that named it.
+
+**Choubox is out of the farm since 2026-12-13** (the user's choice): it is a
+BackShot1 bare-metal testbed instead. Its row stays in the table, `enabled`
+and `default` false, so its name and its ports 3300-3399 stay taken; no script
+treats it as a host. Its Debian also holds the user's own projects: until the
+user confirms that its disk may be wiped, nothing on it is touched. What
+follows describes it as a farm host, for a return (a return is "Adding a host"
+below, from its row). Choubox (the user's GMKtec NucBox G3 Pro: i3-10110U, 4 threads, 15.5 GiB, one
 512 GB SATA SSD) joined the table on 2026-11-17 and the defaults the same day,
-by the user's choice, before its trial runs were done. They stood so: the
+by the user's choice, before its trial runs were done. They stood then: the
 gate's bin cells (abi, static, version) PASS; the holt alpine324, artix-s6,
 debian13 and netbsd11 lines PASS, freebsd15 FLAKY-FAIL (an ssh failure in
 HoltTest's edge checks, fixed the same day) and haiku6 HARNESS (over its
 RAM-disk estimate; its row in ram-sizes.tsv is raised); the stic mint22 and
 aerynos checks PASS, and its other 12 stic checks never started (the rounding
-stall fixed in 3b00344). Its two HostTest2 loop cells can never fit its
-3.0 GiB disk ceiling. The user waived the rest. It is small
+stall fixed in 3b00344). Its two HostTest2 loop cells could never fit its
+3.0 GiB disk ceiling. The user waived the rest. It was small
 class with limits of its own in its row: 1 SticTest slot, 1 HoltTest job,
 1 BackShot2 slot and `base_gib` 2 (3 until 2026-11-30: its idle use measured
 0.80 GiB, testvm/compare/README.md "Reservations, measured 2026-11-30"), with a 4G
 RAM disk and the ZFS ARC capped at 512 MiB (`/etc/modprobe.d/zfs-bko.conf`), so
 its `cmp-run.sh --ceiling` is 3.0 7.0 (3.0 6.0 with `base_gib` 3). That fits the `--reserve 3 6` SticTest guests and the HoltTest sources
-of D 3 or less; nothing else is placed there. Since 2026-11-18 its row also sets
-`max_wall_x` 2: t2 leaves to the other hosts the HoltTest2 and GuestTest2 cells longer than
+of D 3 or less; nothing else was placed there. Since 2026-11-18 its row also sets
+`max_wall_x` 2: t2 left to the other hosts the HoltTest2 and GuestTest2 cells longer than
 twice their family's median cell elsewhere, and those it ran over twice as long as elsewhere
 lately (testvm/test2/README.md, How a plan decides). Its role is `cache` only (cap
 300G since 2026-11-19, was 260G; floor 60G on the /home partition, `/bkoscratch` a bind of
@@ -31,14 +43,12 @@ lately (testvm/test2/README.md, How a plan decides). Its role is `cache` only (c
 2026-11-25 (the user's choice) it doesn't link the eight large desktops it could
 only run on its SATA SSD by HoltTest's overflow: mint22, oi2610,
 elementary8-luks, pikaos4, pikaos4-luks, slackware15, slackware15-uefi and
-zorin18; t2 places their cells on the other hosts, as for any guest a cache
+zorin18; t2 placed their cells on the other hosts, as for any guest a cache
 lacks. They are choubox's `cache_skip` in hosts.json, so neither a publish's
 relink nor `vm-store relink-caches` links them there again (reported "skipped");
 to bring one back, take it out of `cache_skip`, then `vm-store relink-caches G
---hosts choubox`. Its
-Debian also holds the user's own projects, and it is the user's fallback
-bare-metal machine for real-world runs when a distro rejects the Thinkpad: such
-a run wipes it and takes it out of the farm until it is provisioned again.
+--hosts choubox` (once its row is enabled).
+
 Bigfoot, the user's ARM64 machine, is the one arm64 host (since 2026-11-14,
 docs/design/arm64.md): it runs only arm64 guests, in a systemd slice.
 Every script takes the hosts from one table, `testvm/hosts.json`. This page
@@ -52,7 +62,8 @@ Before starting heavy work by hand, check `testvm/test2/t2 batch status`: a runn
 | copland | small | 2800-2899 | 2880-2899 | build, cache | yes (out 2026-11-29 to 2026-12-02: its SO-DIMM went to Cage, back with a new one) |
 | cage | small | 3000-3099 | 3080-3099 | build, cache | yes |
 | czerny | small | 3100-3199 | 3180-3199 | build, cache | yes (since 2026-11-19) |
-| choubox | small (own limits) | 3300-3399 | 3380-3399 | cache | yes (since 2026-11-17) |
+| clementi | small | 3400-3499 | 3480-3499 | build, cache | yes (since 2026-12-13) |
+| choubox | small (own limits) | 3300-3399 | 3380-3399 | cache | no: a reserved row (default 2026-11-17 to 2026-12-13) |
 | bigfoot | small, arm64 | 3200-3299 | 3280-3299 | build-arm64 | no |
 
 ## The table: testvm/hosts.json
@@ -190,24 +201,25 @@ image or release is out. `t2 GuestTest2 update` updates it too, by
 sculpt-update on Chopin as a job of the round (testvm/test2/README.md), but
 doesn't publish: `vm-store publish sculpt2610` on Chopin after the round.
 Every cache host links it (`vms/sculpt2610` on Cinqcent, Copland,
-Cage, Choubox and Czerny).
+Cage, Czerny and Clementi).
 
-**Small hosts** (Copland, Cage and Czerny): 27 GiB of memory and a 10G
+**Small hosts** (Copland, Cage, Czerny and Clementi): 27 GiB of memory and a 10G
 RAM disk. Their ceiling is 9.0 10.1, measured on Copland and Cage on
 2026-11-17 with the ZFS module loaded, as it is on each (the module alone costs the ARC's GiB of
 headroom; since 3b00344 cmp-run.sh floors the figure instead of rounding it).
-Ask the host: `cmp-run.sh --ceiling`. Choubox is small class too, with its own
-smaller limits and a 3.0 6.0 ceiling (above). Clementi (joined 2026-12-04,
-not default) is small class on one 32 GB module. It first booted with
+Ask the host: `cmp-run.sh --ceiling`. Choubox, out of the farm since
+2026-12-13, is small class too, with its own smaller limits and a 3.0 7.0
+ceiling (above). Clementi (joined 2026-12-04, default since 2026-12-13) is
+small class on one 32 GB module. It first booted with
 8 GiB carved out for the iGPU (UMA frame buffer), so 23 GiB and a 9.0 6.2
 ceiling; after its 17:09 power cycle that day it has 30 GiB and a 9.0 13.1
 ceiling (measured with ZFS loaded). Ask the host again after any BIOS change.
-All three have host ZFS (Copland and Cage since 2026-11-14; `zpool`, 2.4.4 from trixie-backports;
+All four have host ZFS (Copland and Cage since 2026-11-14; `zpool`, 2.4.4 from trixie-backports;
 BACKPORTS.md), so `needs_host_zfs` no longer keeps cells off them; their
 ceiling still does. Their `vms/` is a set
 of links into the vm-store cache, which holds only the published guests (21
 guests are not published yet). They are default hosts (Copland and Cage since
-2026-11-14, Czerny since 2026-11-19): the big
+2026-11-14, Czerny since 2026-11-19, Clementi since 2026-12-13): the big
 hosts queued for hours while Copland and Cage idled, and what only a big host can run
 is kept there by each cell's ceiling and capabilities, never by a host's name.
 
@@ -268,8 +280,8 @@ RAM slots and SSD slots for its HoltTest jobs, `holt_ram_slots` and
 | host | `holt_ram_slots` | `holt_ssd_slots` | `holt_jobs` |
 |---|---|---|---|
 | chopin, cinqcent | 2 | 4 | 4 |
-| copland, cage, czerny | 1 | 2 | 2 |
-| choubox | 1 | 1 | 1: one job, a RAM job or an SSD job |
+| copland, cage, czerny, clementi | 1 | 2 | 2 |
+| choubox (out of the farm since 2026-12-13) | 1 | 1 | 1: one job, a RAM job or an SSD job |
 | bigfoot (mode `ram`) | not counted | none | 1 |
 
 A job of ours, running or waiting in cmp-run.sh's line, holds a slot of the kind
@@ -376,7 +388,7 @@ it there. "Both hosts" (Chopin and Cinqcent) is not the default, and a PASS on
 "both hosts" is not the done criterion: a job passes on the host pick-host
 gave it. A sync names all six amd64 hosts (`testvm/sync-hosts.sh
 m@chopin.local m@cinqcent.local m@cage.local m@copland.local m@czerny.local
-m@choubox.local`), never two. Why: docs/design/four-host-split.md.
+m@clementi.local`), never two. Why: docs/design/four-host-split.md.
 
 Placement works from capabilities, not host names. t2's facts probe
 (`t2lib/facts_host.py`, sent over ssh from the Mac's checkout, read only)
@@ -434,7 +446,7 @@ each of these is decided per cell, from the host's facts, not from its name:
 - guests that are not published to the store;
 - the host-ZFS holt sources;
 - image builds (the big build hosts; a round's build units are dealt over all four since 2026-11-14; bko-holt builds over every build host since 2026-11-27, img-speed F8);
-- cells over a small host's ceiling (9.0 10.1, and Choubox's 3.0 6.0): for example stic debian13-zfs
+- cells over a small host's ceiling (9.0 10.1 to 9.0 13.1; ask it): for example stic debian13-zfs
   (`--reserve 13 5`) and
   ubuntu26-zfsmirror (23 GiB). The gate's per-host loop cells are the
   exception: they run on a small host too, with that class's smaller
@@ -443,7 +455,7 @@ each of these is decided per cell, from the host's facts, not from its name:
   on Cinqcent. The redox tools are also on Cage and Copland, but not on Chopin.
 - UEFI holt sources, which run only where `rescuer-uefi.qcow2` exists (Chopin,
   Cinqcent, Copland and Cage have it, checked 2026-11-14; placement still goes
-  by the host's facts, Choubox's too);
+  by the host's facts);
 - the fork gates (`fork:*` pinned in `gate/layers.json`);
 - run-all.sh's guest platforms in its profiles: on a small host its own
   profile runs only linux and sparse. A `SPLIT` round deals every step,
@@ -562,7 +574,7 @@ other sessions' runs.
    - jq isn't needed.
    - KSM, always on at a low fixed rate: `testvm/ksm/ksm-setup.sh NAME` from
      the Mac (installs bko-ksm.service and masks ksmtuned, which keeps KSM
-     off while memory is free; testvm/ksm/README.md). All six hosts since
+     off while memory is free; testvm/ksm/README.md). All six hosts of then since
      2026-11-28.
    - Swap: zram ahead of the disk swap, from systemd-zram-generator
      (`/etc/systemd/zram-generator.conf`: `[zram0]`, `zram-size` 16384 on a
@@ -650,7 +662,7 @@ other sessions' runs.
    run `stick/build-round.sh --dist-only --dist-hosts NAME ROUND`. A
    SticTest2 run refuses a ROUND that a host in use lacks.
 8. **Facts.** Run `testvm/test2/t2 SticTest2All plan --hosts
-   chopin,cinqcent,copland,cage,czerny,choubox,NAME`, and the same for `HoltTest2All` and `GateTest2`.
+   chopin,cinqcent,copland,cage,czerny,clementi,NAME`, and the same for `HoltTest2All` and `GateTest2`.
    Each plan probes the new host's facts (guests, ceiling, caps) and writes
    nothing. Its reasons show which cells it keeps off the new host and why
    (`kept off NAME: ...`). On the host, check that

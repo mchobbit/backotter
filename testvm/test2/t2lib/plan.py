@@ -1198,9 +1198,9 @@ class Planner:
 
     def fit_wall(self, v):
         """Keep holt or guest cell V off each host whose max_wall_x (the host table's limit:
-        choubox's, the slowest host, since 2026-11-18) wall_why says V is too long or too slow
+        choubox's, the slowest host, 2026-11-18 to 2026-12-13; no host's now) wall_why says V is too long or too slow
         for, as long as another host of V's is left: the cap moves a cell, never strands it (a
-        run whose only host is capped, --hosts choubox, runs it there).  Its reasons name the
+        run whose only host is capped runs it there).  Its reasons name the
         hosts it is kept off."""
         if len(v.hosts) < 2:
             return

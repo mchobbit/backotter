@@ -1450,3 +1450,12 @@ drive repository.  Unit-tested only; **not yet rehearsed** in this order.
 `bs1-luks --luks-off` also takes an addon named by the made-list with no
 record (an adopt cut short) as family U's: it no longer tries to remake
 an initramfs there.
+
+Later the same day, with origin/main's testbed driver merged in, bs1-adopt moved
+to right after V1's first boot (8e5db293; the mount fix 3f48dc25).  Both runs
+pass on Chopin: `REST_SERVER=none` (the repository on the drive) and
+`REST_SERVER=/usr/bin/restic-rest-server` (a throwaway network store, as the
+A100 backs up).  Only V1's first boot is typed: the update, V2, the one-shot V1
+and the restored boots open the root from the drive, and V2's `/etc` carries
+adopt's files forward.  Still unrehearsed: real firmware and a real USB stick.
+

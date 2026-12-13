@@ -8,12 +8,14 @@ else. Secure Boot stays off. `nobara-bootstrap-qemu.sh` rehearses the
 install and BackShot1's adopt and unlock in QEMU. Unit tests are in
 `testvm/test2/tests/test_nobara_bootstrap.py`.
 
-**Status:** rehearsed (QEMU PASS, 2026-12-11), not yet run on the A100.
+**Status:** rehearsed (QEMU PASS, 2026-12-11) and HoltTested (HoltTest1
+nob3 PASS on Chopin, 2026-12-13: fsmeta 0 differences, judge 0 of 1139
+fields; the user approved the comparison), not yet run on the A100.
 G1 is fixed (bs1-luks makes Nobara family S) and G2 is fixed (bko-holt
-supports Nobara 44, adversarially reviewed). Next in the gate
-(docs/os-branches.md): HoltTest of the restore and the fsmeta/judge
-comparison (the nobara44 guest's builder is written, not yet run: "The farm
-guest (nobara44)"), then the A100 run once the user says so.
+supports Nobara 44, adversarially reviewed). The restore keeps the LVM
+tags (1fc5aaa3), and the rollback reserve's raw bytes are staged by
+ht1.sh and BackShot1 (02d490e4, db2c5831). Next in the gate
+(docs/os-branches.md): the A100 run once the user says so.
 
 ## Release and checksum
 

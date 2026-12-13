@@ -415,12 +415,13 @@ def record(layout_path, tree=None, live=None):
 
 def kde_top(top=KDE_TOP, osrel="/etc/os-release"):
     """On KDE Linux, the top level's image files and caibx indexes
-    (kde-linux_*) and sysupdate's temporary files (.#*), which an update
-    writes; else nothing."""
+    (kde-linux_*) and sysupdate's temporary files, which an update writes:
+    262's .sysupdate.partial.* and .sysupdate.pending.* (K1's "Sysupdate
+    leftovers"), an older one's .#*; else nothing."""
     if os_release(osrel).get("ID") != "kde-linux":
         return []
     try:
-        return sorted(n for n in os.listdir(top) if n.startswith(("kde-linux_", ".#")))
+        return sorted(n for n in os.listdir(top) if n.startswith(("kde-linux_", ".sysupdate.", ".#")))
     except OSError:
         return []
 
@@ -513,12 +514,14 @@ def observe():
 def usr_image():
     """The image file under /usr's erofs, as a path on the running system:
     a file-backed mount's source (the initrd's /sysroot/X is X), or its
-    loop device's backing file; None if /usr isn't an erofs."""
-    o = out(["findmnt", "-no", "SOURCE,FSTYPE", "/usr"]) or ""
+    loop device's backing file; None if /usr isn't an erofs.  KDE Linux
+    mounts /usr with X-mount.subdir=usr: without -v findmnt would print the
+    source as FILE[/usr]; a bracket left anyway is cut."""
+    o = out(["findmnt", "-vno", "SOURCE,FSTYPE", "/usr"]) or ""
     ln = o.splitlines()[-1].split() if o.strip() else []
     if len(ln) != 2 or ln[1] != "erofs":
         return None
-    src = ln[0]
+    src = re.sub(r"\[[^\]]*\]$", "", ln[0])
     m = re.match(r"^/dev/(loop\d+)$", src)
     if m:
         return ((text(f"/sys/block/{m.group(1)}/loop/backing_file") or "").strip().removesuffix(" (deleted)")) or None

@@ -606,8 +606,11 @@ Then all over SSH:
    then erases the disk with that serial and runs `install.sh --guest
    KEYS_DIR --console none --luks` with BackShot1's `keys/disk-passphrase`
    as the key file (no final newline, never printed), V1 from the set;
-   checks the result read-only and puts "Linux Boot Manager" first in
-   BootOrder.
+   checks the result read-only and puts bootctl's "Linux Boot Manager"
+   first in BootOrder: the entry whose `efibootmgr -v` path is the new
+   ESP's partition GUID and `\EFI\systemd\systemd-bootx64.efi`, not an
+   earlier OS's entry of the same label (bootctl keeps those); it dies if
+   there is none.
 3. The disk boots by its NVRAM entry; each boot asks the passphrase at
    Plymouth (attended, typed where the US keys would be, issue #303),
    until family U is set up by bs1-adopt (below).
@@ -700,7 +703,9 @@ family A (attended, front-loaded, [[front-load-manual-tests]]).
    stripped, image files, systemd-boot, the addon), the paths mapped as
    in HoltTest1 (the booted mstack's `rw/data` judged as `etc/`,
    `@system/boot` as the ESP), `random-seed` presence only,
-   `etc/machine-id` byte-identical (nothing remakes it); the booted
+   `etc/machine-id` byte-identical (nothing remakes it); the other
+   versions' `/etc` layers, `@system/etc` and `@system/.etc.*` held and
+   with their mode, owner and mtime (`KDELINUX_STRICT`); the booted
    version equal to the baseline; every
    subvolume back with its read-only flag; `UNLOCK=drive` with family U.
 7. **The older version** (only if the A100 has two, after one `updatectl

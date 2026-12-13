@@ -198,10 +198,12 @@ class TestRecord(Tmp):
                                          "efivar LoaderEntryDefault -", "efivar LoaderEntryOneShot -", "workers 0"])
         top, osrel = self.t / "system", self.t / "os-release"
         top.mkdir()
-        for n in (f"kde-linux_{V2}.erofs", f"kde-linux_{V2}.erofs.caibx", "@system", "etc.mstack.v", ".#sysupdate123"):
+        # 262's temporary names (K1's "Sysupdate leftovers") and an older .#.
+        tmp = [f".sysupdate.partial.kde-linux_{V2}.erofs", f".sysupdate.pending.kde-linux_{V2}.erofs.caibx", ".#sysupdate123"]
+        for n in (f"kde-linux_{V2}.erofs", f"kde-linux_{V2}.erofs.caibx", "@system", "etc.mstack.v", ".snapshots", *tmp):
             (top / n).mkdir()
         osrel.write_text("ID=kde-linux\n")
-        self.assertEqual(S.kde_top(str(top), str(osrel)), [".#sysupdate123", f"kde-linux_{V2}.erofs", f"kde-linux_{V2}.erofs.caibx"])
+        self.assertEqual(S.kde_top(str(top), str(osrel)), sorted(tmp + [f"kde-linux_{V2}.erofs", f"kde-linux_{V2}.erofs.caibx"]))
         osrel.write_text('ID="org.gnome.os"\n')
         self.assertEqual(S.kde_top(str(top), str(osrel)), [])
 
@@ -267,6 +269,14 @@ class TestBootCheck(Tmp):
         os.environ["PATH"] = self.env["PATH"]
         self.addCleanup(os.environ.__setitem__, "PATH", old)
         exe(self.bin / "findmnt", f"#!/bin/sh\necho '/sysroot/system/kde-linux_{V2}.erofs erofs'\n")
+        self.assertEqual(S.usr_image(), f"/system/kde-linux_{V2}.erofs")
+        # /usr is mounted with X-mount.subdir=usr (K1's mountinfo: fsroot
+        # /usr): findmnt prints FILE[/usr] unless -v; asked with -v, and a
+        # bracket left anyway is cut.
+        exe(self.bin / "findmnt", "#!/bin/sh\ncase \" $* \" in *' -vno '*) v=;; *) v='[/usr]';; esac\n"
+                                  f"echo \"/sysroot/system/kde-linux_{V2}.erofs$v erofs\"\n")
+        self.assertEqual(S.usr_image(), f"/system/kde-linux_{V2}.erofs")
+        exe(self.bin / "findmnt", f"#!/bin/sh\necho '/sysroot/system/kde-linux_{V2}.erofs[/usr] erofs'\n")
         self.assertEqual(S.usr_image(), f"/system/kde-linux_{V2}.erofs")
         exe(self.bin / "findmnt", "#!/bin/sh\necho '/dev/nvme0n1p3 btrfs'\n")
         self.assertIsNone(S.usr_image())
@@ -389,6 +399,49 @@ class TestManifest(Tmp):
         new["@system/boot/EFI/Linux/kde-linux_202611300000.efi"] = row(sha="new")
         rc, out = self.compare(self.base(), new)
         self.assertIn("added: boot/EFI/Linux/kde-linux_202611300000.efi", out)
+
+    def test_held_etc_keeps_its_metadata(self):
+        """The /etc trees held (other layers, @system/etc, @system/.etc.*)
+        are compared as strictly as a path not held: mode, owner and mtime
+        too; the images and the ESP's files by type and bytes."""
+        def mode(r):
+            r[0] = "0o100600"
+
+        def owner(r):
+            r[1] = "1000"
+
+        def group(r):
+            r[2] = "1000"
+
+        def mtime(r):
+            r[4] = "9"
+
+        for rel in (f"etc.mstack.v/etc_{V1}.mstack/rw/data/hostname", "@system/etc/machine-id", "@system/.etc.1795820164/fstab"):
+            for how in (mode, owner, group, mtime):
+                with self.subTest(rel=rel, how=how.__name__):
+                    new = self.base()
+                    how(new[rel])
+                    rc, out = self.compare(self.base(), new)
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"changed: {rel}", out)
+        # Their directories: mode and owner, not the mtime (as same()).
+        for rel in (f"etc.mstack.v/etc_{V1}.mstack/rw/data", "@system/etc", "@system/.etc.1795820164"):
+            with self.subTest(rel=rel):
+                new = self.base()
+                new[rel] = row("0o40700", sha="-")
+                rc, out = self.compare(self.base(), new)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: {rel}", out)
+                new[rel] = row(DIR, sha="-", mtime="9")
+                rc, out = self.compare(self.base(), new)
+                self.assertEqual(rc, 0, out)
+        # The ESP's held files and the images: type and bytes only.
+        new = self.base()
+        new["@system/boot/loader/loader.conf"] = row("0o100755", mtime="9")
+        new["@system/boot/loader/loader.conf"][5] = "lc"
+        new[f"kde-linux_{V2}.erofs.caibx"] = row(sha="c2", mtime="9")
+        rc, out = self.compare(self.base(), new)
+        self.assertEqual(rc, 0, out)
 
     def test_lacks(self):
         old = self.base()
@@ -530,7 +583,7 @@ open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
 class TestLuks(Tmp):
     """bs1-luks's family U, with fakes."""
 
-    def run_u(self, form="uuid", secure=False, tokens=(), name="root"):
+    def run_u(self, form="uuid", secure=False, tokens=(), name="root", rootsrc=None):
         esp = self.t / "esp"
         (esp / "loader").mkdir(parents=True, exist_ok=True)
         stub = self.t / "addonx64.efi.stub"
@@ -540,19 +593,33 @@ class TestLuks(Tmp):
             sb.write_bytes(b"\x06\0\0\0\x01")
         header = {"keyslots": {"0": {}}, "tokens": {str(i): {"type": t} for i, t in enumerate(tokens)}}
         exe(self.bin / "cryptsetup", f"#!/bin/sh\nprintf '%s' '{json.dumps(header)}'\n")
-        exe(self.bin / "findmnt", "#!/bin/sh\necho autofs; echo vfat\n")
+        # / (asked as findmnt -vno SOURCE /) on ROOTSRC; the ESP's automount.
+        mapper = self.t / "mapper"
+        mapper.mkdir(exist_ok=True)
+        (mapper / name).touch()
+        dm = self.t / "dm-0"
+        dm.touch()
+        if rootsrc == "link":
+            # The initrd mounted / by a symlink to the mapping.
+            lnk = self.t / "gpt-auto-root"
+            if not lnk.is_symlink():
+                lnk.symlink_to(mapper / name)
+            rootsrc = f"{lnk}[/@system]"
+        elif rootsrc is None:
+            rootsrc = str(mapper / name)
+        exe(self.bin / "findmnt", f'#!/bin/sh\ncase " $* " in *" -vno SOURCE / "*) echo "{rootsrc}" ;; *) echo autofs; echo vfat ;; esac\n')
         exe(self.bin / "ukify", UKIFY.replace("{py}", sys.executable))
         src = Path(__file__).read_text()
         (self.bin / "ukify.pe").write_text(src[src.index("def pe(cmdline):"):src.index("UKIFY = ")])
         text = (BS1 / "bs1-luks").read_text()
         lib = "\n".join(re.findall(r"(?m)^lk_u(?:32|16)\(\) \{.*\}$", text)) + "\n" + bash_functions(
             BS1 / "bs1-luks", "lk_save", "lk_put", "lk_record", "lk_pe_section", "lk_tpm2_token",
-            "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_kdelinux")
+            "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_is_root_dev", "lk_kdelinux")
         d = self.t / "luks"
         script = (f"set -uo pipefail\nLUKS_DIR={d}\nLUKS_ORIG={d}/orig\nLUKS_MADE={d}/made\nLUKS_REC={d}/luks-unlock\n"
                   f"BACKUP_LABEL=BKOBACKUPA\nLUKS_WAIT=30\nLK_CHANGED=0\nLK_PATH=/backshot1/keys/disk-passphrase\n"
                   f"LK_KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=BKOBACKUPA\nLK_U_ESP={esp}\nLK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi\n"
-                  f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\n"
+                  f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\nLK_MAPPER={mapper}\n"
                   "lk_say() { echo \"luks: $*\"; }\nlk_err() { echo \"ERR: $*\"; }\n"
                   "lk_q() { local s=${1//\\'/\\'\\\\\\'\\'}; printf \"'%s'\" \"$s\"; }\n"
                   f"{lib}\nlk_kdelinux '/dev/nvme0n1p2 {UUID} {name}' xfs\n")
@@ -581,6 +648,28 @@ class TestLuks(Tmp):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((self.bin / "ukify.log").exists())
         self.assertIn("has the command line already", r.stdout)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_uuid_form_after_a_drive_boot(self):
+        # A boot the uuid form's addon unlocked opens the root as luks-UUID:
+        # adopt again (or on another version's layer) is still family U.
+        for src in (None, "link"):
+            with self.subTest(src=src):
+                r, rec, addon = self.run_u(name=f"luks-{UUID}", rootsrc=src)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("family=U", rec)
+                self.assertIn(f"volumes='root:{UUID}:U luks-{UUID}:{UUID}:U'", rec)
+                self.assertTrue(addon.exists())
+        # luks-UUID that / isn't on (a crypttab volume): attended.  (No U
+        # addon left from the above: family A over U stops, test_a_over_u.)
+        shutil.rmtree(self.t / "luks")
+        addon.unlink()
+        r, rec, addon = self.run_u(name=f"luks-{UUID}", rootsrc=str(self.t / "dm-0"))
+        self.assertIn("family=A", rec)
+        self.assertIn("isn'\\''t the root gpt-auto opens", rec)
+        # Another UUID's luks- name: attended.
+        r, rec, addon = self.run_u(name="luks-00000000-0000-4000-8000-000000000000")
+        self.assertIn("family=A", rec)
 
     @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
     def test_name_form(self):

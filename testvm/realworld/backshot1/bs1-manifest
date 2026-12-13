@@ -781,12 +781,15 @@ def present_same(a, b):
     return stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
 
 
-def held_ok(label, p, old, new, present, timed=()):
+def held_ok(label, p, old, new, present, timed=(), strict=()):
     """Whether a held (kept) path's difference is still all right: a changed
     one with the same type and bytes (and, matching a TIMED pattern, the
-    same mtime), or a SOLUS_PRESENT one still (or now, added at a boot) a
-    regular file."""
+    same mtime; matching a STRICT one, the same mode, owner and mtime too, as
+    a path not held is compared), or a SOLUS_PRESENT one still (or now, added
+    at a boot) a regular file."""
     if label == "changed":
+        if any(fnmatch.fnmatch(p, pat) for pat in strict):
+            return held_strict(old[p], new[p])
         if any(fnmatch.fnmatch(p, pat) for pat in timed):
             return kept_same(old[p], new[p]) and old[p][4] == new[p][4]
         return kept_same(old[p], new[p]) or (p in present and present_same(old[p], new[p]))
@@ -854,6 +857,15 @@ def kept_same(a, b):
     ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
     return ta == tb and (ta == stat.S_IFDIR or (a[3] == b[3] and a[5] == b[5]))
 
+
+def held_strict(a, b):
+    """A held path's rows compared as same() compares a path no rule
+    excuses: a directory's mode and owner, else mode, owner, size, mtime and
+    content."""
+    if stat.S_ISDIR(int(a[0], 8)) and stat.S_ISDIR(int(b[0], 8)):
+        return a[:3] == b[:3]
+    return a[:6] == b[:6] and links_same(a, b)
+
 # A systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md, "BackShot1
 # on the A100" 7; bs1-common's is_sysupdate).  The tree is the physical btrfs
 # root (its etc the confext overlay's upper) and the ESP at boot; /usr is
@@ -906,7 +918,12 @@ def uki_uncounted(rows):
 # a UKI without its boot counter; then the usual rules hold.  Load writes
 # no boot file, so judge.py's KDELINUX_KEPT is held to the baseline's bytes
 # (KDELINUX_HELD: the same paths as fnmatch patterns, but etc/, which boots
-# change as anywhere); the booted layer's overlay work directory is the
+# change as anywhere); the /etc trees among them (the other versions' layers,
+# @system/etc, @system/.etc.*), which nothing writes at the restored boot,
+# keep their mode, owner and mtime too (KDELINUX_STRICT: held, so no
+# EXPECTED rule excuses them, and compared as strictly as a path not held:
+# V1's /etc, booted later by set-oneshot, keeps its shadow's 0000 root);
+# the booted layer's overlay work directory is the
 # kernel's (KDELINUX_EXPECTED); and the baseline must have judge.py's
 # KDELINUX_REQUIRED, the booted version's UKI and image.  Detected by an
 # etc.mstack.v/ layer and @system/ in the baseline.
@@ -915,6 +932,8 @@ KDELINUX_HELD = ["boot/EFI/BOOT", "boot/EFI/BOOT/*", "boot/EFI/systemd", "boot/E
                  "kde-linux_*.erofs", "kde-linux_*.erofs.caibx", "etc.mstack.v/origin-for_*",
                  "etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
                  "@system/etc", "@system/etc/*", "@system/.etc.*"]
+KDELINUX_STRICT = ["etc.mstack.v/etc_*.mstack/rw/data", "etc.mstack.v/etc_*.mstack/rw/data/*",
+                   "@system/etc", "@system/etc/*", "@system/.etc.*"]
 KDELINUX_EXPECTED = ["etc.mstack.v/etc_*.mstack/rw/work", "etc.mstack.v/etc_*.mstack/rw/work/*"]
 
 
@@ -2495,7 +2514,7 @@ def compare(old_path, new_path, reformatted=False):
     if kde:
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos)]
+        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
         unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup)
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))

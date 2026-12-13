@@ -1831,10 +1831,21 @@ lk_u_addon() {
     lk_say "wrote $f: $args"
 }
 
+# lk_is_root_dev NAME: whether / is on the mapping NAME (findmnt's source,
+# with -v, as a btrfs subvolume's has [/@system] else, and the mapping,
+# both resolved: the initrd may have mounted it by a symlink).
+lk_is_root_dev() {
+    local src m=${LK_MAPPER:-/dev/mapper}/$1
+    src=$(findmnt -vno SOURCE / 2>/dev/null | tail -n 1)
+    src=${src%%\[*}
+    [[ -n $src && -e $m ]] && [[ $(realpath -e "$src" 2>/dev/null) == "$(realpath -e "$m")" ]]
+}
+
 # lk_kdelinux VOLS FSTYPE: luks_adopt on KDE Linux.  The root gpt-auto
-# opens (mapping root) unlocks from the drive by the global addon (family
-# U, above); a root with a systemd-tpm2 token is own, as lk_sysupdate's;
-# any other volume, Secure Boot on (systemd-stub loads only signed
+# opens (mapping root; or luks-UUID, the uuid form's unit's mapping after a
+# boot the drive unlocked, if it is what / is on) unlocks from the drive
+# by the global addon (family U, above); a root with a systemd-tpm2 token
+# is own, as lk_sysupdate's; any other volume, Secure Boot on (systemd-stub loads only signed
 # addons), or no ukify or addon stub is attended, and family A over an
 # earlier U leaves its addon in place: --luks-off first.  The record keeps
 # the ESP and the addon (esp=, image=) and the form; its volumes name the
@@ -1848,8 +1859,8 @@ lk_kdelinux() {
         [[ -n $dev ]] || continue
         if [[ $name == - ]]; then unhandled+=("$dev isn't open, so it isn't in the backup"); continue; fi
         if lk_tpm2_token "$dev"; then own_list+=("$name:$uuid:tpm2"); continue; fi
-        if [[ $name != root || -n $ruuid ]]; then
-            unhandled+=("$name isn't the root gpt-auto opens (mapping root): on KDE Linux nothing else takes a key from the command line")
+        if [[ -n $ruuid ]] || ! { [[ $name == root ]] || { [[ $name == "luks-$uuid" ]] && lk_is_root_dev "$name"; }; }; then
+            unhandled+=("$name isn't the root gpt-auto opens (mapping root, or luks-UUID with / on it): on KDE Linux nothing else takes a key from the command line")
             continue
         fi
         ruuid=$uuid

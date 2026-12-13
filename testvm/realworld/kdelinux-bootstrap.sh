@@ -266,13 +266,25 @@ check_installed() {
     check_cleanup
 }
 
-# boot_entry: bootctl's NVRAM entry, first in BootOrder (made so if it
-# isn't); dies if there is none.
+# boot_entry DISK: bootctl's NVRAM entry for DISK's new ESP, first in
+# BootOrder (made so if it isn't); dies if there is none.  By the ESP's
+# partition GUID and systemd-boot's path, not the label alone: an earlier
+# OS's "Linux Boot Manager" (bootctl install keeps it, install.sh made the
+# GPT new) may come first in efibootmgr's list and point at a dead ESP.
 boot_entry() {
-    local n order
-    n=$(efibootmgr | awk '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? Linux Boot Manager/ { print substr($1, 5, 4); exit }')
-    [[ -n $n ]] || die "bootctl made no NVRAM entry \"Linux Boot Manager\""
-    order=$(efibootmgr | sed -n 's/^BootOrder: //p')
+    local uuid v n order stale
+    uuid=$(blkid -p -o value -s PART_ENTRY_UUID "$(part "$1" 1)" | tr '[:upper:]' '[:lower:]')
+    [[ $uuid =~ ^[0-9a-f-]{36}$ ]] || die "no partition GUID for $(part "$1" 1) (\"$uuid\")"
+    v=$(efibootmgr -v)
+    n=$(awk -v u="hd(1,gpt,$uuid," '
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? Linux Boot Manager/ {
+            l = tolower($0)
+            if (index(l, u) && index(l, "\\efi\\systemd\\systemd-bootx64.efi")) { print substr($1, 5, 4); exit }
+        }' <<<"$v")
+    [[ -n $n ]] || die "bootctl made no NVRAM entry \"Linux Boot Manager\" for the new ESP (PARTUUID $uuid, \\EFI\\systemd\\systemd-bootx64.efi)"
+    stale=$(awk -v n="$n" '/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*? Linux Boot Manager/ && substr($1, 5, 4) != n { print substr($1, 1, 8) }' <<<"$v" | paste -sd ' ' -)
+    [[ -z $stale ]] || echo "note: other \"Linux Boot Manager\" entries, not the new ESP's (left, behind Boot$n): $stale"
+    order=$(sed -n 's/^BootOrder: //p' <<<"$v")
     if [[ ${order%%,*} != "$n" ]]; then
         echo "Boot$n (Linux Boot Manager) isn't first in BootOrder ($order): made first"
         efibootmgr -q -o "$(printf '%s\n' "$n" "${order//,/$'\n'}" | awk -v n="$n" 'NF && !seen[$0]++' | paste -sd, -)"
@@ -301,7 +313,7 @@ main() {
     KEY=$KEYS/disk-passphrase
     [[ $LUKS == no ]] || check_key "$KEY"
     [[ -s $SET/SHA256SUMS && -s $SET/SHA256SUMS.gpg ]] || die "no $SET/SHA256SUMS(.gpg)"
-    for t in lsblk blockdev wipefs udevadm efibootmgr awk cmp; do command -v $t >/dev/null || die "this system has no $t"; done
+    for t in lsblk blockdev blkid wipefs udevadm efibootmgr awk cmp; do command -v $t >/dev/null || die "this system has no $t"; done
     INSTALL=$(lib install.sh)
     # shellcheck disable=SC1090,SC1091  # (pins.sh: beside this script, or ../kdelinux/)
     . "$(lib pins.sh)"
@@ -330,7 +342,7 @@ main() {
     step "what install.sh wrote, read-only"
     check_installed "$DISK"
     step "the NVRAM entry"
-    boot_entry
+    boot_entry "$DISK"
     sync
     echo BKO-KDELINUX-INSTALL-OK
 }

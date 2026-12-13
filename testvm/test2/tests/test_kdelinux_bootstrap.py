@@ -258,27 +258,46 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
             r = sh(f'. "{BOOT}"; SECUREBOOT="{d}/none"; secure_boot && echo on || echo off')
             self.assertEqual(r.stdout.strip(), "off")
 
+    ESP = "5f0c7a1e-2b3d-4c5e-8f90-a1b2c3d4e5f6"
+    OLD = "11111111-2222-4333-8444-555555555555"
     EFI = r'''efibootmgr() {
     if [[ ${1:-} == -q ]]; then echo "$*" >>"$CALLS"; return 0; fi
     printf '%s\n' "BootCurrent: 0001" "BootOrder: $ORDER" "Boot0001* UEFI Misc Device" "Boot0003* UEFI Shell"
-    [[ -z $LBM ]] || echo "Boot$LBM* Linux Boot Manager	HD(1,GPT,...)/File(\EFI\systemd\systemd-bootx64.efi)"
-}'''
+    # An earlier OS's entry, for an ESP that is gone, listed before ours.
+    [[ -z $STALE ]] || echo "Boot$STALE* Linux Boot Manager	HD(1,GPT,$OLD,0x800,0x100000)/File(\EFI\systemd\systemd-bootx64.efi)"
+    [[ -z $LBM ]] || echo "Boot$LBM* Linux Boot Manager	HD(1,GPT,$LBMUUID,0x800,0x100000)/File(\EFI\systemd\systemd-bootx64.efi)"
+}
+blkid() { [[ "$*" == "-p -o value -s PART_ENTRY_UUID /dev/nvme0n1p1" ]] && echo "$ESPUUID"; }'''
 
     def test_boot_entry(self):
+        esp, old = self.ESP, self.OLD
         with tempfile.TemporaryDirectory() as d:
             calls = Path(d, "calls")
-            for order, lbm, want_call, want_err in (("0004,0001,0003", "0004", None, None),
-                                                    ("0001,0004,0003", "0004", "-q -o 0004,0001,0003", None),
-                                                    ("0001,0003", "0004", "-q -o 0004,0001,0003", None),
-                                                    ("0001,0003", "", None, "made no NVRAM entry")):
-                calls.write_text("")
-                r = sh(f'. "{BOOT}"\n{self.EFI}\nORDER={order} LBM={lbm} CALLS={calls}; boot_entry',)
-                if want_err:
-                    self.assertEqual(r.returncode, 1)
-                    self.assertIn(want_err, r.stderr)
-                else:
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    self.assertEqual(calls.read_text().strip(), want_call or "", order)
+            for order, lbm, stale, lbmuuid, want_call, want_err in (
+                    ("0004,0001,0003", "0004", "", esp, None, None),
+                    ("0001,0004,0003", "0004", "", esp, "-q -o 0004,0001,0003", None),
+                    ("0001,0003", "0004", "", esp, "-q -o 0004,0001,0003", None),
+                    # The stale entry first in the list and in BootOrder: ours is picked and made first.
+                    ("0002,0004,0001", "0004", "0002", esp, "-q -o 0004,0002,0001", None),
+                    ("0004,0002,0001", "0004", "0002", esp.upper(), None, None),
+                    # Only an entry for another ESP: no entry of ours.
+                    ("0002,0001,0003", "", "0002", esp, None, "made no NVRAM entry"),
+                    ("0004,0001,0003", "0004", "", old, None, "made no NVRAM entry"),
+                    ("0001,0003", "", "", esp, None, "made no NVRAM entry")):
+                with self.subTest(order=order, stale=stale, lbmuuid=lbmuuid):
+                    calls.write_text("")
+                    r = sh(f'. "{BOOT}"\n{self.EFI}\nORDER={order} LBM={lbm} STALE={stale} LBMUUID={lbmuuid} OLD={old} '
+                           f'ESPUUID={esp} CALLS={calls}; boot_entry /dev/nvme0n1')
+                    if want_err:
+                        self.assertEqual(r.returncode, 1)
+                        self.assertIn(want_err, r.stderr)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(calls.read_text().strip(), want_call or "", order)
+                        self.assertEqual("Boot0002*" in r.stdout and "note: other" in r.stdout, bool(stale))
+            r = sh(f'. "{BOOT}"\n{self.EFI}\nORDER=0004 LBM=0004 STALE= LBMUUID={esp} OLD={old} ESPUUID= CALLS={calls}; boot_entry /dev/nvme0n1')
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no partition GUID", r.stderr)
 
     def test_main_checks_first(self):
         r = subprocess.run([BASH, str(BOOT), "S1", "/nonexistent", "/nonexistent", "h"], capture_output=True, text=True)
@@ -291,7 +310,7 @@ in_use() { [[ $1 != "${BUSY:-none}" ]] || echo "/dev/nvme0n1p1 mounted at /mnt/x
         # Nothing is erased before every check: the disk last, then the log,
         # then release (which closes and wipes).
         order = [main.index(x) for x in ('check_key "$KEY"', 'check_sums "$SET/SHA256SUMS"', 'v=$(image_version "$img")',
-                                          'DISK=$(pick_disk "$SERIAL")', 'release "$DISK"', 'bash "$INSTALL"', 'check_installed "$DISK"', "boot_entry")]
+                                          'DISK=$(pick_disk "$SERIAL")', 'release "$DISK"', 'bash "$INSTALL"', 'check_installed "$DISK"', 'boot_entry "$DISK"')]
         self.assertEqual(order, sorted(order))
         self.assertIn('args+=(--console none)', main)
         self.assertIn('args+=(--version "$V1")', main)

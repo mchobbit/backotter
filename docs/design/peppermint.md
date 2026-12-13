@@ -698,7 +698,13 @@ the new name.
    `/boot/grub`, the initrd and `var/log/bko-holt` as for others. The user
    approves the result. **Approved by the user on 2026-12-13** (pep1 and
    pep2).
-4. The A100 (BackShot1), only when the user says so.
+4. The A100 (BackShot1), only when the user says so. Its verify on
+   2026-12-13 failed only on runit-services' boot churn (each started
+   service's `usr/share/runit/sv.now/*/.meta/wtime` and
+   `etc/runit/override-sysv.d/cups.pkgrunit`), which bs1-manifest now
+   excuses on a baseline with `usr/share/runit/sv.now` entries
+   (`RUNIT_CHANGED`, `RUNIT_ADDED`: same mode and owner, a new
+   `.pkgrunit` only as a regular file).
 
 **Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a
 base-files upgrade from Devuan's archive could put back Devuan's own

@@ -4080,13 +4080,21 @@ fn gentoo_thinkpad_guest() {
         .iter()
         .map(commands::Cmd::shell)
         .collect();
-    // With the restored image's modules and resume (DRACUT_ONE_IMAGE).
+    // With the restored image's modules, resume, mode and owner
+    // (DRACUT_ONE_IMAGE_KEEP_MODE).
     let dracut = bt
         .find(&format!(
             "chroot /mnt/bko-target sh -c {} sh {k} /boot/initramfs-{k}.img\n",
-            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE)
+            crate::load::shell_quote(commands::DRACUT_ONE_IMAGE_KEEP_MODE)
         ))
         .expect(&bt);
+    // The image's mode and owner, read before dracut and put back after
+    // (GF1: dracut's umask would leave it 0600).
+    assert!(
+        bt.contains("o=$(stat -c '\\''%a %u:%g'\\'' \"$i\")")
+            && bt.contains("chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\""),
+        "{bt}"
+    );
     let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo --no-nvram\n").expect(&bt);
     let cfg = bt
         .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
@@ -4236,7 +4244,7 @@ fn gentoo_dracut_per_kernel() {
     let line = |kv: &str| {
         format!(
             "chroot /mnt/bko-target sh -c {} sh {kv} /boot/initramfs-{kv}.img\n",
-            crate::load::shell_quote(crate::load::commands::DRACUT_ONE_IMAGE)
+            crate::load::shell_quote(crate::load::commands::DRACUT_ONE_IMAGE_KEEP_MODE)
         )
     };
 

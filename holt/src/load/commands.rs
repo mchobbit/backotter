@@ -1220,6 +1220,24 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
+/// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
+/// after dracut (`s` its status), before its exit.
+macro_rules! dracut_one_image {
+    ($pre:literal, $post:literal) => {
+        concat!(
+            "k=$1; i=$2; ",
+            $pre,
+            dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+            "dracut --force ",
+            dracut_keep_args!(),
+            " \"$i\" \"$k\"; ",
+            dracut_keep_done!(),
+            $post,
+            "exit \"$s\""
+        )
+    };
+}
+
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
 /// `sh -c DRACUT_ONE_IMAGE sh KVER IMAGE`.  Gentoo's (`gentoo_initramfs)`:
 /// its 01-gentoo.conf is host-only too, so the image IMAGE was (read by
@@ -1227,14 +1245,18 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
 /// modules still in the tree, its resume module and its 95resume.conf, as
 /// `DRACUT_EACH_KERNEL`'s restored images do.  With no image lsinitrd can
 /// read, it is plain `dracut --force IMAGE KVER`.
-pub(crate) const DRACUT_ONE_IMAGE: &str = concat!(
-    "k=$1; i=$2; ",
-    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
-    "dracut --force ",
-    dracut_keep_args!(),
-    " \"$i\" \"$k\"; ",
-    dracut_keep_done!(),
-    "exit \"$s\""
+pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
+
+/// `DRACUT_ONE_IMAGE`, with IMAGE's mode and owner as they were before
+/// dracut put back after it (docs/design/gentoo-finish.md, GF1 and D2):
+/// dracut writes its image under its umask 077, so it comes out 0600 where
+/// the restored one (installkernel's) was 0644.  Only a regular file IMAGE
+/// (not a link) is read; with none, dracut's mode stays.  A failed chown or
+/// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
+/// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
+    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
+    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
 );
 
 /// `EndeavourOS`'s and Garuda's dracut-rebuild (host-only images, then
@@ -9227,7 +9249,8 @@ impl Builder<'_> {
     /// dracut 112 could pick /efi/MACHINE-ID/K/initrd or
     /// /lib/modules/K/initrd.  Its host-only image keeps what the restored
     /// one had and the rescue system's chroot can't show it (the modules,
-    /// the resume module and resume=: `DRACUT_ONE_IMAGE`).  `none` makes nothing.  Everything else is
+    /// the resume module and resume=; and its mode and owner, which dracut's
+    /// umask would make 0600: `DRACUT_ONE_IMAGE_KEEP_MODE`).  `none` makes nothing.  Everything else is
     /// refused by name: genkernel, ugrd, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
     /// /lib/modules/K/initrd.  installkernel's .old copies come back with
@@ -9280,8 +9303,8 @@ impl Builder<'_> {
                         self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored one stays"));
                         continue;
                     }
-                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
-                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules and resume")));
+                    out.push(Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE_KEEP_MODE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
+                        .why(format!("kernel {v}'s initramfs, by the name installkernel gives it, with the restored image's modules, resume, mode and owner")));
                 }
                 if with_image == 0 {
                     self.problems.push("Gentoo: the initramfs generator is dracut, but no kernel in /boot has an initramfs to remake".into());

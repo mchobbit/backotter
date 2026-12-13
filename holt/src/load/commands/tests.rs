@@ -333,6 +333,81 @@ fn dracut_one_image_keeps_modules_and_resume() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here
+/// one that writes the image under its umask 077) leaves IMAGE 0600, and
+/// the image gets back the mode and owner it had (0644 and this user's);
+/// with no image before, dracut's mode stays; dracut's failure is the
+/// script's, and then nothing is put back.  Everything else is
+/// `DRACUT_ONE_IMAGE`'s, which this script holds whole.
+#[test]
+fn dracut_one_image_keeps_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let inner = DRACUT_ONE_IMAGE
+        .strip_prefix("k=$1; i=$2; ")
+        .and_then(|r| r.strip_suffix("exit \"$s\""))
+        .unwrap();
+    assert!(DRACUT_ONE_IMAGE_KEEP_MODE.contains(inner));
+    let t = crate::testutil::TempDir::new("dracut-one-mode");
+    let (r, k) = (t.path().join("root"), "6.18.63-gentoo-dist-bin");
+    std::fs::create_dir_all(&r).unwrap();
+    let boot = t.path().join("boot");
+    std::fs::create_dir_all(&boot).unwrap();
+    let img = boot.join(format!("initramfs-{k}.img"));
+    std::fs::write(&img, "old").unwrap();
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let dracut = "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo new > \"$i\"\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", dracut.to_string()),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    let with =
+        |i: &std::path::Path| format!("set -- {k} {}; {DRACUT_ONE_IMAGE_KEEP_MODE}", i.display());
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&img).unwrap(), "new\n");
+    assert_eq!(mode(&img), 0o644);
+    let (me, was) = (
+        std::fs::metadata(&boot).unwrap(),
+        std::fs::metadata(&img).unwrap(),
+    );
+    assert_eq!((was.uid(), was.gid()), (me.uid(), me.gid()));
+    // A 0640 image stays 0640.
+    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(
+        run_script(&with(&img), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&img), 0o640);
+    // No image before: dracut's 0600.
+    let new = boot.join("initramfs-new.img");
+    assert!(
+        run_script(&with(&new), &bin, &r, &tmp, None)
+            .status
+            .success()
+    );
+    assert_eq!(mode(&new), 0o600);
+    // dracut fails: its status, and the image (its own now) as it left it.
+    let failing =
+        "umask 077; for a; do i=$k; k=$a; done; rm -f \"$i\" && echo half > \"$i\"; exit 3\n";
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", "exit 1".to_string()),
+            ("dracut", failing.to_string()),
+        ],
+    );
+    let o = run_script(&with(&img), &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(3));
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
 /// `DRACUT_REBUILD_RESUME`: a drop-in adds the resume module while
 /// dracut-rebuild runs when a host-only image had it (a fallback's
 /// doesn't count), and is removed after; one already there stays.

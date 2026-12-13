@@ -1580,20 +1580,18 @@ class FsGentoo(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn(f"DIFF content: 1: boot/kernel-{self.K}", out)
 
-    def test_dracut_makes_the_initramfs_0600(self):
-        """g5-1: load's dracut writes the image 0600, installkernel's was 0644."""
-        rc, out = self.changed(self.SRC, {f"boot/initramfs-{self.K}.img": {"sha256": "cd", "mode": 0o600}})
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"dracut makes Gentoo's initramfs 0600 where installkernel had left it 0644): 1: boot/initramfs-{self.K}.img", out)
-
     def test_other_modes_still_count(self):
-        """Only a Gentoo kernel's initramfs; its kernel's mode, and another
-        distribution's initramfs, still count."""
+        """No mode is excused: load puts back the mode and owner the
+        initramfs had before its dracut (GF1, which took away g5-1's rule
+        for Gentoo's 0600 image); its kernel's mode, and another
+        distribution's initramfs, count too."""
         src = dict(self.SRC, **{"boot/initramfs-linux.img": meta("file"), "boot/initramfs-6.17.1-300.fc44.x86_64.img": meta("file")})
-        rc, out = self.changed(src, {f"boot/vmlinuz-{self.K}": {"mode": 0o600}, "boot/initramfs-linux.img": {"mode": 0o600},
+        rc, out = self.changed(src, {f"boot/initramfs-{self.K}.img": {"sha256": "cd", "mode": 0o600},
+                                     f"boot/vmlinuz-{self.K}": {"mode": 0o600}, "boot/initramfs-linux.img": {"mode": 0o600},
                                      "boot/initramfs-6.17.1-300.fc44.x86_64.img": {"mode": 0o600}})
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"DIFF mode: 3: boot/initramfs-6.17.1-300.fc44.x86_64.img, boot/initramfs-linux.img, boot/vmlinuz-{self.K}", out)
+        self.assertIn(f"DIFF mode: 4: boot/initramfs-6.17.1-300.fc44.x86_64.img, boot/initramfs-{self.K}.img, boot/initramfs-linux.img, boot/vmlinuz-{self.K}", out)
+        self.assertNotIn("0600 where installkernel", out)
 
     def test_a_missing_loader_still_counts(self):
         a = copy.deepcopy(self.SRC)

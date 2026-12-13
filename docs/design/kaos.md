@@ -19,7 +19,11 @@ user's decision (2026-12-12): the script adds `rd.luks.uuid=luks-U` to both
 entries of `limine.conf`, its one deviation from the installer in the
 installed system. Rehearsal 6 (kaos-wt-run6, 2026-12-12) installed,
 unlocked at the typed passphrase and booted. Four checks failed, all fixed
-("Rehearsal 6", below); not rehearsed since.
+("Rehearsal 6", below). Rehearsal 7 (copland, 2026-12-12) PASSed, 43 checks.
+Rehearsal 8 (cinqcent, 2026-12-13, 79377dde: the NVMe behind a PCIe root
+port) PASSed, 45 checks, 0 FAIL; its logs are in cinqcent
+`/bkoscratch/kaos-wt/run8-logs`. The real run on x13 PASSed the same day
+("Result: x13", below).
 
 KaOS is a rolling, KDE-only distribution with its own repositories (not Arch),
 dinit as init (not systemd), dracut, and Limine as the default boot loader.
@@ -448,10 +452,10 @@ that). It types `luks-passphrase` on the keyboard through QEMU's monitor
 every 30 s from 25 s until SSH answers. It gives it to `vm-mount --key` and
 to load's `--key-file`.
 
-**Where.** ram-sizes.tsv's `kaos` row is an estimate, D 16 (11G in / after
-the install, as pikaos4-luks). That is over the small hosts' 10 GiB RAM
+**Where.** ram-sizes.tsv's `kaos` row is measured, D 16 (kaos2's RAM-disk
+peak, 14.0 GiB). That is over the small hosts' 10 GiB RAM
 disks, and CLAUDE.md does not route around their ceilings, so the guest
-belongs on a big host (Chopin). The rescue image and the ISO are copied
+belongs on a big host (it was built on Cinqcent). The rescue image and the ISO are copied
 there from Copland's `~/backotter-work/kaos-wt`.
 
 **dinit's hwclock under HoltTest.** vm-run gives QEMU's HPET, so dinit's
@@ -503,7 +507,7 @@ SSH. The earlier rehearsals had the NVMe directly on the root bus.
   adapter). One that is missing stops the run with the disk untouched.
 - The NVMe rehearsal puts the disk behind a `pcie-root-port`, at the same PCI
   address in every boot, and checks that `bootstrap.log` says `pcieportdrv`
-  was dropped. Not rehearsed yet with this change.
+  was dropped. Rehearsal 8 (2026-12-13) PASSed with this change.
 
 ## Real run (a named testbed: x13)
 

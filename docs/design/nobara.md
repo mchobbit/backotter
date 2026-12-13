@@ -292,7 +292,9 @@ review. ultramarine.md and zimaos.md record the same gap.
   the `luks-<UUID>` mapping name are kept. That is still unverified after
   a restore.
 - **G7:** nobara_reserve is read-only and has no file system. holt puts
-  read-only back after writing, and the tags come back with vgcfgrestore.
+  read-only back after writing, and the tags come back with vgcfgrestore
+  (HoltTest1 nob2 found they didn't: `vg_metadata` left every LV's tags,
+  and the dump the group's, out of its metadata; fixed 2026-12-13).
   Check dump's warnings and load's plan.txt on the first backup.
   dump takes it as a raw volume ("nothing bko-holt recognises is on it"):
   a backup source at `/.bko-holt/raw/<VG>/nobara_reserve.img`, which

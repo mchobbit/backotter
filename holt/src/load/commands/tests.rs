@@ -5706,6 +5706,34 @@ fn vg_text() {
     // A writable LV without the flag: no lvchange.
     let cl = closers(&vg);
     assert!(!cl.iter().any(|c| c.contains("lvchange")), "{cl:?}");
+    // Tags (Nobara's read-only nobara_reserve has one): the group's and
+    // the LV's are in the metadata, vgcfgrestore's to put back, the
+    // read-only LV's too; none where there are none, and close does what
+    // it did without them.
+    assert!(!t.contains("tags"), "{t}");
+    let tagged = crate::json::parse(
+        &ro_skip
+            .compact()
+            .replacen("\"flags\":[],", "\"flags\":[],\"tags\":[\"site.lab\"],", 1)
+            .replacen(
+                "\"flags\":[\"ACTIVATION_SKIP\"],",
+                "\"flags\":[\"ACTIVATION_SKIP\"],\"tags\":[\"nobara.rollback.reserve\",\"b\"],",
+                1,
+            ),
+    )
+    .unwrap();
+    let tt = vg_metadata(&tagged).unwrap();
+    assert!(
+        tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
+        "{tt}"
+    );
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert_eq!(
+        tt.replace("\ttags = [\"site.lab\"]\n", "")
+            .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
+        rt
+    );
+    assert_eq!(closers(&tagged), closers(&ro_skip));
 }
 
 /// A volume group name LVM wouldn't make (a `..` in it would put its

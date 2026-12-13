@@ -304,13 +304,13 @@ findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /
 # wrong one (docs/design/ro-boot.md, "Two sticks").  Disks are counted, not
 # partitions: a disk with two BACKOTTER partitions is still one stick.
 # STICK_SERIAL is matched against lsblk's SERIAL here (udev's ID_SERIAL_SHORT,
-# a USB stick's iSerial) and against diskinfo's ident on FreeBSD (above),
+# a USB stick's iSerial; read from sysfs where udev set none: disk_serial) and against diskinfo's ident on FreeBSD (above),
 # which for a USB stick is the same iSerial: one value serves both.
 # stick_words DISK: how the user tells a disk apart, for "unplug ...".
 stick_words() {
     local model serial
     model=$(lsblk -dno MODEL "/dev/$1" 2>/dev/null | sed 's/ *$//')
-    serial=$(lsblk -dno SERIAL "/dev/$1" 2>/dev/null | tr -d ' ')
+    serial=$(disk_serial "$1")
     echo "/dev/$1 (${model:-no model}, serial ${serial:-none})"
 }
 configs=$(blkid -c /dev/null -o device -t LABEL=BACKOTTER 2>/dev/null)
@@ -327,7 +327,7 @@ while read -r c; do
     w="$(stick_words "${d:-?}") holding $c"
     all="${all:+$all, }$w"
     if [[ -n ${STICK_SERIAL:-} ]]; then
-        [[ -n $d && $(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -d ' ') == "$STICK_SERIAL" ]] || continue
+        [[ -n $d && $(disk_serial "$d") == "$STICK_SERIAL" ]] || continue
     fi
     n=$((n + 1))
     list="${list:+$list, }$w"

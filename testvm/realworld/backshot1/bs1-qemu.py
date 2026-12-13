@@ -138,6 +138,9 @@ spec = importlib.util.spec_from_file_location("rw1a", os.path.join(HERE, "..", "
 rw1a = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rw1a)
 
+# The harness's drive is ext4 (mkfs.ext4 -L LABEL, below), mounted as ext4 by name:
+# BusyBox's mount (EasyOS) guesses a type from the first bytes it reads
+# (the A100's hybrid-ISO drive came up as iso9660, 2026-12-12).
 SERIAL, LABEL = "BKOINTERNAL", "BKOBACKUPA"
 # vm-run's Secure Boot code (secure_boot).
 SECBOOT_CODE = "OVMF_CODE_4M.secboot.fd"
@@ -153,10 +156,23 @@ STEAMOS_OTHER = 'r=$(command -v holo-reboot || command -v steamos-reboot) && "$r
 PROBE, PROBE_ATIME = "var/tmp/bs1-atime-probe", "2001-02-03 04:05:06"     # UTC
 # In the guest, after PROBE_DIR=$d: when $d's mount is a bind of a
 # subdirectory (FSROOT r) of a filesystem that is also mounted whole (FSROOT /)
-# at m, the probe's directory under m, as PROBE_ALT.
+# at m, the probe's directory under m, as PROBE_ALT.  When $d is on an overlay
+# whose upper is on a disk (EasyOS's /: its session's .session/session1, which
+# the tree has, not the merged /), the probe's directory under the upper.
 PROBE_ALT = ('{ t=$(findmnt -no TARGET --target "$d"); s=$(findmnt -vno SOURCE --target "$d"); r=$(findmnt -no FSROOT --target "$d"); '
              'm=$(findmnt -rvno TARGET,FSROOT -S "$s" | awk -v r="$r" \'$2 == "/" && r != "/" { print $1; exit }\'); '
-             '[ -z "$m" ] || echo "PROBE_ALT=${m%/}$r${d#"${t%/}"}"; true; }')
+             '[ -z "$m" ] || echo "PROBE_ALT=${m%/}$r${d#"${t%/}"}"; '
+             '[ -n "$m" ] || { o=$(findmnt -rno FSTYPE,OPTIONS --target "$d" | awk \'$1 == "overlay" { n = split($2, a, ","); '
+             'for (i = 1; i <= n; i++) if (a[i] ~ /^upperdir=/) print substr(a[i], 10) }\'); '
+             '[ -z "$o" ] || echo "PROBE_ALT=${o%/}${d#"${t%/}"}"; }; true; }')
+# EasyOS (docs/design/easyos.md; bs1-common's is_easyos): prints
+# easyos-system.  Its image has no avahi-daemon (BackShot1 reaches it by its
+# address, BS1_HOST), and its / is an overlay (easy.sfs under the session),
+# whose disk is the working partition's, at /mnt/WKG_DEV (EASYOS_ROOT sets r
+# to it, from the initrd's PUPSTATE).
+EASYOS_PROBE = r"""grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS && echo easyos-system"""
+EASYOS_ROOT = (r"""if grep -qsE "^DISTRO_NAME_NORMAL=[\"']?EasyOS[\"']?[[:space:]]*$" /etc/DISTRO_SPECS; then """
+               r"""r=/mnt/$(sed -n "s/^WKG_DEV=[\"']\{0,1\}\([^\"'; ]*\).*/\1/p" /etc/rc.d/PUPSTATE | tail -n 1); fi; """)
 # Points GRUB at the one BLS entry whose ostree= leads to a deployment other
 # than the booted one, by grubenv's `default`, and prints the entry's ID
 # (ht1.sh's OSTREE_OTHER, docs/design/bazzite.md B6).
@@ -572,7 +588,7 @@ def rollback_boots(root, vm, run, restores, host_key_is_pinned):
     """The restored ostree system's rollback booted once, then its default
     again, each checked by bs1-verify --boot against the baseline.  False if
     the guest stopped answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     _, grubenv = root.run("sha256sum </boot/grub2/grubenv", 30)
     rc, out = root.run(OSTREE_OTHER, 60)
     entry = out.strip().splitlines()[-1] if out.strip() else ""
@@ -609,7 +625,7 @@ def steamos_boots(root, vm, run, restores):
     "Both slots bootable after a restore"), each checked by bs1-verify
     --boot against the baseline's slots.txt.  False if the guest stopped
     answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     for which, said in (("other", "the restored other slot"), ("default", "then the restored default slot")):
         root.run("umount /mnt/bs1-backup", 60)
         up = root.reboot(vm.proc, command=STEAMOS_OTHER)
@@ -628,7 +644,7 @@ def sysupdate_boots(root, vm, run, restores):
     its default again by a plain reboot (the one-shot is spent), each
     checked by bs1-verify --boot against the baseline's sysupdate.txt.
     False if the guest stopped answering."""
-    drive = f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup"
+    drive = f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup"
     rec = f"/mnt/bs1-backup/backshot1/runs/{run}/baseline/sysupdate.txt"
     _, out = root.run(f"awk '$1 == \"uki\" && / selected=no/ {{ for (i = 3; i <= NF; i++) if ($i ~ /^base=/) print substr($i, 6) }}' {rec}", 60)
     other = [x for x in out.split() if x.endswith(".efi")]
@@ -848,7 +864,7 @@ def main():
             break
     if (a.luks_typed or a.strip_embedded_key) and not passfile:
         sys.exit(f"{a.guest_dir} has no luks-keyfile, console-passphrase, luks-passphrase, zfs-passphrase or recovery-key")
-    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
+    mount_drive = f"mkdir -p /mnt/bs1-backup; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do mount -t ext4 LABEL={LABEL} /mnt/bs1-backup 2>/dev/null && break; sleep 2; done; mountpoint -q /mnt/bs1-backup"
 
     def boot(name, disks, typed=False, delays=(25, 50, 80), pick=None):
         """A QEMU of the guest; typed: its LUKS prompt is answered, on the
@@ -1056,7 +1072,12 @@ def main():
         print(root.run("for p in /proc/[0-9]*; do echo \"$(cat $p/comm 2>/dev/null): $(tr '\\0' ' ' <$p/cmdline 2>/dev/null)\"; done | grep -iE 'avahi|dbus'", 30)[1], flush=True)
         return False
 
-    check(mdns_up(), "avahi-daemon is running")
+    _, easyos = root.run(EASYOS_PROBE, 30)
+    easyos = "easyos-system" in easyos
+    if easyos:
+        print("  (no mDNS: EasyOS has no avahi-daemon; BackShot1 reaches it by its address, BS1_HOST, as this run does by 127.0.0.1)", flush=True)
+    else:
+        check(mdns_up(), "avahi-daemon is running")
     if fails:
         return failed(vm)
     # Whether the source booted through an entry of its own (one on a
@@ -1207,7 +1228,7 @@ def main():
             vm.stop()
             return 1
         check(host_key_is_pinned(), "the stick presents the fixed host key")
-        rescue.run(f"sudo -n sh -c 'mkdir -p /mnt/bs1-backup; mount LABEL={LABEL} /mnt/bs1-backup'")
+        rescue.run(f"sudo -n sh -c 'mkdir -p /mnt/bs1-backup; mount -t ext4 LABEL={LABEL} /mnt/bs1-backup'")
         by_name = by_active = None
         if a.bystander:
             by_name, by_active = bystander_seen(rescue)
@@ -1252,13 +1273,17 @@ def main():
         vm = boot(f"restored{attempt}", [internal_disk(internal, a.bios or by_firmware), usb_drive], typed_restore)
         # A ZFS root is a dataset, which lsblk can't follow; bs1-verify checks its
         # pool.  On ostree / is a composefs overlay, and the disk is /sysroot's.
-        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && r=/sysroot; findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}")
+        # On EasyOS / is an overlay: the working partition's (EASYOS_ROOT).
+        up = root.up(vm.proc, f"r=/; [ -e /run/ostree-booted ] && r=/sysroot; {EASYOS_ROOT}findmnt -no FSTYPE $r | grep -qx zfs || lsblk -snlo NAME \"$(findmnt -n -o SOURCE $r | sed 's/\\[.*//')\" | grep -qx {dev}")
         check(up, "the restored system boots " + ("by itself" if a.bios else "from the disk's removable-media loader, as the source did," if by_firmware else "from NVRAM") + " and answers")
         if up:
             check(host_key_is_pinned(), "the restored system presents the fixed host key")
             # Started by its boot this time, so it's enabled, not just running.
-            check(mdns_up(), "avahi-daemon comes up at boot")
-            rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
+            if easyos:
+                print("  (no mDNS on EasyOS: reached by its address, as the source was)", flush=True)
+            else:
+                check(mdns_up(), "avahi-daemon comes up at boot")
+            rc, out = root.show(f"mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL={LABEL} /mnt/bs1-backup && bash /mnt/bs1-backup/backshot1/bs1-verify {run}; rc=$?; a=$(ls -d {restores}/*[0-9] | tail -n 1); head -n 40 $a/compare.txt; grep -h . $a/lvmid-after.txt 2>/dev/null; exit $rc")
             check(rc == 0, "bs1-verify passes")
             if rc != 0:
                 root.show(f"tail -n 60 $(ls -d {restores}/*[0-9] | tail -n 1)/verify.log")

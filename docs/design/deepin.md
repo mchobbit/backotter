@@ -5,7 +5,8 @@ Status, 2026-12-11: groundwork only, **not yet rehearsed**. Written:
 `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
 `testvm/test2/tests/test_deepin_bootstrap.py` (its unit tests). Nothing has
 booted or installed: the first rehearsal (2026-12-13) stopped at the check of
-`DI_HOOKS_LIST`, before the erase. The findings below come from reading the ISO's files
+`DI_HOOKS_LIST`, the second at the check that the rescue's swap is gone, both
+before the erase. The findings below come from reading the ISO's files
 and deepin-installer's source. bko-holt and BackShot1 are unchanged; the
 last section lists what they lack.
 
@@ -183,10 +184,15 @@ not a hand-made layout, so the install is what deepin's installer produces.
 8. Only now, after every check of the ISO, its installer and the merged
    config, it turns the rescue's own swap off (zram0, through its systemd
    unit, until the end; lsblk lists it before an NVMe disk, so
-   `generate_fstab` could pick it) and erases the disk: deactivates its VGs
-   and closes its LUKS mappings (twice, as either can hold the other), refuses
-   an md, bcache or other stacked device still on it (wipefs would write
-   through it to its other members), and wipes the disk and its partitions.
+   `generate_fstab` could pick it). The kernel sends no uevent when zram0 is
+   reset to 0 bytes, and lsblk 2.40 and 2.41 list empty devices with the type
+   udev's database still holds (seen in the rehearsal's run 2), so the script
+   has udev look at zram0 again, then checks the rescue's lsblk and the live
+   root's: neither may show a swap off the disk. Only then it erases the
+   disk: deactivates its VGs and closes its LUKS mappings (twice, as either
+   can hold the other), refuses an md, bcache or other stacked device still
+   on it (wipefs would write through it to its other members), and wipes the
+   disk and its partitions.
 9. Runs every job in `DI_HOOKS_LIST` order (before_chroot; in_chroot;
    after_chroot; ostree; user_config; cleanup), through `hook_manager.sh`,
    as `HooksManagerPrivate::install` does, each directory's entries in
@@ -194,6 +200,11 @@ not a hand-made layout, so the install is what deepin's installer produces.
    so `_` sorts before letters (`04_set_kernel` before
    `04_setup_bootloader`; `sort -f` would fold to upper case and swap
    them). Each job's stdin is `/dev/null`.
+   `deepin-installer-parted` runs through a wrapper in the chroot's `/run`
+   which afterwards has udev read the disk's new partitions and LVs again,
+   waits until lsblk shows a type on each, and stops if it shows a swap off
+   the disk. The hooks read lsblk right after it (`shrink_filesystem`), and
+   the installer's own `udevadm settle` does nothing in a chroot.
 10. With the target still mounted as the installer leaves it, it:
     - checks `user_config/01_bko_password` took the password file;
     - checks the passphrase opens p3 and that crypttab is the one line above;

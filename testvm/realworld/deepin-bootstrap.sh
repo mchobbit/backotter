@@ -6,7 +6,7 @@
 # jobs (/usr/share/deepin-installer/tools/hooks), run in the order the GUI's
 # HooksManager runs them.  Groundwork for BackShot1 on the A100;
 # docs/design/deepin.md has the research.  NOT YET REHEARSED:
-# the one run so far (deepin-bootstrap-qemu.sh is the rehearsal) stopped
+# the runs so far (deepin-bootstrap-qemu.sh is the rehearsal) stopped
 # before the erase.  As root, on the rescue:
 #
 #   deepin-bootstrap.sh [--luks] SERIAL ISO KEYS_DIR [HOSTNAME [TIMEZONE]]
@@ -95,9 +95,13 @@
 # setup_swap leaves LVs alone), generate_fstab writes the first swap lsblk
 # shows, of any kind.  So a swap on any disk but SERIAL's stops this before
 # the erase, and the rescue's own (zram0, which lsblk lists before an NVMe
-# disk) is off from just before the erase to the end.  Everything this mounts
-# is in a mount namespace of its own, so nothing of the chroot outlives the
-# run.
+# disk) is off, and gone from udev's database, from just before the erase to
+# the end.  lsblk takes a device's type and UUID from that database, also in
+# the chroot, where udevadm settle does nothing: a wrapper around
+# deepin-installer-parted (in the chroot's /run) has udev read the new
+# partitions and LVs again before the installer looks at them.  Everything
+# this mounts is in a mount namespace of its own, so nothing of the chroot
+# outlives the run.
 #
 # openssh-server's debs: from ISO's name with .debs for .iso beside it, if
 # its SHA256SUMS checks; otherwise downloaded once (this needs the network)
@@ -128,6 +132,7 @@ LIVE=/usr/lib/live/mount/medium          # the installer's DI_LIVE_DIR_ENV
 CONF=/etc/deepin-installer/deepin-installer.conf
 TOOLS=/usr/share/deepin-installer/tools
 CRYPT_MAP=luks_crypt0
+SYS_BLOCK=/sys/block
 # The ISO's grub.cfg, "Install Deepin 25 with kernel 6.18 desktop", as GRUB
 # hands it to the kernel.
 LIVE_CMDLINE="BOOT_IMAGE=/live/vmlinuz.efi boot=live union=overlay livecd-installer locales=zh_CN.UTF-8 console=tty splash --"
@@ -295,23 +300,39 @@ swap_unit() {
     [[ $(systemctl show --property=ActiveState --value "$u" 2>/dev/null) == active ]] || return 1
     printf '%s\n' "$u"
 }
+# zram_forget DEV: DEV (/dev/zramN, its swap unit stopped) emptied, and udev
+# told.  Stopping its setup service (BindsTo= the swap unit, so it was going
+# down anyway) resets it to 0 bytes, but the kernel sends no uevent for a
+# change to size 0: udev's database would say ID_FS_TYPE=swap until the next
+# boot, and lsblk (2.40 and 2.41: it hides no empty device but a loop)
+# would show it.
+zram_forget() {
+    local z=${1#/dev/}
+    systemctl stop "systemd-zram-setup@$z.service" || true
+    for _ in $(seq 20); do
+        [[ $(cat "$SYS_BLOCK/$z/size") != 0 ]] || break
+        echo 1 2>/dev/null >"$SYS_BLOCK/$z/reset" || true
+        sleep 0.5
+    done
+    [[ $(cat "$SYS_BLOCK/$z/size") == 0 ]] || die "the rescue's $1 didn't reset"
+    timeout 60 udevadm trigger --action=change --settle "$1" || die "udev didn't look at $1 again"
+}
 # host_swaps_off SWAPS: every swap in SWAPS (/proc/swaps) off until the end,
-# each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none).  A
-# unit's goes off through systemctl: after a bare swapoff (the installer's
-# swapoff -a) systemd resets zram0 only some time later, as
-# systemd-zram-setup@zram0.service is BindsTo= dev-zram0.swap, and until then
-# lsblk may still show it as a swap.
+# each recorded in HOST_SWAPS as "DEV PRIORITY UNIT" (UNIT - for none) before
+# it is touched, so cleanup brings it back whatever fails here.  A unit's goes
+# off through systemctl, and a zram device with it (zram_forget).
 host_swaps_off() {
     local s prio u
     while read -r s _ _ _ prio; do
         [[ $s == /* ]] || continue
-        if u=$(swap_unit "$s"); then
-            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
-        else
-            u=-
-            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
-        fi
+        u=$(swap_unit "$s") || u=-
         HOST_SWAPS+=("$s $prio $u")
+        if [[ $u == - ]]; then
+            swapoff "$s" || die "couldn't turn the rescue's swap $s off"
+        else
+            systemctl stop "$u" || die "couldn't stop the rescue's swap $s ($u)"
+            case $s in /dev/zram*) zram_forget "$s" ;; esac
+        fi
         echo "the rescue's swap $s is off until the end (priority $prio$([[ $u == - ]] || echo ", $u"))"
     done < <(tail -n +2 "$1")
 }
@@ -468,6 +489,12 @@ in_r() {
 deepin_sh() {        # deepin_sh SCRIPT: bash in the chroot, the installer's environment and functions loaded
     in_r bash -c "set -e; source $TOOLS/scripts/init_environment.sh >/dev/null; source \$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh; $1"
 }
+# other_swaps: the swaps off DISK, as this system's lsblk shows them, then as
+# the live root's (the installer's) does.  && keeps a failed lsblk a failure.
+other_swaps() {
+    lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")" &&
+        in_r lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(in_r lsblk -lnpo NAME "$DISK")"
+}
 echo "live root: $(sed -n 's/^PRETTY_NAME=//p' "$R/usr/lib/os-release"), immutable base $(cat "$R/etc/immutable.conf/base-name"), kernel $KVER"
 
 step "the installer's config (deepin-installer-config init, then the GUI's settings)"
@@ -576,16 +603,11 @@ fi
 cp "$DEBS"/*.deb "$W/oem/deb/"
 sed 's/^/  /' "$DEBS/SHA256SUMS"
 
-# The rescue's own swap off, and out of lsblk's sight (zram0's reset follows
-# its swap unit's stop), or generate_fstab could write it into the installed
-# fstab.
+# The rescue's own swap off, and out of lsblk's sight, or generate_fstab could
+# write it into the installed fstab.
 step "the rescue's own swap off"
 host_swaps_off /proc/swaps
-for _ in $(seq 20); do
-    foreign=$(lsblk -rnpo NAME,FSTYPE,TYPE | swaps_outside "$(lsblk -lnpo NAME "$DISK")")
-    [[ -n $foreign ]] || break
-    sleep 0.5
-done
+foreign=$(other_swaps) || die "couldn't list the swaps with lsblk, here or in the live root"
 [[ -z $foreign ]] || die "lsblk still shows swap off $DISK: $(echo $foreign); the installer would write it into the installed fstab"
 
 # The erase comes only now, after every check of the ISO, its installer and
@@ -607,11 +629,37 @@ blockdev --rereadpt "$DISK"
 udevadm settle
 
 step "the installer's hooks, in DI_HOOKS_LIST's order (HooksManagerPrivate::install)"
+mkdir -p "$R/run/bko-bin"
+cat >"$R/run/bko-bin/deepin-installer-parted" <<'EOF'
+#!/bin/bash
+# BackOtter (deepin-bootstrap.sh): deepin-installer-parted, then udev's view
+# of the disk made fresh.  The hooks read types and UUIDs with lsblk, from
+# udev's database (shrink_filesystem at once, the fstab and crypttab later),
+# and the installer's udevadm settle does nothing in a chroot: a filesystem
+# made before udev watched its device would stay unknown.  BKO_DISK is the
+# disk.
+set -e -o pipefail
+/usr/bin/deepin-installer-parted "$@"
+for n in $(lsblk -lno KNAME "$BKO_DISK" | sort -u); do echo change >"/sys/class/block/$n/uevent"; done
+for _ in $(seq 120); do
+    sleep 0.5
+    blank=$(lsblk -rno KNAME,TYPE,FSTYPE "$BKO_DISK" | awk '$2 != "disk" && $3 == "" { print $1 }')
+    [ -n "$blank" ] || [ -e /run/udev/queue ] || break
+done
+if [ -n "$blank" ]; then echo "deepin-bootstrap: lsblk shows no filesystem type on" $blank >&2; exit 1; fi
+if [ -e /run/udev/queue ]; then echo "deepin-bootstrap: udev is still busy after a minute" >&2; exit 1; fi
+# Still no swap but the disk's (generate_fstab takes the first lsblk shows).
+nodes=$(lsblk -lnpo NAME "$BKO_DISK")
+other=$(lsblk -rnpo NAME,FSTYPE | awk '$2 == "swap" { print $1 }' | { grep -vxF "$nodes" || true; })
+if [ -n "$other" ]; then echo "deepin-bootstrap: lsblk shows swap off $BKO_DISK:" $other >&2; exit 1; fi
+EOF
+chmod 755 "$R/run/bko-bin/deepin-installer-parted"
 cat >"$R/run/bko-run-hooks.sh" <<'EOF'
 set -e
 source /usr/share/deepin-installer/tools/scripts/init_environment.sh >/dev/null
 source "$DI_INSTALL_TOOLS_DIR_ENV/scripts/function_include.sh"
 mkdir -p /var/log/deepin-installer
+export BKO_DISK=$1 PATH=/run/bko-bin:$PATH
 IFS=';' read -ra steps <<<"$(installer_get DI_HOOKS_LIST)"
 for d in "${steps[@]}"; do
     [ -d "$d" ] || continue
@@ -628,7 +676,7 @@ echo BKO-HOOKS-OK
 EOF
 t0=$(date +%s)
 rc=0
-in_r bash /run/bko-run-hooks.sh 2>&1 | tee "$W/hooks.log" || rc=$?
+in_r bash /run/bko-run-hooks.sh "$DISK" 2>&1 | tee "$W/hooks.log" || rc=$?
 echo "the hooks took $(( $(date +%s) - t0 )) s"
 grep -qx BKO-HOOKS-OK "$W/hooks.log" || die "the installer's hooks didn't finish (exit $rc): $(grep -m1 BKO-HOOK-FAILED "$W/hooks.log" || tail -n 3 "$W/hooks.log")"
 

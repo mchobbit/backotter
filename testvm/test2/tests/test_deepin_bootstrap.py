@@ -54,7 +54,8 @@ def pinned(name):
 
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in ("EFI_MIB", "BOOT_MIB", "ROOTA_MIB", "SWAP_MAX_MIB", "CRYPT_MAP"))
 FUNCTIONS = ["die", "check_passphrase", "swap_mib", "partition_policy", "installer_settings", "set_kernel_rewrite",
-             "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "host_swaps_off",
+             "root_home", "crypttab_ok", "serial_disks", "swaps_outside", "swap_unit", "zram_forget",
+             "host_swaps_off", "other_swaps",
              "host_swaps_back", "fstab_swaps", "has_step", "take_apart", "nvram_entry"]
 
 
@@ -392,35 +393,136 @@ class Disks(Base):
     def test_zram_is_refused_only_if_it_stays(self):
         """The first guard leaves the rescue's zram out; host_swaps_off turns
         it off, and the look right before the erase leaves nothing out."""
-        guards = re.findall(r"^ *foreign=\$\((.*)\)$", TEXT, re.M)
-        self.assertEqual(len(guards), 2)
+        guard = re.search(r"^foreign=\$\((lsblk .*)\)$", TEXT, re.M).group(1)
         lsblk = "/dev/nvme0n1  disk\n/dev/zram0 swap disk\n"
-        stub = "DISK=/dev/nvme0n1; lsblk() { if [[ $1 == -lnpo ]]; then echo /dev/nvme0n1; else printf '%s' \"$LS\"; fi; }\n"
-        for guard, want in zip(guards, ("", "/dev/zram0\n")):
-            self.assertEqual(self.out(f"LS='{lsblk}'\n{stub}{guard}"), want, guard)
-        self.assertEqual(self.out(f"LS='{lsblk}/dev/mapper/vg-swap swap lvm\n'\n{stub}{guards[0]}"), "/dev/mapper/vg-swap\n")
+        stub = ("DISK=/dev/nvme0n1; lsblk() { if [[ $1 == -lnpo ]]; then echo /dev/nvme0n1; else printf '%s' \"$LS\"; fi; }\n"
+                "in_r() { local LS=$INNER; \"$@\"; }\n")
+        clean = "/dev/nvme0n1  disk\n/dev/zram0  disk\n"
+        self.assertEqual(self.out(f"LS='{lsblk}'\n{stub}{guard}"), "")
+        self.assertEqual(self.out(f"LS='{lsblk}/dev/mapper/vg-swap swap lvm\n'\n{stub}{guard}"), "/dev/mapper/vg-swap\n")
+        # Right before the erase: neither this system's lsblk nor the live
+        # root's may show it, and an lsblk that fails is no "none".
+        for here, there, want in ((clean, clean, ""), (lsblk, clean, "/dev/zram0\n"), (clean, lsblk, "/dev/zram0\n")):
+            self.assertEqual(self.out(f"LS='{here}' INNER='{there}'\n{stub}other_swaps"), want)
+        for broken in ("lsblk() { return 1; }", "in_r() { return 1; }"):
+            self.assertNotEqual(self.sh(f"LS='{clean}' INNER='{clean}'\n{stub}{broken}\nforeign=$(other_swaps) || exit 9")[0], 0, broken)
+        self.assertIn('foreign=$(other_swaps) || die', TEXT)
         off, erase = TEXT.index("\nhost_swaps_off /proc/swaps\n"), TEXT.index("\nwipefs -a")
         self.assertLess(TEXT.index("\ntrap cleanup EXIT\n"), off)
         self.assertLess(off, TEXT.index("lsblk still shows swap off $DISK"))
         self.assertLess(TEXT.index("lsblk still shows swap off $DISK"), erase)
 
+    def swaps(self, body, reset="echo 0 >\"$SYS_BLOCK/zram0/size\"", sleep=":"):
+        """BODY with systemctl, swapoff, udevadm and /sys/block faked; RESET is
+        what stopping zram0's setup service does."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "zram0").mkdir()
+            (Path(d) / "zram0" / "size").write_text("8044536\n")
+            (Path(d) / "zram0" / "reset").write_text("")
+            (Path(d) / "swaps").write_text("Filename Type Size Used Priority\n/dev/zram0 partition 4022268 0 100\n"
+                                           "/dev/sdz9 partition 1000 0 -2\n")
+            return self.sh(f"""SYS_BLOCK={d}
+HOST_SWAPS=()
+systemd-escape() {{ [[ $3 == /dev/zram0 ]] && echo dev-zram0.swap || echo dev-sdz9.swap; }}
+systemctl() {{
+    if [[ $1 == show ]]; then [[ $4 == dev-zram0.swap ]] && echo active || echo inactive; return; fi
+    echo "systemctl $*"
+    if [[ $* == "stop systemd-zram-setup@zram0.service" ]]; then {reset}; fi
+}}
+swapoff() {{ echo "swapoff $*"; }}
+swapon() {{ echo "swapon $*"; }}
+timeout() {{ shift; "$@"; }}
+udevadm() {{ echo "udevadm $*, size $(cat "$SYS_BLOCK/zram0/size")"; }}
+sleep() {{ {sleep}; }}
+{body}
+""".replace("SWAPS_FILE", f"{d}/swaps"))
+
     def test_host_swaps_go_off_and_come_back(self):
-        stubs = ("HOST_SWAPS=()\nsystemd-escape() { [[ $3 == /dev/zram0 ]] && echo dev-zram0.swap || echo dev-sdz9.swap; }\n"
-                 "systemctl() { if [[ $1 == show ]]; then [[ $4 == dev-zram0.swap ]] && echo active || echo inactive; "
-                 "else echo \"systemctl $*\"; fi; }\n"
-                 "swapoff() { echo \"swapoff $*\"; }\nswapon() { echo \"swapon $*\"; }\n")
-        with tempfile.NamedTemporaryFile("w") as f:
-            f.write("Filename Type Size Used Priority\n/dev/zram0 partition 4022268 0 100\n/dev/sdz9 partition 1000 0 -2\n")
-            f.flush()
-            out = self.out(f"{stubs}host_swaps_off {f.name}\nhost_swaps_back\nhost_swaps_back\n")
+        rc, out, err = self.swaps("host_swaps_off SWAPS_FILE\nhost_swaps_back\nhost_swaps_back")
+        self.assertEqual(rc, 0, err)
+        # udev looks at zram0 again once it is empty: the kernel sends no
+        # uevent for that, and lsblk shows empty devices by udev's database.
         self.assertEqual([l for l in out.splitlines() if not l.startswith("the rescue's")],
-                         ["systemctl stop dev-zram0.swap", "swapoff /dev/sdz9", "systemctl start dev-zram0.swap", "swapon /dev/sdz9"])
+                         ["systemctl stop dev-zram0.swap", "systemctl stop systemd-zram-setup@zram0.service",
+                          "udevadm trigger --action=change --settle /dev/zram0, size 0", "swapoff /dev/sdz9",
+                          "systemctl start dev-zram0.swap", "swapon /dev/sdz9"])
+
+    def test_zram_whose_service_could_not_reset_it(self):
+        rc, out, err = self.swaps("zram_forget /dev/zram0", reset=":",
+                                  sleep='[[ $(cat "$SYS_BLOCK/zram0/reset") != 1 ]] || echo 0 >"$SYS_BLOCK/zram0/size"')
+        self.assertEqual(rc, 0, err)
+        self.assertIn("udevadm trigger --action=change --settle /dev/zram0, size 0", out)
+
+    def test_a_swap_that_fails_to_go_comes_back_in_cleanup(self):
+        rc, out, err = self.swaps("trap host_swaps_back EXIT\nhost_swaps_off SWAPS_FILE", reset=":")
+        self.assertEqual(rc, 1)
+        self.assertIn("didn't reset", err)
+        self.assertNotIn("udevadm", out)
+        self.assertEqual(out.splitlines()[-1], "systemctl start dev-zram0.swap")
         self.assertIn("host_swaps_back", function("cleanup"))
 
     def test_fstab_swaps(self):
         fstab = ("UUID=1 / ext4 rw 0 1\n# UUID=9 none swap sw 0 0\nUUID=2 none swap defaults,pri=-1 0 0\n"
                  "/dev/mapper/vg1-SWAP none swap sw 0 0\n/persistent/home /home none defaults,bind 0 0\n")
         self.assertEqual(self.out("fstab_swaps", fstab), "UUID=2\n/dev/mapper/vg1-SWAP\n")
+
+
+class PartedWrapper(unittest.TestCase):
+    """/run/bko-bin/deepin-installer-parted: the real one, then udev's view of
+    the disk made fresh."""
+    GOOD = "nvme0n1 disk \nnvme0n1p1 part vfat\nnvme0n1p3 part crypto_LUKS\ndm-0 crypt LVM2_member\ndm-1 lvm swap\n"
+
+    def run_wrapper(self, table, swaps="/dev/zram0 \n/dev/mapper/vg1-SWAP swap\n", parted="echo \"parted $*\"", queue=False):
+        body = re.search(r"bko-bin/deepin-installer-parted\" <<'EOF'\n(.*?)^EOF$", TEXT, re.M | re.S).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("table", table), ("swaps", swaps), ("parted", f"#!/bin/bash\n{parted}\n")):
+                (Path(d) / name).write_text(text)
+            (Path(d) / "parted").chmod(0o755)
+            if queue:
+                (Path(d) / "queue").write_text("")
+            for n in ("nvme0n1", "nvme0n1p1", "nvme0n1p3", "dm-0", "dm-1"):
+                (Path(d) / "class" / n).mkdir(parents=True)
+            for a, b in (("/usr/bin/deepin-installer-parted", f"{d}/parted"), ("/sys/class/block", f"{d}/class"),
+                         ("/run/udev/queue", f"{d}/queue")):
+                self.assertIn(a, body)
+                body = body.replace(a, b)
+            stub = f"""sleep() {{ :; }}
+lsblk() {{
+    case $2 in
+    KNAME) awk '{{ print $1 }}' {d}/table ;;
+    KNAME,TYPE,FSTYPE) cat {d}/table ;;
+    NAME,FSTYPE) cat {d}/swaps ;;
+    NAME) printf '%s\\n' /dev/nvme0n1 /dev/nvme0n1p1 /dev/mapper/vg1-SWAP ;;
+    esac
+}}
+"""
+            r = subprocess.run([BASH, "-c", stub + body, "wrapper", "-m", "2", "-c", "x.json"], capture_output=True, text=True,
+                               env={**os.environ, "BKO_DISK": "/dev/nvme0n1"}, timeout=60)
+            told = sorted(p.parent.name for p in Path(d).glob("class/*/uevent") if p.read_text() == "change\n")
+            return r.returncode, r.stdout, r.stderr, told
+
+    def test_udev_is_told_of_every_node(self):
+        rc, out, err, told = self.run_wrapper(self.GOOD)
+        self.assertEqual((rc, out), (0, "parted -m 2 -c x.json\n"), err)
+        self.assertEqual(told, ["dm-0", "dm-1", "nvme0n1", "nvme0n1p1", "nvme0n1p3"])
+
+    def test_refusals(self):
+        rc, _, err, _ = self.run_wrapper(self.GOOD.replace("dm-1 lvm swap", "dm-1 lvm "))
+        self.assertEqual(rc, 1)
+        self.assertIn("no filesystem type on dm-1", err)
+        rc, _, err, _ = self.run_wrapper(self.GOOD, swaps="/dev/zram0 swap\n/dev/mapper/vg1-SWAP swap\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("swap off /dev/nvme0n1: /dev/zram0", err)
+        rc, _, err, _ = self.run_wrapper(self.GOOD, queue=True)
+        self.assertEqual(rc, 1)
+        self.assertIn("udev is still busy", err)
+        rc, _, _, told = self.run_wrapper(self.GOOD, parted="exit 3")
+        self.assertEqual((rc, told), (3, []))
+
+    def test_the_hooks_find_it_first(self):
+        self.assertIn("export BKO_DISK=$1 PATH=/run/bko-bin:$PATH\n", TEXT)
+        self.assertIn('in_r bash /run/bko-run-hooks.sh "$DISK"', TEXT)
+        self.assertLess(TEXT.index('chmod 755 "$R/run/bko-bin/deepin-installer-parted"'), TEXT.index("in_r bash /run/bko-run-hooks.sh"))
 
 
 class TakeApart(Base):

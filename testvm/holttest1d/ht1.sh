@@ -991,6 +991,10 @@ rf_health() {
 # runlevel, or rc-status shows a service starting) and dinit (while dinitctl
 # list shows one starting, "<<"), and PCLinuxOS (while its rc, or the prcsys
 # it starts the services by, runs).  Each wait logs on stderr.
+# systemd is PID 1's name or executable, not /run/systemd/system alone:
+# KaOS's dinit makes that directory (its rcboot.sh) with no systemctl there,
+# so run kaos1 compared nothing with nothing ("as the source's ()").  Where
+# neither tells (a PID 1 that is only "init"), systemctl decides.
 BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     # EasyOS (BusyBox init): /etc/rc.d/rc[.]services starts each executable
     # /etc/init.d script; until it ends (300 s at most), then the daemons of
@@ -1004,7 +1008,8 @@ BOOTSTATE='if grep -qs "^DISTRO_NAME_NORMAL=.EasyOS" /etc/DISTRO_SPECS; then
     for p in sshd-backshot1:sshd network-manager:NetworkManager; do
         [ -x "/etc/init.d/${p%%:*}" ] || continue; pidof "${p#*:}" >/dev/null || echo "down ${p%%:*}"
     done | sort
-elif [ -d /run/systemd/system ]; then
+elif [ -d /run/systemd/system ] && { p=$(cat /proc/1/comm 2>/dev/null); [ "$p" = systemd ] || p=$(readlink /proc/1/exe 2>/dev/null) || p=
+        case ${p##*/} in systemd|"systemd (deleted)") ;; ""|init|"init (deleted)") command -v systemctl >/dev/null ;; *) false ;; esac; }; then
     timeout 300 systemctl is-system-running --wait; systemctl --failed --no-legend --plain | awk "{print \$1}" | sort
 elif command -v rc-status >/dev/null; then
     echo openrc

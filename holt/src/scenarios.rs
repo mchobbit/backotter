@@ -20,6 +20,7 @@ mod easyos;
 mod espcopies;
 mod gentoo_bls;
 mod gnomeos;
+mod kaos;
 mod mageia;
 mod openindiana;
 mod pclinuxos;

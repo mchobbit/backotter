@@ -61,7 +61,20 @@ Checked by reading each image's volume id with a 32-byte range request:
 | bootonly.iso | `4_0_5__AMD64_BO` |
 | dvd1.iso (4710864896 bytes) | `4_1_0__AMD64_DVD` |
 
-`4.0.9/`'s disc1 is `4_0_9__AMD64_CD`, a true 4.0.9. So "The ISO" below
+`4.0.9/`'s disc1 is `4_0_9__AMD64_CD`, a true 4.0.9.
+
+The dvd1 (downloaded 2026-12-13 to Bigfoot's `~/backotter-work/midnightbsd-dl/`,
+SHA-256 `d4398aa1127c706cbd039e5f4173f90775da16a5a91bce7ede400a0f1c862869`,
+matching both checksum files) boots a real 4.1.0 live system: its kernel is
+`MidnightBSD 4.1.0 stable/4.1-n14581-7c2a7f74a8`, and its
+`bin/midnightbsd-version` says 4.1.0. But the sets it installs, in
+`usr/midnightbsd-dist/`, are 4.0.5's. base.txz's `midnightbsd-version` says
+4.0.5, and kernel.txz's kernel is `4.0.5 stable/4.0-n13794-ebf9c891ff`.
+Its MANIFEST is byte-for-byte the same as the mirror's network-install
+sets in `releases/amd64/4.1.0/`, so a network install gives 4.0.5 too. In
+short, no stock install of "4.1.0" installs 4.1.0: the release's sets are
+4.0.5's. The only installed 4.1 is one upgraded from source (stable/4.1),
+as the release notes describe. So "The ISO" below
 describes 4.0.5, not 4.1.0, and so does M1's check on paper.
 
 ## The ISO (inspected read-only, 2026-12-13; a 4.0.5 build, above)
@@ -264,7 +277,8 @@ freebsd-bs1.md:848.
 
 ## Decisions for the user
 
-- **D4. Which release to pin** (new, 2026-12-13). The user chose 4.1.0, but
+- **D4. Which release to pin** (new, 2026-12-13; the dvd1 finding above
+  changes it: no 4.1.0 media installs 4.1.0). The user chose 4.1.0, but
   its disc1 is a 4.0.5 build. Options: the 4.1.0 dvd1 ISO (4.7 GB, a real
   4.1.0, with prowld to check); 4.0.9's disc1 (a true 4.0.9); or 4.0.5, as
   already built. The support row is `MidnightBSD 4` either way.

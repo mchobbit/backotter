@@ -1,5 +1,5 @@
 """BackShot1's testbeds (README.md, "Testbeds"): a100 (the machine called
-thinkpad until 2026-12-13), x13 and choubox, each a conf beside the driver.
+thinkpad until 2026-12-13), x13 and g3 (choubox until then), each a conf beside the driver.
 Which conf BS1_CONF means, the names the machine may answer to, state and lock
 by machine, the refusals (another machine's disk, a testbed that isn't ready,
 BACKUP_REPO without the scripts for it), and a backup from before the rename.
@@ -29,7 +29,7 @@ if os.geteuid() == 0:
 TESTS = Path(__file__).resolve().parent
 BS1 = TESTS.parent.parent / "realworld" / "backshot1"
 BASH = shutil.which("bash")
-A100, X13, CHOUBOX = "S7XMNF0Y787118", "214532A60C34", "TTSMA259LX00914"
+A100, X13, G3 = "S7XMNF0Y787118", "214532A60C34", "TTSMA259LX00914"
 RUN = "debian-13-20261201-101010"
 NONE = object()     # go(conf=NONE): no BS1_CONF at all
 
@@ -181,14 +181,15 @@ class Confs(unittest.TestCase):
         return dict(ln.split("=", 1) for ln in r.stdout.splitlines())
 
     def test_the_three(self):
-        a, x, c = (self.read(f"{n}.conf") for n in ("a100", "x13", "choubox"))
+        a, x, c = (self.read(f"{n}.conf") for n in ("a100", "x13", "g3"))
         self.assertEqual((a["SOURCE_HOST"], a["INTERNAL_SERIAL"], a["BACKUP_LABEL"], a["ONBOARD_MACS"]),
                          ("a100", A100, "bs1-a100", "1c:83:41:e8:f7:38"))
         self.assertEqual((x["SOURCE_HOST"], x["INTERNAL_SERIAL"], x["BACKUP_LABEL"], x["ONBOARD_MACS"]),
                          ("x13", X13, "bs1-x13", "84:a9:38:9f:66:52"))
         self.assertEqual((c["SOURCE_HOST"], c["INTERNAL_SERIAL"], c["BACKUP_LABEL"], c["ONBOARD_MACS"]),
-                         ("choubox", CHOUBOX, "bs1-choubox", "e0:51:d8:20:b1:d5"))
-        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "", "no"])
+                         ("g3", G3, "bs1-g3", "e0:51:d8:20:b1:d5"))
+        self.assertEqual([k["FORMER_NAMES"] for k in (a, x, c)], ["thinkpad", "thinkpad", "choubox"])
+        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "", "yes"])
         for k in (a, x, c):
             self.assertEqual((k["BACKUP_FSTYPE"], k["BACKUP_REPO"]), ("ext4", "rest:http://bs1@192.168.68.197:8432/bs1"))
 
@@ -209,7 +210,7 @@ class Selection(Case):
                 with self.subTest(args=args, env=env):
                     r, log = self.go(*args, conf=NONE, **env)
                     self.assertEqual((r.returncode, r.stdout, log), (1, "", []))
-                    for n in ("a100", "x13", "choubox", "nothing done"):
+                    for n in ("a100", "x13", "g3", "nothing done"):
                         self.assertIn(n, r.stderr)
                     self.assertFalse(self.locks.exists())
 
@@ -217,7 +218,7 @@ class Selection(Case):
         for args in ([], ["--help"]):
             r, _ = self.go(*args, conf=NONE)
             self.assertEqual(r.returncode, 2)
-            self.assertIn("backshot1 --on a100|x13|choubox STEP", r.stdout)
+            self.assertIn("backshot1 --on a100|x13|g3 STEP", r.stdout)
             self.assertIn("--on a100-bsd is the FreeBSD lane", r.stdout)
             self.assertNotIn("set -euo", r.stdout)
 
@@ -254,7 +255,6 @@ class Selection(Case):
                 r, log = self.go("release-drive", conf=c)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue(log[-1].startswith("root@x13.local sh -s -- 'bs1-x13'"), log)
-        self.assertIn("testbed choubox isn't ready", self.go("release-drive", conf="choubox")[0].stderr)
 
     def test_thinkpad_conf_still_works_and_says_so_once(self):
         self.machine("thinkpad.local", A100)     # a backup from before the rename, restored
@@ -266,6 +266,27 @@ class Selection(Case):
                 self.assertIn("is a100.conf now", r.stderr)
                 self.assertIn("its drive and repository changed too", r.stderr)
                 self.assertTrue(log[-1].startswith("root@thinkpad.local sh -s"), log)
+
+    def test_choubox_is_g3(self):
+        """Its old name, of the conf and of the machine: a notice, and g3's
+        own disk, drive and state."""
+        for name in ("choubox.local", "g3.local"):
+            self.machine(name, G3)
+            for how in (["--on", "choubox"], ["--on", "choubox.conf"], "choubox", "choubox.conf", str(self.here / "choubox.conf")):
+                with self.subTest(name=name, how=how):
+                    args, conf = (how, NONE) if isinstance(how, list) else ([], how)
+                    r, log = self.go(*args, "release-drive", conf=conf)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    notice, testbed = r.stderr.splitlines()
+                    self.assertIn("is g3.conf now (the machine was renamed): using it", notice)
+                    self.assertEqual(testbed, f"backshot1: testbed g3, internal disk {G3} (g3.conf): release-drive")
+                    self.assertTrue(log[-1].startswith(f"root@{name} sh -s -- 'bs1-g3'"), log)
+            shutil.rmtree(self.t / "m" / name)
+        # Another machine under either name is still refused.
+        self.machine("choubox.local", X13)
+        r, log = self.go("--on", "choubox", "phase1", conf=NONE)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"has no disk {G3}, so it isn't g3", r.stderr)
 
     def test_thinkpad_bsd_conf(self):
         self.machine("thinkpad.local", A100)
@@ -295,7 +316,8 @@ class Selection(Case):
             self.assertIn(why, r.stderr)
 
     def test_readiness_is_the_confs_not_the_environments(self):
-        r, log = self.go("phase1", conf="choubox", TESTBED_READY="yes", BACKUP_LABEL="mybig512")
+        self.machine("a100.local", A100)
+        r, log = self.go("phase1", conf=self.conf(TESTBED_READY="no"), TESTBED_READY="yes", BACKUP_LABEL="mybig512")
         self.assertEqual((r.returncode, log), (1, []))
 
 
@@ -521,7 +543,7 @@ class State(Case):
         before ONBOARD_MACS has the ports of both machines there were."""
         (self.t / "arp").write_text(self.ARP)
         usb = "192.0.2.70"
-        for c, own in ((None, ["192.0.2.54"]), ("x13", ["192.0.2.60"]), ("choubox", ["192.0.2.80"]),
+        for c, own in ((None, ["192.0.2.54"]), ("x13", ["192.0.2.60"]), ("g3", ["192.0.2.80"]),
                        (self.conf(SOURCE_HOST="thinkpad"), ["192.0.2.60", "192.0.2.54"])):
             with self.subTest(conf=c):
                 r, _ = self.go("find-rescue", conf=c)
@@ -618,6 +640,9 @@ class WrongMachine(Case):
 
 
 class NotReady(Case):
+    def spare(self):
+        return self.conf("spare.conf", SOURCE_HOST="spare", INTERNAL_SERIAL="SPARE1", ONBOARD_MACS="e0:51:d8:20:b1:d5", TESTBED_READY="no")
+
     def refused(self, why, conf):
         for args in (*WRITES, ["cycle", RUN, "1", "--erase-serial", A100], ["list"], ["plan", RUN], ["preflight"], ["unlock"]):
             with self.subTest(conf=conf, args=args):
@@ -627,9 +652,10 @@ class NotReady(Case):
                 self.assertIn("nothing done", r.stderr)
                 self.assertFalse(self.locks.exists())
 
-    def test_choubox(self):
-        self.machine("choubox.local", CHOUBOX)
-        self.refused("testbed choubox isn't ready (TESTBED_READY=no;", "choubox")
+    def test_no(self):
+        """A made-up testbed: none of the three is unready now."""
+        self.machine("spare.local", "SPARE1")
+        self.refused("testbed spare isn't ready (TESTBED_READY=no;", self.spare())
 
     def test_no_label(self):
         self.machine("a100.local", A100)
@@ -644,8 +670,8 @@ class NotReady(Case):
 
     def test_looking_is_allowed(self):
         (self.t / "arp").write_text("? (192.0.2.80) at e0:51:d8:20:b1:d5 [ether] on eth0\n")
-        self.machine("192.0.2.80", CHOUBOX)
-        r, _ = self.go("find-rescue", conf="choubox")
+        self.machine("192.0.2.80", "SPARE1")
+        r, _ = self.go("find-rescue", conf=self.spare())
         self.assertIn("RESCUE=192.0.2.80", r.stdout, r.stderr)
 
 

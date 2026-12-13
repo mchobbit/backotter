@@ -33,7 +33,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
-| `choubox.conf` | GMKtec NucBox G3 Pro | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-choubox` | **no** |
+| `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
 environment is the same.  **There is no default**: with neither, every step
@@ -44,9 +44,11 @@ driver looks for those MACs on each.
 
 ### Asking for a run
 
-"Run BackShot1 on x13" (or a100, or choubox) is `--on x13` (user, 2026-12-13).
+"Run BackShot1 on x13" (or a100, or g3) is `--on x13` (user, 2026-12-13).
 A request that names no testbed is answered by asking which one, never by a
-default.
+default.  g3 is the former farm host choubox, out of the farm since
+2026-12-13, its data saved on Bigfoot.  "Cleared for wiping" isn't a request:
+no testbed is run on until the user asks for a run there.
 
 It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
 and XFS root".  The session checks holt/README.md's list of supported systems,
@@ -116,8 +118,7 @@ at `wait-host`.  **Untested** on the machines.
   (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
   `xfs` (the default), and it is mounted as that by name.
 - **Refused**: a conf with `TESTBED_READY=no` or an empty `BACKUP_LABEL`
-  (choubox, out of the farm since 2026-12-13, still holds the user's data: it
-  stays `no` until the user's own OK for a wipe), and one with
+  (a machine the user hasn't cleared for wiping; none now), and one with
   `BACKUP_REPO` beside scripts too old for it (no `bs1-rustic`).
   `find-rescue` and `wait-host` run all the same.
 - **Which machine** answers is checked by its internal disk's serial before

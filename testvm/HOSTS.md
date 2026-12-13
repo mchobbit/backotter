@@ -14,11 +14,13 @@ choice: by then its HostTest2 loop cells and HoltTest2, SticTest2, GuestTest2
 and ImgTest2 cells had passed there, in OtterGrind1 runs that named it.
 
 **Choubox is out of the farm since 2026-12-13** (the user's choice): it is a
-BackShot1 bare-metal testbed instead. Its row stays in the table, `enabled`
+BackShot1 bare-metal testbed instead, now the testbed g3 (`g3.conf`, the
+machine's name too since that day). Its row stays in the table under the old
+name, with the records and ledgers kept under it, `enabled`
 and `default` false, so its name and its ports 3300-3399 stay taken; no script
-treats it as a host. Its Debian also holds the user's own projects: until the
-user confirms that its disk may be wiped, nothing on it is touched. What
-follows describes it as a farm host, for a return (a return is "Adding a host"
+treats it as a host. The user approved wiping its disk on 2026-12-13, its data
+saved on Bigfoot; a BackShot1 run there is still only at the user's request.
+What follows describes it as a farm host, for a return (a return is "Adding a host"
 below, from its row). Choubox (the user's GMKtec NucBox G3 Pro: i3-10110U, 4 threads, 15.5 GiB, one
 512 GB SATA SSD) joined the table on 2026-11-17 and the defaults the same day,
 by the user's choice, before its trial runs were done. They stood then: the

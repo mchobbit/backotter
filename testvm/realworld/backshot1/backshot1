@@ -2,7 +2,7 @@
 # BackShot1: a bare-metal backup and restore of a testbed, driven over SSH.
 # Run from the controlling machine; README.md has the whole procedure.
 #
-# Usage: backshot1 --on a100|x13|choubox STEP ..., with STEP one of those below.
+# Usage: backshot1 --on a100|x13|g3 STEP ..., with STEP one of those below.
 # There is no default testbed ("BS1_CONF", below).
 #
 #   backshot1 stage TOOLS_DIR     put the scripts, tools and keys on the backup drive
@@ -67,7 +67,7 @@
 #
 # NAME is a run, or a distro for its newest backup: ubuntu-26.10, debian-13.
 #
-# --on names the testbed: a100, x13 or choubox, for a100.conf and so on beside
+# --on names the testbed: a100, x13 or g3, for a100.conf and so on beside
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
 # neither, nothing runs.  A testbed that isn't ready refuses every step that
 # writes (README.md, "Testbeds").
@@ -79,7 +79,7 @@ die() { echo "backshot1: $*" >&2; exit 1; }
 
 usage() { sed -n '3,74p' "$0"; exit 2; }
 if [[ ${1:-} == --on ]]; then
-    [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or choubox"
+    [[ -n ${2:-} ]] || die "--on wants a testbed: a100, x13 or g3"
     export BS1_CONF=$2    # exported: this script's calls of itself need it
     shift 2
 fi
@@ -87,18 +87,19 @@ case ${1:-} in ''|-h|--help|help) usage ;; esac
 # The testbed's conf: a name beside this, with or without .conf, or a path.
 # Never a default: a forgotten one would wipe a machine nobody named.
 conf=${BS1_CONF:-}
-[[ -n $conf ]] || die "which testbed? There is no default: --on a100, --on x13 or --on choubox, before the step (or BS1_CONF): nothing done"
+[[ -n $conf ]] || die "which testbed? There is no default: --on a100, --on x13 or --on g3, before the step (or BS1_CONF): nothing done"
 if [[ $conf != */* ]]; then
     if [[ ! -e $here/$conf && -e $here/$conf.conf ]]; then conf=$conf.conf; fi
     conf=$here/$conf
 fi
-# The A100 was "thinkpad" until 2026-12-13, and other branches' sessions still
-# name its confs so.  Exported, so this script's calls of itself don't repeat
+# The A100 was "thinkpad" and g3 "choubox" until 2026-12-13, and other branches'
+# sessions still name their confs so.  Exported, so this script's calls of itself don't repeat
 # the notice.
 if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
     case ${conf##*/} in
     thinkpad|thinkpad.conf) renamed=a100.conf ;;
     thinkpad-bsd|thinkpad-bsd.conf) renamed=a100-bsd.conf ;;
+    choubox|choubox.conf) renamed=g3.conf ;;
     *) renamed= ;;
     esac
     if [[ -n $renamed ]]; then

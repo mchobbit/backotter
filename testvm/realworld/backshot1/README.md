@@ -1546,6 +1546,53 @@ Linux later).  Built 2026-12-09 (GN10):
   as vm-run's options give them; the recovery key from the guest's
   `recovery-key`.
 
+## KDE Linux: image files, an /etc layer per version, family U
+
+KDE Linux (docs/design/kde-linux.md, K10) is a sysupdate image too, with
+no slots: the btrfs top level at `/system` holds an erofs image file per
+version (`kde-linux_V.erofs`), each version's `/etc` layer
+(`etc.mstack.v/etc_V.mstack`) and `@system`, the running `/`; the ESP
+(systemd-boot, a UKI per version) is gpt-auto's automount at `/boot`.
+`is_kdelinux` (bs1-common) knows it by `ID=kde-linux` and its
+`50-root-x86-64-erofs.transfer`; everything of GNOME OS's above holds but
+the raw partitions, and:
+
+- **bs1-adopt** installs nothing (`image_system`: "KDE Linux").  Its `/etc`
+  changes (host name, sshd, the fixed host key, the LUKS record) land in the
+  booted version's layer only; an update copies it.  Adopt before the
+  update, or boot each version and adopt there too: adopt names the other
+  versions whose layer lacks the fixed host key.
+- **Updates held:** besides sysupdate's units, the delta proxy
+  `kde-linux-sysupdated` (.socket and .service: stopped, masked --runtime;
+  in `UPDATERS`).  KDE Linux has no update timer; leave Discover alone.
+- **Phase 1** also refuses what dump refuses for KDE Linux and a half
+  version (image without UKI or the other way round), and warns of a
+  hand-set `LoaderEntryDefault`.  `baseline/sysupdate.txt` has a
+  `kdeimage` line per version, `subvol PATH ro=` per subvolume and the
+  `quota` mode instead of slot and raw lines.
+- **bs1-manifest** maps the tree as HoltTest1's judge.py does
+  (`kdelinux_path`: the booted layer's `rw/data` is `etc/`, `@system/X` is
+  `X`, UKIs without their counter; `judge.py` is staged beside it) and holds
+  judge.py's `KDELINUX_KEPT` to the baseline's bytes: the image files, the
+  other versions' layers, `@system/etc`, systemd-boot, `loader.conf`, the
+  addons and the UKIs.
+- **bs1-verify** checks each version's image line, every subvolume with its
+  read-only flag (snapper's snapshots may come or go) and the quota mode
+  (`bs1-sysupdate kdelinux-check`); boot-check wants `/usr` to be the
+  version's image file.  `bs1-verify --boot` takes the older version by
+  `bootctl set-oneshot kde-linux_V.efi`, as GNOME OS's other slot.
+- **Unlocking from the drive (family U):** bs1-luks writes the global addon
+  `/boot/loader/addons/bs1-luks.addon.efi` (`ukify build` with the addon
+  stub; Secure Boot off) with `rd.luks.uuid=UUID rd.luks.key=UUID=PATH:LABEL=LABEL
+  rd.luks.options=UUID=keyfile-timeout=30s`; `BS1_LUKS_U_FORM=name` writes
+  the fallback, `root=/dev/mapper/root rd.luks.name=UUID=root` with the same
+  key and options.  Unproven: gpt-auto opens the root by
+  `systemd-cryptsetup@root` itself, and the uuid form may start a second
+  unit; `unlock_how U` fails a boot whose journal names two
+  (`two-units`), and wants the drive's key device as family S.  The
+  rehearsal decides the form; else the run is attended.
+  `bs1-adopt --luks-off` removes the addon.
+
 ## Proxmox VE: proxmox-boot-tool's ESPs
 
 Proxmox VE 9 installed on ZFS (docs/design/proxmox.md) boots systemd-boot

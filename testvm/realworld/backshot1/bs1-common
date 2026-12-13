@@ -264,6 +264,22 @@ is_sysupdate() {
     [[ -n $v ]] || return 1
     compgen -G "$SYSUPDATE_D/*.transfer" >/dev/null
 }
+# KDE Linux (docs/design/kde-linux.md), a sysupdate image of its own kind, as
+# bko-holt dump finds it (holt/src/sysupdate.rs, KDE_OS_ID and
+# KDE_IMAGE_PATTERN): os-release's ID=kde-linux, and its image transfer
+# 50-root-x86-64-erofs.transfer (MatchPattern=kde-linux_@v.erofs).  No
+# slots: the btrfs top level at /system holds an erofs image file per
+# version (kde-linux_V.erofs), each version's /etc layer (etc.mstack.v) and
+# @system, the running /; the tree is the layout's (the top level, and the
+# ESP at @system/boot), with no raw partition.  Its delta proxy,
+# kde-linux-sysupdated (.socket, enabled), is held with sysupdate's units
+# (KDELINUX_MASK).
+is_kdelinux() {
+    local id
+    id=$(. /etc/os-release 2>/dev/null && echo "${ID:-}") || return 1
+    [[ $id == kde-linux ]] && is_sysupdate && [[ -e $SYSUPDATE_D/50-root-x86-64-erofs.transfer ]]
+}
+KDELINUX_MASK="kde-linux-sysupdated.socket kde-linux-sysupdated.service"
 # sysupdate's daemons, which run on any desktop (GNOME Software asks them)
 # without an update under way: systemd-sysupdated (updatectl's jobs, each a
 # systemd-sysupdate worker) and fwupd (firmware, whose update moves the
@@ -282,16 +298,18 @@ SYSUPDATE_MASK="systemd-sysupdate-update.timer systemd-sysupdate-update.service 
 # busy): a stop would cut a firmware flash short.  The person keeps GNOME
 # Software's automatic updates off for the whole run (README.md).
 sysupdate_hold_updates() {
-    local u
+    local u mask=$SYSUPDATE_MASK kde=
     is_sysupdate || return 0
-    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service; do
+    # KDE Linux: its delta proxy's socket and service too (KDELINUX_MASK).
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then kde=$KDELINUX_MASK mask+=" $KDELINUX_MASK"; fi
+    for u in systemd-sysupdate-update.timer systemd-sysupdate-reboot.timer systemd-sysupdated.service fwupd.service $kde; do
         if systemctl is-active -q "$u"; then systemctl stop "$u"; say "stopped $u for this boot"; fi
     done
     # shellcheck disable=SC2086
-    if systemctl mask --runtime $SYSUPDATE_MASK >/dev/null 2>&1; then
-        say "masked for this boot (--runtime, in /run): $SYSUPDATE_MASK"
+    if systemctl mask --runtime $mask >/dev/null 2>&1; then
+        say "masked for this boot (--runtime, in /run): $mask"
     else
-        say "WARNING: couldn't mask $SYSUPDATE_MASK: an update could start under this"
+        say "WARNING: couldn't mask $mask: an update could start under this"
     fi
 }
 # Puppy Linux (docs/design/puppy.md: TrixiePup64 Wayland, a frugal install
@@ -473,6 +491,10 @@ root_source() { findmnt -nro SOURCE "$(root_mount)"; }
 # UPDATER_DAEMONS.  bs1-backup and bs1-verify hold them off for the boot they
 # run in; the person disables them for longer (README.md).
 UPDATERS="uupd rpm-ostreed-automatic bootc-fetch-apply-updates vanilla-updates atomupd rauc systemd-sysupdate-update systemd-sysupdate-reboot"
+# KDE Linux's delta proxy (docs/design/kde-linux.md, "The run" 2): socket-
+# activated, its service runs only while sysupdate downloads through it.
+# Its socket is held by sysupdate_hold_updates (KDELINUX_MASK).
+UPDATERS+=" kde-linux-sysupdated"
 # Where bs1-backup and bs1-verify mount, read-only, the filesystems an ABRoot
 # system mounts nowhere (backup_sources' "from": null), as each one's mount
 # hint says: RO_MOUNTS/boot/init and RO_MOUNTS/part-future.  The tree binds
@@ -1395,8 +1417,26 @@ unlock_how() {
         else echo typed
         fi
         ;;
+    U)
+        # KDE Linux (bs1-luks, family U): the global addon's rd.luks.key
+        # makes systemd-cryptsetup-generator mount the drive at keydev-NAME,
+        # as S's crypttab does.  But gpt-auto opens the root by a unit of its
+        # own (systemd-cryptsetup@root): two cryptsetup units at this boot
+        # are the unit-name collision (docs/design/kde-linux.md, "Unlocking
+        # from the drive"), whichever opened it.
+        if [[ $(cryptsetup_units | grep -c .) -gt 1 ]]; then echo two-units
+        else unlock_how "$name" S
+        fi
+        ;;
     *) echo unknown ;;
     esac
+}
+
+# cryptsetup_units: the systemd-cryptsetup@ units this boot's journal names
+# (the initrd's too), one a line, escaped as systemd names them.
+cryptsetup_units() {
+    journalctl -b -q --no-pager -o export -u 'systemd-cryptsetup@*.service' 2>/dev/null |
+        sed -n 's/^_\{0,1\}\(SYSTEMD_\)\{0,1\}UNIT=\(systemd-cryptsetup@.*\.service\)$/\2/p' | LC_ALL=C sort -u
 }
 
 # layout_zfs_passphrase LAYOUT: the ZFS encryption roots that ask.

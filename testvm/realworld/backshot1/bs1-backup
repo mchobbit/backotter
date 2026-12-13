@@ -261,6 +261,11 @@ unlock_check() {
         dumped=$(python3 -c 'import json, sys; print(((json.load(open(sys.argv[1])).get("boot") or {}).get("initramfs") or {}).get("generator") or "")' "$1")
         [[ $dumped == "$gen" ]] || { echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"; return 1; }
     fi
+    # Family U (KDE Linux): its addon on the ESP, which the backup takes.
+    if [[ $(luks_rec family) == U && ! -f $(luks_rec esp)/$(luks_rec image) ]]; then
+        echo "$LUKS_REC is family U, but its addon $(luks_rec esp)/$(luks_rec image) isn't on the ESP: bs1-adopt again"
+        return 1
+    fi
     # Family Z (ZFSBootMenu): the drive's key against each ZFS encryption
     # root that asks, and the dump must see ZFSBootMenu too.
     if [[ $(luks_rec family) == Z ]]; then

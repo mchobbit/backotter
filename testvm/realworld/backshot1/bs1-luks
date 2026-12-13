@@ -90,6 +90,19 @@
 #      zbm.hookroot= in VMLINUZ.EFI's embedded command line names (below,
 #      "Family Z").  ZFS encryption without ZFSBootMenu changes nothing and
 #      writes no record, as before: attended.
+#   U  KDE Linux (docs/design/kde-linux.md, "Unlocking from the drive"):
+#      its initrd is inside the UKI, with no crypttab, and gpt-auto opens
+#      the root.  Family B's arguments, rd.luks.uuid=UUID, rd.luks.key=
+#      UUID=PATH:LABEL=LABEL and rd.luks.options=UUID=keyfile-timeout=WAITs,
+#      go in a global command-line addon, LK_U_ADDON on the ESP
+#      (ukify build with systemd's addon stub), which every UKI's
+#      systemd-stub loads (Secure Boot off: unsigned) and the restore
+#      brings back with the ESP.  BS1_LUKS_U_FORM=name is the spec's
+#      fallback, root=/dev/mapper/root rd.luks.name=UUID=root with the
+#      same key and options (gpt-auto then leaves the root alone).  The
+#      risk is two cryptsetup units for one root (gpt-auto's
+#      systemd-cryptsetup@root beside the addon's @luks-UUID): unlock_how
+#      U fails a boot that ran two (below, "Family U").
 #   A  attended: anything else (non-systemd dracut, mkinitfs, ostree), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
 #      asks before Linux, whatever opens the volume after: lk_grub_luks).
@@ -187,6 +200,13 @@ LK_GRUBENV=/boot/grub2/grubenv
 LK_DRACUT_MAIN=/etc/dracut.conf
 LK_GB=no
 LK_GB_UUIDS=
+# Family U (KDE Linux): the ESP (gpt-auto's automount), the global addon
+# on it, systemd's addon stub, the Secure Boot variable, and the form.
+LK_U_ESP=/boot
+LK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi
+LK_U_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
+LK_SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+LK_U_FORM=${BS1_LUKS_U_FORM:-uuid}
 
 lk_say() { echo "luks: $*"; }
 lk_err() { echo "bs1-adopt: $*" >&2; }
@@ -1766,6 +1786,111 @@ lk_sysupdate() {
     lk_put "$LUKS_REC" 644 "$(lk_record "$family" "$(lk_generator)" "$fstype" "" "${own_list[*]}" "$reason")"
 }
 
+# Family U: KDE Linux (bs1-common's is_kdelinux).
+#
+# lk_u_args UUID: the addon's command line for the root UUID, in LK_U_FORM.
+lk_u_args() {
+    local u=$1 a
+    a="rd.luks.key=$u=$LK_KEYSPEC rd.luks.options=$u=keyfile-timeout=${LUKS_WAIT}s"
+    if [[ $LK_U_FORM == name ]]; then echo "root=/dev/mapper/root rd.luks.name=$u=root $a"
+    else echo "rd.luks.uuid=$u $a"
+    fi
+}
+
+# lk_secure_boot: is Secure Boot on (the EFI variable's data byte is 1)?
+lk_secure_boot() {
+    [[ -r $LK_SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$LK_SECUREBOOT" 2>/dev/null | tr -d ' \n') == 1 ]]
+}
+
+# lk_u_addon ARGS: the global addon on the ESP, built with ARGS as its
+# .cmdline unless it has them already (ukify's bytes aren't the same twice:
+# the section is compared); False, saying why, if it can't.
+lk_u_addon() {
+    local args=$1 f=$LK_U_ESP/$LK_U_ADDON_REL tmp
+    if [[ -f $f ]] && [[ $(lk_pe_section "$f" .cmdline) == "$args" ]]; then
+        lk_say "$f has the command line already"
+        return 0
+    fi
+    tmp=$(mktemp -d) || return 1
+    if ! ukify build --stub "$LK_U_STUB" --cmdline "$args" --output "$tmp/addon.efi" >"$tmp/log" 2>&1; then
+        lk_err "ukify build of the addon failed: $(tail -n 3 "$tmp/log" | paste -s -d ' ' -)"
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [[ $(lk_pe_section "$tmp/addon.efi" .cmdline) != "$args" ]]; then
+        lk_err "the addon ukify built hasn't the command line in its .cmdline section"
+        rm -rf "$tmp"
+        return 1
+    fi
+    # shellcheck disable=SC2015
+    lk_save "$f" && mkdir -p "${f%/*}" && cp "$tmp/addon.efi" "$f.bs1-new" && mv -f "$f.bs1-new" "$f" ||
+        { lk_err "couldn't write $f"; rm -rf "$tmp"; return 1; }
+    rm -rf "$tmp"
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "wrote $f: $args"
+}
+
+# lk_kdelinux VOLS FSTYPE: luks_adopt on KDE Linux.  The root gpt-auto
+# opens (mapping root) unlocks from the drive by the global addon (family
+# U, above); a root with a systemd-tpm2 token is own, as lk_sysupdate's;
+# any other volume, Secure Boot on (systemd-stub loads only signed
+# addons), or no ukify or addon stub is attended, and family A over an
+# earlier U leaves its addon in place: --luks-off first.  The record keeps
+# the ESP and the addon (esp=, image=) and the form; its volumes name the
+# root both ways (root, and luks-UUID, the uuid form's unit's mapping), as
+# either unit may open it.  The /etc the record is in is the booted
+# version's own layer (README.md, "KDE Linux").
+lk_kdelinux() {
+    local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid=''
+    case $LK_U_FORM in uuid | name) ;; *) lk_err "BS1_LUKS_U_FORM=$LK_U_FORM: uuid or name"; return 1 ;; esac
+    while read -r dev uuid name; do
+        [[ -n $dev ]] || continue
+        if [[ $name == - ]]; then unhandled+=("$dev isn't open, so it isn't in the backup"); continue; fi
+        if lk_tpm2_token "$dev"; then own_list+=("$name:$uuid:tpm2"); continue; fi
+        if [[ $name != root || -n $ruuid ]]; then
+            unhandled+=("$name isn't the root gpt-auto opens (mapping root): on KDE Linux nothing else takes a key from the command line")
+            continue
+        fi
+        ruuid=$uuid
+    done <<<"$vols"
+    ls "$LK_U_ESP/loader" >/dev/null 2>&1    # gpt-auto's automount
+    if [[ -n $ruuid ]]; then
+        if lk_secure_boot; then unhandled+=("Secure Boot is on, and systemd-stub loads only signed addons: the drive's key can't reach the initrd")
+        elif ! command -v ukify >/dev/null || [[ ! -f $LK_U_STUB ]]; then unhandled+=("no ukify or no $LK_U_STUB to build the addon with")
+        elif [[ $(findmnt -no FSTYPE --target "$LK_U_ESP/loader" 2>/dev/null | tail -n 1) != vfat ]]; then unhandled+=("the ESP isn't mounted at $LK_U_ESP")
+        else
+            args=$(lk_u_args "$ruuid")
+            vol_list+=("root:$ruuid:U")
+            [[ $LK_U_FORM == name ]] || vol_list+=("luks-$ruuid:$ruuid:U")
+        fi
+    fi
+    if [[ ${#unhandled[@]} -gt 0 ]]; then
+        family=A reason=$(printf '%s\n' "${unhandled[@]}" | awk '!seen[$0]++' | paste -s -d ';' - | sed 's/;/; /g')
+        if [[ -e $LK_U_ESP/$LK_U_ADDON_REL ]] && grep -qxF "$LK_U_ESP/$LK_U_ADDON_REL" "$LUKS_MADE" 2>/dev/null; then
+            lk_err "family A now ($reason), but the family U addon $LK_U_ESP/$LK_U_ADDON_REL is still there: bs1-adopt --luks-off first"
+            return 1
+        fi
+    elif [[ -n $ruuid ]]; then
+        reason="KDE Linux: the global addon $LK_U_ESP/$LK_U_ADDON_REL gives the initrd's systemd-cryptsetup-generator the drive's key ($LK_U_FORM form); each boot's journal must show one cryptsetup unit and the drive's key device"
+    else
+        family=own reason="every LUKS volume unlocks by its TPM2 token (the LUKS2 header's systemd-tpm2), as this image's own initrd does it; each boot's journal must show it"
+    fi
+    if [[ $family == U ]]; then
+        lk_say "U: the addon's command line: $args"
+        lk_say "  (the initrd's block and filesystems hooks, with no autodetect, should carry USB storage and $fstype: the rehearsal checks it)"
+        mkdir -p "$LUKS_DIR" || return 1
+        lk_u_addon "$args" || return 1
+    fi
+    lk_say "$family: $reason${own_list:+ (own: ${own_list[*]})}"
+    mkdir -p "$LUKS_DIR" || return 1
+    lk_put "$LUKS_REC" 644 "$(lk_record "$family" prebuilt "$fstype" "${vol_list[*]}" "${own_list[*]}" "$reason")
+esp=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ESP")")
+image=$(lk_q "$([[ $family == U ]] && echo "$LK_U_ADDON_REL")")
+form=$(lk_q "$([[ $family == U ]] && echo "$LK_U_FORM")")"
+    [[ $family != U ]] || lk_say "done: reboot once with the drive plugged in, nothing typed, before the next backup (preflight wants a boot the drive unlocked)"
+}
+
 # luks_adopt: the step itself.  False, having changed nothing, if it can't.
 luks_adopt() {
     local disk key fstype gen family='' reason='' cmdline vols dev uuid name line k o how kf
@@ -1806,6 +1931,11 @@ luks_adopt() {
     fi
     if lk_is_guix; then
         lk_guix "$vols" "$fstype"
+        return
+    fi
+    # KDE Linux first: it is a sysupdate image too.
+    if declare -F is_kdelinux >/dev/null && is_kdelinux; then
+        lk_kdelinux "$vols" "$fstype"
         return
     fi
     if declare -F is_sysupdate >/dev/null && is_sysupdate; then
@@ -3430,6 +3560,9 @@ luks_off() {
     # image comes back from orig/ like any other file).  Only on that ESP,
     # mounted where adopt found it: else nothing changes.
     if [[ $(lk_rec_field generator) == zfsbootmenu ]]; then gen=zfsbootmenu zhooks=$(lk_rec_field hooks); fi
+    # Family U (KDE Linux): the addon goes with LUKS_MADE; no initramfs to
+    # remake (it is in the UKI).
+    if [[ $(lk_rec_field family) == U ]]; then gen=addon; ls "$LK_U_ESP/loader" >/dev/null 2>&1; fi
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then
@@ -3481,7 +3614,7 @@ luks_off() {
         rmdir -- "${zhooks:?}/${LK_ZBM_KEYHOOK%/*}" "${zhooks:?}/${LK_ZBM_MARKHOOK%/*}" "${zhooks:?}" 2>/dev/null || true
         [[ ! -d $zhooks ]] || lk_say "$zhooks has files bs1-adopt didn't write; left there"
     fi
-    if [[ $gen == zfsbootmenu ]]; then
+    if [[ $gen == zfsbootmenu || $gen == addon ]]; then
         if [[ $changed -eq 1 ]]; then sync; else lk_say "nothing to put back"; fi
     elif [[ $changed -eq 1 ]]; then
         if [[ $gen == prebuilt ]]; then lk_say "writing the boot entries again (moss boot sync)"; else lk_say "remaking the initramfs ($gen)"; fi

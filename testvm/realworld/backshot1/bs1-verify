@@ -57,6 +57,12 @@
 # usrhash and /usr partition, the UKI systemd-boot started, its bytes and
 # blessing, no one-shot entry left, the command line).  --boot checks a
 # boot of the other slot (bootctl set-oneshot), or of the default again.
+# KDE Linux (bs1-common's is_kdelinux) has versions, not slots: also its
+# delta proxy held; the manifest by judge.py's KDE mapping (bs1-manifest);
+# no raw partition, but each version's image file line, every subvolume
+# with its read-only flag and the quota mode (bs1-sysupdate kdelinux-check);
+# boot-check's /usr is the version's image file; and family U's unlock
+# (unlock_how U: the drive's key device, one cryptsetup unit).
 #
 # On Puppy Linux (docs/design/puppy.md) the files' tree is the layout's,
 # the frugal install's partition and the ESP, mounted read-only under
@@ -646,8 +652,24 @@ if is_sysupdate; then
     mkdir -p "$O"
     sysupdate_raw_same_as_backup() { sysupdate_raw_same "$RUN/layout.json" "$ATTEMPT/after.json" >"$O/raw.txt"; }
     check "the baseline has its sysupdate record (sysupdate.txt)" test -s "$B/sysupdate.txt"
+    if is_kdelinux; then
+        # No raw partition: the versions are image files in the tree, whose
+        # bytes the manifest held.  Each version's line, every subvolume
+        # with its read-only flag and the quota mode, as recorded now.
+        sysupdate_kdelinux_same() {
+            local rc
+            python3 "$SYSUPDATE_TOOL" record "$ATTEMPT/after.json" >"$O/sysupdate.txt" || return 1
+            python3 "$SYSUPDATE_TOOL" kdelinux-check "$B/sysupdate.txt" "$O/sysupdate.txt" >"$O/kdelinux.txt" 2>&1
+            rc=$?
+            cat "$O/kdelinux.txt"
+            return $rc
+        }
+        check "KDE Linux: each version's image file, every subvolume with its read-only flag and the quota mode are the baseline's (sysupdate/kdelinux.txt)" \
+            sysupdate_kdelinux_same
+    else
     check "each raw partition (the /usr slots and their verity hash partitions) is the backup's: PARTUUID, label, type, size and SHA-256 (sysupdate/raw.txt)" \
         sysupdate_raw_same_as_backup
+    fi
     python3 "$SYSUPDATE_TOOL" boot-check "$B/sysupdate.txt" >"$O/boot-check.txt" 2>&1
     rc=$?
     cat "$O/boot-check.txt" >>"$LOG"

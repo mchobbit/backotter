@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """BackShot1's records and checks for a systemd-sysupdate image system
-(bs1-common's is_sysupdate: GNOME OS, docs/design/gnome-os.md; KDE Linux
-later, docs/design/kde-linux.md).  As root, on the running system.
+(bs1-common's is_sysupdate: GNOME OS, docs/design/gnome-os.md; KDE Linux,
+docs/design/kde-linux.md, below).  As root, on the running system.
 
 bs1-sysupdate preflight LAYOUT     the layout load restores (its
                                    boot.sysupdate, with no refusal), the
@@ -34,6 +34,24 @@ bs1-sysupdate state                the GPT's partition labels, the UKIs'
 bs1-sysupdate boot-check BASELINE  which of the baseline's slots this boot
                                    started, checked against its record; exit
                                    1 if wrong
+bs1-sysupdate kdelinux-check BASELINE RECORD
+                                   KDE Linux: RECORD (the restored system's
+                                   record) has the baseline's image files,
+                                   subvolumes with their read-only flags
+                                   (snapshots may come and go) and quota
+                                   mode; exit 1 if not
+
+KDE Linux (bs1-common's is_kdelinux; docs/design/kde-linux.md, "BackShot1")
+has no slots: a version is an erofs image file at the btrfs top level
+(/system/kde-linux_V.erofs), its UKI and its /etc layer.  Its preflight also
+refuses what bko-holt dump refuses (boot.sysupdate.kdelinux.refusals) and a
+half version (an image without its UKI or the other way round), and warns,
+on stderr, of a LoaderEntryDefault (systemd-boot's default set by hand: an
+EFI variable, not restored); busy also counts the delta proxy
+kde-linux-sysupdated.service at work; the record has no slot or raw lines
+but kdeimage, subvol and quota ones; state lists the top level's image
+files and sysupdate's temporary files too; boot-check checks that /usr is
+the version's image file, not a slot's partition.
 
 LAYOUT is bko-holt dump's (its boot.sysupdate and its raw partitions'
 raw_partition).  BASELINE is a run's baseline/sysupdate.txt.  The record's
@@ -55,6 +73,15 @@ keys:
   efivar NAME VALUE|-           LoaderEntryDefault, LoaderEntryOneShot,
                                 LoaderEntrySelected
   cmdline CMDLINE               this boot's /proc/cmdline
+
+and KDE Linux's:
+
+  kdeimage V file=F size=N mode=M ro=yes|no caibx=yes|no uki=U mstack=yes|no rw_data=yes|no origin=O|-
+                                each version's image file, by the dump
+                                (its bytes are bs1-manifest's)
+  subvol PATH ro=yes|no         each btrfs subvolume under the top level
+                                (btrfs subvolume list, -r for ro)
+  quota squota|qgroup|off       the top level's quota mode (sysfs)
 """
 
 import hashlib
@@ -77,6 +104,12 @@ WORKER = "systemd-sysupdate"
 FWUPD_IDLE = (0, 1)
 # A UKI's boot counter: NAME+LEFT[-DONE].efi (systemd-boot's boot counting).
 COUNTER = re.compile(r"\+(\d+)(?:-(\d+))?(\.efi)$", re.I)
+# KDE Linux: its btrfs top level, its delta proxy's service, sysfs's btrfs
+# directory, and a snapshot subvolume (snapper's), which may come or go.
+KDE_TOP = "/system"
+KDE_PROXY = "kde-linux-sysupdated.service"
+SYS_BTRFS = "/sys/fs/btrfs"
+SNAPSHOT_SUBVOL = re.compile(r"(^|/)\.snapshots/\d+/snapshot$")
 
 
 class MissingTool(Exception):
@@ -180,15 +213,24 @@ def fwupd_status():
     return int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
 
 
+def kde_proxy():
+    """Whether KDE Linux's delta proxy service runs (it does only while
+    sysupdate downloads through it); False where there is none."""
+    return (out(["systemctl", "is-active", KDE_PROXY]) or "").strip() == "active"
+
+
 def busy(live=None):
-    """What is at work: a sysupdate worker, fwupd not idle."""
-    live = live if live is not None else {"workers": workers(), "fwupd": fwupd_status()}
+    """What is at work: a sysupdate worker, fwupd not idle, KDE Linux's
+    delta proxy."""
+    live = live if live is not None else {"workers": workers(), "fwupd": fwupd_status(), "kde_proxy": kde_proxy()}
     r = []
     if live.get("workers"):
         r.append(f"systemd-sysupdate is running (pid {', '.join(live['workers'])}): an update is under way; let it finish")
     st = live.get("fwupd")
     if st is not None and st not in FWUPD_IDLE:
         r.append(f"fwupd is at work (its Status is {st}, not idle): a firmware update may be under way; let it finish")
+    if live.get("kde_proxy"):
+        r.append(f"{KDE_PROXY} (KDE Linux's delta proxy) is running: an update is downloading; let it finish")
     return r
 
 
@@ -202,7 +244,23 @@ def esp_ukis(esp=ESP):
 
 
 def observe_preflight():
-    return {"workers": workers(), "fwupd": fwupd_status(), "oneshot": efivar("LoaderEntryOneShot")}
+    return {"workers": workers(), "fwupd": fwupd_status(), "oneshot": efivar("LoaderEntryOneShot"),
+            "kde_proxy": kde_proxy(), "default_var": efivar("LoaderEntryDefault")}
+
+
+def warnings(layout_path, live=None):
+    """What the preflight only warns of (on stderr): on KDE Linux, a
+    LoaderEntryDefault, systemd-boot's default set by hand (bootctl
+    set-default, the menu's d key), an EFI variable the restore doesn't
+    write: the restored system boots the newest version."""
+    su = sysupdate_of(load(layout_path)) or {}
+    if not su.get("kdelinux"):
+        return []
+    v = (live or {}).get("default_var") if live is not None else efivar("LoaderEntryDefault")
+    if v:
+        return [f"systemd-boot's default entry is set by hand (LoaderEntryDefault={v}): an EFI variable, not in the backup; "
+                "the restored system boots the newest version unless it is set again"]
+    return []
 
 
 def preflight(layout_path, live=None):
@@ -214,6 +272,11 @@ def preflight(layout_path, live=None):
     problems = []
     gn = su.get("gnomeos") or {}
     problems += [f"bko-holt dump refuses: {r}" for r in gn.get("refusals") or []]
+    kd = su.get("kdelinux") or {}
+    problems += [f"bko-holt dump refuses: {r}" for r in kd.get("refusals") or []]
+    for h in kd.get("half_versions") or []:
+        problems.append(f"KDE Linux version {h.get('version')} is half there: it has its {h.get('has')}, not {h.get('missing')} "
+                        "(an update interrupted, or one removed by hand); let sysupdate finish or vacuum it first")
     booted, newest = su.get("booted_version"), su.get("newest_version")
     if not booted:
         problems.append("bko-holt dump couldn't tell which version is booted (boot.sysupdate.booted_version)")
@@ -260,6 +323,52 @@ def default_entry():
     return next((e.get("id") for e in entries if isinstance(e, dict) and e.get("isDefault")), None)
 
 
+def yn(b):
+    return "yes" if b else "no"
+
+
+def subvolumes(top=KDE_TOP):
+    """[(path, read_only)] of each btrfs subvolume under TOP, the top level
+    (paths relative to it)."""
+    every, ro = out(["btrfs", "subvolume", "list", top]), out(["btrfs", "subvolume", "list", "-r", top])
+    if every is None or ro is None:
+        raise MissingTool(f"btrfs subvolume list {top} failed")
+
+    def paths(o):
+        return [ln.split(" path ", 1)[1] for ln in o.splitlines() if " path " in ln]
+    r = set(paths(ro))
+    return [(p, p in r) for p in sorted(paths(every))]
+
+
+def quota_mode(top=KDE_TOP, sysfs=SYS_BTRFS):
+    """The quota mode of TOP's btrfs: squota or qgroup (sysfs's
+    qgroups/mode, Linux 6.7+), qgroup when that file isn't there, off when
+    quotas aren't on (no qgroups directory); unknown without TOP's sysfs
+    directory."""
+    fsid = (out(["findmnt", "-no", "UUID", "--target", top]) or "").strip()
+    if not fsid or not os.path.isdir(os.path.join(sysfs, fsid)):
+        return "unknown"
+    d = os.path.join(sysfs, fsid, "qgroups")
+    if not os.path.isdir(d):
+        return "off"
+    return (text(os.path.join(d, "mode")) or "qgroup").strip() or "qgroup"
+
+
+def kdelinux_lines(kd, live):
+    """KDE Linux's record lines: each version's image file (by the dump),
+    the subvolumes and the quota mode (LIVE's, else the running system's)."""
+    lines = []
+    for i in kd.get("images") or []:
+        lines.append(f"kdeimage {i.get('version')} file={i.get('file')} size={i.get('size', '-')} mode={i.get('mode') or '-'} "
+                     f"ro={yn(i.get('read_only'))} caibx={yn(i.get('caibx'))} uki={i.get('uki') or '-'} "
+                     f"mstack={yn(i.get('etc_mstack'))} rw_data={yn(i.get('etc_mstack_rw_data'))} origin={i.get('origin') or '-'}")
+    top = kd.get("top") or KDE_TOP
+    subs = live["subvols"] if "subvols" in live else subvolumes(top)
+    lines += [f"subvol {p} ro={yn(ro)}" for p, ro in subs]
+    lines.append(f"quota {live['quota'] if 'quota' in live else quota_mode(top)}")
+    return lines
+
+
 def record(layout_path, tree=None, live=None):
     layout = load(layout_path)
     su = sysupdate_of(layout)
@@ -287,6 +396,9 @@ def record(layout_path, tree=None, live=None):
         if rp.get("empty") is True:
             continue
         lines.append(f"raw {pu} label={p.get('partlabel') or p.get('label') or '-'} size={rp.get('size_bytes', '-')} sha256={rp.get('sha256') or '-'}")
+    kd = su.get("kdelinux")
+    if kd:
+        lines += kdelinux_lines(kd, live)
     dumped = {u.get("name"): u for u in su.get("ukis") or []}
     by_base = {uncounted(u.get("name") or ""): u for u in su.get("ukis") or []}
     for n, h in sorted(live["ukis"].items()):
@@ -301,6 +413,18 @@ def record(layout_path, tree=None, live=None):
     return lines
 
 
+def kde_top(top=KDE_TOP, osrel="/etc/os-release"):
+    """On KDE Linux, the top level's image files and caibx indexes
+    (kde-linux_*) and sysupdate's temporary files (.#*), which an update
+    writes; else nothing."""
+    if os_release(osrel).get("ID") != "kde-linux":
+        return []
+    try:
+        return sorted(n for n in os.listdir(top) if n.startswith(("kde-linux_", ".#")))
+    except OSError:
+        return []
+
+
 def state(live=None):
     """What an update or a reboot-into-it moves, now."""
     if live is None:
@@ -310,8 +434,9 @@ def state(live=None):
         live = {"parts": sorted(ln.split(None, 1)[0].lower() + " " + (ln.split(None, 1) + [""])[1].strip()
                                 for ln in o.splitlines() if ln.strip()),
                 "ukis": sorted(esp_ukis()), "efivars": {n: efivar(n) for n in LOADER_VARS[:2]},
-                "workers": workers()}
+                "workers": workers(), "top": kde_top()}
     lines = [f"part {p}" for p in live["parts"]]
+    lines += [f"top {n}" for n in live.get("top") or []]
     lines += [f"uki {n}" for n in live["ukis"]]
     lines += [f"efivar {n} {live['efivars'].get(n) or '-'}" for n in LOADER_VARS[:2]]
     lines.append(f"workers {len(live['workers'])}")
@@ -385,12 +510,117 @@ def observe():
     }
 
 
+def usr_image():
+    """The image file under /usr's erofs, as a path on the running system:
+    a file-backed mount's source (the initrd's /sysroot/X is X), or its
+    loop device's backing file; None if /usr isn't an erofs."""
+    o = out(["findmnt", "-no", "SOURCE,FSTYPE", "/usr"]) or ""
+    ln = o.splitlines()[-1].split() if o.strip() else []
+    if len(ln) != 2 or ln[1] != "erofs":
+        return None
+    src = ln[0]
+    m = re.match(r"^/dev/(loop\d+)$", src)
+    if m:
+        return ((text(f"/sys/block/{m.group(1)}/loop/backing_file") or "").strip().removesuffix(" (deleted)")) or None
+    return src[len("/sysroot"):] if src.startswith("/sysroot/") else src
+
+
+def observe_kdelinux(top=KDE_TOP):
+    sizes = {}
+    try:
+        for n in os.listdir(top):
+            if n.startswith("kde-linux_") and n.endswith(".erofs"):
+                sizes[n] = os.stat(os.path.join(top, n)).st_size
+    except OSError:
+        pass
+    return {
+        "version": os_release().get("IMAGE_VERSION"),
+        "usr_image": usr_image(),
+        "cmdline": (text("/proc/cmdline") or "").strip(),
+        "selected": efivar("LoaderEntrySelected"),
+        "oneshot": efivar("LoaderEntryOneShot"),
+        "ukis": {n: sha256(p) for n, p in esp_ukis().items()},
+        "sizes": sizes,
+        "bless": blessed(),
+    }
+
+
+def boot_check_kdelinux(base, now):
+    """boot_check on KDE Linux: a version, not a slot; /usr the erofs of
+    its image file (kde-linux_V.erofs at the top level, with the
+    baseline's size), its UKI and the rest as on GNOME OS."""
+    one = lambda k: (base.get(k) or ["-"])[0]           # noqa: E731
+    images = dict(fields(v) for v in base.get("kdeimage", []))
+    default = one("booted")
+    v = now.get("version") or "-"
+    kind = "default" if v == default else "other" if v in images else "unknown"
+    res = []
+
+    def check(ok, what):
+        res.append(("  ok    " if ok else "  FAIL  ") + what)
+
+    img = images.get(v, {})
+    want = img.get("file") or f"kde-linux_{v}.erofs"
+    check(v in images, f"os-release's IMAGE_VERSION {v} is one of the baseline's versions ({', '.join(sorted(images)) or 'none'}; {default} booted)")
+    usr = now.get("usr_image") or ""
+    check(bool(img) and usr == f"{KDE_TOP}/{want}", f"/usr is the erofs of {KDE_TOP}/{want}: {usr or 'not an image file'}")
+    size = (now.get("sizes") or {}).get(want)
+    check(bool(img) and str(size) == img.get("size"), f"{want} has the baseline's size ({img.get('size', '-')} bytes): {size if size is not None else 'not there'}")
+    ukis = dict(fields(u) for u in base.get("uki", []))
+    by_base = {f.get("base"): f for f in ukis.values()}
+    sel = now.get("selected") or ""
+    u = by_base.get(uncounted(sel))
+    check(u is not None and u.get("version") == v,
+          f"systemd-boot started {sel or 'nothing it said (no LoaderEntrySelected)'}, the baseline's UKI for {v}")
+    now_by_base = {uncounted(n): (n, h) for n, h in (now.get("ukis") or {}).items()}
+    check(u is not None and now_by_base.get(uncounted(sel), ("", ""))[1] == u.get("sha256"),
+          f"that UKI on the ESP is the baseline's bytes ({(u or {}).get('sha256', '-')[:16]}...)")
+    cur = now_by_base.get(uncounted(sel), ("", ""))[0]
+    check(bool(cur) and counter(cur) == (None, None),
+          f"it is blessed, no boot counter left in its name ({cur or 'not on the ESP'}; systemd-bless-boot: {now.get('bless') or '-'})")
+    check(not now.get("oneshot"), f"no one-shot entry is left for the next boot ({now.get('oneshot') or 'none'})")
+    if kind == "default":
+        check(now.get("cmdline") == one("cmdline"), f"the kernel command line is the baseline's: {now.get('cmdline')}")
+    return kind, v, res, all(r.startswith("  ok") for r in res)
+
+
+def kdelinux_check(baseline, rec):
+    """KDE Linux, the restored system's record REC against BASELINE: each
+    version's image file line, each subvolume with its read-only flag (a
+    snapshot, snapper's, may have come or gone, but one both have keeps its
+    flag), and the quota mode.  The problems, one a line."""
+    a, b = parse(baseline), parse(rec)
+    bad = []
+    ai, bi = dict(fields(v) for v in a.get("kdeimage", [])), dict(fields(v) for v in b.get("kdeimage", []))
+    if not ai:
+        bad.append("the baseline has no kdeimage line: not a KDE Linux record")
+    for v in sorted(set(ai) | set(bi)):
+        if ai.get(v) != bi.get(v):
+            bad.append(f"version {v}'s image: {ai.get(v) or 'none'} before, {bi.get(v) or 'none'} now")
+
+    def subs(r):
+        return dict(s.rsplit(" ", 1) for s in r.get("subvol", []) if " " in s)
+    asv, bsv = subs(a), subs(b)
+    for p in sorted(set(asv) | set(bsv)):
+        if p in asv and p in bsv:
+            if asv[p] != bsv[p]:
+                bad.append(f"subvolume {p}: {asv[p]} before, {bsv[p]} now")
+        elif not SNAPSHOT_SUBVOL.search(p):
+            bad.append(f"subvolume {p}: {'gone' if p in asv else 'new'} since the backup")
+    qa, qb = (a.get("quota") or ["-"])[0], (b.get("quota") or ["-"])[0]
+    if qa != qb or qa == "unknown":
+        bad.append(f"the quota mode: {qa} before, {qb} now")
+    return bad
+
+
 def boot_check(baseline, now=None):
     """(kind, version, lines, ok): which of the baseline's slots this boot
     started ("default": the one the baseline booted; "other": another slot,
     picked by bootctl set-oneshot), and the checks of it against the
     baseline's record of it."""
     base = parse(baseline)
+    if base.get("kdeimage"):
+        return boot_check_kdelinux(base, now if now is not None else observe_kdelinux())
     now = now if now is not None else observe()
     one = lambda k: (base.get(k) or ["-"])[0]           # noqa: E731
     slots = dict(fields(v) for v in base.get("slot", []))
@@ -437,11 +667,21 @@ def main(argv):
         # through, so a crash is a failure of its own (exit 2).
         try:
             problems = preflight(argv[1])
+            # On stderr: bs1-backup takes stdout for refusals.
+            for w in warnings(argv[1]):
+                print(f"WARNING: {w}", file=sys.stderr)
         except Exception as e:  # noqa: BLE001
             print(f"bs1-sysupdate preflight couldn't tell: {type(e).__name__}: {e}")
             return 2
         for p in problems:
             print(p)
+        return 1 if problems else 0
+    if len(argv) == 3 and argv[0] == "kdelinux-check":
+        problems = kdelinux_check(argv[1], argv[2])
+        for p in problems:
+            print(p)
+        if not problems:
+            print("KDE Linux: the image files, the subvolumes with their read-only flags and the quota mode are the baseline's")
         return 1 if problems else 0
     if len(argv) == 1 and argv[0] == "busy":
         try:

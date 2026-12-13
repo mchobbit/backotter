@@ -678,6 +678,91 @@ testvm/realworld/zimaos-bootstrap-qemu.sh TEST_IMG \
   BackShot1 doesn't use it on ZimaOS, and the rehearsal's live phase is
   left out by default.
 
+## BackShot1, offline only (2026-12-13, waiting for the user's approval)
+
+Today BackShot1 backs up only a running system: no OS has a rescue-side
+backup. ZimaOS can't mount mybig512 (no XFS), so its lane never runs a
+script from the drive on ZimaOS. ZimaOS only answers SSH: the controller
+pushes what runs there into `/run`, as `backshot1 to-stick --no-drive`
+already does. The backup, the restore and the file checks all run on the
+stick. No holt change is needed; Puppy's 7e80f3c7 is in (merge f8c22607).
+
+One new script, `testvm/realworld/backshot1/bs1-zimaos` (bash, sources
+`bs1-common`), with four words:
+- `live` (on ZimaOS, pushed; no drive): the gate and the live record. It
+  stops unless os-release says zimaos 1.8.x, the host name is SOURCE_HOST,
+  slot A booted, this boot's mark-good is done (A_OK=1, A_TRY=0; it waits
+  up to 10 min), rauc is idle, no other slot is pending, `/DATA/.ota/offline`
+  is empty, root's key is in `/DATA/.ssh`, and the seed's sshd_config lines
+  are there. It prints the command line, grubenv's keys, `rauc status`,
+  failed units, sshd's state and BootCurrent.
+- `backup [--preflight]` (on the stick, from the drive; `live`'s record on
+  stdin): `bko-holt dump --disk` of the internal disk by serial. It stops on
+  any refusal, a dump that names the drive, A_TRY other than 0, a fallback
+  next boot, or a slot other than the record's. The run is named from the
+  layout's os (zimaos-1.8.1). The tree: a private tmpfs (`puppy_scratch`),
+  p8 by `bko-holt ro-mount` at `var/lib/casaos_data`; p7 ro-mounted aside
+  for the record only. The baseline: live.txt, manifest.tsv of the tree,
+  zimaos.txt (grubenv keys, p1-p7 SHA-256, `sgdisk -i` of the eight, FAT
+  serial and label, `.etc-state` generations, upper_etc's host name),
+  efibootmgr, lsblk, sfdisk, packages.txt (os-release, rauc status),
+  unlock.txt `none`. Then `rawpart_stage`, `rustic-bko backup`,
+  `check --read-data` and PHASE1_OK. BootNext names the ZimaOS entry.
+  Nothing on the internal disk is written.
+- `verify-disk RUN` (on the stick, after phase2, before the first boot):
+  p1-p7 byte for byte; the GPT, grubenv, FAT serial and label the
+  baseline's; p8 ro-mounted and its manifest equal to the baseline's, only
+  `.bko-holt/` added; BootNext the entry load made.
+- `boot-check` (on the restored ZimaOS, pushed with the controller's copy of
+  zimaos.txt and live.txt): slot A, no first boot, host name, sshd,
+  MACHINE_ID, mark-good within 10 min, B_OK, BootCurrent the entry, the
+  generations unchanged (no `/etc` rebuild), no new failed units, rauc's
+  slots as before. Prints BOOT: PASS or FAIL.
+
+Driver (`backshot1`), new words only, so `cycle` and `phase1` stay as they
+are: `push_run SCRIPT ARGS` (the `--no-drive` copy as a helper);
+`phase1-offline`; `verify-disk NAME`; `boot-check NAME` (the run from the
+controller's `$STATE`); `cycle-offline NAME COUNT --erase-serial SERIAL`
+(to-stick --no-drive, plan, phase2, verify-disk, reboot, wait-host,
+boot-check, the entry count). The boot check's log goes onto the drive at
+the next stick step. `stage --rescue` also works on the Linux stick, so the
+drive is staged without ZimaOS. Hands-free: the reboots are BootNext's.
+
+Dropped from the live-era bullets: `/mnt/boot`'s read-only remount, the live
+tree's binds, UPDATERS and casaos-installer, `zimaos_hold_updates` and
+`updaters_quiet` (`live` refuses a busy or pending updater instead),
+bs1-adopt on ZimaOS (the bootstrap's seed is the adoption; `live` checks
+it), bs1-manifest's churn mapping (files are compared before the first
+boot), and `bs1-verify` on ZimaOS. Kept: the slot record and boot check
+(now `bs1-zimaos`), the scratch tmpfs, `bs1-restore` unchanged.
+
+Rehearsal: a `bs1` phase in `zimaos-restore-qemu.sh` (default PHASES
+`bootstrap offline bs1`; live only when named). ZimaOS with the stick and
+the XFS drive attached: `live` and `bs1-to-stick` from `/run`; reboot into
+the stick; `bs1-zimaos backup`; `bs1-restore --plan-only`, then in place
+onto the same disk; `verify-disk`; reboot; `boot-check`; then a second
+round (A_TRY doesn't build up, the entry count holds). Unit tests:
+`testvm/test2/tests/test_bs1_zimaos.py`.
+
+Size: about 1,100 lines (bs1-zimaos ~450, driver ~120, tests ~200,
+rehearsal ~250); 2 High build agents and 1 High review; 1-2 QEMU runs of
+about an hour. One A100 round is about 30-40 min, only after the user says
+so.
+
+Decisions (recommendation first):
+1. Verify split: files and raw partitions on the stick before the first
+   boot (`verify-disk`, exact), boot facts on ZimaOS over SSH (`boot-check`).
+2. The boot check's result kept in the controller's `$STATE`, copied to the
+   drive's attempt dir at the next stick step.
+3. No bs1-adopt on ZimaOS.
+4. No update masking; `live` refuses while rauc is busy or a slot or OTA
+   bundle is pending.
+5. Stage the drive with `stage --rescue` on the Linux stick.
+6. New driver words, not OS branches inside `phase1`/`verify`/`cycle`.
+7. The live record (gate) before phase 1.
+8. The rehearsal as a `bs1` phase of `zimaos-restore-qemu.sh`.
+9. `cycle-offline` allowed; each round restores the run phase 1 just took.
+
 ## Real run (the A100), not yet run
 
 Put `zimaos-bootstrap.sh` and the image in `backshot1/zimaos/` on

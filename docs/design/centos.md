@@ -16,6 +16,10 @@ the drive boot hung (see "Rehearsal 3"): under SELinux, the booted system's
 systemd-cryptsetup-generator may not make /home's key drive directory.
 bs1-adopt now has the initramfs make it.
 
+bko-holt supports CentOS Stream 10 on this branch (see "bko-holt
+support"). Its HoltTest1 guest is prepared but not yet built: building and
+running it wait for the user's go (see "HoltTest guest").
+
 BackShot1 on CentOS Stream needs the Thinkpad (the Lenovo A100) installed the
 way a person installs CentOS Stream: Anaconda, "Encrypt my data", the
 partitions created automatically, no hand-made layout. This one uses
@@ -818,6 +822,271 @@ ended `PASS`, exit 0, with 71 and 72 checks ok and no FAIL or HARNESS line:
 
 Each run's logs are in copland's `/bkoscratch/centos-runN-wt`; the disk
 images were deleted.
+
+## bko-holt support
+
+CentOS Stream 10 has its own row in `holt/src/osrel.rs`'s SUPPORTED:
+`("centos", "10", "CentOS Stream 10")`. It is taken by its `ID` only,
+never by `ID_LIKE`: ID=rhel, a rebuild whose `ID_LIKE` names centos, and
+`centos-stream` are refused, as are CentOS Linux 7 and 8, Stream 9 and any
+11. Load then uses the EL10 path that Rocky 10 and AlmaLinux 10 use. It
+picks its tools by the target's files (grub2-mkconfig, dracut, setfiles),
+not by the ID. Dump and load both refuse a system that has no row.
+
+**The audit of the dump and load path** (no restore-path code changed; the
+layout was covered already):
+
+- **Three LUKS2 volumes on plain partitions, no LVM.**
+  - The assemble stage runs one `luksFormat` per partition. Each keeps
+    the source's UUID (`--uuid`), cipher, key size, sector size (4096),
+    data offset, metadata and keyslot sizes and argon2id cost.
+  - Each volume is opened under its crypttab name, `luks-<UUID>`. The open
+    is found by dm name or by `UUID=` (load's `crypttab_entry`).
+  - /home may have been open as gpt-auto's `home` at the dump. It is
+    still opened as crypttab's `luks-<UUID>` for the restore, so the plan
+    is the same whichever unit won the race (`centos10_home_race_plans_the_same`).
+- **GPT types are kept.** sfdisk gets every partition's `type=` and
+  `uuid=`, plus the table's `label-id`. That includes /home's Linux /home
+  (`933ac7e1-…`) and the root's Linux root (x86-64) (`4f68bce3-…`). So
+  the restored /home is gpt-auto's `home` again, race included.
+- **LUKS UUIDs and persistent flags are kept.** Anaconda's persistent
+  `allow-discards` goes back through `cryptsetup open --persistent
+  --allow-discards` right after `luksFormat`: one header write, so the
+  `sequence_id` matches too (2f162e59 and 23576cb5, from AlmaLinux's
+  alma1). The header's flags are then read back by bko-holt's own probe.
+  The installer's header has no tokens.
+- **crypttab is restored as a file,** with its kdump options. Load reads
+  only the name and the device. `discard`, `x-initrd.attach` and
+  kdump-utils' `link-volume-key=@u::%logon:kdump-cryptsetup:vk-<UUID>`
+  come back byte for byte; the dump records them.
+- **dracut runs in the chroot with the restored crypttab.**
+  `DRACUT_EACH_KERNEL` remakes each kernel's image with that image's own
+  modules, the resume module and `95resume.conf`. kdump's own image is
+  rebuilt by kdumpctl at a later boot.
+- **GRUB, BLS and the ESP** take the EL arm: grub through shim, from
+  `BootCurrent`, grub2-efi-x64 and shim-x64.
+  - The ESP's files (EFI/centos's shim, GRUB and stub grub.cfg, and
+    EFI/BOOT/BOOTX64.EFI) are restored as they were. There is no
+    grub2-install.
+  - `grub2-mkconfig -o /boot/grub2/grub.cfg` is remade. The BLS entries
+    and their options are restored.
+  - The NVRAM side runs `efi-dedupe`, then one `efibootmgr --create
+    --label 'CentOS Stream' --loader '\EFI\centos\shimx64.efi'`.
+- **SELinux:** the restored files keep their labels (the backup's xattrs).
+  `setfiles` then labels only the files the boot stage wrote and the mount
+  points load made. There is no `/.autorelabel`.
+
+**Tests.**
+- `osrel.rs`'s `centos10` covers the row, the parse of CentOS Stream
+  10's os-release, the refusals and never-by-ID_LIKE. `almalinux10` now
+  finds centos supported by its own row. `refuses_other_systems` checks
+  that the message is `supported_names()` whole, not a hard-coded list.
+- `holt/src/scenarios/centos.rs` covers the installed layout as rehearsal
+  2 saw it, dumped and planned:
+  - every type and PARTUUID;
+  - three `luksFormat` with their UUIDs, and the persistent flag opened
+    under crypttab's names and read back;
+  - the xfs and swap UUIDs, /home mounted from `luks-<UUID>`;
+  - in the boot stage, dracut, then grub2-mkconfig, then efi-dedupe, then
+    "CentOS Stream", then setfiles, with no grub2-install.
+- The full suite ran once, with `testvm/holt-warm test linux-og-centos`
+  on cinqcent: 1724 passed, none failed.
+
+**Not changed: a watch item.** In the rescue's chroot no swap is active,
+so host-only dracut may leave the swap's line out of the remade image's
+`etc/crypttab`. The boot opens the swap anyway: the command line has
+`rd.luks.uuid=luks-<the swap's UUID>`, and `resume=` waits for it. The
+HoltTest run will show whether this matters. Changing it (dracut told to
+take the restored crypttab whole) would change restore output for every
+dracut LUKS system, so that is the user's call, with fsmeta and judge.
+
+## HoltTest guest
+
+**The exception.** As for AlmaLinux (alma.md "HoltTest guest"), the guest
+is a `centos` guest for HoltTest1:
+- built on ONE farm host only and kept there;
+- never put in the vm-store;
+- Anaconda's system as `centos-bootstrap.sh` leaves it, booted once.
+
+The user's OS-branch prompt asked for this guest. Building it still needs
+the user's say-so.
+
+**How it is built.** `GUEST_OUT=DIR centos-bootstrap-qemu.sh TEST_IMG ISO
+WORK_DIR [PORT]`, with DIR `~/backotter-work/vms/centos` on that host. It
+is the rehearsal's install: the same `centos-bootstrap.sh` and kickstart,
+the same serial checks (`BKOCENTEST`, a wrong serial and the drive's own
+refused, the dry run). These things differ:
+
+- **The disk is virtio-blk** (`TARGET_BUS=virtio`, `/dev/vda`,
+  partitions vda1 to vda5). The serial is given to the device. It is still
+  80 GiB, so autopart makes /home. EL's dracut is host-only, and ht1.sh
+  boots every guest on virtio.
+- **The firmware is vm-run's `--uefi --no-secure-boot`:** `OVMF_CODE_4M.fd`
+  on a plain q35, with `OVMF_VARS_4M.fd`'s store. Anaconda's efibootmgr
+  makes "CentOS Stream" in the store that HoltTest boots from.
+- **The NIC is vm-run's `-nic`** (`user,ipv6=off,model=virtio-net-pci`)
+  in every boot, the installer's included, instead of the rehearsal's
+  `NIC_SLOT`. Why it matters:
+  - Anaconda binds its one connection to the installer's name for the
+    NIC.
+  - Server with GUI's `no-auto-default=*` brings up nothing else (see
+    "First rehearsal").
+  - So the installed system must see the NIC where ht1.sh's vm-run puts
+    it. QEMU's board places a `-nic` itself, behind the VGA, whatever
+    `-device` follows.
+
+  The guest's boot checks that the default route's device is the one
+  Anaconda's connection names.
+- **The boots:**
+  - rescue and the installer as in the rehearsal (8 GiB, so the swap is
+    as the Thinkpad's);
+  - then `centos` without the drive and with the guest's 4 GiB
+    (`--memory 4096`), the passphrase typed. It runs boot 2's checks
+    except the drive's: no `install-*/RESULT`, which the `%post`'s
+    `--erroronfail` guards anyway, no RPM signature check (it needs the
+    ISO on the drive; rehearsals 4 and 5 checked this ISO), and no
+    bs1-adopt, because HoltTest restores the installer's system.
+  - There are no centos-drive or centos-nodrive boots.
+
+When every check passes and systemd powered the guest off by itself, the
+script reads the store back with virt-fw-vars: "CentOS Stream" for
+`\EFI\centos\shimx64.efi` on a partition, which is ht1.sh's `GV_ENTRY`. It
+then makes DIR as `DIR.part` and renames it. It refuses a DIR or
+`DIR.part` that exists, before it makes anything.
+
+| file | what |
+|---|---|
+| `centos.qcow2` | the installed disk after the clean power-off |
+| `uefi-vars.fd` | the store, with "CentOS Stream" (shim's fallback `EFI/BOOT/BOOTX64.EFI` is on the ESP too) |
+| `vm-run-options` | `--uefi --no-secure-boot --memory 4096` |
+| `id_ed25519`, `.pub` | root's login key |
+| `luks-passphrase` | the three volumes' one passphrase, as typed (no final newline) |
+
+ht1.sh types `luks-passphrase` on the keyboard until SSH answers. It gives
+the passphrase to `vm-mount --key` and to load's `--key-file`. The key file
+serves every crypttab name and the dm names not in crypttab, so gpt-auto's
+`home` is covered.
+
+**Where.** The ISO and the rehearsals' rescue test image are on copland:
+`/bkoscratch/rebuild-inputs/centos10/` and
+`/bkoscratch/rebuild-inputs/centos10-rescue/rescue-test.img`. The
+rehearsals ran there, so the guest belongs there too, if pick-host agrees.
+
+The estimate for the HoltTest run is D 9 M 5:
+- about 4.5 to 5 GiB in / after the install;
+- a ~2 GiB repository;
+- a ~5 GiB restored disk (LUKS data doesn't compress);
+- AlmaLinux's alma2 peaked at 7.0 GiB.
+
+That fits under copland's 10 GiB RAM disk. ram-sizes.tsv gets no row here:
+it is a plumbing digest input, and a row there makes the four canaries due.
+The first passes' peaks can give it one, when the user agrees.
+
+From Bigfoot, in this worktree (`/home/m/git/backotter-os-centos`):
+
+```
+H=$(testvm/pick-host --reserve 9 12 --needs rescuer-uefi --needs debs --hosts copland) &&
+  rsync -a --delete --exclude .git --exclude target ./ "$H":backotter-work/centos-wt/ &&
+  ssh "$H" 'test ! -e ~/backotter-work/vms/centos && mkdir -p /mnt/bko-ram/centos-guest /bkoscratch/centos-wt/guest &&
+    cd ~/backotter-work && WEAR_TAG=centos:guest setsid -f ./cmp-run.sh --reserve 6 12 \
+      env TMPDIR=/mnt/bko-ram/centos-guest GUEST_OUT=/home/m/backotter-work/vms/centos DISK_DIR=/bkoscratch/centos-wt/guest \
+      /home/m/backotter-work/centos-wt/testvm/realworld/centos-bootstrap-qemu.sh \
+      /bkoscratch/rebuild-inputs/centos10-rescue/rescue-test.img \
+      /bkoscratch/rebuild-inputs/centos10/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso \
+      /mnt/bko-ram/centos-guest/w >/bkoscratch/centos-wt/guest-build.log 2>&1 </dev/null'
+```
+
+- `--reserve 6 12` is the rehearsal's: QEMU's 8 GiB in memory, while the
+  80 GiB disk and the fake mybig512 (~11 GiB written) are on /bkoscratch.
+- The work dir (keys, consoles, logs) is small and goes in /mnt/bko-ram.
+- `TMPDIR` and the script's variables go through `env`, inside the
+  reservation. cmp-run.sh runs from `~/backotter-work`, so every path is
+  absolute.
+- The run ends with `PASS` (the folder made) or `FAILED:`. Read
+  `tail -n 40 /bkoscratch/centos-wt/guest-build.log`.
+  - On a PASS, remove `/mnt/bko-ram/centos-guest` and
+    `/bkoscratch/centos-wt/guest`.
+  - On a failure, move them to `/bkoscratch/centos-wt/fail-guest-N`.
+- PORT is the rehearsal's 2994, so one build or rehearsal per host at a
+  time.
+
+**bko-holt.** The promoted holt-bin has no centos row until this branch is
+merged and promoted, so the run takes this branch's own build:
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/centos-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:centos1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/centos-holt \
+    HOLT_SRC=/home/m/backotter-work/centos-wt/holt HOLT_OUT=/bkoscratch/centos-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/centos-wt/holt-logs /home/m/backotter-work/centos-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/centos-holt'
+```
+
+**The run** covers all four phases. `HT_PORT` is a free by-hand port from
+2690 to 2699, and `centos1` is the run's name:
+
+```
+ssh "$H" 'cd ~/backotter-work && WEAR_TAG=ht1:centos1:centos HT_PORT=2696 HT_HOLT=/bkoscratch/centos-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 9 5 sudo -E /home/m/backotter-work/centos-wt/testvm/holttest1d/ht1.sh centos centos1 \
+    >/bkoscratch/centos-wt/ht1-centos1.log 2>&1 </dev/null'
+```
+
+The records go to `/bkoscratch/holttest1d/centos1/centos/`: `report.txt`
+(its last line is `RESULT:`), `logs/fsjudge.txt` and `logs/judge.txt`. Like
+any by-hand ht1.sh run, it writes a HoltTest1 row to that host's Test2
+ledger. No Test2 cell plans it, because the guest isn't in classes.json.
+
+**What judge and fsmeta should show** (as AlmaLinux's alma3; nothing is
+excused for centos):
+
+- **fsmeta:** 0 differences. About 15 come from the boot stage and are
+  excused there: the rebuilt initramfs, `/boot/grub2/grub.cfg`,
+  bko-holt's load log, `/tmp` and `/var/tmp`, and the running session's
+  sockets.
+- **judge:** 0 differences, with these fields ignored:
+  - usage counters and XFS's allocated-inode count;
+  - the rebuilt initrd's size;
+  - the dumps' times.
+
+  The fields that must match:
+  - the GPT, every type and PARTUUID included;
+  - all three LUKS2 headers: UUID, cipher, sector size, the argon2id
+    keyslot, `config_flags` `allow-discards` and `sequence_id`;
+  - the xfs and swap UUIDs;
+  - crypttab;
+  - the boot entry for `\EFI\centos\shimx64.efi`.
+
+  judge.py's BOOT_STAGE already covers what the EL path writes: dracut's
+  images, `/boot/grub2`, the BLS options, the ESP, and setfiles' labels.
+  rocky10 and alma pass under it.
+
+**What to watch:**
+
+- **The /home race** (see "Rehearsal 2"). The source's boot and the
+  restored boot may differ in which unit won /home's partition
+  (gpt-auto's unit won in rehearsals 2 and 3, crypttab's in 4 and 5).
+  - When the winners differ, ht1.sh's boot-state comparison sees a
+    failed `systemd-cryptsetup@…` that the other boot didn't have.
+  - Its health check (`cryptsetup status` for each crypttab name) then
+    reports `LUKS luks-<home's UUID> not open` on the boot where gpt-auto
+    won.
+  - Neither is a restore fault: rerun the run, and read the
+    `bootstate-raw.txt` logs of both boots.
+  - The cure is a centos case in ht1.sh: FLAKY_UNITS for the two units,
+    and the health check taking gpt-auto's name for the same volume. Any
+    ht1.sh change outside a t2-only block re-keys every holt cell, so it
+    is the user's call and is not made here.
+- **mcelog:** on an AMD host it fails on the source's boot and on the
+  restored boot alike (see "Rehearsal 2"), so the two boot states match.
+- **The NIC name:** the guest's build checks it under its own `-nic`,
+  which is vm-run's. A run whose boots don't answer on SSH, while the
+  console shows GDM, points here.
+- **The swap's crypttab line** in the remade initramfs (above): swap must
+  be on in the restored boot's health check.
+- **SELinux:** ht1.sh's SELinux note covers `rocky*` and `fedora*` only,
+  so `centos` gets none. The build checks enforcing and no AVC on the
+  source.
+- **kdump's image** (`initramfs-…kdump.img`) is rebuilt by kdumpctl at the
+  restored boot, after fsmeta.
 
 ## Real run (the Thinkpad)
 

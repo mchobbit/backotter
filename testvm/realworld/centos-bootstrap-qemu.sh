@@ -116,6 +116,39 @@
 # and screen-NAME-details.png: Plymouth's details view after an Esc, with
 # systemd's status lines (what the boot waits for).
 #
+# TARGET_BUS=virtio puts the internal disk on virtio-blk (serial BKOCENTEST
+# still, /dev/vda: partitions vda1 to vda5) instead of NVMe; the install is
+# the same.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
+# guest instead: DIR is ~/backotter-work/vms/centos on the one host that has
+# it (the user's OS-branch exception, as AlmaLinux's: not in the vm-store,
+# docs/design/centos.md "HoltTest guest").  On virtio because EL's dracut is
+# host-only: an NVMe install's images have no virtio_blk, and ht1.sh's boots
+# are virtio.  The firmware is vm-run --uefi --no-secure-boot's
+# (OVMF_CODE_4M.fd on a plain q35, no SMM), so Anaconda's NVRAM entry is
+# made in the variable store that ht1.sh boots the guest on.  The NIC is
+# vm-run's too, in every boot: QEMU's -nic (the board places it, behind the
+# VGA, whatever devices follow), not NIC_SLOT's -device, because Anaconda's
+# connection is bound to the installer's name for the NIC (see NIC_SLOT).
+# The boots: rescue as above; centos without the drive, with the guest's 4
+# GiB (vm-run-options' --memory: GNOME, and kdump's reservation), the
+# passphrase typed, with boot 2's checks but the drive's (its
+# install-*/RESULT and the ISO's RPM signatures: the %post's --erroronfail
+# stops the install without BKO-CENTOS-POST-OK anyway) and BackShot1's
+# (HoltTest restores the installer's system), and Anaconda's connection
+# checked to be bound to the NIC this boot has; no centos-drive or
+# centos-nodrive boot.  Then the store read back (the "CentOS Stream" entry
+# for \EFI\centos\shimx64.efi, ht1.sh's GV_ENTRY) and a clean power-off,
+# and DIR gets, as ht1.sh reads a guest's folder (DIR's name is the guest's):
+#   NAME.qcow2       the installed disk, after that one boot
+#   uefi-vars.fd     OVMF's variables, with "CentOS Stream"
+#                    (EFI/BOOT/BOOTX64.EFI, shim's fallback, is on the ESP too)
+#   vm-run-options   --uefi --no-secure-boot --memory 4096
+#   id_ed25519{,.pub}  root's login key (the kickstart's authorized_keys)
+#   luks-passphrase  the volumes' passphrase, as typed (no final newline)
+# DIR must not exist; it is made as DIR.part and renamed at the end.
+#
 # Prints PASS and exits 0 if all of that held.  A HARNESS line is the
 # rehearsal's own fault (a check that couldn't run), and fails it too.
 
@@ -144,6 +177,51 @@ fails=()
 die() { echo "centos-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 harness() { echo "  HARNESS  $1"; fails+=("HARNESS: $1"); }
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
+GUEST_MEM=4096                  # the guest's memory under vm-run (vm-run-options' --memory), in MiB
+# target_dev BUS: "TDEV PP" for the internal disk on BUS: its name, and its
+# partitions' prefix (PP1 the ESP, PP2 /boot, PP3 to PP5 the LUKS2
+# volumes), as the rescue, the installer and the installed system all name
+# it (the drive is USB).
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 /dev/nvme0n1p" ;;
+    virtio) echo "vda /dev/vda" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot --memory $GUEST_MEM" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV PP <<<"$tdev"
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: EL's dracut is host-only, so an NVMe install boots on NVMe only"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
 BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
@@ -192,7 +270,7 @@ tab_installed() {
 # bs1-luks's lk_tab_edit writes it.
 want_crypttab_line() { printf '%s\tUUID=%s\t%s\t%s,keyfile-timeout=30s' "${3:-luks-$1}" "$1" "$KEYSPEC" "$(tab_opts "$1" "$2")"; }
 # vols_plain FILE: VOLS_SH's output is Anaconda's plain layout: three lines,
-# /, /home and swap, each on its own partition of the NVMe disk, LUKS2,
+# /, /home and swap, each on its own partition of the internal disk (PP), LUKS2,
 # opened as luks-<its UUID>; / and /home xfs, the swap swap.  /home may be
 # open as "home" instead: systemd-gpt-auto-generator's name for a LUKS
 # partition of the Linux /home type, which blivet gives /home's; before
@@ -200,7 +278,7 @@ want_crypttab_line() { printf '%s\tUUID=%s\t%s\t%s,keyfile-timeout=30s' "${3:-lu
 # (docs/design/centos.md, "Rehearsal 2").
 vols_plain() {
     [[ $(wc -l <"$1" | tr -d ' ') == 3 ]] || return 1
-    [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c '^/dev/nvme0n1p[0-9]*$') == 3 ]] || return 1
+    [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c "^${PP}[0-9]*\$") == 3 ]] || return 1
     awk 'BEGIN { want["/"] = "xfs"; want["/home"] = "xfs"; want["swap"] = "swap" }
          !($1 in want) || $3 !~ /^[0-9a-f-]+$/ || ($2 != "luks-" $3 && !($1 == "/home" && $2 == "home")) || $5 != want[$1] || $6 != 2 { bad = 1 }
          { seen[$1] = 1 }
@@ -369,9 +447,26 @@ qemu_pid=
 # (the first rehearsal's boot 2: GDM up, sshd listening, no IP).
 NIC_SLOT=0x10
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL")
-    local more=()
+    local more=() mem=8192
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    local nic=(-netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device "virtio-net-pci,netdev=n,addr=$NIC_SLOT")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash), vm-run's
+    # NIC (-nic, as vm-run gives it), and, but for the rescue's (the
+    # installer's) boot, the guest's memory.
+    if [[ -n $GUEST_OUT ]]; then
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        nic=(-nic "user,ipv6=off,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$PORT-:22")
+        [[ ${2:-} == rescue ]] || mem=$GUEST_MEM
+    fi
     case ${2:-} in
     # The rescue boots from the drive; the installer's log port; its reboot
     # at the end ends QEMU.
@@ -381,14 +476,10 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     drive) d+=("${big[@]}") ;;
     esac
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
-    # shellcheck disable=SC2054  # QEMU's own commas
-    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$mem" -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
-        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
-        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" \
-        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device "virtio-net-pci,netdev=n,addr=$NIC_SLOT" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" "${nic[@]}" \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
@@ -405,9 +496,11 @@ wait_ssh() {
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 # vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
@@ -512,7 +605,7 @@ no_leak() {
 }
 trap 'typer_stop; vm_kill' EXIT
 
-echo "== rescue: the fake $BIG (booted) and a blank $SERIAL"
+echo "== rescue: the fake $BIG (booted) and a blank $SERIAL ($TARGET_BUS, $TDEV)"
 vm rescue rescue
 wait_ssh backotter 400 || die "the rescue never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue system"
@@ -667,9 +760,14 @@ booted() {
 }
 
 if ((${#fails[@]} == 0)); then
-    echo "== centos: the disk and $BIG, from NVRAM, the passphrase typed"
     t0=$SECONDS
-    vm centos drive
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== centos: the disk alone (HoltTest's guest), from NVRAM, the passphrase typed"
+        vm centos
+    else
+        echo "== centos: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm centos drive
+    fi
     typer centos 30 45 60 80 100 130 160 200 240
     shots centos 20 40 70 150 300 450
     if wait_ssh root 600 centos; then
@@ -706,11 +804,11 @@ if ((${#fails[@]} == 0)); then
         check "systemd-gpt-auto-generator's systemd-cryptsetup@home.service is in effect for /home's partition ($(on root 'systemctl show -P FragmentPath systemd-cryptsetup@home.service' 2>&1 | head -n 1))" \
             on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" = /run/systemd/generator.late/systemd-cryptsetup@home.service'
         check "the ESP vfat (500-600 MiB) at /boot/efi and /boot xfs (2 GiB) on plain partitions of the disk; five partitions, GPT, no LVM" \
-            on root 'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
+            on root "p=$PP d=/dev/$TDEV; "'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
                      test "$(lsblk -dno FSTYPE $e)" = vfat && s=$(lsblk -bdno SIZE $e) && test $s -ge 524288000 && test $s -le 629145600 &&
                      test "$(lsblk -dno FSTYPE $b)" = xfs && s=$(lsblk -bdno SIZE $b) && test $s -ge 2146435072 && test $s -le 2148532224 &&
-                     case $e$b in /dev/nvme0n1p*/dev/nvme0n1p*) ;; *) exit 1 ;; esac &&
-                     test "$(lsblk -dno PTTYPE /dev/nvme0n1)" = gpt && test "$(lsblk -nro TYPE /dev/nvme0n1 | grep -c part)" = 5 &&
+                     case $e$b in "$p"*"$p"*) ;; *) exit 1 ;; esac &&
+                     test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 5 &&
                      ! lsblk -nro TYPE | grep -qx lvm'
         check "the swap is in use" on root 'test -n "$(swapon --show=NAME --noheadings)"'
         on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
@@ -742,20 +840,30 @@ if ((${#fails[@]} == 0)); then
         check "the SELinux labels of root's keys, the host key and the sshd drop-in are the policy's" \
             on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh 2>&1)"'
         check "the passphrase is in no file of /etc, /root, /boot or /var/log" no_leak /etc /root /boot /var/log
-        on root "$MOUNT_BIG && ls -d $P/install-*" >"$W/drive-install.txt" 2>&1 || true
-        idir=$(tail -n 1 "$W/drive-install.txt")
-        check "the drive's ${idir#"$B"/}/RESULT: BKO-CENTOS-INSTALL-OK; the %post's BKO-CENTOS-POST-OK in its logs" \
-            on root "test \"\$(cat $idir/RESULT)\" = BKO-CENTOS-INSTALL-OK && grep -q BKO-CENTOS-POST-OK $idir/ks-script-*.log && test ! -e $idir/SKIPPED"
-        check "the passphrase isn't in the drive's install logs" no_leak "$idir"
-        echo "== centos: the ISO's RPMs against the CentOS Official key (rpm-signatures.txt)"
-        ON_TIMEOUT=3600 on root "bash -s -- $P/$(basename "$ISO") $CENTOS_KEY_FPR" >"$W/rpm-signatures.txt" 2>&1 <<<"$RPM_SIG_SH" || true
-        tail -n 3 "$W/rpm-signatures.txt"
-        rpm_check "$W/rpm-signatures.txt"
-        on root "umount $B" || true
-        echo "== centos: BackShot1's bs1-adopt, twice"
-        if ((${#fails[@]} == 0)); then adopt centos; fi
-        on root "umount $B" || true
-        vm_off root 'systemctl poweroff'
+        if [[ -n $GUEST_OUT ]]; then
+            # ht1.sh's boots have this NIC (vm-run's -nic): the connection
+            # Anaconda bound to the installer's name for it must be this
+            # boot's (no-auto-default=*: no other connection comes up).
+            on root 'ip route show default | sed -n "s/.* dev \([^ ]*\).*/\1/p" | head -n 1; grep -h "^interface-name=" /etc/NetworkManager/system-connections/*.nmconnection' >"$W/centos-nic.txt" 2>&1 || true
+            check "Anaconda's connection is bound to this boot's NIC, vm-run's ($(tr '\n' ' ' <"$W/centos-nic.txt"))" \
+                sh -c "n=\$(head -n 1 '$W/centos-nic.txt'); test -n \"\$n\" && grep -qxF \"interface-name=\$n\" '$W/centos-nic.txt'"
+            vm_off root 'systemctl poweroff'
+        else
+            on root "$MOUNT_BIG && ls -d $P/install-*" >"$W/drive-install.txt" 2>&1 || true
+            idir=$(tail -n 1 "$W/drive-install.txt")
+            check "the drive's ${idir#"$B"/}/RESULT: BKO-CENTOS-INSTALL-OK; the %post's BKO-CENTOS-POST-OK in its logs" \
+                on root "test \"\$(cat $idir/RESULT)\" = BKO-CENTOS-INSTALL-OK && grep -q BKO-CENTOS-POST-OK $idir/ks-script-*.log && test ! -e $idir/SKIPPED"
+            check "the passphrase isn't in the drive's install logs" no_leak "$idir"
+            echo "== centos: the ISO's RPMs against the CentOS Official key (rpm-signatures.txt)"
+            ON_TIMEOUT=3600 on root "bash -s -- $P/$(basename "$ISO") $CENTOS_KEY_FPR" >"$W/rpm-signatures.txt" 2>&1 <<<"$RPM_SIG_SH" || true
+            tail -n 3 "$W/rpm-signatures.txt"
+            rpm_check "$W/rpm-signatures.txt"
+            on root "umount $B" || true
+            echo "== centos: BackShot1's bs1-adopt, twice"
+            if ((${#fails[@]} == 0)); then adopt centos; fi
+            on root "umount $B" || true
+            vm_off root 'systemctl poweroff'
+        fi
     else
         no_ssh centos
         echo "  FAIL  the installed disk never answered on SSH (ssh-probe-centos.log, usernet-centos.txt, screen-centos-*.png)"
@@ -765,7 +873,23 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by
+    # systemd), and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has \"CentOS Stream\" for \\EFI\\centos\\shimx64.efi on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} ' | grep -F 'title=\"CentOS Stream\"' | grep -qi 'devpath=Partition(.*EFI.centos.shimx64.efi'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+fi
+
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== centos-drive: the disk and $BIG, nothing typed"
     t0=$SECONDS
     vm centos-drive drive
@@ -793,7 +917,7 @@ if ((${#fails[@]} == 0)); then
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== centos-nodrive: the disk alone, the passphrase typed after the 30 s keyfile-timeout"
     t0=$SECONDS
     vm centos-nodrive

@@ -9,8 +9,9 @@ run against fake disks (the disk by serial and size, the refusals, the
 passphrase quoted for the kickstart's shlex), the cpio appended to the
 initrd, the rehearsal's shape and checks, and bs1-luks's family S on the
 three crypttab lines EL10's installer writes.  No root, no disk, no kexec:
-the script stops at its root check.  The bs1-luks part needs bash 4 (skipped
-without one); the rest runs on bash 3.2.  The first QEMU rehearsal
+the script stops at its root check.  GUEST_OUT: HoltTest1's centos guest
+folder from a virtio install, as ht1.sh reads one.  The bs1-luks part needs
+bash 4 (skipped without one); the rest runs on bash 3.2.  The first QEMU rehearsal
 (docs/design/centos.md) installed and booted, and failed on SSH: the NIC's
 slot moved (test_nic_at_one_slot).  The second answered on SSH and failed
 three checks: mcelog on copland's AMD CPU, crypttab's /home unit beside
@@ -660,7 +661,7 @@ class Rehearsal(unittest.TestCase):
             self.assertNotIn(word, QTEXT)
 
     def run_fn(self, fn, body, *args):
-        r = subprocess.run([BASH, "-c", "set -euo pipefail\nBIG=mybig512\nKEYSPEC=/backshot1/keys/disk-passphrase:LABEL=mybig512\n"
+        r = subprocess.run([BASH, "-c", "set -euo pipefail\nBIG=mybig512\nPP=/dev/nvme0n1p\nKEYSPEC=/backshot1/keys/disk-passphrase:LABEL=mybig512\n"
                             + qfunction(fn) + body, "x", *args], capture_output=True, text=True, timeout=30)
         return r.returncode, r.stdout
 
@@ -739,12 +740,15 @@ class Rehearsal(unittest.TestCase):
         # port), NetworkManager-config-server's no-auto-default=* left it
         # without an address.  One fixed slot for the NIC in every boot.
         self.assertRegex(QTEXT, r"\nNIC_SLOT=0x[0-9a-f]+\n")
-        nets = re.findall(r"-device \"?virtio-net-pci[^ ]*", QTEXT)
+        nets = re.findall(r"-device \"?virtio-net-pci[^ )\n]*", QTEXT)
         self.assertEqual(nets, ['-device "virtio-net-pci,netdev=n,addr=$NIC_SLOT"'])
         slot = int(re.search(r"\nNIC_SLOT=(0x[0-9a-f]+)\n", QTEXT).group(1), 16)
         # Clear of q35's own devices (00.0 host bridge, 01.0 VGA, 1f.x ICH9)
         # and of the slots QEMU hands out in order (2 to 6 here).
         self.assertTrue(8 <= slot < 0x1f, hex(slot))
+        # HoltTest's guest (GUEST_OUT) has vm-run's NIC in every boot
+        # instead, so that the installer's name for it is ht1.sh's too.
+        self.assertIn('local nic=(-netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device "virtio-net-pci,netdev=n,addr=$NIC_SLOT")', QTEXT)
 
     def run_wait_ssh(self, script, *args):
         d = Path(tempfile.mkdtemp())
@@ -1148,3 +1152,243 @@ class FamilyS(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HT1 = TESTVM / "holttest1d" / "ht1.sh"
+VMRUN = TESTVM / "vm-run"
+
+
+class GuestOut(unittest.TestCase):
+    """GUEST_OUT=DIR: the rehearsal's install on a virtio disk, made into
+    HoltTest1's guest folder (docs/design/centos.md "HoltTest guest"), as
+    AlmaLinux's is."""
+
+    def qsh(self, body, env=None):
+        script = ("set -euo pipefail\nGUEST_MEM=4096\n"
+                  + "".join(function(f, QTEXT) for f in ("die", "target_dev", "guest_out_ok", "guest_dir")) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, **(env or {})})
+        return r.returncode, r.stdout, r.stderr
+
+    def tmp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return Path(d)
+
+    def test_target_dev(self):
+        self.assertEqual(self.qsh("target_dev nvme")[1], "nvme0n1 /dev/nvme0n1p\n")
+        self.assertEqual(self.qsh("target_dev virtio")[1], "vda /dev/vda\n")
+        self.assertEqual(self.qsh("target_dev sata")[0], 1)
+        # No NVMe name left in the checks: the partitions are PP's, the disk
+        # TDEV's.
+        self.assertEqual([l for l in QTEXT.splitlines() if "nvme0n1" in l], ['    nvme) echo "nvme0n1 /dev/nvme0n1p" ;;'])
+        self.assertIn('on root "p=$PP d=/dev/$TDEV; "\'e=$(findmnt -nro SOURCE /boot/efi)', QTEXT)
+        self.assertIn('case $e$b in "$p"*"$p"*) ;; *) exit 1 ;; esac', QTEXT)
+        self.assertIn('test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 5', QTEXT)
+
+    def test_vols_plain_on_virtio(self):
+        d = self.tmp()
+        good = "".join(f"{m} luks-{u} {u} /dev/vda{i} {fs} 2\n"
+                       for i, (m, u, fs) in enumerate((("/", UUIDS["/"], "xfs"), ("/home", UUIDS["/home"], "xfs"),
+                                                      ("swap", UUIDS["swap"], "swap")), start=3))
+        (d / "v").write_text(good)
+        fn = function("vols_plain", QTEXT)
+        for pp, want in (("/dev/vda", 0), ("/dev/nvme0n1p", 1)):
+            r = subprocess.run([BASH, "-c", f"PP={pp}\n" + fn + 'vols_plain "$1"', "x", str(d / "v")], timeout=30)
+            self.assertEqual(r.returncode, want, pp)
+
+    def test_guest_out_ok(self):
+        d = self.tmp()
+        self.assertEqual(self.qsh(f"guest_out_ok {d}/centos")[0], 0)
+        for bad in ("CentOS", "-centos", "cen tos"):
+            rc, _, err = self.qsh(f"guest_out_ok '{d}/{bad}'")
+            self.assertEqual(rc, 1, bad)
+            self.assertIn("plain guest name", err)
+        (d / "centos").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/centos")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "centos").rmdir()
+        (d / "centos").symlink_to(d / "nowhere")
+        rc, _, err = self.qsh(f"guest_out_ok {d}/centos")
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+        (d / "centos").unlink()
+        (d / "centos.part").mkdir()
+        rc, _, err = self.qsh(f"guest_out_ok {d}/centos")
+        self.assertEqual(rc, 1)
+        self.assertIn("centos.part is left", err)
+
+    def test_guest_dir(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        # qemu-img convert -O qcow2 SRC DST, as a copy that says it ran.
+        exe(bin_ / "qemu-img", '#!/bin/sh\n[ "$1 $2 $3" = "convert -O qcow2" ] || exit 9\ncp "$4" "$5" && echo converted >>"$5"\n')
+        (d / "internal.qcow2").write_text("disk\n")
+        (d / "vars.fd").write_bytes(b"\0vars")
+        keys = d / "keys"
+        keys.mkdir()
+        (keys / "id_ed25519").write_text("private\n")
+        (keys / "id_ed25519.pub").write_text("ssh-ed25519 AAAA centos\n")
+        (keys / "disk-passphrase").write_bytes(b"abc123def456ghi789jkl012")
+        out = d / "vms" / "centos"
+        body = f"guest_dir {d}/internal.qcow2 {d}/vars.fd {keys} {keys}/disk-passphrase {out}"
+        env = {"PATH": f"{bin_}:{os.environ['PATH']}"}
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         ["centos.qcow2", "id_ed25519", "id_ed25519.pub", "luks-passphrase", "uefi-vars.fd", "vm-run-options"])
+        self.assertFalse((d / "vms" / "centos.part").exists())
+        self.assertEqual((out / "centos.qcow2").read_text(), "disk\nconverted\n")
+        self.assertEqual((out / "uefi-vars.fd").read_bytes(), b"\0vars")
+        self.assertEqual((out / "vm-run-options").read_text(), "--uefi --no-secure-boot --memory 4096\n")
+        self.assertEqual((out / "luks-passphrase").read_bytes(), b"abc123def456ghi789jkl012")
+        self.assertEqual((out / "id_ed25519").read_text(), "private\n")
+        for f, mode in (("luks-passphrase", 0o600), ("id_ed25519", 0o600), ("id_ed25519.pub", 0o644), ("uefi-vars.fd", 0o644)):
+            self.assertEqual(stat.S_IMODE((out / f).stat().st_mode), mode, f)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o755)
+        # Never over a guest that is there.
+        rc, _, err = self.qsh(body, env)
+        self.assertEqual(rc, 1)
+        self.assertIn("exists already", err)
+
+    def test_guest_dir_failure_leaves_no_guest(self):
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        exe(bin_ / "qemu-img", "#!/bin/sh\nexit 1\n")
+        rc, _, _ = self.qsh(f"guest_dir {d}/none {d}/none {d} {d}/none {d}/centos", {"PATH": f"{bin_}:{os.environ['PATH']}"})
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((d / "centos").exists())
+
+    def run_qemu(self, env, w):
+        return subprocess.run([BASH, str(QEMU), "/nonexistent.img", "/nonexistent.iso", str(w)], capture_output=True,
+                              text=True, timeout=30, env={**os.environ, **env})
+
+    def test_script_refuses_before_making_anything(self):
+        d = self.tmp()
+        w = d / "w"
+        for env, want in (({"GUEST_OUT": str(d / "centos"), "TARGET_BUS": "nvme"}, "GUEST_OUT needs TARGET_BUS=virtio"),
+                          ({"TARGET_BUS": "sata"}, "TARGET_BUS=sata: nvme or virtio"),
+                          ({"GUEST_OUT": str(d / "CentOS")}, "plain guest name")):
+            r = self.run_qemu(env, w)
+            self.assertEqual(r.returncode, 1, env)
+            self.assertIn(want, r.stderr)
+            self.assertFalse(w.exists(), "WORK_DIR made before the arguments were checked")
+        (d / "centos").mkdir()
+        r = self.run_qemu({"GUEST_OUT": str(d / "centos")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("exists already", r.stderr)
+        self.assertFalse(w.exists())
+        # Past those checks it stops at the missing image, WORK_DIR made.
+        r = self.run_qemu({"GUEST_OUT": str(d / "centos2")}, w)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no /nonexistent.img or /nonexistent.iso", r.stderr)
+        self.assertFalse((d / "centos2").exists())
+
+    def test_bus_firmware_memory_and_nic(self):
+        self.assertIn('TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}', QTEXT)
+        vm = function("vm", QTEXT)
+        self.assertIn('nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;', vm)
+        self.assertIn('virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;', vm)
+        # The guest's firmware is vm-run --uefi --no-secure-boot's, its store
+        # the one the rehearsal copies: no SMM, no secure flash.
+        self.assertIn('fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")', vm)
+        self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
+        vr = VMRUN.read_text()
+        self.assertIn("        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd\n", vr)
+        self.assertIn("        args+=(-machine q35)\n", vr)
+        self.assertIn("--memory) memory=", vr)
+        # The guest's NIC is vm-run's -nic (the board places it), in every
+        # boot, the installer's too: Anaconda binds its connection to the
+        # installer's name for the NIC.
+        self.assertIn('nic_args=(-nic "user,ipv6=off,model=$nic$mac,hostfwd=tcp:127.0.0.1:${SSH_PORT:-2222}-:22")', vr)
+        self.assertIn('nic=(-nic "user,ipv6=off,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$PORT-:22")', vm)
+        g = vm[vm.index("    if [[ -n $GUEST_OUT ]]; then\n"):]
+        g = g[:g.index("    fi\n")]
+        self.assertIn("nic=(-nic ", g)
+        self.assertNotIn("rescue ]] || nic", g)
+        self.assertIn('"${d[@]}" "${more[@]}" "${nic[@]}"', vm)
+        self.assertEqual(vm.count("virtio-net-pci"), 2)
+        # The rehearsal's own firmware, memory and NIC are unchanged; the
+        # guest's boot has its vm-run memory, the installer still 8 GiB.
+        self.assertIn("file=$OVMF/OVMF_CODE_4M.secboot.fd", vm)
+        self.assertIn("-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on", vm)
+        self.assertIn("local more=() mem=8192\n", vm)
+        self.assertIn("[[ ${2:-} == rescue ]] || mem=$GUEST_MEM", vm)
+        self.assertIn('-m "$mem"', vm)
+        self.assertIn('"${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd"', vm)
+        self.assertRegex(QTEXT, r"\nGUEST_MEM=4096 ")
+        self.assertIn("\nSERIAL=BKOCENTEST HOST=centest\n", QTEXT)
+        self.assertLessEqual(len("BKOCENTEST"), 20)   # virtio-blk's serial limit
+
+    def test_boots(self):
+        # The guest's boot has no drive, no RPM check, no bs1-adopt and no
+        # later boots; the rehearsal's boots are as they were.
+        self.assertIn("        vm centos\n    else\n", QTEXT)
+        self.assertIn("        vm centos drive\n", QTEXT)
+        b2 = QTEXT[QTEXT.index("        vm centos\n    else\n"):QTEXT.index('echo "== guest: $GUEST_OUT"')]
+        g = b2[b2.index("        if [[ -n $GUEST_OUT ]]; then\n            # ht1.sh's boots"):b2.index("        else\n            on root \"$MOUNT_BIG")]
+        self.assertIn("vm_off root 'systemctl poweroff'", g)
+        for no in ("MOUNT_BIG", "RPM_SIG_SH", "adopt centos"):
+            self.assertNotIn(no, g)
+        drive = b2[b2.index("        else\n            on root \"$MOUNT_BIG"):]
+        drive = drive[:drive.index("\n        fi\n")]
+        for want in ("BKO-CENTOS-INSTALL-OK", '<<<"$RPM_SIG_SH"', "adopt centos", "vm_off root 'systemctl poweroff'"):
+            self.assertIn(want, drive)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo "== centos-drive:', QTEXT)
+        self.assertIn('if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then\n    echo "== centos-nodrive:', QTEXT)
+        # The folder only after every check, from the disk and the store
+        # that boot powered off with.
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== centos-drive:')]
+        self.assertIn('((${#fails[@]})) ||\n', g)
+        self.assertIn('check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1', g)
+        self.assertIn('kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }', function("vm_off", QTEXT))
+        self.assertIn('guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"', g)
+        self.assertIn("title=\\\"CentOS Stream\\\"", g)
+        self.assertIn("devpath=Partition(.*EFI.centos.shimx64.efi", g)
+        self.assertLess(QTEXT.index("vm_off root 'systemctl poweroff'"), QTEXT.index('guest_dir "$INTERNAL"'))
+        # Root's login key is the kickstart's authorized_keys: K/id_ed25519.pub.
+        self.assertIn('cp "$K/id_ed25519.pub" "$K/authorized_keys"', QTEXT)
+
+    def test_nic_check(self):
+        # The guest's boot: the default route's device has Anaconda's
+        # connection (interface-name=), read from the facts file.
+        b = QTEXT[QTEXT.index("            # ht1.sh's boots have this NIC"):]
+        m = re.search(r'sh -c "(n=.*?)"\n', b)
+        self.assertIsNotNone(m)
+        cmd = m.group(1).replace('\\"', '"').replace("\\$", "$")
+        d = self.tmp()
+        for text, ok in (("enp0s2\ninterface-name=enp0s2\n", True), ("enp0s2\ninterface-name=enp0s16\n", False),
+                         ("\ninterface-name=enp0s2\n", False), ("enp0s2\n", False)):
+            (d / "centos-nic.txt").write_text(text)
+            r = subprocess.run([BASH, "-c", cmd.replace("'$W/centos-nic.txt'", str(d / "centos-nic.txt"))], timeout=30)
+            self.assertEqual(r.returncode == 0, ok, text)
+
+    def test_entry_check_reads_virt_fw_vars(self):
+        g = QTEXT[QTEXT.index('    echo "== guest: $GUEST_OUT"'):QTEXT.index('    echo "== centos-drive:')]
+        m = re.search(r'sh -c "(virt-fw-vars .*?)"\n', g)
+        self.assertIsNotNone(m)
+        d = self.tmp()
+        bin_ = d / "bin"
+        bin_.mkdir()
+        good = ('Boot0004 : title="CentOS Stream" devpath=Partition(nr=1,uuid=0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0)'
+                '/FilePath(\\EFI\\centos\\shimx64.efi)\n')
+        shell = 'Boot0002 : title="EFI Internal Shell" devpath=FvName(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFileName(...)\n'
+        for lines, ok in ((shell + good, True), (shell, False),
+                          (good.replace("CentOS Stream", "UEFI Misc Device"), False),
+                          (good.replace("shimx64", "grubx64"), False)):
+            exe(bin_ / "virt-fw-vars", "#!/bin/sh\ncat <<'X'\n" + lines + "X\n")
+            cmd = m.group(1).replace("\\\"", '"').replace("'$W/vars.fd'", "/dev/null")
+            r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode == 0, ok, lines)
+
+    def test_ht1_reads_this_folder(self):
+        # ht1.sh's guest folder, W/vms/GUEST: the files guest_dir makes.
+        ht1 = HT1.read_text()
+        for want in ('imgs=("$W/vms/$G/$G.qcow2")', "gkey=$W/vms/$G/id_ed25519", 'read -ra o < "$W/vms/$G/vm-run-options"',
+                     "GVARS=${GVFROM:-$W/vms/$G/uefi-vars.fd}", '" ${fw[*]} " == *" --no-secure-boot "*',
+                     "grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\\(' && GV_ENTRY=1"):
+            self.assertIn(want, ht1)

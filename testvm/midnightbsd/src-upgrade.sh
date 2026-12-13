@@ -234,7 +234,9 @@ poweroff_guest() {
     wait "$pid" 2>/dev/null || true
     VM_PID=""
 }
-# The build disk: GPT, /usr/src (6 GB) and /usr/obj (the rest), UFS, by label.
+# The build disk: GPT, /usr/src (6 GB) and /usr/obj (the rest), UFS with TRIM
+# (so that what the build deletes is freed in the disk image, under
+# --discard), by label.
 mount_build_disk() {
     gsh 'set -e
 mkdir -p /usr/src /usr/obj
@@ -292,8 +294,8 @@ fi
 gpart create -s gpt vtbd1
 gpart add -t mnbsd-ufs -l bkosrc -s 6G vtbd1
 gpart add -t mnbsd-ufs -l bkoobj vtbd1
-newfs -U /dev/gpt/bkosrc >/dev/null
-newfs -U /dev/gpt/bkoobj >/dev/null
+newfs -U -t /dev/gpt/bkosrc >/dev/null
+newfs -U -t /dev/gpt/bkoobj >/dev/null
 mkdir -p /usr/src /usr/obj
 mount /dev/gpt/bkosrc /usr/src
 mount /dev/gpt/bkoobj /usr/obj

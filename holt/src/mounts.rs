@@ -310,13 +310,15 @@ pub struct DmcryptEntry {
     pub swap: bool,
     /// `source=`: a device, or a blkid tag (`UUID=`, `LABEL=`, ...).
     pub source: Option<String>,
-    /// `key=` as written: `PATH`, or `PATH:MODE` (`reg`, `gpg`, `remdev`).
+    /// `key=` as written: `PATH`, or `PATH:MODE` (`reg` or `gpg`; dmcrypt
+    /// refuses any other).
     pub key: Option<String>,
     /// `header=`: a detached LUKS header file.
     pub header: Option<String>,
     /// `loop_file=`: a file opened through a loop device.
     pub loop_file: Option<String>,
-    /// `remdev=`: the removable device the key is on (`key=...:remdev`).
+    /// `remdev=`: the removable device `key=`'s path is on (relative to
+    /// its root), mounted read-only while the volume opens.
     pub remdev: Option<String>,
     /// `options=`: cryptsetup's own command-line options.
     pub options: Option<String>,
@@ -409,31 +411,57 @@ pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
 }
 
 impl DmcryptEntry {
-    /// The key file's path and dmcrypt's mode for it (`reg` when none is
-    /// given).
+    /// The key file's path and dmcrypt's mode for it, split as dmcrypt
+    /// splits `key=` (`mode=${key##*:}`, `key=${key%:*}`): what follows
+    /// the last `:` is the mode, `reg` when there's no `:` or nothing
+    /// after it.  dmcrypt knows only `reg` and `gpg` (`key_mode_known`);
+    /// a key on a removable device is `remdev=`'s, not a mode.
     pub fn key_path_mode(&self) -> Option<(&str, &str)> {
         let k = self.key.as_deref()?;
         Some(match k.rsplit_once(':') {
-            Some((p, m @ ("reg" | "gpg" | "remdev"))) => (p, m),
-            _ => (k, "reg"),
+            Some((p, "")) => (p, "reg"),
+            Some((p, m)) => (p, m),
+            None => (k, "reg"),
+        })
+    }
+
+    /// Whether dmcrypt knows `key=`'s mode (no key: nothing to know).
+    pub fn key_mode_known(&self) -> bool {
+        self.key_path_mode()
+            .is_none_or(|(_, m)| matches!(m, "reg" | "gpg"))
+    }
+
+    /// `key_file` in crypttab's shape: the path of a `reg` key on the
+    /// system itself; a gpg key as written (`PATH:gpg`); a key on the
+    /// removable device as crypttab's `path:device` (`PATH:REMDEV`); a
+    /// mode dmcrypt refuses as written.  Only the first is a file the
+    /// restore makes a keyslot of: the others hold a `:`.
+    fn crypttab_key(&self) -> Option<String> {
+        let k = self.key.as_deref()?;
+        let (p, m) = self.key_path_mode()?;
+        Some(match (m, self.remdev.as_deref()) {
+            ("reg" | "gpg", Some(r)) => format!("{p}:{r}"),
+            ("reg", None) => p.to_string(),
+            _ => k.to_string(),
         })
     }
 
     /// The entry as crypttab's are (`name`, `device`, `key_file`,
     /// `options`, `resolves_to`), so load finds it where it finds those
     /// (`Layout::crypttab_entry`), plus dmcrypt's own: `type` (`target` or
-    /// `swap`), `key_mode`, `key_present` (the key file was there when the
-    /// dump was made; none for a removable device's), `header`,
-    /// `loop_file`, `remdev` and `cryptsetup_options`.  `key_file` is
-    /// `key=` as written: `PATH:gpg` and `PATH:remdev` aren't files the
-    /// restore can make a keyslot of, as crypttab's `path:device` isn't.
-    /// `options` is `swap` for a `swap=` entry, as crypttab's would say.
+    /// `swap`), `key_path` and `key_mode` (`key=` split as dmcrypt splits
+    /// it), `key_present` (the key file was there when the dump was made;
+    /// none for a removable device's or a mode dmcrypt refuses),
+    /// `header`, `loop_file`, `remdev` and `cryptsetup_options`.
+    /// `key_file` is `crypttab_key`'s.  `options` is `swap` for a `swap=`
+    /// entry, as crypttab's would say.
     pub fn to_json(&self, resolves_to: Option<&str>, key_present: Option<bool>) -> Value {
         Obj::new()
             .set("name", self.name.as_str())
             .set("type", if self.swap { "swap" } else { "target" })
             .set("device", self.source.as_deref())
-            .set("key_file", self.key.as_deref())
+            .set("key_file", self.crypttab_key())
+            .set("key_path", self.key_path_mode().map(|(p, _)| p))
             .set("key_mode", self.key_path_mode().map(|(_, m)| m))
             .set("key_present", key_present)
             .set("header", self.header.as_deref())
@@ -674,10 +702,13 @@ short line
              target=crypthome\nsource='UUID=1111-2222'\nkey='/etc/keys/home.key'\n\
              target=\"cryptdata\"  # the data volume\nsource=/dev/sdb1\nkey='/root/k.gpg:gpg'\noptions='--readonly'\n\
              swap=crypt-swap\nsource='/dev/sda2'\nkey=/dev/urandom\nwait=5\n\
-             target=usb\nsource='LABEL=data'\nkey='/keys/usb.key:remdev'\nremdev='LABEL=KEYS'\n\
+             target=usb\nsource='LABEL=data'\nkey='/keys/usb.key'\nremdev='LABEL=KEYS'\n\
+             target=bad\nsource=/dev/sdc1\nkey='/keys/usb.key:remdev'\n\
+             target=plain\nsource=/dev/sdc2\nkey='/k:reg'\n\
+             swap=s2\nsource=/dev/sdc3\n\
              if [ -e /x ]; then target=y; fi\nkey=\"$HOME/k\"\nfoo=bar\n",
         );
-        assert_eq!(e.len(), 4, "{e:?}");
+        assert_eq!(e.len(), 7, "{e:?}");
         assert_eq!(
             e[0],
             DmcryptEntry {
@@ -692,8 +723,28 @@ short line
         assert_eq!(e[1].key_path_mode(), Some(("/root/k.gpg", "gpg")));
         assert_eq!(e[1].options.as_deref(), Some("--readonly"));
         assert!(e[2].swap);
-        assert_eq!(e[3].key_path_mode(), Some(("/keys/usb.key", "remdev")));
+        // remdev= is where key='s path is, not a mode: a reg key there,
+        // written as crypttab's path:device.
+        assert_eq!(e[3].key_path_mode(), Some(("/keys/usb.key", "reg")));
         assert_eq!(e[3].remdev.as_deref(), Some("LABEL=KEYS"));
+        assert!(e[3].key_mode_known());
+        let j = e[3].to_json(None, None);
+        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/keys/usb.key:LABEL=KEYS"));
+        assert_eq!(j.get("key_path").and_then(Value::as_str), Some("/keys/usb.key"));
+        assert_eq!(j.get("key_mode").and_then(Value::as_str), Some("reg"));
+        // `:remdev` is a mode dmcrypt refuses; `:reg` is the plain path.
+        assert_eq!(e[4].key_path_mode(), Some(("/keys/usb.key", "remdev")));
+        assert!(!e[4].key_mode_known());
+        assert_eq!(
+            e[4].to_json(None, None).get("key_file").and_then(Value::as_str),
+            Some("/keys/usb.key:remdev")
+        );
+        assert_eq!(
+            e[5].to_json(None, None).get("key_file").and_then(Value::as_str),
+            Some("/k")
+        );
+        assert!(e[6].swap && e[6].key.is_none() && e[6].key_mode_known());
+        assert!(e[6].to_json(None, None).get("key_file").is_some_and(Value::is_null));
         // A source= before any target=, shell, a $ value, an unknown name.
         assert_eq!(
             other,

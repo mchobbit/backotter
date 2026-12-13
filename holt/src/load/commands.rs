@@ -2663,10 +2663,10 @@ impl Builder<'_> {
             let name = s(dm, "name").unwrap_or_default();
             // Made at every boot by crypttab with a random key: nothing to
             // make here (format passes over what's on it).
-            if let Some((open_as, key, opt)) = self.layout.random_key_crypt(&name) {
+            if let Some((open_as, key, opt, by)) = self.layout.random_key_crypt(&name) {
                 let under = self.layout.slaves(&name).join(", ");
                 self.notes.push(format!(
-                    "{name} ({open_as}): plain dm-crypt that crypttab makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's crypttab makes it at its first boot"
+                    "{name} ({open_as}): plain dm-crypt that {by} makes at every boot with a random key from {key} ({opt}): nothing is made on {under} but the partition (its ends zeroed, as every new partition's); the restored system's {by} makes it at its first boot"
                 ));
                 continue;
             }

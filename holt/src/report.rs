@@ -2761,8 +2761,9 @@ pub fn build_with(
         None => Value::Null,
     };
     // OpenRC's dmcrypt (gentoo-finish.md GF6a): its entries resolved as
-    // crypttab's are, each key file's presence (a removable device's
-    // isn't looked for), and what wasn't a plain setting.  Left out when
+    // crypttab's are, each key file's presence (one on remdev='s
+    // removable device, or under a key mode dmcrypt refuses, isn't looked
+    // for), and what wasn't a plain setting.  Left out when
     // the file has nothing but comments (the package's stock file).
     let dmcrypt: Option<Value> = sys.read("/etc/conf.d/dmcrypt").and_then(|t| {
         let (entries, other) = mounts::parse_dmcrypt(&t);
@@ -2778,7 +2779,9 @@ pub fn build_with(
                     .map_or((None, None), |d| ctx.resolve_noted(sys, d, None));
                 let present = e
                     .key_path_mode()
-                    .filter(|(p, m)| *m != "remdev" && p.starts_with('/'))
+                    .filter(|(p, _)| {
+                        e.key_mode_known() && e.remdev.is_none() && p.starts_with('/')
+                    })
                     .map(|(p, _)| sys.is_file(p));
                 with_ambiguous(e.to_json(to.as_deref(), present), why.as_ref())
             })

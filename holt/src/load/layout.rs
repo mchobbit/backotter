@@ -101,6 +101,30 @@ fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// The key of OpenRC dmcrypt's `swap=` entry E with no `key=`: its
+/// cryptsetup `options=` (dmcrypt's default `-c aes -h sha1 -d
+/// /dev/urandom` when there are none) name it with `-d`/`--key-file`.
+/// None for a `target=`, a `key=`, or options naming no key file (a
+/// passphrase at every boot).
+fn dmcrypt_swap_key(e: &Value) -> Option<String> {
+    if s(e, "type").as_deref() != Some("swap") || s(e, "key_file").is_some() {
+        return None;
+    }
+    let opts = s(e, "cryptsetup_options").unwrap_or_else(|| "-c aes -h sha1 -d /dev/urandom".into());
+    let mut key = None;
+    let mut w = opts.split_whitespace();
+    while let Some(o) = w.next() {
+        if o == "-d" || o == "--key-file" {
+            key = w.next().map(str::to_string);
+        } else if let Some(k) = o.strip_prefix("--key-file=") {
+            key = Some(k.to_string());
+        } else if let Some(k) = o.strip_prefix("-d").filter(|k| !k.is_empty()) {
+            key = Some(k.to_string());
+        }
+    }
+    key
+}
+
 /// `"0x0000000000000001"` or a number.
 fn attrs(v: &Value) -> u64 {
     match v.get("attributes") {
@@ -482,8 +506,13 @@ impl Layout {
     /// /dev/urandom ...,plain,swap`): (its open name, the key, the option).
     /// Nothing on it outlives a boot, so load makes nothing on it and
     /// leaves it to the restored crypttab.  A plain one with a real key
-    /// isn't this, and stays a Problem.
-    pub fn random_key_crypt(&self, name: &str) -> Option<(String, String, String)> {
+    /// isn't this, and stays a Problem.  OpenRC's dmcrypt `swap=` with no
+    /// `key=` is this too: dmcrypt opens it with its `options=`, by
+    /// default `-c aes -h sha1 -d /dev/urandom` (sys-fs/cryptsetup's
+    /// dmcrypt.rc, the stock conf.d's own swap example), so the key is
+    /// those options' `-d`/`--key-file`.  The last is what makes it:
+    /// `crypttab` or `/etc/conf.d/dmcrypt`.
+    pub fn random_key_crypt(&self, name: &str) -> Option<(String, String, String, &'static str)> {
         let dm = self
             .arr(&["storage", "dm_devices"])
             .iter()
@@ -498,8 +527,18 @@ impl Layout {
             .and_then(Value::as_str)
             .unwrap_or(name);
         let e = self.crypttab_entry(dm_name, None)?;
-        let key =
-            s(e, "key_file").filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
+        let by = if self
+            .arr(&["storage", "dmcrypt", "entries"])
+            .iter()
+            .any(|d| std::ptr::eq(d, e))
+        {
+            "/etc/conf.d/dmcrypt"
+        } else {
+            "crypttab"
+        };
+        let key = s(e, "key_file")
+            .or_else(|| (by != "crypttab").then(|| dmcrypt_swap_key(e)).flatten())
+            .filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
         let opt = e
             .get("options")
             .and_then(Value::as_array)
@@ -511,6 +550,7 @@ impl Layout {
             s(e, "name").unwrap_or_else(|| dm_name.to_string()),
             key,
             opt.to_string(),
+            by,
         ))
     }
 

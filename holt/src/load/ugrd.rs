@@ -30,10 +30,18 @@ use crate::json::Value;
 /// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: ugrd's image for kernel K, made as
 /// `IMAGE`'s directory's `.bko-holt-ugrd-K`, given IMAGE's mode and owner
 /// (a symlink's or a missing image's: ugrd's own), then moved over it.
-/// Empty or failed, it's removed and the restored image stays.
+/// Empty or failed, it's removed and the restored image stays.  ugrd
+/// builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
+/// and leaves it there, a copy of every key file it puts in the image
+/// with it: TMPDIR is a private directory of bko-holt's own (`mktemp -d`,
+/// mode 0700) under the restored /tmp, removed whatever ugrd did, so the
+/// restored tree gets nothing ugrd built.  TMPDIR overrides config.toml's
+/// `tmpdir` (ugrd's get_tmpdir runs after the config is read); an
+/// absolute `build_dir` there is built in as the source's ugrd did.
 pub(crate) const UGRD_ONE_IMAGE: &str = "k=$1; i=$2; n=\"${i%/*}/.bko-holt-ugrd-$k\"; rm -f \"$n\" || exit; \
 o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; \
-ugrd --no-rotate --kver \"$k\" \"$n\"; s=$?; \
+d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; \
+TMPDIR=\"$d\" ugrd --no-rotate --kver \"$k\" \"$n\"; s=$?; rm -rf \"$d\"; \
 if [ \"$s\" -eq 0 ] && [ ! -s \"$n\" ]; then echo \"ugrd made no image at $n\" >&2; s=1; fi; \
 if [ \"$s\" -eq 0 ] && [ -n \"$o\" ]; then { chown \"${o#* }\" \"$n\" && chmod \"${o%% *}\" \"$n\"; } || s=$?; fi; \
 if [ \"$s\" -eq 0 ]; then mv -f \"$n\" \"$i\" || s=$?; fi; \
@@ -62,6 +70,25 @@ impl Builder<'_> {
             let name = st(&c, "name").unwrap_or_default();
             if let Some(h) = st(&c, "header_file") {
                 self.problems.push(format!("Gentoo: ugrd opens {name} with the detached LUKS header {h}, which bko-holt load doesn't make"));
+                continue;
+            }
+            // A key_type (its own, or config.toml's cryptsetup_key_type):
+            // the key is what that type's key_command makes of the file
+            // (gpg's: `gpg --decrypt`), not the file's bytes, so no keyslot
+            // can be made of it.  Only --key-file's key (the decrypted
+            // one) makes a container the restored image opens.
+            if let (Some(kt), Some(k)) = (st(&c, "key_type"), st(&c, "key_file")) {
+                let path = k.strip_suffix(":ugrd-key-type").unwrap_or(&k);
+                let how = if kt == "gpg" {
+                    format!("decrypts {path} with gpg at boot")
+                } else {
+                    format!("unlocks it with what key_type {kt}'s key_command makes of {path}")
+                };
+                if self.opts.key_file(&name).is_some() {
+                    self.notes.push(format!("Gentoo: ugrd's initramfs {how}: {name} is made with --key-file's key, which must be that key, and the restored {path} stays as it was"));
+                } else {
+                    self.problems.push(format!("Gentoo: ugrd's initramfs {how} (key_type {kt}) to open {name}: bko-holt can't make a keyslot of that key from the file, so the remade image couldn't unlock {name}: give --key-file {name}=FILE with the key itself"));
+                }
                 continue;
             }
             let Some(k) = st(&c, "key_file").filter(|k| restorable_key_file(k)) else {
@@ -109,9 +136,11 @@ mod tests {
     use super::UGRD_ONE_IMAGE;
     use std::process::Command;
 
-    /// UGRD_ONE_IMAGE with a stand-in ugrd on PATH (its arguments logged,
-    /// writing FILL to its output): the restored image's mode survives, a
-    /// failure or an empty image leaves it as it was, no temporary is left.
+    /// UGRD_ONE_IMAGE with a stand-in ugrd on PATH (its arguments and
+    /// TMPDIR logged, a key copied into $TMPDIR/initramfs_build as ugrd's
+    /// build does, writing FILL to its output): the restored image's mode
+    /// survives, a failure or an empty image leaves it as it was, no
+    /// temporary is left, nor the build directory.
     #[test]
     fn ugrd_one_image_keeps_mode_and_the_old_image_on_failure() {
         let d = std::env::temp_dir().join(format!("bko-ugrd-{}", std::process::id()));
@@ -121,7 +150,12 @@ mod tests {
         let fake = d.join("bin/ugrd");
         std::fs::write(
             &fake,
-            format!("#!/bin/sh\necho \"$*\" >> {}/args\n[ \"$FILL\" = fail ] && exit 3\nprintf '%s' \"$FILL\" > \"$4\"\n", d.display()),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {0}/args\necho \"$TMPDIR $(stat -c %a \"$TMPDIR\")\" >> {0}/tmpdirs\n\
+                 mkdir -p \"$TMPDIR/initramfs_build/etc/keys\" && echo secret > \"$TMPDIR/initramfs_build/etc/keys/root.key\"\n\
+                 [ \"$FILL\" = fail ] && exit 3\nprintf '%s' \"$FILL\" > \"$4\"\n",
+                d.display()
+            ),
         )
         .unwrap();
         let img = d.join("boot/initramfs-6.18.1.img");
@@ -150,6 +184,17 @@ mod tests {
             args.lines().next(),
             Some(format!("--no-rotate --kver 6.18.1 {}/boot/.bko-holt-ugrd-6.18.1", d.display()).as_str())
         );
+        // Each run's TMPDIR: a fresh private directory, gone afterwards
+        // with ugrd's build directory (and the key copied into it), on
+        // success and on failure alike.
+        let tmps = std::fs::read_to_string(d.join("tmpdirs")).unwrap();
+        assert_eq!(tmps.lines().count(), 3, "{tmps}");
+        for l in tmps.lines() {
+            let (dir, mode) = l.rsplit_once(' ').unwrap();
+            assert!(dir.starts_with("/tmp/.bko-holt-ugrd."), "{l}");
+            assert_eq!(mode, "700", "{l}");
+            assert!(!std::path::Path::new(dir).exists(), "{l}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

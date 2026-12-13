@@ -7,8 +7,9 @@
 //! `key_file`, `options`), so load finds it where it finds crypttab's
 //! (`Layout::crypttab_entry`): made with a temporary key, then the
 //! restored key file's keyslot.  A key file ugrd doesn't put in the image
-//! (`include_key` not true), one of another `key_type` (gpg, a command's)
-//! or a detached header (`header_file`) isn't a file whose bytes make a
+//! (`include_key` not true), one of a `key_type` (gpg, a command's; the
+//! container's own or the top-level `cryptsetup_key_type`) or a detached
+//! header (`header_file`) isn't a file whose bytes make a
 //! keyslot: its `key_file` gets a `:ugrd-...` suffix, which no restorable
 //! path has, and load asks for --key-file as for crypttab's `path:device`.
 
@@ -70,13 +71,20 @@ fn key_parts(k: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// What `parse_cryptsetup` reads: the containers' settings by name, the
+/// lines it couldn't read, and the top-level `cryptsetup_key_type`.
+pub(crate) type Cryptsetup = (Vec<(String, Vec<(String, String)>)>, Vec<String>, Option<String>);
+
 /// config.toml's `cryptsetup.NAME.KEY = VALUE` settings, by NAME in the
-/// order first seen, and the lines under `cryptsetup` this reader couldn't
-/// read (said, not guessed at).  Other settings are ugrd's business: the
-/// restored file is the one ugrd reads.
-pub(crate) fn parse_cryptsetup(text: &str) -> (Vec<(String, Vec<(String, String)>)>, Vec<String>) {
+/// order first seen, the lines under `cryptsetup` this reader couldn't
+/// read (said, not guessed at), and the top-level `cryptsetup_key_type`
+/// (the `key_type` of a container that sets none: ugrd's cryptsetup.py,
+/// `config.get("key_type", self.get("cryptsetup_key_type"))`).  Other
+/// settings are ugrd's business: the restored file is the one ugrd reads.
+pub(crate) fn parse_cryptsetup(text: &str) -> Cryptsetup {
     let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut unread = Vec::new();
+    let mut default_key_type = None;
     let mut table: Vec<String> = Vec::new();
     // A multi-line array's lines until its `]`: none of them is a key.
     let mut in_array = false;
@@ -121,6 +129,13 @@ pub(crate) fn parse_cryptsetup(text: &str) -> (Vec<(String, Vec<(String, String)
             continue;
         };
         let full: Vec<String> = table.iter().cloned().chain(kp).collect();
+        if full == ["cryptsetup_key_type"] {
+            default_key_type = toml_value(v);
+            if default_key_type.is_none() {
+                unread.push(l.to_string());
+            }
+            continue;
+        }
         if full.first().map(String::as_str) != Some("cryptsetup") {
             continue;
         }
@@ -138,7 +153,7 @@ pub(crate) fn parse_cryptsetup(text: &str) -> (Vec<(String, Vec<(String, String)
             _ => unread.push(l.to_string()),
         }
     }
-    (out, unread)
+    (out, unread, default_key_type)
 }
 
 /// `boot.initramfs.ugrd`: the configuration's path, its containers in
@@ -147,7 +162,7 @@ pub(crate) fn parse_cryptsetup(text: &str) -> (Vec<(String, Vec<(String, String)
 /// when the dump was made), and `unread_lines`.  None without the file.
 pub(super) fn json(sys: &Sys) -> Option<Value> {
     let text = sys.read(UGRD_CONFIG)?;
-    let (tables, unread) = parse_cryptsetup(&text);
+    let (tables, unread, default_key_type) = parse_cryptsetup(&text);
     let containers: Vec<Value> = tables
         .iter()
         .map(|(name, kv)| {
@@ -157,7 +172,11 @@ pub(super) fn json(sys: &Sys) -> Option<Value> {
                 .or_else(|| get("partuuid").map(|u| format!("PARTUUID={u}")))
                 .or_else(|| get("path"));
             let include = get("include_key").as_deref() == Some("true");
-            let key_type = get("key_type");
+            // Its own key_type, else the default; an empty one is none
+            // (ugrd tests it for truth).
+            let key_type = get("key_type")
+                .or_else(|| default_key_type.clone())
+                .filter(|t| !t.is_empty());
             let header = get("header_file");
             let key = get("key_file");
             let crypttab_key = key.as_ref().map(|k| {
@@ -205,9 +224,9 @@ mod tests {
 
     #[test]
     fn cryptsetup_tables_read() {
-        let (t, unread) = parse_cryptsetup(
+        let (t, unread, kt) = parse_cryptsetup(
             "modules = [\n  \"ugrd.crypto.cryptsetup\",\n  \"ugrd.fs.btrfs\", # btrfs\n]\n\
-             hostonly = true\ncryptsetup.swap.path = \"/dev/vda9\"\n\n\
+             hostonly = true\ncryptsetup_key_type = \"gpg\"  # all of them\ncryptsetup.swap.path = \"/dev/vda9\"\n\n\
              [cryptsetup.root]\nuuid = \"1111-2222\"  # the root\nkey_file = '/etc/keys/root.key'\ninclude_key = true\n\
              [mounts.root]\nuuid = \"3333\"\n\
              [cryptsetup.\"data vol\"]\npartuuid = \"4444\"\nkey_file = \"/k\\\\x\"\nretries = 3\n\
@@ -242,5 +261,9 @@ mod tests {
             unread,
             vec!["cryptsetup.swap.path = \"/dev/vda8\"", "home = { uuid = \"5555\" }"]
         );
+        assert_eq!(kt.as_deref(), Some("gpg"));
+        // Only the top level's: a table's own key of that name isn't it.
+        let (_, _, kt) = parse_cryptsetup("[mounts]\ncryptsetup_key_type = \"gpg\"\n");
+        assert_eq!(kt, None);
     }
 }

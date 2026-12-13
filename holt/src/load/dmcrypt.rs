@@ -99,36 +99,40 @@ impl Builder<'_> {
             self.problems.push(format!("{what} opens {dev} ({r}), which wasn't open when the dump was made: neither its container nor what's in it was read or backed up"));
             return;
         }
+        // No key=: a passphrase at boot, or (swap=) dmcrypt's default
+        // `-d /dev/urandom` (Layout::random_key_crypt).
         let Some(key) = st(e, "key_file") else {
             return;
         };
         let mode = st(e, "key_mode").unwrap_or_else(|| "reg".into());
-        let path = match mode.as_str() {
-            "reg" => key.as_str(),
-            _ => key.rsplit_once(':').map_or(key.as_str(), |(p, _)| p),
-        };
-        match mode.as_str() {
-            // The format stage asks for --key-file (key_file_unrestorable):
-            // the keyslot is the key's, not the file's bytes.
-            "remdev" => {
-                let on = st(e, "remdev").unwrap_or_else(|| "a removable device".into());
-                self.notes.push(format!("{what}: its key {path} is on {on}, not in the backup; the container is made with --key-file's key, which must be the key that file holds"));
-                return;
-            }
-            "gpg" => self.notes.push(format!("{what}: its key file {path} is gpg-encrypted; the container is made with --key-file's key, which must be the decrypted key, and the restored file stays as it was")),
-            _ => {}
+        let path = st(e, "key_path").unwrap_or_else(|| key.clone());
+        let gpg = mode == "gpg";
+        if !gpg && mode != "reg" {
+            self.problems.push(format!("{what}: its key={key} ends in the key mode {mode:?}, which dmcrypt refuses (it knows only gpg and reg; a key on a removable device is remdev='s): the source's dmcrypt didn't open {dev} with it, nor would the restored one"));
+            return;
+        }
+        // The format stage asks for --key-file (key_file_unrestorable:
+        // key_file is `PATH:REMDEV` or `PATH:gpg`): the keyslot is the
+        // key's, not the file's bytes.
+        if let Some(on) = st(e, "remdev") {
+            let k = if gpg { "the decrypted key" } else { "the key" };
+            self.notes.push(format!("{what}: its key {path} is read from the removable device {on} (remdev=), which the restore neither reads nor makes: the container is made with --key-file's key, which must be {k} that file on {on} holds"));
+            return;
+        }
+        if gpg {
+            self.notes.push(format!("{what}: its key file {path} is gpg-encrypted; the container is made with --key-file's key, which must be the decrypted key, and the restored file stays as it was"));
         }
         // A random key (swap) or a raw key device: nothing to restore.
         // Another path the restore doesn't bring back: the format stage's
         // key_file_unrestorable.
-        if !restorable_key_file(path) {
+        if !restorable_key_file(&path) {
             return;
         }
         if e.get("key_present").and_then(Value::as_bool) == Some(false) {
             self.problems.push(format!("{what}: its key file {path} wasn't there when the dump was made, so it isn't in the backup and the restored system couldn't open {dev}"));
             return;
         }
-        if !self.in_backup(path) {
+        if !self.in_backup(&path) {
             self.problems.push(format!("{what}: its key file {path} is on a mount that isn't in the backup, so the restored system couldn't open {dev}"));
         }
     }

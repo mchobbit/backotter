@@ -209,3 +209,33 @@ fn gentoo_ugrd_refusals() {
     );
     assert!(problems.iter().any(|p| p.contains("--key-file root=FILE")), "{problems:?}");
 }
+
+/// config.toml's top-level `cryptsetup_key_type = "gpg"` is the key_type
+/// of a container that sets none (ugrd's cryptsetup.py): the included
+/// key file is gpg-encrypted, its bytes no keyslot's.  Without --key-file
+/// the plan refuses, saying why; with it the container is made with that
+/// key and nothing is added from the file.  A container's own empty
+/// key_type is none.
+#[test]
+fn gentoo_ugrd_default_gpg_key_type() {
+    let gpg = format!("cryptsetup_key_type = \"gpg\"\n{CONFIG}");
+    let (v, problems, _, _, bt) = plan(&gentoo_ugrd(&gpg, true, true), &[]);
+    assert_eq!(s(&v, &["boot", "initramfs", "ugrd", "cryptsetup", "0", "key_type"]), "gpg");
+    assert_eq!(
+        s(&v, &["boot", "initramfs", "ugrd", "cryptsetup", "0", "key_file"]),
+        "/etc/keys/root.key:ugrd-key-type"
+    );
+    assert!(
+        problems.iter().any(|p| p == "Gentoo: ugrd's initramfs decrypts /etc/keys/root.key with gpg at boot (key_type gpg) to open root: bko-holt can't make a keyslot of that key from the file, so the remade image couldn't unlock root: give --key-file root=FILE with the key itself"),
+        "{problems:?}"
+    );
+    assert!(!bt.contains("luksAddKey"), "{bt}");
+    let (_, problems, notes, _, bt) = plan(&gentoo_ugrd(&gpg, true, true), &["--key-file", "root=/root/k"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(notes.iter().any(|n| n.starts_with("Gentoo: ugrd's initramfs decrypts /etc/keys/root.key with gpg at boot: root is made with --key-file's key")), "{notes:?}");
+    assert!(!bt.contains("luksAddKey"), "{bt}");
+    let own_none = gpg.replace("include_key = true\n", "include_key = true\nkey_type = \"\"\n");
+    let (v, problems, _, _, _) = plan(&gentoo_ugrd(&own_none, true, true), &[]);
+    assert!(v.at(&["boot", "initramfs", "ugrd", "cryptsetup", "0", "key_type"]).is_some_and(Value::is_null));
+    assert!(problems.is_empty(), "{problems:?}");
+}

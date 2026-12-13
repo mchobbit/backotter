@@ -115,3 +115,32 @@ fn dmcrypt_gpg_key_needs_key_file() {
     assert!(notes.iter().any(|n| n.contains("is gpg-encrypted")), "{notes:?}");
     assert!(!bt.contains("luksAddKey"), "{bt}");
 }
+
+/// remdev= puts key='s path on a USB stick (dmcrypt mounts it read-only
+/// and reads the key there): no file in the backup, so no keyslot of it
+/// and no "wasn't there" refusal; --key-file's key makes the container.
+/// `key=PATH:remdev` is a key mode dmcrypt refuses, and so does load.
+#[test]
+fn dmcrypt_removable_key_and_bad_mode() {
+    let mut c = conf(&format!("UUID={UUID}"), "/keys/data.key");
+    c.push_str("remdev='LABEL=KEYS'\n");
+    let (v, problems, _, _, _) = plan(&c, false, &[]);
+    assert_eq!(s(&v, &["storage", "dmcrypt", "entries", "0", "key_file"]), "/keys/data.key:LABEL=KEYS");
+    assert_eq!(s(&v, &["storage", "dmcrypt", "entries", "0", "key_mode"]), "reg");
+    assert!(v.at(&["storage", "dmcrypt", "entries", "0", "key_present"]).is_some_and(Value::is_null));
+    assert!(problems.iter().any(|p| p.contains("--key-file cryptdata=FILE")), "{problems:?}");
+    assert!(!problems.iter().any(|p| p.contains("wasn't there")), "{problems:?}");
+    let (_, problems, notes, _, bt) = plan(&c, false, &["--key-file", "cryptdata=/root/k"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(
+        notes.iter().any(|n| n == "/etc/conf.d/dmcrypt's target=cryptdata: its key /keys/data.key is read from the removable device LABEL=KEYS (remdev=), which the restore neither reads nor makes: the container is made with --key-file's key, which must be the key that file on LABEL=KEYS holds"),
+        "{notes:?}"
+    );
+    assert!(!bt.contains("luksAddKey"), "{bt}");
+    let (v, problems, _, _, _) = plan(&conf(&format!("UUID={UUID}"), "/etc/keys/data.key:remdev"), true, &["--key-file", "cryptdata=/root/k"]);
+    assert_eq!(s(&v, &["storage", "dmcrypt", "entries", "0", "key_mode"]), "remdev");
+    assert!(
+        problems.iter().any(|p| p.starts_with("/etc/conf.d/dmcrypt's target=cryptdata: its key=/etc/keys/data.key:remdev ends in the key mode \"remdev\", which dmcrypt refuses")),
+        "{problems:?}"
+    );
+}

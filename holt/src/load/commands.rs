@@ -1189,17 +1189,32 @@ macro_rules! dracut_keep_done {
     };
 }
 
-/// `dracut_keep_tab`!'s two sh functions.  `t` reads a crypttab and prints
-/// each line's device that is there, as MAJ:MIN; `u MAJ:MIN` prints that
-/// device and those under it (a partition's disk, an LV's PVs, an array's
-/// members), as dracut follows a host device.
+/// `dracut_keep_tab`!'s sh functions.
+///
+/// `t` reads a crypttab and prints each line as `ID NAME DEV`: DEV its
+/// device (UUID= and the like as their /dev/disk link), ID that device's
+/// MAJ:MIN, or DEV again when it isn't a block device that is there.
+///
+/// `h` reads such lines and prints dracut's --add-device for each device
+/// there and those under it.  Only a device named in a way that stays the
+/// same: a kernel name (/dev/sda3) may be another disk's in the rescue
+/// system, and dracut would take it as this machine's.
+///
+/// `u MAJ:MIN` prints a block device and those under it (a partition's
+/// disk, an LV's PVs, an array's members), as dracut's
+/// `check_block_and_slaves_all` follows them: `..` only when it is a block
+/// device.  An NVMe disk's is its controller's character device, and
+/// /dev/block/MAJ:MIN of that number is another device or none.
 macro_rules! dracut_tab_fns {
     () => {
         "t() { while read -r x d _ || [ -n \"$x\" ]; do case $x in ''|\\#*) continue ;; esac; \
 case $d in UUID=*) d=/dev/disk/by-uuid/${d#*=} ;; PARTUUID=*) d=/dev/disk/by-partuuid/${d#*=} ;; ID=*) d=/dev/disk/by-id/${d#*=} ;; \
-LABEL=*) d=/dev/disk/by-label/${d#*=} ;; PARTLABEL=*) d=/dev/disk/by-partlabel/${d#*=} ;; /dev/*) ;; *) continue ;; esac; \
-set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) printf '%d:%d\\n' \"0x$2\" \"0x$3\" ;; esac; done; }; \
-u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"*/dev \"/sys/dev/block/$1/../dev\"; do [ ! -e \"$y\" ] || u \"$(cat \"$y\")\"; done; }; "
+LABEL=*) d=/dev/disk/by-label/${d#*=} ;; PARTLABEL=*) d=/dev/disk/by-partlabel/${d#*=} ;; '') continue ;; esac; \
+set -- $(stat -L -c '%f %t %T' \"$d\" 2>/dev/null); case ${1-} in 6???) set -- \"$(printf '%d:%d' \"0x$2\" \"0x$3\")\" ;; *) set -- \"$d\" ;; esac; \
+printf '%s %s %s\\n' \"$1\" \"$x\" \"$d\"; done; }; \
+u() { echo \"$1\"; for y in \"/sys/dev/block/$1/slaves/\"* \"/sys/dev/block/$1/..\"; do \
+[ ! -e \"$y/dev\" ] || [ ! \"$y/subsystem\" -ef /sys/class/block ] || u \"$(cat \"$y/dev\")\"; done; }; \
+h() { while read -r d v p; do case $d:$p in [0-9]*:/dev/disk/*|[0-9]*:/dev/mapper/*|[0-9]*:/dev/md*) u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'; }; "
     };
 }
 
@@ -1224,14 +1239,15 @@ macro_rules! dracut_tab_read {
 /// its own lost its line, and with it its key, and the boot asked for its
 /// passphrase.
 ///
-/// dracut runs as it always did.  Only when the image it made lacks a line
-/// the restored one had (`$lsf` reads both), whose device is there and
-/// still in /etc/crypttab, does it run again, with --add-device for that
-/// device and those under it: dracut then writes the line itself, and the
-/// rd.luks.uuid= the source's image had where it writes a host-only command
-/// line.  Any other system's image is the first run's.  The second run
-/// failing (a dracut without the option), the first is run once more, and
-/// its status is the step's.
+/// dracut runs as it always did.  `g` then prints the lines the restored
+/// image had and the remade one lacks (`$lsf` reads both), by their device,
+/// of those still in /etc/crypttab.  Only when there are any whose device
+/// `h` gives --add-device for does it run again, with that: dracut then
+/// writes the line itself, and the rd.luks.uuid= the source's image had
+/// where it writes a host-only command line.  Any other system's image is
+/// the first run's.  The second run failing (a dracut without the option),
+/// the first is run once more, and its status is the step's.  `w` is what
+/// is lost after the last run, for `dracut_tab_warn`!.
 ///
 /// A device goes as MAJ:MIN, a form `_get_fs_type` takes (dracut 049 to
 /// 109) and 99base doesn't: by its /dev name, a host-only command line
@@ -1242,13 +1258,26 @@ macro_rules! dracut_tab_read {
 macro_rules! dracut_keep_tab {
     ($opts:literal, $to:literal, $lsf:literal) => {
         concat!(
-            "dracut --force ", $opts, dracut_keep_args!(), $to,
-            " && { x=; [ -z \"$c\" ] || x=$(n=\" $(lsinitrd ", $lsf, " 2>/dev/null | t | tr '\\n' ' ') \"; ",
+            "g() { j=\" $(lsinitrd ", $lsf, " 2>/dev/null | t | tr '\\n' ' ') \"; ",
             "e=\" $(t 2>/dev/null </etc/crypttab | tr '\\n' ' ') \"; ",
-            "printf '%s\\n' \"$c\" | t | while read -r d; do case $n in *\" $d \"*) continue ;; esac; ",
-            "case $e in *\" $d \"*) u \"$d\" ;; esac; done | sort -u | sed 's/^/--add-device /'); ",
-            "[ -z \"$x\" ] || dracut --force ", $opts, dracut_keep_args!(), " $x", $to,
-            " || dracut --force ", $opts, dracut_keep_args!(), $to, "; }; "
+            "printf '%s\\n' \"$c\" | t | while read -r d v p; do case $j in *\" $d \"*) continue ;; esac; ",
+            "case $e in *\" $d \"*) printf '%s %s %s\\n' \"$d\" \"$v\" \"$p\" ;; esac; done; }; w=; ",
+            "dracut --force ", $opts, dracut_keep_args!(), $to,
+            " && { [ -z \"$c\" ] || w=$(g); x=$(printf '%s\\n' \"$w\" | h); ",
+            "[ -z \"$x\" ] || { { dracut --force ", $opts, dracut_keep_args!(), " $x", $to,
+            " || dracut --force ", $opts, dracut_keep_args!(), $to, "; } && { w=$(g); :; }; }; }; "
+        )
+    };
+}
+
+/// After dracut's last run and `dracut_keep_done`!: one warning naming the
+/// crypttab lines that image (`$what`) still lacks.  The step's status
+/// stays dracut's.
+macro_rules! dracut_tab_warn {
+    ($what:literal) => {
+        concat!(
+            "[ \"$s\" -ne 0 ] || [ -z \"$w\" ] || printf '%s\\n' \"$w\" | { r=; while read -r d v p; do r=\"$r${r:+, }$v ($p)\"; done; ",
+            "printf 'warning: the remade initramfs %s lacks crypttab lines the restored one had: %s; the boot may ask for their passphrases\\n' \"", $what, "\" \"$r\" >&2; }; "
         )
     };
 }
@@ -1313,6 +1342,7 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
         "-k \"${k##*/}\" -f etc/crypttab"
     ),
     dracut_keep_done!(),
+    dracut_tab_warn!("of kernel ${k##*/}"),
     "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
@@ -1322,7 +1352,13 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
 /// is before its first dracut and POST after its last.
 macro_rules! dracut_one_image {
     ($pre:literal, $post:literal) => {
-        dracut_one_image!(@ "", $pre, "", concat!("dracut --force ", dracut_keep_args!(), " \"$i\" \"$k\"; "), $post)
+        dracut_one_image!(
+            @ "",
+            $pre,
+            "",
+            concat!("dracut --force ", dracut_keep_args!(), " \"$i\" \"$k\"; "),
+            $post
+        )
     };
     (tab, $pre:literal, $post:literal) => {
         dracut_one_image!(
@@ -1330,10 +1366,10 @@ macro_rules! dracut_one_image {
             $pre,
             dracut_tab_read!("-f etc/crypttab \"$i\""),
             dracut_keep_tab!("", " \"$i\" \"$k\"", "-f etc/crypttab \"$i\""),
-            $post
+            concat!($post, dracut_tab_warn!("$i"))
         )
     };
-    (@ $fns:expr, $pre:literal, $read:expr, $run:expr, $post:literal) => {
+    (@ $fns:expr, $pre:literal, $read:expr, $run:expr, $post:expr) => {
         concat!(
             $fns,
             "k=$1; i=$2; ",

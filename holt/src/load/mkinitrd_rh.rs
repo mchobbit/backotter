@@ -11,7 +11,7 @@
 //! that boot (`PCLinuxOS`'s repository has it), each of its images is made
 //! again by dracut, under the name it has.
 
-use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE};
+use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
 use crate::boot::MKINITRD_RH;
 use crate::json::Value;
 use std::path::Path;
@@ -238,9 +238,14 @@ impl Builder<'_> {
         if made.is_empty() {
             self.problems.push("dracut: no kernel in /boot has an initrd-K.img that dracut made and modules to make it again from".into());
         }
+        let one = if self.has_crypttab() {
+            DRACUT_ONE_IMAGE_TAB
+        } else {
+            DRACUT_ONE_IMAGE
+        };
         made.iter()
             .map(|k| {
-                Cmd::new(&["chroot", t, "sh", "-c", DRACUT_ONE_IMAGE, "sh", k, &format!("/boot/initrd-{k}.img")])
+                Cmd::new(&["chroot", t, "sh", "-c", one, "sh", k, &format!("/boot/initrd-{k}.img")])
                     .why(format!("kernel {k}'s initramfs, under the name GRUB boots it by, with the restored image's modules and resume"))
             })
             .collect()

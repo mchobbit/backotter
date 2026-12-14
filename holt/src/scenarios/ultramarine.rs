@@ -12,7 +12,7 @@
 //! `BackShot1`'s bs1-adopt: crypttab with the backup drive's key, and NVRAM
 //! as g3's firmware kept it.
 
-use super::{arr, efi_load_option, plan_text, put, run, s};
+use super::{arr, efi_load_option, plan_text, put, run_tz, s, unflag_exe};
 use crate::json::Value;
 use crate::load::commands::{Built, Cmd, DRACUT_EACH_KERNEL_TAB};
 use crate::load::layout::Layout;
@@ -266,6 +266,11 @@ fn ultramarine() -> (Tree, FakeRunner) {
     (t, runner)
 }
 
+/// T's dump under a kernel whose `sys_tz` is UTC, as g3's was.
+fn dump(t: &Tree, runner: FakeRunner) -> Value {
+    run_tz(t, true, runner, Some(0))
+}
+
 /// V's plan with the source disk vda going to vdb, and ARGS after LAYOUT.
 fn plan(v: &Value, args: &[&str]) -> Built {
     use crate::load::{Parsed, commands, target::Mapping};
@@ -491,12 +496,13 @@ fn check_storage(b: &Built, key: &str) {
     );
 
     // Both subvolumes with fstab's compress option, so the restore writes
-    // through it.
+    // through it; the ESP with fstab's options and the source's time zone.
     let mnt = stage(b, Stage::Mount);
     let at: Vec<usize> = [
         format!("mount -t btrfs -o subvol=root,compress=zstd:1 {luks_dev} /mnt/bko-target\n"),
         "mount -t ext4 -o defaults /dev/vdb2 /mnt/bko-target/boot\n".into(),
-        "mount -t vfat -o umask=0077,shortname=winnt".into(),
+        "mount -t vfat -o umask=0077,shortname=winnt,tz=UTC /dev/vdb1 /mnt/bko-target/boot/efi\n"
+            .into(),
     ]
     .iter()
     .map(|w| mnt.find(w).unwrap_or_else(|| panic!("{w}: {mnt}")))
@@ -519,7 +525,7 @@ fn check_storage(b: &Built, key: &str) {
 #[test]
 fn ultramarine45_guest() {
     let (t, runner) = ultramarine();
-    let v = run(&t, true, runner);
+    let v = dump(&t, runner);
     assert_eq!(
         (
             s(&v, &["os", "id"]),
@@ -601,31 +607,39 @@ fn ultramarine45_guest() {
 #[test]
 fn ultramarine45_plans_as_fedora45() {
     let (t, runner) = ultramarine();
-    let v = run(&t, true, runner);
+    let v = dump(&t, runner);
     let (t, runner) = ultramarine();
     t.file("/etc/os-release", FEDORA45);
-    // Built without `run`'s redaction check, which `v` had: as Fedora the
-    // btrfs label `ultramarine` is an owner's name, and the plan names this
-    // test binary, whose directory may be called that too (a holt-warm tag).
-    let sys = Sys::new(t.root(), Box::new(runner), true);
-    let os = crate::osrel::read(&sys);
-    crate::osrel::check_supported(os.as_ref()).unwrap();
-    let f = crate::report::build(&sys, os.as_ref(), s(&v, &["generated"]));
+    // With `run_tz`'s redaction check, which passes (tried under the holt-warm
+    // tag linux-og-um45), unless this test binary's path holds `ultramarine`
+    // (such a tag): as Fedora the btrfs label is an owner's name, and the
+    // plan names the binary.  The same binary in a directory of that name
+    // failed it with that one name left in the plan.
+    let f = if unflag_exe().contains("ultramarine") {
+        let sys = Sys::new(t.root(), Box::new(runner), true).with_sys_tz(Some(0));
+        let os = crate::osrel::read(&sys);
+        crate::osrel::check_supported(os.as_ref()).unwrap();
+        crate::report::build(&sys, os.as_ref(), s(&v, &["generated"]))
+    } else {
+        dump(&t, runner)
+    };
     assert_eq!(
         (s(&f, &["os", "id"]), s(&f, &["os", "version_id"])),
         ("fedora", "45")
     );
     check_dump(&f);
-    // (The mounts' space is the test machine's own, and moves.)
+    // Every top-level key but `os`.  (The mounts' space is the test
+    // machine's own, and moves.)
     let same = |v: &Value| {
         let mut v = v.clone();
+        v.put("os", Value::Null);
         let mounts = v.at_mut(&["storage", "mounts"]).unwrap();
         for m in mounts.as_array_mut().unwrap() {
             for k in ["size_bytes", "used_bytes", "available_bytes"] {
                 m.put(k, Value::Null);
             }
         }
-        ["firmware", "storage", "boot"].map(|k| v.get(k).unwrap().pretty())
+        v.pretty()
     };
     assert_eq!(same(&v), same(&f));
     let (b, fb) = (plan(&v, &[]), plan(&f, &[]));
@@ -667,7 +681,7 @@ fn ultramarine45_plans_as_fedora45() {
 fn ultramarine45_backshot1_adopted() {
     const KEY: &str = "/backshot1/keys/disk-passphrase:LABEL=bs1-g3";
     let (t, runner) = ultramarine();
-    let plain = run(&t, true, runner);
+    let plain = dump(&t, runner);
     let (t, runner) = ultramarine();
     let mut fedora = efi_load_option(
         "Fedora",
@@ -696,7 +710,7 @@ fn ultramarine45_backshot1_adopted() {
     )
     .file(&var("Boot0002"), fedora)
     .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 2, 0]);
-    let v = run(&t, true, runner);
+    let v = dump(&t, runner);
     check_dump(&v);
     let e = v.at(&["storage", "crypttab", "0"]).unwrap();
     assert_eq!(s(e, &["key_file"]), KEY);

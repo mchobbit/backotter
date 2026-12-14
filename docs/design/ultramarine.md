@@ -374,6 +374,116 @@ so the drive and nodrive boots did not run:
   logged before auditd started, so `ausearch -ts boot` missed them.
   Saved state: czerny:/bkoscratch/um45-rehearsal-fail4-20261212.
 
+## The farm guest (ultramarine45)
+
+`testvm/make-ultramarine.sh NAME ISO TEST_IMG WORK_DIR` builds the QEMU test
+guest ultramarine45 for HoltTest. It runs the rehearsal above in its guest
+mode: `ULTRAMARINE_GUEST=NAME` and `ULTRAMARINE_GUEST_SETUP=FILE` (the farm's
+setup script). Without them the rehearsal is unchanged. Not built yet.
+
+- The install goes onto a 32 GiB disk (sparse, about 6 GiB written; the
+  rehearsal's is 40 GiB), on virtio (vda, serial BKOUMTEST, partitions vda1
+  to vda3), with OVMF without Secure Boot and the host name NAME. The scratch
+  (stick and drive, about 6 GiB) goes in TMPDIR, the disk in WORK_DIR.
+- The ultramarine boot is the disk alone, with a bootindex, the passphrase
+  typed. This firmware has an "EFI Internal Shell", which nobara44's first
+  build ended up in. The boot's checks are the rehearsal's, the NVRAM entry
+  `Ultramarine` included.
+- The setup script then runs in adopt's place:
+  - root and `tester` get one password, and `/root/tester-password` goes;
+  - multi-user.target becomes the default;
+  - `console=tty0 console=ttyS0,115200n8 plymouth.enable=0` goes at the end
+    of `GRUB_CMDLINE_LINUX` (where Anaconda puts the arguments),
+    `/etc/kernel/cmdline` and every BLS entry's options, then
+    `grub2-mkconfig`, which may write the last two again from the first.
+
+  So systemd-cryptsetup asks on the serial console, where console-boot.py
+  types the passphrase. The files are written in place, so they keep their
+  modes and SELinux labels; `restorecon -v` then names any it had to change.
+  No drive or nodrive boot; the run prints `INSTALLED`.
+- A check boot then boots the guest as `vm-run-options` says, with
+  `--snapshot`, and checks it over SSH (`check-boot.txt`). Then the qcow2
+  snapshot `fresh-install` is taken.
+- Chopin and Cinqcent have AMD CPUs, so `mcelog.service` fails at every boot
+  there ("Third run", above) and the guest's state is `degraded`. The checks
+  excuse that unit alone. ht1.sh holds the restored boot to the source's
+  state and failed units, so the same failure on both is no difference.
+
+The guest dir holds `ultramarine45.qcow2`, `console-passphrase`,
+`root-password`, `id_ed25519`, `uefi-vars.fd` and `vm-run-options`:
+`--uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096`.
+Unit tests: `Guest` in `test_ultramarine_bootstrap.py`.
+
+**HoltTest from this branch.** The guest is not registered in Test2: that is
+adding a farm guest, which an OS branch doesn't do (docs/design/nobara.md,
+"The farm guest (nobara44)"). The gate's HoltTest is a by-hand HoltTest1 run
+(`ht1.sh`) from `~/backotter-work/ultramarine-wt`, with a bko-holt built from
+this branch. ht1.sh reads the guest only from
+`~/backotter-work/vms/ultramarine45`, so the run needs a link there, on that
+one host, removed after. Everything runs on one host, Cinqcent or Chopin:
+the run's D is over the small hosts' RAM disks. From Bigfoot, in this
+worktree:
+
+```
+H=m@cinqcent.local      # or chopin: what pick-host prints
+testvm/pick-host --reserve 14 5 --needs rescuer-uefi --needs debs --hosts cinqcent,chopin
+rsync -a --delete --exclude .git --exclude target --exclude /logs --exclude /um-rehearse.sh ./ "$H":backotter-work/ultramarine-wt/
+ssh "$H" 'mkdir -p /bkoscratch/ultramarine-wt/iso /bkoscratch/ultramarine-wt/vms && cd /bkoscratch/ultramarine-wt/iso &&
+  rsync -a m@czerny.local:/bkoscratch/rebuild-inputs/ultramarine45/ultramarine-45-live-anaconda-x86_64.iso . &&
+  echo "98963feddad68572145d038ea129a5fe394a371a3f806b36a5b41ea70ee612c8  ultramarine-45-live-anaconda-x86_64.iso" | sha256sum -c'
+```
+
+`--exclude /logs` keeps the rehearsals' logs in Cinqcent's copy.
+
+**1. The guest.** TEST_IMG is the rehearsal's image (sha256 `c9cdeab0…`), on
+Cinqcent as below and on Chopin as
+`/bkoscratch/rebuild-inputs/nobara44-rescue/rescue-test.img`:
+
+```
+ssh "$H" 'mkdir -p /mnt/bko-ram/ultramarine-guest && cd ~/backotter-work &&
+  WEAR_TAG=ultramarine45:guest setsid -f ./cmp-run.sh --reserve 8 10 env TMPDIR=/mnt/bko-ram/ultramarine-guest \
+    /home/m/backotter-work/ultramarine-wt/testvm/make-ultramarine.sh ultramarine45 \
+    /bkoscratch/ultramarine-wt/iso/ultramarine-45-live-anaconda-x86_64.iso \
+    /bkoscratch/rebuild-inputs/kubuntu2604-rescue/rescue-test.img \
+    /bkoscratch/ultramarine-wt/vms/ultramarine45 >/bkoscratch/ultramarine-wt/make-ultramarine45.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 16 /bkoscratch/ultramarine-wt/make-ultramarine45.log'    # ends in Done: ..., or make-ultramarine: WHY
+```
+
+`TMPDIR` goes inside the reservation (cmp-run.sh's `sudo -E` drops it), and
+cmp-run.sh runs from `~/backotter-work`, so the paths are absolute. A failure
+leaves `failed-<time>/` in the guest dir; move the dir away before a rebuild.
+
+**2. bko-holt**, this branch's, as the promoted one has no ultramarine row:
+
+```
+ssh "$H" 'rmdir /mnt/bko-ram/ultramarine-guest; mkdir -p /mnt/bko-ram/ultramarine-holt && cd ~/backotter-work &&
+  WEAR_TAG=ht1:um1:build-linux ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/ultramarine-holt \
+    HOLT_SRC=/home/m/backotter-work/ultramarine-wt/holt HOLT_OUT=/bkoscratch/ultramarine-wt/holt-bin \
+    HOLT_LOGS=/bkoscratch/ultramarine-wt/holt-logs /home/m/backotter-work/ultramarine-wt/testvm/holttest1d/build-holt.sh linux;
+  rm -rf /mnt/bko-ram/ultramarine-holt; ls -l /bkoscratch/ultramarine-wt/holt-bin/bko-holt'
+```
+
+**3. HoltTest1 `um1`**, all four phases, in the RAM disk:
+
+```
+ssh "$H" 'test ! -e ~/backotter-work/vms/ultramarine45 && ln -sn /bkoscratch/ultramarine-wt/vms/ultramarine45 ~/backotter-work/vms/ultramarine45
+  cd ~/backotter-work && WEAR_TAG=ht1:um1:ultramarine45 HT_RAM=1 HT_PORT=2697 HT_HOLT=/bkoscratch/ultramarine-wt/holt-bin/bko-holt \
+    setsid -f ./cmp-run.sh --reserve 14 5 sudo -E /home/m/backotter-work/ultramarine-wt/testvm/holttest1d/ht1.sh ultramarine45 um1 \
+    >/bkoscratch/ultramarine-wt/ht1-um1.log 2>&1 </dev/null'
+ssh "$H" 'tail -n 5 /bkoscratch/ultramarine-wt/ht1-um1.log; tail -n 1 /bkoscratch/holttest1d/um1/ultramarine45/report.txt'
+ssh "$H" 'rm ~/backotter-work/vms/ultramarine45'      # once it is done
+```
+
+- `--reserve 14 5` is an estimate: g3's backup was 3.9 GiB in the
+  repository, the restored disk is about 6 GiB, and the rescuer and the
+  overlays take about 2 more. If the RAM disk has no room, `HT_RAM=0` under
+  `cmp-run.sh --reserve-ssd 14 5` works on /bkoscratch, as Nobara's did.
+- The records are in `/bkoscratch/holttest1d/um1/ultramarine45/`. Verify is
+  the fsmeta/judge comparison: the user approves `report.txt`,
+  `logs/fsjudge.txt` and `logs/judge.txt`.
+- Registration, a vm-store publish and the corpus dump go to the main
+  machine after the merge.
+
 ## Real run
 
 The commands below are the A100's; another testbed has its own label,

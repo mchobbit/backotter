@@ -8,8 +8,9 @@ lets root in over SSH by key. `zimaos-bootstrap-qemu.sh` rehearses it in
 QEMU. Unit tests are in `testvm/test2/tests/test_zimaos_bootstrap.py`.
 
 **Rehearsed in QEMU on 2026-12-11 (chopin): PASS, all three boots, 52
-checks** (see "Rehearsal"). The Thinkpad has not been touched, and bko-holt
-and BackShot1 support (below) is not built.
+checks** (see "Rehearsal"). bko-holt and BackShot1 support (below) is built,
+and **BackShot1 passed on real hardware on 2026-12-14: g3, not the Thinkpad**
+(user), see "Real run".
 
 ## The release and how it is checked
 
@@ -931,10 +932,56 @@ before a real machine; its conf has no `STICK_SWITCH`, so g3's switch stays
 uncovered. Next: the rehearsal's g3 mode (`G3=1`: a SATA disk, an ext4 drive on
 the stick, the switch, a throwaway REST server on the KVM host), which must
 also prove that the drive stays hidden. Its first run (2026-12-13) showed that
-`USBAutoMount=False` does nothing, and failed; the hiding came after it and has
-not run on ZimaOS yet. Then g3 ("Real run").
+`USBAutoMount=False` does nothing, and failed; the hiding came after it and passed
+in the next ones ("The g3 rehearsals"), and on g3 ("Real run").
 
-## Real run: g3, not yet run
+## The g3 rehearsals (QEMU, `G3=1`, cinqcent)
+
+Records: cinqcent's `/bkoscratch/zimaos-g3reh{1,2,3,4}-records`.
+
+| run | date | code | result |
+|---|---|---|---|
+| g3r1 | 2026-12-13 | c7fa2d68 | FAIL: ZimaOS mounted the keys partition at both bootstrap boots |
+| g3r2 | 2026-12-13 | 6b1cf4c7 | PASS, 150 ok, with the partition hidden |
+| g3r3 | 2026-12-14 | b0faddfa | PASS, 150 ok, with the check that reads past the page cache |
+| g3r4 | 2026-12-14 | 0160fe84 | PASS, 150 ok, with the boot check's two fixes |
+
+Before g3r4 the boot check's `rauc status` comparison had compared nothing:
+it used `diff`, which ZimaOS doesn't have, and an empty answer counted as "no
+difference". b3624c23 compares in bash and fails when either side is missing;
+0160fe84 also wants proof that `casaos-first-boot.service`'s condition was
+evaluated. The earlier PASSes hold for everything else.
+
+## Real run: g3, PASS 2026-12-14
+
+Run `zimaos-1.8.1-20261214-001107`, on Bigfoot's REST server; the controller
+has its record. One install, one backup, two restores (the user approved the
+second).
+
+- **Install, boots, backup: PASS.** 4,471 files, 17.6 GiB read, 1.7 GiB added.
+  The backup stage took about 7 min, and the stick's switch was written from
+  ZimaOS for the first time.
+- **Restore 1: stopped, a false alarm.** `phase2` failed at the boot loader
+  step: `zimaos-check` read p1 through the whole disk's page cache and saw old
+  zeroes. The disk itself was right. Fixed by 6b3a20a4 and b0faddfa, rehearsed
+  (g3r3), then the second restore.
+- **Restore 2: PASS, 7 min** (plan to boot check). verify-disk: p1-p7 byte for
+  byte, the GPT, file-system ids, and p8's 5,159 manifest rows with 0
+  differing. ZimaOS booted by the entry load made, slot A was marked good, and
+  partition 4 was hidden at each boot.
+- **The boot check was repeated** with the fixed script (0160fe84), twice: on
+  the same boot, and after a trip to the stick and back. 14 ok, 0 FAIL, both
+  times. A look at `rauc status` by hand agreed.
+- TUXEDO's run on the stick is unchanged (SHA-256 of its 42 files).
+
+**Gate (docs/os-branches.md), still the user's to say:** that the g3 PASS
+counts as the A100 run (as for TUXEDO), and that the judge's comparison of
+restore output (`zimaos-judge.py fs`, "Restore rehearsal") is approved. A
+farm guest and a HoltTest entry come later, from the main machine.
+
+g3 is left on ZimaOS. Its boot checks' logs wait on the controller, in
+`$BS1_STATE/zimaos/pending`. What follows is the runbook the run used.
+
 
 **Decision: g3 instead of the A100 (user, 2026-12-13, one run).** One run is
 one install, one backup and one restore. A `cycle-offline` round more needs the

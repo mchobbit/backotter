@@ -72,7 +72,9 @@ Haiku; Redox and Sculpt OS from Linux):
   stick's copy for it only (`src/snaplayout.rs`; holt-json.md,
   "bko-holt-snapshot-layout", open question 15).  load's restore leaves
   `/.bko-holt/system.json` out of every tree, and the opener's document a
-  stick backup of stacked disks keeps, `/.bko-holt/source-open.json`.
+  stick backup of stacked disks keeps, `/.bko-holt/source-open.json`;
+  with no raw volume under `/.bko-holt`, all of it (`!/.bko-holt/**` and
+  `!/.bko-holt`).
 - `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR` is an online
   backup's staging step for raw GPT partitions (`src/rawpart.rs`;
   docs/design/gnome-os.md, GN3): each partition the dump LAYOUT takes raw
@@ -163,7 +165,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
   `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
-  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or

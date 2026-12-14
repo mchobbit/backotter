@@ -1,665 +1,881 @@
-# BackShot1All: every distro with a passing backup on mybig512, again, with today's tools (draft)
+# BackShot1All: every library backup and every bootstrap, on three testbeds at once (build spec)
 
-2026-12-02: row 38 (Mageia 10, the A100's run of 2026-12-01) joins by the
-Dropped rows rule, so there are 38 rows; its repo size and minutes are est.
-until its RESULT on mybig512 is read, and the totals below include them. The
-other distros that passed on the A100 after 2026-11-24 aren't in the table
-yet. That run's note also says the drive's `bin/bko-holt` is now Mageia
-M3's build (sha256 dbed9368…, the one before kept as
-`bko-holt.prev-20261201`), so what is said below of the staged bko-holt
-(86152cb6…), read on 2026-11-24, no longer holds: item 0 reads it again.
+**2026-12-14: rewritten as the build spec for three testbeds, by the user's
+decisions of that day (all binding):**
 
-2026-11-24: widened at the user's word to every distro with a passing A100
-BackShot1 and a backup on mybig512. The Dropped rows rule (a distro rejoins
-once a fresh install passes BackShot1 on the Thinkpad) has let 30 runs back
-in since 2026-11-17: rows 8-37 below, each named by its run on the drive,
-which was listed read-only on 2026-11-24 (`runs/`, 289G free of 477G). Some
-distros have two rows, one per stack (NixOS, Alpine, Artix, Manjaro,
-Tumbleweed), since each is a different layout to restore. Three rows are
-attended (typed passphrases: Ubuntu 26.10's ZFS keystore, Manjaro's GRUB
-cryptodisk, Alpine's mkinitfs LUKS), so the attended block is back and goes
-first (Order). The 2026-11-24 listing also showed that the seven rows of
-the 2026-11-17 cut are all X13 backups (disk 214532A60C34), which A would
-now restore onto the A100: Q6. Estimated machine time is now about 17 h, so the run spans
-sittings (Order). The questions this opens are Q6-Q10 (Open questions,
-2026-11-24); Decisions 1-5 still hold.
+1. **Rows are both kinds.** Every old library backup (the L runs of the old
+   per-distro table, from mybig512) gets A (restore it with today's tools)
+   and B (a fresh preflight and phase 1 of the system A left, then a restore
+   of that). Every OS that has only a `testvm/realworld/*-bootstrap.sh` gets
+   installed by it on a testbed, adopted, then a round trip (phase 1 and a
+   restore), and B as well where it is cheap. An OS with both gets its
+   library row, no reinstall.
+2. **All three testbeds at once.** One lane per testbed (x13, a100, g3), in
+   parallel, each its own queue. A library run goes back to the testbed it
+   was taken on, by the disk serial in its `layout.json` (X13
+   `214532A60C34`, A100 `S7XMNF0Y787118`; a `thinkpad` run by its serial).
+   Bootstrap rows are dealt over the lanes. A row may name a lane.
+3. **The old backups are copied to Bigfoot's REST store** (dataset
+   `DantePool/backotter-backshots`, `BACKUP_REPO=rest:http://bs1@192.168.68.197:8432/bs1`),
+   from the read-only copy of mybig512, so every lane restores them over the
+   network. Each imported run gets its record on the controller, with
+   `repo-url` pointing at the store, and a note on how it unlocks: those
+   systems were adopted to `LABEL=mybig512`.
+4. **On a FAIL: park and keep going.** The lane parks the row (state and a
+   `PARKED` journal line with the step and the log), then moves on to its
+   next row. The watching session dispatches a High-effort fixer per parked
+   row, and after the fix is committed runs `bs1-all requeue ROW`. Other
+   lanes are unaffected.
+5. **The controller is Bigfoot** (`linux-og`, user m; the user's word,
+   later that day: "Use Bigfoot to run BackShot1All in due course"). See
+   "The controller: Bigfoot", below. The Mac can still run it.
 
-2026-11-17: cut to the seven distros with backups on the rebuilt mybig512.
-The drive was wiped and rebuilt on 2026-11-16 (XFS, label mybig512), and
-every library run of the old table went with it. Its seven passing runs of
-2026-11-16 are the new table; the other distros wait for a reinstall
-(Dropped rows). The attended block, the Bazzite rollback and the builds are
-gone, and A and B reuse `backshot1 cycle` (Q3). The open questions are now 5,
-and still need their answers before it runs.
+Decisions 1-5 (2026-11-17) and Q6-Q10's answers (2026-12-03, as
+recommended) still hold where these don't replace them (Decisions, below).
+Q6's worry about restoring X13 backups onto the A100 is gone: they go back
+to the X13.
 
-2026-11-13: first drafted and stored at the user's request; revised the same
-day after a review against the repo. Not yet run.
+What was dropped from the draft: mybig512 as the backup drive (each testbed's
+drive is now partition 4 of its own rescue stick, the repositories on the
+REST server), one laptop, the single-queue driver that stopped at the first
+FAIL, and the per-distro table (rows.json replaces it; the table as it stood
+is `git show 56597826:docs/design/bs1-all.md`, with every row's holds and
+notes). History before today, in one line each: 2026-11-13 first draft;
+2026-11-17 cut to seven rows after the mybig512 wipe; 2026-11-24 widened to
+37 rows; 2026-12-02 row 38 (Mageia); 2026-12-03 Q6-Q10 answered;
+2026-12-10..13 rows 39-53 (bootstraps, REST runs).
 
-est. marks an estimate. L is a distro's library run (its backup on mybig512),
-B its fresh run.
+est. marks an estimate. A row's halves: **A** restores a library run, **B**
+backs up the system there now and restores that, **I** installs by a
+bootstrap and adopts, **R** is the bootstrap row's first round trip.
+
+## The controller: Bigfoot
+
+Decided 2026-12-14 (decision 5). What it means:
+
+- **Where things live.** bs1-all, backshot1 and bs1-import-library run on
+  Bigfoot as m, from its checkout. Their state is Bigfoot's own: the runs
+  (`~/backotter-work/bs1all/`), backshot1's locks
+  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller)
+  and per-testbed state, the run records (`~/backotter-work/backshot1-runs`)
+  and the keys (`~/.ssh/backshot1`, with `rest-password`). Nothing of it is
+  shared with the Mac.
+- **When.** After this work is on origin: the user pushes main, Bigfoot
+  merges `origin/main` into its `og1/`/`og2/` branch (clean merges only,
+  CLAUDE.md "Two controllers") and runs from that head. First
+  `bs1-import-library` (dry run, then the copy), then `bs1-all check`,
+  `dry-run` and `start`.
+- **The import from Bigfoot:** `--source m@chopin.local:/mnt/mybig512/backshot1`
+  (the default since 2026-12-14: mybig512 is mounted read-only on Chopin).
+  Bigfoot sshes to Chopin; `rest-upload` there sends the copy to Bigfoot's
+  REST server over HTTP (192.168.68.197:8432), as from any controller;
+  records and `mybig512-disk-passphrase` land on Bigfoot. mybig512's
+  `keys/` (0700) and every `runs/RUN/repo-password` (0600) are root's, so
+  the import reads them through `sudo -n` on Chopin (`--sudo auto`).
+- **No farm claim.** BackShot1All uses no farm host (only Chopin's mount of
+  mybig512 for the import, read-only, and a bootstrap input's read), so it
+  takes no farm claim. But it leans on Bigfoot's link and REST server: while
+  it runs, Bigfoot's other controller work (OtterGrind1/2 on `og1/`/`og2/`)
+  starts no `sync-hosts`, no image round and no vm work that would starve
+  that link or the server, and the session watching BackShot1All says so
+  before anything else starts on Bigfoot.
+- **One controller per testbed.** backshot1's locks are per controller, so
+  the Mac can't see Bigfoot's: the Mac drives none of x13, a100, g3 while
+  the run lives (not even `backshot1 --on LANE where`).
+- **Only Chopin talks to Bigfoot** still holds for every other machine.
+  Bigfoot itself asks the REST store's free space locally (`df` of
+  `/media/DantePool/backotter-backshots`); from the Mac the probe still goes
+  through Chopin.
+- **Keeping awake.** bs1-all runs its driver under `systemd-inhibit
+  --what=sleep:idle --mode=block` on Linux (caffeinate on macOS); without it,
+  or when logind refuses (from an ssh login it wants polkit's leave:
+  README, "On Bigfoot"), it says so and runs on. Bigfoot doesn't suspend by
+  itself.
+- **The controller's check.** `bs1-all check` (also printed by `dry-run`,
+  and refusing `start`) lists in one list what the controller lacks: its
+  tools (bash, ssh, scp, python3 3.9+, ping, libarchive's tar, arp or ip,
+  sha256sum or shasum, df) and keys (`id_ed25519`, `known_hosts`,
+  `ssh_host_ed25519_key` and their `.pub`, `rest-password` when a lane's
+  conf has `BACKUP_REPO`, `mybig512-disk-passphrase` when a row needs it)
+  and names (`chopin.local`, and for a bootstrap row at least one of
+  hosts.json's enabled hosts, must resolve: ssh -G's HostName, then a
+  lookup, no connection), with notes (each lane's own passphrase file for
+  typing, keep-awake, the names looked up, where the store's df runs). It
+  asks no testbed.
 
 ## Goal
 
-Show that today's `bko-holt` and `rustic-bko` do a full bare-metal round
-trip on the Thinkpad (the A100) for every row of the table, each a distro
-with a passing backup on mybig512, from that backup and from a fresh one,
-without reinstalling any of them. Today's tools are the ones staged under
-`backshot1/bin` on the drive (read 2026-11-24):
-- `bko-holt` 0.2.6, static-pie, from `~/backotter-work/holt-bin/linux/` on
-  Chopin: sha256 86152cb6…, staged 2026-11-23 11:56 (the Artix 5e4ee13
-  build; eight older builds sit beside it: `bko-holt.0.2.6-old`,
-  `bko-holt.pre-artix` and six `bko-holt.prev-*`);
-- `rustic-bko` 0.11.4+backotter.16, static: sha256 f41a91c7…. ForkAudit1's
-  rel14 is built but not promoted; if it is promoted before the run, it is
-  staged first and this line changes.
+Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
+all three drives) do a full bare-metal round trip on real machines for every
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 46 library rows and 10
+bootstrap rows, 14 more set aside (rows.json `waiting`, below).
 
-Main's scripts include 043ea1a (LUKS family N, NixOS) and fe9ef31 (adopt
-installs efibootmgr and loads xfs on Alpine; DRIVE loads xfs before
-mounting). 60ce2b8, docs only, records family N's Thinkpad proof and is the
-one unpushed commit on 2026-11-17.
+## Testbeds and lanes
 
-## Approach: no reinstalls, two halves per distro
+| Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
+|---|---|---|---|---|
+| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 | 35 library (955) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 10 library, 2 bootstrap (441) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); one full run so far (TUXEDO, 2026-12-13) | 1 library, 8 bootstrap (525) |
 
-- **A, restore the library backup with today's tools:** `backshot1 cycle L
-  1 --erase-serial S7XMNF0Y787118 --hold` from the installed system that is
-  running (Q3). That is `to-stick`, `plan`, `phase2 L`, `reboot`,
-  `wait-host`, `bs1-hold on` (Tooling 3, 6), `verify L`. This tests:
-  - load, including the zeroing of disk ends, since bs1-restore always
-    passes `--erase`;
-  - rustic-bko restoring the snapshot;
-  - the boot stage;
-  - all of it against L's own baseline.
+The minutes are rows.json's `est_min` summed. A library row's figure is the
+old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
+bootstrap row's is install + 10 (first boot, stage, adopt) + R's two rounds
++ B, with 20 min for an install no run has measured; each row's `notes` says
+which. The a100 lane is the long one by about twice: every one of its rows is
+a library run, which goes back to the A100 by Decision 2. Typing waits aren't
+counted. Three lanes share Bigfoot's link: the 110 MB/s restores measured
+from one testbed (README, "The server on Bigfoot") will be slower with three.
 
-  Every L has BackShot1's keys and hostname, so nothing is installed. Its
-  snapshot is `latest:/mnt/bs1-src`.
-- **Rows 1-37's library spans 2026-11-16 to 2026-11-23** (row 38's is
-  2026-12-01, its `run.log` not read yet). Every one of those L's logged
-  rustic-bko's staged sha256, but only two (Aeon's and Artix dinit's) logged
-  the staged bko-holt's (the list under the table). So for the other 35 of rows 1-37
-  A is also a test of today's bko-holt loading an older build's dump, and
-  the seven rows of the 2026-11-17 cut are X13 backups loaded onto the A100
-  (Q6).
-  Item 0 still compares each L's `run.log` sha256 lines with the staged ones,
-  in case a binary changes before the run.
-- **B, a fresh round trip of the system A left,** in the same boot as A's
-  verify: `preflight`, `phase1` (today's dump and backup), then `backshot1
-  cycle B 1 --erase-serial S7XMNF0Y787118 --hold --load-wipes` (Q2, Q3), then
-  the distro's extra checks. This adds dump, the backup, and load's own wipe
-  on a disk that already holds the same layout, which is the b3af94d case:
-  load zeroing the ends and writing a table that matches the one there. It
-  doesn't test holder release: the rescue opens no LUKS volume (bs1-restore
-  gives load the key only through `--key-file`) and imports no pool (the
-  stick masks zfs-import-cache, zfs-import-scan and zfs-mount). Only Rocky
-  (row 28, VG rlm on a plain partition) has LVM outside LUKS, so it is the
-  one row where the stick may activate a VG and load release it; none has
-  md. Holder release otherwise stays with the bs2 leftovers set, which
-  seeds its own holders. A
-  library backup of a restored system is how the 2026-11-09 five-wipe cycle
-  ran (Ubuntu, Fedora), so the pattern is proven.
-- **B needs A.** B backs up the system A restored, so a distro whose A can't
-  pass has no B (Fix policy). Decision 1 made NixOS's row full A+B too.
-- **Runs are always named in full,** never by distro: `bs1-list --resolve`
-  takes the newest backup, which isn't always the one that passed: each B
-  adds a newer run of its distro, and the drive also holds excluded runs
-  (below). The driver takes B's name
-  from phase 1's `RUN=` line and keeps it in its state.
-- **No OS updates, and no re-adopt** unless preflight or the driver's own
-  check names a missing tool. On CachyOS, bs1-adopt's `pacman -Sy` would be
-  a partial upgrade, so there I ask first.
-- **The holds last only for the boot.** `bs1-hold on` runs as soon as SSH
-  answers after each boot of the installed system, before `verify`, and so
-  also before B's phase 1, which runs in that boot. It:
-  - starts `systemd-inhibit --what=sleep:idle:handle-lid-switch` as a
-    transient unit;
-  - masks the sleep targets with `systemctl mask --runtime`;
-  - stops and runtime-masks the distro's update timers and services (table
-    below).
+## Approach
 
-  All of it lives in `/run`, which is in neither the tree nor a manifest, and
-  a reboot undoes it. bs1-backup and bs1-verify already stop the snapshot
-  timers (bs1-common `SNAPSHOTTERS`) and the ostree and ABRoot updaters
-  (`UPDATERS`), and only while they run; none of the other updaters.
-- **If an update slips in before the hold,** `verify`'s package check fails.
-  The Persistent timers that matter (apt's, at least) wait a random delay
-  after boot, so this is unlikely. If it happens, it counts as interference:
-  that half is rerun once with no fix. If it happens twice, I ask you (Fix
-  policy).
-- **One binary of each tool for every distro:** the static builds already on
-  the drive. rustic-bko's ran every phase 1 on the drive, and bko-holt's
-  ran Aeon's and Artix's of 2026-11-23 and the restores since; it is
-  static, so it runs on musl (Void, Alpine, Chimera) and NixOS too. No
-  rehearsal of the binaries themselves is owed.
-- **Three rows are typed.** Ubuntu 26.10's keystore (row 8, unless Q8 makes
-  its B hands-free), Manjaro's GRUB cryptodisk (row 9) and Alpine's mkinitfs
-  LUKS (row 10) are attended (`UNLOCK=attended` in their L's `unlock.txt`):
-  you type at each restored boot, A's and B's (Order 1). Every other LUKS
-  row unlocks from the drive (`UNLOCK=drive`: families B, D, E, N, S and Z),
-  and the rest have no LUKS. No console visits: Decision 4's rule (no
-  booting older generations) also covers Bazzite's rollback deployment
-  (Q7) and Void's older boot environment.
+### The halves
 
-## Per-distro table
+- **Library row, A:** `backshot1 cycle L 1 --erase-serial SERIAL --hold`
+  from the installed system (cycle mode), or the same steps one by one
+  (steps mode: attended rows, ostree and ABRoot, and a lane starting from its
+  stick after a park). That is `to-stick`, `plan`, `phase2 L`, `reboot`,
+  `wait-host`, `hold on`, `verify L`. L's snapshot is
+  `latest:/mnt/bs1-src`; its repository is the imported one on the REST
+  server (`repo-url`). bs1-restore always passes `--erase`, so A also tests
+  load's zeroing of the disk's ends; and for most rows A is today's bko-holt
+  loading an older build's dump.
+- **Library row, B,** in the boot A left: `drive-info` (space), `preflight`,
+  `phase1 --detach` (the driver takes B's name from its `RUN=` line), then
+  `cycle B 1 --erase-serial SERIAL --hold --load-wipes` (Decision 2: load's
+  own wipe, on a disk holding the same layout, the b3af94d case). B needs A:
+  a row whose A parks has no B until it is requeued.
+- **Bootstrap row, I:** from the stick: the bootstrap and its inputs go on
+  the drive and it runs detached (`backshot1 bootstrap`); then `reboot`,
+  the first boot (typed for every LUKS install: nothing unlocks it before
+  adopt), `stage`, `adopt`, `restart` (a boot the drive's key opens, where
+  the family allows), `unlock` (it must say the row's `unlock`).
+- **Bootstrap row, R:** `hold on`, `preflight`, `phase1 --detach`, `cycle R
+  1 --erase-serial SERIAL --hold` (the script's own wipe, as every BackShot1
+  run so far).
+- **Bootstrap row, B,** where rows.json lists it: as the library row's B,
+  with `--load-wipes`. It is "cheap" when it costs machine time only: every
+  bootstrap row whose restored boot needs nobody has B; the two family A
+  rows (pearOS, Peppermint), typed at every boot, don't.
+- **After each A, R and B:** `entries` (the firmware's boot entries,
+  counted) and `xcheck RUN ID...` (the row's `extra_checks`, below).
+- **Runs are named in full,** never by distro, as before; B's and R's names
+  come from phase 1's `RUN=` line and stay in the lane's state.
 
-| # | Distro (stack) | L: library run for A | Repo | Held besides sleep | Extra checks | Est. A+B |
-|---|---|---|---|---|---|---|
-| 1 | NixOS 26.05 (Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N) | nixos-26.05-20261116-210139 (X13, Q6); full A+B (Decision 1) | 3.5G | nothing auto by default | both halves (Decision 4): every `nixos-generation-N.conf` entry on the ESP finds its kernel and initrd, no older generation booted; verify's unlock check (`UNLOCK=drive`), LUKS UUIDs the baseline's; B's phase 1 in a boot the drive's key opened | 36 min (A 11, B about 23-25) |
-| 2 | Debian 13 (guided LVM-on-LUKS2: VG thinkpad-vg with xfs root, ext4 var and srv, swap; family D keyscript) | debian-13-20261116-151543 (X13, Q6) | 3.5G | apt-daily{,-upgrade}.timer, unattended-upgrades if installed | both halves: LUKS UUID (`cryptsetup luksUUID`) the baseline's, verify's unlock check (`UNLOCK=drive`); B: plan.txt shows the partition stage runs and nothing to release (the rescue opens no LUKS, so thinkpad-vg is never active) | 30 min |
-| 3 | CachyOS (ZFS root, Limine, no LUKS) | cachyos-20261116-163026 (X13, Q6) | 6.6G | none known (item 0 lists the active timers) | `zpool status -x`; the pool keeps the source's name (the baseline's), not rpool_bko; B: plan.txt shows no pool to export (the stick never imports one) | 30 min |
-| 4 | Fedora 44 Xfce (btrfs / and /home subvols, ext4 /boot, vfat ESP, no LUKS) | fedora-44-20261116-141133 (X13, Q6) | 3.1G | dnf-makecache.timer, any dnf-automatic timer, packagekit | SELinux labels, compared by the manifest when the baseline has xattrs | 25 min |
-| 5 | Ubuntu 24.04.5 (ext4 /, vfat ESP, shim+GRUB, no LUKS) | ubuntu-24.04-20261116-133442 (X13, Q6) | 1.4G | apt timers, unattended-upgrades, snapd.service and snapd.socket | none | 20 min |
-| 6 | Zorin OS 18 (UEFI, plain ext4 /, vfat ESP) | zorin-18-20261116-181641 (X13, Q6) | 4.3G | apt timers, unattended-upgrades, packagekit, snapd if present | none beyond verify: its first verify on 2026-11-16 failed only on `var/lock/{asound.state,card0}.lock`, expected since f49da8b; the re-verify passed, so A is the first whole run with that rule | 35 min |
-| 7 | Alpine 3.24 (ext4, OpenRC, UEFI) | alpine-3.24.4-20261116-192831 (X13, Q6) | 362M | none | before B's phase 1, `efibootmgr` is present and xfs loads at boot: L was taken after fe9ef31's adopt, so the restored system mounts mybig512 with no `modprobe` by hand | 15 min |
-| 8 | Ubuntu 26.10 (installer's ZFS + encryption: rpool natively encrypted, its key in a LUKS2 keystore zvol, dm-crypt random-key swap, dracut; attended) | ubuntu-26.10-20261119-061810 (accepted as a PASS by the user on 2026-11-19; the drive's RESULT says `FAIL: 1 checks`) | 3.6G | apt-daily{,-upgrade}.timer, unattended-upgrades (on the dev release it spins and blocks shutdown; `to-stick` kills it since 03fc030), snapd.service and snapd.socket | both halves: `zpool status -x`, the pool keeps the name rpool (not rpool_bko), the keystore zvol and encryption root the baseline's; A: the one known difference, `etc/zfs/zfs-list.cache/rpool` stale in L itself, is accepted again, nothing else; B: if Q8 is yes, `backshot1 adopt` and a drive-unlocked reboot come first, so B is hands-free (family S volume K, 49c78eb, first time on hardware) and verify's unlock check (`UNLOCK=drive`) runs; if not, B is typed too | 30 min, plus two typed boots |
-| 9 | Manjaro (Calamares "Encrypt system": LUKS1 btrfs root with /boot inside, GRUB_ENABLE_CRYPTODISK, LUKS1 swap, mkinitcpio encrypt + openswap; family A, attended) | manjaro-20261120-184937 | 2.5G | pamac's timers, if item 0 finds any active | both halves typed at the restored boot: GRUB's prompt, then openswap's (its `unlock_method="password"`, as on the source); keyslot 1 (`/crypto_keyfile.bin`) still opens the root (490571c); LUKS1 kept and the LUKS UUIDs the baseline's. `cycle` refuses family A (c4917fc), so both halves run step by step (Tooling 7) | 30 min, plus four typed prompts |
-| 10 | Alpine 3.24 (setup-alpine sys + crypt: LUKS2 ext4 root, 300M vfat ESP as /boot, swap, GRUB, mkinitfs `cryptroot=`; family A, attended) | alpine-3.24.4-20261121-150839 | 367M | none (OpenRC) | both halves typed at the restored boot; the "Alpine Linux" NVRAM entry (made by hand at the install) is made again; mdev's `/dev/dm-0` passes the coverage check (7dc8bab); efibootmgr present and xfs loads, as row 7 | 20 min, plus two typed boots |
-| 11 | openSUSE Aeon 20261121 (tik in fallback mode, a passphrase, not TPM: LUKS2 + btrfs with 13 subvolume mounts, read-only root snapshot, 4 GB ESP; family S) | aeon-20261121-20261123-134515 (the laptop runs Aeon now) | 3.0G | transactional-update.timer (it ran on the laptop at 01:20 on 2026-11-24), rebootmgr if active; snapper's timers are held by bs1-backup already | verify's unlock check (`UNLOCK=drive`); the 12,115 gained `btrfs.compression` xattrs expected (a013b7a); the root still read-only; mybig512 mounts at `/run/bs1-backup` (3cc5ea1) | 25 min |
-| 12 | Bazzite 44 (ostree, composefs, btrfs, bootupd shim + GRUB, SELinux, two deployments; no LUKS) | bazzite-44-20261117-175231 | 7.0G | uupd.timer (Persistent: bs1-backup's `UPDATERS` stop it only while backing up), rpm-ostreed-automatic | check-boot of the default deployment; both deployments listed by `rpm-ostree status` as in the baseline; the rollback deployment isn't booted (Q7); SELinux labels, compared by the manifest | 50 min (its 2026-11-17 round was about 20 min with both check-boots; about 15 without the rollback's, est.) |
-| 13 | Proxmox VE 9.2.2 (ZFS RAID0 rpool, proxmox-boot-tool systemd-boot ESP out of fstab, static vmbr0 address, no swap; os-release says Debian 13) | debian-13-20261119-182843 | 1.4G | apt-daily{,-upgrade}.timer, pve-daily-update.timer | `zpool status -x`, the pool keeps the name rpool; `proxmox-boot-tool status` lists the ESP; pve-cluster and pveproxy active, `/etc/pve` mounted, root's authorized_keys link into `/etc/pve/priv` resolves | 20 min |
-| 14 | Void musl (encrypted ZFS zroot, aes-256-gcm, ZFSBootMenu v3.1.0 EFI, BEs void and void-6.18, zroot/home, zroot/var/log, runit, Xfce; family Z) | void-20261119-133257 | 2.1G | none (runit: bs1-hold does nothing) | verify's unlock check (`UNLOCK=drive`, `bs1.zbm=zroot:drive`); `zpool status -x`, pool zroot, both BEs present, `/etc/hostid` the baseline's; the older BE isn't booted (Decision 4's rule) | 25 min |
-| 15 | Devuan 6 (ESP, ext2 /boot, LUKS2 argon2id -> LVM devvg: btrfs root @ @home @snapshots, XFS var, swap; sysvinit, eudev, elogind; family D) | devuan-6-20261118-134117 | 2.5G | none (sysvinit) | verify's unlock check (`UNLOCK=drive`), LUKS UUID the baseline's; B: plan.txt shows nothing to release (the rescue opens no LUKS, so devvg is never active) | 20 min |
-| 16 | Kali 2026.3 (guided encrypted LVM: LUKS2 -> LVM xfs /, ext4 /var, btrfs /srv, swap; ext4 /boot; initramfs-tools; family D) | kali-2026.3-20261121-132446 | 5.8G | apt-daily timers, if enabled | verify's unlock check (`UNLOCK=drive`), LUKS UUID; `to-stick`'s check of the stick's keys (33cb06c, 78e2f29) runs for the first time on hardware | 45 min (489k files) |
-| 17 | openSUSE Tumbleweed 20261119 (Agama: shim + systemd-boot by sdbootutil, LUKS2 -> LVM system: btrfs root booted from @/.snapshots/1/snapshot, swap; SELinux; family S) | opensuse-tumbleweed-20261119-20261121-184252 | 1.8G | snapper's timers (bs1-backup already), packagekit if active | verify's unlock check (`UNLOCK=drive`); the running snapshot's boot entries find their initrds (8b75a7d); SELinux 0 AVC; `snapper list` the baseline's | 25 min |
-| 18 | AerynOS 2026.11 (GNOME, moss: 1G ESP at /efi, 4G swap, LUKS2 -> XFS /, blsforme; family B) | aerynos-2026.11-20261118-165316 | 2.3G | none known; the sleep targets are masked on the install itself | verify's unlock check (`UNLOCK=drive`: `rd.luks.key` in `/etc/kernel/cmdline.d`, 98cda5d) | 40 min |
-| 19 | Arch (KDE, pacstrap: 1G ESP at /boot, LUKS2 -> F2FS with extra_attr, inode_checksum, sb_checksum and compression, zram swap, systemd-boot loading mkinitcpio UKIs; family S) | arch-20261118-180236 | 3.8G | none; the sleep targets are masked on the install | verify's unlock check (`UNLOCK=drive`, the crypttab.initramfs rewrite of f72e69e); both UKIs boot-listed | 30 min |
-| 20 | EndeavourOS (systemd-boot with the ESP at /efi, dracut, Calamares LUKS2 root + LUKS swap, btrfs @ @home @cache @log; family S) | endeavouros-20261120-175324 | 3.7G | none known (item 0 lists the timers) | verify's unlock check (`UNLOCK=drive`) for the root and the swap | 20 min |
-| 21 | Fedora 45 Workstation (600M ESP, ext4 /boot, LUKS2 -> btrfs root and home subvols, zram, GRUB2 BLS via shim, SELinux; family S) | fedora-45-20261120-053419 (the drive's RESULT says `FAIL: 1 checks`: uresourced's drop-ins, expected since 9baca61, re-compare 0 unexpected) | 4.6G | dnf-makecache.timer, packagekit; its adopt predates 8c3f57c's sleep drop-in, so bs1-hold's sleep mask is what stops GNOME's 15 min idle suspend | verify's unlock check (`UNLOCK=drive`); SELinux 0 AVC; A is the first whole run with 9baca61's rule | 25 min |
-| 22 | elementary OS 8 (installer defaults with encryption: ESP at /boot/efi, ext4 /boot, LUKS2 cryptdata -> VG data: root ext4 + swap; family D) | elementary-8-20261118-082412 | 4.3G | apt timers, packagekit (AppCenter's automatic updates) if active | verify's unlock check (`UNLOCK=drive`), LUKS UUID | 25 min |
-| 23 | Pop!_OS 24.04 (Clean Install, encrypted: LUKS cryptdata -> LVM data-root ext4, 4G ESP, 4G /recovery vfat, kernelstub's systemd-boot; family D) | pop-24.04-20261120-021008 (the drive's RESULT says `FAIL: 1 checks`: 11 mtime-only depmod and kernelstub changes, expected since db0873c; accepted) | 6.2G | apt timers, pop-system-updater or packagekit if active | verify's unlock check (`UNLOCK=drive`); /recovery and its loader entry back; A is the first whole run with db0873c's rule | 25 min |
-| 24 | Linux Mint 22.3 Xfce (LUKS -> LVM vgmint root + swap_1, ext4 /boot, shim + GRUB; finished by hand after ubiquity crashed; family D) | linuxmint-22.3-20261120-082449 | 2.7G | apt timers, mintupdate's automation timers if enabled | verify's unlock check (`UNLOCK=drive`), LUKS UUID | 30 min |
-| 25 | MX Linux 25.3 Xfce (Debian 13 base, sysvinit, plain /boot, LUKS ext4 / and /home, keyscript decrypt_keyctl; family D; its runs are named debian-13) | debian-13-20261121-065025 | 3.0G | none (sysvinit) | verify's unlock check (`UNLOCK=drive`) for both volumes; MX's login churn rules (1085514) | 20 min |
-| 26 | Artix xfce-dinit (basestrap: GRUB, ESP at /boot, LUKS2 -> btrfs @ @home, mkinitcpio encrypt; family E) | artix-20261123-105657 | 2.0G | none (dinit) | verify's unlock check (`UNLOCK=drive`); ESP mtimes right with the FAT's time offset (5e4ee13) | 20 min |
-| 27 | Artix OpenRC (by hand: 1 GiB ESP, ext4 /boot, LUKS2 ext4 root, mkinitcpio encrypt; family E) | artix-20261118-105750 | 1.7G | none (OpenRC) | verify's unlock check (`UNLOCK=drive`: the bs1key hook loads the drive's xfs, 7711a20) | 20 min |
-| 28 | Rocky 10.3 (Anaconda Automatic, Minimal: 600M ESP, xfs /boot, VG rlm on a plain partition: xfs root and home, swap; SELinux enforcing; no LUKS) | rocky-10.3-20261119-202952 | 724M | dnf-makecache.timer | SELinux Enforcing, 0 AVC; B: plan.txt shows whether the stick activated rlm, and if so load releases it (the one row with LVM on a plain partition) | 15 min |
-| 29 | openSUSE Leap 16.1 (Agama defaults: btrfs @ subvols, snapper, default subvolume @/.snapshots/1/snapshot, GRUB2, SELinux, swap partition; no LUKS) | opensuse-leap-16.1-20261120-031028 (its second restore, after d18b1e8) | 2.4G | snapper's timers (bs1-backup already), packagekit if active | the default subvolume, `snapper list`, Enforcing and 0 AVC (the hidden mount points' labels, d18b1e8) | 25 min |
-| 30 | Garuda Xfce LTS 260819 (Calamares: btrfs @ @home @root @srv @cache @log @tmp + .snapshots in @, 300M ESP at /boot/efi, 16.8G swap; no LUKS) | garuda-20261118-095037 | 3.1G | snapper's timers (bs1-backup already) | `snapper list` the baseline's | 25 min |
-| 31 | openSUSE Tumbleweed 20261116 (XFS /, btrfs /home, vfat ESP at /boot/efi, swap; no LUKS) | opensuse-tumbleweed-20261116-20261118-023201 | 2.9G | packagekit if active | none beyond verify | 25 min |
-| 32 | NixOS 26.05 (F2FS /, vfat ESP at /boot, systemd-boot; no LUKS) | nixos-26.05-20261118-032308 | 3.8G | nothing auto by default | each `nixos-generation-N.conf` entry finds its kernel and initrd on the ESP (Decision 4) | 40 min |
-| 33 | Solus 4.9 (F2FS root, swap, clr-boot-manager's ESP at /boot, out of fstab; no LUKS) | solus-4.9-20261117-202222 | 7.5G | none known | qol-assist's rules (f7beb3b) | 30 min |
-| 34 | Manjaro (F2FS root, GRUB with /boot on F2FS, ESP at /boot/efi, swap; no LUKS) | manjaro-20261120-170005 | 3.2G | pamac's timers, if item 0 finds any active | none beyond verify | 25 min |
-| 35 | Slackware64-current, pinned 20261121 (kernel 7.3.5, ELILO, ESP + ext4 root, rc.d; no LUKS) | slackware-16.0-20261123-042127 | 4.7G | none (rc.d) | the ELILO entry boots; dhcpcd's ntp.conf rule (b7cf1d8) | 35 min |
-| 36 | Chimera (GNOME, ext4 /, ESP as /boot, systemd-boot + gen-systemd-boot, dinit; no LUKS) | chimera-20261118-040321 | 1.8G | none (dinit) | none beyond verify | 20 min |
-| 37 | KDE neon 24.04 Testing Edition (ext4 /, ESP at /boot/efi, swap; no LUKS) | neon-24.04-20261117-193337 | 3.3G | apt timers, packagekit (Discover) if active | none beyond verify | 20 min |
-| 38 | Mageia 10 (draklive-install, Live Xfce: ESP at /boot/EFI, ext4 / and /home, swap, GRUB 2 without shim, so Secure Boot off; shorewall, msec; no LUKS) | mageia-10-20261201-102000 | about 3G est. | none (msec cron, dnf-makecache: var only) | msec's rules (0a4c39b4): A is the first whole run with them; whether the A100's Secure Boot is off now is unconfirmed | 25 min est. (184,092 files) |
-| 39 | Kubuntu 26.04.1 LTS (kubuntu-bootstrap.sh, a replay of Calamares 3.3.14's encrypted btrfs install: 300M ESP, 4G ext4 /boot, LUKS2 argon2id -> btrfs @ @home @swap with a 512M swap file, shim + GRUB, NVRAM entry Kubuntu; initramfs-tools; family D) | ubuntu-26.04-20261210-052804 | 4.5G | apt timers, unattended-upgrades, packagekit (Discover) if active | verify's unlock check (`UNLOCK=drive`), LUKS UUID; the subvolume list (@, @home, @swap) | 20 min (229,566 files backed up, 248,544 compared) |
-| 40 | EasyOS 7.5.3 (the mirrors' newest; easyos.org blocks scripted downloads of 7.5.7. dd install, Limine, overlay over easy.sfs, upper on disk (`.zramtl.flg` 0); no encryption; no mDNS, so `BS1_HOST=<IP>`; [easyos.md](easyos.md)) | easyos-7.5.3-20261212-192338 (A100, PASS 2026-12-12, re-verify 0 unexpected after 628f920f; again PASS with load's running-flag reset, 6af7035e) | 1.1G | none (rc.services; the desktop's start rewrites its own files, in the churn rules) | none since 6af7035e: load resets the snapshot's running flags (.fsckme.flg, .XLOADED), so the restored first boot runs no e2fsck and makes no lost+found | about 25 min from bootstrap to verify |
-| 41 | Puppy Linux TrixiePup64 Wayland 2606 (puppy-bootstrap.sh, FrugalPup's frugal install: ESP + ext4 with a save folder, overlay root, PUPMODE 12, GRUB via shim; no encryption; rehearsed in QEMU 2026-12-11, [puppy.md](puppy.md)) | puppy-2606-20261212-132806 | 1.0G | none (busybox init, no timers) | ext4 UUID, FAT volume id, both PARTUUIDs and the disk GUID kept; the NVRAM entry "Puppy Linux - Grub2" remade and booted; the save folder's upper compared as / with Puppy's churn rules | 5 min |
-| 42 | MocaccinoOS 26.12 KDE (planned: mocaccino-bootstrap.sh, a replay of Calamares 3.4.2's encrypted install: 300M ESP, LUKS1 ext4 / with a 512M swap file, GRUB cryptodisk, non-systemd dracut; family A, attended; rehearsed in QEMU 2026-12-12 (PASS, Chopin, the fourth run), A100 run not done: bko-holt does not support `mocaccinoos` yet, [mocaccino.md](mocaccino.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 43 | ZimaOS 1.8.1 (planned: zimaos-bootstrap.sh, a replay of the vendor installer: 8 fixed partitions, squashfs A/B slots, GRUB + RAUC, `/etc` overlay, no encryption; QEMU rehearsal passed 2026-12-11 on chopin, all three boots: root's seeded SSH survived ZimaOS's services on both boots, slot A marked good offline; no A100 run yet, needs holt support (plan approved 2026-12-12, not started), [zimaos.md](zimaos.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 44 | OpenMandriva Lx ROME 26.09 (planned: openmandriva-bootstrap.sh, a replay of Calamares 3.4.3's encrypted install: 300M ESP, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, dracut; family A, attended; not rehearsed, needs holt support, [openmandriva.md](openmandriva.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 45 | SparkyLinux 8.4 Xfce (planned: sparky-bootstrap.sh, a replay of Calamares 3.3.14's encrypted install: 300M ESP, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, initramfs-tools; family A, attended; not rehearsed, needs holt support, [sparky.md](sparky.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 46 | Xubuntu 26.04.1 LTS (planned: xubuntu-bootstrap.sh, a replay of subiquity's encrypted LVM install: 1075M ESP, 2G ext4 /boot, LUKS -> ubuntu-vg -> ext4 / with /swap.img, shim + GRUB, dracut; family S; rehearsed in QEMU 2026-12-12 (PASS), A100 run not done, [xubuntu.md](xubuntu.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 47 | Lubuntu 26.04.1 LTS (planned: lubuntu-bootstrap.sh, a replay of Calamares 3.3.14's encrypted ext4 install: 300M ESP, 4G ext4 /boot, LUKS2 -> ext4 / with a 512M swap file, shim + GRUB, dracut; family S; QEMU rehearsal passed 2026-12-11, all four boots, UNLOCK=drive; no A100 run yet, [lubuntu.md](lubuntu.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 48 | Nobara 44 (planned: nobara-bootstrap.sh, a replay of Calamares's default encrypted install: 600M ESP, 2G ext4 /boot, LUKS2 -> LVM root, home, swap and a rollback reserve, ext4, shim + GRUB BLS, dracut; family S (bs1-luks takes rd.luks.options off GRUB's BLS command line); rehearsal PASS 2026-12-11 on Chopin, holt supports it (reviewed); HoltTest1 PASS 2026-12-13 (judge approved); the A100 run to come, [nobara.md](nobara.md)) | none yet | not estimated | to be found | to be found | not estimated |
-| 49 | KaOS 2026.11 (kaos-bootstrap.sh, a replay of Calamares's encrypted install plus `rd.luks.uuid=` in limine.conf, without which it never asks for the passphrase: 512M ESP at /boot, LUKS1 XFS /, no swap, Limine, dracut without systemd, dinit; family A, attended; Secure Boot off; QEMU rehearsal 8 and HoltTest1 kaos2 PASS; BackShot1 PASS on x13 (not the A100) 2026-12-13, [kaos.md](kaos.md)) | kaos-20261213-162117 (on Bigfoot's REST server, not mybig512) | 3.5G | none beyond the sleep setting | none: nothing unexpected in verify | not estimated |
-| 50 | pearOS NiceC0re 2026.11 (planned: pearos-bootstrap.sh, a replay of Calamares 3.4.2's "Erase disk" + "Encrypt system" install: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, no swap, GRUB cryptodisk, mkinitcpio encrypt with /crypto_keyfile.bin in FILES; family A, attended, as Manjaro's row 9; Secure Boot off; QEMU rehearsal passed 2026-12-12, all three boots, UNLOCK=attended; A100 run 2026-12-12: holt dropped the key file's keyslot on restore (crypttab says none), so the restored boot asked twice; fixed in bko-holt 8da7317e/4a57881c, and the second restore (arch-20261212-055715) asks only at GRUB; verify's only unexpected files are pearOS's own boot churn; [pearos.md](pearos.md)) | arch-20261212-055715 | not estimated | to be found | to be found | not estimated |
-| 51 | AlmaLinux 10.3 (alma-bootstrap.sh: Anaconda kexec'd from the rescue stick with a kickstart, autopart LVM encrypted: 600M ESP, 2G XFS /boot, LUKS2 -> LVM almalinux_thinkpad: XFS / and /home, swap; shim + GRUB, systemd dracut, SELinux enforcing; family S. QEMU rehearsal passed 2026-12-12 on czerny (run 6, after five fixes: docs/design/alma.md); bko-holt support 90f06230, branch os/alma) | almalinux-10.3-20261212-143523 | 4.5G | none beyond sleep | verify's unlock check (`UNLOCK=drive`), LUKS UUID kept; SELinux enforcing after the restore | 10 min (121,226 files backed up, 131,598 compared) |
-| 52 | Peppermint OS Devuan edition (excalibur; peppermint-bootstrap.sh, a replay of Calamares 3.3.14's encrypted install: 300M ESP at /boot/efi, LUKS1 ext4 / with /boot inside, no swap, GRUB_ENABLE_CRYPTODISK, shim + GRUB at the removable path only (EFI/BOOT, no NVRAM entry), /crypto_keyfile.bin in the initramfs; runit-init; family A, attended (GRUB asks); Secure Boot off. QEMU rehearsal passed 2026-12-12 (Clementi, run 5); HoltTest1 PASS on Cinqcent and Chopin, approved 2026-12-13; bko-holt support and bs1-manifest's runit-services rule on branch os/peppermint, [peppermint.md](peppermint.md)) | peppermint-20261213-035120 | 2.0G | none beyond sleep (no logind) | verify's unlock check (`UNLOCK=attended`), LUKS UUID kept; EFI/BOOT remade by grub-install --removable --no-nvram and checked to be the restored shim; runit-services' boot churn (sv.now/*/.meta/wtime, override-sysv.d/*.pkgrunit) expected | 9 min (174,559 files backed up, 184,465 compared; PASS 2026-12-13 on the A100) |
-| 53 | TUXEDO OS 24.04 (tuxedo-bootstrap.sh, a replay of the vendor's tux-install.sh encrypted whole-disk install: 2G ext3 /boot, 512M ESP, LUKS2 -> LVM system/root ext4, no swap, shim + GRUB in EFI/tuxedo plus an iPXE WebFAI entry, initramfs-tools; family D; Secure Boot off; QEMU rehearsal PASS 2026-12-11 on Copland, HoltTest1 tux1 PASS on Cinqcent, approved 2026-12-13; BackShot1 PASS on g3 (not the A100) 2026-12-13; bko-holt support on branch os/tuxedo, [tuxedo.md](tuxedo.md)) | tuxedo-24.04-20261213-191827 (on Bigfoot's REST server, not mybig512) | 4.2G | tuxedo-tomte.timer (run its service once before adopt) | verify's unlock check (`UNLOCK=drive`) | not estimated |
+### Old runs and their unlock: the drive relabelled `mybig512`
 
-Each L is the newest run of its stack whose own restore passed, by the
-drive's `runs/` as listed read-only on 2026-11-24. The machine is the disk
-serial in the run's `layout.json`: X13 214532A60C34, A100 S7XMNF0Y787118.
-Rounds are as the run's note gives them, or, marked est., the restore's
-start to verify's end on the drive plus 3 min for `to-stick`.
+The old LUKS runs unlock from a drive labelled `mybig512` (crypttab's
+`/backshot1/keys/disk-passphrase:LABEL=mybig512`, and the same in every
+family's own form). A restore must keep that exactly, so A's restored boot
+looks for that label. Every family's initramfs carries ext4 whatever the
+drive's file system was (bs1-luks `LUKS_MODULES`), and the testbed's drive is
+ext4. So for a row whose `unlock` is `mybig512-label`, the lane **relabels its
+own drive `mybig512` for the row** (`backshot1 drive-label mybig512`): the
+ext4 label, the drive's `bs1.conf` `BACKUP_LABEL`, and its
+`keys/disk-passphrase` swapped for mybig512's own (the old one kept beside
+it), and runs the row's steps with a derived conf whose `BACKUP_LABEL` is
+`mybig512`. The restored system unlocks itself as it did on mybig512, so A is
+hands-free, and B's phase 1 in that boot backs up a system still adopted to
+`mybig512`, whose restore unlocks the same way. The next row that wants the
+drive's own label gets it back (`drive-label own`), and each lane ends on its
+own label. Nothing about the restored system changes: no re-adopt (the draft's
+rule), no edit of what load writes.
 
-| Run | Machine | Last restore |
+Per row, rows.json's `unlock` says which way:
+
+- `mybig512-label`: an old run whose `unlock.txt` says `drive` (families B, D,
+  E, G, N, P, S, Z): relabel, hands-free. A failure to unlock at A's first boot
+  parks the row (wait-host gives up); the fixer then decides between a fix and
+  "typed once" (the row's `unlock` becomes `attended`, by the session's edit of
+  rows.json and a requeue).
+- `attended`: typed at the restored boot (family A, the ZFS keystore). The label
+  doesn't matter; it stays the testbed's own. Ubuntu 26.10's row adopts after A
+  (Q8), so its B is hands-free on the testbed's own label.
+- `drive`: a run or install adopted to this testbed's own drive (KaOS has
+  none, TUXEDO on g3 does, every bootstrap after its adopt).
+- `none`: no LUKS.
+
+Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
+can't read ext4 the prompt shows and the row parks (rows.json's note).
+
+### Holds, tools, hosts
+
+- **The holds last for the boot** (the draft's): `bs1-hold on` right after
+  wait-host, before verify, so B's phase 1 in that boot is held too. A sleep
+  inhibitor, the sleep targets runtime-masked, and the distros' update
+  timers and services stopped and runtime-masked; all in `/run`, undone by a
+  reboot. It never touches bs1-common's `UPDATERS`, `SNAPSHOTTERS`,
+  `UPDATER_DAEMONS` or `SYSUPDATE_MASK`, which bs1-backup and bs1-verify
+  stop and judge themselves. Nothing on non-systemd systems.
+- **One build of each tool for every lane:** bko-holt as HoltTest2 builds
+  main's head (static-pie, `T2_HOST_ROOT/holt-bin/CODE/bko-holt`) and the
+  promoted rustic-bko (`~/backotter-work/bko-bin/linux/rustic-bko`,
+  0.12.0+backotter.8 on 2026-12-14), copied into the run's `tools/` with
+  their sha256 and staged on all three drives at each lane's start. Nothing
+  is promoted. The holt-bin build promoted on 2026-12-12 predates TUXEDO's,
+  KaOS's and Peppermint's support in main, so it won't do.
+- **No OS updates and no re-adopt** of a library run (Q8's adopt aside); a
+  bootstrap row is adopted once, as its own procedure says.
+- **Host names.** Every old run comes up as `thinkpad`, on the X13 and the
+  A100 at the same time, so mDNS can't tell them apart (avahi makes one
+  `thinkpad-2.local`), and EasyOS and Puppy have no mDNS at all. So
+  backshot1's `find_host` falls back to the testbed's MACs (as `find-rescue`
+  does) whenever no name has the testbed's disk. The disk serial still
+  decides which machine it is.
+- **The REST store** gets one repository per B and R run on top of the
+  imported ones; nothing deletes any (README, "The server on Bigfoot").
+
+## rows.json
+
+`testvm/realworld/backshot1/bs1-all/rows.json`, the queue; the driver reads
+it at `start` and keeps a copy in the run's directory. Top level:
+`{"schema": 1, "updated": DATE, "about": TEXT, "lanes": {LANE: {"conf":
+NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
+
+| Field | Type | Meaning |
 |---|---|---|
-| ubuntu-24.04-20261116-133442 | X13 | PASS 2026-11-16, 5 min round |
-| fedora-44-20261116-141133 | X13 | PASS 2026-11-16, 7 min |
-| debian-13-20261116-151543 | X13 | PASS 2026-11-16, 8 min, unattended |
-| cachyos-20261116-163026 | X13 | PASS 2026-11-16, 9 min |
-| zorin-18-20261116-181641 | X13 | FAIL on var/lock only, re-verify PASS after f49da8b; about 10 min round (its note; the 2026-11-17 cut used 8 min, est.) |
-| alpine-3.24.4-20261116-192831 | X13 | PASS 2026-11-16, 4 min, after fe9ef31 |
-| nixos-26.05-20261116-210139 | X13 | PASS 2026-11-16, 10 min, hands-free cycle |
-| ubuntu-26.10-20261119-061810 | A100 | accepted as PASS 2026-11-19 (RESULT `FAIL: 1 checks`, the stale zfs-list.cache), 9 min est., attended |
-| manjaro-20261120-184937 | A100 | PASS 2026-11-20, attended (the prompt waited hours; 8 min est. without it) |
-| alpine-3.24.4-20261121-150839 | A100 | PASS 2026-11-21, attended, 5 min est. |
-| aeon-20261121-20261123-134515 | A100 | PASS 2026-11-23, 7 min est. |
-| bazzite-44-20261117-175231 | A100 | PASS 2026-11-17, about 20 min with both check-boots, est. |
-| debian-13-20261119-182843 (Proxmox) | A100 | PASS 2026-11-19, 5 min |
-| void-20261119-133257 (ZBM) | A100 | PASS 2026-11-19, 7 min |
-| devuan-6-20261118-134117 | A100 | PASS 2026-11-18, 5 min est. |
-| kali-2026.3-20261121-132446 | A100 | PASS 2026-11-21, 13 min est. |
-| opensuse-tumbleweed-20261119-20261121-184252 | A100 | PASS 2026-11-21, 7 min |
-| aerynos-2026.11-20261118-165316 | A100 | PASS 2026-11-18, 12 min est., hands-free cycle |
-| arch-20261118-180236 | A100 | PASS 2026-11-18, 8 min |
-| endeavouros-20261120-175324 | A100 | PASS 2026-11-20, 6 min est. |
-| fedora-45-20261120-053419 | A100 | accepted as PASS 2026-11-20 after 9baca61's re-compare (RESULT `FAIL: 1 checks`), 7 min est. |
-| elementary-8-20261118-082412 | A100 | PASS 2026-11-18, 7 min |
-| pop-24.04-20261120-021008 | A100 | accepted as PASS 2026-11-20 after db0873c's re-compare (RESULT `FAIL: 1 checks`), 7 min est. |
-| linuxmint-22.3-20261120-082449 | A100 | PASS 2026-11-20, 8 min est. |
-| debian-13-20261121-065025 (MX) | A100 | PASS 2026-11-21 on re-verify after 1085514, 6 min est. |
-| artix-20261123-105657 (dinit) | A100 | PASS 2026-11-23, 5 min est. |
-| artix-20261118-105750 (OpenRC) | A100 | PASS 2026-11-18, re-verify, 6 min est. |
-| rocky-10.3-20261119-202952 | A100 | PASS 2026-11-19, 4 min |
-| opensuse-leap-16.1-20261120-031028 | A100 | PASS 2026-11-20 (second restore, after d18b1e8), 7 min |
-| garuda-20261118-095037 | A100 | PASS 2026-11-18, 7 min |
-| opensuse-tumbleweed-20261116-20261118-023201 | A100 | PASS 2026-11-18, 7 min |
-| nixos-26.05-20261118-032308 | A100 | PASS 2026-11-18, 12 min (329e128) |
-| solus-4.9-20261117-202222 | A100 | PASS 2026-11-17 on re-verify after f7beb3b, 8 min est. |
-| manjaro-20261120-170005 | A100 | PASS 2026-11-20, 7 min est. |
-| slackware-16.0-20261123-042127 | A100 | PASS 2026-11-23 on re-verify after b7cf1d8, 11 min est. |
-| chimera-20261118-040321 | A100 | PASS 2026-11-18, 5 min est. |
-| neon-24.04-20261117-193337 | A100 | PASS 2026-11-17, 6 min est. |
-| mageia-10-20261201-102000 | A100 | PASS 2026-12-01 on re-verify after 0a4c39b4, 184,092 files, 7 min est. (RESULT not read); its plain reboot is unconfirmed |
-| ubuntu-26.04-20261210-052804 (Kubuntu) | A100 | PASS 2026-12-10, 6 min hands-free cycle, UNLOCK=drive before and after, LUKS UUID kept, 248,544 files compared, 0 unexpected; rustic-bko 0.12.0+backotter.7, bko-holt 744132fc… (cinqcent img-pin of 2026-12-09) |
-| puppy-2606-20261212-132806 | A100 | PASS 2026-12-12 on re-verify after 1d273590 (the first verify's only unexpected difference was bko-holt's own load.log, rewritten because this backup came from an earlier restore), 4 min hands-free cycle driven from Bigfoot (linux-og), 1,813 files compared, 0 unexpected; UUIDs, PARTUUIDs and disk GUID kept, Boot "Puppy Linux - Grub2" remade and booted; rustic-bko 0.12.0+backotter.8, bko-holt 0.2.6 f416d286… (built on chopin from c07c6f83). An earlier run the same day (puppy-2606-20261212-123716) restored correctly but is not counted: its verify was disturbed by a manual edit of the live save layer |
-| puppy-2606-20261212-185410 | A100 | PASS 2026-12-12, overlay-metadata round on a fresh bootstrap: 3 min hands-free cycle from Bigfoot, 1,824 files compared, 0 unexpected. Before phase 1 the live Puppy got, through the merged `/` only, 6 whiteouts (5 sfs man pages and a whole sfs directory), an opaque replacement of an sfs directory, a copy-up with a changed owner (`trusted.overlay.origin`), and a tree with setuid/setgid/sticky modes, odd owners, a hard link, symlinks, a FIFO, a mode-0 file and a `user.*` xattr; a reboot kept them. A direct listing of the save folder's upper before and after (type, mode, owner, rdev, link target, every xattr) matched outside a boot's own churn (udev's `run/udev`, logs, caches); the 195 `trusted.overlay.*` xattrs all kept, the merged `/` still hides the deleted files and the opaque directory's sfs contents. Same binaries as row 41 |
-| almalinux-10.3-20261212-143523 | A100 | PASS 2026-12-12, 5 min hands-free cycle, UNLOCK=drive before and after, LUKS UUID kept, 131,598 files compared, 0 unexpected; the install's first try was rebooted by hand mid-install (the text installer looked frozen), the second ran through; rustic-bko 0.12.0+backotter.7, bko-holt c7e05b41… (90f06230) |
+| `id` | string, unique | `lib-*` or `bs-*`; the name `requeue`, `park` and the journal use |
+| `os`, `stack` | string | what it is |
+| `kind` | `library` \| `bootstrap` | |
+| `run` | string (library) | the full run name |
+| `bootstrap` | object (bootstrap) | `script` (in `testvm/realworld/`), `args` (list; placeholders `{SERIAL}`, `{KEYS}`, `{HOST}`, `{DIR}`, `{INPUT:NAME}`), `inputs` (list of `{"name", "dirs": [absolute dirs on farm hosts]}`), `with` (repo paths copied beside the script), `ok` (the last line a good run prints), `limit_min` |
+| `origin_serial` | string or null | the disk the run was taken on (library) |
+| `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
+| `attended` | bool | a person types a passphrase at some boot of the row |
+| `unlock` | `none` \| `drive` \| `attended` \| `mybig512-label` | above |
+| `prompts` | int | passphrase prompts per typed boot (attended rows) |
+| `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
+| `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot |
+| `halves` | list | library `["A","B"]`; bootstrap `["I","R"]` or `["I","R","B"]` |
+| `import` | `copy` \| `none` (library) | copy: bs1-import-library brings it to the store; none: on the store already, record by `save-run` from the testbed's drive |
+| `extra_checks` | list of ids | `xcheck` ids, below |
+| `known_diffs` | `{HALF: [paths]}` | verify differences accepted before (Ubuntu 26.10's stale cache): a verify FAIL there is WAIT-USER, not PARKED |
+| `adopt_before_b` | bool | Q8: adopt and restart between A and B |
+| `table_row` | int | the old table's row |
+| `est_min` | int | est.; basis in `notes` |
+| `waiting` | string | set aside, and why: the driver skips the row |
+| `notes` | string | |
 
-The binaries, by each run's `run.log` (rows 1-37, read 2026-11-24; row
-38's isn't read yet): every run on the drive logged
-rustic-bko f41a91c7… (0.11.4+backotter.16), the staged one. bko-holt's
-sha256 differs by run. The staged one, 86152cb6… (2026-11-23 11:56,
-Artix's 5e4ee13 build, `--version` still 0.2.6), made only the Aeon and
-Artix dinit L's. The L's of 2026-11-16 to 18 logged 3aeccd87…; the others
-745ad9f3…, 19663774…, 20513fee…, f6ce4069… or f90ca6e5… (Slackware's
--current build). So for 35 of rows 1-37, A is today's bko-holt loading an
-older build's dump.
+**Classifying the 33 bootstraps.** A bootstrap row runs when the driver can do
+it end to end from the stick, a person typing a passphrase at a boot being the
+one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
+farm doesn't have, support that isn't on main, or hardware only another
+testbed has sets it aside with `waiting`:
 
-**Excluded runs on the drive.** They stay where they are (nothing on the
-drive is deleted without asking you), but no step names them:
-- alpine-3.24.4-20261116-192621: its baseline was taken before adopt
-  installed efibootmgr; never restored.
-- nixos-26.05-20261116-200906: attended LUKS, before family N.
-- nixos-26.05-20261116-205909: an accidental duplicate; never restored.
-- aeon-20261121-20261123-131915: FAIL on the `btrfs.compression` xattrs
-  before a013b7a; 134515 replaces it.
-- aerynos-2026.11-20261118-145340 and -160035: attended (family A), before
-  family B; 165316 replaces them.
-- artix-20261102-20261123-092557: an X13 GRUB-cryptodisk install, abandoned,
-  restored but never verified.
-- artix-20261123-102328: FAIL (1 check) before 5e4ee13; 105657 replaces it.
-- endeavouros-20261120-174923: taken in a typed boot; never restored.
-- fedora-45-20261120-052523: superseded by 053419 the same morning; never
-  restored.
-- manjaro-20261120-182253: the LUKS1 install before 490571c; never restored.
-- ubuntu-26.10-20261118-201455 and -202606: an unencrypted ZFS install of
-  the evening before (unlock none); never restored.
-- ubuntu-26.10-20261119-050205: FAIL (1 check) before f976a09/dc159d1;
-  061810 replaces it.
-- biglinux-20261117-145933 and vanilla-3.0-20261117-132713: passing X13
-  backups, waiting on Q6 (Dropped rows).
+- 9 are covered by a library row (no reinstall): gentoo (two runs), guix,
+  kaos, mageia, neon, pika, slackware, tuxedo, void-zbm.
+- 10 are bootstrap rows: alma, anduinos, easyos, kubuntu, nobara, pclinuxos,
+  pearos, peppermint, puppy, ultramarine. Six of them have a passing library
+  run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
+  mybig512 alone: they are newer than the 2026-12-06 copy. If that later
+  part of mybig512 is copied too, each can become a library row (Open
+  points).
+- 14 wait: deepin, linuxlite, lubuntu, mocaccino, openmandriva,
+  parrot, q4os, sparky, xubuntu and zimaos have their support on an OS
+  branch not merged into main; centos (it passed on g3 on 2026-12-14, driven
+  by hand) has an installer started by kexec, which the `bootstrap` step
+  can't follow; rhel needs bko-holt support, a rehearsal and
+  the user's DVD; steamos's first boot (the OOBE) and update step need a
+  person; **FreeBSD is out**: the a100-bsd lane has its own stick, UFS drive
+  and driver path, not trivially in.
 
-**Timings.** A is one cycle round, as in the list above. B is the
-preflight, phase 1 (est. about one round) and one round, so about twice A,
-plus 2 min. Each round also runs `plan`, one more `check --read-data` of
-the backup, about 1 min at these sizes (est.; Q3). So a round of R min gives
-A about R+1 and B about 2R+3; the table rounds A+B to the nearest 5 min (as
-rows 3 and 7 always did). Typing waits for the attended rows aren't machine
-time and aren't counted.
+Each waiting row names a lane for when it joins.
 
-Total about 17 h of machine time (est.), not counting fixes: 3 h 11
-min for rows 1-7 and 13 h 50 min for rows 8-38. Without the X13 rows (Q6),
-about 13 h 50 min.
+**Extra-check ids** (`backshot1 xcheck`, run on the restored system after
+verify; verify's own checks, the unlock check among them, aren't repeated):
 
-**Dropped rows: to return when reinstalled and BackShot1 passes again.**
-Each joins the table, with its stack, holds and extra checks from its
-BackShot1 notes or the 2026-11-13 draft (git history of this file, 08f427f
-and earlier), once a fresh install of it passes BackShot1 on the Thinkpad
-(the A100) with its backup on mybig512. Still waiting on 2026-11-24:
-- no backup on the drive (their passes were on the X13, before the
-  2026-11-16 wipe): Gentoo (OpenRC, LVM; gentoo-2.18-20261112-185749),
-  PikaOS 4 (rEFInd, booster; pika-4-20261114-134728), AnduinOS 2.0.5
-  (anduinos-2.0.5-20261114-153639), Guix 1.5.0 (guix-20261114-114854),
-  Debian 12 (LUKS2 + LVM, XFS; debian-12-20261110-141705), CachyOS's LUKS
-  btrfs install (cachyos-20261113-223735), Void musl on plain btrfs with GRUB
-  (void-20261113-152153), Chimera on ZFS (chimera-20261112-092235; its ext4
-  install is row 36), Debian 13 on plain LVM (debian-13-20261110-055903);
-- a passing backup on the drive, but made on the X13, so they join only if
-  Q6 accepts X13 backups: BigLinux (biglinux-20261117-145933, 4.2G, btrfs @
-  and @home, no LUKS, unattended) and Vanilla OS 3
-  (vanilla-3.0-20261117-132713, 5.1G, ABRoot on LVM thin, LUKS /var asked by
-  ABRoot's own init hook, family A, attended; its other-root boot needs the
-  console, and by Decision 4's rule would not be booted);
-- the old table's Ubuntu 26.10, Manjaro, EndeavourOS, Tumbleweed, Bazzite,
-  Alpine, NixOS (btrfs, 7 subvols), Fedora 44 and Debian 13 rows are replaced
-  by the installs above;
-- possible second runs, not yet installed: Proxmox on btrfs (its tech
-  preview), Aeon in TPM mode (a restored disk needs the recovery key).
+| id | Passes when |
+|---|---|
+| `luks-uuid` | every LUKS device of `layout.json` has its UUID and LUKS version |
+| `zpool` | `zpool status -x` healthy; pool names as `layout.json`'s (not `rpool_bko`) |
+| `zfs-keystore` | the keystore zvol and the encryption root as the baseline's |
+| `selinux` | Enforcing where the baseline was, and no AVC denial this boot |
+| `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
+| `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
+| `check-boot` | `bs1-verify --boot RUN` passes (ostree's default deployment, ABRoot's root) |
+| `deployments` | `rpm-ostree status` lists the baseline's deployments |
+| `pve` | `proxmox-boot-tool status` lists the ESP; pve-cluster and pveproxy active; `/etc/pve` mounted; root's `authorized_keys` link resolves |
+| `zbm-bes` | both boot environments there; `/etc/hostid` the baseline's |
+| `snapper` | `snapper list` the baseline's |
+| `subvols` | the btrfs subvolumes of `layout.json` all present |
+| `default-subvol` | btrfs's default subvolume the baseline's |
+| `boot-entries-initrd` | every loader entry's initrd is on the ESP |
+| `ukis` | each UKI on the ESP has its loader entry |
+| `nixos-gen` | every `nixos-generation-N.conf` entry finds its kernel and initrd (Decision 4) |
+| `efibootmgr` | `efibootmgr` is installed |
+| `nvram-entry=LABEL` | an NVRAM entry LABEL exists |
+| `recovery` | Pop's `/recovery` mounted and its loader entry there |
+| `ro-root` | `/` is read-only (Aeon) |
+| `raw-volume` | each raw volume of `layout.json` restored (its SHA-256 file matches) |
 
 ## Order
 
-The front-loading rule (2026-11-13: what needs a typed passphrase or a
-console visit goes first) applies again: three rows are attended. The run is
-about 17 h of machine time (est.), so it spans sittings: the
-attended block while you're there, then the driver goes on unattended and
-stops at the first FAIL (Fix policy).
+Within a lane, rows.json's order. Each lane puts its attended rows first, so
+the typing happens at the start, on three machines at once; then the biggest
+layouts, then the rest; and ends on a row that needs nobody.
 
-1. **The attended block first, about 1 h 20 min (est.) plus the typing:**
-   Ubuntu 26.10 (row 8, the biggest attended layout: ZFS, keystore), then
-   Manjaro's GRUB cryptodisk (row 9), then Alpine's LUKS (row 10). Each
-   needs you at A's restored boot and again at B's: 2 prompts on Ubuntu (1
-   if Q8 makes its B hands-free), 4 on Manjaro (GRUB's, then openswap's), 2
-   on Alpine. `cycle` refuses attended runs, so the driver runs their steps
-   one by one and pushes NEED-PASSPHRASE when the restored system hasn't
-   answered a minute or two after its reboot (README, "Attended runs go
-   first"). The block ends on Alpine's B; the next row starts from that
-   running system and needs nobody, so you can leave after Alpine's last
-   prompt.
-2. **The canary for the hands-free path: Aeon (row 11).** Its L is the newer of
-   the two backups made by the staged bko-holt (Artix dinit's, row 26, is
-   the other), so A is today's tools on today's
-   backup, the first `cycle --hold --load-wipes`, and the driver end to end.
-3. **Then the biggest layouts, while the fixes are cheap:** Bazzite (ostree),
-   Proxmox (ZFS), Void ZBM (encrypted ZFS), CachyOS (row 3, ZFS), Debian 13
-   (row 2, LVM on LUKS), Devuan (LVM on LUKS, btrfs + XFS), Kali (LVM on
-   LUKS, three filesystems), Tumbleweed's LUKS + LVM + btrfs (row 17).
-4. **Then the other LUKS rows:** AerynOS, Arch, EndeavourOS, Fedora 45,
-   elementary, Pop!_OS, Mint, MX, Artix dinit, Artix OpenRC, NixOS LUKS
-   (row 1).
-5. **Then the rest:** Rocky, Leap 16, Garuda, Tumbleweed XFS, Fedora 44,
-   Ubuntu 24.04, Zorin, NixOS F2FS, Solus, Manjaro F2FS, Slackware, Chimera,
-   KDE neon, Mageia, and Alpine ext4 (row 7) last, which stays on the laptop (Q5).
-6. Consecutive A's wipe different stacks: ZFS under LVM on LUKS, LUKS under
-   ZFS, btrfs under F2FS, and so on. That is extra coverage of the script's
-   own wipe. If Q6 drops the X13 rows, steps 3-5 go on without them.
+- **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
+  hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
+  Alpine LUKS (one each); then Aeon, the canary (the newest L, the first
+  `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
+  systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
+  restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
+  Artix OpenRC); the plain ones; Gentoo OpenRC btrfs last. Guix LUKS goes
+  right after Alpine, before Aeon (user, 2026-12-14: front-load whatever may
+  need a person), as its GRUB may ask for the passphrase (rows.json).
+- **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
+  same), Kubuntu (typed at its first boot only), pearOS (typed at every
+  boot); then NixOS LUKS, Debian 13, CachyOS ZFS, Fedora 44, Ubuntu 24.04,
+  Zorin, BigLinux; Alpine ext4 last.
+- **g3:** AlmaLinux, Ultramarine, Nobara (each typed at its first boot
+  only), Peppermint (every boot); then TUXEDO (its own run, drive unlock),
+  AnduinOS, PCLinuxOS, EasyOS, Puppy.
 
-## Tooling to build first (about 3-4 h, est.)
+The person's part of each lane is over once its last attended row has passed
+its last typed boot: x13's and g3's take longer, since a bootstrap's first
+boot comes after an install of about 20 min (est.).
 
-Builds and rehearsals go to Chopin, Cinqcent, Cage or Copland through
-`testvm/pick-host`. No binary is built: today's are on the drive.
+## Tooling to build
 
-0. **Read-only checks first,** each from the session:
-   - What the laptop runs (on 2026-11-24: Aeon, row 11's L restored, with
-     mybig512 at `/run/bs1-backup`), and that no other session is using it
-     or mybig512.
-   - `backshot1 list`: the 38 L's are present with `PHASE1_OK`, and the
-     drive's free space, recorded (289G free on 2026-11-24).
-   - Each L's `baseline/unlock.txt` (`attended` for rows 8-10, `drive` for
-     the other LUKS rows, `none` for the rest; read 2026-11-24) and its
-     layout's firmware mode, `uefi`: what `cycle` refuses otherwise.
-   - For the X13 rows (Q6), `backshot1 plan L` from the rescue (plan only,
-     nothing written) shows whether load maps the X13's disk onto the
-     A100's.
-   - The staged binaries: `--version` (0.2.6, 0.11.4+backotter.16) and
-     sha256 (86152cb6…, f41a91c7…), against each L's `run.log` and Chopin's
-     holt-bin.
-   - The firmware's boot entries, counted (Risks).
-   - The hands-free set-up (README, "The hands-free cycle"): the stick in a
-     laptop port, `BootMode` `Diagnostics`.
-   - The stick's `/cdrom/.disk/backotter.json`, recorded.
-   - `keys/disk-passphrase` is non-empty with no trailing newline (Debian
-     13's and NixOS's fallback).
-   - On each distro, at its first boot, the active timers (`systemctl
-     list-timers`), for the holds.
-1. **The `--erase` path.** b3af94d (`--erase` on a disk whose table already
-   matches) and d965dc5 (table-less disks) record no review in git. If Q2 is
-   yes, B relies on them alone, so they get one High review at the staged
-   version, and the holt suite runs once in a warm dir. Fix what the review
-   finds, as usual.
-2. **The binaries:** none to build. A fix to either tool is rebuilt the way
-   the staged one was (bko-holt static-pie into Chopin's holt-bin) and
-   restaged (Fix policy).
-3. **`bs1-hold on|off|status`** (on the drive): the runtime holds above. It
-   does nothing on non-systemd systems (Alpine, Devuan, MX, Void, Artix,
-   Chimera, Slackware), which have no automatic updates here. `backshot1 stage`'s file list gains it.
-4. **`backshot1 find-host`** finds the installed system by MAC, as
-   `find-rescue` does, for when mDNS fails. **`backshot1 nixos-gen N`** does
-   the generation listing, the closure check and, if Q4 says so, the
-   generation boot.
-5. **`bs1-restore --load-wipes`** (if Q2 is yes), B only:
-   - The script's own `vgchange -an`, `mdadm --stop`, `zpool export`, its
-     "still active" check and `wipefs` are skipped, so `bko-holt load
-     --erase` releases any holders (Rocky's VG at most), zeroes the ends
-     and writes the table itself.
-   - The serial, plan, other-disks and nothing-mounted guards stay.
-   - It fails unless plan.txt says the partition stage runs, and if the
-     partition, format or restore stage reports "done already".
-   - In every mode, bs1-restore also logs `rustic-bko --version` and both
-     binaries' sha256, as bs1-backup does (today it logs only `bko-holt
-     --version`), so A's logs carry them too.
-6. **`backshot1 cycle` gains `--hold` and `--load-wipes`** (if Q3 is yes):
-   `--hold` runs `bs1-hold on` between `wait-host` and `verify`;
-   `--load-wipes` passes through to `plan` and `phase2`.
-7. **`bs1-all QUEUE [--only D] [--from STEP] [--dry-run]`**, the driver on
-   the Mac:
-   - Per row: A's cycle, the extra checks for A, preflight, phase 1, B's
-     cycle, the extra checks for B. For an attended row (8-10), which
-     `cycle` refuses, the same steps one by one (`to-stick`, `plan`,
-     `phase2`, `reboot`, `wait-host`, `bs1-hold on`, `verify`), with a
-     NEED-PASSPHRASE push a minute or two after each reboot into the
-     restored system, and `wait-host` waiting for you rather than failing at
-     10 min. If Q8 is yes, Ubuntu 26.10's row runs `backshot1 adopt` and a
-     drive-unlocked reboot between A and B's phase 1.
-   - It keeps per-step state in `$BS1_STATE/bs1all/`, a fixed directory
-     rather than the default `$TMPDIR`, so it can resume. It writes a
-     journal: `STEP OK`, `FAIL`, `WAIT-USER`, `NEED-PASSPHRASE`, `ALL-DONE`.
-   - It stops at the first FAIL.
-   - It runs under `caffeinate -dims`, and the session holds the Mac awake.
-   - The session's Monitor watches the journal and sends the push
-     notifications.
-   - Before each phase 1, it checks for at least 80 GB free on the drive and
-     for `efibootmgr` (`to-stick` needs it on every UEFI system).
-   - Timeouts: `cycle`'s own (`to-stick` 7 min, `wait-host` 10 min, the
-     stick silent 10 min), with `BS1_RESTORE_LIMIT=60` (the longest round on
-     2026-11-16 to 23 was about 20 min, Bazzite's). A system that isn't
-     back fails `wait-host` at 10 min, which fails the cycle: a FAIL and a
-     push. For a `drive` system that most likely means the prompt (the
-     drive's key failed).
-   - The firmware's boot entries: `cycle` compares each round only with its
-     own round 1, so with one round per cycle its safety net never fires. The
-     driver counts them after every cycle and stops once there are more than
-     8 above item 0's count.
-   - A WAIT-USER step (none planned since Decision 4; Q6's plan check, if it
-     needs your answer) waits until the session writes a `continue` file
-     after you answer in chat.
-8. **Rehearsals,** in parallel:
-   - `bs1-qemu.py` gains a `--load-wipes` pass-through. It restores onto the
-     guest's own disk, which is exactly B's case. It runs on:
-     - `alpine324` (smoke);
-     - `nixos2605`;
-     - `ubuntu26-luks` (LVM on LUKS recreated over itself, with nothing to
-       release, as on Debian 13; there is still no Debian initramfs-tools
-       LUKS guest, README "Rehearsal");
-     - `cachyos-zfs` (a ZFS root recreated over its own pool, none
-       imported).
-   - The bs2 leftovers set, strict (`bs2-host leftovers --run
-     lo-load-wipes`). Its L3 was refused before, which is the held-VG case.
-   - `bs1-all --dry-run`.
-   - One High review covers items 3 to 7, with `--load-wipes` read first.
+Five pieces, each by a High-effort engineer, in parallel; then one High
+review of all five (restore-output paths first: `--load-wipes`). The file sets
+are disjoint. README edits belong to none of them: a docs step after the
+review writes them (the new steps, the hold, the relabel, the driver).
 
-After that, `backshot1 stage TOOLS_DIR` runs once, from the running system,
-so the drive's scripts are main's. TOOLS_DIR is a directory on the Mac
-holding copies of the drive's own `backshot1/bin/bko-holt` and `rustic-bko`,
-fetched first with `scp`, so the staged sha256s don't change.
+| Piece | Owns (and nothing else) |
+|---|---|
+| a. bs1-hold | `testvm/realworld/backshot1/bs1-hold` (new), `testvm/test2/tests/test_bs1_hold.py` (new) |
+| b. backshot1 steps | `testvm/realworld/backshot1/backshot1`, `testvm/realworld/backshot1/bs1-xcheck` (new), `testvm/test2/tests/test_bs1_steps.py` (new) |
+| c. bs1-restore | `testvm/realworld/backshot1/bs1-restore`, `testvm/realworld/backshot1/bs1-qemu.py` (a `--load-wipes` pass-through to bs1-restore, for the rehearsals), `testvm/test2/tests/test_bs1_load_wipes.py` (new) |
+| d. bs1-all | `testvm/realworld/backshot1/bs1-all/bs1-all` (new), `testvm/test2/tests/test_bs1_all.py` (new) |
+| e. bs1-import-library | `testvm/realworld/backshot1/bs1-all/bs1-import-library` (new), `testvm/realworld/backshot1/bs1-all/rest-upload` (new), `testvm/test2/tests/test_bs1_import_library.py` (new) |
+
+rows.json is this spec's; d validates it but doesn't edit it. Pieces a and b
+meet at one point: b's `stage` lists `bs1-hold` and `bs1-xcheck`, and b's
+`hold` step runs `bs1-hold` (a's contract). Pieces b and c meet at
+`--load-wipes` (b passes it through; c gives it meaning). d calls only b's CLI;
+e is alone. Scripts the controller runs work on Linux (Bigfoot) and under
+macOS bash 3.2 and BSD userland (`backshot1` stays bash and keeps its 3.2
+care, 05d788fd); Python is python3 stdlib only. Scripts on the testbeds are POSIX sh or bash as the file already
+is.
+
+Then, in order:
+
+0. **Read-only checks and the tools** (the session, no wipe):
+   - each lane: `backshot1 --on LANE where`, `drive-info`, `entries` (the
+     baseline count), `list` (KaOS's run on the x13's drive, TUXEDO's on
+     g3's);
+   - the tools: HoltTest2's static build of main's head and the promoted
+     rustic-bko, into `~/backotter-work/bs1all/tools-STAMP/` with
+     `SHA256SUMS` (`bs1-all start --tools DIR` takes it);
+   - `~/.ssh/backshot1/rest-password` on the controller (Bigfoot);
+   - `bs1-import-library --dry-run`, then the import itself (piece e);
+   - `bs1-all check`, then `bs1-all dry-run`.
+1. **The `--erase` path review** (the draft's item 1): b3af94d and d965dc5
+   at today's bko-holt, one High review, the holt suite once in a warm dir.
+2. **Rehearsals** (pick-host, in parallel): `bs1-qemu.py --load-wipes`
+   (piece c) on `alpine324`,
+   `nixos2605`, `ubuntu26-luks`, `cachyos-zfs`; the bs2 leftovers set
+   strict (`bs2-host leftovers --run lo-load-wipes`); `bs1-all` against
+   the fake backshot1 of its tests.
+3. **The run:** `bs1-all start`, the session's Monitor on the journal.
+
+## Interface contracts
+
+Exit codes: 0 success; 1 failure (the step's `die`); 2 usage; others as named.
+Every step prints the testbed and serial first, as today, and takes the
+testbed's lock unless named read-only.
+
+### a. `bs1-hold on|off|status` (piece a)
+
+- On the drive as `backshot1/bs1-hold`, `#!/bin/sh`, POSIX (dash, busybox
+  ash), as root on the installed system. No argument but the word; nothing
+  read from the drive.
+- **No systemd** (PID 1 isn't systemd, by its name, or its executable's when
+  started as init; never `/run/systemd/system`, which KaOS's dinit makes;
+  2026-12-14): every word prints `HOLD=none` and exits 0.
+- **`on`:** in order, each step only if not done already (idempotent):
+  1. a transient unit `bs1-hold-inhibit.service` running `systemd-inhibit
+     --what=sleep:idle:handle-lid-switch --who=BackShot1 --why=BackShot1All
+     --mode=block sleep infinity` (`systemd-run --unit=bs1-hold-inhibit
+     --collect`);
+  2. `systemctl mask --runtime` of `sleep.target suspend.target
+     hibernate.target hybrid-sleep.target suspend-then-hibernate.target`;
+  3. for each unit of `HOLD_UNITS` that is loaded (LoadState not
+     `not-found`) and not masked already: stop it if running (ActiveState
+     `active`, `reloading` or `refreshing`, or `activating` in SubState
+     `auto-restart`), then `mask --runtime`. One `activating` or
+     `deactivating` (a oneshot updater at work: `systemctl is-active` calls
+     it not active) is waited for, never stopped, since a TERM in mid-dpkg or
+     mid-rpm leaves the system half upgraded: up to `BS1_HOLD_WAIT` seconds
+     (1800) each, then masked all the same and a failure (exit 1). A timer's
+     own job that the list doesn't name (its `Triggers`, e.g.
+     `dnf-automatic.service`) is waited for the same way once the timer is
+     masked. `HOLD_UNITS`: `apt-daily.timer apt-daily.service
+     apt-daily-upgrade.timer apt-daily-upgrade.service
+     unattended-upgrades.service dnf-makecache.timer dnf-makecache.service
+     dnf-automatic.timer dnf-automatic-install.timer
+     dnf-automatic-download.timer dnf-automatic-notifyonly.timer
+     dnf5-automatic.timer packagekit.service
+     packagekit-offline-update.service fwupd-refresh.timer
+     pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer
+     tuxedo-tomte.service transactional-update.timer rebootmgr.service
+     pve-daily-update.timer pop-system-updater.service
+     mintupdate-automation-upgrade.timer
+     mintupdate-automation-autoremove.timer snapd.service snapd.socket`.
+     None of bs1-common's `UPDATERS`, `SNAPSHOTTERS`, `UPDATER_DAEMONS`,
+     `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks).
+  It records each change, as it makes it, in `/run/bs1-hold/state` (lines
+  `inhibit`, `masked UNIT`, `stopped UNIT`; written by temp and rename), one
+  line per action on stdout, then `HOLD=on`. Exit 0; 1 if any action failed
+  (what was done stays recorded, so `off` undoes it); 3 not root.
+- **`off`:** from the state file alone: unmask what it masked, start again
+  what it stopped if that is a `.timer`, a `.socket`, `snapd.service` or
+  `packagekit.service`, stop `bs1-hold-inhibit`, delete the state. Prints
+  `HOLD=off`. Exit 0, 1 if any of it failed. No state file: `HOLD=off`,
+  exit 0.
+- **`status`:** `HOLD=on|off|none` and the state's lines; exit 0 for `on`
+  or `none`, 1 for `off`.
+- Writes only under `/run` (and systemd's runtime units there).
+
+### b. backshot1's new steps and options (piece b)
+
+All with `--on LANE` (or a conf's path, such as the driver's derived
+mybig512 conf). New and changed:
+
+- **`stage TOOLS_DIR`** and its `stage_tree`: the file list gains `bs1-hold`
+  and `bs1-xcheck`. **`stage --rescue TOOLS_DIR`** now also on a Linux lane:
+  the same tree as `stage`, through the stick (sudo), the drive mounted by
+  label; machine_check rescue first. Exit as `stage`.
+- **`hold on|off|status`:** runs the drive's `bs1-hold WORD` on the installed
+  system (machine_check host). The drive without `bs1-hold`: "stage first",
+  exit 1. Otherwise bs1-hold's exit status. `status` is read-only (no lock).
+- **`cycle NAME|--phase1 COUNT --erase-serial SERIAL [--hold]
+  [--load-wipes] [--reformat MOUNT=TYPE]...`:** `--hold` runs `hold on`
+  after `wait-host` and before `verify` each round; its failure fails the
+  round at `hold`. `--load-wipes` goes to `plan` and `phase2`.
+- **`plan NAME [--load-wipes] [--reformat ...]`, `phase2 NAME
+  [--load-wipes] [--reformat ...]`:** `--load-wipes` passed to bs1-restore.
+- **`wait-host`:** gives up after `BS1_WAIT_HOST` seconds (default 600).
+- **`find_host` falls back to the MACs:** when no name in HOSTS reaches a
+  system with this testbed's disk, it sweeps the network as `find-rescue`
+  does (the testbed's `ONBOARD_MACS` and the shared adapters), tries root
+  with the pinned key on each address, and takes the first whose disk is the
+  conf's serial (not the stick: no `/cdrom/.disk/backotter.json`). The
+  stick's address (`$STATE/rescue-ip`) is left out while the stick may be
+  there (its sshd refuses root, then drops the controller for a while);
+  once `reboot` has restarted the stick (`$STATE/rescue-gone`, removed when
+  find-rescue finds a stick) it is asked too, last: the stick and the
+  installed system share the onboard MAC and mostly get one DHCP lease, so
+  the restored system answers there. The
+  address is cached in `$STATE/host-ip` and tried first next time, always
+  rechecked; at most one sweep a minute. **`find-host`** (read-only) does it
+  and prints `HOST=ADDRESS` and `NAME=HOSTNAME`; exit 0, or 1 if none.
+- **`where`** (read-only): `WHERE=host` and `HOST=...` if the installed
+  system with this disk answers, else `WHERE=rescue` and `RESCUE=...` if
+  find-rescue finds this testbed's stick, else `WHERE=none`. Exit 0.
+- **`entries`** (read-only): on the installed system, `ENTRIES=N`, the
+  `Boot####` variables counted as `cycle` counts them. Exit 0, 1 if it
+  can't.
+- **`drive-info`** (read-only): wherever the testbed is (installed or
+  stick), key=value lines: `WHERE=host|rescue`, `LABEL=` (the drive's label
+  now), `MODE=own|mybig512` (the drive's `keys/label-mode`, `own` if
+  absent), `FREE_MIB=`, `KEY=present|absent` (`keys/disk-passphrase`),
+  `BKO_HOLT_SHA256=`, `RUSTIC_SHA256=` (the drive's `bin/`), `STAGED=yes|no`
+  (`bs1-hold` and `bs1-xcheck` there). Exit 0, 1 if the drive isn't found.
+- **`drive-label mybig512|own|status`**, run with the testbed's own conf
+  (never a derived one): finds the drive's partition by `LABEL=` the conf's
+  `BACKUP_LABEL` or `mybig512`, on the testbed's own stick (the disk holding
+  its BACKOTTER partitions), ext4 only.
+  - `mybig512`: refuses (exit 4) if `KEYS/mybig512-disk-passphrase` (on the
+    controller) is missing or empty, or if another device already has
+    `LABEL=mybig512`. Then `e2label` it `mybig512`; on the drive,
+    `keys/disk-passphrase` to `keys/disk-passphrase.own` (once), mybig512's
+    passphrase written in its place (umask 077, through SSH's stdin, never an
+    argument), `bs1.conf` to `bs1.conf.own` (once) and `BACKUP_LABEL=mybig512`
+    in `bs1.conf`, `keys/label-mode` = `mybig512`. Each piece is skipped if
+    done, so it resumes after an interruption.
+  - `own`: the reverse, from the `.own` files; `keys/label-mode` removed.
+  - `status`: `LABEL=`, `MODE=`. Read-only.
+  - Exit 0 done or already so; 1 failed; 4 refused; 2 usage.
+- **`put-run --if-missing NAME`:** as `put-run`, but exit 0 with "on the
+  drive already" when the drive has it.
+- **`restart`:** on the installed system: release the drive's mounts, then
+  `systemctl reboot` (or `reboot`), then `wait-host` (its `BS1_WAIT_HOST`).
+  Exit: wait-host's.
+- **`bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
+  [--input SRC]... [--ok MARKER] [--limit MIN] -- ARGS...`:** on the stick
+  only (machine_check rescue; exit 3 if the testbed isn't on its stick).
+  `--erase-serial` must be the conf's (the bootstrap erases it).
+  - Copies `testvm/realworld/SCRIPT` and each `--with` file (repo paths, put
+    beside the script) into the drive's `backshot1/bootstrap/ROWID/`.
+  - Each `--input SRC` is `HOST:/abs/path` (an ssh target of
+    `testvm/hosts.json`) or a local path; its sha256 is read where it is,
+    and it is copied in only if the drive lacks a file of that name and
+    sha256, streamed through the controller (`ssh HOST cat | ssh stick
+    "sudo sh -c 'cat >...'"`), then checked again there. Any input missing,
+    short or with the wrong sha256: exit 4, nothing erased.
+  - ARGS placeholders: `{SERIAL}` the conf's serial, `{KEYS}` the drive's
+    `backshot1/keys`, `{HOST}` the conf's `SOURCE_HOST`, `{DIR}` the row's
+    directory on the drive, `{INPUT:NAME}` that input's path there.
+  - Runs `bash SCRIPT ARGS` as root, apart from the session (setsid), its
+    output to `/run/bs1-bootstrap/ROWID.log` and its status to
+    `/run/bs1-bootstrap/ROWID.exit`; polls every 20 s; gives up after
+    `--limit` minutes (default 120): exit 5, the bootstrap may still run.
+  - Success: status 0 and the log's last non-empty line equal to `--ok`.
+    Then the log goes to the drive's row directory and to
+    `$STATE/bootstrap-ROWID.log` on the controller, and the last 30 lines
+    are printed. Exit 0; any other end, exit 1 (the disk may be wiped).
+- **`xcheck RUN [--half A|B|R] ID...`** (read-only on the system, no lock
+  needed): runs the drive's `bs1-xcheck` on the installed system, which
+  reads `runs/RUN/layout.json`, `baseline/` and, for the `plan-*` ids, the
+  newest attempt's `plan.txt`; prints `XCHECK ID PASS|FAIL|NA DETAIL` per id
+  (NA: the check doesn't apply, said why). Exit 0 none FAIL; 1 some FAIL;
+  2 an unknown id. The ids are the table above.
+
+### c. bs1-restore (piece c)
+
+- **`--load-wipes`** (with `--plan-only` too; Linux only, exit 2 on FreeBSD).
+  The script's own release and wipe are skipped: the per-disk `vgchange
+  -an`, `mdadm --stop`, `zpool export`, the "still active" check, both
+  `wipefs` loops and the `blockdev --rereadpt` that follows. `bko-holt load
+  --erase` releases any holders, zeroes the ends and writes the table
+  itself. The serial check right before the commit, the nothing-mounted
+  check, the plan's bystander and other-disk guards and `--only-disk` all
+  stay.
+- With `--load-wipes` it refuses, before anything is erased, unless
+  `plan.txt` shows the partition stage will run, and fails after the commit
+  if the partition, format or restore stage reports "done already" (the
+  `# ---- STAGE: done already` lines the boot stage's check reads; the
+  engineer confirms the exact markers from load's output).
+- The attempt directory gets a file `load-wipes`, and the log says "the
+  script's release and wipe skipped: bko-holt load --erase does them".
+- **In every mode**, `--plan-only` included, after the `bko-holt --version`
+  line: `rustic-bko --version`, and both binaries' sha256 (`sha256sum`;
+  FreeBSD `sha256 -r`), by `run` as bs1-backup does.
+- Exit codes unchanged (0 PASS, otherwise FAIL; 2 usage).
+
+### d. bs1-all, the driver (piece d)
+
+`testvm/realworld/backshot1/bs1-all/bs1-all`, python3 stdlib, on the
+controller (Bigfoot; the Mac can). It calls only `testvm/realworld/backshot1/backshot1`
+(env `BS1ALL_BACKSHOT1` overrides the path, for tests), never ssh itself,
+except the REST free-space probe below and a bootstrap's inputs' lookup.
+
+**CLI**
+
+    bs1-all start [--lanes x13,a100,g3] [--only ROW...] [--rows FILE] [--tools DIR]
+    bs1-all resume [RUNID]
+    bs1-all status [RUNID] [--json]
+    bs1-all requeue ROW [--from A|B|I|R] [--restage] [RUNID]
+    bs1-all park ROW [--reason TEXT] [RUNID]
+    bs1-all continue LANE go|park|retry [RUNID]
+    bs1-all stop [LANE] [RUNID]
+    bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
+    bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
+
+RUNID defaults to `latest`. Exit 0; 1 a refusal (said why), or `check`
+found something missing; 2 usage.
+
+- `start`: refuses while another driver of any run is alive (its `pid`
+  file). Validates rows.json (fields and types above; ids unique; lanes known;
+  library rows have `run` and `origin_serial`, bootstrap rows `bootstrap`).
+  `--tools DIR` (required) holds `bko-holt`, `rustic-bko` and
+  `SHA256SUMS` matching them. Makes `RUNID` (UTC `YYYYMMDD-HHMMSS`) and the
+  `latest` symlink, starts one lane process per lane, writes
+  `ALL-DONE` when all end. It refuses while `check` lists anything. It
+  keeps the controller awake: on macOS under `caffeinate -dims`, on Linux
+  under `systemd-inhibit --what=sleep:idle --mode=block` (probed first; if
+  absent or refused, a warning and on); once: `BS1ALL_CAFFEINATED=1`.
+- `resume`: as start, from the run's state. A row that was in a step that
+  changes something (bootstrap, phase1, to-stick, phase2, reboot, restart,
+  adopt, stage, drive-label, put-run) is parked "interrupted at STEP"; one in
+  a read-only step (where, drive-info, entries, plan, preflight, unlock,
+  wait-host, verify, check-boot, xcheck, hold) runs that step again.
+- `requeue`: the parked row goes to the front of its lane's queue, from its
+  first half or `--from`; `--restage`: the lane runs `stage` (or `stage
+  --rescue`) with the run's `tools/` before it, for a fix that changed a
+  tool (the session puts the new build in `tools/` first; its sha256 goes in
+  the journal). `park`: a queued row, never the running one (refused).
+  `continue`: writes the lane's `continue` file. `stop`: the lane (or all)
+  stops at its next step boundary; a running step is never killed.
+- `dry-run`: no ssh, no state; prints for each lane its rows in order and
+  each row's backshot1 command lines (B's and R's run as `<RUN of phase1>`),
+  the rows skipped and why (`waiting`, no controller record, input dirs), and
+  the lane's est. minutes; first, `check`'s list.
+- `check`: no ssh, no state, no testbed: the controller's missing tools and
+  keys in one list, and notes ("The controller: Bigfoot"). Exit 1 if
+  anything is missing.
+
+**State:** `~/backotter-work/bs1all/RUNID/` (`BS1ALL_HOME` overrides the root):
+
+- `run.json`: rows file and its sha256, lanes, git HEAD, tools' sha256, start
+  time; `rows.json`, the copy used; `pid`; `journal`, every lane's lines;
+  `state.lock` (flock, held by whoever changes a lane's state).
+- `LANE/state.json` (temp and rename): `queue` (ids), `current` (`row`,
+  `half`, `step`, `since`), `done` (id to halves passed and run names),
+  `parked` (id to `step`, `log`, `at`, `reason`), `label_mode`,
+  `entries_baseline`, `where`; `LANE/journal`, the lane's own lines;
+  `LANE/bs1-state/` (`BS1_STATE`); `LANE/logs/ROW/NN-STEP.log`, each
+  step's whole output; `LANE/WAIT-USER` (the question, while waiting);
+  `LANE/continue`; `LANE/pid`.
+- `confs/LANE-mybig512.conf`: the lane's conf with `BACKUP_LABEL=mybig512`.
+- `tools/`: the build staged.
+
+**Journal line:** `ISO-TIME LANE ROW STEP STATUS DETAIL`, UTC
+`2026-12-14T10:00:00Z`, one `write()` of under 4 KiB, `-` for an empty
+field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
+or `lane.start|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
+`FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
+`NEED-PASSPHRASE`, `CONTINUE`, `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N
+parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
+`WAIT-USER`, `PARKED` and `ALL-DONE` into push notifications.
+
+**The lane loop** (one process per lane; it holds the testbed's lock on fd 9,
+the file `~/backotter-work/backshot1-locks/SERIAL.lock`, for its whole life
+and passes fd 9 to every backshot1 it starts, so another session's driver is
+refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
+
+1. **lane.start:** `where` (none: WAIT-USER "boot LANE's stick or its
+   system"); `stage TOOLS` (or `stage --rescue TOOLS` from the stick);
+   `drive-label own` unless already; `drive-info` (KEY must be present,
+   else WAIT-USER); `entries` when on an installed system (the baseline).
+   Rows whose record isn't on the controller (library) are taken out at
+   start with `PARKED` "no record: run bs1-import-library" (import `copy`)
+   or tried by `save-run RUN` from the drive (import `none`).
+2. **Each row**, its halves in order; every step a `backshot1 --on CONF`
+   call, CONF the derived mybig512 conf while the row's `unlock` is
+   `mybig512-label`, else the lane's. First the label: `drive-label mybig512`
+   or `own` as the row wants (with the lane's own conf). Library rows:
+   `put-run --if-missing RUN`.
+   - Cycle mode, as in Approach. Steps mode: `to-stick` (skipped when
+     `where` says rescue), `plan`, `phase2`, `reboot`, `wait-host`, `hold
+     on`, `verify` (ostree's and ABRoot's boot check is the `check-boot`
+     extra check).
+   - After every `reboot`/`restart` into a system whose boot is typed (an
+     attended row's restored boot, a bootstrap's first boot), the driver runs
+     `wait-host` with `BS1_WAIT_HOST=5400` and, if the system hasn't
+     answered 90 s after the reboot, writes `NEED-PASSPHRASE` ("type
+     keys/disk-passphrase at LANE: N prompts").
+   - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
+     4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
+     store's free space at least 200 GiB, else WAIT-USER: on Bigfoot
+     (the store's directory there) `df -Pk
+     /media/DantePool/backotter-backshots`, elsewhere `ssh m@chopin.local
+     ssh -o BatchMode=yes m@bigfoot.local df -Pk ...` (only Chopin talks to
+     Bigfoot); if the probe itself fails, an `OK` line "rest-free unknown"
+     and on.
+   - After each A, R and B: `entries`; more than 8 above the baseline:
+     WAIT-USER (delete the copies). Then `xcheck`.
+   - `adopt_before_b`: `adopt`, `restart`, `unlock` (must say `drive`)
+     between A and B.
+   - Bootstrap rows: `bootstrap` with the row's fields (inputs found by
+     asking the enabled hosts of `testvm/hosts.json`, in order, for each
+     `dirs/NAME`; none has it: PARKED at `I.inputs`, nothing erased), then
+     as in Approach.
+3. **A failure** (any step's nonzero exit, or `unlock` not the row's): the
+   row is PARKED, then `where` decides the next row's start: installed
+   system: as usual; rescue: the next row's A runs in steps mode without
+   `to-stick`, and a bootstrap row starts there anyway; none: WAIT-USER
+   ("LANE shows no system: boot its stick: F12, on g3 Esc at 'leaving the
+   stick'"). A verify FAIL on a row with `known_diffs` for that half is
+   WAIT-USER instead, the system left as it is: `continue LANE go` accepts
+   it and the row goes on, `park` parks it, `retry` runs verify again.
+4. **WAIT-USER:** the lane writes `LANE/WAIT-USER` and the journal line, then
+   waits for `LANE/continue` (read and deleted; `go` by default).
+5. **lane.end:** `drive-label own`, `hold off` if on an installed system,
+   `lane.end OK done=N parked=N`.
+
+### e. bs1-import-library (piece e)
+
+`testvm/realworld/backshot1/bs1-all/bs1-import-library`, python3 stdlib, on
+the controller (Bigfoot; the Mac can); it drives the source host over ssh and sends `rest-upload` (python3
+stdlib) there for the copy. The REST server's `rest/` tree belongs to
+`restic-rest-server` (mode 2750, group m), so a file copy as m couldn't
+write it; the copy goes through the REST protocol instead, as every BackShot1
+client reaches the store, from the source host (Chopin, the one host that
+talks to Bigfoot). The repository arrives byte for byte (same config, keys,
+packs, so the same password and snapshot IDs), owned by the server.
+
+    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
+                       [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
+                       [--check none|structure|read-data] [--rustic PATH] [--dry-run]
+
+- Defaults: `--rows` this directory's rows.json; `--source
+  m@chopin.local:/mnt/mybig512/backshot1` (mybig512 itself, mounted
+  read-only on Chopin; DIR holds `runs/` and `keys/`); `--rest` the
+  `BACKUP_REPO` of `a100.conf`; `--rest-password
+  ~/.ssh/backshot1/rest-password`; `--check structure`; `--rustic
+  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host (`~` the ssh
+  user's, also under sudo); `--sudo auto`.
+- **sudo on the source host.** mybig512's `keys/` (0700) and every
+  `runs/RUN/repo-password` (0600) are root's, which m can't read (the first
+  dry run said "the source has no keys/disk-passphrase" for that reason,
+  2026-12-14). The first `inspect` runs as the ssh user and counts, per
+  run, the files the copy, check and record would read that it can't, and
+  says whether `keys/disk-passphrase` is unreadable. `--sudo auto`: if any,
+  and `sudo -n true` works there, every later `rest-upload` and the
+  passphrase's `cat` run under `sudo -n` (it only reads; rustic-bko with
+  `--no-cache`), and `inspect` runs again so; if sudo is refused, those runs
+  fail at the source's checks (nothing sent) and the passphrase is
+  `unreadable`. `--sudo yes`: always; `no`: never.
+- **Which runs:** rows with `kind` library and `import` copy (and `--only`).
+- **Per run**, each step refusing for that run (the others go on):
+  1. source: `runs/RUN/repo/config`, `layout.json`, `PHASE1_OK` (equal to
+     `layout.json`'s sha256), `repo-password`; `origin_serial` appears in
+     `layout.json`. RUN must match `^[A-Za-z0-9][A-Za-z0-9._+-]*$`.
+  2. REST state, by HEAD and GET of `BASE/RUN/config`: absent: create
+     (`POST BASE/RUN/?create=true`); present and the same bytes as the
+     source's: resume (list each type with the v2 API, upload what's missing);
+     present and different: refuse ("a different repository is there").
+  3. upload by `rest-upload` on the source host: `data`, `index`,
+     `snapshots`, `keys`, then `config` last, so a partial copy is never a
+     repository; a file there of the right size is skipped, of another size:
+     refuse. Never `DELETE`; never a path outside `BASE/RUN/`. The REST
+     password reaches `rest-upload` on its stdin, never an argument or a file.
+  4. check, on the source host: rustic-bko `check` (or `check
+     --read-data`, or none) against the REST copy, and `snapshots --json`
+     of the source and of the copy compared (same IDs), the password given
+     as `bs1-rustic` gives it (in `RUSTIC_REPOSITORY`), the repository's own
+     by `--password-file` from the source's `repo-password`. Read-only.
+  5. record on the controller, in `~/backotter-work/backshot1-runs/ORIGIN_SERIAL/RUN`
+     (`BS1_RUNS_DIR` as backshot1 reads it): the source's `runs/RUN` without
+     `repo/`, `restores/`, `rawpart-stage/`, `rawvol-stage/` (tar over
+     ssh into a temp dir beside it), plus `repo-url` (`BASE/RUN`) and
+     `bs1all-import.json` (`source`, `imported`, `repo_url`, `files`,
+     `bytes`, `config_sha256`, `check`, `drive_label: "mybig512"`), by
+     `save_run`'s rules: directories 0700, files 0600, over 512 MiB without
+     baseline files of 1 MiB or more (`backshot1-left-out`), the same checks
+     as `saved_check`. A record already there that is the same: kept; that
+     differs: the new one goes beside it as `RUN.differs-STAMP` and the run
+     fails.
+- **Once:** the source's `keys/disk-passphrase` to
+  `~/.ssh/backshot1/mybig512-disk-passphrase` (0600, by ssh's stdout, never
+  printed); one there that differs: refuse.
+- **`--dry-run`:** reads the source and the REST state (HEAD, GET of
+  `config` and lists only) and prints per run: its size, what is on the
+  store, what would be uploaded, whether the record exists; writes nothing,
+  anywhere.
+- Leaves nothing on the source host (its temp dir removed on any exit).
+- Exit 0 all runs done or already so; 1 some failed (a summary line each); 2
+  usage; 3 the source or the store unreachable, or the source dir missing.
 
 ## PASS criteria
 
-- **A distro passes when both halves pass:**
-  - **A:**
-    - phase2's `RESULT: PASS`: 0 differences, no stage skipped, and status
-      says "every stage is done";
-    - then `verify L` gives `RESULT: PASS`, including "firmware booted the
-      restored ESP's entry";
-    - the extra checks marked for A.
-  - **B:**
-    - `PREFLIGHT OK`, then `PHASE1_OK` (`check --read-data`);
-    - plan.txt shows that the partition stage runs and nothing to release
-      (the rescue opens no LUKS and imports no pool), except on Rocky (row
-      28), where load may release the VG rlm if the stick activated it;
-    - phase2's PASS, then `verify B`'s PASS;
-    - the extra checks in the table.
-- **BackShot1All passes when:**
-  - every row passes (rows 1-7 as Q6 decides);
-  - every restore log and every phase 1 log records the binaries' sha256:
-    the staged ones, or, for a distro rerun after a fix, the final ones (Fix
-    policy);
-  - the laptop is left booted with `bs1-hold off` applied.
+- **A row passes when each of its halves passes:**
+  - A, R, B: phase2's `RESULT: PASS` (0 differences, no stage skipped, every
+    stage done); `verify`'s `RESULT: PASS`, with "the firmware booted the
+    restored ESP's entry"; the row's extra checks for that half; for a
+    `known_diffs` half, a verify whose only differences are those, accepted
+    by the session.
+  - B and R also: `PREFLIGHT OK`, `PHASE1_OK` (`check --read-data`); B's
+    `plan-fresh` (or `plan-rlm`) where listed.
+  - I: the bootstrap's `ok` line, the first boot, `stage`, `adopt`, and
+    `unlock` saying the row's `unlock`.
+- **BackShot1All passes when** every row not `waiting` has passed, possibly
+  after requeues; every restore and phase 1 log records the binaries' sha256
+  (the run's `tools/`, or the requeued row's newer ones, as the journal
+  says); every lane has ended on its own label with `hold off` applied.
 
-## Fix policy
+## Fix policy: park and keep going
 
-The user's rule applies: "keep running, testing, and running again until you
-succeed."
+The user's rule holds: keep running, testing and running again until it
+succeeds. Now per row, not per run:
 
-- **When a step fails,** the driver stops and you get a push notification. I
-  diagnose from `runs/RUN/restores/STAMP/` and the bko report, then sort the
-  failure:
-  - **Interference** (an update, sleep, mDNS, power): rerun, no fix.
-  - **An expectation in the harness** (a manifest EXPECTED path, like
-    f49da8b's var/lock): a small fix with no separate review
-    (fix-cycle-speedups #4).
-  - **A tool bug:** fixed by a High-effort agent that has a file map. A
-    change to what gets erased, mounted or restored gets its own High review.
-- **Each fix:**
-  - tests run once, in the warm dir;
-  - commit on main, no push;
-  - rebuild and restage (from the installed system, or with `scp` to the
-    rescue into `/mnt/bs1-backup/backshot1/bin`);
-  - then `bs1-all --from STEP` resumes that distro.
-- **After a failed phase2,** the laptop sits wiped on the rescue, and the
-  retry starts there (`find-rescue`, then that half's steps by hand: `cycle`
-  starts from the installed system).
-- **Earlier distros are rerun (their B only)** when the reviewer judges that
-  the fix touches a path they used.
-- **I stop and ask you when:**
-  - the same step fails 3 times after fixes, or interference repeats;
-  - an A fails because of the backup itself (something a fresh dump would
-    have recorded): fix load, or record it as a limit and skip that distro
-    (reinstalling is out of scope);
-  - a fix would touch anything but the internal disk;
-  - the drive falls below 80 GB free;
-  - item 0 counts 30 or more firmware boot entries;
-  - an OS update, or a re-adopt on CachyOS, would be needed (Ubuntu 26.10's
-    re-adopt is Q8's, not this);
-  - an X13 row's A fails on something tied to the hardware (Q6).
+- **A failed step parks its row;** the lane goes on with its next row (Order;
+  the lane loop's step 3 for where it starts). The session dispatches a
+  High-effort fixer per parked row at once, grouped when several park on one
+  cause, with the row's journal line and step log. It sorts the failure:
+  - interference (an update, sleep, mDNS, power): `requeue`, no fix; the
+    second time for the same row, ask the user;
+  - an expectation in the harness (a manifest rule): a small fix, no review;
+  - a tool bug: a fix with a file map; a change to what gets erased,
+    mounted or restored gets its own High review (and, for restore output,
+    the user's approval and an fsmeta/judge comparison, CLAUDE.md);
+  - the backup itself (something a fresh dump would have recorded): fix
+    load, or record a limit and leave the row parked; never a reinstall of a
+    library row.
+- **Each fix:** tests once in the warm dir; commit on main; a rebuilt tool
+  goes into the run's `tools/`; then `bs1-all requeue ROW` (`--restage` for
+  a tool). Earlier rows rerun (their B, or R) when the reviewer says the fix
+  touches a path they used.
+- **The session asks the user when:** the same row parks three times after
+  fixes; a fix would touch anything but a testbed's internal disk; WAIT-USER
+  needs hands (a system that won't boot, a full NVRAM, low space); an A
+  fails only on something an older backup can't have; an OS update would be
+  needed.
 
 ## Your part
 
-- **Before the start:**
-  - Plug the Thinkpad's PSU in directly, not through the hub (the
-    2026-11-08 low-power stall).
-  - Leave the lid open and the USB Ethernet adapter in.
-  - Leave the rescue stick in one of the laptop's own ports (README, "The
-    hands-free cycle") and mybig512 plugged in, and **unplug the spare USB
-    sticks** (phase2 refuses unexpected disks).
-  - Keep other sessions off the Thinkpad and mybig512 until the end.
-  - Keep the Mac on power. The driver keeps it awake.
-- **At the start, the attended block (Order 1, about 1 h 20 min, est.):**
-  type `keys/disk-passphrase` when a push asks: Ubuntu 26.10 twice (once if
-  Q8 is yes), Manjaro four times (GRUB, then openswap, at each of its two
-  restored boots), Alpine twice. After Alpine's last prompt you can leave;
-  the rest is unattended.
-- **Any time:** if a push says the laptop isn't back, tell me what's on its
-  screen. If it shows no OS after a failed restore, pick the stick from the
-  F12 menu.
-- **At the end:** say which OS should stay (Q5).
+- **Before the start:** each testbed on its PSU directly, lid open, its USB
+  Ethernet in, its rescue stick in one of its own ports (never a hub), no
+  other USB stick; nobody else's session on the three machines. The REST
+  login's password on Bigfoot (`~/.ssh/backshot1/rest-password`), Bigfoot
+  on its UPS, and the Mac driving none of the three testbeds.
+- **At the start:** type the disk passphrase when a push asks: an old
+  library run's is mybig512's, a bootstrap's the testbed's own
+  `keys/disk-passphrase`; the push says which. About 7 prompts on a100, 7 on
+  x13 and 5 on g3 (rows.json's `prompts` per typed boot, counted over each
+  row's typed boots).
+- **Any time:** a push that a testbed shows no system: boot its stick (F12;
+  on g3 press Esc while the stick says it is leaving).
+- **At the end:** nothing; each lane ends on a system that needs nobody.
 
 ## Risks
 
-- **The backup drive filling.**
-  - B adds one repository per row, about the size of L's: 22.8G for rows
-    1-7 and about 101G for rows 8-38, so about 124G in all (est.), against
-    289G free on 2026-11-24. Item 0 records the free space.
-  - A rerun of phase 1 adds another.
-  - The 80 GB check runs before each phase 1, and nothing on the drive is
-    deleted without asking you.
-- **NVMe wear.** 76 restores (38 A's, 38 B's) of a few GiB to about 20 GiB
-  each (Bazzite, Solus, CachyOS the largest): under 1 TB (est.), a small
-  fraction of a consumer NVMe's rated endurance.
-- **The rescue image.** `bs1-restore` uses the drive's `bin/`, so the stick
-  supplies only:
-  - the kernel and OpenZFS;
-  - the mkfs tools;
-  - the LVM, md, LUKS and ZFS tools load runs to recreate the layout.
+- **mDNS and three lanes:** the fallback to MACs is new (piece b); the disk
+  serial still guards every step.
+- **The relabel:** a lane parked in the middle of a mybig512 row keeps the
+  label until its next row or `lane.end` puts its own back; bootstrap rows'
+  systems, adopted to the lane's own label, would ask at boot meanwhile.
+  `drive-label` resumes after any interruption.
+- **The REST store:** about 124 GB of imported repositories (the old table's
+  sizes, est.) plus one repository per B and R; the free-space probe is
+  local on Bigfoot (through Chopin from any other controller). Bigfoot is
+  the store, the controller and an OtterGrind controller at once: its link
+  carries every lane's backups and restores, so no sync-hosts or image work
+  there meanwhile ("The controller: Bigfoot").
+- **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
+  is SATA. TUXEDO, ZimaOS and CentOS have run there; the others haven't.
+- **Firmware boot entries:** counted after every half (the lane loop).
+- **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
+  three disks: under 1 TB in all (est.).
 
-  Keep the stick that passed the runs of 2026-11-21 to 23 (you reflashed it
-  on 2026-11-21; item 0 records its `backotter.json`), and don't rebuild it
-  mid-test. After any reflash its BackShot1 keys go back on first (README;
-  `to-stick` refuses a stick without them since 33cb06c).
-- **mDNS.** Every system answers as `thinkpad` with the pinned host key, but
-  avahi can lag. The driver falls back to `find-host`.
-- **Firmware boot entries.** The restore's boot stage now deletes any entry
-  for the same partition and loader before making the source's again, and
-  `to-stick` deletes its own "BKO rescue", so the count should hold steady.
-  The driver's count across cycles (Tooling 7) is the safety net; a full
-  NVRAM store can make creating an entry fail, or worse on some firmware.
-- **LUKS.** Every LUKS row but 8-10 unlocks from mybig512, so one sitting
-  at its prompt means the drive's key failed: a FAIL and a push, not a
-  wait. The queue can't go on past it, since the next step starts from that
-  system. Rows 8-10 wait for you instead (Order 1).
-- **Long unattended stretch.** About 15 h 30 min after the attended block (est.).
-  The driver stops at the first FAIL and pushes; the laptop then waits, on
-  the rescue or the last system, until the fix (Q10).
-- **Alpine and xfs.** A fresh Alpine boot needs xfs loaded by hand before
-  its first mount of mybig512; L was taken after adopt fixed that for later
-  boots, and DRIVE now loads xfs itself, so the restore of L shouldn't need
-  it. If it does, that is a FAIL of the extra check, not a hand fix.
+## Decisions
 
-## Decisions (2026-11-17)
+**2026-12-14 (the user):** the four at the top of this document.
 
-The user answered Q1-Q5 on 2026-11-17. Where the text above says "if Q1 is
-yes" and the like, these govern. The 2026-11-24 widening opens Q6-Q10
-(below).
+**2026-11-17, still holding:** 1 NixOS full A+B; 2 `--load-wipes` in B only,
+after the `--erase` review; 3 `cycle` reused, with `--hold` and
+`--load-wipes`; 4 no booting older NixOS generations, Bazzite's rollback,
+Void's older BE or ABRoot's other root (seconds-long ESP checks only); 5 what
+stays on a testbed doesn't matter (each lane's last row decides it).
 
-1. **NixOS: full A+B** (the user's choice). A restores 210139 with today's
-   tools like every other row; NixOS's row is about 36 min (est.), the total
-   about 3 h 5 min (est.).
-2. **`--load-wipes` in B:** yes, B only, after item 1's review (my
-   judgment, as recommended).
-3. **Reuse `backshot1 cycle` for A and B:** yes, with `--hold` and
-   `--load-wipes` (my judgment, as recommended).
-4. **NixOS's older generations: no boot** (the user, 2026-11-17: BackShot1
-   is a bare-metal restore; booting a previous generation tests NixOS's boot
-   loader, not bko). Kept, hands-free and seconds long, in verify of both A
-   and B: every `nixos-generation-N.conf` entry on the ESP finds its kernel
-   and initrd there (bs1-manifest excuses `boot/EFI/*`, so nothing else
-   checks them). Options (a) and (c) of the earlier draft are dropped.
-5. **What stays on the laptop:** doesn't matter (the user); Alpine, the
-   last in the order.
+**2026-12-03 (Q6-Q10, as recommended):** Q6 (a): X13 backups kept; now they
+go back to the X13, and BigLinux and Vanilla OS rejoin (`lib-biglinux`,
+`lib-vanilla-x13`). Q7: Bazzite's rollback not booted. Q8: Ubuntu 26.10's B
+hands-free after an adopt (`adopt_before_b`). Q9: one row per stack. Q10: one
+unattended stretch, now per lane.
 
-Settled or dropped from the 2026-11-13 draft:
-- the name (old 1): BackShot1All, as you call it;
-- Bazzite's rollback (old 4), EndeavourOS's XFS `--reformat` variant (old
-  5) and when the user block runs (old 10): their distros or block were gone
-  on 2026-11-17 (since 2026-11-24 Bazzite is row 12, its rollback Q7, and
-  the attended block is Order 1);
-- the builds (old 7) and the rustic-bko build (old 9): the staged binaries
-  are today's tools, and nothing is built;
-- pruning firmware entries (old 8): the boot stage no longer piles them up;
-  the 30-entry line is now a stop-and-ask in the Fix policy.
+## Open points
 
-## Open questions (2026-11-24)
-
-The widening opens these; each has a recommendation, and nothing runs
-before they are answered.
-
-**Answered 2026-12-03: every recommendation (Q6 (a), Q7 not booted, Q8 yes,
-Q9 one row per stack, Q10 one stretch)**; see thinkpad-unmet.md. The run
-itself still waits for the user's word.
-
-6. **The X13 backups.** Rows 1-7, and BigLinux and Vanilla OS in the
-   Dropped rows, were made on the X13 (Micron 256 GB, 214532A60C34). Their
-   A is now a restore onto another machine: another disk (Samsung 512 GB),
-   firmware and network adapter. `bs1-restore` erases only the A100's disk
-   by serial, but whether load maps the X13 layout's disk onto it, and what
-   verify then finds, is untested.
-   - (a) Keep them: item 0's `plan` check first; a row whose plan refuses,
-     or whose A fails only on something tied to the hardware, moves to the
-     waiting list rather than getting a fix (BackShot1 is same-machine).
-     BigLinux (about 30 min, est., unattended) and Vanilla OS (about 50 min,
-     est., attended, so in Order 1) would join as rows 39 and 40.
-   - (b) Move rows 1-7 to the waiting list until each is reinstalled on the
-     A100. NixOS and Alpine keep other stacks in rows 32 and 10. About 3 h
-     less.
-   - Recommended: (a), since a cross-machine A costs one plan check to try
-     and B is a plain A100 round trip either way.
-7. **Bazzite's rollback deployment:** not booted, by Decision 4's rule
-   (recommended): both deployments listed, check-boot of the default only.
-   Booting it needs the rollback's own sshd up (adopt runs in the default
-   deployment only; on 2026-11-17 you got it answering by hand), so it
-   would be a console visit and join the attended block.
-8. **Ubuntu 26.10's B hands-free:** after A, `backshot1 adopt` and a
-   drive-unlocked reboot, so B's restored boot unlocks the keystore from the
-   drive (family S volume K, 49c78eb: rehearsed in QEMU only). Recommended:
-   yes, the first hardware test of 49c78eb without a reinstall. It is the
-   one exception to "no re-adopt"; B is compared with its own baseline, so
-   adopt's dracut module doesn't upset it. No: B is typed too.
-9. **One row per stack, or per distro:** 38 rows with two each for NixOS,
-   Alpine, Artix, Manjaro and Tumbleweed (recommended: each is a different
-   layout for load), or one per distro, dropping rows 1, 7, 27, 31 and 34
-   (about 2 h less).
-10. **One unattended stretch, or by days:** after the attended block the
-   driver runs Order 2-5 on its own, about 15 h 30 min (est.), stopping at the
-   first FAIL (recommended), or Order 2-3 one day and 4-5 the next, so the
-   laptop doesn't run overnight.
+- **The mybig512 copy isn't where Decision 3 said** (`/bkoscratch/mybig512-20261206`
+  is not on Chopin). Settled 2026-12-14: mybig512 itself is mounted
+  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512`, now the default
+  `--source`; the import reads it through `sudo -n` there and never writes
+  it. The dry run from the Mac that day found all 44 copy rows' runs (142.8
+  GiB) and the passphrase.
+- **The rest of mybig512.** The drive itself holds 77 runs (2026-12-13),
+  among them the later passes of Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux
+  and Peppermint; copied too, each can become a library row in place of its
+  bootstrap row, and TrueNAS (`debian-12-20261125-170305`), Omarchy and the
+  A100's Vanilla run (`vanilla-3.0-20261201-162746`) could join. Only at the
+  user's word.
+- **Controller state.** The Mac has no `~/.ssh/backshot1/rest-password` and
+  no `~/backotter-work/backshot1-runs/`: the REST runs so far were driven
+  from Bigfoot, the controller now (decision 5); what it needs by hand is
+  in the README ("BackShot1All", "On Bigfoot"). KaOS's and TUXEDO's records come from their testbeds' drives
+  by `save-run`; if a stick was written anew since, they wait.
+- **OS branches** that still edit the old table (zimaos, deepin and others)
+  will conflict with this file at their merge: their row is rows.json's (drop
+  the table hunk, clear the row's `waiting`).

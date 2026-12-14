@@ -333,6 +333,536 @@ fn dracut_one_image_keeps_modules_and_resume() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// A fake chroot for `dracut_keep_tab`!: dracut as 90crypt filters
+/// /etc/crypttab (a line with force or x-initrd.attach, or whose device is
+/// in $R/counted or given with --add-device), printing its arguments;
+/// lsinitrd reading the images it writes ($R/img/KVER, its crypttab, and
+/// with $R/listing its listing and $R/resume its 95resume.conf); stat
+/// knowing $R/devs' "DEVICE MAJ:MIN MODE MAJ MIN" (MODE on in hex).
+fn tab_fakes(dir: &std::path::Path) -> String {
+    let lsinitrd = r#"f=; while [ $# -gt 0 ]; do case $1 in -k) k=$2; shift ;; -f) f=$2; shift ;; *) k=${1##*/} ;; esac; shift; done
+[ ! -e "$R/broken" ] || exit 1
+case $f in
+'') [ -e "$R/img/$k" ] && cat "$R/listing" && { [ ! -s "$R/img/$k" ] || echo "-rw-r--r-- 1 root root 99 Dec 12 18:02 etc/crypttab"; } ;;
+etc/crypttab) [ -s "$R/img/$k" ] && cat "$R/img/$k" ;;
+etc/cmdline.d/95resume.conf) [ -e "$R/resume" ] && cat "$R/resume" ;;
+*) exit 1 ;;
+esac
+"#;
+    let dracut = r#"printf '[%s]' "$@"; echo
+w=" $(cat "$R/counted" 2>/dev/null) "; i=
+while [ $# -gt 0 ]; do case $1 in
+--add-device) [ ! -e "$R/old" ] || { echo "unrecognized option" >&2; exit 1; }; w="$w$2 "; shift ;;
+--kver) i=$2; shift ;; --add-drivers | --add) shift ;; --include) shift 2 ;; --force) ;;
+*) [ -n "$i" ] || i=${1##*/} ;; esac; shift; done
+[ ! -e "$R/fail" ] || exit 3
+{ [ -e "$R/generic" ] || while read -r n d k o || [ -n "$n" ]; do case $n in ''|\#*) continue ;; esac
+p=$d; case $d in UUID=*) p=/dev/disk/by-uuid/${d#*=} ;; PARTUUID=*) p=/dev/disk/by-partuuid/${d#*=} ;; ID=*) p=/dev/disk/by-id/${d#*=} ;; esac
+y=; case ,$o, in *,force,* | *,x-initrd.attach,*) y=1 ;; esac
+m=$(sed -n "s|^$p \([0-9:]*\) .*|\1|p" "$R/devs"); case $w in *" ${m:-none} "*) y=1 ;; esac
+[ -z "$y" ] || echo "$n $p $k $o"; done < "$R/etc/crypttab"; } > "$R/img/$i"
+"#;
+    let stat = r#"[ "$1 $2 $3" = "-L -c %f %t %T" ] || exit 2; sed -n "s|^$4 [0-9:]* ||p" "$R/devs" | grep . "#;
+    fakes(
+        dir,
+        &[
+            ("lsinitrd", lsinitrd.into()),
+            ("dracut", dracut.into()),
+            ("stat", stat.into()),
+        ],
+    )
+}
+
+/// SCRIPT with the paths `dracut_keep_tab`! reads under $R.
+fn tab_script(script: &str) -> String {
+    let script = script
+        .replace("/lib/modules/*", "$R/lib/modules/*")
+        .replace("\"/$p\"", "\"$R/$p\"")
+        .replace("</etc/crypttab", "<\"$R/etc/crypttab\"")
+        .replace("\"/sys/dev/block/", "\"$R/sys/dev/block/")
+        .replace(" /sys/class/block ", " \"$R/sys/class/block\" ");
+    for p in [
+        "<\"$R/etc/crypttab\"",
+        "\"$R/sys/dev/block/$1/slaves/",
+        "\"$R/sys/dev/block/$1/..\"",
+        "\"$R/sys/dev/block/$d/dm\"",
+        " -ef \"$R/sys/class/block\" ",
+    ] {
+        assert_eq!(script.matches(p).count(), 1, "{script}");
+    }
+    script
+}
+
+/// The fake chroot's files: KVERS' kernels, each restored image holding the
+/// crypttab IMG (none: no image), /etc/crypttab TAB, and the devices: / on
+/// 259:3, the swap's LUKS partition 259:4 on the disk 259:0, /home's 259:5.
+/// The disk is an NVMe one, as sysfs has it: in its controller's directory,
+/// whose `dev` is a character device's (236:0).
+fn tab_tree(r: &std::path::Path, kvers: &[(&str, Option<&str>)], tab: &str) {
+    for (k, img) in kvers {
+        touch(
+            r,
+            &[format!("lib/modules/{k}/kernel/x.ko"), "img/.keep".into()],
+        );
+        if let Some(i) = img {
+            std::fs::write(r.join("img").join(k), i).unwrap();
+        }
+    }
+    touch(r, &["etc/crypttab".into(), "sys/dev/block/.keep".into()]);
+    std::fs::write(r.join("etc/crypttab"), tab).unwrap();
+    std::fs::write(
+        r.join("listing"),
+        "Image: x\ndracut modules:\ncrypt\n=====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join("devs"),
+        "/dev/disk/by-uuid/aaaa 259:3 61b0 103 3\n\
+         /dev/disk/by-uuid/bbbb 259:4 61b0 103 4\n\
+         /dev/disk/by-partuuid/bbbb-04 259:4 61b0 103 4\n\
+         /dev/nvme0n1p4 259:4 61b0 103 4\n\
+         /dev/disk/by-id/nvme-x-part4 259:4 61b0 103 4\n\
+         /dev/md127 259:4 61b0 103 4\n\
+         /dev/disk/by-label/swap 259:4 61b0 103 4\n\
+         /dev/disk/by-uuid/cccc 259:5 61b0 103 5\n\
+         /dev/shm/file 0:0 81a4 0 0\n",
+    )
+    .unwrap();
+    // sysfs: the partitions' links lead into their disk's directory.
+    let link = |to: &std::path::Path, l: std::path::PathBuf| {
+        if l.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(to, l).unwrap();
+        }
+    };
+    let class = |c: &str| r.join("sys/class").join(c);
+    let device = |dir: &std::path::Path, n: &str, c: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::create_dir_all(class(c)).unwrap();
+        std::fs::write(dir.join("dev"), format!("{n}\n")).unwrap();
+        link(&class(c), dir.join("subsystem"));
+    };
+    let ctrl = r.join("sys/devices/pci0000:00/nvme/nvme0");
+    device(&ctrl, "236:0", "nvme");
+    let disk = ctrl.join("nvme0n1");
+    device(&disk, "259:0", "block");
+    link(&disk, r.join("sys/dev/block/259:0"));
+    for (n, p) in [("259:3", "p3"), ("259:4", "p4"), ("259:5", "p5")] {
+        let d = disk.join(format!("nvme0n1{p}"));
+        device(&d, n, "block");
+        link(&d, r.join("sys/dev/block").join(n));
+    }
+}
+
+/// The warning for an image IMG that still lacks the crypttab LINES.
+fn tab_warning(img: &str, lines: &str) -> String {
+    tab_warning_of(img, lines, "the boot may ask for their passphrases")
+}
+
+/// The same, of lines lost for, or with the effect, WHY.
+fn tab_warning_of(img: &str, lines: &str, why: &str) -> String {
+    format!(
+        "warning: the remade initramfs {img} lacks crypttab lines the restored one had: {lines}; {why}\n"
+    )
+}
+
+const TAB_ROOT: &str = "luks-aaaa /dev/disk/by-uuid/aaaa none discard,x-initrd.attach\n";
+const TAB_SWAP: &str = "luks-bbbb /dev/disk/by-uuid/bbbb none discard\n";
+const TAB_EL10: &str = "luks-aaaa UUID=aaaa none discard,x-initrd.attach\n\
+                        luks-bbbb UUID=bbbb none discard\n\
+                        luks-cccc UUID=cccc none discard\n";
+
+/// A LUKS swap's line, which the rescue system's dracut leaves out (its
+/// swap isn't on), is in the remade image again, /home's, which the
+/// restored image didn't have, isn't; each kernel by its own image; in
+/// every shell.
+#[test]
+fn dracut_keeps_the_restored_images_crypttab() {
+    let t = crate::testutil::TempDir::new("dracut-tab");
+    let bin = tab_fakes(t.path());
+    let script = tab_script(DRACUT_EACH_KERNEL_TAB);
+    let tmp = t.path().join("tmp");
+    let both = format!("{TAB_ROOT}{TAB_SWAP}");
+    for (i, sh) in shells().iter().enumerate() {
+        let r = t.path().join(format!("root{i}"));
+        // 6.12.0-2's image had the root's line alone, 6.12.0-3 no image.
+        let kv = [
+            ("6.12.0-1", Some(both.as_str())),
+            ("6.12.0-2", Some(TAB_ROOT)),
+            ("6.12.0-3", None),
+        ];
+        tab_tree(&r, &kv, TAB_EL10);
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "[--force][--kver][6.12.0-1]\n\
+             [--force][--kver][6.12.0-1][--add-device][259:0][--add-device][259:4]\n\
+             [--force][--kver][6.12.0-2]\n\
+             [--force][--kver][6.12.0-3]\n",
+            "{sh:?}"
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{sh:?}");
+        let img = |k: &str| std::fs::read_to_string(r.join("img").join(k)).unwrap();
+        assert_eq!(img("6.12.0-1"), both, "{sh:?}");
+        assert_eq!(img("6.12.0-2"), TAB_ROOT, "{sh:?}");
+        assert_eq!(img("6.12.0-3"), TAB_ROOT, "{sh:?}");
+    }
+}
+
+/// Where the remade image has the lines already, or they can't be had,
+/// dracut runs once, with the arguments it always had.  A line that is lost
+/// is named on stderr, and the step still succeeds.
+#[test]
+fn dracut_crypttab_first_run_stands() {
+    let t = crate::testutil::TempDir::new("dracut-tab-same");
+    let bin = tab_fakes(t.path());
+    let script = tab_script(DRACUT_EACH_KERNEL_TAB);
+    let tmp = t.path().join("tmp");
+    let both = format!("{TAB_ROOT}{TAB_SWAP}");
+    let plain = "luks-bbbb UUID=bbbb none discard\n";
+    // (what, the restored image's crypttab, /etc/crypttab, files in $R,
+    // the lines lost, and those lost for a device that isn't there)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        [&'a str; 2],
+    );
+    let cases: &[Case<'_>] = &[
+        // LUKS on / alone (no x-initrd.attach), and LVM in LUKS: dracut
+        // counts /'s device itself.
+        (
+            "counted",
+            TAB_SWAP,
+            plain,
+            &[("counted", "259:4")],
+            ["", ""],
+        ),
+        ("attach", TAB_ROOT, TAB_EL10, &[], ["", ""]),
+        (
+            "forced",
+            TAB_SWAP,
+            "luks-bbbb UUID=bbbb none discard,force\n",
+            &[],
+            ["", ""],
+        ),
+        // The image had no crypttab (no LUKS, or not host-only).
+        ("none in the image", "", TAB_EL10, &[], ["", ""]),
+        ("not host-only", "", TAB_EL10, &[("generic", "")], ["", ""]),
+        // lsinitrd fails; the device is gone; isn't a block device; the
+        // line is gone from /etc/crypttab, or the file is.
+        ("lsinitrd", &both, TAB_EL10, &[("broken", "")], ["", ""]),
+        (
+            "device",
+            "x /dev/disk/by-uuid/dddd none\n",
+            "x UUID=dddd none\n",
+            &[],
+            ["", "x (/dev/disk/by-uuid/dddd)"],
+        ),
+        (
+            "file",
+            "x /dev/shm/file none\n",
+            "x /dev/shm/file none\n",
+            &[],
+            ["x (/dev/shm/file)", ""],
+        ),
+        (
+            "no such tag",
+            "x FOO=bbbb none\n",
+            "x FOO=bbbb none\n",
+            &[],
+            ["", "x (FOO=bbbb)"],
+        ),
+        // A kernel name may be another disk's here: not given to dracut.
+        (
+            "kernel names",
+            "a /dev/nvme0n1p4 none\nluks-aaaa UUID=aaaa none x-initrd.attach\nb /dev/sdz9 none\n",
+            "a /dev/nvme0n1p4 none\nluks-aaaa UUID=aaaa none x-initrd.attach\nb /dev/sdz9 none\n",
+            &[],
+            ["a (/dev/nvme0n1p4)", "b (/dev/sdz9)"],
+        ),
+        ("stale", &both, TAB_ROOT, &[], ["", ""]),
+        (
+            "comments",
+            "# a\n\n \t\n#luks-bbbb UUID=bbbb none\n",
+            plain,
+            &[],
+            ["", ""],
+        ),
+    ];
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, (what, img, tab, files, [lost, gone])) in cases.iter().enumerate() {
+            let r = t.path().join(format!("root{n}-{i}"));
+            tab_tree(&r, &[("6.12.0-1", Some(img))], tab);
+            for (f, text) in *files {
+                std::fs::write(r.join(f), text).unwrap();
+            }
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {what}: {o:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                "[--force][--kver][6.12.0-1]\n",
+                "{sh:?} {what}"
+            );
+            let mut want = String::new();
+            for (lines, why) in [
+                (lost, "the boot may ask for their passphrases"),
+                (gone, "device not found"),
+            ] {
+                if !lines.is_empty() {
+                    want += &tab_warning_of("of kernel 6.12.0-1", lines, why);
+                }
+            }
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {what}");
+        }
+        // No /etc/crypttab at all.
+        let r = t.path().join(format!("no-tab{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(&both))], "");
+        std::fs::write(r.join("generic"), "").unwrap();
+        std::fs::remove_file(r.join("etc/crypttab")).unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "[--force][--kver][6.12.0-1]\n"
+        );
+    }
+}
+
+/// The forms field 2 takes, tabs, comments, blank lines and a last line
+/// with no newline; what is under the device (an LV's PV); a dracut that
+/// refuses --add-device; a dracut that fails.
+#[test]
+fn dracut_crypttab_forms_and_failures() {
+    let t = crate::testutil::TempDir::new("dracut-tab-forms");
+    let bin = tab_fakes(t.path());
+    let script = tab_script(DRACUT_EACH_KERNEL_TAB);
+    let tmp = t.path().join("tmp");
+    let first = "[--force][--kver][6.12.0-1]\n";
+    let second =
+        "[--force][--kver][6.12.0-1][--add-device][259:0][--add-device][259:4]\n".to_string();
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, dev) in [
+            "UUID=bbbb",
+            "/dev/disk/by-uuid/bbbb",
+            "PARTUUID=bbbb-04",
+            "ID=nvme-x-part4",
+            "/dev/disk/by-label/swap",
+            "/dev/md127",
+            "LABEL=swap",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("form{n}-{i}"));
+            let tab = format!("# swap\n\n \t# x\nluks-bbbb\t{dev}\tnone\tdiscard");
+            tab_tree(&r, &[("6.12.0-1", Some(&tab))], &tab);
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {dev}: {o:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                format!("{first}{second}"),
+                "{sh:?} {dev}"
+            );
+            // 90crypt doesn't follow LABEL=: the line stays lost, and is named.
+            let want = if *dev == "LABEL=swap" {
+                tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-label/swap)")
+            } else {
+                String::new()
+            };
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {dev}");
+        }
+        // On an LV (253:1) whose PV is 259:5: both are dracut's host devices.
+        // By either of its names, but not by the kernel's, which may be another
+        // device's here: that line is only named.
+        for (i, (dev, given)) in [
+            ("/dev/mapper/vg-swap", true),
+            ("/dev/vg/swap", true),
+            ("/dev/dm-1", false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("lv{n}-{i}"));
+            let tab = format!("luks-bbbb {dev} none discard\n");
+            tab_tree(&r, &[("6.12.0-1", Some(&tab))], &tab);
+            std::fs::write(r.join("devs"), format!("{dev} 253:1 61b0 fd 1\n")).unwrap();
+            let dm = r.join("sys/devices/virtual/block/dm-1");
+            for d in ["slaves", "dm"] {
+                std::fs::create_dir_all(dm.join(d)).unwrap();
+            }
+            for (to, l) in [
+                (r.join("sys/dev/block/259:5"), dm.join("slaves/nvme0n1p5")),
+                (dm.clone(), r.join("sys/dev/block/253:1")),
+            ] {
+                std::os::unix::fs::symlink(std::fs::canonicalize(to).unwrap(), l).unwrap();
+            }
+            let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?} {dev}: {o:?}");
+            let (runs, want) = if *given {
+                (
+                    format!(
+                        "{first}[--force][--kver][6.12.0-1][--add-device][253:1][--add-device][259:0][--add-device][259:5]\n"
+                    ),
+                    String::new(),
+                )
+            } else {
+                (
+                    first.to_string(),
+                    tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/dm-1)"),
+                )
+            };
+            assert_eq!(String::from_utf8_lossy(&o.stdout), runs, "{sh:?} {dev}");
+            assert_eq!(String::from_utf8_lossy(&o.stderr), want, "{sh:?} {dev}");
+        }
+        // No --add-device: the plain image is made again, and stands.
+        let r = t.path().join(format!("old{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
+        std::fs::write(r.join("old"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{first}{second}{first}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("img/6.12.0-1")).unwrap(),
+            TAB_ROOT
+        );
+        let lost = tab_warning("of kernel 6.12.0-1", "luks-bbbb (/dev/disk/by-uuid/bbbb)");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            format!("unrecognized option\n{lost}")
+        );
+        // The second run works and the line is still lost (no longer a
+        // host-only image): one warning, for that kernel alone.
+        let r = t.path().join(format!("lost{n}"));
+        let kv = [("6.12.0-1", Some(TAB_SWAP)), ("6.12.0-2", Some(""))];
+        tab_tree(&r, &kv, TAB_EL10);
+        std::fs::write(r.join("generic"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{first}{second}[--force][--kver][6.12.0-2]\n")
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stderr), lost);
+        // dracut's own failure is the step's, at the first run.
+        let r = t.path().join(format!("fail{n}"));
+        tab_tree(&r, &[("6.12.0-1", Some(TAB_SWAP))], TAB_EL10);
+        std::fs::write(r.join("fail"), "").unwrap();
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert_eq!(o.status.code(), Some(3), "{sh:?}: {o:?}");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), first);
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+}
+
+/// Each run, the second and the fallback too, gets the restored image's
+/// kernel modules, resume module and 95resume.conf, in all three scripts.
+#[test]
+fn dracut_crypttab_runs_keep_modules_and_resume() {
+    let t = crate::testutil::TempDir::new("dracut-tab-keep");
+    let bin = tab_fakes(t.path());
+    let tmp = t.path().join("tmp");
+    let (k, name) = ("6.12.0-1", "initramfs-6.12.0-1.img");
+    for (n, sh) in shells().iter().enumerate() {
+        for (i, (script, img)) in [
+            (DRACUT_EACH_KERNEL_TAB, k),
+            (DRACUT_ONE_IMAGE_TAB, name),
+            (DRACUT_ONE_IMAGE_KEEP_MODE_TAB, name),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = t.path().join(format!("root{n}-{i}"));
+            tab_tree(&r, &[(k, None), (name, None)], TAB_EL10);
+            std::fs::remove_dir_all(r.join("lib/modules").join(name)).unwrap();
+            std::fs::write(r.join("img").join(img), TAB_SWAP).unwrap();
+            std::fs::write(
+            r.join("listing"),
+            format!("Image: x\ndracut modules:\ncrypt\nresume\n=====\n-rw-r--r-- 1 root root 9 Dec 12 18:02 lib/modules/{k}/kernel/x.ko\n"),
+        )
+        .unwrap();
+            std::fs::write(r.join("resume"), " resume=/dev/mapper/luks-bbbb ").unwrap();
+            std::fs::write(r.join("old"), "").unwrap();
+            let (args, pre, to) = if *img == k {
+                (String::new(), format!("[--kver][{k}]"), String::new())
+            } else {
+                (
+                    format!("set -- {k} /boot/{name}; "),
+                    String::new(),
+                    format!("[/boot/{name}][{k}]"),
+                )
+            };
+            let o = run_script_in(
+                sh,
+                &format!("{args}{}", tab_script(script)),
+                &bin,
+                &r,
+                &tmp,
+                None,
+            );
+            assert!(o.status.success(), "{sh:?}: {o:?}");
+            let out = String::from_utf8_lossy(&o.stdout);
+            let f = out
+                .split_once("[--include][")
+                .unwrap()
+                .1
+                .split_once(']')
+                .unwrap()
+                .0;
+            assert!(f.starts_with(tmp.to_str().unwrap()), "{out}");
+            let keep = format!(
+                "[--force]{pre}[--add-drivers][ x][--add][resume][--include][{f}][/etc/cmdline.d/95resume.conf]"
+            );
+            assert_eq!(
+                out,
+                format!(
+                    "{keep}{to}\n{keep}[--add-device][259:0][--add-device][259:4]{to}\n{keep}{to}\n"
+                )
+            );
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        }
+    }
+}
+
+/// Gentoo's one image, read by its path: the same.
+#[test]
+fn dracut_one_image_keeps_crypttab() {
+    let t = crate::testutil::TempDir::new("dracut-tab-one");
+    let bin = tab_fakes(t.path());
+    let (k, img) = ("6.18.63-gentoo-dist", "/boot/initramfs-6.18.63.img");
+    let script = format!("set -- {k} {img}; {}", tab_script(DRACUT_ONE_IMAGE_TAB));
+    let tmp = t.path().join("tmp");
+    let both = format!("{TAB_ROOT}{TAB_SWAP}");
+    for (n, sh) in shells().iter().enumerate() {
+        let r = t.path().join(format!("root{n}"));
+        tab_tree(&r, &[("initramfs-6.18.63.img", Some(&both))], TAB_EL10);
+        let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+        assert!(o.status.success(), "{sh:?}: {o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!(
+                "[--force][{img}][{k}]\n[--force][--add-device][259:0][--add-device][259:4][{img}][{k}]\n"
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("img/initramfs-6.18.63.img")).unwrap(),
+            both
+        );
+        // The root's line alone: one run.
+        let r = t.path().join(format!("alone{n}"));
+        tab_tree(&r, &[("initramfs-6.18.63.img", Some(TAB_ROOT))], TAB_EL10);
+        assert_eq!(
+            String::from_utf8_lossy(&run_script_in(sh, &script, &bin, &r, &tmp, None).stdout),
+            format!("[--force][{img}][{k}]\n")
+        );
+    }
+}
+
 /// `DRACUT_ONE_IMAGE_KEEP_MODE` run by sh over a fake tree: dracut (here
 /// one that writes the image under its umask 077) leaves IMAGE 0600, and
 /// the image gets back the mode and owner it had (0644 and this user's);
@@ -406,6 +936,178 @@ fn dracut_one_image_keeps_mode_and_owner() {
     assert_eq!(o.status.code(), Some(3));
     assert_eq!(mode(&img), 0o600);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// `DRACUT_ONE_IMAGE_KEEP_MODE_TAB`: each dracut writes the image under its
+/// umask 077, and it gets back the mode and owner it had after the last:
+/// after one run, after the second (the crypttab line the first lost), and
+/// after the fallback (a dracut that refuses --add-device).  dracut failing,
+/// at the first run or at all, is the script's failure, and nothing is put
+/// back, as without a crypttab.
+#[test]
+fn dracut_one_image_keeps_crypttab_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+    let t = crate::testutil::TempDir::new("dracut-tab-mode");
+    let k = "6.18.63-gentoo-dist";
+    let name = "initramfs-6.18.63.img";
+    let both = format!("{TAB_ROOT}{TAB_SWAP}");
+    let swap = "[--add-device][259:0][--add-device][259:4]";
+    // dracut also writes the image the script names, and chown prints the
+    // owner it's given.
+    let tab = tab_fakes(t.path());
+    let bin = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", format!("exec {tab}/lsinitrd \"$@\"")),
+            (
+                "dracut",
+                format!(
+                    "(umask 077; for a; do i=$z; z=$a; done; rm -f \"$i\"; echo new > \"$i\")\n\
+                     if [ -e \"$R/fail2\" ]; then [ ! -e \"$R/ran\" ] || : > \"$R/fail\"; : > \"$R/ran\"; fi\n\
+                     exec {tab}/dracut \"$@\""
+                ),
+            ),
+            (
+                "stat",
+                format!(
+                    "[ \"$1 $2\" != '-c %a %u:%g' ] || exec /usr/bin/stat \"$@\"; exec {tab}/stat \"$@\""
+                ),
+            ),
+            (
+                "chown",
+                "echo \"chown $1\"; exec /usr/bin/chown \"$@\"".into(),
+            ),
+        ],
+    );
+    let tmp = t.path().join("tmp");
+    // (what, the restored image's crypttab, a file in $R, its runs' extra
+    // arguments, the status); the fallback's lost line is named.
+    let cases: &[(&str, &str, &str, &[&str], i32)] = &[
+        ("one run", TAB_ROOT, "", &[""], 0),
+        ("two runs", &both, "", &["", swap], 0),
+        ("fallback", &both, "old", &["", swap, ""], 0),
+        ("no image crypttab", "", "", &[""], 0),
+        ("dracut fails", &both, "fail", &[""], 3),
+        (
+            "only the first run works",
+            &both,
+            "fail2",
+            &["", swap, ""],
+            3,
+        ),
+    ];
+    for (sh_n, sh) in shells().iter().enumerate() {
+        for (i, (what, img_tab, file, runs, rc)) in cases.iter().enumerate() {
+            for was in [0o644, 0o640] {
+                let r = t.path().join(format!("root{sh_n}-{i}-{was:o}"));
+                tab_tree(&r, &[(name, Some(img_tab))], TAB_EL10);
+                if !file.is_empty() {
+                    std::fs::write(r.join(file), "").unwrap();
+                }
+                let img = r.join(name);
+                std::fs::write(&img, "old").unwrap();
+                std::fs::set_permissions(&img, std::fs::Permissions::from_mode(was)).unwrap();
+                let owner = std::fs::metadata(&img).unwrap();
+                let i = img.display();
+                let script = format!(
+                    "set -- {k} {i}; {}",
+                    tab_script(DRACUT_ONE_IMAGE_KEEP_MODE_TAB)
+                );
+                let o = run_script_in(sh, &script, &bin, &r, &tmp, None);
+                assert_eq!(o.status.code(), Some(*rc), "{sh:?} {what}: {o:?}");
+                let mut want: String = runs
+                    .iter()
+                    .map(|x| format!("[--force]{x}[{i}][{k}]\n"))
+                    .collect();
+                if *rc == 0 {
+                    want += &format!("chown {}:{}\n", owner.uid(), owner.gid());
+                }
+                assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{sh:?} {what}");
+                let err = String::from_utf8_lossy(&o.stderr);
+                let lost = tab_warning(&i.to_string(), "luks-bbbb (/dev/disk/by-uuid/bbbb)");
+                assert_eq!(
+                    err.contains(&lost),
+                    *what == "fallback",
+                    "{sh:?} {what}: {err}"
+                );
+                assert_eq!(
+                    err.contains("warning"),
+                    *what == "fallback",
+                    "{sh:?} {what}: {err}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&img).unwrap(),
+                    "new\n",
+                    "{sh:?} {what}"
+                );
+                assert_eq!(
+                    mode(&img),
+                    if *rc == 0 { was } else { 0o600 },
+                    "{sh:?} {what}"
+                );
+                let now = std::fs::metadata(&img).unwrap();
+                assert_eq!(
+                    (now.uid(), now.gid()),
+                    (owner.uid(), owner.gid()),
+                    "{sh:?} {what}"
+                );
+                if *what == "two runs" {
+                    assert_eq!(
+                        std::fs::read_to_string(r.join("img").join(name)).unwrap(),
+                        both,
+                        "{sh:?}"
+                    );
+                }
+            }
+        }
+    }
+    // No image before: dracut's mode stays, and nothing is chowned.
+    let r = t.path().join("none");
+    tab_tree(&r, &[(name, None)], TAB_EL10);
+    let img = r.join(name);
+    let script = format!(
+        "set -- {k} {}; {}",
+        img.display(),
+        tab_script(DRACUT_ONE_IMAGE_KEEP_MODE_TAB)
+    );
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        !String::from_utf8_lossy(&o.stdout).contains("chown"),
+        "{o:?}"
+    );
+    assert_eq!(mode(&img), 0o600);
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// One source for the four one-image scripts: without a crypttab, what they
+/// were before it; the crypttab ones hold the same mode and owner steps.
+#[test]
+fn dracut_one_image_scripts_share_their_parts() {
+    let (pre, post) = (
+        DRACUT_ONE_IMAGE_KEEP_MODE
+            .split_once("l=$(lsinitrd")
+            .unwrap()
+            .0,
+        DRACUT_ONE_IMAGE_KEEP_MODE
+            .split_once("rm -f \"$f\"; ")
+            .and_then(|(_, p)| p.strip_suffix("exit \"$s\""))
+            .unwrap(),
+    );
+    assert!(pre.contains("stat -c '%a %u:%g'") && post.contains("chown"));
+    let tab = DRACUT_ONE_IMAGE_KEEP_MODE_TAB;
+    assert_eq!(
+        (tab.matches(pre).count(), tab.matches(post).count()),
+        (1, 1)
+    );
+    assert!(
+        tab.find(pre) < tab.find("dracut --force") && tab.rfind("dracut --force") < tab.find(post)
+    );
+    assert_eq!(
+        tab.replace(pre, "k=$1; i=$2; ").replace(post, ""),
+        DRACUT_ONE_IMAGE_TAB
+    );
 }
 
 /// `DRACUT_REBUILD_RESUME`: a drop-in adds the resume module while
@@ -3056,7 +3758,7 @@ fn btrfs_top_level_root_makes_its_subvolumes() {
     // /nix are covered by their own mounts, not aliases.
     let r = text(b.stage(Stage::Restore));
     assert!(
-        r.contains("restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
+        r.contains("restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n"),
         "{r}"
     );
     assert!(!r.contains("--glob-file"), "{r}");
@@ -3359,7 +4061,12 @@ fn mount_restore_boot_close() {
     assert!(root < boot);
     assert!(!m.contains("swap"));
     let r = text(b.stage(Stage::Restore));
-    assert!(r.contains(&format!("RUSTIC_STRICT_EXIT=true rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt' latest /mnt/bko-target\n", crate::load::archprofile::path())), "{r}");
+    assert!(r.contains(&format!("RUSTIC_STRICT_EXIT=true rustic-bko -P {} --repository /srv/repo --password-file /run/pw --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n", crate::load::archprofile::path())), "{r}");
+    // An sftp repository (crate::sftp): rustic-bko's opendal:sftp, the
+    // address and the key in the restore's variables.
+    let sb = built(&["--repo", "sftp://bko@nas.local:2222/srv/bko/l", "--password-file", "/run/pw", "--ssh-key", "/run/k"]);
+    let sr = text(sb.stage(Stage::Restore));
+    assert!(sr.contains(&format!("RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://nas.local:2222 OPENDAL_ROOT=/srv/bko/l OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k rustic-bko -P {} --repository opendal:sftp --password-file /run/pw --no-progress restore ", crate::load::archprofile::path())), "{sr}");
     let bt = text(b.stage(Stage::Boot));
     assert!(
         bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),

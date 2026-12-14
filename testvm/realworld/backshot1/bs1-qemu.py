@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rehearse BackShot1 in QEMU: the real scripts, the way the laptop will run them.
 
-Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--bystander] [--rolog DIR]
+Usage: bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR [--port N] [--nic-slot2] [--reformat MOUNT=TYPE]... [--load-wipes] [--bystander] [--rolog DIR]
                    [--rest-repo URL [--rest-password FILE]] [--detach [--ssh-drop]]
 
 TEST_IMG is an image from "make-img.sh --test".  GUEST_DIR is a UEFI test guest
@@ -121,6 +121,11 @@ its card: mageia10's shorewall (docs/design/mageia.md, Rehearsed).
 
 --reformat goes to bs1-restore, and so to bko-holt load: the restore makes
 that filesystem as TYPE, and bs1-verify checks it is.
+
+--load-wipes goes to bs1-restore (its --plan-only and its restore): the
+script's own release and wipe are skipped and bko-holt load --erase does
+them (docs/design/bs1-all.md, piece c); each restore's attempt must then
+have its load-wipes file and plan.json.
 
 --bystander attaches one more USB disk (usb-storage, serial BKOBYSTANDER)
 at each rescue boot, as the Thinkpad had a second stick: WORK_DIR/
@@ -998,6 +1003,7 @@ def main():
     ap.add_argument("--strip-embedded-key", action="store_true", help="first take the guest's own LUKS key file out of crypttab and its initramfs, so it asks")
     ap.add_argument("--luks-off", action="store_true", help="also check bs1-adopt --luks-off, once")
     ap.add_argument("--reformat", action="append", default=[], metavar="MOUNT=TYPE", help="restore the filesystem at MOUNT as TYPE (bko-holt load --reformat)")
+    ap.add_argument("--load-wipes", action="store_true", help="bs1-restore --load-wipes: bko-holt load --erase releases and wipes the disk, not the script")
     ap.add_argument("--bystander", action="store_true", help="at each rescue boot, one more USB disk that bs1-restore must leave byte for byte as it was")
     ap.add_argument("--detach", action="store_true", help="phase 1 by bs1-backup --detach, polled, as backshot1 phase1 --detach (GF3)")
     ap.add_argument("--ssh-drop", action="store_true", help="with --detach: kill the connection that started phase 1 while it backs up")
@@ -1545,8 +1551,8 @@ def main():
     bs1 = "sudo -n bash /mnt/bs1-backup/backshot1/"
     restores = f"/mnt/bs1-backup/backshot1/runs/{run}/restores"
     distro = run.rsplit("-", 2)[0]
-    # bs1-restore's own options: --fit-largest for --smaller, and --reformat.
-    restore_opts = (" --fit-largest 10" if a.smaller else "") + "".join(f" --reformat {r}" for r in a.reformat)
+    # bs1-restore's own options: --fit-largest for --smaller, --reformat and --load-wipes.
+    restore_opts = (" --fit-largest 10" if a.smaller else "") + "".join(f" --reformat {r}" for r in a.reformat) + (" --load-wipes" if a.load_wipes else "")
     if a.smaller:
         print("== the internal disk is replaced by a blank one 1 GiB smaller", flush=True)
         os.remove(internal)
@@ -1594,6 +1600,9 @@ def main():
                     "echo atimes to put back: $(LC_ALL=C comm -z -23 /run/bko-holt/atimes.before /run/bko-holt/atimes.after | tr -cd \"\\0\" | wc -c) "
                     "of $(tr -cd \"\\0\" </run/bko-holt/atimes.before | wc -c)'")
         check(status == "0", f"restore {attempt} passes")
+        if a.load_wipes:
+            rc, _ = rescue.run(f"sudo -n sh -c 'a=$(ls -d {restores}/*[0-9] | tail -n 1); test -s $a/load-wipes && test -s $a/plan.json'")
+            check(rc == 0, f"restore {attempt} ran with --load-wipes (its attempt's load-wipes and plan.json)")
         if by_name:
             bystander_left_alone(rescue, by_name, by_active, restores)
         rescue.run("sudo -n sh -c 'umount /mnt/bs1-backup; systemctl poweroff'")

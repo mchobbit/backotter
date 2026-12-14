@@ -858,6 +858,14 @@ impl App {
         }
     }
 
+    /// The key bko-holt logs in to URL's server with (`--ssh-key`): the
+    /// session's copy of the one given on Log in, for an sftp address
+    /// only (holt-json.md's open question 49).
+    pub(crate) fn ssh_key_for(&self, url: &str) -> Option<PathBuf> {
+        repo::sftp(url)?;
+        self.ssh_key.clone()
+    }
+
     /// The chosen snapshot's one path when it isn't `/`: an old stick's
     /// (`/mnt/bko-src`), whose tree holds the system under that path and
     /// carries no layout or LUKS2 headers of its own.

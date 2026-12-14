@@ -1,0 +1,1952 @@
+#!/usr/bin/env python3
+"""bs1-all: BackShot1All's driver (docs/design/bs1-all.md, "d. bs1-all").
+
+One lane per testbed (x13, a100, g3), in parallel, each its own queue from
+rows.json; every step a `backshot1 --on CONF STEP` call.  A failed step parks
+its row and the lane goes on with its next row.  On the controller,
+python3's standard library only: Bigfoot (linux-og, the user's word
+2026-12-14), or the Mac.  Its state, backshot1's locks and the run records
+are the controller's own (under its ~/backotter-work).
+
+    bs1-all start [--lanes x13,a100,g3] [--only ROW...] [--rows FILE] --tools DIR
+    bs1-all resume [RUNID]
+    bs1-all status [RUNID] [--json]
+    bs1-all requeue ROW [--from A|B|I|R] [--restage] [RUNID]
+    bs1-all park ROW [--reason TEXT] [RUNID]
+    bs1-all continue LANE go|park|retry [RUNID]
+    bs1-all stop [LANE] [RUNID]
+    bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
+    bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
+
+RUNID defaults to `latest`.  start and resume start the driver apart from the
+shell (its output in RUNDIR/driver.log) and return; the journal
+(RUNDIR/journal) is what to watch.  The driver keeps the controller awake:
+caffeinate on macOS, systemd-inhibit (sleep and idle, block) on Linux, or
+says it can't.  check lists what the controller lacks (its tools and
+~/.ssh/backshot1's keys) in one list and touches no testbed; start refuses
+while that list has anything, and dry-run prints it.  Exit 0; 1 a refusal
+(said why), or check found something missing; 2 usage.
+
+State: ~/backotter-work/bs1all/RUNID/ (BS1ALL_HOME in place of bs1all's
+path).  The environment, for tests and odd setups: BS1ALL_BACKSHOT1 (the
+backshot1 to run), BS1ALL_SSH (the ssh of the REST free-space probe and of the
+bootstrap inputs' lookup), BS1ALL_HOSTS (hosts.json), BS1ALL_CONF_DIR (where
+LANE.conf is), BS1ALL_POLL (seconds between looks at a continue file, 10),
+BS1ALL_TYPED_GRACE (seconds after a typed boot's reboot before
+NEED-PASSPHRASE, 90), BS1ALL_REST_STORE (the REST store's directory: df'd
+here when it exists, as on Bigfoot, else through Chopin;
+/media/DantePool/backotter-backshots), BS1ALL_PLATFORM (sys.platform's
+stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already),
+BS1ALL_RESOLVE (check's name lookups faked: `*` all resolve, else the
+comma-separated names that do); backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR and BS1_KEYS.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import contextlib  # noqa: E402
+import fcntl  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import shlex  # noqa: E402
+import shutil  # noqa: E402
+import socket  # noqa: E402
+import subprocess  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+SELF = Path(__file__).resolve()
+HERE = SELF.parent
+BS1_DIR = HERE.parent
+REPO = HERE.parents[2].parent           # .../testvm/realworld/backshot1/bs1-all -> repo
+REALWORLD = BS1_DIR.parent
+
+LANES = ("x13", "a100", "g3")
+HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R", "B"])}
+UNLOCKS = ("none", "drive", "attended", "mybig512-label")
+XIDS = {"luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot",
+        "deployments", "pve", "zbm-bes", "snapper", "subvols", "default-subvol",
+        "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr", "recovery", "ro-root",
+        "raw-volume"}
+RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+PLACEHOLDER = re.compile(r"\{([A-Z]+)(?::([^}]*))?\}")
+# Steps that change something: a row interrupted in one is parked by resume.
+# The read-only ones run again.
+MUTATING = {"bootstrap", "phase1", "to-stick", "phase2", "reboot", "restart", "adopt", "stage",
+            "drive-label", "put-run", "cycle", "save-run"}
+KV = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
+XC = re.compile(r"^XCHECK\s+(\S+)\s+(PASS|FAIL|NA)\b\s*(.*)$")
+FAILED_AT = re.compile(r"round \d+ of \d+ failed at (\S+)")
+ENTRY_GROWTH = 8
+FREE_MIB_MIN = 4096
+REST_MIN_KIB = 200 * 1024 * 1024
+REST_STORE = "/media/DantePool/backotter-backshots"
+REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local", "df", "-Pk", REST_STORE]
+WAIT_TYPED = "5400"
+NO_SYSTEM = "{lane} shows no system: boot its stick: F12, on g3 Esc at 'leaving the stick'"
+
+
+class Usage(Exception):
+    pass
+
+
+class Refuse(Exception):
+    pass
+
+
+class Park(Exception):
+    def __init__(self, step, log, reason):
+        super().__init__(reason)
+        self.step, self.log, self.reason = step, log, reason
+
+
+class Stopped(Exception):
+    pass
+
+
+class LaneOver(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- helpers
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def env_num(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def home():
+    h = os.environ.get("BS1ALL_HOME")
+    return Path(h) if h else Path.home() / "backotter-work" / "bs1all"
+
+
+def runs_dir():
+    r = os.environ.get("BS1_RUNS_DIR")
+    return Path(r) if r else Path.home() / "backotter-work" / "backshot1-runs"
+
+
+def lock_dir():
+    d = os.environ.get("BS1_LOCK_DIR")
+    return Path(d) if d else Path.home() / "backotter-work" / "backshot1-locks"
+
+
+def backshot1_path():
+    return os.environ.get("BS1ALL_BACKSHOT1") or str(BS1_DIR / "backshot1")
+
+
+def conf_dir():
+    d = os.environ.get("BS1ALL_CONF_DIR")
+    return Path(d) if d else BS1_DIR
+
+
+def keys_dir():
+    k = os.environ.get("BS1_KEYS")
+    return Path(k) if k else Path.home() / ".ssh" / "backshot1"
+
+
+def rest_store():
+    return os.environ.get("BS1ALL_REST_STORE") or REST_STORE
+
+
+def platform():
+    return os.environ.get("BS1ALL_PLATFORM") or sys.platform
+
+
+def hosts_file():
+    h = os.environ.get("BS1ALL_HOSTS")
+    return Path(h) if h else REPO / "testvm" / "hosts.json"
+
+
+def farm_hosts():
+    """hosts.json's enabled hosts with an ssh name, less Bigfoot (only Chopin talks to it, CLAUDE.md)"""
+    hosts = json.loads(hosts_file().read_text())["hosts"]
+    return [h for h in hosts if h.get("enabled") and h.get("name") != "bigfoot" and h.get("ssh")]
+
+
+RESOLVE_TIMEOUT = 5
+NOT_LOOKED_UP = set(LANES) | {"choubox", "thinkpad", "bigfoot"}   # testbeds (and Bigfoot): never asked
+
+
+def ssh_host(target):
+    return target.rsplit("@", 1)[-1]
+
+
+def resolve_names(names, timeout=RESOLVE_TIMEOUT):
+    """{name: None or why not}: a lookup only (ssh -G's HostName, then getaddrinfo), no connection."""
+    fake = os.environ.get("BS1ALL_RESOLVE")
+    if fake is not None:
+        ok = {n.strip() for n in fake.split(",") if n.strip()}
+        return {n: None if "*" in ok or n in ok else "doesn't resolve (fake)" for n in names}
+    res = {n: f"no answer in {timeout} s" for n in names}
+
+    def one(n):
+        target = n
+        ssh = shutil.which("ssh")
+        if ssh:
+            try:   # -G prints the configuration ssh would use and connects to nothing
+                g = subprocess.run([ssh, "-G", n], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=timeout)
+                m = re.search(r"^hostname\s+(\S+)", g.stdout, re.M)
+                if g.returncode == 0 and m:
+                    target = m.group(1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            socket.getaddrinfo(target, 22, proto=socket.IPPROTO_TCP)
+            res[n] = None
+        except (OSError, UnicodeError) as e:
+            res[n] = f"doesn't resolve ({target}: {e})"
+
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in names]
+    for t in threads:
+        t.start()
+    end = time.monotonic() + timeout + 1
+    for t in threads:
+        t.join(max(0, end - time.monotonic()))
+    return dict(res)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def alive(pid):
+    """A live bs1-all process with this pid (not another that took the number)."""
+    try:
+        pid = int(pid)
+        os.kill(pid, 0)
+    except (ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "bs1-all" in out
+
+
+def read_pid(path):
+    try:
+        return Path(path).read_text().split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def drivers_alive():
+    """(path, pid) of every live driver or lane process of any run."""
+    out = []
+    h = home()
+    if not h.is_dir():
+        return out
+    for p in list(h.glob("*/pid")) + list(h.glob("*/*/pid")):
+        if p.parent.is_symlink() or p.parent.parent.is_symlink():
+            continue
+        pid = read_pid(p)
+        if pid and alive(pid):
+            out.append((str(p), pid))
+    return out
+
+
+def dry_join(words):
+    """shlex.join, but placeholders such as <RUN of phase1> as they are."""
+    return " ".join(w if re.match(r"^(<[^<>]+>|[<>\w@%+=:,./{}-]+)$", w) else shlex.quote(w) for w in words)
+
+
+def parse_out(text):
+    kv, xc, failed_at, last = {}, [], None, ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            last = s
+        m = KV.match(s)
+        if m:
+            kv[m.group(1)] = m.group(2)
+        m = XC.match(s)
+        if m:
+            xc.append([m.group(1), m.group(2), m.group(3)])
+        m = FAILED_AT.search(s)
+        if m:
+            failed_at = m.group(1)
+    return kv, xc, failed_at, last
+
+
+# ---------------------------------------------------------------- rows.json
+
+def load_rows(path):
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Refuse(f"can't read {path}: {e}")
+    errs = validate(doc)
+    if errs:
+        raise Refuse(f"{path} isn't valid:\n  " + "\n  ".join(errs))
+    return doc
+
+
+def validate(doc):
+    errs = []
+
+    def typ(obj, k, t, where, need=True):
+        if k not in obj:
+            if need:
+                errs.append(f"{where}: no {k}")
+            return False
+        if not isinstance(obj[k], t) or (t is int and isinstance(obj[k], bool)):
+            errs.append(f"{where}: {k} isn't {getattr(t, '__name__', t)}")
+            return False
+        return True
+
+    if not isinstance(doc, dict):
+        return ["the top level isn't an object"]
+    if doc.get("schema") != 1:
+        errs.append("schema isn't 1")
+    lanes = doc.get("lanes")
+    if not isinstance(lanes, dict) or not lanes:
+        errs.append("no lanes")
+        lanes = {}
+    for name, l in lanes.items():
+        if name not in LANES:
+            errs.append(f"lane {name}: not one of {', '.join(LANES)}")
+        if not isinstance(l, dict):
+            errs.append(f"lane {name} isn't an object")
+            continue
+        typ(l, "conf", str, f"lane {name}")
+        typ(l, "serial", str, f"lane {name}")
+    rows = doc.get("rows")
+    if not isinstance(rows, list):
+        return errs + ["rows isn't a list"]
+    seen = set()
+    for i, r in enumerate(rows):
+        where = f"row {i}"
+        if not isinstance(r, dict):
+            errs.append(f"{where} isn't an object")
+            continue
+        if typ(r, "id", str, where):
+            where = f"row {r['id']}"
+            if not ID_RE.match(r["id"]):
+                errs.append(f"{where}: id isn't a plain name")
+            if r["id"] in seen:
+                errs.append(f"{where}: id used twice")
+            seen.add(r["id"])
+        for k in ("os", "stack"):
+            typ(r, k, str, where)
+        for k, t in (("attended", bool), ("est_min", int), ("halves", list)):
+            typ(r, k, t, where)
+        for k, t in (("extra_checks", list), ("known_diffs", dict), ("adopt_before_b", bool),
+                     ("prompts", int), ("first_boot_typed", bool), ("table_row", int),
+                     ("waiting", str), ("notes", str)):
+            typ(r, k, t, where, need=False)
+        waiting = bool(r.get("waiting"))
+        if r.get("lane") not in lanes:
+            errs.append(f"{where}: lane {r.get('lane')!r} isn't one of the lanes")
+        if r.get("unlock") not in UNLOCKS:
+            errs.append(f"{where}: unlock {r.get('unlock')!r} isn't one of {', '.join(UNLOCKS)}")
+        if r.get("mode") not in ("cycle", "steps"):
+            errs.append(f"{where}: mode {r.get('mode')!r} isn't cycle or steps")
+        if r.get("mode") == "cycle" and r.get("unlock") == "attended" and not waiting:
+            errs.append(f"{where}: cycle mode with unlock attended (cycle refuses attended runs: mode steps)")
+        kind = r.get("kind")
+        if kind not in HALVES_OK:
+            errs.append(f"{where}: kind {kind!r} isn't library or bootstrap")
+            continue
+        if isinstance(r.get("halves"), list) and r["halves"] not in HALVES_OK[kind]:
+            errs.append(f"{where}: halves {r['halves']} aren't one of {list(HALVES_OK[kind])}")
+        for x in r.get("extra_checks", []) if isinstance(r.get("extra_checks"), list) else []:
+            if not isinstance(x, str) or not (x in XIDS or (x.startswith("nvram-entry=") and len(x) > 12)):
+                errs.append(f"{where}: extra check {x!r} isn't an xcheck id")
+        kd = r.get("known_diffs")
+        if isinstance(kd, dict):
+            for h, paths in kd.items():
+                if h not in (r.get("halves") or []) or not isinstance(paths, list):
+                    errs.append(f"{where}: known_diffs {h}: not a half of the row, or not a list")
+        if r.get("adopt_before_b") and "B" not in (r.get("halves") or []):
+            errs.append(f"{where}: adopt_before_b without a B half")
+        if "origin_serial" not in r:
+            errs.append(f"{where}: no origin_serial")
+        if kind == "library":
+            if typ(r, "run", str, where) and not RUN_RE.match(r["run"]):
+                errs.append(f"{where}: run {r['run']!r} isn't a run's name")
+            if not isinstance(r.get("origin_serial"), str) or not r.get("origin_serial"):
+                errs.append(f"{where}: a library row needs origin_serial")
+            if r.get("import") not in ("copy", "none"):
+                errs.append(f"{where}: import {r.get('import')!r} isn't copy or none")
+            if "bootstrap" in r:
+                errs.append(f"{where}: a library row has no bootstrap")
+        else:
+            if "run" in r:
+                errs.append(f"{where}: a bootstrap row has no run")
+            if typ(r, "bootstrap", dict, where):
+                errs += validate_bootstrap(r["bootstrap"], where, waiting)
+    return errs
+
+
+def validate_bootstrap(b, where, waiting):
+    errs = []
+    if not isinstance(b.get("script"), str) or not re.match(r"^[A-Za-z0-9._-]+$", b.get("script", "")):
+        errs.append(f"{where}: bootstrap.script isn't a file name in testvm/realworld/")
+    elif not waiting and not (REALWORLD / b["script"]).is_file():
+        errs.append(f"{where}: no testvm/realworld/{b['script']}")
+    names = set()
+    inputs = b.get("inputs", [])
+    if not isinstance(inputs, list):
+        errs.append(f"{where}: bootstrap.inputs isn't a list")
+        inputs = []
+    for inp in inputs:
+        if not isinstance(inp, dict) or not isinstance(inp.get("name"), str) or "/" in inp.get("name", "/") \
+                or not isinstance(inp.get("dirs"), list) or not inp["dirs"] \
+                or not all(isinstance(d, str) and d.startswith("/") for d in inp["dirs"]):
+            errs.append(f"{where}: a bootstrap input isn't {{name, dirs: [absolute dirs]}}")
+            continue
+        names.add(inp["name"])
+    args = b.get("args")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        errs.append(f"{where}: bootstrap.args isn't a list of strings")
+        args = []
+    for a in args:
+        for m in PLACEHOLDER.finditer(a):
+            k, v = m.group(1), m.group(2)
+            if k == "INPUT":
+                if v not in names:
+                    errs.append(f"{where}: {m.group(0)} names no input")
+            elif k not in ("SERIAL", "KEYS", "HOST", "DIR") or v is not None:
+                errs.append(f"{where}: unknown placeholder {m.group(0)}")
+    w = b.get("with", [])
+    if not isinstance(w, list) or not all(isinstance(p, str) for p in w):
+        errs.append(f"{where}: bootstrap.with isn't a list of repo paths")
+    else:
+        for p in w:
+            if p.startswith("/") or ".." in Path(p).parts:
+                errs.append(f"{where}: bootstrap.with {p!r} isn't a path in the repo")
+            elif not waiting and not (REPO / p).is_file():
+                errs.append(f"{where}: bootstrap.with: no {p} in the repo")
+    if not isinstance(b.get("ok"), str) or (not b.get("ok") and not waiting):
+        errs.append(f"{where}: bootstrap.ok isn't the last line a good run prints")
+    lm = b.get("limit_min", 120)
+    if not isinstance(lm, int) or isinstance(lm, bool) or lm <= 0:
+        errs.append(f"{where}: bootstrap.limit_min isn't a positive integer")
+    return errs
+
+
+def plan_lanes(doc, lanes, only):
+    """{lane: [row ids in order]}, [(id, lane, why skipped)]."""
+    ids = {r["id"] for r in doc["rows"]}
+    for o in only or []:
+        if o not in ids:
+            raise Refuse(f"--only {o}: no such row")
+    queues = {l: [] for l in lanes}
+    skipped = []
+    for r in doc["rows"]:
+        if only and r["id"] not in only:
+            continue
+        if r["lane"] not in queues:
+            continue
+        if r.get("waiting"):
+            skipped.append((r["id"], r["lane"], "waiting: " + r["waiting"]))
+            continue
+        queues[r["lane"]].append(r["id"])
+    return queues, skipped
+
+
+def pick_lanes(doc, arg):
+    lanes = [l for l in LANES if l in doc["lanes"]]
+    if arg:
+        want = [x for x in arg.split(",") if x]
+        for x in want:
+            if x not in doc["lanes"]:
+                raise Usage(f"--lanes: {x} isn't a lane of the rows file ({', '.join(lanes)})")
+        lanes = [l for l in lanes if l in want]
+    return lanes
+
+
+def record_dir(serial, run):
+    return runs_dir() / serial / run
+
+
+def has_record(serial, run):
+    return (record_dir(serial, run) / "layout.json").is_file()
+
+
+# ---------------------------------------------------------------- a run's state
+
+class Run:
+    def __init__(self, rundir):
+        self.dir = Path(rundir)
+        self.id = self.dir.name
+
+    @property
+    def info(self):
+        return json.loads((self.dir / "run.json").read_text())
+
+    def rows(self):
+        return json.loads((self.dir / "rows.json").read_text())
+
+    def lanes(self):
+        return self.info["lanes"]
+
+    @contextlib.contextmanager
+    def locked(self):
+        with open(self.dir / "state.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+    def state(self, lane):
+        return json.loads((self.dir / lane / "state.json").read_text())
+
+    def put_state(self, lane, st):
+        write_atomic(self.dir / lane / "state.json", json.dumps(st, indent=1, sort_keys=True) + "\n")
+
+    def update(self, lane, fn):
+        with self.locked():
+            st = self.state(lane)
+            r = fn(st)
+            self.put_state(lane, st)
+            return st if r is None else r
+
+    def journal(self, lane, row, step, status, detail):
+        line = journal_line(lane, row, step, status, detail)
+        files = [self.dir / "journal"]
+        if lane not in (None, "", "-"):
+            files.append(self.dir / lane / "journal")
+        for p in files:
+            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+
+
+def journal_line(lane, row, step, status, detail):
+    def field(x):
+        x = "-" if x in (None, "") else str(x)
+        return re.sub(r"\s+", "_", x)
+    d = " ".join(str(detail).split()) if detail not in (None, "") else "-"
+    head = f"{now()} {field(lane)} {field(row)} {field(step)} {status} "
+    b = (head + d).encode()
+    if len(b) > 4000:
+        b = b[:4000].decode(errors="ignore").encode() + b" [cut]"
+    return b + b"\n"
+
+
+def resolve_run(runid):
+    runid = runid or "latest"
+    p = home() / runid
+    if not p.exists():
+        raise Refuse(f"no run {runid} in {home()}")
+    p = p.resolve()
+    if not (p / "run.json").is_file():
+        raise Refuse(f"{p} has no run.json")
+    return Run(p)
+
+
+def new_state(queue):
+    return {"queue": list(queue), "current": None, "done": {}, "parked": {}, "start_half": {},
+            "label_mode": None, "entries_baseline": None, "where": None, "restage": False}
+
+
+# ---------------------------------------------------------------- the lane
+
+class Lane:
+    """One testbed's queue.  dry: print the steps, run nothing, keep no state."""
+
+    def __init__(self, name, lane_cfg, run=None, dry=False, rows=None, out=sys.stdout):
+        self.name = name
+        self.conf_name = lane_cfg["conf"]
+        self.serial = lane_cfg["serial"]
+        self.run = run
+        self.dry = dry
+        self.out = out
+        self.bs1 = backshot1_path()
+        self.rows_doc = rows
+        if run:
+            self.dir = run.dir / name
+            self.tools = str(run.dir / "tools")
+            self.own_conf = self.conf_name
+            self.m512_conf = str(run.dir / "confs" / f"{name}-mybig512.conf")
+        else:
+            self.dir = None
+            self.tools = "<RUN>/tools"
+            self.own_conf = self.conf_name
+            self.m512_conf = f"<RUN>/confs/{name}-mybig512.conf"
+        self.conf = self.own_conf
+        self.row = None
+        self.half = None
+        self.seq = 0
+        self.memo = {}
+        self.replay_until = None
+        self.dry_state = new_state([])
+        self.dry_state["where"] = "host"
+
+    # -- state
+    def st(self):
+        return self.dry_state if self.dry else self.run.state(self.name)
+
+    def update(self, fn):
+        if self.dry:
+            fn(self.dry_state)
+            return self.dry_state
+        return self.run.update(self.name, fn)
+
+    def journal(self, step, status, detail="", row=None):
+        if self.dry:
+            return
+        r = row if row is not None else (self.row["id"] if self.row else "-")
+        self.run.journal(self.name, r, step, status, detail)
+
+    def say(self, text):
+        if self.dry:
+            print(text, file=self.out)
+
+    def stop_asked(self):
+        return not self.dry and ((self.dir / "stop").exists() or (self.run.dir / "stop").exists())
+
+    def set_current(self, **kw):
+        if self.dry or not self.row:
+            return
+
+        def f(st):
+            if st.get("current"):
+                st["current"].update(kw)
+        self.update(f)
+
+    def logpath(self, step):
+        key = self.row["id"] if self.row else "_lane"
+        d = self.dir / "logs" / key
+        d.mkdir(parents=True, exist_ok=True)
+        n = len([p for p in d.iterdir() if p.suffix == ".log"]) + 1
+        return d / f"{n:02d}-{step}.log"
+
+    # -- one step
+    def jstep(self, step, label):
+        return label or (f"{self.half}.{step}" if self.half else step)
+
+    def replayed(self, seq):
+        if self.replay_until is not None and seq < self.replay_until:
+            m = self.memo.get(str(seq))
+            if m is not None:
+                return m
+        if self.replay_until is not None and seq >= self.replay_until:
+            self.replay_until = None
+        return None
+
+    def remember(self, seq, res):
+        if self.dry or not self.row:
+            return
+        self.memo[str(seq)] = res
+
+        def f(st):
+            c = st.get("current")
+            if c:
+                c.setdefault("memo", {})[str(seq)] = res
+                c["seq"] = seq + 1
+                c["running"] = False
+        self.update(f)
+
+    def boundary(self, seq, jstep):
+        if self.stop_asked():
+            raise Stopped(f"stop asked, before {jstep}")
+
+    def do(self, step, args=(), label=None, conf=None, env=None, typed=None, internal=None):
+        """Run `backshot1 --on CONF STEP ARGS` (or a driver check: internal)."""
+        seq = self.seq
+        self.seq += 1
+        js = self.jstep(step, label)
+        m = self.replayed(seq)
+        if m is not None:
+            return m
+        conf = conf or self.conf
+        cmd = [self.bs1, "--on", conf, step, *args]
+        if self.dry:
+            return self.dry_do(step, args, js, conf, typed, internal)
+        self.boundary(seq, js)
+        log = self.logpath(step)
+        self.set_current(step=js, cmd=step, seq=seq, running=True, since=now(), log=str(log))
+        shown = shlex.join(["backshot1", "--on", os.path.basename(conf), step, *args]) if internal is None else step
+        self.journal(js, "START", shown)
+        if internal is not None:
+            with open(log, "w") as f:
+                rc, kv = internal(f)
+            text = log.read_text(errors="replace")
+            _, xc, failed_at, last = parse_out(text)
+        else:
+            rc = self.exec(cmd, log, env or {}, typed, js)
+            text = log.read_text(errors="replace")
+            kv, xc, failed_at, last = parse_out(text)
+        res = {"rc": rc, "kv": kv, "xc": xc, "failed_at": failed_at, "log": str(log), "step": js,
+               "last": last[-300:]}
+        self.remember(seq, res)
+        if rc == 0 and kv.get("REST_FREE") == "unknown":
+            self.journal(js, "OK", "rest-free unknown")
+        elif rc == 0:
+            keep = {k: v for k, v in kv.items() if k in ("WHERE", "HOST", "RESCUE", "RUN", "ENTRIES", "UNLOCK",
+                                                       "LABEL", "MODE", "FREE_MIB", "KEY", "HOLD", "AVAIL_KIB")}
+            if xc:
+                keep["XCHECK"] = ",".join(f"{i}:{s}" for i, s, _ in xc)
+            self.journal(js, "OK", " ".join(f"{k}={v}" for k, v in keep.items()) or "-")
+        else:
+            self.journal(js, "FAIL", f"exit {rc}; log {log}; {last[-300:]}")
+        return res
+
+    def exec(self, cmd, log, env_extra, typed, js):
+        env = os.environ.copy()
+        env["BS1_STATE"] = str(self.dir / "bs1-state")
+        env["BS1_RESTORE_LIMIT"] = "90"
+        env.update(env_extra)
+        with open(log, "wb") as f:
+            f.write(f"# {now()} {shlex.join(cmd)}\n".encode())
+            f.flush()
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
+                                     env=env, pass_fds=(9,))
+            except OSError as e:
+                f.write(f"bs1-all: can't run {cmd[0]}: {e}\n".encode())
+                return 127
+            if typed:
+                try:
+                    p.wait(timeout=env_num("BS1ALL_TYPED_GRACE", 90))
+                except subprocess.TimeoutExpired:
+                    self.journal(js, "NEED-PASSPHRASE", typed)
+            return p.wait()
+
+    def dry_do(self, step, args, js, conf, typed, internal):
+        if internal is not None:
+            self.say(f"    {js}: (driver) {internal.__doc__ or step}")
+        else:
+            line = dry_join(["backshot1", "--on", conf, step, *args])
+            if typed:
+                env = "BS1_WAIT_HOST=5400 "
+                line = f"{env}{line}   # typed boot: NEED-PASSPHRASE after 90 s"
+            self.say(f"    {js}: {line}")
+        kv = {"where": {"WHERE": "host"}, "drive-info": {"KEY": "present", "FREE_MIB": "999999"},
+              "entries": {"ENTRIES": "0"}, "phase1": {"RUN": "<RUN of phase1>"},
+              "rest-free": {"AVAIL_KIB": str(REST_MIN_KIB)}}.get(step, {})
+        return {"rc": 0, "kv": kv, "xc": [], "failed_at": None, "log": "-", "step": js, "last": ""}
+
+    def must(self, step, args=(), **kw):
+        r = self.do(step, args, **kw)
+        if r["rc"] != 0:
+            raise Park(r["step"], r["log"], f"exit {r['rc']}: {r['last']}")
+        return r
+
+    def ask(self, label, question):
+        """WAIT-USER: the answer (go, park or retry) from LANE/continue."""
+        seq = self.seq
+        self.seq += 1
+        m = self.replayed(seq)
+        if m is not None:
+            return m["word"]
+        if self.dry:
+            return "go"
+        self.boundary(seq, label)
+        q = f"{question} (bs1-all continue {self.name} go|park|retry)"
+        write_atomic(self.dir / "WAIT-USER", q + "\n")
+        self.journal(label, "WAIT-USER", q)
+        cont = self.dir / "continue"
+        while True:
+            if cont.exists():
+                try:
+                    word = cont.read_text().strip() or "go"
+                except OSError:
+                    word = "go"
+                cont.unlink(missing_ok=True)
+                if word not in ("go", "park", "retry"):
+                    self.journal(label, "WAIT-USER", f"\"{word}\" isn't go, park or retry: still waiting")
+                    continue
+                break
+            if self.stop_asked():
+                raise Stopped(f"stop asked, waiting at {label}")
+            time.sleep(env_num("BS1ALL_POLL", 10))
+        (self.dir / "WAIT-USER").unlink(missing_ok=True)
+        self.journal(label, "CONTINUE", word)
+        self.remember(seq, {"word": word})
+        return word
+
+    # -- the lane's life
+    def main(self, resume):
+        write_atomic(self.dir / "pid", f"{os.getpid()}\n")
+        try:
+            self.take_lock()
+            st = self.st()
+            cur = st.get("current")
+            if cur and cur.get("running") and cur.get("cmd") in MUTATING:
+                self.park_now(cur["row"], cur["step"], cur.get("log", "-"), f"interrupted at {cur['step']}")
+                cur = None
+            self.lane_start(resume_row=bool(cur))
+            while True:
+                if self.stop_asked():
+                    raise Stopped("stop asked")
+                st = self.st()
+                cur = st.get("current")
+                if cur:
+                    self.run_row(cur["row"], resume=cur)
+                    continue
+                if not st["queue"]:
+                    break
+                # The row stays queued until run_row makes it current in the same locked
+                # update: a stop or a kill while it waits for a system loses no row.
+                self.run_row(st["queue"][0], from_queue=True)
+            self.lane_end()
+        except Stopped as e:
+            self.row = None
+            self.half = None
+            self.journal("lane.end", "OK", f"stopped: {e}", row="-")
+        except LaneOver as e:
+            self.row = None
+            self.half = None
+            self.journal("lane.end", "FAIL", str(e), row="-")
+        except Exception as e:  # noqa: BLE001 - said in the journal, the traceback in driver.log
+            self.row = None
+            self.half = None
+            self.journal("lane.end", "FAIL", f"the lane crashed: {type(e).__name__}: {e} (driver.log)", row="-")
+            raise
+        finally:
+            (self.dir / "pid").unlink(missing_ok=True)
+
+    def take_lock(self):
+        d = lock_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"{self.serial}.lock"
+        while True:
+            fd = os.open(f, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                try:
+                    who = f.read_text().strip()
+                except OSError:
+                    who = "?"
+                self.ask("lane.start", f"another driver holds {f} ({who}): retry when it is gone")
+                continue
+            if fd != 9:
+                os.dup2(fd, 9)
+                os.close(fd)
+            os.set_inheritable(9, True)
+            os.ftruncate(9, 0)
+            os.write(9, f"pid {os.getpid()}, \"bs1-all lane {self.name}\" run {self.run.id}, "
+                        f"since {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+            return
+
+    def where_loop(self, label):
+        """where, until the testbed shows a system: host or rescue."""
+        while True:
+            r = self.do("where", label=label)
+            w = r["kv"].get("WHERE", "none") if r["rc"] == 0 else "none"
+            if w in ("host", "rescue"):
+                self.update(lambda s: s.__setitem__("where", w))
+                return w
+            self.update(lambda s: s.__setitem__("where", "none"))
+            self.ask(label, NO_SYSTEM.format(lane=self.name))
+
+    def lane_step(self, step, args=(), label="lane.start", conf=None):
+        """A lane-level step; its failure is WAIT-USER (go: on, retry, park: end the lane)."""
+        while True:
+            r = self.do(step, args, label=label, conf=conf)
+            if r["rc"] == 0:
+                return r
+            w = self.ask(label, f"{step} failed (exit {r['rc']}): log {r['log']}. go: carry on, "
+                                f"retry: run it again, park: end the lane")
+            if w == "go":
+                return r
+            if w == "park":
+                raise LaneOver(f"ended by the user after {step} failed")
+
+    def stage(self, where, label="stage", conf=None):
+        args = ["--rescue", self.tools] if where == "rescue" else [self.tools]
+        r = self.lane_step("stage", args, label=label, conf=conf) if not self.row else self.must("stage", args, label=label, conf=conf)
+        if not self.dry and r["rc"] == 0:
+            sums = " ".join(f"{b}={sha256(Path(self.tools) / b)}" for b in ("bko-holt", "rustic-bko")
+                            if (Path(self.tools) / b).is_file())
+            self.journal(label, "OK", f"tools {sums}")
+        return r
+
+    def lane_start(self, resume_row):
+        self.row = None
+        self.half = None
+        self.journal("lane.start", "START", f"{self.conf_name} {self.serial}" + (" (resume)" if resume_row else ""), row="-")
+        if self.dry:
+            self.say(f"  lane.start:")
+        w = self.where_loop("lane.start")
+        if resume_row:
+            return
+        self.lane_step("drive-label", ["own"], label="label", conf=self.own_conf)
+        self.update(lambda s: s.__setitem__("label_mode", "own"))
+        self.stage(w)
+        while True:
+            r = self.lane_step("drive-info")
+            if r["kv"].get("KEY") == "present":
+                break
+            if self.ask("lane.start", f"{self.name}'s drive has no keys/disk-passphrase (KEY={r['kv'].get('KEY', '?')})") == "go":
+                break
+        if w == "host":
+            r = self.do("entries", label="lane.start")
+            n = r["kv"].get("ENTRIES", "")
+            if r["rc"] == 0 and n.isdigit() and not self.dry:
+                self.update(lambda s: s.__setitem__("entries_baseline", int(n)))
+        self.check_records()
+
+    def check_records(self):
+        rows = {r["id"]: r for r in self.rows()["rows"]}
+        dry_parked = []
+        for rid in list(self.st()["queue"]):
+            r = rows.get(rid)
+            if not r or r["kind"] != "library":
+                continue
+            if has_record(self.serial, r["run"]):
+                continue
+            if r["origin_serial"] != self.serial and has_record(r["origin_serial"], r["run"]):
+                why = (f"the record is under {r['origin_serial']}, and backshot1 on {self.name} reads "
+                       f"{runs_dir() / self.serial}: copy it there")
+            elif r["import"] == "copy":
+                why = "no record: run bs1-import-library"
+            else:
+                if self.dry:
+                    self.say(f"    lane.records: backshot1 --on {self.conf} save-run {r['run']}   # {rid}: no record here yet")
+                    continue
+                res = self.do("save-run", [r["run"]], label="lane.records")
+                if res["rc"] == 0 and has_record(self.serial, r["run"]):
+                    continue
+                why = f"no record, and save-run from the drive failed (exit {res['rc']}): log {res['log']}"
+            if self.dry:
+                dry_parked.append(rid)
+                continue
+            self.update(lambda s, rid=rid: s["queue"].remove(rid) if rid in s["queue"] else None)
+            self.park_now(rid, "lane.start", "-", why)
+        if dry_parked:
+            self.say(f"    lane.records: {len(dry_parked)} library rows have no controller record: PARKED at "
+                     f"lane.start unless bs1-import-library runs first (listed at the end)")
+
+    def lane_end(self):
+        self.row = None
+        self.half = None
+        if self.dry:
+            self.say("  lane.end:")
+        r = self.do("drive-label", ["own"], label="lane.end", conf=self.own_conf)
+        if r["rc"] == 0:
+            self.update(lambda s: s.__setitem__("label_mode", "own"))
+        if self.st().get("where") == "host":
+            self.do("hold", ["off"], label="lane.end", conf=self.own_conf)
+        st = self.st()
+        done = sum(1 for d in st["done"].values() if d.get("complete"))
+        self.journal("lane.end", "OK", f"done={done} parked={len(st['parked'])}", row="-")
+
+    def rows(self):
+        return self.rows_doc if self.dry else self.run.rows()
+
+    # -- parking
+    def park_now(self, rid, step, log, reason):
+        def f(st):
+            st["parked"][rid] = {"step": step, "log": log, "at": now(), "reason": reason}
+            if st.get("current") and st["current"].get("row") == rid:
+                st["current"] = None
+        self.update(f)
+        self.journal(step, "PARKED", f"at {step}: {reason}; log {log}", row=rid)
+
+    # -- a row
+    def run_row(self, rid, resume=None, from_queue=False):
+        """from_queue: rid is the queue's head; it leaves the queue only as it becomes current."""
+        rows = {r["id"]: r for r in self.rows()["rows"]}
+        row = rows.get(rid)
+        if row is None:
+            def unqueue(s):
+                if from_queue and rid in s["queue"]:
+                    s["queue"].remove(rid)
+            self.update(unqueue)
+            self.park_now(rid, "lane.start", "-", "no such row in the run's rows.json")
+            return
+        self.row = None
+        self.half = None
+        if not resume:
+            where = self.st().get("where")
+            if where not in ("host", "rescue"):
+                where = self.where_loop("row")
+        self.row = row
+        self.seq = 0
+        if resume:
+            self.memo = dict(resume.get("memo") or {})
+            self.replay_until = resume.get("seq", 0)
+            ctx = resume["ctx"]
+            self.journal("row", "START", f"resumed at step {self.replay_until} ({resume.get('step') or '-'})")
+        else:
+            self.memo = {}
+            self.replay_until = None
+            got = []
+
+            def f(s):
+                if from_queue:
+                    if rid not in s["queue"]:
+                        return      # parked or moved by the session while the lane waited
+                    s["queue"].remove(rid)
+                start = s["start_half"].get(rid) or row["halves"][0]
+                c = {"where": where, "start_half": start, "restage": bool(s.get("restage"))}
+                s["start_half"].pop(rid, None)
+                s["restage"] = False
+                s["current"] = {"row": rid, "half": None, "step": None, "seq": 0, "since": now(),
+                                "running": False, "memo": {}, "ctx": c}
+                got.append(c)
+            self.update(f)
+            if not got:
+                self.row = None
+                return
+            ctx = got[0]
+            start = ctx["start_half"]
+            if self.dry:
+                self.say(f"  {rid}: {row['os']} ({row['kind']}, {row['mode']}, unlock {row['unlock']}, "
+                         f"halves {','.join(row['halves'][row['halves'].index(start):])}, est. {row['est_min']} min)")
+            self.journal("row", "START", f"{row['os']}; halves from {start}; where {where}")
+        try:
+            self.row_body(row, ctx)
+        except Park as p:
+            self.half = None
+            self.park_now(rid, p.step, p.log, p.reason)
+            self.row = None
+            r = self.do("where", label="lane.where")
+            w = r["kv"].get("WHERE", "none") if r["rc"] == 0 else "none"
+            self.update(lambda s: s.__setitem__("where", w))
+            return
+        finally:
+            self.half = None
+        self.update(lambda s: s.__setitem__("current", None))
+        self.journal("row", "OK", "passed " + ",".join(row["halves"][row["halves"].index(ctx["start_half"]):]))
+        self.row = None
+
+    def row_body(self, row, ctx):
+        want = "mybig512" if row["unlock"] == "mybig512-label" else "own"
+        r = self.do("drive-label", [want], label="label", conf=self.own_conf)
+        if r["rc"] != 0:
+            raise Park("label", r["log"], f"drive-label {want}: exit {r['rc']}: {r['last']}")
+        self.update(lambda s: s.__setitem__("label_mode", want))
+        self.conf = self.m512_conf if want == "mybig512" else self.own_conf
+        try:
+            if ctx.get("restage"):
+                self.stage(ctx["where"], label="stage")
+            halves = row["halves"][row["halves"].index(ctx["start_half"]):]
+            for i, h in enumerate(halves):
+                self.half = h
+                self.set_current(half=h)
+                if h == "A":
+                    self.must("put-run", ["--if-missing", row["run"]])
+                run = getattr(self, "half_" + h)(row, ctx)
+                self.half_done(row, h, run)
+        finally:
+            self.conf = self.own_conf
+
+    def half_done(self, row, h, run):
+        if self.dry:
+            return
+        rid = row["id"]
+        first = []
+
+        def f(st):
+            d = st["done"].setdefault(rid, {"halves": [], "runs": {}})
+            if h not in d["halves"]:
+                d["halves"].append(h)
+                first.append(1)
+            if run:
+                d["runs"][h] = run
+            d["complete"] = all(x in d["halves"] for x in row["halves"])
+            st["where"] = "host"
+        self.update(f)
+        if first:
+            self.journal(f"{h}.done", "OK", f"run {run or '-'}")
+
+    # -- the halves
+    def typed_note(self, row):
+        if row["kind"] == "library" and row.get("import") == "copy":
+            what = "mybig512's passphrase (~/.ssh/backshot1/mybig512-disk-passphrase)"
+        else:
+            what = f"{self.name}'s own keys/disk-passphrase"
+        n = row.get("prompts") or 1
+        return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
+
+    def typed(self, row, half):
+        return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
+
+    def wait_host(self, row, typed):
+        if typed:
+            return self.must("wait-host", env={"BS1_WAIT_HOST": WAIT_TYPED}, typed=self.typed_note(row))
+        return self.must("wait-host")
+
+    def restart(self, row, typed):
+        if typed:
+            return self.must("restart", env={"BS1_WAIT_HOST": WAIT_TYPED}, typed=self.typed_note(row))
+        return self.must("restart")
+
+    def unlock_is(self, want):
+        r = self.do("unlock")
+        got = r["kv"].get("UNLOCK", "?")
+        if self.dry or got == want:
+            return
+        raise Park(r["step"], r["log"], f"unlock says {got}, the row wants {want}")
+
+    def known(self, row, half):
+        return bool((row.get("known_diffs") or {}).get(half))
+
+    def verify_wait(self, row, run, r):
+        """A verify FAIL in a half with known_diffs: the session's call."""
+        while True:
+            w = self.ask(f"{self.half}.verify",
+                         f"verify of {run} failed (log {r['log']}); differences accepted before: "
+                         f"{', '.join(row['known_diffs'][self.half])}. go: accept, retry: verify again, park: park the row")
+            if w == "go":
+                return
+            if w == "park":
+                raise Park(f"{self.half}.verify", r["log"], "verify failed; parked by the user")
+            r = self.do("verify", [run])
+            if r["rc"] == 0:
+                return
+
+    def verify(self, row, run):
+        r = self.do("verify", [run])
+        if r["rc"] == 0:
+            return
+        if self.known(row, self.half):
+            self.verify_wait(row, run, r)
+            return
+        raise Park(r["step"], r["log"], f"exit {r['rc']}: {r['last']}")
+
+    def roundtrip(self, row, run, steps, to_stick=True, load_wipes=False):
+        lw = ["--load-wipes"] if load_wipes else []
+        if steps:
+            if to_stick:
+                self.must("to-stick")
+            self.must("plan", [run, *lw])
+            self.must("phase2", [run, *lw])
+            self.must("reboot")
+            self.wait_host(row, self.typed(row, self.half))
+            self.must("hold", ["on"])
+            self.verify(row, run)
+        else:
+            r = self.do("cycle", [run, "1", "--erase-serial", self.serial, "--hold", *lw])
+            if r["rc"] != 0:
+                if r.get("failed_at") == "verify" and self.known(row, self.half):
+                    self.verify_wait(row, run, r)
+                else:
+                    raise Park(r["step"], r["log"], f"exit {r['rc']}" + (f", at {r['failed_at']}" if r.get("failed_at") else "")
+                               + f": {r['last']}")
+        self.after_half(row, run)
+
+    def after_half(self, row, run):
+        while True:
+            r = self.must("entries")
+            n = r["kv"].get("ENTRIES", "")
+            if not n.isdigit():
+                raise Park(r["step"], r["log"], f"entries printed no count (ENTRIES={n or '?'})")
+            n = int(n)
+            base = self.st().get("entries_baseline")
+            if base is None:
+                self.update(lambda s: s.__setitem__("entries_baseline", n))
+                break
+            if n <= base + ENTRY_GROWTH:
+                break
+            w = self.ask(r["step"], f"the firmware has {n} boot entries, {n - base} more than at the start ({base}): "
+                                    f"delete the copies (efibootmgr -b XXXX -B). go: carry on, retry: count again, park: park the row")
+            if w == "go":
+                break
+            if w == "park":
+                raise Park(r["step"], r["log"], f"{n - base} more boot entries than at the start; parked by the user")
+        ids = row.get("extra_checks") or []
+        if ids:
+            r = self.do("xcheck", [run, "--half", self.half, *ids])
+            if r["rc"] != 0:
+                bad = ",".join(i for i, s, _ in r["xc"] if s == "FAIL") or "?"
+                raise Park(r["step"], r["log"], f"exit {r['rc']}: FAIL {bad}")
+
+    def free_checks(self, extra_mib=0):
+        need = FREE_MIB_MIN + extra_mib
+        while True:
+            r = self.must("drive-info")
+            free = r["kv"].get("FREE_MIB", "")
+            if free.isdigit() and int(free) >= need:
+                break
+            w = self.ask(r["step"], f"{self.name}'s drive has {free or '?'} MiB free, {need} wanted. "
+                                    f"go: carry on, retry: look again, park: park the row")
+            if w == "go":
+                break
+            if w == "park":
+                raise Park(r["step"], r["log"], f"drive {free or '?'} MiB free, {need} wanted")
+        while True:
+            r = self.do("rest-free", internal=self.rest_free)
+            avail = r["kv"].get("AVAIL_KIB")
+            if avail is None or int(avail) >= REST_MIN_KIB:
+                break
+            gib = int(avail) // (1024 * 1024)
+            w = self.ask(r["step"], f"the REST store has {gib} GiB free, 200 wanted. go: carry on, "
+                                    f"retry: look again, park: park the row")
+            if w == "go":
+                break
+            if w == "park":
+                raise Park(r["step"], r["log"], f"the REST store has {gib} GiB free")
+
+    def rest_free(self, log):
+        """the REST store's free space (df -Pk): here on its own host (Bigfoot), else through Chopin"""
+        if os.path.isdir(rest_store()):
+            cmd = ["df", "-Pk", rest_store()]
+        else:
+            cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *REST_PROBE]
+        log.write(f"# {shlex.join(cmd)}\n")
+        log.flush()
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            out, rc = p.stdout, p.returncode
+            log.write(out + p.stderr)
+        except (OSError, subprocess.SubprocessError) as e:
+            out, rc = "", 255
+            log.write(f"{e}\n")
+        avail = None
+        lines = [l for l in out.splitlines() if l.strip()]
+        if rc == 0 and len(lines) >= 2:
+            f = lines[-1].split()
+            if len(f) >= 4 and f[3].isdigit():
+                avail = int(f[3])
+        if avail is None:
+            log.write("REST_FREE=unknown\n")
+            return 0, {"REST_FREE": "unknown"}
+        log.write(f"AVAIL_KIB={avail}\n")
+        return 0, {"AVAIL_KIB": str(avail)}
+
+    def inputs_hosts(self):
+        try:
+            return farm_hosts()
+        except (OSError, ValueError, KeyError) as e:
+            raise Park("I.inputs", "-", f"can't read {hosts_file()}: {e}")
+
+    def find_inputs(self, row):
+        b = row["bootstrap"]
+        hosts = None if self.dry else self.inputs_hosts()
+
+        def look(log):
+            """the bootstrap's inputs, asked of hosts.json's enabled hosts in order (not Bigfoot)"""
+            kv, rc = {}, 0
+            for i, inp in enumerate(b.get("inputs", [])):
+                paths = [str(Path(d) / inp["name"]) for d in inp["dirs"]]
+                script = "for p in " + " ".join(shlex.quote(p) for p in paths) + \
+                         '; do if [ -f "$p" ]; then echo "$p"; stat -c %s "$p"; exit 0; fi; done; exit 1'
+                found = None
+                for h in hosts:
+                    cmd = [os.environ.get("BS1ALL_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                           h["ssh"], script]
+                    try:
+                        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                    except (OSError, subprocess.SubprocessError) as e:
+                        log.write(f"{h['name']}: {e}\n")
+                        continue
+                    lines = p.stdout.split()
+                    log.write(f"{h['name']}: exit {p.returncode} {p.stdout.strip()} {p.stderr.strip()}\n")
+                    if p.returncode == 0 and len(lines) >= 2 and lines[1].isdigit():
+                        found = (h["ssh"], lines[0], int(lines[1]))
+                        break
+                if found:
+                    kv[f"IN_{i}"] = f"{found[0]}:{found[1]}"
+                    kv[f"SZ_{i}"] = str(found[2])
+                    log.write(f"{inp['name']}: {found[0]}:{found[1]} ({found[2]} bytes)\n")
+                else:
+                    rc = 1
+                    log.write(f"MISSING={inp['name']} in {' '.join(inp['dirs'])}\n")
+            return rc, kv
+
+        if self.dry:
+            for inp in b.get("inputs", []):
+                self.say(f"    I.inputs: (driver) {inp['name']} looked for in {', '.join(inp['dirs'])} "
+                         f"on hosts.json's enabled hosts (not bigfoot)")
+            self.seq += 1
+            return [f"<HOST>:{Path(i['dirs'][0]) / i['name']}" for i in b.get("inputs", [])], 0
+        r = self.do("inputs", label="I.inputs", internal=look)
+        if r["rc"] != 0:
+            raise Park("I.inputs", r["log"], f"an input isn't on any enabled host: {r['kv'].get('MISSING', '')}; nothing erased")
+        n = len(b.get("inputs", []))
+        srcs = [r["kv"][f"IN_{i}"] for i in range(n)]
+        size = sum(int(r["kv"][f"SZ_{i}"]) for i in range(n))
+        return srcs, size
+
+    def half_A(self, row, ctx):
+        run = row["run"]
+        rescue = ctx["where"] == "rescue"
+        self.roundtrip(row, run, steps=row["mode"] == "steps" or rescue, to_stick=not rescue)
+        return run
+
+    def phase1(self):
+        r = self.must("phase1", ["--detach"])
+        run = r["kv"].get("RUN")
+        if not run:
+            raise Park(r["step"], r["log"], "phase 1 printed no RUN=")
+        return run
+
+    def half_B(self, row, ctx):
+        if row.get("adopt_before_b"):
+            self.must("adopt")
+            self.restart(row, typed=False)
+            self.unlock_is("drive")
+        self.must("hold", ["on"])
+        self.free_checks()
+        self.must("preflight")
+        run = self.phase1()
+        self.roundtrip(row, run, steps=row["mode"] == "steps", load_wipes=True)
+        return run
+
+    def half_R(self, row, ctx):
+        self.must("hold", ["on"])
+        self.free_checks()
+        self.must("preflight")
+        run = self.phase1()
+        self.roundtrip(row, run, steps=row["mode"] == "steps")
+        return run
+
+    def half_I(self, row, ctx):
+        b = row["bootstrap"]
+        srcs, size = self.find_inputs(row)
+        self.free_checks(extra_mib=(size + (1 << 20) - 1) >> 20)
+        if ctx["where"] != "rescue":
+            self.must("to-stick")
+        args = [row["id"], b["script"], "--erase-serial", self.serial]
+        for w in b.get("with", []):
+            args += ["--with", w]
+        for s in srcs:
+            args += ["--input", s]
+        args += ["--ok", b["ok"], "--limit", str(b.get("limit_min", 120)), "--", *b.get("args", [])]
+        self.must("bootstrap", args)
+        self.must("reboot")
+        self.wait_host(row, bool(row.get("first_boot_typed")))
+        self.stage("host", label="I.stage")
+        self.must("adopt")
+        self.restart(row, typed=row["unlock"] == "attended")
+        self.unlock_is({"mybig512-label": "drive"}.get(row["unlock"], row["unlock"]))
+        return None
+
+
+# ---------------------------------------------------------------- commands
+
+def make_conf_m512(src, dst):
+    text = Path(src).read_text()
+    lines, done = [], False
+    for l in text.splitlines():
+        if re.match(r"^\s*BACKUP_LABEL=", l):
+            l = "BACKUP_LABEL=mybig512"
+            done = True
+        lines.append(l)
+    if not done:
+        lines.append("BACKUP_LABEL=mybig512")
+    Path(dst).write_text("# bs1-all: " + str(src) + " with BACKUP_LABEL=mybig512 (drive-label mybig512)\n"
+                         + "\n".join(lines) + "\n")
+
+
+def check_tools(d):
+    d = Path(d)
+    sums = {}
+    try:
+        for l in (d / "SHA256SUMS").read_text().splitlines():
+            f = l.split()
+            if len(f) >= 2:
+                sums[f[1].lstrip("*").split("/")[-1]] = f[0].lower()
+    except OSError as e:
+        raise Refuse(f"--tools {d}: no SHA256SUMS ({e})")
+    out = {}
+    for b in ("bko-holt", "rustic-bko"):
+        p = d / b
+        if not p.is_file() or not os.access(p, os.X_OK):
+            raise Refuse(f"--tools {d}: no executable {b}")
+        h = sha256(p)
+        if sums.get(b) != h:
+            raise Refuse(f"--tools {d}: {b}'s sha256 {h} isn't SHA256SUMS's ({sums.get(b, 'none')})")
+        out[b] = h
+    return out
+
+
+def git_head():
+    try:
+        return subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, timeout=20).stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def keep_awake(why):
+    """(the command's prefix that keeps the controller awake, what it is or why there is none)."""
+    if os.environ.get("BS1ALL_CAFFEINATED"):
+        return [], "awake already (BS1ALL_CAFFEINATED)"
+    plat = platform()
+    if plat == "darwin":
+        if shutil.which("caffeinate"):
+            return ["caffeinate", "-dims"], "caffeinate -dims"
+        return [], "no caffeinate: the Mac may sleep in the run"
+    if plat.startswith("linux"):
+        inh = shutil.which("systemd-inhibit")
+        if not inh:
+            return [], "no systemd-inhibit: nothing holds the controller's sleep off; keep it from sleeping by hand"
+        pre = [inh, "--what=sleep:idle", "--mode=block", "--who=bs1-all", f"--why={why}"]
+        try:
+            p = subprocess.run(pre[:-1] + ["--why=bs1-all probe", "true"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=30)
+            ok, err = p.returncode == 0, (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, err = False, str(e)
+        if ok:
+            return pre, "systemd-inhibit --what=sleep:idle --mode=block"
+        return [], f"systemd-inhibit refused ({err}): nothing holds the controller's sleep off"
+    return [], f"no keep-awake on {plat}"
+
+
+def spawn_supervisor(run, resume):
+    cmd = [sys.executable, "-B", str(SELF), "_supervise", str(run.dir)] + (["--resume"] if resume else [])
+    env = os.environ.copy()
+    pre, awake = keep_awake(f"BackShot1All run {run.id}")
+    cmd = pre + cmd
+    env["BS1ALL_CAFFEINATED"] = "1"
+    if not pre and not os.environ.get("BS1ALL_CAFFEINATED"):
+        print(f"bs1-all: warning: {awake}", file=sys.stderr)
+    with open(run.dir / "driver.log", "a") as f:
+        f.write(f"{now()} keep-awake: {awake}\n")
+    log = open(run.dir / "driver.log", "ab")
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env,
+                         start_new_session=True, close_fds=True)
+    log.close()
+    return p.pid
+
+
+# ---------------------------------------------------------------- the controller's check
+
+def controller_tools():
+    """[(what, found or None, how to get it on Linux)] of the tools backshot1 runs here."""
+    path = os.environ.get("PATH", "")
+    if platform().startswith("linux"):
+        path += ":/usr/sbin:/sbin"          # backshot1's controller_os adds them for arp
+    which = lambda n: shutil.which(n, path=path)   # noqa: E731
+    out = []
+    for n, pkg in (("bash", "bash"), ("ssh", "openssh-client"), ("scp", "openssh-client"),
+                   ("python3", "python3"), ("ping", "iputils-ping"), ("df", "coreutils"),
+                   ("awk", "mawk"), ("mktemp", "coreutils")):
+        out.append((n, which(n), pkg))
+    tar = which("bsdtar")
+    if not tar and which("tar"):
+        try:
+            v = subprocess.run([which("tar"), "--version"], capture_output=True, text=True, timeout=10).stdout
+            tar = which("tar") if "bsdtar" in v else None
+        except (OSError, subprocess.SubprocessError):
+            tar = None
+    out.append(("libarchive's tar (bsdtar)", tar, "libarchive-tools"))
+    out.append(("arp or ip", which("arp") or which("ip"), "net-tools or iproute2"))
+    out.append(("sha256sum or shasum", which("sha256sum") or which("shasum"), "coreutils"))
+    return out
+
+
+def controller_check(doc, lanes, queues, awake=True):
+    """(missing, notes): what start needs and the controller lacks, in one list; and what it may want."""
+    missing, notes = [], []
+    for what, found, pkg in controller_tools():
+        if not found:
+            missing.append(f"tool: {what}" + (f" (Debian: {pkg})" if platform().startswith("linux") else ""))
+    if sys.version_info < (3, 9):
+        missing.append(f"python3 3.9 or newer (this is {sys.version.split()[0]})")
+    k = keys_dir()
+    byid = {r["id"]: r for r in doc["rows"]}
+    rows = [byid[i] for l in lanes for i in queues.get(l, [])]
+    want = [("id_ed25519", "make-keys"), ("id_ed25519.pub", "make-keys"), ("known_hosts", "make-keys"),
+            ("ssh_host_ed25519_key", "make-keys"), ("ssh_host_ed25519_key.pub", "make-keys")]
+    repo = False
+    for l in lanes:
+        c = conf_dir() / f"{doc['lanes'][l]['conf']}.conf"
+        try:
+            repo = repo or bool(re.search(r"^\s*BACKUP_REPO=\S", c.read_text(), re.M))
+        except OSError:
+            missing.append(f"conf: {c}")
+    if repo:
+        want.append(("rest-password", "the REST login's password, printf '%s', no newline (README, \"Network repository\")"))
+    old_run = lambda r: r["kind"] == "library" and r.get("import") == "copy"   # noqa: E731
+    if any(r.get("unlock") == "mybig512-label" or r.get("attended") and old_run(r) for r in rows):
+        want.append(("mybig512-disk-passphrase", "bs1-import-library copies it from mybig512's keys/"))
+    for f, how in want:
+        p = k / f
+        try:
+            ok = p.is_file() and p.stat().st_size > 0
+        except OSError:
+            ok = False
+        if not ok:
+            missing.append(f"key: {p} ({how})")
+        elif f == "rest-password":
+            b = p.read_bytes()
+            if any(not (32 <= c <= 126) for c in b):
+                missing.append(f"key: {p} has a byte that isn't printable ASCII (a newline?)")
+    for l in lanes:
+        if any(r["lane"] == l and r.get("attended") and not old_run(r) for r in rows):
+            p = k / f"{l}-disk-passphrase"
+            if not p.is_file():
+                notes.append(f"no {p}: the user types {l}'s own passphrase at its typed boots (its drive's "
+                             f"keys/disk-passphrase, which lane.start checks, is what unlocks)")
+    if awake:
+        notes.append(f"keep-awake: {keep_awake('bs1-all check')[1]}")
+    # Names this controller must resolve (a lookup only, no connection; never a testbed's): chopin.local,
+    # bs1-import-library's default --source and the REST probe's hop, and, when a bootstrap row wants
+    # inputs, hosts.json's enabled hosts that lookup asks in order (any one that resolves will do).
+    hint = ("libnss-mdns with avahi for .local names, or an ssh_config Host entry with its HostName"
+            if platform().startswith("linux") else "an ssh_config Host entry with its HostName")
+    names = ["chopin.local"]
+    farm = []
+    if any(r["kind"] == "bootstrap" and r.get("bootstrap", {}).get("inputs") for r in rows):
+        try:
+            farm = [ssh_host(h["ssh"]) for h in farm_hosts()]
+        except (OSError, ValueError, KeyError) as e:
+            missing.append(f"hosts: can't read {hosts_file()} (the bootstrap inputs' lookup): {e}")
+    farm = [n for n in dict.fromkeys(farm) if n.split(".")[0].lower() not in NOT_LOOKED_UP]
+    names += [n for n in farm if n not in names]
+    got = resolve_names(names)
+    if got["chopin.local"]:
+        missing.append(f"name: chopin.local {got['chopin.local']}: the import's --source and the REST probe "
+                       f"go through it ({hint})")
+    if farm:
+        bad = [n for n in farm if got[n]]
+        if len(bad) == len(farm):
+            missing.append(f"name: none of hosts.json's enabled hosts resolves ({', '.join(bad)}): the "
+                           f"bootstrap inputs' lookup asks them ({hint})")
+        elif bad:
+            notes.append(f"doesn't resolve: {', '.join(f'{n} ({got[n]})' for n in bad)}; the bootstrap inputs' "
+                         f"lookup asks the others")
+    notes.append(f"names looked up (no connection): {', '.join(names)}")
+    store = rest_store()
+    notes.append("REST store's free space: " + (f"df {store} here" if os.path.isdir(store)
+                                                 else "df through m@chopin.local"))
+    notes.append(f"state {home()}, records {runs_dir()}, locks {lock_dir()}: this controller's own")
+    return missing, notes
+
+
+def print_check(missing, notes, out=sys.stdout):
+    who = os.environ.get("FARM_CLAIM_OWNER") or "?"
+    print(f"bs1-all check: controller {os.uname().nodename} ({platform()}, FARM_CLAIM_OWNER {who}), "
+          f"keys {keys_dir()}; no testbed asked", file=out)
+    if missing:
+        print(f"MISSING ({len(missing)}):", file=out)
+        for m in missing:
+            print(f"  {m}", file=out)
+    else:
+        print("MISSING: nothing", file=out)
+    for n in notes:
+        print(f"  note: {n}", file=out)
+
+
+def cmd_check(a):
+    rows_file = Path(a.rows or HERE / "rows.json").resolve()
+    doc = load_rows(rows_file)
+    lanes = pick_lanes(doc, a.lanes)
+    queues, _ = plan_lanes(doc, lanes, a.only)
+    missing, notes = controller_check(doc, lanes, queues)
+    print_check(missing, notes)
+    return 1 if missing else 0
+
+
+def refuse_if_alive():
+    a = drivers_alive()
+    if a:
+        raise Refuse("another bs1-all is alive: " + ", ".join(f"pid {pid} ({p})" for p, pid in a))
+
+
+def cmd_start(a):
+    refuse_if_alive()
+    rows_file = Path(a.rows or HERE / "rows.json").resolve()
+    doc = load_rows(rows_file)
+    lanes = pick_lanes(doc, a.lanes)
+    if not a.tools:
+        raise Usage("start needs --tools DIR (bko-holt, rustic-bko, SHA256SUMS)")
+    tools = check_tools(a.tools)
+    queues, skipped = plan_lanes(doc, lanes, a.only)
+    for l in lanes:
+        src = conf_dir() / f"{doc['lanes'][l]['conf']}.conf"
+        if not src.is_file():
+            raise Refuse(f"lane {l}: no {src}")
+    missing, _ = controller_check(doc, lanes, queues, awake=False)
+    if missing:
+        raise Refuse(f"the controller lacks {len(missing)} thing(s) (bs1-all check):\n  " + "\n  ".join(missing))
+    h = home()
+    h.mkdir(parents=True, exist_ok=True)
+    while True:
+        rid = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        rd = h / rid
+        try:
+            rd.mkdir()
+            break
+        except FileExistsError:
+            time.sleep(1)
+    run = Run(rd)
+    (rd / "confs").mkdir()
+    (rd / "tools").mkdir()
+    for b in ("bko-holt", "rustic-bko", "SHA256SUMS"):
+        shutil.copy2(Path(a.tools) / b, rd / "tools" / b)
+    for b, s in tools.items():
+        if sha256(rd / "tools" / b) != s:
+            raise Refuse(f"the copy of {b} in {rd / 'tools'} doesn't match")
+    shutil.copy2(rows_file, rd / "rows.json")
+    for l in lanes:
+        make_conf_m512(conf_dir() / f"{doc['lanes'][l]['conf']}.conf", rd / "confs" / f"{l}-mybig512.conf")
+        (rd / l).mkdir()
+        (rd / l / "bs1-state").mkdir()
+        (rd / l / "logs").mkdir()
+        run.put_state(l, new_state(queues[l]))
+        (rd / l / "journal").touch()
+    info = {"runid": rid, "rows_file": str(rows_file), "rows_sha256": sha256(rows_file), "lanes": lanes,
+            "lane_conf": {l: doc["lanes"][l] for l in lanes}, "only": a.only or None,
+            "git_head": git_head(), "tools_dir": str(Path(a.tools).resolve()), "tools_sha256": tools,
+            "started": now(), "waiting": [s[0] for s in skipped]}
+    write_atomic(rd / "run.json", json.dumps(info, indent=1) + "\n")
+    (rd / "journal").touch()
+    tmp = h / f".latest.{os.getpid()}"
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    os.symlink(rid, tmp)
+    os.replace(tmp, h / "latest")
+    pid = spawn_supervisor(run, resume=False)
+    print(f"RUNID={rid}")
+    print(f"bs1-all: driver pid {pid}; journal {rd / 'journal'}; lanes "
+          + ", ".join(f"{l} ({len(queues[l])} rows)" for l in lanes)
+          + (f"; {len(skipped)} waiting" if skipped else ""))
+    return 0
+
+
+def cmd_resume(a):
+    refuse_if_alive()
+    run = resolve_run(a.runid)
+    for l in run.lanes():
+        for f in (run.dir / l / "stop", run.dir / l / "pid"):
+            f.unlink(missing_ok=True)
+    (run.dir / "stop").unlink(missing_ok=True)
+    (run.dir / "ALL-DONE").unlink(missing_ok=True)
+    pid = spawn_supervisor(run, resume=True)
+    print(f"RUNID={run.id}")
+    print(f"bs1-all: resumed, driver pid {pid}; journal {run.dir / 'journal'}")
+    return 0
+
+
+def supervise(rundir, resume):
+    run = Run(rundir)
+    write_atomic(run.dir / "pid", f"{os.getpid()}\n")
+    try:
+        procs = []
+        for l in run.lanes():
+            st = run.state(l)
+            if resume and not st["queue"] and not st.get("current"):
+                continue
+            cmd = [sys.executable, "-B", str(SELF), "_lane", str(run.dir), l] + (["--resume"] if resume else [])
+            procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL))
+        for p in procs:
+            p.wait()
+        passed = parked = 0
+        for l in run.lanes():
+            st = run.state(l)
+            passed += sum(1 for d in st["done"].values() if d.get("complete"))
+            parked += len(st["parked"])
+        waiting = len(run.info.get("waiting") or [])
+        detail = f"passed={passed} parked={parked} waiting={waiting}"
+        stopped = any((run.dir / l / "stop").exists() for l in run.lanes()) or (run.dir / "stop").exists()
+        left = sum(len(run.state(l)["queue"]) + bool(run.state(l).get("current")) for l in run.lanes())
+        if stopped and left:
+            run.journal("-", "-", "lane.end", "OK", f"driver stopped: {detail} left={left}")
+        else:
+            if left:
+                detail += f" left={left}"
+            run.journal("-", "-", "-", "ALL-DONE", detail)
+            write_atomic(run.dir / "ALL-DONE", f"{now()} {detail}\n")
+    finally:
+        (run.dir / "pid").unlink(missing_ok=True)
+
+
+def lane_proc(rundir, lane, resume):
+    run = Run(rundir)
+    Lane(lane, run.info["lane_conf"][lane], run=run).main(resume)
+
+
+def cmd_status(a):
+    run = resolve_run(a.runid)
+    out = {"runid": run.id, "dir": str(run.dir), "driver_alive": bool(read_pid(run.dir / "pid") and alive(read_pid(run.dir / "pid"))),
+           "all_done": (run.dir / "ALL-DONE").read_text().strip() if (run.dir / "ALL-DONE").exists() else None,
+           "lanes": {}}
+    for l in run.lanes():
+        st = run.state(l)
+        pid = read_pid(run.dir / l / "pid")
+        wait = run.dir / l / "WAIT-USER"
+        cur = st.get("current")
+        out["lanes"][l] = {
+            "alive": bool(pid and alive(pid)),
+            "current": {k: cur.get(k) for k in ("row", "half", "step", "since", "running")} if cur else None,
+            "queue": st["queue"], "done": st["done"], "parked": st["parked"],
+            "wait_user": wait.read_text().strip() if wait.exists() else None,
+            "label_mode": st.get("label_mode"), "entries_baseline": st.get("entries_baseline"),
+            "where": st.get("where")}
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print(f"run {run.id} ({run.dir}); driver {'alive' if out['driver_alive'] else 'not running'}"
+          + (f"; ALL-DONE {out['all_done']}" if out["all_done"] else ""))
+    for l, s in out["lanes"].items():
+        complete = sum(1 for d in s["done"].values() if d.get("complete"))
+        print(f"{l}: {'alive' if s['alive'] else 'not running'}, where {s['where']}, label {s['label_mode']}, "
+              f"done {complete}, parked {len(s['parked'])}, queued {len(s['queue'])}")
+        if s["current"]:
+            c = s["current"]
+            print(f"  now: {c['row']} {c.get('step') or '-'} since {c.get('since')}")
+        if s["wait_user"]:
+            print(f"  WAIT-USER: {s['wait_user']}")
+        for rid, p in s["parked"].items():
+            print(f"  parked {rid}: at {p['step']}: {p['reason']} (log {p['log']}, {p['at']})")
+        if s["queue"]:
+            print(f"  next: {' '.join(s['queue'][:6])}{' ...' if len(s['queue']) > 6 else ''}")
+    return 0
+
+
+def find_row_lane(run, rid):
+    for l in run.lanes():
+        st = run.state(l)
+        if rid in st["queue"] or rid in st["parked"] or rid in st["done"] or \
+                (st.get("current") or {}).get("row") == rid:
+            return l
+    return None
+
+
+def cmd_requeue(a):
+    run = resolve_run(a.runid)
+    rows = run.rows()
+    byid = {r["id"]: r for r in rows["rows"]}
+    lane = find_row_lane(run, a.row)
+    if lane is None:
+        raise Refuse(f"{a.row} isn't a row of run {run.id}")
+    # The rows file again: a fix may have changed the row (its unlock, say).
+    note = ""
+    try:
+        fresh = load_rows(run.info["rows_file"])
+        frow = {r["id"]: r for r in fresh["rows"]}.get(a.row)
+        if frow and frow != byid.get(a.row):
+            if frow["lane"] != byid[a.row]["lane"] and frow["lane"] not in run.lanes():
+                raise Refuse(f"{a.row} moved to lane {frow['lane']}, which isn't a lane of run {run.id}")
+            rows["rows"] = [frow if r["id"] == a.row else r for r in rows["rows"]]
+            with run.locked():
+                write_atomic(run.dir / "rows.json", json.dumps(rows, indent=1) + "\n")
+            note = f"; the row taken anew from {run.info['rows_file']}"
+            byid[a.row] = frow
+    except Refuse as e:
+        if "moved to lane" in str(e):
+            raise
+        note = f"; the rows file isn't valid now, the run's copy kept ({str(e).splitlines()[0]})"
+    row = byid[a.row]
+    target = row["lane"] if row["lane"] in run.lanes() else lane
+    half = a.from_half or row["halves"][0]
+    if half not in row["halves"]:
+        raise Refuse(f"--from {half}: {a.row}'s halves are {','.join(row['halves'])}")
+
+    def check(st):
+        if (st.get("current") or {}).get("row") == a.row:
+            raise Refuse(f"{a.row} is running on {lane}")
+        if a.row in st["queue"]:
+            raise Refuse(f"{a.row} is queued on {lane} already")
+
+    with run.locked():
+        st = run.state(lane)
+        check(st)
+        if a.row not in st["parked"] and a.row not in st["done"]:
+            raise Refuse(f"{a.row} is neither parked nor done")
+        st["parked"].pop(a.row, None)
+        if target != lane:
+            st["done"].pop(a.row, None)
+            run.put_state(lane, st)
+            st = run.state(target)
+            check(st)
+        st["queue"].insert(0, a.row)
+        st["start_half"][a.row] = half
+        d = st["done"].get(a.row)
+        if d:       # the halves from HALF on run again
+            keep = row["halves"][:row["halves"].index(half)]
+            d["halves"] = [h for h in d["halves"] if h in keep]
+            d["runs"] = {h: r for h, r in d.get("runs", {}).items() if h in keep}
+            d["complete"] = False
+        if a.restage:
+            st["restage"] = True
+        run.put_state(target, st)
+    run.journal(target, a.row, "lane.requeue", "OK", f"from {half}" + (" restage" if a.restage else "") + note)
+    pid = read_pid(run.dir / target / "pid")
+    print(f"bs1-all: {a.row} queued first on {target}, from {half}" + (", tools staged again first" if a.restage else "") + note)
+    if not (pid and alive(pid)):
+        print(f"bs1-all: lane {target} isn't running: bs1-all resume {run.id}")
+    return 0
+
+
+def cmd_park(a):
+    run = resolve_run(a.runid)
+    lane = find_row_lane(run, a.row)
+    if lane is None:
+        raise Refuse(f"{a.row} isn't a row of run {run.id}")
+    reason = a.reason or "parked by the session"
+    with run.locked():
+        st = run.state(lane)
+        if (st.get("current") or {}).get("row") == a.row:
+            raise Refuse(f"{a.row} is running on {lane}: park takes a queued row only")
+        if a.row not in st["queue"]:
+            raise Refuse(f"{a.row} isn't queued on {lane}")
+        st["queue"].remove(a.row)
+        st["parked"][a.row] = {"step": "-", "log": "-", "at": now(), "reason": reason}
+        run.put_state(lane, st)
+    run.journal(lane, a.row, "lane.park", "PARKED", f"at -: {reason}; log -")
+    print(f"bs1-all: {a.row} parked on {lane}")
+    return 0
+
+
+def cmd_continue(a):
+    run = resolve_run(a.runid)
+    if a.lane not in run.lanes():
+        raise Usage(f"{a.lane} isn't a lane of run {run.id}")
+    if a.word not in ("go", "park", "retry"):
+        raise Usage("continue LANE go|park|retry")
+    d = run.dir / a.lane
+    if not (d / "WAIT-USER").exists():
+        raise Refuse(f"{a.lane} isn't waiting (no {d / 'WAIT-USER'})")
+    write_atomic(d / "continue", a.word + "\n")
+    print(f"bs1-all: {a.lane}: {a.word}")
+    return 0
+
+
+def cmd_stop(a):
+    if len(a.words) > 2:
+        raise Usage("stop [LANE] [RUNID]")
+    lane = runid = None
+    if len(a.words) == 2:
+        lane, runid = a.words
+    elif a.words:
+        if a.words[0] in LANES:
+            lane = a.words[0]
+        else:
+            runid = a.words[0]
+    run = resolve_run(runid)
+    if lane and lane not in run.lanes():
+        raise Usage(f"{lane} isn't a lane of run {run.id}")
+    (run.dir / lane / "stop" if lane else run.dir / "stop").touch()
+    run.journal(lane or "-", "-", "lane.stop", "OK", "stops at the next step boundary")
+    print(f"bs1-all: {lane or 'every lane'} of {run.id} stops at its next step boundary (a running step is never killed)")
+    return 0
+
+
+def cmd_dry_run(a):
+    rows_file = Path(a.rows or HERE / "rows.json").resolve()
+    doc = load_rows(rows_file)
+    lanes = pick_lanes(doc, a.lanes)
+    queues, skipped = plan_lanes(doc, lanes, a.only)
+    out = sys.stdout
+    print(f"bs1-all dry-run: {rows_file} (sha256 {sha256(rows_file)[:12]}), lanes {','.join(lanes)}; "
+          f"backshot1 {backshot1_path()}; nothing runs", file=out)
+    missing, notes = controller_check(doc, lanes, queues)
+    print_check(missing, notes, out)
+    byid = {r["id"]: r for r in doc["rows"]}
+    norec = []
+    for l in lanes:
+        cfg = doc["lanes"][l]
+        est = sum(byid[i]["est_min"] for i in queues[l])
+        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min", file=out)
+        lane = Lane(l, cfg, dry=True, rows=doc, out=out)
+        lane.dry_state["queue"] = list(queues[l])
+        lane.lane_start(resume_row=False)
+        for rid in queues[l]:
+            r = byid[rid]
+            if r["kind"] == "library" and not has_record(cfg["serial"], r["run"]):
+                norec.append((rid, l, r["import"], r["est_min"]))
+            lane.run_row(rid)
+        lane.lane_end()
+    if norec:
+        print(f"== no controller record yet in {runs_dir()} ({len(norec)} rows, est. "
+              f"{sum(x[3] for x in norec)} min): import copy rows are PARKED at lane.start until "
+              f"bs1-import-library has run; import none rows try save-run", file=out)
+        for rid, l, imp, _ in norec:
+            print(f"  {rid} ({l}, import {imp})", file=out)
+    print(f"== skipped ({len(skipped)})", file=out)
+    for rid, l, why in skipped:
+        print(f"  {rid} ({l}): {why}", file=out)
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv):
+    if argv[:1] == ["_supervise"]:
+        supervise(argv[1], "--resume" in argv[2:])
+        return 0
+    if argv[:1] == ["_lane"]:
+        lane_proc(argv[1], argv[2], "--resume" in argv[3:])
+        return 0
+
+    class P(argparse.ArgumentParser):
+        def error(self, message):
+            raise Usage(message)
+
+    p = P(prog="bs1-all", description="BackShot1All's driver (docs/design/bs1-all.md)")
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("start")
+    s.add_argument("--lanes")
+    s.add_argument("--only", nargs="+")
+    s.add_argument("--rows")
+    s.add_argument("--tools")
+    s = sub.add_parser("resume")
+    s.add_argument("runid", nargs="?")
+    s = sub.add_parser("status")
+    s.add_argument("runid", nargs="?")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("requeue")
+    s.add_argument("row")
+    s.add_argument("--from", dest="from_half", choices=["A", "B", "I", "R"])
+    s.add_argument("--restage", action="store_true")
+    s.add_argument("runid", nargs="?")
+    s = sub.add_parser("park")
+    s.add_argument("row")
+    s.add_argument("--reason")
+    s.add_argument("runid", nargs="?")
+    s = sub.add_parser("continue")
+    s.add_argument("lane")
+    s.add_argument("word")
+    s.add_argument("runid", nargs="?")
+    s = sub.add_parser("stop")
+    s.add_argument("words", nargs="*", metavar="[LANE] [RUNID]")
+    for w in ("dry-run", "check"):
+        s = sub.add_parser(w)
+        s.add_argument("--lanes")
+        s.add_argument("--only", nargs="+")
+        s.add_argument("--rows")
+    try:
+        a = p.parse_args(argv)
+        if not a.cmd:
+            raise Usage("which command? start, resume, status, requeue, park, continue, stop, dry-run, check")
+        return {"start": cmd_start, "resume": cmd_resume, "status": cmd_status, "requeue": cmd_requeue,
+                "park": cmd_park, "continue": cmd_continue, "stop": cmd_stop, "dry-run": cmd_dry_run,
+                "check": cmd_check}[a.cmd](a)
+    except Usage as e:
+        print(f"bs1-all: {e}", file=sys.stderr)
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    except Refuse as e:
+        print(f"bs1-all: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

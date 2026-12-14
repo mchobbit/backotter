@@ -42,7 +42,8 @@ pub const SNAPSHOT_SYSTEM_MAX: u64 = crate::LAYOUT_MAX + crate::stick::SYSTEM_MA
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 
 pub const USAGE: &str = "Usage: bko-holt snapshot-layout OUT --repo REPO [--password-file FILE]
-                             [--snapshot ID] [--install-id ID] [--archiver PROGRAM] [--json]
+                             [--ssh-key FILE] [--snapshot ID] [--install-id ID]
+                             [--archiver PROGRAM] [--json]
 
 Writes the disk layout a snapshot's own system.json carries (the bko-holt
 dump in its `layout`) to OUT, for `bko-holt load OUT`.  The backup tool keeps
@@ -56,6 +57,8 @@ may enter; it is written with mode 0600.
   --repo REPO          the repository (as load's --repo)
   --password-file FILE its password (under --json, required: nothing asks;
                        without it the archiver asks on the terminal)
+  --ssh-key FILE       the private key that logs in to an sftp repository's
+                       server (as load's --ssh-key)
   --snapshot ID        the snapshot (default latest)
   --install-id ID      the machine it must be (a UUID); refused if another's
   --archiver PROGRAM   rustic-bko (the default) or restic-bko
@@ -137,7 +140,8 @@ pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
         .map(|i| argv[i + 1..].join(" "))
         .unwrap_or_default();
     let in_snap = format!("snapshot {}'s {SYSTEM_PATH}", f.snapshot);
-    let body = match crate::luksfetch::run_dump(&argv, SNAPSHOT_SYSTEM_MAX, f.stdin_null, f.asks())
+    let env = f.env();
+    let body = match crate::luksfetch::run_dump(&argv, &env, SNAPSHOT_SYSTEM_MAX, f.stdin_null, f.asks())
     {
         Ok(b) => b,
         Err(DumpFailed::TooBig(_)) => {
@@ -327,6 +331,7 @@ pub fn main(args: &[String]) -> u8 {
     const VALUE_FLAGS: &[&str] = &[
         "--repo",
         "--password-file",
+        "--ssh-key",
         "--snapshot",
         "--install-id",
         "--archiver",
@@ -354,6 +359,7 @@ pub fn main(args: &[String]) -> u8 {
     let mut pos: Vec<String> = Vec::new();
     let mut repo = None;
     let mut password_file = None;
+    let mut ssh_key = None;
     let mut snapshot = None;
     let mut install_id = None;
     let mut archiver = None;
@@ -363,6 +369,7 @@ pub fn main(args: &[String]) -> u8 {
             a if jsonout::is_json_flag(a) => continue,
             "--repo" => &mut repo,
             "--password-file" => &mut password_file,
+            "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
             "--install-id" => &mut install_id,
             "--archiver" => &mut archiver,
@@ -416,6 +423,12 @@ pub fn main(args: &[String]) -> u8 {
             ),
         );
     }
+    let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
+    if let Some(why) =
+        crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
+    {
+        return refuse(2, E::BadArgs, say(&why));
+    }
     if json {
         // Nothing asks under --json, and the password file is checked as
         // load checks it (holt-json.md, "Secrets" 4).
@@ -452,8 +465,9 @@ pub fn main(args: &[String]) -> u8 {
         fetch: Fetch {
             repo,
             password_file,
+            ssh_key,
             snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
-            archiver: archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string()),
+            archiver,
             stdin_null: json,
         },
         install_id,
@@ -555,8 +569,9 @@ mod tests {
         std::fs::write(
             &arch,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\n[ -f '{f}' ] || {{ printf 'error: internal operations.\\n\\nMessage:\\nNode `.bko-holt` not found in tree.\\n\\nWe believe this is a bug\\n' >&2; exit 1; }}\ncat '{f}'\n",
+                "#!/bin/sh\nprintf '%s %s\\n' \"$OPENDAL_ENDPOINT\" \"$OPENDAL_KEY\" > '{env}'\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\n[ -f '{f}' ] || {{ printf 'error: internal operations.\\n\\nMessage:\\nNode `.bko-holt` not found in tree.\\n\\nWe believe this is a bug\\n' >&2; exit 1; }}\ncat '{f}'\n",
                 log = d.path().join("argv").display(),
+                env = d.path().join("env").display(),
                 f = file.display()
             ),
         )
@@ -566,6 +581,7 @@ mod tests {
             fetch: Fetch {
                 repo: "sftp://nas/bko".into(),
                 password_file: Some("/k/pw".into()),
+                ssh_key: Some("/k/ssh-key".into()),
                 snapshot: "1a2b3c4d".into(),
                 archiver: arch.display().to_string(),
                 stdin_null: true,
@@ -627,6 +643,13 @@ mod tests {
         assert!(
             argv.ends_with("--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"),
             "{argv}"
+        );
+        // The sftp repository as rustic-bko reads one (crate::sftp): its
+        // address and the key in the variables.
+        assert!(argv.contains("\n--repository\nopendal:sftp\n"), "{argv}");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("env")).unwrap(),
+            "ssh://nas:22 /k/ssh-key\n"
         );
         // rustic-bko read its empty profile (load/archprofile.rs), never
         // the machine's: a file of its own here, gone after the run.
@@ -765,6 +788,7 @@ mod tests {
         let f = |snapshot: &str, archiver: &str| Fetch {
             repo: "/r".into(),
             password_file: Some("/k/pw".into()),
+            ssh_key: None,
             snapshot: snapshot.into(),
             archiver: archiver.into(),
             stdin_null: true,

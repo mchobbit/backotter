@@ -26,8 +26,15 @@ pub trait Runner {
     /// repository over a slow link can outlast `time_limit`.  Its standard
     /// output when it exits 0, else why not, with its own last line where
     /// there is one.  ASKS: it may ask for the password on the terminal.
-    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
-        let _ = asks;
+    /// ENV: the variables it runs with (an sftp repository's, crate::sftp).
+    fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
+        let _ = (asks, env);
         self.run_file(path, args)
             .ok_or_else(|| format!("{path} failed"))
     }
@@ -94,12 +101,18 @@ impl Runner for RealRunner {
         self.exec(p, args)
     }
 
-    fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
+    fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
         let argv: Vec<String> = std::iter::once(&path)
             .chain(args)
             .map(ToString::to_string)
             .collect();
-        crate::luksfetch::run_dump(&argv, MAX_STDOUT, !asks, asks)
+        crate::luksfetch::run_dump(&argv, env, MAX_STDOUT, !asks, asks)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .map_err(|e| match e {
                 crate::luksfetch::DumpFailed::Fetch { why, .. }
@@ -421,6 +434,11 @@ pub struct Sys {
     handles: HashMap<String, crate::ovlorigin::Handle>,
     /// `overlay_upper`'s xattrs for a test, by path and name.
     xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
+    /// what only a command could list (luet's packages) or do (a mount, a
+    /// LUKS header's backup) is left out, and nothing is made in the tree
+    /// for one.
+    runs_commands: bool,
 }
 
 impl Sys {
@@ -435,7 +453,21 @@ impl Sys {
             keyboard_desktop: false,
             handles: HashMap::new(),
             xattrs: HashMap::new(),
+            runs_commands: true,
         }
+    }
+
+    /// The tree under DIR as dump's --sysroot describes it: its files only,
+    /// no command run (a runner that answers none), PRIVILEGED or not.
+    pub fn sysroot(dir: impl Into<PathBuf>, privileged: bool) -> Self {
+        let mut s = Self::new(dir, Box::new(FakeRunner::default()), privileged);
+        s.runs_commands = false;
+        s
+    }
+
+    /// Whether commands run at all (not under --sysroot: `Sys::sysroot`).
+    pub fn runs_commands(&self) -> bool {
+        self.runs_commands
     }
 
     /// The running system, as whoever we are.
@@ -948,8 +980,14 @@ impl Sys {
     }
 
     /// Runs load's archiver; see `Runner::run_archiver`.
-    pub fn run_archiver(&self, path: &str, args: &[&str], asks: bool) -> Result<String, String> {
-        self.runner.run_archiver(path, args, asks)
+    pub fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        asks: bool,
+    ) -> Result<String, String> {
+        self.runner.run_archiver(path, args, env, asks)
     }
 
     /// Whether a system tool `run` would run is installed; see
@@ -993,7 +1031,9 @@ impl Sys {
     /// As `with_ro_mount`, with OPTS as given: a read-write mount when
     /// they make one (`bko-holt stick --boot-default`'s of the stick's
     /// config partition, `crate::stick`).  Unmounted, and AT removed, the
-    /// same way.
+    /// same way.  None, unsaid, where no command runs (dump's --sysroot,
+    /// `Sys::sysroot`): no mount can be made, and AT isn't made in the tree
+    /// the dump describes.
     pub fn with_mount<R>(
         &self,
         ty: &str,
@@ -1003,6 +1043,9 @@ impl Sys {
         words: &RoMountWords,
         f: impl FnOnce(&str) -> R,
     ) -> Option<R> {
+        if !self.runs_commands {
+            return None;
+        }
         if let Err(e) = std::fs::create_dir_all(self.p(at)) {
             self.warn(format!("{}: {e}", words.cant_make));
             return None;
@@ -1560,6 +1603,98 @@ pub fn sigint_to_default() {
             signal(sig, 0);
         }
     }
+}
+
+// ---- text mode's SIGTERM and SIGHUP while a command runs -----------------
+
+/// Text mode's guard: 0 no command running, so SIGTERM or SIGHUP ends the
+/// process at once, as with no handler; 1 one running; 2 one of them came
+/// while it ran (`TERM_SIGNAL` which).
+static TERM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The signal `TERM_STATE` 2 is for.
+static TERM_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// SIG to its default action, then to this process: it ends as SIG ends a
+/// process with no handler.  Async-signal-safe (in a handler the signal is
+/// blocked, so it ends the process as the handler returns).
+fn die_of_raw(sig: i32) {
+    // SAFETY: signal(2) with SIG_DFL and kill(2) are async-signal-safe and
+    // have no other precondition; getpid can't fail.
+    unsafe {
+        signal(sig, 0);
+        kill(std::process::id() as std::os::raw::c_int, sig);
+    }
+}
+
+/// Ends the process by SIG (text mode's stop, once its command has been
+/// seen to and its ssh masters ended): as SIG would have, else exit 128+SIG.
+pub fn die_of(sig: i32) -> ! {
+    die_of_raw(sig);
+    std::thread::sleep(Duration::from_millis(200));
+    std::process::exit(128 + sig)
+}
+
+/// Text mode's SIGTERM and SIGHUP handler: with no command running, the
+/// signal ends the process as before (`die_of_raw`); with one running, it
+/// is only recorded, and `run_cmd` passes it on to the command, waits for
+/// it, ends its ssh masters (crate::sftp::Masters), and then dies of it.
+extern "C" fn on_term_signal(sig: std::os::raw::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if TERM_STATE.load(SeqCst) == 0 {
+        die_of_raw(sig);
+        return;
+    }
+    let _ = TERM_SIGNAL.compare_exchange(0, sig, SeqCst, SeqCst);
+    if TERM_STATE.compare_exchange(1, 2, SeqCst, SeqCst).is_err()
+        && TERM_STATE.load(SeqCst) == 0
+    {
+        die_of_raw(sig);
+        return;
+    }
+    // SAFETY: as in on_stop_signal: illumos's signal(2) resets the handler.
+    unsafe {
+        signal(sig, on_term_signal as extern "C" fn(std::os::raw::c_int) as usize);
+    }
+}
+
+/// A writing `load` in text mode: SIGTERM, and SIGHUP unless it was ignored
+/// at the start (`nohup`), go to `on_term_signal`, so a signal sent to
+/// bko-holt alone while a command runs doesn't leave that command (the
+/// archiver, still writing to the target) and its ssh masters behind.
+/// SIGINT stays as it is: a Ctrl-C reaches the command too.  Whether every
+/// handler went in.  The real program only.
+pub fn catch_term_signals() -> bool {
+    [SIGTERM, SIGHUP].iter().fold(true, |all, &sig| {
+        // SAFETY: on_term_signal only uses atomics, signal(2) and kill(2),
+        // all async-signal-safe; it lives for the whole program.
+        let old = unsafe { signal(sig, on_term_signal as extern "C" fn(std::os::raw::c_int) as usize) };
+        if sig == SIGHUP && old == SIG_IGN {
+            // SAFETY: as above.
+            unsafe {
+                signal(sig, SIG_IGN);
+            }
+        }
+        all && old != usize::MAX
+    })
+}
+
+/// A command starts (`catch_term_signals`): a signal now waits for it.
+pub fn term_begin() {
+    TERM_STATE.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The signal that came since `term_begin`, if one did.
+pub fn term_pending() -> Option<i32> {
+    use std::sync::atomic::Ordering::SeqCst;
+    (TERM_STATE.load(SeqCst) == 2).then(|| TERM_SIGNAL.load(SeqCst))
+}
+
+/// The command is done: a signal from now on ends the process at once.
+/// The signal that came while it ran, if one did.
+pub fn term_end() -> Option<i32> {
+    use std::sync::atomic::Ordering::SeqCst;
+    (TERM_STATE.swap(0, SeqCst) == 2).then(|| TERM_SIGNAL.load(SeqCst))
 }
 
 /// Sends SIG to PID (a negative PID: that process group).  Whether it was

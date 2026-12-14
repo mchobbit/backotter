@@ -30,8 +30,8 @@ BS1_RESTORE = BS1 / "bs1-restore"
 BS1_COMMON = BS1 / "bs1-common"
 LOAD_SRC = REPO / "holt" / "src" / "load"
 BASH = shutil.which("bash")
-TOOLS = ("awk", "cat", "cp", "cut", "date", "env", "grep", "head", "mkdir", "paste", "python3", "rm", "sed", "sort",
-         "tail", "tee", "tr")
+TOOLS = ("awk", "cat", "cp", "cut", "date", "env", "grep", "head", "mkdir", "mktemp", "paste", "python3", "rm", "sed",
+         "sort", "tail", "tee", "tr", "wc")
 
 PLAN = ""                               # a run of load with no stage: the plan
 PART = "--only partition"
@@ -54,7 +54,7 @@ only, through, commit = opt("--only"), opt("--through"), "--commit" in a
 erased = [a[i + 1] for i, x in enumerate(a) if x == "--erase"]
 assert erased == ["/dev/vdb"], a
 said = " ".join(x for x in ("--only " + only if only else "", "--through " + through if through else "",
-                            "--commit" if commit else "") if x)
+                            "--commit" if commit else "", "--json" if "--json" in a else "") if x)
 open(T + "/calls", "a").write("load " + said + "\n")
 STAGES = ["partition", "assemble", "format", "mount", "restore", "boot", "close"]
 todo = [only] if only else STAGES[: STAGES.index(through) + 1] if through else STAGES
@@ -64,7 +64,11 @@ problems = list(d["other_problems"])
 blank = not d["table"] and not d["holds"]
 if d["kept"] and remakes and not blank and not partition and not d["emptied"]:
     problems.append(open(T + "/refusal").read())
-if not only and not through:
+if "--json" in a:
+    assert not only and not through, a
+    print(json.dumps({"format": "bko-holt-plan", "disks": [
+        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}]}))
+elif not only and not through:
     print("# bko-holt load plan for layout.json\n#\n# Disks:\n#   vda (16 GiB) -> /dev/vdb")
     if problems:
         print("#\n# Problems (%d): nothing can be written until they're fixed" % len(problems))
@@ -83,7 +87,17 @@ if not commit or only == "status":
         print("# ---- partition ----\n" + d["partition_plan"])
     sys.exit(0)
 rc = 0
+# What load prints and logs of each stage (load.log's dd: the disk zeroed).
+os.makedirs(T + "/holt-run/log", exist_ok=True)
+log = open(T + "/holt-run/log/load.log", "a")
 for s in todo:
+    if through and (s == "partition" and not partition or s == "restore" and d["holds"] == "a whole restore"):
+        print("# ---- %s: done already" % s)
+    else:
+        print("# ---- %s ----" % s)
+        log.write("==== stage %s\n" % s)
+        if s == "partition" and not os.path.exists(T + "/no-dd"):
+            log.write("wipefs --all /dev/vdb\ndd if=/dev/zero of=/dev/vdb bs=1M count=4 conv=fsync\n")
     if s == "partition" and partition:
         assert not d["open"] and not d["mounted"], "the disk is busy"
         d.update(table=True, recorded=True, holds="", emptied=d["kept"])
@@ -177,6 +191,7 @@ class Base(unittest.TestCase):
         exe(t / "holt" / "bko-holt", f'#!{BASH}\nexec python3 "{t}/holt.py" "$@"\n')
         (t / "refusal").write_text(refusals()[0])
         (t / "run" / "layout.json").write_text("{}")
+        (t / "run" / "repo-password").write_text("pw\n")
         self.disk(kept=True, table=True, recorded=False, emptied=False, open=False, mounted=False,
                   holds="the old system", other_problems=[], partition_plan="wipefs --all /dev/vdb")
 
@@ -302,7 +317,7 @@ class Bs1(Base):
     """bs1-restore from its plan to the restore; --erase-serial is checked
     before any of it, on every run."""
 
-    def go(self, plan_only=False):
+    def go(self, plan_only=False, load_wipes=False):
         t = self.t
         shutil.rmtree(t / "work")
         (t / "work").mkdir()
@@ -310,13 +325,16 @@ class Bs1(Base):
         return self.bash(f"""set -uo pipefail
 ATTEMPT={t}/work LOG={t}/work/restore.log RUN={t}/run BIN={t}/holt HERE={t} STEP=starting
 FREEBSD= FIT= REFORMAT=() ONLY_DISK=yes PLAN_ONLY={'yes' if plan_only else 'no'} WIPED=no ERASE=SER1
+LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
 REPO=/r SNAP=/ disk=vdb drive=sdz stick=sdz bystanders=
 layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
 archiver_for() {{ echo rustic-bko; }}
 on_disk() {{ return 1; }}
-{own}{function(BS1_RESTORE, "kept_refusal")}
-{lines(BS1_RESTORE, 'step "planning the restore"', 'must "${LOAD[@]}" --through restore --commit')}
+{own}{function(BS1_RESTORE, "kept_refusal")}{function(BS1_RESTORE, "load_wiped")}
+{re.search(r"^LOAD_WIPES_PY='.*?^'$", BS1_RESTORE.read_text(), re.M | re.S).group(0)}
+{lines(BS1_RESTORE, 'step "planning the restore"', 'bko-holt load skipped what it had to redo: $skipped"' + chr(10) + 'fi')}
+echo "WIPED=$WIPED"
 """)
 
     def let_go(self):
@@ -378,13 +396,75 @@ on_disk() {{ return 1; }}
         r, load = self.go()
         self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
 
+    # --- with --load-wipes: load lets go of the disk and wipes it, not the script ---
+
+    def test_load_wipes_first_run(self):
+        for kept in (True, False):
+            self.disk(kept=kept, table=True, recorded=False, holds="the old system")
+            r, load = self.go(load_wipes=True)
+            # (The disk holds a system and load has no record of it: --erase wipes it.)
+            self.assertEqual((r.returncode, load, self.wipes()), (0, [PLAN, "--json", RESTORE_W], []), r.stdout + r.stderr)
+            self.assertIn("WIPED=yes", r.stdout)
+            self.let_go()
+
+    def test_load_wipes_over_this_boots_restore(self):
+        """The kept headers' refusal: load --only partition wipes, then the
+        rest, whose partition stage is then rightly done already."""
+        for fail in (False, True):
+            self.disk(kept=True, table=True, recorded=False, emptied=False, holds="the old system")
+            if fail:
+                self.fail_copy()
+            r, _ = self.go(load_wipes=True)
+            self.assertEqual(r.returncode, int(fail), r.stdout + r.stderr)
+            self.let_go()
+            r, load = self.go(load_wipes=True)
+            self.assertEqual((r.returncode, load, self.wipes()), (0, self.AGAIN, []), r.stdout + r.stderr)
+            self.assertIn("# ---- partition: done already", r.stdout)
+            self.assertIn("WIPED=yes", r.stdout)
+            self.assertEqual(self.disk()["holds"], "a whole restore")
+            self.let_go()
+
+    def test_load_wipes_plan_only_writes_nothing(self):
+        self.go()
+        self.let_go()
+        before = self.disk()
+        r, load = self.go(plan_only=True, load_wipes=True)
+        self.assertEqual((r.returncode, load, self.wipes()), (0, [PLAN, PART], []), r.stdout + r.stderr)
+        self.assertIn("load --only partition wipes /dev/vdb", r.stdout)
+        self.assertEqual(self.disk(), before)
+
+    def test_load_wipes_needs_a_partition_stage_to_run(self):
+        self.go()
+        self.let_go()
+        self.disk(partition_plan="# (nothing to do)")
+        r, load = self.go(load_wipes=True)
+        self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN, PART], []), r.stdout + r.stderr)
+        self.assertIn("has no partition stage to run (plan-erase.txt); nothing has been erased", r.stdout)
+
+    def test_load_wipes_the_wipe_has_to_show_in_loads_log(self):
+        self.go()
+        self.let_go()
+        (self.t / "no-dd").write_text("")
+        r, load = self.go(load_wipes=True)
+        self.assertEqual((r.returncode, load), (1, self.AGAIN), r.stdout + r.stderr)
+        self.assertIn("its log doesn't show /dev/vdb zeroed", r.stdout)
+
+    def test_load_wipes_without_kept_headers_still_refuses_this_boots_restore(self):
+        self.disk(kept=False)
+        self.go()
+        self.let_go()
+        r, load = self.go(load_wipes=True)
+        self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN, "--json"], []), r.stdout + r.stderr)
+        self.assertIn("the partition stage would not run", r.stdout)
+
     def test_any_other_problem_still_refuses(self):
         self.go()
         self.let_go()
         self.disk(other_problems=["vda3: no key for it"])
-        r, load = self.go()
-        self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN], []), r.stdout + r.stderr)
-        self.assertIn("nothing has been erased", r.stdout)
+        for load_wipes in (False, True):
+            r, load = self.go(load_wipes=load_wipes)
+            self.assertEqual((r.returncode, load, self.wipes()), (1, [PLAN], []), r.stdout + r.stderr)
+            self.assertIn("nothing has been erased", r.stdout)
 
     def test_an_erase_that_names_another_disk_is_refused(self):
         self.go()

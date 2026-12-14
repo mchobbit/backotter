@@ -182,7 +182,11 @@ impl Sealer {
                 self.dec(*n, *w);
             }
         }
-        for id in idents {
+        // A keyed value last: one also learned whole (a path) keeps that
+        // pseudonym, and the path's own replacement is still made.
+        let (keyed, idents): (Vec<Ident>, Vec<Ident>) =
+            idents.into_iter().partition(|i| matches!(i, Ident::Keyed(..)));
+        for id in idents.into_iter().chain(keyed) {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
                 Ident::Uuid(b, kind) => self.uuid(b, kind),
@@ -199,6 +203,7 @@ impl Sealer {
                 Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
+                Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
                 Ident::Strip(t) => self.strip(&t),
             }
         }

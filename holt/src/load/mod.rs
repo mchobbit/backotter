@@ -212,6 +212,10 @@ pub struct Options {
     /// restore: the archiver's repository; without it, restore is by hand.
     pub repo: Option<String>,
     pub password_file: Option<String>,
+    /// --ssh-key FILE: the private key that logs in to an sftp repository's
+    /// server (crate::sftp): opendal's `OPENDAL_KEY`, the file left where
+    /// it is.
+    pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
     /// --btrfs-snapshots copy: btrfs snapshots restored as full copies, as
@@ -283,6 +287,7 @@ impl Options {
             removable: false,
             repo: None,
             password_file: None,
+            ssh_key: None,
             snapshot: DEFAULT_SNAPSHOT.to_string(),
             archiver: DEFAULT_ARCHIVER.to_string(),
             btrfs_copy: false,
@@ -372,8 +377,9 @@ pub const USAGE: &str =
                      [--luks-header-dir DIR] [--new-machine]
                      [--leave-out-disk SRC]... [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
-                     [--repo REPO [--password-file FILE] [--snapshot ID]
-                      [--archiver PROGRAM]] [--btrfs-snapshots shared|copy]
+                     [--repo REPO [--password-file FILE] [--ssh-key FILE]
+                      [--snapshot ID] [--archiver PROGRAM]]
+                     [--btrfs-snapshots shared|copy]
                      [--json [--expect-plan SHA256]]
 
 Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
@@ -496,9 +502,18 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a /dev/disk/by-id link or the disk's serial.  plan and
                     status list the disks left alone; give every stage the
                     same
-  --repo REPO       restore from this repository (rustic-bko's -r)
+  --repo REPO       restore from this repository (rustic-bko's -r).  An
+                    sftp one is sftp://[USER@]HOST[:PORT]/PATH, its path
+                    from / (not from the login's home), the login name
+                    root when it names none; the server's key must be in
+                    root's known_hosts already (nothing asks), and only a
+                    key logs in.  rustic-bko reads it through opendal
+                    (--repository opendal:sftp, the address in OPENDAL_*
+                    variables)
   --password-file FILE
                     the repository's password; without it rustic-bko asks
+  --ssh-key FILE    the private key (no passphrase) that logs in to an sftp
+                    repository's server; without it, ssh's own keys
   --snapshot ID     the snapshot to restore (default latest)
   --archiver PROGRAM
                     the archiver to run (default rustic-bko)
@@ -540,6 +555,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--wipe-secret",
     "--repo",
     "--password-file",
+    "--ssh-key",
     "--snapshot",
     "--archiver",
     "--btrfs-snapshots",
@@ -705,6 +721,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--removable" => o.removable = true,
             "--repo" => o.repo = Some(value(&mut it, a)?),
             "--password-file" => o.password_file = Some(value(&mut it, a)?),
+            "--ssh-key" => o.ssh_key = Some(value(&mut it, a)?),
             "--snapshot" => o.snapshot = value(&mut it, a)?,
             "--archiver" => o.archiver = value(&mut it, a)?,
             "--btrfs-snapshots" => {
@@ -827,6 +844,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--password-file, --snapshot and --archiver are for restore; give --repo too".into(),
         );
     }
+    if let Some(why) = crate::sftp::check(&o.archiver, o.repo.as_deref(), o.ssh_key.as_deref()) {
+        return Err(why);
+    }
     if o.repo.is_none() && o.stages().contains(&Stage::Restore) {
         return Err(format!(
             "restore needs --repo; to restore by hand, run --through mount, restore into {}, then --only boot",
@@ -844,12 +864,9 @@ pub fn main(args: &[String]) -> u8 {
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
-        // recorded (holt-json.md, "args"); text mode records ARGS as ever.
-        if jsonout::find_json_flag(args, VALUE_FLAGS).is_some() {
-            crate::bugreport::record_load_run(&plan::args_redacted(args), code, &err);
-        } else {
-            crate::bugreport::record_load_run(args, code, &err);
-        }
+        // recorded (holt-json.md, "args"); text mode's is recorded as
+        // `REDACTED`, in ARGS and ERR alike (record_load_run).
+        crate::bugreport::record_load_run(args, code, &err);
     }
     code
 }
@@ -955,6 +972,10 @@ fn main_inner(args: &[String]) -> (u8, String) {
         if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
             exec::arm();
         }
+    } else if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
+        // A writing run in text mode: a SIGTERM or SIGHUP to bko-holt alone
+        // ends the command it runs and its ssh masters before bko-holt.
+        crate::sys::catch_term_signals();
     }
     let (code, out, err) = run(&opts, &text, &sys);
     if opts.json {
@@ -1359,6 +1380,19 @@ mod tests {
         assert!(err(&["a", "--through", "boot"]).contains("restore needs --repo"));
         assert!(err(&["a", "--only", "restore"]).contains("restore needs --repo"));
         assert!(err(&["a", "--snapshot", "x"]).contains("give --repo too"));
+        // --ssh-key: an absolute path, for rustic-bko's sftp repository
+        // only, whose address must be one it can be given (crate::sftp).
+        assert!(err(&["a", "--ssh-key", "/k"]).contains("give --repo sftp://"));
+        assert!(err(&["a", "--repo", "/r", "--ssh-key", "/k"]).contains("sftp repository"));
+        assert!(err(&["a", "--repo", "sftp://n/r", "--ssh-key", "k"]).contains("absolute"));
+        assert!(
+            err(&["a", "--repo", "sftp://n/r", "--archiver", "restic-bko", "--ssh-key", "/k"])
+                .contains("ssh's own keys")
+        );
+        assert!(err(&["a", "--repo", "sftp://-x/r"]).starts_with("--repo: an sftp address"));
+        assert!(err(&["a", "--repo", "sftp://n"]).contains("names no path"));
+        let o = opts(&["a", "--repo", "sftp://bko@n/r", "--ssh-key", "/k"]);
+        assert_eq!(o.ssh_key.as_deref(), Some("/k"));
         assert!(err(&["a", "--through", "mount", "--only", "boot"]).contains("don't go together"));
         assert!(err(&["a", "--map", "vda"]).contains("NAME=VALUE"));
         assert!(err(&["a", "--map", "=x"]).contains("NAME=VALUE"));

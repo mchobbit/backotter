@@ -152,6 +152,7 @@ holt	holt:uc24	4.00	240	0.00	-	ubuntu-core.md: no HoltTest1 run yet (est.): an 8
 holt	holt:anduinos2	5.63	338	0.00	-	anduinos.md A3: as holt:ubuntu26-uefi (r3all chopin: UEFI, Secure Boot), until A5's first run (est.)
 holt	holt:kdelinux	24.30	1458	30.15	30.15	kde-linux.md K7: chopin k7e PASS 2026-12-12, its phases 1458 s (cinqcent's k7f 603 s), ht1.sh on /bkoscratch only (HT_RAM=0, D 32 over every RAM-disk ceiling): gb and gb_disk its disk peak, 29,447,496 KiB (ram-sizes.tsv kdelinux)
 holt	holt:kubuntu2604	6.32	379	0.00	-	as holt:neon24 (Plasma on Ubuntu; pikaos4-luks's LUKS2 Btrfs took 376 s), until measured
+holt	holt:tuxedo	5.63	338	0.00	-	cinqcent tux1 PASS 2026-12-12, all four phases in 338 s (peaks.tsv wall_s; ht1.sh in RAM; RAM-disk peak 15.3 GiB; os/tuxedo's bko-holt; docs/design/tuxedo.md HoltTest), until Test2's own runs
 holt	holt:neon24	6.32	379	0.00	-	chopin ht1u PASS 2026-11-14, 02:07:09Z to 02:13:28Z (ht1.sh, in RAM; cinqcent's ht1u PASS in 436 s)
 holt	holt:elementary8	9.03	542	0.00	-	chopin elem6c2 2026-11-14, 18:06:47Z to its ledger row at 18:15:49Z, all four phases (ht1.sh, in RAM; it FAILed only on the dumps' grub.cfg, os-prober's leak, since fixed: elementary.md E6), until a PASS (est.)
 holt	holt:elementary8-luks	9.03	542	0.00	-	as holt:elementary8, until measured (est.)
@@ -251,6 +252,7 @@ guest	guest:mint22	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for che
 guest	guest:mx25	1.80	108	0.00	-	test2.md GuestTest2 Cost: 1.26 + ~0.5 for checks
 guest	guest:kdelinux	25.00	1500	0.00	-	kde-linux.md K4: vm-update --try 23 min on chopin 2026-12-03 (a whole ~8 GB version) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:kubuntu2604	13.98	839	0.00	-	as guest:pikaos4-luks (a Plasma desktop on LUKS2 Btrfs, apt: its vm-update --try 719 s + checks + a new guest's smoke backup), until measured
+guest	guest:tuxedo	13.98	839	0.00	-	as guest:kubuntu2604 (a Plasma desktop on LUKS2, apt, on Ubuntu's base and TUXEDO's archive: kubuntu2604's figure, itself pikaos4-luks's vm-update --try + checks + a new guest's smoke backup), until measured
 guest	guest:neon24	3.30	198	0.00	-	test2.md 1.8 + 1.5 for a new guest's smoke backup
 guest	guest:elementary8	18.27	1096	0.00	-	elementary.md E1: vm-update --try 976 s on chopin (16.27, 543 packages) + 0.5 for checks + 1.5 for a new guest's smoke backup (est.)
 guest	guest:elementary8-luks	18.27	1096	0.00	-	as guest:elementary8 (the 16G build's --try ran out of room; the 20G rebuild unmeasured) (est.)

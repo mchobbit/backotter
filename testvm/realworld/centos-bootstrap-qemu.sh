@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Rehearse centos-bootstrap.sh end to end in QEMU.  NOT RUN YET (written
-# 2026-12-11; the user's go comes first).  The rescue system, booted from a
+# Rehearse centos-bootstrap.sh end to end in QEMU (first run 2026-12-12 on
+# copland: docs/design/centos.md "First rehearsal").  The rescue system, booted from a
 # fake mybig512 (the rescue image's partitions 1-3 and an XFS partition 4
 # labelled mybig512 at 16 GiB, as the A100's drive is since 2026-12-06,
 # so its disk reads as ISO 9660 as a whole), kexecs CentOS Stream 10's
@@ -47,14 +47,21 @@
 #           drive, docs/design/centos.md).
 #   centos  the disk and the drive, from NVRAM, the passphrase typed on the
 #           keyboard (Plymouth) until root's SSH answers with the fixed host
-#           key; then: the boot finished with no failed unit; CentOS Stream
-#           10; the host name; getenforce Enforcing and no AVC, USER_AVC or
-#           SELINUX_ERR this boot; Anaconda's layout (GPT; a vfat ESP of 500
-#           to 600 MiB at /boot/efi and an xfs /boot of 2 GiB, neither
-#           encrypted; /, /home and the swap each on its own LUKS2 partition
-#           of the disk, opened as luks-<its UUID>, / and /home xfs, the
-#           swap in use; five partitions, no LVM); crypttab's three lines
-#           luks-<UUID> UUID=<UUID> none ...; BLS entries and
+#           key; then: the boot finished with no failed unit (two stock
+#           failures excused, each on its own evidence: no_failed_unit);
+#           CentOS Stream 10; the host name; getenforce Enforcing and no
+#           AVC, USER_AVC or SELINUX_ERR this boot; Anaconda's layout (GPT;
+#           a vfat ESP of 500 to 600 MiB at /boot/efi and an xfs /boot of 2
+#           GiB, neither encrypted; /, /home and the swap each on its own
+#           LUKS2 partition of the disk, opened as luks-<its UUID> (/home
+#           may be gpt-auto's "home"), / and /home xfs, the swap in use;
+#           five partitions, no LVM); crypttab EL10's three lines exactly
+#           (tab_installed: discard, and on the root's line Anaconda's
+#           x-initrd.attach and kdump's link-volume-key);
+#           systemd-gpt-auto-generator's systemd-cryptsetup@home.service for
+#           /home's partition (generator.late) beside crypttab's, and which
+#           of the two names /home is open as (home-race.txt: the race,
+#           docs/design/centos.md "Rehearsal 2"); BLS entries and
 #           rd.luks.uuid=luks-<the root's UUID> on the command line;
 #           dracut's systemd and crypt modules in the running initramfs; the
 #           ESP's EFI/centos shim, GRUB and grub.cfg and EFI/BOOT/BOOTX64.EFI;
@@ -67,29 +74,94 @@
 #           passphrase in no file of /etc, /root, /boot or /var/log; the
 #           drive's install-*/RESULT BKO-CENTOS-INSTALL-OK, the %post's
 #           BKO-CENTOS-POST-OK in its logs, the passphrase not in them;
-#           every RPM on the ISO signed by the CentOS Official key
-#           (fingerprint pinned below: CentOS publishes no signature for the
-#           ISO itself).  Then BackShot1's scripts staged on the drive as
+#           every RPM on the ISO (BaseOS and AppStream: ISO_RPMS) signed by
+#           the CentOS Official key (fingerprint pinned below: CentOS
+#           publishes no signature for the ISO itself; a count that isn't
+#           ISO_RPMS is a HARNESS line, not a pass).  Then BackShot1's scripts staged on the drive as
 #           `backshot1 stage` does (bs1.conf: centest, BKOCENTEST, mybig512);
 #           bs1-adopt (sshd -T lets root in by key; the record family S,
-#           dracut, the three volumes luks-<UUID>:<UUID>:S, the key on
-#           mybig512's XFS; each crypttab line the drive's key and
-#           keyfile-timeout=30s; the remade initramfs's crypttab gives the
-#           root's and the swap's volumes the drive's key); bs1-adopt again
+#           dracut, the volumes luks-<UUID>:<UUID>:S for / and the swap and
+#           home:<UUID>:S for /home, renamed=home:<UUID>:luks-<UUID>, the
+#           key on mybig512's XFS; each crypttab line the drive's key, its
+#           options kept and keyfile-timeout=30s added, /home's renamed
+#           home, gpt-auto's name, so that crypttab's unit replaces
+#           gpt-auto's; the remade initramfs's crypttab gives the
+#           root's and the swap's volumes the drive's key, and under SELinux
+#           it makes /run/systemd/cryptsetup/keydev-home, /home's key drive
+#           directory, which the booted system's generator may not make);
+#           bs1-adopt again
 #           (nothing changed or remade); the passphrase in neither log
-#   centos-drive    the disk and the drive, nothing typed: it answers, and
-#                   bs1-verify --unlock says UNLOCK=drive, each volume drive
+#   centos-drive    the disk and the drive, nothing typed: it answers; /home
+#                   open as home, by crypttab's systemd-cryptsetup@home
+#                   (/run/systemd/generator), with its keydev; bs1-verify
+#                   --unlock says UNLOCK=drive, each volume (home for
+#                   /home) drive
 #   centos-nodrive  the disk alone: the passphrase typed after the 30 s
 #                   keyfile-timeout, bs1-verify --unlock (from a copy in
-#                   /run) says it was typed; the passphrase in no file of
-#                   /etc, /root, /var/log or /boot
+#                   /run) says each volume (home for /home) was typed; the
+#                   passphrase in no file of /etc, /root, /var/log or /boot;
+#                   then bs1-adopt --luks-off (from /run too): crypttab as
+#                   the installer left it, no /etc/backshot1 and no
+#                   98backshot1-keydev dracut module
 #
 # The drive and nodrive boots check again that the boot finished with no
-# failed unit, / on /dev/mapper/luks-<UUID>, and the firmware booted
+# failed unit (mcelog excused as above, gpt-auto's race no more), / on
+# /dev/mapper/luks-<UUID>, /home on /dev/mapper/home, and the firmware booted
 # \EFI\centos\shimx64.efi.  Keys typed after the volumes opened land in
 # GDM (a failed login, logged without the text).
 #
-# Prints PASS and exits 0 if all of that held.
+# A boot whose SSH never answers (rescue aside) leaves its probe's ssh
+# errors in ssh-probe-NAME.log, a last screendump screen-NAME-timeout.png,
+# QEMU's slirp table in usernet-NAME.txt (does the guest hold its lease?),
+# and screen-NAME-details.png: Plymouth's details view after an Esc, with
+# systemd's status lines (what the boot waits for).
+#
+# TARGET_BUS=virtio puts the internal disk on virtio-blk (serial BKOCENTEST
+# still, /dev/vda: partitions vda1 to vda5) instead of NVMe; the install is
+# the same.
+#
+# KEEP_SCREEN_ON=CONNECTOR[,CONNECTOR] passes --keep-screen-on to
+# centos-bootstrap.sh (each of its runs here), and boot 2 then checks what it
+# leaves on the installed system (screen-on.txt): each video= argument and
+# consoleblank=0 once in /proc/cmdline and in the running kernel's BLS entry,
+# and no other; idle-delay 0 and sleep-inactive-ac-type 'nothing' for the
+# running greeter (its processes have the gdm database open, and gsettings in
+# their environment says so) and for tester; /etc/dconf labelled as the
+# policy has it.  QEMU has no HDMI-A-1: the kernel ignores a video=
+# for a connector that isn't there, and the picture is not tested.  Not with
+# GUEST_OUT, whose guest is the plain install.
+#
+# GUEST_OUT=DIR (TARGET_BUS virtio, its default then) builds HoltTest1's
+# guest instead: DIR is ~/backotter-work/vms/centos on the one host that has
+# it (the user's OS-branch exception, as AlmaLinux's: not in the vm-store,
+# docs/design/centos.md "HoltTest guest").  On virtio because EL's dracut is
+# host-only: an NVMe install's images have no virtio_blk, and ht1.sh's boots
+# are virtio.  The firmware is vm-run --uefi --no-secure-boot's
+# (OVMF_CODE_4M.fd on a plain q35, no SMM), so Anaconda's NVRAM entry is
+# made in the variable store that ht1.sh boots the guest on.  The NIC is
+# vm-run's too, in every boot: QEMU's -nic (the board places it, behind the
+# VGA, whatever devices follow), not NIC_SLOT's -device, because Anaconda's
+# connection is bound to the installer's name for the NIC (see NIC_SLOT).
+# The boots: rescue as above; centos without the drive, with the guest's 4
+# GiB (vm-run-options' --memory: GNOME, and kdump's reservation), the
+# passphrase typed, with boot 2's checks but the drive's (its
+# install-*/RESULT and the ISO's RPM signatures: the %post's --erroronfail
+# stops the install without BKO-CENTOS-POST-OK anyway) and BackShot1's
+# (HoltTest restores the installer's system), and Anaconda's connection
+# checked to be bound to the NIC this boot has; no centos-drive or
+# centos-nodrive boot.  Then the store read back (the "CentOS Stream" entry
+# for \EFI\centos\shimx64.efi, ht1.sh's GV_ENTRY) and a clean power-off,
+# and DIR gets, as ht1.sh reads a guest's folder (DIR's name is the guest's):
+#   NAME.qcow2       the installed disk, after that one boot
+#   uefi-vars.fd     OVMF's variables, with "CentOS Stream"
+#                    (EFI/BOOT/BOOTX64.EFI, shim's fallback, is on the ESP too)
+#   vm-run-options   --uefi --no-secure-boot --memory 4096
+#   id_ed25519{,.pub}  root's login key (the kickstart's authorized_keys)
+#   luks-passphrase  the volumes' passphrase, as typed (no final newline)
+# DIR must not exist; it is made as DIR.part and renamed at the end.
+#
+# Prints PASS and exits 0 if all of that held.  A HARNESS line is the
+# rehearsal's own fault (a check that couldn't run), and fails it too.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
@@ -104,8 +176,10 @@ SIZE=80G                        # the target disk
 BIG=mybig512 BIG_SERIAL=BKOMYBIG512 BIG_GIB=16
 INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-5400}
 # The CentOS Official key (centos.org/keys), which signs CentOS Stream 10's
-# packages.
+# packages, and the ISO's RPMs (BaseOS/Packages 964, AppStream/Packages
+# 4739: counted on the pinned ISO, 2026-12-12; every RPM it has is there).
 CENTOS_KEY_FPR=99DB70FAE1D7CE227FB6488205B555B38483C65D
+ISO_RPMS=5703
 B=/mnt/bs1-backup               # where the rescue has the drive, as backshot1's $DRIVE
 P=$B/backshot1/centos
 KD=$B/backshot1/keys
@@ -113,20 +187,81 @@ export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "centos-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
+harness() { echo "  HARNESS  $1"; fails+=("HARNESS: $1"); }
+GUEST_OUT=${GUEST_OUT:-}
+TARGET_BUS=${TARGET_BUS:-$([[ -n $GUEST_OUT ]] && echo virtio || echo nvme)}
+GUEST_MEM=4096                  # the guest's memory under vm-run (vm-run-options' --memory), in MiB
+# target_dev BUS: "TDEV PP" for the internal disk on BUS: its name, and its
+# partitions' prefix (PP1 the ESP, PP2 /boot, PP3 to PP5 the LUKS2
+# volumes), as the rescue, the installer and the installed system all name
+# it (the drive is USB).
+target_dev() {
+    case $1 in
+    nvme) echo "nvme0n1 /dev/nvme0n1p" ;;
+    virtio) echo "vda /dev/vda" ;;
+    *) return 1 ;;
+    esac
+}
+# guest_out_ok DIR: DIR can be made a guest's folder: a plain guest name,
+# and neither DIR nor DIR.part there yet.
+guest_out_ok() {
+    [[ $(basename "$1") =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "GUEST_OUT $1: its name isn't a plain guest name" >&2; return 1; }
+    [[ ! -e $1 && ! -L $1 ]] || { echo "GUEST_OUT $1 exists already: move it away first" >&2; return 1; }
+    [[ ! -e $1.part && ! -L $1.part ]] || { echo "GUEST_OUT: $1.part is left from an earlier run: remove it first" >&2; return 1; }
+}
+# guest_dir DISK VARS KEYS PASS DIR: ht1.sh's guest folder DIR (NAME, DIR's
+# name): NAME.qcow2 from DISK, uefi-vars.fd from VARS, vm-run-options, root's
+# key KEYS/id_ed25519{,.pub}, luks-passphrase from PASS; made in DIR.part,
+# then renamed.
+guest_dir() {
+    local disk=$1 vars=$2 keys=$3 pass=$4 out=$5 tmp name
+    name=$(basename "$out") tmp=$out.part
+    guest_out_ok "$out" || return 1
+    mkdir -p "$(dirname "$out")" && mkdir -m 755 "$tmp" || return 1
+    qemu-img convert -O qcow2 "$disk" "$tmp/$name.qcow2" &&
+        install -m 644 "$vars" "$tmp/uefi-vars.fd" &&
+        echo "--uefi --no-secure-boot --memory $GUEST_MEM" >"$tmp/vm-run-options" &&
+        install -m 600 "$keys/id_ed25519" "$tmp/id_ed25519" &&
+        install -m 644 "$keys/id_ed25519.pub" "$tmp/id_ed25519.pub" &&
+        install -m 600 "$pass" "$tmp/luks-passphrase" &&
+        mv "$tmp" "$out"
+}
+tdev=$(target_dev "$TARGET_BUS") || die "TARGET_BUS=$TARGET_BUS: nvme or virtio"
+read -r TDEV PP <<<"$tdev"
+if [[ -n $GUEST_OUT ]]; then
+    [[ $TARGET_BUS == virtio ]] || die "GUEST_OUT needs TARGET_BUS=virtio: EL's dracut is host-only, so an NVMe install boots on NVMe only"
+    [[ $GUEST_OUT == /* ]] || GUEST_OUT=$PWD/$GUEST_OUT
+    guest_out_ok "$GUEST_OUT" || exit 1
+fi
+# KEEP_SCREEN_ON, checked by centos-bootstrap.sh's own rule before anything
+# is made (it ends up in a command line on the rescue).
+KEEP_SCREEN_ON=${KEEP_SCREEN_ON:-}
+screen_want=()                  # the kernel arguments it must leave
+if [[ -n $KEEP_SCREEN_ON ]]; then
+    [[ -z $GUEST_OUT ]] || die "KEEP_SCREEN_ON isn't for GUEST_OUT: HoltTest's guest is the plain install"
+    rule=$(sed -n '/^check_connectors() {/,/^}/p' "$HERE/centos-bootstrap.sh")
+    [[ -n $rule ]] || die "centos-bootstrap.sh has no check_connectors"
+    eval "$rule"
+    check_connectors "$KEEP_SCREEN_ON"
+    for c in ${KEEP_SCREEN_ON//,/ }; do screen_want+=("video=$c:1920x1080@60e"); done
+    screen_want+=(consoleblank=0)
+fi
 # What `backshot1 stage` copies of BackShot1's onto the drive (its scp line,
 # but the binaries: bs1-adopt and bs1-verify --unlock need none).
-BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi"
+BS1_SCRIPTS="common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck"
 KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=$BIG
 # The record's fields as the rehearsal prints them (run on the guest after
 # sourcing /etc/backshot1/luks-unlock), and what bs1-adopt must have written
 # (want_record ROOT HOME SWAP, the three volumes' UUIDs): family S, dracut,
 # the key on the drive's XFS; the volumes in the record's (disk) order, so
 # compared as a set (rec_volumes).
-REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype"'
+# /home's volume is named home, gpt-auto's name for it (bs1-luks
+# lk_ga_volume), and the record's renamed says so.
+REC_FIELDS='echo "family=$family generator=$generator volumes=$volumes label=$label path=$path fstype=$fstype renamed=${renamed:-}"'
 want_record() {
     local v
-    v=$(for u in "$@"; do echo "luks-$u:$u:S"; done | LC_ALL=C sort | paste -sd ' ' -)
-    echo "family=S generator=dracut volumes=$v label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs"
+    v=$(for u in "$@"; do if [[ $u == "$2" ]]; then echo "home:$u:S"; else echo "luks-$u:$u:S"; fi; done | LC_ALL=C sort | paste -sd ' ' -)
+    echo "family=S generator=dracut volumes=$v label=$BIG path=/backshot1/keys/disk-passphrase fstype=xfs renamed=home:$2:luks-$2"
 }
 # rec_sorted LINE: the record line with its volumes sorted.
 rec_sorted() {
@@ -134,23 +269,197 @@ rec_sorted() {
     v=${line#*volumes=}; v=${v%% label=*}
     printf '%s\n' "${line%%volumes=*}volumes=$(tr ' ' '\n' <<<"$v" | LC_ALL=C sort | paste -sd ' ' -) label=${line#* label=}"
 }
-# want_crypttab_re UUID: crypttab's line for luks-UUID after bs1-adopt: the
-# drive's key, Anaconda's options (discard) kept, keyfile-timeout=30s last;
-# tab-separated as bs1-luks's lk_tab_edit writes it.
-want_crypttab_re() { printf '^luks-%s\tUUID=%s\t%s\t([^\t]*,)?keyfile-timeout=30s$' "$1" "$1" "$KEYSPEC"; }
-# VOLS_SH: on the installed system, one line per volume (/, /home, swap):
-# MOUNT MAPPING LUKS_UUID PARTITION FSTYPE LUKS_VERSION.
+# tab_opts UUID ROOT_UUID: the options EL10's installer leaves on a volume's
+# crypttab line (rehearsal 2): Anaconda's discard; on the root's line also
+# Anaconda's x-initrd.attach (its storage module adds it to the volume
+# holding /) and kdump-utils' link-volume-key (the kdump addon runs
+# `kdumpctl setup-crypttab` before %post, so that kdump.service finds the
+# root's volume key in root's keyring).
+tab_opts() {
+    if [[ $1 == "$2" ]]; then echo "discard,x-initrd.attach,link-volume-key=@u::%logon:kdump-cryptsetup:vk-$1"
+    else echo discard
+    fi
+}
+# tab_installed FILE ROOT HOME SWAP: crypttab FILE (the three volumes' LUKS
+# UUIDs) is EL10's three lines, "luks-U UUID=U none OPTIONS", in any order,
+# and nothing else but comments.
+tab_installed() {
+    local f=$1 u want=''
+    for u in "${@:2}"; do want+="luks-$u UUID=$u none $(tab_opts "$u" "$2")"$'\n'; done
+    [[ "$(grep -v -e '^#' -e '^[[:space:]]*$' "$f" | LC_ALL=C sort)" == "$(printf '%s' "$want" | LC_ALL=C sort)" ]]
+}
+# want_crypttab_line UUID ROOT_UUID [NAME]: crypttab's line for the volume
+# after bs1-adopt: named NAME (luks-UUID; /home's: home), the drive's key, the
+# installer's options kept, keyfile-timeout=30s last; tab-separated as
+# bs1-luks's lk_tab_edit writes it.
+want_crypttab_line() { printf '%s\tUUID=%s\t%s\t%s,keyfile-timeout=30s' "${3:-luks-$1}" "$1" "$KEYSPEC" "$(tab_opts "$1" "$2")"; }
 # vols_plain FILE: VOLS_SH's output is Anaconda's plain layout: three lines,
-# /, /home and swap, each on its own partition of the NVMe disk, LUKS2,
-# opened as luks-<its UUID>; / and /home xfs, the swap swap.
+# /, /home and swap, each on its own partition of the internal disk (PP), LUKS2,
+# opened as luks-<its UUID>; / and /home xfs, the swap swap.  /home may be
+# open as "home" instead: systemd-gpt-auto-generator's name for a LUKS
+# partition of the Linux /home type, which blivet gives /home's; before
+# bs1-adopt, its unit and crypttab's race for the partition at each boot
+# (docs/design/centos.md, "Rehearsal 2").
 vols_plain() {
     [[ $(wc -l <"$1" | tr -d ' ') == 3 ]] || return 1
-    [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c '^/dev/nvme0n1p[0-9]*$') == 3 ]] || return 1
+    [[ $(awk '{ print $4 }' "$1" | sort -u | grep -c "^${PP}[0-9]*\$") == 3 ]] || return 1
     awk 'BEGIN { want["/"] = "xfs"; want["/home"] = "xfs"; want["swap"] = "swap" }
-         !($1 in want) || $3 !~ /^[0-9a-f-]+$/ || $2 != "luks-" $3 || $5 != want[$1] || $6 != 2 { bad = 1 }
+         !($1 in want) || $3 !~ /^[0-9a-f-]+$/ || ($2 != "luks-" $3 && !($1 == "/home" && $2 == "home")) || $5 != want[$1] || $6 != 2 { bad = 1 }
          { seen[$1] = 1 }
          END { exit bad || !(("/" in seen) && ("/home" in seen) && ("swap" in seen)) }' "$1"
 }
+# no_failed_unit FILE [HOME_UUID HOME_MAP]: the check that no unit failed
+# (FILE: systemctl --failed's lines), with two stock failures excused, each
+# only on its own evidence (the A100 has neither):
+# - mcelog.service, where QEMU's -cpu host passes an AMD CPU and its journal
+#   says mcelog refuses it.  EL's mcelog decodes Intel machine checks only:
+#   on AMD family 0x17 and later it exits 1 ("AMD Processor family 25:
+#   mcelog does not support this processor.  Please use the edac_mce_amd
+#   module instead.", rehearsal 2 on copland's Ryzen 7 255).  On AMD
+#   hardware its unit is skipped (ConditionPathExists=!/sys/module/
+#   edac_mce_amd/initstate), but a VM loads no edac_mce_amd.  The A100's
+#   Intel N100 runs it, so there it must not fail.
+# - in boot 2 only, before bs1-adopt (HOME_UUID and HOME_MAP: /home's LUKS
+#   UUID and the name it is open as; booted, for the later boots, passes
+#   neither), the loser of the race for /home's partition between
+#   crypttab's luks-<UUID> and gpt-auto's "home", when its journal says the
+#   device was in use.  bs1-adopt names crypttab's line home, so from the
+#   next boot one unit opens it.
+no_failed_unit() {
+    local f=$1 hu=${2:-} hmap=${3:-} vendor why lose u ex=() excused=''
+    if cut -d' ' -f1 "$f" | grep -qxF mcelog.service; then
+        vendor=$(on root "sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1" 2>/dev/null || true)
+        why=$(on root 'journalctl -b -u mcelog.service --no-pager -o cat' 2>/dev/null || true)
+        if [[ $vendor == AuthenticAMD && $why == *"mcelog does not support this processor"* ]]; then
+            ex+=(mcelog.service)
+            excused+=" (mcelog.service excused: the CPU is AuthenticAMD, which mcelog refuses)"
+        fi
+    fi
+    lose=
+    if [[ -n $hu && $hmap == home ]]; then lose=luks-$hu
+    elif [[ -n $hu && $hmap == "luks-$hu" ]]; then lose=home
+    fi
+    u=systemd-cryptsetup@${lose//-/\\x2d}.service
+    if [[ -n $lose ]] && cut -d' ' -f1 "$f" | grep -qxF "$u"; then
+        why=$(on root "journalctl -b -u '$u' --no-pager -o cat" 2>/dev/null || true)
+        if [[ $why == *"which is in use (already mapped or mounted)"* ]]; then
+            ex+=("$u")
+            excused+=" ($u excused: it lost /home's partition to $hmap, gpt-auto's and crypttab's race)"
+        fi
+    fi
+    if ((${#ex[@]})); then
+        EXCUSED="${ex[*]}" awk 'BEGIN { n = split(ENVIRON["EXCUSED"], e, " "); for (i = 1; i <= n; i++) x[e[i]] = 1 } !($1 in x)' "$f" >"${f%.txt}-unexcused.txt"
+        f=${f%.txt}-unexcused.txt
+    fi
+    check "no unit failed: $(tr '\n' ' ' <"$f")$excused" test ! -s "$f"
+}
+# RPM_SIG_SH ISO FPR (as root on the installed system): every RPM in the
+# ISO's BaseOS and AppStream checked against the key file of
+# /etc/pki/rpm-gpg that holds the one key FPR, in a keyring of its own:
+# "rpms=N ok=M" (M: those rpmkeys says "digests signatures OK" for, which
+# with that key alone in the keyring means it signed them), then the first
+# that aren't.  Not `rpmdb --initdb`: /usr/bin/rpmdb is rpmdb_exec_t, so
+# root's unconfined_t enters the confined rpmdb_t, which may not write the
+# user_tmp_t directory mktemp makes ("can't create transaction lock ...
+# (Permission denied)", rehearsal 2, with no AVC: none is audited).
+# rpmkeys is bin_t, so stays unconfined, and its first --import makes the
+# database itself (tried on the image's rpm 4.19.1.1: 5703 of 5703 OK).
+read -r -d '' RPM_SIG_SH <<'SH' || true
+set -euo pipefail
+iso=$1 fpr=$2
+m=$(mktemp -d) r=$(mktemp -d) g=$(mktemp -d)
+trap '{ umount "$m" && rmdir "$m"; } 2>/dev/null || true; rm -rf "$r" "$g"' EXIT
+id=$(tr 'A-F' 'a-f' <<<"${fpr: -8}")
+k=
+for f in /etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial*; do
+    [[ -z $k ]] || break
+    [[ $(gpg --homedir "$g" --show-keys --with-colons "$f" 2>/dev/null | awk -F: '/^pub/ { n++ } /^fpr/ && !p { p = $10 } END { print n + 0, p }') == "1 $fpr" ]] && k=$f
+done
+[[ -n $k ]] || { echo "no key file holds the one key $fpr"; exit 1; }
+echo "key: $k"
+mount -o loop,ro "$iso" "$m"
+rpmkeys --root "$r" --import "$k"
+keys=$(rpmkeys --root "$r" --list | cut -d: -f1)
+[[ $keys == "$id"-* && $keys != *$'\n'* ]] || { echo "the check's keyring holds ${keys:-nothing}, not $id alone"; exit 1; }
+find "$m/BaseOS/Packages" "$m/AppStream/Packages" -name '*.rpm' | LC_ALL=C sort >"$r/all"
+tr '\n' '\0' <"$r/all" | xargs -0 -n 256 rpmkeys --root "$r" --checksig >"$r/out" 2>&1 || true
+sed -n 's/: digests signatures OK$//p' "$r/out" | LC_ALL=C sort -u >"$r/ok"
+echo "rpms=$(wc -l <"$r/all" | tr -d ' ') ok=$(LC_ALL=C comm -12 "$r/all" "$r/ok" | wc -l | tr -d ' ')"
+LC_ALL=C comm -23 "$r/all" "$r/ok" | head -n 5 | sed 's/^/not OK: /'
+grep -v ': digests signatures OK$' "$r/out" | head -n 20 || true
+SH
+# rpm_check FILE: RPM_SIG_SH's output (FILE) checked: every RPM the ISO has
+# signed.  A count that isn't ISO_RPMS (none: the check itself broke) is a
+# HARNESS line, never a pass.
+rpm_check() {
+    local rpms='' ok=''
+    read -r rpms ok < <(sed -n 's/^rpms=\([0-9][0-9]*\) ok=\([0-9][0-9]*\)$/\1 \2/p' "$1" | tail -n 1) || true
+    if [[ $rpms != "$ISO_RPMS" ]]; then
+        harness "the RPM check counted ${rpms:-no} RPMs on the ISO, not its $ISO_RPMS ($(grep -v '^key: ' "$1" | head -n 2 | tr '\n' ' '))"
+    else
+        check "every RPM on the ISO ($rpms, BaseOS and AppStream) is signed by the CentOS Official key: $ok OK" test "$ok" = "$rpms"
+    fi
+}
+# SCREEN_SH ARG... (as root on the installed system): what --keep-screen-on
+# left there, one fact a line: how often each ARG is in /proc/cmdline and in
+# the running kernel's BLS entry, and how many video= and consoleblank= there
+# are in all; whether the running greeter's gnome-shell and gsd-power have the
+# gdm database open; the two settings as gsettings reads them in gsd-power's
+# own environment, and as tester; what restorecon would relabel in /etc/dconf.
+# Never in root's environment: its XDG_DATA_DIRS starts with root's own
+# flatpak directory (/root/.local/share/flatpak/exports/share), where gdm may
+# not look, and dconf then gives up on the profile ("Permission denied ...
+# using the null configuration") and gsettings prints the schema's defaults.
+read -r -d '' SCREEN_SH <<'SH' || true
+set -uo pipefail
+bls=$(ls /boot/loader/entries/*"$(uname -r)".conf)
+words() { tr -s '[:space:]' '\n'; }
+for a in "$@"; do
+    echo "cmdline $a: $(words </proc/cmdline | grep -cxF -- "$a")"
+    echo "bls $a: $(grep '^options[[:space:]]' "$bls" | words | grep -cxF -- "$a")"
+done
+echo "cmdline all: $(words </proc/cmdline | grep -cE '^(video|consoleblank)=')"
+echo "bls all: $(grep '^options[[:space:]]' "$bls" | words | grep -cE '^(video|consoleblank)=')"
+proc() { ps -u gdm -o pid=,comm= | awk -v n="$1" '$2 == n { print $1; exit }'; }
+for _ in $(seq 60); do [[ -z $(proc gnome-shell) || -z $(proc gsd-power) ]] || break; sleep 1; done
+genv=()
+for n in gnome-shell gsd-power; do
+    p=$(proc $n)
+    echo "greeter $n: $([[ -n $p ]] && grep -q ' /etc/dconf/db/gdm$' "/proc/$p/maps" && echo "has the gdm database open" || echo "pid ${p:-none}, the gdm database not open")"
+    [[ -z $p ]] || mapfile -d '' -t genv <"/proc/$p/environ"
+done
+# get USER KEY VAR=VALUE...: gsettings as USER with that environment alone
+get() {
+    local u=$1 k=$2
+    shift 2
+    echo "$u ${k##* }: $(cd / && runuser -u "$u" -- env -i "$@" gsettings get $k </dev/null 2>&1 | tail -n 1)"
+}
+for k in 'org.gnome.desktop.session idle-delay' 'org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type'; do
+    if ((${#genv[@]})); then get gdm "$k" "${genv[@]}"; fi
+    get tester "$k" HOME=/home/tester PATH="$PATH"
+done
+echo "relabel: $(restorecon -nRv /etc/dconf 2>&1 | tr '\n' ' ')"
+SH
+# screen_check FILE ARG...: SCREEN_SH's output (FILE) is as it must be.
+screen_check() {
+    local f=$1 a w u
+    shift
+    for a in "$@"; do
+        check "$a once in /proc/cmdline and in the BLS entry" sh -c 'grep -qxF "cmdline $2: 1" "$1" && grep -qxF "bls $2: 1" "$1"' x "$f" "$a"
+    done
+    check "no other video= or consoleblank= in either" sh -c 'grep -qxF "cmdline all: $2" "$1" && grep -qxF "bls all: $2" "$1"' x "$f" "$#"
+    for a in gnome-shell gsd-power; do
+        check "the running greeter's $a has the gdm dconf database open" grep -qxF "greeter $a: has the gdm database open" "$f"
+    done
+    for u in gdm tester; do
+        for w in "idle-delay: uint32 0" "sleep-inactive-ac-type: 'nothing'"; do
+            check "$u's ${w/:/ is} ($(grep "^$u ${w%%:*}: " "$f" | head -n 1 | cut -c 1-120))" grep -qxF "$u $w" "$f"
+        done
+    done
+    check "/etc/dconf is labelled as the policy has it ($(grep '^relabel: ' "$f" | cut -c 1-200))" grep -qxF "relabel: " "$f"
+}
+# VOLS_SH: on the installed system, one line per volume (/, /home, swap):
+# MOUNT MAPPING LUKS_UUID PARTITION FSTYPE LUKS_VERSION.
 VOLS_SH='for m in / /home swap; do
     if [ $m = swap ]; then s=$(swapon --show=NAME --noheadings --raw | head -n 1); else s=$(findmnt -nro SOURCE $m); fi
     s=$(readlink -f "$s"); p=$(lsblk -nrpso NAME,TYPE "$s" | awk "\$2 == \"part\" { print \$1; exit }")
@@ -211,10 +520,35 @@ on() { local who=$1; shift; timeout --foreground "${ON_TIMEOUT:-900}" ssh "${OPT
 put() { ON_TIMEOUT=3600 on backotter "sudo -n sh -c 'umask 077 && mkdir -p \"\$(dirname $2)\" && cat >$2 && chmod $3 $2'" <"$1"; }
 
 qemu_pid=
+# The NIC at one PCI slot in every boot.  Anaconda's connection is bound to
+# the installer's interface name (interface-name=enp0sN), and "Server with
+# GUI" brings NetworkManager-config-server (no-auto-default=*), so a NIC that
+# comes up under another name gets no connection and no address.  Left to
+# QEMU, the rescue boot's virtio-serial-pci (Anaconda's log port) takes the
+# slot before the NIC: enp0s6 in the installer, enp0s5 in the later boots
+# (the first rehearsal's boot 2: GDM up, sshd listening, no IP).
+NIC_SLOT=0x10
 vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
-    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
+    local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL")
+    case $TARGET_BUS in
+    nvme) d+=(-device "nvme,drive=internal,serial=$SERIAL") ;;
+    virtio) d+=(-device "virtio-blk-pci,drive=internal,serial=$SERIAL") ;;
+    esac
     local big=(-drive "if=none,id=big,format=raw,file=$BIGRAW" -device "usb-storage,bus=usb.0,drive=big,serial=$BIG_SERIAL")
-    local more=()
+    local more=() mem=8192
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    local nic=(-netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device "virtio-net-pci,netdev=n,addr=$NIC_SLOT")
+    # The guest's: vm-run --uefi --no-secure-boot's firmware, whose store
+    # uefi-vars.fd is (OVMF_CODE_4M.fd: no SMM, so no secure flash), vm-run's
+    # NIC (-nic, as vm-run gives it), and, but for the rescue's (the
+    # installer's) boot, the guest's memory.
+    if [[ -n $GUEST_OUT ]]; then
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        nic=(-nic "user,ipv6=off,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$PORT-:22")
+        [[ ${2:-} == rescue ]] || mem=$GUEST_MEM
+    fi
     case ${2:-} in
     # The rescue boots from the drive; the installer's log port; its reboot
     # at the end ends QEMU.
@@ -224,29 +558,31 @@ vm() {      # vm NAME [rescue|drive]: starts QEMU in the background
     drive) d+=("${big[@]}") ;;
     esac
     rm -f "$W/monitor-$1.sock" "$W/qmp-$1.sock"
-    # shellcheck disable=SC2054  # QEMU's own commas
-    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m "$mem" -display none \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
-        -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
-        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" \
-        -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
+        -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" "${more[@]}" "${nic[@]}" \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
-wait_ssh() {     # wait_ssh USER SECONDS
-    local end=$((SECONDS + $2))
+# wait_ssh USER SECONDS [NAME]: with NAME, each failed probe's last line of
+# ssh's stderr (seconds since the wait began) in WORK_DIR/ssh-probe-NAME.log.
+wait_ssh() {
+    local end=$((SECONDS + $2)) t0=$SECONDS log=/dev/null err
+    [[ -z ${3:-} ]] || { log=$W/ssh-probe-$3.log; : >"$log"; }
     while ((SECONDS < end)); do
-        kill -0 "$qemu_pid" 2>/dev/null || return 1
-        ON_TIMEOUT=30 on "$1" true 2>/dev/null && return 0
+        kill -0 "$qemu_pid" 2>/dev/null || { echo "$((SECONDS - t0)) s: QEMU is gone" >>"$log"; return 1; }
+        if err=$(ON_TIMEOUT=30 on "$1" true 2>&1 >/dev/null); then return 0; fi
+        echo "$((SECONDS - t0)) s: $(tail -n 1 <<<"${err:-ssh failed, no message}" | cut -c 1-200)" >>"$log"
         sleep 5
     done
     return 1
 }
-vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU
+off_clean=0
+vm_off() {      # vm_off USER CMD: CMD powers it off; then waits, and kills only this QEMU (off_clean=1: it went by itself)
     ON_TIMEOUT=60 on "$1" "$2" >/dev/null 2>&1 || true
-    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+    off_clean=0
+    for _ in $(seq 120); do kill -0 "$qemu_pid" 2>/dev/null || { off_clean=1; break; }; sleep 1; done
     vm_kill
 }
 # vm_kill: this QEMU surely gone (TERM, then KILL) and reaped, its
@@ -303,6 +639,44 @@ shots() {       # shots NAME SECONDS...: one screendump after each, in the backg
     shots_pid=$!
 }
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
+# hmp NAME CMD: a monitor command's output, through QMP (the HMP socket is
+# the typer's).
+hmp() {
+    python3 - "$W/qmp-$1.sock" "$2" <<'PY' 2>/dev/null || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(20)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+def cmd(c, **a):
+    f.write(json.dumps({"execute": c, **({"arguments": a} if a else {})}) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            return r
+f.readline()
+cmd("qmp_capabilities")
+r = cmd("human-monitor-command", **{"command-line": sys.argv[2]})
+sys.stdout.write(r.get("return", "") if isinstance(r.get("return"), str) else json.dumps(r) + "\n")
+PY
+}
+# no_ssh NAME: what a boot whose SSH never answered leaves for its cause:
+# a last screendump, QEMU's slirp table (ssh-probe-NAME.log has the probe's
+# errors).
+no_ssh() {
+    typer_stop
+    shots_stop
+    shot "$1" timeout
+    hmp "$1" "info usernet" >"$W/usernet-$1.txt"
+    # Esc turns Plymouth's splash into its details view: systemd's status
+    # lines ("A start job is running for ...", a passphrase prompt), which
+    # rhgb quiet hide and the serial console never gets.  Typed only now,
+    # the boot having failed; the installed system's config is untouched.
+    hmp "$1" "sendkey esc" >/dev/null
+    sleep 3
+    shot "$1" details
+}
 # no_leak DIR...: the passphrase (on ssh's stdin, never a command line) in
 # no file under the installed system's DIRs.
 no_leak() {
@@ -313,7 +687,7 @@ no_leak() {
 }
 trap 'typer_stop; vm_kill' EXIT
 
-echo "== rescue: the fake $BIG (booted) and a blank $SERIAL"
+echo "== rescue: the fake $BIG (booted) and a blank $SERIAL ($TARGET_BUS, $TDEV)"
 vm rescue rescue
 wait_ssh backotter 400 || die "the rescue never answered on SSH (console-rescue.log)"
 on backotter 'test -f /cdrom/.disk/backotter.json' || die "that isn't the rescue system"
@@ -327,7 +701,7 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
-RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd"
+RUN="cd / && bash $P/centos-bootstrap.sh --installer-sshd${KEEP_SCREEN_ON:+ --keep-screen-on $KEEP_SCREEN_ON}"
 ARGS="$P/$(basename "$ISO") $KD $HOST"
 set +e
 out=$(on backotter "sudo -n bash -c '$RUN NOSUCHSERIAL $ARGS'" 2>&1)
@@ -387,8 +761,8 @@ grep -aE 'ERR|ERROR|Traceback|[Ee]xception|failed' "$W/anaconda-rescue.log" 2>/d
 BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
 ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys 2>&1'
-LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* 2>&1'
-ru= hu= su=             # the root's, /home's and the swap's LUKS UUIDs
+LUKS_FILES='sha256sum /etc/crypttab /etc/dracut.conf.d/* /boot/initramfs-*.img /etc/backshot1/luks-unlock /etc/backshot1/orig/* /usr/local/lib/backshot1/* /usr/lib/dracut/modules.d/98backshot1-keydev/* 2>&1'
+ru='' hu='' su='' hmap='' # the root's, /home's and the swap's LUKS UUIDs; the name /home is open as
 # adopt NAME: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
 # bs1-adopt twice.
@@ -414,16 +788,33 @@ adopt() {
     cat "$W/luks-record.txt"
     check "the record: $(want_record "$ru" "$hu" "$su")" test "$(rec_sorted "$(head -n 1 "$W/luks-record.txt")")" = "$(want_record "$ru" "$hu" "$su")"
     on root 'cat /etc/crypttab' >"$W/crypttab.adopted" 2>&1 || true
-    for u in "$ru" "$hu" "$su"; do
-        check "crypttab: luks-$u's key the drive's, Anaconda's options kept, keyfile-timeout=30s" \
-            grep -qE "$(want_crypttab_re "$u")" "$W/crypttab.adopted"
+    for u in "$ru" "$su"; do
+        check "crypttab: luks-$u's key the drive's, the installer's options ($(tab_opts "$u" "$ru")) kept, keyfile-timeout=30s" \
+            grep -qxF "$(want_crypttab_line "$u" "$ru")" "$W/crypttab.adopted"
     done
+    check "crypttab: /home's line (luks-$hu) renamed home, gpt-auto's name, the drive's key, discard kept, keyfile-timeout=30s" \
+        grep -qxF "$(want_crypttab_line "$hu" "$ru" home)" "$W/crypttab.adopted"
+    check "bs1-adopt says /home's line is named home, systemd-gpt-auto-generator's name" \
+        grep -qF "is named home, systemd-gpt-auto-generator's name for it (it was luks-$hu)" "$W/adopt.log"
     check "crypttab has three lines, as Anaconda's had" test "$(grep -cv '^#' "$W/crypttab.adopted")" = 3
     on root 'lsinitrd -f etc/crypttab /boot/initramfs-$(uname -r).img' >"$W/initramfs-crypttab.txt" 2>&1 || true
     for u in "$ru" "$su"; do
         check "the remade initramfs's crypttab gives luks-$u (opened there) the drive's key" \
             grep -qE "^luks-$u[[:space:]]+(UUID=|/dev/disk/by-uuid/)$u[[:space:]]+$KEYSPEC[[:space:]]" "$W/initramfs-crypttab.txt"
     done
+    # Rehearsal 3: under SELinux the booted system's
+    # systemd-cryptsetup-generator can't make /home's key drive directory;
+    # the initramfs makes it (bs1-luks, lk_kd_setup).
+    check "bs1-adopt says the initramfs makes /run/systemd/cryptsetup/keydev-home (SELinux)" \
+        grep -qF "SELinux: the initramfs makes /run/systemd/cryptsetup/keydev-home," "$W/adopt.log"
+    on root 'lsinitrd -f usr/lib/tmpfiles.d/backshot1-keydev.conf /boot/initramfs-$(uname -r).img' >"$W/initramfs-keydev.txt" 2>&1 || true
+    check "the remade initramfs makes /run/systemd/cryptsetup/keydev-home (/usr/lib/tmpfiles.d/backshot1-keydev.conf), and no other volume's" \
+        sh -c "grep -qxF 'd /run/systemd/cryptsetup/keydev-home 0700 root root -' '$W/initramfs-keydev.txt' &&
+               test \"\$(grep -c keydev- '$W/initramfs-keydev.txt')\" = 1"
+    on root 'lsinitrd /boot/initramfs-$(uname -r).img' 2>&1 | grep -E 'systemd-tmpfiles' >"$W/initramfs-tmpfiles.txt" || true
+    check "the remade initramfs runs it: systemd-tmpfiles, and systemd-tmpfiles-setup.service in sysinit.target.wants (initramfs-tmpfiles.txt)" \
+        sh -c "grep -Eq '(^|/)bin/systemd-tmpfiles\$' '$W/initramfs-tmpfiles.txt' &&
+               grep -Eq '/systemd/system/sysinit\.target\.wants/systemd-tmpfiles-setup\.service( -> |\$)' '$W/initramfs-tmpfiles.txt'"
     on root "$ADOPT_FILES; $LUKS_FILES" >"$W/adopt-files.txt" || true
     set +e
     on root "sh $BS1/bs1-adopt" >"$W/adopt-2.log" 2>&1
@@ -442,20 +833,26 @@ booted() {
     on root 'systemctl --failed --no-legend --plain' >"$W/$n-failed.txt" 2>&1 || true
     on root 'efibootmgr -v | grep -Ev "^ +(dp|data):"; findmnt -R /; cat /etc/crypttab /proc/cmdline' >"$W/$n-facts.txt" 2>&1 || true
     check "the boot finished: $(cat "$W/$n-state.txt")" grep -qxE 'running|degraded' "$W/$n-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$n-failed.txt")" test ! -s "$W/$n-failed.txt"
+    no_failed_unit "$W/$n-failed.txt"
     check "SELinux is enforcing" test "$(on root getenforce)" = Enforcing
     check "/ is on /dev/mapper/luks-$ru" on root "test \"\$(findmnt -nro SOURCE /)\" = /dev/mapper/luks-$ru"
+    check "/home is on /dev/mapper/home (crypttab's name for it since bs1-adopt)" on root 'test "$(findmnt -nro SOURCE /home)" = /dev/mapper/home'
     cur=$(on root "efibootmgr | sed -n 's/^BootCurrent: //p'" || true)
     check "the firmware booted Boot$cur, \\EFI\\centos\\shimx64.efi" sh -c "test -n '$cur' && grep -E '^Boot$cur' '$W/$n-facts.txt' | grep -qi 'EFI.centos.shimx64.efi'"
 }
 
 if ((${#fails[@]} == 0)); then
-    echo "== centos: the disk and $BIG, from NVRAM, the passphrase typed"
     t0=$SECONDS
-    vm centos drive
+    if [[ -n $GUEST_OUT ]]; then
+        echo "== centos: the disk alone (HoltTest's guest), from NVRAM, the passphrase typed"
+        vm centos
+    else
+        echo "== centos: the disk and $BIG, from NVRAM, the passphrase typed"
+        vm centos drive
+    fi
     typer centos 30 45 60 80 100 130 160 200 240
-    shots centos 20 40 70
-    if wait_ssh root 600; then
+    shots centos 20 40 70 150 300 450
+    if wait_ssh root 600 centos; then
         typer_stop
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
         ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/state.txt" 2>&1 || true
@@ -468,25 +865,37 @@ if ((${#fails[@]} == 0)); then
         on root "$VOLS_SH" >"$W/vols.txt" 2>&1 || true
         cat "$W/vols.txt"
         ru=$(awk '$1 == "/" { print $3 }' "$W/vols.txt") hu=$(awk '$1 == "/home" { print $3 }' "$W/vols.txt")
-        su=$(awk '$1 == "swap" { print $3 }' "$W/vols.txt")
+        su=$(awk '$1 == "swap" { print $3 }' "$W/vols.txt") hmap=$(awk '$1 == "/home" { print $2 }' "$W/vols.txt")
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
-        check "no unit failed: $(tr '\n' ' ' <"$W/failed.txt")" test ! -s "$W/failed.txt"
+        no_failed_unit "$W/failed.txt" "$hu" "$hmap"
         check "os-release says CentOS Stream 10" sh -c "grep -qxE 'ID=\"?centos\"?' '$W/centos-facts.txt' && grep -qxE 'VERSION_ID=\"?10\"?' '$W/centos-facts.txt'"
         check "hostname is $HOST" test "$(on root cat /proc/sys/kernel/hostname)" = "$HOST"
         check "getenforce: Enforcing" test "$(on root getenforce)" = Enforcing
         check "no AVC, USER_AVC or SELINUX_ERR this boot ($(head -c 200 "$W/centos-avc.txt" | tr '\n' ' '))" grep -q '<no matches>' "$W/centos-avc.txt"
-        check "Anaconda's plain layout: /, /home and the swap each on its own LUKS2 partition of the disk, opened as luks-<its UUID>; / and /home xfs" \
+        check "Anaconda's plain layout: /, /home and the swap each on its own LUKS2 partition of the disk, opened as luks-<its UUID> (/home: or gpt-auto's home); / and /home xfs" \
             vols_plain "$W/vols.txt"
+        # Stock EL10 (rehearsal 2): blivet gives /home's partition the
+        # Discoverable Partitions type Linux /home (933ac7e1-...), so
+        # systemd-gpt-auto-generator makes systemd-cryptsetup@home.service
+        # for it beside crypttab's luks-<UUID>, and the two race for it at
+        # each boot.  bs1-adopt renames crypttab's line home (the user's
+        # option A, 2026-12-12), so that crypttab's unit replaces gpt-auto's;
+        # here, before it, gpt-auto's unit is in effect, and which name won
+        # this boot is recorded.
+        echo "/home ($hu) is open as ${hmap:-nothing} this boot: $([[ $hmap == home ]] && echo "gpt-auto's unit" || echo "crypttab's unit") won the race" | tee "$W/home-race.txt" | sed 's/^/  NOTE  /'
+        check "systemd-gpt-auto-generator's systemd-cryptsetup@home.service is in effect for /home's partition ($(on root 'systemctl show -P FragmentPath systemd-cryptsetup@home.service' 2>&1 | head -n 1))" \
+            on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" = /run/systemd/generator.late/systemd-cryptsetup@home.service'
         check "the ESP vfat (500-600 MiB) at /boot/efi and /boot xfs (2 GiB) on plain partitions of the disk; five partitions, GPT, no LVM" \
-            on root 'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
+            on root "p=$PP d=/dev/$TDEV; "'e=$(findmnt -nro SOURCE /boot/efi) b=$(findmnt -nro SOURCE /boot);
                      test "$(lsblk -dno FSTYPE $e)" = vfat && s=$(lsblk -bdno SIZE $e) && test $s -ge 524288000 && test $s -le 629145600 &&
                      test "$(lsblk -dno FSTYPE $b)" = xfs && s=$(lsblk -bdno SIZE $b) && test $s -ge 2146435072 && test $s -le 2148532224 &&
-                     case $e$b in /dev/nvme0n1p*/dev/nvme0n1p*) ;; *) exit 1 ;; esac &&
-                     test "$(lsblk -dno PTTYPE /dev/nvme0n1)" = gpt && test "$(lsblk -nro TYPE /dev/nvme0n1 | grep -c part)" = 5 &&
+                     case $e$b in "$p"*"$p"*) ;; *) exit 1 ;; esac &&
+                     test "$(lsblk -dno PTTYPE $d)" = gpt && test "$(lsblk -nro TYPE $d | grep -c part)" = 5 &&
                      ! lsblk -nro TYPE | grep -qx lvm'
         check "the swap is in use" on root 'test -n "$(swapon --show=NAME --noheadings)"'
-        check "crypttab: three lines, luks-<UUID> UUID=<UUID> none ..., one for each volume ($(on root 'grep -v "^#" /etc/crypttab' | tr -s ' ' | tr '\n' ';'))" \
-            on root "test \"\$(grep -cv '^#' /etc/crypttab)\" = 3 && for u in $ru $hu $su; do grep -qE \"^luks-\$u UUID=\$u none( |\\\$)\" /etc/crypttab || exit 1; done"
+        on root 'cat /etc/crypttab' >"$W/crypttab.installed" 2>&1 || true
+        check "crypttab: EL10's three lines, luks-<UUID> UUID=<UUID> none discard, the root's with x-initrd.attach and kdump's link-volume-key (crypttab.installed)" \
+            tab_installed "$W/crypttab.installed" "$ru" "$hu" "$su"
         check "BLS entries; rd.luks.uuid=luks-<the root's UUID> on the command line" \
             on root "ls /boot/loader/entries/*.conf >/dev/null && grep -qw 'rd.luks.uuid=luks-$ru' /proc/cmdline"
         check "the running initramfs has dracut's systemd and crypt modules, and crypttab" \
@@ -513,91 +922,124 @@ if ((${#fails[@]} == 0)); then
         check "the SELinux labels of root's keys, the host key and the sshd drop-in are the policy's" \
             on root 'test -z "$(restorecon -nvR /root/.ssh /root/tester-password /etc/ssh 2>&1)"'
         check "the passphrase is in no file of /etc, /root, /boot or /var/log" no_leak /etc /root /boot /var/log
-        on root "$MOUNT_BIG && ls -d $P/install-*" >"$W/drive-install.txt" 2>&1 || true
-        idir=$(tail -n 1 "$W/drive-install.txt")
-        check "the drive's ${idir#"$B"/}/RESULT: BKO-CENTOS-INSTALL-OK; the %post's BKO-CENTOS-POST-OK in its logs" \
-            on root "test \"\$(cat $idir/RESULT)\" = BKO-CENTOS-INSTALL-OK && grep -q BKO-CENTOS-POST-OK $idir/ks-script-*.log && test ! -e $idir/SKIPPED"
-        check "the passphrase isn't in the drive's install logs" no_leak "$idir"
-        echo "== centos: the ISO's RPMs against the CentOS Official key (rpm-signatures.txt)"
-        ON_TIMEOUT=3600 on root "bash -s -- $P/$(basename "$ISO") $CENTOS_KEY_FPR" >"$W/rpm-signatures.txt" 2>&1 <<'SH' || true
-set -euo pipefail
-iso=$1 fpr=$2
-m=$(mktemp -d) r=$(mktemp -d) g=$(mktemp -d)
-trap 'umount "$m" 2>/dev/null; rm -rf "$m" "$r" "$g"' EXIT
-k=
-for f in /etc/pki/rpm-gpg/RPM-GPG-KEY-centosofficial*; do
-    if [[ $(gpg --homedir "$g" --show-keys --with-colons "$f" 2>/dev/null | awk -F: '/^fpr/ { print $10; exit }') == "$fpr" ]]; then k=$f; fi
-done
-[[ -n $k ]] || { echo "no key file with fingerprint $fpr"; exit 1; }
-echo "key: $k"
-mount -o loop,ro "$iso" "$m"
-rpmdb --root "$r" --initdb
-rpmkeys --root "$r" --import "$k"
-find "$m/BaseOS/Packages" "$m/AppStream/Packages" -name '*.rpm' -print0 | xargs -0 -n 256 rpmkeys --root "$r" --checksig >"$r/out" 2>&1 || true
-echo "rpms=$(find "$m/BaseOS/Packages" "$m/AppStream/Packages" -name '*.rpm' | wc -l) ok=$(grep -c ': digests signatures OK$' "$r/out")"
-grep -v ': digests signatures OK$' "$r/out" | head -n 20 || true
-SH
-        tail -n 3 "$W/rpm-signatures.txt"
-        rpms=$(sed -n 's/^rpms=\([0-9]*\) ok=.*/\1/p' "$W/rpm-signatures.txt") rpmok=$(sed -n 's/^rpms=[0-9]* ok=\([0-9]*\)$/\1/p' "$W/rpm-signatures.txt")
-        check "every RPM on the ISO is signed by the CentOS Official key ($rpmok of $rpms)" \
-            sh -c "test -n '$rpms' && test '$rpms' -gt 1000 && test '$rpms' = '$rpmok'"
-        on root "umount $B" || true
-        echo "== centos: BackShot1's bs1-adopt, twice"
-        if ((${#fails[@]} == 0)); then adopt centos; fi
-        on root "umount $B" || true
-        vm_off root 'systemctl poweroff'
+        if [[ -n $KEEP_SCREEN_ON ]]; then
+            on root "bash -s -- ${screen_want[*]}" >"$W/screen-on.txt" 2>&1 <<<"$SCREEN_SH" || true
+            screen_check "$W/screen-on.txt" "${screen_want[@]}"
+        fi
+        if [[ -n $GUEST_OUT ]]; then
+            # ht1.sh's boots have this NIC (vm-run's -nic): the connection
+            # Anaconda bound to the installer's name for it must be this
+            # boot's (no-auto-default=*: no other connection comes up).
+            on root 'ip route show default | sed -n "s/.* dev \([^ ]*\).*/\1/p" | head -n 1; grep -h "^interface-name=" /etc/NetworkManager/system-connections/*.nmconnection' >"$W/centos-nic.txt" 2>&1 || true
+            check "Anaconda's connection is bound to this boot's NIC, vm-run's ($(tr '\n' ' ' <"$W/centos-nic.txt"))" \
+                sh -c "n=\$(head -n 1 '$W/centos-nic.txt'); test -n \"\$n\" && grep -qxF \"interface-name=\$n\" '$W/centos-nic.txt'"
+            vm_off root 'systemctl poweroff'
+        else
+            on root "$MOUNT_BIG && ls -d $P/install-*" >"$W/drive-install.txt" 2>&1 || true
+            idir=$(tail -n 1 "$W/drive-install.txt")
+            check "the drive's ${idir#"$B"/}/RESULT: BKO-CENTOS-INSTALL-OK; the %post's BKO-CENTOS-POST-OK in its logs" \
+                on root "test \"\$(cat $idir/RESULT)\" = BKO-CENTOS-INSTALL-OK && grep -q BKO-CENTOS-POST-OK $idir/ks-script-*.log && test ! -e $idir/SKIPPED"
+            check "the passphrase isn't in the drive's install logs" no_leak "$idir"
+            echo "== centos: the ISO's RPMs against the CentOS Official key (rpm-signatures.txt)"
+            ON_TIMEOUT=3600 on root "bash -s -- $P/$(basename "$ISO") $CENTOS_KEY_FPR" >"$W/rpm-signatures.txt" 2>&1 <<<"$RPM_SIG_SH" || true
+            tail -n 3 "$W/rpm-signatures.txt"
+            rpm_check "$W/rpm-signatures.txt"
+            on root "umount $B" || true
+            echo "== centos: BackShot1's bs1-adopt, twice"
+            if ((${#fails[@]} == 0)); then adopt centos; fi
+            on root "umount $B" || true
+            vm_off root 'systemctl poweroff'
+        fi
     else
-        typer_stop
-        echo "  FAIL  the installed disk never answered on SSH (screen-centos-*.png, typer-centos.log)"
+        no_ssh centos
+        echo "  FAIL  the installed disk never answered on SSH (ssh-probe-centos.log, usernet-centos.txt, screen-centos-*.png)"
+        tail -n 3 "$W/ssh-probe-centos.log"
         fails+=(centos-boot)
     fi
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -n $GUEST_OUT ]]; then
+    # HoltTest's guest: the disk as that boot left it (powered off by
+    # systemd), and the store it booted from.
+    echo "== guest: $GUEST_OUT"
+    check "the installed system powered itself off (a clean disk to copy)" test "$off_clean" = 1
+    if command -v virt-fw-vars >/dev/null; then
+        check "the store has \"CentOS Stream\" for \\EFI\\centos\\shimx64.efi on a partition (ht1.sh's GV_ENTRY)" \
+            sh -c "virt-fw-vars -i '$W/vars.fd' --print 2>/dev/null | grep -E '^Boot[0-9A-F]{4} ' | grep -F 'title=\"CentOS Stream\"' | grep -qi 'devpath=Partition(.*EFI.centos.shimx64.efi'"
+    else
+        echo "  note  no virt-fw-vars here: the store's entry not read back (the boot above came through it)"
+    fi
+    ((${#fails[@]})) ||
+        check "the guest's folder is made (NAME.qcow2, uefi-vars.fd, vm-run-options, id_ed25519, luks-passphrase)" \
+            guest_dir "$INTERNAL" "$W/vars.fd" "$K" "$PASS" "$GUEST_OUT"
+fi
+
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== centos-drive: the disk and $BIG, nothing typed"
     t0=$SECONDS
     vm centos-drive drive
-    shots centos-drive 20 35 50 80 120
-    if wait_ssh root 400; then
+    shots centos-drive 20 35 50 80 120 240
+    if wait_ssh root 400 centos-drive; then
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, nothing typed"
         booted centos-drive
+        check "/home opened as home by crypttab's systemd-cryptsetup@home.service (/run/systemd/generator, not gpt-auto's), with its key device keydev-home" \
+            on root 'test "$(systemctl show -P FragmentPath systemd-cryptsetup@home.service)" = /run/systemd/generator/systemd-cryptsetup@home.service &&
+                     systemctl is-active -q systemd-cryptsetup@home.service &&
+                     journalctl -b -o cat --no-pager | grep -qE "^Mounted .*/run/systemd/cryptsetup/keydev-home([ .]|\$)"'
         on root "$MOUNT_BIG && bash $BS1/bs1-verify --unlock" >"$W/unlock-drive.txt" 2>&1 || true
         cat "$W/unlock-drive.txt"
-        check "bs1-verify --unlock: UNLOCK=drive, each volume drive" \
+        check "bs1-verify --unlock: UNLOCK=drive, each volume drive (/home's as home)" \
             sh -c "grep -qx UNLOCK=drive '$W/unlock-drive.txt' && grep -qx '  luks-$ru drive' '$W/unlock-drive.txt' &&
-                   grep -qx '  luks-$hu drive' '$W/unlock-drive.txt' && grep -qx '  luks-$su drive' '$W/unlock-drive.txt'"
+                   grep -qx '  home drive' '$W/unlock-drive.txt' && grep -qx '  luks-$su drive' '$W/unlock-drive.txt'"
         on root "umount $B" || true
         vm_off root 'systemctl poweroff'
     else
-        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (screen-centos-drive-*.png)"
+        no_ssh centos-drive
+        echo "  FAIL  the disk never answered on SSH with $BIG and nothing typed (ssh-probe-centos-drive.log, usernet-centos-drive.txt, screen-centos-drive-*.png)"
+        tail -n 3 "$W/ssh-probe-centos-drive.log"
         fails+=(centos-drive-boot)
     fi
     vm_kill
 fi
 
-if ((${#fails[@]} == 0)); then
+if ((${#fails[@]} == 0)) && [[ -z $GUEST_OUT ]]; then
     echo "== centos-nodrive: the disk alone, the passphrase typed after the 30 s keyfile-timeout"
     t0=$SECONDS
     vm centos-nodrive
     typer centos-nodrive 60 75 90 110 140 170 210 250 290
-    shots centos-nodrive 20 45 70 100 140
-    if wait_ssh root 600; then
+    shots centos-nodrive 20 45 70 100 140 300 450
+    if wait_ssh root 600 centos-nodrive; then
         typer_stop
         echo "  ok    root's SSH, $((SECONDS - t0)) s after power-on, the passphrase typed"
         booted centos-nodrive
         on root 'mkdir -p -m 700 /run/bs1-check' || true
-        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
+        timeout --foreground 600 scp "${SCP_OPTS[@]}" "$HERE/backshot1/bs1-common" "$HERE/backshot1/bs1-verify" "$HERE/backshot1/bs1-adopt" \
+            "$HERE/backshot1/bs1-luks" "$W/bs1.conf" root@127.0.0.1:/run/bs1-check/ || true
         on root 'bash /run/bs1-check/bs1-verify --unlock' >"$W/unlock-nodrive.txt" 2>&1 || true
         cat "$W/unlock-nodrive.txt"
-        check "bs1-verify --unlock: typed, not the drive (UNLOCK=attended, each volume typed)" \
+        check "bs1-verify --unlock: typed, not the drive, after the 30 s keyfile-timeout (UNLOCK=attended, each volume typed, /home's as home)" \
             sh -c "grep -qx UNLOCK=attended '$W/unlock-nodrive.txt' && grep -qx '  luks-$ru typed' '$W/unlock-nodrive.txt' &&
-                   grep -qx '  luks-$hu typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
+                   grep -qx '  home typed' '$W/unlock-nodrive.txt' && grep -qx '  luks-$su typed' '$W/unlock-nodrive.txt'"
         check "the passphrase is in no file of /etc, /root, /var/log or /boot" no_leak /etc /root /var/log /boot
+        # Last, as no boot follows: --luks-off puts crypttab back as EL10
+        # wrote it (/home's line luks-<UUID> again), removes the record, and
+        # remakes the initramfs; no reboot.
+        set +e
+        on root 'bash /run/bs1-check/bs1-adopt --luks-off' >"$W/luks-off.log" 2>&1
+        rc=$?
+        set -e
+        on root 'cat /etc/crypttab' >"$W/crypttab.luks-off" 2>&1 || true
+        check "bs1-adopt --luks-off: crypttab as the installer left it (/home's line luks-$hu again), no /etc/backshot1, the initramfs remade (luks-off.log)" \
+            sh -c "test $rc = 0 && cmp -s '$W/crypttab.installed' '$W/crypttab.luks-off' && grep -q 'put back /etc/crypttab' '$W/luks-off.log' &&
+                   grep -q 'remaking the initramfs' '$W/luks-off.log'"
+        check "no /etc/backshot1, no BackShot1 dracut module after --luks-off" \
+            on root 'test ! -e /etc/backshot1 && test ! -e /usr/lib/dracut/modules.d/98backshot1-keydev'
         vm_off root 'systemctl poweroff'
     else
-        typer_stop
-        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (screen-centos-nodrive-*.png, typer-centos-nodrive.log)"
+        no_ssh centos-nodrive
+        echo "  FAIL  the disk alone never answered on SSH with the passphrase typed (ssh-probe-centos-nodrive.log, usernet-centos-nodrive.txt, screen-centos-nodrive-*.png)"
+        tail -n 3 "$W/ssh-probe-centos-nodrive.log"
         fails+=(centos-nodrive-boot)
     fi
     vm_kill

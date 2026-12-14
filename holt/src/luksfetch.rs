@@ -45,7 +45,8 @@ pub const SOURCE_OPEN_PATH: &str = "/.bko-holt/source-open.json";
 const DEFAULT_ARCHIVER: &str = "rustic-bko";
 
 pub const USAGE: &str = "Usage: bko-holt luks-headers LAYOUT DIR --repo REPO [--password-file FILE]
-                             [--snapshot ID] [--archiver PROGRAM] [--json]
+                             [--ssh-key FILE] [--snapshot ID] [--archiver PROGRAM]
+                             [--json]
 
 Fetches the LUKS2 headers the dump LAYOUT kept (storage.luks_headers: dump
 --keep-luks-header, and Ubuntu Core's encrypted partitions always) from the
@@ -60,6 +61,8 @@ fetched or isn't the dump's, nothing is left: DIR is removed.
   --repo REPO          the repository (as load's --repo)
   --password-file FILE its password (under --json, required: nothing asks;
                        without it the archiver asks on the terminal)
+  --ssh-key FILE       the private key that logs in to an sftp repository's
+                       server (as load's --ssh-key)
   --snapshot ID        the snapshot load restores (default latest)
   --archiver PROGRAM   rustic-bko (the default) or restic-bko
   --json               one JSON document on standard output
@@ -174,6 +177,9 @@ pub fn repo_path(file: &str) -> String {
 pub struct Fetch {
     pub repo: String,
     pub password_file: Option<String>,
+    /// --ssh-key FILE: the key that logs in to an sftp repository's server
+    /// (crate::sftp).
+    pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
     /// Standard input for the archiver: none under --json (nothing may
@@ -189,13 +195,20 @@ impl Fetch {
     pub fn asks(&self) -> bool {
         !self.stdin_null && self.password_file.is_none()
     }
+
+    /// The variables the archiver runs with: an sftp repository's
+    /// (crate::sftp), else none.
+    pub fn env(&self) -> Vec<(String, String)> {
+        crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref()).1
+    }
 }
 
 impl Fetch {
     /// The archiver's argv for one header: `ARCHIVER [-P PROFILE]
     /// --repository REPO [--password-file FILE] --no-progress dump
     /// SNAPSHOT:PATH` (restic's takes SNAPSHOT and PATH, and no profile:
-    /// load/archprofile.rs), as load's raw volumes are read.
+    /// load/archprofile.rs), as load's raw volumes are read.  An sftp
+    /// REPO is rustic-bko's `opendal:sftp`, its address in `env`.
     pub fn argv(&self, file: &str) -> Vec<String> {
         self.argv_path(&repo_path(file))
     }
@@ -205,7 +218,9 @@ impl Fetch {
     pub fn argv_path(&self, path: &str) -> Vec<String> {
         let mut pre = vec![self.archiver.clone()];
         pre.extend(crate::load::archprofile::args(&self.archiver));
-        pre.extend(["--repository".to_string(), self.repo.clone()]);
+        let (repo, _) =
+            crate::sftp::archiver_repo(&self.archiver, &self.repo, self.ssh_key.as_deref());
+        pre.extend(["--repository".to_string(), repo]);
         if let Some(p) = &self.password_file {
             pre.extend(["--password-file".to_string(), p.clone()]);
         }
@@ -216,7 +231,9 @@ impl Fetch {
 
 /// What the archiver said on standard error, in one short line: the line
 /// after rustic's `Message:`, else its last `error` line, else the last
-/// line that isn't its backtrace's (restic's `Fatal: ...`).
+/// line that isn't its backtrace's (restic's `Fatal: ...`), at most 300
+/// characters; then, in brackets, the cause those lines leave out
+/// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed).
 fn last_line(err: &[u8]) -> String {
     let t = String::from_utf8_lossy(err);
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
@@ -231,13 +248,20 @@ fn last_line(err: &[u8]) -> String {
                 .rev()
                 .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("backtrace"))
         });
-    let l = said.copied().unwrap_or("").to_string();
-    // Every URL's password, not only the first's (ext-audit 006).
-    let l = crate::load::plan::text_repo_redacted(&l).into_owned();
-    if l.chars().count() > 300 {
+    // Every URL's password, not only the first's (ext-audit 006), before
+    // the cut.
+    let redacted = |s: &str| crate::load::plan::text_repo_redacted(s).into_owned();
+    let l = redacted(said.copied().unwrap_or(""));
+    let l = if l.chars().count() > 300 {
         l.chars().take(300).collect::<String>() + "…"
     } else {
         l
+    };
+    match crate::sftp::archiver_cause(&t).map(|c| redacted(&c)) {
+        Some(c) if l.contains(&c) => l,
+        Some(c) if l.is_empty() => c,
+        Some(c) => format!("{l} ({c})"),
+        None => l,
     }
 }
 
@@ -311,32 +335,44 @@ impl DumpFailed {
 }
 
 /// What R gives to its end, the last 16 KiB of it kept (an archiver's
-/// standard error); a read `EINTR` broke off is retried (ext-audit 010), any
-/// other read error ends it.
+/// standard error), whole lines only: a line the cut split is dropped, as
+/// its rest could be a repository URL's password without the `SCHEME://`
+/// `last_line`'s redaction looks for.  A read `EINTR` broke off is retried
+/// (ext-audit 010), any other read error ends it.
 fn tail_of(r: &mut impl Read) -> Vec<u8> {
+    const KEEP: usize = 16384;
     let mut all = Vec::new();
     let mut buf = [0u8; 4096];
+    // Whether bytes were dropped and the kept ones start inside a line.
+    let mut split = false;
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 all.extend_from_slice(&buf[..n]);
-                if all.len() > 16384 {
-                    all.drain(..all.len() - 16384);
+                if all.len() > KEEP {
+                    let drop = all.len() - KEEP;
+                    split = all[drop - 1] != b'\n';
+                    all.drain(..drop);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
+    if split {
+        let start = all.iter().position(|&b| b == b'\n').map_or(all.len(), |i| i + 1);
+        all.drain(..start);
+    }
     all
 }
 
-/// Runs ARGV and reads at most MAX bytes of its standard output: the
-/// bytes, or why not.  ASKS: its standard error is the terminal's (it may
-/// ask for the password there), not read.
+/// Runs ARGV, with ENV's variables, and reads at most MAX bytes of its
+/// standard output: the bytes, or why not.  ASKS: its standard error is the
+/// terminal's (it may ask for the password there), not read.
 pub(crate) fn run_dump(
     argv: &[String],
+    env: &[(String, String)],
     max: u64,
     stdin_null: bool,
     asks: bool,
@@ -348,8 +384,15 @@ pub(crate) fn run_dump(
     let prog = argv
         .first()
         .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
+    // An sftp repository's ssh masters ended when it is done
+    // (crate::sftp::Masters), dropped after the wait below.
+    let masters = crate::sftp::Masters::for_env(env);
     let mut c = Command::new(prog);
-    c.args(&argv[1..]).stdout(Stdio::piped()).stderr(if asks {
+    masters.set(&mut c);
+    c.args(&argv[1..])
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdout(Stdio::piped())
+        .stderr(if asks {
         Stdio::inherit()
     } else {
         Stdio::piped()
@@ -453,7 +496,8 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
             .map(|i| argv[i + 1..].join(" "))
             .unwrap_or_default();
         let what = format!("{}'s LUKS2 header ({from})", e.device);
-        let mut body = match run_dump(&argv, e.bytes.unwrap_or(HEADER_MAX), f.stdin_null, f.asks())
+        let env = f.env();
+        let mut body = match run_dump(&argv, &env, e.bytes.unwrap_or(HEADER_MAX), f.stdin_null, f.asks())
         {
             Ok(b) => b,
             Err(failed) => {
@@ -501,7 +545,13 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
 
 /// `bko-holt luks-headers ARGS`: the exit status.
 pub fn main(args: &[String]) -> u8 {
-    const VALUE_FLAGS: &[&str] = &["--repo", "--password-file", "--snapshot", "--archiver"];
+    const VALUE_FLAGS: &[&str] = &[
+        "--repo",
+        "--password-file",
+        "--ssh-key",
+        "--snapshot",
+        "--archiver",
+    ];
     if jsonout::asks_for_help(args, VALUE_FLAGS) {
         print!("{USAGE}");
         return 0;
@@ -524,6 +574,7 @@ pub fn main(args: &[String]) -> u8 {
     let mut pos: Vec<String> = Vec::new();
     let mut repo = None;
     let mut password_file = None;
+    let mut ssh_key = None;
     let mut snapshot = None;
     let mut archiver = None;
     let mut it = args.iter();
@@ -532,6 +583,7 @@ pub fn main(args: &[String]) -> u8 {
             a if jsonout::is_json_flag(a) => continue,
             "--repo" => &mut repo,
             "--password-file" => &mut password_file,
+            "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
             "--archiver" => &mut archiver,
             a if a.starts_with('-') => {
@@ -582,6 +634,12 @@ pub fn main(args: &[String]) -> u8 {
     };
     if crate::load::plan::repo_has_password(&repo) {
         return refuse(2, E::BadArgs, "bko-holt luks-headers: --repo: the repository's URL holds a password; it goes in --password-file FILE, never on the command line".into());
+    }
+    let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
+    if let Some(why) =
+        crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
+    {
+        return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {why}"));
     }
     if json {
         // Nothing asks under --json, and the password file is checked as
@@ -646,8 +704,9 @@ pub fn main(args: &[String]) -> u8 {
     let f = Fetch {
         repo,
         password_file,
+        ssh_key,
         snapshot: snapshot.clone(),
-        archiver: archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string()),
+        archiver,
         stdin_null: json,
     };
     match fetch(&list, Path::new(dir), &f) {
@@ -685,6 +744,28 @@ mod tests {
     use crate::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
 
+    /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
+    /// a state directory of its own for opendal's ssh masters
+    /// (crate::sftp::Masters), there while it runs and gone after, even
+    /// when the run is killed for writing too much.
+    #[test]
+    fn an_sftp_dumps_masters_dir_is_its_own() {
+        let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
+        let sh = |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
+        let out = run_dump(&sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""), &env, 4096, true, false)
+            .unwrap();
+        let d = String::from_utf8(out).unwrap();
+        assert!(d.starts_with('/'), "{d}");
+        assert!(!Path::new(&d).exists(), "{d}");
+        // Killed over its cap: gone too.
+        let t = TempDir::new("luksfetch-masters");
+        let said = t.path().join("dir");
+        let script = format!("printf %s \"$XDG_STATE_HOME\" > {}; exec yes", said.display());
+        assert!(matches!(run_dump(&sh(&script), &env, 64, true, false), Err(DumpFailed::TooBig(_))));
+        let d = std::fs::read_to_string(&said).unwrap();
+        assert!(d.starts_with('/') && !Path::new(&d).exists(), "{d}");
+    }
+
     /// The archiver's standard error is read to its end through `EINTR`
     /// (ext-audit 010), its last 16 KiB kept; another read error ends it.
     #[test]
@@ -713,7 +794,29 @@ mod tests {
         let other = Err(std::io::ErrorKind::BrokenPipe.into());
         let mut r = R(vec![Ok(b"cd".to_vec()), other, Ok(b"ab".to_vec())]);
         assert_eq!(tail_of(&mut r), b"ab");
-        let mut r = R((0..5).map(|_| Ok(vec![b'x'; 4096])).collect());
+        // Lines of 4096 bytes, the newline theirs: the last 4 whole.
+        let mut r = R((0..5).map(|_| Ok([vec![b'x'; 4095], vec![b'\n']].concat())).collect());
+        assert_eq!(tail_of(&mut r).len(), 16384);
+    }
+
+    /// A line the 16 KiB cut split is left out of what `tail_of` keeps: its
+    /// rest (`er:s3cret@nas/r`) has no `SCHEME://` for the redaction to see,
+    /// so `last_line` would have shown the password (ext-audit 006).
+    #[test]
+    fn tail_of_drops_the_line_its_cut_split() {
+        let url = "unable to open rest:https://user:s3cret@nas/r\n";
+        // The cut falls inside the URL, after `https://us`; blank lines
+        // after it, so the split line would be `last_line`'s.
+        let k = url.find("er:s3cret").unwrap();
+        let blank = vec![b'\n'; 16384 - (url.len() - k)];
+        let input = [vec![b'x'; 100], url.as_bytes().to_vec(), blank].concat();
+        let before = &input[input.len() - 16384..];
+        assert!(last_line(before).contains("s3cret"), "the case is the leak's");
+        let kept = tail_of(&mut std::io::Cursor::new(input));
+        assert!(kept.iter().all(|&b| b == b'\n'), "{}", String::from_utf8_lossy(&kept));
+        assert_eq!(last_line(&kept), "");
+        // A cut at a line's start keeps that line.
+        let mut r = std::io::Cursor::new([vec![b'z'; 99], b"\n".to_vec(), vec![b'w'; 16383], b"\n".to_vec()].concat());
         assert_eq!(tail_of(&mut r).len(), 16384);
     }
 
@@ -762,6 +865,7 @@ mod tests {
         Fetch {
             repo: "sftp://nas/bko".into(),
             password_file: Some("/k/pw".into()),
+            ssh_key: None,
             snapshot: snapshot.into(),
             archiver: arch.display().to_string(),
             stdin_null: true,
@@ -854,7 +958,7 @@ mod tests {
                 "-P",
                 profile.as_str(),
                 "--repository",
-                "sftp://nas/bko",
+                "opendal:sftp",
                 "--password-file",
                 "/k/pw",
                 "--no-progress",
@@ -862,6 +966,16 @@ mod tests {
                 "latest:/.bko-holt/luks-headers/h.img"
             ]
         );
+        // The sftp address in the variables, the key with it (crate::sftp).
+        let keyed = Fetch {
+            ssh_key: Some("/k/ssh-key".into()),
+            ..f.clone()
+        };
+        let env = keyed.env();
+        assert_eq!(env[0], ("OPENDAL_ENDPOINT".into(), "ssh://nas:22".into()));
+        assert_eq!(env[1], ("OPENDAL_ROOT".into(), "/bko".into()));
+        assert_eq!(env.last().unwrap(), &("OPENDAL_KEY".into(), "/k/ssh-key".into()));
+        assert_eq!(keyed.argv("h.img"), f.argv("h.img"));
         let sub = fetcher(Path::new("/usr/bin/rustic-bko"), "1a2b3c4d:/mnt/src");
         assert_eq!(
             sub.argv("h.img").last().unwrap(),
@@ -1112,5 +1226,20 @@ mod tests {
             "error at https://mirror/x then rest:https://u:REDACTED@h/r"
         );
         assert!(last_line(&[b'a'; 400]).chars().count() == 301);
+    }
+
+    /// An sftp login that failed: ssh's reason after rustic's message,
+    /// which alone is the same for a wrong key, an unknown host key and a
+    /// closed port (the real-sftp test, case 3).
+    #[test]
+    fn an_sftp_login_failure_says_ssh_s_reason() {
+        assert_eq!(
+            last_line(crate::sftp::tests::RUSTIC_REFUSED.as_bytes()),
+            "Checking for the presence of `config` in the backend failed. (failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey))"
+        );
+        assert_eq!(
+            last_line(b"subprocess ssh: Host key verification failed.\nFatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF\n"),
+            "Fatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF (Host key verification failed)"
+        );
     }
 }

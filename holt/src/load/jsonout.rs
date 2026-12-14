@@ -293,10 +293,14 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are.
+/// recovery keys and password= items' values as text plans are, and of
+/// every repository URL's password (`plan::text_repo_redacted`; each
+/// event's own text and tail are redacted before their cut already, so
+/// this is a last net, ext-audit 006).
 pub fn line(v: &Value) -> String {
-    crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&v.compact())).into_owned()
-        + "\n"
+    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
+    let c = super::plan::text_repo_redacted(&c);
+    crate::redact::scrub_passwords(&c).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
@@ -1512,6 +1516,20 @@ mod tests {
         a.iter().map(ToString::to_string).collect()
     }
 
+    /// Every --json line is redacted once more: a repository URL's password
+    /// as `REDACTED` wherever it is in the document, the line still JSON.
+    #[test]
+    fn a_line_holds_no_url_password() {
+        let v = Obj::new()
+            .set("text", "x rest:https://u:s3cret@h/r y")
+            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("s3cret"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    }
+
     #[test]
     fn no_commit_values() {
         assert_eq!(no_commit_value(None), None);
@@ -2084,6 +2102,8 @@ mod tests {
                 "!/.bko-holt/system.json",
                 "--glob",
                 "!/.bko-holt/source-open.json",
+                "--glob",
+                "!/.bko-holt/**",
                 "--glob",
                 "!/.bko-holt",
                 "latest",
@@ -2933,6 +2953,19 @@ mod tests {
             "cryptroot=k/0",
         ]);
         assert_eq!(unsafe_check(&plan(&l, &a, &s).1), ["regular", "absolute"]);
+        // An sftp repository's key file is checked as one (crate::sftp).
+        t.file("/k/ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        mode("/k/ssh", 0o644);
+        let mut a = base.to_vec();
+        a.extend(["--repo", "sftp://nas/bko", "--password-file", "/k/0", "--ssh-key", "/k/ssh"]);
+        let v = plan(&l, &a, &s).1;
+        assert_eq!(unsafe_check(&v), ["mode"]);
+        assert!(
+            v.arr_at(&["problems"])
+                .iter()
+                .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
+            "{v:?}"
+        );
         // A password in the repository's URL: refused, and nowhere in the
         // document (args, the commands, their reasons, text), nor on
         // standard error.

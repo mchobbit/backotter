@@ -707,8 +707,21 @@ def _disk_differs(g):
     return False
 
 
+def _held(ctx):
+    """ctx.holds (testvm/test2/holds.json less T2_UNHOLD's), {} without one; a holds.json that
+    doesn't check is the plan's PlanError to raise, not pre_plan's."""
+    try:
+        return getattr(ctx, "holds", None) or {}
+    except Exception:   # noqa: BLE001 - the plan says it
+        return {}
+
+
 def _word_guests(ctx, word, sf):
-    names = [n for n in sf.names()]
+    # A held guest's cells never run (plan.py held_why), so pre_plan neither hashes its disks nor
+    # writes its identity FAIL rows: an unpublished guest linked by hand on a host (tuxedo on
+    # cinqcent, holds.json) would otherwise be read whole there, and a stop rule see its FAILs.
+    held = _held(ctx)
+    names = [n for n in sf.names() if n not in held]
     uni = (getattr(ctx, "options", None) or {}).get("universe")
     if uni:
         keep = {c[6:] for c in uni if str(c).startswith("guest:")}
@@ -725,7 +738,8 @@ def pre_plan(ctx, word, out=print, io=None):
     identity of every guest whose disks differ from its image-stat.json at the same generation
     (hash, then backfill, or a FAIL row).  ctx.facts get what changed.  The identity results of
     the guests it checked, {G: identity_check's answer}, so that the caller keeps their "dropped"
-    image caches across its own facts refresh (apply_drops); {} when it checked none."""
+    image caches across its own facts refresh (apply_drops); {} when it checked none.  Held guests
+    (holds.json) are left out."""
     io = io or hostjob.HostIO()
     sf = rows_guest.load_spec(ctx.checkout)
     names = _word_guests(ctx, word, sf)

@@ -1447,6 +1447,23 @@ Logs: Chopin's `/bkoscratch/pclos-pc8fix`.
 backup and the restore; `install.sh`'s guests' recipe again after the new
 option (its default path is unchanged, by a test).
 
+**PC8's rehearsals rechecked, 2026-12-14** (from `os/pclinuxos`; rescue
+image dev.20261212.cf9c247 `--test`, bko-holt 0b642f72, the promoted
+holt-bin's, built from 25848b09; rustic-bko 7098bc27):
+
+- `pclinuxos-bootstrap-qemu.sh` PASS on Cinqcent, RAM disk, `--reserve 23 9`,
+  to-stick included.
+- `bs1-qemu.py` on the disk that run installed PASS on Cinqcent, SSD,
+  `--reserve-ssd 30 6`: 237,389 files, 0 unexpected.  `bs1-qemu.py` on the
+  plain `pclinuxos` guest was not repeated.
+- HoltTest1: `pclinuxos` PASS (Cinqcent, run `pcl1`, 2026-12-13);
+  `pclinuxos-bios` PASS (Chopin, run `pcl2`, 2026-12-14).  Its `pcl1` run
+  FAILed on 31 `storage.other_devices` fields alone: QEMU's empty floppy
+  drive was listed on the source's boot and not on the restored one.
+  judge.py now leaves such a drive on one side only out, with a note
+  (6d09bf09); `pcl2` listed it on both, so it did not exercise that.
+- Not run: the A100.
+
 ## Risks
 
 - **No signatures anywhere.**

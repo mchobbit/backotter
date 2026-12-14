@@ -1000,6 +1000,9 @@ class AlpineMkinitfs(unittest.TestCase):
         self.root = self.t / "root"
         put(self.root, M.MKINITFS_CONF, self.WAS)
         put(self.root, "etc/alpine-release", "3.24.3\n")
+        self.disks = {"nvme0n1p3", "mmcblk0p2"}
+        self.addCleanup(setattr, M, "root_disks", M.root_disks)
+        M.root_disks = lambda root: self.disks
 
     def compare(self, text, also=lambda: None):
         a, b = self.t / "a.tsv", self.t / "b.tsv"
@@ -1022,6 +1025,35 @@ class AlpineMkinitfs(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn("changed: 1, of which unexpected: 0", out)
             self.assertIn(f"load added {words!r} to etc/mkinitfs/mkinitfs.conf's features", out)
+
+    def test_the_lines_load_edits(self):
+        for was in ("features='ata lvm'\n", "\texport features=\"ata lvm\" # mine\n"):
+            put(self.root, M.MKINITFS_CONF, was)
+            rc, out = self.compare(was.replace("lvm", "lvm nvme"))
+            self.assertEqual(rc, 0, out)
+
+    def test_only_the_word_of_the_roots_disks(self):
+        # load adds nvme for an NVMe target alone: on another disk it is a change.
+        for disks, words, rc in (({"vda3"}, "nvme", 1), (set(), "nvme", 1), ({"nvme0n1p3"}, "mmc", 1),
+                                 ({"nvme0n1p3"}, "nvme mmc", 1), ({"mmcblk0p2"}, "mmc", 0), ({"sda1", "nvme1n1"}, "nvme", 0)):
+            with self.subTest(disks=disks, words=words):
+                self.disks = disks
+                put(self.root, M.MKINITFS_CONF, self.WAS)
+                got, out = self.compare(self.WAS.replace('lvm"', f'lvm {words}"'))
+                self.assertEqual(got, rc, out)
+
+    def test_root_disks_through_the_stack(self):
+        # ROOT on LVM on LUKS on two disks' partitions, as /sys has them.
+        sysd = self.t / "sys"
+        st = os.stat(self.root).st_dev
+        for d in ("dm-1/slaves", "dm-0/slaves", "nvme0n1/nvme0n1p3", "sda/sda2", "by"):
+            (sysd / d).mkdir(parents=True)
+        (sysd / "dm-1/slaves/dm-0").symlink_to(sysd / "dm-0")
+        (sysd / "dm-0/slaves/nvme0n1p3").symlink_to(sysd / "nvme0n1/nvme0n1p3")
+        (sysd / "dm-0/slaves/sda2").symlink_to(sysd / "sda/sda2")
+        (sysd / "by" / f"{os.major(st)}:{os.minor(st)}").symlink_to(sysd / "dm-1")
+        real = self._cleanups[-1][1][2]
+        self.assertEqual(real(str(self.root), str(sysd / "by")), {"nvme0n1p3", "sda2"})
 
     def test_anything_else_is_unexpected(self):
         for text in (self.WAS,                                       # only its mtime

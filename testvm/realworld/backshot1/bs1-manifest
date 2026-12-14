@@ -413,10 +413,12 @@ TMP_LABELS = (b"system_u:object_r:root_t:s0\x00", b"system_u:object_r:tmp_t:s0\x
 # Alpine restored onto an NVMe disk or an SD card: load adds that disk's word
 # to mkinitfs.conf's features when they lack it (holt/src/load/mkinitfs.rs; the
 # user's decision, 2026-12-14).  The list of the restored system has what the
-# file would hash to without the words load can add, at the end of the value as
-# it adds them (mkinitfs_without), so the change is expected only when the
-# baseline's file is that, byte for byte, with the same mode and owner: its
-# mtime is load's.  Any other change of it, or of its attributes, is unexpected.
+# file would hash to without the words load adds for the disks its root is on
+# (root_disks: nvme, mmc or both), at the end of the value as it adds them
+# (mkinitfs_without), so the change is expected only when the baseline's file
+# is that, byte for byte, with the same mode and owner: its mtime is load's.
+# Any other change of it, or of its attributes, is unexpected; so is the word
+# where the root's disk is another kind.
 MKINITFS_CONF = "etc/mkinitfs/mkinitfs.conf"
 MKINITFS_WITHOUT = "/mkinitfs-without"
 MKINITFS_ADDS = ("nvme", "mmc", "nvme mmc")
@@ -2731,17 +2733,53 @@ def tmp_relabeled(rel, a, b):
     return tuple(base64.b64decode(v.get("security.selinux") or "") for v in (x, y)) == TMP_LABELS
 
 
+def root_disks(root, sys_dev="/sys/dev/block"):
+    """The kernel names of the disks and partitions ROOT's filesystem is on,
+    through md, LUKS and LVM; none where it can't be told (ZFS)."""
+    dev = os.stat(root).st_dev
+    at = f"{os.major(dev)}:{os.minor(dev)}"
+    if not os.path.exists(f"{sys_dev}/{at}"):
+        # btrfs has a device number of its own: the mount's source.
+        at = None
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+                for line in f:
+                    left, _, right = line.partition(" - ")
+                    if left.split()[2] == f"{os.major(dev)}:{os.minor(dev)}" and right.split()[1].startswith("/dev/"):
+                        rdev = os.stat(right.split()[1]).st_rdev
+                        at = f"{os.major(rdev)}:{os.minor(rdev)}"
+                        break
+        except (OSError, IndexError):
+            pass
+    out, todo = set(), [os.path.realpath(f"{sys_dev}/{at}")] if at else []
+    while todo:
+        d = todo.pop()
+        try:
+            below = sorted(os.listdir(f"{d}/slaves"))
+        except OSError:
+            below = []
+        todo += [os.path.realpath(f"{d}/slaves/{x}") for x in below]
+        if not below:
+            out.add(os.path.basename(d))
+    return out
+
+
 def mkinitfs_without(root):
     """{WORDS: [size, SHA-256]} of ROOT's mkinitfs.conf without each of
-    MKINITFS_ADDS at the end of its one features="..." line; {} for none."""
+    MKINITFS_ADDS its disks need, at the end of its one features="..." (or
+    '...') line; {} for none."""
     try:
         with open(os.path.join(root, MKINITFS_CONF), "rb") as f:
             b = f.read()
     except OSError:
         return {}
+    disks = root_disks(root)
+    kinds = {w for w, name in (("nvme", "nvme"), ("mmc", "mmcblk")) if any(d.startswith(name) for d in disks)}
     out = {}
     for words in MKINITFS_ADDS:
-        was, n = re.subn(rb'^(features="[^"\n]*) ' + words.encode() + rb'"', rb'\1"', b, flags=re.M)
+        if not set(words.split()) <= kinds:
+            continue
+        was, n = re.subn(rb"""^([ \t]*(?:export[ \t]+)?features=(["'])(?:(?!\2)[^\n])*) """ + words.encode() + rb"\2", rb"\1\2", b, flags=re.M)
         if n == 1:
             out[words] = [str(len(was)), hashlib.sha256(was).hexdigest()]
     return out

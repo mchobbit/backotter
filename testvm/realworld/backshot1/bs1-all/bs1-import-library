@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""BackShot1All (docs/design/bs1-all.md, "e. bs1-import-library"): the library
+runs' repositories, copied from mybig512's copy on a farm host into
+BackShot1's REST store, and each run's record made on this controller, so
+every lane restores them over the network.
+
+    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
+                       [--rest URL] [--rest-password FILE]
+                       [--check none|structure|read-data] [--rustic PATH] [--dry-run]
+
+Which runs: rows.json's rows of kind library with import copy (--only: those
+named, by row id or run).  The copy goes through the REST protocol from the
+source host (only Chopin talks to Bigfoot; the store's rest/ tree isn't m's
+to write), by rest-upload, which this sends on ssh's standard input with the
+REST login's password after it: nothing is written on the source host, and
+the password is in no argument.  The repository arrives byte for byte (same
+config, keys and packs: the same password and snapshot ids).
+
+Per run, a failure refusing that run only:
+  1. the source's checks (rest-upload inspect);
+  2. and 3. the copy (rest-upload upload): the store's config absent: made;
+     the same: resumed; different: refused; then data, index, snapshots and
+     keys that aren't there, config last; a file there of another size:
+     refused before anything is sent;
+  4. the check (rest-upload check): rustic-bko check (or --read-data, or
+     none) of the copy and the snapshot ids of source and copy compared;
+     skipped when nothing was sent and the record here says the same
+     repository passed a check as strong;
+  5. the record in BS1_RUNS_DIR (~/backotter-work/backshot1-runs)/SERIAL/RUN:
+     the source's runs/RUN without repo/, restores/, rawpart-stage/,
+     rawvol-stage/, plus repo-url and bs1all-import.json, by backshot1's
+     save_run rules (0700, 0600, the BS1_SAVE_LIMIT rule, saved_check).  A
+     record there that is the same but for bs1all-import.json: kept; one
+     that differs: the new one goes beside it as RUN.differs-STAMP and the
+     run fails.
+Once, first: the source's keys/disk-passphrase to BS1_KEYS
+(~/.ssh/backshot1)/mybig512-disk-passphrase, 0600, never printed; one there
+that differs: refused, and nothing else is done.
+
+--dry-run reads the source and the store (GET of config, lists) and writes
+nothing anywhere.  Without the REST password file it reads the source alone.
+
+Exit: 0 all runs done or already so; 1 some failed; 2 usage; 3 the source or
+the store can't be reached, or the source dir is missing.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BS1 = os.path.dirname(HERE)
+RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+REST_RE = re.compile(r"^rest:https?://[^/@:]+@[^/@\s]+/\S*[^/\s]$")
+DEFAULT_SOURCE = "m@chopin.local:/bkoscratch/mybig512-20261206/tree/backshot1"
+DEFAULT_RUSTIC = "~/backotter-work/bko-bin/linux/rustic-bko"
+CHECKS = ("none", "structure", "read-data")
+LEFT_OUT = "backshot1-left-out"
+META = "bs1all-import.json"
+EX_FAIL, EX_USAGE, EX_UNREACH = 1, 2, 3
+# rest-upload's own exits.
+R_UNREACH, R_REFUSED, R_LEFT_OUT = 3, 4, 94
+# The source host runs this with rest-upload on its standard input.
+BOOT = ('import sys;b=sys.stdin.buffer;n=int(b.readline());s=b.read(n);sys.argv[0]="rest-upload";'
+        'exec(compile(s,"rest-upload","exec"),{"__name__":"__main__"})')
+
+
+class Usage(Exception):
+    pass
+
+
+class RunFailed(Exception):
+    def __init__(self, step, why):
+        super().__init__("%s: %s" % (step, why))
+        self.step, self.why = step, why
+
+
+def say(msg):
+    print("bs1-import-library: " + msg, file=sys.stderr, flush=True)
+
+
+def human(n):
+    return "%.1fGiB" % (n / 2**30) if n >= 2**30 else "%.1fMiB" % (n / 2**20)
+
+
+def conf_value(path, name):
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"^\s*%s=(.*?)\s*$" % name, line)
+                if m:
+                    return m.group(1).strip("'\"")
+    except OSError:
+        pass
+    return None
+
+
+class Source:
+    """The source host and directory, and rest-upload run there over ssh."""
+
+    def __init__(self, spec):
+        host, sep, d = spec.partition(":")
+        if not sep or not host or not d.startswith("/") or host.startswith("-"):
+            raise Usage("--source is HOST:/ABSOLUTE/DIR, not %s" % spec)
+        self.host, self.dir = host, d.rstrip("/") or "/"
+        with open(os.path.join(HERE, "rest-upload"), "rb") as f:
+            self.script = f.read()
+
+    def argv(self, cmd):
+        return [os.environ.get("BS1IMPORT_SSH", "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+                "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10", self.host, cmd]
+
+    def stdin(self, pw):
+        return b"%d\n" % len(self.script) + self.script + (pw or "").encode("ascii") + b"\n"
+
+    def cmd(self, word, *args):
+        return " ".join(["python3", "-c", shlex.quote(BOOT), word] + [shlex.quote(a) for a in args])
+
+    def call(self, word, *args, pw=None):
+        """(exit, JSON) of rest-upload WORD ARGS on the source host; ssh's own failure: (255, None)."""
+        r = subprocess.run(self.argv(self.cmd(word, *args)), input=self.stdin(pw), stdout=subprocess.PIPE)
+        try:
+            got = json.loads(r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            got = None
+        return r.returncode, got
+
+    def cat(self, rel):
+        """The bytes of DIR/REL, or None."""
+        r = subprocess.run(self.argv("cat -- " + shlex.quote(self.dir + "/" + rel)),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return r.stdout if r.returncode == 0 else None
+
+    def record(self, run, limit, into):
+        """runs/RUN's record unpacked into INTO, regular files only; True if baseline files were left out."""
+        p = subprocess.Popen(self.argv(self.cmd("record", self.dir, run, str(limit))),
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            p.stdin.write(self.stdin(None))
+            p.stdin.close()
+            err = None
+            try:
+                with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                    for m in tar:
+                        safe_extract(tar, m, into)
+            except (tarfile.TarError, OSError, ValueError) as e:
+                err = str(e)
+            p.stdout.read()
+        finally:
+            st = p.wait()
+        if st not in (0, R_LEFT_OUT) or err:
+            raise RunFailed("record", "can't copy runs/%s's record from %s (exit %d%s)"
+                            % (run, self.host, st, ", " + err if err else ""))
+        return st == R_LEFT_OUT
+
+
+def safe_extract(tar, m, into):
+    name = m.name
+    parts = name.split("/")
+    if name.startswith("/") or ".." in parts or "\\" in name or not name.strip("./"):
+        raise ValueError("the record holds %r" % name)
+    if m.isdir():
+        return
+    if not m.isfile():
+        raise ValueError("the record holds %r, not a regular file" % name)
+    dest = os.path.join(into, *[x for x in parts if x not in ("", ".")])
+    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    src = tar.extractfile(m)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        shutil.copyfileobj(src, f)
+
+
+def saved_check(d):
+    """Why D's record wouldn't do for a restore and its verify (backshot1's saved_check), or None."""
+    def read(f):
+        try:
+            with open(os.path.join(d, f), "rb") as h:
+                b = h.read()
+        except OSError:
+            b = b""
+        if not b:
+            raise RunFailed("record", "it has no " + f)
+        return b
+    try:
+        for f in ("repo-password", "repo-url"):
+            read(f)
+        if hashlib.sha256(read("layout.json")).hexdigest() != read("PHASE1_OK").decode("ascii", "replace").strip():
+            return "its layout.json is not the one PHASE1_OK names"
+        for h in json.loads(read("layout.json")).get("storage", {}).get("luks_headers") or []:
+            f = h.get("file")
+            if not f:
+                return "its layout.json has a LUKS header with no file name"
+            if hashlib.sha256(read(f)).hexdigest() != h.get("sha256"):
+                return "its LUKS header %s is not the one layout.json names" % f
+        if not os.path.exists(os.path.join(d, LEFT_OUT)):
+            read("baseline/manifest.tsv")
+    except RunFailed as e:
+        return e.why
+    except ValueError:
+        return "its layout.json isn't JSON"
+    return None
+
+
+def tree(d, skip=()):
+    """{relative path: bytes} of D's files, SKIP left out."""
+    got = {}
+    for dirpath, _, files in os.walk(d):
+        for n in files:
+            p = os.path.join(dirpath, n)
+            rel = os.path.relpath(p, d)
+            if rel in skip:
+                continue
+            with open(p, "rb") as f:
+                got[rel] = f.read()
+    return got
+
+
+def set_modes(d):
+    for dirpath, dirs, files in os.walk(d):
+        os.chmod(dirpath, 0o700)
+        for n in files:
+            os.chmod(os.path.join(dirpath, n), 0o600)
+
+
+def read_meta(d):
+    try:
+        with open(os.path.join(d, META)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def load_rows(path, only):
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise Usage("can't read %s: %s" % (path, e))
+    rows = [r for r in doc.get("rows", []) if r.get("kind") == "library"]
+    picked = [r for r in rows if r.get("import") == "copy"]
+    if only:
+        want = list(only)
+        sel = []
+        for w in want:
+            m = [r for r in rows if w in (r.get("id"), r.get("run"))]
+            if not m:
+                raise Usage("--only %s: no library row has that id or run" % w)
+            if m[0].get("import") != "copy":
+                raise Usage("--only %s: its row's import is %s, not copy" % (w, m[0].get("import")))
+            if m[0] not in sel:
+                sel.append(m[0])
+        picked = sel
+    seen = set()
+    for r in picked:
+        run = r.get("run") or ""
+        if not RUN_RE.match(run):
+            raise Usage("row %s: \"%s\" isn't a run's name" % (r.get("id"), run))
+        if run in seen:
+            raise Usage("run %s is in two rows" % run)
+        seen.add(run)
+    return picked
+
+
+class Importer:
+    def __init__(self, a):
+        self.a = a
+        self.src = Source(a.source)
+        self.rest = a.rest.rstrip("/")
+        self.keys = os.environ.get("BS1_KEYS") or os.path.expanduser("~/.ssh/backshot1")
+        self.runs_root = os.environ.get("BS1_RUNS_DIR") or os.path.expanduser("~/backotter-work/backshot1-runs")
+        self.limit = os.environ.get("BS1_SAVE_LIMIT", "512")
+        if not re.match(r"^[1-9][0-9]*$", self.limit):
+            raise Usage("BS1_SAVE_LIMIT is MiB, not \"%s\"" % self.limit)
+        self.pw = None
+        try:
+            with open(os.path.expanduser(a.rest_password), "rb") as f:
+                pw = f.read().rstrip(b"\r\n")
+            if pw:
+                if any(not (32 <= c <= 126) for c in pw):
+                    raise Usage("%s has a byte that isn't printable ASCII" % a.rest_password)
+                self.pw = pw.decode("ascii")
+        except FileNotFoundError:
+            pass
+
+    def url(self, run):
+        return "%s/%s" % (self.rest, run)
+
+    def saved(self, serial, run):
+        return os.path.join(self.runs_root, serial, run)
+
+    # Once: mybig512's disk passphrase.
+    def passphrase(self, dry):
+        dest = os.path.join(self.keys, "mybig512-disk-passphrase")
+        got = self.src.cat("keys/disk-passphrase")
+        if not got:
+            return "missing", "the source has no keys/disk-passphrase (mybig512-label rows need it)"
+        try:
+            with open(dest, "rb") as f:
+                have = f.read()
+        except FileNotFoundError:
+            have = None
+        if have is not None:
+            return ("same", None) if have == got else ("differs", "%s is there and differs from the source's keys/disk-passphrase: refused" % dest)
+        if dry:
+            return "would-copy", None
+        os.makedirs(self.keys, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".mybig512-disk-passphrase.", dir=self.keys)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(got)
+            os.rename(tmp, dest)
+        except OSError:
+            os.unlink(tmp)
+            raise
+        return "copied", None
+
+    def record_state(self, serial, run):
+        d = self.saved(serial, run)
+        if not os.path.exists(d):
+            return "absent"
+        m = read_meta(d)
+        return "present" if m and m.get("repo_url") == self.url(run) else "present-other"
+
+    def make_record(self, row, up, chk):
+        run, serial = row["run"], row["origin_serial"]
+        saved_dir = os.path.join(self.runs_root, serial)
+        old = os.umask(0o077)
+        try:
+            os.makedirs(saved_dir, mode=0o700, exist_ok=True)
+            os.chmod(saved_dir, 0o700)
+            part = tempfile.mkdtemp(prefix=".partial.", dir=saved_dir)
+        finally:
+            os.umask(old)
+        try:
+            left_out = self.src.record(run, self.limit, part)
+            if left_out:
+                with open(os.path.join(part, LEFT_OUT), "w") as f:
+                    f.write("baseline files of 1 MiB or more\n")
+            if os.path.lexists(os.path.join(part, "repo-url")):
+                raise RunFailed("record", "the source's record has a repo-url of its own")
+            with open(os.path.join(part, "repo-url"), "w") as f:
+                f.write(self.url(run) + "\n")
+            why = saved_check(part)
+            if why:
+                raise RunFailed("record", "the copy of %s's record won't do: %s" % (run, why))
+            if not os.path.isfile(os.path.join(part, "baseline", "unlock.txt")) or \
+                    os.path.getsize(os.path.join(part, "baseline", "unlock.txt")) == 0:
+                say("%s has no baseline/unlock.txt: cycle won't take it" % run)
+            meta = {"source": "%s:%s/runs/%s" % (self.src.host, self.src.dir, run),
+                    "imported": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "repo_url": self.url(run), "files": up["files"], "bytes": up["bytes"],
+                    "uploaded_files": up["uploaded_files"], "uploaded_bytes": up["uploaded_bytes"],
+                    "config_sha256": up["config_sha256"], "check": chk["check"],
+                    "snapshots": chk.get("snapshots", []), "drive_label": "mybig512", "row": row.get("id")}
+            with open(os.path.join(part, META), "w") as f:
+                json.dump(meta, f, indent=1, sort_keys=True)
+                f.write("\n")
+            set_modes(part)
+            dest = os.path.join(saved_dir, run)
+            if os.path.exists(dest):
+                if tree(part, (META,)) == tree(dest, (META,)):
+                    return "same"
+                other = "%s.differs-%s" % (dest, time.strftime("%Y%m%d-%H%M%S", time.gmtime()))
+                os.rename(part, other)
+                part = None
+                raise RunFailed("record", "%s is there already and differs: left as it is, and this copy put in %s" % (dest, other))
+            os.rename(part, dest)
+            part = None
+            return "new"
+        finally:
+            if part:
+                shutil.rmtree(part, ignore_errors=True)
+
+    def import_run(self, row, info):
+        run, serial = row["run"], row["origin_serial"]
+        if not info or not info.get("ok"):
+            raise RunFailed("source", (info or {}).get("why", "no answer from the source"))
+        st, up = self.src.call("upload", self.src.dir, run, self.rest, pw=self.pw)
+        if st != 0 or not up or "files" not in up:
+            why = (up or {}).get("error") or ("ssh to %s failed" % self.src.host if st == 255 else "exit %d" % st)
+            raise RunFailed("refused" if st == R_REFUSED else "upload", why)
+        meta = read_meta(self.saved(serial, run)) or {}
+        rank = {c: i for i, c in enumerate(CHECKS)}
+        if up["uploaded_files"] == 0 and meta.get("repo_url") == self.url(run) and \
+                meta.get("config_sha256") == up["config_sha256"] and \
+                rank.get(meta.get("check"), -1) >= rank[self.a.check]:
+            chk = {"check": meta["check"], "ok": True, "snapshots": meta.get("snapshots", [])}
+            say("%s: nothing sent, and its record says it passed check %s: not checked again" % (run, meta["check"]))
+        else:
+            st, chk = self.src.call("check", self.src.dir, run, self.rest, self.a.rustic, self.a.check, pw=self.pw)
+            if st != 0 or not chk or not chk.get("ok"):
+                raise RunFailed("check", (chk or {}).get("detail") or (chk or {}).get("error") or "exit %d" % st)
+        rec = self.make_record(row, up, chk)
+        return "uploaded=%d/%s check=%s record=%s" % (up["uploaded_files"], human(up["uploaded_bytes"]),
+                                                      chk["check"], rec)
+
+    def run(self):
+        dry = self.a.dry_run
+        rows = load_rows(self.a.rows, self.a.only)
+        if not rows:
+            say("no library rows with import copy")
+            return 0
+        if not dry and not self.pw:
+            say("the REST login's password isn't in %s: can't reach the store" % self.a.rest_password)
+            return EX_UNREACH
+        lock = None
+        if not dry:
+            os.makedirs(self.runs_root, mode=0o700, exist_ok=True)
+            lock = open(os.path.join(self.runs_root, ".import-library.lock"), "a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                say("another bs1-import-library holds %s" % lock.name)
+                return EX_FAIL
+        # The source.
+        pairs = ["%s=%s" % (r["run"], r.get("origin_serial") or "") for r in rows]
+        st, got = self.src.call("inspect", self.src.dir, *pairs)
+        if st == 255 or got is None:
+            say("can't reach the source %s (exit %d)" % (self.src.host, st))
+            return EX_UNREACH
+        if st == R_UNREACH:
+            say("the source %s:%s: %s" % (self.src.host, self.src.dir, got.get("error")))
+            return EX_UNREACH
+        if st != 0:
+            say("the source's checks failed (exit %d)" % st)
+            return EX_FAIL
+        infos = {i["run"]: i for i in got.get("runs", [])}
+        # The store.
+        store = "not read: no %s" % self.a.rest_password
+        if self.pw:
+            st, ping = self.src.call("ping", self.rest, pw=self.pw)
+            if st != 0:
+                say("the store %s, from %s: %s" % (self.rest, self.src.host,
+                                                    (ping or {}).get("error") or "exit %d" % st))
+                return EX_UNREACH
+            store = "ok"
+        # The passphrase, once.
+        pstate, pwhy = self.passphrase(dry)
+        if pwhy:
+            say(pwhy)
+        if pstate == "differs" and not dry:
+            return EX_FAIL
+        failed = 0
+        if dry:
+            failed = self.dry(rows, infos, store)
+            print("SUMMARY-PASSPHRASE %s" % pstate)
+            return EX_FAIL if failed or pstate in ("differs", "missing") else 0
+        done = 0
+        for r in rows:
+            try:
+                detail = self.import_run(r, infos.get(r["run"]))
+                print("IMPORT %s OK %s" % (r["run"], detail), flush=True)
+                done += 1
+            except RunFailed as e:
+                print("IMPORT %s FAIL %s" % (r["run"], e), flush=True)
+                failed += 1
+        print("SUMMARY done=%d failed=%d passphrase=%s" % (done, failed, pstate), flush=True)
+        return EX_FAIL if failed or pstate == "missing" else 0
+
+    def dry(self, rows, infos, store):
+        found = missing = refused = 0
+        total = upload = 0
+        for r in rows:
+            run, i = r["run"], infos.get(r["run"]) or {}
+            if not i.get("ok"):
+                if i.get("missing"):
+                    missing += 1
+                else:
+                    refused += 1
+                print("RUN %s row=%s %s %s" % (run, r.get("id"), "MISSING" if i.get("missing") else "REFUSED",
+                                               i.get("why", "no answer")), flush=True)
+                continue
+            found += 1
+            total += i["bytes"]
+            line = "RUN %s row=%s serial=%s size=%s files=%d record=%s left_out=%s" % (
+                run, r.get("id"), r.get("origin_serial"), human(i["bytes"]), i["files"],
+                self.record_state(r["origin_serial"], run), "yes" if i.get("record_left_out") else "no")
+            if self.pw:
+                st, p = self.src.call("probe", self.src.dir, run, self.rest, pw=self.pw)
+                if st != 0 or not p or "config" not in p:
+                    line += " store=ERROR(%s)" % ((p or {}).get("error") or "exit %d" % st)
+                    refused += 1
+                    found -= 1
+                elif p["config"] == "different":
+                    line += " store=different REFUSED(a different repository is there)"
+                    refused += 1
+                    found -= 1
+                elif p["wrong"]:
+                    line += " store=%s REFUSED(%d file(s) of another size there)" % (p["config"], len(p["wrong"]))
+                    refused += 1
+                    found -= 1
+                else:
+                    upload += p["upload_bytes"]
+                    line += " store=%s upload=%d/%s" % (p["config"], p["upload_files"], human(p["upload_bytes"]))
+            else:
+                line += " store=not-read"
+            print(line, flush=True)
+        print("SUMMARY runs=%d found=%d missing=%d refused=%d bytes=%d (%s) upload_bytes=%s store=%s" % (
+            len(rows), found, missing, refused, total, human(total),
+            "%d (%s)" % (upload, human(upload)) if self.pw else "unknown", store), flush=True)
+        return missing + refused
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="bs1-import-library", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--rows", default=os.path.join(HERE, "rows.json"))
+    ap.add_argument("--only", nargs="+", metavar="ROW|RUN", action="extend", default=[])
+    ap.add_argument("--source", default=DEFAULT_SOURCE)
+    ap.add_argument("--rest", default=None)
+    ap.add_argument("--rest-password", default=None)
+    ap.add_argument("--check", choices=CHECKS, default="structure")
+    ap.add_argument("--rustic", default=DEFAULT_RUSTIC)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    keys = os.environ.get("BS1_KEYS") or os.path.expanduser("~/.ssh/backshot1")
+    a.rest_password = a.rest_password or os.path.join(keys, "rest-password")
+    a.rest = a.rest or conf_value(os.path.join(BS1, "a100.conf"), "BACKUP_REPO")
+    try:
+        if not a.rest or not REST_RE.match(a.rest):
+            raise Usage("--rest must be rest:http(s)://USER@HOST[:PORT]/PATH, no password, no / at its end: %s" % a.rest)
+        return Importer(a).run()
+    except Usage as e:
+        say(str(e))
+        return EX_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

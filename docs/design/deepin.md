@@ -589,7 +589,8 @@ third boot and rollback PASS): the stick's backup, restore and boot **PASS**
 (stickD, `9eaa43ce`), 0 unexpected differences; besides the above, /boot's ext4
 journal lacks the `journal_incompat_revoke` flag. **Approved by the user on
 2026-12-14.** Its BackShot1 cycle p1 (`92d0d22b`) passed up to `bs1-verify`,
-then the harness crashed at the rollback visit (`faf035f3`); p2 reruns it.
+then the harness crashed at the rollback visit; p2 (`faf035f3`) **PASS**es,
+the visit and a confirmed rollback included.
 
 - deepin never confirms a rollback by itself: it asks and waits. During the
   visit press nothing.

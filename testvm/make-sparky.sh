@@ -171,7 +171,9 @@ keep_evidence() {
 }
 cleanup() {
     local rc=$?
-    [[ -n $qemu_pid ]] && kill "$qemu_pid" 2>/dev/null
+    # (|| :, for set -e: a check boot's VM that is gone already fails the kill,
+    # which ended this trap here, the evidence not kept and $work left.)
+    [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || :
     if ((rc != 0)); then keep_evidence || :; fi
     chmod -R u+w "$work"; rm -rf "$work"
 }

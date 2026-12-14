@@ -1373,6 +1373,14 @@ class Guest(unittest.TestCase):
         for never in ("stick", "mybig512", ".raw", "setup.sh"):
             self.assertNotIn(never, copied)
         self.assertIn("if ((rc != 0)); then keep_evidence || :; fi", function("cleanup", text))
+        # Kept, and the work dir gone, also when the check boot's VM died by itself.
+        for vm in ("true & qemu_pid=$!; wait $qemu_pid", "qemu_pid="):
+            work = self.t / "work"
+            work.mkdir()
+            r = self.bash(f"work={work}\nkeep_evidence() {{ echo KEPT; }}\n{function('cleanup', text)}"
+                          f"trap cleanup EXIT\n{vm}\nexit 1\n")
+            self.assertEqual((r.returncode, r.stdout), (1, "KEPT\n"), r.stderr)
+            self.assertFalse(work.exists())
 
     def test_builder_shellcheck(self):
         sc = shutil.which("shellcheck")

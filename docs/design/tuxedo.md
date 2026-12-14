@@ -671,7 +671,10 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
 registers nothing):
 
 - Build the guest on Chopin's build dir, or take this one, and
-  `vm-store publish tuxedo` through Chopin.
+  `vm-store publish tuxedo` through Chopin. Then, on Cinqcent, remove the
+  by-hand link `~/backotter-work/vms/tuxedo` (the link only) and run
+  `vm-store link tuxedo`: link refuses to replace a link to somewhere else,
+  and the janitor's 21 days on `/bkoscratch/*-wt` would leave it dangling.
 - Register it:
   - `testvm/rebuild-one.sh`: the recipe `tuxedo) cmd=(asm
     $T/make-tuxedo.sh tuxedo "$SRC/TUXEDO-OS-202610191505.iso"

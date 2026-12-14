@@ -192,6 +192,13 @@ for _g in ("gentoo-luks", "gentoo-ugrd"):
     NEW_GUESTS.add(_g)
     PM["portage"] += " " + _g
     PM_OF[_g] = "portage"
+# tuxedo (2026-12-13, docs/design/tuxedo.md): GuestTest2's and a HoltTest2 source (family U), UEFI,
+# held until published; no SticTest2 check (no stictest1/tuxedo).
+GUESTS.append("tuxedo")
+UEFI.add("tuxedo")
+NEW_GUESTS.add("tuxedo")
+PM["apt"] += " tuxedo"
+PM_OF["tuxedo"] = "apt"
 T0 = 1793491200        # 2026-11-01T00:00:00Z
 ENV = {"GIT_AUTHOR_NAME": "t2", "GIT_AUTHOR_EMAIL": "t2", "GIT_COMMITTER_NAME": "t2", "GIT_COMMITTER_EMAIL": "t2",
        "GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z",

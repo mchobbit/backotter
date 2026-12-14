@@ -237,5 +237,36 @@ class OldOpenExcusedTest(unittest.TestCase):
         self.left("boot.esps", "storage.backup_sources", "discard")
 
 
+class AliasDirTimesTest(unittest.TestCase):
+    """leap16's mount points in /.snapshots/1/snapshot (2026-12-14): their times must be the
+    source's, though judge.py excuses them and both restores may be wrong alike."""
+
+    AT = ".snapshots/1/snapshot"
+
+    def setUp(self):
+        self.rx = sj.ALIAS_DIRS["leap16"]
+        self.src = {p: {"type": "dir"} for p in ("home", f"{self.AT}/home", f"{self.AT}/boot/grub2/i386-pc",
+                                                 f"{self.AT}/usr", f"{self.AT}/home/m")}
+
+    def test_all_the_same(self):
+        ok, what = sj.alias_dir_times(self.rx, self.src, {("atime (dirs)", "home"), ("atime (dirs)", f"{self.AT}/usr"),
+                                                          ("selinux", f"{self.AT}/home")})
+        self.assertTrue(ok, what)
+        self.assertIn("2 mount points", what)
+
+    def test_a_wrong_time_or_a_lost_one(self):
+        for kind in ("atime (dirs)", "mtime (dirs)", "missing", "type"):
+            ok, what = sj.alias_dir_times(self.rx, self.src, {(kind, f"{self.AT}/home")})
+            self.assertFalse(ok)
+            self.assertIn(f"1 difference(s) of atime or mtime: {kind} {self.AT}/home", what)
+
+    def test_none_recorded(self):
+        # Nothing tested is no pass.
+        self.assertFalse(sj.alias_dir_times(self.rx, {"home": {"type": "dir"}}, set())[0])
+
+    def test_only_leap16(self):
+        self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])
+
+
 if __name__ == "__main__":
     unittest.main()

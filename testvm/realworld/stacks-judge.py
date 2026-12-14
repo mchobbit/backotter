@@ -41,6 +41,8 @@ compare (anywhere with python3; testvm/compare/fsmeta.py and testvm/holttest1d/j
                   source's metadata (no difference between SRC and NEW there);
        boot stage a rule of BOOT_STAGE for that kind and path (each restore's own time);
        unexpected anything else;
+     and, on leap16, NEW's atime and mtime of the mount points the root shows bare in its
+     own slot (ALIAS_DIRS) are the source's: no rule excuses those;
   3. the ESP copies (esp_copy, E2) of SRC and NEW, fsmeta compare;
   4. the dumps: judge.py SRC NEW and OLD NEW (layout: md members and slots, E1), and
      judge.py on the source as OLD opened it and as NEW opened it.  There alone, excused:
@@ -91,6 +93,26 @@ INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
     "arch-gptauto": [(r"^DIFF storage\.mounts\.\d+\.super_options: \"[^\"]*\bfmask=0077,dmask=0077\b[^\"]*\" -> "
                       r"\"[^\"]*\bfmask=0177,dmask=0077\b", "H3: the gpt-auto ESP mounted with systemd 262's masks")],
 }
+
+
+# The mount points a snapper root shows bare in its own slot (leap16's E4, the alias of /).
+# Checked by themselves (alias_dir_times): judge.py excuses the times of any directory with
+# nothing below it there, and step 2 puts a path where both restores are wrong in a bucket of
+# its own, so a wrong atime passed until load put these back (the user's B1, 2026-12-14).
+ALIAS_DIRS = {"leap16": re.compile(r"^\.snapshots/1/snapshot/(\.snapshots|home|var|opt|root|srv|usr/local|boot/efi|"
+                                   r"boot/grub2/i386-pc|boot/grub2/x86_64-efi)$")}
+
+
+def alias_dir_times(rx: re.Pattern, src: dict, pairs: set) -> tuple[bool, str]:
+    """Whether each directory of SRC (the source's record) that RX names has the source's atime
+    and mtime in the restore: PAIRS, the (kind, path)s where the two differ."""
+    dirs = sorted(p for p, e in src.items() if rx.search(p) and e.get("type") == "dir")
+    bad = sorted({(k, p) for k, p in pairs if rx.search(p)
+                  and (k.startswith(("atime", "mtime")) or k in ("missing", "type"))})
+    if not dirs:
+        return False, "none of them in the source's record"
+    return not bad, (f"{len(dirs)} mount points the root shows bare in its slot, {len(bad)} difference(s) of atime or mtime"
+                     + (f": {', '.join(f'{k} {p}' for k, p in bad[:12])}" if bad else ""))
 
 
 def log(msg: str) -> None:
@@ -471,6 +493,8 @@ def compare(a: argparse.Namespace) -> int:
         new_bad = sorted({p for p in sn_paths if rx.search(p)})
         res.setdefault("intended_paths", {})[why] = {"in_source": in_src[:40], "new_differs": new_bad[:40]}
         print(f"info {why}: {len(in_src)} source path(s); NEW differs from the source at {len(new_bad)}: {new_bad[:8]}")
+    if g in ALIAS_DIRS:
+        check("alias dirs' times", *alias_dir_times(ALIAS_DIRS[g], S, sn_pairs))
     # 3. The ESP copies.
     for p in sorted(glob.glob(os.path.join(out, "fsmeta-src-esp-*.json.gz"))):
         key = p.split("fsmeta-src-esp-")[1].removesuffix(".json.gz")

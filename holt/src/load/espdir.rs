@@ -83,9 +83,9 @@ impl Builder<'_> {
 
     /// The ESP copy that stands in for fstab's /boot/efi, whose own disk the
     /// backup lacks: (the dump's device, the target's, fstab's options).
-    /// Only where fstab's vfat /boot/efi resolves to nothing in the dump, a
-    /// restored tree ESP has exactly the UUID it names, and the mount stage
-    /// mounts nothing there.  No dump is like that by itself (its fstab line
+    /// Only where no vfat (or auto) /boot/efi line of fstab resolves to
+    /// anything in the dump, a restored tree ESP has exactly the UUID one
+    /// names, and the mount stage mounts nothing there.  No dump is like that by itself (its fstab line
     /// would resolve): `bko-stick-stacks heal` makes it so.
     pub(crate) fn tree_esp_for_boot_efi(&self) -> Option<(String, String, String)> {
         if self.fam.is_some()
@@ -93,28 +93,36 @@ impl Builder<'_> {
         {
             return None;
         }
-        let e = self.layout.arr(&["storage", "fstab"]).iter().find(|e| {
-            s(e, "type").as_deref() == Some("vfat")
-                && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot/efi")
-        })?;
-        if s(e, "resolves_to").is_some() {
+        let lines: Vec<&Value> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(|e| {
+                matches!(s(e, "type").as_deref(), Some("vfat" | "auto"))
+                    && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot/efi")
+            })
+            .collect();
+        if lines.iter().any(|e| s(e, "resolves_to").is_some()) {
             return None;
         }
-        let spec = s(e, "spec")?;
-        let uuid = spec
-            .strip_prefix("UUID=")
-            .or_else(|| spec.strip_prefix("/dev/disk/by-uuid/"))?
-            .trim_matches('"');
-        let (_, dev, _) = self.tree_esp_sources().into_iter().find(|(_, d, _)| {
-            !self.unmade.contains(d)
-                && self
-                    .layout
-                    .content(d)
-                    .and_then(|c| s(c, "uuid"))
-                    .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
-        })?;
-        let to = self.names.dev(&dev)?;
-        Some((dev, to, s(e, "options").unwrap_or_default()))
+        let copies = self.tree_esp_sources();
+        lines.into_iter().find_map(|e| {
+            let spec = s(e, "spec")?;
+            let uuid = spec
+                .strip_prefix("UUID=")
+                .or_else(|| spec.strip_prefix("/dev/disk/by-uuid/"))?
+                .trim_matches('"');
+            let (_, dev, _) = copies.iter().find(|(_, d, _)| {
+                !self.unmade.contains(d)
+                    && self
+                        .layout
+                        .content(d)
+                        .and_then(|c| s(c, "uuid"))
+                        .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+            })?;
+            let to = self.names.dev(dev)?;
+            Some((dev.clone(), to, s(e, "options").unwrap_or_default()))
+        })
     }
 
     /// The boot stage's mount of it, after `tree_esp_unmount_cmds`; the close
@@ -128,6 +136,7 @@ impl Builder<'_> {
         let o = format!("{},noatime", mount_options(&opts));
         let mut m = Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &d]);
         self.fat_time("/boot/efi", &mut m);
+        let tz = m.why.take().map(|w| format!("; {w}")).unwrap_or_default();
         let words: Vec<String> = m.argv.iter().map(|a| shell_quote(a)).collect();
         Some(
             Cmd::new(&[
@@ -136,7 +145,7 @@ impl Builder<'_> {
                 &format!("mountpoint -q {} || {}", shell_quote(&d), words.join(" ")),
             ])
             .why(format!(
-                "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup"
+                "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup{tz}"
             )),
         )
     }

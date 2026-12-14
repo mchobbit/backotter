@@ -309,8 +309,38 @@ fn a_degraded_builds_esp_copy_is_boot_efi_in_the_boot_stage_only() {
     let grub = boot.iter().position(|c| c.contains("grub-install")).unwrap();
     assert!(rm < m && m < grub, "{boot:#?}");
     assert!(boot[grub].contains("--efi-directory=/boot/efi"), "{}", boot[grub]);
+    // The plan says why the mount has the options it has.
+    let why = plan.stage(Stage::Boot)[m].why.clone().unwrap_or_default();
+    assert!(why.contains("an ESP copy the backup has") && (why.contains("local-time stamps") || !boot[m].contains("tz=")), "{why}");
     assert!(plan.notes.iter().any(|n| n.contains("the ESP copy nvme2n1p1 has its UUID now")), "{:?}", plan.notes);
     assert!(!plan.notes.iter().any(|n| n.contains("/boot/efi (vfat) isn't on the layout's disks")), "{:?}", plan.notes);
+    assert!(
+        plan.notes.iter().filter(|n| n.contains("no UEFI boot entry is made for /dev/vdb1, the ESP copy nvme2n1p1")).count() == 1,
+        "{:?}",
+        plan.notes
+    );
+    // Type auto, as vfat.  A second /boot/efi line: nothing, if it resolves.
+    let with = |f: &dyn Fn(&mut Vec<Value>)| {
+        let mut v = stand_in("C92A-80C8");
+        f(v.at_mut(&["storage", "fstab"]).and_then(Value::as_array_mut).unwrap());
+        plan_of(v).1
+    };
+    let efi = |a: &Vec<Value>| a.iter().position(|e| e.get("file").and_then(Value::as_str) == Some("/boot/efi")).unwrap();
+    let boot = with(&|a| {
+        let i = efi(a);
+        *a[i].at_mut(&["type"]).unwrap() = "auto".into();
+    });
+    assert_eq!(boot.iter().filter(|c| is_mount(c)).count(), 1, "{boot:#?}");
+    for (resolves, want) in [(Value::Null, 1), ("nvme2n1p1".into(), 0)] {
+        let boot = with(&|a| {
+            let i = efi(a);
+            let mut e = a[i].clone();
+            *e.at_mut(&["spec"]).unwrap() = "UUID=1111-2222".into();
+            *e.at_mut(&["resolves_to"]).unwrap() = resolves.clone();
+            a.insert(i, e);
+        });
+        assert_eq!(boot.iter().filter(|c| is_mount(c)).count(), want, "{boot:#?}");
+    }
     // A copy with its own UUID: no mount, and the note as before.
     let (_, boot, plan, _) = plan_of(stand_in("5678-ABCD"));
     assert!(!boot.iter().any(|c| c.contains("mountpoint -q /mnt/bko-target/boot/efi")), "{boot:#?}");

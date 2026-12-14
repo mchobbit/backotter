@@ -6990,7 +6990,7 @@ impl Builder<'_> {
                     .flatten();
                 if let Some((dev, _, _)) = stand_in {
                     self.notes.push(format!(
-                        "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there (its own files in the backup went with that disk)"
+                        "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
                     ));
                 } else if !legacy_source {
                     self.notes.push(format!(
@@ -10644,6 +10644,8 @@ impl Builder<'_> {
         // already: a second source entry for the same loader (another
         // kernel command line) mustn't delete the first one made.
         let mut deduped: Vec<(String, u32, String)> = Vec::new();
+        // The dump's partitions an entry is made for.
+        let mut made: Vec<String> = Vec::new();
         for e in picked.into_iter().rev() {
             let desc = s(e, "description").unwrap_or_default();
             let (Some(file), Some(part)) = (
@@ -10720,10 +10722,18 @@ impl Builder<'_> {
                 }
                 None => {}
             }
+            made.push(part.to_string());
             out.push(Cmd {
                 argv: a,
                 ..Cmd::default()
             });
+        }
+        // The source's entry for its /boot/efi named the missing disk's
+        // partition, which the dump can't place (load/espdir.rs).
+        if let Some((dev, to, _)) = self.tree_esp_for_boot_efi() {
+            if !made.contains(&dev) {
+                self.notes.push(format!("no UEFI boot entry is made for {to}, the ESP copy {dev} that takes the place of the missing disk's: the source has none for it. If the firmware doesn't start the restored system by itself, choose that disk in its boot menu"));
+            }
         }
         out
     }

@@ -20,7 +20,8 @@ for bash's `read`.
         disk NAME BYTES TEMPLATE WHAT
         note TEXT
         esp PARTITION DISK UUID       (DEGRADED's: the copy that takes UUID)
-        noesp UUID                    (DEGRADED has no ESP to take it)
+        otheresp SPEC STOPS DIR       (no copy needed: fstab mounts another)
+        noesp SPEC STOPS WHY          (DEGRADED has no ESP to take it)
       HEAL and DEGRADE: yes or no.  Exit 0 with something degraded, 3 with
       nothing degraded (no file written), 1 when LAYOUT can't be read.
   bko-stick-stacks keys PLAN LAYOUT HDRDIR
@@ -34,6 +35,9 @@ for bash's `read`.
       (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
       PKCS#11 or clevis token (sealed to the old machine, or to a key it may
       not have):  CONTAINER KIND KEPT
+  bko-stick-stacks esp-unmounted PLAN TARGET
+      Each directory load's text plan installs a boot loader on as the ESP
+      with nothing mounted there under TARGET (esp_unmounted): none is fine.
   bko-stick-stacks needs-keys LAYOUT
       Exit 0 when the layout holds a LUKS container or an encrypted ZFS
       dataset (load may need keys), 1 otherwise.
@@ -243,36 +247,91 @@ def content_uuids(d):
     return out
 
 
-def degraded_esp(d):
+def degraded_esp(d, members):
     """D, the degraded layout: the ESP fstab mounts at /boot/efi was on a disk
-    missing from the backup (only one disk's ESP is in fstab: a RAID's other
-    disks hold copies nothing mounts, which the backup has under /run/bko-esp,
-    D9).  The first such copy takes the UUID fstab names, so the restored
-    system finds its /boot/efi and the boot stage has an ESP to install GRUB
-    on (the user's decision, 2026-12-14).  The fstab line's resolves_to stays
-    as it is, null: load then mounts the copy there only in the boot stage,
-    after the restore was compared with the backup, whose /boot/efi is empty
-    (holt/src/load/espdir.rs).  Returns the line to print, or None when
-    nothing is to be done: BIOS, or fstab's ESP is in the layout."""
+    missing from the backup (a RAID's fstab often names only one disk's ESP:
+    the others hold copies nothing mounts, which the backup has under
+    /run/bko-esp, D9).  One such copy takes the UUID fstab names, so the
+    restored system finds its /boot/efi and the boot stage has an ESP to
+    install GRUB on (the user's decision, 2026-12-14): the first on a disk of
+    MEMBERS (those with a member of a degraded array or pool) with the
+    system's own loader in it, else with either; never one with neither,
+    another system's perhaps.  The fstab line's resolves_to stays as it is,
+    null: load then mounts the copy there only in the boot stage, after the
+    restore was compared with the backup, whose /boot/efi is empty
+    (holt/src/load/espdir.rs).
+
+    Returns the line to print, or None when nothing is to be said (BIOS, or
+    an ESP of a /boot/efi line is in the layout):
+      esp PARTITION DISK UUID    that copy
+      otheresp SPEC STOPS DIR    nothing is changed: the boot loader's ESP is
+                                 the one fstab mounts at DIR
+      noesp SPEC STOPS WHY       nothing is changed: no copy can take it
+    SPEC is the line's; STOPS, yes when a boot waits for it (no nofail)."""
     boot = d.get("boot") or {}
     if "uefi" not in ((boot.get("loader") or {}).get("firmware"), (d.get("firmware") or {}).get("mode")):
         return None
-    e = next((e for e in storage(d).get("fstab") or []
-              if str(e.get("file") or "").rstrip("/") == "/boot/efi" and e.get("type") == "vfat"), None)
-    if e is None or e.get("resolves_to"):
+    fstab = storage(d).get("fstab") or []
+    lines = [e for e in fstab if str(e.get("file") or "").rstrip("/") == "/boot/efi" and e.get("type") in ("vfat", "auto")]
+    have = content_uuids(d)
+    if not lines or any(e.get("resolves_to") or str(fstab_uuid(e.get("spec"))).lower() in have for e in lines):
         return None
-    u = fstab_uuid(e.get("spec"))
-    if u and u.lower() in content_uuids(d):
-        return None
-    copies = {b.get("device") for b in storage(d).get("backup_sources") or []
-              if b.get("fstype") == "vfat" and str(b.get("path") or "").startswith("/run/bko-esp/")}
-    for k, p in devices(d).values():
-        c = (p or {}).get("content") or {}
-        if p is not None and p.get("name") in copies and c.get("type") == "vfat" and c.get("uuid") \
-                and u and re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u):
-            c["uuid"] = u
-            return ["esp", p.get("name"), k.get("name"), u]
-    return ["noesp", u or e.get("spec")]
+    esps = boot.get("esps") or []
+    spec = lines[0].get("spec")
+    stops = "no" if {"nofail", "noauto"} & set(str(lines[0].get("options") or "").split(",")) else "yes"
+    # The ESP load's boot stage takes without one at /boot/efi (its
+    # grub_esp): the first that isn't a copy, if fstab mounts it.
+    other = next((e for e in esps if not str(e.get("mounted_at") or "").startswith("/run/bko-esp/")), {})
+    at = other.get("mounted_at")
+    if at and any(e.get("file") == at and e.get("resolves_to") == other.get("device") for e in fstab):
+        return ["otheresp", spec, stops, at]
+    sources = {b.get("device") for b in storage(d).get("backup_sources") or []
+               if b.get("fstype") == "vfat" and str(b.get("path") or "").startswith("/run/bko-esp/")}
+    copies = [(k, p) for k, p in devices(d).values() if p is not None and p.get("name") in sources
+              and (p.get("content") or {}).get("type") == "vfat" and (p.get("content") or {}).get("uuid")]
+    if not copies:
+        return ["noesp", spec, stops, "the backup has no copy of it from another disk"]
+    osid = str((d.get("os") or {}).get("id") or "").lower()
+
+    def fits(k, p):
+        """How surely P is the system's: its loader's directory (EFI/ID;
+        openSUSE's ID is longer than its directory), a member's disk."""
+        files = next(((e.get("contents") or {}).get("files") or [] for e in esps if e.get("device") == p.get("name")), [])
+        dirs = {m.group(1) for m in (re.match(r"efi/([^/]+)/.*\.efi$", str(f.get("path") or "").lower()) for f in files) if m}
+        return any(osid == x or osid.startswith(x + "-") for x in dirs) + (k.get("name") in members)
+
+    best = max(copies, key=lambda c: fits(*c))      # the first of the best
+    if not fits(*best):
+        return ["noesp", spec, stops, "the other EFI partitions in the backup (%s) don't look like this system's"
+                % ", ".join(p.get("name") for _, p in copies)]
+    u = next((u for u in (fstab_uuid(e.get("spec")) for e in lines)
+              if u and re.fullmatch(r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}", u)), None)
+    if u is None:
+        return ["noesp", spec, stops, "its copies on the other disks can't take its place, because fstab doesn't name it by its filesystem's UUID"]
+    best[1]["content"]["uuid"] = u
+    return ["esp", best[1].get("name"), best[0].get("name"), u]
+
+
+def esp_unmounted(plan_path, target):
+    """The directories (of the restored system) that load's text plan installs
+    a boot loader on as the ESP, and mounts nothing at: that step would fail,
+    with the disks erased by then.  One line each."""
+    with open(plan_path, errors="replace") as f:
+        plan = [ln for ln in f if not ln.startswith("#")]
+    target = target.rstrip("/")
+
+    def mounted(at):
+        return any(re.search(r"(^|[\s'\"])mount\s.*\s" + re.escape(target + at) + r"/?['\"]*\s*$", ln) for ln in plan)
+
+    want = []
+    for ln in plan:
+        for at in re.findall(r"--efi-directory[= ]([^\s'\"]+)", ln):
+            want.append((at, [at]))
+        if re.search(r"\bbootctl\b.*\sinstall\b", ln):
+            want.append(("/boot/efi", ["/efi", "/boot", "/boot/efi"]))
+    for at in dict.fromkeys(w for w, any_of in want if not any(mounted(x) for x in any_of)):
+        print(one(at))
+    return 0
 
 
 def md_missing(md):
@@ -326,6 +385,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
     clones = {}          # name -> Clone
     lines, notes = [], []
     found = False
+    member_disks = set()     # the disks with a member of a degraded array or pool
 
     def new_clone(template, name=None):
         if name is None or name in taken:
@@ -369,6 +429,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
             if not missing:
                 continue
             any_missing = True
+            member_disks |= {(devices(d).get(resolves(d, kids_h[k].get("path") or k)) or ({},))[0].get("name") for k in present}
             if not present:
                 can_heal = can_degrade = False
                 continue
@@ -442,6 +503,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
         found = True
         missing = sorted(set(range(n)) - have)
         members = m.get("members") or []
+        member_disks |= {(devices(d).get(x.get("device")) or ({},))[0].get("name") for x in members}
         can_heal = level in RAID_LEVELS and bool(members)
         can_degrade = level in RAID_LEVELS and bool(members)
         tmember = None
@@ -494,7 +556,7 @@ def heal(layout_path, doc_path, healed_path, degraded_path):
         lines.append(["disk", c.name, c.disk.get("size_bytes") or 0, c.template.get("name"), "; ".join(c.what)])
     for n in notes:
         lines.append(["note", n])
-    esp = degraded_esp(degraded)
+    esp = degraded_esp(degraded, member_disks)
     if esp:
         lines.append(esp)
     with open(healed_path, "w") as f:
@@ -611,6 +673,8 @@ def main(argv):
             return keys(*args)
         if cmd == "tokens" and len(args) == 2:
             return tokens(*args)
+        if cmd == "esp-unmounted" and len(args) == 2:
+            return esp_unmounted(*args)
         if cmd == "needs-keys" and len(args) == 1:
             return needs_keys(*args)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

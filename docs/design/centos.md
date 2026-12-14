@@ -502,6 +502,39 @@ leaves three things:
 
 The installed boots also take screendumps later on (up to 450 s).
 
+### The driver's rehearsal (`BS1_KEXEC`): NOT YET RUN
+
+`BS1_KEXEC=1` has the install made by the real `backshot1`, run on the QEMU
+host, with the arguments of BackShot1All's row `bs-centos`: `bootstrap
+--kexec`, then `wait-install`. The VM restarts from the installer into the
+installed system by itself, and the checks above follow. `BS1_KEXEC=only`
+stops after the driver's part. The script's header has the whole list.
+
+```
+cd /mnt/bko-ram && WEAR_TAG=centos:kexec ~/backotter-work/cmp-run.sh --reserve 6 12 \
+  env BS1_KEXEC=1 DISK_DIR=/bkoscratch/centos-wt/kexec \
+  ~/backotter-work/centos-wt/testvm/realworld/centos-bootstrap-qemu.sh <rescue test img> \
+  /bkoscratch/rebuild-inputs/centos10/CentOS-Stream-10-20261207.0-x86_64-dvd1.iso /mnt/bko-ram/centos-wt/kexec
+```
+
+- **Boot order.** The stick has no bootindex, so OVMF goes by its NVRAM: the
+  stick while the disk is blank, then Anaconda's entry. A BootNext naming the
+  stick is planted first; `bootstrap --kexec` must delete it.
+- **When the passphrase is typed:** after QEMU's `RESET` event, the
+  installer's restart. A kexec gives none.
+- **The other ending.** Then the stick is booted first, on a copy of the
+  NVRAM: `wait-install` must say that the installer passed, but that the
+  machine is on its stick again.
+- **No other machine can be reached:** the driver has its own state, locks
+  and keys in `WORK_DIR/driver`, and its ssh refuses every address but the
+  VM's forwarded port.
+- **No `--installer-sshd`**, as on a real machine. A stuck installer leaves
+  `anaconda-rescue.log` and the screendumps.
+- **What it can't show:** g3's stick switch (`STICK_SWITCH`), a firmware
+  that prefers the stick, the search for the machine by name or MAC
+  (`BS1_HOST` is set), the copy of the ISO from a farm host, and `bs1-all`
+  itself.
+
 ### First rehearsal (2026-12-12, copland, from fb95b14b)
 
 - **Boot 1 (rescue) passed.** Every check held. The ISO's `.treeinfo` read

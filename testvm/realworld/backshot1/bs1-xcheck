@@ -340,7 +340,7 @@ def check_boot(r):
     rc, out, err = run(["bash", os.path.join(HERE, "bs1-verify"), "--boot", r.name], 3600)
     text = (out + err).strip().splitlines()
     if rc == 2 and any("--boot is for" in ln for ln in text):
-        raise NA("not an ostree, ABRoot, SteamOS or sysupdate system")
+        raise NA("not an ostree, ABRoot, SteamOS, sysupdate or deepin system")
     if rc != 0:
         raise Fail(f"bs1-verify --boot exited {rc}: {one_line(text[-1] if text else '')}")
     return one_line(text[-1] if text else "bs1-verify --boot passed")

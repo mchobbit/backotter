@@ -112,7 +112,7 @@ SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--dry-run]" >&2; exit 1; }
@@ -290,15 +290,58 @@ os_release_name() {
             [[ $t == /* ]] && p=$1$t
         fi
         [[ -f $p ]] || continue
-        sed -n 's/^PRETTY_NAME=//p' "$p" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+        pretty_name "$p"
         return 0
     done
     return 1
 }
 
+# pretty_name FILE: the PRETTY_NAME of this os-release.
+pretty_name() {
+    sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+}
+
+# deepin_name PARTITION: PRETTY_NAME of the deepin 25 whose root, PARTITION,
+# is mounted at PROBE.  Its os-release is in the layers of /usr and /etc
+# (docs/design/deepin.md), most of them on the filesystem its fstab names for
+# /persistent: that one is mounted there, read-only, for the look.  It is
+# looked for on the same disk only (a copy of this deepin on another disk has
+# the same UUIDs), and left alone when it is mounted already.  It goes through
+# a loop device, which is read-only itself: ro,noload alone doesn't keep ext4
+# from its orphan cleanup or from noting an error in the superblock.  False
+# when anything on the way is missing or damaged.
+deepin_name() {
+    local SRC=$PROBE SRC_VIEW='' at=$PROBE/persistent f uuid disk p fs dev='' name=''
+    f=$(in_src /etc/fstab)
+    [[ -n $f ]] || return 1
+    uuid=$(awk '$1 !~ /^#/ && $2 == "/persistent" { print $1; exit }' "$f" | tr -d "\"'")
+    case $uuid in
+        UUID=?*) uuid=${uuid#UUID=} ;;
+        /dev/disk/by-uuid/?*) uuid=${uuid#/dev/disk/by-uuid/} ;;
+        *) return 1 ;;
+    esac
+    disk=$(lsblk -no PKNAME "$1" 2>/dev/null | head -n 1)
+    [[ -n $disk ]] || return 1
+    while read -r p _; do
+        [[ $(blkid -p -s UUID -o value "$p" 2>/dev/null) == "$uuid" ]] && { dev=$p; break; }
+    done < <(parts_of "$disk")
+    [[ -n $dev && $dev != "$1" ]] || return 1
+    fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null)
+    case $fs in ext2 | ext3 | ext4 | xfs) ;; *) return 1 ;; esac
+    ! findmnt -rn -S "$dev" >/dev/null || return 1
+    mount -t "$fs" -o "$(ro_opts "$fs"),loop,nodev,nosuid,noexec" "$dev" "$at" || return 1
+    if SRC_VIEW=$(deepin_view); then
+        f=$(in_src /etc/os-release /usr/lib/os-release)
+        [[ -z $f ]] || name=$(pretty_name "$f")
+    fi
+    umount "$at" || umount -l "$at"
+    [[ -n $name ]] && echo "$name"
+}
+
 # os_of PARTITION: the OS on it, if it is a root filesystem that can be
 # mounted read-only without replaying a journal (ro_opts; docs/design/
-# ro-boot.md).  A partition mounted already is left alone.
+# ro-boot.md).  A partition mounted already is left alone.  A deepin 25 is
+# named even when its layers can't be read: the disk is about to be erased.
 os_of() {
     local fs o name= r
     fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
@@ -312,6 +355,9 @@ os_of() {
     for r in "$PROBE" "$PROBE/@"; do
         name=$(os_release_name "$r") && [[ -n $name ]] && break
     done
+    if [[ -z $name ]] && deepin_root "$PROBE"; then
+        name=$(deepin_name "$1" 2>>"$LOG") || name="deepin (version unreadable)"
+    fi
     umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
     [[ -n $name ]] && echo "$name"
 }
@@ -785,6 +831,18 @@ token_words() {
     fi
 }
 
+# kept_refusal PLAN: whether the only thing load's refused text plan has
+# against it is that assemble would clear containers whose LUKS2 headers the
+# backup kept, over a restore from earlier in this boot, finished or not
+# (holt/src/load/keptwipe.rs, whose words these are).  Every problem counted
+# in its "# Problems (N)" has to be that one.
+kept_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, ": assemble would clear the LUKS containers whose headers the backup kept, ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -792,13 +850,17 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot: it starts over from the partition stage.
+    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
+    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # load skips what it finds done (the partitions by its record of them,
+    # file systems that are there), makes closed containers anew and copies
+    # everything again.
     if [[ $ERASING == yes && $RESULT != PASS ]] && findmnt -rn "$TGT" >/dev/null; then
         say "unmounting the restored tree, so that the restore can be run again"
         run "${LOAD[@]}" --only close --commit
         ! findmnt -rn "$TGT" >/dev/null || run umount --recursive "$TGT"
     fi
-    findmnt -rn "$PROBE" >/dev/null && umount "$PROBE"
+    findmnt -rn "$PROBE" >/dev/null && umount --recursive "$PROBE"     # deepin_name mounts inside it
     if [[ -d $WORK ]]; then
         lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,MOUNTPOINT,MODEL,SERIAL >"$WORK/lsblk-end.txt" 2>&1
         dmesg -T >"$WORK/dmesg.txt" 2>&1
@@ -1377,6 +1439,24 @@ say "\$ ${LOAD[*]}"
 rc=$?
 cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
+PLANS=("$WORK/plan.txt")
+# A restore from earlier in this boot is on the disks, and load won't clear
+# its containers, whose LUKS2 headers the backup kept, unless the partition
+# stage wipes the disks first: planned so here (no --commit: nothing is
+# written), and run so only after ERASE.  This plan has load's other checks
+# too, so nothing else is passed over.
+if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+    say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
+    say "\$ ${LOAD[*]} --only partition"
+    "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
+    rc=$?
+    cat "$WORK/plan-erase.txt" >>"$LOG"
+    say "  exit $rc (the erase's plan: plan-erase.txt)"
+    [[ $rc -eq 0 ]] ||
+        die "bko-holt load's plan to erase the earlier restore refuses (exit $rc): $(grep '^bko-holt load: ' "$WORK/plan-erase.txt" | head -n 5 | paste -sd ' ' | grep . || echo see plan-erase.txt); nothing was changed"
+    PLANS+=("$WORK/plan-erase.txt")
+    REDO=yes
+fi
 if [[ $rc -ne 0 ]]; then
     why=$(sed -n 's/^#   - //p' "$WORK/plan.txt" | head -n 5 | paste -sd ';' | sed 's/;/; /g')
     [[ -n $why ]] || why=$(grep -v '^#' "$WORK/plan.txt" | grep . | tail -n 2 | paste -sd ' ')
@@ -1389,13 +1469,13 @@ while read -r n type; do
 done < <(lsblk -dnro NAME,TYPE)
 for d in "${others[@]}"; do
     if [[ $ONLY_DISK == no ]]; then
-        ! grep -qE "/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" "$WORK/plan.txt" ||
+        ! grep -qE "/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" "${PLANS[@]}" ||
             die "the plan touches /dev/$d, which must be left alone; nothing was changed"
     else
         # A disk, or a partition of it, that the plan maps to ("# ... ->
         # /dev/X") or a command names; not the plan's other comments, which
         # under --only-disk list the disks it leaves alone (bko-realworld-1a).
-        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$WORK/plan.txt" ||
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "${PLANS[@]}" ||
             die "the plan touches /dev/$d, which must be left alone; nothing was changed"
     fi
 done
@@ -1422,6 +1502,7 @@ STEP="waiting for confirmation"
     done
     echo
     echo "THESE DISKS WILL BE ERASED, and the backup restored onto them:"
+    [[ $REDO == no ]] || echo "(A restore from earlier in this boot, finished or not, is on them.  It is erased too, and the restore starts over.)"
     for t in "${TARGETS[@]}"; do
         echo
         echo "/dev/$t: $(lsblk -dno MODEL "/dev/$t" | sed 's/ *$//' | grep . || echo no model), $(lsblk -dno SIZE "/dev/$t" | tr -d ' '), serial $(lsblk -dno SERIAL "/dev/$t" | tr -d ' ' | grep . || echo none)"
@@ -1465,13 +1546,16 @@ confirm_word "Everything on the disks above will be erased.  Type ERASE to go on
 # From the first write on, nothing may stop it half-way but a failure: a
 # half-restored disk won't boot.  Ignored, the signals are ignored by load and
 # the archiver too; a power cut still leaves the disks unbootable, and the
-# restore run again starts over from the partition stage.
+# restore run again, in a new boot, starts over from the partition stage.
 trap '' INT HUP PIPE
 trap 'die "stopped (SIGTERM) during: $STEP"' TERM
 ERASING=yes
 say "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."
 
 step "erasing the disks and restoring the backup"
+if [[ $REDO == yes ]]; then
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+fi
 run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites

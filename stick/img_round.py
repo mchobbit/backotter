@@ -24,7 +24,9 @@ platform's action, deals the build units and writes RUN/plan.json.
    gets nothing.  And bko-rescue goes with bko-holt (docs/design/rescue-tui.md, "The set and the
    images", RT9: rescue_check): for each platform the plan builds, the reference's holt-bin/P/COMMIT
    must be its rescue-bin/P/COMMIT or an ancestor of it (`git merge-base --is-ancestor` in this
-   repository), or the plan is refused; a bko-rescue without a bko-holt is refused; a bko-holt
+   repository), and have each bko-holt commit of RESCUE_HOLT_FLOORS (the flags and api features
+   bko-rescue passes or asks for: --only-disk, --wipe-secret, --ssh-key, their features) that
+   rescue-bin's has, or the plan is refused; a bko-rescue without a bko-holt is refused; a bko-holt
    without a bko-rescue is a warning (bko-rescue is optional until RT13).
 3. Plan.  Per platform, the newest current image that passed its proof (C4: a valid,
    committed ImgTest2 PASS of its test image's SHA-256 in the Mac's ledger whose +img panel
@@ -438,9 +440,42 @@ def is_ancestor(a, b, repo=REPO):
     return (r.stderr.strip().splitlines() or [f"git merge-base exited {r.returncode}"])[-1][:200]
 
 
+# bko-holt's commits whose flags or api features a bko-rescue from then on may pass or need, newest
+# first (holt-json.md's open question 50): each an ancestor of the one before it.  A bko-rescue whose
+# commit has one needs a bko-holt whose commit has it too: an older one refuses the flag as an unknown
+# argument, and from dd49f613 bko-rescue itself refuses at Start (no only_disk, or no wipe_secret in a
+# run that may write) or at Repository (an sftp address without ssh_key), so the image restores nothing
+# or nothing from an sftp server.  That holt-bin is rescue-bin's ancestor says nothing of it.
+RESCUE_HOLT_FLOORS = (
+    ("dd49f613", "the api features only_disk, wipe_secret and ssh_key, which bko-rescue asks for"),
+    ("b45ce8d2", "--ssh-key, for an sftp repository"),
+    ("e6ad44ee", "load's --wipe-secret"),
+    ("3997e3e5", "load's --only-disk"),
+)
+
+
+def floor_check(hc, rc, ancestor=is_ancestor):
+    """Why holt-bin's commit HC can't go with rescue-bin's RC by RESCUE_HOLT_FLOORS, or None: the
+    newest floor RC has must be HC's too (it then has the older ones).  A floor git can't place under
+    RC (one this repository doesn't have, a branch not merged yet) isn't RC's: RC itself is known, since
+    HC was found to be its ancestor first."""
+    for f, what in RESCUE_HOLT_FLOORS:
+        if ancestor(f, rc) is not True:
+            continue
+        h = ancestor(f, hc)
+        if h is True:
+            return None
+        if h is False:
+            return (f"holt-bin's commit {hc[:7]} predates {f} ({what}), which rescue-bin's {rc[:7]} relies on: "
+                    f"refresh holt-bin to a commit at or after {f} (stick/img-refresh-holt.sh)")
+        return f"can't tell whether {f} is an ancestor of {hc[:7]}: {h} (fetch both into {REPO})"
+    return None
+
+
 def rescue_check(commits, plats, ancestor=is_ancestor):
     """docs/design/rescue-tui.md, "The set and the images" (RT9): for each of PLATS, the reference's
-    holt-bin/P/COMMIT must be its rescue-bin/P/COMMIT or an ancestor of it.  COMMITS is the facts'
+    holt-bin/P/COMMIT must be its rescue-bin/P/COMMIT or an ancestor of it, and have each of
+    RESCUE_HOLT_FLOORS rescue-bin's has (floor_check).  COMMITS is the facts'
     commits ({P: {holt, holt_bin, rescue, rescue_bin}}; None from a stick/ that gives none).  A
     bko-rescue without a bko-holt refuses; a bko-holt without a bko-rescue is a warning until RT13.
     Returns ({P: why refused}, [warnings])."""
@@ -471,6 +506,10 @@ def rescue_check(commits, plats, ancestor=is_ancestor):
                           f"refresh rescue-bin from a commit at or after {hc[:7]} (stick/img-refresh-rescue.sh)")
             elif a is not True:
                 bad[p] = f"can't tell whether {hc[:7]} is an ancestor of {rc[:7]}: {a} (fetch both into {REPO})"
+            else:
+                why = floor_check(hc, rc, ancestor)
+                if why:
+                    bad[p] = why
     if missing:
         warn.append(f"no bko-rescue in rescue-bin for {', '.join(missing)}: their images go without it "
                     "(optional until RT13)")

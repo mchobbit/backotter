@@ -184,6 +184,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// those two partitions (`crate::easyos`), restored as they were with
 /// Limine's MBR code and stage 2 in the gap, nothing regenerated
 /// (docs/design/easyos.md).
+/// deepin 25 (its immutable system: ostree checkouts and overlay layers on
+/// `/` and `/persistent`) is the four filesystems as they are on disk
+/// (`crate::deepin`), restored with nothing regenerated and no chroot, and
+/// its NVRAM entry made again (docs/design/deepin.md).
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
@@ -415,6 +419,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // DISTRO_NAME_NORMAL='EasyOS' live, by its working directory offline,
     // and only 7.5.x by its own check (docs/design/easyos.md).
     ("easyos", "7", "EasyOS 7.5"),
+    // deepin 25's immutable system (ID=deepin, VERSION_ID="25", no
+    // ID_LIKE): ostree checkouts and overlays across two filesystems, inside
+    // LUKS2 and LVM or not, its own deployments and GRUB entries, restored
+    // verbatim by a boot stage of its own (crate::deepin, load/deepin.rs,
+    // docs/design/deepin.md).  Any other deepin 25 is refused by dump for
+    // want of those files; 23, not ostree-based, isn't claimed.
+    ("deepin", "25", "deepin 25"),
 ];
 
 /// The `VERSION_ID` majors Slackware -current's os-release has carried
@@ -727,6 +738,7 @@ pub(crate) mod tests {
         assert!(supported("tinyhat", "1"));
         assert!(supported("puppy", "2606"));
         assert!(supported("easyos", "7.5"));
+        assert!(supported("deepin", "25"));
         for t in [
             "ID=devuan\nVERSION_ID=6\n",
             "ID=pop\nVERSION_ID=\"24.04\"\n",
@@ -828,6 +840,28 @@ pub(crate) mod tests {
         assert!(
             check_supported(Some(&parse("ID=\"chimera-ish\"\nID_LIKE=\"chimera\"\n"))).is_err()
         );
+    }
+
+    /// deepin 25's os-release as its installer leaves it
+    /// (docs/design/deepin.md).
+    pub(crate) const DEEPIN: &str = "PRETTY_NAME=\"Deepin 25\"\nNAME=\"Deepin\"\nVERSION_CODENAME=crimson\nID=deepin\nHOME_URL=\"https://www.deepin.org/\"\nBUG_REPORT_URL=\"https://bbs.deepin.org\"\nVERSION_ID=\"25\"\nVERSION=\"25\"\n";
+
+    #[test]
+    fn deepin() {
+        let o = parse(DEEPIN);
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(crate::deepin::is_deepin(Some(&o)));
+        assert!(supported_names().ends_with("or deepin 25"));
+        // By the major; not 23 (no immutable system), nor UOS or another
+        // system by its likeness.
+        assert!(check_supported(Some(&parse("ID=deepin\nVERSION_ID=\"25.1\"\n"))).is_ok());
+        for t in [
+            "ID=deepin\nVERSION_ID=\"23\"\n",
+            "ID=Deepin\nVERSION_ID=\"20.9\"\n",
+            "ID=uos\nID_LIKE=deepin\nVERSION_ID=\"25\"\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
     }
 
     /// KaOS 2026.11's os-release as its filesystem package writes it: no
@@ -1849,7 +1883,7 @@ pub(crate) mod tests {
             (Some("ubuntu-core"), Some("24"))
         );
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606 or EasyOS 7.5"));
+        assert!(supported_names().ends_with(", Sculpt OS, Ubuntu Core 24, Tiny Hat 1, Puppy Linux TrixiePup64 Wayland 2606, EasyOS 7.5 or deepin 25"));
         // UC20 and UC22 keep their FDE keys otherwise; UC26 isn't tested.
         for v in ["20", "22", "26"] {
             let e = check_supported(Some(&parse(

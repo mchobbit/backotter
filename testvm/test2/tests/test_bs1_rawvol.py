@@ -631,7 +631,7 @@ class Backup(unittest.TestCase):
 
     def test_wiring(self):
         t = self.T
-        self.assertIn("trap 'rawvol_unstage; rawpart_unstage; drop_tree' EXIT", t)
+        self.assertIn("rawvol_unstage; rawpart_unstage; drop_tree' EXIT", t)
         # The mount point before the manifest (the restore brings it back); the repository's init
         # after it, then the stream into it, before the tree's backup; unstaged after that, then
         # the snapshots merged, before the read-back.

@@ -4,6 +4,8 @@
 
 #![allow(clippy::many_single_char_names)]
 
+mod deepin;
+
 use super::host::{Host, Out};
 use super::open::Opts;
 use super::parse::LSBLK_COLUMNS;

@@ -24,7 +24,9 @@
 //! repository (luks-headers, snapshot-layout, a load with `--repo`) passes
 //! the session's copy of the key given on Log in as `--ssh-key FILE`
 //! (holt-json.md's open question 49): bko-holt gives it to rustic-bko as
-//! opendal's key, as repo.rs does for bko-rescue's own runs.
+//! opendal's key, as repo.rs does for bko-rescue's own runs.  `needs`
+//! names the api features a command line needs (holt-json.md's open
+//! question 50): `App::holt_cmd` never runs one the bko-holt here lacks.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -297,6 +299,39 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
     }
 }
 
+/// The api features (mod.rs's `*_FEATURE` and `*_FEATURES`, by name) the
+/// arguments `argv` makes of CMD need, beyond what every bko-holt that
+/// passes `api` takes: a bko-holt without one refuses the flag as an
+/// unknown argument (holt-json.md's open question 50).  `--accept-empty`
+/// and `--only open` are left out: they are passed only for bko-holt's own
+/// `lv_unread` problem and status's `resume.stages`, which a bko-holt
+/// without them never writes.
+pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    match cmd {
+        HoltCmd::LuksHeaders { ssh_key: Some(_), .. } | HoltCmd::SnapshotLayout { ssh_key: Some(_), .. } => v.push("ssh_key"),
+        HoltCmd::Load(l) => {
+            if l.ssh_key.is_some() {
+                v.push("ssh_key");
+            }
+            if !l.only_disk.is_empty() {
+                v.push("only_disk");
+            }
+            if !l.fit.is_empty() {
+                v.push("fit_per_disk");
+            }
+            if l.fit.iter().any(|(_, f)| *f == Fit::FillLv) {
+                v.push("fit_fill_lv");
+            }
+            if l.commit && !dry_run && !l.wipe_secrets.is_empty() {
+                v.push("wipe_secret");
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
 /// What bko-holt's small environment adds: lock 2 in a dry run.
 pub fn env(dry_run: bool) -> Vec<(String, String)> {
     if dry_run {
@@ -411,6 +446,36 @@ mod tests {
                 "ab".repeat(32)
             )
         );
+    }
+
+    /// Each flag an older bko-holt refuses is named by the feature that
+    /// says a bko-holt takes it, and only when passed (open question 50).
+    #[test]
+    fn needs_names_each_later_flag() {
+        let all = loads();
+        // Every stage's full load: --ssh-key, --only-disk, --fit, and
+        // --wipe-secret only where it is passed (committing, not dry).
+        let mut l = all[2].clone();
+        l.wipe_secrets.push("/run/bko-rescue/s-1-0/password".into());
+        assert_eq!(needs(&HoltCmd::Load(&l), false), ["ssh_key", "only_disk", "fit_per_disk", "wipe_secret"]);
+        assert_eq!(needs(&HoltCmd::Load(&l), true), ["ssh_key", "only_disk", "fit_per_disk"], "a dry run passes no --wipe-secret");
+        for dry in [false, true] {
+            let words = argv(&HoltCmd::Load(&l), dry).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>();
+            assert_eq!(words.contains(&"--wipe-secret".to_string()), needs(&HoltCmd::Load(&l), dry).contains(&"wipe_secret"));
+        }
+        l.fit.push(("sdc".into(), Fit::FillLv));
+        assert!(needs(&HoltCmd::Load(&l), true).contains(&"fit_fill_lv"));
+        // Disks' plans: none of them.
+        let mut d = Load::new(Path::new("/r/layout.json"), Stage::Plan);
+        d.repo = Some("/srv/r".into());
+        d.map.push(("sda".into(), "nvme0n1".into()));
+        assert!(needs(&HoltCmd::Load(&d), false).is_empty());
+        let p = Path::new("/r/o");
+        for (key, want) in [(Some(p), vec!["ssh_key"]), (None, vec![])] {
+            assert_eq!(needs(&HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas/bko", password_file: p, ssh_key: key, snapshot: None }, false), want);
+            assert_eq!(needs(&HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas/bko", password_file: p, ssh_key: key, snapshot: "1a2b3c4d", install_id: None }, false), want);
+        }
+        assert!(needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty());
     }
 
     #[test]

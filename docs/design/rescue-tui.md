@@ -799,7 +799,10 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   carries, the round reads `holt-bin/PLATFORM/COMMIT` and
   `rescue-bin/PLATFORM/COMMIT`, and refuses unless holt-bin's is
   rescue-bin's or an ancestor of it (`git merge-base --is-ancestor HOLT
-  RESCUE` in the repository).  A platform with bko-holt and no
+  RESCUE` in the repository), and has each of `img_round.py`'s
+  `RESCUE_HOLT_FLOORS` that rescue-bin's has (the bko-holt commits of
+  the flags and api features bko-rescue passes or asks for:
+  holt-json.md's open question 50).  A platform with bko-holt and no
   bko-rescue passes until RT13 (bko-rescue is optional until then, and
   its own warning says it is missing); from RT13 it refuses, as any
   missing binary does.  A platform with bko-rescue and no bko-holt

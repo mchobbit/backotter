@@ -10,7 +10,9 @@
 # touches only that disk.  Leaves BootNext on the restored system; the caller
 # reboots.  RUN can be restored any number of times: each attempt logs to its own
 # runs/RUN/restores/STAMP/, where RESTORED marks success (STAMP-plan for a
-# --plan-only).
+# --plan-only).  In one boot of the stick too, once nothing of the internal
+# disk is mounted or open any more: an attempt that failed with its tree
+# mounted leaves it so, and the preflight stops at that.
 #
 # On Linux any disk besides the internal disk, the drive and the stick is a
 # bystander (a made-up block device such as the stick's zram0 is no disk:
@@ -42,7 +44,9 @@
 # bystanders, --only-disk.  It refuses, before anything is erased, unless
 # load's plan says the partition stage will run (its --json plan's
 # will_erase for the internal disk, plan.json: the text plan lists every
-# stage whether it runs or not), and fails after the commit if load skipped
+# stage whether it runs or not; over a restore from earlier in this boot
+# whose LUKS2 headers the backup kept, load --only partition runs by itself
+# first, and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
 # the partition, format or restore stage ("# ---- STAGE: done already").
 # The attempt's load-wipes file marks such a restore.
 
@@ -134,6 +138,19 @@ load_wiped() {
     else
         echo no
     fi
+}
+
+# kept_refusal PLAN: whether the only thing load's refused text plan has
+# against it is that assemble would clear containers whose LUKS2 headers the
+# backup kept, over a restore from earlier in this boot, finished or not
+# (holt/src/load/keptwipe.rs, whose words these are; bko-stick-restore's
+# kept_refusal).  Every problem counted in its "# Problems (N)" has to be
+# that one.
+kept_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, ": assemble would clear the LUKS containers whose headers the backup kept, ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
 finish() {
@@ -393,10 +410,23 @@ LOADED=yes
 "${LOAD[@]}" >"$ATTEMPT/plan.txt" 2>&1
 rc=$?
 tee -a "$LOG" <"$ATTEMPT/plan.txt"
+PLANS=("$ATTEMPT/plan.txt") REDO=no
+# A restore from earlier in this boot is on the disk, and load won't clear
+# its containers, whose LUKS2 headers the backup kept, unless the partition
+# stage wipes the disk first: planned so here (no --commit: nothing is
+# written), and run so only after the wipe below, which --erase-serial asked
+# for.  This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && kept_refusal "$ATTEMPT/plan.txt"; then
+    say "a restore from earlier in this boot, finished or not, is on $disk: load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems above are only that)"
+    "${LOAD[@]}" --only partition >"$ATTEMPT/plan-erase.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$ATTEMPT/plan-erase.txt"
+    PLANS+=("$ATTEMPT/plan-erase.txt") REDO=yes
+fi
 [[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
 if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
     for d in "$drive" ${stick:+"$stick"}; do
-        ! grep -qE "/dev/$d([^a-z0-9]|$)" "$ATTEMPT/plan.txt" || die "the plan touches /dev/$d; nothing has been erased"
+        ! grep -qE "/dev/$d([^a-z0-9]|$)" "${PLANS[@]}" || die "the plan touches /dev/$d; nothing has been erased"
     done
 else
     # Linux with load --only-disk: a disk, or a partition of it, that the
@@ -404,11 +434,24 @@ else
     # Not the plan's other comments: under --only-disk its notes list the
     # disks it leaves alone, the drive and the stick among them.
     for d in "$drive" ${stick:+"$stick"} $bystanders; do
-        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "${PLANS[@]}" ||
             die "the plan touches /dev/$d; nothing has been erased"
     done
 fi
-if [[ $LOAD_WIPES == yes ]]; then
+# has_partition FILE: whether load's text plan or dry run FILE has a command in
+# its partition stage.
+has_partition() {
+    awk '/^# ---- partition ----$/ { p = 1; next } /^# ---- / { p = 0 } p && !/^#/ && NF { f = 1 } END { exit !f }' "$1"
+}
+if [[ $LOAD_WIPES == yes && $REDO == yes ]]; then
+    # Over this boot's earlier restore (REDO) load is told --only partition
+    # first, which runs that stage whatever its records say, and its dry run
+    # (plan-erase.txt) lists just what runs: no will_erase to ask for.
+    # load --json's plan is the whole one, which the kept headers refuse.
+    has_partition "$ATTEMPT/plan-erase.txt" ||
+        die "--load-wipes: load --only partition has no partition stage to run (plan-erase.txt); nothing has been erased"
+    say "--load-wipes: load --only partition wipes /dev/$disk, the restore from earlier in this boot with it"
+elif [[ $LOAD_WIPES == yes ]]; then
     # The script won't wipe, so load must: its partition stage has to run.
     # The text plan lists every stage's commands whether --through would
     # skip it or not, so load's --json plan says: will_erase, for the
@@ -437,7 +480,7 @@ if [[ $LOAD_WIPES == yes ]]; then
     rc=$?
     rm -rf -- "$priv"
     [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
-    awk '/^# ---- partition ----$/ { p = 1; next } /^# ---- / { p = 0 } p && !/^#/ && NF { f = 1 } END { exit !f }' "$ATTEMPT/plan.txt" ||
+    has_partition "$ATTEMPT/plan.txt" ||
         die "--load-wipes: the plan has no partition stage to run (plan.txt); nothing has been erased"
     why=$(python3 -c "$LOAD_WIPES_PY" "$ATTEMPT/plan.json" "$disk" 2>&1) ||
         die "--load-wipes: $why (plan.json); nothing has been erased"
@@ -445,6 +488,7 @@ if [[ $LOAD_WIPES == yes ]]; then
 fi
 if [[ $PLAN_ONLY == yes ]]; then
     say "plan only: nothing has been erased"
+    [[ $REDO == no ]] || say "the restore from earlier in this boot is still on $disk; a restore without --plan-only erases it first"
     exit 0
 fi
 
@@ -522,6 +566,7 @@ must udevadm settle
 fi
 
 step "repartitioning, reformatting and restoring"
+if [[ $REDO == yes ]]; then must "${LOAD[@]}" --only partition --commit; fi
 log_at=$(wc -l <"$LOG")
 must "${LOAD[@]}" --through restore --commit
 if [[ $LOAD_WIPES == yes ]]; then
@@ -530,7 +575,14 @@ if [[ $LOAD_WIPES == yes ]]; then
     # the old disk's table, filesystems or files in place.  Once partition
     # runs under --erase no later stage is skipped as done, so these are a
     # second guard; partition can't be "nothing to do" with --erase.
-    skipped=$(tail -n +$((log_at + 1)) "$LOG" | grep -E '^# ---- (partition: (done|nothing to do)|format: done|restore: done) already' | tr '\n' ' ')
+    # (REDO: the partition stage ran by itself, just above, so done is right
+    # for it here, once load's log shows the disk zeroed.)
+    redone='partition: (done|nothing to do)|'
+    if [[ $REDO == yes ]]; then
+        [[ $WIPED == yes ]] || die "--load-wipes: bko-holt load --only partition ran, but its log doesn't show /dev/$disk zeroed"
+        redone=
+    fi
+    skipped=$(tail -n +$((log_at + 1)) "$LOG" | grep -E "^# ---- (${redone}format: done|restore: done) already" | tr '\n' ' ')
     [[ -z $skipped ]] || die "--load-wipes: bko-holt load skipped what it had to redo: $skipped"
 fi
 

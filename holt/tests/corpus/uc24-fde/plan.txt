@@ -50,9 +50,19 @@ EOF
 udevadm settle
 
 # ---- assemble ----
+# the containers whose header is kept: all of them closed, and emptied by the partition stage, before any is cleared
+sh -c 'for d in /dev/sdq5 /dev/sdq4; do [ -e "$d" ] || continue; b=$(basename "$(readlink -f "$d")"); for h in /sys/class/block/"$b"/holders/*; do [ ! -e "$h" ] || { echo "$d is open (${h##*/}): no container was cleared" >&2; exit 1; }; done; [ -e /run/bko-holt/emptied ] || [ "$(dd if="$d" bs=4 count=1 2>/dev/null | tr -d '\''\0'\'')" != LUKS ] || { echo "$d has a LUKS header, and /run/bko-holt/emptied isn'\''t there to say that nothing was restored into it: no container was cleared" >&2; exit 1; }; done'
+# /dev/sdq5: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)
+wipefs --all /dev/sdq5
+# vda5: its data segment's first 8 MiB and last 1 MiB
+sh -c 'd=/dev/sdq5; o=14336; n=$(blockdev --getsz "$d") || exit; e=$n; [ "$o" -lt "$e" ] && [ "$e" -le "$n" ] || { echo "$d has $n sectors: the data segment ($o to $e) isn'\''t in it" >&2; exit 1; }; h=$((o + 16384)); [ "$h" -le "$e" ] || h=$e; t=$((e - 2048)); [ "$t" -ge "$h" ] || t=$h; z() { [ "$1" -ge "$2" ] || dd if=/dev/zero of="$d" bs=512 seek="$1" count=$(($2 - $1)) conv=notrunc,fsync; }; z "$o" "$h" && z "$t" "$e"'
 # LUKS2 on /dev/sdq5: the source's header (ubuntu-data-enc), kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey
 cryptsetup luksHeaderRestore --batch-mode /dev/sdq5 --header-backup-file /srv/bko-luks-headers/luks2-header-bc000000-0000-4000-8000-00000000000c.img
 cryptsetup open --key-file=/srv/bko-keys/ubuntu-data-enc /dev/sdq5 ubuntu-data-bc000000-0000-4000-8000-000000000002
+# /dev/sdq4: what the source's volume key would bring back of its old contents, cleared before its header is there (wipefs first: it refuses a container still open)
+wipefs --all /dev/sdq4
+# vda4: its data segment's first 8 MiB and last 1 MiB
+sh -c 'd=/dev/sdq4; o=14336; n=$(blockdev --getsz "$d") || exit; e=$n; [ "$o" -lt "$e" ] && [ "$e" -le "$n" ] || { echo "$d has $n sectors: the data segment ($o to $e) isn'\''t in it" >&2; exit 1; }; h=$((o + 16384)); [ "$h" -le "$e" ] || h=$e; t=$((e - 2048)); [ "$t" -ge "$h" ] || t=$h; z() { [ "$1" -ge "$2" ] || dd if=/dev/zero of="$d" bs=512 seek="$1" count=$(($2 - $1)) conv=notrunc,fsync; }; z "$o" "$h" && z "$t" "$e"'
 # LUKS2 on /dev/sdq4: the source's header (ubuntu-save-enc), kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey
 cryptsetup luksHeaderRestore --batch-mode /dev/sdq4 --header-backup-file /srv/bko-luks-headers/luks2-header-bc000000-0000-4000-8000-00000000000a.img
 cryptsetup open --key-file=/srv/bko-keys/ubuntu-save-enc /dev/sdq4 ubuntu-save-bc000000-0000-4000-8000-000000000001

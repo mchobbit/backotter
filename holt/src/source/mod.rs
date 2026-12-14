@@ -22,6 +22,7 @@ pub mod parse;
 pub mod state;
 #[cfg(test)]
 mod tests;
+pub mod view;
 
 use crate::json::{Obj, Value};
 use crate::load::jsonout::{self, ErrorCode as E};
@@ -114,6 +115,23 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
         etc_upper,
     )
     .map(|s| crate::sys::SourceChroot { tree_esps, ..s })
+}
+
+/// What the installed system mounts over its own root (`state::View`: deepin
+/// 25's layers), mounted for this process alone, which runs in the source
+/// `source open` mounted (`chrooted_source` is Some): before anything of the
+/// system is read.  Nothing on every other system.
+///
+/// # Errors
+///
+/// Why it can't be mounted.
+pub fn enter_source_view() -> Result<(), String> {
+    let view = std::fs::read_to_string(STATE)
+        .ok()
+        .and_then(|t| crate::json::parse(&t).ok())
+        .map(|v| state::view_of(&v))
+        .unwrap_or_default();
+    view::enter(&view)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one

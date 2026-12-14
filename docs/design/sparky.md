@@ -1,5 +1,13 @@
 # SparkyLinux 8.4 Xfce on the A100 (BackShot1)
 
+**Gate (docs/os-branches.md) met 2026-12-14; ready to merge.** Rehearsal PASS
+2026-12-13 ("Rehearsal"); every `holt/src` change reviewed; BackShot1 PASS on
+the A100 and HoltTest PASS three times, both approved by the user 2026-12-14
+("Real run", "HoltTest"). Holt suite on the branch with `main` at its head
+merged in (ff8f5c95): 1690 passed, 0 failed. At the merge, the main machine
+drops `waiting` from the `bs-sparky` row of bs1-all's rows.json and moves the
+row up beside `bs-peppermint`.
+
 2026-12-11. `testvm/realworld/sparky-bootstrap.sh` installs SparkyLinux 8.4
 "Seven Sisters", the Xfce edition, on the A100 from the rescue stick. It lays
 the disk out the way the ISO's own installer does when a person picks "Erase
@@ -424,7 +432,8 @@ the install 620 s; bko-holt f576a883013e, the A100 run's build):
 | `spk3-typed` | load asks for the passphrase (no `--key-file`) | 0, 360 | 0 of 620, 8 ignored |
 
 Records: `chopin:/bkoscratch/holttest1d/{spk1/sparky,spk2/sparky-nonvram,spk3-typed/sparky}`.
-The comparison waits for the user's approval. A PASS doesn't show these, so
+The user approved the comparison on 2026-12-14, the key slots 1 and 2
+included. A PASS doesn't show these, so
 they were read by hand:
 
 - **GRUB's directory.** `spk1` ran `grub-install --bootloader-id=Sparky` (from
@@ -613,7 +622,8 @@ and `verify`, by hand (attended): `cycle` refuses family A.
 These are restore output that is not the source's. They are expected
 fsmeta/judge differences, the same as `docs/design/parrot.md` records for
 Parrot (on branch `os/parrot`: "The known difference, pending the user's
-decision"). They wait for the user's approval at the fsmeta/judge review.
+decision"). The user approved them with the HoltTest
+comparison (2026-12-14).
 Load is not changed for them here.
 
 - **Keyslot numbers, on a restore that asks for the passphrase** (no
@@ -633,8 +643,8 @@ Load is not changed for them here.
   in slot 1. That layout matches the source; only the iterations above
   differ. Seen so on the A100, and approved by the user with that run's
   result (2026-12-14). The path that asks for the passphrase gave slots 1 and
-  2 as described (HoltTest `spk3-typed`, 2026-12-14); that waits for the
-  user's approval.
+  2 as described (HoltTest `spk3-typed`), approved by the user
+  2026-12-14.
 
 A possible generic fix, not made: load could pin the slots. The temporary key
 would go to `--key-slot=7`, the passphrase to `--key-slot=0` and the key file
@@ -649,9 +659,8 @@ fsmeta/judge comparison.
   change expected. Check that bs1-common's distro handling takes `ID=sparky`
   (os-release `ID_LIKE` is expected to be `debian`).
 - **bko-holt: made on branch `os/sparky`** (2026-12-12, approved by the
-  user; not on `main` until merged, and still to have an fsmeta/judge
-  comparison and a whole-machine test on a HoltTest guest, since it changes
-  restore output):
+  user; not on `main` until merged; its whole-machine HoltTest and
+  fsmeta/judge comparison passed and were approved 2026-12-14):
   - `("sparky", "8", "SparkyLinux 8")` in `holt/src/osrel.rs` `SUPPORTED`,
     after Pop!_OS, so `bko-holt dump` takes `ID=sparky` at any 8.x
     (unit test `osrel::tests::sparky8`: 8.4 and 8.5 taken, 7 and 9 not,
@@ -879,7 +888,7 @@ fsmeta/judge comparison.
     note on the real dumps). It changes restore output
     for a source with no NVRAM entry and several ESP directories holding
     its loader, so it needed an fsmeta/judge comparison: HoltTest
-    `spk2`, PASS 2026-12-14, waits for the user's approval.
+    `spk2`, PASS, approved by the user 2026-12-14.
 - **testvm/janitor-rules.tsv**: done: `/mnt/bko-ram/sparky-wt` (listed only);
   DISK_DIR's NVMe image is under `/bkoscratch/*-wt`.
 - **testvm/realworld/backshot1 README and docs/design/bs1-all.md**: a row

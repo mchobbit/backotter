@@ -145,7 +145,8 @@ Read from the code, so the protocol is built on what's there.
   of them only on one branch of an `if`, and FreeBSD's msdosfs roots wrap
   it in `sh -c '"$@" 2>err ...'`.
 - `report-bug` (`bugreport.rs`): every load, plan and status included,
-  records itself in `RUN_DIR/last-load.json` (args, exit, stderr tail),
+  records itself in `RUN_DIR/last-load.json` (args, exit, stderr tail,
+  a repository URL's password `REDACTED` in both: "Secrets" 9),
   overwriting the last; report-bug redacts
   by `redact.rs`'s `Kind`s; `--no-redact`, `--stderr FILE`, `-- LOAD-ARGS`.
   `ISSUES` is `/issues/new/choose`.
@@ -993,7 +994,7 @@ Every event has `event`.  The rest:
 | `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
 | `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
-| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now), `log` | Then `end`.  Codes below. |
+| `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log` | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs` | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
 - Only SIGKILL, power loss or a write error on stdout can leave a stream
@@ -1722,7 +1723,19 @@ in the environment, in a document or in an event.  Only their paths do.
    Text mode takes one; its load.log has every such URL's password as
    `REDACTED`, in the run's arguments, the commands and their output
    (`text_repo_redacted`, ext-audit 006), so neither the log nor its copy
-   in the restored /var/log/bko-holt holds it.
+   in the restored /var/log/bko-holt holds it.  Nor does a failure's
+   message: the `failed` event's `text` and `tail`, a `warning` event's
+   `text`, text mode's failure and warning lines, luks-headers' and
+   snapshot-layout's errors, `last-load.json` (its `args` and `stderr`,
+   text mode's too) and report-bug's report, `--no-redact` or not.  Each
+   redacts before it cuts (the last 5 lines, a 400-character cause, the
+   record's last 64 KiB); where the cut comes first, as it is read (the
+   archiver's last 16 KiB of standard error for luks-headers and
+   snapshot-layout, a `--stderr` or `--attach` file's last 16 MiB), the
+   line it splits is dropped, as its rest is no URL a redaction knows;
+   every `--json` line gets the same redaction once more
+   (`jsonout::line`).  The plan text mode prints still shows `--repo` as
+   given: it is the user's own command line, to run by hand.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
     itself and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,

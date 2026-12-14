@@ -122,7 +122,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         if let Some(e) = unfed {
             return Err(format!("{}: writing its input: {e}", c.argv[0]));
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err_redacted(&out.stderr);
         Ok(if c.warns {
             err.lines()
                 .filter(|l| l.contains("warning:"))
@@ -132,7 +132,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             Vec::new()
         })
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
 }
@@ -185,6 +185,15 @@ fn term_stop(log: &mut Option<std::fs::File>, masters: crate::sftp::Masters) {
         );
         crate::sys::die_of(sig);
     }
+}
+
+/// A command's standard error ERR as its failure, its warnings and their
+/// events quote it: every repository URL's password as `REDACTED`
+/// (`plan::text_repo_redacted`: text mode takes `--repo
+/// rest:https://user:pass@host/`, and the archiver may say the URL),
+/// before any line is picked or cut (ext-audit 006).
+fn err_redacted(err: &[u8]) -> String {
+    plan::text_repo_redacted(&String::from_utf8_lossy(err)).into_owned()
 }
 
 /// ERR's last 5 lines: a failed command's `tail`.
@@ -598,7 +607,7 @@ fn run_cmd_json_out(
             Ok((true, Some(l))) => {
                 if c.archiver {
                     if let Some((text, item)) =
-                        jsonout::archiver_warning(&String::from_utf8_lossy(&l))
+                        jsonout::archiver_warning(&err_redacted(&l))
                     {
                         warnings += 1;
                         ev.emit(
@@ -659,7 +668,7 @@ fn run_cmd_json_out(
     let kept = String::from_utf8_lossy(&kept).into_owned();
     log_line(log, &kept);
     log_line(log, &String::from_utf8_lossy(&stderr));
-    let err = String::from_utf8_lossy(&stderr);
+    let err = err_redacted(&stderr);
     let tail = stderr_tail(&err);
     let facts = FailFacts {
         status: status.code(),
@@ -690,7 +699,7 @@ fn run_cmd_json_out(
         } else {
             Vec::new()
         };
-        Ok((warned, (kept, err.into_owned())))
+        Ok((warned, (kept, err)))
     } else {
         let text = failed_text(c, &prog, &status, &err, &tail);
         Err(StepFail {
@@ -4751,6 +4760,51 @@ mod tests {
             text.contains("password=<password>\n") && !text.contains("secret"),
             "{text}"
         );
+    }
+
+    /// The archiver's words as text mode's failure and warning lines quote
+    /// them: every repository URL's password `REDACTED`, in the tail and in
+    /// the `Message:` cause above it alike (ext-audit 006).
+    #[test]
+    fn text_mode_failures_redact_url_passwords() {
+        let s = Sys::host();
+        let err = "Message:\nNo repository config file found for rest:https://zelda:s3cret@nas/r.\n\nerror: at rest:https://zelda:s3cret@nas/r/config\nline a\nline b\nwarning: sftp://u:hunter2@h/r is slow\n";
+        let script = format!("printf '%s' '{err}' >&2; exit 1");
+        let e = run_cmd(&Cmd::new(&["sh", "-c", &script]).archiver(), &mut None, &s).unwrap_err();
+        assert!(!e.contains("s3cret") && !e.contains("hunter2"), "{e}");
+        assert!(
+            e.starts_with("sh failed (exit status: 1): No repository config file found for rest:https://zelda:REDACTED@nas/r.\n")
+                && e.contains("\n    error: at rest:https://zelda:REDACTED@nas/r/config\n")
+                && e.ends_with("\n    warning: sftp://u:REDACTED@h/r is slow"),
+            "{e}"
+        );
+        let ok = format!("printf '%s' '{err}' >&2");
+        let w = run_cmd(&Cmd::new(&["sh", "-c", &ok]).warns(), &mut None, &s).unwrap();
+        assert_eq!(w, vec!["warning: sftp://u:REDACTED@h/r is slow".to_string()]);
+    }
+
+    /// Under --json the `failed` event's text and tail and a `warning`
+    /// event's text hold no repository URL's password, redacted before the
+    /// warning's 4096-byte cut, which here falls inside the password (the
+    /// cut text, `https://u:s3c`, has no `@` for a redaction after it).
+    #[test]
+    fn json_failures_and_warnings_redact_url_passwords() {
+        let t = Tree::new("load-exec-ev-urlpw");
+        let head = "restore etc/x: ";
+        let pad = "y".repeat(4096 - head.len() - " https://u:s3c".len());
+        let warn = format!("{head}{pad} https://u:s3cret@nas/r");
+        assert!(jsonout::clipped(&warn, 4096).ends_with("https://u:s3c"));
+        let script = format!(
+            "echo '[WARN] {warn}' >&2; echo 'error: rest:https://zelda:s3cret@nas/r: 401' >&2; exit 1"
+        );
+        let (r, evs, _) = stream(&t, &Cmd::new(&["sh", "-c", &script]).archiver(), &|_| false);
+        let f = r.unwrap_err();
+        assert!(!f.text.contains("s3c") && f.text.contains("zelda:REDACTED@nas"), "{}", f.text);
+        assert!(f.facts.tail.iter().all(|l| !l.contains("s3c")), "{:?}", f.facts.tail);
+        assert_eq!(f.facts.tail[1], "error: rest:https://zelda:REDACTED@nas/r: 401");
+        let w = evs.iter().find(|e| e.get_str("event") == Some("warning")).unwrap();
+        let text = w.get_str("text").unwrap();
+        assert!(!text.contains("s3c") && text.ends_with(" https://u:RED"), "{text}");
     }
 
     /// The codes of a failed step.

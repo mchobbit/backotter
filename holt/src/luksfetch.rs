@@ -335,23 +335,34 @@ impl DumpFailed {
 }
 
 /// What R gives to its end, the last 16 KiB of it kept (an archiver's
-/// standard error); a read `EINTR` broke off is retried (ext-audit 010), any
-/// other read error ends it.
+/// standard error), whole lines only: a line the cut split is dropped, as
+/// its rest could be a repository URL's password without the `SCHEME://`
+/// `last_line`'s redaction looks for.  A read `EINTR` broke off is retried
+/// (ext-audit 010), any other read error ends it.
 fn tail_of(r: &mut impl Read) -> Vec<u8> {
+    const KEEP: usize = 16384;
     let mut all = Vec::new();
     let mut buf = [0u8; 4096];
+    // Whether bytes were dropped and the kept ones start inside a line.
+    let mut split = false;
     loop {
         match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 all.extend_from_slice(&buf[..n]);
-                if all.len() > 16384 {
-                    all.drain(..all.len() - 16384);
+                if all.len() > KEEP {
+                    let drop = all.len() - KEEP;
+                    split = all[drop - 1] != b'\n';
+                    all.drain(..drop);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
+    }
+    if split {
+        let start = all.iter().position(|&b| b == b'\n').map_or(all.len(), |i| i + 1);
+        all.drain(..start);
     }
     all
 }
@@ -783,7 +794,29 @@ mod tests {
         let other = Err(std::io::ErrorKind::BrokenPipe.into());
         let mut r = R(vec![Ok(b"cd".to_vec()), other, Ok(b"ab".to_vec())]);
         assert_eq!(tail_of(&mut r), b"ab");
-        let mut r = R((0..5).map(|_| Ok(vec![b'x'; 4096])).collect());
+        // Lines of 4096 bytes, the newline theirs: the last 4 whole.
+        let mut r = R((0..5).map(|_| Ok([vec![b'x'; 4095], vec![b'\n']].concat())).collect());
+        assert_eq!(tail_of(&mut r).len(), 16384);
+    }
+
+    /// A line the 16 KiB cut split is left out of what `tail_of` keeps: its
+    /// rest (`er:s3cret@nas/r`) has no `SCHEME://` for the redaction to see,
+    /// so `last_line` would have shown the password (ext-audit 006).
+    #[test]
+    fn tail_of_drops_the_line_its_cut_split() {
+        let url = "unable to open rest:https://user:s3cret@nas/r\n";
+        // The cut falls inside the URL, after `https://us`; blank lines
+        // after it, so the split line would be `last_line`'s.
+        let k = url.find("er:s3cret").unwrap();
+        let blank = vec![b'\n'; 16384 - (url.len() - k)];
+        let input = [vec![b'x'; 100], url.as_bytes().to_vec(), blank].concat();
+        let before = &input[input.len() - 16384..];
+        assert!(last_line(before).contains("s3cret"), "the case is the leak's");
+        let kept = tail_of(&mut std::io::Cursor::new(input));
+        assert!(kept.iter().all(|&b| b == b'\n'), "{}", String::from_utf8_lossy(&kept));
+        assert_eq!(last_line(&kept), "");
+        // A cut at a line's start keeps that line.
+        let mut r = std::io::Cursor::new([vec![b'z'; 99], b"\n".to_vec(), vec![b'w'; 16383], b"\n".to_vec()].concat());
         assert_eq!(tail_of(&mut r).len(), 16384);
     }
 

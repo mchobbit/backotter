@@ -260,6 +260,41 @@ def drop_removable(d):
                     f.pop("same_as")
 
 
+def empty_qemu_floppy(o):
+    """Other device O is a floppy drive fdN with no medium: nothing on it,
+    nothing holding, mounting or partitioning it."""
+    return isinstance(o, dict) and o.get("kind") == "floppy" and re.fullmatch(r"fd\d+", str(o.get("name"))) \
+        and o.get("content") is None and o.get("partition_table") is None \
+        and not any(o.get(f) for f in ("partitions", "holders", "slaves", "mounted_at"))
+
+
+def floppy_one_boot(src, dst):
+    """HoltTest1 pcl1 pclinuxos-bios (2026-12-13): QEMU's i440fx machine has a
+    floppy drive by default, no medium in it; the guest's udev loads the floppy
+    driver at each boot (not the initramfs: neither the source's nor the
+    restored one holds it), and the restored boot's dump listed no fd0 where
+    the source's did (the same guest and kernel's other cells, both boots).
+    Such a drive on one side only, on QEMU on both, is left out of the
+    comparison, with a note; a floppy with a medium, one on both sides (it is
+    compared) or any other device still counts.  Returns the note, or None."""
+    qemu = all(((d.get("host") or {}).get("dmi") or {}).get("sys_vendor") == "QEMU" for d in (src, dst))
+    lists = [(d.get("storage") or {}).get("other_devices") for d in (src, dst)]
+    if not qemu or not all(isinstance(x, list) for x in lists):
+        return None
+    names = [{o.get("name") for o in x if isinstance(o, dict)} for x in lists]
+    dropped = []
+    for side, (x, other) in enumerate(((lists[0], names[1]), (lists[1], names[0]))):
+        gone = [o for o in x if empty_qemu_floppy(o) and o.get("name") not in other]
+        if gone:
+            x[:] = [o for o in x if not any(o is g for g in gone)]
+            dropped += [f"{('the source', 'the restored boot')[side]}'s {g['name']}" for g in gone]
+    if not dropped:
+        return None
+    return (f"an empty QEMU floppy drive on one boot only, left out: {', '.join(dropped)} (QEMU's i440fx default; "
+            "the guest's udev loads the floppy driver at boot, and one boot of the guest may list the drive where another doesn't; "
+            "bko-holt restores no device)")
+
+
 # --disk-ports: a by-path link's leading PCI address, and what follows it.
 BY_PATH_PCI = re.compile(r"^/dev/disk/by-path/((?:virtio-)?pci-)([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])((?:-.*)?)$")
 
@@ -4479,6 +4514,9 @@ def main():
             drop_removable(d)
         if "--nvram-kept" in flags:
             nvram_kept(d)
+    fl = floppy_one_boot(src, dst)
+    if fl:
+        print(fl)
     fb = fallback_boot(src, dst)
     if fb:
         print(fb)

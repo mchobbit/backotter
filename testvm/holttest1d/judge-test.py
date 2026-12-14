@@ -1829,6 +1829,62 @@ class QemuMachineVersion(unittest.TestCase):
                 self.assertNotIn("QEMU's machine version", out)
 
 
+class QemuFloppyOneBoot(unittest.TestCase):
+    """HoltTest1 pcl1 pclinuxos-bios (2026-12-13): the source's dump listed
+    QEMU's empty floppy drive fd0 and the CD-ROM, the restored boot's the
+    CD-ROM alone (the guest's udev loads the floppy driver at boot).  Only an
+    empty fdN on one side, on QEMU; the rest still counts."""
+
+    judge = Geli.judge
+    FD0 = {"name": "fd0", "path": "/dev/fd0", "kind": "floppy", "devno": "2:0", "size_bytes": 4096, "size": "4 KiB",
+           "logical_sector_size": 512, "physical_sector_size": 512, "read_only": False, "discard": False,
+           "links": [], "holders": [], "slaves": [], "partition_table": None, "partitions": [], "content": None, "mounted_at": []}
+    SR0 = {"name": "sr0", "path": "/dev/sr0", "kind": "rom", "devno": "11:0", "size_bytes": 1073741312, "size": "1024 MiB",
+           "logical_sector_size": 512, "physical_sector_size": 512, "read_only": True, "discard": False,
+           "links": ["/dev/cdrom", "/dev/disk/by-id/ata-QEMU_DVD-ROM_QM00003"], "partition_table": None, "content": None}
+
+    def guest(self, others, vendor="QEMU"):
+        d = dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)],
+                 other_devices=json.loads(json.dumps(others)))
+        d["host"] = {"dmi": {"sys_vendor": vendor, "product_name": "Standard PC (i440FX + PIIX, 1996)", "product_version": "pc-i440fx-11.1"}}
+        return d
+
+    def test_an_empty_floppy_on_one_boot_is_left_out(self):
+        rc, out = self.judge(self.guest([self.FD0, self.SR0]), self.guest([self.SR0]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("an empty QEMU floppy drive on one boot only, left out: the source's fd0", out)
+        self.assertNotIn("DIFF", out)
+        rc, out = self.judge(self.guest([self.SR0]), self.guest([self.FD0, self.SR0]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("left out: the restored boot's fd0", out)
+
+    def test_the_rest_still_counts(self):
+        # The CD-ROM gone too: still a DIFF, the floppy aside.
+        rc, out = self.judge(self.guest([self.FD0, self.SR0]), self.guest([]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.other_devices.0.name", out)
+        self.assertNotIn("other_devices.0.kind: \"floppy\"", out)
+        # Floppies on both sides are compared.
+        fd = dict(self.FD0, read_only=True)
+        rc, out = self.judge(self.guest([self.FD0, self.SR0]), self.guest([fd, self.SR0]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.other_devices.0.read_only", out)
+        self.assertNotIn("left out", out)
+
+    def test_a_floppy_with_a_medium_or_off_qemu_still_counts(self):
+        for fd, vendor in ((dict(self.FD0, content={"type": "vfat"}), "QEMU"),
+                           (dict(self.FD0, partitions=[{"name": "fd0p1"}]), "QEMU"),
+                           (dict(self.FD0, mounted_at=["/mnt"]), "QEMU"),
+                           (dict(self.FD0, kind="disk"), "QEMU"),
+                           (dict(self.FD0, name="sdb"), "QEMU"),
+                           (self.FD0, "LENOVO")):
+            with self.subTest(fd=fd, vendor=vendor):
+                rc, out = self.judge(self.guest([fd, self.SR0], vendor), self.guest([self.SR0], vendor))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("DIFF storage.other_devices.0.name", out)
+                self.assertNotIn("left out", out)
+
+
 class FsRefind(unittest.TestCase):
     """judge.py fs over what load's boot stage does on PikaOS (P6): booster
     rebuilds /boot/booster.img-K, and rEFInd is kept, not reinstalled: its

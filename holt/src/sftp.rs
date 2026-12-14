@@ -335,6 +335,52 @@ pub fn end_masters(dir: &std::path::Path, ssh: &std::path::Path) {
     }
 }
 
+/// The longest `archiver_cause`, in characters.
+const CAUSE_MAX: usize = 400;
+
+/// Why the archiver failed, from its standard error ERR, where its last
+/// lines don't say: the last `Source:` block of an opendal error (rustic-bko
+/// logs each failed opendal operation so, and for its sftp service the
+/// block holds ssh's own words: a refused key, an unknown host key, a
+/// closed port, while rustic's `Message:` and its last lines only say the
+/// backend failed), else restic-bko's `subprocess ssh: ` lines (its sftp
+/// backend passes ssh's standard error on so).  At most the block's last 3
+/// lines, joined with a space, its final period dropped, at most
+/// `CAUSE_MAX` characters; None when ERR has neither.
+pub fn archiver_cause(err: &str) -> Option<String> {
+    let lines: Vec<&str> = err.lines().map(str::trim).collect();
+    let block: Vec<&str> = match lines.iter().rposition(|l| l.starts_with("Source:")) {
+        Some(i) => std::iter::once(lines[i]["Source:".len()..].trim())
+            .chain(
+                lines[i + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(|l| !l.is_empty() && !matches!(*l, "Backtrace:" | "Context:")),
+            )
+            .filter(|l| !l.is_empty())
+            .collect(),
+        None => lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("subprocess ssh:"))
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect(),
+    };
+    let mut block = block;
+    block.dedup();
+    let last = &block[block.len().saturating_sub(3)..];
+    let text = last.join(" ");
+    let text = text.trim_end_matches('.').trim_end();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > CAUSE_MAX {
+        text.chars().take(CAUSE_MAX).collect::<String>() + "…"
+    } else {
+        text.to_string()
+    })
+}
+
 /// The checks of `--ssh-key KEY` with `--repo REPO` and ARCHIVER, shared by
 /// load, luks-headers and snapshot-layout: why they don't go together, or
 /// None.  An `sftp://` address rustic-bko reads must be one `parse` takes;
@@ -385,7 +431,7 @@ pub(crate) fn args_refused(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ok(url: &str) -> Sftp {
@@ -521,6 +567,65 @@ mod tests {
         assert!(!d.exists());
         drop(m2);
         let _ = std::fs::remove_dir_all(&short);
+    }
+
+    /// rustic-bko's standard error for a refused key, as the real-sftp test
+    /// saw it: opendal's logged error, then rustic's own, whose `Message:`
+    /// and last lines only say the backend failed.
+    pub(crate) const RUSTIC_REFUSED: &str = "\
+[INFO] using no config file
+[ERROR] service=sftp name=: stat failed Unexpected (temporary) at stat => failed to connect to the remote host
+
+Context:
+   service: sftp
+   path: config
+
+Source:
+   failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey).
+
+error: `rustic_core` experienced an error related to `backend`.
+
+Message:
+Checking for the presence of `config` in the backend failed.
+
+We believe this is a bug, please report it by opening an issue at:
+https://github.com/rustic-rs/rustic_core/issues/new/choose
+
+
+Some additional details ...
+
+Caused by:
+Unexpected (temporary) at stat, context: { service: sftp, path: config } => failed to connect to the remote host, source: failed to connect to the remote host
+ : (source: failed to connect to the remote host)
+
+Backtrace:
+disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
+";
+
+    #[test]
+    fn the_cause_is_ssh_s_reason() {
+        assert_eq!(
+            archiver_cause(RUSTIC_REFUSED).as_deref(),
+            Some("failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey)")
+        );
+        // An unknown host key: ssh's two lines (\r\n, as ssh writes them),
+        // the last of several retries' blocks.
+        let unknown = "Source:\n   failed to connect to the remote host: old\n\n[ERROR] x\n\nSource:\n   failed to connect to the remote host: No ED25519 host key is known for [otterhost-unknown]:2299 and you have requested strict checking.\r\nHost key verification failed.\r\n\nBacktrace:\nx\n";
+        assert_eq!(
+            archiver_cause(unknown).as_deref(),
+            Some("failed to connect to the remote host: No ED25519 host key is known for [otterhost-unknown]:2299 and you have requested strict checking. Host key verification failed")
+        );
+        // restic-bko's sftp: ssh's lines, passed on.
+        let restic = "subprocess ssh: u@nas: Permission denied (publickey).\nFatal: unable to open repository at sftp:u@nas:/r: unable to start the sftp session, error: EOF\n";
+        assert_eq!(archiver_cause(restic).as_deref(), Some("u@nas: Permission denied (publickey)"));
+        // Nothing of either: none (a wrong password, a missing path).
+        assert_eq!(archiver_cause("Fatal: wrong password or no key found\n"), None);
+        assert_eq!(archiver_cause("Message:\nx\n\nSource:\n\n"), None);
+        // At most the last 3 lines, at most CAUSE_MAX characters.
+        let long = format!("Source:\n a\n b\n c\n d\n {}\n", "x".repeat(500));
+        let c = archiver_cause(&long).unwrap();
+        assert!(c.starts_with("c d xxx"), "{c}");
+        assert_eq!(c.chars().count(), CAUSE_MAX + 1);
     }
 
     #[test]

@@ -320,7 +320,8 @@ esac
         text = BOOTSTRAP.read_text()
         wipe = text.index("wipefs -aq")
         for what in ("no /cdrom/.disk/backotter.json", "Secure Boot is on", '"$ISO_SHA256" ]] || die', '"$SSH_RPM_SHA256" ]] || die',
-                     'DISK=$(find_disk "$SERIAL" "$INPUTS" "$KEYS") || exit 1', "is still mounted"):
+                     'RPM=$(find_rpm "$INPUTS") || die', 'DISK=$(find_disk "$SERIAL" "$INPUTS" "$KEYS") || exit 1',
+                     'DISK_MODS=$(disk_modules "$TRAN") || die', "is still mounted"):
             self.assertLess(text.index(what), wipe, what)
 
     def test_its_own_mount_namespace(self):
@@ -336,7 +337,68 @@ esac
 
     def test_the_installers_options(self):
         self.assertIn('run_installer --firmware uefi --hostname "$HOSTNAME_" --user tester --no-os-prober \\\n'
-                      '    --rpm "$INPUTS/rpms/$SSH_RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"\n', BOOTSTRAP.read_text())
+                      '    --rpm "$RPM" "$SSH_RPM_SHA256" "$DISK" auto "$ISO"\n', BOOTSTRAP.read_text())
+
+    def test_the_rpm_in_rpms_or_beside_the_iso(self):
+        # rpms/ by hand (the rehearsal); beside the ISO, where backshot1
+        # bootstrap --input puts every input (bs1-all, g3 2026-12-14).
+        rpm = re.search(r"^SSH_RPM=(\S+)$", BOOTSTRAP.read_text(), re.M).group(1)
+        d = self.t / "in"
+        (d / "rpms").mkdir(parents=True)
+        ask = f'SSH_RPM={rpm}\nfind_rpm "{d}" || echo none\n'
+        self.assertEqual(self.call("find_rpm", then=ask).stdout, "none\n")
+        (d / rpm).write_text("x")
+        self.assertEqual(self.call("find_rpm", then=ask).stdout, f"{d}/{rpm}\n")
+        (d / "rpms" / rpm).write_text("x")
+        self.assertEqual(self.call("find_rpm", then=ask).stdout, f"{d}/rpms/{rpm}\n")
+        (d / "rpms" / rpm).write_text("")
+        self.assertEqual(self.call("find_rpm", then=ask).stdout, f"{d}/{rpm}\n")
+
+    def test_the_row_brings_the_rpm(self):
+        import json
+        rpm = re.search(r"^SSH_RPM=(\S+)$", BOOTSTRAP.read_text(), re.M).group(1)
+        rows = json.loads((BS1 / "bs1-all" / "rows.json").read_text())
+        rows = rows["rows"] if isinstance(rows, dict) else rows
+        row = next(r for r in rows if r["id"] == "bs-pclinuxos")
+        b = row["bootstrap"]
+        self.assertEqual(b["script"], BOOTSTRAP.name)
+        names = [i["name"] for i in b["inputs"]]
+        self.assertIn(rpm, names)
+        iso = next(a for a in b["args"] if a.startswith("{INPUT:"))[7:-1]
+        self.assertIn(iso, names)
+        self.assertIn("testvm/pclinuxos/install.sh", b["with"])
+
+    def test_the_disks_drivers(self):
+        for tran, want in (("nvme", "nvme nvme-core"), ("sata", "ahci sd_mod"), ("usb", "none"), ("", "none")):
+            r = self.call("disk_modules", then=f'disk_modules "{tran}" || echo none\n')
+            self.assertEqual(r.stdout.strip(), want, tran)
+
+    def test_a_module_built_in_or_a_file(self):
+        k = self.t / "lib/modules/6.12.1-pclos1"
+        (k / "kernel/drivers/net/ethernet/intel/igc").mkdir(parents=True)
+        (k / "kernel/drivers/net/ethernet/intel/igc/igc.ko.xz").write_text("")
+        (k / "kernel/drivers/scsi").mkdir(parents=True)
+        (k / "kernel/drivers/scsi/virtio_scsi.ko").write_text("")
+        (k / "modules.builtin").write_text("kernel/drivers/ata/ahci.ko\nkernel/drivers/scsi/sd_mod.ko\nkernel/drivers/nvme/host/nvme-core.ko\n")
+        for name, want in (("igc", "yes"), ("ahci", "yes"), ("sd_mod", "yes"), ("sd-mod", "yes"), ("nvme_core", "yes"),
+                           ("nvme", "no"), ("virtio-scsi", "yes"), ("e1000e", "no"), ("ig", "no")):
+            r = self.call("has_module", then=f'if has_module "{k}" {name}; then echo yes; else echo no; fi\n')
+            self.assertEqual(r.stdout.strip(), want, name)
+
+    def test_the_nics_driver(self):
+        net = self.t / "net"
+        mods, drv = self.t / "module", self.t / "drivers"
+        (mods / "igc").mkdir(parents=True)
+        for n in ("igc", "builtin_nic"):
+            (drv / n).mkdir(parents=True)
+        (drv / "igc" / "module").symlink_to(mods / "igc")
+        for name, driver in (("enp1s0", "igc"), ("eth9", "builtin_nic"), ("bare", None)):
+            (net / name / "device").mkdir(parents=True)
+            if driver:
+                (net / name / "device" / "driver").symlink_to(drv / driver)
+        for name, want in (("enp1s0", "igc"), ("eth9", "builtin_nic"), ("bare", "none"), ("gone", "none")):
+            r = self.call("nic_driver", then=f'nic_driver {name} "{net}" || echo none\n')
+            self.assertEqual(r.stdout.strip(), want, name)
 
     def test_old_partitions_are_kept_until_the_nvram_is_done(self):
         # Run 1 records the earlier system's, run 2 its own too: both are stale.

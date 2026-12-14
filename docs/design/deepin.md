@@ -7,7 +7,7 @@ install), `testvm/realworld/deepin-bootstrap-qemu.sh` (its QEMU rehearsal) and
 in bko-holt, BackShot1, the stick's backup and the image tools is written and
 unit-tested ("The plan: full support"), and encrypted deepin passes backup,
 restore, boot, rollback and the detailed comparison in QEMU ("Restore cycles in
-QEMU"); no restore on real hardware yet. The first install on real hardware (x13,
+QEMU"), and the real BackShot1 run on x13 **PASSes** ("The run on x13"). The first install on real hardware (x13,
 2026-12-13) booted but was unusable, because the script passed its caller's
 umask on to deepin's installer. The fixed script passed run 6 and then
 reinstalled x13, where both typed boots were good ("x13, reinstall" below).
@@ -600,6 +600,34 @@ the visit and a confirmed rollback included.
 
 Logs: cinqcent, `~/backotter-work/deepin-results` and
 `/bkoscratch/deepin-rehearse/c*-out.log`.
+
+## The run on x13 (2026-12-14)
+
+Run `deepin-25-20261214-140342`, scripts and bko-holt from `b77a60cd`
+(`holt/src` as in `92d0d22b`), hands-free (family D), repository on Bigfoot's
+REST server. The user approved the erase. **PASS**:
+
+- `bs1-adopt`, then one reboot unlocked by the drive. Deepin's cleanup job had
+  failed on the boot before: adopt's `update-initramfs` held
+  deepin-immutable-ctl's lock when its timer fired. Harmless; the next boot's
+  ran. Adopt later than 5 minutes after a boot, or reboot after it as here.
+- Phase 1: 642,156 files, 37.7 GiB, 7.0 GiB stored; `check --read-data` clean.
+- Phase 2: `nvme0n1` (214532A60C34) erased, restored with the kept LUKS2
+  header, PASS in about 11 minutes.
+- The restored system booted by its own NVRAM entry, `UNLOCK=drive`, "running".
+  `bs1-verify`: 682,628 files compared, 0 unexpected; the deployments, /boot,
+  grub.cfg, link counts and LUKS2 metadata the baseline's; `ostree fsck` clean.
+- The rollback entry (by `grub-reboot 1`, the passphrase typed, deepin's
+  question left alone): `BOOT: rollback: PASS`. It presents the fixed host key
+  on x13. The visit's own stop leaves lastore-daemon and the cleanup timer
+  "failed", which is c7's "degraded". The default after it:
+  `BOOT: default: PASS`, `UNLOCK=drive`.
+
+x13 now runs the restored deepin. Records: Bigfoot,
+`~/backotter-work/backshot1-runs/214532A60C34/deepin-25-20261214-140342` and
+`~/backotter-work/deepin-x13-run`. `release-drive` couldn't unmount the
+stick's `/media/bko/Ubuntu-Server 26.10 amd64` and `BACKOTTER` (auto-mounted
+by deepin); unmounted by device instead.
 
 ## Unknowns that need a run
 

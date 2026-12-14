@@ -8539,3 +8539,208 @@ fn an_unmounted_noauto_filesystem_is_not_mounted_for_the_restore() {
         b.notes
     );
 }
+
+/// A subvolume `home` left in a btrfs whose top level is /, mounted at
+/// /mnt/oldhome, while another file system (ext4) is mounted at /home, or
+/// below it: the backup holds that file system's files at those paths, so
+/// the restore must not leave them out as an alias's (btrfs-snapshots.md
+/// "Words", Alias: "no mount covers that path"; compare.py's
+/// `btrfs_aliases()` counts every mount).
+#[test]
+fn another_file_systems_files_on_an_alias_path_are_restored() {
+    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
+    let top_level_root = sample::bios_mbr()
+        .replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/home", "readonly": false}],"#,
+        )
+        .replace(
+            &format!(r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#),
+            &format!(
+                r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
+                   {{"spec": "UUID={fs}", "file": "/mnt/oldhome", "type": "btrfs", "options": "subvol=home", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
+            ),
+        );
+    let built = |j: &str| {
+        let b = built_from(j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b
+    };
+    // Control: nothing else on /home, so the top level does show the
+    // subvolume there again, and it is left out.
+    let r = text(built(&top_level_root).stage(Stage::Restore));
+    assert!(r.contains("\n!/home/**\n"), "{r}");
+
+    let mut lost = Vec::new();
+    // vda1 (ext4) at /home, then below it.
+    for at in ["/home", "/home/data"] {
+        let b = built(&top_level_root.replace(
+            r#""file": "/boot", "type": "ext4""#,
+            &format!(r#""file": "{at}", "type": "ext4""#),
+        ));
+        // The ext4 is mounted there before the restore, which fills it.
+        let m = text(b.stage(Stage::Mount));
+        assert!(
+            m.contains(&format!("/dev/vdb1 /mnt/bko-target{at}\n")),
+            "{m}"
+        );
+        let r = text(b.stage(Stage::Restore));
+        if r.contains("\n!/home/**\n") && !r.contains(&format!("\n{at}/**\n")) {
+            lost.push(format!(
+                "the ext4 mounted at {at} is left out of the restore (!/home/**):\n{r}"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+/// Try again and Go on run the restore stage again (`--only restore`) over
+/// what a failed attempt left: its shared snapshots, and its placeholder
+/// subvolumes where the source's IDs have a gap.  Tumbleweed's restore
+/// stage up to the end of its shared snapshots, run by sh over a fake
+/// btrfs (a list of its subvolumes, their inode 256) and archiver, whose
+/// restore of the snapshot fails once (a dropped sftp connection).
+#[test]
+fn a_failed_shared_snapshot_restore_can_be_run_again() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/tumbleweed/src.json"
+    ))
+    .unwrap();
+    // As dumped, and with snapshot 2 three IDs higher (snapshots deleted
+    // since), so that placeholders burn 265 to 267.
+    let gap = j.replace(r#""id": 265,"#, r#""id": 268,"#);
+    assert_ne!(gap, j);
+    let top = btrfs_top("bc000000-0000-4000-8000-000000000004");
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let mut broken = Vec::new();
+    for (name, layout, placeholders) in [("as dumped", &j, 0), ("an ID gap", &gap, 3)] {
+        let b = built_from(layout, &["--repo", "/srv/repo"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let cmds = b.stage(Stage::Restore);
+        let end = cmds
+            .iter()
+            .position(|c| c.argv == ["umount", top.as_str()])
+            .expect("the shared snapshots' umount");
+        let stage = text(&cmds[..=end]);
+        assert!(stage.contains("btrfs subvolume snapshot "), "{stage}");
+        assert_eq!(
+            stage
+                .matches(&format!(
+                    "btrfs subvolume create {top}/.bko-holt-placeholder-"
+                ))
+                .count(),
+            placeholders,
+            "{stage}"
+        );
+
+        let t = crate::testutil::TempDir::new("shared-rerun");
+        let d = t.path().display().to_string();
+        let tmp = t.path().join("tmp");
+        let script = format!(
+            "set -e\n{}",
+            stage
+                .replace(&exe, "bko-holt-fake")
+                .replace(RUN_DIR, &format!("{d}/run"))
+                .replace("/mnt/bko-target", &format!("{d}/target"))
+        );
+        let fs_top = std::path::PathBuf::from(top.replace(RUN_DIR, &format!("{d}/run")));
+        let subvols = format!("{d}/subvolumes");
+        std::fs::create_dir_all(t.path().join("target")).unwrap();
+        // What format and the main restore leave: /.snapshots/2/snapshot an
+        // empty plain directory.
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&fs_top);
+            std::fs::create_dir_all(fs_top.join("@/.snapshots/1/snapshot/etc")).unwrap();
+            std::fs::create_dir_all(fs_top.join("@/.snapshots/2/snapshot")).unwrap();
+            std::fs::write(fs_top.join("@/.snapshots/1/snapshot/etc/hostname"), "x\n").unwrap();
+            std::fs::write(fs_top.join("@/.snapshots/2/info.xml"), "<snapshot/>\n").unwrap();
+            std::fs::write(
+                &subvols,
+                format!(
+                    "{0}/@/.snapshots\n{0}/@/.snapshots/1/snapshot\n",
+                    fs_top.display()
+                ),
+            )
+            .unwrap();
+        };
+        let bin = fakes(
+            t.path(),
+            &[
+                (
+                    "btrfs",
+                    format!(
+                        r#"S={subvols}
+isub() {{ grep -qxF -- "$1" "$S"; }}
+there() {{ [ ! -e "$1" ] || {{ echo "ERROR: target path already exists: $1" >&2; exit 1; }}; }}
+case "$1 $2" in
+"subvolume create") there "$3"; mkdir "$3" && echo "$3" >>"$S" ;;
+"subvolume snapshot") shift 2; [ "$1" != -r ] || shift
+    to=$2; [ ! -d "$to" ] || to=$to/$(basename "$1")
+    there "$to"; cp -a "$1" "$to" && echo "$to" >>"$S" ;;
+"subvolume delete") shift 2
+    for p; do
+        case $p in -*) continue ;; esac
+        isub "$p" || {{ echo "ERROR: Not a Btrfs subvolume: $p" >&2; exit 1; }}
+        rm -rf -- "$p"; grep -vxF -- "$p" "$S" >"$S.new" || :; mv "$S.new" "$S"
+    done ;;
+"subvolume show") isub "$3" ;;
+"inspect-internal rootid") echo 265 ;;
+"subvolume sync"|"subvolume set-default"|"property "*|"quota "*|"qgroup "*) : ;;
+*) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
+esac"#
+                    ),
+                ),
+                (
+                    "stat",
+                    format!(
+                        r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
+if grep -qxF -- "$3" {subvols}; then echo 256; else echo 999; fi"#
+                    ),
+                ),
+                (
+                    "rustic-bko",
+                    format!(
+                        r#"case " $* " in
+*" restore --help "*) echo "--exact --clone-from --target-metadata"; exit 0 ;;
+*" --exact "*) ;;
+*) exit 0 ;;
+esac
+for to; do :; done
+echo restored >"$to/restored" || exit 1
+[ ! -e {d}/drop ] || {{ echo "sftp: connection lost" >&2; exit 1; }}"#
+                    ),
+                ),
+                ("bko-holt-fake", String::new()),
+                ("mount", String::new()),
+                ("umount", String::new()),
+            ],
+        );
+        let run = || run_script(&script, &bin, t.path(), &tmp, None);
+        // Control: an attempt that nothing interrupts passes.
+        fresh();
+        let clean = run();
+        assert!(
+            clean.status.success(),
+            "{name}: {}\n{script}",
+            String::from_utf8_lossy(&clean.stderr)
+        );
+        fresh();
+        std::fs::write(t.path().join("drop"), "").unwrap();
+        let first = run();
+        let err = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert!(
+            !first.status.success() && err.contains("sftp: connection lost"),
+            "{name}: the first attempt fails in the snapshot's restore: {err}\n{script}"
+        );
+        std::fs::remove_file(t.path().join("drop")).unwrap();
+        let again = run();
+        if !again.status.success() {
+            broken.push(format!(
+                "{name}: the restore stage run again fails: {}",
+                String::from_utf8_lossy(&again.stderr)
+            ));
+        }
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}

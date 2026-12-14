@@ -1346,6 +1346,8 @@ mod tests {
         /// compression flag gives the mount's default, zlib here; none
         /// removes it), and setting the property sets the flag.
         btrfs: bool,
+        /// ext4 or XFS: every `btrfs.` xattr refused (EOPNOTSUPP).
+        no_btrfs_xattrs: bool,
     }
 
     impl Fake {
@@ -1374,6 +1376,9 @@ mod tests {
         }
         fn set_xattr(&mut self, _p: &Path, n: &str, v: &[u8]) -> io::Result<()> {
             self.call(&format!("set_xattr {n}"))?;
+            if self.no_btrfs_xattrs && n.starts_with("btrfs.") {
+                return Err(io::Error::from_raw_os_error(95));
+            }
             self.xattrs.insert(n.into(), v.to_vec());
             if self.btrfs && n == BTRFS_COMPRESSION {
                 self.flags = self.flags.map(|f| f | 0x4);
@@ -1922,6 +1927,74 @@ mod tests {
             "{:?}",
             bad.problems
         );
+    }
+
+    /// `--reformat /=ext4` (or xfs) of a btrfs / whose root directory has
+    /// the compression property (`btrfs property set / compression zstd`,
+    /// chattr +c): the new file system refuses every `btrfs.` xattr, which
+    /// only warns (docs/design/reformat.md: `btrfs.*` xattrs don't come
+    /// along).  The root-meta step load plans, run on such a root.
+    #[test]
+    fn a_reformatted_roots_btrfs_compression_does_not_fail_the_restore() {
+        use crate::load::{
+            Parsed, commands, layout::Layout, layout::sample, reformat, target::Mapping,
+        };
+        let mut m = meta();
+        m.flags = Some(0x4);
+        m.xattrs.push((BTRFS_COMPRESSION.into(), b"zstd".to_vec()));
+        let mut broken = Vec::new();
+        for to in ["ext4", "xfs"] {
+            let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            if let Value::Obj(o) = &mut v {
+                o.push((KEY.into(), m.to_value()));
+            }
+            let a: Vec<String> = [
+                "l.json",
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--snapshot",
+                "1a2b3c4d",
+                "--reformat",
+                &format!("/={to}"),
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+                unreachable!()
+            };
+            // As load::run does before building (load/mod.rs).
+            let v = reformat::apply(v.clone(), &reformat::work_out(&v, &o.reformats));
+            let b = commands::build(
+                &Layout::from_json(v).unwrap(),
+                &o,
+                &Mapping {
+                    pairs: vec![("vda".into(), "vdb".into())],
+                    ..Mapping::default()
+                },
+            );
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let step = restore_stage(&b)
+                .into_iter()
+                .find(|c| c.argv.get(1).map(String::as_str) == Some("root-meta"))
+                .expect("a root-meta step");
+            // bko-holt root-meta TARGET ARGS...
+            let given = RootMeta::from_args(&step.argv[3..]).unwrap();
+            let mut f = restored();
+            f.no_btrfs_xattrs = true;
+            let r = apply(Path::new("/t"), &given, &mut f);
+            // `main` exits 1 on any of these, which fails the stage.
+            if !r.failed.is_empty() {
+                broken.push(format!(
+                    "--reformat /={to}: root-meta fails: {:?}",
+                    r.failed
+                ));
+            }
+            assert_eq!(f.times, Some((m.atime, m.mtime)), "{r:?}");
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
     }
 
     /// A fake archiver restores a tree into a real directory, leaving its

@@ -65,13 +65,19 @@ Decided 2026-12-14 (decision 5). What it means:
   CLAUDE.md "Two controllers") and runs from that head. First
   `bs1-import-library` (dry run, then the copy), then `bs1-all check`,
   `dry-run` and `start`.
-- **The import from Bigfoot:** `--source m@chopin.local:/mnt/mybig512/backshot1`
-  (the default since 2026-12-14: mybig512 is mounted read-only on Chopin).
-  Bigfoot sshes to Chopin; `rest-upload` there sends the copy to Bigfoot's
-  REST server over HTTP (192.168.68.197:8432), as from any controller;
-  records and `mybig512-disk-passphrase` land on Bigfoot. mybig512's
-  `keys/` (0700) and every `runs/RUN/repo-password` (0600) are root's, so
-  the import reads them through `sudo -n` on Chopin (`--sudo auto`).
+- **The import from Bigfoot:** `--source
+  m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`,
+  the default since mybig512 left Chopin (2026-12-14): its copy on Bigfoot
+  (`rsync -aHXS` of the whole drive, checksums compared). Bigfoot is that
+  host itself, so the import runs `rest-upload` there with `sh -c`, no ssh
+  (Bigfoot has none to itself), and it sends the copy to Bigfoot's REST
+  server over HTTP (192.168.68.197:8432); records and
+  `mybig512-disk-passphrase` land on Bigfoot. The copy keeps the drive's
+  owners: `keys/` (0700) and every `runs/RUN/repo-password` (0600) are
+  root's, so the import reads them through `sudo -n` on Bigfoot (`--sudo
+  auto`). Until then the default was the drive itself, mounted read-only on
+  Chopin (`m@chopin.local:/mnt/mybig512/backshot1`), Bigfoot sshing to
+  Chopin.
 - **No farm claim.** BackShot1All uses no farm host (only Chopin's mount of
   mybig512 for the import, read-only, and a bootstrap input's read), so it
   takes no farm claim. But it leans on Bigfoot's link and REST server: while
@@ -697,16 +703,20 @@ client reaches the store, from the source host (Chopin, the one host that
 talks to Bigfoot). The repository arrives byte for byte (same config, keys,
 packs, so the same password and snapshot IDs), owned by the server.
 
-    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source HOST:DIR]
+    bs1-import-library [--rows FILE] [--only ROW|RUN...] [--source [HOST:]DIR]
                        [--rest URL] [--rest-password FILE] [--sudo auto|yes|no]
                        [--check none|structure|read-data] [--rustic PATH] [--dry-run]
 
 - Defaults: `--rows` this directory's rows.json; `--source
-  m@chopin.local:/mnt/mybig512/backshot1` (mybig512 itself, mounted
-  read-only on Chopin; DIR holds `runs/` and `keys/`); `--rest` the
-  `BACKUP_REPO` of `a100.conf`; `--rest-password
+  m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`
+  (mybig512's copy on Bigfoot; DIR holds `runs/` and `keys/`; until
+  2026-12-14 `m@chopin.local:/mnt/mybig512/backshot1`, the drive itself); a
+  source on this machine (HOST its own name or `localhost`, no user or this
+  user, or a bare `/DIR`) is run here with `sh -c`, any other over ssh;
+  `--rest` the `BACKUP_REPO` of `a100.conf`; `--rest-password
   ~/.ssh/backshot1/rest-password`; `--check structure`; `--rustic
-  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host (`~` the ssh
+  ~/backotter-work/bko-bin/linux/rustic-bko` on the source host, or
+  `linux-arm64/` when `inspect` says it is arm64 (Bigfoot) (`~` the ssh
   user's, also under sudo); `--sudo auto`.
 - **sudo on the source host.** mybig512's `keys/` (0700) and every
   `runs/RUN/repo-password` (0600) are root's, which m can't read (the first
@@ -860,11 +870,15 @@ unattended stretch, now per lane.
 ## Open points
 
 - **The mybig512 copy isn't where Decision 3 said** (`/bkoscratch/mybig512-20261206`
-  is not on Chopin). Settled 2026-12-14: mybig512 itself is mounted
-  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512`, now the default
-  `--source`; the import reads it through `sudo -n` there and never writes
+  is not on Chopin). Settled 2026-12-14: mybig512 itself was mounted
+  read-only (`ro,norecovery`) at `chopin:/mnt/mybig512` and made the default
+  `--source`; the import read it through `sudo -n` there and never wrote
   it. The dry run from the Mac that day found all 44 copy rows' runs (142.8
-  GiB) and the passphrase.
+  GiB) and the passphrase. Later that day the drive left Chopin for good;
+  the default is now its copy on Bigfoot,
+  `/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`,
+  read there without ssh. A dry run on Bigfoot at 16:13Z found all 44 runs
+  already in the store (`store=same`) with their records.
 - **The rest of mybig512.** The drive itself holds 77 runs (2026-12-13),
   among them the later passes of Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux
   and Peppermint; copied too, each can become a library row in place of its

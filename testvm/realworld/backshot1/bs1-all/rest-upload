@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """BackShot1All (docs/design/bs1-all.md, piece e): the source host's half of
-bs1-import-library.  Run there over ssh, never installed: bs1-import-library
-sends this file on ssh's standard input (a line with its length in bytes,
-then the file, then one line with the REST login's password, empty for the
-words that need none), so nothing is written on the source host.  Run by
-hand or by the tests it reads that password line alone.
+bs1-import-library.  Run there over ssh (or with sh -c when the source is
+the controller itself), never installed: bs1-import-library sends this file
+on the command's standard input (a line with its length in bytes, then the
+file, then one line with the REST login's password, empty for the words
+that need none), so nothing is written on the source host.  Run by hand or
+by the tests it reads that password line alone.
 
 Standard library only (python3 3.9 or newer).  Every word but `record`
 prints one JSON object on standard output; progress and reasons go to
 standard error, which never holds the password.  bs1-import-library runs it
 under `sudo -n` on the source host when the source's files are root's
-(mybig512's runs/RUN/repo-password and keys/, 0600 and 0700): it only reads
-there, and rustic-bko runs with --no-cache.
+(mybig512's runs/RUN/repo-password and keys/, 0600 and 0700, kept so in
+its copy on Bigfoot): it only reads there, and rustic-bko runs with
+--no-cache.
 
     rest-upload ping URL
         whether the REST server at URL (rest:http(s)://USER@HOST[:PORT]/PATH)
@@ -22,7 +24,8 @@ there, and rustic-bko runs with --no-cache.
         layout.json, no repo-url, every file the copy, check and record read
         readable by this user: "unreadable" counts those that aren't), its
         repository's files and bytes by type, and its record's size; and
-        keys/disk-passphrase's state (present, absent, unreadable).  Exit 3
+        keys/disk-passphrase's state (present, absent, unreadable), this
+        user, and the machine (uname -m, for the check's rustic-bko).  Exit 3
         if DIR or DIR/runs is missing.
     rest-upload probe DIR RUN URL      (URL: the store's base, BACKUP_REPO)
         read-only: the copy's state at URL/RUN (config absent, the same or
@@ -430,7 +433,7 @@ def w_inspect(top, pairs):
         if not sep:
             raise Failed("inspect wants RUN=SERIAL, not %s" % p)
         runs.append(inspect_run(top, run, serial))
-    out({"runs": runs, "disk_passphrase": passphrase_state(top), "user": whoami()})
+    out({"runs": runs, "disk_passphrase": passphrase_state(top), "user": whoami(), "machine": os.uname().machine})
     return 0
 
 

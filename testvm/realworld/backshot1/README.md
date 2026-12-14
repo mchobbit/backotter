@@ -5,7 +5,8 @@ session.  The person's only jobs are booting the rescue stick and clicking Done.
 
 The machine is one of three testbeds, named in each command ("Testbeds"
 below), on its one internal disk, backing up to a drive named by its label
-(`mybig512`, below, is the one the A100 had until 2026-12-13).  Everything acts on the disk with the conf's serial number, never on
+(`mybig512`, below, is the one the A100 had until 2026-12-13; the drive
+left the farm 2026-12-14, and its copy is on Bigfoot).  Everything acts on the disk with the conf's serial number, never on
 a `/dev` name.
 
 It handles any Linux `bko-holt` supports, on any stack of partitions, LUKS, LVM,
@@ -118,9 +119,11 @@ then takes the first of:
    `bs1-all/rows.json`, which holds docs/design/bs1-all.md's old table since
    2026-12-14), restored onto the testbed, the run starting from there.
    mybig512's old runs restore over the network once `bs1-import-library`
-   has copied them into the REST server ("BackShot1All", below); none has
-   been imported by 2026-12-14.  A backup taken on another testbed: "A
-   backup from another testbed", below;
+   has copied them from the drive's copy on Bigfoot into the REST server
+   ("BackShot1All", below).  None had been imported on the morning of
+   2026-12-14; a dry run on Bigfoot at 16:13Z that day found all 44
+   `import: copy` rows there, each with its record.  A backup taken on
+   another testbed: "A backup from another testbed", below;
 2. a `testvm/realworld/*-bootstrap.sh` that installs that layout ("Putting a
    bootstrap on the drive", below);
 3. the user's own install: they install it, boot it, run `bs1-adopt` from the
@@ -244,19 +247,28 @@ one `thinkpad-2.local`: give its address in `BS1_HOST`.
 
 **mybig512's runs.**  Until 2026-12-13 the A100's drive was `mybig512`, XFS,
 with each run's repository on it, and `a100.conf` (so `thinkpad.conf` too) no
-longer means it.  For those runs (`list`, `verify`, `to-stick`, `phase2`,
-`cycle`), plug it in and name a conf of your own, kept outside the repo:
+longer means it.  The drive left the farm on 2026-12-14 (taken off Chopin)
+and can't be plugged in any more.  Its whole file system is on Bigfoot,
+`/media/DantePool/backotter-backshots/mybig512-20261213/tree` (`rsync
+-aHXS` on 2026-12-13, checksums compared; root's files, `keys/` and the run
+logs among them, still root's): `backshot1/` (the runs, `keys/`, the
+bootstrap trees) and `slackware-cache/`.  Its runs reach a testbed only
+through the REST server, after `bs1-import-library` (BackShot1All, below),
+which reads that copy.  Until then, with the drive plugged in, those runs
+(`list`, `verify`, `to-stick`, `phase2`, `cycle`) took a conf of one's own,
+kept outside the repo:
 
     cd testvm/realworld/backshot1
     sed -e 's/^BACKUP_LABEL=.*/BACKUP_LABEL=mybig512/' -e 's/^BACKUP_FSTYPE=.*/BACKUP_FSTYPE=xfs/' \
         -e '/^BACKUP_REPO=/d' a100.conf >~/backotter-work/a100-mybig512.conf
     ./backshot1 --on ~/backotter-work/a100-mybig512.conf list
 
-`mybig512` was a rescue disk as well from 2026-12-06 to 2026-12-13; since
-then it is a plain backup drive again (its partition 4, the runs; the image's
-partitions 1-3 are gone), so the A100's own stick stays in.  Install commands
-in docs/ that read an ISO from `/mnt/bs1-backup` need it copied to the new
-drive first.
+`mybig512` was a rescue disk as well from 2026-12-06 to 2026-12-13; then
+a plain backup drive again (its partition 4, the runs; the image's
+partitions 1-3 gone) until it left, so the A100's own stick stays in.
+Install commands in docs/ and below that read an ISO, a bootstrap tree or
+Slackware's `slackware-cache` from mybig512 at `/mnt/bs1-backup` need it
+copied from Bigfoot's copy to the testbed's drive first.
 
 ## Before a run
 
@@ -418,9 +430,9 @@ processes that hold it (`fuser -vm`, else from `/proc`); only then `umount
 file system (no `/sys/fs/xfs/NAME`, and the partition opens with
 `O_EXCL`), since a lazy unmount only hides a file system something still
 holds.  It says `NOT SAFE TO PULL` and exits 1 when that time runs out, or
-when anything else on the drive's disk is mounted, swap or mapped: mybig512
-is a rescue disk too, and a stick booted from it (not from RAM) has
-`/cdrom` there.  With no drive there it says so, and that it is safe.
+when anything else on the drive's disk is mounted, swap or mapped: a drive
+may be a rescue disk too (mybig512 was, 2026-12-06 to 2026-12-13), and a
+stick booted from it (not from RAM) has `/cdrom` there.  With no drive there it says so, and that it is safe.
 
 With the drive unplugged (a run from RAM, say), the drive's `bs1-to-stick`
 can't run, so:
@@ -827,7 +839,8 @@ slackpkg's mirror is the pin itself,
 `file:///mnt/bs1-backup/slackware-cache/current-20261121/`, never live
 -current, so `slackpkg update` and `upgrade-all` keep the machine on its
 pin (with mybig512 mounted at /mnt/bs1-backup; without it slackpkg finds no
-mirror and stops).  Only series a, ap, d, l and n are in the pin, so
+mirror and stops; since 2026-12-14 the pin is in mybig512's copy on Bigfoot,
+`tree/slackware-cache`, and goes onto a testbed's drive by hand).  Only series a, ap, d, l and n are in the pin, so
 `slackpkg install` of anything else fails.  (Until 2026-11-22 the bootstrap
 wrote osuosl's slackware64-current there; the Thinkpad's
 `/etc/slackpkg/mirrors` was changed by hand, and `slackpkg update` against
@@ -994,8 +1007,8 @@ it takes a while (two DKMS builds of zfs, ~1.5 GB of packages):
     sudo env BACKUP_LABEL=bs1-a100 BACKUP_FSTYPE=ext4 \
         bash /mnt/bs1-backup/backshot1/void-zbm/void-zbm-bootstrap.sh --detach SERIAL a100
 
-(or from a copy in the stick's `/tmp`: it finds that drive, by default LABEL=mybig512, and mounts it
-at `/mnt/bs1-backup` itself).  It refuses a SERIAL that isn't exactly one
+(or from a copy in the stick's `/tmp`: it finds that drive, by default LABEL=mybig512, gone since
+2026-12-14, so name the drive as above, and mounts it at `/mnt/bs1-backup` itself).  It refuses a SERIAL that isn't exactly one
 NVMe disk with a `/dev/disk/by-id/nvme-*_SERIAL` link, or the disk the
 drive is on.  Wait for `/run/bko-void-zbm/exit` (a dropped SSH connection
 doesn't stop the run; the log is `/run/bko-void-zbm/install.log`): success
@@ -2611,8 +2624,10 @@ machine.  By hand, once, before the import:
    keeps only its bcrypt in `/etc/restic-rest-server/htpasswd`, so it comes
    from where the user keeps it).
 2. m@Bigfoot reaches `m@chopin.local` (and the other enabled hosts, for
-   bootstrap inputs) by ssh with BatchMode; m on Chopin has `sudo -n`
-   (the import reads mybig512's root-only files through it).
+   bootstrap inputs) by ssh with BatchMode; m on Bigfoot has `sudo -n`
+   (the import reads the root-only files of mybig512's copy, there on
+   Bigfoot, through it; until 2026-12-14 it read the drive on Chopin, with
+   m's `sudo -n` there).
 3. Debian packages: `libarchive-tools` (bsdtar), `iputils-ping`,
    `net-tools` or `iproute2`, `openssh-client`, `python3`, and
    `libnss-mdns` with avahi for the `.local` names (`bs1-all check` looks
@@ -2647,17 +2662,26 @@ minutes.  Attended rows come first in each lane ("Attended runs go first").
 **Before a start.**
 
 - The library: `bs1-all/bs1-import-library --dry-run`, then without
-  `--dry-run`, on the controller.  It copies each `import: copy` row's
-  repository from mybig512 (`--source HOST:DIR`, by default
-  `m@chopin.local:/mnt/mybig512/backshot1`: the drive, mounted read-only on
-  Chopin) to the REST server, through the REST protocol from that host,
-  byte for byte, and checks it (`--check structure`, or `read-data`).
-  mybig512's `keys/` and every `repo-password` are root's, so it reads
-  them through `sudo -n` on Chopin (`--sudo auto`, it says so; `--sudo no`
-  never).  It records each run on the controller in
+  `--dry-run`, on Bigfoot.  It copies each `import: copy` row's
+  repository from mybig512's copy (`--source [HOST:]DIR`, by default
+  `m@bigfoot.local:/media/DantePool/backotter-backshots/mybig512-20261213/tree/backshot1`,
+  read only) to the REST server, through the REST protocol, byte for
+  byte, and checks it (`--check structure`, or `read-data`, with
+  `~/backotter-work/bko-bin/linux-arm64/rustic-bko` on Bigfoot, `linux/` on
+  an amd64 source host; `--rustic` names another).  A source on the
+  machine it runs on (its own name, `localhost`, or a bare `/DIR`) is read
+  there with `sh -c`, no ssh (Bigfoot has none to itself); from any other
+  controller it would ssh to Bigfoot, which CLAUDE.md leaves to Chopin.
+  The copy's `keys/` and every `repo-password` are root's, so it reads
+  them through `sudo -n` (`--sudo auto`, it says so; `--sudo no` never).
+  It records each run on the controller in
   `~/backotter-work/backshot1-runs/SERIAL/RUN` with its `repo-url`, and
   mybig512's passphrase in `~/.ssh/backshot1/mybig512-disk-passphrase`.
-  The dry run from the Mac on 2026-12-14 found all 44 runs (142.8 GiB).
+  The dry run from the Mac on 2026-12-14 (source: the drive on Chopin)
+  found all 44 runs (142.8 GiB); the one on Bigfoot at 16:13Z that day
+  (source: the copy) found them too, every one already in the store
+  (`store=same`, nothing to upload) with its record there, and
+  mybig512's passphrase the same.
   It never deletes, and runs again safely (a partial copy is resumed).  A
   library row with no record parks at `lane.start`; the two `import: none`
   rows (KaOS on x13, TUXEDO on g3) take theirs from the testbed's drive by

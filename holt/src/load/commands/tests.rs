@@ -9170,3 +9170,390 @@ fn audit_zfs7_a_default_under_a_parent_that_differs() {
     .collect();
     assert!(missing.is_empty(), "{missing:#?}");
 }
+
+// ---- Audit 2026-12-14, the crypto area (crypto-1 .. crypto-8) --------------
+
+/// vda2's content as `bios_mbr` has it (its swap), and its fstab line.
+const BIOS_SWAP: &str = r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#;
+const BIOS_SWAP_FSTAB: &str = r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#;
+const DATA_UUID: &str = "da7ada7a-0000-4000-8000-000000000002";
+
+/// `from` replaced in `t`, which must have it.
+fn swapped(t: &str, from: &str, to: &str) -> String {
+    assert!(t.contains(from), "the sample changed, no {from}");
+    t.replacen(from, to, 1)
+}
+
+/// A crypttab of one line, for the LUKS2 container on `under`.
+fn data_crypttab(under: &str, key: Option<&str>, options: &[&str]) -> String {
+    let key = key.map_or("null".into(), |k| format!("\"{k}\""));
+    let options: Vec<String> = options.iter().map(|o| format!("\"{o}\"")).collect();
+    format!(
+        r#""crypttab": [{{"name": "data", "device": "UUID={DATA_UUID}", "key_file": {key}, "options": [{}], "resolves_to": "{under}"}}]"#,
+        options.join(", ")
+    )
+}
+
+/// A LUKS2 container's content, `header` its further fields, each after a
+/// comma.
+fn data_content(header: &str) -> String {
+    format!(
+        r#""content": {{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{DATA_UUID}", "label": null, "version": "2"{header}}}"#
+    )
+}
+
+/// `bios_mbr` with vda2, its swap, a LUKS2 data container instead: open as
+/// `data`, its ext4 on dm-0 at /srv, its crypttab line's key field `key`.
+fn data_luks(header: &str, key: Option<&str>, options: &[&str]) -> String {
+    let t = swapped(&sample::bios_mbr(), BIOS_SWAP, &data_content(header));
+    let t = swapped(
+        &t,
+        r#""dm_devices": []"#,
+        r#""dm_devices": [{"name": "dm-0", "kind": "dm", "size_bytes": 1982857216, "slaves": ["vda2"], "holders": [],
+            "content": {"type": "ext4", "usage": "filesystem", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "label": null, "block_size": 4096, "blocks": 484096, "size_bytes": 1982857216, "blocks_per_group": 32768, "inode_size": 256, "free_blocks": 400000, "features": ["has_journal", "extent", "64bit"]},
+            "dm": {"dm_name": "data", "mapper_path": "/dev/mapper/data", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
+    );
+    let t = swapped(
+        &t,
+        BIOS_SWAP_FSTAB,
+        r#",
+      {"spec": "/dev/mapper/data", "file": "/srv", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "dm-0"}"#,
+    );
+    swapped(&t, r#""crypttab": null"#, &data_crypttab("vda2", key, options))
+}
+
+fn built_pairs(json: &str, pairs: &[(&str, &str)]) -> Built {
+    let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: pairs.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+/// Every step of every stage, as the text plan has them (the whys too).
+fn every_step(b: &Built) -> String {
+    b.stages.iter().map(|(_, c)| text(c)).collect()
+}
+
+/// The commands alone: `every_step` without its comment lines.
+fn every_command(b: &Built) -> String {
+    every_step(b)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The commands that set a passphrase typed at the terminal on `dev`: a
+/// luksFormat with no --key-file, or a luksAddKey naming the device alone
+/// after its options.
+fn typed_keyslots<'a>(b: &'a Built, dev: &str) -> Vec<&'a Cmd> {
+    b.stages
+        .iter()
+        .flat_map(|(_, c)| c)
+        .filter(|c| {
+            let a = &c.argv;
+            if a.len() < 3 || a[0] != "cryptsetup" || a.last().is_none_or(|l| l != dev) {
+                return false;
+            }
+            let keyed = a.iter().any(|x| x.starts_with("--key-file="));
+            (a[1] == "luksFormat" && !keyed)
+                || (a[1] == "luksAddKey" && a[2..a.len() - 1].iter().all(|x| x.starts_with("--")))
+        })
+        .collect()
+}
+
+const ARGON2_SLOT0: &str = r#"{"id": "0", "type": "luks2", "key_bits": 512, "kdf": "argon2id", "kdf_time": 4, "kdf_memory": 1048576, "kdf_cpus": 4}"#;
+
+/// crypto-1: a LUKS container on a partition or a whole disk that was
+/// closed when the dump was made (crypttab `noauto`) gets its partition or
+/// disk made anew and nothing on it, and no backup of files has what was in
+/// it: load must refuse it or say so.
+#[test]
+fn a_closed_luks_container_off_lvm_is_not_silently_left_empty() {
+    let base = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let partition = swapped(&base, BIOS_SWAP, &data_content(""));
+    let partition = swapped(
+        &partition,
+        r#""crypttab": null"#,
+        &data_crypttab("vda2", None, &["luks", "noauto"]),
+    );
+    let whole = swapped(
+        &sample::bios_mbr(),
+        r#""content": null, "boot_code": {"kind": "grub2"}
+    }"#,
+        &format!(
+            r#""content": null, "boot_code": {{"kind": "grub2"}}
+    }}, {{"name": "vdc", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null, "partition_table": null, "partitions": [], {}}}"#,
+            data_content("")
+        ),
+    );
+    let whole = swapped(
+        &whole,
+        r#""crypttab": null"#,
+        &data_crypttab("vdc", None, &["luks", "noauto"]),
+    );
+    let mut silent = Vec::new();
+    for (what, json, src, dst, pairs) in [
+        ("partition", &partition, "vda2", "/dev/vdb", &[("vda", "vdb")][..]),
+        ("whole disk", &whole, "vdc", "/dev/vdd", &[("vda", "vdb"), ("vdc", "vdd")][..]),
+    ] {
+        let b = built_pairs(json, pairs);
+        let steps = every_command(&b);
+        // The target is written, and nothing makes the container.
+        assert!(steps.contains(dst), "{what}: {steps}");
+        assert!(!steps.contains("cryptsetup"), "{what}: {steps}");
+        if !b.problems.iter().chain(&b.notes).any(|m| m.contains(src)) {
+            silent.push(format!(
+                "{what} ({src}): problems {:?}, notes {:?}",
+                b.problems, b.notes
+            ));
+        }
+    }
+    assert!(silent.is_empty(), "nothing is said of a closed container: {silent:#?}");
+}
+
+/// crypto-2: crypttab names a key file and the source's header had two
+/// keyslots no token holds (the install's passphrase and the key file's):
+/// the passphrase's must be made again (asked for), or load must say that
+/// it isn't.
+#[test]
+fn a_passphrase_keyslot_beside_a_crypttab_key_file_is_not_dropped_silently() {
+    let slots = format!(
+        r#", "keyslots": [{ARGON2_SLOT0}, {}], "tokens": []"#,
+        ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#)
+    );
+    let b = built_from(&data_luks(&slots, Some("/etc/keys/data.key"), &["luks"]), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let steps = every_command(&b);
+    assert!(
+        steps.contains(&format!("--key-file={RUN_DIR}/keys/data /dev/vdb2\n"))
+            && steps.contains("cryptsetup luksRemoveKey /dev/vdb2"),
+        "{steps}"
+    );
+    let said = b
+        .problems
+        .iter()
+        .chain(&b.notes)
+        .any(|m| m.contains("passphrase") || m.contains("keyslot"));
+    assert!(
+        said || !typed_keyslots(&b, "/dev/vdb2").is_empty(),
+        "the source's passphrase keyslot is neither made again nor spoken of: notes {:?}\n{steps}",
+        b.notes
+    );
+}
+
+/// crypto-3: the keyslot a new passphrase gets.  GRUB reading / through the
+/// container needs a PBKDF2 one (the source's GRUB opened it by its second,
+/// argon2id first); and a cheap PBKDF2 key-file slot listed first mustn't
+/// set a typed passphrase's cost.
+#[test]
+fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
+    const PBKDF2: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
+    let layout = |slots: &str, key: Option<&str>, grub: bool| {
+        let t = swapped(
+            &sample::luks_keyfile(),
+            r#""label": null, "version": "2"}, "x""#,
+            &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
+        );
+        // / holds /boot: no file system of its own for it.
+        let t = swapped(
+            &t,
+            r#",
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
+            "",
+        );
+        let t = swapped(
+            &t,
+            r#""mounts": []"#,
+            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+        );
+        let t = match key {
+            Some(_) => t,
+            None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
+        };
+        if grub {
+            swapped(
+                &t,
+                r#""grub": {"debconf""#,
+                r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
+            )
+        } else {
+            t
+        }
+    };
+    let passphrase = |b: &Built| {
+        let c = typed_keyslots(b, "/dev/vdb3");
+        assert_eq!(c.len(), 1, "{}", every_command(b));
+        c[0].shell()
+    };
+    let mut wrong = Vec::new();
+    let grub_slots = format!("{ARGON2_SLOT0}, {PBKDF2}");
+    for (what, key) in [("key file", Some("/etc/keys/root.key")), ("typed", None)] {
+        let b = built_from(&layout(&grub_slots, key, true), &[]);
+        let c = passphrase(&b);
+        if !c.contains("--pbkdf=pbkdf2") && b.problems.is_empty() {
+            wrong.push(format!("GRUB's passphrase ({what}), no problem: {c}"));
+        }
+    }
+    let cheap = PBKDF2
+        .replace(r#""id": "1""#, r#""id": "0""#)
+        .replace("2000000", "1000");
+    let slow = ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#);
+    let b = built_from(&layout(&format!("{cheap}, {slow}"), None, false), &[]);
+    let c = passphrase(&b);
+    if c.contains("--pbkdf-force-iterations=1000 ") {
+        wrong.push(format!("a typed passphrase at 1000 PBKDF2 iterations: {c}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// crypto-5: crypttab's `key-slot=` has cryptsetup try that slot alone, so
+/// the key file's (or the passphrase's) keyslot must be made in it, or load
+/// must refuse.
+#[test]
+fn crypttab_key_slot_is_the_slot_the_key_gets() {
+    let mut wrong = Vec::new();
+    for (key, slot) in [(Some("/etc/keys/data.key"), 0), (None, 1)] {
+        let option = format!("key-slot={slot}");
+        let b = built_from(&data_luks("", key, &["luks", &option]), &[]);
+        let cryptsetup: Vec<String> = every_command(&b)
+            .lines()
+            .filter(|l| l.contains("cryptsetup "))
+            .map(str::to_string)
+            .collect();
+        assert!(cryptsetup.iter().any(|l| l.contains("luksFormat")), "{cryptsetup:#?}");
+        let pinned = cryptsetup.iter().any(|l| {
+            [format!("key-slot={slot}"), format!("key-slot {slot}"), format!(" -S {slot}")]
+                .iter()
+                .any(|x| l.contains(x.as_str()))
+        });
+        if !pinned && !b.problems.iter().any(|p| p.contains("key-slot")) {
+            wrong.push(format!(
+                "{option}, key {key:?}: problems {:?}, {cryptsetup:#?}",
+                b.problems
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "key-slot= isn't honoured: {wrong:#?}");
+}
+
+/// crypto-6: KDE Linux and GNOME OS with a second disk, a LUKS2 data
+/// container that crypttab opens with a key file.  It is made with a
+/// temporary key, which the boot stage wipes: the key file's keyslot must
+/// be added first, or load must refuse.
+#[test]
+fn a_crypttab_key_file_gets_its_keyslot_on_the_image_based_systems_too() {
+    let mut wrong = Vec::new();
+    for os in ["kdelinux", "gnomeos51"] {
+        let j = std::fs::read_to_string(format!(
+            "{}/tests/corpus/{os}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let plain = built_pairs(&j, &[("vda", "vdb")]);
+        assert!(plain.problems.is_empty(), "{os}: {:?}", plain.problems);
+        let mut v = crate::json::parse(&j).unwrap();
+        let mut push = |section: &str, x: String| {
+            let Some(Value::Arr(a)) = v.at_mut(&["storage", section]) else {
+                panic!("{os}: no storage.{section}")
+            };
+            a.push(crate::json::parse(&x).unwrap());
+        };
+        push(
+            "disks",
+            format!(
+                r#"{{"name": "vdc", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "partition_table": null, "partitions": [], {}}}"#,
+                data_content("")
+            ),
+        );
+        push(
+            "dm_devices",
+            r#"{"name": "dm-9", "kind": "dm", "size_bytes": 1056964608, "slaves": ["vdc"], "holders": [],
+                "content": {"type": "ext4", "usage": "filesystem", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "label": null, "block_size": 4096, "blocks": 258048, "size_bytes": 1056964608, "blocks_per_group": 32768, "inode_size": 256, "free_blocks": 200000, "features": ["has_journal", "extent", "64bit"]},
+                "dm": {"dm_name": "data", "mapper_path": "/dev/mapper/data", "target": "crypt", "crypt_type": "LUKS2"}}"#
+                .into(),
+        );
+        let tab = crate::json::parse(&format!(
+            "{{{}}}",
+            data_crypttab("vdc", Some("/etc/keys/data.key"), &["luks"])
+        ))
+        .unwrap();
+        v.at_mut(&["storage"])
+            .unwrap()
+            .put("crypttab", tab.get("crypttab").unwrap().clone());
+        let b = built_pairs(&v.compact(), &[("vda", "vdb"), ("vdc", "vdd")]);
+        let boot = text(b.stage(Stage::Boot));
+        assert!(
+            every_command(&b).contains(&format!("of={RUN_DIR}/keys/data ")),
+            "{os}: {}",
+            every_command(&b)
+        );
+        assert!(boot.contains(&format!("rm -rf {RUN_DIR}/keys\n")), "{os}: {boot}");
+        let added = boot
+            .lines()
+            .any(|l| l.contains("luksAddKey") && l.contains("/etc/keys/data.key"));
+        if !added && b.problems.is_empty() {
+            wrong.push(format!(
+                "{os}: the temporary key is made and wiped, the key file never added; notes {:?}",
+                b.notes
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// crypto-7: a LUKS2 container with a passphrase and a systemd-tpm2 token,
+/// no kept header: the new header has no token, and the text-mode load must
+/// say so.
+#[test]
+fn a_dropped_tpm2_token_is_said_in_the_text_plan() {
+    let header = format!(
+        r#", "keyslots": [{ARGON2_SLOT0}, {{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha512", "kdf_iterations": 1000}}], "tokens": [{{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}}]"#
+    );
+    let b = built_from(&data_luks(&header, None, &["luks"]), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let steps = every_step(&b);
+    assert!(steps.contains("cryptsetup luksFormat "), "{steps}");
+    let all = format!("{steps}{}{}", b.problems.join("\n"), b.notes.join("\n")).to_lowercase();
+    assert!(
+        all.contains("tpm2") || all.contains("token"),
+        "nothing says the TPM2 token doesn't come back: notes {:?}\n{steps}",
+        b.notes
+    );
+}
+
+/// crypto-8: OPAL hardware encryption (cryptsetup luksFormat --hw-opal and
+/// --hw-opal-only: the segment's type, the header's requirement `opal`) is
+/// either made again as such, or load says it isn't.
+#[test]
+fn an_opal_segment_is_not_remade_as_software_luks_silently() {
+    let mut wrong = Vec::new();
+    for (kind, cipher) in [
+        ("hw-opal-crypt", r#", "encryption": "aes-xts-plain64", "sector_size": 512"#),
+        ("hw-opal", ""),
+    ] {
+        let header = format!(
+            r#", "segments": [{{"id": "0", "type": "{kind}", "offset": "16777216", "size": "dynamic"{cipher}}}], "config_requirements": {{"mandatory": ["opal"]}}"#
+        );
+        let b = built_from(&data_luks(&header, None, &["luks"]), &[]);
+        let steps = every_command(&b);
+        let said = b.problems.iter().chain(&b.notes).any(|m| {
+            let m = m.to_lowercase();
+            m.contains("opal") || m.contains("hardware encr")
+        });
+        if !said && !steps.contains("--hw-opal") {
+            let format: Vec<&str> = steps.lines().filter(|l| l.contains("luksFormat")).collect();
+            wrong.push(format!(
+                "{kind}: problems {:?}, notes {:?}, {format:?}",
+                b.problems, b.notes
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "OPAL comes back as software LUKS2, unsaid: {wrong:#?}");
+}

@@ -7989,6 +7989,64 @@ fn luks_restored_key_file_with_and_without_key_file() {
     );
 }
 
+/// Audit 2026-12-14 crypto-4: a second disk, a LUKS2 data container that
+/// crypttab opens with no key field (`none`) and whose key file systemd
+/// finds by name, /etc/cryptsetup-keys.d/data.key: the source unlocks it
+/// unattended.  The restore makes a new passphrase's keyslot; the key file
+/// must get its keyslot too, or load must say it won't open the container.
+#[test]
+fn a_key_file_systemd_finds_by_name_is_not_left_without_its_keyslot_silently() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let root_uuid = "e1e01005-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
+    let data_uuid = "da7ada7a-0000-4000-8000-000000000004";
+    let t = elementary(true);
+    let fs = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, "");
+    t.disk("vdc", "254:32", &luks::sample::luks2_plain(data_uuid, ""), 512)
+        .file("/sys/block/vdc/device/model", "")
+        .disk("dm-3", "253:3", &fs, 512)
+        .file("/sys/block/dm-3/dm/name", "data\n")
+        .file(
+            "/sys/block/dm-3/dm/uuid",
+            format!("CRYPT-LUKS2-{}-data\n", data_uuid.replace('-', "")),
+        )
+        .file("/sys/block/dm-3/slaves/vdc", "")
+        .file("/sys/block/vdc/holders/dm-3", "")
+        .symlink("/dev/mapper/data", "../dm-3")
+        .file(
+            "/etc/crypttab",
+            format!("cryptdata UUID={root_uuid} none luks\ndata UUID={data_uuid} none luks\n"),
+        )
+        .file("/etc/cryptsetup-keys.d/data.key", "0123456789abcdef");
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(s(&v, &["storage", "crypttab", "1", "resolves_to"]), "vdc");
+    let l = Layout::from_json(v).unwrap();
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let b = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdb".into()), ("vdc".into(), "vdd".into())],
+            ..Mapping::default()
+        },
+    );
+    let steps: String = b.stages.iter().map(|(_, c)| plan_text_of(c)).collect();
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        steps
+            .lines()
+            .any(|l| l.starts_with("cryptsetup luksFormat ") && l.ends_with(" /dev/vdd")),
+        "{steps}"
+    );
+    let all = format!("{steps}{}", b.notes.join("\n"));
+    assert!(
+        all.contains("cryptsetup-keys.d") || all.contains("data.key"),
+        "no keyslot for /etc/cryptsetup-keys.d/data.key, and nothing said: notes {:?}\n{steps}",
+        b.notes
+    );
+}
+
 /// OG4 C-LOAD: `luks_restored_key_file_with_and_without_key_file` on a
 /// LUKS1 container (Manjaro's Calamares pattern: the passphrase in slot 0,
 /// /crypto_keyfile.bin in slot 1, the key file in the initramfs, GRUB's

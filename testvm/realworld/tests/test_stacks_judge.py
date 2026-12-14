@@ -241,28 +241,41 @@ class AliasDirTimesTest(unittest.TestCase):
     """leap16's mount points in /.snapshots/1/snapshot (2026-12-14): their times must be the
     source's, though judge.py excuses them and both restores may be wrong alike."""
 
-    AT = ".snapshots/1/snapshot"
-
     def setUp(self):
-        self.rx = sj.ALIAS_DIRS["leap16"]
-        self.src = {p: {"type": "dir"} for p in ("home", f"{self.AT}/home", f"{self.AT}/boot/grub2/i386-pc",
-                                                 f"{self.AT}/usr", f"{self.AT}/home/m")}
+        self.dirs = sj.ALIAS_DIRS["leap16"]
+        self.src = {p: {"type": "dir", "atime": 5, "mtime": 7} for p in (*self.dirs, "home", ".snapshots/1/snapshot/usr")}
+        self.new = {p: dict(e) for p, e in self.src.items()}
+
+    def times(self):
+        return sj.alias_dir_times(self.dirs, self.src, self.new)
 
     def test_all_the_same(self):
-        ok, what = sj.alias_dir_times(self.rx, self.src, {("atime (dirs)", "home"), ("atime (dirs)", f"{self.AT}/usr"),
-                                                          ("selinux", f"{self.AT}/home")})
+        self.new["home"]["atime"] = 6               # not one of them
+        self.new[self.dirs[0]]["selinux"] = "x"     # not a time
+        ok, what = self.times()
         self.assertTrue(ok, what)
-        self.assertIn("2 mount points", what)
+        self.assertIn("10 mount points", what)
 
-    def test_a_wrong_time_or_a_lost_one(self):
-        for kind in ("atime (dirs)", "mtime (dirs)", "missing", "type"):
-            ok, what = sj.alias_dir_times(self.rx, self.src, {(kind, f"{self.AT}/home")})
+    def test_a_wrong_time(self):
+        for k in ("atime", "mtime"):
+            self.setUp()
+            self.new[self.dirs[1]][k] = 6
+            ok, what = self.times()
             self.assertFalse(ok)
-            self.assertIn(f"1 difference(s) of atime or mtime: {kind} {self.AT}/home", what)
+            self.assertIn(f"1 difference(s) of atime or mtime: {k} .snapshots/1/snapshot/home", what)
 
-    def test_none_recorded(self):
-        # Nothing tested is no pass.
-        self.assertFalse(sj.alias_dir_times(self.rx, {"home": {"type": "dir"}}, set())[0])
+    def test_every_one_with_its_atime_in_both_records(self):
+        # One left out, or recorded without its atime, is no pass: nothing was tested.
+        for rec, who in (("src", "the source's"), ("new", "the restore's")):
+            for change, say in ((lambda r: r.pop(self.dirs[3]), "no directory in"),
+                                (lambda r: r[self.dirs[3]].pop("atime"), "no atime in"),
+                                (lambda r: r[self.dirs[3]].update(type="file"), "no directory in")):
+                self.setUp()
+                change(getattr(self, rec))
+                ok, what = self.times()
+                self.assertFalse(ok)
+                self.assertIn(f"{self.dirs[3]}: {say} {who} record", what)
+        self.assertFalse(sj.alias_dir_times(self.dirs, {}, {})[0])
 
     def test_only_leap16(self):
         self.assertEqual(list(sj.ALIAS_DIRS), ["leap16"])

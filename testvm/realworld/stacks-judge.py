@@ -99,20 +99,26 @@ INTENDED_OPEN: dict[str, list[tuple[str, str]]] = {
 # Checked by themselves (alias_dir_times): judge.py excuses the times of any directory with
 # nothing below it there, and step 2 puts a path where both restores are wrong in a bucket of
 # its own, so a wrong atime passed until load put these back (the user's B1, 2026-12-14).
-ALIAS_DIRS = {"leap16": re.compile(r"^\.snapshots/1/snapshot/(\.snapshots|home|var|opt|root|srv|usr/local|boot/efi|"
-                                   r"boot/grub2/i386-pc|boot/grub2/x86_64-efi)$")}
+ALIAS_DIRS = {"leap16": tuple(f".snapshots/1/snapshot/{d}" for d in (
+    ".snapshots", "home", "var", "opt", "root", "srv", "usr/local", "boot/efi", "boot/grub2/i386-pc",
+    "boot/grub2/x86_64-efi"))}
 
 
-def alias_dir_times(rx: re.Pattern, src: dict, pairs: set) -> tuple[bool, str]:
-    """Whether each directory of SRC (the source's record) that RX names has the source's atime
-    and mtime in the restore: PAIRS, the (kind, path)s where the two differ."""
-    dirs = sorted(p for p, e in src.items() if rx.search(p) and e.get("type") == "dir")
-    bad = sorted({(k, p) for k, p in pairs if rx.search(p)
-                  and (k.startswith(("atime", "mtime")) or k in ("missing", "type"))})
-    if not dirs:
-        return False, "none of them in the source's record"
+def alias_dir_times(dirs: tuple[str, ...], src: dict, new: dict) -> tuple[bool, str]:
+    """Whether each of DIRS is a directory with an atime and an mtime in both records, SRC (the
+    source's) and NEW (the restore's), and those are the same: a record without one fails."""
+    bad = []
+    for p in dirs:
+        s, n = src.get(p) or {}, new.get(p) or {}
+        for who, e in (("the source's", s), ("the restore's", n)):
+            if e.get("type") != "dir":
+                bad.append(f"{p}: no directory in {who} record")
+            else:
+                bad += [f"{p}: no {k} in {who} record" for k in ("atime", "mtime") if e.get(k) is None]
+        if s.get("type") == n.get("type") == "dir":
+            bad += [f"{k} {p}" for k in ("atime", "mtime") if s.get(k) != n.get(k)]
     return not bad, (f"{len(dirs)} mount points the root shows bare in its slot, {len(bad)} difference(s) of atime or mtime"
-                     + (f": {', '.join(f'{k} {p}' for k, p in bad[:12])}" if bad else ""))
+                     + (f": {', '.join(bad[:12])}" if bad else ""))
 
 
 def log(msg: str) -> None:
@@ -494,7 +500,7 @@ def compare(a: argparse.Namespace) -> int:
         res.setdefault("intended_paths", {})[why] = {"in_source": in_src[:40], "new_differs": new_bad[:40]}
         print(f"info {why}: {len(in_src)} source path(s); NEW differs from the source at {len(new_bad)}: {new_bad[:8]}")
     if g in ALIAS_DIRS:
-        check("alias dirs' times", *alias_dir_times(ALIAS_DIRS[g], S, sn_pairs))
+        check("alias dirs' times", *alias_dir_times(ALIAS_DIRS[g], S, N))
     # 3. The ESP copies.
     for p in sorted(glob.glob(os.path.join(out, "fsmeta-src-esp-*.json.gz"))):
         key = p.split("fsmeta-src-esp-")[1].removesuffix(".json.gz")

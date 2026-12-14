@@ -2013,10 +2013,12 @@ fn bootloader_id_of_several_esp_dirs() {
         );
         assert_eq!(id_of("debian", lsb, &no_fb), "debian");
     }
-    // Ubuntu's grub-install (2.12 and later, by grub2-common's version)
-    // overwrites the fallback by default, so nothing says it is left as
-    // restored; the steps themselves are the same, and a --reformat that
-    // reaches GRUB's filesystem is refused as elsewhere, saying why.
+    // Ubuntu's grub-install writes the fallback by default, but is told not
+    // to over another directory's loader (--no-extra-removable): the plan
+    // says what Debian's does, not renewed, and a --reformat that reaches
+    // GRUB's filesystem is refused alike.  A fallback that is a copy of
+    // nothing found is written as ever: from 2.12 on (by grub2-common's
+    // version), nothing says it is left as restored.
     let ubuntu_beside = |fb: &str| {
         format!(
             r#"{{"path": "EFI/BOOT/BOOTX64.EFI"{fb}}}, {{"path": "EFI/arch/grubx64.efi"}}, {{"path": "EFI/ubuntu/grubx64.efi"}}, {{"path": "EFI/ubuntu/shimx64.efi"}}"#
@@ -2036,42 +2038,41 @@ fn bootloader_id_of_several_esp_dirs() {
             text(b.stage(Stage::Boot)),
         )
     };
-    let overwritten = "the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's loader, and is overwritten: GRUB is written to EFI/ubuntu, and this system's grub-install (Ubuntu's) writes EFI/ubuntu's loader to the fallback path too";
     let refused =
         "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's GRUB, ";
     let arch_fb = ubuntu_beside(r#", "same_as": "EFI/arch/grubx64.efi""#);
     let lone_fb = ubuntu_beside("");
     let reformat: &[&str] = &["--reformat", "/=ext4"];
-    let (_, _, plain) = with_grub(&arch_fb, "2.06-2ubuntu7.2", &[]);
-    for v in ["2.12-1ubuntu7.3", "2.14-2ubuntu2.1"] {
+    let plain = "\nchroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n";
+    let kept = "--bootloader-id=ubuntu --no-nvram\n";
+    for (v, ubuntus) in [
+        ("2.12-1ubuntu7.3", true),
+        ("2.14-2ubuntu2.1", true),
+        ("2.06-2ubuntu7.2", true),
+        ("2.12-9+deb13u2", false),
+    ] {
         let (p, n, t) = with_grub(&arch_fb, v, &[]);
         assert!(
-            n.contains(overwritten) && !n.contains("not renewed") && !p.contains("fallback"),
+            n.contains(&unrenewed("arch")) && !n.contains("overwritten") && !p.contains("fallback"),
             "{p}\n{n}"
         );
-        assert_eq!(t, plain);
-        let (p, n, _) = with_grub(&arch_fb, v, reformat);
-        assert!(
-            p.contains(&format!("{refused}which this system's grub-install"))
-                && !p.contains("not renewed")
-                && n.contains(overwritten),
-            "{p}\n{n}"
-        );
-        let (p, n, _) = with_grub(&lone_fb, v, reformat);
-        assert!(
-            !p.contains("fallback") && !n.contains("left as restored"),
-            "{p}\n{n}"
-        );
-    }
-    // Not Debian's, nor an Ubuntu's before 2.12.
-    for v in ["2.12-9+deb13u2", "2.06-2ubuntu7.2"] {
+        assert_eq!(t.contains("--no-extra-removable"), ubuntus, "{t}");
+        assert_eq!(t.contains(plain), !ubuntus, "{t}");
+        assert!(t.contains(kept), "{t}");
         let (p, n, _) = with_grub(&arch_fb, v, reformat);
         assert!(
             n.contains(&unrenewed("arch")) && p.contains(&format!("{refused}not renewed")),
             "{p}\n{n}"
         );
-        let (_, n, _) = with_grub(&lone_fb, v, reformat);
-        assert!(n.contains("left as restored"), "{n}");
+        let (p, n, t) = with_grub(&lone_fb, v, reformat);
+        assert!(!p.contains("fallback"), "{p}");
+        // Ubuntu's before 2.12, and Debian's: said to be left.
+        assert_eq!(
+            n.contains("left as restored"),
+            !(v.starts_with("2.12-1ubuntu") || v.starts_with("2.14")),
+            "{n}"
+        );
+        assert!(t.contains(plain), "{t}");
     }
     // Ubuntu beside Fedora: the ID's, though EFI/fedora comes first.
     let ubuntu = r#"{"path": "EFI/fedora/shimx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
@@ -4728,6 +4729,323 @@ fn debian_grub_removable_script_runs() {
         std::fs::read_to_string(format!("{t}/grubx64.efi")).unwrap(),
         "grub\n"
     );
+}
+
+/// The corpus's dump NAME with its first ESP's file list FILES (JSON), and
+/// its boot entries kept or not (ENTRIES).
+fn with_esp_files(name: &str, files: &str, entries: bool) -> String {
+    fn at<'v>(v: &'v mut Value, path: &[&str]) -> &'v mut Value {
+        path.iter().fold(v, |v, k| match v {
+            Value::Obj(kv) => &mut kv.iter_mut().find(|(x, _)| x == k).unwrap().1,
+            Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
+            _ => panic!("{k}: not an object or array"),
+        })
+    }
+    let j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/{name}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    *at(&mut v, &["boot", "esps", "0", "contents", "files"]) = crate::json::parse(files).unwrap();
+    if !entries {
+        *at(&mut v, &["boot", "efi", "entries"]) = Value::Arr(vec![]);
+    }
+    v.compact()
+}
+
+/// Ubuntu's grub-install writes the fallback path by default, so a
+/// fallback that is another system's, by the dump's ESP inventory, is kept
+/// with --no-extra-removable, with a boot entry (the usual dual boot) and
+/// without one; its own, one that is a copy of nothing found, none at all,
+/// and --removable get the command as ever (user, 2026-12-14;
+/// docs/design/sparky.md).
+#[test]
+fn ubuntu_grub_keeps_another_systems_fallback() {
+    let install = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram";
+    let own = r#"{"path": "EFI/ubuntu/grubx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
+    let esp = |rest: &str| format!("[{own}, {rest}]");
+    let boot = |name: &str, files: &str, entries: bool, extra: &[&str]| {
+        let b = built_from(&with_esp_files(name, files, entries), extra);
+        let bt = text(b.stage(Stage::Boot));
+        (b, bt)
+    };
+    // The step that keeps it: in the chroot, grub-install and its
+    // arguments in the argv, named grub-install in a `failed` event.
+    let keeps = |files: &str, entries: bool, other: &str| {
+        let (b, bt) = boot("ubuntu24-uefi", files, entries, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let c = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.iter().any(|a| a == "grub-install"))
+            .expect(&bt)
+            .clone();
+        let mut want = vec![
+            "chroot",
+            "/mnt/bko-target",
+            "sh",
+            "-c",
+            GRUB_KEEP_FALLBACK,
+            "sh",
+        ];
+        want.extend(install.split(' ').skip(2));
+        assert_eq!(c.argv, want);
+        assert_eq!(
+            crate::load::jsonout::program_of(&c).as_deref(),
+            Some("grub-install")
+        );
+        assert!(
+            bt.contains(&format!(
+                "EFI/BOOT/BOOTX64.EFI is a copy of {other}, not of EFI/ubuntu's loader"
+            )),
+            "{bt}"
+        );
+        // Once, and nothing else writes EFI/BOOT.
+        assert!(!bt.contains(&format!("\n{install}")), "{bt}");
+        assert!(!bt.contains("/EFI/BOOT"), "{bt}");
+        assert_eq!(bt.contains("efibootmgr --quiet --create"), entries, "{bt}");
+        b.notes.join("\n")
+    };
+    let of = |file: &str| {
+        esp(&format!(
+            r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "{file}"}}, {{"path": "{file}", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
+        ))
+    };
+    for file in [
+        "EFI/debian/shimx64.efi",
+        "EFI/fedora/shim.efi",
+        "EFI/arch/grubx64.efi",
+        "EFI/systemd/systemd-bootx64.efi",
+        "EFI/Microsoft/Boot/bootmgfw.efi",
+    ] {
+        for entries in [true, false] {
+            let n = keeps(&of(file), entries, file);
+            // With no entry, Debian's note (of a shim or GRUB by its own
+            // name); with one, none: the firmware doesn't boot the fallback.
+            let named =
+                !entries && (file.ends_with("/shimx64.efi") || file.ends_with("/grubx64.efi"));
+            assert_eq!(n.contains("not renewed"), named, "{file}: {n}");
+            assert!(!n.contains("overwritten"), "{file}: {n}");
+        }
+    }
+    // Named by the other's entry alone, or both naming a third; FAT's case.
+    keeps(
+        &esp(
+            r#"{"path": "EFI/Boot/bootx64.efi"}, {"path": "EFI/Debian/SHIMX64.EFI", "same_as": "EFI/Boot/bootx64.efi"}"#,
+        ),
+        true,
+        "EFI/Debian/SHIMX64.EFI",
+    );
+    keeps(
+        &esp(
+            r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/BOOT/a.efi"}, {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/a.efi"}"#,
+        ),
+        true,
+        "EFI/debian/shimx64.efi",
+    );
+
+    // As ever: its own (here also a copy of another directory's shim, the
+    // same signed one), one that is a copy of nothing found (nor of the
+    // file beside it in EFI/BOOT), and none.
+    let shared = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/tuxedo/shimx64.efi"},
+        {"path": "EFI/tuxedo/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/ubuntu/grubx64.efi"},
+        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
+    let lone = esp(r#"{"path": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/debian/shimx64.efi"}"#);
+    let beside = esp(
+        r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/BOOT/x.efi"}, {"path": "EFI/BOOT/x.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/debian/shimx64.efi"}"#,
+    );
+    let none = esp(r#"{"path": "EFI/debian/shimx64.efi"}"#);
+    for files in [shared, &lone, &beside, &none] {
+        for entries in [true, false] {
+            let (b, bt) = boot("ubuntu24-uefi", files, entries, &[]);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert!(
+                bt.contains(&format!("\n{install}\n")) && !bt.contains("extra-removable"),
+                "{files}: {bt}"
+            );
+            assert!(
+                !b.notes.iter().any(|n| n.contains("booting fallback")),
+                "{files}: {:?}",
+                b.notes
+            );
+        }
+    }
+
+    // --removable asks for it: the same boot stage whoever's it is.
+    let debs = of("EFI/debian/shimx64.efi");
+    let (b, bt) = boot("ubuntu24-uefi", &debs, true, &["--removable"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(bt, boot("ubuntu24-uefi", shared, true, &["--removable"]).1);
+    assert!(
+        bt.contains(&format!("*--no-extra-removable*) {install} ;; ")),
+        "{bt}"
+    );
+
+    // --reformat: refused with no entry, over a GRUB copy, as on Debian;
+    // a fallback no shim or GRUB is, left, said (not Windows's).
+    let reformat: &[&str] = &["--reformat", "/=xfs"];
+    let grub = of("EFI/arch/grubx64.efi");
+    let (b, bt) = boot("ubuntu24-uefi", &grub, false, reformat);
+    let p = b.problems.join("\n");
+    assert!(
+        p.contains("--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's GRUB, not renewed; ")
+            && !p.contains("overwrite"),
+        "{p}"
+    );
+    assert!(bt.contains("--no-extra-removable"), "{bt}");
+    let (b, bt) = boot("ubuntu24-uefi", &grub, true, reformat);
+    assert!(
+        !b.problems.iter().any(|p| p.contains("fallback")) && bt.contains("--no-extra-removable"),
+        "{:?}\n{bt}",
+        b.problems
+    );
+    for (file, said) in [
+        ("EFI/systemd/systemd-bootx64.efi", true),
+        ("EFI/Microsoft/Boot/bootmgfw.efi", false),
+    ] {
+        let (b, _) = boot("ubuntu24-uefi", &of(file), false, reformat);
+        let n = b.notes.join("\n");
+        assert_eq!(
+            n.contains("is no copy of EFI/ubuntu's loader and is left as restored"),
+            said,
+            "{n}"
+        );
+    }
+
+    // ARM64: BOOTAA64.EFI, shimaa64.efi; an x86 fallback beside is nothing
+    // to it.
+    let arm = r#"[{"path": "EFI/BOOT/BOOTAA64.EFI", "same_as": "EFI/debian/shimaa64.efi"},
+        {"path": "EFI/debian/shimaa64.efi", "same_as": "EFI/BOOT/BOOTAA64.EFI"},
+        {"path": "EFI/ubuntu/grubaa64.efi"}, {"path": "EFI/ubuntu/shimaa64.efi"}]"#;
+    let arm_install = install.replace("x86_64-efi", "arm64-efi");
+    let (b, bt) = boot("ubuntu26-arm64", arm, true, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        bt.contains("--no-extra-removable")
+            && bt.contains(" grub-install --target=arm64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n")
+            && bt.contains("EFI/BOOT/BOOTAA64.EFI is a copy of EFI/debian/shimaa64.efi")
+            && !bt.contains(&format!("\n{arm_install}")),
+        "{bt}"
+    );
+    let (_, bt) = boot("ubuntu26-arm64", &debs, true, &[]);
+    assert!(bt.contains(&format!("\n{arm_install}\n")), "{bt}");
+
+    // Debian's grub-install doesn't write it: a real Debian's command as it
+    // was, beside Ubuntu's fallback too, with an entry or not.
+    let deb = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/ubuntu/shimx64.efi"},
+        {"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
+    for entries in [true, false] {
+        let (_, bt) = boot("debian13-4kn", deb, entries, &[]);
+        assert!(
+            bt.contains(&format!("\n{}\n", install.replace("=ubuntu", "=debian")))
+                && !bt.contains("extra-removable"),
+            "{bt}"
+        );
+    }
+}
+
+/// With no version of GRUB's package in the dump, the os-release ID says
+/// whose grub-install it is.
+#[test]
+fn ubuntu_grub_by_os_id() {
+    let files = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/ubuntu/shimx64.efi"}]"#;
+    let j = with_esp_files("ubuntu24-uefi", files, true)
+        .replace(r#""grub2-common":"#, r#""x-grub2-common":"#)
+        .replace(r#""grub-common":"#, r#""x-grub-common":"#);
+    let bt = |j: &str| text(built_from(j, &[]).stage(Stage::Boot));
+    assert!(bt(&j).contains("--no-extra-removable"));
+    // Mint's Debian edition has Mint's ID and Debian's GRUB: by its version.
+    let lmde =
+        with_esp_files("ubuntu24-uefi", files, true).replace("2.12-1ubuntu7.3", "2.12-9+deb13u2");
+    assert!(!bt(&lmde).contains("extra-removable"));
+}
+
+/// `GRUB_KEEP_FALLBACK` run by sh as the plan has it, on fake
+/// grub-installs: --no-extra-removable is given when its --help lists it
+/// (on standard output or error), else the command is as planned; its exit
+/// status is the step's.  The fake writes EFI/BOOT unless told not to, as
+/// Ubuntu's does.
+#[test]
+fn grub_keep_fallback_runs() {
+    let files = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
+        {"path": "EFI/ubuntu/shimx64.efi"}]"#;
+    let b = built_from(&with_esp_files("ubuntu24-uefi", files, true), &[]);
+    let argv = b
+        .stage(Stage::Boot)
+        .iter()
+        .find(|c| c.argv.iter().any(|a| a == GRUB_KEEP_FALLBACK))
+        .expect("the step")
+        .argv
+        .clone();
+    let dir = crate::testutil::TempDir::new("keepfb");
+    let root = dir.path().to_str().unwrap().to_string();
+    let run = |help: &str, exit: i32| -> (Option<i32>, Vec<String>, String) {
+        std::fs::write(format!("{root}/fallback"), "debian's\n").unwrap();
+        let _ = std::fs::remove_file(format!("{root}/args"));
+        let bin = fakes(
+            dir.path(),
+            &[
+                (
+                    "chroot",
+                    "[ \"$1\" = /mnt/bko-target ] || exit 99; shift; exec \"$@\"".into(),
+                ),
+                (
+                    "grub-install",
+                    format!(
+                        "if [ \"$1\" = --help ]; then {help}; exit 0; fi\nprintf '%s\\n' \"$@\" >> {root}/args\ncase \" $* \" in *' --no-extra-removable '*) ;; *) echo ubuntu > {root}/fallback ;; esac\nexit {exit}"
+                    ),
+                ),
+            ],
+        );
+        let st = std::process::Command::new(format!("{bin}/{}", argv[0]))
+            .args(&argv[1..])
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .status()
+            .unwrap();
+        (
+            st.code(),
+            std::fs::read_to_string(format!("{root}/args"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            std::fs::read_to_string(format!("{root}/fallback")).unwrap(),
+        )
+    };
+    let plain = [
+        "--target=x86_64-efi",
+        "--efi-directory=/boot/efi",
+        "--bootloader-id=ubuntu",
+        "--no-nvram",
+    ];
+    let mut kept = plain.to_vec();
+    kept.push("--no-extra-removable");
+    let ubuntus = "echo '      --no-extra-removable   Do not install bootloader code to the removable'; echo '                             media path.'";
+    for help in [ubuntus.to_string(), format!("{{ {ubuntus}; }} >&2")] {
+        let (st, args, fb) = run(&help, 0);
+        assert_eq!((st, fb.as_str()), (Some(0), "debian's\n"));
+        assert_eq!(args, kept);
+    }
+    // Debian's, and upstream's: no such option, so it isn't given.
+    for help in [
+        "echo '      --force-extra-removable  force installation to the removable media path also'",
+        "echo '      --removable            the installation device is removable.'",
+        "echo 'Usage: grub-install [OPTION...]'",
+    ] {
+        let (st, args, _) = run(help, 0);
+        assert_eq!(st, Some(0));
+        assert_eq!(args, plain, "{help}");
+    }
+    // Its failure is the step's.
+    let (st, args, _) = run(ubuntus, 3);
+    assert_eq!(st, Some(3));
+    assert_eq!(args, kept);
 }
 
 /// Kali (docs/design/kali.md): Debian's arms as they are, named EFI/kali.

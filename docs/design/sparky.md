@@ -802,18 +802,42 @@ fsmeta/judge comparison.
       `--reformat` of this one does not break, and `--removable` would
       overwrite it: the note only. Both are uncoded (code `other` in
       `--json`), as the boot stage's other notes and problems.
-    - Ubuntu's grub-install (2.12 and later, by grub2-common's version:
-      `grub_install_writes_fallback()`; Ubuntu, TUXEDO OS, Mint,
-      elementary, Zorin, KDE neon) writes the fallback path by default,
-      so there the fallback is overwritten with `EFI/<id>`'s loader,
-      another system's or not, with or without `--removable`. Only the
-      words differ: the note says "and is overwritten", the `--reformat`
-      problem says the same and asks for `--removable`, and the
-      pure-removable note below is not given. 2.12's default was seen
-      (docs/design/tuxedo.md); 2.14's is assumed the same. **Open, for
-      the user:** whether to keep another system's fallback there
-      (`--no-extra-removable`), and whether the `--reformat` problem
-      should go for these systems, since the fallback is renewed.
+    - Ubuntu's grub-install (Ubuntu, TUXEDO OS, Mint, elementary, Zorin,
+      KDE neon) writes the fallback path by default: shim as
+      `BOOTX64.EFI`, with `fbx64.efi` and `mmx64.efi`. **Decided (user,
+      2026-12-14):** load keeps it from doing so over another system's
+      fallback, with a boot entry (the usual dual boot) or without.
+      `others_fallback()` says it is another's only when the dump's ESP
+      inventory does: the fallback is a byte copy of no shim or GRUB in
+      `EFI/<id>`, and of an EFI binary in another directory under `EFI/`
+      (`EFI/debian`, `EFI/fedora`, `EFI/systemd`, Windows's
+      `EFI/Microsoft/Boot/bootmgfw.efi`). Then the step is
+      `chroot T sh -c GRUB_KEEP_FALLBACK sh grub-install ...`, which gives
+      it `--no-extra-removable` when its own `--help` lists that option
+      (asked at load time, as `debian_grub_removable()` does), and `EFI/BOOT`
+      stays as restored. Whose grub-install it is comes from
+      grub2-common's version (`grub_install_is_ubuntus()`; the os-release
+      ID when the dump has none); Debian's and all others' commands are
+      unchanged. The rest is as it was:
+      - the system's own fallback (a copy of `EFI/<id>`'s shim or GRUB,
+        also when another directory holds the same signed shim): plain
+        `grub-install`, which renews it;
+      - a copy of nothing found, so nobody's for certain (an old shim of
+        the system's own, after an update): plain `grub-install`, which
+        overwrites it, and the plan does not say so;
+      - no fallback: plain `grub-install`, which writes one;
+      - `--removable`: the user asked for it, `debian_grub_removable()`.
+
+      The note and the `--reformat` problem above are Debian's, word for
+      word ("not renewed"), also here; with a boot entry there is neither,
+      and the step's own comment in the plan says what is kept and why.
+      The pure-removable note below is not given for a fallback that
+      Ubuntu's 2.12 or later writes (`grub_install_writes_fallback()`).
+      2.12's default was seen (docs/design/tuxedo.md); 2.14's is assumed
+      the same. Not covered: the restored system's own later GRUB updates,
+      whose package scripts run grub-install with its default, as they did
+      on the source. No dump in the corpus has another system's fallback,
+      so no golden plan changed.
     - A pure-removable source: its GRUB only at the fallback path
       (`grub-install --removable`), no copy in any `EFI/<id>`, beside a
       stale directory (a leftover `EFI/arch`, the single candidate) or

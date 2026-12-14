@@ -338,7 +338,10 @@ family is chosen by `os.id`, `DEBIAN_GRUB_IDS`).
     `grub-install --target=x86_64-efi --efi-directory=/boot/efi
     --bootloader-id=tuxedo --no-nvram`, which (Ubuntu's 2.12, as on the
     source) renews the fallback in `EFI/BOOT` itself; the fallback is
-    shim, not a copy of GRUB, so nothing is copied over it; both NVRAM
+    shim, not a copy of GRUB, so nothing is copied over it (a fallback
+    that is a copy of another system's loader, on a shared ESP, is kept
+    instead, with `--no-extra-removable`: user, 2026-12-14,
+    docs/design/sparky.md); both NVRAM
     entries made again by efibootmgr on the ESP's partition 2, iPXE first
     and "TUXEDO OS" last, so it is first in BootOrder;
   - LUKS2 is made again with its UUID and header geometry, opened under

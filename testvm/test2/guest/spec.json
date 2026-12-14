@@ -1801,6 +1801,41 @@
    },
    "notes": "Kubuntu 26.04.1 as Calamares 3.3.14 lays out Erase disk + Encrypt system + btrfs (make-kubuntu.sh around realworld/kubuntu-bootstrap.sh, BackShot1's installer replay): ESP, ext4 /boot, LUKS2 luks-<UUID> holding btrfs @, @home, @swap; shim and GRUB from grub-install's NVRAM entry (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOKUBTEST-part1); the passphrase typed on ttyS0 (console-passphrase); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (KUBUNTU_GUEST stops before them), because check-manifests --spec follows kubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
   },
+  "tuxedo": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-tuxedo.sh",
+    "testvm/realworld/tuxedo-bootstrap.sh",
+    "testvm/realworld/tuxedo-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "TUXEDO OS 24.04 (TUXEDO-OS-202610191505.iso, Ubuntu noble base, KDE Plasma) as tux-install.sh lays out the encrypted whole-disk install (make-tuxedo.sh around realworld/tuxedo-bootstrap.sh, BackShot1's installer replay): ext3 /boot, ESP at /boot/efi, LUKS2 crypt_dev_vda3 holding LVM system/root, ext4 /; shim and GRUB from grub-install's NVRAM entry \"TUXEDO OS\" (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096: the install disk's serial and the installer's variable store, with its iPXE WebFAI entry last); the passphrase typed on ttyS0 (console-passphrase); TUXEDO's own apt archive beside Ubuntu's; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (TUXEDO_GUEST stops before them), because check-manifests --spec follows tuxedo-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
   "leap16": {
    "kind": "ssh",
    "plat": "linux",

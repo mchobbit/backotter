@@ -936,6 +936,15 @@ class Guest(unittest.TestCase):
                   '--guest-vars) d=${o[++i]}', "devpath=Partition\\(", '" --no-secure-boot "'):
             self.assertIn(f, ht1)
 
+    def test_rebuild_one(self):
+        one = TESTVM / "rebuild-one.sh"
+        r = subprocess.run([BASH, str(one), "--inputs", "tuxedo"], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.split("\n")[:-1]), (0, ["own tuxedo", "uses tuxedo-rescue"]), r.stderr)
+        text = one.read_text()
+        self.assertRegex(text, r"\ntuxedo\) cmd=\(asm \$T/make-tuxedo\.sh tuxedo \"\$SRC/TUXEDO-OS-202610191505\.iso\" "
+                               r"\$IN/tuxedo-rescue/rescue-test\.img \"\$W\"\) ;;\n")
+        self.assertRegex(text, r"\ncase \$G in [^\n]*\|tuxedo[|)]")
+
 
 if __name__ == "__main__":
     unittest.main()

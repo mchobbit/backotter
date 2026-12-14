@@ -587,8 +587,9 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
    immutable, `deepin-immutable-writable` enabled, a deploy running, a merge
    or clean pending.
 3. **LUKS**: a note in dump advises `--keep-luks-header`; load's message for
-   the missing key says what deepin's key is. Keeping the header by default is
-   the user's decision, not taken yet.
+   the missing key says what deepin's key is. Keeping the header stays optional
+   (user, 2026-12-14): BackShot1 and the stick keep it, a plain dump only
+   advises it.
 4. **Boot stage**: regenerates nothing. It checks the marker
    (`persistent/ostree/data/status.list`), `/boot/boot`, every kernel and
    initrd of both GRUB entries, the UUIDs, and each deployment's base; then
@@ -615,7 +616,8 @@ stage, or after it. Without the stage, load's generic path finds Roota's raw
 ### Runs
 
 12. QEMU: a third boot past the cleanup job, the rollback entry, BackShot1's
-    keyscript; then full cycles, attended and hands-free.
+    keyscript; then full cycles, attended and hands-free, and a restore
+    without the kept header (a new container must boot too).
 13. x13: a real cycle. **Erasing it needs the user's OK**, as does the A100.
 14. The user approves the restore's output on the fsmeta/judge comparison.
     The HoltTest guest is added on the main machine, not from this branch.

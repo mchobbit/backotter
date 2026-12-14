@@ -10979,6 +10979,12 @@ const LILO_COPY_SUFFIX: &str = ".bko-holt";
 /// 512, less its NUL): a longer append= it refuses, a longer line it cuts.
 const LILO_CMDLINE_MAX: usize = 511;
 
+/// Whether H is a number as lilo writes root= into the kernel's command
+/// line (bsect_common's `root=%x`): 1 to 8 hex digits.
+fn lilo_hex(h: &str) -> bool {
+    (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether lilo writes this root= as a device number (bsect.c's
 /// `bsect_common)`: any but `current`, /dev/mapper/..., LABEL= and UUID=,
 /// which go through as text.  Only /dev/ paths are rewritten here.
@@ -11013,7 +11019,14 @@ fn lilo_dump_items(v: &Value) -> Option<Vec<crate::boot::LiloItem>> {
 /// one it has, else the global one it inherits (an image's append= replaces
 /// the global one in lilo), so other images, which may have other roots,
 /// keep theirs.  Images with literal=, or a root= already in append= or
-/// addappend=, are left as they are.
+/// addappend=, are left as they are.  So is STOCK, the image the source
+/// booted when its command line is the one lilo makes from a stock
+/// lilo.conf, with root= only as the number (`lilo_stock_image`), and its
+/// root= has the source's number (NUMBER, below): the map then gives its
+/// kernel the source's line, byte for byte, and the source's number, which
+/// the restored kernel gives the same device.  A source whose line also
+/// has a root= by name (Slackware's installer as the test guests' bootstrap
+/// runs it, or a map from an earlier bko-holt load) gets it again.
 ///
 /// lilo also opens the devices boot=, disk=, root=, table=,
 /// raid-extra-boot= and other= name when it runs, in the rescue, where the
@@ -11041,6 +11054,7 @@ fn lilo_root_copy(
     lilo: &Value,
     rescue: &dyn Fn(&str) -> Option<String>,
     number: &dyn Fn(&str) -> Option<String>,
+    stock: Option<&Value>,
 ) -> Result<Option<LiloCopy>, String> {
     use crate::boot::lilo_get;
     let conf = s(lilo, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into());
@@ -11057,6 +11071,7 @@ fn lilo_root_copy(
     let mut added: Vec<String> = Vec::new();
     let mut renamed: Vec<String> = Vec::new();
     let mut numbered: Vec<String> = Vec::new();
+    let mut unnamed: Vec<String> = Vec::new();
     for img in lilo
         .get("images")
         .and_then(Value::as_array)
@@ -11086,7 +11101,16 @@ fn lilo_root_copy(
                 Some(i) => its[i].1.clone(),
                 None => g("append"),
             };
-            if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+            // The source booted it with lilo's line from a stock lilo.conf
+            // (root= only as the number), and the copy gives lilo that
+            // number: the map gets the source's line as it was.
+            let as_source = stock == Some(img)
+                && kernel_dev_path(root.trim())
+                && number(root.trim()).is_some();
+            if as_source && !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
+                let label = lilo_get(&its, "label").unwrap_or(&path).to_string();
+                unnamed.push(format!("{label}: root={}", md_name(&root)));
+            } else if !has_root(append.as_deref()) && !has_root(lilo_get(&its, "addappend")) {
                 let dev = md_name(&root);
                 let new = match append.as_deref() {
                     Some(a) if !a.trim().is_empty() => format!("{a} root={dev}"),
@@ -11217,7 +11241,7 @@ fn lilo_root_copy(
         );
     }
     rename("", &mut global, None);
-    if added.is_empty() && renamed.is_empty() && numbered.is_empty() {
+    if added.is_empty() && renamed.is_empty() && numbered.is_empty() && unnamed.is_empty() {
         return Ok(None);
     }
     // lilo_items reads no escapes or variables, so an item with a quote, a
@@ -11259,6 +11283,7 @@ fn lilo_root_copy(
         added,
         renamed,
         numbered,
+        unnamed,
     };
     let mut text = format!(
         "# bko-holt load: {conf} {}; lilo is run on this copy, then it is removed\n",
@@ -11274,14 +11299,16 @@ fn lilo_root_copy(
 
 /// `lilo_root_copy`'s copy of lilo.conf: its text, each `LABEL: root=DEV`
 /// added to an append=, each device named as the rescue names it
-/// (`boot=/dev/vda as /dev/vdb`), and each root= given as the source's
-/// device number (`Linux's root=/dev/vda2 as 0xfe02`).
+/// (`boot=/dev/vda as /dev/vdb`), each root= given as the source's
+/// device number (`Linux's root=/dev/vda2 as 0xfe02`), and each
+/// `LABEL: root=DEV` not added, as the source's command line has none.
 #[derive(Debug, PartialEq)]
 struct LiloCopy {
     text: String,
     added: Vec<String>,
     renamed: Vec<String>,
     numbered: Vec<String>,
+    unnamed: Vec<String>,
 }
 
 impl LiloCopy {
@@ -11306,6 +11333,12 @@ impl LiloCopy {
                 self.numbered.join(", ")
             ));
         }
+        if !self.unnamed.is_empty() {
+            w.push(format!(
+                "with no root= by name added to append= where the source's command line has none ({})",
+                self.unnamed.join(", ")
+            ));
+        }
         w.join(" and ")
     }
 }
@@ -11327,6 +11360,61 @@ impl Builder<'_> {
         self.names.dev(&src).filter(|t| md_name(t) != md_name(p))
     }
 
+    /// The source's kernel command line as the dump recorded it, word by
+    /// word (boot.cmdline.words; none in a dump that has no boot.cmdline).
+    fn cmdline_words(&self) -> Vec<&str> {
+        self.layout
+            .arr(&["boot", "cmdline", "words"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The image of the dump's boot.lilo the source booted: LILO is the
+    /// loader, and the image's label (else its file's name) is the command
+    /// line's BOOT_IMAGE=.  None when the dump says neither.
+    fn lilo_booted(&self) -> Option<&Value> {
+        let words = self.cmdline_words();
+        let booted = words
+            .iter()
+            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
+            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"))?;
+        self.layout
+            .v
+            .at(&["boot", "lilo", "images"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|i| {
+                s(i, "kind").as_deref() != Some("other")
+                    && s(i, "label")
+                        .or_else(|| s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string)))
+                        .as_deref()
+                        == Some(booted)
+            })
+    }
+
+    /// The image the source booted (`lilo_booted`) when its command line
+    /// is the one lilo makes from a stock lilo.conf: one root=, lilo's
+    /// `root=HEX` (bsect_common's), and no root= by name after it, as
+    /// Slackware's own lilo writes it after a kernel update.  For
+    /// `lilo_root_copy`, which then adds no root= by name to its append=.
+    /// None when the dump has no command line (an older dump, or one with
+    /// no boot.cmdline), or the line has a root= by name: root= by name is
+    /// added as before.
+    fn lilo_stock_image(&self) -> Option<&Value> {
+        let roots: Vec<&str> = self
+            .cmdline_words()
+            .into_iter()
+            .filter_map(|w| w.strip_prefix("root="))
+            .collect();
+        match roots.as_slice() {
+            [h] if lilo_hex(h) => self.lilo_booted(),
+            _ => None,
+        }
+    }
+
     /// The device number the source's /boot/map has for lilo.conf's root=
     /// source device P, as lilo.conf takes a number (`0xfe02`), for
     /// `lilo_root_copy`.  The source's lilo wrote it where it ran, which may
@@ -11338,40 +11426,17 @@ impl Builder<'_> {
     /// the source's kernel gave it (the dump's devno), what the source's
     /// lilo would write when run there.  None when the dump has neither.
     fn lilo_root_number(&self, p: &str) -> Option<String> {
-        let words: Vec<&str> = self
-            .layout
-            .arr(&["boot", "cmdline", "words"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .collect();
+        let words = self.cmdline_words();
         let lilo = self.layout.v.at(&["boot", "lilo"])?;
-        let booted = words
-            .iter()
-            .find_map(|w| w.strip_prefix("BOOT_IMAGE="))
-            .filter(|_| self.layout.str_at(&["boot", "loader", "name"]) == Some("lilo"));
-        let image = booted.and_then(|b| {
-            lilo.get("images")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|i| {
-                    s(i, "kind").as_deref() != Some("other")
-                        && s(i, "label")
-                            .or_else(|| {
-                                s(i, "path").and_then(|p| p.rsplit('/').next().map(str::to_string))
-                            })
-                            .as_deref()
-                            == Some(b)
-                })
-        });
-        let root = image.and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
+        let root = self
+            .lilo_booted()
+            .and_then(|i| s(i, "root").or_else(|| s(lilo, "root")));
         // bsect_common's `root=%x`, the first root= on the line: after it
         // only the append= the user gave.
         let hex = words
             .iter()
             .find_map(|w| w.strip_prefix("root="))
-            .filter(|h| (1..=8).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            .filter(|h| lilo_hex(h));
         if let (Some(r), Some(h)) = (root, hex) {
             if md_name(&r) == md_name(p) {
                 return Some(format!("0x{}", h.to_ascii_lowercase()));
@@ -12237,8 +12302,10 @@ impl Builder<'_> {
     /// number, or a device lilo opens (boot=, disk=, root=, other=, ...) is
     /// one the rescue names otherwise (`lilo_root_copy`), both run with -C on
     /// a copy of lilo.conf
-    /// that gives the kernel root= by name too and lilo the rescue's names,
-    /// removed after; the user's lilo.conf stays as restored.
+    /// that gives lilo root= as the source's number and the rescue's names,
+    /// and the kernel root= by name too unless the source booted that image
+    /// with lilo's stock line (`lilo_stock_image`), removed after; the
+    /// user's lilo.conf stays as restored.
     fn lilo_cmds(&mut self, t: &str) -> Vec<Cmd> {
         let Some(lilo) = self
             .layout
@@ -12301,6 +12368,7 @@ impl Builder<'_> {
         // lilo opens boot=, disk=, root= and other= here, not at boot.
         let rescue = |p: &str| self.rescue_name(p);
         let number = |p: &str| self.lilo_root_number(p);
+        let stock = self.lilo_stock_image();
         // lilo keeps the boot sector it overwrites in /boot/boot.NNNN, NNNN
         // boot='s device number here (the rescue's vdb, FE10), a file the
         // source doesn't have; the source's own backup came back with
@@ -12308,7 +12376,7 @@ impl Builder<'_> {
         // backup= or force-backup= in the config (lilo.c, raid.c), and
         // make_backup writes nothing to /dev/null (a 1:3 character device).
         let nb = "-S /dev/null: no backup of the boot sector it overwrites, which lilo would name /boot/boot.NNNN after boot='s device number in the rescue, a file the source never had (its own came back with /boot)";
-        match lilo_root_copy(&lilo, &rescue, &number) {
+        match lilo_root_copy(&lilo, &rescue, &number, stock) {
             Err(p) => {
                 self.problems.push(format!("LILO: {p}"));
                 Vec::new()
@@ -12336,6 +12404,12 @@ impl Builder<'_> {
                     why.push(format!(
                         "with root= as the device number the source's map has ({}): lilo writes a root=/dev/... into the map as the number the rescue kernel gives that device, here the target's, and a number as it is",
                         c.numbered.join(", ")
+                    ));
+                }
+                if !c.unnamed.is_empty() {
+                    why.push(format!(
+                        "with no root= by name added to append= ({}): the source booted it with lilo's line from {conf} as it is, root= only as that number, which the restored kernel gives the same device, so the map gives it the source's line",
+                        c.unnamed.join(", ")
                     ));
                 }
                 vec![

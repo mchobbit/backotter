@@ -224,7 +224,8 @@ yet. Code references are to local `main` at 1edb4b5.
   in HoltTest2's rig): the copy of lilo.conf it runs on
   (`/etc/lilo.conf.bko-holt`, "What S1 found") names them as the rescue
   names the target's disks whenever they differ, while the kernel's
-  `root=` by name in `append=` stays the source's. An image with
+  `root=` by name in `append=`, where the copy adds one ("LILO's root= is
+  a number" below), stays the source's. An image with
   `literal=` and no `root=` in it (its kernel takes the number lilo
   writes) is refused when its `root=` would be renamed. `other=` and
   `table=` are judged by their names at boot like `boot=`.
@@ -357,7 +358,19 @@ Settled on the guests, 2026-11-14 to 2026-11-18:
   `-S /dev/null`: it keeps no `/boot/boot.NNNN` backup of the boot sector,
   which it would name after boot='s number in the rescue (`boot.FE10`), a
   file the source doesn't have (`force-backup=` is taken before `backup=`,
-  and `make_backup` writes nothing to a 1:3 device).
+  and `make_backup` writes nothing to a 1:3 device).  Since 2026-12-14 the
+  copy adds no `root=/dev/vda2` to the append= of the image the source
+  booted when the source's command line is the one lilo makes from a stock
+  lilo.conf (one root=, lilo's `root=HEX`, none by name) and that image's
+  root= has the source's number: the map then gives the restored kernel
+  the source's line byte for byte.  Every other image, a source whose line
+  has a root= by name too (the guests' bootstrap run above, or a map an
+  earlier load wrote), an image with no number for its root=, and a dump
+  with no command line (boot.cmdline) still get root= by name.  HoltTest2
+  t2h-20261214T1426-4f5b: the guest update of 2026-12-14 ran slackpkg's
+  lilo in slackware15 (kernel 5.15.227), which wrote the stock line
+  `root=fd02` with no root= by name, and the restored line had
+  `root=/dev/vda2` added (judge: boot.cmdline).
 - **The live system's mkfs is too new.** e2fsprogs 1.47's ext4 has
   orphan_file, which Slackware's e2fsck 1.46.5 refuses at boot; xfsprogs
   6's XFS has nrext64 and exchange, which 5.15 won't mount.  The installer

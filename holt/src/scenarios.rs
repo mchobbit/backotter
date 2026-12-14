@@ -10664,11 +10664,13 @@ fn slackware15_guest() {
     let f: String = b.stage(Stage::Format).iter().map(Cmd::shell).collect();
     assert!(f.contains("mke2fs ") && f.contains("mkswap "), "{f}");
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
-    // lilo runs on a copy of lilo.conf that gives the kernel root= by
-    // name (lilo writes /dev/vda2 as the rescue kernel's 254:2), and lilo
-    // root= as the source's number for it (the source's command line's
-    // root=fe02), then the copy goes; the restored lilo.conf isn't
-    // written.  -S /dev/null: no /boot/boot.NNNN backup.
+    // lilo runs on a copy of lilo.conf that gives lilo root= as the
+    // source's number for it (the source's command line's root=fe02; lilo
+    // would write /dev/vda2 as the rescue kernel's 254:2), then the copy
+    // goes; the restored lilo.conf isn't written.  The source's line, from
+    // a stock lilo.conf, has no root= by name, so the copy adds none: the
+    // map gives the restored kernel the source's line.  -S /dev/null: no
+    // /boot/boot.NNNN backup.
     let c = bt
         .find("cat > /mnt/bko-target/etc/lilo.conf.bko-holt <<'EOF'\n")
         .expect(&bt);
@@ -10689,8 +10691,10 @@ fn slackware15_guest() {
             && c.private),
         "{bt}"
     );
-    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
+    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
     assert!(bt.contains("with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    assert!(bt.contains("and with no root= by name added to append= where the source's command line has none (Linux: root=/dev/vda2)"), "{bt}");
+    assert!(!bt.contains("root= by name at the end of append="), "{bt}");
     assert!(bt.contains("\nappend=\" vt.default_utf8=0\"\nboot=\"/dev/vda\"\nmessage=\"/boot/boot_message.txt\"\nprompt\ntimeout=\"50\"\nchange-rules\nreset\nvga=\"normal\"\nimage="), "{bt}");
     assert!(
         !bt.contains("cat > /mnt/bko-target/etc/lilo.conf <<") && !bt.contains("lilo -t -v\n"),
@@ -10724,13 +10728,30 @@ fn slackware15_guest() {
         bt.contains("\nboot=\"/dev/vdb\"\n") && !bt.contains("boot=\"/dev/vda\""),
         "{bt}"
     );
+    assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
+    assert!(bt.contains("# LILO: /etc/lilo.conf copied with the target's disks by the names the rescue gives them (boot=/dev/vda as /dev/vdb): "), "{bt}");
+    assert!(bt.contains("and with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    // A source whose line has root= by name too (the test guests'
+    // bootstrap runs lilo once with it, as the corpus's slackware15 has
+    // it): the copy adds it again, and the map gives the source's line.
+    let t = slackware15();
+    t.file(
+        "/proc/cmdline",
+        "BOOT_IMAGE=Linux ro root=fe02 vt.default_utf8=0 root=/dev/vda2\n",
+    );
+    let bt: String = slackware_plan(&t, "vdb", &[])
+        .1
+        .stage(Stage::Boot)
+        .iter()
+        .map(Cmd::shell)
+        .collect();
     assert!(bt.contains("\nimage=\"/boot/vmlinuz\"\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
     assert!(bt.contains("# LILO: /etc/lilo.conf copied with root= by name at the end of append= (Linux: root=/dev/vda2): "), "{bt}");
     assert!(bt.contains("and with the target's disks by the names the rescue gives them (boot=/dev/vda as /dev/vdb)"), "{bt}");
     assert!(bt.contains("and with root= as the device number the source's map has (Linux's root=/dev/vda2 as 0xfe02)"), "{bt}");
+    assert!(!bt.contains("where the source's command line has none"), "{bt}");
     // The source's command line's number wins over the source kernel's
-    // (its devno, 254:2 here): lilo ran under another kernel there.  With
-    // no image of BOOT_IMAGE's label, the devno's.
+    // (its devno, 254:2 here): lilo ran under another kernel there.
     let t = slackware15();
     t.file(
         "/proc/cmdline",
@@ -10742,7 +10763,9 @@ fn slackware15_guest() {
         .iter()
         .map(Cmd::shell)
         .collect();
-    assert!(bt.contains("\n  root=\"0xfd02\"\n"), "{bt}");
+    assert!(bt.contains("\n  root=\"0xfd02\"\n  label=\"Linux\"\n  read-only\nEOF\n"), "{bt}");
+    // With no image of BOOT_IMAGE's label, the devno's, and root= by name:
+    // the source's line for that image isn't known.
     t.file(
         "/proc/cmdline",
         "BOOT_IMAGE=Old ro root=fd02 vt.default_utf8=0\n",
@@ -10753,7 +10776,7 @@ fn slackware15_guest() {
         .iter()
         .map(Cmd::shell)
         .collect();
-    assert!(bt.contains("\n  root=\"0xfe02\"\n"), "{bt}");
+    assert!(bt.contains("\n  root=\"0xfe02\"\n  label=\"Linux\"\n  read-only\n  append=\" vt.default_utf8=0 root=/dev/vda2\"\nEOF\n"), "{bt}");
     assert!(
         !b.stage(Stage::Boot)
             .iter()
@@ -10859,9 +10882,10 @@ fn slackware15_device_names_at_boot() {
         bt.contains("boot=/dev/vda as /dev/vdb, disk=/dev/vda as /dev/vdb"),
         "{bt}"
     );
+    // The source's line is lilo's stock one: no root= by name added.
     assert!(
         bt.contains("  root=\"0xfe02\"\n")
-            && bt.contains("append=\" vt.default_utf8=0 root=/dev/vda2\""),
+            && !bt.contains("append=\" vt.default_utf8=0 root=/dev/vda2\""),
         "{bt}"
     );
     let m: String = b.stage(Stage::Mount).iter().map(Cmd::shell).collect();

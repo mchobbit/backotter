@@ -154,8 +154,8 @@ stick (rt-stick0): boot A is stack_run's backup; boot B, under the guest's own f
 guest's disks' sizes and serials with bko-stick-restore --passphrase-file (the guest's
 first typable passphrase file, else its luks-keyfile, in the stick's RAM), after a
 --dry-run that leaves them hashing the same; boot C boots the restored disks (OVMF on B's
-variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; the Alpine guests
-on their own bus, their initramfs having no NVMe driver: OWN_BUS_BOOT_PREFIXES), the passphrase
+variable store; SeaBIOS at 2 GiB, which reads NVMe where 6 GiB can't; on NVMe, as the stick
+sees them: the Alpine guests too, whose initramfs gets its nvme feature from load), the passphrase
 typed on the serial console by testvm/console-boot.py (a luks-keyfile guest's initramfs
 unlocks by itself: nothing typed), root over SSH with the guest's id_ed25519; boot D
 opens them read-only on the stick again:
@@ -175,7 +175,9 @@ opens them read-only on the stick again:
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
       restored whole, booted with every member (/proc/mdstat, zpool status), a SeaBIOS
       guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
-      first; onto the disks the backup has: DEGRADED typed, built degraded, booted; each
+      first; onto the disks the backup has: DEGRADED typed, built degraded, booted; both
+      again with disk 0 left out, the one a UEFI guest's fstab has /boot/efi on (raid):
+      /boot/efi mounted each time, and no unit failed after the degraded one; each
       restore's disks deleted when it ends, the backup's after its last restore (N5)
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
@@ -3601,6 +3603,12 @@ def root_differences(before: dict, after: dict) -> list[str]:
 # What the restored guest says about itself (boot C).
 BOOTED = ("findmnt -no SOURCE /; cat /proc/mdstat 2>/dev/null; zpool status 2>/dev/null; "
           "lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINT 2>/dev/null; systemctl is-system-running 2>/dev/null; true")
+# Appended to it for UNITS: the units that failed, once the boot has settled (a minute at
+# most), a line each, then UNITS_LISTED (so an empty list isn't a systemctl that didn't run).
+UNITS_LISTED = "failed units listed"
+FAILED_UNITS = ("; timeout 60 systemctl is-system-running --wait >/dev/null 2>&1; "
+                "f=$(systemctl list-units --failed --plain --no-legend --no-pager) && "
+                f"{{ [ -z \"$f\" ] || echo \"$f\" | sed 's/^/failed unit: /'; echo '{UNITS_LISTED}'; }}; true")
 
 
 def guest_uefi(gdir: str) -> bool:
@@ -3639,13 +3647,11 @@ def guest_disk_bus(gdir: str) -> str:
     return next((words[i + 1] for i, w in enumerate(words) if w == "--disk-bus" and i + 1 < len(words)), "virtio")
 
 
-# Guests whose initramfs has no NVMe driver: testvm/bootstrap/alpine.sh's mkinitfs features
-# ('ata base ide scsi usb virtio ext4' + lvm, cryptsetup, cryptkey) name no nvme, and load's
-# mkinitfs rebuild keeps the source's features.  Boot C boots these on their own bus (HN2,
-# 2026-12-10: on NVMe their initramfs found no root; the same restored disk boots over
-# virtio-blk); every other guest boots on NVMe, as the stick sees the disks.  Whether load
-# should add the target's disk driver to mkinitfs features is the user's call (restore output).
-OWN_BUS_BOOT_PREFIXES = ("alpine",)
+# Guests boot C boots on their own bus, not on NVMe, as the stick sees the disks: none.  The
+# Alpine guests were (HN2, 2026-12-10: their mkinitfs features name no nvme, so on NVMe their
+# initramfs found no root) until load adds that feature when a disk restored onto is NVMe
+# (holt/src/load/mkinitfs.rs; the user's decision, 2026-12-14): Q40 tests it.
+OWN_BUS_BOOT_PREFIXES: tuple[str, ...] = ()
 
 
 def boot_c_bus(gdir: str, g: str) -> str:
@@ -3700,7 +3706,7 @@ def manifest(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
 def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: tuple[int, ...] = (),
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
-               both_orders: bool = False) -> str:
+               both_orders: bool = False, units: bool = False) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -3713,7 +3719,8 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     (stick-backup.md, B1).  BOTH_ORDERS (a SeaBIOS guest on several disks): every restored
     disk's MBR boot code is GRUB's (read on the host), and boot C runs again with the disks'
     boot order reversed, so the system boots whichever disk is first (Q41 zfsmirror,
-    2026-12-11: GRUB went only on the disk the heal added).  Returns the restore's output."""
+    2026-12-11: GRUB went only on the disk the heal added).  UNITS: the booted guest, a
+    systemd one, lists its failed units too (FAILED_UNITS).  Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
     who = stack_who(g, drop)
@@ -3801,7 +3808,7 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                 uefi=uefi, vars_file=vars_fd, wrap=wrap, memory=restored_memory(uefi), nic_addr=nic_addr)
         try:
             up = vm.wait_ssh(900, "root", key)
-            r = vm.ssh(BOOTED, 120, "root", key)
+            r = vm.ssh(BOOTED + (FAILED_UNITS if units else ""), 120, "root", key)
             save_out(a, case, f"{owho}: the restored guest", r.stdout + r.stderr)
             if res.check(case, up and r.returncode == 0, f"{owho}: the restored guest boots"
                          + (" (its passphrase typed on the serial console)" if typed else "") + " and answers over SSH"):
@@ -3881,7 +3888,7 @@ def q40(a: argparse.Namespace, res: Results) -> None:
 
 
 def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tuple[str, ...],
-              part: tuple[str, ...]) -> None:
+              part: tuple[str, ...], part0: tuple[str, ...]) -> None:
     """Q41 for guest G: its backups and restores (q41's docstring).  Each restore's files go
     when it ends, and a backup's once its last restore has run (pass or fail, as JANITOR.done
     decides), so the guest holds one backup and one restore at most (N5, 2026-12-10:
@@ -3904,13 +3911,18 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         stem = f"{case.lower()}-{stack_who(g, drop)}"
         JANITOR.done((case,), f"{stem}-*.qcow2", f"{stem}-*.fd", since=m)
 
-    def checks(pats: tuple[str, ...], degraded: bool, who: str):
+    def checks(pats: tuple[str, ...], degraded: bool, who: str, units: bool = False):
         def f(text: str) -> None:
             for p in pats:
                 res.check(case, re.search(p, text) is not None, f"{who}: the restored guest shows {p!r}")
             if not degraded:
                 res.check(case, "DEGRADED" not in text and "_" not in "".join(re.findall(r"\[[U_]+\]", text)),
                           f"{who}: nothing degraded in /proc/mdstat or zpool status")
+            if units:
+                # It answers over SSH, so it isn't in emergency mode.
+                bad = re.findall(r"^failed unit: (.*)", text, re.M)
+                res.check(case, UNITS_LISTED in text and not bad, f"{who}: no unit failed at its boot"
+                          + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
         return f
     m = JANITOR.mark(case)
     try:
@@ -3928,7 +3940,9 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         backup_done((1,), m)
     # Disk 0 left out, the one a UEFI guest's fstab has /boot/efi on: restored whole, the
     # added disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
-    # boots with /boot/efi mounted.  A SeaBIOS guest (zfsmirror) has no ESP to mount.
+    # boots with /boot/efi mounted.  Then onto the disks the backup has, built degraded: the
+    # ESP copy on the first of them takes that UUID, and load installs GRUB on it (A1, the
+    # user, 2026-12-14).  A SeaBIOS guest (zfsmirror) has no ESP to mount.
     esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
@@ -3937,6 +3951,10 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
                     booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
+            restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
+                    want=("Restored from what the backup has, it is built DEGRADED", "Built DEGRADED")
+                    + (("Don't connect the old missing disk to this PC again",) if esp else ()),
+                    booted=checks(part0 + esp, True, f"{g} degraded, disk 0 left out", units=True), units=True)
     finally:
         backup_done((0,), m)
 
@@ -3946,15 +3964,17 @@ def q41(a: argparse.Namespace, res: Results) -> None:
     (degraded:NAME), then restored (1) onto blank disks for all of them: "degraded source"
     in its list, the healthy layout (disk 1 asked for: menu 1), restored whole, booted with
     a healthy array and pool; (2) onto the disks the backup has: DEGRADED typed, built
-    degraded, booted."""
+    degraded, booted.  Then both with disk 0 left out instead, the one fstab's /boot/efi is
+    on (raid): mounted after either, and after the degraded one no unit failed."""
     case = "Q41"
-    for g, whole, part in (
-            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",)),
-            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"), (r"\[2/1\] \[U_\]", r"state: ONLINE"))):
+    for g, whole, part, part0 in (
+            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",), (r"\[4/3\] \[_UUU\]",)),
+            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"),
+             (r"\[2/1\] \[U_\]", r"state: ONLINE"), (r"\[2/1\] \[_U\]", r"state: ONLINE"))):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
         m = JANITOR.mark(case)
-        q41_guest(a, res, case, g, whole, part)
+        q41_guest(a, res, case, g, whole, part, part0)
         # (Its files go even when its first backup gave no id.)
         JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd", since=m)
 

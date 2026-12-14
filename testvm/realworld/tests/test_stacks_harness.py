@@ -9,6 +9,7 @@ import importlib.util
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -73,6 +74,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.fail_at = None     # a restore's ONTO+DROP that fails
         self.orders = {}        # a restore's ONTO+DROP: both_orders asked for
         self.booted = {}        # a restore's ONTO+DROP: its check of the booted guest
+        self.asked = {}         # a restore's ONTO+DROP: (the answers, the words wanted, UNITS)
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
@@ -101,13 +103,14 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         return {"id": "abc"}, ""
 
     def rt_restore(self, a, res, case, g, *, drop=(), onto=None, pre="", want=(), booted=None,
-                   before_tsv=None, before_root=None, both_orders=False):
+                   before_tsv=None, before_root=None, both_orders=False, units=False):
         who = sbq.stack_who(g, drop)
         onto = (0, 1) if onto is None else onto
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
         self.seen.append((f"restore {rtag}", self.files()))
         self.orders[rtag] = both_orders
         self.booted[rtag] = booted
+        self.asked[rtag] = (pre, want, units)
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -116,7 +119,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
 
     def run_guest(self, a):
         m = sbq.JANITOR.mark("Q41")
-        sbq.q41_guest(a, self.res, "Q41", "zm", (), ())
+        sbq.q41_guest(a, self.res, "Q41", "zm", (), (), ())
         sbq.JANITOR.done(("Q41",), "q41-zm-*.qcow2", "q41-zm-*.fd", since=m)
 
     def test_one_backup_and_one_restore_at_most(self):
@@ -133,7 +136,42 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         # Q41 zfsmirror (2026-12-11): each whole restore boots with either disk first.
         self.run_guest(self.janitor())
         self.assertEqual(self.orders, {"q41-zm-drop1-onto01": True, "q41-zm-drop1-onto0": False,
-                                       "q41-zm-drop0-onto01": True})
+                                       "q41-zm-drop0-onto01": True, "q41-zm-drop0-onto1": False})
+
+    def test_disk_0_left_out_built_degraded(self):
+        # A1 (2026-12-14): onto the disks the backup has, DEGRADED typed, the booted guest's
+        # failed units listed; a UEFI guest's ESP note is wanted too.
+        gdir = os.path.join(self.work, "zm")
+        os.mkdir(gdir)
+        note = "Don't connect the old missing disk to this PC again"
+        for opts, uefi in (("--uefi", True), ("", False)):
+            with open(os.path.join(gdir, "vm-run-options"), "w") as f:
+                f.write(opts + "\n")
+            self.run_guest(self.janitor())
+            pre, want, units = self.asked["q41-zm-drop0-onto1"]
+            self.assertEqual((pre, units), ("DEGRADED\n", True))
+            self.assertEqual(note in want, uefi)
+            self.assertFalse(any(u for k, (_, _, u) in self.asked.items() if k != "q41-zm-drop0-onto1"))
+            efi = "sda1 part vfat /boot/efi\n"
+            for text, bad in ((efi + sbq.UNITS_LISTED, 0), (efi, 1),
+                              (efi + "failed unit: boot-efi.mount loaded failed failed /boot/efi\n" + sbq.UNITS_LISTED, 1)):
+                with self.subTest(opts=opts, text=text):
+                    said = []
+                    self.res.check = lambda case, ok, what: ok or said.append(what)
+                    self.booted["q41-zm-drop0-onto1"](text)
+                    del self.res.check
+                    self.assertEqual(len(said), bad, said)
+
+    def test_failed_units_script(self):
+        # Run by sh with a stand-in systemctl: each failed unit a line, the marker last, and
+        # no marker when systemctl can't answer.
+        for fake, want in (('echo "a.service loaded failed failed A"; echo "b.mount loaded failed failed B"',
+                            "failed unit: a.service loaded failed failed A\nfailed unit: b.mount loaded failed failed B\n"
+                            + sbq.UNITS_LISTED + "\n"),
+                           ("true", sbq.UNITS_LISTED + "\n"), ("false", "")):
+            r = subprocess.run(["sh", "-c", "systemctl() { " + fake + "; }; timeout() { :; }; true" + sbq.FAILED_UNITS],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, want, ""))
 
     def test_boot_efi_only_where_the_guest_has_an_esp(self):
         # Q41 zfsmirror drop0 (2026-12-11): a SeaBIOS guest, without an ESP, failed for no
@@ -144,8 +182,10 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
             with open(os.path.join(gdir, "vm-run-options"), "w") as f:
                 f.write(opts + "\n")
             self.run_guest(self.janitor())
-            for rtag, want in (("q41-zm-drop0-onto01", missing), ("q41-zm-drop1-onto01", []), ("q41-zm-drop1-onto0", [])):
-                for text, failed in (("sda1 part vfat\n", want), ("sda1 part vfat /boot/efi\n", [])):
+            for rtag, want in (("q41-zm-drop0-onto01", missing), ("q41-zm-drop0-onto1", missing),
+                               ("q41-zm-drop1-onto01", []), ("q41-zm-drop1-onto0", [])):
+                for text, failed in ((f"sda1 part vfat\n{sbq.UNITS_LISTED}", want),
+                                     (f"sda1 part vfat /boot/efi\n{sbq.UNITS_LISTED}", [])):
                     with self.subTest(opts=opts, rtag=rtag, text=text):
                         said = []
                         self.res.check = lambda case, ok, what: ok or said.append(what)
@@ -428,11 +468,11 @@ class BiosBootMemoryTest(unittest.TestCase):
 
 
 class BootCBusTest(unittest.TestCase):
-    """HN2/Q2-H2 (2026-12-10): boot C attached the restored disks as NVMe, and
-    alpine324-luks's and alpine324-lvm's initramfs (mkinitfs features without nvme, as
-    testvm/bootstrap/alpine.sh builds them) found no root.  Boot C boots the Alpine guests on
-    their own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same
-    serials; every other guest on NVMe, as before."""
+    """Boot C boots every guest's restored disks on NVMe, as the stick sees them.  The Alpine
+    guests were on their own bus from HN2/Q2-H2 (2026-12-10: their mkinitfs features have no
+    nvme, and their initramfs found no root) until load adds that feature (the user's
+    decision, 2026-12-14).  A prefix in OWN_BUS_BOOT_PREFIXES still boots its guests on their
+    own bus (vm-run-options' --disk-bus, vm-run's default virtio-blk), the same serials."""
 
     def setUp(self):
         self.gdir = tempfile.mkdtemp(prefix="sbq-bus-")
@@ -451,15 +491,16 @@ class BootCBusTest(unittest.TestCase):
         self.opts("--uefi --disk-bus nvme --disk b.qcow2\n")
         self.assertEqual(sbq.guest_disk_bus(self.gdir), "nvme")
 
-    def test_alpine_guests_on_their_own_bus(self):
+    def test_every_guest_on_nvme(self):
         self.opts("--uefi --no-secure-boot\n")
-        for g in ("alpine324-luks", "alpine324-lvm"):
-            self.assertEqual(sbq.boot_c_bus(self.gdir, g), "virtio")
-
-    def test_others_on_nvme(self):
-        self.opts("--uefi\n")
-        for g in ("ubuntu26-luks", "rocky10-lvm", "leap16"):
+        for g in ("alpine324-luks", "alpine324-lvm", "ubuntu26-luks", "rocky10-lvm", "leap16"):
             self.assertEqual(sbq.boot_c_bus(self.gdir, g), "nvme")
+
+    def test_a_prefix_boots_on_its_own_bus(self):
+        self.addCleanup(setattr, sbq, "OWN_BUS_BOOT_PREFIXES", sbq.OWN_BUS_BOOT_PREFIXES)
+        sbq.OWN_BUS_BOOT_PREFIXES = ("alpine",)
+        self.assertEqual(sbq.boot_c_bus(self.gdir, "alpine324-luks"), "virtio")
+        self.assertEqual(sbq.boot_c_bus(self.gdir, "leap16"), "nvme")
 
     def test_virtio_device(self):
         d = sbq.bkos_boot(1, "/w/r1.qcow2", "virtio")

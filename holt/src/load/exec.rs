@@ -6729,4 +6729,147 @@ mod tests {
         assert_eq!(assemble.1, State::Done, "{assemble:?}");
         assert_eq!(close.1, State::NotDone, "{close:?}");
     }
+
+    /// The source's own disk under the sample BIOS layout, with /boot, swap
+    /// and / where the dump has them (PARTS: slot, start, sectors).
+    fn own_mbr(parts: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut table = vec![0u8; 512];
+        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+        for &(slot, start, n) in parts {
+            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, n);
+        }
+        table
+    }
+
+    /// Audit mut-1: text mode, no --erase.  The source's own disk, changed
+    /// since the dump (/ made smaller, a fourth partition with new data),
+    /// keeps the source's MBR signature, so `check_target` takes it for
+    /// load's own and --through runs the partition stage over it.
+    /// layload.md, "Safety" 2: a disk that isn't blank is only wiped when
+    /// named with --erase.
+    #[test]
+    fn through_does_not_wipe_a_changed_disk_without_erase() {
+        use crate::load::layout::sample;
+        use crate::sys::FakeRunner;
+        let table = own_mbr(&[
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 19_972_096),
+            (3, 25_833_472, 7_720_960),
+        ]);
+        let t = rescue("load-exec-changed-disk", &table);
+        t.partition("vdb", "vdb4", "253:20", 4, 25_833_472, 7_720_960, &[]);
+        t.file(
+            "/dev/vdb4",
+            crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "photos"),
+        );
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let o = opts_of(&["--map", "vda=vdb", "--through", "format", "--commit"]);
+        // The disk holds a filesystem the layout doesn't have.
+        let p = crate::load::target::prepare(&l, &o, &s);
+        let uuids = &p.system.disk("vdb").unwrap().uuids;
+        let ours = crate::load::target::layout_uuids(&l);
+        assert!(
+            uuids.iter().any(|u| !ours.contains(u)),
+            "the test's new data isn't seen: {uuids:?}"
+        );
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(!err.contains("isn't installed here"), "{err}");
+        let wiped: Vec<String> = ran
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("wipefs ") || c.starts_with("sfdisk "))
+            .cloned()
+            .collect();
+        assert!(
+            wiped.is_empty(),
+            "no --erase, yet (exit {code}) the disk was wiped: {wiped:?}\n{out}{err}"
+        );
+    }
+
+    /// Audit mut-10: --erase by a /dev/disk/by-id link (what bko-rescue
+    /// passes, holt-json.md "by_id") isn't matched by `is_erased`.  On the
+    /// source's own disk as found, text mode then takes the old system for
+    /// the restore: partition, format and restore are all "done already",
+    /// boot runs on the old system, and the run ends 0 with nothing
+    /// restored.  By its /dev path the same run wipes and restores.
+    #[test]
+    fn through_takes_erase_by_id_for_the_disk_it_names() {
+        use crate::load::layout::sample;
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let mut wrong = Vec::new();
+        for erase in ["/dev/vdb", "/dev/disk/by-id/virtio-tgt"] {
+            let (t, s) = blank_rescue("load-exec-erase-by-id", 33_554_432);
+            t.symlink("/dev/disk/by-id/virtio-tgt", "../../vdb");
+            t.file(
+                "/dev/vdb",
+                own_mbr(&[
+                    (0, 2048, 1_953_792),
+                    (1, 1_955_840, 3_905_536),
+                    (2, 5_861_376, 27_693_056),
+                ]),
+            );
+            // The old system: the layout's own filesystems, and its files.
+            for (tool, dev) in [
+                ("mke2fs", "/dev/vdb1"),
+                ("mkswap", "/dev/vdb2"),
+                ("mkfs.btrfs", "/dev/vdb3"),
+            ] {
+                mkfs_leaves(&t, &l, &Cmd::new(&[tool, dev]));
+            }
+            t.file("/mnt/bko-target/etc/fstab", "")
+                .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            let o = opts_of(&[
+                "--map",
+                "vda=vdb",
+                "--erase",
+                erase,
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+                "--commit",
+            ]);
+            let (wiped, archived) = (Cell::new(false), Cell::new(false));
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let tool = c.argv.first().map(String::as_str);
+                if tool == Some("wipefs") {
+                    wiped.set(true);
+                }
+                if tool == Some("mount") {
+                    t.file("/proc/self/mountinfo", "36 35 0:50 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n");
+                }
+                // Close's, the whole tree.
+                if c.argv == ["umount", "--recursive", "/mnt/bko-target"] {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                mkfs_leaves(&t, &l, c);
+                if c.archiver {
+                    archived.set(true);
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+            assert!(!err.contains("isn't installed here"), "{err}");
+            // A refusal is fine; a run that ends 0 must have wiped the disk
+            // and run the archiver.
+            if code == EXIT_OK && !(wiped.get() && archived.get()) {
+                wrong.push(format!(
+                    "--erase {erase}: exit 0, wiped: {}, archiver run: {}, {:?}",
+                    wiped.get(),
+                    archived.get(),
+                    heads(&out)
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "nothing was restored: {wrong:#?}");
+    }
 }

@@ -10587,3 +10587,194 @@ fn boot_stage_adds_no_keyslot_to_a_kept_header() {
     assert!(!bt.contains("luksAddKey"), "{bt}");
     assert!(!bt.contains("luksRemoveKey"), "{bt}");
 }
+
+/// Audit mut-6: `UPDATE_INITRAMFS_RESUME` has no trap.  Stopped while
+/// update-initramfs runs (bko-holt passes its SIGTERM or SIGHUP on to the
+/// script's shell; power loss does the same), it leaves the zz-resume-auto
+/// it made in the restored conf.d, and the boot stage run again takes it
+/// for the system's own: the restored system keeps it.
+#[test]
+fn a_stopped_update_initramfs_leaves_no_resume_conf() {
+    let t = crate::testutil::TempDir::new("initramfs-resume-stopped");
+    let r = t.path().join("root");
+    touch(
+        &r,
+        &[
+            "boot/initrd.img-6.12.57+deb13-amd64".into(),
+            "etc/initramfs-tools/conf.d/.keep".into(),
+        ],
+    );
+    let unmk = "mkdir -p \"$2/conf/conf.d\"; echo 'RESUME=UUID=bc000000-0000-4000-8000-000000000003' > \"$2/conf/conf.d/zz-resume-auto\"".to_string();
+    let script = UPDATE_INITRAMFS_RESUME
+        .replace("/boot/", "$R/boot/")
+        .replace("c=/etc/", "c=$R/etc/");
+    let tmp = t.path().join("tmp");
+    let conf = r.join("etc/initramfs-tools/conf.d/zz-resume-auto");
+    let stopped = fakes(
+        t.path(),
+        &[
+            ("unmkinitramfs", unmk.clone()),
+            ("update-initramfs", "kill -TERM $PPID".into()),
+        ],
+    );
+    let o = run_script(&script, &stopped, &r, &tmp, None);
+    assert!(!o.status.success());
+    // The boot stage run again, this time to its end.
+    let fine = fakes(
+        t.path(),
+        &[("unmkinitramfs", unmk), ("update-initramfs", ":".into())],
+    );
+    let o = run_script(&script, &fine, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !conf.exists(),
+        "a resume conf the source didn't have stays: {:?}",
+        std::fs::read_to_string(&conf)
+    );
+}
+
+/// Audit mut-7: `DRACUT_REBUILD_RESUME` traps HUP, INT and TERM, but the
+/// shell runs a trap only once dracut-rebuild has ended, and bko-holt
+/// SIGKILLs it 10 s after passing the signal on (`TERM_GRACE`; power loss
+/// is the same).  The drop-in stays, and the boot stage run again takes it
+/// for the system's own.
+#[test]
+fn a_killed_dracut_rebuild_leaves_no_resume_drop_in() {
+    let t = crate::testutil::TempDir::new("dracut-rebuild-killed");
+    let r = t.path().join("root");
+    touch(
+        &r,
+        &[
+            "boot/initramfs-linux.img".into(),
+            "etc/dracut.conf.d/.keep".into(),
+        ],
+    );
+    let lsinitrd = "printf 'dracut modules:\\nresume\\n====\\n'".to_string();
+    let script = DRACUT_REBUILD_RESUME
+        .replace("/boot/", "$R/boot/")
+        .replace("c=/etc/", "c=$R/etc/");
+    let tmp = t.path().join("tmp");
+    let conf = r.join("etc/dracut.conf.d/zz-bko-holt-resume.conf");
+    let killed = fakes(
+        t.path(),
+        &[
+            ("lsinitrd", lsinitrd.clone()),
+            ("dracut-rebuild", "kill -KILL $PPID".into()),
+        ],
+    );
+    let o = run_script(&script, &killed, &r, &tmp, None);
+    assert!(!o.status.success());
+    let fine = fakes(
+        t.path(),
+        &[("lsinitrd", lsinitrd), ("dracut-rebuild", ":".into())],
+    );
+    let o = run_script(&script, &fine, &r, &tmp, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        !conf.exists(),
+        "a drop-in the source didn't have stays: {:?}",
+        std::fs::read_to_string(&conf)
+    );
+}
+
+/// Audit lead-2: a pool dumped during `zpool replace`, or with a hot spare
+/// in use, has a replacing-N or spare-N vdev.  At the top level (no mirror
+/// or raidz around it) `vdev_words` passes its kind on to `zpool create`,
+/// which refuses it: "cannot open 'replacing': no such device in /dev",
+/// "'spare' can be specified only once" (zpool 2.4.5, `create -n`) - at
+/// assemble, the target's disks already partitioned.
+#[test]
+fn a_pool_mid_replace_gives_zpool_no_word_it_refuses() {
+    let disk = |d: &str| {
+        format!(r#""/dev/{d}3": {{"name": "/dev/{d}3", "vdev_type": "disk", "path": "/dev/{d}3"}}"#)
+    };
+    let mut wrong = Vec::new();
+    for (ty, spares) in [("replacing", None), ("spare", Some(disk("vdb")))] {
+        let mut v = corpus_value("proxmox9-mirror");
+        let pool = at_mut(
+            &mut v,
+            &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"],
+        );
+        *at_mut(pool, &["vdevs", "rpool", "vdevs"]) = crate::json::parse(&format!(
+            r#"{{"{ty}-0": {{"name": "{ty}-0", "vdev_type": "{ty}", "vdevs": {{{}, {}}}}}}}"#,
+            disk("vda"),
+            disk("vdb")
+        ))
+        .unwrap();
+        if let Some(sp) = spares {
+            *at_mut(pool, &["spares"]) = crate::json::parse(&format!("{{{sp}}}")).unwrap();
+        }
+        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb")]);
+        if !b.problems.is_empty() {
+            continue; // refused before anything is written
+        }
+        for c in b.stage(Stage::Assemble) {
+            if !c.argv.starts_with(&["zpool".to_string(), "create".to_string()]) {
+                continue;
+            }
+            let count = |w: &str| c.argv.iter().filter(|a| *a == w).count();
+            if count("replacing") > 0 || count("spare") > 1 {
+                wrong.push(format!("{ty}-0: {}", c.argv.join(" ")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "zpool refuses these: {wrong:#?}");
+}
+
+/// Audit lead-3: during `mdadm --replace` sysfs gives the member being
+/// replaced and its replacement the same slot.  `md` puts both there, the
+/// later one over the earlier: one is not in `mdadm --create`, with no
+/// problem or note, though the open stage still assembles the array from all
+/// of them and requires each to be in it, and close's status looks for its
+/// superblock.
+#[test]
+fn md_create_leaves_no_member_out_unsaid() {
+    let mut v = corpus_value("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    let md = at_mut(&mut v, &["storage", "md_arrays", "0"]);
+    at_mut(md, &["slaves"])
+        .as_array_mut()
+        .unwrap()
+        .push("vde2".into());
+    *at_mut(md, &["md", "members", "0", "state"]) = "in_sync,want_replacement".into();
+    at_mut(md, &["md", "members"]).as_array_mut().unwrap().push(
+        crate::json::parse(r#"{"device": "vde2", "slot": "0", "state": "spare,replacement"}"#)
+            .unwrap(),
+    );
+    let b = zfsmirror_built(
+        &v.compact(),
+        &[
+            ("vda", "vda"),
+            ("vdb", "vdb"),
+            ("vdc", "vdc"),
+            ("vdd", "vdd"),
+            ("vde", "vde"),
+        ],
+    );
+    let create = &b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| {
+            c.argv
+                .starts_with(&["mdadm".to_string(), "--create".to_string()])
+        })
+        .expect("an mdadm --create")
+        .argv;
+    let open = text(b.stage(Stage::Open));
+    let left_out: Vec<&str> = ["/dev/vda2", "/dev/vde2"]
+        .into_iter()
+        .filter(|d| !create.iter().any(|a| a == d))
+        .collect();
+    assert!(
+        open.contains("mdadm --assemble") && left_out.iter().all(|d| open.contains(d)),
+        "{open}"
+    );
+    let said = |d: &str| {
+        let n = &d["/dev/".len()..];
+        b.problems.iter().chain(&b.notes).any(|p| p.contains(n))
+    };
+    assert!(
+        left_out.iter().all(|d| said(d)),
+        "left out of the array, unsaid: {left_out:?}: {create:?}"
+    );
+}

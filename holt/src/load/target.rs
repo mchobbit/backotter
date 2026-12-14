@@ -4920,4 +4920,35 @@ mod tests {
             );
         }
     }
+
+    /// Audit mut-10: a used target named to --erase by its
+    /// /dev/disk/by-id link (as bko-rescue names every target,
+    /// holt-json.md "by_id"; --map takes it) is the disk that may be
+    /// wiped, as named by its /dev path: not "isn't blank".
+    #[test]
+    fn erase_takes_the_by_id_link_map_takes() {
+        let t = tree();
+        let mut other = mbr(&[(1, 2048, 65536)]);
+        other[440..444].copy_from_slice(&0x0bad_cafeu32.to_le_bytes());
+        t.file("/dev/vdb", other);
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = layout();
+        // Used, and not by this layout.
+        let system = scan(&s, &opts(&["--map", "vda=vdb"]), &[]);
+        let vdb = system.disk("vdb").unwrap();
+        assert!(!vdb.blank() && !vdb.is_ours(l.disk("vda").unwrap(), &layout_uuids(&l)));
+        let link = "/dev/disk/by-id/virtio-tgt";
+        let map = format!("vda={link}");
+        for erase in ["/dev/vdb", link] {
+            for json in [false, true] {
+                let mut a = vec!["--map", map.as_str(), "--erase", erase];
+                if json {
+                    a.push("--json");
+                }
+                let m = prepare(&l, &opts(&a), &s).mapping;
+                assert_eq!(m.pairs, [("vda".to_string(), "vdb".to_string())]);
+                assert!(m.problems.is_empty(), "{a:?}: {:?}", m.problems);
+            }
+        }
+    }
 }

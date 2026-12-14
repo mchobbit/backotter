@@ -1,0 +1,974 @@
+# Backing up a running Linux system (`bko-backup`)
+
+Status: draft 2026-12-14, revised after review the same day, for the
+user's review.  Nothing is built.  The direction (a static binary on the
+bko-holt crate, rustic-bko beside it, snapshots where the file system has
+them, `setup` once then `run` from a timer, Linux only in v1, a local
+drive or a REST server) was agreed with the user before this draft; the
+rest are this draft's recommendations, each open until approved.  Branch
+`bko-backup`.
+
+## Goal
+
+A user backs up the Linux system they are running, on a schedule, without
+booting the rescue stick, and restores it later with the stick (bko-rescue)
+exactly as a stick backup restores.  One run:
+
+1. dumps the disk layout (`bko-holt dump`'s pipeline) and puts it in the
+   snapshot as `/.bko-holt/system.json`, with the kept LUKS2 headers;
+2. snapshots each file system that can be snapshotted safely (btrfs, ZFS,
+   an LV with room for an LVM snapshot) and reads the rest live through a
+   read-only bind tree;
+3. backs up with rustic-bko, the snapshot tagged `bko-unchecked`;
+4. reads the snapshot back as a restore would, and removes the tag only
+   when that passes;
+5. says, per file system, whether it was captured at one moment or read
+   live;
+6. writes system.json to the rescue stick's config partition when one is
+   plugged in.
+
+Later, BackShot1's phase 1 calls `bko-backup run`, so every distro BackShot1
+tests (and v1 supports) exercises the product's backup, not a test-only
+script.
+
+Restore fidelity comes first (CLAUDE.md): what the restore writes must keep
+what the source had.  Where this tool can't capture something so that load
+gives it back exactly, or so that a restore can proceed at all, it refuses,
+by name, rather than make a backup that would restore wrong.
+
+## Non-goals (v1)
+
+- Off Linux (BSDs, illumos, Haiku).  The off-Linux recipe (`--add-file`, no
+  mounts; stick-config.md sub-step 10) stays reference.
+- sftp targets, cloud targets, several targets per machine.
+- A GUI or desktop notifications.
+- File-level restore (single files): `rustic-bko restore` by hand does that.
+- Backing up part of a machine (holt-json.md open question 27: whole
+  machines only).  Folders can still be left out (`exclude`, below), and a
+  data disk the system doesn't need can be left out by name (Setup step 3).
+- The special systems listed under "Refused in v1": each gets its own step
+  later.
+- Driving restic-bko.  The repository stays readable by stock restic
+  (archiver-flags.md, CLAUDE.md), but this tool runs rustic-bko only.
+
+## Facts this spec rests on (checked 2026-12-14)
+
+- holt/Cargo.toml: `bko-holt` 0.2.6, edition 2024, `rust-version = "1.85"`,
+  no dependencies on purpose; lib `bko_holt`; a second `[[bin]]`
+  (`bko-recovery-words`) is built but not shipped.  Release builds are
+  `lto` and `strip`.
+- rustic and rustic_core (the forks) are `rust-version = "1.91.0"` with
+  hundreds of crates in rustic's lock file.  Linking rustic_core would break
+  both the zero-dependency rule and MSRV 1.85, so rustic-bko runs beside
+  bko-backup as a child process, as it does for bko-holt load and bko-rescue.
+- Library entry points: `bko_holt::dump_with(&Sys, &DiskChoice,
+  &luksheader::Options)` (lib.rs; the supported-OS gate and the per-distro
+  refusals are inside it), `choose_disks`, `Sys::host()`.  `dump_with` is
+  not the whole dump: holt/src/main.rs sets the keyboard flag on `Sys`
+  (`.with_keyboard_desktop()`, not a `dump_with` argument), and after
+  `dump_with` runs `redact::scrub_recovery_keys` ("Never a recovery key,
+  whatever a file the dump read held") and refuses a layout over
+  `LAYOUT_MAX`.  Dump's flags: `--only-disk`, `--exclude-disk`,
+  `--keep-luks-header DEV|all`, `--luks-header-dir DIR`,
+  `--keyboard-desktop` (all built).
+- Dump refuses to leave out a disk only when the system *needs* it
+  (`report::needed_by_system`): a file system mounted at one of
+  `SYSTEM_MOUNTS` (`/`, `/boot*`, `/efi`, `/usr`, `/var`, `/home`, `/root`,
+  `/opt`, `/etc`, `/nix`, `/gnu`, `/sysroot`), a PV of a VG with an active
+  LV, active swap.  A disk holding `/srv`, `/data` or `/var/lib/postgresql`
+  is not "needed".
+- `storage.backup_sources` (report/sources.rs): per file system its `path`
+  in the tree, `from` (where the running system has it, null when it
+  doesn't), `device`, `fstype`, `subvol`, and a `mount` hint for one the
+  system doesn't mount; the hint's `command` may be `bko-holt ro-mount`,
+  `zfs-mount` or `xfs-mount`.  A btrfs mounted without `subvol=` or
+  `subvolid=` is its default subvolume, "the top level unless set".
+  `bko-holt ro-mount` (rolog.rs) mounts XFS, ext3/4 or btrfs read-only
+  without writing to the device (a dirty log is replayed into a throwaway
+  device-mapper snapshot), XFS with `nouuid`.
+- Restore side, built: `bko-holt snapshot-layout` (snaplayout.rs,
+  `SYSTEM_PATH` = `/.bko-holt/system.json`), `bko-holt luks-headers`
+  (luksfetch.rs, `REPO_DIR` = `/.bko-holt/luks-headers`), load's
+  `snapshot_root` (rootmeta.rs), `rawpart-stage` (rawpart.rs), load's empty
+  `-P` profile (load/archprofile.rs).  `snapshot-layout` and `luks-headers`
+  run `rustic-bko` from PATH unless `--archiver` names one, always put
+  `--repository REPO` on its argv (luksfetch.rs `argv_path`), and refuse a
+  `--repo` whose URL holds a password (`load::plan::repo_has_password`):
+  today they can't reach a REST repository that needs a login.
+- A kept LUKS2 header is opened at restore only with a key one of its own
+  keyslots takes: load restores it (`luksHeaderRestore`) and asks for the
+  *old* passphrase (KeyAsk kind `luks_kept_header`, unlock
+  `old_passphrase`; load/commands.rs).  A TPM2 seal doesn't unseal on the
+  stick or on new hardware, and a FIDO2 key may be gone.
+  `source_open_keyslots` counts LUKS2 keyslots no token holds (a
+  `systemd-recovery` token's keyslot counts as held there, though its key
+  is typed like a passphrase).
+- Stick planning, built and waiting for a caller (stick.rs): `parse_marker`,
+  `schema_warnings`, `Room`, `room_check`, `stick_write` (answers `Whole`,
+  `WithoutLayout`, `RemoveOld`), `without_layout`, `write_steps`,
+  `checksum_ok`, `SYSTEM_MAX` (64 MiB), `SECTION_MAX` (16 KiB), `HINT_KEY`
+  (`password_hint`).  stick.rs finds only the stick the system booted from
+  (`locate_linux`); nothing finds a stick plugged into a running system.
+- Recovery key (recovery.rs): `generate()` (12 BIP39 words from 128 bits of
+  the system's random source) and `password(&Words)`, the words joined by
+  single spaces: a compatibility contract, the password of the repository
+  key the words stand for.  bko-rescue's `recovery-words` turns typed words
+  into that password.  No setup side exists.
+- Keyboard: the dump's `keyboard.canonical` is in XKB names, from XKB or
+  from the console map through kbd-model-map's rows (keyboard.rs).
+  bko-rescue's keyboard offer reads only `keyboard.canonical`
+  (rescue/src/app/keyboard.rs); nothing reads `at_setup` yet
+  (rescue-tui.md, holt-json.md), though rescue-screens.md says the offer
+  takes it first.
+- rustic_core: `check --read-data-subset n/m` keeps only packs whose id
+  mod m is n (check.rs `id_matches_n_m`), applied after the snapshot's own
+  packs are chosen.  `forget`'s keep-daily/weekly/monthly slots are taken
+  by the newest snapshot of each day/week/month in the group, whether or
+  not `--keep-tags` keeps it too (forget.rs `matches`).  `repair
+  snapshots` rewrites damaged files as `NAME.repaired` and tags the result
+  `repaired`.  rustic's snapshot filters can't exclude a tag except by
+  `--filter-fn` or `--filter-jq`.
+- t2 keys HoltTest2's cells on every path under `holt/` but `target/`,
+  `tests/` and `*.md` (testvm/test2/t2lib/carry.py `holt_code_paths`); a
+  change there that is neither version-only nor plan-visible makes all 106
+  cells due (plan.py `holt_code_rule`).
+- holt-bin holds `PLATFORM/bko-holt` and a SHA256SUMS of those alone
+  (stick/img-refresh-holt.sh); rustic-bko is in bko-bin, a separate set;
+  testvm/promote-bins.sh checks each set's layout.
+- The backup logic exists only as shell and Python:
+  - `stick/layer/usr/local/bin/bko-stick-backup` (bash): the snapshot format
+    restore expects (`--as-path /`, `--add-file
+    /.bko-holt/system.json=FILE`, `--set-atime yes`, `--group-by
+    host,label`, saved `--tag bko-unchecked`, `check --read-data`, then
+    `tag --remove bko-unchecked`), the B6 rule for an installed system's own
+    `/.bko-holt`, read-backs with `--archiver "$BIN/rustic-bko"`.  A
+    machine with no `/var/lib/backotter/install-id` is named
+    `root-<root fs UUID>` (a ZFS root: its dataset GUID).
+  - `stick/layer/usr/local/bin/bko-store` (python3): system.json
+    (`system-json`), `snapshot_root` (`root_meta`), `layouts_since`,
+    store.json, backups.txt.  Its system.json has no `machine.dmi`, no
+    `os.secure_boot`, `requirements.zfs_features` always `[]`,
+    `repository.kind` always `local`, no `backup.capture`, and `written`
+    is the current time.
+  - `testvm/realworld/backshot1/bs1-backup` and `bs1-common` (bash): the
+    live bind tree from `backup_sources`, hint mounts, the coverage checks,
+    the per-distro holds and "moved during the backup" checks.  It takes no
+    file system snapshot (its header says so).  Its `check_coverage` walks
+    `lsblk FSTYPE` against `REAL_FS`, so a ZFS vdev (`zfs_member`) never
+    matches: ZFS datasets aren't coverage-checked.  Its REST probe is a
+    HEAD of `config` through Python's urllib.
+  - `testvm/realworld/backshot1/bs1-rustic`: a REST login's password goes
+    to rustic-bko in `RUSTIC_REPOSITORY`, never in argv, and its stderr is
+    filtered.  bko-holt reaches such a repository only because BackShot1
+    gives it bs1-rustic as `--archiver`, which takes `-r`/`--repository`
+    out of argv.
+  None of it can go into a static binary as it is: it is ported to Rust.
+- bko-rescue (rescue/src/app/repo.rs `place`) takes `rest:http[s]://` URLs
+  with a user name but never a password, and has no screen for a REST
+  login's password.
+- QEMU guests: the only thin-LVM guest is `vanilla3` (ABRoot, refused in
+  v1); Solus's is `solus49`.
+
+## Decisions
+
+1. **Name.**  The binary is `bko-backup`.  The stick's GRUB entry IDs
+   `bko-backup`, `bko-backup-serial`, `bko-backup-ram` (boot-menu.md,
+   holt/src/stick/boot.rs, stick/make-img.sh) are menu IDs, not commands,
+   and the stick ships no file of that name; both keep their names.
+   boot-menu.md gets a line saying so.
+2. **Its own crate on bko-holt's library.**  A crate `bko-backup` at the
+   repository's top (`backup/`), depending on bko-holt by path
+   (`../holt`) and on nothing else; same edition, MSRV 1.85 and lint
+   policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
+   planning, recovery and JSON code (made `pub` where they aren't).
+   Outside `holt/` so a bko-backup-only commit doesn't make HoltTest2's
+   106 cells due (t2's `holt_code_paths`); the few bko-holt changes it
+   needs (BB0, BB12) do, once each, and are budgeted (BB13).  Built static
+   as bko-holt is (glibc `+crt-static`, amd64 and arm64).  Open question
+   21 has the alternative.
+3. **rustic-bko beside it, never linked.**  Every call gets the empty `-P`
+   profile (as load/archprofile.rs), `--no-progress`, and the cache
+   below.  Version gate: `backup --help` must list `--add-file` (as
+   bko-stick-backup checks).
+4. **The bundle.**  `bko-backup`, `bko-holt` and `rustic-bko` of one image
+   round, as their own bin set `backup-bin` (`linux-<arch>/{bko-backup,
+   bko-holt, rustic-bko}` and one SHA256SUMS), built from that round's
+   holt-bin and bko-bin files, never inside holt-bin (BB13).  Installed
+   together under `/usr/local/lib/backotter/` (open question 2).
+   bko-backup runs the bundle's bko-holt for the read-backs
+   (`snapshot-layout`, `luks-headers`), the commands a restore runs, and
+   for hint commands, always with `--archiver
+   /usr/local/lib/backotter/rustic-bko`, never a rustic-bko from PATH.
+5. **The snapshot format is bko-stick-backup's.**  `--as-path /` over a
+   tree, the tool's own files with `--add-file` (system.json, LUKS2
+   headers), `--set-atime yes`, `--group-by host,label`, `--host` the
+   system's host name.  On Linux this replaces stick-config.md's staging
+   root (sub-steps 4-6: root's top entries bound one by one,
+   `S/.bko-holt` bound from RAM) for this tool: the root file system (or
+   its snapshot) is bound whole at the tree's top, and `--add-file` merges
+   into an existing `/.bko-holt` keeping its metadata.  backup-store.md
+   already says `--add-file`.
+6. **One private namespace, entered first.**  Before preflight the tool
+   enters its own mount namespace (`unshare(CLONE_NEWNS)`, `/` made
+   rprivate, checked) and mounts its tmpfs at `/run/bko-backup` (0700; its
+   parent checked to be in RAM first, stick-config.md sub-step 2).  The
+   target mount, the header directory D, the snapshot mounts and the tree
+   T are all made under it, so nothing the tool mounts is seen by the
+   system and a tmpfs never hides an earlier mount.  Hooks and rustic-bko
+   run in it as children (parent-death signal set).  stick-config.md
+   sub-steps 1, 3, 7 and 8 hold as written.
+7. **Saved tagged, untagged on a pass.**  Each snapshot is saved with
+   `bko-unchecked` and the tag is removed only when the read-back passes
+   (backup-store.md, bko-stick-backup).  This replaces stick-config.md's
+   "tag after a failure": a crash or power cut during the check leaves the
+   snapshot unchecked.  The rest of "A snapshot whose read-back failed"
+   holds: never forgotten, never untagged by the tool, counted by
+   `status`, no stick write.  Failures that are not read-back failures:
+   open question 14.
+8. **Snapshots where they are safe, live reads elsewhere, said either
+   way.**  See "Consistency model".  Snapshots are written to the
+   system's own disks for the run and removed after, which
+   stick-config.md's "writes nothing to the system's disks" forbids as
+   written: open question 15.
+9. **Defer or fail, never hold.**  The tool doesn't stop, mask or pause
+   the system's services (BackShot1's `mask --runtime` holds stay
+   BackShot1's).  A busy system defers the run; a change the backup can't
+   stand fails it.  The one thing it holds is sleep, idle and the lid
+   switch, for the run.
+10. **One repository per machine, checked.**  backup-store.md's layout on a
+    local drive; on a REST server, one repository URL per machine and no
+    store files (REST serves only repository files).  A repository whose
+    newest snapshot's system.json names another install ID is refused
+    (Setup step 5, Run step 1).  See "Targets".
+11. **Keep every LUKS2 header, and only restorable ones.**  `dump
+    --keep-luks-header all`, as bko-stick-backup: load writes each back,
+    so the TPM2, FIDO2 and recovery tokens and the volume key come back.
+    Because load then opens the kept header with a key one of its own
+    keyslots takes, stick-stacks.md D5 applies here, at setup and every
+    run: a LUKS volume none of whose keyslots is a passphrase's or a
+    recovery key's (every keyslot held by a `systemd-tpm2`,
+    `systemd-fido2`, `systemd-pkcs11` or clevis token; a
+    `systemd-recovery` keyslot counts as usable) is refused, exit 3,
+    naming it, with "add a passphrase or recovery keyslot
+    (`systemd-cryptenroll --recovery-key`) and keep it" (planted fault
+    F14).  The layout holds each header's keyslots and tokens, so
+    bko-rescue can later say which key a kept header needs before the
+    wipe.
+12. **State in one place.**  `/var/lib/backotter/` (mode 0700), backed up
+    with the system, so a restore brings back the tool's setup:
+    `install-id`, `layouts-since`, `sequence`, `config.json`, `password`
+    (0600), `rest-url` (0600, only with a REST login), `sticks.json`.
+
+## CLI
+
+```
+bko-backup setup [--answers FILE] [--new-id]   interactive, once (again to change it)
+bko-backup run [--dry-run] [--json] [--no-stick]
+bko-backup status [--json]
+bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
+bko-backup stick repair [--stick ID]
+bko-backup check [--full] [--repair]
+bko-backup --version [--json]
+```
+
+- `setup`: see "Setup".  Needs a terminal, unless `--answers FILE` (a JSON
+  file of the answers, for tests and BackShot1; the password from a file
+  it names).  `--new-id`: a new install ID, for a real second machine
+  restored from another's backup (open question 11).
+- `run`: one backup, never prompts.  What the timer runs.  `--dry-run`
+  does every check (supported system, coverage, LUKS keyslots, target
+  reachable, room, what would be snapshotted and what read live) and
+  writes nothing.  `--no-stick` skips the stick.
+- `status`: the last runs' results, the newest checked backup, how many
+  `bko-unchecked` snapshots are kept and why, whether the repository is
+  marked damaged, the stick last written (when, which `sequence`) against
+  the newest checked backup, the next timer.
+- `stick`: writes the newest checked snapshot's own system.json (read from
+  the repository) to a plugged-in stick now.  `stick repair`: fsck of the
+  config partition; reformat only after the user types `YES`
+  (stick-config.md, "Repairing the config partition").
+- `check`: `check --read-data` of the newest snapshot (`--full`: of the
+  whole repository).  Never untags anything.  `--repair`: the damaged
+  repository path (Run step 13, open question 19).
+
+Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
+`bko-unchecked`); 2 bad arguments or config; 3 refused (unsupported
+system or layout, an uncovered file system, a token-only LUKS volume,
+another machine's repository: said why); 4 deferred (target absent,
+system busy: the timer tries again); 5 checked but partial (files that
+couldn't be read, tagged `partial:N` and listed, as bko-stick-backup); 6
+repository damaged (a pack failed its read; runs stop until `check
+--repair`).  `--json` prints one result document; its schema goes in
+jsonout's DOCUMENTS.
+
+Run from a systemd timer (`bko-backup.timer`, daily, `Persistent=true`,
+`RandomizedDelaySec=1h`; the service `Type=oneshot`, `Nice=10`,
+`IOSchedulingClass=idle`), or from cron where there is no systemd (writes
+`/etc/cron.d/bko-backup` where a running cron reads that directory, else
+refuses: see setup step 11).
+
+## Setup
+
+1. Refuse early: not root, not Linux, a container
+   (`systemd-detect-virt --container` or `/run/.containerenv`), a system
+   dump refuses, a system in "Refused in v1".  It runs the dry run's checks
+   and shows what a backup would capture and how (the capture table,
+   below).
+2. Install the bundle (open question 2).
+3. **What is backed up.**  Every file system the system mounts or names
+   in fstab (and every ZFS dataset of its pools), listed by disk with
+   model, size and serial.  The internal disks the system needs (dump's
+   `needed_by_system`) are recorded and can't be left out.  For every
+   other internal disk (not removable, or named in fstab without
+   `nofail`) the user either records it or leaves out each of its file
+   systems by name; a left-out one is recorded by UUID in `config.json`
+   (`left_out`), with "a restore doesn't bring it back", and, when its
+   fstab line lacks `nofail`, "the restored system will stop at boot
+   waiting for it: add `nofail`".  Recorded disks by serial; each run
+   passes one `--only-disk` per recorded disk (as bko-stick-backup).
+4. The target (see "Targets"): a local drive (its file system UUID), or a
+   REST URL (with an optional login, open question 16).  Reached and
+   tested before going on.
+5. The repository password, typed twice; or, when the repository exists,
+   typed once and tried.  An existing repository is adopted only when its
+   newest snapshot's system.json names this install ID, or the user
+   confirms it is this machine's own (a restored machine's state is then
+   already back); one with another machine's install ID is refused.  Kept
+   in `/var/lib/backotter/password` (0600) for unattended runs.
+6. The keyboard the password was typed on: setup asks, offering the dump's
+   `keyboard` layouts and "over SSH", and records the answer as
+   `keyboard.at_setup` in XKB names only (`{"layout": L, "variant": V}` or
+   `"ssh"`, stick-config.md); a console map is turned into XKB names by
+   the dump's own kbd-model-map rows.  This answers rescue-screens.md open
+   question 12 by asking, not guessing; BB7b makes bko-rescue read it.
+7. A password hint, optional, with the warning rescue-screens.md asks for
+   (anyone with the stick or a backup can read it; it must not give the
+   password away).  Goes in system.json's top-level `password_hint`.
+8. **Keys.**  The repository's recovery key, offered (default yes):
+   `recovery::generate()`, the 12 words shown once in numbered rows of
+   three, then the user types two of them, chosen at random, back.  The
+   tool adds a second repository key (`rustic-bko key add
+   --new-password-file F`, F holding `recovery::password(words)` in a 0600
+   file under `/run/bko-backup`, zeroed and removed after).  The words are
+   stored nowhere.  Then the LUKS check of decision 11: each LUKS
+   volume's usable keyslots are listed, and a token-only one is refused
+   here as in every run.  Setup also says that a restore asks for the
+   LUKS passphrase the volume had *when that snapshot was made*.
+9. Excludes, optional: folders whose contents are left out (the folder
+   kept with its metadata), as bko-stick-backup's `--exclude`; each
+   snapshot tagged `excluded:PATH`.  Setup says a restore brings them back
+   empty.
+10. Database hooks, optional (see "Hooks").
+11. Writes `/var/lib/backotter/`, the install ID if there is none (open
+    question 18: a new UUID, or the `root-<uuid>` a stick backup already
+    uses; never `/etc/machine-id` or the DMI UUID: stick-config.md), the
+    timer or cron file, then checks it is live (`systemctl list-timers
+    bko-backup.timer`, or a cron daemon running that reads
+    `/etc/cron.d`) before saying it is set up; and offers a first run now.
+
+## Run sequence
+
+All of it under `flock /run/backotter/bko-backup.lock`; a second run exits
+4.  Logs go to `/var/log/backotter/<UTC stamp>/` (the newest 30 kept) and,
+on a local store, to `logs/<UTC stamp>/` beside the repository.
+
+0. **Namespace** (decision 6): the private mount namespace and the tmpfs
+   at `/run/bko-backup`.  Signal handlers set (SIGTERM, SIGINT, SIGHUP run
+   the exit path: hooks' `post`, unmount, snapshots removed).
+1. **Preflight.**  Config and state readable; the bundle's SHA256SUMS
+   match; `post` hooks left pending by a killed run (`/run/backotter/
+   hooks-pending`) run first; leftovers of a killed run (snapshots named
+   `bko-backup-*`, ZFS `@bko-backup-*`, LVs tagged `bko-backup`) removed
+   and logged; the target present and mounted under `/run/bko-backup/
+   target` when it isn't mounted (else exit 4, quietly: a drive not
+   plugged in is normal); the repository opens with the password and its
+   `config` id is the recorded `repository_id`; its newest snapshot's
+   system.json names this install ID (else exit 3, "another machine's
+   repository"; open question 11 for a restored copy); the repository
+   isn't marked damaged (else exit 6).  Busy checks (exit 4): a package
+   manager holds its lock (dpkg, rpm, pacman, apk, xbps, zypper, emerge),
+   an updater from bs1-common's `UPDATERS` list is active.
+2. **Hold awake** for the whole run (logind inhibitor: sleep, idle, lid),
+   as bs1-common's `hold_awake`.
+3. **Dump** in-process through `bko_holt::dump_layout` (BB0: the whole of
+   `bko-holt dump`'s pipeline, the keyboard flag on `Sys`, `dump_with`,
+   the recovery-key scrub and the `LAYOUT_MAX` check) with `--only-disk`
+   per recorded disk, `--keep-luks-header all`, `--luks-header-dir D` (D
+   new, 0700, under `/run/bko-backup`), `--keyboard-desktop`.  Refused
+   (exit 3): a recorded disk missing; the target's disk in the layout; a
+   token-only LUKS volume (decision 11).
+4. **Coverage** (ported from bs1-common, widened), each failure exit 3
+   naming it:
+   - every real file system on the recorded disks, through any stack, is
+     in the tree (`check_coverage`); a source with no `from` and no hint
+     is refused (`unhinted_check`); expired automounts (`/boot`, `/efi`,
+     `/boot/efi`) are walked into first; Solus's ESP is mounted by
+     `clr-boot-manager mount-boot` first.  A ZFS dataset mounted twice
+     goes in once;
+   - every ZFS filesystem dataset of the layout's pools with `canmount`
+     not `off` and a mountpoint is in the tree, is a hint source, or is
+     read from its snapshot (its key loaded, or unencrypted, but not
+     mounted: `canmount=noauto`, a `pam_zfs_key` home while its user is
+     out); one whose key isn't loaded is refused unless setup left it
+     out;
+   - every file system mounted or in fstab (not `nofail`) on an internal
+     disk that is neither recorded nor its file system `left_out` is
+     refused (a disk added after setup: setup again).  Left-out ones are
+     said in every result.
+5. **Hooks' `pre`**, in order, each recorded in `hooks-pending` before it
+   starts.  A failure fails the run (exit 1, nothing saved) unless that
+   hook says `on_fail: warn`; the `post` of every `pre` that ran still
+   runs.
+6. **Snapshots** (see "Consistency model").  Right before: the boot file
+   systems' "before" listings, then the package-manager locks checked
+   again (held: exit 4, after the `post` hooks).  The snapshots, each
+   named `bko-backup-<stamp>`.  Right after: the locks checked again
+   (held: the snapshots are removed, exit 4).  Then a second dump,
+   compared with the first on what load builds from (tables, md, LUKS,
+   LVs, subvolumes, datasets, file systems, boot entries; not sizes in
+   use or times), the tool's own snapshots left out: a difference means
+   the layout changed between the dump and the snapshots, and the run
+   fails before backing up (exit 1).
+7. **Hooks' `post`**, in reverse order: here when every file system was
+   captured `snapshot` or `quiescent`; otherwise after step 9, so a lock
+   is held while live file systems are read.  A failure is reported; the
+   run goes on.  Each removed from `hooks-pending` once it ran.
+8. **The tree**: each source bound read-only, non-recursively, parents
+   first, at `T/PATH` (T = `/run/bko-backup/tree`), from its snapshot's
+   mount or its live mount point; sources with a hint mounted read-only
+   by it.  No symbolic link on any `T/PATH`'s way.  system.json built in
+   RAM (see "system.json"), `snapshot_root` taken from the live `/`
+   before step 6 (see btrfs, below).
+9. **Backup**: `rustic-bko -P EMPTY --password-file PW --no-progress
+   backup --set-atime yes --group-by host,label --host H --as-path /
+   --tag bko-unchecked [--tag excluded:P]... [--glob ...] --add-file
+   /.bko-holt/system.json=FILE [--add-file
+   /.bko-holt/luks-headers/F=D/F]... T`, with `RUSTIC_STRICT_EXIT=true`
+   and the repository in `RUSTIC_REPOSITORY` (never `-r` on argv, so a
+   REST login stays off it).  Excludes are written with T before them
+   (stick-config.md sub-step 7), and `/.bko-backup-snap` always excluded
+   (btrfs, below).  Never `--one-file-system`.  The B6 rule for an
+   existing `/.bko-holt` (kept less the tool's paths when the layout has
+   raw volumes, else excluded whole) as bko-stick-backup.  rustic-bko
+   exiting 3 means saved, less unreadable files: listed, the run partial.
+10. **Release**: unmount the tree, remove every snapshot; check LVM
+    snapshots didn't overflow before removing them (overflowed: the run
+    fails).  The boot file systems' "after" listings: any change since
+    step 6's "before" fails the run (the window: from the root's snapshot
+    to the end of the boot file system's read).  For live-read btrfs, ZFS
+    or LVM, a third dump compared as in step 6 (a subvolume or LV made
+    during the read means files read into the wrong place).  A live-read
+    root whose package database moved fails the run.
+11. **Read-back**, every step against the new snapshot ID, every bko-holt
+    call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
+    check ID --read-data` (open question 4); `dump
+    ID:/.bko-holt/system.json` compared byte for byte with FILE, the same
+    for each header; `bko-holt snapshot-layout OUT --repo REPO
+    --password-file PW --snapshot ID --install-id ID --json`; `bko-holt
+    luks-headers OUT DIR ... --snapshot ID`.  With a REST login the
+    repository goes to bko-holt by `--repo-file` (BB12), never in its
+    argv.  D, DIR and FILE are then zeroed and removed.
+12. **Result.**  Pass: `tag --add partial:N` if partial, then `tag --remove
+    bko-unchecked` (each tag change gives a new ID; the tool finds it again
+    as bko-store's `renamed` does and logs both IDs); `layouts-since` set
+    if it had none.  Fail: the snapshot stays `bko-unchecked`, both IDs
+    said, exit 1.
+13. **Damaged repository.**  When the check names a pack that fails its
+    read (not only a mismatch in the tool's own files), the repository is
+    marked damaged in state, the run exits 6 ("repository damaged", said
+    apart from "run failed" in `status` and the motd line), and later runs
+    refuse until `bko-backup check --repair` (open question 19): every
+    later backup would otherwise reuse the bad pack's blobs through the
+    index, and every read-back after it fail.
+14. **Forget** (open question 5): the keep policy applied by the tool to
+    the checked snapshots alone, never to unchecked ones; `prune` per the
+    policy.
+15. **Store files** on a local store: backups.txt rewritten from the
+    repository, README.txt.
+16. **Stick**, only after a pass (see "Stick update").
+
+## Consistency model
+
+Per file system the run records one of:
+
+| Capture | When | Meaning |
+|---|---|---|
+| `snapshot` | btrfs, ZFS, LVM (below) | every file as it was at one moment (crash-consistent) |
+| `quiescent` | mounted read-only by the system, or not mounted (a hint mount) | nothing wrote it during the run |
+| `live-unchanged` | read live, a boot file system or one under 2 GiB, a listing (names, sizes, mtimes, ctimes) the same before the snapshots (step 6) and after the backup (step 10) | read live, nothing changed |
+| `live` | anything else | files read at different moments |
+
+No claim spans file systems, except a ZFS pool (one `zfs snapshot` naming
+several datasets is atomic across them).  The table goes in the run's
+output, the log, `status` and system.json (`backup.capture`, below), and
+the run's last line says e.g. "3 of 4 file systems captured at one moment;
+/boot/efi was read live and did not change".
+
+- **btrfs.**  The subvolumes to snapshot are listed first, before anything
+  is made.  The file system's top level (subvolid 5) is mounted in the
+  namespace; every subvolume reachable in the tree, read-only ones
+  included (snapper's: a cleanup could delete one mid-read), gets `btrfs
+  subvolume snapshot -r` into `/.bko-backup-snap/<stamp>/<subvolid>` at
+  the top level, one after another (atomic per subvolume, not across
+  them).  Each nested subvolume's snapshot is bound at its path, since a
+  snapshot shows nested subvolumes as empty directories.  The dump runs
+  before, so the layout never lists them; a run that finds one sweeps it
+  first.  When the top level is itself a source (root installed at
+  subvolid 5, a btrfs `/home` or `/srv` mounted without `subvol=`), the
+  folder would be a directory in that source and in its own snapshot, and
+  its mkdir and rmdir would change the source's root directory times: so
+  `/.bko-backup-snap` is always excluded (relative to each btrfs source's
+  top, never restored), and the stat of a top-level source's root
+  directory (`snapshot_root` for `/`) is taken before the mkdir and used
+  for that directory's node (a QEMU case with root at subvolid 5 checks
+  the restored tree has no `/.bko-backup-snap` and the source's times).
+  Over 1000 subvolumes (Docker's btrfs driver): that file system is read
+  live, said so.  A subvolume holding an active swap file (`/proc/swaps`:
+  btrfs refuses to snapshot it) is read live, said so; load remakes the
+  swap file (rewrite.rs `remake_swapfile`).  Not on a btrfs on an LVM
+  snapshot or a device copy (duplicate fsid).  Room: snapshotted only
+  when unallocated plus free data space is at least 10% of the file
+  system (open question 17), else read live, said so.
+- **ZFS.**  One `zfs snapshot DS@bko-backup-<stamp> ...` naming every
+  dataset in the tree of a pool (atomic across them); each snapshot
+  mounted read-only (`mount -t zfs DS@SNAP`) and bound.  Destroyed after.
+  Room: a pool under 10% free, or a dataset whose `quota` (its own or an
+  ancestor's: snapshots count against `quota`, not `refquota`) has less
+  than 10% left, is read live, said so (open question 17).  Encrypted
+  datasets: snapshotted when their key is loaded.
+- **LVM.**  An LV holding a file system directly (not LUKS on the LV, not
+  btrfs).  Classic: a snapshot when the VG has free extents of at least
+  10% of the LV (its size then); its overflow invalidates only the
+  snapshot (the run fails, F6).  Thin: only when the pool's data and
+  metadata are both under 70% full (open question 17), and watched every
+  10 s during the run: at 90% of either, the backup is stopped (rustic-bko
+  killed, nothing saved), the snapshot removed, the run fails (exit 1)
+  and that LV is read live in later runs until setup is run again; a
+  full thin pool would error the running system's writes, not just the
+  backup's (F13).  Else read live.  lvcreate freezes the file system for
+  the snapshot.  Mounted with `bko-holt ro-mount` (no write to the
+  snapshot; XFS `nouuid`).  Made with a `bko-backup` tag and activation
+  skip; removed after.
+- **Everything else** (ext4 or XFS on a plain partition or LUKS, vfat,
+  F2FS, bcachefs in v1): live.
+- **Fidelity of snapshot reads.**  Every snapshot kind must give the same
+  nodes as a live read of the same quiet file system: mode, owner, times
+  (not ctime), xattrs and SELinux labels, ACLs, flags, hard links,
+  sparse files, and each subvolume's or dataset's root directory.  BB8
+  proves it per kind with fsmeta/judge; a kind that doesn't pass is read
+  live until it does (a btrfs snapshot's root directory times are the
+  likeliest difference).  `snapshot_root` is always the live `/`'s, taken
+  before any snapshot.
+
+Busy and changed, in place of BackShot1's holds:
+
+- A package manager or updater running at the start defers the run (exit
+  4); its locks are checked again right before and right after the
+  snapshots (Run step 6), so a root snapshot is never taken mid-upgrade.
+  One that ran during a run whose root was read live fails it (its
+  database's mtime moved).
+- The layout comparisons (steps 6 and 10) catch subvolumes, LVs and
+  datasets made or removed in the window that matters.
+- Boot file systems (the ESPs, a separate `/boot`) read live must come out
+  `live-unchanged`, their window starting before the root's snapshot: a
+  kernel installed between the root's snapshot and the `/boot` read
+  (`/boot` new, root's modules old) fails the run (exit 1, unchecked), as
+  BackShot1 fails a run whose boot files moved.
+- Databases: a running PostgreSQL, MySQL/MariaDB or SQLite-heavy service
+  (named by its unit) whose data directory is on a `live` file system is
+  warned about at setup and in every run's result, unless a hook names
+  that unit in its `covers`.  On a `snapshot` file system its files are
+  crash-consistent, which those engines recover from.
+
+## Hooks
+
+`config.json`'s `hooks`: a list of `{"name", "pre": [ARGV], "post":
+[ARGV], "covers": [UNIT], "timeout_s", "on_fail": "fail"|"warn"}`.  Run as
+root, no shell (write `sh -c` to have one), a clean environment with
+`BKO_BACKUP_STAGE` and `BKO_BACKUP_STAMP`, stdout and stderr to the run's
+log, in the tool's mount namespace (a mount a hook makes isn't seen by the
+system).  `pre` runs before the snapshots (a dump to a file, or a lock
+taken); `post` right after them when every file system was snapshotted or
+quiescent, else after the backup (Run step 7), so a lock-style hook holds
+while live file systems are read.  The `post` of every `pre` that ran
+always runs: on every exit path, SIGTERM, SIGINT and SIGHUP included;
+after a SIGKILL, crash or power cut, the next run's preflight runs the
+pending ones first (a reboot clears `/run`, and the services with it).
+Setup offers examples for PostgreSQL (`pg_dumpall` into a folder that is
+backed up) and MySQL; it writes none by itself.
+
+## system.json
+
+Built as bko-store's `system-json` builds it (ported), stick-config.md's
+envelope.  BB3's proof compares the fields both write with bko-store's
+output on the same inputs and a fixed time; the intended differences are
+listed in the test (`machine.dmi`, `os.secure_boot`,
+`requirements.zfs_features`, `repository.kind` `rest`, `backup.capture`,
+`keyboard.at_setup`).  bko-store catching up is not this spec's.
+
+- `format`, `schema` 1, `written`, `written_by` (`bko-backup VERSION`).
+- `sequence`: one more than the larger of the state file's `sequence` and
+  the newest snapshot's own system.json `sequence`.  Not the snapshot
+  count + 1 (bko-stick-backup's rule): this tool forgets snapshots, and the
+  count would then go down.
+- `machine`: `install_id` (the UUID; for `root-<uuid>`, that UUID, as
+  bko-store's `system_id`), `folder`, `hostname`, `dmi`.
+- `os` from os-release and the running kernel.
+- `backup`: `engine` `rustic`, `repository` (`kind` `local` or `rest`,
+  `url` without any password), `repository_id` (`cat config`'s id),
+  `credential` `{"kind": "prompt"}`, and new: `capture`, a list of
+  `{"path", "fstype", "how"}` from the table above (open question 9).
+- `requirements.zfs_features`: every feature enabled or active on the
+  layout's pools; `kernel_modules` `[]`, as bko-store writes it.
+- `layout`: the dump, with `snapshot_root`; `keyboard` and `time` copied
+  from it to the top level (each left out when over `SECTION_MAX`),
+  `keyboard.at_setup` from setup.
+- `layouts_since`: the earliest of the state file's (for this
+  `repository_id`), the stick's copy's, and the newest own system.json
+  among the snapshots; absent until the first read-back passes
+  (stick-config.md, "A snapshot whose read-back failed", step 4).
+- `password_hint` when set.
+
+The snapshot's copy always has `layout`; only the stick's may have
+`layout_left_out`, as `without_layout` makes it.
+
+## Secrets
+
+- The repository password is a file in `/var/lib/backotter` (0600), read
+  by rustic-bko through `--password-file`.  A REST login's URL (password
+  included, percent-encoded, as bs1-rustic does) is a 0600 file
+  `rest-url`, given to rustic-bko in `RUSTIC_REPOSITORY` and to bko-holt
+  by `--repo-file` (BB12).  Never in argv, a log, system.json or a stick.
+  rustic-bko's stderr goes through the same redaction filter bs1-rustic
+  uses (ported).
+- Root on the machine can read the password: an unattended backup needs
+  it, and root can read the files anyway.  The repository holds a copy of
+  the password file, encrypted by itself; a restore gives it back, so the
+  restored machine's timer keeps working.
+- Recovery words: shown once, stored nowhere; their password exists only
+  in a 0600 file under `/run/bko-backup` during `key add`, zeroed after.
+- LUKS2 headers: in RAM (D) and in the repository, never on the stick.  A
+  kept header opens only with a key it had when the snapshot was made: a
+  LUKS passphrase changed later means a restore of an older snapshot asks
+  for the old one.  Setup says so; so does README.txt.
+- `password_hint`: in system.json, so on the stick and in each snapshot
+  (rescue-screens.md open question 2; open question 8 here).
+
+## Targets and repository layout
+
+- **Local drive**: a file system the kernel mounts read-write (ext4, XFS,
+  btrfs; FAT and exFAT allowed), recorded by UUID.  The run mounts it in
+  its namespace at `/run/bko-backup/target` when it isn't mounted, and
+  uses it as is when it is.  backup-store.md's layout at its top:
+  `backotter/{README.txt, store.json, machines/<install-id>/{repo/,
+  backups.txt, README.txt, logs/<stamp>/}}`, so bko-rescue's scan finds
+  it.  Refused: a file system on a recorded disk (it would be in its own
+  backup).  A drive on an internal disk not recorded is allowed (setup
+  step 3 leaves its file systems out); setup warns when its fstab line
+  lacks `nofail` (the restored system would wait for it).
+- **REST server** (restic's rest-server): `rest:http[s]://[USER@]HOST[:PORT]/PATH`,
+  PATH the machine's repository; setup suggests `/<install-id>`, not the
+  hostname (default hostnames repeat).  No store files: the server keeps
+  repository files only.  bko-rescue finds it by the stick's system.json
+  or a typed address.  A login is allowed only once BB12 has landed
+  (open question 16); until then setup refuses one.  Probed at setup and
+  each run through the bundle's rustic-bko (`cat config` against the URL;
+  its errors sorted into present, absent and refused), since bko-backup
+  has no HTTP or TLS of its own and the machine may have no Python.
+- Cache: `/var/cache/backotter/rustic` (rustic's `--cache-dir`), its
+  contents excluded from the backup (the folder kept), so a daily run
+  doesn't read every pack's index again.  Said at setup.
+
+## Stick update
+
+After a pass, if a stick is plugged in (`--no-stick` skips it):
+
+1. Find it by stick-config.md's five conditions: the marker
+   `/.disk/backotter.json` on partition 1's ISO9660 (mounted read-only,
+   `nosuid,nodev,noexec`, in the namespace); the config partition's number,
+   size, FAT label and serial, and `stick.json`'s `image_id`; nothing on
+   the disk in use; removable or USB, else `--allow-fixed-disk /dev/X`;
+   exactly one, else list them and need `--stick`.  A marker with no
+   config partition: "written with a file-copying tool, write the image
+   raw".  None found: nothing said beyond one line.
+2. Mount the config partition `flush,nosuid,nodev,noexec`; remove a
+   leftover `system.json.new`; fill `Room` (reports included, never
+   removed); call `stick_write`; follow `write_steps`; remount read-only
+   and check the sha256 (stick-config.md, "How it writes", "Room").
+3. Say `schema_warnings`, the ZFS features against the marker, a newer
+   kernel series than the stick's, bcachefs with Secure Boot on: warnings,
+   it still writes.
+4. `stick.json`'s `stick_id` set to a new UUID on its first write;
+   `/var/lib/backotter/sticks.json` records each stick written (id, time,
+   `sequence`) for `status`.  `settings.json` is never written.
+
+A failed stick write doesn't change the backup's result; `status` says the
+stick is behind.  `bko-backup stick` writes it later.
+
+## Restore path
+
+Nothing new to restore: bko-rescue restores these snapshots as it restores
+bko-stick-backup's (snapshot of `/`, own system.json, headers,
+`snapshot_root`, `bko-unchecked`), from the stick's system.json, a local
+store its scan finds, or a typed REST address (with a login, once BB12
+lands).  README.txt on a local store has the commands by hand, as
+bko-stick-backup writes them.  A restored machine has `/var/lib/backotter`
+back and goes on backing up into the same repository; `sequence` and
+`layouts_since` take the larger and the earliest (above), so the older
+state file does no harm.
+
+## Distro special cases
+
+Supported in v1: every system `bko-holt dump` supports (dump's own gate and
+refusals apply), less the table below, on partitions, md RAID, LUKS1/2,
+LVM (thin too), btrfs, ZFS, ext2/3/4, XFS, F2FS, JFS, NILFS2, bcachefs
+(live), vfat ESPs; hint mounts for file systems the system doesn't mount
+(inactive ZFS boot environments, an unmounted ESP); Solus's ESP;
+automounted ESPs.  Snapper and booster need no hold: their btrfs is
+snapshotted.  A boot loader helper that rewrites the ESP or `/boot` during
+the run (CachyOS's limine-snapper-sync does on every snapper snapshot) is
+caught by the boot file system rule, which fails that run (open question
+20).
+
+Refused in v1, by name, each a later step (the BackShot1 logic to port is
+in bs1-backup and bs1-common, and in each OS's design doc):
+
+| System | Told by | Why refused until ported |
+|---|---|---|
+| ostree (Fedora Atomic, Bazzite, ...) | `/run/ostree-booted`, not deepin | tree from `backup_sources`; staged deployments; `/boot/loader` checks |
+| ABRoot (Vanilla OS) | the dump's ABRoot section | other root and init LV, pending upgrade checks |
+| SteamOS 3 | `ID=steamos`, root on `rootfs-[AB]` | other slot, atomupd and rauc state |
+| systemd-sysupdate (GNOME OS) | `IMAGE_VERSION` and `*.transfer` | raw /usr slots and verity partitions (`rawpart-stage`) |
+| deepin 25 immutable | the dump's deepin section | its layers and cleanup job; ostree fsck |
+| Puppy, EasyOS | PUPSTATE, DISTRO_SPECS | save layer, `/run` on disk |
+| Proxmox with proxmox-boot-tool | `/etc/kernel/proxmox-boot-uuids` | ESPs checked not backed up; pmxcfs `config.db` |
+| TrueNAS | the dump's `boot.truenas` | middleware database; ESPs checked |
+| raw volumes (Qubes, Nobara's reserve) | layout's `raw_volume` | stream and merge, not ported |
+| Ubuntu Core | the dump's snapcore section | no classic install path for the bundle |
+| NixOS | `ID=nixos` | `/etc/systemd/system` comes from the store, `/usr/local/sbin` isn't on PATH: needs a NixOS module |
+| Guix System | `ID=guix` | Shepherd and mcron, no systemd units or `/etc/cron.d`: needs a Guix service |
+| a container | `systemd-detect-virt --container` | not a machine |
+
+Also refused: a file system on an internal disk the tree doesn't cover and
+setup didn't leave out; a ZFS dataset whose key isn't loaded; a token-only
+LUKS volume; a target on a recorded disk; a root not on a recorded disk.
+
+## Testing
+
+- **Unit** (`testvm/holt-warm test TAG` for the bko-holt side; the
+  bko-backup crate's own `cargo test`): argv builders (never a password,
+  never `-r`, never `-x`, excludes with T, `--archiver` on every bko-holt
+  call), system.json's shared fields against bko-store's output on the
+  same inputs, `dump_layout`'s bytes equal to `bko-holt dump`'s on one
+  sysroot, `sequence` and `layouts_since` rules, the capture table, the
+  layout comparison (volatile fields ignored), the LUKS keyslot test
+  (tokens of each kind, `systemd-recovery`), the forget selection over a
+  series of mixed checked and unchecked days, config and state parsing,
+  stick finding against fixture sysfs trees.
+- **QEMU** (`testvm/realworld/bko-backup-qemu.py`, through `pick-host` and
+  `cmp-run.sh --reserve`): the bundle copied into each guest, `setup
+  --answers FILE`, a run, then a restore by `bko-holt load` from the
+  snapshot's own layout, compared by fsmeta/judge (0 unexpected), booted.
+  Guests: a plain ext4 one, `ubuntu26-luks`, `rocky10-lvm` (classic LVM
+  snapshot), a new thin-LVM guest (BB8a), `fedora44` (btrfs), a btrfs
+  guest with root at subvolid 5 and a swap file in a subvolume,
+  `leap16` (snapper), `ubuntu26-zfs`, `debian13-stack`, `void-zbm-enc`
+  (inactive BE by hint), `solus49`.  Targets: a second virtual disk, and
+  a rest-server on the host, with and without a login.
+- **Planted faults** (the proof that the checks bite; each must end as
+  stated, nothing left mounted or snapshotted, no hook left pending):
+
+  | # | Fault | Must end |
+  |---|---|---|
+  | F1 | a writer appending checksummed records to a file during the backup, on btrfs, ZFS, LVM and plain ext4 | restored file's records all valid on the three snapshot kinds; ext4 reported `live` |
+  | F2 | a pack corrupted after the backup, before the read-back (test hook) | exit 6, snapshot `bko-unchecked`, stick not written; the next run exits 6; `check --repair` then a run: checked |
+  | F3 | the added system.json swapped after the backup (hook) | byte compare fails, exit 1, unchecked |
+  | F4 | SIGKILL during the read-back, then a run | first snapshot stays unchecked; leftovers swept; second run checked |
+  | F5 | `lvcreate` of a new LV between dump and snapshots | exit 1 at step 6, nothing saved |
+  | F6 | a classic LVM snapshot too small for the writes | exit 1, overflow named |
+  | F7 | an ext4 on a recorded disk nothing mounts | exit 3 naming it |
+  | F8 | dpkg holding its lock | exit 4; the next run passes |
+  | F9 | a `pre` hook exiting 1 | exit 1 before any snapshot; earlier hooks' `post` ran |
+  | F10 | a target drive unplugged | exit 4, said in one line |
+  | F11 | `/proc/*/cmdline` and every log grepped for both passwords (and the REST login) during and after a run | none found |
+  | F12 | a snapper timeline snapshot made during the backup (leap16: no ESP helper) | run passes; the restored subvolume list is the dump's |
+  | F13 | a writer filling a thin pool during the backup; a ZFS dataset near its `quota` | the live system takes no write error; the run stops at the ceiling (thin) or reads live (quota), as stated |
+  | F14 | a LUKS2 volume whose only keyslot a `systemd-tpm2` token holds (swtpm) | setup and run exit 3 naming it |
+  | F15 | a second disk mounted at `/srv` after setup | exit 3 naming it; after setup leaves it out, checked and said |
+  | F16 | an encrypted ZFS dataset with its key unloaded; a `canmount=noauto` one | the first exit 3 naming it; the second read from its snapshot, restored whole |
+  | F17 | SIGTERM while a lock-style `pre` hook holds; SIGKILL then a run | `post` ran on SIGTERM; after SIGKILL the next run runs it first |
+  | F18 | a repository whose newest snapshot names another install ID | setup and run exit 3 |
+
+- **Fidelity proof** (BB8): per snapshot kind, a backup by snapshot and a
+  backup by live read of the same quiet guest restore to trees fsmeta
+  judges identical.
+- **Stick**: the stick tests of stick-config.md (marker, room answers,
+  write steps, repair) with a QEMU stick image attached as USB.
+- **BackShot1 switch** (BB15, after BB12: BackShot1's REST server has a
+  login): phase 1 keeps its preflight, holds, baseline and drive keys,
+  and replaces its tree, backup, raw partition and raw volume steps with
+  `bko-backup setup --answers FILE` (before the baseline, so the state it
+  writes is in it) and `bko-backup run --json` into `BACKUP_REPO/RUN`, a
+  fresh repository per run as now (backup-store.md's BackShot1 decision
+  stands).  `runs/RUN/layout.json` then comes from `snapshot-layout`, and
+  bs1-restore restores `--as-path /` snapshots.  BackShot1's header
+  "changes nothing on the internal disk" becomes "changes only
+  `/var/lib/backotter` and makes snapshots it removes".  Systems refused
+  in v1 (NixOS and Guix included) keep the old phase 1 until their step
+  lands.  First on one testbed with the user's say-so, then BackShot1All.
+
+## Build steps
+
+Estimates are a High-effort agent's working days, review included.
+
+| Step | Deliverable | Proof | Est. |
+|---|---|---|---|
+| BB0 | bko-holt: `dump_layout` (the dump pipeline of main.rs as one library function, used by `bko-holt dump` too); `pub` what bko-backup needs | `bko-holt dump` output unchanged; unit tests | 0.5 |
+| BB1 | crate `backup/`, `[[bin]] bko-backup`, config and state files, install ID, lock, namespace, `--version --json`, exit codes | unit tests; clippy clean | 0.5 |
+| BB2 | rustic-bko driver: init, `cat config`, snapshots, backup (add-file, as-path, tags, globs, strict exit), check, tag, forget by ID, prune, key add, dump; empty `-P`; repository by env; REST probe; stderr redaction | unit tests on argv and parsing; a local round trip against the bundled rustic-bko | 1 |
+| BB2b | rustic-bko fork (open question 4): read in full the packs a snapshot adds over its parent, a subset of the rest; `+backotter.N`, `cargo update -p rustic_core` | fork tests; a round trip | 1.5 |
+| BB3 | system.json, `snapshot_root`, `sequence`, `layouts_since` (port of bko-store `system-json`, `root_meta`, `layouts_since`) | shared fields equal to bko-store's on fixtures, differences listed | 1 |
+| BB4 | local store files (store.json, README.txt, backups.txt, logs) | bko-store `scan --json` and bko-rescue's scan find the store | 0.5 |
+| BB5 | the live tree: binds from `backup_sources`, hint mounts, coverage (file systems, ZFS datasets, left-out list), unhinted checks, automounts, Solus, sweep | QEMU plain, LUKS, LVM, btrfs, ZFS guests restored, judge 0 unexpected (all `live`); F7, F15, F16 | 2.5 |
+| BB6 | the run sequence: dump, headers, LUKS keyslot rule, install-ID check, backup, read-backs, tag rules, result, partial, busy and defer, damaged repository and `check --repair` | F2, F3, F4, F8, F10, F11, F14, F18 | 1.5 |
+| BB7 | `setup` (answers file, disks and left-out list, adoption, keyboard as XKB, LUKS listing), `status`, recovery key, hint, timer or cron checked live, bundle install | QEMU setup by answers file; the recovery words open the repository through `bko-holt recovery-words` | 1.5 |
+| BB7b | bko-rescue: the keyboard offer takes `at_setup` first, then `canonical` | rescue unit tests | 0.5 |
+| BB8 | snapshots: btrfs (subvolid-5 root, swap files), ZFS (quota), LVM (thin watch); room checks; capture table; the layout comparisons | fidelity proof per kind; F1, F5, F6, F12, F13 | 3.5 |
+| BB8a | a thin-LVM QEMU guest built and published (Chopin publishes) | GuestTest2 PASS | 1 |
+| BB9 | hooks (`covers`, post on every exit path, pending posts), database warning | F9, F17; a PostgreSQL guest with a `pg_dumpall` hook | 1 |
+| BB10 | stick: find, `stick_write`, `write_steps`, checks, `bko-backup stick`, `stick repair` | QEMU stick cases; bko-rescue reads the written system.json | 2 |
+| BB11 | forget and prune: the keep policy computed over checked snapshots, forget by ID | unit series of mixed days; unchecked snapshots survive every forget (QEMU) | 1 |
+| BB12 | REST login end to end: bko-holt `--repo-file FILE` (the URL, login included, to the archiver by env, never argv) for load, snapshot-layout and luks-headers; bko-rescue's REST password screen | unit tests; a QEMU restore from a rest-server with a login through bko-rescue | 2.5 |
+| BB13 | build and ship: the crate built static on both arches; the `backup-bin` set from one round's holt-bin and bko-bin; img-refresh, promote-bins.sh and the image round's checks taught the set; the release tarball; HoltTest2's one rerun for BB0 and BB12 (holt:code) | built on both arches; HoltTest2 PASS; refresh and promotion on Bigfoot under its claim, with the user's say-so | 2 |
+| BB14 | the full QEMU suite and planted-fault table, then one hardware run on a testbed the user names | all cases PASS; the testbed restored by bko-rescue | 1.5 |
+| BB15 | BackShot1 phase 1 on bko-backup (after BB12) | one testbed PASS, then BackShot1All | 1.5 |
+| BB16+ | one step per refused system (table above) | its guest's QEMU case and BackShot1 | 1 each |
+
+v1 is BB0-BB14 (about 25 days; BB2b drops out if open question 4 goes
+the other way); BB15 follows on the user's go.
+
+## Open questions
+
+1. **The name.**  Keep `bko-backup` beside the GRUB IDs of the same name?
+   *Recommendation:* keep it (decision 1); the GRUB IDs are never typed.
+2. **How the bundle reaches the machine.**  *Recommendation:* a tarball
+   `backotter-backup-<version>-linux-<arch>.tar` of the `backup-bin` set,
+   published with each image round, and the same files on the image
+   (partition 1, `backotter/bin/linux-<arch>/`) so a plugged-in stick can
+   install it.  `bko-backup setup` copies the bundle to
+   `/usr/local/lib/backotter/` (bko-backup linked from `/usr/local/sbin`).
+   Immutable systems, NixOS and Guix, where that doesn't work, are
+   refused in v1.
+3. **REST and the store layout.**  backup-store.md says every location uses
+   one layout; a REST server can't hold store.json or backups.txt.
+   *Recommendation:* REST holds the repository alone; amend backup-store.md
+   to say so.  The repository is self-describing (each snapshot's
+   system.json).
+4. **How much to read back each run.**  bko-stick-backup reads all data
+   (`check ID --read-data`); daily against a REST server that is the whole
+   machine every day.  rustic's `--read-data-subset N/7` would read only
+   about 1 in 7 of the packs this run just wrote before the tag goes, so
+   the tag would no longer mean the new data was read.
+   *Recommendation:* every run reads in full the packs the new snapshot
+   adds over its parent, plus `N/7` of the rest (N the weekday), through a
+   rustic-bko fork option (BB2b); until that lands, a full `check ID
+   --read-data` every run.  `bko-backup check` reads everything on
+   demand.  A bad pack found by any check takes the damaged-repository
+   path (Run step 13), which tags the snapshots using it again.
+5. **Forget policy.**  stick-config.md leaves it undesigned except for the
+   unchecked rule.  rustic's `--keep-tags bko-unchecked` beside
+   `--keep-daily` lets an unchecked snapshot take a day's slot and its
+   checked one be forgotten.  *Recommendation:* the tool computes
+   `--keep-daily 7 --keep-weekly 5 --keep-monthly 12` over the group's
+   checked snapshots only, never forgetting the newest checked one, and
+   runs `forget ID...` on the checked ones that fall out; unchecked ones
+   are never in that list (stick-config.md's rule; open question 14 for
+   their number).  `prune` weekly.  Settable in `config.json`.
+6. **Install-ID tag.**  rescue-screens.md filters snapshots "by hostname
+   (and its install ID tag)"; no tag is written.  *Recommendation:* no tag:
+   one repository per machine, checked at setup and every run (decision
+   10), makes it redundant and each snapshot's system.json names the
+   install ID.  Amend rescue-screens.md.
+7. **`at_setup`** (rescue-screens.md open question 12).
+   *Recommendation:* setup asks (Setup, step 6), XKB names only, and
+   bko-rescue reads it first (BB7b).
+8. **Where the hint lives** (rescue-screens.md open question 2).
+   *Recommendation:* system.json only (the stick's copy and each
+   snapshot's), not a file beside the repository, which a shared REST
+   server or drive would show to anyone.
+9. **The capture record.**  *Recommendation:* `backup.capture` in
+   system.json (stick.rs reads system.json by named paths, so a stick
+   ignores it); bko-rescue may show it on Snapshot later.  A new file
+   under `/.bko-holt` is ruled out: load restores that folder on systems
+   with raw volumes.
+10. **Telling the user a run failed.**  *Recommendation:* `status`, the
+    journal, and a line in `/run/motd.d/bko-backup` (in RAM, gone at
+    reboot) while the newest run failed, the repository is damaged, or the
+    newest checked backup is over 7 days old.  No desktop notification in
+    v1.
+11. **A restored copy on a second machine.**  Two machines restored from one
+    backup share an install ID and would back up into one repository;
+    the install-ID check can't see it, since a replaced machine (new DMI
+    UUID and serials, same ID) is BackOtter's main case.
+    *Recommendation:* new hardware with the same ID: said once and the
+    run continues; hardware that alternates (the newest snapshot's DMI
+    UUID differs from this machine's while an earlier snapshot of the
+    last 30 days has this machine's) is refused, exit 3, "two machines
+    share this repository: `setup --new-id` on one".
+12. **bcachefs snapshots.**  *Recommendation:* live in v1; its snapshot
+    support joins BB8's kinds once a fidelity proof passes.
+13. **sftp targets.**  *Recommendation:* after v1; bko-holt and bko-rescue
+    already read sftp (backup-store.md open question 3), so it is a
+    target kind, setup's host-key step and tests.
+14. **Snapshots that failed a consistency check, not a read-back.**  A boot
+    file system that changed, a package manager during a live root read,
+    an LVM snapshot overflow or a third-dump difference fail a run after
+    its snapshot is saved; stick-config.md's rule keeps every such
+    snapshot forever.  On a daily timer these are routine (an updater's
+    window, CachyOS's ESP helper), so the repository would grow without
+    bound.  *Recommendation:* amend stick-config.md's rule 2 for these
+    alone: such a snapshot keeps `bko-unchecked` and gets
+    `inconsistent:WHAT`; once a newer snapshot is checked, the tool may
+    forget it by ID after 7 days, keeping the newest 3.  A read-back
+    failure keeps the rule as is.
+15. **Writing to the system's disks.**  stick-config.md's "LUKS2 headers
+    in the backup" step 2 says "the backup tool writes nothing to the
+    system's disks".  This tool makes btrfs subvolumes, ZFS snapshots and
+    LVs on them for the run and writes `/var/lib/backotter` and
+    `/var/log/backotter`.  *Recommendation:* amend that sentence: for a
+    live backup, only those, each removed after the run except the state
+    and logs; the stick's backup keeps the rule.
+16. **REST logins in v1.**  bko-holt's read-backs and bko-rescue can't use
+    a REST login today.  *Recommendation:* keep logins in v1 through BB12
+    (bko-holt `--repo-file`, bko-rescue's screen), since BackShot1's
+    REST server has one; setup refuses a login until BB12 lands.  The
+    other way: REST without a login only in v1.
+17. **Room margins for snapshots.**  A full thin pool errors every thin
+    LV's writes; a near-full btrfs or a ZFS `quota` gives the live system
+    ENOSPC or EDQUOT while a snapshot pins space.  *Recommendation:* the
+    numbers above (thin under 70% to start, stopped at 90%; btrfs and ZFS
+    10% free; quota 10% left), settable in `config.json`; or refuse thin
+    snapshots unless `thin_pool_autoextend_threshold` is set with room in
+    the VG.
+18. **A machine a stick backup already names `root-<uuid>`.**  A new UUID
+    makes bko-stick-backup start a new folder and a full repository on the
+    stick and orphan the old one.  *Recommendation:* setup adopts
+    `root-<uuid>` as the install ID when a plugged-in stick or the chosen
+    local store has that folder for this root; else a new UUID.
+19. **Getting out of a damaged pack.**  *Recommendation:* `check --repair`
+    reads the whole repository, takes the damaged packs out of the index
+    (BB2 finds the rustic-bko way; if none drops a named pack, a fork
+    change), then `check` without `--read-data` of every snapshot: those
+    whose blobs are now missing get `bko-unchecked` again and
+    `bko-damaged`.  The next backup uploads the missing blobs again.
+    Never `repair snapshots`, which rewrites files as `NAME.repaired`.
+20. **CachyOS's ESP helper.**  limine-snapper-sync rewrites the ESP on
+    every snapper snapshot, so a run that a timeline snapshot lands in
+    fails.  *Recommendation:* such a failure schedules one retry 15
+    minutes later (`systemd-run --on-active=15m`); a second failure
+    stands.  The other way, a hold of snapper's timer for the run, breaks
+    decision 9.
+21. **The crate.**  *Recommendation:* its own crate (decision 2).  The
+    other ways: a `[[bin]]` in the holt crate, every commit then making
+    HoltTest2's 106 cells due; or a carry.py change leaving the backup
+    paths out of CODE (a t2 keying change, the user's call).

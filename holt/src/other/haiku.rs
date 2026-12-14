@@ -595,4 +595,123 @@ mod tests {
         }
         assert!(silent.is_empty(), "{silent:#?}");
     }
+
+    /// Haiku's lsindex for a boot volume with BFS's own indices and, after
+    /// them, `ADDED`: (mkindex's type word, lsindex's, the name).  Any other
+    /// program is `0`'s.
+    struct Indices(crate::sys::FakeRunner);
+
+    const ADDED: [(&str, &str, &str); 3] = [
+        ("string", "Text", "MAIL:from"),
+        ("string", "Text", "META:name"),
+        ("int", "Int-32", "PROJECT:number"),
+    ];
+
+    impl crate::sys::Runner for Indices {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            if prog.rsplit('/').next() != Some("lsindex") {
+                return self.0.run(prog, args);
+            }
+            let has = |a: &str, b: &str| args.contains(&a) || args.contains(&b);
+            // src/bin/lsindex.cpp's listings: --mkindex, -l, or the names.
+            Some(
+                [
+                    ("string", "Text", "BEOS:APP_SIG"),
+                    ("llong", "Int-64", "last_modified"),
+                    ("string", "Text", "name"),
+                    ("llong", "Int-64", "size"),
+                ]
+                .iter()
+                .chain(&ADDED)
+                .map(|(word, ty, name)| {
+                    if args.contains(&"--mkindex") {
+                        format!("mkindex -t {word} '{name}'\n")
+                    } else if has("-l", "--long") {
+                        format!("{ty:>16}  11/08/2026 02:00 PM  {:>8} {name}\n", 2048)
+                    } else {
+                        format!("{name}\n")
+                    }
+                })
+                .collect(),
+            )
+        }
+    }
+
+    /// Audit r2bsd-6: the indices added to a BFS volume (mail's, People's,
+    /// the user's own `mkindex`) are on the restored one: without them a
+    /// query on those attributes finds nothing.
+    #[test]
+    fn audit_r2bsd_6_bfs_indices_are_made_again() {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+        use crate::parttable::build::mbr_entry;
+        let mut img = vec![0u8; 8192 * 512];
+        mbr_entry(&mut img[..512], 0, 0x80, 0xeb, 2048, 4096);
+        let bfs = crate::probe::bfs::sample::image("Haiku");
+        img[2048 * 512..2048 * 512 + bfs.len()].copy_from_slice(&bfs);
+        let t = crate::testutil::Tree::new("haiku-indices");
+        t.file("/dev/disk/scsi/2/0/0/raw", img);
+        let df = "Volume\n Type Total Free Flags Used% Device\n/boot\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/0\n";
+        let boot = "   Mounted at: /boot\n   Block Size:    2.0 KiB (2048 byte)\n Total Blocks:    1.0 MiB (512 blocks)\n  Free Blocks:    0.5 MiB (256 blocks)\n";
+        let sys = Sys::new(
+            t.root(),
+            Box::new(Indices(
+                crate::sys::FakeRunner::default()
+                    .with("df", df)
+                    .with("df /boot", boot),
+            )),
+            true,
+        );
+        let os = crate::osrel::parse("ID=haiku\n");
+        let v = report(&sys, Family::Haiku, Some(&os), "2026-12-14T00:00:00Z");
+        let l = Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let b = commands::build(
+            &l,
+            &o,
+            &Mapping {
+                pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                ..Mapping::default()
+            },
+        );
+        let steps: Vec<String> = [
+            Stage::Partition,
+            Stage::Assemble,
+            Stage::Format,
+            Stage::Mount,
+            Stage::Restore,
+            Stage::Boot,
+        ]
+        .iter()
+        .flat_map(|&s| b.stage(s))
+        .filter(|c| !c.is_note())
+        .map(|c| match &c.stdin {
+            Some(text) => format!("{} {text}", c.argv.join(" ")),
+            None => c.argv.join(" "),
+        })
+        .collect();
+        // The fixture: the boot volume is made and mounted, with no problem.
+        assert_eq!(b.problems, Vec::<String>::new());
+        assert!(
+            steps.iter().any(|s| s.starts_with("mkfs -t bfs ")),
+            "{steps:#?}"
+        );
+        let lost: Vec<&str> = ADDED
+            .iter()
+            .map(|a| a.2)
+            .filter(|name| {
+                !steps
+                    .iter()
+                    .any(|s| s.contains("mkindex") && s.contains(name))
+            })
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "the source's indices {lost:?} are not made on the restored volume: in the dump: {}, warnings {:?}, notes {:?}, {steps:#?}",
+            lost.iter().any(|n| v.compact().contains(n)),
+            v.get("warnings"),
+            b.notes
+        );
+    }
 }

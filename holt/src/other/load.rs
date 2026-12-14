@@ -2657,4 +2657,278 @@ mod tests {
             assert!(!valid_newfs_words(&raw), "{bad}");
         }
     }
+
+    /// load's plan of `l` onto PAIRS, its boot stage's ESP scripts run by sh
+    /// against fake ESPs: each of ESPS is (its node, its EFI/BOOT/BOOTX64.EFI,
+    /// or None for a file system with nothing on it).  mount and umount are
+    /// shell functions that copy an ESP's files in and out; the rescue
+    /// system's loader is "NetBSD's loader".  Each ESP's loader after.
+    fn boot_the_esps(
+        l: &Layout,
+        pairs: &[(&str, &str)],
+        esps: &[(&str, Option<&str>)],
+    ) -> (Vec<Option<String>>, Vec<String>) {
+        use crate::load::{Stage, commands, target::Mapping};
+        let pairs = pairs
+            .iter()
+            .map(|(s, t)| ((*s).to_string(), (*t).to_string()))
+            .collect();
+        let b = commands::build(
+            l,
+            &opts(),
+            &Mapping {
+                pairs,
+                ..Mapping::default()
+            },
+        );
+        assert_eq!(b.problems, Vec::<String>::new());
+        let t = Tree::new("boot-esps");
+        t.file("/mdec/bootx64.efi", "NetBSD's loader");
+        let dir = |node: &str| {
+            let word: String = node
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            format!("/esps/{word}")
+        };
+        for (node, loader) in esps {
+            t.dir(&dir(node));
+            if let Some(l) = loader {
+                t.file(&format!("{}/EFI/BOOT/BOOTX64.EFI", dir(node)), l);
+            }
+        }
+        let fakes = format!(
+            "mount() {{ n=; d=; for a; do n=$d; d=$a; done; e={esps}/$(printf %s \"$n\" | tr -c 'A-Za-z0-9' _); [ -d \"$e\" ] && cp -a \"$e/.\" \"$d/\" && M=$e; }}\nmount_msdos() {{ mount \"$@\"; }}\numount() {{ rm -rf \"$M\" && mkdir \"$M\" && cp -a \"$1/.\" \"$M/\" && rm -rf \"$1\" && mkdir \"$1\"; }}\n",
+            esps = t.p("/esps").display()
+        );
+        let mut ran = Vec::new();
+        for c in b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| c.argv.len() > 2 && c.argv[0] == "sh" && c.argv[2].contains("msdos"))
+        {
+            let script = c.argv[2]
+                .replace(RUN_DIR, &t.p("/run").display().to_string())
+                .replace("/usr/mdec", &t.p("/mdec").display().to_string());
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{fakes}{script}"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+            ran.push(c.argv[2].clone());
+        }
+        let after = esps
+            .iter()
+            .map(|(node, _)| {
+                std::fs::read_to_string(t.p(&format!("{}/EFI/BOOT/BOOTX64.EFI", dir(node)))).ok()
+            })
+            .collect();
+        (after, ran)
+    }
+
+    /// Audit r2bsd-2: on NetBSD UEFI, an ESP load writes as the source's
+    /// bytes keeps the loader it had on the removable path (a shared ESP's
+    /// rEFInd, GRUB or Windows fallback; another disk's).  Only an ESP made
+    /// empty needs NetBSD's.
+    #[test]
+    fn audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten() {
+        // The control: an ESP the dump didn't image is made empty, and gets
+        // NetBSD's loader.
+        let mut empty = alpinebsd();
+        empty
+            .v
+            .at_mut(&["storage", "disks", "0", "partitions", "0"])
+            .and_then(|p| match p {
+                Value::Obj(o) => {
+                    o.retain(|(k, _)| k != "esp_image");
+                    Some(())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (after, _) = boot_the_esps(&empty, &[("ld0", "ld0")], &[("NAME=EFI", None)]);
+        assert_eq!(after, [Some("NetBSD's loader".to_string())]);
+
+        // alpinebsd with a second disk, another system's: its own ESP alone.
+        let l = alpinebsd();
+        let mut v = l.v.clone();
+        let mut second = v.at(&["storage", "disks", "0"]).unwrap().clone();
+        second.put("name", "ld1");
+        second.put("path", "/dev/rld1d");
+        let mut esp = second.at(&["partitions", "0"]).unwrap().clone();
+        assert!(esp.get("esp_image").is_some(), "the corpus changed");
+        for (k, x) in [
+            ("name", "dk3"),
+            ("partlabel", "EFI system partition"),
+            ("wedge_name", "EFI system partition"),
+            ("uuid", "bc000000-0000-4000-8000-000000000012"),
+        ] {
+            esp.put(k, x);
+        }
+        second.put("partitions", vec![esp]);
+        second
+            .at_mut(&["partition_table"])
+            .unwrap()
+            .put("disk_guid", "bc000000-0000-4000-8000-000000000011");
+        match v.at_mut(&["storage", "disks"]).unwrap() {
+            Value::Arr(a) => a.push(second),
+            _ => panic!("no disks"),
+        }
+        let two = Layout::from_json(v).unwrap();
+        let (after, ran) = boot_the_esps(
+            &two,
+            &[("ld0", "ld0"), ("ld1", "ld1")],
+            &[
+                ("NAME=EFI", Some("rEFInd")),
+                ("NAME=EFI system partition", Some("Windows Boot Manager")),
+            ],
+        );
+        assert_eq!(
+            after,
+            [
+                Some("rEFInd".to_string()),
+                Some("Windows Boot Manager".to_string())
+            ],
+            "EFI/BOOT/BOOTX64.EFI of the two ESPs written as the source's, after the boot stage ran {ran:#?}"
+        );
+    }
+
+    /// Audit r2bsd-4: a NetBSD or OpenBSD MBR disk with a FAT partition
+    /// beside the BSD slice (dual boot, shared data, /boot): load refuses it
+    /// before writing, or makes the FAT on a node that exists, not on
+    /// /dev/ld4mbr1 or /dev/sd11.
+    #[test]
+    fn audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node() {
+        use crate::other::labelled::tests as fix;
+        let root = crate::probe::ufs::sample::image("");
+        let mut wrong = Vec::new();
+        let mut check =
+            |what: &str, b: &crate::load::commands::Built, lines: &[String], node: [&str; 2]| {
+                let bad: Vec<&String> = lines
+                    .iter()
+                    .filter(|l| node.iter().any(|n| l.contains(n)))
+                    .collect();
+                if b.problems.is_empty() && !bad.is_empty() {
+                    wrong.push(format!("{what}: no problem, and {bad:#?}"));
+                }
+            };
+        for e in [true, false] {
+            let (t, r) = fix::netbsd_mbr(
+                "netbsd-fat",
+                true,
+                e,
+                &root,
+                &fix::netbsd_dumpfs("FFSv2", "19540119", "wapbl "),
+            );
+            let (v, b, lines) = fix::dump_and_plan(Family::NetBsd, &t, r, &["ld4"]);
+            // The fixture: the FAT is the MBR's first partition.
+            assert_eq!(
+                v.at(&[
+                    "storage",
+                    "disks",
+                    "0",
+                    "partitions",
+                    "0",
+                    "content",
+                    "type"
+                ])
+                .and_then(Value::as_str),
+                Some("vfat")
+            );
+            let what = if e {
+                "NetBSD, the FAT in the disklabel as e"
+            } else {
+                "NetBSD, the FAT in the MBR alone"
+            };
+            check(what, &b, &lines, ["/dev/ld4mbr", "/dev/rld4mbr"]);
+        }
+        // OpenBSD, which spoofs a FAT slice into the disklabel as "i".
+        let dos = crate::probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "DOS");
+        let duid = "1111111111111111";
+        let t = Tree::new("openbsd-fat");
+        t.file(
+            "/dev/rsd0c",
+            fix::bsd_disk(
+                &[(0, 0x0e, 64, 2048), (3, 0xa6, 4096, 12288)],
+                &[(64, &dos), (4096, &root)],
+            ),
+        )
+        .file("/etc/fstab", format!("{duid}.a / ffs rw 1 1\n"));
+        let r = FakeRunner::default()
+            .with("dmesg", "OpenBSD 8.0 (GENERIC)\nbios0 at mainbus0\n")
+            .with("sysctl -n hw.disknames", &format!("sd0:{duid}"))
+            .with(
+                "disklabel sd0",
+                &fix::disklabel(
+                    16384,
+                    Some(duid),
+                    &[
+                        ('a', 12288, 4096, "4.2BSD"),
+                        ('c', 16384, 0, "unused"),
+                        ('i', 2048, 64, "MSDOS"),
+                    ],
+                ),
+            )
+            .with("mount", "/dev/sd0a on / type ffs (local)\n");
+        let (_, b, lines) = fix::dump_and_plan(Family::OpenBsd, &t, r, &["sd1"]);
+        check("OpenBSD", &b, &lines, ["/dev/sd11", "/dev/rsd11"]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Audit r2bsd-8: an OpenBSD disk with a disklabel and no MBR
+    /// (disklabel -E alone) gets its disklabel back before newfs runs on its
+    /// partitions, or load refuses it.
+    #[test]
+    fn audit_r2bsd_8_a_disklabel_without_an_mbr_is_written() {
+        use crate::other::labelled::tests as fix;
+        let ufs = crate::probe::ufs::sample::image("");
+        let (root, data) = ("1111111111111111", "2222222222222222");
+        let t = Tree::new("openbsd-no-mbr");
+        t.file(
+            "/dev/rsd0c",
+            fix::bsd_disk(&[(3, 0xa6, 64, 16320)], &[(64, &ufs)]),
+        )
+        .file("/dev/rsd1c", fix::bsd_disk(&[], &[(64, &ufs)]))
+        .file(
+            "/etc/fstab",
+            format!("{root}.a / ffs rw 1 1\n{data}.a /data ffs rw,nodev 1 2\n"),
+        );
+        let label = |duid| {
+            fix::disklabel(
+                16384,
+                Some(duid),
+                &[('a', 16320, 64, "4.2BSD"), ('c', 16384, 0, "unused")],
+            )
+        };
+        let r = FakeRunner::default()
+            .with("dmesg", "OpenBSD 8.0 (GENERIC)\nbios0 at mainbus0\n")
+            .with("sysctl -n hw.disknames", &format!("sd0:{root},sd1:{data}"))
+            .with("disklabel sd0", &label(root))
+            .with("disklabel sd1", &label(data))
+            .with(
+                "mount",
+                "/dev/sd0a on / type ffs (local)\n/dev/sd1a on /data type ffs (local, nodev)\n",
+            );
+        let (v, b, lines) = fix::dump_and_plan(Family::OpenBsd, &t, r, &["sd2", "sd3"]);
+        // The fixture: sd1 has no table, and its disklabel is in the dump.
+        let sd1 = v.at(&["storage", "disks", "1"]).unwrap();
+        assert_eq!(sd1.get("partition_table"), Some(&Value::Null));
+        assert!(sd1.get("disklabel").and_then(Value::as_str).is_some());
+        let at = |words: &[&str]| {
+            lines
+                .iter()
+                .position(|l| words.iter().all(|w| l.contains(w)))
+        };
+        // sd0, with an MBR, has its disklabel written.
+        assert!(at(&["disklabel -R sd2 "]).is_some(), "{lines:#?}");
+        let written = at(&["disklabel -R sd3 "]);
+        let newfs = at(&["newfs ", "/dev/rsd3a"]);
+        assert!(
+            !b.problems.is_empty()
+                || (written.is_some() && newfs.is_none_or(|n| written < Some(n))),
+            "no problem, no disklabel -R on sd3 before newfs (it is at {written:?}, newfs /dev/rsd3a at {newfs:?}): notes {:?}, {lines:#?}",
+            b.notes
+        );
+    }
 }

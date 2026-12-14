@@ -9557,3 +9557,53 @@ fn an_opal_segment_is_not_remade_as_software_luks_silently() {
     }
     assert!(wrong.is_empty(), "OPAL comes back as software LUKS2, unsaid: {wrong:#?}");
 }
+
+/// Audit r2bsd-1: a pool whose vdev `zpool status -P` names by a GPT label,
+/// gptid, diskid or glabel (/dev/gpt/*, /dev/gptid/*, /dev/diskid/*,
+/// /dev/label/*) is on a partition of the layout as much as one it names by
+/// the partition: load makes the pool, and doesn't refuse the dump.
+#[test]
+fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
+    let j = corpus_json("freebsd14");
+    assert!(
+        j.contains(r#""/dev/vtbd0p3""#) && j.contains(r#""zfs0""#),
+        "the corpus changed"
+    );
+    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+        crate::load::Parsed::Run(o) => o,
+        _ => unreachable!(),
+    };
+    let mut refused = Vec::new();
+    // The partition's own name first (it passes), then each other name GEOM
+    // gives vtbd0p3, from what the dump records: its GPT name, its GUID, the
+    // disk's ident and its glabel.
+    for path in [
+        "/dev/vtbd0p3",
+        "/dev/gpt/zfs0",
+        "/dev/gptid/bc000000-0000-4000-8000-000000000004",
+        "/dev/diskid/DISK-BKOIDENT1p3",
+        "/dev/label/zdisk",
+    ] {
+        let mut v = crate::json::parse(&j.replace("/dev/vtbd0p3", path)).unwrap();
+        at_mut(&mut v, &["storage", "disks", "0"]).put("serial", "BKOIDENT1");
+        if path.starts_with("/dev/label/") {
+            at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]).put("glabel", "zdisk");
+        }
+        let b = build(
+            &Layout::from_json(v).unwrap(),
+            &o,
+            &Mapping {
+                pairs: vec![("vtbd0".into(), "vtbd4".into())],
+                ..Mapping::default()
+            },
+        );
+        let made = text(b.stage(Stage::Assemble)).contains("zpool create");
+        if !b.problems.is_empty() || !made {
+            refused.push(format!(
+                "vdev {path}: zpool create planned: {made}, problems {:?}",
+                b.problems
+            ));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+}

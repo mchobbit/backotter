@@ -48,8 +48,7 @@ extra(s).sh, guest.sh, nracl.py and others. Shared helpers come from
 testvm/compare (fsmeta.py, rt-common.sh, guest-slot.sh, cmp-run.sh). arch keeps
 its own older fsmeta.py, so its verdicts stay as they were.
 
-`steamos3` (SteamOS 3, docs/design/steamos.md, S6) has no run yet, and no
-entry in Test2's manifests until it is registered there. Its guest
+`steamos3` (SteamOS 3, docs/design/steamos.md, S6) has no run yet. Its guest
 is never in the vm-store (Decision 13, Valve's EULA), only in the caches of
 the hosts it was copied to (Chopin and Cinqcent), so only those run it.
 

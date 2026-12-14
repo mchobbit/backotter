@@ -2357,6 +2357,38 @@
    "via": "chopin-20261107T000537Z-00000151"
   },
   {
+   "cell": "stic:steamos3",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8",
+   "keys": {
+    "chopin": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8",
+    "cinqcent": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000538Z-00000152",
+    "key": "f0b768523d94500aee061f7a91c1b858fd3c40e0322187111a3b61cda819f0fd",
+    "t": "2026-11-07T00:05:38Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000538Z-00000152"
+  },
+  {
    "cell": "stic:tinyhat64",
    "differ": [],
    "est": {
@@ -2374,9 +2406,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000538Z-00000152",
+    "id": "chopin-20261107T000539Z-00000153",
     "key": "ef1df13887f19da8949237c5e88624c9fead37d2fa4955fee52fd5326d199d6a",
-    "t": "2026-11-07T00:05:38Z"
+    "t": "2026-11-07T00:05:39Z"
    },
    "part": null,
    "reasons": [
@@ -2386,7 +2418,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000538Z-00000152"
+   "via": "chopin-20261107T000539Z-00000153"
   },
   {
    "cell": "stic:truenas25",
@@ -2406,9 +2438,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000539Z-00000153",
+    "id": "chopin-20261107T000540Z-00000154",
     "key": "0cf9ca9eed68fefbf2b490769f96dc2cfe8e45b2b1eb474d80010652ca5dbe79",
-    "t": "2026-11-07T00:05:39Z"
+    "t": "2026-11-07T00:05:40Z"
    },
    "part": null,
    "reasons": [
@@ -2418,7 +2450,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000539Z-00000153"
+   "via": "chopin-20261107T000540Z-00000154"
   },
   {
    "cell": "stic:tumbleweed",
@@ -2438,9 +2470,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000540Z-00000154",
+    "id": "chopin-20261107T000541Z-00000155",
     "key": "392c1bc698f7dcec6b94d7d41653105c4a525391c035d6a067b09aea8286005a",
-    "t": "2026-11-07T00:05:40Z"
+    "t": "2026-11-07T00:05:41Z"
    },
    "part": null,
    "reasons": [
@@ -2450,7 +2482,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000540Z-00000154"
+   "via": "chopin-20261107T000541Z-00000155"
   },
   {
    "cell": "stic:ubuntu24",
@@ -2470,9 +2502,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000541Z-00000155",
+    "id": "chopin-20261107T000542Z-00000156",
     "key": "02da17928090a302a5230535f0d33c035f14e2b8d0262866dfa00c13f61f79a5",
-    "t": "2026-11-07T00:05:41Z"
+    "t": "2026-11-07T00:05:42Z"
    },
    "part": null,
    "reasons": [
@@ -2482,7 +2514,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000541Z-00000155"
+   "via": "chopin-20261107T000542Z-00000156"
   },
   {
    "cell": "stic:ubuntu24-luks",
@@ -2502,9 +2534,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000542Z-00000156",
+    "id": "chopin-20261107T000543Z-00000157",
     "key": "921e3891378ee56ff5e5232b7d03326156f9cd8b9ed3a8d87bcc09f8bff35bed",
-    "t": "2026-11-07T00:05:42Z"
+    "t": "2026-11-07T00:05:43Z"
    },
    "part": null,
    "reasons": [
@@ -2514,7 +2546,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000542Z-00000156"
+   "via": "chopin-20261107T000543Z-00000157"
   },
   {
    "cell": "stic:ubuntu24-uefi",
@@ -2534,9 +2566,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000543Z-00000157",
+    "id": "chopin-20261107T000544Z-00000158",
     "key": "07492509ad8bbb254a7b33b46d6dc5fa71962abb25eee84364ab3997bf48e698",
-    "t": "2026-11-07T00:05:43Z"
+    "t": "2026-11-07T00:05:44Z"
    },
    "part": null,
    "reasons": [
@@ -2546,7 +2578,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000543Z-00000157"
+   "via": "chopin-20261107T000544Z-00000158"
   },
   {
    "cell": "stic:ubuntu26-uefi",
@@ -2566,9 +2598,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000544Z-00000158",
+    "id": "chopin-20261107T000545Z-00000159",
     "key": "d395b01b8aa95cd7ecc73f9bb823128bc6c593954533814c2c087b6913ac135d",
-    "t": "2026-11-07T00:05:44Z"
+    "t": "2026-11-07T00:05:45Z"
    },
    "part": null,
    "reasons": [
@@ -2578,7 +2610,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000544Z-00000158"
+   "via": "chopin-20261107T000545Z-00000159"
   },
   {
    "cell": "stic:ubuntu26-zfs",
@@ -2598,9 +2630,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000545Z-00000159",
+    "id": "chopin-20261107T000546Z-0000015a",
     "key": "35ca839c5669b6ebaf8f755dae90e62593503c9b34daece6013fe20d1ade2514",
-    "t": "2026-11-07T00:05:45Z"
+    "t": "2026-11-07T00:05:46Z"
    },
    "part": null,
    "reasons": [
@@ -2610,7 +2642,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000545Z-00000159"
+   "via": "chopin-20261107T000546Z-0000015a"
   },
   {
    "cell": "stic:ubuntu26-zfsmirror",
@@ -2630,9 +2662,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000546Z-0000015a",
+    "id": "chopin-20261107T000547Z-0000015b",
     "key": "3a240bdc1b12865a7d5c7469b7b8d3e7eb91084acef2fd285f66c8c506a8ec2f",
-    "t": "2026-11-07T00:05:46Z"
+    "t": "2026-11-07T00:05:47Z"
    },
    "part": null,
    "reasons": [
@@ -2642,7 +2674,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000546Z-0000015a"
+   "via": "chopin-20261107T000547Z-0000015b"
   },
   {
    "cell": "stic:uc24",
@@ -2662,9 +2694,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000547Z-0000015b",
+    "id": "chopin-20261107T000548Z-0000015c",
     "key": "988b4a2b045dd1d0ce8cc4ae46f7f573afcc42c4529d44cc3573f101e673ac80",
-    "t": "2026-11-07T00:05:47Z"
+    "t": "2026-11-07T00:05:48Z"
    },
    "part": null,
    "reasons": [
@@ -2674,7 +2706,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000547Z-0000015b"
+   "via": "chopin-20261107T000548Z-0000015c"
   },
   {
    "cell": "stic:vanilla3",
@@ -2694,9 +2726,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000548Z-0000015c",
+    "id": "chopin-20261107T000549Z-0000015d",
     "key": "d7e06cbe0981c30c7a73118d130e5dd1a741233ae772ac9e20a92d6bda84448a",
-    "t": "2026-11-07T00:05:48Z"
+    "t": "2026-11-07T00:05:49Z"
    },
    "part": null,
    "reasons": [
@@ -2706,7 +2738,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000548Z-0000015c"
+   "via": "chopin-20261107T000549Z-0000015d"
   },
   {
    "cell": "stic:void-musl",
@@ -2726,9 +2758,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000549Z-0000015d",
+    "id": "chopin-20261107T000550Z-0000015e",
     "key": "546d3b9cd1b0325c98761fe694897cd2cd3dd3d370b00a270e62c22985258bac",
-    "t": "2026-11-07T00:05:49Z"
+    "t": "2026-11-07T00:05:50Z"
    },
    "part": null,
    "reasons": [
@@ -2738,7 +2770,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000549Z-0000015d"
+   "via": "chopin-20261107T000550Z-0000015e"
   },
   {
    "cell": "stic:void-zbm",
@@ -2758,9 +2790,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000550Z-0000015e",
+    "id": "chopin-20261107T000551Z-0000015f",
     "key": "8f62de461628420cd966a3de50af94789d163aa06cef04a772809617703bd27a",
-    "t": "2026-11-07T00:05:50Z"
+    "t": "2026-11-07T00:05:51Z"
    },
    "part": null,
    "reasons": [
@@ -2770,7 +2802,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000550Z-0000015e"
+   "via": "chopin-20261107T000551Z-0000015f"
   },
   {
    "cell": "stic:zorin18",
@@ -2790,9 +2822,9 @@
    "klass": null,
    "last_pass": {
     "host": "chopin",
-    "id": "chopin-20261107T000551Z-0000015f",
+    "id": "chopin-20261107T000552Z-00000160",
     "key": "a3157475354afb16f4835b34a7373401de161174670900f58a61127bf3e1fd48",
-    "t": "2026-11-07T00:05:51Z"
+    "t": "2026-11-07T00:05:52Z"
    },
    "part": null,
    "reasons": [
@@ -2802,7 +2834,7 @@
    "rule": "carry:affected-v1",
    "running": null,
    "status": "carried",
-   "via": "chopin-20261107T000551Z-0000015f"
+   "via": "chopin-20261107T000552Z-00000160"
   }
  ],
  "classes": [
@@ -2844,7 +2876,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
-  "ledger_rows": 87,
+  "ledger_rows": 88,
   "pulled": {
    "chopin": null,
    "cinqcent": null
@@ -2862,11 +2894,11 @@
   "round": "rel4"
  },
  "totals": {
-  "cells": 87,
+  "cells": 88,
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
-   "carried": 78,
+   "carried": 79,
    "class-pending": 5,
    "current": 0,
    "due": 4,

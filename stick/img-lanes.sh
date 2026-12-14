@@ -17,6 +17,10 @@
 # second stick (boot-test.py --other-stick, in TMPDIR): the floor holds as many
 # more copies as run at once, min(2, their number).  With no test image yet,
 # a platform with such modes counts its image as 1.6 GB (the largest, §9).
+# And the floor holds uefi-restore-ram-otherdisk's guest, when img-one.sh's
+# modes for P have it: its backup and the restored disks, about 5 GiB in
+# TMPDIR, held at 5.5 (modetmp; img_round_facts.py's OTHERDISK_TMP_GIB, and
+# ImgTest2's img.py MODE_TMP_GIB, say the same).
 # TMPDIR=/mnt/bko-ram/img-RUN-P is set inside the reservation (its
 # sudo -E drops one given to cmp-run.sh), so a BUILD_VM_MODE=snapshot build's
 # QEMU file is inside what's reserved; the directory's peak, with what a QEMU
@@ -58,22 +62,34 @@ twostick() {
     [[ $1 == linux ]] && v=MODES_linux
     sed -n "s/^$v=\"\(.*\)\".*/\1/p" "$HERE/img-one.sh" | head -n 1 | tr -s ' ' '\n' | grep -c -- '-2stick'
 }
+# modetmp P: the GiB of TMPDIR img-one.sh's boot modes for P need beyond the
+# image's copies: 5.5 with uefi-restore-ram-otherdisk, else 0.
+modetmp() {
+    local v=MODES_other
+    [[ $1 == linux ]] && v=MODES_linux
+    if sed -n "s/^$v=\"\(.*\)\".*/\1/p" "$HERE/img-one.sh" | head -n 1 | tr -s ' ' '\n' | grep -qx -- 'uefi-restore-ram-otherdisk'; then
+        echo 5.5
+    else
+        echo 0
+    fi
+}
 # 1.1 x the last peak + 0.25 GiB, else the default; and at least the test
 # image's size + 0.5 GiB (its copy for the boot tests), plus a copy more for
-# each 2-stick mode that runs at once; rounded up to a tenth.
+# each 2-stick mode that runs at once, plus modetmp's; rounded up to a tenth.
 size() {  # P
-    local k b t n
+    local k b t n x
     k=$(cat "$I/$1/peak-kib" 2>/dev/null)
     t=$(ls "$I/$1"/test/*.img 2>/dev/null | tail -n 1)
     b=$( [[ -n $t ]] && stat -Lc %s -- "$t" 2>/dev/null); [[ $b =~ ^[0-9]+$ ]] || b=0
     n=$(twostick "$1"); [[ $n =~ ^[0-9]+$ ]] || n=0
     ((n > WIDTH)) && n=$WIDTH
     ((n > 0 && b == 0)) && b=1600000000
+    x=$(modetmp "$1")
     if [[ $k =~ ^[0-9]+$ && $k -gt 0 ]]; then
-        awk -v k="$k" -v b="$b" -v n="$n" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+        awk -v k="$k" -v b="$b" -v n="$n" -v x="$x" 'BEGIN { d = 1.1 * k / 1048576 + 0.25; i = (1 + n) * b / 1073741824 + 0.5 + x; if ((b > 0 || x > 0) && i > d) d = i
             c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", (c < 10 ? 10 : c) / 10 }'
     else
-        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" -v n="$n" 'BEGIN { i = (1 + n) * b / 1073741824 + 0.5; if (b > 0 && i > d) d = i
+        awk -v d="$([[ $1 == linux ]] && echo 1 || echo 6)" -v b="$b" -v n="$n" -v x="$x" 'BEGIN { i = (1 + n) * b / 1073741824 + 0.5 + x; if ((b > 0 || x > 0) && i > d) d = i
             c = int(d * 10); if (c < d * 10) c++; printf "%.1f\n", c / 10 }'
     fi
 }

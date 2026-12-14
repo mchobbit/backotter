@@ -11,7 +11,7 @@ For each due img:P, on a host its key still needs:
      `cmp-run.sh --reserve D M`, WEAR_TAG=img:RUN:P, its records in HOST_ROOT/runs/RUN/img/P/.
      N modes boot at once (stick/boot-modes.sh), from a copy of the pin in the RAM disk:
      boot_width (as many 4.5-GiB guests as the host's ceiling holds, at most 4 and the
-     platform's modes), D the image + 0.5 GiB, M 4.5 x N (boot_reserve; img-speed.md §9, D8).  Their outcome is read per check from boot-MODE.out.  A FAIL
+     platform's modes), D the image + 0.5 GiB (+ MODE_TMP_GIB's), M 4.5 x N (boot_reserve; img-speed.md §9, D8).  Their outcome is read per check from boot-MODE.out.  A FAIL
      runs once more as attempt 2 (RUN-r2); a PASS then is FLAKY-FAIL, or PASS/known-flake
      when attempt 1's FAILs match img/flakes.json.  boot-test.py's console nudge notes (NetBSD's
      stall) are counted into the row's extra.console and note; the report says each image's and
@@ -45,6 +45,10 @@ SUBDIR = "img"
 # at most BOOT_MAX_WIDTH at once; the RAM disk holds the image's copy and 0.5 GiB of overlays.
 BOOT_GUEST_GIB = 4.5
 BOOT_MAX_WIDTH = 4
+# The RAM disk a mode needs beyond the image's copy and those 0.5 GiB (boot.sh's TMPDIR is the
+# RAM disk): uefi-restore-ram-otherdisk keeps vms/ubuntu26-uefi's backup and the restored disks
+# there, about 5 GiB (stick/boot-test.py), held at 5.5, as img-lanes.sh's floor does.
+MODE_TMP_GIB = {"uefi-restore-ram-otherdisk": 5.5}
 BOOT_IMAGE_BYTES = 1_600_000_000   # an image whose size the facts don't give: the largest (§9)
 JOB_TIMEOUT_S = 2 * 3600
 JOB_WAIT_S = 4 * 3600
@@ -78,11 +82,21 @@ def boot_width(ceiling, nmodes):
     return max(1, min(BOOT_MAX_WIDTH, max(1, int(nmodes)), int(float(ceiling[1]) / BOOT_GUEST_GIB + 1e-9)))
 
 
-def boot_reserve(size, width):
+def boot_reserve(size, width, modes=()):
     """(DISK, MEM) GiB of a boot job: the image of SIZE bytes (None: BOOT_IMAGE_BYTES) + 0.5,
-    rounded up to a tenth, and BOOT_GUEST_GIB a mode."""
-    d = (size or BOOT_IMAGE_BYTES) / 1073741824 + 0.5
+    plus MODE_TMP_GIB of each of MODES (the job's), rounded up to a tenth, and BOOT_GUEST_GIB
+    a mode."""
+    d = (size or BOOT_IMAGE_BYTES) / 1073741824 + 0.5 + sum(MODE_TMP_GIB.get(m, 0) for m in modes or ())
     return math.ceil(d * 10 - 1e-9) / 10, BOOT_GUEST_GIB * width
+
+
+def modes_of(sf, plat):
+    """PLAT's boot modes in img/spec.json (SF), else DEFAULT_MODES."""
+    try:
+        m = sf.entry(plat).get("modes") if sf is not None else None
+    except KeyError:
+        m = None
+    return tuple(m or DEFAULT_MODES)
 
 
 def image_size(facts, host, plat):
@@ -435,11 +449,7 @@ class Runner:
         return pc.cell.partition(":")[2]
 
     def modes(self, plat):
-        try:
-            m = self.sf.entry(plat).get("modes") if self.sf is not None else None
-        except KeyError:
-            m = None
-        return tuple(m or DEFAULT_MODES)
+        return modes_of(self.sf, plat)
 
     def panel_cfg(self, plat):
         return ((self.cls.get("holt") or {}).get("img_panel") or {}).get(plat) or {}
@@ -525,7 +535,7 @@ class Runner:
         """(width, (DISK, MEM)) of PLAT's boot job on HOST: boot_width from its facts'
         ceiling, boot_reserve from its test image's size."""
         w = boot_width(factsmod.ceiling((self.ctx.facts or {}).get(host)), len(self.modes(plat)))
-        return w, boot_reserve(image_size(self.ctx.facts, host, plat), w)
+        return w, boot_reserve(image_size(self.ctx.facts, host, plat), w, self.modes(plat))
 
     def job_cmd(self, plat, host, attempt, width=1, ram_gib=None):
         q = hostjob._q

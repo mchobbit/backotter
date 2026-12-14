@@ -1366,7 +1366,8 @@ class Planner:
             return
         # The boot job's reservation at width 1: the runner widens it only as far as the ceiling holds.
         from . import img as imgmod
-        self.fit_ceilings(v, lambda h: imgmod.boot_reserve(imgmod.image_size(self.ctx.facts, h, v.name), 1))
+        modes = imgmod.modes_of(self.ctx.specs.get("img"), v.name)
+        self.fit_ceilings(v, lambda h: imgmod.boot_reserve(imgmod.image_size(self.ctx.facts, h, v.name), 1, modes))
 
     def place_img_panel(self, v):
         plat, e = self.panel_of(v.name)

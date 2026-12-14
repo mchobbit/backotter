@@ -339,7 +339,7 @@ Built 2026-12-09:
   on a system that isn't Linux (a note); without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
-- **Review answers** (approved 2026-12-10 by the user; the second built
+- **Review answers** (approved 2026-12-10 by the user; both built
   2026-12-14):
   - *btrfs compression on `/`.*  The source's `btrfs.compression` is put
     back with the other xattrs (step 3), but setting the inode flags last
@@ -347,9 +347,11 @@ Built 2026-12-09:
     property are one setting.  So step 7 becomes three: the inode flags
     without the restricting bits (immutable, append-only), then
     `btrfs.compression` set again to the source's value, then immutable
-    and append-only last through `FS_IOC_FSSETXATTR`.  Today
-    rootmeta.rs sets all the flags in one call and sets the xattr only
-    in step 3.
+    and append-only last through `FS_IOC_FSSETXATTR`, which keeps the
+    other flags and the property (`FS_IOC_SETFLAGS` where the file
+    system refuses it as unsupported).  Built 2026-12-14 (rootmeta.rs
+    `apply`, steps 7a-7c; the property set again only where step 3 set
+    it and 7a ran; tests pin the order of the calls).
   - *A snapshot named `ID:/`* counts as a whole-snapshot ID: its root has
     no node either, so root-meta runs for it as for a bare ID.  Built
     2026-12-14 (rootmeta.rs `whole_snapshot`, used by `root_meta_cmds`

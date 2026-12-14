@@ -6197,4 +6197,85 @@ mod tests {
                 .is_none()
         );
     }
+
+    /// Audit rewrite-6: a boot stage run again that fails leaves the boot
+    /// stage half applied, so the earlier run's boot.done must be gone, as
+    /// restore's complete mark is: status doesn't show boot done, and
+    /// --through runs it again.
+    #[test]
+    fn audit_rewrite6_a_failed_boot_rerun_is_not_left_done() {
+        let (t, s, l) = restored("audit-rewrite6", "/usr/sbin/rustic-bko");
+        for p in [
+            "rustic-bko",
+            "grub-install",
+            "update-grub",
+            "update-initramfs",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&l);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let only = ["--map", "vda=vdb", "--only", "boot", "--commit"];
+        let row = || {
+            status::rows(&lay, &opts_of(&["--map", "vda=vdb"]), &s)
+                .0
+                .into_iter()
+                .find(|r| r.0 == Stage::Boot)
+                .map(|r| r.1)
+                .unwrap()
+        };
+        let mut left = Vec::new();
+        for json in [false, true] {
+            let extra: &[&str] = if json { &["--json"] } else { &[] };
+            // The boot stage runs to its end: done.
+            let o = opts_of(&[&only[..], extra].concat());
+            let (code, _, err) = run_with(&lay, &o, &s, &[Stage::Boot], &fine);
+            assert_eq!(code, EXIT_OK, "{json}: {err}");
+            assert!(t.p(&status::boot_marker()).exists(), "{json}");
+            assert_eq!(row(), State::Done, "{json}");
+            // Run again with --removable: grub-install fails.
+            let fail = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.shell().contains("grub-install") {
+                    Err("grub-install: it failed".to_string())
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let o = opts_of(&[&only[..], &["--removable"], extra].concat());
+            let (code, _, err) = run_with(&lay, &o, &s, &[Stage::Boot], &fail);
+            assert_eq!(code, EXIT_FAILED, "{json}: {err}");
+            assert!(err.contains("grub-install: it failed"), "{json}: {err}");
+            let (marked, state) = (t.p(&status::boot_marker()).exists(), row());
+            // Then --through close: boot must run, not be skipped as done.
+            let ran = Cell::new(0);
+            let count = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.set(ran.get() + 1);
+                Ok(Vec::new())
+            };
+            let through = [
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                "--through",
+                "close",
+                "--commit",
+            ];
+            let o = opts_of(&[&through[..], extra].concat());
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Boot], &count);
+            assert_eq!(code, EXIT_OK, "{json}: {err}");
+            if marked || state == State::Done || ran.get() == 0 {
+                left.push(format!(
+                    "json {json}: after the failed rerun boot.done there: {marked}, status: {}; --through close ran {} of boot's commands: {:?}",
+                    st_word(state),
+                    ran.get(),
+                    out.trim_end()
+                ));
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
 }

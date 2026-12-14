@@ -8744,3 +8744,217 @@ echo restored >"$to/restored" || exit 1
     }
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
+
+/// Audit rewrite-1: a UEFI machine with a dos (MBR) disk.  Its NVRAM
+/// entry's device path is HD(1,MBR,SIGNATURE,...); the restore must make the
+/// entry again, as on a GPT disk: with blank NVRAM and no
+/// EFI/BOOT/BOOTX64.EFI (Debian's default) the firmware has nothing else to
+/// start.  The dump's efi section here is `efi::boot_json`'s own, read from
+/// the firmware's variables.
+#[test]
+fn audit_rewrite1_uefi_on_a_dos_disk_gets_its_boot_entry() {
+    use crate::json::Value;
+    const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+
+    // Boot0000 "debian": HD(1,MBR,1f2e3d4c,0x800,0x100000)/File(...), the
+    // signature and partition of the sample's vda1.
+    let ucs2 = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let file = ucs2(r"\EFI\debian\shimx64.efi");
+    let mut path = vec![4u8, 1, 42, 0];
+    path.extend(1u32.to_le_bytes());
+    path.extend(2048u64.to_le_bytes());
+    path.extend(1_048_576u64.to_le_bytes());
+    path.extend(0x1f2e_3d4cu32.to_le_bytes());
+    path.extend([0; 12]);
+    path.extend([1, 1]); // the MBR format, an MBR signature
+    path.extend([4, 4]);
+    path.extend((file.len() as u16 + 4).to_le_bytes());
+    path.extend(&file);
+    path.extend([0x7f, 0xff, 4, 0]);
+    // efivarfs' 4 attribute bytes, then the active load option.
+    let mut var = vec![7u8, 0, 0, 0, 1, 0, 0, 0];
+    var.extend((path.len() as u16).to_le_bytes());
+    var.extend(ucs2("debian"));
+    var.extend(&path);
+
+    let t = crate::testutil::Tree::new("audit-rewrite1");
+    t.file(
+        &format!("/sys/firmware/efi/efivars/Boot0000-{GLOBAL}"),
+        &var,
+    )
+    .file(
+        &format!("/sys/firmware/efi/efivars/BootOrder-{GLOBAL}"),
+        [7u8, 0, 0, 0, 0, 0],
+    );
+    let sys = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
+    // The kernel's PARTUUID of an MBR partition: SIGNATURE-NN.
+    let lookup = |u: &str| {
+        u.eq_ignore_ascii_case("1f2e3d4c-01")
+            .then(|| "vda1".to_string())
+    };
+    let efi = crate::efi::boot_json(&sys, &lookup);
+    assert_eq!(
+        efi.at(&["entries", "0", "device_path", "0"])
+            .and_then(Value::as_str),
+        Some(r"HD(1,MBR,1f2e3d4c,0x800,0x100000)/File(\EFI\debian\shimx64.efi)")
+    );
+
+    // The sample's dos disk, booted by UEFI: vda1 the ESP.
+    let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+    for (at, key, json) in [
+        (&[][..], "firmware", r#"{"mode": "uefi"}"#),
+        (
+            &["storage", "disks", "0", "partitions", "0"],
+            "type",
+            r#""0xef""#,
+        ),
+        (
+            &["storage", "disks", "0", "partitions", "0"],
+            "content",
+            r#"{"type": "vfat", "usage": "filesystem", "uuid": "ABCD-1234", "label": null}"#,
+        ),
+        (&["storage", "fstab", "1"], "spec", r#""UUID=ABCD-1234""#),
+        (&["storage", "fstab", "1"], "file", r#""/boot/efi""#),
+        (&["storage", "fstab", "1"], "type", r#""vfat""#),
+        (&["storage", "fstab", "1"], "options", r#""umask=0077""#),
+        (
+            &["boot"],
+            "loader",
+            r#"{"name": "grub", "firmware": "uefi", "via_shim": true}"#,
+        ),
+        (&["boot"], "grub", r#"{"dir": "/boot/grub"}"#),
+        (
+            &["boot"],
+            "esps",
+            r#"[{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [{"path": "EFI/debian/shimx64.efi"}, {"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/grub.cfg"}]}}]"#,
+        ),
+    ] {
+        v.at_mut(at)
+            .unwrap()
+            .put(key, crate::json::parse(json).unwrap());
+    }
+    v.at_mut(&["boot"]).unwrap().put("efi", efi);
+    let plan = |v: &Value| {
+        let b = built_from(&v.compact(), &[]);
+        (
+            text(b.stage(Stage::Boot)),
+            b.notes.join("\n"),
+            b.problems.clone(),
+        )
+    };
+    let made = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label debian --loader '\\EFI\\debian\\shimx64.efi'\n";
+
+    // Control: this plan makes the entry once the dump names its partition.
+    let mut named = v.clone();
+    named
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("device", "vda1");
+    let (bt, _, p) = plan(&named);
+    assert!(p.is_empty() && bt.contains(made), "{p:?}\n{bt}");
+
+    // As dumped: the same entry must be made.
+    let (bt, n, p) = plan(&v);
+    let device = v.at(&["boot", "efi", "entries", "0", "partition", "device"]);
+    assert!(
+        bt.contains(made),
+        "no boot entry is made for the dos disk's ESP (the dump's partition.device: {device:?})\nproblems: {p:?}\nnotes:\n{n}\nboot stage:\n{bt}"
+    );
+}
+
+/// Audit rewrite-3: rEFInd reads `PikaOS`'s kernels from its ext4 /boot with
+/// the one driver on the ESP, `ext4_x64.efi` (rEFInd has none for XFS at
+/// all), so --reformat may not make that filesystem another type, as it may
+/// not under GRUB.
+#[test]
+fn audit_rewrite3_refinds_boot_is_not_reformatted() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    assert!(j.contains("EFI/refind/drivers_x64/ext4_x64.efi"));
+    assert!(!j.contains("btrfs_x64.efi") && !j.contains("xfs_x64.efi"));
+    let v = crate::json::parse(&j).unwrap();
+    // Control: the plan without --reformat has no problem.
+    let b = built_from(&j, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+
+    let mut accepted = Vec::new();
+    for to in ["xfs", "btrfs"] {
+        // As load does it (load/mod.rs): the layout edited, then planned.
+        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), to.into())]);
+        let edited = crate::load::reformat::apply(v.clone(), &r).compact();
+        let b = built_from(&edited, &["--reformat", &format!("/boot={to}")]);
+        if b.problems.is_empty() {
+            let mkfs: Vec<String> = text(b.stage(Stage::Format))
+                .lines()
+                .filter(|l| l.starts_with("mkfs") && l.ends_with("/dev/vdb2"))
+                .map(str::to_string)
+                .collect();
+            accepted.push(format!("/boot={to}: no problem; {mkfs:?}"));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted, though rEFInd on the restored ESP can't read them:\n{}",
+        accepted.join("\n")
+    );
+}
+
+/// Audit rewrite-5: the restore writes the swap file anew, so it is at
+/// another offset, and the restored command line's `resume_offset`= (omarchy
+/// hibernates into /swap/swapfile) points at the old one.  Load must write
+/// the new offset or say that it didn't; --reformat refuses for this reason.
+#[test]
+fn audit_rewrite5_a_moved_swap_files_resume_offset_is_not_ignored() {
+    use crate::json::Value;
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/omarchy/src.json"
+    ))
+    .unwrap();
+    let v = crate::json::parse(&j).unwrap();
+    assert_eq!(
+        v.at(&["boot", "cmdline", "storage", "resume_offset"])
+            .and_then(Value::as_str),
+        Some("1625636")
+    );
+    assert_eq!(
+        (
+            v.at(&["storage", "swaps", "0", "file"])
+                .and_then(Value::as_str),
+            v.at(&["storage", "swaps", "0", "type"])
+                .and_then(Value::as_str)
+        ),
+        (Some("/swap/swapfile"), Some("file"))
+    );
+    let b = built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
+    assert!(
+        !b.stage(Stage::Restore).is_empty() && !b.stage(Stage::Boot).is_empty(),
+        "{:?}",
+        b.problems
+    );
+    let cmds: String = Stage::ALL.iter().map(|s| text(b.stage(*s))).collect();
+    let said =
+        format!("{}\n{}\n{cmds}", b.notes.join("\n"), b.problems.join("\n")).to_ascii_lowercase();
+    assert!(
+        [
+            "resume_offset",
+            "resume-offset",
+            "resume offset",
+            "hibernat"
+        ]
+        .iter()
+        .any(|w| said.contains(w)),
+        "no command, note or problem speaks of resume_offset=1625636\nproblems: {:?}\nnotes:\n{}\nboot stage:\n{}",
+        b.problems,
+        b.notes.join("\n"),
+        text(b.stage(Stage::Boot))
+    );
+}

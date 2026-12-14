@@ -3470,4 +3470,207 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         assert_eq!(unix_time((0, 1_000_000_000)), None);
         assert_eq!(unix_time((0, -1)), None);
     }
+
+    /// Audit rewrite-2: --reformat cuts a label to the new type's limit
+    /// (XFS's 12 bytes), so what names the filesystem by its old label
+    /// (fstab's LABEL= or by-label, root=LABEL=) finds nothing at boot.  It
+    /// must be refused, rewritten, or fail --check.
+    #[test]
+    fn audit_rewrite2_a_cut_label_leaves_no_reference_behind() {
+        const UUID: &str = "1b64a017-659b-4484-bf36-b97f639c3c35";
+        const OLD: &str = "home-partition";
+        let mut broken = Vec::new();
+        for (mount, spec) in [
+            ("/home", "LABEL=home-partition"),
+            ("/home", "/dev/disk/by-label/home-partition"),
+            ("/", "LABEL=home-partition"),
+        ] {
+            let root = mount == "/";
+            let subvol = if root { "@" } else { "@home" };
+            // The labelled btrfs is vda3; below /home, / is ext4 on vda2.
+            let ext_root = if root {
+                ""
+            } else {
+                r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "resolves_to": "vda2"},"#
+            };
+            let layout = crate::json::parse(&format!(
+                r#"{{"os": {{"id": "arch"}},
+  "storage": {{
+    "disks": [{{"name": "vda", "partitions": [
+      {{"name": "vda2", "number": 2, "content": {{"type": "ext4", "uuid": "0b0e2c6e-1111-4222-8333-444455556666"}}}},
+      {{"name": "vda3", "number": 3, "content": {{"type": "btrfs", "uuid": "{UUID}", "label": "{OLD}"}}}}]}}],
+    "btrfs": [{{"uuid": "{UUID}", "devices": ["vda3"], "default_subvolume": {{"id": 5}},
+               "subvolumes": [{{"id": 256, "path": "<FS_TREE>/{subvol}"}}]}}],
+    "fstab": [{ext_root}
+      {{"spec": "{spec}", "file": "{mount}", "type": "btrfs", "options": "subvol=/{subvol},noatime", "resolves_to": "vda3"}}]}},
+  "boot": {{"loader": {{"name": "systemd-boot", "firmware": "uefi"}},
+           "esps": [{{"mounted_at": "/efi"}}],
+           "kernels": {{"installed": [{{"version": "6.18.60-1-lts"}}]}},
+           "packages": {{"xfsprogs": "7.2.1-1"}}}}}}"#
+            ))
+            .unwrap();
+            let r = reformat::work_out(&layout, &[(mount.to_string(), "xfs".to_string())]);
+            // A refusal would do.
+            if !r.problems.is_empty() {
+                continue;
+            }
+            let c = &r.changes[0];
+            assert_eq!(c.label.as_deref(), Some("home-partiti"));
+
+            let t = crate::testutil::TempDir::new("audit-rewrite2");
+            let target = t.path().to_string_lossy().into_owned();
+            let w = |p: &str, s: &str| {
+                let f = format!("{target}{p}");
+                std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+                std::fs::write(f, s).unwrap();
+            };
+            w(
+                "/etc/fstab",
+                &format!("{spec} {mount} btrfs subvol=/{subvol},noatime 0 0\n"),
+            );
+            let mut files = vec!["/etc/fstab"];
+            if root {
+                w(
+                    "/efi/loader/entries/arch.conf",
+                    &format!("title Arch\noptions root={spec} rw rootflags=subvol=@\n"),
+                );
+                files.push("/efi/loader/entries/arch.conf");
+            }
+            let mut run = Run {
+                t: &target,
+                log: String::new(),
+                errors: vec![],
+            };
+            run.rewrite(c, &layout, false);
+            assert!(run.errors.is_empty(), "{mount} {spec}: {:?}", run.errors);
+            // --check's parts that run here (the initramfs's need a chroot).
+            run.leftovers(c, &layout);
+            run.check_grub_stubs(c, &layout);
+            if !run.errors.is_empty() {
+                continue;
+            }
+            for f in files {
+                let text = std::fs::read_to_string(format!("{target}{f}")).unwrap();
+                for l in text.lines().filter(|l| l.contains(OLD)) {
+                    broken.push(format!("--reformat {mount}=xfs, {f}: {l:?}"));
+                }
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "the new label is home-partiti, and --check passes with these still naming {OLD}:\n{}",
+            broken.join("\n")
+        );
+    }
+
+    /// Audit rewrite-4: Fedora with /boot inside its btrfs / (subvolume
+    /// root): kernel-install's BLS entries name the kernel and initramfs
+    /// under the subvolume (grub2-mkrelpath's /root/boot/...).  On ext4
+    /// they are at /boot/..., so the paths must be rewritten, the entries
+    /// made again, --check fail, or --reformat refuse.
+    #[test]
+    fn audit_rewrite4_bls_paths_leave_the_subvolume() {
+        use crate::load::commands::build;
+        use crate::load::target::Mapping;
+        const UUID: &str = "bc000000-0000-4000-8000-000000000006";
+        // fedora44-uefi's dump, without its own /boot.
+        let mut layout = crate::json::parse(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/corpus/fedora44-uefi/src.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        layout
+            .at_mut(&["storage", "fstab"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .retain(|e| e.get_str("file") != Some("/boot"));
+        layout
+            .at_mut(&["storage", "disks", "0", "partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .retain(|p| p.get_str("name") != Some("vda2"));
+
+        let r = reformat::work_out(&layout, &[("/".to_string(), "ext4".to_string())]);
+        // A refusal would do.
+        if !r.problems.is_empty() {
+            return;
+        }
+        let edited = reformat::apply(layout.clone(), &r);
+        let args: Vec<String> = ["l.json", "--reformat", "/=ext4"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let crate::load::Parsed::Run(o) = crate::load::parse_args(&args).unwrap() else {
+            panic!()
+        };
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let b = build(
+            &crate::load::layout::Layout::from_json(edited).unwrap(),
+            &o,
+            &m,
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let boot: String = b
+            .stage(crate::load::Stage::Boot)
+            .iter()
+            .map(crate::load::commands::Cmd::shell)
+            .collect();
+        // Entries made again by the boot stage would do too.
+        if boot.contains("kernel-install") {
+            return;
+        }
+
+        let c = &r.changes[0];
+        assert_eq!((c.from.as_str(), c.to.as_str()), ("btrfs", "ext4"));
+        let t = crate::testutil::TempDir::new("audit-rewrite4");
+        let target = t.path().to_string_lossy().into_owned();
+        let w = |p: &str, s: &str| {
+            let f = format!("{target}{p}");
+            std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        w(
+            "/etc/fstab",
+            &format!(
+                "UUID={UUID} / btrfs subvol=root,compress=zstd:1 0 0\nUUID=BC00-0001 /boot/efi vfat umask=0077,shortname=winnt 0 2\n"
+            ),
+        );
+        let entry = "/boot/loader/entries/fedora-6.19.0.conf";
+        w(
+            entry,
+            &format!(
+                "title Fedora Linux 44\nversion 6.19.0\nlinux /root/boot/vmlinuz-6.19.0\ninitrd /root/boot/initramfs-6.19.0.img\noptions root=UUID={UUID} ro rootflags=subvol=root\n"
+            ),
+        );
+        let mut run = Run {
+            t: &target,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.rewrite(c, &layout, false);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+        let text = std::fs::read_to_string(format!("{target}{entry}")).unwrap();
+        // The entry was visited: its options lost the subvolume.
+        assert!(
+            text.contains(&format!("\noptions root=UUID={UUID} ro\n")),
+            "{text}"
+        );
+        // --check's parts that run here (the initramfs's need a chroot).
+        run.leftovers(c, &layout);
+        run.check_grub_stubs(c, &layout);
+        if !run.errors.is_empty() {
+            return;
+        }
+        assert!(
+            text.contains("\nlinux /boot/vmlinuz-6.19.0\n")
+                && text.contains("\ninitrd /boot/initramfs-6.19.0.img\n"),
+            "on ext4 these files are under /boot, --check passes and the boot stage makes no entry again:\n{text}\nboot stage:\n{boot}"
+        );
+    }
 }

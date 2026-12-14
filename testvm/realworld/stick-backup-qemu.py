@@ -3886,7 +3886,8 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
     when it ends, and a backup's once its last restore has run (pass or fail, as JANITOR.done
     decides), so the guest holds one backup and one restore at most (N5, 2026-12-10:
     everything stayed until the guest ended, 30.0 GiB for ubuntu26-zfsmirror)."""
-    n = len(spike().guest_disks(os.path.join(a.vms, g), g))
+    gdir = os.path.join(a.vms, g)
+    n = len(spike().guest_disks(gdir, g))
 
     def restore(drop: tuple[int, ...], onto: tuple[int, ...] | None = None, **kw) -> str:
         m = JANITOR.mark(case)
@@ -3925,16 +3926,17 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
                 booted=checks(part, True, f"{g} degraded"))
     finally:
         backup_done((1,), m)
-    # Disk 0 left out, the one fstab's /boot/efi is on: restored whole, the added
-    # disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
-    # boots with /boot/efi mounted.
+    # Disk 0 left out, the one a UEFI guest's fstab has /boot/efi on: restored whole, the
+    # added disk's ESP takes the UUID fstab names (bko-stick-stacks heal), so the guest
+    # boots with /boot/efi mounted.  A SeaBIOS guest (zfsmirror) has no ESP to mount.
+    esp = (r"/boot/efi",) if guest_uefi(gdir) else ()
     m = JANITOR.mark(case)
     try:
         facts, _ = rt_backup(a, res, case, g, drop=(0,))
         if facts.get("id"):
             restore((0,), pre="1\n",
                     want=("degraded source: ", "missing when the backup was made", "restored whole"),
-                    booted=checks(whole + (r"/boot/efi",), False, f"{g} whole, disk 0 left out"), both_orders=True)
+                    booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
     finally:
         backup_done((0,), m)
 

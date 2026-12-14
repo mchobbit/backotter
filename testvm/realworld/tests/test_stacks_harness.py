@@ -72,6 +72,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.seen = []          # (step, the WORK_DIR files then)
         self.fail_at = None     # a restore's ONTO+DROP that fails
         self.orders = {}        # a restore's ONTO+DROP: both_orders asked for
+        self.booted = {}        # a restore's ONTO+DROP: its check of the booted guest
         for name, fake in (("rt_backup", self.rt_backup), ("rt_restore", self.rt_restore),
                            ("spike", lambda: types.SimpleNamespace(guest_disks=lambda gdir, g: ["d0", "d1"]))):
             self.addCleanup(setattr, sbq, name, getattr(sbq, name))
@@ -106,6 +107,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         rtag = f"{case.lower()}-{who}-onto{''.join(map(str, onto))}"
         self.seen.append((f"restore {rtag}", self.files()))
         self.orders[rtag] = both_orders
+        self.booted[rtag] = booted
         for n in [f"r{i}.qcow2" for i in onto] + ["stick.qcow2", "dstick.qcow2", "vars.fd"]:
             self.touch(f"{rtag}-{n}")
         if self.fail_at == rtag:
@@ -132,6 +134,24 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.run_guest(self.janitor())
         self.assertEqual(self.orders, {"q41-zm-drop1-onto01": True, "q41-zm-drop1-onto0": False,
                                        "q41-zm-drop0-onto01": True})
+
+    def test_boot_efi_only_where_the_guest_has_an_esp(self):
+        # Q41 zfsmirror drop0 (2026-12-11): a SeaBIOS guest, without an ESP, failed for no
+        # /boot/efi.  A UEFI one (raid: vm-run-options --uefi) must have it mounted.
+        gdir = os.path.join(self.work, "zm")
+        os.mkdir(gdir)
+        for opts, missing in (("--uefi --disk zm-b.qcow2", ["/boot/efi"]), ("--disk zm-b.qcow2", [])):
+            with open(os.path.join(gdir, "vm-run-options"), "w") as f:
+                f.write(opts + "\n")
+            self.run_guest(self.janitor())
+            for rtag, want in (("q41-zm-drop0-onto01", missing), ("q41-zm-drop1-onto01", []), ("q41-zm-drop1-onto0", [])):
+                for text, failed in (("sda1 part vfat\n", want), ("sda1 part vfat /boot/efi\n", [])):
+                    with self.subTest(opts=opts, rtag=rtag, text=text):
+                        said = []
+                        self.res.check = lambda case, ok, what: ok or said.append(what)
+                        self.booted[rtag](text)
+                        del self.res.check
+                        self.assertEqual([w.rsplit("shows ", 1)[-1].strip("'") for w in said], failed)
 
     def test_failed_restore_kept_with_its_backup(self):
         a = self.janitor(keep_failed=True)

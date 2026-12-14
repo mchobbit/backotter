@@ -8958,3 +8958,215 @@ fn audit_rewrite5_a_moved_swap_files_resume_offset_is_not_ignored() {
         text(b.stage(Stage::Boot))
     );
 }
+
+/// holt/tests/corpus/GUEST/src.json.
+fn zfs_corpus_json(guest: &str) -> Value {
+    crate::json::parse(
+        &std::fs::read_to_string(format!(
+            "{}/tests/corpus/{guest}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// The one command of B that makes the dataset DS (`zfs create` or `zfs
+/// clone`), in whatever stage.
+fn making<'a>(b: &'a Built, ds: &str) -> &'a [String] {
+    let v: Vec<&Cmd> = b
+        .stages
+        .iter()
+        .flat_map(|(_, c)| c)
+        .filter(|c| {
+            c.argv.first().is_some_and(|a| a == "zfs")
+                && c.argv.get(1).is_some_and(|a| a == "create" || a == "clone")
+                && c.argv.last().is_some_and(|a| a == ds)
+        })
+        .collect();
+    assert_eq!(v.len(), 1, "one command makes {ds}: {:?}", b.problems);
+    &v[0].argv
+}
+
+/// Whether ARGV has `-o PROP`.
+fn has_o(argv: &[String], prop: &str) -> bool {
+    argv.windows(2).any(|w| w[0] == "-o" && w[1] == prop)
+}
+
+/// A dataset of the corpus dump V, to be edited.
+fn dataset_mut<'a>(v: &'a mut Value, name: &str) -> &'a mut Value {
+    v.at_mut(&["storage", "zfs", "tools", "datasets"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some(name))
+        .unwrap_or_else(|| panic!("no dataset {name}"))
+}
+
+/// Adds to V a copy of the dataset LIKE, its fields replaced by EDITS's and
+/// its `zfs get -s local` properties by PROPS.
+fn add_dataset(v: &mut Value, like: &str, edits: &str, props: &str) {
+    let mut d = dataset_mut(v, like).clone();
+    for (k, x) in crate::json::parse(edits).unwrap().as_object().unwrap() {
+        d.put(k, x.clone());
+    }
+    d.put("properties", crate::json::parse(props).unwrap());
+    v.at_mut(&["storage", "zfs", "tools", "datasets"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(d);
+}
+
+/// `bectl activate` of a new BE and a dump before the reboot: the pool's
+/// bootfs is the new BE (canmount=noauto, mountpoint=/, not mounted), the
+/// booted one is default.  The backup holds default's files, so default
+/// alone is mounted at the target's / (or the plan is refused).
+#[test]
+fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
+    let new = "zroot/ROOT/14.5-RELEASE_2026-11-06_085140";
+    let pairs = [("vtbd0", "vtbd1")];
+    // The datasets with mountpoint=/ that the mount stage mounts, in order.
+    let at_root = |b: &Built| -> Vec<String> {
+        b.stage(Stage::Mount)
+            .iter()
+            .filter(|c| c.argv.starts_with(&["zfs".into(), "mount".into()]))
+            .map(|c| c.argv.last().unwrap().clone())
+            .filter(|d| d.starts_with("zroot/ROOT/"))
+            .collect()
+    };
+    let mut v = zfs_corpus_json("freebsd14");
+    let before = zfsmirror_built(&v.compact(), &pairs);
+    assert!(before.problems.is_empty(), "{:?}", before.problems);
+    assert_eq!(at_root(&before), ["zroot/ROOT/default"]);
+    v.at_mut(&[
+        "storage",
+        "zfs",
+        "tools",
+        "imported_pools",
+        "0",
+        "properties",
+    ])
+    .unwrap()
+    .put("bootfs", new);
+    let b = zfsmirror_built(&v.compact(), &pairs);
+    let set: Vec<String> = text(b.stage(Stage::Format))
+        .lines()
+        .filter(|l| l.starts_with("zpool set bootfs="))
+        .map(str::to_string)
+        .collect();
+    let refused = b.problems.iter().any(|p| p.contains(new));
+    assert!(
+        refused || at_root(&b) == ["zroot/ROOT/default"],
+        "mounted at /, each over the one before: {:?}; then {set:?}; problems {:?}",
+        at_root(&b),
+        b.problems
+    );
+}
+
+/// `zfs clone tank/secure@s tank/work` under an unencrypted pool: the clone
+/// keeps its origin's key, so its encryptionroot is tank/secure, which is
+/// no ancestor of it.  It comes back encrypted (or the plan is refused),
+/// never as a plain dataset that the restore writes in clear.
+#[test]
+fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
+    let mut v = zfs_corpus_json("debian13-zfs");
+    add_dataset(
+        &mut v,
+        "rpool/srv",
+        r#"{"name": "rpool/secure", "mountpoint": "/secure", "encryption": "aes-256-gcm",
+            "encryptionroot": "rpool/secure", "keyformat": "passphrase",
+            "keylocation": "prompt", "keystatus": "available"}"#,
+        r#"{"mountpoint": {"value": "/secure", "source": "local"},
+            "keylocation": {"value": "prompt", "source": "local"}}"#,
+    );
+    add_dataset(
+        &mut v,
+        "rpool/srv",
+        r#"{"name": "rpool/work", "mountpoint": "/work", "encryption": "aes-256-gcm",
+            "encryptionroot": "rpool/secure", "keyformat": "passphrase",
+            "keylocation": "none", "keystatus": "available", "origin": "rpool/secure@s"}"#,
+        r#"{"mountpoint": {"value": "/work", "source": "local"}}"#,
+    );
+    let b = built_from(
+        &v.compact(),
+        &["--key-file", "rpool/secure=/root/secure.key"],
+    );
+    let secure = making(&b, "rpool/secure");
+    assert!(has_o(secure, "encryption=aes-256-gcm"), "{secure:?}");
+    let work = making(&b, "rpool/work");
+    let encrypted = work[1] == "clone"
+        || work
+            .windows(2)
+            .any(|w| w[0] == "-o" && w[1].starts_with("encryption=") && w[1] != "encryption=off");
+    let refused = b.problems.iter().any(|p| p.contains("rpool/work"));
+    assert!(
+        encrypted || refused,
+        "rpool/work is made unencrypted: {work:?}; problems {:?}; notes {:?}",
+        b.problems,
+        b.notes
+    );
+}
+
+/// A sparse volume (`zfs create -s`, Proxmox VE's local-zfs) has
+/// refreservation at its default, none, so `zfs get -s local` doesn't list
+/// it.  It comes back sparse: made with -s or refreservation=none.
+#[test]
+fn audit_zfs4_a_sparse_zvol_stays_sparse() {
+    let zvol = "rpool/data/vm-100-disk-0";
+    let mut v = zfs_corpus_json("proxmox9");
+    let thick = built_from(&v.compact(), &[]);
+    let a = making(&thick, zvol);
+    assert!(a.iter().any(|w| w.starts_with("refreservation=")), "{a:?}");
+    assert!(!a.iter().any(|w| w == "-s"), "{a:?}");
+    dataset_mut(&mut v, zvol).put(
+        "properties",
+        crate::json::parse(r#"{"volsize": {"value": "214748364800", "source": "local"}}"#).unwrap(),
+    );
+    dataset_mut(&mut v, zvol).put("volsize", 214_748_364_800_u64);
+    let b = built_from(&v.compact(), &[]);
+    let a = making(&b, zvol);
+    assert!(
+        a.iter().any(|w| w == "-s") || has_o(a, "refreservation=none"),
+        "a sparse volume is made thick: {a:?}; problems {:?}",
+        b.problems
+    );
+}
+
+/// normalization, utf8only and casesensitivity are inherited from the
+/// parent by a new dataset, so a child set back to the default needs them
+/// said: `zfs create -o normalization=none -o utf8only=off rpool/legacy`
+/// under formD (non-UTF-8 names), and a casesensitive child of a
+/// case-insensitive parent.
+#[test]
+fn audit_zfs7_a_default_under_a_parent_that_differs() {
+    let mut v = zfs_corpus_json("debian13-zfs");
+    for (name, fields) in [
+        (
+            "rpool/legacy",
+            r#""normalization": "none", "utf8only": "off""#,
+        ),
+        ("rpool/share", r#""casesensitivity": "insensitive""#),
+        ("rpool/share/exact", r#""casesensitivity": "sensitive""#),
+    ] {
+        let at = name.trim_start_matches("rpool");
+        add_dataset(
+            &mut v,
+            "rpool/srv",
+            &format!(r#"{{"name": "{name}", "mountpoint": "{at}", {fields}}}"#),
+            &format!(r#"{{"mountpoint": {{"value": "{at}", "source": "local"}}}}"#),
+        );
+    }
+    let b = built_from(&v.compact(), &[]);
+    let share = making(&b, "rpool/share");
+    assert!(has_o(share, "casesensitivity=insensitive"), "{share:?}");
+    let missing: Vec<String> = [
+        ("rpool/legacy", "normalization=none"),
+        ("rpool/legacy", "utf8only=off"),
+        ("rpool/share/exact", "casesensitivity=sensitive"),
+    ]
+    .iter()
+    .filter(|(ds, p)| !has_o(making(&b, ds), p))
+    .map(|(ds, p)| format!("{ds} isn't made with {p}: {:?}", making(&b, ds)))
+    .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}

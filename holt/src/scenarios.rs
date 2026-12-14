@@ -14873,3 +14873,302 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
     std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
     assert!(warned(&t, "/efi"));
 }
+
+/// A further disk for `zfs_root_tree`, NAME (sdX-like, devices 254:MINOR
+/// and the next): one partition, type bf, holding the vdev label LABEL, or
+/// nothing.
+fn zfs_more_disk(t: &Tree, name: &str, minor: u32, label: Option<&str>) {
+    let mut img = vec![0u8; 16 * MIB];
+    mbr_entry(&mut img[..512], 0, 0, 0xbf, 2048, 16384);
+    img[440..444].copy_from_slice(&minor.to_le_bytes());
+    if let Some(l) = label {
+        let cfg = crate::json::parse(l).unwrap();
+        put(&mut img, 2048, &zfs::pack::vdev(16384 * 512, &cfg));
+    }
+    let part = format!("{name}1");
+    t.disk(name, &format!("254:{minor}"), &img, 512).partition(
+        name,
+        &part,
+        &format!("254:{}", minor + 1),
+        1,
+        2048,
+        16384,
+        &img,
+    );
+}
+
+/// `zfs_root_tree`'s answer to CMD, with MORE after it.
+fn zfs_answer_more(runner: &mut FakeRunner, cmd: &str, more: &str) {
+    let key = runner
+        .answers
+        .keys()
+        .find(|k| k.starts_with(cmd))
+        .unwrap_or_else(|| panic!("no answer to {cmd}"))
+        .clone();
+    runner.answers.get_mut(&key).unwrap().push_str(more);
+}
+
+/// `zfs_root_tree`'s `zpool status -j`, its root's vdevs VDEVS and the
+/// pool's other sections OTHER.
+fn zfs_status(runner: FakeRunner, vdevs: &str, other: &str) -> FakeRunner {
+    runner.with(
+        "zpool status -j --json-int -P rpool",
+        &format!(
+            r#"{{"pools": {{"rpool": {{"name": "rpool", "state": "ONLINE",
+               "vdevs": {{"rpool": {{"name": "rpool", "vdev_type": "root", "vdevs": {{{vdevs}}}}}}}{other}}}}}}}"#
+        ),
+    )
+}
+
+/// A leaf of `zpool status -j`'s tree.
+fn zfs_leaf(dev: &str) -> String {
+    format!(r#""/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}"#)
+}
+
+/// The plan of the dump V with its disks mapped by PAIRS.
+fn zfs_plan_onto(v: Value, pairs: &[(&str, &str)], extra: &[&str]) -> crate::load::commands::Built {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    let l = Layout::from_json(v).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(extra.iter().map(ToString::to_string));
+    let Ok(Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: pairs
+                .iter()
+                .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+                .collect(),
+            ..Mapping::default()
+        },
+    )
+}
+
+/// Every command of every stage of B, as load would print it.
+fn all_cmds(b: &crate::load::commands::Built) -> String {
+    b.stages
+        .iter()
+        .flat_map(|(_, c)| c)
+        .map(crate::load::commands::Cmd::shell)
+        .collect()
+}
+
+/// A live rpool and, on a second disk, the exported rpool of an earlier
+/// install, whose GUID (700) sorts before the live one's (777).  The
+/// restored pool gets the live pool's GUID, and load still says that the
+/// old one, which it doesn't make, wasn't imported.
+#[test]
+fn audit_zfs3_a_stale_pool_of_the_same_name() {
+    let dump = |old: &str| {
+        let (t, mut runner) = zfs_root_tree();
+        zfs_more_disk(
+            &t,
+            "vdb",
+            16,
+            Some(&format!(
+                r#"{{"version": 5000, "name": "{old}", "state": 1, "txg": 9, "pool_guid": 700, "top_guid": 2, "guid": 2,
+                "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 12}}}}"#
+            )),
+        );
+        // `zpool get all` gives the imported pool's own GUID.
+        zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+        run(&t, true, runner)
+    };
+    let pairs = [("vda", "sdq"), ("vdb", "sdr")];
+    let said = |b: &crate::load::commands::Built, pool: &str| {
+        b.problems.iter().any(|p| {
+            p.starts_with(&format!(
+                "ZFS pool {pool} has labels on disk but wasn't imported"
+            ))
+        })
+    };
+    // Control: under another name the old pool is refused.
+    let b = zfs_plan_onto(dump("oldpool"), &pairs, &[]);
+    assert!(said(&b, "oldpool"), "{:?}", b.problems);
+
+    let v = dump("rpool");
+    let labels: Vec<&str> = arr(&v, &["storage", "zfs", "pools_from_labels"])
+        .iter()
+        .map(|p| s(p, &["pool_guid"]))
+        .collect();
+    assert_eq!(labels, ["700", "777"]);
+    assert_eq!(
+        s(
+            &v,
+            &[
+                "storage",
+                "zfs",
+                "tools",
+                "imported_pools",
+                "0",
+                "properties",
+                "guid"
+            ]
+        ),
+        "777"
+    );
+    let b = zfs_plan_onto(v, &pairs, &[]);
+    let cmds = all_cmds(&b);
+    let reguid = cmds
+        .lines()
+        .find(|l| l.starts_with("zpool reguid "))
+        .unwrap_or_else(|| panic!("no reguid in\n{cmds}"));
+    let on_old_disk: Vec<&str> = cmds.lines().filter(|l| l.contains("/dev/sdr")).collect();
+    assert_eq!(
+        (reguid, said(&b, "rpool")),
+        ("zpool reguid -g 777 rpool", true),
+        "(the GUID set, the old pool said); problems {:?}; notes {:?}; on the old pool's disk {on_old_disk:#?}",
+        b.problems,
+        b.notes
+    );
+}
+
+/// `zpool create tank mirror a b` then `zpool add -f tank c`: the single
+/// disk isn't taken into the mirror by `zpool create`'s words, which give
+/// every device after `mirror` to it.
+#[test]
+fn audit_zfs5_a_single_disk_beside_a_mirror() {
+    let (t, runner) = zfs_root_tree();
+    zfs_more_disk(&t, "vdb", 16, None);
+    zfs_more_disk(&t, "vdc", 32, None);
+    let mirror = format!(
+        r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}, {}"#,
+        zfs_leaf("vda3"),
+        zfs_leaf("vdb1"),
+        zfs_leaf("vdc1")
+    );
+    let v = run(&t, true, zfs_status(runner, &mirror, ""));
+    let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr"), ("vdc", "sds")], &[]);
+    let cmds = all_cmds(&b);
+    let create = cmds
+        .lines()
+        .find(|l| l.starts_with("zpool create "))
+        .unwrap_or_else(|| panic!("no zpool create in\n{cmds}"));
+    // The vdev group each device of the command is in: the last mirror,
+    // raidz or class word before it (none: a top-level disk).
+    let mut group = None;
+    let mut of = std::collections::BTreeMap::new();
+    for w in create.split(' ') {
+        if w == "mirror" || w.starts_with("raidz") || ["log", "cache", "spare"].contains(&w) {
+            group = Some(w);
+        } else if w.starts_with("/dev/") {
+            of.insert(w, group);
+        }
+    }
+    assert_eq!(of.get("/dev/sdq3"), Some(&Some("mirror")), "{create}");
+    assert_eq!(of.get("/dev/sdr1"), Some(&Some("mirror")), "{create}");
+    let added = cmds
+        .lines()
+        .any(|l| l.starts_with("zpool add ") && l.ends_with(" rpool /dev/sds1"));
+    assert!(
+        added || of.get("/dev/sds1") == Some(&None),
+        "the single disk joins the mirror: {create}; problems {:?}",
+        b.problems
+    );
+}
+
+/// A pool with a hot spare and an L2ARC device.  Their labels hold a
+/// version, a state, the device's GUID and its path, no pool name or GUID
+/// (OpenZFS's `vdev_aux_label_generate`); they aren't a pool of their own,
+/// and load makes them as the pool's spare and cache vdevs.
+#[test]
+fn audit_zfs6_a_hot_spare_and_an_l2arc() {
+    let (t, runner) = zfs_root_tree();
+    zfs_more_disk(
+        &t,
+        "vdb",
+        16,
+        Some(r#"{"version": 5000, "state": 3, "guid": 5001, "path": "/dev/vdb1"}"#),
+    );
+    zfs_more_disk(
+        &t,
+        "vdc",
+        32,
+        Some(r#"{"version": 5000, "state": 4, "guid": 5002, "ashift": 12, "path": "/dev/vdc1"}"#),
+    );
+    let other = format!(
+        r#", "l2cache": {{{}}}, "spares": {{{}}}"#,
+        zfs_leaf("vdc1"),
+        zfs_leaf("vdb1")
+    );
+    let v = run(&t, true, zfs_status(runner, &zfs_leaf("vda3"), &other));
+    let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr"), ("vdc", "sds")], &[]);
+    let cmds = all_cmds(&b);
+    let create = cmds
+        .lines()
+        .find(|l| l.starts_with("zpool create "))
+        .unwrap_or_else(|| panic!("no zpool create in\n{cmds}"));
+    assert!(
+        create.ends_with(" rpool /dev/sdq3 cache /dev/sds1 spare /dev/sdr1"),
+        "{create}"
+    );
+    let unimported: Vec<&String> = b
+        .problems
+        .iter()
+        .filter(|p| p.contains("wasn't imported"))
+        .collect();
+    assert!(unimported.is_empty(), "{unimported:?}");
+}
+
+/// Datasets that aren't mounted when the dump is made have no backup
+/// source, so they come back empty: an archive with canmount=noauto, and
+/// one whose key (typed at a prompt) isn't loaded.  The dump or load says
+/// so of each, as they do of such a boot environment.
+#[test]
+fn audit_zfs8_unmounted_datasets_are_said() {
+    let (t, mut runner) = zfs_root_tree();
+    zfs_answer_more(
+        &mut runner,
+        "zfs list ",
+        "rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n\
+         rpool/private\tfilesystem\t5000000000\t2000\t5000000000\t/private\ton\tno\taes-256-gcm\trpool/private\tpassphrase\tprompt\tunavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n",
+    );
+    zfs_answer_more(
+        &mut runner,
+        "zfs get ",
+        "rpool/archive\tmountpoint\t/archive\tlocal\nrpool/archive\tcanmount\tnoauto\tlocal\n\
+         rpool/private\tmountpoint\t/private\tlocal\nrpool/private\tkeylocation\tprompt\tlocal\n",
+    );
+    let v = run(&t, true, runner);
+    let datasets = ["rpool/archive", "rpool/private"];
+    // Neither is in the backup.
+    for src in arr(&v, &["storage", "backup_sources"]) {
+        assert!(
+            !datasets.contains(&s(src, &["source"])),
+            "{}",
+            src.compact()
+        );
+    }
+    let mut said: Vec<String> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let b = zfs_plan_onto(
+        v,
+        &[("vda", "vdb")],
+        &["--key-file", "rpool/private=/root/private.key"],
+    );
+    let cmds = all_cmds(&b);
+    said.extend(b.problems.iter().cloned());
+    said.extend(b.notes.iter().cloned());
+    for ds in datasets {
+        // Load makes it.
+        assert!(
+            cmds.lines()
+                .any(|l| l.starts_with("zfs create ") && l.ends_with(&format!(" {ds}"))),
+            "{ds} isn't made:\n{cmds}"
+        );
+    }
+    let unsaid: Vec<&str> = datasets
+        .into_iter()
+        .filter(|ds| !said.iter().any(|m| m.contains(ds)))
+        .collect();
+    assert!(
+        unsaid.is_empty(),
+        "made empty with no word from dump or load: {unsaid:?}; all they say: {said:#?}"
+    );
+}

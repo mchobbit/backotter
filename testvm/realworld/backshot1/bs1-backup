@@ -70,6 +70,25 @@
 # the baseline (sysupdate.txt); and fails if a slot's label, a UKI or a
 # boot entry variable moved while it ran.
 #
+# On deepin 25 (its immutable system: docs/design/deepin.md; bs1-common's
+# is_deepin) the tree is the plain one: / (Roota, ext4: the ostree base
+# deployments), /persistent (_dde_data, ext4: the layers of /usr, /etc and
+# /opt, and /var, /home and /root), /boot and the ESP at /boot/efi, never the
+# overlays.  Both the preflight and phase 1 first wait for deepin's cleanup
+# job, which comes 5 min after a boot, to run to its end (deepin_settle); it
+# stops if a merge, a clean-up or a new deployment waits for a reboot, the
+# writable mode is on, the rollback entry is booted, or a package or
+# deployment job is at work (bs1-deepin preflight and busy).  The dump keeps
+# every LUKS2 header beside the layout (--keep-luks-header all): deepin's
+# usec-full-crypt token is in it.  Phase 1 stops and masks the cleanup job
+# and the updaters (lastore, apt's and the app store's timers) for this boot;
+# checks the three ostree repositories (bs1-deepin fsck) and records the
+# deployments, both GRUB entries' kernels, the key slots and tokens and the
+# hard links in the baseline (deepin.txt); and fails if a deployment, a
+# kernel or grub.cfg moved while it ran.  lastore's apt token
+# (/etc/apt/apt.conf.d/99lastore-token.conf) is in no record: the manifest
+# has its entry without a hash.
+#
 # Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
 # rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
 # at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
@@ -318,9 +337,45 @@ sysupdate_busy() {
 # The slots' labels, the UKIs' names and the boot entry variables, which
 # only an update or a bootctl changes; now, and again after the backup.
 sysupdate_moved() { python3 "$HERE/bs1-sysupdate" state; }
+# The same for deepin's immutable system: bs1-deepin's refusals.
+deepin_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-deepin" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-deepin preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# deepin-immutable-ctl, a package tool or a lastore job at work.
+deepin_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-deepin" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-deepin busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The deployments, grub.cfg, /boot's kernels and the waiting merges, which
+# only an upgrade, a rollback or a cleanup changes; now, and again after the
+# backup.
+deepin_moved() { python3 "$HERE/bs1-deepin" state; }
 # bko-holt dump's flags here: a sysupdate image's LUKS2 headers (GNOME OS's
-# root: dump keeps it always) go to DIR, beside the layout, for load.
-dump_flags() { if is_sysupdate; then echo "--luks-header-dir $1"; fi; }
+# root: dump keeps it always) go to DIR, beside the layout, for load; and
+# deepin's, which dump keeps when asked.
+dump_flags() {
+    if is_sysupdate; then echo "--luks-header-dir $1"
+    elif is_deepin; then echo "--keep-luks-header all --luks-header-dir $1"
+    fi
+}
+# kept_headers RUN: the LUKS2 header files RUN's layout lists, each of which
+# must be beside it; else false and why.
+kept_headers() {
+    local hdrs h
+    hdrs=$(python3 -c 'import json, sys; print(" ".join(h.get("file") or "?" for h in json.load(open(sys.argv[1]))["storage"].get("luks_headers") or []))' "$1/layout.json") ||
+        { echo "can't read the layout's LUKS2 headers"; return 1; }
+    for h in $hdrs; do [[ -s $1/$h ]] || { echo "the dump lists the LUKS2 header $h, and it isn't beside the layout in $1"; return 1; }; done
+    echo "$hdrs"
+}
 if is_ostree || is_abroot || is_steamos || is_sysupdate; then
     for u in $UPDATERS; do
         ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
@@ -523,6 +578,8 @@ truenas_db_moved() { local f; for f in "$TRUENAS_DB" "$TRUENAS_DB-wal" "$TRUENAS
 
 if [[ ${1:-} == --preflight ]]; then
     say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive"
+    # deepin: its cleanup job first, or the dump refuses what it clears away.
+    if is_deepin; then why=$(deepin_settle) || die "$why"; say "$why"; fi
     tmp=$(mktemp)
     # A sysupdate image's kept LUKS2 headers: in a directory of their own,
     # gone with the preflight; under SYS_RUN (/run; FreeBSD's /var/run, as
@@ -588,6 +645,12 @@ if [[ ${1:-} == --preflight ]]; then
         h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
         [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
     fi
+    if is_deepin; then
+        why=$(deepin_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        say "deepin's immutable system: phase 1 stops and masks its cleanup job and updaters for this boot (--runtime), and checks its three ostree repositories"
+        h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
+        [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
+    fi
     raw=$(rawpart_bytes "$tmp") || { rm -f "$tmp"; die "can't read the raw partitions in the layout"; }
     [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
     why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
@@ -648,6 +711,15 @@ if is_sysupdate; then
     sysupdate_hold_updates
     sysupdate_moved >"$RUN/baseline/sysupdate-before.txt" 2>&1
 fi
+if is_deepin; then
+    # Its cleanup job first, to its end; then not while a package or
+    # deployment job is at work, which a stop would cut short.
+    why=$(deepin_settle) || die "$why"
+    say "$why"
+    why=$(deepin_busy) || die "$why"
+    deepin_hold_updates
+    deepin_moved >"$RUN/baseline/deepin-before.txt" 2>&1 || die "bs1-deepin state failed: $(tail -n 2 "$RUN/baseline/deepin-before.txt")"
+fi
 hold_snapshotters
 
 # Before the tree is mounted, so the layout doesn't list its binds.
@@ -696,6 +768,16 @@ if is_sysupdate; then
         die "can't read the layout's LUKS2 headers"
     for h in $hdrs; do [[ -s $RUN/$h ]] || die "the dump lists the LUKS2 header $h, and it isn't beside the layout in $RUN"; done
     [[ -z $hdrs ]] || say "LUKS2 headers kept beside the layout, for load: $hdrs"
+fi
+if is_deepin; then
+    why=$(deepin_preflight "$RUN/layout.json") || die "$why"
+    hdrs=$(kept_headers "$RUN") || die "$hdrs"
+    [[ -z $hdrs ]] || say "LUKS2 headers kept beside the layout, for load: $hdrs"
+    step "deepin's three ostree repositories (ostree fsck)"
+    python3 "$HERE/bs1-deepin" fsck >"$RUN/baseline/deepin-fsck.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$RUN/baseline/deepin-fsck.txt"
+    [[ $rc -eq 0 ]] || die "this system's own ostree repositories aren't whole (or couldn't be checked), so a restore of them couldn't be judged"
 fi
 if is_steamos; then
     why=$(steamos_preflight "$RUN/layout.json") || die "$why"
@@ -830,6 +912,11 @@ if is_sysupdate; then
     python3 "$HERE/bs1-sysupdate" record "$RUN/layout.json" "$TREE" >"$B/sysupdate.txt" || die "can't record the slots and UKIs"
     say "sysupdate image: $(sed -n 's/^image //p' "$B/sysupdate.txt"), booted $(sed -n 's/^booted //p' "$B/sysupdate.txt"); slots: $(sed -n 's/^slot \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -); UKIs: $(sed -n 's/^uki \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -)"
 fi
+if is_deepin; then
+    python3 "$HERE/bs1-deepin" record "$TREE" >"$B/deepin.txt" || die "can't record deepin's deployments"
+    say "deepin: $(grep -c '^status ' "$B/deepin.txt") deployments, booted $(sed -n 's/^booted //p' "$B/deepin.txt"), the default; $(grep -c '^boot ' "$B/deepin.txt") kernel files on /boot; LUKS2 tokens: $(sed -n 's/^luks \([^ ]*\) token [0-9]* /\1 /p' "$B/deepin.txt" | paste -sd ' ' -)"
+    grep '^links ' "$B/deepin.txt" | tee -a "$LOG"
+fi
 # Raw partitions, after the manifest (which doesn't see them), into the tree.
 if [[ $raw -gt 0 ]]; then
     step "the raw partitions, staged on the drive"
@@ -919,6 +1006,12 @@ if is_sysupdate; then
     cmp -s "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" ||
         die "a slot's label, a UKI or a boot entry variable moved during the backup, or sysupdate ran: $(diff "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
     say "sysupdate image: the slots' labels, the UKIs and the boot entry variables didn't move during the backup"
+fi
+if is_deepin; then
+    deepin_moved >"$RUN/baseline/deepin-after.txt" 2>&1
+    cmp -s "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" ||
+        die "a deployment, a kernel or grub.cfg moved during the backup, or a package job ran: $(diff "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "deepin: the deployments, grub.cfg and the kernels on /boot didn't move during the backup"
 fi
 
 step "checking the backup (reading all of its data)"

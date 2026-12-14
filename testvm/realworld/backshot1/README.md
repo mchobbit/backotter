@@ -1827,6 +1827,69 @@ Linux later).  Built 2026-12-09 (GN10):
   as vm-run's options give them; the recovery key from the guest's
   `recovery-key`.
 
+## deepin 25: its immutable system
+
+docs/design/deepin.md.  `/run/ostree-booted` is there, but it is no ostree
+system as Bazzite is (`is_deepin` in bs1-common, tested first): `/` (Roota)
+and `/persistent` (_dde_data) are plain ext4, and `/usr`, `/etc` and `/opt`
+are overlays of layers in the two.  The tree is `/`, `/persistent`, `/boot`
+and `/boot/efi`, never the overlays.  Not yet run, in QEMU or on a testbed.
+
+- **Deepin's cleanup job first.**  `deepin-immutable-cleanup.timer` fires 5
+  min after the kernel starts (the time at the passphrase prompt counts),
+  clears a merge's leftovers away and can make a new deployment.  The
+  preflight, phase 1 and verify each wait for it to end (`deepin_settle`, 25
+  min at most), so start none of them in a hurry.  Deepin masks it itself in
+  the boot that makes the first backup deployment, the first after the
+  install: they stop there and ask for a reboot.
+- **Then held for the boot** (`--runtime`, phase 1 and verify): that job,
+  lastore's daemon, jobs and transient timers, apt's and the app store's
+  timers and dpkg's database backup.
+- **Preflight refuses** (`bs1-deepin preflight`, in phase 1 too): the
+  immutable mode off or the writable mode on; a merge, a clean-up or a
+  rollback's `/var` that waits for a reboot; a new deployment not booted yet,
+  or the rollback entry booted; deepin-immutable-ctl, apt, dpkg or a lastore
+  job at work; a deployment that lacks its base, checkout or a layer; a
+  kernel or initrd grub.cfg names that isn't there; a dump without
+  `boot.deepin` or a LUKS2 header.
+- **The LUKS2 header is kept** (`dump --keep-luks-header all
+  --luks-header-dir RUN`): the volume key, the key slot and deepin's
+  `usec-full-crypt` token come back.  It holds the source's key slots, as
+  the run directory's `repo-password` opens its backup: the drive stays with
+  the testbeds.
+- **The baseline gains** `deepin.txt` (`bs1-deepin record`: the deployments,
+  their bases and layers, each kernel and initrd of both GRUB entries,
+  grub.cfg, the UUIDs, key slots and tokens with no salt or digest, hard
+  links) and `deepin-fsck.txt` (`ostree fsck` of `/ostree/repo`,
+  `/persistent/ostree/repo` and `/boot/immutable/repo`, about 70 s; phase 1
+  stops if one fails).  It fails if a deployment, a kernel or grub.cfg moved
+  during the backup.
+- **lastore's apt token** (`/etc/apt/apt.conf.d/99lastore-token.conf`) is in
+  no record: the manifest lists the file with neither hash nor size, and
+  nothing here reads it.  The backup itself has it, as it has all of /etc.
+- **bs1-verify** compares the files with bs1-manifest's deepin rules (the
+  default deployment's layers as /etc, /usr and /opt; everything else, the
+  rollback deployment, the checkouts, /boot but grubenv and the ESP among
+  it, with no exception; link counts under the three repositories and the
+  layers), the record (`bs1-deepin compare`), the three repositories, and
+  this boot (`bs1-deepin boot-check`).
+- **The rollback entry**, last, at the console: in GRUB pick "Rollback to
+  Deepin 25 Community (DATE)", type the passphrase, then `backshot1
+  check-boot NAME`: the checkout, base, kernel and initrd that boot used
+  are the baseline's.  That boot writes the rollback deployment's own /var
+  layer, so run `verify` before it, not after.
+- **Attended by default**: someone types the passphrase at each boot, so
+  `cycle` refuses it; drive the steps one at a time.  deepin's own keyscript
+  (`usec-askpass`) reads no key file.  bs1-luks has the automatic way
+  (family D: bs1-unlock-key as the keyscript, the initrd remade by deepin's
+  `update-initramfs` wrapper), off until a QEMU run has shown that deepin
+  boots with it.  This turns it on, and a reboot after it uses it:
+
+      sudo BS1_DEEPIN_UNLOCK=yes sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+
+  `bs1-adopt --luks-off` puts deepin's keyscript back.  The rollback entry
+  has an initrd of its own, which keeps asking.
+
 ## Raw volumes: Nobara's nobara_reserve
 
 Nobara 44's installer makes `nobara_reserve`, a read-only LV with no file
@@ -2243,7 +2306,7 @@ How depends on what opens the volume:
 | R | dracut without systemd under OpenRC or runit (Gentoo `gentoo-luks`, Void), GRUB's menu from `/etc/default/grub` (not BLS) | a block at the end of `/etc/default/grub` adds `rd.luks.key=/backshot1/keys/disk-passphrase:LABEL=mybig512 rd.luks.key.tout=30` to `GRUB_CMDLINE_LINUX`; dracut's crypt module probes the drive for the key and tries it before it asks.  BackShot1's dracut module (`99backshot1`, `add_dracutmodules`) adds a pre-mount hook, `bs1-unlock-key --dracut-done`, that marks each volume in `/run/backshot1-unlock` (`drive` when dracut found the key on the drive and it opens the volume).  The images are remade and checked, then `grub-mkconfig`, and every `linux` line of the menu must carry the key.  A volume OpenRC's `dmcrypt` opens later with a key file of its own on `/` is own; any other late one is attended.  New with docs/design/gentoo-finish.md's GF6b: tested by `test_bs1_luks.py` only, its `bs1-qemu.py` rehearsal on `gentoo-luks` waits for that guest's build |
 | Z | ZFSBootMenu with ZFS native encryption (passphrase) and no LUKS: `void-zbm-enc`, the ZFSBootMenu guide's install | ZFSBootMenu hooks on the ESP in `EFI/ZBM/backshot1/` (a `load-key.d` hook made from `bs1-unlock-key --zfs`, and a `boot-sel.d` hook), named by `zbm.hookroot=UUID=ESP//EFI/ZBM/backshot1 zbm.wait_for=UUID=ESP` added to `EFI/ZBM/VMLINUZ.EFI`'s embedded command line (below) |
 | G | Guix System: GRUB opens /boot's and the store's LUKS1 volume, then the initrd opens it again (`guix15-luks`, Guix's installer's encrypted layout) | `/etc/backshot1/luks.scm`, applied by adopt's `system.scm` while it exists: a boot loader inheriting `grub-efi-bootloader` that writes `EFI/Guix/grubx64.efi` again with BackShot1's script (`cryptomount -k` with the drive's key, else the prompt), `extra-initrd` with the key in a cpio and each volume's `#:key-file`; then `guix system reconfigure` (below) |
-| A | non-systemd dracut under systemd, or without GRUB's `/etc/default/grub` (family R's), Alpine's mkinitfs, ostree; ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
+| A | non-systemd dracut under systemd, or without GRUB's `/etc/default/grub` (family R's), Alpine's mkinitfs, ostree, deepin unless switched on ("deepin 25" above); ZFS native encryption not booted by ZFSBootMenu (no record is written for it); GRUB reading /boot from LUKS, whatever the initramfs is, but on Guix System (G; below) | nothing: the run is attended |
 
 A volume that already opens with no one typing (a key file of its own in the
 initramfs, TPM2, FIDO2; on B an `rd.luks.key=` of its own in another

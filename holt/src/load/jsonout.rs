@@ -293,10 +293,14 @@ pub fn header(format: &str) -> Obj {
 }
 
 /// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and password= items' values as text plans are.
+/// recovery keys and password= items' values as text plans are, and of
+/// every repository URL's password (`plan::text_repo_redacted`; each
+/// event's own text and tail are redacted before their cut already, so
+/// this is a last net, ext-audit 006).
 pub fn line(v: &Value) -> String {
-    crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&v.compact())).into_owned()
-        + "\n"
+    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
+    let c = super::plan::text_repo_redacted(&c);
+    crate::redact::scrub_passwords(&c).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
@@ -1510,6 +1514,20 @@ mod tests {
 
     fn s(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
+    }
+
+    /// Every --json line is redacted once more: a repository URL's password
+    /// as `REDACTED` wherever it is in the document, the line still JSON.
+    #[test]
+    fn a_line_holds_no_url_password() {
+        let v = Obj::new()
+            .set("text", "x rest:https://u:s3cret@h/r y")
+            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
+            .build();
+        let l = line(&v);
+        assert!(!l.contains("s3cret"), "{l}");
+        let back = crate::json::parse(l.trim_end()).unwrap();
+        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
     }
 
     #[test]

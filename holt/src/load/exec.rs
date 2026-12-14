@@ -6872,4 +6872,104 @@ mod tests {
         }
         assert!(wrong.is_empty(), "nothing was restored: {wrong:#?}");
     }
+
+    /// Audit mut-1, the multi-disk way in: nothing changed on the target of
+    /// vda, the source's own disk, but the other target is blank.  The
+    /// partition stage runs for the blank one and takes every mapped disk:
+    /// the first is wiped too, and no --erase names it (layload.md,
+    /// "Safety" 2).
+    #[test]
+    fn an_own_disk_is_not_wiped_without_erase_for_another_disks_sake() {
+        use crate::load::layout::sample;
+        let two = sample::bios_mbr().replacen(
+            r#""disks": ["#,
+            r#""disks": [{"name": "vdy", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null,
+              "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "77aa77aa"},
+              "partitions": [{"name": "vdy1", "number": 1, "start_lba": 2048, "sectors": 100000, "type": "0x83", "bootable": false,
+                "content": {"type": "swap", "usage": "other", "uuid": "77777777-0000-4000-8000-000000000007", "label": null, "page_size": 4096}}],
+              "content": null},"#,
+            1,
+        );
+        let t = rescue(
+            "load-exec-own-disk-and-blank",
+            &own_mbr(&[
+                (0, 2048, 1_953_792),
+                (1, 1_955_840, 3_905_536),
+                (2, 5_861_376, 27_693_056),
+            ]),
+        );
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "2097152\n");
+        let s = Sys::new(
+            t.root(),
+            Box::new(crate::sys::FakeRunner::default()),
+            true,
+        );
+        let l = Layout::from_json(crate::json::parse(&two).unwrap()).unwrap();
+        let o = opts_of(&[
+            "--map",
+            "vda=vdb",
+            "--map",
+            "vdy=vdc",
+            "--through",
+            "partition",
+            "--commit",
+        ]);
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
+        assert!(
+            !ran.borrow().iter().any(|c| c == "wipefs --all /dev/vdb"),
+            "no --erase, yet (exit {code}) /dev/vdb was wiped:\n{out}{err}"
+        );
+    }
+
+    /// Audit lead-1: the restore stage's copy succeeds and a shared
+    /// snapshot's step fails.  A `--through` run again must not call the
+    /// stage done for the tree's /etc/fstab and leave the snapshot out for
+    /// good.
+    #[test]
+    fn through_runs_restore_again_after_a_shared_snapshot_failed() {
+        let (t, s, l) = restored("load-exec-snapshot-failed", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let with_snapshot = l.replace(
+            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
+            r#""subvolumes": [{"id": 256, "uuid": "u256", "parent_uuid": null, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": null},
+                {"id": 257, "uuid": "u257", "parent_uuid": "u256", "top_level": 5, "path": "<FS_TREE>/@rootfs/snap1", "readonly": true, "properties": null}],"#,
+        );
+        assert_ne!(with_snapshot, l);
+        let lay = Layout::from_json(crate::json::parse(&with_snapshot).unwrap()).unwrap();
+        let go = |how: &str, fail: bool| {
+            let o = opts_of(&[
+                "--map",
+                "vda=vdb",
+                "--repo",
+                "/srv/r",
+                "--password-file",
+                "/k/pw",
+                how,
+                "restore",
+                "--commit",
+            ]);
+            let snapshots = Cell::new(0);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if c.shell().contains("btrfs subvolume snapshot") {
+                    snapshots.set(snapshots.get() + 1);
+                    if fail {
+                        return Err("no space left".to_string());
+                    }
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Restore], &step);
+            (code, snapshots.get(), out + &err)
+        };
+        let (code, snapshots, text) = go("--only", true);
+        assert_eq!((code, snapshots), (EXIT_FAILED, 1), "{text}");
+        let (code, snapshots, text) = go("--through", false);
+        assert_eq!((code, snapshots), (EXIT_OK, 1), "{text}");
+    }
 }

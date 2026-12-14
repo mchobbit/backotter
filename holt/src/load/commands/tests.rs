@@ -10778,3 +10778,34 @@ fn md_create_leaves_no_member_out_unsaid() {
         "left out of the array, unsaid: {left_out:?}: {create:?}"
     );
 }
+
+/// Audit mut-2: the members go to mkfs.btrfs in devid order whatever their
+/// node names are.  Here devid 1 is vda4 and devid 2 vda3, as after a
+/// `btrfs replace` or `device add` (the probe writes `content.device.devid`,
+/// never a top-level `devid`).
+#[test]
+fn btrfs_devids_that_do_not_follow_the_node_names_are_kept() {
+    let j = two_device_btrfs()
+        .replace(r#""device": {"devid": 1}"#, r#""device": {"devid": 9}"#)
+        .replace(r#""device": {"devid": 2}"#, r#""device": {"devid": 1}"#)
+        .replace(r#""device": {"devid": 9}"#, r#""device": {"devid": 2}"#);
+    let f = text(built_from(&j, &[]).stage(Stage::Format));
+    let mkfs = f.lines().find(|l| l.starts_with("mkfs.btrfs ")).unwrap();
+    assert!(mkfs.ends_with(" /dev/vdb4 /dev/vdb3"), "{mkfs}");
+}
+
+/// Audit mut-3: devids 1 and 3 (2 was removed).  mkfs.btrfs numbers 1 and
+/// 2, so load has to make the second 3, or say that the number changes.
+#[test]
+fn a_gap_in_btrfs_devids_is_made_or_said() {
+    let j = two_device_btrfs().replace(r#""device": {"devid": 2}"#, r#""device": {"devid": 3}"#);
+    let b = built_from(&j, &[]);
+    let f = text(b.stage(Stage::Format));
+    assert!(
+        f.contains("btrfs replace ")
+            || f.contains("btrfs device remove ")
+            || b.notes.iter().chain(&b.problems).any(|n| n.contains("devid")),
+        "devid 3 is made as 2 without a word: {:?}\n{f}",
+        b.notes
+    );
+}

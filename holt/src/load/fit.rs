@@ -6877,4 +6877,91 @@ mod tests {
         have.push((2, total + 30 * G, G));
         assert_eq!(wrote(&v, &t, &have), None);
     }
+
+    /// Audit mut-4: thin volumes and their pool hold no extents of their
+    /// own.  A volume group with them that shrinks by less than its free
+    /// extents resizes no volume, so nothing on a thin one is refitted or
+    /// refused.  The pool has its `-pool` device-mapper layer, as an active
+    /// one does.
+    #[test]
+    fn a_shrinking_group_leaves_thin_volumes_alone() {
+        let g = vg(
+            "vda1",
+            20 * G * 512,
+            5119,
+            &[("pool_tdata", 4000, vec![0]), ("pool_tmeta", 16, vec![4000])],
+        );
+        let thin = format!(
+            r#", {{"name": "pool", "id": "bkoLVM-0000-0000-0000-0000-0000-000009", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 4000, "type": "thin-pool", "pool": "pool_tdata", "metadata": "pool_tmeta"}}], "data_used_bytes": 0}},
+                {{"name": "root", "id": "bkoLVM-0000-0000-0000-0000-0000-00000a", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                 "segments": [{{"start_extent": 0, "extent_count": 2000, "type": "thin", "thin_pool": "pool"}}]}}]}}"#,
+            4000 * EXT,
+            2000 * EXT
+        );
+        let vgj = format!("{}{thin}", g.strip_suffix("]}").unwrap());
+        let bytes = 2000 * EXT;
+        let mut wrong = Vec::new();
+        for (what, content) in [
+            ("ext4", ext4(bytes / 4096, Some(bytes / 8192))),
+            ("btrfs", btrfs(bytes)),
+        ] {
+            let v = D::gpt(LVM_TOTAL)
+                .part(1, 2048, 20 * G, &pv(), "")
+                .vg(vgj.clone())
+                .dm(lv_dm("dm-0", "root", "vda1", bytes, &content))
+                .dm(lv_dm("dm-1", "pool", "vda1", 4000 * EXT, "null"))
+                .mount_on("dm-0", "/", bytes, GIB)
+                .build();
+            let f = fit(&v, &one_target((LVM_TOTAL - G) * 512), 50);
+            if !f.problems.is_empty() {
+                let p: Vec<String> = f.problems.iter().map(|p| p.text.clone()).collect();
+                wrong.push(format!("{what}: refused: {p:?}"));
+            } else if let Some(x) = f.disks[0].stays.as_deref().filter(|x| x.contains("0 B")) {
+                wrong.push(format!("{what}: {x}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Audit mut-5: an XFS shrunk to within a stub of one allocation group
+    /// is left with that group alone, and mkfs.xfs refuses it ("Filesystem
+    /// must have at least 2 superblocks for redundancy!", 6.13.0, -N) once
+    /// the partition stage has wiped the disk, unless it runs under the
+    /// test variables, which load adds only for a small filesystem or log.
+    #[test]
+    fn a_shrunk_xfs_is_one_mkfs_xfs_makes() {
+        let ag = 4 * GIB / 4096;
+        let root = 16 * G;
+        let total = 2048 + root + 34;
+        let content = xfs(4 * ag, ag).replace(r#""log_blocks": 2560"#, r#""log_blocks": 16384"#);
+        let v = D::gpt(total)
+            .part(1, 2048, root, &content, "")
+            .mount("vda1", 16 * GIB, GIB)
+            .build();
+        // The whole disk loses all but one group and 8 MiB of the next.
+        let left = 4 * G + 8 * M;
+        let f = fit_by(&v, (total - (root - left)) * 512, By::Pct(90));
+        let Some(out) = f.v else {
+            return; // refused before anything is written
+        };
+        let c = out
+            .at(&["storage", "disks", "0", "partitions", "0", "content"])
+            .unwrap();
+        let cmd = crate::load::commands::mkfs_xfs("/dev/vdb1", c, None);
+        if cmd[0] == "env" {
+            return;
+        }
+        let data = cmd.iter().position(|a| a == "-d").map(|i| cmd[i + 1].clone());
+        let data = data.expect("-d");
+        let n = |k: &str| {
+            data.split(',')
+                .find_map(|x| x.strip_prefix(k))
+                .map(|x| x.parse::<u64>().unwrap())
+        };
+        let groups = n("agcount=").unwrap_or_else(|| {
+            n("size=").unwrap().div_ceil(n("agsize=").unwrap())
+        });
+        assert!(groups >= 2, "one allocation group: {}", cmd.join(" "));
+    }
 }

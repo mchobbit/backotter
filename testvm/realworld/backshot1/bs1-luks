@@ -119,6 +119,9 @@
 #      leaves the top level unmounted, and two units for one root besides
 #      (read in the image, 202611240254); it is kept for a test only.
 #      unlock_how U fails a boot that ran two (below, "Family U").
+#      kdelinux-bootstrap.sh --unlock-from leaves a one-off addon with the
+#      same command line for the first boot, LK_U_FIRST_REL: adopt removes
+#      it once its own addon is there (lk_u_first_off).
 #   A  attended: anything else (non-systemd dracut under systemd or without
 #      GRUB's /etc/default/grub, mkinitfs, ostree), and
 #      any install but Guix whose GRUB reads /boot from a LUKS volume (it
@@ -229,6 +232,8 @@ LK_GB_UUIDS=
 # (name: the mapping root, as gpt-auto names it; above).
 LK_U_ESP=/boot
 LK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi
+# kdelinux-bootstrap.sh --unlock-from's one-off addon (its FIRST_REL).
+LK_U_FIRST_REL=loader/addons/bs1-firstboot.addon.efi
 LK_U_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
 LK_SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 LK_U_FORM=${BS1_LUKS_U_FORM:-name}
@@ -2014,6 +2019,19 @@ lk_u_addon() {
     lk_say "wrote $f: $args"
 }
 
+# lk_u_first_off: the first boot's one-off addon (LK_U_FIRST_REL), if there,
+# removed from the ESP; False if it can't be.  It is the bootstrap's, not
+# adopt's: in neither LUKS_MADE nor LUKS_ORIG, so --luks-off never puts it
+# back (it would still unlock from the drive).
+lk_u_first_off() {
+    local f=$LK_U_ESP/$LK_U_FIRST_REL
+    [[ -e $f ]] || return 0
+    rm -f "$f" || { lk_err "couldn't remove $f, the bootstrap's one-off addon"; return 1; }
+    sync
+    LK_CHANGED=$((LK_CHANGED + 1))
+    lk_say "removed $f (the bootstrap's one-off addon for the first boot)"
+}
+
 # lk_is_root_dev NAME: whether / is on the mapping NAME (findmnt's source,
 # with -v, as a btrfs subvolume's has [/@system] else, and the mapping,
 # both resolved: the initrd may have mounted it by a symlink).
@@ -2033,8 +2051,12 @@ lk_is_root_dev() {
 # earlier U leaves its addon in place: --luks-off first.  The record keeps
 # the ESP and the addon (esp=, image=) and the form; its volumes name the
 # root both ways (root, and luks-UUID, the uuid form's unit's mapping), as
-# either unit may open it.  The /etc the record is in is the booted
-# version's own layer (README.md, "KDE Linux").
+# either unit may open it.  The bootstrap's one-off addon goes with family U
+# (only after U's own is on the ESP: a run cut short between them leaves both,
+# the same arguments twice, and the next run removes it) and with own (its
+# key would open the root in the token's place); family A leaves it, as
+# without it the next boot would ask, and says so.  The /etc the record is
+# in is the booted version's own layer (README.md, "KDE Linux").
 lk_kdelinux() {
     local vols=$1 fstype=$2 dev uuid name family=U reason='' args='' vol_list=() own_list=() unhandled=() ruuid=''
     case $LK_U_FORM in uuid | name) ;; *) lk_err "BS1_LUKS_U_FORM=$LK_U_FORM: uuid or name"; return 1 ;; esac
@@ -2075,6 +2097,10 @@ lk_kdelinux() {
         lk_say "  (the initrd's block and filesystems hooks, with no autodetect, should carry USB storage and $fstype: the rehearsal checks it)"
         mkdir -p "$LUKS_DIR" || return 1
         lk_u_addon "$args" || return 1
+    fi
+    if [[ $family != A ]]; then lk_u_first_off || return 1
+    elif [[ -e $LK_U_ESP/$LK_U_FIRST_REL ]]; then
+        lk_say "kept $LK_U_ESP/$LK_U_FIRST_REL, the bootstrap's one-off addon: with the drive plugged in it still opens the root (if Secure Boot is off), and without it every boot asks; bs1-adopt again removes it once family U can, bs1-adopt --luks-off at once"
     fi
     lk_say "$family: $reason${own_list:+ (own: ${own_list[*]})}"
     mkdir -p "$LUKS_DIR" || return 1
@@ -3818,6 +3844,9 @@ luks_off() {
             return 1
         fi
     fi
+    # The bootstrap's one-off addon too, recorded nowhere (so also before any
+    # adopt, or after family A): off means the next boot asks.
+    lk_u_first_off || return 1
     if [[ -n $zhooks ]]; then
         zesp=$(lk_rec_field esp)
         if ! lk_zbm_esp_ok "$zhooks" "$zesp"; then

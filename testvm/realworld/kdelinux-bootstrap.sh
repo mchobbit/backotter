@@ -8,7 +8,7 @@
 # by systemd-sysupdate on the installed system, as a real update does
 # (testvm/kdelinux/steps.sh, below).  As root, on the stick, over SSH:
 #
-#   kdelinux-bootstrap.sh [--luks] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME
+#   kdelinux-bootstrap.sh [--luks [--unlock-from LABEL]] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME
 #
 #   SERIAL     the one disk to ERASE, by serial number (lsblk -dno SERIAL;
 #              the A100's Samsung PM9C1a: S7XMNF0Y787118).  Refused: no disk
@@ -35,12 +35,28 @@
 #              password stays locked), ssh_host_ed25519_key{,.pub} (the fixed
 #              host key) and, with --luks, disk-passphrase (printf '%s', no
 #              final newline, printable ASCII: it is typed at Plymouth's
-#              prompt until bs1-adopt's family U unlocks from the drive)
+#              prompt until bs1-adopt's family U unlocks from the drive, or
+#              never, with --unlock-from)
 #   HOSTNAME   the installed system's host name (BackShot1's: a100)
 #   --luks     the installer's "Encrypt system": the root partition LUKS2
 #              (install.sh's parameters), its passphrase KEYS_DIR/
 #              disk-passphrase's bytes, given to cryptsetup as a key file:
 #              never printed, logged, copied or on a command line
+#   --unlock-from LABEL  (with --luks) V1's first boot opens the root with
+#              the key file /backshot1/keys/disk-passphrase on the drive with
+#              that file system label (the A100's: bs1-a100), which must stay
+#              plugged in: nothing is typed.  Refused before anything is
+#              erased: a label with other characters than A-Za-z0-9._- , one
+#              no device or more than one has, a device that isn't a disk's
+#              partition (or a whole disk), or is on the disk to erase, no key
+#              file there or one that isn't KEYS_DIR/disk-passphrase's bytes.
+#              After install.sh, a one-off global UKI addon on the ESP,
+#              loader/addons/bs1-firstboot.addon.efi, built with the image's
+#              own ukify, has family U's command line (bs1-luks, lk_u_args'
+#              name form; no secret in it: a path and a label); bs1-adopt
+#              removes it once its own addon is there.  Without the drive,
+#              Plymouth asks after 30 s.  Without the option no addon, and the
+#              first boot asks
 #   --image FILE  V1's erofs from FILE (a file or a read-only disk: the
 #              rehearsal's), SET_DIR then for the sums only; it must be V1
 #   --serial-console  a global UKI addon, loader/addons/bko-console.addon.efi,
@@ -66,16 +82,18 @@
 # SecureBoot EFI variable, refused if on.  The stick boots either way.
 #
 # After it, on the A100 (K11; docs/design/kde-linux.md, "The A100
-# runbook", has the commands).  The passphrase is typed once, at V1's first
-# boot (Plymouth, on the A100's keyboard, issue #303): BackShot1's adopt
-# comes right after it, and every later boot opens from the drive (family
-# U).  STEPS is steps.sh (beside this script on the drive, or
-# testvm/kdelinux/steps.sh), run over SSH as root with the BackShot1 key
-# (ssh root@a100 bash -s -- STEP ARGS <STEPS), or from the drive mounted on
-# the installed system:
+# runbook", has the commands).  With --unlock-from nothing is typed (not
+# yet run on real hardware, 2026-12-14).  Without it the passphrase is
+# typed once, at V1's first boot (Plymouth, on the A100's keyboard, US
+# layout, within about 2 minutes, issue #303: it failed twice on the A100).
+# BackShot1's adopt comes right after that boot, and every later one opens
+# from the drive (family U).  STEPS is steps.sh
+# (beside this script on the drive, or testvm/kdelinux/steps.sh), run over
+# SSH as root with the BackShot1 key (ssh root@a100 bash -s -- STEP ARGS
+# <STEPS), or from the drive mounted on the installed system:
 #   1. reboot into the disk (its NVRAM entry): V1's first boot, counted,
-#      the passphrase typed; it blesses itself once the display manager is
-#      up (~10 s)
+#      opened from the drive (or the passphrase typed); it blesses itself
+#      once the display manager is up (~10 s)
 #   2. STEPS first-boot --keep-target --by kdelinux-bootstrap V1 (the
 #      graphical target stays the default; with --password-hash HASH,
 #      tester's password), STEPS user-files V1, STEPS transfers
@@ -98,6 +116,14 @@ SECUREBOOT=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e09803
 LOG=/var/log/bko-kdelinux-bootstrap.log
 PROC=/proc     # (the tests' fake one)
 CHECK_MAP=bko-kdl-check
+RUN=/run       # (and its work directories for --unlock-from)
+# --unlock-from: the key file's path on the drive (BackShot1's, bs1-luks's
+# LK_PATH there), the one-off addon on the ESP (bs1-luks's LK_U_FIRST_REL,
+# which bs1-adopt removes) and the image's addon stub.
+DRIVE_KEY=/backshot1/keys/disk-passphrase
+FIRST_REL=loader/addons/bs1-firstboot.addon.efi
+ADDON_STUB=/usr/lib/systemd/boot/efi/addonx64.efi.stub
+UNLOCK=""
 
 die() { echo "kdelinux-bootstrap: $*" >&2; exit 1; }
 step() { echo "== $(date +%T) $*"; }
@@ -222,6 +248,105 @@ check_key() {
     [[ $(LC_ALL=C tr -d ' -~' <"$1" | wc -c | tr -d ' ') == 0 ]] || die "$1 has a character that isn't printable ASCII: Plymouth's prompt couldn't take it typed"
 }
 
+# check_label LABEL: a file system label the kernel's command line and
+# systemd take as it is (bs1-luks's lk_drive wants the same).
+check_label() {
+    [[ $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]] || die "--unlock-from \"$1\": a file system label of A-Z a-z 0-9 . _ - only"
+}
+
+# drive_by_label LABEL: the one device whose file system has LABEL, printed;
+# dies (its caller must check) if none or several have it, or blkid can't
+# tell.  Every device probed now, not blkid's cache.
+drive_by_label() {
+    local out rc=0 devs=()
+    out=$(blkid -c /dev/null -t "LABEL=$1" -o device) || rc=$?
+    [[ $rc -eq 0 || $rc -eq 2 ]] || die "blkid can't tell which device has the label $1 (exit $rc)"
+    [[ -n $out ]] || die "--unlock-from $1: no device has that file system label"
+    mapfile -t devs <<<"$out"
+    [[ ${#devs[@]} -eq 1 ]] || die "--unlock-from $1: ${#devs[@]} devices have that label (${devs[*]}): which one the first boot would take is ambiguous"
+    echo "${devs[0]}"
+}
+
+# check_drive DISK: UNLOCK's drive can open the volume the install will make
+# on DISK: one device, a partition or a disk (the initrd opens no LUKS or LVM
+# of the drive's), not on DISK, and its DRIVE_KEY has KEY's bytes.  Read-only;
+# dies before anything is erased.
+check_drive() {
+    local dev real type tree t mnt dir="" f why=""
+    dev=$(drive_by_label "$UNLOCK") || exit 1
+    real=$(readlink -f "$dev") || die "no $dev"
+    tree=$(disk_tree "$1") || exit 1
+    while read -r t _; do
+        [[ $(readlink -f "$t") != "$real" ]] || die "--unlock-from $UNLOCK: $dev is on $1, the disk to erase"
+    done <<<"$tree"
+    type=$(lsblk -dno TYPE "$dev") || die "lsblk can't tell what $dev is (lsblk -dno TYPE $dev failed)"
+    type=$(tr -d '[:space:]' <<<"$type")
+    [[ $type == part || $type == disk ]] || die "--unlock-from $UNLOCK: $dev is a ${type:-device of no type}, not a partition or a disk: the first boot's initrd couldn't read it"
+    # Where it is mounted already (KEYS_DIR's drive, usually), else here.
+    mnt=$({ findmnt -nro TARGET,FSROOT -S "$dev" || true; } | awk '$2 == "/" { print $1; exit }')
+    mnt=$(printf '%b' "$mnt")       # (-r writes a blank as \x20)
+    if [[ -z $mnt ]]; then
+        dir=$(mktemp -d "$RUN/bko-kdl-drive.XXXXXX")
+        mount -o ro "$dev" "$dir" || { rmdir "$dir"; die "--unlock-from $UNLOCK: can't mount $dev"; }
+        mnt=$dir
+    fi
+    f=${mnt%/}$DRIVE_KEY
+    if [[ -L $f || ! -f $f || ! -s $f ]]; then why="no key file $DRIVE_KEY on $dev"
+    elif ! cmp -s "$KEY" "$f"; then why="$DRIVE_KEY on $dev isn't $KEY, which the volume is made with: it wouldn't open it"
+    fi
+    [[ -z $dir ]] || { umount "$dir" && rmdir "$dir"; } || die "can't unmount $dev from $dir"
+    [[ -z $why ]] || die "--unlock-from $UNLOCK: $why"
+    echo "the first boot will open the root with $DRIVE_KEY on LABEL=$UNLOCK ($dev)"
+}
+
+# first_args UUID: the one-off addon's command line for the root's LUKS UUID:
+# what bs1-luks's lk_u_args gives in its name form.
+first_args() {
+    echo "root=/dev/mapper/root rd.luks.name=$1=root rd.luks.key=$1=$DRIVE_KEY:LABEL=$UNLOCK rd.luks.options=$1=keyfile-timeout=30s"
+}
+
+# first_addon DISK IMAGE: the one-off addon on DISK's new ESP, built by the
+# ukify of IMAGE (V1's erofs, whose bytes install.sh has just checked) in a
+# throwaway root of its /usr: the rescue stick has no ukify.
+first_addon() {
+    local esp rootp u args d l out
+    esp=$(part "$1" 1) rootp=$(part "$1" 2)
+    u=$(cryptsetup luksUUID "$rootp") || die "cryptsetup can't read $rootp's UUID"
+    [[ $u =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || die "$rootp has no LUKS UUID (\"$u\")"
+    args=$(first_args "$u")
+    first_dir=$(mktemp -d "$RUN/bko-kdl-first.XXXXXX")
+    d=$first_dir
+    mkdir "$d/usr" "$d/proc" "$d/tmp" "$d/dev" "$d/esp"
+    for l in bin sbin lib lib64; do ln -s "usr/$l" "$d/$l"; done
+    mount -t erofs -o ro "$2" "$d/usr"
+    mount -t tmpfs tmpfs "$d/tmp"
+    mount -t proc proc "$d/proc"
+    mount --bind /dev "$d/dev"
+    chroot "$d" /usr/bin/ukify build --stub "$ADDON_STUB" --cmdline "$args" --output /tmp/addon.efi 2>&1 | sed 's/^/  ukify: /' ||
+        die "ukify couldn't build the first boot's addon"
+    grep -qaF -- "$args" "$d/tmp/addon.efi" || die "the addon ukify built hasn't the command line"
+    mount -t vfat "$esp" "$d/esp"
+    out=$d/esp/$FIRST_REL
+    mkdir -p "${out%/*}"
+    cp "$d/tmp/addon.efi" "$out"
+    sync
+    first_cleanup
+    [[ ! -e $d ]] || die "couldn't unmount and remove $d"
+    echo "wrote $FIRST_REL on $esp: $args"
+}
+
+# first_cleanup: first_addon's root unmounted and removed, by name: nothing
+# here is ever removed recursively (/dev is bound in it).
+first_dir=""
+first_cleanup() {
+    local d=$first_dir m
+    [[ -n $d ]] || return 0
+    for m in esp dev proc tmp usr; do umount "$d/$m" 2>/dev/null || true; done
+    rm -f "$d/bin" "$d/sbin" "$d/lib" "$d/lib64"
+    rmdir "$d/esp" "$d/dev" "$d/proc" "$d/tmp" "$d/usr" "$d" 2>/dev/null || true
+    first_dir=""
+}
+
 # secure_boot: is Secure Boot on (the variable's data byte is 1)?
 secure_boot() {
     [[ -r $SECUREBOOT ]] && [[ $(od -An -tu1 -j4 -N1 "$SECUREBOOT" 2>/dev/null | tr -d ' \n') == 1 ]]
@@ -271,6 +396,7 @@ check_cleanup() {
     fi
     [[ -z $chk_mapped ]] || cryptsetup close "$CHECK_MAP" 2>/dev/null || true
     chk_dir="" chk_mapped=""
+    first_cleanup
 }
 
 # image_version FILE: the IMAGE_VERSION of the erofs FILE (mounted
@@ -317,8 +443,12 @@ check_installed() {
     else
         [[ ! -e $e/loader/addons/bko-console.addon.efi ]] || die "a console addon, without --serial-console"
     fi
+    if [[ -n $UNLOCK ]]; then
+        f=$(first_args "$(cryptsetup luksUUID "$rootp")")
+        grep -qaF -- "$f" "$e/$FIRST_REL" || die "$FIRST_REL isn't there, or hasn't the command line that opens $rootp from LABEL=$UNLOCK"
+    fi
     echo "checked: the top level has kde-linux_$V1.erofs ($(stat -c %s "$t/kde-linux_$V1.erofs") bytes), the ESP $u;" \
-        "host name $HOST, the fixed host key, root's authorized_keys, plasma-setup-done${CONSOLE:+, the console addon}"
+        "host name $HOST, the fixed host key, root's authorized_keys, plasma-setup-done${CONSOLE:+, the console addon}${UNLOCK:+, the first-boot addon}"
     ls -la "$e/EFI/Linux" "$e/loader"
     check_cleanup
 }
@@ -350,17 +480,20 @@ boot_entry() {
 }
 
 main() {
-    LUKS=no IMAGE="" CONSOLE=""
+    LUKS=no IMAGE="" CONSOLE="" UNLOCK=""
     while [[ $# -gt 0 ]]; do
         case $1 in
             --luks) LUKS=yes; shift ;;
+            --unlock-from) [[ $# -ge 2 ]] || die "--unlock-from needs the drive's file system label"
+                check_label "$2"; UNLOCK=$2; shift 2 ;;
             --image) IMAGE=$2; shift 2 ;;
             --serial-console) CONSOLE=serial; shift ;;
             -*) die "unknown option $1" ;;
             *) break ;;
         esac
     done
-    [[ $# -eq 4 ]] || die "usage: kdelinux-bootstrap.sh [--luks] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME"
+    [[ $# -eq 4 ]] || die "usage: kdelinux-bootstrap.sh [--luks [--unlock-from LABEL]] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME"
+    [[ -z $UNLOCK || $LUKS == yes ]] || die "--unlock-from goes with --luks: there is no passphrase without it"
     SERIAL=$1 SET=$2 KEYS=$3 HOST=$4
     [[ $EUID -eq 0 ]] || die "run it as root"
     [[ -d /sys/firmware/efi/efivars ]] || die "this system wasn't booted by UEFI (KDE Linux is UEFI only)"
@@ -380,7 +513,11 @@ main() {
     [[ -f $img || -b $img ]] || die "no $img"
     v=$(image_version "$img")
     [[ $v == "$V1" ]] || die "$img holds ${v:-no KDE Linux erofs}, not $V1"
+    if [[ -n $UNLOCK ]]; then
+        for t in findmnt readlink chroot; do command -v $t >/dev/null || die "this system has no $t"; done
+    fi
     DISK=$(pick_disk "$SERIAL") || exit 1
+    [[ -z $UNLOCK ]] || check_drive "$DISK"
     exec > >(tee -a "$LOG") 2>&1
     step "kdelinux-bootstrap.sh: KDE Linux $V1$([[ $LUKS == no ]] || echo ' on LUKS2') onto $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
     lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL "$DISK"
@@ -395,6 +532,11 @@ main() {
     bash "$INSTALL" "${args[@]}" "$DISK" "$SET" "$HOST" || rc=$?
     echo "install.sh: exit $rc after $((SECONDS - t0)) s"
     [[ $rc -eq 0 ]] || die "install.sh failed (exit $rc)"
+
+    if [[ -n $UNLOCK ]]; then
+        step "the first boot's addon: the key from LABEL=$UNLOCK"
+        first_addon "$DISK" "$img"
+    fi
 
     step "what install.sh wrote, read-only"
     check_installed "$DISK"

@@ -12,7 +12,16 @@
 # bs1-verify, and the restored older version by bootctl set-oneshot, then the
 # default again.  On a KVM host with OVMF:
 #
-#   REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]
+#   REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks [--untyped]] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]
+#
+# --untyped (with --luks): the bootstrap's --unlock-from BKOBACKUPA, so V1's
+# first boot too opens the root from the drive: no typer is started at it,
+# and its own journal must show the drive's key opened the root (what
+# bs1-verify --unlock asks, before anything is staged).  The rescue step
+# also has the bootstrap refuse a label no device has; the one-off addon
+# (loader/addons/bs1-firstboot.addon.efi) must be on the ESP at the first
+# boot and gone after adopt, and every boot after must have one rd.luks.key
+# on its command line.  Without it the first boot is typed, as below.
 #
 # REST_SERVER (required, so that leaving it out is never a silent drive
 # repository): restic's rest-server binary (Bigfoot runs Debian's
@@ -123,7 +132,8 @@
 #     /bkoscratch/rebuild-inputs/kdelinux/sysupdate $HOME/backotter-work/kde-wt/tools \
 #     /mnt/bko-ram/kde-wt
 # (TOOLS_DIR: bko-holt and rustic-bko, and rest-server (amd64), copied there
-# by hand.)  Estimates: memory, QEMU's 6 GiB and its overhead; in WORK_DIR
+# by hand.)  "--luks --untyped" there is the A100's default way, nothing
+# typed at V1's first boot either.  Estimates: memory, QEMU's 6 GiB and its overhead; in WORK_DIR
 # the stick's copy and overlay (a few GiB), the logs; in DISK_DIR ~20 GB of
 # disk (two versions, encrypted: no sparse blocks), the REST server's
 # repository (~10 GB: what the drive held before) and bs1/'s ~20 GB overlay,
@@ -138,9 +148,14 @@
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
 set -euo pipefail
-LUKS=no
+LUKS=no UNTYPED=no
 [[ ${1:-} != --luks ]] || { LUKS=yes; shift; }
-IMG=${1:?usage: kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]}
+if [[ ${1:-} == --untyped ]]; then
+    [[ $LUKS == yes ]] || { echo "kdelinux-bootstrap-qemu: --untyped goes after --luks" >&2; exit 1; }
+    UNTYPED=yes
+    shift
+fi
+IMG=${1:?usage: kdelinux-bootstrap-qemu.sh [--luks [--untyped]] TEST_IMG SET_DIR TOOLS_DIR WORK_DIR [PORT]}
 SET=${2:?}
 TOOLS=${3:?}
 W=${4:?}
@@ -154,7 +169,7 @@ SERIAL=S7XMNF0Y787118 LABEL=BKOBACKUPA HOST=kdltest DUP=BKODUPSERIAL
 MEMORY=6144
 # Typed at Plymouth's prompt, blind: after systemd-boot's menu (its keys are
 # hot keys there), then again for a slow boot (seconds after power-on).
-# Only until adopt: ADOPTED=yes boots start no typer.
+# Only until adopt: ADOPTED=yes boots start no typer (--untyped: none does).
 TYPE_AT=(30 50 75 105 140 180 230)
 ADOPTED=no
 # The files bs1-adopt writes, which a later boot must have as it left them
@@ -163,6 +178,8 @@ ADOPTED=no
 # in /etc's lower layer).  ls first: the ESP is gpt-auto's automount at /boot.
 ADOPT_FILES='ls /boot/loader >/dev/null 2>&1; find /etc/backshot1 /etc/systemd/sleep.conf.d/90-backshot1.conf /etc/ssh/sshd_config.d/00-backshot1.conf /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub /etc/hostname /boot/loader/addons -type f 2>/dev/null | LC_ALL=C sort | while read -r f; do echo "$f $(sha256sum <"$f" | cut -c1-16)"; done'
 BS=$HERE/backshot1
+# kdelinux-bootstrap.sh --unlock-from's one-off addon, at /boot.
+FIRST_ADDON=/boot/loader/addons/bs1-firstboot.addon.efi
 export PATH=$PATH:/usr/sbin:/sbin
 fails=()
 die() { echo "kdelinux-bootstrap-qemu: $*" >&2; exit 1; }
@@ -194,6 +211,7 @@ esac
 
 K=$W/keys
 rm -rf "$K"; mkdir -m 700 "$K"
+rm -f "$W/typer-first.log"      # (an earlier run's in WORK_DIR)
 ssh-keygen -q -t ed25519 -N '' -C kdelinux-bootstrap-qemu -f "$K/id_ed25519"
 ssh-keygen -q -t ed25519 -N '' -C root@kdelinux-bootstrap-qemu -f "$K/ssh_host_ed25519_key"
 cp "$K/id_ed25519.pub" "$K/authorized_keys"
@@ -357,12 +375,12 @@ fi
 
 # disk_boot NAME: the installed disk from NVRAM, with the drive; the
 # passphrase typed (--luks) until adopt, never after (ADOPTED=yes: then a
-# boot that asked would never answer); false if root's SSH never answers
-# (its QEMU killed).
+# boot that asked would never answer), nor with --untyped; false if root's
+# SSH never answers (its QEMU killed).
 disk_boot() {
     local t0=$SECONDS how="nothing typed"
     vm "$1"
-    if [[ $LUKS == yes && $ADOPTED == no ]]; then
+    if [[ $LUKS == yes && $ADOPTED == no && $UNTYPED == no ]]; then
         python3 "$HERE/../omarchy/type-luks-passphrase.py" "$W/monitor-$1.sock" "$PASS" "${TYPE_AT[@]}" >"$W/typer-$1.log" 2>&1 &
         typer_pid=$!
         how="the passphrase typed"
@@ -398,6 +416,25 @@ booted() {
     fi
 }
 
+# first_untyped: --untyped's first boot, before anything is staged on it: no
+# typer ran, the one-off addon is on the ESP, and bs1-common's own
+# unlock_how (family U, what bs1-verify --unlock asks), read over SSH, says
+# this boot's journal shows the drive's key opened root by one unit.
+first_untyped() {
+    local how
+    how=$( { sed -n '/^unlock_how() {/,/^}/p; /^cryptsetup_units() {/,/^}/p' "$BS/bs1-common"; echo 'unlock_how root U'; } |
+        on_t 120 root 'bash -s' 2>"$W/first-unlock.txt") || true
+    echo "unlock_how root U: $how" >>"$W/first-unlock.txt"
+    check "first: no typer was started" test ! -e "$W/typer-first.log"
+    check "first: nothing typed, and the drive's key opened the root (this boot's journal: ${how:-no answer, first-unlock.txt})" test "$how" = drive
+    check "first: the bootstrap's one-off addon is on the ESP" on root "ls /boot/loader >/dev/null 2>&1; test -s $FIRST_ADDON"
+    one_key first
+}
+# one_key NAME: --untyped: one rd.luks.key on this boot's command line.
+one_key() {
+    check "$1: one rd.luks.key on the kernel's command line" test "$(on root 'grep -o "rd\.luks\.key=" /proc/cmdline | wc -l' | tr -d '[:space:]')" = 1
+}
+
 # stage_adopt: right after V1's first boot, what the A100's run does then
 # (docs/design/kde-linux.md, "The A100 runbook"): "backshot1 stage TOOLS_DIR"
 # (the same files, by scp, onto the drive mounted on the installed system),
@@ -424,6 +461,8 @@ stage_adopt() {
         check "family U is recorded, and the addon is on the ESP" on root '. /etc/backshot1/luks-unlock && test "$family" = U &&
             { ls /boot/loader >/dev/null 2>&1; test -s /boot/loader/addons/bs1-luks.addon.efi; }'
     fi
+    [[ $UNTYPED == no ]] || check "the bootstrap's one-off addon is gone from the ESP after adopt" \
+        on root "ls /boot/loader/addons/bs1-luks.addon.efi >/dev/null && test ! -e $FIRST_ADDON && ! grep -rqsF bs1-firstboot /etc/backshot1"
     on root "$ADOPT_FILES" >"$W/adopt-files.txt" 2>&1 || true
     check "adopt's files are listed (adopt-files.txt), its sleep drop-in among them" \
         grep -q "^/etc/systemd/sleep.conf.d/90-backshot1.conf " "$W/adopt-files.txt"
@@ -443,6 +482,7 @@ adopted() {
             </dev/null >"$W/$n-unlock.txt" 2>&1 || true
         check "$n: nothing typed, and the drive's key opened the root: $(grep -m1 '^UNLOCK=' "$W/$n-unlock.txt" || echo "no UNLOCK= ($n-unlock.txt)")" \
             grep -qx UNLOCK=drive "$W/$n-unlock.txt"
+        [[ $UNTYPED == no ]] || one_key "$n"
     fi
     on root "$ADOPT_FILES" >"$W/$n-adopt-files.txt" 2>&1 || true
     check "$n: adopt's files in $v's /etc and the ESP are as adopt left them on V1 (no second adopt)" cmp -s "$W/adopt-files.txt" "$W/$n-adopt-files.txt"
@@ -457,6 +497,7 @@ KD=$B/backshot1/keys S=$B/iso/kdelinux/sysupdate
 on backotter "sudo -n bash -c 'mkdir -p $B && mount LABEL=$LABEL $B'" || die "the stick can't mount the drive"
 OPTS_LUKS=""
 [[ $LUKS == no ]] || OPTS_LUKS=--luks
+[[ $UNTYPED == no ]] || OPTS_LUKS+=" --unlock-from $LABEL"
 BOOT_ARGS="$OPTS_LUKS --serial-console --image /dev/disk/by-id/virtio-BKOKDLV1"
 # refused WHAT SERIAL PATTERN: the bootstrap stops, saying PATTERN, before writing anything.
 refused() {
@@ -472,6 +513,16 @@ if [[ -n $drive_serial ]]; then
     refused "of a USB disk (the drive's)" "$drive_serial" "is a USB disk"
 else
     echo "  note  lsblk gives the drive no serial: the USB refusal not tried"
+fi
+if [[ $UNTYPED == yes ]]; then
+    # The target itself, a drive label no device has: refused (after the
+    # disk's own checks), the disk still blank.
+    rc=0
+    out=$(on_t 300 backotter "sudo -n bash $P/kdelinux-bootstrap.sh --luks --unlock-from BKONOSUCH --serial-console --image /dev/disk/by-id/virtio-BKOKDLV1 $SERIAL $S $KD $HOST" </dev/null 2>&1) || rc=$?
+    printf '%s\n' "$out" >>"$W/refusals.log"
+    check "a drive label no device has is refused (BKONOSUCH: $(tail -n 1 <<<"$out"))" \
+        sh -c 'test "$1" -ne 0 && printf "%s" "$2" | grep -q "no device has that file system label"' _ "$rc" "$out"
+    check "the target has no partition after it" on backotter '! ls /dev/nvme0n1p* 2>/dev/null | grep -q .'
 fi
 t0=$SECONDS
 set +e
@@ -516,6 +567,7 @@ check "the refusals wrote nothing on the two disks sharing $DUP" test "$(dup_sum
 
 if ((${#fails[@]} == 0)) && disk_boot first; then
     booted first "$V1"
+    [[ $UNTYPED == no ]] || first_untyped
     STEPS_TIMEOUT=300 steps first-boot --keep-target --by kdelinux-bootstrap-qemu --password-hash "'$HASH'" "$V1" >"$W/steps-first.log" 2>&1 &&
         STEPS_TIMEOUT=120 steps user-files "$V1" >>"$W/steps-first.log" 2>&1 &&
         STEPS_TIMEOUT=60 steps transfers >>"$W/steps-first.log" 2>&1 && rc=0 || rc=$?

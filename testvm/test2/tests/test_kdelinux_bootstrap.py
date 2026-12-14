@@ -508,13 +508,14 @@ blkid() { [[ "$*" == "-p -o value -s PART_ENTRY_UUID /dev/nvme0n1p1" ]] && echo 
         self.assertEqual(r.returncode, 1)
         self.assertIn("run it as root", r.stderr)
         r = subprocess.run([BASH, str(BOOT), "--luks", "S1"], capture_output=True, text=True)
-        self.assertIn("usage: kdelinux-bootstrap.sh [--luks] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME", r.stderr)
+        self.assertIn("usage: kdelinux-bootstrap.sh [--luks [--unlock-from LABEL]] [--image FILE] [--serial-console] SERIAL SET_DIR KEYS_DIR HOSTNAME", r.stderr)
         t = BOOT.read_text()
         main = t[t.index("\nmain() {"):]
         # Nothing is erased before every check: the disk last, then the log,
         # then release (which closes and wipes).
         order = [main.index(x) for x in ('check_key "$KEY"', 'check_sums "$SET/SHA256SUMS"', 'v=$(image_version "$img")',
-                                          'DISK=$(pick_disk "$SERIAL")', 'release "$DISK"', 'bash "$INSTALL"', 'check_installed "$DISK"', 'boot_entry "$DISK"')]
+                                          'DISK=$(pick_disk "$SERIAL")', 'check_drive "$DISK"', 'release "$DISK"', 'bash "$INSTALL"',
+                                          'first_addon "$DISK" "$img"', 'check_installed "$DISK"', 'boot_entry "$DISK"')]
         self.assertEqual(order, sorted(order))
         self.assertIn('args+=(--console none)', main)
         self.assertIn('args+=(--version "$V1")', main)
@@ -523,8 +524,172 @@ blkid() { [[ "$*" == "-p -o value -s PART_ENTRY_UUID /dev/nvme0n1p1" ]] && echo 
         t = BOOT.read_text()
         head = t[:t.index("set -euo pipefail")]
         for needle in ("S7XMNF0Y787118", "first-boot --keep-target", "STEPS update SOURCE", "STEPS oneshot V1", "family U",
-                       "Secure Boot", "never printed"):
+                       "Secure Boot", "never printed", "--unlock-from LABEL"):
             self.assertIn(needle, head)
+
+
+@unittest.skipUnless(BASH42, "no bash 4.2")
+class UnlockFrom(unittest.TestCase):
+    """--unlock-from LABEL: the drive's checks and the one-off addon, sourced,
+    with every command that could reach a disk a fake.  PATH has the test's
+    own directory alone (links to a few harmless tools), so a command
+    nobody faked isn't found, rather than run."""
+    TOOLS = ("awk", "cat", "cmp", "cp", "grep", "ln", "mkdir", "mktemp", "readlink", "rm", "rmdir", "sed", "sync", "tr")
+    UUID = "0b8e2b1e-6a5c-4f7e-9c51-2f2d1d6f9a11"
+    SECRET = "s3cretpassphrase"
+    FAKE = r'''
+blkid() {
+    echo "blkid $*" >>"$CALLS"
+    [[ $1 == -c && $2 == /dev/null && $3 == -t && $4 == "LABEL=$UNLOCK" && "$5 $6" == "-o device" ]] || return 4
+    [[ -z ${BLKID_OUT:-} ]] || printf '%b' "$BLKID_OUT"
+    return "${BLKID_RC:-0}"
+}
+lsblk() {
+    case "$*" in
+        "-rnpo NAME,TYPE /dev/nvme0n1") [[ -z ${TREE_RC:-} ]] || return "$TREE_RC"
+            printf '%s\n' "/dev/nvme0n1 disk" "/dev/nvme0n1p1 part" "/dev/nvme0n1p4 part" ;;
+        "-dno TYPE "*) [[ -z ${TYPE_RC:-} ]] || return "$TYPE_RC"; echo "${DEVTYPE:-part}" ;;
+        *) echo "lsblk $*?" >&2; return 1 ;;
+    esac
+}
+findmnt() { [[ -n ${MNT:-} ]] || return 1; echo "$MNT /"; }
+cryptsetup() { [[ "$*" == "luksUUID /dev/nvme0n1p2" ]] || return 1; echo "$ROOTUUID"; }
+# mount: the last argument gets what the source holds: the drive's tree, or
+# the ESP's (a link in place of the empty directory, so writes are seen).
+mount() {
+    echo "mount $*" >>"$CALLS"
+    case "$*" in
+        "-o ro /dev/sda4 "*) [[ -z ${MOUNT_RC:-} ]] || return "$MOUNT_RC"; rmdir "${@: -1}"; ln -s "$DRIVE" "${@: -1}" ;;
+        "-t vfat /dev/nvme0n1p1 "*) rmdir "${@: -1}"; ln -s "$ESP" "${@: -1}" ;;
+        "-t erofs -o ro $IMG "* | "-t tmpfs tmpfs "* | "-t proc proc "* | "--bind /dev "*) ;;
+        *) echo "mount $*?" >&2; return 1 ;;
+    esac
+}
+umount() { echo "umount $*" >>"$CALLS"; [[ -d $1 ]] || return 1; [[ ! -L $1 ]] || { rm "$1"; mkdir "$1"; }; rm -f "$1/addon.efi"; }
+chroot() {
+    echo "chroot $*" >>"$CALLS"
+    [[ -z ${UKIFY_RC:-} ]] || return "$UKIFY_RC"
+    [[ "${*:2:2}" == "/usr/bin/ukify build" && $4 == --stub && $6 == --cmdline && $8 == --output ]] || return 1
+    echo "MZ stub ${UKIFY_TEXT-$7} end" >"$1$9"
+}
+'''
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        for x in ("bin", "run", "esp", "drive/backshot1/keys", "keys"):
+            (self.d / x).mkdir(parents=True)
+        for t in self.TOOLS:
+            (self.d / "bin" / t).symlink_to(shutil.which(t))
+        (self.d / "v1.erofs").write_text("erofs")
+        (self.d / "calls").write_text("")
+        (self.d / "keys/disk-passphrase").write_text(self.SECRET)
+        self.drive_key = self.d / "drive/backshot1/keys/disk-passphrase"
+        self.drive_key.write_text(self.SECRET)
+
+    def run_fn(self, body, **env):
+        d = self.d
+        r = sh(f'. "{BOOT}"\nPATH={d}/bin\n{self.FAKE}\nCALLS={d}/calls RUN={d}/run DRIVE={d}/drive ESP={d}/esp IMG={d}/v1.erofs\n'
+               f'KEY={d}/keys/disk-passphrase UNLOCK=bs1-a100 ROOTUUID=${{ROOTUUID-{self.UUID}}}\ntrap check_cleanup EXIT\n{body}',
+               env={"BLKID_OUT": "/dev/sda4\\n", **env})
+        self.assertNotIn(self.SECRET, r.stdout + r.stderr + self.calls())
+        self.assertEqual(list((d / "run").iterdir()), [], "a work directory is left")
+        return r
+
+    def calls(self):
+        return (self.d / "calls").read_text()
+
+    def test_nothing_real_is_in_path(self):
+        r = self.run_fn('for c in wipefs sgdisk sfdisk mkfs.btrfs efibootmgr; do ! type "$c" >/dev/null 2>&1 || echo "$c"; done; type -t mount cryptsetup chroot')
+        self.assertEqual(r.stdout, "function\nfunction\nfunction\n", r.stderr)
+
+    def test_the_drive(self):
+        # Not mounted: mounted read-only a moment.
+        r = self.run_fn("check_drive /dev/nvme0n1")
+        self.assertEqual((r.returncode, r.stdout), (0, "the first boot will open the root with /backshot1/keys/disk-passphrase on LABEL=bs1-a100 (/dev/sda4)\n"), r.stderr)
+        self.assertRegex(self.calls(), r"(?m)^mount -o ro /dev/sda4 \S+/bko-kdl-drive\.\w+\numount ")
+        # Mounted already (the bootstrap's own drive): read there.
+        (self.d / "calls").write_text("")
+        (self.d / "a b").symlink_to(self.d / "drive")
+        r = self.run_fn("check_drive /dev/nvme0n1", MNT=f"{self.d}/a\\x20b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("mount", self.calls())
+
+    def test_the_drive_refused(self):
+        for env, want in (
+                ({"BLKID_OUT": "", "BLKID_RC": "2"}, "no device has that file system label"),
+                ({"BLKID_OUT": ""}, "no device has that file system label"),
+                ({"BLKID_OUT": "", "BLKID_RC": "4"}, "blkid can't tell which device has the label bs1-a100 (exit 4)"),
+                ({"BLKID_OUT": "/dev/sda4\\n/dev/sdb1\\n"}, "2 devices have that label (/dev/sda4 /dev/sdb1)"),
+                ({"BLKID_OUT": "/dev/nvme0n1p4\\n"}, "/dev/nvme0n1p4 is on /dev/nvme0n1, the disk to erase"),
+                ({"TREE_RC": "32"}, "lsblk can't list /dev/nvme0n1's tree"),
+                ({"TYPE_RC": "1"}, "lsblk can't tell what /dev/sda4 is"),
+                ({"DEVTYPE": "crypt"}, "/dev/sda4 is a crypt, not a partition or a disk"),
+                ({"MOUNT_RC": "32"}, "can't mount /dev/sda4")):
+            with self.subTest(env=env):
+                # As main runs it, and where errexit is off.
+                for body in ("check_drive /dev/nvme0n1; echo PASSED", "set +e; check_drive /dev/nvme0n1; echo PASSED"):
+                    r = self.run_fn(body, **env)
+                    self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                    self.assertIn(want, r.stderr)
+
+    def test_the_key_on_the_drive_refused(self):
+        def refused(want):
+            r = self.run_fn("check_drive /dev/nvme0n1; echo PASSED")
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            self.assertIn(want, r.stderr)
+        self.drive_key.write_text(self.SECRET + "\n")
+        refused("/backshot1/keys/disk-passphrase on /dev/sda4 isn't ")
+        self.drive_key.write_text("")
+        refused("no key file /backshot1/keys/disk-passphrase on /dev/sda4")
+        self.drive_key.unlink()
+        refused("no key file")
+        # A link: the initrd mounts the drive elsewhere, so it may not resolve.
+        self.drive_key.symlink_to(self.d / "keys/disk-passphrase")
+        refused("no key file")
+
+    def test_label_and_options(self):
+        for label, good in (("bs1-a100", True), ("BKOBACKUPA", True), ("a.b_c", True), ("", False), ("a b", False), ("-a", False),
+                            ("a=b", False), ("a:b", False), ("a,b", False), ('a"b', False), ("a$b", False), ("é", False)):
+            r = sh(f'. "{BOOT}"; check_label "$1" && echo fine', label)
+            self.assertEqual(r.stdout, "fine\n" if good else "", (label, r.stderr))
+        for args, want in ((("--unlock-from",), "--unlock-from needs the drive's file system label"),
+                           (("--luks", "--unlock-from", "", "S1", "s", "k", "h"), '--unlock-from ""'),
+                           (("--luks", "--unlock-from", "a b", "S1", "s", "k", "h"), '--unlock-from "a b"'),
+                           (("--unlock-from", "bs1-a100", "S1", "s", "k", "h"), "--unlock-from goes with --luks"),
+                           (("--luks", "--unlock-from", "bs1-a100", "S1", "s", "k", "h"), "run it as root")):
+            r = subprocess.run([BASH, str(BOOT), *args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(want, r.stderr, args)
+
+    def test_the_addon(self):
+        r = self.run_fn('first_addon /dev/nvme0n1 "$IMG"')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        args = (f"root=/dev/mapper/root rd.luks.name={self.UUID}=root rd.luks.key={self.UUID}=/backshot1/keys/disk-passphrase:LABEL=bs1-a100 "
+                f"rd.luks.options={self.UUID}=keyfile-timeout=30s")
+        self.assertEqual((self.d / "esp/loader/addons/bs1-firstboot.addon.efi").read_text(), f"MZ stub {args} end\n")
+        self.assertIn(f"--stub /usr/lib/systemd/boot/efi/addonx64.efi.stub --cmdline {args} --output /tmp/addon.efi", self.calls())
+        # Unmounted: the ESP first, the image's /usr last.
+        self.assertEqual([re.sub(r".*/", "", ln) for ln in self.calls().splitlines() if ln.startswith("umount")], ["esp", "dev", "proc", "tmp", "usr"])
+
+    def test_the_addon_fails_closed(self):
+        for env, want in (({"UKIFY_RC": "1"}, "ukify couldn't build"), ({"UKIFY_TEXT": "other"}, "hasn't the command line"),
+                          ({"ROOTUUID": ""}, "has no LUKS UUID")):
+            with self.subTest(env=env):
+                r = self.run_fn('first_addon /dev/nvme0n1 "$IMG"; echo PASSED', **env)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertNotIn("PASSED", r.stdout)
+                self.assertIn(want, r.stderr)
+                self.assertEqual(list((self.d / "esp").iterdir()), [])
+
+    def test_without_the_option_nothing_of_it_runs(self):
+        t = BOOT.read_text()
+        main = t[t.index("\nmain() {"):]
+        self.assertIn('LUKS=no IMAGE="" CONSOLE="" UNLOCK=""', main)
+        self.assertIn('[[ -z $UNLOCK ]] || check_drive "$DISK"', main)
+        self.assertRegex(main, r'if \[\[ -n \$UNLOCK \]\]; then\n +step [^\n]+\n +first_addon "\$DISK" "\$img"\n +fi')
+        self.assertEqual(len(re.findall(r"(?m)^\s*(?:\[\[.*\]\] \|\| )?(?:check_drive|first_addon) ", main)), 2)
 
 
 @unittest.skipUnless(BASH42, "no bash 4.2")
@@ -694,7 +859,7 @@ class Rehearsal(unittest.TestCase):
         t = self.T
         body = t[t.index("disk_boot() {"):]
         body = body[:body.index("\n}\n")]
-        self.assertIn('if [[ $LUKS == yes && $ADOPTED == no ]]; then', body)
+        self.assertIn('if [[ $LUKS == yes && $ADOPTED == no && $UNTYPED == no ]]; then', body)
         self.assertEqual(body.count("type-luks-passphrase.py"), 1)
         self.assertRegex(t, r"(?m)^ADOPTED=no$")
         adopted = t[t.index("adopted() {"):]
@@ -707,6 +872,40 @@ class Rehearsal(unittest.TestCase):
         for f in ("/etc/backshot1 ", "/etc/systemd/sleep.conf.d/90-backshot1.conf ", "/etc/ssh/sshd_config.d/00-backshot1.conf ",
                   "/boot/loader/addons "):
             self.assertIn(f, files)
+
+    def test_untyped(self):
+        # --luks --untyped: --unlock-from the drive, no typer at all, the
+        # first boot's journal checked before anything is staged, the one-off
+        # addon gone after adopt.  Off by default.
+        t = self.T
+        self.assertRegex(t, r"(?m)^LUKS=no UNTYPED=no$")
+        self.assertIn('[[ $UNTYPED == no ]] || OPTS_LUKS+=" --unlock-from $LABEL"', t)
+        order = [t.index(x) for x in ('    booted first "$V1"', '    [[ $UNTYPED == no ]] || first_untyped\n', "stage_adopt || true")]
+        self.assertEqual(order, sorted(order))
+        rel = re.search(r"(?m)^FIRST_REL=(\S+)$", BOOT.read_text()).group(1)
+        self.assertIn(f"\nFIRST_ADDON=/boot/{rel}\n", t)
+        self.assertIn("test ! -e $FIRST_ADDON", t[t.index("stage_adopt() {"):])
+        for args, want in ((("--untyped", "a", "b", "c", "d"), "--untyped goes after --luks"), (("--luks", "--untyped"), "usage: ")):
+            r = subprocess.run([BASH, str(QEMU), *args], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(want, r.stderr)
+
+    @unittest.skipUnless(BASH42, "no bash 4.2")
+    def test_untyped_first_boots_journal(self):
+        # What first_untyped sends over SSH, run here on a fake journal.
+        fn = self.T[self.T.index("first_untyped() {"):]
+        send = re.search(r"sed -n '([^']+)' \"\$BS/bs1-common\"; echo '(unlock_how root U)'", fn)
+        lib = subprocess.run(["sed", "-n", send.group(1), str(BS1 / "bs1-common")], capture_output=True, text=True).stdout
+        self.assertRegex(lib, r"(?s)^unlock_how\(\) \{.*\n\}\ncryptsetup_units\(\) \{.*\n\}\n$")
+        unit = "_SYSTEMD_UNIT=systemd-cryptsetup@root.service\n"
+        mounted = "Mounted /run/systemd/cryptsetup/keydev-root.\n"
+        for units, log, want in ((unit, mounted, "drive"), (unit, "", "typed"),
+                                 (unit, mounted + "Key file /run/systemd/cryptsetup/keydev-root/backshot1/keys/disk-passphrase missing\n", "typed"),
+                                 (unit + unit.replace("root", "luks\\x2dx"), mounted, "two-units")):
+            fake = 'journalctl() { case "$*" in *export*) printf %s "$UNITS" ;; *) printf %s "$LOG" ;; esac; }\n'
+            r = subprocess.run([BASH, "-s"], input=f"{fake}{lib}{send.group(2)}\n", capture_output=True, text=True,
+                               env={**os.environ, "UNITS": units, "LOG": log})
+            self.assertEqual(r.stdout.strip(), want, (units, log, r.stderr))
 
     def test_stage_as_the_driver_does(self):
         # The files "backshot1 stage" sends, and "backshot1 adopt"'s command.

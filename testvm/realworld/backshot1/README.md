@@ -1875,7 +1875,11 @@ the raw partitions, and:
   the unit tests only.  `unlock_how U` fails a boot whose journal names
   two cryptsetup units (`two-units`), and wants the drive's key device as
   family S.  The rehearsal checks it; else the run is attended.
-  `bs1-adopt --luks-off` removes the addon.
+  `bs1-adopt --luks-off` removes the addon.  A first boot that nobody types
+  at: `kdelinux-bootstrap.sh --unlock-from LABEL` leaves a one-off addon with
+  the same command line, `bs1-firstboot.addon.efi`; bs1-adopt removes it once
+  its own is on the ESP (family U, or own), `--luks-off` too, and family A
+  keeps it, saying so (without it every boot would ask).
 
 ## Raw volumes: Nobara's nobara_reserve
 

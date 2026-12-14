@@ -607,7 +607,7 @@ Then all over SSH:
    stick since 2026-12-13, no longer mybig512), or anywhere the stick reads
    (*check* room: ~16 GB).
 2. `sudo bash /mnt/bs1-backup/backshot1/kdelinux/kdelinux-bootstrap.sh
-   --luks S7XMNF0Y787118 SET_DIR KEYS_DIR a100`: refuses a serial no
+   --luks --unlock-from bs1-a100 S7XMNF0Y787118 SET_DIR KEYS_DIR a100`: refuses a serial no
    disk or several disks have, a USB disk, a disk with anything mounted or
    open, and a set whose pinned sums don't match, before erasing anything;
    then erases the disk with that serial and runs `install.sh --guest
@@ -617,10 +617,18 @@ Then all over SSH:
    first in BootOrder: the entry whose `efibootmgr -v` path is the new
    ESP's partition GUID and `\EFI\systemd\systemd-bootx64.efi`, not an
    earlier OS's entry of the same label (bootctl keeps those); it dies if
-   there is none.
-3. The disk boots by its NVRAM entry. Its first boot (V1) asks the
-   passphrase at Plymouth (typed where the US keys would be, issue #303):
-   the **only** typed boot (user, 2026-12-13). Right after it,
+   there is none. `--unlock-from LABEL` (opt-in, with `--luks`; since
+   2026-12-14, after "What K11 found") makes the first boot untyped: it
+   refuses, before erasing, a label that isn't exactly one partition's or
+   disk's, is on the target, or whose `/backshot1/keys/disk-passphrase`
+   isn't KEYS_DIR's bytes; after the install it builds, with the image's own
+   `ukify`, a one-off addon with family U's command line,
+   `loader/addons/bs1-firstboot.addon.efi`, which bs1-adopt removes once
+   its own is there.
+3. The disk boots by its NVRAM entry. With `--unlock-from` its first boot
+   (V1) opens from the drive, which stays plugged in; without it, it asks
+   the passphrase at Plymouth (typed where the US keys would be, issue
+   #303): the **only** typed boot (user, 2026-12-13). Right after it,
    `testvm/kdelinux/steps.sh`'s `first-boot --keep-target V1`, `user-files
    V1` and `transfers` over SSH as root (`ssh root@a100 bash -s -- STEP
    ARGS <steps.sh`), then BackShot1's `stage` and `adopt` (family U,
@@ -635,7 +643,7 @@ Then all over SSH:
    has the steps in full; "The A100 runbook" below the commands.
    make-kdelinux.sh runs the same steps.sh and pins.sh for the guest.
 
-`REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks] TEST_IMG
+`REST_SERVER=FILE|none kdelinux-bootstrap-qemu.sh [--luks [--untyped]] TEST_IMG
 SET_DIR TOOLS_DIR WORK_DIR [PORT]` is its rehearsal, as
 `pika-bootstrap-qemu.sh`: a blank NVMe with the A100's serial, a USB drive
 (ext4, labelled as bs1-qemu.py's drive) laid out like the A100's
@@ -649,8 +657,10 @@ bs1-qemu.py `--adopted` on it (its own first adopt must change no LUKS
 file, its source boot types nothing; the boot without the drive, the
 restored other version by `bootctl set-oneshot`), backing up to a
 throwaway REST server (restic's `rest-server`, `REST_SERVER`, on the
-rehearsal host with a fresh login: never Bigfoot's). Its header has the
-cmp-run command.
+rehearsal host with a fresh login: never Bigfoot's). `--luks --untyped`
+runs the bootstrap with `--unlock-from BKOBACKUPA` and no typer at V1's
+first boot either: that boot's journal must show the drive's key, and the
+one-off addon must be gone after adopt. Its header has the cmp-run command.
 
 The alternative is the user installing by hand from the live ISO with
 Calamares and enabling sshd at the console (`run0 systemctl enable --now
@@ -674,6 +684,16 @@ none. Family U puts them in a **global command-line addon**,
 - it comes back with the ESP, so the restored system unlocks from the
   drive with no change to the restore;
 - `bs1-adopt --luks-off` deletes it.
+
+The bootstrap's one-off addon (`--unlock-from`) is a second file,
+`bs1-firstboot.addon.efi`, not `bs1-luks.addon.efi` made early: adopt would
+find that one "already there", never list it in `/etc/backshot1/made`, and
+`--luks-off` would leave it unlocking. Adopt removes the one-off only after
+writing its own (a run cut short between leaves both: the same arguments
+twice, the next run clears it), and records it nowhere, so `--luks-off` never
+puts it back; `--luks-off` removes it too, adopted or not. If adopt ends in
+family A it stays and adopt says so: it is what opens the root with no one
+typing.
 
 **The risk is a unit-name collision.** gpt-auto opens the root LUKS
 itself as `systemd-cryptsetup@root.service`. Family B's
@@ -788,23 +808,29 @@ pinned set on the controller, from Chopin (6 files, 15,354 MiB):
     rescue "sudo test -s $B/keys/disk-passphrase && echo there"
 
 `keys/disk-passphrase` is the A100's (printable ASCII, no final newline;
-the person types it once, below); if it isn't there, `put` it from a file,
+the first boot reads it from here, below); if it isn't there, `put` it from a file,
 never an argument. Short of room: the drive needs V1's erofs and the sums
 alone (7,558 MiB), and V2 comes from a URL in step 4 instead (served from
 the controller: `python3 -m http.server --directory $SET PORT`).
 
-**2. The install, on the stick** (ERASES the disk; ends
+**2. The install, on the stick**, with `--unlock-from bs1-a100`: the first
+boot opens from the stick's partition 4, nothing typed. The option is
+**untested on real hardware** (2026-12-14: unit tests only; the A100's
+untyped first boot was the hand-made script of "What K11 found", which it
+replaces). (ERASES the disk; ends
 `BKO-KDELINUX-INSTALL-OK`; its log `/var/log/bko-kdelinux-bootstrap.log`
 on the stick):
 
-    rescue "sudo -n bash -c 'cd / && bash $B/kdelinux/kdelinux-bootstrap.sh --luks S7XMNF0Y787118 $S $B/keys a100'"
+    rescue "sudo -n bash -c 'cd / && bash $B/kdelinux/kdelinux-bootstrap.sh --luks --unlock-from bs1-a100 S7XMNF0Y787118 $S $B/keys a100'"
     backshot1/backshot1 --on a100 reboot             # the stick stays in: its partition 4 is the drive
 
-**3. V1's first boot: the one typed.** At the A100, the passphrase at
-Plymouth, **within about 2 minutes** (after that: emergency mode, root
-locked) and on the **US layout**, so somebody must be at the keyboard before
-the reboot. Each boot that fails here uses one of V1's 3 tries ("What K11
-found", which also has the way that needs no typing). Then:
+**3. V1's first boot, nothing typed**: the stick stays in, and the key comes
+from it (without it, or if it isn't found in 30 s, Plymouth asks). Each boot
+that fails here uses one of V1's 3 tries ("What K11 found"). *The typed way
+instead:* step 2 without `--unlock-from bs1-a100`; then at the A100 the
+passphrase at Plymouth, **within about 2 minutes** (after that: emergency
+mode, root locked) and on the **US layout**, so somebody must be at the
+keyboard before the reboot (it failed twice on the A100). Either way, then:
 
     backshot1/backshot1 --on a100 wait-host          # a100, KDE Linux, BootCurrent
     host() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
@@ -814,7 +840,7 @@ found", which also has the way that needs no typing). Then:
     st user-files 202611240254
     st transfers
     backshot1/backshot1 --on a100 stage TOOLS_DIR
-    backshot1/backshot1 --on a100 adopt              # "U: the addon's command line: ...", then "done"
+    backshot1/backshot1 --on a100 adopt              # "U: the addon's command line: ...", "removed .../bs1-firstboot.addon.efi", "done"
 
 **4. Nothing typed from here on.** Each reboot below: nobody at the
 keyboard; `wait-host` must come back (else it is at Plymouth's prompt:
@@ -1489,6 +1515,9 @@ opened by the stick's key (`UNLOCK=drive` on each one after adopt).
   and put on the ESP as `loader/addons/bs1-firstboot.addon.efi`; V1 booted
   untyped and the file was removed before adopt. By a hand-made script, not
   the bootstrap: a bootstrap option that does this would leave nothing to type.
+  (*Later on 2026-12-14:* that option is `--unlock-from LABEL`, and bs1-adopt
+  removes the addon itself; unit-tested, not yet rehearsed
+  (`kdelinux-bootstrap-qemu.sh --luks --untyped`) nor run on real hardware.)
 - **Failed boots use up the boot counter.** V1's UKI was at `+0-4` after
   them, and then `kde-linux-bless-userspace.service` fails on every good boot
   too (`systemd-bless-boot indeterminate`: "already marked bad"), so it is

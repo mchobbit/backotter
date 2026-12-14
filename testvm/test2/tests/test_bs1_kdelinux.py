@@ -583,9 +583,20 @@ open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
 class TestLuks(Tmp):
     """bs1-luks's family U, with fakes."""
 
-    def run_u(self, form="uuid", secure=False, tokens=(), name="root", rootsrc=None, then=""):
+    @property
+    def first_addon(self):
+        return self.t / "esp/loader/addons/bs1-firstboot.addon.efi"
+
+    def luks_dir_text(self):
+        return "".join(p.read_text() for p in sorted((self.t / "luks").rglob("*")) if p.is_file())
+
+    def run_u(self, form="uuid", secure=False, tokens=(), name="root", rootsrc=None, then="", first=False, pre=""):
         esp = self.t / "esp"
         (esp / "loader").mkdir(parents=True, exist_ok=True)
+        if first:
+            # kdelinux-bootstrap.sh --unlock-from's one-off addon.
+            (esp / "loader/addons").mkdir(exist_ok=True)
+            self.first_addon.write_bytes(b"MZ first")
         stub = self.t / "addonx64.efi.stub"
         stub.write_text("stub")
         sb = self.t / "SecureBoot"
@@ -614,12 +625,13 @@ class TestLuks(Tmp):
         text = (BS1 / "bs1-luks").read_text()
         lib = "\n".join(re.findall(r"(?m)^lk_(?:u32|u16|pending|remade|orig_name)\(\) \{.*\}$", text)) + "\n" + bash_functions(
             BS1 / "bs1-luks", "lk_save", "lk_mark_pending", "lk_put", "lk_record",
-            "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_is_root_dev",
+            "lk_pe_section", "lk_tpm2_token", "lk_u_args", "lk_secure_boot", "lk_u_addon", "lk_u_first_off", "lk_is_root_dev",
             "lk_kdelinux", "lk_rec_field", "luks_off")
         d = self.t / "luks"
         script = (f"set -uo pipefail\nLUKS_DIR={d}\nLUKS_ORIG={d}/orig\nLUKS_MADE={d}/made\nLUKS_REC={d}/luks-unlock\n"
                   f"BACKUP_LABEL=BKOBACKUPA\nLUKS_WAIT=30\nLK_CHANGED=0\nLK_PATH=/backshot1/keys/disk-passphrase\n"
                   f"LK_KEYSPEC=/backshot1/keys/disk-passphrase:LABEL=BKOBACKUPA\nLK_U_ESP={esp}\nLK_U_ADDON_REL=loader/addons/bs1-luks.addon.efi\n"
+                  "LK_U_FIRST_REL=loader/addons/bs1-firstboot.addon.efi\n"
                   f"LK_U_STUB={stub}\nLK_SECUREBOOT={sb}\nLK_U_FORM={form}\nLK_MAPPER={mapper}\nLK_PENDING_FOR=\n"
                   f"UNLOCK_KEY={self.t}/lib/unlock-key\nLK_DRACUT_MODS={self.t}/dracut\nLK_KS_MOD=99backshot1\n"
                   f"LK_GB_ENTRIES={esp}/loader/entries\nLK_ZBM_DIR=EFI/ZBM\nLK_ZBM_HOOKS=backshot1\n"
@@ -627,7 +639,7 @@ class TestLuks(Tmp):
                   "lk_generator() { echo none; }\nlk_remake() { echo REMADE; exit 9; }\n"
                   "lk_say() { echo \"luks: $*\"; }\nlk_err() { echo \"ERR: $*\"; }\n"
                   "lk_q() { local s=${1//\\'/\\'\\\\\\'\\'}; printf \"'%s'\" \"$s\"; }\n"
-                  f"{lib}\nlk_kdelinux '/dev/nvme0n1p2 {UUID} {name}' xfs\n{then}")
+                  f"{lib}\n{pre}lk_kdelinux '/dev/nvme0n1p2 {UUID} {name}' xfs\n{then}")
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=self.env)
         rec = (d / "luks-unlock").read_text() if (d / "luks-unlock").exists() else ""
         addon = esp / "loader/addons/bs1-luks.addon.efi"
@@ -768,6 +780,90 @@ class TestLuks(Tmp):
         self.assertIn("rc=0", r.stdout)
         self.assertFalse(addon.exists())
         self.assertFalse((self.t / "luks").exists(), r.stdout)
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_first_boot_addon_goes_with_family_u(self):
+        r, rec, addon = self.run_u(form="name", first=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=U", rec)
+        self.assertTrue(addon.exists())
+        self.assertFalse(self.first_addon.exists())
+        # Only once adopt's own addon is there.
+        self.assertLess(r.stdout.index(f"wrote {addon}"), r.stdout.index(f"removed {self.first_addon}"))
+        # No record names it, nor is it kept: --luks-off can't put it back.
+        self.assertEqual((self.t / "luks/made").read_text().splitlines(), [str(addon), str(self.t / "luks/luks-unlock")])
+        self.assertEqual(list((self.t / "luks/orig").iterdir()), [])
+        self.assertNotIn("firstboot", self.luks_dir_text())
+        # A rerun: nothing to remove, nothing said of it.
+        before = self.luks_dir_text()
+        r, _, _ = self.run_u(form="name")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("firstboot", r.stdout)
+        # A run cut short between the two left both: the next removes it.
+        r, _, addon = self.run_u(form="name", first=True)
+        self.assertIn("has the command line already", r.stdout)
+        self.assertFalse(self.first_addon.exists())
+        self.assertTrue(addon.exists())
+        self.assertEqual(self.luks_dir_text(), before)
+        # --luks-off: both gone, and nothing puts the one-off back.
+        r, _, addon = self.run_u(form="name", first=True, then="echo OFF; luks_off\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(addon.parent.iterdir()), [])
+        self.assertFalse((self.t / "luks").exists())
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_first_boot_addon_stays_if_adopts_own_fails(self):
+        # ukify fails: adopt stops, and the next boot still opens from the drive.
+        r, rec, addon = self.run_u(form="name", first=True, pre="ukify() { echo no; return 1; }\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ukify build of the addon failed", r.stdout)
+        self.assertFalse(addon.exists())
+        self.assertTrue(self.first_addon.exists())
+        # It can't be removed: adopt says so and fails, its record unwritten.
+        r, rec, addon = self.run_u(form="name", first=True, pre='rm() { [[ $* != *firstboot* ]] && command rm "$@"; }\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(f"couldn't remove {self.first_addon}", r.stdout)
+        self.assertTrue(addon.exists())
+        self.assertEqual(rec, "")
+
+    @unittest.skipUnless(BASH44, "bs1-luks needs bash 4.4 or newer")
+    def test_first_boot_addon_family_a_and_own(self):
+        # Family A: kept (without it every boot asks), and said.
+        r, rec, addon = self.run_u(form="name", secure=True, first=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("family=A", rec)
+        self.assertTrue(self.first_addon.exists())
+        self.assertIn(f"kept {self.first_addon}", r.stdout)
+        self.assertNotIn("firstboot", self.luks_dir_text())
+        # --luks-off after A, and before any adopt: gone, no initramfs remade.
+        for then in ("luks_off; echo rc=$?\n", "command rm -rf $LUKS_DIR; luks_off; echo rc=$?\n"):
+            with self.subTest(then=then):
+                r, rec, _ = self.run_u(form="name", secure=True, first=True, then=then)
+                self.assertIn("rc=0", r.stdout, r.stdout + r.stderr)
+                self.assertNotIn("REMADE", r.stdout)
+                self.assertFalse(self.first_addon.exists())
+                self.assertFalse((self.t / "luks").exists(), r.stdout)
+        # own: the TPM2 token opens the root, not the drive's key.
+        (self.t / "SecureBoot").unlink()
+        r, rec, _ = self.run_u(form="name", tokens=("systemd-tpm2",), first=True)
+        self.assertIn("family=own", rec)
+        self.assertFalse(self.first_addon.exists())
+
+    def test_first_boot_addon_is_the_bootstraps(self):
+        # One name and one command line in the two scripts.
+        boot, luks = REPO / "testvm/realworld/kdelinux-bootstrap.sh", BS1 / "bs1-luks"
+        name = re.search(r"(?m)^FIRST_REL=(\S+)$", boot.read_text()).group(1)
+        self.assertIn(f"\nLK_U_FIRST_REL={name}\n", luks.read_text())
+        self.assertNotIn(f"LK_U_ADDON_REL={name}", luks.read_text())
+        key = re.search(r"(?m)^DRIVE_KEY=(\S+)$", boot.read_text()).group(1)
+        out = []
+        for f, fn, pre in ((boot, "first_args", f"DRIVE_KEY={key} UNLOCK=bs1-a100"),
+                           (luks, "lk_u_args", f"LK_KEYSPEC={key}:LABEL=bs1-a100 LUKS_WAIT=30 LK_U_FORM=name")):
+            r = subprocess.run(["bash", "-c", f"set -eu\n{pre}\n{bash_functions(f, fn)}\n{fn} {UUID}"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out.append(r.stdout)
+        self.assertEqual(out[0], out[1])
+        self.assertIn(f"rd.luks.key={UUID}=/backshot1/keys/disk-passphrase:LABEL=bs1-a100 ", out[0])
 
     def test_dispatch_and_off(self):
         t = (BS1 / "bs1-luks").read_text()

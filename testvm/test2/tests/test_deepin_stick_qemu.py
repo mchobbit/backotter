@@ -377,6 +377,19 @@ class OnTheStick(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class AnewLayout(unittest.TestCase):
+    def test_the_backups_nvram(self):
+        # The record's VM has a fresh NVRAM: from its own layout load could make no entry.
+        rec = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, rec)
+        layout = {"boot": {"efi": {"entries": [{"description": "UEFI QEMU USB", "file": None}]}, "loader": {"name": "grub"}}, "storage": {"disks": []}}
+        Path(f"{rec}/layout.json").write_text(json.dumps(layout))
+        efi = {"boot_order": ["0002"], "entries": [{"number": "0002", "description": "deepin", "file": r"\EFI\deepin\shimx64.efi",
+                                                    "partition": {"number": 1, "device": "nvme0n1p1"}}]}
+        self.assertEqual(dsq.anew_layout(rec, efi), {"boot": {"efi": efi, "loader": {"name": "grub"}}, "storage": {"disks": []}})
+        self.assertEqual(dsq.anew_layout(rec, None), layout)
+
+
 class Booted(unittest.TestCase):
     FACTS = {"luks": {"p3": {}}, "status_list": ["1.0", "2.0"], "mounts": {"/": "r", "/persistent": "p"},
              "fs": {"r": {"blkid": {"UUID": "R"}}, "p": {"blkid": {"UUID": "P"}}}}

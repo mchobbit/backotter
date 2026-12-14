@@ -27,7 +27,8 @@ The parts, each with its own PASS or FAIL; a part that fails stops only what nee
        NVRAM; then that disk boots by the NVRAM entry the restore made, the passphrase
        typed on the keyboard, and is checked.
   B    the same backup, restored by hand as the stick's README.txt says (bko-holt load),
-       with a layout dumped without --keep-luks-header: load makes a new LUKS2 container
+       with a layout dumped without --keep-luks-header (its NVRAM entries the stick's
+       backup's, read on the guest's own NVRAM): load makes a new LUKS2 container
        with the old one's UUID and label, opened by the passphrase given.  It must boot by
        the typed passphrase.  (The deepin token is gone, and there is one key slot.)
   C-A, C-B
@@ -826,11 +827,21 @@ def by_hand(snapshot: str, crypt: str) -> str:
     return s
 
 
-def anew_restore(a: argparse.Namespace, res, case: str, stick: str, gdir: str, snapshot: str, rec: str) -> tuple[str, str] | None:
-    """The backup restored by bko-holt load with the layout of REC, dumped without
-    --keep-luks-header: (DISK, NVRAM) when load passed."""
+def anew_layout(rec: str, efi: dict | None) -> dict:
+    """REC's layout, dumped without --keep-luks-header, with EFI, the NVRAM the stick's
+    backup read (its layout's boot.efi): the records' VMs start on a fresh one each, so that
+    the two dumps compare, and REC's own names only the stick."""
     with open(f"{rec}/layout.json") as f:
         layout = json.load(f)
+    if efi:
+        layout["boot"]["efi"] = efi
+    return layout
+
+
+def anew_restore(a: argparse.Namespace, res, case: str, stick: str, gdir: str, facts: dict, rec: str) -> tuple[str, str] | None:
+    """The backup (FACTS) restored by bko-holt load with REC's layout (anew_layout):
+    (DISK, NVRAM) when load passed."""
+    layout = anew_layout(rec, facts.get("efi"))
     luks = luks_of(layout)
     if not res.check(case, len(luks) == 1 and not (layout["storage"].get("luks_headers")),
                      f"the layout has the LUKS2 container and no kept header ({len(luks)} container(s))"):
@@ -842,10 +853,9 @@ def anew_restore(a: argparse.Namespace, res, case: str, stick: str, gdir: str, s
             return None
         vm.inject()
         sbq.put_keys(vm, gdir)
-        with open(f"{rec}/layout.json", "rb") as f:
-            sbq.put_secret(vm, f.read(), "/run/dsqb/layout.json")
+        sbq.put_secret(vm, json.dumps(layout).encode(), "/run/dsqb/layout.json")
         state = sbq.closed_state(vm)
-        r = vm.root(by_hand(snapshot, crypt_name(layout, luks[0]["uuid"])), 14400)
+        r = vm.root(by_hand(facts["id"], crypt_name(layout, luks[0]["uuid"])), 14400)
         out = r.stdout + r.stderr
         sbq.save_out(a, case, "bko-holt load by hand", out)
         rcs = step_rcs(r.stdout)
@@ -1054,7 +1064,7 @@ class Run:
             if rec is None:
                 res.check("B", False, "no layout dumped without the header (the original couldn't be recorded)")
                 return
-            got = self.part("B", "bko-holt load, without the kept header", anew_restore, a, res, "B", stick, gdir, snap, rec)
+            got = self.part("B", "bko-holt load, without the kept header", anew_restore, a, res, "B", stick, gdir, facts, rec)
             self.after_restore("B", "C-B", got, rec, gdir, anew=True)
 
 

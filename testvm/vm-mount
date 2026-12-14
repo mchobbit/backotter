@@ -114,6 +114,14 @@
 # directories are home's .steamos/offload); vm-chroot puts them together.
 # VM_MOUNT_STEAMOS_SLOT=A or B: / is that slot instead, for a booted slot
 # that isn't the selected one.
+# deepin 25, immutable (docs/design/deepin.md), found by its fstab's
+# /persistent and the base deployments below / (ostree/deploy/deepin): the
+# four filesystems bko-holt's dump lists, Roota at /, _dde_data at
+# /persistent, /boot and the ESP at /boot/efi (noauto in fstab, for systemd's
+# automount, so mounted here by name).  / is read raw: its /usr, /opt, /var,
+# /home and /root are empty directories, and its /etc only has fstab.  They
+# are overlays of layers in both filesystems and binds of /persistent's;
+# vm-chroot puts them together.
 # EasyOS (docs/design/easyos.md: easyos), found by a FAT partition of an MBR
 # disk whose limine.conf names wkg_uuid=UUID, UUID an ext4 partition of the
 # same disk: there is no root filesystem (/ is an overlay the initrd makes of
@@ -1595,7 +1603,14 @@ fi
 # subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
 # config.scm that no crypttab records and open_luks doesn't give: guix15-luks).
 root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_file" 2>/dev/null || true)
+# deepin (above): its ESP is noauto, and its fstab's binds are not of the tree.
+deepin=""
+if [[ $fstab_file == "$mp/etc/fstab" && -d $mp/ostree/deploy/deepin/deploy ]] && [[ -n $(fstab_line "$fstab_file" /persistent) ]]; then deepin=yes; fi
 while read -r spec target type options; do
+    if [[ -n $deepin ]]; then
+        [[ ,$options, != *,bind,* ]] || continue
+        [[ $target != /boot/efi ]] || options=defaults
+    fi
     [[ $target == / || $type == swap || $target != /* || ,$options, == *,noauto,* ]] && continue
     if [[ -n $legacy_root && $type == zfs ]]; then
         # TrueNAS's boot-pool/grub at /boot/grub: the guest's pool name is
@@ -1612,6 +1627,14 @@ while read -r spec target type options; do
     mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")"
 done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file" |
     awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+
+if [[ -n $deepin ]]; then
+    for t in persistent boot boot/efi; do
+        mountpoint -q "$mp/$t" || { undo; die "deepin: /$t isn't mounted: its filesystem isn't on this image, or fstab doesn't name it"; }
+    done
+    deepin=$(python3 -I "$(dirname "$(realpath "$0")")/ostree_paths.py" deepin "$mp" | sed -n 's/^deployment //p') && [[ -n $deepin ]] ||
+        { undo; die "deepin: its default deployment can't be put together (above)"; }
+fi
 
 # TrueNAS (docs/design/truenas.md): what its middleware and a backup of the
 # running system mount besides fstab's, where bko-holt dump's backup sources
@@ -1733,6 +1756,7 @@ if [[ -n $gnomeos_root ]]; then
     if [[ -n $gnomeos_usr ]]; then u="/usr of version $gnomeos_usr (dm-verity, read-only)"; else u="no /usr (VM_MOUNT_GNOMEOS_USR=no)"; fi
     echo "GNOME OS: the root's btrfs top level at /, the ESP at /boot, $u; /etc is its overlay's upper alone (vm-chroot puts it together)"
 fi
+[[ -z $deepin ]] || echo "deepin: Roota at /, _dde_data at /persistent; the default deployment is $deepin; /usr, /opt, /etc, /var, /home and /root are put together at boot (vm-chroot does it)"
 [[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
 [[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"
 [[ -z $tinyhat ]] || echo "Tiny Hat: no root filesystem (/ is an overlay of TINYHAT's tinyhat/root.sfs and THDATA's root-*/upper); its three partitions at /run/tinyhat/esp, /run/tinyhat/boot and /persist on a read-only tmpfs"

@@ -453,6 +453,21 @@ def test_older_holt():
     r.finish(143)
     calls = [c for c in r.calls() if "argv" in c]
     check([c["argv"] for c in calls] == [["--version", "--json"]], "older bko-holt: only --version asked (%s)" % [c["argv"][:2] for c in calls])
+    # Without wipe_secret alone: refused at the start in a run that may
+    # write; a dry run, which never passes --wipe-secret, goes on.
+    r = Run("older-holt-wipe-secret", holt=older_holt("wipe-secret", "app-three", ("wipe_secret",)))
+    r.d.wait("Problem: this stick's bko-holt")
+    check(r.says("older than this bko-rescue") and r.says("(--wipe-secret)") and not r.says("(--only-disk)"),
+          "older bko-holt: no --wipe-secret, said at the start")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
+    calls = [c for c in r.calls() if "argv" in c]
+    check([c["argv"] for c in calls] == [["--version", "--json"]], "older bko-holt: only --version asked (%s)" % [c["argv"][:2] for c in calls])
+    r = Run("older-holt-wipe-secret-dry", args=["--dry-run"], holt=older_holt("wipe-secret-dry", "app-dry", ("wipe_secret",)))
+    r.d.wait("Which machine is this?")
+    check(not r.says("older than this bko-rescue"), "older bko-holt: a dry run without --wipe-secret goes on")
+    r.d.signal(signal.SIGTERM)
+    r.finish(143)
     r = Run("older-holt-sftp", holt=older_holt("sftp", "app-three", ("ssh_key",)))
     d = r.d
     d.wait("Which machine is this?")

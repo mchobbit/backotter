@@ -1404,6 +1404,38 @@ fn a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository() {
     assert_eq!(ui.titles(), ["Which machine is this?", "The backup password"]);
 }
 
+/// Open question 50's last guard, behind Start's and Repository's: a
+/// command line this bko-holt would refuse is never run.  Disks' plan (a
+/// load with --ssh-key, here past a Repository that let it through) stops
+/// on one problem screen that names the flag, Back goes back; each
+/// feature `needs` names has its own words.
+#[test]
+fn a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen() {
+    let mut t = tt("stick-three", "lovelace");
+    t.app.holt = Some("/fake/bin/bko-holt".into());
+    t.app.version = Some("0.3.0".into());
+    t.app.holt_ssh_key = false;
+    let mut l = holt_args::Load::new(Path::new("/r/layout.json"), holt_args::Stage::Plan);
+    l.repo = Some("sftp://nas.local/backotter/lovelace".into());
+    l.ssh_key = Some("/run/bko-rescue/s-1-0/key".into());
+    let mut ui = Shots::new([Back]);
+    let r = t.app.holt_doc(&mut ui, &l, "bko-holt-plan", "Planning", "Planning the restore.");
+    assert!(matches!(r, Err(Go::Back)), "{r:?}");
+    let title = "Problem: this stick's bko-holt is older than its bko-rescue";
+    assert_eq!(ui.titles(), [title]);
+    let p = ui.flat(title, 0);
+    assert!(p.contains("needs bko-holt to restore from an sftp server (--ssh-key)") && p.contains("didn't run it"), "{p}");
+    assert!(!p.contains("Try again"), "{p}");
+    assert!(ran(&t).is_empty(), "nothing run: {:?}", ran(&t));
+    // With ssh_key it would run: the guard asks nothing else of this load.
+    t.app.holt_ssh_key = true;
+    assert_eq!(t.app.holt_lack(&HoltCmd::Load(&l)), None);
+    for f in ["only_disk", "wipe_secret", "ssh_key", "fit_per_disk", "fit_fill_lv"] {
+        assert_ne!(s::lacks_words(f), s::LACKS_OTHER, "{f}");
+        assert!(s::lacks_words(f).contains("(--"), "{f}: the flag named");
+    }
+}
+
 #[test]
 fn bko_holt_missing_too_old_or_two_sticks() {
     let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.tools = vec!["rustic-bko"]);
@@ -3173,6 +3205,32 @@ fn a_restore_runs_to_done_and_saves_its_log() {
     let dir = t.app.session.dir.clone();
     drop(t.app);
     assert!(!dir.exists(), "the session's files wiped once the load is gone");
+}
+
+/// Open question 50: a bko-holt without `ssh_key` still restores from a
+/// REST server, to Done: Repository lets the address through, and no
+/// command line carries --ssh-key.
+#[test]
+fn a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done() {
+    let stick = String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap();
+    assert!(stick.contains("sftp://nas.local/backotter/lovelace"));
+    let stick = stick.replacen("sftp://nas.local/backotter/lovelace", "rest:http://10.0.0.5:8000/lovelace", 1);
+    let version = api_with(&["ssh_key"], &[], false);
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, move |f| {
+        f.disks = "app-rec-restore".into();
+        f.stick = Some(stick);
+        f.version = Some(version);
+        f.in_turn = true;
+    });
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    ui.done();
+    assert!(!t.app.holt_ssh_key, "the api read lists no ssh_key");
+    let seen = t.seen.borrow();
+    assert_eq!(seen.started.len(), 1, "{:#?}", seen.started);
+    assert!(seen.started[0].0.contains(" --repo rest:http://10.0.0.5:8000/lovelace ") && seen.started[0].0.ends_with(" --commit"), "{}", seen.started[0].0);
+    assert!(seen.ran.iter().map(|(l, _, _)| l).chain(seen.started.iter().map(|(l, _, _)| l)).all(|l| !l.contains("--ssh-key")), "no --ssh-key anywhere");
+    assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
 }
 
 #[test]

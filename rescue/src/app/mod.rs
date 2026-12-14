@@ -563,14 +563,25 @@ impl App {
         }
     }
 
+    /// The first api feature C's command line needs (`holt_args::needs`)
+    /// that this bko-holt doesn't list: a flag it would refuse as unknown
+    /// (holt-json.md's open question 50).  Start and Repository stop
+    /// before any screen could ask for one; each caller that can pass one
+    /// asks this first all the same and, if it ever answers, shows
+    /// `Problem::holt_lacks` (or fails the run in its words), never runs it.
+    pub(crate) fn holt_lack(&self, c: &HoltCmd) -> Option<&'static str> {
+        holt_args::needs(c, self.opts.dry_run).into_iter().find(|f| !self.holt_has(f))
+    }
+
     pub(crate) fn holt_cmd(&self, c: &HoltCmd) -> Option<Cmd> {
         let h = self.holt.as_ref()?;
-        // Never a flag this bko-holt would refuse as unknown (holt-json.md's
-        // open question 50): Start and Repository stop before any screen
-        // could ask for one, so this is the last guard, not the message
-        // (the app tests fail on it).
-        if let Some(f) = holt_args::needs(c, self.opts.dry_run).into_iter().find(|f| !self.holt_has(f)) {
-            assert!(!cfg!(test), "a bko-holt command needing {f}, which this bko-holt doesn't list");
+        // Never a flag this bko-holt would refuse as unknown: a caller
+        // that can pass one asked `holt_lack` already (the app tests fail
+        // on one that didn't).
+        if let Some(f) = self.holt_lack(c) {
+            if cfg!(test) {
+                panic!("a bko-holt command needing {f}, which this bko-holt doesn't list, built without asking holt_lack");
+            }
             return None;
         }
         let mut cmd = Cmd::new(h, holt_args::argv(c, self.opts.dry_run));
@@ -2210,6 +2221,25 @@ impl Problem {
             fixes,
             again,
             back: None,
+        }
+    }
+
+    /// A command line this bko-holt would refuse, for want of api feature
+    /// F (`App::holt_lack`; holt-json.md's open question 50), on SCREEN:
+    /// the last guard behind Start's and Repository's, so it names the
+    /// feature's flag.  Nothing was run.  No Try again: the stick stays
+    /// what it is.  Back goes back.
+    pub(crate) fn holt_lacks(screen: &'static str, f: &str) -> Problem {
+        Problem {
+            code: "holt_lacks",
+            screen,
+            title: s::HOLT_LACKS_TITLE.to_string(),
+            what: s::holt_lacks_what(s::lacks_words(f)),
+            why: s::HOLT_LACKS_WHY.to_string(),
+            todo: s::HOLT_LACKS_TODO.to_string(),
+            fixes: Vec::new(),
+            again: false,
+            back: Some(Go::Back),
         }
     }
 

@@ -7391,9 +7391,12 @@ Built 2026-12-07 (RT10N_FIX).
     address before its host key, a password or a plan (`holt_no_sftp`:
     Type a location, Another machine, Shell, Report, Back; no Try again);
     a local or REST repository goes on.  `holt_args::needs` names the
-    features a command line needs, and `App::holt_cmd` builds none whose
-    feature this bko-holt lacks (the app tests fail on one; the two checks
-    above come first).  The fake bko-holt (testvm/rescue/fake-bko-holt) refuses
+    features a command line needs; each caller that can pass one asks
+    `App::holt_lack` first and, should it ever answer (the two checks
+    above come first), shows one problem screen naming the flag
+    (`Problem::holt_lacks`; a restore's run fails in the same words) and
+    runs nothing; `App::holt_cmd` builds none whose feature this
+    bko-holt lacks (the app tests fail on one built without asking).  The fake bko-holt (testvm/rescue/fake-bko-holt) refuses
     `--ssh-key`, `--wipe-secret`, `--only-disk` and `--fit` as an older
     bko-holt does (exit 2, `bad_args`, logged `refused`) when its
     scenario's api document doesn't list them, and so does the Rust
@@ -7404,7 +7407,18 @@ Built 2026-12-07 (RT10N_FIX).
     and `a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository`
     (goldens `app-holt-lacks-only-disk`, `app-holt-no-sftp`), app-test.py's
     `test_older_holt`, jsonout's `the_flag_features_are_listed_and_taken`.
-    Left: marker.py's `WANTED_FEATURES` and the image round don't look at
-    the three yet (an image from an older holt-bin is still made; its
-    bko-rescue now says so on Start or Repository instead of failing at
-    the first plan).
+    The image round (review of 2026-12-14): `img_round.py`'s
+    `rescue_check` also refuses a holt-bin commit that lacks one of
+    `RESCUE_HOLT_FLOORS` (dd49f613, b45ce8d2, e6ad44ee, 3997e3e5: the
+    features, `--ssh-key`, `--wipe-secret`, `--only-disk`) that
+    rescue-bin's commit has, so no image pairs a bko-rescue with a
+    bko-holt it refuses or that refuses it; marker.py's `WANTED_FEATURES`
+    warns of a bko-holt without `ssh_key`.  The last guard's fallback
+    (`a_command_line_this_bko_holt_would_refuse_gets_one_problem_screen`)
+    and a REST restore to Done with a bko-holt without `ssh_key`
+    (`a_bko_holt_without_ssh_key_restores_from_a_rest_server_to_done`)
+    have tests; app-test.py's `test_older_holt` also drives Start's
+    `wipe_secret`-only refusal and its dry-run exemption.  The illumos
+    image keeps `ssh-keyscan` (keep.backotter, checks.sh `tools`), which
+    bko-rescue's host-key screen needs: without it a fresh stick's
+    strict host-key check refused every sftp server.

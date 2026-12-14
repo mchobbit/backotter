@@ -33,7 +33,7 @@ tools)
   for c in format fdisk fmthard prtvtoc mkfs newfs labelit fstyp zpool zfs zdb zstreamdump installboot \
       bootadm beadm eeprom devfsadm cfgadm hotplug lofiadm ramdiskadm raidctl stmsboot diskinfo iostat \
       prtconf nvmeadm fcinfo luxadm runat idmap uuidgen dumpadm swap useradd ipadm dladm dhcpinfo ssh \
-      ssh-keygen sshd openssl dd cpio gzip xz curl tar setpgrp; do
+      ssh-keygen ssh-keyscan sshd openssl dd cpio gzip xz curl tar setpgrp; do
     command -v $c >/dev/null || { echo "no $c"; exit 1; }
   done
   for p in /usr/lib/fs/ufs/fsck /usr/lib/fs/pcfs/mount /usr/lib/fs/pcfs/mkfs /usr/lib/fs/pcfs/fsck /usr/gnu/bin/stat; do

@@ -417,10 +417,17 @@ processes that hold it (`fuser -vm`, else from `/proc`); only then `umount
 `BS1_RELEASE_WAIT` seconds (default 60) until the kernel has let go of the
 file system (no `/sys/fs/xfs/NAME`, and the partition opens with
 `O_EXCL`), since a lazy unmount only hides a file system something still
-holds.  It says `NOT SAFE TO PULL` and exits 1 when that time runs out, or
-when anything else on the drive's disk is mounted, swap or mapped: mybig512
-is a rescue disk too, and a stick booted from it (not from RAM) has
-`/cdrom` there.  With no drive there it says so, and that it is safe.
+holds.
+
+On Linux the disk's other partitions go next, since a desktop mounts every
+partition of a stick (deepin: the ESP and BACKOTTER, under `/media/bko`):
+every mount of them under `/media`, `/run/media` or `/mnt`, by plain
+`umount` only, never `-l`.  A mount anywhere else is the running system's
+own and stays: mybig512 is a rescue disk too, and a stick booted from it
+(not from RAM) has `/cdrom` there.  It says `NOT SAFE TO PULL` and exits 1
+when the time runs out, or when anything on the drive's disk is still
+mounted, swap, mapped, or held by the kernel (a mount in another mount
+namespace).  With no drive there it says so, and that it is safe.
 
 With the drive unplugged (a run from RAM, say), the drive's `bs1-to-stick`
 can't run, so:

@@ -625,9 +625,12 @@ REST server. The user approved the erase. **PASS**:
 
 x13 now runs the restored deepin. Records: Bigfoot,
 `~/backotter-work/backshot1-runs/214532A60C34/deepin-25-20261214-140342` and
-`~/backotter-work/deepin-x13-run`. `release-drive` couldn't unmount the
-stick's `/media/bko/Ubuntu-Server 26.10 amd64` and `BACKOTTER` (auto-mounted
-by deepin); unmounted by device instead.
+`~/backotter-work/deepin-x13-run`. `release-drive` left the stick's
+`/media/bko/Ubuntu-Server 26.10 amd64` and `BACKOTTER` (auto-mounted by
+deepin) and said "NOT SAFE TO PULL"; unmounted by device instead. It only
+ever unmounted the drive's own label; since then it unmounts what a desktop
+mounted of the disk's other partitions too (README, "Pulling the drive").
+Not run on x13 yet.
 
 ## Unknowns that need a run
 
